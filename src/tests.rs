@@ -289,3 +289,34 @@ fn an_even_sized_thin_archive_table_has_no_padding() {
     normalize_archive_metadata(&mut Artifact::Bytes(&mut archive)).unwrap();
     assert_eq!(archive, expected);
 }
+
+#[test]
+fn thin_paths_resolve_inline_names_and_coalesce_repeated_references() {
+    use crate::archive::Archive;
+
+    let header = |name: &str, size: usize| format!("{name:<16}{:<32}{size:<10}`\n", "0");
+    let long = b"dir/long_object_name.o/\n";
+    let mut data = b"!<thin>\n".to_vec();
+    data.extend(header("/", 200).bytes());
+    let symbols = data.len()..data.len() + 200;
+    data.resize(symbols.end, 0);
+    data.extend(header("//", long.len()).bytes());
+    data.extend(long);
+    assert!(data.len().is_multiple_of(2));
+    for name in ["a/b/", "/0", "/0"] {
+        data.extend(header(name, 100).bytes());
+    }
+    let mut archive = Archive::open(data.len() as u64, |offset, into: &mut [u8]| {
+        let offset = offset as usize;
+        assert!(offset + into.len() <= symbols.start || offset >= symbols.end);
+        into.copy_from_slice(&data[offset..offset + into.len()]);
+        Ok(())
+    })
+    .unwrap()
+    .unwrap();
+    let mut paths = Vec::new();
+    archive
+        .visit_thin_paths(|name| paths.push(name.to_vec()))
+        .unwrap();
+    assert_eq!(paths, [b"a".as_slice(), b"dir/long_object_name.o"]);
+}

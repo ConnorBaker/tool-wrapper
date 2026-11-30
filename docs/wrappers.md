@@ -99,6 +99,9 @@ Call `response::visit` to inspect the effective arguments in order. Call
 successful rewrite with no edits leaves the original arguments in place.
 Inspection, encoding and staging failures return errors. The default limits
 are 15 nested levels and 64 MiB across all response reads.
+Inspection requires a regular file whose seekable length agrees with a read
+to EOF. Some generated files give different arguments to length-based and
+streaming response readers.
 A rejected edit releases the descriptors it staged. Prepared commands retain
 their staged inputs and pass those descriptors to the tool and its descendants.
 Other commands close the staged descriptors on exec.
@@ -202,8 +205,9 @@ ar tv "$demo/published.a"
   that group. It shares the caller's process group when the wrapper is the
   foreground job or has a standard stream attached to its controlling terminal.
   This lets the shell bring a background terminal job to the foreground. The
-  wrapper mirrors a job-control stop after receiving the stop signal and seeing
-  the child stop. Terminal signals reach the shared group directly.
+  wrapper mirrors a requested job-control stop when the child's wait status
+  reports the same signal. A different stop or a continue clears the pending
+  request. Terminal signals reach the shared group directly.
   The shim forwards signals sent to its own PID to the immediate child.
   A signal sent explicitly to the shared foreground group can reach the child
   directly and again through the shim.

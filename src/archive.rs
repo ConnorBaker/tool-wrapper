@@ -1,48 +1,45 @@
 //! Positioned reads of regular and thin `ar` archives.
 
+use crate::artifact::read_cache;
 use object::archive::{Header, MAGIC, TERMINATOR, THIN_MAGIC};
-use object::pod::from_bytes;
+use object::pod::{bytes_of, from_bytes};
+use object::read::ReadRef;
+use object::read::archive::{ArchiveFile, ArchiveOffset};
+use std::collections::HashSet;
 use std::io;
 use std::mem::offset_of;
+use std::ops::ControlFlow;
 
-/// A read-only view over a file of known length. The reader fills a byte
-/// range at the requested offset or returns an error.
+/// A read-only view of an archive. The reader fills the requested range.
 pub struct Archive<R> {
     size: u64,
     thin: bool,
     read: R,
 }
 
-/// An archive member header. Neither walking headers nor reading dates loads
-/// member contents.
-pub struct MemberHeader {
+/// A physical member header, including special members such as the symbol table.
+pub struct MemberHeader<'a> {
     offset: u64,
-    name: [u8; 16],
-    metadata: [u8; 24],
+    fields: &'a Header,
     size: u64,
 }
 
-impl MemberHeader {
-    /// The offset of the date, UID and GID fields in the archive.
-    pub fn metadata_offset(&self) -> u64 {
+impl MemberHeader<'_> {
+    pub(crate) fn metadata_offset(&self) -> u64 {
         self.offset + offset_of!(Header, date) as u64
     }
 
-    /// The decimal date field, with its ASCII padding removed.
+    /// The decimal date field with its ASCII padding removed.
     pub fn date(&self) -> &[u8] {
-        self.metadata[..12].trim_ascii()
+        self.fields.date.trim_ascii()
     }
 
-    pub(crate) fn metadata(&self) -> &[u8; 24] {
-        &self.metadata
+    pub(crate) fn metadata(&self) -> &[u8] {
+        &bytes_of(self.fields)[offset_of!(Header, date)..offset_of!(Header, mode)]
     }
 
     pub(crate) fn is_name_table(&self) -> bool {
-        self.name.trim_ascii_end() == b"//"
-    }
-
-    fn is_table(&self) -> bool {
-        matches!(self.name.trim_ascii_end(), b"/" | b"//" | b"/SYM64/")
+        self.fields.name.trim_ascii_end() == b"//"
     }
 }
 
@@ -50,17 +47,7 @@ const MAGIC_SIZE: u64 = MAGIC.len() as u64;
 const HEADER_SIZE: u64 = size_of::<Header>() as u64;
 
 fn malformed() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "the file is a malformed ar archive",
-    )
-}
-
-fn decimal(field: &[u8]) -> Option<u64> {
-    if !field.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    std::str::from_utf8(field).ok()?.parse().ok()
+    io::Error::new(io::ErrorKind::InvalidData, "malformed ar archive")
 }
 
 impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
@@ -79,19 +66,12 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
         Ok(Some(Self { size, thin, read }))
     }
 
-    /// Walk the headers in archive order, checking layout bounds and padding.
-    /// A later malformed header can follow earlier calls to the visitor.
+    /// Walk physical headers, validating bounds through the last visited member.
+    /// Returning `Break` leaves later headers unread.
     pub fn visit_headers(
         &mut self,
-        mut visit: impl FnMut(&MemberHeader) -> io::Result<()>,
-    ) -> io::Result<()> {
-        self.walk(|_, header| visit(header))
-    }
-
-    fn walk(
-        &mut self,
-        mut visit: impl FnMut(&mut R, &MemberHeader) -> io::Result<()>,
-    ) -> io::Result<()> {
+        mut visit: impl FnMut(&MemberHeader<'_>) -> io::Result<ControlFlow<()>>,
+    ) -> io::Result<ControlFlow<()>> {
         let mut offset = MAGIC_SIZE;
         while offset < self.size {
             if self.size - offset < HEADER_SIZE {
@@ -100,18 +80,16 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
             let mut bytes = [0; HEADER_SIZE as usize];
             (self.read)(offset, &mut bytes)?;
             let (fields, _) = from_bytes::<Header>(&bytes).map_err(|_| malformed())?;
-            if fields.terminator != TERMINATOR {
+            let digits = fields.size.trim_ascii_end();
+            if fields.terminator != TERMINATOR || !digits.iter().all(u8::is_ascii_digit) {
                 return Err(malformed());
             }
-            let size = decimal(fields.size.trim_ascii_end()).ok_or_else(malformed)?;
-            let metadata = offset_of!(Header, date);
-            let header = MemberHeader {
-                offset,
-                name: fields.name,
-                metadata: bytes[metadata..metadata + 24].try_into().unwrap(),
-                size,
-            };
-            let stored = if self.thin && !header.is_table() {
+            let size: u64 = std::str::from_utf8(digits)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(malformed)?;
+            let table = matches!(fields.name.trim_ascii_end(), b"/" | b"//" | b"/SYM64/");
+            let stored = if self.thin && !table {
                 0
             } else {
                 size.next_multiple_of(2)
@@ -120,71 +98,86 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
             if stored > self.size - payload {
                 return Err(malformed());
             }
-            visit(&mut self.read, &header)?;
+            if visit(&MemberHeader {
+                offset,
+                fields,
+                size,
+            })?
+            .is_break()
+            {
+                return Ok(ControlFlow::Break(()));
+            }
             offset = payload + stored;
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Visit the external paths a GNU thin archive depends on. Relative names
+    /// are interpreted by the caller. Repeated name fields are coalesced.
+    /// Different fields can still resolve to the same path.
+    pub fn visit_thin_paths(&mut self, mut visit: impl FnMut(&[u8])) -> io::Result<()> {
+        if !self.thin {
+            return Ok(());
+        }
+        // Validate every physical header, keeping only the first occurrence of
+        // each name field. object can then borrow just those headers and the
+        // GNU name table; repeated offsets never scan the same long name again.
+        let mut seen = HashSet::new();
+        let mut members = Vec::new();
+        let mut table = None;
+        let _ = self.visit_headers(|header| {
+            let raw = header.fields.name.trim_ascii_end();
+            match raw {
+                b"/" | b"/SYM64/" => {}
+                b"//" => {
+                    if table
+                        .replace((header.offset + HEADER_SIZE, header.size))
+                        .is_some()
+                    {
+                        return Err(malformed());
+                    }
+                }
+                _ if raw.starts_with(b"#1/") => return Err(malformed()),
+                [b'/', rest @ ..] if table.is_none() || !rest.iter().all(u8::is_ascii_digit) => {
+                    return Err(malformed());
+                }
+                _ => {
+                    seen.try_reserve(1).map_err(io::Error::other)?;
+                    if seen.insert(header.fields.name) {
+                        members.try_reserve(1).map_err(io::Error::other)?;
+                        members.push(header.offset);
+                    }
+                }
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        drop(seen);
+        if members.is_empty() {
+            return Ok(());
+        }
+        let cache = read_cache(self.size, &mut self.read);
+        let archive = ArchiveFile::parse(&cache).map_err(|_| malformed())?;
+        let table = table
+            .map(|(start, size)| cache.read_bytes_at(start, size))
+            .transpose()
+            .map_err(|_| malformed())?
+            .unwrap_or_default();
+        for offset in members {
+            let member = archive
+                .member(ArchiveOffset(offset))
+                .map_err(|_| malformed())?;
+            let name = member.name();
+            if !member.is_thin() || name.is_empty() || name.contains(&0) {
+                return Err(malformed());
+            }
+            if let Some(range) = table.subslice_range(name)
+                && ((range.start != 0 && !table[..range.start].ends_with(b"/\n"))
+                    || !table[range.end..].starts_with(b"/\n"))
+            {
+                return Err(malformed());
+            }
+            visit(name);
         }
         Ok(())
     }
-
-    /// Return the raw external member names of a thin archive. Resolve relative
-    /// paths in the caller, against the directory of the archive.
-    pub fn thin_members(&mut self) -> io::Result<Vec<Vec<u8>>> {
-        let mut members = Vec::new();
-        if !self.thin {
-            return Ok(members);
-        }
-        let mut names = None;
-        self.walk(|read, header| {
-            if header.is_name_table() {
-                if names.is_some() {
-                    return Err(malformed());
-                }
-                let len = usize::try_from(header.size).map_err(io::Error::other)?;
-                let mut table = Vec::new();
-                table.try_reserve_exact(len).map_err(io::Error::other)?;
-                table.resize(len, 0);
-                read(header.offset + HEADER_SIZE, &mut table)?;
-                names = Some(table);
-            } else if !header.is_table() {
-                let name = thin_name(header.name.trim_ascii_end(), names.as_deref())?;
-                members.try_reserve(1).map_err(io::Error::other)?;
-                members.push(name.to_vec());
-            }
-            Ok(())
-        })?;
-        Ok(members)
-    }
-}
-
-fn thin_name<'a>(name: &'a [u8], names: Option<&'a [u8]>) -> io::Result<&'a [u8]> {
-    let name = if let Some(reference) = name.strip_prefix(b"/")
-        && reference.first().is_some_and(u8::is_ascii_digit)
-    {
-        let offset = decimal(reference)
-            .and_then(|offset| usize::try_from(offset).ok())
-            .ok_or_else(malformed)?;
-        let table = names.ok_or_else(malformed)?;
-        if offset != 0
-            && !table
-                .get(..offset)
-                .is_some_and(|prior| prior.ends_with(b"/\n"))
-        {
-            return Err(malformed());
-        }
-        let rest = table.get(offset..).ok_or_else(malformed)?;
-        let end = rest
-            .windows(2)
-            .position(|pair| pair == b"/\n")
-            .ok_or_else(malformed)?;
-        &rest[..end]
-    } else {
-        if name.starts_with(b"#1/") {
-            return Err(malformed());
-        }
-        name.strip_suffix(b"/").unwrap_or(name)
-    };
-    if name.is_empty() || name.contains(&0) {
-        return Err(malformed());
-    }
-    Ok(name)
 }

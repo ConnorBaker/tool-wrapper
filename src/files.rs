@@ -5,7 +5,7 @@ use rustix::io::{FdFlags, fcntl_setfd, retry_on_intr};
 use std::env;
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs::{self, File, Metadata};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -125,31 +125,50 @@ pub(crate) fn open_nonblocking(path: impl AsRef<Path>, flags: OFlags) -> io::Res
     Ok(File::from(fd))
 }
 
-pub fn read_regular(path: &OsStr, remaining: &mut usize) -> io::Result<Vec<u8>> {
+/// Open a regular input and return its descriptor and the metadata verified on it.
+pub fn open_regular(path: impl AsRef<Path>) -> io::Result<(File, Metadata)> {
+    let path = path.as_ref();
     let not_regular = || {
         io::Error::other(format!(
             "input file {} is not a regular file",
-            path.to_string_lossy()
+            path.display()
         ))
     };
+    // Avoid opening devices, which can have side effects even with O_NONBLOCK.
     if !fs::metadata(path)?.is_file() {
         return Err(not_regular());
     }
-    // A FIFO swapped in after metadata() must not make inspection block.
-    let mut file = open_nonblocking(path, OFlags::RDONLY)?;
-    let info = file.metadata()?;
-    if !info.is_file() {
+    let file = open_nonblocking(path, OFlags::RDONLY | OFlags::NOCTTY)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(not_regular());
     }
-    let size = usize::try_from(info.len())
-        .ok()
-        .filter(|&size| size <= *remaining)
-        .ok_or_else(|| io::Error::other("input exceeds the inspection size limit"))?;
+    Ok((file, metadata))
+}
+
+/// Read a regular tool input whose seekable length agrees with its bytes at EOF.
+/// Charge the budget only after a complete, unambiguous read.
+pub fn read_regular(path: &OsStr, remaining: &mut usize) -> io::Result<Vec<u8>> {
+    let (mut file, _) = open_regular(path)?;
+    let length = file.seek(SeekFrom::End(0))?;
+    if length > *remaining as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "input exceeds the inspection size limit",
+        ));
+    }
+    file.rewind()?;
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size).map_err(io::Error::other)?;
-    bytes.resize(size, 0);
-    file.read_exact(&mut bytes)?;
-    *remaining -= size;
+    // Length-based and streaming tools disagree on some generated regular files.
+    file.take(length.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != length {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "input length differs from its contents",
+        ));
+    }
+    *remaining -= bytes.len();
     Ok(bytes)
 }
 

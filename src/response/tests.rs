@@ -19,6 +19,32 @@ fn replace(word: &[u8], _: &mut InputFiles) -> io::Result<ControlFlow<(), Option
 }
 
 #[test]
+fn inspection_requires_length_and_eof_readers_to_agree() {
+    let generated = OsStr::new("/proc/sys/kernel/pid_max");
+    let contents = fs::read(generated).unwrap();
+    assert!(!contents.is_empty());
+    let mut budget = contents.len();
+    assert!(read_regular(generated, &mut budget).is_err());
+    assert_eq!(budget, contents.len());
+
+    let regular = response(&contents);
+    let path = descriptor_path(&regular);
+    let mut short = contents.len() - 1;
+    assert_eq!(
+        read_regular(OsStr::new(&path), &mut short)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::FileTooLarge
+    );
+    assert_eq!(short, contents.len() - 1);
+    assert_eq!(
+        read_regular(OsStr::new(&path), &mut budget).unwrap(),
+        contents
+    );
+    assert_eq!(budget, 0);
+}
+
+#[test]
 fn groups_inline_and_separate_option_operands() {
     let classify = |name: &[u8], _: Option<&[u8]>| {
         Ok(match name {

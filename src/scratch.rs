@@ -1,6 +1,9 @@
 use crate::files::{descriptor_path, same_file};
+use rustix::fs::{CWD, Mode, OFlags, openat};
+use rustix::io::retry_on_intr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
+use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf, absolute};
 
@@ -31,11 +34,9 @@ pub struct ScratchDirectory {
     lease: Option<File>,
 }
 
-fn open_directory(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)
+fn open_directory(at: impl AsFd, path: &Path) -> io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(retry_on_intr(|| openat(&at, path, flags, Mode::empty()))?.into())
 }
 
 fn descriptor_directory(dir: &File) -> PathBuf {
@@ -78,7 +79,7 @@ impl ScratchDirectory {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
-            let dir = match open_directory(path) {
+            let dir = match open_directory(CWD, path) {
                 Ok(dir) => dir,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
@@ -153,7 +154,7 @@ impl Drop for ScratchDirectory {
         };
         // A fresh open holds an independent lock. The vendor process tree
         // or a later invocation may still hold the original lease.
-        let cleanup = open_directory(&descriptor_directory(&lease).join("."));
+        let cleanup = open_directory(&lease, Path::new("."));
         drop(lease);
         let Ok(cleanup) = cleanup else { return };
         if cleanup.try_lock().is_err() {

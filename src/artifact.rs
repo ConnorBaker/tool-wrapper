@@ -6,6 +6,7 @@ use object::read::{ReadCache, ReadCacheOps, ReadRef};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io;
+use std::ops::ControlFlow;
 use std::os::unix::fs::FileExt;
 
 /// Bytes in a fixed-size memory buffer or an open, seekable file.
@@ -128,11 +129,7 @@ pub fn edit_elf_sections(
     let ranges = match output {
         Artifact::Bytes(bytes) => section_ranges(&**bytes, name),
         Artifact::File { file, size } => {
-            let cache = ReadCache::new(PositionedFile {
-                file,
-                size: *size,
-                offset: 0,
-            });
+            let cache = read_cache(*size, |offset, bytes| file.read_exact_at(bytes, offset));
             section_ranges(&cache, name)
         }
     }?;
@@ -196,14 +193,25 @@ fn section_ranges<'a>(data: impl ReadRef<'a>, name: &[u8]) -> io::Result<Vec<(u6
     Ok(ranges)
 }
 
-// Share neither the caller's seek offset nor a whole-file mapping.
-struct PositionedFile<'a> {
-    file: &'a File,
+// Give object a seekable view without sharing a file offset or mapping the entire artifact.
+pub(crate) fn read_cache(
+    size: u64,
+    read: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> ReadCache<impl ReadCacheOps> {
+    ReadCache::new(Positioned {
+        read,
+        size,
+        offset: 0,
+    })
+}
+
+struct Positioned<R> {
+    read: R,
     size: u64,
     offset: u64,
 }
 
-impl ReadCacheOps for PositionedFile<'_> {
+impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> ReadCacheOps for Positioned<R> {
     fn len(&mut self) -> Result<u64, ()> {
         Ok(self.size)
     }
@@ -214,15 +222,18 @@ impl ReadCacheOps for PositionedFile<'_> {
     }
 
     fn read(&mut self, bytes: &mut [u8]) -> Result<usize, ()> {
-        let size = self.file.read_at(bytes, self.offset).map_err(|_| ())?;
-        self.offset += size as u64;
+        let size = self
+            .size
+            .saturating_sub(self.offset)
+            .min(bytes.len() as u64) as usize;
+        if size > 0 {
+            self.read_exact(&mut bytes[..size])?;
+        }
         Ok(size)
     }
 
     fn read_exact(&mut self, bytes: &mut [u8]) -> Result<(), ()> {
-        self.file
-            .read_exact_at(bytes, self.offset)
-            .map_err(|_| ())?;
+        (self.read)(self.offset, bytes).map_err(|_| ())?;
         self.offset += bytes.len() as u64;
         Ok(())
     }
@@ -237,7 +248,7 @@ pub fn normalize_archive_metadata(output: &mut Artifact<'_>) -> io::Result<()> {
     if let Some(mut archive) = Archive::open(output.size(), |offset, bytes: &mut [u8]| {
         output.read_exact_at(offset, bytes)
     })? {
-        archive
+        let _ = archive
             .visit_headers(|header| {
                 let old = header.metadata();
                 // The GNU long-name table can have blank date and ownership fields.
@@ -246,7 +257,7 @@ pub fn normalize_archive_metadata(output: &mut Artifact<'_>) -> io::Result<()> {
                     edits.try_reserve(1).map_err(io::Error::other)?;
                     edits.push(header.metadata_offset());
                 }
-                Ok(())
+                Ok(ControlFlow::Continue(()))
             })
             .map_err(|error| {
                 if error.kind() == io::ErrorKind::InvalidData {

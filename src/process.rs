@@ -7,8 +7,9 @@ use crate::files::{GeneratedFile, InputFiles};
 use crate::output::PendingOutput;
 use crate::scratch::ScratchDirectory;
 use libc::SIGCHLD;
-use rustix::io::FdFlags;
-use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+use rustix::io::{FdFlags, retry_on_intr};
+use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group, waitpid};
+use rustix::termios::tcgetpgrp;
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
@@ -193,14 +194,18 @@ impl Tool {
         } else {
             kill_process_group
         };
-        let mut stopped = false;
-        let mut stop_request = None;
+        let mut job = JobControl::default();
         loop {
-            if let Some(status) = child_status(pid, &mut stopped)? {
+            if let Some(status) = job.poll(pid)? {
                 return Ok(status);
             }
-            if stopped && let Some(signal) = stop_request.take() {
-                suspend(signal)?;
+            // The group's stop signal and the child's wait status can arrive in
+            // either order. An unrelated child stop consumes an earlier request.
+            if let Some(cause) = job.stopped_by
+                && let Some(request) = job.requested.take()
+                && cause == request.as_raw()
+            {
+                suspend(request)?;
             }
             let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
             // SAFETY: the signal set is blocked and sigwaitinfo initializes info on success.
@@ -219,14 +224,14 @@ impl Tool {
             };
             match signal {
                 Signal::CHILD => continue,
-                Signal::TSTP | Signal::TTIN | Signal::TTOU => stop_request = Some(signal),
+                Signal::TSTP | Signal::TTIN | Signal::TTOU => job.requested = Some(signal),
                 Signal::CONT => {
-                    stop_request = None;
+                    job.requested = None;
                     if shared_group {
-                        if let Some(status) = child_status(pid, &mut stopped)? {
+                        if let Some(status) = job.poll(pid)? {
                             return Ok(status);
                         }
-                        if !stopped {
+                        if job.stopped_by.is_none() {
                             continue;
                         }
                     }
@@ -374,40 +379,35 @@ fn shares_terminal_job() -> bool {
         .custom_flags(libc::O_NOCTTY)
         .open("/dev/tty")
         .is_ok_and(|tty| {
-            rustix::termios::tcgetpgrp(tty) == Ok(rustix::process::getpgrp())
+            tcgetpgrp(tty) == Ok(rustix::process::getpgrp())
                 // A shell job can be foregrounded after it starts. Keep
                 // interactive streams in the shell's job process group.
-                || (0..=libc::STDERR_FILENO).any(|fd| {
-                    // SAFETY: tcgetpgrp accepts any descriptor and fails if
-                    // it is closed or this session does not control that tty.
-                    unsafe { libc::tcgetpgrp(fd) >= 0 }
-                })
+                || tcgetpgrp(io::stderr()).is_ok()
+                || tcgetpgrp(io::stdin()).is_ok()
+                || tcgetpgrp(io::stdout()).is_ok()
         })
 }
 
-fn child_status(pid: Pid, stopped: &mut bool) -> io::Result<Option<ExitStatus>> {
-    let mut status = 0;
-    // SAFETY: The wrapper owns reaping of this direct child. waitpid writes
-    // status only when it reports a child event.
-    let result = unsafe {
-        libc::waitpid(
-            pid.as_raw_nonzero().get(),
-            &mut status,
-            libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED,
-        )
-    };
-    if result == 0 {
-        return Ok(None);
-    }
-    check(result)?;
-    if libc::WIFSTOPPED(status) {
-        *stopped = true;
+#[derive(Default)]
+struct JobControl {
+    stopped_by: Option<i32>,
+    requested: Option<Signal>,
+}
+
+impl JobControl {
+    fn poll(&mut self, pid: Pid) -> io::Result<Option<ExitStatus>> {
+        let flags = WaitOptions::NOHANG | WaitOptions::UNTRACED | WaitOptions::CONTINUED;
+        if let Some((_, status)) = retry_on_intr(|| waitpid(Some(pid), flags))? {
+            if let Some(signal) = status.stopping_signal() {
+                self.stopped_by = Some(signal);
+            } else if status.continued() {
+                self.stopped_by = None;
+                self.requested = None;
+            } else {
+                return Ok(Some(ExitStatus::from_raw(status.as_raw())));
+            }
+        }
         Ok(None)
-    } else if libc::WIFCONTINUED(status) {
-        *stopped = false;
-        Ok(None)
-    } else {
-        Ok(Some(ExitStatus::from_raw(status)))
     }
 }
 

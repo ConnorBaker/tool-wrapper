@@ -18,7 +18,13 @@ def vendor(mode):
     def record_interrupt(signum, _frame):
         interrupted.append(signum)
 
+    def handle_once(signum, _frame):
+        signal.signal(signum, signal.SIG_DFL)
+        Path("handled").touch()
+
     signal.signal(signal.SIGINT, record_interrupt)
+    if mode == "handle-stop":
+        signal.signal(signal.SIGTSTP, handle_once)
     pid, parent = os.getpid(), os.getppid()
     Path("ready.tmp").write_text(
         f"{pid} {parent} {os.getpgrp()} {os.getpgid(parent)}"
@@ -151,20 +157,47 @@ def build_terminal(args, shared_group):
         terminal.close()
 
 
-def no_terminal():
-    with subprocess.Popen(["./shim", "interrupt"], start_new_session=True) as process:
+def child_only_stop(pid, parent, signum):
+    os.kill(pid, signum)
+    until(lambda: stopped(pid), "child-only stop")
+    for _ in range(10):
+        event = os.waitid(os.P_PID, parent, os.WSTOPPED | os.WNOHANG | os.WNOWAIT)
+        assert event is None, event
+        time.sleep(0.02)
+
+
+def no_terminal(handled):
+    if handled:
+        # A parent in another group in the same session keeps TSTP effective.
+        options = dict(
+            process_group=0,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        options = dict(start_new_session=True)
+    mode = "handle-stop" if handled else "interrupt"
+    with subprocess.Popen(["./shim", mode], **options) as process:
         try:
             pid, parent, group, parent_group = child()
             assert parent == process.pid and group != parent_group
-            os.kill(pid, signal.SIGSTOP)
-            until(lambda: stopped(pid), "child-only stop")
-            for _ in range(10):
-                event = os.waitid(
-                    os.P_PID, parent, os.WSTOPPED | os.WNOHANG | os.WNOWAIT
-                )
-                assert event is None, event
-                time.sleep(0.02)
+            if handled:
+                process.send_signal(signal.SIGTSTP)
+                until(Path("handled").exists, "vendor to handle the forwarded TSTP")
+            child_only_stop(pid, parent, signal.SIGSTOP)
             os.kill(pid, signal.SIGCONT)
+            if handled:
+                until(lambda: not stopped(pid), "child to resume")
+                child_only_stop(pid, parent, signal.SIGTSTP)
+                process.send_signal(signal.SIGTSTP)
+                event = until(
+                    lambda: os.waitid(os.P_PID, parent, os.WSTOPPED | os.WNOHANG | os.WNOWAIT),
+                    "wrapper to stop for the matching request",
+                )
+                assert event.si_status == signal.SIGTSTP, event
+                process.send_signal(signal.SIGCONT)
+                until(lambda: not stopped(pid), "forwarded continue")
             process.send_signal(signal.SIGINT)
             assert process.wait(timeout=8) == 130
             assert Path("interrupts").read_text() == "1"
@@ -180,7 +213,9 @@ def main(shim, shell):
         wrapped = root / ".shim-wrapped"
         wrapped.write_text(f'#!{shell}\nexec {script} "$@"\n')
         wrapped.chmod(0o755)
-        for name in ("shell", "foreground", "ninja", "ninja-console", "make", "no-terminal"):
+        for name in (
+            "shell", "foreground", "ninja", "ninja-console", "make", "no-terminal", "handled-stop"
+        ):
             case = root / name
             case.mkdir()
             shutil.copy2(shim, case / "shim")
@@ -191,8 +226,8 @@ def main(shim, shell):
                 shell_job(shell)
             elif name == "foreground":
                 build_terminal(["./shim", "interrupt"], shared_group=True)
-            elif name == "no-terminal":
-                no_terminal()
+            elif name in ("no-terminal", "handled-stop"):
+                no_terminal(name == "handled-stop")
             elif name == "make":
                 Path("Makefile").write_text("all:\n\t./shim interrupt\n")
                 build_terminal(["make", "-j2"], shared_group=True)
