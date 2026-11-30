@@ -1,13 +1,11 @@
+use crate::archive::Archive;
 use object::LittleEndian;
-use object::archive::{Header, MAGIC, TERMINATOR, THIN_MAGIC};
 use object::elf::{FileHeader64, SectionHeader64};
-use object::pod::from_bytes;
 use object::read::elf::{FileHeader, SectionHeader};
 use object::read::{ReadCache, ReadCacheOps, ReadRef};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io;
-use std::mem::offset_of;
 use std::os::unix::fs::FileExt;
 
 /// Bytes in a fixed-size memory buffer or an open, seekable file.
@@ -39,6 +37,18 @@ impl Artifact<'_> {
 
     pub fn read(&self, offset: u64, count: u64) -> io::Result<Vec<u8>> {
         self.read_bytes(offset, count).map(Cow::into_owned)
+    }
+
+    fn read_exact_at(&self, offset: u64, into: &mut [u8]) -> io::Result<()> {
+        self.check_range(offset, into.len() as u64)?;
+        match self {
+            Self::Bytes(bytes) => {
+                let start = offset as usize;
+                into.copy_from_slice(&bytes[start..start + into.len()]);
+                Ok(())
+            }
+            Self::File { file, .. } => file.read_exact_at(into, offset),
+        }
     }
 
     fn read_bytes(&self, offset: u64, count: u64) -> io::Result<Cow<'_, [u8]>> {
@@ -109,6 +119,7 @@ pub fn is_elf(output: &Artifact<'_>) -> io::Result<bool> {
 }
 
 /// Update every file-backed section with this name, preserving its offset and size.
+/// Compressed sections with the requested name are rejected before any edits.
 pub fn edit_elf_sections(
     output: &mut Artifact<'_>,
     name: &[u8],
@@ -167,6 +178,15 @@ fn section_ranges<'a>(data: impl ReadRef<'a>, name: &[u8]) -> io::Result<Vec<(u6
             == name
             && let Some((offset, size)) = section.file_range(endian)
         {
+            if section
+                .sh_flags(endian)
+                .contains(object::elf::SHF_COMPRESSED)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "cannot edit a compressed ELF section in place",
+                ));
+            }
             if offset > len || size > len - offset {
                 return Err(malformed());
             }
@@ -211,58 +231,30 @@ impl ReadCacheOps for PositionedFile<'_> {
 /// Zero the metadata in a regular or thin archive after validating its member layout.
 /// A write error can still leave an in-place file edit partially applied.
 pub fn normalize_archive_metadata(output: &mut Artifact<'_>) -> io::Result<()> {
-    const HEADER_SIZE: u64 = size_of::<Header>() as u64;
-    const METADATA_OFFSET: u64 = offset_of!(Header, date) as u64;
     // The date, UID, and GID fields are adjacent.
     const METADATA: &[u8; 24] = b"0           0     0     ";
-    let mut offset = MAGIC.len() as u64;
-    if output.size() < offset {
-        return Ok(());
-    }
-    // A thin archive stores its symbol and name tables, and only the headers of its members.
-    let thin = match &*output.read_bytes(0, offset)? {
-        magic if magic == MAGIC => false,
-        magic if magic == THIN_MAGIC => true,
-        _ => return Ok(()),
-    };
-
-    let malformed = || io::Error::other("the output is a malformed ar archive");
     let mut edits = Vec::new();
-    while offset < output.size() {
-        let header = output
-            .read_bytes(offset, HEADER_SIZE)
-            .map_err(|_| malformed())?;
-        let (fields, _) = from_bytes::<Header>(&header).map_err(|_| malformed())?;
-        if fields.terminator != TERMINATOR {
-            return Err(malformed());
-        }
-        let size = std::str::from_utf8(&fields.size)
-            .ok()
-            .map(|field| field.trim_end_matches(' '))
-            .filter(|field| field.as_bytes().iter().all(u8::is_ascii_digit))
-            .and_then(|size| size.parse::<u64>().ok())
-            .ok_or_else(malformed)?;
-        let table = [b"/ ".as_slice(), b"// ", b"/SYM64/ "]
-            .iter()
-            .any(|name| fields.name.starts_with(name));
-        let padded_size = if thin && !table {
-            0
-        } else {
-            size.next_multiple_of(2)
-        };
-        let payload = offset + HEADER_SIZE;
-        if padded_size > output.size() - payload {
-            return Err(malformed());
-        }
-        let old_metadata = &header[METADATA_OFFSET as usize..][..METADATA.len()];
-        // The GNU long-name table can have blank date and ownership fields.
-        let blank_names_metadata =
-            fields.name.starts_with(b"//") && old_metadata.iter().all(|&b| b == b' ');
-        if old_metadata != METADATA && !blank_names_metadata {
-            edits.try_reserve(1).map_err(io::Error::other)?;
-            edits.push(offset + METADATA_OFFSET);
-        }
-        offset = payload + padded_size;
+    if let Some(mut archive) = Archive::open(output.size(), |offset, bytes: &mut [u8]| {
+        output.read_exact_at(offset, bytes)
+    })? {
+        archive
+            .visit_headers(|header| {
+                let old = header.metadata();
+                // The GNU long-name table can have blank date and ownership fields.
+                let blank_names = header.is_name_table() && old.iter().all(|&byte| byte == b' ');
+                if old != METADATA && !blank_names {
+                    edits.try_reserve(1).map_err(io::Error::other)?;
+                    edits.push(header.metadata_offset());
+                }
+                Ok(())
+            })
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    io::Error::other("the output is a malformed ar archive")
+                } else {
+                    error
+                }
+            })?;
     }
     for offset in edits {
         output.write(offset, METADATA)?;

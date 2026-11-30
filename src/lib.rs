@@ -1,5 +1,6 @@
 //! Byte-preserving artifact edits and optional Linux executable wrapping.
 
+pub mod archive;
 pub mod artifact;
 mod byte_edits;
 pub use byte_edits::ByteEdits;
