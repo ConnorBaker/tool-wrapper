@@ -233,9 +233,9 @@ ar tv "$demo/published.a"
   directories. The caller selects a directory and passes its lease to
   `Tool::run` when descendants need to retain the lock.
 - [`artifact`](../src/artifact.rs) edits named ELF64 sections and normalizes
-  regular `ar` archive timestamps and ownership after validating the member
-  layout. These edits preserve offsets. `Artifact::rewrite` loads the whole
-  artifact and can resize a file in place or before atomic publication.
+  regular and thin `ar` archive timestamps and ownership after validating the
+  member layout. These edits preserve offsets. `Artifact::rewrite` loads the
+  whole artifact and can resize a file in place or before atomic publication.
   A rewrite of a borrowed buffer must preserve its length.
 - [`ByteEdits`](../src/byte_edits.rs) applies ordered replacements or
   insertions to a byte slice and copies the untouched ranges verbatim.

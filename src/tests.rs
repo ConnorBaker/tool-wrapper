@@ -169,3 +169,50 @@ fn archive_layout_is_validated_before_editing() {
     assert_eq!(&normalized[24..48], b"0           0     0     ");
     assert_eq!(&normalized[68..], b"ok!\n");
 }
+
+#[test]
+fn thin_archive_members_are_normalized_without_their_contents() {
+    use crate::artifact::normalize_archive_metadata;
+
+    let header = |name: &str, size: u64| {
+        format!(
+            "{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n",
+            1234, 1000, 1000, 100644
+        )
+    };
+    // A thin archive stores its tables, padded to an even size. Its members are files next to
+    // the archive, also the two whose names only begin like the name of a table.
+    for table in ["/", "//", "/SYM64/"] {
+        let mut archive = [
+            "!<thin>\n",
+            &header(table, 15),
+            "a-long-name.o/\n\n",
+            &header("/0", 4096),
+            &header("//x", 60),
+            &header("/SYM64/x", 60),
+            &header("short.o/", 3),
+        ]
+        .concat()
+        .into_bytes();
+        let original = archive.clone();
+        normalize_archive_metadata(&mut Artifact::Bytes(&mut archive)).unwrap();
+        for member in [8, 84, 144, 204, 264] {
+            assert_eq!(
+                &archive[member + 16..member + 40],
+                b"0           0     0     "
+            );
+        }
+        let unchanged = |bytes: &[u8]| {
+            [
+                &bytes[..24],
+                &bytes[48..100],
+                &bytes[124..160],
+                &bytes[184..220],
+                &bytes[244..280],
+                &bytes[304..],
+            ]
+            .concat()
+        };
+        assert_eq!(unchanged(&archive), unchanged(&original));
+    }
+}

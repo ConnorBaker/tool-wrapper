@@ -1,5 +1,5 @@
 use object::LittleEndian;
-use object::archive::{Header, MAGIC, TERMINATOR};
+use object::archive::{Header, MAGIC, TERMINATOR, THIN_MAGIC};
 use object::elf::{FileHeader64, SectionHeader64};
 use object::pod::from_bytes;
 use object::read::elf::{FileHeader, SectionHeader};
@@ -208,7 +208,7 @@ impl ReadCacheOps for PositionedFile<'_> {
     }
 }
 
-/// Zero the metadata in a regular archive after validating its member layout.
+/// Zero the metadata in a regular or thin archive after validating its member layout.
 /// A write error can still leave an in-place file edit partially applied.
 pub fn normalize_archive_metadata(output: &mut Artifact<'_>) -> io::Result<()> {
     const HEADER_SIZE: u64 = size_of::<Header>() as u64;
@@ -216,9 +216,15 @@ pub fn normalize_archive_metadata(output: &mut Artifact<'_>) -> io::Result<()> {
     // The date, UID, and GID fields are adjacent.
     const METADATA: &[u8; 24] = b"0           0     0     ";
     let mut offset = MAGIC.len() as u64;
-    if output.size() < offset || *output.read_bytes(0, offset)? != MAGIC {
+    if output.size() < offset {
         return Ok(());
     }
+    // A thin archive stores its symbol and name tables, and only the headers of its members.
+    let thin = match &*output.read_bytes(0, offset)? {
+        magic if magic == MAGIC => false,
+        magic if magic == THIN_MAGIC => true,
+        _ => return Ok(()),
+    };
 
     let malformed = || io::Error::other("the output is a malformed ar archive");
     let mut edits = Vec::new();
@@ -236,7 +242,14 @@ pub fn normalize_archive_metadata(output: &mut Artifact<'_>) -> io::Result<()> {
             .filter(|field| field.as_bytes().iter().all(u8::is_ascii_digit))
             .and_then(|size| size.parse::<u64>().ok())
             .ok_or_else(malformed)?;
-        let padded_size = size.next_multiple_of(2);
+        let table = [b"/ ".as_slice(), b"// ", b"/SYM64/ "]
+            .iter()
+            .any(|name| fields.name.starts_with(name));
+        let padded_size = if thin && !table {
+            0
+        } else {
+            size.next_multiple_of(2)
+        };
         let payload = offset + HEADER_SIZE;
         if padded_size > output.size() - payload {
             return Err(malformed());

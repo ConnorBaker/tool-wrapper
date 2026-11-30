@@ -49,8 +49,8 @@ file in a private directory on the destination filesystem.
 
 Use `tool-wrapper` with default features for byte-preserving path prefix
 maps, in-place edits to named little-endian ELF64 sections, and normalization
-of regular `ar` archive dates and ownership. The artifact APIs run on Unix and
-accept mutable byte slices or open files.
+of regular and thin `ar` archive dates and ownership. The artifact APIs run on
+Unix and accept mutable byte slices or open files.
 
 ## Tests
 
