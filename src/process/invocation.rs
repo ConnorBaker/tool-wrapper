@@ -8,12 +8,13 @@ use std::fs;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-pub(super) const IGNORE_SIGPIPE: u8 = 1 << 3;
-pub(super) static INVOCATION: AtomicU8 = AtomicU8::new(0);
+const IGNORE_SIGPIPE: u8 = 1 << 3;
+static INVOCATION: AtomicU8 = AtomicU8::new(0);
 
 #[doc(hidden)]
 pub extern "C" fn save_invocation() {
@@ -43,6 +44,32 @@ pub struct CallerState {
     pub closed_stdio: [bool; 3],
     /// Whether the caller ignored `SIGPIPE`.
     pub sigpipe_ignored: bool,
+}
+
+impl CallerState {
+    /// Restore closed standard descriptors and an ignored `SIGPIPE` at exec.
+    /// Use this for a command that inherits the caller's standard streams.
+    pub fn restore(self, command: &mut Command) {
+        if !self.sigpipe_ignored && self.closed_stdio == [false; 3] {
+            return;
+        }
+        // SAFETY: close and signal are async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                for fd in 0..=libc::STDERR_FILENO {
+                    if self.closed_stdio[fd as usize] {
+                        libc::close(fd);
+                    }
+                }
+                // Command resets SIGPIPE before calling the hook. An exec
+                // normally preserves the caller's ignored disposition.
+                if self.sigpipe_ignored && libc::signal(SIGPIPE, libc::SIG_IGN) == libc::SIG_ERR {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
 }
 
 /// Report what `wrap_tool!`'s startup hook captured. Without the hook, nothing is reported closed or ignored.

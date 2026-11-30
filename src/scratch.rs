@@ -45,77 +45,96 @@ fn descriptor_directory(dir: &File) -> PathBuf {
 impl ScratchDirectory {
     /// Acquire a scratch directory. Relative paths are anchored to the
     /// current working directory at acquisition.
-    pub fn acquire(path: PathBuf) -> Option<Self> {
+    pub fn acquire(path: PathBuf) -> io::Result<Self> {
         Self::acquire_with_marker(path, ".tool-wrapper")
     }
 
     /// Use the same marker as a previous implementation when migrating scratch directories.
-    pub fn acquire_with_marker(path: PathBuf, marker: &str) -> Option<Self> {
-        let path = absolute(path).ok()?;
+    pub fn acquire_with_marker(path: PathBuf, marker: &str) -> io::Result<Self> {
+        let path = absolute(path)?;
+        let lease = Self::lock(&path, marker).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("scratch directory {}: {error}", path.display()),
+            )
+        })?;
+        Ok(Self {
+            path,
+            lease: Some(lease),
+        })
+    }
+
+    fn lock(path: &Path, marker: &str) -> io::Result<File> {
         if Path::new(marker).file_name() != Some(marker.as_ref()) {
-            return None;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid marker name",
+            ));
         }
         let uid = rustix::process::geteuid().as_raw();
         loop {
-            match DirBuilder::new().mode(0o700).create(&path) {
+            match DirBuilder::new().mode(0o700).create(path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(_) => return None,
+                Err(error) => return Err(error),
             }
-            let dir = match open_directory(&path) {
+            let dir = match open_directory(path) {
                 Ok(dir) => dir,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
+                Err(error) => return Err(error),
             };
-            let opened = dir.metadata().ok()?;
+            let opened = dir.metadata()?;
             if opened.uid() != uid || opened.mode() & 0o777 != 0o700 {
-                return None;
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "not a private directory owned by the caller",
+                ));
             }
-            dir.lock().ok()?;
-            match fs::symlink_metadata(&path) {
+            dir.lock()?;
+            match fs::symlink_metadata(path) {
                 Ok(current) if same_file(&current, &opened) => {
                     Self::prepare(&descriptor_directory(&dir), uid, marker)?;
-                    return Some(Self {
-                        path,
-                        lease: Some(dir),
-                    });
+                    return Ok(dir);
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => return None,
+                Err(error) => return Err(error),
             }
         }
     }
 
-    fn prepare(dir: &Path, uid: u32, marker: &str) -> Option<()> {
+    fn prepare(dir: &Path, uid: u32, marker: &str) -> io::Result<()> {
         let marker_path = dir.join(marker);
-        let mut entries = fs::read_dir(dir).ok()?;
+        let mut entries = fs::read_dir(dir)?;
         match marker_path.symlink_metadata() {
             Ok(info)
                 if info.is_file() && info.uid() == uid && info.nlink() == 1 && info.len() == 0 =>
             {
                 for entry in entries {
-                    let entry = entry.ok()?;
+                    let entry = entry?;
                     if entry.file_name() != marker {
-                        if entry.file_type().ok()?.is_dir() {
-                            fs::remove_dir_all(entry.path()).ok()?;
+                        if entry.file_type()?.is_dir() {
+                            fs::remove_dir_all(entry.path())?;
                         } else {
-                            fs::remove_file(entry.path()).ok()?;
+                            fs::remove_file(entry.path())?;
                         }
                     }
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound && entries.next().is_none() => {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if entries.next().transpose()?.is_some() {
+                    return Err(io::Error::other("contains files but has no scratch marker"));
+                }
                 OpenOptions::new()
                     .write(true)
                     .mode(0o600)
                     .create_new(true)
-                    .open(marker_path)
-                    .ok()?;
+                    .open(marker_path)?;
             }
-            _ => return None,
+            Ok(_) => return Err(io::Error::other("invalid scratch marker")),
+            Err(error) => return Err(error),
         }
-        Some(())
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -146,5 +165,34 @@ impl Drop for ScratchDirectory {
         {
             eprintln!("tool wrapper: cannot remove {:?}: {error}", self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_lease_can_be_recovered_but_foreign_contents_are_preserved() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("work");
+        DirBuilder::new().mode(0o700).create(&path)?;
+        let content = path.join("output");
+        fs::write(&content, b"foreign")?;
+
+        let err = ScratchDirectory::acquire(path.clone()).err().unwrap();
+        assert!(err.to_string().contains("has no scratch marker"));
+        assert_eq!(fs::read(&content)?, b"foreign");
+
+        let marker = path.join(".tool-wrapper");
+        fs::write(&marker, b"")?;
+        let scratch = ScratchDirectory::acquire(path.clone())?;
+        assert!(!content.exists());
+        assert!(marker.is_file());
+        drop(scratch);
+        // Other tests may be spawning children when we drop the lease. Verify
+        // recovery through acquisition, which checks for and waits on holders.
+        assert_eq!(ScratchDirectory::acquire(path.clone())?.path(), path);
+        Ok(())
     }
 }

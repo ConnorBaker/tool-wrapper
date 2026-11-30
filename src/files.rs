@@ -128,11 +128,11 @@ pub(crate) fn open_nonblocking(path: impl AsRef<Path>, flags: OFlags) -> io::Res
 pub fn read_regular(path: &OsStr, remaining: &mut usize) -> io::Result<Vec<u8>> {
     let not_regular = || {
         io::Error::other(format!(
-            "input file {} is missing or not a regular file",
+            "input file {} is not a regular file",
             path.to_string_lossy()
         ))
     };
-    if !fs::metadata(path).is_ok_and(|info| info.is_file()) {
+    if !fs::metadata(path)?.is_file() {
         return Err(not_regular());
     }
     // A FIFO swapped in after metadata() must not make inspection block.

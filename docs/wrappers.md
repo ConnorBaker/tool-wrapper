@@ -95,11 +95,10 @@ can generate the executable wrapper during packaging.
 
 Call `response::visit` to inspect the effective arguments in order. Call
 `response::rewrite` to stage changed files and their ancestors and receive
-`PreparedArgs`. Apply those arguments with `Tool::with_prepared_args`. When
-inspection fails or there are no edits, the original arguments are used.
-Errors from the edit callback and staging propagate to the caller.
-Use `response::rewrite_required_until` when an inspection or encoding failure
-must abort the invocation.
+`PreparedArgs`. Apply those arguments with `Tool::with_prepared_args`. A
+successful rewrite with no edits leaves the original arguments in place.
+Inspection, encoding and staging failures return errors. The default limits
+are 15 nested levels and 64 MiB across all response reads.
 A rejected edit releases the descriptors it staged. Prepared commands retain
 their staged inputs and pass those descriptors to the tool and its descendants.
 Other commands close the staged descriptors on exec.
@@ -198,9 +197,13 @@ ar tv "$demo/published.a"
   child even if the adapter configures redirection for them. `Tool::exec`
   replaces the shim. With ordinary invocation, the executable inherits the
   caller's `SIGCHLD` and `SIGPIPE` dispositions.
-- `Tool::run` waits while forwarding cancellation signals. In a background
-  build it gives the child a new process group and forwards signals to that
-  group. In the foreground, terminal signals reach the shared group directly.
+- `Tool::run` waits while forwarding cancellation signals. A wrapper without
+  a terminal job puts the child in a new process group and forwards signals to
+  that group. It shares the caller's process group when the wrapper is the
+  foreground job or has a standard stream attached to its controlling terminal.
+  This lets the shell bring a background terminal job to the foreground. The
+  wrapper mirrors a job-control stop after receiving the stop signal and seeing
+  the child stop. Terminal signals reach the shared group directly.
   The shim forwards signals sent to its own PID to the immediate child.
   A signal sent explicitly to the shared foreground group can reach the child
   directly and again through the shim.
@@ -235,7 +238,8 @@ ar tv "$demo/published.a"
   rename when the `publish` feature is enabled.
 - [`scratch`](../src/scratch.rs) provides stable identifiers and locked scratch
   directories. The caller selects a directory and passes its lease to
-  `Tool::run` when descendants need to retain the lock.
+  `Tool::run` when descendants need to retain the lock. Acquisition reports
+  why an unusable path could not be acquired.
 - [`artifact`](../src/artifact.rs) edits named ELF64 sections and normalizes
   regular and thin `ar` archive timestamps and ownership after validating the
   member layout. These edits preserve offsets. `Artifact::rewrite` loads the

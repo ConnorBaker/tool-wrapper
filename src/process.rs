@@ -1,13 +1,12 @@
 mod invocation;
 pub use invocation::{CallerState, Invocation, caller_state, save_invocation, wrapper_main};
-use invocation::{IGNORE_SIGPIPE, INVOCATION};
 
 use crate::artifact::Artifact;
 use crate::files::{GeneratedFile, InputFiles};
 #[cfg(feature = "publish")]
 use crate::output::PendingOutput;
 use crate::scratch::ScratchDirectory;
-use libc::{SIGCHLD, SIGPIPE};
+use libc::SIGCHLD;
 use rustix::io::FdFlags;
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use std::borrow::Cow;
@@ -21,7 +20,6 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::sync::atomic::Ordering;
 
 pub type Argument = Vec<u8>;
 pub type Arguments = Vec<Argument>;
@@ -86,27 +84,13 @@ impl Tool {
     fn vendor_command(&self) -> Command {
         let mut command = Command::new(&self.vendor);
         command.arg0(&self.argv0);
-        let state = INVOCATION.load(Ordering::Relaxed);
-        if state != 0 || self.inputs.len() != 0 {
+        caller_state().restore(&mut command);
+        if self.inputs.len() != 0 {
             let inputs = self.inputs.clone();
-            // SAFETY: close, signal, and fcntl are async-signal-safe. The captured
-            // files stay open for the lifetime of the command.
+            // SAFETY: fcntl is async-signal-safe. The captured files stay open
+            // for the lifetime of the command.
             unsafe {
-                command.pre_exec(move || {
-                    for fd in 0..=libc::STDERR_FILENO {
-                        if state & (1 << fd) != 0 {
-                            libc::close(fd);
-                        }
-                    }
-                    // Command resets SIGPIPE before calling this hook. exec
-                    // normally preserves an inherited SIG_IGN disposition.
-                    if state & IGNORE_SIGPIPE != 0
-                        && libc::signal(SIGPIPE, libc::SIG_IGN) == libc::SIG_ERR
-                    {
-                        return Err(io::Error::last_os_error());
-                    }
-                    inputs.set_flags(FdFlags::empty())
-                });
+                command.pre_exec(move || inputs.set_flags(FdFlags::empty()));
             }
         }
         command
@@ -174,8 +158,8 @@ impl Tool {
     /// its own threads and subprocesses. This method waits for the direct child.
     pub fn run(&self, mut command: Command, lease: Option<&File>) -> io::Result<ExitStatus> {
         let mask = SignalMask::block()?;
-        let foreground = in_foreground();
-        if !foreground {
+        let shared_group = shares_terminal_job();
+        if !shared_group {
             command.process_group(0);
         }
         let original = mask.original;
@@ -197,21 +181,26 @@ impl Tool {
                 restore_signals(&original, &original_child)
             });
         }
-        let mut child = match command.spawn() {
+        let child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
                 return Ok(ExitStatus::from_raw(self.launch_failed(error) << 8));
             }
         };
         let pid = Pid::from_child(&child);
-        let forward = if foreground {
+        let forward = if shared_group {
             kill_process
         } else {
             kill_process_group
         };
+        let mut stopped = false;
+        let mut stop_request = None;
         loop {
-            if let Some(status) = child.try_wait()? {
+            if let Some(status) = child_status(pid, &mut stopped)? {
                 return Ok(status);
+            }
+            if stopped && let Some(signal) = stop_request.take() {
+                suspend(signal)?;
             }
             let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
             // SAFETY: the signal set is blocked and sigwaitinfo initializes info on success.
@@ -225,10 +214,26 @@ impl Tool {
             }
             // SAFETY: sigwaitinfo succeeded, so it initialized the signal information.
             let origin = unsafe { info.assume_init().si_code };
-            if let Some(signal) = Signal::from_named_raw(signal)
-                && signal != Signal::CHILD
-                && (!foreground || origin != libc::SI_KERNEL)
-            {
+            let Some(signal) = Signal::from_named_raw(signal) else {
+                continue;
+            };
+            match signal {
+                Signal::CHILD => continue,
+                Signal::TSTP | Signal::TTIN | Signal::TTOU => stop_request = Some(signal),
+                Signal::CONT => {
+                    stop_request = None;
+                    if shared_group {
+                        if let Some(status) = child_status(pid, &mut stopped)? {
+                            return Ok(status);
+                        }
+                        if !stopped {
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !shared_group || origin != libc::SI_KERNEL {
                 let _ = forward(pid, signal);
             }
         }
@@ -308,6 +313,10 @@ impl SignalMask {
                 Signal::TERM,
                 Signal::USR1,
                 Signal::USR2,
+                Signal::TSTP,
+                Signal::TTIN,
+                Signal::TTOU,
+                Signal::CONT,
                 Signal::CHILD,
             ] {
                 libc::sigaddset(&mut watched, signal.as_raw());
@@ -359,12 +368,78 @@ fn check(result: libc::c_int) -> io::Result<()> {
     }
 }
 
-fn in_foreground() -> bool {
+fn shares_terminal_job() -> bool {
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOCTTY)
         .open("/dev/tty")
-        .is_ok_and(|tty| rustix::termios::tcgetpgrp(tty) == Ok(rustix::process::getpgrp()))
+        .is_ok_and(|tty| {
+            rustix::termios::tcgetpgrp(tty) == Ok(rustix::process::getpgrp())
+                // A shell job can be foregrounded after it starts. Keep
+                // interactive streams in the shell's job process group.
+                || (0..=libc::STDERR_FILENO).any(|fd| {
+                    // SAFETY: tcgetpgrp accepts any descriptor and fails if
+                    // it is closed or this session does not control that tty.
+                    unsafe { libc::tcgetpgrp(fd) >= 0 }
+                })
+        })
+}
+
+fn child_status(pid: Pid, stopped: &mut bool) -> io::Result<Option<ExitStatus>> {
+    let mut status = 0;
+    // SAFETY: The wrapper owns reaping of this direct child. waitpid writes
+    // status only when it reports a child event.
+    let result = unsafe {
+        libc::waitpid(
+            pid.as_raw_nonzero().get(),
+            &mut status,
+            libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED,
+        )
+    };
+    if result == 0 {
+        return Ok(None);
+    }
+    check(result)?;
+    if libc::WIFSTOPPED(status) {
+        *stopped = true;
+        Ok(None)
+    } else if libc::WIFCONTINUED(status) {
+        *stopped = false;
+        Ok(None)
+    } else {
+        Ok(Some(ExitStatus::from_raw(status)))
+    }
+}
+
+fn suspend(signal: Signal) -> io::Result<()> {
+    // SAFETY: The signal is one of the catchable job-control stops. Queue
+    // it while blocked, then unblock only that signal to stop with its
+    // original number. On resume, restore the disposition and mask.
+    unsafe {
+        let signal = signal.as_raw();
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut action.sa_mask);
+        let mut original = std::mem::zeroed();
+        check(libc::sigaction(signal, &action, &mut original))?;
+        let mut only = std::mem::zeroed();
+        libc::sigemptyset(&mut only);
+        libc::sigaddset(&mut only, signal);
+        let stopped = check(libc::raise(signal)).and_then(|()| {
+            check(libc::sigprocmask(
+                libc::SIG_UNBLOCK,
+                &only,
+                std::ptr::null_mut(),
+            ))
+        });
+        let blocked = check(libc::sigprocmask(
+            libc::SIG_BLOCK,
+            &only,
+            std::ptr::null_mut(),
+        ));
+        let restored = check(libc::sigaction(signal, &original, std::ptr::null_mut()));
+        stopped.and(blocked).and(restored)
+    }
 }
 
 /// Return the exit code or reset, unblock, and re-raise the terminating

@@ -49,8 +49,7 @@ pub trait Syntax {
 
     fn encode(&self, words: &[Argument]) -> Vec<u8>;
 
-    /// Whether an edited value can round-trip through a response file. Edits
-    /// that cannot round-trip keep the original value.
+    /// Whether a word can round-trip through a response file.
     fn can_encode(&self, value: &[u8]) -> bool {
         !value.contains(&0)
     }
@@ -74,7 +73,7 @@ pub enum Kind<'a, W> {
 
 /// Limits for inspecting a command and its nested response files.
 ///
-/// By default, files can nest 15 levels with no total byte cap.
+/// By default, files can nest 15 levels and use at most 64 MiB in total.
 pub struct Limits {
     /// The outer argv has depth zero.
     pub depth: u8,
@@ -86,7 +85,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             depth: 15,
-            bytes: usize::MAX,
+            bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -120,23 +119,21 @@ pub fn visit_until<S: Syntax>(
         limits,
         files: InputFiles::default(),
         replay: false,
-        required: false,
         edit: |word: S::Word<'_>, _: &mut InputFiles| Ok(visit(word).map_continue(|()| None)),
     }
     .walk(Cow::Borrowed(args), None, 0);
     match result {
         Ok(_) => Ok(ControlFlow::Continue(())),
         Err(Error::Stopped) => Ok(ControlFlow::Break(())),
-        Err(Error::Inspect(error) | Error::Edit(error)) => Err(error),
+        Err(Error::Io(error)) => Err(error),
     }
 }
 
 /// Edit effective arguments, staging only the changed files and their ancestors.
 ///
-/// An inspection error or a command with no changes returns `Ok(None)`, letting
-/// the caller forward the original argv. Errors from the edit callback or from
-/// staging a replacement are returned to the caller. Descriptors added by the
-/// callback are retained only when its replacement is applied.
+/// A command with no changes returns `Ok(None)`. Inspection, editing and staging
+/// errors are returned to the caller. Descriptors added by the callback are
+/// retained only when its replacement is applied.
 pub fn rewrite<S: Syntax>(
     args: &[Argument],
     syntax: S,
@@ -157,48 +154,30 @@ pub fn rewrite_until<S: Syntax>(
     limits: Limits,
     edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
 ) -> io::Result<Option<PreparedArgs>> {
-    rewrite_using(args, syntax, limits, false, edit)
-}
-
-/// Like [`rewrite_until`], but return inspection errors and reject replacements
-/// that cannot be represented in the response file.
-pub fn rewrite_required_until<S: Syntax>(
-    args: &[Argument],
-    syntax: S,
-    limits: Limits,
-    edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
-) -> io::Result<Option<PreparedArgs>> {
-    rewrite_using(args, syntax, limits, true, edit)
-}
-
-fn rewrite_using<S: Syntax>(
-    args: &[Argument],
-    syntax: S,
-    limits: Limits,
-    required: bool,
-    edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
-) -> io::Result<Option<PreparedArgs>> {
     let mut walker = Walker {
         syntax,
         limits,
         files: InputFiles::default(),
         replay: true,
-        required,
         edit,
     };
     match walker.walk(Cow::Borrowed(args), None, 0) {
         Ok(Some(args)) => Ok(Some(PreparedArgs::new(args, walker.files))),
         Ok(None) | Err(Error::Stopped) => Ok(None),
-        Err(Error::Inspect(_)) if !required => Ok(None),
-        Err(Error::Inspect(error) | Error::Edit(error)) => Err(error),
+        Err(Error::Io(error)) => Err(error),
     }
 }
 
 #[derive(Debug)]
 enum Error {
-    Inspect(io::Error),
-    Edit(io::Error),
+    Io(io::Error),
     Stopped,
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
 }
 
 struct Walker<S, F> {
@@ -206,7 +185,6 @@ struct Walker<S, F> {
     limits: Limits,
     files: InputFiles,
     replay: bool,
-    required: bool,
     edit: F,
 }
 
@@ -236,36 +214,29 @@ where
                     words,
                     prefix,
                     kind,
-                } = self.syntax.next_in(tail, source).map_err(Error::Inspect)?;
+                } = self
+                    .syntax
+                    .next_in(tail, source)
+                    .map_err(|error| match source {
+                        Some(path) => file_error(path, error),
+                        None => error,
+                    })?;
                 if words == 0 || words > tail.len() {
-                    return Err(Error::Inspect(io::Error::other(
-                        "invalid response-file argument group",
-                    )));
+                    return Err(io::Error::other("invalid response-file argument group").into());
                 }
                 index += words;
                 let value = match kind {
-                    Kind::Word(word) => {
-                        match (self.edit)(word, &mut self.files).map_err(Error::Edit)? {
-                            ControlFlow::Continue(replacement) => {
-                                replacement.map(|value| (value, true))
-                            }
-                            ControlFlow::Break(()) => return Err(Error::Stopped),
+                    Kind::Word(word) => match (self.edit)(word, &mut self.files)? {
+                        ControlFlow::Continue(replacement) => {
+                            replacement.map(|value| (value, true))
                         }
-                    }
+                        ControlFlow::Break(()) => return Err(Error::Stopped),
+                    },
                     Kind::Files { paths, separator } => {
                         self.walk_paths(paths, separator, include_base, depth + 1)?
                     }
                 };
                 match value {
-                    Some((value, _)) if depth != 0 && !self.syntax.can_encode(&value) => {
-                        if self.required {
-                            return Err(Error::Edit(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "cannot represent a rewritten argument in the response file",
-                            )));
-                        }
-                        None
-                    }
                     Some((value, edited_arg)) => {
                         let word = if prefix.is_empty() {
                             value
@@ -315,7 +286,7 @@ where
                 continue;
             };
             if separator.is_some_and(|separator| value.contains(&separator)) {
-                return Err(Error::Inspect(unrepresentable_include()));
+                return Err(unrepresentable_include().into());
             }
             let range = paths.subslice_range(field).expect("field from split");
             replacement.replace(range, &value);
@@ -323,41 +294,76 @@ where
         let Some(replacement) = replacement.finish() else {
             return Ok(None);
         };
-        if include_base.is_some() && !self.syntax.can_encode(&replacement) {
-            return Err(Error::Inspect(unrepresentable_include()));
-        }
         Ok(Some((replacement, edited)))
     }
 
     fn walk_file(&mut self, path: &Path, depth: usize) -> Result<Option<Argument>, Error> {
         if depth > usize::from(self.limits.depth) {
-            return Err(Error::Inspect(io::Error::other(
-                "options files are nested too deeply",
-            )));
+            return Err(file_error(
+                path,
+                io::Error::other("options files are nested too deeply"),
+            )
+            .into());
         }
         let absolute_path;
         let path = if S::FILE_RELATIVE && path.is_relative() {
-            absolute_path = absolute(path).map_err(Error::Inspect)?;
+            absolute_path = absolute(path).map_err(|error| file_error(path, error))?;
             absolute_path.as_path()
         } else {
             path
         };
-        let contents =
-            read_regular(path.as_os_str(), &mut self.limits.bytes).map_err(Error::Inspect)?;
-        let mut words = self.syntax.decode(&contents).map_err(Error::Inspect)?;
+        let context = |error| file_error(path, error);
+        let contents = read_regular(path.as_os_str(), &mut self.limits.bytes).map_err(context)?;
+        let mut words = self.syntax.decode(&contents).map_err(context)?;
+        drop(contents);
         self.syntax
             .prepare_file(path, &mut words)
-            .map_err(Error::Inspect)?;
+            .map_err(context)?;
         let Some(words) = self.walk(Cow::Owned(words), Some(path), depth)? else {
             return Ok(None);
         };
+        if words.iter().any(|word| !self.syntax.can_encode(word)) {
+            return Err(context(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cannot represent a rewritten argument in the response file",
+            ))
+            .into());
+        }
         let contents = self.syntax.encode(&words);
-        let path = self
-            .files
-            .stage(S::STAGED_NAME, &contents)
-            .map_err(Error::Edit)?;
-        Ok(Some(path))
+        Ok(Some(
+            self.files
+                .stage(S::STAGED_NAME, &contents)
+                .map_err(context)?,
+        ))
     }
+}
+
+#[derive(Debug)]
+struct FileError {
+    path: std::path::PathBuf,
+    source: io::Error,
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "response file {:?}: {}", self.path, self.source)
+    }
+}
+
+impl std::error::Error for FileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn file_error(path: &Path, source: io::Error) -> io::Error {
+    io::Error::new(
+        source.kind(),
+        FileError {
+            path: path.into(),
+            source,
+        },
+    )
 }
 
 fn unrepresentable_include() -> io::Error {

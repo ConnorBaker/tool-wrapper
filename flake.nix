@@ -104,10 +104,30 @@
             );
 
             process =
+              let
+                supervisor = pkgs.rustPlatform.buildRustPackage (
+                  cargoArgs
+                  // {
+                    pname = "tool-wrapper-supervisor-test";
+                    cargoBuildFlags = [
+                      "--example"
+                      "supervise"
+                    ];
+                    doCheck = false;
+                    installPhase = ''
+                      mkdir -p "$out/bin"
+                      install "$(find target -path '*/release/examples/supervise' -type f -print -quit)" "$out/bin/"
+                    '';
+                  }
+                );
+              in
               pkgs.runCommand "tool-wrapper-process-check"
                 {
                   nativeBuildInputs = [
                     pkgs.binutils
+                    pkgs.gnumake
+                    pkgs.ninja
+                    pkgs.python3
                     config.packages.install-adjacent-wrapper-hook
                   ];
                 }
@@ -119,6 +139,7 @@
                     exit 1
                   fi
                   source ${./nix/tests/install-adjacent-wrapper.sh} "$wrapper" ${pkgs.runtimeShell}
+                  python3 ${./nix/tests/supervision.py} ${supervisor}/bin/supervise ${pkgs.runtimeShell}
                   touch "$out"
                 '';
           };

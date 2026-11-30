@@ -17,6 +17,9 @@ object = { version = "0.41", default-features = false, features = ["archive", "e
 rustix = { version = "1.1", features = ["fs", "process", "termios"], optional = true }
 tempfile = { version = "3.27", default-features = false, optional = true }
 
+[dev-dependencies]
+tempfile = { version = "3.27", default-features = false }
+
 [[bin]]
 name = "tool-wrapper"
 required-features = ["wrapper"]
@@ -39,4 +42,8 @@ required-features = ["wrapper"]
 
 [[example]]
 name = "stage-input"
+required-features = ["wrapper"]
+
+[[example]]
+name = "supervise"
 required-features = ["wrapper"]

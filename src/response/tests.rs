@@ -20,12 +20,14 @@ fn replace(word: &[u8], _: &mut InputFiles) -> io::Result<ControlFlow<(), Option
 
 #[test]
 fn groups_inline_and_separate_option_operands() {
-    let classify = |name: &[u8]| match name {
-        b"--output" => OptionKind::Operand,
-        b"--files" => OptionKind::Files {
-            separator: Some(b','),
-        },
-        _ => OptionKind::Plain,
+    let classify = |name: &[u8], _: Option<&[u8]>| {
+        Ok(match name {
+            b"--output" => OptionKind::Operand,
+            b"--files" => OptionKind::Files {
+                separator: Some(b','),
+            },
+            _ => OptionKind::Plain,
+        })
     };
     for (words, expected_prefix, expected_count) in [
         (
@@ -71,6 +73,14 @@ fn groups_inline_and_separate_option_operands() {
     ));
     assert_eq!(group.prefix, b"--files=");
     assert!(option_group(&[b"--output".to_vec()], classify).is_err());
+
+    let words = [b"--probe".to_vec(), b"next".to_vec()];
+    let result = option_group(&words, |name, next| {
+        assert_eq!(name, b"--probe");
+        assert_eq!(next, Some(b"next".as_slice()));
+        Err(io::Error::other("classifier failed"))
+    });
+    assert_eq!(result.err().unwrap().to_string(), "classifier failed");
 }
 
 #[test]
@@ -105,7 +115,6 @@ fn replays_changed_ancestors_and_keeps_sibling_files() {
     let mut walker = Walker {
         syntax: Gnu,
         replay: true,
-        required: false,
         limits: Limits::default(),
         edit: replace,
         files: InputFiles::default(),
@@ -132,7 +141,6 @@ fn preserves_list_separators_and_untouched_paths() {
     let mut walker = Walker {
         syntax: Gnu,
         replay: true,
-        required: false,
         limits: Limits::default(),
         edit: replace,
         files: InputFiles::default(),
@@ -149,7 +157,7 @@ fn preserves_list_separators_and_untouched_paths() {
 }
 
 #[test]
-fn rewrite_falls_back_on_inspection_errors_and_reports_edit_errors() {
+fn rewrite_reports_inspection_and_edit_errors() {
     let inner = response(b"replace");
     let args = [format!("@{}", descriptor_path(&inner)).into_bytes()];
     for limits in [
@@ -162,11 +170,8 @@ fn rewrite_falls_back_on_inspection_errors_and_reports_edit_errors() {
             bytes: 0,
         },
     ] {
-        assert!(
-            rewrite_until(&args, Gnu, limits, replace)
-                .unwrap()
-                .is_none()
-        );
+        let error = rewrite_until(&args, Gnu, limits, replace).err().unwrap();
+        assert!(error.to_string().contains(&descriptor_path(&inner)));
     }
     let error = rewrite(&args, Gnu, Limits::default(), |_, _| {
         Err(io::Error::other("edit failed"))
@@ -186,26 +191,26 @@ fn rewrite_falls_back_on_inspection_errors_and_reports_edit_errors() {
         |_| {},
     )
     .unwrap_err();
-    assert_eq!(error.to_string(), "options files are nested too deeply");
-    let error = rewrite_required_until(
-        &too_deep,
-        Gnu,
-        Limits {
-            depth: 0,
-            ..Limits::default()
-        },
-        replace,
-    )
-    .err()
-    .unwrap();
-    assert_eq!(error.to_string(), "options files are nested too deeply");
+    assert!(
+        error
+            .to_string()
+            .contains("options files are nested too deeply")
+    );
     let [malformed_arg] = too_deep;
     let args = [b"replace".to_vec(), malformed_arg];
-    assert!(
-        rewrite_until(&args, Gnu, Limits::default(), replace)
-            .unwrap()
-            .is_none()
-    );
+    let error = rewrite_until(&args, Gnu, Limits::default(), replace)
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+    let unchanged = rewrite(&args[..1], Gnu, Limits::default(), |_, _| Ok(None)).unwrap();
+    assert!(unchanged.is_none());
+
+    let args = [format!("@{}", descriptor_path(&inner)).into_bytes()];
+    let error = rewrite(&args, Gnu, Limits::default(), |_, _| Ok(Some(vec![0])))
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]
@@ -213,7 +218,6 @@ fn discards_inputs_staged_by_rejected_edits() {
     let mut walker = Walker {
         syntax: Gnu,
         replay: true,
-        required: false,
         limits: Limits::default(),
         edit: |word: &[u8], files: &mut InputFiles| {
             let path = files.stage(c"tentative-edit", word)?;
@@ -312,7 +316,6 @@ fn rebases_unchanged_relative_includes_only_when_replaying_an_edit() {
     let mut walker = Walker {
         syntax: FileRelative,
         replay: true,
-        required: false,
         limits: Limits::default(),
         edit: replace,
         files: InputFiles::default(),
