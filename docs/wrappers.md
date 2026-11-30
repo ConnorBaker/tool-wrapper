@@ -6,7 +6,11 @@ The wrapper resolves its installed path through `/proc/self/exe` and runs
 `.<name>-wrapped` beside it. Install the executable under that hidden name and
 the shim at the tool's public path. The shim passes through the original
 `argv[0]` by default. A custom adapter can call `Tool::use_installed_name` to
-supply the installed public path to the executable.
+supply the installed public path to the executable. An adapter for another
+layout, such as a shim bound over a tool in place, names the original with
+`Tool::set_vendor`. `Tool::installed_path`, `Tool::argv0` and `Tool::vendor`
+report what will be launched, and `process::caller_state` reports the closed
+standard descriptors and the `SIGPIPE` disposition the startup hook captured.
 
 For Nix packages, add `install-adjacent-wrapper-hook` from this flake to
 `nativeBuildInputs` and call `installAdjacentWrapper` with the installed

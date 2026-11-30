@@ -1,6 +1,6 @@
 mod invocation;
+pub use invocation::{CallerState, Invocation, caller_state, save_invocation, wrapper_main};
 use invocation::{IGNORE_SIGPIPE, INVOCATION};
-pub use invocation::{Invocation, save_invocation, wrapper_main};
 
 use crate::artifact::Artifact;
 use crate::files::{GeneratedFile, InputFiles};
@@ -19,9 +19,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-#[cfg(feature = "publish")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::Ordering;
 
@@ -45,6 +43,7 @@ pub struct Tool {
     pub args: Arguments,
     launcher_options: Arguments,
     argv0: OsString,
+    installed: PathBuf,
     vendor: PathBuf,
     inputs: InputFiles,
 }
@@ -113,8 +112,32 @@ impl Tool {
         command
     }
 
+    /// Pass the shim's public path to the executable as `argv[0]`.
     pub fn use_installed_name(&mut self) {
-        self.argv0 = self.vendor.with_file_name(self.name()).into_os_string();
+        self.argv0 = self.installed.clone().into_os_string();
+    }
+
+    /// The shim's public path: the directory it is installed in and the tool's name.
+    pub fn installed_path(&self) -> &Path {
+        &self.installed
+    }
+
+    /// The `argv[0]` that commands of this tool pass on: the caller's, byte for byte,
+    /// unless `use_installed_name` replaced it.
+    pub fn argv0(&self) -> &OsStr {
+        &self.argv0
+    }
+
+    /// The executable that commands of this tool launch.
+    pub fn vendor(&self) -> &Path {
+        &self.vendor
+    }
+
+    /// Launch another executable than the adjacent `.<name>-wrapped` file. Use this for
+    /// layouts that keep the original elsewhere, such as a shim bound over a tool in place.
+    /// The installed path and `argv[0]` stay as they are.
+    pub fn set_vendor(&mut self, vendor: PathBuf) {
+        self.vendor = vendor;
     }
 
     fn launch_failed(&self, error: io::Error) -> i32 {

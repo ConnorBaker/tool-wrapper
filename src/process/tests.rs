@@ -29,6 +29,7 @@ fn only_prepared_commands_inherit_staged_input() -> io::Result<()> {
         args: PROBE.map(|arg| arg.as_bytes().to_vec()).into(),
         launcher_options: Vec::new(),
         argv0: executable.clone().into_os_string(),
+        installed: executable.clone(),
         vendor: executable.clone(),
         inputs,
     };
@@ -47,4 +48,35 @@ fn only_prepared_commands_inherit_staged_input() -> io::Result<()> {
         .output()?;
     assert!(prepared.status.success(), "{prepared:?}");
     Ok(())
+}
+
+#[test]
+fn a_relocated_vendor_is_what_commands_launch() {
+    let mut tool = Tool {
+        name: Cow::Borrowed(OsStr::new("probe")),
+        args: Vec::new(),
+        launcher_options: Vec::new(),
+        argv0: OsString::from("some name"),
+        installed: PathBuf::from("/adjacent/probe"),
+        vendor: PathBuf::from("/adjacent/.probe-wrapped"),
+        inputs: InputFiles::default(),
+    };
+    assert_eq!(tool.vendor(), Path::new("/adjacent/.probe-wrapped"));
+    assert_eq!(tool.installed_path(), Path::new("/adjacent/probe"));
+    assert_eq!(tool.argv0(), OsStr::new("some name"));
+    tool.set_vendor(PathBuf::from("/elsewhere/original"));
+    assert_eq!(
+        tool.command(&[]).get_program(),
+        OsStr::new("/elsewhere/original")
+    );
+    // The installed name is the shim's, wherever the original is kept.
+    tool.use_installed_name();
+    assert_eq!(tool.argv0(), OsStr::new("/adjacent/probe"));
+    assert_eq!(
+        caller_state(),
+        CallerState {
+            closed_stdio: [false; 3],
+            sigpipe_ignored: false
+        }
+    );
 }

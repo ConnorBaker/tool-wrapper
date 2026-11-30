@@ -34,6 +34,26 @@ pub extern "C" fn save_invocation() {
     INVOCATION.store(state, Ordering::Relaxed);
 }
 
+/// The caller's state that the Rust runtime changes before `main`, as the startup hook saw it.
+/// Everything else (other dispositions, the signal mask, umask, limits) is still the caller's
+/// and can be read with the usual system calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallerState {
+    /// Whether descriptor 0, 1 or 2 was closed when the wrapper started.
+    pub closed_stdio: [bool; 3],
+    /// Whether the caller ignored `SIGPIPE`.
+    pub sigpipe_ignored: bool,
+}
+
+/// Report what `wrap_tool!`'s startup hook captured. Without the hook, nothing is reported closed or ignored.
+pub fn caller_state() -> CallerState {
+    let state = INVOCATION.load(Ordering::Relaxed);
+    CallerState {
+        closed_stdio: [0, 1, 2].map(|fd| state & (1 << fd) != 0),
+        sigpipe_ignored: state & IGNORE_SIGPIPE != 0,
+    }
+}
+
 impl Tool {
     fn new(
         executable: &Path,
@@ -57,6 +77,7 @@ impl Tool {
         wrapped_name.push("-wrapped");
         let vendor = executable.with_file_name(wrapped_name);
         Ok(Self {
+            installed: executable.with_file_name(&name),
             name,
             args: args.map(OsStringExt::into_vec).collect(),
             launcher_options,
