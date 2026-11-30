@@ -208,52 +208,41 @@ where
         let mut index = 0;
         while index < args.len() {
             let checkpoint = self.files.len();
-            let replacement = {
+            let (word, edited_arg) = {
                 let tail = &args[index..];
-                let Group {
-                    words,
-                    prefix,
-                    kind,
-                } = self
+                let group = self
                     .syntax
                     .next_in(tail, source)
                     .map_err(|error| match source {
                         Some(path) => file_error(path, error),
                         None => error,
                     })?;
-                if words == 0 || words > tail.len() {
+                if group.words == 0 || group.words > tail.len() {
                     return Err(io::Error::other("invalid response-file argument group").into());
                 }
-                index += words;
-                let value = match kind {
-                    Kind::Word(word) => match (self.edit)(word, &mut self.files)? {
-                        ControlFlow::Continue(replacement) => {
-                            replacement.map(|value| (value, true))
-                        }
-                        ControlFlow::Break(()) => return Err(Error::Stopped),
-                    },
+                index += group.words;
+                let replacement = match group.kind {
+                    Kind::Word(word) => (self.edit)(word, &mut self.files)?
+                        .continue_value()
+                        .ok_or(Error::Stopped)?
+                        .map(|word| (word, true)),
                     Kind::Files { paths, separator } => {
                         self.walk_paths(paths, separator, include_base, depth + 1)?
                     }
                 };
-                match value {
-                    Some((value, edited_arg)) => {
-                        let word = if prefix.is_empty() {
-                            value
-                        } else {
-                            [prefix, &value].concat()
-                        };
-                        Some((word, edited_arg))
-                    }
-                    None => None,
-                }
+                let Some((value, edited_arg)) = replacement else {
+                    self.files.truncate(checkpoint);
+                    continue;
+                };
+                let word = if group.prefix.is_empty() {
+                    value
+                } else {
+                    [group.prefix, &value].concat()
+                };
+                (word, edited_arg)
             };
-            if let Some((word, edited_arg)) = replacement {
-                args.to_mut()[index - 1] = word;
-                edited |= edited_arg;
-            } else {
-                self.files.truncate(checkpoint);
-            }
+            args.to_mut()[index - 1] = word;
+            edited |= edited_arg;
         }
         Ok(edited.then(|| args.into_owned()))
     }
@@ -291,10 +280,7 @@ where
             let range = paths.subslice_range(field).expect("field from split");
             replacement.replace(range, &value);
         }
-        let Some(replacement) = replacement.finish() else {
-            return Ok(None);
-        };
-        Ok(Some((replacement, edited)))
+        Ok(replacement.finish().map(|value| (value, edited)))
     }
 
     fn walk_file(&mut self, path: &Path, depth: usize) -> Result<Option<Argument>, Error> {

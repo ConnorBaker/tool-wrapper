@@ -4,6 +4,7 @@ use std::{env, fs, os::unix::ffi::OsStringExt};
 const PROBE: [&str; 2] = ["--exact", "process::tests::probe_staged_input"];
 const STAGED_PATH: &str = "TOOL_WRAPPER_TEST_STAGED_PATH";
 const EXPECT_STAGED: &str = "TOOL_WRAPPER_TEST_EXPECT_STAGED";
+const INSTALLED: &str = "/adjacent/probe";
 
 #[test]
 fn probe_staged_input() -> io::Result<()> {
@@ -15,24 +16,30 @@ fn probe_staged_input() -> io::Result<()> {
     assert_eq!(present, env::var_os(EXPECT_STAGED).is_some());
     if present {
         assert_eq!(fs::read(path)?, b"staged input");
+        let argv0 = env::args_os().next().unwrap();
+        assert_eq!(argv0, OsStr::new(INSTALLED));
     }
     Ok(())
 }
 
 #[test]
-fn only_prepared_commands_inherit_staged_input() -> io::Result<()> {
+fn the_relocated_vendor_inherits_the_installed_name_and_staged_input() -> io::Result<()> {
     let mut inputs = InputFiles::default();
     let path = OsString::from_vec(inputs.stage(c"descriptor-isolation", b"staged input")?);
     let executable = env::current_exe()?;
-    let tool = Tool {
+    let mut tool = Tool {
         name: Cow::Borrowed(OsStr::new("probe")),
         args: PROBE.map(|arg| arg.as_bytes().to_vec()).into(),
         launcher_options: Vec::new(),
-        argv0: executable.clone().into_os_string(),
-        installed: executable.clone(),
-        vendor: executable.clone(),
+        argv0: OsString::from("some name"),
+        installed: PathBuf::from(INSTALLED),
+        vendor: PathBuf::from("/adjacent/.probe-wrapped"),
         inputs,
     };
+    tool.set_vendor(executable.clone());
+    assert_eq!(tool.installed_path(), Path::new(INSTALLED));
+    assert_eq!(tool.argv0(), OsStr::new("some name"));
+    tool.use_installed_name();
     let mut prepared = tool.command(&tool.args);
     // The command owns the staged input even after the Tool is dropped.
     drop(tool);
@@ -48,35 +55,4 @@ fn only_prepared_commands_inherit_staged_input() -> io::Result<()> {
         .output()?;
     assert!(prepared.status.success(), "{prepared:?}");
     Ok(())
-}
-
-#[test]
-fn a_relocated_vendor_is_what_commands_launch() {
-    let mut tool = Tool {
-        name: Cow::Borrowed(OsStr::new("probe")),
-        args: Vec::new(),
-        launcher_options: Vec::new(),
-        argv0: OsString::from("some name"),
-        installed: PathBuf::from("/adjacent/probe"),
-        vendor: PathBuf::from("/adjacent/.probe-wrapped"),
-        inputs: InputFiles::default(),
-    };
-    assert_eq!(tool.vendor(), Path::new("/adjacent/.probe-wrapped"));
-    assert_eq!(tool.installed_path(), Path::new("/adjacent/probe"));
-    assert_eq!(tool.argv0(), OsStr::new("some name"));
-    tool.set_vendor(PathBuf::from("/elsewhere/original"));
-    assert_eq!(
-        tool.command(&[]).get_program(),
-        OsStr::new("/elsewhere/original")
-    );
-    // The installed name is the shim's, wherever the original is kept.
-    tool.use_installed_name();
-    assert_eq!(tool.argv0(), OsStr::new("/adjacent/probe"));
-    assert_eq!(
-        caller_state(),
-        CallerState {
-            closed_stdio: [false; 3],
-            sigpipe_ignored: false
-        }
-    );
 }

@@ -1,5 +1,5 @@
 use crate::ByteEdits;
-use crate::artifact::{Artifact, edit_elf_sections};
+use crate::artifact::{Artifact, edit_elf_sections, normalize_archive_metadata};
 use crate::nix_store::{StoreHash, blank_store_hashes, contains_store_hash_candidate};
 use std::path::Path;
 
@@ -194,15 +194,30 @@ fn elf_file_edits_respect_size_and_preserve_the_callers_seek_offset() -> std::io
     Ok(())
 }
 
+fn ar_header(name: &str, size: usize) -> String {
+    format!(
+        "{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n",
+        1234, 1000, 1000, 100644
+    )
+}
+
+fn assert_normalized(mut archive: Vec<u8>, headers: &[usize]) {
+    let mut expected = archive.clone();
+    for &offset in headers {
+        expected[offset + 16..offset + 40].copy_from_slice(b"0           0     0     ");
+    }
+    normalize_archive_metadata(&mut Artifact::Bytes(&mut archive)).unwrap();
+    assert_eq!(archive, expected);
+}
+
 #[test]
 fn archive_layout_is_validated_before_editing() {
-    use crate::artifact::normalize_archive_metadata;
-
-    let header = format!(
-        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-        "member/", 1234, 1000, 1000, 644, 3,
-    );
-    let valid = [b"!<arch>\n".as_slice(), header.as_bytes(), b"ok!\n"].concat();
+    let valid = [
+        b"!<arch>\n".as_slice(),
+        ar_header("member/", 3).as_bytes(),
+        b"ok!\n",
+    ]
+    .concat();
     for original in [
         valid[..valid.len() - 1].to_vec(),
         [valid.as_slice(), b"truncated"].concat(),
@@ -212,99 +227,42 @@ fn archive_layout_is_validated_before_editing() {
         assert_eq!(malformed, original);
     }
 
-    let mut normalized = valid;
-    normalize_archive_metadata(&mut Artifact::Bytes(&mut normalized)).unwrap();
-    assert_eq!(&normalized[24..48], b"0           0     0     ");
-    assert_eq!(&normalized[68..], b"ok!\n");
+    assert_normalized(valid, &[8]);
 }
 
 #[test]
 fn thin_archive_members_are_normalized_without_their_contents() {
-    use crate::artifact::normalize_archive_metadata;
-
-    let header = |name: &str, size: u64| {
-        format!(
-            "{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n",
-            1234, 1000, 1000, 100644
-        )
-    };
-    // A thin archive stores its tables, padded to an even size. Its members are files next to
-    // the archive, also the two whose names only begin like the name of a table.
-    for table in ["/", "//", "/SYM64/"] {
-        let mut archive = [
-            "!<thin>\n",
-            &header(table, 15),
-            "a-long-name.o/\n\n",
-            &header("/0", 4096),
-            &header("//x", 60),
-            &header("/SYM64/x", 60),
-            &header("short.o/", 3),
-        ]
-        .concat()
-        .into_bytes();
-        let original = archive.clone();
-        normalize_archive_metadata(&mut Artifact::Bytes(&mut archive)).unwrap();
-        for member in [8, 84, 144, 204, 264] {
-            assert_eq!(
-                &archive[member + 16..member + 40],
-                b"0           0     0     "
-            );
+    for kind in ["/", "//", "/SYM64/"] {
+        // The first table has one pad byte. The second table is already even.
+        for (size, stored) in [(15, "a-long-name.o/\n\n"), (14, "even-name.o/\n\n")] {
+            let mut archive = b"!<thin>\n".to_vec();
+            let mut headers = vec![archive.len()];
+            archive.extend(ar_header(kind, size).bytes());
+            archive.extend(stored.bytes());
+            // Names beginning like tables are ordinary external members.
+            for (name, size) in [("/0", 4096), ("//x", 60), ("/SYM64/x", 60), ("short.o/", 3)] {
+                headers.push(archive.len());
+                archive.extend(ar_header(name, size).bytes());
+            }
+            assert_normalized(archive, &headers);
         }
-        let unchanged = |bytes: &[u8]| {
-            [
-                &bytes[..24],
-                &bytes[48..100],
-                &bytes[124..160],
-                &bytes[184..220],
-                &bytes[244..280],
-                &bytes[304..],
-            ]
-            .concat()
-        };
-        assert_eq!(unchanged(&archive), unchanged(&original));
     }
-}
-
-#[test]
-fn an_even_sized_thin_archive_table_has_no_padding() {
-    use crate::artifact::normalize_archive_metadata;
-
-    let table = b"even-name.o/\n\n";
-    let header = |name: &str, size: usize| {
-        format!(
-            "{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n",
-            1, 2, 3, 100644
-        )
-    };
-    let mut archive = b"!<thin>\n".to_vec();
-    archive.extend_from_slice(header("//", table.len()).as_bytes());
-    archive.extend_from_slice(table);
-    let member = archive.len();
-    archive.extend_from_slice(header("/0", 123).as_bytes());
-    let mut expected = archive.clone();
-    for offset in [8, member] {
-        expected[offset + 16..offset + 40].copy_from_slice(b"0           0     0     ");
-    }
-
-    normalize_archive_metadata(&mut Artifact::Bytes(&mut archive)).unwrap();
-    assert_eq!(archive, expected);
 }
 
 #[test]
 fn thin_paths_resolve_inline_names_and_coalesce_repeated_references() {
     use crate::archive::Archive;
 
-    let header = |name: &str, size: usize| format!("{name:<16}{:<32}{size:<10}`\n", "0");
     let long = b"dir/long_object_name.o/\n";
     let mut data = b"!<thin>\n".to_vec();
-    data.extend(header("/", 200).bytes());
+    data.extend(ar_header("/", 200).bytes());
     let symbols = data.len()..data.len() + 200;
     data.resize(symbols.end, 0);
-    data.extend(header("//", long.len()).bytes());
+    data.extend(ar_header("//", long.len()).bytes());
     data.extend(long);
     assert!(data.len().is_multiple_of(2));
     for name in ["a/b/", "/0", "/0"] {
-        data.extend(header(name, 100).bytes());
+        data.extend(ar_header(name, 100).bytes());
     }
     let mut archive = Archive::open(data.len() as u64, |offset, into: &mut [u8]| {
         let offset = offset as usize;

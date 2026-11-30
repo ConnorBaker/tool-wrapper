@@ -39,10 +39,6 @@ fn open_directory(at: impl AsFd, path: &Path) -> io::Result<File> {
     Ok(retry_on_intr(|| openat(&at, path, flags, Mode::empty()))?.into())
 }
 
-fn descriptor_directory(dir: &File) -> PathBuf {
-    PathBuf::from(descriptor_path(dir))
-}
-
 impl ScratchDirectory {
     /// Acquire a scratch directory. Relative paths are anchored to the
     /// current working directory at acquisition.
@@ -94,7 +90,7 @@ impl ScratchDirectory {
             dir.lock()?;
             match fs::symlink_metadata(path) {
                 Ok(current) if same_file(&current, &opened) => {
-                    Self::prepare(&descriptor_directory(&dir), uid, marker)?;
+                    Self::prepare(&dir, uid, marker)?;
                     return Ok(dir);
                 }
                 Ok(_) => {}
@@ -104,7 +100,8 @@ impl ScratchDirectory {
         }
     }
 
-    fn prepare(dir: &Path, uid: u32, marker: &str) -> io::Result<()> {
+    fn prepare(dir: &File, uid: u32, marker: &str) -> io::Result<()> {
+        let dir = PathBuf::from(descriptor_path(dir));
         let marker_path = dir.join(marker);
         let mut entries = fs::read_dir(dir)?;
         match marker_path.symlink_metadata() {

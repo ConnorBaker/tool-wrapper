@@ -73,15 +73,15 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
         mut visit: impl FnMut(&MemberHeader<'_>) -> io::Result<ControlFlow<()>>,
     ) -> io::Result<ControlFlow<()>> {
         let mut offset = MAGIC_SIZE;
+        let mut bytes = [0; HEADER_SIZE as usize];
         while offset < self.size {
             if self.size - offset < HEADER_SIZE {
                 return Err(malformed());
             }
-            let mut bytes = [0; HEADER_SIZE as usize];
             (self.read)(offset, &mut bytes)?;
             let (fields, _) = from_bytes::<Header>(&bytes).map_err(|_| malformed())?;
             let digits = fields.size.trim_ascii_end();
-            if fields.terminator != TERMINATOR || !digits.iter().all(u8::is_ascii_digit) {
+            if fields.terminator != TERMINATOR || !digits.first().is_some_and(u8::is_ascii_digit) {
                 return Err(malformed());
             }
             let size: u64 = std::str::from_utf8(digits)
@@ -98,13 +98,12 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
             if stored > self.size - payload {
                 return Err(malformed());
             }
-            if visit(&MemberHeader {
+            let header = MemberHeader {
                 offset,
                 fields,
                 size,
-            })?
-            .is_break()
-            {
+            };
+            if visit(&header)?.is_break() {
                 return Ok(ControlFlow::Break(()));
             }
             offset = payload + stored;
@@ -130,12 +129,10 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
             match raw {
                 b"/" | b"/SYM64/" => {}
                 b"//" => {
-                    if table
-                        .replace((header.offset + HEADER_SIZE, header.size))
-                        .is_some()
-                    {
+                    if table.is_some() {
                         return Err(malformed());
                     }
+                    table = Some((header.offset + HEADER_SIZE, header.size));
                 }
                 _ if raw.starts_with(b"#1/") => return Err(malformed()),
                 [b'/', rest @ ..] if table.is_none() || !rest.iter().all(u8::is_ascii_digit) => {
@@ -157,11 +154,8 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
         }
         let cache = read_cache(self.size, &mut self.read);
         let archive = ArchiveFile::parse(&cache).map_err(|_| malformed())?;
-        let table = table
-            .map(|(start, size)| cache.read_bytes_at(start, size))
-            .transpose()
-            .map_err(|_| malformed())?
-            .unwrap_or_default();
+        let (start, size) = table.unwrap_or((0, 0));
+        let table = cache.read_bytes_at(start, size).map_err(|_| malformed())?;
         for offset in members {
             let member = archive
                 .member(ArchiveOffset(offset))

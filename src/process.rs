@@ -27,8 +27,8 @@ pub type Arguments = Vec<Argument>;
 
 /// Replacement arguments and the files they refer to.
 pub struct PreparedArgs {
-    args: Arguments,
-    inputs: InputFiles,
+    pub(crate) args: Arguments,
+    pub(crate) inputs: InputFiles,
 }
 
 impl PreparedArgs {

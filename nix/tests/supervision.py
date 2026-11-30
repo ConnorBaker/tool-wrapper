@@ -1,7 +1,6 @@
-import errno
+from contextlib import closing, suppress
 import os
 from pathlib import Path
-import pty
 import select
 import shlex
 import shutil
@@ -11,18 +10,19 @@ import sys
 import tempfile
 import time
 
+TIMEOUT = 8
+PROBES = (signal.SIGUSR1, signal.SIGUSR2)
+PROBE_BITS = sum(1 << (signum - 1) for signum in PROBES)
+
 
 def vendor(mode):
-    interrupted = []
-
-    def record_interrupt(signum, _frame):
-        interrupted.append(signum)
-
     def handle_once(signum, _frame):
         signal.signal(signum, signal.SIG_DFL)
         Path("handled").touch()
 
-    signal.signal(signal.SIGINT, record_interrupt)
+    watched = {signal.SIGINT, *PROBES}
+    if mode != "read":
+        signal.pthread_sigmask(signal.SIG_BLOCK, watched)
     if mode == "handle-stop":
         signal.signal(signal.SIGTSTP, handle_once)
     pid, parent = os.getpid(), os.getppid()
@@ -34,14 +34,18 @@ def vendor(mode):
         sys.stdout.buffer.write(b"received:" + sys.stdin.buffer.readline())
         sys.stdout.buffer.flush()
         return
-    until(lambda: interrupted, "vendor interrupt")
-    time.sleep(0.2)
-    Path("interrupts").write_text(str(len(interrupted)))
-    sys.exit(130)
+    count = 0
+    while event := signal.sigtimedwait(watched, TIMEOUT):
+        if event.si_signo == signal.SIGINT:
+            count += 1
+            Path("interrupts").write_text(str(count))
+        elif event.si_signo == signal.SIGUSR1 and count:
+            sys.exit(130)
+    raise AssertionError("vendor timed out waiting for a signal")
 
 
 def until(condition, description):
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + TIMEOUT
     while time.monotonic() < deadline:
         if result := condition():
             return result
@@ -60,69 +64,55 @@ def stopped(pid):
 
 class Terminal:
     def __init__(self, args, **env):
-        self.pid, self.fd = pty.fork()
-        if self.pid == 0:
-            os.execvpe(args[0], args, os.environ | env)
+        self.fd, slave = os.openpty()
+        try:
+            # This single-threaded driver starts a fresh session on the slave.
+            self.command = subprocess.Popen(
+                args, pass_fds=(slave,), preexec_fn=lambda: os.login_tty(slave), env=os.environ | env
+            )
+        except BaseException:
+            os.close(self.fd)
+            raise
+        finally:
+            os.close(slave)
         self.output = b""
-        self.status = None
         self.wrapper = None
 
     def child(self):
         pid, parent, group, parent_group = child()
-        if parent != self.pid:
-            self.wrapper = os.pidfd_open(parent)
+        self.wrapper = os.pidfd_open(parent)
         return pid, parent, group, parent_group
 
     def send(self, data):
         os.write(self.fd, data)
 
     def read(self, expected):
-        def receive():
-            if select.select([self.fd], [], [], 0.05)[0]:
-                try:
-                    self.output += os.read(self.fd, 4096)
-                except OSError as error:
-                    if error.errno != errno.EIO:
-                        raise
-            if expected in self.output:
-                self.output = self.output.split(expected, 1)[1]
-                return True
-            return False
-
-        until(receive, repr(expected))
-
-    def wait(self):
-        def reap():
-            pid, status = os.waitpid(self.pid, os.WNOHANG)
-            if pid:
-                self.status = os.waitstatus_to_exitcode(status)
-                return True
-            return False
-
-        until(reap, "terminal command to exit")
-        return self.status
+        deadline = time.monotonic() + TIMEOUT
+        while expected not in self.output:
+            left = max(0, deadline - time.monotonic())
+            assert left and select.select([self.fd], [], [], left)[0], (expected, self.output)
+            data = os.read(self.fd, 4096)
+            if not data:
+                raise EOFError((expected, self.output))
+            self.output += data
+        self.output = self.output.split(expected, 1)[1]
 
     def close(self):
         os.close(self.fd)
         if self.wrapper is not None:
-            if self.status is None:
-                try:
-                    signal.pidfd_send_signal(self.wrapper, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            with suppress(ProcessLookupError):
+                signal.pidfd_send_signal(self.wrapper, signal.SIGKILL)
             os.close(self.wrapper)
-        if self.status is None:
-            os.kill(self.pid, signal.SIGKILL)
-            os.waitpid(self.pid, 0)
+        self.command.kill()
+        self.command.wait(timeout=TIMEOUT)
 
 
 def shell_job(shell):
-    terminal = Terminal(
+    with closing(Terminal(
         [shell, "--noprofile", "--norc", "-i"], PS1="test-prompt> ", HISTFILE="/dev/null"
-    )
-    try:
+    )) as terminal:
         terminal.read(b"test-prompt> ")
-        terminal.send(b"./shim read &\n")
+        terminal.send(b"../shim read &\n")
         pid, parent, group, parent_group = terminal.child()
         assert group == parent_group, (group, parent_group)
         until(lambda: stopped(pid) and stopped(parent), "background read to stop the job")
@@ -140,45 +130,54 @@ def shell_job(shell):
         terminal.send(b"test-input\n")
         terminal.read(b"received:test-input")
         terminal.send(b"exit\n")
-        assert terminal.wait() == 0, terminal.output
-    finally:
-        terminal.close()
+        assert terminal.command.wait(timeout=TIMEOUT) == 0, terminal.output
+
+
+def finish_interrupt(send_signal):
+    # A round trip through the supervisor lets it process the interrupt before
+    # the vendor exits. Linux prioritizes pending INT ahead of USR1.
+    until(Path("interrupts").exists, "vendor to receive SIGINT")
+    send_signal(signal.SIGUSR1)
 
 
 def build_terminal(args, shared_group):
-    terminal = Terminal(args)
-    try:
+    with closing(Terminal(args)) as terminal:
         _, _, group, parent_group = terminal.child()
         assert (group == parent_group) == shared_group, (group, parent_group)
         terminal.send(b"\x03")
-        assert terminal.wait() != 0, terminal.output
+        finish_interrupt(lambda signum: signal.pidfd_send_signal(terminal.wrapper, signum))
+        assert terminal.command.wait(timeout=TIMEOUT) != 0, terminal.output
         assert Path("interrupts").read_text() == "1"
-    finally:
-        terminal.close()
+
+
+def pending_probes(pid):
+    status = Path(f"/proc/{pid}/status").read_text()
+    return int(status.split("ShdPnd:\t", 1)[1].splitlines()[0], 16) & PROBE_BITS
 
 
 def child_only_stop(pid, parent, signum):
     os.kill(pid, signum)
     until(lambda: stopped(pid), "child-only stop")
-    for _ in range(10):
+    # While stopped, the vendor cannot consume these signals. Forwarding both
+    # requires the wrapper to poll the child's status between the two sends.
+    for probe in PROBES:
+        os.kill(parent, probe)
+
+    def both_forwarded():
         event = os.waitid(os.P_PID, parent, os.WSTOPPED | os.WNOHANG | os.WNOWAIT)
         assert event is None, event
-        time.sleep(0.02)
+        return pending_probes(pid) == PROBE_BITS
+
+    until(both_forwarded, "wrapper to forward both signals while the child is stopped")
 
 
 def no_terminal(handled):
-    if handled:
-        # A parent in another group in the same session keeps TSTP effective.
-        options = dict(
-            process_group=0,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    else:
-        options = dict(start_new_session=True)
     mode = "handle-stop" if handled else "interrupt"
-    with subprocess.Popen(["./shim", mode], **options) as process:
+    # A parent in another group in the same session keeps TSTP effective.
+    with subprocess.Popen(
+        ["../shim", mode], start_new_session=not handled, process_group=0 if handled else None,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ) as process:
         try:
             pid, parent, group, parent_group = child()
             assert parent == process.pid and group != parent_group
@@ -188,7 +187,7 @@ def no_terminal(handled):
             child_only_stop(pid, parent, signal.SIGSTOP)
             os.kill(pid, signal.SIGCONT)
             if handled:
-                until(lambda: not stopped(pid), "child to resume")
+                until(lambda: not pending_probes(pid), "resumed vendor to consume both signals")
                 child_only_stop(pid, parent, signal.SIGTSTP)
                 process.send_signal(signal.SIGTSTP)
                 event = until(
@@ -197,9 +196,10 @@ def no_terminal(handled):
                 )
                 assert event.si_status == signal.SIGTSTP, event
                 process.send_signal(signal.SIGCONT)
-                until(lambda: not stopped(pid), "forwarded continue")
+            until(lambda: not pending_probes(pid), "continued vendor to consume both signals")
             process.send_signal(signal.SIGINT)
-            assert process.wait(timeout=8) == 130
+            finish_interrupt(process.send_signal)
+            assert process.wait(timeout=TIMEOUT) == 130
             assert Path("interrupts").read_text() == "1"
         finally:
             if process.poll() is None:
@@ -209,32 +209,31 @@ def no_terminal(handled):
 def main(shim, shell):
     with tempfile.TemporaryDirectory(prefix="supervision-") as directory:
         root = Path(directory)
-        script = " ".join(map(shlex.quote, [sys.executable, __file__, "--vendor"]))
+        script = shlex.join([sys.executable, __file__, "--vendor"])
         wrapped = root / ".shim-wrapped"
         wrapped.write_text(f'#!{shell}\nexec {script} "$@"\n')
         wrapped.chmod(0o755)
+        shutil.copy2(shim, root / "shim")
         for name in (
             "shell", "foreground", "ninja", "ninja-console", "make", "no-terminal", "handled-stop"
         ):
             case = root / name
             case.mkdir()
-            shutil.copy2(shim, case / "shim")
-            (case / ".shim-wrapped").symlink_to(wrapped)
             os.chdir(case)
             print(f"supervision: {name}", flush=True)
             if name == "shell":
                 shell_job(shell)
             elif name == "foreground":
-                build_terminal(["./shim", "interrupt"], shared_group=True)
+                build_terminal(["../shim", "interrupt"], shared_group=True)
             elif name in ("no-terminal", "handled-stop"):
                 no_terminal(name == "handled-stop")
             elif name == "make":
-                Path("Makefile").write_text("all:\n\t./shim interrupt\n")
+                Path("Makefile").write_text("all:\n\t../shim interrupt\n")
                 build_terminal(["make", "-j2"], shared_group=True)
             else:
                 pool = "  pool = console\n" if name == "ninja-console" else ""
                 Path("build.ninja").write_text(
-                    f"rule wrapped\n  command = ./shim interrupt\n{pool}"
+                    f"rule wrapped\n  command = ../shim interrupt\n{pool}"
                     "build all: wrapped\n"
                 )
                 build_terminal(["ninja"], shared_group=bool(pool))

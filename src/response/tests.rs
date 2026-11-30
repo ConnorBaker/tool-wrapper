@@ -7,6 +7,10 @@ fn response(text: &[u8]) -> File {
     anonymous_input(c"test-response", text).unwrap()
 }
 
+fn reference(file: &File) -> Argument {
+    format!("@{}", descriptor_path(file)).into_bytes()
+}
+
 fn arguments(file: &[u8]) -> Arguments {
     Gnu.decode(&fs::read(OsStr::from_bytes(file)).unwrap())
         .unwrap()
@@ -113,14 +117,10 @@ fn groups_inline_and_separate_option_operands() {
 fn replays_changed_ancestors_and_keeps_sibling_files() {
     let inner = response(b"replace 'opaque # value' raw-\xff");
     let sibling = response(b"unchanged");
-    let inner_arg = format!("@{}", descriptor_path(&inner)).into_bytes();
-    let sibling_arg = format!("@{}", descriptor_path(&sibling)).into_bytes();
+    let inner_arg = reference(&inner);
+    let sibling_arg = reference(&sibling);
     let outer = response(&[&inner_arg[..], b" ", &sibling_arg].concat());
-    let args = vec![
-        b"before".to_vec(),
-        format!("@{}", descriptor_path(&outer)).into_bytes(),
-        b"after".to_vec(),
-    ];
+    let args = vec![b"before".to_vec(), reference(&outer), b"after".to_vec()];
     let mut visited = Vec::new();
     visit(&args, Gnu, Limits::default(), |word| {
         visited.push(word.to_vec())
@@ -138,14 +138,10 @@ fn replays_changed_ancestors_and_keeps_sibling_files() {
         ]
     );
 
-    let mut walker = Walker {
-        syntax: Gnu,
-        replay: true,
-        limits: Limits::default(),
-        edit: replace,
-        files: InputFiles::default(),
-    };
-    let replayed = walker.walk(Cow::Borrowed(&args), None, 0).unwrap().unwrap();
+    let prepared = rewrite_until(&args, Gnu, Limits::default(), replace)
+        .unwrap()
+        .unwrap();
+    let replayed = &prepared.args;
     assert_eq!((&replayed[0], &replayed[2]), (&args[0], &args[2]));
     assert_ne!(replayed[1], args[1]);
     let outer_words = arguments(replayed[1].strip_prefix(b"@").unwrap());
@@ -185,20 +181,14 @@ fn preserves_list_separators_and_untouched_paths() {
 #[test]
 fn rewrite_reports_inspection_and_edit_errors() {
     let inner = response(b"replace");
-    let args = [format!("@{}", descriptor_path(&inner)).into_bytes()];
-    for limits in [
-        Limits {
-            depth: 0,
-            bytes: usize::MAX,
-        },
-        Limits {
-            depth: 15,
-            bytes: 0,
-        },
-    ] {
-        let error = rewrite_until(&args, Gnu, limits, replace).err().unwrap();
-        assert!(error.to_string().contains(&descriptor_path(&inner)));
-    }
+    let args = [reference(&inner)];
+    let no_bytes = Limits {
+        bytes: 0,
+        ..Limits::default()
+    };
+    let error = rewrite_until(&args, Gnu, no_bytes, replace).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    assert!(error.to_string().contains(&descriptor_path(&inner)));
     let error = rewrite(&args, Gnu, Limits::default(), |_, _| {
         Err(io::Error::other("edit failed"))
     })
@@ -206,33 +196,25 @@ fn rewrite_reports_inspection_and_edit_errors() {
     .unwrap();
     assert_eq!(error.to_string(), "edit failed");
     let malformed = response(br#""ambiguous\q""#);
-    let too_deep = [format!("@{}", descriptor_path(&malformed)).into_bytes()];
-    let error = visit(
-        &too_deep,
-        Gnu,
-        Limits {
-            depth: 0,
-            ..Limits::default()
-        },
-        |_| {},
-    )
-    .unwrap_err();
+    let malformed_args = [b"replace".to_vec(), reference(&malformed)];
+    let no_files = Limits {
+        depth: 0,
+        ..Limits::default()
+    };
+    let error = visit(&malformed_args, Gnu, no_files, |_| {}).unwrap_err();
     assert!(
         error
             .to_string()
             .contains("options files are nested too deeply")
     );
-    let [malformed_arg] = too_deep;
-    let args = [b"replace".to_vec(), malformed_arg];
-    let error = rewrite_until(&args, Gnu, Limits::default(), replace)
+    let error = rewrite_until(&malformed_args, Gnu, Limits::default(), replace)
         .err()
         .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 
-    let unchanged = rewrite(&args[..1], Gnu, Limits::default(), |_, _| Ok(None)).unwrap();
+    let unchanged = rewrite(&args, Gnu, Limits::default(), |_, _| Ok(None)).unwrap();
     assert!(unchanged.is_none());
 
-    let args = [format!("@{}", descriptor_path(&inner)).into_bytes()];
     let error = rewrite(&args, Gnu, Limits::default(), |_, _| Ok(Some(vec![0])))
         .err()
         .unwrap();
@@ -241,31 +223,25 @@ fn rewrite_reports_inspection_and_edit_errors() {
 
 #[test]
 fn discards_inputs_staged_by_rejected_edits() {
-    let mut walker = Walker {
-        syntax: Gnu,
-        replay: true,
-        limits: Limits::default(),
-        edit: |word: &[u8], files: &mut InputFiles| {
-            let path = files.stage(c"tentative-edit", word)?;
-            Ok(ControlFlow::Continue((word == b"keep").then_some(path)))
-        },
-        files: InputFiles::default(),
-    };
     let args = [b"drop".to_vec(), b"keep".to_vec()];
-    let edited = walker.walk(Cow::Borrowed(&args), None, 0).unwrap().unwrap();
-    assert_eq!(edited[0], args[0]);
-    assert_eq!(fs::read(OsStr::from_bytes(&edited[1])).unwrap(), b"keep");
-    assert_eq!(walker.files.len(), 1);
+    let prepared = rewrite(&args, Gnu, Limits::default(), |word, files| {
+        let path = files.stage(c"tentative-edit", word)?;
+        Ok((word == b"keep").then_some(path))
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(prepared.args[0], args[0]);
+    assert_eq!(
+        fs::read(OsStr::from_bytes(&prepared.args[1])).unwrap(),
+        b"keep"
+    );
+    assert_eq!(prepared.inputs.len(), 1);
 }
 
 #[test]
 fn break_in_nested_file_discards_edits_and_stops_traversal() {
     let files = response(b"edit stop unexpected");
-    let args = [
-        b"edit".to_vec(),
-        format!("@{}", descriptor_path(&files)).into_bytes(),
-        b"unexpected".to_vec(),
-    ];
+    let args = [b"edit".to_vec(), reference(&files), b"unexpected".to_vec()];
     let visited = visit_until(&args, Gnu, Limits::default(), |word| match word {
         b"edit" => ControlFlow::Continue(()),
         b"stop" => ControlFlow::Break(()),
@@ -333,21 +309,16 @@ fn rebases_unchanged_relative_includes_only_when_replaying_an_edit() {
     let unchanged = response(b"untouched");
     let unchanged_path = descriptor_path(&unchanged);
     let root = response(format!("@{} @{}", changed.as_raw_fd(), unchanged.as_raw_fd(),).as_bytes());
-    let args = [format!("@{}", descriptor_path(&root)).into_bytes()];
+    let args = [reference(&root)];
     assert!(
         rewrite(&args, FileRelative, Limits::default(), |_, _| Ok(None))
             .unwrap()
             .is_none()
     );
-    let mut walker = Walker {
-        syntax: FileRelative,
-        replay: true,
-        limits: Limits::default(),
-        edit: replace,
-        files: InputFiles::default(),
-    };
-    let replayed = walker.walk(Cow::Borrowed(&args), None, 0).unwrap().unwrap();
-    let staged_words = arguments(&replayed[0][1..]);
+    let prepared = rewrite_until(&args, FileRelative, Limits::default(), replace)
+        .unwrap()
+        .unwrap();
+    let staged_words = arguments(&prepared.args[0][1..]);
     assert_eq!(staged_words[1][1..], *unchanged_path.as_bytes());
     assert_eq!(
         arguments(&staged_words[0][1..]),
