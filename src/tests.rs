@@ -216,3 +216,28 @@ fn thin_archive_members_are_normalized_without_their_contents() {
         assert_eq!(unchanged(&archive), unchanged(&original));
     }
 }
+
+#[test]
+fn an_even_sized_thin_archive_table_has_no_padding() {
+    use crate::artifact::normalize_archive_metadata;
+
+    let table = b"even-name.o/\n\n";
+    let header = |name: &str, size: usize| {
+        format!(
+            "{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n",
+            1, 2, 3, 100644
+        )
+    };
+    let mut archive = b"!<thin>\n".to_vec();
+    archive.extend_from_slice(header("//", table.len()).as_bytes());
+    archive.extend_from_slice(table);
+    let member = archive.len();
+    archive.extend_from_slice(header("/0", 123).as_bytes());
+    let mut expected = archive.clone();
+    for offset in [8, member] {
+        expected[offset + 16..offset + 40].copy_from_slice(b"0           0     0     ");
+    }
+
+    normalize_archive_metadata(&mut Artifact::Bytes(&mut archive)).unwrap();
+    assert_eq!(archive, expected);
+}
