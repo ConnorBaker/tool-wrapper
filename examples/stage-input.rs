@@ -1,3 +1,5 @@
+//! Pass anonymous staged contents to `cat` without creating a named input file.
+
 use std::process::ExitCode;
 use tool_wrapper::{files::InputFiles, process::PreparedArgs, wrap_tool};
 

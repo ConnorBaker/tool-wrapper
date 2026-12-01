@@ -1,3 +1,5 @@
+//! Stage, normalize, and publish an archive copied by `cp`.
+
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;

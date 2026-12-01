@@ -16,17 +16,20 @@ fn arguments(file: &[u8]) -> Arguments {
         .unwrap()
 }
 
-fn replace(word: &[u8], _: &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>> {
-    Ok(ControlFlow::Continue(
-        (word == b"replace").then(|| b"new \"value\"".to_vec()),
-    ))
+fn replace_test_word()
+-> impl FnMut(&[u8], &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>> {
+    |word, _| {
+        Ok(ControlFlow::Continue(
+            (word == b"replace").then(|| b"new \"value\"".to_vec()),
+        ))
+    }
 }
 
 #[test]
 fn inspection_requires_length_and_eof_readers_to_agree() {
     let generated = OsStr::new("/proc/sys/kernel/pid_max");
     let contents = fs::read(generated).unwrap();
-    assert!(!contents.is_empty());
+    assert_ne!(contents, []);
     let mut budget = contents.len();
     assert!(read_regular(generated, &mut budget).is_err());
     assert_eq!(budget, contents.len());
@@ -123,7 +126,7 @@ fn replays_changed_ancestors_and_keeps_sibling_files() {
     let args = vec![b"before".to_vec(), reference(&outer), b"after".to_vec()];
     let mut visited = Vec::new();
     visit(&args, Gnu, Limits::default(), |word| {
-        visited.push(word.to_vec())
+        visited.push(word.to_vec());
     })
     .unwrap();
     assert_eq!(
@@ -138,7 +141,7 @@ fn replays_changed_ancestors_and_keeps_sibling_files() {
         ]
     );
 
-    let prepared = rewrite_until(&args, Gnu, Limits::default(), replace)
+    let prepared = rewrite_until(&args, Gnu, Limits::default(), replace_test_word())
         .unwrap()
         .unwrap();
     let replayed = &prepared.args;
@@ -164,7 +167,7 @@ fn preserves_list_separators_and_untouched_paths() {
         syntax: Gnu,
         replay: true,
         limits: Limits::default(),
-        edit: replace,
+        edit: replace_test_word(),
         files: InputFiles::default(),
     };
     let (replayed, edited) = walker
@@ -186,7 +189,9 @@ fn rewrite_reports_inspection_and_edit_errors() {
         bytes: 0,
         ..Limits::default()
     };
-    let error = rewrite_until(&args, Gnu, no_bytes, replace).err().unwrap();
+    let error = rewrite_until(&args, Gnu, no_bytes, replace_test_word())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
     assert!(error.to_string().contains(&descriptor_path(&inner)));
     let error = rewrite(&args, Gnu, Limits::default(), |_, _| {
@@ -207,7 +212,7 @@ fn rewrite_reports_inspection_and_edit_errors() {
             .to_string()
             .contains("options files are nested too deeply")
     );
-    let error = rewrite_until(&malformed_args, Gnu, Limits::default(), replace)
+    let error = rewrite_until(&malformed_args, Gnu, Limits::default(), replace_test_word())
         .err()
         .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -321,7 +326,7 @@ fn gnu_quotes_round_trip_byte_words() {
         [b"empty=".as_slice(), b"", b"a", b"b", b"raw-\xff", b"$\""]
     );
     assert_eq!(Gnu.decode(&Gnu.encode(&words)).unwrap(), words);
-    assert!(Gnu.decode(br#"'escaped\quote'"#).is_err());
+    assert!(Gnu.decode(br"'escaped\quote'").is_err());
 }
 
 struct FileRelative;
@@ -350,14 +355,14 @@ fn rebases_unchanged_relative_includes_only_when_replaying_an_edit() {
     let changed = response(b"replace");
     let unchanged = response(b"untouched");
     let unchanged_path = descriptor_path(&unchanged);
-    let root = response(format!("@{} @{}", changed.as_raw_fd(), unchanged.as_raw_fd(),).as_bytes());
+    let root = response(format!("@{} @{}", changed.as_raw_fd(), unchanged.as_raw_fd()).as_bytes());
     let args = [reference(&root)];
     assert!(
         rewrite(&args, FileRelative, Limits::default(), |_, _| Ok(None))
             .unwrap()
             .is_none()
     );
-    let prepared = rewrite_until(&args, FileRelative, Limits::default(), replace)
+    let prepared = rewrite_until(&args, FileRelative, Limits::default(), replace_test_word())
         .unwrap()
         .unwrap();
     let staged_words = arguments(&prepared.args[0][1..]);

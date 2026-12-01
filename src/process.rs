@@ -1,3 +1,5 @@
+//! Launch an adjacent or configured executable while preserving caller state.
+
 mod invocation;
 pub use invocation::{CallerState, Invocation, caller_state, save_invocation, wrapper_main};
 
@@ -22,23 +24,29 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
+/// A single Unix argument's bytes, without a terminating NUL.
 pub type Argument = Vec<u8>;
+/// Unix arguments in command-line order, excluding `argv[0]`.
 pub type Arguments = Vec<Argument>;
 
 /// Replacement arguments and the files they refer to.
+#[must_use = "attach the prepared arguments to the tool to keep their files alive"]
 pub struct PreparedArgs {
     pub(crate) args: Arguments,
     pub(crate) inputs: InputFiles,
 }
 
 impl PreparedArgs {
-    pub fn new(args: Arguments, inputs: InputFiles) -> Self {
+    /// Pair argument bytes with the staged descriptors they name.
+    pub const fn new(args: Arguments, inputs: InputFiles) -> Self {
         Self { args, inputs }
     }
 }
 
+/// The installed wrapper, vendor executable, caller arguments, and staged inputs.
 pub struct Tool {
     name: Cow<'static, OsStr>,
+    /// Current arguments, excluding the program name and any private launcher options.
     pub args: Arguments,
     launcher_options: Arguments,
     argv0: OsString,
@@ -48,12 +56,15 @@ pub struct Tool {
 }
 
 impl Tool {
+    /// The tool's logical name, also used for wrapper diagnostics.
+    #[must_use]
     pub fn name(&self) -> &OsStr {
         &self.name
     }
 
     /// Private options supplied before the installed path by a shared launcher.
     /// These bytes are never forwarded to the wrapped program.
+    #[must_use]
     pub fn launcher_options(&self) -> &[Argument] {
         &self.launcher_options
     }
@@ -104,17 +115,20 @@ impl Tool {
     }
 
     /// The shim's public path: the directory it is installed in and the tool's name.
+    #[must_use]
     pub fn installed_path(&self) -> &Path {
         &self.installed
     }
 
     /// The `argv[0]` that commands of this tool pass on: the caller's, byte for byte,
     /// unless `use_installed_name` replaced it.
+    #[must_use]
     pub fn argv0(&self) -> &OsStr {
         &self.argv0
     }
 
     /// The executable that commands of this tool launch.
+    #[must_use]
     pub fn vendor(&self) -> &Path {
         &self.vendor
     }
@@ -126,7 +140,7 @@ impl Tool {
         self.vendor = vendor;
     }
 
-    fn launch_failed(&self, error: io::Error) -> i32 {
+    fn launch_failed(&self, error: &io::Error) -> i32 {
         eprintln!(
             "{} wrapper: error: exec {}: {error}",
             self.name.to_string_lossy(),
@@ -153,10 +167,13 @@ impl Tool {
         let error = command.exec();
         // A failed exec may have cleared CLOEXEC in this process.
         let _ = self.inputs.set_flags(FdFlags::CLOEXEC);
-        self.launch_failed(error)
+        self.launch_failed(&error)
     }
 
     /// Run with the current arguments and propagate the tool's exit code or terminating signal.
+    ///
+    /// # Errors
+    /// Returns supervision errors from [`Self::run`]. Launch failure is reported as status 127.
     pub fn supervise(&self) -> io::Result<i32> {
         self.run(self.command(&self.args), None).map(exit_status)
     }
@@ -167,6 +184,11 @@ impl Tool {
     /// temporarily changes the process's SIGCHLD disposition and waits for
     /// blocked signals on the calling thread. The wrapped program may start
     /// its own threads and subprocesses. This method waits for the direct child.
+    /// An optional scratch lease is inherited by the child and its descendants.
+    ///
+    /// # Errors
+    /// Returns errors from signal setup, waiting, or job control. Launch failure
+    /// prints a diagnostic and returns an exit status of 127.
     pub fn run(&self, mut command: Command, lease: Option<&File>) -> io::Result<ExitStatus> {
         let mask = SignalMask::block()?;
         let shared_group = shares_terminal_job();
@@ -195,7 +217,7 @@ impl Tool {
         let child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                return Ok(ExitStatus::from_raw(self.launch_failed(error) << 8));
+                return Ok(ExitStatus::from_raw(self.launch_failed(&error) << 8));
             }
         };
         let pid = Pid::from_child(&child);
@@ -219,7 +241,7 @@ impl Tool {
             }
             let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
             // SAFETY: the signal set is blocked and sigwaitinfo initializes info on success.
-            let signal = unsafe { libc::sigwaitinfo(&mask.watched, info.as_mut_ptr()) };
+            let signal = unsafe { libc::sigwaitinfo(&raw const mask.watched, info.as_mut_ptr()) };
             if signal < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() == io::ErrorKind::Interrupted {
@@ -258,6 +280,9 @@ impl Tool {
     /// optional scratch directory before completion or propagation of the exit
     /// status. On failure, drop the callback before propagating the status so
     /// its captured resources can be released.
+    ///
+    /// # Errors
+    /// Returns errors from [`Self::run`] or from the completion callback.
     pub fn run_then(
         &self,
         command: Command,
@@ -275,6 +300,10 @@ impl Tool {
     }
 
     /// Run a producer against a private output path, then publish its edited file.
+    ///
+    /// # Errors
+    /// Returns staging, command preparation, supervision, or publication
+    /// errors. A nonzero producer status is propagated without publishing.
     #[cfg(feature = "publish")]
     pub fn publish_output(
         &self,
@@ -326,7 +355,7 @@ impl SignalMask {
         unsafe {
             let mut watched = std::mem::zeroed();
             let mut original = std::mem::zeroed();
-            libc::sigemptyset(&mut watched);
+            libc::sigemptyset(&raw mut watched);
             for signal in [
                 Signal::HUP,
                 Signal::INT,
@@ -340,17 +369,25 @@ impl SignalMask {
                 Signal::CONT,
                 Signal::CHILD,
             ] {
-                libc::sigaddset(&mut watched, signal.as_raw());
+                libc::sigaddset(&raw mut watched, signal.as_raw());
             }
-            check(libc::sigprocmask(libc::SIG_BLOCK, &watched, &mut original))?;
+            check(libc::sigprocmask(
+                libc::SIG_BLOCK,
+                &raw const watched,
+                &raw mut original,
+            ))?;
             // SIG_IGN or SA_NOCLDWAIT inherited by the supervisor would
             // cause the kernel to reap the vendor before we can wait for it.
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigemptyset(&raw mut action.sa_mask);
             let mut original_child = std::mem::zeroed();
-            if let Err(error) = check(libc::sigaction(SIGCHLD, &action, &mut original_child)) {
-                libc::sigprocmask(libc::SIG_SETMASK, &original, std::ptr::null_mut());
+            if let Err(error) = check(libc::sigaction(
+                SIGCHLD,
+                &raw const action,
+                &raw mut original_child,
+            )) {
+                libc::sigprocmask(libc::SIG_SETMASK, &raw const original, std::ptr::null_mut());
                 return Err(error);
             }
             Ok(Self {
@@ -435,40 +472,49 @@ fn suspend(signal: Signal) -> io::Result<()> {
         let signal = signal.as_raw();
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = libc::SIG_DFL;
-        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigemptyset(&raw mut action.sa_mask);
         let mut original = std::mem::zeroed();
-        check(libc::sigaction(signal, &action, &mut original))?;
+        check(libc::sigaction(
+            signal,
+            &raw const action,
+            &raw mut original,
+        ))?;
         let mut only = std::mem::zeroed();
-        libc::sigemptyset(&mut only);
-        libc::sigaddset(&mut only, signal);
+        libc::sigemptyset(&raw mut only);
+        libc::sigaddset(&raw mut only, signal);
         let stopped = check(libc::raise(signal)).and_then(|()| {
             check(libc::sigprocmask(
                 libc::SIG_UNBLOCK,
-                &only,
+                &raw const only,
                 std::ptr::null_mut(),
             ))
         });
         let blocked = check(libc::sigprocmask(
             libc::SIG_BLOCK,
-            &only,
+            &raw const only,
             std::ptr::null_mut(),
         ));
-        let restored = check(libc::sigaction(signal, &original, std::ptr::null_mut()));
+        let restored = check(libc::sigaction(
+            signal,
+            &raw const original,
+            std::ptr::null_mut(),
+        ));
         stopped.and(blocked).and(restored)
     }
 }
 
 /// Return the exit code or reset, unblock, and re-raise the terminating
 /// signal in the wrapper process. Run this after releasing resources.
+#[must_use = "if no signal terminates the wrapper, exit with this status"]
 pub fn exit_status(status: ExitStatus) -> i32 {
     if let Some(signal) = status.signal() {
         // SAFETY: status supplies a valid signal number.
         unsafe {
             libc::signal(signal, libc::SIG_DFL);
             let mut only = std::mem::zeroed();
-            libc::sigemptyset(&mut only);
-            libc::sigaddset(&mut only, signal);
-            libc::sigprocmask(libc::SIG_UNBLOCK, &only, std::ptr::null_mut());
+            libc::sigemptyset(&raw mut only);
+            libc::sigaddset(&raw mut only, signal);
+            libc::sigprocmask(libc::SIG_UNBLOCK, &raw const only, std::ptr::null_mut());
             libc::raise(signal);
         }
         return 128 + signal;

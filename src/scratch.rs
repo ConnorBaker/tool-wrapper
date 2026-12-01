@@ -1,4 +1,6 @@
-use crate::files::{descriptor_path, same_file};
+//! Deterministic scratch paths and their process-scoped directory leases.
+
+use crate::files::{descriptor_path, quoted_path, same_file};
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use rustix::io::retry_on_intr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -12,23 +14,29 @@ use std::path::{Path, PathBuf, absolute};
 pub struct StableId(u64);
 
 impl StableId {
+    /// Seed the identifier with its first field, usually a namespace prefix.
+    #[must_use]
     pub fn new(prefix: &[u8]) -> Self {
-        let mut id = Self(14695981039346656037);
+        let mut id = Self(14_695_981_039_346_656_037);
         id.push(prefix);
         id
     }
 
+    /// Add a field followed by its NUL delimiter.
     pub fn push(&mut self, bytes: &[u8]) {
         for byte in bytes.iter().copied().chain([0]) {
-            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(1099511628211);
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(1_099_511_628_211);
         }
     }
 
+    /// Return the current identifier as 16 lowercase hexadecimal digits.
+    #[must_use]
     pub fn finish(&self) -> String {
         format!("{:016x}", self.0)
     }
 }
 
+/// A private scratch directory held open and locked for an invocation.
 pub struct ScratchDirectory {
     path: PathBuf,
     lease: Option<File>,
@@ -42,11 +50,18 @@ fn open_directory(at: impl AsFd, path: &Path) -> io::Result<File> {
 impl ScratchDirectory {
     /// Acquire a scratch directory. Relative paths are anchored to the
     /// current working directory at acquisition.
+    ///
+    /// # Errors
+    /// Returns the same acquisition errors as [`Self::acquire_with_marker`].
     pub fn acquire(path: PathBuf) -> io::Result<Self> {
         Self::acquire_with_marker(path, ".tool-wrapper")
     }
 
     /// Use the same marker as a previous implementation when migrating scratch directories.
+    ///
+    /// # Errors
+    /// Rejects invalid marker names, unsafe permissions, and unrecognized
+    /// contents. Returns errors from resolving, creating, locking, or clearing the directory.
     pub fn acquire_with_marker(path: PathBuf, marker: &str) -> io::Result<Self> {
         let path = absolute(path)?;
         let lease = Self::lock(&path, marker).map_err(|error| {
@@ -135,11 +150,15 @@ impl ScratchDirectory {
         Ok(())
     }
 
+    /// Return the anchored path to pass to the tool.
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    pub fn lease(&self) -> Option<&File> {
+    /// Return the open directory lock that may be inherited by the tool.
+    #[must_use]
+    pub const fn lease(&self) -> Option<&File> {
         self.lease.as_ref()
     }
 }
@@ -161,7 +180,10 @@ impl Drop for ScratchDirectory {
             && same_file(&opened, &current)
             && let Err(error) = fs::remove_dir_all(&self.path)
         {
-            eprintln!("tool wrapper: cannot remove {:?}: {error}", self.path);
+            eprintln!(
+                "tool wrapper: cannot remove {}: {error}",
+                quoted_path(&self.path)
+            );
         }
     }
 }

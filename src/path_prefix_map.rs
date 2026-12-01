@@ -1,11 +1,18 @@
+//! Parse and apply byte-preserving `BUILD_PATH_PREFIX_MAP` rules.
+
 use std::env;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 
+/// Ordered path prefix replacements. The last matching entry takes precedence.
 #[derive(Default)]
 pub struct PathPrefixMap(Vec<(Vec<u8>, Vec<u8>)>);
 
 impl PathPrefixMap {
+    /// Read `BUILD_PATH_PREFIX_MAP`, treating an unset variable as an empty map.
+    ///
+    /// # Errors
+    /// Returns an error if the variable contains malformed entries or escapes.
     pub fn from_environment() -> io::Result<Self> {
         Self::parse(
             env::var_os("BUILD_PATH_PREFIX_MAP")
@@ -15,6 +22,11 @@ impl PathPrefixMap {
         )
     }
 
+    /// Parse colon-separated `target=source` entries with the prefix-map escapes.
+    ///
+    /// # Errors
+    /// Returns an error if an entry lacks its separator, has an unescaped
+    /// `=`, or uses an invalid or incomplete escape.
     pub fn parse(encoded: &[u8]) -> io::Result<Self> {
         let invalid = || io::Error::other("invalid BUILD_PATH_PREFIX_MAP");
         let mut prefixes = Vec::new();
@@ -32,10 +44,14 @@ impl PathPrefixMap {
         Ok(Self(prefixes))
     }
 
-    pub fn is_empty(&self) -> bool {
+    /// Check whether the map has any rules.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    /// Replace the matching path prefix on a component boundary, if any.
+    #[must_use]
     pub fn remap(&self, path: &[u8]) -> Option<Vec<u8>> {
         for (target, source) in self.0.iter().rev() {
             if let Some(suffix) = path.strip_prefix(source.as_slice())

@@ -106,13 +106,16 @@ fn elf_parser_rejects_truncated_buffers() {
 
 #[test]
 fn compressed_elf_sections_are_rejected_only_when_selected() {
-    const SH_SIZE: usize = 64;
-    let mut elf = vec![0; SH_SIZE * 5];
+    use object::elf::{SHF_COMPRESSED, SHT_PROGBITS, SHT_STRTAB};
+
+    const SH_SIZE: u16 = 64;
+    let header_size = usize::from(SH_SIZE);
+    let mut elf = vec![0; header_size * 5];
     elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     elf[20..24].copy_from_slice(&1u32.to_le_bytes());
-    elf[40..48].copy_from_slice(&(SH_SIZE as u64).to_le_bytes());
-    elf[52..54].copy_from_slice(&(SH_SIZE as u16).to_le_bytes());
-    elf[58..60].copy_from_slice(&(SH_SIZE as u16).to_le_bytes());
+    elf[40..48].copy_from_slice(&u64::from(SH_SIZE).to_le_bytes());
+    elf[52..54].copy_from_slice(&SH_SIZE.to_le_bytes());
+    elf[58..60].copy_from_slice(&SH_SIZE.to_le_bytes());
     elf[60..62].copy_from_slice(&4u16.to_le_bytes());
     elf[62..64].copy_from_slice(&1u16.to_le_bytes());
     let strings = b"\0.edit\0.other\0";
@@ -121,15 +124,14 @@ fn compressed_elf_sections_are_rejected_only_when_selected() {
     elf.extend_from_slice(b"ab");
 
     let section = |elf: &mut [u8], index: usize, name: u32, kind: u32, flags: u64, offset, size| {
-        let start = (index + 1) * SH_SIZE;
-        let header = &mut elf[start..start + SH_SIZE];
+        let start = (index + 1) * header_size;
+        let header = &mut elf[start..start + header_size];
         header[..4].copy_from_slice(&name.to_le_bytes());
         header[4..8].copy_from_slice(&kind.to_le_bytes());
         header[8..16].copy_from_slice(&flags.to_le_bytes());
         header[24..32].copy_from_slice(&(offset as u64).to_le_bytes());
         header[32..40].copy_from_slice(&(size as u64).to_le_bytes());
     };
-    use object::elf::{SHF_COMPRESSED, SHT_PROGBITS, SHT_STRTAB};
     section(&mut elf, 1, 0, SHT_STRTAB.0, 0, names, strings.len());
     let first = names + strings.len();
     section(&mut elf, 2, 1, SHT_PROGBITS.0, 0, first, 1);
@@ -171,7 +173,7 @@ fn elf_file_edits_respect_size_and_preserve_the_callers_seek_offset() -> std::io
         &mut Artifact::File { file: &file, size },
         b".text",
         |bytes| {
-            assert!(!bytes.is_empty());
+            assert_ne!(&*bytes, b"");
             visited = true;
             false
         },
@@ -197,7 +199,7 @@ fn elf_file_edits_respect_size_and_preserve_the_callers_seek_offset() -> std::io
 fn ar_header(name: &str, size: usize) -> String {
     format!(
         "{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n",
-        1234, 1000, 1000, 100644
+        1234, 1000, 1000, 100_644
     )
 }
 
@@ -265,7 +267,7 @@ fn thin_paths_resolve_inline_names_and_coalesce_repeated_references() {
         data.extend(ar_header(name, 100).bytes());
     }
     let mut archive = Archive::open(data.len() as u64, |offset, into: &mut [u8]| {
-        let offset = offset as usize;
+        let offset = usize::try_from(offset).unwrap();
         assert!(offset + into.len() <= symbols.start || offset >= symbols.end);
         into.copy_from_slice(&data[offset..offset + into.len()]);
         Ok(())

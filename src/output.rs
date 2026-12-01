@@ -21,6 +21,11 @@ pub struct PendingOutput {
 }
 
 impl PendingOutput {
+    /// Reserve a private sibling directory and return a fresh output path within it.
+    ///
+    /// # Errors
+    /// Rejects invalid paths and existing nonregular destinations. Returns errors
+    /// from resolving the working directory, inspecting the destination, or creating the directory.
     pub fn new(destination: &Path) -> io::Result<Self> {
         let destination = absolute(destination)?;
         let Some((parent, basename)) = destination.parent().zip(destination.file_name()) else {
@@ -43,6 +48,7 @@ impl PendingOutput {
     }
 
     /// Pass this path to the producer in place of the destination.
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.staged
     }

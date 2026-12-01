@@ -1,3 +1,5 @@
+//! Select deterministic `ar` mode in argv or a nested GNU response file.
+
 use std::mem;
 use std::process::ExitCode;
 use tool_wrapper::{

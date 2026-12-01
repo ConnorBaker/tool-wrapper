@@ -1,3 +1,5 @@
+//! Replay an edited Clang configuration without changing its include base.
+
 use std::ffi::CStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;

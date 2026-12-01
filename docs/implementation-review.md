@@ -112,7 +112,7 @@ changes.
 
 ## 6. Lint triage
 
-The survey recorded 137 distinct Clippy locations and 77 distinct rustc
+The initial survey recorded 137 distinct Clippy locations and 77 distinct rustc
 locations, counted by diagnostic code, file, and line. The location count
 combines two casts on the same artifact slice expression.
 
@@ -135,3 +135,12 @@ combines two casts on the same artifact slice expression.
   individual changes with a caller benefit. The seven unused-dependency
   diagnostics are on binary and example targets that use dependencies
   through the library. Keep the broad lint groups outside the default gate.
+
+The follow-up cleanup completed public API documentation and enabled the
+documentation lints by default. It made intentional status truncation and
+pointer conversions explicit, kept byte-escaped paths in diagnostics, and
+marked constructors and other return values that callers are expected to use.
+The unused-dependency lint runs on the library, where the dependencies are
+declared and used. Cargo passes those dependencies to the shim and examples
+too, which accounts for the seven findings when forcing this lint across all
+targets.

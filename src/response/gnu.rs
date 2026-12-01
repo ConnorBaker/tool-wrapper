@@ -21,16 +21,16 @@ impl Syntax for Gnu {
 
     fn next<'a>(&self, words: &'a [Argument]) -> io::Result<Group<'a, Self::Word<'a>>> {
         let word = words[0].as_slice();
-        let (prefix, kind) = match include_path(word) {
-            Some(path) => (
-                b"@".as_slice(),
-                Kind::Files {
-                    paths: path,
-                    separator: None,
-                },
-            ),
-            None => (b"".as_slice(), Kind::Word(word)),
-        };
+        let (prefix, kind) =
+            include_path(word).map_or((b"".as_slice(), Kind::Word(word)), |path| {
+                (
+                    b"@".as_slice(),
+                    Kind::Files {
+                        paths: path,
+                        separator: None,
+                    },
+                )
+            });
         Ok(Group {
             words: 1,
             prefix,

@@ -13,6 +13,8 @@ executable on aarch64 or x86-64 Linux.
 Use `nix develop` for the Rust toolchain and Git hooks, `nix fmt` for Nix
 and Rust formatting, and `nix flake check` for Nix lints, wrapper tests,
 Clippy across all feature configurations, and rustdoc with warnings denied.
+The Rust check requires public API docs, including error and panic contracts,
+and checks for unused dependencies on the library target.
 
 ## Wrap an executable
 

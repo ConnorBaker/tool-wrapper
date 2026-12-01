@@ -1,3 +1,5 @@
+//! Normalize archive metadata after a successful `ar` invocation.
+
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;

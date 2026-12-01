@@ -1,3 +1,5 @@
+//! Supervise an adjacent executable and propagate its termination status.
+
 use std::process::ExitCode;
 use tool_wrapper::wrap_tool;
 

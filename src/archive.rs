@@ -25,12 +25,13 @@ pub struct MemberHeader<'a> {
 }
 
 impl MemberHeader<'_> {
-    pub(crate) fn metadata_offset(&self) -> u64 {
+    pub(crate) const fn metadata_offset(&self) -> u64 {
         self.offset + offset_of!(Header, date) as u64
     }
 
     /// The decimal date field with its ASCII padding removed.
-    pub fn date(&self) -> &[u8] {
+    #[must_use]
+    pub const fn date(&self) -> &[u8] {
         self.fields.date.trim_ascii()
     }
 
@@ -52,6 +53,9 @@ fn malformed() -> io::Error {
 
 impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
     /// Recognize the archive magic. A non-archive returns `Ok(None)`.
+    ///
+    /// # Errors
+    /// Returns the reader's error if the magic bytes cannot be read.
     pub fn open(size: u64, mut read: R) -> io::Result<Option<Self>> {
         if size < MAGIC_SIZE {
             return Ok(None);
@@ -78,13 +82,13 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
         mut visit: impl FnMut(&MemberHeader<'_>) -> io::Result<ControlFlow<()>>,
     ) -> io::Result<ControlFlow<()>> {
         let mut offset = MAGIC_SIZE;
-        let mut bytes = [0; HEADER_SIZE as usize];
+        let mut bytes = [0; size_of::<Header>()];
         while offset < self.size {
             if self.size - offset < HEADER_SIZE {
                 return Err(malformed());
             }
             (self.read)(offset, &mut bytes)?;
-            let (fields, _) = from_bytes::<Header>(&bytes).map_err(|_| malformed())?;
+            let (fields, _) = from_bytes::<Header>(&bytes).map_err(|()| malformed())?;
             let digits = fields.size.trim_ascii_end();
             if fields.terminator != TERMINATOR || !digits.first().is_some_and(u8::is_ascii_digit) {
                 return Err(malformed());
@@ -166,7 +170,7 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
         let cache = read_cache(self.size, &mut self.read);
         let archive = ArchiveFile::parse(&cache).map_err(|_| malformed())?;
         let (start, size) = table.unwrap_or((0, 0));
-        let table = cache.read_bytes_at(start, size).map_err(|_| malformed())?;
+        let table = cache.read_bytes_at(start, size).map_err(|()| malformed())?;
         for offset in members {
             let member = archive
                 .member(ArchiveOffset(offset))

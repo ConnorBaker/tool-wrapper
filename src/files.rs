@@ -1,9 +1,12 @@
+//! Stage inputs for child commands and inspect files for byte-preserving edits.
+
 use crate::artifact::Artifact;
 use crate::path_prefix_map::PathPrefixMap;
 use rustix::fs::{MemfdFlags, Mode, OFlags};
 use rustix::io::{FdFlags, fcntl_setfd, retry_on_intr};
 use std::env;
 use std::ffi::{CStr, OsStr, OsString};
+use std::fmt;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
@@ -12,12 +15,23 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(crate) fn quoted_path(path: &Path) -> impl fmt::Display + '_ {
+    // Keep quotes and escapes, including for paths with non-UTF-8 bytes.
+    fmt::from_fn(move |f| fmt::Debug::fmt(path, f))
+}
+
+/// Return the procfs path for the open descriptor. It is valid while the
+/// descriptor remains open in the process that resolves the path.
+#[must_use]
 pub fn descriptor_path(file: &File) -> String {
     format!("/proc/self/fd/{}", file.as_raw_fd())
 }
 
 /// Create an empty, seekable file with close-on-exec set. It can be passed
 /// to `Command` as standard I/O without inheriting its original descriptor.
+///
+/// # Errors
+/// Returns an error if the kernel cannot create the anonymous file.
 pub fn anonymous_file(name: &CStr) -> io::Result<File> {
     Ok(File::from(rustix::fs::memfd_create(
         name,
@@ -27,6 +41,9 @@ pub fn anonymous_file(name: &CStr) -> io::Result<File> {
 
 /// Create an anonymous input whose descriptor is inherited by all children
 /// while the file is open. Use `InputFiles::stage` for command-scoped inheritance.
+///
+/// # Errors
+/// Returns an error if creating the anonymous file or writing its contents fails.
 pub fn anonymous_input(name: &CStr, contents: &[u8]) -> io::Result<File> {
     let mut file = File::from(rustix::fs::memfd_create(name, MemfdFlags::empty())?);
     file.write_all(contents)?;
@@ -39,6 +56,10 @@ pub fn anonymous_input(name: &CStr, contents: &[u8]) -> io::Result<File> {
 pub struct InputFiles(Vec<Arc<File>>);
 
 impl InputFiles {
+    /// Store the contents and return the inherited file's path as argument bytes.
+    ///
+    /// # Errors
+    /// Returns an error if creating the file or writing its contents fails.
     pub fn stage(&mut self, name: &CStr, contents: &[u8]) -> io::Result<Vec<u8>> {
         let file = anonymous_file(name)?;
         file.write_all_at(contents, 0)?;
@@ -47,6 +68,9 @@ impl InputFiles {
 
     /// Reserve a path now and fill it through the returned handle before launch.
     /// Positioned writes leave the command's file offset at the beginning.
+    ///
+    /// # Errors
+    /// Returns an error if creating the file or duplicating its descriptor fails.
     pub fn reserve(&mut self, name: &CStr) -> io::Result<(Vec<u8>, File)> {
         let file = anonymous_file(name)?;
         Ok((self.register(file.try_clone()?), file))
@@ -59,6 +83,9 @@ impl InputFiles {
     }
 
     /// Stage edited contents. Unreadable inputs and inputs with no edits use the original path.
+    ///
+    /// # Errors
+    /// Returns a staging error if a replacement could not be created or written.
     pub fn stage_rewrite(
         &mut self,
         name: &CStr,
@@ -74,7 +101,7 @@ impl InputFiles {
             .transpose()
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.0.len()
     }
 
@@ -95,6 +122,7 @@ impl InputFiles {
 }
 
 /// Return an absolute mapped path that names the current working directory.
+#[must_use]
 pub fn mapped_working_directory(paths: &PathPrefixMap) -> Option<PathBuf> {
     let cwd = env::current_dir().ok()?;
     let mapped = PathBuf::from(OsString::from_vec(paths.remap(cwd.as_os_str().as_bytes())?));
@@ -104,6 +132,8 @@ pub fn mapped_working_directory(paths: &PathPrefixMap) -> Option<PathBuf> {
     same_file(&fs::metadata(".").ok()?, &mapped.metadata().ok()?).then_some(mapped)
 }
 
+/// Compare the device and inode numbers reported by two metadata snapshots.
+#[must_use]
 pub fn same_file(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
@@ -115,6 +145,9 @@ fn same_version(a: &Metadata, b: &Metadata) -> bool {
             == (b.mtime(), b.mtime_nsec(), b.ctime(), b.ctime_nsec())
 }
 
+/// Check whether the existing path resolves to a nonregular entry.
+/// A missing path or failed metadata lookup returns `false`.
+#[must_use]
 pub fn special_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|info| !info.is_file())
 }
@@ -126,6 +159,9 @@ pub(crate) fn open_nonblocking(path: impl AsRef<Path>, flags: OFlags) -> io::Res
 }
 
 /// Open a regular input and return its descriptor and the metadata verified on it.
+///
+/// # Errors
+/// Rejects nonregular inputs and returns errors from opening or inspecting the file.
 pub fn open_regular(path: impl AsRef<Path>) -> io::Result<(File, Metadata)> {
     let path = path.as_ref();
     let not_regular = || {
@@ -148,6 +184,10 @@ pub fn open_regular(path: impl AsRef<Path>) -> io::Result<(File, Metadata)> {
 
 /// Read a regular tool input whose seekable length agrees with its bytes at EOF.
 /// Charge the budget only after a complete, unambiguous read.
+///
+/// # Errors
+/// Returns errors from opening, seeking, or reading. An input larger than the
+/// remaining budget or with a length inconsistent with its contents is rejected.
 pub fn read_regular(path: &OsStr, remaining: &mut usize) -> io::Result<Vec<u8>> {
     let (mut file, _) = open_regular(path)?;
     let length = file.seek(SeekFrom::End(0))?;
@@ -235,7 +275,8 @@ impl GeneratedFile {
         let info = file.metadata()?;
         if !info.is_file() || info.nlink() != 1 || !same_version(&after, &info) {
             return Err(io::Error::other(format!(
-                "{path:?} changed before it could be opened"
+                "{} changed before it could be opened",
+                quoted_path(path)
             )));
         }
         (|| {
@@ -262,6 +303,11 @@ impl GeneratedFile {
         })
     }
 
+    /// Rewrite a fresh output if the callback returns replacement bytes.
+    ///
+    /// # Errors
+    /// Returns errors from verifying, reading, or rewriting the output.
+    /// See [`Self::edit`] for the cleanup behavior.
     pub fn rewrite_text(
         self,
         tool: &str,

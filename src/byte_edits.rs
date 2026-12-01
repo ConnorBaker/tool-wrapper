@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 /// Assemble a byte string from ordered edits to the original input.
+#[must_use = "apply edits and use the bytes returned by finish"]
 pub struct ByteEdits<'a> {
     input: &'a [u8],
     output: Vec<u8>,
@@ -8,7 +9,8 @@ pub struct ByteEdits<'a> {
 }
 
 impl<'a> ByteEdits<'a> {
-    pub fn new(input: &'a [u8]) -> Self {
+    /// Start collecting edits to the given original bytes.
+    pub const fn new(input: &'a [u8]) -> Self {
         Self {
             input,
             output: Vec::new(),
@@ -33,6 +35,7 @@ impl<'a> ByteEdits<'a> {
     }
 
     /// Return the edited bytes, or `None` if no edits were made.
+    #[must_use = "finish returns the edited bytes without changing the original input"]
     pub fn finish(mut self) -> Option<Vec<u8>> {
         self.output
             .extend_from_slice(&self.input[self.copied_until?..]);

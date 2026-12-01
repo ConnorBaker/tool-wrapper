@@ -6,7 +6,7 @@ pub use gnu::Gnu;
 pub use option::{OptionArg, OptionKind, option_group};
 
 use crate::ByteEdits;
-use crate::files::{InputFiles, read_regular};
+use crate::files::{InputFiles, quoted_path, read_regular};
 use crate::process::{Argument, Arguments, PreparedArgs};
 use std::borrow::Cow;
 use std::ffi::{CStr, OsStr};
@@ -19,8 +19,10 @@ use std::path::{Path, absolute};
 ///
 /// The tool must accept staged response files from `/proc/self/fd`.
 pub trait Syntax {
+    /// The grammar's view of an ordinary argument group.
     type Word<'a>;
 
+    /// The diagnostic name used when creating a staged response file.
     const STAGED_NAME: &'static CStr;
 
     /// Resolve nested relative includes against the including file's directory.
@@ -28,9 +30,15 @@ pub trait Syntax {
     const FILE_RELATIVE: bool = false;
 
     /// Parse one group from a nonempty argument list.
+    ///
+    /// # Errors
+    /// Returns an error if the argument group cannot be recognized or is invalid.
     fn next<'a>(&self, words: &'a [Argument]) -> io::Result<Group<'a, Self::Word<'a>>>;
 
     /// Parse a group when the grammar varies between argv and response files.
+    ///
+    /// # Errors
+    /// Returns a grouping error, as with [`Self::next`].
     fn next_in<'a>(
         &self,
         words: &'a [Argument],
@@ -39,14 +47,22 @@ pub trait Syntax {
         self.next(words)
     }
 
+    /// Decode one file into argument bytes without traversing its includes.
+    ///
+    /// # Errors
+    /// Returns an error if the file contains malformed or unsupported syntax.
     fn decode(&self, contents: &[u8]) -> io::Result<Arguments>;
 
     /// Expand any file-local syntax before inspection and potential relocation.
     /// With `FILE_RELATIVE` enabled, `source` is an absolute path.
+    ///
+    /// # Errors
+    /// Returns an error if file-local syntax cannot be interpreted or relocated.
     fn prepare_file(&self, _source: &Path, _words: &mut [Argument]) -> io::Result<()> {
         Ok(())
     }
 
+    /// Encode arguments that the grammar has accepted through [`Self::can_encode`].
     fn encode(&self, words: &[Argument]) -> Vec<u8>;
 
     /// Check whether a replacement for an ordinary word preserves its role.
@@ -71,15 +87,23 @@ pub trait Syntax {
 /// A group consumes one or more words. An edit replaces the last word,
 /// prepending `prefix` to the new value for forms such as `--option=value`.
 pub struct Group<'a, W> {
+    /// Number of input arguments consumed, including any separate operand.
     pub words: usize,
+    /// Bytes prepended to a replacement for the group's last argument.
     pub prefix: &'a [u8],
+    /// The ordinary value or the paths to traverse.
     pub kind: Kind<'a, W>,
 }
 
+/// The role of an argument group during traversal.
 pub enum Kind<'a, W> {
+    /// An ordinary group delivered to the visitor or editor.
     Word(W),
+    /// References to response files interpreted by the walker.
     Files {
+        /// The path bytes, including delimiters when several paths share one argument.
         paths: &'a [u8],
+        /// The delimiter between paths, or `None` for a single path.
         separator: Option<u8>,
     },
 }
@@ -172,6 +196,7 @@ pub fn rewrite<S: Syntax>(
 }
 
 /// Rewrite like [`rewrite`], with an option to stop at any effective argument.
+///
 /// Returning `Break(())` drops all staged replacements, stops traversal,
 /// and returns `Ok(None)` so the caller can launch with the original argv.
 ///
@@ -371,7 +396,12 @@ struct FileError {
 
 impl std::fmt::Display for FileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "response file {:?}: {}", self.path, self.source)
+        write!(
+            f,
+            "response file {}: {}",
+            quoted_path(&self.path),
+            self.source
+        )
     }
 }
 

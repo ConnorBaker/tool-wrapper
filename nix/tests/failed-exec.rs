@@ -1,3 +1,5 @@
+//! Verify subprocess state after a failed exec.
+
 use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
 use tool_wrapper::{

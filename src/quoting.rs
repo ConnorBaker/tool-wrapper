@@ -2,8 +2,11 @@
 
 /// What an escape means in the caller's grammar.
 pub enum Escape {
+    /// Include the escaped byte in the word.
     Keep,
+    /// Omit the escaped byte, as for a supported line continuation.
     Drop,
+    /// Fail to decode the word.
     Reject,
 }
 
@@ -63,6 +66,7 @@ pub fn push_double_quoted(text: &mut Vec<u8>, word: &[u8]) {
 }
 
 /// Encode one escaped, double-quoted word per line.
+#[must_use]
 pub fn double_quoted_lines(words: &[Vec<u8>]) -> Vec<u8> {
     let mut text = Vec::new();
     for word in words {

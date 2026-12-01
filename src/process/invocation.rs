@@ -37,6 +37,7 @@ pub extern "C" fn save_invocation() {
 }
 
 /// The caller's state that the Rust runtime changes before `main`, as the startup hook saw it.
+///
 /// Everything else (other dispositions, the signal mask, umask, limits) is still the caller's
 /// and can be read with the usual system calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,8 +58,8 @@ impl CallerState {
         // SAFETY: close and signal are async-signal-safe.
         unsafe {
             command.pre_exec(move || {
-                for fd in 0..=libc::STDERR_FILENO {
-                    if self.closed_stdio[fd as usize] {
+                for (fd, closed) in (0..=libc::STDERR_FILENO).zip(self.closed_stdio) {
+                    if closed {
                         libc::close(fd);
                     }
                 }
@@ -117,6 +118,7 @@ impl Tool {
 }
 
 #[doc(hidden)]
+#[derive(Clone, Copy)]
 pub enum Invocation {
     Standalone(Option<&'static str>),
     Launcher,
@@ -169,7 +171,8 @@ fn read_launcher(args: &mut env::ArgsOs) -> io::Result<(PathBuf, Arguments)> {
 
 fn wrapper_exit(result: io::Result<i32>, label: &OsStr) -> ExitCode {
     match result {
-        Ok(code) => ExitCode::from(code as u8),
+        // Linux reports the low eight bits of a normal exit status.
+        Ok(code) => ExitCode::from(code.to_le_bytes()[0]),
         Err(error) => {
             eprintln!("{} wrapper: error: {error}", label.to_string_lossy());
             ExitCode::FAILURE

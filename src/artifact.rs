@@ -1,3 +1,5 @@
+//! Inspect and edit bounded regions of in-memory and on-disk artifacts.
+
 use crate::archive::Archive;
 use object::LittleEndian;
 use object::elf::{FileHeader64, SectionHeader64};
@@ -11,17 +13,22 @@ use std::os::unix::fs::FileExt;
 
 /// Bytes in a fixed-size memory buffer or an open, seekable file.
 pub enum Artifact<'a> {
+    /// A borrowed buffer whose length is fixed for the duration of an edit.
     Bytes(&'a mut [u8]),
     /// Use the length of the opened file as `size`. For positioned edits,
     /// open the file for writing with append mode disabled.
     File {
+        /// The open file used for positioned I/O.
         file: &'a File,
+        /// The logical artifact length, updated after a successful resize.
         size: u64,
     },
 }
 
 impl Artifact<'_> {
-    pub fn size(&self) -> u64 {
+    /// Return the current length in bytes.
+    #[must_use]
+    pub const fn size(&self) -> u64 {
         match self {
             Self::Bytes(bytes) => bytes.len() as u64,
             Self::File { size, .. } => *size,
@@ -50,7 +57,7 @@ impl Artifact<'_> {
         self.check_range(offset, into.len() as u64)?;
         match self {
             Self::Bytes(bytes) => {
-                let start = offset as usize;
+                let start = slice_index(offset);
                 into.copy_from_slice(&bytes[start..start + into.len()]);
                 Ok(())
             }
@@ -62,7 +69,7 @@ impl Artifact<'_> {
         self.check_range(offset, count)?;
         match self {
             Self::Bytes(bytes) => Ok(Cow::Borrowed(
-                &bytes[offset as usize..(offset + count) as usize],
+                &bytes[slice_index(offset)..slice_index(offset + count)],
             )),
             Self::File { file, .. } => {
                 let count = usize::try_from(count)
@@ -84,7 +91,7 @@ impl Artifact<'_> {
         self.check_range(offset, bytes.len() as u64)?;
         match self {
             Self::Bytes(output) => {
-                let offset = offset as usize;
+                let offset = slice_index(offset);
                 output[offset..offset + bytes.len()].copy_from_slice(bytes);
                 Ok(())
             }
@@ -131,6 +138,14 @@ impl Artifact<'_> {
     }
 }
 
+fn slice_index(index: u64) -> usize {
+    usize::try_from(index).expect("the checked range fits the byte slice length")
+}
+
+/// Check for the ELF magic bytes before choosing an artifact parser.
+///
+/// # Errors
+/// Returns an error if the magic bytes cannot be read from the artifact.
 pub fn is_elf(output: &Artifact<'_>) -> io::Result<bool> {
     let magic = object::elf::ELFMAG;
     let size = magic.len() as u64;
@@ -172,7 +187,7 @@ fn section_ranges<'a>(data: impl ReadRef<'a>, name: &[u8]) -> io::Result<Vec<(u6
     let endian = LittleEndian;
     let header = data
         .read_at::<FileHeader64<LittleEndian>>(0)
-        .map_err(|_| malformed())?;
+        .map_err(|()| malformed())?;
     if header.e_ident.magic != object::elf::ELFMAG
         || !header.is_class_64()
         || !header.is_little_endian()
@@ -189,7 +204,7 @@ fn section_ranges<'a>(data: impl ReadRef<'a>, name: &[u8]) -> io::Result<Vec<(u6
     if sections.is_empty() {
         return Err(malformed());
     }
-    let len = data.len().map_err(|_| malformed())?;
+    let len = data.len().map_err(|()| malformed())?;
     let mut ranges = Vec::new();
     for section in sections.iter() {
         if sections
@@ -245,10 +260,10 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> ReadCacheOps for Positioned<R> 
     }
 
     fn read(&mut self, bytes: &mut [u8]) -> Result<usize, ()> {
-        let size = self
-            .size
-            .saturating_sub(self.offset)
-            .min(bytes.len() as u64) as usize;
+        let remaining = self.size.saturating_sub(self.offset);
+        let size = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
         if size > 0 {
             self.read_exact(&mut bytes[..size])?;
         }

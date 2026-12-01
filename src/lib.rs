@@ -1,5 +1,8 @@
 //! Byte-preserving artifact edits and optional Linux executable wrapping.
 
+// Cargo also passes library dependencies to the shim and examples.
+#![deny(unused_crate_dependencies)]
+
 pub mod archive;
 pub mod artifact;
 mod byte_edits;
