@@ -11,8 +11,8 @@ Run `nix build` to build the generic `tool-wrapper` shim as a static musl
 executable on aarch64 or x86-64 Linux.
 
 Use `nix develop` for the Rust toolchain and Git hooks, `nix fmt` for Nix
-and Rust formatting, and `nix flake check` for Nix lints, Clippy, and the
-wrapper tests.
+and Rust formatting, and `nix flake check` for Nix lints, wrapper tests,
+Clippy across all feature configurations, and rustdoc with warnings denied.
 
 ## Wrap an executable
 
@@ -48,9 +48,9 @@ file in a private directory on the destination filesystem.
 ## Edit artifacts directly
 
 Use `tool-wrapper` with default features for byte-preserving path prefix
-maps, in-place edits to named little-endian ELF64 sections, and normalization
-of regular and thin `ar` archive dates and ownership. The artifact APIs run on
-Unix and accept mutable byte slices or open files.
+maps, in-place edits to named, uncompressed sections in little-endian ELF64,
+and normalization of regular and thin `ar` archive dates and ownership. The
+artifact APIs run on Unix and accept mutable byte slices or open files.
 
 ## Tests
 

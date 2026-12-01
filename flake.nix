@@ -98,7 +98,11 @@
                   "--all-targets"
                 ];
                 postCheck = ''
+                  cargo test --locked --offline --no-default-features --lib
+                  cargo clippy --locked --offline --no-default-features --all-targets -- -D warnings
+                  cargo clippy --locked --offline --features wrapper --all-targets -- -D warnings
                   cargo clippy --locked --offline --all-features --all-targets -- -D warnings
+                  RUSTDOCFLAGS="-D warnings" cargo doc --locked --offline --all-features --no-deps
                 '';
               }
             );
@@ -112,11 +116,18 @@
                     cargoBuildFlags = [
                       "--example"
                       "supervise"
+                      "--example"
+                      "failed-exec"
                     ];
+                    postPatch = ''
+                      cp ${./nix/tests/failed-exec.rs} examples/failed-exec.rs
+                    '';
                     doCheck = false;
                     installPhase = ''
                       mkdir -p "$out/bin"
-                      install "$(find target -path '*/release/examples/supervise' -type f -print -quit)" "$out/bin/"
+                      for example in supervise failed-exec; do
+                        install "$(find target -path "*/release/examples/$example" -type f -print -quit)" "$out/bin/"
+                      done
                     '';
                   }
                 );
@@ -140,6 +151,7 @@
                   fi
                   source ${./nix/tests/install-adjacent-wrapper.sh} "$wrapper" ${pkgs.runtimeShell}
                   python3 ${./nix/tests/supervision.py} ${supervisor}/bin/supervise ${pkgs.runtimeShell}
+                  ${supervisor}/bin/failed-exec 2>&-
                   touch "$out"
                 '';
           };

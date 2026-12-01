@@ -222,6 +222,48 @@ fn rewrite_reports_inspection_and_edit_errors() {
 }
 
 #[test]
+fn replacements_keep_their_word_role_in_argv_and_response_files() {
+    let inner = response(b"replace");
+    for (args, nested) in [([b"replace".to_vec()], false), ([reference(&inner)], true)] {
+        for (word, diagnostic) in [
+            (b"@candidate".as_slice(), "expanded as a response file"),
+            (b"x\0y".as_slice(), "contains a NUL byte"),
+        ] {
+            let mut staged = None;
+            let error = rewrite(&args, Gnu, Limits::default(), |_, files| {
+                staged = Some(files.stage(c"invalid-replacement-test", word)?);
+                Ok(Some(word.to_vec()))
+            })
+            .err()
+            .unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(diagnostic), "{error}");
+            assert_eq!(error.to_string().starts_with("response file "), nested);
+            let path = staged.unwrap();
+            let link = fs::read_link(OsStr::from_bytes(&path)).ok();
+            assert!(!link.is_some_and(|link| {
+                link.as_os_str()
+                    .as_bytes()
+                    .starts_with(b"/memfd:invalid-replacement-test")
+            }));
+        }
+        for word in [b"@".as_slice(), b"./@candidate"] {
+            let prepared = rewrite(&args, Gnu, Limits::default(), |_, _| {
+                Ok(Some(word.to_vec()))
+            })
+            .unwrap()
+            .unwrap();
+            let words = if nested {
+                arguments(prepared.args[0].strip_prefix(b"@").unwrap())
+            } else {
+                prepared.args
+            };
+            assert_eq!(words, [word.to_vec()]);
+        }
+    }
+}
+
+#[test]
 fn discards_inputs_staged_by_rejected_edits() {
     let args = [b"drop".to_vec(), b"keep".to_vec()];
     let prepared = rewrite(&args, Gnu, Limits::default(), |word, files| {

@@ -68,6 +68,11 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
 
     /// Walk physical headers, validating bounds through the last visited member.
     /// Returning `Break` leaves later headers unread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error from reading, physical layout validation, or the visitor.
+    /// Earlier calls to the visitor may already have taken effect.
     pub fn visit_headers(
         &mut self,
         mut visit: impl FnMut(&MemberHeader<'_>) -> io::Result<ControlFlow<()>>,
@@ -114,6 +119,12 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
     /// Visit the external paths a GNU thin archive depends on. Relative names
     /// are interpreted by the caller. Repeated name fields are coalesced.
     /// Different fields can still resolve to the same path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on read, layout, or name decoding failure. Physical
+    /// layout validation precedes callbacks. A later invalid name can follow
+    /// earlier calls to the visitor.
     pub fn visit_thin_paths(&mut self, mut visit: impl FnMut(&[u8])) -> io::Result<()> {
         if !self.thin {
             return Ok(());

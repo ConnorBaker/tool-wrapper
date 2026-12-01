@@ -49,6 +49,19 @@ pub trait Syntax {
 
     fn encode(&self, words: &[Argument]) -> Vec<u8>;
 
+    /// Check whether a replacement for an ordinary word preserves its role.
+    ///
+    /// This receives the final spelling, including any group prefix. The
+    /// walker calls it for replacements in argv and in response files.
+    ///
+    /// # Errors
+    ///
+    /// Reject spellings that the tool interprets as response-file references
+    /// or other structural syntax in this position.
+    fn validate_replacement(&self, _word: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Whether a word can round-trip through a response file.
     fn can_encode(&self, value: &[u8]) -> bool {
         !value.contains(&0)
@@ -93,6 +106,10 @@ impl Default for Limits {
 /// Visit effective arguments in command-line order, reporting inspection errors.
 ///
 /// A later error can follow earlier calls to the visitor.
+///
+/// # Errors
+///
+/// Returns errors from argument grouping, file inspection, or parsing.
 pub fn visit<S: Syntax>(
     args: &[Argument],
     syntax: S,
@@ -108,6 +125,10 @@ pub fn visit<S: Syntax>(
 
 /// Visit effective arguments until the callback returns `Break(())`.
 /// Arguments and files past the break are left uninspected.
+///
+/// # Errors
+///
+/// Returns the same inspection errors as [`visit`] for the arguments reached.
 pub fn visit_until<S: Syntax>(
     args: &[Argument],
     syntax: S,
@@ -131,9 +152,14 @@ pub fn visit_until<S: Syntax>(
 
 /// Edit effective arguments, staging only the changed files and their ancestors.
 ///
-/// A command with no changes returns `Ok(None)`. Inspection, editing and staging
-/// errors are returned to the caller. Descriptors added by the callback are
-/// retained only when its replacement is applied.
+/// A command with no changes returns `Ok(None)`. Descriptors added by the
+/// callback are retained only when its replacement is applied.
+///
+/// # Errors
+///
+/// Returns errors from inspection, the callback, replacement validation, or
+/// staging. An error drops the staged descriptors. Effects of callbacks
+/// outside the returned arguments and descriptors are the caller's responsibility.
 pub fn rewrite<S: Syntax>(
     args: &[Argument],
     syntax: S,
@@ -148,6 +174,10 @@ pub fn rewrite<S: Syntax>(
 /// Rewrite like [`rewrite`], with an option to stop at any effective argument.
 /// Returning `Break(())` drops all staged replacements, stops traversal,
 /// and returns `Ok(None)` so the caller can launch with the original argv.
+///
+/// # Errors
+///
+/// Returns the same errors as [`rewrite`] for the arguments reached.
 pub fn rewrite_until<S: Syntax>(
     args: &[Argument],
     syntax: S,
@@ -206,21 +236,20 @@ where
         };
         let mut edited = false;
         let mut index = 0;
+        let context = |error| match source {
+            Some(path) => file_error(path, error),
+            None => error,
+        };
         while index < args.len() {
             let checkpoint = self.files.len();
             let (word, edited_arg) = {
                 let tail = &args[index..];
-                let group = self
-                    .syntax
-                    .next_in(tail, source)
-                    .map_err(|error| match source {
-                        Some(path) => file_error(path, error),
-                        None => error,
-                    })?;
+                let group = self.syntax.next_in(tail, source).map_err(context)?;
                 if group.words == 0 || group.words > tail.len() {
                     return Err(io::Error::other("invalid response-file argument group").into());
                 }
                 index += group.words;
+                let ordinary = matches!(&group.kind, Kind::Word(_));
                 let replacement = match group.kind {
                     Kind::Word(word) => (self.edit)(word, &mut self.files)?
                         .continue_value()
@@ -239,6 +268,16 @@ where
                 } else {
                     [group.prefix, &value].concat()
                 };
+                if ordinary {
+                    if word.contains(&0) {
+                        return Err(context(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "replacement argument contains a NUL byte",
+                        ))
+                        .into());
+                    }
+                    self.syntax.validate_replacement(&word).map_err(context)?;
+                }
                 (word, edited_arg)
             };
             args.to_mut()[index - 1] = word;

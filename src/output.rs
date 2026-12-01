@@ -49,7 +49,13 @@ impl PendingOutput {
 
     /// Edit, sync, and rename the produced file. Readers see a complete file
     /// at the destination. Concurrent successful publishers replace it in
-    /// rename order. This does not sync the destination directory.
+    /// rename order. Durability covers the staged file's sync.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a staged entry that is nonregular, multiply linked, or changed
+    /// before publication. An editing, sync, or rename error leaves an
+    /// existing destination intact.
     pub fn publish(self, edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>) -> io::Result<()> {
         let file = open_nonblocking(&self.staged, OFlags::RDWR | OFlags::NOFOLLOW)?;
         let info = file.metadata()?;

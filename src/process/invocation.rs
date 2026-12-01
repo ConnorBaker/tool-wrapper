@@ -28,6 +28,7 @@ pub extern "C" fn save_invocation() {
     let mut action = MaybeUninit::<libc::sigaction>::zeroed();
     // SAFETY: sigaction initializes the output on success. A null input queries the current action.
     if unsafe { libc::sigaction(SIGPIPE, std::ptr::null(), action.as_mut_ptr()) } == 0
+        // SAFETY: sigaction succeeded and initialized action.
         && unsafe { action.assume_init().sa_sigaction } == libc::SIG_IGN
     {
         state |= IGNORE_SIGPIPE;

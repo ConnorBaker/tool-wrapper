@@ -100,7 +100,7 @@ pub fn blank_store_hashes(bytes: &mut [u8]) -> bool {
     changed
 }
 
-#[cfg(all(test, feature = "publish"))]
+#[cfg(test)]
 #[test]
 fn scans_a_candidate_ending_in_the_last_byte_of_a_file() -> io::Result<()> {
     use std::io::{Seek, SeekFrom};

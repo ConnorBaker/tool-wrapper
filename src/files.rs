@@ -173,54 +173,75 @@ pub fn read_regular(path: &OsStr, remaining: &mut usize) -> io::Result<Vec<u8>> 
 }
 
 /// Observe a direct output path before a tool starts and edit the new version.
-/// A relative path requires the working directory to stay the same until editing.
+///
+/// The final path component must be absent or a regular file with one link.
+/// Keep the output path and its ancestors stable during editing and cleanup.
+/// A relative path requires the working directory to stay the same.
 pub struct GeneratedFile {
     path: PathBuf,
     before: Option<Metadata>,
 }
 
+fn output_metadata(path: &Path) -> io::Result<Option<Metadata>> {
+    match path.symlink_metadata() {
+        Ok(info) if !info.is_file() => Err(io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        ))),
+        Ok(info) if info.nlink() != 1 => Err(io::Error::other(format!(
+            "{} has more than one link",
+            path.display()
+        ))),
+        Ok(info) => Ok(Some(info)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 impl GeneratedFile {
+    /// Record the initial state so an unchanged output can be recognized.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an existing nonregular or multiply linked entry
+    /// or a failed metadata lookup other than a missing path.
     pub fn new(path: PathBuf) -> io::Result<Self> {
-        let before = fs::metadata(&path).ok();
-        if before.as_ref().is_some_and(|info| !info.is_file()) {
-            return Err(io::Error::other(format!(
-                "{} is not a regular file",
-                path.display()
-            )));
-        }
+        let before = output_metadata(&path)?;
         Ok(Self { path, before })
     }
 
+    /// Apply an in-place edit to the generated output.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the output is absent, unchanged, unsuitable, or
+    /// cannot be opened and verified. After an editor or close error, attempts
+    /// to remove the output if the path still names the verified regular file
+    /// and it has one link.
     pub fn edit(
         self,
         tool: &str,
         update: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
         let path = &self.path;
-        let after = path
-            .metadata()
-            .ok()
+        let after = output_metadata(path)?
             .filter(|info| {
-                info.is_file()
-                    && self
-                        .before
-                        .as_ref()
-                        .is_none_or(|before| !same_version(before, info))
+                self.before
+                    .as_ref()
+                    .is_none_or(|before| !same_version(before, info))
             })
             .ok_or_else(|| io::Error::other(format!("{tool} didn't write {}", path.display())))?;
-        let mut verified = false;
+        let file = open_nonblocking(path, OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NOCTTY)?;
+        let info = file.metadata()?;
+        if !info.is_file() || info.nlink() != 1 || !same_version(&after, &info) {
+            return Err(io::Error::other(format!(
+                "{path:?} changed before it could be opened"
+            )));
+        }
         (|| {
-            let file = open_nonblocking(path, OFlags::RDWR)?;
-            let info = file.metadata()?;
-            if !info.is_file() || !same_version(&after, &info) {
-                return Err(io::Error::other(format!(
-                    "{path:?} changed before it could be opened"
-                )));
-            }
-            verified = true;
             update(&mut Artifact::File {
                 file: &file,
-                size: after.len(),
+                size: info.len(),
             })?;
             // SAFETY: into_raw_fd consumes the sole owner, and Linux closes
             // the descriptor even if close reports EINTR.
@@ -233,13 +254,9 @@ impl GeneratedFile {
             Ok(())
         })()
         .inspect_err(|_| {
-            if path.metadata().is_ok_and(|current| {
-                if verified {
-                    same_file(&after, &current)
-                } else {
-                    same_version(&after, &current)
-                }
-            }) {
+            if let Ok(Some(current)) = output_metadata(path)
+                && same_file(&info, &current)
+            {
                 let _ = fs::remove_file(path);
             }
         })
@@ -251,5 +268,72 @@ impl GeneratedFile {
         rewrite: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
     ) -> io::Result<()> {
         self.edit(tool, |output| output.rewrite(|bytes| Ok(rewrite(bytes))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn direct_output_refuses_symlinks_and_hard_links() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("source");
+        let output = directory.path().join("output");
+
+        for symbolic in [true, false] {
+            let tracked = GeneratedFile::new(output.clone())?;
+            fs::write(&target, b"original")?;
+            if symbolic {
+                symlink(&target, &output)?;
+            } else {
+                fs::hard_link(&target, &output)?;
+            }
+            assert!(GeneratedFile::new(output.clone()).is_err());
+            assert!(
+                tracked
+                    .edit("test", |_| panic!("followed an alias"))
+                    .is_err()
+            );
+            assert!(output.symlink_metadata().is_ok());
+            assert_eq!(fs::read(&target)?, b"original");
+            fs::remove_file(&output)?;
+        }
+
+        symlink(target.join("absent"), &output)?;
+        assert!(GeneratedFile::new(output).is_err());
+        assert_eq!(
+            GeneratedFile::new(target.join("child"))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::NotADirectory,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn direct_output_keeps_an_unchanged_file_and_removes_a_failed_edit() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("output");
+        fs::write(&output, b"original")?;
+        let tracked = GeneratedFile::new(output.clone())?;
+        assert!(
+            tracked
+                .edit("test", |_| panic!("edited unchanged output"))
+                .is_err()
+        );
+        assert_eq!(fs::read(&output)?, b"original");
+
+        let tracked = GeneratedFile::new(output.clone())?;
+        fs::write(&output, b"longer result")?;
+        let error = tracked.edit("test", |file| {
+            file.write(0, b"partial")?;
+            Err(io::Error::other("edit failed"))
+        });
+        assert_eq!(error.unwrap_err().to_string(), "edit failed");
+        assert!(!output.exists());
+        Ok(())
     }
 }

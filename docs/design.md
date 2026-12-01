@@ -48,8 +48,9 @@ that argfile rejected. The POSIX shell parser treated an unquoted `#` word
 as a comment.
 
 The core shares traversal, limits, and replay across grammars. A grammar
-supplies option grouping, response-file spelling, and quoting. The GNU parser handles the common subset of libiberty's quoting
-rules and leaves ambiguous backslash sequences to the original tool.
+supplies option grouping, response-file spelling, and quoting. The GNU parser
+handles the common subset of libiberty's quoting rules and reports ambiguous
+backslash sequences as inspection errors.
 Inspection-only adapters can reuse the traversal and launch with the original
 arguments. Replay supports working-directory and including-file lookup bases.
 When a file-relative response is relocated, its unchanged nested references
@@ -71,9 +72,9 @@ be edited in place. The process supervisor uses `rustix`'s typed child PID,
 signals, and process-group delivery helpers. It keeps the signal mask and
 sender check tied to the Linux wrapper's invocation protocol.
 
-The response walker uses Rust 1.98's `slice::subslice_range` to locate
-replacement spans in the original bytes. The process and scratch code also
-use standard library file locking and edition 2024 let chains.
+The response walker uses `slice::subslice_range` to locate replacement spans
+in the original bytes. Scratch leases use standard library file locking.
+The process and scratch code use edition 2024 let chains.
 [Rust slice API](https://doc.rust-lang.org/stable/std/primitive.slice.html#method.subslice_range),
 [Rust file locking API](https://doc.rust-lang.org/stable/std/fs/struct.File.html#method.lock),
 [Rust let chains](https://blog.rust-lang.org/2025/06/26/Rust-1.88.0/)

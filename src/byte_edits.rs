@@ -17,7 +17,11 @@ impl<'a> ByteEdits<'a> {
     }
 
     /// Replace a range in the original input. An empty range inserts bytes.
-    /// Panics if the range is out of bounds, reversed, or overlaps an earlier edit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the range is out of bounds, reversed, or starts before the
+    /// end of the previous edit.
     pub fn replace(&mut self, range: impl Into<Range<usize>>, replacement: &[u8]) {
         let range = range.into();
         let start = self.copied_until.unwrap_or(0);

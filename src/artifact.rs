@@ -36,6 +36,12 @@ impl Artifact<'_> {
         Ok(())
     }
 
+    /// Read a byte range without moving an open file's seek position.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-bounds range, an unrepresentable file
+    /// read length, or an I/O failure.
     pub fn read(&self, offset: u64, count: u64) -> io::Result<Vec<u8>> {
         self.read_bytes(offset, count).map(Cow::into_owned)
     }
@@ -68,6 +74,12 @@ impl Artifact<'_> {
         }
     }
 
+    /// Write a byte range without moving an open file's seek position.
+    ///
+    /// # Errors
+    ///
+    /// An out-of-bounds range is rejected before writing. A file write error
+    /// can leave some bytes applied.
     pub fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
         self.check_range(offset, bytes.len() as u64)?;
         match self {
@@ -83,6 +95,12 @@ impl Artifact<'_> {
     /// Rewrite the complete artifact. A callback error or `Ok(None)` leaves
     /// the bytes unchanged. Files can change length, while borrowed buffers
     /// must retain their original length.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the artifact cannot be read, the callback fails,
+    /// a borrowed buffer would change length, or a file operation fails.
+    /// Errors while resizing or writing a file can leave it partially updated.
     pub fn rewrite(
         &mut self,
         edit: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
@@ -120,7 +138,12 @@ pub fn is_elf(output: &Artifact<'_>) -> io::Result<bool> {
 }
 
 /// Update every file-backed section with this name, preserving its offset and size.
-/// Compressed sections with the requested name are rejected before any edits.
+///
+/// # Errors
+///
+/// Invalid section layouts or matching compressed sections are rejected
+/// before the callback runs. A later read or write error can leave earlier
+/// edits applied.
 pub fn edit_elf_sections(
     output: &mut Artifact<'_>,
     name: &[u8],
@@ -240,6 +263,10 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> ReadCacheOps for Positioned<R> 
 }
 
 /// Zero the metadata in a regular or thin archive after validating its member layout.
+///
+/// # Errors
+///
+/// An invalid member layout or a read error is reported before editing.
 /// A write error can still leave an in-place file edit partially applied.
 pub fn normalize_archive_metadata(output: &mut Artifact<'_>) -> io::Result<()> {
     // The date, UID, and GID fields are adjacent.

@@ -59,6 +59,7 @@ impl Tool {
     }
 
     /// Use staged arguments when available and retain their files for subsequent launches.
+    #[must_use = "the returned tool owns the prepared invocation"]
     pub fn with_prepared_args(mut self, prepared: Option<PreparedArgs>) -> Self {
         if let Some(prepared) = prepared {
             self.args = prepared.args;
@@ -135,10 +136,19 @@ impl Tool {
     }
 
     /// Replace the wrapper with the tool using its current arguments.
+    ///
+    /// On failure, return the status immediately as described by [`Tool::exec`].
+    #[must_use = "return the failed-exec status from the adapter"]
     pub fn forward(&self) -> i32 {
         self.exec(self.command(&self.args))
     }
 
+    /// Replace the wrapper with the configured command.
+    ///
+    /// On failure, returns 127. Pre-exec hooks may have already changed the
+    /// wrapper's standard descriptors and signal dispositions. Return the
+    /// status from the adapter so the wrapper exits with it.
+    #[must_use = "return the failed-exec status from the adapter"]
     pub fn exec(&self, mut command: Command) -> i32 {
         let error = command.exec();
         // A failed exec may have cleared CLOEXEC in this process.
@@ -278,6 +288,12 @@ impl Tool {
 
     /// Edit a freshly generated output after a successful run. Relative
     /// paths are interpreted in the command's working directory.
+    ///
+    /// # Errors
+    ///
+    /// The output must satisfy [`GeneratedFile`]'s path and file requirements.
+    /// Returns errors from output inspection, supervision, or editing. A
+    /// nonzero vendor exit is propagated as a status without running the editor.
     pub fn edit_output(
         &self,
         command: Command,

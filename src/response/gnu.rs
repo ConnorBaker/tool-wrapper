@@ -6,9 +6,13 @@ use std::io;
 
 /// GNU libiberty-style `@file` arguments as used by GNU ar and GCC.
 ///
-/// Ambiguous escape sequences are left to the tool. Libiberty versions differ
+/// Ambiguous escape sequences produce an inspection error. Libiberty versions differ
 /// in how they interpret backslashes inside quotes and before a newline.
 pub struct Gnu;
+
+fn include_path(word: &[u8]) -> Option<&[u8]> {
+    word.strip_prefix(b"@").filter(|path| !path.is_empty())
+}
 
 impl Syntax for Gnu {
     type Word<'a> = &'a [u8];
@@ -17,15 +21,15 @@ impl Syntax for Gnu {
 
     fn next<'a>(&self, words: &'a [Argument]) -> io::Result<Group<'a, Self::Word<'a>>> {
         let word = words[0].as_slice();
-        let (prefix, kind) = match word {
-            [b'@', path @ ..] if !path.is_empty() => (
+        let (prefix, kind) = match include_path(word) {
+            Some(path) => (
                 b"@".as_slice(),
                 Kind::Files {
                     paths: path,
                     separator: None,
                 },
             ),
-            _ => (b"".as_slice(), Kind::Word(word)),
+            None => (b"".as_slice(), Kind::Word(word)),
         };
         Ok(Group {
             words: 1,
@@ -48,6 +52,16 @@ impl Syntax for Gnu {
 
     fn encode(&self, words: &[Argument]) -> Vec<u8> {
         double_quoted_lines(words)
+    }
+
+    fn validate_replacement(&self, word: &[u8]) -> io::Result<()> {
+        if include_path(word).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GNU replacement would be expanded as a response file",
+            ));
+        }
+        Ok(())
     }
 }
 

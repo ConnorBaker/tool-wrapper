@@ -53,7 +53,7 @@ Choose the launch and editing APIs according to the tool's policy.
 | Capture seekable output | Pass a clone of `files::anonymous_file` to `Command::stdout` and read the original handle after the child exits. |
 | Normalize a generated file | Call `Tool::edit_output` with the command, expected output, and a callback. See the [archive example](../examples/normalize-ar.rs). |
 | Publish a fresh artifact atomically | Enable the `publish` feature and call `Tool::publish_output`. See the [atomic copy example](../examples/publish-output.rs). |
-| Normalize bytes returned by a compiler or linker API | Edit `Artifact::Bytes` or call the format-specific helper on the returned bytes. See the [JIT example](../examples/jit). |
+| Normalize bytes returned by a compiler or linker API | Wrap the returned buffer in `Artifact::Bytes` and pass it to a format-specific helper. See the [artifact API](../src/artifact.rs). |
 
 A supervised adapter can use the default command directly.
 
@@ -66,8 +66,8 @@ fn main() -> ExitCode {
 }
 ```
 
-The staged input and archive examples can run with `cat` and GNU `ar`. From
-the repository root, build them and install the shims in a temporary directory.
+The shell examples use `cat`, `cp`, GNU `ar`, and Clang. From the repository
+root, build the first examples and install their shims in a temporary directory.
 
 ```sh
 cargo build --locked --release --features wrapper --examples
@@ -95,8 +95,9 @@ can generate the executable wrapper during packaging.
 
 Call `response::visit` to inspect the effective arguments in order. Call
 `response::rewrite` to stage changed files and their ancestors and receive
-`PreparedArgs`. Apply those arguments with `Tool::with_prepared_args`. A
-successful rewrite with no edits leaves the original arguments in place.
+`Some(PreparedArgs)` when a rewrite is needed. Apply the returned option with
+`Tool::with_prepared_args`. A successful rewrite with no edits leaves the
+original arguments in place.
 Inspection, encoding and staging failures return errors. The default limits
 are 15 nested levels and 64 MiB across all response reads.
 Inspection requires a regular file whose seekable length agrees with a read
@@ -118,16 +119,19 @@ used by the GNU response parser. The format supplies its quote
 characters and the rule for whether to retain, drop, or reject escaped bytes.
 `quoting::push_double_quoted` appends one escaped word to an existing buffer.
 
-The core provides `Gnu` for libiberty-style `@file` arguments. It delegates
-ambiguous quoting to the wrapped tool and resolves relative paths from the
+The core provides `Gnu` for libiberty-style `@file` arguments. It rejects
+ambiguous quoting with an inspection error and resolves relative paths from the
 working directory. The wrapped tool must accept staged files at `/proc/self/fd`.
+GNU replay rejects ordinary word replacements that would become an `@file`
+include. Use `./@name` when a relative filename starts with `@`.
 Other tools can set `Syntax::FILE_RELATIVE` to resolve includes from the
 including file's directory. Replay preserves unchanged nested includes in
 a relocated file by writing their absolute paths. `Syntax::prepare_file` handles any additional
 path syntax before relocation. For example, the [Clang config shim](../examples/rewrite-clang-config.rs)
 expands simple `<CFGDIR>` paths using the original config location. The
 example handles explicit `--config=./path.cfg` options in Unix driver mode
-and delegates unsupported config syntax to Clang.
+and rejects unsupported syntax in files it inspects. Invocations containing
+`--`, top-level `@file` arguments, or `--driver-mode=…` go directly to Clang.
 [Clang configuration file rules](https://clang.llvm.org/docs/UsersManual.html#configuration-files)
 
 Call `response::option_group` from `Syntax::next` to classify plain words,
@@ -191,6 +195,8 @@ ar crU "$demo/source.a" "$demo/member"
 ar tv "$demo/published.a"
 ```
 
+Remove the temporary directory with `rm -r -- "$demo"` after the demos.
+
 ## Invocation semantics
 
 - `Tool::command` prepares a command with the exact argument bytes and the
@@ -198,12 +204,15 @@ ar tv "$demo/published.a"
   iterators of borrowed byte slices, such as generated flags chained with the
   original arguments. Descriptors closed at wrapper startup stay closed in the
   child even if the adapter configures redirection for them. `Tool::exec`
-  replaces the shim. With ordinary invocation, the executable inherits the
+  replaces the shim. If exec fails, return its status from the adapter since
+  the shim's pre-exec hooks may already have changed its process state. With
+  ordinary invocation, the executable inherits the
   caller's `SIGCHLD` and `SIGPIPE` dispositions.
 - `Tool::run` waits while forwarding cancellation signals. A wrapper without
   a terminal job puts the child in a new process group and forwards signals to
   that group. It shares the caller's process group when the wrapper is the
-  foreground job or has a standard stream attached to its controlling terminal.
+  foreground job on its controlling terminal, or when it has a controlling
+  terminal and a standard stream that supports `tcgetpgrp`.
   This lets the shell bring a background terminal job to the foreground. The
   wrapper mirrors a requested job-control stop when the child's wait status
   reports the same signal. A different stop or a continue clears the pending
@@ -226,8 +235,11 @@ ar tv "$demo/published.a"
   a terminating signal so captured staging resources can be cleaned up.
 - `Tool::edit_output` applies an editor after a successful run and checks that
   the executable generated the intended output. It resolves relative paths
-  against the command's working directory. Give concurrent invocations separate
-  output paths.
+  against the command's working directory. The final component must be absent
+  before launch or a regular file with one link. The output must be a regular
+  file with one link when opened for editing. Keep the output path and its
+  ancestors stable during editing and cleanup, and give concurrent invocations
+  separate output paths.
 
 ## Library interfaces
 
@@ -244,11 +256,14 @@ ar tv "$demo/published.a"
   directories. The caller selects a directory and passes its lease to
   `Tool::run` when descendants need to retain the lock. Acquisition reports
   why an unusable path could not be acquired.
-- [`artifact`](../src/artifact.rs) edits named ELF64 sections and normalizes
+- [`artifact`](../src/artifact.rs) edits named, uncompressed, file-backed
+  sections in little-endian ELF64 and normalizes
   regular and thin `ar` archive timestamps and ownership after validating the
   member layout. These edits preserve offsets. `Artifact::rewrite` loads the
   whole artifact and can resize a file in place or before atomic publication.
   A rewrite of a borrowed buffer must preserve its length.
+- [`archive`](../src/archive.rs) walks physical `ar` headers and visits
+  external member paths in GNU thin archives. The caller resolves those paths.
 - [`ByteEdits`](../src/byte_edits.rs) applies ordered replacements or
   insertions to a byte slice and copies the untouched ranges verbatim.
 - [`path_prefix_map`](../src/path_prefix_map.rs) parses and applies
