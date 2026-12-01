@@ -49,6 +49,7 @@ Choose the launch and editing APIs according to the tool's policy.
 | Run custom post-processing after a successful exit | Call `Tool::run_then` with the configured command, optional scratch directory, and callback. |
 | Inspect or rewrite nested response files | Use `response::visit` or `response::rewrite` with the tool's grammar. See the [GNU ar response-file example](../examples/rewrite-ar.rs). |
 | Supply rewritten inputs | Stage bytes with `InputFiles::stage`, attach the descriptors to the argument list with `PreparedArgs`, then launch. See the [staged input example](../examples/stage-input.rs). |
+| Rewrite a regular input or fresh output | `InputFiles::stage_rewrite` and `GeneratedFile::rewrite_text` accept editors that return `Ok(None)` to keep the bytes, `Ok(Some(bytes))` to replace them, or an error. [`GeneratedFile::edit`](../src/files.rs) documents cleanup after a failed output edit. |
 | Fill an input after inspecting the arguments | Call `InputFiles::reserve` for a path and a file handle. Fill the file through the handle before launch. |
 | Capture seekable output | Pass a clone of `files::anonymous_file` to `Command::stdout` and read the original handle after the child exits. |
 | Normalize a generated file | Call `Tool::edit_output` with the command, expected output, and a callback. See the [archive example](../examples/normalize-ar.rs). |
