@@ -56,3 +56,43 @@ fn the_relocated_vendor_inherits_the_installed_name_and_staged_input() -> io::Re
     assert!(prepared.status.success(), "{prepared:?}");
     Ok(())
 }
+
+#[test]
+fn supervised_launch_results() -> io::Result<()> {
+    const OUTCOMES: &str = "TOOL_WRAPPER_TEST_LAUNCH_OUTCOMES";
+    if env::var_os(OUTCOMES).is_none() {
+        let output = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "process::tests::supervised_launch_results",
+                "--test-threads=1",
+            ])
+            .env(OUTCOMES, "1")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        return Ok(());
+    }
+    let mut fails = Command::new(env::current_exe()?);
+    // SAFETY: constructing an OS error from a fixed errno is async-signal-safe.
+    unsafe { fails.pre_exec(|| Err(io::Error::from_raw_os_error(libc::EACCES))) };
+    let RunOutcome::LaunchFailed(error) = Tool::run_command(fails, None)? else {
+        panic!("expected a pre-exec failure")
+    };
+    assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+    let mut child = Command::new(env::current_exe()?);
+    child
+        .args(["--exact", "process::tests::returns_127"])
+        .env("TOOL_WRAPPER_TEST_EXIT_127", "1");
+    let RunOutcome::Exited(status) = Tool::run_command(child, None)? else {
+        panic!("expected a process exit")
+    };
+    assert_eq!(status.code(), Some(127));
+    Ok(())
+}
+
+#[test]
+fn returns_127() {
+    if env::var_os("TOOL_WRAPPER_TEST_EXIT_127").is_some() {
+        std::process::exit(127);
+    }
+}

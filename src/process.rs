@@ -43,6 +43,14 @@ impl PreparedArgs {
     }
 }
 
+/// What happened when a supervised command was launched.
+pub enum RunOutcome {
+    /// The command started and was reaped, with its actual exit status.
+    Exited(ExitStatus),
+    /// Spawning the command or running a pre-exec hook failed.
+    LaunchFailed(io::Error),
+}
+
 /// The installed wrapper, vendor executable, caller arguments, and staged inputs.
 pub struct Tool {
     name: Cow<'static, OsStr>,
@@ -178,6 +186,21 @@ impl Tool {
         self.run(self.command(&self.args), None).map(exit_status)
     }
 
+    /// Run and reap a child, reporting launch failure to stderr as status 127.
+    ///
+    /// See [`Self::run_command`] for signal forwarding and reaping requirements.
+    ///
+    /// # Errors
+    /// Returns errors from supervision.
+    pub fn run(&self, command: Command, lease: Option<&File>) -> io::Result<ExitStatus> {
+        match Self::run_command(command, lease)? {
+            RunOutcome::Exited(status) => Ok(status),
+            RunOutcome::LaunchFailed(error) => {
+                Ok(ExitStatus::from_raw(self.launch_failed(&error) << 8))
+            }
+        }
+    }
+
     /// Run and reap a child while forwarding cancellation signals.
     ///
     /// Call this from a single-threaded wrapper that owns child reaping. It
@@ -187,9 +210,9 @@ impl Tool {
     /// An optional scratch lease is inherited by the child and its descendants.
     ///
     /// # Errors
-    /// Returns errors from signal setup, waiting, or job control. Launch failure
-    /// prints a diagnostic and returns an exit status of 127.
-    pub fn run(&self, mut command: Command, lease: Option<&File>) -> io::Result<ExitStatus> {
+    /// Returns errors from signal setup, waiting, or job control. If the
+    /// command fails to launch, returns [`RunOutcome::LaunchFailed`].
+    pub fn run_command(mut command: Command, lease: Option<&File>) -> io::Result<RunOutcome> {
         let mask = SignalMask::block()?;
         let shared_group = shares_terminal_job();
         if !shared_group {
@@ -216,9 +239,7 @@ impl Tool {
         }
         let child = match command.spawn() {
             Ok(child) => child,
-            Err(error) => {
-                return Ok(ExitStatus::from_raw(self.launch_failed(&error) << 8));
-            }
+            Err(error) => return Ok(RunOutcome::LaunchFailed(error)),
         };
         let pid = Pid::from_child(&child);
         let forward = if shared_group {
@@ -229,7 +250,7 @@ impl Tool {
         let mut job = JobControl::default();
         loop {
             if let Some(status) = job.poll(pid)? {
-                return Ok(status);
+                return Ok(RunOutcome::Exited(status));
             }
             // The group's stop signal and the child's wait status can arrive in
             // either order. An unrelated child stop consumes an earlier request.
@@ -261,7 +282,7 @@ impl Tool {
                     job.requested = None;
                     if shared_group {
                         if let Some(status) = job.poll(pid)? {
-                            return Ok(status);
+                            return Ok(RunOutcome::Exited(status));
                         }
                         if job.stopped_by.is_none() {
                             continue;
