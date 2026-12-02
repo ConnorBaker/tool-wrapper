@@ -150,7 +150,7 @@
                     exit 1
                   fi
                   source ${./nix/tests/install-adjacent-wrapper.sh} "$wrapper" ${pkgs.runtimeShell}
-                  python3 ${./nix/tests/supervision.py} ${supervisor}/bin/supervise ${pkgs.runtimeShell}
+                  python3 ${./nix/tests/supervision.py} ${supervisor}/bin/supervise ${pkgs.runtimeShell} "$wrapper"
                   ${supervisor}/bin/failed-exec 2>&-
                   touch "$out"
                 '';

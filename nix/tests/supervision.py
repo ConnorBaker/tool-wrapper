@@ -206,9 +206,28 @@ def no_terminal(handled):
                 process.kill()
 
 
-def main(shim, shell):
+def failed_exec(shim, directory):
+    missing = directory / "missing"
+    shutil.copy2(shim, missing)
+    result = subprocess.run([missing], stderr=subprocess.PIPE, timeout=TIMEOUT)
+    assert result.returncode == 127 and b"wrapper: error: exec" in result.stderr, result
+    with open("/dev/full", "wb") as full:
+        result = subprocess.run([missing], stderr=full, timeout=TIMEOUT)
+        assert result.returncode == 127, result
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as broken:
+        for restore_signals in (True, False):
+            result = subprocess.run(
+                [missing], stderr=broken, restore_signals=restore_signals, timeout=TIMEOUT
+            )
+            assert result.returncode == 127, result
+
+
+def main(shim, shell, passthrough):
     with tempfile.TemporaryDirectory(prefix="supervision-") as directory:
         root = Path(directory)
+        failed_exec(passthrough, root)
         script = shlex.join([sys.executable, __file__, "--vendor"])
         wrapped = root / ".shim-wrapped"
         wrapped.write_text(f'#!{shell}\nexec {script} "$@"\n')

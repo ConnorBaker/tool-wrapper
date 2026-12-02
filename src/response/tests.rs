@@ -171,7 +171,7 @@ fn preserves_list_separators_and_untouched_paths() {
         files: InputFiles::default(),
     };
     let (replayed, edited) = walker
-        .walk_paths(paths.as_bytes(), Some(b','), None, 1)
+        .walk_paths(paths.as_bytes(), Some(b','), None, 1, &mut false)
         .unwrap()
         .unwrap();
     assert!(edited);
@@ -329,7 +329,7 @@ fn gnu_quotes_round_trip_byte_words() {
     assert!(Gnu.decode(br"'escaped\quote'").is_err());
 }
 
-struct FileRelative;
+struct FileRelative(Option<u8>);
 
 impl Syntax for FileRelative {
     type Word<'a> = &'a [u8];
@@ -339,6 +339,20 @@ impl Syntax for FileRelative {
 
     fn next<'a>(&self, words: &'a [Argument]) -> io::Result<Group<'a, Self::Word<'a>>> {
         Gnu.next(words)
+    }
+
+    fn next_in<'a>(
+        &self,
+        words: &'a [Argument],
+        source: Option<&Path>,
+    ) -> io::Result<Group<'a, Self::Word<'a>>> {
+        let mut group = self.next(words)?;
+        if source.is_some()
+            && let Kind::Files { separator, .. } = &mut group.kind
+        {
+            *separator = self.0;
+        }
+        Ok(group)
     }
 
     fn decode(&self, contents: &[u8]) -> io::Result<Arguments> {
@@ -358,17 +372,57 @@ fn rebases_unchanged_relative_includes_only_when_replaying_an_edit() {
     let root = response(format!("@{} @{}", changed.as_raw_fd(), unchanged.as_raw_fd()).as_bytes());
     let args = [reference(&root)];
     assert!(
-        rewrite(&args, FileRelative, Limits::default(), |_, _| Ok(None))
-            .unwrap()
-            .is_none()
-    );
-    let prepared = rewrite_until(&args, FileRelative, Limits::default(), replace_test_word())
+        rewrite(&args, FileRelative(None), Limits::default(), |_, _| Ok(
+            None
+        ))
         .unwrap()
-        .unwrap();
+        .is_none()
+    );
+    let prepared = rewrite_until(
+        &args,
+        FileRelative(None),
+        Limits::default(),
+        replace_test_word(),
+    )
+    .unwrap()
+    .unwrap();
     let staged_words = arguments(&prepared.args[0][1..]);
     assert_eq!(staged_words[1][1..], *unchanged_path.as_bytes());
     assert_eq!(
         arguments(&staged_words[0][1..]),
         [b"new \"value\"".as_slice()]
     );
+}
+
+#[test]
+fn validates_relative_list_rebases_only_when_replaying() -> io::Result<()> {
+    let directory = tempfile::Builder::new().prefix("response,").tempdir()?;
+    let path = directory.path().join("root");
+    fs::write(&path, b"@leaf replace stop")?;
+    fs::write(directory.path().join("leaf"), b"leaf")?;
+    let args = [[b"@", path.as_os_str().as_bytes()].concat()];
+    let syntax = || FileRelative(Some(b','));
+    let edit = |word: &[u8]| (word == b"replace").then(|| b"edited".to_vec());
+
+    assert!(rewrite(&args, syntax(), Limits::default(), |_, _| Ok(None))?.is_none());
+    let error = rewrite(&args, syntax(), Limits::default(), |word, _| Ok(edit(word)))
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("cannot preserve the path"));
+    let stopped = rewrite_until(&args, syntax(), Limits::default(), |word, _| {
+        Ok(if word == b"stop" {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(edit(word))
+        })
+    })?;
+    assert!(stopped.is_none());
+    assert!(
+        rewrite(&args, syntax(), Limits::default(), |word, _| {
+            Ok((word == b"leaf").then(|| b"edited".to_vec()))
+        })?
+        .is_some()
+    );
+    Ok(())
 }

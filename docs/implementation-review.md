@@ -14,7 +14,7 @@ invoking the editor. Skip deletion on an open or verification failure. After
 an editor or close failure, remove a potentially partial output only when the
 path still names the verified, singly linked regular file.
 
-**Evidence.** [GeneratedFile](../src/files.rs) follows links at both stages.
+**Evidence.** [GeneratedFile at the audit baseline](https://github.com/ConnorBaker/tool-wrapper/blob/c48110a897882c1c9a0c7dce0e54bae437fd21b8/src/files.rs) followed links at both stages.
 The native probe observed a write through a symlink, an editor error, deletion
 of the symlink, and retention of the partially edited target. Independent
 controls showed that editing through a hard link changed its peer and that

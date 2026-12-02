@@ -15,7 +15,7 @@ use rustix::termios::tcgetpgrp;
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -23,6 +23,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+
+const LAUNCH_FAILED: i32 = 127;
 
 /// A single Unix argument's bytes, without a terminating NUL.
 pub type Argument = Vec<u8>;
@@ -149,12 +151,13 @@ impl Tool {
     }
 
     fn launch_failed(&self, error: &io::Error) -> i32 {
-        eprintln!(
+        let _ = writeln!(
+            io::stderr().lock(),
             "{} wrapper: error: exec {}: {error}",
             self.name.to_string_lossy(),
             self.vendor.display()
         );
-        127
+        LAUNCH_FAILED
     }
 
     /// Replace the wrapper with the tool using its current arguments.
@@ -175,6 +178,11 @@ impl Tool {
         let error = command.exec();
         // A failed exec may have cleared CLOEXEC in this process.
         let _ = self.inputs.set_flags(FdFlags::CLOEXEC);
+        // Exec may also have reset SIGPIPE. An unread stderr pipe must not
+        // kill the wrapper while it reports the failure and returns its status.
+        if invocation::ignore_sigpipe().is_err() {
+            return LAUNCH_FAILED;
+        }
         self.launch_failed(&error)
     }
 

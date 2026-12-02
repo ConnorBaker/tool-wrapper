@@ -148,7 +148,8 @@ pub fn visit<S: Syntax>(
 }
 
 /// Visit effective arguments until the callback returns `Break(())`.
-/// Arguments and files past the break are left uninspected.
+/// A response file is decoded and prepared in full before visiting its
+/// arguments. A break stops further visits and prevents opening later includes.
 ///
 /// # Errors
 ///
@@ -260,6 +261,7 @@ where
             None
         };
         let mut edited = false;
+        let mut invalid_rebase = false;
         let mut index = 0;
         let context = |error| match source {
             Some(path) => file_error(path, error),
@@ -280,9 +282,13 @@ where
                         .continue_value()
                         .ok_or(Error::Stopped)?
                         .map(|word| (word, true)),
-                    Kind::Files { paths, separator } => {
-                        self.walk_paths(paths, separator, include_base, depth + 1)?
-                    }
+                    Kind::Files { paths, separator } => self.walk_paths(
+                        paths,
+                        separator,
+                        include_base,
+                        depth + 1,
+                        &mut invalid_rebase,
+                    )?,
                 };
                 let Some((value, edited_arg)) = replacement else {
                     self.files.truncate(checkpoint);
@@ -308,6 +314,9 @@ where
             args.to_mut()[index - 1] = word;
             edited |= edited_arg;
         }
+        if edited && invalid_rebase {
+            return Err(context(unrepresentable_include()).into());
+        }
         Ok(edited.then(|| args.into_owned()))
     }
 
@@ -317,6 +326,7 @@ where
         separator: Option<u8>,
         include_base: Option<&Path>,
         depth: usize,
+        invalid_rebase: &mut bool,
     ) -> Result<Option<(Argument, bool)>, Error> {
         let mut edited = false;
         let mut replacement = ByteEdits::new(paths);
@@ -329,7 +339,8 @@ where
                 .filter(|_| path.is_relative())
                 .map(|base| base.join(path));
             let staged = self.walk_file(rebased.as_deref().unwrap_or(path), depth)?;
-            edited |= staged.is_some();
+            let replaced = staged.is_some();
+            edited |= replaced;
             if !self.replay {
                 continue;
             }
@@ -339,7 +350,12 @@ where
                 continue;
             };
             if separator.is_some_and(|separator| value.contains(&separator)) {
-                return Err(unrepresentable_include().into());
+                if replaced {
+                    return Err(unrepresentable_include().into());
+                }
+                // The original spelling remains usable unless this file moves.
+                *invalid_rebase = true;
+                continue;
             }
             let range = paths.subslice_range(field).expect("field from split");
             replacement.replace(range, &value);

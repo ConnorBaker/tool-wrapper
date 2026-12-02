@@ -113,7 +113,9 @@ bypasses the adapter's work. The callback can return `ControlFlow::Break(())`
 to stop before inspecting further arguments or files. A break during rewrite
 also discards edits and their staged descriptors, so the caller can forward
 the original arguments. Use this for invocations such as `--version` and
-`--dryrun` when the adapter leaves them alone.
+`--dryrun` when the adapter leaves them alone. Each response file is decoded
+and prepared in full before its first callback, so malformed syntax later in
+that file can still cause an error before the callback runs.
 
 For other byte-oriented formats, `quoting::split_words` exposes the scanner
 used by the GNU response parser. The format supplies its quote

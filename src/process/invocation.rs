@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
@@ -65,13 +65,21 @@ impl CallerState {
                 }
                 // Command resets SIGPIPE before calling the hook. An exec
                 // normally preserves the caller's ignored disposition.
-                if self.sigpipe_ignored && libc::signal(SIGPIPE, libc::SIG_IGN) == libc::SIG_ERR {
-                    return Err(io::Error::last_os_error());
+                if self.sigpipe_ignored {
+                    ignore_sigpipe()?;
                 }
                 Ok(())
             });
         }
     }
+}
+
+pub(super) fn ignore_sigpipe() -> io::Result<()> {
+    // SAFETY: SIGPIPE is a valid catchable signal and SIG_IGN a valid action.
+    if unsafe { libc::signal(SIGPIPE, libc::SIG_IGN) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Report what `wrap_tool!`'s startup hook captured. Without the hook, nothing is reported closed or ignored.
@@ -174,7 +182,11 @@ fn wrapper_exit(result: io::Result<i32>, label: &OsStr) -> ExitCode {
         // Linux reports the low eight bits of a normal exit status.
         Ok(code) => ExitCode::from(code.to_le_bytes()[0]),
         Err(error) => {
-            eprintln!("{} wrapper: error: {error}", label.to_string_lossy());
+            let _ = writeln!(
+                io::stderr().lock(),
+                "{} wrapper: error: {error}",
+                label.to_string_lossy()
+            );
             ExitCode::FAILURE
         }
     }

@@ -4,7 +4,7 @@ use crate::files::{descriptor_path, quoted_path, same_file};
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use rustix::io::retry_on_intr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf, absolute};
@@ -180,7 +180,8 @@ impl Drop for ScratchDirectory {
             && same_file(&opened, &current)
             && let Err(error) = fs::remove_dir_all(&self.path)
         {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr().lock(),
                 "tool wrapper: cannot remove {}: {error}",
                 quoted_path(&self.path)
             );
