@@ -1,6 +1,7 @@
 from contextlib import closing, suppress
 import os
 from pathlib import Path
+import resource
 import select
 import shlex
 import shutil
@@ -224,10 +225,43 @@ def failed_exec(shim, directory):
             assert result.returncode == 127, result
 
 
-def main(shim, shell, passthrough):
+def process_and_file_contracts(probe, directory):
+    missing = directory / "missing command"
+    for mode in ("missing-exec", "missing-run"):
+        result = subprocess.run(
+            [probe, mode, missing], stderr=subprocess.PIPE, timeout=TIMEOUT
+        )
+        assert result.returncode == 127 and os.fsencode(missing) in result.stderr, result
+
+    for stream, code in [
+        ("stdin", "assert sys.stdin.buffer.read() == b''"),
+        ("stdout", "sys.stdout.buffer.write(b'x' * (1 << 20))"),
+        ("stderr", "sys.stderr.buffer.write(b'x' * (1 << 20))"),
+    ]:
+        subprocess.run(
+            [probe, stream, sys.executable, "-c", f"import sys; {code}"],
+            check=True, timeout=TIMEOUT,
+        )
+
+    sparse = directory / "sparse"
+    with sparse.open("wb") as file:
+        file.truncate(256 * 1024**2)
+
+    def limit_address_space():
+        limit = 96 * 1024**2
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+    subprocess.run(
+        [probe, "allocate", sparse], preexec_fn=limit_address_space,
+        check=True, timeout=TIMEOUT,
+    )
+
+
+def main(shim, shell, passthrough, probe):
     with tempfile.TemporaryDirectory(prefix="supervision-") as directory:
         root = Path(directory)
         failed_exec(passthrough, root)
+        process_and_file_contracts(probe, root)
         script = shlex.join([sys.executable, __file__, "--vendor"])
         wrapped = root / ".shim-wrapped"
         wrapped.write_text(f'#!{shell}\nexec {script} "$@"\n')

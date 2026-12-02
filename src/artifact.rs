@@ -47,10 +47,17 @@ impl Artifact<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error for an out-of-bounds range, an unrepresentable file
-    /// read length, or an I/O failure.
+    /// Returns an error for an out-of-bounds range, an unrepresentable read
+    /// length, an allocation failure, or an I/O failure.
     pub fn read(&self, offset: u64, count: u64) -> io::Result<Vec<u8>> {
-        self.read_bytes(offset, count).map(Cow::into_owned)
+        match self.read_bytes(offset, count)? {
+            Cow::Owned(bytes) => Ok(bytes),
+            Cow::Borrowed(bytes) => {
+                let mut owned = reserve_bytes(bytes.len())?;
+                owned.extend_from_slice(bytes);
+                Ok(owned)
+            }
+        }
     }
 
     fn read_exact_at(&self, offset: u64, into: &mut [u8]) -> io::Result<()> {
@@ -74,7 +81,8 @@ impl Artifact<'_> {
             Self::File { file, .. } => {
                 let count = usize::try_from(count)
                     .map_err(|_| io::Error::other("byte range exceeds the address space"))?;
-                let mut bytes = vec![0; count];
+                let mut bytes = reserve_bytes(count)?;
+                bytes.resize(count, 0);
                 file.read_exact_at(&mut bytes, offset)?;
                 Ok(Cow::Owned(bytes))
             }
@@ -136,6 +144,14 @@ impl Artifact<'_> {
             }
         }
     }
+}
+
+fn reserve_bytes(count: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(count)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    Ok(bytes)
 }
 
 fn slice_index(index: u64) -> usize {

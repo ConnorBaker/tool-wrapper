@@ -4,7 +4,8 @@
 pub enum Escape {
     /// Include the escaped byte in the word.
     Keep,
-    /// Omit the escaped byte, as for a supported line continuation.
+    /// Omit the escaped byte and mark the word as present. A standalone
+    /// escape with this outcome produces an empty word.
     Drop,
     /// Fail to decode the word.
     Reject,
@@ -74,4 +75,15 @@ pub fn double_quoted_lines(words: &[Vec<u8>]) -> Vec<u8> {
         text.push(b'\n');
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Escape, split_words};
+
+    #[test]
+    fn dropping_an_escape_preserves_the_argument() {
+        let words = split_words(b"a \\\" b\\\"c", b"\"", |_, _| Escape::Drop);
+        assert_eq!(words, Some(vec![b"a".to_vec(), Vec::new(), b"bc".to_vec()]));
+    }
 }

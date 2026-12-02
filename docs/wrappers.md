@@ -225,7 +225,11 @@ Remove the temporary directory with `rm -r -- "$demo"` after the demos.
   directly and again through the shim.
   The shim itself must be single-threaded and own child reaping. Callers can
   launch separate shim processes in parallel, and the wrapped tool can create
-  its own threads and subprocesses. After cleanup,
+  its own threads and subprocesses. Supervision closes an implicit stdin
+  pipe before waiting. Redirect stdout and stderr to a file or pass a pipe
+  writer with a concurrent reader. An implicit stdout or stderr pipe causes
+  supervision to kill and reap the direct child and return `InvalidInput`.
+  After cleanup,
   `exit_status` returns the child's exit code or re-raises its terminating signal.
   The supervisor waits for the direct child. Descendants receive group signals
   while they remain in the group. If the shim dies, Linux sends `SIGKILL` to

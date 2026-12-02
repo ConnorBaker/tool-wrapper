@@ -150,12 +150,12 @@ impl Tool {
         self.vendor = vendor;
     }
 
-    fn launch_failed(&self, error: &io::Error) -> i32 {
+    fn launch_failed(&self, program: &OsStr, error: &io::Error) -> i32 {
         let _ = writeln!(
             io::stderr().lock(),
             "{} wrapper: error: exec {}: {error}",
             self.name.to_string_lossy(),
-            self.vendor.display()
+            Path::new(program).display()
         );
         LAUNCH_FAILED
     }
@@ -183,7 +183,7 @@ impl Tool {
         if invocation::ignore_sigpipe().is_err() {
             return LAUNCH_FAILED;
         }
-        self.launch_failed(&error)
+        self.launch_failed(command.get_program(), &error)
     }
 
     /// Run with the current arguments and propagate the tool's exit code or terminating signal.
@@ -200,12 +200,12 @@ impl Tool {
     ///
     /// # Errors
     /// Returns errors from supervision.
-    pub fn run(&self, command: Command, lease: Option<&File>) -> io::Result<ExitStatus> {
-        match Self::run_command(command, lease)? {
+    pub fn run(&self, mut command: Command, lease: Option<&File>) -> io::Result<ExitStatus> {
+        match Self::supervise_command(&mut command, lease)? {
             RunOutcome::Exited(status) => Ok(status),
-            RunOutcome::LaunchFailed(error) => {
-                Ok(ExitStatus::from_raw(self.launch_failed(&error) << 8))
-            }
+            RunOutcome::LaunchFailed(error) => Ok(ExitStatus::from_raw(
+                self.launch_failed(command.get_program(), &error) << 8,
+            )),
         }
     }
 
@@ -216,11 +216,20 @@ impl Tool {
     /// blocked signals on the calling thread. The wrapped program may start
     /// its own threads and subprocesses. This method waits for the direct child.
     /// An optional scratch lease is inherited by the child and its descendants.
+    /// An implicit stdin pipe is closed before waiting. For stdout and stderr,
+    /// redirect to a file or pass a pipe writer whose reader is drained
+    /// concurrently. Implicit output pipes are detected after spawn, at which
+    /// point the direct child is killed and reaped.
     ///
     /// # Errors
-    /// Returns errors from signal setup, waiting, or job control. If the
-    /// command fails to launch, returns [`RunOutcome::LaunchFailed`].
+    /// Returns `InvalidInput` for an implicit output pipe, or errors from
+    /// signal setup, waiting, or job control. If the command fails to launch,
+    /// returns [`RunOutcome::LaunchFailed`].
     pub fn run_command(mut command: Command, lease: Option<&File>) -> io::Result<RunOutcome> {
+        Self::supervise_command(&mut command, lease)
+    }
+
+    fn supervise_command(command: &mut Command, lease: Option<&File>) -> io::Result<RunOutcome> {
         let mask = SignalMask::block()?;
         let shared_group = shares_terminal_job();
         if !shared_group {
@@ -245,10 +254,19 @@ impl Tool {
                 restore_signals(&original, &original_child)
             });
         }
-        let child = match command.spawn() {
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => return Ok(RunOutcome::LaunchFailed(error)),
         };
+        drop(child.stdin.take());
+        if child.stdout.is_some() || child.stderr.is_some() {
+            child.kill()?;
+            child.wait()?;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "supervision requires caller-owned stdout and stderr redirections",
+            ));
+        }
         let pid = Pid::from_child(&child);
         let forward = if shared_group {
             kill_process

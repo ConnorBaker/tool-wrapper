@@ -117,15 +117,15 @@
                       "--example"
                       "supervise"
                       "--example"
-                      "failed-exec"
+                      "contracts"
                     ];
                     postPatch = ''
-                      cp ${./nix/tests/failed-exec.rs} examples/failed-exec.rs
+                      cp ${./nix/tests/contracts.rs} examples/contracts.rs
                     '';
                     doCheck = false;
                     installPhase = ''
                       mkdir -p "$out/bin"
-                      for example in supervise failed-exec; do
+                      for example in supervise contracts; do
                         install "$(find target -path "*/release/examples/$example" -type f -print -quit)" "$out/bin/"
                       done
                     '';
@@ -150,8 +150,8 @@
                     exit 1
                   fi
                   source ${./nix/tests/install-adjacent-wrapper.sh} "$wrapper" ${pkgs.runtimeShell}
-                  python3 ${./nix/tests/supervision.py} ${supervisor}/bin/supervise ${pkgs.runtimeShell} "$wrapper"
-                  ${supervisor}/bin/failed-exec 2>&-
+                  python3 ${./nix/tests/supervision.py} ${supervisor}/bin/supervise ${pkgs.runtimeShell} "$wrapper" ${supervisor}/bin/contracts
+                  ${supervisor}/bin/contracts 2>&-
                   touch "$out"
                 '';
           };
