@@ -59,6 +59,10 @@ fn main() -> ExitCode {
                 Ok(64 + error.raw_os_error().unwrap())
             }
             b"descriptor-hooks" => descriptor_hooks::probe(tool, std::path::Path::new(&path)),
+            b"sigchld-siblings" => {
+                sibling_notifications(&path, &args.next().unwrap())?;
+                Ok(0)
+            }
             b"read-staged" => {
                 assert_eq!(std::fs::read(path)?, b"staged contents");
                 Ok(0)
@@ -179,25 +183,99 @@ fn main() -> ExitCode {
     })
 }
 
-fn supervised_signal_state() -> io::Result<()> {
-    // SAFETY: The fixture is single-threaded and runs in its own process.
-    // The sigaction and mask storage is initialized and the signal is catchable.
+fn set_sigchld(handler: libc::sighandler_t, flags: libc::c_int) {
+    // SAFETY: The single-threaded fixture owns its signal disposition.
     unsafe {
-        let mut child: libc::sigaction = std::mem::zeroed();
-        child.sa_sigaction = libc::SIG_IGN;
-        libc::sigemptyset(&raw mut child.sa_mask);
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handler;
+        action.sa_flags = flags;
+        assert_eq!(libc::sigemptyset(&raw mut action.sa_mask), 0);
         assert_eq!(
-            libc::sigaction(libc::SIGCHLD, &raw const child, std::ptr::null_mut()),
+            libc::sigaction(libc::SIGCHLD, &raw const action, std::ptr::null_mut()),
             0
         );
-        let mut mask: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&raw mut mask);
-        libc::sigaddset(&raw mut mask, libc::SIGUSR1);
+    }
+}
+
+fn block_only(signal: libc::c_int) {
+    // SAFETY: The single-threaded fixture owns its mask and supplies valid set storage.
+    unsafe {
+        let mut mask = std::mem::zeroed();
+        assert_eq!(libc::sigemptyset(&raw mut mask), 0);
+        assert_eq!(libc::sigaddset(&raw mut mask, signal), 0);
         assert_eq!(
             libc::sigprocmask(libc::SIG_SETMASK, &raw const mask, std::ptr::null_mut()),
             0
         );
     }
+}
+
+fn sibling_notifications(python: &std::ffi::OsStr, script: &std::ffi::OsStr) -> io::Result<()> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+    extern "C" fn observe(_: libc::c_int) {}
+    let pending = || {
+        // SAFETY: sigpending initializes the queried set.
+        unsafe {
+            let mut set = std::mem::zeroed();
+            assert_eq!(libc::sigpending(&raw mut set), 0);
+            libc::sigismember(&raw const set, libc::SIGCHLD)
+        }
+    };
+
+    block_only(libc::SIGCHLD);
+    set_sigchld(observe as *const () as libc::sighandler_t, 0);
+    let mut sibling = Command::new(python)
+        .args(["-IS", "-c", "import sys; sys.exit(37)"])
+        .spawn()?;
+    waitid(
+        WaitId::Pid(Pid::from_child(&sibling)),
+        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+    )?;
+    assert_eq!(pending(), 1);
+    // Rust rejects this path before fork. Installing SIG_DFL can still discard
+    // the earlier notification, independently of consuming or reaping a child.
+    let bad = Command::new(std::ffi::OsStr::from_bytes(b"bad\0name"));
+    assert!(matches!(
+        Tool::run_command(bad, None)?,
+        RunOutcome::LaunchFailed(_)
+    ));
+    assert_eq!(pending(), 0);
+    assert_eq!(sibling.wait()?.code(), Some(37));
+
+    for (handler, flags) in [(libc::SIG_IGN, 0), (libc::SIG_DFL, libc::SA_NOCLDWAIT)] {
+        set_sigchld(handler, flags);
+        let mut sibling = Command::new(python)
+            .args([
+                "-IS",
+                "-c",
+                "import sys; sys.stdin.buffer.read(1); sys.exit(37)",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let mut vendor = Command::new(python);
+        vendor
+            .arg("-IS")
+            .arg(script)
+            .arg("--release-sibling")
+            .arg(sibling.id().to_string());
+        vendor.stdout(sibling.stdin.take().unwrap());
+        assert!(matches!(Tool::run_command(vendor, None)?, RunOutcome::Exited(s) if s.success()));
+        assert_eq!(sibling.wait()?.code(), Some(37));
+
+        // A sibling that exits after restoration is automatically reaped.
+        let error = Command::new(python)
+            .args(["-IS", "-c", "pass"])
+            .status()
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+    }
+    Ok(())
+}
+
+fn supervised_signal_state() -> io::Result<()> {
+    set_sigchld(libc::SIG_IGN, 0);
+    block_only(libc::SIGUSR1);
     let fixture = std::env::current_exe()?;
     let mut child = Command::new(&fixture);
     child.args(["signal-state", "-"]);

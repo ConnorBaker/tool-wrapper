@@ -289,6 +289,9 @@ def child_exit_wakeup():
 
 def process_and_file_contracts(probe, directory):
     child_exit_wakeup()
+    subprocess.run(
+        [probe, "sigchld-siblings", sys.executable, __file__], check=True, timeout=TIMEOUT,
+    )
     missing = directory / "missing command"
     for mode in ("missing-exec", "missing-run"):
         result = subprocess.run(
@@ -387,5 +390,13 @@ def main(shim, shell, passthrough, probe):
 if __name__ == "__main__":
     if sys.argv[1] == "--vendor":
         vendor(sys.argv[2])
+    elif sys.argv[1] == "--release-sibling":
+        # Our supervisor's other child stays alive on a pipe until we release
+        # it. Hold the supervisor inside run_command until that child has exited.
+        with os.fdopen(os.pidfd_open(int(sys.argv[2])), "rb", buffering=0) as sibling:
+            poller = select.poll()
+            poller.register(sibling, select.POLLIN)
+            os.write(1, b"G")
+            assert poller.poll(TIMEOUT * 1000) == [(sibling.fileno(), select.POLLIN)]
     else:
         main(*sys.argv[1:])

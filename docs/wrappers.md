@@ -206,7 +206,8 @@ When reservation observes an absent destination, publication uses Linux
 gets `AlreadyExists` while the winner's regular file remains there.
 An unsupported no-replace operation returns the filesystem error.
 When reservation observes a regular file, successful publishers replace
-the destination in rename order.
+the destination in rename order. The producer and its descendants must finish
+writing the staged file and report write errors before handing it to the editor.
 The wrapper syncs the file before rename, opens the destination parent for
 reading, renames into that directory by descriptor, then syncs the same
 descriptor. A successful return covers the edited file and its destination
@@ -285,7 +286,10 @@ The proof inventory identifies which steps are verified and which rely on Linux 
   The shim must be single-threaded, own direct-child reaping and be the
   sole consumer of blocked `SIGCHLD` during supervision. Each synchronous
   receive consumes a pending signal, including a notification about another
-  child. Restoring the caller's mask can deliver signals that are still
+  child. Installing the temporary action can discard an already-pending
+  `SIGCHLD`, including on a failed launch. Callers that use `SIG_IGN` or
+  `SA_NOCLDWAIT` may need to reap other children that exit during supervision.
+  Restoring the caller's mask can deliver signals that are still
   pending at that point. Callers can
   launch separate shim processes in parallel, and the wrapped tool can create
   its own threads and subprocesses. Supervision closes an implicit stdin

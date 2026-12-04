@@ -63,3 +63,8 @@ Kani complements those proofs where an actual dependency, destructor or ABI call
 - **Archive prefix dispatch.** Verus verifies the pinned GNU, COFF and BSD selection code from the header observations it actually consumes. An EOF probe costs no header read. Reducing the shipping buffer to three headers broke the COFF proof and the native four-header regression. Choosing the wrong table, suppressing a table error and looking up an ordinary member at EOF each failed the corresponding proof. [Source-extracted proof](../proof/archive_admission.rs) · [Archive cases](../src/archive/object_cases.rs)
 - **Pinned portable byte search.** Kani exercises the GNU/COFF name reader with arbitrary contents of a 24-byte suffix at alignment +1. Ignoring NUL in the aligned word loop changed the result. Returning bytes from the start of the table preserved lengths and failed the pointer check. Both mutants still reached all four named outcomes. [Search and origin harness](../proof/archive_fields.rs)
 - **Public ELF editor.** Kani rejects every possible input of length at most 130 before section projection. A 131-byte witness reaches the projection sentinel. For a separate fixed layout with a nonempty selection, a native exhaustive check compares the full result over every original and replacement byte and both callback choices. [Negative proof](../proof/object_elf.rs) · [Public checks](../src/tests.rs)
+- **Original callback bytes.** Without disjoint selected ranges, Verus admits a
+  two-visit trace in which the first write changes a byte from zero to one and
+  the second callback reads one. The strengthened editor contract ties each
+  callback to the entry image. Omitting disjointness then fails the proof.
+  [Callback proof](../proof/elf_callbacks.rs)

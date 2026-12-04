@@ -73,6 +73,12 @@ verus! {
         }
     }
 
+    /// Every callback receives its section's bytes from the entry image.
+    pub(super) open spec fn original_payloads(image: Seq<u8>, visits: Seq<Visit>) -> bool {
+        forall|i:int| 0 <= i < visits.len() ==>
+            crate::file_bytes::located(image, (#[trigger] visits[i]).offset as int, visits[i].before)
+    }
+
     pub(super) open spec fn follows(visits: Seq<Visit>, ranges: Seq<(u64,u64)>) -> bool {
         &&& visits.len() <= ranges.len()
         &&& forall|i:int| 0 <= i < visits.len() ==> {
@@ -128,7 +134,7 @@ proof_trait! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).visits().len() == 0, old(io).payload() is Ready,
-    ensures observed(old(io).image(), final(io).visits()),
+    ensures original_payloads(old(io).image(), final(io).visits()), observed(old(io).image(), final(io).visits()),
         payload_outcome(old(io).image(), final(io).image(), issued(final(io)), old(io).buffered(), final(io).payload(), r),
         match elf::plan(old(io),name@) {
             Err(e) => r == Err(e) && *final(io) == *old(io),
@@ -151,7 +157,7 @@ pub(super) fn edit<E: Edits>(io: &mut E, name: &[u8]) -> Result<bool, E::Error> 
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant elf::plan(old(io),name@) == Ok(ranges@), elf::within(ranges@,old(io).image().len()),
             io.payload() is Ready, io.buffered() == old(io).buffered(),
-            observed(old(io).image(), io.visits()), io.image() == applied(old(io).image(), issued(io)),
+            original_payloads(old(io).image(), io.visits()), observed(old(io).image(), io.visits()), io.image() == applied(old(io).image(), issued(io)),
             io.image().len() == old(io).image().len(), old(io).payload_io_available() ==> io.payload_io_available(),
             i == io.visits().len(), follows(io.visits(), ranges@),
             changed == (issued(io).len() > 0),
@@ -162,7 +168,10 @@ pub(super) fn edit<E: Edits>(io: &mut E, name: &[u8]) -> Result<bool, E::Error> 
         let mut bytes = io.read(offset, size)?;
         proof_decl! { let ghost prev = io.visits(); }
         let edit = io.update(&mut bytes);
-        proof! { assert(io.visits().drop_last() =~= prev); }
+        proof! {
+            assert(io.visits().drop_last() =~= prev);
+            elf::callbacks::after_visit(old(io), name@, ranges@, io.visits());
+        }
         if edit {
             proof! { assert(requested(io.visits()).drop_last() =~= requested(prev)); }
             io.write(offset, &bytes)?;

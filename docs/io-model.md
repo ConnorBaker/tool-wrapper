@@ -148,7 +148,12 @@ the requested metadata from the open file without changing its seek position.
 The editor requires an uncompressed section-name table and checks the
 selected ranges against other sections and header storage before invoking
 any callback. The proof of edit isolation assumes the adapter reports the
-metadata decoded by `object` for one stable file image. Returning true
+metadata decoded by `object` for one stable file image. Each callback sees
+its section's bytes from the image at entry. The selection also uses the
+original names. In a file with two matching sections, editing the name
+table itself could rename the second section and it was still visited.
+Changing the table's final NUL made the next edit reject the image.
+Returning true
 writes the callback's fixed-size buffer back at that section's offset.
 The shared positioned-write contract preserves file length and bytes outside
 the attempted interval on error. Within it, a buffered write can commit a
@@ -224,6 +229,52 @@ protected from overwrite by the kernel's atomic no-replace operation.
 [Publication protocol](../src/output/publication.rs)
 [Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html)
 [Linux fsync](https://man7.org/linux/man-pages/man2/fsync.2.html)
+
+Two reservations made before either rename illustrate the distinction. Starting
+with a regular file, both publishers succeeded. The pathname read B after the
+second rename, while a descriptor opened after the first still read A. Starting
+with an absent name, the second publisher received `EEXIST` and A remained.
+Holding the parent descriptor fixes the directory, but Linux rename has no
+operand for the expected destination inode. Conditional replacement among
+cooperating writers would need a stable lock shared across renames and a
+generation check under that lock. The published tujob and CUDA adapters do
+not use staged publication. CUDA's direct edits depend on the binding
+stability described below. [Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html)
+
+The publisher opens the staged inode after the producer exits. Linux tracks
+writeback errors per open file description. On Linux 7.0/aarch64, a private
+FUSE filesystem accepted a 4 KiB buffered `pwrite`, failed the subsequent
+writeback with `EIO`, and acknowledged every filesystem sync request. The
+writer's first `fsync` returned `EIO`. An independent descriptor opened
+afterward returned success, as did a retry on the writer. A descriptor held
+open since before the write received its own `EIO`. The backing file retained
+all 4 KiB of the original bytes. With writeback enabled to succeed, the
+same sequence stored all replacement bytes and every sync returned zero.
+In a separate run the writer exited zero without checking `fsync`. The
+first observer to reopen and sync received the outstanding `EIO`. A
+sequential probe of Linux v7.0's `errseq` implementation agreed with both
+outcomes.
+
+The wrapper can thus return success after a producer ignored an earlier
+error. Content integrity depends on the producer propagating write and
+writeback failures. The installer likewise opens the staged copy for sync
+after the copy command returns. The publication fixture checks the wrapper
+response to file and directory sync errors. Power-loss recovery requires
+separate evidence from the filesystem and storage stack.
+[Kernel error tracking](https://github.com/torvalds/linux/blob/v7.0/lib/errseq.c)
+· [VFS writeback](https://docs.kernel.org/filesystems/vfs.html#handling-errors-during-writeback)
+· [Publication fixture](../nix/tests/producer_effects.py)
+
+Six abrupt guest shutdowns tested the replacing-rename sequence on ext4.
+Each started with a durable `old-value`, synced a staged `new-value`,
+renamed it into the destination directory, and read `new-value` there.
+Killing QEMU at that point and remounting the image recovered `old-value`
+in all three trials. Killing it after syncing the same destination directory
+descriptor passed to `renameat` recovered `new-value` in all three trials.
+The guest ran Linux 7.2.12 on x86 KVM with `data=ordered,commit=600` and
+default barriers. QEMU 11.1.2 used a private raw virtio-blk disk with
+`cache=none,aio=threads`. Each run used a fresh image and a fresh recovery
+boot. The host and its backing device kept power throughout.
 
 Direct editing snapshots device, inode, length, modification time and change
 time before the producer. The post-producer pathname and the opened file
@@ -328,6 +379,16 @@ blocked signals at the mask change. A successful mask restore makes a
 pending, previously blocked signal newly eligible precisely when the saved
 mask omits it. A synchronous receive consumes a pending signal, and
 standard signals of the same number can coalesce.
+Installing the default `SIGCHLD` action can discard a notification that was
+pending on entry, even if spawn subsequently fails before creating a child.
+The sibling's waitable status survives. A sibling that exits while the
+temporary action is installed can leave a waitable status even if the
+caller normally requests automatic reaping with `SIG_IGN` or `SA_NOCLDWAIT`.
+Restoring the action does not retroactively reap that sibling. The wake
+theorem starts with a poll of the newly launched target, after setup.
+[Linux signal action implementation](https://github.com/torvalds/linux/blob/v7.0/kernel/signal.c)
+· [Linux child wait semantics](https://man7.org/linux/man-pages/man2/waitpid.2.html)
+
 The proof's at-most-once property counts forwarding attempts for one
 received observation. Signal generation counts and delivery to descendants
 depend on the environment. [Supervisor](../src/process/supervision.rs)

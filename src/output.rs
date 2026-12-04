@@ -44,8 +44,9 @@ impl PendingOutput {
         &self.0.staged
     }
 
-    /// Edit, sync, and rename the produced file. Keep the staged file
-    /// unchanged after the editor returns. Readers see a complete file at
+    /// Edit, sync, and rename the produced file. The producer must finish its
+    /// writes, report write errors, and release the contents for exclusive
+    /// editing before publication. Readers see a complete file at
     /// the destination. If reservation observed an absent destination, Linux
     /// publishes with `RENAME_NOREPLACE`. If it observed a regular file,
     /// successful publishers replace the destination in rename order.

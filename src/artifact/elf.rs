@@ -4,6 +4,10 @@ use super::range::{Region, range_end};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+#[path = "../../proof/elf_callbacks.rs"]
+pub(super) mod callbacks;
+
 pub(super) struct Headers {
     pub size: u64,
     pub header_size: u64,

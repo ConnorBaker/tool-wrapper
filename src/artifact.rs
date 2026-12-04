@@ -256,7 +256,9 @@ pub fn is_elf(output: &Artifact<'_>) -> io::Result<bool> {
 /// Update every file-backed section with this name in a version-1 little-endian
 /// ELF64 image, preserving its offset and size.
 ///
-/// The callback sees each matching section in table order. Returning `true`
+/// The callback sees the original bytes of each matching section in table
+/// order. Selection uses the names at entry, including when a callback edits
+/// the section-name table itself. Returning `true`
 /// writes the fixed-size buffer back to that section's original file offset.
 /// Keep the backing file at its recorded length and stable against other
 /// writers and status-flag changes throughout the edit.

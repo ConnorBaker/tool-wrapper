@@ -72,6 +72,8 @@ Use this section to track changes in proof scope. For each boundary, record
 the public behavior, the evidence that checks it, and what remains open.
 When closing an item, link the executable proof or fixture and record which
 deliberately wrong behavior it catches in the [event audit](./event-audit.md).
+The [December boundary investigation](#boundary-investigation-december-2026)
+records the latest proof, Linux experiments and consumer findings.
 The flake runs Verus, Kani, and native tests. Its Kani gate requires every listed harness, including proofs without cover statements, and checks each named outcome in its own harness on both architectures. [Harness inventory](../nix/kani-cases.json) · [Receipt checker](../nix/kani-results.jq) The per-revision Kani receipts identify the checked scope. [Check definitions](../flake.nix) · [Kani gate](../nix/proof.nix)
 
 | Boundary | Connection already checked | Work still open |
@@ -547,8 +549,9 @@ minimum stack size. [Edit precondition](../src/byte_edits.rs)
     The wrapper checks ranges against the logical file length, rejects
     matching compressed file-backed sections, and checks every selected nonempty range
     for overlap with header storage and other file-backed sections. Validation
-    finishes before the first callback. Each callback receives the bytes read
-    at its section offset. Returning true requests a write of that fixed-size
+    finishes before the first callback. Each callback receives the bytes
+    at its section offset in the original image, including every completed
+    callback before an error. Returning true requests a write of that fixed-size
     buffer at the same offset. A failed payload read records the offset and length of the next planned section. A payload error returns the failing read or
     write error. A failed write preserves the length and the bytes outside
     the attempted range, including earlier disjoint edits, under the
@@ -707,6 +710,89 @@ coverage. [Proof root](../proof/lib.rs) [Pass-through binary](../src/bin/tool-wr
 | Structured files | ELF editing has a Verus contract over decoded metadata. Archive normalization has a wire-level contract. Thin-archive acceptance is proved conditional on successful I/O, reservations, and the pinned `object` parser's acceptance and ordinary name candidates. The driver checks those names against their physical offsets. | Full ELF wire-to-edit verification would require an all-input refinement of `object` and the metadata adapter. A wire-level acceptance theorem still needs the member decoder and search to refine their observations. GNU, BSD and COFF prefix dispatch and common-member offset lookup are now checked on the pinned source. [Dispatch and lookup](../proof/archive_admission.rs) The pinned standard library supplies contracts for container primitives. [ELF planner](../src/artifact/elf.rs) [Thin archive](../src/archive/thin.rs) |
 | Response files and adapters | Recursive replay, GNU byte coding, staged descriptor registration and local grammar helpers have proofs. GNU ar and Clang exercise the supported replay examples, including file-relative config paths. | Verus connects the real recursive traversal to the pinned GNU lexer model under matching per-occurrence reads and identity preparation. A visitor that breaks or fails observes a prefix. The vendor can preserve an unreadable include as a literal where the library returns a read error. [Expansion theorem](../proof/gnu_expansion.rs) Each custom syntax still needs its own classification, preparation, encoding and path-resolution rules. Proving a wrapper edits only the intended vendor behavior requires a specification of that vendor and its callback. [Syntax interface](../src/response.rs) [Clang example](../examples/rewrite-clang-config.rs) [Native Clang comparison](../nix/tests/clang_config.py) |
 | Adjacent installation | The installer syncs the staged shim, claims the hidden name, syncs the directory, atomically exchanges both names, and syncs the directory again. A Linux trace checks the operations and their order. Faults and interruptions check which executable remains public. | The protocol requires Linux exchange support, successful syncs and a private build directory. Hardware and filesystem behavior on power loss before the last sync remain external to the Rust proof. [Installation outcomes](./design.md#adjacent-installation) [Installer fixture](../nix/tests/install-adjacent-wrapper.sh) |
+
+### Boundary investigation, December 2026
+
+On aarch64-linux and x86_64-linux, Verus discharged 325 items in the
+production proof root and the separate SysV theorem.
+
+- **Process progress.** After setup, the wake proof covers the interval
+  from a nonterminal poll through the target's exit notification. Fair
+  scheduling, eventual child termination and resumption after a stop remain
+  necessary for progress. A Linux regression exercises an earlier interval:
+  even a launch rejected before fork can clear a pending sibling notification.
+  Another child exiting during supervision remained waitable under each of two
+  inherited automatic-reaping policies. The application must own sibling
+  reaping as well as signal consumption. Tujob's pipe reader runs in a
+  separate process. After the supervised child exits it drains immediately
+  available output. A descendant that keeps writing can prolong that drain.
+  [Signal model](./io-model.md#process-effects) · [Public native probe](../nix/tests/contracts.rs)
+  · [Tujob pipe reader](https://github.com/ConnorBaker/nix-tujob/blob/b0a898b7b3ed9311379e12ad2ec3193140ee0dee/rust/tujob/src/lib.rs#L132-L179)
+- **Filesystem publication.** The initial lookup chooses create-only or
+  last-rename-wins semantics. Two live publishers distinguish them. An
+  open parent descriptor fixes the directory. An existing name can still
+  change before rename. Direct-edit cleanup has a similar lookup-to-unlink
+  interval. Neither consumer enables staged publication. CUDA uses direct
+  output editing and requires a stable output binding. A private FUSE
+  writeback failure also showed exactly when a new descriptor can miss a
+  producer's earlier `EIO`. The storage guarantee depends on producer error
+  reporting, a durably linked parent, and the filesystem honoring both syncs.
+  Six ext4 guest crashes recovered the old file in all three trials cut
+  before directory sync and the new file in all three cut afterward.
+  [Publication experiments and assumptions](./io-model.md#publication)
+  · [CUDA nvlink adapter](https://github.com/ConnorBaker/nixpkgs/blob/f51336f73168be4d67da7b7d0ad8f49fd3a8a6f9/pkgs/development/cuda-modules/wrapper/rust/src/adapters/nvlink.rs)
+- **ELF editing.** Verus proves that every callback receives the original bytes
+  at its selected offset, even when a later I/O operation fails. Removing the
+  disjointness premise admits a one-byte overlap where a later callback
+  sees the earlier edit. Selection and callback input are
+  relative to the original image. Editing the name table itself can change
+  what a second call selects or make it reject the file. The open wire-level
+  obligation is to relate the pinned reader's returned tables, names and
+  errors to arbitrary backing bytes and offsets. A next step is to verify
+  the pinned reader's direct and extended table-count branches against
+  checked ranges, then compose row and string lookups with those ranges.
+  Kani already checks symbolic families through the real dependency.
+  [ELF checks](../proof/object_elf.rs) · [Callback proof](../proof/elf_callbacks.rs)
+  · [Editor contract](../src/artifact/sections.rs)
+- **Thin archives.** Eleven native fixtures exercised an ordinary member
+  between two valid members. For example, an indexed name decoding to
+  `/SYM64/` made `object` classify the member as non-thin. An interior
+  offset could yield a reader candidate that the wrapper rejected. In both
+  cases the public visitor observed only the preceding member and returned
+  `InvalidData`. Tujob routes that failure to its stock compiler path. A
+  stronger acceptance proof needs the dependency's member classification,
+  numeric-field parsing, and first LF-or-NUL search for arbitrary name lengths.
+  The existing validation already checks the origin of every name delivered.
+  [Candidate adapter](../src/archive.rs) · [Name validation](../src/archive/index.rs)
+  · [Tujob archive scan](https://github.com/ConnorBaker/nix-tujob/blob/b0a898b7b3ed9311379e12ad2ec3193140ee0dee/rust/core/src/entries.rs)
+- **CUDA response files.** The CUDA adapter and vendor disagree on an
+  accepted output operand. To reproduce in a fresh directory, write
+  `b'-ghls lcs-abs -o A\\  \n'` to `r` (Python bytes literal, one backslash
+  followed by two spaces), then run `nvlink -optf r`. On aarch64 with CUDA
+  13.5.37, vendor nvlink exited zero and wrote 9,072 bytes to `A`. The
+  installed wrapper ran the vendor, looked for `A ` and returned status 1,
+  leaving `A` behind. Native aarch64 and x86_64 tests of the exact published
+  CUDA 13.5.37 packages repeated the comparison with a relocatable object.
+  Both produced a 3,112-byte file named `41` in hex, with vendor status 0
+  and wrapper status 1. With the output operand quoted as `"A "`, both
+  returned 0 and produced the filename `41 20`. Trimming the decoded word
+  would lose that distinction. A separate aarch64 ptxas 13.4.92 probe
+  decoded operand bytes `41 5c 5c 5c 22 42` as `41 5c 22 42`, where the
+  adapter produced `41 5c 42`. A CUDA decoder correction needs to test
+  backslash runs as well as spaces at token edges. That requires
+  retaining quote and escape information in the CUDA decoder and comparing
+  names, bytes and status against the vendor. Bypassing output processing
+  would skip nvlink's store-reference policy. The generic splitter proof
+  establishes the configured grammar. The GNU result has a separate vendor
+  specification. [CUDA decoder](https://github.com/ConnorBaker/nixpkgs/blob/f51336f73168be4d67da7b7d0ad8f49fd3a8a6f9/pkgs/development/cuda-modules/wrapper/rust/src/arguments.rs#L16-L25)
+  · [Vendor-backed tests](https://github.com/ConnorBaker/nixpkgs/blob/f51336f73168be4d67da7b7d0ad8f49fd3a8a6f9/pkgs/development/cuda-modules/packages/cuda_nvcc/tests/nvlink-output.sh)
+- **Tujob response files.** The published scanner calls the library's GNU
+  decoder, but owns the traversal stack, byte budget, cache and stock-command
+  fallback. It preserves missing includes as literal arguments. The token
+  theorem applies to the shared decoder. The library's recursive traversal
+  theorem does not cover that separate stack or its cache of reads and
+  failures. [Tujob traversal](https://github.com/ConnorBaker/nix-tujob/blob/b0a898b7b3ed9311379e12ad2ec3193140ee0dee/rust/tools/src/shared.rs#L22-L55)
+  · [Read cache](https://github.com/ConnorBaker/nix-tujob/blob/b0a898b7b3ed9311379e12ad2ec3193140ee0dee/rust/core/src/scan.rs#L421-L452)
 
 ### Which code owns each dependency boundary?
 

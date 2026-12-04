@@ -187,7 +187,10 @@ impl Tool {
     /// direct-child reaping and consumption of blocked SIGCHLD. It
     /// temporarily changes the process's SIGCHLD disposition and waits for
     /// blocked signals on the calling thread, consuming notifications even
-    /// when they refer to another child. The wrapped program may start
+    /// when they refer to another child. Setup can discard an already-pending
+    /// SIGCHLD, even on launch failure. Siblings that exit during supervision
+    /// may require an explicit wait despite the caller's usual automatic reaping.
+    /// The wrapped program may start
     /// its own threads and subprocesses. This method waits for the direct child.
     /// The supervisor sets the command's process group from the terminal job,
     /// overriding any earlier process-group selection on the command.
