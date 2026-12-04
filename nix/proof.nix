@@ -21,7 +21,17 @@ let
     block '498,522p' member_storage
     block '739,743p' data
     sed -n '998,1014p' "$reader" > "$out/decimal.rs"
-    block '1056,1064p' sysv
+    # Ordinary inline names have an exhaustive 16-byte Kani proof. Use that
+    # result for this leaf when compiling the common-header routing in Verus.
+    {
+      echo '{'
+      sed -n '468,491p' "$reader"
+      echo 'inline_name(header.name)'
+      sed -n '496p' "$reader"
+      echo 'Ok(Decoded {name,header_file_size,file_offset,file_size}) }'
+    } > "$out/fields.rs"
+    block '1052,1064p' sysv_full
+    block '1076,1083p' bsd_name
     sed -n '1051,1065p' "$reader" > "$out/extended_name.rs"
     reader=${vendor}/object-0.41.0/src/read/read_ref.rs
     echo "a184ec6e27b724e4ad7f93ca8a174efce2057f6878c9f664f19882a2c458ed02  $reader" | sha256sum --check
@@ -96,8 +106,6 @@ in
     cd ${src}
     OBJECT_ARCHIVE_FIELDS=${archiveBranches} VERUS_USE_RUSTUP=0 \
       ${verus}/verus --cfg pinned_archive --crate-type lib --edition 2024 --no-cheating proof/lib.rs
-    OBJECT_ARCHIVE_SYSV=${archiveBranches}/sysv.rs VERUS_USE_RUSTUP=0 \
-      ${verus}/verus --crate-type lib --edition 2024 --no-cheating proof/archive_sysv.rs
     touch "$out"
   '';
   kani =

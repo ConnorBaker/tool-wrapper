@@ -4,6 +4,134 @@ use object::LittleEndian;
 use object::elf::{FileHeader64, SectionHeader64};
 use object::read::ReadRef;
 use object::read::elf::{FileHeader, SectionHeader};
+use rustix::io::Errno;
+use std::cell::Cell;
+use std::fs::File;
+use std::io;
+use std::mem::ManuallyDrop;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::FileExt;
+
+const DESCRIPTOR: i32 = 42;
+
+fn model_file() -> ManuallyDrop<File> {
+    // This handle exists only in the model. The descriptor is never inspected,
+    // read or closed by the kernel.
+    ManuallyDrop::new(unsafe { File::from_raw_fd(DESCRIPTOR) })
+}
+
+fn unexpected_metadata_read(_: &File, _: u64, _: u64) -> io::Result<Vec<u8>> {
+    panic!("an empty or out-of-bounds request reached the file")
+}
+
+#[kani::proof]
+#[kani::stub(super::super::read_file, unexpected_metadata_read)]
+#[kani::unwind(7)]
+fn positioned_elf_metadata_checks_bounds_before_reading() {
+    let size: u64 = kani::any();
+    let at: u64 = kani::any();
+    let count: u64 = kani::any();
+    let fits = u128::from(at) + u128::from(count) <= u128::from(size);
+    kani::assume(count == 0 || !fits);
+    let handle = model_file();
+    let file = super::Artifact::File(super::super::FileArtifact {
+        file: &handle,
+        size,
+    });
+    let cache = super::Cache::default();
+    let data = super::Metadata {
+        file: &file,
+        cache: &cache,
+    };
+    let result = data.read_bytes_at(at, count);
+    if fits {
+        assert!(result.is_ok_and(|bytes| bytes.is_empty()));
+    } else {
+        assert!(result.is_err());
+    }
+    kani::cover!(
+        count == 0 && at == size && size == u64::MAX,
+        "empty read at the largest logical EOF"
+    );
+    kani::cover!(
+        u128::from(at) + u128::from(count) > u128::from(u64::MAX),
+        "unrepresentable end"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum ReadTail {
+    Data,
+    Eof,
+    Errno(i32),
+}
+
+thread_local! {
+    static SHORT_READ: Cell<Option<(u64, u8, ReadTail)>> = const { Cell::new(None) };
+}
+
+fn partial_positioned_read(file: &File, into: &mut [u8], at: u64) -> io::Result<usize> {
+    assert!(file.as_raw_fd() == DESCRIPTOR);
+    let (start, step, tail) = SHORT_READ.get().unwrap();
+    SHORT_READ.set(Some((start, step + 1, tail)));
+    match step {
+        0 | 1 => {
+            assert!((at, into.len()) == (start, 3));
+            if step == 0 {
+                return Err(io::Error::from_raw_os_error(Errno::INTR.raw_os_error()));
+            }
+            into[0] = 5;
+            Ok(1)
+        }
+        2 => {
+            assert!((at, into.len()) == (start + 1, 2));
+            match tail {
+                ReadTail::Data => {
+                    into.copy_from_slice(&[6, 7]);
+                    Ok(2)
+                }
+                ReadTail::Eof => Ok(0),
+                ReadTail::Errno(errno) => Err(io::Error::from_raw_os_error(errno)),
+            }
+        }
+        _ => panic!("positioned read continued after a terminal outcome"),
+    }
+}
+
+#[kani::proof]
+#[kani::stub(<File as FileExt>::read_at, partial_positioned_read)]
+#[kani::unwind(6)]
+fn native_elf_read_retries_and_finishes_the_requested_bytes() {
+    let at: u64 = kani::any();
+    kani::assume(at <= u64::MAX - 3);
+    let tail = if kani::any() {
+        ReadTail::Data
+    } else if kani::any() {
+        ReadTail::Eof
+    } else {
+        let errno = kani::any();
+        kani::assume(errno != Errno::INTR.raw_os_error());
+        ReadTail::Errno(errno)
+    };
+    SHORT_READ.set(Some((at, 0, tail)));
+    let result = super::super::read_file(&model_file(), at, 3);
+    match (tail, result) {
+        (ReadTail::Data, Ok(bytes)) => assert!(bytes == [5, 6, 7]),
+        (ReadTail::Eof, Err(error)) => assert!(error.kind() == io::ErrorKind::UnexpectedEof),
+        (ReadTail::Errno(errno), Err(error)) => assert!(error.raw_os_error() == Some(errno)),
+        _ => panic!("unexpected result from the exact read"),
+    };
+    assert!(SHORT_READ.get().unwrap().1 == 3);
+    kani::cover!(
+        matches!(tail, ReadTail::Data),
+        "short read completes after EINTR"
+    );
+    kani::cover!(matches!(tail, ReadTail::Eof), "EOF after a partial read");
+    kani::cover!(
+        matches!(tail, ReadTail::Errno(_)),
+        "OS error after a partial read"
+    );
+}
 
 #[kani::proof]
 #[kani::unwind(5)]

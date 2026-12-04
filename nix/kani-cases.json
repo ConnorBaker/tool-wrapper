@@ -2,6 +2,7 @@
   "archive::kani_object::object_inline_thin_member_borrows_its_header_name": [],
   "archive::kani_object::object_thin_name_table_borrows_the_encoded_file_offset": [],
   "artifact::object_elf::kani_proofs::native_cache_maps_absolute_file_coordinates": ["cache hit above i64::MAX"],
+  "artifact::object_elf::kani_proofs::native_elf_read_retries_and_finishes_the_requested_bytes": ["short read completes after EINTR", "EOF after a partial read", "OS error after a partial read"],
   "artifact::object_elf::kani_proofs::native_metadata_cache_preserves_errno_and_borrowed_offsets": [],
   "artifact::object_elf::kani_proofs::native_tables_from_symbolic_sized_image": ["maximum counts and final string-table index"],
   "artifact::object_elf::kani_proofs::object_elf64_header_identification_and_fields": [],
@@ -13,6 +14,7 @@
   "artifact::object_elf::kani_proofs::object_elf64_section_fields_match_wire_bytes": [],
   "artifact::object_elf::kani_proofs::object_elf64_section_names_and_payloads_borrow_wire_offsets": ["native adapter borrows the second of two equal string tables"],
   "artifact::object_elf::kani_proofs::object_elf64_table_extents_and_row_origins": ["extended section table above 65535 rows", "extended program table above 65535 rows"],
+  "artifact::object_elf::kani_proofs::positioned_elf_metadata_checks_bounds_before_reading": ["empty read at the largest logical EOF", "unrepresentable end"],
   "artifact::object_elf::kani_proofs::public_rejects_every_image_below_131_bytes": [],
   "classify_linux_wait_status": [],
   "command_closure_retains_and_releases_its_files": [

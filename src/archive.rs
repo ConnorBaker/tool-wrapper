@@ -170,8 +170,7 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
 
 impl<'a> thin::Members for ArchiveFile<'a, Snapshot<'a>> {
     fn candidate(&self, offset: u64) -> Option<&[u8]> {
-        let member = self.member(ArchiveOffset(offset)).ok()?;
-        member.is_thin().then(|| member.name())
+        thin::external_name!(self, offset)
     }
 }
 

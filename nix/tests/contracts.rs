@@ -42,6 +42,21 @@ fn main() -> ExitCode {
         };
         let path = args.next().unwrap();
         match mode.as_bytes() {
+            b"elf-edit" => {
+                let file = File::options().read(true).write(true).open(path)?;
+                let changed = tool_wrapper::artifact::edit_elf_sections(
+                    &mut Artifact::file(&file)?,
+                    b".edit",
+                    |payload| {
+                        assert_eq!(payload, b"old");
+                        println!("edit");
+                        payload.copy_from_slice(b"new");
+                        true
+                    },
+                )?;
+                assert!(changed);
+                Ok(0)
+            }
             b"captured-state" => {
                 let state = caller_state();
                 let [stdin, stdout, stderr] = state.closed_stdio.map(i32::from);

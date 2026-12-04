@@ -3,6 +3,15 @@
 use memchr::{memchr as dispatched_search, memchr2 as dispatched_either};
 use object::read::ReadRef;
 
+#[macro_use]
+#[path = "../src/proof_macros.rs"]
+mod proof_macros;
+mod archive_leaves;
+#[path = "../src/bytes.rs"]
+mod bytes;
+#[path = "../src/decimal.rs"]
+mod decimal;
+
 fn portable_search(needle: u8, bytes: &[u8]) -> Option<usize> {
     memchr::arch::all::memchr::One::new(needle).find(bytes)
 }
@@ -24,17 +33,7 @@ fn pinned_inline_name_borrows_the_first_delimited_prefix() {
     assert_eq!(name.as_ptr(), raw.as_ptr());
     assert!(n <= field.len());
 
-    // A symbolic witness checks every field position without duplicating the search.
-    let i = usize::from(kani::any::<u8>() & 15);
-    if field[i] == b'/' {
-        assert!(n <= i && field[n] == b'/');
-    }
-    if n < field.len() {
-        assert!(matches!(field[n], b'/' | b' '));
-    }
-    if (n == field.len() || field[n] == b' ') && i < n {
-        assert_ne!(field[i], b' ');
-    }
+    assert_eq!(n, archive_leaves::inline_name(field).len());
     kani::cover!(n == 0, "empty inline name");
     kani::cover!(n == 16, "full sixteen-byte inline name");
     kani::cover!(
@@ -55,19 +54,7 @@ fn pinned_size_and_name_offset_decimal() {
     let field = &bytes[..len];
     let actual = parse_u64_digits(field, 10);
 
-    // A space ends the decimal number, so the suffix may contain any bytes.
-    let mut expected = (field.first() != Some(&b' ')).then_some(0u64);
-    for &byte in field {
-        if byte == b' ' {
-            break;
-        }
-        if !byte.is_ascii_digit() {
-            expected = None;
-            break;
-        }
-        expected = expected.map(|value| value * 10 + u64::from(byte - b'0'));
-    }
-    assert_eq!(actual, expected);
+    assert_eq!(actual, archive_leaves::parse_u64_digits(field, 10));
     kani::cover!(
         actual.is_some_and(|value| value > 99_999_999_999_999),
         "fifteen-digit offset"

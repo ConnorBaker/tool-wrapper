@@ -272,6 +272,20 @@ pub(super) fn collect<S: Source>(
     Ok((headers, range))
 }
 
+// ArchiveFile::member uses the active name table. Hand only external names
+// to the path validator, even if a table entry spells a stored member.
+macro_rules! external_name {
+    ($archive:expr, $offset:expr) => {{
+        let member = $archive.member(ArchiveOffset($offset)).ok()?;
+        if member.is_thin() {
+            Some(member.name())
+        } else {
+            None
+        }
+    }};
+}
+pub(super) use external_name;
+
 proof_trait! {
     trait Members {
         spec { spec fn candidates(&self) -> spec_fn(u64) -> Option<Seq<u8>>; }

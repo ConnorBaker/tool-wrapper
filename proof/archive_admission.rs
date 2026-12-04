@@ -1,10 +1,12 @@
 //! Admission and offset lookup for the common GNU, COFF and BSD archive layouts.
 //!
 //! The decisions come from the hash-checked object source. Inputs are the
-//! positioned reads and field-decoder results for each header and name table. A failed header read retains the cursor.
+//! positioned reads of retained headers and table bytes. A failed header read retains the cursor.
 //! Classification uses the resolved name, which can differ from the inline
 //! field, and the cursor skips the original declared size for stored members.
 
+#[path = "archive_names.rs"]
+mod names;
 use crate::thin::PROBE_HEADERS;
 use vstd::prelude::*;
 use vstd::std_specs::cmp::PartialEqSpec;
@@ -45,9 +47,7 @@ trait Reader<'a>: Copy {
         ensures r == self.region(*old(offset),size), *final(offset) as int == *old(offset) as int + if r is Ok {size as int} else {0},
             r matches Ok(bytes) ==> bytes.len() == size,
     { include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/advance.rs")) }
-    spec fn fields(&self, header:&'a [u8], payload:u64, names:Table<'a>) -> Result<Decoded<'a>,Error>;
-    fn decode(self, header:&'a [u8], payload:u64, names:Table<'a>) -> (r:Result<Decoded<'a>,Error>)
-        ensures r == self.fields(header,payload,names);
+
 }
 trait ReadSize {
     fn read_error(self, message:&'static str) -> (r:Result<u64,Error>);
@@ -68,7 +68,7 @@ spec fn observed<'a,R:Reader<'a>>(data:R, at:u64, names:Table<'a>, thin:bool) ->
 }
 spec fn after_header<'a,R:Reader<'a>>(data:R, at:u64, header:&'a [u8], names:Table<'a>, thin:bool) -> Read<ArchiveMember<'a>> {
     let payload = (at as int + 60) as u64;
-    match data.fields(header,payload,names) {
+    match names::fields(data,header,payload,names) {
         Err(e) => Read {next:payload,result:Err(e)},
         Ok(f) => {
             let inline = !thin || f.name@ == b"/"@ || f.name@ == b"//"@ || f.name@ == b"/SYM64/"@;
@@ -84,6 +84,7 @@ spec fn after_header<'a,R:Reader<'a>>(data:R, at:u64, header:&'a [u8], names:Tab
     }
 }
 impl<'a> ArchiveMember<'a> {
+    fn name(&self) -> (r:&'a[u8]) ensures r == self.name {self.name}
     fn file_range(&self) -> (r:(u64,u64)) ensures r == (self.offset,self.size) { (self.offset,self.size) }
     fn is_thin(&self) -> (r:bool) ensures r == (self.offset == 0) { self.offset == 0 }
 
@@ -113,7 +114,7 @@ impl<'a> ArchiveMember<'a> {
     {
         broadcast use eq_views;
         let header = data.read_bytes(at,60).read_error("Invalid archive member header")?;
-        let Decoded {name,header_file_size,file_size,file_offset} = data.decode(header,*at,names)?;
+        let Decoded {name,header_file_size,file_size,file_offset} = names::decode(data,header,*at,names)?;
         assert((header_file_size & 1) as int == header_file_size as int % 2) by (bit_vector);
         let offset = at;
         include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/member_storage.rs"))
@@ -259,5 +260,81 @@ impl<'a,R:Reader<'a>> ArchiveFile<'a,R> {
         let offset = offset.offset;
         include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/lookup.rs"))
     }
+}
+}
+
+verus! {
+#[derive(Clone,Copy)]
+struct Snapshot<'a> {
+    size:u64, magic:&'a[u8], headers:&'a[crate::index::Indexed], table:&'a crate::index::Table,
+    image:Ghost<Seq<u8>>,
+}
+impl<'a> Snapshot<'a> {
+    #[verifier::type_invariant]
+    spec fn backed(self) -> bool {
+        &&& self.image@.len() == self.size
+        &&& crate::index::ordered(self.headers@)
+        &&& crate::index::snapshot(self.image@,self.magic@,self.headers@,self.table)
+    }
+}
+impl<'a> Reader<'a> for Snapshot<'a> {
+    spec fn region(&self, at:u64, len:u64) -> Result<&'a [u8],()> {
+        if at as int + len <= self.size && crate::index::available(self.magic@.len(),self.headers@,self.table.start,self.table.bytes@.len(),at,len) {
+            Ok(names::slice(self.image@.subrange(at as int,at+len)))
+        } else {Err(())}
+    }
+    fn read_bytes_at(self, at:u64, len:u64) -> (r:Result<&'a [u8],()>)
+    {
+        proof { use_type_invariant(&self); }
+        let found = crate::index::read_snapshot(self.size,self.magic,self.headers,self.table,at,len);
+        proof { if let Some(bs) = found {assert(names::slice(bs@) == bs);} }
+        found.ok_or(())
+    }
+}
+
+impl<'a,R:Reader<'a>> ArchiveFile<'a,R> {
+    spec fn candidate_at(&self, at:u64) -> Option<Seq<u8>> {
+        let Members::Common {offset,end_offset} = self.members;
+        if offset.offset <= at < end_offset {
+            match observed(self.data.0,at,self.names,self.thin).result {
+                Ok(m) if m.offset == 0 => Some(m.name@), _ => None,
+            }
+        } else {None}
+    }
+}
+impl<'a,R:Reader<'a>> crate::thin::Members for ArchiveFile<'a,R> {
+    closed spec fn candidates(&self) -> spec_fn(u64)->Option<Seq<u8>> { |at:u64| self.candidate_at(at) }
+    fn candidate(&self, at:u64) -> (r:Option<&[u8]>) {
+        crate::thin::external_name!(self,at)
+    }
+}
+
+// Compose the shipping sparse reader and callback traversal with the pinned
+// common-archive parser. The physical collection establishes these premises.
+fn visit_snapshot<V:crate::thin::Visitor>(image:Ghost<Seq<u8>>, size:u64, magic:&[u8;8], headers:&[crate::index::Indexed],
+    table:&crate::index::Table, visitor:&mut V) -> (r:bool)
+    requires old(visitor).visits().len() == 0, image@.len() == size, magic@ == b"!<thin>\n"@, crate::index::ordered(headers@),
+        crate::index::snapshot(image@,magic@,headers@,table),
+    ensures ({
+        let data = Snapshot {size,magic,headers,table,image};
+        let empty = Table {origin:0,bytes:&[]};
+        let p = observations(data,8,size,true,empty);
+        exists|parsed:Result<ArchiveFile<Snapshot>,Error>|
+            #[trigger] admitted(data,p,8,size,empty,parsed) && match parsed {
+                Ok(file) => file.data.0 == data && file.thin && crate::thin::delivery(headers@,table,|at:u64| file.candidate_at(at),final(visitor).visits(),r)
+                  && r == crate::thin::paths_valid(headers@,table.bytes@,|at:u64| file.candidate_at(at)),
+                Err(_) => !r && final(visitor).visits().len() == 0,
+            }
+    }),
+{
+    let data = Snapshot {size,magic,headers,table,image};
+    let parsed = admit(data,8,size,true,Table {origin:0,bytes:&[]});
+    let ghost witness = parsed;
+    let result = match parsed {
+        Ok(file) => crate::thin::dispatch(&file,headers,table,visitor),
+        Err(_) => false,
+    };
+    proof { assert(admitted(data,observations(data,8,size,true,Table {origin:0,bytes:&[]}),8,size,Table {origin:0,bytes:&[]},witness)); }
+    result
 }
 }

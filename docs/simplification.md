@@ -145,6 +145,10 @@ A private trial checked the wait decoder against the Unix status oracle with `pr
 
 For the public ELF path, smaller, production-linked checks completed where the all-in-one harness timed out. Verus verifies the edit driver for arbitrary table lengths and resource budgets. Kani checks the actual wire-to-row and offset-to-borrow conversions on the documented symbolic families. File contents, allocator behavior and Linux syscall outcomes are still supplied at their respective boundaries. [Verification details](./verification.md#choice-of-verifier)
 
+### Generating a checked byte-range function
+
+With the pinned Verus, `exec_spec_verified!` generated and compiled a byte-range function from a guarded fixed-width rule. A second obligation established the independent law over mathematical integers for every input, including addition overflow. The trial used 23 physical lines including its imports and verification wrapper. The shipping helper and its contract use 12 lines and compile with ordinary Cargo. Generating the helper in the shipping build would require bringing the Verus macros into that build. Linux I/O and the pinned reader would still require effect contracts. [Generated functions](https://verus-lang.github.io/verus/guide/exec_spec.html) · [Shipping helper](../src/file_bytes.rs)
+
 ## Fifth pass on I/O histories
 
 This pass measured physical lines against the 17,324 Rust lines present at the start of the event audit. The linked audit records the properties, counterexamples and dependency boundaries behind the changes. [Event audit](./event-audit.md)

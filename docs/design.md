@@ -49,6 +49,32 @@ before the first NUL. An empty table permits only the unnamed index zero.
 A section's payload coordinates come from the same row as its name index.
 [Object adapter](../src/artifact/object_elf.rs) · [Verification inventory](verification.md#artifact-layout-and-byte-transforms)
 
+A structurally admissible image has the ELF64 little-endian identification
+with the current identification version, an accepted file version, an ELF
+header of at least 64 bytes, and a section table whose first row is
+`SHT_NULL`. The direct section count must fall below the reserved range.
+The named string-table row
+must be a nonzero in-range index with type `SHT_STRTAB` and no compression
+flag. Its bytes must fit in the image. A nonempty table starts and ends
+with NUL. A program-header table exists exactly when its resolved count
+is nonzero. Section and program header strides are 64 and 56 bytes
+respectively when those tables exist. The layout check then applies
+the image bounds and edit-isolation law to the declared regions.
+[Structural checks](../src/artifact/object_elf.rs) · [Layout policy](../src/artifact/elf.rs)
+
+A file-backed metadata inspection denotes a prefix of positioned reads of
+the image recorded by the descriptor. The reader asks for the ELF header,
+section data needed to resolve counts and names, and the corresponding
+tables. A request must fit inside the image. Empty requests and windows
+already contained in one successful read issue no positioned read. A
+terminal read failure ends the prefix and the editor returns that original
+error.
+Rejection before the layout is admitted leaves callbacks and writes
+unreachable. The format diagnostic applies when the reader rejects the
+image independently of a failed file read. This law assumes stable contents,
+length and descriptor flags during the inspection.
+[Positioned reader](../src/artifact/object_elf.rs) · [Editor](../src/artifact.rs)
+
 ### Deriving staged publication
 
 The report describes whether this invocation installed the edited file and

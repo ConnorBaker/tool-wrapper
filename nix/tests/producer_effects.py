@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -129,11 +130,64 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
         return ordinal, effects[2][1].split("(", 1)[0] if publish else None
 
 
+def check_elf(root, editor):
+    artifact = root / "module.elf"
+    names, payload, programs = 384, 420, 448
+    image = bytearray(512)
+    header = struct.Struct("<16sHHIQQQIHHHHHH")
+    section = struct.Struct("<IIQQQQIIQQ")
+    header.pack_into(image, 0, b"\x7fELF\x02\x01\x01", 1, 62, 1, 0,
+                     programs, 128, 0, 64, 56, 0xffff, 64, 0, 0xffff)
+    section.pack_into(image, 128, 0, 0, 0, 0, 0, 3, 1, 1, 0, 0)
+    section.pack_into(image, 192, 0, 3, 0, 0, names, 7, 0, 0, 1, 0)
+    section.pack_into(image, 256, 1, 1, 0, 0, payload, 3, 0, 0, 1, 0)
+    image[names:names + 7] = b"\0.edit\0"
+    image[payload:payload + 3] = b"old"
+    updated = image[:payload] + b"new" + image[payload + 3:]
+    expected = [(0, 64), (128, 64), (128, 192), (names, 7), (programs, 56), (payload, 3)]
+    operation = re.compile(rf"p(read|write)64\(\d+<{re.escape(str(artifact))}>, .*, (\d+), (\d+)\)")
+
+    def run(ordinal=None, error=None):
+        artifact.write_bytes(image)
+        trace = root / "trace"
+        command = ["strace", "-qq", "-y", "-e", "trace=pread64,pwrite64", "-o", trace]
+        if ordinal is not None:
+            command += ["-e", f"inject=pread64:error={errno.errorcode[error]}:when={ordinal}"]
+        result = subprocess.run([*command, editor, "elf-edit", artifact], capture_output=True,
+                                text=True, timeout=10)
+        ordinals, effects = [], []
+        reads = 0
+        for line in trace.read_text().splitlines():
+            reads += line.startswith("pread64(")
+            if (match := operation.match(line)) is not None:
+                kind, count, offset = match.groups()
+                effects.append((kind, int(offset), int(count)))
+                if kind == "read":
+                    ordinals.append(reads)
+        if error is None:
+            assert result.returncode == 0 and result.stdout == "edit\n", result
+            assert artifact.read_bytes() == updated
+        else:
+            assert result.returncode == 1 and not result.stdout, result
+            assert f"(os error {error})" in result.stderr, result
+            assert artifact.read_bytes() == image
+        return ordinals, effects
+
+    reads = [("read", *window) for window in expected]
+    ordinals, observed = run()
+    assert observed == [*reads, ("write", payload, 3)], observed
+    for count, ordinal in enumerate(ordinals, 1):
+        for error in (errno.EIO, errno.ENOSPC):
+            _, observed = run(ordinal, error)
+            assert observed == reads[:count], observed
+
+
 with tempfile.TemporaryDirectory() as scratch:
     root = Path(scratch).resolve()
+    check_elf(root, sys.argv[3])
     (root / "input").write_bytes(ARCHIVE)
     (root / "competitor").write_bytes(b"previous")
-    for wrapper, binary in zip(["ar", "cp"], sys.argv[1:], strict=True):
+    for wrapper, binary in zip(["ar", "cp"], sys.argv[1:3], strict=True):
         shim = root / wrapper
         shutil.copy(binary, shim)
         # Both example command forms pass the output at argv[2]. Report the

@@ -181,7 +181,7 @@
                   python3 ${./nix/tests/descriptor_effects.py} ${supervisor}/bin/contracts
                   python3 ${./nix/tests/startup_hooks.py} "$wrapper" ${supervisor}/bin/contracts
                   python3 ${./nix/tests/response.py} ${supervisor}/bin/rewrite-ar ${pkgs.binutils-unwrapped}/bin/ar
-                  python3 ${./nix/tests/producer_effects.py} ${supervisor}/bin/normalize-ar ${supervisor}/bin/publish-output
+                  python3 ${./nix/tests/producer_effects.py} ${supervisor}/bin/normalize-ar ${supervisor}/bin/publish-output ${supervisor}/bin/contracts
                   python3 ${./nix/tests/clang_config.py} ${supervisor}/bin/rewrite-clang-config ${pkgs.llvmPackages.clang-unwrapped}/bin/clang
                   ${supervisor}/bin/contracts 2>&-
                   touch "$out"
