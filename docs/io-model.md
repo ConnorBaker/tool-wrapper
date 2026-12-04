@@ -388,5 +388,5 @@ The native signal-receipt, setup, restoration and exit-status adapters run in Ka
 modeled libc calls. Linux traces observe the wait and descriptor syscalls
 and inject errors. The partial-write fixture observes both the original
 errno and the surviving file bytes. The producer fixtures trace file edits, sync
-and rename through the public wrapper examples. See the [work tracker](./verification.md#recommended-order).
+and rename through the public wrapper examples. See the [work tracker](./verification.md#completed-integrations).
 [Checks and mutations](./event-audit.md#native-adapter-checks-and-consumer-behavior)
