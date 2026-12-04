@@ -90,6 +90,19 @@ impl ElfHeaderVersion {
             version: header.e_version(LittleEndian),
         }
     }
+
+    fn check(self, accept_additional_version: fn(Self) -> bool) -> io::Result<()> {
+        if self.version == u32::from(abi::EV_NONE.0) {
+            return Err(malformed_elf());
+        }
+        if self.version != u32::from(abi::EV_CURRENT.0) && !accept_additional_version(self) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported ELF object-file version",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn tables<'a>(
@@ -106,16 +119,7 @@ pub(super) fn tables<'a>(
     let header =
         Header::parse(data).map_err(|_| cache.read_error.take().unwrap_or_else(unsupported))?;
     let endian = header.endian().map_err(|_| unsupported())?;
-    let version = ElfHeaderVersion::from_header(header);
-    if version.version == u32::from(abi::EV_NONE.0) {
-        return Err(malformed_elf());
-    }
-    if version.version != u32::from(abi::EV_CURRENT.0) && !accept_additional_version(version) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "unsupported ELF object-file version",
-        ));
-    }
+    ElfHeaderVersion::from_header(header).check(accept_additional_version)?;
     let header_size = u64::from(header.e_ehsize(endian));
     if header_size < size_of::<Header>() as u64 || header.e_shnum(endian) >= abi::SHN_LORESERVE {
         return Err(malformed_elf());

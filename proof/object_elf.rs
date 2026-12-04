@@ -443,6 +443,19 @@ fn object_elf64_header_identification_and_fields() {
         h.e_shstrndx(LittleEndian).0,
         u16::from_le_bytes(word(&original, 62))
     );
+
+    let version = u32::from_le_bytes(word(&original, 20));
+    let admission = policy_header.check(|header| {
+        assert!(header.version > 1);
+        header.os_abi == 1
+    });
+    let expected = match version {
+        0 => Err(std::io::ErrorKind::Other),
+        1 => Ok(()),
+        _ if original[7] == 1 => Ok(()),
+        _ => Err(std::io::ErrorKind::Unsupported),
+    };
+    assert_eq!(admission.map_err(|error| error.kind()), expected);
 }
 
 // Overapproximate every possible search result, including an out-of-bounds
@@ -568,10 +581,7 @@ fn native_tables_from_symbolic_sized_image() {
     let string_base = program_base + 56 * (programs as usize);
     let mut image = vec![0; string_base + strings_len as usize];
     image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
-    let version: u32 = kani::any();
-    let admit_extension: bool = kani::any();
-    image[7] = u8::from(admit_extension);
-    image[20..24].copy_from_slice(&version.to_le_bytes());
+    image[20] = 2;
     image[40] = 64;
     image[52] = 64;
     image[54] = 56;
@@ -592,23 +602,7 @@ fn native_tables_from_symbolic_sized_image() {
     let size = image.len() as u64;
     let file = super::Artifact::Bytes(&mut image);
     let cache = super::Cache::default();
-    let result = super::tables(&file, &cache, |header| {
-        assert!(header.version > 1);
-        header.os_abi == 1
-    });
-    if version == 0 || (version != 1 && !admit_extension) {
-        let kind = result.err().unwrap().kind();
-        assert_eq!(
-            kind,
-            if version == 0 {
-                std::io::ErrorKind::Other
-            } else {
-                std::io::ErrorKind::Unsupported
-            }
-        );
-        return;
-    }
-    let table = result.unwrap();
+    let table = super::tables(&file, &cache, |header| header.version == 2).unwrap();
     assert_eq!(table.headers.size, size);
     assert_eq!(table.headers.header_size, 64);
     assert_eq!(table.headers.section_headers, (64, 64 * u64::from(n)));
