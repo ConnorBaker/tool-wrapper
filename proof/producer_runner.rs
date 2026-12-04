@@ -44,8 +44,7 @@ fn error(word: i32) -> io::Error {
     }
 }
 
-fn error_word(error: io::Error) -> i32 {
-    let error = std::mem::ManuallyDrop::new(error);
+fn error_word(error: &io::Error) -> i32 {
     let expected = PAYLOAD.load(Relaxed);
     if expected.is_null() {
         error.raw_os_error().unwrap()
@@ -136,13 +135,14 @@ impl Observe for LinuxLaunch<'_> {
     }
 
     fn restoration() -> SignalRestoration<io::Error> {
-        let mask = reply(MASK_ERRNO.load(Relaxed));
         match RESTORATION.load(Relaxed) {
             0 => SignalRestoration::Unchanged,
-            1 => SignalRestoration::Rollback { mask },
+            1 => SignalRestoration::Rollback {
+                mask: reply(MASK_ERRNO.load(Relaxed)),
+            },
             _ => SignalRestoration::Attempted {
                 disposition: reply(ACTION_ERRNO.load(Relaxed)),
-                mask,
+                mask: reply(MASK_ERRNO.load(Relaxed)),
             },
         }
     }
@@ -225,10 +225,12 @@ fn native_producer_returns_launch_result() {
     assert!(std::ptr::eq(diagnostic.tool, &tool));
     assert_eq!(directory(&diagnostic.command), DIR.load(Relaxed));
     std::mem::forget(diagnostic);
-    let result = result.into_public();
+    // Observe the public handoff before the caller drops its arbitrary error payloads.
+    let result = std::mem::ManuallyDrop::new(result.into_public());
     assert_eq!(
         result
             .unrestored_stop
+            .as_ref()
             .map(|s| (s.signal, s.error.raw_os_error().unwrap())),
         (stop_signal != 0).then_some((stop_signal, stop_errno))
     );
@@ -236,11 +238,11 @@ fn native_producer_returns_launch_result() {
         stop_signal == libc::SIGTSTP && stop_errno != word && tag == 0,
         "job-control restoration retains its own signal and errno"
     );
-    let errno = |result: io::Result<()>| match result {
+    let errno = |result: &io::Result<()>| match result {
         Err(e) => e.raw_os_error().unwrap(),
         Ok(()) => 0,
     };
-    let observed_restore = match result.restoration {
+    let observed_restore = match &result.restoration {
         SignalRestoration::Unchanged => (0, 0, 0),
         SignalRestoration::Rollback { mask } => (1, 0, errno(mask)),
         SignalRestoration::Attempted { disposition, mask } => (2, errno(disposition), errno(mask)),
@@ -253,7 +255,7 @@ fn native_producer_returns_launch_result() {
             if restoration != 0 { mask_errno } else { 0 }
         )
     );
-    let observed_cleanup = match result.cleanup {
+    let observed_cleanup = match &result.cleanup {
         None => (0, 0),
         Some(ChildCleanup::Reaped(status)) => (1, status.into_raw()),
         Some(ChildCleanup::OwnershipLost) => (2, 0),
@@ -286,7 +288,7 @@ fn native_producer_returns_launch_result() {
             && cleanup_word != word,
         "primary cleanup and restoration failures coexist"
     );
-    let observed = match result.outcome {
+    let observed = match &result.outcome {
         Err(error) => (0, error_word(error)),
         Ok(child::Outcome::LaunchFailed(error)) => (1, error_word(error)),
         Ok(child::Outcome::Exited(status)) => (2, status.into_raw()),

@@ -173,6 +173,13 @@ each syscall. The induction needed to establish a contract belongs with
 the implementation so each caller can use the result directly.
 [Client laws](../proof/lib.rs) · [Scratch error conversion](../src/scratch/prepare.rs) · [Pinned Verus conversion contracts](https://raw.githubusercontent.com/verus-lang/verus/f823b28/source/vstd/std_specs/convert.rs)
 
+The Kani runner harness observes the returned report at the instant its
+caller receives it. Borrowing each field lets it compare the command,
+cleanup, signal-restoration results and original boxed error identity in one
+run. The caller's later destruction of an arbitrary error payload is outside
+that observation. A separate Kani harness checks the actual release order of
+the command, scratch lease and callback. [Runner](../proof/producer_runner.rs) · [Lifecycle harness](../proof/kani.rs)
+
 Keep the mathematical rule with the code that establishes it. In the archive
 index, a retained header has an absolute offset and bytes equal to the source
 image at that offset. The collector proves that fact as it retains each header.
