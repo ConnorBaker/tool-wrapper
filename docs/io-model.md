@@ -1,0 +1,383 @@
+# Linux I/O and process model
+
+The production Rust calls Linux through `std`, Rustix, and libc. Verus proves
+the Rust that composes those effects, using contracts for the observations
+and errors that cross the boundary. The contracts live beside that Rust.
+Kernel and filesystem behavior enter through those contracts. This pattern
+also appears in Verus systems work and in Anvil's proof of a production Rust
+controller with a trusted Kubernetes adapter.
+[Verus trusted components](https://verus-lang.github.io/verus/guide/tcb.html)
+[Verus systems paper](https://www.microsoft.com/en-us/research/wp-content/uploads/2024/09/Verus.pdf)
+[Anvil](https://www.usenix.org/system/files/osdi24-sun-xudong.pdf)
+
+## File reads
+
+The model starts with an open regular-file handle. Its next observations
+are the length returned by seek, a successful rewind, and bytes from a
+stream read capped at the measured length plus one. The cap saturates at
+the maximum offset. A seek measurement larger than the available budget
+stops before the stream read. A read can return fewer bytes than the cap
+or fail after consuming some bytes. The wrapper accepts the observed bytes
+only when their count agrees with the measurement and debits the measured
+length exactly. An error leaves the caller's budget unchanged. The
+agreement check can catch short reads and generated-file length discrepancies.
+Content stability during the read depends on the input and its writers.
+[Read protocol](../src/files/read_budget.rs)
+[Linux seek](https://man7.org/linux/man-pages/man2/lseek.2.html)
+[Rust `Read`](https://doc.rust-lang.org/std/io/trait.Read.html)
+
+Each included response file has its own read observation, including repeated
+opens of the same spelling. A successful read consumes the measured bytes
+even if the grammar later rejects the file during decoding or preparation.
+A changed frame supplies its words to the grammar encoder. Successful
+staging writes the encoded bytes into a fresh anonymous file and retains
+the descriptor named by the emitted procfs path. This observation describes
+the bytes at registration time. The consuming process can subsequently
+change a writable file. [Response load and staging](../src/response.rs)
+[Staged-file protocol](../src/files/staged.rs) [Recursive model](../src/response/model.rs)
+
+## File descriptors and ownership
+
+Track a descriptor by its process, slot, and current lifetime. The slot holds
+an open file description and per-descriptor flags such as `FD_CLOEXEC`. An
+open file description carries the offset and references the file. Duplicated
+descriptors can share that description while retaining separate descriptor
+flags. Closing and reusing a slot changes what the number refers to. A
+`/proc/self/fd/N` path resolves a slot in the process opening it.
+[Linux open](https://man7.org/linux/man-pages/man2/open.2.html)
+[Linux dup](https://man7.org/linux/man-pages/man2/dup.2.html)
+[Linux procfs descriptors](https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html)
+
+Command-scoped staging retains a close-on-exec descriptor above stderr,
+duplicating a low descriptor with `F_DUPFD_CLOEXEC` when needed. Each
+prepared command captures its own vector of `Arc<File>` owners for the
+staged slots. Dropping the originating tool or a sibling command leaves
+those owners live. The last owner releases the slot. This relies on Rust
+I/O safety, including the obligation of unsafe code to respect owned slots.
+[Registration](../src/files/staged.rs) [Rust I/O safety](https://doc.rust-lang.org/std/io/index.html#io-safety)
+[Rust Arc](https://doc.rust-lang.org/std/sync/struct.Arc.html)
+
+The response owner checks distinguish returning a path from transferring
+the allocation that keeps that path usable. At the public rewrite boundary
+they observe two real Rust reference counts for modeled file owners through
+callback acceptance, break, failure and destruction of the returned arguments.
+The Linux descriptor and process fixtures observe the actual slots.
+[Bounded public response checks](../proof/response_owners.rs)
+
+The installed hook arms cleanup before its first `F_SETFD`. It clears
+close-on-exec on each captured file in order and returns the first error.
+With a spawned child, the child's flag changes and hook state are private
+to that process. The parent can reuse the same command or drop it. With
+in-place exec, the flags change in the calling process. On failure,
+`Tool::exec` drops that command before reporting the original error and
+returning 127. An armed hook attempts to set close-on-exec on every
+captured file, even after partial setup. A caller using the raw Unix
+`CommandExt::exec` retains the command on failure and must drop it for this
+cleanup to run. An unused hook has no flag changes to restore.
+[Verified flag pass](../src/files/inheritance.rs) [Installed hook](../src/files/hook.rs)
+[Rust CommandExt](https://doc.rust-lang.org/std/os/unix/process/trait.CommandExt.html)
+[Linux fork](https://man7.org/linux/man-pages/man2/fork.2.html)
+[Linux descriptor flags](https://man7.org/linux/man-pages/man2/F_SETFD.2const.html)
+
+The Linux descriptor fixture traces the public command path. It checks
+`memfd_create(MFD_CLOEXEC)`, the minimum argument to `F_DUPFD_CLOEXEC`,
+the shared offset and the order and operands of `F_SETFD`. Injecting an
+enable error and a separate restoration error checks both the errno that the
+caller receives and the subsequent cleanup attempts. A failed restoration
+can leave a live descriptor inheritable until its owner closes it.
+[Native descriptor fixture](../nix/tests/descriptor_effects.py)
+[Linux memfd](https://man7.org/linux/man-pages/man2/memfd_create.2.html)
+
+On successful exec the model retains the original open file description at
+each prepared slot. It assumes later hooks respect the staged slots and no
+other thread replaces them or changes their flags during launch. Opening a
+staged regular file through its procfs path requires permission and yields a
+new open file description with its own offset. Scratch leases follow the
+original open file description, whose lock can persist across exec. Before
+spawning a supervised command, the wrapper duplicates a supplied lease
+above stderr with close-on-exec and gives that owner to the command hook.
+Redirection or closure of the original stdio slot in the child therefore
+preserves the lock. Failure to duplicate the lease yields a launch failure.
+[Linux execve](https://man7.org/linux/man-pages/man2/execve.2.html)
+[Linux flock](https://man7.org/linux/man-pages/man2/flock.2.html)
+
+## Artifact source offsets
+
+For memory, a successful read selects the requested range of the borrowed
+slice. For a file, `Artifact::file(&file)` gets the length and file type from
+the borrowed descriptor and rejects append mode. The recorded length bounds
+reads and writes. Each positioned write rechecks the open description's flags.
+On Linux an ordinary `pwrite` on an append-mode description appends regardless
+of its offset. An alias can change those flags between inspection and a write,
+including between short writes retried by Rust. The caller must keep the
+flags, length and image stable except for the artifact's own edits.
+[Artifact adapter](../src/artifact.rs) [Linux pwrite](https://man7.org/linux/man-pages/man2/pread.2.html)
+[Shared status flags](https://man7.org/linux/man-pages/man2/F_SETFL.2const.html)
+
+Linux 6.9 added the per-call `RWF_NOAPPEND` flag for `pwritev2`.
+On affected kernels a synchronous write through a backing file could still
+append. The borrowed descriptor API therefore keeps its explicit stability
+requirement. A new open file description can isolate flag changes, but it
+still refers to the same underlying contents and length.
+[Linux pwritev2 flags](https://man7.org/linux/man-pages/man2/pwritev2.2.html)
+[Upstream backing-file fix](https://github.com/torvalds/linux/commit/afa735786a89bde4959db52f20e3579de54ec740)
+
+The model assumes an ordinary byte-addressable backing file with a meaningful
+`st_size`. A regular-file type alone cannot establish that property. For
+example, sysfs attribute reads call a producer that supplies bytes on demand.
+Buffered prefix semantics also depend on the backing filesystem. FUSE can
+select direct I/O even for an open without `O_DIRECT`.
+[Linux sysfs attributes](https://docs.kernel.org/filesystems/sysfs.html#reading-writing-attribute-data)
+[FUSE I/O modes](https://docs.kernel.org/filesystems/fuse-io.html)
+
+A whole-file rewrite reads the recorded length before calling the editor.
+A borrowed slice accepts an equal-length replacement. A successful file
+resize updates the recorded length immediately and zero-fills an extension.
+A later write failure preserves the resize. A buffered write failure can
+commit a prefix. With direct I/O, bytes within the attempted interval may
+be inconsistent. In the Linux fixture a four-byte write at offset 3 reaches
+a five-byte file-size limit after two bytes. The public adapter reports
+`EFBIG`, the two changed bytes survive, and both the file's length and the
+descriptor's seek position retain their original values.
+[Rewrite contract](../src/artifact/rewrite.rs) [Partial-write fixture](../nix/tests/supervision.py)
+[Linux write](https://man7.org/linux/man-pages/man2/write.2.html) [Linux resource limits](https://man7.org/linux/man-pages/man2/getrlimit.2.html)
+
+The pinned `object` library decodes ELF64 little-endian headers, section
+names and file ranges. The adapter serves borrowed artifact bytes or reads
+the requested metadata from the open file without changing its seek position.
+The editor requires an uncompressed section-name table and checks the
+selected ranges against other sections and header storage before invoking
+any callback. The proof of edit isolation assumes the adapter reports the
+metadata decoded by `object` for one stable file image. Returning true
+writes the callback's fixed-size buffer back at that section's offset.
+The shared positioned-write contract preserves file length and bytes outside
+the attempted interval on error. Within it, a buffered write can commit a
+prefix and direct I/O can leave bytes inconsistent. The callback driver returns
+the original payload I/O error. [Write contract](../src/file_bytes.rs)
+
+For thin archives,
+the positioned reader supplies each physical header and the name table
+once per traversal. The object reader consults those retained bytes.
+The reader answers every in-bounds request covered by the magic bytes, the
+name table or any one retained header, plus empty reads. Collection
+preserves the strict offset order used by the header binary search.
+Every path passed to the visitor is an inline header slice or a complete
+table entry at the header's declared index. For a GNU nested member, the
+path names its containing archive. The member offset belongs to that separate
+file, which the visitor does not read. Layout errors precede thin-path
+callbacks. A later invalid name can follow earlier callbacks.
+[ELF planner](../src/artifact/elf.rs) [ELF edits](../src/artifact/sections.rs)
+[Archive traversal](../src/archive.rs) [Archive slice proofs](../src/archive/index.rs)
+
+## Scratch directory contents
+
+Directory preparation assumes the locked directory remains private, other
+writers respect its lease, and enumeration presents each remaining entry.
+It creates a marker only in an empty unmarked directory. An invalid marker
+stops the operation. A valid marker permits removal of each other entry
+returned by enumeration. An error during recursive removal can leave some
+of that entry's contents behind. Destruction acquires an independent lock
+and compares the opened directory with its pathname before removing it.
+A matching identity and successful independent lock require a removal attempt.
+The path must remain bound to that directory through removal. The tree model
+requires disjoint subtrees. A bind mount exposing the same directory elsewhere
+violates that premise, and unlinking a hard link may change inode metadata
+observable through another name. Marker validation excludes NUL before the
+first directory mutation.
+[Marker protocol](../src/scratch/prepare.rs) [Cleanup](../src/scratch/cleanup.rs)
+
+## Publication
+
+Reservation resolves the destination, splits the parent and basename, and
+checks the destination before creating the sibling staging directory. The
+driver chooses a hidden prefix whose number of leading dots differs from
+the destination basename, so no generated suffix can reserve the destination
+itself. This assumes lookup in that parent distinguishes leading dots.
+It requests mode `0700`, retains the returned `TempDir` owner and
+places the original basename inside that directory. The adapter supplies
+Unix path decomposition, metadata and `tempfile`'s directory-creation
+result. Filesystem permissions and best-effort removal on drop are effects
+of those primitives. [Reservation protocol](../src/output/reservation.rs)
+[Filesystem adapter](../src/output.rs)
+
+Model a pathname as a binding from a directory entry to a file identity.
+The wrapper uses device and inode to compare the opened staged file with
+the staged entry before rename. It verifies the type and link count and
+prepares the artifact on the same descriptor. A changed size or preparation
+error skips the callback and ends publication. On success the wrapper runs
+the editor, syncs the opened file, and revalidates the staging
+entry and destination before attempting rename. Each pre-rename failure
+prevents any rename by the wrapper. Atomic replacement follows from a
+successful rename on a filesystem that supplies that guarantee and the
+documented stable-path assumptions. Linux documents that NFS can report
+rename failure after a remote rename succeeded. A file sync alone gives no
+crash-durability guarantee for the new directory entry.
+[Publication protocol](../src/output/publication.rs)
+[Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html)
+[Linux fsync](https://man7.org/linux/man-pages/man2/fsync.2.html)
+
+Direct editing snapshots device, inode, length, modification time and change
+time before the producer. The post-producer pathname and the opened file
+must both pass type, link-count and version checks before editing. After an
+editor or close error the driver checks the pathname again and attempts
+unlink only for the opened identity with a single regular-file link. Other
+errors never initiate cleanup. The editor or close error takes priority
+over cleanup errors. Linux releases a descriptor on interrupted close, so
+the wrapper treats that outcome as released. The interval between the last
+lookup and unlink requires a stable binding. [Direct-edit protocol](../src/files/direct.rs)
+[Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
+
+## Process effects
+
+Before Rust initializes the process, the shim probes descriptors 0 through 2
+with `F_GETFD` and queries the SIGPIPE disposition. It retries interrupted
+queries. Other descriptor-query failures set the corresponding closed bit,
+and a failed signal-action query leaves the ignored bit clear. This describes
+what the shim records when Linux supplies an error. The pre-main hook's
+execution order and the actual fcntl and sigaction results are runtime
+assumptions. When restoring a marked slot, success or `EBADF`
+confirms it is closed. Any other errno aborts the hook before the next slot,
+the signal change or exec. Earlier closes stay applied. The failed slot
+might already have been released. The hook never retries its number.
+[Native startup fixture](../nix/tests/startup_hooks.py)
+[Linux close semantics](https://man7.org/linux/man-pages/man2/close.2.html)
+[Capture and bit encoding](../src/process/caller.rs)
+[Native hook](../src/process/invocation.rs)
+
+Direct exec has a single process identity. Successful exec replaces its
+image. A supervised run has a parent and one direct child. The parent
+retains the child's handle, chooses the forwarding target and consumes the
+terminal wait status. The group choice uses the controlling terminal, the
+wrapper's locally visible process group and its standard streams. The
+temporary terminal handle closes before the standard-stream probes, even
+when opening it reused a closed standard descriptor. A group without a
+positive local ID selects a child-led group. The launch driver applies the
+resulting PGID even to a command that already requested a different group. It forwards to the child PID in a
+shared job and the child-led group in a separate job. [Launch adapter](../src/process.rs)
+[Public outcomes](./wrappers.md#invocation-semantics)
+
+Keep the supervising thread's signal mask, the process's `SIGCHLD`
+disposition, the child's wait status, and observed signals as separate
+state. Signal setup captures the old values and attempts rollback if
+installing the disposition fails. Restoration attempts both operations in
+order and preserves error priority. A restoration failure during pre-exec
+returns the error to the spawn protocol. The parent explicitly attempts both
+restoration calls on each ordinary return and preserves the launch or
+supervision result. Disarming the guard requires both calls to have returned for the saved pair. Rust also invokes the guard during unwinding while it is armed. The Verus ordering theorem covers ordinary returns.
+The waiter can observe no state change, stop, continue, terminal status, or error. Signal dispatch is an attempt.
+A matching job-control stop installs the default action for that one signal,
+queues it, and unblocks it only if queuing succeeded. After a successful
+install, every returning path attempts to reblock the signal and restore the
+saved action. These are cleanup attempts and can themselves fail. The first
+error propagates through supervision. A terminal wait status has a separate
+protocol. An exit code returns directly. For a signal death the wrapper
+attempts to reset, unblock, and raise that signal. The caller can observe a
+signal death or, if control returns, the numeric fallback. Verus checks the
+raw-word decoder. Kani compares it with Unix standard-library decoding,
+including the terminating signal range. Its public exit-status harness additionally checks the terminating signal, disposition, mask buffer, unblock mode and order at the libc ABI for returning calls.
+[Wait decoder](../src/process/child.rs) [Kani harness](../proof/kani.rs)
+[Exit protocol](../src/process/completion.rs)
+
+| Linux observation | Input to the verified loop |
+| --- | --- |
+| `waitpid(child_pid, WNOHANG \| WUNTRACED \| WCONTINUED)` | No status gives `Unchanged`. The returned PID must match the requested child. A mismatched PID or unknown wait encoding produces `InvalidData`. A recognized raw word gives stopped, continued or the exact terminal status. The adapter retries `EINTR`. |
+| `sigwaitinfo` returns an error | The verified receipt decoder consults errno only on a negative return. `EINTR` requests another poll. Every other error propagates unchanged. A nonnegative return permits reading `si_code` for a recognized number. [Receipt decoder](../src/process/supervision.rs) |
+| `sigwaitinfo` returns `SIGCHLD` | No signal to forward. The loop polls the child again. A `SIGCHLD` notification alone supplies neither the child's identity nor its exit status. |
+| `sigwaitinfo` returns a watched signal | The watched signal table classifies job-control stops, continue, terminal interrupts and other deliveries. The shared-group loop skips forwarding kernel-originated `INT`, `QUIT`, `TSTP`, `TTIN` and `TTOU`. Kernel-originated `HUP` and `CONT` can target the session leader alone and are forwarded even if the child may also have received them. |
+| Sending a forwarded signal returns | The model records one dispatch attempt. The native adapter ignores a send error. An explicitly group-directed signal can reach a shared-group child directly and again through the wrapper. |
+
+The Linux wait fixture traces the actual `wait4` calls behind rustix
+`waitpid`. The vendor reports its own PID. From an injected first `EINTR`
+through the consuming reap, every call must name that PID and request
+`WNOHANG | WUNTRACED | WCONTINUED`. The wrapper must propagate the
+vendor's exit code 43. A separate implicit-pipe rejection uses a wait for any
+child, including children in a different process group.
+[Wait trace](../nix/tests/process_lifecycle.py) [Pipe rejection](../nix/tests/contracts.rs)
+
+Kani executes the native watched-set constructor and receipt adapter on both
+target ABIs. A C model checks the actual mask against Linux signal constants,
+supplies one allowed syscall return and tracks reads of thread-local errno.
+Success carries an arbitrary `si_code`. Failure can leave stale signal
+information. The Rust result must preserve the error or classify the actual
+signal and origin. Notification timing, coalescing and delivery remain kernel
+assumptions exercised by the native process fixtures.
+[Receipt harness](../proof/sigwaitinfo.rs) [C ABI model](../proof/sigwaitinfo.c)
+
+The setup and restoration ABI harness runs the production signal driver and
+`LinuxSignalIo` on a supplied watched set. Each of the four operations can
+succeed or fail with its own Linux errno. An arbitrary byte position in
+each signal set checks the transfer of opaque mask values. The C side checks
+the target, operation and saved disposition fields on installation and
+restoration. If installation fails, rollback restores the mask. During
+ordinary restoration both calls are attempted, and two failures preserve
+the first errno. The kernel supplies the actual masks and delivery effects.
+[Signal ABI harness](../proof/signal_restore.rs) [C model](../proof/signal_restore.c)
+
+Restoration reinstalls the saved mask and disposition when the calls
+succeed. After disposition restoration, the model samples the pending and
+blocked signals at the mask change. A successful mask restore makes a
+pending, previously blocked signal newly eligible precisely when the saved
+mask omits it. A synchronous receive consumes a pending signal, and
+standard signals of the same number can coalesce.
+The proof's at-most-once property counts forwarding attempts for one
+received observation. Signal generation counts and delivery to descendants
+depend on the environment. [Supervisor](../src/process/supervision.rs)
+[Linux synchronous signal wait](https://man7.org/linux/man-pages/man2/sigwaitinfo.2.html)
+[Linux signals](https://man7.org/linux/man-pages/man7/signal.7.html)
+
+For the target PID, the wake proof tracks the time its terminal status
+becomes waitable by this parent, the time Linux makes its notification
+available, and whether a `SIGCHLD` is already pending.
+Coalescing retains that bit. Once a nonterminal poll has observed the child,
+an exit during the poll or later either leaves the bit pending or supplies a
+future notification for a sleeping waiter. A receive can consume an older
+sibling notification and still lead to the correct terminal poll. This
+requires a single consumer for `SIGCHLD` as well as a single reaper. The
+supervision disposition and blocked mask must stay in effect. Progress
+assumes an eventually waitable child and notification, fair scheduling,
+finite syscall retries and eventual resumption after a stop.
+[Verified wake model](../src/process/wake.rs)
+[Linux notification implementation](https://codebrowser.dev/linux/linux/kernel/signal.c.html#2168)
+
+The child handle, the wait PID, and the process or group signal destination
+come from the same launch. The model allows a different process to reuse
+the numeric PID after the final wait, and group membership to change between
+sends. It proves every earlier child-directed operation addresses the
+original process under Linux's unreaped-PID reservation and exclusive
+reaping. [PID lifetime proof](../src/process/identity.rs)
+[Linux wait](https://man7.org/linux/man-pages/man2/waitpid.2.html)
+
+On a fatal error it preserves the original error. An initial
+`ECHILD` ends cleanup immediately. Otherwise `try_wait` can reap a terminal
+child or confirm that the child remains outstanding. Only the latter result
+permits a direct `SIGKILL`. Cleanup waits after success or `ESRCH`. Any
+other kill error ends the attempt without a blocking wait. A failed probe
+also ends cleanup. A failed cleanup call can leave the child alive or
+unreaped. Cleanup runs before the parent restores its signal state.
+[Cleanup driver](../src/process/reap.rs)
+[Signal setup](../src/process/signals.rs)
+[Supervision](../src/process/supervision.rs)
+[Linux signal mask](https://man7.org/linux/man-pages/man2/sigprocmask.2.html)
+[Linux signals](https://man7.org/linux/man-pages/man7/signal.7.html)
+[Linux wait](https://man7.org/linux/man-pages/man2/waitpid.2.html)
+[Rust `Child`](https://doc.rust-lang.org/std/process/struct.Child.html#warning)
+
+The supervised child's pre-exec hook requests a parent-death `SIGKILL`,
+then compares its current parent PID with the one captured before spawn.
+On mismatch it calls `_exit(127)` before running the vendor. Linux associates
+this signal with the death of the creating parent thread. A forked descendant
+starts with this setting cleared, and credential changes or privileged exec
+can clear it in the direct child. Verus checks hook ordering and both
+parent-PID branches. The process fixture uses a barrier before registration and a separate post-exec handshake.
+[Verified child hook](../src/process/launch.rs) [Native fixture](../nix/tests/process_lifecycle.py)
+[Linux parent-death signal](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html)
+[Lifecycle proof boundary](./verification.md#lifecycle-proof-boundary)
+
+## Connecting the model to Linux
+
+The native signal-receipt, setup, restoration and exit-status adapters run in Kani against
+modeled libc calls. Linux traces observe the wait and descriptor syscalls
+and inject errors. The partial-write fixture observes both the original
+errno and the surviving file bytes. The producer fixtures trace file edits, sync
+and rename through the public wrapper examples. See the [work tracker](./verification.md#recommended-order).
+[Checks and mutations](./event-audit.md#native-adapter-checks-and-consumer-behavior)

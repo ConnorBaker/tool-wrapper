@@ -63,3 +63,106 @@ fn refuses_symlinks_and_hardlinked_outputs() -> io::Result<()> {
     assert!(PendingOutput::new(&alias).is_err());
     Ok(())
 }
+
+#[test]
+fn refuses_a_staged_path_replaced_during_edit() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let destination = directory.path().join("archive.a");
+    fs::write(&destination, b"old")?;
+
+    let pending = PendingOutput::new(&destination)?;
+    let staged = pending.path().to_owned();
+    fs::write(&staged, b"first")?;
+    let error = pending
+        .publish(|output| {
+            fs::rename(&staged, staged.with_extension("first"))?;
+            fs::write(&staged, b"second")?;
+            assert_eq!(output.read(0, 5)?, b"first");
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "staged output changed before publication"
+    );
+    assert_eq!(fs::read(&destination)?, b"old");
+    assert!(!staged.parent().unwrap().exists());
+    Ok(())
+}
+
+#[test]
+fn rechecks_destination_after_edit_without_following_a_symlink() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let destination = directory.path().join("output");
+    let referent = directory.path().join("other");
+    fs::write(&referent, b"untouched")?;
+
+    let pending = PendingOutput::new(&destination)?;
+    fs::write(pending.path(), b"produced")?;
+    let error = pending
+        .publish(|_| {
+            symlink(&referent, &destination)?;
+            Ok(())
+        })
+        .unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(fs::read_link(&destination)?, referent);
+    assert_eq!(fs::read(&referent)?, b"untouched");
+    Ok(())
+}
+
+#[test]
+fn rename_replaces_only_the_destination_link() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let destination = directory.path().join("output");
+    let hard_link = directory.path().join("other");
+    fs::write(&destination, b"previous")?;
+    fs::hard_link(&destination, &hard_link)?;
+    let pending = PendingOutput::new(&destination)?;
+    fs::write(pending.path(), b"produced")?;
+    pending.publish(|_| Ok(()))?;
+    assert_eq!(fs::read(&destination)?, b"produced");
+    assert_eq!(fs::read(&hard_link)?, b"previous");
+    Ok(())
+}
+
+#[test]
+fn reservation_owns_a_private_sibling_and_preserves_the_requested_basename() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    for (basename, stem) in [
+        (b"output".as_slice(), b".tool-wrapper-".as_slice()),
+        (b".TOOL-WRAPPER-abcdef", b"..tool-wrapper-"),
+        (b"..tool-wrapper-abcdef", b".tool-wrapper-"),
+        (b"output-\xff", b".tool-wrapper-"),
+    ] {
+        let name = OsStr::from_bytes(basename);
+        let destination = root.path().join(name);
+        if name.to_str().is_none() {
+            // Some Linux build filesystems reject the filename itself.
+            match fs::File::create_new(&destination) {
+                Ok(file) => {
+                    drop(file);
+                    fs::remove_file(&destination)?;
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        let pending = PendingOutput::new(&destination)?;
+        let staged = pending.path();
+        let directory = staged.parent().unwrap().to_owned();
+        assert_eq!(directory.parent(), Some(root.path()));
+        assert!(directory.file_name().unwrap().as_bytes().starts_with(stem));
+        assert_ne!(directory, destination);
+        assert_eq!(directory.metadata()?.mode() & 0o077, 0);
+        assert_eq!(staged.file_name(), Some(name));
+        assert!(!staged.try_exists()?);
+        assert!(!destination.try_exists()?);
+        fs::write(staged, b"discard")?;
+        drop(pending);
+        assert!(!directory.try_exists()?);
+        assert!(!destination.try_exists()?);
+    }
+    Ok(())
+}

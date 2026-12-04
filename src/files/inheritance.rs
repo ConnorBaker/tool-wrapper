@@ -1,0 +1,252 @@
+//! Set close-on-exec on retained handles after exec fails, or clear it before launch.
+
+use super::staged::{Duplicate, OpenFile};
+use std::sync::Arc;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+    // Each open descriptor has one open file description and one FD_CLOEXEC bit.
+    pub(super) struct Descriptor {
+        pub description: int,
+        pub close_on_exec: bool,
+    }
+    pub(super) type DescriptorTable = Map<u32, Descriptor>;
+    pub(super) type Calls<E> = Seq<(u32, Result<(), E>)>;
+
+    pub(super) open spec fn after_exec(slot: u32, table: DescriptorTable) -> Option<int> {
+        if table.contains_key(slot) && !table[slot].close_on_exec { Some(table[slot].description) } else { None }
+    }
+
+    pub(super) open spec fn named_description(path: Seq<u8>, table: DescriptorTable) -> Option<int> {
+        let slot = crate::decimal::number(path.skip(super::staged::PROC_SELF_FD@.len() as int)) as u32;
+        if super::staged::names_slot(path,slot) { after_exec(slot,table) } else { None }
+    }
+
+    pub(super) open spec fn succeeded<E>(log: Calls<E>, slot: u32) -> bool {
+        log.contains((slot, Ok(())))
+    }
+
+    // A repeated slot has the requested bit as soon as any call to it succeeds.
+    pub(super) open spec fn after_pass<E>(before: DescriptorTable, log: Calls<E>, close: bool) -> DescriptorTable {
+        Map::new(before.dom(), |s:u32|
+            Descriptor { close_on_exec: if succeeded(log,s) { close } else { before[s].close_on_exec }, ..before[s] })
+    }
+
+    pub(super) open spec fn addressed<F: OpenFile,E>(owners: Seq<Arc<F>>, log: Calls<E>, before: DescriptorTable) -> bool {
+        &&& log.len() <= owners.len()
+        &&& forall|j: int| 0 <= j < log.len() ==> {
+            let slot = (#[trigger] log[j]).0;
+            &&& slot == owners[j].slot()
+            &&& log[j].1 is Ok ==> before.contains_key(slot) && before[slot].description == owners[j].description()
+        }
+    }
+
+    pub(super) open spec fn successes<E>(log: Calls<E>, n: int) -> bool {
+        forall|j: int| 0 <= j < n ==> (#[trigger] log[j]).1 is Ok
+    }
+
+    pub(super) open spec fn pass_result<E>(log: Calls<E>) -> Result<(),E> {
+        log.fold_left(Ok(()), |prior: Result<(),E>, call:(u32,Result<(),E>)|
+            if prior is Ok { call.1 } else { prior })
+    }
+
+    pub(super) open spec fn marked<F: OpenFile>(file: Arc<F>, table: DescriptorTable, close: bool) -> bool {
+        table.contains_key(file.slot()) && table[file.slot()] == (Descriptor { description: file.description(), close_on_exec: close })
+    }
+
+    pub(super) open spec fn flag_pass<F: OpenFile,E>(owners: Seq<Arc<F>>, before: DescriptorTable,
+        after: DescriptorTable, calls: Calls<E>, close: bool, result: Result<(),E>) -> bool {
+        &&& addressed(owners,calls,before)
+        &&& after == after_pass(before,calls,close) && result == pass_result(calls)
+        &&& match result {
+            Ok(()) => calls.len() == owners.len() && successes(calls,owners.len() as int) &&
+                forall|i:int| 0 <= i < owners.len() ==> marked(#[trigger] owners[i],after,close),
+            Err(e) => if close { calls.len() == owners.len() }
+                else { calls.last().1 == Err(e) && successes(calls,calls.len() - 1) },
+        }
+    }
+
+    pub(super) open spec fn set_bit<E>(table: DescriptorTable, slot: u32, close: bool, r: Result<(),E>) -> DescriptorTable {
+        if r is Ok { table.insert(slot,Descriptor { close_on_exec: close, ..table[slot] }) } else { table }
+    }
+
+    proof fn extend<E>(initial: DescriptorTable, prior: DescriptorTable, log: Calls<E>, slot: u32, close: bool, r: Result<(),E>)
+        requires prior == after_pass(initial,log,close), r is Ok ==> prior.contains_key(slot),
+        ensures set_bit(prior,slot,close,r) == after_pass(initial,log.push((slot,r)),close),
+    {
+        broadcast use vstd::seq_lib::lemma_seq_contains_after_push;
+        if let Ok(unit) = r { assert(unit == ()); }
+        assert(set_bit(prior,slot,close,r) =~= after_pass(initial,log.push((slot,r)),close));
+    }
+}
+
+proof_trait! {
+    trait DescriptorFlags {
+        spec {
+            spec fn table(&self) -> DescriptorTable;
+            spec fn calls(&self) -> Calls<Self::Error>;
+        }
+        type Error;
+        type File: OpenFile;
+
+        fn set(&mut self, file: &Self::File, close: bool) -> (r: Result<(),Self::Error>) {
+            ensures final(self).calls() == old(self).calls().push((file.slot(),r)),
+                r is Ok ==> old(self).table().contains_key(file.slot()) && old(self).table()[file.slot()].description == file.description(),
+                final(self).table() == set_bit(old(self).table(),file.slot(),close,r),
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires old(io).calls().len() == 0,
+    ensures flag_pass(files@,old(io).table(),final(io).table(),final(io).calls(),close,result),
+))]
+pub(super) fn set_flags<D: DescriptorFlags>(
+    io: &mut D,
+    files: &[Arc<D::File>],
+    close: bool,
+) -> Result<(), D::Error> {
+    let mut status = Ok(());
+    proof! { assert(io.table() =~= after_pass(io.table(),io.calls(),close)); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant iter.index() == io.calls().len(),
+            addressed(files@,io.calls(),old(io).table()), io.table() == after_pass(old(io).table(),io.calls(),close),
+            status == pass_result(io.calls()),
+            status is Ok ==> successes(io.calls(),iter.index()), status is Err ==> close,
+    ))]
+    for file in files {
+        proof_decl! { let ghost prior = io.calls(); let ghost prior_table = io.table(); }
+        let result = io.set(file, close);
+        proof! {
+            extend(old(io).table(),prior_table,prior,file.slot(),close,result);
+            assert(io.calls().drop_last() =~= prior);
+        }
+        if !close && result.is_err() {
+            return result;
+        }
+        status = status.and(result);
+    }
+    proof! {
+        assert forall|j:int| status is Ok && 0 <= j < files.len() implies marked(#[trigger] files@[j],io.table(),close) by {
+            if let Ok(unit) = io.calls()[j].1 { assert(unit == ()); }
+            assert(io.calls()[j] == (files@[j].slot(),Ok(())));
+            assert(succeeded(io.calls(),files@[j].slot()));
+        }
+    }
+    status
+}
+
+// The command owns this snapshot. In a spawned child mutations to the hook
+// and descriptor flags are process-local. A returning in-place exec leaves
+// the armed hook in the original process until the Command is dropped.
+pub(super) struct Hook<F> {
+    files: Vec<Arc<F>>,
+    armed: bool,
+}
+
+verus! {
+    impl<F: OpenFile> Hook<F> {
+        pub(super) closed spec fn owners(&self) -> Seq<Arc<F>> { self.files@ }
+        pub(super) closed spec fn armed(&self) -> bool { self.armed }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<F: OpenFile> Hook<F> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(hook =>
+        ensures hook.owners() == files@, !hook.armed(),
+    ))]
+    pub(super) fn capture(files: &[Arc<F>]) -> Self {
+        let mut owned = Vec::with_capacity(files.len());
+        owned.extend_from_slice(files);
+        Self {
+            files: owned,
+            armed: false,
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires old(io).calls().len() == 0,
+        ensures final(self).owners() == old(self).owners(), final(self).armed(),
+            flag_pass(old(self).owners(),old(io).table(),final(io).table(),final(io).calls(),false,r),
+            r is Ok ==> forall|i: int, path: Seq<u8>|
+                0 <= i < old(self).owners().len() && #[trigger] super::staged::names_slot(path, old(self).owners()[i].slot()) ==>
+                named_description(path, final(io).table()) == Some(old(self).owners()[i].description()),
+    ))]
+    pub(super) fn enable<D: DescriptorFlags<File = F>>(
+        &mut self,
+        io: &mut D,
+    ) -> Result<(), D::Error> {
+        // Arm before the first fcntl, including the case of a partial pass.
+        self.armed = true;
+        set_flags(io, &self.files, false)
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires old(io).calls().len() == 0,
+        ensures final(self).owners() == old(self).owners(), !final(self).armed(),
+            if old(self).armed() {
+                flag_pass(old(self).owners(),old(io).table(),final(io).table(),final(io).calls(),true,r)
+            } else { *final(io) == *old(io) && r is Ok },
+    ))]
+    pub(super) fn restore<D: DescriptorFlags<File = F>>(
+        &mut self,
+        io: &mut D,
+    ) -> Result<(), D::Error> {
+        if self.armed {
+            self.armed = false;
+            set_flags(io, &self.files, true)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+proof_trait! {
+    trait HookTarget {
+        spec { spec fn captures(&self) -> Seq<Seq<Arc<Self::File>>>; }
+        type File: OpenFile;
+        fn install(&mut self, hook: Hook<Self::File>) -> (r: ()) {
+            requires !hook.armed(),
+            ensures final(self).captures() == old(self).captures().push(hook.owners()),
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(command).captures() == if files.len() == 0 { old(command).captures() }
+        else { old(command).captures().push(files@) },
+))]
+pub(super) fn attach<C: HookTarget>(command: &mut C, files: &[Arc<C::File>]) {
+    if !files.is_empty() {
+        command.install(Hook::capture(files));
+    }
+}
+
+// Take an independent close-on-exec slot before child stdio setup can
+// redirect or close the original lease descriptor.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures match r {
+        Err(_) => final(command).captures() == old(command).captures(),
+        Ok(()) => {
+            let owners = final(command).captures().last();
+            &&& final(command).captures() == old(command).captures().push(owners)
+            &&& owners.len() == 1 && owners[0].slot() >= 3
+            &&& owners[0].description() == lease.description()
+        },
+    },
+))]
+pub(super) fn attach_lease<D: Duplicate, C: HookTarget<File = D::File>>(
+    duplicate: &D,
+    command: &mut C,
+    lease: &D::File,
+) -> Result<(), D::Error> {
+    let owner = Arc::new(duplicate.above_stdio(lease)?);
+    let files = vec![owner];
+    command.install(Hook {
+        files,
+        armed: false,
+    });
+    Ok(())
+}

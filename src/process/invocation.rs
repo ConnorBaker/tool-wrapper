@@ -1,5 +1,6 @@
-use super::{Arguments, Tool};
+use super::{Arguments, CallerState, LinuxExec, Tool, caller, command_words};
 use crate::files::InputFiles;
+use command_words::LauncherArgs;
 use libc::SIGPIPE;
 use std::borrow::Cow;
 use std::env;
@@ -13,64 +14,92 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-const IGNORE_SIGPIPE: u8 = 1 << 3;
 static INVOCATION: AtomicU8 = AtomicU8::new(0);
 
 #[doc(hidden)]
 pub extern "C" fn save_invocation() {
-    let mut state = 0;
-    for fd in 0..=libc::STDERR_FILENO {
-        // SAFETY: F_GETFD takes no third argument and does not modify fd.
-        if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-            state |= 1 << fd;
-        }
-    }
-    let mut action = MaybeUninit::<libc::sigaction>::zeroed();
-    // SAFETY: sigaction initializes the output on success. A null input queries the current action.
-    if unsafe { libc::sigaction(SIGPIPE, std::ptr::null(), action.as_mut_ptr()) } == 0
-        // SAFETY: sigaction succeeded and initialized action.
-        && unsafe { action.assume_init().sa_sigaction } == libc::SIG_IGN
-    {
-        state |= IGNORE_SIGPIPE;
-    }
-    INVOCATION.store(state, Ordering::Relaxed);
+    caller::capture(&mut StartupQueries, libc::SIG_IGN);
 }
 
-/// The caller's state that the Rust runtime changes before `main`, as the startup hook saw it.
-///
-/// Everything else (other dispositions, the signal mask, umask, limits) is still the caller's
-/// and can be read with the usual system calls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CallerState {
-    /// Whether descriptor 0, 1 or 2 was closed when the wrapper started.
-    pub closed_stdio: [bool; 3],
-    /// Whether the caller ignored `SIGPIPE`.
-    pub sigpipe_ignored: bool,
+struct StartupQueries;
+
+impl caller::Capture for StartupQueries {
+    fn query(&mut self, probe: caller::Probe) -> caller::Reading {
+        const { assert!(libc::EINTR == caller::INTERRUPTED) }
+        let mut handler = 0;
+        let result = match probe {
+            caller::Probe::Flags(fd) => {
+                // SAFETY: F_GETFD only queries this slot, including when it is closed.
+                unsafe { libc::fcntl(fd, libc::F_GETFD) }
+            }
+            caller::Probe::Pipe => {
+                let mut action = MaybeUninit::<libc::sigaction>::uninit();
+                // SAFETY: a null input queries the disposition; output is valid writable storage.
+                let code =
+                    unsafe { libc::sigaction(SIGPIPE, std::ptr::null(), action.as_mut_ptr()) };
+                if code == 0 {
+                    // SAFETY: a successful query initialized the handler field.
+                    handler = unsafe { (*action.as_ptr()).sa_sigaction };
+                }
+                code
+            }
+        };
+        let errno = if result < 0 {
+            // SAFETY: Linux libc returns this thread's initialized errno slot.
+            unsafe { *libc::__errno_location() }
+        } else {
+            0
+        };
+        caller::Reading {
+            result,
+            errno,
+            handler,
+        }
+    }
+
+    fn save(&mut self, bits: u8) {
+        INVOCATION.store(bits, Ordering::Relaxed);
+    }
 }
 
 impl CallerState {
     /// Restore closed standard descriptors and an ignored `SIGPIPE` at exec.
     /// Use this for a command that inherits the caller's standard streams.
+    /// If a close reports an error other than `EBADF`, the hook returns that
+    /// error before attempting another close or changing the disposition.
     pub fn restore(self, command: &mut Command) {
         if !self.sigpipe_ignored && self.closed_stdio == [false; 3] {
             return;
         }
         // SAFETY: close and signal are async-signal-safe.
         unsafe {
-            command.pre_exec(move || {
-                for (fd, closed) in (0..=libc::STDERR_FILENO).zip(self.closed_stdio) {
-                    if closed {
-                        libc::close(fd);
-                    }
-                }
-                // Command resets SIGPIPE before calling the hook. An exec
-                // normally preserves the caller's ignored disposition.
-                if self.sigpipe_ignored {
-                    ignore_sigpipe()?;
-                }
-                Ok(())
-            });
+            command.pre_exec(move || caller::restore(&mut Restore, self));
         }
+    }
+}
+
+struct Restore;
+
+impl caller::RestoreIo for Restore {
+    type Error = io::Error;
+
+    fn close(&mut self, fd: usize) -> io::Result<()> {
+        // SAFETY: The pre-exec hook only closes standard slots recorded by capture.
+        if unsafe { libc::close(fd as libc::c_int) } == 0 {
+            return Ok(());
+        }
+        // EBADF already satisfies the requested state. A Linux close can
+        // release its slot even on error, so never retry with this number.
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EBADF) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+
+    fn ignore_pipe(&mut self) -> io::Result<()> {
+        ignore_sigpipe()
     }
 }
 
@@ -84,42 +113,26 @@ pub(super) fn ignore_sigpipe() -> io::Result<()> {
 
 /// Report what `wrap_tool!`'s startup hook captured. Without the hook, nothing is reported closed or ignored.
 pub fn caller_state() -> CallerState {
-    let state = INVOCATION.load(Ordering::Relaxed);
-    CallerState {
-        closed_stdio: [0, 1, 2].map(|fd| state & (1 << fd) != 0),
-        sigpipe_ignored: state & IGNORE_SIGPIPE != 0,
-    }
+    caller::unpack(INVOCATION.load(Ordering::Relaxed))
 }
 
 impl Tool {
     fn new(
         executable: &Path,
         name: Option<&'static str>,
-        argv0: Option<OsString>,
+        argv0: Option<Vec<u8>>,
         launcher_options: Arguments,
-        args: env::ArgsOs,
+        args: Arguments,
     ) -> io::Result<Self> {
-        let name = match name {
-            Some(name) => Cow::Borrowed(OsStr::new(name)),
-            None => Cow::Owned(
-                executable
-                    .file_name()
-                    .ok_or_else(|| io::Error::other("invalid installed wrapper name"))?
-                    .to_owned(),
-            ),
-        };
-        let argv0 = argv0.unwrap_or_else(|| name.to_os_string());
-        let mut wrapped_name = OsString::from(".");
-        wrapped_name.push(&name);
-        wrapped_name.push("-wrapped");
-        let vendor = executable.with_file_name(wrapped_name);
+        let names = command_words::tool_names(&executable, name.map(str::as_bytes), argv0)
+            .ok_or_else(invalid_name)?;
         Ok(Self {
-            installed: executable.with_file_name(&name),
-            name,
-            args: args.map(OsStringExt::into_vec).collect(),
+            name: OsStr::from_bytes(names.name).to_owned(),
+            args,
             launcher_options,
-            argv0,
-            vendor,
+            argv0: OsString::from_vec(names.argv0),
+            installed: PathBuf::from(OsString::from_vec(names.installed)),
+            vendor: PathBuf::from(OsString::from_vec(names.vendor)),
             inputs: InputFiles::default(),
         })
     }
@@ -137,57 +150,288 @@ pub fn wrapper_main(
     invocation: Invocation,
     wrapper: impl FnOnce(Tool) -> io::Result<i32>,
 ) -> ExitCode {
-    let mut args = env::args_os();
-    let argv0 = args.next();
-    let (launch, name) = match invocation {
-        Invocation::Standalone(name) => (
-            fs::read_link("/proc/self/exe").map(|path| (path, Vec::new())),
-            name,
-        ),
-        Invocation::Launcher => (read_launcher(&mut args), None),
+    let mut startup = Startup {
+        invocation,
+        launcher: None,
     };
-    let default_label = OsStr::new(name.unwrap_or("tool"));
-    let (path, launcher_options) = match launch {
-        Ok(launch) => launch,
-        Err(error) => return wrapper_exit(Err(error), default_label),
-    };
-    let label = match invocation {
-        Invocation::Launcher => path.file_name().unwrap_or(default_label),
-        Invocation::Standalone(_) => default_label,
-    };
-    wrapper_exit(
-        Tool::new(&path, name, argv0, launcher_options, args).and_then(wrapper),
-        label,
-    )
+    ExitCode::from(super::entry::run(&mut startup, wrapper))
 }
 
-fn read_launcher(args: &mut env::ArgsOs) -> io::Result<(PathBuf, Arguments)> {
-    let mut options = Vec::new();
-    for arg in args {
-        if arg.as_bytes().starts_with(b"--") {
-            options.push(arg.into_vec());
-        } else {
-            let path = PathBuf::from(arg);
-            if path.is_absolute() && path.file_name().is_some() {
-                return Ok((path, options));
-            }
-            break;
+// The packaged pass-through has a fixed adapter, so its startup and overlay
+// can be checked together against the original process arguments.
+#[doc(hidden)]
+pub fn forward_main() -> ExitCode {
+    ExitCode::from(command_words::standalone(&mut LinuxExec(Cow::Borrowed(
+        OsStr::new("tool"),
+    ))))
+}
+
+fn executable() -> io::Result<PathBuf> {
+    fs::read_link("/proc/self/exe")
+}
+
+fn invalid_name() -> io::Error {
+    io::Error::other("invalid installed wrapper name")
+}
+
+fn report_startup(label: &OsStr, error: &io::Error) {
+    let _ = writeln!(
+        io::stderr().lock(),
+        "{} wrapper: error: {error}",
+        label.to_string_lossy()
+    );
+}
+
+impl<P: AsRef<Path>> command_words::Location for P {
+    fn directory(&self) -> &[u8] {
+        let executable = self.as_ref();
+        executable
+            .file_name()
+            .and_then(|_| executable.parent())
+            .unwrap_or(executable)
+            .as_os_str()
+            .as_bytes()
+    }
+
+    fn basename(&self) -> Option<&[u8]> {
+        self.as_ref().file_name().map(OsStrExt::as_bytes)
+    }
+}
+
+impl command_words::Standalone for LinuxExec<'_> {
+    type Source = Original;
+    type Path = PathBuf;
+    type Inputs = InputFiles;
+
+    fn arguments(&self) -> Original {
+        original_arguments()
+    }
+
+    fn installed_executable(&self) -> io::Result<PathBuf> {
+        executable()
+    }
+
+    fn caller_state(&self) -> CallerState {
+        caller_state()
+    }
+
+    fn unprepared(&self) -> InputFiles {
+        InputFiles::default()
+    }
+
+    fn label(&mut self, name: &[u8]) {
+        self.0 = Cow::Owned(OsStr::from_bytes(name).to_owned());
+    }
+
+    fn startup_failed(&mut self, error: Option<io::Error>) {
+        report_startup(&self.0, &error.unwrap_or_else(invalid_name));
+    }
+}
+
+struct Startup {
+    invocation: Invocation,
+    // Retain the original executable path for diagnostics after a launcher
+    // resolves, including when building the Tool from that launch fails.
+    launcher: Option<PathBuf>,
+}
+
+impl Invocation {
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Standalone(name) => name,
+            Self::Launcher => None,
         }
     }
-    Err(io::Error::other("expected an absolute launcher path"))
 }
 
-fn wrapper_exit(result: io::Result<i32>, label: &OsStr) -> ExitCode {
-    match result {
-        // Linux reports the low eight bits of a normal exit status.
-        Ok(code) => ExitCode::from(code.to_le_bytes()[0]),
-        Err(error) => {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "{} wrapper: error: {error}",
-                label.to_string_lossy()
-            );
-            ExitCode::FAILURE
+impl<C: FnOnce(Tool) -> io::Result<i32>> super::entry::Startup<C> for Startup {
+    type Launch = (Option<Vec<u8>>, LauncherArgs<PathBuf>);
+    type Tool = Tool;
+    type Error = io::Error;
+
+    fn resolve(&mut self) -> io::Result<Self::Launch> {
+        let (argv0, args) = command_words::capture(original_arguments());
+        let launch = match self.invocation {
+            Invocation::Standalone(_) => LauncherArgs {
+                path: executable()?,
+                options: Vec::new(),
+                arguments: args,
+            },
+            Invocation::Launcher => read_launcher(args)?,
+        };
+        Ok((argv0, launch))
+    }
+
+    fn prepare(&mut self, (argv0, launch): Self::Launch) -> io::Result<Tool> {
+        let tool = Tool::new(
+            &launch.path,
+            self.invocation.name(),
+            argv0,
+            launch.options,
+            launch.arguments,
+        );
+        if matches!(self.invocation, Invocation::Launcher) {
+            self.launcher = Some(launch.path);
+        }
+        tool
+    }
+
+    fn invoke(&mut self, wrapper: C, tool: Tool) -> io::Result<i32> {
+        wrapper(tool)
+    }
+
+    fn report(&mut self, error: io::Error) {
+        let label = self
+            .launcher
+            .as_deref()
+            .and_then(Path::file_name)
+            .unwrap_or_else(|| OsStr::new(self.invocation.name().unwrap_or("tool")));
+        report_startup(label, &error);
+    }
+}
+
+pub(super) struct Original(env::ArgsOs);
+
+fn original_arguments() -> Original {
+    Original(env::args_os())
+}
+
+impl Iterator for Original {
+    type Item = Vec<u8>;
+
+    fn next(&mut self) -> Option<Vec<u8>> {
+        self.0.next().map(OsString::into_vec)
+    }
+}
+
+impl command_words::UnixName for PathBuf {
+    fn has_name(path: &[u8]) -> bool {
+        Path::new(OsStr::from_bytes(path)).file_name().is_some()
+    }
+}
+
+fn read_launcher(args: Arguments) -> io::Result<LauncherArgs<PathBuf>> {
+    let parts = command_words::launcher::<PathBuf>(args)
+        .ok_or_else(|| io::Error::other("expected an absolute launcher path"))?;
+    Ok(LauncherArgs {
+        path: PathBuf::from(OsString::from_vec(parts.path)),
+        options: parts.options,
+        arguments: parts.arguments,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::PreparedArgs;
+
+    #[test]
+    fn command_images_match_unix_path_and_argument_bytes() {
+        let arguments = [b"".as_slice(), b"x\xff", b"with space", b"x\xff"];
+        for spelling in [
+            b"".as_slice(),
+            b"/",
+            b"//",
+            b".",
+            b"..",
+            b"./tool",
+            b"//non\xff",
+            b"/bin//shim/./",
+            b"/a/b/..",
+            b"/a/./b///shim///.",
+            b"private/../shim",
+        ] {
+            let executable = Path::new(OsStr::from_bytes(spelling));
+            for explicit in [
+                None,
+                Some(""),
+                Some("."),
+                Some(".."),
+                Some("/abs/name"),
+                Some("a//b"),
+            ] {
+                let name = explicit.map(OsStr::new).or_else(|| executable.file_name());
+                for caller in [None, Some(b"".as_slice()), Some(b"-altered\xff")] {
+                    let tool = Tool::new(
+                        executable,
+                        explicit,
+                        caller.map(<[u8]>::to_vec),
+                        vec![b"--private".to_vec()],
+                        arguments.iter().map(|w| w.to_vec()).collect(),
+                    );
+                    let Some(name) = name else {
+                        assert!(tool.is_err());
+                        continue;
+                    };
+                    let tool = tool.unwrap();
+                    let mut hidden = OsString::from(".");
+                    hidden.push(name);
+                    hidden.push("-wrapped");
+                    assert_eq!(tool.name(), name);
+                    assert_eq!(
+                        tool.installed_path().as_os_str(),
+                        executable.with_file_name(name).as_os_str()
+                    );
+                    assert_eq!(
+                        tool.vendor().as_os_str(),
+                        executable.with_file_name(hidden).as_os_str()
+                    );
+                    assert_eq!(tool.argv0().as_bytes(), caller.unwrap_or(name.as_bytes()));
+                    let command = tool.command(&tool.args);
+                    assert_eq!(command.get_program(), tool.vendor().as_os_str());
+                    assert!(command.get_args().map(OsStrExt::as_bytes).eq(arguments));
+                    let command = tool.command_from(arguments.into_iter().rev());
+                    assert!(
+                        command
+                            .get_args()
+                            .map(OsStrExt::as_bytes)
+                            .eq(arguments.into_iter().rev())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_arguments_keeps_each_prepared_input_alive() -> io::Result<()> {
+        let mut tool = Tool::new(Path::new("/bin/shim"), None, None, Vec::new(), Vec::new())?;
+        let mut paths = Vec::new();
+        for contents in [b"first".as_slice(), b"second"] {
+            let mut inputs = InputFiles::default();
+            let word = inputs.stage(c"prepared", contents)?;
+            paths.push(PathBuf::from(OsStr::from_bytes(&word)));
+            tool = tool.with_prepared_args(Some(PreparedArgs::new(vec![word.clone()], inputs)));
+            tool = tool.with_prepared_args(None);
+            assert_eq!(tool.args, [word]);
+        }
+        assert_eq!(fs::read(&paths[0])?, b"first");
+        assert_eq!(fs::read(&paths[1])?, b"second");
+        Ok(())
+    }
+
+    #[test]
+    fn launcher_requires_a_named_absolute_path_and_preserves_the_following_words() {
+        for path in [
+            b"".as_slice(),
+            b"relative",
+            b"/",
+            b"/a/../.",
+            b"/.//",
+            b"/name//../",
+        ] {
+            assert!(read_launcher(vec![b"--opt".to_vec(), path.to_vec()]).is_err());
+        }
+        for path in [b"/non\xff".as_slice(), b"//bin///tool/./"] {
+            let found = read_launcher(vec![
+                b"--\xff".to_vec(),
+                path.to_vec(),
+                Vec::new(),
+                b"--\xfa".to_vec(),
+            ])
+            .unwrap();
+            assert_eq!(found.path.as_os_str().as_bytes(), path);
+            assert_eq!(found.options, [b"--\xff".to_vec()]);
+            assert_eq!(found.arguments, [Vec::new(), b"--\xfa".to_vec()]);
         }
     }
 }

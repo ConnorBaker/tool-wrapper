@@ -1,18 +1,32 @@
 //! Stage inputs for child commands and inspect files for byte-preserving edits.
 
+mod direct;
+mod hook;
+mod inheritance;
+mod inputs;
+#[cfg(kani)]
+#[path = "../proof/response_owners.rs"]
+mod response_owners;
+use crate::read_budget;
+mod staged;
+
 use crate::artifact::Artifact;
+use crate::file_identity::{FileIdentity, same_identity};
 use crate::path_prefix_map::PathPrefixMap;
+use crate::process::{LinuxExit, RunCompletion, Tool, producer};
 use rustix::fs::{MemfdFlags, Mode, OFlags};
-use rustix::io::{FdFlags, fcntl_setfd, retry_on_intr};
+use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd, retry_on_intr};
 use std::env;
 use std::ffi::{CStr, OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, Metadata};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
 pub(crate) fn quoted_path(path: &Path) -> impl fmt::Display + '_ {
@@ -24,7 +38,8 @@ pub(crate) fn quoted_path(path: &Path) -> impl fmt::Display + '_ {
 /// descriptor remains open in the process that resolves the path.
 #[must_use]
 pub fn descriptor_path(file: &File) -> String {
-    format!("/proc/self/fd/{}", file.as_raw_fd())
+    String::from_utf8(staged::slot_path(file.as_raw_fd().unsigned_abs()))
+        .unwrap_or_else(|_| unreachable!("the procfs prefix and decimal digits are ASCII"))
 }
 
 /// Create an empty, seekable file with close-on-exec set. It can be passed
@@ -33,26 +48,12 @@ pub fn descriptor_path(file: &File) -> String {
 /// # Errors
 /// Returns an error if the kernel cannot create the anonymous file.
 pub fn anonymous_file(name: &CStr) -> io::Result<File> {
-    Ok(File::from(rustix::fs::memfd_create(
-        name,
-        MemfdFlags::CLOEXEC,
-    )?))
-}
-
-/// Create an anonymous input whose descriptor is inherited by all children
-/// while the file is open. Use `InputFiles::stage` for command-scoped inheritance.
-///
-/// # Errors
-/// Returns an error if creating the anonymous file or writing its contents fails.
-pub fn anonymous_input(name: &CStr, contents: &[u8]) -> io::Result<File> {
-    let mut file = File::from(rustix::fs::memfd_create(name, MemfdFlags::empty())?);
-    file.write_all(contents)?;
-    Ok(file)
+    staged::Storage::create(&LinuxDescriptors, name)
 }
 
 /// Owns anonymous files named in arguments. Commands prepared by
 /// `Tool::command` inherit them and keep their descriptor paths valid.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct InputFiles(Vec<Arc<File>>);
 
 impl InputFiles {
@@ -61,9 +62,17 @@ impl InputFiles {
     /// # Errors
     /// Returns an error if creating the file or writing its contents fails.
     pub fn stage(&mut self, name: &CStr, contents: &[u8]) -> io::Result<Vec<u8>> {
-        let file = anonymous_file(name)?;
-        file.write_all_at(contents, 0)?;
-        Ok(self.register(file))
+        staged::store(&LinuxDescriptors, &mut self.0, name, contents)
+    }
+
+    pub(crate) fn stage_encoded(
+        &mut self,
+        name: &CStr,
+        words: &[Vec<u8>],
+        accepts: impl Fn(&Vec<u8>) -> bool,
+        encode: impl FnOnce(&[Vec<u8>]) -> Vec<u8>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        staged::encode_store(&LinuxDescriptors, &mut self.0, name, words, accepts, encode)
     }
 
     /// Reserve a path now and fill it through the returned handle before launch.
@@ -72,14 +81,7 @@ impl InputFiles {
     /// # Errors
     /// Returns an error if creating the file or duplicating its descriptor fails.
     pub fn reserve(&mut self, name: &CStr) -> io::Result<(Vec<u8>, File)> {
-        let file = anonymous_file(name)?;
-        Ok((self.register(file.try_clone()?), file))
-    }
-
-    fn register(&mut self, file: File) -> Vec<u8> {
-        let path = descriptor_path(&file).into_bytes();
-        self.0.push(Arc::new(file));
-        path
+        inputs::reserve(&LinuxDescriptors, &mut self.0, name)
     }
 
     /// Read a regular input and stage the replacement returned by the editor.
@@ -93,30 +95,101 @@ impl InputFiles {
         path: &OsStr,
         rewrite: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
     ) -> io::Result<Option<Vec<u8>>> {
-        let mut remaining = usize::MAX;
-        let contents = read_regular(path, &mut remaining)?;
-        rewrite(&contents)?
-            .map(|contents| self.stage(name, &contents))
-            .transpose()
+        inputs::rewrite(
+            &mut RegularInput,
+            &LinuxDescriptors,
+            &mut self.0,
+            name,
+            path.as_bytes(),
+            rewrite,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) const fn len(&self) -> usize {
         self.0.len()
     }
 
-    pub(crate) fn truncate(&mut self, len: usize) {
-        self.0.truncate(len);
+    pub(crate) fn finish_group<R, E>(
+        &mut self,
+        staged: &mut Self,
+        decision: Result<std::ops::ControlFlow<(), Option<R>>, E>,
+    ) -> Result<std::ops::ControlFlow<(), Option<R>>, E> {
+        staged::finish_group(&mut self.0, &mut staged.0, decision)
     }
 
-    pub(crate) fn set_flags(&self, flags: FdFlags) -> io::Result<()> {
-        for file in &self.0 {
-            fcntl_setfd(&**file, flags)?;
-        }
-        Ok(())
+    pub(crate) fn attach(&self, command: &mut Command) {
+        inheritance::attach(command, &self.0);
     }
 
-    pub(crate) fn append(&mut self, mut other: Self) {
-        self.0.append(&mut other.0);
+    pub(crate) fn apply_args(
+        &mut self,
+        args: &mut crate::process::Arguments,
+        prepared: Option<crate::process::PreparedArgs>,
+    ) {
+        crate::process::command_words::prepared(
+            args,
+            &mut self.0,
+            prepared.map(|value| (value.args, value.inputs.0)),
+        );
+    }
+}
+
+impl staged::OpenFile for File {
+    fn raw_slot(&self) -> u32 {
+        self.as_raw_fd().unsigned_abs()
+    }
+}
+
+impl inheritance::HookTarget for Command {
+    type File = File;
+
+    fn install(&mut self, hook: inheritance::Hook<File>) {
+        // SAFETY: the callback owns every File it uses. After fork, enable
+        // only updates the child's hook state and calls async-signal-safe fcntl.
+        unsafe { self.pre_exec(hook::callback(hook, LinuxDescriptors)) };
+    }
+}
+
+pub(crate) fn attach_lease(command: &mut Command, lease: &File) -> io::Result<()> {
+    inheritance::attach_lease(&LinuxDescriptors, command, lease)
+}
+
+struct LinuxDescriptors;
+
+impl staged::Duplicate for LinuxDescriptors {
+    type File = File;
+    type Error = io::Error;
+
+    fn above_stdio(&self, file: &File) -> io::Result<File> {
+        Ok(fcntl_dupfd_cloexec(file, libc::STDERR_FILENO + 1)?.into())
+    }
+}
+
+impl staged::Storage<&CStr> for LinuxDescriptors {
+    fn create(&self, name: &CStr) -> io::Result<File> {
+        Ok(File::from(rustix::fs::memfd_create(
+            name,
+            MemfdFlags::CLOEXEC,
+        )?))
+    }
+
+    fn write_at_zero(&self, file: &mut File, contents: &[u8]) -> io::Result<()> {
+        file.write_all_at(contents, 0)
+    }
+}
+
+impl inheritance::DescriptorFlags for LinuxDescriptors {
+    type File = File;
+    type Error = io::Error;
+
+    fn set(&mut self, file: &File, close: bool) -> io::Result<()> {
+        let flags = if close {
+            FdFlags::CLOEXEC
+        } else {
+            FdFlags::empty()
+        };
+        Ok(fcntl_setfd(file, flags)?)
     }
 }
 
@@ -124,24 +197,18 @@ impl InputFiles {
 #[must_use]
 pub fn mapped_working_directory(paths: &PathPrefixMap) -> Option<PathBuf> {
     let cwd = env::current_dir().ok()?;
-    let mapped = PathBuf::from(OsString::from_vec(paths.remap(cwd.as_os_str().as_bytes())?));
-    if !mapped.is_absolute() {
-        return None;
-    }
-    same_file(&fs::metadata(".").ok()?, &mapped.metadata().ok()?).then_some(mapped)
+    crate::path_prefix_map::working_directory(paths, cwd.as_os_str().as_bytes())
+        .map(|path| PathBuf::from(OsString::from_vec(path)))
 }
 
 /// Compare the device and inode numbers reported by two metadata snapshots.
 #[must_use]
 pub fn same_file(a: &Metadata, b: &Metadata) -> bool {
-    a.dev() == b.dev() && a.ino() == b.ino()
+    same_identity(file_identity(a), file_identity(b))
 }
 
-fn same_version(a: &Metadata, b: &Metadata) -> bool {
-    same_file(a, b)
-        && a.len() == b.len()
-        && (a.mtime(), a.mtime_nsec(), a.ctime(), a.ctime_nsec())
-            == (b.mtime(), b.mtime_nsec(), b.ctime(), b.ctime_nsec())
+pub(crate) fn file_identity(info: &Metadata) -> FileIdentity {
+    (info.dev(), info.ino())
 }
 
 /// Check whether the existing path resolves to a nonregular entry.
@@ -162,23 +229,55 @@ pub(crate) fn open_nonblocking(path: impl AsRef<Path>, flags: OFlags) -> io::Res
 /// # Errors
 /// Rejects nonregular inputs and returns errors from opening or inspecting the file.
 pub fn open_regular(path: impl AsRef<Path>) -> io::Result<(File, Metadata)> {
-    let path = path.as_ref();
-    let not_regular = || {
+    read_budget::open(&mut RegularInput, path.as_ref().as_os_str().as_bytes())
+}
+
+pub(crate) struct RegularInput;
+
+impl read_budget::RegularFiles for RegularInput {
+    type File = File;
+    type Error = io::Error;
+    type Metadata = Metadata;
+
+    fn path_regular(&mut self, path: &[u8]) -> io::Result<bool> {
+        Ok(fs::metadata(OsStr::from_bytes(path))?.is_file())
+    }
+
+    fn open(&mut self, path: &[u8]) -> io::Result<File> {
+        open_nonblocking(OsStr::from_bytes(path), OFlags::RDONLY | OFlags::NOCTTY)
+    }
+
+    fn stat(&mut self, file: &File) -> io::Result<(Metadata, bool)> {
+        let metadata = file.metadata()?;
+        let regular = metadata.is_file();
+        Ok((metadata, regular))
+    }
+
+    fn close(&mut self, file: File) {
+        drop(file);
+    }
+
+    fn not_regular(path: &[u8]) -> io::Error {
+        let path = Path::new(OsStr::from_bytes(path));
         io::Error::other(format!(
             "input file {} is not a regular file",
             path.display()
         ))
-    };
-    // Avoid opening devices, which can have side effects even with O_NONBLOCK.
-    if !fs::metadata(path)?.is_file() {
-        return Err(not_regular());
     }
-    let file = open_nonblocking(path, OFlags::RDONLY | OFlags::NOCTTY)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(not_regular());
+
+    fn too_large() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "input exceeds the inspection size limit",
+        )
     }
-    Ok((file, metadata))
+
+    fn mismatch() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "input length differs from its contents",
+        )
+    }
 }
 
 /// Read a regular tool input whose seekable length agrees with its bytes at EOF.
@@ -188,27 +287,25 @@ pub fn open_regular(path: impl AsRef<Path>) -> io::Result<(File, Metadata)> {
 /// Returns errors from opening, seeking, or reading. An input larger than the
 /// remaining budget or with a length inconsistent with its contents is rejected.
 pub fn read_regular(path: &OsStr, remaining: &mut usize) -> io::Result<Vec<u8>> {
-    let (mut file, _) = open_regular(path)?;
-    let length = file.seek(SeekFrom::End(0))?;
-    if length > *remaining as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            "input exceeds the inspection size limit",
-        ));
+    read_budget::regular(&mut RegularInput, path.as_bytes(), remaining)
+}
+
+impl read_budget::ReadSource for File {
+    type Error = io::Error;
+
+    fn seek_end(&mut self) -> io::Result<u64> {
+        self.seek(SeekFrom::End(0))
     }
-    file.rewind()?;
-    let mut bytes = Vec::new();
-    // Length-based and streaming tools disagree on some generated regular files.
-    file.take(length.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != length {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "input length differs from its contents",
-        ));
+
+    fn rewind(&mut self) -> io::Result<()> {
+        Seek::rewind(self)
     }
-    *remaining -= bytes.len();
-    Ok(bytes)
+
+    fn read_capped(&mut self, limit: u64) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.take(limit).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
 }
 
 /// Observe a direct output path before a tool starts and edit the new version.
@@ -218,23 +315,112 @@ pub fn read_regular(path: &OsStr, remaining: &mut usize) -> io::Result<Vec<u8>> 
 /// A relative path requires the working directory to stay the same.
 pub struct GeneratedFile {
     path: PathBuf,
-    before: Option<Metadata>,
+    before: Option<direct::Version>,
 }
 
-fn output_metadata(path: &Path) -> io::Result<Option<Metadata>> {
+fn output_entry(info: &Metadata) -> direct::Entry {
+    direct::Entry {
+        version: direct::Version {
+            identity: file_identity(info),
+            size: info.len(),
+            modified: (info.mtime(), info.mtime_nsec()),
+            changed: (info.ctime(), info.ctime_nsec()),
+        },
+        regular: info.is_file(),
+        links: info.nlink(),
+    }
+}
+
+fn output_metadata(path: &Path) -> io::Result<Option<direct::Entry>> {
     match path.symlink_metadata() {
-        Ok(info) if !info.is_file() => Err(io::Error::other(format!(
-            "{} is not a regular file",
-            path.display()
-        ))),
-        Ok(info) if info.nlink() != 1 => Err(io::Error::other(format!(
-            "{} has more than one link",
-            path.display()
-        ))),
-        Ok(info) => Ok(Some(info)),
+        Ok(info) => Ok(Some(output_entry(&info))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn rejected_output(fault: direct::Fault, path: &Path) -> io::Error {
+    io::Error::other(match fault {
+        direct::Fault::Nonregular => format!("{} is not a regular file", path.display()),
+        direct::Fault::MultipleLinks => format!("{} has more than one link", path.display()),
+    })
+}
+
+struct DirectOutput;
+
+impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<C> for DirectOutput {
+    type Path = PathBuf;
+    type File = File;
+    type Error = io::Error;
+
+    fn lookup(&mut self, path: &PathBuf) -> io::Result<Option<direct::Entry>> {
+        output_metadata(path)
+    }
+
+    fn open(&mut self, path: &PathBuf) -> io::Result<(File, direct::Entry)> {
+        let file = open_nonblocking(path, OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NOCTTY)?;
+        let entry = output_entry(&file.metadata()?);
+        Ok((file, entry))
+    }
+
+    fn update(&mut self, file: &File, size: u64, editor: C) -> io::Result<io::Result<()>> {
+        Ok(editor(&mut Artifact::checked_file(file, size)?))
+    }
+
+    fn close(&mut self, file: File) -> direct::Close<io::Error> {
+        // SAFETY: into_raw_fd consumes the sole owner. Linux releases the slot
+        // even when close reports EINTR, so never retry with this number.
+        if unsafe { libc::close(file.into_raw_fd()) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                direct::Close::Interrupted
+            } else {
+                direct::Close::Failed(error)
+            }
+        } else {
+            direct::Close::Released
+        }
+    }
+
+    fn unlink(&mut self, path: &PathBuf) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+}
+
+fn edit_error(error: direct::Failure<io::Error>, path: &Path, tool: &str) -> io::Error {
+    match error {
+        direct::Failure::Io(error) => error,
+        direct::Failure::Rejected(fault) => rejected_output(fault, path),
+        direct::Failure::MissingOrUnchanged => {
+            io::Error::other(format!("{tool} didn't write {}", path.display()))
+        }
+        direct::Failure::ChangedBeforeOpen => io::Error::other(format!(
+            "{} changed before it could be opened",
+            quoted_path(path)
+        )),
+    }
+}
+
+pub(crate) fn edit_after(
+    tool: &Tool,
+    command: Command,
+    path: &PathBuf,
+    editor: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
+) -> io::Result<i32> {
+    let mut runner = tool;
+    direct::produce(
+        &mut DirectOutput,
+        &mut runner,
+        &mut RunCompletion,
+        &mut LinuxExit,
+        (command, None),
+        path,
+        editor,
+    )
+    .map_err(|error| match error {
+        producer::Error::Run(e) => e,
+        producer::Error::Output(e) => edit_error(e, path, &tool.name().to_string_lossy()),
+    })
 }
 
 impl GeneratedFile {
@@ -245,7 +431,8 @@ impl GeneratedFile {
     /// Returns an error for an existing nonregular or multiply linked entry
     /// or a failed metadata lookup other than a missing path.
     pub fn new(path: PathBuf) -> io::Result<Self> {
-        let before = output_metadata(&path)?;
+        let before = direct::check(output_metadata(&path)?)
+            .map_err(|fault| rejected_output(fault, &path))?;
         Ok(Self { path, before })
     }
 
@@ -262,44 +449,8 @@ impl GeneratedFile {
         tool: &str,
         update: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
-        let path = &self.path;
-        let after = output_metadata(path)?
-            .filter(|info| {
-                self.before
-                    .as_ref()
-                    .is_none_or(|before| !same_version(before, info))
-            })
-            .ok_or_else(|| io::Error::other(format!("{tool} didn't write {}", path.display())))?;
-        let file = open_nonblocking(path, OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NOCTTY)?;
-        let info = file.metadata()?;
-        if !info.is_file() || info.nlink() != 1 || !same_version(&after, &info) {
-            return Err(io::Error::other(format!(
-                "{} changed before it could be opened",
-                quoted_path(path)
-            )));
-        }
-        (|| {
-            update(&mut Artifact::File {
-                file: &file,
-                size: info.len(),
-            })?;
-            // SAFETY: into_raw_fd consumes the sole owner, and Linux closes
-            // the descriptor even if close reports EINTR.
-            if unsafe { libc::close(file.into_raw_fd()) } < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(error);
-                }
-            }
-            Ok(())
-        })()
-        .inspect_err(|_| {
-            if let Ok(Some(current)) = output_metadata(path)
-                && same_file(&info, &current)
-            {
-                let _ = fs::remove_file(path);
-            }
-        })
+        direct::edit(&mut DirectOutput, &self.path, self.before, update)
+            .map_err(|error| edit_error(error, &self.path, tool))
     }
 
     /// Rewrite a fresh output if the editor returns replacement bytes.
@@ -321,6 +472,28 @@ impl GeneratedFile {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn reserved_input_shares_its_offset_and_keeps_both_descriptors_close_on_exec() -> io::Result<()>
+    {
+        let mut inputs = InputFiles::default();
+        let (path, mut writer) = inputs.reserve(c"reserved")?;
+        let mut retained = inputs.0[0].as_ref();
+        assert_eq!(path, descriptor_path(retained).as_bytes());
+        assert!(retained.as_raw_fd() >= 3);
+        assert_ne!(writer.as_raw_fd(), retained.as_raw_fd());
+        for file in [&writer, retained] {
+            assert!(rustix::io::fcntl_getfd(file)?.contains(FdFlags::CLOEXEC));
+        }
+        writer.write_all_at(b"payload", 0)?;
+        assert_eq!(retained.stream_position()?, 0);
+        writer.seek(SeekFrom::Start(3))?;
+        assert_eq!(retained.stream_position()?, 3);
+        drop(writer);
+        assert_eq!(fs::read(OsStr::from_bytes(&path))?, b"payload");
+
+        Ok(())
+    }
 
     #[test]
     fn staged_rewrite_preserves_no_edits_and_propagates_errors() -> io::Result<()> {
@@ -400,6 +573,88 @@ mod tests {
                 .kind(),
             io::ErrorKind::NotADirectory,
         );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_editor_preserves_a_rebound_or_newly_hardlinked_output() -> io::Result<()> {
+        for replace_entry in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let output = dir.path().join("output");
+            let other = dir.path().join("other");
+            let tracked = GeneratedFile::new(output.clone())?;
+            fs::write(&output, b"produced")?;
+            let error = tracked
+                .edit("test", |_| {
+                    if replace_entry {
+                        fs::write(&other, b"replacement")?;
+                        fs::rename(&other, &output)?;
+                    } else {
+                        fs::hard_link(&output, &other)?;
+                    }
+                    Err(io::Error::other("editor failed"))
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "editor failed");
+            if replace_entry {
+                assert_eq!(fs::read(output)?, b"replacement");
+            } else {
+                assert_eq!(fs::read(&output)?, b"produced");
+                assert!(same_file(&output.metadata()?, &other.metadata()?));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_length_before_editor_leaves_direct_output_in_place() -> io::Result<()> {
+        type Editor = fn(&mut Artifact<'_>) -> io::Result<()>;
+        struct TruncatedAfterStat;
+
+        impl direct::Output<Editor> for TruncatedAfterStat {
+            type Path = PathBuf;
+            type File = File;
+            type Error = io::Error;
+
+            fn lookup(&mut self, path: &PathBuf) -> io::Result<Option<direct::Entry>> {
+                output_metadata(path)
+            }
+
+            fn open(&mut self, path: &PathBuf) -> io::Result<(File, direct::Entry)> {
+                let (file, entry) =
+                    <DirectOutput as direct::Output<Editor>>::open(&mut DirectOutput, path)?;
+                file.set_len(1)?;
+                Ok((file, entry))
+            }
+
+            fn update(
+                &mut self,
+                file: &File,
+                size: u64,
+                editor: Editor,
+            ) -> io::Result<io::Result<()>> {
+                direct::Output::update(&mut DirectOutput, file, size, editor)
+            }
+
+            fn close(&mut self, _: File) -> direct::Close<io::Error> {
+                panic!("close after a successful edit")
+            }
+
+            fn unlink(&mut self, path: &PathBuf) -> io::Result<()> {
+                fs::remove_file(path)
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("output");
+        fs::write(&path, b"produced")?;
+        let result = direct::edit(&mut TruncatedAfterStat, &path, None, |_| {
+            panic!("called editor after the file changed")
+        });
+        assert!(
+            matches!(result, Err(direct::Failure::Io(error)) if error.to_string() == "the artifact length changed before editing")
+        );
+        assert_eq!(fs::read(path)?, b"p");
         Ok(())
     }
 

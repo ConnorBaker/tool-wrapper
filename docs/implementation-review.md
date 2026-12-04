@@ -144,3 +144,55 @@ The unused-dependency lint runs on the library, where the dependencies are
 declared and used. Cargo passes those dependencies to the shim and examples
 too, which accounts for the seven findings when forcing this lint across all
 targets.
+
+## 7. Archive and ELF index audit
+
+Three independent checks found different problems in the verification tree.
+
+- Comparing ELF wire roles with the since-removed local decoder exposed inputs
+  on which its predicate and implementation agreed incorrectly. An in-bounds row
+  zero could masquerade as an editable section, and a nonempty name table
+  missing its initial NUL could give section-name index zero a name.
+  Regressions check that malformed layouts fail before the editor runs and
+  separately exercise a valid empty string table and a 65,281-row table
+  with an extended name-table index. Production now reads those headers with
+  `object`. [ELF fixtures](../src/tests.rs)
+  [ELF section headers](https://gabi.xinuos.com/elf/03-sheader.html)
+  [ELF string tables](https://gabi.xinuos.com/elf/04-strtab.html)
+- Inspecting a GNU thin archive made from a regular archive exposed a
+  valid member field that the reader rejected. Its two decimal numbers
+  locate the containing archive's name and a member inside that separate
+  file. Dependency discovery needs the former. It can succeed even if the
+  container is absent at inspection time. [Archive visitor](../src/archive.rs)
+- Exercising the real read adapters found lost error identity. ELF planning
+  translated an in-bounds read failure into a malformed-file error, and a
+  thin archive's name-table read discarded the underlying I/O error. The
+  new fixtures check errors as well as successful reads. [ELF read fixture](../src/tests.rs)
+  [Archive read fixture](../src/archive.rs)
+
+The missing odd-byte padding and wrong-header lookup used in the Kani
+controls were deliberately introduced in test copies. Both produced
+counterexamples. Likewise the earlier always-rejecting ELF planner exposed a
+weak acceptance specification. These experiments measure what the checks can
+detect. The [arithmetic guarantees](./verification.md#index-and-arithmetic-safety)
+and [remaining proof obligations](./verification.md#remaining-proof-obligations)
+describe the resulting scope.
+
+## 8. Private staging names
+
+The reservation proof exposed a possible name collision before the producer
+runs. When a destination such as `.tool-wrapper-ABCDEF` was missing, it
+could itself be one of the names eligible for the private temporary directory.
+An exclusive directory creation succeeds when a matching path is absent.
+Randomness alone therefore could not establish that the destination stayed
+absent during reservation.
+
+The driver now requests a two-leading-dot prefix for basenames beginning
+with exactly one dot, and a one-leading-dot prefix otherwise. Any suffix
+chosen by `tempfile` preserves this difference. The proof assumes a stable
+parent binding and lookup that distinguishes leading dots. A native test
+checks the private directory, the original filename inside it, destination
+absence and cleanup on drop with ordinary, uppercase dot-prefixed and double-dot-prefixed names.
+It also exercises a non-UTF-8 basename when the fixture filesystem accepts
+that filename. [Reservation](../src/output/reservation.rs)
+[Native publication tests](../src/output/tests.rs)

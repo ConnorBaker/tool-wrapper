@@ -16,12 +16,13 @@ installAdjacentWrapper() {
 
     staged=$(mktemp -- "$directory/.tool-wrapper.XXXXXXXX") || return
     if ! install -m 0755 -- "$wrapper" "$staged" || ! mv -T --update=none-fail -- "$program" "$vendor"; then
-        rm -f -- "$staged"
+        rm -f -- "$staged" || :
         return 1
     fi
     if ! mv -T --update=none-fail -- "$staged" "$program"; then
-        rm -f -- "$staged"
-        mv -T --update=none-fail -- "$vendor" "$program"
+        # The builder may use errexit. Attempt rollback even if cleanup fails.
+        rm -f -- "$staged" || :
+        mv -T --update=none-fail -- "$vendor" "$program" || :
         return 1
     fi
 }

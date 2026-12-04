@@ -1,0 +1,350 @@
+diff --git a/proof/thin_archive.rs b/proof/thin_archive.rs
+index 736943b..37dd182 100644
+--- a/proof/thin_archive.rs
++++ b/proof/thin_archive.rs
+@@ -81,7 +81,7 @@ verus! {
+         assert(project(log,image).valid);
+         reveal(wire);
+     }
+-    proof fn delivered_pair(entries:Seq<Indexed>, table:&Table, candidates:spec_fn(u64)->Option<Seq<u8>>,
++    proof fn delivered_pair(entries:Seq<Indexed>, table:&Table, candidates:Candidates,
+         paths:Seq<Seq<u8>>, first:Seq<u8>, second:Seq<u8>)
+         requires entries.len() == 2, entries[0].visit, entries[1].visit,
+             resolution(entries[0],table.bytes@,candidates) == Some(first),
+@@ -99,8 +99,8 @@ verus! {
+             let entries = project(sample_log(), sample_image()).entries;
+             let names = S::candidates(128, entries, 0, Seq::empty());
+             &&& S::object_accepts(128, entries, 0, Seq::empty())
+-            &&& names(8) == Some(sample_raw(b'a')@.take(16))
+-            &&& names(68) == Some(sample_raw(b'b')@.take(16))
++            &&& names(8,sample_raw(b'a')) == Some(sample_raw(b'a')@.take(16))
++            &&& names(68,sample_raw(b'b')) == Some(sample_raw(b'b')@.take(16))
+         }),
+         ensures supported::<S>(sample_image(),8,128),
+             finished::<S>(sample_image(),8,128,paths,ok, true) ==>
+diff --git a/src/archive.rs b/src/archive.rs
+index 0afd86d..c2451c4 100644
+--- a/src/archive.rs
++++ b/src/archive.rs
+@@ -128,14 +128,14 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> index::TableIo for Archive<R> {
+
+ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
+     type Seen = HashSet<[u8; 16]>;
+-    type Object<'a> = ArchiveFile<'a, Snapshot<'a>>;
++    type Object<'a> = ArchiveFile<'a, PrefixReader<'a>>;
+
+     fn parse<'a>(
+         size: u64,
+         headers: &'a [index::Indexed],
+         table: &'a index::Table,
+     ) -> Option<Self::Object<'a>> {
+-        ArchiveFile::parse(Snapshot {
++        ArchiveFile::parse(PrefixReader {
+             size,
+             headers,
+             table,
+@@ -168,10 +168,12 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
+     }
+ }
+
+-impl<'a> thin::Members for ArchiveFile<'a, Snapshot<'a>> {
+-    fn candidate(&self, offset: u64) -> Option<&[u8]> {
+-        let member = self.member(ArchiveOffset(offset)).ok()?;
+-        member.is_thin().then(|| member.name())
++impl<'a> thin::Members for ArchiveFile<'a, PrefixReader<'a>> {
++    fn candidate<'h>(&'h self, entry: &'h index::Indexed) -> Option<&'h [u8]> {
++        let (header, _) = object::pod::from_bytes(&entry.raw).ok()?;
++        self.thin_member_from_header(ArchiveOffset(entry.offset), header)
++            .ok()
++            .map(|member| member.name())
+     }
+ }
+
+@@ -182,13 +184,13 @@ impl<F: FnMut(&[u8])> thin::Visitor for F {
+ }
+
+ #[derive(Clone, Copy)]
+-struct Snapshot<'a> {
++struct PrefixReader<'a> {
+     size: u64,
+     headers: &'a [index::Indexed],
+     table: &'a index::Table,
+ }
+
+-impl<'a> ReadRef<'a> for Snapshot<'a> {
++impl<'a> ReadRef<'a> for PrefixReader<'a> {
+     fn len(self) -> Result<u64, ()> {
+         Ok(self.size)
+     }
+@@ -264,7 +266,9 @@ where
+ #[test]
+ fn thin_paths_distinguish_raw_fields_and_validate_layout_before_callbacks() {
+     let mut image = THIN_MAGIC.to_vec();
+-    for raw in [b"same".as_slice(), b"same/", b"same", b"later/"] {
++    // Two linker members and a names table force object to probe a fourth header.
++    let fields: &[&[u8]] = &[b"/", b"/", b"//", b"same", b"same/", b"same", b"later/"];
++    for raw in fields {
+         let mut bytes = [b' '; header::LENGTH];
+         bytes[..raw.len()].copy_from_slice(raw);
+         bytes[48] = b'0';
+@@ -453,7 +457,7 @@ mod sparse_tests {
+             start: 90,
+             bytes: b"long/\n".to_vec(),
+         };
+-        let snapshot = Snapshot {
++        let snapshot = PrefixReader {
+             size: 96,
+             headers: &headers,
+             table: &table,
+diff --git a/src/archive/index.rs b/src/archive/index.rs
+index a3ea7c3..000809b 100644
+--- a/src/archive/index.rs
++++ b/src/archive/index.rs
+@@ -125,7 +125,7 @@ verus! {
+ }
+
+ #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+-    ensures ordered(headers@) ==> r.is_some() == (offset as int + len <= size &&
++    ensures r.is_some() == (offset as int + len <= size &&
+             available(magic.len() as nat, headers@, table.start, table.bytes.len() as nat, offset, len)),
+         r matches Some(bytes) ==> bytes.len() == len && offset as int + len <= size &&
+         forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image, magic@, headers@, table) ==>
+@@ -152,27 +152,21 @@ pub(super) fn read_snapshot<'a>(
+     if let Some(bytes) = within(&table.bytes, table.start, offset, len) {
+         return Some(bytes);
+     }
+-    let mut lo = 0;
+-    let mut hi = headers.len();
++    let mut i = 0;
+     #[cfg_attr(verus_keep_ghost, verus_spec(
+-        invariant offset as int + len <= size, lo <= hi <= headers.len(),
+-            ordered(headers@) ==> forall|j:int| 0 <= j < headers.len()
+-                && (#[trigger] headers@[j]).offset <= offset
+-                && offset as int + len <= headers@[j].offset as int + header::LENGTH ==> lo <= j < hi,
+-        decreases hi-lo,
++        invariant offset as int + len <= size, i <= headers.len(), forall|j:int| 0 <= j < i ==> !(
++            (#[trigger] headers@[j]).offset <= offset &&
++            offset as int + len <= headers@[j].offset as int + header::LENGTH),
++        decreases headers.len()-i,
+     ))]
+-    while lo < hi {
+-        let mid = lo + (hi - lo) / 2;
+-        let entry = &headers[mid];
+-        if offset < entry.offset {
+-            hi = mid;
+-        } else if let Some(bytes) = within(&entry.raw, entry.offset, offset, len) {
++    while i < headers.len() {
++        let entry = &headers[i];
++        if let Some(bytes) = within(&entry.raw, entry.offset, offset, len) {
+             proof! { assert forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image,magic@,headers@,table)
+-            implies located(image,offset as int,bytes@) by { assert(located(image,entry.offset as int,headers@[mid as int].raw@)); } }
++            implies located(image,offset as int,bytes@) by { assert(located(image,headers@[i as int].offset as int,entry.raw@)); } }
+             return Some(bytes);
+-        } else {
+-            lo = mid + 1;
+         }
++        i += 1;
+     }
+     None
+ }
+@@ -183,7 +177,7 @@ pub(super) fn read_snapshot<'a>(
+     ensures r matches Some(name) ==> start <= end <= size && name.len() < end - start && !name@.contains(delimiter),
+         forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image,magic@,headers@,table) ==> {
+             let region = image.subrange(start as int,end as int);
+-            &&& ordered(headers@) ==> r.is_some() == (start <= end <= size &&
++            &&& r.is_some() == (start <= end <= size &&
+                 available(magic.len() as nat,headers@,table.start,table.bytes.len() as nat,start,(end-start) as u64)
+                 && region.contains(delimiter))
+             &&& r matches Some(name) ==> located(image,start as int,name@) && image[start+name.len()] == delimiter
+diff --git a/src/archive/object_cases.rs b/src/archive/object_cases.rs
+index 9187efb..924f015 100644
+--- a/src/archive/object_cases.rs
++++ b/src/archive/object_cases.rs
+@@ -1,10 +1,10 @@
+ //! Shared wire cases for Kani and native replay through the pinned object reader.
+
+ use super::thin::Members;
+-use super::{Snapshot, header, index};
++use super::{PrefixReader, header, index};
+ #[cfg(test)]
+ use object::archive::THIN_MAGIC;
+-use object::read::archive::{ArchiveFile, ArchiveOffset};
++use object::read::archive::ArchiveFile;
+
+ const fn empty_header() -> header::Raw {
+     let mut raw = [b' '; header::LENGTH];
+@@ -29,16 +29,15 @@ pub(super) fn inline(first: u8, second: u8) {
+         start: 0,
+         bytes: Vec::new(),
+     };
+-    let file = ArchiveFile::parse(Snapshot {
++    let file = ArchiveFile::parse(PrefixReader {
+         size: 8 + header::LENGTH as u64,
+         headers: &entries,
+         table: &table,
+     })
+     .unwrap();
+-    let member = file.member(ArchiveOffset(8)).unwrap();
+-    assert!(member.is_thin());
+-    assert_eq!(member.name(), &[b'x', first, second]);
+-    assert_eq!(member.name().as_ptr(), entries[0].raw.as_ptr());
++    let name = file.candidate(&entries[0]).unwrap();
++    assert_eq!(name, &[b'x', first, second]);
++    assert_eq!(name.as_ptr(), entries[0].raw.as_ptr());
+
+     #[cfg(test)]
+     {
+@@ -46,7 +45,9 @@ pub(super) fn inline(first: u8, second: u8) {
+         image[..8].copy_from_slice(&THIN_MAGIC);
+         image[8..].copy_from_slice(&raw);
+         let file = ArchiveFile::parse(&image[..]).unwrap();
+-        let member = file.member(ArchiveOffset(8)).unwrap();
++        let member = file
++            .member(object::read::archive::ArchiveOffset(8))
++            .unwrap();
+         assert!(member.is_thin());
+         assert_eq!(member.name(), &[b'x', first, second]);
+         assert_eq!(member.name().as_ptr(), image[8..].as_ptr());
+@@ -81,13 +82,14 @@ pub(super) fn table(x: u8, y: u8, at: usize) {
+             visit: true,
+         },
+     ];
+-    let snapshot = Snapshot {
++    let snapshot = PrefixReader {
+         size: MEMBER + header::LENGTH as u64,
+-        headers: &entries,
++        // Opening a GNU names table only probes the first header.
++        headers: &entries[..1],
+         table: &table,
+     };
+     let file = ArchiveFile::parse(snapshot).unwrap();
+-    let candidate = file.candidate(MEMBER);
++    let candidate = file.candidate(&entries[1]);
+     let expected = match at {
+         0..=2 => Some(&table.bytes[at..2]),
+         4..=6 => Some(&table.bytes[at..6]),
+diff --git a/src/archive/thin.rs b/src/archive/thin.rs
+index 98145e6..886c457 100644
+--- a/src/archive/thin.rs
++++ b/src/archive/thin.rs
+@@ -136,13 +136,14 @@ verus! {
+ proof_trait! {
+     trait Source: index::TableIo {
+         spec {
+-            spec fn candidates(size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> spec_fn(u64) -> Option<Seq<u8>>;
++            spec fn candidates(size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> Candidates;
+             spec fn object_accepts(size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> bool;
+             spec fn keys(seen: &Self::Seen) -> Set<Seq<u8>>;
+         }
+         type Seen;
+         type Object<'a>: Members;
+         fn parse<'a>(size:u64, headers:&'a [Indexed], table:&'a Table) -> (r:Option<Self::Object<'a>>) {
++            requires headers.len() <= PROBE_HEADERS,
+             ensures r.is_some() == Self::object_accepts(size, headers@, table.start, table.bytes@),
+                 r matches Some(obj) ==> obj.candidates() == Self::candidates(size, headers@, table.start, table.bytes@),
+         }
+@@ -274,9 +275,9 @@ pub(super) fn collect<S: Source>(
+
+ proof_trait! {
+     trait Members {
+-        spec { spec fn candidates(&self) -> spec_fn(u64) -> Option<Seq<u8>>; }
+-        fn candidate(&self, offset:u64) -> (r:Option<&[u8]>) {
+-            ensures (self.candidates())(offset) == match r {Some(name) => Some(name@), None => None},
++        spec { spec fn candidates(&self) -> Candidates; }
++        fn candidate<'a>(&'a self, entry:&'a Indexed) -> (r:Option<&'a [u8]>) {
++            ensures (self.candidates())(entry.offset,entry.raw) == match r {Some(name) => Some(name@), None => None},
+         }
+     }
+ }
+@@ -291,16 +292,22 @@ proof_trait! {
+ }
+
+ verus! {
+-    pub(super) open spec fn resolution(entry:Indexed, table:Seq<u8>, candidates:spec_fn(u64)->Option<Seq<u8>>) -> Option<Seq<u8>> {
++    pub(super) type Candidates = spec_fn(u64,Raw)->Option<Seq<u8>>;
++
++    pub(super) open spec fn probe(headers:Seq<Indexed>) -> Seq<Indexed> {
++        if headers.len() <= PROBE_HEADERS { headers } else { headers.take(PROBE_HEADERS as int) }
++    }
++
++    pub(super) open spec fn resolution(entry:Indexed, table:Seq<u8>, candidates:Candidates) -> Option<Seq<u8>> {
+         let field = entry.raw@.take(16);
+         if let Some(at) = index::nested_offset(field) {index::table_entry(table,at)}
+-        else {match candidates(entry.offset) {
++        else {match candidates(entry.offset,entry.raw) {
+             Some(name) if index::named(field,table,name) => Some(name),
+             _ => None,
+         }}
+     }
+
+-    pub(super) open spec fn usable(entry:Indexed, table:Seq<u8>, candidates:spec_fn(u64)->Option<Seq<u8>>) -> bool {
++    pub(super) open spec fn usable(entry:Indexed, table:Seq<u8>, candidates:Candidates) -> bool {
+         resolution(entry,table,candidates) is Some
+     }
+
+@@ -314,14 +321,14 @@ verus! {
+     }
+
+     pub(super) open spec fn paths_valid(entries:Seq<Indexed>, table:Seq<u8>,
+-        candidates:spec_fn(u64)->Option<Seq<u8>>) -> bool {
++        candidates:Candidates) -> bool {
+         forall|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit ==> usable(entries[i],table,candidates)
+     }
+
+     // Consume one callback per selected member, in physical order. A callback
+     // must agree with the file-backed dependency at that offset.
+     pub(super) open spec fn delivered(entries:Seq<Indexed>, table:&Table,
+-        candidates:spec_fn(u64)->Option<Seq<u8>>, paths:Seq<Seq<u8>>) -> bool
++        candidates:Candidates, paths:Seq<Seq<u8>>) -> bool
+         decreases entries.len(),
+     {
+         if entries.len() == 0 { paths.len() == 0 }
+@@ -335,7 +342,7 @@ verus! {
+
+     // On a later lookup or validation failure, only earlier callbacks were run.
+     pub(super) open spec fn delivery(entries:Seq<Indexed>, table:&Table,
+-        candidates:spec_fn(u64)->Option<Seq<u8>>, paths:Seq<Seq<u8>>, ok:bool) -> bool {
++        candidates:Candidates, paths:Seq<Seq<u8>>, ok:bool) -> bool {
+         if ok { delivered(entries,table,candidates,paths) }
+         else {
+             exists|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit
+@@ -353,7 +360,7 @@ fn resolve<'a, O: Members>(obj: &O, entry: &'a Indexed, table: &'a Table) -> Opt
+     if let Some(at) = index::nested(header::name(&entry.raw)) {
+         index::table_path(table, at)
+     } else {
+-        index::path(entry, table, obj.candidate(entry.offset)?)
++        index::path(entry, table, obj.candidate(entry)?)
+     }
+ }
+
+@@ -402,8 +409,8 @@ verus! {
+         &&& wire(log,image,first,size)
+         &&& (exists|i:int| 0 <= i < plan.entries.len() && (#[trigger] plan.entries[i]).visit) ==> {
+             &&& start as int + len <= image.len()
+-            &&& S::object_accepts(size,plan.entries,start,bytes)
+-            &&& paths_valid(plan.entries,bytes,S::candidates(size,plan.entries,start,bytes))
++            &&& S::object_accepts(size,probe(plan.entries),start,bytes)
++            &&& paths_valid(plan.entries,bytes,S::candidates(size,probe(plan.entries),start,bytes))
+         }
+     }
+     pub(super) open spec fn visited<S:Source>(image:Seq<u8>,
+@@ -411,7 +418,7 @@ verus! {
+         &&& scanned(image,first,size,entries,range)
+         &&& if exists|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit {
+             exists|table:Table| #[trigger] index::from_range(image,range,&table)
+-                && delivery(entries,&table,S::candidates(size,entries,table.start,table.bytes@),paths,ok)
++                && delivery(entries,&table,S::candidates(size,probe(entries),table.start,table.bytes@),paths,ok)
+         } else { ok && paths.len() == 0 }
+     }
+     pub(super) open spec fn finished<S:Source>(image:Seq<u8>,first:u64,size:u64,
+@@ -452,7 +459,9 @@ pub(super) fn visit<S: Source, V: Visitor>(
+     }
+     proof_decl! { let ghost image = io.image(); }
+     let table = index::load_table(io, range)?;
+-    let Some(archive) = S::parse(size, &headers, &table) else {
++    let prefix = &headers[..headers.len().min(PROBE_HEADERS)];
++    proof! { assert(prefix@ =~= probe(headers@)); }
++    let Some(archive) = S::parse(size, prefix, &table) else {
+         return Err(io.malformed());
+     };
+     let ok = dispatch(&archive, &headers, &table, visitor);

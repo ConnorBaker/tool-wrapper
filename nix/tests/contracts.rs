@@ -1,8 +1,12 @@
 //! Exercise process and file contracts in isolated wrapper processes.
 
+#[path = "contracts/descriptor_hooks.rs"]
+mod descriptor_hooks;
+
 use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 use tool_wrapper::{
     artifact::Artifact,
@@ -12,19 +16,120 @@ use tool_wrapper::{
 };
 
 fn main() -> ExitCode {
+    if std::env::args_os()
+        .next()
+        .is_some_and(|arg| arg == "launcher-fixture")
+    {
+        return tool_wrapper::process::wrapper_main(
+            tool_wrapper::process::Invocation::Launcher,
+            |tool| {
+                assert_eq!(tool.argv0(), "launcher-fixture");
+                assert_eq!(tool.launcher_options(), [b"--private".to_vec()]);
+                match tool.args.as_slice() {
+                    [word] if word == b"error" => Err(io::Error::other("injected adapter error")),
+                    [word] if word == &[0xff] => Ok(-257),
+                    _ => panic!("unexpected launcher arguments"),
+                }
+            },
+        );
+    }
+
     wrap_tool!(None, |tool| {
         let mut args = std::env::args_os().skip(1);
         let Some(mode) = args.next() else {
+            supervised_signal_state()?;
             return closed_stderr(tool);
         };
         let path = args.next().unwrap();
         match mode.as_bytes() {
+            b"captured-state" => {
+                let state = caller_state();
+                let [stdin, stdout, stderr] = state.closed_stdio.map(i32::from);
+                Ok(16 + stdin + 2 * stdout + 4 * stderr + 8 * i32::from(state.sigpipe_ignored))
+            }
+            b"restore-caller" => {
+                let mut tool = tool;
+                tool.set_vendor(path.into());
+                let mut command = tool.command_from([b"captured-state".as_slice(), b"_"]);
+                if args.next().is_some_and(|arg| arg == "already-closed") {
+                    // SAFETY: This isolated process owns the standard streams.
+                    assert_eq!(unsafe { libc::close(libc::STDERR_FILENO) }, 0);
+                }
+                let error = command.exec();
+                Ok(64 + error.raw_os_error().unwrap())
+            }
+            b"descriptor-hooks" => descriptor_hooks::probe(tool, std::path::Path::new(&path)),
+            b"read-staged" => {
+                assert_eq!(std::fs::read(path)?, b"staged contents");
+                Ok(0)
+            }
+            b"gate-before-exec" | b"supervise-child" | b"close-stderr" => {
+                let mut command = Command::new(path);
+                command.args(args);
+                if mode == "close-stderr" {
+                    // SAFETY: this isolated, single-threaded fixture owns its
+                    // standard streams. Free slot 2 after Rust startup.
+                    assert_eq!(unsafe { libc::close(libc::STDERR_FILENO) }, 0);
+                }
+                if mode == "gate-before-exec" {
+                    // SAFETY: the fixture supplies pipes on fd 0 and 1. The
+                    // hook uses async-signal-safe calls on single-byte buffers.
+                    unsafe {
+                        command.pre_exec(|| {
+                            let mut go = 0u8;
+                            if libc::write(1, b"R".as_ptr().cast(), 1) == 1
+                                && libc::read(0, (&raw mut go).cast(), 1) == 1
+                                && go == b'G'
+                            {
+                                Ok(())
+                            } else {
+                                Err(io::Error::from_raw_os_error(libc::EIO))
+                            }
+                        });
+                    }
+                }
+                tool.run_then(command, None, || Ok(()))
+            }
+            b"check-lease" => {
+                // Reacquiring the parent's exclusive flock succeeds only on a
+                // descriptor sharing its open file description.
+                for entry in std::fs::read_dir("/proc/self/fd")? {
+                    let entry = entry?;
+                    if std::fs::read_link(entry.path()).is_ok_and(|p| p.as_os_str() == path) {
+                        let fd: i32 = entry.file_name().to_str().unwrap().parse().unwrap();
+                        assert!(fd > libc::STDERR_FILENO);
+                        // SAFETY: this single-threaded fixture holds the inherited descriptor open.
+                        assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }, 0);
+                        return Ok(0);
+                    }
+                }
+                Err(io::Error::other("child lost the scratch lease"))
+            }
+            b"signal-state" => {
+                assert_eq!(
+                    rustix::process::parent_process_death_signal()?,
+                    Some(rustix::process::Signal::KILL)
+                );
+                check_signal_state();
+                Ok(0)
+            }
             b"missing-exec" => Ok(tool.exec(Command::new(path))),
-            b"missing-run" => Ok(exit_status(tool.run(Command::new(path), None)?)),
+            b"missing-run" => tool.run_then(Command::new(path), None, || Ok(())),
+            b"partial-write" => {
+                use std::io::{Seek, SeekFrom};
+                let mut file = File::options().read(true).write(true).open(path)?;
+                file.seek(SeekFrom::Start(9))?;
+                let mut artifact = Artifact::file(&file)?;
+                let error = artifact.write(3, b"WXYZ").unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(libc::EFBIG));
+                assert_eq!(artifact.size(), 10);
+                assert_eq!(file.stream_position()?, 9);
+                Ok(0)
+            }
             b"allocate" => {
                 let file = File::open(path)?;
-                let size = file.metadata()?.len();
-                let mut artifact = Artifact::File { file: &file, size };
+                let mut artifact = Artifact::file(&file)?;
+                let size = artifact.size();
                 assert_eq!(
                     artifact.read(0, size).unwrap_err().kind(),
                     io::ErrorKind::OutOfMemory
@@ -39,6 +144,10 @@ fn main() -> ExitCode {
                 let mut command = Command::new(path);
                 command.args(args);
                 match mode {
+                    b"preconfigured-group" => {
+                        command.process_group(0);
+                        tool.run_then(command, None, || Ok(()))
+                    }
                     b"stdin" => {
                         command.stdin(Stdio::piped());
                         match Tool::run_command(command, None)? {
@@ -56,9 +165,9 @@ fn main() -> ExitCode {
                             panic!("expected rejection of an implicit output pipe");
                         };
                         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-                        use rustix::process::{WaitOptions, waitpid};
+                        use rustix::process::{WaitOptions, wait};
                         assert_eq!(
-                            waitpid(None, WaitOptions::NOHANG).unwrap_err(),
+                            wait(WaitOptions::NOHANG).unwrap_err(),
                             rustix::io::Errno::CHILD
                         );
                         Ok(0)
@@ -70,6 +179,106 @@ fn main() -> ExitCode {
     })
 }
 
+fn supervised_signal_state() -> io::Result<()> {
+    // SAFETY: The fixture is single-threaded and runs in its own process.
+    // The sigaction and mask storage is initialized and the signal is catchable.
+    unsafe {
+        let mut child: libc::sigaction = std::mem::zeroed();
+        child.sa_sigaction = libc::SIG_IGN;
+        libc::sigemptyset(&raw mut child.sa_mask);
+        assert_eq!(
+            libc::sigaction(libc::SIGCHLD, &raw const child, std::ptr::null_mut()),
+            0
+        );
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut mask);
+        libc::sigaddset(&raw mut mask, libc::SIGUSR1);
+        assert_eq!(
+            libc::sigprocmask(libc::SIG_SETMASK, &raw const mask, std::ptr::null_mut()),
+            0
+        );
+    }
+    let fixture = std::env::current_exe()?;
+    let mut child = Command::new(&fixture);
+    child.args(["signal-state", "-"]);
+    let RunOutcome::Exited(status) = Tool::run_command(child, None)? else {
+        panic!("expected signal-state child to exit");
+    };
+    assert!(status.success(), "{status}");
+    check_signal_state();
+
+    let missing = Command::new(fixture.join("missing"));
+    let RunOutcome::LaunchFailed(error) = Tool::run_command(missing, None)? else {
+        panic!("expected missing command to fail launching");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+    check_signal_state();
+    pending_signal_on_failed_spawn(&fixture)?;
+    Ok(())
+}
+
+fn pending_signal_on_failed_spawn(fixture: &std::path::Path) -> io::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DELIVERED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn observe(_: libc::c_int) {
+        DELIVERED.store(true, Ordering::Relaxed);
+    }
+
+    let parent = rustix::process::getpid();
+    let mut command = Command::new(fixture);
+    // SAFETY: the isolated fixture is single-threaded. The handler only sets a
+    // lock-free atomic flag. The child calls kill and constructs an errno error.
+    let previous = unsafe {
+        let mut handler: libc::sigaction = std::mem::zeroed();
+        handler.sa_sigaction = observe as *const () as libc::sighandler_t;
+        libc::sigemptyset(&raw mut handler.sa_mask);
+        let mut previous = std::mem::zeroed();
+        assert_eq!(
+            libc::sigaction(libc::SIGUSR2, &raw const handler, &raw mut previous),
+            0
+        );
+        command.pre_exec(move || {
+            rustix::process::kill_process(parent, rustix::process::Signal::USR2)?;
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        });
+        previous
+    };
+
+    // The child sends while its parent is blocked waiting for the exec pipe.
+    // The launch-error path must restore the saved mask and preserve EIO.
+    let outcome = Tool::run_command(command, None);
+    // SAFETY: previous is the action saved above for this same signal.
+    assert_eq!(
+        unsafe { libc::sigaction(libc::SIGUSR2, &raw const previous, std::ptr::null_mut()) },
+        0
+    );
+    let RunOutcome::LaunchFailed(error) = outcome? else {
+        panic!("expected injected pre-exec error");
+    };
+    assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    assert!(DELIVERED.load(Ordering::Relaxed));
+    check_signal_state();
+    Ok(())
+}
+
+fn check_signal_state() {
+    // SAFETY: Both calls query the signal state into initialized storage.
+    unsafe {
+        let mut child: libc::sigaction = std::mem::zeroed();
+        assert_eq!(
+            libc::sigaction(libc::SIGCHLD, std::ptr::null(), &raw mut child),
+            0
+        );
+        assert_eq!(child.sa_sigaction, libc::SIG_IGN);
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        assert_eq!(libc::sigprocmask(0, std::ptr::null(), &raw mut mask), 0);
+        assert_eq!(libc::sigismember(&raw const mask, libc::SIGUSR1), 1);
+        assert_eq!(libc::sigismember(&raw const mask, libc::SIGUSR2), 0);
+        assert_eq!(libc::sigismember(&raw const mask, libc::SIGCHLD), 0);
+    }
+}
+
 fn closed_stderr(tool: Tool) -> io::Result<i32> {
     assert!(caller_state().closed_stdio[2]);
     let flags = |fd| {
@@ -78,6 +287,10 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
     };
     assert!(flags(2) >= 0);
 
+    // Exercise an actual free stdio slot at allocation time. A prepared
+    // command closes this slot again in its child before setting fd flags.
+    // SAFETY: This isolated single-threaded fixture owns its standard streams.
+    assert_eq!(unsafe { libc::close(2) }, 0);
     let mut files = InputFiles::default();
     let path = files.stage(c"failed-exec-test", b"staged contents")?;
     let fd = std::path::Path::new(std::ffi::OsStr::from_bytes(&path))
@@ -88,6 +301,35 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
         .parse()
         .unwrap();
     let mut tool = tool.with_prepared_args(Some(PreparedArgs::new(vec![path], files)));
+    assert!(fd > libc::STDERR_FILENO);
+    tool.set_vendor(std::env::current_exe()?);
+    let read = tool.command_from([b"read-staged".as_slice(), tool.args[0].as_slice()]);
+    assert!(matches!(Tool::run_command(read, None)?, RunOutcome::Exited(s) if s.success()));
+    // Child stdio restoration closes slot 2. Preserve the same locked open
+    // file description under an independent, command-owned slot above stderr.
+    {
+        use std::os::fd::AsRawFd;
+        let lease = tool_wrapper::files::anonymous_file(c"low-scratch-lease")?;
+        assert_eq!(lease.as_raw_fd(), libc::STDERR_FILENO);
+        rustix::fs::flock(&lease, rustix::fs::FlockOperation::LockExclusive)?;
+        let path = std::fs::read_link("/proc/self/fd/2")?;
+        let check = tool.command_from([b"check-lease".as_slice(), path.as_os_str().as_bytes()]);
+        assert!(
+            matches!(Tool::run_command(check, Some(&lease))?, RunOutcome::Exited(s) if s.success())
+        );
+        assert_eq!(flags(2), libc::FD_CLOEXEC);
+    }
+    // A later hook fails after the input hook has cleared close-on-exec.
+    // The command was built by tool, but a different Tool receives exec.
+    let mut failed = tool.command(&[]);
+    // SAFETY: constructing a fixed errno is async-signal-safe.
+    unsafe { failed.pre_exec(|| Err(io::Error::from_raw_os_error(libc::EIO))) };
+    let code = tool_wrapper::process::wrapper_main(
+        tool_wrapper::process::Invocation::Standalone(None),
+        |other| Ok(other.exec(failed)),
+    );
+    assert_eq!(code, ExitCode::from(127));
+    assert_eq!(flags(fd), libc::FD_CLOEXEC);
     tool.set_vendor(tool.installed_path().join("absent"));
     assert_eq!(tool.forward(), 127);
     assert_eq!(flags(2), -1);

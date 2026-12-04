@@ -9,6 +9,7 @@ publish = false
 
 [lints.rust]
 missing_docs = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)', 'cfg(kani)'] }
 unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
@@ -17,14 +18,18 @@ missing_panics_doc = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [features]
-wrapper = ["dep:libc", "dep:rustix"]
+wrapper = ["dep:libc", "rustix/process", "rustix/termios"]
 publish = ["wrapper", "dep:tempfile"]
 
 [dependencies]
 libc = { version = "0.2", optional = true }
 object = { version = "0.41", default-features = false, features = ["archive", "elf", "read_core", "std", "unaligned"] }
-rustix = { version = "1.1", features = ["fs", "process", "termios"], optional = true }
+rustix = { version = "1.1", features = ["fs"] }
 tempfile = { version = "3.27", default-features = false, optional = true }
+
+# The bounded object harness selects the pinned portable byte search.
+[target.'cfg(kani)'.dependencies]
+memchr = { version = "2", default-features = false }
 
 [dev-dependencies]
 tempfile = { version = "3.27", default-features = false }

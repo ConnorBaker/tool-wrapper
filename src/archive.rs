@@ -1,8 +1,16 @@
 //! Positioned reads of regular and thin `ar` archives.
 
-use crate::artifact::read_cache;
-use object::archive::{Header, MAGIC, TERMINATOR, THIN_MAGIC};
-use object::pod::{bytes_of, from_bytes};
+pub(crate) mod header;
+mod index;
+#[cfg(kani)]
+#[path = "../proof/kani_object.rs"]
+mod kani_object;
+pub(crate) mod layout;
+#[cfg(any(test, kani))]
+mod object_cases;
+mod thin;
+
+use object::archive::{Header, MAGIC, THIN_MAGIC};
 use object::read::ReadRef;
 use object::read::archive::{ArchiveFile, ArchiveOffset};
 use std::collections::HashSet;
@@ -17,35 +25,24 @@ pub struct Archive<R> {
     read: R,
 }
 
-/// A physical member header, including special members such as the symbol table.
-pub struct MemberHeader<'a> {
-    offset: u64,
-    fields: &'a Header,
-    size: u64,
-}
+pub use header::MemberHeader;
 
 impl MemberHeader<'_> {
-    pub(crate) const fn metadata_offset(&self) -> u64 {
-        self.offset + offset_of!(Header, date) as u64
-    }
-
     /// The decimal date field with its ASCII padding removed.
     #[must_use]
     pub const fn date(&self) -> &[u8] {
-        self.fields.date.trim_ascii()
-    }
-
-    pub(crate) fn metadata(&self) -> &[u8] {
-        &bytes_of(self.fields)[offset_of!(Header, date)..offset_of!(Header, mode)]
-    }
-
-    pub(crate) fn is_name_table(&self) -> bool {
-        self.fields.name.trim_ascii_end() == b"//"
+        header::date(self.fields).trim_ascii()
     }
 }
 
 const MAGIC_SIZE: u64 = MAGIC.len() as u64;
-const HEADER_SIZE: u64 = size_of::<Header>() as u64;
+const _: () = {
+    assert!(header::LENGTH == size_of::<Header>());
+    assert!(header::DATE == offset_of!(Header, date));
+    assert!(header::MODE == offset_of!(Header, mode));
+    assert!(offset_of!(Header, name) == 0 && offset_of!(Header, uid) == 28);
+    assert!(offset_of!(Header, size) == 48 && offset_of!(Header, terminator) == 58);
+};
 
 fn malformed() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "malformed ar archive")
@@ -81,48 +78,25 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
         &mut self,
         mut visit: impl FnMut(&MemberHeader<'_>) -> io::Result<ControlFlow<()>>,
     ) -> io::Result<ControlFlow<()>> {
-        let mut offset = MAGIC_SIZE;
-        let mut bytes = [0; size_of::<Header>()];
-        while offset < self.size {
-            if self.size - offset < HEADER_SIZE {
-                return Err(malformed());
-            }
-            (self.read)(offset, &mut bytes)?;
-            let (fields, _) = from_bytes::<Header>(&bytes).map_err(|()| malformed())?;
-            let digits = fields.size.trim_ascii_end();
-            if fields.terminator != TERMINATOR || !digits.first().is_some_and(u8::is_ascii_digit) {
-                return Err(malformed());
-            }
-            let size: u64 = std::str::from_utf8(digits)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(malformed)?;
-            let table = matches!(fields.name.trim_ascii_end(), b"/" | b"//" | b"/SYM64/");
-            let stored = if self.thin && !table {
-                0
-            } else {
-                size.next_multiple_of(2)
-            };
-            let payload = offset + HEADER_SIZE;
-            if stored > self.size - payload {
-                return Err(malformed());
-            }
-            let header = MemberHeader {
-                offset,
-                fields,
-                size,
-            };
-            if visit(&header)?.is_break() {
-                return Ok(ControlFlow::Break(()));
-            }
-            offset = payload + stored;
-        }
-        Ok(ControlFlow::Continue(()))
+        layout::visit_headers(
+            &mut HeaderReader {
+                read: &mut self.read,
+                visit: &mut visit,
+            },
+            MAGIC_SIZE,
+            self.size,
+            self.thin,
+        )
     }
 
     /// Visit the external paths a GNU thin archive depends on. Relative names
     /// are interpreted by the caller. Repeated name fields are coalesced.
-    /// Different fields can still resolve to the same path.
+    /// Different fields can still resolve to the same path. A nested GNU
+    /// reference encodes two unsigned decimal offsets separated by a colon.
+    /// The first selects the containing archive's name in the GNU name table.
+    /// The second addresses a member inside that archive. Its decimal syntax
+    /// is checked here. The caller would need to open the archive to validate
+    /// the member's location.
     ///
     /// # Errors
     ///
@@ -130,63 +104,373 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
     /// layout validation precedes callbacks. A later invalid name can follow
     /// earlier calls to the visitor.
     pub fn visit_thin_paths(&mut self, mut visit: impl FnMut(&[u8])) -> io::Result<()> {
-        if !self.thin {
-            return Ok(());
+        thin::visit(self, MAGIC_SIZE, self.size, self.thin, &mut visit)
+    }
+}
+
+impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> index::TableIo for Archive<R> {
+    type Error = io::Error;
+
+    fn read(&mut self, start: u64, size: u64) -> io::Result<Vec<u8>> {
+        if !matches!(start.checked_add(size), Some(end) if end <= self.size) {
+            return Err(malformed());
         }
-        // Validate every physical header, keeping only the first occurrence of
-        // each name field. object can then borrow just those headers and the
-        // GNU name table; repeated offsets never scan the same long name again.
-        let mut seen = HashSet::new();
-        let mut members = Vec::new();
-        let mut table = None;
-        let _ = self.visit_headers(|header| {
-            let raw = header.fields.name.trim_ascii_end();
-            match raw {
-                b"/" | b"/SYM64/" => {}
-                b"//" => {
-                    if table.is_some() {
-                        return Err(malformed());
-                    }
-                    table = Some((header.offset + HEADER_SIZE, header.size));
-                }
-                _ if raw.starts_with(b"#1/") => return Err(malformed()),
-                [b'/', rest @ ..] if table.is_none() || !rest.iter().all(u8::is_ascii_digit) => {
-                    return Err(malformed());
-                }
-                _ => {
-                    seen.try_reserve(1).map_err(io::Error::other)?;
-                    if seen.insert(header.fields.name) {
-                        members.try_reserve(1).map_err(io::Error::other)?;
-                        members.push(header.offset);
-                    }
-                }
-            }
-            Ok(ControlFlow::Continue(()))
-        })?;
-        drop(seen);
-        if members.is_empty() {
-            return Ok(());
+        let len = usize::try_from(size).map_err(|_| malformed())?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+        bytes.resize(len, 0);
+        if len > 0 {
+            (self.read)(start, &mut bytes)?;
         }
-        let cache = read_cache(self.size, &mut self.read);
-        let archive = ArchiveFile::parse(&cache).map_err(|_| malformed())?;
-        let (start, size) = table.unwrap_or((0, 0));
-        let table = cache.read_bytes_at(start, size).map_err(|()| malformed())?;
-        for offset in members {
-            let member = archive
-                .member(ArchiveOffset(offset))
-                .map_err(|_| malformed())?;
-            let name = member.name();
-            if !member.is_thin() || name.is_empty() || name.contains(&0) {
-                return Err(malformed());
-            }
-            if let Some(range) = table.subslice_range(name)
-                && ((range.start != 0 && !table[..range.start].ends_with(b"/\n"))
-                    || !table[range.end..].starts_with(b"/\n"))
-            {
-                return Err(malformed());
-            }
-            visit(name);
+        Ok(bytes)
+    }
+}
+
+impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
+    type Seen = HashSet<[u8; 16]>;
+    type Object<'a> = ArchiveFile<'a, Snapshot<'a>>;
+
+    fn parse<'a>(
+        size: u64,
+        headers: &'a [index::Indexed],
+        table: &'a index::Table,
+    ) -> Option<Self::Object<'a>> {
+        ArchiveFile::parse(Snapshot {
+            size,
+            headers,
+            table,
+        })
+        .ok()
+    }
+
+    fn empty(&self) -> Self::Seen {
+        HashSet::new()
+    }
+
+    fn reserve_key(&self, seen: &mut Self::Seen) -> io::Result<()> {
+        seen.try_reserve(1).map_err(io::Error::other)
+    }
+
+    fn insert(&self, seen: &mut Self::Seen, field: [u8; 16]) -> bool {
+        seen.insert(field)
+    }
+
+    fn read_header(&mut self, offset: u64) -> io::Result<header::Raw> {
+        read_header(&mut self.read, offset)
+    }
+
+    fn reserve(&self, headers: &mut Vec<index::Indexed>) -> io::Result<()> {
+        headers.try_reserve(1).map_err(io::Error::other)
+    }
+
+    fn malformed(&self) -> io::Error {
+        malformed()
+    }
+}
+
+impl<'a> thin::Members for ArchiveFile<'a, Snapshot<'a>> {
+    fn candidate(&self, offset: u64) -> Option<&[u8]> {
+        let member = self.member(ArchiveOffset(offset)).ok()?;
+        member.is_thin().then(|| member.name())
+    }
+}
+
+impl<F: FnMut(&[u8])> thin::Visitor for F {
+    fn visit(&mut self, path: &[u8]) {
+        self(path);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Snapshot<'a> {
+    size: u64,
+    headers: &'a [index::Indexed],
+    table: &'a index::Table,
+}
+
+impl<'a> ReadRef<'a> for Snapshot<'a> {
+    fn len(self) -> Result<u64, ()> {
+        Ok(self.size)
+    }
+
+    fn read_bytes_at(self, offset: u64, size: u64) -> Result<&'a [u8], ()> {
+        index::read_snapshot(
+            self.size,
+            &THIN_MAGIC,
+            self.headers,
+            self.table,
+            offset,
+            size,
+        )
+        .ok_or(())
+    }
+
+    fn read_bytes_at_until(
+        self,
+        range: std::ops::Range<u64>,
+        delimiter: u8,
+    ) -> Result<&'a [u8], ()> {
+        index::read_until_snapshot(
+            self.size,
+            &THIN_MAGIC,
+            self.headers,
+            self.table,
+            range.start,
+            range.end,
+            delimiter,
+        )
+        .ok_or(())
+    }
+}
+
+fn read_header(
+    read: &mut impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+    offset: u64,
+) -> io::Result<header::Raw> {
+    let mut bytes = [0; header::LENGTH];
+    read(offset, &mut bytes)?;
+    Ok(bytes)
+}
+
+struct HeaderReader<'a, R, F> {
+    read: &'a mut R,
+    visit: &'a mut F,
+}
+
+impl<R, F> layout::HeaderIo for HeaderReader<'_, R, F>
+where
+    R: FnMut(u64, &mut [u8]) -> io::Result<()>,
+    F: FnMut(&MemberHeader<'_>) -> io::Result<ControlFlow<()>>,
+{
+    type Error = io::Error;
+
+    fn read(&mut self, offset: u64) -> io::Result<header::Raw> {
+        read_header(self.read, offset)
+    }
+
+    fn visit(
+        &mut self,
+        header: &MemberHeader<'_>,
+        _member: layout::Member,
+    ) -> io::Result<ControlFlow<()>> {
+        (self.visit)(header)
+    }
+
+    fn malformed(&self) -> io::Error {
+        malformed()
+    }
+}
+
+#[test]
+fn thin_paths_distinguish_raw_fields_and_validate_layout_before_callbacks() {
+    let mut image = THIN_MAGIC.to_vec();
+    for raw in [b"same".as_slice(), b"same/", b"same", b"later/"] {
+        let mut bytes = [b' '; header::LENGTH];
+        bytes[..raw.len()].copy_from_slice(raw);
+        bytes[48] = b'0';
+        bytes[58..].copy_from_slice(b"`\n");
+        image.extend(bytes);
+    }
+    let complete = image.len();
+    image.push(0);
+    for (size, expected) in [
+        (complete, &["same", "same", "later"][..]),
+        (image.len(), &[]),
+    ] {
+        let mut archive = Archive::open(size as u64, |at, into: &mut [u8]| {
+            let at = usize::try_from(at).unwrap();
+            into.copy_from_slice(&image[at..at + into.len()]);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        let mut paths = Vec::new();
+        let result = archive.visit_thin_paths(|path| paths.push(path.to_vec()));
+        assert_eq!(result.is_ok(), size == complete);
+        assert_eq!(
+            paths,
+            expected.iter().map(|p| p.as_bytes()).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[cfg(test)]
+mod sparse_tests {
+    use super::*;
+
+    // Output of GNU ar crT thin.a first.a "other name.a". The first archive
+    // contains one member and the second contains two three-byte members.
+    const NESTED: &[u8] = b"!<thin>\n//                                              24        `\nfirst.a/\nother name.a/\n\n/0:8            0           0     0     644     3         `\n/9:8            0           0     0     644     3         `\n/9:72           0           0     0     644     3         `\n";
+
+    fn inspect(data: &[u8], paths: &mut Vec<Vec<u8>>) -> io::Result<()> {
+        let mut archive = Archive::open(data.len() as u64, |at, into: &mut [u8]| {
+            let at = usize::try_from(at).unwrap();
+            into.copy_from_slice(&data[at..at + into.len()]);
+            Ok(())
+        })?
+        .unwrap();
+        archive.visit_thin_paths(|path| paths.push(path.to_vec()))
+    }
+
+    #[test]
+    fn header_visitor_stops_before_the_next_read() {
+        for decision in [Ok(ControlFlow::Break(())), Err(23)] {
+            let mut reads = Vec::new();
+            let mut archive = Archive::open(NESTED.len() as u64, |at, into: &mut [u8]| {
+                reads.push(at);
+                let at = usize::try_from(at).unwrap();
+                into.copy_from_slice(&NESTED[at..at + into.len()]);
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+            let result = archive.visit_headers(|_| decision.map_err(io::Error::from_raw_os_error));
+            assert_eq!(result.map_err(|e| e.raw_os_error().unwrap()), decision);
+            assert_eq!(reads, [0, 8]);
         }
-        Ok(())
+    }
+
+    #[test]
+    fn fourth_format_probe_is_retained_without_rereading_headers() {
+        let mut image = THIN_MAGIC.to_vec();
+        // Two linker members and a name table make object inspect the fourth
+        // header, even though that symbol header produces no callback.
+        for field in [b"/".as_slice(), b"/", b"//", b"/", b"a"] {
+            let mut raw = [b' '; header::LENGTH];
+            raw[..field.len()].copy_from_slice(field);
+            raw[48] = b'0';
+            raw[58..].copy_from_slice(b"`\n");
+            image.extend_from_slice(&raw);
+        }
+        let mut reads = Vec::new();
+        let mut archive = Archive::open(image.len() as u64, |at, into: &mut [u8]| {
+            reads.push(at);
+            let start = usize::try_from(at).unwrap();
+            into.copy_from_slice(&image[start..start + into.len()]);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        let mut paths = Vec::new();
+        archive
+            .visit_thin_paths(|p| paths.push(p.to_vec()))
+            .unwrap();
+        assert_eq!(paths, [b"a"]);
+        assert_eq!(reads, [0, 8, 68, 128, 188, 248]);
+    }
+
+    #[test]
+    fn nested_members_report_the_containing_archive() {
+        let mut paths = Vec::new();
+        let mut data = NESTED.to_vec();
+        data.extend_from_slice(&NESTED[NESTED.len() - header::LENGTH..]);
+        inspect(&data, &mut paths).unwrap();
+        assert_eq!(
+            paths,
+            [b"first.a".as_slice(), b"other name.a", b"other name.a"]
+        );
+
+        // A syntactically valid table index into a name's interior fails when
+        // that member is reached. Invalid numeric syntax fails during the scan.
+        let last = data.len() - header::LENGTH;
+        data[last + 1] = b'1';
+        paths.clear();
+        assert_eq!(
+            inspect(&data, &mut paths).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            paths,
+            [b"first.a".as_slice(), b"other name.a", b"other name.a"]
+        );
+        data[last + 3] = b'+';
+        paths.clear();
+        assert_eq!(
+            inspect(&data, &mut paths).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(paths.is_empty());
+    }
+
+    #[test]
+    fn nested_callbacks_borrow_the_physical_table_entries() {
+        let table_start = THIN_MAGIC.len() + header::LENGTH;
+        let address = std::cell::Cell::new(None);
+        let mut archive = Archive::open(NESTED.len() as u64, |at, into: &mut [u8]| {
+            let at = usize::try_from(at).unwrap();
+            if at == table_start {
+                address.set(Some(into.as_ptr().addr()));
+            }
+            into.copy_from_slice(&NESTED[at..at + into.len()]);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        let mut offsets = Vec::new();
+        archive
+            .visit_thin_paths(|path| {
+                let index = path
+                    .as_ptr()
+                    .addr()
+                    .checked_sub(address.get().unwrap())
+                    .unwrap();
+                let at = table_start + index;
+                assert_eq!(path, &NESTED[at..at + path.len()]);
+                offsets.push(at);
+            })
+            .unwrap();
+        assert_eq!(offsets, [68, 77, 77]);
+    }
+
+    #[test]
+    fn name_table_preserves_the_positioned_read_error() {
+        let mut archive = Archive::open(NESTED.len() as u64, |at, into: &mut [u8]| {
+            if at == 8 + header::LENGTH as u64 {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            let at = usize::try_from(at).unwrap();
+            into.copy_from_slice(&NESTED[at..at + into.len()]);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        let err = archive
+            .visit_thin_paths(|_| panic!("unexpected callback"))
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5));
+    }
+
+    #[test]
+    fn sparse_reads_serve_only_retained_single_regions() {
+        let mut raw = [0u8; header::LENGTH];
+        raw[5..9].copy_from_slice(b"abc/");
+        let headers = [index::Indexed {
+            offset: 28,
+            raw,
+            visit: true,
+        }];
+        let table = index::Table {
+            start: 90,
+            bytes: b"long/\n".to_vec(),
+        };
+        let snapshot = Snapshot {
+            size: 96,
+            headers: &headers,
+            table: &table,
+        };
+        assert_eq!(snapshot.read_bytes_at(33, 3), Ok(b"abc".as_slice()));
+        assert_eq!(
+            snapshot.read_bytes_at_until(33..37, b'/'),
+            Ok(b"abc".as_slice())
+        );
+        assert!(snapshot.read_bytes_at_until(33..36, b'/').is_err());
+        assert!(snapshot.read_bytes_at(87, 2).is_err());
+        assert!(snapshot.read_bytes_at(27, 2).is_err());
+        assert_eq!(
+            snapshot.read_bytes_at_until(90..96, b'/'),
+            Ok(b"long".as_slice())
+        );
+        assert!(snapshot.read_bytes_at_until(90..97, b'/').is_err());
+        assert!(snapshot.read_bytes_at(u64::MAX, 1).is_err());
     }
 }

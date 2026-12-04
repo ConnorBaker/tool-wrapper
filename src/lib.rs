@@ -3,10 +3,18 @@
 // Cargo also passes library dependencies to the shim and examples.
 #![deny(unused_crate_dependencies)]
 
+#[macro_use]
+mod proof_macros;
+
 pub mod archive;
 pub mod artifact;
 mod byte_edits;
+mod bytes;
+mod decimal;
 pub use byte_edits::ByteEdits;
+mod file_bytes;
+#[cfg(feature = "wrapper")]
+mod file_identity;
 #[cfg(feature = "wrapper")]
 pub mod files;
 pub mod nix_store;
@@ -17,9 +25,14 @@ pub mod path_prefix_map;
 pub mod process;
 pub mod quoting;
 #[cfg(feature = "wrapper")]
+#[path = "files/read_budget.rs"]
+mod read_budget;
+#[cfg(feature = "wrapper")]
 pub mod response;
 #[cfg(feature = "wrapper")]
 pub mod scratch;
+#[cfg(feature = "wrapper")]
+mod unix_path;
 
 /// Run an adapter as a standalone CLI shim, preserving the caller's process state.
 ///
@@ -38,14 +51,23 @@ macro_rules! wrap_tool {
     ($name:expr, $adapt:expr $(,)?) => {
         $crate::wrap_tool!(@invoke $crate::process::Invocation::Standalone($name), $adapt)
     };
-    (@invoke $invocation:expr, $adapt:expr) => {{
+    (@forward) => {
+        $crate::wrap_tool!(@initialize $crate::process::forward_main())
+    };
+    (@invoke $invocation:expr, $adapt:expr) => {
+        $crate::wrap_tool!(@initialize $crate::process::wrapper_main($invocation, $adapt))
+    };
+    (@initialize $main:expr) => {{
         // Rust fills closed stdio descriptors and sets SIGPIPE before main.
         #[used]
         #[unsafe(link_section = ".init_array")]
         static SAVE_INVOCATION: extern "C" fn() = $crate::process::save_invocation;
-        $crate::process::wrapper_main($invocation, $adapt)
+        $main
     }};
 }
 
+#[cfg(all(kani, feature = "wrapper"))]
+#[path = "../proof/rustix_retry.rs"]
+mod rustix_retry;
 #[cfg(test)]
 mod tests;

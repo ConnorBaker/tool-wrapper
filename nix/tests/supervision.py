@@ -17,6 +17,14 @@ PROBE_BITS = sum(1 << (signum - 1) for signum in PROBES)
 
 
 def vendor(mode):
+    if mode == "exit-code":
+        sys.exit(128 + signal.SIGTERM)
+    if mode == "exit-signal":
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+        signal.raise_signal(signal.SIGTERM)
+        raise AssertionError("vendor survived SIGTERM")
+
     def handle_once(signum, _frame):
         signal.signal(signum, signal.SIG_DFL)
         Path("handled").touch()
@@ -225,7 +233,62 @@ def failed_exec(shim, directory):
             assert result.returncode == 127, result
 
 
+def launcher_entry(probe, directory):
+    # Exercise the same public entry with a caller-provided argv[0].
+    def run(*args):
+        return subprocess.run(
+            ["launcher-fixture", "--private", *args], executable=probe,
+            stderr=subprocess.PIPE, timeout=TIMEOUT,
+        )
+
+    bad_path = run("relative")
+    assert bad_path.returncode == 1 and bad_path.stderr.startswith(b"tool wrapper: error:"), bad_path
+    public_path = directory / "my-tool"
+    failure = run(public_path, "error")
+    assert (failure.returncode, failure.stderr) == (1, b"my-tool wrapper: error: injected adapter error\n"), failure
+    returned = run(public_path, bytes([0xff]))
+    assert (returned.returncode, returned.stderr) == (255, b""), returned
+
+
+def child_exit_wakeup():
+    # Hold the target alive through a nonblocking poll and put a sibling's
+    # SIGCHLD in the pending set. WNOWAIT leaves both notification and status
+    # available. Both orderings below use process gates instead of sleeps.
+    watched = {signal.SIGCHLD}
+    original = signal.pthread_sigmask(signal.SIG_BLOCK, watched)
+    try:
+        for coalesced in (True, False):
+            with subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdin.buffer.read(); sys.exit(37)"],
+                stdin=subprocess.PIPE,
+            ) as target, subprocess.Popen([sys.executable, "-c", "pass"]) as sibling:
+                try:
+                    flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
+                    until(lambda: os.waitid(os.P_PID, sibling.pid, flags), "sibling exit")
+                    assert target.poll() is None
+                    if coalesced:
+                        target.stdin.close()
+                        until(lambda: os.waitid(os.P_PID, target.pid, flags), "target exit")
+                    info = signal.sigtimedwait(watched, TIMEOUT)
+                    assert info and info.si_pid == sibling.pid, info
+                    if not coalesced:
+                        # The stale wake was consumed before the target exits.
+                        assert target.poll() is None
+                        target.stdin.close()
+                        info = signal.sigtimedwait(watched, TIMEOUT)
+                        assert info and info.si_pid == target.pid, info
+                    # Even a coalesced wake carrying the sibling's PID is
+                    # sufficient when the supervisor polls its own target.
+                    assert target.poll() == 37
+                    assert not signal.sigpending() & watched
+                finally:
+                    target.stdin.close()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, original)
+
+
 def process_and_file_contracts(probe, directory):
+    child_exit_wakeup()
     missing = directory / "missing command"
     for mode in ("missing-exec", "missing-run"):
         result = subprocess.run(
@@ -242,6 +305,21 @@ def process_and_file_contracts(probe, directory):
             [probe, stream, sys.executable, "-c", f"import sys; {code}"],
             check=True, timeout=TIMEOUT,
         )
+
+    # Linux can commit part of a buffered pwrite on a pre-existing file
+    # before the next pwrite reaches RLIMIT_FSIZE and fails with EFBIG.
+    partial = directory / "partial"
+    partial.write_bytes(b"0123456789")
+
+    def limit_file_size():
+        signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGXFSZ])
+        resource.setrlimit(resource.RLIMIT_FSIZE, (5, 5))
+
+    subprocess.run(
+        [probe, "partial-write", partial], preexec_fn=limit_file_size,
+        check=True, timeout=TIMEOUT,
+    )
+    assert partial.read_bytes() == b"012WX56789"
 
     sparse = directory / "sparse"
     with sparse.open("wb") as file:
@@ -260,6 +338,7 @@ def process_and_file_contracts(probe, directory):
 def main(shim, shell, passthrough, probe):
     with tempfile.TemporaryDirectory(prefix="supervision-") as directory:
         root = Path(directory)
+        launcher_entry(probe, root)
         failed_exec(passthrough, root)
         process_and_file_contracts(probe, root)
         script = shlex.join([sys.executable, __file__, "--vendor"])
@@ -267,8 +346,19 @@ def main(shim, shell, passthrough, probe):
         wrapped.write_text(f'#!{shell}\nexec {script} "$@"\n')
         wrapped.chmod(0o755)
         shutil.copy2(shim, root / "shim")
+        # Force the supervisor to reset and unblock TERM to reproduce a signal death.
+        def ignore_and_block_term():
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+
+        for mode, expected in [("exit-code", 128 + signal.SIGTERM), ("exit-signal", -signal.SIGTERM)]:
+            result = subprocess.run(
+                [root / "shim", mode], preexec_fn=ignore_and_block_term, timeout=TIMEOUT,
+            )
+            assert result.returncode == expected, (mode, result)
         for name in (
-            "shell", "foreground", "ninja", "ninja-console", "make", "no-terminal", "handled-stop"
+            "shell", "foreground", "preconfigured-group", "ninja", "ninja-console",
+            "make", "no-terminal", "handled-stop"
         ):
             case = root / name
             case.mkdir()
@@ -278,6 +368,8 @@ def main(shim, shell, passthrough, probe):
                 shell_job(shell)
             elif name == "foreground":
                 build_terminal(["../shim", "interrupt"], shared_group=True)
+            elif name == "preconfigured-group":
+                build_terminal([probe, name, wrapped, "interrupt"], shared_group=True)
             elif name in ("no-terminal", "handled-stop"):
                 no_terminal(name == "handled-stop")
             elif name == "make":

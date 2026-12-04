@@ -87,6 +87,7 @@ name = "tool-wrapper"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "memchr",
  "object",
  "rustix",
  "tempfile",

@@ -1,0 +1,258 @@
+"""Exercise the direct child, its process group, and its parent-death hook on Linux."""
+
+from contextlib import ExitStack, contextmanager
+import ctypes
+import fcntl
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import termios
+import time
+
+
+TIMEOUT = 8
+PR_SET_CHILD_SUBREAPER = 36
+
+
+def children(pid):
+    path = Path(f"/proc/{pid}/task/{pid}/children")
+    return [int(child) for child in path.read_text().split()]
+
+
+@contextmanager
+def launch(args, terminal=False):
+    with ExitStack() as stack:
+        options = {}
+        master = None
+        if terminal:
+            master_fd, slave = os.openpty()
+            master = stack.enter_context(os.fdopen(master_fd, "rb", buffering=0))
+            stack.callback(os.close, slave)
+            # A new foreground job with its own controlling terminal. Keep
+            # stdin and stdout as separate pipes for the barriers below.
+            options = dict(
+                pass_fds=(slave,), preexec_fn=lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+            )
+        wrapper = stack.enter_context(subprocess.Popen(
+            args, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, start_new_session=True, **options,
+        ))
+        try:
+            yield wrapper, master
+        finally:
+            # On failure reap the wrapper first, then each generation adopted
+            # by this isolated subreaper. No other thread can reap these PIDs.
+            wrapper.kill()
+            wrapper.wait(timeout=TIMEOUT)
+            while orphans := children(os.getpid()):
+                for orphan in orphans:
+                    os.kill(orphan, signal.SIGKILL)
+                    os.waitpid(orphan, 0)
+
+
+def expect(pipe, marker):
+    assert select.select([pipe], [], [], TIMEOUT)[0], f"timed out waiting for {marker!r}"
+    received = pipe.read(1)
+    assert received == marker, (received, marker)
+
+
+def interrupted_wait(probe):
+    # Trace the supervisor only. The executed vendor reports its own PID.
+    run = subprocess.run(
+        ["strace", "-qq", "-X", "raw", "-e", "trace=wait4", "-e", "inject=wait4:error=EINTR:when=1",
+         probe, "supervise-child", sys.executable, "-IS", "-c",
+         "import os; print(os.getpid(), flush=True); os._exit(43)"],
+        capture_output=True, text=True, timeout=TIMEOUT,
+    )
+    assert run.returncode == 43, (run.returncode, run.stderr)
+    pid = int(run.stdout)
+    flags = os.WNOHANG | os.WUNTRACED | os.WCONTINUED
+    waits = [line for line in run.stderr.splitlines() if line.startswith("wait4(")]
+    assert len(waits) >= 2, waits
+    for line in waits:
+        assert line.startswith(f"wait4({pid}, ") and f", {flags:#x}, NULL)" in line, line
+    assert " = -1 EINTR " in waits[0] and "(INJECTED)" in waits[0], waits
+    assert waits[-1].endswith(f" = {pid}"), waits
+
+
+def parent_death(probe, early):
+    # The early case must exit inside the hook before the vendor executes.
+    vendor = "raise SystemExit(42)" if early else "import os; os.write(1, b'V'); os.read(0, 1)"
+    mode = "gate-before-exec" if early else "supervise-child"
+    with launch([probe, mode, sys.executable, "-IS", "-c", vendor]) as (wrapper, _):
+        expect(wrapper.stdout, b"R" if early else b"V")
+        # Only one direct child exists and it is blocked on our input.
+        child, = children(wrapper.pid)
+        child_fd = os.pidfd_open(child)
+        try:
+            wrapper.kill()
+            assert wrapper.wait(timeout=TIMEOUT) == -signal.SIGKILL
+            if early:
+                # Reparenting is complete before the library installs
+                # PDEATHSIG and compares getppid() with the saved parent.
+                os.write(wrapper.stdin.fileno(), b"G")
+            assert select.select([child_fd], [], [], TIMEOUT)[0], "direct child survived"
+            status = os.waitid(os.P_PIDFD, child_fd, os.WEXITED)
+            expected = (os.CLD_EXITED, 127) if early else (os.CLD_KILLED, signal.SIGKILL)
+            assert (status.si_code, status.si_status) == expected, status
+        finally:
+            os.close(child_fd)
+
+
+def group_member(terminal):
+    # Block before forking so both members can observe their own signal
+    # without a handler or a race with a default disposition.
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1, signal.SIGUSR2})
+    assert (os.getpgrp() == os.getpgid(os.getppid())) == terminal
+    reader, writer = os.pipe()
+    peer = os.fork()
+    if peer == 0:
+        os.close(writer)
+        if os.read(reader, 1) != b"G":
+            os._exit(2)
+        os._exit(int(signal.SIGUSR1 in signal.sigpending()))
+    os.close(reader)
+    try:
+        assert os.getpgid(peer) == os.getpgrp()
+        os.write(1, b"R")
+        signal.sigwait({signal.SIGUSR1})
+        os.write(1, b"A")
+        signal.sigwait({signal.SIGUSR2})
+        # The shim completed the first send before it could handle the second.
+        os.write(writer, b"G")
+    finally:
+        os.close(writer)
+    _, raw = os.waitpid(peer, 0)
+    seen = os.waitstatus_to_exitcode(raw)
+    assert seen in (0, 1), raw
+    os.write(1, b"G" if seen else b"P")
+
+
+def forwarding(probe, terminal):
+    vendor = [sys.executable, "-IS", __file__, "--vendor", str(int(terminal))]
+    with launch([probe, "supervise-child", *vendor], terminal) as (wrapper, _):
+        expect(wrapper.stdout, b"R")
+        wrapper.send_signal(signal.SIGUSR1)
+        expect(wrapper.stdout, b"A")
+        wrapper.send_signal(signal.SIGUSR2)
+        expect(wrapper.stdout, b"P" if terminal else b"G")
+        assert wrapper.wait(timeout=TIMEOUT) == 0
+
+
+def hangup_vendor(mode):
+    parent = os.getppid()
+    assert os.getpgid(parent) == os.getpgrp()
+    assert (os.getsid(0) == parent) == (mode != "foreground")
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGCONT})
+    os.write(1, b"R")
+    if mode == "stopped":
+        os.kill(os.getpid(), signal.SIGSTOP)
+    if mode != "foreground":
+        # Closing the master sent this pair only to our session-leading
+        # wrapper. A running signal consumer can observe CONT as well.
+        for signum in (signal.SIGHUP, signal.SIGCONT):
+            notice = signal.sigwaitinfo({signum})
+            assert notice.si_pid == parent, (signum, notice)
+    else:
+        # On session-leader exit Linux sent HUP to the foreground group,
+        # which includes us. Our stopped wrapper cannot have forwarded it.
+        notice = signal.sigwaitinfo({signal.SIGHUP})
+        assert notice.si_pid == 0, notice
+    os.write(1, b"H")
+
+
+def master_hangup(probe, mode):
+    vendor = [sys.executable, "-IS", __file__, "--hangup-vendor", mode]
+    with launch([probe, "supervise-child", *vendor], terminal=True) as (wrapper, master):
+        expect(wrapper.stdout, b"R")
+        child, = children(wrapper.pid)
+        deadline = time.monotonic() + TIMEOUT
+        # After the barrier the next blocking operation is SIGSTOP or
+        # sigwaitinfo. Leave the latter vendor asleep in its synchronous wait.
+        state = "T" if mode == "stopped" else "S"
+        while Path(f"/proc/{child}/status").read_text().split("State:\t", 1)[1][0] != state:
+            assert time.monotonic() < deadline, ("vendor did not reach expected state", state)
+            time.sleep(0.01)
+        master.close()
+        expect(wrapper.stdout, b"H")
+        assert wrapper.wait(timeout=TIMEOUT) == 0
+
+
+def session_leader(probe):
+    vendor = [sys.executable, "-IS", __file__, "--hangup-vendor", "foreground"]
+    with subprocess.Popen([probe, "supervise-child", *vendor]) as wrapper:
+        stopped = os.waitid(os.P_PID, wrapper.pid, os.WSTOPPED)
+        assert stopped.si_status == signal.SIGSTOP, stopped
+        os.write(1, b"S")
+        wrapper.wait()
+
+
+def foreground_hangup(probe):
+    with launch([sys.executable, "-IS", __file__, "--session-leader", probe], terminal=True) as (leader, _):
+        expect(leader.stdout, b"R")
+        wrapper, = children(leader.pid)
+        wrapper_fd = os.pidfd_open(wrapper)
+        try:
+            signal.pidfd_send_signal(wrapper_fd, signal.SIGSTOP)
+            expect(leader.stdout, b"S")
+            leader.kill()
+            assert leader.wait(timeout=TIMEOUT) == -signal.SIGKILL
+            expect(leader.stdout, b"H")
+            status = Path(f"/proc/{wrapper}/status").read_text()
+            pending = int(status.split("ShdPnd:\t", 1)[1].splitlines()[0], 16)
+            assert pending & (1 << (signal.SIGHUP - 1)), "wrapper did not receive group hangup"
+            signal.pidfd_send_signal(wrapper_fd, signal.SIGCONT)
+            assert select.select([wrapper_fd], [], [], TIMEOUT)[0], "wrapper did not exit"
+            status = os.waitid(os.P_PIDFD, wrapper_fd, os.WEXITED)
+            assert (status.si_code, status.si_status) == (os.CLD_EXITED, 0), status
+        finally:
+            os.close(wrapper_fd)
+
+
+def background_job(probe):
+    # This session leader stays foreground, like a shell launching a job.
+    # The shim has pipes on fd 0/1 and closes fd 2 before group selection.
+    # Its temporary /dev/tty open will occupy that otherwise free slot.
+    vendor = """
+import os
+tty = os.open("/dev/tty", os.O_RDONLY)
+assert os.tcgetpgrp(tty) != os.getpgid(os.getppid())
+os.write(1, b"G" if os.getpgrp() == os.getpid() else b"P")
+"""
+    result = subprocess.run(
+        [probe, "close-stderr", sys.executable, "-IS", "-c", vendor], process_group=0
+    )
+    sys.exit(result.returncode)
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--vendor":
+        group_member(bool(int(sys.argv[2])))
+        sys.exit(0)
+    if sys.argv[1] == "--hangup-vendor":
+        hangup_vendor(sys.argv[2])
+        sys.exit(0)
+    if sys.argv[1] == "--session-leader":
+        session_leader(sys.argv[2])
+        sys.exit(0)
+    if sys.argv[1] == "--background-job":
+        background_job(sys.argv[2])
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
+    interrupted_wait(sys.argv[1])
+    parent_death(sys.argv[1], early=True)
+    parent_death(sys.argv[1], early=False)
+    forwarding(sys.argv[1], terminal=True)
+    forwarding(sys.argv[1], terminal=False)
+    with launch([sys.executable, "-IS", __file__, "--background-job", sys.argv[1]], terminal=True) as (job, _):
+        expect(job.stdout, b"G")
+        assert job.wait(timeout=TIMEOUT) == 0
+    foreground_hangup(sys.argv[1])
+    master_hangup(sys.argv[1], "running")
+    master_hangup(sys.argv[1], "stopped")

@@ -1,0 +1,110 @@
+diff --git a/src/read/archive.rs b/src/read/archive.rs
+--- a/src/read/archive.rs
++++ b/src/read/archive.rs
+@@ -369,6 +369,34 @@
+         }
+     }
+
++    /// Parse an external member of a thin archive from its retained common header.
++    ///
++    /// The caller supplies the header read at `member` in this archive. The name
++    /// borrows from that header or this archive's name table. This does not read
++    /// the archive again. Special members with stored data and extended names
++    /// requiring bytes after the header cannot be obtained this way.
++    pub fn thin_member_from_header<'header>(
++        &self,
++        member: ArchiveOffset,
++        header: &'header archive::Header,
++    ) -> read::Result<ArchiveMember<'header>>
++    where
++        'data: 'header,
++    {
++        let (first, end) = match self.members {
++            Members::Common { offset, end_offset } if self.thin => (offset, end_offset),
++            _ => return Err(Error("Expected a common thin archive")),
++        };
++        if member.0 < first || end.saturating_sub(member.0) < size_of::<archive::Header>() as u64 {
++            return Err(Error("Invalid archive member offset"));
++        }
++        let parsed = ArchiveMember::parse(crate::pod::bytes_of(header), &mut 0, self.names, true)?;
++        if !parsed.is_thin() {
++            return Err(Error("Expected an external archive member"));
++        }
++        Ok(parsed)
++    }
++
+     /// Iterate over the symbols in the archive.
+     pub fn symbols(&self) -> read::Result<Option<ArchiveSymbolIterator<'data>>> {
+         if self.symbols == (0, 0) {
+@@ -1105,6 +1133,71 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn thin_member_from_retained_header() {
++        let data = b"\
++            !<thin>\n\
++            //                                              10        `\n\
++            abc/\nabc/\n\
++            /5                                              13        `\n\
++            a b/                                            24        `\n";
++        let bytes = &data[..];
++        let file = ArchiveFile::parse(bytes).unwrap();
++        for (offset, size) in [(78, 13), (138, 24)] {
++            let header = *bytes.read_at::<archive::Header>(offset).unwrap();
++            let from_file = file.member(ArchiveOffset(offset)).unwrap();
++            let parsed = file
++                .thin_member_from_header(ArchiveOffset(offset), &header)
++                .unwrap();
++            assert!(parsed.is_thin());
++            assert_eq!(parsed.size(), size);
++            assert_eq!(parsed.name(), from_file.name());
++            // Both extended names spell "abc". The second entry starts at 73.
++            let expected = if offset == 78 {
++                &bytes[73..76]
++            } else {
++                &header.name[..3]
++            };
++            assert!(core::ptr::eq(parsed.name(), expected));
++        }
++    }
++
++    #[test]
++    fn retained_header_requires_external_member() {
++        let data = b"\
++            !<thin>\n\
++            //                                              0         `\n\
++            external/                                       0         `\n\
++            /99                                             0         `\n\
++            /                                               0         `\n\
++            #1/2                                            2         `\n\
++            bad/                                            ?         `\n\
++            bad/                                            0         ?\n\
++            x";
++        let bytes = &data[..];
++        let file = ArchiveFile::parse(bytes).unwrap();
++        for offset in [8, 128, 188, 248, 308, 368] {
++            let header = bytes.read_at::<archive::Header>(offset).unwrap();
++            assert!(
++                file.thin_member_from_header(ArchiveOffset(offset), header)
++                    .is_err()
++            );
++        }
++        let external = bytes.read_at::<archive::Header>(68).unwrap();
++        for offset in [0, 428, u64::MAX] {
++            assert!(
++                file.thin_member_from_header(ArchiveOffset(offset), external)
++                    .is_err()
++            );
++        }
++        let regular = ArchiveFile::parse(&archive::MAGIC[..]).unwrap();
++        assert!(
++            regular
++                .thin_member_from_header(ArchiveOffset(8), external)
++                .is_err()
++        );
++    }
+
+     #[test]
+     fn kind() {

@@ -1,0 +1,256 @@
+//! Encode the observations made before Rust initializes its standard streams.
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+/// The caller's state that Rust changes before `main`, as the startup hook saw it.
+///
+/// Other dispositions, the signal mask, umask and limits remain observable
+/// through the usual system calls.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallerState {
+    /// Whether the startup query for descriptor 0, 1 or 2 failed. The hook
+    /// retries interruptions. EBADF identifies a closed slot. Other errors
+    /// retain the historical fallback of treating the slot as closed.
+    pub closed_stdio: [bool; 3],
+    /// Whether the startup query observed an ignored `SIGPIPE`. A failed
+    /// query leaves this flag clear.
+    pub sigpipe_ignored: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(state =>
+    ensures state.closed_stdio@[0] == (bits & 1 != 0),
+        state.closed_stdio@[1] == (bits & 2 != 0),
+        state.closed_stdio@[2] == (bits & 4 != 0),
+        state.sigpipe_ignored == (bits & 8 != 0),
+))]
+pub(super) fn unpack(bits: u8) -> CallerState {
+    CallerState {
+        closed_stdio: [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0],
+        sigpipe_ignored: bits & 8 != 0,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(bits =>
+    ensures bits < 16, bits & 1 != 0 <==> state.closed_stdio@[0],
+        bits & 2 != 0 <==> state.closed_stdio@[1],
+        bits & 4 != 0 <==> state.closed_stdio@[2],
+        bits & 8 != 0 <==> state.sigpipe_ignored,
+))]
+pub(super) fn pack(state: CallerState) -> u8 {
+    let [a, b, c] = state.closed_stdio;
+    let d = state.sigpipe_ignored;
+    let bits = a as u8 | (b as u8) << 1 | (c as u8) << 2 | (d as u8) << 3;
+    proof! {
+        assert({
+            let v = (a as u8) | ((b as u8) << 1) | ((c as u8) << 2) | ((d as u8) << 3);
+            v < 16 && (v & 1 != 0) == a && (v & 2 != 0) == b && (v & 4 != 0) == c && (v & 8 != 0) == d
+        }) by(bit_vector);
+    }
+    bits
+}
+
+// The native adapter checks this against the target's Linux ABI at compile time.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) const INTERRUPTED: i32 = 4;
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Probe {
+    Flags(i32),
+    Pipe,
+}
+
+// The handler is populated only after a successful sigaction query. errno
+// is meaningful only after failure; a successful F_GETFD may return zero.
+#[derive(Clone, Copy)]
+pub(super) struct Reading {
+    pub result: i32,
+    pub errno: i32,
+    pub handler: usize,
+}
+
+verus! {
+    pub(super) open spec fn answers(log: Seq<(Probe,Reading)>) -> Seq<(Probe,Reading)> {
+        log.filter(|entry:(Probe,Reading)| entry.1.result >= 0 || entry.1.errno != INTERRUPTED)
+    }
+
+    pub(super) open spec fn scheduled(log: Seq<(Probe,Reading)>) -> bool
+        decreases log.len(),
+    {
+        if log.len() == 0 { true } else {
+            let prev = log.drop_last();
+            let i = answers(prev).len();
+            &&& scheduled(prev) && i < 4
+            &&& log.last().0 == if i < 3 { Probe::Flags(i as i32) } else { Probe::Pipe }
+        }
+    }
+
+    pub(super) open spec fn captured(log: Seq<(Probe,Reading)>, ignored: usize, bits:u8) -> bool {
+        let a = answers(log);
+        &&& scheduled(log) && a.len() == 4
+        &&& bits < 16
+        &&& (bits & 1 != 0) == (a[0].1.result < 0)
+        &&& (bits & 2 != 0) == (a[1].1.result < 0)
+        &&& (bits & 4 != 0) == (a[2].1.result < 0)
+        &&& (bits & 8 != 0) == (a[3].1.result == 0 && a[3].1.handler == ignored)
+    }
+}
+
+proof_trait! {
+    trait Capture {
+        spec {
+            spec fn reads(&self) -> Seq<(Probe,Reading)>;
+            spec fn stored(&self) -> Option<u8>;
+            // Finite consecutive interruptions on each query.
+            spec fn interruptions(&self) -> nat;
+        }
+        fn query(&mut self, probe:Probe) -> (r: Reading) {
+            requires old(self).stored() is None,
+            ensures final(self).reads() == old(self).reads().push((probe,r)), final(self).stored() is None,
+                r.result < 0 && r.errno == INTERRUPTED ==> final(self).interruptions() < old(self).interruptions(),
+        }
+        fn save(&mut self, bits:u8) -> (_r: ()) {
+            requires old(self).stored() is None,
+            ensures final(self).reads() == old(self).reads(), final(self).stored() == Some(bits),
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires old(io).reads().len() == 0, old(io).stored() is None,
+    ensures final(io).stored() matches Some(bits) && captured(final(io).reads(),ignored,bits),
+))]
+pub(super) fn capture<C: Capture>(io: &mut C, ignored: usize) {
+    let mut state = CallerState {
+        closed_stdio: [false; 3],
+        sigpipe_ignored: false,
+    };
+    let mut slot = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant slot <= 4, io.stored() is None, scheduled(io.reads()), answers(io.reads()).len() == slot,
+            forall|i:int| 0 <= i < slot && i < 3 ==>
+                state.closed_stdio@[i] == (#[trigger] answers(io.reads())[i].1.result < 0),
+            slot == 4 ==> state.sigpipe_ignored == (answers(io.reads())[3].1.result == 0 &&
+                answers(io.reads())[3].1.handler == ignored),
+        decreases 4 - slot, io.interruptions(),
+    ))]
+    while slot < 4 {
+        let probe = if slot < 3 {
+            Probe::Flags(slot as i32)
+        } else {
+            Probe::Pipe
+        };
+        proof_decl! { let ghost prev = io.reads(); }
+        let r = io.query(probe);
+        proof! { reveal(Seq::filter); assert(io.reads().drop_last() =~= prev); }
+        if r.result < 0 && r.errno == INTERRUPTED {
+            continue;
+        }
+        if slot < 3 {
+            // EBADF records a closed descriptor. For other terminal errors
+            // retain the original startup hook's conservative closed default.
+            state.closed_stdio[slot] = r.result < 0;
+        } else {
+            state.sigpipe_ignored = r.result == 0 && r.handler == ignored;
+        }
+        slot += 1;
+    }
+    io.save(pack(state));
+}
+
+proof_trait! {
+    trait RestoreIo {
+        spec {
+            // Confirmed successful closures, including an already-absent slot.
+            // A failed close can have released its slot before reporting an error.
+            spec fn confirmed(&self) -> Set<usize>;
+            spec fn failed(&self) -> Option<(usize, Self::Error)>;
+            spec fn pipe(&self) -> Option<Result<(), Self::Error>>;
+        }
+        type Error;
+        fn close(&mut self, fd: usize) -> (result: Result<(), Self::Error>) {
+            requires fd < 3, old(self).pipe() is None, old(self).failed() is None,
+                forall|i:usize| #[trigger] old(self).confirmed().contains(i) ==> i < fd,
+            ensures final(self).pipe() is None, match result {
+                Ok(()) => final(self).confirmed() == old(self).confirmed().insert(fd) && final(self).failed() is None,
+                Err(e) => final(self).confirmed() == old(self).confirmed() && final(self).failed() == Some((fd, e)),
+            },
+        }
+        fn ignore_pipe(&mut self) -> (result: Result<(), Self::Error>) {
+            requires old(self).pipe() is None, old(self).failed() is None,
+            ensures final(self).pipe() == Some(result), final(self).confirmed() == old(self).confirmed(), final(self).failed() is None,
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires old(io).confirmed().is_empty(), old(io).failed() is None, old(io).pipe() is None,
+    ensures match final(io).failed() {
+        Some((fd, e)) => fd < 3 && state.closed_stdio@[fd as int] && result == Err(e) && final(io).pipe() is None,
+        None => if state.sigpipe_ignored { final(io).pipe() == Some(result) } else { final(io).pipe() is None && result is Ok },
+    },
+        forall|i:usize| #[trigger] final(io).confirmed().contains(i) ==
+            (i < match final(io).failed() { Some((fd,_)) => fd, None => 3 } && state.closed_stdio@[i as int]),
+))]
+pub(super) fn restore<R: RestoreIo>(io: &mut R, state: CallerState) -> Result<(), R::Error> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant io.pipe() is None, io.failed() is None,
+            forall|i:usize| #[trigger] io.confirmed().contains(i) == (i < fd && state.closed_stdio@[i as int]),
+    ))]
+    for fd in 0..3 {
+        if state.closed_stdio[fd] {
+            io.close(fd)?;
+        }
+    }
+    if state.sigpipe_ignored {
+        io.ignore_pipe()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn startup_capture_retries_interrupted_queries_and_saves_once() {
+    struct Script(std::vec::IntoIter<(Probe, Reading)>, Option<u8>);
+    impl Capture for Script {
+        fn query(&mut self, probe: Probe) -> Reading {
+            assert!(self.1.is_none());
+            let (expected, observed) = self.0.next().unwrap();
+            assert_eq!(probe, expected);
+            observed
+        }
+        fn save(&mut self, bits: u8) {
+            assert!(self.0.as_slice().is_empty());
+            assert!(self.1.replace(bits).is_none());
+        }
+    }
+
+    let reading = |result, errno, handler| Reading {
+        result,
+        errno,
+        handler,
+    };
+    let interrupt = reading(-1, libc::EINTR, 0);
+    for (pipe, bit) in [
+        (reading(0, 0, libc::SIG_IGN), 8),
+        (reading(0, 0, libc::SIG_DFL), 0),
+        (reading(-1, libc::EINVAL, libc::SIG_IGN), 0),
+    ] {
+        let mut script = Script(
+            vec![
+                (Probe::Flags(0), interrupt),
+                (Probe::Flags(0), reading(0, libc::EBADF, 0)),
+                (Probe::Flags(1), reading(-1, libc::EBADF, 0)),
+                (Probe::Flags(2), reading(-1, libc::EPERM, 0)),
+                (Probe::Pipe, interrupt),
+                (Probe::Pipe, pipe),
+            ]
+            .into_iter(),
+            None,
+        );
+        capture(&mut script, libc::SIG_IGN);
+        assert_eq!(script.1, Some(0b110 | bit));
+    }
+}

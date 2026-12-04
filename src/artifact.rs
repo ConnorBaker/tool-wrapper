@@ -1,46 +1,99 @@
 //! Inspect and edit bounded regions of in-memory and on-disk artifacts.
 
-use crate::archive::Archive;
-use object::LittleEndian;
-use object::elf::{FileHeader64, SectionHeader64};
-use object::read::elf::{FileHeader, SectionHeader};
-use object::read::{ReadCache, ReadCacheOps, ReadRef};
+mod elf;
+mod metadata;
+mod object_elf;
+mod range;
+mod rewrite;
+mod sections;
+
+use crate::archive::header;
+use crate::file_bytes::{within, write_at};
+use range::range_end;
+use rustix::fs::{OFlags, fcntl_getfl};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io;
-use std::ops::ControlFlow;
 use std::os::unix::fs::FileExt;
 
 /// Bytes in a fixed-size memory buffer or an open, seekable file.
 pub enum Artifact<'a> {
     /// A borrowed buffer whose length is fixed for the duration of an edit.
     Bytes(&'a mut [u8]),
-    /// Use the length of the opened file as `size`. For positioned edits,
-    /// open the file for writing with append mode disabled.
-    File {
-        /// The open file used for positioned I/O.
-        file: &'a File,
-        /// The logical artifact length, updated after a successful resize.
-        size: u64,
-    },
+    /// A file inspected by [`Artifact::file`].
+    File(FileArtifact<'a>),
 }
 
-impl Artifact<'_> {
-    /// Return the current length in bytes.
+/// A borrowed file and the length observed on its descriptor.
+pub struct FileArtifact<'a> {
+    file: &'a File,
+    size: u64,
+}
+
+impl FileArtifact<'_> {
+    pub(crate) fn handle(&self) -> &File {
+        self.file
+    }
+}
+
+impl<'a> Artifact<'a> {
+    /// Borrow an ordinary, byte-addressable regular file whose reported length
+    /// describes its contents. Read-only handles support inspection.
+    ///
+    /// Keep the backing contents, length, and file status flags stable outside
+    /// this artifact, including through aliases held by callbacks. Duplicated
+    /// descriptors share status flags. A concurrent flag change can race a
+    /// positioned write. The partial-prefix guarantee on a failed buffered
+    /// write requires a backing store with ordinary buffered file semantics.
+    ///
+    /// # Errors
+    /// Returns an error if descriptor inspection fails, the file is not regular,
+    /// or append mode is set.
+    pub fn file(file: &'a File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "artifact requires a regular file",
+            ));
+        }
+        positioned(file)?;
+        Ok(Self::File(FileArtifact {
+            file,
+            size: metadata.len(),
+        }))
+    }
+
+    #[cfg(feature = "wrapper")]
+    pub(crate) fn checked_file(file: &'a File, observed_size: u64) -> io::Result<Self> {
+        let artifact = Self::file(file)?;
+        if artifact.size() != observed_size {
+            return Err(io::Error::other(
+                "the artifact length changed before editing",
+            ));
+        }
+        Ok(artifact)
+    }
+
+    /// Return the buffer length or the recorded file length in bytes. File
+    /// construction records the descriptor's size and a successful resize updates it.
     #[must_use]
     pub const fn size(&self) -> u64 {
         match self {
             Self::Bytes(bytes) => bytes.len() as u64,
-            Self::File { size, .. } => *size,
+            Self::File(open) => open.size,
         }
     }
 
-    fn check_range(&self, offset: u64, count: u64) -> io::Result<()> {
-        let size = self.size();
-        if offset > size || count > size - offset {
-            return Err(io::Error::other("byte range exceeds the artifact"));
+    fn check_edit_mode(&self) -> io::Result<()> {
+        if let Self::File(open) = self {
+            positioned(open.file)?;
         }
         Ok(())
+    }
+
+    fn check_range(&self, offset: u64, count: u64) -> io::Result<u64> {
+        range_end(offset, count, self.size()).ok_or_else(outside)
     }
 
     /// Read a byte range without moving an open file's seek position.
@@ -61,30 +114,28 @@ impl Artifact<'_> {
     }
 
     fn read_exact_at(&self, offset: u64, into: &mut [u8]) -> io::Result<()> {
-        self.check_range(offset, into.len() as u64)?;
+        let count = into.len() as u64;
         match self {
             Self::Bytes(bytes) => {
-                let start = slice_index(offset);
-                into.copy_from_slice(&bytes[start..start + into.len()]);
+                let slice = within(bytes, 0, offset, count).ok_or_else(outside)?;
+                into.copy_from_slice(slice);
                 Ok(())
             }
-            Self::File { file, .. } => file.read_exact_at(into, offset),
+            Self::File(open) => {
+                self.check_range(offset, count)?;
+                open.file.read_exact_at(into, offset)
+            }
         }
     }
 
     fn read_bytes(&self, offset: u64, count: u64) -> io::Result<Cow<'_, [u8]>> {
-        self.check_range(offset, count)?;
         match self {
-            Self::Bytes(bytes) => Ok(Cow::Borrowed(
-                &bytes[slice_index(offset)..slice_index(offset + count)],
-            )),
-            Self::File { file, .. } => {
-                let count = usize::try_from(count)
-                    .map_err(|_| io::Error::other("byte range exceeds the address space"))?;
-                let mut bytes = reserve_bytes(count)?;
-                bytes.resize(count, 0);
-                file.read_exact_at(&mut bytes, offset)?;
-                Ok(Cow::Owned(bytes))
+            Self::Bytes(bytes) => within(bytes, 0, offset, count)
+                .map(Cow::Borrowed)
+                .ok_or_else(outside),
+            Self::File(open) => {
+                self.check_range(offset, count)?;
+                read_file(open.file, offset, count).map(Cow::Owned)
             }
         }
     }
@@ -96,54 +147,92 @@ impl Artifact<'_> {
     /// An out-of-bounds range is rejected before writing. A file write error
     /// can leave some bytes applied.
     pub fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        self.check_range(offset, bytes.len() as u64)?;
         match self {
-            Self::Bytes(output) => {
-                let offset = slice_index(offset);
-                output[offset..offset + bytes.len()].copy_from_slice(bytes);
-                Ok(())
+            Self::Bytes(output) => write_at(output, offset, bytes)
+                .then_some(())
+                .ok_or_else(outside),
+            Self::File(open) => {
+                range_end(offset, bytes.len() as u64, open.size).ok_or_else(outside)?;
+                positioned(open.file)?.write_all_at(bytes, offset)
             }
-            Self::File { file, .. } => file.write_all_at(bytes, offset),
         }
     }
 
     /// Rewrite the complete artifact. A callback error or `Ok(None)` leaves
     /// the bytes unchanged. Files can change length, while borrowed buffers
-    /// must retain their original length.
+    /// must retain their original length. Keep the backing file stable against
+    /// other writers, including writes through another handle in the callback.
     ///
     /// # Errors
     ///
     /// Returns an error if the artifact cannot be read, the callback fails,
     /// a borrowed buffer would change length, or a file operation fails.
-    /// Errors while resizing or writing a file can leave it partially updated.
+    /// A successful resize updates the stored length even when the subsequent
+    /// positioned write fails. A write error can leave the file partially updated.
     pub fn rewrite(
         &mut self,
         edit: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
     ) -> io::Result<()> {
-        let Some(bytes) = edit(&self.read_bytes(0, self.size())?)? else {
-            return Ok(());
-        };
+        self.check_edit_mode()?;
         match self {
-            Self::Bytes(output) => {
-                if bytes.len() != output.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "cannot resize a borrowed artifact",
-                    ));
-                }
-                output.copy_from_slice(&bytes);
-                Ok(())
-            }
-            Self::File { file, size } => {
-                let new_size = bytes.len() as u64;
-                if *size != new_size {
-                    file.set_len(new_size)?;
-                    *size = new_size;
-                }
-                file.write_all_at(&bytes, 0)
-            }
+            Self::Bytes(output) => rewrite::borrowed(output, edit),
+            Self::File(open) => rewrite::file(&mut open.file, &mut open.size, edit),
         }
     }
+}
+
+impl<F: FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>> rewrite::Editor for F {
+    type Error = io::Error;
+
+    fn edit(self, snapshot: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        self(snapshot)
+    }
+
+    fn wrong_length() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot resize a borrowed artifact",
+        )
+    }
+}
+
+impl rewrite::Backing for &File {
+    type Error = io::Error;
+
+    fn snapshot(&mut self, size: u64) -> io::Result<Vec<u8>> {
+        read_file(self, 0, size)
+    }
+
+    fn resize(&mut self, size: u64) -> io::Result<()> {
+        positioned(self)?.set_len(size)
+    }
+
+    fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        positioned(self)?.write_all_at(bytes, offset)
+    }
+}
+
+fn positioned(file: &File) -> io::Result<&File> {
+    if fcntl_getfl(file)?.contains(OFlags::APPEND) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "positioned artifact edits require append mode to be disabled",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_file(file: &File, offset: u64, count: u64) -> io::Result<Vec<u8>> {
+    let count = usize::try_from(count)
+        .map_err(|_| io::Error::other("byte range exceeds the address space"))?;
+    let mut bytes = reserve_bytes(count)?;
+    bytes.resize(count, 0);
+    file.read_exact_at(&mut bytes, offset)?;
+    Ok(bytes)
+}
+
+fn outside() -> io::Error {
+    io::Error::other("byte range exceeds the artifact")
 }
 
 fn reserve_bytes(count: usize) -> io::Result<Vec<u8>> {
@@ -152,10 +241,6 @@ fn reserve_bytes(count: usize) -> io::Result<Vec<u8>> {
         .try_reserve_exact(count)
         .map_err(|_| io::ErrorKind::OutOfMemory)?;
     Ok(bytes)
-}
-
-fn slice_index(index: u64) -> usize {
-    usize::try_from(index).expect("the checked range fits the byte slice length")
 }
 
 /// Check for the ELF magic bytes before choosing an artifact parser.
@@ -168,165 +253,147 @@ pub fn is_elf(output: &Artifact<'_>) -> io::Result<bool> {
     Ok(output.size() >= size && *output.read_bytes(0, size)? == magic)
 }
 
-/// Update every file-backed section with this name, preserving its offset and size.
+/// Update every file-backed section with this name in a version-1 little-endian
+/// ELF64 image, preserving its offset and size.
+///
+/// The callback sees each matching section in table order. Returning `true`
+/// writes the fixed-size buffer back to that section's original file offset.
+/// Keep the backing file at its recorded length and stable against other
+/// writers and status-flag changes throughout the edit.
 ///
 /// # Errors
 ///
-/// Invalid section layouts or matching compressed sections are rejected
-/// before the callback runs. A later read or write error can leave earlier
-/// edits applied.
+/// Section editing requires a section header table and an uncompressed
+/// section-name string table. Validation covers table coordinates, section
+/// names and storage ranges. An overlap involving a selected section or a
+/// compressed matching section fails before the first callback. A payload read
+/// or write failure returns the original error. The length and earlier disjoint
+/// edits survive. A failed buffered write can apply a prefix of the attempted
+/// section on a backing store with ordinary buffered file semantics. With
+/// direct I/O, bytes within that section may be inconsistent.
 pub fn edit_elf_sections(
     output: &mut Artifact<'_>,
     name: &[u8],
-    mut update: impl FnMut(&mut [u8]) -> bool,
+    update: impl FnMut(&mut [u8]) -> bool,
 ) -> io::Result<bool> {
-    let ranges = match output {
-        Artifact::Bytes(bytes) => section_ranges(&**bytes, name),
-        Artifact::File { file, size } => {
-            let cache = read_cache(*size, |offset, bytes| file.read_exact_at(bytes, offset));
-            section_ranges(&cache, name)
-        }
-    }?;
-    let mut changed = false;
-    for (offset, size) in ranges {
-        let mut contents = output.read(offset, size)?;
-        if update(&mut contents) {
-            output.write(offset, &contents)?;
-            changed = true;
-        }
-    }
-    Ok(changed)
+    output.check_edit_mode()?;
+    sections::edit(&mut SectionEditor { output, update }, name)
 }
 
-fn section_ranges<'a>(data: impl ReadRef<'a>, name: &[u8]) -> io::Result<Vec<(u64, u64)>> {
-    let malformed = || io::Error::other("the output is a malformed ELF file");
-    let endian = LittleEndian;
-    let header = data
-        .read_at::<FileHeader64<LittleEndian>>(0)
-        .map_err(|()| malformed())?;
-    if header.e_ident.magic != object::elf::ELFMAG
-        || !header.is_class_64()
-        || !header.is_little_endian()
-        || usize::from(header.e_shentsize(endian)) != size_of::<SectionHeader64<LittleEndian>>()
-    {
-        return Err(io::Error::other(
-            "the output isn't a 64-bit little-endian ELF file",
-        ));
+struct SectionEditor<'a, 'b, F> {
+    output: &'a mut Artifact<'b>,
+    update: F,
+}
+
+impl<F: FnMut(&mut [u8]) -> bool> sections::Edits for SectionEditor<'_, '_, F> {
+    fn read(&mut self, offset: u64, size: u64) -> io::Result<Vec<u8>> {
+        self.output.read(offset, size)
     }
-    if !header.is_supported() {
-        return Err(malformed());
+
+    fn update(&mut self, bytes: &mut [u8]) -> bool {
+        (self.update)(bytes)
     }
-    let sections = header.sections(endian, data).map_err(|_| malformed())?;
-    if sections.is_empty() {
-        return Err(malformed());
+
+    fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.output.write(offset, bytes)
     }
-    let len = data.len().map_err(|()| malformed())?;
-    let mut ranges = Vec::new();
-    for section in sections.iter() {
-        if sections
-            .section_name(endian, section)
-            .map_err(|_| malformed())?
-            == name
-            && let Some((offset, size)) = section.file_range(endian)
-        {
-            if section
-                .sh_flags(endian)
-                .contains(object::elf::SHF_COMPRESSED)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "cannot edit a compressed ELF section in place",
-                ));
-            }
-            if offset > len || size > len - offset {
-                return Err(malformed());
-            }
-            ranges.push((offset, size));
+}
+
+fn malformed_elf() -> io::Error {
+    io::Error::other("the output is a malformed ELF file")
+}
+
+impl<F> elf::Source for SectionEditor<'_, '_, F> {
+    type Error = io::Error;
+    type Raw = object::elf::SectionHeader64<object::LittleEndian>;
+    type Cache = object_elf::Cache;
+
+    fn cache(&self) -> Self::Cache {
+        Self::Cache::default()
+    }
+
+    fn tables<'a>(&'a self, cache: &'a mut Self::Cache) -> io::Result<elf::Tables<'a, Self::Raw>> {
+        object_elf::tables(self.output, cache)
+    }
+
+    fn size(&self) -> u64 {
+        self.output.size()
+    }
+
+    fn error(&self, fault: elf::Fault) -> io::Error {
+        match fault {
+            elf::Fault::Malformed => malformed_elf(),
+            elf::Fault::Compressed => io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cannot edit a compressed ELF section in place",
+            ),
         }
     }
-    Ok(ranges)
-}
 
-// Give object a seekable view without sharing a file offset or mapping the entire artifact.
-pub(crate) fn read_cache(
-    size: u64,
-    read: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
-) -> ReadCache<impl ReadCacheOps> {
-    ReadCache::new(Positioned {
-        read,
-        size,
-        offset: 0,
-    })
-}
-
-struct Positioned<R> {
-    read: R,
-    size: u64,
-    offset: u64,
-}
-
-impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> ReadCacheOps for Positioned<R> {
-    fn len(&mut self) -> Result<u64, ()> {
-        Ok(self.size)
-    }
-
-    fn seek(&mut self, offset: u64) -> Result<u64, ()> {
-        self.offset = offset;
-        Ok(offset)
-    }
-
-    fn read(&mut self, bytes: &mut [u8]) -> Result<usize, ()> {
-        let remaining = self.size.saturating_sub(self.offset);
-        let size = usize::try_from(remaining)
-            .unwrap_or(usize::MAX)
-            .min(bytes.len());
-        if size > 0 {
-            self.read_exact(&mut bytes[..size])?;
-        }
-        Ok(size)
-    }
-
-    fn read_exact(&mut self, bytes: &mut [u8]) -> Result<(), ()> {
-        (self.read)(self.offset, bytes).map_err(|_| ())?;
-        self.offset += bytes.len() as u64;
-        Ok(())
+    fn reserve<T>(&self, items: &mut Vec<T>) -> io::Result<()> {
+        items
+            .try_reserve(1)
+            .map_err(|_| io::ErrorKind::OutOfMemory.into())
     }
 }
 
-/// Zero the metadata in a regular or thin archive after validating its member layout.
+/// Set each regular or GNU thin archive member's date, UID, and GID to zero.
+/// A GNU name table with blank metadata retains its padding. Inputs without
+/// archive magic are left untouched.
 ///
 /// # Errors
 ///
-/// An invalid member layout or a read error is reported before editing.
-/// A write error can still leave an in-place file edit partially applied.
+/// Layout, read, and allocation failures occur before editing. Fields are
+/// written in physical order. A file write error leaves earlier fields applied
+/// and can partially change the attempted field. Direct I/O can leave that
+/// field inconsistent. These guarantees require a stable file of the declared
+/// length with append mode disabled.
 pub fn normalize_archive_metadata(output: &mut Artifact<'_>) -> io::Result<()> {
+    output.check_edit_mode()?;
     // The date, UID, and GID fields are adjacent.
     const METADATA: &[u8; 24] = b"0           0     0     ";
-    let mut edits = Vec::new();
-    if let Some(mut archive) = Archive::open(output.size(), |offset, bytes: &mut [u8]| {
-        output.read_exact_at(offset, bytes)
-    })? {
-        let _ = archive
-            .visit_headers(|header| {
-                let old = header.metadata();
-                // The GNU long-name table can have blank date and ownership fields.
-                let blank_names = header.is_name_table() && old.iter().all(|&byte| byte == b' ');
-                if old != METADATA && !blank_names {
-                    edits.try_reserve(1).map_err(io::Error::other)?;
-                    edits.push(header.metadata_offset());
-                }
-                Ok(ControlFlow::Continue(()))
-            })
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::InvalidData {
-                    io::Error::other("the output is a malformed ar archive")
-                } else {
-                    error
-                }
-            })?;
+    const { assert!(header::DATE + METADATA.len() == header::MODE) };
+    metadata::normalize(
+        output,
+        output.size(),
+        &object::archive::MAGIC,
+        &object::archive::THIN_MAGIC,
+        METADATA,
+    )
+}
+
+impl metadata::ArchiveInput for Artifact<'_> {
+    fn magic(&mut self) -> io::Result<[u8; 8]> {
+        let mut bytes = [0; 8];
+        self.read_exact_at(0, &mut bytes)?;
+        Ok(bytes)
     }
-    for offset in edits {
-        output.write(offset, METADATA)?;
+
+    fn read_header(&mut self, offset: u64) -> io::Result<header::Raw> {
+        let mut bytes = [0; header::LENGTH];
+        self.read_exact_at(offset, &mut bytes).map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidData {
+                metadata::ArchiveWrites::malformed(self)
+            } else {
+                error
+            }
+        })?;
+        Ok(bytes)
     }
-    Ok(())
+
+    fn reserve(&mut self, offsets: &mut Vec<u64>) -> io::Result<()> {
+        offsets.try_reserve(1).map_err(io::Error::other)
+    }
+}
+
+impl metadata::ArchiveWrites for Artifact<'_> {
+    type Error = io::Error;
+
+    fn write(&mut self, offset: u64, value: &[u8]) -> io::Result<()> {
+        Artifact::write(self, offset, value)
+    }
+
+    fn malformed(&self) -> io::Error {
+        io::Error::other("the output is a malformed ar archive")
+    }
 }

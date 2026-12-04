@@ -1,5 +1,8 @@
 use super::*;
-use std::{env, fs, os::unix::ffi::OsStringExt};
+use std::{
+    env, fs,
+    os::unix::{ffi::OsStringExt, process::ExitStatusExt},
+};
 
 const PROBE: [&str; 2] = ["--exact", "process::tests::probe_staged_input"];
 const STAGED_PATH: &str = "TOOL_WRAPPER_TEST_STAGED_PATH";
@@ -28,7 +31,7 @@ fn the_relocated_vendor_inherits_the_installed_name_and_staged_input() -> io::Re
     let path = OsString::from_vec(inputs.stage(c"descriptor-isolation", b"staged input")?);
     let executable = env::current_exe()?;
     let mut tool = Tool {
-        name: Cow::Borrowed(OsStr::new("probe")),
+        name: OsString::from("probe"),
         args: PROBE.map(|arg| arg.as_bytes().to_vec()).into(),
         launcher_options: Vec::new(),
         argv0: OsString::from("some name"),
@@ -41,19 +44,24 @@ fn the_relocated_vendor_inherits_the_installed_name_and_staged_input() -> io::Re
     assert_eq!(tool.argv0(), OsStr::new("some name"));
     tool.use_installed_name();
     let mut prepared = tool.command(&tool.args);
-    // The command owns the staged input even after the Tool is dropped.
+    let another = tool.command(&tool.args);
+    let id = crate::files::file_identity(&fs::metadata(&path)?);
     drop(tool);
+    drop(another);
     let unrelated = Command::new(executable)
         .args(PROBE)
         .env(STAGED_PATH, &path)
         .env_remove(EXPECT_STAGED)
         .output()?;
     assert!(unrelated.status.success(), "{unrelated:?}");
-    let prepared = prepared
-        .env(STAGED_PATH, path)
-        .env(EXPECT_STAGED, "")
-        .output()?;
-    assert!(prepared.status.success(), "{prepared:?}");
+    prepared.env(STAGED_PATH, &path).env(EXPECT_STAGED, "");
+    for _ in 0..2 {
+        let result = prepared.output()?;
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(crate::files::file_identity(&fs::metadata(&path)?), id);
+    }
+    drop(prepared);
+    assert!(!fs::metadata(&path).is_ok_and(|info| crate::files::file_identity(&info) == id));
     Ok(())
 }
 
@@ -87,7 +95,74 @@ fn supervised_launch_results() -> io::Result<()> {
         panic!("expected a process exit")
     };
     assert_eq!(status.code(), Some(127));
+    let code = wrapper_main(
+        Invocation::Standalone(Some("producer")),
+        check_output_producers,
+    );
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
     Ok(())
+}
+
+// The calling test has its own process for signal supervision.
+fn check_output_producers(tool: Tool) -> io::Result<i32> {
+    let directory = tempfile::tempdir()?;
+    let output = directory.path().join("result");
+    fs::write(&output, b"original")?;
+
+    let sh = |script: &str, path: &Path| {
+        let mut command = Command::new("sh");
+        command.args(["-c", script, "producer"]).arg(path);
+        command.current_dir(directory.path());
+        command
+    };
+    let result = PathBuf::from("result");
+    let code = tool.edit_output(
+        sh("printf partial > \"$1\"; exit 11", &result),
+        result.clone(),
+        |_| panic!("edited after a failed producer"),
+    )?;
+    assert_eq!(code, 11);
+    assert_eq!(fs::read(&output)?, b"partial");
+
+    let code = tool.edit_output(sh("printf generated > \"$1\"", &result), result, |file| {
+        file.write(0, b"G")
+    })?;
+    assert_eq!(code, 0);
+    assert_eq!(fs::read(&output)?, b"Generated");
+
+    #[cfg(feature = "publish")]
+    {
+        let error = tool
+            .publish_output(
+                &output,
+                |staged| {
+                    fs::write(staged, b"abandoned")?;
+                    Err(io::Error::from_raw_os_error(libc::ECANCELED))
+                },
+                |_| panic!("published after command preparation failed"),
+            )
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ECANCELED));
+
+        let code = tool.publish_output(
+            &output,
+            |staged| Ok(sh("printf unpublished > \"$1\"; exit 12", staged)),
+            |_| panic!("published after a failed producer"),
+        )?;
+        assert_eq!(code, 12);
+        assert_eq!(fs::read(&output)?, b"Generated");
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+
+        let code = tool.publish_output(
+            &output,
+            |staged| Ok(sh("printf published > \"$1\"", staged)),
+            |file| file.write(0, b"P"),
+        )?;
+        assert_eq!(code, 0);
+        assert_eq!(fs::read(&output)?, b"Published");
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+    }
+    Ok(0)
 }
 
 #[test]
@@ -95,4 +170,72 @@ fn returns_127() {
     if env::var_os("TOOL_WRAPPER_TEST_EXIT_127").is_some() {
         std::process::exit(127);
     }
+}
+
+#[test]
+fn fatal_supervision_error_reaps_only_the_owned_child_and_preserves_errno() -> io::Result<()> {
+    // Both processes stay alive waiting for their independently held stdin.
+    let start = || {
+        Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+    };
+    let mut sibling = start()?;
+    let mut child = start()?;
+    let pid = Pid::from_child(&child);
+    let fatal = Err::<ExitStatus, _>(io::Error::from_raw_os_error(libc::EIO));
+    assert_eq!(
+        reap::finish(&mut child, fatal).unwrap_err().raw_os_error(),
+        Some(libc::EIO)
+    );
+    // Check the kernel before try_wait, which could reap an exited child itself.
+    assert_eq!(
+        waitpid(Some(pid), WaitOptions::NOHANG).unwrap_err(),
+        rustix::io::Errno::CHILD
+    );
+    assert_eq!(
+        child.try_wait()?.and_then(|s| s.signal()),
+        Some(libc::SIGKILL)
+    );
+    let lost = Err::<ExitStatus, _>(io::Error::from_raw_os_error(libc::ECHILD));
+    assert_eq!(
+        reap::finish(&mut sibling, lost).unwrap_err().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    assert!(sibling.try_wait()?.is_none());
+    drop(sibling.stdin.take());
+    assert!(sibling.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn sigwait_receipt_preserves_a_thread_directed_signal() -> io::Result<()> {
+    use signals::SignalIo;
+    use supervision::Supervision;
+
+    // The thread owns the signal and its mask until it exits.
+    let received = std::thread::spawn(|| -> io::Result<_> {
+        // SAFETY: The set is writable and SIGUSR1 is a valid signal number.
+        let watched = unsafe {
+            let mut set = std::mem::zeroed();
+            check(libc::sigemptyset(&raw mut set))?;
+            check(libc::sigaddset(&raw mut set, libc::SIGUSR1))?;
+            set
+        };
+        LinuxSignalIo.block(&watched)?;
+        // SAFETY: SIGUSR1 is blocked on this thread. raise targets this thread.
+        assert_eq!(unsafe { libc::raise(libc::SIGUSR1) }, 0);
+        LinuxSupervision { watched }.receive()
+    })
+    .join()
+    .unwrap()?;
+    assert!(matches!(
+        received,
+        wake::Notice::Signal(Delivery {
+            signal: Signal::USR1,
+            kind: supervision::SignalKind::Other,
+            from_kernel: false,
+        })
+    ));
+    Ok(())
 }

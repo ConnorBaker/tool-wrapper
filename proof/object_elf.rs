@@ -1,0 +1,609 @@
+//! Check the pinned ELF64 reader, its row adapter, and positioned metadata cache.
+
+use object::LittleEndian;
+use object::elf::{FileHeader64, SectionHeader64};
+use object::read::ReadRef;
+use object::read::elf::{FileHeader, SectionHeader};
+
+#[kani::proof]
+#[cfg_attr(target_arch = "x86_64", kani::stub(self::pinned_byte, find_byte))]
+#[kani::unwind(5)]
+fn object_elf64_section_fields_match_wire_bytes() {
+    // Every 64-byte record, including values that the editor must reject.
+    let bytes: [u8; 64] = kani::any();
+    let row = bytes
+        .as_slice()
+        .read_at::<SectionHeader64<LittleEndian>>(0)
+        .unwrap();
+    let name = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let kind = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let flags = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let offset = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+    let size = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+    let link = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+    let info = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
+    assert_eq!(row.sh_name(LittleEndian), name);
+    assert_eq!(row.sh_type(LittleEndian).0, kind);
+    assert_eq!(row.sh_flags(LittleEndian).0, flags);
+    assert_eq!(row.sh_offset(LittleEndian), offset);
+    assert_eq!(row.sh_size(LittleEndian), size);
+    assert_eq!(row.sh_link(LittleEndian), link);
+    assert_eq!(row.sh_info(LittleEndian), info);
+    // SHT_NOBITS has no file data. file_range returns the encoded coordinates
+    // for other types. Validating their bounds and editability is the caller's job.
+    assert_eq!(
+        row.file_range(LittleEndian),
+        (kind != 8).then_some((offset, size))
+    );
+
+    // The null row ignores its name. In an empty table only the unnamed
+    // section is valid. Equal suffix bytes must borrow the declared offset.
+    let table = [0, 0xff, 0xff, 0];
+    let names = if kani::any() { &table[..] } else { &table[..0] };
+    let observed = super::elf::ObjectRow::read(row, names);
+    if kind == 0 {
+        assert!(matches!(observed, Ok(None)));
+    } else if (names.is_empty() && name != 0) || (!names.is_empty() && name >= 4) {
+        assert!(observed.is_err());
+    } else {
+        let found = observed.unwrap().unwrap();
+        assert_eq!(found.range, (kind != 8).then_some((offset, size)));
+        assert_eq!(found.compressed, flags & (1 << 11) != 0);
+        let length = if !names.is_empty() && (1..3).contains(&name) {
+            3 - name
+        } else {
+            0
+        };
+        assert_eq!(found.name.len(), length as usize);
+        if !names.is_empty() {
+            assert_eq!(
+                found.name.as_ptr(),
+                table.as_ptr().wrapping_add(name as usize)
+            );
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(7)]
+fn native_metadata_cache_preserves_errno_and_borrowed_offsets() {
+    let cache = super::Cache::default();
+    let start: u64 = kani::any();
+    kani::assume(start <= u64::MAX - 8);
+    let errno: i32 = kani::any();
+    assert!(
+        cache
+            .read(start, 4, |at, len| {
+                assert_eq!((at, len), (start, 4));
+                Err(std::io::Error::from_raw_os_error(errno))
+            })
+            .is_err()
+    );
+    let truncated = FileHeader64::<LittleEndian>::parse(&[][..]);
+    assert_eq!(
+        cache.result(truncated).unwrap_err().raw_os_error(),
+        Some(errno)
+    );
+    assert!(cache.read_error.take().is_none());
+
+    // Equal contents distinguish a correct byte comparison from a correct borrow.
+    let left = cache
+        .read(start, 4, |at, len| {
+            assert_eq!((at, len), (start, 4));
+            Ok(vec![b'x'; 4])
+        })
+        .unwrap();
+    let right = cache
+        .read(start + 4, 4, |at, len| {
+            assert_eq!((at, len), (start + 4, 4));
+            Ok(vec![b'x'; 4])
+        })
+        .unwrap();
+    assert_ne!(left.as_ptr(), right.as_ptr());
+    let (block, base) = if kani::any() {
+        (right, start + 4)
+    } else {
+        (left, start)
+    };
+    let offset: u8 = kani::any();
+    let count: u8 = kani::any();
+    kani::assume(offset < 4 && count > 0 && count <= 4 - offset);
+    let hit = cache
+        .read(base + u64::from(offset), u64::from(count), |_, _| {
+            panic!("cached bytes must not trigger a second file read")
+        })
+        .unwrap();
+    assert_eq!(hit.len(), usize::from(count));
+    assert_eq!(
+        hit.as_ptr(),
+        block.as_ptr().wrapping_add(usize::from(offset))
+    );
+}
+
+// With CBMC's pinned 16 object-ID bits, a signed in-object offset uses
+// 47 magnitude bits. This still admits every ELF u32 table count.
+fn arbitrary_image() -> super::Artifact<'static> {
+    let bytes = kani::arbitrary::any_slice_mut_unbounded::<u8>();
+    kani::assume(bytes.len() < (1usize << 47));
+    super::Artifact::Bytes(bytes)
+}
+
+fn word<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+    bytes[at..at + N].try_into().unwrap()
+}
+
+#[kani::proof]
+#[kani::unwind(7)]
+fn object_elf64_resolves_extended_numbering() {
+    // A header independent of the backing bytes also covers overlapping
+    // headers: a real image is the case where the two observations agree.
+    let fields: [u8; 64] = kani::any();
+    let h = fields
+        .as_slice()
+        .read_at::<FileHeader64<LittleEndian>>(0)
+        .unwrap();
+    let file = arbitrary_image();
+    let super::Artifact::Bytes(image) = &file else {
+        unreachable!()
+    };
+    let cache = super::Cache::default();
+    let data = super::Metadata {
+        file: &file,
+        cache: &cache,
+    };
+    let at = u64::from_le_bytes(word(&fields, 40));
+    let stride = u16::from_le_bytes(word(&fields, 58));
+    let zero = if at != 0 && stride == 64 {
+        image.get(at as usize..).and_then(|tail| tail.get(..64))
+    } else {
+        None
+    };
+    let programs = u16::from_le_bytes(word(&fields, 56));
+    let sections = u16::from_le_bytes(word(&fields, 60));
+    let strings = u16::from_le_bytes(word(&fields, 62));
+    let expected_programs = if programs == 0xffff {
+        zero.map(|r| u32::from_le_bytes(word(r, 44)))
+    } else {
+        Some(u32::from(programs))
+    };
+    let expected_sections = if sections != 0 || at == 0 {
+        Some(u32::from(sections))
+    } else {
+        zero.and_then(|r| u32::try_from(u64::from_le_bytes(word(r, 32))).ok())
+    };
+    let expected_strings = match strings {
+        1..=0xfeff => Some(u32::from(strings)),
+        0xffff => zero.map(|r| u32::from_le_bytes(word(r, 40))),
+        _ => None,
+    };
+    assert_eq!(h.phnum(LittleEndian, data).ok(), expected_programs);
+    assert_eq!(h.shnum(LittleEndian, data).ok(), expected_sections);
+    assert_eq!(h.shstrndx(LittleEndian, data).ok(), expected_strings);
+}
+
+fn check_table<T>(
+    rows: object::read::Result<&[T]>,
+    image: &[u8],
+    at: u64,
+    count: Option<u32>,
+    stride: u16,
+    width: usize,
+) {
+    assert_eq!(size_of::<T>(), width);
+    if at == 0 || count == Some(0) {
+        assert!(rows.unwrap().is_empty());
+        return;
+    }
+    let Some(n) = count else {
+        assert!(rows.is_err());
+        return;
+    };
+    let accepted = usize::from(stride) == width
+        && u128::from(at) + u128::from(n) * width as u128 <= image.len() as u128;
+    assert_eq!(rows.is_ok(), accepted);
+    if let Ok(rows) = rows {
+        assert_eq!(rows.len(), n as usize);
+        assert_eq!(rows.as_ptr().cast::<u8>(), image[at as usize..].as_ptr());
+        let i: u32 = kani::any();
+        if let Some(row) = rows.get(i as usize) {
+            let pos = at as usize + (i as usize) * width;
+            assert_eq!(core::ptr::from_ref(row).cast::<u8>(), image[pos..].as_ptr());
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(7)]
+fn object_elf64_table_extents_and_row_origins() {
+    let fields: [u8; 64] = kani::any();
+    let h = fields
+        .as_slice()
+        .read_at::<FileHeader64<LittleEndian>>(0)
+        .unwrap();
+    let file = arbitrary_image();
+    let super::Artifact::Bytes(image) = &file else {
+        unreachable!()
+    };
+    let cache = super::Cache::default();
+    let data = super::Metadata {
+        file: &file,
+        cache: &cache,
+    };
+    if kani::any() {
+        let rows = h.section_headers(LittleEndian, data);
+        kani::cover!(
+            rows.as_ref().is_ok_and(|r| r.len() > 0xffff),
+            "extended section table above 65535 rows"
+        );
+        check_table(
+            rows,
+            image,
+            u64::from_le_bytes(word(&fields, 40)),
+            h.shnum(LittleEndian, data).ok(),
+            u16::from_le_bytes(word(&fields, 58)),
+            64,
+        );
+    } else {
+        let rows = h.program_headers(LittleEndian, data);
+        kani::cover!(
+            rows.as_ref().is_ok_and(|r| r.len() > 0xffff),
+            "extended program table above 65535 rows"
+        );
+        check_table(
+            rows,
+            image,
+            u64::from_le_bytes(word(&fields, 32)),
+            h.phnum(LittleEndian, data).ok(),
+            u16::from_le_bytes(word(&fields, 54)),
+            56,
+        );
+    }
+}
+
+// The x86_64 memchr dispatcher executes CPUID, outside Kani's instruction set.
+// Substitute only its search entry point with the pinned crate's portable search.
+use memchr::memchr as pinned_byte;
+
+#[cfg(target_arch = "x86_64")]
+fn find_byte(needle: u8, bytes: &[u8]) -> Option<usize> {
+    memchr::arch::all::memchr::One::new(needle).find(bytes)
+}
+
+#[kani::proof]
+#[cfg_attr(target_arch = "x86_64", kani::stub(self::pinned_byte, find_byte))]
+#[kani::unwind(9)]
+fn object_elf64_section_names_and_payloads_borrow_wire_offsets() {
+    use object::read::SectionIndex;
+
+    // Four ELF64 rows: null, shstrtab, then two PROGBITS sections.
+    const ROWS: usize = 64;
+    const STRINGS: usize = ROWS + 4 * 64;
+    const LEFT: usize = STRINGS + 8;
+    const RIGHT: usize = LEFT + 8;
+    let mut image = [0u8; RIGHT + 3];
+    image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    image[20] = 1;
+    image[40] = ROWS as u8;
+    image[52] = 64;
+    image[58] = 64;
+    if kani::any() {
+        image[ROWS + 32] = 4;
+    } else {
+        image[60] = 4;
+    }
+    if kani::any() {
+        image[62..64].copy_from_slice(&0xffff_u16.to_le_bytes());
+        image[ROWS + 40] = 1;
+    } else {
+        image[62] = 1;
+    }
+
+    let strings_row = ROWS + 64;
+    image[strings_row + 4] = 3;
+    image[strings_row + 24..strings_row + 32].copy_from_slice(&(STRINGS as u64).to_le_bytes());
+    image[strings_row + 32] = 8;
+    let terminated: bool = kani::any();
+    let high = 0x80 | kani::any::<u8>();
+    image[STRINGS..STRINGS + 8].copy_from_slice(&[
+        0,
+        b'.',
+        high,
+        b'B',
+        b'D',
+        0,
+        b'x',
+        if terminated { 0 } else { b'z' },
+    ]);
+
+    let first_row = ROWS + 2 * 64;
+    let second_row = first_row + 64;
+    let name_index: u32 = kani::any();
+    image[first_row] = 1;
+    image[second_row..second_row + 4].copy_from_slice(&name_index.to_le_bytes());
+    image[first_row + 4] = 1;
+    image[second_row + 4] = 1;
+    image[first_row + 32] = 3;
+    image[second_row + 32] = 3;
+    let swapped: bool = kani::any();
+    let first_at = if swapped { RIGHT } else { LEFT };
+    let second_at = if swapped { LEFT } else { RIGHT };
+    image[first_row + 24..first_row + 32].copy_from_slice(&(first_at as u64).to_le_bytes());
+    image[second_row + 24..second_row + 32].copy_from_slice(&(second_at as u64).to_le_bytes());
+    let payload: [u8; 3] = kani::any();
+    image[LEFT..LEFT + 3].copy_from_slice(&payload);
+    image[RIGHT..RIGHT + 3].copy_from_slice(&payload);
+
+    let data = image.as_slice();
+    let header = FileHeader64::<LittleEndian>::parse(data).unwrap();
+    let sections = header.sections(LittleEndian, data).unwrap();
+    assert_eq!(sections.len(), 4);
+    let second: bool = kani::any();
+    let row = sections
+        .section(SectionIndex(if second { 3 } else { 2 }))
+        .unwrap();
+    let row_at = if second { second_row } else { first_row };
+    assert_eq!(
+        core::ptr::from_ref(row).cast::<u8>(),
+        data[row_at..].as_ptr()
+    );
+
+    let at = if second { second_at } else { first_at };
+    assert_eq!(row.file_range(LittleEndian), Some((at as u64, 3)));
+    let bytes = row.data(LittleEndian, data).unwrap();
+    assert_eq!(bytes, &payload);
+    assert_eq!(bytes.as_ptr(), data[at..].as_ptr());
+
+    let index = if second { name_index as usize } else { 1 };
+    let name = sections.section_name(LittleEndian, row);
+    if index >= 8 || (index >= 6 && !terminated) {
+        assert!(name.is_err());
+    } else {
+        let end = if index == 0 {
+            0
+        } else if index <= 5 {
+            5
+        } else {
+            7
+        };
+        let name = name.unwrap();
+        assert_eq!(name, &data[STRINGS + index..STRINGS + end]);
+        assert_eq!(name.as_ptr(), data[STRINGS + index..].as_ptr());
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(7)]
+fn object_elf64_header_identification_and_fields() {
+    use super::{Artifact, Cache, Metadata};
+    let mut bytes: [u8; 64] = kani::any();
+    let original = bytes;
+    let origin = bytes.as_ptr();
+    let file = Artifact::Bytes(&mut bytes);
+    let cache = Cache::default();
+    let data = Metadata {
+        file: &file,
+        cache: &cache,
+    };
+    let h = data.read_at::<FileHeader64<LittleEndian>>(0).unwrap();
+    assert_eq!(core::ptr::from_ref(h).cast::<u8>(), origin);
+    let parsed = FileHeader64::<LittleEndian>::parse(data);
+    let ident = original[0..4] == *b"\x7fELF"
+        && original[4] == 2
+        && matches!(original[5], 1 | 2)
+        && original[6] == 1;
+    assert_eq!(parsed.is_ok(), ident);
+    if let Ok(header) = parsed {
+        assert!(core::ptr::eq(header, h));
+        assert_eq!(header.endian().is_ok(), original[5] == 1);
+    }
+    assert_eq!(
+        h.e_version(LittleEndian),
+        u32::from_le_bytes(word(&original, 20))
+    );
+    assert_eq!(
+        h.e_phoff(LittleEndian),
+        u64::from_le_bytes(word(&original, 32))
+    );
+    assert_eq!(
+        h.e_shoff(LittleEndian),
+        u64::from_le_bytes(word(&original, 40))
+    );
+    assert_eq!(
+        h.e_ehsize(LittleEndian),
+        u16::from_le_bytes(word(&original, 52))
+    );
+    assert_eq!(
+        h.e_phentsize(LittleEndian),
+        u16::from_le_bytes(word(&original, 54))
+    );
+    assert_eq!(
+        h.e_phnum(LittleEndian),
+        u16::from_le_bytes(word(&original, 56))
+    );
+    assert_eq!(
+        h.e_shentsize(LittleEndian),
+        u16::from_le_bytes(word(&original, 58))
+    );
+    assert_eq!(
+        h.e_shnum(LittleEndian),
+        u16::from_le_bytes(word(&original, 60))
+    );
+    assert_eq!(
+        h.e_shstrndx(LittleEndian).0,
+        u16::from_le_bytes(word(&original, 62))
+    );
+}
+
+// Overapproximate every possible search result, including an out-of-bounds
+// index. This checks pointer provenance independently of delimiter selection.
+fn arbitrary_search(_needle: u8, _input: &[u8]) -> Option<usize> {
+    kani::any()
+}
+
+#[kani::proof]
+#[kani::stub(self::pinned_byte, arbitrary_search)]
+#[kani::unwind(5)]
+fn object_elf64_native_name_origin() {
+    let record: [u8; 64] = kani::any();
+    let row = record
+        .as_slice()
+        .read_at::<SectionHeader64<LittleEndian>>(0)
+        .unwrap();
+    let table = kani::arbitrary::any_slice_ref_unbounded::<u8>();
+    kani::assume(table.len() < (1usize << 47));
+    let result = super::elf::ObjectRow::read(row, table);
+    let index = u32::from_le_bytes(word(&record, 0)) as usize;
+    let kind = u32::from_le_bytes(word(&record, 4));
+    if kind == 0 {
+        assert!(matches!(result, Ok(None)));
+        return;
+    }
+    if table.is_empty() {
+        assert_eq!(result.is_ok(), index == 0);
+    } else if index >= table.len() {
+        assert!(result.is_err());
+    }
+    if let Ok(Some(ref observed)) = result {
+        if table.is_empty() {
+            assert!(observed.name.is_empty())
+        } else {
+            assert_eq!(observed.name.as_ptr(), table[index..].as_ptr());
+            assert!(observed.name.len() <= table.len() - index);
+        }
+        let off = u64::from_le_bytes(word(&record, 24));
+        let len = u64::from_le_bytes(word(&record, 32));
+        assert_eq!(observed.range, (kind != 8).then_some((off, len)));
+        let flags = u64::from_le_bytes(word(&record, 8));
+        assert_eq!(observed.compressed, flags & 0x800 != 0);
+    }
+    kani::cover!(index > 65535 && result.is_ok(), "name index above 65535");
+}
+#[kani::proof]
+#[kani::unwind(7)]
+fn native_cache_maps_absolute_file_coordinates() {
+    let cache = super::Cache::default();
+    let bytes = kani::arbitrary::any_vec_unbounded::<u8>();
+    kani::assume(bytes.len() < (1usize << 47));
+    let start: u64 = kani::any();
+    let len = bytes.len() as u64;
+    kani::assume(start.checked_add(len).is_some());
+    let block = cache
+        .read(start, len, |at, n| {
+            assert_eq!((at, n), (start, len));
+            Ok(bytes)
+        })
+        .unwrap();
+    let at: u64 = kani::any();
+    let n: u64 = kani::any();
+    let wanted = at >= start && at as u128 + n as u128 <= start as u128 + len as u128;
+    let got = cache.read(at, n, |offset, count| {
+        assert_eq!((offset, count), (at, n));
+        Err(std::io::ErrorKind::UnexpectedEof.into())
+    });
+    assert_eq!(got.is_ok(), wanted);
+    if let Ok(part) = got {
+        assert_eq!(part.len() as u64, n);
+        assert_eq!(part.as_ptr(), block[(at - start) as usize..].as_ptr());
+        kani::cover!(at > i64::MAX as u64 && n > 0, "cache hit above i64::MAX");
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(7)]
+fn object_elf64_payload_reads_match_wire_extent() {
+    let fields: [u8; 64] = kani::any();
+    let row = fields
+        .as_slice()
+        .read_at::<SectionHeader64<LittleEndian>>(0)
+        .unwrap();
+    let file = arbitrary_image();
+    let super::Artifact::Bytes(image) = &file else {
+        unreachable!()
+    };
+    let cache = super::Cache::default();
+    let data = super::Metadata {
+        file: &file,
+        cache: &cache,
+    };
+    let actual = row.data(LittleEndian, data);
+    if u32::from_le_bytes(word(&fields, 4)) == 8 {
+        assert!(actual.unwrap().is_empty());
+        return;
+    }
+    let at = u64::from_le_bytes(word(&fields, 24));
+    let len = u64::from_le_bytes(word(&fields, 32));
+    assert_eq!(
+        actual.is_ok(),
+        u128::from(at) + u128::from(len) <= image.len() as u128
+    );
+    if let Ok(bytes) = actual {
+        assert_eq!(bytes.len() as u64, len);
+        if len != 0 {
+            assert_eq!(bytes.as_ptr(), image[at as usize..].as_ptr());
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(7)]
+fn native_tables_from_symbolic_sized_image() {
+    let n: u32 = kani::any();
+    kani::assume(n >= 2);
+    let string_index = if kani::any() { 1u32 } else { n - 1 };
+    let programs: u32 = kani::any();
+    let strings_len: u32 = kani::any();
+    let row_base = 64usize;
+    let program_base = row_base + 64 * (n as usize);
+    let string_base = program_base + 56 * (programs as usize);
+    let mut image = vec![0; string_base + strings_len as usize];
+    image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    image[20] = 1;
+    image[40] = 64;
+    image[52] = 64;
+    image[54] = 56;
+    image[58] = 64;
+    image[62..64].copy_from_slice(&u16::MAX.to_le_bytes());
+    image[64 + 32..64 + 40].copy_from_slice(&u64::from(n).to_le_bytes());
+    image[64 + 40..64 + 44].copy_from_slice(&string_index.to_le_bytes());
+    if programs > 0 {
+        image[32..40].copy_from_slice(&(program_base as u64).to_le_bytes());
+        image[56..58].copy_from_slice(&u16::MAX.to_le_bytes());
+        image[64 + 44..64 + 48].copy_from_slice(&programs.to_le_bytes());
+    }
+    let s = row_base + 64 * (string_index as usize);
+    image[s + 4] = 3;
+    image[s + 24..s + 32].copy_from_slice(&(string_base as u64).to_le_bytes());
+    image[s + 32..s + 40].copy_from_slice(&u64::from(strings_len).to_le_bytes());
+    let origin = image.as_ptr();
+    let size = image.len() as u64;
+    let file = super::Artifact::Bytes(&mut image);
+    let cache = super::Cache::default();
+    let table = super::tables(&file, &cache).unwrap();
+    assert_eq!(table.headers.size, size);
+    assert_eq!(table.headers.header_size, 64);
+    assert_eq!(table.headers.section_headers, (64, 64 * u64::from(n)));
+    assert_eq!(
+        table.headers.program_headers,
+        (
+            if programs == 0 {
+                0
+            } else {
+                program_base as u64
+            },
+            56 * u64::from(programs)
+        )
+    );
+    assert_eq!(table.rows.len(), n as usize);
+    assert_eq!(
+        table.rows.as_ptr().cast::<u8>(),
+        origin.wrapping_add(row_base)
+    );
+    assert_eq!(table.names.len(), strings_len as usize);
+    if strings_len > 0 {
+        assert_eq!(table.names.as_ptr(), origin.wrapping_add(string_base));
+    }
+    kani::cover!(
+        n == u32::MAX && programs == u32::MAX && string_index == n - 1,
+        "maximum counts and final string-table index"
+    );
+}

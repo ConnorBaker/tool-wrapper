@@ -1,5 +1,8 @@
 //! Parse and apply byte-preserving `BUILD_PATH_PREFIX_MAP` rules.
 
+mod parse;
+mod remap;
+
 use std::env;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -28,20 +31,9 @@ impl PathPrefixMap {
     /// Returns an error if an entry lacks its separator, has an unescaped
     /// `=`, or uses an invalid or incomplete escape.
     pub fn parse(encoded: &[u8]) -> io::Result<Self> {
-        let invalid = || io::Error::other("invalid BUILD_PATH_PREFIX_MAP");
-        let mut prefixes = Vec::new();
-        for entry in encoded.split(|&b| b == b':').filter(|s| !s.is_empty()) {
-            let mut fields = entry.split(|&b| b == b'=');
-            let (Some(target), Some(source), None) = (fields.next(), fields.next(), fields.next())
-            else {
-                return Err(invalid());
-            };
-            prefixes.push((
-                decode(target).ok_or_else(invalid)?,
-                decode(source).ok_or_else(invalid)?,
-            ));
-        }
-        Ok(Self(prefixes))
+        parse::parse(encoded)
+            .map(Self)
+            .ok_or_else(|| io::Error::other("invalid BUILD_PATH_PREFIX_MAP"))
     }
 
     /// Check whether the map has any rules.
@@ -53,33 +45,53 @@ impl PathPrefixMap {
     /// Replace the matching path prefix on a component boundary, if any.
     #[must_use]
     pub fn remap(&self, path: &[u8]) -> Option<Vec<u8>> {
-        for (target, source) in self.0.iter().rev() {
-            if let Some(suffix) = path.strip_prefix(source.as_slice())
-                && (source.is_empty()
-                    || source.ends_with(b"/")
-                    || suffix.is_empty()
-                    || suffix.starts_with(b"/"))
-            {
-                return Some([target.as_slice(), suffix].concat());
-            }
-        }
-        None
+        remap::remap(&self.0, path)
     }
 }
 
-fn decode(encoded: &[u8]) -> Option<Vec<u8>> {
-    let mut decoded = Vec::new();
-    let mut input = encoded.iter().copied();
-    while let Some(byte) = input.next() {
-        decoded.push(match byte {
-            b'%' => match input.next()? {
-                b'#' => b'%',
-                b'+' => b'=',
-                b'.' => b':',
-                _ => return None,
-            },
-            byte => byte,
-        });
+#[cfg(feature = "wrapper")]
+pub(crate) fn working_directory(paths: &PathPrefixMap, cwd: &[u8]) -> Option<Vec<u8>> {
+    struct Directories;
+
+    impl remap::Directories for Directories {
+        fn identity(&self, path: &[u8]) -> Option<crate::file_identity::FileIdentity> {
+            let info = std::fs::metadata(std::ffi::OsStr::from_bytes(path)).ok()?;
+            Some(crate::files::file_identity(&info))
+        }
     }
-    Some(decoded)
+
+    remap::working_directory(&paths.0, cwd, &Directories)
+}
+
+#[cfg(all(test, feature = "wrapper"))]
+mod tests {
+    use super::*;
+    use crate::files::mapped_working_directory;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn mapped_cwd_requires_the_absolute_alias_to_resolve_to_the_same_directory() -> io::Result<()> {
+        let cwd = env::current_dir()?;
+        let temp = tempfile::tempdir()?;
+        let alias = temp.path().join("cwd");
+        symlink(&cwd, &alias)?;
+        let as_map = |target: &[u8]| {
+            PathPrefixMap(vec![(target.to_vec(), cwd.as_os_str().as_bytes().to_vec())])
+        };
+        assert_eq!(
+            mapped_working_directory(&as_map(alias.as_os_str().as_bytes())),
+            Some(alias.clone())
+        );
+        assert_eq!(
+            mapped_working_directory(&as_map(temp.path().as_os_str().as_bytes())),
+            None
+        );
+        assert_eq!(mapped_working_directory(&as_map(b".")), None);
+        std::fs::remove_file(&alias)?;
+        assert_eq!(
+            mapped_working_directory(&as_map(alias.as_os_str().as_bytes())),
+            None
+        );
+        Ok(())
+    }
 }

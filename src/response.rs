@@ -1,15 +1,21 @@
 //! Inspect or replay nested response files without flattening them into argv.
 
+mod bounds;
 mod gnu;
+mod include;
+mod load;
+#[cfg(verus_keep_ghost)]
+mod model;
 mod option;
+mod paths;
+mod replay;
 pub use gnu::Gnu;
-pub use option::{OptionArg, OptionKind, option_group};
+pub use option::{Group, Kind, OptionArg, OptionKind, option_group};
 
-use crate::ByteEdits;
-use crate::files::{InputFiles, quoted_path, read_regular};
+use crate::files::{InputFiles, RegularInput, quoted_path};
 use crate::process::{Argument, Arguments, PreparedArgs};
 use std::borrow::Cow;
-use std::ffi::{CStr, OsStr};
+use std::ffi::{CStr, OsStr, OsString};
 use std::io;
 use std::ops::ControlFlow;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -17,7 +23,21 @@ use std::path::{Path, absolute};
 
 /// A tool's byte-level argument grouping and response-file quoting rules.
 ///
-/// The tool must accept staged response files from `/proc/self/fd`.
+/// For replay to preserve the vendor's arguments, an implementation must satisfy
+/// the following laws for every invocation it accepts.
+///
+/// * Grouping agrees with the vendor in the supplied source context. A group
+///   consumes at least one argument. A replacement changes only the last word.
+///   Its prefix and role must still mean the same thing at that position.
+/// * Include fields, separators and relative path resolution agree with the
+///   vendor. The vendor can open staged response files through `/proc/self/fd`.
+/// * Preparing a decoded file preserves its meaning at its original location
+///   and expands any location-dependent syntax needed after relocation.
+/// * For a list of encodable words, decoding the encoded bytes recovers those
+///   exact words in order, including empty words. The vendor must read the
+///   same words from those bytes.
+///
+/// An adapter can reject inputs for which it cannot establish these laws.
 pub trait Syntax {
     /// The grammar's view of an ordinary argument group.
     type Word<'a>;
@@ -80,39 +100,18 @@ pub trait Syntax {
 
     /// Whether a word can round-trip through a response file.
     fn can_encode(&self, value: &[u8]) -> bool {
-        !value.contains(&0)
+        bounds::nul_free(value)
     }
-}
-
-/// A group consumes one or more words. An edit replaces the last word,
-/// prepending `prefix` to the new value for forms such as `--option=value`.
-pub struct Group<'a, W> {
-    /// Number of input arguments consumed, including any separate operand.
-    pub words: usize,
-    /// Bytes prepended to a replacement for the group's last argument.
-    pub prefix: &'a [u8],
-    /// The ordinary value or the paths to traverse.
-    pub kind: Kind<'a, W>,
-}
-
-/// The role of an argument group during traversal.
-pub enum Kind<'a, W> {
-    /// An ordinary group delivered to the visitor or editor.
-    Word(W),
-    /// References to response files interpreted by the walker.
-    Files {
-        /// The path bytes, including delimiters when several paths share one argument.
-        paths: &'a [u8],
-        /// The delimiter between paths, or `None` for a single path.
-        separator: Option<u8>,
-    },
 }
 
 /// Limits for inspecting a command and its nested response files.
 ///
-/// By default, files can nest 15 levels and use at most 64 MiB in total.
+/// By default, files can nest 15 levels and supply at most 64 MiB of input.
+/// The budget counts bytes read from files. It excludes decoded argument
+/// storage, replacement payloads, encoded output and retained descriptors.
 pub struct Limits {
-    /// The outer argv has depth zero.
+    /// Maximum included files on one active path. The outer argv has depth zero.
+    /// Traversal uses call stack proportional to the active nesting depth.
     pub depth: u8,
     /// Total bytes read across all referenced files, including repeated reads.
     pub bytes: usize,
@@ -160,6 +159,7 @@ pub fn visit_until<S: Syntax>(
     limits: Limits,
     mut visit: impl FnMut(S::Word<'_>) -> ControlFlow<()>,
 ) -> io::Result<ControlFlow<()>> {
+    let depth = limits.depth;
     let result = Walker {
         syntax,
         limits,
@@ -167,24 +167,21 @@ pub fn visit_until<S: Syntax>(
         replay: false,
         edit: |word: S::Word<'_>, _: &mut InputFiles| Ok(visit(word).map_continue(|()| None)),
     }
-    .walk(Cow::Borrowed(args), None, 0);
-    match result {
-        Ok(_) => Ok(ControlFlow::Continue(())),
-        Err(Error::Stopped) => Ok(ControlFlow::Break(())),
-        Err(Error::Io(error)) => Err(error),
-    }
+    .walk(args, depth);
+    replay::visit_result(result)
 }
 
 /// Edit effective arguments, staging only the changed files and their ancestors.
 ///
-/// A command with no changes returns `Ok(None)`. Descriptors added by the
-/// callback are retained only when its replacement is applied.
+/// A command with no changes returns `Ok(None)`. Each callback receives an
+/// empty staging collection. The walker retains its descriptors only when
+/// the replacement is applied.
 ///
 /// # Errors
 ///
 /// Returns errors from inspection, the callback, replacement validation, or
-/// staging. An error drops the staged descriptors. Effects of callbacks
-/// outside the returned arguments and descriptors are the caller's responsibility.
+/// staging. An error drops the walker's staged descriptors. The caller is
+/// responsible for separately retained handles and other callback effects.
 pub fn rewrite<S: Syntax>(
     args: &[Argument],
     syntax: S,
@@ -210,6 +207,7 @@ pub fn rewrite_until<S: Syntax>(
     limits: Limits,
     edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
 ) -> io::Result<Option<PreparedArgs>> {
+    let depth = limits.depth;
     let mut walker = Walker {
         syntax,
         limits,
@@ -217,18 +215,11 @@ pub fn rewrite_until<S: Syntax>(
         replay: true,
         edit,
     };
-    match walker.walk(Cow::Borrowed(args), None, 0) {
-        Ok(Some(args)) => Ok(Some(PreparedArgs::new(args, walker.files))),
-        Ok(None) | Err(Error::Stopped) => Ok(None),
-        Err(Error::Io(error)) => Err(error),
-    }
+    let rewritten = replay::rewrite_result(walker.walk(args, depth), walker.files)?;
+    Ok(rewritten.map(|(args, files)| PreparedArgs::new(args, files)))
 }
 
-#[derive(Debug)]
-enum Error {
-    Io(io::Error),
-    Stopped,
-}
+type Error = replay::Failure<io::Error>;
 
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
@@ -244,163 +235,182 @@ struct Walker<S, F> {
     edit: F,
 }
 
+struct Frame<'a> {
+    args: Cow<'a, [Argument]>,
+    source: Option<std::path::PathBuf>,
+}
+
+impl Frame<'_> {
+    fn context(&self, error: io::Error) -> io::Error {
+        match &self.source {
+            Some(path) => file_error(path, error),
+            None => error,
+        }
+    }
+}
+
 impl<S, F> Walker<S, F>
 where
     S: Syntax,
     F: FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
 {
-    fn walk(
+    fn walk(&mut self, args: &[Argument], depth: u8) -> Result<Option<Arguments>, Error> {
+        let frame = Frame {
+            args: Cow::Borrowed(args),
+            source: None,
+        };
+        replay::rewrite_frame(self, frame, depth)
+    }
+}
+
+impl<'a, S, F> replay::Traversal<Frame<'a>> for Walker<S, F>
+where
+    S: Syntax,
+    F: FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
+{
+    type Error = Error;
+    type Word<'w> = S::Word<'w>;
+
+    fn into_words(frame: Frame<'a>) -> Arguments {
+        frame.args.into_owned()
+    }
+
+    fn len(&self, frame: &Frame<'a>) -> usize {
+        frame.args.len()
+    }
+
+    fn group<'w>(
         &mut self,
-        mut args: Cow<'_, [Argument]>,
-        source: Option<&Path>,
-        depth: usize,
-    ) -> Result<Option<Arguments>, Error> {
-        let include_base = if S::FILE_RELATIVE {
-            source.and_then(Path::parent)
+        frame: &'w Frame<'a>,
+        index: usize,
+    ) -> Result<(usize, Group<'w, S::Word<'w>>), Error> {
+        let group = self
+            .syntax
+            .next_in(&frame.args[index..], frame.source.as_deref())
+            .map_err(|e| frame.context(e))?;
+        replay::group_step(index, frame.args.len(), group)
+            .ok_or_else(|| io::Error::other("invalid response-file argument group").into())
+    }
+
+    fn apply(
+        &mut self,
+        _frame: &Frame<'a>,
+        _index: usize,
+        word: S::Word<'_>,
+    ) -> Result<Option<Argument>, Error> {
+        let mut staged = InputFiles::default();
+        let decision = (self.edit)(word, &mut staged);
+        replay::callback_result(self.files.finish_group(&mut staged, decision))
+    }
+
+    fn validate(&mut self, frame: &Frame<'a>, word: &[u8]) -> Result<(), Error> {
+        if !bounds::nul_free(word) {
+            return Err(frame
+                .context(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "replacement argument contains a NUL byte",
+                ))
+                .into());
+        }
+        self.syntax
+            .validate_replacement(word)
+            .map_err(|e| frame.context(e).into())
+    }
+
+    fn replace(&self, frame: &mut Frame<'a>, index: usize, word: Argument) {
+        replay::replace_word(frame.args.to_mut(), index, word);
+    }
+
+    fn base<'w>(frame: &'w Frame<'a>) -> Option<&'w [u8]> {
+        let base = if S::FILE_RELATIVE {
+            frame.source.as_deref().and_then(Path::parent)
         } else {
             None
         };
-        let mut edited = false;
-        let mut invalid_rebase = false;
-        let mut index = 0;
-        let context = |error| match source {
-            Some(path) => file_error(path, error),
-            None => error,
-        };
-        while index < args.len() {
-            let checkpoint = self.files.len();
-            let (word, edited_arg) = {
-                let tail = &args[index..];
-                let group = self.syntax.next_in(tail, source).map_err(context)?;
-                if group.words == 0 || group.words > tail.len() {
-                    return Err(io::Error::other("invalid response-file argument group").into());
-                }
-                index += group.words;
-                let ordinary = matches!(&group.kind, Kind::Word(_));
-                let replacement = match group.kind {
-                    Kind::Word(word) => (self.edit)(word, &mut self.files)?
-                        .continue_value()
-                        .ok_or(Error::Stopped)?
-                        .map(|word| (word, true)),
-                    Kind::Files { paths, separator } => self.walk_paths(
-                        paths,
-                        separator,
-                        include_base,
-                        depth + 1,
-                        &mut invalid_rebase,
-                    )?,
-                };
-                let Some((value, edited_arg)) = replacement else {
-                    self.files.truncate(checkpoint);
-                    continue;
-                };
-                let word = if group.prefix.is_empty() {
-                    value
-                } else {
-                    [group.prefix, &value].concat()
-                };
-                if ordinary {
-                    if word.contains(&0) {
-                        return Err(context(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "replacement argument contains a NUL byte",
-                        ))
-                        .into());
-                    }
-                    self.syntax.validate_replacement(&word).map_err(context)?;
-                }
-                (word, edited_arg)
-            };
-            args.to_mut()[index - 1] = word;
-            edited |= edited_arg;
-        }
-        if edited && invalid_rebase {
-            return Err(context(unrepresentable_include()).into());
-        }
-        Ok(edited.then(|| args.into_owned()))
+        base.map(|dir| dir.as_os_str().as_bytes())
     }
 
-    fn walk_paths(
+    fn replaying(&self, _frame: &Frame<'a>) -> bool {
+        self.replay
+    }
+
+    fn depth_error(&mut self, path: &[u8]) -> Error {
+        file_error(
+            Path::new(OsStr::from_bytes(path)),
+            io::Error::other("options files are nested too deeply"),
+        )
+        .into()
+    }
+
+    fn load(
         &mut self,
-        paths: &[u8],
-        separator: Option<u8>,
-        include_base: Option<&Path>,
-        depth: usize,
-        invalid_rebase: &mut bool,
-    ) -> Result<Option<(Argument, bool)>, Error> {
-        let mut edited = false;
-        let mut replacement = ByteEdits::new(paths);
-        for field in paths
-            .split(|&b| Some(b) == separator)
-            .filter(|field| !field.is_empty())
-        {
-            let path = Path::new(OsStr::from_bytes(field));
-            let rebased = include_base
-                .filter(|_| path.is_relative())
-                .map(|base| base.join(path));
-            let staged = self.walk_file(rebased.as_deref().unwrap_or(path), depth)?;
-            let replaced = staged.is_some();
-            edited |= replaced;
-            if !self.replay {
-                continue;
-            }
-            let Some(value) =
-                staged.or_else(|| rebased.map(|path| path.into_os_string().into_vec()))
-            else {
-                continue;
-            };
-            if separator.is_some_and(|separator| value.contains(&separator)) {
-                if replaced {
-                    return Err(unrepresentable_include().into());
-                }
-                // The original spelling remains usable unless this file moves.
-                *invalid_rebase = true;
-                continue;
-            }
-            let range = paths.subslice_range(field).expect("field from split");
-            replacement.replace(range, &value);
-        }
-        Ok(replacement.finish().map(|value| (value, edited)))
+        _parent: &Frame<'a>,
+        _group: usize,
+        _start: usize,
+        spelling: &[u8],
+    ) -> Result<Frame<'a>, Error> {
+        let (path, words) = load::run(
+            &mut RegularInput,
+            &mut LoadGrammar(&self.syntax),
+            spelling,
+            S::FILE_RELATIVE,
+            &mut self.limits.bytes,
+        )?;
+        Ok(Frame {
+            args: Cow::Owned(words),
+            source: Some(OsString::from_vec(path).into()),
+        })
     }
 
-    fn walk_file(&mut self, path: &Path, depth: usize) -> Result<Option<Argument>, Error> {
-        if depth > usize::from(self.limits.depth) {
-            return Err(file_error(
-                path,
-                io::Error::other("options files are nested too deeply"),
+    fn stage(&mut self, frame: Frame<'a>, _depth: u8) -> Result<Argument, Error> {
+        self.files
+            .stage_encoded(
+                S::STAGED_NAME,
+                &frame.args,
+                |word| self.syntax.can_encode(word),
+                |words| self.syntax.encode(words),
             )
-            .into());
-        }
-        let absolute_path;
-        let path = if S::FILE_RELATIVE && path.is_relative() {
-            absolute_path = absolute(path).map_err(|error| file_error(path, error))?;
-            absolute_path.as_path()
-        } else {
-            path
-        };
-        let context = |error| file_error(path, error);
-        let contents = read_regular(path.as_os_str(), &mut self.limits.bytes).map_err(context)?;
-        let mut words = self.syntax.decode(&contents).map_err(context)?;
-        drop(contents);
-        self.syntax
-            .prepare_file(path, &mut words)
-            .map_err(context)?;
-        let Some(words) = self.walk(Cow::Owned(words), Some(path), depth)? else {
-            return Ok(None);
-        };
-        if words.iter().any(|word| !self.syntax.can_encode(word)) {
-            return Err(context(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "cannot represent a rewritten argument in the response file",
-            ))
-            .into());
-        }
-        let contents = self.syntax.encode(&words);
-        Ok(Some(
-            self.files
-                .stage(S::STAGED_NAME, &contents)
-                .map_err(context)?,
-        ))
+            .map_err(|e| frame.context(e))?
+            .ok_or_else(|| {
+                frame
+                    .context(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "cannot represent a rewritten argument in the response file",
+                    ))
+                    .into()
+            })
+    }
+
+    fn invalid_path(&mut self) -> Error {
+        unrepresentable_include().into()
+    }
+    fn invalid_frame(&mut self, frame: &Frame<'a>) -> Error {
+        frame.context(unrepresentable_include()).into()
+    }
+}
+
+struct LoadGrammar<'a, S>(&'a S);
+
+impl<S: Syntax> load::Grammar for LoadGrammar<'_, S> {
+    type Error = io::Error;
+
+    fn absolute(&mut self, spelling: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(absolute(OsStr::from_bytes(spelling))?
+            .into_os_string()
+            .into_vec())
+    }
+
+    fn decode(&mut self, bytes: &[u8]) -> io::Result<Arguments> {
+        self.0.decode(bytes)
+    }
+
+    fn prepare(&mut self, path: &[u8], words: &mut [Argument]) -> io::Result<()> {
+        self.0
+            .prepare_file(Path::new(OsStr::from_bytes(path)), words)
+    }
+
+    fn context(&mut self, path: &[u8], error: io::Error) -> io::Error {
+        file_error(Path::new(OsStr::from_bytes(path)), error)
     }
 }
 

@@ -3,6 +3,10 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     flake-parts = {
       url = "github:hercules-ci/flake-parts";
       inputs.nixpkgs-lib.follows = "nixpkgs";
@@ -38,6 +42,17 @@
           ...
         }:
         let
+          proofChecks = import ./nix/proof.nix {
+            inherit pkgs;
+            inherit (pkgs.extend inputs.rust-overlay.overlays.default) rust-bin;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./proof
+                ./src
+              ];
+            };
+          };
           cargoArgs = {
             version = (lib.importTOML ./Cargo.toml).package.version;
             src = lib.fileset.toSource {
@@ -86,6 +101,7 @@
           };
 
           checks = {
+            inherit (proofChecks) verus kani;
             rust = pkgs.rustPlatform.buildRustPackage (
               cargoArgs
               // {
@@ -109,23 +125,32 @@
 
             process =
               let
+                examples = [
+                  "supervise"
+                  "contracts"
+                  "rewrite-ar"
+                  "rewrite-clang-config"
+                  "normalize-ar"
+                  "publish-output"
+                ];
                 supervisor = pkgs.rustPlatform.buildRustPackage (
                   cargoArgs
                   // {
                     pname = "tool-wrapper-supervisor-test";
-                    cargoBuildFlags = [
+                    buildFeatures = [ "publish" ];
+                    cargoBuildFlags = lib.concatMap (example: [
                       "--example"
-                      "supervise"
-                      "--example"
-                      "contracts"
-                    ];
+                      example
+                    ]) examples;
                     postPatch = ''
                       cp ${./nix/tests/contracts.rs} examples/contracts.rs
+                      mkdir -p examples/contracts
+                      cp ${./nix/tests/descriptor_hooks.rs} examples/contracts/descriptor_hooks.rs
                     '';
                     doCheck = false;
                     installPhase = ''
                       mkdir -p "$out/bin"
-                      for example in supervise contracts; do
+                      for example in ${lib.escapeShellArgs examples}; do
                         install "$(find target -path "*/release/examples/$example" -type f -print -quit)" "$out/bin/"
                       done
                     '';
@@ -139,6 +164,7 @@
                     pkgs.gnumake
                     pkgs.ninja
                     pkgs.python3
+                    pkgs.strace
                     config.packages.install-adjacent-wrapper-hook
                   ];
                 }
@@ -151,6 +177,12 @@
                   fi
                   source ${./nix/tests/install-adjacent-wrapper.sh} "$wrapper" ${pkgs.runtimeShell}
                   python3 ${./nix/tests/supervision.py} ${supervisor}/bin/supervise ${pkgs.runtimeShell} "$wrapper" ${supervisor}/bin/contracts
+                  python3 ${./nix/tests/process_lifecycle.py} ${supervisor}/bin/contracts
+                  python3 ${./nix/tests/descriptor_effects.py} ${supervisor}/bin/contracts
+                  python3 ${./nix/tests/startup_hooks.py} "$wrapper" ${supervisor}/bin/contracts
+                  python3 ${./nix/tests/response.py} ${supervisor}/bin/rewrite-ar ${pkgs.binutils-unwrapped}/bin/ar
+                  python3 ${./nix/tests/producer_effects.py} ${supervisor}/bin/normalize-ar ${supervisor}/bin/publish-output
+                  python3 ${./nix/tests/clang_config.py} ${supervisor}/bin/rewrite-clang-config ${pkgs.llvmPackages.clang-unwrapped}/bin/clang
                   ${supervisor}/bin/contracts 2>&-
                   touch "$out"
                 '';

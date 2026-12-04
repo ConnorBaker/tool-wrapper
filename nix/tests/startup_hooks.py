@@ -1,0 +1,108 @@
+"""Exercise the ELF initializer and the caller-state hook across real execs."""
+
+import errno
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+
+def inherited_states(shim, probe, directory):
+    wrapper = directory / "tool"
+    shutil.copyfile(shim, wrapper)
+    wrapper.chmod(0o755)
+    (directory / ".tool-wrapped").symlink_to(probe)
+    for mask in range(16):
+        def prepare():
+            for fd in range(3):
+                if mask & (1 << fd):
+                    os.close(fd)
+            signal.signal(signal.SIGPIPE, signal.SIG_IGN if mask & 8 else signal.SIG_DFL)
+
+        # First observe the constructor alone, then the packaged shim's whole
+        # capture/restore/exec path. Exit status works with every stdio slot closed.
+        for command in (probe, wrapper):
+            status = subprocess.run(
+                [command, "captured-state", "_"], preexec_fn=prepare,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=10,
+            ).returncode
+            assert status == 16 + mask, (command, mask, status)
+
+
+def hook_errors(probe, directory):
+    path = directory / "syscalls"
+
+    def trace(*faults, already_closed=False):
+        argv = ["strace", "-qq", "-e", "trace=fcntl,rt_sigaction,close,execve", "-o", path]
+        for fault in faults:
+            argv.extend(["-e", "inject=" + fault])
+        # Python ignores SIGPIPE. Pass that disposition through strace.
+        argv.extend([probe, "restore-caller", probe])
+        if already_closed:
+            argv.append("already-closed")
+        status = subprocess.run(
+            argv, restore_signals=False, timeout=10,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        ).returncode
+        lines = path.read_text().splitlines()
+        execs = [i for i, line in enumerate(lines) if line.startswith("execve(")]
+        assert len(execs) in (1, 2), lines
+        return status, lines[execs[0] + 1:execs[1] if len(execs) == 2 else None], len(execs)
+
+    def ordinal(lines, prefix):
+        calls = [s for s in lines if s.startswith(prefix.split("(")[0] + "(")]
+        return next(i for i, s in enumerate(calls, 1) if s.startswith(prefix))
+
+    status, lines, execs = trace()
+    assert (status, execs) == (24, 2), lines
+    fd = ordinal(lines, "fcntl(1, F_GETFD)")
+    pipe = ordinal(lines, "rt_sigaction(SIGPIPE, NULL")
+    for call, start, prefix in [
+        ("fcntl", fd, "fcntl(1, F_GETFD)"),
+        ("rt_sigaction", pipe, "rt_sigaction(SIGPIPE, NULL"),
+    ]:
+        status, lines, execs = trace(f"{call}:error=EINTR:when={start}")
+        first = next(i for i, s in enumerate(lines) if s.startswith(prefix))
+        assert (status, execs) == (24, 2) and "EINTR" in lines[first], lines
+        assert lines[first + 1].startswith(prefix) and "(INJECTED)" not in lines[first + 1], lines
+
+    status, lines, execs = trace(f"rt_sigaction:error=EACCES:when={pipe}")
+    assert (status, execs) == (16, 2), lines  # A terminal query failure clears the ignored bit.
+
+    # Terminal F_GETFD failures cause both slots to be closed before restoring SIGPIPE.
+    closed = f"fcntl:error=EPERM:when={fd}..{fd + 1}"
+    status, lines, execs = trace(closed)
+    assert (status, execs) == (30, 2), lines
+    close = ordinal(lines, "close(1)")
+    start = next(i for i, s in enumerate(lines) if s.startswith("close(1)"))
+    assert lines[start + 1].startswith("close(2)"), lines
+    ignore = "rt_sigaction(SIGPIPE, {sa_handler=SIG_IGN"
+    assert lines[start + 2].startswith(ignore), lines
+    action = sum(s.startswith("rt_sigaction(") for s in lines[:start + 3])
+    for error in ("EPERM", "EINTR"):
+        status, lines, execs = trace(closed, f"close:error={error}:when={close}")
+        assert (status, execs) == (64 + getattr(errno, error), 1), lines
+        first = next(i for i, s in enumerate(lines) if s.startswith("close(1)"))
+        assert error in lines[first], lines
+        assert not any(s.startswith(("close(1)", "close(2)", ignore)) for s in lines[first + 1:]), lines
+
+    # Use the observed ordinal, since libc and Rust also install signal actions.
+    status, lines, execs = trace(closed, f"rt_sigaction:error=EIO:when={action}")
+    assert (status, execs) == (64 + errno.EIO, 1), lines
+    assert any(s.startswith(ignore) and "EIO" in s for s in lines[start:]), lines
+
+    # Close stderr before the restore hook runs. Its second close gets a real EBADF.
+    status, lines, execs = trace(closed, already_closed=True)
+    assert (status, execs) == (30, 2), lines
+    assert any(s.startswith("close(2)") and "EBADF" in s and "(INJECTED)" not in s for s in lines), lines
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = Path(sys.argv[2]).resolve()
+        inherited_states(sys.argv[1], probe, Path(tmp))
+        hook_errors(probe, Path(tmp))

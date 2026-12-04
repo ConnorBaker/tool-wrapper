@@ -12,7 +12,11 @@ executable on aarch64 or x86-64 Linux.
 
 Use `nix develop` for the Rust toolchain and Git hooks, `nix fmt` for Nix
 and Rust formatting, and `nix flake check` for Nix lints, wrapper tests,
-Clippy across all feature configurations, and rustdoc with warnings denied.
+Clippy across all feature configurations, rustdoc with warnings denied,
+Verus proofs, and Kani model checking of Linux wait-status decoding,
+signal setup, receipt and restoration, wrapper exit behavior, command and response-file ownership,
+file coordinates, and selected operations in the pinned `object` and `rustix` crates.
+The [verification inventory](./docs/verification.md#work-status-and-next-steps) links each application property to its proof, native checks and open assumptions.
 The Rust check requires public API docs, including error and panic contracts,
 and checks for unused dependencies on the library target.
 
@@ -38,7 +42,7 @@ tool-wrapper = { path = "../tool-wrapper", features = ["wrapper"] }
 ```
 
 Call [`wrap_tool!`](./src/lib.rs) in the adapter's entry point and choose
-`Tool::exec`, `Tool::run`, or `Tool::edit_output` according to what the tool
+`Tool::exec`, `Tool::run_command`, or `Tool::edit_output` according to what the tool
 needs. The [wrapper guide](./docs/wrappers.md) covers process semantics and
 the Nix setup hook for installing shims.
 
@@ -62,3 +66,12 @@ Run these on Linux.
 cargo test --locked --lib
 cargo test --locked --all-features --all-targets
 ```
+
+The proof checks exercise production Rust and run on both Linux systems
+supported by the flake. The inventory covers the shipped pass-through binary,
+supervised commands, response files, descriptor ownership and file edits.
+It links each guarantee to its proof or native fixture and names the remaining
+runtime and vendor assumptions.
+[Work status and next steps](./docs/verification.md#work-status-and-next-steps)
+[Process lifecycle coverage](./docs/verification.md#process-lifecycle)
+[Proof scope and commands](./docs/verification.md)

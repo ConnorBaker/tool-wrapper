@@ -1,10 +1,13 @@
 use super::*;
-use crate::files::{anonymous_input, descriptor_path};
+use crate::files::{anonymous_file, descriptor_path, read_regular};
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 
 fn response(text: &[u8]) -> File {
-    anonymous_input(c"test-response", text).unwrap()
+    use std::os::unix::fs::FileExt;
+    let file = anonymous_file(c"test-response").unwrap();
+    file.write_all_at(text, 0).unwrap();
+    file
 }
 
 fn reference(file: &File) -> Argument {
@@ -16,13 +19,31 @@ fn arguments(file: &[u8]) -> Arguments {
         .unwrap()
 }
 
-fn replace_test_word()
--> impl FnMut(&[u8], &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>> {
-    |word, _| {
+fn included_args(reference: &[u8]) -> Arguments {
+    arguments(reference.strip_prefix(b"@").unwrap())
+}
+
+fn visited_words(
+    args: &[Argument],
+    syntax: impl for<'a> Syntax<Word<'a> = &'a [u8]>,
+) -> io::Result<Arguments> {
+    let mut words = Arguments::new();
+    visit(args, syntax, Limits::default(), |word| {
+        words.push(word.to_vec())
+    })?;
+    Ok(words)
+}
+
+fn replace_test_word(
+    args: &[Argument],
+    syntax: impl for<'a> Syntax<Word<'a> = &'a [u8]>,
+    limits: Limits,
+) -> io::Result<Option<PreparedArgs>> {
+    rewrite_until(args, syntax, limits, |word, _| {
         Ok(ControlFlow::Continue(
             (word == b"replace").then(|| b"new \"value\"".to_vec()),
         ))
-    }
+    })
 }
 
 #[test]
@@ -52,6 +73,80 @@ fn inspection_requires_length_and_eof_readers_to_agree() {
 }
 
 #[test]
+fn repeated_includes_spend_bytes_but_start_at_the_same_depth() {
+    let leaf = response(b"word");
+    let index = reference(&leaf);
+    let nested = response(&index);
+    let args = [reference(&nested), reference(&nested)];
+    let bytes = 2 * (index.len() + b"word".len());
+
+    let mut seen = 0;
+    visit(&args, Gnu, Limits { depth: 2, bytes }, |word| {
+        assert_eq!(word, b"word");
+        seen += 1;
+    })
+    .unwrap();
+    assert_eq!(seen, 2);
+
+    let mut seen = 0;
+    let error = visit(
+        &args,
+        Gnu,
+        Limits {
+            depth: 2,
+            bytes: bytes - 1,
+        },
+        |_| seen += 1,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    assert_eq!(seen, 1);
+
+    let error = visit(&args, Gnu, Limits { depth: 1, bytes }, |_| {
+        panic!("visited beyond the depth limit")
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("nested too deeply"));
+}
+
+#[test]
+fn rejects_invalid_group_sizes_after_a_valid_word() {
+    struct GroupSize(usize);
+
+    impl Syntax for GroupSize {
+        type Word<'a> = &'a [u8];
+        const STAGED_NAME: &'static CStr = Gnu::STAGED_NAME;
+
+        fn next<'a>(&self, words: &'a [Argument]) -> io::Result<Group<'a, Self::Word<'a>>> {
+            let mut group = Gnu.next(words)?;
+            if words[0] == b"invalid" {
+                group.words = self.0;
+            }
+            Ok(group)
+        }
+
+        fn decode(&self, contents: &[u8]) -> io::Result<Arguments> {
+            Gnu.decode(contents)
+        }
+
+        fn encode(&self, words: &[Argument]) -> Vec<u8> {
+            Gnu.encode(words)
+        }
+    }
+
+    for size in [0, 2, usize::MAX] {
+        let args = [b"valid".to_vec(), b"invalid".to_vec()];
+        let mut visited = Vec::new();
+        let error = visit(&args, GroupSize(size), Limits::default(), |word| {
+            visited.push(word.to_vec())
+        })
+        .unwrap_err();
+        assert_eq!(visited, [b"valid"]);
+        assert_eq!(error.to_string(), "invalid response-file argument group");
+    }
+}
+
+#[test]
 fn groups_inline_and_separate_option_operands() {
     let classify = |name: &[u8], _: Option<&[u8]>| {
         Ok(match name {
@@ -62,19 +157,13 @@ fn groups_inline_and_separate_option_operands() {
             _ => OptionKind::Plain,
         })
     };
+    let inline = [b"--output=raw\xff=a".to_vec()];
+    let separate = [b"--output".to_vec(), b"raw\xff=a".to_vec()];
     for (words, expected_prefix, expected_count) in [
-        (
-            vec![b"--output=raw\xff=a".to_vec()],
-            b"--output=".as_slice(),
-            1,
-        ),
-        (
-            vec![b"--output".to_vec(), b"raw\xff=a".to_vec()],
-            b"".as_slice(),
-            2,
-        ),
+        (inline.as_slice(), b"--output=".as_slice(), 1),
+        (separate.as_slice(), b"".as_slice(), 2),
     ] {
-        let group = option_group(&words, classify).unwrap();
+        let group = option_group(words, classify).unwrap();
         assert_eq!(
             (group.prefix, group.words),
             (expected_prefix, expected_count)
@@ -117,20 +206,15 @@ fn groups_inline_and_separate_option_operands() {
 }
 
 #[test]
-fn replays_changed_ancestors_and_keeps_sibling_files() {
+fn replays_changed_ancestors_and_keeps_sibling_files() -> io::Result<()> {
     let inner = response(b"replace 'opaque # value' raw-\xff");
     let sibling = response(b"unchanged");
     let inner_arg = reference(&inner);
     let sibling_arg = reference(&sibling);
     let outer = response(&[&inner_arg[..], b" ", &sibling_arg].concat());
     let args = vec![b"before".to_vec(), reference(&outer), b"after".to_vec()];
-    let mut visited = Vec::new();
-    visit(&args, Gnu, Limits::default(), |word| {
-        visited.push(word.to_vec());
-    })
-    .unwrap();
     assert_eq!(
-        visited,
+        visited_words(&args, Gnu)?,
         [
             b"before".as_slice(),
             b"replace",
@@ -141,20 +225,48 @@ fn replays_changed_ancestors_and_keeps_sibling_files() {
         ]
     );
 
-    let prepared = rewrite_until(&args, Gnu, Limits::default(), replace_test_word())
-        .unwrap()
-        .unwrap();
+    let prepared = replace_test_word(&args, Gnu, Limits::default())?.unwrap();
     let replayed = &prepared.args;
     assert_eq!((&replayed[0], &replayed[2]), (&args[0], &args[2]));
     assert_ne!(replayed[1], args[1]);
-    let outer_words = arguments(replayed[1].strip_prefix(b"@").unwrap());
+    let outer_words = included_args(&replayed[1]);
     assert_eq!(outer_words[1], sibling_arg);
     assert_ne!(outer_words[0], inner_arg);
     assert_eq!(
-        arguments(outer_words[0].strip_prefix(b"@").unwrap()),
+        included_args(&outer_words[0]),
         [b"new \"value\"".as_slice(), b"opaque # value", b"raw-\xff"]
     );
     assert_eq!(arguments(descriptor_path(&inner).as_bytes())[0], b"replace");
+    Ok(())
+}
+
+#[test]
+fn repeated_gnu_includes_keep_each_rewritten_image() -> io::Result<()> {
+    let input = response(b"edit '' unchanged");
+    let include = reference(&input);
+    let expected = [b"first \"argument".as_slice(), b"second-\xff"];
+    let mut replacements = expected.into_iter();
+    let prepared = rewrite(
+        &[include.clone(), include],
+        Gnu,
+        Limits::default(),
+        |word, _| {
+            Ok(if word == b"edit" {
+                replacements.next().map(<[u8]>::to_vec)
+            } else {
+                None
+            })
+        },
+    )?
+    .unwrap();
+    assert!(replacements.next().is_none());
+    assert_eq!(prepared.inputs.len(), 2);
+    assert_ne!(prepared.args[0], prepared.args[1]);
+    drop(input);
+    for (arg, expected) in prepared.args.iter().zip(expected) {
+        assert_eq!(included_args(arg), [expected, b"", b"unchanged"]);
+    }
+    Ok(())
 }
 
 #[test]
@@ -163,19 +275,20 @@ fn preserves_list_separators_and_untouched_paths() {
     let sibling = response(b"unchanged");
     let sibling_path = descriptor_path(&sibling);
     let paths = format!(",{sibling_path},,{},,", descriptor_path(&inner));
-    let mut walker = Walker {
-        syntax: Gnu,
-        replay: true,
-        limits: Limits::default(),
-        edit: replace_test_word(),
-        files: InputFiles::default(),
-    };
-    let (replayed, edited) = walker
-        .walk_paths(paths.as_bytes(), Some(b','), None, 1, &mut false)
+    let parent = response(format!("@{paths}").as_bytes());
+    let prepared = replace_test_word(
+        &[reference(&parent)],
+        FileRelative(Some(b',')),
+        Limits::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let words = included_args(&prepared.args[0]);
+    let paths: Vec<_> = words[0]
+        .strip_prefix(b"@")
         .unwrap()
-        .unwrap();
-    assert!(edited);
-    let paths: Vec<_> = replayed.split(|&b| b == b',').collect();
+        .split(|&b| b == b',')
+        .collect();
     assert_eq!(&paths[..3], &[b"".as_slice(), sibling_path.as_bytes(), b""]);
     assert_eq!(&paths[4..], &[b"".as_slice(), b""]);
     assert_eq!(arguments(paths[3]), [b"new \"value\"".as_slice()]);
@@ -189,9 +302,7 @@ fn rewrite_reports_inspection_and_edit_errors() {
         bytes: 0,
         ..Limits::default()
     };
-    let error = rewrite_until(&args, Gnu, no_bytes, replace_test_word())
-        .err()
-        .unwrap();
+    let error = replace_test_word(&args, Gnu, no_bytes).err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
     assert!(error.to_string().contains(&descriptor_path(&inner)));
     let error = rewrite(&args, Gnu, Limits::default(), |_, _| {
@@ -212,7 +323,7 @@ fn rewrite_reports_inspection_and_edit_errors() {
             .to_string()
             .contains("options files are nested too deeply")
     );
-    let error = rewrite_until(&malformed_args, Gnu, Limits::default(), replace_test_word())
+    let error = replace_test_word(&malformed_args, Gnu, Limits::default())
         .err()
         .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -259,7 +370,7 @@ fn replacements_keep_their_word_role_in_argv_and_response_files() {
             .unwrap()
             .unwrap();
             let words = if nested {
-                arguments(prepared.args[0].strip_prefix(b"@").unwrap())
+                included_args(&prepared.args[0])
             } else {
                 prepared.args
             };
@@ -283,6 +394,24 @@ fn discards_inputs_staged_by_rejected_edits() {
         b"keep"
     );
     assert_eq!(prepared.inputs.len(), 1);
+}
+
+#[test]
+fn later_edits_cannot_clear_earlier_staged_inputs() -> io::Result<()> {
+    let args = [b"first".to_vec(), b"second".to_vec()];
+    let prepared = rewrite(&args, Gnu, Limits::default(), |word, files| {
+        if word == b"second" {
+            *files = InputFiles::default();
+        }
+        files.stage(c"retained-edit", word).map(Some)
+    })?
+    .unwrap();
+
+    assert_eq!(prepared.args.len(), args.len());
+    for (path, expected) in prepared.args.iter().zip(&args) {
+        assert_eq!(&fs::read(OsStr::from_bytes(path))?, expected);
+    }
+    Ok(())
 }
 
 #[test]
@@ -325,7 +454,12 @@ fn gnu_quotes_round_trip_byte_words() {
         words,
         [b"empty=".as_slice(), b"", b"a", b"b", b"raw-\xff", b"$\""]
     );
-    assert_eq!(Gnu.decode(&Gnu.encode(&words)).unwrap(), words);
+    let encoded = Gnu.encode(&words);
+    assert_eq!(
+        encoded,
+        b"\"empty=\"\n\"\"\n\"a\"\n\"b\"\n\"raw-\xff\"\n\"$\\\"\"\n"
+    );
+    assert_eq!(Gnu.decode(&encoded).unwrap(), words);
     assert!(Gnu.decode(br"'escaped\quote'").is_err());
 }
 
@@ -378,18 +512,13 @@ fn rebases_unchanged_relative_includes_only_when_replaying_an_edit() {
         .unwrap()
         .is_none()
     );
-    let prepared = rewrite_until(
-        &args,
-        FileRelative(None),
-        Limits::default(),
-        replace_test_word(),
-    )
-    .unwrap()
-    .unwrap();
-    let staged_words = arguments(&prepared.args[0][1..]);
+    let prepared = replace_test_word(&args, FileRelative(None), Limits::default())
+        .unwrap()
+        .unwrap();
+    let staged_words = included_args(&prepared.args[0]);
     assert_eq!(staged_words[1][1..], *unchanged_path.as_bytes());
     assert_eq!(
-        arguments(&staged_words[0][1..]),
+        included_args(&staged_words[0]),
         [b"new \"value\"".as_slice()]
     );
 }
@@ -423,6 +552,159 @@ fn validates_relative_list_rebases_only_when_replaying() -> io::Result<()> {
             Ok((word == b"leaf").then(|| b"edited".to_vec()))
         })?
         .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn nested_gnu_walks_match_the_depth_first_prefix_at_every_stop() -> io::Result<()> {
+    // The oracle lists effective words directly. The walker sees only byte argv
+    // and real files, including repeated reads of one shared descendant.
+    let leaf = response(b"\"\" \"\xff\"");
+    let mut branch = vec![b"before".to_vec(), reference(&leaf), b"after".to_vec()];
+    let first = response(&Gnu.encode(&branch));
+    branch.reverse();
+    let last = response(&Gnu.encode(&branch));
+    let empty = response(b"");
+    let malformed = response(b"bad\0file");
+    let cases: [(Argument, Option<&[&[u8]]>); 5] = [
+        (b"arg".to_vec(), Some(&[b"arg"])),
+        (reference(&empty), Some(&[])),
+        (
+            reference(&first),
+            Some(&[b"before", b"", b"\xff", b"after"]),
+        ),
+        (reference(&last), Some(&[b"after", b"", b"\xff", b"before"])),
+        (reference(&malformed), None),
+    ];
+    for (a, first_words) in &cases {
+        for (b, second_words) in &cases {
+            let args = [a.clone(), b.clone(), b"tail".to_vec()];
+            let groups = [*first_words, *second_words, Some(&[b"tail".as_slice()][..])];
+            let complete = groups.iter().all(Option::is_some);
+            let expected: Vec<_> = groups
+                .into_iter()
+                .map_while(|words| words)
+                .flatten()
+                .copied()
+                .collect();
+            for limit in 1..=expected.len() + 1 {
+                let prefix = &expected[..limit.min(expected.len())];
+                let stopped = limit <= expected.len();
+                let mut seen = Arguments::new();
+                let record = |seen: &mut Arguments, word: &[u8]| {
+                    seen.push(word.to_vec());
+                    if seen.len() == limit {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                };
+                let result = visit_until(&args, Gnu, Limits::default(), |word| {
+                    record(&mut seen, word)
+                });
+                assert_eq!(seen, prefix);
+                if stopped || complete {
+                    assert_eq!(result?.is_break(), stopped);
+                } else {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                }
+
+                seen.clear();
+                let result = rewrite_until(&args, Gnu, Limits::default(), |word, _| {
+                    Ok(record(&mut seen, word).map_continue(|()| Some([b"+", word].concat())))
+                });
+                assert_eq!(seen, prefix);
+                if stopped {
+                    assert!(result?.is_none());
+                } else if complete {
+                    let edited = result?.expect("the final word always changes");
+                    let wanted: Arguments = expected.iter().map(|w| [b"+", *w].concat()).collect();
+                    assert_eq!(visited_words(&edited.args, Gnu)?, wanted);
+                } else {
+                    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn relocated_include_preserves_symlink_then_parent_resolution() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    fs::create_dir_all(dir.join("target/sub"))?;
+    std::os::unix::fs::symlink("target/sub", dir.join("link"))?;
+    fs::write(dir.join("leaf"), b"lexical")?;
+    fs::write(dir.join("target/leaf"), b"resolved")?;
+    let root = dir.join("root");
+    fs::write(&root, b"@link/../leaf replace")?;
+    let args = [[b"@", root.as_os_str().as_bytes()].concat()];
+    let prepared = replace_test_word(&args, FileRelative(None), Limits::default())?
+        .expect("editing the second argument stages the parent file");
+    assert_eq!(
+        visited_words(&prepared.args, FileRelative(None))?,
+        [b"resolved".as_slice(), b"new \"value\""]
+    );
+    Ok(())
+}
+
+#[test]
+fn include_closes_before_decode_and_charges_before_prepare_errors() -> io::Result<()> {
+    struct Reject<'a>(&'a Path);
+
+    impl Syntax for Reject<'_> {
+        type Word<'a> = &'a [u8];
+        const STAGED_NAME: &'static CStr = c"include-load";
+
+        fn next<'a>(&self, words: &'a [Argument]) -> io::Result<Group<'a, Self::Word<'a>>> {
+            Gnu.next(words)
+        }
+
+        fn decode(&self, bytes: &[u8]) -> io::Result<Arguments> {
+            assert_eq!(bytes, b"'word with spaces'");
+            for entry in fs::read_dir("/proc/self/fd")? {
+                assert!(!fs::read_link(entry?.path()).is_ok_and(|path| path == self.0));
+            }
+            Gnu.decode(bytes)
+        }
+
+        fn prepare_file(&self, source: &Path, words: &mut [Argument]) -> io::Result<()> {
+            assert_eq!(source, self.0);
+            assert_eq!(words, [b"word with spaces"]);
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "injected prepare error",
+            ))
+        }
+
+        fn encode(&self, words: &[Argument]) -> Vec<u8> {
+            Gnu.encode(words)
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("included");
+    let input = b"'word with spaces'";
+    fs::write(&path, input)?;
+    let mut remaining = input.len() + 7;
+    let result = load::run(
+        &mut RegularInput,
+        &mut LoadGrammar(&Reject(&path)),
+        path.as_os_str().as_bytes(),
+        true,
+        &mut remaining,
+    );
+    let error = result.unwrap_err();
+    assert_eq!(remaining, 7);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "response file {}: injected prepare error",
+            quoted_path(&path)
+        )
     );
     Ok(())
 }

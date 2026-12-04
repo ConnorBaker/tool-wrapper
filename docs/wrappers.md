@@ -45,7 +45,7 @@ Choose the launch and editing APIs according to the tool's policy.
 | Use case | Adapter call site |
 | --- | --- |
 | Pass the caller's arguments through | Call `tool.forward()`. See the [pass-through shim](../src/bin/tool-wrapper.rs). |
-| Wait and relay exit status | Call `tool.supervise()` with the current arguments. Use `Tool::run` when the adapter needs to configure the command or manage a scratch lease. |
+| Wait and relay exit status | Call `tool.supervise()` with the current arguments. Use `Tool::run_command` to inspect the outcome of a configured command or pass a scratch lease. |
 | Run custom post-processing after a successful exit | Call `Tool::run_then` with the configured command, optional scratch directory, and callback. |
 | Inspect or rewrite nested response files | Use `response::visit` or `response::rewrite` with the tool's grammar. See the [GNU ar response-file example](../examples/rewrite-ar.rs). |
 | Supply rewritten inputs | Stage bytes with `InputFiles::stage`, attach the descriptors to the argument list with `PreparedArgs`, then launch. See the [staged input example](../examples/stage-input.rs). |
@@ -105,8 +105,10 @@ Inspection requires a regular file whose seekable length agrees with a read
 to EOF. Some generated files give different arguments to length-based and
 streaming response readers.
 A rejected edit releases the descriptors it staged. Prepared commands retain
-their staged inputs and pass those descriptors to the tool and its descendants.
-Other commands close the staged descriptors on exec.
+their staged inputs even after the originating `Tool` is dropped. They can
+be launched repeatedly and pass those descriptors to the tool and its descendants.
+Other commands close the staged descriptors on exec. Staging reserves a
+descriptor above stderr, even when a standard stream is closed.
 
 Use `response::visit_until` or `response::rewrite_until` when a tool option
 bypasses the adapter's work. The callback can return `ControlFlow::Break(())`
@@ -118,8 +120,8 @@ and prepared in full before its first callback, so malformed syntax later in
 that file can still cause an error before the callback runs.
 
 For other byte-oriented formats, `quoting::split_words` exposes the scanner
-used by the GNU response parser. The format supplies its quote
-characters and the rule for whether to retain, drop, or reject escaped bytes.
+used by the GNU response parser. The format supplies its unquoted separator
+bytes, quote characters and the rule for whether to retain, drop, or reject escaped bytes.
 `quoting::push_double_quoted` appends one escaped word to an existing buffer.
 
 The core provides `Gnu` for libiberty-style `@file` arguments. It rejects
@@ -167,7 +169,23 @@ printf 'WRAPPER_DEMO\n' |
   (cd "$demo" && ./clang --no-default-config --config=./config/root.cfg -E -P -x c -)
 ```
 
-The demo prints `1` because only the nested config's macro definition is edited.
+The shim changes each complete config word `-DWRAPPER_DEMO=0` to
+`-DWRAPPER_DEMO=1`. The demo therefore prints `1`. Its Unix config subset
+uses one line at a time, GNU word quoting, whole-line comments and relative
+`@path` includes. An option such as `-include '<CFGDIR>/my header.h'` refers
+to the directory of the file containing that option, even when an edit
+stages that file or one of its parents.
+
+The Linux `process` check compares preprocessor output byte for byte with
+direct Clang using a manually edited config. It exercises two original
+config directories, a nested include that stays on disk, quoted words with
+spaces, a command-line macro, and the case where the edit is unnecessary.
+For a backslash-newline continuation accepted by direct Clang, the shim
+must exit with status 1, report unsupported syntax and leave the requested
+output file absent. The comparison covers explicit config paths with
+default configs disabled. Named-config search, driver modes on other
+platforms and link-time options are outside its scope.
+[Linux Clang fixture](../nix/tests/clang_config.py)
 
 ## Atomic output publishing
 
@@ -181,10 +199,14 @@ subprocess is needed.
 
 Use this mode when replacing the destination inode and passing a different
 parent path to the tool fit the adapter's semantics. A tool that embeds its
-output directory can embed the staging path. The destination parent must
-remain stable. Concurrent successful publishers replace the destination in
-rename order. The file is synced before rename. The destination directory
-is outside the durability guarantee.
+output directory can embed the staging path. Keep the destination parent
+and the staged pathname stable, and finish writes before the editor returns.
+Concurrent successful publishers replace the destination in rename order.
+The file is synced before rename. The destination directory is outside the
+durability guarantee. A failure before rename prevents replacement by the
+wrapper. The result of an attempted rename follows the filesystem's error
+semantics, including ambiguous completion on NFS.
+[Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html)
 
 The [copy example](../examples/publish-output.rs) can publish a normalized GNU
 archive. Continue in the same demo directory after building the example.
@@ -202,38 +224,76 @@ Remove the temporary directory with `rm -r -- "$demo"` after the demos.
 
 ## Invocation semantics
 
+| What happened | What the caller observes |
+| --- | --- |
+| `Tool::exec` succeeds | The vendor replaces the wrapper at the same PID. The caller waits for the vendor directly. |
+| `Tool::exec` returns | Launch failed. The wrapper attempts cleanup and returns 127 to the adapter. Return it immediately. |
+| Lease attachment or the spawn protocol reports an error | `Tool::run_command` returns `Ok(RunOutcome::LaunchFailed(error))`. `supervise` and `run_then` attempt a diagnostic and return the integer 127. |
+| The vendor actually exits 127 | `run_command` returns `Ok(RunOutcome::Exited(status))` with code 127. Applications that distinguish these two outcomes should use this API. |
+| The vendor exits or dies by signal | `run_command` returns the direct child's terminal `ExitStatus` in `RunOutcome::Exited`. `supervise` and `exit_status` propagate a normal code unchanged. For signal death they attempt to re-raise the same signal, with numeric fallback `128 + signal` if execution continues. |
+| Supervision fails | `run_command`, `supervise` and `run_then` return an `io::Error`. After spawn the wrapper attempts direct-child cleanup and preserves the original error. |
+| The wrapper adapter returns to `wrapper_main` | `Ok(code)` supplies the low eight bits of the process exit code. Startup failure or an adapter `Err` produces a diagnostic attempt and status 1. |
+
+A child hook can terminate the child before exec. For example, a parent-PID
+mismatch ends the child with status 127. Its reaper observes a normal exit
+even though the vendor image never ran.
+
+The proof inventory identifies which steps are verified and which rely on Linux observations. [Process lifecycle coverage](./verification.md#process-lifecycle)
+
 - `Tool::command` prepares a command with the exact argument bytes and the
   caller's standard descriptor state. `Tool::command_from` also accepts
   iterators of borrowed byte slices, such as generated flags chained with the
   original arguments. Descriptors closed at wrapper startup stay closed in the
-  child even if the adapter configures redirection for them. `Tool::exec`
-  replaces the shim. If exec fails, return its status from the adapter since
+  child even if the adapter configures redirection for them. A close error
+  other than `EBADF` aborts the hook and prevents exec. `Tool::exec`
+  replaces the shim. If exec fails after enabling staged descriptors, it
+  attempts to restore close-on-exec on the descriptors captured by that
+  command before returning 127. Return its status from the adapter since
   the shim's pre-exec hooks may already have changed its process state. With
   ordinary invocation, the executable inherits the
   caller's `SIGCHLD` and `SIGPIPE` dispositions.
-- `Tool::run` waits while forwarding cancellation signals. A wrapper without
+- `Tool::run_command` waits while forwarding cancellation signals. A wrapper without
   a terminal job puts the child in a new process group and forwards signals to
   that group. It shares the caller's process group when the wrapper is the
   foreground job on its controlling terminal, or when it has a controlling
-  terminal and a standard stream that supports `tcgetpgrp`.
-  This lets the shell bring a background terminal job to the foreground. The
+  terminal and a standard stream that supports `tcgetpgrp`. Sharing requires
+  a positive process-group ID visible in the wrapper's PID namespace.
+  The supervisor applies this group choice to the supplied command, including
+  commands previously configured with `CommandExt::process_group`. This
+  lets the shell bring a background terminal job to the foreground. The
   wrapper mirrors a requested job-control stop when the child's wait status
   reports the same signal. A different stop or a continue clears the pending
-  request. Terminal signals reach the shared group directly.
-  The shim forwards signals sent to its own PID to the immediate child.
-  A signal sent explicitly to the shared foreground group can reach the child
-  directly and again through the shim.
-  The shim itself must be single-threaded and own child reaping. Callers can
+  request. In a shared group the shim relies on terminal group delivery for
+  kernel-originated `SIGINT`, `SIGQUIT`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU`.
+  A terminal hangup can target the session leader alone, so the shim forwards
+  kernel-originated `SIGHUP` and `SIGCONT` to the immediate child. If Linux
+  sent either to both processes, the child may receive it twice. An explicit
+  user signal to the shared group can likewise reach the child twice. The
+  shim repolls before forwarding a shared-group `SIGCONT` and skips a
+  userspace continue when it has no outstanding child stop.
+  [Linux terminal signals](https://codebrowser.dev/linux/linux/drivers/tty/tty_jobctrl.c.html#218)
+  The shim must be single-threaded, own direct-child reaping and be the
+  sole consumer of blocked `SIGCHLD` during supervision. Each synchronous
+  receive consumes a pending signal, including a notification about another
+  child. Restoring the caller's mask can deliver signals that are still
+  pending at that point. Callers can
   launch separate shim processes in parallel, and the wrapped tool can create
   its own threads and subprocesses. Supervision closes an implicit stdin
   pipe before waiting. Redirect stdout and stderr to a file or pass a pipe
-  writer with a concurrent reader. An implicit stdout or stderr pipe causes
-  supervision to kill and reap the direct child and return `InvalidInput`.
-  After cleanup,
+  writer with a concurrent reader. An implicit stdout or stderr pipe returns
+  `InvalidInput`. That rejection and other fatal supervision errors trigger
+  best-effort cleanup of the direct child. An `ECHILD` error ends supervision
+  immediately. Otherwise the wrapper probes the child, sends `SIGKILL` if the
+  child is still outstanding, and attempts to reap it after a successful kill
+  or `ESRCH`. Cleanup preserves the original error. Given a terminal status,
   `exit_status` returns the child's exit code or re-raises its terminating signal.
   The supervisor waits for the direct child. Descendants receive group signals
-  while they remain in the group. If the shim dies, Linux sends `SIGKILL` to
-  the direct child through its parent-death signal.
+  while they remain in the group. A caller-installed child hook or a vendor
+  that changes process groups can affect which processes receive a group
+  signal. Before exec, the direct child requests
+  `SIGKILL` on parent death and rechecks its parent PID. This protection
+  depends on the setting remaining in force. Linux clears it in forked
+  descendants and on certain privileged execs. [Linux parent-death signal](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html)
 - A process may hold a scratch-directory lease across exec. Another invocation
   can recover a marked scratch directory after a crash once holders of the
   earlier lease exit. `Tool::run_then` passes the lease to the child and drops
@@ -261,16 +321,22 @@ Remove the temporary directory with `rm -r -- "$demo"` after the demos.
   rename when the `publish` feature is enabled.
 - [`scratch`](../src/scratch.rs) provides stable identifiers and locked scratch
   directories. The caller selects a directory and passes its lease to
-  `Tool::run` when descendants need to retain the lock. Acquisition reports
+  `Tool::run_command` when descendants need to retain the lock. Acquisition reports
   why an unusable path could not be acquired.
 - [`artifact`](../src/artifact.rs) edits named, uncompressed, file-backed
   sections in little-endian ELF64 and normalizes
   regular and thin `ar` archive timestamps and ownership after validating the
-  member layout. These edits preserve offsets. `Artifact::rewrite` loads the
+  member layout. ELF edits reject selected sections that overlap ELF headers,
+  header tables, or another file-backed section. These edits preserve offsets. `Artifact::rewrite` loads the
   whole artifact and can resize a file in place or before atomic publication.
-  A rewrite of a borrowed buffer must preserve its length.
+  A rewrite of a borrowed buffer must preserve its length. For an open file,
+  use `Artifact::file(&file)?`. It records the descriptor’s length and rejects
+  append mode. Keep other handles from changing the contents, length or open
+  flags during the edit.
 - [`archive`](../src/archive.rs) walks physical `ar` headers and visits
-  external member paths in GNU thin archives. The caller resolves those paths.
+  external paths in GNU thin archives. For a nested member it reports the
+  containing archive. Distinct member fields can report the same path.
+  The caller resolves those paths.
 - [`ByteEdits`](../src/byte_edits.rs) applies ordered replacements or
   insertions to a byte slice and copies the untouched ranges verbatim.
 - [`path_prefix_map`](../src/path_prefix_map.rs) parses and applies

@@ -1,19 +1,52 @@
 # Design notes
 
+The [simplification review](./simplification.md) identifies shared implementations and proof models, measures four subsystem redesigns, and records the results of disposable verification trials.
+
 ## Dependency evaluation
 
 | Need | Crates and findings |
 | --- | --- |
-| Find mutable ELF sections | The `object` reader handles extended section numbering, names, and file ranges. `ReadCache` reads the metadata it needs from a file via a positioned-I/O adapter. This preserves the caller's seek offset. The wrapper validates all selected ranges before writing. [object ELF reader](https://docs.rs/object/latest/object/read/elf/index.html), [ReadCache](https://docs.rs/object/latest/object/read/struct.ReadCache.html) |
+| Find mutable ELF sections | The pinned `object` ELF reader resolves the ELF64 headers, extended numbering, names, and section file ranges. The wrapper supplies positioned reads and validates edit isolation before invoking callbacks. [Object adapter](../src/artifact/object_elf.rs) [Edit policy](../src/artifact/elf.rs) |
 | Adapt positioned I/O | A prototype with `positioned-io` 0.3.5 used `SizeCursor<Slice<&File>>` in `ReadCache` and passed the seek-offset regression test. It removed 35 local lines and added four lockfile entries, including three Windows-only packages. The current implementation uses `std::os::unix::fs::FileExt`. [SizeCursor](https://docs.rs/positioned-io/0.3.5/positioned_io/struct.SizeCursor.html), [Slice](https://docs.rs/positioned-io/0.3.5/positioned_io/struct.Slice.html) |
 | Other ELF and debug readers | `elf::ElfStream` is a viable smaller API for an ELF-only consumer. It opens a seekable input and reads both section and program headers. `goblin`'s convenience ELF parser expects a byte slice, and a mapping through `memmap2` requires the file to remain valid for the lifetime of the map. `gimli` can read or rebuild standard DWARF if a future feature needs to interpret it. Arbitrary DWARF path changes can change section sizes and references, so that requires repacking the artifact and validating the resulting metadata. [elf](https://docs.rs/elf/latest/elf/struct.ElfStream.html), [goblin](https://docs.rs/goblin/latest/goblin/elf/struct.Elf.html), [memmap2](https://docs.rs/memmap2/latest/memmap2/struct.Mmap.html), [gimli](https://docs.rs/gimli/latest/gimli/) |
 | Raw byte text | `bstr::ByteSlice` provides byte-preserving delimiter searches and splits. `memchr` is already part of the `object` dependency graph. `regex::bytes` and parser combinators become more useful with larger grammars. [bstr](https://docs.rs/bstr/latest/bstr/trait.ByteSlice.html), [memchr](https://docs.rs/memchr/latest/memchr/), [regex bytes](https://docs.rs/regex/latest/regex/bytes/), [winnow](https://docs.rs/winnow/latest/winnow/) |
 | Command-line parsing | `lexopt` and `clap` suit shims that expose their own options. A transparent adapter needs to forward unknown vendor arguments in order. See the response-file notes below for vendor-format parsing. [lexopt](https://docs.rs/lexopt/latest/lexopt/), [clap](https://docs.rs/clap/latest/clap/) |
 | Archive headers | The editor uses `object::archive::Header` for the record layout and derives the date offset with `offset_of!`. `ArchiveFile::members` skips special members such as the GNU symbol table. The editor walks the headers itself so it can normalize that member and leave the archive layout and offsets intact. [object archive layout](https://github.com/gimli-rs/object/blob/master/src/archive.rs), [object archive reader](https://docs.rs/object/latest/object/read/archive/struct.ArchiveFile.html) |
-| External archive paths | GNU thin archives refer to files by name. After checking the physical layout, the reader asks `object` to decode each distinct name field. It lends the resulting path bytes to the caller, which chooses how to resolve them. [Archive reader](../src/archive.rs) |
+| External archive paths | GNU thin archives refer to files by name. After checking the physical layout, the reader validates ordinary names supplied by `object` against the original bytes. A nested member's name field supplies the table index of its containing archive. The caller chooses how to resolve each path. [Archive reader](../src/archive.rs) |
 | Linux primitives | `rustix` supplies owned anonymous descriptors, typed open flags and PIDs, retries on interrupted opens, and parent-death and foreground-group operations. The standard library supplies file locking, positioned I/O, and process launch. Reproducible scratch directories also need a repeatable path, ownership checks, and a lock inherited by vendor subprocesses. [rustix FS](https://docs.rs/rustix/latest/rustix/fs/), [rustix process](https://docs.rs/rustix/latest/rustix/process/), [Rust File API](https://doc.rust-lang.org/stable/std/fs/struct.File.html) |
-| Process supervision | `libc::sigwaitinfo` exposes signal origin, which the wrapper uses to avoid delivering a terminal signal twice to a foreground child. Rustix puts the libc-level signal APIs outside its supported surface. `process-wrap` can manage process groups and `nix::sys::signalfd` can expose sender information, but the wrapper still needs the original descriptor and signal state, the inherited scratch lease, and propagation of the child's status or terminating signal. [rustix signal API boundaries](https://docs.rs/crate/rustix/latest/source/src/not_implemented.rs), [process-wrap](https://docs.rs/process-wrap/latest/process_wrap/), [nix SignalFd](https://docs.rs/nix/latest/nix/sys/signalfd/struct.SignalFd.html) |
+| Process supervision | `libc::sigwaitinfo` exposes signal origin, which the wrapper uses with the signal number to avoid repeating foreground keyboard and job-control signals while forwarding session-leader hangups. Rustix puts the libc-level signal APIs outside its supported surface. `process-wrap` can manage process groups and `nix::sys::signalfd` can expose sender information, but the wrapper still needs the original descriptor and signal state, the inherited scratch lease, and propagation of the child's status or terminating signal. [rustix signal API boundaries](https://docs.rs/crate/rustix/latest/source/src/not_implemented.rs), [process-wrap](https://docs.rs/process-wrap/latest/process_wrap/), [nix SignalFd](https://docs.rs/nix/latest/nix/sys/signalfd/struct.SignalFd.html) |
 | Prefix maps | The core implements reproducible-builds escaping, last-match precedence, and path-component matching on byte paths. Adapters choose which inputs use the map. Rust's own remapping flags affect rustc-generated paths. [BUILD_PATH_PREFIX_MAP specification](https://reproducible-builds.org/specs/build-path-prefix-map/), [rustc remapping](https://doc.rust-lang.org/rustc/remap-source-paths.html) |
+
+## Adjacent installation
+
+The setup hook stages a copy of the shim in a temporary file beside the
+requested program. It moves the original entry to `.<name>-wrapped`, then
+moves the staged shim to the public name. Each move uses GNU `mv -T
+--update=none-fail`. Moving an executable symlink preserves the symlink
+and its target spelling. [Setup hook](../nix/install-adjacent-wrapper.sh)
+
+| Outcome | Public name | Hidden vendor name | Staged shim |
+| --- | --- | --- | --- |
+| Successful installation | Shim | Original | Moved to public name |
+| Existing hidden entry detected at preflight | Original | Pre-existing entry | Never created |
+| Copy fails after temporary file creation | Original | Absent | Removal attempted |
+| Original-to-hidden move fails | Original | Absent, or entry that won a collision | Removal attempted |
+| Shim-to-public move fails and rollback succeeds | Original | Absent | Removal attempted |
+| Both shim-to-public move and rollback fail | Absent, or entry that won a collision | Original | Removal attempted |
+
+These states assume same-directory renames on a local filesystem where a
+failed move made no change, and stable bindings apart from the stated
+collisions. Installation reports failure even when rollback succeeds. A
+failed removal can leave the temporary file. After a failed shim-to-public
+move, rollback is attempted even when that removal also fails and the caller
+runs Bash with `errexit`. If the installer is killed
+after staging and before the first move, the original remains public and
+the staged file can remain. Between the two successful moves, the public
+name is absent and both the original and staged shim have private names.
+After the second move, both final names are in place. There is no
+directory sync or journal for crash recovery. The native fixture runs the
+hook with injected move and cleanup failures, name collisions, and a separate
+`SIGKILL` after the copy and after each rename. [Installer regressions](../nix/tests/install-adjacent-wrapper.sh)
 
 ## Response-file reuse
 

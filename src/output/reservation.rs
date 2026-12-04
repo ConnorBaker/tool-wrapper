@@ -1,0 +1,283 @@
+//! Preflight a destination, then retain the private directory that will hold its staged basename.
+
+use super::publication::{self, Failure, Lookup};
+#[cfg(not(verus_keep_ghost))]
+use crate::process::{completion, producer};
+use crate::unix_path::directory_prefix;
+#[cfg(verus_keep_ghost)]
+use crate::{
+    child::{Outcome, WaitStatus},
+    completion, producer,
+    trace::{end, event, start, then},
+    unix_path::prefix,
+};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+pub(super) struct Reserved<P, D> {
+    pub destination: P,
+    pub staged: P,
+    pub _directory: D,
+}
+
+// The two directory prefixes are "..tool-wrapper-" and its suffix ".tool-wrapper-".
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[expect(
+    clippy::byte_char_slices,
+    reason = "Verus needs the individual bytes to prove the leading-dot counts"
+)]
+pub(super) const DOUBLE_DOT_PREFIX: [u8; 15] = [
+    b'.', b'.', b't', b'o', b'o', b'l', b'-', b'w', b'r', b'a', b'p', b'p', b'e', b'r', b'-',
+];
+
+verus! {
+    pub(super) enum Event<P,D,E> {
+        Resolve(Seq<u8>, Result<P,E>),
+        Lookup(P, Lookup<E>),
+        Create(Seq<u8>, Seq<u8>, u32, Result<D,E>),
+    }
+
+    pub(super) open spec fn begins(name: Seq<u8>, stem: Seq<u8>) -> bool {
+        name.len() >= stem.len() && name.take(stem.len() as int) == stem
+    }
+
+    pub(super) open spec fn one_dot(name: Seq<u8>) -> bool {
+        name.len() > 0 && name[0] == b'.' && (name.len() == 1 || name[1] != b'.')
+    }
+
+    pub(super) open spec fn chosen(name: Seq<u8>) -> Seq<u8> {
+        if one_dot(name) { DOUBLE_DOT_PREFIX@ } else { DOUBLE_DOT_PREFIX@.skip(1) }
+    }
+
+    proof fn fixed_dots(stem: Seq<u8>, child: Seq<u8>)
+        requires begins(child, stem), stem.len() >= 2,
+        ensures one_dot(stem) == one_dot(child),
+    {
+        assert(stem[0] == child[0] && stem[1] == child[1]);
+    }
+
+    pub(super) open spec fn child_named(directory: Seq<u8>, parent: Seq<u8>, stem: Seq<u8>) -> bool {
+        let base = prefix(parent);
+        let child = directory.skip(base.len() as int);
+        &&& directory == base + child && child.len() > 0 && !child.contains(b'/')
+        &&& begins(child,stem)
+    }
+
+    pub(super) open spec fn component(name: Seq<u8>) -> bool {
+        name.len() > 0 && !name.contains(b'/') && name != (b".")@ && name != (b"..")@
+    }
+}
+
+// Distinct leading-dot counts prevent a random suffix from reserving the destination.
+#[cfg_attr(verus_keep_ghost, verus_spec(stem =>
+    ensures stem@ == chosen(name@), stem.len() >= 2, one_dot(stem@) != one_dot(name@),
+))]
+fn staging_prefix(name: &[u8]) -> &'static [u8] {
+    if !name.is_empty() && name[0] == b'.' && (name.len() == 1 || name[1] != b'.') {
+        &DOUBLE_DOT_PREFIX
+    } else {
+        &DOUBLE_DOT_PREFIX[1..]
+    }
+}
+
+proof_trait! {
+    trait Reservation {
+        spec {
+            spec fn events(&self) -> Seq<Event<Self::Path,Self::Directory,Self::Error>>;
+            spec fn bytes(path: Self::Path) -> Seq<u8>;
+            // Unix Path::parent and Path::file_name on the resolved spelling.
+            spec fn parts(path: Seq<u8>) -> Option<(Seq<u8>,Seq<u8>)>;
+            spec fn owned(directory: Self::Directory) -> Seq<u8>;
+        }
+        type Path;
+        type Directory;
+        type Error;
+
+        fn resolve(&mut self, input: &[u8]) -> (r: Result<Self::Path,Self::Error>) {
+            ensures final(self).events() == old(self).events().push(Event::Resolve(input@,r)),
+                r matches Ok(p) ==> Self::bytes(p).len() > 0 && Self::bytes(p)[0] == b'/',
+        }
+        fn split<'a>(path: &'a Self::Path) -> (r: Option<(&'a [u8],&'a [u8])>) {
+            ensures match r {
+                None => Self::parts(Self::bytes(*path)) is None,
+                Some((parent, name)) => Self::parts(Self::bytes(*path)) == Some((parent@,name@)) && component(name@)
+                    && (Self::bytes(*path).len() > 0 && Self::bytes(*path)[0] == b'/' ==> parent.len() > 0 && parent@[0] == b'/'),
+            },
+        }
+        fn lookup(&mut self, path: &Self::Path) -> (r: Lookup<Self::Error>) {
+            ensures final(self).events() == old(self).events().push(Event::Lookup(*path,r)),
+        }
+        fn create(&mut self, parent: &[u8], stem: &[u8], mode: u32) -> (r: Result<Self::Directory,Self::Error>) {
+            ensures final(self).events() == old(self).events().push(Event::Create(parent@,stem@,mode,r)),
+                r matches Ok(d) ==> (stem@ == DOUBLE_DOT_PREFIX@.skip(1) || stem@ == DOUBLE_DOT_PREFIX@ ==> {
+                    let name = Self::owned(d).skip(prefix(parent@).len() as int);
+                    &&& child_named(Self::owned(d),parent@,stem@)
+                    &&& Self::parts(Self::owned(d)) matches Some((_, last)) && last == name
+                }),
+        }
+        fn directory_path(directory: &Self::Directory) -> (r: &[u8]) {
+            ensures r@ == Self::owned(*directory),
+        }
+        fn from_bytes(bytes: Vec<u8>) -> (r: Self::Path) {
+            ensures Self::bytes(r) == bytes@,
+        }
+    }
+}
+
+verus! {
+    pub(super) open spec fn finished<R: Reservation>(log: Seq<Event<R::Path,R::Directory,R::Error>>,
+        input: Seq<u8>, result: Result<Reserved<R::Path,R::Directory>,Failure<R::Error>>) -> bool {
+        let t = start(log,result);
+        event(t) matches Event::Resolve(arg,reply) && arg == input && then(t,publication::io_result(reply), |t,destination| {
+            let path = R::bytes(destination);
+            &&& path.len() > 0 && path[0] == b'/'
+            &&& match R::parts(path) {
+                None => end(t,Err(Failure::InvalidPath)),
+                Some((parent,name)) => parent.len() > 0 && parent[0] == b'/' && component(name) &&
+                    (event(t) matches Event::Lookup(p,seen) && p == destination && then(t,publication::destination_ok(seen), |t,_|
+                    event(t) matches Event::Create(at,stem,mode,reply) && at == parent && stem == chosen(name) &&
+                    one_dot(stem) != one_dot(name) && mode == 0o700 && then(t,publication::io_result(reply), |t,d| {
+                        let directory = R::owned(d);
+                        let child = directory.skip(prefix(parent).len() as int);
+                        &&& child_named(directory,parent,stem) && directory != path
+                        &&& one_dot(child) != one_dot(name) && child != name
+                        &&& result matches Ok(reserved) && reserved.destination == destination &&
+                            reserved._directory == d && R::bytes(reserved.staged) == prefix(directory) + name
+                        &&& end(t,result)
+                    }))),
+            }
+        })
+    }
+}
+
+pub(super) type ReservationResult<P, D, E> = Result<Reserved<P, D>, Failure<E>>;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(fs).events().len() == 0,
+    ensures finished::<R>(final(fs).events(),input@,r),
+))]
+pub(super) fn reserve<R: Reservation>(
+    fs: &mut R,
+    input: &[u8],
+) -> ReservationResult<R::Path, R::Directory, R::Error> {
+    let destination = publication::io(fs.resolve(input))?;
+    let (parent, basename) = R::split(&destination).ok_or(Failure::InvalidPath)?;
+    publication::check_destination(fs.lookup(&destination))?;
+    let stem = staging_prefix(basename);
+    let directory = publication::io(fs.create(parent, stem, 0o700))?;
+    let mut staged = directory_prefix(R::directory_path(&directory));
+    staged.extend_from_slice(basename);
+    proof! {
+        let child = R::owned(directory).skip(prefix(parent@).len() as int);
+        fixed_dots(stem@,child);
+        assert(staged@ =~= prefix(R::owned(directory)) + basename@);
+    }
+    Ok(Reserved {
+        destination,
+        staged: R::from_bytes(staged),
+        _directory: directory,
+    })
+}
+
+verus! {
+    pub(super) open spec fn performed<P,D,Cmd,S,C,H,E,B:producer::Builder<P,Command=Cmd,Error=E>>(
+        target: ReservationResult<P,D,E>, build: B, scratch: S, editor: C,
+        run: Option<(Cmd,S,producer::RunResult<E>)>, state: completion::CompletionState<E>,
+        phase: completion::ExitPhase, log: Seq<publication::Event<P,H,C,E>>,
+        result: Result<i32,producer::Error<E,Failure<E>>>,
+    ) -> bool {
+        let idle = run is None && state is Pending && phase is Ready && log.len() == 0;
+        match target {
+            Err(e) => idle && result == Err(producer::Error::Output(e)),
+            Ok(reserved) => match build.prepared(reserved.staged) {
+                Err(e) => idle && result == Err(producer::Error::Run(e)),
+                Ok(command) => run matches Some((c,lease,outcome)) && c == command && lease == scratch &&
+                    if outcome == Ok(Outcome::Exited(WaitStatus(0))) {
+                        &&& state is ScratchReleased && phase is Ready
+                        &&& match result {
+                            Ok(0) => publication::finished(log,reserved.staged,reserved.destination,editor,Ok(())),
+                            Err(producer::Error::Output(e)) => publication::finished(log,reserved.staged,reserved.destination,editor,Err(e)),
+                            _ => false,
+                        }
+                    } else {
+                        &&& log.len() == 0
+                        &&& match result {
+                            Ok(code) => completion::completed(outcome,state,phase,Ok(code)),
+                            Err(producer::Error::Run(e)) => completion::completed(outcome,state,phase,Err(e)),
+                            _ => false,
+                        }
+                    },
+            },
+        }
+    }
+}
+
+// Keep the reserved directory owner with the editor across supervision, including
+// the branch that discards the editor before propagating a terminating signal.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each mutable argument records a distinct ordered protocol"
+)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(reservation).events().len() == 0, old(fs).events().len() == 0,
+        old(runner).run() is None, old(resources).state() is Pending, old(exit).phase() is Ready,
+    ensures exists|target: ReservationResult<A::Path, A::Directory, A::Error>|
+        finished::<A>(final(reservation).events(), input@, target) &&
+        #[trigger] performed(target,build,scratch,editor,final(runner).run(),final(resources).state(),
+            final(exit).phase(),final(fs).events(),r),
+        final(fs).events().len() > 0 ==> final(runner).run() matches Some((_,_,Ok(Outcome::Exited(WaitStatus(0))))),
+))]
+pub(super) fn produce<A, P, R, G, I, B, Editor>(
+    reservation: &mut A,
+    fs: &mut P,
+    runner: &mut R,
+    resources: &mut G,
+    exit: &mut I,
+    input: &[u8],
+    build: B,
+    scratch: R::Scratch,
+    editor: Editor,
+) -> Result<i32, producer::Error<A::Error, Failure<A::Error>>>
+where
+    A: Reservation,
+    P: publication::Publication<Editor, Path = A::Path, Error = A::Error>,
+    R: producer::Runner<Error = A::Error>,
+    G: completion::Resources<
+            (Reserved<A::Path, A::Directory>, Editor),
+            Scratch = R::Scratch,
+            Error = A::Error,
+        >,
+    I: completion::ExitIo,
+    B: producer::Builder<A::Path, Command = R::Command, Error = A::Error>,
+{
+    let target = reserve(reservation, input);
+    let result = match target {
+        Err(e) => Err(producer::Error::Output(e)),
+        Ok(reserved) => match build.command(&reserved.staged) {
+            Err(e) => Err(producer::Error::Run(e)),
+            Ok(command) => match producer::gate(
+                runner,
+                resources,
+                exit,
+                command,
+                scratch,
+                (reserved, editor),
+            ) {
+                Err(e) => Err(producer::Error::Run(e)),
+                Ok(completion::Step::Returned(code)) => Ok(code),
+                Ok(completion::Step::Ready((reserved, editor))) => {
+                    let published =
+                        publication::publish(fs, &reserved.staged, &reserved.destination, editor);
+                    match published {
+                        Ok(()) => Ok(0),
+                        Err(e) => Err(producer::Error::Output(e)),
+                    }
+                }
+            },
+        },
+    };
+    proof! {
+        assert(performed(target,build,scratch,editor,runner.run(),resources.state(),exit.phase(),fs.events(),result));
+    }
+    result
+}
