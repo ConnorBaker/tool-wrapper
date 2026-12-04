@@ -714,7 +714,8 @@ coverage. [Proof root](../proof/lib.rs) [Pass-through binary](../src/bin/tool-wr
 ### Boundary investigation, December 2026
 
 On aarch64-linux and x86_64-linux, Verus discharged 325 items in the
-production proof root and the separate SysV theorem.
+production proof root and the separate SysV theorem. Kani passed all 35
+harnesses and reached all 72 named covers on each architecture.
 
 - **Process progress.** After setup, the wake proof covers the interval
   from a nonterminal poll through the target's exit notification. Fair
@@ -754,6 +755,24 @@ production proof root and the separate SysV theorem.
   Kani already checks symbolic families through the real dependency.
   [ELF checks](../proof/object_elf.rs) · [Callback proof](../proof/elf_callbacks.rs)
   · [Editor contract](../src/artifact/sections.rs)
+
+  A native x86_64 CUDA 12.6.85 package check exposed a separate admission
+  limit. The first plain `nvlink -o a` case failed on the published baseline
+  and after the options-file fix. The emitted cubin has `EI_VERSION = 1`,
+  CUDA OSABI `0x33`, machine `EM_CUDA`, and `e_version = 0x7e`. The
+  shared editor requires `e_version = 1` and returns an error before
+  looking for the requested section. The pinned `object` reader decoded the
+  16 non-null sections. The file contained neither the target note nor a
+  store-hash candidate. Changing only `e_version` to 1 made the public
+  editor return `Ok(false)` for the note. The 12.6.85 ptxas package check passed.
+  The same CUDA 12.9.86 binaries produced OSABI `0x33`, ABI 7 and
+  `e_version = 129` for `sm_75`, but OSABI `0x41`, ABI 8 and
+  `e_version = 1` for `sm_100`. Only the latter had the target note.
+  An independent report documents `e_version = 0x80` from CUDA 12.8
+  nvJitLink. Supporting these outputs calls for a CUDA ABI admission rule
+  that retains the generic ELF version check and section-range validation.
+  [Production check](../src/artifact/object_elf.rs)
+  · [CUDA 12.8 observation](https://github.com/NVIDIA/cuda-rust/issues/621)
 - **Thin archives.** Eleven native fixtures exercised an ordinary member
   between two valid members. For example, an indexed name decoding to
   `/SYM64/` made `object` classify the member as non-thin. An interior
@@ -765,8 +784,8 @@ production proof root and the separate SysV theorem.
   The existing validation already checks the origin of every name delivered.
   [Candidate adapter](../src/archive.rs) · [Name validation](../src/archive/index.rs)
   · [Tujob archive scan](https://github.com/ConnorBaker/nix-tujob/blob/b0a898b7b3ed9311379e12ad2ec3193140ee0dee/rust/core/src/entries.rs)
-- **CUDA response files.** The CUDA adapter and vendor disagree on an
-  accepted output operand. To reproduce in a fresh directory, write
+- **CUDA response files.** At `f51336f7`, the CUDA adapter and vendor
+  disagreed on an accepted output operand. To reproduce in a fresh directory, write
   `b'-ghls lcs-abs -o A\\  \n'` to `r` (Python bytes literal, one backslash
   followed by two spaces), then run `nvlink -optf r`. On aarch64 with CUDA
   13.5.37, vendor nvlink exited zero and wrote 9,072 bytes to `A`. The
@@ -778,14 +797,26 @@ production proof root and the separate SysV theorem.
   returned 0 and produced the filename `41 20`. Trimming the decoded word
   would lose that distinction. A separate aarch64 ptxas 13.4.92 probe
   decoded operand bytes `41 5c 5c 5c 22 42` as `41 5c 22 42`, where the
-  adapter produced `41 5c 42`. A CUDA decoder correction needs to test
-  backslash runs as well as spaces at token edges. That requires
-  retaining quote and escape information in the CUDA decoder and comparing
-  names, bytes and status against the vendor. Bypassing output processing
-  would skip nvlink's store-reference policy. The generic splitter proof
-  establishes the configured grammar. The GNU result has a separate vendor
-  specification. [CUDA decoder](https://github.com/ConnorBaker/nixpkgs/blob/f51336f73168be4d67da7b7d0ad8f49fd3a8a6f9/pkgs/development/cuda-modules/wrapper/rust/src/arguments.rs#L16-L25)
-  · [Vendor-backed tests](https://github.com/ConnorBaker/nixpkgs/blob/f51336f73168be4d67da7b7d0ad8f49fd3a8a6f9/pkgs/development/cuda-modules/packages/cuda_nvcc/tests/nvlink-output.sh)
+  adapter produced `41 5c 42`. Rewriting a PTX input also exposed an
+  encoder error. The wrapper could exit zero but append a literal quote to
+  an output filename ending in a backslash.
+
+  The published CUDA fix trims edge blanks before stripping quote bytes and
+  emits terminal backslashes outside the quoted prefix. Twelve packaged
+  checks passed on each of aarch64 and x86_64 for CUDA 13.5.37. Both affected
+  package checks also passed on each architecture for CUDA 13.4.92.
+  The vendor fixtures inspect normalized ELF notes or remapped PTX debug
+  paths at the exact expected filename. A native audit compared 26,432
+  accepted spellings against ptxas 13.5.37 and round-tripped all 16,452,344
+  encoder-admitted words of length zero through three through the Rust
+  implementation. A separate two-byte Kani experiment stopped during model
+  conversion at three minutes and supplies no proof of the CUDA grammar.
+  The comma-separated `--options-file` operand has another grammar. The vendor can trim each
+  element and accept a comma protected by literal quote bytes in argv.
+  The library's file-list representation splits a borrowed slice on one
+  separator and can therefore direct the consumer to a different file.
+  [Published fix](https://github.com/ConnorBaker/nixpkgs/commit/8581a34c6c86482519153941e73c930b3f801f9a)
+  · [CUDA adapter semantics](https://github.com/ConnorBaker/nixpkgs/blob/8581a34c6c86482519153941e73c930b3f801f9a/pkgs/development/cuda-modules/wrapper/README.adapters.md)
 - **Tujob response files.** The published scanner calls the library's GNU
   decoder, but owns the traversal stack, byte budget, cache and stock-command
   fallback. It preserves missing includes as literal arguments. The token
