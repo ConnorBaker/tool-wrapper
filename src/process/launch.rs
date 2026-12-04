@@ -3,8 +3,8 @@
 use super::child::{Outcome, WaitStatus};
 use super::entry::LAUNCH_FAILED;
 use super::group::Group;
-use super::reap::{self, DirectChild};
-use super::signals::{self, SignalIo};
+use super::reap::{self, ChildCleanup, DirectChild};
+use super::signals::{self, SignalIo, SignalRestoration, UnrestoredStop};
 use super::supervision::Supervision;
 #[cfg(verus_keep_ghost)]
 use super::{identity, supervision};
@@ -65,8 +65,7 @@ proof_trait! {
         ChildPhase::Rechecked(pid) if pid != Some(setup.saved().0) =>
             r == Ok(ChildStep::Exit(LAUNCH_FAILED)) && *final(signals) == *old(signals),
         ChildPhase::Rechecked(_) => signals::mask_boundary(final(signals), setup.saved().1) && match signals::restoration(final(signals).phase(), setup.saved().1, setup.saved().2) {
-            Some(Ok(())) => r == Ok(ChildStep::Exec),
-            Some(Err(e)) => r == Err(e),
+            Some(report) => match report.first() { Ok(()) => r == Ok(ChildStep::Exec), Err(e) => r == Err(e) },
             None => false,
         },
         _ => false,
@@ -81,13 +80,27 @@ pub(super) fn before_exec<D: ParentDeath, S: SignalIo<Error = D::Error>>(
     if death.parent() != Some(setup.parent) {
         return Ok(ChildStep::Exit(LAUNCH_FAILED));
     }
-    signals::restore(signals, &setup.mask, &setup.action)?;
+    signals::restore(signals, &setup.mask, &setup.action).into_result()?;
     Ok(ChildStep::Exec)
 }
 
 pub(super) struct OutputPipes {
     pub stdout: bool,
     pub stderr: bool,
+}
+
+/// A command's primary outcome and the independent effects on its caller.
+#[derive(Debug)]
+pub struct Report<S, E> {
+    /// Signal setup or supervision error, launch failure, or the direct child's status.
+    pub outcome: Result<Outcome<S, E>, E>,
+    /// A saved job-control signal disposition which the supervisor could not reinstall.
+    pub unrestored_stop: Option<UnrestoredStop<E>>,
+    /// Evidence from direct-child cleanup after fatal supervision, including
+    /// any recovered terminal status. Other command outcomes require no cleanup.
+    pub cleanup: Option<ChildCleanup<S, E>>,
+    /// Each attempted restoration retains its own I/O result.
+    pub restoration: SignalRestoration<E>,
 }
 
 verus! {
@@ -99,8 +112,36 @@ verus! {
         Installed(i32,M,A),
         Spawned(Result<C,E>),
         Watching(C,M,OutputPipes,E),
-        Finished(C,Seq<supervision::Access<C,S>>,Seq<supervision::Access<C,S>>,Result<S,E>),
-        Released,
+        Finished(C,Seq<supervision::Access<C,S>>,Seq<supervision::Access<C,S>>,Result<S,E>,Option<ChildCleanup<S,E>>,Option<UnrestoredStop<E>>),
+        Released(SignalRestoration<E>),
+    }
+
+    pub(crate) open spec fn cleanup_observed<M,A,C,E>(events: Seq<Event<M,A,C,WaitStatus,E>>) -> Option<ChildCleanup<WaitStatus,E>> {
+        if events.len() > 7 {
+            match events[7] { Event::Finished(_,_,_,_,cleanup,_) => cleanup, _ => None }
+        } else { None }
+    }
+
+    pub(crate) open spec fn stop_observed<M,A,C,E>(events: Seq<Event<M,A,C,WaitStatus,E>>) -> Option<UnrestoredStop<E>> {
+        if events.len() > 7 {
+            match events[7] { Event::Finished(_,_,_,_,_,stop) => stop, _ => None }
+        } else { None }
+    }
+
+    impl<S,E> Report<S,E> {
+        pub open spec fn restored(self) -> Result<(),E> {
+            match self.unrestored_stop { Some(stop) => Err(stop.error), None => self.restoration.first() }
+        }
+    }
+
+    // A zero wait word authorizes success only if the caller's signal state was restored.
+    // Every already-failing outcome retains its original status or error.
+    impl<E> Report<WaitStatus,E> {
+        pub(crate) open spec fn result(self) -> Result<Outcome<WaitStatus,E>,E> {
+            if self.outcome == Ok(Outcome::Exited(WaitStatus(0))) && self.restored() is Err {
+                Err(self.restored()->Err_0)
+            } else { self.outcome }
+        }
     }
 
     // The configuration argument and forwarding policy come from one group decision.
@@ -123,8 +164,11 @@ verus! {
                             (events[6] matches Event::Watching(child, mask, pipes, pipe_error) &&
                             child == pid && mask == watched &&
                             match events[7] {
-                                Event::Finished(target, seen, cleaned, r) => {
+                                Event::Finished(target, seen, cleaned, r, observation, stop) => {
                                     let terminal = match r { Ok(s) => Some(s), Err(_) => None };
+                                    &&& (observation is Some) == (r is Err)
+                                    &&& (observation matches Some(ChildCleanup::Reaped(_))) == reap::terminal(cleaned,0)
+                                    &&& stop is Some ==> r is Err
                                     &&& r matches Ok(s) ==> super::child::decoded(s.0) == Some(super::child::Child::Exited(s)) && cleaned.len() == 0
                                     &&& if pipes.stdout || pipes.stderr { seen.len() == 0 && r == Err(pipe_error) } else { seen.len() > 0 }
                                     &&& target == pid
@@ -182,21 +226,29 @@ proof_trait! {
                 supervision::ready_to_supervise(&r.0),
         }
         fn pipe_error() -> (r: Self::Error) { ensures r == Self::pipe_diagnostic(), }
-        fn release_child(&mut self, child: Self::Child, waiter: Self::Waiter, result: &Result<WaitStatus,Self::Error>) -> (r: ()) {
-            ensures final(self).events() == old(self).events().push(Event::Finished(child.identity(),waiter.state().accesses,child.actions(),*result)),
+        fn release_child(&mut self, child: Self::Child, waiter: Self::Waiter, result: &Result<WaitStatus,Self::Error>) -> (r: Option<UnrestoredStop<Self::Error>>) {
+            ensures r == waiter.state().unrestored_stop, final(self).events() == old(self).events().push(Event::Finished(child.identity(),waiter.state().accesses,child.actions(),*result,reap::account(&child,*result),r)),
         }
-        fn release(&mut self, signals: &impl SignalIo<Mask = Self::Mask, Child = Self::Action>) -> (r: ()) {
+        fn release(&mut self, signals: &impl SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>) -> (r: ()) {
             requires old(self).events().len() > 0,
                 old(self).events()[0] matches Event::Saved(mask, action) &&
                     signals::restoration(signals.phase(), mask, action) is Some,
-            ensures final(self).events() == old(self).events().push(Event::Released),
+            ensures old(self).events()[0] matches Event::Saved(mask, action) &&
+                final(self).events() == old(self).events().push(
+                    Event::Released(signals::restoration(signals.phase(), mask, action)->Some_0)),
         }
     }
 }
 
+type Attempt<E> = (
+    Result<Outcome<WaitStatus, E>, E>,
+    Option<ChildCleanup<WaitStatus, E>>,
+    Option<UnrestoredStop<E>>,
+);
+
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).events() == seq![Event::Saved(*mask,*action)],
-    ensures attempted(final(io).events(), parent, *watched, *mask, *action, r),
+    ensures attempted(final(io).events(), parent, *watched, *mask, *action, r.0), r.1 == cleanup_observed(final(io).events()), r.2 == stop_observed(final(io).events()),
 ))]
 fn attempt<P: Parent>(
     io: &mut P,
@@ -204,11 +256,11 @@ fn attempt<P: Parent>(
     watched: &P::Mask,
     mask: &P::Mask,
     action: &P::Action,
-) -> Result<Outcome<WaitStatus, P::Error>, P::Error> {
+) -> Attempt<P::Error> {
     let group = io.group();
     io.configure(group.argument());
     if let Err(error) = io.attach_lease() {
-        return Ok(Outcome::LaunchFailed(error));
+        return (Ok(Outcome::LaunchFailed(error)), None, None);
     }
     io.install(ChildSetup {
         parent,
@@ -223,29 +275,40 @@ fn attempt<P: Parent>(
             } else {
                 None
             };
-            let result = reap::run(&mut waiter, &mut child, group.shared(), rejection);
+            let (result, cleanup) = reap::run(&mut waiter, &mut child, group.shared(), rejection);
             proof! { assert(child.actions().skip(0) =~= child.actions()); }
-            io.release_child(child, waiter, &result);
-            Ok(Outcome::Exited(result?))
+            let stop = io.release_child(child, waiter, &result);
+            (
+                match result {
+                    Ok(s) => Ok(Outcome::Exited(s)),
+                    Err(e) => Err(e),
+                },
+                cleanup,
+                stop,
+            )
         }
-        Err(error) => Ok(Outcome::LaunchFailed(error)),
+        Err(error) => (Ok(Outcome::LaunchFailed(error)), None, None),
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).events().len() == 0, old(signals).phase() == signals::Phase::Setup(*watched),
-    ensures if final(io).events().len() == 0 {
-        r matches Err(e) && (final(signals).phase() == signals::Phase::BlockFailed(e)
-            || (final(signals).phase() matches signals::Phase::RollbackAttempted(saved, original, _) &&
-                original == e && signals::mask_boundary(final(signals), saved)))
+    ensures r.cleanup == cleanup_observed(final(io).events()), r.unrestored_stop == stop_observed(final(io).events()),
+        if final(io).events().len() == 0 {
+        r.outcome matches Err(e) && match r.restoration {
+            SignalRestoration::Unchanged => final(signals).phase() == signals::Phase::BlockFailed(e),
+            SignalRestoration::Rollback { mask } => final(signals).phase() matches signals::Phase::RollbackAttempted(saved, original, rollback)
+                && original == e && rollback == mask && signals::mask_boundary(final(signals), saved),
+            _ => false,
+        }
     } else {
         let events = final(io).events();
         &&& events[0] matches Event::Saved(mask,action) && {
-            &&& attempted(events.drop_last(), parent, *watched, mask, action, r)
-            &&& signals::restoration(final(signals).phase(), mask, action) is Some
+            &&& signals::restoration(final(signals).phase(), mask, action) == Some(r.restoration)
+            &&& events.last() == Event::Released(r.restoration) && r.restoration is Attempted
+            &&& attempted(events.drop_last(), parent, *watched, mask, action, r.outcome)
             &&& signals::mask_boundary(final(signals), mask)
         }
-        &&& events.last() == Event::Released
     },
 ))]
 pub(super) fn run<P: Parent, S: SignalIo<Mask = P::Mask, Child = P::Action, Error = P::Error>>(
@@ -253,12 +316,68 @@ pub(super) fn run<P: Parent, S: SignalIo<Mask = P::Mask, Child = P::Action, Erro
     signals: &mut S,
     parent: i32,
     watched: &P::Mask,
-) -> Result<Outcome<WaitStatus, P::Error>, P::Error> {
-    let (mask, action) = signals::block(signals, watched)?;
+) -> Report<WaitStatus, P::Error> {
+    let (mask, action) = match signals::block(signals, watched) {
+        Ok(saved) => saved,
+        Err((e, restoration)) => {
+            return Report {
+                outcome: Err(e),
+                cleanup: None,
+                unrestored_stop: None,
+                restoration,
+            };
+        }
+    };
     io.protect(&mask, &action);
     proof! { assert(io.events() =~= seq![Event::Saved(mask, action)]); }
-    let outcome = attempt(io, parent, watched, &mask, &action);
-    let _ = signals::restore(signals, &mask, &action);
+    let (outcome, cleanup, unrestored_stop) = attempt(io, parent, watched, &mask, &action);
+    let restoration = signals::restore(signals, &mask, &action);
     io.release(signals);
-    outcome
+    Report {
+        outcome,
+        cleanup,
+        unrestored_stop,
+        restoration,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<S, E> Report<S, E> {
+    /// First failure to restore the original mask or a saved disposition,
+    /// including a job-control disposition changed during supervision.
+    /// A caller that will continue with its original signal state checks this
+    /// independently of the primary command outcome.
+    #[must_use]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures match self.restored() {
+        Err(e) => r matches Some(observed) && *observed == e,
+        Ok(()) => r is None,
+    },))]
+    pub fn restoration_error(&self) -> Option<&E> {
+        if let Some(stop) = &self.unrestored_stop {
+            return Some(&stop.error);
+        }
+        self.restoration.error()
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+        r == if zero && self.restored() is Err { Err(self.restored()->Err_0) } else { self.outcome },
+    ))]
+    pub(super) fn project_status(self, zero: bool) -> Result<Outcome<S, E>, E> {
+        if zero {
+            if let Some(stop) = self.unrestored_stop {
+                return Err(stop.error);
+            }
+            self.restoration.into_result()?;
+        }
+        self.outcome
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<E> Report<WaitStatus, E> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.result(),))]
+    pub(super) fn project(self) -> Result<Outcome<WaitStatus, E>, E> {
+        let zero = matches!(&self.outcome, Ok(Outcome::Exited(WaitStatus(0))));
+        self.project_status(zero)
+    }
 }

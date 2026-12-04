@@ -55,6 +55,22 @@ verus! {
         table.contains_key(file.slot()) && table[file.slot()] == (Descriptor { description: file.description(), close_on_exec: close })
     }
 
+    pub(super) open spec fn captured<F: OpenFile>(owners: Seq<Arc<F>>, slot: u32) -> bool {
+        exists|j:int| 0 <= j < owners.len() && (#[trigger] owners[j].slot()) == slot
+    }
+
+    // The command can change only its captured close-on-exec bits. On success,
+    // every captured descriptor has the requested bit, including duplicate slots.
+    pub(super) open spec fn hook_effect<F: OpenFile>(owners: Seq<Arc<F>>, before: DescriptorTable,
+        after: DescriptorTable, close: bool, complete: bool) -> bool {
+        &&& after.dom() == before.dom()
+        &&& complete ==> forall|j:int| 0 <= j < owners.len() ==> marked(#[trigger] owners[j],after,close)
+        &&& forall|s:u32| before.contains_key(s) ==> {
+            &&& (#[trigger] after[s]).description == before[s].description
+            &&& after[s] != before[s] ==> captured(owners,s) && after[s].close_on_exec == close
+        }
+    }
+
     pub(super) open spec fn flag_pass<F: OpenFile,E>(owners: Seq<Arc<F>>, before: DescriptorTable,
         after: DescriptorTable, calls: Calls<E>, close: bool, result: Result<(),E>) -> bool {
         &&& addressed(owners,calls,before)
@@ -79,6 +95,30 @@ verus! {
         if let Ok(unit) = r { assert(unit == ()); }
         assert(set_bit(prior,slot,close,r) =~= after_pass(initial,log.push((slot,r)),close));
     }
+
+    proof fn project_pass<F: OpenFile,E>(owners: Seq<Arc<F>>, before: DescriptorTable,
+        after: DescriptorTable, calls: Calls<E>, close: bool, r: Result<(),E>)
+        requires flag_pass(owners,before,after,calls,close,r),
+        ensures hook_effect(owners,before,after,close,r is Ok),
+    {
+        assert forall|s:u32| before.contains_key(s) && (#[trigger] after[s]) != before[s] implies captured(owners,s) by {
+            let j = choose|j:int| 0 <= j < calls.len() && calls[j] == (s,Ok(()));
+            assert(calls[j].0 == owners[j].slot());
+        }
+    }
+
+    // Assumes the retained descriptors were private at entry and the table was
+    // stable between enable and restore. A successful restore erases every
+    // change, even if enabling stopped partway through the captured files.
+    pub(super) proof fn failed_exec_restores_table<F: OpenFile>(owners: Seq<Arc<F>>,
+        entry: DescriptorTable, enabled: DescriptorTable, restored: DescriptorTable, enable_ok:bool)
+        requires hook_effect(owners,entry,enabled,false,enable_ok),
+            hook_effect(owners,enabled,restored,true,true),
+            forall|s:u32| entry.contains_key(s) && captured(owners,s) ==> (#[trigger] entry[s]).close_on_exec,
+        ensures restored == entry,
+    {
+        assert(restored =~= entry);
+    }
 }
 
 proof_trait! {
@@ -101,6 +141,7 @@ proof_trait! {
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).calls().len() == 0,
     ensures flag_pass(files@,old(io).table(),final(io).table(),final(io).calls(),close,result),
+        hook_effect(files@,old(io).table(),final(io).table(),close,result is Ok),
 ))]
 pub(super) fn set_flags<D: DescriptorFlags>(
     io: &mut D,
@@ -123,6 +164,7 @@ pub(super) fn set_flags<D: DescriptorFlags>(
             assert(io.calls().drop_last() =~= prior);
         }
         if !close && result.is_err() {
+            proof! { project_pass(files@,old(io).table(),io.table(),io.calls(),close,result); }
             return result;
         }
         status = status.and(result);
@@ -133,6 +175,7 @@ pub(super) fn set_flags<D: DescriptorFlags>(
             assert(io.calls()[j] == (files@[j].slot(),Ok(())));
             assert(succeeded(io.calls(),files@[j].slot()));
         }
+        project_pass(files@,old(io).table(),io.table(),io.calls(),close,status);
     }
     status
 }
@@ -170,6 +213,7 @@ impl<F: OpenFile> Hook<F> {
         requires old(io).calls().len() == 0,
         ensures final(self).owners() == old(self).owners(), final(self).armed(),
             flag_pass(old(self).owners(),old(io).table(),final(io).table(),final(io).calls(),false,r),
+            hook_effect(old(self).owners(),old(io).table(),final(io).table(),false,r is Ok),
             r is Ok ==> forall|i: int, path: Seq<u8>|
                 0 <= i < old(self).owners().len() && #[trigger] super::staged::names_slot(path, old(self).owners()[i].slot()) ==>
                 named_description(path, final(io).table()) == Some(old(self).owners()[i].description()),
@@ -189,6 +233,7 @@ impl<F: OpenFile> Hook<F> {
             if old(self).armed() {
                 flag_pass(old(self).owners(),old(io).table(),final(io).table(),final(io).calls(),true,r)
             } else { *final(io) == *old(io) && r is Ok },
+            old(self).armed() ==> hook_effect(old(self).owners(),old(io).table(),final(io).table(),true,r is Ok),
     ))]
     pub(super) fn restore<D: DescriptorFlags<File = F>>(
         &mut self,

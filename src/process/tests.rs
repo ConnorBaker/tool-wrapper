@@ -83,7 +83,7 @@ fn supervised_launch_results() -> io::Result<()> {
     let mut fails = Command::new(env::current_exe()?);
     // SAFETY: constructing an OS error from a fixed errno is async-signal-safe.
     unsafe { fails.pre_exec(|| Err(io::Error::from_raw_os_error(libc::EACCES))) };
-    let RunOutcome::LaunchFailed(error) = Tool::run_command(fails, None)? else {
+    let RunOutcome::LaunchFailed(error) = Tool::run_command(fails, None).into_outcome()? else {
         panic!("expected a pre-exec failure")
     };
     assert_eq!(error.raw_os_error(), Some(libc::EACCES));
@@ -91,7 +91,7 @@ fn supervised_launch_results() -> io::Result<()> {
     child
         .args(["--exact", "process::tests::returns_127"])
         .env("TOOL_WRAPPER_TEST_EXIT_127", "1");
-    let RunOutcome::Exited(status) = Tool::run_command(child, None)? else {
+    let RunOutcome::Exited(status) = Tool::run_command(child, None).into_outcome()? else {
         panic!("expected a process exit")
     };
     assert_eq!(status.code(), Some(127));
@@ -115,23 +115,58 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
         command.current_dir(directory.path());
         command
     };
+    use crate::files::DirectEditOutcome;
     let result = PathBuf::from("result");
-    let code = tool.edit_output(
-        sh("printf partial > \"$1\"; exit 11", &result),
-        result.clone(),
-        |_| panic!("edited after a failed producer"),
-    )?;
-    assert_eq!(code, 11);
+    let outcome = tool
+        .edit_output(
+            sh("printf partial > \"$1\"; exit 127", &result),
+            result.clone(),
+            |_| panic!("edited after a failed producer"),
+        )
+        .map_err(io::Error::other)?;
+    assert!(
+        matches!(outcome, DirectEditOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.code() == Some(127))
+    );
     assert_eq!(fs::read(&output)?, b"partial");
 
-    let code = tool.edit_output(sh("printf generated > \"$1\"", &result), result, |file| {
-        file.write(0, b"G")
-    })?;
-    assert_eq!(code, 0);
+    let outcome = tool
+        .edit_output(sh("printf generated > \"$1\"", &result), result, |file| {
+            file.write(0, b"G")
+        })
+        .map_err(io::Error::other)?;
+    assert!(matches!(outcome, DirectEditOutcome::Edited));
     assert_eq!(fs::read(&output)?, b"Generated");
+
+    let missing = tool.edit_output(
+        Command::new(directory.path().join("missing-producer")),
+        output.clone(),
+        |_| panic!("edited after exec failed"),
+    );
+    assert!(
+        matches!(missing, Ok(DirectEditOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::LaunchFailed(e)), .. })) if e.raw_os_error() == Some(libc::ENOENT))
+    );
+
+    let signaled = tool
+        .edit_output(sh("kill -TERM $$", &output), output.clone(), |_| {
+            panic!("edited after producer signal death")
+        })
+        .map_err(io::Error::other)?;
+    assert!(
+        matches!(signaled, DirectEditOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.signal() == Some(libc::SIGTERM))
+    );
 
     #[cfg(feature = "publish")]
     {
+        use crate::output::{PublishError, PublishOutcome, UnpublishedCause};
+        let missing = tool.publish_output(
+            &output,
+            |_| Ok(Command::new(directory.path().join("missing-producer"))),
+            |_| panic!("published after exec failed"),
+        );
+        assert!(
+            matches!(missing, Ok(PublishOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::LaunchFailed(e)), .. })) if e.raw_os_error() == Some(libc::ENOENT))
+        );
+
         let error = tool
             .publish_output(
                 &output,
@@ -142,23 +177,47 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
                 |_| panic!("published after command preparation failed"),
             )
             .unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::ECANCELED));
+        assert!(
+            matches!(error, PublishError::NotPublished(UnpublishedCause::Io(e)) if e.raw_os_error() == Some(libc::ECANCELED))
+        );
 
-        let code = tool.publish_output(
-            &output,
-            |staged| Ok(sh("printf unpublished > \"$1\"; exit 12", staged)),
-            |_| panic!("published after a failed producer"),
-        )?;
-        assert_eq!(code, 12);
+        for (script, code, signal) in [
+            ("exit 143", Some(143), None),
+            ("kill -TERM $$", None, Some(libc::SIGTERM)),
+        ] {
+            let outcome = tool
+                .publish_output(
+                    &output,
+                    |staged| Ok(sh(script, staged)),
+                    |_| panic!("edited a failed producer"),
+                )
+                .map_err(io::Error::other)?;
+            assert!(
+                matches!(outcome, PublishOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.code() == code && s.signal() == signal)
+            );
+        }
+
+        let code = tool
+            .publish_output(
+                &output,
+                |staged| Ok(sh("printf unpublished > \"$1\"; exit 127", staged)),
+                |_| panic!("published after a failed producer"),
+            )
+            .map_err(io::Error::other)?;
+        assert!(
+            matches!(code, PublishOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.code() == Some(127))
+        );
         assert_eq!(fs::read(&output)?, b"Generated");
         assert_eq!(fs::read_dir(directory.path())?.count(), 1);
 
-        let code = tool.publish_output(
-            &output,
-            |staged| Ok(sh("printf published > \"$1\"", staged)),
-            |file| file.write(0, b"P"),
-        )?;
-        assert_eq!(code, 0);
+        let code = tool
+            .publish_output(
+                &output,
+                |staged| Ok(sh("printf published > \"$1\"", staged)),
+                |file| file.write(0, b"P"),
+            )
+            .map_err(io::Error::other)?;
+        assert!(matches!(code, PublishOutcome::PublishedDurably));
         assert_eq!(fs::read(&output)?, b"Published");
         assert_eq!(fs::read_dir(directory.path())?.count(), 1);
     }
@@ -184,10 +243,11 @@ fn fatal_supervision_error_reaps_only_the_owned_child_and_preserves_errno() -> i
     let mut child = start()?;
     let pid = Pid::from_child(&child);
     let fatal = Err::<ExitStatus, _>(io::Error::from_raw_os_error(libc::EIO));
-    assert_eq!(
-        reap::finish(&mut child, fatal).unwrap_err().raw_os_error(),
-        Some(libc::EIO)
+    let (outcome, cleanup) = reap::finish(&mut child, fatal);
+    assert!(
+        matches!(cleanup, Some(ChildCleanup::Reaped(s)) if s.into_exit_status().signal() == Some(libc::SIGKILL))
     );
+    assert_eq!(outcome.unwrap_err().raw_os_error(), Some(libc::EIO));
     // Check the kernel before try_wait, which could reap an exited child itself.
     assert_eq!(
         waitpid(Some(pid), WaitOptions::NOHANG).unwrap_err(),
@@ -197,11 +257,24 @@ fn fatal_supervision_error_reaps_only_the_owned_child_and_preserves_errno() -> i
         child.try_wait()?.and_then(|s| s.signal()),
         Some(libc::SIGKILL)
     );
-    let lost = Err::<ExitStatus, _>(io::Error::from_raw_os_error(libc::ECHILD));
-    assert_eq!(
-        reap::finish(&mut sibling, lost).unwrap_err().raw_os_error(),
-        Some(libc::ECHILD)
+    // WNOWAIT ensures the kernel has made the status available without
+    // consuming it. The cleanup probe itself must preserve this exit word.
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    let mut ended = Command::new("sh").args(["-c", "exit 37"]).spawn()?;
+    waitid(
+        WaitId::Pid(Pid::from_child(&ended)),
+        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+    )?;
+    let fatal = Err::<ExitStatus, _>(io::Error::from_raw_os_error(libc::EIO));
+    let (_, cleanup) = reap::finish(&mut ended, fatal);
+    assert!(
+        matches!(cleanup, Some(ChildCleanup::Reaped(s)) if s.into_exit_status().code() == Some(37))
     );
+
+    let lost = Err::<ExitStatus, _>(io::Error::from_raw_os_error(libc::ECHILD));
+    let (outcome, cleanup) = reap::finish(&mut sibling, lost);
+    assert!(matches!(cleanup, Some(ChildCleanup::OwnershipLost)));
+    assert_eq!(outcome.unwrap_err().raw_os_error(), Some(libc::ECHILD));
     assert!(sibling.try_wait()?.is_none());
     drop(sibling.stdin.take());
     assert!(sibling.wait()?.success());
@@ -225,7 +298,11 @@ fn sigwait_receipt_preserves_a_thread_directed_signal() -> io::Result<()> {
         LinuxSignalIo.block(&watched)?;
         // SAFETY: SIGUSR1 is blocked on this thread. raise targets this thread.
         assert_eq!(unsafe { libc::raise(libc::SIGUSR1) }, 0);
-        LinuxSupervision { watched }.receive()
+        LinuxSupervision {
+            watched,
+            unrestored_stop: None,
+        }
+        .receive()
     })
     .join()
     .unwrap()?;

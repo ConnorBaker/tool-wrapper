@@ -1,114 +1,148 @@
-//! Reopen the leased directory and check its current pathname before recursive removal.
+//! Release a lease and remove the tree only while independently holding its lock.
 
 use crate::file_identity::FileIdentity;
 
 #[cfg(verus_keep_ghost)]
-use {
-    crate::trace::{Trace, consume, end, event, start},
-    vstd::prelude::*,
-};
+use vstd::prelude::*;
+
+/// What happened to the scratch directory when its lease was released.
+#[derive(Debug)]
+pub enum ScratchRelease<E = std::io::Error> {
+    /// Another open file description still holds the directory lock.
+    InUse,
+    /// The leased directory no longer occupies its original path.
+    Detached,
+    /// The directory and its descendants were removed.
+    Removed,
+    /// An observation failed before any removal was attempted.
+    Unexamined(E),
+    /// Recursive removal failed and may have removed some descendants.
+    RemovalFailed(E),
+}
 
 verus! {
     pub(super) type Tree = Set<Seq<Seq<u8>>>;
 
-    pub(super) enum Event<E> {
-        Lock(bool),
-        Opened(Option<FileIdentity>),
-        Binding(Option<FileIdentity>),
-        Remove(FileIdentity, Tree, Option<Tree>, Result<(), E>),
+    // An arbitrary environment supplies potential answers for this release.
+    // Only the requested answers are observed; the binding is sampled under
+    // the independent lock, not frozen when the original lease was acquired.
+    pub(super) struct World<E> {
+        pub directory: FileIdentity,
+        pub lock: Result<bool,E>,
+        pub opened: Result<FileIdentity,E>,
+        pub binding: Result<Option<FileIdentity>,E>,
+        pub removal: Result<(),E>,
     }
 
-    pub(super) open spec fn completed<E>(log: Seq<Event<E>>, id: FileIdentity, result: Result<(),E>) -> bool {
-        let t = start(log,result);
-        let skipped = |tail: Trace<Event<E>,E>| tail.events.len() == 0 && tail.result is Ok;
-        event(t) matches Event::Lock(held) && consume(t, |t| if !held { skipped(t) } else {
-            event(t) matches Event::Opened(opened) && consume(t, |t| match opened {
-                None => skipped(t),
-                Some(opened) => opened == id && (event(t) matches Event::Binding(binding) &&
-                    consume(t, |t| if binding != Some(opened) { skipped(t) }
-                    else {
-                        event(t) matches Event::Remove(target,before,after,reply) && target == opened &&
-                        consume(t, |tail| end(tail,reply)) && match reply {
-                            Ok(()) => after is None,
-                            Err(_) => after matches Some(tree) ==> tree.subset_of(before),
-                        }
-                    })),
-            })
-        })
+    pub(super) struct Removal {
+        pub target: FileIdentity,
+        pub before: Tree,
+        pub after: Option<Tree>,
+    }
+
+    pub(super) open spec fn authority<E>(w: World<E>) -> bool {
+        w.lock == Ok(true) && w.opened == Ok(w.directory) && w.binding == Ok(Some(w.directory))
+    }
+
+    pub(super) open spec fn outcome<E>(w: World<E>) -> ScratchRelease<E> {
+        match (w.lock,w.opened,w.binding) {
+            (Err(e),_,_) | (Ok(true),Err(e),_) | (Ok(true),Ok(_),Err(e)) => ScratchRelease::Unexamined(e),
+            (Ok(false),_,_) => ScratchRelease::InUse,
+            _ => if authority(w) { match w.removal {
+                Ok(()) => ScratchRelease::Removed, Err(e) => ScratchRelease::RemovalFailed(e),
+            } } else { ScratchRelease::Detached },
+        }
+    }
+
+    pub(super) open spec fn released<C: Cleanup>(dir: C, report: ScratchRelease<C::Error>) -> bool {
+        let w = dir.world();
+        let removed = dir.removed();
+        &&& report == outcome(w)
+        &&& dir.probes() == if w.lock != Ok(true) { 1nat } else if w.opened is Err { 2 } else { 3 }
+        &&& removed is Some ==> dir.locked() && !dir.inherited_lease()
+        &&& removed is Some <==> authority(w)
+        &&& removed matches Some(m) ==> m.target == w.directory && match w.removal {
+            Ok(()) => m.after is None,
+            Err(_) => m.after matches Some(tree) ==> tree.subset_of(m.before),
+        }
     }
 }
 
 proof_trait! {
     trait Cleanup {
         spec {
-            spec fn directory(&self) -> FileIdentity;
+            spec fn world(&self) -> World<Self::Error>;
+            spec fn probes(&self) -> nat;
             spec fn locked(&self) -> bool;
-            spec fn inherited_lease(&self) -> bool;
             spec fn binding(&self) -> Option<FileIdentity>;
             spec fn descendants(&self) -> Option<Tree>;
-            spec fn log(&self) -> Seq<Event<Self::Error>>;
+            spec fn inherited_lease(&self) -> bool;
+            spec fn removed(&self) -> Option<Removal>;
         }
         type Error;
 
-        fn try_lock(&mut self) -> (ok: bool) {
-            requires !old(self).locked(), old(self).log().len() == 0,
-            ensures final(self).locked() == ok, final(self).log() == old(self).log().push(Event::Lock(ok)),
-                final(self).directory() == old(self).directory(),
-                ok ==> !final(self).inherited_lease(),
+        fn try_lock(&mut self) -> (r: Result<bool,Self::Error>) {
+            requires old(self).probes() == 0, !old(self).locked(), old(self).removed() is None,
+            ensures final(self).world() == old(self).world(), r == old(self).world().lock,
+                final(self).probes() == 1, final(self).removed() is None,
+                final(self).locked() == (r == Ok(true)), final(self).locked() ==> !final(self).inherited_lease(),
         }
-
-        fn opened_identity(&mut self) -> (id: Option<FileIdentity>) {
-            requires old(self).locked(),
-            ensures id matches Some(identity) ==> identity == old(self).directory(),
-                final(self).locked(), final(self).inherited_lease() == old(self).inherited_lease(),
-                final(self).directory() == old(self).directory(), final(self).log() == old(self).log().push(Event::Opened(id)),
+        fn opened_identity(&mut self) -> (r: Result<FileIdentity,Self::Error>) {
+            requires old(self).probes() == 1, old(self).locked(), !old(self).inherited_lease(),
+            ensures final(self).world() == old(self).world(), r == old(self).world().opened,
+                r is Ok ==> r == Ok(old(self).world().directory),
+                final(self).probes() == 2, final(self).removed() == old(self).removed(), final(self).locked(), !final(self).inherited_lease(),
         }
-
-        fn path_identity(&mut self) -> (id: Option<FileIdentity>) {
-            requires old(self).locked(),
-            ensures id is Some ==> id == final(self).binding(),
-                final(self).locked(), final(self).inherited_lease() == old(self).inherited_lease(),
-                final(self).directory() == old(self).directory(), final(self).log() == old(self).log().push(Event::Binding(id)),
-                id == Some(final(self).directory()) ==> final(self).descendants() is Some,
+        fn path_identity(&mut self) -> (r: Result<Option<FileIdentity>,Self::Error>) {
+            requires old(self).probes() == 2, old(self).world().opened is Ok, old(self).locked(), !old(self).inherited_lease(),
+            ensures final(self).world() == old(self).world(), r == old(self).world().binding,
+                r is Ok ==> r == Ok(final(self).binding()),
+                r == Ok(Some(old(self).world().directory)) ==> final(self).descendants() is Some,
+                final(self).probes() == 3, final(self).removed() == old(self).removed(), final(self).locked(), !final(self).inherited_lease(),
         }
-
-        // Callers keep pathname bindings stable between lstat and removal and
-        // throughout recursion. Linux supplies the observed removal outcome.
-        fn remove(&mut self) -> (result: Result<(), Self::Error>) {
-            requires old(self).locked(), !old(self).inherited_lease(), old(self).descendants() is Some,
-                old(self).binding() == Some(old(self).directory()),
-            ensures final(self).locked(), !final(self).inherited_lease(), final(self).directory() == old(self).directory(),
-                final(self).log() == old(self).log().push(Event::Remove(old(self).directory(),
-                    old(self).descendants()->Some_0, final(self).descendants(), result)),
-                result is Ok ==> final(self).descendants() is None,
-                final(self).descendants() matches Some(tree) ==> tree.subset_of(old(self).descendants()->Some_0),
+        // The caller stabilizes the pathname through recursive removal. Linux
+        // supplies the subtree at the removal boundary and the remaining tree.
+        fn remove(&mut self) -> (r: Result<(),Self::Error>) {
+            requires old(self).probes() == 3, old(self).locked(), !old(self).inherited_lease(), old(self).removed() is None,
+                old(self).binding() == Some(old(self).world().directory), old(self).descendants() is Some,
+            ensures final(self).world() == old(self).world(), r == old(self).world().removal,
+                final(self).probes() == 3, final(self).locked(), !final(self).inherited_lease(),
+                final(self).removed() matches Some(m) && m.target == old(self).world().directory &&
+                    m.before == old(self).descendants()->Some_0 && m.after == final(self).descendants() &&
+                    (r is Ok ==> m.after is None) && (m.after matches Some(tree) ==> tree.subset_of(m.before)),
         }
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires !old(io).locked(), old(io).log().len() == 0,
-    ensures final(io).directory() == old(io).directory(), completed(final(io).log(), old(io).directory(), result),
-        final(io).log().len() == 4 ==> final(io).locked() && !final(io).inherited_lease(),
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(io).probes() == 0, !old(io).locked(), old(io).removed() is None,
+    ensures final(io).world() == old(io).world(), released(*final(io),r),
 ))]
-pub(super) fn cleanup<C: Cleanup>(io: &mut C) -> Result<(), C::Error> {
-    if !io.try_lock() {
-        return Ok(());
+fn cleanup<C: Cleanup>(io: &mut C) -> ScratchRelease<C::Error> {
+    match io.try_lock() {
+        Err(e) => return ScratchRelease::Unexamined(e),
+        Ok(false) => return ScratchRelease::InUse,
+        Ok(true) => {}
     }
-    let Some(opened) = io.opened_identity() else {
-        return Ok(());
+    let opened = match io.opened_identity() {
+        Err(e) => return ScratchRelease::Unexamined(e),
+        Ok(id) => id,
     };
-    if io.path_identity() == Some(opened) {
-        return io.remove();
+    match io.path_identity() {
+        Err(e) => ScratchRelease::Unexamined(e),
+        Ok(id) if id == Some(opened) => match io.remove() {
+            Ok(()) => ScratchRelease::Removed,
+            Err(e) => ScratchRelease::RemovalFailed(e),
+        },
+        Ok(_) => ScratchRelease::Detached,
     }
-    Ok(())
 }
 
 verus! {
-    pub(super) enum LeasePhase {
+    pub(super) enum LeasePhase<E> {
         Held,
-        Reopened(FileIdentity, bool),
-        Released(FileIdentity, bool),
+        Reopened(FileIdentity, Result<(),E>),
+        Released(FileIdentity, Result<(),E>),
     }
 }
 
@@ -116,39 +150,41 @@ proof_trait! {
     trait Reopen {
         spec {
             spec fn identity(lease: Self::Lease) -> FileIdentity;
-            spec fn phase(&self) -> LeasePhase;
+            spec fn phase(&self) -> LeasePhase<<Self::Directory as Cleanup>::Error>;
         }
         type Lease;
         type Directory: Cleanup;
 
-        // openat(lease, ".", ...) yields an independent open file description.
-        fn independent(&mut self, lease: &Self::Lease) -> (r: Option<Self::Directory>) {
+        fn independent(&mut self, lease: &Self::Lease) -> (r: Result<Self::Directory,<Self::Directory as Cleanup>::Error>) {
             requires old(self).phase() is Held,
-            ensures final(self).phase() == LeasePhase::Reopened(Self::identity(*lease), r is Some),
-                r matches Some(d) ==> d.directory() == Self::identity(*lease) && d.log().len() == 0 && !d.locked(),
+            ensures final(self).phase() == LeasePhase::Reopened(Self::identity(*lease),match r {Ok(_) => Ok(()), Err(e) => Err(e)}),
+                r matches Ok(d) ==> d.world().directory == Self::identity(*lease) && d.probes() == 0 && !d.locked() && d.removed() is None,
         }
         fn relinquish(&mut self, lease: Self::Lease) -> (r: ()) {
             requires old(self).phase() matches LeasePhase::Reopened(id, _) && id == Self::identity(lease),
-            ensures final(self).phase() == LeasePhase::Released(Self::identity(lease), old(self).phase()->Reopened_1),
+            ensures final(self).phase() == LeasePhase::Released(Self::identity(lease),old(self).phase()->Reopened_1),
         }
     }
 }
 
-pub(super) type CleanupResult<C> = (C, Result<(), <C as Cleanup>::Error>);
+pub(super) type Receipt<C> = (Option<C>, ScratchRelease<<C as Cleanup>::Error>);
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).phase() is Held,
-    ensures final(io).phase() == LeasePhase::Released(R::identity(lease), r is Some),
-        r matches Some((dir, result)) ==> dir.directory() == R::identity(lease)
-            && completed(dir.log(), R::identity(lease), result),
+    ensures match r.0 {
+        None => final(io).phase() matches LeasePhase::Released(id, Err(e)) && id == R::identity(lease) && r.1 == ScratchRelease::Unexamined(e),
+        Some(d) => final(io).phase() == LeasePhase::Released(R::identity(lease), Ok(()))
+            && d.world().directory == R::identity(lease) && released(d,r.1),
+    },
 ))]
-pub(super) fn release<R: Reopen>(
-    io: &mut R,
-    lease: R::Lease,
-) -> Option<CleanupResult<R::Directory>> {
+pub(super) fn release<R: Reopen>(io: &mut R, lease: R::Lease) -> Receipt<R::Directory> {
     let independent = io.independent(&lease);
     io.relinquish(lease);
-    let mut directory = independent?;
-    let result = cleanup(&mut directory);
-    Some((directory, result))
+    match independent {
+        Ok(mut directory) => {
+            let result = cleanup(&mut directory);
+            (Some(directory), result)
+        }
+        Err(e) => (None, ScratchRelease::Unexamined(e)),
+    }
 }

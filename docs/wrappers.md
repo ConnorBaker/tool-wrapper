@@ -195,16 +195,20 @@ command with the staged path, and an artifact editor. It gives the tool the
 same basename inside a private directory alongside the destination. After
 the tool exits successfully, the publisher edits and syncs the staged file,
 then renames it over the destination. Use `PendingOutput` directly when no
-subprocess is needed.
+subprocess is needed. A completed publication yields `PublishedDurably`.
+When the producer skipped publication, `ProducerReturned(report)` gives the
+caller the command outcome and the independent restoration results. A CLI
+can propagate this explicitly with `report.into_cli_status()`.
 
 Use this mode when replacing the destination inode and passing a different
 parent path to the tool fit the adapter's semantics. A tool that embeds its
 output directory can embed the staging path. Keep the destination parent
 and the staged pathname stable, and finish writes before the editor returns.
 When reservation observes an absent destination, publication uses Linux
-`RENAME_NOREPLACE`. Another publisher that reserved the same absent path
-gets `AlreadyExists` while the winner's regular file remains there.
-An unsupported no-replace operation returns the filesystem error.
+`RENAME_NOREPLACE`. A create-only publisher that observes an existing regular
+destination at its final check reports `NotPublished(DestinationExists)`.
+A later race is resolved by the kernel at rename. Any failed rename returns
+`PublicationUnknown` with its original error.
 When reservation observes a regular file, successful publishers replace
 the destination in rename order. The producer and its descendants must finish
 writing the staged file and report write errors before handing it to the editor.
@@ -215,8 +219,7 @@ entry under the filesystem's sync guarantees. Recovering by pathname assumes
 the parent directory itself was durably linked. The vendor executable retains
 the durability supplied by its installer. Cleanup of the staging directory
 happens afterward. If the directory sync fails, the new destination is
-already visible and the wrapper returns the sync error. A rename error
-follows the filesystem's semantics, including ambiguous completion on NFS.
+already visible and the wrapper returns `PublishedDurabilityUnknown` with the sync error.
 [Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html) · [Linux fsync](https://man7.org/linux/man-pages/man2/fsync.2.html)
 
 The [copy example](../examples/publish-output.rs) can publish a normalized GNU
@@ -239,10 +242,11 @@ Remove the temporary directory with `rm -r -- "$demo"` after the demos.
 | --- | --- |
 | `Tool::exec` succeeds | The vendor replaces the wrapper at the same PID. The caller waits for the vendor directly. |
 | `Tool::exec` returns | Launch failed. The wrapper attempts cleanup and returns 127 to the adapter. Return it immediately. |
-| Lease attachment or the spawn protocol reports an error | `Tool::run_command` returns `Ok(RunOutcome::LaunchFailed(error))`. `supervise` and `run_then` attempt a diagnostic and return the integer 127. |
-| The vendor actually exits 127 | `run_command` returns `Ok(RunOutcome::Exited(status))` with code 127. Applications that distinguish these two outcomes should use this API. |
-| The vendor exits or dies by signal | `run_command` returns the direct child's terminal `ExitStatus` in `RunOutcome::Exited`. `supervise` and `exit_status` propagate a normal code unchanged. For signal death they attempt to re-raise the same signal, with numeric fallback `128 + signal` if execution continues. |
-| Supervision fails | `run_command`, `supervise` and `run_then` return an `io::Error`. After spawn the wrapper attempts direct-child cleanup and preserves the original error. |
+| Lease attachment or the spawn protocol reports an error | `Tool::run_command` records `Ok(RunOutcome::LaunchFailed(error))` in `RunReport::outcome`. `supervise` and `run_then` attempt a diagnostic and return the integer 127. |
+| The vendor actually exits 127 | `RunReport::outcome` holds `Ok(RunOutcome::Exited(status))` with code 127. Applications that distinguish these two outcomes should use this API. |
+| The vendor exits or dies by signal | `RunReport::outcome` holds the direct child's terminal `ExitStatus` in `Ok(RunOutcome::Exited(status))`. `supervise` and `exit_status` propagate a normal code unchanged. For signal death they attempt to re-raise the same signal, with numeric fallback `128 + signal` if execution continues. |
+| Supervision fails | `RunReport::outcome` holds the supervision error. `supervise` and `run_then` return it. After spawn the wrapper attempts direct-child cleanup and preserves the original error. |
+| Parent signal restoration fails | `RunReport::restoration` retains each attempted call's result. After an exact zero child wait word, `run_then` skips completion and returns the first restoration error. A failing child or prior error retains priority in the CLI projection. |
 | The wrapper adapter returns to `wrapper_main` | `Ok(code)` supplies the low eight bits of the process exit code. Startup failure or an adapter `Err` produces a diagnostic attempt and status 1. |
 
 A child hook can terminate the child before exec. For example, a parent-PID
@@ -290,8 +294,12 @@ The proof inventory identifies which steps are verified and which rely on Linux 
   `SIGCHLD`, including on a failed launch. Callers that use `SIG_IGN` or
   `SA_NOCLDWAIT` may need to reap other children that exit during supervision.
   The parent attempts to restore the action and then the mask. A failure
-  can leave the corresponding signal state changed. The child outcome still
-  takes precedence, so a success callback can run with signals blocked.
+  can leave the corresponding signal state changed. Embedders receive both
+  results in `RunReport::restoration`, including mask rollback after a
+  setup failure. Code that will continue running under its original signal
+  state must check `RunReport::restoration_error`. It also identifies a
+  failed restoration of a separate stop disposition during job control.
+  Returning CLI wrappers can apply `RunReport::into_outcome`.
   Restoring the caller's mask can deliver signals that are still
   pending at that point. Callers can
   launch separate shim processes in parallel, and the wrapped tool can create
@@ -323,7 +331,11 @@ The proof inventory identifies which steps are verified and which rely on Linux 
   before launch or a regular file with one link. The output must be a regular
   file with one link when opened for editing. Keep the output path and its
   ancestors stable during editing and cleanup, and give concurrent invocations
-  separate output paths.
+  separate output paths. `DirectEditOutcome::Edited` means the edit and close
+  completed. `ProducerReturned(report)` retains the child and signal-restoration
+  observations for an invocation that skipped editing. For a failed edit or
+  close, `DirectEditError` carries the output path and a `DirectEditCause::AfterEdit`
+  with the original error and cleanup result.
 
 ## Library interfaces
 

@@ -5,6 +5,28 @@ use crate::file_identity::FileIdentity;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+/// Why acquisition of the requested scratch directory failed.
+#[derive(Debug)]
+pub enum ScratchFailure<E = std::io::Error> {
+    /// The marker name was not a single ordinary pathname component.
+    InvalidMarkerName,
+    /// The opened directory had the wrong owner or permissions.
+    UnsafeDirectory,
+    /// An existing marker had the wrong type, owner, link count or size.
+    InvalidMarker,
+    /// An unmarked directory already contained entries.
+    UnmarkedContents,
+    /// An operating-system operation failed, possibly during recursive cleanup.
+    Io(E),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<E> From<E> for ScratchFailure<E> {
+    fn from(error: E) -> Self {
+        Self::Io(error)
+    }
+}
+
 pub(super) enum Marker {
     Valid,
     Missing,
@@ -19,6 +41,11 @@ pub(super) struct MarkerFile {
 }
 
 verus! {
+    impl<E> vstd::std_specs::convert::FromSpecImpl<E> for ScratchFailure<E> {
+        open spec fn obeys_from_spec() -> bool { true }
+        open spec fn from_spec(error: E) -> Self { Self::Io(error) }
+    }
+
     pub(super) open spec fn classification(stat: Option<MarkerFile>, owner: u32) -> Marker {
         match stat {
             None => Marker::Missing,
@@ -169,8 +196,6 @@ proof_trait! {
                 final(self)@.context == old(self)@.context,
                 r is Ok ==> final(self)@.marker == Marker::Valid,
         }
-        fn unmarked(&self) -> (e:Self::Error) {}
-        fn invalid(&self) -> (e:Self::Error) {}
     }
 }
 
@@ -180,22 +205,30 @@ proof_trait! {
     ensures final(io)@.context == old(io)@.context,
         history(old(io)@.contents, final(io)@.contents, final(io)@.removals, old(io)@.context.directory, marker@),
         final(io)@.removals.len() > 0 && final(io)@.removals.last().result is Err
-            ==> r == final(io)@.removals.last().result,
+            ==> r == Err(ScratchFailure::Io(final(io)@.removals.last().result->Err_0)),
         r is Ok ==> final(io)@.marker == Marker::Valid && final(io)@.contents.dom().is_empty(),
+        r == Err(ScratchFailure::InvalidMarker) ==> old(io)@.marker == Marker::Invalid,
+        r == Err(ScratchFailure::UnmarkedContents) ==> old(io)@.marker == Marker::Missing && !old(io)@.contents.dom().is_empty(),
+        r != Err(ScratchFailure::InvalidMarkerName) && r != Err(ScratchFailure::UnsafeDirectory),
         old(io)@.marker == Marker::Valid ==> final(io)@.marker == Marker::Valid,
         old(io)@.marker == Marker::Invalid ==> final(io)@.contents == old(io)@.contents
             && final(io)@.marker == old(io)@.marker && r is Err,
         old(io)@.marker == Marker::Missing && !old(io)@.contents.dom().is_empty() ==>
             final(io)@.contents == old(io)@.contents && final(io)@.marker == Marker::Missing && r is Err,
 ))]
-pub(super) fn prepare<A: Entries>(io: &mut A, marker: &[u8], owner: u32) -> Result<(), A::Error> {
+pub(super) fn prepare<A: Entries>(
+    io: &mut A,
+    marker: &[u8],
+    owner: u32,
+) -> Result<(), ScratchFailure<A::Error>> {
     match classify(io.inspect(marker)?, owner) {
-        Marker::Invalid => Err(io.invalid()),
+        Marker::Invalid => Err(ScratchFailure::InvalidMarker),
         Marker::Missing => {
             if io.next()?.is_some() {
-                return Err(io.unmarked());
+                return Err(ScratchFailure::UnmarkedContents);
             }
-            io.create(marker)
+            io.create(marker)?;
+            Ok(())
         }
         Marker::Valid =>
         {

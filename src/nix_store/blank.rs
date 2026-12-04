@@ -3,12 +3,12 @@
 use super::{lexical::first_non_digit, scan::HASH_LEN};
 
 #[cfg(verus_keep_ghost)]
-use super::scan::{candidate_at, digit};
+use super::scan::{candidate_at, digit, has_candidate};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 verus! {
-    pub(super) open spec fn matches_at(bytes: Seq<u8>, index: int, hash: Option<&[u8; HASH_LEN]>) -> bool {
+    pub open spec fn matches_at(bytes: Seq<u8>, index: int, hash: Option<&[u8; HASH_LEN]>) -> bool {
         match hash {
             Some(h) => 0 <= index && index + HASH_LEN <= bytes.len()
                 && bytes.subrange(index,index + HASH_LEN) == h@,
@@ -18,7 +18,7 @@ verus! {
 
     // Independent greedy specification. At a match emit exactly 32 'e'
     // bytes and advance past it. Otherwise retain one original byte.
-    pub(super) open spec fn render(b: Seq<u8>, i: int, h: Option<&[u8; HASH_LEN]>) -> (Seq<u8>, bool)
+    pub open spec fn render(b: Seq<u8>, i: int, h: Option<&[u8; HASH_LEN]>) -> (Seq<u8>, bool)
         decreases b.len() - i,
     {
         if i < 0 || i + HASH_LEN > b.len() {
@@ -27,6 +27,56 @@ verus! {
             (Seq::new(HASH_LEN as nat, |_: int| b'e') + render(b, i + HASH_LEN, h).0, true)
         } else {
             (seq![b[i]] + render(b, i+1, h).0, render(b, i+1, h).1)
+        }
+    }
+
+    // An output digit is an original digit at the same position. This rules
+    // out matches straddling a literal byte and the rewritten suffix.
+    proof fn normal_form(b: Seq<u8>, i: int)
+        requires 0 <= i <= b.len(),
+        ensures {
+            let (out, changed) = render(b, i, None);
+            &&& out.len() == b.len() - i
+            &&& forall|j:int| 0 <= j < out.len() && digit(#[trigger] out[j]) ==> out[j] == b[i+j]
+            &&& !has_candidate(out)
+            &&& changed == (exists|j:int| i <= j && #[trigger] candidate_at(b,j))
+            &&& changed == (out != b.skip(i))
+        },
+        decreases b.len() - i,
+    {
+        if i + HASH_LEN > b.len() { return; }
+        let matched = candidate_at(b,i);
+        let n = if matched { HASH_LEN as int } else { 1int };
+        normal_form(b, i+n);
+        let (tail, _) = render(b, i+n, None);
+        let (out, changed) = render(b, i, None);
+        assert forall|j:int| 0 <= j < out.len() && digit(#[trigger] out[j]) implies out[j] == b[i+j] by {
+            if j >= n { assert(out[j] == tail[j-n]); }
+        }
+        assert forall|j:int| !#[trigger] candidate_at(out,j) by {
+            if candidate_at(out,j) {
+                let window = out.subrange(j,j+HASH_LEN);
+                if j >= n {
+                    assert(window =~= tail.subrange(j-n,j-n+HASH_LEN));
+                    assert(candidate_at(tail,j-n));
+                } else if matched {
+                    assert(digit(window[0]));
+                } else {
+                    let original = b.subrange(i,i+HASH_LEN);
+                    assert forall|k:int| 0 <= k < HASH_LEN implies digit(#[trigger] original[k]) by {
+                        assert(digit(window[k]));
+                        assert(window[k] == out[k]);
+                    }
+                }
+            }
+        }
+        if matched {
+            assert(digit(b.subrange(i,i+HASH_LEN)[0]));
+            assert(out[0] != b.skip(i)[0]);
+        } else {
+            assert(b.skip(i) =~= seq![b[i]] + b.skip(i+1));
+            assert(out.skip(1) =~= tail);
+            assert(b.skip(i).skip(1) =~= b.skip(i+1));
         }
     }
 
@@ -97,4 +147,27 @@ pub(super) fn blank(bytes: &mut [u8], hash: Option<&[u8; HASH_LEN]>) -> bool {
     }
     proof! { assert(bytes@ =~= bytes@.take(at as int) + original.skip(at as int)); }
     changed
+}
+
+/// Replace each group of 32 consecutive Nix base32 bytes with `e` bytes.
+///
+/// Returns true exactly when the input contains a candidate and therefore changes.
+/// The edited slice contains no candidate. A second call returns false and
+/// preserves every byte.
+///
+/// This matches potential references, including bare hashes. Pass only metadata
+/// whose references the caller has determined are incidental.
+#[cfg_attr(verus_keep_ghost, verus_spec(changed =>
+    ensures (final(bytes)@, changed) == render(old(bytes)@, 0, None),
+        final(bytes)@.len() == old(bytes)@.len(),
+        changed == has_candidate(old(bytes)@),
+        changed == (final(bytes)@ != old(bytes)@),
+        !has_candidate(final(bytes)@),
+))]
+pub fn blank_store_hashes(bytes: &mut [u8]) -> bool {
+    proof! {
+        normal_form(bytes@, 0);
+        assert(bytes@.skip(0) =~= bytes@);
+    }
+    blank(bytes, None)
 }

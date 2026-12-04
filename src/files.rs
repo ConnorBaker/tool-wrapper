@@ -1,6 +1,7 @@
 //! Stage inputs for child commands and inspect files for byte-preserving edits.
 
 mod direct;
+pub use direct::{DirectCleanup, DirectEditCause, DirectEditOutcome, EditOperation, RejectedEntry};
 mod hook;
 mod inheritance;
 mod inputs;
@@ -13,7 +14,7 @@ mod staged;
 use crate::artifact::Artifact;
 use crate::file_identity::{FileIdentity, same_identity};
 use crate::path_prefix_map::PathPrefixMap;
-use crate::process::{LinuxExit, RunCompletion, Tool, producer};
+use crate::process::{RunCompletion, RunReport, Tool};
 use rustix::fs::{MemfdFlags, Mode, OFlags};
 use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd, retry_on_intr};
 use std::env;
@@ -339,13 +340,6 @@ fn output_metadata(path: &Path) -> io::Result<Option<direct::Entry>> {
     }
 }
 
-fn rejected_output(fault: direct::Fault, path: &Path) -> io::Error {
-    io::Error::other(match fault {
-        direct::Fault::Nonregular => format!("{} is not a regular file", path.display()),
-        direct::Fault::MultipleLinks => format!("{} has more than one link", path.display()),
-    })
-}
-
 struct DirectOutput;
 
 impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<C> for DirectOutput {
@@ -387,40 +381,81 @@ impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<C> for Direc
     }
 }
 
-fn edit_error(error: direct::Failure<io::Error>, path: &Path, tool: &str) -> io::Error {
-    match error {
-        direct::Failure::Io(error) => error,
-        direct::Failure::Rejected(fault) => rejected_output(fault, path),
-        direct::Failure::MissingOrUnchanged => {
-            io::Error::other(format!("{tool} didn't write {}", path.display()))
+/// The pathname of a failed direct edit and the observations made for that path.
+#[derive(Debug)]
+pub struct DirectEditError {
+    /// The output path used for this invocation.
+    pub path: PathBuf,
+    /// The original cause and any cleanup result.
+    pub cause: DirectEditCause,
+}
+
+impl fmt::Display for DirectEditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use DirectEditCause::*;
+        write!(f, "{}: ", quoted_path(&self.path))?;
+        match &self.cause {
+            BeforeEdit(e) => write!(f, "cannot prepare direct output: {e}"),
+            Rejected(RejectedEntry::Nonregular) => f.write_str("output is not a regular file"),
+            Rejected(RejectedEntry::MultipleLinks) => f.write_str("output must have one link"),
+            MissingOrUnchanged => f.write_str("producer output is absent or unchanged"),
+            ChangedBeforeOpen => f.write_str("output changed before it could be opened"),
+            AfterEdit {
+                operation,
+                error,
+                cleanup,
+            } => {
+                let operation = match operation {
+                    EditOperation::Edit => "edit",
+                    EditOperation::Close => "close",
+                };
+                write!(f, "output {operation} failed ({error}), ")?;
+                match cleanup {
+                    DirectCleanup::Absent => f.write_str("output path was absent"),
+                    DirectCleanup::Skipped => {
+                        f.write_str("cleanup skipped a different or unsuitable entry")
+                    }
+                    DirectCleanup::LookupFailed(e) => write!(f, "cleanup lookup failed: {e}"),
+                    DirectCleanup::Unlinked => f.write_str("output path was unlinked"),
+                    DirectCleanup::UnlinkFailed(e) => write!(f, "cleanup unlink failed: {e}"),
+                }
+            }
         }
-        direct::Failure::ChangedBeforeOpen => io::Error::other(format!(
-            "{} changed before it could be opened",
-            quoted_path(path)
-        )),
+    }
+}
+
+impl std::error::Error for DirectEditError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        use DirectEditCause::*;
+        match &self.cause {
+            BeforeEdit(e) | AfterEdit { error: e, .. } => Some(e),
+            _ => None,
+        }
     }
 }
 
 pub(crate) fn edit_after(
     tool: &Tool,
     command: Command,
-    path: &PathBuf,
+    path: PathBuf,
     editor: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
-) -> io::Result<i32> {
+) -> Result<DirectEditOutcome<RunReport>, DirectEditError> {
     let mut runner = tool;
     direct::produce(
         &mut DirectOutput,
         &mut runner,
         &mut RunCompletion,
-        &mut LinuxExit,
         (command, None),
-        path,
+        &path,
         editor,
     )
-    .map_err(|error| match error {
-        producer::Error::Run(e) => e,
-        producer::Error::Output(e) => edit_error(e, path, &tool.name().to_string_lossy()),
+    .map(|outcome| match outcome {
+        DirectEditOutcome::Edited => DirectEditOutcome::Edited,
+        DirectEditOutcome::ProducerReturned(report) => {
+            DirectEditOutcome::ProducerReturned(report.into_public())
+        }
     })
+    .map_err(|cause| DirectEditError { path, cause })
 }
 
 impl GeneratedFile {
@@ -430,10 +465,11 @@ impl GeneratedFile {
     ///
     /// Returns an error for an existing nonregular or multiply linked entry
     /// or a failed metadata lookup other than a missing path.
-    pub fn new(path: PathBuf) -> io::Result<Self> {
-        let before = direct::check(output_metadata(&path)?)
-            .map_err(|fault| rejected_output(fault, &path))?;
-        Ok(Self { path, before })
+    pub fn new(path: PathBuf) -> Result<Self, DirectEditError> {
+        match direct::observe(output_metadata(&path)) {
+            Ok(before) => Ok(Self { path, before }),
+            Err(cause) => Err(DirectEditError { path, cause }),
+        }
     }
 
     /// Apply an in-place edit to the generated output.
@@ -443,14 +479,21 @@ impl GeneratedFile {
     /// Returns an error if the output is absent, unchanged, unsuitable, or
     /// cannot be opened and verified. After an editor or close error, attempts
     /// to remove the output if the path still names the verified regular file
-    /// and it has one link.
+    /// and it has one link. [`DirectEditCause::AfterEdit`] retains the primary
+    /// error and the cleanup observation. The editor may already have resized
+    /// or written the opened inode. An unlink removes a name and existing
+    /// handles can continue reading the inode. Keep its pathname binding stable
+    /// between the cleanup lookup and unlink.
     pub fn edit(
         self,
-        tool: &str,
         update: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
-    ) -> io::Result<()> {
-        direct::edit(&mut DirectOutput, &self.path, self.before, update)
-            .map_err(|error| edit_error(error, &self.path, tool))
+    ) -> Result<(), DirectEditError> {
+        direct::edit(&mut DirectOutput, &self.path, self.before, update).map_err(|cause| {
+            DirectEditError {
+                path: self.path,
+                cause,
+            }
+        })
     }
 
     /// Rewrite a fresh output if the editor returns replacement bytes.
@@ -458,13 +501,14 @@ impl GeneratedFile {
     ///
     /// # Errors
     /// Returns errors from verifying or reading the output, the editor, or writing the replacement.
-    /// See [`Self::edit`] for the cleanup behavior.
+    /// A read or callback failure before any write also triggers the cleanup
+    /// in [`Self::edit`]. A write failure may leave resized or partially written
+    /// data visible through other handles.
     pub fn rewrite_text(
         self,
-        tool: &str,
         rewrite: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
-    ) -> io::Result<()> {
-        self.edit(tool, |output| output.rewrite(rewrite))
+    ) -> Result<(), DirectEditError> {
+        self.edit(|output| output.rewrite(rewrite))
     }
 }
 
@@ -524,23 +568,39 @@ mod tests {
     }
 
     #[test]
-    fn generated_rewrite_cleans_up_on_editor_error() -> io::Result<()> {
+    fn generated_rewrite_cleans_up_on_editor_error() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
-        let output = directory.path().join("output");
+        let output = directory.path().join("generated-\n");
         let tracked = GeneratedFile::new(output.clone())?;
         fs::write(&output, b"generated")?;
 
-        let error = tracked.rewrite_text("test", |bytes| {
+        let error = tracked.rewrite_text(|bytes| {
             assert_eq!(bytes, b"generated");
             Err(io::ErrorKind::InvalidData.into())
         });
-        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let error = error.unwrap_err();
+        assert_eq!(error.path, output);
+        assert!(error.to_string().starts_with(&format!("{output:?}: ")));
+        assert!(
+            matches!(error.cause, DirectEditCause::AfterEdit { operation: EditOperation::Edit, error, cleanup: DirectCleanup::Unlinked } if error.kind() == io::ErrorKind::InvalidData)
+        );
         assert!(!output.exists());
+        // NUL forces a lookup failure even on mounts that reject non-UTF-8 names.
+        let invalid = directory
+            .path()
+            .join(OsStr::from_bytes(b"generated-\xff\0"));
+        let diagnostic = GeneratedFile::new(invalid.clone()).err().unwrap();
+        assert_eq!(diagnostic.path, invalid);
+        assert!(
+            diagnostic
+                .to_string()
+                .starts_with(&format!("{invalid:?}: "))
+        );
         Ok(())
     }
 
     #[test]
-    fn direct_output_refuses_symlinks_and_hard_links() -> io::Result<()> {
+    fn direct_output_refuses_symlinks_and_hard_links() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let target = directory.path().join("source");
         let output = directory.path().join("output");
@@ -554,11 +614,7 @@ mod tests {
                 fs::hard_link(&target, &output)?;
             }
             assert!(GeneratedFile::new(output.clone()).is_err());
-            assert!(
-                tracked
-                    .edit("test", |_| panic!("followed an alias"))
-                    .is_err()
-            );
+            assert!(tracked.edit(|_| panic!("followed an alias")).is_err());
             assert!(output.symlink_metadata().is_ok());
             assert_eq!(fs::read(&target)?, b"original");
             fs::remove_file(&output)?;
@@ -566,18 +622,16 @@ mod tests {
 
         symlink(target.join("absent"), &output)?;
         assert!(GeneratedFile::new(output).is_err());
-        assert_eq!(
-            GeneratedFile::new(target.join("child"))
-                .err()
-                .unwrap()
-                .kind(),
-            io::ErrorKind::NotADirectory,
+        assert!(
+            matches!(GeneratedFile::new(target.join("child")).err().unwrap().cause,
+            DirectEditCause::BeforeEdit(e) if e.kind() == io::ErrorKind::NotADirectory)
         );
         Ok(())
     }
 
     #[test]
-    fn failed_editor_preserves_a_rebound_or_newly_hardlinked_output() -> io::Result<()> {
+    fn failed_editor_preserves_a_rebound_or_newly_hardlinked_output()
+    -> Result<(), Box<dyn std::error::Error>> {
         for replace_entry in [true, false] {
             let dir = tempfile::tempdir()?;
             let output = dir.path().join("output");
@@ -585,7 +639,7 @@ mod tests {
             let tracked = GeneratedFile::new(output.clone())?;
             fs::write(&output, b"produced")?;
             let error = tracked
-                .edit("test", |_| {
+                .edit(|_| {
                     if replace_entry {
                         fs::write(&other, b"replacement")?;
                         fs::rename(&other, &output)?;
@@ -595,13 +649,60 @@ mod tests {
                     Err(io::Error::other("editor failed"))
                 })
                 .unwrap_err();
-            assert_eq!(error.to_string(), "editor failed");
+            assert!(
+                matches!(error.cause, DirectEditCause::AfterEdit { error, cleanup: DirectCleanup::Skipped, .. } if error.to_string() == "editor failed")
+            );
             if replace_entry {
                 assert_eq!(fs::read(output)?, b"replacement");
             } else {
                 assert_eq!(fs::read(&output)?, b"produced");
                 assert!(same_file(&output.metadata()?, &other.metadata()?));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_observes_the_name_independently_of_partial_inode_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hide_parent in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let parent = dir.path().join("parent");
+            let renamed = dir.path().join("renamed");
+            fs::create_dir(&parent)?;
+            let output = parent.join("output");
+            let tracked = GeneratedFile::new(output.clone())?;
+            fs::write(&output, b"produced")?;
+            let mut retained = File::open(&output)?;
+            let result = tracked.edit(|file| {
+                file.write(0, b"P")?;
+                if hide_parent {
+                    fs::rename(&parent, &renamed)?;
+                    fs::write(&parent, b"not a directory")?;
+                } else {
+                    fs::remove_file(&output)?;
+                }
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            });
+            let DirectEditCause::AfterEdit {
+                operation: EditOperation::Edit,
+                error,
+                cleanup,
+            } = result.unwrap_err().cause
+            else {
+                panic!("expected a failed editor and a cleanup observation");
+            };
+            assert_eq!(error.raw_os_error(), Some(libc::EIO));
+            if hide_parent {
+                assert!(
+                    matches!(cleanup, DirectCleanup::LookupFailed(e) if e.raw_os_error() == Some(libc::ENOTDIR))
+                );
+            } else {
+                assert!(matches!(cleanup, DirectCleanup::Absent));
+            }
+            let mut bytes = Vec::new();
+            retained.read_to_end(&mut bytes)?;
+            assert_eq!(bytes, b"Produced");
         }
         Ok(())
     }
@@ -652,32 +753,31 @@ mod tests {
             panic!("called editor after the file changed")
         });
         assert!(
-            matches!(result, Err(direct::Failure::Io(error)) if error.to_string() == "the artifact length changed before editing")
+            matches!(result, Err(DirectEditCause::BeforeEdit(error)) if error.to_string() == "the artifact length changed before editing")
         );
         assert_eq!(fs::read(path)?, b"p");
         Ok(())
     }
 
     #[test]
-    fn direct_output_keeps_an_unchanged_file_and_removes_a_failed_edit() -> io::Result<()> {
+    fn direct_output_keeps_an_unchanged_file_and_removes_a_failed_edit()
+    -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let output = directory.path().join("output");
         fs::write(&output, b"original")?;
         let tracked = GeneratedFile::new(output.clone())?;
-        assert!(
-            tracked
-                .edit("test", |_| panic!("edited unchanged output"))
-                .is_err()
-        );
+        assert!(tracked.edit(|_| panic!("edited unchanged output")).is_err());
         assert_eq!(fs::read(&output)?, b"original");
 
         let tracked = GeneratedFile::new(output.clone())?;
         fs::write(&output, b"longer result")?;
-        let error = tracked.edit("test", |file| {
+        let error = tracked.edit(|file| {
             file.write(0, b"partial")?;
             Err(io::Error::other("edit failed"))
         });
-        assert_eq!(error.unwrap_err().to_string(), "edit failed");
+        assert!(
+            matches!(error.unwrap_err().cause, DirectEditCause::AfterEdit { error, cleanup: DirectCleanup::Unlinked, .. } if error.to_string() == "edit failed")
+        );
         assert!(!output.exists());
         Ok(())
     }

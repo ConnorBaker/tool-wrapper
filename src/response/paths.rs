@@ -49,14 +49,16 @@ verus! {
             staged: s.staged || edit is Stage,
             rewritten: s.rewritten || value is Some,
             invalid_rebase: s.invalid_rebase || (edit is Rebase && value is None),
-            rendered: s.rendered + input.subrange(s.end, v.start as int) +
-                value.unwrap_or(input.subrange(v.start as int, v.end as int)),
+            rendered: match value {
+                Some(bytes) => crate::byte_edits::splice(input.len(), s.rendered, v.start as int, v.end as int, bytes),
+                None => s.rendered,
+            },
         }
     }
 
     pub(super) closed spec fn summary(log: Seq<Visit>, input: Seq<u8>, sep: Option<u8>) -> Summary
     {
-        log.fold_left(Summary { end:0, valid:true, staged:false, rewritten:false, invalid_rebase:false, rendered:Seq::empty() },
+        log.fold_left(Summary { end:0, valid:true, staged:false, rewritten:false, invalid_rebase:false, rendered:input },
             |s:Summary,v:Visit| record(s,v,input,sep))
     }
 
@@ -103,7 +105,7 @@ verus! {
             let v = #[trigger] log[i];
             expected_edit(kept, plan, depth, group, v.start as int, bytes.subrange(v.start as int, v.end as int), v.result)
         }
-        &&& output == if s.rewritten { (plan.source().prefix)(group) + (s.rendered + bytes.skip(s.end)) }
+        &&& output == if s.rewritten { (plan.source().prefix)(group) + s.rendered }
             else { original }
     }
 
@@ -115,7 +117,7 @@ verus! {
         let output = match spelling(value) { Some(text) => (source.prefix)(group) + text, None => original };
         &&& renders(kept, plan, depth, group, bytes, sep, log, original, output)
         &&& (spelling(value) is Some) == s.rewritten && (value is Stage) == s.staged
-        &&& spelling(value).unwrap_or(bytes) == s.rendered + bytes.skip(s.end)
+        &&& spelling(value).unwrap_or(bytes) == s.rendered
         &&& after == (before || s.invalid_rebase)
     }
 
@@ -196,9 +198,8 @@ pub(super) fn walk<F, I: Traversal<F>>(
             edits.original() == input@, edits.cursor().unwrap_or(0) <= cursor,
             changed ==> edits.cursor() is Some,
             (edits.cursor() is Some) == summary(log, input@, sep).rewritten,
-            summary(log, input@, sep).rendered == edits.rendered() +
-                input@.subrange(edits.cursor().unwrap_or(0) as int, cursor as int),
-            edits.cursor() is None ==> edits.rendered().len() == 0,
+            edits.value() == summary(log, input@, sep).rendered,
+            edits.cursor() is None ==> edits.value() == input@,
             changed == summary(log, input@, sep).staged,
             (changed || changes(field_words(input@, sep, cursor as int, children))) == changes(field_words(input@, sep, 0, children)),
             forall|i: int| 0 <= i < log.len() ==> {
@@ -214,9 +215,6 @@ pub(super) fn walk<F, I: Traversal<F>>(
                 assert forall|s:int, e:int| !(#[trigger] field_range(input@, sep, cursor as int, s, e)) by {
                     if cursor <= s < input.len() { assert(Some(input@[s]) == sep); }
                 }
-                let copied = edits.cursor().unwrap_or(0) as int;
-                assert(input@.subrange(copied, cursor as int) + input@.skip(cursor as int) =~= input@.skip(copied));
-                assert(input@.skip(0) =~= input@);
             }
             let value = match edits.finish() {
                 None => PathEdit::Keep,
@@ -226,13 +224,13 @@ pub(super) fn walk<F, I: Traversal<F>>(
             proof! {
                 assert(io.visits() =~= old(io).visits()+field_words(input@, sep, 0, children));
                 assert(spelling(value).unwrap_or(input@) =~=
-                    summary(log, input@, sep).rendered+input@.skip(cursor as int));
+                    summary(log, input@, sep).rendered);
                 let plan = I::plan(frame);
                 assert(selection(io.registrations(), plan, depth as nat, group as int, input@, sep, log, value, *old(invalid_rebase), *invalid_rebase));
             }
             return Ok(value);
         };
-        proof_decl! { let ghost prev = log; let ghost from = cursor; let ghost copied = edits.cursor().unwrap_or(0); }
+        proof_decl! { let ghost prev = log; }
         proof! {
             split_field(input@, sep, cursor as int, start as int, end as int, children);
             changes_join(children(start as int), field_words(input@, sep, end as int, children));
@@ -250,10 +248,6 @@ pub(super) fn walk<F, I: Traversal<F>>(
                 let v = #[trigger] log[i];
                 expected_edit(io.registrations(), I::plan(frame), depth as nat, group as int, v.start as int, input@.subrange(v.start as int, v.end as int), v.result)
             } by { if i < prev.len() { assert(prev[i] == log[i]); } }
-            assert(input@.subrange(copied as int, from as int) + input@.subrange(from as int, start as int)
-                =~= input@.subrange(copied as int, start as int));
-            assert(input@.subrange(copied as int, start as int) + input@.subrange(start as int, end as int)
-                =~= input@.subrange(copied as int, end as int));
         }
         cursor = end;
         let staged = matches!(decision, PathEdit::Stage(_));

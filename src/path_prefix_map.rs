@@ -27,6 +27,10 @@ impl PathPrefixMap {
 
     /// Parse colon-separated `target=source` entries with the prefix-map escapes.
     ///
+    /// To layer maps, join their encodings with a literal colon. Both inputs
+    /// must parse. For each path the second map takes precedence when it
+    /// matches, even if the first map has a longer matching prefix.
+    ///
     /// # Errors
     /// Returns an error if an entry lacks its separator, has an unescaped
     /// `=`, or uses an invalid or incomplete escape.

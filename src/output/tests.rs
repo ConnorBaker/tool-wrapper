@@ -2,8 +2,10 @@ use super::*;
 use std::fs;
 use std::os::unix::fs::symlink;
 
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
 #[test]
-fn preserves_previous_output_on_edit_error() -> io::Result<()> {
+fn preserves_previous_output_on_edit_error() -> TestResult {
     let directory = tempfile::tempdir()?;
     let destination = directory.path().join("archive.a");
     fs::write(&destination, b"old")?;
@@ -16,7 +18,9 @@ fn preserves_previous_output_on_edit_error() -> io::Result<()> {
         output.write(0, b"bad")?;
         output.rewrite(|_| Err(io::Error::other("edit failed")))
     });
-    assert_eq!(error.unwrap_err().to_string(), "edit failed");
+    assert!(
+        matches!(error, Err(PublishError::NotPublished(UnpublishedCause::Io(e))) if e.to_string() == "edit failed")
+    );
     assert_eq!(fs::read(&destination)?, b"old");
     assert!(!staged.exists());
 
@@ -39,7 +43,7 @@ fn preserves_previous_output_on_edit_error() -> io::Result<()> {
 }
 
 #[test]
-fn refuses_symlinks_and_hardlinked_outputs() -> io::Result<()> {
+fn refuses_symlinks_and_hardlinked_outputs() -> TestResult {
     let directory = tempfile::tempdir()?;
     let destination = directory.path().join("archive.a");
     fs::write(&destination, b"old")?;
@@ -66,7 +70,7 @@ fn refuses_symlinks_and_hardlinked_outputs() -> io::Result<()> {
 }
 
 #[test]
-fn refuses_a_staged_path_replaced_during_edit() -> io::Result<()> {
+fn refuses_a_staged_path_replaced_during_edit() -> TestResult {
     let directory = tempfile::tempdir()?;
     let destination = directory.path().join("archive.a");
     fs::write(&destination, b"old")?;
@@ -82,17 +86,17 @@ fn refuses_a_staged_path_replaced_during_edit() -> io::Result<()> {
             Ok(())
         })
         .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "staged output changed before publication"
-    );
+    assert!(matches!(
+        error,
+        PublishError::NotPublished(UnpublishedCause::ChangedStaged)
+    ));
     assert_eq!(fs::read(&destination)?, b"old");
     assert!(!staged.parent().unwrap().exists());
     Ok(())
 }
 
 #[test]
-fn rechecks_destination_after_edit_without_following_a_symlink() -> io::Result<()> {
+fn rechecks_destination_after_edit_without_following_a_symlink() -> TestResult {
     let directory = tempfile::tempdir()?;
     let destination = directory.path().join("output");
     let referent = directory.path().join("other");
@@ -107,14 +111,17 @@ fn rechecks_destination_after_edit_without_following_a_symlink() -> io::Result<(
         })
         .unwrap_err();
 
-    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(matches!(
+        error,
+        PublishError::NotPublished(UnpublishedCause::InvalidDestination)
+    ));
     assert_eq!(fs::read_link(&destination)?, referent);
     assert_eq!(fs::read(&referent)?, b"untouched");
     Ok(())
 }
 
 #[test]
-fn rename_replaces_only_the_destination_link() -> io::Result<()> {
+fn rename_replaces_only_the_destination_link() -> TestResult {
     let directory = tempfile::tempdir()?;
     let destination = directory.path().join("output");
     let hard_link = directory.path().join("other");
@@ -129,14 +136,14 @@ fn rename_replaces_only_the_destination_link() -> io::Result<()> {
 }
 
 #[test]
-fn competing_publications_honor_the_destination_seen_at_reservation() -> io::Result<()> {
+fn competing_publications_honor_the_destination_seen_at_reservation() -> TestResult {
     for existing in [false, true] {
         let root = tempfile::tempdir()?;
         let destination = root.path().join("output");
         if existing {
             fs::write(&destination, b"previous")?;
         }
-        let stage = |contents: &[u8]| -> io::Result<_> {
+        let stage = |contents: &[u8]| -> TestResult<_> {
             let pending = PendingOutput::new(&destination)?;
             fs::write(pending.path(), contents)?;
             Ok(pending)
@@ -154,12 +161,17 @@ fn competing_publications_honor_the_destination_seen_at_reservation() -> io::Res
             (other.join().unwrap(), b)
         });
         let bytes = fs::read(&destination)?;
+        let collision = |error: &PublishError| match error {
+            PublishError::NotPublished(UnpublishedCause::DestinationExists) => true,
+            PublishError::PublicationUnknown(e) => e.kind() == io::ErrorKind::AlreadyExists,
+            _ => false,
+        };
         match (existing, a, b) {
             (true, Ok(()), Ok(())) => assert!(bytes == b"a" || bytes == b"b"),
-            (false, Ok(()), Err(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+            (false, Ok(()), Err(e)) if collision(&e) => {
                 assert_eq!(bytes, b"a")
             }
-            (false, Err(e), Ok(())) if e.kind() == io::ErrorKind::AlreadyExists => {
+            (false, Err(e), Ok(())) if collision(&e) => {
                 assert_eq!(bytes, b"b")
             }
             outcome => panic!("unexpected publication results {outcome:?}"),
@@ -170,7 +182,7 @@ fn competing_publications_honor_the_destination_seen_at_reservation() -> io::Res
 }
 
 #[test]
-fn reservation_owns_a_private_sibling_and_preserves_the_requested_basename() -> io::Result<()> {
+fn reservation_owns_a_private_sibling_and_preserves_the_requested_basename() -> TestResult {
     let root = tempfile::tempdir()?;
     for (basename, stem) in [
         (b"output".as_slice(), b".tool-wrapper-".as_slice()),
@@ -188,7 +200,7 @@ fn reservation_owns_a_private_sibling_and_preserves_the_requested_basename() -> 
                     fs::remove_file(&destination)?;
                 }
                 Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => continue,
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
         let pending = PendingOutput::new(&destination)?;

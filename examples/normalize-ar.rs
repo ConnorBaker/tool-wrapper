@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use tool_wrapper::{artifact::normalize_archive_metadata, wrap_tool};
+use tool_wrapper::{artifact::normalize_archive_metadata, files::DirectEditOutcome, wrap_tool};
 
 fn main() -> ExitCode {
     wrap_tool!(Some("ar"), |tool| {
@@ -13,7 +13,11 @@ fn main() -> ExitCode {
             && operation == b"crU"
         {
             let output = PathBuf::from(OsStr::from_bytes(output));
-            tool.edit_output(tool.command(&tool.args), output, normalize_archive_metadata)
+            match tool.edit_output(tool.command(&tool.args), output, normalize_archive_metadata) {
+                Ok(DirectEditOutcome::Edited) => Ok(0),
+                Ok(DirectEditOutcome::ProducerReturned(report)) => report.into_cli_status(),
+                Err(error) => Err(std::io::Error::other(error)),
+            }
         } else {
             Ok(tool.forward())
         }

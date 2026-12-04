@@ -1,5 +1,6 @@
 //! Run signal setup, rollback and restoration through the Linux ABI.
 use std::mem::MaybeUninit;
+use tool_wrapper::process::SignalRestoration;
 
 unsafe extern "C" {
     fn setup_script(
@@ -35,7 +36,7 @@ fn signal_setup_and_restore_match_linux_abi() {
     };
     assert_eq!(size, size_of::<libc::sigaction>());
     // SAFETY: setup_script initialized the complete object.
-    let result = tool_wrapper::process::check_signal_setup_and_restoration(unsafe {
+    let (setup, restoration) = tool_wrapper::process::check_signal_setup_and_restoration(unsafe {
         watched.assume_init_ref()
     });
     // SAFETY: The model returns the number of calls for this scenario.
@@ -50,10 +51,30 @@ fn signal_setup_and_restore_match_linux_abi() {
             5
         }
     );
-    let first_error = errors.into_iter().find(|&error| error != 0).map(i32::from);
+    let errno = |r: &std::io::Result<()>| r.as_ref().err().map_or(0, |e| e.raw_os_error().unwrap());
     assert_eq!(
-        result.map_err(|error| error.raw_os_error()),
-        first_error.map_or(Ok(()), |error| Err(Some(error)))
+        errno(&setup),
+        i32::from(if block != 0 { block } else { install })
+    );
+    match &restoration {
+        SignalRestoration::Unchanged => assert_ne!(block, 0),
+        SignalRestoration::Rollback { mask: rollback } => {
+            assert!(block == 0 && install != 0);
+            assert_eq!(errno(rollback), i32::from(mask));
+        }
+        SignalRestoration::Attempted {
+            disposition,
+            mask: restored,
+        } => {
+            assert!(block == 0 && install == 0);
+            assert_eq!(errno(disposition), i32::from(action));
+            assert_eq!(errno(restored), i32::from(mask));
+        }
+    }
+    let first_error = errors.into_iter().find(|&error| error != 0).unwrap_or(0);
+    assert_eq!(
+        errno(&setup.and(restoration.into_result())),
+        i32::from(first_error)
     );
 
     kani::cover!(block != 0, "block failure");

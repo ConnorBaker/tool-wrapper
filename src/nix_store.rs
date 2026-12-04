@@ -5,6 +5,8 @@ mod lexical;
 mod positioned;
 mod scan;
 
+pub use blank::blank_store_hashes;
+
 use crate::artifact::Artifact;
 use scan::{HASH_LEN, scan_candidates};
 use std::io;
@@ -71,14 +73,6 @@ pub fn contains_store_hash_candidate(output: &Artifact<'_>) -> io::Result<bool> 
             positioned::scan_file(&mut PositionedFile(open.handle()), output.size())
         }
     }
-}
-
-/// Replace each group of 32 consecutive Nix base32 bytes with `e` bytes.
-///
-/// This matches potential references, including bare hashes. Pass only metadata
-/// whose references the caller has determined are incidental.
-pub fn blank_store_hashes(bytes: &mut [u8]) -> bool {
-    blank::blank(bytes, None)
 }
 
 #[cfg(test)]

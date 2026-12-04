@@ -8,6 +8,7 @@
   "artifact::object_elf::kani_proofs::object_elf64_native_name_origin": ["name index above 65535"],
   "artifact::object_elf::kani_proofs::object_elf64_payload_reads_match_wire_extent": [],
   "artifact::object_elf::kani_proofs::object_elf64_resolves_extended_numbering": [],
+  "artifact::object_elf::kani_proofs::object_elf64_numbering_requests_the_exact_file_window": ["maximum extended section count at the last possible file offset", "in-bounds extended section count read fails"],
   "artifact::object_elf::kani_proofs::object_elf64_section_fields_match_wire_bytes": [],
   "artifact::object_elf::kani_proofs::object_elf64_section_names_and_payloads_borrow_wire_offsets": [],
   "artifact::object_elf::kani_proofs::object_elf64_table_extents_and_row_origins": ["extended section table above 65535 rows", "extended program table above 65535 rows"],
@@ -40,6 +41,8 @@
     "earlier invalid newline beats later NUL"
   ],
   "process::producer_runner::native_producer_returns_launch_result": [
+    "zero exit blocked by restoration failure", "distinct cleanup wait word",
+    "primary cleanup and restoration failures coexist", "job-control restoration retains its own signal and errno",
     "supervision errno", "launch errno", "original supervision error payload", "original launch error payload",
     "child exited 127", "exact zero",
     "nonzero wait word with zero exit byte", "no scratch", "borrowed scratch lease"

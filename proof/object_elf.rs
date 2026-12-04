@@ -132,35 +132,52 @@ fn word<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
     bytes[at..at + N].try_into().unwrap()
 }
 
-#[kani::proof]
-#[kani::unwind(7)]
-fn object_elf64_resolves_extended_numbering() {
-    // A header independent of the backing bytes also covers overlapping
-    // headers: a real image is the case where the two observations agree.
-    let fields: [u8; 64] = kani::any();
+// These three object methods can only read the 64 bytes of section zero.
+// Leave its offset, the logical file length, and the read outcome independent.
+#[derive(Clone, Copy)]
+struct SectionZero<'a> {
+    offset: u64,
+    length: u64,
+    bytes: &'a [u8; 64],
+    fault: bool,
+    read: &'a std::cell::Cell<bool>,
+}
+
+impl<'a> ReadRef<'a> for SectionZero<'a> {
+    fn len(self) -> Result<u64, ()> {
+        Ok(self.length)
+    }
+
+    fn read_bytes_at(self, offset: u64, size: u64) -> Result<&'a [u8], ()> {
+        assert_eq!((offset, size), (self.offset, 64));
+        assert!(!self.read.replace(true));
+        if self.fault || crate::file_bytes::range_end(offset, size, self.length).is_none() {
+            Err(())
+        } else {
+            Ok(self.bytes)
+        }
+    }
+
+    fn read_bytes_at_until(self, _: core::ops::Range<u64>, _: u8) -> Result<&'a [u8], ()> {
+        unreachable!("numbering never requests a string")
+    }
+}
+
+fn check_numbering<'a>(
+    fields: &[u8; 64],
+    data: impl ReadRef<'a>,
+    zero: Option<&[u8]>,
+    mut observed: impl FnMut(bool),
+) {
     let h = fields
         .as_slice()
         .read_at::<FileHeader64<LittleEndian>>(0)
         .unwrap();
-    let file = arbitrary_image();
-    let super::Artifact::Bytes(image) = &file else {
-        unreachable!()
-    };
-    let cache = super::Cache::default();
-    let data = super::Metadata {
-        file: &file,
-        cache: &cache,
-    };
-    let at = u64::from_le_bytes(word(&fields, 40));
-    let stride = u16::from_le_bytes(word(&fields, 58));
-    let zero = if at != 0 && stride == 64 {
-        image.get(at as usize..).and_then(|tail| tail.get(..64))
-    } else {
-        None
-    };
-    let programs = u16::from_le_bytes(word(&fields, 56));
-    let sections = u16::from_le_bytes(word(&fields, 60));
-    let strings = u16::from_le_bytes(word(&fields, 62));
+    let at = u64::from_le_bytes(word(fields, 40));
+    let can_request = at != 0 && u16::from_le_bytes(word(fields, 58)) == 64;
+    let programs = u16::from_le_bytes(word(fields, 56));
+    let sections = u16::from_le_bytes(word(fields, 60));
+    let strings = u16::from_le_bytes(word(fields, 62));
     let expected_programs = if programs == 0xffff {
         zero.map(|r| u32::from_le_bytes(word(r, 44)))
     } else {
@@ -177,8 +194,75 @@ fn object_elf64_resolves_extended_numbering() {
         _ => None,
     };
     assert_eq!(h.phnum(LittleEndian, data).ok(), expected_programs);
+    observed(can_request && programs == 0xffff);
     assert_eq!(h.shnum(LittleEndian, data).ok(), expected_sections);
+    observed(can_request && sections == 0);
     assert_eq!(h.shstrndx(LittleEndian, data).ok(), expected_strings);
+    observed(can_request && strings == 0xffff);
+}
+
+#[kani::proof]
+#[kani::unwind(7)]
+fn object_elf64_resolves_extended_numbering() {
+    // Independent header observations include every overlapping-header image.
+    let fields: [u8; 64] = kani::any();
+    let at = u64::from_le_bytes(word(&fields, 40));
+    let stride = u16::from_le_bytes(word(&fields, 58));
+    let file = arbitrary_image();
+    let super::Artifact::Bytes(image) = &file else {
+        unreachable!()
+    };
+    let cache = super::Cache::default();
+    let data = super::Metadata {
+        file: &file,
+        cache: &cache,
+    };
+    let zero = image.get(at as usize..).and_then(|tail| tail.get(..64));
+    check_numbering(
+        &fields,
+        data,
+        zero.filter(|_| at != 0 && stride == 64),
+        |_| {},
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(7)]
+fn object_elf64_numbering_requests_the_exact_file_window() {
+    let fields: [u8; 64] = kani::any();
+    let at = u64::from_le_bytes(word(&fields, 40));
+    let stride = u16::from_le_bytes(word(&fields, 58));
+    let bytes: [u8; 64] = kani::any();
+    let read = std::cell::Cell::new(false);
+    let data = SectionZero {
+        offset: at,
+        length: kani::any(),
+        bytes: &bytes,
+        fault: kani::any(),
+        read: &read,
+    };
+    let fits = u128::from(at) + 64 <= u128::from(data.length);
+    let available = at != 0 && stride == 64 && fits && !data.fault;
+    check_numbering(
+        &fields,
+        data,
+        available.then_some(bytes.as_slice()),
+        |expected| {
+            assert_eq!(read.replace(false), expected);
+        },
+    );
+    let extended = u16::from_le_bytes(word(&fields, 60)) == 0;
+    kani::cover!(
+        extended
+            && available
+            && at == u64::MAX - 64
+            && u64::from_le_bytes(word(&bytes, 32)) == u64::from(u32::MAX),
+        "maximum extended section count at the last possible file offset"
+    );
+    kani::cover!(
+        extended && at != 0 && stride == 64 && fits && data.fault,
+        "in-bounds extended section count read fails"
+    );
 }
 
 fn check_table<T>(

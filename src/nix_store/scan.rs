@@ -4,10 +4,10 @@
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(super) const HASH_LEN: usize = 32;
+pub const HASH_LEN: usize = 32;
 
 verus! {
-    pub(super) open spec fn digit(b: u8) -> bool {
+    pub open spec fn digit(b: u8) -> bool {
         b'0' <= b <= b'9' || b'a' <= b <= b'd' || b'f' <= b <= b'n'
             || b'p' <= b <= b's' || b'v' <= b <= b'z'
     }
@@ -22,12 +22,12 @@ verus! {
         bytes.fold_left(run, |n,b| step(n,b))
     }
 
-    pub(super) open spec fn candidate_at(bytes: Seq<u8>, start: int) -> bool {
+    pub open spec fn candidate_at(bytes: Seq<u8>, start: int) -> bool {
         0 <= start && start + HASH_LEN <= bytes.len()
         && bytes.subrange(start, start + HASH_LEN).all(|b| digit(b))
     }
 
-    pub(super) open spec fn has_candidate(bytes: Seq<u8>) -> bool {
+    pub open spec fn has_candidate(bytes: Seq<u8>) -> bool {
         exists|i:int| #[trigger] candidate_at(bytes,i)
     }
 

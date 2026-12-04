@@ -258,8 +258,11 @@ pub fn is_elf(output: &Artifact<'_>) -> io::Result<bool> {
 ///
 /// The callback sees the original bytes of each matching section in table
 /// order. Selection uses the names at entry, including when a callback edits
-/// the section-name table itself. Returning `true`
-/// writes the fixed-size buffer back to that section's original file offset.
+/// the section-name table itself. Returning `true` approves writing the
+/// fixed-size buffer back to that section's original file offset. On success
+/// the result is `true` if any callback approved a write, even for identical
+/// bytes or an empty section. On every return, bytes outside the approved
+/// section ranges retain their entry values.
 /// Keep the backing file at its recorded length and stable against other
 /// writers and status-flag changes throughout the edit.
 /// For a compatible format with a different object-file version, use
@@ -383,7 +386,8 @@ impl<F> elf::Source for SectionEditor<'_, '_, F> {
 
 /// Set each regular or GNU thin archive member's date, UID, and GID to zero.
 /// A GNU name table with blank metadata retains its padding. Inputs without
-/// archive magic are left untouched.
+/// archive magic are left untouched. After success, normalizing the same
+/// bytes again requires no writes.
 ///
 /// # Errors
 ///

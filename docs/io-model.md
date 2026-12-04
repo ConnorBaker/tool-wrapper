@@ -191,6 +191,22 @@ observable through another name. Marker validation excludes NUL before the
 first directory mutation.
 [Marker protocol](../src/scratch/prepare.rs) [Cleanup](../src/scratch/cleanup.rs)
 
+Acquisition checks the marker name before anchoring the path. A failure returns
+the attempted path with a reason. Applications can match
+`InvalidMarkerName`, `UnsafeDirectory`, `InvalidMarker` or `UnmarkedContents`.
+An operating-system error retains its original value and errno in `Io` and
+in the error's source chain. An error while clearing a valid marked directory
+can follow earlier successful removals. [Acquisition](../src/scratch/acquire.rs) [Public errors](../src/scratch.rs)
+
+A caller that owns the scratch directory can consume it with `release()`.
+`Removed` confirms recursive removal succeeded. `InUse` means the
+independent lock was busy. `Detached` means the leased directory was
+absent from its original path or had been replaced. `Unexamined(error)`
+preserves a failed observation before any removal. `RemovalFailed(error)`
+preserves the recursive removal error and permits a partially removed tree.
+Ordinary drop runs the same procedure and attempts a diagnostic only for a
+failed removal. [Release law and driver](../src/scratch/cleanup.rs)
+
 ## Publication
 
 Reservation resolves the destination, splits the parent and basename, and
@@ -215,11 +231,37 @@ error skips the callback and ends publication. On success the wrapper runs
 the editor, syncs the opened file, and revalidates the staged entry. It opens
 the destination parent for reading. A no-follow lookup of the destination
 basename, the rename into that basename, and the final directory sync all
-use that same descriptor. An error before rename stops publication. A
-directory sync error follows a successful rename and leaves the entry in
-place. Success covers the new entry under the filesystem's sync guarantees.
-Staging-directory cleanup takes place afterward. Linux documents that NFS
-can report a rename error after the server has completed it.
+use that same descriptor. Staging-directory cleanup takes place afterward.
+
+The domain distinguishes three possible histories for this invocation's
+artifact: it was never installed, it was installed with crash durability
+unconfirmed, or its installation was durable. The public report describes
+the set of histories consistent with the observed replies.
+
+| Observed effects | Public report | Possible histories |
+| --- | --- | --- |
+| Preparation or edit failed, or staged-file sync failed | `NotPublished(cause)` | Never installed |
+| A create-only reservation's final lookup sees a regular destination | `NotPublished(DestinationExists)` | Never installed |
+| Rename returned an error | `PublicationUnknown(errno)` | All three |
+| Rename succeeded and destination-directory sync failed | `PublishedDurabilityUnknown(errno)` | Installed, including possibly durable |
+| Rename and destination-directory sync succeeded | `Ok(())` from `publish`, `PublishedDurably` from `publish_output` | Durable under the filesystem's sync guarantees |
+
+Verus proves this equality of possible histories for every trace admitted by
+the production driver. The original syscall error is available in each error
+variant that carries one. On NFS a server can complete a rename before an
+error reaches the client. The driver therefore treats every failed rename
+reply as ambiguous, including a racing `RENAME_NOREPLACE` that returned
+`EEXIST`. This describes what this invocation established, even if a later
+writer changes the destination. [Publication law and implementation](../src/output/publication.rs)
+
+A producer authorizes publication only after the exact zero wait word and
+successful restoration. Otherwise `ProducerReturned(report)` contains the
+original process report, including the complete terminal status or launch
+error and the restoration observations. The staging owner and pending editor
+are dropped before that report returns. Applications can distinguish a
+failed launch from exit 127, and signal 15 from exit 143. CLI callers
+explicitly choose `report.into_cli_status()` to diagnose launch failure or
+propagate a signal. [Supervision and reservation](../src/output/reservation.rs)
 
 The source still uses its staged pathname. Its binding and the path to the
 intended parent must stay stable until the relevant lookups. For a destination
@@ -233,7 +275,10 @@ protected from overwrite by the kernel's atomic no-replace operation.
 Two reservations made before either rename illustrate the distinction. Starting
 with a regular file, both publishers succeeded. The pathname read B after the
 second rename, while a descriptor opened after the first still read A. Starting
-with an absent name, the second publisher received `EEXIST` and A remained.
+with an absent name, the winner's entry remains. A contender that observes
+the winner in its final check returns `DestinationExists`. If both checks saw
+an absent name, the kernel prevents the second installation; its error reply
+is reported as `PublicationUnknown`.
 Holding the parent descriptor fixes the directory, but Linux rename has no
 operand for the expected destination inode. Conditional replacement among
 cooperating writers would need a stable lock shared across renames and a
@@ -294,10 +339,20 @@ time before the producer. The post-producer pathname and the opened file
 must both pass type, link-count and version checks before editing. After an
 editor or close error the driver checks the pathname again and attempts
 unlink only for the opened identity with a single regular-file link. Other
-errors never initiate cleanup. The editor or close error takes priority
-over cleanup errors. Linux releases a descriptor on interrupted close, so
-the wrapper treats that outcome as released. The interval between the last
-lookup and unlink requires a stable binding. [Direct-edit protocol](../src/files/direct.rs)
+errors skip cleanup. `DirectEditCause::AfterEdit` identifies the failed operation,
+preserves its original error, and reports one of five observations. The lookup
+found no entry, found an unsuitable or different entry, or failed with an
+error. For a matching entry the unlink either succeeded or reported its own
+error. These are observations at the time of each call. Cleanup compares device and
+inode after releasing the original descriptor. If the original inode is
+deleted, reuse of its number can also satisfy this comparison. Removing the
+intended entry therefore depends on a stable pathname binding and identity
+through cleanup. A successful unlink
+removes a name while existing handles can retain the partially edited inode.
+Even a failed read in a whole-file rewrite triggers this cleanup. A successful
+resize followed by a failed write can leave both the new length and a written
+prefix. Linux releases a descriptor on interrupted close, so the wrapper
+treats that outcome as released. [Direct-edit protocol](../src/files/direct.rs)
 [Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
 
 ## Process effects
@@ -335,14 +390,16 @@ state. Signal setup captures the old values and attempts rollback if
 installing the disposition fails. Restoration attempts both operations in
 order and preserves error priority. A restoration failure during pre-exec
 returns the error to the spawn protocol. The parent explicitly attempts both
-restoration calls on each ordinary return and preserves the launch or
-supervision result. Disarming the guard requires both calls to have returned for the saved pair. Rust also invokes the guard during unwinding while it is armed. The Verus ordering theorem covers ordinary returns.
+restoration calls on each ordinary post-setup return. The report pairs the
+primary outcome with both restoration results. A setup error carries either
+an unchanged state or the result of rolling back the mask. Disarming the guard requires both calls to have returned for the saved pair. Rust also invokes the guard during unwinding while it is armed. The Verus ordering theorem covers ordinary returns.
 The waiter can observe no state change, stop, continue, terminal status, or error. Signal dispatch is an attempt.
 A matching job-control stop installs the default action for that one signal,
 queues it, and unblocks it only if queuing succeeded. After a successful
 install, every returning path attempts to reblock the signal and restore the
-saved action. These are cleanup attempts and can themselves fail. The first
-error propagates through supervision. A terminal wait status has a separate
+saved action. These cleanup attempts can themselves fail. A failed disposition
+restoration identifies the affected signal and preserves the first earlier
+error, if any. Otherwise the first operation error propagates. A terminal wait status has a separate
 protocol. An exit code returns directly. For a signal death the wrapper
 attempts to reset, unblock, and raise that signal. The caller can observe a
 signal death or, if control returns, the numeric fallback. Verus checks the
@@ -381,9 +438,9 @@ The setup and restoration ABI harness runs the production signal driver and
 succeed or fail with its own Linux errno. An arbitrary byte position in
 each signal set checks the transfer of opaque mask values. The C side checks
 the target, operation and saved disposition fields on installation and
-restoration. If installation fails, rollback restores the mask. During
-ordinary restoration both calls are attempted, and two failures preserve
-the first errno. The kernel supplies the actual masks and delivery effects.
+restoration. If installation fails, the report retains the mask rollback result.
+During ordinary restoration both independent results survive to the caller.
+The CLI projection selects the first errno after an exact zero child status. The kernel supplies the actual masks and delivery effects.
 [Signal ABI harness](../proof/signal_restore.rs) [C model](../proof/signal_restore.c)
 
 Restoration reinstalls the saved mask and disposition when the calls
@@ -402,15 +459,16 @@ theorem starts with a poll of the newly launched target, after setup.
 [Linux signal action implementation](https://github.com/torvalds/linux/blob/v7.0/kernel/signal.c)
 · [Linux child wait semantics](https://man7.org/linux/man-pages/man2/waitpid.2.html)
 
-Parent-only fault injection on aarch64 exercised each restoration call
-independently and both together. Denying action restoration left
-`SIGCHLD` at its temporary default. Denying mask restoration left
-`SIGTERM` blocked. In all four configurations the parent reported the
-same primary outcome for exit 0, exit 37, signal death, launch failure
-and supervision failure. With a successful child, a `run_then` callback
-actually observed the blocked `SIGTERM` and the wrapper returned 0. The
-experiment induced these failures. It establishes error precedence, not
-their frequency on Linux. [Launch result](../src/process/launch.rs)
+The parent-only fault fixture denies disposition and mask restoration
+individually and together. The report retains the primary wait word or
+launch error and each injected errno. Exact child success authorizes
+completion only if both calls succeed. A failing status and a launch or
+supervision error take priority for the CLI. A failed installation and
+failed mask rollback also retain both errors. A failed job-control disposition restoration preserves the
+affected signal, its restoration error, and any earlier stop or reblock
+error. A caller that needs its original signal state can inspect
+`RunReport::restoration_error` before continuing.
+[Native failure fixture](../nix/tests/process_lifecycle.py) · [Report and projection](../src/process/launch.rs)
 
 The proof's at-most-once property counts forwarding attempts for one
 received observation. Signal generation counts and delivery to descendants

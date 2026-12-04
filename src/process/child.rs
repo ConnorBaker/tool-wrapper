@@ -10,8 +10,12 @@ pub(super) enum Child<Status> {
     Exited(Status),
 }
 
-pub(crate) enum Outcome<Status, Error> {
+/// The direct child terminated or launch failed before its terminal status could be observed.
+#[derive(Debug)]
+pub enum Outcome<Status, Error> {
+    /// The complete wait status, including signal and core-dump bits.
     Exited(Status),
+    /// Lease setup, spawn, or a child hook failed.
     LaunchFailed(Error),
 }
 

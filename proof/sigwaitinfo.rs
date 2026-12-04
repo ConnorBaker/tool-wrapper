@@ -30,6 +30,7 @@ pub fn check() {
     assert_eq!(size, size_of::<libc::siginfo_t>());
     let result = LinuxSupervision {
         watched: watched_signals(),
+        unrestored_stop: None,
     }
     .receive();
     // SAFETY: Both getters return counters owned by the linked single-receipt model.

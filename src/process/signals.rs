@@ -3,6 +3,79 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+/// Failed restoration of a job-control signal disposition during supervision.
+#[derive(Debug)]
+pub struct UnrestoredStop<E> {
+    /// Signal whose temporary disposition may remain installed.
+    pub signal: i32,
+    /// Error from reinstalling the saved disposition.
+    pub error: E,
+}
+
+/// Operations attempted to put the supervisor's signal state back as it was.
+#[derive(Debug)]
+pub enum SignalRestoration<E> {
+    /// Blocking the watched set failed before the caller state changed.
+    Unchanged,
+    /// Setting up SIGCHLD failed after blocking. Only the mask needed restoration.
+    Rollback {
+        /// Restoring the saved mask after setup failed.
+        mask: Result<(), E>,
+    },
+    /// Both calls returned, in disposition-then-mask order.
+    Attempted {
+        /// Reinstalling the original SIGCHLD disposition.
+        disposition: Result<(), E>,
+        /// Reinstalling the thread's original signal mask.
+        mask: Result<(), E>,
+    },
+}
+
+verus! {
+    impl<E> SignalRestoration<E> {
+        pub open spec fn first(self) -> Result<(),E> {
+            match self {
+                Self::Unchanged => Ok(()),
+                Self::Rollback { mask } => mask,
+                Self::Attempted { disposition, mask } => match disposition { Err(e) => Err(e), Ok(()) => mask },
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<E> SignalRestoration<E> {
+    /// First failed restoration in syscall order, if any.
+    #[must_use]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures match self.first() {
+        Err(e) => r matches Some(observed) && *observed == e,
+        Ok(()) => r is None,
+    },))]
+    pub fn error(&self) -> Option<&E> {
+        match self {
+            Self::Unchanged => None,
+            Self::Attempted {
+                disposition: Err(e),
+                ..
+            } => Some(e),
+            Self::Rollback { mask } | Self::Attempted { mask, .. } => mask.as_ref().err(),
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.first(),))]
+    /// Return the first failed restoration in syscall order.
+    ///
+    /// # Errors
+    /// Returns the disposition error first, then the mask error.
+    pub fn into_result(self) -> Result<(), E> {
+        match self {
+            Self::Unchanged => Ok(()),
+            Self::Rollback { mask } => mask,
+            Self::Attempted { disposition, mask } => disposition.and(mask),
+        }
+    }
+}
+
 verus! {
     // One successful SIG_SETMASK observation. Linux samples these sets at the
     // mask change, after the disposition restore. Handlers may run before
@@ -81,10 +154,10 @@ proof_trait! {
 }
 
 verus! {
-    pub(super) open spec fn restoration<M, A, E>(phase: Phase<M,A,E>, mask: M, action: A) -> Option<Result<(),E>> {
+    pub(super) open spec fn restoration<M, A, E>(phase: Phase<M,A,E>, mask: M, action: A) -> Option<SignalRestoration<E>> {
         match phase {
-            Phase::RestoreAttempted(m, a, Ok(()), r) if m == mask && a == action => Some(r),
-            Phase::RestoreAttempted(m, a, Err(e), _) if m == mask && a == action => Some(Err(e)),
+            Phase::RestoreAttempted(m, a, disposition, mask_result) if m == mask && a == action =>
+                Some(SignalRestoration::Attempted { disposition, mask: mask_result }),
             _ => None,
         }
     }
@@ -106,25 +179,32 @@ verus! {
     }
 }
 
+type SetupResult<M, A, E> = Result<(M, A), (E, SignalRestoration<E>)>;
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).phase() == Phase::Setup(*watched),
     ensures match result {
         Ok((mask, child)) => final(io).phase() == Phase::Ready(mask, child),
-        Err(error) => final(io).phase() == Phase::BlockFailed(error)
-            || (final(io).phase() matches Phase::RollbackAttempted(saved, original, _) &&
-                original == error && mask_boundary(final(io), saved)),
+        Err((error, SignalRestoration::Unchanged)) => final(io).phase() == Phase::BlockFailed(error),
+        Err((error, SignalRestoration::Rollback { mask })) =>
+            final(io).phase() matches Phase::RollbackAttempted(saved, original, rollback) &&
+                original == error && rollback == mask && mask_boundary(final(io), saved),
+        _ => false,
     },
 ))]
 pub(super) fn block<S: SignalIo>(
     io: &mut S,
     watched: &S::Mask,
-) -> Result<(S::Mask, S::Child), S::Error> {
-    let mask = io.block(watched)?;
+) -> SetupResult<S::Mask, S::Child, S::Error> {
+    let mask = match io.block(watched) {
+        Ok(mask) => mask,
+        Err(error) => return Err((error, SignalRestoration::Unchanged)),
+    };
     match io.default_child() {
         Ok(child) => Ok((mask, child)),
         Err(error) => {
-            let _ = io.restore_mask(&mask);
-            Err(error)
+            let mask = io.restore_mask(&mask);
+            Err((error, SignalRestoration::Rollback { mask }))
         }
     }
 }
@@ -137,10 +217,10 @@ pub(super) fn restore<S: SignalIo>(
     io: &mut S,
     mask: &S::Mask,
     child: &S::Child,
-) -> Result<(), S::Error> {
-    let action = io.restore_child(child);
+) -> SignalRestoration<S::Error> {
+    let disposition = io.restore_child(child);
     let mask = io.restore_mask(mask);
-    action.and(mask)
+    SignalRestoration::Attempted { disposition, mask }
 }
 
 // One suspension uses a single signal and its singleton mask throughout.
@@ -198,23 +278,43 @@ proof_trait! {
     }
 }
 
+pub(super) enum StopFailure<E> {
+    Operation(E),
+    Disposition { earlier: Option<E>, restore: E },
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).phase() is Ready,
     ensures match final(io).phase() {
-        StopPhase::InstallFailed(error) => result == Err(error),
-        StopPhase::Restored(Err(error), _, _) | StopPhase::Restored(Ok(()), Err(error), _) =>
-            result == Err(error),
-        StopPhase::Restored(Ok(()), Ok(()), restored) => result == restored,
+        StopPhase::InstallFailed(e) => result == Err(StopFailure::Operation(e)),
+        StopPhase::Restored(stopped, blocked, restored) => {
+            let operation = match stopped { Ok(()) => blocked, Err(e) => Err(e) };
+            match restored {
+                Err(e) => result == Err(StopFailure::Disposition { earlier: match operation { Err(prior) => Some(prior), Ok(()) => None }, restore: e }),
+                Ok(()) => result == match operation { Err(e) => Err(StopFailure::Operation(e)), Ok(()) => Ok(()) },
+            }
+        },
         _ => false,
     },
 ))]
-pub(super) fn suspend<S: StopIo>(io: &mut S) -> Result<(), S::Error> {
-    let saved = io.install_default()?;
+pub(super) fn suspend<S: StopIo>(io: &mut S) -> Result<(), StopFailure<S::Error>> {
+    let saved = match io.install_default() {
+        Ok(saved) => saved,
+        Err(e) => return Err(StopFailure::Operation(e)),
+    };
     let stopped = match io.raise() {
         Ok(()) => io.unblock(),
         Err(error) => Err(error),
     };
-    let blocked = io.reblock();
-    let restored = io.restore(&saved);
-    stopped.and(blocked).and(restored)
+    let operation = stopped.and(io.reblock());
+    match io.restore(&saved) {
+        Err(restore) => Err(StopFailure::Disposition {
+            earlier: operation.err(),
+            restore,
+        }),
+        Ok(()) => match operation {
+            Err(e) => Err(StopFailure::Operation(e)),
+            Ok(()) => Ok(()),
+        },
+    }
 }

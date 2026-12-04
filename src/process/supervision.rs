@@ -227,7 +227,9 @@ proof_trait! {
                 old(self).state().job.eligible_stop() == Some(signal),
                 old(self).state().accesses.len() > 0, old(self).state().accesses.last() is Poll,
             ensures
+                final(self).state().unrestored_stop matches Some(stop) ==> result is Err && stop.signal == signal,
                 final(self).state() == (Observations { suspended: Some(signal),
+                    unrestored_stop: final(self).state().unrestored_stop,
                     failure: match result { Err(e) => Some(e), _ => None }, ..old(self).state() }),
                 {
                     let pid = old(self).state().accesses.last()->Poll_0;
@@ -288,6 +290,7 @@ verus! {
         // Reconstruct the expected stop from the returned wait status and signal notice.
         pub job: JobControl,
         pub suspended: Option<i32>,
+        pub unrestored_stop: Option<super::signals::UnrestoredStop<E>>,
         pub failure: Option<E>,
     }
 
@@ -308,13 +311,13 @@ verus! {
     }
 
     pub(super) open spec fn ready_to_supervise<S: Supervision>(waiter: &S) -> bool {
-        &&& waiter.state().accesses.len() == 0 && waiter.state().failure is None && waiter.state().pending is None
+        &&& waiter.state().unrestored_stop is None && waiter.state().accesses.len() == 0 && waiter.state().failure is None && waiter.state().pending is None
         &&& waiter.state().job.stopped_by is None && waiter.state().job.requested is None
     }
 
     pub(super) open spec fn wait_outcome<S: Supervision>(waiter: &S, result: Result<WaitStatus,S::Error>) -> bool {
         match result {
-            Ok(status) => reaped(waiter.state().accesses) == Some(status) && waiter.state().failure is None,
+            Ok(status) => reaped(waiter.state().accesses) == Some(status) && waiter.state().failure is None && waiter.state().unrestored_stop is None,
             Err(error) => reaped(waiter.state().accesses) is None && waiter.state().failure == Some(error),
         }
     }
@@ -434,7 +437,7 @@ pub(super) fn supervise<S: Supervision>(
         invariant
             pid == child.identity(), target == address(child, shared_group),
             addressed(effects.state().accesses, pid, shared_group, None),
-            effects.state().failure is None, job == effects.state().job,
+            effects.state().failure is None, effects.state().unrestored_stop is None, job == effects.state().job,
             // Only these deliveries may remain unforwarded at the next poll.
             match effects.state().pending {
                 None => true,

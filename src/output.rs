@@ -2,7 +2,7 @@
 
 use crate::artifact::Artifact;
 use crate::files::{file_identity, open_nonblocking};
-use crate::process::{LinuxExit, RunCompletion, Tool, producer};
+use crate::process::{RunCompletion, RunReport, Tool};
 use rustix::fs::{AtFlags, CWD, FileType, OFlags, RenameFlags, renameat, renameat_with, statat};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, Permissions};
@@ -16,7 +16,16 @@ use tempfile::{Builder, TempDir};
 
 mod publication;
 mod reservation;
-use publication::{Entry, Failure, Lookup, RenameMode};
+pub use publication::UnpublishedCause;
+use publication::{Entry, Lookup, PublicationError, RenameMode};
+/// `PublishedDurably` means both syncs and the installation succeeded.
+/// `ProducerReturned(report)` carries the original [`RunReport`] when the producer skipped publication.
+pub type PublishOutcome = publication::PublishOutcome<RunReport>;
+
+/// `NotPublished(cause)` means the invocation stopped before rename.
+/// `PublicationUnknown(error)` preserves a failed rename's error. A remote server may have installed the file.
+/// `PublishedDurabilityUnknown(error)` preserves the directory-sync error after successful rename.
+pub type PublishError = PublicationError<io::Error>;
 
 /// A private path for a producer that writes a fresh, single-file output.
 ///
@@ -32,10 +41,8 @@ impl PendingOutput {
     /// # Errors
     /// Rejects invalid paths and existing nonregular destinations. Returns errors
     /// from resolving the working directory, inspecting the destination, or creating the directory.
-    pub fn new(destination: &Path) -> io::Result<Self> {
-        reservation::reserve(&mut Filesystem, destination.as_os_str().as_bytes())
-            .map(Self)
-            .map_err(publication_error)
+    pub fn new(destination: &Path) -> Result<Self, PublishError> {
+        reservation::reserve(&mut Filesystem, destination.as_os_str().as_bytes()).map(Self)
     }
 
     /// Pass this path to the producer in place of the destination.
@@ -59,12 +66,16 @@ impl PendingOutput {
     /// before publication. Editing, syncing the staged file, or opening the
     /// destination directory for reading can fail before the rename.
     /// Creating a destination that another writer has already published returns
-    /// `AlreadyExists`. Filesystems without no-replace support return their error.
+    /// [`UnpublishedCause::DestinationExists`] if the final check observes it.
     /// A destination-directory sync error is returned after a successful rename.
     /// The new entry is visible and its crash durability is uncertain.
-    /// A rename error is returned unchanged. A filesystem such as NFS may
-    /// report a rename error after replacing the destination.
-    pub fn publish(self, edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>) -> io::Result<()> {
+    /// Any rename syscall error, including a racing create-only collision, yields
+    /// `PublishError::PublicationUnknown` with its original error. A remote
+    /// filesystem can install the file and then report failure.
+    pub fn publish(
+        self,
+        edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
         publication::publish(
             &mut Filesystem,
             &self.0.staged,
@@ -72,7 +83,6 @@ impl PendingOutput {
             self.0.mode,
             edit,
         )
-        .map_err(publication_error)
     }
 }
 
@@ -83,21 +93,22 @@ pub(crate) fn produce(
     destination: &Path,
     command: impl FnOnce(&Path) -> io::Result<Command>,
     edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
-) -> io::Result<i32> {
+) -> Result<PublishOutcome, PublishError> {
     reservation::produce(
         &mut Filesystem,
         &mut Filesystem,
         &mut tool,
         &mut RunCompletion,
-        &mut LinuxExit,
         destination.as_os_str().as_bytes(),
         |staged: &PathBuf| command(staged),
         None,
         edit,
     )
-    .map_err(|error| match error {
-        producer::Error::Run(e) => e,
-        producer::Error::Output(e) => publication_error(e),
+    .map(|result| match result {
+        publication::PublishOutcome::PublishedDurably => PublishOutcome::PublishedDurably,
+        publication::PublishOutcome::ProducerReturned(report) => {
+            PublishOutcome::ProducerReturned(report.into_public())
+        }
     })
 }
 
@@ -129,19 +140,37 @@ fn basename(path: &Path) -> io::Result<&Path> {
         .ok_or(io::ErrorKind::InvalidInput.into())
 }
 
-fn publication_error(failure: Failure<io::Error>) -> io::Error {
-    match failure {
-        Failure::Io(error) => error,
-        Failure::InvalidPath => io::Error::new(io::ErrorKind::InvalidInput, "invalid output path"),
-        Failure::InvalidStaged => io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected a new regular output file",
-        ),
-        Failure::ChangedStaged => io::Error::other("staged output changed before publication"),
-        Failure::InvalidDestination => io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "output path must name a regular file",
-        ),
+impl std::fmt::Display for PublishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use UnpublishedCause::*;
+        match self {
+            Self::NotPublished(cause) => {
+                f.write_str("output not published: ")?;
+                match cause {
+                    Io(e) => e.fmt(f),
+                    InvalidPath => f.write_str("invalid output path"),
+                    InvalidStaged => f.write_str("expected a new regular output file"),
+                    ChangedStaged => f.write_str("staged output changed before publication"),
+                    InvalidDestination => f.write_str("output path must name a regular file"),
+                    DestinationExists => f.write_str("destination already exists"),
+                }
+            }
+            Self::PublicationUnknown(e) => write!(f, "output publication unknown: {e}"),
+            Self::PublishedDurabilityUnknown(e) => {
+                write!(f, "output published, durability unknown: {e}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PublishError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotPublished(UnpublishedCause::Io(e))
+            | Self::PublicationUnknown(e)
+            | Self::PublishedDurabilityUnknown(e) => Some(e),
+            Self::NotPublished(_) => None,
+        }
     }
 }
 

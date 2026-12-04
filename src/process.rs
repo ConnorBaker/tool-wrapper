@@ -54,13 +54,90 @@ impl PreparedArgs {
     }
 }
 
-/// What happened when a supervised command was launched.
-pub enum RunOutcome {
-    /// The direct child was reaped with this wait status. A child hook can
-    /// terminate the child before the command's executable starts.
-    Exited(ExitStatus),
-    /// Lease attachment, spawn, or a pre-exec hook returned this error.
-    LaunchFailed(io::Error),
+/// The terminal status or launch failure observed for a command.
+pub type RunOutcome = child::Outcome<ExitStatus, io::Error>;
+/// Both the primary command outcome and the caller's signal restoration.
+pub type RunReport = launch::Report<ExitStatus, io::Error>;
+pub use reap::ChildCleanup;
+pub use signals::{SignalRestoration, UnrestoredStop};
+
+impl RunReport {
+    /// Return the child's code or propagate its signal after releasing resources.
+    /// A failed launch writes its diagnostic and returns 127.
+    ///
+    /// # Errors
+    /// Returns any setup or supervision error, or a restoration error after exact success.
+    pub fn into_cli_status(self) -> io::Result<i32> {
+        match self.into_outcome()? {
+            RunOutcome::Exited(status) => Ok(exit_status(status)),
+            RunOutcome::LaunchFailed(error) => {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "wrapper: error launching producer: {error}"
+                );
+                Ok(entry::LAUNCH_FAILED)
+            }
+        }
+    }
+
+    /// Project the report for a returning CLI. A zero wait word requires
+    /// successful restoration. A failing status or prior error takes priority.
+    ///
+    /// # Errors
+    /// Returns a setup or supervision error, or the first restoration error after success.
+    pub fn into_outcome(self) -> io::Result<RunOutcome> {
+        use std::os::unix::process::ExitStatusExt;
+        let zero = matches!(&self.outcome, Ok(RunOutcome::Exited(s)) if s.into_raw() == 0);
+        self.project_status(zero)
+    }
+}
+
+impl launch::Report<child::WaitStatus, io::Error> {
+    pub(crate) fn into_public(self) -> RunReport {
+        RunReport {
+            unrestored_stop: self.unrestored_stop,
+            outcome: self
+                .outcome
+                .map(|o| o.map_status(child::WaitStatus::into_exit_status)),
+            cleanup: self
+                .cleanup
+                .map(|c| c.map_status(child::WaitStatus::into_exit_status)),
+            restoration: self.restoration,
+        }
+    }
+}
+
+impl<S: std::fmt::Display, E: std::fmt::Display> std::fmt::Display for ChildCleanup<S, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reaped(s) => write!(f, "direct child reaped with {s}"),
+            Self::OwnershipLost => f.write_str("supervision reported ECHILD before cleanup"),
+            Self::ProbeFailed(e) => write!(f, "failed to probe the direct child: {e}"),
+            Self::KillFailed(e) => write!(f, "failed to terminate the direct child: {e}"),
+            Self::WaitFailed(e) => write!(f, "failed to reap the direct child: {e}"),
+        }
+    }
+}
+
+impl<S, E> ChildCleanup<S, E> {
+    fn map_status<T>(self, f: impl FnOnce(S) -> T) -> ChildCleanup<T, E> {
+        match self {
+            Self::Reaped(s) => ChildCleanup::Reaped(f(s)),
+            Self::OwnershipLost => ChildCleanup::OwnershipLost,
+            Self::ProbeFailed(e) => ChildCleanup::ProbeFailed(e),
+            Self::KillFailed(e) => ChildCleanup::KillFailed(e),
+            Self::WaitFailed(e) => ChildCleanup::WaitFailed(e),
+        }
+    }
+}
+
+impl<S, E> child::Outcome<S, E> {
+    fn map_status<T>(self, f: impl FnOnce(S) -> T) -> child::Outcome<T, E> {
+        match self {
+            Self::Exited(status) => child::Outcome::Exited(f(status)),
+            Self::LaunchFailed(error) => child::Outcome::LaunchFailed(error),
+        }
+    }
 }
 
 /// The installed wrapper, vendor executable, caller arguments, and staged inputs.
@@ -200,27 +277,22 @@ impl Tool {
     /// concurrently. Implicit output pipes are detected after spawn, at which
     /// point the wrapper attempts to kill and reap the direct child.
     ///
-    /// # Errors
-    /// Returns `InvalidInput` for an implicit output pipe, or errors from
-    /// signal setup, waiting, or job control. If the command fails to launch,
-    /// returns [`RunOutcome::LaunchFailed`]. A fatal supervision error after a
-    /// successful spawn preserves the original error. An `ECHILD` error ends
-    /// cleanup immediately. Otherwise the wrapper probes the direct child. If
-    /// it remains outstanding, cleanup sends `SIGKILL` and waits after success
-    /// or `ESRCH`.
-    /// A failed ownership probe suppresses signaling. Cleanup is best effort
-    /// if probing, signaling, or reaping fails.
-    pub fn run_command(mut command: Command, lease: Option<&File>) -> io::Result<RunOutcome> {
-        match Self::supervise_command(&mut command, lease)? {
-            child::Outcome::Exited(status) => Ok(RunOutcome::Exited(status.into_exit_status())),
-            child::Outcome::LaunchFailed(error) => Ok(RunOutcome::LaunchFailed(error)),
-        }
+    /// The report records setup or supervision errors, launch failure and the
+    /// child's terminal status independently of any failure restoring the
+    /// caller's signal state. Inspect restoration before continuing work that
+    /// requires the caller's original signal settings.
+    /// An implicit output pipe produces `InvalidInput`. After a fatal supervision
+    /// error the wrapper probes the child, sends SIGKILL if still owned, and
+    /// waits after success or ESRCH. ECHILD ends cleanup immediately.
+    #[must_use]
+    pub fn run_command(mut command: Command, lease: Option<&File>) -> RunReport {
+        Self::supervise_command(&mut command, lease).into_public()
     }
 
     fn supervise_command(
         command: &mut Command,
         lease: Option<&File>,
-    ) -> io::Result<child::Outcome<child::WaitStatus, io::Error>> {
+    ) -> launch::Report<child::WaitStatus, io::Error> {
         let mut parent = LinuxLaunch {
             command,
             lease,
@@ -234,7 +306,8 @@ impl Tool {
         )
     }
 
-    /// Run a command and call `complete` if it exits successfully. Release the
+    /// Run a command and call `complete` after exact child success and successful
+    /// restoration of the parent's signal state. Release the
     /// optional scratch directory before completion or propagation of the exit
     /// status. On failure, drop the callback before propagating the status so
     /// its captured resources can be released.
@@ -261,12 +334,14 @@ impl Tool {
     /// Run a producer against a private output path, then publish its edited file.
     ///
     /// Command preparation receives a path in a private sibling directory.
-    /// A failed preparation or producer drops the staging directory before
-    /// returning or propagating the terminating signal.
+    /// A producer that did not authorize editing returns its complete [`RunReport`]
+    /// in `PublishOutcome::ProducerReturned`.
+    /// The caller can inspect the child and restoration results directly or
+    /// opt into CLI signal and exit handling with `RunReport::into_cli_status`.
     ///
     /// # Errors
-    /// Returns staging, command preparation, supervision, or publication
-    /// errors. A nonzero producer status is propagated without publishing.
+    /// Returns staging, command preparation, or publication errors with the known
+    /// publication state. A failed preparation or producer releases the staging directory.
     /// Publication requires read access to the destination directory. See
     /// [`PendingOutput::publish`](crate::output::PendingOutput::publish) for
     /// concurrent creation and errors reported after a successful rename.
@@ -276,7 +351,7 @@ impl Tool {
         destination: &Path,
         command: impl FnOnce(&Path) -> io::Result<Command>,
         edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
-    ) -> io::Result<i32> {
+    ) -> Result<crate::output::PublishOutcome, crate::output::PublishError> {
         crate::output::produce(self, destination, command, edit)
     }
 
@@ -286,15 +361,16 @@ impl Tool {
     /// # Errors
     ///
     /// The output must satisfy [`crate::files::GeneratedFile`]'s path and file requirements.
-    /// Returns errors from output inspection, supervision, or editing. A
-    /// nonzero vendor exit is propagated as a status without running the editor.
-    /// Any bytes the producer already wrote to this path remain in place.
+    /// A filesystem or editor failure returns [`DirectEditError`](crate::files::DirectEditError).
+    /// If the command or signal restoration prevents editing, [`DirectEditOutcome::ProducerReturned`](crate::files::DirectEditOutcome::ProducerReturned)
+    /// retains the complete [`RunReport`]. A CLI can call `report.into_cli_status()`.
+    /// Any output written by a skipped producer remains at its path.
     pub fn edit_output(
         &self,
         command: Command,
         output: PathBuf,
         edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
-    ) -> io::Result<i32> {
+    ) -> Result<crate::files::DirectEditOutcome<RunReport>, crate::files::DirectEditError> {
         let cwd = command
             .get_current_dir()
             .map(|dir| dir.as_os_str().as_bytes());
@@ -302,7 +378,7 @@ impl Tool {
             cwd,
             output.into_os_string().into_vec(),
         )));
-        crate::files::edit_after(self, command, &path, edit)
+        crate::files::edit_after(self, command, path, edit)
     }
 }
 
@@ -451,7 +527,10 @@ impl launch::Parent for LinuxLaunch<'_> {
     ) -> (LinuxSupervision, launch::OutputPipes) {
         drop(child.stdin.take());
         (
-            LinuxSupervision { watched: *watched },
+            LinuxSupervision {
+                watched: *watched,
+                unrestored_stop: None,
+            },
             launch::OutputPipes {
                 stdout: child.stdout.is_some(),
                 stderr: child.stderr.is_some(),
@@ -469,13 +548,17 @@ impl launch::Parent for LinuxLaunch<'_> {
     fn release_child(
         &mut self,
         child: Self::Child,
-        _: LinuxSupervision,
+        waiter: LinuxSupervision,
         _: &io::Result<child::WaitStatus>,
-    ) {
+    ) -> Option<UnrestoredStop<io::Error>> {
         drop(child);
+        waiter.unrestored_stop
     }
 
-    fn release(&mut self, _: &impl signals::SignalIo<Mask = Self::Mask, Child = Self::Action>) {
+    fn release(
+        &mut self,
+        _: &impl signals::SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>,
+    ) {
         self.saved = None;
     }
 }
@@ -511,10 +594,14 @@ struct LinuxSignalIo;
 /// Exercise both verified drivers with the native signal adapter.
 #[cfg(kani)]
 #[doc(hidden)]
-pub fn check_signal_setup_and_restoration(watched: &libc::sigset_t) -> io::Result<()> {
+pub fn check_signal_setup_and_restoration(
+    watched: &libc::sigset_t,
+) -> (io::Result<()>, SignalRestoration<io::Error>) {
     let mut io = LinuxSignalIo;
-    let (mask, action) = signals::block(&mut io, watched)?;
-    signals::restore(&mut io, &mask, &action)
+    match signals::block(&mut io, watched) {
+        Err((e, restoration)) => (Err(e), restoration),
+        Ok((mask, action)) => (Ok(()), signals::restore(&mut io, &mask, &action)),
+    }
 }
 
 impl signals::SignalIo for LinuxSignalIo {
@@ -566,8 +653,13 @@ impl signals::SignalIo for LinuxSignalIo {
 }
 
 fn check(result: libc::c_int) -> io::Result<()> {
+    check_errno(result).map_err(io::Error::from_raw_os_error)
+}
+
+fn check_errno(result: libc::c_int) -> Result<(), i32> {
     if result < 0 {
-        Err(io::Error::last_os_error())
+        // SAFETY: Linux exposes this thread's errno at this address after a failed libc call.
+        Err(unsafe { *libc::__errno_location() })
     } else {
         Ok(())
     }
@@ -636,7 +728,6 @@ impl entry::Exec for LinuxExec<'_> {
 
 impl reap::DirectChild for std::process::Child {
     type Error = io::Error;
-    type Status = ExitStatus;
 
     fn pid(&self) -> i32 {
         Pid::from_child(self).as_raw_pid()
@@ -650,16 +741,17 @@ impl reap::DirectChild for std::process::Child {
         error.raw_os_error() == Some(libc::ESRCH)
     }
 
-    fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
+    fn poll(&mut self) -> io::Result<Option<child::WaitStatus>> {
         self.try_wait()
+            .map(|status| status.map(child::WaitStatus::from_exit_status))
     }
 
     fn terminate(&mut self) -> io::Result<()> {
         self.kill()
     }
 
-    fn reap(&mut self) {
-        let _ = self.wait();
+    fn reap(&mut self) -> io::Result<child::WaitStatus> {
+        self.wait().map(child::WaitStatus::from_exit_status)
     }
 }
 
@@ -701,6 +793,7 @@ impl group::Terminal for LinuxTerminal {
 
 struct LinuxSupervision {
     watched: libc::sigset_t,
+    unrestored_stop: Option<UnrestoredStop<io::Error>>,
 }
 
 // Keep the libc return and its output storage together. On failure the
@@ -787,7 +880,19 @@ impl supervision::Supervision for LinuxSupervision {
     }
 
     fn suspend(&mut self, signal: i32) -> io::Result<()> {
-        signals::suspend(&mut LinuxStop::new(signal))
+        signals::suspend(&mut LinuxStop::new(signal)).map_err(|failure| {
+            let errno = match failure {
+                signals::StopFailure::Operation(e) => e,
+                signals::StopFailure::Disposition { earlier, restore } => {
+                    self.unrestored_stop = Some(UnrestoredStop {
+                        signal,
+                        error: io::Error::from_raw_os_error(restore),
+                    });
+                    earlier.unwrap_or(restore)
+                }
+            };
+            io::Error::from_raw_os_error(errno)
+        })
     }
 
     fn forward(&mut self, target: supervision::Target<&Self::Child>, delivery: Delivery<Signal>) {
@@ -820,16 +925,16 @@ impl LinuxStop {
 
 impl signals::StopIo for LinuxStop {
     type Action = libc::sigaction;
-    type Error = io::Error;
+    type Error = i32;
 
-    fn install_default(&mut self) -> io::Result<Self::Action> {
+    fn install_default(&mut self) -> Result<Self::Action, i32> {
         // SAFETY: The initialized buffers are disjoint and the signal is catchable.
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = libc::SIG_DFL;
             libc::sigemptyset(&raw mut action.sa_mask);
             let mut saved = std::mem::zeroed();
-            check(libc::sigaction(
+            check_errno(libc::sigaction(
                 self.signal,
                 &raw const action,
                 &raw mut saved,
@@ -838,14 +943,14 @@ impl signals::StopIo for LinuxStop {
         }
     }
 
-    fn raise(&mut self) -> io::Result<()> {
+    fn raise(&mut self) -> Result<(), i32> {
         // SAFETY: Queue the selected signal while it is blocked.
-        check(unsafe { libc::raise(self.signal) })
+        check_errno(unsafe { libc::raise(self.signal) })
     }
 
-    fn unblock(&mut self) -> io::Result<()> {
+    fn unblock(&mut self) -> Result<(), i32> {
         // SAFETY: The initialized mask contains only the selected signal.
-        check(unsafe {
+        check_errno(unsafe {
             libc::sigprocmask(
                 libc::SIG_UNBLOCK,
                 &raw const self.only,
@@ -854,16 +959,16 @@ impl signals::StopIo for LinuxStop {
         })
     }
 
-    fn reblock(&mut self) -> io::Result<()> {
+    fn reblock(&mut self) -> Result<(), i32> {
         // SAFETY: The initialized mask contains only the selected signal.
-        check(unsafe {
+        check_errno(unsafe {
             libc::sigprocmask(libc::SIG_BLOCK, &raw const self.only, std::ptr::null_mut())
         })
     }
 
-    fn restore(&mut self, action: &Self::Action) -> io::Result<()> {
+    fn restore(&mut self, action: &Self::Action) -> Result<(), i32> {
         // SAFETY: install_default saved this disposition for the same signal.
-        check(unsafe { libc::sigaction(self.signal, action, std::ptr::null_mut()) })
+        check_errno(unsafe { libc::sigaction(self.signal, action, std::ptr::null_mut()) })
     }
 }
 

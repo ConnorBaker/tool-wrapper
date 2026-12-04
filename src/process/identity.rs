@@ -18,7 +18,7 @@ verus! {
 
         // A final cleanup wait can release the PID even if its outcome is unknown.
         pub(super) open spec fn consumes(self) -> bool {
-            self is Reap || self matches Self::Cleanup(_, Action::AlreadyReaped | Action::Wait)
+            self is Reap || self matches Self::Cleanup(_, Action::AlreadyReaped | Action::Wait(_))
         }
 
         pub(super) open spec fn permitted(self, pid: P, shared: bool, last: bool) -> bool {

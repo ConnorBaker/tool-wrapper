@@ -9,6 +9,10 @@ use crate::{header, layout};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+#[path = "../../proof/archive_normal_form.rs"]
+mod normal_form;
+
 verus! {
     pub(super) open spec fn normalized(bytes: Seq<u8>, offsets:Seq<u64>, value:Seq<u8>) -> Seq<u8>
         decreases offsets.len(),
@@ -197,14 +201,11 @@ fn collect<A: ArchiveInput>(
             offsets.push(at);
         }
         proof! {
-            if let Some(tail) = layout::members(io.bytes(),next,limit,thin) {
-                assert((seq![_physical] + tail).drop_first() =~= tail);
-            }
+            normal_form::step(io.bytes(),at,limit,thin,value@,_physical.declared,_physical.table,next);
             if forall|i:int| 0 <= i < 24 ==> #[trigger] prior_bytes@[i] == b' ' {
                 assert(prior_bytes@ =~= blank@);
             }
             assert(change == edit(raw@,value@));
-            assert(members(io.bytes(),at,limit,thin,value@) == if change {layout::prepend(seq![at],rest)} else {rest});
             if let Some(tail) = rest {
                 if change {assert(prior+(seq![at]+tail) =~= offsets@+tail);}
             }
@@ -242,6 +243,7 @@ verus! {
     requires old(io).fault() is None, old(io).writes().len() == 0, old(io).bytes().len() == limit,
     ensures applied(old(io).bytes(),limit,regular@,thin@,value@,final(io).fault(),final(io).writes(),final(io).bytes(),
         old(io).buffered(),old(io).memory(),A::invalid(),r),
+        r is Ok ==> plan(final(io).bytes(),limit,regular@,thin@,value@) == Some(Seq::empty()),
 ))]
 pub(super) fn normalize<A: ArchiveInput>(
     io: &mut A,
@@ -256,6 +258,7 @@ pub(super) fn normalize<A: ArchiveInput>(
             plan(old(io).bytes(),limit,regular@,thin@,value@) == Some(offsets@), io.bytes().len() == limit,
             io.buffered() == old(io).buffered(), io.memory() == old(io).memory(),
             valid(offsets@,limit), old(io).bytes().len() == limit,
+            plan(io.bytes(),limit,regular@,thin@,value@) == Some(offsets@.skip(iter.index())),
             success(io.writes(),offsets@.take(iter.index()),value@),
             io.bytes() == normalized(old(io).bytes(),offsets@.take(iter.index()),value@),
             forall|p:int| 0 <= p < limit && outside(p,offsets@,iter.index())
@@ -264,8 +267,15 @@ pub(super) fn normalize<A: ArchiveInput>(
     for &offset in &offsets {
         let pos = offset + header::DATE as u64;
         proof_decl! { let ghost earlier = io.writes(); }
+        proof_decl! { let ghost input = io.bytes(); }
         let result = io.write(pos, value);
         proof! {
+            if result is Ok {
+                let pending = offsets@.skip(iter.index());
+                normal_form::first_edit(input,8,limit,input.take(8) != regular@,value@,pending);
+                assert(io.bytes().take(8) =~= input.take(8));
+                assert(pending.drop_first() =~= offsets@.skip(iter.index()+1));
+            }
             assert(io.writes().drop_last() =~= earlier);
             assert(offsets@.take(iter.index()+1).drop_last() =~= offsets@.take(iter.index()));
             assert forall|p:int| 0 <= p < limit && outside(p,offsets@,iter.index()+1)

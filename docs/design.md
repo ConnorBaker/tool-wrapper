@@ -2,6 +2,108 @@
 
 The [simplification review](./simplification.md) identifies shared implementations and proof models, measures four subsystem redesigns, and records the results of disposable verification trials.
 
+## Denotational design
+
+The meaning of a pure operation is a value defined on its inputs. For an
+operation that acts on the world, its meaning is the set of permitted
+observations and successor states for a request and an entry state. An
+observation can include a callback, a child stop, or an edit visible before a
+later failure. A successful exec transfers control. It has no returning
+result. These distinctions determine what a public type must express.
+
+Derive an implementation by choosing a representation for those values, then
+choosing operations that establish each required fact. A refinement proof
+shows that the representation and the executable agree with the law. For a
+total pure operation that means equality on all supported inputs. For an
+effectful driver, every allowed execution must yield a permitted observation.
+Include the admissible inputs for which success is required. Otherwise a
+program that rejects everything can satisfy a conditional success guarantee.
+Termination depends on the progress assumptions of the operation.
+
+For composable operations, interpreting the parts and combining their
+meanings should give the same answer as interpreting the combined program.
+For example, the value after two byte edits is the second mathematical
+splice applied to the result of the first, with positions taken in the
+original input. This equation lets callers reason about the result without
+knowing which bytes the builder has buffered. [Byte-edit law](../src/byte_edits.rs) · [Elliott, *Denotational design with type class morphisms*](https://conal.net/papers/type-class-morphisms/)
+
+### Domain laws
+
+| Domain | Observable meaning | Refinement boundary |
+| --- | --- | --- |
+| Invocation and supervision | The command denotes a program, an ordered sequence of argument bytes including argv[0], and inherited resources. A supervised run has a child or launch outcome and a parent signal-state outcome. Only a reaped exit zero with successful restoration authorizes completion. A CLI chooses how to project a run to a diagnostic, signal or exit byte. | [Command](../src/process/command_words.rs), [launch](../src/process/launch.rs), [completion](../src/process/completion.rs), [CLI entry](../src/process/entry.rs). Linux supplies fork, exec, waits and signal delivery. |
+| Response files and argument transforms | Expanding an occurrence contributes its ordered words in that occurrence's context. A visitor can consume a prefix. Rewriting changes the requested original spans and retains owners of the staged inputs named by the resulting argv. Quoting has a round trip on its supported language. Joining two encoded path maps gives the later map priority wherever it matches. | [Traversal](../src/response/replay.rs), [GNU correspondence](../proof/gnu_expansion.rs), [byte edits](../src/byte_edits.rs), [path mapping](../src/path_prefix_map/remap.rs). Custom grammars and the identity and contents of files opened by the vendor must agree with the consumer. |
+| File descriptors, leases and scratch | An argument naming a staged descriptor designates the same open file across launch. Flag changes preserve the other slots and the open files they designate. Cleanup is authorized by ownership of the lock and identity of the directory. | [Staging](../src/files/staged.rs), [descriptor inheritance](../src/files/inheritance.rs), [scratch cleanup](../src/scratch/cleanup.rs). Linux supplies descriptor lifetime, lock exclusion and namespace observations. |
+| Artifact editing and archives | The input is a byte image. Each named-section callback receives its original payload. Successful writes preserve bytes outside their selected extents. A failed write can have modified part of the attempted range. A normalized regular or thin archive reparses with no pending metadata edits. A thin-member visit identifies original name bytes at a file offset. | [ELF editing](../src/artifact/sections.rs), [archive normalization](../src/artifact/metadata.rs), [thin archives](../src/archive/thin.rs). Positioned I/O, a stable file and the pinned reader's interpretation delimit the guarantees. |
+| Store references | The detection predicate asks whether the original bytes contain a 32-byte base32 window. Blanking denotes the greedy fixed-width replacement in those original bytes and leaves no candidate. The caller decides where a potential reference is incidental. | [Window predicate](../src/nix_store/scan.rs), [rendered value](../src/nix_store/blank.rs). File-backed scans assume truthful reads of the recorded image. |
+| Direct output and staged publication | A direct editor acts on an output the producer has already written. A staged publisher attempts to make a particular edited file visible at the destination and establish its crash durability. Even on error, report what this invocation knows about installation. | [Direct edit](../src/files/direct.rs), [publication](../src/output/publication.rs), [filesystem assumptions](./io-model.md#publication). The destination may subsequently be replaced by another writer. |
+| Installation | Until atomic exchange, the public name still runs the vendor. After exchange it runs the shim and the adjacent hidden name reaches the vendor. Completed syncs establish the promised durability under the filesystem assumptions. | [Installer contract](#adjacent-installation), [interruption and fault fixture](../nix/tests/install-adjacent-wrapper.sh). This shell operation has native evidence. |
+
+### Deriving staged publication
+
+The report describes whether this invocation installed the edited file and
+whether its persistence was confirmed. A cause such as `EIO` is
+additional information. Failing the staged file's sync leaves this invocation
+before installation. Failing the directory sync after a successful rename
+leaves it after installation. The caller needs different answers even if
+both syscalls return the same errno.
+
+The four cases are known uninstalled with a cause, installation unknown
+with a cause, installed with durability unknown and a cause, and durably
+installed. The create-only policy permits installation only while the
+destination is absent. The replace policy permits competing replacements.
+Neither policy promises this artifact will remain the latest one. An NFS
+server can perform a rename whose client sees an error, so a failed call
+alone cannot establish that the old binding survived. [Linux rename semantics](https://man7.org/linux/man-pages/man2/rename.2.html)
+
+The Linux implementation needs evidence for these transitions. It edits and
+syncs the identified private file before attempting installation. A successful
+rename establishes visibility. Syncing the directory used for that rename
+establishes durability under the stated storage assumptions. Once visibility
+has been established, a later error cannot justify a report of noninstallation.
+The proof tracks file and directory identities so it can rule out credit
+for syncing a different directory.
+
+The [verification inventory](./verification.md#work-status-and-next-steps)
+records the current refinement and the open obligations for each domain.
+
+### Deriving process completion
+
+A caller waiting for a probe needs two answers. What happened to the command?
+What signal state did the wrapper restore before returning control? An exit
+status describes the first answer. Two children can both exit zero while
+only one parent successfully restores its mask. Running the editor in both
+parents can leave it running with cancellation blocked.
+
+This gives a product of a command outcome and observations about cleanup.
+After a fatal supervision error a cleanup wait can recover the child's
+terminal status. If probing, terminating or waiting itself fails, a caller
+considering a second execution needs that error alongside the primary one.
+After signal setup both restorations must be attempted, so each can carry its
+own error. A failed job-control disposition restore identifies its signal.
+The command component distinguishes a launch failure from an executed
+program whose exit status happens to be 127. A caller that needs probe
+output can inspect both components. Completion requires both an exact zero exit from the direct child and
+successful restoration. Only that case authorizes the callback. A returning CLI has a separate status projection.
+[Run report](../src/process/launch.rs) · [Restoration](../src/process/signals.rs) · [Composition](../proof/lib.rs)
+
+### Deriving a normalizer
+
+The store-reference scanner supplies a predicate on bytes. A normalizer
+must preserve length, remove every candidate, leave an already-normal
+input byte-for-byte intact, and report exactly whether it changed the input.
+Those laws alone allow excessive edits. The rendering equation fixes which
+bytes change by consuming the leftmost remaining 32-digit window and
+emitting 32 copies of a byte outside the alphabet. A mismatch lets the
+implementation skip starts up to the first non-digit. The proof must show
+that this optimization produces the same bytes as the one-step equation.
+
+Idempotence then follows at the public API. The first call establishes that
+the candidate predicate is false. On the second call the return value must
+therefore be false and the bytes must be identical. Choosing a replacement
+from inside the alphabet breaks this argument even if the renderer and the
+implementation both change together. [Scanner predicate](../src/nix_store/scan.rs) · [Normalizer](../src/nix_store/blank.rs) · [Client laws](../proof/lib.rs)
+
 ## Dependency evaluation
 
 | Need | Crates and findings |

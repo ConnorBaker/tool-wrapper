@@ -16,7 +16,7 @@ Clippy across all feature configurations, rustdoc with warnings denied,
 Verus proofs, and Kani model checking of Linux wait-status decoding,
 signal setup, receipt and restoration, wrapper exit behavior, command and response-file ownership,
 file coordinates, and selected operations in the pinned `object` and `rustix` crates.
-The [verification inventory](./docs/verification.md#work-status-and-next-steps) links each application property to its proof, native checks and open assumptions.
+The [domain laws](./docs/design.md#domain-laws) define the observations a caller can rely on. The [verification inventory](./docs/verification.md#work-status-and-next-steps) links those laws to production code, proof obligations and native evidence.
 The Rust check requires public API docs, including error and panic contracts,
 and checks for unused dependencies on the library target.
 

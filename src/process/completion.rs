@@ -147,80 +147,40 @@ verus! {
     }
 }
 
-/// A successful child returns the still-owned callback after releasing scratch.
-pub(crate) enum Step<C> {
-    Ready(C),
-    Returned(i32),
-}
-
-verus! {
-    pub(crate) open spec fn gated<C,E>(outcome: Result<Outcome<WaitStatus,E>,E>, callback:C,
-        state:CompletionState<E>, phase:ExitPhase, step:Result<Step<C>,E>) -> bool {
-        if outcome == Ok(Outcome::Exited(WaitStatus(0))) {
-            state is ScratchReleased && phase is Ready && step == Ok(Step::Ready(callback))
-        } else {
-            match step {
-                Ok(Step::Returned(code)) => completed(outcome,state,phase,Ok(code)),
-                Err(error) => completed(outcome,state,phase,Err(error)),
-                _ => false,
-            }
-        }
-    }
+/// Whether the caller may recover the editor and which order releases its owners.
+pub(crate) enum Admission {
+    Failed,
+    Skipped,
+    Authorized,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(effects).state() is Pending, old(exit).phase() is Ready,
-    ensures gated(outcome, callback, final(effects).state(), final(exit).phase(), r),
-        final(effects).invocation() == old(effects).invocation(),
+    requires old(effects).state() is Pending,
+    ensures final(effects).invocation() == old(effects).invocation(),
+        match admission {
+            Admission::Failed => final(effects).state() is ReleasedOnError && r is None,
+            Admission::Skipped => final(effects).state() is Discarded && r is None,
+            Admission::Authorized => final(effects).state() is ScratchReleased && r == Some(callback),
+        },
 ))]
-pub(super) fn gate<
-    Callback,
-    C: Resources<Callback>,
-    D: LaunchDiagnostic<Error = C::Error>,
-    I: ExitIo,
->(
-    effects: &mut C,
-    exit: &mut I,
-    diag: D,
-    outcome: Result<Outcome<WaitStatus, C::Error>, C::Error>,
-    scratch: C::Scratch,
-    callback: Callback,
-) -> Result<Step<Callback>, C::Error> {
-    let child = {
-        // The command owns its descriptor hooks. Release them before the scratch lease.
-        let mut diagnostic = diag;
-        proof_decl! { let ghost reports = diagnostic.reports(); }
-        let child = match outcome {
-            Err(error) => Err(error),
-            Ok(Outcome::Exited(status)) => Ok(Some(status)),
-            Ok(Outcome::LaunchFailed(error)) => {
-                diagnostic.report(error);
-                Ok(None)
-            }
-        };
-        proof! { assert(diagnostic.reports() == match outcome {
-            Ok(Outcome::LaunchFailed(e)) => reports.push(e), _ => reports,
-        }); }
-        child
-    };
-    let status = match child {
-        Ok(status) => status,
-        Err(error) => {
-            effects.discard(callback);
-            effects.release_scratch(scratch);
-            return Err(error);
-        }
-    };
-    effects.release_scratch(scratch);
-    // Only the complete zero wait word is a successful child exit.
-    if matches!(status, Some(WaitStatus(0))) {
-        return Ok(Step::Ready(callback));
+pub(crate) fn release<C, R: Resources<C>>(
+    effects: &mut R,
+    scratch: R::Scratch,
+    callback: C,
+    admission: Admission,
+) -> Option<C> {
+    if let Admission::Failed = admission {
+        effects.discard(callback);
+        effects.release_scratch(scratch);
+        return None;
     }
-    effects.discard(callback);
-    Ok(Step::Returned(match status {
-        Some(status) => propagate(exit, status),
-        None => LAUNCH_FAILED,
-    }))
+    effects.release_scratch(scratch);
+    if let Admission::Authorized = admission {
+        Some(callback)
+    } else {
+        effects.discard(callback);
+        None
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -243,12 +203,36 @@ pub(super) fn finish<
     scratch: C::Scratch,
     callback: Callback,
 ) -> Result<i32, C::Error> {
-    match gate(effects, exit, diag, outcome, scratch, callback)? {
-        Step::Ready(callback) => {
-            proof! { assert(WaitStatus(0).cause() == Termination::Code(0)) by(compute_only); }
-            effects.complete(callback)?;
-            Ok(0)
-        }
-        Step::Returned(code) => Ok(code),
+    let child = {
+        // The command owns its descriptor hooks. Release them before the scratch lease.
+        let mut diagnostic = diag;
+        proof_decl! { let ghost reports = diagnostic.reports(); }
+        let child = match outcome {
+            Err(error) => Err(error),
+            Ok(Outcome::Exited(status)) => Ok(Some(status)),
+            Ok(Outcome::LaunchFailed(error)) => {
+                diagnostic.report(error);
+                Ok(None)
+            }
+        };
+        proof! { assert(diagnostic.reports() == match outcome {
+            Ok(Outcome::LaunchFailed(e)) => reports.push(e), _ => reports,
+        }); }
+        child
+    };
+    let admission = match &child {
+        Err(_) => Admission::Failed,
+        Ok(Some(WaitStatus(0))) => Admission::Authorized,
+        _ => Admission::Skipped,
+    };
+    if let Some(callback) = release(effects, scratch, callback, admission) {
+        proof! { assert(WaitStatus(0).cause() == Termination::Code(0)) by(compute_only); }
+        effects.complete(callback)?;
+        return Ok(0);
+    }
+    match child {
+        Err(error) => Err(error),
+        Ok(Some(status)) => Ok(propagate(exit, status)),
+        Ok(None) => Ok(LAUNCH_FAILED),
     }
 }

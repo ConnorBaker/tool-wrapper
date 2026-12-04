@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 import ctypes
+import errno
 import fcntl
 import os
 from pathlib import Path
@@ -76,6 +77,95 @@ def interrupted_wait(probe):
         assert line.startswith(f"wait4({pid}, ") and f", {flags:#x}, NULL)" in line, line
     assert " = -1 EINTR " in waits[0] and "(INJECTED)" in waits[0], waits
     assert waits[-1].endswith(f" = {pid}"), waits
+
+
+def cleanup_report(probe):
+    def run(mode, inject=()):
+        return subprocess.run(
+            ["strace", "-qq", "-e", "trace=wait4,waitid,kill,pidfd_send_signal", *inject,
+             probe, mode, sys.executable], check=True, capture_output=True, text=True, timeout=TIMEOUT,
+        )
+
+    base = run("cleanup-report")
+    assert base.stdout.splitlines() == ["accounted true", f"reaped {signal.SIGKILL}"], base
+    # Locate the syscall flavor used by this Rust standard library.
+    calls = [line.split("(", 1)[0] for line in base.stderr.splitlines()]
+    waits = [call for call in calls if call in ("wait4", "waitid")]
+    (kill,) = [call for call in calls if call in ("kill", "pidfd_send_signal")]
+    for call, nth, error, state in (
+        (waits[0], 1, errno.ECHILD, "probe"),
+        (kill, 1, errno.EPERM, "kill"),
+        (waits[1], 1 + (waits[0] == waits[1]), errno.EIO, "wait"),
+    ):
+        detail = run("cleanup-report", ["-e", f"inject={call}:error={errno.errorcode[error]}:when={nth}"])
+        assert detail.stdout.splitlines() == ["accounted false", f"{state} {error}"], detail
+        assert "(INJECTED)" in detail.stderr, detail
+
+    lost = run("cleanup-lost", ["-e", "inject=wait4:error=ECHILD:when=1"])
+    assert lost.stdout.splitlines() == ["accounted false", "lost"], lost
+
+
+def restoration(probe):
+    def trace(mode, command, injections=()):
+        flags = [item for rule in injections for item in ("-e", f"inject={rule}")]
+        return subprocess.run(
+            ["strace", "--kill-on-exit", "-qq", "-e", "trace=rt_sigaction,rt_sigprocmask,tgkill,wait4", *flags, probe, mode, *command],
+            capture_output=True, text=True, timeout=TIMEOUT,
+        )
+
+    def ordinals(run, call, prefix):
+        calls = [line for line in run.stderr.splitlines() if line.startswith(call + "(")]
+        return [i for i, line in enumerate(calls, 1) if line.startswith(f"{call}({prefix},")]
+
+    # strace counts all calls of each type in the wrapper. Locate the actual
+    # SIGCHLD and SIG_SETMASK operations independently of libc startup calls.
+    act, mask = "rt_sigaction", "rt_sigprocmask"
+    for command, primary, projected, primary_rules in [
+        ([sys.executable, "-c", "pass"], "wait 0", 0, ()),
+        ([sys.executable, "-c", "raise SystemExit(37)"], f"wait {37 << 8}", 37, ()),
+        ([sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"],
+         f"wait {int(signal.SIGTERM)}", -signal.SIGTERM, ()),
+        (["/no-such-tool-wrapper-fixture"], f"launch {errno.ENOENT}", 127, ()),
+        ([sys.executable, "-c", "pass"], f"error {errno.ENOMEM}", 1, ("wait4:error=ENOMEM:when=1",)),
+    ]:
+        base = trace("report", command, primary_rules)
+        assert base.stdout.splitlines() == ["restored 0 0", primary], base
+        actions = ordinals(base, act, "SIGCHLD")
+        masks = ordinals(base, mask, "SIG_SETMASK")
+        action_fail = f"{act}:error=EPERM:when={actions[-1]}"
+        mask_fail = f"{mask}:error=EIO:when={masks[-1]}"
+        for rules, a, m in [((), 0, 0), ((action_fail,), errno.EPERM, 0),
+                            ((mask_fail,), 0, errno.EIO), ((action_fail, mask_fail), errno.EPERM, errno.EIO)]:
+            detail = trace("report", command, primary_rules + rules)
+            assert (detail.returncode, detail.stdout.splitlines()) == (0, [f"restored {a} {m}", primary]), detail
+            cli = trace("completion", command, primary_rules + rules)
+            failure = errno.ENOMEM if primary_rules else ((a or m) if projected == 0 else 0)
+            assert cli.returncode == (1 if failure else projected), cli
+            expected = [f"errno={failure}"] if failure else (["completed"] if projected == 0 else [])
+            assert cli.stdout.splitlines() == expected, cli
+
+    # Failing the initial disposition change produces a separate mask rollback.
+    setup_fail = f"{act}:error=EPERM:when={actions[-2]}"
+    command = [sys.executable, "-c", "pass"]
+    rollback = trace("report", command, (setup_fail,))
+    assert rollback.stdout.splitlines() == ["rollback 0", f"error {errno.EPERM}"], rollback
+    rollback_mask = ordinals(rollback, mask, "SIG_SETMASK")[-1]
+    both = trace("report", command, (setup_fail, f"{mask}:error=EIO:when={rollback_mask}"))
+    assert both.stdout.splitlines() == [f"rollback {errno.EIO}", f"error {errno.EPERM}"], both
+
+    # The wrapper forwards TSTP to its child and observes the matching stop.
+    # Denying its self-raise avoids suspending the tracer's caller. The saved
+    # stop disposition must still be reinstalled even though the raise failed.
+    vendor = "import os,signal; signal.signal(signal.SIGTSTP, signal.SIG_DFL); os.kill(os.getppid(), signal.SIGTSTP); signal.pause()"
+    command = [sys.executable, "-c", vendor]
+    raise_fail = "tgkill:error=EBUSY:when=1"
+    before = trace("report", command, (raise_fail,))
+    assert before.stdout.splitlines() == ["restored 0 0", f"error {errno.EBUSY}"], before
+    stop_action = ordinals(before, act, "SIGTSTP")[-1]
+    both = trace("report", command, (raise_fail, f"{act}:error=EIO:when={stop_action}"))
+    assert both.stdout.splitlines() == [
+        f"stop {int(signal.SIGTSTP)} {errno.EIO}", "restored 0 0", f"error {errno.EBUSY}"
+    ], both
 
 
 def parent_death(probe, early):
@@ -245,7 +335,9 @@ if __name__ == "__main__":
     libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
+    cleanup_report(sys.argv[1])
     interrupted_wait(sys.argv[1])
+    restoration(sys.argv[1])
     parent_death(sys.argv[1], early=True)
     parent_death(sys.argv[1], early=False)
     forwarding(sys.argv[1], terminal=True)
