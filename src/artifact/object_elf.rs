@@ -1,6 +1,6 @@
 //! Decode bounded, positioned metadata with the pinned object reader.
 
-use super::{Artifact, elf, malformed_elf};
+use super::{Artifact, ElfHeaderVersion, elf, malformed_elf};
 use crate::file_bytes::{range_end, within};
 use object::LittleEndian;
 use object::elf::{self as abi, FileHeader64, SectionHeader64};
@@ -80,9 +80,22 @@ impl<'a> ReadRef<'a> for Metadata<'a, '_> {
     }
 }
 
+impl ElfHeaderVersion {
+    fn from_header(header: &FileHeader64<LittleEndian>) -> Self {
+        Self {
+            file_type: header.e_type(LittleEndian).0,
+            machine: header.e_machine(LittleEndian).0,
+            os_abi: header.e_ident().os_abi.0,
+            abi_version: header.e_ident().abi_version,
+            version: header.e_version(LittleEndian),
+        }
+    }
+}
+
 pub(super) fn tables<'a>(
     file: &'a Artifact<'_>,
     cache: &'a Cache,
+    accept_additional_version: fn(ElfHeaderVersion) -> bool,
 ) -> io::Result<elf::Tables<'a, SectionHeader64<LittleEndian>>> {
     type Header = FileHeader64<LittleEndian>;
     let data = Metadata { file, cache };
@@ -93,11 +106,18 @@ pub(super) fn tables<'a>(
     let header =
         Header::parse(data).map_err(|_| cache.read_error.take().unwrap_or_else(unsupported))?;
     let endian = header.endian().map_err(|_| unsupported())?;
+    let version = ElfHeaderVersion::from_header(header);
+    if version.version == u32::from(abi::EV_NONE.0) {
+        return Err(malformed_elf());
+    }
+    if version.version != u32::from(abi::EV_CURRENT.0) && !accept_additional_version(version) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported ELF object-file version",
+        ));
+    }
     let header_size = u64::from(header.e_ehsize(endian));
-    if header.e_version(endian) != u32::from(abi::EV_CURRENT.0)
-        || header_size < size_of::<Header>() as u64
-        || header.e_shnum(endian) >= abi::SHN_LORESERVE
-    {
+    if header_size < size_of::<Header>() as u64 || header.e_shnum(endian) >= abi::SHN_LORESERVE {
         return Err(malformed_elf());
     }
 

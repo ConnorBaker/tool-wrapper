@@ -199,6 +199,46 @@ fn elf_accepts_the_131_byte_lower_bound() {
 }
 
 #[test]
+fn elf_extension_admission_preserves_section_selection_and_overlap_checks() -> io::Result<()> {
+    use crate::artifact::{ElfHeaderVersion, edit_elf_sections_with_versions};
+
+    fn accepts_extension(header: ElfHeaderVersion) -> bool {
+        header.machine == 0x1234 && header.version == 0x102
+    }
+    let mut image = elf_layout_fixture(3, 2, false, b"\0x\0");
+    image[18..20].copy_from_slice(&0x1234u16.to_le_bytes());
+    image[20..24].copy_from_slice(&0x102u32.to_le_bytes());
+    let mut expected = image.clone();
+    assert_eq!(
+        reject_elf(&mut image, b"x", "the default policy accepted an extension").kind(),
+        ErrorKind::Unsupported
+    );
+    assert!(edit_elf_sections_with_versions(
+        &mut Artifact::Bytes(&mut image),
+        b"x",
+        accepts_extension,
+        |bytes| {
+            bytes.copy_from_slice(b"z");
+            true
+        }
+    )?);
+    expected[64 + 3 * 64] = b'z';
+    assert_eq!(image, expected);
+
+    // The matching section now claims the first byte of the ELF header.
+    image[128 + 24..128 + 32].fill(0);
+    let error = edit_elf_sections_with_versions(
+        &mut Artifact::Bytes(&mut image),
+        b"x",
+        accepts_extension,
+        |_| panic!("called the editor on overlapping storage"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Other);
+    Ok(())
+}
+
+#[test]
 fn elf_one_byte_edit_matches_every_callback_transition() -> io::Result<()> {
     const PAYLOAD: usize = 64 + 3 * 64;
     let mut image = elf_layout_fixture(3, 2, false, b"\0x\0");

@@ -761,36 +761,15 @@ harnesses and reached all 72 named covers on each architecture.
   [ELF checks](../proof/object_elf.rs) · [Callback proof](../proof/elf_callbacks.rs)
   · [Editor contract](../src/artifact/sections.rs)
 
-  **CUDA header admission.** The pinned `object` parser checks the
-  identification byte `EI_VERSION`. Commit `faaa79a` added a second check
-  in the wrapper for the 32-bit `e_version` field. Generic ELF defines 0
-  as invalid and 1 as current. The edit planner uses neither value in its
-  offset arithmetic. An unfamiliar version can still change what the fields
-  mean. The wrapper currently reports an unrecognized version and broken
-  table coordinates with the same malformed-file diagnostic.
+  The pinned reader checks the ELF identification version. The editor accepts
+  the current object-file version and lets callers recognize compatible nonzero
+  versions using the decoded machine, object type and ABI fields. A declined
+  version yields `Unsupported` before section callbacks or writes. Version zero
+  is malformed. Every admitted version follows the same table decoding, bounds
+  and disjointness checks. The caller supplies the assumption that its alternate
+  format gives the decoded section coordinates and names their usual meanings.
   [Generic ELF header](https://gabi.xinuos.com/elf/02-eheader.html)
-  · [Production check](../src/artifact/object_elf.rs)
-
-  Native CUDA 12.6.85, 12.8.93 and 12.9.86 nvlink emitted
-  `EI_VERSION = 1`, `EM_CUDA`, OSABI `0x33`, ABI 7 for `sm_75`, with
-  `e_version` 126, 128 and 129 respectively. The latter two toolkits also
-  emitted OSABI `0x41`, ABI 8 and `e_version = 1` for `sm_100`. The 12.6
-  cubin had 16 non-null sections and no toolkit note or store-hash candidate.
-  The version check alone made the wrapper report failure after vendor exit
-  zero. Direct-edit cleanup removed the output for both a fresh destination
-  and an existing singly linked file overwritten by the vendor. A multiply
-  linked output failed preflight and retained its original bytes.
-  [Direct-edit protocol](../src/files/direct.rs) · [Independent 12.8 observation](https://github.com/NVIDIA/cuda-rust/issues/621)
-
-  A private build admitted the three observed legacy versions only for the
-  matching machine and ABI. It passed the full x86_64 CUDA 12.6.85
-  `nvlink-output` check that failed on the baseline. On CUDA 12.8.93 it
-  preserved every byte of the legacy file when the note was absent and
-  scrubbed exactly 32 bytes of the modern file. Fourteen boundary cases
-  covered accepted and excluded headers and overlap rejection after
-  admission. The trial kept section decoding, bounds, overlap checks and
-  callback behavior intact. Reporting unfamiliar versions as
-  `ErrorKind::Unsupported` would also distinguish them from damaged tables.
+  · [Header admission](../src/artifact/object_elf.rs)
 - **Thin archives.** Eleven native fixtures exercised an ordinary member
   between two valid members. For example, an indexed name decoding to
   `/SYM64/` made `object` classify the member as non-thin. An interior

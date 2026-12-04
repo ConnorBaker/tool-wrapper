@@ -262,6 +262,8 @@ pub fn is_elf(output: &Artifact<'_>) -> io::Result<bool> {
 /// writes the fixed-size buffer back to that section's original file offset.
 /// Keep the backing file at its recorded length and stable against other
 /// writers and status-flag changes throughout the edit.
+/// For a compatible format with a different object-file version, use
+/// [`edit_elf_sections_with_versions`].
 ///
 /// # Errors
 ///
@@ -278,12 +280,52 @@ pub fn edit_elf_sections(
     name: &[u8],
     update: impl FnMut(&mut [u8]) -> bool,
 ) -> io::Result<bool> {
+    edit_elf_sections_with_versions(output, name, |_| false, update)
+}
+
+/// ELF header fields that identify an alternate object-file version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ElfHeaderVersion {
+    /// Object type (`e_type`).
+    pub file_type: u16,
+    /// Target architecture (`e_machine`).
+    pub machine: u16,
+    /// OS or ABI identifier (`EI_OSABI`).
+    pub os_abi: u8,
+    /// Revision of that ABI (`EI_ABIVERSION`).
+    pub abi_version: u8,
+    /// Object-file version (`e_version`).
+    pub version: u32,
+}
+
+/// Edit named sections as in [`edit_elf_sections`], accepting additional
+/// object-file versions whose section layout the caller recognizes.
+/// The predicate receives only nonzero versions other than `EV_CURRENT`.
+/// Every admitted file goes through the same table and edit-range checks.
+///
+/// # Errors
+/// An unrecognized object-file version returns [`io::ErrorKind::Unsupported`].
+/// Version zero is malformed. All other errors follow [`edit_elf_sections`].
+pub fn edit_elf_sections_with_versions(
+    output: &mut Artifact<'_>,
+    name: &[u8],
+    accept_additional_version: fn(ElfHeaderVersion) -> bool,
+    update: impl FnMut(&mut [u8]) -> bool,
+) -> io::Result<bool> {
     output.check_edit_mode()?;
-    sections::edit(&mut SectionEditor { output, update }, name)
+    sections::edit(
+        &mut SectionEditor {
+            output,
+            accept_additional_version,
+            update,
+        },
+        name,
+    )
 }
 
 struct SectionEditor<'a, 'b, F> {
     output: &'a mut Artifact<'b>,
+    accept_additional_version: fn(ElfHeaderVersion) -> bool,
     update: F,
 }
 
@@ -315,7 +357,7 @@ impl<F> elf::Source for SectionEditor<'_, '_, F> {
     }
 
     fn tables<'a>(&'a self, cache: &'a mut Self::Cache) -> io::Result<elf::Tables<'a, Self::Raw>> {
-        object_elf::tables(self.output, cache)
+        object_elf::tables(self.output, cache, self.accept_additional_version)
     }
 
     fn size(&self) -> u64 {

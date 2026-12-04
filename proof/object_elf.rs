@@ -396,8 +396,19 @@ fn object_elf64_header_identification_and_fields() {
         assert!(core::ptr::eq(header, h));
         assert_eq!(header.endian().is_ok(), original[5] == 1);
     }
+    let policy_header = super::ElfHeaderVersion::from_header(h);
+    assert_eq!(policy_header.os_abi, original[7]);
+    assert_eq!(policy_header.abi_version, original[8]);
     assert_eq!(
-        h.e_version(LittleEndian),
+        policy_header.file_type,
+        u16::from_le_bytes(word(&original, 16))
+    );
+    assert_eq!(
+        policy_header.machine,
+        u16::from_le_bytes(word(&original, 18))
+    );
+    assert_eq!(
+        policy_header.version,
         u32::from_le_bytes(word(&original, 20))
     );
     assert_eq!(
@@ -557,7 +568,10 @@ fn native_tables_from_symbolic_sized_image() {
     let string_base = program_base + 56 * (programs as usize);
     let mut image = vec![0; string_base + strings_len as usize];
     image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
-    image[20] = 1;
+    let version: u32 = kani::any();
+    let admit_extension: bool = kani::any();
+    image[7] = u8::from(admit_extension);
+    image[20..24].copy_from_slice(&version.to_le_bytes());
     image[40] = 64;
     image[52] = 64;
     image[54] = 56;
@@ -578,7 +592,23 @@ fn native_tables_from_symbolic_sized_image() {
     let size = image.len() as u64;
     let file = super::Artifact::Bytes(&mut image);
     let cache = super::Cache::default();
-    let table = super::tables(&file, &cache).unwrap();
+    let result = super::tables(&file, &cache, |header| {
+        assert!(header.version > 1);
+        header.os_abi == 1
+    });
+    if version == 0 || (version != 1 && !admit_extension) {
+        let kind = result.err().unwrap().kind();
+        assert_eq!(
+            kind,
+            if version == 0 {
+                std::io::ErrorKind::Other
+            } else {
+                std::io::ErrorKind::Unsupported
+            }
+        );
+        return;
+    }
+    let table = result.unwrap();
     assert_eq!(table.headers.size, size);
     assert_eq!(table.headers.header_size, 64);
     assert_eq!(table.headers.section_headers, (64, 64 * u64::from(n)));
@@ -621,7 +651,7 @@ fn impossible_tables<S: super::elf::Source>(
 #[kani::stub(super::elf::project, impossible_tables)]
 #[kani::unwind(7)]
 fn public_rejects_every_image_below_131_bytes() {
-    use crate::artifact::{Artifact, edit_elf_sections};
+    use crate::artifact::{Artifact, edit_elf_sections_with_versions};
     // Two section rows need 128 bytes. At table offsets 1 and 2 the ELF
     // identification bytes make section zero non-null. Offset 3 first fits at 131.
     let mut image: [u8; 130] = kani::any();
@@ -630,9 +660,12 @@ fn public_rejects_every_image_below_131_bytes() {
     let probe = usize::from(kani::any::<u8>());
     kani::assume(probe < image.len());
     let original = image[probe];
-    let result = edit_elf_sections(&mut Artifact::Bytes(&mut image[..len]), b"entry", |_| {
-        panic!("called the editor on a structurally impossible ELF")
-    });
+    let result = edit_elf_sections_with_versions(
+        &mut Artifact::Bytes(&mut image[..len]),
+        b"entry",
+        |_| true,
+        |_| panic!("called the editor on a structurally impossible ELF"),
+    );
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Other);
     assert_eq!(image[probe], original);
 }

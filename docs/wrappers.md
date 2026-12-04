@@ -341,9 +341,11 @@ The proof inventory identifies which steps are verified and which rely on Linux 
   `Tool::run_command` when descendants need to retain the lock. Acquisition reports
   why an unusable path could not be acquired.
 - [`artifact`](../src/artifact.rs) edits named, uncompressed, file-backed
-  sections in little-endian ELF64 and normalizes
-  regular and thin `ar` archive timestamps and ownership after validating the
-  member layout. ELF edits reject selected sections that overlap ELF headers,
+  sections in little-endian ELF64. The default editor accepts object-file version 1.
+  Use `edit_elf_sections_with_versions` when the caller can identify another
+  version that uses the same section layout. The module also normalizes regular
+  and thin `ar` archive timestamps and ownership after validating the member
+  layout. ELF edits reject selected sections that overlap ELF headers,
   header tables, or another file-backed section. These edits preserve offsets. `Artifact::rewrite` loads the
   whole artifact and can resize a file in place or before atomic publication.
   A rewrite of a borrowed buffer must preserve its length. For an open file,
