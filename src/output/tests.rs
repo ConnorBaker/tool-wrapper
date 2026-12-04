@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 use std::os::unix::fs::symlink;
 
 #[test]
@@ -124,6 +125,47 @@ fn rename_replaces_only_the_destination_link() -> io::Result<()> {
     pending.publish(|_| Ok(()))?;
     assert_eq!(fs::read(&destination)?, b"produced");
     assert_eq!(fs::read(&hard_link)?, b"previous");
+    Ok(())
+}
+
+#[test]
+fn competing_publications_honor_the_destination_seen_at_reservation() -> io::Result<()> {
+    for existing in [false, true] {
+        let root = tempfile::tempdir()?;
+        let destination = root.path().join("output");
+        if existing {
+            fs::write(&destination, b"previous")?;
+        }
+        let stage = |contents: &[u8]| -> io::Result<_> {
+            let pending = PendingOutput::new(&destination)?;
+            fs::write(pending.path(), contents)?;
+            Ok(pending)
+        };
+        let a = stage(b"a")?;
+        let b = stage(b"b")?;
+        let barrier = std::sync::Barrier::new(2);
+        let publish = |pending: PendingOutput| {
+            barrier.wait();
+            pending.publish(|_| Ok(()))
+        };
+        let (a, b) = std::thread::scope(|threads| {
+            let other = threads.spawn(|| publish(a));
+            let b = publish(b);
+            (other.join().unwrap(), b)
+        });
+        let bytes = fs::read(&destination)?;
+        match (existing, a, b) {
+            (true, Ok(()), Ok(())) => assert!(bytes == b"a" || bytes == b"b"),
+            (false, Ok(()), Err(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+                assert_eq!(bytes, b"a")
+            }
+            (false, Err(e), Ok(())) if e.kind() == io::ErrorKind::AlreadyExists => {
+                assert_eq!(bytes, b"b")
+            }
+            outcome => panic!("unexpected publication results {outcome:?}"),
+        }
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+    }
     Ok(())
 }
 

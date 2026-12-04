@@ -92,8 +92,8 @@ normalization completes its physical walk before writing, while
 Response visitors likewise can have observable effects before a later
 inspection error. Breaking a rewrite drops its staged state. The publication
 tests verify that an edit failure preserves the old destination. The
-publisher syncs the staged file, with directory durability outside its
-contract. These distinctions matter more than satisfying a heading count.
+publisher syncs the staged file and, after rename, the destination
+directory. A failure of that final sync leaves the new entry visible. These distinctions matter more than satisfying a heading count.
 
 ## 5. Featureless runtime coverage
 

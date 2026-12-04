@@ -178,6 +178,53 @@ fn assert_elf_edit(
 }
 
 #[test]
+fn elf_accepts_the_131_byte_lower_bound() {
+    // At offset 3 the null row and ELF identification can coexist. The two
+    // unselected header regions may overlap; the matching string table is empty.
+    let mut image = [0u8; 131];
+    elf_header(&mut image, 3, 2, 1);
+    image[3 + 64 + 4] = 3;
+    let before = image;
+    let mut visits = 0;
+    assert!(
+        edit_elf_sections(&mut Artifact::Bytes(&mut image), b"", |bytes| {
+            assert!(bytes.is_empty());
+            visits += 1;
+            true
+        })
+        .unwrap()
+    );
+    assert_eq!(visits, 1);
+    assert_eq!(image, before);
+}
+
+#[test]
+fn elf_one_byte_edit_matches_every_callback_transition() -> io::Result<()> {
+    const PAYLOAD: usize = 64 + 3 * 64;
+    let mut image = elf_layout_fixture(3, 2, false, b"\0x\0");
+    let mut expected = image.clone();
+    for original in u8::MIN..=u8::MAX {
+        for replacement in u8::MIN..=u8::MAX {
+            for commit in [false, true] {
+                image[PAYLOAD] = original;
+                let mut visits = 0;
+                let changed = edit_elf_sections(&mut Artifact::Bytes(&mut image), b"x", |bytes| {
+                    visits += 1;
+                    assert_eq!(bytes, &[original]);
+                    bytes[0] = replacement;
+                    commit
+                })?;
+                assert_eq!(visits, 1);
+                assert_eq!(changed, commit);
+                expected[PAYLOAD] = if commit { replacement } else { original };
+                assert_eq!(image, expected);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn elf_rejects_inconsistent_tables_before_calling_the_editor() {
     let image = elf_layout_fixture(3, 2, false, b"\0.edit\0\0");
     let names = 64 + 64 * 3 + 2;

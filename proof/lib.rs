@@ -182,9 +182,10 @@ verus! {
             &&& build.prepared(reserved.staged) matches Ok(command) &&
                 run == Some((command,scratch,Ok(child::Outcome::Exited(child::WaitStatus(0)))))
             &&& log[0] matches publication::Event::Open(p,_) && p == reserved.staged
-            &&& result == Ok(0) ==> log.last() == publication::Event::Rename(reserved.staged,reserved.destination,Ok(()))
-            &&& log.last() matches publication::Event::Rename(from,to,r) ==> {
-                &&& log.len() == 7 && from == reserved.staged && to == reserved.destination
+            &&& result == Ok(0) ==> (log.len() == 9 && (log.last() matches publication::Event::Sync(_,Ok(()))))
+            &&& log.len() > 7 ==> (log[7] matches publication::Event::Rename(from,to,parent,mode,r) && {
+                &&& from == reserved.staged && to == reserved.destination && mode == reserved.mode
+                &&& log[5] == publication::Event::Parent(to,Ok(parent))
                 &&& log[0] matches publication::Event::Open(_,Ok(file)) && {
                     &&& log[1] matches publication::Event::Stat(h,Ok(opened)) && h == file && {
                         &&& opened.regular && opened.links == 1
@@ -193,11 +194,15 @@ verus! {
                             p == from && current.regular && current.links == 1 && current.identity == opened.identity
                     }
                     &&& log[3] == publication::Event::Sync(file,Ok(()))
-                    &&& log[5] matches publication::Event::Lookup(p,seen) && p == to &&
-                        publication::destination_ok(seen) == Ok(())
+                    &&& log[6] matches publication::Event::Destination(dir,p,seen) && dir == parent && p == to &&
+                        publication::destination_ok(seen) is Ok
                 }
-                &&& result == match r { Ok(()) => Ok(0), Err(e) => Err(producer::Error::Output(publication::Failure::Io(e))) }
-            }
+                &&& match r {
+                    Err(e) => log.len() == 8 && result == Err(producer::Error::Output(publication::Failure::Io(e))),
+                    Ok(()) => log.len() == 9 && (log[8] matches publication::Event::Sync(dir,sync) && dir == parent &&
+                        result == match sync { Ok(()) => Ok(0), Err(e) => Err(producer::Error::Output(publication::Failure::Io(e))) }),
+                }
+            })
         }),
     {}
 

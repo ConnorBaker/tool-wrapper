@@ -1,0 +1,69 @@
+{
+  "archive::kani_object::object_inline_thin_member_borrows_its_header_name": [],
+  "archive::kani_object::object_thin_name_table_borrows_the_encoded_file_offset": [],
+  "artifact::object_elf::kani_proofs::native_cache_maps_absolute_file_coordinates": ["cache hit above i64::MAX"],
+  "artifact::object_elf::kani_proofs::native_metadata_cache_preserves_errno_and_borrowed_offsets": [],
+  "artifact::object_elf::kani_proofs::native_tables_from_symbolic_sized_image": ["maximum counts and final string-table index"],
+  "artifact::object_elf::kani_proofs::object_elf64_header_identification_and_fields": [],
+  "artifact::object_elf::kani_proofs::object_elf64_native_name_origin": ["name index above 65535"],
+  "artifact::object_elf::kani_proofs::object_elf64_payload_reads_match_wire_extent": [],
+  "artifact::object_elf::kani_proofs::object_elf64_resolves_extended_numbering": [],
+  "artifact::object_elf::kani_proofs::object_elf64_section_fields_match_wire_bytes": [],
+  "artifact::object_elf::kani_proofs::object_elf64_section_names_and_payloads_borrow_wire_offsets": [],
+  "artifact::object_elf::kani_proofs::object_elf64_table_extents_and_row_origins": ["extended section table above 65535 rows", "extended program table above 65535 rows"],
+  "artifact::object_elf::kani_proofs::public_rejects_every_image_below_131_bytes": [],
+  "classify_linux_wait_status": [],
+  "command_closure_retains_and_releases_its_files": [
+    "failure at first descriptor", "failure at second descriptor", "uncalled hook dropped",
+    "second restore succeeds after first fails"
+  ],
+  "files::response_owners::public_rewrite_owners_both": ["both callback owners reach PreparedArgs"],
+  "files::response_owners::public_rewrite_owners_break": ["break releases a previously accepted owner"],
+  "files::response_owners::public_rewrite_owners_callback_error": ["callback error releases a previously accepted owner"],
+  "files::response_owners::public_rewrite_owners_first": ["only the first owner reaches PreparedArgs"],
+  "files::response_owners::public_rewrite_owners_second": ["only the second owner reaches PreparedArgs"],
+  "files::response_owners::public_rewrite_owners_unchanged": ["unchanged rewrite releases tentative owners"],
+  "files::response_owners::public_rewrite_owners_validation_error": ["validation error releases accepted owners"],
+  "native_caller_capture_and_restore": [
+    "no restore hook required", "all probes retry and all four effects succeed",
+    "already closed slot permits later restoration", "interrupted close prevents signal restoration",
+    "signal failure follows three confirmed closes", "failed handler query clears ignored bit"
+  ],
+  "physical_member_end_matches_widened_layout": [],
+  "pinned_inline_name_borrows_the_first_delimited_prefix": [
+    "empty inline name", "full sixteen-byte inline name", "slash preserves an embedded space",
+    "inline candidate contains NUL"
+  ],
+  "pinned_size_and_name_offset_decimal": ["fifteen-digit offset", "invalid decimal field"],
+  "pinned_sysv_name_obeys_first_terminator": [
+    "no name terminator", "last-byte GNU terminator", "last-byte COFF terminator",
+    "earlier invalid newline beats later NUL"
+  ],
+  "process::producer_runner::native_producer_returns_launch_result": [
+    "supervision errno", "launch errno", "original supervision error payload", "original launch error payload",
+    "child exited 127", "exact zero",
+    "nonzero wait word with zero exit byte", "no scratch", "borrowed scratch lease"
+  ],
+  "process::received_signal_numbers_round_trip": [],
+  "public_exit_requests_signal_and_returns_the_fallback": [
+    "all five signal calls return errors", "all five signal calls succeed and return",
+    "nonterminal status", "normal exit status"
+  ],
+  "rustix_retry::rustix_retries_only_eintr_and_preserves_the_first_result": [],
+  "signal_receipt_matches_linux_abi": [
+    "non-EINTR errno preserved", "SI_KERNEL job-control stop", "non-SI_KERNEL interrupt",
+    "continue delivery", "ordinary signal delivery", "EINTR ignores stale siginfo",
+    "child change wakes the waiter"
+  ],
+  "signal_setup_and_restore_match_linux_abi": [
+    "block failure", "setup failure with successful rollback", "setup error beats rollback error",
+    "both restorations succeed", "mask restored after action failure", "mask restoration error",
+    "action error beats mask error"
+  ],
+  "sparse_reads_return_the_requested_file_bytes": [],
+  "supervised_result_at_wrapper_entry": [
+    "launch failure", "wait failure", "wrong child", "callback error", "callback success",
+    "unknown wait status", "nonzero wait word with zero exit code", "child failure", "child exited 127",
+    "signal fallback", "child continued", "child stopped", "no state change"
+  ]
+}

@@ -15,20 +15,26 @@ FIELD = b"0           0     0     "
 EDITED = ARCHIVE[:24] + FIELD + ARCHIVE[48:]
 
 
-def check(root, shim, status=0, inject=None, error=errno.EIO):
+def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"):
     destination = root / "output"
-    destination.write_bytes(b"previous")
-    original = destination.stat()
+    if initial == "existing":
+        destination.write_bytes(b"previous")
+        original = destination.stat()
+    else:
+        destination.unlink(missing_ok=True)
+        original = (root / "competitor").stat()
+    collision = initial == "competing"
     publish = shim.name == "cp"
     args = ["input", "output"] if publish else ["crU", "output", "input"]
     observer = ["strace", "-qq", "-y", "-s", "4096", "-e",
-                "trace=wait4,fcntl,pwrite64,fsync,fdatasync,/^rename", "-o", root / "trace"]
+                "trace=wait4,fcntl,pwrite64,fsync,fdatasync,/^rename,/^open,/stat,close", "-o", root / "trace"]
     if inject:
         observer += ["-e", f"inject={inject}:error={errno.errorcode[error]}"]
     result = subprocess.run([*observer, shim, *args], cwd=root, capture_output=True, text=True,
-                            env={**os.environ, "PRODUCER_EXIT": str(status)}, timeout=10)
-    assert result.returncode == (1 if inject else status), result
-    if inject:
+                            env={**os.environ, "PRODUCER_EXIT": str(status),
+                                 "CREATE_COMPETITOR": str(int(collision))}, timeout=10)
+    assert result.returncode == (1 if inject or collision else status), result
+    if inject or collision:
         assert f"(os error {error})" in result.stderr, result.stderr
     name, dev, ino, child = result.stdout.strip().rsplit(" ", 3)
     produced = Path(name)
@@ -46,9 +52,12 @@ def check(root, shim, status=0, inject=None, error=errno.EIO):
     prep_error = inject and inject.startswith("fcntl:")
     edit_called = not (status or prep_error)
     write_error = inject == "pwrite64"
+    directory_error = inject == "fsync:when=2"
     expected = ["pwrite64"] if edit_called else []
     if publish and edit_called and not write_error:
         expected += ["fsync"] if inject == "fsync" else ["fsync", "rename"]
+        if not (inject or collision) or directory_error:
+            expected.append("fsync")
     assert ["rename" if s.startswith("rename") else s.split("(", 1)[0] for _, s in effects] == expected, effects
     if prep_error:
         query, = [line for line in trace if f"<{produced}>, F_GETFL)" in line]
@@ -65,13 +74,29 @@ def check(root, shim, status=0, inject=None, error=errno.EIO):
         if publish and not write_error:
             fd = write.split("(", 1)[1].split(",", 1)[0]
             assert effects[1][1].startswith(f"fsync({fd})"), effects
-            if len(effects) == 3:
+            if len(effects) >= 3:
                 assert effects[1][1].endswith(" = 0"), effects
-                assert re.findall(r'"([^"]*)"', effects[2][1]) == [name, str(destination)], effects
-            if inject:
+                rename = effects[2][1]
+                assert re.findall(r'"([^"]*)"', rename) == [name, destination.name], effects
+                parent = re.search(r', (\d+<[^>]+>), "output"', rename)[1]
+                assert parent.endswith(f"<{root}>"), rename
+                opens = [line for line in trace[effects[1][0]+1:effects[2][0]]
+                         if line.startswith(("open(", "openat(", "openat2(")) and line.endswith(f" = {parent}")]
+                assert len(opens) == 1 and "O_DIRECTORY" in opens[0], opens
+                lookup, = [line for line in trace[trace.index(opens[0])+1:effects[2][0]]
+                           if f'({parent}, "{destination.name}",' in line]
+                assert "stat" in lookup and "AT_SYMLINK_NOFOLLOW" in lookup, lookup
+                if initial != "existing":
+                    assert rename.startswith("renameat2(") and ", RENAME_NOREPLACE)" in rename, effects
+                if len(effects) == 4:
+                    assert rename.endswith(" = 0") and effects[3][1].startswith(f"fsync({parent})"), effects
+                    assert not any(line.startswith(f"close({parent})") for line in trace[effects[2][0]:effects[3][0]])
+            if inject or collision:
                 assert f" = -1 {errno.errorcode[error]} " in effects[-1][1], effects
 
-    if publish and (inject or status):
+    if initial == "absent" and inject:
+        assert not destination.exists()
+    elif publish and (inject or status or collision) and not directory_error:
         assert os.path.samestat(original, destination.stat()) and destination.read_bytes() == b"previous"
     elif write_error:
         assert not destination.exists()
@@ -80,15 +105,16 @@ def check(root, shim, status=0, inject=None, error=errno.EIO):
         assert (info.st_dev, info.st_ino) == (int(dev), int(ino))
         assert destination.read_bytes() == (EDITED if edit_called else ARCHIVE)
     # strace fault ordinals include the startup F_GETFD calls on standard streams.
-    if not (inject or status):
+    if not (inject or status or collision):
         target = next(i for i, line in enumerate(trace) if f"<{produced}>, F_GETFL)" in line)
         ordinal = sum(line.startswith("fcntl(") for line in trace[:target + 1])
-        return ordinal, effects[-1][1].split("(", 1)[0] if publish else None
+        return ordinal, effects[2][1].split("(", 1)[0] if publish else None
 
 
 with tempfile.TemporaryDirectory() as scratch:
     root = Path(scratch).resolve()
     (root / "input").write_bytes(ARCHIVE)
+    (root / "competitor").write_bytes(b"previous")
     for wrapper, binary in zip(["ar", "cp"], sys.argv[1:], strict=True):
         shim = root / wrapper
         shutil.copy(binary, shim)
@@ -102,6 +128,8 @@ output = Path(sys.argv[2]).resolve()
 with output.open("wb") as file:
     file.write(Path("input").read_bytes())
     info = os.fstat(file.fileno())
+if os.environ["CREATE_COMPETITOR"] == "1":
+    os.link("competitor", "output")
 print(output, info.st_dev, info.st_ino, os.getpid())
 sys.exit(int(os.environ["PRODUCER_EXIT"]))
 """)
@@ -113,3 +141,7 @@ sys.exit(int(os.environ["PRODUCER_EXIT"]))
         if wrapper == "cp":
             check(root, shim, inject="fsync")
             check(root, shim, inject=rename_call, error=errno.EXDEV)
+            check(root, shim, inject="fsync:when=2")
+            check(root, shim, initial="absent")
+            check(root, shim, initial="competing", error=errno.EEXIST)
+            check(root, shim, initial="absent", inject="renameat2", error=errno.ENOSYS)

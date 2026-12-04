@@ -135,7 +135,7 @@ verus! {
         } else { Seq::empty() }
     }
 
-    proof fn split_field(input: Seq<u8>, sep: Option<u8>, cursor: int, start: int, end: int, children: Children)
+    pub(super) proof fn split_field(input: Seq<u8>, sep: Option<u8>, cursor: int, start: int, end: int, children: Children)
         requires 0 <= cursor, cursor == 0 || Some(input[cursor]) == sep,
             field_range(input, sep, cursor, start, end),
         ensures field(input, sep, start, end),

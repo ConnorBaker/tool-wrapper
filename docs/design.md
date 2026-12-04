@@ -19,34 +19,36 @@ The [simplification review](./simplification.md) identifies shared implementatio
 
 ## Adjacent installation
 
-The setup hook stages a copy of the shim in a temporary file beside the
-requested program. It moves the original entry to `.<name>-wrapped`, then
-moves the staged shim to the public name. Each move uses GNU `mv -T
---update=none-fail`. Moving an executable symlink preserves the symlink
-and its target spelling. [Setup hook](../nix/install-adjacent-wrapper.sh)
+The setup hook copies the shim into a private file in the program's directory
+and syncs its bytes and mode. It then claims `.<name>-wrapped` for that copy
+with a same-directory no-replace rename. The original program stays public.
+After syncing the directory, the hook atomically exchanges the public and
+hidden names with `mv -T --exchange --no-copy`, then syncs the directory
+again. A vendor symlink moves as a directory entry and retains its original
+target spelling. [Setup hook](../nix/install-adjacent-wrapper.sh)
 
-| Outcome | Public name | Hidden vendor name | Staged shim |
-| --- | --- | --- | --- |
-| Successful installation | Shim | Original | Moved to public name |
-| Existing hidden entry detected at preflight | Original | Pre-existing entry | Never created |
-| Copy fails after temporary file creation | Original | Absent | Removal attempted |
-| Original-to-hidden move fails | Original | Absent, or entry that won a collision | Removal attempted |
-| Shim-to-public move fails and rollback succeeds | Original | Absent | Removal attempted |
-| Both shim-to-public move and rollback fail | Absent, or entry that won a collision | Original | Removal attempted |
+| Outcome | Public name | Hidden name |
+| --- | --- | --- |
+| Copy, file sync or reservation fails | Original | Absent or pre-existing entry |
+| Reservation succeeds, then preparation sync or exchange fails | Original | Removal of the reserved shim attempted |
+| Installer killed after reservation and before exchange | Original | Shim |
+| Exchange succeeds, then final directory sync fails | Shim | Original. The hook returns the sync failure. |
+| Final directory sync succeeds | Shim | Original |
 
-These states assume same-directory renames on a local filesystem where a
-failed move made no change, and stable bindings apart from the stated
-collisions. Installation reports failure even when rollback succeeds. A
-failed removal can leave the temporary file. After a failed shim-to-public
-move, rollback is attempted even when that removal also fails and the caller
-runs Bash with `errexit`. If the installer is killed
-after staging and before the first move, the original remains public and
-the staged file can remain. Between the two successful moves, the public
-name is absent and both the original and staged shim have private names.
-After the second move, both final names are in place. There is no
-directory sync or journal for crash recovery. The native fixture runs the
-hook with injected move and cleanup failures, name collisions, and a separate
-`SIGKILL` after the copy and after each rename. [Installer regressions](../nix/tests/install-adjacent-wrapper.sh)
+A failed cleanup or an interruption before reservation can leave the staging
+file. An interruption after reservation can leave a hidden shim beside the
+still-public original. A later installer refuses an occupied hidden name.
+These outcomes assume a private build directory with stable bindings apart
+from competitors attempting to claim the hidden name. Filesystems must
+support atomic exchange and file and directory sync. A failed exchange on
+an unsupported filesystem leaves the original public.
+
+Successful return confirms the shim-file sync and the post-exchange directory
+sync on that filesystem. Persistence also requires a previously durable vendor
+and storage that honors the syncs. A machine failure before the final sync
+has filesystem-specific recovery behavior. The native fixture checks the
+five successful Linux operations, injects individual failures and kills the
+installer before and after the exchange. [Installer fixture](../nix/tests/install-adjacent-wrapper.sh) · [Linux fsync semantics](https://man7.org/linux/man-pages/man2/fsync.2.html)
 
 ## Response-file reuse
 

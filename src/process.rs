@@ -264,6 +264,9 @@ impl Tool {
     /// # Errors
     /// Returns staging, command preparation, supervision, or publication
     /// errors. A nonzero producer status is propagated without publishing.
+    /// Publication requires read access to the destination directory. See
+    /// [`PendingOutput::publish`](crate::output::PendingOutput::publish) for
+    /// concurrent creation and errors reported after a successful rename.
     #[cfg(feature = "publish")]
     pub fn publish_output(
         &self,
@@ -899,3 +902,7 @@ mod tests;
 #[doc(hidden)]
 #[path = "../proof/sigwaitinfo.rs"]
 pub mod sigwaitinfo_proof;
+
+#[cfg(kani)]
+#[path = "../proof/producer_runner.rs"]
+mod producer_runner;

@@ -75,6 +75,12 @@ At the end of the second pass the wrapper contained 17,046 physical Rust lines i
 
 The [wrapper patch](./drafts/tool-wrapper-retained-header.patch) uses the [proposed object 0.41 accessor](./drafts/object-0.41-thin-member.patch). Archive admission can read the first four physical headers and the name table. When the visitor reaches an ordinary member, it passes that member's own header bytes and offset to the accessor. The wrapper still needs the name-origin, callback-order, and file-extent guarantees. Compared with the second-pass shipping tree this added **11 physical lines** across five Rust files, including the proofs and fixtures. Both patches stay separate from the shipping dependency.
 
+On 2026-12-04 the published stable crate was still 0.41.0. The archive reader
+at upstream commit `8df6481c` had the same SHA-256 as the pinned reader.
+Its public `member` method still takes an archive offset. Using the retained
+header directly requires the proposed accessor or another upstream change.
+[Upstream archive reader](https://github.com/gimli-rs/object/blob/8df6481c23538564f0880282c75e7f82af7d855d/src/read/archive.rs)
+
 The public regression exercises two symbol tables, a name table, duplicates and ordinary members beyond the fourth header. Limiting admission to three headers or reverting to lookup by offset made the regression fail. In the aarch64 trial, both wrappers issued one magic read plus one read per inline member and delivered the same number of callbacks. At 65,536 distinct inline members the median in-memory traversal fell from 7.021 to 5.040 ms (21 warm samples, pinned to CPU 16 on a 20-core host, load 4.84). Both builds used the same patched dependency. This measures parsing and lookup on this input family. Filesystem throughput was outside the trial.
 
 On aarch64 the wrapper with both patches passed 329 Verus items, 75 library tests, seven dependency-linked Kani harnesses, and the standalone sparse-offset Kani harness. A separate proof established equal callbacks and failure prefixes when the two dependency interfaces return the same candidates for the retained header bytes and offsets. Substituting fabricated bytes at the correct offset failed verification.
@@ -232,3 +238,11 @@ at boundaries that previously relied on contracts alone. The pass increased
 the line count. The retained-header change still requires a dependency change
 before it can remove the wrapper's redundant header storage.
 [Producer composition](../proof/lib.rs) · [Dependency experiment](#retained-header-dependency-experiment)
+
+
+The follow-up against `faaa79af` adds 205 physical Rust lines under `src/`,
+including the native regressions and annotations, and 830 lines under `proof/`
+including the C ABI oracle. It eliminates the installer's two-move rollback
+protocol and reduces its shell fixture. Most added lines express independent
+observations of the real Rust, libc, object reader and vendor behavior.
+[Proof inventory](./verification.md#work-status-and-next-steps)

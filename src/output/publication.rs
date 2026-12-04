@@ -15,10 +15,16 @@ pub(super) struct Entry {
     pub size: u64,
 }
 
-pub(super) enum Lookup<E> {
-    Present(Entry),
+pub(super) enum Lookup<T, E> {
+    Present(T),
     Missing(E),
     Failed(E),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RenameMode {
+    Create,
+    Replace,
 }
 
 pub(super) enum Failure<E> {
@@ -36,18 +42,22 @@ verus! {
         PrepareFailed(H,u64,E),
         Edit(H,u64,C,Result<(),E>),
         Sync(H,Result<(),E>),
-        Lookup(P,Lookup<E>),
-        Rename(P,P,Result<(),E>),
+        Lookup(P,Lookup<Entry,E>),
+        Destination(H,P,Lookup<bool,E>),
+        Parent(P,Result<H,E>),
+        Rename(P,P,H,RenameMode,Result<(),E>),
     }
 
-    pub(super) open spec fn authorize<P,H,C,E>(t: Trace<Event<P,H,C,E>,Failure<E>>, staged:P, dest:P, entry:Entry) -> bool {
+    pub(super) open spec fn authorize<P,H,C,E>(t: Trace<Event<P,H,C,E>,Failure<E>>, staged:P, dest:P, entry:Entry, mode:RenameMode) -> bool {
         event(t) matches Event::Lookup(p,seen) && p == staged && then(t, staged_ok(entry,seen), |t,_|
-            event(t) matches Event::Lookup(p,seen) && p == dest && then(t, destination_ok(seen), |t,_|
-                event(t) matches Event::Rename(from,to,r) && from == staged && to == dest &&
-                consume(t, |tail| end(tail, io_result(r)))))
+            event(t) matches Event::Parent(p,r) && p == dest && then(t, io_result(r), |t,parent|
+                event(t) matches Event::Destination(dir,p,seen) && dir == parent && p == dest && then(t, destination_ok(seen), |t,_|
+                    event(t) matches Event::Rename(from,to,dir,m,r) && from == staged && to == dest && dir == parent && m == mode &&
+                    then(t, io_result(r), |t,_| event(t) matches Event::Sync(dir,r) && dir == parent &&
+                        consume(t, |tail| end(tail, io_result(r)))))))
     }
 
-    pub(super) open spec fn finished<P,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:P, editor:C,
+    pub(super) open spec fn finished<P,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:P, mode:RenameMode, editor:C,
         result:Result<(),Failure<E>>) -> bool {
         let t = start(log,result);
         event(t) matches Event::Open(path,r) && path == staged && then(t, io_result(r), |t,file|
@@ -58,7 +68,7 @@ verus! {
                 } else {
                     event(t) matches Event::Edit(h,n,c,r) && h == file && n == entry.size && c == editor &&
                     then(t, io_result(r), |t,_| event(t) matches Event::Sync(h,r) && h == file &&
-                        then(t, io_result(r), |t,_| authorize(t,staged,dest,entry)))
+                        then(t, io_result(r), |t,_| authorize(t,staged,dest,entry,mode)))
                 }))
     }
 }
@@ -66,14 +76,16 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(destination_ok), open))]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r == destination_ok(seen),
-        match seen { Lookup::Present(e) if !e.regular => r == Err(Failure::InvalidDestination),
-            Lookup::Failed(e) => r == Err(Failure::Io(e)), _ => r is Ok },
+        match seen { Lookup::Present(false) => r == Err(Failure::InvalidDestination),
+            Lookup::Present(_) => r == Ok(RenameMode::Replace), Lookup::Missing(_) => r == Ok(RenameMode::Create),
+            Lookup::Failed(e) => r == Err(Failure::Io(e)) },
 ))]
-pub(super) fn check_destination<E>(seen: Lookup<E>) -> Result<(), Failure<E>> {
+pub(super) fn check_destination<E>(seen: Lookup<bool, E>) -> Result<RenameMode, Failure<E>> {
     match seen {
-        Lookup::Present(entry) if !entry.regular => Err(Failure::InvalidDestination),
+        Lookup::Present(false) => Err(Failure::InvalidDestination),
         Lookup::Failed(e) => Err(Failure::Io(e)),
-        _ => Ok(()),
+        Lookup::Present(_) => Ok(RenameMode::Replace),
+        Lookup::Missing(_) => Ok(RenameMode::Create),
     }
 }
 
@@ -84,7 +96,7 @@ pub(super) fn check_destination<E>(seen: Lookup<E>) -> Result<(), Failure<E>> {
             Lookup::Present(e) => if e.regular && e.links == 1 && e.identity == before.identity {
                 r is Ok } else { r == Err(Failure::ChangedStaged) } },
 ))]
-pub(super) fn check_staged<E>(before: Entry, seen: Lookup<E>) -> Result<(), Failure<E>> {
+pub(super) fn check_staged<E>(before: Entry, seen: Lookup<Entry, E>) -> Result<(), Failure<E>> {
     match seen {
         Lookup::Missing(e) | Lookup::Failed(e) => Err(Failure::Io(e)),
         Lookup::Present(entry)
@@ -116,11 +128,17 @@ proof_trait! {
         fn sync(&mut self, file:&Self::File) -> (r: Result<(),Self::Error>) {
             ensures final(self).events() == old(self).events().push(Event::Sync(*file,r)),
         }
-        fn lookup(&mut self, path:&Self::Path) -> (r: Lookup<Self::Error>) {
+        fn lookup(&mut self, path:&Self::Path) -> (r: Lookup<Entry,Self::Error>) {
             ensures final(self).events() == old(self).events().push(Event::Lookup(*path,r)),
         }
-        fn rename(&mut self, from:&Self::Path, to:&Self::Path) -> (r: Result<(),Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Rename(*from,*to,r)),
+        fn parent(&mut self, path:&Self::Path) -> (r: Result<Self::File,Self::Error>) {
+            ensures final(self).events() == old(self).events().push(Event::Parent(*path,r)),
+        }
+        fn destination(&mut self, parent:&Self::File, path:&Self::Path) -> (r: Lookup<bool,Self::Error>) {
+            ensures final(self).events() == old(self).events().push(Event::Destination(*parent,*path,r)),
+        }
+        fn rename(&mut self, from:&Self::Path, to:&Self::Path, parent:&Self::File, mode:RenameMode) -> (r: Result<(),Self::Error>) {
+            ensures final(self).events() == old(self).events().push(Event::Rename(*from,*to,*parent,mode,r)),
         }
     }
 }
@@ -138,12 +156,13 @@ pub(super) fn io<T, E>(observation: Result<T, E>) -> Result<T, Failure<E>> {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(fs).events().len() == 0,
-    ensures finished(final(fs).events(),*staged,*destination,editor,r),
+    ensures finished(final(fs).events(),*staged,*destination,mode,editor,r),
 ))]
 pub(super) fn publish<C, P: Publication<C>>(
     fs: &mut P,
     staged: &P::Path,
     destination: &P::Path,
+    mode: RenameMode,
     editor: C,
 ) -> Result<(), Failure<P::Error>> {
     let file = io(fs.open(staged))?;
@@ -154,6 +173,8 @@ pub(super) fn publish<C, P: Publication<C>>(
     io(io(fs.edit(&file, entry.size, editor))?)?;
     io(fs.sync(&file))?;
     check_staged(entry, fs.lookup(staged))?;
-    check_destination(fs.lookup(destination))?;
-    io(fs.rename(staged, destination))
+    let parent = io(fs.parent(destination))?;
+    check_destination(fs.destination(&parent, destination))?;
+    io(fs.rename(staged, destination, &parent, mode))?;
+    io(fs.sync(&parent))
 }

@@ -3,10 +3,11 @@
 use crate::artifact::Artifact;
 use crate::files::{file_identity, open_nonblocking};
 use crate::process::{LinuxExit, RunCompletion, Tool, producer};
-use rustix::fs::OFlags;
+use rustix::fs::{AtFlags, CWD, FileType, OFlags, RenameFlags, renameat, renameat_with, statat};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, Metadata, Permissions};
+use std::fs::{File, Metadata, Permissions};
 use std::io;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf, absolute};
@@ -15,11 +16,11 @@ use tempfile::{Builder, TempDir};
 
 mod publication;
 mod reservation;
-use publication::{Entry, Failure, Lookup};
+use publication::{Entry, Failure, Lookup, RenameMode};
 
 /// A private path for a producer that writes a fresh, single-file output.
 ///
-/// Publishing replaces the destination entry. Keep its parent directory
+/// Reservation records whether the destination exists. Keep its parent directory
 /// and the staged pathname binding stable during the operation. The staged
 /// path has the requested basename in a new sibling directory. Tools can
 /// record that directory in outputs.
@@ -45,18 +46,32 @@ impl PendingOutput {
 
     /// Edit, sync, and rename the produced file. Keep the staged file
     /// unchanged after the editor returns. Readers see a complete file at
-    /// the destination. Concurrent successful publishers replace it in
-    /// rename order. Durability covers the staged file's sync.
+    /// the destination. If reservation observed an absent destination, Linux
+    /// publishes with `RENAME_NOREPLACE`. If it observed a regular file,
+    /// successful publishers replace the destination in rename order.
+    /// Success requires syncing both the edited file and the destination directory.
+    /// The subsequent removal of the temporary staging directory is best effort.
     ///
     /// # Errors
     ///
     /// Rejects a staged entry that is nonregular, multiply linked, or changed
-    /// before publication. An editing or sync error prevents the rename.
+    /// before publication. Editing, syncing the staged file, or opening the
+    /// destination directory for reading can fail before the rename.
+    /// Creating a destination that another writer has already published returns
+    /// `AlreadyExists`. Filesystems without no-replace support return their error.
+    /// A destination-directory sync error is returned after a successful rename.
+    /// The new entry is visible and its crash durability is uncertain.
     /// A rename error is returned unchanged. A filesystem such as NFS may
     /// report a rename error after replacing the destination.
     pub fn publish(self, edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>) -> io::Result<()> {
-        publication::publish(&mut Filesystem, &self.0.staged, &self.0.destination, edit)
-            .map_err(publication_error)
+        publication::publish(
+            &mut Filesystem,
+            &self.0.staged,
+            &self.0.destination,
+            self.0.mode,
+            edit,
+        )
+        .map_err(publication_error)
     }
 }
 
@@ -94,12 +109,23 @@ fn entry(metadata: &Metadata) -> Entry {
     }
 }
 
-fn lookup(path: &Path) -> Lookup<io::Error> {
-    match path.symlink_metadata() {
-        Ok(metadata) => Lookup::Present(entry(&metadata)),
+fn lookup<T>(result: io::Result<T>) -> Lookup<T, io::Error> {
+    match result {
+        Ok(value) => Lookup::Present(value),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Lookup::Missing(e),
         Err(e) => Lookup::Failed(e),
     }
+}
+
+fn regular_at(parent: impl AsFd, path: &Path) -> io::Result<bool> {
+    let stat = statat(parent, path, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
+}
+
+fn basename(path: &Path) -> io::Result<&Path> {
+    path.file_name()
+        .map(Path::new)
+        .ok_or(io::ErrorKind::InvalidInput.into())
 }
 
 fn publication_error(failure: Failure<io::Error>) -> io::Error {
@@ -134,8 +160,8 @@ impl reservation::Reservation for Filesystem {
         ))
     }
 
-    fn lookup(&mut self, path: &PathBuf) -> Lookup<io::Error> {
-        lookup(path)
+    fn lookup(&mut self, path: &PathBuf) -> Lookup<bool, io::Error> {
+        lookup(regular_at(CWD, path))
     }
 
     fn create(&mut self, parent: &[u8], stem: &[u8], mode: u32) -> io::Result<TempDir> {
@@ -177,12 +203,32 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>> publication::Publicati
         file.sync_all()
     }
 
-    fn lookup(&mut self, path: &PathBuf) -> Lookup<io::Error> {
-        lookup(path)
+    fn lookup(&mut self, path: &PathBuf) -> Lookup<Entry, io::Error> {
+        lookup(path.symlink_metadata().map(|stat| entry(&stat)))
     }
 
-    fn rename(&mut self, from: &PathBuf, to: &PathBuf) -> io::Result<()> {
-        fs::rename(from, to)
+    fn parent(&mut self, path: &PathBuf) -> io::Result<File> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        open_nonblocking(parent, OFlags::RDONLY | OFlags::DIRECTORY)
+    }
+
+    fn destination(&mut self, parent: &File, path: &PathBuf) -> Lookup<bool, io::Error> {
+        lookup(basename(path).and_then(|name| regular_at(parent, name)))
+    }
+
+    fn rename(
+        &mut self,
+        from: &PathBuf,
+        to: &PathBuf,
+        parent: &File,
+        mode: RenameMode,
+    ) -> io::Result<()> {
+        let name = basename(to)?;
+        match mode {
+            RenameMode::Create => renameat_with(CWD, from, parent, name, RenameFlags::NOREPLACE),
+            RenameMode::Replace => renameat(CWD, from, parent, name),
+        }
+        .map_err(io::Error::from)
     }
 }
 

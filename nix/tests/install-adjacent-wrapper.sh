@@ -1,158 +1,126 @@
 # Run with the setup hook already loaded.
 (
-    set -e
+    set -eu
     wrapper=$1
     vendor_executable=$2
     fixture=$(mktemp -d -- "$TMPDIR/adjacent-wrapper-test.XXXXXXXX")
     trap 'rm -rf -- "$fixture"' EXIT
-    install_dir="$fixture/"$'path with spaces\n'
-    mkdir -- "$install_dir"
-    cd -- "$install_dir"
+    cd -- "$fixture"
+    shopt -s nullglob
+    export -f installAdjacentWrapper
 
-    expect_failure() {
-        if installAdjacentWrapper "$program" "$wrapper"; then
-            echo "Expected installation of $program to fail" >&2
-            exit 1
-        fi
-    }
-
-    program=$'probe\n'
+    program=$'probe with spaces\n'
     ln -s -- "$vendor_executable" "$program"
     installAdjacentWrapper "$program" "$wrapper"
     script='IFS= read -r line && printf "%s\n" "$line"'
     test "$(printf '%s\n' 'passed through' | "./$program" -c "$script")" = 'passed through'
-    expect_failure
+    if installAdjacentWrapper "$program" "$wrapper"; then exit 1; fi
     cmp -- "$wrapper" "$program"
     test "$(readlink -- ".$program-wrapped")" = "$vendor_executable"
 
+    # Observe the Linux operations of an unmodified invocation, including
+    # what was synced and which two names participated in the atomic change.
+    mkdir traced
     (
-        program="$install_dir/copy-error"
-        ln -s -- "$vendor_executable" "$program"
-        install() { return 1; }
-        expect_failure
-        test "$(readlink -- "$program")" = "$vendor_executable"
-        test ! -e "$install_dir/.copy-error-wrapped"
-        test ! -L "$install_dir/.copy-error-wrapped"
-    )
-
-    (
-        program="$install_dir/collision"
-        ln -s -- "$vendor_executable" "$program"
-        mv() {
-            # Another entry claims the hidden name after preflight.
-            if [[ ${@: -2:1} == "$program" ]]; then
-                ln -s -- competing-target "${@: -1}"
-            fi
-            command mv "$@"
-        }
-        expect_failure
-        test "$(readlink -- "$program")" = "$vendor_executable"
-        test "$(readlink -- "$install_dir/.collision-wrapped")" = competing-target
-    )
-
-    for rollback in success error collision; do (
-        program="$install_dir/rollback-$rollback"
-        saved="$install_dir/.rollback-$rollback-wrapped"
-        ln -s -- "$vendor_executable" "$program"
-        mv() {
-            if [[ ${@: -2:1} == "$install_dir"/.tool-wrapper.* ]]; then
-                if [[ $rollback == collision ]]; then
-                    ln -s -- competing-target "$program"
-                    # Exercise the actual no-clobber move for both attempts.
-                else
-                    return 1
-                fi
-            elif [[ ${@: -2:1} == "$saved" && $rollback == error ]]; then
-                return 1
-            fi
-            command mv "$@"
-        }
-        expect_failure
-        case $rollback in
-            success)
-                test "$(readlink -- "$program")" = "$vendor_executable"
-                [[ ! -e $saved && ! -L $saved ]]
-                ;;
-            error)
-                [[ ! -e $program && ! -L $program ]]
-                test "$(readlink -- "$saved")" = "$vendor_executable"
-                ;;
-            collision)
-                test "$(readlink -- "$program")" = competing-target
-                test "$(readlink -- "$saved")" = "$vendor_executable"
-                ;;
-        esac
-    ); done
-
-    shopt -s nullglob
-    staged=("$install_dir"/.tool-wrapper.*)
-    test "${#staged[@]}" -eq 0
-
-    # A builder can call the hook under errexit without testing its status.
-    # Fail both the public move and removal of the staged shim. Rollback
-    # still has to put the vendor back at its public name.
-    program="$install_dir/cleanup-error"
-    ln -s -- "$vendor_executable" "$program"
-    export -f installAdjacentWrapper
-    if bash -eu -c '
-        mv() {
-            [[ ${@: -2:1} != */.tool-wrapper.* ]] || return 9
-            command mv "$@"
-        }
-        rm() { return 17; }
-        installAdjacentWrapper "$1" "$2"
-    ' bash "$program" "$wrapper"; then
-        echo 'Expected the public move to fail' >&2
-        exit 1
-    else
-        test "$?" -eq 1
-    fi
-    test "$(readlink -- "$program")" = "$vendor_executable"
-    [[ ! -e "$install_dir/.cleanup-error-wrapped" && ! -L "$install_dir/.cleanup-error-wrapped" ]]
-    staged=("$install_dir"/.tool-wrapper.*)
-    test "${#staged[@]}" -eq 1
-    cmp -- "$wrapper" "${staged[0]}"
-    rm -- "${staged[0]}"
-
-    # Interrupt the actual hook after each completed namespace change.
-    for phase in copy hide publish; do
-        program="$install_dir/interrupted-$phase"
-        saved="$install_dir/.interrupted-$phase-wrapped"
-        ln -s -- "$vendor_executable" "$program"
-        if (
-            install() {
-                command install "$@" || return
-                if [[ $phase == copy ]]; then kill -KILL "$BASHPID"; fi
+        cd traced
+        cp -- "$vendor_executable" program
+        strace -f -qq -yy -s 1024 -e trace=fsync,rename,renameat,renameat2 -o calls \
+            bash -eu -c 'installAdjacentWrapper program "$1"' bash "$wrapper"
+        awk '
+            / = 0$/ && /fsync\(/ { events[++n] = /\/\.tool-wrapper\./ ? "shim" : /\/traced>/ ? "directory" : "unexpected" }
+            / = 0$/ && /rename(at2?)?\(/ {
+                if (/\.tool-wrapper\./ && /"\.\/\.program-wrapped", RENAME_NOREPLACE/) events[++n] = "reserve"
+                else if (/"\.\/\.program-wrapped", AT_FDCWD[^,]*, "\.\/program", RENAME_EXCHANGE/) events[++n] = "exchange"
+                else events[++n] = "unexpected"
             }
-            mv() {
+            END { exit !(n == 5 && events[1] == "shim" && events[2] == "reserve" &&
+                events[3] == "directory" && events[4] == "exchange" && events[5] == "directory") }
+        ' calls || { cat calls >&2; exit 1; }
+        cmp -- "$wrapper" program
+        cmp -- "$vendor_executable" .program-wrapped
+    )
+
+    # Deny the actual kernel exchange in Coreutils. Each mv runs in a new
+    # process, so intercept the exchange invocation after its reservation.
+    (
+        mkdir unsupported
+        cd unsupported
+        ln -s -- "$vendor_executable" program
+        mv() {
+            if [[ $2 == --exchange ]]; then
+                strace -qq -e inject=renameat2:error=EOPNOTSUPP -o denied "$(type -P mv)" "$@"
+            else
+                command mv "$@"
+            fi
+        }
+        if installAdjacentWrapper program "$wrapper"; then exit 1; fi
+        grep -Eq 'RENAME_EXCHANGE.*EOPNOTSUPP.*INJECTED' denied
+        test "$(readlink -- program)" = "$vendor_executable"
+        [[ ! -e .program-wrapped && ! -L .program-wrapped ]]
+    )
+
+    # Failure or SIGKILL at each boundary leaves the public name executable.
+    # A failed final directory sync reports failure with the installed pair visible.
+    for fault in copy file-sync collision before-exchange cleanup final-sync \
+        kill-copy kill-reserve kill-exchange; do (
+        mkdir -- "$fault"
+        cd -- "$fault"
+        ln -s -- "$vendor_executable" program
+        export fault
+        install() {
+            if [[ $fault == copy ]]; then return 9; fi
+            command install "$@" || return
+            if [[ $fault == kill-copy ]]; then kill -KILL "$BASHPID"; fi
+        }
+        mv() {
+            if [[ ${@: -2:1} == ./.tool-wrapper.* ]]; then
+                if [[ $fault == collision ]]; then ln -s -- competing .program-wrapped; fi
                 command mv "$@" || return
-                if [[ $phase == hide && ${@: -1} == "$saved" ||
-                      $phase == publish && ${@: -1} == "$program" ]]; then
-                    kill -KILL "$BASHPID"
-                fi
-            }
-            installAdjacentWrapper "$program" "$wrapper"
-        ); then
-            echo "Expected interruption after $phase" >&2
-            exit 1
+                if [[ $fault == kill-reserve ]]; then kill -KILL "$BASHPID"; fi
+            else
+                if [[ $fault == cleanup ]]; then return 9; fi
+                command mv "$@" || return
+                if [[ $fault == kill-exchange ]]; then kill -KILL "$BASHPID"; fi
+            fi
+        }
+        sync() {
+            case "$fault" in
+                file-sync) [[ ${!#} != ./.tool-wrapper.* ]] || return 18 ;;
+                before-exchange) [[ ${!#} != . ]] || return 19 ;;
+                final-sync) [[ -L program || ${!#} != . ]] || return 20 ;;
+            esac
+            command sync "$@"
+        }
+        rm() {
+            if [[ $fault == cleanup ]]; then return 17; fi
+            command rm "$@"
+        }
+        export -f install mv sync rm
+        status=0
+        bash -eu -c 'installAdjacentWrapper program "$1"' bash "$wrapper" || status=$?
+        case $fault in
+            kill-*) test "$status" -eq 137 ;;
+            final-sync) test "$status" -eq 20 ;;
+            *) test "$status" -eq 1 ;;
+        esac
+
+        if [[ $fault == final-sync || $fault == kill-exchange ]]; then
+            cmp -- "$wrapper" program
+            test "$(readlink -- .program-wrapped)" = "$vendor_executable"
         else
-            test "$?" -eq 137
+            test "$(readlink -- program)" = "$vendor_executable"
+            case $fault in
+                collision) test "$(readlink -- .program-wrapped)" = competing ;;
+                cleanup|kill-reserve) cmp -- "$wrapper" .program-wrapped ;;
+                *) [[ ! -e .program-wrapped && ! -L .program-wrapped ]] ;;
+            esac
         fi
-        if [[ $phase == copy ]]; then
-            test "$(readlink -- "$program")" = "$vendor_executable"
-            [[ ! -e $saved && ! -L $saved ]]
-        else
-            test "$(readlink -- "$saved")" = "$vendor_executable"
-        fi
-        staged=("$install_dir"/.tool-wrapper.*)
-        if [[ $phase == publish ]]; then
-            cmp -- "$wrapper" "$program"
-            test "${#staged[@]}" -eq 0
-        else
-            if [[ $phase == hide ]]; then [[ ! -e $program && ! -L $program ]]; fi
+        staged=(.tool-wrapper.*)
+        if [[ $fault == kill-copy ]]; then
             test "${#staged[@]}" -eq 1
             cmp -- "$wrapper" "${staged[0]}"
-            rm -- "${staged[0]}"
+        else
+            test "${#staged[@]}" -eq 0
         fi
-    done
+    ); done
 )

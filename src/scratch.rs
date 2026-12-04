@@ -351,3 +351,11 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(kani)]
+pub(crate) fn runner_scratch(lease: File) -> ScratchDirectory {
+    ScratchDirectory {
+        path: PathBuf::new(),
+        lease: Some(lease),
+    }
+}

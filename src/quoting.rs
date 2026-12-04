@@ -2,7 +2,7 @@
 
 #[cfg(verus_keep_ghost)]
 #[path = "../proof/tujob_gnu.rs"]
-mod tujob_gnu;
+pub(crate) mod tujob_gnu;
 #[path = "quoting/words.rs"]
 mod words;
 

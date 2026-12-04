@@ -1,6 +1,6 @@
 //! Preflight a destination, then retain the private directory that will hold its staged basename.
 
-use super::publication::{self, Failure, Lookup};
+use super::publication::{self, Failure, Lookup, RenameMode};
 #[cfg(not(verus_keep_ghost))]
 use crate::process::{completion, producer};
 use crate::unix_path::directory_prefix;
@@ -17,6 +17,7 @@ use vstd::prelude::*;
 pub(super) struct Reserved<P, D> {
     pub destination: P,
     pub staged: P,
+    pub mode: RenameMode,
     pub _directory: D,
 }
 
@@ -33,7 +34,7 @@ pub(super) const DOUBLE_DOT_PREFIX: [u8; 15] = [
 verus! {
     pub(super) enum Event<P,D,E> {
         Resolve(Seq<u8>, Result<P,E>),
-        Lookup(P, Lookup<E>),
+        Lookup(P, Lookup<bool,E>),
         Create(Seq<u8>, Seq<u8>, u32, Result<D,E>),
     }
 
@@ -104,7 +105,7 @@ proof_trait! {
                     && (Self::bytes(*path).len() > 0 && Self::bytes(*path)[0] == b'/' ==> parent.len() > 0 && parent@[0] == b'/'),
             },
         }
-        fn lookup(&mut self, path: &Self::Path) -> (r: Lookup<Self::Error>) {
+        fn lookup(&mut self, path: &Self::Path) -> (r: Lookup<bool,Self::Error>) {
             ensures final(self).events() == old(self).events().push(Event::Lookup(*path,r)),
         }
         fn create(&mut self, parent: &[u8], stem: &[u8], mode: u32) -> (r: Result<Self::Directory,Self::Error>) {
@@ -134,14 +135,14 @@ verus! {
             &&& match R::parts(path) {
                 None => end(t,Err(Failure::InvalidPath)),
                 Some((parent,name)) => parent.len() > 0 && parent[0] == b'/' && component(name) &&
-                    (event(t) matches Event::Lookup(p,seen) && p == destination && then(t,publication::destination_ok(seen), |t,_|
+                    (event(t) matches Event::Lookup(p,seen) && p == destination && then(t,publication::destination_ok(seen), |t,rename_mode|
                     event(t) matches Event::Create(at,stem,mode,reply) && at == parent && stem == chosen(name) &&
                     one_dot(stem) != one_dot(name) && mode == 0o700 && then(t,publication::io_result(reply), |t,d| {
                         let directory = R::owned(d);
                         let child = directory.skip(prefix(parent).len() as int);
                         &&& child_named(directory,parent,stem) && directory != path
                         &&& one_dot(child) != one_dot(name) && child != name
-                        &&& result matches Ok(reserved) && reserved.destination == destination &&
+                        &&& result matches Ok(reserved) && reserved.destination == destination && reserved.mode == rename_mode &&
                             reserved._directory == d && R::bytes(reserved.staged) == prefix(directory) + name
                         &&& end(t,result)
                     }))),
@@ -162,7 +163,7 @@ pub(super) fn reserve<R: Reservation>(
 ) -> ReservationResult<R::Path, R::Directory, R::Error> {
     let destination = publication::io(fs.resolve(input))?;
     let (parent, basename) = R::split(&destination).ok_or(Failure::InvalidPath)?;
-    publication::check_destination(fs.lookup(&destination))?;
+    let mode = publication::check_destination(fs.lookup(&destination))?;
     let stem = staging_prefix(basename);
     let directory = publication::io(fs.create(parent, stem, 0o700))?;
     let mut staged = directory_prefix(R::directory_path(&directory));
@@ -175,6 +176,7 @@ pub(super) fn reserve<R: Reservation>(
     Ok(Reserved {
         destination,
         staged: R::from_bytes(staged),
+        mode,
         _directory: directory,
     })
 }
@@ -195,8 +197,8 @@ verus! {
                     if outcome == Ok(Outcome::Exited(WaitStatus(0))) {
                         &&& state is ScratchReleased && phase is Ready
                         &&& match result {
-                            Ok(0) => publication::finished(log,reserved.staged,reserved.destination,editor,Ok(())),
-                            Err(producer::Error::Output(e)) => publication::finished(log,reserved.staged,reserved.destination,editor,Err(e)),
+                            Ok(0) => publication::finished(log,reserved.staged,reserved.destination,reserved.mode,editor,Ok(())),
+                            Err(producer::Error::Output(e)) => publication::finished(log,reserved.staged,reserved.destination,reserved.mode,editor,Err(e)),
                             _ => false,
                         }
                     } else {
@@ -266,8 +268,13 @@ where
                 Err(e) => Err(producer::Error::Run(e)),
                 Ok(completion::Step::Returned(code)) => Ok(code),
                 Ok(completion::Step::Ready((reserved, editor))) => {
-                    let published =
-                        publication::publish(fs, &reserved.staged, &reserved.destination, editor);
+                    let published = publication::publish(
+                        fs,
+                        &reserved.staged,
+                        &reserved.destination,
+                        reserved.mode,
+                        editor,
+                    );
                     match published {
                         Ok(()) => Ok(0),
                         Err(e) => Err(producer::Error::Output(e)),

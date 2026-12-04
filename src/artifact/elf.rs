@@ -143,6 +143,18 @@ verus! {
 pub(super) fn load<S: Source>(source: &S, target: &[u8]) -> Result<Layout, S::Error> {
     let mut cache = source.cache();
     let table = source.tables(&mut cache)?;
+    project(source, target, table)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires source.object_tables() == Ok(table),
+    ensures layout(source,target@) == match r { Err(e) => Err(e), Ok(l) => Ok(l@) },
+))]
+pub(super) fn project<S: Source>(
+    source: &S,
+    target: &[u8],
+    table: Tables<'_, S::Raw>,
+) -> Result<Layout, S::Error> {
     let mut sections = Vec::new();
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(

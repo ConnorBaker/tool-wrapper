@@ -4,6 +4,9 @@
 use super::paths;
 use vstd::prelude::*;
 
+#[path = "../../proof/gnu_expansion.rs"]
+mod gnu_expansion;
+
 verus! {
     pub(super) type Words = Seq<Seq<u8>>;
 
@@ -225,6 +228,9 @@ verus! {
             let decoded = crate::quoting::split_gnu(readback);
             assert(readback@ == owner.bytes() ==> (decoded matches Some(argv) &&
                 crate::quoting::word_bytes(argv@) == crate::quoting::word_bytes(words@)));
+            assert(readback@ == owner.bytes() ==> crate::quoting::tujob_gnu::tokens(readback@) == argv) by {
+                if readback@ == owner.bytes() { crate::quoting::tujob_gnu::accepted(readback, decoded->Some_0); }
+            }
         } else {
             assert(files@ == before);
         }

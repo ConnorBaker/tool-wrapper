@@ -607,3 +607,32 @@ fn native_tables_from_symbolic_sized_image() {
         "maximum counts and final string-table index"
     );
 }
+
+// The public editor calls project immediately after the pinned reader succeeds.
+// A reachable replacement would itself fail model checking.
+fn impossible_tables<S: super::elf::Source>(
+    _: &S,
+    _: &[u8],
+    _: super::elf::Tables<'_, S::Raw>,
+) -> Result<super::elf::Layout, S::Error> {
+    panic!("impossible section tables reached projection")
+}
+#[kani::proof]
+#[kani::stub(super::elf::project, impossible_tables)]
+#[kani::unwind(7)]
+fn public_rejects_every_image_below_131_bytes() {
+    use crate::artifact::{Artifact, edit_elf_sections};
+    // Two section rows need 128 bytes. At table offsets 1 and 2 the ELF
+    // identification bytes make section zero non-null. Offset 3 first fits at 131.
+    let mut image: [u8; 130] = kani::any();
+    let len = usize::from(kani::any::<u8>());
+    kani::assume(len <= image.len());
+    let probe = usize::from(kani::any::<u8>());
+    kani::assume(probe < image.len());
+    let original = image[probe];
+    let result = edit_elf_sections(&mut Artifact::Bytes(&mut image[..len]), b"entry", |_| {
+        panic!("called the editor on a structurally impossible ELF")
+    });
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Other);
+    assert_eq!(image[probe], original);
+}

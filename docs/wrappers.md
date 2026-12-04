@@ -14,7 +14,7 @@ standard descriptors and the `SIGPIPE` disposition the startup hook captured.
 
 For Nix packages, add `install-adjacent-wrapper-hook` from this flake to
 `nativeBuildInputs` and call `installAdjacentWrapper` with the installed
-vendor executable and the prebuilt shim.
+vendor executable and the prebuilt shim. The installation filesystem must support Linux atomic rename exchange and directory sync. The public name remains executable throughout installation. [Installation outcomes](./design.md#adjacent-installation)
 
 ```nix
 postInstall = ''
@@ -201,12 +201,22 @@ Use this mode when replacing the destination inode and passing a different
 parent path to the tool fit the adapter's semantics. A tool that embeds its
 output directory can embed the staging path. Keep the destination parent
 and the staged pathname stable, and finish writes before the editor returns.
-Concurrent successful publishers replace the destination in rename order.
-The file is synced before rename. The destination directory is outside the
-durability guarantee. A failure before rename prevents replacement by the
-wrapper. The result of an attempted rename follows the filesystem's error
-semantics, including ambiguous completion on NFS.
-[Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html)
+When reservation observes an absent destination, publication uses Linux
+`RENAME_NOREPLACE`. Another publisher that reserved the same absent path
+gets `AlreadyExists` while the winner's regular file remains there.
+An unsupported no-replace operation returns the filesystem error.
+When reservation observes a regular file, successful publishers replace
+the destination in rename order.
+The wrapper syncs the file before rename, opens the destination parent for
+reading, renames into that directory by descriptor, then syncs the same
+descriptor. A successful return covers the edited file and its destination
+entry under the filesystem's sync guarantees. Recovering by pathname assumes
+the parent directory itself was durably linked. The vendor executable retains
+the durability supplied by its installer. Cleanup of the staging directory
+happens afterward. If the directory sync fails, the new destination is
+already visible and the wrapper returns the sync error. A rename error
+follows the filesystem's semantics, including ambiguous completion on NFS.
+[Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html) · [Linux fsync](https://man7.org/linux/man-pages/man2/fsync.2.html)
 
 The [copy example](../examples/publish-output.rs) can publish a normalized GNU
 archive. Continue in the same demo directory after building the example.

@@ -15,14 +15,16 @@ installAdjacentWrapper() {
     fi
 
     staged=$(mktemp -- "$directory/.tool-wrapper.XXXXXXXX") || return
-    if ! install -m 0755 -- "$wrapper" "$staged" || ! mv -T --update=none-fail -- "$program" "$vendor"; then
+    if ! install -m 0755 -- "$wrapper" "$staged" || ! sync -- "$staged" ||
+        ! mv -T --no-copy --update=none-fail -- "$staged" "$vendor"; then
         rm -f -- "$staged" || :
         return 1
     fi
-    if ! mv -T --update=none-fail -- "$staged" "$program"; then
-        # The builder may use errexit. Attempt rollback even if cleanup fails.
-        rm -f -- "$staged" || :
-        mv -T --update=none-fail -- "$vendor" "$program" || :
+
+    # Keep the original public until the two final names can switch together.
+    if ! sync -- "${directory:-/}" || ! mv -T --exchange --no-copy -- "$vendor" "$program"; then
+        rm -f -- "$vendor" || :
         return 1
     fi
+    sync -- "${directory:-/}"
 }

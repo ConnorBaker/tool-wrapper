@@ -46,7 +46,7 @@ verus! {
         else { read(scan(input.drop_last()), input.last()) }
     }
 
-    spec fn tokens(input: Seq<u8>) -> Seq<Seq<u8>> {
+    pub(crate) closed spec fn tokens(input: Seq<u8>) -> Seq<Seq<u8>> {
         let s = scan(input);
         if s.mode == Gap { s.tokens } else { s.tokens.push(s.token) }
     }
@@ -88,11 +88,24 @@ verus! {
         }
     }
 
-    /// A successful return of the production GNU lexer has exactly the vendor tokens.
-    proof fn accepted(input: &[u8], result: Vec<Vec<u8>>)
-        requires super::split_gnu.ensures((input,), Some(result)),
-        ensures !input@.contains(0), super::word_bytes(result@) == tokens(input@),
+    pub(crate) open spec fn decoded(input: Seq<u8>, argv: Seq<Seq<u8>>) -> bool {
+        &&& !input.contains(0)
+        &&& words::parse(words::initial(Seq::empty()), input) matches Some(s)
+            && s.quote is None && !s.escaped && words::finish(s) == argv
+    }
+
+    pub(crate) proof fn decoded_tokens(input: Seq<u8>, argv: Seq<Seq<u8>>)
+        requires decoded(input, argv),
+        ensures tokens(input) == argv,
     {
-        prefixes(input@);
+        prefixes(input);
+    }
+
+    /// A successful return of the production GNU lexer has exactly the vendor tokens.
+    pub(crate) proof fn accepted(input: &[u8], result: Vec<Vec<u8>>)
+        requires super::split_gnu.ensures((input,), Some(result)),
+        ensures decoded(input@, super::word_bytes(result@)), super::word_bytes(result@) == tokens(input@),
+    {
+        decoded_tokens(input@, super::word_bytes(result@));
     }
 }

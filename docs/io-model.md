@@ -193,7 +193,9 @@ checks the destination before creating the sibling staging directory. The
 driver chooses a hidden prefix whose number of leading dots differs from
 the destination basename, so no generated suffix can reserve the destination
 itself. This assumes lookup in that parent distinguishes leading dots.
-It requests mode `0700`, retains the returned `TempDir` owner and
+The initial lookup fixes the rename mode. An absent destination selects
+Linux `RENAME_NOREPLACE`. An existing regular file permits replacement.
+Reservation requests mode `0700`, retains the returned `TempDir` owner and
 places the original basename inside that directory. The adapter supplies
 Unix path decomposition, metadata and `tempfile`'s directory-creation
 result. Filesystem permissions and best-effort removal on drop are effects
@@ -205,13 +207,20 @@ The wrapper uses device and inode to compare the opened staged file with
 the staged entry before rename. It verifies the type and link count and
 prepares the artifact on the same descriptor. A changed size or preparation
 error skips the callback and ends publication. On success the wrapper runs
-the editor, syncs the opened file, and revalidates the staging
-entry and destination before attempting rename. Each pre-rename failure
-prevents any rename by the wrapper. Atomic replacement follows from a
-successful rename on a filesystem that supplies that guarantee and the
-documented stable-path assumptions. Linux documents that NFS can report
-rename failure after a remote rename succeeded. A file sync alone gives no
-crash-durability guarantee for the new directory entry.
+the editor, syncs the opened file, and revalidates the staged entry. It opens
+the destination parent for reading. A no-follow lookup of the destination
+basename, the rename into that basename, and the final directory sync all
+use that same descriptor. An error before rename stops publication. A
+directory sync error follows a successful rename and leaves the entry in
+place. Success covers the new entry under the filesystem's sync guarantees.
+Staging-directory cleanup takes place afterward. Linux documents that NFS
+can report a rename error after the server has completed it.
+
+The source still uses its staged pathname. Its binding and the path to the
+intended parent must stay stable until the relevant lookups. For a destination
+initially present, another writer can still replace the basename between the
+final type check and the replacing rename. An initially absent destination is
+protected from overwrite by the kernel's atomic no-replace operation.
 [Publication protocol](../src/output/publication.rs)
 [Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html)
 [Linux fsync](https://man7.org/linux/man-pages/man2/fsync.2.html)

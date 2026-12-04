@@ -68,13 +68,22 @@ impl CallerState {
     /// If a close reports an error other than `EBADF`, the hook returns that
     /// error before attempting another close or changing the disposition.
     pub fn restore(self, command: &mut Command) {
-        if !self.sigpipe_ignored && self.closed_stdio == [false; 3] {
-            return;
+        if let Some(hook) = self.restore_hook() {
+            // SAFETY: close and signal are async-signal-safe.
+            unsafe { command.pre_exec(hook) };
         }
-        // SAFETY: close and signal are async-signal-safe.
-        unsafe {
-            command.pre_exec(move || caller::restore(&mut Restore, self));
-        }
+    }
+
+    fn restore_hook(self) -> Option<impl FnMut() -> io::Result<()>> {
+        (self.sigpipe_ignored || self.closed_stdio != [false; 3])
+            .then_some(move || caller::restore(&mut Restore, self))
+    }
+
+    /// Exercise the same closure that a command registers with pre_exec.
+    #[cfg(kani)]
+    #[doc(hidden)]
+    pub fn check_restore_hook(self) -> Option<io::Result<()>> {
+        self.restore_hook().map(|mut hook| hook())
     }
 }
 

@@ -1,6 +1,6 @@
-//! Check the pinned object reader on complete inline-name, size and GNU index fields.
+//! Check the pinned object reader on inline names, numeric fields and GNU/COFF name tables.
 
-use memchr::memchr as dispatched_search;
+use memchr::{memchr as dispatched_search, memchr2 as dispatched_either};
 use object::read::ReadRef;
 
 fn portable_search(needle: u8, bytes: &[u8]) -> Option<usize> {
@@ -76,6 +76,54 @@ fn pinned_size_and_name_offset_decimal() {
         "fifteen-digit offset"
     );
     kani::cover!(actual.is_none(), "invalid decimal field");
+}
+
+include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/extended_name.rs"));
+
+fn portable_either(a: u8, b: u8, bytes: &[u8]) -> Option<usize> {
+    memchr::arch::all::memchr::Two::new(a, b).find(bytes)
+}
+
+#[kani::proof]
+#[kani::stub(self::dispatched_either, portable_either)]
+#[kani::unwind(26)]
+fn pinned_sysv_name_obeys_first_terminator() {
+    #[repr(align(8))]
+    struct Table([u8; 25]);
+
+    // Offset 1 gives the portable search an unaligned first word, two aligned
+    // word probes after a miss, and a final byte outside those aligned words.
+    let table = Table(kani::any());
+    let data = &table.0[1..];
+    let mut end = None;
+    for i in (0..data.len()).rev() {
+        if matches!(data[i], 0 | b'\n') {
+            end = Some(i);
+        }
+    }
+    let len = end.and_then(|i| match data[i] {
+        0 => Some(i),
+        _ if i > 0 && data[i - 1] == b'/' => Some(i - 1),
+        _ => None,
+    });
+    let found = parse_sysv_extended_name(b"1", &table.0);
+    assert_eq!(found.as_ref().ok().map(|s| s.len()), len);
+    if let Ok(name) = found {
+        assert_eq!(name.as_ptr(), data.as_ptr());
+    }
+    kani::cover!(end.is_none(), "no name terminator");
+    kani::cover!(
+        end == Some(23) && len == Some(22),
+        "last-byte GNU terminator"
+    );
+    kani::cover!(
+        end == Some(23) && len == Some(23),
+        "last-byte COFF terminator"
+    );
+    kani::cover!(
+        end == Some(7) && len.is_none() && data[23] == 0,
+        "earlier invalid newline beats later NUL"
+    );
 }
 
 fn main() {}
