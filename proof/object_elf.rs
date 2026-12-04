@@ -6,7 +6,6 @@ use object::read::ReadRef;
 use object::read::elf::{FileHeader, SectionHeader};
 
 #[kani::proof]
-#[cfg_attr(target_arch = "x86_64", kani::stub(self::pinned_byte, find_byte))]
 #[kani::unwind(5)]
 fn object_elf64_section_fields_match_wire_bytes() {
     // Every 64-byte record, including values that the editor must reject.
@@ -132,6 +131,44 @@ fn word<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
     bytes[at..at + N].try_into().unwrap()
 }
 
+struct WireNumbering {
+    programs: Option<u32>,
+    sections: Option<u32>,
+    strings: Option<u32>,
+}
+
+fn wire_numbering(fields: &[u8], zero: Option<&[u8]>) -> WireNumbering {
+    let at = u64::from_le_bytes(word(fields, 40));
+    let programs = u16::from_le_bytes(word(fields, 56));
+    let sections = u16::from_le_bytes(word(fields, 60));
+    let strings = u16::from_le_bytes(word(fields, 62));
+    WireNumbering {
+        programs: if programs == 0xffff {
+            zero.map(|r| u32::from_le_bytes(word(r, 44)))
+        } else {
+            Some(u32::from(programs))
+        },
+        sections: if sections != 0 || at == 0 {
+            Some(u32::from(sections))
+        } else {
+            zero.and_then(|r| u32::try_from(u64::from_le_bytes(word(r, 32))).ok())
+        },
+        strings: match strings {
+            1..=0xfeff => Some(u32::from(strings)),
+            0xffff => zero.map(|r| u32::from_le_bytes(word(r, 40))),
+            _ => None,
+        },
+    }
+}
+
+fn wire_section_zero<'a>(fields: &[u8], image: &'a [u8]) -> Option<&'a [u8]> {
+    let at = u64::from_le_bytes(word(fields, 40));
+    let stride = u16::from_le_bytes(word(fields, 58));
+    (at != 0 && stride == 64)
+        .then(|| image.get(at as usize..).and_then(|tail| tail.get(..64)))
+        .flatten()
+}
+
 // These three object methods can only read the 64 bytes of section zero.
 // Leave its offset, the logical file length, and the read outcome independent.
 #[derive(Clone, Copy)]
@@ -178,26 +215,12 @@ fn check_numbering<'a>(
     let programs = u16::from_le_bytes(word(fields, 56));
     let sections = u16::from_le_bytes(word(fields, 60));
     let strings = u16::from_le_bytes(word(fields, 62));
-    let expected_programs = if programs == 0xffff {
-        zero.map(|r| u32::from_le_bytes(word(r, 44)))
-    } else {
-        Some(u32::from(programs))
-    };
-    let expected_sections = if sections != 0 || at == 0 {
-        Some(u32::from(sections))
-    } else {
-        zero.and_then(|r| u32::try_from(u64::from_le_bytes(word(r, 32))).ok())
-    };
-    let expected_strings = match strings {
-        1..=0xfeff => Some(u32::from(strings)),
-        0xffff => zero.map(|r| u32::from_le_bytes(word(r, 40))),
-        _ => None,
-    };
-    assert_eq!(h.phnum(LittleEndian, data).ok(), expected_programs);
+    let expected = wire_numbering(fields, zero);
+    assert_eq!(h.phnum(LittleEndian, data).ok(), expected.programs);
     observed(can_request && programs == 0xffff);
-    assert_eq!(h.shnum(LittleEndian, data).ok(), expected_sections);
+    assert_eq!(h.shnum(LittleEndian, data).ok(), expected.sections);
     observed(can_request && sections == 0);
-    assert_eq!(h.shstrndx(LittleEndian, data).ok(), expected_strings);
+    assert_eq!(h.shstrndx(LittleEndian, data).ok(), expected.strings);
     observed(can_request && strings == 0xffff);
 }
 
@@ -206,8 +229,6 @@ fn check_numbering<'a>(
 fn object_elf64_resolves_extended_numbering() {
     // Independent header observations include every overlapping-header image.
     let fields: [u8; 64] = kani::any();
-    let at = u64::from_le_bytes(word(&fields, 40));
-    let stride = u16::from_le_bytes(word(&fields, 58));
     let file = arbitrary_image();
     let super::Artifact::Bytes(image) = &file else {
         unreachable!()
@@ -217,13 +238,7 @@ fn object_elf64_resolves_extended_numbering() {
         file: &file,
         cache: &cache,
     };
-    let zero = image.get(at as usize..).and_then(|tail| tail.get(..64));
-    check_numbering(
-        &fields,
-        data,
-        zero.filter(|_| at != 0 && stride == 64),
-        |_| {},
-    );
+    check_numbering(&fields, data, wire_section_zero(&fields, image), |_| {});
 }
 
 #[kani::proof]
@@ -313,6 +328,7 @@ fn object_elf64_table_extents_and_row_origins() {
         file: &file,
         cache: &cache,
     };
+    let expected = wire_numbering(&fields, wire_section_zero(&fields, image));
     if kani::any() {
         let rows = h.section_headers(LittleEndian, data);
         kani::cover!(
@@ -323,7 +339,7 @@ fn object_elf64_table_extents_and_row_origins() {
             rows,
             image,
             u64::from_le_bytes(word(&fields, 40)),
-            h.shnum(LittleEndian, data).ok(),
+            expected.sections,
             u16::from_le_bytes(word(&fields, 58)),
             64,
         );
@@ -337,7 +353,7 @@ fn object_elf64_table_extents_and_row_origins() {
             rows,
             image,
             u64::from_le_bytes(word(&fields, 32)),
-            h.phnum(LittleEndian, data).ok(),
+            expected.programs,
             u16::from_le_bytes(word(&fields, 54)),
             56,
         );
@@ -364,7 +380,8 @@ fn object_elf64_section_names_and_payloads_borrow_wire_offsets() {
     const STRINGS: usize = ROWS + 4 * 64;
     const LEFT: usize = STRINGS + 8;
     const RIGHT: usize = LEFT + 8;
-    let mut image = [0u8; RIGHT + 3];
+    const DECOY: usize = RIGHT + 3;
+    let mut image = [0u8; DECOY + 8];
     image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     image[20] = 1;
     image[40] = ROWS as u8;
@@ -383,12 +400,13 @@ fn object_elf64_section_names_and_payloads_borrow_wire_offsets() {
     }
 
     let strings_row = ROWS + 64;
+    let names_at = if kani::any() { STRINGS } else { DECOY };
     image[strings_row + 4] = 3;
-    image[strings_row + 24..strings_row + 32].copy_from_slice(&(STRINGS as u64).to_le_bytes());
+    image[strings_row + 24..strings_row + 32].copy_from_slice(&(names_at as u64).to_le_bytes());
     image[strings_row + 32] = 8;
     let terminated: bool = kani::any();
     let high = 0x80 | kani::any::<u8>();
-    image[STRINGS..STRINGS + 8].copy_from_slice(&[
+    let names = [
         0,
         b'.',
         high,
@@ -397,7 +415,9 @@ fn object_elf64_section_names_and_payloads_borrow_wire_offsets() {
         0,
         b'x',
         if terminated { 0 } else { b'z' },
-    ]);
+    ];
+    image[STRINGS..STRINGS + 8].copy_from_slice(&names);
+    image[DECOY..].copy_from_slice(&names);
 
     let first_row = ROWS + 2 * 64;
     let second_row = first_row + 64;
@@ -439,8 +459,10 @@ fn object_elf64_section_names_and_payloads_borrow_wire_offsets() {
 
     let index = if second { name_index as usize } else { 1 };
     let name = sections.section_name(LittleEndian, row);
+    let observed = super::elf::ObjectRow::read(row, &data[names_at..names_at + 8]);
     if index >= 8 || (index >= 6 && !terminated) {
         assert!(name.is_err());
+        assert!(observed.is_err());
     } else {
         let end = if index == 0 {
             0
@@ -450,9 +472,29 @@ fn object_elf64_section_names_and_payloads_borrow_wire_offsets() {
             7
         };
         let name = name.unwrap();
-        assert_eq!(name, &data[STRINGS + index..STRINGS + end]);
-        assert_eq!(name.as_ptr(), data[STRINGS + index..].as_ptr());
+        let observed = observed.unwrap().unwrap();
+        assert_eq!(name, &data[names_at + index..names_at + end]);
+        assert_eq!(name.as_ptr(), data[names_at + index..].as_ptr());
+        assert_eq!(observed.range, Some((at as u64, 3)));
+        assert_eq!(observed.name.len(), name.len());
+        assert_eq!(observed.name.as_ptr(), name.as_ptr());
     }
+
+    let origin = image.as_ptr();
+    let file = super::Artifact::Bytes(&mut image);
+    let cache = super::Cache::default();
+    let native = super::tables(&file, &cache, |_| false);
+    assert_eq!(native.is_ok(), terminated);
+    if let Ok(table) = &native {
+        assert_eq!(table.rows.len(), 4);
+        assert_eq!(table.rows.as_ptr().cast::<u8>(), origin.wrapping_add(ROWS));
+        assert_eq!(table.names.len(), 8);
+        assert_eq!(table.names.as_ptr(), origin.wrapping_add(names_at));
+    }
+    kani::cover!(
+        native.is_ok() && names_at == DECOY,
+        "native adapter borrows the second of two equal string tables"
+    );
 }
 
 #[kani::proof]
@@ -542,14 +584,17 @@ fn object_elf64_header_identification_and_fields() {
     assert_eq!(admission.map_err(|error| error.kind()), expected);
 }
 
-// Overapproximate every possible search result, including an out-of-bounds
-// index. This checks pointer provenance independently of delimiter selection.
-fn arbitrary_search(_needle: u8, _input: &[u8]) -> Option<usize> {
-    kani::any()
+// Verus checks delimiter selection. Model every bounded result so Kani can
+// check arbitrary table allocations without unrolling the byte scan.
+fn arbitrary_end(bytes: &[u8], delimiter: u8) -> usize {
+    assert_eq!(delimiter, 0);
+    let end: usize = kani::any();
+    kani::assume(end <= bytes.len());
+    end
 }
 
 #[kani::proof]
-#[kani::stub(self::pinned_byte, arbitrary_search)]
+#[kani::stub(crate::bytes::first, arbitrary_end)]
 #[kani::unwind(5)]
 fn object_elf64_native_name_origin() {
     let record: [u8; 64] = kani::any();
@@ -586,6 +631,70 @@ fn object_elf64_native_name_origin() {
     }
     kani::cover!(index > 65535 && result.is_ok(), "name index above 65535");
 }
+
+#[derive(Clone, Copy)]
+struct NameWindow<'a> {
+    range: &'a core::ops::Range<u64>,
+    reply: Option<&'a [u8]>,
+    called: &'a std::cell::Cell<bool>,
+}
+
+impl<'a> ReadRef<'a> for NameWindow<'a> {
+    fn len(self) -> Result<u64, ()> {
+        unreachable!("name lookup does not ask for the length")
+    }
+
+    fn read_bytes_at(self, _: u64, _: u64) -> Result<&'a [u8], ()> {
+        unreachable!("name lookup searches for a delimiter")
+    }
+
+    fn read_bytes_at_until(
+        self,
+        range: core::ops::Range<u64>,
+        delimiter: u8,
+    ) -> Result<&'a [u8], ()> {
+        assert_eq!(&range, self.range);
+        assert_eq!(delimiter, 0);
+        assert!(!self.called.replace(true));
+        self.reply.ok_or(())
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn object_elf64_requests_the_exact_name_window() {
+    let wire: [u8; 64] = kani::any();
+    let row = wire
+        .as_slice()
+        .read_at::<SectionHeader64<LittleEndian>>(0)
+        .unwrap();
+    let begin: u64 = kani::any();
+    let end: u64 = kani::any();
+    let at = u128::from(begin) + u128::from(u32::from_le_bytes(word(&wire, 0)));
+    let range = (at as u64)..end;
+    let name_bytes: [u8; 4] = kani::any();
+    let reply = kani::any::<bool>().then_some(name_bytes.as_slice());
+    let called = std::cell::Cell::new(false);
+    let data = NameWindow {
+        range: &range,
+        reply,
+        called: &called,
+    };
+    let table = object::read::StringTable::lazy(data, begin, end);
+    let read = row.name(LittleEndian, table);
+    assert_eq!(called.get(), at <= u128::from(u64::MAX));
+    if called.get() {
+        assert_eq!(read.is_ok(), reply.is_some());
+        if let Some(bytes) = reply {
+            let found = read.unwrap();
+            assert_eq!(found.len(), bytes.len());
+            assert_eq!(found.as_ptr(), bytes.as_ptr());
+        }
+    } else {
+        assert!(read.is_err());
+    }
+}
+
 #[kani::proof]
 #[kani::unwind(7)]
 fn native_cache_maps_absolute_file_coordinates() {

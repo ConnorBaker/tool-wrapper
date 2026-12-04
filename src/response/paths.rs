@@ -2,11 +2,11 @@
 
 #[cfg(verus_keep_ghost)]
 use super::{
-    bounds::field_range,
-    model::{Children, Plan, Trace, changes, changes_join},
+    bounds::IncludeField,
+    model::{Address, Children, Event, Plan, Trace, changes, changes_join},
     replay::prefix,
 };
-use super::{bounds::next_field, include, replay::Traversal};
+use super::{include, replay::Traversal};
 use crate::byte_edits::ByteEdits;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -18,12 +18,11 @@ pub(super) enum PathEdit {
 }
 
 verus! {
-    pub(super) struct Visit {
-        pub start: usize, pub end: usize, pub result: PathEdit,
-    }
+    pub(super) type Fields = spec_fn(int) -> Result<Option<IncludeField>,()>;
+    pub(super) type Encoder = spec_fn(Seq<u8>) -> Option<Seq<u8>>;
 
-    pub(super) open spec fn representable(value: Seq<u8>, sep: Option<u8>) -> bool {
-        match sep { None => true, Some(b) => !value.contains(b) }
+    pub(super) struct Visit {
+        pub field: IncludeField, pub result: PathEdit,
     }
 
     pub(super) open spec fn spelling(edit: PathEdit) -> Option<Seq<u8>> {
@@ -39,40 +38,33 @@ verus! {
         pub rendered: Seq<u8>,
     }
 
-    spec fn record(s: Summary, v: Visit, input: Seq<u8>, sep: Option<u8>) -> Summary {
-        let cut = field_range(input, sep, s.end, v.start as int, v.end as int);
+    spec fn record(s: Summary, v: Visit, input: Seq<u8>, fields:Fields, encode:Encoder) -> Summary {
+        let f = v.field;
+        let cut = fields(s.end) == Ok(Some(f)) && f.valid(s.end,input.len());
         let edit = v.result;
-        let value = match spelling(edit) { Some(v) if representable(v, sep) => Some(v), _ => None };
+        let value = match spelling(edit) { Some(v) => encode(v), None => None };
         Summary {
-            end: v.end as int,
+            end: f.next as int,
             valid: s.valid && cut && (edit is Stage ==> value is Some),
             staged: s.staged || edit is Stage,
             rewritten: s.rewritten || value is Some,
             invalid_rebase: s.invalid_rebase || (edit is Rebase && value is None),
             rendered: match value {
-                Some(bytes) => crate::byte_edits::splice(input.len(), s.rendered, v.start as int, v.end as int, bytes),
+                Some(bytes) => crate::byte_edits::splice(input.len(), s.rendered, f.span.start as int, f.span.end as int, bytes),
                 None => s.rendered,
             },
         }
     }
 
-    pub(super) closed spec fn summary(log: Seq<Visit>, input: Seq<u8>, sep: Option<u8>) -> Summary
+    pub(super) closed spec fn summary(log: Seq<Visit>, input: Seq<u8>, fields:Fields, encode:Encoder) -> Summary
     {
         log.fold_left(Summary { end:0, valid:true, staged:false, rewritten:false, invalid_rebase:false, rendered:input },
-            |s:Summary,v:Visit| record(s,v,input,sep))
+            |s:Summary,v:Visit| record(s,v,input,fields,encode))
     }
 
 }
 
 verus! {
-    pub(super) open spec fn begins(input: Seq<u8>, sep: Option<u8>, i: int) -> bool {
-        Some(input[i]) != sep && (i == 0 || Some(input[i-1]) == sep)
-    }
-
-    pub(super) open spec fn field(bytes: Seq<u8>, sep: Option<u8>, start: int, end: int) -> bool {
-        0 <= start && begins(bytes, sep, start) && field_range(bytes, sep, start, start, end)
-    }
-
     pub(super) open spec fn resolved(base: Option<Seq<u8>>, spelling: Seq<u8>) -> Seq<u8> {
         match base {
             Some(dir) if !super::load::absolute_path(spelling) => crate::unix_path::prefix(dir) + spelling,
@@ -81,7 +73,7 @@ verus! {
     }
 
     pub(super) open spec fn expected_edit(kept: super::model::Registrations, plan: Plan, depth: nat, group: int, start: int, word: Seq<u8>, edit: PathEdit) -> bool {
-        if changes((plan.children(depth, group))(start)) {
+        if changes((plan.children(depth, group))(start,word)) {
             let child = plan.child(group, start);
             let image = child.source().image;
             &&& kept.contains((child, (depth - 1) as nat))
@@ -98,12 +90,12 @@ verus! {
     // that the adapter exposes separately as a group prefix.
     pub(super) open spec fn renders(kept: super::model::Registrations, plan: Plan, depth: nat, group: int, bytes: Seq<u8>, sep: Option<u8>,
         log: Seq<Visit>, original: Seq<u8>, output: Seq<u8>) -> bool {
-        let s = summary(log, bytes, sep);
-        &&& s.valid
-        &&& forall|i: int| s.end <= i < bytes.len() ==> Some(#[trigger] bytes[i]) == sep
+        let s = summary(log, bytes, (plan.source().fields)(group), (plan.source().encode_file)(group));
+        &&& plan.list(group) == Some((bytes,sep)) && s.valid
+        &&& ((plan.source().fields)(group))(s.end) == Ok(None)
         &&& forall|i: int| 0 <= i < log.len() ==> {
             let v = #[trigger] log[i];
-            expected_edit(kept, plan, depth, group, v.start as int, bytes.subrange(v.start as int, v.end as int), v.result)
+            expected_edit(kept, plan, depth, group, v.field.span.start as int, v.field.filename(bytes), v.result)
         }
         &&& output == if s.rewritten { (plan.source().prefix)(group) + s.rendered }
             else { original }
@@ -111,7 +103,7 @@ verus! {
 
     pub(super) open spec fn selection(kept: super::model::Registrations, plan: Plan, depth: nat, group: int, bytes: Seq<u8>,
         sep: Option<u8>, log: Seq<Visit>, value: PathEdit, before: bool, after: bool) -> bool {
-        let s = summary(log, bytes, sep);
+        let s = summary(log, bytes, (plan.source().fields)(group), (plan.source().encode_file)(group));
         let source = plan.source();
         let original = source.argv[(source.group)(group)->Some_0.0 - 1];
         let output = match spelling(value) { Some(text) => (source.prefix)(group) + text, None => original };
@@ -122,35 +114,21 @@ verus! {
     }
 
     pub(super) open spec fn names_field(plan: Plan, group: int, start: int, path: Seq<u8>) -> bool {
-        plan.list(group) matches Some((bytes, sep)) && exists|end: int|
-            #[trigger] field(bytes, sep, start, end) && path == resolved(plan.source().base, bytes.subrange(start, end))
+        plan.list(group) matches Some((bytes, _)) && exists|cursor:int|
+            #[trigger] ((plan.source().fields)(group))(cursor) matches Ok(Some(f)) && 0 <= cursor && f.valid(cursor, bytes.len())
+                && start == f.span.start && path == resolved(plan.source().base, f.filename(bytes))
     }
 
-    // Expand exactly the maximal nonempty fields. Offsets are occurrence
-    // identities even when several fields have the same spelling.
-    pub(super) open spec fn field_words(input: Seq<u8>, sep: Option<u8>, cursor: int, children: Children) -> Trace
+    // Only valid, advancing fields contribute child visits. A parser fault or
+    // malformed span ends the possible prefix before that child can be opened.
+    pub(super) open spec fn field_words(site:(Address,int),fields:Fields, input:Seq<u8>, cursor:int, children:Children) -> Trace
         decreases input.len()-cursor,
     {
-        if 0 <= cursor < input.len() && exists|start: int, end: int| #[trigger] field_range(input, sep, cursor, start, end) {
-            let (start, end) = choose|start: int, end: int| #[trigger] field_range(input, sep, cursor, start, end);
-            children(start) + field_words(input, sep, end, children)
-        } else { Seq::empty() }
-    }
-
-    pub(super) proof fn split_field(input: Seq<u8>, sep: Option<u8>, cursor: int, start: int, end: int, children: Children)
-        requires 0 <= cursor, cursor == 0 || Some(input[cursor]) == sep,
-            field_range(input, sep, cursor, start, end),
-        ensures field(input, sep, start, end),
-            field_words(input, sep, cursor, children) == children(start)+field_words(input, sep, end, children),
-    {
-        let (s, e) = choose|s: int, e: int| #[trigger] field_range(input, sep, cursor, s, e);
-        assert(s == start) by {
-            if s < start { assert(Some(input[s]) == sep); } else if start < s { assert(Some(input[start]) == sep); }
+        seq![Event::NextField(site.0,site.1,cursor)] + match fields(cursor) {
+            Ok(Some(f)) if 0 <= cursor && f.valid(cursor,input.len()) =>
+                children(f.span.start as int,f.filename(input)) + field_words(site,fields,input,f.next as int,children),
+            _ => Seq::empty(),
         }
-        assert(e == end) by {
-            if e < end { assert(Some(input[e]) != sep); } else if end < e { assert(Some(input[end]) != sep); }
-        }
-        if cursor < start { assert(Some(input[start-1]) == sep); }
     }
 
 }
@@ -159,7 +137,7 @@ verus! {
     requires old(io).fault() is None, I::plan(frame).list(group as int) == Some((input@, sep)),
     ensures {
         let plan = I::plan(frame);
-        let expansion = field_words(input@, sep, 0, plan.children(depth as nat, group as int));
+        let expansion = field_words((plan.address, group as int), (plan.source().fields)(group as int), input@, 0, plan.children(depth as nat, group as int));
         &&& super::replay::traversal_result::<F,I,_>(old(io), final(io), expansion, result)
         &&& result matches Ok(value) ==> {
             &&& (value is Stage) == changes(expansion)
@@ -180,6 +158,9 @@ pub(super) fn walk<F, I: Traversal<F>>(
     invalid_rebase: &mut bool,
 ) -> Result<PathEdit, I::Error> {
     proof_decl! {
+        let ghost site = (I::plan(frame).address, group as int);
+        let ghost fields = (I::plan(frame).source().fields)(group as int);
+        let ghost encode = (I::plan(frame).source().encode_file)(group as int);
         let ghost mut log: Seq<Visit> = Seq::empty();
         let ghost children = I::plan(frame).children(depth as nat, group as int);
     }
@@ -191,77 +172,85 @@ pub(super) fn walk<F, I: Traversal<F>>(
             io.bytes_left() <= old(io).bytes_left(), io.fault() is None, I::plan(frame).list(group as int) == Some((input@, sep)),
             children == I::plan(frame).children(depth as nat, group as int),
             prefix(old(io).visits(), io.visits()),
-            io.visits()+field_words(input@, sep, cursor as int, children) == old(io).visits()+field_words(input@, sep, 0, children),
-            cursor == 0 || cursor == input.len() || Some(input@[cursor as int]) == sep,
-            cursor <= input.len(), summary(log, input@, sep).end == cursor,
-            summary(log, input@, sep).valid,
+            io.visits()+field_words(site, fields, input@, cursor as int, children) == old(io).visits()+field_words(site, fields, input@, 0, children),
+            site == (I::plan(frame).address, group as int),
+            fields == (I::plan(frame).source().fields)(group as int), encode == (I::plan(frame).source().encode_file)(group as int),
+            cursor <= input.len(), summary(log, input@, fields, encode).end == cursor,
+            summary(log, input@, fields, encode).valid,
             edits.original() == input@, edits.cursor().unwrap_or(0) <= cursor,
             changed ==> edits.cursor() is Some,
-            (edits.cursor() is Some) == summary(log, input@, sep).rewritten,
-            edits.value() == summary(log, input@, sep).rendered,
+            (edits.cursor() is Some) == summary(log, input@, fields, encode).rewritten,
+            edits.value() == summary(log, input@, fields, encode).rendered,
             edits.cursor() is None ==> edits.value() == input@,
-            changed == summary(log, input@, sep).staged,
-            (changed || changes(field_words(input@, sep, cursor as int, children))) == changes(field_words(input@, sep, 0, children)),
+            changed == summary(log, input@, fields, encode).staged,
+            (changed || changes(field_words(site, fields, input@, cursor as int, children))) == changes(field_words(site, fields, input@, 0, children)),
             forall|i: int| 0 <= i < log.len() ==> {
                 let v = #[trigger] log[i];
-                expected_edit(io.registrations(), I::plan(frame), depth as nat, group as int, v.start as int, input@.subrange(v.start as int, v.end as int), v.result)
+                expected_edit(io.registrations(), I::plan(frame), depth as nat, group as int, v.field.span.start as int, v.field.filename(input@), v.result)
             },
-            *invalid_rebase == (*old(invalid_rebase) || summary(log, input@, sep).invalid_rebase),
+            *invalid_rebase == (*old(invalid_rebase) || summary(log, input@, fields, encode).invalid_rebase),
         decreases input.len()-cursor,
     ))]
     loop {
-        let Some((start, end)) = next_field(input, sep, cursor) else {
-            proof! {
-                assert forall|s:int, e:int| !(#[trigger] field_range(input@, sep, cursor as int, s, e)) by {
-                    if cursor <= s < input.len() { assert(Some(input@[s]) == sep); }
-                }
-            }
+        proof_decl! { let ghost request = seq![Event::NextField(site.0,site.1,cursor as int)]; let ghost prior = io.visits(); }
+        proof! { super::model::no_word(request[0]); }
+        let Some(field) = io.next_file(frame, group, input, sep, cursor)? else {
             let value = match edits.finish() {
                 None => PathEdit::Keep,
                 Some(text) if changed => PathEdit::Stage(text),
                 Some(text) => PathEdit::Rebase(text),
             };
             proof! {
-                assert(io.visits() =~= old(io).visits()+field_words(input@, sep, 0, children));
+                assert(field_words(site,fields,input@,cursor as int,children) =~= request);
+                assert(io.visits() =~= old(io).visits()+field_words(site, fields, input@, 0, children));
                 assert(spelling(value).unwrap_or(input@) =~=
-                    summary(log, input@, sep).rendered);
+                    summary(log, input@, fields, encode).rendered);
                 let plan = I::plan(frame);
                 assert(selection(io.registrations(), plan, depth as nat, group as int, input@, sep, log, value, *old(invalid_rebase), *invalid_rebase));
             }
             return Ok(value);
         };
+        if !field.in_bounds(cursor, input.len()) {
+            return Err(io.invalid_span(frame));
+        }
+        let start = field.span.start;
+        let end = field.span.end;
         proof_decl! { let ghost prev = log; }
         proof! {
-            split_field(input@, sep, cursor as int, start as int, end as int, children);
-            changes_join(children(start as int), field_words(input@, sep, end as int, children));
+            let head = children(start as int,field.filename(input@));
+            let tail = field_words(site,fields,input@,field.next as int,children);
+            changes_join(head,tail);
+            changes_join(request,head+tail);
+            assert(io.visits() =~= prior+request);
+            assert(io.visits()+head+tail =~= prior+field_words(site,fields,input@,cursor as int,children));
         }
         proof_decl! { let ghost kept = io.registrations(); }
-        let decision = include::visit(io, frame, group, input, start, end, depth);
+        let decision = include::visit(io, frame, group, input, &field, depth);
         proof! { super::model::join_registrations(old(io).registrations(), kept, io.registrations()); }
         let decision = decision?;
         proof! {
-            assert((decision is Stage) == changes(children(start as int)));
-            assert((changed || (decision is Stage) || changes(field_words(input@, sep, end as int, children))) == changes(field_words(input@, sep, 0, children)));
-            log = log.push(Visit { start, end, result: decision });
+            assert((decision is Stage) == changes(children(start as int, field.filename(input@))));
+            assert((changed || (decision is Stage) || changes(field_words(site, fields, input@, field.next as int, children))) == changes(field_words(site, fields, input@, 0, children)));
+            log = log.push(Visit { field, result: decision });
             assert(log.drop_last() =~= prev);
             assert forall|i: int| 0 <= i < log.len() implies {
                 let v = #[trigger] log[i];
-                expected_edit(io.registrations(), I::plan(frame), depth as nat, group as int, v.start as int, input@.subrange(v.start as int, v.end as int), v.result)
+                expected_edit(io.registrations(), I::plan(frame), depth as nat, group as int, v.field.span.start as int, v.field.filename(input@), v.result)
             } by { if i < prev.len() { assert(prev[i] == log[i]); } }
         }
-        cursor = end;
+        cursor = field.next;
         let staged = matches!(decision, PathEdit::Stage(_));
         let value = match decision {
             PathEdit::Keep => continue,
             PathEdit::Rebase(v) | PathEdit::Stage(v) => v,
         };
-        if matches!(sep, Some(delimiter) if value.contains(&delimiter)) {
+        let Some(value) = io.encode_file(frame, group, value, sep) else {
             if staged {
                 return Err(io.invalid_path());
             }
             *invalid_rebase = true;
             continue;
-        }
+        };
         edits.replace(start..end, &value);
         changed |= staged;
     }

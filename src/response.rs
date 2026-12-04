@@ -9,6 +9,7 @@ mod model;
 mod option;
 mod paths;
 mod replay;
+pub use bounds::IncludeField;
 pub use gnu::Gnu;
 pub use option::{Group, Kind, OptionArg, OptionKind, option_group};
 
@@ -65,6 +66,29 @@ pub trait Syntax {
         _source: Option<&Path>,
     ) -> io::Result<Group<'a, Self::Word<'a>>> {
         self.next(words)
+    }
+
+    /// Decode one filename starting at `cursor` in the original include-list
+    /// operand. Return `None` when the suffix contains no more filenames.
+    /// The visitor opens this field before requesting the next one.
+    ///
+    /// # Errors
+    /// Return a syntax error at the first malformed field reached. The walker
+    /// rejects spans unless `cursor <= span.start < span.end <= next <= input.len()`.
+    fn next_file(
+        &self,
+        input: &[u8],
+        separator: Option<u8>,
+        cursor: usize,
+    ) -> io::Result<Option<IncludeField>> {
+        Ok(IncludeField::plain(input, separator, cursor))
+    }
+
+    /// Spell a replacement filename for one raw field, or return `None` if
+    /// it cannot be represented. In its original context the spelling must
+    /// decode to this one filename and preserve the surrounding fields.
+    fn encode_file(&self, path: Vec<u8>, separator: Option<u8>) -> Option<Vec<u8>> {
+        bounds::encode_plain(path, separator)
     }
 
     /// Decode one file into argument bytes without traversing its includes.
@@ -334,6 +358,29 @@ where
         self.replay
     }
 
+    fn next_file(
+        &mut self,
+        frame: &Frame<'a>,
+        _group: usize,
+        input: &[u8],
+        separator: Option<u8>,
+        cursor: usize,
+    ) -> Result<Option<IncludeField>, Error> {
+        self.syntax
+            .next_file(input, separator, cursor)
+            .map_err(|e| frame.context(e).into())
+    }
+
+    fn encode_file(
+        &self,
+        _frame: &Frame<'a>,
+        _group: usize,
+        path: Vec<u8>,
+        separator: Option<u8>,
+    ) -> Option<Vec<u8>> {
+        self.syntax.encode_file(path, separator)
+    }
+
     fn depth_error(&mut self, path: &[u8]) -> Error {
         file_error(
             Path::new(OsStr::from_bytes(path)),
@@ -384,6 +431,15 @@ where
     fn invalid_path(&mut self) -> Error {
         unrepresentable_include().into()
     }
+    fn invalid_span(&mut self, frame: &Frame<'a>) -> Error {
+        frame
+            .context(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid response-file field span",
+            ))
+            .into()
+    }
+
     fn invalid_frame(&mut self, frame: &Frame<'a>) -> Error {
         frame.context(unrepresentable_include()).into()
     }

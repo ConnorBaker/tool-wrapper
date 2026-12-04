@@ -708,3 +708,124 @@ fn include_closes_before_decode_and_charges_before_prepare_errors() -> io::Resul
     );
     Ok(())
 }
+
+struct FieldSyntax<F>(F);
+
+impl<F: Fn(&[u8], usize) -> io::Result<Option<IncludeField>>> Syntax for FieldSyntax<F> {
+    type Word<'a> = &'a [u8];
+    const STAGED_NAME: &'static CStr = c"field-syntax";
+
+    fn next<'a>(&self, words: &'a [Argument]) -> io::Result<Group<'a, Self::Word<'a>>> {
+        Gnu.next(words)
+    }
+
+    fn next_file(
+        &self,
+        input: &[u8],
+        _: Option<u8>,
+        cursor: usize,
+    ) -> io::Result<Option<IncludeField>> {
+        (self.0)(input, cursor)
+    }
+
+    fn encode_file(&self, path: Vec<u8>, _: Option<u8>) -> Option<Vec<u8>> {
+        Some([b"[", path.as_slice(), b"]"].concat())
+    }
+
+    fn decode(&self, contents: &[u8]) -> io::Result<Arguments> {
+        Gnu.decode(contents)
+    }
+    fn encode(&self, words: &[Argument]) -> Vec<u8> {
+        Gnu.encode(words)
+    }
+}
+
+fn bracketed(input: &[u8], cursor: usize) -> io::Result<Option<IncludeField>> {
+    let Some(offset) = input[cursor..].iter().position(|&b| b == b'[') else {
+        return Ok(None);
+    };
+    let start = cursor + offset;
+    let close = input[start + 1..]
+        .iter()
+        .position(|&b| b == b']')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unclosed field"))?
+        + start
+        + 1;
+    let end = close + 1;
+    Ok(Some(IncludeField {
+        span: start..end,
+        next: end + usize::from(input.get(end) == Some(&b';')),
+        decoded: Some(input[start + 1..close].to_vec()),
+    }))
+}
+
+#[test]
+fn opens_decoded_fields_and_splices_only_the_changed_raw_spelling() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let changed = dir.path().join("a,b");
+    fs::write(&changed, b"replace")?;
+    let sibling = response(b"unchanged");
+    let tail = format!("; , [{}];  ", descriptor_path(&sibling));
+    let words = [format!("@  [{}]{tail}", changed.display()).into_bytes()];
+    let syntax = || FieldSyntax(bracketed);
+    assert_eq!(
+        visited_words(&words, syntax())?,
+        [b"replace".to_vec(), b"unchanged".to_vec()]
+    );
+    let edited = replace_test_word(&words, syntax(), Limits::default())?.unwrap();
+    let rendered = &edited.args[0];
+    assert!(rendered.starts_with(b"@  [/proc/self/fd/"));
+    assert!(rendered.ends_with(format!("]{tail}").as_bytes()));
+    assert_eq!(
+        visited_words(&edited.args, syntax())?,
+        [b"new \"value\"".to_vec(), b"unchanged".to_vec()]
+    );
+    Ok(())
+}
+
+#[test]
+fn field_parser_stops_at_the_first_reached_error() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("first");
+    let words = [format!("@[{}];[unterminated", file.display()).into_bytes()];
+    let inspect = |seen: &mut Vec<Vec<u8>>| {
+        visit(&words, FieldSyntax(bracketed), Limits::default(), |w| {
+            seen.push(w.to_vec())
+        })
+    };
+    let mut seen = Vec::new();
+    assert_eq!(
+        inspect(&mut seen).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert!(seen.is_empty());
+    fs::write(file, b"first-word")?;
+    assert_eq!(
+        inspect(&mut seen).unwrap_err().to_string(),
+        "unclosed field"
+    );
+    assert_eq!(seen, [b"first-word"]);
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_field_spans_before_opening_the_file() {
+    for (start, end, next) in [
+        (0, 0, 0),
+        (2, 1, 2),
+        (0, 2, 1),
+        (0, 2, 3),
+        (0, usize::MAX, usize::MAX),
+    ] {
+        let syntax = FieldSyntax(move |_: &[u8], _: usize| {
+            Ok(Some(IncludeField {
+                span: start..end,
+                next,
+                decoded: Some(b"missing".to_vec()),
+            }))
+        });
+        let error = visited_words(&[b"@ab".to_vec()], syntax).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "invalid response-file field span");
+    }
+}

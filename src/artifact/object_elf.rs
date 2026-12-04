@@ -1,7 +1,7 @@
 //! Decode bounded, positioned metadata with the pinned object reader.
 
 use super::{Artifact, ElfHeaderVersion, elf, malformed_elf};
-use crate::file_bytes::{range_end, within};
+use crate::file_bytes::{range_end, read_until, within};
 use object::LittleEndian;
 use object::elf::{self as abi, FileHeader64, SectionHeader64};
 use object::read::elf::{FileHeader, SectionHeader};
@@ -75,8 +75,24 @@ impl<'a> ReadRef<'a> for Metadata<'a, '_> {
 
     fn read_bytes_at_until(self, range: Range<u64>, delimiter: u8) -> Result<&'a [u8], ()> {
         let len = range.end.checked_sub(range.start).ok_or(())?;
-        self.read_bytes_at(range.start, len)?
-            .read_bytes_at_until(0..len, delimiter)
+        read_until(self.read_bytes_at(range.start, len)?, 0, len, delimiter).ok_or(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NameBytes<'a>(&'a [u8]);
+
+impl<'a> ReadRef<'a> for NameBytes<'a> {
+    fn len(self) -> Result<u64, ()> {
+        Ok(self.0.len() as u64)
+    }
+
+    fn read_bytes_at(self, offset: u64, count: u64) -> Result<&'a [u8], ()> {
+        self.0.read_bytes_at(offset, count)
+    }
+
+    fn read_bytes_at_until(self, range: Range<u64>, delimiter: u8) -> Result<&'a [u8], ()> {
+        read_until(self.0, range.start, range.end, delimiter).ok_or(())
     }
 }
 
@@ -173,8 +189,11 @@ impl elf::ObjectRow for SectionHeader64<LittleEndian> {
         let name = if names.is_empty() && self.sh_name(LittleEndian) == 0 {
             &[][..]
         } else {
-            self.name(LittleEndian, StringTable::<&[u8]>::new(names))
-                .map_err(|_| ())?
+            self.name(
+                LittleEndian,
+                StringTable::lazy(NameBytes(names), 0, names.len() as u64),
+            )
+            .map_err(|_| ())?
         };
         Ok(Some(elf::Row {
             name,

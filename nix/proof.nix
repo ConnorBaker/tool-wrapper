@@ -18,10 +18,14 @@ let
     block '145,213p' admission
     block '352,356p' lookup
     block '492,495p' inline
+    block '498,522p' member_storage
     block '739,743p' data
     sed -n '998,1014p' "$reader" > "$out/decimal.rs"
     block '1056,1064p' sysv
     sed -n '1051,1065p' "$reader" > "$out/extended_name.rs"
+    reader=${vendor}/object-0.41.0/src/read/read_ref.rs
+    echo "a184ec6e27b724e4ad7f93ca8a174efce2057f6878c9f664f19882a2c458ed02  $reader" | sha256sum --check
+    block '70,72p' advance
   '';
   verusVersion = "0.2026.11.29.f823b28";
   verusRust = rust-bin.stable."1.100.0".minimal;
@@ -148,7 +152,7 @@ in
         EOF
         # Comparing eight bytes of archive magic needs nine loop heads in CBMC's memcmp.
         kani-driver kani --lib --features wrapper -Z stubbing -Z unstable-options \
-          --export-json "$out/dependencies.json" --solver kissat --output-format terse \
+          --export-json "$out/dependencies.json" --solver kissat --output-format terse --jobs 2 \
           --cbmc-args --unwindset memcmp.0:9
         OBJECT_ARCHIVE_FIELDS=${archiveBranches} \
           kani-driver kani --bin verify-archive-fields -Z stubbing -Z unstable-options \

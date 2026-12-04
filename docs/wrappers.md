@@ -142,8 +142,15 @@ and rejects unsupported syntax in files it inspects. Invocations containing
 Call `response::option_group` from `Syntax::next` to classify plain words,
 required operands, and named response-file options. For options requiring
 a value, it handles `--flag=value` and `--flag value` using the original
-argument bytes. The adapter supplies the option names and any file-list
-separator.
+argument bytes. The default list grammar skips empty runs and borrows each
+filename up to its separator. When a vendor quotes, escapes or trims filenames,
+implement `Syntax::next_file` to return one decoded name, its replacement span
+in the original operand, and the byte offset where scanning resumes. The walker
+opens and visits that file before asking for the next field. This lets a missing
+file take precedence over malformed syntax later in the list. `Syntax::encode_file`
+must spell a rewritten name as one field in its original context. Bytes outside
+the changed spans, including separators and padding, keep their original spelling.
+[Grammar API](../src/response.rs)
 
 To run the GNU response-file example, reuse the temporary directory and
 build from above. This shim changes the first effective `crU` operation to

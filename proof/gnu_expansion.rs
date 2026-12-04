@@ -1,6 +1,6 @@
 //! Correspondence of a completed GNU traversal with Nixpkgs' recursive expander.
 //! File observations are per occurrence, so reopening the same spelling may yield new bytes.
-use super::{Address, Observation, Plan, Role, Trace, Words};
+use super::{Address, Event, Observation, Plan, Role, Trace, Words};
 use crate::{load, paths, quoting::tujob_gnu as lexer, replay};
 use vstd::prelude::*;
 
@@ -26,6 +26,21 @@ verus! {
             };
             assert(g.words == 1 && classified(argv@[0]@, role));
         }
+    }
+
+    // Gnu inherits Syntax's plain scanner. With no separator, a nonempty
+    // include's sole field opens exactly the original bytes.
+    spec fn whole(f:Result<Option<crate::bounds::IncludeField>,()>, len:nat) -> bool {
+        f matches Ok(Some(field)) && field.span.start == 0 && field.span.end == len && field.next == len && field.decoded is None
+    }
+
+    fn gnu_fields(path:&[u8])
+        requires path.len() > 0,
+    {
+        let first = crate::bounds::IncludeField::plain(path, None, 0);
+        assert(whole(Ok(first),path@.len()));
+        let last = crate::bounds::IncludeField::plain(path, None, path.len());
+        assert(last is None);
     }
 
     // The vendor leaves a name literal when fopen fails (including an empty name).
@@ -78,6 +93,8 @@ verus! {
             &&& if word.len() > 1 && word[0] == b'@' {
                 let child = p.child(i, 0);
                 &&& src.base is None && depth > 0
+                &&& whole(((src.fields)(i))(0), word.skip(1).len())
+                &&& ((src.fields)(i))(word.skip(1).len() as int) == Ok(None)
                 &&& matched_read(files, child, word.skip(1))
                 &&& matches_gnu(child, files, (depth-1) as nat, 0)
             } else { true }
@@ -86,7 +103,23 @@ verus! {
     }
 
     spec fn arguments(t: Trace) -> Words {
-        t.map_values(|e: Observation| e.word[0])
+        t.filter(|e:Event| e is Word).map_values(|e:Event| e->Word_0.word[0])
+    }
+
+    proof fn arguments_join(a:Trace,b:Trace)
+        ensures arguments(a+b) == arguments(a)+arguments(b),
+    {
+        Trace::filter_distributes_over_add(a,b,|e:Event| e is Word);
+        assert(arguments(a+b) =~= arguments(a)+arguments(b));
+    }
+
+    proof fn ignore(e:Event)
+        requires !(e is Word),
+        ensures arguments(seq![e]) == Words::empty(),
+    {
+        reveal_with_fuel(Seq::filter,2);
+        assert(seq![e].drop_last() =~= Seq::empty());
+        assert(arguments(seq![e]) =~= Words::empty());
     }
 
     proof fn expansion(p: Plan, files: Files, depth: nat, i: int)
@@ -106,13 +139,31 @@ verus! {
                 lexer::decoded_tokens(data.decode_input, data.decoded);
                 expansion(child, files, (depth-1) as nat, 0);
                 let children = p.children(depth,i);
-                paths::split_field(path,None,0,0,path.len() as int,children);
-                assert(paths::field_words(path,None,path.len() as int,children) == Seq::empty());
-                children(0)
+                let fields = (src.fields)(i);
+                let site = (p.address,i);
+                let end = Event::NextField(p.address,i,path.len() as int);
+                let begin = Event::NextField(p.address,i,0);
+                let read = Event::Read(child.address,path);
+                let subtree = child.remaining((depth-1) as nat,0);
+                let child_events = children(0,path);
+                assert(paths::field_words(site,fields,path,path.len() as int,children) =~= seq![end]);
+                let f = fields(0)->Ok_0->Some_0;
+                assert(f.filename(path) =~= path);
+                assert(paths::field_words(site,fields,path,0,children) =~= seq![begin]+(child_events+seq![end]));
+                assert(child_events == seq![read]+subtree);
+                ignore(begin); ignore(read); ignore(end);
+                arguments_join(seq![read],subtree);
+                arguments_join(child_events,seq![end]);
+                arguments_join(seq![begin],child_events+seq![end]);
+                paths::field_words(site,fields,path,0,children)
             } else {
-                seq![(src.group)(i)->Some_0.1->Word_0]
+                let w = seq![Event::Word((src.group)(i)->Some_0.1->Word_0)];
+                reveal_with_fuel(Seq::filter,2);
+                assert(w.drop_last() =~= Seq::empty());
+                assert(arguments(w) =~= seq![word]);
+                w
             };
-            assert(arguments(head+suffix) =~= arguments(head)+arguments(suffix));
+            arguments_join(head,suffix);
         } else {
             assert(arguments(Seq::empty()) =~= Seq::<Bytes>::empty());
         }
@@ -142,6 +193,8 @@ verus! {
                 let index = before.len() + i;
                 assert(io.visits()[index] == (before + trace)[index]);
             }
+            assert(added + trace.skip(added.len() as int) =~= trace);
+            arguments_join(added,trace.skip(added.len() as int));
             if r is Ok { assert(added =~= trace); }
         }
         r

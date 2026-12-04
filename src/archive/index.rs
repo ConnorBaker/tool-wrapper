@@ -7,7 +7,7 @@ use crate::bytes::first;
 use crate::bytes::position;
 #[cfg(verus_keep_ghost)]
 pub(super) use crate::file_bytes::{located, subregion};
-use crate::file_bytes::{range_end, within};
+use crate::file_bytes::{range_end, read_until, within};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -200,20 +200,20 @@ pub(super) fn read_until_snapshot<'a>(
 ) -> Option<&'a [u8]> {
     let len = end.checked_sub(start)?;
     let region = read_snapshot(size, magic, headers, table, start, len)?;
-    let n = first(region, delimiter);
-    if n == region.len() {
-        return None;
-    }
-    let name = &region[..n];
+    let result = read_until(region, 0, len, delimiter);
     proof! {
-        assert forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image,magic@,headers@,table) implies
-            located(image,start as int,name@) && image[start+n] == delimiter by {
+        assert(region@.subrange(0, len as int) =~= region@);
+        assert forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image,magic@,headers@,table)
+            implies image.subrange(start as int,end as int) == region@ &&
+                (result matches Some(name) ==> located(image,start as int,name@) && image[start+name.len()] == delimiter) by {
             assert(located(image,start as int,region@));
-            assert(image.subrange(start as int,start+n) =~= name@);
-            assert(image[start+n] == region@[n as int]);
+            if let Some(name) = result {
+                subregion(image, start as int, region@, 0, name@);
+                assert(image[start+name.len()] == region@[name.len() as int]);
+            }
         }
     }
-    Some(name)
+    result
 }
 
 // GNU ar uses /table-index:member-offset when a thin member lives inside

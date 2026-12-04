@@ -1,9 +1,9 @@
 //! Admission and offset lookup for the common GNU, COFF and BSD archive layouts.
 //!
 //! The decisions come from the hash-checked object source. Inputs are the
-//! parser's observations at each file offset, with the active name table and
-//! thin flag. Header decoding, physical advancement and file-range reads supply
-//! observations. The selected table retains the exact stored offset and length.
+//! positioned reads and field-decoder results for each header and name table. A failed header read retains the cursor.
+//! Classification uses the resolved name, which can differ from the inline
+//! field, and the cursor skips the original declared size for stored members.
 
 use crate::thin::PROBE_HEADERS;
 use vstd::prelude::*;
@@ -22,22 +22,66 @@ enum Members { Common {offset:Boundary,end_offset:u64} }
 #[derive(Clone,Copy)]
 struct Table<'a> { origin:u64, bytes:&'a[u8] }
 #[derive(Clone,Copy)]
-struct ArchiveMember<'a> { name:&'a [u8], offset:u64, size:u64 }
+enum MemberHeader<'a> { Common(&'a [u8]) }
+#[derive(Clone,Copy)]
+struct Decoded<'a> { name:&'a [u8], header_file_size:u64, file_offset:u64, file_size:u64 }
+#[derive(Clone,Copy)]
+struct ArchiveMember<'a> { header:MemberHeader<'a>, name:&'a [u8], offset:u64, size:u64 }
 #[derive(Clone,Copy)]
 struct Read<T> { next:u64, result:Result<T,Error> }
-struct Bytes<'a>(Result<&'a [u8],()>);
-impl<'a> Bytes<'a> {
+trait ReadRegion<'a> {
+    fn read_error(self, message:&'static str) -> (r:Result<&'a [u8],Error>);
+}
+impl<'a> ReadRegion<'a> for Result<&'a [u8],()> {
     fn read_error(self, message:&'static str) -> (r:Result<&'a [u8],Error>)
-        ensures r == match self.0 {Ok(b) => Ok(b), Err(_) => Err(Error(message))},
-    { match self.0 {Ok(b) => Ok(b), Err(_) => Err(Error(message))} }
+        ensures r == match self {Ok(b) => Ok(b), Err(_) => Err(Error(message))},
+    { match self {Ok(b) => Ok(b), Err(_) => Err(Error(message))} }
 }
 trait Reader<'a>: Copy {
     spec fn region(&self, at:u64, len:u64) -> Result<&'a [u8],()>;
-    fn read_bytes_at(self, at:u64, len:u64) -> (r:Bytes<'a>)
-        ensures r.0 == self.region(at,len), r.0 matches Ok(bytes) ==> bytes.len() == len;
-    spec fn observed(&self, at:u64, names:Table<'a>, thin:bool) -> Read<ArchiveMember<'a>>;
-    fn read(self, at:u64, names:Table<'a>, thin:bool) -> (r:Read<ArchiveMember<'a>>)
-        ensures r == self.observed(at,names,thin);
+    fn read_bytes_at(self, at:u64, len:u64) -> (r:Result<&'a [u8],()>)
+        ensures r == self.region(at,len), r matches Ok(bytes) ==> bytes.len() == len && at as int + len <= u64::MAX;
+    fn read_bytes(self, offset:&mut u64, size:u64) -> (r:Result<&'a [u8],()>)
+        ensures r == self.region(*old(offset),size), *final(offset) as int == *old(offset) as int + if r is Ok {size as int} else {0},
+            r matches Ok(bytes) ==> bytes.len() == size,
+    { include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/advance.rs")) }
+    spec fn fields(&self, header:&'a [u8], payload:u64, names:Table<'a>) -> Result<Decoded<'a>,Error>;
+    fn decode(self, header:&'a [u8], payload:u64, names:Table<'a>) -> (r:Result<Decoded<'a>,Error>)
+        ensures r == self.fields(header,payload,names);
+}
+trait ReadSize {
+    fn read_error(self, message:&'static str) -> (r:Result<u64,Error>);
+}
+impl ReadSize for Option<u64> {
+    fn read_error(self, message:&'static str) -> (r:Result<u64,Error>)
+        ensures r == match self {Some(n) => Ok(n),None => Err(Error(message))},
+    { self.ok_or(Error(message)) }
+}
+
+// Storage is a property of the resolved name. BSD inline names can change
+// file_offset and file_size. The archive cursor skips the original header size.
+spec fn observed<'a,R:Reader<'a>>(data:R, at:u64, names:Table<'a>, thin:bool) -> Read<ArchiveMember<'a>> {
+    match data.region(at,60) {
+        Err(()) => Read {next:at,result:Err(Error("Invalid archive member header"))},
+        Ok(header) => after_header(data,at,header,names,thin),
+    }
+}
+spec fn after_header<'a,R:Reader<'a>>(data:R, at:u64, header:&'a [u8], names:Table<'a>, thin:bool) -> Read<ArchiveMember<'a>> {
+    let payload = (at as int + 60) as u64;
+    match data.fields(header,payload,names) {
+        Err(e) => Read {next:payload,result:Err(e)},
+        Ok(f) => {
+            let inline = !thin || f.name@ == b"/"@ || f.name@ == b"//"@ || f.name@ == b"/SYM64/"@;
+            let end = payload as int + if inline {f.header_file_size as int} else {0};
+            if end > u64::MAX { Read {next:payload,result:Err(Error("Archive member size is too large"))} }
+            else {
+                let next = end + if inline {f.header_file_size as int % 2} else {0};
+                Read { next: if next > u64::MAX {u64::MAX} else {next as u64},
+                    result: Ok(ArchiveMember {header:MemberHeader::Common(header),name:f.name,
+                        offset:if inline {f.file_offset} else {0},size:f.file_size}) }
+            }
+        },
+    }
 }
 impl<'a> ArchiveMember<'a> {
     fn file_range(&self) -> (r:(u64,u64)) ensures r == (self.offset,self.size) { (self.offset,self.size) }
@@ -65,11 +109,14 @@ impl<'a> ArchiveMember<'a> {
         },
     { include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/data.rs")) }
     fn parse<R:Reader<'a>>(data:R, at:&mut u64, names:Table<'a>, thin:bool) -> (r:Result<ArchiveMember<'a>,Error>)
-        ensures r == data.observed(*old(at),names,thin).result, *final(at) == data.observed(*old(at),names,thin).next,
+        ensures r == observed(data,*old(at),names,thin).result, *final(at) == observed(data,*old(at),names,thin).next,
     {
-        let read = data.read(*at,names,thin);
-        *at = read.next;
-        read.result
+        broadcast use eq_views;
+        let header = data.read_bytes(at,60).read_error("Invalid archive member header")?;
+        let Decoded {name,header_file_size,file_size,file_offset} = data.decode(header,*at,names)?;
+        assert((header_file_size & 1) as int == header_file_size as int % 2) by (bit_vector);
+        let offset = at;
+        include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/member_storage.rs"))
     }
 }
 type Probe<'a> = Read<Option<ArchiveMember<'a>>>;
@@ -85,7 +132,7 @@ struct ArchiveFile<'a,R> {
 }
 
 spec fn outcome<'a,R:Reader<'a>>(data:R, at:u64, names:Table<'a>, thin:bool, len:u64) -> Probe<'a> {
-    let raw = data.observed(at,names,thin);
+    let raw = observed(data,at,names,thin);
     if at < len { Probe {next:raw.next, result:match raw.result {Ok(m)=>Ok(Some(m)),Err(e)=>Err(e)}} }
     else { Probe {next:at,result:Ok(None)} }
 }
@@ -204,7 +251,7 @@ impl<'a,R:Reader<'a>> ArchiveFile<'a,R> {
     fn member(&self, member:ArchiveOffset) -> (r:Result<ArchiveMember<'a>,Error>)
         ensures match self.members {
             Members::Common {offset,end_offset} => if offset.offset <= member.0 < end_offset {
-                r == self.data.0.observed(member.0,self.names,self.thin).result
+                r == observed(self.data.0,member.0,self.names,self.thin).result
             } else { r == Err(Error("Invalid archive member offset")) },
         },
     {

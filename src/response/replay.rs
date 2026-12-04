@@ -141,7 +141,7 @@ proof_trait! {
                 let event = (Self::plan(frame).source().group)(index as int)->Some_0.1->Word_0;
                 &&& final(self).bytes_left() == old(self).bytes_left()
                 &&& final(self).registrations() == old(self).registrations()
-                &&& final(self).visits() == old(self).visits().push(event)
+                &&& final(self).visits() == old(self).visits().push(model::Event::Word(event))
                 &&& match r {
                     Ok(replacement) => event.replacement == match replacement { Some(word) => Some(word@), None => None },
                     Err(_) => event.replacement is None,
@@ -166,7 +166,7 @@ proof_trait! {
         fn replaying(&self, frame: &F) -> (r: bool) { ensures r == Self::plan(frame).replay, }
         fn load(&mut self, parent: &F, group: usize, start: usize, path: &[u8]) -> (r: Result<F, Self::Error>) {
             requires old(self).fault() is None, paths::names_field(Self::plan(parent), group as int, start as int, path@),
-            ensures final(self).bytes_left() <= old(self).bytes_left(), final(self).registrations() == old(self).registrations(), final(self).visits() == old(self).visits(),
+            ensures final(self).bytes_left() <= old(self).bytes_left(), final(self).registrations() == old(self).registrations(), final(self).visits() == old(self).visits().push(model::Event::Read(Self::plan(parent).child(group as int,start as int).address,path@)),
                 final(self).fault() == match r {Err(e) => Some((e, final(self).visits())), Ok(_) => None},
                 r matches Ok(child) ==> Self::plan(&child) == Self::plan(parent).child(group as int, start as int)
                     && Self::argv(&child) == Self::plan(&child).source().argv
@@ -188,6 +188,16 @@ proof_trait! {
                 },
                 final(self).fault() == match r {Err(e) => Some((e, final(self).visits())), Ok(_) => None},
         }
+        fn next_file(&mut self, frame: &F, group:usize, input:&[u8], separator:Option<u8>, cursor:usize) -> (r: Result<Option<super::bounds::IncludeField>,Self::Error>) {
+            requires old(self).fault() is None, cursor <= input.len(), Self::plan(frame).list(group as int) == Some((input@, separator)),
+            ensures final(self).bytes_left() == old(self).bytes_left(), final(self).registrations() == old(self).registrations(), final(self).visits() == old(self).visits().push(model::Event::NextField(Self::plan(frame).address,group as int,cursor as int)),
+                final(self).fault() == match r {Err(e) => Some((e, final(self).visits())), Ok(_) => None},
+                ((Self::plan(frame).source().fields)(group as int))(cursor as int) == match r { Ok(f) => Ok(f), Err(_) => Err(()) },
+        }
+        fn encode_file(&self, frame:&F, group:usize, path:Vec<u8>, separator:Option<u8>) -> (r:Option<Vec<u8>>) {
+            requires Self::plan(frame).list(group as int) matches Some((_, sep)) && sep == separator,
+            ensures ((Self::plan(frame).source().encode_file)(group as int))(path@) == match r { Some(b) => Some(b@), None => None },
+        }
         fn depth_error(&mut self, path: &[u8]) -> (e: Self::Error) {
             requires old(self).fault() is None,
             ensures final(self).bytes_left() == old(self).bytes_left(), final(self).registrations() == old(self).registrations(), final(self).visits() == old(self).visits(), final(self).fault() == Some((e, final(self).visits())),
@@ -197,6 +207,10 @@ proof_trait! {
             ensures final(self).bytes_left() == old(self).bytes_left(), final(self).registrations() == old(self).registrations(), final(self).visits() == old(self).visits(), final(self).fault() == Some((e, final(self).visits())),
         }
         fn invalid_frame(&mut self, frame: &F) -> (e: Self::Error) {
+            requires old(self).fault() is None,
+            ensures final(self).bytes_left() == old(self).bytes_left(), final(self).registrations() == old(self).registrations(), final(self).visits() == old(self).visits(), final(self).fault() == Some((e, final(self).visits())),
+        }
+        fn invalid_span(&mut self, frame: &F) -> (e: Self::Error) {
             requires old(self).fault() is None,
             ensures final(self).bytes_left() == old(self).bytes_left(), final(self).registrations() == old(self).registrations(), final(self).visits() == old(self).visits(), final(self).fault() == Some((e, final(self).visits())),
         }
@@ -290,8 +304,8 @@ pub(super) fn walk<F, I: Traversal<F>>(
             proof! {
                 let role = (plan.source().group)(index as int)->Some_0.1;
                 let head = match role {
-                    Role::Word(event) => seq![event],
-                    Role::Files(input, sep) => paths::field_words(input, sep, 0, plan.children(depth as nat, index as int)),
+                    Role::Word(event) => seq![model::Event::Word(event)],
+                    Role::Files(input, _) => paths::field_words((plan.address,index as int),(plan.source().fields)(index as int), input, 0, plan.children(depth as nat, index as int)),
                 };
                 changes_join(head, plan.remaining(depth as nat, next as int));
                 if let Role::Word(event) = role {

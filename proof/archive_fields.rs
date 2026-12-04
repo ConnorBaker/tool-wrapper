@@ -51,15 +51,12 @@ include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/decimal.rs"));
 #[kani::unwind(16)]
 fn pinned_size_and_name_offset_decimal() {
     let bytes: [u8; 15] = kani::any();
-    let field = if kani::any() {
-        &bytes[..10]
-    } else {
-        &bytes[..]
-    };
+    let len = usize::from(kani::any::<u8>() & 15);
+    let field = &bytes[..len];
     let actual = parse_u64_digits(field, 10);
 
     // A space ends the decimal number, so the suffix may contain any bytes.
-    let mut expected = (field[0] != b' ').then_some(0u64);
+    let mut expected = (field.first() != Some(&b' ')).then_some(0u64);
     for &byte in field {
         if byte == b' ' {
             break;
