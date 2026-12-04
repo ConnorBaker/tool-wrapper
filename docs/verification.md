@@ -729,6 +729,11 @@ harnesses and reached all 72 named covers on each architecture.
   available output. A descendant that keeps writing can prolong that drain.
   [Signal model](./io-model.md#process-effects) · [Public native probe](../nix/tests/contracts.rs)
   · [Tujob pipe reader](https://github.com/ConnorBaker/nix-tujob/blob/b0a898b7b3ed9311379e12ad2ec3193140ee0dee/rust/tujob/src/lib.rs#L132-L179)
+  Parent-only fault injection also showed that a failed restoration can
+  leave the success callback running with `SIGTERM` blocked. The current
+  launch contract gives the primary outcome priority even on exit zero.
+  An alternative would return the restoration error after exit zero,
+  skipping completion, while preserving a failing child status.
 - **Filesystem publication.** The initial lookup chooses create-only or
   last-rename-wins semantics. Two live publishers distinguish them. An
   open parent descriptor fixes the directory. An existing name can still
@@ -756,23 +761,36 @@ harnesses and reached all 72 named covers on each architecture.
   [ELF checks](../proof/object_elf.rs) · [Callback proof](../proof/elf_callbacks.rs)
   · [Editor contract](../src/artifact/sections.rs)
 
-  A native x86_64 CUDA 12.6.85 package check exposed a separate admission
-  limit. The first plain `nvlink -o a` case failed on the published baseline
-  and after the options-file fix. The emitted cubin has `EI_VERSION = 1`,
-  CUDA OSABI `0x33`, machine `EM_CUDA`, and `e_version = 0x7e`. The
-  shared editor requires `e_version = 1` and returns an error before
-  looking for the requested section. The pinned `object` reader decoded the
-  16 non-null sections. The file contained neither the target note nor a
-  store-hash candidate. Changing only `e_version` to 1 made the public
-  editor return `Ok(false)` for the note. The 12.6.85 ptxas package check passed.
-  The same CUDA 12.9.86 binaries produced OSABI `0x33`, ABI 7 and
-  `e_version = 129` for `sm_75`, but OSABI `0x41`, ABI 8 and
-  `e_version = 1` for `sm_100`. Only the latter had the target note.
-  An independent report documents `e_version = 0x80` from CUDA 12.8
-  nvJitLink. Supporting these outputs calls for a CUDA ABI admission rule
-  that retains the generic ELF version check and section-range validation.
-  [Production check](../src/artifact/object_elf.rs)
-  · [CUDA 12.8 observation](https://github.com/NVIDIA/cuda-rust/issues/621)
+  **CUDA header admission.** The pinned `object` parser checks the
+  identification byte `EI_VERSION`. Commit `faaa79a` added a second check
+  in the wrapper for the 32-bit `e_version` field. Generic ELF defines 0
+  as invalid and 1 as current. The edit planner uses neither value in its
+  offset arithmetic. An unfamiliar version can still change what the fields
+  mean. The wrapper currently reports an unrecognized version and broken
+  table coordinates with the same malformed-file diagnostic.
+  [Generic ELF header](https://gabi.xinuos.com/elf/02-eheader.html)
+  · [Production check](../src/artifact/object_elf.rs)
+
+  Native CUDA 12.6.85, 12.8.93 and 12.9.86 nvlink emitted
+  `EI_VERSION = 1`, `EM_CUDA`, OSABI `0x33`, ABI 7 for `sm_75`, with
+  `e_version` 126, 128 and 129 respectively. The latter two toolkits also
+  emitted OSABI `0x41`, ABI 8 and `e_version = 1` for `sm_100`. The 12.6
+  cubin had 16 non-null sections and no toolkit note or store-hash candidate.
+  The version check alone made the wrapper report failure after vendor exit
+  zero. Direct-edit cleanup removed the output for both a fresh destination
+  and an existing singly linked file overwritten by the vendor. A multiply
+  linked output failed preflight and retained its original bytes.
+  [Direct-edit protocol](../src/files/direct.rs) · [Independent 12.8 observation](https://github.com/NVIDIA/cuda-rust/issues/621)
+
+  A private build admitted the three observed legacy versions only for the
+  matching machine and ABI. It passed the full x86_64 CUDA 12.6.85
+  `nvlink-output` check that failed on the baseline. On CUDA 12.8.93 it
+  preserved every byte of the legacy file when the note was absent and
+  scrubbed exactly 32 bytes of the modern file. Fourteen boundary cases
+  covered accepted and excluded headers and overlap rejection after
+  admission. The trial kept section decoding, bounds, overlap checks and
+  callback behavior intact. Reporting unfamiliar versions as
+  `ErrorKind::Unsupported` would also distinguish them from damaged tables.
 - **Thin archives.** Eleven native fixtures exercised an ordinary member
   between two valid members. For example, an indexed name decoding to
   `/SYM64/` made `object` classify the member as non-thin. An interior
@@ -782,6 +800,20 @@ harnesses and reached all 72 named covers on each architecture.
   stronger acceptance proof needs the dependency's member classification,
   numeric-field parsing, and first LF-or-NUL search for arbitrary name lengths.
   The existing validation already checks the origin of every name delivered.
+  Correct wire bytes can still name the wrong dependency for a particular
+  linker. GNU ar 2.42 and 2.46 created a thin archive from the literal
+  filename `a\b.o` and recorded that spelling. With a distinct `a/b.o`
+  present, both versions of GNU ld linked the symbol from `a/b.o`.
+  LLVM's ar and lld used the literal backslash-named object. On the same
+  archive tujob's scan settled successfully and its shipping list included
+  the literal path alone. Substituting each legal byte between `x` and
+  `y.o` in a Linux filename produced agreement on 252 of 254 cases in
+  each GNU version. Besides backslash, LF could truncate BFD's filename.
+  The wrapper already rejected that case. A GNU nested thin reference also selected the
+  slash-named containing archive in BFD. The published GCC planner currently
+  falls back for link steps, so this establishes a dependency-discovery
+  discrepancy at scan time. A consumer can decline ambiguous members when it cannot
+  identify its linker. [GCC planner](https://github.com/ConnorBaker/nix-tujob/blob/b0a898b7b3ed9311379e12ad2ec3193140ee0dee/rust/tools/src/gcc.rs#L806-L810)
   [Candidate adapter](../src/archive.rs) · [Name validation](../src/archive/index.rs)
   · [Tujob archive scan](https://github.com/ConnorBaker/nix-tujob/blob/b0a898b7b3ed9311379e12ad2ec3193140ee0dee/rust/core/src/entries.rs)
 - **CUDA response files.** At `f51336f7`, the CUDA adapter and vendor
@@ -815,6 +847,14 @@ harnesses and reached all 72 named covers on each architecture.
   element and accept a comma protected by literal quote bytes in argv.
   The library's file-list representation splits a borrowed slice on one
   separator and can therefore direct the consumer to a different file.
+  A native prototype replaced just the changed quoted-comma field with
+  an inherited descriptor path. It preserved the padding, empty fields,
+  and another file's nested include, and nvlink produced the same 3,112
+  bytes under the requested new name. A replacement interface needs each
+  decoded filename and its raw byte span. It must parse fields lazily to
+  match nvlink, which reports a missing first file before an unmatched quote
+  in a later field. A native comparison checked open order and error selection on
+  3,110 short list spellings. The production walker still splits on a byte.
   [Published fix](https://github.com/ConnorBaker/nixpkgs/commit/8581a34c6c86482519153941e73c930b3f801f9a)
   · [CUDA adapter semantics](https://github.com/ConnorBaker/nixpkgs/blob/8581a34c6c86482519153941e73c930b3f801f9a/pkgs/development/cuda-modules/wrapper/README.adapters.md)
 - **Tujob response files.** The published scanner calls the library's GNU
@@ -822,7 +862,14 @@ harnesses and reached all 72 named covers on each architecture.
   fallback. It preserves missing includes as literal arguments. The token
   theorem applies to the shared decoder. The library's recursive traversal
   theorem does not cover that separate stack or its cache of reads and
-  failures. [Tujob traversal](https://github.com/ConnorBaker/nix-tujob/blob/b0a898b7b3ed9311379e12ad2ec3193140ee0dee/rust/tools/src/shared.rs#L22-L55)
+  failures. In a controlled run of `gcc -c s.c @r @r`, replacing
+  `-march=native` with the equally long `-fplugin=oops` in the same inode
+  between argument scanning and GCC's dry run changed the fresh scan's
+  stock reason to `plugin`. The cached scan reported `native`. A cached
+  missing include also stayed missing after creation. This pin discards the
+  scan result before stock execution. The observed discrepancy affects the
+  reason recorded for fallback. [Tujob launcher](https://github.com/ConnorBaker/nix-tujob/blob/b0a898b7b3ed9311379e12ad2ec3193140ee0dee/rust/tujob/src/lib.rs#L613-L639)
+  · [Tujob traversal](https://github.com/ConnorBaker/nix-tujob/blob/b0a898b7b3ed9311379e12ad2ec3193140ee0dee/rust/tools/src/shared.rs#L22-L55)
   · [Read cache](https://github.com/ConnorBaker/nix-tujob/blob/b0a898b7b3ed9311379e12ad2ec3193140ee0dee/rust/core/src/scan.rs#L421-L452)
 
 ### Which code owns each dependency boundary?

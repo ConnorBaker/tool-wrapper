@@ -289,6 +289,9 @@ The proof inventory identifies which steps are verified and which rely on Linux 
   child. Installing the temporary action can discard an already-pending
   `SIGCHLD`, including on a failed launch. Callers that use `SIG_IGN` or
   `SA_NOCLDWAIT` may need to reap other children that exit during supervision.
+  The parent attempts to restore the action and then the mask. A failure
+  can leave the corresponding signal state changed. The child outcome still
+  takes precedence, so a success callback can run with signals blocked.
   Restoring the caller's mask can deliver signals that are still
   pending at that point. Callers can
   launch separate shim processes in parallel, and the wrapped tool can create

@@ -276,6 +276,19 @@ default barriers. QEMU 11.1.2 used a private raw virtio-blk disk with
 `cache=none,aio=threads`. Each run used a fresh image and a fresh recovery
 boot. The host and its backing device kept power throughout.
 
+In a gated Linux experiment, a vendor descendant retained a writable
+descriptor across a successful direct edit or staged publication. In all
+four combinations of API and initial destination presence, its descriptor
+still identified the published inode. The wrapper returned zero and the
+edited bytes were correct when inspected. The worker made no later write.
+Removing the staging name and syncing the parent therefore leave earlier
+write capabilities intact. A snapshot into a fresh inode before editing
+would isolate it from those descriptors. Linux `FICLONE` gives a point-in-time
+snapshot where supported. On the tested ext4 filesystem it returned
+`EOPNOTSUPP`. A streaming copy alone can mix versions during concurrent
+writes. Replacing an inode would also change the semantics of CUDA's direct
+edits. [Linux file cloning](https://man7.org/linux/man-pages/man2/FICLONE.2const.html)
+
 Direct editing snapshots device, inode, length, modification time and change
 time before the producer. The post-producer pathname and the opened file
 must both pass type, link-count and version checks before editing. After an
@@ -388,6 +401,16 @@ Restoring the action does not retroactively reap that sibling. The wake
 theorem starts with a poll of the newly launched target, after setup.
 [Linux signal action implementation](https://github.com/torvalds/linux/blob/v7.0/kernel/signal.c)
 · [Linux child wait semantics](https://man7.org/linux/man-pages/man2/waitpid.2.html)
+
+Parent-only fault injection on aarch64 exercised each restoration call
+independently and both together. Denying action restoration left
+`SIGCHLD` at its temporary default. Denying mask restoration left
+`SIGTERM` blocked. In all four configurations the parent reported the
+same primary outcome for exit 0, exit 37, signal death, launch failure
+and supervision failure. With a successful child, a `run_then` callback
+actually observed the blocked `SIGTERM` and the wrapper returned 0. The
+experiment induced these failures. It establishes error precedence, not
+their frequency on Linux. [Launch result](../src/process/launch.rs)
 
 The proof's at-most-once property counts forwarding attempts for one
 received observation. Signal generation counts and delivery to descendants
