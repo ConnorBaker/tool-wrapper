@@ -273,11 +273,11 @@ pub fn is_elf(output: &Artifact<'_>) -> io::Result<bool> {
 /// Section editing requires a section header table and an uncompressed
 /// section-name string table. Validation covers table coordinates, section
 /// names and storage ranges. An overlap involving a selected section or a
-/// compressed matching section fails before the first callback. A payload read
-/// or write failure returns the original error. The length and earlier disjoint
-/// edits survive. A failed buffered write can apply a prefix of the attempted
-/// section on a backing store with ordinary buffered file semantics. With
-/// direct I/O, bytes within that section may be inconsistent.
+/// matching compressed file-backed section fails before the first callback.
+/// A payload read or write failure returns the original error. The length and
+/// earlier disjoint edits survive. A failed buffered write can apply a prefix
+/// of the attempted section on a backing store with ordinary buffered file
+/// semantics. With direct I/O, bytes within that section may be inconsistent.
 pub fn edit_elf_sections(
     output: &mut Artifact<'_>,
     name: &[u8],
@@ -304,6 +304,7 @@ pub struct ElfHeaderVersion {
 /// Edit named sections as in [`edit_elf_sections`], accepting additional
 /// object-file versions whose section layout the caller recognizes.
 /// The predicate receives only nonzero versions other than `EV_CURRENT`.
+/// The editor calls it before table validation, which may still reject the file.
 /// Every admitted file goes through the same table and edit-range checks.
 ///
 /// # Errors

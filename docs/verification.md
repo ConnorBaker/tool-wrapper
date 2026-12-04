@@ -351,6 +351,16 @@ checks use independent numbering and table-extent claims and exercise their
 native composition on the documented families. All-image admission remains
 open.
 
+The remaining refinement has two parts. First, derive the table windows and
+the first error from the wire image, the version policy's answer, and the
+positioned-read results. Verify the pinned `object` methods for identification,
+extended numbering, and table slicing along with the five-slot cache. Second,
+derive each row observation from its header offset and its name-table window.
+The existing layout and edit proofs can consume those results directly. The
+refinement must show equality for both admission and rejection, including
+error precedence when reads or reservations fail. This uses the dependency's
+parser in the executable. [Table adapter](../src/artifact/object_elf.rs) · [Layout and row contracts](../src/artifact/elf.rs)
+
 Kani now calls the public editor on every byte string of length zero through 130 and proves it rejects before projecting rows or invoking the callback, preserving the input. A native 131-byte input reaches the editor for an empty matching section. This is a sharp lower bound for this editor. A second native public check makes 131,072 calls on one fixed layout with a nonempty selected section. It exhausts every original byte, replacement byte and callback decision and compares the whole image and returned result each time. [Public editor regressions](../src/tests.rs) The symbolically sized table family above exercises the shipping decoder with a specific layout. Error paths for arbitrary complete file layouts remain open. The maintained public-driver proof starts with typed tables and per-row observations. [Public driver](../src/artifact/sections.rs)
 
 The archive harnesses exercise the pinned `object` reader with an inline

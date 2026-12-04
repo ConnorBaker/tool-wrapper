@@ -43,23 +43,31 @@ For a successfully decoded ELF layout, section row `i` originates at
 `e_shoff + 64 * i` in the original image. Direct and extended numbering
 choose the row count and the string-table row. The latter row's file extent
 supplies the string table, so a nonempty name table must borrow from that
-particular offset, even when another extent contains equal bytes. With a
-nonempty table, a section's name starts at its declared byte index and ends
-before the first NUL. An empty table permits only the unnamed index zero.
-A section's payload coordinates come from the same row as its name index.
+particular offset, even when another extent contains equal bytes. The
+editor skips `SHT_NULL` rows when selecting sections. With a nonempty name
+table, each other row's name starts at its declared byte index and ends
+before the first NUL. An empty table permits only the unnamed index zero
+for those rows. A file-backed section's payload coordinates come from the
+same row as its name index. `SHT_NOBITS` has no payload to edit. A matching
+compressed file-backed section is rejected.
 [Object adapter](../src/artifact/object_elf.rs) · [Verification inventory](verification.md#artifact-layout-and-byte-transforms)
 
 A structurally admissible image has the ELF64 little-endian identification
 with the current identification version, an accepted file version, an ELF
 header of at least 64 bytes, and a section table whose first row is
-`SHT_NULL`. The direct section count must fall below the reserved range.
-The named string-table row
-must be a nonzero in-range index with type `SHT_STRTAB` and no compression
-flag. Its bytes must fit in the image. A nonempty table starts and ends
-with NUL. A program-header table exists exactly when its resolved count
-is nonzero. Section and program header strides are 64 and 56 bytes
-respectively when those tables exist. The layout check then applies
-the image bounds and edit-isolation law to the declared regions.
+`SHT_NULL`. `EV_CURRENT` is accepted and version zero is rejected. For any
+other version the editor calls the supplied predicate once after checking
+the identification, before it validates the declared header size and tables.
+The direct section count must fall below `SHN_LORESERVE`. A zero count
+selects row zero's `sh_size`, which must fit in `u32`. A direct string-table
+index must fall below `SHN_LORESERVE`. `SHN_XINDEX` selects row zero's
+`sh_link`. The resolved index must be nonzero and in range. That row must
+have type `SHT_STRTAB`, no compression flag and an extent within the image.
+A nonempty name table starts and ends with NUL. `PN_XNUM` selects row
+zero's `sh_info` as the program count. The program-header offset is zero
+exactly when the resolved count is zero. Section and program header strides
+are 64 and 56 bytes respectively when those tables exist. The layout check
+then applies the image bounds and edit-isolation law to the declared regions.
 [Structural checks](../src/artifact/object_elf.rs) · [Layout policy](../src/artifact/elf.rs)
 
 A file-backed metadata inspection denotes a prefix of positioned reads of
@@ -69,8 +77,8 @@ tables. A request must fit inside the image. Empty requests and windows
 already contained in one successful read issue no positioned read. A
 terminal read failure ends the prefix and the editor returns that original
 error.
-Rejection before the layout is admitted leaves callbacks and writes
-unreachable. The format diagnostic applies when the reader rejects the
+Rejection before the layout is admitted leaves payload-update callbacks and
+writes unreachable. The format diagnostic applies when the reader rejects the
 image independently of a failed file read. This law assumes stable contents,
 length and descriptor flags during the inspection.
 [Positioned reader](../src/artifact/object_elf.rs) · [Editor](../src/artifact.rs)
