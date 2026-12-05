@@ -1,5 +1,7 @@
 //! Check the pinned ELF64 reader, its row adapter, and positioned metadata cache.
 
+#[path = "elf_pod.rs"]
+mod pod;
 #[path = "elf_wire_rows.rs"]
 mod wire_rows;
 
@@ -845,6 +847,72 @@ fn object_elf64_requests_the_exact_name_window() {
     } else {
         assert!(read.is_err());
     }
+}
+
+#[kani::proof]
+#[kani::unwind(7)]
+fn native_cache_step_retains_the_first_allocation() {
+    use super::super::metadata_cache::{SLOTS, read};
+    use std::cell::OnceCell;
+
+    let occupied = usize::from(kani::any::<u8>());
+    kani::assume(occupied <= SLOTS);
+    let cells: [OnceCell<(u64, Vec<u8>)>; SLOTS] = Default::default();
+    let mut expected = [None; SLOTS];
+    let mut hit = None;
+    let mut matches = 0;
+    let at = 64;
+    for i in 0..occupied {
+        // Every prefix is reachable: distinct, equal-width windows never contain one another.
+        let offset = i as u64;
+        let origin = if kani::any() {
+            at - offset
+        } else {
+            at + offset + 1
+        };
+        let bytes = vec![7; SLOTS];
+        if origin <= at {
+            matches += 1;
+            hit.get_or_insert(bytes.as_ptr().wrapping_add(i));
+        }
+        expected[i] = Some((origin, bytes.as_ptr()));
+        cells[i].set((origin, bytes)).unwrap();
+    }
+    let cold = hit.is_none() && occupied < SLOTS;
+    let fails = kani::any();
+    let mut called = false;
+    let got = read(&cells, at, 1, |offset, n| {
+        called = true;
+        assert!(cold && offset == at && n == 1);
+        if fails {
+            return Err(37);
+        }
+        let bytes = vec![7];
+        expected[occupied] = Some((at, bytes.as_ptr()));
+        hit = Some(bytes.as_ptr());
+        Ok(bytes)
+    });
+    assert_eq!(called, cold);
+    match hit {
+        Some(ptr) => {
+            let bytes = got.unwrap();
+            assert!(bytes.len() == 1 && bytes.as_ptr() == ptr);
+        }
+        None => assert_eq!(got, Err(cold.then_some(37))),
+    }
+    for (cell, want) in cells.iter().zip(expected) {
+        assert_eq!(
+            cell.get().map(|(origin, bytes)| (*origin, bytes.as_ptr())),
+            want
+        );
+    }
+    kani::cover!(matches > 1, "earliest overlapping allocation");
+    kani::cover!(
+        cold && !fails && occupied == SLOTS - 1,
+        "last vacant slot filled"
+    );
+    kani::cover!(cold && fails, "positioned load failed");
+    kani::cover!(!called && hit.is_none(), "all slots missed");
 }
 
 #[kani::proof]

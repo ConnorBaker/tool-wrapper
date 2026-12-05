@@ -5,7 +5,10 @@ use crate::{
     elf_typed_reads::{Bytes, Positioned},
     elf_wire_rows::{self, WireRow},
     file_bytes::located,
-    metadata_cache::{SLOTS, history},
+    metadata_cache::{
+        SLOTS,
+        history::{self, ReadFailure},
+    },
     table_driver::{self, Declared, Phase, RowKind, Source},
 };
 use vstd::bytes::{spec_u16_from_le_bytes, spec_u32_from_le_bytes, spec_u64_from_le_bytes};
@@ -52,42 +55,46 @@ const SECTION_WIDTH: usize = 64;
 const PROGRAM_WIDTH: usize = 56;
 
 #[derive(Clone, Copy)]
-pub(super) struct Window<const WIDTH: usize> { pub(super) offset: u64, pub(super) count: usize }
+struct Window<'a, const WIDTH: usize> { offset: u64, count: usize, bytes: &'a [u8] }
 
 #[derive(Clone, Copy)]
-pub(super) enum Error { Format(&'static str), Io(i32) }
+pub(super) enum Error { Format(&'static str), Io(ReadFailure) }
 
 // Preserve object's constructor spelling in source-extracted methods.
 #[allow(non_snake_case)]
 pub(super) fn Error(message: &'static str) -> (r: Error) ensures r == Error::Format(message) { Error::Format(message) }
 
-pub(super) open spec fn io<T>(r: Result<T, Error>) -> Option<i32> {
+pub(super) open spec fn io<T>(r: Result<T, Error>) -> Option<ReadFailure> {
     match r { Err(Error::Io(e)) => Some(e), _ => None }
 }
 
-pub(super) open spec fn failure(errno: Option<i32>, message: &'static str) -> Error {
-    match errno { Some(e) => Error::Io(e), None => Error::Format(message) }
+pub(super) open spec fn failure(read_fault: Option<ReadFailure>, message: &'static str) -> Error {
+    match read_fault { Some(e) => Error::Io(e), None => Error::Format(message) }
 }
 
 // The native reader supplies unit to object and retains its I/O error in a
 // separate cell. Carry the same provenance beside the failed read in this proof.
 pub(super) trait ReadError<T>: Sized {
     spec fn value(self) -> Option<T>;
-    open spec fn errno(self) -> Option<i32> { None }
+    open spec fn read_fault(self) -> Option<ReadFailure> { None }
     fn read_error(self, message: &'static str) -> (r: Result<T, Error>)
-        ensures r == match self.value() { Some(value) => Ok(value), None => Err(failure(self.errno(), message)) };
+        ensures r == match self.value() { Some(value) => Ok(value), None => Err(failure(self.read_fault(), message)) };
 }
 
 impl<T> ReadError<T> for Option<T> {
     open spec fn value(self) -> Option<T> { self }
-    open spec fn errno(self) -> Option<i32> { None }
-    fn read_error(self, message: &'static str) -> Result<T, Error> { match self { Some(v) => Ok(v), None => Err(Error::Format(message)) } }
+    open spec fn read_fault(self) -> Option<ReadFailure> { None }
+    fn read_error(self, message: &'static str) -> Result<T, Error> {
+        assert(self.value() == self && self.read_fault() is None);
+        match self { Some(v) => Ok(v), None => Err(Error::Format(message)) }
+    }
 }
 
 impl<T> ReadError<T> for Result<T, Error> {
     open spec fn value(self) -> Option<T> { as_option(self) }
-    open spec fn errno(self) -> Option<i32> { io(self) }
+    open spec fn read_fault(self) -> Option<ReadFailure> { io(self) }
     fn read_error(self, message: &'static str) -> Result<T, Error> {
+        assert(self.value() == as_option(self) && self.read_fault() == io(self));
         match self { Ok(v) => Ok(v), Err(Error::Io(e)) => Err(Error::Io(e)), _ => Err(Error(message)) }
     }
 }
@@ -103,21 +110,19 @@ fn some<T>(value: T) -> (r: Option<T>) ensures r == Some(value) { Some(value) }
 pub(super) trait Reader: Copy {
     spec fn size(self) -> u64;
     spec fn image(self) -> Seq<u8>;
-    spec fn errno(self, offset: u64, len: u64) -> Option<i32>;
-
-
+    spec fn read_fault(self, offset: u64, len: u64) -> Option<ReadFailure>;
 }
 
-pub(super) open spec fn observed_errno(size: u64, at: u64, len: u64, errno: Option<i32>) -> Option<i32> {
-    if len != 0 && at + len <= size { errno } else { None }
+pub(super) open spec fn observed_fault(size: u64, at: u64, len: u64, read_fault: Option<ReadFailure>) -> Option<ReadFailure> {
+    if len != 0 && at + len <= size { read_fault } else { None }
 }
 
-pub(super) open spec fn positioned_errno<R: Reader>(data: R, at: u64, len: u64) -> Option<i32> {
-    observed_errno(data.size(), at, len, data.errno(at, len))
+pub(super) open spec fn positioned_fault<R: Reader>(data: R, at: u64, len: u64) -> Option<ReadFailure> {
+    observed_fault(data.size(), at, len, data.read_fault(at, len))
 }
 
 pub(super) open spec fn available<R: Reader>(data: R, at: u64, len: u64) -> bool {
-    at + len <= data.size() && positioned_errno(data, at, len) is None
+    at + len <= data.size() && positioned_fault(data, at, len) is None
 }
 
 pub(super) open spec fn zero(image: Seq<u8>, offset: u64) -> Zero {
@@ -132,27 +137,27 @@ pub(super) open spec fn zero(image: Seq<u8>, offset: u64) -> Zero {
 // The native Kani table and payload checks establish the typed borrow bridge.
 // These contracts carry coordinates, not just equality of equally spelled bytes.
 pub(super) trait Slices<'a>: Reader {
-    spec fn rows(self, w: Window<64>) -> &'a [WireRow];
+    fn byte_base(bytes: &[u8]) -> *const u8;
+    spec fn rows(bytes: &'a [u8], count: usize) -> &'a [WireRow];
     spec fn bytes(self, at: u64, len: u64) -> &'a [u8];
 
-    proof fn rows_at(self, w: Window<64>)
-        requires available(self, w.offset, (64 * w.count) as u64),
-            w.offset + 64 * w.count <= self.image().len(),
-        ensures self.rows(w).len() == w.count,
-            forall|i: int| 0 <= i < w.count ==>
-                (#[trigger] self.rows(w)@[i]).0@ == elf_wire_rows::row_at(self.image(), w.offset, i);
+    proof fn rows_at(bytes: &'a [u8], count: usize)
+        requires bytes.len() == 64 * count,
+        ensures Self::rows(bytes, count).len() == count,
+            forall|i: int| 0 <= i < count ==>
+                (#[trigger] Self::rows(bytes, count)@[i]).0@ == bytes@.subrange(64 * i, 64 * (i + 1));
 
     proof fn bytes_at(self, at: u64, len: u64)
         requires available(self, at, len), at + len <= self.image().len(),
         ensures self.bytes(at, len).len() == len, located(self.image(), at as int, self.bytes(at, len)@);
 
-    fn borrow_rows(self, w: Window<64>) -> (r: &'a [WireRow])
-        requires available(self, w.offset, (64 * w.count) as u64), w.count * 64 <= u64::MAX,
-        ensures r == self.rows(w), r.len() == w.count;
+    fn cast_rows(bytes: &'a [u8], count: usize) -> (r: &'a [WireRow])
+        requires bytes.len() == 64 * count,
+        ensures r == Self::rows(bytes, count), r.len() == count;
 
     fn read_bytes_at(self, at: u64, len: u64) -> (r: Result<&'a [u8], Error>)
         ensures r == if available(self, at, len) { Ok(self.bytes(at, len)) }
-            else { Err(failure(positioned_errno(self, at, len), "metadata bytes unavailable")) },
+            else { Err(failure(positioned_fault(self, at, len), "metadata bytes unavailable")) },
             r matches Ok(bytes) ==> self.image().len() <= u64::MAX &&
                 bytes.len() == len && located(self.image(), at as int, bytes@);
 
@@ -160,7 +165,7 @@ pub(super) trait Slices<'a>: Reader {
 
 pub(super) open spec fn reply_at<'a, R: Slices<'a>>(source: R, at: u64, len: u64) -> Result<&'a [u8], Error> {
     if available(source, at, len) { Ok(source.bytes(at, len)) }
-    else { Err(failure(positioned_errno(source, at, len), "metadata bytes unavailable")) }
+    else { Err(failure(positioned_fault(source, at, len), "metadata bytes unavailable")) }
 }
 
 pub(super) struct Raw<R> { pub(super) source: R, pub(super) calls: Ghost<Seq<Request>> }
@@ -171,6 +176,7 @@ impl<'a, R: Slices<'a>> Bytes<'a> for Raw<R> {
     open spec fn calls(&self) -> Seq<Request> { self.calls@ }
     open spec fn reply(&self, at: u64, len: u64) -> Result<&'a [u8], Error> { reply_at(self.source, at, len) }
     open spec fn overflow_error() -> Error { Error::Format("metadata byte count overflow") }
+    fn byte_base(bytes: &[u8]) -> *const u8 { R::byte_base(bytes) }
     fn overflow() -> Error { Error::Format("metadata byte count overflow") }
 
     fn read_bytes_at(&mut self, at: u64, len: u64) -> Result<&'a [u8], Error> {
@@ -184,7 +190,7 @@ pub(super) type Request = (u64, u64);
 
 // Give each dependency method only the positioned effects it declares.
 // A read must discharge its permission even when its result is discarded.
-struct Scoped<R> { inner: R, permitted: Ghost<Set<Request>>, calls: Ghost<Seq<Request>>, failed: Ghost<Option<i32>> }
+struct Scoped<R> { inner: R, permitted: Ghost<Set<Request>>, calls: Ghost<Seq<Request>>, failed: Ghost<Option<ReadFailure>> }
 
 // All copies of the native ReadRef refer to one cache. Reborrow that same
 // logical cursor when a pinned method calls another method on its reader.
@@ -193,13 +199,13 @@ spec fn authorized<R: Reader>(cursor: Scoped<R>) -> bool {
     &&& forall|i: int| 0 <= i < cursor.calls@.len() ==> {
         let (at, len) = #[trigger] cursor.calls@[i];
         &&& cursor.permitted@.contains((at, len))
-        &&& positioned_errno(cursor.inner, at, len) == if i + 1 == cursor.calls@.len() { cursor.failed@ } else { None }
+        &&& positioned_fault(cursor.inner, at, len) == if i + 1 == cursor.calls@.len() { cursor.failed@ } else { None }
     }
 }
 
 // The positioned cache sees only the in-bounds, nonempty requests emitted
 // by Metadata::bytes_at. Allow an independent disk reply on every attempt.
-pub(super) open spec fn cache_requests(size: int, calls: Seq<Request>, faults: Seq<Option<i32>>)
+pub(super) open spec fn cache_requests(size: int, calls: Seq<Request>, faults: Seq<Option<ReadFailure>>)
     -> Seq<history::Request>
     decreases calls.len(),
 {
@@ -210,7 +216,7 @@ pub(super) open spec fn cache_requests(size: int, calls: Seq<Request>, faults: S
     }
 }
 
-proof fn cache_eligible(image: Seq<u8>, allowed: Set<Request>, calls: Seq<Request>, faults: Seq<Option<i32>>)
+proof fn cache_eligible(image: Seq<u8>, allowed: Set<Request>, calls: Seq<Request>, faults: Seq<Option<ReadFailure>>)
     requires faults.len() == calls.len(), forall|i: int| 0 <= i < calls.len() ==> allowed.contains(#[trigger] calls[i]),
     ensures history::permitted(image, allowed, cache_requests(image.len() as int, calls, faults)),
     decreases calls.len(),
@@ -224,7 +230,7 @@ proof fn cache_eligible(image: Seq<u8>, allowed: Set<Request>, calls: Seq<Reques
         let rest = cache_requests(image.len() as int, tail, faults.drop_first());
         let all = cache_requests(image.len() as int, calls, faults);
         assert forall|i: int| 0 <= i < all.len() implies {
-            let (at, len, _) = #[trigger] all[i]; allowed.contains((at, len)) && at + len <= image.len()
+            let (at, len, _) = #[trigger] all[i]; len > 0 && allowed.contains((at, len)) && at + len <= image.len()
         } by {
             if all.len() == rest.len() { assert(all[i] == rest[i]); }
             else if i > 0 { assert(all[i] == rest[i - 1]); }
@@ -251,7 +257,7 @@ impl<R> Scoped<R> {
         requires old(self).failed@ is None, authorized(*old(self)), old(self).permitted@.contains((at, 64u64)),
         ensures finished(*old(self), *final(self), r, seq![(at,64u64)]),
             as_option(r) == if available(old(self).inner, at, 64) { Some(zero(old(self).inner.image(), at)) } else { None },
-            io(r) == positioned_errno(old(self).inner, at, 64),
+            io(r) == positioned_fault(old(self).inner, at, 64),
     {
         let mut reader = Positioned::<_, 64>(Raw { source: self.inner, calls: self.calls });
         let reply = match reader.read_at(at) {
@@ -271,16 +277,17 @@ impl<R> Scoped<R> {
         reply
     }
 
-    fn read_slice_at<'a, const WIDTH: usize>(&mut self, at: u64, count: usize) -> (r: Result<Option<Window<WIDTH>>, Error>) where R: Slices<'a>
+    fn read_slice_at<'a, const WIDTH: usize>(&mut self, at: u64, count: usize) -> (r: Result<Option<Window<'a, WIDTH>>, Error>) where R: Slices<'a>
         requires old(self).failed@ is None, authorized(*old(self)), count * WIDTH <= u64::MAX, old(self).permitted@.contains((at, (count * WIDTH) as u64)),
         ensures finished(*old(self), *final(self), r, on(count * WIDTH <= usize::MAX, at, (count * WIDTH) as u64)),
             as_option(r) == if count * WIDTH <= usize::MAX && available(old(self).inner, at, (count * WIDTH) as u64)
-            { Some(Some(Window { offset: at, count })) } else { None },
-            io(r) == if count * WIDTH <= usize::MAX { positioned_errno(old(self).inner, at, (count * WIDTH) as u64) } else { None },
+            { Some(Some(window_at::<R, WIDTH>(old(self).inner, at, count))) } else { None },
+            r matches Ok(Some(w)) ==> w.bytes.len() == count * WIDTH,
+            io(r) == if count * WIDTH <= usize::MAX { positioned_fault(old(self).inner, at, (count * WIDTH) as u64) } else { None },
     {
         let mut reader = Positioned::<_, WIDTH>(Raw { source: self.inner, calls: self.calls });
         let reply = match reader.read_slice_at(at, count) {
-            Ok(view) => Ok(Some(Window { offset: at, count: view.count })),
+            Ok(view) => Ok(Some(Window { offset: at, count: view.count, bytes: view.bytes })),
             Err(error) => Err(error),
         };
         proof { assert(reader.0.calls@ =~= self.calls@ + on(count * WIDTH <= usize::MAX, at, (count * WIDTH) as u64)); }
@@ -295,7 +302,7 @@ impl<R> Scoped<R> {
         requires old(self).failed@ is None, authorized(*old(self)), old(self).permitted@.contains((at, len)),
         ensures finished(*old(self), *final(self), r, seq![(at,len)]),
             as_option(r) == if available(old(self).inner, at, len) { Some(old(self).inner.bytes(at, len)) } else { None },
-            io(r) == positioned_errno(old(self).inner, at, len),
+            io(r) == positioned_fault(old(self).inner, at, len),
     {
         let reply = self.inner.read_bytes_at(at, len);
         self.calls = Ghost(self.calls@ + seq![(at,len)]);
@@ -324,13 +331,22 @@ impl SectionIndexExt for u16 {
     spec fn number(self) -> u16 { self }
 
     fn index(self) -> Option<u16>
-    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/direct_index.rs")) }
+    {
+        assert(self.number() == self);
+        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/direct_index.rs"))
+    }
 
     fn is_special(self) -> bool
-    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/special_index.rs")) }
+    {
+        assert(self.number() == self);
+        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/special_index.rs"))
+    }
 
     fn is_reserved(self) -> bool
-    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/reserved_index.rs")) }
+    {
+        assert(self.number() == self);
+        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/reserved_index.rs"))
+    }
 }
 
 impl Header {
@@ -363,20 +379,20 @@ impl Header {
         }
     }
 
-    spec fn zero_errno<R: Reader>(self, data: R) -> Option<i32> {
-        if self.e_shoff != 0 && self.e_shentsize == 64 { positioned_errno(data, self.e_shoff, 64) } else { None }
+    spec fn zero_fault<R: Reader>(self, data: R) -> Option<ReadFailure> {
+        if self.e_shoff != 0 && self.e_shentsize == 64 { positioned_fault(data, self.e_shoff, 64) } else { None }
     }
 
-    spec fn section_errno<R: Reader>(self, data: R) -> Option<i32> {
-        if self.e_shnum == 0 { self.zero_errno(data) } else { None }
+    spec fn section_fault<R: Reader>(self, data: R) -> Option<ReadFailure> {
+        if self.e_shnum == 0 { self.zero_fault(data) } else { None }
     }
 
-    spec fn program_errno<R: Reader>(self, data: R) -> Option<i32> {
-        if self.e_phnum == 0xffff { self.zero_errno(data) } else { None }
+    spec fn program_fault<R: Reader>(self, data: R) -> Option<ReadFailure> {
+        if self.e_phnum == 0xffff { self.zero_fault(data) } else { None }
     }
 
-    spec fn index_errno<R: Reader>(self, data: R) -> Option<i32> {
-        if self.e_shstrndx == 0xffff { self.zero_errno(data) } else { None }
+    spec fn index_fault<R: Reader>(self, data: R) -> Option<ReadFailure> {
+        if self.e_shstrndx == 0xffff { self.zero_fault(data) } else { None }
     }
 
     spec fn zero_read(self, extended: bool) -> Seq<Request> {
@@ -394,49 +410,50 @@ impl Header {
     fn section_0<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<Option<Zero>, Error>)
         requires old(data).failed@ is None, authorized(*old(data)), old(data).permitted@.contains((self.e_shoff, 64u64)),
         ensures finished(*old(data), *final(data), r, self.zero_read(true)),
-            as_option(r) == self.first(old(data).inner), io(r) == self.zero_errno(old(data).inner),
+            as_option(r) == self.first(old(data).inner), io(r) == self.zero_fault(old(data).inner),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_zero.rs")) }
 
     fn phnum<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<u32, Error>)
         requires old(data).failed@ is None, authorized(*old(data)), old(data).permitted@.contains((self.e_shoff, 64u64)),
         ensures finished(*old(data), *final(data), r, self.zero_read(self.e_phnum == 0xffff)),
-            as_option(r) == self.program_count(old(data).inner), io(r) == self.program_errno(old(data).inner),
+            as_option(r) == self.program_count(old(data).inner), io(r) == self.program_fault(old(data).inner),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/program_count.rs")) }
 
     fn shnum<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<u32, Error>)
         requires old(data).failed@ is None, authorized(*old(data)), old(data).permitted@.contains((self.e_shoff, 64u64)),
         ensures finished(*old(data), *final(data), r, self.zero_read(self.e_shnum == 0)),
-            as_option(r) == self.section_count(old(data).inner), io(r) == self.section_errno(old(data).inner),
+            as_option(r) == self.section_count(old(data).inner), io(r) == self.section_fault(old(data).inner),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_count.rs")) }
 
     fn shstrndx<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<u32, Error>)
         requires old(data).failed@ is None, authorized(*old(data)), old(data).permitted@.contains((self.e_shoff, 64u64)),
         ensures finished(*old(data), *final(data), r, self.zero_read(self.e_shstrndx == 0xffff)),
-            as_option(r) == self.name_index(old(data).inner), io(r) == self.index_errno(old(data).inner),
+            as_option(r) == self.name_index(old(data).inner), io(r) == self.index_fault(old(data).inner),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/name_index.rs")) }
 
     fn section_strings_index<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<SectionIndex, Error>)
         requires old(data).failed@ is None, authorized(*old(data)), old(data).permitted@.contains((self.e_shoff, 64u64)),
-        ensures finished(*old(data), *final(data), r, self.zero_read(self.e_shstrndx == 0xffff)), io(r) == self.index_errno(old(data).inner),
+        ensures finished(*old(data), *final(data), r, self.zero_read(self.e_shstrndx == 0xffff)), io(r) == self.index_fault(old(data).inner),
             as_option(r) == match self.name_index(old(data).inner) { Some(i) => Some(SectionIndex(i as usize)), None => None },
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_strings_index.rs")) }
 
-    fn program_headers<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<Option<Window<56>>, Error>)
+    fn program_headers<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<Option<Window<'a, 56>>, Error>)
         requires old(data).failed@ is None, authorized(*old(data)), old(data).permitted@.contains((self.e_shoff, 64u64)),
             self.program_count(old(data).inner) matches Some(n) ==> old(data).permitted@.contains((self.e_phoff, (n * 56) as u64)),
         ensures finished(*old(data), *final(data), r, self.program_reads(old(data).inner)),
             as_option(r) == window(old(data).inner, self.e_phoff, self.program_count(old(data).inner), self.e_phentsize),
-            io(r) == window_errno::<R,56>(old(data).inner, self.e_phoff, self.program_count(old(data).inner),
-                self.program_errno(old(data).inner), self.e_phentsize),
+            io(r) == window_fault::<R,56>(old(data).inner, self.e_phoff, self.program_count(old(data).inner),
+                self.program_fault(old(data).inner), self.e_phentsize),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/program_table.rs")) }
 
-    fn section_headers<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<Option<Window<64>>, Error>)
+    fn section_headers<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<Option<Window<'a, 64>>, Error>)
         requires old(data).failed@ is None, authorized(*old(data)), old(data).permitted@.contains((self.e_shoff, 64u64)),
             self.section_count(old(data).inner) matches Some(n) ==> old(data).permitted@.contains((self.e_shoff, (n * 64) as u64)),
         ensures finished(*old(data), *final(data), r, self.section_reads(old(data).inner)),
             as_option(r) == window(old(data).inner, self.e_shoff, self.section_count(old(data).inner), self.e_shentsize),
-            io(r) == window_errno::<R,64>(old(data).inner, self.e_shoff, self.section_count(old(data).inner),
-                self.section_errno(old(data).inner), self.e_shentsize),
+            r matches Ok(Some(w)) ==> w.bytes.len() == 64 * w.count,
+            io(r) == window_fault::<R,64>(old(data).inner, self.e_shoff, self.section_count(old(data).inner),
+                self.section_fault(old(data).inner), self.e_shentsize),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_table.rs")) }
 }
 
@@ -454,26 +471,30 @@ spec fn table_reads(at: u64, count: Option<u32>, stride: u16, width: u64, prefix
 
 // Empty tables make no positioned request. Every other table has exactly the
 // declared count at its declared offset, with the wire stride of its type.
-spec fn window<R: Reader, const WIDTH: usize>(
+spec fn window_at<'a, R: Slices<'a>, const WIDTH: usize>(data: R, offset: u64, count: usize) -> Window<'a, WIDTH> {
+    Window { offset, count, bytes: data.bytes(offset, (count * WIDTH) as u64) }
+}
+
+spec fn window<'a, R: Slices<'a>, const WIDTH: usize>(
     data: R, offset: u64, count: Option<u32>, stride: u16,
-) -> Option<Option<Window<WIDTH>>> {
+) -> Option<Option<Window<'a, WIDTH>>> {
     if offset == 0 || count == Some(0) { Some(None) }
     else { match count {
         Some(n) if stride == WIDTH && n * WIDTH <= usize::MAX && n * WIDTH <= u64::MAX &&
-            available(data, offset, (n * WIDTH) as u64) => Some(Some(Window {offset, count:n as usize})),
+            available(data, offset, (n * WIDTH) as u64) => Some(Some(window_at::<R, WIDTH>(data, offset, n as usize))),
         _ => None,
     } }
 }
 
 // An extended count can fail before the table read. Zero file offsets, empty
 // tables, invalid strides and unrepresentable byte counts perform no table load.
-spec fn window_errno<R: Reader, const WIDTH: usize>(data: R, offset: u64, count: Option<u32>,
-    count_errno: Option<i32>, stride: u16) -> Option<i32> {
+spec fn window_fault<R: Reader, const WIDTH: usize>(data: R, offset: u64, count: Option<u32>,
+    count_fault: Option<ReadFailure>, stride: u16) -> Option<ReadFailure> {
     if offset == 0 { None }
-    else if count_errno.is_some() { count_errno }
+    else if count_fault.is_some() { count_fault }
     else { match count {
         Some(n) if n != 0 && stride == WIDTH && n * WIDTH <= usize::MAX && n * WIDTH <= u64::MAX =>
-            positioned_errno(data, offset, (n * WIDTH) as u64),
+            positioned_fault(data, offset, (n * WIDTH) as u64),
         _ => None,
     } }
 }
@@ -536,7 +557,7 @@ impl WireRow {
             Some((at, len)) => if available(old(data).inner, at, len) { Some(old(data).inner.bytes(at, len)) } else { None },
         },
         io(r) == match elf_wire_rows::file_range(self.0@) {
-            Some((at, len)) => positioned_errno(old(data).inner, at, len), None => None,
+            Some((at, len)) => positioned_fault(old(data).inner, at, len), None => None,
         },
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/row_data.rs")) }
 }
@@ -544,7 +565,7 @@ impl WireRow {
 fn structural_or_io(e: Error) -> (r: Error)
     ensures r == failure(io(Err::<(), Error>(e)), "malformed ELF"),
 {
-    match e { Error::Io(errno) => Error::Io(errno), Error::Format(_) => Error("malformed ELF") }
+    match e { Error::Io(read_fault) => Error::Io(read_fault), Error::Format(_) => Error("malformed ELF") }
 }
 
 impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
@@ -565,14 +586,14 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
     closed spec fn section_rows(&self) -> Result<&'a [WireRow], Error> {
         match window::<R,64>(self.data, self.header.e_shoff, self.header.section_count(self.data), self.header.e_shentsize) {
             Some(None) => Ok(&[]),
-            Some(Some(w)) => Ok(self.data.rows(w)),
-            None => Err(failure(window_errno::<R,64>(self.data, self.header.e_shoff,
-                self.header.section_count(self.data), self.header.section_errno(self.data), self.header.e_shentsize), "malformed ELF")),
+            Some(Some(w)) => Ok(R::rows(w.bytes, w.count)),
+            None => Err(failure(window_fault::<R,64>(self.data, self.header.e_shoff,
+                self.header.section_count(self.data), self.header.section_fault(self.data), self.header.e_shentsize), "malformed ELF")),
         }
     }
 
     closed spec fn index(&self) -> Result<usize, Error> {
-        match self.header.name_index(self.data) { Some(i) => Ok(i as usize), None => Err(failure(self.header.index_errno(self.data), "malformed ELF")) }
+        match self.header.name_index(self.data) { Some(i) => Ok(i as usize), None => Err(failure(self.header.index_fault(self.data), "malformed ELF")) }
     }
 
     closed spec fn row_kind(&self, row: &WireRow) -> RowKind {
@@ -584,20 +605,20 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
         match elf_wire_rows::file_range(row.0@) {
             None => Ok(&[]),
             Some((at, len)) if available(self.data, at, len) => Ok(self.data.bytes(at, len)),
-            Some((at, len)) => Err(failure(positioned_errno(self.data, at, len), "malformed ELF")),
+            Some((at, len)) => Err(failure(positioned_fault(self.data, at, len), "malformed ELF")),
         }
     }
 
     closed spec fn resolved_program_count(&self) -> Result<u32, Error> {
-        match self.header.program_count(self.data) { Some(n) => Ok(n), None => Err(failure(self.header.program_errno(self.data), "malformed ELF")) }
+        match self.header.program_count(self.data) { Some(n) => Ok(n), None => Err(failure(self.header.program_fault(self.data), "malformed ELF")) }
     }
 
     closed spec fn program_bytes(&self) -> Result<u64, Error> {
         match window::<R,56>(self.data, self.header.e_phoff, self.header.program_count(self.data), self.header.e_phentsize) {
             Some(None) => Ok(0),
             Some(Some(w)) => Ok((56 * w.count) as u64),
-            None => Err(failure(window_errno::<R,56>(self.data, self.header.e_phoff,
-                self.header.program_count(self.data), self.header.program_errno(self.data), self.header.e_phentsize), "malformed ELF")),
+            None => Err(failure(window_fault::<R,56>(self.data, self.header.e_phoff,
+                self.header.program_count(self.data), self.header.program_fault(self.data), self.header.e_phentsize), "malformed ELF")),
         }
     }
 
@@ -610,7 +631,7 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
         *trace = Ghost(trace@ + cursor.calls@);
         match result {
             Ok(None) => Ok(&[]),
-            Ok(Some(w)) => Ok(self.data.borrow_rows(w)),
+            Ok(Some(w)) => Ok(R::cast_rows(w.bytes, w.count)),
             Err(e) => Err(structural_or_io(e)),
         }
     }
@@ -667,31 +688,31 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
 
 // The only observable I/O failure is at the last issued request. A structural
 // rejection can also finish a sequence of successful positioned accesses.
-pub(super) open spec fn follows<'a, R: Slices<'a>>(s: &WireTables<R>, calls: Seq<Request>, error: Option<i32>) -> bool {
+pub(super) open spec fn follows<'a, R: Slices<'a>>(s: &WireTables<R>, calls: Seq<Request>, error: Option<ReadFailure>) -> bool {
     &&& error is Some ==> calls.len() > 0
     &&& forall|i: int| 0 <= i < calls.len() ==> {
         let (at, len) = #[trigger] calls[i];
         &&& requests(s).contains((at,len))
-        &&& positioned_errno(s.data, at, len) == if i + 1 == calls.len() { error } else { None }
+        &&& positioned_fault(s.data, at, len) == if i + 1 == calls.len() { error } else { None }
     }
 }
 
-pub(super) open spec fn trace_law<'a, R: Slices<'a>>(s: &WireTables<R>, calls: Seq<Request>, error: Option<i32>) -> bool {
+pub(super) open spec fn trace_law<'a, R: Slices<'a>>(s: &WireTables<R>, calls: Seq<Request>, error: Option<ReadFailure>) -> bool {
     calls.len() <= 8 && follows(s, calls, error)
 }
 
-spec fn phase_errno<'a, R: Slices<'a>>(s: &WireTables<R>, phase: Phase) -> Option<i32> {
+spec fn phase_fault<'a, R: Slices<'a>>(s: &WireTables<R>, phase: Phase) -> Option<ReadFailure> {
     match phase {
         Phase::Sections => io(s.section_rows()),
         Phase::NameIndex => io(s.index()),
-        Phase::Strings => match name_payload(s) { Some((at,n)) => positioned_errno(s.data,at,n), None => None },
+        Phase::Strings => match name_payload(s) { Some((at,n)) => positioned_fault(s.data,at,n), None => None },
         Phase::ProgramCount => io(s.resolved_program_count()),
         Phase::Programs => io(s.program_bytes()),
     }
 }
 
 proof fn phase_law<'a, R: Slices<'a>>(s: &WireTables<R>, phase: Phase)
-    ensures follows(s,s.reads(phase),phase_errno(s,phase)),
+    ensures follows(s,s.reads(phase),phase_fault(s,phase)),
         s.reads(phase).len() <= if phase is Sections || phase is Programs { 2int } else { 1int },
 {
     match phase {
@@ -705,7 +726,7 @@ proof fn phase_law<'a, R: Slices<'a>>(s: &WireTables<R>, phase: Phase)
 
 proof fn extend<'a, R: Slices<'a>>(s: &WireTables<R>, first: Seq<Request>, phase: Phase) -> (out: Seq<Request>)
     requires follows(s, first, None),
-    ensures out == first + s.reads(phase), follows(s, out, phase_errno(s,phase)),
+    ensures out == first + s.reads(phase), follows(s, out, phase_fault(s,phase)),
         out.len() <= first.len() + if phase is Sections || phase is Programs { 2int } else { 1int },
 {
     phase_law(s,phase);
@@ -714,7 +735,7 @@ proof fn extend<'a, R: Slices<'a>>(s: &WireTables<R>, first: Seq<Request>, phase
     assert forall|i: int| 0 <= i < out.len() implies {
         let (at,n) = #[trigger] out[i];
         &&& requests(s).contains((at,n))
-        &&& positioned_errno(s.data,at,n) == if i + 1 == out.len() { phase_errno(s,phase) } else { None }
+        &&& positioned_fault(s.data,at,n) == if i + 1 == out.len() { phase_fault(s,phase) } else { None }
     } by {
         if i < first.len() { assert(out[i] == first[i]); }
         else { assert(out[i] == next[i-first.len()]); }
@@ -723,7 +744,7 @@ proof fn extend<'a, R: Slices<'a>>(s: &WireTables<R>, first: Seq<Request>, phase
 }
 
 pub(super) proof fn structural_trace<'a, R: Slices<'a>>(s: &WireTables<R>, h: Declared)
-    requires s.data.size() >= 64, s.data.errno(0,64) is None,
+    requires s.data.size() >= 64, s.data.read_fault(0,64) is None,
     ensures ({
         let (result, reached) = table_driver::inspection(s,h);
         trace_law(s, table_driver::through(s,reached,seq![(0u64,64u64)]), io(result))
@@ -748,19 +769,19 @@ pub(super) proof fn structural_trace<'a, R: Slices<'a>>(s: &WireTables<R>, h: De
 // Project the actual admission reads through Metadata::bytes_at and the
 // production cache schedule, allowing distinct replies even on repeated keys.
 pub(super) proof fn projected_cache<'a, R: Slices<'a>>(s: &WireTables<R>, calls: Seq<Request>,
-    disk: Seq<Option<i32>>, error: Option<i32>) -> (consumed: nat)
+    disk: Seq<Option<ReadFailure>>, error: Option<ReadFailure>) -> (consumed: nat)
     requires trace_law(s,calls,error), disk.len() == calls.len(), s.data.size() == s.data.image().len(),
     ensures ({
         let image = s.data.image();
         let reads = cache_requests(s.data.size() as int,calls,disk);
-        let (blocks, loads, errno) = history::schedule(image, Seq::empty(), reads);
-        let fault = match errno { Some(e) => Some((loads.last(),e)), None => None };
+        let (blocks, loads, read_fault) = history::schedule(image, Seq::empty(), reads);
+        let fault = match read_fault { Some(e) => Some((loads.last(),e)), None => None };
         &&& history::permitted(image,requests(s),reads)
         &&& loads.len() <= SLOTS && history::valid(image,blocks,requests(s))
-        &&& history::keys(blocks) == if errno is Some { loads.drop_last() } else { loads }
-        &&& consumed <= reads.len() && (errno is None ==> consumed == reads.len())
-        &&& history::schedule(image,Seq::empty(),reads.take(consumed as int)) == (blocks,loads,errno)
-        &&& history::schedule(image,Seq::empty(),history::frozen(reads,fault)) == (blocks,loads,errno)
+        &&& history::keys(blocks) == if read_fault is Some { loads.drop_last() } else { loads }
+        &&& consumed <= reads.len() && (read_fault is None ==> consumed == reads.len())
+        &&& history::schedule(image,Seq::empty(),reads.take(consumed as int)) == (blocks,loads,read_fault)
+        &&& history::schedule(image,Seq::empty(),history::frozen(reads,fault)) == (blocks,loads,read_fault)
     }),
 {
     let image = s.data.image();
@@ -768,21 +789,21 @@ pub(super) proof fn projected_cache<'a, R: Slices<'a>>(s: &WireTables<R>, calls:
     cache_eligible(image,requests(s),calls,disk);
     request_bound(s);
     history::admitted_prefix(image,Seq::empty(),requests(s),reads);
-    let (_,loads,errno) = history::schedule(image,Seq::empty(),reads);
-    let kept = if errno is Some { loads.drop_last() } else { loads };
+    let (_,loads,read_fault) = history::schedule(image,Seq::empty(),reads);
+    let kept = if read_fault is Some { loads.drop_last() } else { loads };
     assert(history::keys(Seq::empty()) + kept =~= kept);
-    history::static_errno(image,Seq::empty(),requests(s),reads)
+    history::static_fault(image,Seq::empty(),requests(s),reads)
 }
 
 // Supply the logical reader's replies to the physical scheduler. A claimed
-// terminal errno is realized exactly when its final interval is a cold miss.
-// In particular, an oracle that invents an errno on a cache hit is detectable.
-pub(super) open spec fn logical_replies<R: Reader>(data: R, calls: Seq<Request>) -> Seq<Option<i32>> {
-    calls.map_values(|q: Request| positioned_errno(data,q.0,q.1))
+// The final request produces its modeled error exactly when it is a cold miss.
+// An error assigned to a cache hit produces no positioned failure.
+pub(super) open spec fn logical_replies<R: Reader>(data: R, calls: Seq<Request>) -> Seq<Option<ReadFailure>> {
+    calls.map_values(|q: Request| positioned_fault(data,q.0,q.1))
 }
 
-pub(super) proof fn terminal_errno<'a, R: Slices<'a>>(s: &WireTables<R>, calls: Seq<Request>,
-    blocks: Seq<crate::metadata_cache::Block>, error: Option<i32>)
+pub(super) proof fn terminal_fault<'a, R: Slices<'a>>(s: &WireTables<R>, calls: Seq<Request>,
+    blocks: Seq<crate::metadata_cache::Block>, error: Option<ReadFailure>)
     requires follows(s,calls,error), s.data.size() == s.data.image().len(),
     ensures ({
         let image = s.data.image();
@@ -810,14 +831,14 @@ pub(super) proof fn terminal_errno<'a, R: Slices<'a>>(s: &WireTables<R>, calls: 
         assert forall|i:int| 0 <= i < rest.len() implies {
             let (at,n) = #[trigger] rest[i];
             &&& requests(s).contains((at,n))
-            &&& positioned_errno(s.data,at,n) == if i+1 == rest.len() { error } else { None }
+            &&& positioned_fault(s.data,at,n) == if i+1 == rest.len() { error } else { None }
         } by { assert(rest[i] == calls[i+1]); }
     }
     assert(rest.last() == calls.last());
     let next = if issued && crate::metadata_cache::misses(blocks,blocks.len() as int,at,n) {
         blocks.push((at,image.subrange(at as int,at+n)))
     } else { blocks };
-    terminal_errno(s,rest,next,error);
+    terminal_fault(s,rest,next,error);
 }
 
 pub(super) proof fn prove_from_image<'a, R: Slices<'a>>(data: R, header: Header, shape: Declared, t: &Tables<'a, WireRow>)
@@ -830,7 +851,12 @@ pub(super) proof fn prove_from_image<'a, R: Slices<'a>>(data: R, header: Header,
     let source = WireTables { header, data };
     table_driver::admitted(&source, shape, t);
     let w = window::<R,64>(data, header.e_shoff, header.section_count(data), header.e_shentsize)->Some_0->Some_0;
-    data.rows_at(w);
+    data.bytes_at(w.offset, (64 * w.count) as u64);
+    R::rows_at(w.bytes, w.count);
+    assert forall|i: int| 0 <= i < t.rows.len() implies
+        (#[trigger] t.rows@[i]).0@ == elf_wire_rows::row_at(data.image(), w.offset, i) by {
+        crate::file_bytes::subregion(data.image(), w.offset as int, w.bytes@, 64 * i, t.rows@[i].0@);
+    }
     let index = source.index()->Ok_0 as int;
     let names = elf_wire_rows::file_range(t.rows@[index].0@)->Some_0;
     data.bytes_at(names.0, names.1);

@@ -93,13 +93,14 @@ section data needed to resolve counts and names, and the corresponding
 tables. A request must fit inside the image. Empty requests and windows
 already contained in one successful read issue no positioned read. A
 terminal read failure ends the prefix and the editor returns that original
-error. The standard library retries an interrupted syscall at the same
-position before that logical read can complete.
+error. A short successful read fills a prefix and advances both the file
+offset and the unfilled destination by the returned count. The standard
+library retries an interrupted syscall on that same remaining range.
+A zero-byte read with bytes still due returns unexpected EOF.
 Admission issues at most eight logical byte requests drawn from at most
 five distinct metadata intervals. Their coordinates come from the fixed
 header, section zero, the full section and program tables and the selected
-name table. The cache keeps
-successful blocks in place through the end of the call so later reads
+name table. The cache keeps successful blocks in place through the end of the call so later reads
 preserve outstanding borrows. Equal coordinates occupy one slot.
 Rejection before the layout is admitted leaves payload-update callbacks and
 writes unreachable. The format diagnostic applies when the reader rejects the

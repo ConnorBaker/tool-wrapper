@@ -114,6 +114,16 @@ flags, length and image stable except for the artifact's own edits.
 [Artifact adapter](../src/artifact.rs) [Linux pwrite](https://man7.org/linux/man-pages/man2/pread.2.html)
 [Shared status flags](https://man7.org/linux/man-pages/man2/F_SETFL.2const.html)
 
+The exact-read proof starts after a representable end offset has been
+checked against the recorded size. The pinned standard library caps each
+kernel read and sends its offset to `pread64` as a signed 64-bit value.
+Successful syscall prefixes must come from the corresponding range of the
+same image. A returned failure may leave the current syscall's buffer
+suffix unspecified. The library discards that buffer and preserves the
+original error, including EOF without an errno. Repeated interruptions
+may prevent return.
+[Exact-read proof](../proof/elf_exact_read.rs) · [Rust FileExt](https://doc.rust-lang.org/std/os/unix/fs/trait.FileExt.html#method.read_exact_at)
+
 Linux 6.9 added the per-call `RWF_NOAPPEND` flag for `pwritev2`.
 On affected kernels a synchronous write through a backing file could still
 append. The borrowed descriptor API therefore keeps its explicit stability

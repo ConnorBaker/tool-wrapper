@@ -287,6 +287,16 @@ require proving the drop of each retained vector and accounting for
 the borrow conversions back to `object`'s Rust references.
 [Verus reference model](https://verus-lang.github.io/verus/guide/reference-types) · [Pointer permissions](https://verus-lang.github.io/verus/verusdoc/vstd/raw_ptr/index.html) · [Cell permissions and destruction](https://verus-lang.github.io/verus/verusdoc/vstd/cell/pcell/struct.PCell.html)
 
+A 124-line trial translated the pinned `OnceCell` get and initialization
+paths to `PCell`. It proved that the vacant path retains the input value
+and that the warm path leaves the stored value in place. With Verus's
+ordinary slice model, equal bytes imply equal reference values even when
+the Rust allocations differ. The maintained Kani step checks the actual
+allocation at each of the five possible fill positions, including overlapping
+blocks with identical bytes. Verus covers the cache policy for arbitrary
+sequences through the slot contract. The shipping code keeps the standard
+cell. [Native storage](../src/artifact/metadata_cache.rs) · [Native check](../proof/object_elf.rs) · [Cache history](../proof/elf_metadata_cache.rs)
+
 Against `22bdb1eb`, the admission and cache changes add a net 180 Rust
 lines under `src/`, including erased annotations, and 763 under `proof/`.
 Most of the additions describe the permitted read windows, the cache state

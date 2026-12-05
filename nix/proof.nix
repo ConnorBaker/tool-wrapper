@@ -40,6 +40,7 @@ let
   elfFields = pkgs.runCommand "object-0.41.0-elf-fields" { } ''
     cd ${vendor}/object-0.41.0/src
     sha256sum --check <<'EOF'
+    824c596f33ba4c19c2bba92d5de48a72748e32143e22e963a831541a7a4c6e42  pod.rs
     b66d30772f2fc1959d99356e013bc334435bef91a6157f782244ca6e411975cd  read/elf/file.rs
     42eec2c733405b8e50fb48141591ad76c9667173581e6e67e2b0a5348d48ada5  read/elf/section.rs
     9ad01048a772ab526f6d4d27436b9ddeb4ce07ea541bf5f327619d4d076bb92b  read/util.rs
@@ -89,8 +90,7 @@ let
     { echo '{'; sed -n '70,72p' "$reader" | sed 's/self\.read_bytes_at/self.0.read_bytes_at/'; echo '}'; } > "$out/typed_read_bytes.rs"
     block '98p' typed_read_at
     block '123p' typed_read_slice_at
-    # Specialize the size_of and lossless usize-to-u64 conversions, and
-    # represent the POD casts by their input byte borrow and element count.
+    # Specialize the ReadRef wire widths and delegate to the POD guards below.
     typed() {
       {
         echo '{'
@@ -104,9 +104,27 @@ let
     }
     typed '86,89p' typed_read
     typed '107,114p' typed_read_slice
+    reader=pod.rs
+    # Keep the size, checked multiplication, tail lookup and alignment guards.
+    # The source slice supplies base; retain the operands of the final unsafe
+    # reference construction while using Verus's modeled thin-pointer as-cast.
+    pod() {
+      {
+        echo '{'
+        sed -n "$1" "$reader" | sed \
+          -e 's/mem::size_of::<T>()/WIDTH/g; s/mem::align_of::<T>()/ALIGN/g' \
+          -e 's/let ptr = data.as_ptr();/let ptr = base;/' \
+          -e 's/unsafe { \&\*ptr.cast() }/Operand { ptr: ptr as *const [u8; WIDTH], count: 1 }/' \
+          -e 's/unsafe { slice::from_raw_parts(ptr.cast(), count) }/Operand { ptr: ptr as *const [u8; WIDTH], count }/'
+        echo '}'
+      } > "$out/$2.rs"
+    }
+    pod '34,44p' pod_single
+    pod '77,87p' pod_slice
     reader=endian.rs
     block '218p' little_endian
   '';
+  unixFileExt = pkgs.callPackage ./exact-read.nix { };
   verusVersion = "0.2026.11.29.f823b28";
   verusRust = rust-bin.stable."1.100.0".minimal;
   verusRelease =
@@ -174,7 +192,8 @@ in
 {
   verus = pkgs.runCommand "tool-wrapper-verus-check" { nativeBuildInputs = [ verusRust ]; } ''
     cd ${src}
-    OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} VERUS_USE_RUSTUP=0 \
+    OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} RUST_UNIX_FILE_EXT=${unixFileExt} \
+      VERUS_USE_RUSTUP=0 \
       ${verus}/verus --cfg pinned_archive --cfg pinned_elf --crate-type lib --edition 2024 --no-cheating proof/lib.rs
     touch "$out"
   '';

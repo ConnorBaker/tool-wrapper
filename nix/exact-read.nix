@@ -1,0 +1,41 @@
+{ runCommand, rustPlatform }:
+runCommand "rust-unix-exact-read" { } ''
+  std=${rustPlatform.rustLibSrc}/std/src
+  cd "$std"
+  sha256sum --check <<'EOF'
+  038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
+  4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  sys/io/error/unix.rs
+  7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  sys/fd/unix.rs
+  EOF
+  mkdir -p "$out"
+  # Split only at the loop boundary to attach invariants. The original body
+  # keeps the mutable subslice, offset increment and both error branches.
+  sed -n '121s/.*while \(.*\) {$/\1/p' os/unix/fs.rs > "$out/remaining.rs"
+  {
+    echo '{'
+    sed -n '122,131p' os/unix/fs.rs | sed 's/self\.read_at/reader.read_at/'
+    echo '}'
+  } > "$out/attempt.rs"
+  sed -n '133p' os/unix/fs.rs > "$out/finish.rs"
+  sed -n '135p' sys/io/error/unix.rs > "$out/interrupted.rs"
+
+  # Extract both local functions too. Bind the allocator and the exact-read
+  # method to their proof receivers and give the error constructors names.
+  awk '/^fn reserve_bytes\(/,/^}/' ${../src/artifact.rs} > "$TMPDIR/reserve"
+  awk '/^fn read_file\(/,/^}/' ${../src/artifact.rs} > "$TMPDIR/read"
+  cd "$TMPDIR"
+  sha256sum --check <<'EOF'
+  ec4fc2d8834839c6d76e1c494f8cb6f0815805fe764bb0fa6f718e55bad633b2  reserve
+  ca644295ab3cb58cf7c5f3811fdc4db3e114f06960a8662db8e0bd8510904b01  read
+  EOF
+  {
+    echo '{'
+    sed '1d;$d;s/bytes$/allocator/;s/\.try_reserve_exact(count)/.try_reserve_exact(\&mut bytes, count)/;s/|_| io::ErrorKind::OutOfMemory/alloc_error/' reserve
+    echo '}'
+  } > "$out/reserve.rs"
+  {
+    echo '{'
+    sed '1d;$d;s/|_| io::Error::other("byte range exceeds the address space")/address_error/;s/reserve_bytes(count)/reserve_bytes(allocator, count)/;s/file\.read_exact_at(/exact(file, /' read
+    echo '}'
+  } > "$out/read_file.rs"
+''
