@@ -429,3 +429,25 @@ annotations, comments and blanks.
   The maintained plan keeps its selected ranges independent of mutable
   metadata during editing. [Table driver](../src/artifact/table_driver.rs)
   · [Native pointer harness](../proof/object_elf.rs)
+
+### Current simplification target
+
+The effect-driver pass removed 115 lines from direct editing and publication.
+The shared macros added 92 lines and shared file identity added 33. The
+composition proof still describes several guarantees by numeric event position.
+The measured 15-line increase in standalone proofs and harnesses excludes
+annotations embedded in the implementation. The combined proof footprint and
+the four-digit reduction target remain open.
+[Macros](../src/proof_macros.rs) · [Composition](../proof/lib.rs)
+
+Start with native spawn through public completion. A successful spawn establishes
+one child identity, its signal target and its admission decision. Use that same
+fact through supervision, release and the public report. The current ghost
+`Spawned` stage copies these facts into `Observation` and `reported` interprets
+them again. A complete rewrite removes that duplication while preserving the
+independent laws for protection and hook ordering, authority to signal and
+reap, and the original errors and wait word. Measure implementation, embedded
+annotations and harnesses across the full slice. The thin-archive projection
+remains a separate item in the verification inventory.
+[Launch model](../src/process/launch.rs) · [Native handoff](../src/process.rs)
+· [Open proof obligations](./verification.md#open-work-by-owner)
