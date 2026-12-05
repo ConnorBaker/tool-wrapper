@@ -453,7 +453,9 @@ with contracts grew by 8 physical lines in total. The standalone PID
 proof and composition changes removed 62 proof lines. This leaves the
 implementation and proof 54 lines shorter. The existing Rust and Python
 fixtures grew by 26 lines to check the actual adapter, for a 28-line
-reduction including those fixtures.
+reduction including those fixtures. The follow-up for Rust's error
+channel and pre-exec exit added 21 fixture lines, for 7 fewer lines in the
+combined source, proof and fixtures across both changes.
 
 The thin-archive projection remains in the verification inventory.
 The candidate law selects the first physical occurrence of each raw name
@@ -462,5 +464,34 @@ recursive projection with this law would simplify the model. The
 proof savings depend on how much of the loop's existing correspondence
 can be reused. Exact positioned read failures are a separate coverage
 obligation.
+
+### Larger reductions
+
+The published tujob and CUDA wrapper revisions use supervision, and CUDA
+uses direct editing. Both dependency graphs leave the `publish` feature
+disabled. Staged publication accounts for about 1,240 physical lines,
+including its proof, tests and example. Retiring it would remove the
+application's distinct atomic-installation and durability semantics.
+[Tujob `ed425eab`](https://github.com/ConnorBaker/nix-tujob/tree/ed425eab)
+· [CUDA wrappers `2185009d`](https://github.com/ConnorBaker/nixpkgs/tree/2185009dd68f/pkgs/development/cuda-modules/wrapper)
+· [Publication law](./design.md#domain-laws)
+
+Sharing more of direct editing and staged publication has a much smaller
+footprint. Gate calls, related postconditions and outcome tags account for
+86 lines before any replacement. The gate, metadata and effect declarations
+are already shared. Direct edit needs version comparison before unlink.
+Staged publication needs file sync, rename onto the approved destination
+and directory sync. The estimated saving from the remaining common
+clauses is 10–40 lines. [Direct edit](../src/files/direct.rs)
+· [Staged publication](../src/output/publication.rs)
+
+Two other scope reductions are possible. The Clang configuration example
+uses the file-relative response policy and grammar hooks. The two consumers
+use working-directory resolution. Removing the file-relative capability
+would remove 324 example and fixture lines and an estimated 80–140 library
+and proof lines. Removing the unused known-hash parsing and exact blanking
+API would remove an estimated 90–110 library and proof lines and 38 test
+lines. The broad Nix store hash scanner is in use. [Response policy](../src/response.rs)
+· [Clang example](../examples/rewrite-clang-config.rs) · [Hash API](../src/nix_store.rs)
 [Launch model](../src/process/launch.rs) · [Native handoff](../src/process.rs)
 · [Open proof obligations](./verification.md#open-work-by-owner)
