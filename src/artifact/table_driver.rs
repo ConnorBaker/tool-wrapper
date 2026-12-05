@@ -92,24 +92,19 @@ pub(super) open spec fn policy_visit<'a,S:Start<'a>>(start:S, calls:Seq<Request>
     } else { None }
 }
 
-pub(super) open spec fn admission<'a, S: Start<'a>>(start: S) -> Result<ObservedTables<'a, S>, S::Error> {
-    if start.size() < 64 { Err(S::diagnostic(Rejection::Malformed)) }
-    else { match start.identified() {
-        Err(error) => Err(error),
-        Ok(h) => if h.version.version == 0 { Err(S::diagnostic(Rejection::Malformed)) }
-        else if h.version.version != 1 && !start.policy(h.version) {
-            Err(S::diagnostic(Rejection::UnsupportedVersion))
-        } else { inspect(&h.source, h.declared) },
-    } }
-}
-
-pub(super) open spec fn admission_reads<'a, S: Start<'a>>(start: S) -> Seq<Request> {
-    if start.size() < 64 { Seq::empty() } else {
-        let header = seq![(0u64, 64u64)];
+pub(super) open spec fn admission<'a, S: Start<'a>>(start: S) -> (Result<ObservedTables<'a, S>, S::Error>, Seq<Request>) {
+    let header = seq![(0u64,64u64)];
+    let malformed = Err(S::diagnostic(Rejection::Malformed));
+    if start.size() < 64 { (malformed,Seq::empty()) } else {
         match start.identified() {
-            Ok(h) if h.version.version == 1 || h.version.version > 1 && start.policy(h.version) =>
-                through(&h.source, inspection(&h.source, h.declared).1, header),
-            _ => header,
+            Err(e) => (Err(e),header),
+            Ok(h) if h.version.version == 0 => (malformed,header),
+            Ok(h) if h.version.version != 1 && !start.policy(h.version) =>
+                (Err(S::diagnostic(Rejection::UnsupportedVersion)),header),
+            Ok(h) => {
+                let (value,reached) = inspection(&h.source,h.declared);
+                (value,through(&h.source,reached,header))
+            },
         }
     }
 }
@@ -120,7 +115,7 @@ pub(super) open spec fn admission_reads<'a, S: Start<'a>>(start: S) -> Seq<Reque
     requires start.ready(old(state)), old(state).calls() == Seq::empty(), old(state).terminal() is None,
         old(visit)@ is None,
     ensures start.ready(final(state)), final(visit)@ == policy_visit(start,final(state).calls(),final(state).terminal()),
-        refines(admission(start), admission_reads(start), r,
+        refines(admission(start).0, admission(start).1, r,
         final(state).calls(), final(state).terminal(), |e| S::Observed::read_failure(e)),
 ))]
 pub(super) fn admit<'a, S: Start<'a>>(

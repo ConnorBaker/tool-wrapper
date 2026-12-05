@@ -1079,7 +1079,7 @@ fn impossible_tables<S: super::elf::Source, R: super::elf::ObjectRow>(
     _: &S,
     _: &[u8],
     _: super::elf::Tables<'_, R>,
-) -> Result<super::elf::Layout, S::Error> {
+) -> Result<super::elf::Plan, S::Error> {
     panic!("impossible section tables reached projection")
 }
 #[kani::proof]

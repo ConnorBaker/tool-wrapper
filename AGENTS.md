@@ -4,6 +4,8 @@ Start a behavior change with its [domain law](docs/design.md#denotational-design
 
 For pure operations, state an independent value or algebraic law. For effectful operations, state which reports, changes of state and observable prefixes are permitted under named environmental assumptions. Show how each native observation establishes a fact needed by the law. Keep a trace when its order, identity or intermediate effects are observable. An equivalent copy of the implementation or a count of passing checks cannot serve as its correctness criterion.
 
+Give facts one semantic representation. Derive each required view from it. When execution needs another representation, identify the operation it serves and prove its correspondence where it is built, so downstream proofs can use the domain law directly.
+
 When a law or its scope changes, update the [verification inventory](docs/verification.md#work-status-and-next-steps). Link its production refinement and the check that distinguishes an incorrect implementation. Record unresolved obligations and external assumptions there so future work starts from the current contract.
 
 ## Local workspace housekeeping

@@ -277,6 +277,8 @@ pub fn is_elf(output: &Artifact<'_>) -> io::Result<bool> {
 /// section-name string table. Validation covers table coordinates, section
 /// names and storage ranges. An overlap involving a selected section or a
 /// matching compressed file-backed section fails before the first callback.
+/// After admission, the planner checks header ranges, then visits the rows in
+/// section-table order. The first row failure takes precedence over an overlap.
 /// A payload read or write failure returns the original error. The length and
 /// earlier disjoint edits survive. A failed buffered write can apply a prefix
 /// of the attempted section on a backing store with ordinary buffered file
@@ -306,12 +308,12 @@ pub fn edit_elf_sections_with_versions(
 ) -> io::Result<bool> {
     output.check_edit_mode()?;
     let mut editor = SectionEditor { output, update };
-    let layout = {
+    let plan = {
         let cache = object_elf::Cache::default();
         let tables = object_elf::tables(editor.output, &cache, accept_additional_version);
         elf::prepare(&editor, name, tables)
     };
-    sections::edit(&mut editor, layout)
+    sections::edit(&mut editor, plan)
 }
 
 struct SectionEditor<'a, 'b, F> {

@@ -450,6 +450,11 @@ using the same initial byte image for both effect adapters. Metadata
 rejection returns that error and leaves the payload adapter unchanged.
 Replacing the admission error or attempting a payload read after rejection
 each fails a postcondition.
+The planner interprets the borrowed rows once. The ordered callback ranges
+are the selected projection of the declared regions. The plan carries bounds
+and pairwise disjointness into the callback proof. Header ranges are checked
+first, then rows in table order, then overlaps. A native test distinguishes
+the first compressed match from a later invalid name.
 Native `OnceCell` ownership, typed reference identity, and refinement of the
 two native adapters to the shared image remain open.
 [Editor composition](../proof/elf_wire_admission.rs) · [Exact effects](../proof/elf_exact_read.rs) · [Interaction trees](https://arxiv.org/abs/1906.00046)
@@ -832,12 +837,12 @@ minimum stack size. [Edit precondition](../src/byte_edits.rs)
     interpretation of concrete ELF bytes. [Object adapter](../src/artifact/object_elf.rs)
     [Edit policy](../src/artifact/elf.rs) [Callback proof](../src/artifact/sections.rs)
     [Dependency harnesses](../proof/object_elf.rs) [Native fixtures](../src/tests.rs)
-    For one invocation, three arbitrary budgets give the number of successful
-    reservations in the decoded-section, occupied-region, and selected-range
-    vectors. Each successful reservation is followed by one append. Given
-    these budgets and the typed row observations, the model determines the
-    exact first preflight error. Such an error leaves the modeled edits,
-    callbacks and writes untouched. After preflight succeeds, an error must
+    For one invocation, two budgets give the number of successful
+    reservations for the overlap workspace and the callback plan. Each
+    successful reservation is followed by one append. The typed row
+    observations and these budgets determine the exact first preflight error.
+    Such an error leaves the modeled edits, callbacks and writes untouched.
+    After preflight succeeds, an error must
     match a recorded payload I/O failure. The allocator and the underlying
     reader determine the observations for a real invocation.
     [Reservation model](../src/artifact/elf.rs) · [Earlier allocation experiment](./simplification.md#measured-alternatives)

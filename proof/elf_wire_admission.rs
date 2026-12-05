@@ -242,9 +242,8 @@ impl<'a, R: AdmissionImage<'a>> Start<'a> for Initial<R> {
 spec fn admission_effect<'a, R: AdmissionImage<'a>>(
     data: R, result: Result<Tables<'a, WireRow>, Error>, calls: Seq<Request>, terminal: Terminal,
 ) -> bool {
-    let start = Initial { data };
-    table_driver::refines(table_driver::admission(start), table_driver::admission_reads(start),
-        result, calls, terminal, |error: Error| wire::read_failure(error))
+    let (expected, requests) = table_driver::admission(Initial { data });
+    table_driver::refines(expected, requests, result, calls, terminal, |error: Error| wire::read_failure(error))
 }
 
 fn admitted_image<'a, R: AdmissionImage<'a>>(data: R, state: &mut R::State,
@@ -462,7 +461,7 @@ fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator,
         old(io).visits().len() == 0, old(io).payload() is Ready, old(visit)@ is None,
     ensures ({
         let (result, metadata) = run;
-        let planned = editor::plan(old(io),editor::layout(old(io),name@,metadata@));
+        let planned = editor::plan(old(io),name@,metadata@);
         &&& admission_effect(data,metadata@,final(state).calls@,final(state).terminal@)
         &&& final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls@,final(state).terminal@)
         &&& data.ready(allowed(data),final(state))
@@ -472,8 +471,8 @@ fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator,
 {
     let tables = admitted_file(data,state,visit);
     let ghost observed = tables;
-    let layout = editor::prepare(&*io,name,tables);
-    let result = sections::edit(io,layout);
+    let plan = editor::prepare(&*io,name,tables);
+    let result = sections::edit(io,plan);
     (result,Ghost(observed))
 }
 

@@ -125,19 +125,20 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).visits().len() == 0, old(io).payload() is Ready,
-    ensures edited(old(io), final(io), elf::plan(old(io),elf::layout_result(projected)), r),
+        projected matches Ok(p) ==> elf::fits(p@,old(io).image().len()) && elf::disjoint(p@),
+    ensures edited(old(io), final(io), elf::meaning(projected), r),
 ))]
 pub(super) fn edit<E: Edits>(
     io: &mut E,
-    projected: Result<elf::Layout, E::Error>,
+    projected: Result<elf::Plan, E::Error>,
 ) -> Result<bool, E::Error> {
-    let layout = projected?;
-    let ranges = elf::editable_ranges(io, &layout)?;
+    let plan = projected?;
+    let ranges = plan.ranges();
     let mut i = 0;
     let mut changed = false;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant elf::plan(old(io),elf::layout_result(projected)) == Ok(ranges@),
-            layout@.rejection(old(io)) is None, layout@.ranges() == ranges@, elf::within(ranges@,old(io).image().len()),
+        invariant elf::meaning(projected) == Ok(ranges@),
+            elf::fits(ranges@,old(io).image().len()), elf::disjoint(ranges@),
             io.payload() is Ready, io.buffered() == old(io).buffered(),
             edit_image(old(io).image(), io.image(), io.visits(), i as int), old(io).payload_io_available() ==> io.payload_io_available(),
             i == io.visits().len(), follows(io.visits(), ranges@),
@@ -158,7 +159,7 @@ pub(super) fn edit<E: Edits>(
         } else {
             Ok(())
         };
-        proof! { elf::callbacks::after_section(old(io), layout@, ranges@, before, io.image(), io.visits(), io.buffered(), written); }
+        proof! { elf::callbacks::after_section(old(io), ranges@, before, io.image(), io.visits(), io.buffered(), written); }
         written?;
         changed |= edit;
         i += 1;

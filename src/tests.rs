@@ -420,6 +420,21 @@ fn elf_checks_name_table_and_selected_section_storage_before_editing() {
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     assert_eq!(&elf[first..], b"ab");
 
+    // The first failed row determines the diagnostic before any payload visit.
+    payload(&mut elf, 2, 1, compressed, first);
+    payload(&mut elf, 3, strings.len() as u32, 0, first + 1);
+    let before = elf.clone();
+    assert_eq!(
+        reject_elf(&mut elf, b".edit", "called editor after a failed row").kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        reject_elf(&mut elf, b".other", "called editor after a bad name").kind(),
+        ErrorKind::Other
+    );
+    assert_eq!(elf, before);
+    payload(&mut elf, 2, 1, 0, first);
+
     payload(&mut elf, 3, 7, compressed, first + 1);
     let changed = edit_elf_sections(&mut Artifact::Bytes(&mut elf), b".edit", |bytes| {
         bytes[0] = b'z';

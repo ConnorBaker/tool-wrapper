@@ -53,6 +53,15 @@ compressed file-backed section is rejected. After layout validation the
 editor visits the matching file-backed rows in their original order.
 [Object adapter](../src/artifact/object_elf.rs) · [Verification inventory](verification.md#artifact-layout-and-byte-transforms)
 
+The edit plan is the sequence of matching file ranges in section-table
+order, including empty ranges. Every file-backed range must fit in the
+image. A nonempty selected range must be disjoint from each other nonempty
+section and from the ELF and table headers. Two unselected ranges may
+overlap. Validation finishes before payload I/O or callbacks. After table
+admission, validate the header ranges, then interpret and check each row in
+table order. The first failed observation or reservation ends planning.
+Check for overlaps after collecting the ranges.
+
 A structurally admissible image has the ELF64 little-endian identification
 with the current identification version, an accepted file version, an ELF
 header of at least 64 bytes, and a section table whose first row is

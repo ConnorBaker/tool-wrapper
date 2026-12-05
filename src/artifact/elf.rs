@@ -21,15 +21,15 @@ pub(super) struct Tables<'a, R> {
     pub names: &'a [u8],
 }
 
-pub(super) struct Layout {
-    headers: Headers,
-    sections: Vec<Section>,
-}
+type Extent = (u64, u64);
 
-pub(super) struct Section {
-    pub range: Option<(u64, u64)>,
-    pub matches: bool,
-    pub compressed: bool,
+pub(super) struct Plan(Vec<Extent>);
+
+impl Plan {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@,))]
+    pub(super) fn ranges(&self) -> &[Extent] {
+        &self.0
+    }
 }
 
 pub(super) enum Fault {
@@ -107,319 +107,247 @@ proof_trait! {
 }
 
 verus! {
-    spec fn selection(row: Section) -> Option<(u64,u64)> { if row.matches { row.range } else { None } }
-
-    spec fn selected(rows: Seq<Section>, n: nat) -> Seq<(u64,u64)> {
-        rows.take(n as int).filter_map(|r| selection(r))
+    spec fn then<T,U,E>(value: Result<T,E>, next: spec_fn(T) -> Result<U,E>) -> Result<U,E> {
+        match value { Ok(value) => next(value), Err(e) => Err(e) }
     }
 
-    pub(super) open spec fn layout<S: Source, R: ObjectRow>(source: &S, target: Seq<u8>,
-        admitted: Result<Tables<'_, R>, S::Error>,
-    ) -> Result<LayoutView, S::Error> {
-        match admitted {
-            Err(e) => Err(e),
-            Ok(t) => match t.project(source,target,t.rows.len() as nat) {
-                Err(e) => Err(e),
-                Ok(rows) => Ok(LayoutView { headers:t.headers, sections:rows }),
-            },
-        }
+    impl View for Plan {
+        type V = Seq<Extent>;
+        closed spec fn view(&self) -> Self::V { self.0@ }
     }
 
-    pub(super) open spec fn layout_result<E>(projected: Result<Layout,E>) -> Result<LayoutView,E> {
-        match projected { Err(e) => Err(e), Ok(l) => Ok(l@) }
+    pub(super) open spec fn meaning<E>(result: Result<Plan,E>) -> Result<Seq<Extent>,E> {
+        match result { Ok(plan) => Ok(plan@), Err(e) => Err(e) }
     }
 
-    pub(super) open spec fn plan<S: Source>(source: &S, projected: Result<LayoutView,S::Error>) -> Result<Seq<(u64,u64)>, S::Error> {
-        match projected {
-            Err(e) => Err(e),
-            Ok(l) => match l.rejection(source) { Some(e) => Err(e), None => Ok(l.ranges()) },
-        }
+    spec fn take_region(region: Region) -> Option<Extent> {
+        if region.edit { Some((region.start, (region.end - region.start) as u64)) } else { None }
     }
 
-    impl<R: ObjectRow> Tables<'_,R> {
-        pub(super) open spec fn project<S: Source>(&self, source: &S, target: Seq<u8>, n: nat)
-            -> Result<Seq<Section>,S::Error>
-            decreases n,
-        {
-            if n == 0 { Ok(Seq::empty()) } else {
-                match self.project(source,target,(n-1) as nat) {
-                    Err(e) => Err(e),
-                    Ok(rows) => match self.rows@[n-1].observation(self.names@) {
-                        Err(()) => Err(S::diagnostic(Fault::Malformed)),
-                        Ok(None) => Ok(rows),
-                        Ok(Some((name,range,compressed))) => if rows.len() < source.budget::<Section>() {
-                            Ok(rows.push(Section { range, matches:name == target, compressed }))
-                        } else { Err(S::allocation_error()) },
-                    },
-                }
-            }
-        }
-        proof fn first_error<S: Source>(&self, source: &S, target: Seq<u8>, i: nat, n: nat)
-            requires i <= n <= self.rows.len(),
-            ensures self.project(source,target,i) matches Err(e) ==> self.project(source,target,n) == Err(e),
-            decreases n-i,
-        {
-            if i < n { self.first_error(source,target,i,(n-1) as nat); }
-        }
-    }
-}
+    spec fn selection(regions: Seq<Region>) -> Seq<Extent> { regions.filter_map(|r| take_region(r)) }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures layout_result(r) == layout(source,target@,admitted),
-))]
-pub(super) fn prepare<S: Source, R: ObjectRow>(
-    source: &S,
-    target: &[u8],
-    admitted: Result<Tables<'_, R>, S::Error>,
-) -> Result<Layout, S::Error> {
-    project(source, target, admitted?)
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures layout_result(r) == layout(source,target@,Ok(table)),
-))]
-pub(super) fn project<S: Source, R: ObjectRow>(
-    source: &S,
-    target: &[u8],
-    table: Tables<'_, R>,
-) -> Result<Layout, S::Error> {
-    let mut sections = Vec::new();
-    let mut i = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= table.rows.len(),
-            table.project(source,target@,i as nat) == Ok(sections@),
-        decreases table.rows.len() - i,
-    ))]
-    while i < table.rows.len() {
-        proof! { table.first_error(source, target@, (i+1) as nat, table.rows.len() as nat); }
-        match table.rows[i].read(table.names) {
-            Err(()) => return Err(source.error(Fault::Malformed)),
-            Ok(Some(row)) => {
-                source.reserve(&mut sections)?;
-                sections.push(Section {
-                    matches: crate::bytes::equal(row.name, target),
-                    range: row.range,
-                    compressed: row.compressed,
-                });
-            }
-            Ok(None) => {}
-        }
-        i += 1;
-    }
-    Ok(Layout {
-        headers: table.headers,
-        sections,
-    })
-}
-
-verus! {
-    pub(super) open spec fn nonempty(regions: Seq<Region>) -> bool {
-        forall|i:int| 0 <= i < regions.len() ==> (#[trigger] regions[i]).start < regions[i].end
+    pub(super) open spec fn fits(ranges: Seq<Extent>, size: nat) -> bool {
+        forall|i:int| 0 <= i < ranges.len() ==> (#[trigger] ranges[i]).0 as int + ranges[i].1 <= size
     }
 
-    pub(super) open spec fn no_edits(regions: Seq<Region>) -> bool {
+    pub(super) open spec fn disjoint(ranges: Seq<Extent>) -> bool {
+        forall|i:int,j:int| 0 <= i < j < ranges.len() && (#[trigger] ranges[i]).1 > 0 && (#[trigger] ranges[j]).1 > 0 ==>
+            ranges[i].0 as int + ranges[i].1 <= ranges[j].0 || ranges[j].0 as int + ranges[j].1 <= ranges[i].0
+    }
+
+    spec fn overlaps(a: Region, b: Region) -> bool {
+        a.start < a.end && b.start < b.end && a.end > b.start && b.end > a.start
+    }
+
+    spec fn isolated(regions: Seq<Region>) -> bool {
+        forall|i:int,j:int| 0 <= i < j < regions.len() && ((#[trigger] regions[i]).edit || (#[trigger] regions[j]).edit) ==>
+            !overlaps(regions[i],regions[j])
+    }
+
+    spec fn unselected(regions: Seq<Region>) -> bool {
         forall|i:int| 0 <= i < regions.len() ==> !(#[trigger] regions[i]).edit
     }
 
-    pub(super) open spec fn within(ranges: Seq<(u64,u64)>, len: nat) -> bool {
-        forall|i:int| 0 <= i < ranges.len() ==> (#[trigger] ranges[i]).0 as int + ranges[i].1 <= len
+    spec fn record<S: Source>(source: &S, regions: Seq<Region>, range: Extent, edit: bool)
+        -> Result<Seq<Region>,S::Error>
+    {
+        let (start,len) = range;
+        if start as int + len > source.image().len() { Err(S::diagnostic(Fault::Malformed)) }
+        else if len == 0 && !edit { Ok(regions) }
+        else if regions.len() >= source.budget::<Region>() || edit && selection(regions).len() >= source.budget::<Extent>() {
+            Err(S::allocation_error())
+        } else { Ok(regions.push(Region { start, end: (start + len) as u64, edit })) }
     }
 
-    pub(super) open spec fn isolated(regions: Seq<Region>) -> bool {
-        forall|i:int,j:int| 0 <= i < j < regions.len() && ((#[trigger] regions[i]).edit || (#[trigger] regions[j]).edit) ==>
-            regions[i].end <= regions[j].start || regions[j].end <= regions[i].start
-    }
-
-    pub(super) open spec fn add(regions: Seq<Region>, range: (u64,u64), edit: bool) -> Seq<Region> {
-        if range.1 == 0 { regions }
-        else { regions.push(Region { start: range.0, end: (range.0 + range.1) as u64, edit }) }
-    }
-
-    spec fn first<E>(a: Option<E>, b: Option<E>) -> Option<E> { if a is Some { a } else { b } }
-
-    spec fn region_error<S: Source>(s: &S, count: nat, range: (u64,u64)) -> Option<S::Error> {
-        if range.0 as int + range.1 > s.image().len() { Some(S::diagnostic(Fault::Malformed)) }
-        else if range.1 != 0 && count >= s.budget::<Region>() { Some(S::allocation_error()) }
-        else { None }
-    }
-
-    pub(super) struct LayoutView {
-        pub headers: Headers,
-        pub sections: Seq<Section>,
-    }
-
-    impl View for Layout {
-        type V = LayoutView;
-        closed spec fn view(&self) -> Self::V { LayoutView { headers: self.headers, sections: self.sections@ } }
-    }
-
-    impl LayoutView {
-        closed spec fn structural(&self) -> Seq<Region> {
-            add(add(add(Seq::empty(), (0u64,self.headers.header_size),false), self.headers.section_headers,false),self.headers.program_headers,false)
+    spec fn start<S: Source>(source: &S, h: Headers) -> Result<Seq<Region>,S::Error> {
+        if h.size != source.image().len() { Err(S::diagnostic(Fault::Malformed)) } else {
+            let head = record(source,Seq::empty(),(0u64,h.header_size),false);
+            let sections = then(head,|rs| record(source,rs,h.section_headers,false));
+            then(sections,|rs| record(source,rs,h.program_headers,false))
         }
-        closed spec fn occupied(&self, n: nat) -> Seq<Region>
+    }
+
+    impl<R: ObjectRow> Tables<'_, R> {
+        spec fn collect<S: Source>(&self, source: &S, target: Seq<u8>, n: nat) -> Result<Seq<Region>,S::Error>
             decreases n,
         {
-            if n == 0 { self.structural() } else {
-                let prev = self.occupied((n-1) as nat);
-                let row = self.sections[n-1];
-                match row.range { None => prev, Some(range) => add(prev,range,row.matches) }
-            }
-        }
-        pub(super) closed spec fn ranges(&self) -> Seq<(u64,u64)> {
-            selected(self.sections,self.sections.len())
-        }
-        closed spec fn fault<S: Source>(&self, source: &S, n: nat) -> Option<S::Error>
-            decreases n,
-        {
-            if n == 0 {
-                let a = (0u64,self.headers.header_size);
-                let b = self.headers.section_headers;
-                let prefix = add(Seq::empty(),a,false);
-                if self.headers.size != source.image().len() { Some(S::diagnostic(Fault::Malformed)) }
-                else { first(region_error(source,0,a), first(region_error(source,prefix.len(),b),
-                    region_error(source,add(prefix,b,false).len(),self.headers.program_headers))) }
-            } else {
-                let prior = (n-1) as nat;
-                let row = self.sections[n-1];
-                first(self.fault(source,prior), match row.range {
-                    None => None,
-                    Some(range) if row.matches && row.compressed => Some(S::diagnostic(Fault::Compressed)),
-                    Some(range) => first(region_error(source,self.occupied(prior).len(),range),
-                        if row.matches && selected(self.sections,prior).len() >= source.budget::<(u64,u64)>() {
-                            Some(S::allocation_error())
-                        } else { None }),
+            if n == 0 { start(source,self.headers) }
+            else { then(self.collect(source,target,(n-1) as nat),|rs|
+                match self.rows@[n-1].observation(self.names@) {
+                    Err(()) => Err(S::diagnostic(Fault::Malformed)),
+                    Ok(Some((name,Some(range),compressed))) =>
+                        if name == target && compressed { Err(S::diagnostic(Fault::Compressed)) }
+                        else { record(source,rs,range,name == target) },
+                    _ => Ok(rs),
                 })
             }
         }
-        pub(super) closed spec fn rejection<S: Source>(&self, source: &S) -> Option<S::Error> {
-            let n = self.sections.len();
-            first(self.fault(source,n), if isolated(self.occupied(n)) { None } else { Some(S::diagnostic(Fault::Malformed)) })
-        }
-        proof fn prefix<S: Source>(&self, source: &S, first: nat, last: nat)
-            requires first <= last <= self.sections.len(),
-            ensures self.fault(source,first) is Some ==> self.fault(source,last) == self.fault(source,first),
-                self.occupied(first).len() <= self.occupied(last).len(),
-                forall|i:int| 0 <= i < self.occupied(first).len() ==>
-                    #[trigger] self.occupied(first)[i] == self.occupied(last)[i],
+        proof fn first_error<S: Source>(&self, source: &S, target: Seq<u8>, first: nat, last: nat)
+            requires first <= last <= self.rows.len(),
+            ensures self.collect(source,target,first) matches Err(e) ==> self.collect(source,target,last) == Err(e),
             decreases last-first,
         {
-            if first < last { self.prefix(source,first,(last-1) as nat); }
+            if first < last { self.first_error(source,target,first,(last-1) as nat); }
         }
 
-        /// Each selected nonempty file range is separate from every other
-        /// nonempty file-backed section, including the section-name table.
-        pub(super) proof fn distinct_sections<S: Source>(&self, source: &S, i: nat, j: nat)
-            requires self.rejection(source) is None, i != j,
-                i < self.sections.len(), j < self.sections.len(),
-                self.sections[i as int].matches,
-                self.sections[i as int].range matches Some((_, len)) && len > 0,
-                self.sections[j as int].range matches Some((_, len)) && len > 0,
-            ensures ({
-                let a = self.sections[i as int].range->Some_0;
-                let b = self.sections[j as int].range->Some_0;
-                a.0 as int + a.1 <= b.0 || b.0 as int + b.1 <= a.0
-            }),
-        {
-            let n = self.sections.len();
-            let a = self.occupied(i).len() as int;
-            let b = self.occupied(j).len() as int;
-            self.prefix(source,i+1,n);
-            self.prefix(source,j+1,n);
-            if i < j { self.prefix(source,i+1,j); } else { self.prefix(source,j+1,i); }
-            assert(self.occupied(n)[a] == self.occupied(i+1)[a]);
-            assert(self.occupied(n)[b] == self.occupied(j+1)[b]);
-            assert(a != b);
-            self.prefix(source,0,n);
+        pub(super) closed spec fn plan<S: Source>(&self, source: &S, target: Seq<u8>) -> Result<Seq<Extent>, S::Error> {
+            then(self.collect(source,target,self.rows.len() as nat), |regions: Seq<Region>|
+                if isolated(regions) { Ok(selection(regions)) } else { Err(S::diagnostic(Fault::Malformed)) })
+        }
+    }
+
+    pub(super) open spec fn plan<S: Source, R: ObjectRow>(source: &S, target: Seq<u8>,
+        admitted: Result<Tables<'_, R>, S::Error>,
+    ) -> Result<Seq<Extent>, S::Error> {
+        match admitted { Ok(t) => t.plan(source,target), Err(e) => Err(e) }
+    }
+
+    /// The callback order is the order of the selected occurrences in the plan.
+    proof fn selected_at(regions: Seq<Region>, n: nat, i: int) -> (j: nat)
+        requires n <= regions.len(), 0 <= i < selection(regions.take(n as int)).len(),
+        ensures j < n, take_region(regions[j as int]) == Some(selection(regions.take(n as int))[i]),
+            selection(regions.take(j as int)).len() == i,
+        decreases n,
+    {
+        if n == 0 { 0 } else {
+            let prior = (n-1) as nat;
+            regions.lemma_filter_map_take_succ(|r| take_region(r), prior as int);
+            if i < selection(regions.take(prior as int)).len() {
+                selected_at(regions,prior,i)
+            } else { prior }
+        }
+    }
+
+    proof fn disjoint_targets(regions: Seq<Region>, targets: Seq<Extent>)
+        requires isolated(regions), targets == selection(regions),
+            forall|i:int| 0 <= i < regions.len() ==> (#[trigger] regions[i]).start <= regions[i].end,
+        ensures disjoint(targets),
+    {
+        assert(regions.take(regions.len() as int) =~= regions);
+        assert forall|i:int,j:int| 0 <= i < j < targets.len() && (#[trigger] targets[i]).1 > 0 &&
+            (#[trigger] targets[j]).1 > 0 implies
+            targets[i].0 as int + targets[i].1 <= targets[j].0 || targets[j].0 as int + targets[j].1 <= targets[i].0 by {
+            let a = selected_at(regions,regions.len(),i) as int;
+            let b = selected_at(regions,regions.len(),j) as int;
+            assert(a != b && !overlaps(regions[a],regions[b]));
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures source.image().len() <= u64::MAX,
-        match region_error(source,old(regions).len() as nat,(offset,size)) {
-            None => r is Ok && offset as int + size <= source.image().len() &&
-                final(regions)@ == add(old(regions)@,(offset,size),edit),
-            Some(e) => r == Err(e),
-        },
+    requires old(targets)@ == selection(old(regions)@), fits(old(targets)@,source.image().len()),
+        old(targets).len() == 0 ==> unselected(old(regions)@),
+        forall|i:int| 0 <= i < old(regions).len() ==> (#[trigger] old(regions)@[i]).start <= old(regions)@[i].end,
+    ensures match record(source,old(regions)@,(offset,size),edit) {
+        Err(e) => r == Err(e),
+        Ok(planned) => r is Ok && planned == final(regions)@ && final(targets)@ == selection(planned) &&
+            fits(final(targets)@,source.image().len()) &&
+            (final(targets).len() == 0 ==> unselected(planned)) &&
+            forall|i:int| 0 <= i < final(regions).len() ==> (#[trigger] final(regions)@[i]).start <= final(regions)@[i].end,
+    },
 ))]
-fn occupy<S: Source>(
+fn append<S: Source>(
     source: &S,
     regions: &mut Vec<Region>,
-    (offset, size): (u64, u64),
+    targets: &mut Vec<Extent>,
+    (offset, size): Extent,
     edit: bool,
 ) -> Result<(), S::Error> {
     let Some(end) = range_end(offset, size, source.size()) else {
         return Err(source.error(Fault::Malformed));
     };
-    if size != 0 {
+    if size != 0 || edit {
         source.reserve(regions)?;
         regions.push(Region {
             start: offset,
             end,
             edit,
         });
+        if edit {
+            source.reserve(targets)?;
+            targets.push((offset, size));
+        }
+        proof! {
+            let before = old(regions)@;
+            assert(regions@.take(before.len() as int) =~= before);
+            assert(regions@.take(regions@.len() as int) =~= regions@);
+            regions@.lemma_filter_map_take_succ(|x| take_region(x),before.len() as int);
+        }
     }
     Ok(())
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures match layout@.rejection(source) {
-        Some(e) => r == Err(e),
-        None => r matches Ok(ranges) && ranges@ == layout@.ranges() && within(ranges@,source.image().len()),
-    },
+    ensures meaning(r) == plan(source,target@,admitted),
+        r matches Ok(p) ==> fits(p@,source.image().len()) && disjoint(p@),
 ))]
-pub(super) fn editable_ranges<S: Source>(
+pub(super) fn prepare<S: Source, R: ObjectRow>(
     source: &S,
-    layout: &Layout,
-) -> Result<Vec<(u64, u64)>, S::Error> {
-    let size = source.size();
-    proof! { if layout@.fault(source,0) is Some {
-        layout@.prefix(source,0,layout.sections@.len());
-    }}
-    if layout.headers.size != size {
+    target: &[u8],
+    admitted: Result<Tables<'_, R>, S::Error>,
+) -> Result<Plan, S::Error> {
+    project(source, target, admitted?)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures meaning(r) == plan(source,target@,Ok(table)),
+        r matches Ok(p) ==> fits(p@,source.image().len()) && disjoint(p@),
+))]
+pub(super) fn project<S: Source, R: ObjectRow>(
+    source: &S,
+    target: &[u8],
+    table: Tables<'_, R>,
+) -> Result<Plan, S::Error> {
+    let h = table.headers;
+    let mut regions = Vec::new();
+    let mut targets = Vec::new();
+    proof! { table.first_error(source,target@,0,table.rows.len() as nat); }
+    if h.size != source.size() {
         return Err(source.error(Fault::Malformed));
     }
-    let mut occupied = Vec::new();
-    occupy(
+    append(
         source,
-        &mut occupied,
-        (0, layout.headers.header_size),
+        &mut regions,
+        &mut targets,
+        (0, h.header_size),
         false,
     )?;
-    occupy(source, &mut occupied, layout.headers.section_headers, false)?;
-    occupy(source, &mut occupied, layout.headers.program_headers, false)?;
-    let mut ranges = Vec::new();
+    append(source, &mut regions, &mut targets, h.section_headers, false)?;
+    append(source, &mut regions, &mut targets, h.program_headers, false)?;
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= layout.sections.len(), size == source.image().len(),
-            layout@.fault(source,i as nat) is None,
-            nonempty(occupied@), ranges.len() == 0 ==> no_edits(occupied@), within(ranges@, size as nat),
-            ranges@ == selected(layout.sections@,i as nat), occupied@ == layout@.occupied(i as nat),
-        decreases layout.sections.len()-i,
+        invariant i <= table.rows.len(),
+            table.collect(source,target@,i as nat) == Ok(regions@),
+            targets@ == selection(regions@), fits(targets@,source.image().len()),
+            targets.len() == 0 ==> unselected(regions@),
+            forall|j:int| 0 <= j < regions.len() ==> (#[trigger] regions@[j]).start <= regions@[j].end,
+        decreases table.rows.len() - i,
     ))]
-    while i < layout.sections.len() {
-        proof! { layout.sections@.lemma_filter_map_take_succ(|r| selection(r),i as int); }
-        let row = &layout.sections[i];
-        i += 1;
-        proof! { if layout@.fault(source,i as nat) is Some {
-            layout@.prefix(source,i as nat,layout.sections@.len());
-        }}
-        if let Some(range) = row.range {
-            if row.matches && row.compressed {
+    while i < table.rows.len() {
+        proof! { table.first_error(source,target@,(i+1) as nat,table.rows.len() as nat); }
+        let Ok(row) = table.rows[i].read(table.names) else {
+            return Err(source.error(Fault::Malformed));
+        };
+        if let Some(Row {
+            name,
+            range: Some(range),
+            compressed,
+        }) = row
+        {
+            let edit = crate::bytes::equal(name, target);
+            if edit && compressed {
                 return Err(source.error(Fault::Compressed));
             }
-            occupy(source, &mut occupied, range, row.matches)?;
-            if row.matches {
-                source.reserve(&mut ranges)?;
-                ranges.push(range);
-            }
+            append(source, &mut regions, &mut targets, range, edit)?;
         }
+        i += 1;
     }
-    if !ranges.is_empty() && !isolated_after_sort(&mut occupied) {
+    proof_decl! { let ghost entry = regions@; }
+    if !targets.is_empty() && !isolated_after_sort(&mut regions) {
         return Err(source.error(Fault::Malformed));
     }
-    Ok(ranges)
+    proof! { disjoint_targets(entry,targets@); }
+    Ok(Plan(targets))
 }
 
 verus! {
@@ -452,7 +380,7 @@ verus! {
         ensures isolated(a),
     {
         assert forall|i: int, j: int| 0 <= i < j < a.len() && ((#[trigger] a[i]).edit || (#[trigger] a[j]).edit)
-                implies a[i].end <= a[j].start || a[j].end <= a[i].start by {
+                implies !overlaps(a[i],a[j]) by {
             locate_pair(a, b, i, j);
         }
     }
@@ -464,7 +392,7 @@ fn region_start(region: &Region) -> u64 {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    requires nonempty(old(regions)@),
+    requires forall|i:int| 0 <= i < old(regions).len() ==> (#[trigger] old(regions)@[i]).start <= old(regions)@[i].end,
     ensures ok == isolated(old(regions)@),
 ))]
 fn isolated_after_sort(regions: &mut [Region]) -> bool {
@@ -477,7 +405,7 @@ fn isolated_after_sort(regions: &mut [Region]) -> bool {
             assert(call_ensures(region_start, (&regions@[j],), regions@[j].start));
         }
         assert forall|i: int| 0 <= i < regions.len() implies
-            (#[trigger] regions@[i]).start < regions@[i].end by { occurrence(regions@,input,i); }
+            (#[trigger] regions@[i]).start <= regions@[i].end by { occurrence(regions@,input,i); }
         if isolated(input) { isolation_permuted(regions@,input); }
         if isolated(regions@) { isolation_permuted(input,regions@); }
     }
