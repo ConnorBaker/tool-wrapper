@@ -273,10 +273,19 @@ The cache proof uses one tracked owner and an immutable prefix of filled
 slots. A permitted miss consumes one previously unused interval. This
 gives a generic capacity proof and ties returned slices to the blocks that
 already contain them. The pinned reader supplies the finite request set.
-The native storage calls still supply the `OnceCell` identity and append
-contract. Carrying the same owner through the pinned reader's typed-borrow
-boundary is the remaining composition step.
+The shared read function now connects each byte-reader reply to that
+retained prefix. The native storage calls supply the `OnceCell` identity
+and append contract.
 [Cache history](../proof/elf_metadata_cache.rs) · [Wire admission](../proof/elf_wire_admission.rs)
+
+Verus models ordinary references by value. Its `raw_ptr::SharedReference`
+can carry allocation provenance, and its permissioned cells model
+interior mutation. A proof of the locked casts could use those
+permissions only at the storage and cast boundary. Replacing the
+shipping `OnceCell` with a permissioned representation would also
+require proving the drop of each retained vector and accounting for
+the borrow conversions back to `object`'s Rust references.
+[Verus reference model](https://verus-lang.github.io/verus/guide/reference-types) · [Pointer permissions](https://verus-lang.github.io/verus/verusdoc/vstd/raw_ptr/index.html) · [Cell permissions and destruction](https://verus-lang.github.io/verus/verusdoc/vstd/cell/pcell/struct.PCell.html)
 
 Against `22bdb1eb`, the admission and cache changes add a net 180 Rust
 lines under `src/`, including erased annotations, and 763 under `proof/`.

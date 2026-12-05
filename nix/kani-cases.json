@@ -1,6 +1,7 @@
 {
   "archive::kani_object::object_inline_thin_member_borrows_its_header_name": [],
   "archive::kani_object::object_thin_name_table_borrows_the_encoded_file_offset": [],
+  "artifact::object_elf::kani_proofs::file_backed_typed_elf_reads_share_a_positioned_cache": ["high-offset miss with interior typed borrows"],
   "artifact::object_elf::kani_proofs::native_cache_maps_absolute_file_coordinates": ["cache hit above i64::MAX"],
   "artifact::object_elf::kani_proofs::native_elf_read_retries_and_finishes_the_requested_bytes": ["short read completes after EINTR", "EOF after a partial read", "OS error after a partial read"],
   "artifact::object_elf::kani_proofs::native_metadata_cache_preserves_errno_and_borrowed_offsets": [],

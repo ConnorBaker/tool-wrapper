@@ -80,6 +80,11 @@ the resolved program count, then the program table. The first failed
 observation supplies the result. On success each table is tied to its
 declared file coordinates, and row projection uses that particular name
 table even when another region contains equal bytes.
+Each typed read of one record requests its wire width. A typed slice asks
+for its element count times the wire width at the same offset. A count
+whose byte length cannot be represented is rejected before any byte
+request. On success the typed view starts at the first byte of the
+returned interval.
 [Shared admission and table selection](../src/artifact/table_driver.rs) · [Wire refinement](../proof/elf_wire_admission.rs)
 
 A file-backed metadata inspection denotes a prefix of positioned reads of
@@ -90,9 +95,10 @@ already contained in one successful read issue no positioned read. A
 terminal read failure ends the prefix and the editor returns that original
 error. The standard library retries an interrupted syscall at the same
 position before that logical read can complete.
-There are at most five distinct metadata requests for an image during this
-call. Their coordinates come from the fixed header, section zero, the full
-section and program tables and the selected name table. The cache keeps
+Admission issues at most eight logical byte requests drawn from at most
+five distinct metadata intervals. Their coordinates come from the fixed
+header, section zero, the full section and program tables and the selected
+name table. The cache keeps
 successful blocks in place through the end of the call so later reads
 preserve outstanding borrows. Equal coordinates occupy one slot.
 Rejection before the layout is admitted leaves payload-update callbacks and

@@ -43,6 +43,7 @@ let
     b66d30772f2fc1959d99356e013bc334435bef91a6157f782244ca6e411975cd  read/elf/file.rs
     42eec2c733405b8e50fb48141591ad76c9667173581e6e67e2b0a5348d48ada5  read/elf/section.rs
     9ad01048a772ab526f6d4d27436b9ddeb4ce07ea541bf5f327619d4d076bb92b  read/util.rs
+    a184ec6e27b724e4ad7f93ca8a174efce2057f6878c9f664f19882a2c458ed02  read/read_ref.rs
     11aa14d819cdffea5620e639453276ba826f285018cfce8b079ea0d149d68bc1  elf.rs
     e0f3ae7d66cefccace217bc7e4de02ffd3697c5d66be118f108f283a3fabe6cc  endian.rs
     EOF
@@ -84,6 +85,25 @@ let
     block '767,772p' row_data
     reader=read/util.rs
     block '325,326p' lazy_name
+    reader=read/read_ref.rs
+    { echo '{'; sed -n '70,72p' "$reader" | sed 's/self\.read_bytes_at/self.0.read_bytes_at/'; echo '}'; } > "$out/typed_read_bytes.rs"
+    block '98p' typed_read_at
+    block '123p' typed_read_slice_at
+    # Specialize the size_of and lossless usize-to-u64 conversions, and
+    # represent the POD casts by their input byte borrow and element count.
+    typed() {
+      {
+        echo '{'
+        sed -n "$1" "$reader" | sed \
+          -e 's/mem::size_of::<T>()/WIDTH/g' \
+          -e 's/WIDTH\.try_into().map_err(|_| ())?/WIDTH as u64/' \
+          -e '/\.try_into()/d; s/\.ok_or(())?$/.ok_or(R::overflow())? as u64;/; /\.map_err(|_| ())?;/d' \
+          -e 's/from_bytes(bytes)/Self::cast_one(bytes)/; s/slice_from_bytes(bytes, count)/Self::cast_slice(bytes, count)/'
+        echo '}'
+      } > "$out/$2.rs"
+    }
+    typed '86,89p' typed_read
+    typed '107,114p' typed_read_slice
     reader=endian.rs
     block '218p' little_endian
   '';

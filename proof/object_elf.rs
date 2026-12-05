@@ -514,17 +514,16 @@ fn find_byte(needle: u8, bytes: &[u8]) -> Option<usize> {
 }
 
 // Borrowed-image harnesses must never enter the positioned reader.
-fn unreachable_positioned_cache<F: FnOnce(u64, u64) -> io::Result<Vec<u8>>>(
-    _: &super::Cache,
-    _: u64,
-    _: u64,
-    _: F,
-) -> Result<&[u8], ()> {
+fn unreachable_positioned_cache<'a, 'file: 'a>(
+    _data: super::Metadata<'a, 'file>,
+    _at: u64,
+    _len: u64,
+) -> Result<&'a [u8], ()> {
     panic!("a borrowed ELF image entered the positioned metadata cache")
 }
 
 #[kani::proof]
-#[kani::stub(super::Cache::read, unreachable_positioned_cache)]
+#[kani::stub(super::Metadata::file_bytes_at, unreachable_positioned_cache)]
 #[cfg_attr(target_arch = "x86_64", kani::stub(self::pinned_byte, find_byte))]
 #[kani::unwind(9)]
 fn object_elf64_section_names_and_payloads_borrow_wire_offsets() {
@@ -915,7 +914,7 @@ fn object_elf64_payload_reads_match_wire_extent() {
 }
 
 #[kani::proof]
-#[kani::stub(super::Cache::read, unreachable_positioned_cache)]
+#[kani::stub(super::Metadata::file_bytes_at, unreachable_positioned_cache)]
 #[kani::unwind(7)]
 fn native_tables_from_symbolic_sized_image() {
     let n: u32 = kani::any();
@@ -1004,7 +1003,7 @@ fn impossible_tables<S: super::elf::Source>(
     panic!("impossible section tables reached projection")
 }
 #[kani::proof]
-#[kani::stub(super::Cache::read, unreachable_positioned_cache)]
+#[kani::stub(super::Metadata::file_bytes_at, unreachable_positioned_cache)]
 #[kani::stub(super::elf::project, impossible_tables)]
 #[kani::unwind(7)]
 fn public_rejects_every_image_below_131_bytes() {
@@ -1056,7 +1055,7 @@ fn fail_section_read<'a: 'a, 'file: 'file>(
 // Stop at the first table lookup with a recognizable I/O error. Projection is
 // unreachable on every path, even if header and policy admission succeed.
 #[kani::proof]
-#[kani::stub(super::Cache::read, unreachable_positioned_cache)]
+#[kani::stub(super::Metadata::file_bytes_at, unreachable_positioned_cache)]
 #[kani::stub(<super::Decoded as super::table_driver::Source>::sections, fail_section_read)]
 #[kani::stub(super::elf::project, impossible_tables)]
 #[kani::unwind(7)]
@@ -1107,5 +1106,92 @@ fn public_elf_admission_precedes_table_reads() {
     kani::cover!(
         consulted && !accept && !declared,
         "extension rejected before malformed table"
+    );
+}
+
+thread_local! {
+    static TYPED_HEADER: Cell<*const u8> = const { Cell::new(std::ptr::null()) };
+    static TYPED_WINDOW: Cell<*const u8> = const { Cell::new(std::ptr::null()) };
+    static TYPED_FAULT: Cell<Option<(u64, i32)>> = const { Cell::new(None) };
+}
+
+fn read_typed_metadata(file: &File, at: u64, count: u64) -> io::Result<Vec<u8>> {
+    assert!(file.as_raw_fd() == DESCRIPTOR);
+    if count == 64 {
+        assert!(at == 0 && TYPED_HEADER.get().is_null());
+        let bytes = vec![0; 64];
+        TYPED_HEADER.set(bytes.as_ptr());
+        Ok(bytes)
+    } else if count == 252 {
+        assert!(at == 0 && TYPED_WINDOW.get().is_null());
+        let mut bytes = vec![0; 252];
+        bytes[248..].copy_from_slice(b"xyx\0");
+        TYPED_WINDOW.set(bytes.as_ptr());
+        Ok(bytes)
+    } else {
+        let (expected, errno) = TYPED_FAULT.take().unwrap();
+        assert!(count == 1 && at == expected);
+        Err(io::Error::from_raw_os_error(errno))
+    }
+}
+
+#[kani::proof]
+#[kani::stub(super::super::read_file, read_typed_metadata)]
+#[kani::unwind(7)]
+fn file_backed_typed_elf_reads_share_a_positioned_cache() {
+    use object::elf::ProgramHeader64;
+    let fault_at: u64 = kani::any();
+    kani::assume(fault_at >= 252 && fault_at < u64::MAX);
+    let errno = kani::any();
+    TYPED_FAULT.set(Some((fault_at, errno)));
+    let handle = model_file();
+    let file = super::Artifact::File(super::super::FileArtifact {
+        file: &handle,
+        size: u64::MAX,
+    });
+    let cache = super::Cache::default();
+    let data = super::Metadata {
+        file: &file,
+        cache: &cache,
+    };
+    // The second window overlaps the header and contains the rows and names.
+    // Equal zero-filled rows make pointer displacement observable separately
+    // from byte equality.
+    let header = data.read_at::<FileHeader64<LittleEndian>>(0).unwrap();
+    data.read_bytes_at(0, 252).unwrap();
+    let zero = data.read_at::<SectionHeader64<LittleEndian>>(64).unwrap();
+    let rows = data
+        .read_slice_at::<SectionHeader64<LittleEndian>>(64, 2)
+        .unwrap();
+    let programs = data
+        .read_slice_at::<ProgramHeader64<LittleEndian>>(192, 1)
+        .unwrap();
+    let offset: u8 = kani::any();
+    kani::assume(offset < 3);
+    let name = data
+        .read_bytes_at_until(248 + u64::from(offset)..252, 0)
+        .unwrap();
+    assert!(data.read_bytes_at(fault_at, 1).is_err());
+    assert!(data.read_bytes_at(fault_at, 1).is_err());
+    assert_eq!(
+        cache.result(Ok(())).unwrap_err().raw_os_error(),
+        Some(errno)
+    );
+    let allocation = TYPED_WINDOW.get();
+    assert!(std::ptr::from_ref(header).cast::<u8>() == TYPED_HEADER.get());
+    assert!(allocation != TYPED_HEADER.get());
+    assert!(std::ptr::eq(
+        header,
+        data.read_at::<FileHeader64<LittleEndian>>(0).unwrap()
+    ));
+    assert!(std::ptr::from_ref(zero).cast::<u8>() == allocation.wrapping_add(64));
+    assert!(rows.len() == 2 && std::ptr::eq(zero, &rows[0]));
+    assert!(std::ptr::from_ref(&rows[1]).cast::<u8>() == allocation.wrapping_add(128));
+    assert!(programs.len() == 1 && programs.as_ptr().cast::<u8>() == allocation.wrapping_add(192));
+    assert!(name.as_ptr() == allocation.wrapping_add(248 + usize::from(offset)));
+    assert_eq!(name, &b"xyx"[usize::from(offset)..]);
+    kani::cover!(
+        fault_at > i64::MAX as u64 && offset == 2,
+        "high-offset miss with interior typed borrows"
     );
 }

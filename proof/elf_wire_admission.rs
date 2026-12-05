@@ -2,12 +2,13 @@
 
 use crate::{
     elf::Tables,
-    elf_wire_rows::WireRow,
+    elf_typed_reads::Positioned,
+    elf_wire_rows::{WireRow, word},
     elf_wire_tables::{
-        self as wire, Error, ReadError, Slices, WireTables, declared, header_fields,
+        self as wire, Error, Header, Raw, ReadError, Slices, WireTables, declared, header_fields,
     },
-    metadata_cache::{SLOTS, history},
-    table_driver::{self, ElfHeaderVersion, Identified, Rejection, Start},
+    metadata_cache::{self as cache, history},
+    table_driver::{self, Declared, ElfHeaderVersion, Identified, Rejection, Start},
 };
 use vstd::bytes::{spec_u16_from_le_bytes, spec_u32_from_le_bytes};
 use vstd::prelude::*;
@@ -93,13 +94,6 @@ trait Image<'a>: Slices<'a> {
 
     fn length(self) -> (r: u64) ensures r == self.size();
 
-    fn read_header_at(self, at: u64) -> (r: Result<Candidate<Self>, Error>)
-        requires at == 0, self.size() >= 64,
-        ensures r == match self.errno(0, 64) {
-            Some(errno) => Err(Error::Io(errno)),
-            None => Ok(candidate(self)),
-        };
-
     fn policy(self, fields: ElfHeaderVersion) -> (r: bool)
         requires self.size() >= 64, self.errno(0, 64).is_none(),
             supported(candidate(self).ident), fields == candidate(self).observed.version,
@@ -107,25 +101,58 @@ trait Image<'a>: Slices<'a> {
         ensures r == self.accepts(fields);
 }
 
-struct HeaderRead<R> { image: R, read: Ghost<bool> }
+// Interpret only the fields of the POD view modeled by the locked accessors.
+fn observed_header<'a, R: Image<'a>>(data: R, bytes: &[u8], size: u64) -> (r: Candidate<R>)
+    requires bytes@ == data.image().take(64), bytes.len() == 64, size == data.size(),
+    ensures r == candidate(data),
+{
+    let header = Header {
+        e_phoff: u64::from_le_bytes(word(bytes, 32)),
+        e_shoff: u64::from_le_bytes(word(bytes, 40)),
+        e_phentsize: u16::from_le_bytes(word(bytes, 54)),
+        e_phnum: u16::from_le_bytes(word(bytes, 56)),
+        e_shentsize: u16::from_le_bytes(word(bytes, 58)),
+        e_shnum: u16::from_le_bytes(word(bytes, 60)),
+        e_shstrndx: u16::from_le_bytes(word(bytes, 62)),
+    };
+    Candidate {
+        ident: Ident { magic: u32::from_le_bytes(word(bytes, 0)), class: bytes[4], data: bytes[5], version: bytes[6] },
+        observed: Identified {
+            declared: Declared { file_size: size, header_size: u16::from_le_bytes(word(bytes, 52)) as u64,
+                section_offset: header.e_shoff, direct_sections: header.e_shnum, program_offset: header.e_phoff },
+            source: WireTables { header, data },
+            version: ElfHeaderVersion {
+                file_type: u16::from_le_bytes(word(bytes, 16)), machine: u16::from_le_bytes(word(bytes, 18)),
+                os_abi: bytes[7], abi_version: bytes[8], version: u32::from_le_bytes(word(bytes, 20)),
+            },
+        },
+    }
+}
+
+struct HeaderRead<R> { image: R, reads: Ghost<Seq<table_driver::Request>> }
 
 impl<R> HeaderRead<R> {
     fn read_header_at<'a>(&mut self, at: u64) -> (r: Result<Candidate<R>, Error>)
         where R: Image<'a>
-        requires at == 0, old(self).image.size() >= 64, !old(self).read@,
-        ensures final(self).image == old(self).image, final(self).read@,
+        requires at == 0, old(self).image.size() >= 64, old(self).reads@ == Seq::empty(),
+        ensures final(self).image == old(self).image, final(self).reads@ == seq![(0u64, 64u64)],
             r == match old(self).image.errno(0, 64) {
                 Some(errno) => Err(Error::Io(errno)), None => Ok(candidate(old(self).image)),
             },
     {
-        self.read = Ghost(true);
-        self.image.read_header_at(at)
+        let mut reader = Positioned::<_, 64>(Raw { source: self.image, calls: self.reads });
+        let reply = reader.read_at(at);
+        self.reads = reader.0.calls;
+        proof { assert(self.reads@ =~= seq![(0u64, 64u64)]); }
+        let header = reply?;
+        proof { assert(header.bytes@ =~= self.image.image().take(64)); }
+        Ok(observed_header(self.image, header.bytes, self.image.length()))
     }
 }
 
 fn parse<'a, R: Image<'a>>(data: &mut HeaderRead<R>) -> (r: Result<Candidate<R>, Error>)
-    requires old(data).image.size() >= 64, !old(data).read@,
-    ensures final(data).image == old(data).image, final(data).read@,
+    requires old(data).image.size() >= 64, old(data).reads@ == Seq::empty(),
+    ensures final(data).image == old(data).image, final(data).reads@ == seq![(0u64, 64u64)],
         r == if let Some(errno) = old(data).image.errno(0, 64) { Err(Error::Io(errno)) }
         else {
             let h = candidate(old(data).image);
@@ -172,9 +199,12 @@ impl<'a, R: Image<'a>> Start<'a> for Initial<R> {
 
     fn length(&self) -> u64 { self.data.length() }
 
-    fn header(&self) -> Result<Identified<Self::Observed>, Error> {
+    fn header(&self, trace: &mut Ghost<Seq<table_driver::Request>>) -> Result<Identified<Self::Observed>, Error> {
         let unsupported = Error::Format("unsupported ELF64 little-endian identifier");
-        let h = match parse(&mut HeaderRead { image: self.data, read: Ghost(false) }) {
+        let mut reader = HeaderRead { image: self.data, reads: Ghost(Seq::empty()) };
+        let result = parse(&mut reader);
+        *trace = reader.reads;
+        let h = match result {
             Ok(h) => h,
             Err(error @ Error::Io(_)) => return Err(error),
             Err(Error::Format(_)) => return Err(unsupported),
@@ -193,8 +223,22 @@ impl<'a, R: Image<'a>> Start<'a> for Initial<R> {
     }
 }
 
-fn admitted_image<'a, R: Image<'a>>(data: R) -> (r: Result<Tables<'a, WireRow>, Error>)
-    requires data.size() == data.image().len(),
+spec fn physical<'a, R: Image<'a>>(data: R, calls: Seq<table_driver::Request>, error: Option<i32>) -> bool {
+    let source = candidate(data).observed.source;
+    let replies = wire::logical_replies(data, calls);
+    let reads = wire::cache_requests(data.size() as int, calls, replies);
+    let (kept, loads, failure) = history::schedule(data.image(), Seq::empty(), reads);
+    &&& loads.len() <= cache::SLOTS
+    &&& history::valid(data.image(), kept, wire::requests(&source))
+    &&& cache::history::keys(kept) == if failure is Some { loads.drop_last() } else { loads }
+    &&& failure == match error {
+        Some(errno) if cache::misses(kept, kept.len() as int, calls.last().0, calls.last().1) => Some(errno),
+        _ => None,
+    }
+}
+
+fn admitted_image<'a, R: Image<'a>>(data: R, trace: &mut Ghost<Seq<table_driver::Request>>) -> (r: Result<Tables<'a, WireRow>, Error>)
+    requires data.size() == data.image().len(), old(trace)@ == Seq::empty(),
     ensures r == match preflight(data) {
             Some(error) => Err(error),
             None => {
@@ -202,45 +246,36 @@ fn admitted_image<'a, R: Image<'a>>(data: R) -> (r: Result<Tables<'a, WireRow>, 
                 table_driver::inspect(&h.source, h.declared)
             },
         },
+        final(trace)@ == if data.size() < 64 { Seq::empty() } else if preflight(data).is_some() {
+            seq![(0u64, 64u64)]
+        } else {
+            let h = candidate(data).observed;
+            table_driver::through(&h.source, table_driver::inspection(&h.source, h.declared).1, seq![(0u64, 64u64)])
+        },
+        wire::trace_law(&candidate(data).observed.source, final(trace)@, wire::io(r)),
+        physical(data, final(trace)@, wire::io(r)),
         r matches Ok(t) ==> data.size() >= 64 && data.errno(0, 64).is_none() &&
             supported(candidate(data).ident) &&
             (candidate(data).observed.version.version == 1 ||
                 candidate(data).observed.version.version > 1 && data.accepts(candidate(data).observed.version)) &&
             wire::from_image(data.image(), candidate(data).observed.source.header, data, t),
 {
-    let result = table_driver::admit(Initial { data });
+    let result = table_driver::admit(Initial { data }, trace);
     proof {
+        let h = candidate(data).observed;
+        if preflight(data).is_none() {
+            wire::structural_trace(&h.source, h.declared);
+        } else {
+            wire::request_bound(&h.source);
+        }
+        let replies = wire::logical_replies(data, trace@);
+        wire::projected_cache(&h.source, trace@, replies, wire::io(result));
+        wire::terminal_errno(&h.source, trace@, Seq::empty(), wire::io(result));
         if let Ok(t) = &result {
-            let h = candidate(data).observed;
             wire::prove_from_image(data, h.source.header, h.declared, t);
         }
     }
     result
-}
-
-// Scoped object reads supply membership in this same set. A hit or failed
-// miss uses no new slot, including when authorized regions overlap.
-proof fn cache_prefix<'a, R: Slices<'a>>(source: &WireTables<R>, reads: Seq<history::Request>) -> (consumed: nat)
-    requires history::permitted(source.data.image(), wire::requests(source), reads),
-    ensures ({
-        let (blocks, loads, errno) = history::schedule(source.data.image(), Seq::empty(), reads);
-        let fault = match errno { Some(e) => Some((loads.last(), e)), None => None };
-        &&& loads.len() <= SLOTS
-        &&& history::valid(source.data.image(), blocks, wire::requests(source))
-        &&& history::keys(blocks) == if errno is Some { loads.drop_last() } else { loads }
-        &&& consumed <= reads.len() && (errno is None ==> consumed == reads.len())
-        &&& history::schedule(source.data.image(), Seq::empty(), reads.take(consumed as int)) ==
-            (blocks, loads, errno)
-        &&& history::schedule(source.data.image(), Seq::empty(),
-            history::frozen(reads, fault)) == (blocks, loads, errno)
-    }),
-{
-    wire::request_bound(source);
-    history::admitted_prefix(source.data.image(), Seq::empty(), wire::requests(source), reads);
-    let (_, loads, errno) = history::schedule(source.data.image(), Seq::empty(), reads);
-    let loaded = if errno is Some { loads.drop_last() } else { loads };
-    assert(history::keys(Seq::empty()) + loaded =~= loaded);
-    history::static_errno(source.data.image(), Seq::empty(), wire::requests(source), reads)
 }
 
 }

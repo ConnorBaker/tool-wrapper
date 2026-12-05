@@ -40,27 +40,39 @@ impl Cache {
         parsed: object::read::Result<T>,
         format_error: impl FnOnce() -> io::Error,
     ) -> io::Result<T> {
-        if let Some(error) = self.read_error.take() {
-            return Err(error);
-        }
-        parsed.map_err(|_| format_error())
+        metadata_cache::finish(self.read_error.take(), parsed, format_error)
     }
 
+    fn with_pending<T>(&self, read: impl FnOnce(&mut Option<io::Error>) -> T) -> T {
+        let mut pending = self.read_error.take();
+        let result = read(&mut pending);
+        self.read_error.set(pending);
+        result
+    }
+
+    #[cfg(kani)]
     fn read(
         &self,
         offset: u64,
         count: u64,
         read: impl FnOnce(u64, u64) -> io::Result<Vec<u8>>,
     ) -> Result<&[u8], ()> {
-        let pending = self.read_error.take();
-        if pending.is_some() {
-            self.read_error.set(pending);
-            return Err(());
-        }
-        metadata_cache::read(&self.blocks, offset, count, read).map_err(|error| {
-            if let Some(error) = error {
-                self.read_error.set(Some(error));
-            }
+        self.with_pending(|error| metadata_cache::file_at(&self.blocks, offset, count, error, read))
+    }
+}
+
+impl<'a> Metadata<'a, '_> {
+    fn file_bytes_at(self, offset: u64, count: u64) -> Result<&'a [u8], ()> {
+        self.cache.with_pending(|error| {
+            metadata_cache::bytes_at(
+                self.file.size(),
+                None,
+                offset,
+                count,
+                &self.cache.blocks,
+                error,
+                |at, len| self.file.read(at, len),
+            )
         })
     }
 }
@@ -71,13 +83,10 @@ impl<'a> ReadRef<'a> for Metadata<'a, '_> {
     }
 
     fn read_bytes_at(self, offset: u64, count: u64) -> Result<&'a [u8], ()> {
-        let image = match self.file {
-            Artifact::Bytes(bytes) => Some(&bytes[..]),
-            Artifact::File(_) => None,
-        };
-        metadata_cache::bytes_at(self.file.size(), image, offset, count, |at, len| {
-            self.cache.read(at, len, |at, len| self.file.read(at, len))
-        })
+        match self.file {
+            Artifact::Bytes(bytes) => metadata_cache::memory_at(bytes, offset, count),
+            Artifact::File(_) => self.file_bytes_at(offset, count),
+        }
     }
 
     fn read_bytes_at_until(self, range: Range<u64>, delimiter: u8) -> Result<&'a [u8], ()> {

@@ -1,7 +1,7 @@
 //! Consecutive file-backed reads share one cache. Only a first miss for a
 //! region can occupy another cell. Stop at the first actual read error.
 
-use super::{Block, CacheState, Slot, covers, misses, read};
+use super::{Block, CacheState, Slot, bytes_at, covers, file_at, misses};
 use crate::file_bytes::located;
 use vstd::prelude::*;
 
@@ -137,8 +137,8 @@ pub(crate) fn history<C:Slot>(slots:&[C], image:&[u8], requests:&[Request],
     let ghost before = state@@.blocks;
     let ghost cold = misses(before,before.len() as int,at,n);
     proof { if cold { room(image@,before,allowed,at,n); } }
-    let result = read(slots,at,n,
-        |p:u64,count:u64| -> (r:Result<Vec<u8>,i32>)
+    let mut pending = None;
+    let load = |p:u64,count:u64| -> (r:Result<Vec<u8>,i32>)
             requires cold, p == at, count == n,
             ensures match error {
                 Some(e) => r == Err(e),
@@ -150,23 +150,15 @@ pub(crate) fn history<C:Slot>(slots:&[C], image:&[u8], requests:&[Request],
             bytes.extend_from_slice(&image[p as usize..(p+count) as usize]);
             assert(bytes@ =~= image@.subrange(at as int,at as int+n));
             Ok(bytes)
-        }, state);
-    match result {
-        Err(Some(e)) => { return Some(e); }
-        Err(None) => { unreached() }
-        Ok(part) => { proof {
-            if cold {
-                assert(keys(state@@.blocks) =~= keys(before).push((at,n)));
-            } else {
-                let i = choose|i:int| 0 <= i < before.len() && misses(before,i,at,n) && covers(#[trigger] before[i],at,n)
-                    && part@ == before[i].1.subrange(at - before[i].0,at - before[i].0 + n)
-                    && forall|im:Seq<u8>| #[trigger] located(im,before[i].0 as int,before[i].1) ==>
-                        located(im,at as int,part@);
-                assert(located(image@,before[i].0 as int,before[i].1));
-            }
-            assert(located(image@,at as int,part@) && part.len() == n);
-            }
-        }
+        };
+    // A raw empty range is legal for the cache primitive. Public metadata
+    // requests of positive length go through the same range dispatch as object.
+    let result = if n == 0 { file_at(slots,at,n,&mut pending,load,Ghost(image@),state) }
+        else { bytes_at(image.len() as u64,None,at,n,slots,&mut pending,load,Ghost(image@),state) };
+    if let Some(e) = pending { return Some(e); }
+    assert(result is Ok);
+    proof {
+        if cold { assert(keys(state@@.blocks) =~= keys(before).push((at,n))); }
     }
     let rest = &requests[1..];
     assert(rest@ =~= requests@.drop_first());
@@ -221,5 +213,61 @@ pub(crate) proof fn static_errno(image:Seq<u8>, blocks:Seq<Block>, allowed:Set<I
         }
         j+1
     } else { 1 }
+}
+}
+
+#[cfg(pinned_elf)]
+use crate::elf_wire_tables as wire;
+
+#[cfg(pinned_elf)]
+verus! {
+/// A real metadata read implements the wire reader's reply for a clean
+/// checkpoint. Its fixed oracle agrees with the enabled physical load, and
+/// has no fault on resident or retained bytes.
+pub(crate) fn wire_reply<'a,C:Slot,R:wire::Slices<'a>,F:FnOnce(u64,u64)->Result<Vec<u8>,i32>>(
+    slots:&'a [C], size:u64, memory:Option<&'a [u8]>, at:u64, n:u64, load:F,
+    Ghost(source):Ghost<R>, Ghost(allowed):Ghost<Set<Interval>>, state:&mut Tracked<CacheState>,
+    pending:&mut Option<i32>,
+) -> (r:Result<&'a [u8],()>)
+    requires
+        (*old(pending)) is None, size == source.size(), size == source.image().len(),
+        super::owns(slots@,old(state)@@), valid(source.image(),old(state)@@.blocks,allowed),
+        allowed.len() <= slots.len(), memory matches Some(bytes) ==> bytes@ == source.image(),
+        at as int+n <= size && n > 0 ==> if memory is None &&
+            misses(old(state)@@.blocks,old(state)@@.blocks.len() as int,at,n) {
+            &&& allowed.contains((at,n)) && super::positioned(load,source.image(),at,n)
+            &&& forall|reply:Result<Vec<u8>,i32>| #[trigger] load.ensures((at,n),reply) ==>
+                match reply { Ok(_) => source.errno(at,n) is None, Err(e) => source.errno(at,n) == Some(e) }
+        } else { source.errno(at,n) is None },
+    ensures ({
+        let wire_result = match r {
+            Ok(part) => Ok(part), Err(()) => Err(wire::failure(*final(pending),"metadata bytes unavailable")),
+        };
+        &&& wire_result == wire::reply_at(source,at,n)
+        &&& *final(pending) == wire::positioned_errno(source,at,n)
+        &&& (memory is None && n > 0 ==> (r matches Ok(part) ==>
+            super::retained(old(state)@@.blocks,final(state)@@.blocks,at,n,part@)))
+    }),
+{
+    proof {
+        if at as int+n <= size && n > 0 && memory is None &&
+            misses(state@@.blocks,state@@.blocks.len() as int,at,n) {
+            room(source.image(),state@@.blocks,allowed,at,n);
+        }
+    }
+    let result = bytes_at(size,memory,at,n,slots,pending,load,Ghost(source.image()),state);
+    proof {
+        assert(*pending == wire::positioned_errno(source,at,n));
+        assert(result.is_ok() == wire::available(source,at,n));
+        if let Ok(part) = result {
+            source.bytes_at(at,n);
+            assert(part@ =~= source.bytes(at,n)@);
+            assert(part == source.bytes(at,n));
+            assert(wire::reply_at(source,at,n) == Ok(part));
+        } else {
+            assert(wire::reply_at(source,at,n) == Err(wire::failure(*pending,"metadata bytes unavailable")));
+        }
+    }
+    result
 }
 }

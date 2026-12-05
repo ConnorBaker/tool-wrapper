@@ -13,9 +13,9 @@ pub(crate) struct WireRow(pub(crate) [u8; 64]);
 pub(crate) struct LittleEndian;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires at as int + N <= 64, ensures r@ == bytes@.subrange(at as int, at + N),
+    requires at as int + N <= bytes.len(), ensures r@ == bytes@.subrange(at as int, at + N),
 ))]
-fn word<const N: usize>(bytes: &[u8; 64], at: usize) -> [u8; N] {
+pub(super) fn word<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
     let mut result = [0u8; N];
     result.copy_from_slice(&bytes[at..at + N]);
     result
