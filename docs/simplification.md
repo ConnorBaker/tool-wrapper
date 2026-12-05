@@ -457,6 +457,13 @@ reduction including those fixtures. The follow-up for Rust's error
 channel and pre-exec exit added 21 fixture lines, for 7 fewer lines in the
 combined source, proof and fixtures across both changes.
 
+The ELF wire proof now uses the caller's five error categories directly.
+It retains the original positioned-read failure and derives admission and
+editing in one proof. This removes 46 standalone proof lines. Together with
+the launch changes, the implementation and proofs are 100 lines shorter.
+Across the same changes including native fixtures, the reduction is 53 lines.
+[Table refinement](../proof/elf_wire_tables.rs) · [Admission and edit](../proof/elf_wire_admission.rs)
+
 The thin-archive projection remains in the verification inventory.
 The candidate law selects the first physical occurrence of each raw name
 and requires one preceding name table for references. Replacing the
@@ -474,7 +481,7 @@ including its proof, tests and example. Retiring it would remove the
 application's distinct atomic-installation and durability semantics.
 [Tujob `ed425eab`](https://github.com/ConnorBaker/nix-tujob/tree/ed425eab)
 · [CUDA wrappers `2185009d`](https://github.com/ConnorBaker/nixpkgs/tree/2185009dd68f/pkgs/development/cuda-modules/wrapper)
-· [Publication law](./design.md#domain-laws)
+· [Publication law](./design.md#deriving-staged-publication)
 
 Sharing more of direct editing and staged publication has a much smaller
 footprint. Gate calls, related postconditions and outcome tags account for

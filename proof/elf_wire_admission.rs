@@ -98,8 +98,7 @@ impl Ident {
     fn is_big_endian(&self) -> (r: bool) ensures r == (self.data == 2), { self.data == 2 }
 
     fn is_supported(&self) -> (r: bool)
-        ensures r == (self.magic == elf::ELFMAG && self.class == 2 &&
-            (self.data == 1 || self.data == 2) && self.version == 1),
+        ensures r == object_identified(*self),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/header_supported.rs")) }
 
     fn endian(&self) -> (r: Result<LittleEndian, Error>)
@@ -114,8 +113,7 @@ struct Candidate<R> {
 
 impl<R> Candidate<R> {
     fn is_supported(&self) -> (r: bool)
-        ensures r == (self.ident.magic == elf::ELFMAG && self.ident.class == 2 &&
-            (self.ident.data == 1 || self.ident.data == 2) && self.ident.version == 1),
+        ensures r == object_identified(self.ident),
     { self.ident.is_supported() }
 }
 
@@ -124,8 +122,13 @@ spec fn candidate<R: wire::ImageData>(data: R) -> Candidate<R> {
     candidate_fields!(wire_value, raw, data, data.size())
 }
 
+spec fn object_identified(ident: Ident) -> bool {
+    ident.magic == elf::ELFMAG && ident.class == 2 &&
+        (ident.data == 1 || ident.data == 2) && ident.version == 1
+}
+
 spec fn supported(ident: Ident) -> bool {
-    ident.magic == elf::ELFMAG && ident.class == 2 && ident.data == 1 && ident.version == 1
+    object_identified(ident) && ident.data == 1
 }
 
 trait Image<'a>: wire::Views<'a> {
@@ -191,15 +194,17 @@ fn parse<'a, R: AdmissionImage<'a>>(data: &HeaderRead<R>, state: &mut R::State) 
         final(state).calls() == old(state).calls().push((0u64,64u64)),
         header_reply({
             let h = candidate(data.image);
-            if h.ident.magic == elf::ELFMAG && h.ident.class == 2 &&
-                (h.ident.data == 1 || h.ident.data == 2) && h.ident.version == 1 { Ok(h) }
-            else { Err(Error::Format("Unsupported ELF header")) }
+            if object_identified(h.ident) { Ok(h) } else { Err(Error::Malformed) }
         }, r, final(state).terminal()),
 { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/header_parse.rs")) }
 
 struct Initial<R> { data: R }
 
-spec fn identification_error() -> Error { Error::Format("unsupported ELF64 little-endian identifier") }
+fn identify_error(error: Error) -> (r: Error)
+    ensures r == match error { Error::Io(_) => error, _ => Error::Identification },
+{
+    match error { Error::Io(_) => error, _ => Error::Identification }
+}
 
 impl<'a, R: AdmissionImage<'a>> Start<'a> for Initial<R> {
     type Error = Error;
@@ -211,29 +216,23 @@ impl<'a, R: AdmissionImage<'a>> Start<'a> for Initial<R> {
     closed spec fn size(&self) -> u64 { self.data.size() }
     closed spec fn identified(&self) -> Result<Identified<Self::Observed>, Error> {
         if supported(candidate(self.data).ident) { Ok(candidate(self.data).observed) }
-        else { Err(identification_error()) }
+        else { Err(Error::Identification) }
     }
     closed spec fn policy(&self, fields: ElfHeaderVersion) -> bool { self.data.accepts(fields) }
     proof fn observed_ready(&self, state: &R::State) {}
     closed spec fn diagnostic(fault: Rejection) -> Error {
         match fault {
-            Rejection::Malformed => Error::Format("malformed ELF"),
-            Rejection::UnsupportedVersion => Error::Format("unsupported ELF object-file version"),
+            Rejection::Malformed => Error::Malformed,
+            Rejection::UnsupportedVersion => Error::UnsupportedVersion,
         }
     }
 
     fn length(&self) -> u64 { self.data.length() }
 
     fn header(&self, state: &mut R::State) -> Result<Identified<Self::Observed>, Error> {
-        let unsupported = Error::Format("unsupported ELF64 little-endian identifier");
         let reader = HeaderRead { image: self.data };
-        let result = parse(&reader, state);
-        let h = match result {
-            Ok(h) => h,
-            Err(error @ Error::Io(_)) => return Err(error),
-            Err(Error::Format(_)) => return Err(unsupported),
-        };
-        if h.ident.endian().is_err() { return Err(unsupported); }
+        let h = parse(&reader, state).map_err(identify_error)?;
+        if h.ident.endian().is_err() { return Err(Error::Identification); }
         Ok(h.observed)
     }
 
@@ -243,47 +242,10 @@ impl<'a, R: AdmissionImage<'a>> Start<'a> for Initial<R> {
 
     fn reject(fault: Rejection) -> Error {
         match fault {
-            Rejection::Malformed => Error::Format("malformed ELF"),
-            Rejection::UnsupportedVersion => Error::Format("unsupported ELF object-file version"),
+            Rejection::Malformed => Error::Malformed,
+            Rejection::UnsupportedVersion => Error::UnsupportedVersion,
         }
     }
-}
-
-spec fn admission_effect<'a, R: AdmissionImage<'a>>(
-    data: R, result: Result<Tables<'a, WireRow>, Error>, calls: Seq<Request>, terminal: Terminal,
-) -> bool {
-    table_driver::refines(table_driver::admission(Initial { data }).0,result,calls,terminal,|error: Error| wire::read_failure(error))
-}
-
-fn admitted_image<'a, R: AdmissionImage<'a>>(data: R, state: &mut R::State,
-    visit:&mut Ghost<Option<table_driver::PolicyVisit>>) -> (r: Result<Tables<'a, WireRow>, Error>)
-    requires data.size() == data.image().len(), (Initial { data }).ready(old(state)),
-        old(state).calls() == Seq::empty(), old(state).terminal() is None, old(visit)@ is None,
-    ensures final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls(),final(state).terminal()),
-        admission_effect(data, r, final(state).calls(), final(state).terminal()),
-        (Initial { data }).ready(final(state)),
-        wire::trace_law(&candidate(data).observed.source, final(state).calls(), final(state).terminal()),
-        r matches Ok(t) ==> data.size() >= 64 &&
-            supported(candidate(data).ident) &&
-            (candidate(data).observed.version.version == 1 ||
-                candidate(data).observed.version.version > 1 && data.accepts(candidate(data).observed.version)) &&
-            wire::from_image(data.image(), candidate(data).observed.source.header, data, t),
-{
-    let result = table_driver::admit(Initial { data }, state, visit);
-    proof {
-        let candidate = candidate(data);
-        let h = candidate.observed;
-        let v = h.version.version;
-        if data.size() >= 64 && supported(candidate.ident) && (v == 1 || v > 1 && data.accepts(h.version)) {
-            wire::structural_trace(&h.source, h.declared);
-        } else {
-            wire::request_bound(&h.source);
-        }
-        if let Ok(t) = &result {
-            wire::prove_from_image(data, h.source.header, h.declared, t);
-        }
-    }
-    result
 }
 
 struct FileState<D, A> {
@@ -420,7 +382,7 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
         match (reply,pending) {
             (Ok(part),_) => Ok(part),
             (Err(()), Some(e)) => Err(Error::Io(e)),
-            (Err(()), None) => Err(Error::Format("metadata bytes unavailable")),
+            (Err(()), None) => Err(Error::Malformed),
         }
     }
 }
@@ -437,21 +399,35 @@ fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator,
     ensures ({
         let (result, metadata) = run;
         let planned = editor::plan(old(io),name@,metadata@);
-        &&& admission_effect(data,metadata@,final(state).calls@,final(state).terminal())
+        let candidate = candidate(data);
+        let h = candidate.observed;
+        let v = h.version.version;
+        &&& table_driver::refines(table_driver::admission(Initial { data }).0, metadata@,
+            final(state).calls@, final(state).terminal(), |e| wire::read_failure(e))
         &&& final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls@,final(state).terminal())
         &&& data.ready(allowed(data),final(state))
-        &&& wire::trace_law(&candidate(data).observed.source,final(state).calls(),final(state).terminal())
+        &&& wire::trace_law(&h.source,final(state).calls(),final(state).terminal())
         &&& history::load_requests(final(state).cache@@.blocks,final(state).terminal()).len() <= cache::SLOTS
         &&& final(state).terminal() matches Some((key,_)) ==>
             history::load_requests(final(state).cache@@.blocks,final(state).terminal()).last() == key
-        &&& metadata@ matches Ok(t) ==> wire::from_image(data.image(),candidate(data).observed.source.header,data,t)
+        &&& metadata@ matches Ok(t) ==> data.size() >= 64 && supported(candidate.ident) &&
+            (v == 1 || v > 1 && data.accepts(h.version)) && wire::from_image(data.image(),h.source.header,data,t)
         &&& sections::edited(old(io),final(io),planned,result)
         &&& metadata@ matches Err(error) ==> result == Err(error) && *final(io) == *old(io)
     }),
 {
-    let tables = admitted_image(data,state,visit);
+    let tables = table_driver::admit(Initial { data },state,visit);
     proof {
-        wire::request_bound(&candidate(data).observed.source);
+        let candidate = candidate(data);
+        let h = candidate.observed;
+        let v = h.version.version;
+        wire::request_bound(&h.source);
+        if data.size() >= 64 && supported(candidate.ident) && (v == 1 || v > 1 && data.accepts(h.version)) {
+            wire::structural_trace(&h.source,h.declared);
+            if let Ok(t) = &tables {
+                wire::prove_from_image(data,h.source.header,h.declared,t);
+            }
+        }
         history::bounded_prefix(data.image(),allowed(data),state.calls@,state.error@ is Some);
     }
     let ghost observed = tables;

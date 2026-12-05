@@ -61,49 +61,37 @@ pub(super) struct Zero { pub(super) sh_size: u64, pub(super) sh_link: u32, pub(s
 const SECTION_WIDTH: usize = 64;
 const PROGRAM_WIDTH: usize = 56;
 
+/// Errors observable at the editor boundary. Object's private diagnostics
+/// are discarded by the native cache adapter, while positioned failures keep their cause.
 #[derive(Clone, Copy)]
-pub(super) enum Error { Format(&'static str), Io(ReadFailure) }
+pub(super) enum Error { Malformed, Identification, UnsupportedVersion, CompressedNames, Io(ReadFailure) }
 
-// Preserve object's constructor spelling in source-extracted methods.
 #[allow(non_snake_case)]
-pub(super) fn Error(message: &'static str) -> (r: Error) ensures r == Error::Format(message) { Error::Format(message) }
+pub(super) fn Error(_message: &'static str) -> (r: Error) ensures r == Error::Malformed { Error::Malformed }
 
 pub(super) open spec fn read_failure(error: Error) -> Option<ReadFailure> {
     match error { Error::Io(e) => Some(e), _ => None }
 }
 
-pub(super) open spec fn io<T>(r: Result<T, Error>) -> Option<ReadFailure> {
-    match r { Err(e) => read_failure(e), _ => None }
-}
-
-pub(super) open spec fn failure(read_fault: Option<ReadFailure>, message: &'static str) -> Error {
-    match read_fault { Some(e) => Error::Io(e), None => Error::Format(message) }
-}
-
-// The native reader supplies unit to object and retains its I/O error in a
-// separate cell. Carry the same provenance beside the failed read in this proof.
 pub(super) trait ReadError<T>: Sized {
-    spec fn value(self) -> Option<T>;
-    open spec fn read_fault(self) -> Option<ReadFailure> { None }
-    fn read_error(self, message: &'static str) -> (r: Result<T, Error>)
-        ensures r == match self.value() { Some(value) => Ok(value), None => Err(failure(self.read_fault(), message)) };
+    spec fn outcome(self) -> Result<T,Error>;
+    fn read_error(self, message: &'static str) -> (r: Result<T,Error>)
+        ensures r == self.outcome();
 }
 
 impl<T> ReadError<T> for Option<T> {
-    open spec fn value(self) -> Option<T> { self }
-    open spec fn read_fault(self) -> Option<ReadFailure> { None }
-    fn read_error(self, message: &'static str) -> Result<T, Error> {
-        assert(self.value() == self && self.read_fault() is None);
-        match self { Some(v) => Ok(v), None => Err(Error::Format(message)) }
+    open spec fn outcome(self) -> Result<T,Error> { structural(self) }
+    fn read_error(self, _message: &'static str) -> Result<T,Error> {
+        assert(self.outcome() == structural(self));
+        self.ok_or(Error::Malformed)
     }
 }
 
 impl<T> ReadError<T> for Result<T, Error> {
-    open spec fn value(self) -> Option<T> { as_option(self) }
-    open spec fn read_fault(self) -> Option<ReadFailure> { io(self) }
-    fn read_error(self, message: &'static str) -> Result<T, Error> {
-        assert(self.value() == as_option(self) && self.read_fault() == io(self));
-        match self { Ok(v) => Ok(v), Err(Error::Io(e)) => Err(Error::Io(e)), _ => Err(Error(message)) }
+    open spec fn outcome(self) -> Result<T,Error> { self }
+    fn read_error(self, _message: &'static str) -> Result<T,Error> {
+        assert(self.outcome() == self);
+        self
     }
 }
 
@@ -170,7 +158,7 @@ pub(super) trait Slices<'a>: Reader + Views<'a> {
 
 pub(super) open spec fn reply_at<'a, R: Views<'a>>(source: R, at: u64, len: u64) -> Result<&'a [u8], Error> {
     if available(source, at, len) { Ok(source.bytes(at, len)) }
-    else { Err(Error::Format("metadata bytes unavailable")) }
+    else { Err(Error::Malformed) }
 }
 
 // All copies of the native ReadRef borrow the same cache and share the
@@ -186,9 +174,9 @@ impl<'a, R: Slices<'a>> Bytes<'a> for Scoped<R> {
     open spec fn permitted(&self, at: u64, len: u64) -> bool { self.allowed@.contains((at,len)) }
     open spec fn reply(&self, at: u64, len: u64) -> Result<&'a [u8], Error> { reply_at(self.source, at, len) }
     open spec fn read_failure(error: Error) -> Option<ReadFailure> { read_failure(error) }
-    open spec fn overflow_error() -> Error { Error::Format("metadata byte count overflow") }
+    open spec fn overflow_error() -> Error { Error::Malformed }
     fn byte_base(bytes: &[u8]) -> *const u8 { R::byte_base(bytes) }
-    fn overflow() -> Error { Error::Format("metadata byte count overflow") }
+    fn overflow() -> Error { Error::Malformed }
 
     fn read_bytes_at(&self, at: u64, len: u64, state: &mut Self::State) -> Result<&'a [u8], Error> {
         self.source.read_bytes_at(at, len, state, self.allowed)
@@ -218,12 +206,8 @@ broadcast proof fn append_one(a: Seq<Request>, key: Request)
     assert(a =~= a.push(key).take(a.len() as int));
 }
 
-spec fn structural<T>(value: Option<T>) -> Result<T,Error> {
-    match value { Some(v) => Ok(v), None => Err(Error::Format("malformed ELF")) }
-}
-
-spec fn normalize<T>(r: Result<T,Error>) -> Result<T,Error> {
-    match r { Err(Error::Format(_)) => structural(None), _ => r }
+pub(super) open spec fn structural<T>(value: Option<T>) -> Result<T,Error> {
+    match value { Some(v) => Ok(v), None => Err(Error::Malformed) }
 }
 
 // Reconcile each pinned method with its pure value and whole request list.
@@ -233,7 +217,7 @@ spec fn finished<R: Reader, T>(
     before: &R::State, after: &R::State,
 ) -> bool {
     &&& input.source.ready(input.allowed@, after)
-    &&& table_driver::step_refines((structural(expected),planned),normalize(result),
+    &&& table_driver::step_refines((structural(expected),planned),result,
         before, after, |e| read_failure(e))
 }
 
@@ -500,12 +484,6 @@ impl WireRow {
     }
 }
 
-fn diagnostic(e: Error) -> (r: Error)
-    ensures r == failure(read_failure(e), "malformed ELF"),
-{
-    match e { Error::Io(_) => e, Error::Format(_) => Error("malformed ELF") }
-}
-
 impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
     type Error = Error;
     type Raw = WireRow;
@@ -562,8 +540,8 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
     }
 
     open spec fn read_failure(error: Error) -> Option<ReadFailure> { read_failure(error) }
-    closed spec fn format_error() -> Error { Error::Format("malformed ELF") }
-    closed spec fn compressed_names_error() -> Error { Error::Format("compressed ELF section names") }
+    closed spec fn format_error() -> Error { Error::Malformed }
+    closed spec fn compressed_names_error() -> Error { Error::CompressedNames }
 
     fn sections(&self, state: &mut Self::State) -> Result<&'a [WireRow], Error> {
         let cursor = self.reader();
@@ -571,13 +549,13 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
         match result {
             Ok(None) => Ok(&[]),
             Ok(Some(w)) => Ok(R::cast_rows(w.bytes, w.count)),
-            Err(e) => Err(diagnostic(e)),
+            Err(e) => Err(e),
         }
     }
 
     fn name_index(&self, state: &mut Self::State) -> Result<usize, Error> {
         let cursor = self.reader();
-        Ok(self.header.section_strings_index(LittleEndian, &cursor, state).map_err(diagnostic)?.0)
+        Ok(self.header.section_strings_index(LittleEndian, &cursor, state)?.0)
     }
 
     fn kind(&self, row: &WireRow) -> RowKind {
@@ -587,12 +565,12 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
 
     fn strings(&self, row: &WireRow, state: &mut Self::State) -> Result<&'a [u8], Error> {
         let cursor = self.reader();
-        row.data(elf_wire_rows::LittleEndian, &cursor, state).map_err(diagnostic)
+        row.data(elf_wire_rows::LittleEndian, &cursor, state)
     }
 
     fn program_count(&self, state: &mut Self::State) -> Result<u32, Error> {
         let cursor = self.reader();
-        self.header.phnum(LittleEndian, &cursor, state).map_err(diagnostic)
+        self.header.phnum(LittleEndian, &cursor, state)
     }
 
     fn programs(&self, state: &mut Self::State) -> Result<u64, Error> {
@@ -601,12 +579,12 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
         match result {
             Ok(None) => Ok(0),
             Ok(Some(w)) => Ok(56 * w.count as u64),
-            Err(e) => Err(diagnostic(e)),
+            Err(e) => Err(e),
         }
     }
 
-    fn malformed(&self) -> Error { Error("malformed ELF") }
-    fn compressed_names(&self) -> Error { Error("compressed ELF section names") }
+    fn malformed(&self) -> Error { Error::Malformed }
+    fn compressed_names(&self) -> Error { Error::CompressedNames }
 }
 
 // Rejection consumes a prefix of the healthy itinerary. Only the final
