@@ -92,7 +92,7 @@ fn main() -> ExitCode {
             }
             b"cleanup-report" | b"cleanup-lost" => {
                 use std::os::fd::OwnedFd;
-                use std::os::unix::{net::UnixStream, process::ExitStatusExt};
+                use std::os::unix::net::UnixStream;
                 use tool_wrapper::process::ChildCleanup;
 
                 // Hold a separate writer until the report returns. The child
@@ -113,7 +113,7 @@ fn main() -> ExitCode {
                     assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
                 }
                 match report.cleanup.unwrap() {
-                    ChildCleanup::Reaped(status) => println!("reaped {}", status.into_raw()),
+                    ChildCleanup::Reaped(status) => println!("reaped {}", status.0),
                     ChildCleanup::OwnershipLost => println!("lost"),
                     ChildCleanup::ProbeFailed(e) => println!("probe {}", e.raw_os_error().unwrap()),
                     ChildCleanup::KillFailed(e) => println!("kill {}", e.raw_os_error().unwrap()),
@@ -251,10 +251,7 @@ fn main() -> ExitCode {
                             }
                         }
                         match report.outcome {
-                            Ok(RunOutcome::Exited(s)) => println!(
-                                "wait {}",
-                                std::os::unix::process::ExitStatusExt::into_raw(s)
-                            ),
+                            Ok(RunOutcome::Exited(s)) => println!("wait {}", s.0),
                             Ok(RunOutcome::LaunchFailed(e)) => {
                                 println!("launch {}", e.raw_os_error().unwrap())
                             }
@@ -375,7 +372,7 @@ fn sibling_notifications(python: &std::ffi::OsStr, script: &std::ffi::OsStr) -> 
             .arg(sibling.id().to_string());
         vendor.stdout(sibling.stdin.take().unwrap());
         assert!(
-            matches!(Tool::run_command(vendor, None).into_outcome()?, RunOutcome::Exited(s) if s.success())
+            matches!(Tool::run_command(vendor, None).into_outcome()?, RunOutcome::Exited(s) if s.0 == 0)
         );
         assert_eq!(sibling.wait()?.code(), Some(37));
 
@@ -398,7 +395,7 @@ fn supervised_signal_state() -> io::Result<()> {
     let RunOutcome::Exited(status) = Tool::run_command(child, None).into_outcome()? else {
         panic!("expected signal-state child to exit");
     };
-    assert!(status.success(), "{status}");
+    assert_eq!(status.0, 0);
     check_signal_state();
 
     let missing = Command::new(fixture.join("missing"));
@@ -474,8 +471,6 @@ fn check_signal_state() {
 }
 
 fn spawn_closed_stdio(tool: Tool, vendor: std::path::PathBuf, reject: bool) -> io::Result<i32> {
-    use std::os::unix::process::ExitStatusExt;
-
     let mut files = InputFiles::default();
     let input = files.stage(c"stdio-spawn", b"staged contents")?;
     let mut tool = tool.with_prepared_args(Some(PreparedArgs::new(
@@ -500,7 +495,7 @@ fn spawn_closed_stdio(tool: Tool, vendor: std::path::PathBuf, reject: bool) -> i
     assert!(report.restoration_error().is_none());
     match report.into_outcome()? {
         RunOutcome::LaunchFailed(error) => println!("launch {}", error.raw_os_error().unwrap()),
-        RunOutcome::Exited(status) => println!("wait {}", status.into_raw()),
+        RunOutcome::Exited(status) => println!("wait {}", status.0),
     }
     Ok(0)
 }
@@ -531,7 +526,7 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
     tool.set_vendor(std::env::current_exe()?);
     let read = tool.command_from([b"read-staged".as_slice(), tool.args[0].as_slice()]);
     assert!(
-        matches!(Tool::run_command(read, None).into_outcome()?, RunOutcome::Exited(s) if s.success())
+        matches!(Tool::run_command(read, None).into_outcome()?, RunOutcome::Exited(s) if s.0 == 0)
     );
     // Child stdio restoration marks slot 2. Preserve the same locked open
     // file description under an independent, command-owned slot above stderr.
@@ -543,7 +538,7 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
         let path = std::fs::read_link("/proc/self/fd/2")?;
         let check = tool.command_from([b"check-lease".as_slice(), path.as_os_str().as_bytes()]);
         assert!(
-            matches!(Tool::run_command(check, Some(&lease)).into_outcome()?, RunOutcome::Exited(s) if s.success())
+            matches!(Tool::run_command(check, Some(&lease)).into_outcome()?, RunOutcome::Exited(s) if s.0 == 0)
         );
         assert_eq!(flags(2), libc::FD_CLOEXEC);
     }

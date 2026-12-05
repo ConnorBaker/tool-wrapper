@@ -3,7 +3,7 @@
 //! same PID. Group membership is sampled separately at every system call.
 
 use super::child::WaitStatus;
-use super::reap::{Action, DirectChild, cleanup};
+use super::reap::Cleanup;
 use super::supervision::{Access, Target, addressed};
 use vstd::prelude::*;
 
@@ -12,13 +12,13 @@ verus! {
         pub(super) open spec fn target(self) -> Target<P> {
             match self {
                 Self::Send(t) => t,
-                Self::Poll(p) | Self::Reap(p, _) | Self::Cleanup(p, _) => Target::Process(p),
+                Self::Poll(p) | Self::Reap(p, _) | Self::UncertainWait(p) => Target::Process(p),
             }
         }
 
         // A final cleanup wait can release the PID even if its outcome is unknown.
         pub(super) open spec fn consumes(self) -> bool {
-            self is Reap || self matches Self::Cleanup(_, Action::AlreadyReaped | Action::Wait(_))
+            self is Reap || self is UncertainWait
         }
 
         pub(super) open spec fn permitted(self, pid: P, shared: bool, last: bool) -> bool {
@@ -72,8 +72,7 @@ verus! {
 
     /// Under exclusive reaping, the supervisor and its cleanup address the
     /// same child incarnation, or its current group, until the consuming wait.
-    pub(super) open spec fn owned_accesses<P,S>(accesses: Seq<Access<P,S>>, cleanup: Seq<Access<P,S>>, pid: P, shared: bool) -> bool {
-        let log = accesses + cleanup;
+    pub(super) open spec fn owned_accesses<P,S>(log: Seq<Access<P,S>>, pid: P, shared: bool) -> bool {
         &&& bound(log, pid, shared)
         &&& forall|worlds: Seq<Table<P>>, spawned: int| #[trigger] exclusive(worlds, log, pid, spawned) ==>
             targets_spawned(worlds, log, pid, spawned, shared)
@@ -90,21 +89,20 @@ verus! {
         }
     }
 
-    pub(super) proof fn compose<C: DirectChild>(log: Seq<Access<i32,WaitStatus>>, before: Seq<Access<i32,WaitStatus>>,
-        after: Seq<Access<i32,WaitStatus>>, pid: i32, shared: bool, result: Result<WaitStatus,C::Error>)
+    pub(super) proof fn compose<E>(log: Seq<Access<i32,WaitStatus>>, cleanup: Cleanup<E>,
+        pid: i32, shared: bool, result: Result<WaitStatus,E>)
         requires addressed(log, pid, shared, match result { Ok(s) => Some(s), Err(_) => None }),
-            cleanup::<C,WaitStatus>(pid, before, after, result),
-        ensures after.len() >= before.len(), owned_accesses(log, after.skip(before.len() as int), pid, shared),
+            result is Ok ==> cleanup is Unchecked,
+        ensures owned_accesses(log + cleanup.accesses(pid), pid, shared),
     {
-        let tail = after.skip(before.len() as int);
+        let tail = cleanup.accesses(pid);
         let all = log + tail;
         assert forall|i:int| 0 <= i < all.len() implies
             (#[trigger] all[i]).permitted(pid, shared, i + 1 == all.len()) by {
             if i < log.len() {
                 assert(all[i] == log[i]);
             } else {
-                let j = i - log.len();
-                assert(all[i] == after[before.len()+j]);
+                assert(all[i] == tail[i - log.len()]);
             }
         }
         assert forall|worlds:Seq<Table<i32>>, spawned:int| #[trigger] exclusive(worlds, all, pid, spawned)

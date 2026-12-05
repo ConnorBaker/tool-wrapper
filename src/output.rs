@@ -105,12 +105,6 @@ pub(crate) fn produce(
         None,
         edit,
     )
-    .map(|result| match result {
-        publication::PublishOutcome::PublishedDurably => PublishOutcome::PublishedDurably,
-        publication::PublishOutcome::ProducerReturned(report) => {
-            PublishOutcome::ProducerReturned(report.into_public())
-        }
-    })
 }
 
 fn entry(metadata: &Metadata) -> Entry {

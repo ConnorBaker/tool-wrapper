@@ -132,7 +132,7 @@ pub(super) fn propagate<I: ExitIo>(io: &mut I, status: WaitStatus) -> i32 {
 }
 
 verus! {
-    pub(super) open spec fn completed<E>(outcome: Result<Outcome<WaitStatus, E>, E>, state: CompletionState<E>,
+    pub(super) open spec fn completed<E>(outcome: Result<Outcome<E>, E>, state: CompletionState<E>,
         phase: ExitPhase, result: Result<i32,E>) -> bool {
         match outcome {
             Err(error) => state is ReleasedOnError && phase is Ready && result == Err(error),

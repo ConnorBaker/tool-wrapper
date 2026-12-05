@@ -7,7 +7,7 @@ use super::launch::Report;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-pub(crate) type RunResult<E> = Report<WaitStatus, E>;
+pub(crate) type RunResult<E> = Report<E>;
 
 #[cfg(any(feature = "publish", verus_keep_ghost))]
 proof_trait! {
@@ -119,7 +119,7 @@ pub(super) fn run<
             effects.complete(callback)?;
             Ok(0)
         }
-        Err(report) => match report.project()? {
+        Err(report) => match report.into_outcome()? {
             Outcome::Exited(status) => Ok(completion::propagate(exit, status)),
             Outcome::LaunchFailed(_) => Ok(LAUNCH_FAILED),
         },

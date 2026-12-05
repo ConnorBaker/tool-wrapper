@@ -157,12 +157,16 @@ for observations allowed by those contracts. [Caller-visible outcomes](./wrapper
 
 ### Lifecycle proof boundary
 
-The launch driver passes its actual spawned child to the verified supervisor
-and records the final access and cleanup traces before releasing the handle.
-The composition theorem follows the final targeted wait to the same raw
-status in completion and to the byte from a returning wrapper entry whose
+The launch driver admits each operation from the preceding stage and uses the
+same saved signal state for the child hook and the parent guard. The finished
+observation binds the waiter to the spawned child and determines the report.
+Cleanup has one observation state. Its projection supplies both the caller's
+cleanup result and the addressed accesses needed by the PID lifetime proof.
+The composition theorem follows the exact wait word into completion, direct
+edit and publication, and into the byte from a returning wrapper whose
 adapter passes that result through. It also covers reported launch errors,
-supervision errors and callback errors. [Composed theorem](../proof/lib.rs)
+supervision errors and callback errors. [Launch](../src/process/launch.rs) ·
+[Cleanup](../src/process/reap.rs) · [Composition](../proof/lib.rs)
 
 Nonreturning exec, fatal signals and any core dump are Linux effects. The proof assumes Rust runs the installed hooks with their
 captured values and that the system calls have their documented effects.
@@ -182,12 +186,14 @@ each syscall. The induction needed to establish a contract belongs with
 the implementation so each caller can use the result directly.
 [Client laws](../proof/lib.rs) · [Scratch error conversion](../src/scratch/prepare.rs) · [Pinned Verus conversion contracts](https://raw.githubusercontent.com/verus-lang/verus/f823b28/source/vstd/std_specs/convert.rs)
 
-The Kani runner harness observes the returned report at the instant its
-caller receives it. Borrowing each field lets it compare the command,
-cleanup, signal-restoration results and original boxed error identity in one
-run. The caller's later destruction of an arbitrary error payload is outside
-that observation. A separate Kani harness checks the actual release order of
-the command, scratch lease and callback. [Runner](../proof/producer_runner.rs) · [Lifecycle harness](../proof/kani.rs)
+The Kani runner harness supplies arbitrary observations at the launch boundary
+and compares the report returned by the native runner. It checks every field,
+including the identity of an original boxed error, and checks the command,
+parent PID, watched mask and lease passed into launch. Verus proves the launch driver over its
+effect contracts. Kani can generate a verified stub from a contract proved
+by Kani, which would require its own Rust contract for this driver. The
+completion harness observes the release order of the command, scratch lease
+and callback. [Runner](../proof/producer_runner.rs) · [Completion harness](../proof/completion_kani.rs) · [Pinned Kani contract guide](https://github.com/model-checking/kani/blob/kani-0.68.0/docs/src/reference/experimental/contracts.md)
 
 Keep the mathematical rule with the code that establishes it. In the archive
 index, a retained header has an absolute offset and bytes equal to the source

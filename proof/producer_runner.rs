@@ -8,7 +8,6 @@ use producer::Runner;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, Ordering::Relaxed};
@@ -82,20 +81,20 @@ fn watched() -> libc::sigset_t {
 
 trait Observe: launch::Parent {
     fn unrestored_stop() -> Option<UnrestoredStop<Self::Error>>;
-    fn cleanup() -> Option<ChildCleanup<child::WaitStatus, Self::Error>>;
+    fn cleanup() -> Option<ChildCleanup<Self::Error>>;
     fn restoration() -> SignalRestoration<Self::Error>;
     fn observed(
         &mut self,
         pid: i32,
         mask: &Self::Mask,
-    ) -> Result<child::Outcome<child::WaitStatus, Self::Error>, Self::Error>;
+    ) -> Result<child::Outcome<Self::Error>, Self::Error>;
 }
 fn launch_model<P: Observe, S>(
     parent: &mut P,
     _: &mut S,
     pid: i32,
     mask: &P::Mask,
-) -> launch::Report<child::WaitStatus, P::Error> {
+) -> launch::Report<P::Error> {
     launch::Report {
         unrestored_stop: P::unrestored_stop(),
         outcome: parent.observed(pid, mask),
@@ -120,7 +119,7 @@ impl Observe for LinuxLaunch<'_> {
             error: io::Error::from_raw_os_error(STOP_ERRNO.load(Relaxed)),
         })
     }
-    fn cleanup() -> Option<ChildCleanup<child::WaitStatus, io::Error>> {
+    fn cleanup() -> Option<ChildCleanup<io::Error>> {
         let word = CLEANUP_WORD.load(Relaxed);
         match CLEANUP.load(Relaxed) {
             0 => None,
@@ -150,7 +149,7 @@ impl Observe for LinuxLaunch<'_> {
         &mut self,
         pid: i32,
         mask: &libc::sigset_t,
-    ) -> io::Result<child::Outcome<child::WaitStatus, io::Error>> {
+    ) -> io::Result<child::Outcome<io::Error>> {
         assert_eq!(CALLS.fetch_add(1, Relaxed), 0);
         assert!(pid > 0);
         assert_eq!(pid, PID.load(Relaxed));
@@ -226,7 +225,7 @@ fn native_producer_returns_launch_result() {
     assert_eq!(directory(&diagnostic.command), DIR.load(Relaxed));
     std::mem::forget(diagnostic);
     // Observe the public handoff before the caller drops its arbitrary error payloads.
-    let result = std::mem::ManuallyDrop::new(result.into_public());
+    let result = std::mem::ManuallyDrop::new(result);
     assert_eq!(
         result
             .unrestored_stop
@@ -257,7 +256,7 @@ fn native_producer_returns_launch_result() {
     );
     let observed_cleanup = match &result.cleanup {
         None => (0, 0),
-        Some(ChildCleanup::Reaped(status)) => (1, status.into_raw()),
+        Some(ChildCleanup::Reaped(status)) => (1, status.0),
         Some(ChildCleanup::OwnershipLost) => (2, 0),
         Some(ChildCleanup::ProbeFailed(e)) => (3, e.raw_os_error().unwrap()),
         Some(ChildCleanup::KillFailed(e)) => (4, e.raw_os_error().unwrap()),
@@ -291,7 +290,7 @@ fn native_producer_returns_launch_result() {
     let observed = match &result.outcome {
         Err(error) => (0, error_word(error)),
         Ok(child::Outcome::LaunchFailed(error)) => (1, error_word(error)),
-        Ok(child::Outcome::Exited(status)) => (2, status.into_raw()),
+        Ok(child::Outcome::Exited(status)) => (2, status.0),
     };
     let blocked_completion =
         tag == 2 && word == 0 && (observed_restore.1 != 0 || observed_restore.2 != 0);

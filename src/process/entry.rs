@@ -166,7 +166,7 @@ verus! {
     // of the supervised producer unchanged.
     pub(super) proof fn supervised_exit_byte<L,T,C,E>(
         events: Seq<Event<L,T,C,E>>, callback: C, byte: u8, raw: i32,
-        outcome: Result<Outcome<WaitStatus,E>,E>,
+        outcome: Result<Outcome<E>,E>,
         state: CompletionState<E>, phase: ExitPhase, result: Result<i32,E>,
     )
         requires

@@ -181,7 +181,7 @@ verus! {
         Poll(Pid),
         Reap(Pid, Status),
         Send(Target<Pid>),
-        Cleanup(Pid, super::reap::Action),
+        UncertainWait(Pid),
     }
 
     pub(super) open spec fn address<P>(pid: P, shared: bool) -> Target<P> {
@@ -195,7 +195,7 @@ verus! {
             Access::Poll(p) => p == pid,
             Access::Send(t) => t == address(pid, shared),
             Access::Reap(p, s) => p == pid && i == log.len()-1 && terminal == Some(s),
-            Access::Cleanup(_, _) => false,
+            Access::UncertainWait(_) => false,
         }
         &&& terminal matches Some(s) ==> log.len() > 0 && log.last() == Access::Reap(pid, s)
     }
@@ -295,7 +295,7 @@ verus! {
     }
 
     pub(super) open spec fn polled<S,E>(old: Observations<S,E>, new: Observations<S,E>, before: wake::Schedule,
-        after: wake::Schedule, pid: i32, result: Result<Child<WaitStatus>,E>) -> bool {
+        after: wake::Schedule, pid: i32, result: Result<Child,E>) -> bool {
         &&& new == Observations {
             accesses: old.accesses.push(match result { Ok(Child::Exited(s)) => Access::Reap(pid,s), _ => Access::Poll(pid) }),
             failure: match result { Err(error) => Some(error), Ok(_) => None },
@@ -330,7 +330,7 @@ pub(super) struct JobControl {
 
 verus! {
     impl JobControl {
-        pub(super) open spec fn observed<S>(self, child: Child<S>) -> Self {
+        pub(super) open spec fn observed(self, child: Child) -> Self {
             match child {
                 Child::Stopped(n) => Self { stopped_by: Some(n), ..self },
                 Child::Continued => Self { stopped_by: None, requested: None },
@@ -358,7 +358,7 @@ impl JobControl {
         ensures *final(self) == old(self).observed(child),
             result == match child { Child::Exited(status) => Some(status), _ => None },
     ))]
-    fn observe<Status>(&mut self, child: Child<Status>) -> Option<Status> {
+    fn observe(&mut self, child: Child) -> Option<WaitStatus> {
         match child {
             Child::Unchanged => (),
             Child::Stopped(signal) => self.stopped_by = Some(signal),
@@ -406,7 +406,7 @@ impl JobControl {
     },
     r matches Ok(Child::Exited(status)) ==> child::decoded(status.0) == Some(Child::Exited(status)),
 ))]
-fn poll_child<S: Supervision>(io: &mut S, child: &S::Child) -> Result<Child<WaitStatus>, S::Error> {
+fn poll_child<S: Supervision>(io: &mut S, child: &S::Child) -> Result<Child, S::Error> {
     let pid = child.pid();
     let observed = io.wait_raw(child);
     child::poll(pid, observed)

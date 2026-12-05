@@ -9,6 +9,14 @@ pub(super) enum Group {
     ChildLed,
 }
 
+verus! {
+    impl Group {
+        pub(super) open spec fn configured(self) -> i32 {
+            match self { Self::Shared(pgid) => pgid, Self::ChildLed => 0 }
+        }
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Group {
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (self is Shared),))]
@@ -17,7 +25,7 @@ impl Group {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        ensures r == match self { Self::Shared(pgid) => pgid, Self::ChildLed => 0 },
+        ensures r == self.configured(),
     ))]
     pub(super) fn argument(self) -> i32 {
         match self {

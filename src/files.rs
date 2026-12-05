@@ -449,12 +449,6 @@ pub(crate) fn edit_after(
         &path,
         editor,
     )
-    .map(|outcome| match outcome {
-        DirectEditOutcome::Edited => DirectEditOutcome::Edited,
-        DirectEditOutcome::ProducerReturned(report) => {
-            DirectEditOutcome::ProducerReturned(report.into_public())
-        }
-    })
     .map_err(|cause| DirectEditError { path, cause })
 }
 

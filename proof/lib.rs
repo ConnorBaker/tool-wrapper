@@ -103,47 +103,34 @@ verified_modules! {
 use vstd::prelude::*;
 
 verus! {
-    spec fn launched<M,A,P,E>(launch: Seq<launch::Event<M,A,P,child::WaitStatus,E>>, parent:i32, watched:M,
-        report: launch::Report<child::WaitStatus,E>, outcome: Result<child::Outcome<child::WaitStatus,E>,E>) -> bool {
-        &&& outcome == report.result()
-        &&& report.cleanup == launch::cleanup_observed(launch)
-        &&& report.unrestored_stop == launch::stop_observed(launch)
-        &&& if launch.len() == 0 { report.outcome is Err } else {
-            &&& launch[0] matches launch::Event::Saved(mask,action) &&
-                launch.last() == launch::Event::Released(report.restoration) && report.restoration is Attempted &&
-                launch::attempted(launch.drop_last(), parent, watched, mask, action, report.outcome)
+    spec fn reaped_status<M,E>(stage: launch::Stage<M,E>, report: launch::Report<E>, status:child::WaitStatus) -> bool {
+        &&& status.0 == 0 ==> (report.restoration matches signals::SignalRestoration::Attempted { disposition, mask } && disposition is Ok && mask is Ok)
+        &&& stage matches launch::Stage::Finished(seen) && {
+            &&& seen.waits.len() > 0 && seen.waits.last() == supervision::Access::Reap(seen.pid,status)
+            &&& child::decoded(status.0) == Some(child::Child::Exited(status))
+            &&& identity::owned_accesses(seen.waits, seen.pid, seen.group is Shared)
         }
     }
 
-    spec fn reaped_status<M,A,P,E>(launch: Seq<launch::Event<M,A,P,child::WaitStatus,E>>, status:child::WaitStatus) -> bool {
-        &&& launch.len() == 9
-        &&& status.0 == 0 ==> (launch.last() matches launch::Event::Released(signals::SignalRestoration::Attempted { disposition, mask }) && disposition is Ok && mask is Ok)
-        &&& launch[1] matches launch::Event::Group(group) &&
-            launch[5] matches launch::Event::Spawned(Ok(pid)) &&
-            launch[7] matches launch::Event::Finished(target, accesses, cleanup, result, _, _) && {
-                &&& result == Ok(status) && target == pid && cleanup.len() == 0
-                &&& accesses.len() > 0 && accesses.last() == supervision::Access::Reap(pid,status)
-                &&& child::decoded(status.0) == Some(child::Child::Exited(status))
-                &&& identity::owned_accesses(accesses, cleanup, pid, group is Shared)
-            }
+    proof fn reaped_from_launch<P:launch::Parent>(stage: launch::Stage<P::Mask,P::Error>, watched:P::Mask,
+        report:launch::Report<P::Error>, status:child::WaitStatus)
+        requires launch::reported::<P>(stage,watched,report), report.result() == Ok(child::Outcome::Exited(status)),
+        ensures reaped_status(stage,report,status),
+    {
+        let seen = stage->Finished_0;
+        assert(seen.waits + seen.cleanup.accesses(seen.pid) =~= seen.waits);
     }
-
-    proof fn reaped_from_launch<M,A,P,E>(launch: Seq<launch::Event<M,A,P,child::WaitStatus,E>>,
-        parent:i32, watched:M, report:launch::Report<child::WaitStatus,E>, status:child::WaitStatus)
-        requires launched(launch,parent,watched,report,Ok(child::Outcome::Exited(status))),
-        ensures reaped_status(launch,status),
-    {}
 
     /// A returning application that passes through run_then's result. The inputs
     /// are the postconditions of the actual launch, completion and entry drivers.
-    proof fn supervised_process<M,A,P,L,T,C,E>(
-        launch: Seq<launch::Event<M,A,P,child::WaitStatus,E>>, parent: i32, watched: M,
-        report: launch::Report<child::WaitStatus,E>, outcome: Result<child::Outcome<child::WaitStatus,E>,E>,
+    proof fn supervised_process<P:launch::Parent<Error=E>,L,T,C,E>(
+        stage: launch::Stage<P::Mask,E>, watched: P::Mask,
+        report: launch::Report<E>, outcome: Result<child::Outcome<E>,E>,
         entry: Seq<entry::Event<L,T,C,E>>, callback: C, byte: u8,
         state: completion::CompletionState<E>, phase: completion::ExitPhase, forwarded: Result<i32,E>,
     )
         requires
-            launched(launch,parent,watched,report,outcome),
+            launch::reported::<P>(stage,watched,report), outcome == report.result(),
             completion::completed(outcome, state, phase, forwarded),
             entry::returned(entry, callback, byte), entry.len() >= 3,
             entry[2] matches entry::Event::Called(_, _, r) && r == forwarded,
@@ -151,7 +138,7 @@ verus! {
             Err(_) => byte == 1 && state is ReleasedOnError && phase is Ready,
             Ok(child::Outcome::LaunchFailed(_)) => byte == 127 && state is Discarded && phase is Ready,
             Ok(child::Outcome::Exited(status)) => {
-                &&& reaped_status(launch,status)
+                &&& reaped_status(stage,report,status)
                 &&& if status.0 == 0 { state is Completed } else { state is Discarded }
                 &&& match state {
                     completion::CompletionState::Completed(Err(_)) => byte == 1 && phase is Ready,
@@ -166,23 +153,23 @@ verus! {
         },
     {
         if let Ok(child::Outcome::Exited(status)) = outcome {
-            reaped_from_launch(launch,parent,watched,report,status);
+            reaped_from_launch::<P>(stage,watched,report,status);
         }
         let raw = match outcome { Ok(child::Outcome::Exited(s)) => s.0, _ => 0 };
         entry::supervised_exit_byte(entry, callback, byte, raw, outcome, state, phase, forwarded);
     }
 
     /// Even an output lookup after preflight requires the direct child's exact zero wait word.
-    proof fn edited_producer<M,A,Pid,P,H,C,E,Cmd,S>(
-        launch: Seq<launch::Event<M,A,Pid,child::WaitStatus,E>>, parent:i32, watched:M,
-        report: launch::Report<child::WaitStatus,E>, run: Option<(Cmd,S,producer::RunResult<E>)>, log: Seq<direct::Event<P,H,C,E>>,
+    proof fn edited_producer<L:launch::Parent<Error=E>,P,H,C,E,Cmd,S>(
+        stage: launch::Stage<L::Mask,E>, watched:L::Mask,
+        report: launch::Report<E>, run: Option<(Cmd,S,producer::RunResult<E>)>, log: Seq<direct::Event<P,H,C,E>>,
         path:P, command:Cmd, scratch:S, editor:C, result:Result<direct::DirectEditOutcome<producer::RunResult<E>>,direct::DirectEditCause<E>>,
     )
         requires direct::produced(log,path,command,scratch,editor,run,result),
-            run matches Some((_,_,r)) ==> r == report && launched(launch,parent,watched,report,report.result()),
+            run matches Some((_,_,r)) ==> r == report && launch::reported::<L>(stage,watched,report),
         ensures log.len() > 1 ==> {
             &&& run == Some((command,scratch,report)) && report.result() == Ok(child::Outcome::Exited(child::WaitStatus(0)))
-            &&& reaped_status(launch,child::WaitStatus(0))
+            &&& reaped_status(stage,report,child::WaitStatus(0))
             &&& log[1] matches direct::Event::Lookup(name,_) && name == path
             &&& log.len() > 3 ==> (log[3] matches direct::Event::Edit(file,size,called,_) ==> {
                 &&& called == editor
@@ -207,20 +194,20 @@ verus! {
             }
         },
     {
-        if log.len() > 1 { reaped_from_launch(launch,parent,watched,report,child::WaitStatus(0)); }
+        if log.len() > 1 { reaped_from_launch::<L>(stage,watched,report,child::WaitStatus(0)); }
     }
 
     /// A rename attempt follows the caller's exact editor and sync on the opened staged file.
-    proof fn published_producer<M,A,Pid,P,D,Cmd,S,C,H,E,B:producer::Builder<P,Command=Cmd,Error=E>>(
-        launch: Seq<launch::Event<M,A,Pid,child::WaitStatus,E>>, parent:i32, watched:M,
-        report: launch::Report<child::WaitStatus,E>, target:reservation::ReservationResult<P,D,E>, build:B, scratch:S, editor:C,
+    proof fn published_producer<L:launch::Parent<Error=E>,P,D,Cmd,S,C,H,E,B:producer::Builder<P,Command=Cmd,Error=E>>(
+        stage: launch::Stage<L::Mask,E>, watched:L::Mask,
+        report: launch::Report<E>, target:reservation::ReservationResult<P,D,E>, build:B, scratch:S, editor:C,
         run:Option<(Cmd,S,producer::RunResult<E>)>, state:completion::CompletionState<E>,
         log:Seq<publication::Event<P,H,C,E>>, result:Result<publication::PublishOutcome<producer::RunResult<E>>,publication::PublicationError<E>>,
     )
         requires reservation::performed(target,build,scratch,editor,run,state,log,result),
-            run matches Some((_,_,observed)) ==> observed == report && launched(launch,parent,watched,report,report.result()),
+            run matches Some((_,_,observed)) ==> observed == report && launch::reported::<L>(stage,watched,report),
         ensures log.len() > 0 ==> (target matches Ok(reserved) && {
-            &&& reaped_status(launch,child::WaitStatus(0))
+            &&& reaped_status(stage,report,child::WaitStatus(0))
             &&& build.prepared(reserved.staged) matches Ok(command) &&
                 run == Some((command,scratch,report)) && report.result() == Ok(child::Outcome::Exited(child::WaitStatus(0)))
             &&& log[0] matches publication::Event::Open(p,_) && p == reserved.staged
@@ -248,7 +235,7 @@ verus! {
         }),
     {
         if log.len() > 0 {
-            reaped_from_launch(launch,parent,watched,report,child::WaitStatus(0));
+            reaped_from_launch::<L>(stage,watched,report,child::WaitStatus(0));
         }
     }
 

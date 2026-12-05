@@ -12,7 +12,20 @@ The numbered proposals describe the reviewed 18,532-line tree. [Implementation d
 
 ## Four redesigns at subsystem scale
 
-5. **Let ownership express which child may be signaled or reaped.** Create a private supervision session from the successfully spawned child, carrying its handle, group policy, and watched mask. Poll and forward through that session. A successful consuming wait retires access to the child. Today supervision records `Access`, cleanup records `Action`, and the PID proof translates both into `Call`. Launch and the composition theorem then look up facts in numbered trace slots. Use one history of addressed operations and results, with a typed launch outcome. Keep independent laws for target identity, actual group recipients, absence of accesses after a consuming wait, restoration order, and wakeup progress. An attempted wait that errors still needs its own outcome. Rust ownership by itself establishes none of the kernel assumptions about PID reuse or reaping. The five core files occupy **1,110 lines**. [Supervisor](../src/process/supervision.rs) · [Cleanup](../src/process/reap.rs) · [Identity](../src/process/identity.rs) · [Launch](../src/process/launch.rs) · [Wakeups](../src/process/wake.rs)
+5. **Let ownership express which child may be signaled or reaped.** The launch stages now bind the spawned child to the waiter and certify the effects that admitted the current stage. The latest cleanup observation determines the caller's result and supplies the PID lifetime theorem with the same type of addressed access used by supervision. The next reduction is to make the lifetime of polling and forwarding explicit in the owning Rust session, retiring access after a consuming or uncertain final wait. Preserve the laws for group recipients, restoration order and wakeup progress. Exclusive reaping and Linux's PID reservation supply the kernel premises. [Supervisor](../src/process/supervision.rs) · [Cleanup](../src/process/reap.rs) · [Identity](../src/process/identity.rs) · [Launch](../src/process/launch.rs) · [Wakeups](../src/process/wake.rs)
+
+   The bounded native-runner check compares the fields returned by the native
+   adapter with the symbolic observations supplied to its launch stub. Opaque
+   errors are compared by errno or by the identity of the original boxed
+   payload. The command, watched mask and scratch lease each have their own
+   observable identity at the boundary. [Kani runner check](../proof/producer_runner.rs)
+
+   Verus can generate linear tokens for a state machine. A token for a live
+   child would let a consuming wait retire the authority to use the handle.
+   The Linux PID reservation theorem would still supply the relation between
+   that handle and the target of a kernel call. The sequential launch stage
+   already checks admission with one mutable owner.
+   [Verus transition systems](https://verus-lang.github.io/verus/state_machines/high-level-idea.html) · [PID lifetime](../src/process/identity.rs)
 
 6. **Build response rewrites from completed original argument spans.** A completed group can identify the original words consumed and its optional final-word replacement. A staged child can carry a proof-only witness tying its words to the retained descriptor. Assemble the final argv from those spans once. The current proof repeatedly establishes that editing a later word or registering a later file preserves earlier groups. A related duplication expresses separator-delimited includes in both `Plan::fields` and `paths::field_words`, then proves their flattened visits agree. Give the scanner and callback-order property one definition of a field boundary. Preserve lazy reads per occurrence, stateful grammar callbacks, early break, the borrowed no-edit path, empty fields and exact separators. An eager parse tree would change when reads and callbacks occur. The four modules occupy **1,124 lines**. [Model](../src/response/model.rs) · [Replay](../src/response/replay.rs) · [Paths](../src/response/paths.rs) · [Includes](../src/response/include.rs)
 
@@ -321,3 +334,25 @@ both counts at `u32::MAX` and the last entry as the name table. It verified in
 114 seconds with 1.4 GiB peak resident memory. These local aarch64 observations
 used logical cores 15 and 18 respectively. The one-minute system load during
 the comparison was 1.1–2.2. [Symbolic image harness](../proof/object_elf.rs)
+
+## Launch, cleanup and the native runner
+
+Against `3565f9a`, this pass removes 107 physical Rust lines, including
+comments, annotations and blanks. Production files with inline contracts
+account for 85 lines, standalone proofs and harnesses for 12, and native
+fixtures for 10.
+
+The launch stage certifies earlier admitted effects. Cleanup supplies one
+observation from which the public result and the addressed child accesses
+follow. The application consumes the same report and wait word as the
+launch driver. The Kani experiment that generated a whole symbolic report
+through a generic error mapping reached all 13 cases on both architectures.
+AArch64 also reported five allocator violations in the harness. The shipped
+check continues to construct its launch observations field by field, using
+the same report type as the public handoff.
+[Launch law](./design.md#deriving-process-completion) · [Cleanup](../src/process/reap.rs) · [Native runner](../proof/producer_runner.rs)
+
+Verus rejected removing the child hook, releasing the guard before restoring
+signals, inverting output-pipe admission and skipping the final wait after
+`ESRCH`. The Linux fixtures exercise actual signal and wait effects on both
+supported architectures. [Verification inventory](./verification.md#process-lifecycle)

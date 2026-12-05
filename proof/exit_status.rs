@@ -21,7 +21,9 @@ fn public_exit_requests_signal_and_returns_the_fallback() {
     // SAFETY: The selected byte lies inside the ABI-sized signal set.
     let set_size = unsafe { exit_script(signal.unwrap_or(0), outcomes, raise_error, witness) };
     assert_eq!(set_size, size_of::<libc::sigset_t>());
-    let code = tool_wrapper::process::exit_status(status);
+    let code = tool_wrapper::process::exit_status(
+        tool_wrapper::process::WaitStatus::from_exit_status(status),
+    );
     // SAFETY: The linked model returns its call count without any arguments.
     assert_eq!(
         unsafe { exit_calls() },

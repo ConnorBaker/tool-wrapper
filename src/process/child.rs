@@ -3,25 +3,25 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-pub(super) enum Child<Status> {
+pub(super) enum Child {
     Unchanged,
     Stopped(i32),
     Continued,
-    Exited(Status),
+    Exited(WaitStatus),
 }
 
 /// The direct child terminated or launch failed before its terminal status could be observed.
 #[derive(Debug)]
-pub enum Outcome<Status, Error> {
+pub enum Outcome<Error> {
     /// The complete wait status, including signal and core-dump bits.
-    Exited(Status),
+    Exited(WaitStatus),
     /// Lease setup, spawn, or a child hook failed.
     LaunchFailed(Error),
 }
 
-// Keep the entire wait word, including its core bit, for the public ExitStatus.
-#[derive(Clone, Copy)]
-pub(crate) struct WaitStatus(pub(super) i32);
+/// The Linux wait word for a direct child, including signal and core-dump bits.
+#[derive(Clone, Copy, Debug)]
+pub struct WaitStatus(pub i32);
 
 pub(super) enum Termination {
     Code(u8),
@@ -58,7 +58,7 @@ impl WaitStatus {
 }
 
 verus! {
-    pub(super) open spec fn decoded(raw: i32) -> Option<Child<WaitStatus>> {
+    pub(super) open spec fn decoded(raw: i32) -> Option<Child> {
         if raw as u8 == 127 { Some(Child::Stopped(((raw >> 8) as u8) as i32)) }
         else if raw == 0xffff { Some(Child::Continued) }
         else if WaitStatus(raw).cause() is Other { None }
@@ -67,7 +67,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl Child<WaitStatus> {
+impl Child {
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == decoded(raw),))]
     pub(super) fn from_wait(raw: i32) -> Option<Self> {
         if raw as u8 == 127 {
@@ -86,12 +86,16 @@ impl Child<WaitStatus> {
 
 #[cfg(not(verus_keep_ghost))]
 impl WaitStatus {
-    pub(super) fn into_exit_status(self) -> std::process::ExitStatus {
+    /// View this word through the standard library's Unix exit-status API.
+    #[must_use]
+    pub fn into_exit_status(self) -> std::process::ExitStatus {
         use std::os::unix::process::ExitStatusExt;
         std::process::ExitStatus::from_raw(self.0)
     }
 
-    pub(super) fn from_exit_status(status: std::process::ExitStatus) -> Self {
+    /// Preserve the raw wait word from a standard-library child status.
+    #[must_use]
+    pub fn from_exit_status(status: std::process::ExitStatus) -> Self {
         use std::os::unix::process::ExitStatusExt;
         Self(status.into_raw())
     }
@@ -110,7 +114,7 @@ proof_trait! {
 }
 
 verus! {
-    pub(super) open spec fn interpreted<E: WaitError>(expected: i32, observed: Result<Option<(i32,i32)>,E>) -> Result<Child<WaitStatus>,E> {
+    pub(super) open spec fn interpreted<E: WaitError>(expected: i32, observed: Result<Option<(i32,i32)>,E>) -> Result<Child,E> {
         match observed {
             Err(error) => Err(error),
             Ok(None) => Ok(Child::Unchanged),
@@ -127,7 +131,7 @@ verus! {
 pub(super) fn poll<E: WaitError>(
     expected: i32,
     observed: Result<Option<(i32, i32)>, E>,
-) -> Result<Child<WaitStatus>, E> {
+) -> Result<Child, E> {
     match observed? {
         None => Ok(Child::Unchanged),
         Some((actual, _)) if actual != expected => Err(E::invalid(InvalidWait::WrongChild)),

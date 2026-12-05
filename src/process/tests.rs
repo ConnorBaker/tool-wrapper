@@ -94,7 +94,7 @@ fn supervised_launch_results() -> io::Result<()> {
     let RunOutcome::Exited(status) = Tool::run_command(child, None).into_outcome()? else {
         panic!("expected a process exit")
     };
-    assert_eq!(status.code(), Some(127));
+    assert_eq!(status.into_exit_status().code(), Some(127));
     let code = wrapper_main(
         Invocation::Standalone(Some("producer")),
         check_output_producers,
@@ -125,7 +125,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
         )
         .map_err(io::Error::other)?;
     assert!(
-        matches!(outcome, DirectEditOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.code() == Some(127))
+        matches!(outcome, DirectEditOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.into_exit_status().code() == Some(127))
     );
     assert_eq!(fs::read(&output)?, b"partial");
 
@@ -152,7 +152,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
         })
         .map_err(io::Error::other)?;
     assert!(
-        matches!(signaled, DirectEditOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.signal() == Some(libc::SIGTERM))
+        matches!(signaled, DirectEditOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.into_exit_status().signal() == Some(libc::SIGTERM))
     );
 
     #[cfg(feature = "publish")]
@@ -193,7 +193,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
                 )
                 .map_err(io::Error::other)?;
             assert!(
-                matches!(outcome, PublishOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.code() == code && s.signal() == signal)
+                matches!(outcome, PublishOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.into_exit_status().code() == code && s.into_exit_status().signal() == signal)
             );
         }
 
@@ -205,7 +205,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
             )
             .map_err(io::Error::other)?;
         assert!(
-            matches!(code, PublishOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.code() == Some(127))
+            matches!(code, PublishOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.into_exit_status().code() == Some(127))
         );
         assert_eq!(fs::read(&output)?, b"Generated");
         assert_eq!(fs::read_dir(directory.path())?.count(), 1);
@@ -232,7 +232,7 @@ fn returns_127() {
 }
 
 #[test]
-fn fatal_supervision_error_reaps_only_the_owned_child_and_preserves_errno() -> io::Result<()> {
+fn fatal_supervision_error_reaps_only_the_owned_child() -> io::Result<()> {
     // Both processes stay alive waiting for their independently held stdin.
     let start = || {
         Command::new("cat")
@@ -242,12 +242,11 @@ fn fatal_supervision_error_reaps_only_the_owned_child_and_preserves_errno() -> i
     let mut sibling = start()?;
     let mut child = start()?;
     let pid = Pid::from_child(&child);
-    let fatal = Err::<ExitStatus, _>(io::Error::from_raw_os_error(libc::EIO));
-    let (outcome, cleanup) = reap::finish(&mut child, fatal);
+    let fatal = io::Error::from_raw_os_error(libc::EIO);
+    let cleanup = reap::finish(&mut child, &fatal);
     assert!(
-        matches!(cleanup, Some(ChildCleanup::Reaped(s)) if s.into_exit_status().signal() == Some(libc::SIGKILL))
+        matches!(cleanup, ChildCleanup::Reaped(s) if s.into_exit_status().signal() == Some(libc::SIGKILL))
     );
-    assert_eq!(outcome.unwrap_err().raw_os_error(), Some(libc::EIO));
     // Check the kernel before try_wait, which could reap an exited child itself.
     assert_eq!(
         waitpid(Some(pid), WaitOptions::NOHANG).unwrap_err(),
@@ -265,16 +264,12 @@ fn fatal_supervision_error_reaps_only_the_owned_child_and_preserves_errno() -> i
         WaitId::Pid(Pid::from_child(&ended)),
         WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
     )?;
-    let fatal = Err::<ExitStatus, _>(io::Error::from_raw_os_error(libc::EIO));
-    let (_, cleanup) = reap::finish(&mut ended, fatal);
-    assert!(
-        matches!(cleanup, Some(ChildCleanup::Reaped(s)) if s.into_exit_status().code() == Some(37))
-    );
+    let cleanup = reap::finish(&mut ended, &fatal);
+    assert!(matches!(cleanup, ChildCleanup::Reaped(s) if s.into_exit_status().code() == Some(37)));
 
-    let lost = Err::<ExitStatus, _>(io::Error::from_raw_os_error(libc::ECHILD));
-    let (outcome, cleanup) = reap::finish(&mut sibling, lost);
-    assert!(matches!(cleanup, Some(ChildCleanup::OwnershipLost)));
-    assert_eq!(outcome.unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    let lost = io::Error::from_raw_os_error(libc::ECHILD);
+    let cleanup = reap::finish(&mut sibling, &lost);
+    assert!(matches!(cleanup, ChildCleanup::OwnershipLost));
     assert!(sibling.try_wait()?.is_none());
     drop(sibling.stdin.take());
     assert!(sibling.wait()?.success());

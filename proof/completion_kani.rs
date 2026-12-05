@@ -43,7 +43,7 @@ impl completion::LaunchDiagnostic for OnDrop<'_> {
 }
 
 struct ObservedRun {
-    outcome: Option<Result<child::Outcome<WaitStatus, u8>, u8>>,
+    outcome: Option<Result<child::Outcome<u8>, u8>>,
     mask: Result<(), u8>,
 }
 
@@ -133,7 +133,7 @@ impl child::WaitError for u8 {
 }
 
 fn observe(
-    outcome: Result<child::Outcome<WaitStatus, u8>, u8>,
+    outcome: Result<child::Outcome<u8>, u8>,
     mask: Result<(), u8>,
     callback: Result<(), u8>,
     at: u8,

@@ -35,7 +35,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::Command;
 use supervision::{Delivery, WatchedSignals};
 
 /// A single Unix argument's bytes, without a terminating NUL.
@@ -58,9 +58,10 @@ impl PreparedArgs {
 }
 
 /// The terminal status or launch failure observed for a command.
-pub type RunOutcome = child::Outcome<ExitStatus, io::Error>;
+pub type RunOutcome = child::Outcome<io::Error>;
 /// Both the primary command outcome and the caller's signal restoration.
-pub type RunReport = launch::Report<ExitStatus, io::Error>;
+pub type RunReport = launch::Report<io::Error>;
+pub use child::WaitStatus;
 pub use reap::ChildCleanup;
 pub use signals::{SignalRestoration, UnrestoredStop};
 
@@ -82,63 +83,16 @@ impl RunReport {
             }
         }
     }
-
-    /// Project the report for a returning CLI. A zero wait word requires
-    /// successful restoration. A failing status or prior error takes priority.
-    ///
-    /// # Errors
-    /// Returns a setup or supervision error, or the first restoration error after success.
-    pub fn into_outcome(self) -> io::Result<RunOutcome> {
-        use std::os::unix::process::ExitStatusExt;
-        let zero = matches!(&self.outcome, Ok(RunOutcome::Exited(s)) if s.into_raw() == 0);
-        self.project_status(zero)
-    }
 }
 
-impl launch::Report<child::WaitStatus, io::Error> {
-    pub(crate) fn into_public(self) -> RunReport {
-        RunReport {
-            unrestored_stop: self.unrestored_stop,
-            outcome: self
-                .outcome
-                .map(|o| o.map_status(child::WaitStatus::into_exit_status)),
-            cleanup: self
-                .cleanup
-                .map(|c| c.map_status(child::WaitStatus::into_exit_status)),
-            restoration: self.restoration,
-        }
-    }
-}
-
-impl<S: std::fmt::Display, E: std::fmt::Display> std::fmt::Display for ChildCleanup<S, E> {
+impl<E: std::fmt::Display> std::fmt::Display for ChildCleanup<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Reaped(s) => write!(f, "direct child reaped with {s}"),
+            Self::Reaped(s) => write!(f, "direct child reaped with {}", s.into_exit_status()),
             Self::OwnershipLost => f.write_str("supervision reported ECHILD before cleanup"),
             Self::ProbeFailed(e) => write!(f, "failed to probe the direct child: {e}"),
             Self::KillFailed(e) => write!(f, "failed to terminate the direct child: {e}"),
             Self::WaitFailed(e) => write!(f, "failed to reap the direct child: {e}"),
-        }
-    }
-}
-
-impl<S, E> ChildCleanup<S, E> {
-    fn map_status<T>(self, f: impl FnOnce(S) -> T) -> ChildCleanup<T, E> {
-        match self {
-            Self::Reaped(s) => ChildCleanup::Reaped(f(s)),
-            Self::OwnershipLost => ChildCleanup::OwnershipLost,
-            Self::ProbeFailed(e) => ChildCleanup::ProbeFailed(e),
-            Self::KillFailed(e) => ChildCleanup::KillFailed(e),
-            Self::WaitFailed(e) => ChildCleanup::WaitFailed(e),
-        }
-    }
-}
-
-impl<S, E> child::Outcome<S, E> {
-    fn map_status<T>(self, f: impl FnOnce(S) -> T) -> child::Outcome<T, E> {
-        match self {
-            Self::Exited(status) => child::Outcome::Exited(f(status)),
-            Self::LaunchFailed(error) => child::Outcome::LaunchFailed(error),
         }
     }
 }
@@ -289,13 +243,10 @@ impl Tool {
     /// waits after success or ESRCH. ECHILD ends cleanup immediately.
     #[must_use]
     pub fn run_command(mut command: Command, lease: Option<&File>) -> RunReport {
-        Self::supervise_command(&mut command, lease).into_public()
+        Self::supervise_command(&mut command, lease)
     }
 
-    fn supervise_command(
-        command: &mut Command,
-        lease: Option<&File>,
-    ) -> launch::Report<child::WaitStatus, io::Error> {
+    fn supervise_command(command: &mut Command, lease: Option<&File>) -> launch::Report<io::Error> {
         let mut parent = LinuxLaunch {
             command,
             lease,
@@ -477,7 +428,7 @@ fn watched_signals() -> libc::sigset_t {
 struct LinuxLaunch<'a> {
     command: &'a mut Command,
     lease: Option<&'a File>,
-    saved: Option<(libc::sigset_t, libc::sigaction)>,
+    saved: Option<launch::ChildSetup<libc::sigset_t, libc::sigaction>>,
 }
 
 impl launch::Parent for LinuxLaunch<'_> {
@@ -487,8 +438,8 @@ impl launch::Parent for LinuxLaunch<'_> {
     type Waiter = LinuxSupervision;
     type Error = io::Error;
 
-    fn protect(&mut self, mask: &Self::Mask, action: &Self::Action) {
-        self.saved = Some((*mask, *action));
+    fn protect(&mut self, setup: launch::ChildSetup<Self::Mask, Self::Action>) {
+        self.saved = Some(setup);
     }
 
     fn group(&mut self) -> group::Group {
@@ -527,17 +478,14 @@ impl launch::Parent for LinuxLaunch<'_> {
         &mut self,
         child: &mut Self::Child,
         watched: &Self::Mask,
-    ) -> (LinuxSupervision, launch::OutputPipes) {
+    ) -> (LinuxSupervision, bool) {
         drop(child.stdin.take());
         (
             LinuxSupervision {
                 watched: *watched,
                 unrestored_stop: None,
             },
-            launch::OutputPipes {
-                stdout: child.stdout.is_some(),
-                stderr: child.stderr.is_some(),
-            },
+            child.stdout.is_some() || child.stderr.is_some(),
         )
     }
 
@@ -552,7 +500,6 @@ impl launch::Parent for LinuxLaunch<'_> {
         &mut self,
         child: Self::Child,
         waiter: LinuxSupervision,
-        _: &io::Result<child::WaitStatus>,
     ) -> Option<UnrestoredStop<io::Error>> {
         drop(child);
         waiter.unrestored_stop
@@ -570,8 +517,8 @@ impl Drop for LinuxLaunch<'_> {
     fn drop(&mut self) {
         // The verified driver handles every ordinary return. Preserve restoration
         // during unwinding after the saved state has been installed.
-        if let Some((mask, action)) = self.saved.take() {
-            let _ = signals::restore(&mut LinuxSignalIo, &mask, &action);
+        if let Some(setup) = self.saved.take() {
+            let _ = setup.restore(&mut LinuxSignalIo);
         }
     }
 }
@@ -978,15 +925,15 @@ impl signals::StopIo for LinuxStop {
 /// Return the exit code or reset, unblock, and re-raise the terminating
 /// signal in the wrapper process. Run this after releasing resources.
 #[must_use = "if no signal terminates the wrapper, exit with this status"]
-pub fn exit_status(status: ExitStatus) -> i32 {
-    completion::propagate(&mut LinuxExit, child::WaitStatus::from_exit_status(status))
+pub fn exit_status(status: WaitStatus) -> i32 {
+    completion::propagate(&mut LinuxExit, status)
 }
 
 pub(crate) struct LinuxExit;
 
 impl completion::ExitIo for LinuxExit {
     fn reset(&mut self, signal: i32) {
-        // SAFETY: ExitStatus supplies the terminating signal from the wait status.
+        // SAFETY: The wait decoder supplies the terminating signal number.
         unsafe { libc::signal(signal, libc::SIG_DFL) };
     }
 
@@ -1001,7 +948,7 @@ impl completion::ExitIo for LinuxExit {
     }
 
     fn raise(&mut self, signal: i32) {
-        // SAFETY: ExitStatus supplied this signal.
+        // SAFETY: The wait decoder supplies the terminating signal number.
         unsafe { libc::raise(signal) };
     }
 }
