@@ -49,7 +49,8 @@ table, each other row's name starts at its declared byte index and ends
 before the first NUL. An empty table permits only the unnamed index zero
 for those rows. A file-backed section's payload coordinates come from the
 same row as its name index. `SHT_NOBITS` has no payload to edit. A matching
-compressed file-backed section is rejected.
+compressed file-backed section is rejected. After layout validation the
+editor visits the matching file-backed rows in their original order.
 [Object adapter](../src/artifact/object_elf.rs) · [Verification inventory](verification.md#artifact-layout-and-byte-transforms)
 
 A structurally admissible image has the ELF64 little-endian identification
@@ -97,17 +98,23 @@ request advances the same cache before the parser decides which observation
 to request next. A miss attempts one allocation and exact read for that
 interval, or rejects an unrepresentable length before allocation. A terminal
 failure retains the previously cached bytes, ends the prefix and supplies the
-original error to the editor. A short successful read fills a prefix and
-advances both the file offset and the unfilled destination by the returned
-count. The standard library retries an interrupted syscall on that same
-remaining range.
-A zero-byte read with bytes still due returns unexpected EOF.
+original error to the editor.
 The stable image and the version policy determine the request sequence if
 all physical loads succeed. The caller observes that sequence through its
 first structural rejection or the first failed load, whichever occurs
 first. A failed load must belong to the issued prefix and miss the cache at
 the time of the request. A larger overlapping interval that would have
 succeeded later imposes no condition on that failure.
+
+An exact positioned transfer denotes the cursor obtained from its call
+history. Every request starts at the cursor and supplies the remaining
+suffix. A positive reply moves the cursor by that count. `EINTR` leaves it
+in place. A terminal OS error reports its original errno, and a zero reply
+with bytes due reports EOF on read or `WriteZero` on write. Success requires
+the cursor to reach the end. The same law governs both directions. The read
+relates the transferred bytes to the stable image. The write relates the
+acknowledged prefix and any uncertain direct-I/O interval to the final image.
+[Cursor law](../proof/transfers.rs)
 
 Admission issues at most eight logical byte requests drawn from at most
 five distinct metadata intervals. Their coordinates come from the fixed

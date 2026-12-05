@@ -3,14 +3,10 @@
 pub(super) mod pread;
 
 use crate::metadata_cache::{self as cache, CacheState, Slot};
+use crate::transfers::{self, libc};
 pub(super) use cache::history::ReadFailure as Error;
 use vstd::iset::ISet;
 use vstd::prelude::*;
-
-// Linux aarch64 and x86_64 share this UAPI value.
-pub(super) mod libc {
-    pub(crate) const EINTR: i32 = 4;
-}
 
 mod io {
     pub(super) use super::Error;
@@ -31,47 +27,23 @@ impl Error {
     }
 }
 
-#[derive(Copy, Clone)]
-pub(super) struct Call { pub(super) at: u64, pub(super) len: usize, pub(super) reply: Result<usize, Error> }
+pub(super) type Call = transfers::Call<usize, Error>;
 
-pub(super) open spec fn requested(call: Call, at: int, end: int) -> bool {
-    at < end && call.at == at && call.len == end - at
-}
-
-// A trace of retries and positive short reads identifies the next file byte.
-pub(super) open spec fn progress(start: int, end: int, prior: nat, trace: Seq<Call>) -> Option<int>
-    decreases trace.len(),
-{
-    if trace.len() <= prior { Some(start) } else {
-        match progress(start, end, prior, trace.drop_last()) {
-            Some(at) if requested(trace.last(), at, end) => match trace.last().reply {
-                Ok(n) if 0 < n <= trace.last().len => Some(at + n),
-                Err(Error::Os(libc::EINTR)) => Some(at),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
+pub(super) open spec fn read_cursor(start: int, end: int, prior: nat, trace: Seq<Call>, result: Result<(), Error>) -> Option<int> {
+    transfers::cursor(start,prior,trace,
+        |len: usize,at: int| if at < end && len == end - at { Some(len) } else { None },
+        Error::Os(libc::EINTR),Error::UnexpectedEof,result)
 }
 
 pub(super) open spec fn ended(start: int, end: int, prior: nat, trace: Seq<Call>, result: Result<(), Error>) -> bool {
-    match result {
-        Ok(()) => progress(start, end, prior, trace) == Some(end),
-        Err(error) => trace.len() > prior && match progress(start, end, prior, trace.drop_last()) {
-            Some(at) => requested(trace.last(), at, end) && match trace.last().reply {
-                Ok(0) => error == Error::UnexpectedEof,
-                Err(e) => e == error && e != Error::Os(libc::EINTR),
-                _ => false,
-            },
-            None => false,
-        },
-    }
+    let last = read_cursor(start,end,prior,trace,result);
+    if result is Ok { last == Some(end) } else { last is Some }
 }
 
 pub(super) open spec fn error_prefix(
     start: int, end: int, prior: nat, trace: Seq<Call>, image: Seq<u8>, out: Seq<u8>,
 ) -> bool {
-    match progress(start, end, prior, trace.drop_last()) {
+    match read_cursor(start,end,prior,trace.drop_last(),Ok(())) {
         Some(at) => out.take(at - start) == image.subrange(start, at),
         None => false,
     }
@@ -86,7 +58,7 @@ pub(super) trait Reader {
     fn read_at(&mut self, buf: &mut [u8], off: u64) -> (r: Result<usize, Error>)
         ensures final(self).permitted_calls() == old(self).permitted_calls(),
             final(self).permitted_calls().contains(final(self).calls()), final(self).image() == old(self).image(),
-            final(self).calls() == old(self).calls().push(Call { at: off, len: old(buf).len(), reply: r }),
+            final(self).calls() == old(self).calls().push(Call { at: off, buf: old(buf).len(), reply: r }),
             final(self).calls().drop_last() == old(self).calls(),
             final(buf).len() == old(buf).len(),
             match r {
@@ -117,7 +89,7 @@ fn exact<R: Reader>(reader: &mut R, out: &mut [u8], start: u64) -> (r: Result<()
     let mut offset = start;
     #[verifier::allow_complex_invariants]
     while include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/remaining.rs"))
-        invariant_except_break progress(start as int, start + size, before.len(), reader.calls()) == Some(offset as int),
+        invariant_except_break read_cursor(start as int, start + size, before.len(), reader.calls(), Ok(())) == Some(offset as int),
         invariant reader.permitted_calls() == permitted, permitted.contains(reader.calls()),
             reader.image() == image, before.is_prefix_of(reader.calls()),
             start <= offset, offset + buf.len() == start + size <= u64::MAX, start + size <= image.len(),
@@ -164,15 +136,8 @@ fn reserve_bytes<A: Allocator>(allocator: &mut A, count: usize) -> (r: Result<Ve
         match r {Ok(bytes) => bytes.len() == 0, Err(e) => e == Error::Allocation},
 { include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/reserve.rs")) }
 
-pub(super) open spec fn read_result(
-    image: Seq<u8>, before: Seq<Call>, after: Seq<Call>, offset: u64, count: u64, r: Result<Vec<u8>, Error>,
-) -> bool {
-    before.is_prefix_of(after) && match r {
-        Ok(bytes) => bytes@ == image.subrange(offset as int, offset + count) &&
-            ended(offset as int, offset + count, before.len(), after, Ok(())),
-        Err(e) => ((e == Error::AddressRange || e == Error::Allocation) && after == before)
-            || ended(offset as int, offset + count, before.len(), after, Err(e)),
-    }
+pub(super) open spec fn failure<T>(r: Result<T, Error>) -> Option<Error> {
+    match r { Ok(_) => None, Err(e) => Some(e) }
 }
 
 pub(super) open spec fn compatible<R: Reader, A: Allocator>(file:R, allocator:A) -> bool {
@@ -181,25 +146,33 @@ pub(super) open spec fn compatible<R: Reader, A: Allocator>(file:R, allocator:A)
 }
 
 pub(super) open spec fn exact_effect<R:Reader,A:Allocator>(
-    before:R, initial:A, after:R, final_alloc:A, at:u64, n:u64, r:Result<Vec<u8>,Error>,
+    entry:(R,A), exit:(R,A), request:(u64,u64), error:Option<Error>,
 ) -> bool {
+    let (before,initial) = entry;
+    let (after,final_alloc) = exit;
+    let (at,n) = request;
     &&& after.image() == before.image()
     &&& after.permitted_calls() == before.permitted_calls()
     &&& final_alloc.permitted_reservations() == initial.permitted_reservations()
     &&& compatible(after,final_alloc)
-    &&& (r == Err::<Vec<u8>,Error>(Error::AddressRange)) == (n as int > usize::MAX)
-    &&& read_result(before.image(),before.calls(),after.calls(),at,n,r)
-    &&& final_alloc.reservations() == if r == Err::<Vec<u8>,Error>(Error::AddressRange) {
+    &&& (error == Some(Error::AddressRange)) == (n as int > usize::MAX)
+    &&& before.calls().is_prefix_of(after.calls())
+    &&& match error {
+        Some(Error::AddressRange | Error::Allocation) => after.calls() == before.calls(),
+        _ => ended(at as int,at+n,before.calls().len(),after.calls(),match error { Some(e) => Err(e), None => Ok(()) }),
+    }
+    &&& final_alloc.reservations() == if error == Some(Error::AddressRange) {
         initial.reservations()
     } else {
-        initial.reservations().push((n as usize, r != Err::<Vec<u8>,Error>(Error::Allocation)))
+        initial.reservations().push((n as usize, error != Some(Error::Allocation)))
     }
 }
 
 pub(super) fn read_file<R: Reader, A: Allocator>(file: &mut R, allocator: &mut A, offset: u64, count: u64)
     -> (r: Result<Vec<u8>, Error>)
     requires compatible(*old(file),*old(allocator)), offset + count <= u64::MAX, offset + count <= old(file).image().len(),
-    ensures exact_effect(*old(file),*old(allocator),*final(file),*final(allocator),offset,count,r),
+    ensures exact_effect((*old(file),*old(allocator)),(*final(file),*final(allocator)),(offset,count),failure(r)),
+        r matches Ok(bytes) ==> bytes@ == old(file).image().subrange(offset as int, offset + count),
 { include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/read_file.rs")) }
 
 pub(super) fn cached<'a, C: Slot, R: Reader, A: Allocator>(
@@ -226,12 +199,10 @@ pub(super) fn cached<'a, C: Slot, R: Reader, A: Allocator>(
         &&& reply matches Ok(part) ==> part.len() == n && crate::file_bytes::located(image,at as int,part@)
             && (n > 0 ==> cache::retained(before.blocks,after.blocks,at,n,part@))
         &&& if fetch {
-            match reply {
-                Ok(part) => (*final(pending)) is None && after.blocks == before.blocks.push((at,part@)) &&
-                    exists|bytes:Vec<u8>| bytes@ == part@ &&
-                        #[trigger] exact_effect(old(io).0,old(io).1,final(io).0,final(io).1,at,n,Ok(bytes)),
-                Err(()) => after.blocks == before.blocks && ((*final(pending)) matches Some(e) &&
-                    exact_effect(old(io).0,old(io).1,final(io).0,final(io).1,at,n,Err(e))),
+            &&& exact_effect(*old(io),*final(io),(at,n),*final(pending))
+            &&& match reply {
+                Ok(part) => (*final(pending)) is None && after.blocks == before.blocks.push((at,part@)),
+                Err(()) => after.blocks == before.blocks && (*final(pending)) is Some,
             }
         } else {
             &&& *final(io) == *old(io)
@@ -245,7 +216,8 @@ pub(super) fn cached<'a, C: Slot, R: Reader, A: Allocator>(
     let load = |actual:&mut (R,A), p:u64, count:u64| -> (r:Result<Vec<u8>,Error>)
         requires compatible(old(actual).0,old(actual).1), p + count <= u64::MAX,
             p + count <= old(actual).0.image().len(),
-        ensures exact_effect(old(actual).0,old(actual).1,final(actual).0,final(actual).1,p,count,r),
+        ensures exact_effect(*old(actual),*final(actual),(p,count),failure(r)),
+            r matches Ok(bytes) ==> bytes@ == old(actual).0.image().subrange(p as int,p+count),
     { read_file(&mut actual.0,&mut actual.1,p,count) };
     cache::bytes_at(size,at,n,slots,pending,io,load,Ghost(image),state)
 }
@@ -256,7 +228,7 @@ struct OneByte { byte:u8, reads:Ghost<Seq<Call>>, allocations:Ghost<Seq<(usize,b
 
 spec fn clean_reads(s:Seq<Call>) -> bool {
     forall|i:int| 0<=i<s.len() ==> (#[trigger] s[i]).reply ==
-        Ok(if s[i].at==0 && s[i].len>0 { 1usize } else { 0usize })
+        Ok(if s[i].at==0 && s[i].buf>0 { 1usize } else { 0usize })
 }
 
 spec fn clean_allocations(s:Seq<(usize,bool)>) -> bool {
@@ -276,7 +248,7 @@ impl Reader for OneByte {
     fn read_at(&mut self, buf:&mut [u8], at:u64) -> Result<usize,Error> {
         proof { use_type_invariant(&*self); }
         let n=if at==0 && !buf.is_empty() {buf[0]=self.byte; 1} else {0};
-        let ghost next=self.reads@.push(Call{at,len:buf.len(),reply:Ok(n)});
+        let ghost next=self.reads@.push(Call{at,buf:buf.len(),reply:Ok(n)});
         proof { assert(clean_reads(next)); }
         self.reads=Ghost(next);
         Ok(n)
@@ -303,15 +275,15 @@ fn successful_read(byte: u8) {
     let ghost initial_file = file;
     let ghost initial_allocator = allocator;
     proof {
-        assert forall|after:OneByte, final_allocator:OneByte, r:Result<Vec<u8>,Error>|
-            #[trigger] exact_effect(initial_file,initial_allocator,after,final_allocator,0,1,r)
-            implies r matches Ok(bytes) && bytes@ == seq![byte] by {
-            if let Err(e) = r {
+        assert forall|after:OneByte, final_allocator:OneByte, error:Option<Error>|
+            #[trigger] exact_effect((initial_file,initial_allocator),(after,final_allocator),(0,1),error)
+            implies error is None by {
+            if let Some(e) = error {
                 if e == Error::Allocation { assert(!final_allocator.reservations().last().1); }
                 else if e != Error::AddressRange {
                     assert(ended(0,1,0,after.calls(),Err(e)));
                     let last = after.calls().last();
-                    assert(last.at == 0 && last.len == 1);
+                    assert(last.at == 0 && last.buf == 1);
                     assert(last.reply == Ok(1usize));
                 }
             }

@@ -29,6 +29,9 @@ mod elf_wire_rows;
 #[cfg(pinned_elf)]
 #[verus_verify]
 mod elf_wire_tables;
+#[cfg(pinned_elf)]
+#[verus_verify]
+mod transfers;
 
 // Verify each production module by default, including its ordinary Rust types.
 macro_rules! verified_modules {

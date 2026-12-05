@@ -307,19 +307,6 @@ impl<C, R: wire::ImageData, D, A> wire::ImageData for FileImage<'_, C, R, D, A> 
     closed spec fn size(self) -> u64 { self.source.size() }
 }
 
-spec fn outcome<T>(reply: Result<T, ReadFailure>) -> Option<ReadFailure> {
-    match reply { Ok(_) => None, Err(e) => Some(e) }
-}
-
-spec fn effect<D: exact::Reader,A: exact::Allocator>(
-    before: (D,A), after: (D,A), request: Request, error: Option<ReadFailure>,
-) -> bool {
-    let (at,n) = request;
-    exists|reply: Result<Vec<u8>,ReadFailure>|
-        #[trigger] exact::exact_effect(before.0,before.1,after.0,after.1,at,n,reply) &&
-            outcome(reply) == error
-}
-
 spec fn load_error(terminal: Terminal, i: int, count: nat) -> Option<ReadFailure> {
     match terminal {
         Some((_,error)) if i + 1 == count => Some(error),
@@ -347,7 +334,7 @@ impl<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator> wire::Rea
         &&& steps.len() == cache.loads.len() + 1
         &&& steps.first() == self.origin@ && steps.last() == state.io
         &&& forall|i:int| 0 <= i < cache.loads.len() ==>
-            effect(steps[i],steps[i+1],#[trigger] cache.loads[i],
+            exact::exact_effect(steps[i],steps[i+1],#[trigger] cache.loads[i],
                 load_error(state.terminal@,i,cache.loads.len()))
     }
 }
@@ -399,21 +386,11 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
                 assert(after.loads =~= loads.push((at,n)));
                 assert(after.loads.drop_last() =~= loads);
                 assert(after.loads.last() == (at,n));
-                let proposed = match reply {
-                    Ok(part) => {
-                        let value = choose|b:Vec<u8>| b@ == part@ &&
-                            exact::exact_effect(before.io.0,before.io.1,step.0,step.1,at,n,Ok(b));
-                        Ok(value)
-                    },
-                    Err(()) => Err(pending.unwrap()),
-                };
-                assert(exact::exact_effect(before.io.0,before.io.1,step.0,step.1,at,n,proposed));
-                assert(pending == outcome(proposed));
                 assert(steps.last() == before.io);
-                assert(effect(steps.last(),step,(at,n),pending));
+                assert(exact::exact_effect(steps.last(),step,(at,n),pending));
             }
             assert forall|i:int| 0 <= i < after.loads.len() implies
-                effect(updated[i],updated[i+1],#[trigger] after.loads[i],load_error(terminal,i,after.loads.len())) by {
+                exact::exact_effect(updated[i],updated[i+1],#[trigger] after.loads[i],load_error(terminal,i,after.loads.len())) by {
                 if i < loads.len() {
                     assert(after.loads[i] == loads[i]);
                     assert(updated[i] == steps[i] && updated[i+1] == steps[i+1]);

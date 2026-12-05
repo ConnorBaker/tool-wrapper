@@ -478,41 +478,26 @@ This isolates the remaining reference-address obligation from the cell
 permissions and the file-offset calculation.
 [Native pointer harness](../proof/object_elf.rs)
 
-For each enabled physical read, Verus checks the hash-locked Rust Unix
-`FileExt::read_exact_at` loop and the wrapper's allocation and return path.
-Any finite returning trace advances by the successful byte count, retrying
-an interruption at the same offset and on the same unfilled slice. A zero
-reply before completion reports EOF. Another OS error preserves its numeric
-value. The production cache takes the loader's state explicitly and calls the
-loader only at the first vacant slot after a miss. One traversal chooses
-the covering block or installs the successful load. The same states belong
-to the exact reader and allocator across every miss. The proof checks that
-every bypass leaves both of them unchanged.
-The syscall contract relates successful bytes to the stable descriptor image
-and bounds positive replies to signed Linux offsets. Allocation and
-eventual return after interruptions remain separate premises.
-[Exact-read proof](../proof/elf_exact_read.rs) · [Source extraction](../nix/exact-read.nix)
+Verus checks hash-locked Rust 1.99.1 bodies for `read_exact_at` and
+`write_all_at` against the same finite [cursor law](../proof/transfers.rs).
+An induction in a disposable tree checked that the shared cursor agrees with
+the separate progress and stopping rules for arbitrary finite histories.
+The read supplies bytes from the stable descriptor image. The write preserves
+the acknowledged prefix, with any remaining uncertainty confined to the
+last attempted direct-I/O interval. The wrapper's allocation and return path
+records each miss's read and allocation effects and optional failure. A cache
+bypass preserves the loader and allocator state. Allocation success and
+eventual return after interruptions are environmental premises.
+[Exact read](../proof/elf_exact_read.rs) · [Exact write](../proof/artifact_exact_write.rs) · [Write footprint](../src/file_bytes.rs)
 
-The hash-locked Rust 1.99.1 `read_at`, `write_at` and `cvt` bodies connect
-the exact loops to modeled `pread64` and `pwrite64` effects. The syscalls
-receive the descriptor, the signed 64-bit representation of the offset
-and the smaller of the slice length and `ssize_t::MAX`. The `-1` branch
-samples errno once. A nonnegative result keeps its byte count and leaves
-errno unread. The exact loops keep the original slice length and unsigned
-offset in their observations. The kernel contracts supply the bytes,
-per-call footprint, return count and errno.
+The locked `read_at`, `write_at` and `cvt` bodies refine modeled `pread64`
+and `pwrite64` transfers. Verus checks the descriptor, signed offset, count
+capped at `ssize_t::MAX` and the one errno sample on `-1`. A nonnegative
+reply retains its count without sampling errno. The logical requests retain
+the original slice length and unsigned offset. Write requests also retain
+the source bytes. The kernel contracts supply the per-call byte effects and
+replies.
 [Positioned read adapter](../proof/elf_pread.rs) · [Positioned write adapter](../proof/artifact_pwrite.rs) · [Source extraction](../nix/exact-read.nix) · [Linux positioned I/O](https://man7.org/linux/man-pages/man2/pread.2.html)
-
-The hash-locked Rust 1.99.1 `write_all_at` loop satisfies the positioned-write law
-for an in-bounds range of a file with stable flags and no concurrent edits.
-A positive result advances the offset and slice by the returned count.
-`EINTR` retries the same suffix, a zero-length result before completion
-reports `WriteZero`, and other failures preserve their errno. The proof
-preserves the acknowledged prefix. For buffered I/O, that prefix is the
-only change on error. A terminal direct I/O error may also change bytes
-within the final attempted interval. The filesystem's per-call write
-effects supply premises of this proof.
-[Exact-write proof](../proof/artifact_exact_write.rs) · [Positioned-write law](../src/file_bytes.rs) · [Linux write contract](https://man7.org/linux/man-pages/man2/write.2.html)
 
 The Kani harness runs the compiled `FileExt` methods with a C syscall model.
 It checks the operation, descriptor, actual slice pointer, length, signed
