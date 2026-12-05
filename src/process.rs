@@ -472,23 +472,29 @@ impl launch::Parent for LinuxLaunch<'_> {
     fn spawn(&mut self, watched: &Self::Mask) -> launch::SpawnResult<Self::Child, Self::Error> {
         let mut handle = self.command.spawn()?;
         drop(handle.stdin.take());
-        let rejection = (handle.stdout.is_some() || handle.stderr.is_some()).then(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "supervision requires caller-owned stdout and stderr redirections",
-            )
-        });
+        let pipes = (handle.stdout.is_some(), handle.stderr.is_some());
         Ok((
             LinuxChild {
                 handle,
                 watched: *watched,
                 unrestored_stop: None,
             },
-            rejection,
+            pipes,
         ))
     }
 
-    fn release_child(&mut self, child: Self::Child) -> Option<UnrestoredStop<io::Error>> {
+    fn pipe_error() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "supervision requires caller-owned stdout and stderr redirections",
+        )
+    }
+
+    fn release_child(
+        &mut self,
+        child: Self::Child,
+        _: &impl signals::SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>,
+    ) -> Option<UnrestoredStop<io::Error>> {
         child.unrestored_stop
     }
 

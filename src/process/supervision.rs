@@ -122,15 +122,28 @@ verus! {
         }
     }
 
-    pub(super) struct Observations<S, E> {
+    pub(super) struct Admission {
+        // The owned handle's identity survives a consuming wait and PID reuse.
+        pub handle: int,
         pub pid: i32,
-        pub shared: bool,
+        pub group: super::group::Group,
+        pub pipes: (bool, bool),
+    }
+
+    pub(super) struct Observations<S, E> {
+        pub admission: Admission,
         pub phase: Phase<E>,
         // Whether a nonterminal poll followed this receipt.
         pub pending: Option<(Delivery<S>, bool)>,
         pub job: JobControl,
         pub suspended: Option<i32>,
         pub unrestored_stop: Option<super::signals::UnrestoredStop<E>>,
+    }
+
+    impl<S,E> Observations<S,E> {
+        pub(super) open spec fn permits_cleanup(self, primary: E) -> bool {
+            (self.phase is Initial && self.admission.pipes != (false,false)) || self.phase == Phase::Failed(primary)
+        }
     }
 
     pub(super) open spec fn address(shared: bool) -> Target {
@@ -156,8 +169,8 @@ verus! {
         }
     }
 
-    pub(super) open spec fn ready<S,E>(state: Observations<S,E>, rejection: Option<E>) -> bool {
-        state.phase == (match rejection { Some(error) => Phase::Failed(error), None => Phase::Initial })
+    pub(super) open spec fn ready<S,E>(state: Observations<S,E>) -> bool {
+        state.phase is Initial
             && state.unrestored_stop is None && state.pending is None
             && state.job.stopped_by is None && state.job.requested is None
     }
@@ -175,12 +188,12 @@ proof_trait! {
         type Signal;
         type Error: WaitError;
 
-        fn pid(&self) -> (id: i32) { ensures id == self.state().pid, }
+        fn pid(&self) -> (id: i32) { ensures id == self.state().admission.pid, }
 
         fn wait_raw(&mut self) -> (observed: Result<Option<(i32,i32)>, Self::Error>) {
             requires old(self).state().phase.supervising(),
             ensures polled(old(self).state(), final(self).state(), old(self).schedule(), final(self).schedule(),
-                child::interpreted(old(self).state().pid, observed)),
+                child::interpreted(old(self).state().admission.pid, observed)),
         }
 
         fn suspend(&mut self, signal: i32) -> (result: Result<(), Self::Error>) {
@@ -211,7 +224,7 @@ proof_trait! {
         }
 
         fn forward(&mut self, target: Target, delivery: Delivery<Self::Signal>) -> (_result: ()) {
-            requires old(self).state().phase is Polled, target == address(old(self).state().shared),
+            requires old(self).state().phase is Polled, target == address(old(self).state().admission.group is Shared),
                 old(self).state().pending matches Some((seen, repolled)) && seen == delivery
                     && (target is Process ==> !delivery.tty_group_signal() && (delivery.kind is Continue ==> repolled)),
             ensures
@@ -222,7 +235,7 @@ proof_trait! {
         fn lost_child(error: &Self::Error) -> (lost: bool) { ensures lost == Self::lost(*error), }
         fn no_such_process(error: &Self::Error) -> (gone: bool) { ensures gone == Self::gone(*error), }
         fn poll(&mut self, error: &Self::Error) -> (r: Result<Option<WaitStatus>, Self::Error>) {
-            requires old(self).state().phase == Phase::Failed(*error), !Self::lost(*error),
+            requires old(self).state().permits_cleanup(*error), !Self::lost(*error),
             ensures final(self).state() == (Observations {
                 phase: match reap::probed(r) {
                     Some(report) => Phase::Cleaned(*error, report), None => Phase::Terminate(*error),
@@ -328,9 +341,10 @@ fn poll_child<S: DirectChild>(io: &mut S) -> Result<Child, S::Error> {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires ready(old(effects).state(),None), old(effects).state().shared == shared_group,
+    requires ready(old(effects).state()), (old(effects).state().admission.group is Shared) == shared_group,
+        old(effects).state().admission.pipes == (false,false),
     ensures final(effects).state().phase.outcome(result),
-        final(effects).state().pid == old(effects).state().pid, final(effects).state().shared == shared_group,
+        final(effects).state().admission == old(effects).state().admission,
         result matches Ok(status) ==> child::decoded(status.0) == Some(Child::Exited(status))
             && final(effects).state().unrestored_stop is None,
 ))]
@@ -349,7 +363,8 @@ pub(super) fn supervise<S: DirectChild>(
     };
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
-            effects.state().pid == old(effects).state().pid, effects.state().shared == shared_group, target == address(shared_group),
+            effects.state().admission == old(effects).state().admission,
+            (effects.state().admission.group is Shared) == shared_group, target == address(shared_group),
             effects.state().phase.supervising(), effects.state().unrestored_stop is None, job == effects.state().job,
             // Only these deliveries may remain unforwarded at the next poll.
             match effects.state().pending {

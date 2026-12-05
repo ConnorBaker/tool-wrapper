@@ -61,7 +61,6 @@ verified_modules! {
     file_identity => "../src/file_identity.rs",
     group => "../src/process/group.rs",
     header => "../src/archive/header.rs",
-    identity => "../src/process/identity.rs",
     include => "../src/response/include.rs",
     index => "../src/archive/index.rs",
     inheritance => "../src/files/inheritance.rs",
@@ -105,8 +104,8 @@ use vstd::prelude::*;
 verus! {
     spec fn reaped_status<M,E>(stage: launch::Stage<M,E>, report: launch::Report<E>, status:child::WaitStatus) -> bool {
         &&& status.0 == 0 ==> (report.restoration matches signals::SignalRestoration::Attempted { disposition, mask } && disposition is Ok && mask is Ok)
-        &&& stage matches launch::Stage::Finished(seen) && seen.phase == supervision::Phase::Reaped(status)
-            && identity::protected(seen.pid, seen.group is Shared)
+        &&& stage matches launch::Stage::Spawned(admitted, _, Some((Ok(reaped), None)))
+            && reaped == status && admitted.pid > 0 && admitted.pipes == (false,false)
         &&& child::decoded(status.0) == Some(child::Child::Exited(status))
     }
 

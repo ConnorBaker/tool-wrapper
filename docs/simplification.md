@@ -12,7 +12,7 @@ The numbered proposals describe the reviewed 18,532-line tree. [Implementation d
 
 ## Four redesigns at subsystem scale
 
-5. **Let ownership express which child may be signaled or reaped.** The session owns one child from spawn through supervision and cleanup. Verus checks authority at each operation from the latest observation. A terminal poll and an uncertain final cleanup wait retire access. The same observation determines the report. The PID theorem uses the open part of the lifetime, Linux's reservation under exclusive reaping, and group membership at the time of each send. [Supervisor](../src/process/supervision.rs) · [Cleanup](../src/process/reap.rs) · [Identity](../src/process/identity.rs) · [Launch](../src/process/launch.rs) · [Wakeups](../src/process/wake.rs)
+5. **Let ownership express which child may be signaled or reaped.** The session owns one child from spawn through supervision and cleanup. Verus checks authority at each operation from the latest observation. A terminal poll and an uncertain final cleanup wait retire access. The same observation determines the report. The native identity premise uses the open part of the lifetime, Linux's reservation under exclusive reaping, and group membership at the time of each send. [Supervisor](../src/process/supervision.rs) · [Cleanup](../src/process/reap.rs) · [Native effects](./io-model.md#process-effects) · [Launch](../src/process/launch.rs) · [Wakeups](../src/process/wake.rs)
 
    The bounded native-runner check compares the fields returned by the native
    adapter with the symbolic observations supplied to its launch stub. Opaque
@@ -25,7 +25,7 @@ The numbered proposals describe the reviewed 18,532-line tree. [Implementation d
    The Linux PID reservation theorem would still supply the relation between
    that handle and the target of a kernel call. The sequential launch stage
    already checks admission with one mutable owner.
-   [Verus transition systems](https://verus-lang.github.io/verus/state_machines/high-level-idea.html) · [PID lifetime](../src/process/identity.rs)
+   [Verus transition systems](https://verus-lang.github.io/verus/state_machines/high-level-idea.html) · [PID lifetime](./io-model.md#process-effects)
 
 6. **Build response rewrites from completed original argument spans.** A completed group can identify the original words consumed and its optional final-word replacement. A staged child can carry a proof-only witness tying its words to the retained descriptor. Assemble the final argv from those spans once. The current proof repeatedly establishes that editing a later word or registering a later file preserves earlier groups. A related duplication expresses separator-delimited includes in both `Plan::fields` and `paths::field_words`, then proves their flattened visits agree. Give the scanner and callback-order property one definition of a field boundary. Preserve lazy reads per occurrence, stateful grammar callbacks, early break, the borrowed no-edit path, empty fields and exact separators. An eager parse tree would change when reads and callbacks occur. The four modules occupy **1,124 lines**. [Model](../src/response/model.rs) · [Replay](../src/response/replay.rs) · [Paths](../src/response/paths.rs) · [Includes](../src/response/include.rs)
 
@@ -61,7 +61,7 @@ During a pilot, retain the old public specification as a comparison. Prove that 
 | --- | --- | --- |
 | 1 | ELF, archive metadata and whole-file rewrites use one positioned-write relation. | Substituting a different payload error fails verification. Removing the condition protecting bytes outside the failed write breaks both archive and ELF proofs. The Linux adapter supplies the I/O observations. [Shared contract](../src/file_bytes.rs) |
 | 2 | The native ELF reader supplies the typed row slice, the string table and a per-row accessor. The planner derives validated callback ranges in table order, including empty matches. The cache and overlap workspace drop before the first payload read. | Reversing callbacks or skipping overlap validation fails verification. The parser and native row accessors remain dependency boundaries. [ELF plan](../src/artifact/elf.rs) |
-| 3, 5 | Linux reports each output pipe. The launch driver decides whether to supervise. Waiting, forwarding and cleanup use the spawned child handle and a common type of access record. | Accept-all, reject-all, requiring both pipes, and interchanging process and group targets all fail verification. The existing launch scope owns the child. Kernel delivery, identity and wait outcomes enter through the adapters. [Launch](../src/process/launch.rs) · [Child identity](../src/process/identity.rs) |
+| 3, 5 | Linux reports each output pipe. The launch driver decides whether to supervise. Waiting, forwarding and cleanup use the spawned child handle and a common type of access record. | Accept-all, reject-all, requiring both pipes, and interchanging process and group targets all fail verification. The existing launch scope owns the child. Kernel delivery, identity and wait outcomes enter through the adapters. [Launch](../src/process/launch.rs) · [Child identity](./io-model.md#process-effects) |
 | 4, 6 | Response replay carries the original group kind, shares its field scanner with the callback-order specification, and certifies completed spans against the owners present when each group finished. | A disposable proof implied the former output contract and established equality with the former depth-first trace for arbitrary plans. Changing the wrong argument or dropping a child path failed verification. The runtime retains the in-place and borrowed no-edit paths. [Replay](../src/response/replay.rs) · [Model](../src/response/model.rs) |
 | 7 | All three archive walks use a common step for reading and decoding a physical header. Thin selection and metadata normalization derive the physical sequence from the image. | The public walk requires the previous visit to have continued before another read. A native check observes the last read on both break and visitor error. A comparison proof preserved the old offset lists on valid layouts. Thin selection finishes its structural pass before visiting names. Normalization finishes planning before writing. [Cursor](../src/archive/layout.rs) · [Thin selection](../src/archive/thin.rs) · [Normalization](../src/artifact/metadata.rs) |
 | 8, 12 | Direct editing, publication and reservation specify successive observations using a proof-only trace cursor. The direct-output classifier has a generated specification and independent clauses for each public outcome. | The three old and new trace predicates were proved equivalent for arbitrary logs, arguments and results in a disposable comparison. [Trace cursor](../proof/trace.rs) · [Direct edit](../src/files/direct.rs) · [Publication](../src/output/publication.rs) |
@@ -368,7 +368,7 @@ interfaces take their process identity from the same value. The current
 phase admits the next operation and supplies the terminal observation.
 The receipt carries whether a nonterminal poll followed it. This replaces
 the proof over positions in the supervision log and removes the extra
-cleanup-to-access translation. [Session](../src/process/supervision.rs) · [Reservation law](../src/process/identity.rs)
+cleanup-to-access translation. [Session](../src/process/supervision.rs) · [Reservation law](./io-model.md#process-effects)
 
 Verus rejected polling after reaping, reversing the forwarding target,
 skipping the shared-group continue repoll, signaling before the cleanup
@@ -440,14 +440,27 @@ annotations embedded in the implementation. The combined proof footprint and
 the four-digit reduction target remain open.
 [Macros](../src/proof_macros.rs) · [Composition](../proof/lib.rs)
 
-Start with native spawn through public completion. A successful spawn establishes
-one child identity, its signal target and its admission decision. Use that same
-fact through supervision, release and the public report. The current ghost
-`Spawned` stage copies these facts into `Observation` and `reported` interprets
-them again. A complete rewrite removes that duplication while preserving the
-independent laws for protection and hook ordering, authority to signal and
-reap, and the original errors and wait word. Measure implementation, embedded
-annotations and harnesses across the full slice. The thin-archive projection
-remains a separate item in the verification inventory.
+The launch slice now carries one admission from native spawn through
+supervision, cleanup and release. The returned pipe observations determine
+which effects the initial phase permits. The public report uses the original
+admission and the final outcome. The separate terminal snapshot and the
+standalone theorem over hypothetical PID snapshots are gone. The session
+contracts preserve the original handle identity through each access.
+Linux reservation and group membership enter at the system call boundary.
+
+Compared with `f57a96c`, the four Rust files that mix executable code
+with contracts grew by 8 physical lines in total. The standalone PID
+proof and composition changes removed 62 proof lines. This leaves the
+implementation and proof 54 lines shorter. The existing Rust and Python
+fixtures grew by 26 lines to check the actual adapter, for a 28-line
+reduction including those fixtures.
+
+The thin-archive projection remains in the verification inventory.
+The candidate law selects the first physical occurrence of each raw name
+and requires one preceding name table for references. Replacing the
+recursive projection with this law would simplify the model. The
+proof savings depend on how much of the loop's existing correspondence
+can be reused. Exact positioned read failures are a separate coverage
+obligation.
 [Launch model](../src/process/launch.rs) · [Native handoff](../src/process.rs)
 · [Open proof obligations](./verification.md#open-work-by-owner)

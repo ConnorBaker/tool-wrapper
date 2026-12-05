@@ -243,8 +243,9 @@ The session owns the child handle from spawn through its final observation.
 Polling and forwarding operate on that owner. A terminal poll closes both
 operations. A failed supervision opens cleanup only for the same child,
 and a final cleanup wait closes access even when its result is uncertain.
-The Linux reservation premise applies while that authority is open.
-The group decision fixes which address can be used for forwarding.
+While that authority is open, the Linux reservation premise binds the
+handle's PID to the original child. The group decision selects either that
+PID or the group with that number. Group sends act on membership at send time.
 A shared-group continue must also see a nonterminal poll after receipt.
 An error during supervision retains its original cause. Given that cause,
 the latest cleanup observation determines both what can happen next and
@@ -255,15 +256,24 @@ other termination error ends cleanup. The final wait reports its status
 or error and closes the wrapper's access to the child. The current
 observation establishes which earlier steps admitted it and determines the
 reported outcome.
-[Cleanup](../src/process/reap.rs) · [Child identity](../src/process/identity.rs)
+[Cleanup](../src/process/reap.rs) · [Linux PID and group assumptions](./io-model.md#process-effects)
 
 Launch admits effects in order. Once the original signal state is saved,
 one group selection determines both the command configuration and the
 forwarding target. Lease installation must succeed before the hook is armed
 with the original signal state and parent identity. A successful spawn
-introduces a session owning the handle and using the blocked mask.
-Implicit output pipes admit only cleanup. The session's last observation
-determines the report.
+introduces a session owning the handle. The admission consists of that
+handle's PID, the requested process-group configuration, the blocked mask,
+and which output pipes the parent holds. The parent closes any stdin pipe
+after spawn.
+An output pipe admits cleanup with the pipe diagnostic. With neither output
+pipe, the same child and group enter supervision. Actual membership when a
+signal is sent depends on Linux and any intervening caller or vendor changes.
+Releasing the handle retains the admission and the result established by
+its last observation.
+A successful result requires a consuming wait with the exact terminal word.
+On failure the report retains the primary error and separately records
+what cleanup established and any unrestored job-control disposition.
 Both restorations for the original signal state precede release of the
 parent guard. Earlier effects are certified by admission to the current
 stage. The application uses the reaped status and restoration results

@@ -7,8 +7,6 @@ use super::reap::{self, ChildCleanup};
 use super::signals::{self, SignalIo, SignalRestoration, UnrestoredStop};
 use super::supervision::{self, DirectChild};
 #[cfg(verus_keep_ghost)]
-use super::{identity, supervision::Phase};
-#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 // The installed closure takes ownership of the saved state. Only this module
@@ -145,7 +143,7 @@ pub struct Report<E> {
     pub restoration: SignalRestoration<E>,
 }
 
-pub(super) type SpawnResult<C, E> = Result<(C, Option<E>), E>;
+pub(super) type SpawnResult<C, E> = Result<(C, (bool, bool)), E>;
 
 verus! {
     pub(super) struct State<M,A,E> {
@@ -160,17 +158,7 @@ verus! {
         Leased(Group),
         Armed(Group),
         Failed(E),
-        Spawned(Group,i32,M,Option<E>),
-        Finished(Observation<M,E>),
-    }
-
-    pub(super) struct Observation<M,E> {
-        pub group: Group,
-        pub pid: i32,
-        pub watched: M,
-        pub rejection: Option<E>,
-        pub phase: Phase<E>,
-        pub stop: Option<UnrestoredStop<E>>,
+        Spawned(supervision::Admission, M, Option<(reap::Completed<E>, Option<UnrestoredStop<E>>)>),
     }
 
     impl<E> Report<E> {
@@ -197,19 +185,14 @@ verus! {
         match stage {
             Stage::Initial => report.outcome is SetupFailed,
             Stage::Failed(error) => report.outcome == CommandResult::LaunchFailed(error) && report.restoration is Attempted,
-            Stage::Finished(seen) => {
-                &&& seen.watched == watched && report.restoration is Attempted
-                &&& identity::protected(seen.pid, seen.group is Shared)
-                &&& match reap::completed::<P::Child>(seen.phase) {
-                    Some(completed) => {
-                        &&& report.outcome == command_result(completed,seen.stop)
-                        &&& match completed {
-                            Ok(status) => seen.phase == Phase::Reaped(status) && seen.rejection is None && seen.stop is None
-                                && super::child::decoded(status.0) == Some(super::child::Child::Exited(status)),
-                            Err((error,_)) => seen.rejection is Some ==> seen.rejection == Some(error) && error == P::pipe_diagnostic(),
-                        }
-                    },
-                    None => false,
+            Stage::Spawned(admission, mask, Some((completed, stop))) => {
+                &&& mask == watched && report.restoration is Attempted
+                &&& admission.pid > 0
+                &&& report.outcome == command_result(completed, stop)
+                &&& match completed {
+                    Ok(status) => admission.pipes == (false,false) && stop is None
+                        && super::child::decoded(status.0) == Some(super::child::Child::Exited(status)),
+                    Err((error,_)) => admission.pipes != (false,false) ==> error == P::pipe_diagnostic() && stop is None,
                 }
             },
             _ => false,
@@ -253,21 +236,25 @@ proof_trait! {
         fn spawn(&mut self, watched: &Self::Mask) -> (r: SpawnResult<Self::Child,Self::Error>) {
             requires old(self).state().stage is Armed,
             ensures final(self).state() == (State { stage: match r {
-                Ok((child,rejection)) => Stage::Spawned(old(self).state().stage->Armed_0,child.state().pid,*watched,rejection), Err(e) => Stage::Failed(e),
+                Ok((child,_)) => Stage::Spawned(child.state().admission, *watched, None),
+                Err(e) => Stage::Failed(e),
             }, ..old(self).state() }),
-                r matches Ok((child,rejection)) ==> supervision::ready(child.state(),rejection)
-                    && child.state().shared == (old(self).state().stage->Armed_0 is Shared)
-                    && (rejection is Some ==> rejection == Some(Self::pipe_diagnostic())),
+                r matches Ok((child,pipes)) ==> child.state().admission.pid > 0
+                    && child.state().admission.group == old(self).state().stage->Armed_0
+                    && child.state().admission.pipes == pipes
+                    && supervision::ready(child.state()),
         }
-        fn release_child(&mut self, child: Self::Child) -> (r: Option<UnrestoredStop<Self::Error>>) {
-            requires old(self).state().stage matches Stage::Spawned(group,pid,_,_)
-                && pid == child.state().pid && child.state().shared == (group is Shared),
+        fn pipe_error() -> (r: Self::Error) {
+            ensures r == Self::pipe_diagnostic(), !Self::Child::lost(r),
+        }
+        fn release_child(&mut self, child: Self::Child, signals: &impl SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>) -> (r: Option<UnrestoredStop<Self::Error>>) {
+            requires old(self).state().stage matches Stage::Spawned(admission, _, None) && admission == child.state().admission,
+                old(self).state().saved matches Some(setup) && signals.phase() == signals::Phase::Ready(setup.saved().1,setup.saved().2),
+                reap::completed::<Self::Child>(child.state().phase) is Some,
             ensures r == child.state().unrestored_stop, final(self).state() == (State {
-                stage: Stage::Finished(Observation {
-                    group: old(self).state().stage->Spawned_0, pid: child.state().pid,
-                    watched: old(self).state().stage->Spawned_2, rejection: old(self).state().stage->Spawned_3,
-                    phase: child.state().phase, stop: r,
-                }), ..old(self).state()
+                stage: Stage::Spawned(child.state().admission, old(self).state().stage->Spawned_1,
+                    Some((reap::completed::<Self::Child>(child.state().phase)->Some_0, r))),
+                ..old(self).state()
             }),
         }
         fn release(&mut self, signals: &impl SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>) -> (r: ()) {
@@ -326,11 +313,11 @@ pub(super) fn run<P: Parent, S: SignalIo<Mask = P::Mask, Child = P::Action, Erro
     };
     let outcome = match started {
         Err(error) => CommandResult::LaunchFailed(error),
-        Ok((mut child, rejection)) => {
-            proof! { identity::protect(child.state().pid, group is Shared); }
-            let result = match rejection {
-                Some(error) => Err(error),
-                None => supervision::supervise(&mut child, group.shared()),
+        Ok((mut child, (stdout, stderr))) => {
+            let result = if stdout || stderr {
+                Err(P::pipe_error())
+            } else {
+                supervision::supervise(&mut child, group.shared())
             };
             let completed = match result {
                 Ok(status) => Ok(status),
@@ -339,7 +326,7 @@ pub(super) fn run<P: Parent, S: SignalIo<Mask = P::Mask, Child = P::Action, Erro
                     Err((error, cleanup))
                 }
             };
-            let stop = io.release_child(child);
+            let stop = io.release_child(child, signals);
             after_supervision(completed, stop)
         }
     };

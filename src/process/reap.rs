@@ -63,7 +63,7 @@ pub(super) fn after_wait<E>(observed: Result<WaitStatus, E>) -> ChildCleanup<E> 
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(child).state().phase == Phase::Failed(*error),
+    requires old(child).state().permits_cleanup(*error), C::lost(*error) ==> old(child).state().phase is Failed,
     ensures completed::<C>(final(child).state().phase) == Some(Err((*error,r))),
         final(child).state() == (Observations { phase: final(child).state().phase, ..old(child).state() }),
 ))]

@@ -524,9 +524,14 @@ that handle. Forwarding gets the same PID and the target kind selected at
 launch. A terminal poll or final cleanup wait retires authority to issue
 another child access, including after an uncertain final wait. While
 authority is open, Linux's PID reservation and exclusive reaping identify
-the original process. Group sends select the membership from the current
-kernel snapshot. [Session contracts](../src/process/supervision.rs) · [PID lifetime proof](../src/process/identity.rs)
-[Linux wait](https://man7.org/linux/man-pages/man2/waitpid.2.html)
+the original process. Group sends select the membership at send time.
+The admission preserves the handle's identity separately from its numeric
+PID, which may be reused after a consuming wait. The native refinement
+depends on Rust's `Child` owning the returned handle and the pinned
+`rustix::process::Pid::from_child` obtaining its positive representable PID
+from `Child::id`. Cleanup uses that same handle's methods. Verus checks that
+the launch driver retains the original admission through release.
+[Session contracts](../src/process/supervision.rs) · [Linux wait](https://man7.org/linux/man-pages/man2/waitpid.2.html)
 
 On a fatal error it preserves the original error. An initial
 `ECHILD` ends cleanup immediately. Otherwise `try_wait` can reap a terminal

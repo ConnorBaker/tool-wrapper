@@ -11,7 +11,9 @@ use std::process::{Command, ExitCode, Stdio};
 use tool_wrapper::{
     artifact::Artifact,
     files::InputFiles,
-    process::{CallerState, PreparedArgs, RunOutcome, SignalRestoration, Tool, caller_state},
+    process::{
+        CallerState, ChildCleanup, PreparedArgs, RunOutcome, SignalRestoration, Tool, caller_state,
+    },
     wrap_tool,
 };
 
@@ -91,8 +93,6 @@ fn main() -> ExitCode {
             b"cleanup-report" | b"cleanup-lost" => {
                 use std::os::fd::OwnedFd;
                 use std::os::unix::net::UnixStream;
-                use tool_wrapper::process::ChildCleanup;
-
                 // Hold a separate writer until the report returns. The child
                 // cannot exit naturally while its cleanup is being examined.
                 let (reader, gate) = UnixStream::pair()?;
@@ -274,18 +274,25 @@ fn main() -> ExitCode {
                         command.stdin(Stdio::piped());
                         Tool::run_command(command, None).into_cli_status()
                     }
-                    b"stdout" | b"stderr" => {
-                        if mode == b"stdout" {
+                    b"stdout" | b"stderr" | b"both" => {
+                        if mode != b"stderr" {
                             command.stdout(Stdio::piped());
-                        } else {
+                        }
+                        if mode != b"stdout" {
                             command.stderr(Stdio::piped());
                         }
-                        let RunOutcome::SupervisionFailed { error, .. } =
+                        let RunOutcome::SupervisionFailed { error, cleanup, .. } =
                             Tool::run_command(command, None).outcome
                         else {
                             panic!("expected rejection of an implicit output pipe");
                         };
                         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                        assert_eq!(error.raw_os_error(), None);
+                        assert_eq!(
+                            error.to_string(),
+                            "supervision requires caller-owned stdout and stderr redirections"
+                        );
+                        assert!(matches!(cleanup, ChildCleanup::Reaped(_)));
                         use rustix::process::{WaitOptions, wait};
                         assert_eq!(
                             wait(WaitOptions::NOHANG).unwrap_err(),

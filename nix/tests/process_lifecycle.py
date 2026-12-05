@@ -79,6 +79,24 @@ def interrupted_wait(probe):
     assert waits[-1].endswith(f" = {pid}"), waits
 
 
+def pipe_admission(probe):
+    # Normal supervision polls for stops and continues. Cleanup waits only for exit.
+    flags = os.WNOHANG | os.WUNTRACED | os.WCONTINUED
+    for mode in ("report", "stdout", "stderr", "both"):
+        run = subprocess.run(
+            ["strace", "--kill-on-exit", "-qq", "-X", "raw", "-e", "trace=wait4,waitid",
+             probe, mode, sys.executable, "-IS", "-c", "raise SystemExit(43)"],
+            check=True, capture_output=True, text=True, timeout=TIMEOUT,
+        )
+        normal_wait = any(
+            line.startswith("wait4(") and f", {flags:#x}, NULL)" in line
+            for line in run.stderr.splitlines()
+        )
+        assert normal_wait == (mode == "report"), (mode, run)
+        if mode == "report":
+            assert run.stdout.splitlines() == ["restored 0 0", f"wait {43 << 8}"], run
+
+
 def closed_stdio_spawn(probe):
     # The parent closes two slots after startup. A spawned child's library
     # hook must preserve the error channel while withholding those slots at exec.
@@ -353,6 +371,7 @@ if __name__ == "__main__":
     cleanup_report(sys.argv[1])
     closed_stdio_spawn(sys.argv[1])
     interrupted_wait(sys.argv[1])
+    pipe_admission(sys.argv[1])
     restoration(sys.argv[1])
     parent_death(sys.argv[1], early=True)
     parent_death(sys.argv[1], early=False)
