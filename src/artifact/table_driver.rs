@@ -2,6 +2,8 @@
 
 use super::elf::{Headers, ObjectRow, Tables};
 #[cfg(verus_keep_ghost)]
+use super::metadata_cache::history::ReadFailure;
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 /// ELF header fields that identify an alternate object-file version.
@@ -46,9 +48,11 @@ proof_trait! {
         type Observed: Source<'a, Error = Self::Error>;
         fn length(&self) -> (n: u64) { ensures n == self.size(), }
         fn header(&self, #[cfg(verus_keep_ghost)] state: &mut <Self::Observed as Source<'a>>::State) -> (r: Result<Identified<Self::Observed>, Self::Error>) {
-            requires self.size() >= 64, self.ready(old(state)), old(state).calls() == Seq::empty(),
-            ensures r == self.identified(), self.ready(final(state)),
+            requires self.size() >= 64, self.ready(old(state)), old(state).calls() == Seq::empty(), old(state).terminal() is None,
+            ensures self.ready(final(state)),
                 final(state).calls() == seq![(0u64, 64u64)],
+                refines(self.identified(), seq![(0u64, 64u64)], r,
+                    final(state).calls(), final(state).terminal(), |e| Self::Observed::read_failure(e)),
                 r matches Ok(h) ==> h.source.ready(final(state)),
         }
         fn allows(self, fields: ElfHeaderVersion) -> (r: bool) {
@@ -91,8 +95,9 @@ pub(super) open spec fn admission_reads<'a, S: Start<'a>>(start: S) -> Seq<Reque
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires start.ready(old(state)), old(state).calls() == Seq::empty(),
-    ensures r == admission(start), start.ready(final(state)), final(state).calls() == admission_reads(start),
+    requires start.ready(old(state)), old(state).calls() == Seq::empty(), old(state).terminal() is None,
+    ensures start.ready(final(state)), refines(admission(start), admission_reads(start), r,
+        final(state).calls(), final(state).terminal(), |e| S::Observed::read_failure(e)),
 ))]
 pub(super) fn admit<'a, S: Start<'a>>(
     start: S,
@@ -113,13 +118,18 @@ pub(super) fn admit<'a, S: Start<'a>>(
     if version.version != 1 && !start.allows(version) {
         return Err(S::reject(Rejection::UnsupportedVersion));
     }
+    proof_decl! { let ghost header_calls = state.calls(); }
     let result = tables(
         &header.source,
         header.declared,
         #[cfg(verus_keep_ghost)]
         state,
     );
-    proof! { initial.observed_ready(state); }
+    proof! {
+        initial.observed_ready(state);
+        let stage = inspection(&header.source, header.declared).1;
+        plan_prepend(&header.source, stage, header_calls);
+    }
     result
 }
 
@@ -142,6 +152,7 @@ proof_trait! {
             type State: Trace;
             spec fn ready(&self, state: &Self::State) -> bool;
             spec fn reads(&self, phase: Phase) -> Seq<Request>;
+            spec fn read_failure(error: Self::Error) -> Option<ReadFailure>;
             spec fn section_rows(&self) -> Result<&'a [Self::Raw], Self::Error>;
             spec fn index(&self) -> Result<usize, Self::Error>;
             spec fn row_kind(&self, row: &Self::Raw) -> RowKind;
@@ -154,27 +165,32 @@ proof_trait! {
         type Error;
         type Raw: ObjectRow;
         fn sections(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<&'a [Self::Raw], Self::Error>) {
-            requires self.ready(old(state)),
-            ensures self.ready(final(state)), r == self.section_rows(), r matches Ok(rows) ==> 64 * rows.len() <= u64::MAX,
-                final(state).calls() == old(state).calls() + self.reads(Phase::Sections),
+            requires self.ready(old(state)), old(state).terminal() is None,
+            ensures self.ready(final(state)), r matches Ok(rows) ==> 64 * rows.len() <= u64::MAX,
+                phase_refines(self.section_rows(), self.reads(Phase::Sections), r, old(state), final(state), |e| Self::read_failure(e)),
         }
         fn name_index(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<usize, Self::Error>) {
-            requires self.ready(old(state)),
-            ensures self.ready(final(state)), r == self.index(), final(state).calls() == old(state).calls() + self.reads(Phase::NameIndex),
+            requires self.ready(old(state)), old(state).terminal() is None,
+            ensures self.ready(final(state)),
+                phase_refines(self.index(), self.reads(Phase::NameIndex), r, old(state), final(state), |e| Self::read_failure(e)),
         }
         fn kind(&self, row: &Self::Raw) -> (r: RowKind) { ensures r == self.row_kind(row), }
         fn strings(&self, row: &Self::Raw, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<&'a [u8], Self::Error>) {
-            requires self.ready(old(state)), self.section_rows() matches Ok(rows) && self.index() matches Ok(i) &&
+            requires self.ready(old(state)), old(state).terminal() is None,
+                self.section_rows() matches Ok(rows) && self.index() matches Ok(i) &&
                 i < rows.len() && *row == rows@[i as int],
-            ensures self.ready(final(state)), r == self.string_bytes(row), final(state).calls() == old(state).calls() + self.reads(Phase::Strings),
+            ensures self.ready(final(state)),
+                phase_refines(self.string_bytes(row), self.reads(Phase::Strings), r, old(state), final(state), |e| Self::read_failure(e)),
         }
         fn program_count(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<u32, Self::Error>) {
-            requires self.ready(old(state)),
-            ensures self.ready(final(state)), r == self.resolved_program_count(), final(state).calls() == old(state).calls() + self.reads(Phase::ProgramCount),
+            requires self.ready(old(state)), old(state).terminal() is None,
+            ensures self.ready(final(state)),
+                phase_refines(self.resolved_program_count(), self.reads(Phase::ProgramCount), r, old(state), final(state), |e| Self::read_failure(e)),
         }
         fn programs(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<u64, Self::Error>) {
-            requires self.ready(old(state)),
-            ensures self.ready(final(state)), r == self.program_bytes(), final(state).calls() == old(state).calls() + self.reads(Phase::Programs),
+            requires self.ready(old(state)), old(state).terminal() is None,
+            ensures self.ready(final(state)),
+                phase_refines(self.program_bytes(), self.reads(Phase::Programs), r, old(state), final(state), |e| Self::read_failure(e)),
         }
         fn malformed(&self) -> (r: Self::Error) { ensures r == Self::format_error(), }
         fn compressed_names(&self) -> (r: Self::Error) { ensures r == Self::compressed_names_error(), }
@@ -184,9 +200,32 @@ proof_trait! {
 verus! {
 
 pub(super) type Request = (u64, u64);
+pub(super) type Terminal = Option<(Request, ReadFailure)>;
 
 pub(super) trait Trace {
     spec fn calls(&self) -> Seq<Request>;
+    spec fn terminal(&self) -> Terminal;
+}
+
+// The wire denotation supplies the result and ordered requests when no
+// physical read fails. A failure shortens that plan at its observed request.
+pub(super) open spec fn refines<T, E>(expected: Result<T, E>, planned: Seq<Request>,
+    actual: Result<T, E>, performed: Seq<Request>, terminal: Terminal,
+    read_failure: spec_fn(E) -> Option<ReadFailure>,
+) -> bool {
+    match terminal {
+        None => actual == expected && performed == planned,
+        Some((key, error)) => actual matches Err(e) && read_failure(e) == Some(error) &&
+            performed.len() > 0 && performed.last() == key && performed.is_prefix_of(planned),
+    }
+}
+
+pub(super) open spec fn phase_refines<T, E, S: Trace>(expected: Result<T, E>, planned: Seq<Request>,
+    actual: Result<T, E>, before: &S, after: &S, read_failure: spec_fn(E) -> Option<ReadFailure>,
+) -> bool {
+    &&& before.calls().is_prefix_of(after.calls())
+    &&& after.terminal() is Some ==> before.calls().len() < after.calls().len()
+    &&& refines(expected, before.calls() + planned, actual, after.calls(), after.terminal(), read_failure)
 }
 
 pub(super) enum Phase { Sections, NameIndex, Strings, ProgramCount, Programs }
@@ -197,6 +236,41 @@ pub(super) open spec fn through<'a, S: Source<'a>>(s: &S, phase: nat, first: Seq
     let names = if phase >= 3 { index + s.reads(Phase::Strings) } else { index };
     let count = if phase >= 4 { names + s.reads(Phase::ProgramCount) } else { names };
     if phase >= 5 { count + s.reads(Phase::Programs) } else { count }
+}
+
+broadcast proof fn append_assoc(a: Seq<Request>, b: Seq<Request>, c: Seq<Request>)
+    ensures #[trigger] (a + (b + c)) == (a + b) + c,
+{ assert((a + (b + c)) =~= (a + b) + c); }
+
+broadcast proof fn append_has_prefix(a: Seq<Request>, b: Seq<Request>)
+    ensures a.is_prefix_of(#[trigger] (a + b)),
+{
+    assert(a =~= (a + b).take(a.len() as int));
+}
+
+broadcast proof fn prefix_transitive(a: Seq<Request>, b: Seq<Request>, c: Seq<Request>)
+    requires #[trigger] a.is_prefix_of(b), #[trigger] b.is_prefix_of(c),
+    ensures a.is_prefix_of(c),
+{
+    assert(a =~= c.take(a.len() as int));
+}
+
+proof fn plan_prefix<'a, S: Source<'a>>(s: &S, earlier: nat, later: nat, first: Seq<Request>)
+    requires earlier <= later <= 5,
+    ensures through(s, earlier, first).is_prefix_of(through(s, later, first)),
+    decreases later,
+{
+    broadcast use append_has_prefix, prefix_transitive;
+    if earlier < later {
+        plan_prefix(s, earlier, (later - 1) as nat, first);
+    }
+}
+
+broadcast proof fn plan_prepend<'a, S: Source<'a>>(s: &S, stage: nat, first: Seq<Request>)
+    ensures #[trigger] (first + through(s, stage, Seq::empty())) == through(s, stage, first),
+{
+    broadcast use append_assoc;
+    assert(first + Seq::<Request>::empty() =~= first);
 }
 
 pub(super) open spec fn terminated(names: Seq<u8>) -> bool {
@@ -253,18 +327,21 @@ pub(super) proof fn admitted<'a, S: Source<'a>>(source: &S, h: Declared, t: &Tab
 
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r => requires source.ready(old(state)),
-    ensures source.ready(final(state)), r == inspect(source, header),
-    final(state).calls() == through(source, inspection(source, header).1, old(state).calls()),
+#[cfg_attr(verus_keep_ghost, verus_spec(r => requires source.ready(old(state)), old(state).terminal() is None,
+    ensures source.ready(final(state)), phase_refines(inspect(source, header),
+        through(source, inspection(source, header).1, Seq::empty()), r, old(state), final(state), |e| S::read_failure(e)),
 ))]
 pub(super) fn tables<'a, S: Source<'a>>(
     source: &S,
     header: Declared,
     #[cfg(verus_keep_ghost)] state: &mut S::State,
 ) -> Result<Tables<'a, S::Raw>, S::Error> {
+    proof_decl! { let ghost first = state.calls(); }
+    proof! { broadcast use prefix_transitive, plan_prepend; }
     if header.header_size < 64 || header.direct_sections >= 0xff00 {
         return Err(source.malformed());
     }
+    proof! { plan_prefix(source, 1, inspection(source, header).1, first); }
     let rows = source.sections(
         #[cfg(verus_keep_ghost)]
         state,
@@ -272,6 +349,7 @@ pub(super) fn tables<'a, S: Source<'a>>(
     if rows.is_empty() || source.kind(&rows[0]).kind != 0 {
         return Err(source.malformed());
     }
+    proof! { plan_prefix(source, 2, inspection(source, header).1, first); }
     let index = source.name_index(
         #[cfg(verus_keep_ghost)]
         state,
@@ -287,6 +365,7 @@ pub(super) fn tables<'a, S: Source<'a>>(
     if kind.compressed {
         return Err(source.compressed_names());
     }
+    proof! { plan_prefix(source, 3, inspection(source, header).1, first); }
     let names = source.strings(
         names,
         #[cfg(verus_keep_ghost)]
@@ -295,6 +374,7 @@ pub(super) fn tables<'a, S: Source<'a>>(
     if !names.is_empty() && (names[0] != 0 || names[names.len() - 1] != 0) {
         return Err(source.malformed());
     }
+    proof! { plan_prefix(source, 4, inspection(source, header).1, first); }
     if (header.program_offset == 0)
         != (source.program_count(
             #[cfg(verus_keep_ghost)]
@@ -303,6 +383,7 @@ pub(super) fn tables<'a, S: Source<'a>>(
     {
         return Err(source.malformed());
     }
+    proof! { plan_prefix(source, 5, inspection(source, header).1, first); }
     let programs = source.programs(
         #[cfg(verus_keep_ghost)]
         state,

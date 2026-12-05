@@ -13,7 +13,10 @@ use crate::{
         self as cache, CacheState, Slot,
         history::{self, ReadFailure},
     },
-    table_driver::{self, Declared, ElfHeaderVersion, Identified, Rejection, Source, Start, Trace},
+    table_driver::{
+        self, Declared, ElfHeaderVersion, Identified, Rejection, Request, Source, Start, Terminal,
+        Trace,
+    },
 };
 use vstd::bytes::{spec_u16_from_le_bytes, spec_u32_from_le_bytes};
 use vstd::prelude::*;
@@ -100,8 +103,8 @@ trait Image<'a>: wire::Views<'a> {
     fn length(self) -> (r: u64) ensures r == self.size();
 
     fn policy(self, fields: ElfHeaderVersion) -> (r: bool)
-        requires self.size() >= 64, self.read_fault(0, 64).is_none(),
-            supported(candidate(self).ident), fields == candidate(self).observed.version,
+        requires self.size() >= 64, supported(candidate(self).ident),
+            fields == candidate(self).observed.version,
             fields.version > 1,
         ensures r == self.accepts(fields);
 }
@@ -147,11 +150,10 @@ impl<R: wire::Reader> HeaderRead<R> {
     fn read_header_at<'a>(&self, at: u64, state: &mut R::State) -> (r: Result<Candidate<R>, Error>)
         where R: AdmissionImage<'a>
         requires at == 0, self.image.size() >= 64, self.image.ready(allowed(self.image), old(state)),
+            old(state).terminal() is None,
         ensures self.image.ready(allowed(self.image), final(state)),
             final(state).calls() == old(state).calls().push((0u64,64u64)),
-            r == match self.image.read_fault(0, 64) {
-                Some(read_fault) => Err(Error::Io(read_fault)), None => Ok(candidate(self.image)),
-            },
+            header_reply(Ok(candidate(self.image)), r, final(state).terminal()),
     {
         proof { wire::request_bound(&candidate(self.image).observed.source); }
         let reader = Positioned::<_, 64>(Raw { source: self.image, allowed: Ghost(allowed(self.image)) });
@@ -162,35 +164,29 @@ impl<R: wire::Reader> HeaderRead<R> {
     }
 }
 
+spec fn header_reply<T>(expected: Result<T, Error>, actual: Result<T, Error>, terminal: Terminal) -> bool {
+    match terminal {
+        None => actual == expected,
+        Some((key, e)) => key == (0u64,64u64) && actual == Err(Error::Io(e)),
+    }
+}
+
 fn parse<'a, R: AdmissionImage<'a>>(data: &HeaderRead<R>, state: &mut R::State) -> (r: Result<Candidate<R>, Error>)
     requires data.image.size() >= 64, data.image.ready(allowed(data.image), old(state)),
+        old(state).terminal() is None,
     ensures data.image.ready(allowed(data.image), final(state)),
         final(state).calls() == old(state).calls().push((0u64,64u64)),
-        r == if let Some(read_fault) = data.image.read_fault(0, 64) { Err(Error::Io(read_fault)) }
-        else {
+        header_reply({
             let h = candidate(data.image);
             if h.ident.magic == elf::ELFMAG && h.ident.class == 2 &&
                 (h.ident.data == 1 || h.ident.data == 2) && h.ident.version == 1 { Ok(h) }
             else { Err(Error::Format("Unsupported ELF header")) }
-        },
+        }, r, final(state).terminal()),
 { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/header_parse.rs")) }
 
 struct Initial<R> { data: R }
 
 spec fn identification_error() -> Error { Error::Format("unsupported ELF64 little-endian identifier") }
-
-// Error precedence before any table request. A successful preflight means
-// the identifier and version allow the table decoder to see this header.
-spec fn preflight<'a, R: Image<'a>>(data: R) -> Option<Error> {
-    let h = candidate(data);
-    let v = h.observed.version;
-    if data.size() < 64 { Some(Error::Format("malformed ELF")) }
-    else if let Some(read_fault) = data.read_fault(0, 64) { Some(Error::Io(read_fault)) }
-    else if !supported(h.ident) { Some(identification_error()) }
-    else if v.version == 0 { Some(Error::Format("malformed ELF")) }
-    else if v.version > 1 && !data.accepts(v) { Some(Error::Format("unsupported ELF object-file version")) }
-    else { None }
-}
 
 impl<'a, R: AdmissionImage<'a>> Start<'a> for Initial<R> {
     type Error = Error;
@@ -201,8 +197,7 @@ impl<'a, R: AdmissionImage<'a>> Start<'a> for Initial<R> {
     }
     closed spec fn size(&self) -> u64 { self.data.size() }
     closed spec fn identified(&self) -> Result<Identified<Self::Observed>, Error> {
-        if let Some(read_fault) = self.data.read_fault(0, 64) { Err(Error::Io(read_fault)) }
-        else if supported(candidate(self.data).ident) { Ok(candidate(self.data).observed) }
+        if supported(candidate(self.data).ident) { Ok(candidate(self.data).observed) }
         else { Err(identification_error()) }
     }
     closed spec fn policy(&self, fields: ElfHeaderVersion) -> bool { self.data.accepts(fields) }
@@ -239,28 +234,21 @@ impl<'a, R: AdmissionImage<'a>> Start<'a> for Initial<R> {
     }
 }
 
-spec fn admission_trace<'a, R: AdmissionImage<'a>>(data: R) -> Seq<table_driver::Request> {
-    if data.size() < 64 { Seq::empty() } else if preflight(data).is_some() {
-        seq![(0u64, 64u64)]
-    } else {
-        let h = candidate(data).observed;
-        table_driver::through(&h.source, table_driver::inspection(&h.source, h.declared).1, seq![(0u64, 64u64)])
-    }
+spec fn admission_effect<'a, R: AdmissionImage<'a>>(
+    data: R, result: Result<Tables<'a, WireRow>, Error>, calls: Seq<Request>, terminal: Terminal,
+) -> bool {
+    let start = Initial { data };
+    table_driver::refines(table_driver::admission(start), table_driver::admission_reads(start),
+        result, calls, terminal, |error: Error| wire::read_failure(error))
 }
 
 fn admitted_image<'a, R: AdmissionImage<'a>>(data: R, state: &mut R::State) -> (r: Result<Tables<'a, WireRow>, Error>)
     requires data.size() == data.image().len(), (Initial { data }).ready(old(state)),
-        old(state).calls() == Seq::empty(),
-    ensures r == match preflight(data) {
-            Some(error) => Err(error),
-            None => {
-                let h = candidate(data).observed;
-                table_driver::inspect(&h.source, h.declared)
-            },
-        },
-        (Initial { data }).ready(final(state)), final(state).calls() == admission_trace(data),
-        wire::trace_law(&candidate(data).observed.source, final(state).calls(), wire::io(r)),
-        r matches Ok(t) ==> data.size() >= 64 && data.read_fault(0, 64).is_none() &&
+        old(state).calls() == Seq::empty(), old(state).terminal() is None,
+    ensures admission_effect(data, r, final(state).calls(), final(state).terminal()),
+        (Initial { data }).ready(final(state)),
+        wire::trace_law(&candidate(data).observed.source, final(state).calls(), final(state).terminal()),
+        r matches Ok(t) ==> data.size() >= 64 &&
             supported(candidate(data).ident) &&
             (candidate(data).observed.version.version == 1 ||
                 candidate(data).observed.version.version > 1 && data.accepts(candidate(data).observed.version)) &&
@@ -268,8 +256,10 @@ fn admitted_image<'a, R: AdmissionImage<'a>>(data: R, state: &mut R::State) -> (
 {
     let result = table_driver::admit(Initial { data }, state);
     proof {
-        let h = candidate(data).observed;
-        if preflight(data).is_none() {
+        let candidate = candidate(data);
+        let h = candidate.observed;
+        let v = h.version.version;
+        if data.size() >= 64 && supported(candidate.ident) && (v == 1 || v > 1 && data.accepts(h.version)) {
             wire::structural_trace(&h.source, h.declared);
         } else {
             wire::request_bound(&h.source);
@@ -284,12 +274,14 @@ fn admitted_image<'a, R: AdmissionImage<'a>>(data: R, state: &mut R::State) -> (
 struct FileState<D, A> {
     io: (D,A),
     cache: Tracked<CacheState>,
-    calls: Ghost<Seq<table_driver::Request>>,
+    calls: Ghost<Seq<Request>>,
+    terminal: Ghost<Terminal>,
     checkpoints: Ghost<Seq<(D, A)>>,
 }
 
 impl<D, A> Trace for FileState<D, A> {
-    closed spec fn calls(&self) -> Seq<table_driver::Request> { self.calls@ }
+    closed spec fn calls(&self) -> Seq<Request> { self.calls@ }
+    closed spec fn terminal(&self) -> Terminal { self.terminal@ }
 }
 
 struct FileImage<'a, C, R, D, A> {
@@ -306,137 +298,77 @@ impl<C, R: Copy, D, A> Clone for FileImage<'_, C, R, D, A> {
 impl<C, R: wire::ImageData, D, A> wire::ImageData for FileImage<'_, C, R, D, A> {
     closed spec fn image(self) -> Seq<u8> { self.source.image() }
     closed spec fn size(self) -> u64 { self.source.size() }
-    closed spec fn read_fault(self, at: u64, n: u64) -> Option<ReadFailure> { self.source.read_fault(at,n) }
 }
 
 spec fn outcome<T>(reply: Result<T, ReadFailure>) -> Option<ReadFailure> {
     match reply { Ok(_) => None, Err(e) => Some(e) }
 }
 
-spec fn honors_hits<R: ImageData>(source: R, allowed: Set<table_driver::Request>) -> bool {
-    forall|p: table_driver::Request, q: table_driver::Request|
-        #[trigger] allowed.contains(p) && #[trigger] allowed.contains(q) &&
-        source.read_fault(p.0,p.1) is None && source.read_fault(q.0,q.1) is Some ==>
-            !(p.0 <= q.0 && q.0 + q.1 <= p.0 + p.1)
+spec fn effect<D: exact::Reader,A: exact::Allocator>(
+    before: (D,A), after: (D,A), request: Request, error: Option<ReadFailure>,
+) -> bool {
+    let (at,n) = request;
+    exists|reply: Result<Vec<u8>,ReadFailure>|
+        #[trigger] exact::exact_effect(before.0,before.1,after.0,after.1,at,n,reply) &&
+            outcome(reply) == error
 }
 
-impl<'a, C, R: Image<'a>, D: exact::Reader, A: exact::Allocator> FileImage<'a, C, R, D, A> {
-    // A positioned failure is observable only for a physical load. The
-    // fixed wire decision must agree with enabled environment outcomes.
-    spec fn agrees(self, allowed: Set<table_driver::Request>) -> bool {
-        &&& honors_hits(self,allowed)
-        &&& forall|d0: D, a0: A, d1: D, a1: A, at: u64, n: u64, reply: Result<Vec<u8>, ReadFailure>|
-            #[trigger] exact::exact_effect(d0,a0,d1,a1,at,n,reply) && allowed.contains((at,n)) &&
-                exact::compatible(d0,a0) && n > 0 && at + n <= self.size() &&
-                d0.image() == self.image() && d0.permitted_calls() == self.origin@.0.permitted_calls() &&
-                a0.permitted_reservations() == self.origin@.1.permitted_reservations() ==>
-                    self.read_fault(at,n) == outcome(reply)
-    }
-
-    spec fn effect(self, before: (D,A), after: (D,A), request: table_driver::Request) -> bool {
-        let (at,n) = request;
-        exists|reply: Result<Vec<u8>,ReadFailure>|
-            #[trigger] exact::exact_effect(before.0,before.1,after.0,after.1,at,n,reply) &&
-                outcome(reply) == self.read_fault(at,n)
-    }
-}
-
-// Compute the retained prefix and load requests from the logical demands.
-// A hit, an empty range, and a rejected range all leave the cache unchanged.
-spec fn retained_prefix<R: wire::ImageData>(source: R, calls: Seq<table_driver::Request>)
-    -> (Seq<cache::Block>, Seq<table_driver::Request>)
+// Successful earlier demands determine which blocks are present when the
+// final demand is issued. Only that demand can supply a terminal failure.
+spec fn retained_prefix(image: Seq<u8>, calls: Seq<Request>, terminal: Terminal)
+    -> (Seq<cache::Block>, Seq<Request>)
     decreases calls.len(),
 {
     if calls.len() == 0 { (Seq::empty(), Seq::empty()) }
     else {
         let (at,n) = calls.last();
-        let (kept,loads) = retained_prefix(source,calls.drop_last());
-        if n != 0 && at + n <= source.size() && cache::misses(kept,kept.len() as int,at,n) {
-            let after = if source.read_fault(at,n) is None {
-                kept.push((at,source.image().subrange(at as int, at+n)))
+        let (kept,loads) = retained_prefix(image,calls.drop_last(),None);
+        if n > 0 && at + n <= image.len() && cache::misses(kept,kept.len() as int,at,n) {
+            let after = if terminal is None {
+                kept.push((at,image.subrange(at as int, at+n)))
             } else { kept };
             (after, loads.push((at,n)))
         } else { (kept,loads) }
     }
 }
 
-spec fn successful_blocks<R: ImageData>(data: R, kept: Seq<cache::Block>) -> bool {
-    forall|i:int| 0 <= i < kept.len() ==>
-        data.read_fault((#[trigger] kept[i]).0, kept[i].1.len() as u64) is None
-}
-
-proof fn covered_read<'a,R: ImageData>(data: R, allowed: Set<table_driver::Request>, kept: Seq<cache::Block>, at: u64, n: u64)
-    requires honors_hits(data,allowed), history::valid(data.image(),kept,allowed), successful_blocks(data,kept),
-        allowed.contains((at,n)), !cache::misses(kept,kept.len() as int,at,n),
-    ensures data.read_fault(at,n) is None,
-{
-    let i = choose|i:int| 0 <= i < kept.len() && cache::covers(kept[i],at,n);
-    let p = history::key(kept[i]);
-    assert(allowed.contains(p) && data.read_fault(p.0,p.1) is None);
-}
-
-proof fn physical_prefix<'a, R: Slices<'a>>(source: &WireTables<R>, calls: Seq<table_driver::Request>, fault: Option<ReadFailure>)
-    requires wire::follows(source,calls,fault), honors_hits(source.data,wire::requests(source)),
-        source.data.size() == source.data.image().len(),
-    ensures ({
-        let (kept,loads) = retained_prefix(source.data,calls);
-        &&& history::valid(source.data.image(),kept,wire::requests(source))
-        &&& successful_blocks(source.data,kept)
-        &&& loads.len() <= wire::requests(source).len()
-        &&& if fault is Some {
-            loads.len() > 0 && loads.last() == calls.last() && history::keys(kept) == loads.drop_last()
-        } else { history::keys(kept) == loads }
-    }),
-    decreases calls.len(),
-{
-    if calls.len() == 0 { return; }
-    let data = source.data;
-    let allowed = wire::requests(source);
-    let prefix = calls.drop_last();
-    let (at,n) = calls.last();
-    assert(wire::follows(source,prefix,None)) by {
-        assert forall|i:int| 0 <= i < prefix.len() implies {
-            let q = #[trigger] prefix[i];
-            allowed.contains(q) && wire::positioned_fault(data,q.0,q.1) is None
-        } by { assert(prefix[i] == calls[i]); }
-    }
-    physical_prefix(source,prefix,None);
-    let (kept,loads) = retained_prefix(data,prefix);
-    if n != 0 && at + n <= data.size() {
-        if cache::misses(kept,kept.len() as int,at,n) {
-            history::room(data.image(),kept,allowed,at,n);
-            if fault is None {
-                let part = data.image().subrange(at as int,at+n);
-                history::keep(data.image(),kept,allowed,at,n,part);
-                let after = kept.push((at,part));
-                assert(history::keys(after) =~= loads.push((at,n)));
-                assert(successful_blocks(data,after));
-            } else { assert(loads.push((at,n)).drop_last() =~= loads); }
-        } else { covered_read(data,allowed,kept,at,n); }
+spec fn load_error(terminal: Terminal, i: int, count: nat) -> Option<ReadFailure> {
+    match terminal {
+        Some((_,error)) if i + 1 == count => Some(error),
+        _ => None,
     }
 }
 
 impl<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator> wire::Reader for FileImage<'a,C,R,D,A> {
     type State = FileState<D,A>;
 
-    closed spec fn ready(self, allowed: Set<table_driver::Request>, state: &Self::State) -> bool {
+    closed spec fn ready(self, allowed: Set<Request>, state: &Self::State) -> bool {
         let cache = state.cache@@;
         let steps = state.checkpoints@;
-        &&& self.agrees(allowed)
         &&& self.size() == self.image().len()
         &&& self.image() == state.io.0.image()
         &&& exact::compatible(state.io.0,state.io.1)
         &&& state.io.0.permitted_calls() == self.origin@.0.permitted_calls()
         &&& state.io.1.permitted_reservations() == self.origin@.1.permitted_reservations()
         &&& allowed.len() <= self.slots.len()
+        &&& cache.loads.len() <= allowed.len()
         &&& cache::owns(self.slots@,cache)
         &&& history::valid(self.image(),cache.blocks,allowed)
-        &&& successful_blocks(self,cache.blocks)
-        &&& (cache.blocks,cache.loads) == retained_prefix(self,state.calls@)
+        &&& (cache.blocks,cache.loads) == retained_prefix(self.image(),state.calls@,state.terminal@)
+        &&& match state.terminal@ {
+            Some((key,_)) => {
+                &&& cache.loads.len() > 0 && state.calls@.len() > 0
+                &&& cache.loads.last() == key && state.calls@.last() == key
+                &&& history::keys(cache.blocks) == cache.loads.drop_last()
+                &&& cache::misses(cache.blocks,cache.blocks.len() as int,key.0,key.1)
+            },
+            None => history::keys(cache.blocks) == cache.loads,
+        }
         &&& steps.len() == cache.loads.len() + 1
         &&& steps.first() == self.origin@ && steps.last() == state.io
         &&& forall|i:int| 0 <= i < cache.loads.len() ==>
-            self.effect(steps[i],steps[i+1],#[trigger] cache.loads[i])
+            effect(steps[i],steps[i+1],#[trigger] cache.loads[i],
+                load_error(state.terminal@,i,cache.loads.len()))
     }
 }
 
@@ -456,7 +388,7 @@ impl<'a,C,R: Image<'a>,D,A> Image<'a> for FileImage<'a,C,R,D,A> {
 }
 
 impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> for FileImage<'a,C,R,D,A> {
-    fn read_bytes_at(self, at: u64, n: u64, state: &mut Self::State, allowed: Ghost<Set<table_driver::Request>>)
+    fn read_bytes_at(self, at: u64, n: u64, state: &mut Self::State, allowed: Ghost<Set<Request>>)
         -> (r: Result<&'a [u8], Error>)
     {
         let ghost before = *state;
@@ -464,28 +396,29 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
         let ghost in_bounds = at + n <= self.size();
         let ghost cold = cache::misses(kept,kept.len() as int,at,n);
         let ghost fetch = in_bounds && n > 0 && cold;
-        let size = self.length();
         proof {
-            if in_bounds && n > 0 {
-                if cold {
-                    history::room(self.image(),kept,allowed@,at,n);
-                } else {
-                    covered_read(self,allowed@,kept,at,n);
-                }
-            }
+            if fetch { history::room(self.image(),kept,allowed@,at,n); }
         }
-        // A terminal error leaves this driver immediately. Take the
-        // diagnostic from the native call that produced it.
+        // Observe a failure only at the enabled native load.
         let mut pending = None;
         let reply = exact::cached(
-            &mut state.io, self.slots, size, at, n, &mut pending, &mut state.cache,
+            &mut state.io, self.slots, self.length(), at, n, &mut pending, &mut state.cache,
         );
+        let ghost terminal = match pending { Some(e) => Some(((at,n),e)), None => None };
         let ghost step = state.io;
         let ghost loads = before.cache@@.loads;
         let ghost steps = before.checkpoints@;
         let ghost updated = if fetch { steps.push(step) } else { steps };
         proof {
+            let after = state.cache@@;
             if fetch {
+                if let Ok(part) = reply {
+                    history::keep(self.image(),kept,allowed@,at,n,part@);
+                    assert(history::keys(after.blocks) =~= loads.push((at,n)));
+                }
+                assert(after.loads =~= loads.push((at,n)));
+                assert(after.loads.drop_last() =~= loads);
+                assert(after.loads.last() == (at,n));
                 let proposed = match reply {
                     Ok(part) => {
                         let value = choose|b:Vec<u8>| b@ == part@ &&
@@ -495,52 +428,34 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
                     Err(()) => Err(pending.unwrap()),
                 };
                 assert(exact::exact_effect(before.io.0,before.io.1,step.0,step.1,at,n,proposed));
-                assert(outcome(proposed) == self.read_fault(at,n));
                 assert(pending == outcome(proposed));
                 assert(steps.last() == before.io);
-                assert(exists|value: Result<Vec<u8>,ReadFailure>|
-                    #[trigger] exact::exact_effect(steps.last().0,steps.last().1,step.0,step.1,at,n,value) &&
-                        outcome(value) == self.read_fault(at,n)) by {
-                    assert(exact::exact_effect(steps.last().0,steps.last().1,step.0,step.1,at,n,proposed));
-                }
-                assert(self.effect(steps.last(),step,(at,n)));
-                if let Ok(part) = reply {
-                    history::keep(self.image(),kept,allowed@,at,n,part@);
-                }
-                assert forall|i:int| 0 <= i < state.cache@@.loads.len() implies
-                    self.effect(updated[i],updated[i+1],#[trigger] state.cache@@.loads[i]) by {
-                    if i < loads.len() {
-                        assert(state.cache@@.loads[i] == loads[i]);
-                        assert(updated[i] == steps[i] && updated[i+1] == steps[i+1]);
-                    } else {
-                        assert(updated[i] == steps.last() && updated[i+1] == step);
-                    }
+                assert(effect(steps.last(),step,(at,n),pending));
+            }
+            assert forall|i:int| 0 <= i < after.loads.len() implies
+                effect(updated[i],updated[i+1],#[trigger] after.loads[i],load_error(terminal,i,after.loads.len())) by {
+                if i < loads.len() {
+                    assert(after.loads[i] == loads[i]);
+                    assert(updated[i] == steps[i] && updated[i+1] == steps[i+1]);
+                } else {
+                    assert(updated[i] == steps.last() && updated[i+1] == step);
                 }
             }
-            assert(pending == wire::positioned_fault(self,at,n));
-            assert(reply.is_ok() == wire::available(self,at,n));
-            assert(state.io.0.permitted_calls() == before.io.0.permitted_calls());
-            assert(state.io.1.permitted_reservations() == before.io.1.permitted_reservations());
-            assert(steps.first() == updated.first());
             if let Ok(part) = reply {
                 self.bytes_at(at,n);
                 assert(part@ =~= self.bytes(at,n)@);
                 assert(part == self.bytes(at,n));
             }
+            assert(steps.first() == updated.first());
+            assert(pending.is_some() ==> fetch);
+            assert(pending.is_none() ==> reply.is_ok() == in_bounds);
         }
         state.checkpoints = Ghost(updated);
         state.calls = Ghost(before.calls@.push((at,n)));
+        state.terminal = Ghost(terminal);
         proof {
             assert(state.calls@.drop_last() =~= before.calls@);
-            assert(retained_prefix(self,state.calls@) == (state.cache@@.blocks,state.cache@@.loads));
-            assert forall|i:int| 0 <= i < state.cache@@.blocks.len() implies
-                self.read_fault((#[trigger] state.cache@@.blocks[i]).0,state.cache@@.blocks[i].1.len() as u64) is None by {
-                if i < kept.len() {
-                    assert(state.cache@@.blocks[i] == kept[i]);
-                } else {
-                    assert(state.cache@@.blocks[i].0 == at && state.cache@@.blocks[i].1.len() == n);
-                }
-            }
+            assert(retained_prefix(self.image(),state.calls@,terminal) == (state.cache@@.blocks,state.cache@@.loads));
         }
         match (reply,pending) {
             (Ok(part),_) => Ok(part),
@@ -550,32 +465,24 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
     }
 }
 
-// Live file composition: the parser's reply comes from this cache, and
-// every physical load owns a contiguous reader/allocator checkpoint.
+// Pinned parser and live cache share a descriptor and allocator history.
+// The stable image supplies the request shape; the native cache supplies the
+// ordered prefix and any terminal error that ended it.
 fn admitted_file<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator>(
     data: FileImage<'a,C,R,D,A>, state: &mut FileState<D,A>,
 ) -> (r: Result<Tables<'a, WireRow>, Error>)
     requires data.ready(allowed(data),old(state)), old(state).calls@ == Seq::empty(),
-    ensures r == table_driver::admission(Initial { data }),
-        final(state).calls@ == admission_trace(data),
+        old(state).terminal@ is None,
+    ensures admission_effect(data,r,final(state).calls@,final(state).terminal@),
         data.ready(allowed(data),final(state)),
-        wire::trace_law(&candidate(data).observed.source, final(state).calls@, wire::io(r)),
+        wire::trace_law(&candidate(data).observed.source, final(state).calls@, final(state).terminal@),
         final(state).cache@@.loads.len() <= cache::SLOTS,
-        if wire::io(r) is Some {
-            final(state).cache@@.loads.len() > 0 &&
-            final(state).cache@@.loads.last() == final(state).calls@.last() &&
-            history::keys(final(state).cache@@.blocks) == final(state).cache@@.loads.drop_last()
-        } else {
-            history::keys(final(state).cache@@.blocks) == final(state).cache@@.loads
-        },
+        final(state).terminal@ matches Some((key,_)) ==>
+            final(state).cache@@.loads.len() > 0 && final(state).cache@@.loads.last() == key,
         r matches Ok(t) ==> wire::from_image(data.image(),candidate(data).observed.source.header,data,t),
 {
     let result = admitted_image(data,state);
-    proof {
-        let source = &candidate(data).observed.source;
-        wire::request_bound(source);
-        physical_prefix(source,state.calls@,wire::io(result));
-    }
+    proof { wire::request_bound(&candidate(data).observed.source); }
     result
 }
 

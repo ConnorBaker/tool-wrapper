@@ -100,6 +100,12 @@ original error to the editor. A short successful read fills a prefix and advance
 offset and the unfilled destination by the returned count. The standard
 library retries an interrupted syscall on that same remaining range.
 A zero-byte read with bytes still due returns unexpected EOF.
+The stable image and the version policy determine the request sequence if
+all physical loads succeed. The caller observes that sequence through its
+first structural rejection or the first failed load, whichever occurs
+first. A failed load must belong to the issued prefix and miss the cache at
+the time of the request. A larger overlapping interval that would have
+succeeded later imposes no condition on that failure.
 Admission issues at most eight logical byte requests drawn from at most
 five distinct metadata intervals. Their coordinates come from the fixed
 header, section zero, the full section and program tables and the selected
