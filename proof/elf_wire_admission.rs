@@ -242,8 +242,7 @@ impl<'a, R: AdmissionImage<'a>> Start<'a> for Initial<R> {
 spec fn admission_effect<'a, R: AdmissionImage<'a>>(
     data: R, result: Result<Tables<'a, WireRow>, Error>, calls: Seq<Request>, terminal: Terminal,
 ) -> bool {
-    let (expected, requests) = table_driver::admission(Initial { data });
-    table_driver::refines(expected, requests, result, calls, terminal, |error: Error| wire::read_failure(error))
+    table_driver::refines(table_driver::admission(Initial { data }).0,result,calls,terminal,|error: Error| wire::read_failure(error))
 }
 
 fn admitted_image<'a, R: AdmissionImage<'a>>(data: R, state: &mut R::State,

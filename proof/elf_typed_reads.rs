@@ -45,7 +45,7 @@ pub(super) open spec fn single<T,E,S: Trace>(
     expected: Result<T,E>, key: table_driver::Request, actual: Result<T,E>, state: &S,
     read_failure: spec_fn(E) -> Option<ReadFailure>,
 ) -> bool {
-    table_driver::refines(expected, seq![key], actual, seq![key], state.terminal(), read_failure)
+    table_driver::refines((expected,seq![key]),actual,seq![key],state.terminal(),read_failure)
 }
 
 pub(super) open spec fn view<'a, E>(reply: Result<&'a [u8], E>, count: usize) -> Result<Borrow<'a>, E> {

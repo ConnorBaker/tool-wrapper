@@ -379,8 +379,11 @@ checks the returned errno and makes any payload callback a failure.
 [Public admission harness](../proof/object_elf.rs)
 
 One trace records the requests the admission driver actually reached,
-including the header and each entered table phase. Verus derives its
-order from the pinned methods and proves it contains at most eight logical
+including the header and each reached table observation. The denotation
+composes decoded results with their read requests. Each step contributes
+its own requests and continues only on success. The header decision derives
+the version callback from the same admission. Verus derives the order from
+the pinned methods and proves it contains at most eight logical
 requests drawn from five distinct intervals. The physical schedule excludes
 empty and out-of-bounds requests. A hit preserves the existing blocks
 and avoids the positioned reader. A successful miss adds the requested

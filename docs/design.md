@@ -91,6 +91,10 @@ the resolved program count, then the program table. The first failed
 observation supplies the result. On success each table is tied to its
 declared file coordinates, and row projection uses that particular name
 table even when another region contains equal bytes.
+Each admission step gives its decoded result and the logical requests it
+uses to obtain it. Composition appends those requests before continuing
+with a successful result or returning the error. A header read failure
+ends the prefix before the version predicate can run.
 Each typed read of one record requests its wire width. A typed slice asks
 for its element count times the wire width at the same offset. A count
 whose byte length cannot be represented is rejected before any byte
