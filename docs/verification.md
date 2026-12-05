@@ -490,18 +490,15 @@ and bounds positive replies to signed Linux offsets. Allocation and
 eventual return after interruptions remain separate premises.
 [Exact-read proof](../proof/elf_exact_read.rs) · [Source extraction](../nix/exact-read.nix)
 
-The exact reader now has an implementation over the hash-locked Rust 1.99.1
-`read_at` and `cvt` bodies. It projects physical `pread64` histories for one
-descriptor into the logical histories accepted by the exact loop. That loop
-keeps the original slice length and unsigned offset. The syscall uses the
-descriptor, the signed 64-bit offset and the smaller of the original length
-and `ssize_t::MAX`. Linux can return a shorter count. The `-1` branch samples
-errno once and passes that value to the exact loop. A nonnegative result
-keeps its byte count and leaves errno unread.
-The proof models the mutable slice and assumes the kernel supplies the
-reported bytes and errno. Native fd binding, pointer construction, libc
-dispatch and the kernel transfer remain boundary obligations.
-[Positioned read adapter](../proof/elf_pread.rs) · [Source extraction](../nix/exact-read.nix) · [Linux pread contract](https://man7.org/linux/man-pages/man2/pread.2.html)
+The hash-locked Rust 1.99.1 `read_at`, `write_at` and `cvt` bodies connect
+the exact loops to modeled `pread64` and `pwrite64` effects. The syscalls
+receive the descriptor, the signed 64-bit representation of the offset
+and the smaller of the slice length and `ssize_t::MAX`. The `-1` branch
+samples errno once. A nonnegative result keeps its byte count and leaves
+errno unread. The exact loops keep the original slice length and unsigned
+offset in their observations. The kernel contracts supply the bytes,
+per-call footprint, return count and errno.
+[Positioned read adapter](../proof/elf_pread.rs) · [Positioned write adapter](../proof/artifact_pwrite.rs) · [Source extraction](../nix/exact-read.nix) · [Linux positioned I/O](https://man7.org/linux/man-pages/man2/pread.2.html)
 
 The hash-locked Rust 1.99.1 `write_all_at` loop satisfies the positioned-write law
 for an in-bounds range of a file with stable flags and no concurrent edits.
@@ -510,9 +507,17 @@ A positive result advances the offset and slice by the returned count.
 reports `WriteZero`, and other failures preserve their errno. The proof
 preserves the acknowledged prefix. For buffered I/O, that prefix is the
 only change on error. A terminal direct I/O error may also change bytes
-within the final attempted interval. The native `pwrite64` binding and the
-filesystem's per-call write effects supply premises of this proof.
+within the final attempted interval. The filesystem's per-call write
+effects supply premises of this proof.
 [Exact-write proof](../proof/artifact_exact_write.rs) · [Positioned-write law](../src/file_bytes.rs) · [Linux write contract](https://man7.org/linux/man-pages/man2/write.2.html)
+
+The Kani harness runs the compiled `FileExt` methods with a C syscall model.
+It checks the operation, descriptor, actual slice pointer, length, signed
+offset, return value and errno accessor calls for slices of up to three
+bytes and every `u64` offset. Kani uses its pinned GNU/Linux nightly. The
+Verus source locks cover the shipping Rust code. Native musl dispatch, the
+live descriptor lifetime and the kernel transfer remain environmental
+obligations. [Native ABI harness](../proof/positioned_io.rs) · [C effects](../proof/positioned_io.c) · [Required covers](../nix/kani-cases.json)
 
 Kani now calls the public editor on every byte string of length zero through 130 and proves it rejects before projecting rows or invoking the callback, preserving the input. A native 131-byte input reaches the editor for an empty matching section. This is a sharp lower bound for this editor. A second native public check makes 131,072 calls on one fixed layout with a nonempty selected section. It exhausts every original byte, replacement byte and callback decision and compares the whole image and returned result each time. [Public editor regressions](../src/tests.rs) The symbolically sized table family above exercises the shipping decoder with a specific layout. The all-images proof connects actual admission and the payload driver under the adapter contracts above. Verifying those contracts on the live native descriptor remains open. [Public driver](../src/artifact/sections.rs)
 

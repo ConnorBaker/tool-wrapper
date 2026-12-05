@@ -247,6 +247,10 @@ in
         [[bin]]
         name = "verify-caller-state"
         path = "proof/caller_state.rs"
+
+        [[bin]]
+        name = "verify-positioned-io"
+        path = "proof/positioned_io.rs"
         EOF
         cp ${../Cargo.lock} Cargo.lock
         ln -s ${src}/src src
@@ -268,7 +272,7 @@ in
           kani-driver kani --bin verify-archive-fields -Z stubbing -Z unstable-options \
           --export-json "$out/archive-fields.json" --solver kissat --output-format terse
         # Each binary links only its own libc model.
-        for boundary in exit-status sigwaitinfo signal-restore caller-state; do
+        for boundary in exit-status sigwaitinfo signal-restore caller-state positioned-io; do
           kani-driver kani --bin "verify-$boundary" --features wrapper -Z stubbing -Z c-ffi \
             -Z unstable-options --c-lib "proof/''${boundary//-/_}.c" --export-json "$out/$boundary.json" \
             --solver kissat --output-format terse

@@ -37,6 +37,9 @@
     "already closed slot permits later restoration", "interrupted close prevents signal restoration",
     "signal failure follows three confirmed closes", "failed handler query clears ignored bit"
   ],
+  "native_positioned_io_matches_linux_abi": [
+    "write signed offset with errno", "short interior read", "failed read", "empty write succeeds"
+  ],
   "physical_member_end_matches_widened_layout": [],
   "pinned_inline_name_borrows_the_first_delimited_prefix": [
     "empty inline name", "full sixteen-byte inline name", "slash preserves an embedded space",

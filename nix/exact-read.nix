@@ -24,20 +24,28 @@ runCommand "rust-unix-exact-read" { } ''
   # the destination. Both supported targets have a signed 64-bit off64_t.
   sed -n '85s/libc::ssize_t/i64/p' sys/fd/unix.rs > "$out/read_limit.rs"
   sed -n '197s/.*cmp::min(\(.*\)),/std::cmp::min(\1)/p' sys/fd/unix.rs > "$out/read_count.rs"
+  sed -n '428s/.*cmp::min(\(.*\)),/std::cmp::min(\1)/p' sys/fd/unix.rs | cmp - "$out/read_count.rs"
   minus_one=$(sed -n '230s/.*\*self/raw/p' sys/pal/unix/mod.rs)
   {
     echo '{'
-    sed -n '193,199p' sys/fd/unix.rs | sed \
-      -e 's/cvt(unsafe {/let raw =/' -e 's/pread64(/kernel.pread64(/' -e 's/self.as_raw_fd()/fd/' \
-      -e 's/buf.as_mut_ptr() as \*mut libc::c_void/buf/' -e 's/cmp::min(buf.len(), READ_LIMIT)/count/' \
-      -e 's/offset as off64_t/signed/' -e '$s/)$/);/'
-    echo '('
     sed -n '240p' sys/pal/unix/mod.rs | sed -e "s/t.is_minus_one()/$minus_one/" \
       -e 's/io::Error::last_os_error()/kernel.last_os_error()/' -e 's/Ok(t)/Ok(raw)/'
-    echo ')'
-    sed -n '201s/|n| n as usize/narrow/p' sys/fd/unix.rs
     echo '}'
-  } > "$out/pread.rs"
+  } > "$out/cvt.rs"
+  positioned() {
+    {
+      echo '{'
+      sed -n "$1" sys/fd/unix.rs | sed \
+        -e '1s/cvt(//' -e '1s/^ */let raw = kernel./' -e 's/self.as_raw_fd()/fd/' \
+        -e 's/buf.as_mut_ptr() as \*mut libc::c_void/buf/' -e 's/buf.as_ptr() as \*const libc::c_void/buf/' \
+        -e 's/cmp::min(buf.len(), READ_LIMIT)/count/' -e 's/offset as off64_t/signed/' -e '$s/))*$/);/'
+      echo '(include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/cvt.rs")))'
+      sed -n "$2"'s/|n| n as usize/narrow/p' sys/fd/unix.rs
+      echo '}'
+    } > "$out/$3.rs"
+  }
+  positioned '194,199p' 201 pread
+  positioned '425,430p' 431 pwrite
 
   # Extract both local functions too. Bind the allocator and the exact-read
   # method to their proof receivers and give the error constructors names.

@@ -1,5 +1,8 @@
 //! Refine the pinned Unix FileExt loop to the artifact's positioned-write law.
 
+#[path = "artifact_pwrite.rs"]
+mod pwrite;
+
 use crate::file_bytes::{overwrite, positioned_write};
 use vstd::prelude::*;
 
