@@ -212,12 +212,22 @@ fn native_metadata_cache_preserves_errno_and_borrowed_offsets() {
             })
             .is_err()
     );
-    let truncated = FileHeader64::<LittleEndian>::parse(&[][..]);
+    // A reader may probe another window and return a value after a failed read.
+    assert!(
+        cache
+            .read(start + 4, 4, |_, _| panic!("read past the pending errno"))
+            .is_err()
+    );
+    let parsed = if kani::any() {
+        Ok(())
+    } else {
+        FileHeader64::<LittleEndian>::parse(&[][..]).map(|_| ())
+    };
     assert_eq!(
-        cache.result(truncated).unwrap_err().raw_os_error(),
+        cache.result(parsed).unwrap_err().raw_os_error(),
         Some(errno)
     );
-    assert!(cache.read_error.take().is_none());
+    assert!(cache.result(Ok(())).is_ok());
 
     // Equal contents distinguish a correct byte comparison from a correct borrow.
     let left = cache
@@ -503,7 +513,18 @@ fn find_byte(needle: u8, bytes: &[u8]) -> Option<usize> {
     memchr::arch::all::memchr::One::new(needle).find(bytes)
 }
 
+// Borrowed-image harnesses must never enter the positioned reader.
+fn unreachable_positioned_cache<F: FnOnce(u64, u64) -> io::Result<Vec<u8>>>(
+    _: &super::Cache,
+    _: u64,
+    _: u64,
+    _: F,
+) -> Result<&[u8], ()> {
+    panic!("a borrowed ELF image entered the positioned metadata cache")
+}
+
 #[kani::proof]
+#[kani::stub(super::Cache::read, unreachable_positioned_cache)]
 #[cfg_attr(target_arch = "x86_64", kani::stub(self::pinned_byte, find_byte))]
 #[kani::unwind(9)]
 fn object_elf64_section_names_and_payloads_borrow_wire_offsets() {
@@ -703,19 +724,6 @@ fn object_elf64_header_identification_and_fields() {
         h.e_shstrndx(LittleEndian).0,
         u16::from_le_bytes(word(&original, 62))
     );
-
-    let version = u32::from_le_bytes(word(&original, 20));
-    let admission = policy_header.check(|header| {
-        assert!(header.version > 1);
-        header.os_abi == 1
-    });
-    let expected = match version {
-        0 => Err(std::io::ErrorKind::Other),
-        1 => Ok(()),
-        _ if original[7] == 1 => Ok(()),
-        _ => Err(std::io::ErrorKind::Unsupported),
-    };
-    assert_eq!(admission.map_err(|error| error.kind()), expected);
 }
 
 // The real scan returns its first NUL or the slice length. Quantify over
@@ -907,6 +915,7 @@ fn object_elf64_payload_reads_match_wire_extent() {
 }
 
 #[kani::proof]
+#[kani::stub(super::Cache::read, unreachable_positioned_cache)]
 #[kani::unwind(7)]
 fn native_tables_from_symbolic_sized_image() {
     let n: u32 = kani::any();
@@ -995,6 +1004,7 @@ fn impossible_tables<S: super::elf::Source>(
     panic!("impossible section tables reached projection")
 }
 #[kani::proof]
+#[kani::stub(super::Cache::read, unreachable_positioned_cache)]
 #[kani::stub(super::elf::project, impossible_tables)]
 #[kani::unwind(7)]
 fn public_rejects_every_image_below_131_bytes() {
@@ -1015,4 +1025,87 @@ fn public_rejects_every_image_below_131_bytes() {
     );
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Other);
     assert_eq!(image[probe], original);
+}
+
+thread_local! {
+    static OBSERVED_POLICY: Cell<Option<super::ElfHeaderVersion>> = const { Cell::new(None) };
+    static ALLOW_VERSION: Cell<bool> = const { Cell::new(false) };
+    static REQUESTED_SECTIONS: Cell<bool> = const { Cell::new(false) };
+}
+
+fn observe_policy(fields: super::ElfHeaderVersion) -> bool {
+    assert!(!REQUESTED_SECTIONS.get());
+    assert!(OBSERVED_POLICY.replace(Some(fields)).is_none());
+    ALLOW_VERSION.get()
+}
+
+fn fail_section_read<'a: 'a, 'file: 'file>(
+    decoded: &super::Decoded<'a, 'file>,
+) -> io::Result<&'a [SectionHeader64<LittleEndian>]> {
+    let super::Artifact::Bytes(image) = decoded.data.file else {
+        panic!("unexpected backing file")
+    };
+    assert_eq!(
+        std::ptr::from_ref(decoded.header).cast::<u8>(),
+        image.as_ptr()
+    );
+    assert!(!REQUESTED_SECTIONS.replace(true));
+    Err(io::Error::from_raw_os_error(Errno::IO.raw_os_error()))
+}
+
+// Stop at the first table lookup with a recognizable I/O error. Projection is
+// unreachable on every path, even if header and policy admission succeed.
+#[kani::proof]
+#[kani::stub(super::Cache::read, unreachable_positioned_cache)]
+#[kani::stub(<super::Decoded as super::table_driver::Source>::sections, fail_section_read)]
+#[kani::stub(super::elf::project, impossible_tables)]
+#[kani::unwind(7)]
+fn public_elf_admission_precedes_table_reads() {
+    use crate::artifact::{Artifact, ElfHeaderVersion, edit_elf_sections_with_versions};
+    let mut image: [u8; 64] = kani::any();
+    let size = usize::from(kani::any::<u8>());
+    kani::assume(size <= image.len());
+    let fields = ElfHeaderVersion {
+        os_abi: image[7],
+        abi_version: image[8],
+        file_type: u16::from_le_bytes(word(&image, 16)),
+        machine: u16::from_le_bytes(word(&image, 18)),
+        version: u32::from_le_bytes(word(&image, 20)),
+    };
+    let identified = size == 64 && image[..7] == *b"\x7fELF\x02\x01\x01";
+    let declared =
+        u16::from_le_bytes(word(&image, 52)) >= 64 && u16::from_le_bytes(word(&image, 60)) < 0xff00;
+    let accept = kani::any();
+    ALLOW_VERSION.set(accept);
+    let error = edit_elf_sections_with_versions(
+        &mut Artifact::Bytes(&mut image[..size]),
+        b"x",
+        observe_policy,
+        |_| panic!("editor called after failed section-table lookup"),
+    )
+    .unwrap_err();
+    let consulted = identified && fields.version > 1;
+    assert_eq!(OBSERVED_POLICY.get(), consulted.then_some(fields));
+    let requested =
+        declared && identified && (fields.version == 1 || (fields.version > 1 && accept));
+    assert_eq!(REQUESTED_SECTIONS.get(), requested);
+    if requested {
+        assert_eq!(error.raw_os_error(), Some(Errno::IO.raw_os_error()));
+    } else {
+        let kind = if consulted && !accept {
+            io::ErrorKind::Unsupported
+        } else {
+            io::ErrorKind::Other
+        };
+        assert_eq!(error.kind(), kind);
+        assert!(error.raw_os_error().is_none());
+    }
+    kani::cover!(
+        requested && consulted,
+        "extension accepted before section-table I/O error"
+    );
+    kani::cover!(
+        consulted && !accept && !declared,
+        "extension rejected before malformed table"
+    );
 }

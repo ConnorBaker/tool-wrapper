@@ -13,6 +13,9 @@ mod trace;
 
 #[cfg(pinned_elf)]
 #[verus_verify]
+mod elf_wire_admission;
+#[cfg(pinned_elf)]
+#[verus_verify]
 mod elf_wire_rows;
 #[cfg(pinned_elf)]
 #[verus_verify]

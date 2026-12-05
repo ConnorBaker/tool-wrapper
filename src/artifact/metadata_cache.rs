@@ -8,22 +8,58 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../../proof/elf_metadata_cache.rs"]
-mod checks;
+pub(crate) mod history;
 
-// The positioned reader leaves the chosen empty cell alone until store returns.
-// OnceCell owns the buffer for the lifetime of slices borrowed by object.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) const SLOTS: usize = 5;
+
+verus! {
+    pub(crate) type Block = (u64, Seq<u8>);
+
+    pub(crate) struct CacheView {
+        pub(crate) owner: int,
+        pub(crate) blocks: Seq<Block>,
+        pub(crate) loads: Seq<(u64,u64)>,
+    }
+
+    /// Authority for one native cache, issued at the fresh-array boundary.
+    pub(crate) tracked struct CacheState { ghost inner: CacheView }
+
+    impl View for CacheState {
+        type V = CacheView;
+        closed spec fn view(&self) -> CacheView { self.inner }
+    }
+
+    pub(crate) open spec fn covers(b:Block, at:u64, len:u64) -> bool {
+        b.0 <= at && at as int + len <= b.0 as int + b.1.len()
+    }
+
+    pub(crate) open spec fn misses(blocks:Seq<Block>, n:int, at:u64,len:u64) -> bool {
+        forall|i:int| 0 <= i < n ==> !covers(#[trigger] blocks[i],at,len)
+    }
+}
+
+// Each get reads the cell identified by (array, index). A successful
+// get_or_init appends exactly its input; the positioned reader cannot reenter
+// this private cache. Both operations borrow from the actual OnceCell.
 proof_trait! {
     trait Slot {
-        spec { spec fn contents(&self) -> Option<(u64,Vec<u8>)>; }
-        fn block(&self) -> (r: Option<&(u64,Vec<u8>)>) {
-            ensures match (self.contents(), r) {
-                (Some(expected),Some(block)) => expected == *block,
-                (None,None) => true, _ => false,
+        spec { spec fn address(&self) -> (int,int); }
+        fn block<'a>(&'a self, #[cfg(verus_keep_ghost)] state:&Tracked<CacheState>)
+            -> (r: Option<&'a (u64,Vec<u8>)>) {
+            requires self.address().0 == state@@.owner, self.address().1 >= 0,
+            ensures match r {
+                Some(block) => self.address().1 < state@@.blocks.len()
+                    && (block.0,block.1@) == state@@.blocks[self.address().1],
+                None => self.address().1 >= state@@.blocks.len(),
             },
         }
-        fn store(&self, block:(u64,Vec<u8>)) -> (retained: &(u64,Vec<u8>)) {
-            requires self.contents() is None,
-            ensures *retained == block,
+        fn store<'a>(&'a self, block:(u64,Vec<u8>), #[cfg(verus_keep_ghost)] state:&mut Tracked<CacheState>)
+            -> (retained: &'a (u64,Vec<u8>)) {
+            requires self.address() == (old(state)@@.owner,old(state)@@.blocks.len() as int),
+            ensures *retained == block, final(state)@@.owner == old(state)@@.owner,
+                final(state)@@.loads == old(state)@@.loads,
+                final(state)@@.blocks == old(state)@@.blocks.push((block.0,block.1@)),
         }
     }
 }
@@ -38,55 +74,76 @@ impl Slot for std::cell::OnceCell<(u64, Vec<u8>)> {
     }
 }
 
-verus! {
-    pub(super) open spec fn skips<C: Slot>(cell: C, at:u64, len:u64) -> bool {
-        cell.contents() matches Some((base,bytes)) && !(base <= at && at as int + len <= base as int + bytes.len())
-    }
-
-    pub(super) open spec fn skipped<C: Slot>(slots: Seq<C>, end:int, at:u64, len:u64) -> bool {
-        forall|j:int| 0 <= j < end ==> skips(#[trigger] slots[j], at, len)
-    }
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires
-        forall|i:usize| i < slots.len() && skipped(slots@,i as int,at,len) &&
-            (#[trigger] slots@[i as int]).contents() is None ==> load.requires((at,len)),
-    ensures
-        skipped(slots@,slots.len() as int,at,len) ==> result == Err(None),
-        forall|i:usize| i < slots.len() && skipped(slots@,i as int,at,len) ==>
-            match (#[trigger] slots@[i as int]).contents() {
-                Some((base,bytes)) => base <= at && at as int + len <= base as int + bytes.len() ==>
-                    (result matches Ok(part) && part@ == bytes@.subrange(at-base,at-base+len) &&
-                     forall|image: Seq<u8>| #[trigger] located(image,base as int,bytes@) ==> located(image,at as int,part@)),
-                None => match result {
-                    Ok(part) => exists|bytes:Vec<u8>| #[trigger] load.ensures((at,len),Ok(bytes)) &&
-                        part@ == bytes@,
-                    Err(Some(e)) => load.ensures((at,len), Err(e)),
-                    Err(None) => false,
-                },
-            },
+        old(state)@@.blocks.len() <= slots.len(),
+        forall|i:int| 0 <= i < slots.len() ==> (#[trigger] slots@[i]).address() == (old(state)@@.owner,i),
+        old(state)@@.blocks.len() < slots.len() && misses(old(state)@@.blocks,old(state)@@.blocks.len() as int,at,len)
+            ==> load.requires((at,len)),
+    ensures ({
+        let before = old(state)@@.blocks;
+        let after = final(state)@@.blocks;
+        &&& final(state)@@.owner == old(state)@@.owner
+        &&& final(state)@@.loads == if before.len() < slots.len() && misses(before,before.len() as int,at,len) {
+            old(state)@@.loads.push((at,len))
+        } else { old(state)@@.loads }
+        &&& if misses(before,before.len() as int,at,len) {
+            if before.len() == slots.len() { result == Err(None) && after == before }
+            else { match result {
+                Ok(part) => after == before.push((at,part@)) &&
+                    exists|bytes:Vec<u8>| #[trigger] load.ensures((at,len),Ok(bytes)) && part@ == bytes@,
+                Err(Some(e)) => after == before && load.ensures((at,len), Err(e)),
+                Err(None) => false,
+            } }
+        } else {
+            &&& after == before
+            &&& result matches Ok(part) && part.len() == len
+            &&& exists|i:int| 0 <= i < before.len() && misses(before,i,at,len) && covers(#[trigger] before[i],at,len)
+                && result->Ok_0@ == before[i].1.subrange(at - before[i].0,at - before[i].0 + len)
+                && forall|image:Seq<u8>| #[trigger] located(image,before[i].0 as int,before[i].1) ==>
+                    located(image,at as int,result->Ok_0@)
+        }
+    }),
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
-pub(super) fn read<C: Slot, E, L: FnOnce(u64, u64) -> Result<Vec<u8>, E>>(
-    slots: &[C],
+#[cfg_attr(
+    not(verus_keep_ghost),
+    expect(
+        clippy::needless_lifetimes,
+        reason = "Verus also borrows the cache token"
+    )
+)]
+pub(super) fn read<'a, C: Slot, E, L: FnOnce(u64, u64) -> Result<Vec<u8>, E>>(
+    slots: &'a [C],
     at: u64,
     len: u64,
     load: L,
-) -> Result<&[u8], Option<E>> {
+    #[cfg(verus_keep_ghost)] state: &mut Tracked<CacheState>,
+) -> Result<&'a [u8], Option<E>> {
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-        invariant skipped(slots@,iter.index(),at,len),
+        invariant state@ == old(state)@, iter.index() <= state@@.blocks.len(),
+            misses(state@@.blocks,iter.index(),at,len),
     ))]
     for cell in slots {
-        if let Some((base, block)) = cell.block() {
+        if let Some((base, block)) = cell.block(
+            #[cfg(verus_keep_ghost)]
+            state,
+        ) {
             if let Some(part) = within(block, *base, at, len) {
                 return Ok(part);
             }
         } else {
+            proof! {
+                let tracked cache = state.borrow_mut();
+                cache.inner.loads = cache.inner.loads.push((at,len));
+            }
             return match load(at, len) {
                 Ok(bytes) => {
-                    let retained = cell.store((at, bytes));
-                    proof! { assert(retained.0 == at); }
+                    let retained = cell.store(
+                        (at, bytes),
+                        #[cfg(verus_keep_ghost)]
+                        state,
+                    );
                     Ok(&retained.1)
                 }
                 Err(error) => Err(Some(error)),
@@ -132,7 +189,7 @@ pub(super) fn bytes_at<'a, F: FnOnce(u64, u64) -> Result<&'a [u8], ()>>(
 fn five_slot_read_prefix() {
     use std::cell::OnceCell;
 
-    let cells: [OnceCell<(u64, Vec<u8>)>; 5] = Default::default();
+    let cells: [OnceCell<(u64, Vec<u8>)>; SLOTS] = Default::default();
     let mut observed = Vec::new();
     let mut request = |at, n, reply| {
         read(&cells, at, n, |p, len| {

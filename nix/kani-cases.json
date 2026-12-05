@@ -15,6 +15,7 @@
   "artifact::object_elf::kani_proofs::object_elf64_section_names_and_payloads_borrow_wire_offsets": ["native adapter borrows the second of two equal string tables"],
   "artifact::object_elf::kani_proofs::object_elf64_table_extents_and_row_origins": ["extended section table above 65535 rows", "extended program table above 65535 rows"],
   "artifact::object_elf::kani_proofs::positioned_elf_metadata_checks_bounds_before_reading": ["empty read at the largest logical EOF", "unrepresentable end"],
+  "artifact::object_elf::kani_proofs::public_elf_admission_precedes_table_reads": ["extension accepted before section-table I/O error", "extension rejected before malformed table"],
   "artifact::object_elf::kani_proofs::public_rejects_every_image_below_131_bytes": [],
   "classify_linux_wait_status": [],
   "command_closure_retains_and_releases_its_files": [

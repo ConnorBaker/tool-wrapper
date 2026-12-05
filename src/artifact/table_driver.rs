@@ -1,8 +1,94 @@
-//! Structural admission after the object-file version policy accepts a header.
+//! ELF admission from the header, version policy and positioned observations.
 
 use super::elf::{Headers, ObjectRow, Tables};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+
+/// ELF header fields that identify an alternate object-file version.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, Eq, PartialEq))]
+pub struct ElfHeaderVersion {
+    /// Object type (`e_type`).
+    pub file_type: u16,
+    /// Target architecture (`e_machine`).
+    pub machine: u16,
+    /// OS or ABI identifier (`EI_OSABI`).
+    pub os_abi: u8,
+    /// Revision of that ABI (`EI_ABIVERSION`).
+    pub abi_version: u8,
+    /// Object-file version (`e_version`).
+    pub version: u32,
+}
+
+pub(super) enum Rejection {
+    Malformed,
+    UnsupportedVersion,
+}
+
+pub(super) struct Identified<S> {
+    pub source: S,
+    pub declared: Declared,
+    pub version: ElfHeaderVersion,
+}
+
+proof_trait! {
+    trait Start<'a> {
+        spec {
+            spec fn size(&self) -> u64;
+            spec fn identified(&self) -> Result<Identified<Self::Observed>, Self::Error>;
+            spec fn policy(&self, fields: ElfHeaderVersion) -> bool;
+            spec fn diagnostic(fault: Rejection) -> Self::Error;
+        }
+        type Error;
+        type Observed: Source<'a, Error = Self::Error>;
+        fn length(&self) -> (n: u64) { ensures n == self.size(), }
+        fn header(&self) -> (r: Result<Identified<Self::Observed>, Self::Error>) {
+            requires self.size() >= 64,
+            ensures r == self.identified(),
+        }
+        fn allows(self, fields: ElfHeaderVersion) -> (r: bool) {
+            requires self.size() >= 64, fields.version > 1,
+                self.identified() matches Ok(h) && fields == h.version,
+            ensures r == self.policy(fields),
+        }
+        fn reject(fault: Rejection) -> (r: Self::Error) {
+            ensures r == Self::diagnostic(fault),
+        }
+    }
+}
+
+type ObservedTables<'a, S> = Tables<'a, <<S as Start<'a>>::Observed as Source<'a>>::Raw>;
+
+verus! {
+
+pub(super) open spec fn admission<'a, S: Start<'a>>(start: S) -> Result<ObservedTables<'a, S>, S::Error> {
+    if start.size() < 64 { Err(S::diagnostic(Rejection::Malformed)) }
+    else { match start.identified() {
+        Err(error) => Err(error),
+        Ok(h) => if h.version.version == 0 { Err(S::diagnostic(Rejection::Malformed)) }
+        else if h.version.version != 1 && !start.policy(h.version) {
+            Err(S::diagnostic(Rejection::UnsupportedVersion))
+        } else { inspect(&h.source, h.declared) },
+    } }
+}
+
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == admission(start),))]
+pub(super) fn admit<'a, S: Start<'a>>(start: S) -> Result<ObservedTables<'a, S>, S::Error> {
+    if start.length() < 64 {
+        return Err(S::reject(Rejection::Malformed));
+    }
+    let header = start.header()?;
+    let version = header.version;
+    if version.version == 0 {
+        return Err(S::reject(Rejection::Malformed));
+    }
+    if version.version != 1 && !start.allows(version) {
+        return Err(S::reject(Rejection::UnsupportedVersion));
+    }
+    tables(&header.source, header.declared)
+}
 
 pub(super) struct Declared {
     pub file_size: u64,
@@ -37,6 +123,8 @@ proof_trait! {
         fn name_index(&self) -> (r: Result<usize, Self::Error>) { ensures r == self.index(), }
         fn kind(&self, row: &Self::Raw) -> (r: RowKind) { ensures r == self.row_kind(row), }
         fn strings(&self, row: &Self::Raw) -> (r: Result<&'a [u8], Self::Error>) {
+            requires self.section_rows() matches Ok(rows) && self.index() matches Ok(i) &&
+                i < rows.len() && *row == rows@[i as int],
             ensures r == self.string_bytes(row),
         }
         fn program_count(&self) -> (r: Result<u32, Self::Error>) { ensures r == self.resolved_program_count(), }

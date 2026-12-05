@@ -1,9 +1,10 @@
 //! Decode bounded, positioned metadata with the pinned object reader.
 
-use super::{Artifact, ElfHeaderVersion, elf, malformed_elf, metadata_cache, table_driver};
+use super::table_driver::{self, Identified, Rejection};
+use super::{Artifact, ElfHeaderVersion, elf, malformed_elf, metadata_cache};
 use crate::file_bytes::read_until;
 use object::LittleEndian;
-use object::elf::{self as abi, FileHeader64, SectionHeader64};
+use object::elf::{self as abi, FileHeader64, ProgramHeader64, SectionHeader64};
 use object::read::elf::{FileHeader, SectionHeader};
 use object::read::{ReadRef, StringTable};
 use std::cell::{Cell, OnceCell};
@@ -19,7 +20,7 @@ mod kani_proofs;
 // already stored in a cell lets object borrow it through later reads.
 #[derive(Default)]
 pub(super) struct Cache {
-    blocks: [OnceCell<(u64, Vec<u8>)>; 5],
+    blocks: [OnceCell<(u64, Vec<u8>)>; metadata_cache::SLOTS],
     read_error: Cell<Option<io::Error>>,
 }
 
@@ -31,7 +32,18 @@ struct Metadata<'a, 'file> {
 
 impl Cache {
     fn result<T>(&self, parsed: object::read::Result<T>) -> io::Result<T> {
-        parsed.map_err(|_| self.read_error.take().unwrap_or_else(malformed_elf))
+        self.finish(parsed, malformed_elf)
+    }
+
+    fn finish<T>(
+        &self,
+        parsed: object::read::Result<T>,
+        format_error: impl FnOnce() -> io::Error,
+    ) -> io::Result<T> {
+        if let Some(error) = self.read_error.take() {
+            return Err(error);
+        }
+        parsed.map_err(|_| format_error())
     }
 
     fn read(
@@ -40,6 +52,11 @@ impl Cache {
         count: u64,
         read: impl FnOnce(u64, u64) -> io::Result<Vec<u8>>,
     ) -> Result<&[u8], ()> {
+        let pending = self.read_error.take();
+        if pending.is_some() {
+            self.read_error.set(pending);
+            return Err(());
+        }
         metadata_cache::read(&self.blocks, offset, count, read).map_err(|error| {
             if let Some(error) = error {
                 self.read_error.set(Some(error));
@@ -96,26 +113,73 @@ impl ElfHeaderVersion {
             version: header.e_version(LittleEndian),
         }
     }
-
-    fn check(self, accept_additional_version: fn(Self) -> bool) -> io::Result<()> {
-        if self.version == u32::from(abi::EV_NONE.0) {
-            return Err(malformed_elf());
-        }
-        if self.version != u32::from(abi::EV_CURRENT.0) && !accept_additional_version(self) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "unsupported ELF object-file version",
-            ));
-        }
-        Ok(())
-    }
 }
 
 type Header = FileHeader64<LittleEndian>;
 
+// The positioned-read contracts use these exact widths at any file offset.
+const _: () = {
+    assert!(size_of::<Header>() == 64 && align_of::<Header>() == 1);
+    assert!(size_of::<SectionHeader64<LittleEndian>>() == 64);
+    assert!(align_of::<SectionHeader64<LittleEndian>>() == 1);
+    assert!(size_of::<ProgramHeader64<LittleEndian>>() == 56);
+    assert!(align_of::<ProgramHeader64<LittleEndian>>() == 1);
+};
+
 struct Decoded<'a, 'file> {
     header: &'a Header,
     data: Metadata<'a, 'file>,
+}
+
+struct Initial<'a, 'file> {
+    data: Metadata<'a, 'file>,
+    policy: fn(ElfHeaderVersion) -> bool,
+}
+
+impl<'a, 'file> table_driver::Start<'a> for Initial<'a, 'file> {
+    type Error = io::Error;
+    type Observed = Decoded<'a, 'file>;
+
+    fn length(&self) -> u64 {
+        self.data.file.size()
+    }
+
+    fn header(&self) -> io::Result<Identified<Self::Observed>> {
+        let unsupported = || io::Error::other("the output isn't a 64-bit little-endian ELF file");
+        let header = self
+            .data
+            .cache
+            .finish(Header::parse(self.data), unsupported)?;
+        let endian = header.endian().map_err(|_| unsupported())?;
+        Ok(Identified {
+            source: Decoded {
+                header,
+                data: self.data,
+            },
+            declared: table_driver::Declared {
+                file_size: self.length(),
+                header_size: u64::from(header.e_ehsize(endian)),
+                section_offset: header.e_shoff(endian),
+                direct_sections: header.e_shnum(endian),
+                program_offset: header.e_phoff(endian),
+            },
+            version: ElfHeaderVersion::from_header(header),
+        })
+    }
+
+    fn allows(self, fields: ElfHeaderVersion) -> bool {
+        (self.policy)(fields)
+    }
+
+    fn reject(fault: Rejection) -> io::Error {
+        match fault {
+            Rejection::Malformed => malformed_elf(),
+            Rejection::UnsupportedVersion => io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported ELF object-file version",
+            ),
+        }
+    }
 }
 
 impl<'a> table_driver::Source<'a> for Decoded<'a, '_> {
@@ -176,25 +240,10 @@ pub(super) fn tables<'a>(
     cache: &'a Cache,
     accept_additional_version: fn(ElfHeaderVersion) -> bool,
 ) -> io::Result<elf::Tables<'a, SectionHeader64<LittleEndian>>> {
-    let data = Metadata { file, cache };
-    if file.size() < size_of::<Header>() as u64 {
-        return Err(malformed_elf());
-    }
-    let unsupported = || io::Error::other("the output isn't a 64-bit little-endian ELF file");
-    let header =
-        Header::parse(data).map_err(|_| cache.read_error.take().unwrap_or_else(unsupported))?;
-    let endian = header.endian().map_err(|_| unsupported())?;
-    ElfHeaderVersion::from_header(header).check(accept_additional_version)?;
-    table_driver::tables(
-        &Decoded { header, data },
-        table_driver::Declared {
-            file_size: file.size(),
-            header_size: u64::from(header.e_ehsize(endian)),
-            section_offset: header.e_shoff(endian),
-            direct_sections: header.e_shnum(endian),
-            program_offset: header.e_phoff(endian),
-        },
-    )
+    table_driver::admit(Initial {
+        data: Metadata { file, cache },
+        policy: accept_additional_version,
+    })
 }
 
 impl elf::ObjectRow for SectionHeader64<LittleEndian> {

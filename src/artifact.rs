@@ -17,6 +17,7 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
+pub use table_driver::ElfHeaderVersion;
 
 /// Bytes in a fixed-size memory buffer or an open, seekable file.
 pub enum Artifact<'a> {
@@ -286,21 +287,6 @@ pub fn edit_elf_sections(
     update: impl FnMut(&mut [u8]) -> bool,
 ) -> io::Result<bool> {
     edit_elf_sections_with_versions(output, name, |_| false, update)
-}
-
-/// ELF header fields that identify an alternate object-file version.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ElfHeaderVersion {
-    /// Object type (`e_type`).
-    pub file_type: u16,
-    /// Target architecture (`e_machine`).
-    pub machine: u16,
-    /// OS or ABI identifier (`EI_OSABI`).
-    pub os_abi: u8,
-    /// Revision of that ABI (`EI_ABIVERSION`).
-    pub abi_version: u8,
-    /// Object-file version (`e_version`).
-    pub version: u32,
 }
 
 /// Edit named sections as in [`edit_elf_sections`], accepting additional

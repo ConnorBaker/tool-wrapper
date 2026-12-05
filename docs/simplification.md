@@ -269,17 +269,21 @@ read the same file windows, including extended numbering and failed reads.
 The same dependency-refinement obligation applies to a second parser used
 as a specification. [Vest paper](https://www.usenix.org/conference/usenixsecurity25/presentation/cai-yi)
 
-Two small Verus experiments checked the cache proof's next composition step.
-If each retained window is distinct and belongs to the finite set of
-possible requests, a cache with one slot per possible window always has
-room on a miss.
-Removing the miss premise fails the proof because the request could already
-be retained. A tracked history can also advance through two appends while
-both returned slices remain borrowed from storage. That proof needs a
-storage contract linking each append to its new history. The remaining
-work is to derive the permitted requests from the pinned reader and
-connect the history transitions to the native `OnceCell` operations.
-[Verus interior mutability](https://verus-lang.github.io/verus/guide/interior_mutability.html)
+The cache proof uses one tracked owner and an immutable prefix of filled
+slots. A permitted miss consumes one previously unused interval. This
+gives a generic capacity proof and ties returned slices to the blocks that
+already contain them. The pinned reader supplies the finite request set.
+The native storage calls still supply the `OnceCell` identity and append
+contract. Carrying the same owner through the pinned reader's typed-borrow
+boundary is the remaining composition step.
+[Cache history](../proof/elf_metadata_cache.rs) · [Wire admission](../proof/elf_wire_admission.rs)
+
+Against `22bdb1eb`, the admission and cache changes add a net 180 Rust
+lines under `src/`, including erased annotations, and 763 under `proof/`.
+Most of the additions describe the permitted read windows, the cache state
+across requests and the provenance of the first error. A shared admission
+driver replaces the separate version check and table-only proof entry
+point. Runtime ELF parsing still comes from `object`.
 
 With the pinned Kani 0.68.0, a function contract proved the pointer and
 length of a suffix of a four-byte array. Replacing the call by its verified

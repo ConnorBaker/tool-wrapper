@@ -44,10 +44,15 @@ let
     42eec2c733405b8e50fb48141591ad76c9667173581e6e67e2b0a5348d48ada5  read/elf/section.rs
     9ad01048a772ab526f6d4d27436b9ddeb4ce07ea541bf5f327619d4d076bb92b  read/util.rs
     11aa14d819cdffea5620e639453276ba826f285018cfce8b079ea0d149d68bc1  elf.rs
+    e0f3ae7d66cefccace217bc7e4de02ffd3697c5d66be118f108f283a3fabe6cc  endian.rs
     EOF
     mkdir -p "$out"
     block() { { echo '{'; sed -n "$1" "$reader"; echo '}'; } > "$out/$2.rs"; }
     reader=read/elf/file.rs
+    # Replace generic POD dispatch by its exact ELF64 positioned-read contract.
+    { echo '{'; sed -n '595,602p' "$reader" | sed 's/\.read_at::<Self>(0)/.read_header_at(0)/'; echo '}'; } > "$out/header_parse.rs"
+    block '609,615p' header_supported
+    { echo '{'; sed -n '635p' "$reader" | sed 's/Self::Endian/LittleEndian/'; echo '}'; } > "$out/header_endian.rs"
     body() {
       {
         echo '{'
@@ -67,6 +72,8 @@ let
     # successful empty slice requests no file bytes in these object methods.
     body '731,747p' program_table
     body '759,775p' section_table
+    { echo '{'; sed -n '786,787p' "$reader" |
+      sed 's/|index| SectionIndex(index as usize)/to_section_index/'; echo '}'; } > "$out/section_strings_index.rs"
     reader=elf.rs
     body '974,978p' direct_index
     body '983p' special_index
@@ -74,8 +81,11 @@ let
     reader=read/elf/section.rs
     block '722,724p' row_name
     block '751,755p' row_file_range
+    block '767,772p' row_data
     reader=read/util.rs
     block '325,326p' lazy_name
+    reader=endian.rs
+    block '218p' little_endian
   '';
   verusVersion = "0.2026.11.29.f823b28";
   verusRust = rust-bin.stable."1.100.0".minimal;

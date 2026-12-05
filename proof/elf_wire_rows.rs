@@ -183,7 +183,7 @@ impl Contains for u64 {
 }
 
 impl WireRow {
-    fn file_range(&self, endian: LittleEndian) -> (r: Option<(u64, u64)>)
+    pub(super) fn file_range(&self, endian: LittleEndian) -> (r: Option<(u64, u64)>)
         ensures r == file_range(self.0@),
     {
         use self::abi as elf;

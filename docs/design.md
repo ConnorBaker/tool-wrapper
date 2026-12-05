@@ -58,6 +58,10 @@ header of at least 64 bytes, and a section table whose first row is
 `SHT_NULL`. `EV_CURRENT` is accepted and version zero is rejected. For any
 other version the editor calls the supplied predicate once after checking
 the identification, before it validates the declared header size and tables.
+The predicate sees the little-endian object type, machine and file version,
+and the two identifier bytes for the OS ABI and ABI version. Reading the
+64-byte header is the only positioned request before this decision. Images
+shorter than 64 bytes require no reads.
 The direct section count must fall below `SHN_LORESERVE`. A zero count
 selects row zero's `sh_size`, which must fit in `u32`. A direct string-table
 index must fall below `SHN_LORESERVE`. `SHN_XINDEX` selects row zero's
@@ -76,7 +80,7 @@ the resolved program count, then the program table. The first failed
 observation supplies the result. On success each table is tied to its
 declared file coordinates, and row projection uses that particular name
 table even when another region contains equal bytes.
-[Shared table selection](../src/artifact/table_driver.rs) · [Wire refinement](../proof/elf_wire_tables.rs)
+[Shared admission and table selection](../src/artifact/table_driver.rs) · [Wire refinement](../proof/elf_wire_admission.rs)
 
 A file-backed metadata inspection denotes a prefix of positioned reads of
 the image recorded by the descriptor. The reader asks for the ELF header,
@@ -86,6 +90,11 @@ already contained in one successful read issue no positioned read. A
 terminal read failure ends the prefix and the editor returns that original
 error. The standard library retries an interrupted syscall at the same
 position before that logical read can complete.
+There are at most five distinct metadata requests for an image during this
+call. Their coordinates come from the fixed header, section zero, the full
+section and program tables and the selected name table. The cache keeps
+successful blocks in place through the end of the call so later reads
+preserve outstanding borrows. Equal coordinates occupy one slot.
 Rejection before the layout is admitted leaves payload-update callbacks and
 writes unreachable. The format diagnostic applies when the reader rejects the
 image independently of a failed file read. This law assumes stable contents,
