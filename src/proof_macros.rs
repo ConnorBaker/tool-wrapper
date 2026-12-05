@@ -18,7 +18,7 @@ macro_rules! proof_decl {
 macro_rules! proof_trait {
     (trait $($declaration:tt)*) => { proof_trait!(pub(super) trait $($declaration)*); };
     (
-        $visibility:vis trait $name:ident $(<$parameter:ident>)? $(: $parent:path)? {
+        $visibility:vis trait $name:ident $(<$parameter:tt>)? $(: $parent:path)? {
             spec { $($spec:tt)* }
             $(type $assoc:ident $(<$life:lifetime>)? $(: $bound:path)?;)*
             $(

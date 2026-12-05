@@ -1,0 +1,211 @@
+//! One original 64-byte section header and its observation in a selected string table.
+
+#[cfg(verus_keep_ghost)]
+use crate::{
+    bytes, elf,
+    file_bytes::{located, read_until, subregion},
+};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+pub(crate) struct WireRow(pub(crate) [u8; 64]);
+#[derive(Clone, Copy)]
+pub(crate) struct LittleEndian;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires at as int + N <= 64, ensures r@ == bytes@.subrange(at as int, at + N),
+))]
+fn word<const N: usize>(bytes: &[u8; 64], at: usize) -> [u8; N] {
+    let mut result = [0u8; N];
+    result.copy_from_slice(&bytes[at..at + N]);
+    result
+}
+
+// Kani compares each of these accessors with object on an arbitrary wire row.
+macro_rules! field {
+    ($name:ident, $width:ident, $spec:ident, $at:literal, $n:literal) => {
+        #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == vstd::bytes::$spec(self.0@.subrange($at, $at as int + $n))))]
+        pub(crate) fn $name(&self, _endian: LittleEndian) -> $width {
+            $width::from_le_bytes(word(&self.0, $at))
+        }
+    };
+}
+impl WireRow {
+    field!(sh_name, u32, spec_u32_from_le_bytes, 0, 4);
+    field!(sh_type, u32, spec_u32_from_le_bytes, 4, 4);
+    field!(sh_flags, u64, spec_u64_from_le_bytes, 8, 8);
+    field!(sh_offset, u64, spec_u64_from_le_bytes, 24, 8);
+    field!(sh_size, u64, spec_u64_from_le_bytes, 32, 8);
+}
+
+#[cfg(verus_keep_ghost)]
+mod abi {
+    use vstd::prelude::*;
+    verus! {
+        pub(super) const SHT_NULL: u32 = 0;
+        pub(super) const SHT_NOBITS: u32 = 8;
+        pub(super) const SHF_COMPRESSED: u64 = 0x800;
+    }
+}
+
+verus! {
+pub(crate) type Observation = Result<Option<(Seq<u8>, Option<(u64, u64)>, bool)>, ()>;
+
+pub(crate) open spec fn row_at(image: Seq<u8>, shoff: u64, i: int) -> Seq<u8> {
+    image.subrange(shoff + 64 * i, shoff + 64 * i + 64)
+}
+
+pub(crate) open spec fn name_index(raw: Seq<u8>) -> u32 {
+    vstd::bytes::spec_u32_from_le_bytes(raw.subrange(0, 4))
+}
+
+pub(crate) open spec fn file_range(raw: Seq<u8>) -> Option<(u64, u64)> {
+    if vstd::bytes::spec_u32_from_le_bytes(raw.subrange(4, 8)) == 8 { None } else {
+        Some((vstd::bytes::spec_u64_from_le_bytes(raw.subrange(24, 32)),
+              vstd::bytes::spec_u64_from_le_bytes(raw.subrange(32, 40))))
+    }
+}
+
+pub(crate) open spec fn name_in(table: Seq<u8>, start: int, end: int) -> Option<Seq<u8>> {
+    let window = table.subrange(start, end);
+    if 0 <= start <= end <= table.len() && window.contains(0) {
+        Some(window.take(bytes::position(window, 0)))
+    } else { None }
+}
+
+pub(crate) open spec fn observation(raw: Seq<u8>, names: Seq<u8>) -> Observation {
+    if vstd::bytes::spec_u32_from_le_bytes(raw.subrange(4, 8)) == 0 { Ok(None) } else {
+        let index = name_index(raw);
+        let name = if names.len() == 0 && index == 0 { Some(Seq::empty()) }
+            else { name_in(names, index as int, names.len() as int) };
+        match name {
+            None => Err(()),
+            Some(s) => Ok(Some((s, file_range(raw),
+                vstd::bytes::spec_u64_from_le_bytes(raw.subrange(8, 16)) & 0x800 != 0))),
+        }
+    }
+}
+
+/// A successful row carries the exact byte interval of its name in the original file.
+pub(crate) proof fn name_origin(image: Seq<u8>, shoff: u64, i: int, names_at: u64, names: Seq<u8>)
+    requires 0 <= i, shoff + 64 * i + 64 <= image.len(), located(image, names_at as int, names),
+    ensures ({
+        let raw = row_at(image, shoff, i);
+        let start = names_at + name_index(raw);
+        &&& located(image, shoff + 64 * i, raw)
+        &&& match observation(raw, names) {
+            Ok(Some((name, _, _))) => located(image, start, name) && !name.contains(0)
+                && (names.len() == 0 || (start + name.len() < names_at + names.len()
+                    && image[start + name.len()] == 0)),
+            _ => true,
+        }
+    }),
+{
+    let raw = row_at(image, shoff, i);
+    let index = name_index(raw) as int;
+    if let Ok(Some((name, _, _))) = observation(raw, names) {
+        if names.len() > 0 {
+            let window = names.subrange(index, names.len() as int);
+            let n = bytes::position(window, 0);
+            window.index_of_first_ensures(0);
+            assert(name =~= names.subrange(index, index + n));
+            if name.contains(0) {
+                let k = choose|k: int| 0 <= k < name.len() && name[k] == 0;
+                assert(window[k] == 0);
+            }
+            assert(image[names_at + index + n] == names[index + n]);
+            assert(located(names, index, name));
+        } else {
+            assert(index == 0);
+            assert(name =~= names);
+            assert(names.subrange(0, 0) =~= name);
+        }
+        subregion(image, names_at as int, names, index, name);
+    }
+}
+
+// The native NameBytes adapter supplies this operation to object::read::StringTable.
+struct NameBytes<'a>(&'a [u8]);
+
+impl<'a> NameBytes<'a> {
+    fn read_bytes_at_until(self, range: core::ops::Range<u64>, delim: u8) -> (r: Result<&'a [u8], ()>)
+        requires delim == 0,
+        ensures match r {
+            Ok(s) => name_in(self.0@, range.start as int, range.end as int) == Some(s@),
+            Err(()) => name_in(self.0@, range.start as int, range.end as int) is None,
+        },
+    {
+        let got = read_until(self.0, range.start, range.end, delim);
+        proof {
+            if let Some(s) = got {
+                let window = self.0@.subrange(range.start as int, range.end as int);
+                window.index_of_first_ensures(0);
+                let n = bytes::position(window, 0);
+                if n < s.len() { assert(s@[n] == 0); assert(s@.contains(0)); }
+                if n > s.len() { assert(window[s.len() as int] == 0); }
+                assert(s@ =~= window.take(n));
+            }
+        }
+        got.ok_or(())
+    }
+}
+
+struct StringTable<'a> { data: NameBytes<'a>, start: u64, end: u64 }
+
+impl<'a> StringTable<'a> {
+    fn lazy(data: NameBytes<'a>, start: u64, end: u64) -> (r: Self)
+        ensures r.data == data && r.start == start && r.end == end,
+    { Self { data, start, end } }
+
+    fn get(self, offset: u32) -> (r: Result<&'a [u8], ()>)
+        ensures match r {
+            Ok(s) => name_in(self.data.0@, self.start + offset, self.end as int) == Some(s@),
+            Err(()) => name_in(self.data.0@, self.start + offset, self.end as int) is None,
+        },
+    {
+        let Self { data, start, end } = self;
+        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/lazy_name.rs"))
+    }
+}
+
+// The adapter discards the reader's annotation on an invalid name.
+trait ReadError<'a> {
+    fn read_error(self, message: &'static str) -> Result<&'a [u8], ()>;
+}
+
+impl<'a> ReadError<'a> for Result<&'a [u8], ()> {
+    fn read_error(self, _message: &'static str) -> (r: Self) ensures r == self { self }
+}
+
+trait Contains { fn contains(self, bits: u64) -> bool; }
+impl Contains for u64 {
+    fn contains(self, bits: u64) -> (r: bool) ensures r == (self & bits == bits) { self & bits == bits }
+}
+
+impl WireRow {
+    fn file_range(&self, endian: LittleEndian) -> (r: Option<(u64, u64)>)
+        ensures r == file_range(self.0@),
+    {
+        use self::abi as elf;
+        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/row_file_range.rs"))
+    }
+
+    fn name<'a>(&self, endian: LittleEndian, strings: StringTable<'a>) -> (r: Result<&'a [u8], ()>)
+        ensures match r {
+            Ok(s) => name_in(strings.data.0@, strings.start + name_index(self.0@), strings.end as int) == Some(s@),
+            Err(()) => name_in(strings.data.0@, strings.start + name_index(self.0@), strings.end as int) is None,
+        },
+    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/row_name.rs")) }
+}
+
+impl elf::ObjectRow for WireRow {
+    open spec fn observation(&self, names: Seq<u8>) -> Observation { observation(self.0@, names) }
+
+    fn read<'a>(&self, names: &'a [u8]) -> (r: Result<Option<elf::Row<'a>>, ()>) {
+        let ghost flags = vstd::bytes::spec_u64_from_le_bytes(self.0@.subrange(8, 16));
+        assert((flags & 0x800 != 0) == (flags & 0x800 == 0x800)) by(bit_vector);
+        assert(names@.len() == 0 ==> names@ =~= Seq::<u8>::empty());
+        elf::read_row!(self, names)
+    }
+}
+}

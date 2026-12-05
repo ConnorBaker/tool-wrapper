@@ -70,13 +70,22 @@ are 64 and 56 bytes respectively when those tables exist. The layout check
 then applies the image bounds and edit-isolation law to the declared regions.
 [Structural checks](../src/artifact/object_elf.rs) · [Layout policy](../src/artifact/elf.rs)
 
+Once the file-version policy accepts the header, the order of structural
+observations is the section table, the selected name index and its table,
+the resolved program count, then the program table. The first failed
+observation supplies the result. On success each table is tied to its
+declared file coordinates, and row projection uses that particular name
+table even when another region contains equal bytes.
+[Shared table selection](../src/artifact/table_driver.rs) · [Wire refinement](../proof/elf_wire_tables.rs)
+
 A file-backed metadata inspection denotes a prefix of positioned reads of
 the image recorded by the descriptor. The reader asks for the ELF header,
 section data needed to resolve counts and names, and the corresponding
 tables. A request must fit inside the image. Empty requests and windows
 already contained in one successful read issue no positioned read. A
 terminal read failure ends the prefix and the editor returns that original
-error.
+error. The standard library retries an interrupted syscall at the same
+position before that logical read can complete.
 Rejection before the layout is admitted leaves payload-update callbacks and
 writes unreachable. The format diagnostic applies when the reader rejects the
 image independently of a failed file read. This law assumes stable contents,

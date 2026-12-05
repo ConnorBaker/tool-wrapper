@@ -250,3 +250,51 @@ including the C ABI oracle. It eliminates the installer's two-move rollback
 protocol and reduces its shell fixture. Most added lines express independent
 observations of the real Rust, libc, object reader and vendor behavior.
 [Proof inventory](./verification.md#work-status-and-next-steps)
+
+### Pinned ELF reader and parser generation
+
+The ELF refinement adds 330 physical Rust lines under `src/`, including
+annotations and the cache test, and 719 under `proof/`. The runtime still
+gets its ELF interpretation from `object`. The proof instantiates its pinned
+table and row bodies over a model of positioned borrowing, so their
+interpretation can be compared with independent file-coordinate laws. The
+Linux fixture checks the real read prefix and error priority through the
+public editor. [Verification inventory](./verification.md#work-status-and-next-steps)
+
+Vest derives a Verus-verified executable parser and serializer from a format
+description. Its generated code carries the parser's correctness proof.
+For this editor, an ELF description could express the wire layout concisely.
+The proof would still need to show that the library's pinned `object` calls
+read the same file windows, including extended numbering and failed reads.
+The same dependency-refinement obligation applies to a second parser used
+as a specification. [Vest paper](https://www.usenix.org/conference/usenixsecurity25/presentation/cai-yi)
+
+Two small Verus experiments checked the cache proof's next composition step.
+If each retained window is distinct and belongs to the finite set of
+possible requests, a cache with one slot per possible window always has
+room on a miss.
+Removing the miss premise fails the proof because the request could already
+be retained. A tracked history can also advance through two appends while
+both returned slices remain borrowed from storage. That proof needs a
+storage contract linking each append to its new history. The remaining
+work is to derive the permitted requests from the pinned reader and
+connect the history transitions to the native `OnceCell` operations.
+[Verus interior mutability](https://verus-lang.github.io/verus/guide/interior_mutability.html)
+
+With the pinned Kani 0.68.0, a function contract proved the pointer and
+length of a suffix of a four-byte array. Replacing the call by its verified
+contract failed to compile because `&[u8]` lacks `kani::Arbitrary`. The same
+experiment succeeded with the scalar `Option<u64>` range-end contract over
+symbolic coordinates. This supports using verified stubs for scalar
+decisions and checking the actual borrowed result at the slice boundary.
+[Kani function contracts](https://model-checking.github.io/kani/crates/doc/kani/contracts/index.html)
+
+The largest ELF Kani fixture now constrains the bytes that admit its
+symbolic image and leaves unrelated bytes arbitrary. Its earlier initialization
+wrote individual fields into a symbolic-length vector. That run was still
+building the model after 24 minutes and 63 GiB of resident memory. The revised
+harness checked the same count range and reached the required witness with
+both counts at `u32::MAX` and the last entry as the name table. It verified in
+114 seconds with 1.4 GiB peak resident memory. These local aarch64 observations
+used logical cores 15 and 18 respectively. The one-minute system load during
+the comparison was 1.1–2.2. [Symbolic image harness](../proof/object_elf.rs)

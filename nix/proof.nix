@@ -37,6 +37,46 @@ let
     echo "a184ec6e27b724e4ad7f93ca8a174efce2057f6878c9f664f19882a2c458ed02  $reader" | sha256sum --check
     block '70,72p' advance
   '';
+  elfFields = pkgs.runCommand "object-0.41.0-elf-fields" { } ''
+    cd ${vendor}/object-0.41.0/src
+    sha256sum --check <<'EOF'
+    b66d30772f2fc1959d99356e013bc334435bef91a6157f782244ca6e411975cd  read/elf/file.rs
+    42eec2c733405b8e50fb48141591ad76c9667173581e6e67e2b0a5348d48ada5  read/elf/section.rs
+    9ad01048a772ab526f6d4d27436b9ddeb4ce07ea541bf5f327619d4d076bb92b  read/util.rs
+    11aa14d819cdffea5620e639453276ba826f285018cfce8b079ea0d149d68bc1  elf.rs
+    EOF
+    mkdir -p "$out"
+    block() { { echo '{'; sed -n "$1" "$reader"; echo '}'; } > "$out/$2.rs"; }
+    reader=read/elf/file.rs
+    body() {
+      {
+        echo '{'
+        sed -n "$1" "$reader" | sed \
+          -e 's/mem::size_of::<Self::SectionHeader>()/SECTION_WIDTH/g' \
+          -e 's/mem::size_of::<Self::ProgramHeader>()/PROGRAM_WIDTH/g' \
+          -e 's/Ok(\&\[\])/Ok(None)/g; s/\.map(Some)/.map(some)/; /^[[:space:]]*\.into()$/d' \
+          -e 's/self\.0/self/g; s/SHN_HIRESERVE, !0/SHN_HIRESERVE, u16::MAX/'
+        echo '}'
+      } > "$out/$2.rs"
+    }
+    body '647,659p' section_zero
+    block '666,674p' program_count
+    body '681,694p' section_count
+    block '705,719p' name_index
+    # A proof window represents a typed slice by its wire coordinates. A
+    # successful empty slice requests no file bytes in these object methods.
+    body '731,747p' program_table
+    body '759,775p' section_table
+    reader=elf.rs
+    body '974,978p' direct_index
+    body '983p' special_index
+    body '988,989p' reserved_index
+    reader=read/elf/section.rs
+    block '722,724p' row_name
+    block '751,755p' row_file_range
+    reader=read/util.rs
+    block '325,326p' lazy_name
+  '';
   verusVersion = "0.2026.11.29.f823b28";
   verusRust = rust-bin.stable."1.100.0".minimal;
   verusRelease =
@@ -104,8 +144,8 @@ in
 {
   verus = pkgs.runCommand "tool-wrapper-verus-check" { nativeBuildInputs = [ verusRust ]; } ''
     cd ${src}
-    OBJECT_ARCHIVE_FIELDS=${archiveBranches} VERUS_USE_RUSTUP=0 \
-      ${verus}/verus --cfg pinned_archive --crate-type lib --edition 2024 --no-cheating proof/lib.rs
+    OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} VERUS_USE_RUSTUP=0 \
+      ${verus}/verus --cfg pinned_archive --cfg pinned_elf --crate-type lib --edition 2024 --no-cheating proof/lib.rs
     touch "$out"
   '';
   kani =

@@ -130,21 +130,23 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
         return ordinal, effects[2][1].split("(", 1)[0] if publish else None
 
 
-def check_elf(root, editor):
+def check_elf(root, editor, extended_count, extended_names, program_count, *, aliases=False):
     artifact = root / "module.elf"
-    names, payload, programs = 384, 420, 448
+    section_table, payload = 128, 420
+    names = 312 if aliases else 384
+    programs = (160 if aliases else 448) if program_count else 0
     image = bytearray(512)
     header = struct.Struct("<16sHHIQQQIHHHHHH")
     section = struct.Struct("<IIQQQQIIQQ")
     header.pack_into(image, 0, b"\x7fELF\x02\x01\x01", 1, 62, 1, 0,
-                     programs, 128, 0, 64, 56, 0xffff, 64, 0, 0xffff)
-    section.pack_into(image, 128, 0, 0, 0, 0, 0, 3, 1, 1, 0, 0)
-    section.pack_into(image, 192, 0, 3, 0, 0, names, 7, 0, 0, 1, 0)
-    section.pack_into(image, 256, 1, 1, 0, 0, payload, 3, 0, 0, 1, 0)
+                     programs, section_table, 0, 64, 56, program_count,
+                     64, 0 if extended_count else 3, 0xffff if extended_names else 1)
+    section.pack_into(image, section_table, 0, 0, 0, 0, 0, 3, 1, 1, 0, 0)
+    section.pack_into(image, section_table + 64, 0, 3, 0, 0, names, 7, 0, 0, 1, 0)
+    section.pack_into(image, section_table + 128, 1, 1, 0, 0, payload, 3, 0, 0, 1, 0)
     image[names:names + 7] = b"\0.edit\0"
     image[payload:payload + 3] = b"old"
     updated = image[:payload] + b"new" + image[payload + 3:]
-    expected = [(0, 64), (128, 64), (128, 192), (names, 7), (programs, 56), (payload, 3)]
     operation = re.compile(rf"p(read|write)64\(\d+<{re.escape(str(artifact))}>, .*, (\d+), (\d+)\)")
 
     def run(ordinal=None, error=None):
@@ -164,7 +166,7 @@ def check_elf(root, editor):
                 effects.append((kind, int(offset), int(count)))
                 if kind == "read":
                     ordinals.append(reads)
-        if error is None:
+        if error in (None, errno.EINTR):
             assert result.returncode == 0 and result.stdout == "edit\n", result
             assert artifact.read_bytes() == updated
         else:
@@ -173,18 +175,36 @@ def check_elf(root, editor):
             assert artifact.read_bytes() == image
         return ordinals, effects
 
-    reads = [("read", *window) for window in expected]
+    # The section table subsumes any later section-zero request. In the alias
+    # layout it also contains the names and program headers. An extended section
+    # count is the only request for section zero before the full table.
+    reads = [("read", 0, 64)]
+    if extended_count:
+        reads.append(("read", section_table, 64))
+    reads.append(("read", section_table, 192))
+    if not aliases:
+        reads.append(("read", names, 7))
+        if program_count:
+            reads.append(("read", programs, 56))
+    reads.append(("read", payload, 3))
+    write = ("write", payload, 3)
     ordinals, observed = run()
-    assert observed == [*reads, ("write", payload, 3)], observed
+    assert observed == [*reads, write], observed
     for count, ordinal in enumerate(ordinals, 1):
         for error in (errno.EIO, errno.ENOSPC):
             _, observed = run(ordinal, error)
             assert observed == reads[:count], observed
+        _, observed = run(ordinal, errno.EINTR)
+        assert observed == [*reads[:count], *reads[count - 1:], write], observed
 
 
 with tempfile.TemporaryDirectory() as scratch:
     root = Path(scratch).resolve()
-    check_elf(root, sys.argv[3])
+    for extended_count in (False, True):
+        for extended_names in (False, True):
+            for program_count in (0, 1, 0xffff):
+                check_elf(root, sys.argv[3], extended_count, extended_names, program_count)
+    check_elf(root, sys.argv[3], True, True, 0xffff, aliases=True)
     (root / "input").write_bytes(ARCHIVE)
     (root / "competitor").write_bytes(b"previous")
     for wrapper, binary in zip(["ar", "cp"], sys.argv[1:3], strict=True):

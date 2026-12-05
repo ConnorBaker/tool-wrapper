@@ -2,10 +2,12 @@
 
 mod elf;
 mod metadata;
+mod metadata_cache;
 mod object_elf;
 mod range;
 mod rewrite;
 mod sections;
+mod table_driver;
 
 use crate::archive::header;
 use crate::file_bytes::{within, write_at};

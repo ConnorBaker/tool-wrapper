@@ -1,5 +1,8 @@
 //! Check the pinned ELF64 reader, its row adapter, and positioned metadata cache.
 
+#[path = "elf_wire_rows.rs"]
+mod wire_rows;
+
 use object::LittleEndian;
 use object::elf::{FileHeader64, SectionHeader64};
 use object::read::ReadRef;
@@ -11,6 +14,7 @@ use std::io;
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 const DESCRIPTOR: i32 = 42;
 
@@ -142,11 +146,13 @@ fn object_elf64_section_fields_match_wire_bytes() {
         .as_slice()
         .read_at::<SectionHeader64<LittleEndian>>(0)
         .unwrap();
-    let name = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-    let kind = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    let flags = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    let offset = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-    let size = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+    let expected = wire_rows::WireRow(bytes);
+    let endian = wire_rows::LittleEndian;
+    let name = expected.sh_name(endian);
+    let kind = expected.sh_type(endian);
+    let flags = expected.sh_flags(endian);
+    let offset = expected.sh_offset(endian);
+    let size = expected.sh_size(endian);
     let link = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
     let info = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
     assert_eq!(row.sh_name(LittleEndian), name);
@@ -712,13 +718,20 @@ fn object_elf64_header_identification_and_fields() {
     assert_eq!(admission.map_err(|error| error.kind()), expected);
 }
 
-// Verus checks delimiter selection. Model every bounded result so Kani can
-// check arbitrary table allocations without unrolling the byte scan.
+// The real scan returns its first NUL or the slice length. Quantify over
+// every such return, checking which bytes the native adapter asks it to scan.
+static SCAN_START: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+static SCAN_LEN: AtomicUsize = AtomicUsize::new(0);
+static SCAN_RESULT: AtomicUsize = AtomicUsize::new(0);
+
 fn arbitrary_end(bytes: &[u8], delimiter: u8) -> usize {
     assert_eq!(delimiter, 0);
-    let end: usize = kani::any();
-    kani::assume(end <= bytes.len());
-    end
+    assert_eq!(
+        bytes.as_ptr().cast_mut(),
+        SCAN_START.load(Ordering::Relaxed)
+    );
+    assert_eq!(bytes.len(), SCAN_LEN.load(Ordering::Relaxed));
+    SCAN_RESULT.load(Ordering::Relaxed)
 }
 
 #[kani::proof]
@@ -732,32 +745,36 @@ fn object_elf64_native_name_origin() {
         .unwrap();
     let table = kani::arbitrary::any_slice_ref_unbounded::<u8>();
     kani::assume(table.len() < (1usize << 47));
+    let raw = wire_rows::WireRow(record);
+    let endian = wire_rows::LittleEndian;
+    let index = raw.sh_name(endian) as usize;
+    let kind = raw.sh_type(endian);
+    let window = table.get(index..);
+    let remaining = window.map_or(0, <[u8]>::len);
+    let end: usize = kani::any();
+    kani::assume(end <= remaining);
+    if let Some(window) = window {
+        SCAN_START.store(window.as_ptr().cast_mut(), Ordering::Relaxed);
+        SCAN_LEN.store(window.len(), Ordering::Relaxed);
+        SCAN_RESULT.store(end, Ordering::Relaxed);
+    }
+
     let result = super::elf::ObjectRow::read(row, table);
-    let index = u32::from_le_bytes(word(&record, 0)) as usize;
-    let kind = u32::from_le_bytes(word(&record, 4));
     if kind == 0 {
         assert!(matches!(result, Ok(None)));
-        return;
-    }
-    if table.is_empty() {
-        assert_eq!(result.is_ok(), index == 0);
-    } else if index >= table.len() {
+    } else if (table.is_empty() && index == 0) || end < remaining {
+        let observed = result.unwrap().unwrap();
+        assert_eq!(observed.name.as_ptr(), table[index..].as_ptr());
+        assert_eq!(observed.name.len(), end);
+        assert_eq!(
+            observed.range,
+            (kind != 8).then(|| (raw.sh_offset(endian), raw.sh_size(endian)))
+        );
+        assert_eq!(observed.compressed, raw.sh_flags(endian) & 0x800 != 0);
+        kani::cover!(index > 65535, "name index above 65535");
+    } else {
         assert!(result.is_err());
     }
-    if let Ok(Some(ref observed)) = result {
-        if table.is_empty() {
-            assert!(observed.name.is_empty())
-        } else {
-            assert_eq!(observed.name.as_ptr(), table[index..].as_ptr());
-            assert!(observed.name.len() <= table.len() - index);
-        }
-        let off = u64::from_le_bytes(word(&record, 24));
-        let len = u64::from_le_bytes(word(&record, 32));
-        assert_eq!(observed.range, (kind != 8).then_some((off, len)));
-        let flags = u64::from_le_bytes(word(&record, 8));
-        assert_eq!(observed.compressed, flags & 0x800 != 0);
-    }
-    kani::cover!(index > 65535 && result.is_ok(), "name index above 65535");
 }
 
 #[derive(Clone, Copy)]
@@ -900,28 +917,43 @@ fn native_tables_from_symbolic_sized_image() {
     let row_base = 64usize;
     let program_base = row_base + 64 * (n as usize);
     let string_base = program_base + 56 * (programs as usize);
-    let mut image = vec![0; string_base + strings_len as usize];
-    image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
-    image[20] = 2;
-    image[40] = 64;
-    image[52] = 64;
-    image[54] = 56;
-    image[58] = 64;
-    image[62..64].copy_from_slice(&u16::MAX.to_le_bytes());
-    image[64 + 32..64 + 40].copy_from_slice(&u64::from(n).to_le_bytes());
-    image[64 + 40..64 + 44].copy_from_slice(&string_index.to_le_bytes());
-    if programs > 0 {
-        image[32..40].copy_from_slice(&(program_base as u64).to_le_bytes());
-        image[56..58].copy_from_slice(&u16::MAX.to_le_bytes());
-        image[64 + 44..64 + 48].copy_from_slice(&programs.to_le_bytes());
-    }
+    // Specify the bytes which admit this family. Other bytes, including the
+    // unselected section rows, can have arbitrary contents.
+    let file = arbitrary_image();
+    let super::Artifact::Bytes(image) = &file else {
+        unreachable!()
+    };
+    kani::assume(image.len() == string_base + strings_len as usize);
+    kani::assume(image[..7] == *b"\x7fELF\x02\x01\x01");
+    kani::assume(u32::from_le_bytes(word(image, 20)) == 2);
+    let phoff = if programs == 0 {
+        0
+    } else {
+        program_base as u64
+    };
+    kani::assume(u64::from_le_bytes(word(image, 32)) == phoff);
+    kani::assume(u64::from_le_bytes(word(image, 40)) == row_base as u64);
+    kani::assume(u16::from_le_bytes(word(image, 52)) == 64);
+    kani::assume(u16::from_le_bytes(word(image, 54)) == 56);
+    kani::assume(u16::from_le_bytes(word(image, 56)) == if programs == 0 { 0 } else { u16::MAX });
+    kani::assume(u16::from_le_bytes(word(image, 58)) == 64);
+    kani::assume(u16::from_le_bytes(word(image, 60)) == 0);
+    kani::assume(u16::from_le_bytes(word(image, 62)) == u16::MAX);
+    kani::assume(u32::from_le_bytes(word(image, row_base + 4)) == 0);
+    kani::assume(u64::from_le_bytes(word(image, row_base + 32)) == u64::from(n));
+    kani::assume(u32::from_le_bytes(word(image, row_base + 40)) == string_index);
+    kani::assume(u32::from_le_bytes(word(image, row_base + 44)) == programs);
     let s = row_base + 64 * (string_index as usize);
-    image[s + 4] = 3;
-    image[s + 24..s + 32].copy_from_slice(&(string_base as u64).to_le_bytes());
-    image[s + 32..s + 40].copy_from_slice(&u64::from(strings_len).to_le_bytes());
+    kani::assume(u32::from_le_bytes(word(image, s + 4)) == 3);
+    kani::assume(u64::from_le_bytes(word(image, s + 8)) & 0x800 == 0);
+    kani::assume(u64::from_le_bytes(word(image, s + 24)) == string_base as u64);
+    kani::assume(u64::from_le_bytes(word(image, s + 32)) == u64::from(strings_len));
+    if strings_len != 0 {
+        kani::assume(image[string_base] == 0);
+        kani::assume(image[image.len() - 1] == 0);
+    }
     let origin = image.as_ptr();
     let size = image.len() as u64;
-    let file = super::Artifact::Bytes(&mut image);
     let cache = super::Cache::default();
     let table = super::tables(&file, &cache, |header| header.version == 2).unwrap();
     assert_eq!(table.headers.size, size);

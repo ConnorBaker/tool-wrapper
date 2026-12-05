@@ -11,6 +11,13 @@ mod proof_macros;
 
 mod trace;
 
+#[cfg(pinned_elf)]
+#[verus_verify]
+mod elf_wire_rows;
+#[cfg(pinned_elf)]
+#[verus_verify]
+mod elf_wire_tables;
+
 // Verify each production module by default, including its ordinary Rust types.
 macro_rules! verified_modules {
     ($($name:ident => $source:literal),* $(,)?) => {$(
@@ -49,6 +56,7 @@ verified_modules! {
     lexical => "../src/nix_store/lexical.rs",
     load => "../src/response/load.rs",
     metadata => "../src/artifact/metadata.rs",
+    metadata_cache => "../src/artifact/metadata_cache.rs",
     model => "../src/response/model.rs",
     option => "../src/response/option.rs",
     paths => "../src/response/paths.rs",
@@ -71,6 +79,7 @@ verified_modules! {
     stable_id => "../src/scratch/stable_id.rs",
     staged => "../src/files/staged.rs",
     supervision => "../src/process/supervision.rs",
+    table_driver => "../src/artifact/table_driver.rs",
     thin => "../src/archive/thin.rs",
     unix_path => "../src/unix_path.rs",
     wake => "../src/process/wake.rs",
