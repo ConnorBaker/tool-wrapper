@@ -9,7 +9,7 @@
   "artifact::object_elf::kani_proofs::native_tables_from_symbolic_sized_image": ["maximum counts and final string-table index"],
   "artifact::object_elf::kani_proofs::object_elf64_header_identification_and_fields": [],
   "artifact::object_elf::kani_proofs::object_elf64_native_name_origin": ["name index above 65535"],
-  "artifact::object_elf::kani_proofs::object_elf64_payload_reads_match_wire_extent": [],
+  "artifact::object_elf::kani_proofs::object_elf64_payload_reads_match_wire_extent": ["empty file extent at EOF"],
   "artifact::object_elf::kani_proofs::object_elf64_requests_the_exact_name_window": [],
   "artifact::object_elf::kani_proofs::object_elf64_resolves_extended_numbering": [],
   "artifact::object_elf::kani_proofs::object_elf64_numbering_requests_the_exact_file_window": ["maximum extended section count at the last possible file offset", "in-bounds extended section count read fails"],

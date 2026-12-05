@@ -2,7 +2,7 @@
 
 use super::table_driver::{self, Identified, Rejection};
 use super::{Artifact, ElfHeaderVersion, elf, malformed_elf, metadata_cache};
-use crate::file_bytes::read_until;
+use crate::file_bytes::{read_until, within};
 use object::LittleEndian;
 use object::elf::{self as abi, FileHeader64, ProgramHeader64, SectionHeader64};
 use object::read::elf::{FileHeader, SectionHeader};
@@ -88,7 +88,7 @@ impl<'a> ReadRef<'a> for Metadata<'a, '_> {
 
     fn read_bytes_at(self, offset: u64, count: u64) -> Result<&'a [u8], ()> {
         match self.file {
-            Artifact::Bytes(bytes) => metadata_cache::memory_at(bytes, offset, count),
+            Artifact::Bytes(bytes) => within(bytes, 0, offset, count).ok_or(()),
             Artifact::File(_) => self.file_bytes_at(offset, count),
         }
     }

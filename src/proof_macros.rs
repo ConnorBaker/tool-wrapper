@@ -18,7 +18,7 @@ macro_rules! proof_decl {
 macro_rules! proof_trait {
     (trait $($declaration:tt)*) => { proof_trait!(pub(super) trait $($declaration)*); };
     (
-        $visibility:vis trait $name:ident $(<$parameter:tt>)? $(: $parent:path)? {
+        $visibility:vis trait $name:ident $(<$($parameter:tt),+>)? $(: $parent:path)? {
             spec { $($spec:tt)* }
             $(type $assoc:ident $(<$life:lifetime>)? $(: $bound:path)?;)*
             $(
@@ -30,7 +30,7 @@ macro_rules! proof_trait {
     ) => {
         #[cfg(verus_keep_ghost)]
         ::vstd::prelude::verus! {
-            $visibility trait $name $(<$parameter>)? $(: $parent)? {
+            $visibility trait $name $(<$($parameter),+>)? $(: $parent)? {
                 $($spec)*
                 $(type $assoc $(<$life>)? $(: $bound)?;)*
                 $(
@@ -42,9 +42,101 @@ macro_rules! proof_trait {
         }
 
         #[cfg(not(verus_keep_ghost))]
-        $visibility trait $name $(<$parameter>)? $(: $parent)? {
+        $visibility trait $name $(<$($parameter),+>)? $(: $parent)? {
             $(type $assoc $(<$life>)? $(: $bound)?;)*
             $(fn $method $(<$generic>)? ($($args)*) -> $ret;)*
         }
     };
+}
+
+// Each primitive contributes one event containing its arguments and its reply.
+#[cfg(any(verus_keep_ghost, feature = "wrapper"))]
+macro_rules! observed_trait {
+    (trait $trait:ident <$($parameter:ident),+> observes $event:ident {
+        $(fn $fn:ident($($arg:ident: $pass:ident $ty:ty),*) -> $reply:ty => $variant:ident;)*
+    }) => {
+        verus! {
+            pub(super) enum $event <$($parameter),+> { $($variant($($ty,)* $reply)),* }
+            impl <$($parameter),+> $event <$($parameter),+> {
+                $(pub(super) open spec fn $fn(self) -> Option<($($ty,)* $reply,)> {
+                    match self {
+                        Self::$variant($($arg,)* reply) => Some(($($arg,)* reply,)),
+                        _ => None,
+                    }
+                })*
+            }
+        }
+        proof_trait! {
+            trait $trait <$($parameter),+> {
+                spec { spec fn events(&self) -> Seq<$event <$($parameter),+>>; }
+                $(fn $fn(&mut self $(, $arg: observed_trait!(@type $pass $ty))*) -> (r: $reply) {
+                    ensures final(self).events() ==
+                        old(self).events().push($event::$variant($(observed_trait!(@value $pass $arg),)* r)),
+                })*
+            }
+        }
+    };
+    (@type borrowed $ty:ty) => { &$ty };
+    (@type owned $ty:ty) => { $ty };
+    (@value borrowed $arg:ident) => { *$arg };
+    (@value owned $arg:ident) => { $arg };
+}
+
+// Interpret the same sequence of requests against a native adapter or a
+// trace. A fallible pure decision either supplies the next argument or
+// terminates with the exact error; a returning trace must be exhausted.
+// Arguments can be references already (@), borrowed here (&), or moved (=).
+#[cfg(any(verus_keep_ghost, feature = "wrapper"))]
+macro_rules! effect_flow {
+    ($mode:ident $source:ident; request $value:pat =
+        $method:ident ($($args:tt)*) => |$reply:ident| $decision:expr; $($rest:tt)*) => {
+        effect_flow!($mode $source;
+            take $reply = $method($($args)*); check $value = $decision; $($rest)*)
+    };
+    (run $io:ident; take $reply:pat = $method:ident($($pass:tt $arg:ident),*); $($rest:tt)*) => {{
+        let $reply = $io.$method($(effect_flow!(@argument $pass $arg)),*);
+        effect_flow!(run $io; $($rest)*)
+    }};
+    (trace $trace:ident; take $reply:pat = $method:ident($($pass:tt $arg:ident),*); $($rest:tt)*) => {{
+        let expected = ($($arg,)*);
+        crate::trace::pending($trace) && match crate::trace::event($trace).$method() {
+            Some(($($arg,)* $reply,)) => {
+                let $trace = crate::trace::tail($trace);
+                vstd::prelude::equal(($($arg,)*), expected) &&
+                    effect_flow!(trace $trace; $($rest)*)
+            }
+            _ => false,
+        }
+    }};
+    (run $io:ident; check $value:pat = $decision:expr; $($rest:tt)*) => {{
+        let $value = $decision?;
+        effect_flow!(run $io; $($rest)*)
+    }};
+    (trace $trace:ident; check $value:pat = $decision:expr; $($rest:tt)*) => {{
+        match $decision {
+            Ok($value) => effect_flow!(trace $trace; $($rest)*),
+            Err(error) => crate::trace::end($trace, Err(error)),
+        }
+    }};
+    ($mode:ident $source:ident; let $value:pat = $expr:expr; $($rest:tt)*) => {{
+        let $value = $expr;
+        effect_flow!($mode $source; $($rest)*)
+    }};
+    ($mode:ident $source:ident; choose $($choice:tt)*) =>
+        { effect_flow!(@choose [$mode $source] $($choice)*) };
+    (@choose $header:tt ($value:expr) {
+        $($pattern:pat $(if $guard:expr)? => { $($branch:tt)* }),+ $(,)?
+    }) => {
+        match $value {
+            $($pattern $(if $guard)? => effect_flow!(@branch $header $($branch)*)),+
+        }
+    };
+    (@branch [$($header:tt)*] $($branch:tt)*) => { effect_flow!($($header)*; $($branch)*) };
+    ($mode:ident $source:ident; continue $continuation:ident($($arg:tt)*)) =>
+        { $continuation!($mode $source; $($arg)*) };
+    (run $io:ident; done $result:expr) => { $result };
+    (trace $trace:ident; done $result:expr) => { crate::trace::end($trace, $result) };
+    (@argument @ $arg:ident) => { $arg };
+    (@argument & $arg:ident) => { &$arg };
+    (@argument = $arg:ident) => { $arg };
 }

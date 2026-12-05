@@ -14,8 +14,12 @@ verus! {
     pub(crate) open spec fn end<V,E,R>(t: Trace<V,E,R>, result: Result<R,E>) -> bool {
         t.events.len() == 0 && t.result == result
     }
+    pub(crate) open spec fn tail<V,E,R>(t: Trace<V,E,R>) -> Trace<V,E,R> {
+        Trace { events: t.events.skip(1), ..t }
+    }
+    pub(crate) open spec fn pending<V,E,R>(t: Trace<V,E,R>) -> bool { t.events.len() > 0 }
     pub(crate) open spec fn consume<V,E,R>(t: Trace<V,E,R>, next: spec_fn(Trace<V,E,R>)->bool) -> bool {
-        t.events.len() > 0 && next(Trace { events: t.events.skip(1), ..t })
+        pending(t) && next(tail(t))
     }
     pub(crate) open spec fn then<V,T,E,R>(t: Trace<V,E,R>, observed: Result<T,E>,
         next: spec_fn(Trace<V,E,R>,T)->bool) -> bool {

@@ -91,15 +91,18 @@ the resolved program count, then the program table. The first failed
 observation supplies the result. On success each table is tied to its
 declared file coordinates, and row projection uses that particular name
 table even when another region contains equal bytes.
-Each admission step gives its decoded result and the logical requests it
-uses to obtain it. Composition appends those requests before continuing
-with a successful result or returning the error. A header read failure
-ends the prefix before the version predicate can run.
+Each table admission step gives its decoded result and the logical requests
+it uses to obtain it. The shared rule sequence derives both the ordered
+request denotation and the executable calls. Composition appends a step's
+requests before continuing with a successful result or returning the error.
+A header read failure ends the prefix before the version predicate can run.
 Each typed read of one record requests its wire width. A typed slice asks
 for its element count times the wire width at the same offset. A count
 whose byte length cannot be represented is rejected before any byte
 request. On success the typed view starts at the first byte of the
-returned interval.
+returned interval. In a memory image an empty byte interval borrows at
+its declared coordinate, including EOF. A zero-length file read needs
+no cache allocation.
 [Shared admission and table selection](../src/artifact/table_driver.rs) · [Wire refinement](../proof/elf_wire_admission.rs)
 
 A file-backed metadata inspection denotes a prefix of positioned reads of
@@ -172,6 +175,18 @@ has been established, a later error cannot justify a report of noninstallation.
 The proof tracks file and directory identities so it can rule out credit
 for syncing a different directory.
 
+The publication and direct-edit protocols each state the ordered requests
+and the decisions on their replies once. In production this definition
+issues the requests to the filesystem adapter. In Verus it checks the
+observed prefix, using the same request arguments, branch decisions and
+terminal result. The caller laws independently constrain those traces:
+publication must sync the directory used by the rename, and a failed
+direct editor must relinquish its open file before cleanup observes the
+name. In both protocols, each metadata observation carries identity, size,
+version and link count together.
+[Publication](../src/output/publication.rs) · [Direct edit](../src/files/direct.rs)
+· [Caller laws](../proof/lib.rs)
+
 The [verification inventory](./verification.md#work-status-and-next-steps)
 records the current refinement and the open obligations for each domain.
 
@@ -203,19 +218,22 @@ status describes the first answer. Two children can both exit zero while
 only one parent successfully restores its mask. Running the editor in both
 parents can leave it running with cancellation blocked.
 
-This gives a product of a command outcome and observations about cleanup.
-After a fatal supervision error a cleanup wait can recover the child's
-terminal status. If probing, terminating or waiting itself fails, a caller
-considering a second execution needs that error alongside the primary one.
-After signal setup both restorations must be attempted, so each can carry its
-own error. A failed job-control disposition restore identifies its signal.
-The command component distinguishes a launch failure from an executed
-program whose exit status happens to be 127. A caller that needs probe
-output can inspect both components. One decision governs command completion,
-direct edit, and staged publication. It yields the callback only for an
-exact zero wait word with successful restoration. In every other case it
-yields the original report. A returning CLI projects that report to a
-diagnostic, an error, a signal, or an exit code.
+The command outcome has four cases. Failure before spawn carries its
+original setup error. Failed spawn carries its original launch error.
+After spawn, fatal supervision carries its primary error, what cleanup
+observed about the child, and any unrestored job-control disposition.
+Terminal supervision carries the exact wait word. A cleanup wait can
+recover a terminal status while the outcome still carries the primary
+supervision error. A launcher can report an error while an executed program
+can exit with status 127.
+
+The report carries caller signal restoration alongside the command outcome.
+After signal setup both restorations must be attempted, so each may carry
+its own error. One decision governs command completion, direct edit, and
+staged publication. An exact zero wait word with successful restoration
+admits the callback. Every other case returns the original report. A
+returning CLI projects that report to a diagnostic, an error, a signal, or
+an exit code.
 [Run report](../src/process/launch.rs) · [Restoration](../src/process/signals.rs) · [Composition](../proof/lib.rs)
 
 Each successful spawn introduces one direct child. Supervision and any
@@ -364,6 +382,15 @@ arguments. Replay supports working-directory and including-file lookup bases.
 When a file-relative response is relocated, its unchanged nested references
 become absolute. Grammar hooks materialize additional file-local syntax such
 as Clang's `<CFGDIR>`. [Libiberty parser](https://github.com/gcc-mirror/gcc/blob/master/libiberty/argv.c) · [Clang configuration files](https://clang.llvm.org/docs/UsersManual.html#configuration-files)
+
+Each group supplies its original extent, prefix, and either an ordinary
+callback or an include list with its scanner and encoder. A single
+depth-first expansion of the original fields gives the ordered effects, the
+splices at original byte offsets, and the owners those splices require. It
+also records whether any callback selected a change. A changed child is staged. An
+unchanged relative child is rebased during replay, and other unchanged
+fields retain their original bytes. A failed rebase is consequential only
+if replay would relocate the containing frame.
 
 The optional `publish` feature uses `tempfile::TempDir` for private sibling
 directories and normal-return cleanup. Keeping the producer's basename

@@ -73,7 +73,7 @@ proof_trait! {
                 self.binding() == Some(self.observed(*h).identity), self.observed(*h).uid == owner,
                 self.observed(*h).mode & 0o777 == 0o700, prepare::component(marker@),
             ensures result matches Ok(list) ==> list@.context.directory == self.observed(*h).identity &&
-                list@.context.marker_name == marker@ && list@.context.owner == owner && list@.pending == list@.contents.dom() &&
+                list@.context.marker_name == marker@ && list@.context.owner == owner && list@.selected is None &&
                 list@.contents == self.initial_contents(*h) && list@.removals.len() == 0,
         }
     }

@@ -17,7 +17,7 @@ pub(super) open spec fn extent<const WIDTH: usize>(count: usize) -> Option<u64> 
 }
 
 // A typed borrow carries the exact byte window supplied by ReadRef.
-pub(super) struct Borrow<'a> { pub(super) bytes: &'a [u8], pub(super) count: usize }
+pub(super) struct Borrow<'a, const WIDTH: usize> { pub(super) bytes: &'a [u8], pub(super) count: usize }
 
 pub(super) trait Bytes<'a> {
     type Error;
@@ -48,7 +48,7 @@ pub(super) open spec fn single<T,E,S: Trace>(
     table_driver::refines((expected,seq![key]),actual,seq![key],state.terminal(),read_failure)
 }
 
-pub(super) open spec fn view<'a, E>(reply: Result<&'a [u8], E>, count: usize) -> Result<Borrow<'a>, E> {
+pub(super) open spec fn view<'a, E, const WIDTH: usize>(reply: Result<&'a [u8], E>, count: usize) -> Result<Borrow<'a, WIDTH>, E> {
     match reply {
         Ok(bytes) => Ok(Borrow { bytes, count }),
         Err(e) => Err(e),
@@ -56,7 +56,7 @@ pub(super) open spec fn view<'a, E>(reply: Result<&'a [u8], E>, count: usize) ->
 }
 
 pub(super) open spec fn issued<'a, R: Bytes<'a>, const WIDTH: usize>(
-    before: &R, offset: u64, count: usize, r: Result<Borrow<'a>, R::Error>,
+    before: &R, offset: u64, count: usize, r: Result<Borrow<'a, WIDTH>, R::Error>,
     old_state: &R::State, new_state: &R::State,
 ) -> bool {
     &&& before.ready(new_state)
@@ -111,7 +111,7 @@ impl<'a, R: Bytes<'a>, const WIDTH: usize> Positioned<R, WIDTH> {
             r.is_err() ==> *final(offset) == *old(offset),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/typed_read_bytes.rs")) }
 
-    fn cast_one(bytes: &'a [u8]) -> (r: Result<(Borrow<'a>, ()), R::Error>)
+    fn cast_one(bytes: &'a [u8]) -> (r: Result<(Borrow<'a, WIDTH>, ()), R::Error>)
         requires bytes.len() == WIDTH,
         ensures r == Ok((Borrow { bytes, count: 1 }, ())),
     {
@@ -119,7 +119,7 @@ impl<'a, R: Bytes<'a>, const WIDTH: usize> Positioned<R, WIDTH> {
         Ok((Borrow { bytes, count: typed.count }, ()))
     }
 
-    fn cast_slice(bytes: &'a [u8], count: usize) -> (r: Result<(Borrow<'a>, ()), R::Error>)
+    fn cast_slice(bytes: &'a [u8], count: usize) -> (r: Result<(Borrow<'a, WIDTH>, ()), R::Error>)
         requires bytes.len() == count * WIDTH,
         ensures r == Ok((Borrow { bytes, count }, ())),
     {
@@ -127,25 +127,25 @@ impl<'a, R: Bytes<'a>, const WIDTH: usize> Positioned<R, WIDTH> {
         Ok((Borrow { bytes, count: typed.count }, ()))
     }
 
-    fn read(&self, offset: &mut u64, state: &mut R::State) -> (r: Result<Borrow<'a>, R::Error>)
+    fn read(&self, offset: &mut u64, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, R::Error>)
         requires self.0.ready(old(state)), old(state).terminal() is None,
             extent::<WIDTH>(1) matches Some(len) ==> self.0.permitted(*old(offset),len),
         ensures issued::<R, WIDTH>(&self.0, *old(offset), 1, r, old(state), final(state)),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/typed_read.rs")) }
 
-    pub(super) fn read_at(&self, mut offset: u64, state: &mut R::State) -> (r: Result<Borrow<'a>, R::Error>)
+    pub(super) fn read_at(&self, mut offset: u64, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, R::Error>)
         requires self.0.ready(old(state)), old(state).terminal() is None,
             extent::<WIDTH>(1) matches Some(len) ==> self.0.permitted(offset,len),
         ensures issued::<R, WIDTH>(&self.0, offset, 1, r, old(state), final(state)),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/typed_read_at.rs")) }
 
-    fn read_slice(&self, offset: &mut u64, count: usize, state: &mut R::State) -> (r: Result<Borrow<'a>, R::Error>)
+    fn read_slice(&self, offset: &mut u64, count: usize, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, R::Error>)
         requires self.0.ready(old(state)), old(state).terminal() is None,
             extent::<WIDTH>(count) matches Some(len) ==> self.0.permitted(*old(offset),len),
         ensures issued::<R, WIDTH>(&self.0, *old(offset), count, r, old(state), final(state)),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/typed_read_slice.rs")) }
 
-    pub(super) fn read_slice_at(&self, mut offset: u64, count: usize, state: &mut R::State) -> (r: Result<Borrow<'a>, R::Error>)
+    pub(super) fn read_slice_at(&self, mut offset: u64, count: usize, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, R::Error>)
         requires self.0.ready(old(state)), old(state).terminal() is None,
             extent::<WIDTH>(count) matches Some(len) ==> self.0.permitted(offset,len),
         ensures issued::<R, WIDTH>(&self.0, offset, count, r, old(state), final(state)),

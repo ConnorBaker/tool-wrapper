@@ -88,6 +88,13 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
         assert i > reap and f'<{produced}>, "{FIELD.decode()}", 24, 24)' in write, write
         if write_error:
             assert " = -1 EIO " in write, write
+            if not publish:
+                fd = write.split("(", 1)[1].split(",", 1)[0]
+                closed, = [j for j, line in enumerate(trace) if j > i and line.startswith(f"close({fd})")]
+                lookup, = [j for j, line in enumerate(trace) if j > i and "AT_SYMLINK_NOFOLLOW" in line
+                           and "stat" in line and ('"output"' in line or f'"{produced}"' in line)]
+                unlink, = [j for j, line in enumerate(trace) if line.startswith("unlink")]
+                assert i < closed < lookup < unlink, trace
         else:
             assert write.endswith(" = 24"), write
         if publish and not write_error:

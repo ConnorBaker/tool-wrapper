@@ -71,7 +71,7 @@ verus! {
         sample_header(b'b');
         assert(sample_raw(b'a')@.take(16) != sample_raw(b'b')@.take(16)) by { assert(sample_raw(b'a')@[0] != sample_raw(b'b')@[0]); }
         assert(image.subrange(8,68) =~= sample_raw(b'a')@ && image.subrange(68,128) =~= sample_raw(b'b')@);
-        reveal_with_fuel(layout::members,3);
+        reveal_with_fuel(layout::trajectory,3);
         assert(layout::members(image,8,128,true) == Some(log)) by {
             assert(seq![log[0]] + (seq![log[1]] + Seq::empty()) =~= log);
         }

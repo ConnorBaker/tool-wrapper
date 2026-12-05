@@ -1,22 +1,23 @@
 //! Publish a newly generated artifact through a same-filesystem rename.
 
 use crate::artifact::Artifact;
-use crate::files::{file_identity, open_nonblocking};
+use crate::file_identity::Entry;
+use crate::files::open_nonblocking;
 use crate::process::{RunCompletion, RunReport, Tool};
 use rustix::fs::{AtFlags, CWD, FileType, OFlags, RenameFlags, renameat, renameat_with, statat};
 use std::ffi::{OsStr, OsString};
-use std::fs::{File, Metadata, Permissions};
+use std::fs::{File, Permissions};
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf, absolute};
 use std::process::Command;
 use tempfile::{Builder, TempDir};
 
 mod publication;
 mod reservation;
-use publication::{Entry, Lookup, PublicationError, RenameMode};
+use publication::{Lookup, PublicationError, RenameMode};
 pub use publication::{PublicationOperation, UnpublishedCause};
 /// `PublishedDurably` means both syncs and the installation succeeded.
 /// `ProducerReturned(report)` carries the original [`RunReport`] when the producer skipped publication.
@@ -105,15 +106,6 @@ pub(crate) fn produce(
         None,
         edit,
     )
-}
-
-fn entry(metadata: &Metadata) -> Entry {
-    Entry {
-        identity: file_identity(metadata),
-        regular: metadata.is_file(),
-        links: metadata.nlink(),
-        size: metadata.len(),
-    }
 }
 
 fn lookup<T>(result: io::Result<T>) -> Lookup<T, io::Error> {
@@ -225,19 +217,15 @@ impl reservation::Reservation for Filesystem {
     }
 }
 
-impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>> publication::Publication<Editor>
-    for Filesystem
+impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
+    publication::Publication<PathBuf, File, Editor, io::Error> for Filesystem
 {
-    type Path = PathBuf;
-    type File = File;
-    type Error = io::Error;
-
     fn open(&mut self, path: &PathBuf) -> io::Result<File> {
         open_nonblocking(path, OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NOCTTY)
     }
 
     fn stat(&mut self, file: &File) -> io::Result<Entry> {
-        Ok(entry(&file.metadata()?))
+        Ok(Entry::from(&file.metadata()?))
     }
 
     fn edit(&mut self, file: &File, size: u64, edit: Editor) -> io::Result<io::Result<()>> {
@@ -249,7 +237,7 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>> publication::Publicati
     }
 
     fn lookup(&mut self, path: &PathBuf) -> Lookup<Entry, io::Error> {
-        lookup(path.symlink_metadata().map(|stat| entry(&stat)))
+        lookup(path.symlink_metadata().map(|stat| Entry::from(&stat)))
     }
 
     fn parent(&mut self, path: &PathBuf) -> io::Result<File> {

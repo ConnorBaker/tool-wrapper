@@ -12,7 +12,7 @@ use crate::read_budget;
 mod staged;
 
 use crate::artifact::Artifact;
-use crate::file_identity::{FileIdentity, same_identity};
+use crate::file_identity::{Entry, FileIdentity, Version, same_identity};
 use crate::path_prefix_map::PathPrefixMap;
 use crate::process::{RunCompletion, RunReport, Tool};
 use rustix::fs::{MemfdFlags, Mode, OFlags};
@@ -316,25 +316,12 @@ impl read_budget::ReadSource for File {
 /// A relative path requires the working directory to stay the same.
 pub struct GeneratedFile {
     path: PathBuf,
-    before: Option<direct::Version>,
+    before: Option<Version>,
 }
 
-fn output_entry(info: &Metadata) -> direct::Entry {
-    direct::Entry {
-        version: direct::Version {
-            identity: file_identity(info),
-            size: info.len(),
-            modified: (info.mtime(), info.mtime_nsec()),
-            changed: (info.ctime(), info.ctime_nsec()),
-        },
-        regular: info.is_file(),
-        links: info.nlink(),
-    }
-}
-
-fn output_metadata(path: &Path) -> io::Result<Option<direct::Entry>> {
+fn output_metadata(path: &Path) -> io::Result<Option<Entry>> {
     match path.symlink_metadata() {
-        Ok(info) => Ok(Some(output_entry(&info))),
+        Ok(info) => Ok(Some(Entry::from(&info))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -342,23 +329,25 @@ fn output_metadata(path: &Path) -> io::Result<Option<direct::Entry>> {
 
 struct DirectOutput;
 
-impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<C> for DirectOutput {
-    type Path = PathBuf;
-    type File = File;
-    type Error = io::Error;
-
-    fn lookup(&mut self, path: &PathBuf) -> io::Result<Option<direct::Entry>> {
+impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<PathBuf, File, C, io::Error>
+    for DirectOutput
+{
+    fn lookup(&mut self, path: &PathBuf) -> io::Result<Option<Entry>> {
         output_metadata(path)
     }
 
-    fn open(&mut self, path: &PathBuf) -> io::Result<(File, direct::Entry)> {
+    fn open(&mut self, path: &PathBuf) -> io::Result<(File, Entry)> {
         let file = open_nonblocking(path, OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NOCTTY)?;
-        let entry = output_entry(&file.metadata()?);
+        let entry = Entry::from(&file.metadata()?);
         Ok((file, entry))
     }
 
     fn update(&mut self, file: &File, size: u64, editor: C) -> io::Result<io::Result<()>> {
         Ok(editor(&mut Artifact::checked_file(file, size)?))
+    }
+
+    fn release(&mut self, file: File) {
+        drop(file);
     }
 
     fn close(&mut self, file: File) -> direct::Close<io::Error> {
@@ -706,18 +695,17 @@ mod tests {
         type Editor = fn(&mut Artifact<'_>) -> io::Result<()>;
         struct TruncatedAfterStat;
 
-        impl direct::Output<Editor> for TruncatedAfterStat {
-            type Path = PathBuf;
-            type File = File;
-            type Error = io::Error;
-
-            fn lookup(&mut self, path: &PathBuf) -> io::Result<Option<direct::Entry>> {
+        impl direct::Output<PathBuf, File, Editor, io::Error> for TruncatedAfterStat {
+            fn lookup(&mut self, path: &PathBuf) -> io::Result<Option<Entry>> {
                 output_metadata(path)
             }
 
-            fn open(&mut self, path: &PathBuf) -> io::Result<(File, direct::Entry)> {
+            fn open(&mut self, path: &PathBuf) -> io::Result<(File, Entry)> {
                 let (file, entry) =
-                    <DirectOutput as direct::Output<Editor>>::open(&mut DirectOutput, path)?;
+                    <DirectOutput as direct::Output<PathBuf, File, Editor, io::Error>>::open(
+                        &mut DirectOutput,
+                        path,
+                    )?;
                 file.set_len(1)?;
                 Ok((file, entry))
             }
@@ -729,6 +717,10 @@ mod tests {
                 editor: Editor,
             ) -> io::Result<io::Result<()>> {
                 direct::Output::update(&mut DirectOutput, file, size, editor)
+            }
+
+            fn release(&mut self, file: File) {
+                drop(file);
             }
 
             fn close(&mut self, _: File) -> direct::Close<io::Error> {

@@ -2,21 +2,28 @@
 
 use super::{
     bounds::IncludeField,
-    paths::PathEdit,
-    replay::{self, Traversal},
+    paths::{PathEdit, child_use},
+    replay::{self, Rejection, Traversal},
 };
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).fault() is None,
-        I::plan(parent).list(group as int) matches Some((bytes, _)) && bytes == input@,
-        exists|cursor:int| 0 <= cursor && #[trigger] ((I::plan(parent).source().fields)(group as int))(cursor) == Ok(Some(*field)) && field.valid(cursor, input@.len()),
+    requires old(io).progress().fault is None,
+        I::plan(parent).has_list(group as int, input@, I::plan(parent).list(group as int).separator),
+        exists|cursor:int| 0 <= cursor && #[trigger] (I::plan(parent).list(group as int).field)(cursor) == Ok(Some(*field)) && field.valid(cursor, input@.len()),
     ensures {
         let expansion = (I::plan(parent).children(depth as nat, group as int))(field.span.start as int,field.filename(input@));
-        &&& replay::traversal_result::<F,I,_>(old(io), final(io), expansion, r)
-        &&& r matches Ok(decision) ==> super::paths::expected_edit(
-            final(io).registrations(), I::plan(parent), depth as nat, group as int, field.span.start as int, field.filename(input@), decision)
+        &&& replay::traversal_result(old(io).progress(), final(io).progress(), expansion.trace, r)
+        &&& r matches Ok(decision) ==> {
+            let plan = I::plan(parent);
+            let child = plan.child(group as int, field.span.start as int);
+            &&& super::paths::meaning(decision) == super::paths::field_edit(
+                plan, depth as nat, group as int, field.span.start as int, field.filename(input@))
+            &&& decision is Stage ==> depth > 0
+                && final(io).progress().registrations.contains((child, (depth - 1) as nat))
+                && super::model::valid_image(child.source())
+        }
     },
     decreases depth, 0int,
 ))]
@@ -44,38 +51,34 @@ pub(super) fn visit<F, I: Traversal<F>>(
         assert(super::paths::names_field(plan, group as int, start as int, path@));
     }
     let Some(child_depth) = depth.checked_sub(1) else {
-        return Err(io.depth_error(path));
+        return Err(io.reject(Rejection::Depth(path)));
     };
-    proof_decl! { let ghost prior = io.visits(); let ghost reads = seq![super::model::Event::Read(I::plan(parent).child(group as int,start as int).address,path@)]; }
+    proof_decl! { let ghost prior = io.progress().visits; let ghost reads = seq![super::model::Event::Read(I::plan(parent).child(group as int,start as int).address,path@)]; }
     let mut child = io.load(parent, group, start, path)?;
     proof! {
         let tail = I::plan(&child).remaining(child_depth as nat,0);
-        super::model::changes_join(reads,tail);
-        super::model::no_word(reads[0]);
         let whole = (I::plan(parent).children(depth as nat,group as int))(start as int,field.filename(input@));
-        assert(whole == reads + tail);
-        assert(io.visits() =~= prior + reads);
-        assert(io.visits() + tail =~= prior + whole);
-        assert(super::model::changes(whole) == super::model::changes(tail));
+        assert(io.progress().visits =~= prior + reads);
+        assert(io.progress().visits + tail.trace =~= prior + whole.trace);
     }
     let result = replay::walk(io, &mut child, child_depth);
     proof! {
-        assert forall|i:int| 0 <= i < prior.len() implies io.visits()[i] == prior[i] by {
+        assert forall|i:int| 0 <= i < prior.len() implies io.progress().visits[i] == prior[i] by {
             assert((prior+reads)[i] == prior[i]);
         }
     }
-    let edited = result?;
-    if edited {
-        proof_decl! { let ghost before = io.registrations(); let ghost site = (I::plan(&child), child_depth as nat); }
-        let staged = io.stage(child, child_depth);
-        proof! {
-            if staged is Ok { super::model::add_registration(before, site); }
-            super::model::join_registrations(old(io).registrations(), before, io.registrations());
+    let changed = if result? { Some(()) } else { None };
+    match child_use(changed, io.replaying(parent), rebased) {
+        PathEdit::Stage(()) => {
+            proof_decl! { let ghost before = io.progress().registrations; let ghost site = (I::plan(&child), child_depth as nat); }
+            let staged = io.stage(child, child_depth);
+            proof! {
+                if staged is Ok { super::model::add_registration(before, site); }
+                super::model::join_registrations(old(io).progress().registrations, before, io.progress().registrations);
+            }
+            Ok(PathEdit::Stage(staged?))
         }
-        return Ok(PathEdit::Stage(staged?));
-    }
-    match rebased {
-        Some(path) if io.replaying(parent) => Ok(PathEdit::Rebase(path)),
-        _ => Ok(PathEdit::Keep),
+        PathEdit::Rebase(path) => Ok(PathEdit::Rebase(path)),
+        PathEdit::Keep => Ok(PathEdit::Keep),
     }
 }

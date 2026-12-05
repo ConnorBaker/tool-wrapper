@@ -218,6 +218,63 @@ proof_trait! {
     }
 }
 
+// Interpret the admission rules either over the ordered requests in their
+// denotation or over the reader that performs them with first-error short circuit.
+macro_rules! table_steps {
+    ($mode:ident, $s:ident, $h:ident, $state:ident) => {
+        table_steps!(@$mode $state;
+            reject($h.header_size < 64 || $h.direct_sections >= 0xff00, $s.malformed(), S::format_error());
+            rows: &'a [S::Raw] = $s.sections() / $s.section_rows();
+            reject(rows.len() == 0, $s.malformed(), S::format_error());
+            first = $s.kind(&rows[0]) / $s.row_kind(&rows[0]);
+            reject(first.kind != 0, $s.malformed(), S::format_error());
+            index: usize = $s.name_index() / $s.index();
+            reject(index == 0 || index >= rows.len(), $s.malformed(), S::format_error());
+            kind = $s.kind(&rows[index]) / $s.row_kind(&rows[index as int]);
+            reject(kind.kind != 3, $s.malformed(), S::format_error());
+            reject(kind.compressed, $s.compressed_names(), S::compressed_names_error());
+            names: &'a [u8] = $s.strings(&rows[index]) / $s.string_bytes(&rows[index as int]);
+            names_ok = is_terminated(names) / terminated(names.view());
+            reject(!names_ok, $s.malformed(), S::format_error());
+            count: u32 = $s.program_count() / $s.resolved_program_count();
+            reject(($h.program_offset == 0) != (count == 0), $s.malformed(), S::format_error());
+            programs: u64 = $s.programs() / $s.program_bytes();
+            Tables { headers: Headers { size: $h.file_size, header_size: $h.header_size,
+                section_headers: ($h.section_offset, (64 * rows.len() as u64) as u64),
+                program_headers: ($h.program_offset, programs) }, rows, names }
+        )
+    };
+    (@spec $calls:ident; reject($guard:expr, $exec:expr, $err:expr); $($next:tt)*) => {
+        verus_proof_expr!(if $guard { (Err($err),$calls) } else { table_steps!(@spec $calls; $($next)*) })
+    };
+    (@spec $calls:ident; $value:ident : $ty:ty = $s:ident.$method:ident($($arg:tt)*) / $declared:expr; $($next:tt)*) => {
+        verus_proof_expr!(observe($declared, $calls, |$value: $ty, $calls|
+            table_steps!(@spec $calls; $($next)*)))
+    };
+    (@spec $calls:ident; $value:ident = $s:ident$(.$method:ident)?($($arg:tt)*) / $declared:expr; $($next:tt)*) => {
+        verus_proof_expr!({ let $value = $declared; table_steps!(@spec $calls; $($next)*) })
+    };
+    (@spec $calls:ident; $table:expr) => { verus_proof_expr!((Ok($table), $calls)) };
+    (@exec $state:ident; reject($guard:expr, $exec:expr, $err:expr); $($next:tt)*) => {{
+        if $guard { return Err($exec); }
+        table_steps!(@exec $state; $($next)*)
+    }};
+    (@exec $state:ident; $value:ident : $ty:ty = $s:ident.$method:ident($($arg:expr),*) / $declared:expr; $($next:tt)*) => {{
+        let $value = $s.$method($($arg,)* #[cfg(verus_keep_ghost)] $state)?;
+        table_steps!(@exec $state; $($next)*)
+    }};
+    (@exec $state:ident; $value:ident = $s:ident$(.$method:ident)?($($arg:expr),*) / $declared:expr; $($next:tt)*) => {{
+        let $value = $s$(.$method)?($($arg),*);
+        table_steps!(@exec $state; $($next)*)
+    }};
+    (@exec $state:ident; $table:expr) => { Ok($table) };
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == terminated(names@),))]
+fn is_terminated(names: &[u8]) -> bool {
+    names.is_empty() || (names[0] == 0 && names[names.len() - 1] == 0)
+}
+
 verus! {
 
 pub(super) type Request = (u64, u64);
@@ -279,28 +336,7 @@ pub(super) open spec fn terminated(names: Seq<u8>) -> bool {
 pub(super) open spec fn inspection<'a, S: Source<'a>>(
     s: &S, h: Declared, before: Seq<Request>,
 ) -> Observation<Tables<'a,S::Raw>,S::Error> {
-    let malformed = Err(S::format_error());
-    if h.header_size < 64 || h.direct_sections >= 0xff00 { (malformed,before) }
-    else { observe(s.section_rows(),before,|rows: &'a [S::Raw],calls|
-        if rows.len() == 0 || s.row_kind(&rows[0]).kind != 0 { (malformed,calls) }
-        else { observe(s.index(),calls,|i: usize,calls|
-            if !(0 < i < rows.len()) || s.row_kind(&rows[i as int]).kind != 3 { (malformed,calls) }
-            else if s.row_kind(&rows[i as int]).compressed { (Err(S::compressed_names_error()),calls) }
-            else { observe(s.string_bytes(&rows[i as int]),calls,|names: &'a [u8],calls|
-                if !terminated(names@) { (malformed,calls) }
-                else { observe(s.resolved_program_count(),calls,|n:u32,calls|
-                    if (h.program_offset != 0) != (n > 0) { (malformed,calls) }
-                    else { observe(s.program_bytes(),calls,|bytes:u64,calls|
-                        (Ok(Tables { headers: Headers {
-                            size:h.file_size, header_size:h.header_size,
-                            section_headers:(h.section_offset,(64 * rows.len()) as u64),
-                            program_headers:(h.program_offset,bytes),
-                        }, rows,names }),calls)
-                    ) }
-                ) }
-            ) }
-        ) }
-    ) }
+    table_steps!(spec, s, h, before)
 }
 
 pub(super) proof fn admitted<'a, S: Source<'a>>(source: &S, h: Declared, before:Seq<Request>, t: &Tables<'a, S::Raw>)
@@ -312,6 +348,9 @@ pub(super) proof fn admitted<'a, S: Source<'a>>(source: &S, h: Declared, before:
         source.resolved_program_count().0 matches Ok(n) && (h.program_offset == 0) == (n == 0),
         source.index().0 matches Ok(i) && 0 < i < t.rows.len() &&
             source.row_kind(&t.rows[i as int]).kind == 3 && source.string_bytes(&t.rows[i as int]).0 == Ok(t.names),
+        inspection(source,h,before).1 == before + source.section_rows().1 + source.index().1 +
+            source.string_bytes(&t.rows[source.index().0->Ok_0 as int]).1 +
+            source.resolved_program_count().1 + source.program_bytes().1,
 {}
 
 }
@@ -327,59 +366,5 @@ pub(super) fn tables<'a, S: Source<'a>>(
     #[cfg(verus_keep_ghost)] state: &mut S::State,
 ) -> Result<Tables<'a, S::Raw>, S::Error> {
     proof! { broadcast use append_has_prefix, prefix_transitive; }
-    if header.header_size < 64 || header.direct_sections >= 0xff00 {
-        return Err(source.malformed());
-    }
-    let rows = source.sections(
-        #[cfg(verus_keep_ghost)]
-        state,
-    )?;
-    if rows.is_empty() || source.kind(&rows[0]).kind != 0 {
-        return Err(source.malformed());
-    }
-    let index = source.name_index(
-        #[cfg(verus_keep_ghost)]
-        state,
-    )?;
-    if index == 0 || index >= rows.len() {
-        return Err(source.malformed());
-    }
-    let names = &rows[index];
-    let kind = source.kind(names);
-    if kind.kind != 3 {
-        return Err(source.malformed());
-    }
-    if kind.compressed {
-        return Err(source.compressed_names());
-    }
-    let names = source.strings(
-        names,
-        #[cfg(verus_keep_ghost)]
-        state,
-    )?;
-    if !names.is_empty() && (names[0] != 0 || names[names.len() - 1] != 0) {
-        return Err(source.malformed());
-    }
-    if (header.program_offset == 0)
-        != (source.program_count(
-            #[cfg(verus_keep_ghost)]
-            state,
-        )? == 0)
-    {
-        return Err(source.malformed());
-    }
-    let programs = source.programs(
-        #[cfg(verus_keep_ghost)]
-        state,
-    )?;
-    Ok(Tables {
-        headers: Headers {
-            size: header.file_size,
-            header_size: header.header_size,
-            section_headers: (header.section_offset, 64 * rows.len() as u64),
-            program_headers: (header.program_offset, programs),
-        },
-        rows,
-        names,
-    })
+    table_steps!(exec, source, header, state)
 }

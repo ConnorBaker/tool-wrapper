@@ -3,7 +3,7 @@
 use super::child::{Outcome, WaitStatus};
 use super::completion::{self, Completion, ExitIo, LaunchDiagnostic, Resources};
 use super::entry::LAUNCH_FAILED;
-use super::launch::Report;
+use super::launch::{CommandResult, Report};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -69,16 +69,20 @@ pub(crate) fn gate<R: Runner, G: Resources<C, Scratch = R::Scratch, Error = R::E
     let report = {
         let (mut diagnostic, report) = io.supervise(command, &scratch);
         proof_decl! { let ghost reports = diagnostic.reports(); }
-        if let (true, Ok(Outcome::LaunchFailed(error))) = (diagnose_launch, &report.outcome) {
+        if let (true, CommandResult::LaunchFailed(error)) = (diagnose_launch, &report.outcome) {
             diagnostic.report(error);
         }
         proof! { assert(diagnostic.reports() == match report.outcome {
-            Ok(Outcome::LaunchFailed(e)) if diagnose_launch => reports.push(e), _ => reports,
+            CommandResult::LaunchFailed(e) if diagnose_launch => reports.push(e), _ => reports,
         }); }
         report
     };
-    let zero = matches!(&report.outcome, Ok(Outcome::Exited(WaitStatus(0))));
-    if report.outcome.is_err() || (zero && report.restoration_error().is_some()) {
+    let zero = matches!(&report.outcome, CommandResult::Exited(WaitStatus(0)));
+    if matches!(
+        &report.outcome,
+        CommandResult::SetupFailed(_) | CommandResult::SupervisionFailed { .. }
+    ) || (zero && report.restoration_error().is_some())
+    {
         effects.discard(callback);
         effects.release_scratch(scratch);
     } else {
@@ -119,7 +123,7 @@ pub(super) fn run<
             effects.complete(callback)?;
             Ok(0)
         }
-        Err(report) => match report.into_outcome()? {
+        Err(report) => match report.project()? {
             Outcome::Exited(status) => Ok(completion::propagate(exit, status)),
             Outcome::LaunchFailed(_) => Ok(LAUNCH_FAILED),
         },

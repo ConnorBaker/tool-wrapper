@@ -307,27 +307,6 @@ verus! {
         field.take(position(field, delimiter))
     }
 
-    proof fn inline_prefix(field: Seq<u8>, candidate: Seq<u8>)
-        ensures ({
-            let n = candidate.len() as int;
-            let delimiter = if field.contains(b'/') { b'/' } else { b' ' };
-            let delimited = (n < field.len() ==> field[n] == delimiter) && !candidate.contains(delimiter);
-            (n <= field.len() && field.take(n) == candidate && delimited) == (inline_name(field) == candidate)
-        }),
-    {
-        let delimiter = if field.contains(b'/') { b'/' } else { b' ' };
-        field.index_of_first_ensures(delimiter);
-        let end = position(field, delimiter);
-        let n = candidate.len() as int;
-        if n > end && field.take(n) == candidate && n <= field.len() && end < field.len() {
-            assert(candidate[end] == field[end]);
-        }
-        if candidate == inline_name(field) && candidate.contains(delimiter) {
-            let i = choose|i:int| 0 <= i < candidate.len() && candidate[i] == delimiter;
-            assert(candidate[i] == field[i]);
-        }
-    }
-
     /// File coordinates for the name returned by object, measured from the
     /// physical header for an inline name or the string table for a GNU name.
     pub(super) open spec fn name_origin(image: Seq<u8>, field: Seq<u8>, header_start: u64,
@@ -380,18 +359,15 @@ pub(super) fn path<'a>(entry: &'a Indexed, table: &'a Table, candidate: &[u8]) -
         }
         table_path(table, crate::decimal::parse(digits)?)?
     } else {
-        // object supplies the candidate. Check its terminator in the original field.
-        proof! { inline_prefix(field@,candidate@); }
-        let n = candidate.len();
-        if n == 0 || n > field.len() || candidate.contains(&0) {
-            return None;
-        }
-        let delimited = if field.contains(&b'/') {
-            n < field.len() && field[n] == b'/' && !candidate.contains(&b'/')
+        // Borrow the wire name at its original coordinate, then check object.
+        let slash = first(field, b'/');
+        let n = if slash < field.len() {
+            slash
         } else {
-            (n == field.len() || field[n] == b' ') && !candidate.contains(&b' ')
+            first(field, b' ')
         };
-        if !delimited {
+        proof! { field@.index_of_first_ensures(b'/'); }
+        if n == 0 || candidate.len() != n || candidate.contains(&0) {
             return None;
         }
         proof! { assert(field@.take(n as int) =~= entry.raw@.subrange(0,n as int)); }

@@ -1,26 +1,8 @@
 //! Verify direct edits and cleanup against the path and open-file observations.
 
-use crate::file_identity::{FileIdentity, same_identity};
+use crate::file_identity::{Entry, Version, same_identity};
 #[cfg(verus_keep_ghost)]
-use {
-    crate::trace::{Trace, consume, end, event, start, then},
-    vstd::prelude::*,
-};
-
-#[derive(Clone, Copy)]
-pub(super) struct Version {
-    pub(super) identity: FileIdentity,
-    pub(super) size: u64,
-    pub(super) modified: (i64, i64),
-    pub(super) changed: (i64, i64),
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Entry {
-    pub(super) version: Version,
-    pub(super) regular: bool,
-    pub(super) links: u64,
-}
+use vstd::prelude::*;
 
 /// Why an existing entry is unsuitable for direct editing.
 #[derive(Debug)]
@@ -127,91 +109,94 @@ pub(super) fn observe<E>(
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (a == b),))]
-fn same_version(a: Version, b: Version) -> bool {
+#[cfg_attr(verus_keep_ghost, verus_verify(dual_spec, open))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == same_version(a,b), r == (a == b),))]
+pub(super) fn same_version(a: Version, b: Version) -> bool {
     (a.identity, a.size, a.modified, a.changed) == (b.identity, b.size, b.modified, b.changed)
 }
 
-verus! {
-    pub(super) enum Event<P,H,C,E> {
-        Lookup(P,Result<Option<Entry>, E>),
-        Open(P,Result<(H, Entry),E>),
-        PrepareFailed(H,u64,E),
-        Edit(H,u64,C,Result<(),E>),
-        Close(H,Close<E>),
-        Unlink(P,Result<(),E>),
-    }
-
-    pub(super) open spec fn cleanup<P,H,C,E>(t: Trace<Event<P,H,C,E>,DirectEditCause<E>>, path:P, opened: Version,
-        op:EditOperation, e:E) -> bool {
-        event(t) matches Event::Lookup(p,observation) && p == path && consume(t, |t| {
-            let report = |cleanup| Err(DirectEditCause::AfterEdit {operation:op,error:e,cleanup});
-            match observation {
-                Err(error) => end(t,report(DirectCleanup::LookupFailed(error))),
-                Ok(None) => end(t,report(DirectCleanup::Absent)),
-                Ok(Some(entry)) if entry.regular && entry.links == 1 && entry.version.identity == opened.identity =>
-                    event(t) matches Event::Unlink(p,reply) && p == path && consume(t, |tail| end(tail, report(match reply {
-                        Ok(()) => DirectCleanup::Unlinked, Err(error) => DirectCleanup::UnlinkFailed(error),
-                    }))),
-                _ => end(t,report(DirectCleanup::Skipped)),
+macro_rules! direct_cleanup {
+    ($mode:ident $source:ident; $path:ident, $opened:ident, $operation:expr, $error:ident) => {
+        effect_flow! {
+            $mode $source;
+            take seen = lookup(@$path);
+            let cleanup = match seen {
+                Err(error) => Some(DirectCleanup::LookupFailed(error)),
+                Ok(None) => Some(DirectCleanup::Absent),
+                Ok(Some(current)) if current.regular && current.links == 1 &&
+                    same_identity(current.version.identity, $opened.version.identity) => None,
+                _ => Some(DirectCleanup::Skipped),
+            };
+            choose (cleanup) {
+                Some(cleanup) => {
+                    done Err(DirectEditCause::AfterEdit { operation: $operation, error: $error, cleanup })
+                },
+                None => {
+                    take reply = unlink(@$path);
+                    let cleanup = match reply {
+                        Ok(()) => DirectCleanup::Unlinked,
+                        Err(error) => DirectCleanup::UnlinkFailed(error),
+                    };
+                    done Err(DirectEditCause::AfterEdit { operation: $operation, error: $error, cleanup })
+                }
             }
-        })
-    }
-
-    pub(super) open spec fn edit_file<P,H,C,E>(t: Trace<Event<P,H,C,E>,DirectEditCause<E>>, path:P, file:H, opened: Entry, editor:C) -> bool {
-        if let Event::PrepareFailed(h,n,e) = event(t) {
-            h == file && n == opened.version.size && consume(t, |tail| end(tail,Err(DirectEditCause::BeforeEdit(e))))
-        } else {
-            event(t) matches Event::Edit(h,n,c,r) && h == file && n == opened.version.size && c == editor &&
-            consume(t, |t| match r {
-                Err(e) => cleanup(t,path,opened.version,EditOperation::Edit,e),
-                Ok(()) => event(t) matches Event::Close(h,closed) && h == file && consume(t, |t| match closed {
-                    Close::Released | Close::Interrupted => end(t,Ok(())),
-                    Close::Failed(e) => cleanup(t,path,opened.version,EditOperation::Close,e),
-                }),
-            })
         }
-    }
+    };
+}
 
+macro_rules! direct_edit {
+    ($mode:ident $source:ident; $path:ident, $before:ident, $editor:ident) => {
+        effect_flow! {
+            $mode $source;
+            request after = lookup(@$path) => |seen| observe(seen);
+            check after = match after {
+                Some(after) if !matches!($before, Some(before) if same_version(before, after)) => Ok(after),
+                _ => Err(DirectEditCause::MissingOrUnchanged),
+            };
+            request (file, opened) = open(@$path) => |reply| match reply {
+                Err(error) => Err(DirectEditCause::BeforeEdit(error)),
+                Ok((file, opened)) if opened.regular && opened.links == 1 && same_version(after, opened.version) =>
+                    Ok((file, opened)),
+                _ => Err(DirectEditCause::ChangedBeforeOpen),
+            };
+            let size = opened.version.size;
+            take reply = update(&file, =size, =$editor);
+            choose (reply) {
+                Err(error) => { done Err(DirectEditCause::BeforeEdit(error)) },
+                Ok(Err(error)) => {
+                    take () = release(=file);
+                    continue direct_cleanup($path, opened, EditOperation::Edit, error)
+                },
+                Ok(Ok(())) => {
+                    take closed = close(=file);
+                    choose (closed) {
+                        Close::Released | Close::Interrupted => { done Ok(()) },
+                        Close::Failed(error) => {
+                            continue direct_cleanup($path, opened, EditOperation::Close, error)
+                        }
+                    }
+                }
+            }
+        }
+    };
+}
+
+verus! {
     pub(super) open spec fn finished<P,H,C,E>(log: Seq<Event<P,H,C,E>>, path:P, before: Option<Version>, editor:C,
         result: Result<(),DirectEditCause<E>>) -> bool {
-        let t = start(log,result);
-        event(t) matches Event::Lookup(p,first) && p == path && then(t, match initial(first) {
-            Err(e) => Err(e),
-            Ok(Some(v)) if Some(v) != before => Ok(v),
-            _ => Err(DirectEditCause::MissingOrUnchanged),
-        }, |t,after| event(t) matches Event::Open(p,r) && p == path && then(t, match r {
-            Err(e) => Err(DirectEditCause::BeforeEdit(e)),
-            Ok((_,opened)) if checked(Some(opened)) != Ok(Some(after)) => Err(DirectEditCause::ChangedBeforeOpen),
-            Ok(pair) => Ok(pair),
-        }, |t,pair: (H,Entry)| edit_file(t,path,pair.0,pair.1,editor)))
+        let trace = crate::trace::start(log,result);
+        direct_edit!(trace trace; path, before, editor)
     }
 }
 
-proof_trait! {
-    trait Output<C> {
-        spec { spec fn events(&self) -> Seq<Event<Self::Path,Self::File,C,Self::Error>>; }
-        type Path;
-        type File;
-        type Error;
-
-        fn lookup(&mut self, path: &Self::Path) -> (r: Result<Option<Entry>,Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Lookup(*path,r)),
-        }
-        fn open(&mut self, path: &Self::Path) -> (r: Result<(Self::File,Entry),Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Open(*path,r)),
-        }
-        fn update(&mut self, file: &Self::File, size:u64, editor:C) -> (r: Result<Result<(),Self::Error>,Self::Error>) {
-            ensures final(self).events() == old(self).events().push(match r {
-                Err(e) => Event::PrepareFailed(*file,size,e), Ok(result) => Event::Edit(*file,size,editor,result),
-            }),
-        }
-        fn close(&mut self, file: Self::File) -> (r: Close<Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Close(file,r)),
-        }
-        fn unlink(&mut self, path: &Self::Path) -> (r: Result<(),Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Unlink(*path,r)),
-        }
+observed_trait! {
+    trait Output<P,H,C,E> observes Event {
+        fn lookup(path: borrowed P) -> Result<Option<Entry>,E> => Lookup;
+        fn open(path: borrowed P) -> Result<(H,Entry),E> => Open;
+        fn update(file: borrowed H, size: owned u64, editor: owned C) -> Result<Result<(),E>,E> => Edit;
+        fn release(file: owned H) -> () => Release;
+        fn close(file: owned H) -> Close<E> => Close;
+        fn unlink(path: borrowed P) -> Result<(),E> => Unlink;
     }
 }
 
@@ -222,57 +207,13 @@ proof_trait! {
         &&& finished(final(io).events().skip(start as int), *path, before, editor, r)
     },
 ))]
-pub(super) fn edit<C, I: Output<C>>(
+pub(super) fn edit<P, H, C, E, I: Output<P, H, C, E>>(
     io: &mut I,
-    path: &I::Path,
+    path: &P,
     before: Option<Version>,
     editor: C,
-) -> Result<(), DirectEditCause<I::Error>> {
-    let Some(after) = observe(io.lookup(path))? else {
-        return Err(DirectEditCause::MissingOrUnchanged);
-    };
-    if matches!(before, Some(original) if same_version(original,after)) {
-        return Err(DirectEditCause::MissingOrUnchanged);
-    }
-    // Both error paths release the opened file before the cleanup lookup.
-    let (identity, operation, error) = {
-        let (file, opened) = match io.open(path) {
-            Ok(pair) => pair,
-            Err(e) => return Err(DirectEditCause::BeforeEdit(e)),
-        };
-        if !opened.regular || opened.links != 1 || !same_version(after, opened.version) {
-            return Err(DirectEditCause::ChangedBeforeOpen);
-        }
-        let (operation, error) = match io.update(&file, opened.version.size, editor) {
-            Err(e) => return Err(DirectEditCause::BeforeEdit(e)),
-            Ok(Err(e)) => (EditOperation::Edit, e),
-            Ok(Ok(())) => match io.close(file) {
-                Close::Released | Close::Interrupted => return Ok(()),
-                Close::Failed(e) => (EditOperation::Close, e),
-            },
-        };
-        (opened.version.identity, operation, error)
-    };
-    let cleanup = match io.lookup(path) {
-        Err(e) => DirectCleanup::LookupFailed(e),
-        Ok(None) => DirectCleanup::Absent,
-        Ok(Some(current))
-            if current.regular
-                && current.links == 1
-                && same_identity(identity, current.version.identity) =>
-        {
-            match io.unlink(path) {
-                Ok(()) => DirectCleanup::Unlinked,
-                Err(e) => DirectCleanup::UnlinkFailed(e),
-            }
-        }
-        Ok(Some(_)) => DirectCleanup::Skipped,
-    };
-    Err(DirectEditCause::AfterEdit {
-        operation,
-        error,
-        cleanup,
-    })
+) -> Result<(), DirectEditCause<E>> {
+    direct_edit!(run io; path, before, editor)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -315,22 +256,18 @@ verus! {
             } else { final(resources).state() == if report.result() is Err { completion::CompletionState::ReleasedOnError } else { completion::CompletionState::Discarded } },
         },
 ))]
-pub(super) fn produce<'a, C, F, R, G>(
+pub(super) fn produce<'a, P, H, C, F, R, G>(
     fs: &mut F,
     io: &mut R,
     resources: &mut G,
     launch: (R::Command, R::Scratch),
-    path: &'a F::Path,
+    path: &'a P,
     editor: C,
 ) -> Result<DirectEditOutcome<producer::RunResult<R::Error>>, DirectEditCause<R::Error>>
 where
     R: producer::Runner,
-    F: Output<C, Error = R::Error>,
-    G: completion::Resources<
-            (&'a F::Path, Option<Version>, C),
-            Error = R::Error,
-            Scratch = R::Scratch,
-        >,
+    F: Output<P, H, C, R::Error>,
+    G: completion::Resources<(&'a P, Option<Version>, C), Error = R::Error, Scratch = R::Scratch>,
 {
     let seen = fs.lookup(path);
     proof! { assert(fs.events() =~= seq![Event::Lookup(*path, seen)]); }

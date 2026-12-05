@@ -11,9 +11,7 @@ use std::process::{Command, ExitCode, Stdio};
 use tool_wrapper::{
     artifact::Artifact,
     files::InputFiles,
-    process::{
-        CallerState, PreparedArgs, RunOutcome, SignalRestoration, Tool, caller_state, exit_status,
-    },
+    process::{CallerState, PreparedArgs, RunOutcome, SignalRestoration, Tool, caller_state},
     wrap_tool,
 };
 
@@ -105,14 +103,16 @@ fn main() -> ExitCode {
                     command.stdout(Stdio::piped());
                 }
                 let report = Tool::run_command(command, None);
-                println!("accounted {}", report.child_accounted_for());
-                let error = report.outcome.unwrap_err();
+                let RunOutcome::SupervisionFailed { error, cleanup, .. } = report.outcome else {
+                    panic!("expected supervision failure");
+                };
+                println!("accounted {}", matches!(&cleanup, ChildCleanup::Reaped(_)));
                 if mode == "cleanup-report" {
                     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
                 } else {
                     assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
                 }
-                match report.cleanup.unwrap() {
+                match cleanup {
                     ChildCleanup::Reaped(status) => println!("reaped {}", status.0),
                     ChildCleanup::OwnershipLost => println!("lost"),
                     ChildCleanup::ProbeFailed(e) => println!("probe {}", e.raw_os_error().unwrap()),
@@ -231,7 +231,11 @@ fn main() -> ExitCode {
                         .inspect_err(|e| println!("errno={}", e.raw_os_error().unwrap())),
                     b"report" => {
                         let report = Tool::run_command(command, None);
-                        if let Some(stop) = &report.unrestored_stop {
+                        if let RunOutcome::SupervisionFailed {
+                            unrestored_stop: Some(stop),
+                            ..
+                        } = &report.outcome
+                        {
                             let e = stop.error.raw_os_error().unwrap();
                             assert_eq!(
                                 report.restoration_error().and_then(io::Error::raw_os_error),
@@ -251,11 +255,14 @@ fn main() -> ExitCode {
                             }
                         }
                         match report.outcome {
-                            Ok(RunOutcome::Exited(s)) => println!("wait {}", s.0),
-                            Ok(RunOutcome::LaunchFailed(e)) => {
+                            RunOutcome::Exited(s) => println!("wait {}", s.0),
+                            RunOutcome::LaunchFailed(e) => {
                                 println!("launch {}", e.raw_os_error().unwrap())
                             }
-                            Err(e) => println!("error {}", e.raw_os_error().unwrap()),
+                            RunOutcome::SetupFailed(e)
+                            | RunOutcome::SupervisionFailed { error: e, .. } => {
+                                println!("error {}", e.raw_os_error().unwrap())
+                            }
                         }
                         Ok(0)
                     }
@@ -265,10 +272,7 @@ fn main() -> ExitCode {
                     }
                     b"stdin" => {
                         command.stdin(Stdio::piped());
-                        match Tool::run_command(command, None).into_outcome()? {
-                            RunOutcome::Exited(status) => Ok(exit_status(status)),
-                            RunOutcome::LaunchFailed(error) => Err(error),
-                        }
+                        Tool::run_command(command, None).into_cli_status()
                     }
                     b"stdout" | b"stderr" => {
                         if mode == b"stdout" {
@@ -276,7 +280,9 @@ fn main() -> ExitCode {
                         } else {
                             command.stderr(Stdio::piped());
                         }
-                        let Err(error) = Tool::run_command(command, None).into_outcome() else {
+                        let RunOutcome::SupervisionFailed { error, .. } =
+                            Tool::run_command(command, None).outcome
+                        else {
                             panic!("expected rejection of an implicit output pipe");
                         };
                         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -348,7 +354,7 @@ fn sibling_notifications(python: &std::ffi::OsStr, script: &std::ffi::OsStr) -> 
     // the earlier notification, independently of consuming or reaping a child.
     let bad = Command::new(std::ffi::OsStr::from_bytes(b"bad\0name"));
     assert!(matches!(
-        Tool::run_command(bad, None).into_outcome()?,
+        Tool::run_command(bad, None).outcome,
         RunOutcome::LaunchFailed(_)
     ));
     assert_eq!(pending(), 0);
@@ -372,7 +378,7 @@ fn sibling_notifications(python: &std::ffi::OsStr, script: &std::ffi::OsStr) -> 
             .arg(sibling.id().to_string());
         vendor.stdout(sibling.stdin.take().unwrap());
         assert!(
-            matches!(Tool::run_command(vendor, None).into_outcome()?, RunOutcome::Exited(s) if s.0 == 0)
+            matches!(Tool::run_command(vendor, None).outcome, RunOutcome::Exited(s) if s.0 == 0)
         );
         assert_eq!(sibling.wait()?.code(), Some(37));
 
@@ -392,14 +398,14 @@ fn supervised_signal_state() -> io::Result<()> {
     let fixture = std::env::current_exe()?;
     let mut child = Command::new(&fixture);
     child.args(["signal-state", "-"]);
-    let RunOutcome::Exited(status) = Tool::run_command(child, None).into_outcome()? else {
+    let RunOutcome::Exited(status) = Tool::run_command(child, None).outcome else {
         panic!("expected signal-state child to exit");
     };
     assert_eq!(status.0, 0);
     check_signal_state();
 
     let missing = Command::new(fixture.join("missing"));
-    let RunOutcome::LaunchFailed(error) = Tool::run_command(missing, None).into_outcome()? else {
+    let RunOutcome::LaunchFailed(error) = Tool::run_command(missing, None).outcome else {
         panic!("expected missing command to fail launching");
     };
     assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
@@ -438,13 +444,13 @@ fn pending_signal_on_failed_spawn(fixture: &std::path::Path) -> io::Result<()> {
 
     // The child sends while its parent is blocked waiting for the exec pipe.
     // The launch-error path must restore the saved mask and preserve EIO.
-    let outcome = Tool::run_command(command, None).into_outcome();
+    let outcome = Tool::run_command(command, None).outcome;
     // SAFETY: previous is the action saved above for this same signal.
     assert_eq!(
         unsafe { libc::sigaction(libc::SIGUSR2, &raw const previous, std::ptr::null_mut()) },
         0
     );
-    let RunOutcome::LaunchFailed(error) = outcome? else {
+    let RunOutcome::LaunchFailed(error) = outcome else {
         panic!("expected injected pre-exec error");
     };
     assert_eq!(error.raw_os_error(), Some(libc::EIO));
@@ -491,11 +497,13 @@ fn spawn_closed_stdio(tool: Tool, vendor: std::path::PathBuf, reject: bool) -> i
     }
 
     let report = Tool::run_command(command, None);
-    assert!(report.child_accounted_for());
     assert!(report.restoration_error().is_none());
-    match report.into_outcome()? {
+    match report.outcome {
         RunOutcome::LaunchFailed(error) => println!("launch {}", error.raw_os_error().unwrap()),
         RunOutcome::Exited(status) => println!("wait {}", status.0),
+        RunOutcome::SetupFailed(error) | RunOutcome::SupervisionFailed { error, .. } => {
+            return Err(error);
+        }
     }
     Ok(0)
 }
@@ -525,9 +533,7 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
     assert!(fd > libc::STDERR_FILENO);
     tool.set_vendor(std::env::current_exe()?);
     let read = tool.command_from([b"read-staged".as_slice(), tool.args[0].as_slice()]);
-    assert!(
-        matches!(Tool::run_command(read, None).into_outcome()?, RunOutcome::Exited(s) if s.0 == 0)
-    );
+    assert!(matches!(Tool::run_command(read, None).outcome, RunOutcome::Exited(s) if s.0 == 0));
     // Child stdio restoration marks slot 2. Preserve the same locked open
     // file description under an independent, command-owned slot above stderr.
     {
@@ -538,7 +544,7 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
         let path = std::fs::read_link("/proc/self/fd/2")?;
         let check = tool.command_from([b"check-lease".as_slice(), path.as_os_str().as_bytes()]);
         assert!(
-            matches!(Tool::run_command(check, Some(&lease)).into_outcome()?, RunOutcome::Exited(s) if s.0 == 0)
+            matches!(Tool::run_command(check, Some(&lease)).outcome, RunOutcome::Exited(s) if s.0 == 0)
         );
         assert_eq!(flags(2), libc::FD_CLOEXEC);
     }

@@ -249,10 +249,11 @@ Remove the temporary directory with `rm -r -- "$demo"` after the demos.
 | --- | --- |
 | `Tool::exec` succeeds | The vendor replaces the wrapper at the same PID. The caller waits for the vendor directly. |
 | `Tool::exec` returns | Launch failed. The wrapper attempts cleanup and returns 127 to the adapter. Return it immediately. |
-| Lease attachment or the spawn protocol reports an error | `Tool::run_command` records `Ok(RunOutcome::LaunchFailed(error))` in `RunReport::outcome`. `supervise` and `run_then` attempt a diagnostic and return the integer 127. |
-| The vendor actually exits 127 | `RunReport::outcome` holds `Ok(RunOutcome::Exited(status))` with code 127. Applications that distinguish these two outcomes should use this API. |
-| The vendor exits or dies by signal | `RunReport::outcome` holds the direct child's terminal `WaitStatus` in `Ok(RunOutcome::Exited(status))`. The value carries the raw wait word. Use `status.into_exit_status()` for the standard Unix status accessors. `supervise` and `exit_status` propagate a normal code unchanged. For signal death they attempt to re-raise the same signal, with numeric fallback `128 + signal` if execution continues. |
-| Supervision fails | `RunReport::outcome` holds the supervision error. `supervise` and `run_then` return it. After spawn the wrapper attempts direct-child cleanup and preserves the original error. |
+| Signal setup fails | `RunReport::outcome` holds `RunOutcome::SetupFailed(error)`. The restoration report records whether the saved mask needed rollback. |
+| Lease attachment or the spawn protocol reports an error | `Tool::run_command` records `RunOutcome::LaunchFailed(error)` in `RunReport::outcome`. `supervise` and `run_then` attempt a diagnostic and return the integer 127. |
+| The vendor actually exits 127 | `RunReport::outcome` holds `RunOutcome::Exited(status)` with code 127. Applications that distinguish these two outcomes should use this API. |
+| The vendor exits or dies by signal | `RunReport::outcome` holds the direct child's terminal `WaitStatus` in `RunOutcome::Exited(status)`. The value carries the raw wait word. Use `status.into_exit_status()` for the standard Unix status accessors. `supervise` and `exit_status` propagate a normal code unchanged. For signal death they attempt to re-raise the same signal, with numeric fallback `128 + signal` if execution continues. |
+| Supervision fails | `RunOutcome::SupervisionFailed { error, cleanup, unrestored_stop }` records the original error, what cleanup observed about the direct child, and any job-control disposition that could not be restored. `supervise` and `run_then` return the original error. |
 | Parent signal restoration fails | `RunReport::restoration` retains each attempted call's result. After an exact zero child wait word, `run_then` skips completion and returns the first restoration error. A failing child or prior error retains priority in the CLI projection. |
 | The wrapper adapter returns to `wrapper_main` | `Ok(code)` supplies the low eight bits of the process exit code. Startup failure or an adapter `Err` produces a diagnostic attempt and status 1. |
 
@@ -308,7 +309,7 @@ The proof inventory identifies which steps are verified and which rely on Linux 
   setup failure. Code that will continue running under its original signal
   state must check `RunReport::restoration_error`. It also identifies a
   failed restoration of a separate stop disposition during job control.
-  Returning CLI wrappers can apply `RunReport::into_outcome`.
+  Returning CLI wrappers can apply `RunReport::into_cli_status`.
   Restoring the caller's mask can deliver signals that are still
   pending at that point. Callers can
   launch separate shim processes in parallel, and the wrapped tool can create

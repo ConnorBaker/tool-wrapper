@@ -254,7 +254,7 @@ verus! {
             final(fs).events(),r),
         final(fs).events().len() > 0 ==> (final(runner).run() matches Some((_,_,report)) && report.result() == Ok(Outcome::Exited(WaitStatus(0)))),
 ))]
-pub(super) fn produce<A, P, R, G, B, Editor>(
+pub(super) fn produce<A, P, R, G, B, Editor, H>(
     reservation: &mut A,
     fs: &mut P,
     runner: &mut R,
@@ -266,7 +266,7 @@ pub(super) fn produce<A, P, R, G, B, Editor>(
 ) -> Result<PublishOutcome<producer::RunResult<A::Error>>, PublicationError<A::Error>>
 where
     A: Reservation,
-    P: publication::Publication<Editor, Path = A::Path, Error = A::Error>,
+    P: publication::Publication<A::Path, H, Editor, A::Error>,
     R: producer::Runner<Error = A::Error>,
     G: completion::Resources<
             (Reserved<A::Path, A::Directory>, Editor),

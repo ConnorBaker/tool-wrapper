@@ -205,8 +205,10 @@ Directory preparation assumes the locked directory remains private, other
 writers respect its lease, and enumeration presents each remaining entry.
 It creates a marker only in an empty unmarked directory. An invalid marker
 stops the operation. A valid marker permits removal of each other entry
-returned by enumeration. An error during recursive removal can leave some
-of that entry's contents behind. Destruction acquires an independent lock
+returned by enumeration. The preparation step acts on that selected entry.
+Preparation and release use the same subtree law. Successful removal
+leaves no entry, and a recursive removal error can leave a remainder of
+the original subtree. Destruction acquires an independent lock
 and compares the opened directory with its pathname before removing it.
 A matching identity and successful independent lock require a removal attempt.
 The path must remain bound to that directory through removal. The tree model
@@ -438,7 +440,7 @@ including the terminating signal range. Its public exit-status harness additiona
 | Linux observation | Input to the verified loop |
 | --- | --- |
 | `waitpid(child_pid, WNOHANG \| WUNTRACED \| WCONTINUED)` | No status gives `Unchanged`. The returned PID must match the requested child. A mismatched PID or unknown wait encoding produces `InvalidData`. A recognized raw word gives stopped, continued or the exact terminal status. The adapter retries `EINTR`. |
-| `sigwaitinfo` returns an error | The verified receipt decoder consults errno only on a negative return. `EINTR` requests another poll. Every other error propagates unchanged. A nonnegative return permits reading `si_code` for a recognized number. [Receipt decoder](../src/process/supervision.rs) |
+| `sigwaitinfo` returns an error | The native receipt decoder consults errno only on a negative return. `EINTR` requests another poll. Every other error propagates unchanged. A successful return permits reading `si_code` for a recognized number. Kani checks the boundary against the Linux ABI model, and Verus checks how the supervisor uses the classified delivery. [Receipt decoder](../src/process.rs) · [Classification](../src/process/supervision.rs) |
 | `sigwaitinfo` returns `SIGCHLD` | No signal to forward. The loop polls the child again. A `SIGCHLD` notification alone supplies neither the child's identity nor its exit status. |
 | `sigwaitinfo` returns a watched signal | The watched signal table classifies job-control stops, continue, terminal interrupts and other deliveries. The shared-group loop skips forwarding kernel-originated `INT`, `QUIT`, `TSTP`, `TTIN` and `TTOU`. Kernel-originated `HUP` and `CONT` can target the session leader alone and are forwarded even if the child may also have received them. |
 | Sending a forwarded signal returns | The model records one dispatch attempt. The native adapter ignores a send error. An explicitly group-directed signal can reach a shared-group child directly and again through the wrapper. |

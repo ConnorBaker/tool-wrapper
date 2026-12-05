@@ -1,8 +1,8 @@
 //! Observe the concrete Runner at the entry to the Verus-checked launch driver.
 
 use super::{
-    ChildCleanup, LinuxLaunch, Pid, SignalRestoration, Tool, UnrestoredStop, child, launch,
-    producer,
+    ChildCleanup, LinuxLaunch, Pid, RunOutcome, SignalRestoration, Tool, UnrestoredStop, child,
+    launch, producer,
 };
 use producer::Runner;
 use std::fs::File;
@@ -81,13 +81,9 @@ fn watched() -> libc::sigset_t {
 
 trait Observe: launch::Parent {
     fn unrestored_stop() -> Option<UnrestoredStop<Self::Error>>;
-    fn cleanup() -> Option<ChildCleanup<Self::Error>>;
+    fn cleanup() -> ChildCleanup<Self::Error>;
     fn restoration() -> SignalRestoration<Self::Error>;
-    fn observed(
-        &mut self,
-        pid: i32,
-        mask: &Self::Mask,
-    ) -> Result<child::Outcome<Self::Error>, Self::Error>;
+    fn observed(&mut self, pid: i32, mask: &Self::Mask) -> launch::CommandResult<Self::Error>;
 }
 fn launch_model<P: Observe, S>(
     parent: &mut P,
@@ -96,9 +92,7 @@ fn launch_model<P: Observe, S>(
     mask: &P::Mask,
 ) -> launch::Report<P::Error> {
     launch::Report {
-        unrestored_stop: P::unrestored_stop(),
         outcome: parent.observed(pid, mask),
-        cleanup: P::cleanup(),
         restoration: P::restoration(),
     }
 }
@@ -119,17 +113,14 @@ impl Observe for LinuxLaunch<'_> {
             error: io::Error::from_raw_os_error(STOP_ERRNO.load(Relaxed)),
         })
     }
-    fn cleanup() -> Option<ChildCleanup<io::Error>> {
+    fn cleanup() -> ChildCleanup<io::Error> {
         let word = CLEANUP_WORD.load(Relaxed);
         match CLEANUP.load(Relaxed) {
-            0 => None,
-            1 => Some(ChildCleanup::Reaped(child::WaitStatus(word))),
-            2 => Some(ChildCleanup::OwnershipLost),
-            3 => Some(ChildCleanup::ProbeFailed(io::Error::from_raw_os_error(
-                word,
-            ))),
-            4 => Some(ChildCleanup::KillFailed(io::Error::from_raw_os_error(word))),
-            _ => Some(ChildCleanup::WaitFailed(io::Error::from_raw_os_error(word))),
+            1 => ChildCleanup::Reaped(child::WaitStatus(word)),
+            2 => ChildCleanup::OwnershipLost,
+            3 => ChildCleanup::ProbeFailed(io::Error::from_raw_os_error(word)),
+            4 => ChildCleanup::KillFailed(io::Error::from_raw_os_error(word)),
+            _ => ChildCleanup::WaitFailed(io::Error::from_raw_os_error(word)),
         }
     }
 
@@ -145,11 +136,7 @@ impl Observe for LinuxLaunch<'_> {
             },
         }
     }
-    fn observed(
-        &mut self,
-        pid: i32,
-        mask: &libc::sigset_t,
-    ) -> io::Result<child::Outcome<io::Error>> {
+    fn observed(&mut self, pid: i32, mask: &libc::sigset_t) -> RunOutcome {
         assert_eq!(CALLS.fetch_add(1, Relaxed), 0);
         assert!(pid > 0);
         assert_eq!(pid, PID.load(Relaxed));
@@ -168,9 +155,14 @@ impl Observe for LinuxLaunch<'_> {
         DIR.store(directory(self.command), Relaxed);
         let word = WORD.load(Relaxed);
         match TAG.load(Relaxed) {
-            0 => Err(error(word)),
-            1 => Ok(child::Outcome::LaunchFailed(error(word))),
-            _ => Ok(child::Outcome::Exited(child::WaitStatus(word))),
+            0 => RunOutcome::SupervisionFailed {
+                error: error(word),
+                cleanup: Self::cleanup(),
+                unrestored_stop: Self::unrestored_stop(),
+            },
+            1 => RunOutcome::LaunchFailed(error(word)),
+            2 => RunOutcome::Exited(child::WaitStatus(word)),
+            _ => RunOutcome::SetupFailed(error(word)),
         }
     }
 }
@@ -182,13 +174,21 @@ impl Observe for LinuxLaunch<'_> {
 #[kani::stub(super::watched_signals, watched)]
 fn native_producer_returns_launch_result() {
     let word: i32 = kani::any();
-    let tag: u8 = kani::any_where(|tag| *tag <= 2);
-    let restoration = kani::any_where(|v: &u8| *v < 3);
+    let tag: u8 = kani::any_where(|tag| *tag <= 3);
+    let restoration = if tag == 3 {
+        kani::any_where(|v: &u8| *v < 2)
+    } else {
+        2
+    };
     let mask_errno: i32 = kani::any();
     let action_errno: i32 = kani::any();
-    let cleanup = kani::any_where(|v: &u8| *v < 6);
+    let cleanup = if tag == 0 {
+        kani::any_where(|v: &u8| (1..6).contains(v))
+    } else {
+        0
+    };
     let cleanup_word: i32 = kani::any();
-    let stop_signal: i32 = kani::any();
+    let stop_signal: i32 = if tag == 0 { kani::any() } else { 0 };
     let stop_errno: i32 = kani::any();
     STOP_SIGNAL.store(stop_signal, Relaxed);
     STOP_ERRNO.store(stop_errno, Relaxed);
@@ -226,11 +226,16 @@ fn native_producer_returns_launch_result() {
     std::mem::forget(diagnostic);
     // Observe the public handoff before the caller drops its arbitrary error payloads.
     let result = std::mem::ManuallyDrop::new(result);
+    let (cleanup_result, stop) = match &result.outcome {
+        RunOutcome::SupervisionFailed {
+            cleanup,
+            unrestored_stop,
+            ..
+        } => (Some(cleanup), unrestored_stop.as_ref()),
+        _ => (None, None),
+    };
     assert_eq!(
-        result
-            .unrestored_stop
-            .as_ref()
-            .map(|s| (s.signal, s.error.raw_os_error().unwrap())),
+        stop.map(|s| (s.signal, s.error.raw_os_error().unwrap())),
         (stop_signal != 0).then_some((stop_signal, stop_errno))
     );
     kani::cover!(
@@ -254,7 +259,7 @@ fn native_producer_returns_launch_result() {
             if restoration != 0 { mask_errno } else { 0 }
         )
     );
-    let observed_cleanup = match &result.cleanup {
+    let observed_cleanup = match cleanup_result {
         None => (0, 0),
         Some(ChildCleanup::Reaped(status)) => (1, status.0),
         Some(ChildCleanup::OwnershipLost) => (2, 0),
@@ -288,9 +293,10 @@ fn native_producer_returns_launch_result() {
         "primary cleanup and restoration failures coexist"
     );
     let observed = match &result.outcome {
-        Err(error) => (0, error_word(error)),
-        Ok(child::Outcome::LaunchFailed(error)) => (1, error_word(error)),
-        Ok(child::Outcome::Exited(status)) => (2, status.0),
+        RunOutcome::SupervisionFailed { error, .. } => (0, error_word(error)),
+        RunOutcome::LaunchFailed(error) => (1, error_word(error)),
+        RunOutcome::Exited(status) => (2, status.0),
+        RunOutcome::SetupFailed(error) => (3, error_word(error)),
     };
     let blocked_completion =
         tag == 2 && word == 0 && (observed_restore.1 != 0 || observed_restore.2 != 0);

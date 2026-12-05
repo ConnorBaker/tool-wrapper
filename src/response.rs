@@ -279,11 +279,15 @@ where
     F: FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
 {
     fn walk(&mut self, args: &[Argument], depth: u8) -> Result<Option<Arguments>, Error> {
-        let frame = Frame {
+        let mut frame = Frame {
             args: Cow::Borrowed(args),
             source: None,
         };
-        replay::rewrite_frame(self, frame, depth)
+        if replay::walk(self, &mut frame, depth)? {
+            Ok(Some(frame.args.into_owned()))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -294,10 +298,6 @@ where
 {
     type Error = Error;
     type Word<'w> = S::Word<'w>;
-
-    fn into_words(frame: Frame<'a>) -> Arguments {
-        frame.args.into_owned()
-    }
 
     fn len(&self, frame: &Frame<'a>) -> usize {
         frame.args.len()
@@ -381,14 +381,6 @@ where
         self.syntax.encode_file(path, separator)
     }
 
-    fn depth_error(&mut self, path: &[u8]) -> Error {
-        file_error(
-            Path::new(OsStr::from_bytes(path)),
-            io::Error::other("options files are nested too deeply"),
-        )
-        .into()
-    }
-
     fn load(
         &mut self,
         _parent: &Frame<'a>,
@@ -428,20 +420,20 @@ where
             })
     }
 
-    fn invalid_path(&mut self) -> Error {
-        unrepresentable_include().into()
-    }
-    fn invalid_span(&mut self, frame: &Frame<'a>) -> Error {
-        frame
-            .context(io::Error::new(
+    fn reject(&mut self, reason: replay::Rejection<'_, Frame<'a>>) -> Error {
+        match reason {
+            replay::Rejection::Depth(path) => file_error(
+                Path::new(OsStr::from_bytes(path)),
+                io::Error::other("options files are nested too deeply"),
+            ),
+            replay::Rejection::InvalidPath => unrepresentable_include(),
+            replay::Rejection::InvalidSpan(frame) => frame.context(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid response-file field span",
-            ))
-            .into()
-    }
-
-    fn invalid_frame(&mut self, frame: &Frame<'a>) -> Error {
-        frame.context(unrepresentable_include()).into()
+            )),
+            replay::Rejection::InvalidFrame(frame) => frame.context(unrepresentable_include()),
+        }
+        .into()
     }
 }
 

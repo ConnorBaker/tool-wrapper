@@ -9,7 +9,7 @@ verus! {
     type Files = spec_fn(Address, Bytes) -> Option<Bytes>;
 
     spec fn classified(word: Bytes, role: Role) -> bool {
-        if word.len() > 1 && word[0] == b'@' { role == Role::Files(word.skip(1), None) }
+        if word.len() > 1 && word[0] == b'@' { role matches Role::Files(list) && list.describes(word.skip(1), None) }
         else { role matches Role::Word(e) && e.word == seq![word] }
     }
 
@@ -22,7 +22,8 @@ verus! {
         proof {
             let role = match g.kind {
                 crate::option::Kind::Word(w) => Role::Word(Observation { word: seq![w@], replacement }),
-                crate::option::Kind::Files { paths, separator } => Role::Files(paths@, separator),
+                crate::option::Kind::Files { paths, separator } => Role::Files(
+                    paths::List { input: paths@, separator, field: |_| Ok(None), encode: |_| None }),
             };
             assert(g.words == 1 && classified(argv@[0]@, role));
         }
@@ -89,12 +90,12 @@ verus! {
             let word = src.argv[i];
             let group = (src.group)(i);
             &&& !word.contains(0)
-            &&& group matches Some((end, role)) && end == i+1 && classified(word, role)
+            &&& group matches Some(site) && site.end == i+1 && classified(word, site.role)
             &&& if word.len() > 1 && word[0] == b'@' {
                 let child = p.child(i, 0);
                 &&& src.base is None && depth > 0
-                &&& whole(((src.fields)(i))(0), word.skip(1).len())
-                &&& ((src.fields)(i))(word.skip(1).len() as int) == Ok(None)
+                &&& whole((p.list(i).field)(0), word.skip(1).len())
+                &&& (p.list(i).field)(word.skip(1).len() as int) == Ok(None)
                 &&& matched_read(files, child, word.skip(1))
                 &&& matches_gnu(child, files, (depth-1) as nat, 0)
             } else { true }
@@ -122,16 +123,17 @@ verus! {
         assert(arguments(seq![e]) =~= Words::empty());
     }
 
+    #[verifier::rlimit(24)]
     proof fn expansion(p: Plan, files: Files, depth: nat, i: int)
         requires matches_gnu(p, files, depth, i),
-        ensures vendor(files, p.address, p.source().argv, depth, i) == Some(arguments(p.remaining(depth,i))),
+        ensures vendor(files, p.address, p.source().argv, depth, i) == Some(arguments(p.remaining(depth,i).trace)),
         decreases depth, p.source().argv.len() - i,
     {
         let src = p.source();
         if 0 <= i < src.argv.len() {
             let word = src.argv[i];
             expansion(p, files, depth, i+1);
-            let suffix = p.remaining(depth, i+1);
+            let suffix = p.remaining(depth, i+1).trace;
             let head = if word.len() > 1 && word[0] == b'@' {
                 let child = p.child(i, 0);
                 let path = word.skip(1);
@@ -139,25 +141,25 @@ verus! {
                 lexer::decoded_tokens(data.decode_input, data.decoded);
                 expansion(child, files, (depth-1) as nat, 0);
                 let children = p.children(depth,i);
-                let fields = (src.fields)(i);
-                let site = (p.address,i);
+                let list = p.list(i);
+                assert(list.input == path);
                 let end = Event::NextField(p.address,i,path.len() as int);
                 let begin = Event::NextField(p.address,i,0);
                 let read = Event::Read(child.address,path);
-                let subtree = child.remaining((depth-1) as nat,0);
-                let child_events = children(0,path);
-                assert(paths::field_words(site,fields,path,path.len() as int,children) =~= seq![end]);
-                let f = fields(0)->Ok_0->Some_0;
+                let subtree = child.remaining((depth-1) as nat,0).trace;
+                let child_events = children(0,path).trace;
+                assert(paths::fields(p,depth,i,path.len() as int).expansion.trace =~= seq![end]);
+                let f = (list.field)(0)->Ok_0->Some_0;
                 assert(f.filename(path) =~= path);
-                assert(paths::field_words(site,fields,path,0,children) =~= seq![begin]+(child_events+seq![end]));
+                assert(paths::fields(p,depth,i,0).expansion.trace =~= seq![begin]+(child_events+seq![end]));
                 assert(child_events == seq![read]+subtree);
                 ignore(begin); ignore(read); ignore(end);
                 arguments_join(seq![read],subtree);
                 arguments_join(child_events,seq![end]);
                 arguments_join(seq![begin],child_events+seq![end]);
-                paths::field_words(site,fields,path,0,children)
+                paths::fields(p,depth,i,0).expansion.trace
             } else {
-                let w = seq![Event::Word((src.group)(i)->Some_0.1->Word_0)];
+                let w = seq![Event::Word(p.group(i).role->Word_0)];
                 reveal_with_fuel(Seq::filter,2);
                 assert(w.drop_last() =~= Seq::empty());
                 assert(arguments(w) =~= seq![word]);
@@ -174,24 +176,24 @@ verus! {
     // stop earlier, after a prefix of the same words.
     fn walk<F, I: replay::Traversal<F>>(io: &mut I, frame: &mut F, depth: u8, Ghost(files): Ghost<Files>)
         -> (r: Result<bool, I::Error>)
-        requires old(io).fault() is None, I::argv(old(frame)) == I::plan(old(frame)).source().argv,
+        requires old(io).progress().fault is None, I::argv(old(frame)) == I::plan(old(frame)).source().argv,
             matches_gnu(I::plan(old(frame)),files,depth as nat,0),
         ensures vendor(files, I::plan(old(frame)).address, I::argv(old(frame)), depth as nat, 0)
             matches Some(expected) && {
-                let added = arguments(final(io).visits().skip(old(io).visits().len() as int));
+                let added = arguments(final(io).progress().visits.skip(old(io).progress().visits.len() as int));
                 replay::prefix(added, expected) && (r is Ok ==> expected == added)
             },
     {
         let ghost p = I::plan(frame);
-        let ghost before = io.visits();
+        let ghost before = io.progress().visits;
         let r = replay::walk(io,frame,depth);
         proof {
             expansion(p, files, depth as nat, 0);
-            let added = io.visits().skip(before.len() as int);
-            let trace = p.remaining(depth as nat, 0);
+            let added = io.progress().visits.skip(before.len() as int);
+            let trace = p.remaining(depth as nat, 0).trace;
             assert forall|i: int| 0 <= i < added.len() implies #[trigger] added[i] == trace[i] by {
                 let index = before.len() + i;
-                assert(io.visits()[index] == (before + trace)[index]);
+                assert(io.progress().visits[index] == (before + trace)[index]);
             }
             assert(added + trace.skip(added.len() as int) =~= trace);
             arguments_join(added,trace.skip(added.len() as int));

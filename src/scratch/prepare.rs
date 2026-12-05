@@ -1,6 +1,8 @@
 //! Prepare a locked scratch directory from its marker and enumerated names.
 
 #[cfg(verus_keep_ghost)]
+use super::cleanup::{Tree, pruned};
+#[cfg(verus_keep_ghost)]
 use crate::file_identity::FileIdentity;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -45,18 +47,14 @@ verus! {
         open spec fn obeys_from_spec() -> bool { true }
         open spec fn from_spec(error: E) -> Self { Self::Io(error) }
     }
-
-    pub(super) open spec fn classification(stat: Option<MarkerFile>, owner: u32) -> Marker {
-        match stat {
-            None => Marker::Missing,
-            Some(m) if m.regular && m.uid == owner && m.links == 1 && m.size == 0 => Marker::Valid,
-            _ => Marker::Invalid,
-        }
-    }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == classification(stat, owner),))]
-fn classify(stat: Option<MarkerFile>, owner: u32) -> Marker {
+#[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(classification), open))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == classification(stat, owner), (r is Missing) == (stat is None),
+        (r is Valid) == (stat matches Some(m) && m.regular && (m.uid,m.links,m.size) == (owner,1u64,0u64)),
+))]
+pub(super) fn classify(stat: Option<MarkerFile>, owner: u32) -> Marker {
     match stat {
         None => Marker::Missing,
         Some(m) if m.regular && m.uid == owner && m.links == 1 && m.size == 0 => Marker::Valid,
@@ -74,7 +72,7 @@ verus! {
         pub directory: bool,
         // Relative paths below this top-level entry in a stable tree with
         // disjoint subtrees. Other aliases and inode metadata are outside this view.
-        pub descendants: Set<Seq<Seq<u8>>>,
+        pub descendants: Tree,
     }
     pub(super) type Contents = Map<Seq<u8>, Node>;
 
@@ -93,10 +91,9 @@ verus! {
         &&& e.recursive == original.directory
         &&& after.contains_key(e.name) ==> {
             let surviving = after[e.name];
-            &&& e.result is Err
-            &&& if original.directory {
-                surviving.directory && surviving.descendants.subset_of(original.descendants)
-            } else { surviving == original }
+            if original.directory {
+                surviving.directory && pruned(original.descendants,Some(surviving.descendants),e.result)
+            } else { e.result is Err && surviving == original }
         }
     }
 
@@ -130,16 +127,16 @@ verus! {
     pub(super) struct Listing<E> {
         pub context: DirectoryContext,
         pub marker: Marker,
-        // The visible entries besides the marker, and names still to enumerate.
+        // A cursor selects one existing non-marker entry for inspection or removal.
         pub contents: Contents,
-        pub pending: Set<Seq<u8>>,
+        pub selected: Option<Seq<u8>>,
         pub remaining: nat,
         pub removals: Seq<Removal<E>>,
     }
 
     pub(super) open spec fn allowed<E>(io: Listing<E>, parent: FileIdentity, name: Seq<u8>, recursive: bool) -> bool {
         &&& parent == io.context.directory && io.marker == Marker::Valid && name != io.context.marker_name
-        &&& io.contents.dom().contains(name) && io.contents[name].directory == recursive
+        &&& io.selected == Some(name) && io.contents.contains_key(name) && io.contents[name].directory == recursive
     }
 
     pub(super) open spec fn removed<E>(io: Listing<E>, after: Listing<E>, parent: FileIdentity, name: Seq<u8>,
@@ -147,7 +144,7 @@ verus! {
         let event = Removal { parent, name, recursive, result };
         &&& confined(event,io.contents[name],after.contents)
         &&& io.contents == after.contents.insert(name,io.contents[name])
-        &&& after == (Listing { contents: after.contents, removals: io.removals.push(event), ..io })
+        &&& after == (Listing { contents: after.contents, selected: None, removals: io.removals.push(event), ..io })
     }
 }
 
@@ -167,28 +164,29 @@ proof_trait! {
             ensures r matches Ok(stat) ==> classification(stat, self@.context.owner) == self@.marker,
         }
         fn next(&mut self) -> (r: NextEntry<Self::Key, Self::Error>) {
-            ensures final(self)@ == (Listing { pending: final(self)@.pending, remaining: final(self)@.remaining, ..old(self)@ }),
-                r matches Ok(None) ==> old(self)@.pending.is_empty(),
-                r matches Ok(Some(pair)) ==> {
-                    let name = pair.1@;
-                    &&& final(self)@.remaining < old(self)@.remaining
-                    &&& Self::parent(pair.0) == old(self)@.context.directory && Self::name(pair.0) == name && component(name)
-                    &&& if name == old(self)@.context.marker_name {
-                        old(self)@.marker != Marker::Missing && final(self)@.pending == old(self)@.pending
-                    } else { old(self)@.pending.contains(name) && final(self)@.pending == old(self)@.pending.remove(name) }
+            requires old(self)@.selected is None,
+            ensures final(self)@ == (Listing { selected: final(self)@.selected, remaining: final(self)@.remaining, ..old(self)@ }),
+                match r {
+                    Err(_) => final(self)@.selected is None,
+                    Ok(None) => final(self)@.selected is None && old(self)@.contents.dom().is_empty(),
+                    Ok(Some((key,bytes))) => {
+                        let name = bytes@;
+                        &&& final(self)@.remaining < old(self)@.remaining
+                        &&& Self::parent(key) == old(self)@.context.directory && Self::name(key) == name && component(name)
+                        &&& if name == old(self)@.context.marker_name {
+                            old(self)@.marker != Marker::Missing && final(self)@.selected is None
+                        } else { old(self)@.contents.contains_key(name) && final(self)@.selected == Some(name) }
+                    },
                 },
         }
         fn is_directory(&self, key: &Self::Key) -> (r: Result<bool,Self::Error>) {
-            requires Self::parent(*key) == self@.context.directory, self@.contents.dom().contains(Self::name(*key)),
+            requires Self::parent(*key) == self@.context.directory, self@.contents.contains_key(Self::name(*key)),
+                self@.selected == Some(Self::name(*key)),
             ensures r matches Ok(b) ==> b == self@.contents[Self::name(*key)].directory,
         }
-        fn remove_tree(&mut self, key: Self::Key) -> (r: Result<(),Self::Error>) {
-            requires allowed(old(self)@, Self::parent(key), Self::name(key), true),
-            ensures removed(old(self)@, final(self)@, Self::parent(key), Self::name(key), true, r),
-        }
-        fn unlink(&mut self, key: Self::Key) -> (r: Result<(),Self::Error>) {
-            requires allowed(old(self)@, Self::parent(key), Self::name(key), false),
-            ensures removed(old(self)@, final(self)@, Self::parent(key), Self::name(key), false, r),
+        fn remove(&mut self, key: Self::Key, recursive: bool) -> (r: Result<(),Self::Error>) {
+            requires allowed(old(self)@, Self::parent(key), Self::name(key), recursive),
+            ensures removed(old(self)@, final(self)@, Self::parent(key), Self::name(key), recursive, r),
         }
         fn create(&mut self, name: &[u8]) -> (r: Result<(),Self::Error>) {
             requires name@ == old(self)@.context.marker_name, old(self)@.marker == Marker::Missing, old(self)@.contents.dom().is_empty(),
@@ -200,7 +198,7 @@ proof_trait! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io)@.context.owner == owner, old(io)@.pending == old(io)@.contents.dom(), old(io)@.context.marker_name == marker@,
+    requires old(io)@.context.owner == owner, old(io)@.selected is None, old(io)@.context.marker_name == marker@,
         component(marker@), old(io)@.removals.len() == 0,
     ensures final(io)@.context == old(io)@.context,
         history(old(io)@.contents, final(io)@.contents, final(io)@.removals, old(io)@.context.directory, marker@),
@@ -234,7 +232,7 @@ pub(super) fn prepare<A: Entries>(
         {
             #[cfg_attr(verus_keep_ghost, verus_spec(
                 invariant old(io)@.marker == Marker::Valid, io@.marker == Marker::Valid,
-                    io@.contents.submap_of(old(io)@.contents), io@.pending == io@.contents.dom(), io@.context == old(io)@.context, marker@ == io@.context.marker_name,
+                    io@.contents.submap_of(old(io)@.contents), io@.selected is None, io@.context == old(io)@.context, marker@ == io@.context.marker_name,
                     history(old(io)@.contents, io@.contents, io@.removals, io@.context.directory, marker@),
                     io@.removals.len() > 0 ==> io@.removals.last().result is Ok,
                 decreases io@.remaining,
@@ -248,11 +246,8 @@ pub(super) fn prepare<A: Entries>(
                     continue;
                 }
                 proof_decl! { let ghost previous = io@; }
-                let result = if io.is_directory(&key)? {
-                    io.remove_tree(key)
-                } else {
-                    io.unlink(key)
-                };
+                let recursive = io.is_directory(&key)?;
+                let result = io.remove(key, recursive);
                 proof! {
                     assert(io@.removals.drop_last() =~= previous.removals);
                     assert(old(io)@.contents.dom().contains(name@));
@@ -260,7 +255,6 @@ pub(super) fn prepare<A: Entries>(
                 }
                 result?;
                 proof! {
-                    assert(io@.pending =~= io@.contents.dom());
                     vstd::map_lib::lemma_submap_of_trans(io@.contents,previous.contents,old(io)@.contents);
                 }
             }

@@ -375,3 +375,57 @@ skipping the shared-group continue repoll, signaling before the cleanup
 probe, and admitting implicit output pipes. The Linux tests exercise real
 waits and signals. Kani checks the actual signal receipt and the native
 runner handoff at their modeled boundaries. [Verification inventory](./verification.md#process-lifecycle)
+
+## Deriving effect drivers and their reports
+
+Compared with `8cc4c0e`, the Rust source under `src/` shrank from
+19,113 to 18,894 lines. The standalone Rust proofs and Kani harnesses
+grew from 6,652 to 6,667 lines. The Rust and Python process fixtures
+grew by 13 lines. These are physical source lines, including tests,
+annotations, comments and blanks.
+
+- Publication and direct editing share a generator that interprets each
+  domain protocol as a live driver or a relation on observed prefixes.
+  A disposable Verus comparison proved the previous and derived
+  publication relations equivalent on arbitrary normalized traces. It
+  proved both directions for direct editing with the new explicit release
+  event inserted or elided. Independent theorems constrain the evidence
+  and position of every edit, unlink and rename. They require successful
+  observations to advance the protocol. A native syscall trace ties
+  release of the edited descriptor to the order of the cleanup lookup.
+  The fixture fails when the native adapter omits the close.
+  The generator and new independent obligations consume the savings
+  in this slice. [Protocols](../src/proof_macros.rs) · [Caller laws](../proof/lib.rs)
+- The process report carries one of setup failure, launch failure,
+  supervision failure with cleanup and job-control evidence, or the
+  complete reaped wait word. Caller signal restoration is independent.
+  The live path derives the result directly from the owned child session.
+  The Kani signal harness exercises the native receipt against the C ABI
+  model, while Verus verifies the shared classification and supervision
+  policy. Both controlled consumers match the four outcomes.
+  [Process law](./design.md#deriving-process-completion) · [Receipt harness](../proof/sigwaitinfo.rs)
+- The response transformation moves a completed frame to staging when
+  callbacks select changes. The original spans provide the field partition,
+  splice positions, and owner evidence. The recursive proof now requires a
+  changed frame to reject relocation after observing a rejected relative rebase.
+  Returning an owned optional frame through each recursive call exhausted
+  the model checker's memory on the native owner harness. Borrowing the same
+  frame through the walk and moving it only at staging kept the field law and
+  let the unchanged validation harness finish in 72 seconds on aarch64.
+  [Replay](../src/response/replay.rs) · [Response law](./design.md#response-file-reuse)
+- Scratch preparation and release use one law for the remainder after a
+  recursive removal error. Preparation acts on the selected entry and
+  release derives authority from the actual lock and identity observations.
+  The archive reader derives the full layout and the early-break prefix
+  from one physical trajectory. Its write plan records final field offsets.
+  [Scratch law](./io-model.md#scratch-directory-contents) · [Archive cursor](../src/archive/layout.rs)
+- ELF admission derives the driver and its ordered request relation from
+  one sequence of decisions. The reader proof uses the original typed
+  borrow and the backing file range. A trial unifying isolation scratch
+  and selected targets in one vector added 132 lines after formatting,
+  added a full sort to recover callback order, and retained all rows through
+  the edit phase. A lazy second pass through borrowed names would also
+  need to account for callbacks that edit the section-name table itself.
+  The maintained plan keeps its selected ranges independent of mutable
+  metadata during editing. [Table driver](../src/artifact/table_driver.rs)
+  · [Native pointer harness](../proof/object_elf.rs)

@@ -156,42 +156,41 @@ pub(super) fn overlay<I: Exec>(io: &mut I, mut command: I::Command) -> i32 {
 
 #[cfg(verus_keep_ghost)]
 use super::{
-    child::{Child, Outcome, Termination, WaitStatus, decoded},
+    child::{Child, Outcome, Termination, decoded},
     completion::{CompletionState, ExitPhase, completed},
 };
 
 verus! {
-    // Compose the decoder, returning completion protocol and actual wrapper entry.
-    // An adapter is free to choose a different status; here it returns the result
-    // of the supervised producer unchanged.
+    pub(super) open spec fn exit_observation<E>(outcome: Result<Outcome<E>,E>, state: CompletionState<E>, phase: ExitPhase, byte: u8) -> bool {
+        match outcome {
+            Err(_) => byte == 1 && state is ReleasedOnError && phase is Ready,
+            Ok(Outcome::LaunchFailed(_)) => byte == 127 && state is Discarded && phase is Ready,
+            Ok(Outcome::Exited(status)) => {
+                &&& if status.0 == 0 { state is Completed } else { state is Discarded }
+                &&& match state {
+                    CompletionState::Completed(Err(_)) => byte == 1 && phase is Ready,
+                    _ => match status.cause() {
+                        Termination::Code(c) => byte == c && phase is Ready,
+                        Termination::Signal(s) => byte == (128 + s) as u8 && phase == ExitPhase::Raised(s),
+                        Termination::Other => false,
+                    },
+                }
+            },
+        }
+    }
+
+    // An adapter can choose a different exit code. This connects returning
+    // adapters that return the supervised producer's result unchanged.
     pub(super) proof fn supervised_exit_byte<L,T,C,E>(
-        events: Seq<Event<L,T,C,E>>, callback: C, byte: u8, raw: i32,
-        outcome: Result<Outcome<E>,E>,
+        events: Seq<Event<L,T,C,E>>, callback: C, byte: u8, outcome: Result<Outcome<E>,E>,
         state: CompletionState<E>, phase: ExitPhase, result: Result<i32,E>,
     )
         requires
             returned(events, callback, byte), 3 <= events.len(),
             events[2] matches Event::Called(_, _, forwarded) && forwarded == result,
             outcome matches Ok(Outcome::Exited(status)) ==>
-                decoded(raw) == Some(Child::Exited(status)),
+                decoded(status.0) == Some(Child::Exited(status)),
             completed(outcome, state, phase, result),
-        ensures
-            match outcome {
-                Err(_) => byte == 1 && state is ReleasedOnError && phase is Ready,
-                Ok(Outcome::LaunchFailed(_)) => byte == 127 && state is Discarded && phase is Ready,
-                Ok(Outcome::Exited(_)) => {
-                    let status = WaitStatus(raw);
-                    &&& if raw == 0 { state is Completed } else { state is Discarded }
-                    &&& match state {
-                        CompletionState::Completed(Err(_)) => byte == 1 && phase is Ready,
-                        _ => match status.cause() {
-                            Termination::Code(c) => byte == c && phase is Ready,
-                            Termination::Signal(s) => byte == (128 + s) as u8 &&
-                                phase == ExitPhase::Raised(s),
-                            Termination::Other => false,
-                        },
-                    }
-                },
-            },
+        ensures exit_observation(outcome,state,phase,byte),
     {}
 }

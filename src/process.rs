@@ -58,7 +58,7 @@ impl PreparedArgs {
 }
 
 /// The terminal status or launch failure observed for a command.
-pub type RunOutcome = child::Outcome<io::Error>;
+pub type RunOutcome = launch::CommandResult<io::Error>;
 /// Both the primary command outcome and the caller's signal restoration.
 pub type RunReport = launch::Report<io::Error>;
 pub use child::WaitStatus;
@@ -72,9 +72,9 @@ impl RunReport {
     /// # Errors
     /// Returns any setup or supervision error, or a restoration error after exact success.
     pub fn into_cli_status(self) -> io::Result<i32> {
-        match self.into_outcome()? {
-            RunOutcome::Exited(status) => Ok(exit_status(status)),
-            RunOutcome::LaunchFailed(error) => {
+        match self.project()? {
+            child::Outcome::Exited(status) => Ok(exit_status(status)),
+            child::Outcome::LaunchFailed(error) => {
                 let _ = writeln!(
                     io::stderr().lock(),
                     "wrapper: error launching producer: {error}"
@@ -469,25 +469,23 @@ impl launch::Parent for LinuxLaunch<'_> {
         }
     }
 
-    fn spawn(&mut self, watched: &Self::Mask) -> io::Result<(Self::Child, bool)> {
+    fn spawn(&mut self, watched: &Self::Mask) -> launch::SpawnResult<Self::Child, Self::Error> {
         let mut handle = self.command.spawn()?;
         drop(handle.stdin.take());
-        let rejected = handle.stdout.is_some() || handle.stderr.is_some();
+        let rejection = (handle.stdout.is_some() || handle.stderr.is_some()).then(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "supervision requires caller-owned stdout and stderr redirections",
+            )
+        });
         Ok((
             LinuxChild {
                 handle,
                 watched: *watched,
                 unrestored_stop: None,
             },
-            rejected,
+            rejection,
         ))
-    }
-
-    fn pipe_error() -> io::Error {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "supervision requires caller-owned stdout and stderr redirections",
-        )
     }
 
     fn release_child(&mut self, child: Self::Child) -> Option<UnrestoredStop<io::Error>> {
@@ -707,48 +705,13 @@ struct LinuxChild {
     unrestored_stop: Option<UnrestoredStop<io::Error>>,
 }
 
-// Keep the libc return and its output storage together. On failure the
-// receipt is interpreted immediately, before another call can change errno.
-struct LinuxSignalReceipt {
-    number: i32,
-    info: MaybeUninit<libc::siginfo_t>,
-}
-
-impl supervision::SignalReceipt for LinuxSignalReceipt {
-    type Error = io::Error;
-    type Signal = Signal;
-
-    fn number(&self) -> i32 {
-        self.number
-    }
-
-    fn last_error(&self) -> io::Error {
-        io::Error::last_os_error()
-    }
-
-    fn errno(error: &io::Error) -> Option<i32> {
-        error.raw_os_error()
-    }
-
-    fn named_signal(number: i32) -> Option<Signal> {
-        Signal::from_named_raw(number)
-    }
-
-    fn code(&self) -> i32 {
-        // SAFETY: received calls code only after a successful sigwaitinfo,
-        // which initializes this output.
-        unsafe { self.info.assume_init_ref().si_code }
-    }
-}
-
 // Exercise the actual rustix conversion used by the receipt adapter on the
 // two supported Linux ABIs. Real-time signals are outside its named set.
 #[cfg(kani)]
 #[kani::proof]
 fn received_signal_numbers_round_trip() {
-    use supervision::SignalReceipt;
     let number: i32 = kani::any();
-    let named = LinuxSignalReceipt::named_signal(number);
+    let named = Signal::from_named_raw(number);
     assert_eq!(
         named.map(Signal::as_raw),
         (1..=31).contains(&number).then_some(number)
@@ -834,14 +797,19 @@ impl supervision::DirectChild for LinuxChild {
 
 fn receive_signal(watched: &libc::sigset_t) -> io::Result<wake::Notice<Delivery<Signal>>> {
     let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
-    // SAFETY: watched is a valid signal set and info is writable. The
-    // checked receipt decoder reads the output only on success.
+    // SAFETY: watched is a valid signal set and info is writable.
     let number = unsafe { libc::sigwaitinfo(watched, info.as_mut_ptr()) };
-    WATCHED.received(
-        &LinuxSignalReceipt { number, info },
-        libc::EINTR,
-        libc::SI_KERNEL,
-    )
+    match check_errno(number) {
+        Err(libc::EINTR) => return Ok(wake::Notice::Retry),
+        Err(error) => return Err(io::Error::from_raw_os_error(error)),
+        Ok(()) => (),
+    }
+    let Some(signal) = Signal::from_named_raw(number) else {
+        return Ok(wake::Notice::Retry);
+    };
+    // SAFETY: A successful sigwaitinfo initialized the receipt.
+    let from_kernel = unsafe { info.assume_init_ref().si_code } == libc::SI_KERNEL;
+    Ok(WATCHED.classify(number, signal, from_kernel))
 }
 
 struct LinuxStop {

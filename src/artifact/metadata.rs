@@ -14,17 +14,18 @@ use vstd::prelude::*;
 mod normal_form;
 
 verus! {
+    // Plan entries are the absolute starts of the fields passed to the writer.
     pub(super) open spec fn normalized(bytes: Seq<u8>, offsets:Seq<u64>, value:Seq<u8>) -> Seq<u8>
         decreases offsets.len(),
     {
         if offsets.len() == 0 { bytes }
-        else { overwrite(normalized(bytes,offsets.drop_last(),value),offsets.last() as int + header::DATE,value) }
+        else { overwrite(normalized(bytes,offsets.drop_last(),value),offsets.last() as int,value) }
     }
 
     pub(super) type Write<E> = (u64,Seq<u8>,Result<(),E>);
 
     pub(super) open spec fn valid(offsets:Seq<u64>, limit:u64) -> bool {
-        forall|j:int| 0 <= j < offsets.len() ==> (#[trigger] offsets[j]) + header::MODE <= limit
+        forall|j:int| 0 <= j < offsets.len() ==> (#[trigger] offsets[j]) + (header::MODE - header::DATE) <= limit
     }
 
     pub(super) open spec fn separated(offsets:Seq<u64>) -> bool {
@@ -32,16 +33,13 @@ verus! {
             (#[trigger] offsets[a]) + header::LENGTH <= (#[trigger] offsets[b])
     }
 
-    pub(super) open spec fn success<E>(writes:Seq<Write<E>>, offsets:Seq<u64>, value:Seq<u8>) -> bool
-        decreases offsets.len(),
-    {
-        &&& writes.len() == offsets.len()
-        &&& offsets.len() > 0 ==> writes.last() == ((offsets.last()+header::DATE) as u64,value,Ok(()))
-            && success(writes.drop_last(),offsets.drop_last(),value)
+    pub(super) open spec fn success<E>(writes:Seq<Write<E>>, offsets:Seq<u64>, value:Seq<u8>) -> bool {
+        writes.len() == offsets.len() &&
+            forall|i:int| 0 <= i < offsets.len() ==> #[trigger] writes[i] == (offsets[i],value,Ok(()))
     }
 
     pub(super) open spec fn outside(p:int, offsets:Seq<u64>, count:int) -> bool {
-        !(exists|j:int| 0 <= j < count && #[trigger] offsets[j] + header::DATE <= p < offsets[j] + header::MODE)
+        !(exists|j:int| 0 <= j < count && #[trigger] offsets[j] <= p < offsets[j] + (header::MODE - header::DATE))
     }
 
     pub(super) open spec fn finished<E>(before:Seq<u8>, offsets:Seq<u64>, value:Seq<u8>, limit:u64,
@@ -53,9 +51,9 @@ verus! {
                 let n = writes.len() - 1;
                 &&& 0 <= n < offsets.len()
                 &&& success(writes.drop_last(),offsets.take(n),value)
-                &&& writes.last() == ((offsets[n]+header::DATE) as u64,value,Err(e))
+                &&& writes.last() == (offsets[n],value,Err(e))
                 &&& positioned_write(normalized(before,offsets.take(n),value),
-                    (offsets[n]+header::DATE) as u64,value,after,buffered,Err(e))
+                    offsets[n],value,after,buffered,Err(e))
             }
         }
         &&& forall|p:int| 0 <= p < limit && outside(p,offsets,offsets.len() as int)
@@ -98,7 +96,9 @@ verus! {
         if physical.len() == 0 { Seq::empty() } else {
             let at = physical.first().offset;
             let rest = edits_of(physical.drop_first(),image,value);
-            if edit(image.subrange(at as int,at+header::LENGTH),value) {seq![at]+rest} else {rest}
+            if edit(image.subrange(at as int,at+header::LENGTH),value) {
+                seq![(at+header::DATE) as u64]+rest
+            } else {rest}
         }
     }
 
@@ -184,7 +184,7 @@ fn collect<A: ArchiveInput>(
             wanted == plan(old(io).bytes(),limit,regular@,thin_magic@,value@),
             wanted == layout::prepend(offsets@,members(io.bytes(),at,limit,thin,value@)),
             separated(offsets@),
-            forall|j:int| 0 <= j < offsets.len() ==> (#[trigger] offsets@[j]) + header::LENGTH <= at,
+            forall|j:int| 0 <= j < offsets.len() ==> (#[trigger] offsets@[j]) + header::LENGTH <= at + header::DATE,
         decreases limit-at,
     ))]
     while at < limit {
@@ -196,25 +196,26 @@ fn collect<A: ArchiveInput>(
             && !(crate::bytes::equal(header::unpad(header::name(&raw)), header::NAMES)
                 && crate::bytes::equal(prior_bytes, &blank));
         proof_decl! { let ghost prior = offsets@; let ghost rest = members(io.bytes(),next,limit,thin,value@); }
+        let position = at + header::DATE as u64;
         if change {
             io.reserve(&mut offsets)?;
-            offsets.push(at);
+            offsets.push(position);
         }
         proof! {
-            normal_form::step(io.bytes(),at,limit,thin,value@,_physical.declared,_physical.table,next);
+            normal_form::step(io.bytes(),at,limit,thin,value@,_physical,next);
             if forall|i:int| 0 <= i < 24 ==> #[trigger] prior_bytes@[i] == b' ' {
                 assert(prior_bytes@ =~= blank@);
             }
             assert(change == edit(raw@,value@));
             if let Some(tail) = rest {
-                if change {assert(prior+(seq![at]+tail) =~= offsets@+tail);}
+                if change {assert(prior+(seq![position]+tail) =~= offsets@+tail);}
             }
             assert forall|a:int,b:int| 0 <= a < b < offsets.len() implies
                 (#[trigger] offsets@[a]) + header::LENGTH <= (#[trigger] offsets@[b]) by {
                 assert(offsets@[a] == prior[a]);
                 if b < prior.len() { assert(offsets@[b] == prior[b]); }
             }
-            assert forall|j:int| 0 <= j < offsets.len() implies (#[trigger] offsets@[j]) + header::LENGTH <= next by {
+            assert forall|j:int| 0 <= j < offsets.len() implies (#[trigger] offsets@[j]) + header::LENGTH <= next + header::DATE by {
                 if j < prior.len() { assert(offsets@[j] == prior[j]); }
             }
         }
@@ -264,8 +265,7 @@ pub(super) fn normalize<A: ArchiveInput>(
             forall|p:int| 0 <= p < limit && outside(p,offsets@,iter.index())
                 ==> #[trigger] io.bytes()[p] == old(io).bytes()[p],
     ))]
-    for &offset in &offsets {
-        let pos = offset + header::DATE as u64;
+    for &pos in &offsets {
         proof_decl! { let ghost earlier = io.writes(); }
         proof_decl! { let ghost input = io.bytes(); }
         let result = io.write(pos, value);
@@ -282,7 +282,7 @@ pub(super) fn normalize<A: ArchiveInput>(
                 implies #[trigger] io.bytes()[p] == old(io).bytes()[p] by {
                 assert(p < pos || p >= pos + value.len());
             }
-            assert(offsets@.take(iter.index()+1).last() == offset);
+            assert(offsets@.take(iter.index()+1).last() == pos);
         }
         result?;
     }

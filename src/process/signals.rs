@@ -31,18 +31,6 @@ pub enum SignalRestoration<E> {
     },
 }
 
-verus! {
-    impl<E> SignalRestoration<E> {
-        pub open spec fn first(self) -> Result<(),E> {
-            match self {
-                Self::Unchanged => Ok(()),
-                Self::Rollback { mask } => mask,
-                Self::Attempted { disposition, mask } => match disposition { Err(e) => Err(e), Ok(()) => mask },
-            }
-        }
-    }
-}
-
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<E> SignalRestoration<E> {
     /// First failed restoration in syscall order, if any.
@@ -62,7 +50,11 @@ impl<E> SignalRestoration<E> {
         }
     }
 
-    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.first(),))]
+    #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(first), open))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == self.first(),
+            self matches SignalRestoration::Attempted { disposition: Err(error), .. } ==> r == Err(error),
+    ))]
     /// Return the first failed restoration in syscall order.
     ///
     /// # Errors
@@ -71,7 +63,11 @@ impl<E> SignalRestoration<E> {
         match self {
             Self::Unchanged => Ok(()),
             Self::Rollback { mask } => mask,
-            Self::Attempted { disposition, mask } => disposition.and(mask),
+            Self::Attempted {
+                disposition: Err(error),
+                ..
+            } => Err(error),
+            Self::Attempted { mask, .. } => mask,
         }
     }
 }
@@ -283,16 +279,38 @@ pub(super) enum StopFailure<E> {
     Disposition { earlier: Option<E>, restore: E },
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(stop_report), open))]
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result == stop_report(operation, restored),
+        result is Ok <==> operation is Ok && restored is Ok,
+        restored matches Err(error) ==> result matches Err(StopFailure::Disposition { earlier, restore })
+            && restore == error && earlier == match operation { Err(e) => Some(e), _ => None },
+))]
+pub(super) fn stop_result<E>(
+    operation: Result<(), E>,
+    restored: Result<(), E>,
+) -> Result<(), StopFailure<E>> {
+    match (operation, restored) {
+        (Err(earlier), Err(restore)) => Err(StopFailure::Disposition {
+            earlier: Some(earlier),
+            restore,
+        }),
+        (Ok(()), Err(restore)) => Err(StopFailure::Disposition {
+            earlier: None,
+            restore,
+        }),
+        (Err(error), Ok(())) => Err(StopFailure::Operation(error)),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).phase() is Ready,
     ensures match final(io).phase() {
         StopPhase::InstallFailed(e) => result == Err(StopFailure::Operation(e)),
         StopPhase::Restored(stopped, blocked, restored) => {
             let operation = match stopped { Ok(()) => blocked, Err(e) => Err(e) };
-            match restored {
-                Err(e) => result == Err(StopFailure::Disposition { earlier: match operation { Err(prior) => Some(prior), Ok(()) => None }, restore: e }),
-                Ok(()) => result == match operation { Err(e) => Err(StopFailure::Operation(e)), Ok(()) => Ok(()) },
-            }
+            result == stop_report(operation, restored)
         },
         _ => false,
     },
@@ -307,14 +325,5 @@ pub(super) fn suspend<S: StopIo>(io: &mut S) -> Result<(), StopFailure<S::Error>
         Err(error) => Err(error),
     };
     let operation = stopped.and(io.reblock());
-    match io.restore(&saved) {
-        Err(restore) => Err(StopFailure::Disposition {
-            earlier: operation.err(),
-            restore,
-        }),
-        Ok(()) => match operation {
-            Err(e) => Err(StopFailure::Operation(e)),
-            Ok(()) => Ok(()),
-        },
-    }
+    stop_result(operation, io.restore(&saved))
 }

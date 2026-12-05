@@ -195,20 +195,6 @@ pub(super) fn file_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<V
     Err(())
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r.is_ok() == (at as int + len <= image.len()),
-        r matches Ok(part) ==> part.len() == len && located(image@, at as int, part@),
-))]
-pub(super) fn memory_at(image: &[u8], at: u64, len: u64) -> Result<&[u8], ()> {
-    range_end(at, len, image.len() as u64).ok_or(())?;
-    if len == 0 {
-        let empty: &[u8] = &[];
-        proof! { assert(empty@ =~= image@.subrange(at as int,at as int)); }
-        return Ok(empty);
-    }
-    within(image, 0, at, len).ok_or(())
-}
-
 /// Check the recorded size before returning or loading file bytes.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires
@@ -309,7 +295,6 @@ fn five_slot_read_prefix() {
         first[2..].as_ptr()
     );
     assert_eq!(request(120, 1, Err(2)), Err(None));
-    let memory = [9, 8, 7, 6];
     let mut pending = Some(37);
     let forbidden =
         |_: &mut (), _, _| -> Result<Vec<u8>, i32> { panic!("unexpected positioned read") };
@@ -319,10 +304,6 @@ fn five_slot_read_prefix() {
             .is_empty()
     );
     assert!(bytes_at(4, 5, 0, &cells, &mut pending, &mut (), forbidden).is_err());
-    assert_eq!(
-        memory_at(&memory, 1, 2).unwrap().as_ptr(),
-        memory[1..].as_ptr()
-    );
     assert!(bytes_at(256, 102, 2, &cells, &mut pending, &mut (), forbidden).is_err());
     assert_eq!(pending, Some(37));
     assert_eq!(

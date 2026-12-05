@@ -122,7 +122,7 @@ impl ScratchDirectory {
     #[must_use]
     pub fn release(mut self) -> ScratchRelease {
         let lease = self.take_live_lease();
-        cleanup::release(&mut ScratchLease(&self.path), lease).1
+        cleanup::release(&mut ScratchLease(&self.path), lease)
     }
 
     fn take_live_lease(&mut self) -> File {
@@ -139,7 +139,7 @@ impl Drop for ScratchDirectory {
             return;
         };
         if let ScratchRelease::RemovalFailed(error) =
-            cleanup::release(&mut ScratchLease(&self.path), lease).1
+            cleanup::release(&mut ScratchLease(&self.path), lease)
         {
             let _ = writeln!(
                 io::stderr().lock(),
@@ -187,12 +187,12 @@ impl prepare::Entries for DirectoryEntries {
         Ok(entry.file_type()?.is_dir())
     }
 
-    fn remove_tree(&mut self, entry: fs::DirEntry) -> io::Result<()> {
-        fs::remove_dir_all(entry.path())
-    }
-
-    fn unlink(&mut self, entry: fs::DirEntry) -> io::Result<()> {
-        fs::remove_file(entry.path())
+    fn remove(&mut self, entry: fs::DirEntry, recursive: bool) -> io::Result<()> {
+        if recursive {
+            fs::remove_dir_all(entry.path())
+        } else {
+            fs::remove_file(entry.path())
+        }
     }
 
     fn create(&mut self, marker: &[u8]) -> io::Result<()> {

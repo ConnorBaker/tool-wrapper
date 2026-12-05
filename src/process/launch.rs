@@ -5,12 +5,9 @@ use super::entry::LAUNCH_FAILED;
 use super::group::Group;
 use super::reap::{self, ChildCleanup};
 use super::signals::{self, SignalIo, SignalRestoration, UnrestoredStop};
-use super::supervision::DirectChild;
+use super::supervision::{self, DirectChild};
 #[cfg(verus_keep_ghost)]
-use super::{
-    identity,
-    supervision::{self, Phase},
-};
+use super::{identity, supervision::Phase};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -103,19 +100,52 @@ pub(super) fn before_exec<D: ParentDeath, S: SignalIo<Error = D::Error>>(
     Ok(ChildStep::Exec)
 }
 
-/// A command's primary outcome and the independent effects on its caller.
+/// The result of attempting a supervised command, including evidence from cleanup.
+#[derive(Debug)]
+pub enum CommandResult<E> {
+    /// The original signal state could not be prepared for supervision.
+    SetupFailed(E),
+    /// Lease setup, spawn, or a child hook failed.
+    LaunchFailed(E),
+    /// A child was launched, but supervision failed before its terminal status was observed.
+    SupervisionFailed {
+        /// The original supervision error.
+        error: E,
+        /// What cleanup established about the direct child after the error.
+        cleanup: ChildCleanup<E>,
+        /// A job-control disposition that the wrapper could not restore.
+        unrestored_stop: Option<UnrestoredStop<E>>,
+    },
+    /// The direct child terminated with this complete wait status.
+    Exited(WaitStatus),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(command_result), open))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == command_result(completed, unrestored_stop),))]
+pub(super) fn after_supervision<E>(
+    completed: reap::Completed<E>,
+    unrestored_stop: Option<UnrestoredStop<E>>,
+) -> CommandResult<E> {
+    match completed {
+        Ok(status) => CommandResult::Exited(status),
+        Err((error, cleanup)) => CommandResult::SupervisionFailed {
+            error,
+            cleanup,
+            unrestored_stop,
+        },
+    }
+}
+
+/// A command's primary result and the independent effects on its caller.
 #[derive(Debug)]
 pub struct Report<E> {
-    /// Signal setup or supervision error, launch failure, or the direct child's status.
-    pub outcome: Result<Outcome<E>, E>,
-    /// A saved job-control signal disposition which the supervisor could not reinstall.
-    pub unrestored_stop: Option<UnrestoredStop<E>>,
-    /// Evidence from direct-child cleanup after fatal supervision, including
-    /// any recovered terminal status. Other command outcomes require no cleanup.
-    pub cleanup: Option<ChildCleanup<E>>,
+    /// The primary command result, including cleanup when supervision failed.
+    pub outcome: CommandResult<E>,
     /// Each attempted restoration retains its own I/O result.
     pub restoration: SignalRestoration<E>,
 }
+
+pub(super) type SpawnResult<C, E> = Result<(C, Option<E>), E>;
 
 verus! {
     pub(super) struct State<M,A,E> {
@@ -130,7 +160,7 @@ verus! {
         Leased(Group),
         Armed(Group),
         Failed(E),
-        Spawned(Group,i32,M,bool),
+        Spawned(Group,i32,M,Option<E>),
         Finished(Observation<M,E>),
     }
 
@@ -138,21 +168,26 @@ verus! {
         pub group: Group,
         pub pid: i32,
         pub watched: M,
-        pub rejected: bool,
+        pub rejection: Option<E>,
         pub phase: Phase<E>,
         pub stop: Option<UnrestoredStop<E>>,
     }
 
     impl<E> Report<E> {
         pub open spec fn restored(self) -> Result<(),E> {
-            match self.unrestored_stop { Some(stop) => Err(stop.error), None => self.restoration.first() }
+            match self.outcome {
+                CommandResult::SupervisionFailed { unrestored_stop: Some(stop), .. } => Err(stop.error),
+                _ => self.restoration.first(),
+            }
         }
 
-        // Exact child success also requires the caller's original signal state.
         pub open spec fn result(self) -> Result<Outcome<E>,E> {
-            if self.outcome == Ok(Outcome::Exited(WaitStatus(0))) && self.restored() is Err {
-                Err(self.restored()->Err_0)
-            } else { self.outcome }
+            match self.outcome {
+                CommandResult::SetupFailed(error) | CommandResult::SupervisionFailed { error, .. } => Err(error),
+                CommandResult::LaunchFailed(error) => Ok(Outcome::LaunchFailed(error)),
+                CommandResult::Exited(status) if status.0 == 0 && self.restored() is Err => Err(self.restored()->Err_0),
+                CommandResult::Exited(status) => Ok(Outcome::Exited(status)),
+            }
         }
     }
 
@@ -160,21 +195,22 @@ verus! {
         stage: Stage<P::Mask,P::Error>, watched: P::Mask, report: Report<P::Error>,
     ) -> bool {
         match stage {
-            Stage::Initial => report.outcome is Err && report.cleanup is None && report.unrestored_stop is None,
-            Stage::Failed(error) => report.outcome == Ok(Outcome::LaunchFailed(error))
-                && report.cleanup is None && report.unrestored_stop is None && report.restoration is Attempted,
+            Stage::Initial => report.outcome is SetupFailed,
+            Stage::Failed(error) => report.outcome == CommandResult::LaunchFailed(error) && report.restoration is Attempted,
             Stage::Finished(seen) => {
                 &&& seen.watched == watched && report.restoration is Attempted
                 &&& identity::protected(seen.pid, seen.group is Shared)
-                &&& match report.outcome {
-                    Ok(Outcome::Exited(status)) => !seen.rejected && seen.phase == Phase::Reaped(status)
-                        && seen.stop is None && report.cleanup is None
-                        && super::child::decoded(status.0) == Some(super::child::Child::Exited(status)),
-                    Err(error) => (seen.rejected ==> error == P::pipe_diagnostic()) && report.cleanup is Some
-                        && report.cleanup == reap::account::<P::Child>(seen.phase,seen.rejected,error),
-                    _ => false,
+                &&& match reap::completed::<P::Child>(seen.phase) {
+                    Some(completed) => {
+                        &&& report.outcome == command_result(completed,seen.stop)
+                        &&& match completed {
+                            Ok(status) => seen.phase == Phase::Reaped(status) && seen.rejection is None && seen.stop is None
+                                && super::child::decoded(status.0) == Some(super::child::Child::Exited(status)),
+                            Err((error,_)) => seen.rejection is Some ==> seen.rejection == Some(error) && error == P::pipe_diagnostic(),
+                        }
+                    },
+                    None => false,
                 }
-                &&& report.unrestored_stop == seen.stop
             },
             _ => false,
         }
@@ -214,21 +250,22 @@ proof_trait! {
             requires old(self).state().stage is Leased, old(self).state().saved == Some(setup),
             ensures final(self).state() == (State { stage: Stage::Armed(old(self).state().stage->Leased_0), ..old(self).state() }),
         }
-        fn spawn(&mut self, watched: &Self::Mask) -> (r: Result<(Self::Child,bool),Self::Error>) {
+        fn spawn(&mut self, watched: &Self::Mask) -> (r: SpawnResult<Self::Child,Self::Error>) {
             requires old(self).state().stage is Armed,
             ensures final(self).state() == (State { stage: match r {
-                Ok((child,rejected)) => Stage::Spawned(old(self).state().stage->Armed_0,child.state().pid,*watched,rejected), Err(e) => Stage::Failed(e),
+                Ok((child,rejection)) => Stage::Spawned(old(self).state().stage->Armed_0,child.state().pid,*watched,rejection), Err(e) => Stage::Failed(e),
             }, ..old(self).state() }),
-                r matches Ok((child,rejected)) ==> supervision::ready(child.state(),rejected) && child.state().shared == (old(self).state().stage->Armed_0 is Shared),
+                r matches Ok((child,rejection)) ==> supervision::ready(child.state(),rejection)
+                    && child.state().shared == (old(self).state().stage->Armed_0 is Shared)
+                    && (rejection is Some ==> rejection == Some(Self::pipe_diagnostic())),
         }
-        fn pipe_error() -> (r: Self::Error) { ensures r == Self::pipe_diagnostic(), }
         fn release_child(&mut self, child: Self::Child) -> (r: Option<UnrestoredStop<Self::Error>>) {
             requires old(self).state().stage matches Stage::Spawned(group,pid,_,_)
                 && pid == child.state().pid && child.state().shared == (group is Shared),
             ensures r == child.state().unrestored_stop, final(self).state() == (State {
                 stage: Stage::Finished(Observation {
                     group: old(self).state().stage->Spawned_0, pid: child.state().pid,
-                    watched: old(self).state().stage->Spawned_2, rejected: old(self).state().stage->Spawned_3,
+                    watched: old(self).state().stage->Spawned_2, rejection: old(self).state().stage->Spawned_3,
                     phase: child.state().phase, stop: r,
                 }), ..old(self).state()
             }),
@@ -242,32 +279,11 @@ proof_trait! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).state().stage is Initial, old(io).state().saved == Some(setup),
-    ensures final(io).state().saved == old(io).state().saved, match r {
-        Err(error) => final(io).state().stage == Stage::Failed(error),
-        Ok((group,child,rejected)) => final(io).state().stage == Stage::Spawned(group,child.state().pid,*watched,rejected)
-            && supervision::ready(child.state(),rejected) && child.state().shared == (group is Shared),
-    },
-))]
-fn spawn<P: Parent>(
-    io: &mut P,
-    setup: ChildSetup<P::Mask, P::Action>,
-    watched: &P::Mask,
-) -> Result<(Group, P::Child, bool), P::Error> {
-    let group = io.group();
-    io.configure(group.argument());
-    io.attach_lease()?;
-    io.install(setup);
-    let (child, rejected) = io.spawn(watched)?;
-    Ok((group, child, rejected))
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).state() == (State { saved: None, stage: Stage::Initial }),
         old(signals).phase() == signals::Phase::Setup(*watched),
     ensures final(io).state().saved is None, reported::<P>(final(io).state().stage,*watched,r),
         if final(io).state().stage is Initial {
-            r.outcome matches Err(e) && match r.restoration {
+            r.outcome matches CommandResult::SetupFailed(e) && match r.restoration {
                 SignalRestoration::Unchanged => final(signals).phase() == signals::Phase::BlockFailed(e),
                 SignalRestoration::Rollback { mask } => final(signals).phase() matches signals::Phase::RollbackAttempted(saved, original, rollback)
                     && original == e && rollback == mask && signals::mask_boundary(final(signals), saved),
@@ -288,9 +304,7 @@ pub(super) fn run<P: Parent, S: SignalIo<Mask = P::Mask, Child = P::Action, Erro
         Ok(saved) => saved,
         Err((e, restoration)) => {
             return Report {
-                outcome: Err(e),
-                cleanup: None,
-                unrestored_stop: None,
+                outcome: CommandResult::SetupFailed(e),
                 restoration,
             };
         }
@@ -301,25 +315,32 @@ pub(super) fn run<P: Parent, S: SignalIo<Mask = P::Mask, Child = P::Action, Erro
         action,
     };
     io.protect(setup);
-    let (outcome, cleanup, unrestored_stop) = match spawn(io, setup, watched) {
-        Err(error) => (Ok(Outcome::LaunchFailed(error)), None, None),
-        Ok((group, mut child, rejected)) => {
+    let group = io.group();
+    io.configure(group.argument());
+    let started = match io.attach_lease() {
+        Ok(()) => {
+            io.install(setup);
+            io.spawn(watched)
+        }
+        Err(error) => Err(error),
+    };
+    let outcome = match started {
+        Err(error) => CommandResult::LaunchFailed(error),
+        Ok((mut child, rejection)) => {
             proof! { identity::protect(child.state().pid, group is Shared); }
-            let rejection = if rejected {
-                Some(P::pipe_error())
-            } else {
-                None
+            let result = match rejection {
+                Some(error) => Err(error),
+                None => supervision::supervise(&mut child, group.shared()),
             };
-            let (result, cleanup) = reap::run(&mut child, group.shared(), rejection);
+            let completed = match result {
+                Ok(status) => Ok(status),
+                Err(error) => {
+                    let cleanup = reap::finish(&mut child, &error);
+                    Err((error, cleanup))
+                }
+            };
             let stop = io.release_child(child);
-            (
-                match result {
-                    Ok(status) => Ok(Outcome::Exited(status)),
-                    Err(error) => Err(error),
-                },
-                cleanup,
-                stop,
-            )
+            after_supervision(completed, stop)
         }
     };
     let restoration = setup.restore(signals);
@@ -327,8 +348,6 @@ pub(super) fn run<P: Parent, S: SignalIo<Mask = P::Mask, Child = P::Action, Erro
     proof! { assert(signals::restoration(signals.phase(), mask, action) == Some(restoration)); }
     Report {
         outcome,
-        cleanup,
-        unrestored_stop,
         restoration,
     }
 }
@@ -345,25 +364,28 @@ impl<E> Report<E> {
         Ok(()) => r is None,
     },))]
     pub fn restoration_error(&self) -> Option<&E> {
-        if let Some(stop) = &self.unrestored_stop {
-            return Some(&stop.error);
+        match &self.outcome {
+            CommandResult::SupervisionFailed {
+                unrestored_stop: Some(stop),
+                ..
+            } => Some(&stop.error),
+            _ => self.restoration.error(),
         }
-        self.restoration.error()
     }
 
-    /// Project the command outcome for a returning CLI, requiring signal
-    /// restoration after exact child success.
-    ///
-    /// # Errors
-    /// Returns the primary error, or the first restoration error after success.
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.result(),))]
-    pub fn into_outcome(self) -> Result<Outcome<E>, E> {
-        if matches!(&self.outcome, Ok(Outcome::Exited(WaitStatus(0)))) {
-            if let Some(stop) = self.unrestored_stop {
-                return Err(stop.error);
+    pub(super) fn project(self) -> Result<Outcome<E>, E> {
+        match self.outcome {
+            CommandResult::SetupFailed(error) | CommandResult::SupervisionFailed { error, .. } => {
+                Err(error)
             }
-            self.restoration.into_result()?;
+            CommandResult::LaunchFailed(error) => Ok(Outcome::LaunchFailed(error)),
+            CommandResult::Exited(status) => {
+                if status.0 == 0 {
+                    self.restoration.into_result()?;
+                }
+                Ok(Outcome::Exited(status))
+            }
         }
-        self.outcome
     }
 }

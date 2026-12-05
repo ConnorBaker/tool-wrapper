@@ -123,26 +123,11 @@ verus! {
             completion::completed(outcome, state, phase, forwarded),
             entry::returned(entry, callback, byte), entry.len() >= 3,
             entry[2] matches entry::Event::Called(_, _, r) && r == forwarded,
-        ensures match outcome {
-            Err(_) => byte == 1 && state is ReleasedOnError && phase is Ready,
-            Ok(child::Outcome::LaunchFailed(_)) => byte == 127 && state is Discarded && phase is Ready,
-            Ok(child::Outcome::Exited(status)) => {
-                &&& reaped_status(stage,report,status)
-                &&& if status.0 == 0 { state is Completed } else { state is Discarded }
-                &&& match state {
-                    completion::CompletionState::Completed(Err(_)) => byte == 1 && phase is Ready,
-                    _ => match status.cause() {
-                        child::Termination::Code(code) => byte == code && phase is Ready,
-                        child::Termination::Signal(s) => byte == (128 + s) as u8 &&
-                            phase == completion::ExitPhase::Raised(s),
-                        child::Termination::Other => false,
-                    },
-                }
-            },
-        },
+        ensures
+            entry::exit_observation(outcome,state,phase,byte),
+            outcome matches Ok(child::Outcome::Exited(status)) ==> reaped_status(stage,report,status),
     {
-        let raw = match outcome { Ok(child::Outcome::Exited(s)) => s.0, _ => 0 };
-        entry::supervised_exit_byte(entry, callback, byte, raw, outcome, state, phase, forwarded);
+        entry::supervised_exit_byte(entry, callback, byte, outcome, state, phase, forwarded);
     }
 
     /// Even an output lookup after preflight requires the direct child's exact zero wait word.
@@ -154,18 +139,37 @@ verus! {
         requires direct::produced(log,path,command,scratch,editor,run,result),
             run matches Some((_,_,r)) ==> r == report && launch::reported::<L>(stage,watched,report),
         ensures log.len() > 1 ==> {
+            let selected = match (log[0], log[1]) {
+                (direct::Event::Lookup(_,before), direct::Event::Lookup(_,Ok(Some(after))))
+                    if after.regular && after.links == 1 &&
+                        (direct::initial(before) matches Ok(original) && Some(after.version) != original) => Some(after.version),
+                _ => None,
+            };
+            let admitted = match log[2] {
+                direct::Event::Open(p,Ok((file,entry))) if p == path && entry.regular && entry.links == 1 &&
+                    selected == Some(entry.version) => Some((file,entry.version.size)),
+                _ => None,
+            };
             &&& run == Some((command,scratch,report)) && report.result() == Ok(child::Outcome::Exited(child::WaitStatus(0)))
             &&& reaped_status(stage,report,child::WaitStatus(0))
             &&& log[1] matches direct::Event::Lookup(name,_) && name == path
-            &&& log.len() > 3 ==> (log[3] matches direct::Event::Edit(file,size,called,_) ==> {
-                &&& called == editor
-                &&& log[2] matches direct::Event::Open(p,Ok((opened,entry))) &&
-                    p == path && file == opened && size == entry.version.size
+            &&& (log.len() > 2) == (selected is Some)
+            &&& (log.len() > 3) == (log.len() > 2 && admitted is Some)
+            &&& (forall|i:int| 0 <= i < log.len() ==> match #[trigger] log[i] {
+                direct::Event::Edit(..) => i == 3,
+                direct::Event::Unlink(..) => i + 1 == log.len(),
+                _ => true,
             })
-            &&& result == Ok(direct::DirectEditOutcome::Edited) ==> log.len() == 5 && (log[3] matches direct::Event::Edit(file,_,_,Ok(())) &&
+            &&& log.len() > 3 ==> (log[3] matches direct::Event::Edit(file,size,called,_) &&
+                called == editor && admitted == Some((file,size)))
+            &&& result == Ok(direct::DirectEditOutcome::Edited) ==> log.len() == 5 && (log[3] matches direct::Event::Edit(file,_,_,Ok(Ok(()))) &&
                 (log[4] matches direct::Event::Close(h, direct::Close::Released | direct::Close::Interrupted) && h == file))
+            &&& log.len() > 3 ==> (log[3] matches direct::Event::Edit(file,_,_,Ok(Err(error))) ==> {
+                &&& log.len() >= 6 && log[4] == direct::Event::Release(file,())
+                &&& result matches Err(direct::DirectEditCause::AfterEdit {operation: direct::EditOperation::Edit, error: e, ..}) && e == error
+            })
             &&& log.last() matches direct::Event::Unlink(p,reply) ==> {
-                &&& p == path && (log.len() == 6 || log.len() == 7)
+                &&& p == path && log.len() == 7
                 &&& log[2] matches direct::Event::Open(_,Ok((_,opened))) &&
                     log[log.len()-2] matches direct::Event::Lookup(name,Ok(Some(current))) &&
                     name == path && current.regular && current.links == 1 && current.version.identity == opened.version.identity
@@ -173,7 +177,8 @@ verus! {
                     &&& cleanup == match reply { Ok(()) => direct::DirectCleanup::Unlinked,
                         Err(e) => direct::DirectCleanup::UnlinkFailed(e) }
                     &&& match operation {
-                        direct::EditOperation::Edit => log[3] matches direct::Event::Edit(_,_,_,Err(e)) && e == error,
+                        direct::EditOperation::Edit => log[3] matches direct::Event::Edit(file,_,_,Ok(Err(e))) &&
+                            e == error && log[4] == direct::Event::Release(file,()),
                         direct::EditOperation::Close => log[4] matches direct::Event::Close(_,direct::Close::Failed(e)) && e == error,
                     }
                 }
@@ -195,6 +200,21 @@ verus! {
             &&& build.prepared(reserved.staged) matches Ok(command) &&
                 run == Some((command,scratch,report)) && report.result() == Ok(child::Outcome::Exited(child::WaitStatus(0)))
             &&& log[0] matches publication::Event::Open(p,_) && p == reserved.staged
+            &&& log.len() > 1 && (log[1] matches publication::Event::Stat(_,Ok(entry)) && entry.regular && entry.links == 1)
+                ==> log.len() > 2
+            &&& log.len() > 2 && (log[2] matches publication::Event::Edit(_,_,_,Ok(Ok(())))) ==> log.len() > 3
+            &&& log.len() > 6 && (log[6] matches publication::Event::Destination(_,_,seen) && publication::authorized(reserved.mode,seen) is Ok)
+                ==> log.len() > 7
+            &&& (forall|i:int| 0 <= i < log.len() && (#[trigger] log[i]) is Rename ==> i == 7)
+            &&& log.len() > 2 ==> (match log[2] {
+                publication::Event::Edit(_,_,_,Err(e)) => log.len() == 3 &&
+                    result == Err(publication::PublicationError::NotPublished(
+                        publication::UnpublishedCause::Io(publication::PublicationOperation::PrepareArtifact,e))),
+                publication::Event::Edit(_,_,_,Ok(Err(e))) => log.len() == 3 &&
+                    result == Err(publication::PublicationError::NotPublished(
+                        publication::UnpublishedCause::Io(publication::PublicationOperation::EditArtifact,e))),
+                _ => true,
+            })
             &&& result == Ok(publication::PublishOutcome::PublishedDurably) ==> (log.len() == 9 && (log.last() matches publication::Event::Sync(_,Ok(()))))
             &&& log.len() > 7 ==> (log[7] matches publication::Event::Rename(from,to,parent,mode,r) && {
                 &&& from == reserved.staged && to == reserved.destination && mode == reserved.mode
@@ -202,9 +222,9 @@ verus! {
                 &&& log[0] matches publication::Event::Open(_,Ok(file)) && {
                     &&& log[1] matches publication::Event::Stat(h,Ok(opened)) && h == file && {
                         &&& opened.regular && opened.links == 1
-                        &&& log[2] == publication::Event::Edit(file,opened.size,editor,Ok(()))
+                        &&& log[2] == publication::Event::Edit(file,opened.version.size,editor,Ok(Ok(())))
                         &&& log[4] matches publication::Event::Lookup(p,publication::Lookup::Present(current)) &&
-                            p == from && current.regular && current.links == 1 && current.identity == opened.identity
+                            p == from && current.regular && current.links == 1 && current.version.identity == opened.version.identity
                     }
                     &&& log[3] == publication::Event::Sync(file,Ok(()))
                     &&& log[6] matches publication::Event::Destination(dir,p,seen) && dir == parent && p == to &&

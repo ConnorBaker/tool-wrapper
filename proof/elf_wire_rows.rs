@@ -21,6 +21,44 @@ pub(super) fn word<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
     result
 }
 
+// Interpret a fixed wire field in the proof or in the instrumented reader.
+#[cfg(verus_keep_ghost)]
+#[allow(unused_macros)] // The second Verus pass erases its specification calls.
+macro_rules! wire_value {
+    ($raw:expr, $at:literal, u8) => {
+        verus_proof_expr!($raw[$at])
+    };
+    ($raw:expr, $at:literal, u16) => {
+        verus_proof_expr!(vstd::bytes::spec_u16_from_le_bytes(
+            $raw.subrange($at, $at as int + 2)
+        ))
+    };
+    ($raw:expr, $at:literal, u32) => {
+        verus_proof_expr!(vstd::bytes::spec_u32_from_le_bytes(
+            $raw.subrange($at, $at as int + 4)
+        ))
+    };
+    ($raw:expr, $at:literal, u64) => {
+        verus_proof_expr!(vstd::bytes::spec_u64_from_le_bytes(
+            $raw.subrange($at, $at as int + 8)
+        ))
+    };
+}
+#[cfg(verus_keep_ghost)]
+pub(super) use wire_value;
+
+#[cfg(verus_keep_ghost)]
+macro_rules! read_value {
+    ($bytes:expr, $at:literal, u8) => {
+        $bytes[$at]
+    };
+    ($bytes:expr, $at:literal, $ty:ident) => {
+        $ty::from_le_bytes(crate::elf_wire_rows::word($bytes, $at))
+    };
+}
+#[cfg(verus_keep_ghost)]
+pub(super) use read_value;
+
 // Kani compares each of these accessors with object on an arbitrary wire row.
 macro_rules! field {
     ($name:ident, $width:ident, $spec:ident, $at:literal, $n:literal) => {

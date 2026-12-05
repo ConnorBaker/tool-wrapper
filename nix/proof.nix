@@ -78,7 +78,7 @@ let
     block '666,674p' program_count
     body '681,694p' section_count
     block '705,719p' name_index
-    # A proof window represents a typed slice by its wire coordinates. A
+    # The proof uses the exact byte borrow behind the typed slice. A
     # successful empty slice requests no file bytes in these object methods.
     body '731,747p' program_table
     body '759,775p' section_table

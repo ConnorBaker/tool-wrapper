@@ -1,19 +1,8 @@
 //! Publish the opened staged file only after its editor, sync and both pathname checks.
 
-use crate::file_identity::FileIdentity;
+use crate::file_identity::Entry;
 #[cfg(verus_keep_ghost)]
-use {
-    crate::trace::{Trace, consume, end, event, start, then},
-    vstd::prelude::*,
-};
-
-#[derive(Clone, Copy)]
-pub(super) struct Entry {
-    pub identity: FileIdentity,
-    pub regular: bool,
-    pub links: u64,
-    pub size: u64,
-}
+use vstd::prelude::*;
 
 pub(super) enum Lookup<T, E> {
     Present(T),
@@ -108,44 +97,37 @@ pub(super) fn after_rename<E>(result: Result<(), E>) -> Result<(), PublicationEr
     }
 }
 
+// Bind each operation's observations to its parameters. This description
+// supplies both the live driver and the relation on complete return traces.
+macro_rules! publication_flow {
+    ($mode:ident $source:ident; $staged:ident, $dest:ident, $policy:ident, $editor:ident) => {
+        effect_flow! {
+            $mode $source;
+            request file = open(@$staged) => |r| io(OpenStagedFile, r);
+            request entry = stat(&file) => |r| io(InspectStagedFile, r);
+            check () = if entry.regular && entry.links == 1 { Ok(()) } else { Err(NotPublished(InvalidStaged)) };
+            let size = entry.version.size;
+            request callback = edit(&file, =size, =$editor) => |r| io(PrepareArtifact, r);
+            check () = io(EditArtifact, callback);
+            request () = sync(&file) => |r| io(SyncStagedFile, r);
+            request () = lookup(@$staged) => |seen| check_staged(entry, seen);
+            request parent = parent(@$dest) => |r| io(OpenDestinationDirectory, r);
+            request () = destination(&parent, @$dest) => |seen| authorize_destination($policy, seen);
+            request () = rename(@$staged, @$dest, &parent, =$policy) => |r| match r {
+                Ok(()) => Ok(()),
+                Err(e) => Err(PublicationUnknown(e)),
+            };
+            take reply = sync(&parent);
+            done after_rename(reply)
+        }
+    };
+}
+
 verus! {
-    pub(super) enum Event<P,H,C,E> {
-        Open(P,Result<H,E>),
-        Stat(H,Result<Entry,E>),
-        PrepareFailed(H,u64,E),
-        Edit(H,u64,C,Result<(),E>),
-        Sync(H,Result<(),E>),
-        Lookup(P,Lookup<Entry,E>),
-        Destination(H,P,Lookup<bool,E>),
-        Parent(P,Result<H,E>),
-        Rename(P,P,H,RenameMode,Result<(),E>),
-    }
-
-    pub(super) open spec fn authorize<P,H,C,E>(t: Trace<Event<P,H,C,E>,PublicationError<E>>, staged:P, dest:P, entry:Entry, mode:RenameMode) -> bool {
-        event(t) matches Event::Lookup(p,seen) && p == staged && then(t, staged_ok(entry,seen), |t,_|
-            event(t) matches Event::Parent(p,r) && p == dest && then(t, io_result(OpenDestinationDirectory,r), |t,parent|
-                event(t) matches Event::Destination(dir,p,seen) && dir == parent && p == dest && then(t, authorized(mode,seen), |t,_|
-                    event(t) matches Event::Rename(from,to,dir,m,r) && from == staged && to == dest && dir == parent && m == mode &&
-                    consume(t, |tail| match r {
-                        Ok(()) => event(tail) matches Event::Sync(h,reply) && h == dir &&
-                            consume(tail, |end_| end(end_,directory_sync(reply))),
-                        Err(e) => end(tail,Err(PublicationUnknown(e))),
-                    }))))
-    }
-
     pub(super) open spec fn finished<P,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:P, mode:RenameMode, editor:C,
         result:Result<(),PublicationError<E>>) -> bool {
-        let t = start(log,result);
-        event(t) matches Event::Open(path,r) && path == staged && then(t, io_result(OpenStagedFile,r), |t,file|
-            event(t) matches Event::Stat(h,r) && h == file && then(t, io_result(InspectStagedFile,r), |t,entry: Entry|
-                if !entry.regular || entry.links != 1 { end(t,Err(NotPublished(InvalidStaged))) }
-                else if let Event::PrepareFailed(h,n,e) = event(t) {
-                    h == file && n == entry.size && consume(t, |tail| end(tail,Err(NotPublished(Io(PrepareArtifact,e)))))
-                } else {
-                    event(t) matches Event::Edit(h,n,c,r) && h == file && n == entry.size && c == editor &&
-                    then(t, io_result(EditArtifact,r), |t,_| event(t) matches Event::Sync(h,r) && h == file &&
-                        then(t, io_result(SyncStagedFile,r), |t,_| authorize(t,staged,dest,entry,mode)))
-                }))
+        let trace = crate::trace::start(log, result);
+        publication_flow!(trace trace; staged, dest, mode, editor)
     }
 }
 
@@ -221,7 +203,7 @@ pub(super) fn authorize_destination<E>(
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r == staged_ok(before,seen),
         match seen { Lookup::Missing(e) | Lookup::Failed(e) => r == Err(NotPublished(Io(RecheckStagedFile,e))),
-            Lookup::Present(e) => if e.regular && e.links == 1 && e.identity == before.identity {
+            Lookup::Present(e) => if e.regular && e.links == 1 && e.version.identity == before.version.identity {
                 r is Ok } else { r == Err(NotPublished(ChangedStaged)) } },
 ))]
 pub(super) fn check_staged<E>(
@@ -231,7 +213,9 @@ pub(super) fn check_staged<E>(
     match seen {
         Lookup::Missing(e) | Lookup::Failed(e) => Err(NotPublished(Io(RecheckStagedFile, e))),
         Lookup::Present(entry)
-            if entry.regular && entry.links == 1 && before.identity == entry.identity =>
+            if entry.regular
+                && entry.links == 1
+                && before.version.identity == entry.version.identity =>
         {
             Ok(())
         }
@@ -239,38 +223,16 @@ pub(super) fn check_staged<E>(
     }
 }
 
-proof_trait! {
-    trait Publication<Editor> {
-        spec { spec fn events(&self) -> Seq<Event<Self::Path,Self::File,Editor,Self::Error>>; }
-        type Path;
-        type File;
-        type Error;
-        fn open(&mut self, path:&Self::Path) -> (r: Result<Self::File,Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Open(*path,r)),
-        }
-        fn stat(&mut self, file:&Self::File) -> (r: Result<Entry,Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Stat(*file,r)),
-        }
-        fn edit(&mut self, file:&Self::File, size:u64, editor:Editor) -> (r: Result<Result<(),Self::Error>,Self::Error>) {
-            ensures final(self).events() == old(self).events().push(match r {
-                Err(e) => Event::PrepareFailed(*file,size,e), Ok(result) => Event::Edit(*file,size,editor,result),
-            }),
-        }
-        fn sync(&mut self, file:&Self::File) -> (r: Result<(),Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Sync(*file,r)),
-        }
-        fn lookup(&mut self, path:&Self::Path) -> (r: Lookup<Entry,Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Lookup(*path,r)),
-        }
-        fn parent(&mut self, path:&Self::Path) -> (r: Result<Self::File,Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Parent(*path,r)),
-        }
-        fn destination(&mut self, parent:&Self::File, path:&Self::Path) -> (r: Lookup<bool,Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Destination(*parent,*path,r)),
-        }
-        fn rename(&mut self, from:&Self::Path, to:&Self::Path, parent:&Self::File, mode:RenameMode) -> (r: Result<(),Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Rename(*from,*to,*parent,mode,r)),
-        }
+observed_trait! {
+    trait Publication<P,H,C,E> observes Event {
+        fn open(path: borrowed P) -> Result<H,E> => Open;
+        fn stat(file: borrowed H) -> Result<Entry,E> => Stat;
+        fn edit(file: borrowed H, size: owned u64, editor: owned C) -> Result<Result<(),E>,E> => Edit;
+        fn sync(file: borrowed H) -> Result<(),E> => Sync;
+        fn lookup(path: borrowed P) -> Lookup<Entry,E> => Lookup;
+        fn parent(path: borrowed P) -> Result<H,E> => Parent;
+        fn destination(parent: borrowed H, path: borrowed P) -> Lookup<bool,E> => Destination;
+        fn rename(from: borrowed P, to: borrowed P, parent: borrowed H, mode: owned RenameMode) -> Result<(),E> => Rename;
     }
 }
 
@@ -292,26 +254,12 @@ pub(super) fn io<T, E>(
     requires old(fs).events().len() == 0,
     ensures finished(final(fs).events(),*staged,*destination,mode,editor,r),
 ))]
-pub(super) fn publish<C, P: Publication<C>>(
-    fs: &mut P,
-    staged: &P::Path,
-    destination: &P::Path,
+pub(super) fn publish<P, H, C, E, I: Publication<P, H, C, E>>(
+    fs: &mut I,
+    staged: &P,
+    destination: &P,
     mode: RenameMode,
     editor: C,
-) -> Result<(), PublicationError<P::Error>> {
-    let file = io(OpenStagedFile, fs.open(staged))?;
-    let entry = io(InspectStagedFile, fs.stat(&file))?;
-    if !entry.regular || entry.links != 1 {
-        return Err(NotPublished(InvalidStaged));
-    }
-    let report = io(PrepareArtifact, fs.edit(&file, entry.size, editor))?;
-    io(EditArtifact, report)?;
-    io(SyncStagedFile, fs.sync(&file))?;
-    check_staged(entry, fs.lookup(staged))?;
-    let parent = io(OpenDestinationDirectory, fs.parent(destination))?;
-    authorize_destination(mode, fs.destination(&parent, destination))?;
-    match fs.rename(staged, destination, &parent, mode) {
-        Ok(()) => after_rename(fs.sync(&parent)),
-        Err(e) => Err(PublicationUnknown(e)),
-    }
+) -> Result<(), PublicationError<E>> {
+    publication_flow!(run fs; staged, destination, mode, editor)
 }

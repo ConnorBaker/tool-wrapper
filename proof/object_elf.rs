@@ -987,9 +987,11 @@ fn object_elf64_payload_reads_match_wire_extent() {
     );
     if let Ok(bytes) = actual {
         assert_eq!(bytes.len() as u64, len);
-        if len != 0 {
-            assert_eq!(bytes.as_ptr(), image[at as usize..].as_ptr());
-        }
+        assert_eq!(bytes.as_ptr(), image[at as usize..].as_ptr());
+        kani::cover!(
+            len == 0 && at == image.len() as u64,
+            "empty file extent at EOF"
+        );
     }
 }
 

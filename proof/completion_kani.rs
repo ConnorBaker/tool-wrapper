@@ -3,8 +3,9 @@
 use super::{
     child::{self, Child, WaitStatus},
     completion, entry,
-    launch::Report,
+    launch::{CommandResult, Report as RunReport},
     producer,
+    reap::ChildCleanup,
     signals::SignalRestoration,
 };
 use std::cell::Cell;
@@ -42,10 +43,7 @@ impl completion::LaunchDiagnostic for OnDrop<'_> {
     }
 }
 
-struct ObservedRun {
-    outcome: Option<Result<child::Outcome<u8>, u8>>,
-    mask: Result<(), u8>,
-}
+struct ObservedRun(Option<RunReport<u8>>);
 
 impl<'a> producer::Runner for &'a mut ObservedRun {
     type Command = OnDrop<'a>;
@@ -58,18 +56,7 @@ impl<'a> producer::Runner for &'a mut ObservedRun {
         command: Self::Command,
         _scratch: &Self::Scratch,
     ) -> (Self::Diagnostic, producer::RunResult<u8>) {
-        (
-            command,
-            Report {
-                outcome: self.outcome.take().unwrap(),
-                unrestored_stop: None,
-                cleanup: None,
-                restoration: SignalRestoration::Attempted {
-                    disposition: Ok(()),
-                    mask: self.mask,
-                },
-            },
-        )
+        (command, self.0.take().unwrap())
     }
 }
 
@@ -133,7 +120,7 @@ impl child::WaitError for u8 {
 }
 
 fn observe(
-    outcome: Result<child::Outcome<u8>, u8>,
+    outcome: CommandResult<u8>,
     mask: Result<(), u8>,
     callback: Result<(), u8>,
     at: u8,
@@ -149,10 +136,13 @@ fn observe(
         count.set(count.get() + 1);
     };
     let [mut startup, mut effects, mut exit] = [trace; 3];
-    let mut run = ObservedRun {
-        outcome: Some(outcome),
-        mask,
-    };
+    let mut run = ObservedRun(Some(RunReport {
+        outcome,
+        restoration: SignalRestoration::Attempted {
+            disposition: Ok(()),
+            mask,
+        },
+    }));
     let byte = entry::run(&mut startup, || {
         producer::run(
             &mut &mut run,
@@ -187,20 +177,23 @@ fn failure(error: u8) -> [Event; 6] {
 #[kani::proof]
 fn supervised_result_at_wrapper_entry() {
     use Event::*;
-    use child::Outcome;
     let (raw, pid) = kani::any::<(i32, i32)>();
     // Spawn may fail. A successful nonblocking wait can return a PID or no change.
     let observation = kani::any::<Result<Result<Option<i32>, u8>, u8>>();
     let callback = kani::any::<Result<(), u8>>();
     let status = std::process::ExitStatus::from_raw(raw);
     let outcome = match observation {
-        Err(e) => Ok(Outcome::LaunchFailed(e)),
+        Err(e) => CommandResult::LaunchFailed(e),
         Ok(wait) => match child::poll(pid, wait.map(|p| p.map(|p| (p, raw)))) {
-            Err(e) => Err(e),
+            Err(error) => CommandResult::SupervisionFailed {
+                error,
+                cleanup: ChildCleanup::OwnershipLost,
+                unrestored_stop: None,
+            },
             Ok(Child::Exited(s)) => {
                 assert_eq!(wait, Ok(Some(pid)));
                 assert_eq!(s.0, raw);
-                Ok(Outcome::Exited(s))
+                CommandResult::Exited(s)
             }
             Ok(Child::Unchanged) => {
                 assert_eq!(wait, Ok(None));
@@ -269,12 +262,7 @@ fn supervised_result_at_wrapper_entry() {
 fn restoration_failure_withholds_completion() {
     let at = kani::any();
     let error = kani::any();
-    let observed = observe(
-        Ok(child::Outcome::Exited(WaitStatus(0))),
-        Err(error),
-        Ok(()),
-        at,
-    );
+    let observed = observe(CommandResult::Exited(WaitStatus(0)), Err(error), Ok(()), at);
     kani::cover!(true, "restoration failure after exact success");
     assert_return(observed, at, 1, &failure(error));
 }

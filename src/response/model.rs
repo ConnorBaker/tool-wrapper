@@ -22,30 +22,40 @@ verus! {
     }
     pub(super) type Trace = Seq<Event>;
 
-    pub(super) open spec fn changes(trace: Trace) -> bool {
-        trace.filter(|e: Event| e matches Event::Word(w) && w.replacement is Some).len() > 0
+    // Sequential expansion keeps callback selection in the same composition
+    // as the observable effects, including edits that select the original bytes.
+    pub(super) struct Expansion {
+        pub trace: Trace,
+        pub changed: bool,
+        pub missed_rebase: bool,
     }
 
-    pub(super) proof fn no_word(e:Event)
-        requires !(e is Word), ensures !changes(seq![e]),
-    {
-        reveal_with_fuel(Seq::filter,2);
-        assert(seq![e].drop_last() =~= Seq::empty());
+    impl Expansion {
+        pub(super) open spec fn empty() -> Self {
+            Self { trace: Seq::empty(), changed: false, missed_rebase: false }
+        }
+        pub(super) open spec fn event(e: Event) -> Self {
+            Self { trace: seq![e], changed: e matches Event::Word(w) && w.replacement is Some, missed_rebase: false }
+        }
+        pub(super) open spec fn then(self, next: Self) -> Self {
+            Self { trace: self.trace + next.trace, changed: self.changed || next.changed,
+                missed_rebase: self.missed_rebase || next.missed_rebase }
+        }
     }
-
-    pub(super) proof fn changes_join(a: Trace, b: Trace)
-        ensures changes(a + b) == (changes(a) || changes(b)),
-    {
-        Trace::filter_distributes_over_add(a, b, |e: Event| e matches Event::Word(w) && w.replacement is Some);
-    }
-    pub(super) type Children = spec_fn(int, Seq<u8>) -> Trace;
+    pub(super) type Children = spec_fn(int, Seq<u8>) -> Expansion;
     // A child is identified by its parent, argument group, and starting byte
     // in the group's path list. No filesystem snapshot is assumed.
     pub(super) type Address = Seq<(int, int)>;
 
     pub(super) enum Role {
         Word(Observation),
-        Files(Seq<u8>, Option<u8>),
+        Files(paths::List),
+    }
+
+    pub(super) struct Group {
+        pub end: int,
+        pub prefix: Seq<u8>,
+        pub role: Role,
     }
 
     // Observation at registration. The slot and byte image describe the same
@@ -62,14 +72,10 @@ verus! {
         pub input: Option<super::load::Input>,
         pub argv: Words,
         pub base: Option<Seq<u8>>,
-        pub prefix: spec_fn(int) -> Seq<u8>,
         pub image: Image,
         pub encodes: spec_fn(Words, Seq<u8>) -> bool,
         pub ordinary: spec_fn(Seq<u8>) -> bool,
-        pub group: spec_fn(int) -> Option<(int, Role)>,
-        // Each occurrence observes its own parser and field spelling.
-        pub fields: spec_fn(int) -> paths::Fields,
-        pub encode_file: spec_fn(int) -> paths::Encoder,
+        pub group: spec_fn(int) -> Option<Group>,
     }
 
     #[verifier::opaque]
@@ -90,14 +96,17 @@ verus! {
     pub(super) open spec fn last_word(kept: Registrations, plan: Plan, depth: nat, start: int, next: int, output: Seq<u8>) -> bool {
         let source = plan.source();
         let original = source.argv[next - 1];
-        (source.group)(start) matches Some((end, role)) && end == next && match role {
+        (source.group)(start) matches Some(group) && group.end == next && match group.role {
             Role::Word(event) => match event.replacement {
                 None => output == original,
-                Some(value) => output == (source.prefix)(start) + value &&
+                Some(value) => output == group.prefix + value &&
                     !output.contains(0) && (source.ordinary)(output),
             },
-            Role::Files(bytes, sep) => exists|log: Seq<paths::Visit>|
-                #[trigger] paths::renders(kept, plan, depth, start, bytes, sep, log, original, output),
+            Role::Files(list) => {
+                let run = paths::fields(plan, depth, start, 0);
+                &&& run.admitted && run.owners.subset_of(kept)
+                &&& output == paths::argument(run.edit(list.input), group.prefix, original)
+            },
         }
     }
 
@@ -181,30 +190,36 @@ verus! {
             Plan { sources: self.sources, address: self.address.push((group, start)), replay: self.replay }
         }
 
-        pub(super) open spec fn list(self, index: int) -> Option<(Seq<u8>, Option<u8>)> {
-            match (self.source().group)(index) {
-                Some((_, Role::Files(bytes, sep))) => Some((bytes, sep)),
-                _ => None,
-            }
+        pub(super) open spec fn group(self, index: int) -> Group {
+            (self.source().group)(index)->Some_0
+        }
+
+        pub(super) open spec fn list(self, index: int) -> paths::List {
+            self.group(index).role->Files_0
+        }
+
+        pub(super) open spec fn has_list(self, index: int, input: Seq<u8>, separator: Option<u8>) -> bool {
+            (self.source().group)(index) matches Some(site) &&
+                site.role matches Role::Files(list) && list.describes(input, separator)
         }
 
         // Ordinary groups contribute one event. Include groups expand their
         // child occurrences before the next group in this frame.
-        pub(super) open spec fn remaining(self, depth: nat, index: int) -> Trace
-            decreases depth, 1int, self.source().argv.len() - index,
+        pub(super) open spec fn remaining(self, depth: nat, index: int) -> Expansion
+            decreases depth, 3int, self.source().argv.len() - index,
         {
             let source = self.source();
-            if index < 0 || index >= source.argv.len() { Seq::empty() }
+            if index < 0 || index >= source.argv.len() { Expansion::empty() }
             else {
                 match (source.group)(index) {
-                    Some((next, role)) if index < next <= source.argv.len() => {
-                        let head = match role {
-                            Role::Word(value) => seq![Event::Word(value)],
-                            Role::Files(input, _) => paths::field_words((self.address,index),(source.fields)(index), input, 0, self.children(depth, index)),
+                    Some(group) if index < group.end <= source.argv.len() => {
+                        let head = match group.role {
+                            Role::Word(value) => Expansion::event(Event::Word(value)),
+                            Role::Files(_) => paths::fields(self, depth, index, 0).expansion,
                         };
-                        head + self.remaining(depth, next)
+                        head.then(self.remaining(depth, group.end))
                     },
-                    _ => Seq::empty(),
+                    _ => Expansion::empty(),
                 }
             }
         }
@@ -214,9 +229,10 @@ verus! {
         {
             |start:int, word:Seq<u8>| if depth > 0 {
                 let child = self.child(group, start);
-                seq![Event::Read(child.address,paths::resolved(self.source().base,word))]
-                    + child.remaining((depth - 1) as nat,0)
-            } else { Seq::empty() }
+                let subtree = child.remaining((depth - 1) as nat,0);
+                Expansion::event(Event::Read(child.address,paths::resolved(self.source().base,word)))
+                    .then(Expansion { missed_rebase: false, ..subtree })
+            } else { Expansion::empty() }
         }
     }
 

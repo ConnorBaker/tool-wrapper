@@ -83,7 +83,7 @@ fn supervised_launch_results() -> io::Result<()> {
     let mut fails = Command::new(env::current_exe()?);
     // SAFETY: constructing an OS error from a fixed errno is async-signal-safe.
     unsafe { fails.pre_exec(|| Err(io::Error::from_raw_os_error(libc::EACCES))) };
-    let RunOutcome::LaunchFailed(error) = Tool::run_command(fails, None).into_outcome()? else {
+    let RunOutcome::LaunchFailed(error) = Tool::run_command(fails, None).outcome else {
         panic!("expected a pre-exec failure")
     };
     assert_eq!(error.raw_os_error(), Some(libc::EACCES));
@@ -91,7 +91,7 @@ fn supervised_launch_results() -> io::Result<()> {
     child
         .args(["--exact", "process::tests::returns_127"])
         .env("TOOL_WRAPPER_TEST_EXIT_127", "1");
-    let RunOutcome::Exited(status) = Tool::run_command(child, None).into_outcome()? else {
+    let RunOutcome::Exited(status) = Tool::run_command(child, None).outcome else {
         panic!("expected a process exit")
     };
     assert_eq!(status.into_exit_status().code(), Some(127));
@@ -125,7 +125,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
         )
         .map_err(io::Error::other)?;
     assert!(
-        matches!(outcome, DirectEditOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.into_exit_status().code() == Some(127))
+        matches!(outcome, DirectEditOutcome::ProducerReturned(RunReport { outcome: RunOutcome::Exited(s), .. }) if s.into_exit_status().code() == Some(127))
     );
     assert_eq!(fs::read(&output)?, b"partial");
 
@@ -143,7 +143,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
         |_| panic!("edited after exec failed"),
     );
     assert!(
-        matches!(missing, Ok(DirectEditOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::LaunchFailed(e)), .. })) if e.raw_os_error() == Some(libc::ENOENT))
+        matches!(missing, Ok(DirectEditOutcome::ProducerReturned(RunReport { outcome: RunOutcome::LaunchFailed(e), .. })) if e.raw_os_error() == Some(libc::ENOENT))
     );
 
     let signaled = tool
@@ -152,7 +152,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
         })
         .map_err(io::Error::other)?;
     assert!(
-        matches!(signaled, DirectEditOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.into_exit_status().signal() == Some(libc::SIGTERM))
+        matches!(signaled, DirectEditOutcome::ProducerReturned(RunReport { outcome: RunOutcome::Exited(s), .. }) if s.into_exit_status().signal() == Some(libc::SIGTERM))
     );
 
     #[cfg(feature = "publish")]
@@ -164,7 +164,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
             |_| panic!("published after exec failed"),
         );
         assert!(
-            matches!(missing, Ok(PublishOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::LaunchFailed(e)), .. })) if e.raw_os_error() == Some(libc::ENOENT))
+            matches!(missing, Ok(PublishOutcome::ProducerReturned(RunReport { outcome: RunOutcome::LaunchFailed(e), .. })) if e.raw_os_error() == Some(libc::ENOENT))
         );
 
         let error = tool
@@ -193,7 +193,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
                 )
                 .map_err(io::Error::other)?;
             assert!(
-                matches!(outcome, PublishOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.into_exit_status().code() == code && s.into_exit_status().signal() == signal)
+                matches!(outcome, PublishOutcome::ProducerReturned(RunReport { outcome: RunOutcome::Exited(s), .. }) if s.into_exit_status().code() == code && s.into_exit_status().signal() == signal)
             );
         }
 
@@ -205,7 +205,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
             )
             .map_err(io::Error::other)?;
         assert!(
-            matches!(code, PublishOutcome::ProducerReturned(RunReport { outcome: Ok(RunOutcome::Exited(s)), .. }) if s.into_exit_status().code() == Some(127))
+            matches!(code, PublishOutcome::ProducerReturned(RunReport { outcome: RunOutcome::Exited(s), .. }) if s.into_exit_status().code() == Some(127))
         );
         assert_eq!(fs::read(&output)?, b"Generated");
         assert_eq!(fs::read_dir(directory.path())?.count(), 1);

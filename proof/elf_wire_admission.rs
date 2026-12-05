@@ -4,10 +4,10 @@ use crate::{
     elf::{self as editor, Tables},
     elf_exact_read as exact,
     elf_typed_reads::Positioned,
-    elf_wire_rows::{WireRow, word},
+    elf_wire_rows::{WireRow, read_value, wire_value},
     elf_wire_tables::{
-        self as wire, Error, Header, ImageData, Raw, ReadError, Reader, Slices, Views, WireTables,
-        declared, header_fields,
+        self as wire, Error, Header, ImageData, ReadError, Reader, Scoped, Slices, Views,
+        WireTables,
     },
     metadata_cache::{
         self as cache, CacheState, Slot,
@@ -19,8 +19,51 @@ use crate::{
         Trace,
     },
 };
-use vstd::bytes::{spec_u16_from_le_bytes, spec_u32_from_le_bytes};
 use vstd::prelude::*;
+
+// The fixed wire layout supplies both the denotation and the instrumented
+// view consumed by the pinned object's header identifiers and table methods.
+macro_rules! candidate_fields {
+    ($get:ident, $bytes:expr, $data:expr, $size:expr) => {{
+        let header = Header {
+            e_phoff: $get!($bytes, 32, u64),
+            e_shoff: $get!($bytes, 40, u64),
+            e_phentsize: $get!($bytes, 54, u16),
+            e_phnum: $get!($bytes, 56, u16),
+            e_shentsize: $get!($bytes, 58, u16),
+            e_shnum: $get!($bytes, 60, u16),
+            e_shstrndx: $get!($bytes, 62, u16),
+        };
+        Candidate {
+            ident: Ident {
+                magic: $get!($bytes, 0, u32),
+                class: $get!($bytes, 4, u8),
+                data: $get!($bytes, 5, u8),
+                version: $get!($bytes, 6, u8),
+            },
+            observed: Identified {
+                source: WireTables {
+                    header,
+                    data: $data,
+                },
+                declared: Declared {
+                    file_size: $size,
+                    header_size: $get!($bytes, 52, u16) as u64,
+                    section_offset: header.e_shoff,
+                    direct_sections: header.e_shnum,
+                    program_offset: header.e_phoff,
+                },
+                version: ElfHeaderVersion {
+                    file_type: $get!($bytes, 16, u16),
+                    machine: $get!($bytes, 18, u16),
+                    os_abi: $get!($bytes, 7, u8),
+                    abi_version: $get!($bytes, 8, u8),
+                    version: $get!($bytes, 20, u32),
+                },
+            },
+        }
+    }};
+}
 
 verus! {
 
@@ -78,20 +121,7 @@ impl<R> Candidate<R> {
 
 spec fn candidate<R: wire::ImageData>(data: R) -> Candidate<R> {
     let raw = data.image().take(64);
-    Candidate {
-        ident: Ident { magic: spec_u32_from_le_bytes(raw.subrange(0, 4)),
-            class: raw[4], data: raw[5], version: raw[6] },
-        observed: Identified {
-            source: WireTables { header: header_fields(raw), data },
-            declared: declared(data.size(), raw),
-            version: ElfHeaderVersion {
-                file_type: spec_u16_from_le_bytes(raw.subrange(16, 18)),
-                machine: spec_u16_from_le_bytes(raw.subrange(18, 20)),
-                os_abi: raw[7], abi_version: raw[8],
-                version: spec_u32_from_le_bytes(raw.subrange(20, 24)),
-            },
-        },
-    }
+    candidate_fields!(wire_value, raw, data, data.size())
 }
 
 spec fn supported(ident: Ident) -> bool {
@@ -120,27 +150,7 @@ fn observed_header<'a, R: Image<'a>>(data: R, bytes: &[u8], size: u64) -> (r: Ca
     requires bytes@ == data.image().take(64), bytes.len() == 64, size == data.size(),
     ensures r == candidate(data),
 {
-    let header = Header {
-        e_phoff: u64::from_le_bytes(word(bytes, 32)),
-        e_shoff: u64::from_le_bytes(word(bytes, 40)),
-        e_phentsize: u16::from_le_bytes(word(bytes, 54)),
-        e_phnum: u16::from_le_bytes(word(bytes, 56)),
-        e_shentsize: u16::from_le_bytes(word(bytes, 58)),
-        e_shnum: u16::from_le_bytes(word(bytes, 60)),
-        e_shstrndx: u16::from_le_bytes(word(bytes, 62)),
-    };
-    Candidate {
-        ident: Ident { magic: u32::from_le_bytes(word(bytes, 0)), class: bytes[4], data: bytes[5], version: bytes[6] },
-        observed: Identified {
-            declared: Declared { file_size: size, header_size: u16::from_le_bytes(word(bytes, 52)) as u64,
-                section_offset: header.e_shoff, direct_sections: header.e_shnum, program_offset: header.e_phoff },
-            source: WireTables { header, data },
-            version: ElfHeaderVersion {
-                file_type: u16::from_le_bytes(word(bytes, 16)), machine: u16::from_le_bytes(word(bytes, 18)),
-                os_abi: bytes[7], abi_version: bytes[8], version: u32::from_le_bytes(word(bytes, 20)),
-            },
-        },
-    }
+    candidate_fields!(read_value, bytes, data, size)
 }
 
 struct HeaderRead<R> { image: R }
@@ -159,7 +169,7 @@ impl<R: wire::Reader> HeaderRead<R> {
             header_reply(Ok(candidate(self.image)), r, final(state).terminal()),
     {
         proof { wire::request_bound(&candidate(self.image).observed.source); }
-        let reader = Positioned::<_, 64>(Raw { source: self.image, allowed: Ghost(allowed(self.image)) });
+        let reader = Positioned::<_, 64>(Scoped { source: self.image, allowed: Ghost(allowed(self.image)) });
         let reply = reader.read_at(at, state);
         let header = reply?;
         proof { assert(header.bytes@ =~= self.image.image().take(64)); }
@@ -415,34 +425,6 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
     }
 }
 
-// Pinned parser and live cache share a descriptor and allocator history.
-// The stable image supplies the request shape; the native cache supplies the
-// ordered prefix and any terminal error that ended it.
-fn admitted_file<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator>(
-    data: FileImage<'a,C,R,D,A>, state: &mut FileState<D,A>,
-    visit:&mut Ghost<Option<table_driver::PolicyVisit>>,
-) -> (r: Result<Tables<'a, WireRow>, Error>)
-    requires data.ready(allowed(data),old(state)), old(state).calls@ == Seq::empty(),
-        old(state).error@ is None, old(visit)@ is None,
-    ensures final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls(),final(state).terminal()),
-        admission_effect(data,r,final(state).calls@,final(state).terminal()),
-        data.ready(allowed(data),final(state)),
-        wire::trace_law(&candidate(data).observed.source, final(state).calls@, final(state).terminal()),
-        ({
-            let loads = history::load_requests(final(state).cache@@.blocks,final(state).terminal());
-            loads.len() <= cache::SLOTS && (final(state).terminal() matches Some((key,_)) ==>
-                loads.len() > 0 && loads.last() == key)
-        }),
-        r matches Ok(t) ==> wire::from_image(data.image(),candidate(data).observed.source.header,data,t),
-{
-    let result = admitted_image(data,state,visit);
-    proof {
-        wire::request_bound(&candidate(data).observed.source);
-        history::bounded_prefix(data.image(),allowed(data),state.calls@,state.error@ is Some);
-    }
-    result
-}
-
 // Interpret the actual admitted tables before the editor starts its payload effects.
 fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator,
     E: sections::Edits<Error = Error>>(
@@ -458,11 +440,20 @@ fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator,
         &&& admission_effect(data,metadata@,final(state).calls@,final(state).terminal())
         &&& final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls@,final(state).terminal())
         &&& data.ready(allowed(data),final(state))
+        &&& wire::trace_law(&candidate(data).observed.source,final(state).calls(),final(state).terminal())
+        &&& history::load_requests(final(state).cache@@.blocks,final(state).terminal()).len() <= cache::SLOTS
+        &&& final(state).terminal() matches Some((key,_)) ==>
+            history::load_requests(final(state).cache@@.blocks,final(state).terminal()).last() == key
+        &&& metadata@ matches Ok(t) ==> wire::from_image(data.image(),candidate(data).observed.source.header,data,t)
         &&& sections::edited(old(io),final(io),planned,result)
         &&& metadata@ matches Err(error) ==> result == Err(error) && *final(io) == *old(io)
     }),
 {
-    let tables = admitted_file(data,state,visit);
+    let tables = admitted_image(data,state,visit);
+    proof {
+        wire::request_bound(&candidate(data).observed.source);
+        history::bounded_prefix(data.image(),allowed(data),state.calls@,state.error@ is Some);
+    }
     let ghost observed = tables;
     let plan = editor::prepare(&*io,name,tables);
     let result = sections::edit(io,plan);
