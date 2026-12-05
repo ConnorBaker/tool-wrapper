@@ -41,8 +41,6 @@ proof_trait! {
     trait Source {
         spec {
             spec fn image(&self) -> Seq<u8>;
-            spec fn object_tables(&self) -> Result<Tables<'_, Self::Raw>,Self::Error>;
-            spec fn fresh(cache: &Self::Cache) -> bool;
             spec fn diagnostic(fault: Fault) -> Self::Error;
             spec fn allocation_error() -> Self::Error;
             // A fresh oracle per edit. Each type has one append-only vector;
@@ -50,13 +48,6 @@ proof_trait! {
             spec fn budget<T>(&self) -> nat;
         }
         type Error;
-        type Raw: ObjectRow;
-        type Cache;
-        fn cache(&self) -> (c: Self::Cache) { ensures Self::fresh(&c), }
-        fn tables<'a>(&'a self, cache: &'a mut Self::Cache) -> (r: Result<Tables<'a,Self::Raw>,Self::Error>) {
-            requires Self::fresh(old(cache)),
-            ensures r == self.object_tables(),
-        }
         fn size(&self) -> (len: u64) { ensures len == self.image().len(), }
         fn error(&self, fault: Fault) -> (e: Self::Error) { ensures e == Self::diagnostic(fault), }
         fn reserve<T>(&self, items: &mut Vec<T>) -> (r: Result<(), Self::Error>) {
@@ -122,8 +113,10 @@ verus! {
         rows.take(n as int).filter_map(|r| selection(r))
     }
 
-    pub(super) open spec fn layout<S: Source>(source: &S, target: Seq<u8>) -> Result<LayoutView, S::Error> {
-        match source.object_tables() {
+    pub(super) open spec fn layout<S: Source, R: ObjectRow>(source: &S, target: Seq<u8>,
+        admitted: Result<Tables<'_, R>, S::Error>,
+    ) -> Result<LayoutView, S::Error> {
+        match admitted {
             Err(e) => Err(e),
             Ok(t) => match t.project(source,target,t.rows.len() as nat) {
                 Err(e) => Err(e),
@@ -132,8 +125,12 @@ verus! {
         }
     }
 
-    pub(super) open spec fn plan<S: Source>(source: &S, target: Seq<u8>) -> Result<Seq<(u64,u64)>, S::Error> {
-        match layout(source,target) {
+    pub(super) open spec fn layout_result<E>(projected: Result<Layout,E>) -> Result<LayoutView,E> {
+        match projected { Err(e) => Err(e), Ok(l) => Ok(l@) }
+    }
+
+    pub(super) open spec fn plan<S: Source>(source: &S, projected: Result<LayoutView,S::Error>) -> Result<Seq<(u64,u64)>, S::Error> {
+        match projected {
             Err(e) => Err(e),
             Ok(l) => match l.rejection(source) { Some(e) => Err(e), None => Ok(l.ranges()) },
         }
@@ -167,29 +164,29 @@ verus! {
     }
 }
 
-/// Drop the bounded metadata cache as soon as the typed rows have been projected.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures layout(source,target@) == match r { Err(e) => Err(e), Ok(l) => Ok(l@) },
+    ensures layout_result(r) == layout(source,target@,admitted),
 ))]
-pub(super) fn load<S: Source>(source: &S, target: &[u8]) -> Result<Layout, S::Error> {
-    let mut cache = source.cache();
-    let table = source.tables(&mut cache)?;
-    project(source, target, table)
+pub(super) fn prepare<S: Source, R: ObjectRow>(
+    source: &S,
+    target: &[u8],
+    admitted: Result<Tables<'_, R>, S::Error>,
+) -> Result<Layout, S::Error> {
+    project(source, target, admitted?)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires source.object_tables() == Ok(table),
-    ensures layout(source,target@) == match r { Err(e) => Err(e), Ok(l) => Ok(l@) },
+    ensures layout_result(r) == layout(source,target@,Ok(table)),
 ))]
-pub(super) fn project<S: Source>(
+pub(super) fn project<S: Source, R: ObjectRow>(
     source: &S,
     target: &[u8],
-    table: Tables<'_, S::Raw>,
+    table: Tables<'_, R>,
 ) -> Result<Layout, S::Error> {
     let mut sections = Vec::new();
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant source.object_tables() == Ok(table), i <= table.rows.len(),
+        invariant i <= table.rows.len(),
             table.project(source,target@,i as nat) == Ok(sections@),
         decreases table.rows.len() - i,
     ))]

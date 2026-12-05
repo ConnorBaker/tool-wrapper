@@ -429,18 +429,27 @@ physical reads succeed. Verus checks that every actual run follows this
 sequence through its first structural rejection or actual failed miss. If
 it fails on a load, the last logical request has the last physical load's
 coordinates and the returned error has that load's original cause. Section
-zero can fail before the containing section table is ever requested. The
-theorem makes no prediction about unused intervals or future replies. The
-Linux fixtures check this case with injected failures on overlapping layouts.
+zero can fail before the containing section table is requested. The Linux
+fixtures check this case with injected failures on overlapping layouts. The
+chronological cache schedule derives the ordered loads and retained keys
+from that prefix alone. It proves the capacity bound for any allowed set of
+intervals. The version-predicate observation records its exact fields,
+returned decision and preceding header request. The observation is absent
+when admission skips the predicate.
 [Phase refinement](../src/artifact/table_driver.rs) · [Live composition](../proof/elf_wire_admission.rs) · [Positioned fixture](../nix/tests/producer_effects.py)
 
 The model uses a stable descriptor image and allows any returning histories
 that meet the allocator and positioned syscall contracts. It records the
 finite observed prefix, following the separation of requests and effects
-formalized by interaction trees. Native `OnceCell` ownership and typed
-reference identity remain open. The metadata proof ends at table admission.
-The public planner and editor proofs start from its decoded observations.
-[Exact effects](../proof/elf_exact_read.rs) · [Interaction trees](https://arxiv.org/abs/1906.00046)
+formalized by interaction trees. The composition passes the actual tables
+or error from admission to the production layout planner and payload driver,
+using the same initial byte image for both effect adapters. Metadata
+rejection returns that error and leaves the payload adapter unchanged.
+Replacing the admission error or attempting a payload read after rejection
+each fails a postcondition.
+Native `OnceCell` ownership, typed reference identity, and refinement of the
+two native adapters to the shared image remain open.
+[Editor composition](../proof/elf_wire_admission.rs) · [Exact effects](../proof/elf_exact_read.rs) · [Interaction trees](https://arxiv.org/abs/1906.00046)
 
 A separate Verus experiment interpreted Rust 1.100's `OnceCell`
 initialization branches over a single-assignment `PCell`. It checked that
@@ -491,7 +500,7 @@ Linux `pread64` result contract. The native raw pointer, libc dispatch and
 kernel byte transfer remain outside the proof.
 [Pinned Rust adapter](https://github.com/rust-lang/rust/blob/1.100.0/library/std/src/sys/fd/unix.rs#L192-L202) · [Linux pread contract](https://man7.org/linux/man-pages/man2/pread.2.html)
 
-Kani now calls the public editor on every byte string of length zero through 130 and proves it rejects before projecting rows or invoking the callback, preserving the input. A native 131-byte input reaches the editor for an empty matching section. This is a sharp lower bound for this editor. A second native public check makes 131,072 calls on one fixed layout with a nonempty selected section. It exhausts every original byte, replacement byte and callback decision and compares the whole image and returned result each time. [Public editor regressions](../src/tests.rs) The symbolically sized table family above exercises the shipping decoder with a specific layout. Error paths for arbitrary complete file layouts remain open. The maintained public-driver proof starts with typed tables and per-row observations. [Public driver](../src/artifact/sections.rs)
+Kani now calls the public editor on every byte string of length zero through 130 and proves it rejects before projecting rows or invoking the callback, preserving the input. A native 131-byte input reaches the editor for an empty matching section. This is a sharp lower bound for this editor. A second native public check makes 131,072 calls on one fixed layout with a nonempty selected section. It exhausts every original byte, replacement byte and callback decision and compares the whole image and returned result each time. [Public editor regressions](../src/tests.rs) The symbolically sized table family above exercises the shipping decoder with a specific layout. The all-images proof connects actual admission and the payload driver under the adapter contracts above. Verifying those contracts on the live native descriptor remains open. [Public driver](../src/artifact/sections.rs)
 
 The archive harnesses exercise the pinned `object` reader with an inline
 name and a two-entry GNU name table. On the table family they pass the

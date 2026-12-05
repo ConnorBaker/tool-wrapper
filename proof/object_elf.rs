@@ -1075,10 +1075,10 @@ fn native_tables_from_symbolic_sized_image() {
 
 // The public editor calls project immediately after the pinned reader succeeds.
 // A reachable replacement would itself fail model checking.
-fn impossible_tables<S: super::elf::Source>(
+fn impossible_tables<S: super::elf::Source, R: super::elf::ObjectRow>(
     _: &S,
     _: &[u8],
-    _: super::elf::Tables<'_, S::Raw>,
+    _: super::elf::Tables<'_, R>,
 ) -> Result<super::elf::Layout, S::Error> {
     panic!("impossible section tables reached projection")
 }

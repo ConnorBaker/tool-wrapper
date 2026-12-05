@@ -305,19 +305,17 @@ pub fn edit_elf_sections_with_versions(
     update: impl FnMut(&mut [u8]) -> bool,
 ) -> io::Result<bool> {
     output.check_edit_mode()?;
-    sections::edit(
-        &mut SectionEditor {
-            output,
-            accept_additional_version,
-            update,
-        },
-        name,
-    )
+    let mut editor = SectionEditor { output, update };
+    let layout = {
+        let cache = object_elf::Cache::default();
+        let tables = object_elf::tables(editor.output, &cache, accept_additional_version);
+        elf::prepare(&editor, name, tables)
+    };
+    sections::edit(&mut editor, layout)
 }
 
 struct SectionEditor<'a, 'b, F> {
     output: &'a mut Artifact<'b>,
-    accept_additional_version: fn(ElfHeaderVersion) -> bool,
     update: F,
 }
 
@@ -341,17 +339,6 @@ fn malformed_elf() -> io::Error {
 
 impl<F> elf::Source for SectionEditor<'_, '_, F> {
     type Error = io::Error;
-    type Raw = object::elf::SectionHeader64<object::LittleEndian>;
-    type Cache = object_elf::Cache;
-
-    fn cache(&self) -> Self::Cache {
-        Self::Cache::default()
-    }
-
-    fn tables<'a>(&'a self, cache: &'a mut Self::Cache) -> io::Result<elf::Tables<'a, Self::Raw>> {
-        object_elf::tables(self.output, cache, self.accept_additional_version)
-    }
-
     fn size(&self) -> u64 {
         self.output.size()
     }

@@ -95,37 +95,49 @@ proof_trait! {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).visits().len() == 0, old(io).payload() is Ready,
-    ensures edit_image(old(io).image(), final(io).image(), final(io).visits(),
-            final(io).visits().len() - (if final(io).payload() is WriteFailed { 1int } else { 0int })),
-        match final(io).payload() {
-            Payload::WriteFailed(e) => r == Err(e) && final(io).visits().len() > 0 && final(io).visits().last().selected &&
-                (old(io).buffered() ==> exists|n:int| #[trigger] prefix_at(final(io).image(),final(io).visits().last(),n)),
+verus! {
+    pub(super) open spec fn edited<E: Edits>(before: &E, after: &E,
+        plan: Result<Seq<(u64,u64)>, E::Error>, r: Result<bool,E::Error>,
+    ) -> bool {
+        &&& edit_image(before.image(), after.image(), after.visits(),
+            after.visits().len() - (if after.payload() is WriteFailed { 1int } else { 0int }))
+        &&& match after.payload() {
+            Payload::WriteFailed(e) => r == Err(e) && after.visits().len() > 0 && after.visits().last().selected &&
+                (before.buffered() ==> exists|n:int| #[trigger] prefix_at(after.image(),after.visits().last(),n)),
             Payload::ReadFailed(_,_,e) => r == Err(e),
             Payload::Ready => true,
             _ => false,
-        },
-        match elf::plan(old(io),name@) {
-            Err(e) => r == Err(e) && *final(io) == *old(io),
+        }
+        &&& match plan {
+            Err(e) => r == Err(e) && *after == *before,
             Ok(ranges) => {
-                let n = final(io).visits().len();
-                &&& follows(final(io).visits(),ranges)
-                &&& final(io).payload() matches Payload::ReadFailed(at,len,_) ==> n < ranges.len() && ranges[n as int] == (at,len)
+                let n = after.visits().len();
+                &&& follows(after.visits(),ranges)
+                &&& after.payload() matches Payload::ReadFailed(at,len,_) ==> n < ranges.len() && ranges[n as int] == (at,len)
                 &&& r matches Ok(changed) ==> n == ranges.len() &&
-                    changed == any_approved(final(io).visits())
-                &&& (r is Ok) == (final(io).payload() is Ready)
-                &&& old(io).payload_io_available() ==> r is Ok
-            },
-        },
+                    changed == any_approved(after.visits())
+                &&& (r is Ok) == (after.payload() is Ready)
+                &&& before.payload_io_available() ==> r is Ok
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(io).visits().len() == 0, old(io).payload() is Ready,
+    ensures edited(old(io), final(io), elf::plan(old(io),elf::layout_result(projected)), r),
 ))]
-pub(super) fn edit<E: Edits>(io: &mut E, name: &[u8]) -> Result<bool, E::Error> {
-    let layout = elf::load(io, name)?;
+pub(super) fn edit<E: Edits>(
+    io: &mut E,
+    projected: Result<elf::Layout, E::Error>,
+) -> Result<bool, E::Error> {
+    let layout = projected?;
     let ranges = elf::editable_ranges(io, &layout)?;
     let mut i = 0;
     let mut changed = false;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant elf::plan(old(io),name@) == Ok(ranges@), elf::within(ranges@,old(io).image().len()),
+        invariant elf::plan(old(io),elf::layout_result(projected)) == Ok(ranges@),
+            layout@.rejection(old(io)) is None, layout@.ranges() == ranges@, elf::within(ranges@,old(io).image().len()),
             io.payload() is Ready, io.buffered() == old(io).buffered(),
             edit_image(old(io).image(), io.image(), io.visits(), i as int), old(io).payload_io_available() ==> io.payload_io_available(),
             i == io.visits().len(), follows(io.visits(), ranges@),
@@ -146,7 +158,7 @@ pub(super) fn edit<E: Edits>(io: &mut E, name: &[u8]) -> Result<bool, E::Error> 
         } else {
             Ok(())
         };
-        proof! { elf::callbacks::after_section(old(io), name@, ranges@, before, io.image(), io.visits(), io.buffered(), written); }
+        proof! { elf::callbacks::after_section(old(io), layout@, ranges@, before, io.image(), io.visits(), io.buffered(), written); }
         written?;
         changed |= edit;
         i += 1;

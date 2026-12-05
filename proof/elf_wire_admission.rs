@@ -1,7 +1,7 @@
 //! Refine the version and table driver from the pinned ELF64 header read.
 
 use crate::{
-    elf::Tables,
+    elf::{self as editor, Tables},
     elf_exact_read as exact,
     elf_typed_reads::Positioned,
     elf_wire_rows::{WireRow, word},
@@ -13,6 +13,7 @@ use crate::{
         self as cache, CacheState, Slot,
         history::{self, ReadFailure},
     },
+    sections,
     table_driver::{
         self, Declared, ElfHeaderVersion, Identified, Rejection, Request, Source, Start, Terminal,
         Trace,
@@ -102,11 +103,13 @@ trait Image<'a>: wire::Views<'a> {
 
     fn length(self) -> (r: u64) ensures r == self.size();
 
-    fn policy(self, fields: ElfHeaderVersion) -> (r: bool)
+    fn policy(self, fields: ElfHeaderVersion, before:Ghost<Seq<Request>>,
+        visit:&mut Ghost<Option<table_driver::PolicyVisit>>) -> (r: bool)
         requires self.size() >= 64, supported(candidate(self).ident),
             fields == candidate(self).observed.version,
-            fields.version > 1,
-        ensures r == self.accepts(fields);
+            fields.version > 1, old(visit)@ is None, before@ == seq![(0u64,64u64)],
+        ensures r == self.accepts(fields),
+            final(visit)@ == Some(table_driver::PolicyVisit { fields, accepted:r, before:before@ });
 }
 
 trait AdmissionImage<'a>: Image<'a> + Slices<'a> {}
@@ -224,7 +227,9 @@ impl<'a, R: AdmissionImage<'a>> Start<'a> for Initial<R> {
         Ok(h.observed)
     }
 
-    fn allows(self, fields: ElfHeaderVersion) -> bool { self.data.policy(fields) }
+    fn allows(self, fields: ElfHeaderVersion, state:&R::State, visit:&mut Ghost<Option<table_driver::PolicyVisit>>) -> bool {
+        self.data.policy(fields,Ghost(state.calls()),visit)
+    }
 
     fn reject(fault: Rejection) -> Error {
         match fault {
@@ -242,10 +247,12 @@ spec fn admission_effect<'a, R: AdmissionImage<'a>>(
         result, calls, terminal, |error: Error| wire::read_failure(error))
 }
 
-fn admitted_image<'a, R: AdmissionImage<'a>>(data: R, state: &mut R::State) -> (r: Result<Tables<'a, WireRow>, Error>)
+fn admitted_image<'a, R: AdmissionImage<'a>>(data: R, state: &mut R::State,
+    visit:&mut Ghost<Option<table_driver::PolicyVisit>>) -> (r: Result<Tables<'a, WireRow>, Error>)
     requires data.size() == data.image().len(), (Initial { data }).ready(old(state)),
-        old(state).calls() == Seq::empty(), old(state).terminal() is None,
-    ensures admission_effect(data, r, final(state).calls(), final(state).terminal()),
+        old(state).calls() == Seq::empty(), old(state).terminal() is None, old(visit)@ is None,
+    ensures final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls(),final(state).terminal()),
+        admission_effect(data, r, final(state).calls(), final(state).terminal()),
         (Initial { data }).ready(final(state)),
         wire::trace_law(&candidate(data).observed.source, final(state).calls(), final(state).terminal()),
         r matches Ok(t) ==> data.size() >= 64 &&
@@ -254,7 +261,7 @@ fn admitted_image<'a, R: AdmissionImage<'a>>(data: R, state: &mut R::State) -> (
                 candidate(data).observed.version.version > 1 && data.accepts(candidate(data).observed.version)) &&
             wire::from_image(data.image(), candidate(data).observed.source.header, data, t),
 {
-    let result = table_driver::admit(Initial { data }, state);
+    let result = table_driver::admit(Initial { data }, state, visit);
     proof {
         let candidate = candidate(data);
         let h = candidate.observed;
@@ -313,25 +320,6 @@ spec fn effect<D: exact::Reader,A: exact::Allocator>(
             outcome(reply) == error
 }
 
-// Successful earlier demands determine which blocks are present when the
-// final demand is issued. Only that demand can supply a terminal failure.
-spec fn retained_prefix(image: Seq<u8>, calls: Seq<Request>, terminal: Terminal)
-    -> (Seq<cache::Block>, Seq<Request>)
-    decreases calls.len(),
-{
-    if calls.len() == 0 { (Seq::empty(), Seq::empty()) }
-    else {
-        let (at,n) = calls.last();
-        let (kept,loads) = retained_prefix(image,calls.drop_last(),None);
-        if n > 0 && at + n <= image.len() && cache::misses(kept,kept.len() as int,at,n) {
-            let after = if terminal is None {
-                kept.push((at,image.subrange(at as int, at+n)))
-            } else { kept };
-            (after, loads.push((at,n)))
-        } else { (kept,loads) }
-    }
-}
-
 spec fn load_error(terminal: Terminal, i: int, count: nat) -> Option<ReadFailure> {
     match terminal {
         Some((_,error)) if i + 1 == count => Some(error),
@@ -351,19 +339,11 @@ impl<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator> wire::Rea
         &&& state.io.0.permitted_calls() == self.origin@.0.permitted_calls()
         &&& state.io.1.permitted_reservations() == self.origin@.1.permitted_reservations()
         &&& allowed.len() <= self.slots.len()
-        &&& cache.loads.len() <= allowed.len()
         &&& cache::owns(self.slots@,cache)
-        &&& history::valid(self.image(),cache.blocks,allowed)
-        &&& (cache.blocks,cache.loads) == retained_prefix(self.image(),state.calls@,state.terminal@)
-        &&& match state.terminal@ {
-            Some((key,_)) => {
-                &&& cache.loads.len() > 0 && state.calls@.len() > 0
-                &&& cache.loads.last() == key && state.calls@.last() == key
-                &&& history::keys(cache.blocks) == cache.loads.drop_last()
-                &&& cache::misses(cache.blocks,cache.blocks.len() as int,key.0,key.1)
-            },
-            None => history::keys(cache.blocks) == cache.loads,
-        }
+        &&& forall|i:int| 0 <= i < state.calls@.len() ==> allowed.contains(#[trigger] state.calls@[i])
+        &&& (cache.blocks,cache.loads) == history::schedule(self.image(),state.calls@,state.terminal@ is Some)
+        &&& state.terminal@ matches Some((key,_)) ==>
+            state.calls@.last() == key && history::may_fail(self.image(),state.calls@)
         &&& steps.len() == cache.loads.len() + 1
         &&& steps.first() == self.origin@ && steps.last() == state.io
         &&& forall|i:int| 0 <= i < cache.loads.len() ==>
@@ -384,7 +364,10 @@ impl<'a,C,R: Image<'a>,D,A> wire::Views<'a> for FileImage<'a,C,R,D,A> {
 impl<'a,C,R: Image<'a>,D,A> Image<'a> for FileImage<'a,C,R,D,A> {
     closed spec fn accepts(self, fields: ElfHeaderVersion) -> bool { self.source.accepts(fields) }
     fn length(self) -> u64 { self.source.length() }
-    fn policy(self, fields: ElfHeaderVersion) -> bool { self.source.policy(fields) }
+    fn policy(self, fields: ElfHeaderVersion, before:Ghost<Seq<Request>>,
+        visit:&mut Ghost<Option<table_driver::PolicyVisit>>) -> bool {
+        self.source.policy(fields,before,visit)
+    }
 }
 
 impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> for FileImage<'a,C,R,D,A> {
@@ -397,6 +380,7 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
         let ghost cold = cache::misses(kept,kept.len() as int,at,n);
         let ghost fetch = in_bounds && n > 0 && cold;
         proof {
+            history::bounded_prefix(self.image(),allowed@,before.calls@,false);
             if fetch { history::room(self.image(),kept,allowed@,at,n); }
         }
         // Observe a failure only at the enabled native load.
@@ -412,10 +396,6 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
         proof {
             let after = state.cache@@;
             if fetch {
-                if let Ok(part) = reply {
-                    history::keep(self.image(),kept,allowed@,at,n,part@);
-                    assert(history::keys(after.blocks) =~= loads.push((at,n)));
-                }
                 assert(after.loads =~= loads.push((at,n)));
                 assert(after.loads.drop_last() =~= loads);
                 assert(after.loads.last() == (at,n));
@@ -455,7 +435,10 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
         state.terminal = Ghost(terminal);
         proof {
             assert(state.calls@.drop_last() =~= before.calls@);
-            assert(retained_prefix(self.image(),state.calls@,terminal) == (state.cache@@.blocks,state.cache@@.loads));
+            assert forall|i:int| 0 <= i < state.calls@.len() implies allowed@.contains(#[trigger] state.calls@[i]) by {
+                if i < before.calls@.len() { assert(state.calls@[i] == before.calls@[i]); }
+            }
+            assert(history::schedule(self.image(),state.calls@,terminal is Some) == (state.cache@@.blocks,state.cache@@.loads));
         }
         match (reply,pending) {
             (Ok(part),_) => Ok(part),
@@ -470,10 +453,12 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
 // ordered prefix and any terminal error that ended it.
 fn admitted_file<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator>(
     data: FileImage<'a,C,R,D,A>, state: &mut FileState<D,A>,
+    visit:&mut Ghost<Option<table_driver::PolicyVisit>>,
 ) -> (r: Result<Tables<'a, WireRow>, Error>)
     requires data.ready(allowed(data),old(state)), old(state).calls@ == Seq::empty(),
-        old(state).terminal@ is None,
-    ensures admission_effect(data,r,final(state).calls@,final(state).terminal@),
+        old(state).terminal@ is None, old(visit)@ is None,
+    ensures final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls(),final(state).terminal()),
+        admission_effect(data,r,final(state).calls@,final(state).terminal@),
         data.ready(allowed(data),final(state)),
         wire::trace_law(&candidate(data).observed.source, final(state).calls@, final(state).terminal@),
         final(state).cache@@.loads.len() <= cache::SLOTS,
@@ -481,9 +466,38 @@ fn admitted_file<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator>(
             final(state).cache@@.loads.len() > 0 && final(state).cache@@.loads.last() == key,
         r matches Ok(t) ==> wire::from_image(data.image(),candidate(data).observed.source.header,data,t),
 {
-    let result = admitted_image(data,state);
-    proof { wire::request_bound(&candidate(data).observed.source); }
+    let result = admitted_image(data,state,visit);
+    proof {
+        wire::request_bound(&candidate(data).observed.source);
+        history::bounded_prefix(data.image(),allowed(data),state.calls@,state.terminal@ is Some);
+    }
     result
+}
+
+// Interpret the actual admitted tables before the editor starts its payload effects.
+fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator,
+    E: sections::Edits<Error = Error>>(
+    data: FileImage<'a, C, R, D, A>, state: &mut FileState<D, A>, io: &mut E, name: &[u8],
+    visit: &mut Ghost<Option<table_driver::PolicyVisit>>,
+) -> (run: (Result<bool,Error>, Ghost<Result<Tables<'a,WireRow>,Error>>))
+    requires data.ready(allowed(data),old(state)), old(state).calls@ == Seq::empty(),
+        old(state).terminal@ is None, old(io).image() == data.image(),
+        old(io).visits().len() == 0, old(io).payload() is Ready, old(visit)@ is None,
+    ensures ({
+        let (result, metadata) = run;
+        let planned = editor::plan(old(io),editor::layout(old(io),name@,metadata@));
+        &&& admission_effect(data,metadata@,final(state).calls@,final(state).terminal@)
+        &&& final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls@,final(state).terminal@)
+        &&& data.ready(allowed(data),final(state))
+        &&& sections::edited(old(io),final(io),planned,result)
+        &&& metadata@ matches Err(error) ==> result == Err(error) && *final(io) == *old(io)
+    }),
+{
+    let tables = admitted_file(data,state,visit);
+    let ghost observed = tables;
+    let layout = editor::prepare(&*io,name,tables);
+    let result = sections::edit(io,layout);
+    (result,Ghost(observed))
 }
 
 }

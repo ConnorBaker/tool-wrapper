@@ -55,10 +55,16 @@ proof_trait! {
                     final(state).calls(), final(state).terminal(), |e| Self::Observed::read_failure(e)),
                 r matches Ok(h) ==> h.source.ready(final(state)),
         }
-        fn allows(self, fields: ElfHeaderVersion) -> (r: bool) {
+        fn allows(self, fields: ElfHeaderVersion,
+            #[cfg(verus_keep_ghost)] state: &<Self::Observed as Source<'a>>::State,
+            #[cfg(verus_keep_ghost)] visit: &mut Ghost<Option<PolicyVisit>>,
+        ) -> (r: bool) {
             requires self.size() >= 64, fields.version > 1,
                 self.identified() matches Ok(h) && fields == h.version,
+                state.calls() == seq![(0u64,64u64)], state.terminal() is None,
+                old(visit)@ is None,
             ensures r == self.policy(fields),
+                final(visit)@ == Some(PolicyVisit { fields, accepted:r, before:state.calls() }),
         }
         fn reject(fault: Rejection) -> (r: Self::Error) {
             ensures r == Self::diagnostic(fault),
@@ -69,6 +75,22 @@ proof_trait! {
 type ObservedTables<'a, S> = Tables<'a, <<S as Start<'a>>::Observed as Source<'a>>::Raw>;
 
 verus! {
+
+pub(super) struct PolicyVisit {
+    pub fields: ElfHeaderVersion,
+    pub accepted: bool,
+    pub before: Seq<Request>,
+}
+
+pub(super) open spec fn policy_visit<'a,S:Start<'a>>(start:S, calls:Seq<Request>, terminal:Terminal)
+    -> Option<PolicyVisit> {
+    if start.size() < 64 || (calls.len() == 1 && terminal is Some) { None }
+    else if let Ok(h) = start.identified() {
+        if h.version.version > 1 {
+            Some(PolicyVisit { fields:h.version, accepted:start.policy(h.version), before:seq![(0u64,64u64)] })
+        } else { None }
+    } else { None }
+}
 
 pub(super) open spec fn admission<'a, S: Start<'a>>(start: S) -> Result<ObservedTables<'a, S>, S::Error> {
     if start.size() < 64 { Err(S::diagnostic(Rejection::Malformed)) }
@@ -96,12 +118,15 @@ pub(super) open spec fn admission_reads<'a, S: Start<'a>>(start: S) -> Seq<Reque
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires start.ready(old(state)), old(state).calls() == Seq::empty(), old(state).terminal() is None,
-    ensures start.ready(final(state)), refines(admission(start), admission_reads(start), r,
+        old(visit)@ is None,
+    ensures start.ready(final(state)), final(visit)@ == policy_visit(start,final(state).calls(),final(state).terminal()),
+        refines(admission(start), admission_reads(start), r,
         final(state).calls(), final(state).terminal(), |e| S::Observed::read_failure(e)),
 ))]
 pub(super) fn admit<'a, S: Start<'a>>(
     start: S,
     #[cfg(verus_keep_ghost)] state: &mut <S::Observed as Source<'a>>::State,
+    #[cfg(verus_keep_ghost)] visit: &mut Ghost<Option<PolicyVisit>>,
 ) -> Result<ObservedTables<'a, S>, S::Error> {
     if start.length() < 64 {
         return Err(S::reject(Rejection::Malformed));
@@ -115,7 +140,15 @@ pub(super) fn admit<'a, S: Start<'a>>(
         return Err(S::reject(Rejection::Malformed));
     }
     proof_decl! { let ghost initial = start; }
-    if version.version != 1 && !start.allows(version) {
+    if version.version != 1
+        && !start.allows(
+            version,
+            #[cfg(verus_keep_ghost)]
+            state,
+            #[cfg(verus_keep_ghost)]
+            visit,
+        )
+    {
         return Err(S::reject(Rejection::UnsupportedVersion));
     }
     proof_decl! { let ghost header_calls = state.calls(); }

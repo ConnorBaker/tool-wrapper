@@ -1,7 +1,7 @@
 //! Relate each callback to its section's bytes in the image at entry.
 
 use super::super::sections::{Visit, approved, edit_image, follows, prefix_at};
-use super::{Section, Source, layout, plan, selected, selection, within};
+use super::{LayoutView, Section, Source, selected, selection, within};
 use crate::file_bytes::{located, overwrite, positioned_write};
 use vstd::prelude::*;
 
@@ -23,20 +23,19 @@ verus! {
         }
     }
 
-    proof fn disjoint_targets<S: Source>(source: &S, name: Seq<u8>, ranges: Seq<(u64, u64)>, i: int, j: int)
-        requires plan(source, name) == Ok(ranges), 0 <= i < j < ranges.len(), ranges[i].1 > 0, ranges[j].1 > 0,
+    proof fn disjoint_targets<S: Source>(source: &S, layout: LayoutView, ranges: Seq<(u64, u64)>, i: int, j: int)
+        requires layout.rejection(source) is None, layout.ranges() == ranges, 0 <= i < j < ranges.len(), ranges[i].1 > 0, ranges[j].1 > 0,
         ensures ranges[i].0 as int + ranges[i].1 <= ranges[j].0 || ranges[j].0 as int + ranges[j].1 <= ranges[i].0,
     {
-        let layout = layout(source, name)->Ok_0;
         let left = selected_row(layout.sections, layout.sections.len(), i);
         let right = selected_row(layout.sections, layout.sections.len(), j);
         layout.distinct_sections(source, left, right);
     }
 
-    pub(crate) proof fn after_section<S: Source>(source: &S, name: Seq<u8>, ranges: Seq<(u64,u64)>,
+    pub(crate) proof fn after_section<S: Source>(source: &S, layout: LayoutView, ranges: Seq<(u64,u64)>,
         before: Seq<u8>, after: Seq<u8>, visits: Seq<Visit>, buffered: bool, written: Result<(), S::Error>)
         requires
-            plan(source,name) == Ok(ranges), within(ranges,source.image().len()), follows(visits,ranges), visits.len() > 0,
+            layout.rejection(source) is None, layout.ranges() == ranges, within(ranges,source.image().len()), follows(visits,ranges), visits.len() > 0,
             edit_image(source.image(),before,visits.drop_last(),visits.len() - 1),
             located(before,visits.last().offset as int,visits.last().before),
             if visits.last().selected {
@@ -58,7 +57,7 @@ verus! {
             let p = last.offset + k;
             if approved(earlier,p) {
                 let i = choose|i:int| 0 <= i < n && (#[trigger] earlier[i]).selected && earlier[i].offset <= p < earlier[i].offset + earlier[i].after.len();
-                disjoint_targets(source,name,ranges,i,n);
+                disjoint_targets(source,layout,ranges,i,n);
             }
         }
         assert(last.before =~= source.image().subrange(last.offset as int,last.offset as int + last.before.len()));
@@ -78,7 +77,7 @@ verus! {
             if i < n {
                 assert(earlier[i] == visits[i]);
                 assert(before[p] == earlier[i].after[k]);
-                if last.after.len() > 0 { disjoint_targets(source,name,ranges,i,n); }
+                if last.after.len() > 0 { disjoint_targets(source,layout,ranges,i,n); }
                 assert(after[p] == before[p]);
             } else {
                 assert(i == n && written is Ok);
