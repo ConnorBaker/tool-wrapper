@@ -43,7 +43,10 @@ fn main() -> ExitCode {
         let path = args.next().unwrap();
         match mode.as_bytes() {
             b"elf-edit" => {
-                let file = File::options().read(true).write(true).open(path)?;
+                use std::io::{Seek, SeekFrom};
+
+                let mut file = File::options().read(true).write(true).open(path)?;
+                file.seek(SeekFrom::Start(31))?;
                 let changed = tool_wrapper::artifact::edit_elf_sections(
                     &mut Artifact::file(&file)?,
                     b".edit",
@@ -53,8 +56,9 @@ fn main() -> ExitCode {
                         payload.copy_from_slice(b"new");
                         true
                     },
-                )?;
-                assert!(changed);
+                );
+                assert_eq!(file.stream_position()?, 31);
+                assert!(changed?);
                 Ok(0)
             }
             b"captured-state" => {

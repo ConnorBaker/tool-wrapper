@@ -147,22 +147,28 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
     image[names:names + 7] = b"\0.edit\0"
     image[payload:payload + 3] = b"old"
     updated = image[:payload] + b"new" + image[payload + 3:]
-    operation = re.compile(rf"p(read|write)64\(\d+<{re.escape(str(artifact))}>, .*, (\d+), (\d+)\)")
+    path = re.escape(str(artifact))
+    operation = re.compile(rf"p(read|write)64\((\d+)<{path}>, .*, (\d+), (\d+)\)")
+    opened = re.compile(rf"open(?:at2?)?\(.* = (\d+)<{path}>$")
 
     def run(ordinal=None, error=None):
         artifact.write_bytes(image)
         trace = root / "trace"
-        command = ["strace", "-qq", "-y", "-e", "trace=pread64,pwrite64", "-o", trace]
+        command = ["strace", "-qq", "-y", "-e", "trace=pread64,pwrite64,/^open,close", "-o", trace]
         if ordinal is not None:
             command += ["-e", f"inject=pread64:error={errno.errorcode[error]}:when={ordinal}"]
         result = subprocess.run([*command, editor, "elf-edit", artifact], capture_output=True,
                                 text=True, timeout=10)
+        events = trace.read_text().splitlines()
+        (opened_at, owner), = [(i, m[1]) for i, event in enumerate(events) if (m := opened.match(event))]
+        closed_at, = [i for i, event in enumerate(events) if event.startswith(f"close({owner}<{artifact}>)")]
         ordinals, effects = [], []
         reads = 0
-        for line in trace.read_text().splitlines():
+        for i, line in enumerate(events):
             reads += line.startswith("pread64(")
             if (match := operation.match(line)) is not None:
-                kind, count, offset = match.groups()
+                kind, fd, count, offset = match.groups()
+                assert fd == owner and opened_at < i < closed_at, events
                 effects.append((kind, int(offset), int(count)))
                 if kind == "read":
                     ordinals.append(reads)

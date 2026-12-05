@@ -436,6 +436,9 @@ from that prefix alone. It proves the capacity bound for any allowed set of
 intervals. The version-predicate observation records its exact fields,
 returned decision and preceding header request. The observation is absent
 when admission skips the predicate.
+On each tested Linux run, every metadata and payload request uses the same
+descriptor from its open through its close. The public call preserves that
+descriptor's preexisting seek position on success and injected failures.
 [Phase refinement](../src/artifact/table_driver.rs) · [Live composition](../proof/elf_wire_admission.rs) · [Positioned fixture](../nix/tests/producer_effects.py)
 
 The model uses a stable descriptor image and allows any returning histories
