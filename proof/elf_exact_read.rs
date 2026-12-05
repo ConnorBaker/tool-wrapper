@@ -195,7 +195,6 @@ pub(super) fn cached<'a, C: Slot, R: Reader, A: Allocator>(
         &&& old(io).0.calls().is_prefix_of(final(io).0.calls())
         &&& old(io).1.reservations().is_prefix_of(final(io).1.reservations())
         &&& after.owner == before.owner && cache::owns(slots@,after) && cache::snapshot(image,after.blocks)
-        &&& after.loads == if fetch { before.loads.push((at,n)) } else { before.loads }
         &&& reply matches Ok(part) ==> part.len() == n && crate::file_bytes::located(image,at as int,part@)
             && (n > 0 ==> cache::retained(before.blocks,after.blocks,at,n,part@))
         &&& if fetch {

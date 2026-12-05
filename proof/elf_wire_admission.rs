@@ -319,6 +319,7 @@ impl<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator> wire::Rea
     closed spec fn ready(self, allowed: Set<Request>, state: &Self::State) -> bool {
         let cache = state.cache@@;
         let steps = state.checkpoints@;
+        let loads = history::load_requests(cache.blocks,state.terminal@);
         &&& self.size() == self.image().len()
         &&& self.image() == state.io.0.image()
         &&& exact::compatible(state.io.0,state.io.1)
@@ -327,14 +328,14 @@ impl<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator> wire::Rea
         &&& allowed.len() <= self.slots.len()
         &&& cache::owns(self.slots@,cache)
         &&& forall|i:int| 0 <= i < state.calls@.len() ==> allowed.contains(#[trigger] state.calls@[i])
-        &&& (cache.blocks,cache.loads) == history::schedule(self.image(),state.calls@,state.terminal@ is Some)
+        &&& cache.blocks == history::blocks(self.image(),state.calls@,state.terminal@ is Some)
         &&& state.terminal@ matches Some((key,_)) ==>
             state.calls@.last() == key && history::may_fail(self.image(),state.calls@)
-        &&& steps.len() == cache.loads.len() + 1
+        &&& steps.len() == loads.len() + 1
         &&& steps.first() == self.origin@ && steps.last() == state.io
-        &&& forall|i:int| 0 <= i < cache.loads.len() ==>
-            exact::exact_effect(steps[i],steps[i+1],#[trigger] cache.loads[i],
-                load_error(state.terminal@,i,cache.loads.len()))
+        &&& forall|i:int| 0 <= i < loads.len() ==>
+            exact::exact_effect(steps[i],steps[i+1],#[trigger] loads[i],
+                load_error(state.terminal@,i,loads.len()))
     }
 }
 
@@ -376,22 +377,26 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
         );
         let ghost terminal = match pending { Some(e) => Some(((at,n),e)), None => None };
         let ghost step = state.io;
-        let ghost loads = before.cache@@.loads;
+        let ghost calls = before.calls@.push((at,n));
+        let ghost loads = history::keys(kept);
+        let ghost next_kept = state.cache@@.blocks;
+        let ghost next_loads = history::load_requests(next_kept,terminal);
         let ghost steps = before.checkpoints@;
         let ghost updated = if fetch { steps.push(step) } else { steps };
         proof {
-            let after = state.cache@@;
+            assert(calls.drop_last() =~= before.calls@);
+            assert(next_kept == history::blocks(self.image(),calls,terminal is Some));
             if fetch {
-                assert(after.loads =~= loads.push((at,n)));
-                assert(after.loads.drop_last() =~= loads);
-                assert(after.loads.last() == (at,n));
+                if let Ok(part) = reply {
+                    assert(history::keys(next_kept) =~= loads.push((at,n)));
+                }
                 assert(steps.last() == before.io);
                 assert(exact::exact_effect(steps.last(),step,(at,n),pending));
             }
-            assert forall|i:int| 0 <= i < after.loads.len() implies
-                exact::exact_effect(updated[i],updated[i+1],#[trigger] after.loads[i],load_error(terminal,i,after.loads.len())) by {
+            assert forall|i:int| 0 <= i < next_loads.len() implies
+                exact::exact_effect(updated[i],updated[i+1],#[trigger] next_loads[i],load_error(terminal,i,next_loads.len())) by {
                 if i < loads.len() {
-                    assert(after.loads[i] == loads[i]);
+                    assert(next_loads[i] == loads[i]);
                     assert(updated[i] == steps[i] && updated[i+1] == steps[i+1]);
                 } else {
                     assert(updated[i] == steps.last() && updated[i+1] == step);
@@ -407,14 +412,12 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
             assert(pending.is_none() ==> reply.is_ok() == in_bounds);
         }
         state.checkpoints = Ghost(updated);
-        state.calls = Ghost(before.calls@.push((at,n)));
+        state.calls = Ghost(calls);
         state.terminal = Ghost(terminal);
         proof {
-            assert(state.calls@.drop_last() =~= before.calls@);
             assert forall|i:int| 0 <= i < state.calls@.len() implies allowed@.contains(#[trigger] state.calls@[i]) by {
                 if i < before.calls@.len() { assert(state.calls@[i] == before.calls@[i]); }
             }
-            assert(history::schedule(self.image(),state.calls@,terminal is Some) == (state.cache@@.blocks,state.cache@@.loads));
         }
         match (reply,pending) {
             (Ok(part),_) => Ok(part),
@@ -437,9 +440,11 @@ fn admitted_file<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator>(
         admission_effect(data,r,final(state).calls@,final(state).terminal@),
         data.ready(allowed(data),final(state)),
         wire::trace_law(&candidate(data).observed.source, final(state).calls@, final(state).terminal@),
-        final(state).cache@@.loads.len() <= cache::SLOTS,
-        final(state).terminal@ matches Some((key,_)) ==>
-            final(state).cache@@.loads.len() > 0 && final(state).cache@@.loads.last() == key,
+        ({
+            let loads = history::load_requests(final(state).cache@@.blocks,final(state).terminal@);
+            loads.len() <= cache::SLOTS && (final(state).terminal@ matches Some((key,_)) ==>
+                loads.len() > 0 && loads.last() == key)
+        }),
         r matches Ok(t) ==> wire::from_image(data.image(),candidate(data).observed.source.header,data,t),
 {
     let result = admitted_image(data,state,visit);

@@ -431,9 +431,11 @@ it fails on a load, the last logical request has the last physical load's
 coordinates and the returned error has that load's original cause. Section
 zero can fail before the containing section table is requested. The Linux
 fixtures check this case with injected failures on overlapping layouts. The
-chronological cache schedule derives the ordered loads and retained keys
-from that prefix alone. It proves the capacity bound for any allowed set of
-intervals. The version-predicate observation records its exact fields,
+cache folds that prefix into retained blocks. The physical load order is
+the retained block coordinates followed by the failed request, if there is
+one. The proof checks every syscall and allocator checkpoint against that
+derived order and bounds its length for any allowed set of intervals.
+The version-predicate observation records its exact fields,
 returned decision and preceding header request. The observation is absent
 when admission skips the predicate.
 On each tested Linux run, every metadata and payload request uses the same

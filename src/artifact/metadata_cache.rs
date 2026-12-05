@@ -19,7 +19,6 @@ verus! {
     pub(crate) struct CacheView {
         pub(crate) owner: int,
         pub(crate) blocks: Seq<Block>,
-        pub(crate) loads: Seq<(u64,u64)>,
     }
 
     /// Authority for one native cache, issued at the fresh-array boundary.
@@ -58,7 +57,6 @@ proof_trait! {
             -> (retained: &'a (u64,Vec<u8>)) {
             requires self.address() == (old(state)@@.owner,old(state)@@.blocks.len() as int),
             ensures *retained == block, final(state)@@.owner == old(state)@@.owner,
-                final(state)@@.loads == old(state)@@.loads,
                 final(state)@@.blocks == old(state)@@.blocks.push((block.0,block.1@)),
         }
     }
@@ -119,7 +117,6 @@ verus! {
         let fetch = prior is None && needs_load(before,capacity,at,len);
         &&& after.owner == before.owner
         &&& snapshot(image,before.blocks) ==> snapshot(image,after.blocks)
-        &&& after.loads == if fetch { before.loads.push((at,len)) } else { before.loads }
         &&& (r matches Ok(part) ==> part.len() == len && located(image,at as int,part@)
                 && retained(before.blocks,after.blocks,at,len,part@))
         &&& if fetch {
@@ -170,10 +167,6 @@ pub(super) fn file_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<V
                 return Ok(part);
             }
         } else {
-            proof! {
-                let tracked cache = state.borrow_mut();
-                cache.inner.loads = cache.inner.loads.push((at,len));
-            }
             let reply = load(io, at, len);
             proof! {
                 assert(loaded(load,*old(io),*io,at,len,reply));

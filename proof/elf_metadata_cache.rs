@@ -57,71 +57,57 @@ pub(crate) proof fn keep(image:Seq<u8>, blocks:Seq<Block>, allowed:Set<Interval>
     }
 }
 
-// Successful earlier demands determine which blocks are present when the
-// final demand is issued. Only that demand can supply a terminal failure.
-pub(crate) open spec fn schedule(image: Seq<u8>, calls: Seq<Interval>, failed: bool)
-    -> (Seq<Block>, Seq<Interval>)
+// Retained blocks are a fold of successful, nonempty in-bounds misses.
+pub(crate) open spec fn collected(image: Seq<u8>, calls: Seq<Interval>) -> Seq<Block>
     decreases calls.len(),
 {
-    if calls.len() == 0 { (Seq::empty(), Seq::empty()) }
+    if calls.len() == 0 { Seq::empty() }
     else {
         let (at,n) = calls.last();
-        let (kept,loads) = schedule(image,calls.drop_last(),false);
+        let kept = collected(image,calls.drop_last());
         if n > 0 && at + n <= image.len() && misses(kept,kept.len() as int,at,n) {
-            let after = if !failed {
-                kept.push((at,image.subrange(at as int, at+n)))
-            } else { kept };
-            (after, loads.push((at,n)))
-        } else { (kept,loads) }
+            kept.push((at,image.subrange(at as int,at+n)))
+        } else { kept }
     }
 }
 
 pub(crate) open spec fn may_fail(image: Seq<u8>, calls: Seq<Interval>) -> bool {
-    &&& calls.len() > 0
-    &&& ({
+    calls.len() > 0 && {
         let (at,n) = calls.last();
-        let (kept,_) = schedule(image,calls.drop_last(),false);
+        let kept = collected(image,calls.drop_last());
         n > 0 && at + n <= image.len() && misses(kept,kept.len() as int,at,n)
-    })
+    }
+}
+
+pub(crate) open spec fn blocks(image: Seq<u8>, calls: Seq<Interval>, failed: bool) -> Seq<Block> {
+    collected(image,if failed { calls.drop_last() } else { calls })
+}
+
+pub(crate) open spec fn load_requests(kept:Seq<Block>, terminal:Option<(Interval,ReadFailure)>) -> Seq<Interval> {
+    match terminal { None => keys(kept), Some((last,_)) => keys(kept).push(last) }
 }
 
 pub(crate) proof fn bounded_prefix(image: Seq<u8>, allowed: Set<Interval>, calls: Seq<Interval>, failed: bool)
     requires
         forall|i:int| 0 <= i < calls.len() ==> allowed.contains(#[trigger] calls[i]),
         failed ==> may_fail(image,calls),
-    ensures ({
-        let (kept,loads) = schedule(image,calls,failed);
-        &&& valid(image,kept,allowed)
-        &&& loads.len() <= allowed.len()
-        &&& if failed {
-            &&& loads.len() > 0 && loads.last() == calls.last()
-            &&& keys(kept) == loads.drop_last()
-            &&& misses(kept,kept.len() as int,calls.last().0,calls.last().1)
-        } else { keys(kept) == loads }
-    }),
+    ensures
+        valid(image,blocks(image,calls,failed),allowed),
+        blocks(image,calls,failed).len() + (if failed { 1int } else { 0int }) <= allowed.len(),
     decreases calls.len(),
 {
-    if calls.len() == 0 {
-        assert(keys(Seq::<Block>::empty()) =~= Seq::<Interval>::empty());
-        return;
-    }
+    if calls.len() == 0 { return; }
     let prior = calls.drop_last();
     assert forall|i:int| 0 <= i < prior.len() implies allowed.contains(#[trigger] prior[i]) by {
         assert(prior[i] == calls[i]);
     }
     bounded_prefix(image,allowed,prior,false);
-    let (kept,loads) = schedule(image,prior,false);
+    let kept = collected(image,prior);
     let (at,n) = calls.last();
-    if n > 0 && at + n <= image.len() && misses(kept,kept.len() as int,at,n) {
+    if n > 0 && at+n <= image.len() && misses(kept,kept.len() as int,at,n) {
         assert(allowed.contains(calls[calls.len()-1]));
         room(image,kept,allowed,at,n);
-        if failed {
-            assert(loads.push((at,n)).drop_last() =~= loads);
-        } else {
-            let part = image.subrange(at as int,at+n);
-            keep(image,kept,allowed,at,n,part);
-            assert(keys(kept.push((at,part))) =~= loads.push((at,n)));
-        }
+        if !failed { keep(image,kept,allowed,at,n,image.subrange(at as int,at+n)); }
     }
 }
 }
