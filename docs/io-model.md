@@ -122,7 +122,7 @@ same image. A returned failure may leave the current syscall's buffer
 suffix unspecified. The library discards that buffer and preserves the
 original error, including EOF without an errno. Repeated interruptions
 may prevent return.
-[Exact-read proof](../proof/elf_exact_read.rs) · [Rust FileExt](https://doc.rust-lang.org/std/os/unix/fs/trait.FileExt.html#method.read_exact_at)
+[Exact-read proof](../proof/elf_exact_read.rs) · [Positioned read adapter](../proof/elf_pread.rs) · [Rust FileExt](https://doc.rust-lang.org/std/os/unix/fs/trait.FileExt.html#method.read_exact_at)
 
 Linux 6.9 added the per-call `RWF_NOAPPEND` flag for `pwritev2`.
 On affected kernels a synchronous write through a backing file could still
@@ -168,7 +168,11 @@ writes the callback's fixed-size buffer back at that section's offset.
 The shared positioned-write contract preserves file length and bytes outside
 the attempted interval on error. Within it, a buffered write can commit a
 prefix and direct I/O can leave bytes inconsistent. The callback driver returns
-the original payload I/O error. [Write contract](../src/file_bytes.rs)
+the original payload I/O error. The exact-write loop preserves previously
+acknowledged bytes and retries an interruption at the same offset. The
+stronger footprint for a terminal direct I/O failure depends on the extent
+attempted by its final syscall.
+[Write contract](../src/file_bytes.rs) · [Exact-write proof](../proof/artifact_exact_write.rs)
 
 For thin archives,
 the positioned reader supplies each physical header and the name table

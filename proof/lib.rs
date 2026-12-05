@@ -13,6 +13,9 @@ mod trace;
 
 #[cfg(pinned_elf)]
 #[verus_verify]
+mod artifact_exact_write;
+#[cfg(pinned_elf)]
+#[verus_verify]
 mod elf_exact_read;
 #[cfg(pinned_elf)]
 #[verus_verify]

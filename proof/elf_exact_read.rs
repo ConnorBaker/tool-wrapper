@@ -1,4 +1,7 @@
 //! The shipping Unix FileExt loop and its fresh-Vec wrapper.
+#[path = "elf_pread.rs"]
+pub(super) mod pread;
+
 use crate::metadata_cache::{self as cache, CacheState, Slot};
 pub(super) use cache::history::ReadFailure as Error;
 use vstd::iset::ISet;
@@ -74,9 +77,8 @@ pub(super) open spec fn error_prefix(
     }
 }
 
-// Kernel boundary of the pinned pread64 adapter. Its cap may produce a short
-// read. Successful bytes belong to one stable image. An error leaves the
-// current syscall's destination unspecified.
+// One logical positioned read. The pinned Unix adapter implements this contract
+// over a stable descriptor image and raw syscall outcomes in the pread module.
 pub(super) trait Reader {
     spec fn image(&self) -> Seq<u8>;
     spec fn calls(&self) -> Seq<Call>;

@@ -490,15 +490,29 @@ and bounds positive replies to signed Linux offsets. Allocation and
 eventual return after interruptions remain separate premises.
 [Exact-read proof](../proof/elf_exact_read.rs) · [Source extraction](../nix/exact-read.nix)
 
-A separate Verus trial extracted the pinned Rust `read_at` and `cvt` control
-flow. It checked the descriptor, capped count, signed offset conversion and
-conversion of a nonnegative return to a byte count. It also proved that only
-the `-1` path samples errno and that this path returns the sampled value.
-Mutations that changed the descriptor, changed the offset or lost errno
-failed. This trial models the buffer by its mutable slice and assumes the
-Linux `pread64` result contract. The native raw pointer, libc dispatch and
-kernel byte transfer remain outside the proof.
-[Pinned Rust adapter](https://github.com/rust-lang/rust/blob/1.100.0/library/std/src/sys/fd/unix.rs#L192-L202) · [Linux pread contract](https://man7.org/linux/man-pages/man2/pread.2.html)
+The exact reader now has an implementation over the hash-locked Rust 1.99.1
+`read_at` and `cvt` bodies. It projects physical `pread64` histories for one
+descriptor into the logical histories accepted by the exact loop. That loop
+keeps the original slice length and unsigned offset. The syscall uses the
+descriptor, the signed 64-bit offset and the smaller of the original length
+and `ssize_t::MAX`. Linux can return a shorter count. The `-1` branch samples
+errno once and passes that value to the exact loop. A nonnegative result
+keeps its byte count and leaves errno unread.
+The proof models the mutable slice and assumes the kernel supplies the
+reported bytes and errno. Native fd binding, pointer construction, libc
+dispatch and the kernel transfer remain boundary obligations.
+[Positioned read adapter](../proof/elf_pread.rs) · [Source extraction](../nix/exact-read.nix) · [Linux pread contract](https://man7.org/linux/man-pages/man2/pread.2.html)
+
+The hash-locked Rust 1.99.1 `write_all_at` loop satisfies the positioned-write law
+for an in-bounds range of a file with stable flags and no concurrent edits.
+A positive result advances the offset and slice by the returned count.
+`EINTR` retries the same suffix, a zero-length result before completion
+reports `WriteZero`, and other failures preserve their errno. The proof
+preserves the acknowledged prefix. For buffered I/O, that prefix is the
+only change on error. A terminal direct I/O error may also change bytes
+within the final attempted interval. The native `pwrite64` binding and the
+filesystem's per-call write effects supply premises of this proof.
+[Exact-write proof](../proof/artifact_exact_write.rs) · [Positioned-write law](../src/file_bytes.rs) · [Linux write contract](https://man7.org/linux/man-pages/man2/write.2.html)
 
 Kani now calls the public editor on every byte string of length zero through 130 and proves it rejects before projecting rows or invoking the callback, preserving the input. A native 131-byte input reaches the editor for an empty matching section. This is a sharp lower bound for this editor. A second native public check makes 131,072 calls on one fixed layout with a nonempty selected section. It exhausts every original byte, replacement byte and callback decision and compares the whole image and returned result each time. [Public editor regressions](../src/tests.rs) The symbolically sized table family above exercises the shipping decoder with a specific layout. The all-images proof connects actual admission and the payload driver under the adapter contracts above. Verifying those contracts on the live native descriptor remains open. [Public driver](../src/artifact/sections.rs)
 
