@@ -254,15 +254,17 @@ the set of histories consistent with the observed replies.
 
 | Observed effects | Public report | Possible histories |
 | --- | --- | --- |
-| Preparation or edit failed, or staged-file sync failed | `NotPublished(cause)` | Never installed |
+| An operation returned an error before rename | `NotPublished(Io(operation, error))` | Never installed |
 | A create-only reservation's final lookup sees a regular destination | `NotPublished(DestinationExists)` | Never installed |
 | Rename returned an error | `PublicationUnknown(errno)` | All three |
 | Rename succeeded and destination-directory sync failed | `PublishedDurabilityUnknown(errno)` | Installed, including possibly durable |
 | Rename and destination-directory sync succeeded | `Ok(())` from `publish`, `PublishedDurably` from `publish_output` | Durable under the filesystem's sync guarantees |
 
 Verus proves this equality of possible histories for every trace admitted by
-the production driver. The original syscall error is available in each error
-variant that carries one. On NFS a server can complete a rename before an
+the production driver. A pre-rename I/O error identifies the failed operation,
+from resolving the destination through rechecking it just before rename.
+Artifact preparation, the editor's own result and the staged-file sync are
+distinct observations. Each error retains the original cause. On NFS a server can complete a rename before an
 error reaches the client. The driver therefore treats every failed rename
 reply as ambiguous, including a racing `RENAME_NOREPLACE` that returned
 `EEXIST`. This describes what this invocation established, even if a later

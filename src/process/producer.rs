@@ -2,6 +2,7 @@
 
 use super::child::{Outcome, WaitStatus};
 use super::completion::{self, Completion, ExitIo, LaunchDiagnostic, Resources};
+use super::entry::LAUNCH_FAILED;
 use super::launch::Report;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -39,52 +40,55 @@ proof_trait! {
     }
 }
 
-/// An editor is authorized only by an exact zero wait word and successful restoration.
-pub(crate) enum Step<C, E> {
-    Ready(C),
-    Returned(RunResult<E>),
-}
-
 verus! {
     pub(crate) open spec fn gated<C,E>(report:RunResult<E>, callback:C,
-        state:completion::CompletionState<E>, step:Step<C,E>) -> bool {
+        state:completion::CompletionState<E>, step:Result<C,RunResult<E>>) -> bool {
         match report.result() {
-            Err(_) => state is ReleasedOnError && step == Step::Returned(report),
-            Ok(Outcome::Exited(WaitStatus(0))) => state is ScratchReleased && step == Step::Ready(callback),
-            _ => state is Discarded && step == Step::Returned(report),
+            Err(_) => state is ReleasedOnError && step == Err(report),
+            Ok(Outcome::Exited(WaitStatus(0))) => state is ScratchReleased && step == Ok(callback),
+            _ => state is Discarded && step == Err(report),
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).run() is None, old(effects).state() is Pending,
-    ensures final(io).run() matches Some((cmd,lease,report)) && cmd == command && lease == scratch &&
+    ensures final(effects).invocation() == old(effects).invocation(),
+        final(io).run() matches Some((cmd,lease,report)) && cmd == command && lease == scratch &&
         gated(report,callback,final(effects).state(),r),
 ))]
+/// Authorize the callback or return the original report, releasing the command before its lease.
 pub(crate) fn gate<R: Runner, G: Resources<C, Scratch = R::Scratch, Error = R::Error>, C>(
     io: &mut R,
     effects: &mut G,
     command: R::Command,
     scratch: R::Scratch,
     callback: C,
-) -> Step<C, R::Error> {
-    // The command owns descriptor hooks. Drop it before releasing their scratch lease.
+    diagnose_launch: bool,
+) -> Result<C, RunResult<R::Error>> {
     let report = {
-        let (_command, report) = io.supervise(command, &scratch);
+        let (mut diagnostic, report) = io.supervise(command, &scratch);
+        proof_decl! { let ghost reports = diagnostic.reports(); }
+        if let (true, Ok(Outcome::LaunchFailed(error))) = (diagnose_launch, &report.outcome) {
+            diagnostic.report(error);
+        }
+        proof! { assert(diagnostic.reports() == match report.outcome {
+            Ok(Outcome::LaunchFailed(e)) if diagnose_launch => reports.push(e), _ => reports,
+        }); }
         report
     };
     let zero = matches!(&report.outcome, Ok(Outcome::Exited(WaitStatus(0))));
-    let admission = if report.outcome.is_err() || (zero && report.restoration_error().is_some()) {
-        completion::Admission::Failed
-    } else if zero {
-        completion::Admission::Authorized
+    if report.outcome.is_err() || (zero && report.restoration_error().is_some()) {
+        effects.discard(callback);
+        effects.release_scratch(scratch);
     } else {
-        completion::Admission::Skipped
-    };
-    match completion::release(effects, scratch, callback, admission) {
-        Some(callback) => Step::Ready(callback),
-        None => Step::Returned(report),
+        effects.release_scratch(scratch);
+        if zero {
+            return Ok(callback);
+        }
+        effects.discard(callback);
     }
+    Err(report)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -109,13 +113,15 @@ pub(super) fn run<
     scratch: R::Scratch,
     callback: C,
 ) -> Result<i32, R::Error> {
-    let (diagnostic, outcome) = io.supervise(command, &scratch);
-    completion::finish(
-        effects,
-        exit,
-        diagnostic,
-        outcome.project(),
-        scratch,
-        callback,
-    )
+    match gate(io, effects, command, scratch, callback, true) {
+        Ok(callback) => {
+            proof! { assert(WaitStatus(0).cause() == super::child::Termination::Code(0)) by(compute_only); }
+            effects.complete(callback)?;
+            Ok(0)
+        }
+        Err(report) => match report.project()? {
+            Outcome::Exited(status) => Ok(completion::propagate(exit, status)),
+            Outcome::LaunchFailed(_) => Ok(LAUNCH_FAILED),
+        },
+    }
 }

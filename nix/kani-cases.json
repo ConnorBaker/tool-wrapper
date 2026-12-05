@@ -57,6 +57,12 @@
     "child exited 127", "exact zero",
     "nonzero wait word with zero exit byte", "no scratch", "borrowed scratch lease"
   ],
+  "process::completion_kani::restoration_failure_withholds_completion": ["restoration failure after exact success"],
+  "process::completion_kani::supervised_result_at_wrapper_entry": [
+    "launch failure", "wait failure", "wrong child", "callback error", "callback success",
+    "unknown wait status", "nonzero wait word with zero exit code", "child failure", "child exited 127",
+    "signal fallback", "child continued", "child stopped", "no state change"
+  ],
   "process::received_signal_numbers_round_trip": [],
   "public_exit_requests_signal_and_returns_the_fallback": [
     "all five signal calls return errors", "all five signal calls succeed and return",
@@ -73,10 +79,5 @@
     "both restorations succeed", "mask restored after action failure", "mask restoration error",
     "action error beats mask error"
   ],
-  "sparse_reads_return_the_requested_file_bytes": [],
-  "supervised_result_at_wrapper_entry": [
-    "launch failure", "wait failure", "wrong child", "callback error", "callback success",
-    "unknown wait status", "nonzero wait word with zero exit code", "child failure", "child exited 127",
-    "signal fallback", "child continued", "child stopped", "no state change"
-  ]
+  "sparse_reads_return_the_requested_file_bytes": []
 }

@@ -1,7 +1,8 @@
 //! Preflight a destination, then retain the private directory that will hold its staged basename.
 
 use super::publication::{
-    self, Lookup, PublicationError, PublishOutcome, RenameMode, UnpublishedCause,
+    self, Lookup, PublicationError, PublicationOperation::*, PublishOutcome, RenameMode,
+    UnpublishedCause,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::process::{completion, producer};
@@ -131,15 +132,15 @@ verus! {
     pub(super) open spec fn finished<R: Reservation>(log: Seq<Event<R::Path,R::Directory,R::Error>>,
         input: Seq<u8>, result: Result<Reserved<R::Path,R::Directory>,PublicationError<R::Error>>) -> bool {
         let t = start(log,result);
-        event(t) matches Event::Resolve(arg,reply) && arg == input && then(t,publication::io_result(reply), |t,destination| {
+        event(t) matches Event::Resolve(arg,reply) && arg == input && then(t,publication::io_result(ResolveDestination,reply), |t,destination| {
             let path = R::bytes(destination);
             &&& path.len() > 0 && path[0] == b'/'
             &&& match R::parts(path) {
                 None => end(t,Err(PublicationError::NotPublished(UnpublishedCause::InvalidPath))),
                 Some((parent,name)) => parent.len() > 0 && parent[0] == b'/' && component(name) &&
-                    (event(t) matches Event::Lookup(p,seen) && p == destination && then(t,publication::destination_ok(seen), |t,rename_mode|
+                    (event(t) matches Event::Lookup(p,seen) && p == destination && then(t,publication::destination_ok(InspectDestination,seen), |t,rename_mode|
                     event(t) matches Event::Create(at,stem,mode,reply) && at == parent && stem == chosen(name) &&
-                    one_dot(stem) != one_dot(name) && mode == 0o700 && then(t,publication::io_result(reply), |t,d| {
+                    one_dot(stem) != one_dot(name) && mode == 0o700 && then(t,publication::io_result(CreateStagingDirectory,reply), |t,d| {
                         let directory = R::owned(d);
                         let child = directory.skip(prefix(parent).len() as int);
                         &&& child_named(directory,parent,stem) && directory != path
@@ -164,13 +165,13 @@ pub(super) fn reserve<R: Reservation>(
     fs: &mut R,
     input: &[u8],
 ) -> ReservationResult<R::Path, R::Directory, R::Error> {
-    let destination = publication::io(fs.resolve(input))?;
+    let destination = publication::io(ResolveDestination, fs.resolve(input))?;
     let (parent, basename) = R::split(&destination).ok_or(PublicationError::NotPublished(
         UnpublishedCause::InvalidPath,
     ))?;
-    let mode = publication::check_destination(fs.lookup(&destination))?;
+    let mode = publication::check_destination(InspectDestination, fs.lookup(&destination))?;
     let stem = staging_prefix(basename);
-    let directory = publication::io(fs.create(parent, stem, 0o700))?;
+    let directory = publication::io(CreateStagingDirectory, fs.create(parent, stem, 0o700))?;
     let mut staged = directory_prefix(R::directory_path(&directory));
     staged.extend_from_slice(basename);
     proof! {
@@ -197,7 +198,7 @@ verus! {
         match target {
             Err(e) => idle && e is NotPublished && result == Err(e),
             Ok(reserved) => match build.prepared(reserved.staged) {
-                Err(e) => idle && result == Err(PublicationError::NotPublished(UnpublishedCause::Io(e))),
+                Err(e) => idle && result == Err(PublicationError::NotPublished(UnpublishedCause::Io(BuildProducerCommand,e))),
                 Ok(command) => run matches Some((c,lease,outcome)) && c == command && lease == scratch &&
                     if outcome.result() == Ok(Outcome::Exited(WaitStatus(0))) {
                         &&& state is ScratchReleased
@@ -278,13 +279,21 @@ where
     let result = match target {
         Err(e) => Err(e),
         Ok(reserved) => match build.command(&reserved.staged) {
-            Err(e) => Err(PublicationError::NotPublished(UnpublishedCause::Io(e))),
+            Err(e) => Err(PublicationError::NotPublished(UnpublishedCause::Io(
+                BuildProducerCommand,
+                e,
+            ))),
             Ok(command) => {
-                match producer::gate(runner, resources, command, scratch, (reserved, editor)) {
-                    producer::Step::Returned(report) => {
-                        Ok(PublishOutcome::ProducerReturned(report))
-                    }
-                    producer::Step::Ready((reserved, editor)) => {
+                match producer::gate(
+                    runner,
+                    resources,
+                    command,
+                    scratch,
+                    (reserved, editor),
+                    false,
+                ) {
+                    Err(report) => Ok(PublishOutcome::ProducerReturned(report)),
+                    Ok((reserved, editor)) => {
                         let published = publication::publish(
                             fs,
                             &reserved.staged,

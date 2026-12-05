@@ -425,8 +425,8 @@ pub(crate) struct LaunchDiagnostic<'a> {
 impl completion::LaunchDiagnostic for LaunchDiagnostic<'_> {
     type Error = io::Error;
 
-    fn report(&mut self, error: io::Error) {
-        launch_failed(self.tool.name(), self.command.get_program(), &error);
+    fn report(&mut self, error: &io::Error) {
+        launch_failed(self.tool.name(), self.command.get_program(), error);
     }
 }
 
@@ -1010,6 +1010,10 @@ mod tests;
 #[doc(hidden)]
 #[path = "../proof/sigwaitinfo.rs"]
 pub mod sigwaitinfo_proof;
+
+#[cfg(kani)]
+#[path = "../proof/completion_kani.rs"]
+mod completion_kani;
 
 #[cfg(kani)]
 #[path = "../proof/producer_runner.rs"]

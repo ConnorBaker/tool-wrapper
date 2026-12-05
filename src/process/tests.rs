@@ -157,7 +157,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
 
     #[cfg(feature = "publish")]
     {
-        use crate::output::{PublishError, PublishOutcome, UnpublishedCause};
+        use crate::output::{PublicationOperation, PublishError, PublishOutcome, UnpublishedCause};
         let missing = tool.publish_output(
             &output,
             |_| Ok(Command::new(directory.path().join("missing-producer"))),
@@ -178,7 +178,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
             )
             .unwrap_err();
         assert!(
-            matches!(error, PublishError::NotPublished(UnpublishedCause::Io(e)) if e.raw_os_error() == Some(libc::ECANCELED))
+            matches!(error, PublishError::NotPublished(UnpublishedCause::Io(PublicationOperation::BuildProducerCommand, e)) if e.raw_os_error() == Some(libc::ECANCELED))
         );
 
         for (script, code, signal) in [

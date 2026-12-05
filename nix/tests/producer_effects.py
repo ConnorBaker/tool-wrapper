@@ -63,6 +63,12 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
             diagnostic = "output published, durability unknown"
         elif inject and inject.startswith("rename"):
             diagnostic = "output publication unknown"
+        elif prep_error:
+            diagnostic = "output not published: prepare staged artifact"
+        elif write_error:
+            diagnostic = "output not published: edit staged artifact"
+        elif inject == "fsync":
+            diagnostic = "output not published: sync staged file"
         else:
             diagnostic = "output not published"
         assert diagnostic in result.stderr, result.stderr

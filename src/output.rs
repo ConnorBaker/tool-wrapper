@@ -16,13 +16,14 @@ use tempfile::{Builder, TempDir};
 
 mod publication;
 mod reservation;
-pub use publication::UnpublishedCause;
 use publication::{Entry, Lookup, PublicationError, RenameMode};
+pub use publication::{PublicationOperation, UnpublishedCause};
 /// `PublishedDurably` means both syncs and the installation succeeded.
 /// `ProducerReturned(report)` carries the original [`RunReport`] when the producer skipped publication.
 pub type PublishOutcome = publication::PublishOutcome<RunReport>;
 
-/// `NotPublished(cause)` means the invocation stopped before rename.
+/// `NotPublished(cause)` means the invocation stopped before rename. An I/O
+/// cause identifies the failed operation and preserves its original error.
 /// `PublicationUnknown(error)` preserves a failed rename's error. A remote server may have installed the file.
 /// `PublishedDurabilityUnknown(error)` preserves the directory-sync error after successful rename.
 pub type PublishError = PublicationError<io::Error>;
@@ -147,7 +148,7 @@ impl std::fmt::Display for PublishError {
             Self::NotPublished(cause) => {
                 f.write_str("output not published: ")?;
                 match cause {
-                    Io(e) => e.fmt(f),
+                    Io(operation, e) => write!(f, "{operation}: {e}"),
                     InvalidPath => f.write_str("invalid output path"),
                     InvalidStaged => f.write_str("expected a new regular output file"),
                     ChangedStaged => f.write_str("staged output changed before publication"),
@@ -163,10 +164,30 @@ impl std::fmt::Display for PublishError {
     }
 }
 
+impl std::fmt::Display for PublicationOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use PublicationOperation::*;
+        f.write_str(match self {
+            ResolveDestination => "resolve destination",
+            InspectDestination => "inspect destination",
+            CreateStagingDirectory => "create staging directory",
+            BuildProducerCommand => "build producer command",
+            OpenStagedFile => "open staged file",
+            InspectStagedFile => "inspect staged file",
+            PrepareArtifact => "prepare staged artifact",
+            EditArtifact => "edit staged artifact",
+            SyncStagedFile => "sync staged file",
+            RecheckStagedFile => "recheck staged file",
+            OpenDestinationDirectory => "open destination directory",
+            RecheckDestination => "recheck destination",
+        })
+    }
+}
+
 impl std::error::Error for PublishError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NotPublished(UnpublishedCause::Io(e))
+            Self::NotPublished(UnpublishedCause::Io(_, e))
             | Self::PublicationUnknown(e)
             | Self::PublishedDurabilityUnknown(e) => Some(e),
             Self::NotPublished(_) => None,

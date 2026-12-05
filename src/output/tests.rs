@@ -19,7 +19,7 @@ fn preserves_previous_output_on_edit_error() -> TestResult {
         output.rewrite(|_| Err(io::Error::other("edit failed")))
     });
     assert!(
-        matches!(error, Err(PublishError::NotPublished(UnpublishedCause::Io(e))) if e.to_string() == "edit failed")
+        matches!(error, Err(PublishError::NotPublished(UnpublishedCause::Io(PublicationOperation::EditArtifact, e))) if e.to_string() == "edit failed")
     );
     assert_eq!(fs::read(&destination)?, b"old");
     assert!(!staged.exists());

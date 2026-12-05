@@ -148,11 +148,13 @@ flags during the inspection.
 ### Deriving staged publication
 
 The report describes whether this invocation installed the edited file and
-whether its persistence was confirmed. A cause such as `EIO` is
-additional information. Failing the staged file's sync leaves this invocation
-before installation. Failing the directory sync after a successful rename
-leaves it after installation. The caller needs different answers even if
-both syscalls return the same errno.
+whether its persistence was confirmed. A failure identifies the operation
+that ended the protocol and preserves its original cause. An editor error
+means the callback ran. An error while preparing its artifact means the
+callback was never called. A failed staged-file sync follows successful
+editing and leaves installation unattempted. A failed directory sync follows
+successful rename and leaves the file installed with durability unconfirmed.
+These observations remain distinct when every operation returns `EIO`.
 
 The four cases are known uninstalled with a cause, installation unknown
 with a cause, installed with durability unknown and a cause, and durably
@@ -189,8 +191,11 @@ After signal setup both restorations must be attempted, so each can carry its
 own error. A failed job-control disposition restore identifies its signal.
 The command component distinguishes a launch failure from an executed
 program whose exit status happens to be 127. A caller that needs probe
-output can inspect both components. Completion requires both an exact zero exit from the direct child and
-successful restoration. Only that case authorizes the callback. A returning CLI has a separate status projection.
+output can inspect both components. One decision governs command completion,
+direct edit, and staged publication. It yields the callback only for an
+exact zero wait word with successful restoration. In every other case it
+yields the original report. A returning CLI projects that report to a
+diagnostic, an error, a signal, or an exit code.
 [Run report](../src/process/launch.rs) · [Restoration](../src/process/signals.rs) · [Composition](../proof/lib.rs)
 
 ### Deriving a normalizer

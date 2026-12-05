@@ -335,8 +335,15 @@ where
     let seen = fs.lookup(path);
     proof! { assert(fs.events() =~= seq![Event::Lookup(*path, seen)]); }
     let before = observe(seen)?;
-    match producer::gate(io, resources, launch.0, launch.1, (path, before, editor)) {
-        producer::Step::Ready((path, before, editor)) => {
+    match producer::gate(
+        io,
+        resources,
+        launch.0,
+        launch.1,
+        (path, before, editor),
+        false,
+    ) {
+        Ok((path, before, editor)) => {
             let result = edit(fs, path, before, editor);
             proof! { assert(fs.events().take(1)[0] == fs.events()[0]); }
             match result {
@@ -344,6 +351,6 @@ where
                 Err(e) => Err(e),
             }
         }
-        producer::Step::Returned(report) => Ok(DirectEditOutcome::ProducerReturned(report)),
+        Err(report) => Ok(DirectEditOutcome::ProducerReturned(report)),
     }
 }

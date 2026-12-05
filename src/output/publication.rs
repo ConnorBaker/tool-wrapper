@@ -27,11 +27,41 @@ pub(super) enum RenameMode {
     Replace,
 }
 
+/// The operation that failed before the rename was attempted.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(verus_keep_ghost), derive(Eq, PartialEq))]
+pub enum PublicationOperation {
+    /// Resolve the requested destination against the current directory.
+    ResolveDestination,
+    /// Inspect the destination when selecting the rename policy.
+    InspectDestination,
+    /// Reserve a private sibling directory for the producer.
+    CreateStagingDirectory,
+    /// Build the command with the reserved output pathname.
+    BuildProducerCommand,
+    /// Open the produced file at the staged pathname.
+    OpenStagedFile,
+    /// Read metadata from that open file.
+    InspectStagedFile,
+    /// Prepare the artifact on the open file before calling the editor.
+    PrepareArtifact,
+    /// Run the caller's editor on the prepared artifact.
+    EditArtifact,
+    /// Sync the edited file before rename.
+    SyncStagedFile,
+    /// Inspect the staged pathname again to confirm its binding.
+    RecheckStagedFile,
+    /// Open the directory that will receive the rename.
+    OpenDestinationDirectory,
+    /// Inspect the destination basename relative to the open directory.
+    RecheckDestination,
+}
+
 /// Why the operation ended before installing the staged artifact.
 #[derive(Debug)]
 pub enum UnpublishedCause<E> {
-    /// The producer or filesystem returned this error.
-    Io(E),
+    /// The original error and the operation that produced it.
+    Io(PublicationOperation, E),
     /// The destination has no valid output basename.
     InvalidPath,
     /// The staged output is not a singly linked regular file.
@@ -66,25 +96,15 @@ pub enum PublishOutcome<Report> {
 }
 
 use PublicationError::{NotPublished, PublicationUnknown, PublishedDurabilityUnknown};
+use PublicationOperation::*;
 use UnpublishedCause::*;
 
-// The commit point has two independent observations: installation and durability.
-// An error reply alone cannot establish whether a remote rename took effect.
-pub(super) enum CommitEvidence<E> {
-    Installed(Result<(), E>),
-    RenameError(E),
-}
-use CommitEvidence::{Installed, RenameError};
-
-impl<E> CommitEvidence<E> {
-    #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(meaning), open))]
-    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.meaning(),))]
-    pub(super) fn report(self) -> Result<(), PublicationError<E>> {
-        match self {
-            Installed(Ok(())) => Ok(()),
-            Installed(Err(e)) => Err(PublishedDurabilityUnknown(e)),
-            RenameError(e) => Err(PublicationUnknown(e)),
-        }
+#[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(directory_sync), open))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == directory_sync(result),))]
+pub(super) fn after_rename<E>(result: Result<(), E>) -> Result<(), PublicationError<E>> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => Err(PublishedDurabilityUnknown(e)),
     }
 }
 
@@ -103,28 +123,28 @@ verus! {
 
     pub(super) open spec fn authorize<P,H,C,E>(t: Trace<Event<P,H,C,E>,PublicationError<E>>, staged:P, dest:P, entry:Entry, mode:RenameMode) -> bool {
         event(t) matches Event::Lookup(p,seen) && p == staged && then(t, staged_ok(entry,seen), |t,_|
-            event(t) matches Event::Parent(p,r) && p == dest && then(t, io_result(r), |t,parent|
+            event(t) matches Event::Parent(p,r) && p == dest && then(t, io_result(OpenDestinationDirectory,r), |t,parent|
                 event(t) matches Event::Destination(dir,p,seen) && dir == parent && p == dest && then(t, authorized(mode,seen), |t,_|
                     event(t) matches Event::Rename(from,to,dir,m,r) && from == staged && to == dest && dir == parent && m == mode &&
                     consume(t, |tail| match r {
                         Ok(()) => event(tail) matches Event::Sync(h,reply) && h == dir &&
-                            consume(tail, |end_| end(end_, Installed(reply).meaning())),
-                        Err(e) => end(tail,RenameError(e).meaning()),
+                            consume(tail, |end_| end(end_,directory_sync(reply))),
+                        Err(e) => end(tail,Err(PublicationUnknown(e))),
                     }))))
     }
 
     pub(super) open spec fn finished<P,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:P, mode:RenameMode, editor:C,
         result:Result<(),PublicationError<E>>) -> bool {
         let t = start(log,result);
-        event(t) matches Event::Open(path,r) && path == staged && then(t, io_result(r), |t,file|
-            event(t) matches Event::Stat(h,r) && h == file && then(t, io_result(r), |t,entry: Entry|
+        event(t) matches Event::Open(path,r) && path == staged && then(t, io_result(OpenStagedFile,r), |t,file|
+            event(t) matches Event::Stat(h,r) && h == file && then(t, io_result(InspectStagedFile,r), |t,entry: Entry|
                 if !entry.regular || entry.links != 1 { end(t,Err(NotPublished(InvalidStaged))) }
                 else if let Event::PrepareFailed(h,n,e) = event(t) {
-                    h == file && n == entry.size && consume(t, |tail| end(tail,Err(NotPublished(Io(e)))))
+                    h == file && n == entry.size && consume(t, |tail| end(tail,Err(NotPublished(Io(PrepareArtifact,e)))))
                 } else {
                     event(t) matches Event::Edit(h,n,c,r) && h == file && n == entry.size && c == editor &&
-                    then(t, io_result(r), |t,_| event(t) matches Event::Sync(h,r) && h == file &&
-                        then(t, io_result(r), |t,_| authorize(t,staged,dest,entry,mode)))
+                    then(t, io_result(EditArtifact,r), |t,_| event(t) matches Event::Sync(h,r) && h == file &&
+                        then(t, io_result(SyncStagedFile,r), |t,_| authorize(t,staged,dest,entry,mode)))
                 }))
     }
 }
@@ -159,17 +179,18 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(destination_ok), open))]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == destination_ok(seen),
+    ensures r == destination_ok(operation,seen),
         match seen { Lookup::Present(false) => r == Err(NotPublished(InvalidDestination)),
             Lookup::Present(_) => r == Ok(RenameMode::Replace), Lookup::Missing(_) => r == Ok(RenameMode::Create),
-            Lookup::Failed(e) => r == Err(NotPublished(Io(e))) },
+            Lookup::Failed(e) => r == Err(NotPublished(Io(operation,e))) },
 ))]
 pub(super) fn check_destination<E>(
+    operation: PublicationOperation,
     seen: Lookup<bool, E>,
 ) -> Result<RenameMode, PublicationError<E>> {
     match seen {
         Lookup::Present(false) => Err(NotPublished(InvalidDestination)),
-        Lookup::Failed(e) => Err(NotPublished(Io(e))),
+        Lookup::Failed(e) => Err(NotPublished(Io(operation, e))),
         Lookup::Present(_) => Ok(RenameMode::Replace),
         Lookup::Missing(_) => Ok(RenameMode::Create),
     }
@@ -178,7 +199,7 @@ pub(super) fn check_destination<E>(
 #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(authorized), open))]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r == authorized(mode,seen),
-        match destination_ok(seen) {
+        match destination_ok(RecheckDestination,seen) {
             Err(e) => r == Err(e),
             Ok(current) => if mode is Create && current is Replace {
                 r == Err(NotPublished(DestinationExists))
@@ -189,7 +210,7 @@ pub(super) fn authorize_destination<E>(
     mode: RenameMode,
     seen: Lookup<bool, E>,
 ) -> Result<(), PublicationError<E>> {
-    match (mode, check_destination(seen)) {
+    match (mode, check_destination(RecheckDestination, seen)) {
         (_, Err(e)) => Err(e),
         (RenameMode::Create, Ok(RenameMode::Replace)) => Err(NotPublished(DestinationExists)),
         (_, Ok(_)) => Ok(()),
@@ -199,7 +220,7 @@ pub(super) fn authorize_destination<E>(
 #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(staged_ok), open))]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r == staged_ok(before,seen),
-        match seen { Lookup::Missing(e) | Lookup::Failed(e) => r == Err(NotPublished(Io(e))),
+        match seen { Lookup::Missing(e) | Lookup::Failed(e) => r == Err(NotPublished(Io(RecheckStagedFile,e))),
             Lookup::Present(e) => if e.regular && e.links == 1 && e.identity == before.identity {
                 r is Ok } else { r == Err(NotPublished(ChangedStaged)) } },
 ))]
@@ -208,7 +229,7 @@ pub(super) fn check_staged<E>(
     seen: Lookup<Entry, E>,
 ) -> Result<(), PublicationError<E>> {
     match seen {
-        Lookup::Missing(e) | Lookup::Failed(e) => Err(NotPublished(Io(e))),
+        Lookup::Missing(e) | Lookup::Failed(e) => Err(NotPublished(Io(RecheckStagedFile, e))),
         Lookup::Present(entry)
             if entry.regular && entry.links == 1 && before.identity == entry.identity =>
         {
@@ -255,12 +276,15 @@ proof_trait! {
 
 #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(io_result), open))]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == io_result(observation), match observation { Ok(x) => r == Ok(x), Err(e) => r == Err(NotPublished(Io(e))) },
+    ensures r == io_result(operation,observation),
 ))]
-pub(super) fn io<T, E>(observation: Result<T, E>) -> Result<T, PublicationError<E>> {
+pub(super) fn io<T, E>(
+    operation: PublicationOperation,
+    observation: Result<T, E>,
+) -> Result<T, PublicationError<E>> {
     match observation {
         Ok(x) => Ok(x),
-        Err(e) => Err(NotPublished(Io(e))),
+        Err(e) => Err(NotPublished(Io(operation, e))),
     }
 }
 
@@ -275,19 +299,19 @@ pub(super) fn publish<C, P: Publication<C>>(
     mode: RenameMode,
     editor: C,
 ) -> Result<(), PublicationError<P::Error>> {
-    let file = io(fs.open(staged))?;
-    let entry = io(fs.stat(&file))?;
+    let file = io(OpenStagedFile, fs.open(staged))?;
+    let entry = io(InspectStagedFile, fs.stat(&file))?;
     if !entry.regular || entry.links != 1 {
         return Err(NotPublished(InvalidStaged));
     }
-    io(io(fs.edit(&file, entry.size, editor))?)?;
-    io(fs.sync(&file))?;
+    let report = io(PrepareArtifact, fs.edit(&file, entry.size, editor))?;
+    io(EditArtifact, report)?;
+    io(SyncStagedFile, fs.sync(&file))?;
     check_staged(entry, fs.lookup(staged))?;
-    let parent = io(fs.parent(destination))?;
+    let parent = io(OpenDestinationDirectory, fs.parent(destination))?;
     authorize_destination(mode, fs.destination(&parent, destination))?;
     match fs.rename(staged, destination, &parent, mode) {
-        Ok(()) => Installed(fs.sync(&parent)),
-        Err(e) => RenameError(e),
+        Ok(()) => after_rename(fs.sync(&parent)),
+        Err(e) => Err(PublicationUnknown(e)),
     }
-    .report()
 }
