@@ -852,7 +852,7 @@ fn object_elf64_requests_the_exact_name_window() {
 #[kani::proof]
 #[kani::unwind(7)]
 fn native_cache_step_retains_the_first_allocation() {
-    use super::super::metadata_cache::{SLOTS, read};
+    use super::super::metadata_cache::{SLOTS, file_at};
     use std::cell::OnceCell;
 
     let occupied = usize::from(kani::any::<u8>());
@@ -881,24 +881,36 @@ fn native_cache_step_retains_the_first_allocation() {
     let cold = hit.is_none() && occupied < SLOTS;
     let fails = kani::any();
     let mut called = false;
-    let got = read(&cells, at, 1, |offset, n| {
-        called = true;
-        assert!(cold && offset == at && n == 1);
-        if fails {
-            return Err(37);
-        }
-        let bytes = vec![7];
-        expected[occupied] = Some((at, bytes.as_ptr()));
-        hit = Some(bytes.as_ptr());
-        Ok(bytes)
-    });
+    let mut pending = None;
+    let got = file_at(
+        &cells,
+        at,
+        1,
+        &mut pending,
+        &mut called,
+        |called, offset, n| {
+            *called = true;
+            assert!(cold && offset == at && n == 1);
+            if fails {
+                return Err(37);
+            }
+            let bytes = vec![7];
+            expected[occupied] = Some((at, bytes.as_ptr()));
+            hit = Some(bytes.as_ptr());
+            Ok(bytes)
+        },
+    );
     assert_eq!(called, cold);
     match hit {
         Some(ptr) => {
             let bytes = got.unwrap();
             assert!(bytes.len() == 1 && bytes.as_ptr() == ptr);
+            assert!(pending.is_none());
         }
-        None => assert_eq!(got, Err(cold.then_some(37))),
+        None => {
+            assert_eq!(got, Err(()));
+            assert_eq!(pending, cold.then_some(37));
+        }
     }
     for (cell, want) in cells.iter().zip(expected) {
         assert_eq!(

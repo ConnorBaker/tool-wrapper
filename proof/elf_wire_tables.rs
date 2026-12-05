@@ -5,11 +5,8 @@ use crate::{
     elf_typed_reads::{Bytes, Positioned},
     elf_wire_rows::{self, WireRow},
     file_bytes::located,
-    metadata_cache::{
-        SLOTS,
-        history::{self, ReadFailure},
-    },
-    table_driver::{self, Declared, Phase, RowKind, Source},
+    metadata_cache::history::ReadFailure,
+    table_driver::{self, Declared, Phase, RowKind, Source, Trace},
 };
 use vstd::bytes::{spec_u16_from_le_bytes, spec_u32_from_le_bytes, spec_u64_from_le_bytes};
 use vstd::prelude::*;
@@ -107,21 +104,26 @@ fn some<T>(value: T) -> (r: Option<T>) ensures r == Some(value) { Some(value) }
 
 // The native POD bridge supplies typed values at these exact wire offsets.
 // Faults and the logical file length are supplied independently of the header.
-pub(super) trait Reader: Copy {
+pub(super) trait ImageData: Copy {
     spec fn size(self) -> u64;
     spec fn image(self) -> Seq<u8>;
     spec fn read_fault(self, offset: u64, len: u64) -> Option<ReadFailure>;
+}
+
+pub(super) trait Reader: ImageData {
+    type State: Trace;
+    spec fn ready(self, allowed: Set<Request>, state: &Self::State) -> bool;
 }
 
 pub(super) open spec fn observed_fault(size: u64, at: u64, len: u64, read_fault: Option<ReadFailure>) -> Option<ReadFailure> {
     if len != 0 && at + len <= size { read_fault } else { None }
 }
 
-pub(super) open spec fn positioned_fault<R: Reader>(data: R, at: u64, len: u64) -> Option<ReadFailure> {
+pub(super) open spec fn positioned_fault<R: ImageData>(data: R, at: u64, len: u64) -> Option<ReadFailure> {
     observed_fault(data.size(), at, len, data.read_fault(at, len))
 }
 
-pub(super) open spec fn available<R: Reader>(data: R, at: u64, len: u64) -> bool {
+pub(super) open spec fn available<R: ImageData>(data: R, at: u64, len: u64) -> bool {
     at + len <= data.size() && positioned_fault(data, at, len) is None
 }
 
@@ -136,7 +138,7 @@ pub(super) open spec fn zero(image: Seq<u8>, offset: u64) -> Zero {
 
 // The native Kani table and payload checks establish the typed borrow bridge.
 // These contracts carry coordinates, not just equality of equally spelled bytes.
-pub(super) trait Slices<'a>: Reader {
+pub(super) trait Views<'a>: ImageData {
     fn byte_base(bytes: &[u8]) -> *const u8;
     spec fn rows(bytes: &'a [u8], count: usize) -> &'a [WireRow];
     spec fn bytes(self, at: u64, len: u64) -> &'a [u8];
@@ -154,9 +156,14 @@ pub(super) trait Slices<'a>: Reader {
     fn cast_rows(bytes: &'a [u8], count: usize) -> (r: &'a [WireRow])
         requires bytes.len() == 64 * count,
         ensures r == Self::rows(bytes, count), r.len() == count;
+}
 
-    fn read_bytes_at(self, at: u64, len: u64) -> (r: Result<&'a [u8], Error>)
-        ensures r == if available(self, at, len) { Ok(self.bytes(at, len)) }
+pub(super) trait Slices<'a>: Reader + Views<'a> {
+    fn read_bytes_at(self, at: u64, len: u64, state: &mut Self::State, Ghost(allowed): Ghost<Set<Request>>) -> (r: Result<&'a [u8], Error>)
+        requires self.ready(allowed, old(state)), allowed.contains((at,len)),
+        ensures self.ready(allowed, final(state)),
+            final(state).calls() == old(state).calls().push((at,len)),
+            r == if available(self, at, len) { Ok(self.bytes(at, len)) }
             else { Err(failure(positioned_fault(self, at, len), "metadata bytes unavailable")) },
             r matches Ok(bytes) ==> self.image().len() <= u64::MAX &&
                 bytes.len() == len && located(self.image(), at as int, bytes@);
@@ -168,21 +175,21 @@ pub(super) open spec fn reply_at<'a, R: Slices<'a>>(source: R, at: u64, len: u64
     else { Err(failure(positioned_fault(source, at, len), "metadata bytes unavailable")) }
 }
 
-pub(super) struct Raw<R> { pub(super) source: R, pub(super) calls: Ghost<Seq<Request>> }
+pub(super) struct Raw<R> { pub(super) source: R, pub(super) allowed: Ghost<Set<Request>> }
 
 impl<'a, R: Slices<'a>> Bytes<'a> for Raw<R> {
     type Error = Error;
     open spec fn image(&self) -> Seq<u8> { self.source.image() }
-    open spec fn calls(&self) -> Seq<Request> { self.calls@ }
+    type State = R::State;
+    open spec fn ready(&self, state: &Self::State) -> bool { self.source.ready(self.allowed@,state) }
+    open spec fn permitted(&self, at: u64, len: u64) -> bool { self.allowed@.contains((at,len)) }
     open spec fn reply(&self, at: u64, len: u64) -> Result<&'a [u8], Error> { reply_at(self.source, at, len) }
     open spec fn overflow_error() -> Error { Error::Format("metadata byte count overflow") }
     fn byte_base(bytes: &[u8]) -> *const u8 { R::byte_base(bytes) }
     fn overflow() -> Error { Error::Format("metadata byte count overflow") }
 
-    fn read_bytes_at(&mut self, at: u64, len: u64) -> Result<&'a [u8], Error> {
-        let reply = self.source.read_bytes_at(at, len);
-        self.calls = Ghost(self.calls@.push((at,len)));
-        reply
+    fn read_bytes_at(&self, at: u64, len: u64, state: &mut Self::State) -> Result<&'a [u8], Error> {
+        self.source.read_bytes_at(at, len, state, self.allowed)
     }
 }
 
@@ -203,41 +210,6 @@ spec fn authorized<R: Reader>(cursor: Scoped<R>) -> bool {
     }
 }
 
-// The positioned cache sees only the in-bounds, nonempty requests emitted
-// by Metadata::bytes_at. Allow an independent disk reply on every attempt.
-pub(super) open spec fn cache_requests(size: int, calls: Seq<Request>, faults: Seq<Option<ReadFailure>>)
-    -> Seq<history::Request>
-    decreases calls.len(),
-{
-    if calls.len() == 0 { Seq::empty() } else {
-        let (at, len) = calls.first();
-        let rest = cache_requests(size, calls.drop_first(), faults.drop_first());
-        if len != 0 && at + len <= size { seq![(at, len, faults.first())] + rest } else { rest }
-    }
-}
-
-proof fn cache_eligible(image: Seq<u8>, allowed: Set<Request>, calls: Seq<Request>, faults: Seq<Option<ReadFailure>>)
-    requires faults.len() == calls.len(), forall|i: int| 0 <= i < calls.len() ==> allowed.contains(#[trigger] calls[i]),
-    ensures history::permitted(image, allowed, cache_requests(image.len() as int, calls, faults)),
-    decreases calls.len(),
-{
-    if calls.len() > 0 {
-        let tail = calls.drop_first();
-        assert forall|i: int| 0 <= i < tail.len() implies allowed.contains(#[trigger] tail[i]) by {
-            assert(tail[i] == calls[i + 1]);
-        }
-        cache_eligible(image, allowed, tail, faults.drop_first());
-        let rest = cache_requests(image.len() as int, tail, faults.drop_first());
-        let all = cache_requests(image.len() as int, calls, faults);
-        assert forall|i: int| 0 <= i < all.len() implies {
-            let (at, len, _) = #[trigger] all[i]; len > 0 && allowed.contains((at, len)) && at + len <= image.len()
-        } by {
-            if all.len() == rest.len() { assert(all[i] == rest[i]); }
-            else if i > 0 { assert(all[i] == rest[i - 1]); }
-        }
-    }
-}
-
 spec fn maybe(key: Option<Request>) -> Seq<Request> {
     match key { Some(q) => seq![q], None => Seq::empty() }
 }
@@ -246,21 +218,33 @@ spec fn on(enabled: bool, at: u64, len: u64) -> Seq<Request> {
     if enabled { seq![(at, len)] } else { Seq::empty() }
 }
 
-spec fn finished<R: Reader, T>(before: Scoped<R>, after: Scoped<R>, result: Result<T, Error>, fragment: Seq<Request>) -> bool {
+broadcast proof fn append_assoc(a: Seq<Request>, b: Seq<Request>, c: Seq<Request>)
+    ensures #[trigger] ((a + b) + c) == a + (b + c),
+{ assert((a + b) + c =~= a + (b + c)); }
+
+broadcast proof fn append_empty(a: Seq<Request>)
+    ensures #[trigger] (a + Seq::<Request>::empty()) == a,
+{ assert(a + Seq::<Request>::empty() =~= a); }
+
+spec fn finished<R: Reader, T>(before: Scoped<R>, after: Scoped<R>, result: Result<T, Error>, fragment: Seq<Request>,
+    before_state: &R::State, after_state: &R::State) -> bool {
+    &&& after.inner.ready(after.permitted@, after_state)
+    &&& after_state.calls() == before_state.calls() + fragment
     &&& after.inner == before.inner && after.permitted == before.permitted
     &&& after.calls@ =~= before.calls@ + fragment
     &&& authorized(after) && after.failed@ == io(result)
 }
 
-impl<R> Scoped<R> {
-    fn read_at<'a>(&mut self, at: u64) -> (r: Result<Zero, Error>) where R: Slices<'a>
-        requires old(self).failed@ is None, authorized(*old(self)), old(self).permitted@.contains((at, 64u64)),
-        ensures finished(*old(self), *final(self), r, seq![(at,64u64)]),
+impl<R: Reader> Scoped<R> {
+    fn read_at<'a>(&mut self, at: u64, state: &mut R::State) -> (r: Result<Zero, Error>) where R: Slices<'a>
+        requires old(self).failed@ is None, authorized(*old(self)), old(self).inner.ready(old(self).permitted@, old(state)), old(self).permitted@.contains((at, 64u64)),
+        ensures finished(*old(self), *final(self), r, seq![(at,64u64)], old(state), final(state)),
             as_option(r) == if available(old(self).inner, at, 64) { Some(zero(old(self).inner.image(), at)) } else { None },
             io(r) == positioned_fault(old(self).inner, at, 64),
     {
-        let mut reader = Positioned::<_, 64>(Raw { source: self.inner, calls: self.calls });
-        let reply = match reader.read_at(at) {
+        let ghost calls = state.calls();
+        let reader = Positioned::<_, 64>(Raw { source: self.inner, allowed: self.permitted });
+        let reply = match reader.read_at(at, state) {
             Ok(view) => {
                 proof { assert(view.bytes@.len() == 64); }
                 Ok(Zero {
@@ -271,42 +255,45 @@ impl<R> Scoped<R> {
             },
             Err(error) => Err(error),
         };
-        proof { assert(reader.0.calls@ =~= self.calls@ + seq![(at,64u64)]); }
-        self.calls = reader.0.calls;
+        self.calls = Ghost(self.calls@.push((at,64u64)));
         self.failed = Ghost(io(reply));
+        assert(state.calls() =~= calls + seq![(at,64u64)]);
         reply
     }
 
-    fn read_slice_at<'a, const WIDTH: usize>(&mut self, at: u64, count: usize) -> (r: Result<Option<Window<'a, WIDTH>>, Error>) where R: Slices<'a>
-        requires old(self).failed@ is None, authorized(*old(self)), count * WIDTH <= u64::MAX, old(self).permitted@.contains((at, (count * WIDTH) as u64)),
-        ensures finished(*old(self), *final(self), r, on(count * WIDTH <= usize::MAX, at, (count * WIDTH) as u64)),
+    fn read_slice_at<'a, const WIDTH: usize>(&mut self, at: u64, count: usize, state: &mut R::State) -> (r: Result<Option<Window<'a, WIDTH>>, Error>) where R: Slices<'a>
+        requires old(self).failed@ is None, authorized(*old(self)), old(self).inner.ready(old(self).permitted@, old(state)), count * WIDTH <= u64::MAX, old(self).permitted@.contains((at, (count * WIDTH) as u64)),
+        ensures finished(*old(self), *final(self), r, on(count * WIDTH <= usize::MAX, at, (count * WIDTH) as u64), old(state), final(state)),
             as_option(r) == if count * WIDTH <= usize::MAX && available(old(self).inner, at, (count * WIDTH) as u64)
             { Some(Some(window_at::<R, WIDTH>(old(self).inner, at, count))) } else { None },
             r matches Ok(Some(w)) ==> w.bytes.len() == count * WIDTH,
             io(r) == if count * WIDTH <= usize::MAX { positioned_fault(old(self).inner, at, (count * WIDTH) as u64) } else { None },
     {
-        let mut reader = Positioned::<_, WIDTH>(Raw { source: self.inner, calls: self.calls });
-        let reply = match reader.read_slice_at(at, count) {
+        let ghost calls = state.calls();
+        let reader = Positioned::<_, WIDTH>(Raw { source: self.inner, allowed: self.permitted });
+        let reply = match reader.read_slice_at(at, count, state) {
             Ok(view) => Ok(Some(Window { offset: at, count: view.count, bytes: view.bytes })),
             Err(error) => Err(error),
         };
-        proof { assert(reader.0.calls@ =~= self.calls@ + on(count * WIDTH <= usize::MAX, at, (count * WIDTH) as u64)); }
-        self.calls = reader.0.calls;
+        self.calls = Ghost(self.calls@ + on(count * WIDTH <= usize::MAX, at, (count * WIDTH) as u64));
         self.failed = Ghost(io(reply));
+        assert(state.calls() =~= calls + on(count * WIDTH <= usize::MAX, at, (count * WIDTH) as u64));
         reply
     }
 }
 
-impl<R> Scoped<R> {
-    fn read_bytes_at<'a>(&mut self, at: u64, len: u64) -> (r: Result<&'a [u8], Error>) where R: Slices<'a>
-        requires old(self).failed@ is None, authorized(*old(self)), old(self).permitted@.contains((at, len)),
-        ensures finished(*old(self), *final(self), r, seq![(at,len)]),
+impl<R: Reader> Scoped<R> {
+    fn read_bytes_at<'a>(&mut self, at: u64, len: u64, state: &mut R::State) -> (r: Result<&'a [u8], Error>) where R: Slices<'a>
+        requires old(self).failed@ is None, authorized(*old(self)), old(self).inner.ready(old(self).permitted@, old(state)), old(self).permitted@.contains((at, len)),
+        ensures finished(*old(self), *final(self), r, seq![(at,len)], old(state), final(state)),
             as_option(r) == if available(old(self).inner, at, len) { Some(old(self).inner.bytes(at, len)) } else { None },
             io(r) == positioned_fault(old(self).inner, at, len),
     {
-        let reply = self.inner.read_bytes_at(at, len);
+        let ghost calls = state.calls();
+        let reply = self.inner.read_bytes_at(at, len, state, self.permitted);
         self.calls = Ghost(self.calls@ + seq![(at,len)]);
         self.failed = Ghost(io(reply));
+        assert(state.calls() =~= calls + seq![(at,len)]);
         reply
     }
 }
@@ -407,54 +394,60 @@ impl Header {
         table_reads(self.e_phoff, self.program_count(data), self.e_phentsize, 56, self.zero_read(self.e_phnum == 0xffff))
     }
 
-    fn section_0<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<Option<Zero>, Error>)
-        requires old(data).failed@ is None, authorized(*old(data)), old(data).permitted@.contains((self.e_shoff, 64u64)),
-        ensures finished(*old(data), *final(data), r, self.zero_read(true)),
+    fn section_0<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>, state: &mut R::State) -> (r: Result<Option<Zero>, Error>)
+        requires old(data).failed@ is None, authorized(*old(data)), old(data).inner.ready(old(data).permitted@, old(state)), old(data).permitted@.contains((self.e_shoff, 64u64)),
+        ensures finished(*old(data), *final(data), r, self.zero_read(true), old(state), final(state)),
             as_option(r) == self.first(old(data).inner), io(r) == self.zero_fault(old(data).inner),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_zero.rs")) }
 
-    fn phnum<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<u32, Error>)
-        requires old(data).failed@ is None, authorized(*old(data)), old(data).permitted@.contains((self.e_shoff, 64u64)),
-        ensures finished(*old(data), *final(data), r, self.zero_read(self.e_phnum == 0xffff)),
+    fn phnum<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>, state: &mut R::State) -> (r: Result<u32, Error>)
+        requires old(data).failed@ is None, authorized(*old(data)), old(data).inner.ready(old(data).permitted@, old(state)), old(data).permitted@.contains((self.e_shoff, 64u64)),
+        ensures finished(*old(data), *final(data), r, self.zero_read(self.e_phnum == 0xffff), old(state), final(state)),
             as_option(r) == self.program_count(old(data).inner), io(r) == self.program_fault(old(data).inner),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/program_count.rs")) }
 
-    fn shnum<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<u32, Error>)
-        requires old(data).failed@ is None, authorized(*old(data)), old(data).permitted@.contains((self.e_shoff, 64u64)),
-        ensures finished(*old(data), *final(data), r, self.zero_read(self.e_shnum == 0)),
+    fn shnum<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>, state: &mut R::State) -> (r: Result<u32, Error>)
+        requires old(data).failed@ is None, authorized(*old(data)), old(data).inner.ready(old(data).permitted@, old(state)), old(data).permitted@.contains((self.e_shoff, 64u64)),
+        ensures finished(*old(data), *final(data), r, self.zero_read(self.e_shnum == 0), old(state), final(state)),
             as_option(r) == self.section_count(old(data).inner), io(r) == self.section_fault(old(data).inner),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_count.rs")) }
 
-    fn shstrndx<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<u32, Error>)
-        requires old(data).failed@ is None, authorized(*old(data)), old(data).permitted@.contains((self.e_shoff, 64u64)),
-        ensures finished(*old(data), *final(data), r, self.zero_read(self.e_shstrndx == 0xffff)),
+    fn shstrndx<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>, state: &mut R::State) -> (r: Result<u32, Error>)
+        requires old(data).failed@ is None, authorized(*old(data)), old(data).inner.ready(old(data).permitted@, old(state)), old(data).permitted@.contains((self.e_shoff, 64u64)),
+        ensures finished(*old(data), *final(data), r, self.zero_read(self.e_shstrndx == 0xffff), old(state), final(state)),
             as_option(r) == self.name_index(old(data).inner), io(r) == self.index_fault(old(data).inner),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/name_index.rs")) }
 
-    fn section_strings_index<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<SectionIndex, Error>)
-        requires old(data).failed@ is None, authorized(*old(data)), old(data).permitted@.contains((self.e_shoff, 64u64)),
-        ensures finished(*old(data), *final(data), r, self.zero_read(self.e_shstrndx == 0xffff)), io(r) == self.index_fault(old(data).inner),
+    fn section_strings_index<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>, state: &mut R::State) -> (r: Result<SectionIndex, Error>)
+        requires old(data).failed@ is None, authorized(*old(data)), old(data).inner.ready(old(data).permitted@, old(state)), old(data).permitted@.contains((self.e_shoff, 64u64)),
+        ensures finished(*old(data), *final(data), r, self.zero_read(self.e_shstrndx == 0xffff), old(state), final(state)), io(r) == self.index_fault(old(data).inner),
             as_option(r) == match self.name_index(old(data).inner) { Some(i) => Some(SectionIndex(i as usize)), None => None },
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_strings_index.rs")) }
 
-    fn program_headers<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<Option<Window<'a, 56>>, Error>)
-        requires old(data).failed@ is None, authorized(*old(data)), old(data).permitted@.contains((self.e_shoff, 64u64)),
+    fn program_headers<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>, state: &mut R::State) -> (r: Result<Option<Window<'a, 56>>, Error>)
+        requires old(data).failed@ is None, authorized(*old(data)), old(data).inner.ready(old(data).permitted@, old(state)), old(data).permitted@.contains((self.e_shoff, 64u64)),
             self.program_count(old(data).inner) matches Some(n) ==> old(data).permitted@.contains((self.e_phoff, (n * 56) as u64)),
-        ensures finished(*old(data), *final(data), r, self.program_reads(old(data).inner)),
+        ensures finished(*old(data), *final(data), r, self.program_reads(old(data).inner), old(state), final(state)),
             as_option(r) == window(old(data).inner, self.e_phoff, self.program_count(old(data).inner), self.e_phentsize),
             io(r) == window_fault::<R,56>(old(data).inner, self.e_phoff, self.program_count(old(data).inner),
                 self.program_fault(old(data).inner), self.e_phentsize),
-    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/program_table.rs")) }
+    {
+        broadcast use append_assoc, append_empty;
+        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/program_table.rs"))
+    }
 
-    fn section_headers<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>) -> (r: Result<Option<Window<'a, 64>>, Error>)
-        requires old(data).failed@ is None, authorized(*old(data)), old(data).permitted@.contains((self.e_shoff, 64u64)),
+    fn section_headers<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &mut Scoped<R>, state: &mut R::State) -> (r: Result<Option<Window<'a, 64>>, Error>)
+        requires old(data).failed@ is None, authorized(*old(data)), old(data).inner.ready(old(data).permitted@, old(state)), old(data).permitted@.contains((self.e_shoff, 64u64)),
             self.section_count(old(data).inner) matches Some(n) ==> old(data).permitted@.contains((self.e_shoff, (n * 64) as u64)),
-        ensures finished(*old(data), *final(data), r, self.section_reads(old(data).inner)),
+        ensures finished(*old(data), *final(data), r, self.section_reads(old(data).inner), old(state), final(state)),
             as_option(r) == window(old(data).inner, self.e_shoff, self.section_count(old(data).inner), self.e_shentsize),
             r matches Ok(Some(w)) ==> w.bytes.len() == 64 * w.count,
             io(r) == window_fault::<R,64>(old(data).inner, self.e_shoff, self.section_count(old(data).inner),
                 self.section_fault(old(data).inner), self.e_shentsize),
-    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_table.rs")) }
+    {
+        broadcast use append_assoc, append_empty;
+        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_table.rs"))
+    }
 }
 
 // An extended count is read first. Only a present, nonempty table with the
@@ -548,10 +541,10 @@ impl<R> WireTables<R> {
 }
 
 impl WireRow {
-    fn data<'a, R: Slices<'a>>(&self, endian: elf_wire_rows::LittleEndian, data: &mut Scoped<R>)
+    fn data<'a, R: Slices<'a>>(&self, endian: elf_wire_rows::LittleEndian, data: &mut Scoped<R>, state: &mut R::State)
         -> (r: Result<&'a [u8], Error>)
-        requires old(data).failed@ is None, authorized(*old(data)), elf_wire_rows::file_range(self.0@) matches Some((at, len)) ==> old(data).permitted@.contains((at, len)),
-        ensures finished(*old(data), *final(data), r, maybe(elf_wire_rows::file_range(self.0@))),
+        requires old(data).failed@ is None, authorized(*old(data)), old(data).inner.ready(old(data).permitted@, old(state)), elf_wire_rows::file_range(self.0@) matches Some((at, len)) ==> old(data).permitted@.contains((at, len)),
+        ensures finished(*old(data), *final(data), r, maybe(elf_wire_rows::file_range(self.0@)), old(state), final(state)),
             as_option(r) == match elf_wire_rows::file_range(self.0@) {
             None => Some::<&[u8]>(&[]),
             Some((at, len)) => if available(old(data).inner, at, len) { Some(old(data).inner.bytes(at, len)) } else { None },
@@ -571,6 +564,11 @@ fn structural_or_io(e: Error) -> (r: Error)
 impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
     type Error = Error;
     type Raw = WireRow;
+    type State = R::State;
+
+    open spec fn ready(&self, state: &Self::State) -> bool {
+        self.data.ready(requests(self), state)
+    }
 
     closed spec fn reads(&self, phase: Phase) -> Seq<Request> {
         let h = self.header;
@@ -625,10 +623,9 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
     closed spec fn format_error() -> Error { Error::Format("malformed ELF") }
     closed spec fn compressed_names_error() -> Error { Error::Format("compressed ELF section names") }
 
-    fn sections(&self, trace: &mut Ghost<Seq<Request>>) -> Result<&'a [WireRow], Error> {
+    fn sections(&self, state: &mut Self::State) -> Result<&'a [WireRow], Error> {
         let mut cursor = self.reader();
-        let result = self.header.section_headers(LittleEndian, &mut cursor);
-        *trace = Ghost(trace@ + cursor.calls@);
+        let result = self.header.section_headers(LittleEndian, &mut cursor, state);
         match result {
             Ok(None) => Ok(&[]),
             Ok(Some(w)) => Ok(R::cast_rows(w.bytes, w.count)),
@@ -636,10 +633,9 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
         }
     }
 
-    fn name_index(&self, trace: &mut Ghost<Seq<Request>>) -> Result<usize, Error> {
+    fn name_index(&self, state: &mut Self::State) -> Result<usize, Error> {
         let mut cursor = self.reader();
-        let result = self.header.section_strings_index(LittleEndian, &mut cursor);
-        *trace = Ghost(trace@ + cursor.calls@);
+        let result = self.header.section_strings_index(LittleEndian, &mut cursor, state);
         match result {
             Ok(i) => Ok(i.0),
             Err(e) => Err(structural_or_io(e)),
@@ -651,30 +647,27 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
             compressed:row.sh_flags(elf_wire_rows::LittleEndian) & 0x800 != 0}
     }
 
-    fn strings(&self, row: &WireRow, trace: &mut Ghost<Seq<Request>>) -> Result<&'a [u8], Error> {
+    fn strings(&self, row: &WireRow, state: &mut Self::State) -> Result<&'a [u8], Error> {
         let mut cursor = self.reader();
-        let result = row.data(elf_wire_rows::LittleEndian, &mut cursor);
-        *trace = Ghost(trace@ + cursor.calls@);
+        let result = row.data(elf_wire_rows::LittleEndian, &mut cursor, state);
         match result {
             Ok(bytes) => Ok(bytes),
             Err(e) => Err(structural_or_io(e)),
         }
     }
 
-    fn program_count(&self, trace: &mut Ghost<Seq<Request>>) -> Result<u32, Error> {
+    fn program_count(&self, state: &mut Self::State) -> Result<u32, Error> {
         let mut cursor = self.reader();
-        let result = self.header.phnum(LittleEndian, &mut cursor);
-        *trace = Ghost(trace@ + cursor.calls@);
+        let result = self.header.phnum(LittleEndian, &mut cursor, state);
         match result {
             Ok(n) => Ok(n),
             Err(e) => Err(structural_or_io(e)),
         }
     }
 
-    fn programs(&self, trace: &mut Ghost<Seq<Request>>) -> Result<u64, Error> {
+    fn programs(&self, state: &mut Self::State) -> Result<u64, Error> {
         let mut cursor = self.reader();
-        let result = self.header.program_headers(LittleEndian, &mut cursor);
-        *trace = Ghost(trace@ + cursor.calls@);
+        let result = self.header.program_headers(LittleEndian, &mut cursor, state);
         match result {
             Ok(None) => Ok(0),
             Ok(Some(w)) => Ok(56 * w.count as u64),
@@ -764,81 +757,6 @@ pub(super) proof fn structural_trace<'a, R: Slices<'a>>(s: &WireTables<R>, h: De
     let count = extend(s,names,Phase::ProgramCount);
     if reached == 4 { return; }
     extend(s,count,Phase::Programs);
-}
-
-// Project the actual admission reads through Metadata::bytes_at and the
-// production cache schedule, allowing distinct replies even on repeated keys.
-pub(super) proof fn projected_cache<'a, R: Slices<'a>>(s: &WireTables<R>, calls: Seq<Request>,
-    disk: Seq<Option<ReadFailure>>, error: Option<ReadFailure>) -> (consumed: nat)
-    requires trace_law(s,calls,error), disk.len() == calls.len(), s.data.size() == s.data.image().len(),
-    ensures ({
-        let image = s.data.image();
-        let reads = cache_requests(s.data.size() as int,calls,disk);
-        let (blocks, loads, read_fault) = history::schedule(image, Seq::empty(), reads);
-        let fault = match read_fault { Some(e) => Some((loads.last(),e)), None => None };
-        &&& history::permitted(image,requests(s),reads)
-        &&& loads.len() <= SLOTS && history::valid(image,blocks,requests(s))
-        &&& history::keys(blocks) == if read_fault is Some { loads.drop_last() } else { loads }
-        &&& consumed <= reads.len() && (read_fault is None ==> consumed == reads.len())
-        &&& history::schedule(image,Seq::empty(),reads.take(consumed as int)) == (blocks,loads,read_fault)
-        &&& history::schedule(image,Seq::empty(),history::frozen(reads,fault)) == (blocks,loads,read_fault)
-    }),
-{
-    let image = s.data.image();
-    let reads = cache_requests(s.data.size() as int,calls,disk);
-    cache_eligible(image,requests(s),calls,disk);
-    request_bound(s);
-    history::admitted_prefix(image,Seq::empty(),requests(s),reads);
-    let (_,loads,read_fault) = history::schedule(image,Seq::empty(),reads);
-    let kept = if read_fault is Some { loads.drop_last() } else { loads };
-    assert(history::keys(Seq::empty()) + kept =~= kept);
-    history::static_fault(image,Seq::empty(),requests(s),reads)
-}
-
-// Supply the logical reader's replies to the physical scheduler. A claimed
-// The final request produces its modeled error exactly when it is a cold miss.
-// An error assigned to a cache hit produces no positioned failure.
-pub(super) open spec fn logical_replies<R: Reader>(data: R, calls: Seq<Request>) -> Seq<Option<ReadFailure>> {
-    calls.map_values(|q: Request| positioned_fault(data,q.0,q.1))
-}
-
-pub(super) proof fn terminal_fault<'a, R: Slices<'a>>(s: &WireTables<R>, calls: Seq<Request>,
-    blocks: Seq<crate::metadata_cache::Block>, error: Option<ReadFailure>)
-    requires follows(s,calls,error), s.data.size() == s.data.image().len(),
-    ensures ({
-        let image = s.data.image();
-        let reads = cache_requests(image.len() as int,calls,logical_replies(s.data,calls));
-        let (after, _, observed) = history::schedule(image,blocks,reads);
-        observed == match error {
-            Some(e) if crate::metadata_cache::misses(after,after.len() as int,calls.last().0,calls.last().1) => Some(e),
-            _ => None,
-        }
-    }),
-    decreases calls.len(),
-{
-    if calls.len() == 0 { return; }
-    let image = s.data.image();
-    let (at,n) = calls.first();
-    let rest = calls.drop_first();
-    let disk = logical_replies(s.data,calls);
-    assert(disk.drop_first() =~= logical_replies(s.data,rest));
-    let tail = cache_requests(image.len() as int,rest,disk.drop_first());
-    let reads = cache_requests(image.len() as int,calls,disk);
-    let issued = n > 0 && at + n <= image.len();
-    if issued { assert(reads.drop_first() =~= tail); }
-    if calls.len() == 1 { assert(calls.first() == calls.last()); return; }
-    assert(follows(s,rest,error)) by {
-        assert forall|i:int| 0 <= i < rest.len() implies {
-            let (at,n) = #[trigger] rest[i];
-            &&& requests(s).contains((at,n))
-            &&& positioned_fault(s.data,at,n) == if i+1 == rest.len() { error } else { None }
-        } by { assert(rest[i] == calls[i+1]); }
-    }
-    assert(rest.last() == calls.last());
-    let next = if issued && crate::metadata_cache::misses(blocks,blocks.len() as int,at,n) {
-        blocks.push((at,image.subrange(at as int,at+n)))
-    } else { blocks };
-    terminal_fault(s,rest,next,error);
 }
 
 pub(super) proof fn prove_from_image<'a, R: Slices<'a>>(data: R, header: Header, shape: Declared, t: &Tables<'a, WireRow>)

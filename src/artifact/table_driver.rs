@@ -34,17 +34,22 @@ pub(super) struct Identified<S> {
 proof_trait! {
     trait Start<'a> {
         spec {
+            spec fn ready(&self, state: &<Self::Observed as Source<'a>>::State) -> bool;
             spec fn size(&self) -> u64;
             spec fn identified(&self) -> Result<Identified<Self::Observed>, Self::Error>;
+            proof fn observed_ready(&self, state: &<Self::Observed as Source<'a>>::State)
+                ensures self.identified() matches Ok(h) ==> self.ready(state) == h.source.ready(state);
             spec fn policy(&self, fields: ElfHeaderVersion) -> bool;
             spec fn diagnostic(fault: Rejection) -> Self::Error;
         }
         type Error;
         type Observed: Source<'a, Error = Self::Error>;
         fn length(&self) -> (n: u64) { ensures n == self.size(), }
-        fn header(&self, #[cfg(verus_keep_ghost)] trace: &mut Ghost<Seq<Request>>) -> (r: Result<Identified<Self::Observed>, Self::Error>) {
-            requires self.size() >= 64, old(trace)@ == Seq::empty(),
-            ensures r == self.identified(), final(trace)@ == seq![(0u64, 64u64)],
+        fn header(&self, #[cfg(verus_keep_ghost)] state: &mut <Self::Observed as Source<'a>>::State) -> (r: Result<Identified<Self::Observed>, Self::Error>) {
+            requires self.size() >= 64, self.ready(old(state)), old(state).calls() == Seq::empty(),
+            ensures r == self.identified(), self.ready(final(state)),
+                final(state).calls() == seq![(0u64, 64u64)],
+                r matches Ok(h) ==> h.source.ready(final(state)),
         }
         fn allows(self, fields: ElfHeaderVersion) -> (r: bool) {
             requires self.size() >= 64, fields.version > 1,
@@ -86,33 +91,36 @@ pub(super) open spec fn admission_reads<'a, S: Start<'a>>(start: S) -> Seq<Reque
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(trace)@ == Seq::empty(),
-    ensures r == admission(start), final(trace)@ == admission_reads(start),
+    requires start.ready(old(state)), old(state).calls() == Seq::empty(),
+    ensures r == admission(start), start.ready(final(state)), final(state).calls() == admission_reads(start),
 ))]
 pub(super) fn admit<'a, S: Start<'a>>(
     start: S,
-    #[cfg(verus_keep_ghost)] trace: &mut Ghost<Seq<Request>>,
+    #[cfg(verus_keep_ghost)] state: &mut <S::Observed as Source<'a>>::State,
 ) -> Result<ObservedTables<'a, S>, S::Error> {
     if start.length() < 64 {
         return Err(S::reject(Rejection::Malformed));
     }
     let header = start.header(
         #[cfg(verus_keep_ghost)]
-        trace,
+        state,
     )?;
     let version = header.version;
     if version.version == 0 {
         return Err(S::reject(Rejection::Malformed));
     }
+    proof_decl! { let ghost initial = start; }
     if version.version != 1 && !start.allows(version) {
         return Err(S::reject(Rejection::UnsupportedVersion));
     }
-    tables(
+    let result = tables(
         &header.source,
         header.declared,
         #[cfg(verus_keep_ghost)]
-        trace,
-    )
+        state,
+    );
+    proof! { initial.observed_ready(state); }
+    result
 }
 
 pub(super) struct Declared {
@@ -131,6 +139,8 @@ pub(super) struct RowKind {
 proof_trait! {
     trait Source<'a> {
         spec {
+            type State: Trace;
+            spec fn ready(&self, state: &Self::State) -> bool;
             spec fn reads(&self, phase: Phase) -> Seq<Request>;
             spec fn section_rows(&self) -> Result<&'a [Self::Raw], Self::Error>;
             spec fn index(&self) -> Result<usize, Self::Error>;
@@ -143,24 +153,28 @@ proof_trait! {
         }
         type Error;
         type Raw: ObjectRow;
-        fn sections(&self, #[cfg(verus_keep_ghost)] trace: &mut Ghost<Seq<Request>>) -> (r: Result<&'a [Self::Raw], Self::Error>) {
-            ensures r == self.section_rows(), r matches Ok(rows) ==> 64 * rows.len() <= u64::MAX,
-                final(trace)@ == old(trace)@ + self.reads(Phase::Sections),
+        fn sections(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<&'a [Self::Raw], Self::Error>) {
+            requires self.ready(old(state)),
+            ensures self.ready(final(state)), r == self.section_rows(), r matches Ok(rows) ==> 64 * rows.len() <= u64::MAX,
+                final(state).calls() == old(state).calls() + self.reads(Phase::Sections),
         }
-        fn name_index(&self, #[cfg(verus_keep_ghost)] trace: &mut Ghost<Seq<Request>>) -> (r: Result<usize, Self::Error>) {
-            ensures r == self.index(), final(trace)@ == old(trace)@ + self.reads(Phase::NameIndex),
+        fn name_index(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<usize, Self::Error>) {
+            requires self.ready(old(state)),
+            ensures self.ready(final(state)), r == self.index(), final(state).calls() == old(state).calls() + self.reads(Phase::NameIndex),
         }
         fn kind(&self, row: &Self::Raw) -> (r: RowKind) { ensures r == self.row_kind(row), }
-        fn strings(&self, row: &Self::Raw, #[cfg(verus_keep_ghost)] trace: &mut Ghost<Seq<Request>>) -> (r: Result<&'a [u8], Self::Error>) {
-            requires self.section_rows() matches Ok(rows) && self.index() matches Ok(i) &&
+        fn strings(&self, row: &Self::Raw, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<&'a [u8], Self::Error>) {
+            requires self.ready(old(state)), self.section_rows() matches Ok(rows) && self.index() matches Ok(i) &&
                 i < rows.len() && *row == rows@[i as int],
-            ensures r == self.string_bytes(row), final(trace)@ == old(trace)@ + self.reads(Phase::Strings),
+            ensures self.ready(final(state)), r == self.string_bytes(row), final(state).calls() == old(state).calls() + self.reads(Phase::Strings),
         }
-        fn program_count(&self, #[cfg(verus_keep_ghost)] trace: &mut Ghost<Seq<Request>>) -> (r: Result<u32, Self::Error>) {
-            ensures r == self.resolved_program_count(), final(trace)@ == old(trace)@ + self.reads(Phase::ProgramCount),
+        fn program_count(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<u32, Self::Error>) {
+            requires self.ready(old(state)),
+            ensures self.ready(final(state)), r == self.resolved_program_count(), final(state).calls() == old(state).calls() + self.reads(Phase::ProgramCount),
         }
-        fn programs(&self, #[cfg(verus_keep_ghost)] trace: &mut Ghost<Seq<Request>>) -> (r: Result<u64, Self::Error>) {
-            ensures r == self.program_bytes(), final(trace)@ == old(trace)@ + self.reads(Phase::Programs),
+        fn programs(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<u64, Self::Error>) {
+            requires self.ready(old(state)),
+            ensures self.ready(final(state)), r == self.program_bytes(), final(state).calls() == old(state).calls() + self.reads(Phase::Programs),
         }
         fn malformed(&self) -> (r: Self::Error) { ensures r == Self::format_error(), }
         fn compressed_names(&self) -> (r: Self::Error) { ensures r == Self::compressed_names_error(), }
@@ -170,6 +184,10 @@ proof_trait! {
 verus! {
 
 pub(super) type Request = (u64, u64);
+
+pub(super) trait Trace {
+    spec fn calls(&self) -> Seq<Request>;
+}
 
 pub(super) enum Phase { Sections, NameIndex, Strings, ProgramCount, Programs }
 
@@ -235,27 +253,28 @@ pub(super) proof fn admitted<'a, S: Source<'a>>(source: &S, h: Declared, t: &Tab
 
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == inspect(source, header),
-    final(trace)@ == through(source, inspection(source, header).1, old(trace)@),
+#[cfg_attr(verus_keep_ghost, verus_spec(r => requires source.ready(old(state)),
+    ensures source.ready(final(state)), r == inspect(source, header),
+    final(state).calls() == through(source, inspection(source, header).1, old(state).calls()),
 ))]
 pub(super) fn tables<'a, S: Source<'a>>(
     source: &S,
     header: Declared,
-    #[cfg(verus_keep_ghost)] trace: &mut Ghost<Seq<Request>>,
+    #[cfg(verus_keep_ghost)] state: &mut S::State,
 ) -> Result<Tables<'a, S::Raw>, S::Error> {
     if header.header_size < 64 || header.direct_sections >= 0xff00 {
         return Err(source.malformed());
     }
     let rows = source.sections(
         #[cfg(verus_keep_ghost)]
-        trace,
+        state,
     )?;
     if rows.is_empty() || source.kind(&rows[0]).kind != 0 {
         return Err(source.malformed());
     }
     let index = source.name_index(
         #[cfg(verus_keep_ghost)]
-        trace,
+        state,
     )?;
     if index == 0 || index >= rows.len() {
         return Err(source.malformed());
@@ -271,7 +290,7 @@ pub(super) fn tables<'a, S: Source<'a>>(
     let names = source.strings(
         names,
         #[cfg(verus_keep_ghost)]
-        trace,
+        state,
     )?;
     if !names.is_empty() && (names[0] != 0 || names[names.len() - 1] != 0) {
         return Err(source.malformed());
@@ -279,14 +298,14 @@ pub(super) fn tables<'a, S: Source<'a>>(
     if (header.program_offset == 0)
         != (source.program_count(
             #[cfg(verus_keep_ghost)]
-            trace,
+            state,
         )? == 0)
     {
         return Err(source.malformed());
     }
     let programs = source.programs(
         #[cfg(verus_keep_ghost)]
-        trace,
+        state,
     )?;
     Ok(Tables {
         headers: Headers {

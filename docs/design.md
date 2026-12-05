@@ -91,9 +91,12 @@ A file-backed metadata inspection denotes a prefix of positioned reads of
 the image recorded by the descriptor. The reader asks for the ELF header,
 section data needed to resolve counts and names, and the corresponding
 tables. A request must fit inside the image. Empty requests and windows
-already contained in one successful read issue no positioned read. A
-terminal read failure ends the prefix and the editor returns that original
-error. A short successful read fills a prefix and advances both the file
+already contained in one successful read issue no positioned read. Each
+request advances the same cache before the parser decides which observation
+to request next. A miss attempts one allocation and exact read for that
+interval, or rejects an unrepresentable length before allocation. A terminal
+failure retains the previously cached bytes, ends the prefix and supplies the
+original error to the editor. A short successful read fills a prefix and advances both the file
 offset and the unfilled destination by the returned count. The standard
 library retries an interrupted syscall on that same remaining range.
 A zero-byte read with bytes still due returns unexpected EOF.

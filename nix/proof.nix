@@ -52,9 +52,17 @@ let
     block() { { echo '{'; sed -n "$1" "$reader"; echo '}'; } > "$out/$2.rs"; }
     reader=read/elf/file.rs
     # Replace generic POD dispatch by its exact ELF64 positioned-read contract.
-    { echo '{'; sed -n '595,602p' "$reader" | sed 's/\.read_at::<Self>(0)/.read_header_at(0)/'; echo '}'; } > "$out/header_parse.rs"
+    { echo '{'; sed -n '595,602p' "$reader" | sed 's/\.read_at::<Self>(0)/.read_header_at(0, state)/'; echo '}'; } > "$out/header_parse.rs"
     block '609,615p' header_supported
     { echo '{'; sed -n '635p' "$reader" | sed 's/Self::Endian/LittleEndian/'; echo '}'; } > "$out/header_endian.rs"
+    # Pass the same verification state through positioned reads, including
+    # calls from one locked dependency method into another.
+    state() {
+      sed -e 's/(endian, data)/(endian, data, state)/g' \
+        -e 's/\.read_at(shoff)/.read_at(shoff, state)/' \
+        -e 's/\.read_slice_at(\([^)]*\))/.read_slice_at(\1, state)/' \
+        -e 's/\.read_bytes_at(offset, size)/.read_bytes_at(offset, size, state)/'
+    }
     body() {
       {
         echo '{'
@@ -84,12 +92,16 @@ let
     block '722,724p' row_name
     block '751,755p' row_file_range
     block '767,772p' row_data
+    for fragment in section_zero program_count section_count name_index program_table section_table section_strings_index row_data; do
+      state < "$out/$fragment.rs" > "$out/$fragment.tmp"
+      mv "$out/$fragment.tmp" "$out/$fragment.rs"
+    done
     reader=read/util.rs
     block '325,326p' lazy_name
     reader=read/read_ref.rs
-    { echo '{'; sed -n '70,72p' "$reader" | sed 's/self\.read_bytes_at/self.0.read_bytes_at/'; echo '}'; } > "$out/typed_read_bytes.rs"
-    block '98p' typed_read_at
-    block '123p' typed_read_slice_at
+    { echo '{'; sed -n '70,72p' "$reader" | sed 's/self\.read_bytes_at(\*offset, size)/self.0.read_bytes_at(*offset, size, state)/'; echo '}'; } > "$out/typed_read_bytes.rs"
+    { echo '{'; sed -n '98p' "$reader" | sed 's/\.read(\&mut offset)/.read(\&mut offset, state)/'; echo '}'; } > "$out/typed_read_at.rs"
+    { echo '{'; sed -n '123p' "$reader" | sed 's/\.read_slice(\&mut offset, count)/.read_slice(\&mut offset, count, state)/'; echo '}'; } > "$out/typed_read_slice_at.rs"
     # Specialize the ReadRef wire widths and delegate to the POD guards below.
     typed() {
       {
@@ -98,6 +110,7 @@ let
           -e 's/mem::size_of::<T>()/WIDTH/g' \
           -e 's/WIDTH\.try_into().map_err(|_| ())?/WIDTH as u64/' \
           -e '/\.try_into()/d; s/\.ok_or(())?$/.ok_or(R::overflow())? as u64;/; /\.map_err(|_| ())?;/d' \
+          -e 's/\.read_bytes(offset, size)/.read_bytes(offset, size, state)/' \
           -e 's/from_bytes(bytes)/Self::cast_one(bytes)/; s/slice_from_bytes(bytes, count)/Self::cast_slice(bytes, count)/'
         echo '}'
       } > "$out/$2.rs"

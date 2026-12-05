@@ -57,21 +57,25 @@ impl Cache {
         count: u64,
         read: impl FnOnce(u64, u64) -> io::Result<Vec<u8>>,
     ) -> Result<&[u8], ()> {
-        self.with_pending(|error| metadata_cache::file_at(&self.blocks, offset, count, error, read))
+        self.with_pending(|error| {
+            metadata_cache::file_at(&self.blocks, offset, count, error, &mut (), |_, p, n| {
+                read(p, n)
+            })
+        })
     }
 }
 
 impl<'a> Metadata<'a, '_> {
-    fn file_bytes_at(self, offset: u64, count: u64) -> Result<&'a [u8], ()> {
+    fn file_bytes_at(mut self, offset: u64, count: u64) -> Result<&'a [u8], ()> {
         self.cache.with_pending(|error| {
             metadata_cache::bytes_at(
                 self.file.size(),
-                None,
                 offset,
                 count,
                 &self.cache.blocks,
                 error,
-                |at, len| self.file.read(at, len),
+                &mut self.file,
+                |file, at, len| file.read(at, len),
             )
         })
     }

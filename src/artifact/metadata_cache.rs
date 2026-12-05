@@ -43,7 +43,7 @@ verus! {
 // get_or_init appends exactly its input; the positioned reader cannot reenter
 // this private cache. Both operations borrow from the actual OnceCell.
 proof_trait! {
-    trait Slot {
+    pub(crate) trait Slot {
         spec { spec fn address(&self) -> (int,int); }
         fn block<'a>(&'a self, #[cfg(verus_keep_ghost)] state:&Tracked<CacheState>)
             -> (r: Option<&'a (u64,Vec<u8>)>) {
@@ -74,85 +74,6 @@ impl Slot for std::cell::OnceCell<(u64, Vec<u8>)> {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires
-        old(state)@@.blocks.len() <= slots.len(),
-        forall|i:int| 0 <= i < slots.len() ==> (#[trigger] slots@[i]).address() == (old(state)@@.owner,i),
-        old(state)@@.blocks.len() < slots.len() && misses(old(state)@@.blocks,old(state)@@.blocks.len() as int,at,len)
-            ==> load.requires((at,len)),
-    ensures ({
-        let before = old(state)@@.blocks;
-        let after = final(state)@@.blocks;
-        &&& final(state)@@.owner == old(state)@@.owner
-        &&& final(state)@@.loads == if before.len() < slots.len() && misses(before,before.len() as int,at,len) {
-            old(state)@@.loads.push((at,len))
-        } else { old(state)@@.loads }
-        &&& if misses(before,before.len() as int,at,len) {
-            if before.len() == slots.len() { result == Err(None) && after == before }
-            else { match result {
-                Ok(part) => after == before.push((at,part@)) &&
-                    exists|bytes:Vec<u8>| #[trigger] load.ensures((at,len),Ok(bytes)) && part@ == bytes@,
-                Err(Some(e)) => after == before && load.ensures((at,len), Err(e)),
-                Err(None) => false,
-            } }
-        } else {
-            &&& after == before
-            &&& result matches Ok(part) && part.len() == len
-            &&& exists|i:int| 0 <= i < before.len() && misses(before,i,at,len) && covers(#[trigger] before[i],at,len)
-                && result->Ok_0@ == before[i].1.subrange(at - before[i].0,at - before[i].0 + len)
-                && forall|image:Seq<u8>| #[trigger] located(image,before[i].0 as int,before[i].1) ==>
-                    located(image,at as int,result->Ok_0@)
-        }
-    }),
-))]
-#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
-#[cfg_attr(
-    not(verus_keep_ghost),
-    expect(
-        clippy::needless_lifetimes,
-        reason = "Verus also borrows the cache token"
-    )
-)]
-pub(super) fn read<'a, C: Slot, E, L: FnOnce(u64, u64) -> Result<Vec<u8>, E>>(
-    slots: &'a [C],
-    at: u64,
-    len: u64,
-    load: L,
-    #[cfg(verus_keep_ghost)] state: &mut Tracked<CacheState>,
-) -> Result<&'a [u8], Option<E>> {
-    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-        invariant state@ == old(state)@, iter.index() <= state@@.blocks.len(),
-            misses(state@@.blocks,iter.index(),at,len),
-    ))]
-    for cell in slots {
-        if let Some((base, block)) = cell.block(
-            #[cfg(verus_keep_ghost)]
-            state,
-        ) {
-            if let Some(part) = within(block, *base, at, len) {
-                return Ok(part);
-            }
-        } else {
-            proof! {
-                let tracked cache = state.borrow_mut();
-                cache.inner.loads = cache.inner.loads.push((at,len));
-            }
-            return match load(at, len) {
-                Ok(bytes) => {
-                    let retained = cell.store(
-                        (at, bytes),
-                        #[cfg(verus_keep_ghost)]
-                        state,
-                    );
-                    Ok(&retained.1)
-                }
-                Err(error) => Err(Some(error)),
-            };
-        }
-    }
-    Err(None)
-}
-
 verus! {
     pub(crate) open spec fn snapshot(image:Seq<u8>, blocks:Seq<Block>) -> bool {
         forall|i:int| 0 <= i < blocks.len() ==> located(image,(#[trigger] blocks[i]).0 as int,blocks[i].1)
@@ -175,14 +96,25 @@ verus! {
     }
 
     #[verifier::prophetic]
-    pub(crate) open spec fn positioned<E,F:FnOnce(u64,u64)->Result<Vec<u8>,E>>(load:F, image:Seq<u8>,at:u64,len:u64) -> bool {
-        &&& load.requires((at,len))
-        &&& forall|bytes:Vec<u8>| #[trigger] load.ensures((at,len),Ok(bytes)) ==>
-            at as int + len <= image.len() && bytes@ == image.subrange(at as int,at as int+len)
+    pub(crate) open spec fn loaded<S,E,F:FnOnce(&mut S,u64,u64)->Result<Vec<u8>,E>>(
+        load:F, before:S, after:S, at:u64, n:u64, reply:Result<Vec<u8>,E>,
+    ) -> bool {
+        exists|used:&mut S| *used == before && *final(used) == after &&
+            #[trigger] load.ensures((used,at,n),reply)
     }
 
     #[verifier::prophetic]
-    pub(crate) open spec fn file_reply<E,F:FnOnce(u64,u64)->Result<Vec<u8>,E>>(image:Seq<u8>,at:u64,len:u64,
+    pub(crate) open spec fn positioned<S,E,F:FnOnce(&mut S,u64,u64)->Result<Vec<u8>,E>>(
+        load:F,before:S,image:Seq<u8>,at:u64,n:u64,
+    ) -> bool {
+        &&& forall|used:&mut S| *used == before ==> #[trigger] load.requires((used,at,n))
+        &&& forall|after:S,bytes:Vec<u8>| #[trigger] loaded(load,before,after,at,n,Ok(bytes)) ==>
+            at as int + n <= image.len() && bytes@ == image.subrange(at as int,at as int+n)
+    }
+
+    #[verifier::prophetic]
+    pub(crate) open spec fn file_reply<S,E,F:FnOnce(&mut S,u64,u64)->Result<Vec<u8>,E>>(image:Seq<u8>,at:u64,len:u64,
+        initial:S, final_io:S,
         capacity:nat, before:CacheView, after:CacheView, prior:Option<E>, error:Option<E>, load:F, r:Result<&[u8],()>) -> bool {
         let fetch = prior is None && needs_load(before,capacity,at,len);
         &&& after.owner == before.owner
@@ -193,11 +125,11 @@ verus! {
         &&& if fetch {
             match r {
                 Ok(part) => after.blocks == before.blocks.push((at,part@)) && error is None &&
-                    exists|bytes:Vec<u8>| #[trigger] load.ensures((at,len),Ok(bytes)) && bytes@ == part@,
-                Err(()) => after.blocks == before.blocks && (error matches Some(e) && load.ensures((at,len),Err(e))),
+                    exists|bytes:Vec<u8>| #[trigger] loaded(load,initial,final_io,at,len,Ok(bytes)) && bytes@ == part@,
+                Err(()) => after.blocks == before.blocks && (error matches Some(e) && loaded(load,initial,final_io,at,len,Err(e))),
             }
         } else {
-            &&& after.blocks == before.blocks && error == prior
+            &&& final_io == initial && after.blocks == before.blocks && error == prior
             &&& r.is_ok() == (prior is None && !misses(before.blocks,before.blocks.len() as int,at,len))
         }
     }
@@ -206,15 +138,17 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires (*old(pending)) is None ==> owns(slots@,old(state)@@) && snapshot(source@,old(state)@@.blocks),
         (*old(pending)) is None && needs_load(old(state)@@,slots.len() as nat,at,len) ==>
-            positioned(load,source@,at,len),
-    ensures file_reply(source@,at,len,slots.len() as nat,old(state)@@,final(state)@@,
+            positioned(load,*old(io),source@,at,len),
+    ensures file_reply(source@,at,len,*old(io),*final(io),slots.len() as nat,old(state)@@,final(state)@@,
         *old(pending),*final(pending),load,r),
 ))]
-pub(super) fn file_at<'a, C: Slot, E, F: FnOnce(u64, u64) -> Result<Vec<u8>, E>>(
+#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
+pub(super) fn file_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<Vec<u8>, E>>(
     slots: &'a [C],
     at: u64,
     len: u64,
     pending: &mut Option<E>,
+    io: &mut S,
     load: F,
     #[cfg(verus_keep_ghost)] source: Ghost<Seq<u8>>,
     #[cfg(verus_keep_ghost)] state: &mut Tracked<CacheState>,
@@ -223,29 +157,49 @@ pub(super) fn file_at<'a, C: Slot, E, F: FnOnce(u64, u64) -> Result<Vec<u8>, E>>
         return Err(());
     }
     proof_decl! { let ghost before = state@@.blocks; }
-    match read(
-        slots,
-        at,
-        len,
-        load,
-        #[cfg(verus_keep_ghost)]
-        state,
-    ) {
-        Ok(part) => {
-            proof! {
-                let after = state@@.blocks;
-                if misses(before,before.len() as int,at,len) {
-                    assert(covers(after[before.len() as int],at,len));
-                    assert(part@.subrange(0,len as int) =~= part@);
-                }
+    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+        invariant state@ == old(state)@, iter.index() <= state@@.blocks.len(),
+            misses(before,iter.index(),at,len), *io == *old(io), *pending == *old(pending),
+    ))]
+    for cell in slots {
+        if let Some((base, block)) = cell.block(
+            #[cfg(verus_keep_ghost)]
+            state,
+        ) {
+            if let Some(part) = within(block, *base, at, len) {
+                return Ok(part);
             }
-            Ok(part)
-        }
-        Err(error) => {
-            *pending = error;
-            Err(())
+        } else {
+            proof! {
+                let tracked cache = state.borrow_mut();
+                cache.inner.loads = cache.inner.loads.push((at,len));
+            }
+            let reply = load(io, at, len);
+            proof! {
+                assert(loaded(load,*old(io),*io,at,len,reply));
+            }
+            return match reply {
+                Ok(bytes) => {
+                    let block = cell.store(
+                        (at, bytes),
+                        #[cfg(verus_keep_ghost)]
+                        state,
+                    );
+                    proof! {
+                        let after = state@@.blocks;
+                        assert(covers(after[before.len() as int],at,len));
+                        assert(block.1@.subrange(0,len as int) =~= block.1@);
+                    }
+                    Ok(&block.1)
+                }
+                Err(error) => {
+                    *pending = Some(error);
+                    Err(())
+                }
+            };
         }
     }
+    Err(())
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -262,39 +216,35 @@ pub(super) fn memory_at(image: &[u8], at: u64, len: u64) -> Result<&[u8], ()> {
     within(image, 0, at, len).ok_or(())
 }
 
-/// Check the recorded size before serving memory or reading a retained file block.
+/// Check the recorded size before returning or loading file bytes.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires
         source@.len() == size,
-        image is None && len > 0 && at as int+len <= size && (*old(pending)) is None ==>
+        len > 0 && at as int+len <= size && (*old(pending)) is None ==>
             owns(slots@,old(state)@@) && snapshot(source@,old(state)@@.blocks),
-        image matches Some(bytes) ==> bytes@ == source@,
-        image is None && len > 0 && at as int+len <= size && (*old(pending)) is None &&
-            needs_load(old(state)@@,slots.len() as nat,at,len) ==> positioned(load,source@,at,len),
+        len > 0 && at as int+len <= size && (*old(pending)) is None &&
+            needs_load(old(state)@@,slots.len() as nat,at,len) ==> positioned(load,*old(io),source@,at,len),
     ensures
         r matches Ok(part) ==> part.len() == len && located(source@,at as int,part@),
-        if at as int+len <= size && len > 0 && image is None {
-            file_reply(source@,at,len,slots.len() as nat,old(state)@@,final(state)@@,
+        if at as int+len <= size && len > 0 {
+            file_reply(source@,at,len,*old(io),*final(io),slots.len() as nat,old(state)@@,final(state)@@,
                 *old(pending),*final(pending),load,r)
         } else {
-            *final(pending) == *old(pending) && final(state)@@ == old(state)@@ &&
+            *final(io) == *old(io) && *final(pending) == *old(pending) && final(state)@@ == old(state)@@ &&
                 r.is_ok() == (at as int+len <= size)
         },
 ))]
-pub(super) fn bytes_at<'a, C: Slot, E, F: FnOnce(u64, u64) -> Result<Vec<u8>, E>>(
+pub(super) fn bytes_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<Vec<u8>, E>>(
     size: u64,
-    image: Option<&'a [u8]>,
     at: u64,
     len: u64,
     slots: &'a [C],
     pending: &mut Option<E>,
+    io: &mut S,
     load: F,
     #[cfg(verus_keep_ghost)] source: Ghost<Seq<u8>>,
     #[cfg(verus_keep_ghost)] state: &mut Tracked<CacheState>,
 ) -> Result<&'a [u8], ()> {
-    if let Some(bytes) = image {
-        return memory_at(bytes, at, len);
-    }
     range_end(at, len, size).ok_or(())?;
     if len == 0 {
         let empty: &[u8] = &[];
@@ -306,6 +256,7 @@ pub(super) fn bytes_at<'a, C: Slot, E, F: FnOnce(u64, u64) -> Result<Vec<u8>, E>
         at,
         len,
         pending,
+        io,
         load,
         #[cfg(verus_keep_ghost)]
         source,
@@ -348,7 +299,7 @@ fn five_slot_read_prefix() {
     let mut observed = Vec::new();
     let mut request = |at, n, reply| {
         let mut pending = None;
-        bytes_at(256, None, at, n, &cells, &mut pending, |p, len| {
+        bytes_at(256, at, n, &cells, &mut pending, &mut (), |_, p, len| {
             observed.push((p, len));
             reply
         })
@@ -367,20 +318,19 @@ fn five_slot_read_prefix() {
     assert_eq!(request(120, 1, Err(2)), Err(None));
     let memory = [9, 8, 7, 6];
     let mut pending = Some(37);
-    let forbidden = |_, _| -> Result<Vec<u8>, i32> { panic!("unexpected positioned read") };
+    let forbidden =
+        |_: &mut (), _, _| -> Result<Vec<u8>, i32> { panic!("unexpected positioned read") };
     assert!(
-        bytes_at(4, None, 4, 0, &cells, &mut pending, forbidden)
+        bytes_at(4, 4, 0, &cells, &mut pending, &mut (), forbidden)
             .unwrap()
             .is_empty()
     );
-    assert!(bytes_at(4, None, 5, 0, &cells, &mut pending, forbidden).is_err());
+    assert!(bytes_at(4, 5, 0, &cells, &mut pending, &mut (), forbidden).is_err());
     assert_eq!(
-        bytes_at(4, Some(&memory), 1, 2, &cells, &mut pending, forbidden)
-            .unwrap()
-            .as_ptr(),
+        memory_at(&memory, 1, 2).unwrap().as_ptr(),
         memory[1..].as_ptr()
     );
-    assert!(bytes_at(256, None, 102, 2, &cells, &mut pending, forbidden).is_err());
+    assert!(bytes_at(256, 102, 2, &cells, &mut pending, &mut (), forbidden).is_err());
     assert_eq!(pending, Some(37));
     assert_eq!(
         observed,
