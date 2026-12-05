@@ -158,10 +158,14 @@ for observations allowed by those contracts. [Caller-visible outcomes](./wrapper
 ### Lifecycle proof boundary
 
 The launch driver admits each operation from the preceding stage and uses the
-same saved signal state for the child hook and the parent guard. The finished
-observation binds the waiter to the spawned child and determines the report.
-Cleanup has one observation state. Its projection supplies both the caller's
-cleanup result and the addressed accesses needed by the PID lifetime proof.
+same saved signal state for the child hook and the parent guard. The session
+owns the spawned child from polling through cleanup. Each operation requires
+a phase that permits it and preserves the session's identity and group
+policy. A terminal poll closes both supervision and cleanup. An uncertain
+final cleanup wait also closes access. The current observation determines
+the report. The kernel proof uses reservation while access is open and looks
+up group membership at each send. [Session](../src/process/supervision.rs) ·
+[PID reservation](../src/process/identity.rs)
 The composition theorem follows the exact wait word into completion, direct
 edit and publication, and into the byte from a returning wrapper whose
 adapter passes that result through. It also covers reported launch errors,

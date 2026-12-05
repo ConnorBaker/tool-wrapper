@@ -105,20 +105,9 @@ use vstd::prelude::*;
 verus! {
     spec fn reaped_status<M,E>(stage: launch::Stage<M,E>, report: launch::Report<E>, status:child::WaitStatus) -> bool {
         &&& status.0 == 0 ==> (report.restoration matches signals::SignalRestoration::Attempted { disposition, mask } && disposition is Ok && mask is Ok)
-        &&& stage matches launch::Stage::Finished(seen) && {
-            &&& seen.waits.len() > 0 && seen.waits.last() == supervision::Access::Reap(seen.pid,status)
-            &&& child::decoded(status.0) == Some(child::Child::Exited(status))
-            &&& identity::owned_accesses(seen.waits, seen.pid, seen.group is Shared)
-        }
-    }
-
-    proof fn reaped_from_launch<P:launch::Parent>(stage: launch::Stage<P::Mask,P::Error>, watched:P::Mask,
-        report:launch::Report<P::Error>, status:child::WaitStatus)
-        requires launch::reported::<P>(stage,watched,report), report.result() == Ok(child::Outcome::Exited(status)),
-        ensures reaped_status(stage,report,status),
-    {
-        let seen = stage->Finished_0;
-        assert(seen.waits + seen.cleanup.accesses(seen.pid) =~= seen.waits);
+        &&& stage matches launch::Stage::Finished(seen) && seen.phase == supervision::Phase::Reaped(status)
+            && identity::protected(seen.pid, seen.group is Shared)
+        &&& child::decoded(status.0) == Some(child::Child::Exited(status))
     }
 
     /// A returning application that passes through run_then's result. The inputs
@@ -152,9 +141,6 @@ verus! {
             },
         },
     {
-        if let Ok(child::Outcome::Exited(status)) = outcome {
-            reaped_from_launch::<P>(stage,watched,report,status);
-        }
         let raw = match outcome { Ok(child::Outcome::Exited(s)) => s.0, _ => 0 };
         entry::supervised_exit_byte(entry, callback, byte, raw, outcome, state, phase, forwarded);
     }
@@ -193,9 +179,7 @@ verus! {
                 }
             }
         },
-    {
-        if log.len() > 1 { reaped_from_launch::<L>(stage,watched,report,child::WaitStatus(0)); }
-    }
+    {}
 
     /// A rename attempt follows the caller's exact editor and sync on the opened staged file.
     proof fn published_producer<L:launch::Parent<Error=E>,P,D,Cmd,S,C,H,E,B:producer::Builder<P,Command=Cmd,Error=E>>(
@@ -233,11 +217,7 @@ verus! {
                 }
             })
         }),
-    {
-        if log.len() > 0 {
-            reaped_from_launch::<L>(stage,watched,report,child::WaitStatus(0));
-        }
-    }
+    {}
 
     /// Exercise the contracts together with an arbitrary number of Unix words.
     fn gnu_round_trip(words: &[Vec<u8>])

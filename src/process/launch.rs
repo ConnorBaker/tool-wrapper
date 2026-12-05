@@ -3,11 +3,14 @@
 use super::child::{Outcome, WaitStatus};
 use super::entry::LAUNCH_FAILED;
 use super::group::Group;
-use super::reap::{self, ChildCleanup, DirectChild};
+use super::reap::{self, ChildCleanup};
 use super::signals::{self, SignalIo, SignalRestoration, UnrestoredStop};
-use super::supervision::Supervision;
+use super::supervision::DirectChild;
 #[cfg(verus_keep_ghost)]
-use super::{identity, supervision};
+use super::{
+    identity,
+    supervision::{self, Phase},
+};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -127,8 +130,7 @@ verus! {
         Leased(Group),
         Armed(Group),
         Failed(E),
-        Spawned(Group,i32),
-        Watching(Group,i32,M,bool),
+        Spawned(Group,i32,M,bool),
         Finished(Observation<M,E>),
     }
 
@@ -137,9 +139,7 @@ verus! {
         pub pid: i32,
         pub watched: M,
         pub rejected: bool,
-        pub waits: Seq<supervision::Access<i32,WaitStatus>>,
-        pub cleanup: reap::Cleanup<E>,
-        pub failure: Option<E>,
+        pub phase: Phase<E>,
         pub stop: Option<UnrestoredStop<E>>,
     }
 
@@ -165,15 +165,13 @@ verus! {
                 && report.cleanup is None && report.unrestored_stop is None && report.restoration is Attempted,
             Stage::Finished(seen) => {
                 &&& seen.watched == watched && report.restoration is Attempted
-                &&& if seen.rejected { seen.waits.len() == 0 && seen.failure == Some(P::pipe_diagnostic()) }
-                    else { seen.waits.len() > 0 }
-                &&& identity::owned_accesses(seen.waits + seen.cleanup.accesses(seen.pid), seen.pid, seen.group is Shared)
-                &&& match (supervision::reaped(seen.waits), seen.failure) {
-                    (Some(s), None) => seen.cleanup is Unchecked && seen.stop is None
-                        && super::child::decoded(s.0) == Some(super::child::Child::Exited(s))
-                        && report.outcome == Ok(Outcome::Exited(s)) && report.cleanup is None,
-                    (None, Some(e)) => report.outcome == Err(e) && report.cleanup is Some
-                        && report.cleanup == reap::account::<P::Child>(seen.cleanup,e),
+                &&& identity::protected(seen.pid, seen.group is Shared)
+                &&& match report.outcome {
+                    Ok(Outcome::Exited(status)) => !seen.rejected && seen.phase == Phase::Reaped(status)
+                        && seen.stop is None && report.cleanup is None
+                        && super::child::decoded(status.0) == Some(super::child::Child::Exited(status)),
+                    Err(error) => (seen.rejected ==> error == P::pipe_diagnostic()) && report.cleanup is Some
+                        && report.cleanup == reap::account::<P::Child>(seen.phase,seen.rejected,error),
                     _ => false,
                 }
                 &&& report.unrestored_stop == seen.stop
@@ -192,7 +190,6 @@ proof_trait! {
         type Mask: Copy;
         type Action: Copy;
         type Child: DirectChild<Error = Self::Error>;
-        type Waiter: Supervision<Error = Self::Error, Child = Self::Child>;
         type Error: super::child::WaitError;
 
         fn protect(&mut self, setup: ChildSetup<Self::Mask,Self::Action>) -> (r: ()) {
@@ -217,30 +214,22 @@ proof_trait! {
             requires old(self).state().stage is Leased, old(self).state().saved == Some(setup),
             ensures final(self).state() == (State { stage: Stage::Armed(old(self).state().stage->Leased_0), ..old(self).state() }),
         }
-        fn spawn(&mut self) -> (r: Result<Self::Child,Self::Error>) {
+        fn spawn(&mut self, watched: &Self::Mask) -> (r: Result<(Self::Child,bool),Self::Error>) {
             requires old(self).state().stage is Armed,
             ensures final(self).state() == (State { stage: match r {
-                Ok(child) => Stage::Spawned(old(self).state().stage->Armed_0,child.identity()), Err(e) => Stage::Failed(e),
-            }, ..old(self).state() }), r matches Ok(child) ==> child.cleanup() is Unchecked,
-        }
-        fn prepare_wait(&mut self, child: &mut Self::Child, watched: &Self::Mask)
-            -> (r: (Self::Waiter, bool)) {
-            requires old(self).state().stage matches Stage::Spawned(_,pid) && pid == old(child).identity(),
-            ensures final(child).identity() == old(child).identity(), final(child).cleanup() == old(child).cleanup(),
-                final(self).state() == (State { stage: Stage::Watching(
-                    old(self).state().stage->Spawned_0,old(child).identity(),*watched,r.1), ..old(self).state() }),
-                supervision::ready_to_supervise(&r.0),
+                Ok((child,rejected)) => Stage::Spawned(old(self).state().stage->Armed_0,child.state().pid,*watched,rejected), Err(e) => Stage::Failed(e),
+            }, ..old(self).state() }),
+                r matches Ok((child,rejected)) ==> supervision::ready(child.state(),rejected) && child.state().shared == (old(self).state().stage->Armed_0 is Shared),
         }
         fn pipe_error() -> (r: Self::Error) { ensures r == Self::pipe_diagnostic(), }
-        fn release_child(&mut self, child: Self::Child, waiter: Self::Waiter) -> (r: Option<UnrestoredStop<Self::Error>>) {
-            requires old(self).state().stage matches Stage::Watching(_,pid,_,_) && pid == child.identity(),
-            ensures r == waiter.state().unrestored_stop, final(self).state() == (State {
+        fn release_child(&mut self, child: Self::Child) -> (r: Option<UnrestoredStop<Self::Error>>) {
+            requires old(self).state().stage matches Stage::Spawned(group,pid,_,_)
+                && pid == child.state().pid && child.state().shared == (group is Shared),
+            ensures r == child.state().unrestored_stop, final(self).state() == (State {
                 stage: Stage::Finished(Observation {
-                    group: old(self).state().stage->Watching_0,
-                    pid: child.identity(), watched: old(self).state().stage->Watching_2,
-                    rejected: old(self).state().stage->Watching_3,
-                    waits: waiter.state().accesses, cleanup: child.cleanup(), stop: r,
-                    failure: if old(self).state().stage->Watching_3 { Some(Self::pipe_diagnostic()) } else { waiter.state().failure },
+                    group: old(self).state().stage->Spawned_0, pid: child.state().pid,
+                    watched: old(self).state().stage->Spawned_2, rejected: old(self).state().stage->Spawned_3,
+                    phase: child.state().phase, stop: r,
                 }), ..old(self).state()
             }),
         }
@@ -256,18 +245,21 @@ proof_trait! {
     requires old(io).state().stage is Initial, old(io).state().saved == Some(setup),
     ensures final(io).state().saved == old(io).state().saved, match r {
         Err(error) => final(io).state().stage == Stage::Failed(error),
-        Ok((group,child)) => final(io).state().stage == Stage::Spawned(group,child.identity()) && child.cleanup() is Unchecked,
+        Ok((group,child,rejected)) => final(io).state().stage == Stage::Spawned(group,child.state().pid,*watched,rejected)
+            && supervision::ready(child.state(),rejected) && child.state().shared == (group is Shared),
     },
 ))]
 fn spawn<P: Parent>(
     io: &mut P,
     setup: ChildSetup<P::Mask, P::Action>,
-) -> Result<(Group, P::Child), P::Error> {
+    watched: &P::Mask,
+) -> Result<(Group, P::Child, bool), P::Error> {
     let group = io.group();
     io.configure(group.argument());
     io.attach_lease()?;
     io.install(setup);
-    Ok((group, io.spawn()?))
+    let (child, rejected) = io.spawn(watched)?;
+    Ok((group, child, rejected))
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -309,17 +301,17 @@ pub(super) fn run<P: Parent, S: SignalIo<Mask = P::Mask, Child = P::Action, Erro
         action,
     };
     io.protect(setup);
-    let (outcome, cleanup, unrestored_stop) = match spawn(io, setup) {
+    let (outcome, cleanup, unrestored_stop) = match spawn(io, setup, watched) {
         Err(error) => (Ok(Outcome::LaunchFailed(error)), None, None),
-        Ok((group, mut child)) => {
-            let (mut waiter, rejected) = io.prepare_wait(&mut child, watched);
+        Ok((group, mut child, rejected)) => {
+            proof! { identity::protect(child.state().pid, group is Shared); }
             let rejection = if rejected {
                 Some(P::pipe_error())
             } else {
                 None
             };
-            let (result, cleanup) = reap::run(&mut waiter, &mut child, group.shared(), rejection);
-            let stop = io.release_child(child, waiter);
+            let (result, cleanup) = reap::run(&mut child, group.shared(), rejection);
+            let stop = io.release_child(child);
             (
                 match result {
                     Ok(status) => Ok(Outcome::Exited(status)),

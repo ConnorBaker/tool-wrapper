@@ -234,14 +234,20 @@ fn returns_127() {
 #[test]
 fn fatal_supervision_error_reaps_only_the_owned_child() -> io::Result<()> {
     // Both processes stay alive waiting for their independently held stdin.
+    let session = |handle| LinuxChild {
+        handle,
+        watched: watched_signals(),
+        unrestored_stop: None,
+    };
     let start = || {
         Command::new("cat")
             .stdin(std::process::Stdio::piped())
             .spawn()
+            .map(session)
     };
     let mut sibling = start()?;
     let mut child = start()?;
-    let pid = Pid::from_child(&child);
+    let pid = Pid::from_child(&child.handle);
     let fatal = io::Error::from_raw_os_error(libc::EIO);
     let cleanup = reap::finish(&mut child, &fatal);
     assert!(
@@ -253,15 +259,15 @@ fn fatal_supervision_error_reaps_only_the_owned_child() -> io::Result<()> {
         rustix::io::Errno::CHILD
     );
     assert_eq!(
-        child.try_wait()?.and_then(|s| s.signal()),
+        child.handle.try_wait()?.and_then(|s| s.signal()),
         Some(libc::SIGKILL)
     );
     // WNOWAIT ensures the kernel has made the status available without
     // consuming it. The cleanup probe itself must preserve this exit word.
     use rustix::process::{WaitId, WaitIdOptions, waitid};
-    let mut ended = Command::new("sh").args(["-c", "exit 37"]).spawn()?;
+    let mut ended = session(Command::new("sh").args(["-c", "exit 37"]).spawn()?);
     waitid(
-        WaitId::Pid(Pid::from_child(&ended)),
+        WaitId::Pid(Pid::from_child(&ended.handle)),
         WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
     )?;
     let cleanup = reap::finish(&mut ended, &fatal);
@@ -270,16 +276,15 @@ fn fatal_supervision_error_reaps_only_the_owned_child() -> io::Result<()> {
     let lost = io::Error::from_raw_os_error(libc::ECHILD);
     let cleanup = reap::finish(&mut sibling, &lost);
     assert!(matches!(cleanup, ChildCleanup::OwnershipLost));
-    assert!(sibling.try_wait()?.is_none());
-    drop(sibling.stdin.take());
-    assert!(sibling.wait()?.success());
+    assert!(sibling.handle.try_wait()?.is_none());
+    drop(sibling.handle.stdin.take());
+    assert!(sibling.handle.wait()?.success());
     Ok(())
 }
 
 #[test]
 fn sigwait_receipt_preserves_a_thread_directed_signal() -> io::Result<()> {
     use signals::SignalIo;
-    use supervision::Supervision;
 
     // The thread owns the signal and its mask until it exits.
     let received = std::thread::spawn(|| -> io::Result<_> {
@@ -293,11 +298,7 @@ fn sigwait_receipt_preserves_a_thread_directed_signal() -> io::Result<()> {
         LinuxSignalIo.block(&watched)?;
         // SAFETY: SIGUSR1 is blocked on this thread. raise targets this thread.
         assert_eq!(unsafe { libc::raise(libc::SIGUSR1) }, 0);
-        LinuxSupervision {
-            watched,
-            unrestored_stop: None,
-        }
-        .receive()
+        receive_signal(&watched)
     })
     .join()
     .unwrap()?;

@@ -434,8 +434,7 @@ struct LinuxLaunch<'a> {
 impl launch::Parent for LinuxLaunch<'_> {
     type Mask = libc::sigset_t;
     type Action = libc::sigaction;
-    type Child = std::process::Child;
-    type Waiter = LinuxSupervision;
+    type Child = LinuxChild;
     type Error = io::Error;
 
     fn protect(&mut self, setup: launch::ChildSetup<Self::Mask, Self::Action>) {
@@ -470,23 +469,18 @@ impl launch::Parent for LinuxLaunch<'_> {
         }
     }
 
-    fn spawn(&mut self) -> io::Result<Self::Child> {
-        self.command.spawn()
-    }
-
-    fn prepare_wait(
-        &mut self,
-        child: &mut Self::Child,
-        watched: &Self::Mask,
-    ) -> (LinuxSupervision, bool) {
-        drop(child.stdin.take());
-        (
-            LinuxSupervision {
+    fn spawn(&mut self, watched: &Self::Mask) -> io::Result<(Self::Child, bool)> {
+        let mut handle = self.command.spawn()?;
+        drop(handle.stdin.take());
+        let rejected = handle.stdout.is_some() || handle.stderr.is_some();
+        Ok((
+            LinuxChild {
+                handle,
                 watched: *watched,
                 unrestored_stop: None,
             },
-            child.stdout.is_some() || child.stderr.is_some(),
-        )
+            rejected,
+        ))
     }
 
     fn pipe_error() -> io::Error {
@@ -496,13 +490,8 @@ impl launch::Parent for LinuxLaunch<'_> {
         )
     }
 
-    fn release_child(
-        &mut self,
-        child: Self::Child,
-        waiter: LinuxSupervision,
-    ) -> Option<UnrestoredStop<io::Error>> {
-        drop(child);
-        waiter.unrestored_stop
+    fn release_child(&mut self, child: Self::Child) -> Option<UnrestoredStop<io::Error>> {
+        child.unrestored_stop
     }
 
     fn release(
@@ -676,35 +665,6 @@ impl entry::Exec for LinuxExec<'_> {
     }
 }
 
-impl reap::DirectChild for std::process::Child {
-    type Error = io::Error;
-
-    fn pid(&self) -> i32 {
-        Pid::from_child(self).as_raw_pid()
-    }
-
-    fn lost_child(error: &io::Error) -> bool {
-        error.raw_os_error() == Some(libc::ECHILD)
-    }
-
-    fn no_such_process(error: &io::Error) -> bool {
-        error.raw_os_error() == Some(libc::ESRCH)
-    }
-
-    fn poll(&mut self) -> io::Result<Option<child::WaitStatus>> {
-        self.try_wait()
-            .map(|status| status.map(child::WaitStatus::from_exit_status))
-    }
-
-    fn terminate(&mut self) -> io::Result<()> {
-        self.kill()
-    }
-
-    fn reap(&mut self) -> io::Result<child::WaitStatus> {
-        self.wait().map(child::WaitStatus::from_exit_status)
-    }
-}
-
 fn terminal_process_group() -> group::Group {
     group::choose(&LinuxTerminal)
 }
@@ -741,7 +701,8 @@ impl group::Terminal for LinuxTerminal {
     }
 }
 
-struct LinuxSupervision {
+struct LinuxChild {
+    handle: std::process::Child,
     watched: libc::sigset_t,
     unrestored_stop: Option<UnrestoredStop<io::Error>>,
 }
@@ -804,13 +765,16 @@ impl child::WaitError for io::Error {
     }
 }
 
-impl supervision::Supervision for LinuxSupervision {
-    type Child = std::process::Child;
+impl supervision::DirectChild for LinuxChild {
     type Signal = Signal;
     type Error = io::Error;
 
-    fn wait_raw(&mut self, child: &Self::Child) -> io::Result<Option<(i32, i32)>> {
-        let pid = Pid::from_child(child);
+    fn pid(&self) -> i32 {
+        Pid::from_child(&self.handle).as_raw_pid()
+    }
+
+    fn wait_raw(&mut self) -> io::Result<Option<(i32, i32)>> {
+        let pid = Pid::from_child(&self.handle);
         let flags = WaitOptions::NOHANG | WaitOptions::UNTRACED | WaitOptions::CONTINUED;
         let observed = retry_on_intr(|| waitpid(Some(pid), flags))
             .map(|pair| pair.map(|(actual, status)| (actual.as_raw_pid(), status.as_raw())));
@@ -818,15 +782,7 @@ impl supervision::Supervision for LinuxSupervision {
     }
 
     fn receive(&mut self) -> io::Result<wake::Notice<Delivery<Signal>>> {
-        let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
-        // SAFETY: watched is a valid signal set and info is writable. The
-        // checked receipt decoder reads the output only on success.
-        let number = unsafe { libc::sigwaitinfo(&raw const self.watched, info.as_mut_ptr()) };
-        WATCHED.received(
-            &LinuxSignalReceipt { number, info },
-            libc::EINTR,
-            libc::SI_KERNEL,
-        )
+        receive_signal(&self.watched)
     }
 
     fn suspend(&mut self, signal: i32) -> io::Result<()> {
@@ -845,14 +801,47 @@ impl supervision::Supervision for LinuxSupervision {
         })
     }
 
-    fn forward(&mut self, target: supervision::Target<&Self::Child>, delivery: Delivery<Signal>) {
+    fn forward(&mut self, target: supervision::Target, delivery: Delivery<Signal>) {
+        let pid = Pid::from_child(&self.handle);
         let _ = match target {
-            supervision::Target::Process(c) => kill_process(Pid::from_child(c), delivery.signal),
-            supervision::Target::Group(c) => {
-                kill_process_group(Pid::from_child(c), delivery.signal)
-            }
+            supervision::Target::Process => kill_process(pid, delivery.signal),
+            supervision::Target::Group => kill_process_group(pid, delivery.signal),
         };
     }
+
+    fn lost_child(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(libc::ECHILD)
+    }
+
+    fn no_such_process(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(libc::ESRCH)
+    }
+
+    fn poll(&mut self, _: &io::Error) -> io::Result<Option<child::WaitStatus>> {
+        self.handle
+            .try_wait()
+            .map(|status| status.map(child::WaitStatus::from_exit_status))
+    }
+
+    fn terminate(&mut self) -> io::Result<()> {
+        self.handle.kill()
+    }
+
+    fn reap(&mut self) -> io::Result<child::WaitStatus> {
+        self.handle.wait().map(child::WaitStatus::from_exit_status)
+    }
+}
+
+fn receive_signal(watched: &libc::sigset_t) -> io::Result<wake::Notice<Delivery<Signal>>> {
+    let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: watched is a valid signal set and info is writable. The
+    // checked receipt decoder reads the output only on success.
+    let number = unsafe { libc::sigwaitinfo(watched, info.as_mut_ptr()) };
+    WATCHED.received(
+        &LinuxSignalReceipt { number, info },
+        libc::EINTR,
+        libc::SI_KERNEL,
+    )
 }
 
 struct LinuxStop {

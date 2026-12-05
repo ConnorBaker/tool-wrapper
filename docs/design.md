@@ -221,24 +221,31 @@ diagnostic, an error, a signal, or an exit code.
 Each successful spawn introduces one direct child. Supervision and any
 cleanup share that child's identity until the last wait that can release
 it. A group send addresses the membership at the time of the send.
+The session owns the child handle from spawn through its final observation.
+Polling and forwarding operate on that owner. A terminal poll closes both
+operations. A failed supervision opens cleanup only for the same child,
+and a final cleanup wait closes access even when its result is uncertain.
+The Linux reservation premise applies while that authority is open.
+The group decision fixes which address can be used for forwarding.
+A shared-group continue must also see a nonterminal poll after receipt.
 An error during supervision retains its original cause. Given that cause,
 the latest cleanup observation determines both what can happen next and
 what the caller learns. A successful command or a primary `ECHILD` issues
 no cleanup operations. A probe either recovers status, fails, or admits
 termination. Termination success or `ESRCH` admits a final wait. Every
 other termination error ends cleanup. The final wait reports its status
-or error and closes the wrapper's access to the child. Earlier steps are
-implied by the admitted transition, so they need no separate record to
-derive the report or the child accesses used in the PID lifetime proof.
+or error and closes the wrapper's access to the child. The current
+observation establishes which earlier steps admitted it and determines the
+reported outcome.
 [Cleanup](../src/process/reap.rs) · [Child identity](../src/process/identity.rs)
 
 Launch admits effects in order. Once the original signal state is saved,
 one group selection determines both the command configuration and the
 forwarding target. Lease installation must succeed before the hook is armed
 with the original signal state and parent identity. A successful spawn
-introduces the child that must be used to prepare the waiter. A waiter
-uses the blocked mask, and implicit output pipes reject supervision before
-its first poll. The wait and cleanup observations determine the report.
+introduces a session owning the handle and using the blocked mask.
+Implicit output pipes admit only cleanup. The session's last observation
+determines the report.
 Both restorations for the original signal state precede release of the
 parent guard. Earlier effects are certified by admission to the current
 stage. The application uses the reaped status and restoration results

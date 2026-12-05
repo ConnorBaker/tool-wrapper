@@ -517,12 +517,13 @@ finite syscall retries and eventual resumption after a stop.
 [Verified wake model](../src/process/wake.rs)
 [Linux notification implementation](https://codebrowser.dev/linux/linux/kernel/signal.c.html#2168)
 
-The child handle, the wait PID, and the process or group signal destination
-come from the same launch. The model allows a different process to reuse
-the numeric PID after the final wait, and group membership to change between
-sends. It proves every earlier child-directed operation addresses the
-original process under Linux's unreaped-PID reservation and exclusive
-reaping. [PID lifetime proof](../src/process/identity.rs)
+The session owns the spawned handle. Wait and cleanup get their PID from
+that handle. Forwarding gets the same PID and the target kind selected at
+launch. A terminal poll or final cleanup wait retires authority to issue
+another child access, including after an uncertain final wait. While
+authority is open, Linux's PID reservation and exclusive reaping identify
+the original process. Group sends select the membership from the current
+kernel snapshot. [Session contracts](../src/process/supervision.rs) · [PID lifetime proof](../src/process/identity.rs)
 [Linux wait](https://man7.org/linux/man-pages/man2/waitpid.2.html)
 
 On a fatal error it preserves the original error. An initial

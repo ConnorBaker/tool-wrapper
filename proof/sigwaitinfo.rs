@@ -1,10 +1,5 @@
 //! Assertions for a single synchronous Linux signal receipt.
-use super::{
-    LinuxSupervision,
-    supervision::{SignalKind, Supervision},
-    wake::Notice,
-    watched_signals,
-};
+use super::{receive_signal, supervision::SignalKind, wake::Notice, watched_signals};
 
 unsafe extern "C" {
     fn receipt_script(
@@ -28,11 +23,7 @@ pub fn check() {
     // SAFETY: The model accepts every input and restricts successful numbers to the watched set.
     let size = unsafe { receipt_script(number, code, error, libc::EINTR, libc::SI_KERNEL) };
     assert_eq!(size, size_of::<libc::siginfo_t>());
-    let result = LinuxSupervision {
-        watched: watched_signals(),
-        unrestored_stop: None,
-    }
-    .receive();
+    let result = receive_signal(&watched_signals());
     // SAFETY: Both getters return counters owned by the linked single-receipt model.
     assert_eq!(
         unsafe { (receipt_calls(), receipt_errno_reads()) },

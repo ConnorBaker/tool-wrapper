@@ -12,7 +12,7 @@ The numbered proposals describe the reviewed 18,532-line tree. [Implementation d
 
 ## Four redesigns at subsystem scale
 
-5. **Let ownership express which child may be signaled or reaped.** The launch stages now bind the spawned child to the waiter and certify the effects that admitted the current stage. The latest cleanup observation determines the caller's result and supplies the PID lifetime theorem with the same type of addressed access used by supervision. The next reduction is to make the lifetime of polling and forwarding explicit in the owning Rust session, retiring access after a consuming or uncertain final wait. Preserve the laws for group recipients, restoration order and wakeup progress. Exclusive reaping and Linux's PID reservation supply the kernel premises. [Supervisor](../src/process/supervision.rs) · [Cleanup](../src/process/reap.rs) · [Identity](../src/process/identity.rs) · [Launch](../src/process/launch.rs) · [Wakeups](../src/process/wake.rs)
+5. **Let ownership express which child may be signaled or reaped.** The session owns one child from spawn through supervision and cleanup. Verus checks authority at each operation from the latest observation. A terminal poll and an uncertain final cleanup wait retire access. The same observation determines the report. The PID theorem uses the open part of the lifetime, Linux's reservation under exclusive reaping, and group membership at the time of each send. [Supervisor](../src/process/supervision.rs) · [Cleanup](../src/process/reap.rs) · [Identity](../src/process/identity.rs) · [Launch](../src/process/launch.rs) · [Wakeups](../src/process/wake.rs)
 
    The bounded native-runner check compares the fields returned by the native
    adapter with the symbolic observations supplied to its launch stub. Opaque
@@ -356,3 +356,21 @@ Verus rejected removing the child hook, releasing the guard before restoring
 signals, inverting output-pipe admission and skipping the final wait after
 `ESRCH`. The Linux fixtures exercise actual signal and wait effects on both
 supported architectures. [Verification inventory](./verification.md#process-lifecycle)
+
+## One owner for supervision and cleanup
+
+Against `70c8fbe`, the owning session removes 170 physical Rust lines.
+Production files with contracts shrink by 142 lines and standalone proof
+and Kani files by 29. The adapted Linux unit fixture adds one line.
+The session owns the native child handle, so the poll, wait, and send
+interfaces take their process identity from the same value. The current
+phase admits the next operation and supplies the terminal observation.
+The receipt carries whether a nonterminal poll followed it. This replaces
+the proof over positions in the supervision log and removes the extra
+cleanup-to-access translation. [Session](../src/process/supervision.rs) · [Reservation law](../src/process/identity.rs)
+
+Verus rejected polling after reaping, reversing the forwarding target,
+skipping the shared-group continue repoll, signaling before the cleanup
+probe, and admitting implicit output pipes. The Linux tests exercise real
+waits and signals. Kani checks the actual signal receipt and the native
+runner handoff at their modeled boundaries. [Verification inventory](./verification.md#process-lifecycle)
