@@ -132,7 +132,10 @@ fn main() -> ExitCode {
                 sibling_notifications(&path, &args.next().unwrap())?;
                 Ok(0)
             }
-            b"spawn-closed-stdio" => spawn_closed_stdio(tool, path.into(), args.next().is_some()),
+            b"spawn-closed-stdio" => {
+                let hook = args.next();
+                spawn_closed_stdio(tool, path.into(), hook.as_deref().map(OsStrExt::as_bytes))
+            }
             b"read-staged" | b"read-staged-stdio" => {
                 assert_eq!(std::fs::read(path)?, b"staged contents");
                 if mode == "read-staged-stdio" {
@@ -483,7 +486,11 @@ fn check_signal_state() {
     }
 }
 
-fn spawn_closed_stdio(tool: Tool, vendor: std::path::PathBuf, reject: bool) -> io::Result<i32> {
+fn spawn_closed_stdio(
+    tool: Tool,
+    vendor: std::path::PathBuf,
+    hook: Option<&[u8]>,
+) -> io::Result<i32> {
     let mut files = InputFiles::default();
     let input = files.stage(c"stdio-spawn", b"staged contents")?;
     let mut tool = tool.with_prepared_args(Some(PreparedArgs::new(
@@ -498,9 +505,21 @@ fn spawn_closed_stdio(tool: Tool, vendor: std::path::PathBuf, reject: bool) -> i
     tool_wrapper::process::save_invocation();
     let mut command = tool.command(&tool.args);
     drop(tool);
-    if reject {
-        // SAFETY: constructing a raw errno does not allocate or acquire a lock.
-        unsafe { command.pre_exec(|| Err(io::Error::from_raw_os_error(libc::EACCES))) };
+    match hook {
+        None => (),
+        // SAFETY: constructing a raw errno requires no allocator or lock.
+        Some(b"reject") => unsafe {
+            command.pre_exec(|| Err(io::Error::from_raw_os_error(libc::EACCES)));
+        },
+        // SAFETY: the simple ErrorKind representation needs no allocation.
+        Some(b"reject-kind") => unsafe {
+            command.pre_exec(|| Err(io::ErrorKind::PermissionDenied.into()));
+        },
+        // SAFETY: _exit is async-signal-safe and this hook runs in the forked child.
+        Some(b"exit") => unsafe {
+            command.pre_exec(|| libc::_exit(127));
+        },
+        Some(other) => panic!("unexpected hook: {other:?}"),
     }
 
     let report = Tool::run_command(command, None);

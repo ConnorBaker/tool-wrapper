@@ -103,6 +103,8 @@ def closed_stdio_spawn(probe):
     for args, expected in [
         ([Path(probe).with_name("no-such-vendor")], f"launch {errno.ENOENT}"),
         ([probe, "reject"], f"launch {errno.EACCES}"),
+        ([probe, "reject-kind"], f"launch {errno.EINVAL}"),
+        ([probe, "exit"], f"wait {127 << 8}"),
         ([probe], f"wait {127 << 8}"),
     ]:
         run = subprocess.run(

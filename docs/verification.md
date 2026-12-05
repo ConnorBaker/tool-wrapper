@@ -179,8 +179,15 @@ adapter passes that result through. It also covers reported launch errors,
 supervision errors and callback errors. [Launch](../src/process/launch.rs) ·
 [Cleanup](../src/process/reap.rs) · [Composition](../proof/lib.rs)
 
-Nonreturning exec, fatal signals and any core dump are Linux effects. The proof assumes Rust runs the installed hooks with their
-captured values and that the system calls have their documented effects.
+Nonreturning exec, fatal signals and any core dump are Linux effects. The
+proof assumes Rust runs the installed hooks with their captured values and
+that the system calls have their documented effects. Rust 1.99.1 configures
+the child's process group before invoking the registered hooks. Its error
+channel reports a raw errno for a returned hook error and uses `EINVAL` for
+a hook error lacking one. A handle returned after channel EOF may represent
+a child that exited before exec. The native fixture distinguishes these
+observations and a real exit 127.
+[Rust spawn implementation](https://github.com/rust-lang/rust/blob/1.99.1/library/std/src/sys/process/unix/unix.rs) · [Fixture](../nix/tests/process_lifecycle.py)
 The wake model makes no deadline promise for a vendor that keeps running or
 a job that remains stopped. A later signal delivery during parent mask
 restoration can also prevent the wrapper from returning. [Launch](../src/process/launch.rs)

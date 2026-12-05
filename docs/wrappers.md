@@ -260,6 +260,12 @@ Remove the temporary directory with `rm -r -- "$demo"` after the demos.
 A child hook can terminate the child before exec. For example, a parent-PID
 mismatch ends the child with status 127. Its reaper observes a normal exit
 even though the vendor image never ran.
+For a hook that returns an error, the Linux Rust spawn protocol transports
+the raw OS errno. At Rust 1.99.1 it substitutes `EINVAL` when a hook error has
+no raw errno. The wrapper preserves the error returned by `Command::spawn`.
+Successful `Command::spawn` establishes a child handle. Successful exec and
+exit before exec can both close Rust's error channel without an error message.
+[Rust 1.99.1 spawn protocol](https://github.com/rust-lang/rust/blob/1.99.1/library/std/src/sys/process/unix/unix.rs)
 
 The proof inventory identifies which steps are verified and which rely on Linux observations. [Process lifecycle coverage](./verification.md#process-lifecycle)
 
