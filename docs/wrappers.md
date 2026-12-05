@@ -265,9 +265,11 @@ The proof inventory identifies which steps are verified and which rely on Linux 
 - `Tool::command` prepares a command with the exact argument bytes and the
   caller's standard descriptor state. `Tool::command_from` also accepts
   iterators of borrowed byte slices, such as generated flags chained with the
-  original arguments. Descriptors closed at wrapper startup stay closed in the
-  child even if the adapter configures redirection for them. A close error
-  other than `EBADF` aborts the hook and prevents exec. `Tool::exec`
+  original arguments. Descriptors closed at wrapper startup are absent after
+  ordinary exec even if the adapter configures redirection for them. The
+  hook sets close-on-exec, preserving any spawn error channel that uses the
+  same slot until the exec outcome is known. A flag-setting error other than
+  `EBADF` aborts the hook and prevents exec. `Tool::exec`
   replaces the shim. If exec fails after enabling staged descriptors, it
   attempts to restore close-on-exec on the descriptors captured by that
   command before returning 127. Return its status from the adapter since

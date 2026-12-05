@@ -175,6 +175,26 @@ for syncing a different directory.
 The [verification inventory](./verification.md#work-status-and-next-steps)
 records the current refinement and the open obligations for each domain.
 
+### Deriving command descriptor inheritance
+
+The command selects the descriptors visible to the executed image. A
+standard slot recorded as closed stays absent across an ordinary exec,
+even when the command configured a redirection there. A staged argument
+keeps its descriptor and open file description across that same exec.
+These requirements apply to disjoint slots. Staged inputs and lease
+duplicates are always above stderr.
+
+A pre-exec hook also runs while spawn may still need its private error
+channel. Rust can allocate that channel in a free standard slot. The
+standard-slot hook therefore sets close-on-exec on each selected slot in
+order. An already absent slot satisfies the same condition. Changing the
+flag preserves the binding until exec, allowing a later hook or a failed
+exec to report its original errno. The first other error stops the hook
+before later slot changes or SIGPIPE restoration. Successful exec consumes
+the flags. A failed in-place exec can leave those flags set in the caller
+until it exits.
+[Caller-state hook](../src/process/invocation.rs) · [Staged descriptor hook](../src/files/inheritance.rs) · [Rust Linux spawn](https://doc.rust-lang.org/src/std/sys/process/unix/unix.rs.html#77-150) · [Linux exec](https://man7.org/linux/man-pages/man2/execve.2.html)
+
 ### Deriving process completion
 
 A caller waiting for a probe needs two answers. What happened to the command?

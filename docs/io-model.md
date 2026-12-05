@@ -101,6 +101,17 @@ preserves the lock. Failure to duplicate the lease yields a launch failure.
 [Linux execve](https://man7.org/linux/man-pages/man2/execve.2.html)
 [Linux flock](https://man7.org/linux/man-pages/man2/flock.2.html)
 
+The caller-state hook and inheritance hook use the same descriptor table
+law. The first marks selected standard slots close-on-exec. The second
+clears the flag on the staged slots and lease duplicates above stderr.
+Both preserve slot bindings. Rust can allocate its private spawn-error
+socket in a free standard slot. Marking it preserves the channel on a failed
+exec while allowing the same slot to disappear on success. A native
+regression leaves two standard slots free, then distinguishes a missing
+executable, an error from a later hook, and a vendor that reads a staged
+descriptor and exits 127.
+[Descriptor composition law](../src/files/inheritance.rs) · [Native regression](../nix/tests/process_lifecycle.py) · [Rust Linux spawn](https://doc.rust-lang.org/src/std/sys/process/unix/unix.rs.html#77-150)
+
 ## Artifact source offsets
 
 For memory, a successful read selects the requested range of the borrowed

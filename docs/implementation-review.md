@@ -67,10 +67,10 @@ Cover failure in a subprocess fixture using the actual startup hook.
 **Evidence and controls.** [Tool::exec](../src/process.rs) attempts to restore
 staged descriptors' close-on-exec flags and returns 127. The
 [caller-state hook](../src/process/invocation.rs) runs in the current process
-before exec and can close standard descriptors or change `SIGPIPE`. The native
-probe launched a wrapper with stderr closed, observed Rust reopen it on
-startup, and observed `Tool::forward` return 127 with stderr closed and the
-staged descriptor back in close-on-exec mode. A regression fixture should
+before exec and can mark standard descriptors close-on-exec or change
+`SIGPIPE`. The native probe launched a wrapper with stderr closed and
+observed Rust reopen it on startup. After failed exec, the staged
+descriptor was back in close-on-exec mode. A regression fixture should
 launch the wrapper directly to preserve the initial descriptor state. Discarding
 the value from `with_prepared_args` discards the returned tool along with its
 prepared invocation. Existing example and consumer call sites use the return

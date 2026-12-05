@@ -63,13 +63,13 @@ impl caller::Capture for StartupQueries {
 }
 
 impl CallerState {
-    /// Restore closed standard descriptors and an ignored `SIGPIPE` at exec.
+    /// Restore absent standard descriptors and an ignored `SIGPIPE` at exec.
     /// Use this for a command that inherits the caller's standard streams.
-    /// If a close reports an error other than `EBADF`, the hook returns that
-    /// error before attempting another close or changing the disposition.
+    /// For each absent standard slot, defer closure until exec. A flag-setting
+    /// error other than `EBADF` stops the hook before subsequent effects.
     pub fn restore(self, command: &mut Command) {
         if let Some(hook) = self.restore_hook() {
-            // SAFETY: close and signal are async-signal-safe.
+            // SAFETY: fcntl and signal are async-signal-safe.
             unsafe { command.pre_exec(hook) };
         }
     }
@@ -89,16 +89,23 @@ impl CallerState {
 
 struct Restore;
 
+// Kani replaces this typed boundary because its C linker does not transmit the
+// variadic operand. The native trace checks the actual F_SETFD call.
+#[doc(hidden)]
+pub fn set_descriptor_flags(fd: u32, flags: libc::c_int) -> libc::c_int {
+    // SAFETY: F_SETFD takes an integer and accepts raw slots, including closed ones.
+    unsafe { libc::fcntl(fd as libc::c_int, libc::F_SETFD, flags) }
+}
+
 impl caller::RestoreIo for Restore {
     type Error = io::Error;
 
-    fn close(&mut self, fd: usize) -> io::Result<()> {
-        // SAFETY: The pre-exec hook only closes standard slots recorded by capture.
-        if unsafe { libc::close(fd as libc::c_int) } == 0 {
+    fn close_on_exec(&mut self, fd: u32) -> io::Result<()> {
+        // Keep its binding until exec in case std uses it to report a launch error.
+        if set_descriptor_flags(fd, libc::FD_CLOEXEC) == 0 {
             return Ok(());
         }
-        // EBADF already satisfies the requested state. A Linux close can
-        // release its slot even on error, so never retry with this number.
+        // EBADF already satisfies the requested exec state.
         let error = io::Error::last_os_error();
         if error.raw_os_error() == Some(libc::EBADF) {
             Ok(())

@@ -109,7 +109,7 @@ The [simplification review](./simplification.md) records earlier experiments and
 
 | Owner and boundary | Remaining obligation | Closure condition |
 | --- | --- | --- |
-| Library and native command adapter | Connect the command's live descriptor owners, pre-exec setup and terminal wait to the single post-supervision decision. The shared gate already proves what may happen after a report. | Check that the native command and its hooks establish the launch contract for the same command and lease passed to the gate. Compose the observed terminal wait and restoration with the result of a public output call or CLI entry. State the kernel progress and namespace premises at that entry point. [Native launcher](../src/process.rs) · [Gate](../src/process/producer.rs) · [Composition](../proof/lib.rs) |
+| Library and native command adapter | Verus composes the standard-slot and retained-descriptor flag effects. A native public spawn with two free standard slots distinguishes a later hook error, a missing executable, and an actual exit 127 after reading a staged input. | Connect Rust's native spawn observation and direct-child identity to the launch contract for the same command and lease passed to the gate. The remaining refinement includes arbitrary caller hooks, abrupt death before exec, and kernel progress. [Descriptor law](../src/files/inheritance.rs) · [Native regression](../nix/tests/process_lifecycle.py) · [Gate](../src/process/producer.rs) |
 | Library and pinned `object` ELF reader | Verus derives the exact ordered byte requests from the pinned typed reads and the production admission driver. The locked parser fragments take each reply directly from one shared cache, and every miss advances the same modeled descriptor and allocator. Each effect advances the actual request prefix and records the error and failing interval if it stops. Kani checks native addresses, including equal bytes in separate allocations. Linux injects `EIO`, `ENOSPC`, and `EINTR` at every physical read for 13 layouts. | The live composition assumes stable bytes and the syscall and allocator contracts. Native reference construction and allocation identity beyond the symbolic Kani bounds remain open. [Adapter](../src/artifact/object_elf.rs) · [Admission composition](../proof/elf_wire_admission.rs) · [Positioned trace](../nix/tests/producer_effects.py) |
 | Library and pinned `object` thin-archive reader | When does the reader admit an ordinary member and where does its name end? | For arbitrary retained bytes, Verus composes common-header decoding, member storage and callback delivery under the first-match contract. Prove that native optimized byte searches implement that contract for every alignment and length. [Admission](../proof/archive_admission.rs) · [Name validation](../src/archive/index.rs) |
 | Nixpkgs CUDA response syntax | Which inputs and read failures have the same meaning for the installed vendor and the wrapper? The library verifies field traversal and splices. The wrapper accepts terminal NUL padding based on vendor comparisons. The vendor's treatment of interior NULs depends on physical read boundaries. | Establish the vendor grammar for a wider domain of byte spellings and I/O outcomes. The shared loader requires regular files. [Traversal](../src/response/paths.rs) · [CUDA adapter semantics](https://github.com/ConnorBaker/nixpkgs/blob/cuda-tool-wrappers-rust-deps/pkgs/development/cuda-modules/wrapper/README.adapters.md) |
@@ -783,10 +783,12 @@ minimum stack size. [Edit precondition](../src/byte_edits.rs)
     · [Trace denotation](../src/response/model.rs) · [Native checks](../src/response/tests.rs)
 17. **Caller state and launcher arguments.** Packing and unpacking preserve
     the three closed-descriptor bits and the ignored-SIGPIPE bit. Restoration
-    closes marked slots in order. Success and `EBADF` confirm a closed slot.
+    marks selected slots close-on-exec in order. Success and `EBADF` confirm
+    that the slot will be absent after ordinary exec. The flag changes preserve
+    live descriptor bindings, including any spawn-error channel.
     Any other errno stops the hook without retry or a later disposition change.
-    Earlier successful closes survive and the failed slot has unknown state. Successful
-    launcher splitting partitions the original byte strings into leading
+    Earlier successful marks survive. Successful launcher splitting
+    partitions the original byte strings into leading
     private options, the launcher word, and an untouched vendor suffix.
     Pre-main capture probes descriptors 0, 1 and 2, then the SIGPIPE action,
     retries an interrupted query and stores the four observed bits. A terminal
@@ -801,7 +803,9 @@ minimum stack size. [Edit precondition](../src/byte_edits.rs)
     decimal. Preparing a command clones each owning handle in order. Its
     hook arms cleanup before clearing any flag and stops at the first error.
     On success each staged path names its owner's open file description in
-    the Linux exec model. Unlisted slots keep their flags. Dropping an armed
+    the Linux exec model. Staged slots and lease duplicates are above stderr,
+    so enabling them preserves the selected standard slots' absence after
+    exec. Unlisted slots keep their flags. Dropping an armed
     hook attempts to set close-on-exec on every captured handle, including
     after a partial pass. Dropping an unused hook releases its owners without
     touching descriptor flags. A failed `Tool::exec` releases the attempted

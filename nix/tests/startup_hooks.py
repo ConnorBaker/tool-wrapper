@@ -36,12 +36,12 @@ def inherited_states(shim, probe, directory):
 def hook_errors(probe, directory):
     path = directory / "syscalls"
 
-    def trace(*faults, already_closed=False):
+    def trace(*faults, already_closed=False, force_closed=False):
         argv = ["strace", "-qq", "-e", "trace=fcntl,rt_sigaction,close,execve", "-o", path]
         for fault in faults:
             argv.extend(["-e", "inject=" + fault])
         # Python ignores SIGPIPE. Pass that disposition through strace.
-        argv.extend([probe, "restore-caller", probe])
+        argv.extend([probe, "restore-with-closed" if force_closed else "restore-caller", probe])
         if already_closed:
             argv.append("already-closed")
         status = subprocess.run(
@@ -73,32 +73,36 @@ def hook_errors(probe, directory):
     status, lines, execs = trace(f"rt_sigaction:error=EACCES:when={pipe}")
     assert (status, execs) == (16, 2), lines  # A terminal query failure clears the ignored bit.
 
-    # Terminal F_GETFD failures cause both slots to be closed before restoring SIGPIPE.
+    # Terminal F_GETFD failures cause both slots to be marked before restoring SIGPIPE.
     closed = f"fcntl:error=EPERM:when={fd}..{fd + 1}"
     status, lines, execs = trace(closed)
     assert (status, execs) == (30, 2), lines
-    close = ordinal(lines, "close(1)")
-    start = next(i for i, s in enumerate(lines) if s.startswith("close(1)"))
-    assert lines[start + 1].startswith("close(2)"), lines
+    marks = tuple(f"fcntl({fd}, F_SETFD, FD_CLOEXEC)" for fd in (1, 2))
+    mark = ordinal(lines, marks[0])
+    start = next(i for i, s in enumerate(lines) if s.startswith(marks[0]))
+    assert lines[start + 1].startswith(marks[1]), lines
     ignore = "rt_sigaction(SIGPIPE, {sa_handler=SIG_IGN"
     assert lines[start + 2].startswith(ignore), lines
     action = sum(s.startswith("rt_sigaction(") for s in lines[:start + 3])
+    # Use an explicit state for flag faults, leaving one injection per syscall.
+    status, lines, execs = trace(force_closed=True)
+    assert (status, execs) == (30, 2) and ordinal(lines, marks[0]) == mark, lines
     for error in ("EPERM", "EINTR"):
-        status, lines, execs = trace(closed, f"close:error={error}:when={close}")
+        status, lines, execs = trace(f"fcntl:error={error}:when={mark}", force_closed=True)
         assert (status, execs) == (64 + getattr(errno, error), 1), lines
-        first = next(i for i, s in enumerate(lines) if s.startswith("close(1)"))
+        first = next(i for i, s in enumerate(lines) if s.startswith(marks[0]))
         assert error in lines[first], lines
-        assert not any(s.startswith(("close(1)", "close(2)", ignore)) for s in lines[first + 1:]), lines
+        assert not any(s.startswith((*marks, ignore)) for s in lines[first + 1:]), lines
 
     # Use the observed ordinal, since libc and Rust also install signal actions.
     status, lines, execs = trace(closed, f"rt_sigaction:error=EIO:when={action}")
     assert (status, execs) == (64 + errno.EIO, 1), lines
     assert any(s.startswith(ignore) and "EIO" in s for s in lines[start:]), lines
 
-    # Close stderr before the restore hook runs. Its second close gets a real EBADF.
+    # Close stderr before the restore hook runs. Its second mark gets a real EBADF.
     status, lines, execs = trace(closed, already_closed=True)
     assert (status, execs) == (30, 2), lines
-    assert any(s.startswith("close(2)") and "EBADF" in s and "(INJECTED)" not in s for s in lines), lines
+    assert any(s.startswith(marks[1]) and "EBADF" in s and "(INJECTED)" not in s for s in lines), lines
 
 
 if __name__ == "__main__":

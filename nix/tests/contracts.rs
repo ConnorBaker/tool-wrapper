@@ -11,7 +11,9 @@ use std::process::{Command, ExitCode, Stdio};
 use tool_wrapper::{
     artifact::Artifact,
     files::InputFiles,
-    process::{PreparedArgs, RunOutcome, SignalRestoration, Tool, caller_state, exit_status},
+    process::{
+        CallerState, PreparedArgs, RunOutcome, SignalRestoration, Tool, caller_state, exit_status,
+    },
     wrap_tool,
 };
 
@@ -66,10 +68,21 @@ fn main() -> ExitCode {
                 let [stdin, stdout, stderr] = state.closed_stdio.map(i32::from);
                 Ok(16 + stdin + 2 * stdout + 4 * stderr + 8 * i32::from(state.sigpipe_ignored))
             }
-            b"restore-caller" => {
-                let mut tool = tool;
-                tool.set_vendor(path.into());
-                let mut command = tool.command_from([b"captured-state".as_slice(), b"_"]);
+            b"restore-caller" | b"restore-with-closed" => {
+                let mut command = if mode == "restore-caller" {
+                    let mut tool = tool;
+                    tool.set_vendor(path.into());
+                    tool.command_from([b"captured-state".as_slice(), b"_"])
+                } else {
+                    let mut command = Command::new(path);
+                    command.args(["captured-state", "_"]);
+                    CallerState {
+                        closed_stdio: [false, true, true],
+                        sigpipe_ignored: true,
+                    }
+                    .restore(&mut command);
+                    command
+                };
                 if args.next().is_some_and(|arg| arg == "already-closed") {
                     // SAFETY: This isolated process owns the standard streams.
                     assert_eq!(unsafe { libc::close(libc::STDERR_FILENO) }, 0);
@@ -119,9 +132,15 @@ fn main() -> ExitCode {
                 sibling_notifications(&path, &args.next().unwrap())?;
                 Ok(0)
             }
-            b"read-staged" => {
+            b"spawn-closed-stdio" => spawn_closed_stdio(tool, path.into(), args.next().is_some()),
+            b"read-staged" | b"read-staged-stdio" => {
                 assert_eq!(std::fs::read(path)?, b"staged contents");
-                Ok(0)
+                if mode == "read-staged-stdio" {
+                    assert_eq!(caller_state().closed_stdio, [true, false, true]);
+                    Ok(127)
+                } else {
+                    Ok(0)
+                }
             }
             b"gate-before-exec" | b"supervise-child" | b"close-stderr" => {
                 let mut command = Command::new(path);
@@ -454,6 +473,38 @@ fn check_signal_state() {
     }
 }
 
+fn spawn_closed_stdio(tool: Tool, vendor: std::path::PathBuf, reject: bool) -> io::Result<i32> {
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut files = InputFiles::default();
+    let input = files.stage(c"stdio-spawn", b"staged contents")?;
+    let mut tool = tool.with_prepared_args(Some(PreparedArgs::new(
+        vec![b"read-staged-stdio".to_vec(), input],
+        files,
+    )));
+    tool.set_vendor(vendor);
+    for fd in [0, 2] {
+        // SAFETY: this fixture owns its standard streams and is single-threaded.
+        assert_eq!(unsafe { libc::close(fd) }, 0);
+    }
+    tool_wrapper::process::save_invocation();
+    let mut command = tool.command(&tool.args);
+    drop(tool);
+    if reject {
+        // SAFETY: constructing a raw errno does not allocate or acquire a lock.
+        unsafe { command.pre_exec(|| Err(io::Error::from_raw_os_error(libc::EACCES))) };
+    }
+
+    let report = Tool::run_command(command, None);
+    assert!(report.child_accounted_for());
+    assert!(report.restoration_error().is_none());
+    match report.into_outcome()? {
+        RunOutcome::LaunchFailed(error) => println!("launch {}", error.raw_os_error().unwrap()),
+        RunOutcome::Exited(status) => println!("wait {}", status.into_raw()),
+    }
+    Ok(0)
+}
+
 fn closed_stderr(tool: Tool) -> io::Result<i32> {
     assert!(caller_state().closed_stdio[2]);
     let flags = |fd| {
@@ -463,7 +514,7 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
     assert!(flags(2) >= 0);
 
     // Exercise an actual free stdio slot at allocation time. A prepared
-    // command closes this slot again in its child before setting fd flags.
+    // command marks this slot close-on-exec in its child.
     // SAFETY: This isolated single-threaded fixture owns its standard streams.
     assert_eq!(unsafe { libc::close(2) }, 0);
     let mut files = InputFiles::default();
@@ -482,7 +533,7 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
     assert!(
         matches!(Tool::run_command(read, None).into_outcome()?, RunOutcome::Exited(s) if s.success())
     );
-    // Child stdio restoration closes slot 2. Preserve the same locked open
+    // Child stdio restoration marks slot 2. Preserve the same locked open
     // file description under an independent, command-owned slot above stderr.
     {
         use std::os::fd::AsRawFd;

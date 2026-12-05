@@ -14,6 +14,9 @@ mod signals;
 mod supervision;
 mod wake;
 pub use caller::CallerState;
+#[cfg(kani)]
+#[doc(hidden)]
+pub use invocation::set_descriptor_flags;
 pub use invocation::{Invocation, caller_state, forward_main, save_invocation, wrapper_main};
 
 use crate::artifact::Artifact;
@@ -174,8 +177,8 @@ impl Tool {
     }
 
     /// Prepare a command with inherited standard I/O and the staged files
-    /// required by the arguments. Descriptors closed at wrapper startup stay
-    /// closed in the child, even if the command is later configured to redirect them.
+    /// required by the arguments. Descriptors closed at wrapper startup are
+    /// absent after ordinary exec, even if the command redirects them.
     pub fn command(&self, args: &[Argument]) -> Command {
         self.command_from(command_words::borrowed(args))
     }
@@ -243,7 +246,7 @@ impl Tool {
     /// On failure, drops this command and returns 127. If its staged-input
     /// hook ran, dropping it attempts to restore close-on-exec on each
     /// descriptor it captured. Pre-exec hooks may have already changed the
-    /// wrapper's standard descriptors and signal dispositions. Return the
+    /// wrapper's standard-descriptor flags and signal dispositions. Return the
     /// status from the adapter so the wrapper exits with it.
     #[must_use = "return the failed-exec status from the adapter"]
     pub fn exec(&self, command: Command) -> i32 {

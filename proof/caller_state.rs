@@ -11,10 +11,17 @@ unsafe extern "C" {
         handler: u32,
     ) -> usize;
     fn caller_effects() -> u32;
+    fn caller_set_descriptor_flags(fd: u32, flags: libc::c_int) -> libc::c_int;
+}
+
+fn set_flags(fd: u32, flags: libc::c_int) -> libc::c_int {
+    // SAFETY: The linked model checks these scalar operands before using them.
+    unsafe { caller_set_descriptor_flags(fd, flags) }
 }
 
 #[kani::proof]
 #[kani::unwind(9)]
+#[kani::stub(tool_wrapper::process::set_descriptor_flags, set_flags)]
 fn native_caller_capture_and_restore() {
     // Each probe can be interrupted once before its final answer. The Verus
     // driver covers arbitrarily many finite consecutive interruptions.
@@ -82,11 +89,11 @@ fn native_caller_capture_and_restore() {
     );
     kani::cover!(
         attempted == 1 && ignored && failure == Some(libc::EINTR),
-        "interrupted close prevents signal restoration"
+        "failed flag update prevents signal restoration"
     );
     kani::cover!(
         attempted == 15 && restores[3] != 0,
-        "signal failure follows three confirmed closes"
+        "signal failure follows three confirmed flags"
     );
     kani::cover!(
         queries[3] != 0 && handler == 1 && !ignored,

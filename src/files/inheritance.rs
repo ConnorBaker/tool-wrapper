@@ -27,10 +27,14 @@ verus! {
         log.contains((slot, Ok(())))
     }
 
+    pub(super) open spec fn after_flags(before: DescriptorTable, selected: spec_fn(u32) -> bool, close: bool) -> DescriptorTable {
+        Map::new(before.dom(), |s:u32|
+            Descriptor { close_on_exec: if selected(s) { close } else { before[s].close_on_exec }, ..before[s] })
+    }
+
     // A repeated slot has the requested bit as soon as any call to it succeeds.
     pub(super) open spec fn after_pass<E>(before: DescriptorTable, log: Calls<E>, close: bool) -> DescriptorTable {
-        Map::new(before.dom(), |s:u32|
-            Descriptor { close_on_exec: if succeeded(log,s) { close } else { before[s].close_on_exec }, ..before[s] })
+        after_flags(before, |s:u32| succeeded(log,s), close)
     }
 
     pub(super) open spec fn addressed<F: OpenFile,E>(owners: Seq<Arc<F>>, log: Calls<E>, before: DescriptorTable) -> bool {
@@ -71,6 +75,27 @@ verus! {
         }
     }
 
+    // Staged inputs and lease duplicates use the same hook above stderr.
+    // Neither can make a standard slot selected for closure inheritable again.
+    proof fn inherits_with_closed_stdio<F: OpenFile>(owners: Seq<Arc<F>>, initial: DescriptorTable,
+        closed: Set<u32>, after: DescriptorTable)
+        requires forall|s:u32| #[trigger] closed.contains(s) ==> s < 3,
+            forall|j:int| 0 <= j < owners.len() ==> (#[trigger] owners[j].slot()) >= 3,
+            hook_effect(owners,after_flags(initial,|s:u32| closed.contains(s),true),after,false,true),
+        ensures forall|s:u32| #[trigger] closed.contains(s) ==> after_exec(s,after) is None,
+            forall|j:int| 0 <= j < owners.len() ==>
+                after_exec((#[trigger] owners[j].slot()),after) == Some(owners[j].description()),
+    {
+        let marked = after_flags(initial,|s:u32| closed.contains(s),true);
+        assert forall|s:u32| #[trigger] closed.contains(s) && marked.contains_key(s)
+            implies after[s] == marked[s] by {
+            if captured(owners,s) {
+                let j = choose|j:int| 0 <= j < owners.len() && owners[j].slot() == s;
+                assert(owners[j].slot() >= 3);
+            }
+        }
+    }
+
     pub(super) open spec fn flag_pass<F: OpenFile,E>(owners: Seq<Arc<F>>, before: DescriptorTable,
         after: DescriptorTable, calls: Calls<E>, close: bool, result: Result<(),E>) -> bool {
         &&& addressed(owners,calls,before)
@@ -84,11 +109,11 @@ verus! {
     }
 
     pub(super) open spec fn set_bit<E>(table: DescriptorTable, slot: u32, close: bool, r: Result<(),E>) -> DescriptorTable {
-        if r is Ok { table.insert(slot,Descriptor { close_on_exec: close, ..table[slot] }) } else { table }
+        after_flags(table, |s:u32| s == slot && r is Ok, close)
     }
 
     proof fn extend<E>(initial: DescriptorTable, prior: DescriptorTable, log: Calls<E>, slot: u32, close: bool, r: Result<(),E>)
-        requires prior == after_pass(initial,log,close), r is Ok ==> prior.contains_key(slot),
+        requires prior == after_pass(initial,log,close),
         ensures set_bit(prior,slot,close,r) == after_pass(initial,log.push((slot,r)),close),
     {
         broadcast use vstd::seq_lib::lemma_seq_contains_after_push;

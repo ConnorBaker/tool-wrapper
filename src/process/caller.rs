@@ -1,6 +1,8 @@
 //! Encode the observations made before Rust initializes its standard streams.
 
 #[cfg(verus_keep_ghost)]
+use super::inheritance::{DescriptorTable, after_exec, after_flags, set_bit};
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 /// The caller's state that Rust changes before `main`, as the startup hook saw it.
@@ -163,45 +165,53 @@ pub(super) fn capture<C: Capture>(io: &mut C, ignored: usize) {
 proof_trait! {
     trait RestoreIo {
         spec {
-            // Confirmed successful closures, including an already-absent slot.
-            // A failed close can have released its slot before reporting an error.
-            spec fn confirmed(&self) -> Set<usize>;
-            spec fn failed(&self) -> Option<(usize, Self::Error)>;
+            // Each confirmed slot is absent or marked close-on-exec.
+            spec fn table(&self) -> DescriptorTable;
+            spec fn confirmed(&self) -> Set<u32>;
+            spec fn failed(&self) -> Option<(u32, Self::Error)>;
             spec fn pipe(&self) -> Option<Result<(), Self::Error>>;
         }
         type Error;
-        fn close(&mut self, fd: usize) -> (result: Result<(), Self::Error>) {
+        fn close_on_exec(&mut self, fd: u32) -> (result: Result<(), Self::Error>) {
             requires fd < 3, old(self).pipe() is None, old(self).failed() is None,
-                forall|i:usize| #[trigger] old(self).confirmed().contains(i) ==> i < fd,
-            ensures final(self).pipe() is None, match result {
+                forall|i:u32| #[trigger] old(self).confirmed().contains(i) ==> i < fd,
+            ensures final(self).table() == set_bit(old(self).table(),fd,true,result),
+                final(self).pipe() is None, match result {
                 Ok(()) => final(self).confirmed() == old(self).confirmed().insert(fd) && final(self).failed() is None,
                 Err(e) => final(self).confirmed() == old(self).confirmed() && final(self).failed() == Some((fd, e)),
             },
         }
         fn ignore_pipe(&mut self) -> (result: Result<(), Self::Error>) {
             requires old(self).pipe() is None, old(self).failed() is None,
-            ensures final(self).pipe() == Some(result), final(self).confirmed() == old(self).confirmed(), final(self).failed() is None,
+            ensures final(self).pipe() == Some(result), final(self).confirmed() == old(self).confirmed(),
+                final(self).failed() is None, final(self).table() == old(self).table(),
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).confirmed().is_empty(), old(io).failed() is None, old(io).pipe() is None,
-    ensures match final(io).failed() {
+    ensures final(io).table() == after_flags(old(io).table(),|i:u32| final(io).confirmed().contains(i),true),
+        forall|i:u32| #[trigger] final(io).confirmed().contains(i) ==> after_exec(i,final(io).table()) is None,
+        match final(io).failed() {
         Some((fd, e)) => fd < 3 && state.closed_stdio@[fd as int] && result == Err(e) && final(io).pipe() is None,
         None => if state.sigpipe_ignored { final(io).pipe() == Some(result) } else { final(io).pipe() is None && result is Ok },
     },
-        forall|i:usize| #[trigger] final(io).confirmed().contains(i) ==
+        forall|i:u32| #[trigger] final(io).confirmed().contains(i) ==
             (i < match final(io).failed() { Some((fd,_)) => fd, None => 3 } && state.closed_stdio@[i as int]),
 ))]
 pub(super) fn restore<R: RestoreIo>(io: &mut R, state: CallerState) -> Result<(), R::Error> {
+    proof! { assert(io.table() =~= after_flags(io.table(),|i:u32| io.confirmed().contains(i),true)); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant io.pipe() is None, io.failed() is None,
-            forall|i:usize| #[trigger] io.confirmed().contains(i) == (i < fd && state.closed_stdio@[i as int]),
+            io.table() == after_flags(old(io).table(),|i:u32| io.confirmed().contains(i),true),
+            forall|i:u32| #[trigger] io.confirmed().contains(i) == (i < fd && state.closed_stdio@[i as int]),
     ))]
-    for fd in 0..3 {
-        if state.closed_stdio[fd] {
-            io.close(fd)?;
+    for fd in 0u32..3 {
+        if state.closed_stdio[fd as usize] {
+            let result = io.close_on_exec(fd);
+            proof! { assert(io.table() =~= after_flags(old(io).table(),|i:u32| io.confirmed().contains(i),true)); }
+            result?;
         }
     }
     if state.sigpipe_ignored {

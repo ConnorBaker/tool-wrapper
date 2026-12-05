@@ -79,6 +79,21 @@ def interrupted_wait(probe):
     assert waits[-1].endswith(f" = {pid}"), waits
 
 
+def closed_stdio_spawn(probe):
+    # The parent closes two slots after startup. A spawned child's library
+    # hook must preserve the error channel while withholding those slots at exec.
+    for args, expected in [
+        ([Path(probe).with_name("no-such-vendor")], f"launch {errno.ENOENT}"),
+        ([probe, "reject"], f"launch {errno.EACCES}"),
+        ([probe], f"wait {127 << 8}"),
+    ]:
+        run = subprocess.run(
+            [probe, "spawn-closed-stdio", *args],
+            check=True, capture_output=True, text=True, timeout=TIMEOUT,
+        )
+        assert run.stdout.strip() == expected, run
+
+
 def cleanup_report(probe):
     def run(mode, inject=()):
         return subprocess.run(
@@ -336,6 +351,7 @@ if __name__ == "__main__":
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
     cleanup_report(sys.argv[1])
+    closed_stdio_spawn(sys.argv[1])
     interrupted_wait(sys.argv[1])
     restoration(sys.argv[1])
     parent_death(sys.argv[1], early=True)

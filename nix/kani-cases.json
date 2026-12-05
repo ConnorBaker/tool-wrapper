@@ -34,8 +34,8 @@
   "files::response_owners::public_rewrite_owners_validation_error": ["validation error releases accepted owners"],
   "native_caller_capture_and_restore": [
     "no restore hook required", "all probes retry and all four effects succeed",
-    "already closed slot permits later restoration", "interrupted close prevents signal restoration",
-    "signal failure follows three confirmed closes", "failed handler query clears ignored bit"
+    "already closed slot permits later restoration", "failed flag update prevents signal restoration",
+    "signal failure follows three confirmed flags", "failed handler query clears ignored bit"
   ],
   "native_positioned_io_matches_linux_abi": [
     "write signed offset with errno", "short interior read", "failed read", "empty write succeeds"

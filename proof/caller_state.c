@@ -12,7 +12,7 @@
 #include <unistd.h>
 
 static const uint16_t *query_errors, *restore_errors;
-static unsigned slot, interrupts, flags, disposition, closed, signaled;
+static unsigned slot, interrupts, flags, disposition, marked, signaled;
 static int thread_errno, unread_errno;
 
 size_t caller_script(const uint16_t *queries, const uint16_t *restores, unsigned interruptions,
@@ -57,6 +57,16 @@ int fcntl(int fd, int command, ...) {
     return query(flags & (1u << slot) ? FD_CLOEXEC : 0);
 }
 
+int caller_set_descriptor_flags(uint32_t fd, int new_flags) {
+    __CPROVER_assert(slot == 4 && !signaled && fd < 3,
+                     "set the flags of a standard slot before SIGPIPE restoration");
+    __CPROVER_assert(new_flags == FD_CLOEXEC, "defer slot closure until exec");
+    unsigned bit = 1u << fd;
+    __CPROVER_assert(marked < bit, "attempt each mark once, in strictly increasing slot order");
+    marked |= bit;
+    return result(restore_errors[fd], 0);
+}
+
 typedef void (*handler_t)(int);
 static void handler(int sig) { (void)sig; }
 static handler_t previous(void) {
@@ -74,14 +84,6 @@ int sigaction(int sig, const struct sigaction *action, struct sigaction *old) {
     return rc;
 }
 
-int close(int fd) {
-    __CPROVER_assert(slot == 4 && !signaled && fd >= 0 && fd < 3, "close a standard slot before SIGPIPE restoration");
-    unsigned bit = 1u << fd;
-    __CPROVER_assert(closed < bit, "attempt each close once, in strictly increasing slot order");
-    closed |= bit;
-    return result(restore_errors[fd], 0);
-}
-
 uintptr_t signal(int sig, uintptr_t action) {
     _Static_assert(sizeof(handler_t) == sizeof(uintptr_t), "handler and Rust's usize match in size");
     __CPROVER_assert((uintptr_t)SIG_ERR == UINTPTR_MAX, "SIG_ERR is all ones in the integer ABI");
@@ -93,5 +95,5 @@ uintptr_t signal(int sig, uintptr_t action) {
 
 unsigned caller_effects(void) {
     __CPROVER_assert(slot == 4 && !unread_errno, "finish all capture probes and consume the final errno");
-    return closed | (signaled << 3);
+    return marked | (signaled << 3);
 }
