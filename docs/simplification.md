@@ -360,8 +360,9 @@ supported architectures. [Verification inventory](./verification.md#process-life
 ## One owner for supervision and cleanup
 
 Against `70c8fbe`, the owning session removes 170 physical Rust lines.
-Production files with contracts shrink by 142 lines and standalone proof
-and Kani files by 29. The adapted Linux unit fixture adds one line.
+Proof-only files shrink by 87 lines, including 58 in the PID lifetime proof.
+Production files with inline contracts shrink by 84. The adapted Linux
+unit fixture adds one line.
 The session owns the native child handle, so the poll, wait, and send
 interfaces take their process identity from the same value. The current
 phase admits the next operation and supplies the terminal observation.
