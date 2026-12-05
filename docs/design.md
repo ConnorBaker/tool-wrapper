@@ -111,7 +111,10 @@ request advances the same cache before the parser decides which observation
 to request next. A miss attempts one allocation and exact read for that
 interval, or rejects an unrepresentable length before allocation. A terminal
 failure retains the previously cached bytes, ends the prefix and supplies the
-original error to the editor.
+original error to the editor. The failed interval is the final logical
+request. The retained intervals followed by that optional failed interval
+determine the physical load order. Compose their exact read and reservation
+effects from the initial descriptor and allocator through the final state.
 The stable image and the version policy determine the request sequence if
 all physical loads succeed. The caller observes that sequence through its
 first structural rejection or the first failed load, whichever occurs

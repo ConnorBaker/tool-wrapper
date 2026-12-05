@@ -2,7 +2,7 @@
 #[path = "elf_pread.rs"]
 pub(super) mod pread;
 
-use crate::metadata_cache::{self as cache, CacheState, Slot};
+use crate::metadata_cache as cache;
 use crate::transfers::{self, libc};
 pub(super) use cache::history::ReadFailure as Error;
 use vstd::iset::ISet;
@@ -174,52 +174,6 @@ pub(super) fn read_file<R: Reader, A: Allocator>(file: &mut R, allocator: &mut A
     ensures exact_effect((*old(file),*old(allocator)),(*final(file),*final(allocator)),(offset,count),failure(r)),
         r matches Ok(bytes) ==> bytes@ == old(file).image().subrange(offset as int, offset + count),
 { include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/read_file.rs")) }
-
-pub(super) fn cached<'a, C: Slot, R: Reader, A: Allocator>(
-    io: &mut (R, A), slots: &'a [C], size: u64, at: u64, n: u64,
-    pending: &mut Option<Error>, state: &mut Tracked<CacheState>,
-) -> (reply: Result<&'a [u8], ()>)
-    requires compatible(old(io).0,old(io).1), size == old(io).0.image().len(),
-        cache::owns(slots@,old(state)@@), cache::snapshot(old(io).0.image(),old(state)@@.blocks),
-    ensures ({
-        let before = old(state)@@;
-        let after = final(state)@@;
-        let image = old(io).0.image();
-        let bounded = at + n <= size;
-        let fetch = bounded && n > 0 && (*old(pending)) is None &&
-            cache::needs_load(before,slots.len() as nat,at,n);
-        &&& final(io).0.image() == image
-        &&& final(io).0.permitted_calls() == old(io).0.permitted_calls()
-        &&& final(io).1.permitted_reservations() == old(io).1.permitted_reservations()
-        &&& compatible(final(io).0,final(io).1)
-        &&& old(io).0.calls().is_prefix_of(final(io).0.calls())
-        &&& old(io).1.reservations().is_prefix_of(final(io).1.reservations())
-        &&& after.owner == before.owner && cache::owns(slots@,after) && cache::snapshot(image,after.blocks)
-        &&& reply matches Ok(part) ==> part.len() == n && crate::file_bytes::located(image,at as int,part@)
-            && (n > 0 ==> cache::retained(before.blocks,after.blocks,at,n,part@))
-        &&& if fetch {
-            &&& exact_effect(*old(io),*final(io),(at,n),*final(pending))
-            &&& match reply {
-                Ok(part) => (*final(pending)) is None && after.blocks == before.blocks.push((at,part@)),
-                Err(()) => after.blocks == before.blocks && (*final(pending)) is Some,
-            }
-        } else {
-            &&& *final(io) == *old(io)
-            &&& after.blocks == before.blocks && *final(pending) == *old(pending)
-            &&& reply.is_ok() == (bounded && (n == 0 || ((*old(pending)) is None &&
-                !cache::misses(before.blocks,before.blocks.len() as int,at,n))))
-        }
-    }),
-{
-    let ghost image = io.0.image();
-    let load = |actual:&mut (R,A), p:u64, count:u64| -> (r:Result<Vec<u8>,Error>)
-        requires compatible(old(actual).0,old(actual).1), p + count <= u64::MAX,
-            p + count <= old(actual).0.image().len(),
-        ensures exact_effect(*old(actual),*final(actual),(p,count),failure(r)),
-            r matches Ok(bytes) ==> bytes@ == old(actual).0.image().subrange(p as int,p+count),
-    { read_file(&mut actual.0,&mut actual.1,p,count) };
-    cache::bytes_at(size,at,n,slots,pending,io,load,Ghost(image),state)
-}
 
 // An inhabited environment admits only successful preads (zero denotes EOF)
 // and successful reservations. A nonempty in-bounds exact read must succeed.

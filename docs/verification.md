@@ -409,12 +409,11 @@ retained allocations alive across a later read failure. It checks exact
 addresses, the first covering block, an interior name, and a blocked
 second read of the failing interval.
 The pinned header and table fragments consume the bytes returned by each
-call to the shared cache. Every miss connects successive descriptor and
-allocator checkpoints, recording the exact file offset, destination length,
-syscall outcomes and whether reservation succeeded. Hits, empty intervals
-and rejected ranges leave both adapters unchanged. The physical proof
-derives the retained blocks and ordered loads from those same logical
-requests and checks which load supplied a terminal failure.
+call to the shared cache. A miss composes one exact read effect with the
+effects of the earlier misses. The effect constrains the file offset,
+destination length, syscall outcomes and reservation result. Hits, empty
+intervals and rejected ranges leave both adapters unchanged. The physical
+proof uses the shared cache contract directly.
 [Admission composition](../proof/elf_wire_admission.rs) · [Exact effects](../proof/elf_exact_read.rs) · [Shared cache](../src/artifact/metadata_cache.rs) · [Native harnesses](../proof/object_elf.rs)
 
 The section-table proof passes the returned byte slice directly into the
@@ -436,8 +435,9 @@ zero can fail before the containing section table is requested. The Linux
 fixtures check this case with injected failures on overlapping layouts. The
 cache folds that prefix into retained blocks. The physical load order is
 the retained block coordinates followed by the failed request, if there is
-one. The proof checks every syscall and allocator checkpoint against that
-derived order and bounds its length for any allowed set of intervals.
+one. Its coordinates come from the last logical request. Verus checks that
+the effects for this order compose from the starting adapters to the final
+ones and bounds the number of loads for any allowed set of intervals.
 The version-predicate observation records its exact fields,
 returned decision and preceding header request. The observation is absent
 when admission skips the predicate.

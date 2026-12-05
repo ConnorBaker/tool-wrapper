@@ -280,13 +280,14 @@ struct FileState<D, A> {
     io: (D,A),
     cache: Tracked<CacheState>,
     calls: Ghost<Seq<Request>>,
-    terminal: Ghost<Terminal>,
-    checkpoints: Ghost<Seq<(D, A)>>,
+    error: Ghost<Option<ReadFailure>>,
 }
 
 impl<D, A> Trace for FileState<D, A> {
     closed spec fn calls(&self) -> Seq<Request> { self.calls@ }
-    closed spec fn terminal(&self) -> Terminal { self.terminal@ }
+    closed spec fn terminal(&self) -> Terminal {
+        match self.error@ { Some(e) => Some((self.calls@.last(),e)), None => None }
+    }
 }
 
 struct FileImage<'a, C, R, D, A> {
@@ -305,10 +306,17 @@ impl<C, R: wire::ImageData, D, A> wire::ImageData for FileImage<'_, C, R, D, A> 
     closed spec fn size(self) -> u64 { self.source.size() }
 }
 
-spec fn load_error(terminal: Terminal, i: int, count: nat) -> Option<ReadFailure> {
-    match terminal {
-        Some((_,error)) if i + 1 == count => Some(error),
-        _ => None,
+// Compose the effects of successful loads and the optional last failure.
+spec fn loaded<D: exact::Reader, A: exact::Allocator>(
+    origin: (D,A), current: (D,A), loads: Seq<Request>, error: Option<ReadFailure>,
+) -> bool
+    decreases loads.len(),
+{
+    if loads.len() == 0 {
+        origin == current && error is None
+    } else {
+        exists|prior: (D,A)| loaded(origin,prior,loads.drop_last(),None) &&
+            #[trigger] exact::exact_effect(prior,current,loads.last(),error)
     }
 }
 
@@ -317,8 +325,7 @@ impl<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator> wire::Rea
 
     closed spec fn ready(self, allowed: Set<Request>, state: &Self::State) -> bool {
         let cache = state.cache@@;
-        let steps = state.checkpoints@;
-        let loads = history::load_requests(cache.blocks,state.terminal@);
+        let loads = history::load_requests(cache.blocks,state.terminal());
         &&& self.size() == self.image().len()
         &&& self.image() == state.io.0.image()
         &&& exact::compatible(state.io.0,state.io.1)
@@ -327,14 +334,9 @@ impl<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator> wire::Rea
         &&& allowed.len() <= self.slots.len()
         &&& cache::owns(self.slots@,cache)
         &&& forall|i:int| 0 <= i < state.calls@.len() ==> allowed.contains(#[trigger] state.calls@[i])
-        &&& cache.blocks == history::blocks(self.image(),state.calls@,state.terminal@ is Some)
-        &&& state.terminal@ matches Some((key,_)) ==>
-            state.calls@.last() == key && history::may_fail(self.image(),state.calls@)
-        &&& steps.len() == loads.len() + 1
-        &&& steps.first() == self.origin@ && steps.last() == state.io
-        &&& forall|i:int| 0 <= i < loads.len() ==>
-            exact::exact_effect(steps[i],steps[i+1],#[trigger] loads[i],
-                load_error(state.terminal@,i,loads.len()))
+        &&& cache.blocks == history::blocks(self.image(),state.calls@,state.error@ is Some)
+        &&& state.error@ is Some ==> history::may_fail(self.image(),state.calls@)
+        &&& loaded(self.origin@,state.io,loads,state.error@)
     }
 }
 
@@ -363,57 +365,44 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
         let ghost before = *state;
         let ghost kept = before.cache@@.blocks;
         let ghost in_bounds = at + n <= self.size();
-        let ghost cold = cache::misses(kept,kept.len() as int,at,n);
-        let ghost fetch = in_bounds && n > 0 && cold;
+        let ghost fetch = in_bounds && n > 0 && cache::misses(kept,kept.len() as int,at,n);
         proof {
             history::bounded_prefix(self.image(),allowed@,before.calls@,false);
             if fetch { history::room(self.image(),kept,allowed@,at,n); }
         }
-        // Observe a failure only at the enabled native load.
+        let load = |io: &mut (D,A), p: u64, count: u64| -> (r: Result<Vec<u8>,ReadFailure>)
+            requires exact::compatible(old(io).0,old(io).1), p + count <= u64::MAX,
+                p + count <= old(io).0.image().len(),
+            ensures exact::exact_effect(*old(io),*final(io),(p,count),exact::failure(r)),
+                r matches Ok(bytes) ==> bytes@ == old(io).0.image().subrange(p as int,p+count),
+        { exact::read_file(&mut io.0,&mut io.1,p,count) };
         let mut pending = None;
-        let reply = exact::cached(
-            &mut state.io, self.slots, self.length(), at, n, &mut pending, &mut state.cache,
+        let reply = cache::bytes_at(
+            self.length(),at,n,self.slots,&mut pending,&mut state.io,load,Ghost(self.image()),&mut state.cache,
         );
-        let ghost terminal = match pending { Some(e) => Some(((at,n),e)), None => None };
-        let ghost step = state.io;
         let ghost calls = before.calls@.push((at,n));
         let ghost loads = history::keys(kept);
         let ghost next_kept = state.cache@@.blocks;
-        let ghost next_loads = history::load_requests(next_kept,terminal);
-        let ghost steps = before.checkpoints@;
-        let ghost updated = if fetch { steps.push(step) } else { steps };
+        state.calls = Ghost(calls);
+        state.error = Ghost(pending);
+        let ghost next_loads = history::load_requests(next_kept,state.terminal());
         proof {
             assert(calls.drop_last() =~= before.calls@);
-            assert(next_kept == history::blocks(self.image(),calls,terminal is Some));
+            assert(next_kept == history::blocks(self.image(),calls,pending is Some));
             if fetch {
-                if let Ok(part) = reply {
-                    assert(history::keys(next_kept) =~= loads.push((at,n)));
-                }
-                assert(steps.last() == before.io);
-                assert(exact::exact_effect(steps.last(),step,(at,n),pending));
-            }
-            assert forall|i:int| 0 <= i < next_loads.len() implies
-                exact::exact_effect(updated[i],updated[i+1],#[trigger] next_loads[i],load_error(terminal,i,next_loads.len())) by {
-                if i < loads.len() {
-                    assert(next_loads[i] == loads[i]);
-                    assert(updated[i] == steps[i] && updated[i+1] == steps[i+1]);
-                } else {
-                    assert(updated[i] == steps.last() && updated[i+1] == step);
-                }
+                assert(next_loads =~= loads.push((at,n)));
+                assert(next_loads.drop_last() =~= loads);
+                assert(loaded(self.origin@,before.io,loads,None));
+                assert(exact::exact_effect(before.io,state.io,next_loads.last(),pending));
+                assert(loaded(self.origin@,state.io,next_loads,pending));
             }
             if let Ok(part) = reply {
                 self.bytes_at(at,n);
                 assert(part@ =~= self.bytes(at,n)@);
                 assert(part == self.bytes(at,n));
             }
-            assert(steps.first() == updated.first());
             assert(pending.is_some() ==> fetch);
             assert(pending.is_none() ==> reply.is_ok() == in_bounds);
-        }
-        state.checkpoints = Ghost(updated);
-        state.calls = Ghost(calls);
-        state.terminal = Ghost(terminal);
-        proof {
             assert forall|i:int| 0 <= i < state.calls@.len() implies allowed@.contains(#[trigger] state.calls@[i]) by {
                 if i < before.calls@.len() { assert(state.calls@[i] == before.calls@[i]); }
             }
@@ -434,14 +423,14 @@ fn admitted_file<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator>(
     visit:&mut Ghost<Option<table_driver::PolicyVisit>>,
 ) -> (r: Result<Tables<'a, WireRow>, Error>)
     requires data.ready(allowed(data),old(state)), old(state).calls@ == Seq::empty(),
-        old(state).terminal@ is None, old(visit)@ is None,
+        old(state).error@ is None, old(visit)@ is None,
     ensures final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls(),final(state).terminal()),
-        admission_effect(data,r,final(state).calls@,final(state).terminal@),
+        admission_effect(data,r,final(state).calls@,final(state).terminal()),
         data.ready(allowed(data),final(state)),
-        wire::trace_law(&candidate(data).observed.source, final(state).calls@, final(state).terminal@),
+        wire::trace_law(&candidate(data).observed.source, final(state).calls@, final(state).terminal()),
         ({
-            let loads = history::load_requests(final(state).cache@@.blocks,final(state).terminal@);
-            loads.len() <= cache::SLOTS && (final(state).terminal@ matches Some((key,_)) ==>
+            let loads = history::load_requests(final(state).cache@@.blocks,final(state).terminal());
+            loads.len() <= cache::SLOTS && (final(state).terminal() matches Some((key,_)) ==>
                 loads.len() > 0 && loads.last() == key)
         }),
         r matches Ok(t) ==> wire::from_image(data.image(),candidate(data).observed.source.header,data,t),
@@ -449,7 +438,7 @@ fn admitted_file<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator>(
     let result = admitted_image(data,state,visit);
     proof {
         wire::request_bound(&candidate(data).observed.source);
-        history::bounded_prefix(data.image(),allowed(data),state.calls@,state.terminal@ is Some);
+        history::bounded_prefix(data.image(),allowed(data),state.calls@,state.error@ is Some);
     }
     result
 }
@@ -461,13 +450,13 @@ fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator,
     visit: &mut Ghost<Option<table_driver::PolicyVisit>>,
 ) -> (run: (Result<bool,Error>, Ghost<Result<Tables<'a,WireRow>,Error>>))
     requires data.ready(allowed(data),old(state)), old(state).calls@ == Seq::empty(),
-        old(state).terminal@ is None, old(io).image() == data.image(),
+        old(state).error@ is None, old(io).image() == data.image(),
         old(io).visits().len() == 0, old(io).payload() is Ready, old(visit)@ is None,
     ensures ({
         let (result, metadata) = run;
         let planned = editor::plan(old(io),name@,metadata@);
-        &&& admission_effect(data,metadata@,final(state).calls@,final(state).terminal@)
-        &&& final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls@,final(state).terminal@)
+        &&& admission_effect(data,metadata@,final(state).calls@,final(state).terminal())
+        &&& final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls@,final(state).terminal())
         &&& data.ready(allowed(data),final(state))
         &&& sections::edited(old(io),final(io),planned,result)
         &&& metadata@ matches Err(error) ==> result == Err(error) && *final(io) == *old(io)
