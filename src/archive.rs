@@ -312,20 +312,33 @@ mod sparse_tests {
     }
 
     #[test]
-    fn header_visitor_stops_before_the_next_read() {
-        for decision in [Ok(ControlFlow::Break(())), Err(23)] {
+    fn header_visitor_keeps_the_exact_terminal_reply_and_read_prefix() {
+        for (decision, reply) in [
+            (Ok(ControlFlow::Break(())), Ok(ControlFlow::Break(()))),
+            (Err(23), Err(23)),
+            (Ok(ControlFlow::Continue(())), Err(5)),
+        ] {
             let mut reads = Vec::new();
             let mut archive = Archive::open(NESTED.len() as u64, |at, into: &mut [u8]| {
-                reads.push(at);
+                reads.push((at, into.len()));
+                if at == 92 {
+                    return Err(io::Error::from_raw_os_error(5));
+                }
                 let at = usize::try_from(at).unwrap();
                 into.copy_from_slice(&NESTED[at..at + into.len()]);
                 Ok(())
             })
             .unwrap()
             .unwrap();
-            let result = archive.visit_headers(|_| decision.map_err(io::Error::from_raw_os_error));
-            assert_eq!(result.map_err(|e| e.raw_os_error().unwrap()), decision);
-            assert_eq!(reads, [0, 8]);
+            let mut visits = 0;
+            let result = archive.visit_headers(|_| {
+                visits += 1;
+                decision.map_err(io::Error::from_raw_os_error)
+            });
+            assert_eq!(result.map_err(|e| e.raw_os_error().unwrap()), reply);
+            assert_eq!(visits, 1);
+            let expected = [(0, 8), (8, 60), (92, 60)];
+            assert_eq!(reads, expected[..if reply == Err(5) { 3 } else { 2 }]);
         }
     }
 

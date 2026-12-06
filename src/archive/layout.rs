@@ -80,13 +80,16 @@ pub(crate) fn decode_at(raw: &Raw, offset: u64, limit: u64, thin: bool) -> Optio
 }
 
 // Keep positioned read failures in the caller's effect contract. Validate the
-// request before the read, then distinguish a malformed record from an I/O error.
+// request before the read. The optional proof observes its reply before ?
+// propagates an error.
 macro_rules! read_member {
-    ($io:ident.$read:ident, $at:ident, $limit:ident, $thin:expr) => {{
+    ($io:ident.$read:ident, $at:ident, $limit:ident, $thin:expr $(, $reply:ident => $after:block)?) => {{
         if $limit - $at < header::LENGTH as u64 {
             Err($io.malformed())
         } else {
-            let raw = $io.$read($at)?;
+            let response = $io.$read($at);
+            $(proof! { let $reply = response; $after })?
+            let raw = response?;
             match layout::decode_at(&raw, $at, $limit, $thin) {
                 Some((member, next)) => Ok((raw, member, next)),
                 None => Err($io.malformed()),
@@ -101,77 +104,102 @@ verus! {
         match tail {Some(rest) => Some(prefix + rest), None => None}
     }
 
-    // The sequence remains defined at malformed tails. The cursor records
-    // the first unadmitted byte; reaching the limit is complete validation.
-    pub(super) open spec fn trajectory(observed:spec_fn(u64)->Seq<u8>, at:u64, limit:u64, thin:bool)
-        -> (Seq<Member>,u64)
+    pub(crate) open spec fn members(image:Seq<u8>, at:u64, limit:u64, thin:bool) -> Option<Seq<Member>>
         decreases (limit-at) as nat,
     {
-        if at < limit && limit-at >= header::LENGTH {
-            match decoded_at(observed(at),at,limit,thin) {
-                Some((m,next)) if at < next <= limit => {
-                    let (tail,end) = trajectory(observed,next,limit,thin);
-                    (seq![m] + tail,end)
-                }
-                _ => (Seq::empty(),at),
+        let end = at as int + header::LENGTH;
+        if at == limit { Some(Seq::empty()) }
+        else if end <= limit && end <= image.len() {
+            match decoded_at(image.subrange(at as int,end),at,limit,thin) {
+                Some((m,next)) if at < next <= limit => prepend(seq![m],members(image,next,limit,thin)),
+                _ => None,
             }
-        } else { (Seq::empty(),at) }
-    }
-
-    pub(crate) open spec fn members(image:Seq<u8>, at:u64, limit:u64, thin:bool) -> Option<Seq<Member>> {
-        let (log,end) = trajectory(|pos:u64| {
-            if pos as int + header::LENGTH <= image.len() { image.subrange(pos as int,pos + header::LENGTH) }
-            else { Seq::empty() }
-        },at,limit,thin);
-        if end == limit { Some(log) } else { None }
+        } else { None }
     }
 
     pub(super) open spec fn follows(m: Member, header: u64, thin: bool) -> int {
         m.offset as int + header as int + extent(m.declared,thin,m.table)
     }
 
+    pub(super) enum HeaderEvent<E> {
+        Read(u64, Result<Raw,E>),
+        Visit(Raw, Result<ControlFlow<()>,E>),
+    }
+
+    pub(super) enum Cursor<E> {
+        Read(u64),
+        Visit(Raw,u64),
+        End(Result<ControlFlow<()>,E>),
+    }
+
+    spec fn at<E>(offset:u64, limit:u64, invalid:E) -> Cursor<E> {
+        if offset == limit { Cursor::End(Ok(ControlFlow::Continue(()))) }
+        else if limit - offset < header::LENGTH { Cursor::End(Err(invalid)) }
+        else { Cursor::Read(offset) }
+    }
+
+    spec fn advance<E>(cursor:Cursor<E>, event:HeaderEvent<E>, limit:u64, thin:bool, invalid:E)
+        -> Option<Cursor<E>>
+    {
+        match (cursor,event) {
+            (Cursor::Read(offset),HeaderEvent::Read(request,reply)) if request == offset => Some(match reply {
+                Err(error) => Cursor::End(Err(error)),
+                Ok(bytes) => match decoded_at(bytes@,offset,limit,thin) {
+                    Some((_,next)) => Cursor::Visit(bytes,next),
+                    None => Cursor::End(Err(invalid)),
+                },
+            }),
+            (Cursor::Visit(bytes,next),HeaderEvent::Visit(delivered,reply)) if bytes == delivered => Some(match reply {
+                Ok(ControlFlow::Continue(())) => at(next,limit,invalid),
+                _ => Cursor::End(reply),
+            }),
+            _ => None,
+        }
+    }
+
+    pub(super) closed spec fn cursor<E>(events:Seq<HeaderEvent<E>>, first:u64, limit:u64, thin:bool, invalid:E)
+        -> Option<Cursor<E>>
+    {
+        events.fold_left(Some(at(first,limit,invalid)), |previous:Option<Cursor<E>>, event:HeaderEvent<E>|
+            match previous { Some(state) => advance(state,event,limit,thin,invalid), None => None })
+    }
+
+    proof fn emitted<E>(events:Seq<HeaderEvent<E>>, event:HeaderEvent<E>, first:u64, limit:u64, thin:bool, invalid:E)
+        ensures cursor(events.push(event),first,limit,thin,invalid)
+            == match cursor(events,first,limit,thin,invalid) {
+                Some(state) => advance(state,event,limit,thin,invalid),
+                None => None,
+            },
+    {
+        assert(events.push(event).drop_last() =~= events);
+    }
 }
 
 proof_trait! {
     trait HeaderIo {
         spec {
-            spec fn visits(&self) -> Seq<Member>;
-            // A visitor break or error closes the cursor to further reads and visits.
-            spec fn halted(&self) -> bool;
-            // The 60 bytes supplied by the positioned reader at this header.
-            spec fn observed(&self) -> spec_fn(u64) -> Seq<u8>;
+            spec fn events(&self) -> Seq<HeaderEvent<Self::Error>>;
+            spec fn invalid(&self) -> Self::Error;
         }
         type Error;
 
         fn read(&mut self, offset:u64) -> (result: Result<Raw,Self::Error>) {
-            requires !old(self).halted(),
-            ensures !final(self).halted(), final(self).visits() == old(self).visits(), final(self).observed() == old(self).observed(),
-                result matches Ok(bytes) ==> bytes@ == (old(self).observed())(offset),
+            ensures final(self).invalid() == old(self).invalid(),
+                final(self).events() == old(self).events().push(HeaderEvent::Read(offset,result)),
         }
         fn visit(&mut self, h: &MemberHeader<'_>, member: Member) -> (result: Result<ControlFlow<()>,Self::Error>) {
-            requires !old(self).halted(), h.fields@ == (old(self).observed())(member.offset),
-                member.offset as int + header::LENGTH <= u64::MAX,
-                header::describes(h.fields@, member.declared, member.table),
-            ensures final(self).observed() == old(self).observed(),
-                final(self).halted() == !(result matches Ok(ControlFlow::Continue(()))),
-                final(self).visits() == old(self).visits().push(member),
+            ensures final(self).invalid() == old(self).invalid(),
+                final(self).events() == old(self).events().push(HeaderEvent::Visit(*h.fields,result)),
         }
-        fn malformed(&self) -> (error:Self::Error) {}
+        fn malformed(&self) -> (error:Self::Error) {
+            ensures error == self.invalid(),
+        }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires first <= limit, old(io).visits().len() == 0, !old(io).halted(),
-    ensures {
-        let (log,end) = trajectory(old(io).observed(),first,limit,thin);
-        final(io).visits().is_prefix_of(log)
-            && (result matches Ok(ControlFlow::Break(())) ==> final(io).halted())
-            && (forall|i: int| 0 <= i < final(io).visits().len() ==> {
-                let member = #[trigger] final(io).visits()[i];
-                header::describes((old(io).observed())(member.offset), member.declared, member.table)
-            })
-            && (result matches Ok(ControlFlow::Continue(())) ==> end == limit && final(io).visits() == log)
-    },
+    requires first <= limit, old(io).events().len() == 0,
+    ensures cursor(final(io).events(),first,limit,thin,old(io).invalid()) == Some(Cursor::End(result)),
 ))]
 pub(super) fn visit_headers<H: HeaderIo>(
     io: &mut H,
@@ -180,32 +208,24 @@ pub(super) fn visit_headers<H: HeaderIo>(
     thin: bool,
 ) -> Result<ControlFlow<()>, H::Error> {
     let mut offset = first;
-    proof_decl! { let ghost full = trajectory(io.observed(),first,limit,thin); }
+    proof_decl! { let ghost invalid = io.invalid(); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant first <= offset <= limit, !io.halted(), io.observed() == old(io).observed(),
-            forall|i: int| 0 <= i < io.visits().len() ==> {
-                let member = #[trigger] io.visits()[i];
-                header::describes((io.observed())(member.offset), member.declared, member.table)
-            },
-            full == trajectory(io.observed(),first,limit,thin),
-            full.0 == io.visits() + trajectory(io.observed(),offset,limit,thin).0,
-            full.1 == trajectory(io.observed(),offset,limit,thin).1,
+        invariant offset <= limit, io.invalid() == invalid, invalid == old(io).invalid(),
+            cursor(io.events(),first,limit,thin,invalid) == Some(at(offset,limit,invalid)),
         decreases limit-offset,
     ))]
     while offset < limit {
-        let (fields, member, next) = read_member!(io.read, offset, limit, thin)?;
-        proof_decl! { let ghost prev = io.visits(); }
-        let decision = io.visit(&MemberHeader { fields: &fields }, member);
-        proof! {
-            assert(io.visits().drop_last() =~= prev);
-            let tail = trajectory(io.observed(),next,limit,thin);
-            assert(prev + (seq![member] + tail.0) =~= io.visits() + tail.0);
+        proof_decl! { let ghost before = io.events(); }
+        let (fields, member, next) = read_member!(io.read, offset, limit, thin, reply => {
+            emitted(before,HeaderEvent::Read(offset,reply),first,limit,thin,invalid);
+        })?;
+        proof_decl! { let ghost read = io.events(); }
+        let reply = io.visit(&MemberHeader { fields: &fields }, member);
+        proof! { emitted(read,HeaderEvent::Visit(fields,reply),first,limit,thin,invalid); }
+        match reply {
+            Ok(ControlFlow::Continue(())) => offset = next,
+            terminal => return terminal,
         }
-        if let ControlFlow::Break(()) = decision? {
-            return Ok(ControlFlow::Break(()));
-        }
-        offset = next;
     }
-    proof! { assert(io.visits() + Seq::<Member>::empty() =~= io.visits()); }
     Ok(ControlFlow::Continue(()))
 }

@@ -148,6 +148,17 @@ failed file read. This law assumes stable contents, length and descriptor
 flags during the inspection.
 [Positioned reader](../src/artifact/object_elf.rs) · [Editor](../src/artifact.rs)
 
+Physical header visitation starts at the first byte after the archive magic. At
+the file limit it returns `Continue`. A short tail returns `InvalidData`
+without a read. Each other step asks the reader for the header at the current
+file offset and uses the bytes returned by that particular call. A read error
+is returned unchanged. A malformed header or member extent returns
+`InvalidData`. A valid header is passed to the visitor exactly once. Its
+`Continue` advances to the physical end of that member. Its `Break` or error
+is returned unchanged. Every terminal result ends the trace of reads and
+visits. The reader may change its answers between calls.
+[Positioned cursor](../src/archive/layout.rs)
+
 ### Deriving staged publication
 
 The report describes whether this invocation installed the edited file and

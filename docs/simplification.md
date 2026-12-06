@@ -469,8 +469,13 @@ The candidate law selects the first physical occurrence of each raw name
 and requires one preceding name table for references. Replacing the
 recursive projection with this law would simplify the model. The
 proof savings depend on how much of the loop's existing correspondence
-can be reused. Exact positioned read failures are a separate coverage
-obligation.
+can be reused. The public header walk now has one trace of the actual read
+attempts and visitor replies. The trace captures errors and changing reader
+replies. For stable images, the layout law recurses directly over the byte
+image. A disposable Verus proof checked equality with the previous model
+for every image and starting offset. The stronger cursor law and the simpler
+image law together add 20 physical lines, plus 13 in the native fixture.
+[Cursor](../src/archive/layout.rs)
 
 ### Larger reductions
 
@@ -479,8 +484,8 @@ uses direct editing. Both dependency graphs leave the `publish` feature
 disabled. Staged publication accounts for about 1,240 physical lines,
 including its proof, tests and example. Retiring it would remove the
 application's distinct atomic-installation and durability semantics.
-[Tujob `ed425eab`](https://github.com/ConnorBaker/nix-tujob/tree/ed425eab)
-· [CUDA wrappers `2185009d`](https://github.com/ConnorBaker/nixpkgs/tree/2185009dd68f/pkgs/development/cuda-modules/wrapper)
+[Tujob `58654c23`](https://github.com/ConnorBaker/nix-tujob/tree/58654c23)
+· [CUDA wrappers `932b5407`](https://github.com/ConnorBaker/nixpkgs/tree/932b5407/pkgs/development/cuda-modules/wrapper)
 · [Publication law](./design.md#deriving-staged-publication)
 
 Sharing more of direct editing and staged publication has a much smaller

@@ -118,7 +118,7 @@ The [simplification review](./simplification.md) records earlier experiments and
 | Library and native command adapter | One launch admission identifies the owned handle, PID, configured group and both pipe observations through release. Verus checks protection, group configuration, lease, hook and spawn order and the exact errors. Linux distinguishes all pipe combinations and compares the normal wait target with the vendor PID. | Refine Rust `Command::spawn` and the installation of hooks and the lease on that exact command. The admission relies on those adapter contracts, native descriptor ownership, and Linux's PID reservation while reaping is exclusive. Arbitrary caller hooks, abrupt death before exec and kernel progress remain external. [Launch](../src/process/launch.rs) · [Native regression](../nix/tests/process_lifecycle.py) · [Gate](../src/process/producer.rs) |
 | Library and pinned `object` ELF reader | Verus derives the exact ordered byte requests from the pinned typed reads and the production admission driver. The locked parser fragments take each reply directly from one shared cache, and every miss advances the same modeled descriptor and allocator. Failures retain the exact interval and read cause or the appropriate structural diagnostic. Kani checks native addresses, including equal bytes in separate allocations. Linux injects `EIO`, `ENOSPC`, and `EINTR` at every physical read for 13 layouts. | The live composition assumes stable bytes and the syscall and allocator contracts. Native reference construction and allocation identity beyond the symbolic Kani bounds remain open. [Adapter](../src/artifact/object_elf.rs) · [Admission composition](../proof/elf_wire_admission.rs) · [Positioned trace](../nix/tests/producer_effects.py) |
 | Library and pinned `object` thin-archive reader | When does the reader admit an ordinary member and where does its name end? | For arbitrary retained bytes, Verus composes common-header decoding, member storage and callback delivery under the first-match contract. Prove that native optimized byte searches implement that contract for every alignment and length. [Admission](../proof/archive_admission.rs) · [Name validation](../src/archive/index.rs) |
-| Library archive cursor and thin-member selection | The physical trajectory determines the full layout and each early-break prefix. | Tie public positioned header-read failures to their exact attempted offset and original error. Derive thin selection from the pinned prefix requirement, first physical occurrence of each raw header name and the unique preceding name table. This would remove the extra recursive projection of selection. [Cursor](../src/archive/layout.rs) · [Thin selection](../src/archive/thin.rs) |
+| Library archive cursor and thin-member selection | The positioned cursor's trace determines its exact requests, delivered header bytes and terminal result, including the original read or visitor error. This holds for changing reader replies under the adapter contract. | The generic cursor proof assumes one event per closure call with its actual arguments and reply. Native fixtures check this bridge. Derive thin selection from the pinned prefix requirement, first physical occurrence of each raw header name and the unique preceding name table to remove its extra recursive projection. [Cursor](../src/archive/layout.rs) · [Thin selection](../src/archive/thin.rs) |
 | Nixpkgs CUDA response syntax | Which inputs and read failures have the same meaning for the installed vendor and the wrapper? The library verifies field traversal and splices. The wrapper accepts terminal NUL padding based on vendor comparisons. The vendor's treatment of interior NULs depends on physical read boundaries. | Establish the vendor grammar for a wider domain of byte spellings and I/O outcomes. The shared loader requires regular files. [Traversal](../src/response/paths.rs) · [CUDA adapter semantics](https://github.com/ConnorBaker/nixpkgs/blob/cuda-tool-wrappers-rust-deps/pkgs/development/cuda-modules/wrapper/README.adapters.md) |
 | Tujob argument scanner | A mutable response-file lookup, including a missing file, causes a successful scan to decline reuse. A real GCC fixture previously accepted a nested response file as a reusable step. | To admit reusable steps with response files, make scan, probe and replay consume the same immutable bytes. Compare cached and fresh successful and failed reads under that guarantee. [Consumer evidence](#boundary-investigation-december-2026) |
 
@@ -127,6 +127,14 @@ The [simplification review](./simplification.md) records earlier experiments and
 ### Completed integrations
 
 The following revision receipts are historical. The working obligations above track current coverage.
+
+Both consumers published pins to library `1f828fbc` on 2026-12-05. They built
+with the exact public source at `sha256-BGeb+SMuCWONBEfKjWQ5Mi6z0ecyICfpYCUH9Dj+z50=`.
+
+| Consumer revision | Checks against `1f828fbc` |
+| --- | --- |
+| tujob main `58654c23` | Native Rust and package builds on aarch64 and x86-64. Each architecture passed 249 tests, formatting and Clippy. [Published pin](https://github.com/ConnorBaker/nix-tujob/commit/58654c2382acf3fb4a155d7bc9fc328fea1c4c49) |
+| Nixpkgs CUDA branch `932b5407` | Six packaged CUDA 13.5.37 checks on each architecture, including process and options files, plus two CUDA 12.6.85 checks on x86-64. Six Rust tests passed on each architecture. [Published pin](https://github.com/ConnorBaker/nixpkgs/commit/932b54078911b4b5c8e28f00143be3e0cac5d3ab) |
 
 1. **Signal setup and restoration — checked.** Kani runs the production `LinuxSignalIo` methods with independent saved masks, dispositions and errno outcomes. Changing the restored mask, skipping the second restoration after the first fails, or returning the second errno when both fail each failed verification. Seven named cases require reachable setup, rollback and restoration outcomes. [Native methods](../src/process.rs) · [Driver](../src/process/signals.rs)
 2. **Producer to filesystem — checked under the native effect contracts.** Direct and publication drivers consume the exact wait result. The proofs tie postprocessing to the original editor and target. A Linux trace checks that the edited inode is the vendor's, a failed staged-file sync stops before rename, and an injected failure before the rename reaches the kernel preserves the old destination and its original errno. Deliberate wrong-target, early-sync and reversed-rename mutations failed. [Composition theorems](../proof/lib.rs) · [Native conformance](../nix/tests/producer_effects.py)
@@ -906,10 +914,11 @@ minimum stack size. [Edit precondition](../src/byte_edits.rs)
     even-padded data. An ordinary external thin member advances past the header
     alone. Verus checks decimal conversion, padding and file-offset arithmetic.
     The layout is complete exactly when the trajectory reaches the archive
-    limit. The walker supplies the original header bytes for each visited
-    member and stops before visiting the member at a failed read offset. A
-    visitor break or error keeps the visited prefix and permits no further
-    reads or visits. Thin-name lookup serves the object reader from the
+    limit. For the public positioned walk, the trace determines the cursor's
+    next request and uses each call's actual reply. The walker supplies the
+    exact bytes read for each visited member. A read or visitor error is
+    returned unchanged. A short tail requires no read. Every terminal outcome
+    ends the trace. Thin-name lookup serves the object reader from the
     captured headers and the GNU table read at its payload offset. An inline
     name ends at the first slash, or the first space if there is no slash. The
     returned slice borrows those header bytes after checking the object
@@ -941,10 +950,11 @@ minimum stack size. [Edit precondition](../src/byte_edits.rs)
     [Thin-path driver](../src/archive/thin.rs) [Slices and file coordinates](../src/archive/index.rs) [Metadata writes](../src/artifact/metadata.rs)
     Verus rejects a walker that continues after a visitor break, a writer that
     shifts a planned field by one byte, and inline name resolution that always
-    chooses the first space. Native fixtures exercise a break and callback
-    error through the closure bridge, and read-error propagation in thin
-    name-table loading. Verus checks the generic walk contract. The precise
-    read-attempt trace and error cause remain open obligations for that walk.
+    chooses the first space. The positioned trace law rejects rounding a
+    read offset up to an odd byte and relabeling a visitor error as malformed
+    input. The native closure fixture checks the
+    attempted offsets and original errno for a read failure after one
+    callback and the absence of a later read after a visitor break or error.
     [Closure bridge and fixtures](../src/archive.rs)
 22. **Store hashes and path maps.** The scan accepts exactly when some whole 32-byte window
     uses the Nix base32 alphabet. Its state composes across arbitrary block splits. Both hash editors implement the greedy specification on the
