@@ -6,8 +6,7 @@ use crate::{
     elf_typed_reads::Positioned,
     elf_wire_rows::{WireRow, read_value, wire_value},
     elf_wire_tables::{
-        self as wire, Error, Header, ImageData, ReadError, Reader, Scoped, Slices, Views,
-        WireTables,
+        self as wire, Error, Header, ImageData, ReadError, Slices, Views, WireTables,
     },
     metadata_cache::{
         self as cache, CacheState, Slot,
@@ -156,49 +155,39 @@ fn observed_header<'a, R: Image<'a>>(data: R, bytes: &[u8], size: u64) -> (r: Ca
     candidate_fields!(read_value, bytes, data, size)
 }
 
-struct HeaderRead<R> { image: R }
+struct Initial<R> { data: R }
 
-spec fn allowed<'a,R: AdmissionImage<'a>>(data: R) -> Set<table_driver::Request> {
-    wire::requests(&candidate(data).observed.source)
-}
-
-impl<R: wire::Reader> HeaderRead<R> {
+impl<R> Initial<R> {
     fn read_header_at<'a>(&self, at: u64, state: &mut R::State) -> (r: Result<Candidate<R>, Error>)
         where R: AdmissionImage<'a>
-        requires at == 0, self.image.size() >= 64, self.image.ready(allowed(self.image), old(state)),
+        requires at == 0, self.data.size() >= 64, self.data.ready(old(state)),
             old(state).terminal() is None,
-        ensures self.image.ready(allowed(self.image), final(state)),
+        ensures self.data.ready(final(state)),
             final(state).calls() == old(state).calls().push((0u64,64u64)),
-            header_reply(Ok(candidate(self.image)), r, final(state).terminal()),
+            header_reply(Ok(candidate(self.data)), r, final(state).terminal()),
     {
-        proof { wire::request_bound(&candidate(self.image).observed.source); }
-        let reader = Positioned::<_, 64>(Scoped { source: self.image, allowed: Ghost(allowed(self.image)) });
+        let reader = Positioned::<R,64>(self.data);
         let reply = reader.read_at(at, state);
         let header = reply?;
-        proof { assert(header.bytes@ =~= self.image.image().take(64)); }
-        Ok(observed_header(self.image, header.bytes, self.image.length()))
+        proof { assert(header.bytes@ =~= self.data.image().take(64)); }
+        Ok(observed_header(self.data, header.bytes, self.data.length()))
     }
 }
 
 spec fn header_reply<T>(expected: Result<T, Error>, actual: Result<T, Error>, terminal: Terminal) -> bool {
-    match terminal {
-        None => actual == expected,
-        Some((key, e)) => key == (0u64,64u64) && actual == Err(Error::Io(e)),
-    }
+    table_driver::refines((expected,seq![(0u64,64u64)]),actual,seq![(0u64,64u64)],terminal,|e| wire::read_failure(e))
 }
 
-fn parse<'a, R: AdmissionImage<'a>>(data: &HeaderRead<R>, state: &mut R::State) -> (r: Result<Candidate<R>, Error>)
-    requires data.image.size() >= 64, data.image.ready(allowed(data.image), old(state)),
+fn parse<'a, R: AdmissionImage<'a>>(data: &Initial<R>, state: &mut R::State) -> (r: Result<Candidate<R>, Error>)
+    requires data.data.size() >= 64, data.data.ready(old(state)),
         old(state).terminal() is None,
-    ensures data.image.ready(allowed(data.image), final(state)),
+    ensures data.data.ready(final(state)),
         final(state).calls() == old(state).calls().push((0u64,64u64)),
         header_reply({
-            let h = candidate(data.image);
+            let h = candidate(data.data);
             if object_identified(h.ident) { Ok(h) } else { Err(Error::Malformed) }
         }, r, final(state).terminal()),
 { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/header_parse.rs")) }
-
-struct Initial<R> { data: R }
 
 fn identify_error(error: Error) -> (r: Error)
     ensures r == match error { Error::Io(_) => error, _ => Error::Identification },
@@ -230,8 +219,7 @@ impl<'a, R: AdmissionImage<'a>> Start<'a> for Initial<R> {
     fn length(&self) -> u64 { self.data.length() }
 
     fn header(&self, state: &mut R::State) -> Result<Identified<Self::Observed>, Error> {
-        let reader = HeaderRead { image: self.data };
-        let h = parse(&reader, state).map_err(identify_error)?;
+        let h = parse(self, state).map_err(identify_error)?;
         if h.ident.endian().is_err() { return Err(Error::Identification); }
         Ok(h.observed)
     }
@@ -258,7 +246,13 @@ struct FileState<D, A> {
 impl<D, A> Trace for FileState<D, A> {
     closed spec fn calls(&self) -> Seq<Request> { self.calls@ }
     closed spec fn terminal(&self) -> Terminal {
-        match self.error@ { Some(e) => Some((self.calls@.last(),e)), None => None }
+        let kept = self.cache@@;
+        let calls = self.calls@;
+        let failed = self.error@ is Some || (
+            kept.keys.len() == cache::SLOTS && history::may_fail(kept.image.len(),calls) &&
+                kept.keys == history::retained(kept.image.len(),calls,true)
+        );
+        if failed { Some((calls.last(),self.error@)) } else { None }
     }
 }
 
@@ -292,10 +286,10 @@ spec fn loaded<D: exact::Reader, A: exact::Allocator>(
     }
 }
 
-impl<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator> wire::Reader for FileImage<'a,C,R,D,A> {
+impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator> Slices<'a> for FileImage<'a,C,R,D,A> {
     type State = FileState<D,A>;
 
-    closed spec fn ready(self, allowed: Set<Request>, state: &Self::State) -> bool {
+    closed spec fn ready(self, state: &Self::State) -> bool {
         let cache = state.cache@@;
         let loads = history::load_requests(cache.keys,state.terminal());
         &&& self.size() == self.image().len()
@@ -303,15 +297,63 @@ impl<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator> wire::Rea
         &&& exact::compatible(state.io.0,state.io.1)
         &&& state.io.0.permitted_calls() == self.origin@.0.permitted_calls()
         &&& state.io.1.permitted_reservations() == self.origin@.1.permitted_reservations()
-        &&& allowed.len() <= self.slots.len()
+        &&& self.slots.len() == cache::SLOTS
         &&& cache.image == self.image()
         &&& cache::owns(self.slots@,cache)
-        &&& forall|i:int| 0 <= i < state.calls@.len() ==> allowed.contains(#[trigger] state.calls@[i])
-        &&& cache.keys.no_duplicates() && cache.keys.to_set().subset_of(allowed)
-        &&& loads.len() <= allowed.len()
-        &&& cache.keys == history::retained(self.image().len(),state.calls@,state.error@ is Some)
-        &&& state.error@ is Some ==> history::may_fail(self.image().len(),state.calls@)
+        &&& cache.keys.no_duplicates() && cache.keys.to_set().subset_of(state.calls@.to_set())
+        &&& loads.len() <= cache::SLOTS
+        &&& cache.keys == history::retained(self.image().len(),state.calls@,state.terminal() is Some)
+        &&& state.terminal() is Some ==> history::may_fail(self.image().len(),state.calls@)
         &&& loaded(self.origin@,state.io,loads,state.error@)
+    }
+    fn read_window(self, at: u64, n: u64, state: &mut Self::State)
+        -> (r: Result<&'a [u8], Error>)
+    {
+        let ghost before = *state;
+        let ghost kept = before.cache@@.keys;
+        let ghost in_bounds = at + n <= self.size();
+        let ghost miss = in_bounds && n > 0 && cache::misses(kept,kept.len() as int,at,n);
+        let ghost exhausted = miss && kept.len() == self.slots.len();
+        let load = |io: &mut (D,A), p: u64, count: u64| -> (r: Result<Vec<u8>,ReadFailure>)
+            requires exact::compatible(old(io).0,old(io).1), p + count <= u64::MAX,
+                p + count <= old(io).0.image().len(),
+            ensures exact::exact_effect(*old(io),*final(io),(p,count),exact::failure(r)),
+                r matches Ok(bytes) ==> bytes@ == old(io).0.image().subrange(p as int,p+count),
+        { exact::read_file(&mut io.0,&mut io.1,p,count) };
+        let mut pending = None;
+        let reply = cache::bytes_at(
+            self.length(),at,n,self.slots,&mut pending,&mut state.io,load,&mut state.cache,
+        );
+        let ghost calls = before.calls@.push((at,n));
+        let ghost next_kept = state.cache@@.keys;
+        state.calls = Ghost(calls);
+        state.error = Ghost(pending);
+        let ghost next_loads = history::load_requests(next_kept,state.terminal());
+        proof {
+            assert(calls.drop_last() =~= before.calls@);
+            assert(next_kept == history::retained(self.image().len(),calls,pending is Some || exhausted));
+            assert(state.terminal() is Some <==> pending is Some || exhausted);
+            if miss && !exhausted {
+                assert(next_loads =~= kept.push((at,n)));
+                assert(next_loads.drop_last() =~= kept);
+                assert(loaded(self.origin@,before.io,kept,None));
+                assert(exact::exact_effect(before.io,state.io,next_loads.last(),pending));
+                assert(loaded(self.origin@,state.io,next_loads,pending));
+                if pending.is_none() {
+                    history::cold_key(kept,at,n);
+                    assert(next_kept =~= kept.push((at,n)));
+                    assert(next_kept.to_set() =~= kept.to_set().insert((at,n)));
+                }
+            }
+            assert(pending.is_some() ==> miss && !exhausted);
+            assert(pending.is_none() ==> reply.is_ok() == (in_bounds && !exhausted));
+            assert(calls.to_set() =~= before.calls@.to_set().insert((at,n)));
+        }
+        match (reply,pending) {
+            (Ok(part),_) => Ok(part),
+            (Err(()), Some(e)) => Err(Error::Io(e)),
+            (Err(()), None) => Err(Error::Malformed),
+        }
     }
 }
 
@@ -331,55 +373,28 @@ impl<'a,C,R: Image<'a>,D,A> Image<'a> for FileImage<'a,C,R,D,A> {
     }
 }
 
-impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> for FileImage<'a,C,R,D,A> {
-    fn read_bytes_at(self, at: u64, n: u64, state: &mut Self::State, allowed: Ghost<Set<Request>>)
-        -> (r: Result<&'a [u8], Error>)
-    {
-        let ghost before = *state;
-        let ghost kept = before.cache@@.keys;
-        let ghost in_bounds = at + n <= self.size();
-        let ghost fetch = in_bounds && n > 0 && cache::misses(kept,kept.len() as int,at,n);
-        proof { if fetch { history::room(kept,allowed@,at,n); } }
-        let load = |io: &mut (D,A), p: u64, count: u64| -> (r: Result<Vec<u8>,ReadFailure>)
-            requires exact::compatible(old(io).0,old(io).1), p + count <= u64::MAX,
-                p + count <= old(io).0.image().len(),
-            ensures exact::exact_effect(*old(io),*final(io),(p,count),exact::failure(r)),
-                r matches Ok(bytes) ==> bytes@ == old(io).0.image().subrange(p as int,p+count),
-        { exact::read_file(&mut io.0,&mut io.1,p,count) };
-        let mut pending = None;
-        let reply = cache::bytes_at(
-            self.length(),at,n,self.slots,&mut pending,&mut state.io,load,&mut state.cache,
-        );
-        let ghost calls = before.calls@.push((at,n));
-        let ghost next_kept = state.cache@@.keys;
-        state.calls = Ghost(calls);
-        state.error = Ghost(pending);
-        let ghost next_loads = history::load_requests(next_kept,state.terminal());
-        proof {
-            assert(calls.drop_last() =~= before.calls@);
-            assert(next_kept == history::retained(self.image().len(),calls,pending is Some));
-            if fetch {
-                assert(next_loads =~= kept.push((at,n)));
-                assert(next_loads.drop_last() =~= kept);
-                assert(loaded(self.origin@,before.io,kept,None));
-                assert(exact::exact_effect(before.io,state.io,next_loads.last(),pending));
-                assert(loaded(self.origin@,state.io,next_loads,pending));
-                if pending.is_none() {
-                    assert(next_kept =~= kept.push((at,n)));
-                    assert(next_kept.to_set() =~= kept.to_set().insert((at,n)));
-                }
-            }
-            assert(pending.is_some() ==> fetch);
-            assert(pending.is_none() ==> reply.is_ok() == in_bounds);
-            assert forall|i:int| 0 <= i < state.calls@.len() implies allowed@.contains(#[trigger] state.calls@[i]) by {
-                if i < before.calls@.len() { assert(state.calls@[i] == before.calls@[i]); }
-            }
+
+// Full storage cannot reject one of the five windows in the admission prefix.
+proof fn no_exhaustion<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator>(
+    source: &WireTables<FileImage<'a,C,R,D,A>>, state: &FileState<D,A>,
+)
+    requires source.data.ready(state), wire::trace_law(source,state.calls(),state.terminal()),
+    ensures !(state.terminal() matches Some((_,None))),
+{
+    if state.terminal() matches Some((_,None)) {
+        wire::request_bound(source);
+        let allowed = wire::requests(source);
+        let kept = state.cache@@.keys;
+        let calls = state.calls();
+        assert forall|key:Request| #[trigger] calls.to_set().contains(key) implies allowed.contains(key) by {
+            let i = choose|i:int| 0 <= i < calls.len() && calls[i] == key;
+            assert(allowed.contains(calls[i]));
         }
-        match (reply,pending) {
-            (Ok(part),_) => Ok(part),
-            (Err(()), Some(e)) => Err(Error::Io(e)),
-            (Err(()), None) => Err(Error::Malformed),
-        }
+        let (at,n) = calls.last();
+        assert(allowed.contains(calls[calls.len()-1]));
+        kept.unique_seq_to_set();
+        history::cold_key(kept,at,n);
+        kept.to_set().lemma_subset_not_in_lt(allowed,(at,n));
     }
 }
 
@@ -389,7 +404,7 @@ fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator,
     data: FileImage<'a, C, R, D, A>, state: &mut FileState<D, A>, io: &mut E, name: &[u8],
     visit: &mut Ghost<Option<table_driver::PolicyVisit>>,
 ) -> (run: (Result<bool,Error>, Ghost<Result<Tables<'a,WireRow>,Error>>))
-    requires data.ready(allowed(data),old(state)), old(state).calls@ == Seq::empty(),
+    requires data.ready(old(state)), old(state).calls@ == Seq::empty(),
         old(state).error@ is None, old(io).image() == data.image(),
         old(io).visits().len() == 0, old(io).payload() is Ready, old(visit)@ is None,
     ensures ({
@@ -401,7 +416,7 @@ fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator,
         &&& table_driver::refines(table_driver::admission(Initial { data }).0, table_driver::map_ok(metadata@,|t| table_driver::table_values(t)),
             final(state).calls@, final(state).terminal(), |e| wire::read_failure(e))
         &&& final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls@,final(state).terminal())
-        &&& data.ready(allowed(data),final(state))
+        &&& data.ready(final(state)) && !(final(state).terminal() matches Some((_,None)))
         &&& wire::trace_law(&h.source,final(state).calls(),final(state).terminal())
         &&& history::load_requests(final(state).cache@@.keys,final(state).terminal()).len() <= cache::SLOTS
         &&& final(state).terminal() matches Some((key,_)) ==>
@@ -424,6 +439,8 @@ fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator,
                 wire::prove_from_image(data,h.source.header,h.declared,t);
             }
         }
+        assert(wire::trace_law(&h.source,state.calls(),state.terminal()));
+        no_exhaustion(&h.source,state);
     }
     let ghost observed = tables;
     let plan = editor::prepare(&*io,name,tables);

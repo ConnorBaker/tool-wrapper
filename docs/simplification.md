@@ -548,6 +548,15 @@ section table passed the prior proof and can change the first errno for
 an extended name index. The new production preconditions reject it.
 [Archive projection](../src/archive/layout.rs) · [ELF order](../src/artifact/table_driver.rs)
 
+The next pass derives cache capacity from the reached ELF request prefix.
+Each local reader can describe a full-cache stop. The admission proof
+excludes that stop, since five retained intervals and a fresh miss would
+require six distinct windows. This eliminates the predicted permission set
+that accompanied each typed read, and removes 28 Rust lines across the five
+affected files. A prototype that threaded separate budgets through the
+reader phases grew by 61 lines and still had two unproved postconditions.
+[Cache and admission](../proof/elf_wire_admission.rs) · [Wire windows](../proof/elf_wire_tables.rs)
+
 The native Kani owner cases supply two ordinary arguments. Their path
 traversal stub fails if any case reaches it, so these cases still check
 the public rewrite and the disposition of its owners. On aarch64 the

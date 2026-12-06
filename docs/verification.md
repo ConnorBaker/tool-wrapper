@@ -533,7 +533,10 @@ descriptor image determines the bytes of each retained interval. The
 physical load order is those coordinates followed by the failed request, if there is
 one. Its coordinates come from the last logical request. Verus checks that
 the effects for this order compose from the starting adapters to the final
-ones and bounds the number of loads for any allowed set of intervals.
+ones. The local reader can model a full cache. Admission proves that this
+stop is unreachable. A miss with five retained intervals would require a
+sixth distinct window in a reached prefix whose layout permits at most five.
+The native fixture includes a successful layout that uses all five slots.
 The version-predicate observation records its exact fields,
 returned decision and preceding header request. The observation is absent
 when admission skips the predicate.

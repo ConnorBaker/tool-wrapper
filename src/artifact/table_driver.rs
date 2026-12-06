@@ -281,7 +281,7 @@ fn is_terminated(names: &[u8]) -> bool {
 verus! {
 
 pub(super) type Request = (u64, u64);
-pub(super) type Terminal = Option<(Request, ReadFailure)>;
+pub(super) type Terminal = Option<(Request, Option<ReadFailure>)>;
 pub(super) type Observation<T, E> = (Result<T, E>, Seq<Request>);
 type TableValues<R> = (Headers,Seq<R>,Seq<u8>);
 
@@ -307,7 +307,7 @@ pub(super) open spec fn refines<T,E>(observation: Observation<T,E>,
     let (expected,planned) = observation;
     match terminal {
         None => actual == expected && performed == planned,
-        Some((key, error)) => actual matches Err(e) && read_failure(e) == Some(error) &&
+        Some((key, error)) => actual matches Err(e) && read_failure(e) == error &&
             performed.len() > 0 && performed.last() == key && performed.is_prefix_of(planned),
     }
 }

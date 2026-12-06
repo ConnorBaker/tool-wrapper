@@ -25,7 +25,6 @@ pub(super) trait Bytes<'a> {
     spec fn size(&self) -> u64;
     type State: Trace;
     spec fn ready(&self, state: &Self::State) -> bool;
-    spec fn permitted(&self, at: u64, len: u64) -> bool;
     spec fn read_failure(error: Self::Error) -> Option<ReadFailure>;
     spec fn format_error() -> Self::Error;
     // The base delivered by native [u8]::as_ptr on this invocation.
@@ -33,7 +32,7 @@ pub(super) trait Bytes<'a> {
     fn overflow() -> (r: Self::Error) ensures r == Self::format_error();
 
     fn read_bytes_at(&self, at: u64, len: u64, state: &mut Self::State) -> (r: Result<&'a [u8], Self::Error>)
-        requires self.ready(old(state)), self.permitted(at,len), old(state).terminal() is None,
+        requires self.ready(old(state)), old(state).terminal() is None,
         ensures self.ready(final(state)),
             final(state).calls() == old(state).calls().push((at, len)),
             single(byte_reply(self.image(),self.size(),at,len,Self::format_error()), (at,len),
@@ -100,7 +99,7 @@ pub(super) struct Positioned<R, const WIDTH: usize>(pub(super) R);
 
 impl<'a, R: Bytes<'a>, const WIDTH: usize> Positioned<R, WIDTH> {
     fn read_bytes(&self, offset: &mut u64, size: u64, state: &mut R::State) -> (r: Result<&'a [u8], R::Error>)
-        requires self.0.ready(old(state)), self.0.permitted(*old(offset),size), old(state).terminal() is None,
+        requires self.0.ready(old(state)), old(state).terminal() is None,
         ensures self.0.ready(final(state)),
             single(byte_reply(self.0.image(),self.0.size(),*old(offset),size,R::format_error()), (*old(offset),size),
                 table_driver::map_ok(r, |bytes:&[u8]| bytes@), final(state), |e| R::read_failure(e)),
@@ -129,25 +128,21 @@ impl<'a, R: Bytes<'a>, const WIDTH: usize> Positioned<R, WIDTH> {
 
     fn read(&self, offset: &mut u64, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, R::Error>)
         requires self.0.ready(old(state)), old(state).terminal() is None,
-            extent::<WIDTH>(1) matches Some(len) ==> self.0.permitted(*old(offset),len),
         ensures issued::<R, WIDTH>(&self.0, *old(offset), 1, r, old(state), final(state)),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/typed_read.rs")) }
 
     pub(super) fn read_at(&self, mut offset: u64, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, R::Error>)
         requires self.0.ready(old(state)), old(state).terminal() is None,
-            extent::<WIDTH>(1) matches Some(len) ==> self.0.permitted(offset,len),
         ensures issued::<R, WIDTH>(&self.0, offset, 1, r, old(state), final(state)),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/typed_read_at.rs")) }
 
     fn read_slice(&self, offset: &mut u64, count: usize, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, R::Error>)
         requires self.0.ready(old(state)), old(state).terminal() is None,
-            extent::<WIDTH>(count) matches Some(len) ==> self.0.permitted(*old(offset),len),
         ensures issued::<R, WIDTH>(&self.0, *old(offset), count, r, old(state), final(state)),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/typed_read_slice.rs")) }
 
     pub(super) fn read_slice_at(&self, mut offset: u64, count: usize, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, R::Error>)
         requires self.0.ready(old(state)), old(state).terminal() is None,
-            extent::<WIDTH>(count) matches Some(len) ==> self.0.permitted(offset,len),
         ensures issued::<R, WIDTH>(&self.0, offset, count, r, old(state), final(state)),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/typed_read_slice_at.rs")) }
 }

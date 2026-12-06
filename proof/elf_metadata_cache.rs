@@ -8,17 +8,14 @@ verus! {
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum ReadFailure { Os(i32), UnexpectedEof, Allocation, AddressRange }
 
-pub(crate) proof fn room(keys:Seq<Interval>, allowed:Set<Interval>, at:u64, n:u64)
-    requires keys.no_duplicates(), keys.to_set().subset_of(allowed), allowed.contains((at,n)),
-        misses(keys,keys.len() as int,at,n),
-    ensures keys.len() < allowed.len(), !keys.contains((at,n)),
+pub(crate) proof fn cold_key(keys: Seq<Interval>, at:u64, n:u64)
+    requires misses(keys,keys.len() as int,at,n),
+    ensures !keys.contains((at,n)),
 {
-    keys.unique_seq_to_set();
     if keys.contains((at,n)) {
         let i = choose|i:int| 0 <= i < keys.len() && keys[i] == (at,n);
         assert(covers(keys[i],at,n));
     }
-    keys.to_set().lemma_subset_not_in_lt(allowed,(at,n));
 }
 
 // The retained intervals are the successful, nonempty in-bounds misses.
@@ -47,8 +44,8 @@ pub(crate) open spec fn retained(size: nat, calls: Seq<Interval>, failed: bool) 
     collected(size,if failed { calls.drop_last() } else { calls })
 }
 
-pub(crate) open spec fn load_requests(kept:Seq<Interval>, terminal:Option<(Interval,ReadFailure)>) -> Seq<Interval> {
-    match terminal { None => kept, Some((last,_)) => kept.push(last) }
+pub(crate) open spec fn load_requests(kept:Seq<Interval>, terminal:Option<(Interval,Option<ReadFailure>)>) -> Seq<Interval> {
+    match terminal { Some((last,Some(_))) => kept.push(last), _ => kept }
 }
 
 }
