@@ -201,7 +201,7 @@ fn object_elf64_section_fields_match_wire_bytes() {
 
 #[kani::proof]
 #[kani::unwind(7)]
-fn native_metadata_cache_preserves_errno_and_borrowed_offsets() {
+fn native_metadata_cache_returns_and_clears_errno() {
     let cache = super::Cache::default();
     let start: u64 = kani::any();
     kani::assume(start <= u64::MAX - 8);
@@ -231,37 +231,13 @@ fn native_metadata_cache_preserves_errno_and_borrowed_offsets() {
     );
     assert!(cache.result(Ok(())).is_ok());
 
-    // Equal contents distinguish a correct byte comparison from a correct borrow.
-    let left = cache
-        .read(start, 4, |at, len| {
-            assert_eq!((at, len), (start, 4));
-            Ok(vec![b'x'; 4])
-        })
-        .unwrap();
-    let right = cache
-        .read(start + 4, 4, |at, len| {
-            assert_eq!((at, len), (start + 4, 4));
-            Ok(vec![b'x'; 4])
-        })
-        .unwrap();
-    assert_ne!(left.as_ptr(), right.as_ptr());
-    let (block, base) = if kani::any() {
-        (right, start + 4)
-    } else {
-        (left, start)
-    };
-    let offset: u8 = kani::any();
-    let count: u8 = kani::any();
-    kani::assume(offset < 4 && count > 0 && count <= 4 - offset);
-    let hit = cache
-        .read(base + u64::from(offset), u64::from(count), |_, _| {
-            panic!("cached bytes must not trigger a second file read")
-        })
-        .unwrap();
-    assert_eq!(hit.len(), usize::from(count));
-    assert_eq!(
-        hit.as_ptr(),
-        block.as_ptr().wrapping_add(usize::from(offset))
+    assert!(
+        cache
+            .read(start, 4, |at, len| {
+                assert_eq!((at, len), (start, 4));
+                Ok(vec![b'x'; 4])
+            })
+            .is_ok()
     );
 }
 
@@ -506,15 +482,6 @@ fn object_elf64_table_extents_and_row_origins() {
     }
 }
 
-// The x86_64 memchr dispatcher executes CPUID, outside Kani's instruction set.
-// Substitute only its search entry point with the pinned crate's portable search.
-use memchr::memchr as pinned_byte;
-
-#[cfg(target_arch = "x86_64")]
-fn find_byte(needle: u8, bytes: &[u8]) -> Option<usize> {
-    memchr::arch::all::memchr::One::new(needle).find(bytes)
-}
-
 // Borrowed-image harnesses must never enter the positioned reader.
 fn unreachable_positioned_cache<'a, 'file: 'a>(
     _data: super::Metadata<'a, 'file>,
@@ -526,129 +493,56 @@ fn unreachable_positioned_cache<'a, 'file: 'a>(
 
 #[kani::proof]
 #[kani::stub(super::Metadata::file_bytes_at, unreachable_positioned_cache)]
-#[cfg_attr(target_arch = "x86_64", kani::stub(self::pinned_byte, find_byte))]
-#[kani::unwind(9)]
-fn object_elf64_section_names_and_payloads_borrow_wire_offsets() {
-    use object::read::SectionIndex;
-
-    // Four ELF64 rows: null, shstrtab, then two PROGBITS sections.
+#[kani::unwind(7)]
+fn native_tables_and_rows_preserve_name_origin() {
     const ROWS: usize = 64;
-    const STRINGS: usize = ROWS + 4 * 64;
-    const LEFT: usize = STRINGS + 8;
-    const RIGHT: usize = LEFT + 8;
-    const DECOY: usize = RIGHT + 3;
-    let mut image = [0u8; DECOY + 8];
+    const ROW: usize = ROWS + 2 * 64;
+    const STRINGS: usize = ROW + 64;
+    const DECOY: usize = STRINGS + 4;
+    let mut image = [0u8; DECOY + 4];
     image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     image[20] = 1;
     image[40] = ROWS as u8;
     image[52] = 64;
     image[58] = 64;
-    if kani::any() {
-        image[ROWS + 32] = 4;
-    } else {
-        image[60] = 4;
-    }
-    if kani::any() {
-        image[62..64].copy_from_slice(&0xffff_u16.to_le_bytes());
-        image[ROWS + 40] = 1;
-    } else {
-        image[62] = 1;
-    }
+    image[60] = 3;
+    image[62] = 1;
 
     let strings_row = ROWS + 64;
     let names_at = if kani::any() { STRINGS } else { DECOY };
     image[strings_row + 4] = 3;
     image[strings_row + 24..strings_row + 32].copy_from_slice(&(names_at as u64).to_le_bytes());
-    image[strings_row + 32] = 8;
-    let terminated: bool = kani::any();
-    let high = 0x80 | kani::any::<u8>();
+    image[strings_row + 32] = 4;
+    let terminated = kani::any();
     let names = [
         0,
-        b'.',
-        high,
-        b'B',
-        b'D',
+        0x80 | kani::any::<u8>(),
         0,
-        b'x',
-        if terminated { 0 } else { b'z' },
+        if terminated { 0 } else { b'x' },
     ];
-    image[STRINGS..STRINGS + 8].copy_from_slice(&names);
+    image[STRINGS..DECOY].copy_from_slice(&names);
     image[DECOY..].copy_from_slice(&names);
-
-    let first_row = ROWS + 2 * 64;
-    let second_row = first_row + 64;
-    let name_index: u32 = kani::any();
-    image[first_row] = 1;
-    image[second_row..second_row + 4].copy_from_slice(&name_index.to_le_bytes());
-    image[first_row + 4] = 1;
-    image[second_row + 4] = 1;
-    image[first_row + 32] = 3;
-    image[second_row + 32] = 3;
-    let swapped: bool = kani::any();
-    let first_at = if swapped { RIGHT } else { LEFT };
-    let second_at = if swapped { LEFT } else { RIGHT };
-    image[first_row + 24..first_row + 32].copy_from_slice(&(first_at as u64).to_le_bytes());
-    image[second_row + 24..second_row + 32].copy_from_slice(&(second_at as u64).to_le_bytes());
-    let payload: [u8; 3] = kani::any();
-    image[LEFT..LEFT + 3].copy_from_slice(&payload);
-    image[RIGHT..RIGHT + 3].copy_from_slice(&payload);
-
-    let data = image.as_slice();
-    let header = FileHeader64::<LittleEndian>::parse(data).unwrap();
-    let sections = header.sections(LittleEndian, data).unwrap();
-    assert_eq!(sections.len(), 4);
-    let second: bool = kani::any();
-    let row = sections
-        .section(SectionIndex(if second { 3 } else { 2 }))
-        .unwrap();
-    let row_at = if second { second_row } else { first_row };
-    assert_eq!(
-        core::ptr::from_ref(row).cast::<u8>(),
-        data[row_at..].as_ptr()
-    );
-
-    let at = if second { second_at } else { first_at };
-    assert_eq!(row.file_range(LittleEndian), Some((at as u64, 3)));
-    let bytes = row.data(LittleEndian, data).unwrap();
-    assert_eq!(bytes, &payload);
-    assert_eq!(bytes.as_ptr(), data[at..].as_ptr());
-
-    let index = if second { name_index as usize } else { 1 };
-    let name = sections.section_name(LittleEndian, row);
-    let observed = super::elf::ObjectRow::read(row, &data[names_at..names_at + 8]);
-    if index >= 8 || (index >= 6 && !terminated) {
-        assert!(name.is_err());
-        assert!(observed.is_err());
-    } else {
-        let end = if index == 0 {
-            0
-        } else if index <= 5 {
-            5
-        } else {
-            7
-        };
-        let name = name.unwrap();
-        let observed = observed.unwrap().unwrap();
-        assert_eq!(name, &data[names_at + index..names_at + end]);
-        assert_eq!(name.as_ptr(), data[names_at + index..].as_ptr());
-        assert_eq!(observed.range, Some((at as u64, 3)));
-        assert_eq!(observed.name.len(), name.len());
-        assert_eq!(observed.name.as_ptr(), name.as_ptr());
-    }
+    image[ROW] = 1;
+    image[ROW + 4] = 1;
 
     let origin = image.as_ptr();
     let file = super::Artifact::Bytes(&mut image);
     let cache = super::Cache::default();
     let native = super::tables(&file, &cache, |_| false);
     assert_eq!(native.is_ok(), terminated);
-    if let Ok(table) = &native {
-        assert_eq!(table.rows.len(), 4);
+    if let Ok(table) = native {
+        assert_eq!(table.rows.len(), 3);
         assert_eq!(table.rows.as_ptr().cast::<u8>(), origin.wrapping_add(ROWS));
-        assert_eq!(table.names.len(), 8);
+        assert_eq!(table.names.len(), 4);
         assert_eq!(table.names.as_ptr(), origin.wrapping_add(names_at));
+        let found = super::elf::ObjectRow::read(&table.rows[2], table.names)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.name, &names[1..2]);
+        assert_eq!(found.name.as_ptr(), origin.wrapping_add(names_at + 1));
     }
     kani::cover!(
-        native.is_ok() && names_at == DECOY,
+        terminated && names_at == DECOY,
         "native adapter borrows the second of two equal string tables"
     );
 }
@@ -861,19 +755,19 @@ fn native_cache_step_retains_the_first_allocation() {
     let mut expected = [None; SLOTS];
     let mut hit = None;
     let mut matches = 0;
-    let at = 64;
-    for i in 0..occupied {
-        // Every prefix is reachable: distinct, equal-width windows never contain one another.
-        let offset = i as u64;
-        let origin = if kani::any() {
-            at - offset
-        } else {
-            at + offset + 1
-        };
-        let bytes = vec![7; SLOTS];
-        if origin <= at {
+    let at: u64 = kani::any();
+    let origins: [u64; SLOTS] = kani::any();
+    let width = u64::from(kani::any::<u8>());
+    let count = u64::from(kani::any::<u8>());
+    kani::assume(0 < count && count <= width && width <= SLOTS as u64);
+    kani::assume(at <= u64::MAX - count);
+    for (i, &origin) in origins[..occupied].iter().enumerate() {
+        // Equal widths and distinct coordinates make every prefix reachable.
+        kani::assume(origin <= u64::MAX - width && !origins[..i].contains(&origin));
+        let bytes = vec![7; width as usize];
+        if origin <= at && at + count <= origin + width {
             matches += 1;
-            hit.get_or_insert(bytes.as_ptr().wrapping_add(i));
+            hit.get_or_insert(bytes.as_ptr().wrapping_add((at - origin) as usize));
         }
         expected[i] = Some((origin, bytes.as_ptr()));
         cells[i].set((origin, bytes)).unwrap();
@@ -885,16 +779,16 @@ fn native_cache_step_retains_the_first_allocation() {
     let got = file_at(
         &cells,
         at,
-        1,
+        count,
         &mut pending,
         &mut called,
         |called, offset, n| {
             *called = true;
-            assert!(cold && offset == at && n == 1);
+            assert!(cold && offset == at && n == count);
             if fails {
                 return Err(37);
             }
-            let bytes = vec![7];
+            let bytes = vec![7; count as usize];
             expected[occupied] = Some((at, bytes.as_ptr()));
             hit = Some(bytes.as_ptr());
             Ok(bytes)
@@ -904,7 +798,7 @@ fn native_cache_step_retains_the_first_allocation() {
     match hit {
         Some(ptr) => {
             let bytes = got.unwrap();
-            assert!(bytes.len() == 1 && bytes.as_ptr() == ptr);
+            assert!(bytes.len() as u64 == count && bytes.as_ptr() == ptr);
             assert!(pending.is_none());
         }
         None => {

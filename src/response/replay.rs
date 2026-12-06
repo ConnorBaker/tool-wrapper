@@ -41,36 +41,21 @@ pub(super) fn callback_result<R, E>(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r == match result {
-        Ok(Some(args)) => Ok(Some((args, files))),
-        Ok(None) | Err(Failure::Stopped) => Ok(None),
+        Ok(Some(args)) => Ok(core::ops::ControlFlow::Continue(Some((args, files)))),
+        Ok(None) => Ok(core::ops::ControlFlow::Continue(None)),
+        Err(Failure::Stopped) => Ok(core::ops::ControlFlow::Break(())),
         Err(Failure::Io(e)) => Err(e),
     },
 ))]
-pub(super) fn rewrite_result<T, K, E>(
+pub(super) fn finish<T, K, E>(
     result: Result<Option<T>, Failure<E>>,
     files: K,
-) -> Result<Option<(T, K)>, E> {
+) -> Result<core::ops::ControlFlow<(), Option<(T, K)>>, E> {
     match result {
-        Ok(Some(args)) => Ok(Some((args, files))),
-        Ok(None) | Err(Failure::Stopped) => Ok(None),
-        Err(Failure::Io(error)) => Err(error),
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == match result {
-        Ok(_) => Ok(core::ops::ControlFlow::Continue(())),
+        Ok(Some(args)) => Ok(core::ops::ControlFlow::Continue(Some((args, files)))),
+        Ok(None) => Ok(core::ops::ControlFlow::Continue(None)),
         Err(Failure::Stopped) => Ok(core::ops::ControlFlow::Break(())),
         Err(Failure::Io(e)) => Err(e),
-    },
-))]
-pub(super) fn visit_result<T, E>(
-    result: Result<T, Failure<E>>,
-) -> Result<core::ops::ControlFlow<()>, E> {
-    match result {
-        Ok(_) => Ok(core::ops::ControlFlow::Continue(())),
-        Err(Failure::Stopped) => Ok(core::ops::ControlFlow::Break(())),
-        Err(Failure::Io(error)) => Err(error),
     }
 }
 
@@ -189,7 +174,7 @@ proof_trait! {
                             Self::argv(&child), old(self).progress().bytes_left, final(self).progress().bytes_left)),
         }
         fn stage(&mut self, child: F, depth: u8) -> (r: Result<Vec<u8>, Self::Error>) {
-            requires old(self).progress().fault is None, Self::plan(&child).remaining(depth as nat, 0).changed,
+            requires old(self).progress().fault is None, Self::plan(&child).remaining(depth as nat, 0).expansion.changed,
                 model::complete(old(self).progress().registrations, Self::plan(&child), depth as nat, Self::argv(&child)),
             ensures observed(old(self).progress(), final(self).progress(), Seq::empty(), r),
                 final(self).progress().bytes_left == old(self).progress().bytes_left, final(self).progress().registrations == match r {
@@ -236,7 +221,7 @@ verus! {
         I::argv(old(frame)) == I::plan(old(frame)).source().argv,
     ensures {
         let plan = I::plan(old(frame));
-        let expansion = plan.remaining(depth as nat, 0);
+        let expansion = plan.remaining(depth as nat, 0).expansion;
         &&& traversal_result(old(io).progress(), final(io).progress(), expansion.trace, r)
         &&& I::plan(final(frame)) == plan
         &&& r matches Ok(edited) ==> edited == expansion.changed && (!edited || !expansion.missed_rebase)
@@ -250,25 +235,28 @@ pub(super) fn walk<F, I: Traversal<F>>(
     frame: &mut F,
     depth: u8,
 ) -> Result<bool, I::Error> {
-    proof_decl! { let ghost plan = I::plan(frame); }
+    proof_decl! {
+        let ghost plan = I::plan(frame);
+        let ghost suffix = |i: int| plan.remaining(depth as nat, i);
+        let ghost full = suffix(0);
+    }
     let len = io.len(frame);
     let mut index = 0;
     let mut did_edit = false;
     let mut invalid_rebase = false;
-    proof! { reveal(model::assembled); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant model::assembled(io.progress().registrations, I::plan(frame), depth as nat, I::argv(frame).take(index as int)),
-            model::registrations_grow(old(io).progress().registrations, io.progress().registrations),
-            io.progress().bytes_left <= old(io).progress().bytes_left, io.progress().fault is None, index <= len, I::argv(frame).len() == len,
-            I::plan(frame) == plan, plan == I::plan(old(frame)),
-            I::plan(frame).source().argv.len() == len,
-            I::argv(frame).skip(index as int) == I::plan(frame).source().argv.skip(index as int),
-            io.progress().visits+I::plan(frame).remaining(depth as nat, index as int).trace == old(io).progress().visits+plan.remaining(depth as nat, 0).trace,
+        invariant model::registrations_grow(old(io).progress().registrations, io.progress().registrations),
+            io.progress().bytes_left <= old(io).progress().bytes_left, io.progress().fault is None,
+            I::plan(frame) == plan, plan == I::plan(old(frame)), I::argv(frame).len() == plan.source().argv.len() == len, index <= len,
+            I::argv(frame).skip(index as int) == plan.source().argv.skip(index as int),
+            suffix == (|i: int| plan.remaining(depth as nat, i)), full == suffix(0),
+            io.progress().visits + suffix(index as int).expansion.trace == old(io).progress().visits + full.expansion.trace,
             prefix(old(io).progress().visits, io.progress().visits),
-            (did_edit || I::plan(frame).remaining(depth as nat, index as int).changed) ==
-                I::plan(frame).remaining(depth as nat, 0).changed,
-            (invalid_rebase || I::plan(frame).remaining(depth as nat, index as int).missed_rebase) ==
-                plan.remaining(depth as nat, 0).missed_rebase,
+            (did_edit || suffix(index as int).expansion.changed) == full.expansion.changed,
+            (invalid_rebase || suffix(index as int).expansion.missed_rebase) == full.expansion.missed_rebase,
+            I::argv(frame).take(index as int) + suffix(index as int).out == full.out,
+            full.admitted == suffix(index as int).admitted,
+            full.owners.subset_of(io.progress().registrations.union(suffix(index as int).owners)),
         decreases len-index,
     ))]
     while index < len {
@@ -279,6 +267,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
         }
         let (next, replacement) = {
             let (next, Group { prefix, kind, .. }) = io.group(frame, index)?;
+            proof! { assert(suffix(start) == plan.emit(depth as nat, start).then(suffix(next as int))); }
             let replacement = match kind {
                 Kind::Word(word) => match io.apply(frame, index, word)? {
                     Some(value) => {
@@ -302,41 +291,38 @@ pub(super) fn walk<F, I: Traversal<F>>(
                     }
                 }
             };
-            proof! {
-                let original = plan.source().argv[next-1];
-                let output = match &replacement { Some((word, _)) => word@, None => original };
-                assert(model::last_word(io.progress().registrations, plan, depth as nat, start, next as int, output)) by {
-                    reveal(model::last_word);
-                }
-            }
             (next, replacement)
         };
-        proof_decl! { let ghost output = match &replacement {
-            Some((word, _)) => word@, None => plan.source().argv[next-1],
-        }; }
+        proof_decl! {
+            let ghost head = plan.emit(depth as nat, start);
+            let ghost rest = suffix(next as int);
+        }
+        proof! {
+            let output = match &replacement { Some((word, _)) => word@, None => plan.source().argv[next-1] };
+            assert(head.admitted && head.owners.subset_of(io.progress().registrations));
+            assert(head.out == plan.source().argv.subrange(start, next-1).push(output));
+        }
         index = next;
         if let Some((word, edited)) = replacement {
             io.replace(frame, index - 1, word);
-            proof! { assert(I::argv(frame).skip(index as int) =~= before_group.skip(index as int)); }
             did_edit |= edited;
         }
         proof! {
             let after = I::argv(frame);
             let orig = plan.source().argv;
-            let end = next as int;
-            assert(after.take(start) =~= before_group.take(start));
-            assert(before_group.skip(start).skip(end-start) =~= before_group.skip(end));
-            assert(orig.skip(start).skip(end-start) =~= orig.skip(end));
-            assert(after.subrange(start,end).drop_last() =~= orig.subrange(start,end-1));
-            assert(before_group.skip(start)[end-start-1] == before_group[end-1]);
-            assert(orig.skip(start)[end-start-1] == orig[end-1]);
-            assert(after[end-1] == output);
-            assert(model::group_output(io.progress().registrations, plan, depth as nat, start, end, after.subrange(start,end))) by {
-                reveal(model::group_output);
+            let end = index as int;
+            assert(after.take(end) =~= before_group.take(start) + head.out) by {
+                assert forall|i: int| 0 <= i < end implies
+                    after[i] == (before_group.take(start) + head.out)[i] by {
+                    if i >= start { assert(before_group.skip(start)[i-start] == orig[i]); }
+                }
             }
-            assert(after.take(end).take(start) =~= before_group.take(start));
-            assert(after.take(end).skip(start) =~= after.subrange(start,end));
-            model::append_group(start_kept, io.progress().registrations, plan, depth as nat, after.take(end), start);
+            assert(after.skip(end) =~= orig.skip(end)) by {
+                assert forall|i: int| end <= i < len implies after[i] == orig[i] by {
+                    assert(before_group.skip(start)[i-start] == orig[i]);
+                }
+            }
+            assert(after.take(end) + rest.out =~= before_group.take(start) + suffix(start).out);
         }
     }
     if did_edit && invalid_rebase {
@@ -344,6 +330,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
     }
     proof! {
         assert(I::argv(frame).take(index as int) =~= I::argv(frame));
+        assert(suffix(index as int) == model::Run::empty(true));
     }
     Ok(did_edit)
 }

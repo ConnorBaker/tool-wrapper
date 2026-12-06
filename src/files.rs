@@ -1,15 +1,15 @@
 //! Stage inputs for child commands and inspect files for byte-preserving edits.
 
 mod direct;
-pub use direct::{DirectCleanup, DirectEditCause, DirectEditOutcome, EditOperation, RejectedEntry};
+pub use direct::{DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntry};
 mod hook;
-mod inheritance;
+pub(crate) mod inheritance;
 mod inputs;
 #[cfg(kani)]
 #[path = "../proof/response_owners.rs"]
 mod response_owners;
 use crate::read_budget;
-mod staged;
+pub(crate) mod staged;
 
 use crate::artifact::Artifact;
 use crate::file_identity::{Entry, FileIdentity, Version, same_identity};
@@ -152,11 +152,7 @@ impl inheritance::HookTarget for Command {
     }
 }
 
-pub(crate) fn attach_lease(command: &mut Command, lease: &File) -> io::Result<()> {
-    inheritance::attach_lease(&LinuxDescriptors, command, lease)
-}
-
-struct LinuxDescriptors;
+pub(crate) struct LinuxDescriptors;
 
 impl staged::Duplicate for LinuxDescriptors {
     type File = File;
@@ -346,10 +342,6 @@ impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<PathBuf, Fil
         Ok(editor(&mut Artifact::checked_file(file, size)?))
     }
 
-    fn release(&mut self, file: File) {
-        drop(file);
-    }
-
     fn close(&mut self, file: File) -> direct::Close<io::Error> {
         // SAFETY: into_raw_fd consumes the sole owner. Linux releases the slot
         // even when close reports EINTR, so never retry with this number.
@@ -365,7 +357,8 @@ impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<PathBuf, Fil
         }
     }
 
-    fn unlink(&mut self, path: &PathBuf) -> io::Result<()> {
+    fn unlink(&mut self, path: &PathBuf, _open_file: &File) -> io::Result<()> {
+        // Borrow the still-open descriptor so the edited inode stays alive.
         fs::remove_file(path)
     }
 }
@@ -389,16 +382,9 @@ impl fmt::Display for DirectEditError {
             Rejected(RejectedEntry::MultipleLinks) => f.write_str("output must have one link"),
             MissingOrUnchanged => f.write_str("producer output is absent or unchanged"),
             ChangedBeforeOpen => f.write_str("output changed before it could be opened"),
-            AfterEdit {
-                operation,
-                error,
-                cleanup,
-            } => {
-                let operation = match operation {
-                    EditOperation::Edit => "edit",
-                    EditOperation::Close => "close",
-                };
-                write!(f, "output {operation} failed ({error}), ")?;
+            CloseFailed(e) => write!(f, "output close failed ({e})"),
+            EditFailed { error, cleanup } => {
+                write!(f, "output edit failed ({error}), ")?;
                 match cleanup {
                     DirectCleanup::Absent => f.write_str("output path was absent"),
                     DirectCleanup::Skipped => {
@@ -417,7 +403,7 @@ impl std::error::Error for DirectEditError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         use DirectEditCause::*;
         match &self.cause {
-            BeforeEdit(e) | AfterEdit { error: e, .. } => Some(e),
+            BeforeEdit(e) | EditFailed { error: e, .. } | CloseFailed(e) => Some(e),
             _ => None,
         }
     }
@@ -460,11 +446,11 @@ impl GeneratedFile {
     /// # Errors
     ///
     /// Returns an error if the output is absent, unchanged, unsuitable, or
-    /// cannot be opened and verified. After an editor or close error, attempts
-    /// to remove the output if the path still names the verified regular file
-    /// and it has one link. [`DirectEditCause::AfterEdit`] retains the primary
-    /// error and the cleanup observation. The editor may already have resized
-    /// or written the opened inode. An unlink removes a name and existing
+    /// cannot be opened and verified. After an editor error, attempts to remove
+    /// the output if the path still names the open regular file and it has one link.
+    /// [`DirectEditCause::EditFailed`] retains the primary error and the cleanup
+    /// observation. Close failure leaves the pathname in place. The editor may
+    /// already have resized or written the opened inode. An unlink removes a name and existing
     /// handles can continue reading the inode. Keep its pathname binding stable
     /// between the cleanup lookup and unlink.
     pub fn edit(
@@ -565,7 +551,7 @@ mod tests {
         assert_eq!(error.path, output);
         assert!(error.to_string().starts_with(&format!("{output:?}: ")));
         assert!(
-            matches!(error.cause, DirectEditCause::AfterEdit { operation: EditOperation::Edit, error, cleanup: DirectCleanup::Unlinked } if error.kind() == io::ErrorKind::InvalidData)
+            matches!(error.cause, DirectEditCause::EditFailed { error, cleanup: DirectCleanup::Unlinked } if error.kind() == io::ErrorKind::InvalidData)
         );
         assert!(!output.exists());
         // NUL forces a lookup failure even on mounts that reject non-UTF-8 names.
@@ -633,7 +619,7 @@ mod tests {
                 })
                 .unwrap_err();
             assert!(
-                matches!(error.cause, DirectEditCause::AfterEdit { error, cleanup: DirectCleanup::Skipped, .. } if error.to_string() == "editor failed")
+                matches!(error.cause, DirectEditCause::EditFailed { error, cleanup: DirectCleanup::Skipped } if error.to_string() == "editor failed")
             );
             if replace_entry {
                 assert_eq!(fs::read(output)?, b"replacement");
@@ -667,12 +653,7 @@ mod tests {
                 }
                 Err(io::Error::from_raw_os_error(libc::EIO))
             });
-            let DirectEditCause::AfterEdit {
-                operation: EditOperation::Edit,
-                error,
-                cleanup,
-            } = result.unwrap_err().cause
-            else {
+            let DirectEditCause::EditFailed { error, cleanup } = result.unwrap_err().cause else {
                 panic!("expected a failed editor and a cleanup observation");
             };
             assert_eq!(error.raw_os_error(), Some(libc::EIO));
@@ -719,15 +700,11 @@ mod tests {
                 direct::Output::update(&mut DirectOutput, file, size, editor)
             }
 
-            fn release(&mut self, file: File) {
-                drop(file);
-            }
-
             fn close(&mut self, _: File) -> direct::Close<io::Error> {
                 panic!("close after a successful edit")
             }
 
-            fn unlink(&mut self, path: &PathBuf) -> io::Result<()> {
+            fn unlink(&mut self, path: &PathBuf, _open_file: &File) -> io::Result<()> {
                 fs::remove_file(path)
             }
         }
@@ -762,7 +739,7 @@ mod tests {
             Err(io::Error::other("edit failed"))
         });
         assert!(
-            matches!(error.unwrap_err().cause, DirectEditCause::AfterEdit { error, cleanup: DirectCleanup::Unlinked, .. } if error.to_string() == "edit failed")
+            matches!(error.unwrap_err().cause, DirectEditCause::EditFailed { error, cleanup: DirectCleanup::Unlinked } if error.to_string() == "edit failed")
         );
         assert!(!output.exists());
         Ok(())

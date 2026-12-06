@@ -137,6 +137,7 @@ let
     reader=endian.rs
     block '218p' little_endian
   '';
+  memchrSearch = pkgs.callPackage ./memchr-search.nix { inherit vendor; };
   unixFileExt = pkgs.callPackage ./exact-read.nix { };
   verusVersion = "0.2026.11.29.f823b28";
   verusRust = rust-bin.stable."1.100.0".minimal;
@@ -206,6 +207,7 @@ in
   verus = pkgs.runCommand "tool-wrapper-verus-check" { nativeBuildInputs = [ verusRust ]; } ''
     cd ${src}
     OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} RUST_UNIX_FILE_EXT=${unixFileExt} \
+      MEMCHR_SEARCH=${memchrSearch} \
       VERUS_USE_RUSTUP=0 \
       ${verus}/verus --cfg pinned_archive --cfg pinned_elf --crate-type lib --edition 2024 --no-cheating proof/lib.rs
     touch "$out"

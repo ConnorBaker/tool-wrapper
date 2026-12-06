@@ -208,7 +208,7 @@ pub(super) fn set_flags<D: DescriptorFlags>(
 // The command owns this snapshot. In a spawned child mutations to the hook
 // and descriptor flags are process-local. A returning in-place exec leaves
 // the armed hook in the original process until the Command is dropped.
-pub(super) struct Hook<F> {
+pub(crate) struct Hook<F> {
     files: Vec<Arc<F>>,
     armed: bool,
 }
@@ -274,7 +274,7 @@ impl<F: OpenFile> Hook<F> {
 }
 
 proof_trait! {
-    trait HookTarget {
+    pub(crate) trait HookTarget {
         spec { spec fn captures(&self) -> Seq<Seq<Arc<Self::File>>>; }
         type File: OpenFile;
         fn install(&mut self, hook: Hook<Self::File>) -> (r: ()) {
@@ -294,20 +294,28 @@ pub(super) fn attach<C: HookTarget>(command: &mut C, files: &[Arc<C::File>]) {
     }
 }
 
+verus! {
+    pub(crate) open spec fn lease_capture<D: Duplicate>(
+        duplicate: &D, lease: D::File, before: Seq<Seq<Arc<D::File>>>, after: Seq<Seq<Arc<D::File>>>,
+    ) -> bool {
+        let owners = after.last();
+        &&& after == before.push(owners) && owners.len() == 1
+        &&& owners[0].slot() >= 3 && owners[0].slot() != lease.slot() && owners[0].close_on_exec()
+        &&& owners[0].description() == lease.description()
+        &&& duplicate.duplicates(lease, Ok(*owners[0]))
+    }
+}
+
 // Take an independent close-on-exec slot before child stdio setup can
 // redirect or close the original lease descriptor.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures match r {
-        Err(_) => final(command).captures() == old(command).captures(),
-        Ok(()) => {
-            let owners = final(command).captures().last();
-            &&& final(command).captures() == old(command).captures().push(owners)
-            &&& owners.len() == 1 && owners[0].slot() >= 3
-            &&& owners[0].description() == lease.description()
-        },
+        Err(error) => final(command).captures() == old(command).captures()
+            && duplicate.duplicates(*lease, Err(error)),
+        Ok(()) => lease_capture(duplicate, *lease, old(command).captures(), final(command).captures()),
     },
 ))]
-pub(super) fn attach_lease<D: Duplicate, C: HookTarget<File = D::File>>(
+pub(crate) fn attach_lease<D: Duplicate, C: HookTarget<File = D::File>>(
     duplicate: &D,
     command: &mut C,
     lease: &D::File,

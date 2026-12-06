@@ -65,6 +65,34 @@ def check(probe, directory):
         assert output == reply, (error, output, reply)
 
 
+def check_lease_launch(probe, directory):
+    path = directory / "lease-trace"
+
+    def launch(*options):
+        result = subprocess.run(
+            ["strace", "-qq", "-e", "trace=%process,fcntl", "-o", str(path), *options,
+             probe, "lease-launch", directory / "missing-vendor"],
+            check=True, capture_output=True, text=True, timeout=20,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        lines = path.read_text().splitlines()
+        fcntls = [line for line in lines if line.startswith("fcntl(")]
+        [(ordinal, duplicate)] = [(i, line) for i, line in enumerate(fcntls, 1)
+                                  if "F_DUPFD_CLOEXEC" in line]
+        spawned = any(re.match(r"^(clone3?|fork|vfork)\(", line) for line in lines)
+        return ordinal, duplicate, spawned, result.stdout.strip()
+
+    ordinal, duplicate, spawned, output = launch()
+    slot = re.search(r"F_DUPFD_CLOEXEC, 3\)\s+= (\d+)", duplicate)
+    assert slot and int(slot[1]) >= 3, duplicate
+    assert spawned and output == f"launch {errno.ENOENT}", (spawned, output)
+    for error in ["EMFILE", "EINTR"]:
+        _, duplicate, spawned, output = launch("-e", f"inject=fcntl:error={error}:when={ordinal}")
+        assert "= -1 " + error in duplicate and "INJECTED" in duplicate, duplicate
+        assert not spawned and output == f"launch {getattr(errno, error)}", (spawned, output)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         check(sys.argv[1], Path(root))
+        check_lease_launch(sys.argv[1], Path(root))

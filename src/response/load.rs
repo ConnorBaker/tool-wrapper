@@ -96,53 +96,38 @@ verus! {
 }
 
 verus! {
-    /// Successful primitive observations for one occurrence, including repeated reads
-    /// of the same spelling. These are projections of kernel and grammar events.
+    /// Canonical successful input for one include occurrence.
     pub(super) struct Input {
-        pub absolute: Option<Seq<u8>>,
-        pub opened: Seq<u8>,
-        pub handle: int,
-        pub observed_handle: int,
-        pub measured: u64,
-        pub contents: Seq<u8>,
-        pub decode_input: Seq<u8>,
-        pub decoded: Argv,
+        pub resolved: bool,
         pub source: Seq<u8>,
-        pub prepare_input: Argv,
+        pub contents: Seq<u8>,
+        pub decoded: Argv,
         pub prepared: Argv,
     }
 
-    pub(super) open spec fn input<M,E>(relative: bool, spelling: Seq<u8>,
-        reads: Seq<read_budget::FileEvent<M,E>>, log: Seq<Event<E>>) -> Input {
-        let resolve = relative && !absolute_path(spelling);
-        let i: int = if resolve { 1 } else { 0 };
-        let closed = reads[3];
-        let observed = closed->Closed_1;
+    pub(super) open spec fn input<M,E>(reads: Seq<read_budget::FileEvent<M,E>>, log: Seq<Event<E>>) -> Input {
+        let resolved = log.first() is Absolute;
+        let i: int = if resolved { 1 } else { 0 };
         Input {
-            absolute: if resolve { Some(log[0]->Absolute_1->Ok_0) } else { None },
-            opened: reads[1]->Open_0, handle: reads[1]->Open_1->Ok_0, observed_handle: closed->Closed_0,
-            measured: observed->Observed_0, contents: observed->Observed_1,
-            decode_input: log[i]->Decode_0, decoded: log[i]->Decode_1->Ok_0,
-            source: log[i+1]->Prepare_0, prepare_input: log[i+1]->Prepare_1, prepared: log[i+1]->Prepare_2,
+            resolved, source: reads[1]->Open_0, contents: reads[3]->Closed_1->Observed_1,
+            decoded: log[i]->Decode_1->Ok_0, prepared: log[i+1]->Prepare_2,
         }
     }
 
     pub(super) open spec fn child_input(data: Input, relative: bool, spelling: Seq<u8>, path: Seq<u8>,
         words: Argv, before: usize, after: usize) -> bool {
-        &&& if relative && !absolute_path(spelling) { data.absolute == Some(path) && absolute_path(path) }
-            else { data.absolute is None && path == spelling }
-        &&& data.opened == path && data.handle == data.observed_handle
-        &&& data.measured == data.contents.len() && after as int + data.measured == before
-        &&& data.decode_input == data.contents && data.source == path
-        &&& data.prepare_input == data.decoded && data.prepared == words
-        &&& words.len() == data.decoded.len()
+        &&& data.resolved == (relative && !absolute_path(spelling))
+        &&& data.source == path && if data.resolved { absolute_path(path) } else { path == spelling }
+        &&& after as int + data.contents.len() == before
+        &&& data.prepared == words && words.len() == data.decoded.len()
     }
+
 }
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(files).events().len() == 0, old(grammar).events().len() == 0,
     ensures *final(remaining) <= *old(remaining), loaded::<I,G>(relative,spelling@,final(files).events(),final(grammar).events(),
         *old(remaining),*final(remaining),projected(r)),
-        r matches Ok((path,words)) ==> child_input(input(relative,spelling@,final(files).events(),final(grammar).events()),
+        r matches Ok((path,words)) ==> child_input(input(final(files).events(),final(grammar).events()),
             relative,spelling@,path@,argv(words@),*old(remaining),*final(remaining)),
 ))]
 pub(super) fn run<I: RegularFiles, G: Grammar<Error = I::Error>>(

@@ -14,11 +14,12 @@ pub(crate) mod history;
 pub(crate) const SLOTS: usize = 5;
 
 verus! {
-    pub(crate) type Block = (u64, Seq<u8>);
+    pub(crate) type Interval = (u64, u64);
 
     pub(crate) struct CacheView {
         pub(crate) owner: int,
-        pub(crate) blocks: Seq<Block>,
+        pub(crate) image: Seq<u8>,
+        pub(crate) keys: Seq<Interval>,
     }
 
     /// Authority for one native cache, issued at the fresh-array boundary.
@@ -29,12 +30,12 @@ verus! {
         closed spec fn view(&self) -> CacheView { self.inner }
     }
 
-    pub(crate) open spec fn covers(b:Block, at:u64, len:u64) -> bool {
-        b.0 <= at && at as int + len <= b.0 as int + b.1.len()
+    pub(crate) open spec fn covers(key:Interval, at:u64, len:u64) -> bool {
+        key.0 <= at && at as int + len <= key.0 as int + key.1
     }
 
-    pub(crate) open spec fn misses(blocks:Seq<Block>, n:int, at:u64,len:u64) -> bool {
-        forall|i:int| 0 <= i < n ==> !covers(#[trigger] blocks[i],at,len)
+    pub(crate) open spec fn misses(keys:Seq<Interval>, n:int, at:u64,len:u64) -> bool {
+        forall|i:int| 0 <= i < n ==> !covers(#[trigger] keys[i],at,len)
     }
 }
 
@@ -48,16 +49,21 @@ proof_trait! {
             -> (r: Option<&'a (u64,Vec<u8>)>) {
             requires self.address().0 == state@@.owner, self.address().1 >= 0,
             ensures match r {
-                Some(block) => self.address().1 < state@@.blocks.len()
-                    && (block.0,block.1@) == state@@.blocks[self.address().1],
-                None => self.address().1 >= state@@.blocks.len(),
+                Some(block) => self.address().1 < state@@.keys.len()
+                    && (block.0,block.1.len() as u64) == state@@.keys[self.address().1]
+                    && located(state@@.image,block.0 as int,block.1@),
+                None => self.address().1 >= state@@.keys.len(),
             },
         }
         fn store<'a>(&'a self, block:(u64,Vec<u8>), #[cfg(verus_keep_ghost)] state:&mut Tracked<CacheState>)
             -> (retained: &'a (u64,Vec<u8>)) {
-            requires self.address() == (old(state)@@.owner,old(state)@@.blocks.len() as int),
-            ensures *retained == block, final(state)@@.owner == old(state)@@.owner,
-                final(state)@@.blocks == old(state)@@.blocks.push((block.0,block.1@)),
+            requires self.address() == (old(state)@@.owner,old(state)@@.keys.len() as int),
+                located(old(state)@@.image,block.0 as int,block.1@),
+            ensures *retained == block,
+                final(state)@@ == (CacheView {
+                    owner:old(state)@@.owner, image:old(state)@@.image,
+                    keys:old(state)@@.keys.push((block.0,block.1.len() as u64)),
+                }),
         }
     }
 }
@@ -73,24 +79,19 @@ impl Slot for std::cell::OnceCell<(u64, Vec<u8>)> {
 }
 
 verus! {
-    pub(crate) open spec fn snapshot(image:Seq<u8>, blocks:Seq<Block>) -> bool {
-        forall|i:int| 0 <= i < blocks.len() ==> located(image,(#[trigger] blocks[i]).0 as int,blocks[i].1)
-    }
-
-    pub(crate) open spec fn retained(before:Seq<Block>, after:Seq<Block>, at:u64, n:u64, bytes:Seq<u8>) -> bool {
-        exists|i:int| 0 <= i < after.len() && misses(before,i,at,n) &&
-            covers(#[trigger] after[i],at,n) && bytes == after[i].1.subrange(at-after[i].0,at-after[i].0+n)
+    pub(crate) open spec fn retained(before:Seq<Interval>, after:Seq<Interval>, at:u64, n:u64) -> bool {
+        exists|i:int| 0 <= i < after.len() && misses(before,i,at,n) && covers(#[trigger] after[i],at,n)
     }
 
     pub(crate) open spec fn owns<C:Slot>(slots:Seq<C>, cache:CacheView) -> bool {
-        &&& cache.blocks.len() <= slots.len()
+        &&& cache.keys.len() <= slots.len()
         &&& forall|i:int| 0 <= i < slots.len() ==> (#[trigger] slots[i]).address() == (cache.owner,i)
     }
 }
 
 verus! {
     pub(crate) open spec fn needs_load(before:CacheView, capacity:nat, at:u64,len:u64) -> bool {
-        before.blocks.len() < capacity && misses(before.blocks,before.blocks.len() as int,at,len)
+        before.keys.len() < capacity && misses(before.keys,before.keys.len() as int,at,len)
     }
 
     #[verifier::prophetic]
@@ -111,32 +112,32 @@ verus! {
     }
 
     #[verifier::prophetic]
-    pub(crate) open spec fn file_reply<S,E,F:FnOnce(&mut S,u64,u64)->Result<Vec<u8>,E>>(image:Seq<u8>,at:u64,len:u64,
+    pub(crate) open spec fn file_reply<S,E,F:FnOnce(&mut S,u64,u64)->Result<Vec<u8>,E>>(at:u64,len:u64,
         initial:S, final_io:S,
         capacity:nat, before:CacheView, after:CacheView, prior:Option<E>, error:Option<E>, load:F, r:Result<&[u8],()>) -> bool {
         let fetch = prior is None && needs_load(before,capacity,at,len);
         &&& after.owner == before.owner
-        &&& snapshot(image,before.blocks) ==> snapshot(image,after.blocks)
-        &&& (r matches Ok(part) ==> part.len() == len && located(image,at as int,part@)
-                && retained(before.blocks,after.blocks,at,len,part@))
+        &&& after.image == before.image
+        &&& (r matches Ok(part) ==> part.len() == len && located(before.image,at as int,part@)
+                && retained(before.keys,after.keys,at,len))
         &&& if fetch {
             match r {
-                Ok(part) => after.blocks == before.blocks.push((at,part@)) && error is None &&
+                Ok(part) => after.keys == before.keys.push((at,len)) && error is None &&
                     exists|bytes:Vec<u8>| #[trigger] loaded(load,initial,final_io,at,len,Ok(bytes)) && bytes@ == part@,
-                Err(()) => after.blocks == before.blocks && (error matches Some(e) && loaded(load,initial,final_io,at,len,Err(e))),
+                Err(()) => after.keys == before.keys && (error matches Some(e) && loaded(load,initial,final_io,at,len,Err(e))),
             }
         } else {
-            &&& final_io == initial && after.blocks == before.blocks && error == prior
-            &&& r.is_ok() == (prior is None && !misses(before.blocks,before.blocks.len() as int,at,len))
+            &&& final_io == initial && after.keys == before.keys && error == prior
+            &&& r.is_ok() == (prior is None && !misses(before.keys,before.keys.len() as int,at,len))
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires (*old(pending)) is None ==> owns(slots@,old(state)@@) && snapshot(source@,old(state)@@.blocks),
+    requires (*old(pending)) is None ==> owns(slots@,old(state)@@),
         (*old(pending)) is None && needs_load(old(state)@@,slots.len() as nat,at,len) ==>
-            positioned(load,*old(io),source@,at,len),
-    ensures file_reply(source@,at,len,*old(io),*final(io),slots.len() as nat,old(state)@@,final(state)@@,
+            positioned(load,*old(io),old(state)@@.image,at,len),
+    ensures file_reply(at,len,*old(io),*final(io),slots.len() as nat,old(state)@@,final(state)@@,
         *old(pending),*final(pending),load,r),
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
@@ -147,15 +148,14 @@ pub(super) fn file_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<V
     pending: &mut Option<E>,
     io: &mut S,
     load: F,
-    #[cfg(verus_keep_ghost)] source: Ghost<Seq<u8>>,
     #[cfg(verus_keep_ghost)] state: &mut Tracked<CacheState>,
 ) -> Result<&'a [u8], ()> {
     if pending.is_some() {
         return Err(());
     }
-    proof_decl! { let ghost before = state@@.blocks; }
+    proof_decl! { let ghost before = state@@.keys; }
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-        invariant state@ == old(state)@, iter.index() <= state@@.blocks.len(),
+        invariant state@ == old(state)@, iter.index() <= state@@.keys.len(),
             misses(before,iter.index(),at,len), *io == *old(io), *pending == *old(pending),
     ))]
     for cell in slots {
@@ -179,9 +179,8 @@ pub(super) fn file_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<V
                         state,
                     );
                     proof! {
-                        let after = state@@.blocks;
+                        let after = state@@.keys;
                         assert(covers(after[before.len() as int],at,len));
-                        assert(block.1@.subrange(0,len as int) =~= block.1@);
                     }
                     Ok(&block.1)
                 }
@@ -198,15 +197,14 @@ pub(super) fn file_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<V
 /// Check the recorded size before returning or loading file bytes.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires
-        source@.len() == size,
-        len > 0 && at as int+len <= size && (*old(pending)) is None ==>
-            owns(slots@,old(state)@@) && snapshot(source@,old(state)@@.blocks),
+        old(state)@@.image.len() == size,
+        len > 0 && at as int+len <= size && (*old(pending)) is None ==> owns(slots@,old(state)@@),
         len > 0 && at as int+len <= size && (*old(pending)) is None &&
-            needs_load(old(state)@@,slots.len() as nat,at,len) ==> positioned(load,*old(io),source@,at,len),
+            needs_load(old(state)@@,slots.len() as nat,at,len) ==> positioned(load,*old(io),old(state)@@.image,at,len),
     ensures
-        r matches Ok(part) ==> part.len() == len && located(source@,at as int,part@),
+        r matches Ok(part) ==> part.len() == len && located(old(state)@@.image,at as int,part@),
         if at as int+len <= size && len > 0 {
-            file_reply(source@,at,len,*old(io),*final(io),slots.len() as nat,old(state)@@,final(state)@@,
+            file_reply(at,len,*old(io),*final(io),slots.len() as nat,old(state)@@,final(state)@@,
                 *old(pending),*final(pending),load,r)
         } else {
             *final(io) == *old(io) && *final(pending) == *old(pending) && final(state)@@ == old(state)@@ &&
@@ -221,13 +219,12 @@ pub(super) fn bytes_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<
     pending: &mut Option<E>,
     io: &mut S,
     load: F,
-    #[cfg(verus_keep_ghost)] source: Ghost<Seq<u8>>,
     #[cfg(verus_keep_ghost)] state: &mut Tracked<CacheState>,
 ) -> Result<&'a [u8], ()> {
     range_end(at, len, size).ok_or(())?;
     if len == 0 {
         let empty: &[u8] = &[];
-        proof! { assert(empty@ =~= source@.subrange(at as int,at as int)); }
+        proof! { assert(empty@ =~= state@@.image.subrange(at as int,at as int)); }
         return Ok(empty);
     }
     file_at(
@@ -237,8 +234,6 @@ pub(super) fn bytes_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<
         pending,
         io,
         load,
-        #[cfg(verus_keep_ghost)]
-        source,
         #[cfg(verus_keep_ghost)]
         state,
     )

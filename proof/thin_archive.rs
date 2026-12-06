@@ -81,18 +81,6 @@ verus! {
         assert(project(log,image).valid);
         reveal(wire);
     }
-    proof fn delivered_pair(entries:Seq<Indexed>, table:&Table, candidates:spec_fn(u64)->Option<Seq<u8>>,
-        paths:Seq<Seq<u8>>, first:Seq<u8>, second:Seq<u8>)
-        requires entries.len() == 2, entries[0].visit, entries[1].visit,
-            resolution(entries[0],table.bytes@,candidates) == Some(first),
-            resolution(entries[1],table.bytes@,candidates) == Some(second),
-            delivered(entries,table,candidates,paths),
-        ensures paths == seq![first,second],
-    {
-        reveal_with_fuel(delivered,3);
-        assert(paths =~= seq![first,second]);
-    }
-
     #[verifier::rlimit(30)]
     proof fn two_paths<S:Source>(paths:Seq<Seq<u8>>, ok:bool)
         requires ({
@@ -114,7 +102,7 @@ verus! {
         sample_header(b'b');
         let entries = project(log,image).entries;
         let names = S::candidates(128,entries,0,Seq::empty());
-        assert forall|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit implies usable(entries[i],Seq::empty(),names)
+        assert forall|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit implies resolution(entries[i],Seq::empty(),names) is Some
             by { assert(i==0 || i==1); }
         assert(image.subrange(0,0) =~= Seq::empty());
         assert(paths_valid(entries,Seq::empty(),names));
@@ -123,8 +111,11 @@ verus! {
             let t = choose|t:Table| #[trigger] index::from_range(image,None,&t) && delivery(entries,&t,S::candidates(128,entries,t.start,t.bytes@),paths,ok);
             assert(t.bytes@ =~= Seq::empty());
             assert(t.start == 0 && ok);
-            assert(delivered(entries,&t,names,paths));
-            delivered_pair(entries,&t,names,paths,sample_raw(b'a')@.take(16),sample_raw(b'b')@.take(16));
+            assert(delivered(entries,2,&t,names,paths));
+            let names_at = selected_name(t.bytes@,names);
+            entries.lemma_filter_map_take_succ(names_at,0);
+            entries.lemma_filter_map_take_succ(names_at,1);
+            assert(entries.take(2) =~= entries);
         }
     }
 }

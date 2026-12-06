@@ -190,7 +190,7 @@ pub(super) fn reserve<R: Reservation>(
 verus! {
     pub(super) open spec fn performed<P,D,Cmd,S,C,H,E,B:producer::Builder<P,Command=Cmd,Error=E>>(
         target: ReservationResult<P,D,E>, build: B, scratch: S, editor: C,
-        run: Option<(Cmd,S,producer::RunResult<E>)>, state: completion::CompletionState<E>,
+        run: Option<(Cmd,S,producer::RunResult<E>)>, state: completion::CompletionState<(Reserved<P,D>,C),E>,
         log: Seq<publication::Event<P,H,C,E>>,
         result: Result<PublishOutcome<producer::RunResult<E>>,PublicationError<E>>,
     ) -> bool {
@@ -221,7 +221,7 @@ verus! {
     /// The knowledge carried by the public producer result includes failures before an editor is called.
     pub(super) proof fn producer_knowledge<P,D,Cmd,S,C,H,E,B:producer::Builder<P,Command=Cmd,Error=E>>(
         target:ReservationResult<P,D,E>, build:B, scratch:S, editor:C, run:Option<(Cmd,S,producer::RunResult<E>)>,
-        state:completion::CompletionState<E>, log:Seq<publication::Event<P,H,C,E>>,
+        state:completion::CompletionState<(Reserved<P,D>,C),E>, log:Seq<publication::Event<P,H,C,E>>,
         result:Result<PublishOutcome<producer::RunResult<E>>,PublicationError<E>>, world:publication::ArtifactState)
         requires performed(target,build,scratch,editor,run,state,log,result),
         ensures publication::observations(log,world) == match result {

@@ -22,21 +22,22 @@ pub(super) struct Borrow<'a, const WIDTH: usize> { pub(super) bytes: &'a [u8], p
 pub(super) trait Bytes<'a> {
     type Error;
     spec fn image(&self) -> Seq<u8>;
+    spec fn size(&self) -> u64;
     type State: Trace;
     spec fn ready(&self, state: &Self::State) -> bool;
     spec fn permitted(&self, at: u64, len: u64) -> bool;
-    spec fn reply(&self, at: u64, len: u64) -> Result<&'a [u8], Self::Error>;
     spec fn read_failure(error: Self::Error) -> Option<ReadFailure>;
-    spec fn overflow_error() -> Self::Error;
+    spec fn format_error() -> Self::Error;
     // The base delivered by native [u8]::as_ptr on this invocation.
     fn byte_base(bytes: &[u8]) -> *const u8;
-    fn overflow() -> (r: Self::Error) ensures r == Self::overflow_error();
+    fn overflow() -> (r: Self::Error) ensures r == Self::format_error();
 
     fn read_bytes_at(&self, at: u64, len: u64, state: &mut Self::State) -> (r: Result<&'a [u8], Self::Error>)
         requires self.ready(old(state)), self.permitted(at,len), old(state).terminal() is None,
         ensures self.ready(final(state)),
             final(state).calls() == old(state).calls().push((at, len)),
-            single(self.reply(at,len), (at,len), r, final(state), |e| Self::read_failure(e)),
+            single(byte_reply(self.image(),self.size(),at,len,Self::format_error()), (at,len),
+                table_driver::map_ok(r, |bytes:&[u8]| bytes@), final(state), |e| Self::read_failure(e)),
             r matches Ok(bytes) ==> at + len <= self.image().len() <= u64::MAX &&
                 bytes@ == self.image().subrange(at as int, at + len);
 }
@@ -48,11 +49,8 @@ pub(super) open spec fn single<T,E,S: Trace>(
     table_driver::refines((expected,seq![key]),actual,seq![key],state.terminal(),read_failure)
 }
 
-pub(super) open spec fn view<'a, E, const WIDTH: usize>(reply: Result<&'a [u8], E>, count: usize) -> Result<Borrow<'a, WIDTH>, E> {
-    match reply {
-        Ok(bytes) => Ok(Borrow { bytes, count }),
-        Err(e) => Err(e),
-    }
+pub(super) open spec fn byte_reply<E>(image: Seq<u8>, size: u64, at: u64, len: u64, error: E) -> Result<Seq<u8>,E> {
+    if at + len <= size { Ok(image.subrange(at as int,at+len)) } else { Err(error) }
 }
 
 pub(super) open spec fn issued<'a, R: Bytes<'a>, const WIDTH: usize>(
@@ -62,12 +60,13 @@ pub(super) open spec fn issued<'a, R: Bytes<'a>, const WIDTH: usize>(
     &&& before.ready(new_state)
     &&& match extent::<WIDTH>(count) {
         Some(len) => {
-            &&& single(view(before.reply(offset, len), count), (offset,len), r, new_state, |e| R::read_failure(e))
+            &&& single(table_driver::map_ok(byte_reply(before.image(),before.size(),offset,len,R::format_error()), |bytes:Seq<u8>| (bytes,count)),
+                (offset,len), table_driver::map_ok(r, |b:Borrow<'a,WIDTH>| (b.bytes@,b.count)), new_state, |e| R::read_failure(e))
             &&& new_state.calls() == old_state.calls().push((offset, len))
             &&& r matches Ok(b) ==> offset + len <= before.image().len() &&
                 b.bytes@ == before.image().subrange(offset as int, offset + len)
         },
-        None => r == Err(R::overflow_error()) && new_state.calls() == old_state.calls() && new_state.terminal() is None,
+        None => r == Err(R::format_error()) && new_state.calls() == old_state.calls() && new_state.terminal() is None,
     }
 }
 
@@ -103,7 +102,8 @@ impl<'a, R: Bytes<'a>, const WIDTH: usize> Positioned<R, WIDTH> {
     fn read_bytes(&self, offset: &mut u64, size: u64, state: &mut R::State) -> (r: Result<&'a [u8], R::Error>)
         requires self.0.ready(old(state)), self.0.permitted(*old(offset),size), old(state).terminal() is None,
         ensures self.0.ready(final(state)),
-            single(self.0.reply(*old(offset),size), (*old(offset),size), r, final(state), |e| R::read_failure(e)),
+            single(byte_reply(self.0.image(),self.0.size(),*old(offset),size,R::format_error()), (*old(offset),size),
+                table_driver::map_ok(r, |bytes:&[u8]| bytes@), final(state), |e| R::read_failure(e)),
             final(state).calls() == old(state).calls().push((*old(offset), size)),
             r matches Ok(bytes) ==> bytes@ == self.0.image().subrange(*old(offset) as int, *old(offset) + size)
                 && *old(offset) + size <= self.0.image().len()

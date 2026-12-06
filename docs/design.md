@@ -109,8 +109,10 @@ A file-backed metadata inspection denotes a prefix of positioned reads of
 the image recorded by the descriptor. The reader asks for the ELF header,
 section data needed to resolve counts and names, and the corresponding
 tables. A request must fit inside the image. Empty requests and windows
-already contained in one successful read issue no positioned read. Each
-request advances the same cache before the parser decides which observation
+already contained in one successful read issue no positioned read. The
+chronological retained intervals determine their bytes in the fixed image.
+A nonempty hit borrows from the first interval that contains the request.
+Each request advances the same cache before the parser decides which observation
 to request next. A miss attempts one allocation and exact read for that
 interval, or rejects an unrepresentable length before allocation. A terminal
 failure retains the previously cached bytes, ends the prefix and supplies the
@@ -178,6 +180,22 @@ Neither policy promises this artifact will remain the latest one. An NFS
 server can perform a rename whose client sees an error, so a failed call
 alone cannot establish that the old binding survived. [Linux rename semantics](https://man7.org/linux/man-pages/man2/rename.2.html)
 
+For either producer, an edit requires the reaped child's exact zero wait word
+and successful signal restoration. Direct editing authorizes the callback with
+a new or changed pathname version and an open descriptor of that version.
+When the editor fails, cleanup keeps its descriptor open. It may unlink
+only when a fresh lookup identifies that same singly linked regular file.
+Keeping the descriptor live pins the inode until the cleanup attempt returns.
+The editor's error remains primary. A failed close reports its original error
+and ends the operation at close, because the wrapper has released its handle.
+Cleanup still requires a stable pathname between lookup and unlink.
+Staged publication authorizes rename
+with a successful edit and sync on the opened file, a recheck of its pathname,
+and approval of the destination in the directory used for rename. The final
+sync uses that directory. Preparation failure ends the trace before the
+editor runs. These laws describe the observations needed for each effect.
+[Composition](../proof/lib.rs)
+
 The Linux implementation needs evidence for these transitions. It edits and
 syncs the identified private file before attempting installation. A successful
 rename establishes visibility. Syncing the directory used for that rename
@@ -191,9 +209,9 @@ and the decisions on their replies once. In production this definition
 issues the requests to the filesystem adapter. In Verus it checks the
 observed prefix, using the same request arguments, branch decisions and
 terminal result. The caller laws independently constrain those traces:
-publication must sync the directory used by the rename, and a failed
-direct editor must relinquish its open file before cleanup observes the
-name. In both protocols, each metadata observation carries identity, size,
+publication must sync the directory used by the rename, and a direct edit's
+unlink must retain the descriptor passed to the failed editor. In both protocols,
+each metadata observation carries identity, size,
 version and link count together.
 [Publication](../src/output/publication.rs) · [Direct edit](../src/files/direct.rs)
 · [Caller laws](../proof/lib.rs)
@@ -209,6 +227,15 @@ even when the command configured a redirection there. A staged argument
 keeps its descriptor and open file description across that same exec.
 These requirements apply to disjoint slots. Staged inputs and lease
 duplicates are always above stderr.
+
+A supervised command with a borrowed lease appends one command-owned
+close-on-exec descriptor for the same open file description. The slot is
+above stderr and distinct from the borrowed slot. The launch driver passes
+the same mutable command through configuration, attachment, supervision
+hook installation and spawn. Failure to duplicate returns the original
+error and attempts both parent signal restorations without spawning a
+child. Dropping the command releases its duplicate. [Launch](../src/process/launch.rs)
+· [Lease capture](../src/files/inheritance.rs)
 
 A pre-exec hook also runs while spawn may still need its private error
 channel. Rust can allocate that channel in a free standard slot. The
@@ -405,13 +432,26 @@ become absolute. Grammar hooks materialize additional file-local syntax such
 as Clang's `<CFGDIR>`. [Libiberty parser](https://github.com/gcc-mirror/gcc/blob/master/libiberty/argv.c) · [Clang configuration files](https://clang.llvm.org/docs/UsersManual.html#configuration-files)
 
 Each group supplies its original extent, prefix, and either an ordinary
-callback or an include list with its scanner and encoder. A single
-depth-first expansion of the original fields gives the ordered effects, the
-splices at original byte offsets, and the owners those splices require. It
-also records whether any callback selected a change. A changed child is staged. An
-unchanged relative child is rebased during replay, and other unchanged
-fields retain their original bytes. A failed rebase is consequential only
-if replay would relocate the containing frame.
+callback or an include list with its scanner and encoder. The denotation
+of a run gives its ordered effects, emitted values, required owner
+occurrences and conditions for success. Consecutive parts concatenate
+their effects and values, unite their owner sets and require both parts
+to succeed. Fields emit splices at original byte offsets. An include group
+renders those splices in its final word. Each group emits the preceding
+words unchanged. A finished frame's argv is exactly the concatenation of
+these emissions, and the caller retains every staged occurrence it names.
+The same run determines whether any callback selected a change, including
+a replacement equal to the original bytes.
+
+A changed child is staged. An unchanged relative child is rebased during
+replay, and other unchanged fields retain their original bytes. A failed
+rebase is consequential only if replay would relocate the containing frame.
+The driver reads each field before advancing to the next, so an error or
+break exposes only the effects reached at that point. The shared driver
+returns a break, the first error, or a completed walk with optional edited
+arguments and their owners. A visitor exposes the break. A rewriter discards
+pending output on a break and returns no replacement.
+[Composition law](../src/response/model.rs) · [Field denotation](../src/response/paths.rs)
 
 The optional `publish` feature uses `tempfile::TempDir` for private sibling
 directories and normal-return cleanup. Keeping the producer's basename

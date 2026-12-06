@@ -2,10 +2,16 @@
 
 use super::child::{Outcome, WaitStatus};
 use super::entry::LAUNCH_FAILED;
-use super::group::Group;
+use super::group::{self, Terminal};
 use super::reap::{self, ChildCleanup};
 use super::signals::{self, SignalIo, SignalRestoration, UnrestoredStop};
 use super::supervision::{self, DirectChild};
+#[cfg(not(verus_keep_ghost))]
+use crate::files::{inheritance, staged};
+#[cfg(verus_keep_ghost)]
+use crate::{inheritance, staged};
+use inheritance::HookTarget;
+use staged::Duplicate;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -143,8 +149,6 @@ pub struct Report<E> {
     pub restoration: SignalRestoration<E>,
 }
 
-pub(super) type SpawnResult<C, E> = Result<(C, (bool, bool)), E>;
-
 verus! {
     pub(super) struct State<M,A,E> {
         pub saved: Option<ChildSetup<M,A>>,
@@ -153,10 +157,8 @@ verus! {
 
     pub(super) enum Stage<M,E> {
         Initial,
-        Selected(Group),
-        Configured(Group),
-        Leased(Group),
-        Armed(Group),
+        Configured(group::Group),
+        Armed(group::Group),
         Failed(E),
         Spawned(supervision::Admission, M, Option<(reap::Completed<E>, Option<UnrestoredStop<E>>)>),
     }
@@ -169,14 +171,6 @@ verus! {
             }
         }
 
-        pub open spec fn result(self) -> Result<Outcome<E>,E> {
-            match self.outcome {
-                CommandResult::SetupFailed(error) | CommandResult::SupervisionFailed { error, .. } => Err(error),
-                CommandResult::LaunchFailed(error) => Ok(Outcome::LaunchFailed(error)),
-                CommandResult::Exited(status) if status.0 == 0 && self.restored() is Err => Err(self.restored()->Err_0),
-                CommandResult::Exited(status) => Ok(Outcome::Exited(status)),
-            }
-        }
     }
 
     pub(super) open spec fn reported<P: Parent>(
@@ -184,6 +178,7 @@ verus! {
     ) -> bool {
         match stage {
             Stage::Initial => report.outcome is SetupFailed,
+            Stage::Configured(_) => report.outcome is LaunchFailed && report.restoration is Attempted,
             Stage::Failed(error) => report.outcome == CommandResult::LaunchFailed(error) && report.restoration is Attempted,
             Stage::Spawned(admission, mask, Some((completed, stop))) => {
                 &&& mask == watched && report.restoration is Attempted
@@ -201,7 +196,7 @@ verus! {
 }
 
 proof_trait! {
-    trait Parent {
+    trait Parent: Terminal {
         spec {
             spec fn state(&self) -> State<Self::Mask,Self::Action,Self::Error>;
             spec fn pipe_diagnostic() -> Self::Error;
@@ -209,39 +204,33 @@ proof_trait! {
         type Mask: Copy;
         type Action: Copy;
         type Child: DirectChild<Error = Self::Error>;
+        type Command: HookTarget;
         type Error: super::child::WaitError;
 
         fn protect(&mut self, setup: ChildSetup<Self::Mask,Self::Action>) -> (r: ()) {
             requires old(self).state().saved is None, old(self).state().stage is Initial,
             ensures final(self).state() == (State { saved: Some(setup), ..old(self).state() }),
         }
-        fn group(&mut self) -> (group: Group) {
+        fn configure(&mut self, command: &mut Self::Command, pgid: i32) -> (r: ()) {
             requires old(self).state().saved is Some, old(self).state().stage is Initial,
-            ensures final(self).state() == (State { stage: Stage::Selected(group), ..old(self).state() }),
+                pgid == group::chosen(old(self)).configured(),
+            ensures final(command).captures() == old(command).captures(),
+                final(self).state() == (State { stage: Stage::Configured(group::chosen(old(self))), ..old(self).state() }),
         }
-        fn configure(&mut self, pgid: i32) -> (r: ()) {
-            requires old(self).state().stage matches Stage::Selected(group) && pgid == group.configured(),
-            ensures final(self).state() == (State { stage: Stage::Configured(old(self).state().stage->Selected_0), ..old(self).state() }),
+        fn install(&mut self, command: &mut Self::Command, setup: ChildSetup<Self::Mask,Self::Action>) -> (r: ()) {
+            requires old(self).state().stage is Configured, old(self).state().saved == Some(setup),
+            ensures final(command).captures() == old(command).captures(),
+                final(self).state() == (State { stage: Stage::Armed(old(self).state().stage->Configured_0), ..old(self).state() }),
         }
-        fn attach_lease(&mut self) -> (r: Result<(),Self::Error>) {
-            requires old(self).state().stage is Configured,
-            ensures final(self).state() == (State { stage: match r {
-                Ok(()) => Stage::Leased(old(self).state().stage->Configured_0), Err(e) => Stage::Failed(e),
-            }, ..old(self).state() }),
-        }
-        fn install(&mut self, setup: ChildSetup<Self::Mask,Self::Action>) -> (r: ()) {
-            requires old(self).state().stage is Leased, old(self).state().saved == Some(setup),
-            ensures final(self).state() == (State { stage: Stage::Armed(old(self).state().stage->Leased_0), ..old(self).state() }),
-        }
-        fn spawn(&mut self, watched: &Self::Mask) -> (r: SpawnResult<Self::Child,Self::Error>) {
+        fn spawn(&mut self, command: &mut Self::Command, watched: &Self::Mask) -> (r: Result<Self::Child,Self::Error>) {
             requires old(self).state().stage is Armed,
-            ensures final(self).state() == (State { stage: match r {
-                Ok((child,_)) => Stage::Spawned(child.state().admission, *watched, None),
+            ensures final(command).captures() == old(command).captures(),
+                final(self).state() == (State { stage: match r {
+                Ok(child) => Stage::Spawned(child.state().admission, *watched, None),
                 Err(e) => Stage::Failed(e),
             }, ..old(self).state() }),
-                r matches Ok((child,pipes)) ==> child.state().admission.pid > 0
+                r matches Ok(child) ==> child.state().admission.pid > 0
                     && child.state().admission.group == old(self).state().stage->Armed_0
-                    && child.state().admission.pipes == pipes
                     && supervision::ready(child.state()),
         }
         fn pipe_error() -> (r: Self::Error) {
@@ -269,6 +258,18 @@ proof_trait! {
     requires old(io).state() == (State { saved: None, stage: Stage::Initial }),
         old(signals).phase() == signals::Phase::Setup(*watched),
     ensures final(io).state().saved is None, reported::<P>(final(io).state().stage,*watched,r),
+        match final(io).state().stage {
+            Stage::Initial => final(command).captures() == old(command).captures(),
+            Stage::Configured(_) => {
+                &&& final(command).captures() == old(command).captures()
+                &&& lease matches Some(file) && r.outcome matches CommandResult::LaunchFailed(error)
+                    && duplicate.duplicates(*file, Err(error))
+            },
+            _ => match lease {
+                Some(file) => inheritance::lease_capture(duplicate, *file, old(command).captures(), final(command).captures()),
+                None => final(command).captures() == old(command).captures(),
+            },
+        },
         if final(io).state().stage is Initial {
             r.outcome matches CommandResult::SetupFailed(e) && match r.restoration {
                 SignalRestoration::Unchanged => final(signals).phase() == signals::Phase::BlockFailed(e),
@@ -281,12 +282,20 @@ proof_trait! {
                 && signals::mask_boundary(final(signals), mask)
         },
 ))]
-pub(super) fn run<P: Parent, S: SignalIo<Mask = P::Mask, Child = P::Action, Error = P::Error>>(
+pub(super) fn run<P, S, D>(
     io: &mut P,
+    command: &mut P::Command,
+    duplicate: &D,
+    lease: Option<&D::File>,
     signals: &mut S,
     parent: i32,
     watched: &P::Mask,
-) -> Report<P::Error> {
+) -> Report<P::Error>
+where
+    P: Parent,
+    S: SignalIo<Mask = P::Mask, Child = P::Action, Error = P::Error>,
+    D: Duplicate<File = <P::Command as HookTarget>::File, Error = P::Error>,
+{
     let (mask, action) = match signals::block(signals, watched) {
         Ok(saved) => saved,
         Err((e, restoration)) => {
@@ -302,19 +311,23 @@ pub(super) fn run<P: Parent, S: SignalIo<Mask = P::Mask, Child = P::Action, Erro
         action,
     };
     io.protect(setup);
-    let group = io.group();
-    io.configure(group.argument());
-    let started = match io.attach_lease() {
+    let group = group::choose(io);
+    io.configure(command, group.argument());
+    let attached = match lease {
+        Some(file) => inheritance::attach_lease(duplicate, command, file),
+        None => Ok(()),
+    };
+    let started = match attached {
         Ok(()) => {
-            io.install(setup);
-            io.spawn(watched)
+            io.install(command, setup);
+            io.spawn(command, watched)
         }
         Err(error) => Err(error),
     };
     let outcome = match started {
         Err(error) => CommandResult::LaunchFailed(error),
-        Ok((mut child, (stdout, stderr))) => {
-            let result = if stdout || stderr {
+        Ok(mut child) => {
+            let result = if child.has_output_pipes() {
                 Err(P::pipe_error())
             } else {
                 supervision::supervise(&mut child, group.shared())
@@ -360,19 +373,22 @@ impl<E> Report<E> {
         }
     }
 
-    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.result(),))]
+    #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(result), open))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == self.result(), (r == Ok(Outcome::Exited(WaitStatus(0)))) ==
+            (self.outcome == CommandResult::Exited(WaitStatus(0)) && self.restored() is Ok),
+    ))]
     pub(super) fn project(self) -> Result<Outcome<E>, E> {
         match self.outcome {
             CommandResult::SetupFailed(error) | CommandResult::SupervisionFailed { error, .. } => {
                 Err(error)
             }
             CommandResult::LaunchFailed(error) => Ok(Outcome::LaunchFailed(error)),
-            CommandResult::Exited(status) => {
-                if status.0 == 0 {
-                    self.restoration.into_result()?;
-                }
-                Ok(Outcome::Exited(status))
-            }
+            CommandResult::Exited(WaitStatus(0)) => match self.restoration.into_result() {
+                Ok(()) => Ok(Outcome::Exited(WaitStatus(0))),
+                Err(error) => Err(error),
+            },
+            CommandResult::Exited(status) => Ok(Outcome::Exited(status)),
         }
     }
 }

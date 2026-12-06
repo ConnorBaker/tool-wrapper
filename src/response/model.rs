@@ -42,6 +42,26 @@ verus! {
                 missed_rebase: self.missed_rebase || next.missed_rebase }
         }
     }
+    // A run contributes its ordered effects, the value emitted at this level,
+    // and the occurrence identities of the files that this value names.
+    pub(super) struct Run<T> {
+        pub expansion: Expansion,
+        pub out: Seq<T>,
+        pub owners: Registrations,
+        pub admitted: bool,
+    }
+
+    impl<T> Run<T> {
+        pub(super) open spec fn empty(admitted: bool) -> Self {
+            Self { expansion: Expansion::empty(), out: Seq::empty(), owners: Set::empty(), admitted }
+        }
+
+        pub(super) open spec fn then(self, rest: Self) -> Self {
+            Self { expansion: self.expansion.then(rest.expansion), out: self.out + rest.out,
+                owners: self.owners.union(rest.owners), admitted: self.admitted && rest.admitted }
+        }
+    }
+
     pub(super) type Children = spec_fn(int, Seq<u8>) -> Expansion;
     // A child is identified by its parent, argument group, and starting byte
     // in the group's path list. No filesystem snapshot is assumed.
@@ -91,25 +111,6 @@ verus! {
         pub replay: bool,
     }
 
-    // Check the final word, including each staged path, against the original group.
-    #[verifier::opaque]
-    pub(super) open spec fn last_word(kept: Registrations, plan: Plan, depth: nat, start: int, next: int, output: Seq<u8>) -> bool {
-        let source = plan.source();
-        let original = source.argv[next - 1];
-        (source.group)(start) matches Some(group) && group.end == next && match group.role {
-            Role::Word(event) => match event.replacement {
-                None => output == original,
-                Some(value) => output == group.prefix + value &&
-                    !output.contains(0) && (source.ordinary)(output),
-            },
-            Role::Files(list) => {
-                let run = paths::fields(plan, depth, start, 0);
-                &&& run.admitted && run.owners.subset_of(kept)
-                &&& output == paths::argument(run.edit(list.input), group.prefix, original)
-            },
-        }
-    }
-
     // Internal response registrations only. Files staged by an adapter callback
     // are committed separately and need not contain response-file syntax.
     pub(super) type Registrations = Set<(Plan, nat)>;
@@ -119,48 +120,15 @@ verus! {
             valid_image(r.0.source()) && complete(after, r.0, r.1, r.0.source().image.words)
     }
 
-    #[verifier::opaque]
-    pub(super) open spec fn group_output(kept: Registrations, plan: Plan, depth: nat, start: int, next: int, segment: Words) -> bool {
-        &&& 0 <= start < next <= plan.source().argv.len()
-        &&& segment.len() == next - start
-        &&& segment.drop_last() == plan.source().argv.subrange(start, next - 1)
-        &&& last_word(kept, plan, depth, start, next, segment.last())
-    }
-
-    // A finished group records the owners it relied on. Earlier groups have
-    // their own witnesses, so extending ownership preserves the whole prefix.
-    #[verifier::opaque]
-    pub(super) open spec fn assembled(kept: Registrations, plan: Plan, depth: nat, words: Words) -> bool
-        decreases words.len(),
-    {
-        words.len() == 0 || exists|start: int, owners: Registrations|
-            0 <= start < words.len() && owners.subset_of(kept) &&
-            #[trigger] group_output(owners, plan, depth, start, words.len() as int, words.skip(start)) &&
-            assembled(owners, plan, depth, words.take(start))
-    }
-
     pub(super) open spec fn complete(kept: Registrations, plan: Plan, depth: nat, words: Words) -> bool {
-        words.len() == plan.source().argv.len() && assembled(kept, plan, depth, words)
-    }
-
-    proof fn retain(before: Registrations, after: Registrations, plan: Plan, depth: nat, words: Words)
-        requires before.subset_of(after), assembled(before, plan, depth, words),
-        ensures assembled(after, plan, depth, words),
-    {
-        reveal(assembled);
-        if words.len() > 0 {
-            let (start, owners) = choose|start: int, owners: Registrations|
-                0 <= start < words.len() && owners.subset_of(before) &&
-                #[trigger] group_output(owners, plan, depth, start, words.len() as int, words.skip(start)) &&
-                assembled(owners, plan, depth, words.take(start));
-            assert(owners.subset_of(after));
-        }
+        let run = plan.remaining(depth, 0);
+        words.len() == plan.source().argv.len() && words == run.out && run.admitted && run.owners.subset_of(kept)
     }
 
     pub(super) proof fn add_registration(before: Registrations, r: (Plan, nat))
         requires valid_image(r.0.source()), complete(before, r.0, r.1, r.0.source().image.words),
         ensures registrations_grow(before, before.insert(r)),
-    { retain(before, before.insert(r), r.0, r.1, r.0.source().image.words); }
+    {}
 
     pub(super) proof fn join_registrations(a: Registrations, b: Registrations, c: Registrations)
         requires registrations_grow(a,b), registrations_grow(b,c),
@@ -168,19 +136,8 @@ verus! {
     {
         assert forall|r: (Plan,nat)| #[trigger] c.contains(r) && !a.contains(r) implies
             valid_image(r.0.source()) && complete(c, r.0, r.1, r.0.source().image.words) by {
-            if b.contains(r) { retain(b,c,r.0,r.1,r.0.source().image.words); }
+            if b.contains(r) { assert(b.subset_of(c)); }
         }
-    }
-
-    pub(super) proof fn append_group(before: Registrations, after: Registrations, plan: Plan, depth: nat,
-        words: Words, start: int)
-        requires before.subset_of(after), 0 <= start < words.len(),
-            assembled(before, plan, depth, words.take(start)),
-            group_output(after, plan, depth, start, words.len() as int, words.skip(start)),
-        ensures assembled(after, plan, depth, words),
-    {
-        retain(before, after, plan, depth, words.take(start));
-        reveal(assembled);
     }
 
     impl Plan {
@@ -203,23 +160,39 @@ verus! {
                 site.role matches Role::Files(list) && list.describes(input, separator)
         }
 
-        // Ordinary groups contribute one event. Include groups expand their
-        // child occurrences before the next group in this frame.
-        pub(super) open spec fn remaining(self, depth: nat, index: int) -> Expansion
-            decreases depth, 3int, self.source().argv.len() - index,
+        // An ordinary group may replace its final word. An include group
+        // renders its selected original spans and retains the files it names.
+        pub(super) open spec fn emit(self, depth: nat, index: int) -> Run<Seq<u8>>
+            decreases depth, 3int,
         {
             let source = self.source();
-            if index < 0 || index >= source.argv.len() { Expansion::empty() }
+            let group = self.group(index);
+            let preserved = source.argv.subrange(index, group.end - 1);
+            let original = source.argv[group.end - 1];
+            match group.role {
+                Role::Word(event) => {
+                    let word = match event.replacement { Some(v) => group.prefix + v, None => original };
+                    Run { expansion: Expansion::event(Event::Word(event)), out: preserved.push(word),
+                        owners: Set::empty(), admitted: event.replacement is None || (!word.contains(0) && (source.ordinary)(word)) }
+                },
+                Role::Files(list) => {
+                    let run = paths::fields(self, depth, index, 0);
+                    Run { expansion: run.expansion, owners: run.owners, admitted: run.admitted,
+                        out: preserved.push(paths::argument(run.edit(list.input), group.prefix, original)) }
+                },
+            }
+        }
+
+        pub(super) open spec fn remaining(self, depth: nat, index: int) -> Run<Seq<u8>>
+            decreases depth, 4int, self.source().argv.len() - index,
+        {
+            let source = self.source();
+            if index < 0 || index >= source.argv.len() { Run::empty(index == source.argv.len()) }
             else {
                 match (source.group)(index) {
-                    Some(group) if index < group.end <= source.argv.len() => {
-                        let head = match group.role {
-                            Role::Word(value) => Expansion::event(Event::Word(value)),
-                            Role::Files(_) => paths::fields(self, depth, index, 0).expansion,
-                        };
-                        head.then(self.remaining(depth, group.end))
-                    },
-                    _ => Expansion::empty(),
+                    Some(group) if index < group.end <= source.argv.len() =>
+                        self.emit(depth, index).then(self.remaining(depth, group.end)),
+                    _ => Run::empty(false),
                 }
             }
         }
@@ -229,7 +202,7 @@ verus! {
         {
             |start:int, word:Seq<u8>| if depth > 0 {
                 let child = self.child(group, start);
-                let subtree = child.remaining((depth - 1) as nat,0);
+                let subtree = child.remaining((depth - 1) as nat,0).expansion;
                 Expansion::event(Event::Read(child.address,paths::resolved(self.source().base,word)))
                     .then(Expansion { missed_rebase: false, ..subtree })
             } else { Expansion::empty() }

@@ -4,6 +4,7 @@ use super::{
     ChildCleanup, LinuxLaunch, Pid, RunOutcome, SignalRestoration, Tool, UnrestoredStop, child,
     launch, producer,
 };
+use crate::files::{inheritance::HookTarget, staged::Duplicate};
 use producer::Runner;
 use std::fs::File;
 use std::io;
@@ -83,16 +84,30 @@ trait Observe: launch::Parent {
     fn unrestored_stop() -> Option<UnrestoredStop<Self::Error>>;
     fn cleanup() -> ChildCleanup<Self::Error>;
     fn restoration() -> SignalRestoration<Self::Error>;
-    fn observed(&mut self, pid: i32, mask: &Self::Mask) -> launch::CommandResult<Self::Error>;
+    fn observed(
+        &mut self,
+        command: &mut Self::Command,
+        lease: Option<&<Self::Command as HookTarget>::File>,
+        pid: i32,
+        mask: &Self::Mask,
+    ) -> launch::CommandResult<Self::Error>;
 }
-fn launch_model<P: Observe, S>(
+
+fn launch_model<
+    P: Observe,
+    S,
+    D: Duplicate<File = <P::Command as HookTarget>::File, Error = P::Error>,
+>(
     parent: &mut P,
+    command: &mut P::Command,
+    _: &D,
+    lease: Option<&D::File>,
     _: &mut S,
     pid: i32,
     mask: &P::Mask,
 ) -> launch::Report<P::Error> {
     launch::Report {
-        outcome: parent.observed(pid, mask),
+        outcome: parent.observed(command, lease, pid, mask),
         restoration: P::restoration(),
     }
 }
@@ -105,7 +120,7 @@ fn reply(errno: i32) -> io::Result<()> {
     }
 }
 
-impl Observe for LinuxLaunch<'_> {
+impl Observe for LinuxLaunch {
     fn unrestored_stop() -> Option<UnrestoredStop<io::Error>> {
         let signal = STOP_SIGNAL.load(Relaxed);
         (signal != 0).then(|| UnrestoredStop {
@@ -136,7 +151,13 @@ impl Observe for LinuxLaunch<'_> {
             },
         }
     }
-    fn observed(&mut self, pid: i32, mask: &libc::sigset_t) -> RunOutcome {
+    fn observed(
+        &mut self,
+        command: &mut Command,
+        lease: Option<&File>,
+        pid: i32,
+        mask: &libc::sigset_t,
+    ) -> RunOutcome {
         assert_eq!(CALLS.fetch_add(1, Relaxed), 0);
         assert!(pid > 0);
         assert_eq!(pid, PID.load(Relaxed));
@@ -147,12 +168,12 @@ impl Observe for LinuxLaunch<'_> {
         assert_eq!(actual, BYTE.load(Relaxed));
         assert!(self.saved.is_none());
         assert_eq!(
-            self.lease.map(AsRawFd::as_raw_fd).unwrap_or(-1),
+            lease.map(AsRawFd::as_raw_fd).unwrap_or(-1),
             LEASE.load(Relaxed)
         );
-        assert_eq!(directory(self.command), DIR.load(Relaxed));
-        self.command.current_dir("!");
-        DIR.store(directory(self.command), Relaxed);
+        assert_eq!(directory(command), DIR.load(Relaxed));
+        command.current_dir("!");
+        DIR.store(directory(command), Relaxed);
         let word = WORD.load(Relaxed);
         match TAG.load(Relaxed) {
             0 => RunOutcome::SupervisionFailed {

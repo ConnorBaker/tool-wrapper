@@ -183,16 +183,10 @@ pub fn visit_until<S: Syntax>(
     limits: Limits,
     mut visit: impl FnMut(S::Word<'_>) -> ControlFlow<()>,
 ) -> io::Result<ControlFlow<()>> {
-    let depth = limits.depth;
-    let result = Walker {
-        syntax,
-        limits,
-        files: InputFiles::default(),
-        replay: false,
-        edit: |word: S::Word<'_>, _: &mut InputFiles| Ok(visit(word).map_continue(|()| None)),
-    }
-    .walk(args, depth);
-    replay::visit_result(result)
+    walk(args, syntax, limits, false, |word, _| {
+        Ok(visit(word).map_continue(|()| None))
+    })
+    .map(|outcome| outcome.map_continue(drop))
 }
 
 /// Edit effective arguments, staging only the changed files and their ancestors.
@@ -231,16 +225,34 @@ pub fn rewrite_until<S: Syntax>(
     limits: Limits,
     edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
 ) -> io::Result<Option<PreparedArgs>> {
+    Ok(walk(args, syntax, limits, true, edit)?
+        .continue_value()
+        .flatten())
+}
+
+fn walk<S: Syntax>(
+    args: &[Argument],
+    syntax: S,
+    limits: Limits,
+    replay: bool,
+    edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
+) -> io::Result<ControlFlow<(), Option<PreparedArgs>>> {
     let depth = limits.depth;
     let mut walker = Walker {
         syntax,
         limits,
         files: InputFiles::default(),
-        replay: true,
+        replay,
         edit,
     };
-    let rewritten = replay::rewrite_result(walker.walk(args, depth), walker.files)?;
-    Ok(rewritten.map(|(args, files)| PreparedArgs::new(args, files)))
+    let mut frame = Frame {
+        args: Cow::Borrowed(args),
+        source: None,
+    };
+    let output = replay::walk(&mut walker, &mut frame, depth)
+        .map(|edited| edited.then(|| frame.args.into_owned()));
+    let output = replay::finish(output, walker.files)?;
+    Ok(output.map_continue(|change| change.map(|(args, files)| PreparedArgs::new(args, files))))
 }
 
 type Error = replay::Failure<io::Error>;
@@ -269,24 +281,6 @@ impl Frame<'_> {
         match &self.source {
             Some(path) => file_error(path, error),
             None => error,
-        }
-    }
-}
-
-impl<S, F> Walker<S, F>
-where
-    S: Syntax,
-    F: FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
-{
-    fn walk(&mut self, args: &[Argument], depth: u8) -> Result<Option<Arguments>, Error> {
-        let mut frame = Frame {
-            args: Cow::Borrowed(args),
-            source: None,
-        };
-        if replay::walk(self, &mut frame, depth)? {
-            Ok(Some(frame.args.into_owned()))
-        } else {
-            Ok(None)
         }
     }
 }

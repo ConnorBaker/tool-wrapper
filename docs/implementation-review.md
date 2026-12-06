@@ -11,8 +11,9 @@ Preserve failure details from metadata lookup and treat only `NotFound` as
 absence. Check the path before launching the producer and recheck afterward
 with non-following metadata, a no-follow open, and descriptor metadata before
 invoking the editor. Skip deletion on an open or verification failure. After
-an editor or close failure, remove a potentially partial output only when the
-path still names the verified, singly linked regular file.
+an editor failure, remove a potentially partial output only when the path
+still names the open, singly linked regular file. A close failure leaves the
+path in place. [Current cleanup law](./io-model.md#publication)
 
 **Evidence.** [GeneratedFile at the audit baseline](https://github.com/ConnorBaker/tool-wrapper/blob/c48110a897882c1c9a0c7dce0e54bae437fd21b8/src/files.rs) followed links at both stages.
 The native probe observed a write through a symlink, an editor error, deletion

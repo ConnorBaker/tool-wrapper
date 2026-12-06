@@ -349,9 +349,10 @@ The proof inventory identifies which steps are verified and which rely on Linux 
   ancestors stable during editing and cleanup, and give concurrent invocations
   separate output paths. `DirectEditOutcome::Edited` means the edit and close
   completed. `ProducerReturned(report)` retains the child and signal-restoration
-  observations for an invocation that skipped editing. For a failed edit or
-  close, `DirectEditError` carries the output path and a `DirectEditCause::AfterEdit`
-  with the original error and cleanup result.
+  observations for an invocation that skipped editing. `DirectEditError`
+  carries the output path. `DirectEditCause::EditFailed` preserves the editor's
+  error and the cleanup observation made while its descriptor was open.
+  `DirectEditCause::CloseFailed` preserves the close error and leaves the path in place.
 
 ## Library interfaces
 

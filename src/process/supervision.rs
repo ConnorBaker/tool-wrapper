@@ -190,6 +190,8 @@ proof_trait! {
 
         fn pid(&self) -> (id: i32) { ensures id == self.state().admission.pid, }
 
+        fn has_output_pipes(&self) -> (r: bool) { ensures r == (self.state().admission.pipes != (false,false)), }
+
         fn wait_raw(&mut self) -> (observed: Result<Option<(i32,i32)>, Self::Error>) {
             requires old(self).state().phase.supervising(),
             ensures polled(old(self).state(), final(self).state(), old(self).schedule(), final(self).schedule(),

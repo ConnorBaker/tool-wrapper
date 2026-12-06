@@ -314,10 +314,6 @@ verus! {
         }}
     }
 
-    pub(super) open spec fn usable(entry:Indexed, table:Seq<u8>, candidates:spec_fn(u64)->Option<Seq<u8>>) -> bool {
-        resolution(entry,table,candidates) is Some
-    }
-
     pub(super) open spec fn grounded(entry:Indexed, table:&Table, name:Seq<u8>) -> bool {
         match index::nested_offset(entry.raw@.take(16)) {
             None => index::accepted(entry,table,name),
@@ -329,32 +325,30 @@ verus! {
 
     pub(super) open spec fn paths_valid(entries:Seq<Indexed>, table:Seq<u8>,
         candidates:spec_fn(u64)->Option<Seq<u8>>) -> bool {
-        forall|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit ==> usable(entries[i],table,candidates)
+        forall|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit ==> resolution(entries[i],table,candidates) is Some
     }
 
-    // Consume one callback per selected member, in physical order. A callback
-    // must agree with the file-backed dependency at that offset.
-    pub(super) open spec fn delivered(entries:Seq<Indexed>, table:&Table,
-        candidates:spec_fn(u64)->Option<Seq<u8>>, paths:Seq<Seq<u8>>) -> bool
-        decreases entries.len(),
-    {
-        if entries.len() == 0 { paths.len() == 0 }
-        else if !entries.last().visit { delivered(entries.drop_last(),table,candidates,paths) }
-        else {
-            &&& paths.len() > 0 && resolution(entries.last(),table.bytes@,candidates) == Some(paths.last())
-            &&& grounded(entries.last(),table,paths.last())
-            &&& delivered(entries.drop_last(),table,candidates,paths.drop_last())
-        }
+    // Preserve the selected order. Delivery reaches the first selected
+    // entry without a name, or exhausts the retained headers.
+    pub(super) open spec fn selected_name(table:Seq<u8>, candidates:spec_fn(u64)->Option<Seq<u8>>)
+        -> spec_fn(Indexed) -> Option<Seq<u8>> {
+        |entry:Indexed| if entry.visit { resolution(entry,table,candidates) } else { None }
     }
 
-    // On a later lookup or validation failure, only earlier callbacks were run.
+    pub(super) open spec fn delivered(entries:Seq<Indexed>, n:int, table:&Table,
+        candidates:spec_fn(u64)->Option<Seq<u8>>, paths:Seq<Seq<u8>>) -> bool {
+        &&& paths == entries.take(n).filter_map(selected_name(table.bytes@,candidates))
+        &&& forall|i:int| 0 <= i < n && (#[trigger] entries[i]).visit ==>
+            (resolution(entries[i],table.bytes@,candidates) matches Some(name) && grounded(entries[i],table,name))
+    }
+
     pub(super) open spec fn delivery(entries:Seq<Indexed>, table:&Table,
         candidates:spec_fn(u64)->Option<Seq<u8>>, paths:Seq<Seq<u8>>, ok:bool) -> bool {
-        if ok { delivered(entries,table,candidates,paths) }
+        if ok { delivered(entries,entries.len() as int,table,candidates,paths) }
         else {
             exists|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit
-                && !usable(entries[i],table.bytes@,candidates)
-                && delivered(entries.take(i),table,candidates,paths)
+                && (resolution(entries[i],table.bytes@,candidates) is None)
+                && delivered(entries,i,table,candidates,paths)
         }
     }
 }
@@ -383,25 +377,31 @@ fn dispatch<O: Members, V: Visitor>(
     visitor: &mut V,
 ) -> bool {
     let mut i = 0;
+    proof! {
+        reveal(Seq::filter_map);
+        assert(visitor.visits() =~= headers@.take(0).filter_map(selected_name(table.bytes@,obj.candidates())));
+    }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= headers.len(), delivered(headers@.take(i as int),table,obj.candidates(),visitor.visits()),
-            forall|j:int| 0 <= j < i && (#[trigger] headers@[j]).visit ==> usable(headers@[j],table.bytes@,obj.candidates()),
+        invariant i <= headers.len(), delivered(headers@,i as int,table,obj.candidates(),visitor.visits()),
         decreases headers.len()-i,
     ))]
     while i < headers.len() {
         let header = &headers[i];
-        proof! { assert(headers@.take(i+1).drop_last() =~= headers@.take(i as int)); }
+        proof_decl! { let ghost paths = visitor.visits(); }
+        proof! { headers@.lemma_filter_map_take_succ(selected_name(table.bytes@,obj.candidates()),i as int); }
         if header.visit {
             let Some(name) = resolve(obj, header, table) else {
                 return false;
             };
-            proof_decl! { let ghost earlier = visitor.visits(); }
             visitor.visit(name);
-            proof! { assert(visitor.visits().drop_last() =~= earlier); }
+            proof! { assert(paths.push(name@) =~= paths + seq![name@]); }
+        }
+        proof! {
+            assert forall|j:int| 0 <= j < i+1 && (#[trigger] headers@[j]).visit implies
+                (resolution(headers@[j],table.bytes@,obj.candidates()) matches Some(name) && grounded(headers@[j],table,name)) by {}
         }
         i += 1;
     }
-    proof! { assert(headers@.take(i as int) =~= headers@); }
     true
 }
 

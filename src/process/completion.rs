@@ -7,10 +7,10 @@ use super::{child::Outcome, entry::LAUNCH_FAILED};
 use vstd::prelude::*;
 
 verus! {
-    pub(super) enum CompletionState<Error> {
+    pub(super) enum CompletionState<Callback,Error> {
         Pending,
         ScratchReleased,
-        Completed(Result<(), Error>),
+        Completed(Callback, Result<(), Error>),
         Discarded,
         CallbackDroppedOnError,
         ReleasedOnError,
@@ -20,8 +20,7 @@ verus! {
 proof_trait! {
     pub(crate) trait Resources<Callback> {
         spec {
-            spec fn state(&self) -> CompletionState<Self::Error>;
-            spec fn invocation(&self) -> Option<Callback>;
+            spec fn state(&self) -> CompletionState<Callback,Self::Error>;
         }
 
         type Scratch;
@@ -29,16 +28,14 @@ proof_trait! {
 
         fn release_scratch(&mut self, scratch: Self::Scratch) -> (_result: ()) {
             requires old(self).state() is Pending || old(self).state() is CallbackDroppedOnError,
-            ensures final(self).invocation() == old(self).invocation(),
-                final(self).state() == if old(self).state() is Pending {
+            ensures final(self).state() == if old(self).state() is Pending {
                 CompletionState::ScratchReleased
             } else { CompletionState::ReleasedOnError },
         }
 
         fn discard(&mut self, callback: Callback) -> (_result: ()) {
             requires old(self).state() is Pending || old(self).state() is ScratchReleased,
-            ensures final(self).invocation() == old(self).invocation(),
-                final(self).state() == if old(self).state() is Pending {
+            ensures final(self).state() == if old(self).state() is Pending {
                 CompletionState::CallbackDroppedOnError
             } else { CompletionState::Discarded },
         }
@@ -50,7 +47,7 @@ proof_trait! {
         spec {}
         fn complete(&mut self, callback: Callback) -> (result: Result<(), Self::Error>) {
             requires old(self).state() is ScratchReleased,
-            ensures final(self).state() == CompletionState::Completed(result), final(self).invocation() == Some(callback),
+            ensures final(self).state() == CompletionState::Completed(callback,result),
         }
     }
 }
@@ -132,15 +129,15 @@ pub(super) fn propagate<I: ExitIo>(io: &mut I, status: WaitStatus) -> i32 {
 }
 
 verus! {
-    pub(super) open spec fn completed<E>(outcome: Result<Outcome<E>, E>, state: CompletionState<E>,
-        phase: ExitPhase, result: Result<i32,E>) -> bool {
+    pub(super) open spec fn completed<C,E>(outcome: Result<Outcome<E>, E>, state: CompletionState<C,E>,
+        callback: C, phase: ExitPhase, result: Result<i32,E>) -> bool {
         match outcome {
             Err(error) => state is ReleasedOnError && phase is Ready && result == Err(error),
             Ok(Outcome::LaunchFailed(_)) => state is Discarded && phase is Ready && result == Ok(LAUNCH_FAILED),
             Ok(Outcome::Exited(status)) => {
-                &&& if status.0 == 0 { state is Completed } else { state is Discarded }
+                &&& if status.0 == 0 { state matches CompletionState::Completed(invoked,_) && invoked == callback } else { state is Discarded }
                 &&& match state {
-                    CompletionState::Completed(Err(error)) => phase is Ready && result == Err(error),
+                    CompletionState::Completed(_,Err(error)) => phase is Ready && result == Err(error),
                     _ => phase == exit_phase(status) && result == Ok(returning_code(status)),
                 }
             },

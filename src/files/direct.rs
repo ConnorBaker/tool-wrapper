@@ -13,7 +13,7 @@ pub enum RejectedEntry {
     MultipleLinks,
 }
 
-/// What cleanup observed at the output path after an editor or close error.
+/// What cleanup observed at the output path after an editor error.
 #[derive(Debug)]
 pub enum DirectCleanup<E = std::io::Error> {
     /// No entry was present at the follow-up lookup.
@@ -28,15 +28,6 @@ pub enum DirectCleanup<E = std::io::Error> {
     UnlinkFailed(E),
 }
 
-/// Which operation failed after the opened artifact was passed to the editor.
-#[derive(Clone, Copy, Debug)]
-pub enum EditOperation {
-    /// The editor may have modified the inode before returning its error.
-    Edit,
-    /// The editor returned success and closing the descriptor reported an error.
-    Close,
-}
-
 /// Why the direct edit failed, including any subsequent cleanup observation.
 #[derive(Debug)]
 pub enum DirectEditCause<E = std::io::Error> {
@@ -48,15 +39,16 @@ pub enum DirectEditCause<E = std::io::Error> {
     MissingOrUnchanged,
     /// The opened entry did not match the accepted version.
     ChangedBeforeOpen,
-    /// An error occurred after the editor gained access to the opened inode.
-    AfterEdit {
-        /// The operation that first failed.
-        operation: EditOperation,
-        /// The original editor or close error.
+    /// The editor failed and may have modified the opened inode.
+    EditFailed {
+        /// The original editor error.
         error: E,
         /// The subsequent observations about the pathname.
         cleanup: DirectCleanup<E>,
     },
+    /// The editor succeeded and closing the descriptor returned this error.
+    /// The output pathname was left in place.
+    CloseFailed(E),
 }
 
 /// How the producing command and its direct edit completed.
@@ -116,7 +108,7 @@ pub(super) fn same_version(a: Version, b: Version) -> bool {
 }
 
 macro_rules! direct_cleanup {
-    ($mode:ident $source:ident; $path:ident, $opened:ident, $operation:expr, $error:ident) => {
+    ($mode:ident $source:ident; $path:ident, $file:ident, $opened:ident, $error:ident) => {
         effect_flow! {
             $mode $source;
             take seen = lookup(@$path);
@@ -129,15 +121,15 @@ macro_rules! direct_cleanup {
             };
             choose (cleanup) {
                 Some(cleanup) => {
-                    done Err(DirectEditCause::AfterEdit { operation: $operation, error: $error, cleanup })
+                    done Err(DirectEditCause::EditFailed { error: $error, cleanup })
                 },
                 None => {
-                    take reply = unlink(@$path);
+                    take reply = unlink(@$path, &$file);
                     let cleanup = match reply {
                         Ok(()) => DirectCleanup::Unlinked,
                         Err(error) => DirectCleanup::UnlinkFailed(error),
                     };
-                    done Err(DirectEditCause::AfterEdit { operation: $operation, error: $error, cleanup })
+                    done Err(DirectEditCause::EditFailed { error: $error, cleanup })
                 }
             }
         }
@@ -164,16 +156,13 @@ macro_rules! direct_edit {
             choose (reply) {
                 Err(error) => { done Err(DirectEditCause::BeforeEdit(error)) },
                 Ok(Err(error)) => {
-                    take () = release(=file);
-                    continue direct_cleanup($path, opened, EditOperation::Edit, error)
+                    continue direct_cleanup($path, file, opened, error)
                 },
                 Ok(Ok(())) => {
                     take closed = close(=file);
                     choose (closed) {
                         Close::Released | Close::Interrupted => { done Ok(()) },
-                        Close::Failed(error) => {
-                            continue direct_cleanup($path, opened, EditOperation::Close, error)
-                        }
+                        Close::Failed(error) => { done Err(DirectEditCause::CloseFailed(error)) },
                     }
                 }
             }
@@ -194,9 +183,8 @@ observed_trait! {
         fn lookup(path: borrowed P) -> Result<Option<Entry>,E> => Lookup;
         fn open(path: borrowed P) -> Result<(H,Entry),E> => Open;
         fn update(file: borrowed H, size: owned u64, editor: owned C) -> Result<Result<(),E>,E> => Edit;
-        fn release(file: owned H) -> () => Release;
         fn close(file: owned H) -> Close<E> => Close;
-        fn unlink(path: borrowed P) -> Result<(),E> => Unlink;
+        fn unlink(path: borrowed P, open_file: borrowed H) -> Result<(),E> => Unlink;
     }
 }
 

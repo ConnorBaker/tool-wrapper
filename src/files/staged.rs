@@ -28,7 +28,7 @@ pub(super) fn finish_group<T, R, E>(
 
 // A live File supplies its process-local slot for the entire retained lifetime.
 proof_trait! {
-    trait OpenFile {
+    pub(crate) trait OpenFile {
         spec {
             spec fn slot(&self) -> u32;
             // Identifies the open file description throughout this owner's lifetime.
@@ -77,7 +77,7 @@ pub(super) fn register<F: OpenFile>(files: &mut Vec<Arc<F>>, file: Arc<F>) -> Ve
 }
 
 proof_trait! {
-    trait Duplicate {
+    pub(crate) trait Duplicate {
         spec {
             spec fn duplicates(&self, file: Self::File, result: Result<Self::File,Self::Error>) -> bool;
         }

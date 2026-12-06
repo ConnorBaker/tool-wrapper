@@ -3,6 +3,7 @@
 #[path = "contracts/descriptor_hooks.rs"]
 mod descriptor_hooks;
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -172,20 +173,37 @@ fn main() -> ExitCode {
                 }
                 tool.run_then(command, None, || Ok(()))
             }
+            b"lease-launch" => {
+                let lease = tool_wrapper::files::anonymous_file(c"launch-lease")?;
+                let report = Tool::run_command(Command::new(path), Some(&lease));
+                assert!(matches!(
+                    report.restoration,
+                    SignalRestoration::Attempted {
+                        disposition: Ok(()),
+                        mask: Ok(())
+                    }
+                ));
+                let RunOutcome::LaunchFailed(error) = report.outcome else {
+                    panic!("expected a launch failure");
+                };
+                println!("launch {}", error.raw_os_error().unwrap());
+                Ok(0)
+            }
             b"check-lease" => {
+                assert!(caller_state().closed_stdio[2]);
+                let descriptors = lease_descriptors(&path)?;
+                let [fd] = descriptors.as_slice() else {
+                    return Err(io::Error::other("expected one inherited scratch lease"));
+                };
+                assert!(*fd > libc::STDERR_FILENO);
                 // Reacquiring the parent's exclusive flock succeeds only on a
                 // descriptor sharing its open file description.
-                for entry in std::fs::read_dir("/proc/self/fd")? {
-                    let entry = entry?;
-                    if std::fs::read_link(entry.path()).is_ok_and(|p| p.as_os_str() == path) {
-                        let fd: i32 = entry.file_name().to_str().unwrap().parse().unwrap();
-                        assert!(fd > libc::STDERR_FILENO);
-                        // SAFETY: this single-threaded fixture holds the inherited descriptor open.
-                        assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }, 0);
-                        return Ok(0);
-                    }
-                }
-                Err(io::Error::other("child lost the scratch lease"))
+                // SAFETY: this single-threaded fixture holds the inherited descriptor open.
+                assert_eq!(
+                    unsafe { libc::flock(*fd, libc::LOCK_EX | libc::LOCK_NB) },
+                    0
+                );
+                Ok(0)
             }
             b"signal-state" => {
                 assert_eq!(
@@ -534,6 +552,17 @@ fn spawn_closed_stdio(
     Ok(0)
 }
 
+fn lease_descriptors(path: &OsStr) -> io::Result<Vec<i32>> {
+    let mut descriptors = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        let entry = entry?;
+        if std::fs::read_link(entry.path()).is_ok_and(|p| p.as_os_str() == path) {
+            descriptors.push(entry.file_name().to_str().unwrap().parse().unwrap());
+        }
+    }
+    Ok(descriptors)
+}
+
 fn closed_stderr(tool: Tool) -> io::Result<i32> {
     assert!(caller_state().closed_stdio[2]);
     let flags = |fd| {
@@ -572,6 +601,7 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
         assert!(
             matches!(Tool::run_command(check, Some(&lease)).outcome, RunOutcome::Exited(s) if s.0 == 0)
         );
+        assert_eq!(lease_descriptors(path.as_os_str())?, [libc::STDERR_FILENO]);
         assert_eq!(flags(2), libc::FD_CLOEXEC);
     }
     // A later hook fails after the input hook has cleared close-on-exec.

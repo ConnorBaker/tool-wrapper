@@ -73,9 +73,9 @@ verus! {
         src.input matches Some(data) && {
             &&& exists|before: usize, after: usize| #[trigger]
                 load::child_input(data, false, spelling, data.source, src.argv, before, after)
-            &&& files(child.address, data.opened) == Some(data.contents)
-            &&& lexer::decoded(data.decode_input, data.decoded)
-            &&& data.prepare_input == data.prepared
+            &&& files(child.address, data.source) == Some(data.contents)
+            &&& lexer::decoded(data.contents, data.decoded)
+            &&& data.decoded == data.prepared
         }
     }
 
@@ -126,19 +126,19 @@ verus! {
     #[verifier::rlimit(24)]
     proof fn expansion(p: Plan, files: Files, depth: nat, i: int)
         requires matches_gnu(p, files, depth, i),
-        ensures vendor(files, p.address, p.source().argv, depth, i) == Some(arguments(p.remaining(depth,i).trace)),
+        ensures vendor(files, p.address, p.source().argv, depth, i) == Some(arguments(p.remaining(depth,i).expansion.trace)),
         decreases depth, p.source().argv.len() - i,
     {
         let src = p.source();
         if 0 <= i < src.argv.len() {
             let word = src.argv[i];
             expansion(p, files, depth, i+1);
-            let suffix = p.remaining(depth, i+1).trace;
+            let suffix = p.remaining(depth, i+1).expansion.trace;
             let head = if word.len() > 1 && word[0] == b'@' {
                 let child = p.child(i, 0);
                 let path = word.skip(1);
                 let data = child.source().input->Some_0;
-                lexer::decoded_tokens(data.decode_input, data.decoded);
+                lexer::decoded_tokens(data.contents, data.decoded);
                 expansion(child, files, (depth-1) as nat, 0);
                 let children = p.children(depth,i);
                 let list = p.list(i);
@@ -146,7 +146,7 @@ verus! {
                 let end = Event::NextField(p.address,i,path.len() as int);
                 let begin = Event::NextField(p.address,i,0);
                 let read = Event::Read(child.address,path);
-                let subtree = child.remaining((depth-1) as nat,0).trace;
+                let subtree = child.remaining((depth-1) as nat,0).expansion.trace;
                 let child_events = children(0,path).trace;
                 assert(paths::fields(p,depth,i,path.len() as int).expansion.trace =~= seq![end]);
                 let f = (list.field)(0)->Ok_0->Some_0;
@@ -165,6 +165,8 @@ verus! {
                 assert(arguments(w) =~= seq![word]);
                 w
             };
+            assert(p.emit(depth,i).expansion.trace == head);
+            assert(p.remaining(depth,i).expansion.trace == head + suffix);
             arguments_join(head,suffix);
         } else {
             assert(arguments(Seq::empty()) =~= Seq::<Bytes>::empty());
@@ -190,7 +192,7 @@ verus! {
         proof {
             expansion(p, files, depth as nat, 0);
             let added = io.progress().visits.skip(before.len() as int);
-            let trace = p.remaining(depth as nat, 0).trace;
+            let trace = p.remaining(depth as nat, 0).expansion.trace;
             assert forall|i: int| 0 <= i < added.len() implies #[trigger] added[i] == trace[i] by {
                 let index = before.len() + i;
                 assert(io.progress().visits[index] == (before + trace)[index]);

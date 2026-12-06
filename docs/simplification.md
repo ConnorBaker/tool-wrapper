@@ -441,7 +441,8 @@ the four-digit reduction target remain open.
 [Macros](../src/proof_macros.rs) · [Composition](../proof/lib.rs)
 
 The launch slice now carries one admission from native spawn through
-supervision, cleanup and release. The returned pipe observations determine
+supervision, cleanup and release. Pipe presence comes from the owned child
+handle. These observations determine
 which effects the initial phase permits. The public report uses the original
 admission and the final outcome. The separate terminal snapshot and the
 standalone theorem over hypothetical PID snapshots are gone. The session
@@ -496,7 +497,8 @@ application's distinct atomic-installation and durability semantics.
 Sharing more of direct editing and staged publication has a much smaller
 footprint. Gate calls, related postconditions and outcome tags account for
 86 lines before any replacement. The gate, metadata and effect declarations
-are already shared. Direct edit needs version comparison before unlink.
+are already shared. Direct edit needs a live handle and a matching pathname
+identity before unlink.
 Staged publication needs file sync, rename onto the approved destination
 and directory sync. The estimated saving from the remaining common
 clauses is 10–40 lines. [Direct edit](../src/files/direct.rs)
@@ -512,3 +514,64 @@ lines. The broad Nix store hash scanner is in use. [Response policy](../src/resp
 · [Clang example](../examples/rewrite-clang-config.rs) · [Hash API](../src/nix_store.rs)
 [Launch model](../src/process/launch.rs) · [Native handoff](../src/process.rs)
 · [Open proof obligations](./verification.md#open-work-by-owner)
+
+### Measured changes after `5039221`
+
+| Physical lines | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Rust under `src/`, including inline annotations and tests | 18,874 | 18,728 | −146 |
+| Rust under `proof/`, including Kani harnesses | 6,620 | 6,680 | +60 |
+| Combined Rust | 25,494 | 25,408 | −86 |
+| Native Rust, Python and shell fixtures under `nix/tests/` | 2,116 | 2,186 | +70 |
+
+All counts include whitespace and comments. The combined Rust count has
+six fewer blank lines and three fewer lines beginning with `//`. The new
+source-extracted two-needle archive proof adds 186 Rust lines and 42 Nix
+lines, with no runtime changes. The rest of the Rust changes remove 272
+lines. The ELF changes remove 158 by deriving stored bytes from intervals
+and one image, expressing typed replies as values, and checking native
+allocation identity directly. Response traversal removes 65 after formatting
+by sharing the output composition and the public result driver. Staged
+publication and direct editing keep their independent caller laws. The
+thinner archive's callback proof removes its custom recursive selector for
+already collected entries. Its separate collection experiment grew by 29
+lines, so the collector remains an open simplification target.
+[ELF admission](../proof/elf_wire_admission.rs) · [Response model](../src/response/model.rs)
+· [Archive search](../proof/archive_search.rs) · [Thin selection](../src/archive/thin.rs)
+
+### Derivation and tool choice
+
+Verus can compile a supported pure specification to Rust with
+`exec_spec_verified!`. This is a candidate where the law has a direct finite
+evaluation and the generated code uses verified translations. The range
+experiment above established the arithmetic law with the pinned toolchain.
+For trace-producing effects the protocol needs external observations. The
+library's effect declarations interpret one protocol as executable requests
+and as a relation on their replies. Its caller theorems state independent
+properties of that relation. Igloo uses a related refinement approach to
+connect abstract event histories to I/O specifications and executable code.
+[Verus translation](https://verus-lang.github.io/verus/guide/exec_spec.html)
+· [Igloo](https://infsec.ethz.ch/research/projects/igloo.html)
+
+Kani explores compiled Rust and its modeled boundary calls within each
+harness's bounds. Pointer origins in equal allocations, libc arguments and
+observable destructor order benefit from running the actual implementation.
+Verus gives the unbounded value and trace laws those cases refine. Kani's
+verified stubs can replace repeated symbolic execution when a separately
+checked contract preserves the facts the caller needs. The wait-decoder
+trial above measured the cost of that abstraction. The archive cursor
+trial did not complete with either a general slice copy or fixed requests
+at offsets 0, 8 and 92 under the same unwind bound. It adds no coverage to
+the maintained gates. [Kani contracts](https://model-checking.github.io/kani/crates/doc/kani/contracts/index.html)
+· [Existing native cursor fixture](../src/archive.rs)
+
+Aeneas translates supported Rust to functional definitions for theorem
+provers. This offers an alternative for safe pure transformations and
+allows proofs outside the Rust file. Its documented subset leaves unsafe
+code outside the translation and requires models of external definitions.
+`lean_rust` can compile Lean definitions into a Rust build; it introduces
+value conversion and a runtime at the Rust boundary. Either approach needs
+the same independent syscall and allocation evidence for this library.
+[Aeneas translation](https://arxiv.org/abs/2206.07185)
+· [Aeneas supported subset](https://github.com/AeneasVerif/aeneas#targeted-subset-and-current-limitations)
+· [Lean and Rust integration](https://docs.rs/lean_rust/0.5.0/lean_rust/)

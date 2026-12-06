@@ -56,7 +56,7 @@ pub(super) fn visit<F, I: Traversal<F>>(
     proof_decl! { let ghost prior = io.progress().visits; let ghost reads = seq![super::model::Event::Read(I::plan(parent).child(group as int,start as int).address,path@)]; }
     let mut child = io.load(parent, group, start, path)?;
     proof! {
-        let tail = I::plan(&child).remaining(child_depth as nat,0);
+        let tail = I::plan(&child).remaining(child_depth as nat,0).expansion;
         let whole = (I::plan(parent).children(depth as nat,group as int))(start as int,field.filename(input@));
         assert(io.progress().visits =~= prior + reads);
         assert(io.progress().visits + tail.trace =~= prior + whole.trace);

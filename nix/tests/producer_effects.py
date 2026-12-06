@@ -57,6 +57,7 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
     prep_error = inject and inject.startswith("fcntl:")
     edit_called = not (status or prep_error)
     write_error = inject == "pwrite64"
+    close_error = inject and inject.startswith("close:")
     directory_error = inject == "fsync:when=2"
     if publish and (inject or collision):
         if directory_error:
@@ -86,17 +87,24 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
     if edit_called:
         i, write = effects[0]
         assert i > reap and f'<{produced}>, "{FIELD.decode()}", 24, 24)' in write, write
+        if not publish:
+            fd = write.split("(", 1)[1].split("<", 1)[0]
+            closed, = [j for j, line in enumerate(trace) if j > i and
+                       re.match(rf"^close\({fd}(?=[<)])", line)]
         if write_error:
             assert " = -1 EIO " in write, write
             if not publish:
-                fd = write.split("(", 1)[1].split(",", 1)[0]
-                closed, = [j for j, line in enumerate(trace) if j > i and line.startswith(f"close({fd})")]
                 lookup, = [j for j, line in enumerate(trace) if j > i and "AT_SYMLINK_NOFOLLOW" in line
                            and "stat" in line and ('"output"' in line or f'"{produced}"' in line)]
                 unlink, = [j for j, line in enumerate(trace) if line.startswith("unlink")]
-                assert i < closed < lookup < unlink, trace
+                assert i < lookup < unlink < closed, trace
         else:
             assert write.endswith(" = 24"), write
+        if close_error:
+            assert " = -1 EIO " in trace[closed], trace[closed]
+            assert "output close failed" in result.stderr, result.stderr
+            assert not any(line.startswith("unlink") or 'AT_SYMLINK_NOFOLLOW' in line
+                           for line in trace[closed+1:]), trace
         if publish and not write_error:
             fd = write.split("(", 1)[1].split(",", 1)[0]
             assert effects[1][1].startswith(f"fsync({fd})"), effects
@@ -140,7 +148,10 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
     if not (inject or status or collision):
         target = next(i for i, line in enumerate(trace) if f"<{produced}>, F_GETFL)" in line)
         ordinal = sum(line.startswith("fcntl(") for line in trace[:target + 1])
-        return ordinal, effects[2][1].split("(", 1)[0] if publish else None
+        terminal = effects[2][1].split("(", 1)[0] if publish else (
+            f"close:when={sum(line.startswith('close(') for line in trace[:closed+1])}"
+        )
+        return ordinal, terminal
 
 
 def check_elf(root, editor, extended_count, extended_names, program_count, *, aliases=False):
@@ -245,15 +256,16 @@ print(output, info.st_dev, info.st_ino, os.getpid())
 sys.exit(int(os.environ["PRODUCER_EXIT"]))
 """)
         vendor.chmod(0o755)
-        ordinal, rename_call = check(root, shim)
+        ordinal, commit_call = check(root, shim)
         check(root, shim, status=23)
         check(root, shim, inject=f"fcntl:when={ordinal}")
         check(root, shim, inject="pwrite64")
         if wrapper == "ar":
             check(root, shim, inject="pwrite64", unlink_error=True)
+            check(root, shim, inject=commit_call)
         if wrapper == "cp":
             check(root, shim, inject="fsync")
-            check(root, shim, inject=rename_call)
+            check(root, shim, inject=commit_call)
             check(root, shim, inject="fsync:when=2")
             check(root, shim, initial="absent")
             check(root, shim, initial="competing")

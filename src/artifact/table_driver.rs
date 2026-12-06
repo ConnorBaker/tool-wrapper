@@ -88,7 +88,7 @@ pub(super) open spec fn policy_visit<'a,S:Start<'a>>(start:S, calls:Seq<Request>
 }
 
 pub(super) open spec fn admission<'a, S: Start<'a>>(start: S)
-    -> (Observation<ObservedTables<'a,S>,S::Error>,Option<PolicyVisit>)
+    -> (Observation<TableValues<<<S as Start<'a>>::Observed as Source<'a>>::Raw>,S::Error>,Option<PolicyVisit>)
 {
     let header = seq![(0u64,64u64)];
     let malformed = Err(S::diagnostic(Rejection::Malformed));
@@ -114,7 +114,7 @@ pub(super) open spec fn admission<'a, S: Start<'a>>(start: S)
     requires start.ready(old(state)), old(state).calls() == Seq::empty(), old(state).terminal() is None,
         old(visit)@ is None,
     ensures start.ready(final(state)), final(visit)@ == policy_visit(start,final(state).calls(),final(state).terminal()),
-        refines(admission(start).0, r,
+        refines(admission(start).0, map_ok(r, |t| table_values(t)),
         final(state).calls(), final(state).terminal(), |e| S::Observed::read_failure(e)),
 ))]
 pub(super) fn admit<'a, S: Start<'a>>(
@@ -174,10 +174,10 @@ proof_trait! {
             type State: Trace;
             spec fn ready(&self, state: &Self::State) -> bool;
             spec fn read_failure(error: Self::Error) -> Option<ReadFailure>;
-            spec fn section_rows(&self) -> Observation<&'a [Self::Raw], Self::Error>;
+            spec fn section_rows(&self) -> Observation<Seq<Self::Raw>, Self::Error>;
             spec fn index(&self) -> Observation<usize, Self::Error>;
-            spec fn row_kind(&self, row: &Self::Raw) -> RowKind;
-            spec fn string_bytes(&self, row: &Self::Raw) -> Observation<&'a [u8], Self::Error>;
+            spec fn row_kind(&self, row: Self::Raw) -> RowKind;
+            spec fn string_bytes(&self, row: Self::Raw) -> Observation<Seq<u8>, Self::Error>;
             spec fn resolved_program_count(&self) -> Observation<u32, Self::Error>;
             spec fn program_bytes(&self) -> Observation<u64, Self::Error>;
             spec fn format_error() -> Self::Error;
@@ -188,20 +188,20 @@ proof_trait! {
         fn sections(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<&'a [Self::Raw], Self::Error>) {
             requires self.ready(old(state)), old(state).terminal() is None,
             ensures self.ready(final(state)), r matches Ok(rows) ==> 64 * rows.len() <= u64::MAX,
-                step_refines(self.section_rows(), r, old(state), final(state), |e| Self::read_failure(e)),
+                step_refines(self.section_rows(), map_ok(r, |rows:&[Self::Raw]| rows@), old(state), final(state), |e| Self::read_failure(e)),
         }
         fn name_index(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<usize, Self::Error>) {
             requires self.ready(old(state)), old(state).terminal() is None,
             ensures self.ready(final(state)),
                 step_refines(self.index(), r, old(state), final(state), |e| Self::read_failure(e)),
         }
-        fn kind(&self, row: &Self::Raw) -> (r: RowKind) { ensures r == self.row_kind(row), }
+        fn kind(&self, row: &Self::Raw) -> (r: RowKind) { ensures r == self.row_kind(*row), }
         fn strings(&self, row: &Self::Raw, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<&'a [u8], Self::Error>) {
             requires self.ready(old(state)), old(state).terminal() is None,
                 self.section_rows().0 matches Ok(rows) && self.index().0 matches Ok(i) &&
-                i < rows.len() && *row == rows@[i as int],
+                i < rows.len() && *row == rows[i as int],
             ensures self.ready(final(state)),
-                step_refines(self.string_bytes(row), r, old(state), final(state), |e| Self::read_failure(e)),
+                step_refines(self.string_bytes(*row), map_ok(r, |bytes:&[u8]| bytes@), old(state), final(state), |e| Self::read_failure(e)),
         }
         fn program_count(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<u32, Self::Error>) {
             requires self.ready(old(state)), old(state).terminal() is None,
@@ -224,24 +224,24 @@ macro_rules! table_steps {
     ($mode:ident, $s:ident, $h:ident, $state:ident) => {
         table_steps!(@$mode $state;
             reject($h.header_size < 64 || $h.direct_sections >= 0xff00, $s.malformed(), S::format_error());
-            rows: &'a [S::Raw] = $s.sections() / $s.section_rows();
+            rows: Seq<S::Raw> = $s.sections() / $s.section_rows();
             reject(rows.len() == 0, $s.malformed(), S::format_error());
-            first = $s.kind(&rows[0]) / $s.row_kind(&rows[0]);
+            first = $s.kind(&rows[0]) / $s.row_kind(rows[0]);
             reject(first.kind != 0, $s.malformed(), S::format_error());
             index: usize = $s.name_index() / $s.index();
             reject(index == 0 || index >= rows.len(), $s.malformed(), S::format_error());
-            kind = $s.kind(&rows[index]) / $s.row_kind(&rows[index as int]);
+            kind = $s.kind(&rows[index]) / $s.row_kind(rows[index as int]);
             reject(kind.kind != 3, $s.malformed(), S::format_error());
             reject(kind.compressed, $s.compressed_names(), S::compressed_names_error());
-            names: &'a [u8] = $s.strings(&rows[index]) / $s.string_bytes(&rows[index as int]);
-            names_ok = is_terminated(names) / terminated(names.view());
+            names: Seq<u8> = $s.strings(&rows[index]) / $s.string_bytes(rows[index as int]);
+            names_ok = is_terminated(names) / terminated(names);
             reject(!names_ok, $s.malformed(), S::format_error());
             count: u32 = $s.program_count() / $s.resolved_program_count();
             reject(($h.program_offset == 0) != (count == 0), $s.malformed(), S::format_error());
             programs: u64 = $s.programs() / $s.program_bytes();
-            Tables { headers: Headers { size: $h.file_size, header_size: $h.header_size,
+            result(Headers { size: $h.file_size, header_size: $h.header_size,
                 section_headers: ($h.section_offset, (64 * rows.len() as u64) as u64),
-                program_headers: ($h.program_offset, programs) }, rows, names }
+                program_headers: ($h.program_offset, programs) }, rows, names)
         )
     };
     (@spec $calls:ident; reject($guard:expr, $exec:expr, $err:expr); $($next:tt)*) => {
@@ -254,7 +254,7 @@ macro_rules! table_steps {
     (@spec $calls:ident; $value:ident = $s:ident$(.$method:ident)?($($arg:tt)*) / $declared:expr; $($next:tt)*) => {
         verus_proof_expr!({ let $value = $declared; table_steps!(@spec $calls; $($next)*) })
     };
-    (@spec $calls:ident; $table:expr) => { verus_proof_expr!((Ok($table), $calls)) };
+    (@spec $calls:ident; result($headers:expr, $rows:expr, $names:expr)) => { verus_proof_expr!((Ok(($headers,$rows,$names)), $calls)) };
     (@exec $state:ident; reject($guard:expr, $exec:expr, $err:expr); $($next:tt)*) => {{
         if $guard { return Err($exec); }
         table_steps!(@exec $state; $($next)*)
@@ -267,7 +267,7 @@ macro_rules! table_steps {
         let $value = $s$(.$method)?($($arg),*);
         table_steps!(@exec $state; $($next)*)
     }};
-    (@exec $state:ident; $table:expr) => { Ok($table) };
+    (@exec $state:ident; result($headers:expr, $rows:expr, $names:expr)) => { Ok(Tables { headers:$headers, rows:$rows, names:$names }) };
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == terminated(names@),))]
@@ -280,6 +280,15 @@ verus! {
 pub(super) type Request = (u64, u64);
 pub(super) type Terminal = Option<(Request, ReadFailure)>;
 pub(super) type Observation<T, E> = (Result<T, E>, Seq<Request>);
+type TableValues<R> = (Headers,Seq<R>,Seq<u8>);
+
+pub(super) open spec fn table_values<R>(table: Tables<'_,R>) -> TableValues<R> {
+    (table.headers, table.rows@, table.names@)
+}
+
+pub(super) open spec fn map_ok<T,U,E>(result: Result<T,E>, map: spec_fn(T) -> U) -> Result<U,E> {
+    match result { Ok(value) => Ok(map(value)), Err(e) => Err(e) }
+}
 
 pub(super) trait Trace {
     spec fn calls(&self) -> Seq<Request>;
@@ -335,30 +344,16 @@ pub(super) open spec fn terminated(names: Seq<u8>) -> bool {
 // The result and logical read prefix are two projections of one admission.
 pub(super) open spec fn inspection<'a, S: Source<'a>>(
     s: &S, h: Declared, before: Seq<Request>,
-) -> Observation<Tables<'a,S::Raw>,S::Error> {
+) -> Observation<TableValues<S::Raw>,S::Error> {
     table_steps!(spec, s, h, before)
 }
-
-pub(super) proof fn admitted<'a, S: Source<'a>>(source: &S, h: Declared, before:Seq<Request>, t: &Tables<'a, S::Raw>)
-    requires inspection(source,h,before).0 == Ok(*t),
-    ensures source.section_rows().0 == Ok(t.rows), t.rows.len() > 0,
-        t.headers.section_headers == (h.section_offset, (64 * t.rows.len()) as u64),
-        t.headers.program_headers.0 == h.program_offset,
-        source.program_bytes().0 == Ok(t.headers.program_headers.1),
-        source.resolved_program_count().0 matches Ok(n) && (h.program_offset == 0) == (n == 0),
-        source.index().0 matches Ok(i) && 0 < i < t.rows.len() &&
-            source.row_kind(&t.rows[i as int]).kind == 3 && source.string_bytes(&t.rows[i as int]).0 == Ok(t.names),
-        inspection(source,h,before).1 == before + source.section_rows().1 + source.index().1 +
-            source.string_bytes(&t.rows[source.index().0->Ok_0 as int]).1 +
-            source.resolved_program_count().1 + source.program_bytes().1,
-{}
 
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => requires source.ready(old(state)), old(state).terminal() is None,
     ensures source.ready(final(state)),
         final(state).terminal() is Some ==> old(state).calls().len() < final(state).calls().len(),
-        refines(inspection(source,header,old(state).calls()),r,final(state).calls(),final(state).terminal(),|e| S::read_failure(e)),
+        refines(inspection(source,header,old(state).calls()),map_ok(r, |t| table_values(t)),final(state).calls(),final(state).terminal(),|e| S::read_failure(e)),
 ))]
 pub(super) fn tables<'a, S: Source<'a>>(
     source: &S,

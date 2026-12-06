@@ -111,23 +111,30 @@ verus! {
 
     /// A returning application that passes through run_then's result. The inputs
     /// are the postconditions of the actual launch, completion and entry drivers.
-    proof fn supervised_process<P:launch::Parent<Error=E>,L,T,C,E>(
+    proof fn supervised_process<P:launch::Parent<Error=E>,L,T,C,K,E>(
         stage: launch::Stage<P::Mask,E>, watched: P::Mask,
         report: launch::Report<E>, outcome: Result<child::Outcome<E>,E>,
         entry: Seq<entry::Event<L,T,C,E>>, callback: C, byte: u8,
-        state: completion::CompletionState<E>, phase: completion::ExitPhase, forwarded: Result<i32,E>,
+        state: completion::CompletionState<K,E>, completed_callback: K, phase: completion::ExitPhase, forwarded: Result<i32,E>,
     )
         requires
             launch::reported::<P>(stage,watched,report), outcome == report.result(),
-            completion::completed(outcome, state, phase, forwarded),
+            completion::completed(outcome, state, completed_callback, phase, forwarded),
             entry::returned(entry, callback, byte), entry.len() >= 3,
             entry[2] matches entry::Event::Called(_, _, r) && r == forwarded,
         ensures
-            entry::exit_observation(outcome,state,phase,byte),
+            byte == match outcome {
+                Ok(child::Outcome::LaunchFailed(_)) => entry::LAUNCH_FAILED as u8,
+                Ok(child::Outcome::Exited(status)) if !(state matches completion::CompletionState::Completed(_,Err(_))) =>
+                    match status.cause() {
+                        child::Termination::Code(code) => code,
+                        child::Termination::Signal(signal) => (128 + signal) as u8,
+                        child::Termination::Other => 1,
+                    },
+                _ => 1,
+            },
             outcome matches Ok(child::Outcome::Exited(status)) ==> reaped_status(stage,report,status),
-    {
-        entry::supervised_exit_byte(entry, callback, byte, outcome, state, phase, forwarded);
-    }
+    {}
 
     /// Even an output lookup after preflight requires the direct child's exact zero wait word.
     proof fn edited_producer<L:launch::Parent<Error=E>,P,H,C,E,Cmd,S>(
@@ -163,24 +170,23 @@ verus! {
                 called == editor && admitted == Some((file,size)))
             &&& result == Ok(direct::DirectEditOutcome::Edited) ==> log.len() == 5 && (log[3] matches direct::Event::Edit(file,_,_,Ok(Ok(()))) &&
                 (log[4] matches direct::Event::Close(h, direct::Close::Released | direct::Close::Interrupted) && h == file))
-            &&& log.len() > 3 ==> (log[3] matches direct::Event::Edit(file,_,_,Ok(Err(error))) ==> {
-                &&& log.len() >= 6 && log[4] == direct::Event::Release(file,())
-                &&& result matches Err(direct::DirectEditCause::AfterEdit {operation: direct::EditOperation::Edit, error: e, ..}) && e == error
+            &&& log.last() matches direct::Event::Close(file,direct::Close::Failed(error)) ==> {
+                &&& log.len() == 5 && result == Err(direct::DirectEditCause::CloseFailed(error))
+                &&& log[3] matches direct::Event::Edit(h,_,_,Ok(Ok(()))) && file == h
+            }
+            &&& log.len() > 3 ==> (log[3] matches direct::Event::Edit(_,_,_,Ok(Err(error))) ==> {
+                &&& log.len() >= 5
+                &&& result matches Err(direct::DirectEditCause::EditFailed {error: e, ..}) && e == error
             })
-            &&& log.last() matches direct::Event::Unlink(p,reply) ==> {
-                &&& p == path && log.len() == 7
-                &&& log[2] matches direct::Event::Open(_,Ok((_,opened))) &&
-                    log[log.len()-2] matches direct::Event::Lookup(name,Ok(Some(current))) &&
-                    name == path && current.regular && current.links == 1 && current.version.identity == opened.version.identity
-                &&& result matches Err(direct::DirectEditCause::AfterEdit {operation,error,cleanup}) && {
-                    &&& cleanup == match reply { Ok(()) => direct::DirectCleanup::Unlinked,
-                        Err(e) => direct::DirectCleanup::UnlinkFailed(e) }
-                    &&& match operation {
-                        direct::EditOperation::Edit => log[3] matches direct::Event::Edit(file,_,_,Ok(Err(e))) &&
-                            e == error && log[4] == direct::Event::Release(file,()),
-                        direct::EditOperation::Close => log[4] matches direct::Event::Close(_,direct::Close::Failed(e)) && e == error,
-                    }
-                }
+            &&& log.last() matches direct::Event::Unlink(p,file,reply) ==> {
+                &&& p == path && log.len() == 6
+                &&& log[2] matches direct::Event::Open(_,Ok((opened_file,opened))) && file == opened_file &&
+                    (log[4] matches direct::Event::Lookup(name,Ok(Some(current))) && name == path &&
+                        current.regular && current.links == 1 && current.version.identity == opened.version.identity)
+                &&& log[3] matches direct::Event::Edit(h,_,_,Ok(Err(error))) && h == file &&
+                    result == Err(direct::DirectEditCause::EditFailed { error, cleanup: match reply {
+                        Ok(()) => direct::DirectCleanup::Unlinked, Err(e) => direct::DirectCleanup::UnlinkFailed(e),
+                    } })
             }
         },
     {}
@@ -189,7 +195,7 @@ verus! {
     proof fn published_producer<L:launch::Parent<Error=E>,P,D,Cmd,S,C,H,E,B:producer::Builder<P,Command=Cmd,Error=E>>(
         stage: launch::Stage<L::Mask,E>, watched:L::Mask,
         report: launch::Report<E>, target:reservation::ReservationResult<P,D,E>, build:B, scratch:S, editor:C,
-        run:Option<(Cmd,S,producer::RunResult<E>)>, state:completion::CompletionState<E>,
+        run:Option<(Cmd,S,producer::RunResult<E>)>, state:completion::CompletionState<(reservation::Reserved<P,D>,C),E>,
         log:Seq<publication::Event<P,H,C,E>>, result:Result<publication::PublishOutcome<producer::RunResult<E>>,publication::PublicationError<E>>,
     )
         requires reservation::performed(target,build,scratch,editor,run,state,log,result),

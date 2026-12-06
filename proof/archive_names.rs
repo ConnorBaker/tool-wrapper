@@ -7,6 +7,8 @@ use crate::bytes;
 mod leaves;
 use leaves::{inline_end, inline_name, number, parse_u64_digits};
 use vstd::prelude::*;
+#[path = "archive_search.rs"]
+mod search;
 
 verus! {
 
@@ -32,8 +34,9 @@ mod memchr {
             ensures 0 <= first2(s@,a,b) <= s.len(), r == (if first2(s@,a,b) < s.len() {Some(first2(s@,a,b) as usize)} else {None}),
                 r matches Some(p) ==> p < s.len() && (s@[p as int] == a || s@[p as int] == b),
         {
-            let p = bytes::first(s,a).min(bytes::first(s,b));
-            if p < s.len() {Some(p)} else {None}
+            let r = search::scalar(s,a,b);
+            proof { search::domain_result(s@,a,b,r); }
+            r
         }
     }
 }

@@ -366,22 +366,23 @@ edits. [Linux file cloning](https://man7.org/linux/man-pages/man2/FICLONE.2const
 Direct editing snapshots device, inode, length, modification time and change
 time before the producer. The post-producer pathname and the opened file
 must both pass type, link-count and version checks before editing. After an
-editor or close error the driver checks the pathname again and attempts
-unlink only for the opened identity with a single regular-file link. Other
-errors skip cleanup. `DirectEditCause::AfterEdit` identifies the failed operation,
-preserves its original error, and reports one of five observations. The lookup
+editor error the driver checks the pathname again and attempts unlink only
+for the opened identity with a single regular-file link. The open descriptor
+keeps its inode live during the lookup and unlink. `DirectEditCause::EditFailed`
+preserves the original error and reports one of five cleanup observations. The lookup
 found no entry, found an unsuitable or different entry, or failed with an
 error. For a matching entry the unlink either succeeded or reported its own
-error. These are observations at the time of each call. Cleanup compares device and
-inode after releasing the original descriptor. If the original inode is
-deleted, reuse of its number can also satisfy this comparison. Removing the
-intended entry therefore depends on a stable pathname binding and identity
-through cleanup. A successful unlink
+error. These are observations at the time of each call. The Linux guarantee
+that the open file stays live rules out inode-number reuse during the comparison.
+Removing the intended entry still depends on the pathname binding remaining
+stable between lookup and unlink. Close failure returns `DirectEditCause::CloseFailed`
+and leaves the pathname in place. A successful unlink
 removes a name while existing handles can retain the partially edited inode.
 Even a failed read in a whole-file rewrite triggers this cleanup. A successful
 resize followed by a failed write can leave both the new length and a written
 prefix. Linux releases a descriptor on interrupted close, so the wrapper
 treats that outcome as released. [Direct-edit protocol](../src/files/direct.rs)
+[Linux unlink](https://man7.org/linux/man-pages/man2/unlink.2.html)
 [Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
 
 ## Process effects
@@ -408,8 +409,10 @@ terminal wait status. The group choice uses the controlling terminal, the
 wrapper's locally visible process group and its standard streams. The
 temporary terminal handle closes before the standard-stream probes, even
 when opening it reused a closed standard descriptor. A group without a
-positive local ID selects a child-led group. The launch driver applies the
-resulting PGID even to a command that already requested a different group. It forwards to the child PID in a
+positive local ID selects a child-led group. The launch driver calls this
+choice directly and applies the resulting PGID even to a command that
+already requested a different group. It reads output-pipe presence from
+the owned child handle after spawn. It forwards to the child PID in a
 shared job and the child-led group in a separate job. [Launch adapter](../src/process.rs)
 [Public outcomes](./wrappers.md#invocation-semantics)
 

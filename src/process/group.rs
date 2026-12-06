@@ -59,13 +59,17 @@ proof_trait! {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == match io.tty() {
-        Some(tty) if io.pgid() > 0 && (io.foreground(tty) == Some(io.pgid()) || io.interactive(Stream::Stderr)
-            || io.interactive(Stream::Stdin) || io.interactive(Stream::Stdout)) => Group::Shared(io.pgid()),
-        _ => Group::ChildLed,
-    }, r matches Group::Shared(pgid) ==> pgid > 0,
-))]
+verus! {
+    pub(super) open spec fn chosen<T: Terminal + ?Sized>(io: &T) -> Group {
+        match io.tty() {
+            Some(tty) if io.pgid() > 0 && (io.foreground(tty) == Some(io.pgid()) || io.interactive(Stream::Stderr)
+                || io.interactive(Stream::Stdin) || io.interactive(Stream::Stdout)) => Group::Shared(io.pgid()),
+            _ => Group::ChildLed,
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == chosen(io), r matches Group::Shared(pgid) ==> pgid > 0,))]
 pub(super) fn choose<T: Terminal>(io: &T) -> Group {
     let Some(tty) = io.open_tty() else {
         return Group::ChildLed;

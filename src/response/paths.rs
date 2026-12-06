@@ -3,7 +3,7 @@
 #[cfg(verus_keep_ghost)]
 use super::{
     bounds::IncludeField,
-    model::{Event, Expansion, Plan, Registrations},
+    model::{Event, Expansion, Plan, Run},
     replay::prefix,
 };
 use super::{
@@ -99,28 +99,26 @@ verus! {
 
     pub(super) struct Splice { pub start: int, pub end: int, pub replacement: Seq<u8> }
 
-    pub(super) open spec fn render(input: Seq<u8>, edits: Seq<Splice>) -> Seq<u8> {
-        edits.fold_left(input, |before: Seq<u8>, e: Splice|
-            crate::byte_edits::splice(input.len(), before, e.start, e.end, e.replacement))
+    pub(super) open spec fn render(original_len: nat, edits: Seq<Splice>, value: Seq<u8>) -> Seq<u8>
+        decreases edits.len(),
+    {
+        if edits.len() == 0 { value } else {
+            let e = edits.first();
+            render(original_len, edits.drop_first(),
+                crate::byte_edits::splice(original_len, value, e.start, e.end, e.replacement))
+        }
     }
 
-    pub(super) struct ListRun {
-        pub expansion: Expansion,
-        pub edits: Seq<Splice>,
-        pub owners: Registrations,
-        pub admitted: bool,
-    }
-
-    impl ListRun {
+    impl Run<Splice> {
         pub(super) open spec fn edit(self, input: Seq<u8>) -> PathEdit<Seq<u8>> {
-            if self.expansion.changed { PathEdit::Stage(render(input, self.edits)) }
-            else if self.edits.len() > 0 { PathEdit::Rebase(render(input, self.edits)) }
+            if self.expansion.changed { PathEdit::Stage(render(input.len(), self.out, input)) }
+            else if self.out.len() > 0 { PathEdit::Rebase(render(input.len(), self.out, input)) }
             else { PathEdit::Keep }
         }
     }
 
     // Each field contributes its ordered effects, optional splice, and owner.
-    pub(super) open spec fn fields(plan: Plan, depth: nat, group: int, cursor: int) -> ListRun
+    pub(super) open spec fn fields(plan: Plan, depth: nat, group: int, cursor: int) -> Run<Splice>
         decreases depth, 2int, plan.list(group).input.len() - cursor,
     {
         let list = plan.list(group);
@@ -138,17 +136,17 @@ verus! {
                 let rest = fields(plan, depth, group, f.next as int);
                 let site = plan.child(group, start);
                 let missed_rebase = replacement is Rebase && bytes is None;
-                ListRun {
-                    expansion: first.then(Expansion { missed_rebase, ..child }).then(rest.expansion),
-                    edits: match bytes {
-                        Some(replacement) => seq![Splice { start, end: f.span.end as int, replacement }] + rest.edits,
-                        None => rest.edits,
+                Run {
+                    expansion: first.then(Expansion { missed_rebase, ..child }),
+                    out: match bytes {
+                        Some(replacement) => seq![Splice { start, end: f.span.end as int, replacement }],
+                        None => Seq::empty(),
                     },
-                    owners: if replacement is Stage { rest.owners.insert((site, (depth - 1) as nat)) } else { rest.owners },
-                    admitted: rest.admitted && (replacement is Stage ==> bytes is Some && depth > 0 && super::model::valid_image(site.source())),
-                }
+                    owners: if replacement is Stage { Set::empty().insert((site, (depth - 1) as nat)) } else { Set::empty() },
+                    admitted: replacement is Stage ==> bytes is Some && depth > 0 && super::model::valid_image(site.source()),
+                }.then(rest)
             }
-            field => ListRun { expansion: first, edits: Seq::empty(), owners: Set::empty(), admitted: field == Ok(None) },
+            field => Run { expansion: first, ..Run::empty(field == Ok(None)) },
         }
     }
 }
@@ -179,7 +177,6 @@ pub(super) fn walk<F, I: Traversal<F>>(
         let ghost plan = I::plan(frame);
         let ghost start = fields(plan, depth as nat, group as int, 0);
         let ghost suffix = |i: int| fields(plan, depth as nat, group as int, i);
-        let ghost mut rendered: Seq<Splice> = Seq::empty();
     }
     let mut cursor = 0;
     let mut changed = false;
@@ -193,8 +190,9 @@ pub(super) fn walk<F, I: Traversal<F>>(
             prefix(old(io).progress().visits, io.progress().visits),
             io.progress().visits + suffix(cursor as int).expansion.trace == old(io).progress().visits + start.expansion.trace,
             cursor <= input.len(), edits.original() == input@, edits.cursor().unwrap_or(0) <= cursor,
-            (edits.cursor() is Some) == (rendered.len() > 0), changed ==> edits.cursor() is Some,
-            edits.value() == render(input@, rendered), rendered + suffix(cursor as int).edits == start.edits,
+            (edits.cursor() is Some || suffix(cursor as int).out.len() > 0) == (start.out.len() > 0),
+            changed ==> edits.cursor() is Some,
+            render(input@.len(), suffix(cursor as int).out, edits.value()) == render(input@.len(), start.out, input@),
             (changed || suffix(cursor as int).expansion.changed) == start.expansion.changed,
             (invalid_rebase || suffix(cursor as int).expansion.missed_rebase) == start.expansion.missed_rebase,
             start.admitted == suffix(cursor as int).admitted,
@@ -212,7 +210,6 @@ pub(super) fn walk<F, I: Traversal<F>>(
             proof! {
                 assert(current.expansion.trace =~= seq![Event::NextField(plan.address,group as int,cursor as int)]);
                 assert(io.progress().visits =~= old(io).progress().visits + start.expansion.trace);
-                assert(rendered =~= start.edits);
             }
             return Ok((value, invalid_rebase));
         };
@@ -250,10 +247,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
         edits.replace(start_byte..end_byte, &value);
         changed |= staged;
         proof! {
-            let prev = rendered;
-            rendered = prev.push(Splice { start: start_byte as int, end: end_byte as int, replacement: value@ });
-            assert(rendered.drop_last() =~= prev);
-            assert(rendered + rest.edits =~= prev + current.edits);
+            assert(current.out.drop_first() =~= rest.out);
         }
     }
 }

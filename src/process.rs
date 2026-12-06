@@ -247,13 +247,11 @@ impl Tool {
     }
 
     fn supervise_command(command: &mut Command, lease: Option<&File>) -> launch::Report<io::Error> {
-        let mut parent = LinuxLaunch {
-            command,
-            lease,
-            saved: None,
-        };
         launch::run(
-            &mut parent,
+            &mut LinuxLaunch { saved: None },
+            command,
+            &crate::files::LinuxDescriptors,
+            lease,
             &mut LinuxSignalIo,
             rustix::process::getpid().as_raw_pid(),
             &watched_signals(),
@@ -425,42 +423,34 @@ fn watched_signals() -> libc::sigset_t {
     }
 }
 
-struct LinuxLaunch<'a> {
-    command: &'a mut Command,
-    lease: Option<&'a File>,
+struct LinuxLaunch {
     saved: Option<launch::ChildSetup<libc::sigset_t, libc::sigaction>>,
 }
 
-impl launch::Parent for LinuxLaunch<'_> {
+impl launch::Parent for LinuxLaunch {
     type Mask = libc::sigset_t;
     type Action = libc::sigaction;
     type Child = LinuxChild;
+    type Command = Command;
     type Error = io::Error;
 
     fn protect(&mut self, setup: launch::ChildSetup<Self::Mask, Self::Action>) {
         self.saved = Some(setup);
     }
 
-    fn group(&mut self) -> group::Group {
-        terminal_process_group()
+    fn configure(&mut self, command: &mut Command, pgid: i32) {
+        command.process_group(pgid);
     }
 
-    fn configure(&mut self, pgid: i32) {
-        self.command.process_group(pgid);
-    }
-
-    fn attach_lease(&mut self) -> io::Result<()> {
-        if let Some(lease) = self.lease {
-            crate::files::attach_lease(self.command, lease)?;
-        }
-        Ok(())
-    }
-
-    fn install(&mut self, setup: launch::ChildSetup<Self::Mask, Self::Action>) {
+    fn install(
+        &mut self,
+        command: &mut Command,
+        setup: launch::ChildSetup<Self::Mask, Self::Action>,
+    ) {
         // SAFETY: the hook owns its copies of the saved signal state and uses
         // only the parent-death prctl, getppid, signal-state syscalls and _exit.
         unsafe {
-            self.command.pre_exec(move || {
+            command.pre_exec(move || {
                 match launch::before_exec(&mut LinuxParentDeath, &mut LinuxSignalIo, &setup)? {
                     launch::ChildStep::Exec => Ok(()),
                     launch::ChildStep::Exit(code) => libc::_exit(code),
@@ -469,18 +459,14 @@ impl launch::Parent for LinuxLaunch<'_> {
         }
     }
 
-    fn spawn(&mut self, watched: &Self::Mask) -> launch::SpawnResult<Self::Child, Self::Error> {
-        let mut handle = self.command.spawn()?;
+    fn spawn(&mut self, command: &mut Command, watched: &Self::Mask) -> io::Result<Self::Child> {
+        let mut handle = command.spawn()?;
         drop(handle.stdin.take());
-        let pipes = (handle.stdout.is_some(), handle.stderr.is_some());
-        Ok((
-            LinuxChild {
-                handle,
-                watched: *watched,
-                unrestored_stop: None,
-            },
-            pipes,
-        ))
+        Ok(LinuxChild {
+            handle,
+            watched: *watched,
+            unrestored_stop: None,
+        })
     }
 
     fn pipe_error() -> io::Error {
@@ -506,7 +492,7 @@ impl launch::Parent for LinuxLaunch<'_> {
     }
 }
 
-impl Drop for LinuxLaunch<'_> {
+impl Drop for LinuxLaunch {
     fn drop(&mut self) {
         // The verified driver handles every ordinary return. Preserve restoration
         // during unwinding after the saved state has been installed.
@@ -669,13 +655,7 @@ impl entry::Exec for LinuxExec<'_> {
     }
 }
 
-fn terminal_process_group() -> group::Group {
-    group::choose(&LinuxTerminal)
-}
-
-struct LinuxTerminal;
-
-impl group::Terminal for LinuxTerminal {
+impl group::Terminal for LinuxLaunch {
     type Handle = File;
 
     fn open_tty(&self) -> Option<File> {
@@ -740,6 +720,10 @@ impl supervision::DirectChild for LinuxChild {
 
     fn pid(&self) -> i32 {
         Pid::from_child(&self.handle).as_raw_pid()
+    }
+
+    fn has_output_pipes(&self) -> bool {
+        self.handle.stdout.is_some() || self.handle.stderr.is_some()
     }
 
     fn wait_raw(&mut self) -> io::Result<Option<(i32, i32)>> {

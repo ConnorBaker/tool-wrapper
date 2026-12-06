@@ -42,7 +42,7 @@ proof_trait! {
 
 verus! {
     pub(crate) open spec fn gated<C,E>(report:RunResult<E>, callback:C,
-        state:completion::CompletionState<E>, step:Result<C,RunResult<E>>) -> bool {
+        state:completion::CompletionState<C,E>, step:Result<C,RunResult<E>>) -> bool {
         match report.result() {
             Err(_) => state is ReleasedOnError && step == Err(report),
             Ok(Outcome::Exited(WaitStatus(0))) => state is ScratchReleased && step == Ok(callback),
@@ -53,8 +53,7 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).run() is None, old(effects).state() is Pending,
-    ensures final(effects).invocation() == old(effects).invocation(),
-        final(io).run() matches Some((cmd,lease,report)) && cmd == command && lease == scratch &&
+    ensures final(io).run() matches Some((cmd,lease,report)) && cmd == command && lease == scratch &&
         gated(report,callback,final(effects).state(),r),
 ))]
 /// Authorize the callback or return the original report, releasing the command before its lease.
@@ -98,10 +97,7 @@ pub(crate) fn gate<R: Runner, G: Resources<C, Scratch = R::Scratch, Error = R::E
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).run() is None, old(effects).state() is Pending, old(exit).phase() is Ready,
     ensures final(io).run() matches Some((cmd,lease,outcome)) && cmd == command && lease == scratch && {
-        &&& completion::completed(outcome.result(),final(effects).state(),final(exit).phase(),r)
-        &&& final(effects).invocation() == if outcome.result() == Ok(Outcome::Exited(WaitStatus(0))) {
-            Some(callback)
-        } else { old(effects).invocation() }
+        completion::completed(outcome.result(),final(effects).state(),callback,final(exit).phase(),r)
     },
 ))]
 pub(super) fn run<

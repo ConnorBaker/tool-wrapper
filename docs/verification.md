@@ -92,10 +92,12 @@ projects that report after the gate releases its resources. Kani runs the
 gate and CLI projection with symbolic wait words and restore results.
 Direct editing and publication derive their executable driver and
 trace relation from the same sequence of requests. The independent caller
-theorems require direct editing to release the edited descriptor before
-cleanup and publication to retain the original error and operation.
+theorems require direct editing to retain the edited descriptor during unlink
+and publication to retain the original error and operation.
 The Linux fault fixture distinguishes artifact preparation, editor failure,
-file sync, rename and directory sync. [Producer gate](../src/process/producer.rs)
+close failure, file sync, rename and directory sync. Verus rejected a mutation
+that authorized cleanup by comparing the new pathname identity with itself.
+[Producer gate](../src/process/producer.rs)
 · [Lifecycle harness](../proof/completion_kani.rs) · [Caller laws](../proof/lib.rs)
 · [Fault fixture](../nix/tests/producer_effects.py)
 · [Independent mutation checks](./event-audit.md#value-and-composition-laws)
@@ -115,10 +117,11 @@ The [simplification review](./simplification.md) records earlier experiments and
 
 | Owner and boundary | Remaining obligation | Closure condition |
 | --- | --- | --- |
-| Library and native command adapter | One launch admission identifies the owned handle, PID, configured group and both pipe observations through release. Verus checks protection, group configuration, lease, hook and spawn order and the exact errors. Linux distinguishes all pipe combinations and compares the normal wait target with the vendor PID. | Refine Rust `Command::spawn` and the installation of hooks and the lease on that exact command. The admission relies on those adapter contracts, native descriptor ownership, and Linux's PID reservation while reaping is exclusive. Arbitrary caller hooks, abrupt death before exec and kernel progress remain external. [Launch](../src/process/launch.rs) · [Native regression](../nix/tests/process_lifecycle.py) · [Gate](../src/process/producer.rs) |
+| Library and native command adapter | One launch admission identifies the owned handle, PID, configured group and both pipe observations through release. Verus checks ordering and composes the descriptor capture and duplicate error laws on the same command passed to spawn. Kani checks the native handoff of that command and the optional borrowed lease. Linux checks all pipe combinations and the vendor PID, and verifies both lease inheritance and the absence of spawn after an injected duplication failure. | The concrete adapter relies on Rust preserving captured hook owners through spawn, Linux duplicating the same open file description, and PID reservation while reaping is exclusive. Arbitrary caller hooks, abrupt death before exec and kernel progress remain external. [Launch](../src/process/launch.rs) · [Handoff](../proof/producer_runner.rs) · [Descriptor faults](../nix/tests/descriptor_effects.py) · [Lifecycle fixture](../nix/tests/process_lifecycle.py) |
 | Library and pinned `object` ELF reader | Verus derives the exact ordered byte requests from the pinned typed reads and the production admission driver. The locked parser fragments take each reply directly from one shared cache, and every miss advances the same modeled descriptor and allocator. Failures retain the exact interval and read cause or the appropriate structural diagnostic. Kani checks native addresses, including equal bytes in separate allocations. Linux injects `EIO`, `ENOSPC`, and `EINTR` at every physical read for 13 layouts. | The live composition assumes stable bytes and the syscall and allocator contracts. Native reference construction and allocation identity beyond the symbolic Kani bounds remain open. [Adapter](../src/artifact/object_elf.rs) · [Admission composition](../proof/elf_wire_admission.rs) · [Positioned trace](../nix/tests/producer_effects.py) |
-| Library and pinned `object` thin-archive reader | When does the reader admit an ordinary member and where does its name end? | For arbitrary retained bytes, Verus composes common-header decoding, member storage and callback delivery under the first-match contract. Prove that native optimized byte searches implement that contract for every alignment and length. [Admission](../proof/archive_admission.rs) · [Name validation](../src/archive/index.rs) |
+| Library and pinned `object` thin-archive reader | When does the reader admit an ordinary member and where does its name end? | For arbitrary retained bytes, Verus composes common-header decoding, member storage and callback delivery under the first-match contract. The pinned two-needle scalar and generic SIMD traversal satisfy that contract for every length and alignment at 16- and 32-byte vector widths. The native SIMD leaf operations, dispatch, portable SWAR path and optimized one-needle traversal remain open. [Two-needle traversal](../proof/archive_search.rs) [Admission](../proof/archive_admission.rs) · [Name validation](../src/archive/index.rs) |
 | Library archive cursor and thin-member selection | The positioned cursor's trace determines its exact requests, delivered header bytes and terminal result, including the original read or visitor error. This holds for changing reader replies under the adapter contract. | The generic cursor proof assumes one event per closure call with its actual arguments and reply. Native fixtures check this bridge. Derive thin selection from the pinned prefix requirement, first physical occurrence of each raw header name and the unique preceding name table to remove its extra recursive projection. [Cursor](../src/archive/layout.rs) · [Thin selection](../src/archive/thin.rs) |
+| Library response adapter | The recursive driver uses a single denotation for reached effects, splices, argv and retained owner occurrences. | Refine native `Walker` observations to the traversal contract. The proof assumes faithful callback and grammar observations, and faithful load and staging replies. The native response checks and bounded Kani owner harnesses exercise parts of that bridge. [Composition law](../src/response/model.rs) · [Native adapter](../src/response.rs) · [Owner checks](../proof/response_owners.rs) |
 | Nixpkgs CUDA response syntax | Which inputs and read failures have the same meaning for the installed vendor and the wrapper? The library verifies field traversal and splices. The wrapper accepts terminal NUL padding based on vendor comparisons. The vendor's treatment of interior NULs depends on physical read boundaries. | Establish the vendor grammar for a wider domain of byte spellings and I/O outcomes. The shared loader requires regular files. [Traversal](../src/response/paths.rs) · [CUDA adapter semantics](https://github.com/ConnorBaker/nixpkgs/blob/cuda-tool-wrappers-rust-deps/pkgs/development/cuda-modules/wrapper/README.adapters.md) |
 | Tujob argument scanner | A mutable response-file lookup, including a missing file, causes a successful scan to decline reuse. A real GCC fixture previously accepted a nested response file as a reusable step. | To admit reusable steps with response files, make scan, probe and replay consume the same immutable bytes. Compare cached and fresh successful and failed reads under that guarantee. [Consumer evidence](#boundary-investigation-december-2026) |
 
@@ -188,6 +191,19 @@ final cleanup wait also closes access. The current observation determines
 the report. PID reservation while access is open and group membership at the
 time of a send are Linux premises. [Session](../src/process/supervision.rs) ·
 [Native effects](./io-model.md#process-effects)
+For the optional lease, the native runner passes the borrowed file and the
+same mutable command directly into the launch driver. An absent lease leaves
+descriptor captures unchanged. A failed duplicate preserves its error and
+prevents the supervision hook and spawn. The success law adds one fresh,
+close-on-exec owner of the same open file description. The closed-stderr
+fixture distinguishes this from reopening the file by holding an exclusive
+lock on the original descriptor and acquiring it through the inherited one.
+It observes the lease only in an above-stderr slot in the child and sees
+only the original slot in the parent once the command is dropped. Native
+fault injection checks exact `EMFILE` and `EINTR`, successful restoration
+and the absence of a spawn syscall. [Capture](../src/files/inheritance.rs)
+· [Kernel fixture](../nix/tests/contracts.rs) · [Fault fixture](../nix/tests/descriptor_effects.py)
+
 The composition theorem follows the exact wait word into completion, direct
 edit and publication, and into the byte from a returning wrapper whose
 adapter passes that result through. It also covers reported launch errors,
@@ -361,20 +377,27 @@ harness runs the production `tables` on an
 extended-count image with section counts from two through `u32::MAX`,
 arbitrary `u32` program counts and string lengths. A required cover reaches
 both maximum counts with the last section as the string table. A
-four-section family composes the reader's `sections`, `section_name`,
-`file_range` and `data` with the native wrapper table and row adapters.
-Two equal string tables and two equal payloads make the declared source
-address observable even when the bytes agree. An out-of-bounds name index
-fails lookup. A string table without a final NUL fails native table
-admission, even when individual names in it terminate. The reference
-`object` path uses native `memchr` dispatch on aarch64 and the pinned
-portable search on x86_64. The production wrapper uses the verified
-window reader described below.
+three-section family composes native `tables` and `ObjectRow::read` through
+the actual borrowed row and table. Equal string tables at different offsets
+make the declared name origin observable even when the bytes agree. Missing
+terminal NUL fails table admission even when the selected name terminates.
+The unbounded wire proofs and the native accessor checks below cover
+extended numbering, arbitrary name indices and lengths. A separate native
+payload check compares borrowed address and length to every declared
+offset and length in a symbolic image, including an empty extent at EOF.
 [ELF dependency harnesses](../proof/object_elf.rs)
 
 The wire-row harness runs the production row adapter on every 64-byte row against an empty and a four-byte name table. Its oracle checks the null and no-file-data section types, the compression bit, invalid name indices, and the name's borrowed address. The production adapter uses the pinned `object` section name accessor with a `ReadRef` that searches only the requested name window. Kani checks the exact start, end, NUL delimiter, overflow rejection and borrowed result of that request across the full logical `u64` domain. Verus proves for arbitrary slice length that the shared window reader rejects a range without the delimiter and returns the slice strictly before its first occurrence otherwise. Returning one byte less failed Verus, and shifting the requested name table by one byte failed Kani's borrowed-address assertion. The same helper serves delimiter reads in the sparse archive adapter. The memory-backed admission proofs fail if the editor enters the positioned cache. This avoids expanding an unreachable file-backed branch while retaining the native decoder and pointer checks. [Pinned name request](../proof/object_elf.rs) · [Name adapter](../src/artifact/object_elf.rs) · [Range and termination proof](../src/file_bytes.rs)
 
-The five-slot production metadata cache has separate checks with supplied read results. They check cold read operands, retry after any `i32` OS error, and the address of a nonempty hit inside either of two equal four-byte blocks at arbitrary representable offsets. The positioned read supplies the bytes or error. Substituting `EINVAL`, returning the start of a block for an interior hit, or testing the allocation flag for compression each failed Kani. [Adapter](../src/artifact/object_elf.rs) · [Harnesses](../proof/object_elf.rs)
+The five-slot metadata cache check uses up to five independent absolute
+origins with equal bytes in distinct allocations. For symbolic retained
+widths up to five bytes and nonempty request lengths through that width,
+it checks the earliest covering address and the identity of every retained
+allocation after the request. A separate check supplies any `i32` OS
+error, observes that it blocks reads until it is consumed, and checks that
+a fresh lookup then succeeds. Substituting `EINVAL`, returning the start of
+a block for an interior hit, or testing the allocation flag for compression
+each failed Kani. [Adapter](../src/artifact/object_elf.rs) · [Harnesses](../proof/object_elf.rs)
 
 For any `u64` size and coordinates, Kani checks that empty or
 out-of-bounds windows never reach the file reader, including when the end
@@ -438,7 +461,7 @@ its own requests and continues only on success. The header decision derives
 the version callback from the same admission. Verus derives the order from
 the pinned methods and proves it contains at most eight logical
 requests drawn from five distinct intervals. The physical schedule excludes
-empty and out-of-bounds requests. A hit preserves the existing blocks
+empty and out-of-bounds requests. A hit preserves the retained intervals
 and avoids the positioned reader. A successful miss adds the requested
 window, and the first failed miss preserves the retained prefix and ends
 the sequence. A retained interval supplies bytes without a physical effect. An I/O
@@ -448,6 +471,9 @@ errno, premature EOF, allocation failure and an unrepresentable request length.
 [Admission and projection](../proof/elf_wire_admission.rs) · [Table trace](../proof/elf_wire_tables.rs)
 
 The native byte adapter runs the shared range, cache and error logic.
+The refinement computes table locations, row values and name bytes from
+the fixed image. It compares admitted borrows through their values. Kani
+checks that the native references have those offsets and allocation identities.
 The pointwise refinement proves that a read of that shared path
 supplies the exact bytes and status promised to the typed reader. It
 identifies the first retained block that covers the request, or the
@@ -486,8 +512,9 @@ it fails on a load, the last logical request has the last physical load's
 coordinates and the returned error has that load's original cause. Section
 zero can fail before the containing section table is requested. The Linux
 fixtures check this case with injected failures on overlapping layouts. The
-cache folds that prefix into retained blocks. The physical load order is
-the retained block coordinates followed by the failed request, if there is
+cache folds that prefix into chronological retained intervals. The fixed
+descriptor image determines the bytes of each retained interval. The
+physical load order is those coordinates followed by the failed request, if there is
 one. Its coordinates come from the last logical request. Verus checks that
 the effects for this order compose from the starting adapters to the final
 ones and bounds the number of loads for any allowed set of intervals.
@@ -591,9 +618,18 @@ The first NUL ends a COFF name. A first LF requires a preceding slash,
 which is stripped. A BSD length claims that many payload bytes and shortens
 the stored data by that length. The name ends at the first NUL or at the end of the prefix. The theorem covers every representable length.
 The byte-search contract takes the earliest requested byte, or reports none.
-The optimized dependency search is checked separately on bounded inputs.
-The flake checks the dependency source hash before extracting its branches.
+For the GNU/COFF two-delimiter search, Verus checks the locked scalar loop
+and the common NEON, SSE2 and AVX2 traversal with a model of loads and masks.
+It proves the range and alignment of the aligned loads and shows that an
+initial or final overlap cannot hide an earlier match. It proves that the
+search order and the chosen offset implement the same first-match law used
+by the wire-name proof. The correspondence between vector operations and
+lane contracts includes extracting the first set lane. Native pointer
+provenance, CPU dispatch and the portable SWAR implementation remain
+boundary assumptions. The optimized single-byte traversal still has bounded
+checks only. The flake checks each dependency source hash before extraction.
 [Dependency harnesses](../proof/archive_fields.rs) · [Wire-name proof](../proof/archive_names.rs)
+· [Locked two-needle proof](../proof/archive_search.rs)
 
 The common-archive proof compiles the pinned header-read cursor update,
 member-storage decision, format selection, table read and member-offset dispatch.
@@ -681,7 +717,10 @@ minimum stack size. [Edit precondition](../src/byte_edits.rs)
    after open, closes the handle before decoding, and passes the observed
    bytes and resolved path to the grammar. A decoding or preparation error
    retains the completed read's budget charge. [Read budget](../src/files/read_budget.rs)
-   [Include loader](../src/response/load.rs)
+   The successful load records the opened path, read bytes, decoded words,
+   and prepared words once. Its primitive trace links the same descriptor to
+   the budget and the bytes passed to the decoder. Verus rejects passing the
+   path spelling as the bytes to decode. [Include loader](../src/response/load.rs)
 4. **Group commit and rollback.** An accepted replacement appends its staged
    handles in order and retains earlier handles. A rejected replacement
    leaves the previously retained handles intact. Both paths empty the callback staging
@@ -701,25 +740,32 @@ minimum stack size. [Edit precondition](../src/byte_edits.rs)
    expansion establishes whether a callback selected a change or a relative
    rebase could not be encoded. The driver returns an edited frame only
    when the necessary rebases can be encoded. Each frame's
-   output covers its original groups in order. Only the last word of a group
-   can change, and its bytes follow the callback replacement or the field-by-field
-   rendering of that include list. One recursion over the original field
-   boundaries denotes its effect order, splices, and needed registrations.
+   output covers its original groups in order. One composition law computes
+   the effects, emitted splices or words, required owner occurrences and
+   conditions for success. Only the last word of a group can change. Its
+   bytes follow the callback replacement or rendering of the original field
+   spans. The driver proves that the written prefix followed by the denoted
+   remainder equals the complete argv. Each successful frame retains the
+   owners its output requires, and newly registered images satisfy the same
+   law recursively.
    A child is staged exactly
    when a callback in its subtree selected an edit and the operation succeeds. Each rewritten
    include field identifies its own retained registration, including nested
    children and distinct visits to the same spelling. An early stop
    or error returns the first failing effect's result and the callback prefix
-   reached there, including the stopping callback. The public result mapping reports a break to
-   visitors and discards pending output on a rewrite break. A staged response
+   reached there, including the stopping callback. The common entry driver
+   preserves the break until the public API projects it to a visitor stop
+   or discards pending output for a rewrite. Verus rejects reporting a
+   completed walk for a break. A staged response
    records its frame's rewritten words, encoded bytes and retained descriptor
    slot. The GNU encoder and decoder recover the frame's NUL-free words.
    Custom grammars supply their classification, preparation and codec. A
    native differential test checks both public APIs at every
    break position over 25 pairs of ordinary, empty, nested and malformed
    inputs, reopening staged files to compare their contents. Verus rejects
-   relocation after a failed rebase, a splice starting one byte late, and
-   keeping an unchanged relative spelling during replay.
+   relocation after a failed rebase, a splice starting one byte late,
+   keeping an unchanged relative spelling during replay, replacing the wrong
+   argv word and recording an include at the end of its filename.
    [Model](../src/response/model.rs) [Frame](../src/response/replay.rs)
    [List](../src/response/paths.rs) [Include](../src/response/include.rs)
    [Public API tests](../src/response/tests.rs)
@@ -1040,14 +1086,14 @@ minimum stack size. [Edit precondition](../src/byte_edits.rs)
     After producer success, editing requires a changed, singly linked regular
     entry and an opened handle with the same version. Lookup, open and
     validation failures leave cleanup untouched. Failure to construct the
-    checked artifact after opening also preserves the path and skips the callback. Only an editor or close
-    error starts a fresh lookup. Its result authorizes one unlink attempt
-    precisely for a singly linked regular entry with the opened identity.
-    The public error records which operation failed, its original error, and the
-    exact lookup or unlink observation, including a separate cleanup error.
-    A Linux fault injection returned EIO from the editor write and EPERM from
-    unlink. Both reached the CLI and the produced file remained. Linux close
-    interruption releases the descriptor and completes the close step. [Path construction](../src/unix_path.rs)
+    checked artifact after opening also preserves the path and skips the callback.
+    An editor error starts a fresh lookup while the edited descriptor is alive.
+    A singly linked regular entry with the opened identity authorizes one unlink.
+    The public error preserves the editor error and the exact cleanup observation.
+    Injected EIO from writing and EPERM from unlink both reach the caller. The
+    Linux trace puts lookup and unlink before close. A close failure ends the
+    protocol with its original error and leaves the edited path in place. Linux
+    close interruption releases the descriptor and completes the close step. [Path construction](../src/unix_path.rs)
     [Direct-edit protocol](../src/files/direct.rs) [Public adapter](../src/files.rs) [Linux fixture](../nix/tests/producer_effects.py)
 
 27. **Whole-artifact rewrite.** A failed editor or a decision to keep the
@@ -1085,7 +1131,7 @@ coverage. [Proof root](../proof/lib.rs) [Pass-through binary](../src/bin/tool-wr
 | --- | --- | --- |
 | Binary startup, Linux process and fd APIs | Production Rust verifies argument capture, command assembly, signal policy, descriptor ownership and exit decisions. Kani checks wait encoding, concrete Rust owners, signal receipt and the libc operands, saved state and error priority during signal setup and restoration. Linux fixtures trace the descriptor calls, inject failures and observe live child and PTY state. Kani also runs native startup capture through its stored byte and pre-exec restoration against a libc model, checking operands and errno. The static shim and a dynamic vendor exercise all 16 inherited standard-slot and SIGPIPE configurations. [Native capture and restore](../proof/caller_state.rs) [Startup fixture](../nix/tests/startup_hooks.py) | A single theorem from kernel-provided startup state to a successful vendor image would need refinements for ELF startup, Rust `Command` and its hooks, fork/exec, and the documented Linux effects. Actual delivery and progress also require a suitable process environment. [Lifecycle boundary](#lifecycle-proof-boundary) [Native invocation](../src/process/invocation.rs) |
 | Output and filesystem effects | The producer, direct-edit, rewrite, publication and scratch drivers check ordering, permitted mutations and error priority. Linux fixtures rebind entries, use real locks and induce file errors. | The producer now composes with the file protocols and the public Linux trace checks the resulting operands. The kernel implementation of each operation and identity stability between lookups and removal or rename remain assumptions. [I/O model](./io-model.md) [Adapters](../src/process.rs) |
-| Structured files | ELF admission and row proofs derive coordinates from the image under typed-read contracts. The planner and editor verify ordered callbacks and writes over those observations. Archive normalization has a wire-level contract. The thin-archive wire proof derives admission and candidates from retained regions, then checks delivery against the original image. | The locked ELF reader now uses the shared cache and exact-read model during admission. The public-call theorem still needs native POD and cache identity and native refinement of the read and allocation contracts. The admission model assumes stable descriptor bytes. The thin-archive theorem assumes optimized byte searches satisfy first-occurrence semantics. Collection I/O and reservations can fail. GNU, BSD and COFF dispatch and common-member lookup are checked on pinned source. [Wire admission](../proof/elf_wire_admission.rs) · [ELF planner](../src/artifact/elf.rs) · [Thin archive](../src/archive/thin.rs) |
+| Structured files | ELF admission and row proofs derive coordinates from the image under typed-read contracts. The planner and editor verify ordered callbacks and writes over those observations. Archive normalization has a wire-level contract. The thin-archive wire proof derives admission and candidates from retained regions, then checks delivery against the original image. | The locked ELF reader now uses the shared cache and exact-read model during admission. The public-call theorem still needs native POD and cache identity and native refinement of the read and allocation contracts. The admission model assumes stable descriptor bytes. The thin-archive theorem assumes the remaining native byte-search leaves satisfy first-occurrence semantics. Collection I/O and reservations can fail. GNU, BSD and COFF dispatch and common-member lookup are checked on pinned source. [Wire admission](../proof/elf_wire_admission.rs) · [ELF planner](../src/artifact/elf.rs) · [Thin archive](../src/archive/thin.rs) |
 | Response files and adapters | Recursive replay, GNU byte coding, staged descriptor registration and local grammar helpers have proofs. GNU ar and Clang exercise the supported replay examples, including file-relative config paths. | Verus connects the real recursive traversal to the pinned GNU lexer model under matching per-occurrence reads and identity preparation. A visitor that breaks or fails observes a prefix. The vendor can preserve an unreadable include as a literal where the library returns a read error. [Expansion theorem](../proof/gnu_expansion.rs) Each custom syntax still needs its own classification, preparation, encoding and path-resolution rules. Proving a wrapper edits only the intended vendor behavior requires a specification of that vendor and its callback. [Syntax interface](../src/response.rs) [Clang example](../examples/rewrite-clang-config.rs) [Native Clang comparison](../nix/tests/clang_config.py) |
 | Adjacent installation | The installer syncs the staged shim, claims the hidden name, syncs the directory, atomically exchanges both names, and syncs the directory again. A Linux trace checks the operations and their order. Faults and interruptions check which executable remains public. | The protocol requires Linux exchange support, successful syncs and a private build directory. Hardware and filesystem behavior on power loss before the last sync remain external to the Rust proof. [Installation outcomes](./design.md#adjacent-installation) [Installer fixture](../nix/tests/install-adjacent-wrapper.sh) |
 
@@ -1117,8 +1163,9 @@ harnesses and reached all 72 named covers on each architecture.
 - **Filesystem publication.** The initial lookup chooses create-only or
   last-rename-wins semantics. Two live publishers distinguish them. An
   open parent descriptor fixes the directory. An existing name can still
-  change before rename. Direct-edit cleanup has a similar lookup-to-unlink
-  interval. Neither consumer enables staged publication. CUDA uses direct
+  change before rename. Direct edit keeps the edited descriptor alive during
+  cleanup. Its lookup-to-unlink interval still requires a stable name. Neither
+  consumer enables staged publication. CUDA uses direct
   output editing and requires a stable output binding. A private FUSE
   writeback failure also showed exactly when a new descriptor can miss a
   producer's earlier `EIO`. The storage guarantee depends on producer error
@@ -1242,7 +1289,7 @@ harnesses and reached all 72 named covers on each architecture.
 | Component | What executes and what the proof can establish |
 | --- | --- |
 | ELF section editing and `object` | The production editor uses the pinned `object` ELF reader for typed headers, section names and file ranges. Verus checks pinned identification and table logic against the byte-coordinate law and verifies the wrapper’s validation and writes over decoded observations. Kani exercises the actual reader on the documented symbolic families. [Object adapter](../src/artifact/object_elf.rs) [Edit policy](../src/artifact/elf.rs) [Dependency harnesses](../proof/object_elf.rs) |
-| GNU archives and `object` | The library still calls `ArchiveFile::parse` and `member` for ordinary thin names. Verus checks that the snapshot serves the right file bytes and that every returned name matches its declared location. A source-extracted Verus proof now identifies the format, selected table and ordinary-member range from common-archive probe observations. It verifies the four-header budget and offset lookups, including the pinned stored/external decision and physical cursor calculation. The wire-name proof covers arbitrary table lengths using first-occurrence semantics. Native dispatch and optimized search still need all-length refinement. [Admission proof](../proof/archive_admission.rs) Inspecting a containing-archive dependency uses the local GNU nested-name decoder. [Production adapter](../src/archive.rs) [Name validation](../src/archive/index.rs) |
+| GNU archives and `object` | The library still calls `ArchiveFile::parse` and `member` for ordinary thin names. Verus checks that the snapshot serves the right file bytes and that every returned name matches its declared location. A source-extracted Verus proof now identifies the format, selected table and ordinary-member range from common-archive probe observations. It verifies the four-header budget and offset lookups, including the pinned stored/external decision and physical cursor calculation. The wire-name proof covers arbitrary table lengths using first-occurrence semantics. The generic two-needle traversal is verified for arbitrary lengths. Native dispatch, vector leaves, portable SWAR and the optimized one-needle traversal remain open. [Admission proof](../proof/archive_admission.rs) Inspecting a containing-archive dependency uses the local GNU nested-name decoder. [Production adapter](../src/archive.rs) [Name validation](../src/archive/index.rs) |
 | Rust standard library | Verus uses library contracts, for example that sorting produces an ordered permutation. Kani can run specific Rust implementations on symbolic inputs: the original wait harness compares every raw wait word to Unix `ExitStatus`, and the command-hook harness executes real `Arc` drops with two owners. This leaves allocation failure, Rust's process-launch implementation and kernel effects as separate obligations. [Sort contract](../src/artifact/elf.rs) [Kani harnesses](../proof/kani.rs) |
 | `libc`, `rustix` and Linux | Kani checks the native receipt through a linked C ABI model, including the watched mask, preservation of errno on failure and the origin of a received signal. It also checks the native setup, restoration and exit-status adapters, named-signal conversion and interrupted retries. Verus checks the shared signal classification and supervision policy. Signal delivery, reaping, fork isolation and descriptor lifetime across exec depend on the kernel. The signal and process fixtures observe these effects on Linux. [Linux model](./io-model.md#process-effects) [Process fixtures](../nix/tests/process_lifecycle.py) |
 | `tempfile` and the filesystem | The constructor proves that the staging directory basename differs from the destination for every generated suffix. It follows destination preflight, the requested parent and mode, the original staged basename and the returned owner. The private directory comes from `Builder::tempdir_in`, and its `TempDir` owner attempts cleanup on drop. The publication proof checks opened-file identity, both syncs, both entry checks, rename mode, and the identity of the destination parent handle. Creation, filesystem namespace changes, and the effects of recursive removal need filesystem contracts. A drop alone supplies no guarantee that cleanup succeeded. [Staging adapter](../src/output.rs) [Publication protocol](../src/output/publication.rs) |
