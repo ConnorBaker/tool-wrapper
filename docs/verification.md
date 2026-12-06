@@ -136,6 +136,13 @@ with the exact public source at `sha256-BGeb+SMuCWONBEfKjWQ5Mi6z0ecyICfpYCUH9Dj+
 | tujob main `58654c23` | Native Rust and package builds on aarch64 and x86-64. Each architecture passed 249 tests, formatting and Clippy. [Published pin](https://github.com/ConnorBaker/nix-tujob/commit/58654c2382acf3fb4a155d7bc9fc328fea1c4c49) |
 | Nixpkgs CUDA branch `932b5407` | Six packaged CUDA 13.5.37 checks on each architecture, including process and options files, plus two CUDA 12.6.85 checks on x86-64. Six Rust tests passed on each architecture. [Published pin](https://github.com/ConnorBaker/nixpkgs/commit/932b54078911b4b5c8e28f00143be3e0cac5d3ab) |
 
+The archive cursor follow-up passed 546 Verus items and the native Rust
+gate on each architecture. Kani passed 45 harnesses and reached 101
+required covers per architecture. Both Linux process checks passed.
+Kani and process ran on the snapshot before the final Verus-only
+stable-image simplification. The consumer checks above used `1f828fbc`.
+[Archive cursor revision](https://github.com/ConnorBaker/tool-wrapper/commit/ad2e376eb5f4f878dcdeb950d8555f80d3158502)
+
 1. **Signal setup and restoration — checked.** Kani runs the production `LinuxSignalIo` methods with independent saved masks, dispositions and errno outcomes. Changing the restored mask, skipping the second restoration after the first fails, or returning the second errno when both fail each failed verification. Seven named cases require reachable setup, rollback and restoration outcomes. [Native methods](../src/process.rs) · [Driver](../src/process/signals.rs)
 2. **Producer to filesystem — checked under the native effect contracts.** Direct and publication drivers consume the exact wait result. The proofs tie postprocessing to the original editor and target. A Linux trace checks that the edited inode is the vendor's, a failed staged-file sync stops before rename, and an injected failure before the rename reaches the kernel preserves the old destination and its original errno. Deliberate wrong-target, early-sync and reversed-rename mutations failed. [Composition theorems](../proof/lib.rs) · [Native conformance](../nix/tests/producer_effects.py)
 3. **Published source and consumer pins.** On 2026-12-04, both consumers pinned the published library commit `973440fa`. A fresh GitHub archive and both Nix pins matched the source hash `sha256-yL0v/Wl+3GeR4zWYImuWzMb+pbHjXX05RebZB8s4ROc=`. [Library revision](https://github.com/ConnorBaker/tool-wrapper/commit/973440fa3dba1cfe64cfaacaeed92d3db7b4c21c)

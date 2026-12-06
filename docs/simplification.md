@@ -466,10 +466,15 @@ Across the same changes including native fixtures, the reduction is 53 lines.
 
 The thin-archive projection remains in the verification inventory.
 The candidate law selects the first physical occurrence of each raw name
-and requires one preceding name table for references. Replacing the
-recursive projection with this law would simplify the model. The
-proof savings depend on how much of the loop's existing correspondence
-can be reused. The public header walk now has one trace of the actual read
+and requires one preceding name table for references. A disposable draft
+used it to replace the recursive projection. The same focused Verus run
+passed on both versions, and omitting a leading `object` probe header broke
+the draft's retention invariant. It grew from 616 to 668 Rust lines with
+identical executable code. Most of the increase proved that the filtered
+header sequence, name set and table-order condition survive an append.
+The published collector retains the recursive projection.
+
+The public header walk now has one trace of the actual read
 attempts and visitor replies. The trace captures errors and changing reader
 replies. For stable images, the layout law recurses directly over the byte
 image. A disposable Verus proof checked equality with the previous model
