@@ -57,12 +57,20 @@ accept creation of that entry. [Scratch fixture](../src/scratch.rs)
 
 ## Where to find the semantics
 
-Start with the [domain laws](./design.md#domain-laws). The [wrapper guide](./wrappers.md) and public Rust API docs specify what a
-caller can observe. The [Linux I/O model](./io-model.md) describes the
-observations supplied by Linux and the assumptions about them. The numbered
-properties below link to the executable Rust and its Verus preconditions,
-postconditions, and effect traits. The [remaining obligations](#remaining-proof-obligations)
-identify the remaining composition and vendor obligations and the assumptions supplied by callers and Linux.
+The [repository design rules](../AGENTS.md) require changes to start from
+the [domain laws](./design.md#domain-laws). The [wrapper guide](./wrappers.md)
+and Rust API docs specify the caller's observations. The [Linux I/O model](./io-model.md)
+specifies what Linux supplies and under which assumptions.
+
+The laws become checked contracts at their production entry points. The
+byte editor's postcondition uses a mathematical [splice](../src/byte_edits.rs).
+The response walker's [composition law](../src/response/model.rs) defines
+the reached callbacks, argv and retained owner occurrences. The
+[effect interpreter](../src/proof_macros.rs) generates a live driver and a
+trace relation from the same requests. Its [caller laws](../proof/lib.rs)
+independently constrain which traces are legal. The numbered properties
+below record what is checked and the [remaining obligations](#remaining-proof-obligations)
+record where a refinement still ends at an assumption.
 
 The [event audit](./event-audit.md) records which observations distinguish caller-visible outcomes, the mutations that exposed gaps, and the comparisons used when simplifying a proof.
 

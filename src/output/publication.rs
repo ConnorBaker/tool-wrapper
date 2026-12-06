@@ -88,15 +88,6 @@ use PublicationError::{NotPublished, PublicationUnknown, PublishedDurabilityUnkn
 use PublicationOperation::*;
 use UnpublishedCause::*;
 
-#[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(directory_sync), open))]
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == directory_sync(result),))]
-pub(super) fn after_rename<E>(result: Result<(), E>) -> Result<(), PublicationError<E>> {
-    match result {
-        Ok(()) => Ok(()),
-        Err(e) => Err(PublishedDurabilityUnknown(e)),
-    }
-}
-
 // Bind each operation's observations to its parameters. This description
 // supplies both the live driver and the relation on complete return traces.
 macro_rules! publication_flow {
@@ -118,7 +109,10 @@ macro_rules! publication_flow {
                 Err(e) => Err(PublicationUnknown(e)),
             };
             take reply = sync(&parent);
-            done after_rename(reply)
+            done match reply {
+                Ok(()) => Ok(()),
+                Err(e) => Err(PublishedDurabilityUnknown(e)),
+            }
         }
     };
 }
@@ -145,10 +139,11 @@ verus! {
     }
 
     pub(super) open spec fn observations<P,H,C,E>(log: Seq<Event<P,H,C,E>>, world: ArtifactState) -> bool {
-        if log.len() > 0 && log.last() matches Event::Rename(_,_,_,_,Err(_)) { true }
-        else if log.len() >= 2 && log[log.len()-2] matches Event::Rename(_,_,_,_,Ok(())) {
-            !(world is Uninstalled) && (log.last() matches Event::Sync(_,Ok(())) ==> world is Durable)
-        } else { world is Uninstalled }
+        &&& (forall|i:int| 0 <= i < log.len() ==> !((#[trigger] log[i]) is Rename)) ==> world is Uninstalled
+        &&& forall|i:int| 0 <= i < log.len() ==> ((#[trigger] log[i]) matches Event::Rename(_,_,parent,_,Ok(())) ==> {
+            &&& !(world is Uninstalled)
+            &&& forall|j:int| i < j < log.len() ==> ((#[trigger] log[j]) matches Event::Sync(dir,Ok(())) && dir == parent) ==> world is Durable
+        })
     }
 
     /// Interpret the acknowledged commit effects independently of the returned report.
@@ -156,7 +151,17 @@ verus! {
         mode:RenameMode, editor:C, result:Result<(),PublicationError<E>>, world:ArtifactState)
         requires finished(log,staged,dest,mode,editor,result),
         ensures permits(result,world) == observations(log,world),
-    { }
+    {
+        let rename = log.len() - if log.len() > 0 && log.last() is Rename { 1int } else { 2int };
+        assert(forall|i:int| 0 <= i < log.len() && (#[trigger] log[i]) is Rename ==> i == rename);
+        if rename >= 0 && log[rename] is Rename {
+            if let Event::Rename(_,_,parent,_,Ok(())) = log[rename] {
+                assert((log.last() matches Event::Sync(dir,Ok(())) && dir == parent) == (result is Ok));
+            }
+        } else {
+            assert(forall|i:int| 0 <= i < log.len() ==> !((#[trigger] log[i]) is Rename));
+        }
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(destination_ok), open))]

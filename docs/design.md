@@ -192,8 +192,11 @@ Cleanup still requires a stable pathname between lookup and unlink.
 Staged publication authorizes rename
 with a successful edit and sync on the opened file, a recheck of its pathname,
 and approval of the destination in the directory used for rename. The final
-sync uses that directory. Preparation failure ends the trace before the
-editor runs. These laws describe the observations needed for each effect.
+sync uses that directory. A confirmed rename establishes visibility. A sync
+acknowledges durability only when it succeeds after the rename and uses
+the same open directory. The inference depends on that order and identity,
+even if the history includes other operations. Preparation failure ends
+the trace before the editor runs.
 [Composition](../proof/lib.rs)
 
 The Linux implementation needs evidence for these transitions. It edits and
