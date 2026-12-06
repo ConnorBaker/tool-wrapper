@@ -111,6 +111,14 @@ and their executable fixtures. [Tujob contract](https://github.com/ConnorBaker/n
 
 ### Open work by owner
 
+The ELF admission adapter checks the section-before-name schedule
+independently of the rule that generates the table driver. For extended
+name numbering, the section table has already retained row zero. Reordering
+those operations can introduce a physical read and change the first I/O
+error. The independent schedule rejects that mutation.
+[Stage contracts](../src/artifact/table_driver.rs) ·
+[Cache admission](../proof/elf_wire_admission.rs)
+
 Each row gives the observable question and the evidence required to close it.
 The [boundary investigation](#boundary-investigation-december-2026) records the counterexamples and affected revisions.
 The [simplification review](./simplification.md) records earlier experiments and their dispositions.

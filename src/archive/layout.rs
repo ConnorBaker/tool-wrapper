@@ -104,17 +104,31 @@ verus! {
         match tail {Some(rest) => Some(prefix + rest), None => None}
     }
 
-    pub(crate) open spec fn members(image:Seq<u8>, at:u64, limit:u64, thin:bool) -> Option<Seq<Member>>
+    pub(crate) open spec fn wants_header(at:u64, limit:u64) -> bool {
+        at as int + header::LENGTH <= limit
+    }
+
+    // A single physical traversal projects each admitted header into its caller's plan.
+    pub(crate) open spec fn projected<T>(image:Seq<u8>, at:u64, limit:u64, thin:bool,
+        emit: spec_fn(Member,Seq<u8>)->Option<T>) -> Option<Seq<T>>
         decreases (limit-at) as nat,
     {
         let end = at as int + header::LENGTH;
         if at == limit { Some(Seq::empty()) }
-        else if end <= limit && end <= image.len() {
-            match decoded_at(image.subrange(at as int,end),at,limit,thin) {
-                Some((m,next)) if at < next <= limit => prepend(seq![m],members(image,next,limit,thin)),
+        else if wants_header(at,limit) && end <= image.len() {
+            let raw = image.subrange(at as int,end);
+            match decoded_at(raw,at,limit,thin) {
+                Some((m,next)) if at < next <= limit => {
+                    let tail = projected(image,next,limit,thin,emit);
+                    match emit(m,raw) {Some(item) => prepend(seq![item],tail), None => tail}
+                },
                 _ => None,
             }
         } else { None }
+    }
+
+    pub(crate) open spec fn members(image:Seq<u8>, at:u64, limit:u64, thin:bool) -> Option<Seq<Member>> {
+        projected(image,at,limit,thin,|m,_| Some(m))
     }
 
     pub(super) open spec fn follows(m: Member, header: u64, thin: bool) -> int {
@@ -134,7 +148,7 @@ verus! {
 
     spec fn at<E>(offset:u64, limit:u64, invalid:E) -> Cursor<E> {
         if offset == limit { Cursor::End(Ok(ControlFlow::Continue(()))) }
-        else if limit - offset < header::LENGTH { Cursor::End(Err(invalid)) }
+        else if !wants_header(offset,limit) { Cursor::End(Err(invalid)) }
         else { Cursor::Read(offset) }
     }
 

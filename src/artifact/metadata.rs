@@ -90,22 +90,9 @@ verus! {
             forall|i:int| 0 <= i < prior.len() ==> #[trigger] prior[i] == b' ')
     }
 
-    pub(super) open spec fn edits_of(physical:Seq<layout::Member>, image:Seq<u8>, value:Seq<u8>) -> Seq<u64>
-        decreases physical.len(),
-    {
-        if physical.len() == 0 { Seq::empty() } else {
-            let at = physical.first().offset;
-            let rest = edits_of(physical.drop_first(),image,value);
-            if edit(image.subrange(at as int,at+header::LENGTH),value) {
-                seq![(at+header::DATE) as u64]+rest
-            } else {rest}
-        }
-    }
-
     pub(super) open spec fn members(image:Seq<u8>, at:u64, limit:u64, thin:bool, value:Seq<u8>) -> Option<Seq<u64>> {
-        match layout::members(image,at,limit,thin) {
-            None => None, Some(log) => Some(edits_of(log,image,value)),
-        }
+        layout::projected(image,at,limit,thin,|m:layout::Member,raw:Seq<u8>|
+            if edit(raw,value) {Some((m.offset+header::DATE) as u64)} else {None})
     }
 
     // Unknown magic is a no-op. Recognized archives must parse through EOF
@@ -202,7 +189,6 @@ fn collect<A: ArchiveInput>(
             offsets.push(position);
         }
         proof! {
-            normal_form::step(io.bytes(),at,limit,thin,value@,_physical,next);
             if forall|i:int| 0 <= i < 24 ==> #[trigger] prior_bytes@[i] == b' ' {
                 assert(prior_bytes@ =~= blank@);
             }

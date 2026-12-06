@@ -539,6 +539,22 @@ lines, so the collector remains an open simplification target.
 [ELF admission](../proof/elf_wire_admission.rs) · [Response model](../src/response/model.rs)
 · [Archive search](../proof/archive_search.rs) · [Thin selection](../src/archive/thin.rs)
 
+The follow-up removes 48 more Rust lines. The archive cursor and stable
+projection share the physical read condition and header decoding.
+Normalization projects edit positions from that traversal. The ELF bound
+is checked where a cache load occurs, and the table driver requires the
+independent section-before-name order. Moving the name read ahead of the
+section table passed the prior proof and can change the first errno for
+an extended name index. The new production preconditions reject it.
+[Archive projection](../src/archive/layout.rs) · [ELF order](../src/artifact/table_driver.rs)
+
+The native Kani owner cases supply two ordinary arguments. Their path
+traversal stub fails if any case reaches it, so these cases still check
+the public rewrite and the disposition of its owners. On aarch64 the
+callback-error case took 22 seconds with that check. The comparison
+without it was still constructing the model after nine minutes.
+[Kani harnesses](../proof/response_owners.rs)
+
 ### Derivation and tool choice
 
 Verus can compile a supported pure specification to Rust with

@@ -187,11 +187,14 @@ proof_trait! {
         type Raw: ObjectRow;
         fn sections(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<&'a [Self::Raw], Self::Error>) {
             requires self.ready(old(state)), old(state).terminal() is None,
+                old(state).calls() == seq![(0u64,64u64)],
             ensures self.ready(final(state)), r matches Ok(rows) ==> 64 * rows.len() <= u64::MAX,
                 step_refines(self.section_rows(), map_ok(r, |rows:&[Self::Raw]| rows@), old(state), final(state), |e| Self::read_failure(e)),
         }
         fn name_index(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<usize, Self::Error>) {
             requires self.ready(old(state)), old(state).terminal() is None,
+                old(state).calls() == seq![(0u64,64u64)] + self.section_rows().1,
+                self.section_rows().0 matches Ok(rows) && rows.len() > 0,
             ensures self.ready(final(state)),
                 step_refines(self.index(), r, old(state), final(state), |e| Self::read_failure(e)),
         }
@@ -351,6 +354,7 @@ pub(super) open spec fn inspection<'a, S: Source<'a>>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => requires source.ready(old(state)), old(state).terminal() is None,
+    old(state).calls() == seq![(0u64,64u64)],
     ensures source.ready(final(state)),
         final(state).terminal() is Some ==> old(state).calls().len() < final(state).calls().len(),
         refines(inspection(source,header,old(state).calls()),map_ok(r, |t| table_values(t)),final(state).calls(),final(state).terminal(),|e| S::read_failure(e)),

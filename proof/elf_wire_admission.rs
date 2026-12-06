@@ -307,6 +307,8 @@ impl<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator> wire::Rea
         &&& cache.image == self.image()
         &&& cache::owns(self.slots@,cache)
         &&& forall|i:int| 0 <= i < state.calls@.len() ==> allowed.contains(#[trigger] state.calls@[i])
+        &&& cache.keys.no_duplicates() && cache.keys.to_set().subset_of(allowed)
+        &&& loads.len() <= allowed.len()
         &&& cache.keys == history::retained(self.image().len(),state.calls@,state.error@ is Some)
         &&& state.error@ is Some ==> history::may_fail(self.image().len(),state.calls@)
         &&& loaded(self.origin@,state.io,loads,state.error@)
@@ -337,10 +339,7 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
         let ghost kept = before.cache@@.keys;
         let ghost in_bounds = at + n <= self.size();
         let ghost fetch = in_bounds && n > 0 && cache::misses(kept,kept.len() as int,at,n);
-        proof {
-            history::bounded_prefix(self.image().len(),allowed@,before.calls@,false);
-            if fetch { history::room(kept,allowed@,at,n); }
-        }
+        proof { if fetch { history::room(kept,allowed@,at,n); } }
         let load = |io: &mut (D,A), p: u64, count: u64| -> (r: Result<Vec<u8>,ReadFailure>)
             requires exact::compatible(old(io).0,old(io).1), p + count <= u64::MAX,
                 p + count <= old(io).0.image().len(),
@@ -365,6 +364,10 @@ impl<'a,C: Slot,R: Image<'a>,D: exact::Reader,A: exact::Allocator> Slices<'a> fo
                 assert(loaded(self.origin@,before.io,kept,None));
                 assert(exact::exact_effect(before.io,state.io,next_loads.last(),pending));
                 assert(loaded(self.origin@,state.io,next_loads,pending));
+                if pending.is_none() {
+                    assert(next_kept =~= kept.push((at,n)));
+                    assert(next_kept.to_set() =~= kept.to_set().insert((at,n)));
+                }
             }
             assert(pending.is_some() ==> fetch);
             assert(pending.is_none() ==> reply.is_ok() == in_bounds);
@@ -421,7 +424,6 @@ fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator,
                 wire::prove_from_image(data,h.source.header,h.declared,t);
             }
         }
-        history::bounded_prefix(data.image().len(),allowed(data),state.calls@,state.error@ is Some);
     }
     let ghost observed = tables;
     let plan = editor::prepare(&*io,name,tables);

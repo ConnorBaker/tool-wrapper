@@ -111,10 +111,11 @@ fn case<const KEEP_FIRST: bool, const DECISION: u8>() -> usize {
     assert_eq!(Arc::into_inner(second).unwrap().into_raw_fd(), slot + 1);
     handed_over
 }
-// Separate outcomes keep CBMC from merging unrelated Vec and Arc allocations.
+// Separate outcomes keep CBMC from merging unrelated allocations. The
+// traversal stub fails the proof if either ordinary argument needs a path.
 macro_rules! check_owners {
-    ($($(#[$attr:meta])* $name:ident: $keep:literal, $decision:ident, $count:literal, $witness:literal;)*) => {$(
-        $(#[$attr])*
+    ($($name:ident: $keep:literal, $decision:ident, $count:literal, $witness:literal;)*) => {$(
+        #[kani::stub(crate::response::paths::walk, crate::response::paths::no_includes)]
         #[kani::proof]
         #[kani::unwind(3)]
         fn $name() {
@@ -129,9 +130,7 @@ check_owners! {
     public_rewrite_owners_both: false, PAIR, 2, "both callback owners reach PreparedArgs";
     public_rewrite_owners_break: true, BREAK, 0, "break releases a previously accepted owner";
     public_rewrite_owners_callback_error: true, ERROR, 0, "callback error releases a previously accepted owner";
-    #[kani::stub(crate::response::paths::walk, crate::response::paths::no_includes)]
     public_rewrite_owners_validation_error: true, INVALID, 0, "validation error releases accepted owners";
-    #[kani::stub(crate::response::paths::walk, crate::response::paths::no_includes)]
     public_rewrite_owners_first: true, UNCHANGED, 1, "only the first owner reaches PreparedArgs";
     public_rewrite_owners_second: false, REPLACED, 1, "only the second owner reaches PreparedArgs";
 }
