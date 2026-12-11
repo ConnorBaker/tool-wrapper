@@ -223,22 +223,28 @@ and C-string contracts, and the kernel's effects on the namespace and
 stable storage. [Native syscall refinement](../proof/native_commit.rs)
 · [Pinned branches](../nix/native-commit.nix) · [Producer fixture](../nix/tests/producer_effects.py)
 
-The source-linked publication metadata proof covers arbitrary NUL-free
-pathname bytes on both Rustix raw ABIs. It checks the initial
-`newfstatat` with the resolved path and `AT_FDCWD`, and the final
-`newfstatat` with the basename and the parent open's returned descriptor.
-Both use `AT_SYMLINK_NOFOLLOW`, classify the original mode and distinguish
-only `ENOENT` as absence. Staged descriptor and pathname checks use the
-same native metadata and entry conversion as direct editing. The shared
-driver's operand law and these native event contracts place the terminal
-parent-open result, the destination check, any rename, and every returning
-directory-sync attempt on one descriptor. Incorrectly using the working
-directory for the final check fails verification. The recurrence of the
-same number denotes the same directory under the live descriptor premise.
-Stable staged pathname binding through rename and the namespace and
-durability effects of Linux syscalls remain environmental assumptions.
-[Native metadata checks](../proof/native_publication_io.rs) · [Source binding](../nix/native-commit.nix)
-· [Symlink recheck regression](../src/output/tests.rs)
+The concrete pending publication and producer entries derive publication
+events from contiguous spans of the same Linux history. The staged open supplies the
+original path and read/write, no-follow, no-ctty, nonblocking, close-on-exec
+and large-file flags. Removing the no-follow flag from the production
+staged open fails its syscall-history postcondition. Descriptor stat and
+the staged pathname recheck derive their metadata from the shared Linux reply. Artifact admission
+observes fstat and F_GETFL on that same descriptor and authorizes the
+returning editor only for the accepted initial length. The trace records
+where its own operations finish and the caller's editor starts.
+
+The post-edit source-linked checks use the basename and the parent open's
+returned descriptor. The final no-follow stat classifies the original
+mode and distinguishes only ENOENT as absence. The exact operands
+connect the terminal parent-open result, the final destination check, any
+rename and every directory-sync attempt to the same live descriptor.
+Embedded NUL in a requested path gives EINVAL at C-string conversion
+before any syscall for that step. The pathname must keep identifying the
+edited inode through rename. Linux supplies descriptor identity and
+effects on the namespace and stable storage. Rust owns implicit local
+File destruction. The callback supplies its own behavior after admission.
+[Public entry](../proof/public_publication.rs) · [Native trace refinement](../proof/native_publication_io.rs)
+· [Source binding](../nix/native-commit.nix) · [Symlink recheck regression](../src/output/tests.rs)
 
 The direct adapter shares one output-entry conversion with staged publication.
 Kani checks the exact no-follow lookup, read/write nonblocking close-on-exec

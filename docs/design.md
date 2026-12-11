@@ -437,7 +437,10 @@ sync uses that directory. A confirmed rename establishes visibility. A sync
 acknowledges durability only when it succeeds after the rename and uses
 the same open directory. The inference depends on that order and identity,
 even if the history includes other operations. Preparation failure ends
-the trace before the editor runs.
+the trace before the editor runs. The public publication report follows from
+the native receipts in invocation order. An operation can contribute several
+syscall replies, one returning callback, or a pathname conversion error
+before Linux receives a request.
 [Composition](../proof/lib.rs)
 
 The Linux implementation needs evidence for these transitions. It edits and

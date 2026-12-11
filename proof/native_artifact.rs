@@ -57,7 +57,7 @@ fn size_error<T>(_: T) -> (e: Error)
     ensures e == Error::InvalidSize,
 { Error::InvalidSize }
 
-fn admission_error(rejection: admission::Rejection<Error>) -> (e: Error)
+pub(crate) fn admission_error(rejection: admission::Rejection<Error>) -> (e: Error)
     ensures e == rejected(rejection),
 {
     match rejection {
@@ -68,7 +68,7 @@ fn admission_error(rejection: admission::Rejection<Error>) -> (e: Error)
     }
 }
 
-spec fn rejected(rejection: admission::Rejection<Error>) -> Error {
+pub(crate) open spec fn rejected(rejection: admission::Rejection<Error>) -> Error {
     match rejection {
         admission::Rejection::Io(error) => error,
         admission::Rejection::NotRegular => Error::NotRegular,

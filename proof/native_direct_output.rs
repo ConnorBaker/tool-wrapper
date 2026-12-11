@@ -95,15 +95,21 @@ pub(super) fn fstat<I:PathIo>(io:&mut I, abi:Abi, file:&File) -> (r:Result<Stat,
 
 type PathReply = Result<Option<Entry>,i32>;
 
-pub(super) open spec fn entry_of(entry: Entry, stat: Stat) -> bool {
-    entry.regular == (stat.mode & 0xf000 == 0x8000)
-        && entry.links == stat.links
-        && entry.version == (Version {
+pub(super) open spec fn entry_value(stat: Stat) -> Entry {
+    Entry {
+        regular: stat.mode & 0xf000 == 0x8000,
+        links: stat.links,
+        version: Version {
             identity: (stat.dev,stat.ino),
             size: stat.size,
             modified: (stat.modified.0, stat.modified.1 as i64),
             changed: (stat.changed.0, stat.changed.1 as i64),
-        })
+        },
+    }
+}
+
+pub(super) open spec fn entry_of(entry: Entry, stat: Stat) -> bool {
+    entry == entry_value(stat)
 }
 
 pub(super) fn regular_mode(st_mode:u32) -> (r:bool)
@@ -223,7 +229,7 @@ fn lookup<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:PathReply)
     pinned!("direct-lookup.rs")
 }
 
-spec fn direct_open(abi: Abi, path: Seq<u8>) -> Call {
+pub(super) open spec fn direct_open(abi: Abi, path: Seq<u8>) -> Call {
     if matches!(abi, Abi::Arm) { Call::Open(56,Some(-100i32),path,0o2504402,0) }
     else { Call::Open(2,None,path,0o2504402,0) }
 }

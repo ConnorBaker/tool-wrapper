@@ -28,12 +28,13 @@ pub(super) enum Call {
     Rename(u32, i32, Seq<u8>, i32, Seq<u8>, Option<u32>),
     Sync(u32, i32),
     StatFd(u32, i32),
+    StatusFlags(u32,i32,u32),
     StatAt(u32, i32, Seq<u8>, u32),
     Unlink(u32, i32, Seq<u8>, u32),
     Close(u32, i32),
 }
 
-pub(super) enum Reply { Opened(i32), Done, Error(i32), Metadata(Stat) }
+pub(super) enum Reply { Opened(i32), Done, Error(i32), Metadata(Stat), Flags(u32) }
 
 pub(super) open spec fn fd_reply(r: Result<i32,i32>) -> Reply {
     match r { Ok(fd) => Reply::Opened(fd), Err(e) => Reply::Error(e) }
@@ -51,7 +52,7 @@ pub(super) open spec fn unit_word(raw: i64) -> Reply {
     if raw < 0 { Reply::Error((-(raw as int)) as i32) } else { Reply::Done }
 }
 
-fn errno(raw: i64) -> (r: i32)
+pub(super) fn errno(raw: i64) -> (r: i32)
     requires -4095 <= raw < 0,
     ensures r == -(raw as int),
 {
@@ -256,7 +257,7 @@ pub(super) fn open_nonblocking<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u3
     pinned!("nonblocking.rs")
 }
 
-fn parent<I:Linux>(io:&mut I, abi:Abi, directory_path:&[u8]) -> (r:Result<File,i32>)
+pub(super) fn parent<I:Linux>(io:&mut I, abi:Abi, directory_path:&[u8]) -> (r:Result<File,i32>)
     requires !directory_path@.contains(0u8),
     ensures finished(directory(abi,directory_path@),old(io).history(),final(io).history(),match r {
         Ok(file) => Reply::Opened(file.descriptor), Err(e) => Reply::Error(e),
@@ -298,7 +299,7 @@ fn sync_all<I:Linux>(io:&mut I, abi:Abi, file:&File) -> (r:Result<(),i32>)
     pinned!("sync-all.rs")
 }
 
-fn sync<I:Linux>(io:&mut I, abi:Abi, file:&File) -> (r:Result<(),i32>)
+pub(super) fn sync<I:Linux>(io:&mut I, abi:Abi, file:&File) -> (r:Result<(),i32>)
     ensures finished(sync_call(abi,file.descriptor),old(io).history(),final(io).history(),unit_reply(r)),
 {
     pinned!("adapter-sync.rs")
@@ -343,7 +344,7 @@ fn renameat_with<I:Linux>(io:&mut I, abi:Abi, old_dirfd:i32, old_path:&[u8],
     pinned!("rustix-exclusive.rs")
 }
 
-fn rename<I:Linux>(io:&mut I, abi:Abi, from:&[u8], parent:&File, name:&[u8], exclusive:bool)
+pub(super) fn rename<I:Linux>(io:&mut I, abi:Abi, from:&[u8], parent:&File, name:&[u8], exclusive:bool)
     -> (r:Result<(),i32>)
     requires !from@.contains(0u8), !name@.contains(0u8),
     ensures final(io).history() == old(io).history().push(

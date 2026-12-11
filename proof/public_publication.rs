@@ -1,5 +1,8 @@
 //! The public result and retained owner use the reservation and publication laws.
 
+use crate::native_artifact::Error;
+use crate::native_commit::File;
+use crate::native_publication_io::{Editor, Native, NativeIo, NativePath};
 use crate::publication::{
     Publication, PublicationError, PublicationOperation, PublicationPath, PublishOutcome,
     UnpublishedCause,
@@ -64,6 +67,26 @@ impl<P:PublicationPath> Pending<P> {
     }
 }
 
+impl<P:NativePath> Pending<P> {
+    fn publish_native<I:NativeIo,C:Editor<Io=I>,L:native_reservation::Linux>(
+        self, fs:&mut Native<I,P,C>, cleanup:&mut L, edit:C,
+    ) -> (r:Returned<Error>)
+        requires old(fs).events().len() == 0, !self.0._directory.disable_cleanup,
+        ensures publication::finished(final(fs).events(),self.0.staged,self.0.destination,self.0.mode,edit,r),
+            publication::commit_operands(final(fs).events(),self.0.staged,self.0.destination,self.0.mode),
+            final(fs).native_receipts(), final(fs).native_commit(self.0.staged,self.0.destination,self.0.mode),
+            released::<L>(old(cleanup).effects(),final(cleanup).effects(),self.0._directory),
+    {
+        let ghost (staged,dest,mode) = (self.0.staged,self.0.destination,self.0.mode);
+        let report = self.publish::<File,C,Error,Native<I,P,C>,L>(fs,cleanup,edit);
+        proof {
+            fs.prove_native_receipts();
+            fs.prove_native_commit(staged,dest,mode);
+        }
+        report
+    }
+}
+
 fn drop_pending<P,L:native_reservation::Linux>(pending:Pending<P>,cleanup:&mut L)
     requires !pending.0._directory.disable_cleanup,
     ensures released::<L>(old(cleanup).effects(),final(cleanup).effects(),pending.0._directory),
@@ -124,6 +147,25 @@ fn tool_publish<A,P,R,G,B,C,H,S>(
     ensures produced(final(reservation),final(fs),final(tool),final(resources),destination@,command,edit,r),
 {
     pinned!("tool.rs")
+}
+
+fn tool_publish_native<A,P,I,C,R,G,B,S>(
+    reservation:&mut A, fs:&mut Native<I,P,C>, tool:&mut R, resources:&mut G,
+    destination:&[u8], command:B, edit:C,
+) -> (r:RunResult<Error>)
+    where A:reservation::Reservation<Path=P,Directory=TempDir,Error=Error>,
+        P:NativePath, I:NativeIo, C:Editor<Io=I>,
+        R:producer::Runner<Error=Error,Scratch=Option<S>>,
+        G:completion::Resources<(reservation::Reserved<P,TempDir>,C),Error=Error,Scratch=Option<S>>,
+        B:producer::Builder<P,Command=R::Command,Error=Error>,
+    requires old(reservation).events().len() == 0, old(fs).events().len() == 0,
+        old(tool).run() is None, old(resources).state() is Pending,
+    ensures produced(final(reservation),final(fs),final(tool),final(resources),destination@,command,edit,r),
+        final(fs).events().len() > 0 ==> final(fs).native_receipts(),
+{
+    let report = tool_publish(reservation,fs,tool,resources,destination,command,edit);
+    proof { if fs.events().len() > 0 { fs.prove_native_receipts(); } }
+    report
 }
 
 enum Fragment<E> { Text(Seq<char>), Cause(E) }

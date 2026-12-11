@@ -109,6 +109,14 @@ runCommand "native-publication-commit" { } ''
   }
   decode '185p;195,198p' > "$out/decode-fd.rs"
   decode '214p;224,229p' > "$out/decode-unit.rs"
+  block '120p;123,126p' "$reader" | sed \
+    -e 's/raw.is_in_range(-4095..0)/raw < 0/' \
+    -e 's/Err(unsafe { Errno(raw.decode_error_code()) })/Err(Error::Os(errno(raw)))/' \
+    -e 's/Ok(raw.decode_c_uint())/Ok(raw as u32)/' > "$out/decode-status-flags.rs"
+  grep -Fxq '    backend::fs::syscalls::fcntl_getfl(fd.as_fd())' fs/fcntl.rs
+  grep -Fxq '        ret_c_uint(syscall_readonly!(__NR_fcntl, fd, c_uint(F_GETFL))).map(OFlags::from_bits_retain)' backend/linux_raw/fs/syscalls.rs
+  grep -Fxq '        Err(_) => Err(io::Errno::INVAL),' path/arg.rs
+  grep -Fxq '        f(&CString::new(bytes).map_err(|_cstr_err| io::Errno::INVAL)?)' path/arg.rs
   # Unix Arg supplies a C string preserving the admitted NUL-free bytes.
   sed -n '47p' fs/abs.rs | sed 's/path.into_with_c_str(|path| backend::fs::syscalls::open(path, flags, mode))/linux_open(abi, path, flags, mode)/' > "$out/rustix-open.rs"
   {
@@ -250,6 +258,36 @@ runCommand "native-publication-commit" { } ''
     's/regular_at(CWD, path)/regular_at(io, abi, cwd, path)/' > "$out/publication-initial.rs"
   fragment '^    fn lookup[(].*Lookup<Entry,' "$output" | sed \
     's/Entry::at(path)/entry_at(io, abi, path)/' > "$out/publication-staged-entry.rs"
+  fragment '^    fn open[(].*File>' "$output" | sed \
+    -e 's/open_nonblocking(path, /open_nonblocking(io, abi, path, /' \
+    -e 's/OFlags::RDWR/rdwr/;s/OFlags::NOFOLLOW/nofollow/;s/OFlags::NOCTTY/noctty/' > "$out/publication-staged-open.rs"
+  fragment '^    fn edit[(].*Editor' "$output" | sed \
+    's/Artifact::edit_checked(file, size, edit)/checked_edit(io, abi, file, size, edit, \&mut called)/' > "$out/publication-edit.rs"
+  artifact="$(dirname "$output")/artifact.rs"
+  {
+    echo '{'
+    fragment '^    fn metadata[(]' "$artifact" | sed \
+      -e 's/fstat(file)?/stat?/' \
+      -e 's/matches!(/regular_mode(/; /FileType::RegularFile/d; s/FileType::from_raw_mode(metadata.st_mode),/metadata.mode/;s/metadata.st_size as u64/metadata.size/'
+    echo '}'
+  } > "$out/publication-artifact-metadata.rs"
+  {
+    echo '{'
+    fragment '^fn appends[(]' "$artifact" | sed \
+      -e 's/fcntl_getfl(file)/status_flags(io, abi, file)/;s/flags.contains(OFlags::APPEND)/flags \& APPEND != 0/;s/Err(error.into())/Err(error)/'
+    echo '}'
+  } > "$out/publication-artifact-appends.rs"
+  admission="$(dirname "$artifact")/artifact/admission.rs"
+  {
+    echo '{'
+    awk '/^pub\(super\) fn edit_checked</,/^}/' "$admission" |
+      sed '1,/^) -> Result<R, Rejection<E>> {/d;$d' |
+      sed -e '/^    proof_decl!/d; /^    proof! {/,/^    }/d' \
+        -e 's/admit(io, file, Some(expected))/admit_native(io, abi, file, expected).map_err(admission_error)/' \
+        -e '/^    let reply =/i\proof! { *called = Ghost(Some(io.kernel.history().len() as int)); }' \
+        -e 's/io.invoke(file, size, editor)/editor.invoke(\&mut io.kernel, file, size)/'
+    echo '}'
+  } > "$out/publication-checked-edit.rs"
   fragment '^    fn stat[(]' "$output" | sed \
     's/Entry::from_file(file)/entry_from_file(io, abi, file)/' > "$out/publication-staged-stat.rs"
   awk '/^    fn parent\(&mut self, directory:/,/^    }/' "$output" | sed '1d;$d' | sed \
