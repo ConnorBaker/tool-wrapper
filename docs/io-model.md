@@ -569,6 +569,30 @@ preserves the recursive removal error and permits a partially removed tree.
 Ordinary drop runs the same procedure and attempts a diagnostic only for a
 failed removal. [Release law and driver](../src/scratch/cleanup.rs)
 
+### Directory streams during recursive removal
+
+Each recursive level first obtains its own directory descriptor. A failed
+open acquires no owner. The level borrows that exact slot for `fdopendir`.
+On failure, it samples the error before dropping its raw owner. On success,
+the live stream inherits ownership of that same slot and exposes its number
+as the base for child operations. A child call borrows that base throughout
+the call and leaves the enclosing level live.
+
+A returned entry owns a copy of its NUL-terminated name. The level consumes
+that copy as one relative component. The copy and a reference to the same
+stream remain live until the child action returns. A later directory read may
+reuse libc's buffer. It cannot change the name passed to the child. Dot and
+dot-dot entries have no action.
+
+Each returning exit from the child loop consumes its iterator and any
+retained entry. Dropping the last stream owner attempts one `closedir` on
+the original slot. The exhausted stream closes before the final removal
+of its own name through its parent. A child read or action error closes
+the same stream before the error returns. The Rust destructor accepts
+success and an interrupted close. A different close error can panic after
+the release attempt. Finite enumeration and returning native operations
+are progress premises. [Stream proof inventory](./verification.md#recursive-directory-stream-ownership)
+
 ## Publication
 
 A trailing slash or a final `.` or `..` component requires a directory.

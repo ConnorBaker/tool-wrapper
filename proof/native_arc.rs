@@ -86,6 +86,7 @@ impl Strong {
         requires 0 < old(self).count < usize::MAX, old(self).table@.contains_key(old(self).slot),
         ensures final(self).count == old(self).count + 1, final(self).slot == old(self).slot,
             final(self).table@ == old(self).table@,
+            final(self).acquired@ == old(self).acquired@,
             if old(self).count <= isize::MAX as usize { r == CloneReply::Retained(old(self).slot) } else { r is Abort },
     { include!(concat!(env!("NATIVE_ARC"), "/clone.rs")) }
 
@@ -129,6 +130,22 @@ impl Strong {
             i += 1;
         }
     }
+}
+
+// The ReadDir loop admits an entry only while its iterator holds the first
+// occurrence. Ending that entry scope restores the same one-owner invariant.
+pub(super) fn release_serial_owner(slot: u32, original: Ghost<DescriptorTable>)
+    -> (table: Ghost<DescriptorTable>)
+    requires original@.contains_key(slot),
+    ensures table@ == original@.remove(slot),
+{
+    let mut holder = Strong::new(slot, original);
+    let r = holder.duplicate();
+    assert(r == CloneReply::Retained(slot));
+    holder.release();
+    assert(holder.count == 1 && holder.table@ == original@);
+    holder.release();
+    holder.table
 }
 
 spec fn strong<F: OpenFile>(owners: Seq<Arc<F>>, slot: u32) -> nat {

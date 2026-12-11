@@ -524,6 +524,51 @@ and distinguish staged unlink from rollback by retaining a read handle to
 the edited inode. [TempDir adapter](../proof/native_reservation.rs) ·
 [Direct fixture](../src/files.rs) · [Staging fixture](../src/output/tests.rs)
 
+### Recursive directory stream ownership
+
+The [directory stream law](./io-model.md#directory-streams-during-recursive-removal)
+adds an ordered descriptor projection to the [recursive traversal](../proof/scratch_tree.rs).
+A returning frame restores its incoming descriptor table. After successful
+admission its child frames preserve the live parent slot. The frame drops
+its stream before returning a read or child-action error, or before the
+final parent-relative `AT_REMOVEDIR` on exhaustion. Reusing a numeric slot
+from an earlier completed sibling is allowed. Admission failure preserves
+the sampled error and closes the raw owner. A different relative descriptor,
+a truncated terminating NUL or rejecting interrupted close fails the
+corresponding executable postcondition.
+[Verus refinement](../proof/native_dirstream.rs) · [Pinned sources](../nix/native-dirstream.nix)
+
+The pinned Rust iterator holds one `Arc<InnerReadDir>` and copies each
+entry's C name, including its terminal NUL, into an independently owned
+buffer. The loop-local entry retains a sibling Arc and the owned name
+through the relative child operation. Its drop reestablishes the one-owner
+invariant before the next read. Dropping the iterator then releases the last
+strong occurrence. Loop scopes, initialized field drops and the contained
+`DirStream` destructor use Rust's drop semantics.
+[Strong occurrence proof](../proof/native_arc.rs) ·
+[Rust iterator scopes](https://doc.rust-lang.org/reference/expressions/loop-expr.html#iterator-loops) ·
+[Rust drop scopes](https://doc.rust-lang.org/reference/destructors.html#drop-scopes)
+
+The source boundary covers GNU and musl on aarch64 and x86_64. Both
+`fdopendir` variants retain the input slot on failure and adopt the same
+slot on success. GNU can report a failed close-on-exec flag update during
+admission. musl issues the flag update and ignores its result. The original
+Rust open requests close-on-exec. Both libcs can reuse their record buffer
+on the next read and translate a kernel `getdents64` `ENOENT` to exhaustion.
+Both free the stream and issue one close of its original slot. musl maps a
+kernel close `EINTR` to success. Rust also accepts a libc-level `EINTR`.
+Another reported close error causes Rust to panic after the attempt and
+precludes that frame's final removal. The proof tracks returning traversal
+and this local panic boundary. It assumes returning native operations,
+valid libc allocation and record initialization, thread-local errno, and
+stable ownership of live descriptor slots. Linux supplies successful-open
+identity, valid directory records and release of the still-owned slot on
+close, including interrupted close. Cancellation from foreign threads,
+allocator abort and ancestor effects after a panic require their separate
+runtime contracts.
+[Linux directory records](https://man7.org/linux/man-pages/man2/getdents.2.html) ·
+[Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
+
 ### Strong owner lifetime
 
 The [strong occurrence law](./io-model.md#strong-owner-occurrences) uses the
