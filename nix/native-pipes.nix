@@ -32,9 +32,10 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   # returned endpoint is moved into each parent and child field.
   {
     echo '{'
-    sed -n '28,29p' sys/pipe/unix.rs | sed \
-      -e 's/cvt(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC))/let (fd0, fd1) = io.pipe2(524288)/' \
-      -e 's/Pipe::from_raw_fd(fds\[\([01]\)\])/fd\1/g'
+    sed -n '9p;28,29p' sys/pipe/unix.rs | sed \
+      -e 's/cvt(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC))/allocate_pipe(io, \&mut fds, O_CLOEXEC)/' \
+      -e 's/Pipe::from_raw_fd(fds\[0\])/pipe_endpoint(io,fds[0],false)/g' \
+      -e 's/Pipe::from_raw_fd(fds\[1\])/pipe_endpoint(io,fds[1],true)/g'
     echo '}'
   } > "$out/pipe.rs"
 
@@ -199,7 +200,19 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     sha256sum --check <<'HASHES'
   ada3215946a79da13834950cdacab667c0bffdbb6bd7fbbb348bd0bf82fe2c88  src/fcntl/open.c
   4f9158fa2a76d09d5e51c432c47f3ea67eb5ded62b3964cb277791a4997b79c8  src/internal/syscall.h
+  4eed462d9419cbaedeea23869fc24cd764ea5cdca6a219ad111a0c35a9a5d919  src/unistd/pipe2.c
   HASHES
+    grep -Eq '^#define __NR_pipe2[[:blank:]]+59$' arch/aarch64/bits/syscall.h.in
+    grep -Eq '^#define __NR_pipe2[[:blank:]]+293$' arch/x86_64/bits/syscall.h.in
+    grep -Eq '^#define ENOSYS[[:blank:]]+38$' arch/generic/bits/errno.h
+    {
+      echo '{'
+      sed -n '8,10p' src/unistd/pipe2.c | sed \
+        -e 's/if (!flag) return pipe(fd);/proof! { assert(flags != 0); }/' \
+        -e 's/int ret = __syscall(SYS_pipe2, fd, flag);/let raw = io.raw_pipe2(opcode,flags,fds);/' \
+        -e 's/if (ret != -ENOSYS) return __syscall_ret(ret);/proof! { assert(raw != -38); } raw/'
+      echo '}'
+    } > "$out/musl-pipe.rs"
     # The 64-bit syscall gate lowers open to openat where SYS_open is absent.
     grep -Fxq '#define __sys_open_cp3(x,pn,fl,mo) __syscall_cp3(SYS_open, pn, (fl)|O_LARGEFILE, mo)' src/internal/syscall.h
     grep -Fxq '#define __sys_open_cp3(x,pn,fl,mo) __syscall_cp4(SYS_openat, AT_FDCWD, pn, (fl)|O_LARGEFILE, mo)' src/internal/syscall.h
@@ -228,6 +241,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     tar --use-compress-program=${xz.bin}/bin/xz -xf ${gnuSrc} --strip-components=1 --wildcards \
       '*/io/fcntl.h' '*/nptl/cancellation.c' '*/sysdeps/unix/sysdep.h' \
       '*/sysdeps/unix/sysv/linux/open64.c' '*/sysdeps/unix/sysv/linux/sysdep.h' \
+      '*/sysdeps/unix/sysv/linux/syscalls.list' \
       '*/sysdeps/unix/sysv/linux/bits/fcntl-linux.h' \
       '*/sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h' '*/sysdeps/unix/sysv/linux/x86/bits/fcntl.h'
     sha256sum --check <<'HASHES'
@@ -236,10 +250,13 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   386a679967870ed6dbec6fff5b0120d1b865a6e422575792b6eee374e8b873da  sysdeps/unix/sysdep.h
   5340aa674a446f71e94d22382179e2b42687096ba0fa842ebb37fdcc3abfe0bc  sysdeps/unix/sysv/linux/open64.c
   8f16f3485c532be1030c90a86770d19dcf74674d4480e2348b274b1ef3174c83  sysdeps/unix/sysv/linux/sysdep.h
+  03f686b820b2bff6b4e19ca0463267148ab2e49386ea58abca6dc7fcd0725660  sysdeps/unix/sysv/linux/syscalls.list
   33ca5fffcf66a26c3c115c82ef3458f0147c86a4c6932645839d800a657222a3  sysdeps/unix/sysv/linux/bits/fcntl-linux.h
   fdfba4a3e1d7f6ce33fcab50a6c2ef80917a1c1bbd97f22deadfb697defe477d  sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h
   385d7a9118790e783bb2c6273602faca25ffe71046606d1e3afbe19d5d67d4a8  sysdeps/unix/sysv/linux/x86/bits/fcntl.h
   HASHES
+    sed -n -E 's/^pipe2[[:blank:]]+-[[:blank:]]+pipe2[[:blank:]]+i:fi[[:blank:]]+__pipe2[[:blank:]]+pipe2$/io.raw_pipe2(opcode,flags,fds)/p' \
+      sysdeps/unix/sysv/linux/syscalls.list > "$out/gnu-pipe.rs"
     for arch in aarch64 x86; do
       grep -Eq '^# *define __O_LARGEFILE[[:blank:]]+0$' "sysdeps/unix/sysv/linux/$arch/bits/fcntl.h"
     done
@@ -337,6 +354,8 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     uapi=${vendor}/linux-raw-sys-0.12.1/src/$arch/general.rs
     grep -Fxq 'pub const O_PATH: u32 = 2097152;' "$uapi"
     grep -Fxq 'pub const O_CLOEXEC: u32 = 524288;' "$uapi"
+    case "$arch" in aarch64) pipe2=59;; x86_64) pipe2=293;; esac
+    grep -Fxq "pub const __NR_pipe2: u32 = $pipe2;" "$uapi"
   done
   grep -Fxq '    protect(&mut Native, command, 0)' "$guard"
   grep -Fxq '        command.spawn()' "$guard"
@@ -379,7 +398,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     sed -n '/^    fn pid(/,/^    }/p' | sed '1d;$d' | \
     sed 's/Pid::from_child(\&self.handle).as_raw_pid()/pid(\&self.handle)/' > "$out/pid.rs"
 
-  for f in pipe stdio setup start spawn-success child close Stdin Stdout Stderr spawn adapter release-child admit pid reserve-stdio release-stdio guard-owner-check guard-ub-check scope-drop child-fd dup-cvt dup-retry remap duplicate null-path null-options null-read null-write null-access null-create null-open null-constants null-retry open-cvt musl-open gnu-open gnu-open-return; do
+  for f in pipe musl-pipe gnu-pipe stdio setup start spawn-success child close Stdin Stdout Stderr spawn adapter release-child admit pid reserve-stdio release-stdio guard-owner-check guard-ub-check scope-drop child-fd dup-cvt dup-retry remap duplicate null-path null-options null-read null-write null-access null-create null-open null-constants null-retry open-cvt musl-open gnu-open gnu-open-return; do
     test -s "$out/$f.rs"
   done
 ''

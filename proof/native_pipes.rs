@@ -9,8 +9,8 @@ use super::inheritance::{
 };
 use super::launch_channel;
 use super::native_commit::{
-    Abi, Call, Reply, arm, extend as append_reply, fd_word, finished as open_finished,
-    interrupted as open_interrupted, musl_return, x86,
+    self, Abi, Call, Reply, arm, current_slots, extend as append_reply, fd_word,
+    finished as open_finished, interrupted as open_interrupted, musl_return, x86,
 };
 use super::native_fcntl::Target as OpenTarget;
 use super::native_stdio_guard::{self as low, Holder, PipeHistory};
@@ -324,6 +324,40 @@ spec fn open_reply<K: Linux>(result: Result<FileDesc,K::Error>) -> Reply {
     match result { Ok(fd) => Reply::Opened(fd.slot), Err(error) => Reply::Error(K::raw_errno(error)) }
 }
 
+spec fn pipe_call(target: OpenTarget, flags:i32) -> Call {
+    Call::Pipe2(if target.abi() is Arm { 59 } else { 293 },flags)
+}
+
+spec fn pipe_reply(fds:[i32;2], raw:i64) -> Reply {
+    if raw == 0 { Reply::PipeEnds(fds@[0],fds@[1]) } else { native_commit::unit_word(raw) }
+}
+
+spec fn pipe_effect<K: low::Linux>(before:&K, after:&K, reply:Reply) -> bool {
+    let old_slots = current_slots(before);
+    let new_slots = current_slots(after);
+    &&& after.pipe_history().closed_input == before.pipe_history().closed_input
+    &&& after.pipe_history().launches == before.pipe_history().launches
+    &&& match reply {
+        Reply::PipeEnds(rd,wr) => {
+            let read = new_slots[rd as u32];
+            let write = new_slots[wr as u32];
+            let object = after.pipe_history().allocated.last();
+            &&& rd >= 0 && wr >= 0 && rd != wr
+            &&& !old_slots.contains_key(rd as u32) && !old_slots.contains_key(wr as u32)
+            &&& read.descriptor.close_on_exec && write.descriptor.close_on_exec
+            &&& read.directory is None && write.directory is None
+            &&& read.descriptor.description != write.descriptor.description
+            &&& forall|i:u32| #[trigger] old_slots.contains_key(i) ==>
+                old_slots[i].descriptor.description != read.descriptor.description
+                && old_slots[i].descriptor.description != write.descriptor.description
+            &&& new_slots == old_slots.insert(rd as u32,read).insert(wr as u32,write)
+            &&& !before.pipe_history().allocated.contains(object)
+            &&& after.pipe_history().allocated == before.pipe_history().allocated.push(object)
+        },
+        _ => new_slots == old_slots && after.pipe_history().allocated == before.pipe_history().allocated,
+    }
+}
+
 trait Linux: low::Linux {
     type EnvMap: supervised_command::Ordered;
     fn changed_path_search(&self, command: &Command) -> bool;
@@ -336,19 +370,15 @@ trait Linux: low::Linux {
     fn from_raw_error(&self, errno: i32) -> (r: Self::Error)
         ensures Self::raw_errno(r) == errno;
 
-    fn pipe2(&mut self, flags: i32) -> (r: Result<(FileDesc,FileDesc),Self::Error>)
+    fn raw_pipe2(&mut self, opcode:u32, flags:i32, fds:&mut [i32;2]) -> (raw:i64)
         requires flags == 524288,
-        ensures final(self).pipe_history().closed_input == old(self).pipe_history().closed_input,
-            final(self).pipe_history().launches == old(self).pipe_history().launches,
-            match r {
-                Ok((reader,writer)) => new_pair(reader,writer)
-                    && fresh(old(self).table(),Some(reader)) && fresh(old(self).table(),Some(writer))
-                    && final(self).table() == adopt(adopt(old(self).table(),Some(reader)),Some(writer))
-                    && !old(self).pipe_history().allocated.contains(reader.object@) &&
-                    final(self).pipe_history().allocated == old(self).pipe_history().allocated.push(reader.object@),
-                Err(_) => final(self).pipe_history().allocated == old(self).pipe_history().allocated
-                    && final(self).table() == old(self).table(),
-            };
+            Call::Pipe2(opcode,flags) == pipe_call(old(self).target(),flags),
+        ensures -4095 <= raw <= 0,
+            old(self).target() is Musl ==> raw != -38,
+            final(self).history() == old(self).history().push((
+                Call::Pipe2(opcode,flags),pipe_reply(*final(fds),raw))),
+            native_commit::carries_slots(old(self),final(self)),
+            pipe_effect(old(self),final(self),pipe_reply(*final(fds),raw));
 
     fn fcntl_duplicate(&mut self, source: i32, command: u32, minimum: i32, fd: &FileDesc)
         -> (r: Result<FileDesc,Self::Error>)
@@ -493,16 +523,84 @@ impl FileDesc {
 }
 
 #[verus_spec(r =>
-    ensures match r {
+    requires flags == O_CLOEXEC,
+    ensures native_commit::retains(old(io),final(io)),
+        if r is Ok {
+            let read = final(fds)@[0] as u32;
+            let write = final(fds)@[1] as u32;
+            final(io).table() == old(io).table()
+                .insert(read,current_slots(final(io))[read].descriptor)
+                .insert(write,current_slots(final(io))[write].descriptor)
+        } else { final(io).table() == old(io).table() },
+        final(io).history() == old(io).history().push((pipe_call(old(io).target(),flags),
+            if let Err(error) = r { Reply::Error(K::raw_errno(error)) }
+            else { Reply::PipeEnds(final(fds)@[0],final(fds)@[1]) })),
+        pipe_effect(old(io),final(io),final(io).history().last().1),
+)]
+fn allocate_pipe<K: Linux>(io:&mut K, fds:&mut [i32;2], flags:i32) -> Result<(),K::Error> {
+    proof_decl! { let ghost before = *io; }
+    let target = io.open_target();
+    let opcode = if matches!(target.architecture(),Abi::Arm) { 59 } else { 293 };
+    proof! { io.descriptor_cut(); }
+    let raw = match target {
+        OpenTarget::Gnu(_) => include!(concat!(env!("NATIVE_PIPES"), "/gnu-pipe.rs")),
+        OpenTarget::Musl(_) => include!(concat!(env!("NATIVE_PIPES"), "/musl-pipe.rs")),
+    };
+    proof! {
+        io.descriptor_cut();
+        if raw == 0 {
+            let read = fds@[0] as u32;
+            let write = fds@[1] as u32;
+            let slots = current_slots(io);
+            assert(io.table() =~= before.table().insert(read,slots[read].descriptor)
+                .insert(write,slots[write].descriptor));
+        }
+    }
+    let (value,error) = match target {
+        OpenTarget::Gnu(_) => gnu_return(raw),
+        OpenTarget::Musl(_) => musl_return(raw),
+    };
+    match cvt_open(value,error) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(io.from_raw_error(error)),
+    }
+}
+
+#[verus_spec(r =>
+    requires fd >= 0, current_slots(io).contains_key(fd as u32), io.pipe_history().allocated.len() > 0,
+    ensures r.slot == fd, r.writer == writer, r.object@ == io.pipe_history().allocated.last(),
+        r.description@ == current_slots(io)[fd as u32].descriptor.description,
+)]
+fn pipe_endpoint<K: Linux>(io:&K, fd:i32, writer:bool) -> FileDesc {
+    FileDesc {
+        slot: fd, writer,
+        object: verus_exec_expr!(Ghost(io.pipe_history().allocated.last())),
+        description: verus_exec_expr!(Ghost(current_slots(io)[fd as u32].descriptor.description)),
+    }
+}
+
+#[verus_spec(r =>
+    ensures native_commit::retains(old(io),final(io)),
+        final(io).history() == old(io).history().push((pipe_call(old(io).target(),O_CLOEXEC),
+            match r {
+                Ok((reader,writer)) => Reply::PipeEnds(reader.slot,writer.slot),
+                Err(error) => Reply::Error(K::raw_errno(error)),
+            })),
+        match r {
             Ok((reader,writer)) => new_pair(reader,writer)
                 && fresh(old(io).table(),Some(reader)) && fresh(old(io).table(),Some(writer))
                 && final(io).table() == adopt(adopt(old(io).table(),Some(reader)),Some(writer))
-                && final(io).pipe_history().allocated == old(io).pipe_history().allocated.push(reader.object@),
-            Err(_) => final(io).pipe_history().allocated == old(io).pipe_history().allocated && final(io).table() == old(io).table(),
+                && final(io).pipe_history().allocated == old(io).pipe_history().allocated.push(reader.object@)
+                && current_slots(final(io)) == current_slots(old(io))
+                    .insert(reader.slot as u32,current_slots(final(io))[reader.slot as u32])
+                    .insert(writer.slot as u32,current_slots(final(io))[writer.slot as u32]),
+            Err(_) => final(io).pipe_history().allocated == old(io).pipe_history().allocated
+                && final(io).table() == old(io).table() && current_slots(final(io)) == current_slots(old(io)),
         },
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
 )]
 fn pipe<K: Linux>(io: &mut K) -> Result<(FileDesc, FileDesc), K::Error> {
+    proof! { io.descriptor_cut(); }
     include!(concat!(env!("NATIVE_PIPES"), "/pipe.rs"))
 }
 
