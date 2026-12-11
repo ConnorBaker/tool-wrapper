@@ -22,7 +22,7 @@ installAdjacentWrapper() {
     fi
 
     # Keep the original public until the two final names can switch together.
-    if ! rm -f -- "$staged" || ! sync -- "${directory:-/}"; then
+    if ! unlink -- "$staged" || ! sync -- "${directory:-/}"; then
         rm -f -- "$vendor" || :
         return 1
     fi

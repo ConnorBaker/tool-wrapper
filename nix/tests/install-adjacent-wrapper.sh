@@ -61,7 +61,7 @@
 
     # Failure or SIGKILL at each boundary leaves the public name executable.
     # A failed final directory sync reports failure with the installed pair visible.
-    for fault in copy file-sync collision release-private lost-release before-exchange cleanup final-sync \
+    for fault in copy file-sync collision release-private absent-private lost-release before-exchange cleanup final-sync \
         kill-copy kill-reserve kill-exchange lost-allocation lost-reserve lost-exchange lost-final-sync; do (
         mkdir -- "$fault"
         cd -- "$fault"
@@ -103,16 +103,16 @@
             fi
             command sync "$@"
         }
+        unlink() {
+            if [[ $fault == release-private ]]; then return 18; fi
+            if [[ $fault == absent-private ]]; then command unlink -- "${!#}"; fi
+            after_call release unlink "$@"
+        }
         rm() {
             if [[ $fault == cleanup && ${!#} == ./.program-wrapped ]]; then return 17; fi
-            if [[ ${!#} == ./.tool-wrapper.* ]]; then
-                if [[ $fault == release-private ]]; then return 18; fi
-                after_call release rm "$@"
-            else
-                command rm "$@"
-            fi
+            command rm "$@"
         }
-        export -f mktemp install ln mv sync rm after_call
+        export -f mktemp install ln mv sync unlink rm after_call
         status=0
         bash -eu -c 'installAdjacentWrapper program "$1"' bash "$wrapper" || status=$?
         case $fault in

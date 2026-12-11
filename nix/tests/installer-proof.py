@@ -37,7 +37,7 @@ fi'''
         'install -m 0755 -- "$wrapper" "$staged"': "copy",
         'sync -- "$staged"': "sync-file",
         'ln -PT -- "$staged" "$vendor"': "reserve",
-        'rm -f -- "$staged"': "release-private",
+        'unlink -- "$staged"': "release-private",
         'sync -- "${directory:-/}"': "sync-directory",
         'mv -T --exchange --no-copy -- "$vendor" "$program"': "exchange",
     }

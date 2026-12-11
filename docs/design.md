@@ -733,7 +733,10 @@ can die after the syscall. Cleanup before an acknowledged reservation targets
 only the unique temporary pathname when its allocation was acknowledged.
 Cleanup of the hidden entry requires an acknowledged reservation and a
 failure before the exchange is attempted. If the private unlink fails, its
-name may survive even after cleanup removes the hidden name. An interrupted
+name may survive even after cleanup removes the hidden name. The release command
+requires the acknowledged private alias to exist. If an external actor has
+already removed it, the hook reports failure and attempts hidden-name cleanup
+before any exchange. An interrupted
 claim can leave both aliases. Once the exchange has been
 attempted, the hidden name may hold the only original entry. An installer
 interruption stops later commands. Its current helper may still finish the
@@ -770,11 +773,23 @@ contracts. The pinned `sync -- PATH` proof checks that opening either
 mode reaches the same operand and that the utility clears only `O_NONBLOCK`
 before issuing `fsync` on the opened descriptor. Its normal success also
 requires a successful close. A close failure can follow a completed sync.
+The pinned Coreutils `unlink -- PRIVATE` calls libc unlink once on the
+private operand and requires its success. The Linux libc refinement identifies
+the selected primitive as `unlink(PRIVATE)` on x86-64 or
+`unlinkat(AT_FDCWD, PRIVATE, 0)` on AArch64. For two distinct existing
+entries admitted by Coreutils metadata and overwrite checks, the `mv`
+projection follows the option branches, ordered operands and returned status
+through gnulib and glibc. It issues one Linux `renameat2` with
+`(AT_FDCWD, HIDDEN, AT_FDCWD, PUBLIC, RENAME_EXCHANGE)`. Unsupported calls
+fail without copying or removing either entry. This result assumes normal
+option decoding, successful utility finalization and the named syscall
+contracts. The projection does not cover admission, command startup or the
+idempotent cleanup utilities.
 A process can still fail or lose its status after issuing the filesystem
 operation. Native tests check that the pinned tools issue the
 corresponding Linux operations, apply injected errors and distinguish killing
 the installer from losing only a helper's reply.
-[Source proof](../nix/tests/installer-proof.py) · [Link refinement](../nix/tests/installer-link.sh) · [Sync refinement](../nix/tests/installer-sync.sh) · [Installer fixture](../nix/tests/install-adjacent-wrapper.sh)
+[Source proof](../nix/tests/installer-proof.py) · [Link refinement](../nix/tests/installer-link.sh) · [Sync refinement](../nix/tests/installer-sync.sh) · [Release and exchange refinement](../nix/tests/installer-exchange.sh) · [Linux unlink refinement](../proof/native_unlink.rs) · [Installer fixture](../nix/tests/install-adjacent-wrapper.sh)
 
 ## Response-file reuse
 

@@ -468,6 +468,7 @@ let
       ''
         bash ${./tests/installer-sync.sh} ${pkgs.coreutils.src} ${./install-adjacent-wrapper.sh} ${./tests/installer-sync.c} > "$out" || { cat "$out"; exit 1; }
         bash ${./tests/installer-link.sh} ${pkgs.coreutils.src} ${./install-adjacent-wrapper.sh} ${./tests/installer-link.c} >> "$out" || { cat "$out"; exit 1; }
+        bash ${./tests/installer-exchange.sh} ${pkgs.coreutils.src} ${./install-adjacent-wrapper.sh} ${./tests/installer-exchange.c} ${pkgs.glibc.src} >> "$out" || { cat "$out"; exit 1; }
       '';
 in
 {
