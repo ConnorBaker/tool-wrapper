@@ -48,16 +48,12 @@ spec fn regular(raw:Reply) -> Result<bool,i32> {
 }
 
 fn regular_at<I:PathIo>(io:&mut I,abi:Abi,parent:i32,path:&[u8]) -> (r:Result<bool,i32>)
-    ensures if path@.contains(0u8) {
-        final(io).history() == old(io).history() && r == Err(22i32)
-    } else {
-        &&& final(io).history() == old(io).history().push(
-            (stat_at(abi,parent,path@,256),final(io).history().last().1))
-        &&& r == regular(final(io).history().last().1)
-        &&& (final(io).history().last().1 is Metadata || final(io).history().last().1 is Error)
-    },
+    requires !path@.contains(0u8),
+    ensures final(io).history() == old(io).history().push(
+        (stat_at(abi,parent,path@,256),final(io).history().last().1)),
+        r == regular(final(io).history().last().1),
+        final(io).history().last().1 is Metadata || final(io).history().last().1 is Error,
 {
-    if !safe_string(path) { return Err(22); }
     let nofollow = match abi { Abi::Arm => arm::AT_SYMLINK_NOFOLLOW, Abi::X86 => x86::AT_SYMLINK_NOFOLLOW };
     pinned!("publication-regular-at.rs")
 }
@@ -83,6 +79,7 @@ pub(super) fn initial<I:PathIo>(io:&mut I,abi:Abi,path:&[u8]) -> (r:Lookup<bool,
     ensures initially_examined(abi,path@,old(io).history(),final(io).history()),
         r == initial_observation(path@,final(io).history()), path@.contains(0) ==> r == Lookup::Failed(22),
 {
+    if !safe_string(path) { return lookup(Err(22)); }
     let cwd = match abi { Abi::Arm => arm::AT_FDCWD, Abi::X86 => x86::AT_FDCWD };
     pinned!("publication-initial.rs")
 }

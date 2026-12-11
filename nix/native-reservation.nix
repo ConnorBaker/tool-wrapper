@@ -25,6 +25,19 @@ runCommand "native-publication-reservation" { } ''
   }
 
   # Lower Unix path and permission views to borrowed bytes and mode bits.
+  {
+    echo 'verus_exec_expr!({'
+    awk '/^pub[(]super[)] fn reserve<R: Reservation>/,/^}/' "${src}/src/output/reservation.rs" \
+      | sed -e '1,4d; $d' \
+      -e 's/fs.resolve(input)/resolve(cwd,input)/' \
+      -e 's/destination.split()/split_output(destination.as_slice(),Ghost(input@))/' \
+      -e 's/fs.lookup(\&destination)/inspect(stat,abi,destination.as_slice())/' \
+      -e 's/fs.create(/build(mkdir, /' \
+      -e 's/R::directory_path(\&directory)/directory_path(\&directory)/' \
+      -e '/fixed_dots(stem@,child);/a\        different(directory.path@,destination@,parent@,basename@);' \
+      -e 's/R::owned(directory)/directory.path@/g;s/R::from_bytes(staged)/staged/'
+    echo '})'
+  } > "$out/reserve-native-body.rs"
   output=${src}/src/output.rs
   awk '/^    fn create\(&mut self, parent: &\[u8\], stem: &\[u8\], mode: u32\)/,/^    }/' "$output" |
     sed '1d;$d' | sed -e 's/OsStr::from_bytes(stem)/stem/;s/Permissions::from_mode(\([^)]*\))/\1/;s/OsStr::from_bytes(parent)/io, parent/' > "$out/adapter.rs"

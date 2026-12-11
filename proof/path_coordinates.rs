@@ -85,17 +85,26 @@ verus! {
 
     pub(crate) closed spec fn resolution<E>(input: Seq<u8>, observations: Seq<Result<Seq<u8>,E>>,
         result: Result<Vec<u8>,ResolveError<E>>) -> bool {
+        resolved_bytes(input,observations) == Some(match result {
+            Ok(path) => Ok(path@),
+            Err(error) => Err(error),
+        })
+    }
+
+    pub(super) closed spec fn resolved_bytes<E>(input:Seq<u8>,observations:Seq<Result<Seq<u8>,E>>)
+        -> Option<Result<Seq<u8>,ResolveError<E>>>
+    {
         if input.len() == 0 {
-            observations.len() == 0 && (result matches Err(ResolveError::EmptyPath))
+            if observations.len() == 0 { Some(Err(ResolveError::EmptyPath)) } else { None }
         } else if rooted(input) {
             let base = if double_root(input) { DOUBLE_ROOT@ } else { ROOT@ };
-            observations.len() == 0 && (result matches Ok(path) && path@ == normalized(base,input))
-        } else {
-            observations.len() == 1 && match observations[0] {
-                Ok(cwd) => result matches Ok(path) && path@ == normalized(cwd,input),
-                Err(e) => result matches Err(ResolveError::CurrentDirectory(actual)) && actual == e,
-            }
-        }
+            if observations.len() == 0 { Some(Ok(normalized(base,input))) } else { None }
+        } else if observations.len() == 1 {
+            Some(match observations[0] {
+                Ok(cwd) => Ok(normalized(cwd,input)),
+                Err(e) => Err(ResolveError::CurrentDirectory(e)),
+            })
+        } else { None }
     }
 
     proof fn first_is(path: Seq<u8>, end: int)
@@ -565,30 +574,59 @@ fn split(path: &[u8], Ghost(at): Ghost<int>) -> (r: Option<(&[u8],&[u8])>)
     pinned!("split.rs")
 }
 
-// Check the same two adapter calls used by reservation and final publication.
-fn destination<I: WorkingDirectory>(io: &mut I, input: &[u8])
-    -> (r: Result<(Vec<u8>,Vec<u8>,Vec<u8>),ResolveError<I::Error>>)
+pub(super) closed spec fn same_name(input:Seq<u8>,path:Seq<u8>) -> bool {
+    exists|i:int| #[trigger] terminal(input,i) && final_name(path,input.skip(i))
+}
+
+pub(super) closed spec fn coordinates(path:Seq<u8>) -> (Seq<u8>,Seq<u8>) {
+    let j = choose|j:int| #[trigger] name_at(path,j);
+    (path.take(parent_end(j)),path.skip(j))
+}
+
+pub(super) fn resolve_output<I:WorkingDirectory>(io:&mut I,input:&[u8])
+    -> (r:Result<Vec<u8>,ResolveError<I::Error>>)
     requires old(io).observations().len() == 0, !directory_spelling(input@),
-    ensures match r {
-        Ok((path,parent,name)) => resolution(input@,final(io).observations(),Ok(path))
-            && rooted(parent@) && entry_spelling(path@,parent@,name@)
-            && (exists|i:int| #[trigger] terminal(input@,i) && name@ == input@.skip(i) && bare_name(name@)),
-        Err(error) => resolution(input@,final(io).observations(),Err(error)),
-    },
+    ensures resolution(input@,final(io).observations(),r),
+        resolved_bytes(input@,final(io).observations()) == Some(match r {
+            Ok(path) => Ok(path@), Err(e) => Err(e),
+        }),
+        r matches Ok(path) ==> same_name(input@,path@),
 {
     proof { terminal_exists(input@); }
     let ghost at = choose|i:int| #[trigger] terminal(input@,i);
     proof { if input.len() > 0 { directory_or_name(input@,at); } }
-    match resolve(io,input,Ghost(at)) {
-        Ok(path) => {
-            let ghost last = choose|i:int| #[trigger] name_at(path@,i) && path@.skip(i) == input@.skip(at);
-            let (parent,name) = split(path.as_slice(),Ghost(last)).unwrap();
-            let directory = copy_path(parent);
-            let basename = copy_path(name);
-            Ok((path,directory,basename))
+    resolve(io,input,Ghost(at))
+}
+
+pub(super) fn split_output<'a>(path:&'a [u8],Ghost(input):Ghost<Seq<u8>>)
+    -> (r:Option<(&'a [u8],&'a [u8])>)
+    requires same_name(input,path@),
+    ensures r matches Some((parent,name))
+        && parent.len() > 0 && parent@[0] == b'/' && entry_spelling(path@,parent@,name@)
+        && (parent@,name@) == coordinates(path@),
+        !path@.contains(0) ==> (r matches Some((parent,name)) && !parent@.contains(0) && !name@.contains(0)),
+{
+    let ghost at = choose|i:int| #[trigger] terminal(input,i) && final_name(path@,input.skip(i));
+    proof { assert(exists|i:int| #[trigger] name_at(path@,i)); }
+    let ghost last = choose|i:int| #[trigger] name_at(path@,i);
+    let r = split(path,Ghost(last));
+    proof {
+        let (parent,name) = r.unwrap();
+        assert(rooted(parent@));
+        if !path@.contains(0) {
+            if parent@.contains(0) {
+                let i = choose|i:int| 0 <= i < parent.len() && parent@[i] == 0;
+                assert(path@[i] == 0);
+                assert(path@.contains(0));
+            }
+            if name@.contains(0) {
+                let i = choose|i:int| 0 <= i < name.len() && name@[i] == 0;
+                assert(path@[last+i] == 0);
+                assert(path@.contains(0));
+            }
         }
-        Err(error) => Err(error),
     }
+    r
 }
 
 }

@@ -53,7 +53,7 @@ verus! {
         if one_dot(name) { DOUBLE_DOT_PREFIX@ } else { DOUBLE_DOT_PREFIX@.skip(1) }
     }
 
-    proof fn fixed_dots(stem: Seq<u8>, child: Seq<u8>)
+    pub(super) proof fn fixed_dots(stem: Seq<u8>, child: Seq<u8>)
         requires begins(child, stem), stem.len() >= 2,
         ensures one_dot(stem) == one_dot(child),
     {
@@ -91,7 +91,7 @@ fn ends_with(path: &[u8], suffix: &[u8]) -> bool {
     clippy::byte_char_slices,
     reason = "Verus verifies the individual suffix bytes"
 )]
-fn directory_target(path: &[u8]) -> bool {
+pub(super) fn directory_target(path: &[u8]) -> bool {
     let slash = [b'/'];
     let dot = [b'.'];
     let dot_dot = [b'.', b'.'];
@@ -114,8 +114,9 @@ fn directory_target(path: &[u8]) -> bool {
 // Distinct leading-dot counts prevent a random suffix from reserving the destination.
 #[cfg_attr(verus_keep_ghost, verus_spec(stem =>
     ensures stem@ == chosen(name@), stem.len() >= 2, one_dot(stem@) != one_dot(name@),
+        !stem@.contains(0), !stem@.contains(b'/'),
 ))]
-fn staging_prefix(name: &[u8]) -> &'static [u8] {
+pub(super) fn staging_prefix(name: &[u8]) -> &'static [u8] {
     if !name.is_empty() && name[0] == b'.' && (name.len() == 1 || name[1] != b'.') {
         &DOUBLE_DOT_PREFIX
     } else {

@@ -326,6 +326,15 @@ and the pathname supplied to the producer. Linux supplies namespace and
 permission effects and the syscall results.
 [Staging refinement](../proof/native_reservation.rs) · [Linux creation](../proof/native_mkdir.rs) · [Native process check](../nix/tests/producer_effects.py)
 
+The concrete constructor uses the same reservation body as both public
+callers. It derives the destination bytes from the pinned absolute-path
+operation and uses that pathname to determine the parent and basename.
+The initial stat and exact stage creation replies determine the public
+result. Rejected destination inspection cannot create a directory.
+The returned owner and staged path derive from the successful native
+creation, including when the original pathname starts with two slashes.
+[Constructor refinement](../proof/native_reservation.rs) · [Byte coordinates](../proof/path_coordinates.rs)
+
 The pinned Unix path proof checks the production `absolute` and
 `parent`/`file_name` calls for every admitted spelling. It derives the
 original final component, the bytes of the initial lookup and the matching
