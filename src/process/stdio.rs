@@ -67,6 +67,10 @@ proof_trait! {
             spec fn admitted(command: &Self::Command) -> bool;
             spec fn same_command(before: &Self::Command, after: &Self::Command) -> bool;
             spec fn history(&self) -> Self::History;
+            spec fn preserves(before: &Self, after: &Self) -> bool;
+            proof fn compose(before: &Self, during: &Self, after: &Self)
+                requires Self::preserves(before,during), Self::preserves(during,after),
+                ensures Self::preserves(before,after);
             spec fn launched(command: Self::Command, table: DescriptorTable, start: Self::History, end: Self::History,
                 reply: Result<Self::Child,Self::Error>) -> bool;
         }
@@ -77,7 +81,8 @@ proof_trait! {
         type History;
         fn reserve(&mut self, slot: u32) -> (r: Result<Option<Self::Owner>, Self::Error>) {
             requires slot < 3, occupied(old(self).table(),slot), old(self).phase() is Preparing,
-            ensures final(self).history() == old(self).history(), match r {
+            ensures Self::preserves(old(self),final(self)),
+                final(self).history() == old(self).history(), match r {
                 Err(error) => final(self).table() == old(self).table() && final(self).phase() == Phase::Failed(slot,error),
                 Ok(None) => old(self).table().contains_key(slot) && final(self).table() == old(self).table()
                     && final(self).phase() is Preparing,
@@ -93,6 +98,7 @@ proof_trait! {
         fn release(&mut self, owner: Self::Owner) -> (r: ()) {
             requires old(self).table().contains_pair(Self::descriptor(owner).0, Self::descriptor(owner).1),
             ensures final(self).table() == old(self).table().remove(Self::descriptor(owner).0),
+                Self::preserves(old(self),final(self)),
                 final(self).phase() == old(self).phase(),
                 final(self).history() == old(self).history(),
         }
@@ -100,6 +106,7 @@ proof_trait! {
             requires occupied(old(self).table(),3), old(self).phase() is Preparing, Self::admitted(old(command)),
             ensures extended(old(self).table(),
                     match r { Ok(child) => Self::peers(child), Err(_) => Map::empty() }, final(self).table()),
+                Self::preserves(old(self),final(self)),
                 final(self).phase() == Phase::Started(old(self).table(),r),
                 Self::launched(*old(command),old(self).table(),old(self).history(),final(self).history(),r),
                 Self::same_command(old(command), final(command)),
@@ -117,6 +124,7 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires slot <= 3, occupied(old(io).table(),slot), old(io).phase() is Preparing, S::admitted(old(command)),
     ensures extended(old(io).table(),returned::<S>(r),final(io).table()),
+        S::preserves(old(io),final(io)),
         *final(command) == *old(command) || S::same_command(old(command),final(command)),
         reported(old(io).table(),slot,final(io).phase(),r),
         if let Phase::Started(at,_) = final(io).phase() {
@@ -149,8 +157,10 @@ pub(super) fn protect<S: Slots>(
             }
         }
     }
-    proof_decl! { let ghost reservation = (io.table(),owner); }
+    proof_decl! { let ghost reserved_at = *io; let ghost reservation = (io.table(),owner); }
     let reply = protect(io, command, next);
+    proof_decl! { let ghost launched_at = *io; }
+    proof! { S::compose(old(io),&reserved_at,io); }
     if let Some(owner) = owner {
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -165,6 +175,7 @@ pub(super) fn protect<S: Slots>(
             }
         }
         io.release(owner);
+        proof! { S::compose(old(io),&launched_at,io); }
     }
     #[cfg(verus_keep_ghost)]
     proof! {

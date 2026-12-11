@@ -472,7 +472,8 @@ trait Linux: low::Linux {
             Err(error) => launch_channel::launch_trace(begin@,old(self).trace(),
                 launch_channel::LaunchSide::Parent(launch_channel::Outcome::Error(Self::raw_errno(error)))),
         },
-        ensures final(self).table() == old(self).table(), final(self).trace() == old(self).trace(),
+        ensures final(self).table() == old(self).table(),
+            native_commit::unchanged_history(old(self),final(self)),
             final(self).pipe_history().launches == old(self).pipe_history().launches.push(launch@),
             final(self).pipe_history().allocated == old(self).pipe_history().allocated,
             final(self).pipe_history().closed_input == old(self).pipe_history().closed_input;
@@ -1407,6 +1408,7 @@ fn close_streams<K: Linux>(
 #[verus_spec(result =>
     requires occupied(old(io).table(),3),
     ensures final(io).table() == old(io).table(),
+        native_commit::retains(old(io),final(io)),
         final(io).pipe_history().launches == old(io).pipe_history().launches.push((*stdio,result)),
         final(io).pipe_history().allocated == old(io).pipe_history().allocated,
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input,
@@ -1446,16 +1448,18 @@ fn launch_parent<K: Linux>(
             unreachable!()
         }
     };
+    proof_decl! { let ghost after_channel = *io; }
     io.record_launch(
         verus_exec_expr!(Ghost(initial)),
         verus_exec_expr!(Ghost((*stdio, result))),
     );
+    proof! { native_commit::retain(old(io),&after_channel,io); }
     result
 }
 
 #[verus_spec(r =>
     requires occupied(old(io).table(),3), setup_inventory(origin@,old(io).table(),ours,theirs),
-    ensures match r {
+    ensures native_commit::retains(old(io),final(io)), match r {
         Ok((process,kept)) => kept == ours && process.pid > 0 && process.fork_fields() == command.fork_fields() &&
             process.environment() == launch_channel::borrowed(env) &&
             retains(origin@,process.fork_table()) &&
@@ -1507,11 +1511,15 @@ fn finish_spawn<K: Linux>(
         ChildStdio::Owned(fd) => Some(fd),
         _ => None,
     };
+    proof_decl! { let ghost forked = *io; }
     close_streams(io, child_stdin, child_stdout, child_stderr);
+    proof! { native_commit::retain(old(io),&forked,io); }
     let p = match launch {
         Ok(p) => p,
         Err(error) => {
+            proof_decl! { let ghost after_child = *io; }
             close_streams(io, ours.stdin, ours.stdout, ours.stderr);
+            proof! { native_commit::retain(old(io),&after_child,io); }
             return Err(error);
         }
     };
@@ -1529,6 +1537,7 @@ fn fast_guard<K: Linux>(io: &K, command: &Command) -> Result<Option<()>, K::Erro
 #[verus_spec(r =>
     requires occupied(old(io).table(),3), old(command).hooks@.len() > 0,
     ensures old(command).unchanged_except_validation(final(command)),
+        native_commit::retains(old(io),final(io)),
         final(command).saw_nul == supervised_command::rejects_environment(old(command).saw_nul,&old(command).env),
         final(command).saw_nul ==> r == Err(K::invalid_input()) && final(io).pipe_history() == old(io).pipe_history()
             && final(io).trace() == old(io).trace() && native_commit::unchanged_history(old(io),final(io)),
@@ -1617,6 +1626,12 @@ impl<K:Linux> Slots for Guarded<K> {
     closed spec fn admitted(command: &Command) -> bool { command.hooks@.len() > 0 }
     closed spec fn same_command(before: &Command, after: &Command) -> bool { before.unchanged_except_validation(after) }
     closed spec fn history(&self) -> PipeHistory<K::Error> { self.kernel.pipe_history() }
+    closed spec fn preserves(before:&Self,after:&Self) -> bool {
+        native_commit::retains(&before.kernel,&after.kernel)
+    }
+    proof fn compose(before:&Self,during:&Self,after:&Self) {
+        native_commit::retain(&before.kernel,&during.kernel,&after.kernel);
+    }
     closed spec fn launched(command: Command, table: DescriptorTable, before: PipeHistory<K::Error>, after: PipeHistory<K::Error>,
         reply: Result<Child,K::Error>) -> bool {
         &&& spawn_receipt(command,table,before,after,reply)
@@ -1659,6 +1674,7 @@ impl<K:Linux> Slots for Guarded<K> {
 fn guarded_spawn<K:Linux>(io: &mut Guarded<K>, command: &mut Command) -> (r: Result<Child,K::Error>)
     requires old(command).hooks@.len() > 0,
     ensures old(command).unchanged_except_validation(final(command)),
+        native_commit::retains(&old(io).kernel,&final(io).kernel),
         final(io).phase() is Started ==> guarded(old(io).table(),final(io).phase()->Started_0),
         spawn_receipt(*old(command),old(io).kernel.table(),old(io).kernel.pipe_history(),final(io).kernel.pipe_history(),r),
         final(io).phase() is Started && supervised_command::rejects_environment(old(command).saw_nul,&old(command).env) ==>
@@ -1691,6 +1707,7 @@ fn guarded_spawn<K:Linux>(io: &mut Guarded<K>, command: &mut Command) -> (r: Res
 #[verus_spec(r =>
     requires occupied(old(io).table(),3), old(command).hooks@.len() > 0,
     ensures old(command).unchanged_except_validation(final(command)),
+        native_commit::retains(old(io),final(io)),
         final(command).saw_nul == supervised_command::rejects_environment(old(command).saw_nul,&old(command).env),
         final(command).saw_nul ==> r == Err(K::invalid_input()) && final(io).pipe_history() == old(io).pipe_history()
             && final(io).trace() == old(io).trace() && native_commit::unchanged_history(old(io),final(io)),
@@ -1759,6 +1776,7 @@ fn endpoint_owned(value: Option<Endpoint>) -> Option<FileDesc> {
 #[verus_spec(r =>
     requires child.has_peers(old(io).table()),
     ensures final(io).table() == child.without_peers(old(io).table()),
+        native_commit::retains(old(io),final(io)),
         final(io).pipe_history() == old(io).pipe_history(), r == child.unrestored_stop,
 )]
 fn release_child<K: Linux, M>(io: &mut K, child: LinuxChild<M>) -> Option<UnrestoredStop<i32>> {
@@ -1768,6 +1786,7 @@ fn release_child<K: Linux, M>(io: &mut K, child: LinuxChild<M>) -> Option<Unrest
 #[verus_spec(r =>
     requires old(command).hooks@.len() > 0,
     ensures old(command).unchanged_except_validation(final(command)), r is Err ==> final(io).kernel.table() == old(io).kernel.table(),
+        native_commit::retains(&old(io).kernel,&final(io).kernel),
         final(io).phase() is Started && supervised_command::rejects_environment(old(command).saw_nul,&old(command).env) ==>
             r == Err(K::invalid_input()) && final(io).kernel.pipe_history() == old(io).kernel.pipe_history(),
         r matches Ok(child) ==> child.watched == *watched && child.unrestored_stop is None &&

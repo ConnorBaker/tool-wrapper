@@ -91,9 +91,12 @@ runCommand "rust-spawn-pipe-ownership" { } ''
       -e '/                "nul byte found in provided data",/d' \
       -e '/^            ));$/d' \
       -e 's/self.setup_io(default, needs_stdin)/setup_io(io, command, default, needs_stdin)/' \
+      -e '/let (ours, theirs) = setup_io/a proof_decl! { let ghost prepared_at = *io; }' \
       -e 's/Some(ret) = self.posix_spawn(\&theirs, envp.as_ref())?/Some(_) = fast_guard(io, command)?/' \
       -e 's/return Ok((ret, ours));/unreachable!();/'
-    echo 'finish_spawn(io, command, verus_exec_expr!(Ghost(origin)), ours, theirs, envp.as_ref())'
+    echo 'let result = finish_spawn(io, command, verus_exec_expr!(Ghost(origin)), ours, theirs, envp.as_ref());'
+    echo 'proof! { native_commit::retain(old(io),&prepared_at,io); }'
+    echo 'result'
     echo '}'
   } > "$out/start.rs"
   sed -n '140s/.*Ok(0) => return \(.*\),/\1/p' sys/process/unix/unix.rs > "$out/spawn-success.rs"
@@ -414,8 +417,9 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     sed -n '/^impl launch::Parent for LinuxLaunch/,/^}/p' "$app" | \
       sed -n '/^    fn spawn(/,/^    }/p' | sed '1,/^    ) ->/d;$d' | sed \
         -e 's/stdio::spawn(command)/guarded_spawn(io, command)/' \
-        -e '/drop(handle.stdin.take())/i proof! { closed_input_frame(io.kernel.table(),initial,endpoint(handle.stdin),endpoint(handle.stdout),endpoint(handle.stderr)); }' \
-        -e 's/drop(handle.\(stdin\|stdout\|stderr\).take())/close_input(\&mut io.kernel, handle.\1.take())/'
+        -e '/drop(handle.stdin.take())/i proof_decl! { let ghost spawned_at = io.kernel; } proof! { closed_input_frame(io.kernel.table(),initial,endpoint(handle.stdin),endpoint(handle.stdout),endpoint(handle.stderr)); }' \
+        -e 's/drop(handle.\(stdin\|stdout\|stderr\).take())/close_input(\&mut io.kernel, handle.\1.take())/' \
+        -e '/close_input(/a proof! { native_commit::retain(\&old(io).kernel,\&spawned_at,\&io.kernel); }'
     echo '}'
   } > "$out/adapter.rs"
   {
