@@ -3,6 +3,7 @@
 use crate::{
     native_commit::{self, Abi, Call as StatCall, Reply as StatReply},
     native_direct_output::PathIo,
+    native_dirstream::DirectoryScope,
     native_fcntl::Target,
     native_metadata::Stat,
     native_mkdir, native_named_entry,
@@ -101,23 +102,23 @@ verus! {
         fn target(&self) -> (r:Target)
             ensures r == self.native_target();
         fn initial_seed(&mut self) -> u64
-            ensures final(self).history() == old(self).history(),
+            ensures final(self).mkdirs() == old(self).mkdirs(),
                 final(self).native_target() == old(self).native_target();
     }
 
-    pub(super) type Call = (native_mkdir::Request,Seq<u8>,i64);
+    pub(super) type Call = native_mkdir::Observation;
 
     spec fn retry(raw:i64) -> bool {
         raw == -(native_mkdir::EEXIST as i64) || raw == -(native_mkdir::EADDRINUSE as i64)
     }
 
     spec fn attempted(event:Call, parent:Seq<u8>, stem:Seq<u8>, target:Target, mode:u32) -> bool {
-        event.0 == native_mkdir::arguments(target.abi(),mode) && candidate(event.1,parent,stem)
-            && !event.1.contains(0)
+        event.request == native_mkdir::arguments(target.abi(),mode) && candidate(event.path,parent,stem)
+            && !event.path.contains(0)
     }
 
     spec fn rejected(event:Call, parent:Seq<u8>, stem:Seq<u8>, target:Target, mode:u32) -> bool {
-        attempted(event,parent,stem,target,mode) && retry(event.2)
+        attempted(event,parent,stem,target,mode) && retry(event.raw)
     }
 
     pub(super) closed spec fn created(calls:Seq<Call>, parent:Seq<u8>, stem:Seq<u8>,
@@ -126,10 +127,10 @@ verus! {
         &&& forall|i:int| 0 <= i < calls.len()-1 ==> rejected(#[trigger] calls[i],parent,stem,target,mode)
         &&& attempted(calls.last(),parent,stem,target,mode)
         &&& match result {
-            Err(Error::Exhausted(base)) => base@ == parent && calls.len() == NUM_RETRIES && retry(calls.last().2),
-            Ok(owner) => owner.path@ == calls.last().1 && !owner.disable_cleanup && calls.last().2 == 0,
-            Err(Error::AtPath(cause,entry)) => entry@ == calls.last().1
-                && native_mkdir::result(calls.last().2) == Err(cause) && !retry(calls.last().2),
+            Err(Error::Exhausted(base)) => base@ == parent && calls.len() == NUM_RETRIES && retry(calls.last().raw),
+            Ok(owner) => owner.path@ == calls.last().path && !owner.disable_cleanup && calls.last().raw == 0,
+            Err(Error::AtPath(cause,entry)) => entry@ == calls.last().path
+                && native_mkdir::result(calls.last().raw) == Err(cause) && !retry(calls.last().raw),
         }
     }
 
@@ -177,11 +178,12 @@ fn tmpname(state: &mut u64, stem: &[u8], suffix: &[u8], count: usize) -> Vec<u8>
 
 #[verus_spec(r => requires !path@.contains(0),
     ensures ({
-        let (request, at, raw) = final(io).history().last();
-        &&& final(io).history() == old(io).history().push((request,at,raw))
-        &&& request == native_mkdir::arguments(target.abi(),permissions.unwrap_or(0o777))
-        &&& at == path@
-        &&& -4095 <= raw <= 0
+        let observation = final(io).mkdirs().last();
+        let raw = observation.raw;
+        &&& native_mkdir::returned(old(io),final(io),
+            native_mkdir::arguments(target.abi(),permissions.unwrap_or(0o777)),path@,raw)
+        &&& observation.path == path@
+        &&& observation.request == native_mkdir::arguments(target.abi(),permissions.unwrap_or(0o777))
         &&& match r {
             Ok(owner) => raw == 0 && owner.path@ == path@ && owner.disable_cleanup == disable_cleanup,
             Err(Error::AtPath(error,entry)) => native_mkdir::result(raw) == Err(error) && entry@ == path@,
@@ -204,10 +206,11 @@ fn make_dir<I: Create>(
     pinned!("mkdir.rs")
 }
 
-#[verus_spec(r => requires old(io).history().len() == 0, base.len() > 0, base@[0] == b'/',
+#[verus_spec(r => requires old(io).mkdirs().len() == 0, base.len() > 0, base@[0] == b'/',
         !base@.contains(0), !prefix@.contains(0), suffix.len() == 0, random_len == NUM_RAND_CHARS,
         !disable_cleanup, component(prefix@),
-    ensures created(final(io).history(),base@,prefix@,old(io).native_target(),permissions.unwrap_or(0o777),r),)]
+    ensures created(final(io).mkdirs(),base@,prefix@,old(io).native_target(),permissions.unwrap_or(0o777),r),
+        r is Ok ==> native_mkdir::at_latest(final(io)),)]
 fn create_helper<I: Create>(
     io: &mut I,
     base: &[u8],
@@ -222,11 +225,11 @@ fn create_helper<I: Create>(
     let mode = permissions.unwrap_or(0o777);
     let mut state = pinned!("rng-init.rs");
     #[verus_spec(iter => invariant
-        io.history().len() == iter.index(), target == old(io).native_target(), suffix.len() == 0, !disable_cleanup,
+        io.mkdirs().len() == iter.index(), target == old(io).native_target(), suffix.len() == 0, !disable_cleanup,
         random_len == NUM_RAND_CHARS, num_retries == NUM_RETRIES, component(prefix@), mode == permissions.unwrap_or(0o777),
         !base@.contains(0), !prefix@.contains(0),
-        forall|i:int| 0 <= i < io.history().len() ==>
-            rejected(#[trigger] io.history()[i],base@,prefix@,target,mode),)]
+        forall|i:int| 0 <= i < io.mkdirs().len() ==>
+            rejected(#[trigger] io.mkdirs()[i],base@,prefix@,target,mode),)]
     for _ in 0..num_retries {
         let name = tmpname(&mut state, prefix, suffix, random_len);
         proof! { generated_component(name@,prefix@,random_len as nat); }
@@ -249,15 +252,15 @@ fn create_helper<I: Create>(
                 }
             }
         }
-        proof_decl! { let ghost before = io.history(); }
+        proof_decl! { let ghost before = io.mkdirs(); }
         let reply = make_dir(io, target, path, permissions, disable_cleanup);
         proof! {
-            assert(io.history().drop_last() =~= before);
-            assert forall|i:int| 0 <= i < io.history().len() - 1 implies
-                rejected(#[trigger] io.history()[i],base@,prefix@,target,mode) by {
-                assert(io.history()[i] == before[i]);
+            assert(io.mkdirs().drop_last() =~= before);
+            assert forall|i:int| 0 <= i < io.mkdirs().len() - 1 implies
+                rejected(#[trigger] io.mkdirs()[i],base@,prefix@,target,mode) by {
+                assert(io.mkdirs()[i] == before[i]);
             }
-            assert(attempted(io.history().last(),base@,prefix@,target,mode));
+            assert(attempted(io.mkdirs().last(),base@,prefix@,target,mode));
         }
         pinned!("reply.rs");
     }
@@ -283,10 +286,11 @@ impl<'a> Builder<'a> {
     { pinned!("permissions.rs") }
 
     fn tempdir_in<I: Create>(&self, io: &mut I, dir: &[u8]) -> (r: Result<TempDir, Error>)
-        requires old(io).history().len() == 0, dir.len() > 0, dir@[0] == b'/', !dir@.contains(0),
+        requires old(io).mkdirs().len() == 0, dir.len() > 0, dir@[0] == b'/', !dir@.contains(0),
             self.suffix.len() == 0, self.random_len == NUM_RAND_CHARS, !self.disable_cleanup,
             component(self.prefix@), !self.prefix@.contains(0),
-        ensures created(final(io).history(),dir@,self.prefix@,old(io).native_target(),self.permissions.unwrap_or(0o777),r),
+        ensures created(final(io).mkdirs(),dir@,self.prefix@,old(io).native_target(),self.permissions.unwrap_or(0o777),r),
+            r is Ok ==> native_mkdir::at_latest(final(io)),
     { pinned!("tempdir.rs") }
 }
 
@@ -402,9 +406,10 @@ impl TempDir {
 
 }
 
-#[verus_spec(r => requires old(io).history().len() == 0, parent.len() > 0, parent@[0] == b'/', component(stem@),
+#[verus_spec(r => requires old(io).mkdirs().len() == 0, parent.len() > 0, parent@[0] == b'/', component(stem@),
         !parent@.contains(0), !stem@.contains(0),
-    ensures created(final(io).history(),parent@,stem@,old(io).native_target(),mode,r),
+    ensures created(final(io).mkdirs(),parent@,stem@,old(io).native_target(),mode,r),
+        r is Ok ==> native_mkdir::at_latest(final(io)),
         r matches Ok(owner) ==> !owner.disable_cleanup && !owner.path@.contains(0) &&
             child_named(owner.path@,parent@,stem@),)]
 pub(super) fn create<I: Create>(
@@ -469,12 +474,13 @@ fn resolve<W:WorkingDirectory>(io:&mut W,input:&[u8]) -> (r:Result<Vec<u8>,Reser
 }
 
 fn build<E,I:Create>(io:&mut I,parent:&[u8],stem:&[u8],mode:u32) -> (r:Result<TempDir,ReservationIo<E>>)
-    requires old(io).history().len() == 0, parent.len() > 0, parent@[0] == b'/',
+    requires old(io).mkdirs().len() == 0, parent.len() > 0, parent@[0] == b'/',
         component(stem@), !parent@.contains(0), !stem@.contains(0),
-    ensures created(final(io).history(),parent@,stem@,old(io).native_target(),mode,match r {
+    ensures created(final(io).mkdirs(),parent@,stem@,old(io).native_target(),mode,match r {
         Ok(dir) => Ok(dir), Err(ReservationIo::Create(e)) => Err(e), _ => arbitrary(),
     }), r matches Err(e) ==> e is Create,
-        r matches Ok(dir) ==> !dir.disable_cleanup && !dir.path@.contains(0) && child_named(dir.path@,parent@,stem@),
+        r matches Ok(dir) ==> native_mkdir::at_latest(final(io))
+            && !dir.disable_cleanup && !dir.path@.contains(0) && child_named(dir.path@,parent@,stem@),
 {
     match create(io,parent,stem,mode) {
         Ok(owner) => Ok(owner),
@@ -519,6 +525,23 @@ pub(super) closed spec fn reserved<E>(input:Seq<u8>, target:Target,
     }
 }
 
+pub(super) proof fn reserved_binding<E,M:Create>(
+    input:Seq<u8>, target:Target, cwd:Seq<Result<Seq<u8>,E>>, stat:Seq<(StatCall,StatReply)>,
+    io:&M, stage:Reserved<Vec<u8>,TempDir>,
+)
+    requires reserved(input,target,cwd,stat,io.mkdirs(),Ok(stage)),
+        native_mkdir::at_latest(io), io.mkdirs().last().local,
+    ensures ({
+        let mkdir = io.mkdirs().last();
+        &&& mkdir.path == stage._directory.path@
+        &&& mkdir.request == native_mkdir::arguments(target.abi(),0o700)
+        &&& native_mkdir::inserted(mkdir)
+        &&& mkdir.after == io.frame().entries
+        &&& io.frame().scope.root(stage._directory.path@) == Some((mkdir.path,mkdir.selected.unwrap()))
+        &&& io.frame().scope.directories().contains(mkdir.after[mkdir.selected.unwrap()])
+    }),
+{}
+
 proof fn different(directory:Seq<u8>,path:Seq<u8>,parent:Seq<u8>,name:Seq<u8>)
     requires entry_spelling(path,parent,name), child_named(directory,parent,chosen(name)),
         !one_dot(chosen(name)) == one_dot(name), chosen(name).len() >= 2,
@@ -538,9 +561,10 @@ proof fn different(directory:Seq<u8>,path:Seq<u8>,parent:Seq<u8>,name:Seq<u8>)
 
 pub(super) fn reserve_native<W:WorkingDirectory,S:PathIo,M:Create>(cwd:&mut W,stat:&mut S,mkdir:&mut M,abi:Abi,input:&[u8])
     -> (r:ReservedOutput<W::Error>)
-    requires old(cwd).observations().len() == 0, old(stat).history().len() == 0, old(mkdir).history().len() == 0,
+    requires old(cwd).observations().len() == 0, old(stat).history().len() == 0, old(mkdir).mkdirs().len() == 0,
         abi == old(mkdir).native_target().abi(),
-    ensures reserved(input@,old(mkdir).native_target(),final(cwd).observations(),final(stat).history(),final(mkdir).history(),r),
+    ensures reserved(input@,old(mkdir).native_target(),final(cwd).observations(),final(stat).history(),final(mkdir).mkdirs(),r),
+        r is Ok ==> native_mkdir::at_latest(final(mkdir)),
         cwd_effect(*old(cwd),*final(cwd)),
 {
     proof { assert(stat.history() =~= Seq::<(StatCall,StatReply)>::empty()); }

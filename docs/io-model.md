@@ -779,10 +779,16 @@ the original cause with the pathname. The resulting `io::Error` has no
 `raw_os_error`. For a plain kernel error its source chain ends there.
 Exhaustion reports the parent after the finite attempt
 limit. This progress assumes returning creation calls and allocation.
-A successful attempt gives the owner that same absolute pathname. Dropping
-it attempts recursive removal of that pathname and ignores the reply. The
-binding must continue to identify the reserved directory. An unsuccessful
-cleanup can leave any prefix of the allowed removal effects.
+A successful attempt gives the owner that same absolute pathname. When
+Linux resolves the parent and applies a local creation with an isolated
+namespace effect, the successful syscall inserts one new directory at
+that resolved parent and final component. Its return identifies the
+binding in the namespace at that instant. A raw error keeps its original
+code and establishes only the reported failure. Dropping the owner
+attempts recursive removal of its pathname and ignores the reply.
+Attributing that removal to the reserved directory requires continued
+binding stability. An unsuccessful cleanup can leave any prefix of the
+allowed removal effects.
 An initial no-follow lookup preserves the current namespace and returning
 context. If the staging pathname already has a stable traversal scope, a
 successful lookup inherits that scope. A failed lookup needs no traversable

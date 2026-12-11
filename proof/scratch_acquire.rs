@@ -28,27 +28,27 @@ verus! {
         spec fn attempts(&self)->nat;
 
         proof fn progress(before:Self,after:Self)
-            requires after.history().drop_last()==before.history(), after.history().len()==before.history().len()+1,
-                after.history().last().2==0 || after.history().last().2==-(EEXIST as int),
+            requires after.mkdirs().drop_last()==before.mkdirs(), after.mkdirs().len()==before.mkdirs().len()+1,
+                after.mkdirs().last().raw==0 || after.mkdirs().last().raw==-(EEXIST as int),
             ensures after.attempts()<before.attempts();
 
     }
 
     spec fn created<M:MakeDirectory>(after:M,path:Seq<u8>)->Result<(),Error> {
-        if path.contains(0) {Err(Error::InvalidPath)} else {native_mkdir::result(after.history().last().2)}
+        if path.contains(0) {Err(Error::InvalidPath)} else {native_mkdir::result(after.mkdirs().last().raw)}
     }
 
     fn mkdir<M:MakeDirectory>(maker:&mut M,target:Target,path:&[u8],mode:u32)->(r:Result<(),Error>)
         ensures r==created(*final(maker),path@),
             (r is Ok || r==Err(Error::Os(EEXIST))) ==> final(maker).attempts()<old(maker).attempts(),
             if path@.contains(0) { *final(maker)==*old(maker) } else {
-                final(maker).history()==old(maker).history().push((native_mkdir::arguments(target.abi(),mode),path@,final(maker).history().last().2))
+                native_mkdir::returned(old(maker),final(maker),native_mkdir::arguments(target.abi(),mode),path@,final(maker).mkdirs().last().raw)
             },
     {
         let result=native_mkdir::create(maker,target,path,mode);
         proof {
             if !path@.contains(0) {
-                assert(maker.history().drop_last() =~= old(maker).history());
+                assert(maker.mkdirs().drop_last() =~= old(maker).mkdirs());
                 if result is Ok || result==Err(Error::Os(EEXIST)) { M::progress(*old(maker),*maker); }
             }
         }
@@ -62,7 +62,7 @@ verus! {
             ensures final(self).0==old(self).0, final(self).1.closes()==old(self).1.closes(),
                 r is Ok ==> final(maker).attempts()<old(maker).attempts(),
                 if old(self).0@.contains(0) { *final(maker)==*old(maker) } else {
-                    final(maker).history()==old(maker).history().push((native_mkdir::arguments(target.abi(),0o700),old(self).0@,final(maker).history().last().2))
+                    native_mkdir::returned(old(maker),final(maker),native_mkdir::arguments(target.abi(),0o700),old(self).0@,final(maker).mkdirs().last().raw)
                 },
                 match created(*final(maker),old(self).0@) {
                     Err(e) if e!=Error::Os(EEXIST) => r==Err(e) && descriptor_view(&final(self).1)==descriptor_view(&old(self).1) &&

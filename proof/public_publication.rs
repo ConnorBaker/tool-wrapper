@@ -67,13 +67,14 @@ fn new<K:CwdKernel,S:PathIo,M:Create>(
     cwd:&mut Cwd<K>,stat:&mut S,mkdir:&mut M,abi:Abi,destination:&[u8],
 ) -> (r:Result<Pending<Vec<u8>>,PublicationError<ReservationIo<i32>>>)
     requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0,
-        native_mkdir::Kernel::history(old(mkdir)).len() == 0,
+        old(mkdir).mkdirs().len() == 0,
         K::libc() == old(mkdir).native_target(), abi == old(mkdir).native_target().abi(),
     ensures reserved(destination@,old(mkdir).native_target(),final(cwd).observations(),
-        final(stat).history(),native_mkdir::Kernel::history(final(mkdir)),match r {
+        final(stat).history(),final(mkdir).mkdirs(),match r {
         Ok(pending) => Ok(pending.0), Err(e) => Err(e),
     }),
         cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
+        r is Ok ==> native_mkdir::at_latest(final(mkdir)),
 {
     let r = pinned!("new.rs");
     proof { Cwd::<K>::first_effect(*old(cwd),*cwd); }
@@ -351,14 +352,14 @@ fn reserve_and_build<K,S,M,B,C,E>(
 ) -> (r:Result<(reservation::Reserved<Vec<u8>,TempDir>,Result<C,E>),
     PublicationError<ReservationIo<i32>>>)
     where K:CwdKernel, S:PathIo, M:Create, B:FnOnce(&Vec<u8>)->Result<C,E>,
-    requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0, old(mkdir).history().len() == 0,
+    requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0, old(mkdir).mkdirs().len() == 0,
         K::libc() == old(mkdir).native_target(), abi == old(mkdir).native_target().abi(),
         forall|c:Cwd<K>,s:S,m:M,owner:reservation::Reserved<Vec<u8>,TempDir>|
             #[trigger] reserved(input@,old(mkdir).native_target(),
-                c.observations(),s.history(),m.history(),Ok(owner))
+                c.observations(),s.history(),m.mkdirs(),Ok(owner))
             ==> command.requires((&owner.staged,)),
     ensures reserved(input@,old(mkdir).native_target(),
-        final(cwd).observations(),final(stat).history(),final(mkdir).history(),
+        final(cwd).observations(),final(stat).history(),final(mkdir).mkdirs(),
         match r { Ok((owner,_)) => Ok(owner), Err(error) => Err(error) }),
         r matches Ok((owner,reply)) ==> command.ensures((&owner.staged,),reply),
         cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
