@@ -1,7 +1,7 @@
 //! Refine the pinned Rust launcher's caller-supplied cwd and environment.
 
 use crate::command_runtime::os2c as checked;
-use crate::command_setup::Credentials;
+use crate::command_setup::{self, Credentials};
 use crate::exec_runtime::install_effects;
 use crate::execvp;
 use crate::inheritance::{DescriptorTable, Table};
@@ -21,13 +21,13 @@ macro_rules! pinned {
 }
 
 macro_rules! check_hook_failure {
-    ($trace:expr, $ready:expr, $start:expr, $cwd:expr, $hooks:expr, $reply:expr) => {
+    ($trace:expr, $ready:expr, $start:expr, $cwd:expr, $credentials:expr, $hooks:expr, $reply:expr) => {
         proof! {
             let setup = $ready@.skip($start.len() as int);
             let steps = $trace.skip($ready@.len() as int);
             assert($trace.skip($start.len() as int) =~= setup + steps + Seq::empty());
             if $reply is Err {
-                join_stages(setup, steps, Seq::empty(), $cwd, $hooks, $reply);
+                join_stages(setup, steps, Seq::empty(), $cwd, $credentials, $hooks, $reply);
             }
         }
     };
@@ -35,7 +35,7 @@ macro_rules! check_hook_failure {
 
 macro_rules! check_exec_attempt {
     ($trace:expr, $ready:expr, $before:expr, $start:expr, $cwd:expr,
-        $hooks:expr, $program:expr, $argv:expr, $env:expr, $reply:expr) => {
+        $credentials:expr, $hooks:expr, $program:expr, $argv:expr, $env:expr, $reply:expr) => {
         proof! {
             let setup = $ready@.skip($start.len() as int);
             let steps = $before@.0.skip($ready@.len() as int);
@@ -46,7 +46,7 @@ macro_rules! check_exec_attempt {
             assert(is_exec(tail[index],$reply));
             assert($before@.0.is_prefix_of($trace));
             assert($trace.skip($start.len() as int) =~= setup + steps + tail);
-            join_stages(setup, steps, tail, $cwd, $hooks, $reply);
+            join_stages(setup, steps, tail, $cwd, $credentials, $hooks, $reply);
             assert($start.is_prefix_of($before@.0));
             assert forall|i: int| 0 <= i < $start.len() implies #[trigger] $trace[i] == $start[i] by {
                 assert($trace[i] == $before@.0[i]);
@@ -704,6 +704,7 @@ impl Command {
 pub(super) closed spec fn native_program(command:Command) -> Seq<u8> { command.program@ }
 
 pub(super) closed spec fn admissible_native(command:&Command) -> bool {
+    &&& !command.groups && !command.chroot
     &&& (command.cwd matches Some(path) ==> !nul(path@))
     &&& execvp::live_arguments(command.program@,command.argv@.map_values(|word:Bytes| word@))
 }
@@ -773,7 +774,7 @@ impl Command {
 
 pub(super) enum Effect {
     StreamRemap(Seq<Option<i32>>,Seq<native_pipes::Move>,Result<(),i32>),
-    BeforeDirectory(Result<(), i32>),
+    Credentials(Seq<command_setup::Receipt>,Result<(),i32>),
     ChangeDirectory(Seq<u8>, Result<usize, i32>),
     BeforeHooks(Result<(), i32>),
     Hook(usize, usize, usize, Result<(), i32>),
@@ -802,12 +803,6 @@ pub(super) trait Child: ChildState {
                     && final(self).trace() == old(self).trace().push(
                         Effect::ChangeDirectory(path@, Err(e))),
             };
-
-    fn before_directory(&mut self) -> (r: Result<(), i32>)
-        ensures final(self).trace() == old(self).trace().push(Effect::BeforeDirectory(r)),
-            final(self).pid() == old(self).pid(),
-            final(self).table() == old(self).table(), final(self).directory() == old(self).directory(),
-            final(self).environ() == old(self).environ();
 
     fn before_hooks(&mut self) -> (r: Result<(), i32>)
         ensures final(self).trace() == old(self).trace().push(Effect::BeforeHooks(r)),
@@ -1132,12 +1127,14 @@ pub(super) fn child_exec<C: Child>(io: &mut C, program: &[u8], argv: &[Bytes], e
 
 // The child can run a strict prefix of these phases. A returning failure
 // preserves earlier effects and never starts a later phase.
-spec fn staged(t: Seq<Effect>, cwd: Option<Seq<u8>>, hooks: usize, result: Result<(),i32>) -> bool {
+spec fn staged(t: Seq<Effect>, cwd: Option<Seq<u8>>, credentials:Credentials, hooks: usize, result: Result<(),i32>) -> bool {
     let n = if cwd is Some { 2int } else { 1int };
     &&& t.len() > 0
     &&& match t[0] {
-        Effect::BeforeDirectory(Err(e)) => t.len() == 1 && result == Err(e),
-        Effect::BeforeDirectory(Ok(())) => match cwd {
+        Effect::Credentials(log,Err(e)) => command_setup::completed(credentials,log,Err(e))
+            && t.len() == 1 && result == Err(e),
+        Effect::Credentials(log,Ok(())) => command_setup::completed(credentials,log,Ok(()))
+            && match cwd {
             Some(path) => t.len() > 1 && match t[1] {
                 Effect::ChangeDirectory(p,Err(e)) => p == path && t.len() == 2 && result == Err(e),
                 Effect::ChangeDirectory(p,Ok(_)) => p == path && after_cwd(t.skip(n),hooks,result),
@@ -1171,10 +1168,11 @@ spec fn is_exec(event: Effect, result: Result<(),i32>) -> bool {
 }
 
 proof fn join_stages(prefix: Seq<Effect>, steps: Seq<Effect>, tail: Seq<Effect>,
-    cwd: Option<&[u8]>, hooks: usize, result: Result<(),i32>)
+    cwd: Option<&[u8]>, credentials:Credentials, hooks: usize, result: Result<(),i32>)
     requires
         prefix.len() == if cwd is Some { 3nat } else { 2nat },
-        prefix[0] == Effect::BeforeDirectory(Ok(())),
+        prefix[0] matches Effect::Credentials(log,Ok(()))
+            && command_setup::completed(credentials,log,Ok(())),
         prefix.last() == Effect::BeforeHooks(Ok(())),
         cwd matches Some(path) ==> (prefix[1] matches
             Effect::ChangeDirectory(p,Ok(_)) && p == path@),
@@ -1184,7 +1182,7 @@ proof fn join_stages(prefix: Seq<Effect>, steps: Seq<Effect>, tail: Seq<Effect>,
             hook_run(steps,hooks,Ok(())) &&
                 exists|i: int| 0 <= i < tail.len() && is_exec(#[trigger] tail[i], result)
         },
-    ensures staged(prefix + steps + tail,match cwd { Some(path) => Some(path@), None => None },hooks,result),
+    ensures staged(prefix + steps + tail,match cwd { Some(path) => Some(path@), None => None },credentials,hooks,result),
 {
     let n = prefix.len() - 1;
     let events = (prefix + steps + tail).skip(n);
@@ -1227,22 +1225,22 @@ fn configure_streams<C:DirectTail>(io:&mut C,streams:&ChildPipes) -> (r:Result<(
     reply
 }
 
-spec fn after_remapping(t:Seq<Effect>, streams:&ChildPipes, cwd:Option<Seq<u8>>, hooks:usize,
+spec fn after_remapping(t:Seq<Effect>, streams:&ChildPipes, cwd:Option<Seq<u8>>, credentials:Credentials, hooks:usize,
     result:Result<(),i32>) -> bool {
     &&& t.len() > 0
     &&& t[0] matches Effect::StreamRemap(sources,_,reply) && sources == streams.sources()
         && match reply {
-            Ok(()) => staged(t.skip(1),cwd,hooks,result),
+            Ok(()) => staged(t.skip(1),cwd,credentials,hooks,result),
             Err(err) => t.len() == 1 && result == Err(err),
         }
 }
 
-fn child<C: DirectTail>(io: &mut C, streams: &ChildPipes, cwd: Option<&[u8]>, hooks: usize,
+fn child<C: DirectTail>(io: &mut C, streams: &ChildPipes, cwd: Option<&[u8]>, credentials:Credentials, hooks: usize,
     program: &[u8], argv: &[Bytes], env: Option<usize>) -> (r: Result<(),StageError>)
     requires cwd matches Some(path) ==> !nul(path@),
         execvp::live_arguments(program@,execvp::argv_words(argv)),
     ensures old(io).trace().is_prefix_of(final(io).trace()), final(io).pid() == old(io).pid(),
-        after_remapping(final(io).trace().skip(old(io).trace().len() as int),streams,match cwd { Some(path) => Some(path@), None => None },hooks,code(r)),
+        after_remapping(final(io).trace().skip(old(io).trace().len() as int),streams,match cwd { Some(path) => Some(path@), None => None },credentials,hooks,code(r)),
         r is Ok ==> successful_replacement(final(io),argv@) && final(io).trace().last()->Exec_0 == program@,
         r matches Err(StageError::Hook(e)) ==> (
             final(io).trace().last() matches Effect::Hook(_,_,_,Err(observed)) && observed == e),
@@ -1259,8 +1257,8 @@ fn child<C: DirectTail>(io: &mut C, streams: &ChildPipes, cwd: Option<&[u8]>, ho
                 assert(before.is_prefix_of(after));
                 assert(all[0] == before.last());
                 assert(all.skip(1) =~= after.skip(before.len() as int));
-                assert(staged(after.skip(before.len() as int),dir,hooks,$reply));
-                assert(after_remapping(all,streams,dir,hooks,$reply));
+                assert(staged(after.skip(before.len() as int),dir,credentials,hooks,$reply));
+                assert(after_remapping(all,streams,dir,credentials,hooks,$reply));
             }
         };
     }
@@ -1278,11 +1276,45 @@ fn child<C: DirectTail>(io: &mut C, streams: &ChildPipes, cwd: Option<&[u8]>, ho
     pinned!("child")
 }
 
-pub(super) trait DirectTail: Child + native_pipes::ForkChild {
+pub(super) type CredentialFrame = (i32,DescriptorTable,usize,usize,Seq<Effect>,Seq<native_pipes::Move>);
+
+pub(super) closed spec fn credential_frame<C:Child + ?Sized>(io:&C) -> CredentialFrame {
+    (io.pid(),io.table(),io.directory(),io.environ(),io.trace(),io.moves())
+}
+
+fn configure_credentials<C:DirectTail>(io:&mut C, credentials:Credentials) -> (r:Result<(),i32>)
+    ensures final(io).pid() == old(io).pid(), final(io).table() == old(io).table(),
+        final(io).directory() == old(io).directory(), final(io).environ() == old(io).environ(),
+        final(io).moves() == old(io).moves(),
+        {
+            let observed = final(io).credential_log().skip(old(io).credential_log().len() as int);
+            &&& command_setup::completed(credentials,observed,r)
+            &&& final(io).trace() == old(io).trace().push(Effect::Credentials(observed,r))
+        },
+{
+    io.observe_credential_frame();
+    let ghost start = io.credential_log();
+    let reply = credentials.apply(io);
+    io.observe_credential_frame();
+    io.record_credentials(Ghost(io.credential_log().skip(start.len() as int)),reply);
+    reply
+}
+
+pub(super) trait DirectTail: Child + native_pipes::ForkChild + command_setup::Linux<Frame=CredentialFrame> {
     type Error;
     spec fn error(errno:i32) -> Self::Error;
     spec fn hook_end(&self) -> End<Self::Error>;
     spec fn environment_at(&self,address:usize) -> Seq<Bytes>;
+
+    fn observe_credential_frame(&self)
+        ensures self.credential_frame() == credential_frame(self);
+
+    fn record_credentials(&mut self,calls:Ghost<Seq<command_setup::Receipt>>,reply:Result<(),i32>)
+        ensures final(self).pid() == old(self).pid(), final(self).table() == old(self).table(),
+            final(self).directory() == old(self).directory(), final(self).environ() == old(self).environ(),
+            final(self).moves() == old(self).moves(), final(self).credentials() == old(self).credentials(),
+            final(self).credential_log() == old(self).credential_log(),
+            final(self).trace() == old(self).trace().push(Effect::Credentials(calls@,reply));
 
     // Record the completed remap without making another native call.
     fn remap_effect(&mut self,sources:Ghost<Seq<Option<i32>>>,moves:Ghost<Seq<native_pipes::Move>>,
@@ -1314,12 +1346,12 @@ spec fn tail_failure<E>(effects:Seq<Effect>, end:End<E>, errno:i32) -> bool {
 
 spec fn matching_end<E>(command:&Command, streams:&ChildPipes, effects:Seq<Effect>, end:End<E>) -> bool {
     let cwd = configured_directory(command);
-    ||| (end matches End::Replaced(image) && after_remapping(effects,streams,cwd,command.hooks,Ok(()))
+    ||| (end matches End::Replaced(image) && after_remapping(effects,streams,cwd,command.credentials,command.hooks,Ok(()))
         && (effects.last() matches Effect::Exec(program,argv,_,_,Ok(installed))
             && program == command.program@ && argv == command.argv@.map_values(|word:Bytes| word@)
             && installed == image@))
     ||| exists|errno:i32| #[trigger] tail_failure(effects,end,errno)
-        && after_remapping(effects,streams,cwd,command.hooks,Err(errno))
+        && after_remapping(effects,streams,cwd,command.credentials,command.hooks,Err(errno))
 }
 
 fn run_in_place<L:InPlace>(io:&mut L, command:&Command, prepared:ChildPipes, rows:Option<&Env>,
@@ -1335,7 +1367,7 @@ fn run_in_place<L:InPlace>(io:&mut L, command:&Command, prepared:ChildPipes, row
     let ghost before = tail.trace();
     let cwd = match &command.cwd { Some(path) => Some(path.as_slice()), None => None };
     proof { assert(configured_directory(command) == match cwd { Some(path)=>Some(path@), None=>None }); }
-    let reply = child(&mut tail,&prepared,cwd,command.hooks,command.program.as_slice(),command.argv.as_slice(),env);
+    let reply = child(&mut tail,&prepared,cwd,command.credentials,command.hooks,command.program.as_slice(),command.argv.as_slice(),env);
     let end = match reply {
         Ok(()) => End::Replaced(Ghost(installed_image(&tail))),
         Err(StageError::Native(error)) => End::Failure(Failure::Native(tail.errno_error(error))),
@@ -1344,7 +1376,7 @@ fn run_in_place<L:InPlace>(io:&mut L, command:&Command, prepared:ChildPipes, row
     proof {
         let seen = tail.trace().skip(before.len() as int);
         let directory = configured_directory(command);
-        assert(after_remapping(seen,&prepared,directory,command.hooks,code(reply)));
+        assert(after_remapping(seen,&prepared,directory,command.credentials,command.hooks,code(reply)));
         assert(seen.len() > 0);
         assert(seen.last() == tail.trace().last());
         match reply {
@@ -1355,10 +1387,10 @@ fn run_in_place<L:InPlace>(io:&mut L, command:&Command, prepared:ChildPipes, row
                 assert(matching_end(command,&prepared,seen,end));
             },
             Err(StageError::Native(error)) | Err(StageError::Hook(error)) => {
-                assert(after_remapping(seen,&prepared,directory,command.hooks,Err(error)));
+                assert(after_remapping(seen,&prepared,directory,command.credentials,command.hooks,Err(error)));
                 assert(tail_failure(seen,end,error));
                 assert(exists|n:i32| #[trigger] tail_failure(seen,end,n)
-                    && after_remapping(seen,&prepared,directory,command.hooks,Err(n)));
+                    && after_remapping(seen,&prepared,directory,command.credentials,command.hooks,Err(n)));
             },
         }
         assert(matching_end(command,&prepared,seen,end));

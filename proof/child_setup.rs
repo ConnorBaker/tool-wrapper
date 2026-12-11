@@ -58,8 +58,8 @@ pub(super) open spec fn effects<
         #[trigger] after_exec(fd,c1.table()) ==
             native_pipes::operand(p.config.child.sources(),fd,p.config.original@,c0.table()))
     &&& if replies.len() < 2 { i0 == i1 } else {
-        let from = i0.trace();
-        let to = i1.trace();
+        let from = i0.credential_log();
+        let to = i1.credential_log();
         let observed = to.skip(from.len() as int);
         from.is_prefix_of(to)
             && command_setup::completed(*p.config.credentials,observed,replies[1])

@@ -93,29 +93,35 @@ pub(super) closed spec fn completed(c: Credentials, observations: Seq<Receipt>, 
 }
 
 pub(super) trait Linux {
+    type Frame;
     spec fn credentials(&self) -> State;
-    spec fn trace(&self) -> Seq<Receipt>;
+    spec fn credential_log(&self) -> Seq<Receipt>;
+    spec fn credential_frame(&self) -> Self::Frame;
 
     fn setgid(&mut self,id: u32) -> (r: Result<(),i32>)
-        ensures final(self).trace() == old(self).trace().push((Operation::EffectiveGroup(id),r)),
+        ensures final(self).credential_frame() == old(self).credential_frame(),
+            final(self).credential_log() == old(self).credential_log().push((Operation::EffectiveGroup(id),r)),
             final(self).credentials() == after(old(self).credentials(),(Operation::EffectiveGroup(id),r));
 
     fn setgroups(&mut self,count: usize,list: Option<usize>) -> (r: Result<(),i32>)
         requires count == 0, list == None,
-        ensures final(self).trace() == old(self).trace().push((Operation::Supplementary(count,list),r)),
+        ensures final(self).credential_frame() == old(self).credential_frame(),
+            final(self).credential_log() == old(self).credential_log().push((Operation::Supplementary(count,list),r)),
             final(self).credentials() == after(old(self).credentials(),(Operation::Supplementary(count,list),r));
 
     fn setuid(&mut self,id: u32) -> (r: Result<(),i32>)
-        ensures final(self).trace() == old(self).trace().push((Operation::EffectiveUser(id),r)),
+        ensures final(self).credential_frame() == old(self).credential_frame(),
+            final(self).credential_log() == old(self).credential_log().push((Operation::EffectiveUser(id),r)),
             final(self).credentials() == after(old(self).credentials(),(Operation::EffectiveUser(id),r));
 }
 
 impl Credentials {
     pub(super) fn apply<K: Linux>(&self, io: &mut K) -> (r: Result<(),i32>)
-        ensures old(io).trace().is_prefix_of(final(io).trace()),
-            completed(*self,final(io).trace().skip(old(io).trace().len() as int),r),
+        ensures final(io).credential_frame() == old(io).credential_frame(),
+            old(io).credential_log().is_prefix_of(final(io).credential_log()),
+            completed(*self,final(io).credential_log().skip(old(io).credential_log().len() as int),r),
             final(io).credentials() == credentials_at(old(io).credentials(),
-                final(io).trace().skip(old(io).trace().len() as int)),
+                final(io).credential_log().skip(old(io).credential_log().len() as int)),
     {
         reveal_with_fuel(credentials_at,4);
         pinned!("credentials")

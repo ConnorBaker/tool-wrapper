@@ -1656,6 +1656,14 @@ an error. This restores the original bindings on the returning failure.
 The supervised path starts preparation with all three standard slots
 occupied. There, separation from those slots follows from fresh allocation.
 
+After remap succeeds, stable commands apply the requested group ID before
+the user ID. A requested user ID also attempts to clear supplementary
+groups. Lack of permission for that one clearing call permits the user ID
+attempt. Any other returning credential failure skips directory changes,
+group setup, hooks, and exec. The projection records effective IDs and the
+supplementary group list. Linux and the pinned libc govern authorization,
+additional credential state, and delivery to other threads.
+
 ### Program lookup and image replacement
 
 An admitted native command passes libc its program bytes, argument vector
