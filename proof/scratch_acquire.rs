@@ -109,7 +109,7 @@ verus! {
         descriptor_view(io).contains_key(dir.slot()) &&
             descriptor_view(io)[dir.slot()].description==dir.description()
     }
-    trait CandidateStatus:Linux + native_fd_status::Kernel {
+    trait CandidateStatus:Linux + native_fd_status::Kernel + Blocking {
         // A successful status of this retained Linux descriptor names its inode.
         proof fn observed_candidate_inode(
             &self,target:Target,dir:Self::File,receipt:native_fd_status::Receipt,info:Stat,
@@ -1351,32 +1351,38 @@ verus! {
         match target.abi() {Abi::Arm=>ARM_FLOCK,Abi::X86=>X86_FLOCK}
     }
 
-    pub(super) trait Blocking:Physical + Sized {
+    pub(super) open spec fn same_status<K:status::History + Observed>(before:&K,after:&K)->bool {
+        &&& status::unchanged(before,after)
+        &&& before.status_history()==after.status_history()
+        &&& before.metadata()==after.metadata()
+    }
+
+    pub(super) trait Blocking:status::History + Observed {
         spec fn flock_request(&self)->(u32,i32,u32,i64);
-        // Another open description holding this inode's lock at the attempt.
+        // A conflicting holder at the returned lock observation.
         spec fn blocker(&self)->Option<int>;
         fn flock(&mut self,opcode:u32,slot:i32,flags:u32)->(r:i64)
             requires slot>=0,
             ensures -4095<=r<=0, final(self).flock_request()==(opcode,slot,flags,r),
-                status::preserved(old(self),final(self)),
-                flags==LOCK_EX|LOCK_NB && old(self).slots().contains_key(slot as u32) ==> {
+                same_status(old(self),final(self)),
+                old(self).slots().contains_key(slot as u32) ==> {
                     let competing=final(self).blocker() matches Some(other) &&
                         other!=old(self).slots()[slot as u32].descriptor.description;
-                    &&& (competing ==> r<0)
-                    &&& (r==-(EWOULDBLOCK as i64) ==> competing)
+                    &&& ((flags==LOCK_EX || flags==LOCK_EX|LOCK_NB) && r==0 ==> !competing)
+                    &&& (flags==LOCK_EX|LOCK_NB && r==-(EWOULDBLOCK as i64) ==> competing)
                 };
     }
 
     pub(super) fn libc_flock<L:Blocking>(kernel:&mut L,target:Target,slot:i32,flags:u32)->(r:Result<i32,i32>)
         requires slot>=0,
         ensures final(kernel).flock_request().0==flock_number(target) && final(kernel).flock_request().1==slot &&
-            final(kernel).flock_request().2==flags, status::preserved(old(kernel),final(kernel)),
+            final(kernel).flock_request().2==flags, same_status(old(kernel),final(kernel)),
             -4095<=final(kernel).flock_request().3<=0,
-            flags==LOCK_EX|LOCK_NB && old(kernel).slots().contains_key(slot as u32) ==> {
+            old(kernel).slots().contains_key(slot as u32) ==> {
                 let competing=final(kernel).blocker() matches Some(other) &&
                     other!=old(kernel).slots()[slot as u32].descriptor.description;
-                &&& (competing ==> r is Err)
-                &&& (r==Err(EWOULDBLOCK) ==> competing)
+                &&& ((flags==LOCK_EX || flags==LOCK_EX|LOCK_NB) && r is Ok ==> !competing)
+                &&& (flags==LOCK_EX|LOCK_NB && r==Err(EWOULDBLOCK) ==> competing)
             },
             r==if final(kernel).flock_request().3<0 {
                 Err((-(final(kernel).flock_request().3 as int)) as i32)
@@ -1391,9 +1397,13 @@ verus! {
         include!(concat!(env!("RUST_SCRATCH"),"/flock_cvt.rs"))
     }
 
-    fn lock_slot<L:Blocking,F:Slot>(kernel:&mut L,target:Target,dir:&F)->(r:Result<(),i32>)
-        ensures final(kernel).flock_request().0==flock_number(target) && final(kernel).flock_request().1==dir.slot() &&
+    fn lock_slot<K:CandidateStatus>(kernel:&mut K,target:Target,dir:&K::File)->(r:Result<(),i32>)
+        where K::File:Slot
+        requires owns_candidate(old(kernel),*dir),
+        ensures same_status(old(kernel),final(kernel)),
+            final(kernel).flock_request().0==flock_number(target) && final(kernel).flock_request().1==dir.slot() &&
             final(kernel).flock_request().2==LOCK_EX,
+            r is Ok ==> !(final(kernel).blocker() matches Some(other) && other!=dir.description()),
             r==if final(kernel).flock_request().3<0 {Err((-(final(kernel).flock_request().3 as int)) as i32)} else {Ok(())},
     {
         include!(concat!(env!("RUST_SCRATCH"),"/blocking_slot.rs"))
@@ -1418,15 +1428,15 @@ verus! {
         }
     }
 
-    struct NativeScratch<K:Linux,M,C,B,R> {
-        path:ScratchPath<K>, mkdir:M, cwd:Cwd<C>, flock:B, listing:Option<R>, target:Target,
+    struct NativeScratch<K:Linux,M,C,R> {
+        path:ScratchPath<K>, mkdir:M, cwd:Cwd<C>, listing:Option<R>, target:Target,
         cursor:Ghost<Option<ListingKey>>,
         anchor:Ghost<Option<(Seq<u8>,Result<(),Reason<i32>>)>>,
         candidate:Ghost<Candidate<K::File>>,
     }
 
-    impl<K:CandidateStatus,M:MakeDirectory,C:CwdKernel,B:Blocking,R:ReadDirectory> acquire::Acquire
-        for NativeScratch<K,M,C,B,R> where K::File:Slot {
+    impl<K:CandidateStatus,M:MakeDirectory,C:CwdKernel,R:ReadDirectory> acquire::Acquire
+        for NativeScratch<K,M,C,R> where K::File:Slot {
         type Error=Error;
         type Handle=K::File;
         type Listing=DirectoryEntries<R>;
@@ -1514,8 +1524,12 @@ verus! {
         }
 
         fn lock(&mut self,dir:&K::File)->Result<(),Error> {
-            let result=match lock_slot(&mut self.flock,self.target,dir) {Ok(())=>Ok(()),Err(e)=>Err(Error::Os(e))};
+            let raw=include!(concat!(env!("RUST_SCRATCH"),"/acquire_lock.rs"));
+            let result=match raw {Ok(())=>Ok(()),Err(e)=>Err(Error::Os(e))};
             proof {
+                let request=self.path.1.flock_request();
+                assert(request.0==flock_number(self.target) && request.1==dir.slot() && request.2==LOCK_EX);
+                assert(result==if request.3<0 {Err(Error::Os((-(request.3 as int)) as i32))} else {Ok(())});
                 self.candidate=Ghost(Candidate{held:result is Ok,
                     checks:self.admission().push(acquire::Check::Lock(*dir,result)),..self.candidate@});
             }
@@ -1554,13 +1568,13 @@ verus! {
 
     }
 
-    impl<K:CandidateStatus,M:MakeDirectory,C:CwdKernel,B:Blocking,R:ReadDirectory> super::public::Location
-        for NativeScratch<K,M,C,B,R> where K::File:Slot {
+    impl<K:CandidateStatus,M:MakeDirectory,C:CwdKernel,R:ReadDirectory> super::public::Location
+        for NativeScratch<K,M,C,R> where K::File:Slot {
         fn export(&self)->(r:Vec<u8>) { self.path.0.clone() }
     }
 
-    impl<K:CandidateStatus,M:MakeDirectory,C:CwdKernel,B:Blocking,R:ReadDirectory>
-        NativeScratch<K,M,C,B,R> where K::File:Slot {
+    impl<K:CandidateStatus,M:MakeDirectory,C:CwdKernel,R:ReadDirectory>
+        NativeScratch<K,M,C,R> where K::File:Slot {
         fn acquire_with_marker<U:Credentials>(&mut self,uid:&U,marker:&[u8])
             ->(r:Result<ScratchDirectory<K::File>,ScratchAcquireError<Error>>)
             requires old(self).consistent(), old(self).fresh(), old(self).candidate() is None, old(self).listing_cursor() is None,

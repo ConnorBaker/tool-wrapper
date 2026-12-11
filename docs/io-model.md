@@ -547,9 +547,13 @@ lookup errno retires the candidate and is returned as the acquisition error.
 A returning pathname lookup preserves the namespace and live descriptor
 bindings. Both descriptor samples borrow the exact still-owned slot that
 was opened for that candidate. Each success supplies identity, owner and
-mode from that sample. Each failure preserves its native errno. The
-identity comparison refers to those samples. The retained descriptor
-continues to name its directory if the pathname later changes.
+mode from that sample. The intervening blocking exclusive lock borrows
+the same slot and retains the first status observation. A returned lock
+error preserves its errno and stops admission before the second sample.
+A successful lock excludes competing open descriptions at return. A
+conflicting holder at the start can make the operation wait. The identity
+comparison refers to the samples. The retained descriptor continues to
+name its directory if the pathname later changes.
 
 Scratch release opens `.` relative to the original live slot. Each
 interrupted open leaves that slot and every other binding intact. A success

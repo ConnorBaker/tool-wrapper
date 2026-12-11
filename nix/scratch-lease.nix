@@ -137,7 +137,7 @@ runCommand "rust-linux-scratch-lease" { } ''
     echo '}'
   } > "$out/metadata.rs"
   awk '/^pub[(]crate[)] fn file_identity[(]/{getline;print;exit}' ${../src/files.rs} | sed 's/info.dev()/info.dev/;s/info.ino()/info.ino/' > "$out/identity.rs"
-  body '^    fn lock[(]' '^    }$' | sed 's/dir.lock()/blocking(dir)/' > "$out/acquire_lock.rs"
+  body '^    fn lock[(]' '^    }$' | sed 's/dir.lock()/lock_slot(\&mut self.path.1,self.target,dir)/' > "$out/acquire_lock.rs"
   {
     echo '{'
     sed -n '1336,1337p' ${staticRustLibSrc}/std/src/sys/fs/unix.rs | sed \
