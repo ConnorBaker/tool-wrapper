@@ -627,18 +627,19 @@ static SCAN_START: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 static SCAN_LEN: AtomicUsize = AtomicUsize::new(0);
 static SCAN_RESULT: AtomicUsize = AtomicUsize::new(0);
 
-fn arbitrary_end(bytes: &[u8], delimiter: u8) -> usize {
+fn arbitrary_end(delimiter: u8, bytes: &[u8]) -> Option<usize> {
     assert_eq!(delimiter, 0);
     assert_eq!(
         bytes.as_ptr().cast_mut(),
         SCAN_START.load(Ordering::Relaxed)
     );
     assert_eq!(bytes.len(), SCAN_LEN.load(Ordering::Relaxed));
-    SCAN_RESULT.load(Ordering::Relaxed)
+    let position = SCAN_RESULT.load(Ordering::Relaxed);
+    (position < bytes.len()).then_some(position)
 }
 
 #[kani::proof]
-#[kani::stub(crate::bytes::first, arbitrary_end)]
+#[kani::stub(memchr::memchr, arbitrary_end)]
 #[kani::unwind(5)]
 fn object_elf64_native_name_origin() {
     let record: [u8; 64] = kani::any();
