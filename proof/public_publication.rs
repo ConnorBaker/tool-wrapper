@@ -341,6 +341,33 @@ fn build<P,C,E,B:FnOnce(&P)->Result<C,E>>(command:B,staged:&P) -> (r:Result<C,E>
     pinned!("build.rs")
 }
 
+fn reserve_and_build<W,S,M,B,C,E>(
+    cwd:&mut W, stat:&mut S, mkdir:&mut M, abi:crate::native_commit::Abi, input:&[u8], command:B,
+) -> (r:Result<(reservation::Reserved<Vec<u8>,TempDir>,Result<C,E>),
+    PublicationError<crate::native_reservation::ReservationIo<W::Error>>>)
+    where W:crate::path_coordinates::WorkingDirectory, S:crate::native_direct_output::PathIo,
+        M:crate::native_reservation::Create, B:FnOnce(&Vec<u8>)->Result<C,E>,
+    requires old(cwd).observations().len() == 0, old(stat).history().len() == 0, old(mkdir).history().len() == 0,
+        abi == old(mkdir).native_target().abi(),
+        forall|c:W,s:S,m:M,owner:reservation::Reserved<Vec<u8>,TempDir>|
+            #[trigger] crate::native_reservation::reserved(input@,old(mkdir).native_target(),
+                c.observations(),s.history(),m.history(),Ok(owner))
+            ==> command.requires((&owner.staged,)),
+    ensures crate::native_reservation::reserved(input@,old(mkdir).native_target(),
+        final(cwd).observations(),final(stat).history(),final(mkdir).history(),
+        match r { Ok((owner,_)) => Ok(owner), Err(error) => Err(error) }),
+        r matches Ok((owner,reply)) ==> command.ensures((&owner.staged,),reply),
+{
+    use crate::native_reservation as native;
+    match pinned!("producer-reserve.rs") {
+        Ok(reserved) => {
+            let reply = pinned!("producer-build.rs");
+            Ok((reserved,reply))
+        },
+        Err(error) => Err(error),
+    }
+}
+
 #[verifier::inline]
 spec fn produced<A,P,R,G,B,C,H,S>(
     reservation:&A, fs:&P, tool:&R, resources:&G, destination:Seq<u8>, command:B, edit:C,

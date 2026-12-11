@@ -326,14 +326,21 @@ and the caller's editor contract. The native parent proof now passes its
 returned actor directly into the initial publication view. The projection
 from that view's physical slots yields the descriptor table after command
 destruction, and the original report keeps the recorded signal restoration.
-A returning builder error preserves the original cause at
-`BuildProducerCommand` and reports the retained owner's close from the
-filesystem left by the builder. The reservation and command builder still
-need to supply the retained owner and establish the cleanup conditions at
-each cut. Replacing the declined producer report with an invalid-path
+The source-linked builder handoff calls the native reservation and
+passes its exact staged child to the user's builder. A reservation error
+skips the call. Either returning builder result carries the same original
+directory owner. A returning builder error preserves the original cause
+at `BuildProducerCommand` and reports the retained owner's close from
+the filesystem left by the builder. The value and ownership handoff
+keeps the callback's usual invocation contract. Carrying the physical
+state from reservation through the callback to native supervision or
+directly to failed-builder cleanup remains open. That state must
+establish the cleanup admission at the applicable cut. Replacing the declined producer report with an invalid-path
 error fails the native completion theorem and the reservation result law
 after authenticating the changed shipping source. Attributing the builder
 error to directory creation fails the native rejection theorem.
+Passing the destination to the builder instead of the staged child fails
+both the native callback-operand proof and the producer result law.
 [Same-actor cleanup](../proof/public_publication.rs)
 · [Native supervision return](../proof/native_parent.rs)
 · [Exact lookup and drop](../proof/native_reservation.rs)

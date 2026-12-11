@@ -877,8 +877,13 @@ publication result and the separate result of closing that same directory.
 A failure before reservation reports that no directory owner was obtained.
 Dropping an unused value or unwinding invokes best-effort cleanup. For the
 producer entry, the directory stays owned during command construction and
-supervision. It is released on rejected construction or supervision and
-after a publication attempt. A returning builder failure reports that
+supervision. A reservation error skips the builder. A successful
+reservation supplies the builder with a borrow of its staged child.
+The same directory owner survives a returning command or builder error.
+The caller's builder can change the filesystem while it runs. Cleanup
+works from the filesystem after those effects and attempts the original
+owner's pathname. The owner is released on rejected construction or
+supervision and after a publication attempt. A returning builder failure reports that
 error at command construction without starting supervision or invoking
 the editor. The cleanup report comes from closing the retained directory
 on the filesystem left by the builder. On producer rejection, closing the retained
