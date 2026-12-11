@@ -45,7 +45,7 @@ runCommand "tool-wrapper-native-invocation" { } ''
   }
 
   # Interpret the single static by one PAtomic permission, in initializer order.
-  test "$(awk '/\<INVOCATION\>/{n++} END {print n}' "$reader")" -eq 3
+  test "$(sed '/^mod tests {$/,/^}$/d' "$reader" | awk '/\<INVOCATION\>/{n++} END {print n}')" -eq 3
   sed -n 's/^static INVOCATION: AtomicU8 = \(.*\);$/\1/p' "$reader" > "$out/word.rs"
   fragment '/^pub extern "C" fn save_invocation()/,/^}$/p' |
     sed 's/\&mut StartupQueries/\&mut io/' > "$out/capture.rs"

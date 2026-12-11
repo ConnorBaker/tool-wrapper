@@ -14,6 +14,15 @@ let
     echo "08d1a86570bc6a8a3c18b578ce39c096b6e5a2e1116911814aa4e4014aa9584a  $reader" | sha256sum --check
     mkdir -p "$out"
     block() { { echo '{'; sed -n "$1" "$reader"; echo '}'; } > "$out/$2.rs"; }
+    sha256sum --check <<'EOF'
+    3b54fde7851f3bc39a17866d3ef7230bb7591d465cdf1c2d63019ece8e8ca983  ${vendor}/object-0.41.0/src/archive.rs
+    051704ef1f34f6dd31616289053f936e454a2ca7a4322a0e82b870bafb8efcdf  ${vendor}/object-0.41.0/src/ebcdic.rs
+    EOF
+    {
+      echo '{'
+      sed -n '87,105p' "$reader" | sed 's/archive:://g;s/Self::parse_aixbig(data)/outside_thin()/;s/Self::parse_zos(data)/outside_thin()/'
+      echo 'Ok((len,tail,thin)) }'
+    } > "$out/prefix.rs"
     block '123,127p' probe
     block '145,213p' admission
     block '352,356p' lookup
@@ -187,6 +196,7 @@ let
   publicExec = pkgs.callPackage ./public-exec.nix { inherit src; };
   nativeWait = pkgs.callPackage ./native-wait.nix { inherit vendor; };
   nativePipes = pkgs.callPackage ./native-pipes.nix {
+    inherit vendor muslSrc;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   nativeGroup = pkgs.callPackage ./native-group.nix {

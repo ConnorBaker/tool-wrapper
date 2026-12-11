@@ -41,23 +41,27 @@ proof_trait! {
             spec fn header_reads(&self) -> Seq<u64>;
             spec fn read_errors(&self) -> Seq<Self::Error>;
             spec fn resources_available(&self) -> bool;
+            #[verifier::prophetic]
+            open spec fn ready(&self) -> bool { true }
         }
         type Error;
         fn read(&mut self, start:u64, len:u64) -> (r:Result<Vec<u8>,Self::Error>) {
-            ensures final(self).header_reads() == old(self).header_reads(),
+            requires old(self).ready(),
+            ensures final(self).ready(), final(self).image() == old(self).image(), final(self).header_reads() == old(self).header_reads(),
                 final(self).read_errors() == match r { Ok(_) => old(self).read_errors(), Err(e) => old(self).read_errors().push(e) },
                 r matches Ok(bytes) ==> bytes.len() == len && located(old(self).image(), start as int, bytes@),
-                old(self).resources_available() && start as int + len <= old(self).image().len() ==> r is Ok,
+                old(self).resources_available() && len <= usize::MAX && start as int + len <= old(self).image().len() ==> r is Ok,
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures final(io).header_reads() == old(io).header_reads(),
+    requires old(io).ready(),
+    ensures final(io).ready(), final(io).image() == old(io).image(), final(io).header_reads() == old(io).header_reads(),
         propagated(old(io).read_errors(),final(io).read_errors(),r),
         r matches Ok(table) ==> from_range(old(io).image(), range, &table),
         old(io).resources_available() &&
-            (range matches Some(region) ==> region.start as int + region.size <= old(io).image().len()) ==> r is Ok,
+            (range matches Some(region) ==> region.size <= usize::MAX && region.start as int + region.size <= old(io).image().len()) ==> r is Ok,
 ))]
 pub(super) fn load_table<I: TableIo>(
     io: &mut I,
@@ -118,38 +122,38 @@ verus! {
                 offset as int + len <= headers[i].offset as int + header::LENGTH)
     }
 
-    pub(super) open spec fn snapshot(image: Seq<u8>, magic: Seq<u8>, headers: Seq<Indexed>, table: &Table) -> bool {
-        &&& located(image, 0, magic) && located(image, table.start as int, table.bytes@)
+    pub(super) open spec fn snapshot(image: Seq<u8>, magic: Seq<u8>, headers: Seq<Indexed>, table: (u64, Seq<u8>)) -> bool {
+        &&& located(image, 0, magic) && located(image, table.0 as int, table.1)
         &&& headers_located(image,headers)
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures ordered(headers@) ==> r.is_some() == (offset as int + len <= size &&
-            available(magic.len() as nat, headers@, table.start, table.bytes.len() as nat, offset, len)),
+            available(magic.len() as nat, headers@, table.0, table.1.len() as nat, offset, len)),
         r matches Some(bytes) ==> bytes.len() == len && offset as int + len <= size &&
-        forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image, magic@, headers@, table) ==>
+        forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image, magic@, headers@, (table.0,table.1@)) ==>
             located(image, offset as int, bytes@),
 ))]
 pub(super) fn read_snapshot<'a>(
     size: u64,
     magic: &'a [u8],
     headers: &'a [Indexed],
-    table: &'a Table,
+    table: (u64, &'a [u8]),
     offset: u64,
     len: u64,
 ) -> Option<&'a [u8]> {
     range_end(offset, len, size)?;
     if len == 0 {
         let empty: &[u8] = &[];
-        proof! { assert forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image,magic@,headers@,table) implies
+        proof! { assert forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image,magic@,headers@,(table.0,table.1@)) implies
         located(image,offset as int,empty@) by { assert(image.subrange(offset as int,offset as int) =~= empty@); } }
         return Some(empty);
     }
     if let Some(bytes) = within(magic, 0, offset, len) {
         return Some(bytes);
     }
-    if let Some(bytes) = within(&table.bytes, table.start, offset, len) {
+    if let Some(bytes) = within(table.1, table.0, offset, len) {
         return Some(bytes);
     }
     let mut lo = 0;
@@ -167,7 +171,7 @@ pub(super) fn read_snapshot<'a>(
         if offset < entry.offset {
             hi = mid;
         } else if let Some(bytes) = within(&entry.raw, entry.offset, offset, len) {
-            proof! { assert forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image,magic@,headers@,table)
+            proof! { assert forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image,magic@,headers@,(table.0,table.1@))
             implies located(image,offset as int,bytes@) by { assert(located(image,entry.offset as int,headers@[mid as int].raw@)); } }
             return Some(bytes);
         } else {
@@ -181,10 +185,10 @@ pub(super) fn read_snapshot<'a>(
 // inside the requested, retained region and is omitted from the returned bytes.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r matches Some(name) ==> start <= end <= size && name.len() < end - start && !name@.contains(delimiter),
-        forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image,magic@,headers@,table) ==> {
+        forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image,magic@,headers@,(table.0,table.1@)) ==> {
             let region = image.subrange(start as int,end as int);
             &&& ordered(headers@) ==> r.is_some() == (start <= end <= size &&
-                available(magic.len() as nat,headers@,table.start,table.bytes.len() as nat,start,(end-start) as u64)
+                available(magic.len() as nat,headers@,table.0,table.1.len() as nat,start,(end-start) as u64)
                 && region.contains(delimiter))
             &&& r matches Some(name) ==> located(image,start as int,name@) && image[start+name.len()] == delimiter
         },
@@ -193,7 +197,7 @@ pub(super) fn read_until_snapshot<'a>(
     size: u64,
     magic: &'a [u8],
     headers: &'a [Indexed],
-    table: &'a Table,
+    table: (u64, &'a [u8]),
     start: u64,
     end: u64,
     delimiter: u8,
@@ -203,7 +207,7 @@ pub(super) fn read_until_snapshot<'a>(
     let result = read_until(region, 0, len, delimiter);
     proof! {
         assert(region@.subrange(0, len as int) =~= region@);
-        assert forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image,magic@,headers@,table)
+        assert forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image,magic@,headers@,(table.0,table.1@))
             implies image.subrange(start as int,end as int) == region@ &&
                 (result matches Some(name) ==> located(image,start as int,name@) && image[start+name.len()] == delimiter) by {
             assert(located(image,start as int,region@));

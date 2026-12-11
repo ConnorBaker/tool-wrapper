@@ -212,6 +212,28 @@ runCommand "native-publication-commit" { } ''
     -e '/\.map_err(Into::into)/d' > "$out/direct-unlink.rs"
 
   output=${src}/src/output.rs
+  {
+    echo '{'
+    fragment '^fn lookup<T>[(]' "$output" | sed 's/e.kind() == io::ErrorKind::NotFound/not_found(e)/'
+    echo '}'
+  } > "$out/publication-lookup-value.rs"
+  {
+    echo '{'
+    fragment '^fn regular_at[(]' "$output" | sed \
+      -e 's/statat(parent, path, /statat(io, abi, parent, path, /;s/AtFlags::SYMLINK_NOFOLLOW/nofollow/;s/AtFlags::empty()/0/' \
+      -e 's/let stat = \(.*\))?;/let stat = match \1) { Ok(stat) => stat, Err(error) => return Err(error) };/' \
+      -e 's/FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile/regular_mode(stat.mode)/'
+    echo '}'
+  } > "$out/publication-regular-at.rs"
+  fragment '^    fn destination[(]' "$output" | sed \
+    -e 's/regular_at(parent, Path::new(OsStr::from_bytes(name)))/regular_at(io, abi, parent.descriptor, name)/' \
+    -e 's/regular_at(CWD, Path::new(OsStr::from_bytes(name)))/regular_at(io, abi, -100, name)/' > "$out/publication-destination.rs"
+  fragment '^    fn lookup[(].*Lookup<bool,' "$output" | sed \
+    's/regular_at(CWD, path)/regular_at(io, abi, cwd, path)/' > "$out/publication-initial.rs"
+  fragment '^    fn lookup[(].*Lookup<Entry,' "$output" | sed \
+    's/Entry::at(path)/entry_at(io, abi, path)/' > "$out/publication-staged-entry.rs"
+  fragment '^    fn stat[(]' "$output" | sed \
+    's/Entry::from_file(file)/entry_from_file(io, abi, file)/' > "$out/publication-staged-stat.rs"
   awk '/^    fn parent\(&mut self, directory:/,/^    }/' "$output" | sed '1d;$d' | sed \
     -e 's/open_nonblocking(/open_nonblocking(io, abi,/' \
     -e 's/OsStr::from_bytes(directory)/directory_path/;s/OFlags::RDONLY/rdonly/;s/OFlags::DIRECTORY/directory/' > "$out/parent.rs"

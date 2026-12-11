@@ -75,6 +75,8 @@ proof_trait! {
                 old(self).payload_io_available() ==> final(self).payload_io_available(),
                 old(self).payload_io_available() && offset as int + size <= old(self).image().len() ==> r is Ok,
                 final(self).visits() == old(self).visits(),
+                old(self).descriptor() is None && offset + size <= old(self).image().len() && r is Err ==>
+                    r == Err(Self::allocation_error()),
                 r matches Ok(data) ==> offset as int + size <= old(self).image().len() &&
                     data@ == old(self).image().subrange(offset as int, offset as int + size),
         }
@@ -99,6 +101,7 @@ proof_trait! {
                 final(self).payload() == match r { Err(e) => Payload::WriteFailed(e), Ok(()) => Payload::Ready },
                 final(self).visits() == old(self).visits(),
                 old(self).payload_io_available() ==> final(self).payload_io_available() && r is Ok,
+                old(self).descriptor() is None ==> r is Ok,
                 positioned_write(old(self).image(), offset, data@, final(self).image(), old(self).buffered(), r),
         }
     }
@@ -112,9 +115,10 @@ verus! {
         &&& edit_image(before.image(), after.image(), after.visits(),
             after.visits().len() - (if after.payload() is WriteFailed { 1int } else { 0int }))
         &&& match after.payload() {
-            Payload::WriteFailed(e) => r == Err(e) && after.visits().len() > 0 && after.visits().last().selected &&
+            Payload::WriteFailed(e) => before.descriptor() is Some && r == Err(e) && after.visits().len() > 0 && after.visits().last().selected &&
                 (before.buffered() ==> exists|n:int| #[trigger] prefix_at(after.image(),after.visits().last(),n)),
-            Payload::ReadFailed(_,_,e) => r == Err(e),
+            Payload::ReadFailed(_,_,e) => r == Err(e) &&
+                (before.descriptor() is None ==> e == E::allocation_error()),
             Payload::Ready => true,
             _ => false,
         }

@@ -137,14 +137,14 @@ pub(super) open spec fn open_call(abi: Abi, path: Seq<u8>, flags: u32, mode: u32
     }
 }
 
-spec fn directory(abi: Abi, path: Seq<u8>) -> Call {
+pub(super) open spec fn directory(abi: Abi, path: Seq<u8>) -> Call {
     match abi {
         Abi::Arm => Call::Open(56,Some(-100i32),path,0o2444000,0),
         Abi::X86 => Call::Open(2,None,path,0o2304000,0),
     }
 }
 
-spec fn rename_call(abi: Abi, start:i32, source: Seq<u8>, fd:i32, name:Seq<u8>, flags:Option<u32>) -> Call {
+pub(super) open spec fn rename_call(abi: Abi, start:i32, source: Seq<u8>, fd:i32, name:Seq<u8>, flags:Option<u32>) -> Call {
     let opcode = match (abi,flags is Some) {
         (Abi::Arm,false) => 38, (Abi::Arm,true) => 276,
         (Abi::X86,false) => 264, (Abi::X86,true) => 316,
@@ -152,7 +152,7 @@ spec fn rename_call(abi: Abi, start:i32, source: Seq<u8>, fd:i32, name:Seq<u8>, 
     Call::Rename(opcode,start,source,fd,name,flags)
 }
 
-spec fn sync_call(abi: Abi, fd:i32) -> Call {
+pub(super) open spec fn sync_call(abi: Abi, fd:i32) -> Call {
     Call::Sync(match abi { Abi::Arm => 82, Abi::X86 => 74 },fd)
 }
 

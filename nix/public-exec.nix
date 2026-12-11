@@ -5,6 +5,21 @@ runCommand "tool-wrapper-public-exec-source" { } ''
   body() { sed -n "/^    $1(/,/^    }$/p" "$2" | sed '1d;$d'; }
   block() { echo 'verus_exec_expr!({'; cat; echo '})'; }
   test "$(body 'pub fn name' "$reader" | xargs)" = '&self.name'
+  # Borrowed Unix strings and paths expose the complete Linux byte slice.
+  for field in name argv0 vendor installed_path launcher_options; do
+    body "pub fn $field" "$reader" | sed 's/^        \&self\.\([a-z0-9_]*\)$/self.\1.as_slice()/' > "$out/tool_$field.rs"
+  done
+  body 'pub const fn new' "$reader" > "$out/prepared.rs"
+  body 'pub fn with_prepared_args' "$reader" | block > "$out/with_prepared.rs"
+  body 'pub fn use_installed_name' "$reader" | sed 's/self.installed.clone().into_os_string()/copy_word(self.installed.as_slice())/' | block > "$out/use_installed.rs"
+  body 'pub fn set_vendor' "$reader" | block > "$out/set_vendor.rs"
+  body "pub fn command_from<'a>" "$reader" |
+    sed -e 's/self.vendor.as_os_str().as_bytes()/self.vendor.as_slice()/' \
+      -e 's/self.argv0.as_bytes()/self.argv0.as_slice()/' \
+      -e 's/caller_state()/native_invocation::load(word,Tracked(permission.borrow()))/' \
+      -e 's/args.into_iter()/observe(args,word,permission,received)/' | block > "$out/tool_command_from.rs"
+  body 'pub fn command' "$reader" |
+    sed 's/self.command_from(command_words::borrowed(args))/self.command_from(word,permission,Already(words),\&mut received)/' > "$out/tool_command.rs"
   body 'pub fn exec' "$reader" |
     sed 's/&mut LinuxExec(Cow::Borrowed(self.name()))/\&mut io/' > "$out/tool_exec.rs"
   body 'pub fn forward' "$reader" | sed \
@@ -24,6 +39,9 @@ runCommand "tool-wrapper-public-exec-source" { } ''
     -e 's/;[[:space:]]*$//' > "$out/report.rs"
   grep -Fxq '        inputs.attach(self);' "$reader"
   reader=${src}/src/files.rs
+  sed -n '/^    pub(crate) fn apply_args(/,/^    }$/p' "$reader" |
+    sed '1,/^    ) {$/d;$d;s/crate::process::command_words/command_words/;
+      s/prepared.map(|value| (value.args, value.inputs.0))/prepared.map(parts)/' | block > "$out/apply_args.rs"
   grep -Fxq '        unsafe { self.pre_exec(hook::callback(hook, LinuxDescriptors)) };' "$reader"
   body 'pub(crate) fn attach' "$reader" |
     sed 's/\&self.0/\&inputs.0/; s/;$//' > "$out/attach.rs"

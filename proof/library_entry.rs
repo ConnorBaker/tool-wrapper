@@ -14,15 +14,9 @@ pub enum Error<E> {
     InvalidName,
 }
 
-pub struct Tool {
-    pub name: Vec<u8>,
-    pub args: Vec<Vec<u8>>,
-    pub launcher_options: Vec<Vec<u8>>,
-    pub argv0: Vec<u8>,
-    pub installed: Vec<u8>,
-    pub vendor: Vec<u8>,
-    pub inputs: Vec<()>,
-}
+// The public entry creates an empty collection; later prepared calls retain
+// their actual shared file owners on this same Tool representation.
+type Tool = crate::public_exec::Tool<crate::staged::Owners<std::sync::Arc<i32>>>;
 
 pub(crate) trait Path: Location + UnixName + Sized {
     spec fn bytes(&self) -> Seq<u8>;
@@ -96,7 +90,7 @@ spec fn named_tool<P: Path,E>(
             && tool.argv0@ == match argv0 { Some(word) => word@, None => name }
             && tool.installed@ == command_words::installed(location.base(), name)
             && tool.vendor@ == command_words::vendor_path(location.base(), name)
-            && tool.inputs.len() == 0,
+            && tool.inputs.0.len() == 0,
     }
 }
 

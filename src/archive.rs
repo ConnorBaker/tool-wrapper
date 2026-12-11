@@ -132,6 +132,7 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
     type Object<'a> = ArchiveFile<'a, Snapshot<'a>>;
 
     fn parse<'a>(
+        &self,
         size: u64,
         headers: &'a [index::Indexed],
         table: &'a index::Table,
@@ -184,7 +185,7 @@ impl<'a> ReadRef<'a> for Snapshot<'a> {
             self.size,
             &THIN_MAGIC,
             self.headers,
-            self.table,
+            (self.table.start, &self.table.bytes),
             offset,
             size,
         )
@@ -200,7 +201,7 @@ impl<'a> ReadRef<'a> for Snapshot<'a> {
             self.size,
             &THIN_MAGIC,
             self.headers,
-            self.table,
+            (self.table.start, &self.table.bytes),
             range.start,
             range.end,
             delimiter,

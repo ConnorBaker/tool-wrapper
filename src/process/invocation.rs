@@ -345,6 +345,68 @@ mod tests {
     use crate::process::PreparedArgs;
 
     #[test]
+    fn command_samples_caller_state_before_argument_conversion() -> io::Result<()> {
+        const ISOLATED: &str = "TOOL_WRAPPER_TEST_ARGUMENT_CONVERSION";
+        if env::var_os(ISOLATED).is_none() {
+            let output = Command::new(env::current_exe()?)
+                .args(["--exact", "process::invocation::tests::command_samples_caller_state_before_argument_conversion"])
+                .env(ISOLATED, "1")
+                .stdin(std::process::Stdio::piped())
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            return Ok(());
+        }
+
+        struct ResetOnConversion;
+        impl IntoIterator for ResetOnConversion {
+            type Item = &'static [u8];
+            type IntoIter = std::array::IntoIter<Self::Item, 2>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                INVOCATION.store(0, Ordering::Relaxed);
+                [b"".as_slice(), b"raw\xff"].into_iter()
+            }
+        }
+
+        let mut tool = Tool::new(
+            Path::new("/installed/shim"),
+            None,
+            None,
+            vec![b"--private".to_vec()],
+            vec![],
+        )?;
+        tool.set_vendor(env::current_exe()?);
+        INVOCATION.store(1, Ordering::Relaxed);
+        let mut command = tool.command_from(ResetOnConversion);
+        assert_eq!(
+            command.get_args().map(OsStr::as_bytes).collect::<Vec<_>>(),
+            [b"".as_slice(), b"raw\xff"]
+        );
+        assert_eq!(INVOCATION.load(Ordering::Relaxed), 0);
+        // SAFETY: the observer queries stdin with async-signal-safe fcntl and
+        // returns a fixed errno before the test executable is entered.
+        unsafe {
+            command.pre_exec(|| {
+                let flags = libc::fcntl(0, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let observed = if flags & libc::FD_CLOEXEC != 0 {
+                    libc::ECANCELED
+                } else {
+                    libc::EINVAL
+                };
+                Err(io::Error::from_raw_os_error(observed))
+            });
+        }
+        assert_eq!(
+            command.spawn().unwrap_err().raw_os_error(),
+            Some(libc::ECANCELED)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn command_images_match_unix_path_and_argument_bytes() {
         let arguments = [b"".as_slice(), b"x\xff", b"with space", b"x\xff"];
         for spelling in [

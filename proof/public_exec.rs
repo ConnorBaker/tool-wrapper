@@ -169,6 +169,8 @@ pub(super) struct Tool<F> {
     pub(super) name: Vec<u8>,
     pub(super) vendor: Vec<u8>,
     pub(super) argv0: Vec<u8>,
+    pub(super) installed: Vec<u8>,
+    pub(super) launcher_options: Vec<Vec<u8>>,
     pub(super) inputs: F,
     pub(super) args: Vec<Vec<u8>>,
 }
@@ -215,3 +217,7 @@ pub(super) fn installed_drop<D: DescriptorFlags>(hook: &mut Hook<D::File>, flags
 { include!(concat!(env!("PUBLIC_EXEC"), "/installed_drop.rs")) }
 
 } // verus!
+
+#[verus_verify]
+#[path = "tool_values.rs"]
+mod values;

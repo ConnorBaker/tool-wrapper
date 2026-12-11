@@ -70,7 +70,7 @@ verus! {
     ensures {
         &&& super::replay::traversal_result(old(io).progress(), final(io).progress(), result)
         &&& order::fields(final(io).progress().history.skip(old(io).progress().history.len() as int),
-            I::address(frame),depth as nat,group as int,input@.len(),0,if result is Ok { ListEnd::Done } else { ListEnd::Cut })
+            I::address(frame),depth as nat,!I::file_relative(),group as int,input@,0,if result is Ok { ListEnd::Done } else { ListEnd::Cut })
         &&& render::staged_since(old(io).progress().history,final(io).progress().history,I::encoding())
         &&& obs::keys(final(io).progress().history).no_duplicates()
         &&& obs::grows(old(io).progress().history, final(io).progress().history,
@@ -111,7 +111,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
             super::replay::keeps_owners(old(io).progress(),io.progress()),
             io.progress().bytes_left <= old(io).progress().bytes_left, io.progress().fault is None,
             at == I::address(frame), base == old(io).progress().history.len(),
-            order::fields(io.progress().history.skip(base),at,depth as nat,group as int,input@.len(),0,ListEnd::At(cursor as int)),
+            order::fields(io.progress().history.skip(base),at,depth as nat,!I::file_relative(),group as int,input@,0,ListEnd::At(cursor as int)),
             obs::keys(io.progress().history).no_duplicates(),
             render::staged_since(old(io).progress().history,io.progress().history,I::encoding()),
             lane == obs::field_suffix(at,group as int,0),
@@ -148,9 +148,9 @@ pub(super) fn walk<F, I: Traversal<F>>(
             let returned = next;
             if !(returned matches Ok(Some(field)) && field.valid(cursor as int,input@.len())) {
                 let end = if next == Ok(None) { ListEnd::Done } else { ListEnd::Cut };
-                assert(order::fields(single,at,depth as nat,group as int,input@.len(),cursor as int,end));
+                assert(order::fields(single,at,depth as nat,!I::file_relative(),group as int,input@,cursor as int,end));
                 order::step_suffix(prior.history,prior.history,log,base);
-                order::join_fields(prior.history.skip(base),single,at,depth as nat,group as int,input@.len(),0,cursor as int,end);
+                order::join_fields(prior.history.skip(base),single,at,depth as nat,!I::file_relative(),group as int,input@,0,cursor as int,end);
             }
         }
         let Some(field) = next? else {
@@ -196,12 +196,12 @@ pub(super) fn walk<F, I: Traversal<F>>(
             let body = current.skip(scanned.len() as int);
             let complete = decision is Ok;
             if body.len() > 0 { assert(child_region(current.last().key())); }
-            assert(order::field_body(body,at,depth as nat,group as int,start_byte as int,complete));
+            assert(order::field_body(body,at,depth as nat,!I::file_relative(),group as int,field,input@,complete));
             order::body_fresh(scanned,current,child_region,(at,obs::Site::Field(group as int,field.next as int)));
             let end = if complete { ListEnd::At(field.next as int) } else { ListEnd::Cut };
-            order::field_step(scan,body,at,depth as nat,group as int,input@.len(),prior_cursor,field.next as int,end);
+            order::field_step(scan,body,at,depth as nat,!I::file_relative(),group as int,input@,prior_cursor,field.next as int,end);
             order::step_suffix(prior.history,scanned,current,base);
-            order::join_fields(prior.history.skip(base),seq![scan]+body,at,depth as nat,group as int,input@.len(),0,prior_cursor,end);
+            order::join_fields(prior.history.skip(base),seq![scan]+body,at,depth as nat,!I::file_relative(),group as int,input@,0,prior_cursor,end);
         }
         let decision = decision?;
         cursor = field.next;
@@ -229,12 +229,12 @@ pub(super) fn walk<F, I: Traversal<F>>(
             obs::combine(scanned,before_encode,current,enclosed_region);
             order::body_fresh(scanned,current,enclosed_region,(at,obs::Site::Field(group as int,field.next as int)));
             assert(body.drop_last() =~= before_encode.skip(scanned.len() as int));
-            assert(order::field_body(body,at,depth as nat,group as int,start_byte as int,true));
-            order::field_step(scan,body,at,depth as nat,group as int,input@.len(),prior_cursor,field.next as int,ListEnd::At(field.next as int));
+            assert(order::field_body(body,at,depth as nat,!I::file_relative(),group as int,field,input@,true));
+            order::field_step(scan,body,at,depth as nat,!I::file_relative(),group as int,input@,prior_cursor,field.next as int,ListEnd::At(field.next as int));
             order::step_suffix(prior.history,scanned,current,base);
             let enclosed = seq![scan]+body;
-            order::join_fields(prior.history.skip(base),enclosed,at,depth as nat,group as int,input@.len(),0,prior_cursor,ListEnd::At(field.next as int));
-            order::join_fields(current.skip(base),Seq::empty(),at,depth as nat,group as int,input@.len(),0,field.next as int,ListEnd::Cut);
+            order::join_fields(prior.history.skip(base),enclosed,at,depth as nat,!I::file_relative(),group as int,input@,0,prior_cursor,ListEnd::At(field.next as int));
+            order::join_fields(current.skip(base),Seq::empty(),at,depth as nat,!I::file_relative(),group as int,input@,0,field.next as int,ListEnd::Cut);
         }
         let Some(value) = encoded else {
             if staged {

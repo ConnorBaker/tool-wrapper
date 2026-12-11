@@ -158,20 +158,28 @@ verus! {
 proof_trait! {
     trait Source: index::TableIo {
         spec {
-            spec fn candidates(size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> spec_fn(u64) -> Option<Seq<u8>>;
-            spec fn object_accepts(size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> bool;
+            spec fn thin_magic() -> Seq<u8>;
+            spec fn candidates(image:Seq<u8>, size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> spec_fn(u64) -> Option<Seq<u8>>;
+            spec fn key_room(&self, set:&HashSet<[u8;16]>) -> nat;
+            spec fn header_room(&self, vec:&Vec<Indexed>) -> nat;
+            spec fn object_accepts(image:Seq<u8>, size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> bool;
         }
         type Object<'a>: Members;
-        fn parse<'a>(size:u64, headers:&'a [Indexed], table:&'a Table) -> (r:Option<Self::Object<'a>>) {
-            ensures r.is_some() == Self::object_accepts(size, headers@, table.start, table.bytes@),
-                r matches Some(obj) ==> obj.candidates() == Self::candidates(size, headers@, table.start, table.bytes@),
+        fn parse<'a>(&self, size:u64, headers:&'a [Indexed], table:&'a Table) -> (r:Option<Self::Object<'a>>) {
+            requires self.image().len() == size, 8 <= size, self.image().take(8) == Self::thin_magic(),
+                index::ordered(headers@), index::headers_located(self.image(),headers@),
+                index::located(self.image(),table.start as int,table.bytes@),
+            ensures r.is_some() == Self::object_accepts(self.image(),size,headers@,table.start,table.bytes@),
+                r matches Some(obj) ==> obj.candidates() == Self::candidates(self.image(),size,headers@,table.start,table.bytes@),
         }
         fn reserve_key(&self, seen:&mut HashSet<[u8;16]>) -> (r:Result<(),Self::Error>) {
             ensures final(seen)@ == old(seen)@, hash::hash_set_wf(old(seen)) ==> hash::hash_set_wf(final(seen)),
+                r is Ok ==> self.key_room(final(seen)) >= 1,
                 self.resources_available() ==> r is Ok,
         }
         fn read_header(&mut self, offset:u64) -> (r:Result<Raw,Self::Error>) {
-            ensures final(self).header_reads() == old(self).header_reads().push(offset),
+            requires old(self).ready(), offset as int + header::LENGTH <= old(self).image().len(),
+            ensures final(self).ready(), final(self).header_reads() == old(self).header_reads().push(offset),
                 final(self).read_errors() == match r { Ok(_) => old(self).read_errors(), Err(e) => old(self).read_errors().push(e) },
                 final(self).image() == old(self).image(),
                 old(self).resources_available() ==> final(self).resources_available(),
@@ -179,7 +187,8 @@ proof_trait! {
                 r matches Ok(raw) ==> index::located(old(self).image(),offset as int,raw@),
         }
         fn reserve(&self, headers:&mut Vec<Indexed>) -> (r:Result<(),Self::Error>) {
-            ensures final(headers)@ == old(headers)@, self.resources_available() ==> r is Ok,
+            ensures final(headers)@ == old(headers)@, r is Ok ==> self.header_room(final(headers)) >= 1,
+                self.resources_available() ==> r is Ok,
         }
         fn malformed(&self) -> (e:Self::Error) {}
     }
@@ -195,8 +204,8 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires first <= size, hash::obeys_key_model::<[u8;16]>(),
-    ensures forward_reads(old(io).header_reads(),final(io).header_reads(),first,size),
+    requires first <= size, size == old(io).image().len(), old(io).ready(), hash::obeys_key_model::<[u8;16]>(),
+    ensures final(io).ready(), forward_reads(old(io).header_reads(),final(io).header_reads(),first,size),
         index::propagated(old(io).read_errors(),final(io).read_errors(),r),
         final(io).image() == old(io).image(),
         old(io).resources_available() ==> final(io).resources_available(),
@@ -216,7 +225,7 @@ pub(super) fn collect<S: Source>(
     let mut offset = first;
     proof_decl! { let ghost mut log = Seq::<layout::Member>::empty(); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant first <= offset <= size, io.image() == old(io).image(),
+        invariant first <= offset <= size, io.ready(), size == old(io).image().len(), io.image() == old(io).image(),
             old(io).resources_available() ==> io.resources_available(),
             layout::members(io.image(),first,size,true) == layout::prepend(log,layout::members(io.image(),offset,size,true)),
             forward_reads(old(io).header_reads(),io.header_reads(),first,size), io.read_errors() == old(io).read_errors(),
@@ -270,6 +279,7 @@ pub(super) fn collect<S: Source>(
                 let mut key = [0; 16];
                 key.copy_from_slice(field);
                 io.reserve_key(&mut seen)?;
+                proof! { assert(io.key_room(&seen) >= 1); }
                 proof_decl! { let ghost prior = seen; }
                 let fresh = seen.insert(key);
                 proof! { witness::inserted(&prior,&seen,key,fresh); }
@@ -278,6 +288,7 @@ pub(super) fn collect<S: Source>(
         };
         if headers.len() < PROBE_HEADERS || visit {
             io.reserve(&mut headers)?;
+            proof! { assert(io.header_room(&headers) >= 1); }
             proof_decl! { let ghost before = headers@; }
             headers.push(Indexed { offset, raw, visit });
             proof! { index::retain(io.image(),before,headers@.last()); }
@@ -468,9 +479,9 @@ verus! {
         let bytes = image.subrange(start as int,start as int + len);
         &&& wire(log,image,first,size)
         &&& (exists|i:int| 0 <= i < plan.entries.len() && (#[trigger] plan.entries[i]).visit) ==> {
-            &&& start as int + len <= image.len()
-            &&& S::object_accepts(size,plan.entries,start,bytes)
-            &&& paths_valid(plan.entries,bytes,S::candidates(size,plan.entries,start,bytes))
+            &&& len <= usize::MAX && start as int + len <= image.len()
+            &&& S::object_accepts(image,size,plan.entries,start,bytes)
+            &&& paths_valid(plan.entries,bytes,S::candidates(image,size,plan.entries,start,bytes))
         }
     }
     pub(super) open spec fn visited<S:Source>(image:Seq<u8>,
@@ -478,7 +489,7 @@ verus! {
         &&& scanned(image,first,size,entries,range)
         &&& if exists|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit {
             exists|table:Table| #[trigger] index::from_range(image,range,&table)
-                && delivery(entries,&table,S::candidates(size,entries,table.start,table.bytes@),paths,ok)
+                && delivery(entries,&table,S::candidates(image,size,entries,table.start,table.bytes@),paths,ok)
         } else { ok && paths.len() == 0 }
     }
     pub(super) open spec fn finished<S:Source>(image:Seq<u8>,first:u64,size:u64,
@@ -492,7 +503,9 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires first <= size, hash::obeys_key_model::<[u8;16]>(), forall|cb:&mut V,arg:&[u8]| #[trigger] cb.requires((arg,)),
-    ensures forward_reads(old(io).header_reads(),final(io).header_reads(),first,size),
+        thin ==> old(io).ready() && first == 8 && old(io).image().len() == size && old(io).image().take(8) == S::thin_magic(),
+    ensures old(io).ready() ==> final(io).ready(),
+        forward_reads(old(io).header_reads(),final(io).header_reads(),first,size),
         index::propagated(old(io).read_errors(),final(io).read_errors(),r),
         exists|paths:Seq<Seq<u8>>| #[trigger] path_calls(*old(visitor),paths,*final(visitor)) &&
             if thin { finished::<S>(old(io).image(),first,size,paths,r is Ok,old(io).resources_available()) }
@@ -520,7 +533,7 @@ pub(super) fn visit<S: Source, V: FnMut(&[u8])>(
     }
     proof_decl! { let ghost image = io.image(); }
     let table = index::load_table(io, range)?;
-    let Some(archive) = S::parse(size, &headers, &table) else {
+    let Some(archive) = io.parse(size, &headers, &table) else {
         return Err(io.malformed());
     };
     let ok = dispatch(&archive, &headers, &table, visitor);
@@ -535,5 +548,8 @@ pub(super) fn visit<S: Source, V: FnMut(&[u8])>(
 #[cfg(verus_keep_ghost)]
 #[path = "../../proof/thin_archive.rs"]
 mod witness;
+#[cfg(verus_keep_ghost)]
+#[cfg(pinned_archive)]
+pub(crate) use witness::admission as pinned_object;
 #[cfg(verus_keep_ghost)]
 use witness::{append_member, same_prefix};

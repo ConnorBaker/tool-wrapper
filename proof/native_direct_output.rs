@@ -164,7 +164,7 @@ spec fn lookup_reply(r:PathReply, raw:Reply) -> bool {
     }
 }
 
-fn not_found(errno:i32) -> (r:bool)
+pub(super) fn not_found(errno:i32) -> (r:bool)
     ensures r == (errno == 2),
 {
     pinned!("not-found.rs")

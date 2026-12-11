@@ -52,6 +52,9 @@ mod native_commit;
 mod native_direct_output;
 
 #[verus_verify]
+mod native_publication_io;
+
+#[verus_verify]
 mod native_forward;
 
 #[verus_verify]

@@ -90,7 +90,7 @@ pub(crate) open spec fn read_result(r: Result<Vec<u8>,read::Error>) -> Result<Ve
     match r { Ok(bytes) => Ok(bytes), Err(error) => Err(read_error(error)) }
 }
 
-fn transfer(error: read::Error) -> (r: Error)
+pub(crate) fn transfer(error: read::Error) -> (r: Error)
     ensures r == read_error(error),
 {
     match error {
@@ -589,7 +589,7 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
             final(self).descriptor() == old(self).descriptor(),
             final(self).memory() == old(self).memory(), final(self).buffered() == old(self).buffered(),
             match (&*old(self),&*final(self)) {
-                (Self::Bytes(a),Self::Bytes(b)) => a@ == b@ && r == Ok(()),
+                (Self::Bytes(a),Self::Bytes(b)) => *final(self) == *old(self) && a@ == b@ && r == Ok(()),
                 (Self::File(a),Self::File(b)) => a.size == b.size && flag_event(a.file.kernel,b.file.kernel,r)
                     && a.file.allocator == b.file.allocator && a.file.operations == b.file.operations,
                 _ => false,

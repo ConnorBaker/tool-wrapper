@@ -15,7 +15,7 @@ verus! {
 
 include!{concat!(env!("NATIVE_ARTIFACT_READ"), "/constant.rs")}
 
-enum Error {
+pub(crate) enum Error {
     Outside,
     Transfer(exact::Error),
 }
@@ -28,19 +28,19 @@ fn transfer(error: exact::Error) -> (out: Error)
     ensures out == Error::Transfer(error),
 { Error::Transfer(error) }
 
-struct FileArtifact<K: Kernel> { file: Scoped<K>, size: u64 }
+pub(crate) struct FileArtifact<K: Kernel> { pub(crate) file: Scoped<K>, pub(crate) size: u64 }
 
-enum Artifact<'a, K: Kernel> { Bytes(&'a [u8]), File(FileArtifact<K>) }
+pub(crate) enum Artifact<'a, K: Kernel> { Bytes(&'a [u8]), File(FileArtifact<K>) }
 
 impl<K: Kernel> Artifact<'_, K> {
-    spec fn image(&self) -> Seq<u8> {
+    pub(crate) open spec fn image(&self) -> Seq<u8> {
         match self {
             Self::Bytes(bytes) => bytes@,
             Self::File(open) => open.file.image().take(open.size as int),
         }
     }
 
-    spec fn admissible(&self) -> bool {
+    pub(crate) open spec fn admissible(&self) -> bool {
         match self {
             Self::Bytes(_) => true,
             Self::File(open) => open.size <= open.file.image().len() &&
@@ -69,7 +69,7 @@ impl<K: Kernel> Artifact<'_, K> {
         ensures size == self.image().len(),
     { native!("size") }
 
-    fn read<A: Allocator>(&mut self, allocator: &mut A, offset: u64, count: u64)
+    pub(crate) fn read<A: Allocator>(&mut self, allocator: &mut A, offset: u64, count: u64)
         -> (r: Result<Vec<u8>, Error>)
         requires old(self).admissible(),
             old(allocator).permitted_reservations().contains(old(allocator).reservations()),

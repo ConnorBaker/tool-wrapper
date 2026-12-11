@@ -61,12 +61,8 @@ spec fn matches_reply(log:History,root:Address,argv:Words,files:Files,reply:Repl
                 None => cursor == len,
             }
         },
-        Reply::Read(at,path,Some(data)) => {
-            &&& at.len() > 0 && at.last().1 == 0
-            &&& spelling(log,root,argv,at.drop_last(),at.last().0) matches Some(raw) && include_word(raw) && path == raw.skip(1)
-            &&& path == data.source && files(at,path) == Some(data.contents)
-            &&& lexer::decoded(data.contents,data.decoded) && data.decoded == data.prepared
-        },
+        Reply::Read(at,path,Some(data)) => files(at,path) == Some(data.contents)
+            && lexer::decoded(data.contents,data.decoded) && data.decoded == data.prepared,
         _ => true,
     }
 }
@@ -138,7 +134,7 @@ spec fn vendor_group(files:Files,at:Address,word:Bytes,depth:nat,index:int) -> O
 proof fn frame(log:History,part:History,root:Address,original:Words,files:Files,at:Address,argv:Words,
     depth:nat,vendor_depth:nat,index:int,complete:bool)
     requires admitted(log,root,original,files), inside(part,log), prefix(root,at), source(log,root,original,at) == Some(argv),
-        order::groups(part,at,argv.len(),depth,index,if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut }),
+        order::groups(part,at,argv.len(),depth,true,index,if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut }),
         vendor(files,at,argv,vendor_depth,index) is Some,
     ensures {
         let expected = vendor(files,at,argv,vendor_depth,index)->Some_0;
@@ -167,7 +163,7 @@ proof fn frame(log:History,part:History,root:Address,original:Words,files:Files,
             assert(matches_reply(log,root,original,files,entry));
             let whole = part.skip(1);
             slice_inside(part,log,1,part.len() as int);
-            if !complete && order::group(whole,at,depth,index,shape,false) {
+            if !complete && order::group(whole,at,depth,true,index,shape,false) {
                 group(log,whole,root,original,files,at,argv,depth,vendor_depth,index,shape,false);
                 assert(part =~= seq![entry]+whole);
                 joined(seq![entry],whole);
@@ -176,7 +172,7 @@ proof fn frame(log:History,part:History,root:Address,original:Words,files:Files,
                 let cut = order::boundary(part,(at,Site::Group(index+1)));
                 let head = part.subrange(1,cut);
                 let tail = part.skip(cut);
-                assert(order::group_ending(part,at,argv.len(),depth,index,index+1,shape,
+                assert(order::group_ending(part,at,argv.len(),depth,true,index,index+1,shape,
                     if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut },cut));
                 slice_inside(part,log,1,cut);
                 slice_inside(part,log,cut,part.len() as int);
@@ -196,7 +192,7 @@ proof fn group(log:History,part:History,root:Address,original:Words,files:Files,
     requires admitted(log,root,original,files), inside(part,log), prefix(root,at), source(log,root,original,at) == Some(argv),
         0 <= index < argv.len(),
         if include_word(argv[index]) { shape == Shape::Fields(argv[index].skip(1),None) } else { shape is Word },
-        order::group(part,at,depth,index,shape,complete), vendor_group(files,at,argv[index],vendor_depth,index) is Some,
+        order::group(part,at,depth,true,index,shape,complete), vendor_group(files,at,argv[index],vendor_depth,index) is Some,
     ensures {
         let expected = vendor_group(files,at,argv[index],vendor_depth,index)->Some_0;
         prefix(used(part),expected) && (complete ==> used(part) == expected)
@@ -221,7 +217,7 @@ proof fn file_list(log:History,part:History,root:Address,original:Words,files:Fi
     depth:nat,vendor_depth:nat,index:int,complete:bool)
     requires admitted(log,root,original,files), inside(part,log), prefix(root,at), source(log,root,original,at) == Some(argv),
         0 <= index < argv.len(), include_word(argv[index]),
-        order::fields(part,at,depth,index,(argv[index].len()-1) as nat,0,if complete { ListEnd::Done } else { ListEnd::Cut }),
+        order::fields(part,at,depth,true,index,argv[index].skip(1),0,if complete { ListEnd::Done } else { ListEnd::Cut }),
         vendor_group(files,at,argv[index],vendor_depth,index) is Some,
     ensures {
         let expected = vendor_group(files,at,argv[index],vendor_depth,index)->Some_0;
@@ -243,23 +239,23 @@ proof fn file_list(log:History,part:History,root:Address,original:Words,files:Fi
                 assert(field.span.start == 0 && field.next == len);
                 let whole = part.skip(1);
                 slice_inside(part,log,1,part.len() as int);
-                if !complete && order::field_body(whole,at,depth,index,0,false) {
-                    included(log,whole,root,original,files,at,argv,depth,vendor_depth,index,false);
+                if !complete && order::field_body(whole,at,depth,true,index,field,word.skip(1),false) {
+                    included(log,whole,root,original,files,at,argv,depth,vendor_depth,index,field,false);
                     assert(part =~= seq![scan]+whole);
                     joined(seq![scan],whole);
                 } else {
                     let cut = order::boundary(part,(at,Site::Field(index,len as int)));
                     let head = part.subrange(1,cut);
                     let tail = part.skip(cut);
-                    assert(order::field_ending(part,at,depth,index,len,0,len as int,
+                    assert(order::field_ending(part,at,depth,true,index,word.skip(1),field,
                         if complete { ListEnd::Done } else { ListEnd::Cut },cut));
                     slice_inside(part,log,1,cut);
                     slice_inside(part,log,cut,part.len() as int);
-                    included(log,head,root,original,files,at,argv,depth,vendor_depth,index,true);
+                    included(log,head,root,original,files,at,argv,depth,vendor_depth,index,field,true);
                     if tail.len() > 0 {
                         tail.lemma_index_contains(0);
                         assert(matches_reply(log,root,original,files,tail[0]));
-                        assert(order::fields(tail,at,depth,index,len,len as int,if complete { ListEnd::Done } else { ListEnd::Cut }));
+                        assert(order::fields(tail,at,depth,true,index,word.skip(1),len as int,if complete { ListEnd::Done } else { ListEnd::Cut }));
                         assert(tail.len() == 1);
                         assert(tail =~= seq![tail[0]]);
                         singleton(tail[0]);
@@ -275,10 +271,11 @@ proof fn file_list(log:History,part:History,root:Address,original:Words,files:Fi
 }
 
 proof fn included(log:History,part:History,root:Address,original:Words,files:Files,at:Address,argv:Words,
-    depth:nat,vendor_depth:nat,index:int,complete:bool)
+    depth:nat,vendor_depth:nat,index:int,field:crate::bounds::IncludeField,complete:bool)
     requires admitted(log,root,original,files), inside(part,log), prefix(root,at), source(log,root,original,at) == Some(argv),
         0 <= index < argv.len(), include_word(argv[index]),
-        order::field_body(part,at,depth,index,0,complete), vendor_group(files,at,argv[index],vendor_depth,index) is Some,
+        field.span.start == 0 && field.span.end == argv[index].len()-1 && field.decoded is None,
+        order::field_body(part,at,depth,true,index,field,argv[index].skip(1),complete), vendor_group(files,at,argv[index],vendor_depth,index) is Some,
     ensures {
         let expected = vendor_group(files,at,argv[index],vendor_depth,index)->Some_0;
         prefix(used(part),expected) && (complete ==> used(part) == expected)
@@ -311,6 +308,7 @@ proof fn included(log:History,part:History,root:Address,original:Words,files:Fil
                 assert(source(log,root,original,child) == Some(input.prepared));
                 assert(matches_reply(log,root,original,files,read));
                 assert(child.last() == (index,0));
+                assert(field.filename(argv[index].skip(1)) =~= argv[index].skip(1));
                 assert(read->Read_1 == argv[index].skip(1) && files(child,argv[index].skip(1)) == Some(input.contents));
                 lexer::decoded_tokens(input.contents,input.decoded);
                 assert(input.prepared == lexer::tokens(input.contents));
@@ -324,8 +322,8 @@ proof fn included(log:History,part:History,root:Address,original:Words,files:Fil
                 }
                 assert(body =~= seq![read]+rest);
                 joined(seq![read],rest);
-                assert((complete || encoded || staged) ==> order::groups(arms,child,input.prepared.len(),(depth-1) as nat,0,ArgEnd::At(input.prepared.len() as int)));
-                assert(!(complete || encoded || staged) ==> order::groups(arms,child,input.prepared.len(),(depth-1) as nat,0,ArgEnd::Cut));
+                assert((complete || encoded || staged) ==> order::groups(arms,child,input.prepared.len(),(depth-1) as nat,true,0,ArgEnd::At(input.prepared.len() as int)));
+                assert(!(complete || encoded || staged) ==> order::groups(arms,child,input.prepared.len(),(depth-1) as nat,true,0,ArgEnd::Cut));
                 slice_inside(body,log,1,1+arms.len() as int);
                 assert(arms =~= body.subrange(1,1+arms.len() as int));
                 assert(vendor_depth > 0);
@@ -338,7 +336,7 @@ proof fn included(log:History,part:History,root:Address,original:Words,files:Fil
 
 proof fn compare(log:History,root:Address,argv:Words,depth:nat,vendor_depth:nat,files:Files,complete:bool)
     requires admitted(log,root,argv,files),
-        order::groups(log,root,argv.len(),depth,0,if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut }),
+        order::groups(log,root,argv.len(),depth,true,0,if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut }),
         vendor(files,root,argv,vendor_depth,0) is Some,
     ensures {
         let expected = vendor(files,root,argv,vendor_depth,0)->Some_0;
@@ -384,7 +382,7 @@ proof fn same_visits(log:History)
 // limit failure or callback break still gives the vendor word prefix.
 proof fn compare_returning<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,vendor_depth:nat,initial:I,observed:I,files:Files,
     output:replay::ReplayResult<I::File,E>)
-    requires replay::returned(frame,depth,initial,observed,output), initial.progress().history.len() == 0,
+    requires !I::file_relative(), replay::returned(frame,depth,initial,observed,output), initial.progress().history.len() == 0,
         matching(observed.progress().history,I::address(frame),I::argv(frame),files),
         vendor(files,I::address(frame),I::argv(frame),vendor_depth,0) is Some,
     ensures {

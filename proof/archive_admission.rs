@@ -7,7 +7,11 @@
 
 #[path = "archive_names.rs"]
 mod names;
-use crate::thin::PROBE_HEADERS;
+use crate::archive_api::{MAGIC, THIN_MAGIC};
+use crate::{
+    index,
+    thin::{Members as _, PROBE_HEADERS},
+};
 use vstd::prelude::*;
 use vstd::std_specs::cmp::PartialEqSpec;
 
@@ -39,7 +43,7 @@ impl<'a> ReadRegion<'a> for Result<&'a [u8],()> {
         ensures r == match self {Ok(b) => Ok(b), Err(_) => Err(Error(message))},
     { match self {Ok(b) => Ok(b), Err(_) => Err(Error(message))} }
 }
-trait Reader<'a>: Copy {
+pub(crate) trait Reader<'a>: Copy {
     spec fn region(&self, at:u64, len:u64) -> Result<&'a [u8],()>;
     fn read_bytes_at(self, at:u64, len:u64) -> (r:Result<&'a [u8],()>)
         ensures r == self.region(at,len), r matches Ok(bytes) ==> bytes.len() == len && at as int + len <= u64::MAX;
@@ -56,6 +60,12 @@ impl ReadSize for Option<u64> {
     fn read_error(self, message:&'static str) -> (r:Result<u64,Error>)
         ensures r == match self {Some(n) => Ok(n),None => Err(Error(message))},
     { self.ok_or(Error(message)) }
+}
+
+impl ReadSize for Result<u64,()> {
+    fn read_error(self, message:&'static str) -> (r:Result<u64,Error>)
+        ensures r == match self {Ok(n) => Ok(n),Err(_) => Err(Error(message))},
+    { match self {Ok(n) => Ok(n), Err(_) => Err(Error(message))} }
 }
 
 // Storage is a property of the resolved name. BSD inline names can change
@@ -122,7 +132,7 @@ impl<'a> ArchiveMember<'a> {
 }
 type Probe<'a> = Read<Option<ArchiveMember<'a>>>;
 struct SkipDebugList<R>(R);
-struct ArchiveFile<'a,R> {
+pub(crate) struct ArchiveFile<'a,R> {
     kind: ArchiveKind,
     symbols: (u64,u64),
     names: Table<'a>,
@@ -238,7 +248,7 @@ fn admit<'data, R: Reader<'data>>(
     data: R, start: u64, members_end_offset: u64, thin: bool, empty: Table<'data>,
 ) -> (r:Result<ArchiveFile<'data,R>,Error>)
     ensures admitted(data,observations(data,start,members_end_offset,thin,empty),start,members_end_offset,empty,r),
-        r matches Ok(file) ==> file.data.0 == data && file.thin == thin,
+        r matches Ok(file) ==> file.data.0 == data && file.thin == thin && file.size == members_end_offset,
 {
     broadcast use eq_views;
     let mut tail = Boundary {offset:start,probes:0};
@@ -265,30 +275,34 @@ impl<'a,R:Reader<'a>> ArchiveFile<'a,R> {
 
 verus! {
 #[derive(Clone,Copy)]
-struct Snapshot<'a> {
-    size:u64, magic:&'a[u8], headers:&'a[crate::index::Indexed], table:&'a crate::index::Table,
+pub(crate) struct Snapshot<'a> {
+    size:u64, magic:&'a[u8], headers:&'a[crate::index::Indexed], table:(u64,&'a [u8]),
     image:Ghost<Seq<u8>>,
 }
 impl<'a> Snapshot<'a> {
+    fn len(self) -> (r:Result<u64,()>)
+        ensures r == Ok(self.size),
+    { include!(concat!(env!("NATIVE_ARCHIVE_API"), "/snapshot_len.rs")) }
+
     #[verifier::type_invariant]
     spec fn backed(self) -> bool {
         &&& self.image@.len() == self.size
         &&& crate::index::ordered(self.headers@)
-        &&& crate::index::snapshot(self.image@,self.magic@,self.headers@,self.table)
+        &&& crate::index::snapshot(self.image@,self.magic@,self.headers@,(self.table.0,self.table.1@))
     }
 }
 impl<'a> Reader<'a> for Snapshot<'a> {
-    spec fn region(&self, at:u64, len:u64) -> Result<&'a [u8],()> {
-        if at as int + len <= self.size && crate::index::available(self.magic@.len(),self.headers@,self.table.start,self.table.bytes@.len(),at,len) {
+    closed spec fn region(&self, at:u64, len:u64) -> Result<&'a [u8],()> {
+        if at as int + len <= self.size && crate::index::available(self.magic@.len(),self.headers@,self.table.0,self.table.1@.len(),at,len) {
             Ok(names::slice(self.image@.subrange(at as int,at+len)))
         } else {Err(())}
     }
-    fn read_bytes_at(self, at:u64, len:u64) -> (r:Result<&'a [u8],()>)
+    fn read_bytes_at(self, offset:u64, size:u64) -> (r:Result<&'a [u8],()>)
     {
         proof { use_type_invariant(&self); }
-        let found = crate::index::read_snapshot(self.size,self.magic,self.headers,self.table,at,len);
-        proof { if let Some(bs) = found {assert(names::slice(bs@) == bs);} }
-        found.ok_or(())
+        let found = include!(concat!(env!("NATIVE_ARCHIVE_API"), "/snapshot_read.rs"));
+        proof { if let Ok(bs) = found {assert(names::slice(bs@) == bs);} }
+        found
     }
 }
 
@@ -309,34 +323,88 @@ impl<'a,R:Reader<'a>> crate::thin::Members for ArchiveFile<'a,R> {
     }
 }
 
-// Compose the shipping sparse reader and callback traversal with the pinned
-// common-archive parser. The physical collection establishes these premises.
-fn visit_snapshot<V:FnMut(&[u8])>(image:Ghost<Seq<u8>>, size:u64, magic:&[u8;8], headers:&[crate::index::Indexed],
-    table:&crate::index::Table, visitor:&mut V) -> (r:bool)
-    requires forall|cb:&mut V,arg:&[u8]| #[trigger] cb.requires((arg,)), image@.len() == size, magic@ == b"!<thin>\n"@, crate::index::ordered(headers@),
-        crate::index::snapshot(image@,magic@,headers@,table),
-    ensures ({
-        let data = Snapshot {size,magic,headers,table,image};
-        let empty = Table {origin:0,bytes:&[]};
-        let p = observations(data,8,size,true,empty);
-        exists|parsed:Result<ArchiveFile<Snapshot>,Error>|
-            #[trigger] admitted(data,p,8,size,empty,parsed) && match parsed {
-                Ok(file) => file.data.0 == data && file.thin &&
-                  (exists|paths:Seq<Seq<u8>>| #[trigger] crate::thin::path_calls(*old(visitor),paths,*final(visitor)) &&
-                    crate::thin::delivery(headers@,table,|at:u64| file.candidate_at(at),paths,r))
-                  && r == crate::thin::paths_valid(headers@,table.bytes@,|at:u64| file.candidate_at(at)),
-                Err(_) => !r && *final(visitor) == *old(visitor),
-            }
-    }),
-{
-    let data = Snapshot {size,magic,headers,table,image};
-    let parsed = admit(data,8,size,true,Table {origin:0,bytes:&[]});
-    let ghost witness = parsed;
-    let result = match parsed {
-        Ok(file) => crate::thin::dispatch(&file,headers,table,visitor),
-        Err(_) => false,
-    };
-    proof { assert(admitted(data,observations(data,8,size,true,Table {origin:0,bytes:&[]}),8,size,Table {origin:0,bytes:&[]},witness)); }
-    result
+pub(crate) type Parsed<'a> = ArchiveFile<'a,Snapshot<'a>>;
+
+spec fn logical<'a>(image:Seq<u8>, size:u64, headers:Seq<index::Indexed>, start:u64, bytes:Seq<u8>) -> Snapshot<'a> {
+    Snapshot {size, magic:&THIN_MAGIC, image:Ghost(image),
+        headers: choose|region:&[index::Indexed]| region@ == headers,
+        table:(start,names::slice(bytes))}
 }
+
+spec fn parsed<'a>(data:Snapshot<'a>, result:Result<Parsed<'a>,Error>) -> bool {
+    let empty = Table {origin:0,bytes:&[]};
+    &&& admitted(data,observations(data,8,data.size,true,empty),8,data.size,empty,result)
+    &&& result matches Ok(file) ==> file.data.0 == data && file.thin && file.size == data.size
+}
+
+spec fn parse_view<'a>(data:Snapshot<'a>) -> Result<Parsed<'a>,Error> {
+    choose|outcome| parsed(data,outcome)
+}
+
+pub(crate) closed spec fn accepts(image:Seq<u8>,size:u64,headers:Seq<index::Indexed>,start:u64,bytes:Seq<u8>) -> bool {
+    parse_view(logical(image,size,headers,start,bytes)) is Ok
+}
+
+pub(crate) closed spec fn names_at(image:Seq<u8>,size:u64,headers:Seq<index::Indexed>,start:u64,bytes:Seq<u8>)
+    -> spec_fn(u64)->Option<Seq<u8>>
+{
+    let parsed = parse_view(logical(image,size,headers,start,bytes));
+    |at:u64| match parsed {Ok(file) => file.candidate_at(at), Err(_) => None}
+}
+
+proof fn unique_parse<'a>(input:Snapshot<'a>, a:Result<Parsed<'a>,Error>, b:Result<Parsed<'a>,Error>)
+    requires parsed(input,a), parsed(input,b),
+    ensures a == b,
+{}
+
+const AIX_BIG_MAGIC: [u8;8] = [60, 98, 105, 103, 97, 102, 62, 10];
+// The locked object archive identifier translated by its IBM-1047 table.
+const ZOS_MAGIC: [u8;8] = [90, 76, 129, 153, 131, 136, 110, 21];
+
+fn outside_thin() -> (r:Result<(u64,u64,bool),Error>)
+    requires false,
+{ Err(Error("Outside admitted GNU thin snapshot")) }
+
+fn prefix(data:Snapshot<'_>) -> (r:Result<(u64,u64,bool),Error>)
+    requires data.size >= 8, data.magic@ == THIN_MAGIC@,
+    ensures r == Ok((data.size,8,true)),
+{
+    proof {
+        use_type_invariant(&data);
+        assert(index::located(data.image@,0,data.magic@));
+        assert(data.magic@.len() == 8);
+        assert(data.image@.subrange(0,8) == data.magic@);
+        assert(names::slice(data.magic@) =~= data.magic);
+        assert(data.region(0,8) == Ok(data.magic));
+        crate::archive_api::archive_identifiers();
+        assert(AIX_BIG_MAGIC@[0] != THIN_MAGIC@[0]);
+        assert(ZOS_MAGIC@[0] != THIN_MAGIC@[0]);
+        assert(MAGIC@[2] != THIN_MAGIC@[2]);
+    }
+    include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/prefix.rs"))
+}
+
+pub(crate) fn parse_snapshot<'a>(size:u64, magic:&'a [u8;8], headers:&'a [index::Indexed], table:&'a index::Table,
+    image:Ghost<Seq<u8>>) -> (r: Option<Parsed<'a>>)
+    requires image@.len() == size, size >= 8, magic@ == THIN_MAGIC@,
+        index::ordered(headers@), index::snapshot(image@,magic@,headers@,(table.start,table.bytes@)),
+    ensures r.is_some() == accepts(image@,size,headers@,table.start,table.bytes@),
+        r matches Some(file) ==> file.candidates() == names_at(image@,size,headers@,table.start,table.bytes@),
+{
+    let data = Snapshot {size,magic,headers,table:(table.start,table.bytes.as_slice()),image};
+    let (len,tail,thin) = prefix(data).ok()?;
+    let result = admit(data,tail,len,thin,Table {origin:0,bytes:&[]});
+    proof {
+        let ghost canonical = logical(image@,size,headers@,table.start,table.bytes@);
+        assert(exists|r:&[index::Indexed]| r@ == headers@);
+        assert(canonical.headers =~= headers);
+        assert(canonical.table.1 =~= data.table.1);
+        assert(canonical.magic =~= data.magic);
+        assert(canonical == data);
+        assert(parsed(data,result));
+        unique_parse(data,result,parse_view(data));
+    }
+    result.ok()
+}
+
 }

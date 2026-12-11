@@ -1,6 +1,7 @@
 //! A response history is a sequence of complete groups and at most one unfinished group.
 
 use super::{
+    bounds::IncludeField,
     model::Address,
     observations::{self as obs, History, Key, Reply, Shape, Site},
 };
@@ -84,7 +85,7 @@ pub(super) proof fn body_boundary(entry:Reply,body:History,key:Key)
     if let Some(i) = tail.index_of_first(key) { assert(body[i].key() == key); }
 }
 
-pub(super) open spec fn groups(log:History,at:Address,width:nat,depth:nat,index:int,end:ArgEnd) -> bool
+pub(super) open spec fn groups(log:History,at:Address,width:nat,depth:nat,cwd:bool,index:int,end:ArgEnd) -> bool
     decreases log.len(), 3int,
 {
     if log.len() == 0 { end == ArgEnd::At(index) || end is Cut }
@@ -92,44 +93,43 @@ pub(super) open spec fn groups(log:History,at:Address,width:nat,depth:nat,index:
         match log[0]->Group_2 {
             None => end is Cut && log.len() == 1,
             Some((next,_,shape)) if index < next <= width => {
-                ||| end is Cut && group(log.skip(1),at,depth,index,shape,false)
-                ||| group_ending(log,at,width,depth,index,next,shape,end,boundary(log,(at,Site::Group(next))))
+                ||| end is Cut && group(log.skip(1),at,depth,cwd,index,shape,false)
+                ||| group_ending(log,at,width,depth,cwd,index,next,shape,end,boundary(log,(at,Site::Group(next))))
             },
             _ => false,
         }
     } else { false }
 }
 
-pub(super) open spec fn group_ending(log:History,at:Address,width:nat,depth:nat,index:int,next:int,shape:Shape,end:ArgEnd,cut:int) -> bool
+pub(super) open spec fn group_ending(log:History,at:Address,width:nat,depth:nat,cwd:bool,index:int,next:int,shape:Shape,end:ArgEnd,cut:int) -> bool
     decreases log.len(), 2int,
 {
-    1 <= cut <= log.len() && group(slice(log,1,cut),at,depth,index,shape,true)
-        && groups(log.skip(cut),at,width,depth,next,end)
+    1 <= cut <= log.len() && group(slice(log,1,cut),at,depth,cwd,index,shape,true)
+        && groups(log.skip(cut),at,width,depth,cwd,next,end)
 }
 
-pub(super) open spec fn group(log:History,at:Address,depth:nat,index:int,shape:Shape,complete:bool) -> bool
+pub(super) open spec fn group(log:History,at:Address,depth:nat,cwd:bool,index:int,shape:Shape,complete:bool) -> bool
     decreases log.len(), 2int,
 {
     match shape {
         Shape::Word => (log[0] matches Reply::Word(address,key,_) && address == at && key == index && log.len() == 1)
             || (!complete && log.len() == 0),
-        Shape::Fields(operand,_) => fields(log,at,depth,index,operand.len(),0,if complete { ListEnd::Done } else { ListEnd::Cut }),
+        Shape::Fields(operand,_) => fields(log,at,depth,cwd,index,operand,0,if complete { ListEnd::Done } else { ListEnd::Cut }),
     }
 }
 
-pub(super) open spec fn fields(log:History,at:Address,depth:nat,group:int,width:nat,cursor:int,end:ListEnd) -> bool
+pub(super) open spec fn fields(log:History,at:Address,depth:nat,cwd:bool,group:int,operand:Seq<u8>,cursor:int,end:ListEnd) -> bool
     decreases log.len(), 1int,
 {
     if log.len() == 0 { end == ListEnd::At(cursor) || end is Cut }
     else if log[0] matches Reply::Field(address,key,scan,_)
-        && address == at && key == group && scan == cursor && 0 <= cursor <= width
+        && address == at && key == group && scan == cursor && 0 <= cursor <= operand.len()
     {
         match log[0]->Field_3 {
             Ok(None) => (end is Done || end is Cut) && log.len() == 1,
-            Ok(Some(field)) if field.valid(cursor,width) => {
-                let start = field.span.start as int;
-                ||| end is Cut && field_body(log.skip(1),at,depth,group,start,false)
-                ||| field_ending(log,at,depth,group,width,start,field.next as int,end,
+            Ok(Some(field)) if field.valid(cursor,operand.len()) => {
+                ||| end is Cut && field_body(log.skip(1),at,depth,cwd,group,field,operand,false)
+                ||| field_ending(log,at,depth,cwd,group,operand,field,end,
                     boundary(log,(at,Site::Field(group,field.next as int))))
             },
             _ => end is Cut && log.len() == 1,
@@ -137,27 +137,29 @@ pub(super) open spec fn fields(log:History,at:Address,depth:nat,group:int,width:
     } else { false }
 }
 
-pub(super) open spec fn field_ending(log:History,at:Address,depth:nat,group:int,width:nat,start:int,next:int,end:ListEnd,cut:int) -> bool
+pub(super) open spec fn field_ending(log:History,at:Address,depth:nat,cwd:bool,group:int,operand:Seq<u8>,field:IncludeField,end:ListEnd,cut:int) -> bool
     decreases log.len(), 0int,
 {
-    1 <= cut <= log.len() && field_body(slice(log,1,cut),at,depth,group,start,true)
-        && fields(log.skip(cut),at,depth,group,width,next,end)
+    1 <= cut <= log.len() && field_body(slice(log,1,cut),at,depth,cwd,group,field,operand,true)
+        && fields(log.skip(cut),at,depth,cwd,group,operand,field.next as int,end)
 }
 
-pub(super) open spec fn field_body(log:History,at:Address,depth:nat,group:int,start:int,complete:bool) -> bool
+pub(super) open spec fn field_body(log:History,at:Address,depth:nat,cwd:bool,group:int,field:IncludeField,operand:Seq<u8>,complete:bool) -> bool
     decreases log.len(), 4int,
 {
+    let start = field.span.start as int;
     let occurrence = at.push((group,start));
+    let spelling = field.filename(operand);
     if log.last() matches Reply::Encode(address,i,s,_,_) && address == at && i == group && s == start && log.len() > 0 {
-        child(log.drop_last(),occurrence,depth,true)
-    } else { child(log,occurrence,depth,complete) }
+        child(log.drop_last(),occurrence,depth,cwd,spelling,true)
+    } else { child(log,occurrence,depth,cwd,spelling,complete) }
 }
 
-pub(super) open spec fn child(log:History,at:Address,depth:nat,complete:bool) -> bool
+pub(super) open spec fn child(log:History,at:Address,depth:nat,cwd:bool,spelling:Seq<u8>,complete:bool) -> bool
     decreases log.len(), 3int,
 {
     if log.len() == 0 { !complete }
-    else if log[0] matches Reply::Read(address,_,_) && address == at && depth > 0 {
+    else if log[0] matches Reply::Read(address,path,_) && address == at && depth > 0 && (cwd ==> path == spelling) {
         match log[0]->Read_2 {
             None => !complete && log.len() == 1,
             Some(data) => {
@@ -167,9 +169,9 @@ pub(super) open spec fn child(log:History,at:Address,depth:nat,complete:bool) ->
                 if items.len() > 0 && end_stage(items.last(),at)
                 {
                     (!complete || items.last() is Stage)
-                        && groups(items.drop_last(),at,width,(depth-1) as nat,0,frame_end)
+                        && groups(items.drop_last(),at,width,(depth-1) as nat,cwd,0,frame_end)
                 } else {
-                    groups(items,at,width,(depth-1) as nat,0,if complete { frame_end } else { ArgEnd::Cut })
+                    groups(items,at,width,(depth-1) as nat,cwd,0,if complete { frame_end } else { ArgEnd::Cut })
                 }
             },
         }
@@ -177,10 +179,10 @@ pub(super) open spec fn child(log:History,at:Address,depth:nat,complete:bool) ->
 }
 
 // Reading a complete prefix does not constrain its later returning effects.
-pub(super) proof fn join_groups(left:History,right:History,at:Address,width:nat,depth:nat,start:int,middle:int,end:ArgEnd)
-    requires groups(left,at,width,depth,start,ArgEnd::At(middle)),
-        groups(right,at,width,depth,middle,end),
-    ensures groups(left+right,at,width,depth,start,end),
+pub(super) proof fn join_groups(left:History,right:History,at:Address,width:nat,depth:nat,cwd:bool,start:int,middle:int,end:ArgEnd)
+    requires groups(left,at,width,depth,cwd,start,ArgEnd::At(middle)),
+        groups(right,at,width,depth,cwd,middle,end),
+    ensures groups(left+right,at,width,depth,cwd,start,end),
     decreases left.len(),
 {
     if left.len() == 0 { assert(left+right =~= right); }
@@ -188,13 +190,13 @@ pub(super) proof fn join_groups(left:History,right:History,at:Address,width:nat,
         let (next,_,shape) = left[0]->Group_2->Some_0;
         let key = (at,Site::Group(next));
         let cut = boundary(left,key);
-        assert(group_ending(left,at,width,depth,start,next,shape,ArgEnd::At(middle),cut));
+        assert(group_ending(left,at,width,depth,cwd,start,next,shape,ArgEnd::At(middle),cut));
         let remaining = left.skip(cut);
         if cut == left.len() {
             assert(remaining =~= Seq::<Reply>::empty());
             assert(next == middle);
         }
-        join_groups(remaining,right,at,width,depth,next,middle,end);
+        join_groups(remaining,right,at,width,depth,cwd,next,middle,end);
         stable_cut(left,right,key);
         assert((left+right).skip(cut) =~= remaining+right);
         assert(slice(left+right,1,cut) =~= slice(left,1,cut));
@@ -202,10 +204,10 @@ pub(super) proof fn join_groups(left:History,right:History,at:Address,width:nat,
     }
 }
 
-pub(super) proof fn join_fields(left:History,right:History,at:Address,depth:nat,index:int,width:nat,start:int,middle:int,end:ListEnd)
-    requires fields(left,at,depth,index,width,start,ListEnd::At(middle)),
-        fields(right,at,depth,index,width,middle,end),
-    ensures fields(left+right,at,depth,index,width,start,end),
+pub(super) proof fn join_fields(left:History,right:History,at:Address,depth:nat,cwd:bool,index:int,operand:Seq<u8>,start:int,middle:int,end:ListEnd)
+    requires fields(left,at,depth,cwd,index,operand,start,ListEnd::At(middle)),
+        fields(right,at,depth,cwd,index,operand,middle,end),
+    ensures fields(left+right,at,depth,cwd,index,operand,start,end),
     decreases left.len(),
 {
     if left.len() == 0 { assert(left+right =~= right); }
@@ -214,13 +216,13 @@ pub(super) proof fn join_fields(left:History,right:History,at:Address,depth:nat,
         let next = field.next as int;
         let key = (at,Site::Field(index,next));
         let cut = boundary(left,key);
-        assert(field_ending(left,at,depth,index,width,field.span.start as int,next,ListEnd::At(middle),cut));
+        assert(field_ending(left,at,depth,cwd,index,operand,field,ListEnd::At(middle),cut));
         let remaining = left.skip(cut);
         if cut == left.len() {
             assert(remaining =~= Seq::<Reply>::empty());
             assert(next == middle);
         }
-        join_fields(remaining,right,at,depth,index,width,next,middle,end);
+        join_fields(remaining,right,at,depth,cwd,index,operand,next,middle,end);
         stable_cut(left,right,key);
         assert((left+right).skip(cut) =~= remaining+right);
         assert(slice(left+right,1,cut) =~= slice(left,1,cut));
@@ -228,12 +230,12 @@ pub(super) proof fn join_fields(left:History,right:History,at:Address,depth:nat,
     }
 }
 
-pub(super) proof fn group_step(entry:Reply,body:History,at:Address,width:nat,depth:nat,index:int,next:int,end:ArgEnd)
+pub(super) proof fn group_step(entry:Reply,body:History,at:Address,width:nat,depth:nat,cwd:bool,index:int,next:int,end:ArgEnd)
     requires entry matches Reply::Group(address,i,Some((end_index,_,shape))) && address == at && i == index && end_index == next
-            && group(body,at,depth,index,shape,end is At),
+            && group(body,at,depth,cwd,index,shape,end is At),
         0 <= index < next <= width,
         end is At ==> end == ArgEnd::At(next) && obs::fresh(body,|key:Key| key == (at,Site::Group(next))),
-    ensures groups(seq![entry]+body,at,width,depth,index,end),
+    ensures groups(seq![entry]+body,at,width,depth,cwd,index,end),
 {
     let log = seq![entry]+body;
     assert(slice(log,1,log.len() as int) =~= body);
@@ -241,27 +243,27 @@ pub(super) proof fn group_step(entry:Reply,body:History,at:Address,width:nat,dep
     assert(log[0] == entry);
     let shape = entry->Group_2->Some_0.2;
     if end is At {
-        assert(group_ending(log,at,width,depth,index,next,shape,end,log.len() as int));
+        assert(group_ending(log,at,width,depth,cwd,index,next,shape,end,log.len() as int));
         body_boundary(entry,body,(at,Site::Group(next)));
     }
     else { assert(log.skip(1) =~= body); }
 }
 
-pub(super) proof fn field_step(entry:Reply,body:History,at:Address,depth:nat,index:int,width:nat,cursor:int,next:int,end:ListEnd)
+pub(super) proof fn field_step(entry:Reply,body:History,at:Address,depth:nat,cwd:bool,index:int,operand:Seq<u8>,cursor:int,next:int,end:ListEnd)
     requires entry matches Reply::Field(address,i,scan,Ok(Some(field))) && address == at && i == index && scan == cursor
-            && field.valid(cursor,width) && field.next == next && field_body(body,at,depth,index,field.span.start as int,end is At),
-        0 <= cursor <= width,
+            && field.valid(cursor,operand.len()) && field.next == next && field_body(body,at,depth,cwd,index,field,operand,end is At),
+        0 <= cursor <= operand.len(),
         end is At ==> end == ListEnd::At(next) && obs::fresh(body,|key:Key| key == (at,Site::Field(index,next))),
         !(end is Done),
-    ensures fields(seq![entry]+body,at,depth,index,width,cursor,end),
+    ensures fields(seq![entry]+body,at,depth,cwd,index,operand,cursor,end),
 {
     let log = seq![entry]+body;
     assert(slice(log,1,log.len() as int) =~= body);
     assert(log.skip(log.len() as int) =~= Seq::<Reply>::empty());
     assert(log[0] == entry);
-    let start = entry->Field_3->Ok_0->Some_0.span.start as int;
+    let field = entry->Field_3->Ok_0->Some_0;
     if end is At {
-        assert(field_ending(log,at,depth,index,width,start,next,end,log.len() as int));
+        assert(field_ending(log,at,depth,cwd,index,operand,field,end,log.len() as int));
         body_boundary(entry,body,(at,Site::Field(index,next)));
     }
     else { assert(log.skip(1) =~= body); }
@@ -285,16 +287,25 @@ pub(super) open spec fn end_stage(item:Reply,at:Address) -> bool {
     (item matches Reply::Stage(r) && r.address == at) || item == Reply::FailedStage(at)
 }
 
-pub(super) proof fn close_child(entry:Reply,body:History,stage:Option<Reply>,at:Address,depth:nat,complete:bool)
-    requires entry matches Reply::Read(address,_,Some(_)) && address == at,
+pub(super) proof fn rejected_read(log:History,at:Address,depth:nat,cwd:bool,spelling:Seq<u8>)
+    requires log.len() > 0 ==> {
+        &&& depth > 0
+        &&& log.len() == 1
+        &&& log[0] matches Reply::Read(address,path,None) && address == at && (cwd ==> path == spelling)
+    },
+    ensures child(log,at,depth,cwd,spelling,false),
+{}
+
+pub(super) proof fn close_child(entry:Reply,body:History,stage:Option<Reply>,at:Address,depth:nat,cwd:bool,spelling:Seq<u8>,complete:bool)
+    requires entry matches Reply::Read(address,path,Some(_)) && address == at && (cwd ==> path == spelling),
         depth > 0, body.len() > 0 ==> !end_stage(body.last(),at),
         stage matches Some(item) ==> end_stage(item,at) && (complete ==> item is Stage),
         {
             let width = entry->Read_2->Some_0.prepared.len();
             let end = if stage is Some || complete { ArgEnd::At(width as int) } else { ArgEnd::Cut };
-            groups(body,at,width,(depth-1) as nat,0,end)
+            groups(body,at,width,(depth-1) as nat,cwd,0,end)
         },
-    ensures child(seq![entry]+match stage { Some(item) => body.push(item), None => body },at,depth,complete),
+    ensures child(seq![entry]+match stage { Some(item) => body.push(item), None => body },at,depth,cwd,spelling,complete),
 {
     let trace = seq![entry]+match stage { Some(item) => body.push(item), None => body };
     let elements = trace.skip(1);

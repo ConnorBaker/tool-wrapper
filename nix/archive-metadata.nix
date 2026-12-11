@@ -13,7 +13,17 @@ runCommand "tool-wrapper-archive-metadata-source" { } ''
   grep -Fxq '            ErrorData::Os(code) => decode_error_kind(code),' "$rust/core/src/io/error.rs"
   echo "3b54fde7851f3bc39a17866d3ef7230bb7591d465cdf1c2d63019ece8e8ca983  $object" | sha256sum --check
   mkdir -p "$out"
-  sed -n '10p;18p' "$object" > "$out/constants.rs"
+  sed -n '10p;18p' "$object" |
+    awk '
+      {
+        if ($0 !~ / = \*b"[!<>a-z]+\\n";$/) exit 1
+        split($0, fields, sprintf("%c", 34))
+        sub(/\*b$/, "", fields[1])
+        printf "%s[", fields[1]
+        for (i = 1; i <= length(fields[2])-2; i++)
+          printf "b%c%s%c,", 39, substr(fields[2], i, 1), 39
+        print "10];"
+      }' > "$out/constants.rs"
   body() {
     awk -v symbol="$1" -v indent="$2" '
       index($0, symbol) == 1 { print "{"; found = 1; next }

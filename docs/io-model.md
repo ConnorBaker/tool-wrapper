@@ -123,8 +123,10 @@ the successful prefix available to the proof. The independent GNU comparison
 uses this order to prove that the observed callback words are a prefix of a
 matching finite C-locale expansion. A traversal without a stop or fault visits
 exactly that expansion. Each reached group and field must obey the GNU grammar,
-and each successful read must match the vendor bytes at that occurrence.
-Unread future inputs have no matching obligation. Repeated opens can return
+and each successful load must match the vendor bytes at that occurrence.
+For grammars that resolve names from the invocation directory, the chronological
+law derives the exact requested pathname from each scanner field, including
+requests that fail. Unread future inputs have no matching obligation. Repeated opens can return
 different bytes, and the two programs can observe them at different times.
 [Observation history](../src/response/observations.rs) · [Chronological law](../src/response/chronology.rs) · [Arguments and staged images](../src/response/render.rs)
 [Source-linked Walker and GNU adapter](../proof/response_walker.rs) · [GNU expansion correspondence](../proof/gnu_expansion.rs)
@@ -139,7 +141,7 @@ library also rejects malformed quoting, NUL and measured-read failure. The C
 program can finish an incomplete token at EOF and does not distinguish a read
 failure from EOF. The comparison concerns callback word order. Staged bytes,
 retained owners, errors and syscall ordering have their own laws.
-[Pinned vendor C](https://raw.githubusercontent.com/NixOS/nixpkgs/885ba4d038f1/pkgs/by-name/ex/expand-response-params/expand-response-params.c) · [Lexer correspondence](../proof/tujob_gnu.rs)
+[Pinned vendor C](https://raw.githubusercontent.com/NixOS/nixpkgs/885ba4d038f1/pkgs/by-name/ex/expand-response-params/expand-response-params.c) · [Lexer correspondence](../proof/tujob_gnu.rs) · [Linux empty pathname](https://man7.org/linux/man-pages/man7/path_resolution.7.html)
 
 ## File descriptors and ownership
 
@@ -272,6 +274,27 @@ regression leaves two standard slots free, then distinguishes a missing
 executable, an error from a later hook, and a vendor that reads a staged
 descriptor and exits 127.
 [Descriptor composition law](../src/files/inheritance.rs) · [Native regression](../nix/tests/process_lifecycle.py) · [Rust Linux spawn](https://doc.rust-lang.org/src/std/sys/process/unix/unix.rs.html#77-150)
+
+The supervised spawn guard holds every initially closed standard slot with a
+close-on-exec placeholder. While it holds them, Rust prepares stdin, stdout,
+and stderr in that order. Null stdin opens `/dev/null` read-only. Null stdout
+and stderr open it write-only. Each open uses close-on-exec, requests no
+creation or truncation, retries an interrupted call with the same operands,
+and forwards the first terminal errno. A usable null device at that pathname
+and stable Linux descriptor bindings are environmental premises.
+
+Each owned preparation adds a fresh slot above stderr. A pipe adds two distinct
+open file descriptions of the same pipe, with opposite directions. Duplication
+keeps the original open file description, including the caller's binding. A
+failed preparation ends the sequence and drops the previously initialized
+endpoint owners in reverse binding order. On an ordinary fork-protocol return,
+the parent releases its copies of the prepared child peers. An error also
+releases the parent peers and returns the error. Success moves the parent pipe
+owners into the returned child. The supervised adapter immediately drops its
+captured input writer. Leaving the guard restores the original closed standard
+slots and preserves all unrelated descriptors and returned owners. This law
+uses Rust's ordinary drop scopes and Linux's single close of a live slot.
+[Native stdio ownership](../proof/native_pipes.rs) · [Pinned source](../nix/native-pipes.nix) · [Rust drop scopes](https://doc.rust-lang.org/reference/destructors.html#drop-scopes) · [Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
 
 ## Artifact source offsets
 
@@ -472,7 +495,19 @@ one relative component. The adapter opens the parent read-only as a directory,
 uses `AT_SYMLINK_NOFOLLOW` for the lookup, and uses `RENAME_NOREPLACE` exactly
 for a create-only reservation. The same file object's `sync_all` provides the
 final reply. Staging-directory cleanup takes place afterward.
+The initial destination check uses the resolved path and the current
+working directory selector. The final check uses the basename and the
+descriptor returned by the parent open. Both preserve the raw error
+and treat only `ENOENT` as missing. They classify regularity from the
+same Linux mode field used by direct editing. Both the staged descriptor
+stat and the staged pathname recheck derive their identity from the
+shared stat observation. The native refinement assumes the supplied
+NUL-free bytes reach Linux as a C string and the open descriptor remains
+live and refers to the same directory through lookup, rename and sync.
+The staged pathname must keep identifying the edited inode between
+its recheck and rename.
 [Publication driver](../src/output/publication.rs) · [Unix adapter](../src/output.rs)
+· [Native observation proof](../proof/native_publication_io.rs)
 
 The public pending value owns the same temporary directory returned by
 reservation. Its borrowed path denotes the child obtained by appending

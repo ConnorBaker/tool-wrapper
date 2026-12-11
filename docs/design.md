@@ -224,6 +224,15 @@ ordered prefix. The caller must keep the file contents and status flags
 stable against other operations, including operations from either callback.
 [Public file composition](../proof/elf_wire_admission.rs) · [Native Artifact](../proof/native_artifact.rs)
 
+A borrowed-buffer edit has no descriptor or metadata cache reads. Each
+metadata request borrows its checked window directly from the supplied
+slice, preserving the declared address even for duplicate byte sequences.
+It uses the same version and edit laws as a file. Validated payload writes
+copy into the supplied slice and cannot fail. A planning failure leaves
+the slice unchanged. A later failure to allocate a payload buffer
+preserves the earlier approved disjoint edits.
+[Borrowed edit composition](../proof/elf_wire_admission.rs) · [Artifact read](../proof/artifact_read.rs)
+
 A file-backed metadata inspection denotes a prefix of positioned reads of
 the image recorded by the descriptor. The reader asks for the ELF header,
 section data needed to resolve counts and names, and the corresponding

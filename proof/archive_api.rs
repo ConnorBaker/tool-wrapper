@@ -15,6 +15,10 @@ include! { concat!(env!("NATIVE_ARCHIVE_METADATA"), "/constants.rs") }
 
 verus! {
 
+pub(crate) proof fn archive_identifiers()
+    ensures THIN_MAGIC@[0] == b'!', THIN_MAGIC@[2] == b't', MAGIC@[2] == b'a',
+{}
+
 type MagicCall<R,E> = (R,R,Seq<u8>,Result<(),E>);
 
 spec fn format(bytes:Seq<u8>) -> Option<bool> {
@@ -89,3 +93,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,E> Archive<R> {
 }
 
 }
+
+#[cfg(pinned_archive)]
+#[path = "archive_thin_api.rs"]
+mod thin_api;

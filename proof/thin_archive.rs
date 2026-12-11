@@ -244,8 +244,8 @@ verus! {
     proof fn two_paths<S:Source>(paths:Seq<Seq<u8>>, ok:bool)
         requires ({
             let entries = project(sample_log(), sample_image()).entries;
-            let names = S::candidates(128, entries, 0, Seq::empty());
-            &&& S::object_accepts(128, entries, 0, Seq::empty())
+            let names = S::candidates(sample_image(),128, entries, 0, Seq::empty());
+            &&& S::object_accepts(sample_image(),128, entries, 0, Seq::empty())
             &&& names(8) == Some(sample_raw(b'a')@.take(16))
             &&& names(68) == Some(sample_raw(b'b')@.take(16))
         }),
@@ -260,14 +260,14 @@ verus! {
         sample_header(b'a');
         sample_header(b'b');
         let entries = project(log,image).entries;
-        let names = S::candidates(128,entries,0,Seq::empty());
+        let names = S::candidates(image,128,entries,0,Seq::empty());
         assert forall|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit implies resolution(entries[i],Seq::empty(),names) is Some
             by { assert(i==0 || i==1); }
         assert(image.subrange(0,0) =~= Seq::empty());
         assert(paths_valid(entries,Seq::empty(),names));
         assert(supported::<S>(image,8,128));
         if finished::<S>(image,8,128,paths,ok, true) {
-            let t = choose|t:Table| #[trigger] index::from_range(image,None,&t) && delivery(entries,&t,S::candidates(128,entries,t.start,t.bytes@),paths,ok);
+            let t = choose|t:Table| #[trigger] index::from_range(image,None,&t) && delivery(entries,&t,S::candidates(image,128,entries,t.start,t.bytes@),paths,ok);
             assert(t.bytes@ =~= Seq::empty());
             assert(t.start == 0 && ok);
             assert(delivered(entries,2,&t,names,paths));
@@ -282,4 +282,4 @@ verus! {
 // The dependency gate provides hash-checked source from the locked object crate.
 #[cfg(pinned_archive)]
 #[path = "archive_admission.rs"]
-mod admission;
+pub(crate) mod admission;

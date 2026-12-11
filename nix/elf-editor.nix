@@ -3,6 +3,7 @@ runCommand "native-elf-editor" { } ''
   mkdir -p "$out"
   artifact=${../src/artifact.rs}
   reader=${../src/artifact/object_elf.rs}
+  ranges=${../src/file_bytes.rs}
 
   # Cut out source methods and substitute only model receivers, ghost
   # state, and representation conversions at the checked boundaries.
@@ -19,7 +20,7 @@ runCommand "native-elf-editor" { } ''
     awk '/^impl<F: FnMut.*sections::Edits /,/^}/' "$artifact" > "$TMPDIR/payload"
     body "$TMPDIR/payload" "    fn $1(" '    ' | sed '1d' | sed "$2" | wrap "payload_$1"
   }
-  section_editor read 's/self.output.read(\(.*\))/self.output.as_mut().unwrap().read_owned_file(\1).map_err(native_error)/'
+  section_editor read 's/self.output.read(/self.read_owned(/'
   section_editor update 's/(self.update)(/self.update.call(/'
   section_editor write 's/self.output.write(\(.*\))/self.output.as_mut().unwrap().write(\1).map_err(native_error)/'
 
@@ -35,6 +36,13 @@ runCommand "native-elf-editor" { } ''
       s/\boffset\b/at/g; s/\bcount\b/n/g;
       s/\&self.cache.blocks/self.slots/; s/^                error,/                \&mut pending,/;
       s/\&mut self.file/\&mut state.io/; s/|file, at, len| file.read(at, len),/load, \&mut state.cache,/' | wrap cache_load
+  body "$ranges" 'pub(crate) fn within(' "" | sed -n '/    let range =/,/    Some(bytes)/p' |
+    sed '/    proof_decl!/d; /    proof! {/,/^    }/d;
+      s/let bytes = \&region\[range\];/let bytes = V::subslice(region,range);/' | wrap memory_window
+  body "$reader" '    fn read_bytes_at(' '    ' |
+    sed -n 's/ *Artifact::Bytes(bytes) => \(.*\),$/\1/p' |
+    sed 's/within(/memory_window::<V>(/; s/offset, count/at, n/; s/ok_or(())/ok_or(Error::Malformed)/' |
+    wrap memory_window_call
   body "$reader" '    fn from_header(' '    ' | sed '1d
     s/Self {/ElfHeaderVersion {/
     s/header.e_type(LittleEndian).0/read_value!(bytes, 16, u16)/
@@ -55,7 +63,7 @@ runCommand "native-elf-editor" { } ''
   sed -n '/) -> io::Result<bool> {$/,$p' "$TMPDIR/public" | sed '1d
     s/let mut editor = SectionEditor { output, update };/let editor = output;/
     s/let cache = object_elf::Cache::default();/let (slots, cache) = cache::once::empty::<C>(verus_exec_expr!(Ghost(editor.image())));/
-    s/let tables = object_elf::tables(editor.output, \&cache, accept_additional_version);/prepare_file::<cache::once::Indexed<C>,V,K,A,F,B,P>(editor, name, accept_additional_version, \&slots, cache)/
+    s/let tables = object_elf::tables(editor.output, \&cache, accept_additional_version);/prepare_artifact::<cache::once::Indexed<C>,V,K,A,F,B,P>(editor, name, accept_additional_version, \&slots, cache)/
     /elf::prepare/d
     s/sections::edit(\&mut editor/sections::edit(editor/
   ' | wrap public
