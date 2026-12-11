@@ -235,7 +235,7 @@ fn restore_action<K:Kernel>(native:&mut K,signal:i32,action:&Action,null:bool) -
     requires catchable_stop(signal), null, wake::guarded(old(native)),
     ensures wake::undisturbed(old(native),final(native)),
         wake::prefix(old(native).chronology(),final(native).chronology()),
-        old(native).chronology().len() < final(native).chronology().len(),
+        signals::stop_restore(old(native).chronology(),final(native).chronology(),signal),
         final(native).chronology().last() matches Observation::Action(call,raw,_) &&
             call == raw_sigaction::action_call(old(native).target(),signal,*action,false) && r == unit(raw),
         final(native).blocked().members().contains(signal) == old(native).blocked().members().contains(signal),
@@ -428,8 +428,7 @@ spec fn queued<K:Kernel>(a:&K,b:&K,signal:i32,result:Outcome) -> bool {
 
 fn queue<K:Kernel>(native:&mut K,signal:i32) -> (r:Outcome)
     ensures wake::undisturbed(old(native),final(native)), queued(old(native),final(native),signal,r),
-        wake::prefix(old(native).chronology(),final(native).chronology()),
-        old(native).chronology().len() < final(native).chronology().len(),
+        signals::stop_queue(old(native).chronology(),final(native).chronology(),r is Ok),
         final(native).blocked() == old(native).blocked(),
 {
     let numbers = machine_numbers(native.linux_target().architecture());
@@ -438,6 +437,15 @@ fn queue<K:Kernel>(native:&mut K,signal:i32) -> (r:Outcome)
         let prior = old(native).chronology();
         let log = native.chronology();
         assert forall|i:int| 0 <= i < prior.len() implies #[trigger] log[i] == prior[i] by { }
+        let at = prior.len() as int;
+        let calls = if r is Ok { log.len() - at } else { log.len() - at - 1 };
+        assert(1 <= calls <= 3);
+        assert forall|i:int| at <= i < at + calls implies #[trigger] log[i] is StopSyscall by {
+            let pid = log[at]->StopSyscall_0.raw;
+            let tid = log[at + 1]->StopSyscall_0.raw;
+            if i == at + 1 { assert(pid >= 0); }
+            if i == at + 2 { assert(pid >= 0 && tid >= 0); }
+        }
     }
     r
 }

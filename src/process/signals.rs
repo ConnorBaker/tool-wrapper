@@ -393,11 +393,43 @@ verus! {
         event matches Observation::Action(call,_,_) && call.signal == signal && call.collect == save
     }
 
+    pub(super) open spec fn stop_queue(prior: Seq<Observation>, log: Seq<Observation>, sent: bool) -> bool {
+        let size = log.len() - prior.len();
+        let calls = if sent { size } else { size - 1 };
+        &&& wake::prefix(prior,log)
+        &&& if sent { size == 3 } else { 2 <= size <= 4 && log.last() is ReadErrno }
+        &&& forall|i:int| prior.len() <= i < prior.len() + calls ==> #[trigger] log[i] is StopSyscall
+    }
+
+    pub(super) open spec fn stop_mask_call(prior: Seq<Observation>, log: Seq<Observation>, how: i32) -> bool {
+        &&& log == prior.push(log.last())
+        &&& log.last() matches Observation::Mask(call,_,_) && call.how == how
+    }
+
+    pub(super) open spec fn stop_restore(prior: Seq<Observation>, log: Seq<Observation>, signal: i32) -> bool {
+        let action = log.last();
+        let unmask = log[prior.len() as int];
+        &&& stop_action(action,signal,false)
+        &&& (log == prior.push(action) || (unmask is IncidentalMask && log == prior.push(unmask).push(action)))
+    }
+
+    pub(super) open spec fn stop_tail(installed: Seq<Observation>, queued: Seq<Observation>, eligible: Seq<Observation>,
+        reblocked: Seq<Observation>, log: Seq<Observation>, signal: i32) -> bool {
+        &&& ((stop_queue(installed,queued,true) && stop_mask_call(queued,eligible,1))
+            || (stop_queue(installed,queued,false) && eligible == queued))
+        &&& stop_mask_call(eligible,reblocked,0)
+        &&& stop_restore(reblocked,log,signal)
+    }
+
     pub(super) open spec fn stop_history(prior: Seq<Observation>, log: Seq<Observation>, signal: i32) -> bool {
+        let first = log[prior.len() as int];
+        let installed = prior.push(first);
         &&& wake::prefix(prior,log)
         &&& prior.len() < log.len()
-        &&& stop_action(log[prior.len() as int],signal,true)
-        &&& log.len() > prior.len() + 1 ==> stop_action(log.last(),signal,false)
+        &&& stop_action(first,signal,true)
+        &&& if first->Action_1 < 0 { log == installed }
+        else { exists|queued:Seq<Observation>,eligible:Seq<Observation>,reblocked:Seq<Observation>|
+            #[trigger] stop_tail(installed,queued,eligible,reblocked,log,signal) }
     }
 }
 
@@ -427,6 +459,7 @@ proof_trait! {
                 wake::prefix(old(self).chronology(),final(self).chronology()),
                 final(self).chronology() == old(self).chronology().push(final(self).chronology().last()),
                 stop_action(final(self).chronology().last(),old(self).stop_signal(),true),
+                result is Err <==> final(self).chronology().last()->Action_1 < 0,
                 final(self).stop_signal() == old(self).stop_signal(),
                 final(self).mask() == old(self).mask(),
                 final(self).phase() == match result {
@@ -439,8 +472,7 @@ proof_trait! {
             requires old(self).connected(), old(self).phase() is Installed,
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
-                wake::prefix(old(self).chronology(),final(self).chronology()),
-                old(self).chronology().len() < final(self).chronology().len(),
+                stop_queue(old(self).chronology(),final(self).chronology(),result is Ok),
                 final(self).stop_signal() == old(self).stop_signal(),
                 final(self).mask() == old(self).mask(),
                 final(self).phase() == StopPhase::Raised(old(self).phase()->Installed_0, result),
@@ -451,6 +483,7 @@ proof_trait! {
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
                 wake::prefix(old(self).chronology(),final(self).chronology()),
+                stop_mask_call(old(self).chronology(),final(self).chronology(),1),
                 final(self).stop_signal() == old(self).stop_signal(),
                 result is Ok ==> final(self).mask().members() =~=
                     old(self).mask().members().remove(old(self).stop_signal()),
@@ -463,6 +496,7 @@ proof_trait! {
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
                 wake::prefix(old(self).chronology(),final(self).chronology()),
+                stop_mask_call(old(self).chronology(),final(self).chronology(),0),
                 final(self).stop_signal() == old(self).stop_signal(),
                 result is Ok ==> final(self).mask().members() =~=
                     old(self).mask().members().insert(old(self).stop_signal()),
@@ -479,8 +513,7 @@ proof_trait! {
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
                 wake::prefix(old(self).chronology(),final(self).chronology()),
-                old(self).chronology().len() < final(self).chronology().len(),
-                stop_action(final(self).chronology().last(),old(self).stop_signal(),false),
+                stop_restore(old(self).chronology(),final(self).chronology(),old(self).stop_signal()),
                 final(self).stop_signal() == old(self).stop_signal(),
                 final(self).mask().members().contains(final(self).stop_signal()) ==
                     old(self).mask().members().contains(old(self).stop_signal()),
@@ -553,11 +586,12 @@ pub(super) fn suspend<S: StopIo>(io: &mut S) -> Result<(), StopFailure<S::Error>
         Err(e) => return Err(StopFailure::Operation(e)),
     };
     proof_decl! { let ghost installed = *io; }
-    let stopped = match io.raise() {
+    let raised = io.raise();
+    proof_decl! { let ghost queued = *io; }
+    let stopped = match raised {
         Ok(()) => {
-            proof_decl! { let ghost raised = *io; }
             let result = io.unblock();
-            proof! { stop_prefix(&installed,&raised,io); }
+            proof! { stop_prefix(&installed,&queued,io); }
             result
         }
         Err(error) => Err(error),
@@ -572,6 +606,8 @@ pub(super) fn suspend<S: StopIo>(io: &mut S) -> Result<(), StopFailure<S::Error>
         stop_prefix(old(io),&installed,io);
         let first = old(io).chronology().len() as int;
         assert(io.chronology()[first] == installed.chronology()[first]);
+        assert(stop_tail(installed.chronology(),queued.chronology(),before_reblock.chronology(),
+            before_restore.chronology(),io.chronology(),old(io).stop_signal()));
     }
     stop_result(operation, restored)
 }

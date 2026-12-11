@@ -1275,7 +1275,9 @@ presence from the owned descriptor identities. Wait, signal receipt,
 forwarding and job control advance one Linux schedule for that owned child.
 The ordered native history retains the action and mask syscalls, including
 an incidental libc unmask, and the raw PID, TID, queue and returning errno
-observations. The proof uses the same history to place a matched
+observations. The suspension law admits only the returning install prefix
+or the exact queue, eligibility, reblock and restoration sequence allowed
+by those observations. The proof uses the same history to place a matched
 suspension after polling and before receipt or failure cleanup.
 The detailed report gives the exact terminal word or the original failure
 and its cleanup result. Cleanup uses the same child and retains an
