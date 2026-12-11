@@ -58,8 +58,7 @@ impl CStringArray {
 }
 
 pub(super) struct Command {
-    program: Vec<u8>,
-    args: CStringArray,
+    line: CommandLine,
     env_clear: bool,
     env_modified: bool,
     cwd: Option<()>,
@@ -74,6 +73,11 @@ pub(super) struct Command {
     stderr: Option<Stdio>,
     pgroup: Option<()>,
     setsid: bool,
+}
+
+pub(super) struct CommandLine {
+    program: Vec<u8>,
+    args: CStringArray,
 }
 
 enum SetupError {
@@ -176,8 +180,8 @@ verus! {
 
 verus! {
     impl Command {
-        pub(super) closed spec fn argv(&self) -> Seq<Option<Vec<u8>>> { self.args.slots() }
-        pub(super) closed spec fn program(&self) -> Seq<u8> { self.program@ }
+        pub(super) closed spec fn argv(&self) -> Seq<Option<Vec<u8>>> { self.line.args.slots() }
+        pub(super) closed spec fn program(&self) -> Seq<u8> { self.line.program@ }
         pub(super) closed spec fn hooks(&self) -> Seq<CallerState> { self.closures@ }
         pub(super) closed spec fn inherits(&self) -> bool { self.inherited_options() && !self.saw_nul }
         closed spec fn inherited_options(&self) -> bool {
@@ -289,6 +293,47 @@ impl Command {
     {}
 }
 
+impl CommandLine {
+    pub(super) closed spec fn program(&self) -> Seq<u8> { self.program@ }
+
+    pub(super) closed spec fn argv(&self) -> Seq<Seq<u8>> {
+        self.args.slots().drop_last().map_values(|word:Option<Vec<u8>>| word.unwrap()@)
+    }
+
+    pub(super) closed spec fn readable(&self) -> bool { terminated(self.args.slots()) }
+
+    pub(super) open spec fn live(&self) -> bool {
+        &&& self.readable()
+        &&& crate::execvp::live_arguments(self.program(),self.argv())
+    }
+
+    pub(super) fn get_program_cstr(&self) -> (r:&[u8])
+        ensures r@ == self.program(),
+    { include!(concat!(env!("RUST_EXEC_TAIL"),"/exec-program.rs")) }
+
+    fn get_argv(&self) -> (r:&CStringArray)
+        ensures *r == self.args,
+    { include!(concat!(env!("RUST_EXEC_TAIL"),"/exec-argv.rs")) }
+
+    pub(super) fn read_argv(&self) -> (words:Vec<Vec<u8>>)
+        requires self.readable(),
+        ensures words@.map_values(|word:Vec<u8>| word@) == self.argv(),
+    {
+        let pointers = &self.get_argv().ptrs;
+        let words = pinned_args(pointers.len() - 1,pointers);
+        proof {
+            assert(words.len() == pointers.len() - 1) by {
+                if words.len() < pointers.len() - 1 {
+                    assert(pointers@[words.len() as int] is Some);
+                }
+            }
+            assert(words@.map_values(|word:Vec<u8>| word@) =~= self.argv());
+        }
+        words
+    }
+
+}
+
     pub(super) closed spec fn kernel_words(command: &Command, first: Seq<u8>, tail: Seq<Vec<u8>>) -> bool {
         &&& terminated(command.argv())
         &&& command.argv().len() == tail.len() + 2
@@ -348,24 +393,24 @@ pub(super) fn argv_words(
     first: Ghost<Seq<u8>>,
     tail: Ghost<Seq<Vec<u8>>>,
 ) -> Vec<Vec<u8>> {
-    let pointers = &command.args.ptrs;
-    let words = pinned_args(pointers.len() - 1, pointers);
+    let words = command.line.read_argv();
     proof! {
-        assert(words.len() == pointers.len() - 1) by {
-            if words.len() < pointers.len() - 1 {
-                assert(pointers@[words.len() as int] is Some);
-            }
-        }
+        let pointers = command.argv();
         let expected = seq![first@] + tail@.map_values(|word: Vec<u8>| word@);
-        assert forall|i: int| 0 <= i < words.len() implies
-            (#[trigger] words@[i])@ == expected[i] by {
+        let native = command.line.argv();
+        assert(native.len() == pointers.len() - 1);
+        assert forall|i: int| 0 <= i < native.len() implies
+            #[trigger] native[i] == expected[i] by {
+            assert(pointers.drop_last()[i] == pointers[i]);
             if i == 0 {
-                assert(pointers@[0] matches Some(word) && word@ == first@);
+                assert(pointers[0] matches Some(word) && word@ == first@);
             } else {
-                assert(pointers@[(i - 1) + 1] matches Some(word) && word@ == tail@[i - 1]@);
+                assert(0 <= i - 1 < tail@.len());
+                assert(command.argv()[(i - 1) + 1] matches Some(word) && word@ == tail@[i - 1]@);
+                assert(pointers[i] == command.argv()[(i - 1) + 1]);
             }
         }
-        assert(words@.map_values(|word:Vec<u8>| word@) =~= expected);
+        assert(native =~= expected);
     }
     words
 }

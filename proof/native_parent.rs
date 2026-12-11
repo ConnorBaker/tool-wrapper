@@ -221,7 +221,7 @@ struct NativeHooks<K: CallerHooks> {
 
 #[cfg(pinned_response)]
 impl<K: CallerHooks> HookBatch for NativeHooks<K> {
-    type Basis = (ForkFields,u32,Option<Descriptor>,CommandHook,i32);
+    type Basis = (ForkFields,u32,Option<Descriptor>,CommandHook,i32,bool);
 
     closed spec fn hook_log(&self) -> Seq<Effect> { self.visited@ }
     closed spec fn limit(&self) -> nat { (self.command.hooks@.len() - 1) as nat }
@@ -236,7 +236,7 @@ impl<K: CallerHooks> HookBatch for NativeHooks<K> {
         let table = self.flags.table();
         (self.command.fork_fields(),self.channel@,
             if table.contains_key(self.channel@) { Some(table[self.channel@]) } else { None },
-            self.command.hooks@.last(),self.flags.0.pid())
+            self.command.hooks@.last(),self.flags.0.pid(),self.command.line.live())
     }
 
     closed spec fn last_ok(&self,index:usize) -> bool {
@@ -299,6 +299,7 @@ pub(crate) fn run_ordered_hooks<K: CallerHooks>(
     requires command.hooks@.len() > 0, ignores_channel(&command,private@),
         kernel.table().contains_key(private@),
     ensures r.1.fork_fields() == command.fork_fields(), r.1.hooks@.last() == command.hooks@.last(),
+        r.1.line.live() == command.line.live(),
         r.2.pid() == kernel.pid(),
         r.1.hooks@.len() == command.hooks@.len(),
         r.2.table().contains_key(private@), r.2.table()[private@] == kernel.table()[private@],

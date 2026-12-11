@@ -906,12 +906,17 @@ that the parent admits and waits for. Changing Rust to request
 `setpgid(1, ...)` fails the native group refinement.
 The kernel supplies the authentic birth and isolated inherited state,
 packet and EOF delivery, and progress under the exclusive-wait premise.
-The child uses the checked libc lookup on its admitted program, argv
-and environment. The fork records the original environment bytes and
-pointer. Subsequent caller hooks may change them. Joining the command's
-captured environment override, program and arguments to the same fork
-origin remains a separate obligation.
+The exact program and ordered argument words come from the same native
+command's C string and sole-null-terminated array. The pinned child reads
+them through Rust's execution getters before entering libc lookup. A
+successful transfer identifies the original request on that fork origin;
+the checked libc law governs any script fallback's replacement arguments.
+Replacing the pinned program getter with a constant fails its source
+refinement. The fork records the initial environment bytes and pointer.
+Subsequent caller hooks may change them. Joining the prelaunch NUL guard
+and captured environment override to the same fork origin remains open.
 [Child setup](../proof/child_setup.rs) · [Installed child](../proof/launch_channel.rs)
+[Command words](../proof/command_runtime.rs)
 
 The aarch64 GNU fixture observes a single signal set at both the eight-byte
 kernel block and wait calls and compares the sampled PID with the vendor's

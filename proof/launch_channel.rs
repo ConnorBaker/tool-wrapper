@@ -469,14 +469,14 @@ fn supervised_child_command<
     >,
 >(
     io: &mut K, output: i32, fork: Ghost<native_pipes::ForkFields>, command: native_pipes::Command,
-    config: child_setup::Configuration, program: &[u8], argv: &[supervised_command::Bytes], env: Option<usize>,
+    config: child_setup::Configuration, env: Option<usize>,
     ids: &mut I, mut directory: C, group: &mut G, pipe: &mut P,
     setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
     death: &mut D, signals: &mut S,
 ) -> (end: ChildTransfer<C>)
     requires child_setup::admissible(child_setup::Inputs { command: &command, config },directory.table()), old(group).pid() > 0,
         fork@ == command.fork_fields(),
-        crate::execvp::live_arguments(program@,crate::execvp::argv_words(argv)),
+        command.line.live(),
         directory.pid() == old(group).pid(),
         command.hooks@.len() > 0,
         native_parent::owns_prefix(&command,directory.table().remove(output as u32)),
@@ -501,7 +501,7 @@ fn supervised_child_command<
             &&& invocation.hooks@.len() > 1 ==> native_parent::lease_enabled(
                 invocation.hooks@[invocation.hooks@.len()-2],child.table())
             &&& supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(()))
-            &&& supervised_command::successful_replacement(&child,argv@)
+            &&& installed_from_command(&child,fork@)
             &&& supervised_command::installed_image(&child).5.0 == directory.pid()
             &&& !supervised_command::installed_image(&child).3.contains_key(output as u32)
         },
@@ -523,7 +523,7 @@ fn supervised_child_command<
         };
     }
     macro_rules! observe_transfer {
-        ($child:expr, $command:expr, $hooks:expr, $early:expr) => {{
+        ($child:expr, $command:expr, $argv:expr, $hooks:expr, $early:expr) => {{
             proof! {
                 let state = &$child;
                 let invocation = &$command;
@@ -534,7 +534,8 @@ fn supervised_child_command<
                 if let Ok(unit) = $early { assert(unit == ()); }
                 assert($early == Ok(()));
                 assert(supervised_command::hook_run($hooks@,(invocation.hooks@.len()-1) as usize,$early));
-                assert(supervised_command::successful_replacement(state,argv@));
+                assert(supervised_command::successful_replacement(state,$argv@));
+                assert(installed_from_command(state,fork@));
                 let image = supervised_command::installed_image(state);
                 crate::exec_runtime::installed_descriptor(
                     image,(state.table(),image.4),image.5,output as u32);
@@ -544,6 +545,13 @@ fn supervised_child_command<
         }};
     }
     include!(concat!(env!("RUST_EXEC_TAIL"), "/supervised-fork-command.rs"))
+}
+
+#[cfg(pinned_response)]
+spec fn installed_from_command<C:Child>(child: &C,fork: native_pipes::ForkFields) -> bool {
+    &&& child.trace().last() matches supervised_command::Effect::Exec(program,argv,_,_,outcome)
+        && (program,argv) == fork.2
+        && supervised_command::transfer(outcome,Ok(()),child.table())
 }
 
 // The ordinary peer can queue just its single error record. The channel
@@ -872,13 +880,13 @@ fn fork_child<
     >,
 >(
     io: &mut K, command: native_pipes::Command, config: child_setup::Configuration,
-    program: &[u8], argv: &[supervised_command::Bytes], env: Option<usize>,
+    env: Option<usize>,
     ids: &mut I, pipe: &mut P,
     setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
     death: &mut D, signals: &mut S,
 ) -> (result: ChildSide<K::Child>)
     requires child_setup::admissible(child_setup::Inputs { command: &command, config },old(io).table()),
-        crate::execvp::live_arguments(program@,crate::execvp::argv_words(argv)),
+        command.line.live(),
         command.hooks@.len() > 0, native_parent::owns_prefix(&command,old(io).table()),
         command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),
         old(death).phase() is BeforeRegistration,
@@ -898,7 +906,7 @@ fn fork_child<
                 let (child,invocation,hooks) = state@;
                 &&& invocation.fork_fields() == origin@.1
                 &&& supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(()))
-                &&& supervised_command::successful_replacement(&child,argv@)
+                &&& installed_from_command(&child,origin@.1)
                 &&& supervised_command::installed_image(&child).5.0 == origin@.0.1
                 &&& !supervised_command::installed_image(&child).3.contains_key(output as u32)
             }
@@ -918,7 +926,7 @@ fn fork_child<
                     #[trigger] io.table().contains_key(fd) && io.table()[fd] == old(io).table()[fd]
                 by {}
             }
-            let end = supervised_child_command(io,output,Ghost(origin.1),command,config,program,argv,env,
+            let end = supervised_child_command(io,output,Ghost(origin.1),command,config,env,
                 ids,child,&mut group,pipe,setup,death,signals);
             proof {
                 assert(exists|observed:Seq<Event>| #[trigger] launch_trace(begin,observed,LaunchSide::Child { output })

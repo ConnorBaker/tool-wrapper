@@ -60,10 +60,12 @@ runCommand "rust-linux-exec-tail" { } ''
   block '165,189p' | sed \
     -e '/let program_kind =/d; /program_kind,/d' \
     -e 's/args.push(program.clone());/args.push(copy_word(\&program));/' \
+    -e '/^[[:space:]]*program,$/c\            line: CommandLine { program, args },' \
+    -e '/^[[:space:]]*args,$/d' \
     -e 's/env: Default::default(),/env_clear: false, env_modified: false,/' \
     -e '/cfg(target_os = "linux")/d; /create_pidfd: false/d' > "$out/command_new.rs"
-  block '193,195p' > "$out/command_arg0.rs"
-  block '199,200p' > "$out/command_arg.rs"
+  block '193,195p' | sed 's/self.args/self.line.args/' > "$out/command_arg0.rs"
+  block '199,200p' | sed 's/self.args/self.line.args/' > "$out/command_arg.rs"
   block '323p' > "$out/register.rs"
   block '362,372p' > "$out/setup_io.rs"
   block '343,344p' | sed 's/self.env.capture_if_changed()/self.capture_if_changed()/; s/maybe_env.map(|env| construct_envp(env, \&mut self.saw_nul))/maybe_env/' > "$out/capture_env.rs"
@@ -90,8 +92,10 @@ runCommand "rust-linux-exec-tail" { } ''
   sed -n '/CStringIter { iter: self.ptrs\[/s/.*self.ptrs\[\.\.\(self.ptrs.len() - 1\)\].*/vstd::slice::slice_subrange(self.ptrs.as_slice(),0, \1)/p' "$reader" > "$out/word_slots.rs"
   grep -Fxq '        self.iter.next().map(|&p| unsafe { CStr::from_ptr(p) })' "$reader"
   reader=sys/process/unix/common.rs
-  block '258,262p' | sed 's/self.args.iter()/self.args.words().iter()/;s/CommandArgs { iter }/iter/' > "$out/argument_iter.rs"
-  sed -n '/^    pub fn get_program(&self) -> &OsStr {$/,/^    }$/p' "$reader" | sed '1d;$d;s/OsStr::from_bytes(self.program.as_bytes())/self.program.as_slice()/' > "$out/program_word.rs"
+  block '258,262p' | sed 's/self.args.iter()/self.line.args.words().iter()/;s/CommandArgs { iter }/iter/' > "$out/argument_iter.rs"
+  sed -n '/^    pub fn get_program(&self) -> &OsStr {$/,/^    }$/p' "$reader" | sed '1d;$d;s/OsStr::from_bytes(self.program.as_bytes())/self.line.program.as_slice()/' > "$out/program_word.rs"
+  sed -n '/^    pub fn get_program_cstr(/,/^    }$/p' "$reader" | sed '1d;$d;s/\&self.program/self.program.as_slice()/' > "$out/exec-program.rs"
+  sed -n '/^    pub fn get_argv(/,/^    }$/p' "$reader" | sed '1d;$d' > "$out/exec-argv.rs"
   grep -Fxq '        self.iter.next().map(|cs| OsStr::from_bytes(cs.to_bytes()))' "$reader"
   grep -Fxq '        CommandArgs { inner: self.inner.get_args() }' process.rs
   # These public method calls select the extracted native implementation.

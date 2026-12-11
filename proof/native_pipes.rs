@@ -109,9 +109,10 @@ impl CommandHook {
     }
 }
 
-pub(super) type ForkFields = ((int,Option<i32>),Seq<Capture>);
+pub(super) type ForkFields = ((int,Option<i32>),Seq<Capture>,(Seq<u8>,crate::execvp::Words));
 
 pub(super) struct Command {
+    pub(super) line: crate::command_runtime::CommandLine,
     pub(super) stdin: Option<Stdio>,
     pub(super) stdout: Option<Stdio>,
     pub(super) stderr: Option<Stdio>,
@@ -150,7 +151,8 @@ impl Command {
     }
 
     pub(super) open spec fn fork_fields(&self) -> ForkFields {
-        (self.invocation(),self.hooks@.map_values(|entry:CommandHook| entry.capture()))
+        (self.invocation(),self.hooks@.map_values(|entry:CommandHook| entry.capture()),
+            (self.line.program(),self.line.argv()))
     }
 }
 
