@@ -13,7 +13,9 @@ use crate::staged::Duplicate;
 use crate::supervision::DirectChild;
 use crate::wake::{self, Timeline};
 #[cfg(pinned_response)]
-use crate::{artifact_exact_write, command_drop, response_stage, supervised_command};
+use crate::{
+    artifact_exact_write, command_drop, launch_channel, response_stage, supervised_command,
+};
 use crate::{fork_mask, native_group, native_signals};
 #[cfg(pinned_response)]
 use supervised_command::{Child, Effect, HookBatch};
@@ -23,7 +25,11 @@ verus! {
 // The private launch receipt supplies the actual native mask calls in the
 // same calling thread. Atfork handlers and other participants preserve its
 // signal configuration. Linux owns the new child identity and wait clock.
-trait ForkTimeline: Linux<Error=Error> {
+#[cfg(pinned_response)]
+pub(crate) trait ForkTimeline: Linux<Error=Error>
+    + response_stage::Fcntl<Lease, DuplicateFrame=(PipeHistory<Error>,Seq<launch_channel::Event>)> {
+    proof fn observe_duplicate_frame(&self)
+        ensures self.duplicate_frame() == (self.pipe_history(),self.trace());
     type Child: native_child::Kernel;
 
     fn established(&mut self, process: &Process, observed: Ghost<(Mask, signals::KernelAction)>)
@@ -42,6 +48,7 @@ trait ForkTimeline: Linux<Error=Error> {
             final(self).table() == old(self).table(), final(self).trace() == old(self).trace();
 }
 
+#[cfg(pinned_response)]
 struct LinuxLaunch<T: native_group::Linux,K: ForkTimeline> {
     terminal: native_group::Parent<T>,
     pipes: Guarded<K>,
@@ -49,6 +56,7 @@ struct LinuxLaunch<T: native_group::Linux,K: ForkTimeline> {
     stage: Ghost<Stage<Mask,Error>>,
 }
 
+#[cfg(pinned_response)]
 impl<T: native_group::Linux,K: ForkTimeline> Terminal for LinuxLaunch<T,K> {
     type Handle = i32;
     closed spec fn tty(&self) -> Option<i32> { self.terminal.tty() }
@@ -62,6 +70,7 @@ impl<T: native_group::Linux,K: ForkTimeline> Terminal for LinuxLaunch<T,K> {
     fn terminal_stream(&self, stream: Stream) -> bool { self.terminal.terminal_stream(stream) }
 }
 
+#[cfg(pinned_response)]
 impl<T: native_group::Linux,K: ForkTimeline> Parent for LinuxLaunch<T,K> {
     type Mask = Mask;
     type Action = Action;
@@ -90,6 +99,16 @@ impl<T: native_group::Linux,K: ForkTimeline> Parent for LinuxLaunch<T,K> {
         } else { None }
     }
 
+    closed spec fn table(&self) -> DescriptorTable { self.pipes.kernel.table() }
+
+    closed spec fn inherited(&self) -> Option<(i32,DescriptorTable)> {
+        let launches = self.pipes.kernel.pipe_history().launches;
+        if launches.len() > 0 && launches.last().1 is Ok {
+            let process = launches.last().1->Ok_0;
+            Some((process.key().1,process.fork_table()))
+        } else { None }
+    }
+
     fn protect(&mut self, setup: ChildSetup<Mask,Action>) {
         let saved = &mut self.saved;
         include!(concat!(env!("NATIVE_DELIVERY"), "/protect-guard.rs"));
@@ -100,9 +119,16 @@ impl<T: native_group::Linux,K: ForkTimeline> Parent for LinuxLaunch<T,K> {
         self.stage = Ghost(Stage::Configured(group::chosen(self)));
     }
 
+    fn attach_lease(&mut self, command: &mut Command, file: &Lease) -> Result<(),Error> {
+        include!(concat!(env!("NATIVE_PARENT"), "/attach.rs"))
+    }
+
     fn install(&mut self, command: &mut Command, setup: ChildSetup<Mask,Action>) {
         include!(concat!(env!("NATIVE_PARENT"), "/install.rs"));
-        proof { command.preserves_captures(old(command),CommandHook::Supervisor(setup)); }
+        proof {
+            command.preserves_captures(old(command),CommandHook::Supervisor(setup));
+            command.preserves_lease_hook(old(command),CommandHook::Supervisor(setup));
+        }
         self.stage = Ghost(Stage::Armed(self.stage@->Configured_0));
     }
 
@@ -482,23 +508,31 @@ pub(crate) fn run_direct_hooks<K: CallerHooks>(
 }
 
 #[cfg(pinned_response)]
-struct LeaseDuplicate<'a,D>(response_stage::Dup<'a,D>);
-
-#[cfg(pinned_response)]
-impl<'a,D: response_stage::Fcntl<Lease>> Duplicate for LeaseDuplicate<'a,D> {
+impl<K: ForkTimeline> Duplicate for Guarded<K> {
     type File = Lease;
     type Error = Error;
 
+    closed spec fn table(&self) -> DescriptorTable { self.kernel.table() }
+    closed spec fn duplicate_scope(&self, after: &Self) -> bool {
+        &&& self.phase@ == after.phase@
+        &&& self.kernel.pipe_history() == after.kernel.pipe_history()
+        &&& self.kernel.trace() == after.kernel.trace()
+    }
+    closed spec fn releases(&self) -> Seq<(u32,int)> { Seq::empty() }
+
     closed spec fn duplicates(&self, lease: Lease, result: Result<Lease,Error>) -> bool {
         match result {
-            Ok(file) => self.0.copied(lease,Ok(file)),
-            Err(Error::Os(errno)) => self.0.copied(lease,Err(artifact_exact_write::Error::Os(errno))),
+            Ok(file) => response_stage::copied(&self.kernel,lease,Ok(file)),
+            Err(Error::Os(errno)) => response_stage::copied(&self.kernel,lease,Err(artifact_exact_write::Error::Os(errno))),
             _ => false,
         }
     }
 
-    fn above_stdio(&self, lease: &Lease) -> Result<Lease,Error> {
-        match self.0.above_stdio(lease) {
+    fn above_stdio(&mut self, lease: &Lease) -> Result<Lease,Error> {
+        proof { self.kernel.observe_duplicate_frame(); }
+        let result = response_stage::above_stdio(&mut self.kernel,lease);
+        proof { self.kernel.observe_duplicate_frame(); }
+        match result {
             Ok(file) => Ok(file),
             Err(artifact_exact_write::Error::Os(errno)) => Err(Error::Os(errno)),
             Err(_) => unreachable!(),
@@ -507,30 +541,45 @@ impl<'a,D: response_stage::Fcntl<Lease>> Duplicate for LeaseDuplicate<'a,D> {
 }
 
 #[cfg(pinned_response)]
-struct ParentRelease<S> {
-    command: Command,
-    stage: Stage<Mask,Error>,
-    restored: S,
-    before: DescriptorTable,
-    callbacks: (Seq<command_drop::Receipt>,DescriptorTable),
-    after: DescriptorTable,
+pub(crate) struct ParentRelease<S> {
+    pub(crate) command: Command,
+    pub(crate) stage: Stage<Mask,Error>,
+    pub(crate) inherited: Option<(i32,DescriptorTable)>,
+    pub(crate) restored: S,
+    pub(crate) before: DescriptorTable,
+    pub(crate) callbacks: (Seq<command_drop::Receipt>,DescriptorTable),
+    pub(crate) after: DescriptorTable,
 }
 
 #[cfg(pinned_response)]
-fn run_command<T,K,S,D,P,const MUSL:bool>(
-    terminal: T, pipes: K, command: Command, duplicate: &D, lease: Option<&Lease>,
+pub(crate) fn run_command<T,K,S,P,const MUSL:bool>(
+    terminal: T, pipes: K, command: Command, lease: Option<&Lease>,
     signals: &mut native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>, process: &mut P, arch: Architecture, libc: Libc,
-) -> (r: (Report<Error>,Ghost<ParentRelease<native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>>>))
+) -> (r: (Report<Error>,Ghost<ParentRelease<native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>>>,K))
     where T: native_group::Linux, K: ForkTimeline + command_drop::Runtime,
         S: crate::raw_sigaction::Kernel,
-        D: response_stage::Fcntl<Lease>, P: ProcessId,
+        P: ProcessId,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+        files::captured_bindings(command.captures(),pipes.table()),
     ensures launch::reported::<LinuxLaunch<T,K>>(r.1@.stage,delivery::watched_mask(),r.0),
         launch::signal_reported(r.1@.stage,&r.1@.restored,r.0),
         final(process).queries() == old(process).queries().push(delivery::getpid_opcode(arch)),
         r.1@.command.identity@ == command.identity@,
+        r.1@.stage matches Stage::Spawned(admission,_,_) ==> (r.1@.inherited matches Some((pid,table))
+            && pid == admission.pid && files::captured_bindings(r.1@.command.captures(),table)
+            && match lease {
+                Some(file) => {
+                    let copy = *r.1@.command.captures().last()[0];
+                    &&& files::lease_capture(*file,command.captures(),r.1@.command.captures())
+                    &&& r.1@.command.lease_hook(1) == Some(r.1@.command.captures().last())
+                    &&& files::duplicated_table::<Lease,Error>(pipes.table(),r.1@.before,file,Ok(copy))
+                    &&& table[copy.slot()] == (Descriptor { description: file.description(), close_on_exec: true })
+                },
+                None => command.captures() == r.1@.command.captures(),
+            }),
         command_drop::complete(r.1@.command.hooks@,r.1@.callbacks.0,r.1@.before,r.1@.callbacks.1),
         r.1@.after == retire_configured_stdio(r.1@.callbacks.1,&r.1@.command),
+        r.2.table() == r.1@.after,
 {
     proof { delivery::watched_mask_members(); native_signals::watches_child::<S,MUSL>(); }
     let mut parent = LinuxLaunch {
@@ -539,18 +588,19 @@ fn run_command<T,K,S,D,P,const MUSL:bool>(
         saved: None,
         stage: Ghost(Stage::Initial),
     };
-    let (report,command) = delivery::run_command(&mut parent,command,
-        &LeaseDuplicate(response_stage::Dup(duplicate)),lease,signals,process,arch,libc);
+    let (report,command) = delivery::run_command(&mut parent,command,lease,signals,process,arch,libc);
     let ghost restored = *signals;
     let ghost stage = parent.stage@;
     let ghost owned = command;
     let ghost before = parent.pipes.kernel.table();
+    let ghost inherited = parent.inherited();
     proof {
         assert(launch::reported::<LinuxLaunch<T,K>>(stage,delivery::watched_mask(),report));
         assert(launch::signal_reported(stage,&restored,report));
     }
     let (after,callbacks) = command_drop::release(parent.pipes.kernel,command);
-    (report,Ghost(ParentRelease { command:owned, stage, restored, before, callbacks:callbacks@, after:after.table() }))
+    let receipt = Ghost(ParentRelease { command:owned, stage, inherited, restored, before, callbacks:callbacks@, after:after.table() });
+    (report,receipt,after)
 }
 
 }

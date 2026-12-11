@@ -10,7 +10,8 @@ use super::supervision::{self, DirectChild};
 use crate::files::inheritance;
 #[cfg(verus_keep_ghost)]
 use crate::inheritance;
-use crate::staged::Duplicate;
+#[cfg(verus_keep_ghost)]
+use crate::staged::OpenFile;
 use inheritance::HookTarget;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -232,6 +233,8 @@ proof_trait! {
             spec fn watches(mask: Self::Mask) -> bool;
             spec fn holds(&self, admission: supervision::Admission) -> bool;
             spec fn invoked(&self) -> Option<(int,Option<i32>)>;
+            spec fn table(&self) -> inheritance::DescriptorTable;
+            spec fn inherited(&self) -> Option<(i32,inheritance::DescriptorTable)>;
             spec fn registered(command: &Self::Command, setup: ChildSetup<Self::Mask,Self::Action>) -> bool;
         }
         type Mask: Copy;
@@ -243,6 +246,7 @@ proof_trait! {
         fn protect(&mut self, setup: ChildSetup<Self::Mask,Self::Action>) -> (r: ()) {
             requires old(self).state().saved is None, old(self).state().stage is Initial,
             ensures final(self).state() == (State { saved: Some(setup), ..old(self).state() }),
+                final(self).table() == old(self).table(), final(self).inherited() == old(self).inherited(),
         }
         fn configure(&mut self, command: &mut Self::Command, pgid: i32) -> (r: ()) {
             requires old(self).state().saved is Some, old(self).state().stage is Initial,
@@ -250,6 +254,20 @@ proof_trait! {
             ensures final(command).invocation() == (old(command).invocation().0,Some(pgid)),
                 final(command).captures() == old(command).captures(),
                 final(self).state() == (State { stage: Stage::Configured(group::chosen(old(self))), ..old(self).state() }),
+                final(self).table() == old(self).table(), final(self).inherited() == old(self).inherited(),
+        }
+        fn attach_lease(&mut self, command: &mut Self::Command, file: &<Self::Command as HookTarget>::File)
+            -> (r: Result<(),Self::Error>) {
+            requires old(self).state().stage is Configured,
+            ensures final(self).state() == old(self).state(), final(self).inherited() == old(self).inherited(),
+                final(command).invocation() == old(command).invocation(),
+                match r {
+                    Ok(()) => inheritance::lease_capture(*file,old(command).captures(),final(command).captures())
+                        && final(command).lease_hook(0) == Some(final(command).captures().last())
+                        && inheritance::duplicated_table::<<Self::Command as HookTarget>::File,Self::Error>(
+                            old(self).table(),final(self).table(),file,Ok(*final(command).captures().last()[0])),
+                    Err(_) => *final(command) == *old(command) && final(self).table() == old(self).table(),
+                },
         }
         fn install(&mut self, command: &mut Self::Command, setup: ChildSetup<Self::Mask,Self::Action>) -> (r: ()) {
             requires old(self).state().stage matches Stage::Configured(group)
@@ -257,7 +275,8 @@ proof_trait! {
                 old(self).state().saved == Some(setup),
             ensures final(command).invocation() == old(command).invocation(),
                 final(command).captures() == old(command).captures(),
-                Self::registered(final(command),setup),
+                Self::registered(final(command),setup), final(self).table() == old(self).table(),
+                final(command).lease_hook(1) == old(command).lease_hook(0),
                 final(self).state() == (State { stage: Stage::Armed(old(self).state().stage->Configured_0), ..old(self).state() }),
         }
         fn spawn(&mut self, command: &mut Self::Command, watched: &Self::Mask,
@@ -270,6 +289,7 @@ proof_trait! {
                 Self::watches(*watched), signals::can_wait(signals.child_observation()),
             ensures final(command).invocation() == old(command).invocation(),
                 final(command).captures() == old(command).captures(),
+                final(command).lease_hook(1) == old(command).lease_hook(1),
                 final(self).state() == (State { stage: match r {
                 Ok(child) => Stage::Spawned(child.state().admission, *watched, None),
                 Err(e) => Stage::Failed(e),
@@ -278,7 +298,11 @@ proof_trait! {
                     && child.state().admission.group == old(self).state().stage->Armed_0
                     && final(self).invoked() == Some(old(command).invocation())
                     && final(self).holds(child.state().admission)
+                    && parent_without_peers(final(self).table(),child.state().admission.peers) == old(self).table()
+                    && (final(self).inherited() matches Some((pid,table))
+                        && pid == child.state().admission.pid && inheritance::retains(old(self).table(),table))
                     && child.consistent() && supervision::ready(child.state()),
+                r is Err ==> final(self).table() == old(self).table(),
         }
         fn pipe_error() -> (r: Self::Error) {
             ensures r == Self::pipe_diagnostic(), !Self::Child::lost(r),
@@ -289,6 +313,8 @@ proof_trait! {
                 old(self).holds(child.state().admission), child.consistent(),
                 reap::completed::<Self::Child>(child.state().phase) is Some,
             ensures r == child.state().unrestored_stop, final(self).invoked() == old(self).invoked(),
+                final(self).inherited() == old(self).inherited(),
+                final(self).table() == parent_without_peers(old(self).table(),child.state().admission.peers),
                 final(self).state() == (State {
                 stage: Stage::Spawned(child.state().admission, old(self).state().stage->Spawned_1,
                     Some((reap::completed::<Self::Child>(child.state().phase)->Some_0, r))),
@@ -299,7 +325,53 @@ proof_trait! {
             requires old(self).state().saved matches Some(setup) &&
                 signals::restoration(signals.phase(), setup.saved().1, setup.saved().2) is Some,
             ensures final(self).invoked() == old(self).invoked(),
+                final(self).inherited() == old(self).inherited(), final(self).table() == old(self).table(),
                 final(self).state() == (State { saved: None, ..old(self).state() }),
+        }
+    }
+}
+
+verus! {
+    pub(super) open spec fn parent_without_peers(table: inheritance::DescriptorTable,
+        peers: (supervision::Peer,supervision::Peer)) -> inheritance::DescriptorTable {
+        let table = if let Some((slot,_)) = peers.0 { table.remove(slot as u32) } else { table };
+        if let Some((slot,_)) = peers.1 { table.remove(slot as u32) } else { table }
+    }
+
+    pub(super) open spec fn lease_report<P: Parent>(
+        before: &P, after: &P, original: &P::Command, command: &P::Command,
+        lease: Option<&<P::Command as HookTarget>::File>, report: Report<P::Error>,
+    ) -> bool {
+        let stage = after.state().stage;
+        &&& match stage {
+            Stage::Initial => *command == *original && after.table() == before.table(),
+            Stage::Configured(_) => {
+                &&& command.captures() == original.captures()
+                &&& lease is Some && report.outcome is LaunchFailed
+                &&& after.table() == before.table() && after.inherited() == before.inherited()
+            },
+            _ => match lease {
+                Some(file) => {
+                    let owners = command.captures().last();
+                    &&& inheritance::lease_capture(*file,original.captures(),command.captures())
+                    &&& command.lease_hook(1) == Some(owners)
+                    &&& inheritance::duplicated_table::<<P::Command as HookTarget>::File,P::Error>(
+                        before.table(),after.table(),file,Ok(*owners[0]))
+                },
+                None => command.captures() == original.captures() && after.table() == before.table(),
+            },
+        }
+        &&& stage matches Stage::Spawned(admission,_,_) ==> {
+            let table = after.inherited()->Some_0.1;
+            &&& after.inherited() matches Some((pid,_)) && pid == admission.pid
+            &&& inheritance::captured_bindings(command.captures(),table)
+            &&& match lease {
+                Some(file) => {
+                    let copy = *command.captures().last()[0];
+                    table[copy.slot()] == (inheritance::Descriptor { description: file.description(), close_on_exec: true })
+                },
+                None => true,
+            }
         }
     }
 }
@@ -308,29 +380,18 @@ proof_trait! {
     requires old(io).state() == (State { saved: None, stage: Stage::Initial }),
         old(signals).phase() == signals::Phase::Setup(*watched), P::watches(*watched),
         S::members(*watched).contains(17),
+        inheritance::captured_bindings(old(command).captures(),old(io).table()),
     ensures final(io).state().saved is None, reported::<P>(final(io).state().stage,*watched,r),
         final(command).invocation().0 == old(command).invocation().0,
         final(io).state().stage matches Stage::Spawned(admission,_,_) ==>
             final(io).invoked() == Some((old(command).invocation().0,Some(admission.group.configured()))),
-        match final(io).state().stage {
-            Stage::Initial => final(command).captures() == old(command).captures(),
-            Stage::Configured(_) => {
-                &&& final(command).captures() == old(command).captures()
-                &&& lease matches Some(file) && r.outcome matches CommandResult::LaunchFailed(error)
-                    && duplicate.duplicates(*file, Err(error))
-            },
-            _ => match lease {
-                Some(file) => inheritance::lease_capture(duplicate, *file, old(command).captures(), final(command).captures()),
-                None => final(command).captures() == old(command).captures(),
-            },
-        },
+        lease_report(old(io),final(io),old(command),final(command),lease,r),
         signal_reported(final(io).state().stage,final(signals),r),
 ))]
-pub(super) fn run<P, S, D>(
+pub(super) fn run<P, S>(
     io: &mut P,
     command: &mut P::Command,
-    duplicate: &D,
-    lease: Option<&D::File>,
+    lease: Option<&<P::Command as HookTarget>::File>,
     signals: &mut S,
     parent: i32,
     watched: &P::Mask,
@@ -338,7 +399,6 @@ pub(super) fn run<P, S, D>(
 where
     P: Parent,
     S: SignalIo<Mask = P::Mask, Child = P::Action, Error = P::Error>,
-    D: Duplicate<File = <P::Command as HookTarget>::File, Error = P::Error>,
 {
     let (mask, action) = match signals::block(signals, watched) {
         Ok(saved) => saved,
@@ -358,9 +418,18 @@ where
     let group = group::choose(io);
     io.configure(command, group.argument());
     let attached = match lease {
-        Some(file) => inheritance::attach_lease(duplicate, command, file),
+        Some(file) => io.attach_lease(command, file),
         None => Ok(()),
     };
+    proof_decl! { let ghost attached_table = io.table(); }
+    proof! {
+        if let Some(file) = lease {
+            if attached is Ok {
+                inheritance::duplicate_capture::<<P::Command as HookTarget>::File,P::Error>(
+                    old(command).captures(),command.captures().last(),old(io).table(),attached_table,file);
+            }
+        }
+    }
     let started = match attached {
         Ok(()) => {
             io.install(command, setup);
@@ -368,6 +437,11 @@ where
         }
         Err(error) => Err(error),
     };
+    proof! {
+        if started is Ok {
+            inheritance::preserve_captures(command.captures(),attached_table,io.inherited()->Some_0.1);
+        }
+    }
     let outcome = match started {
         Err(error) => CommandResult::LaunchFailed(error),
         Ok(mut child) => {

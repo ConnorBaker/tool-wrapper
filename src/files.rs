@@ -160,7 +160,7 @@ impl staged::Duplicate for LinuxDescriptors {
     type File = File;
     type Error = io::Error;
 
-    fn above_stdio(&self, file: &File) -> io::Result<File> {
+    fn above_stdio(&mut self, file: &File) -> io::Result<File> {
         Ok(fcntl_dupfd_cloexec(file, libc::STDERR_FILENO + 1)?.into())
     }
 }

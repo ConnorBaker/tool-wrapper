@@ -238,7 +238,6 @@ pub(super) fn receive_signal<I: Receiver>(io: &mut I, watched_set: &Mask) -> Rec
 use crate::inheritance::HookTarget;
 use crate::launch::{self, ChildSetup, Parent, Report, Stage, State};
 use crate::signals::{self, SignalIo};
-use crate::staged::Duplicate;
 
 verus! {
 
@@ -288,42 +287,44 @@ fn getpid<K: ProcessId>(io: &mut K, arch: Architecture) -> (pid: i32)
     include!(concat!(env!("NATIVE_DELIVERY"), "/pid-word.rs"))
 }
 
-fn drive<'a, P, S, D>(
+fn drive<'a, P, S>(
     parent: &mut P, saved: Option<ChildSetup<Mask, P::Action>>, command: &mut P::Command,
-    duplicate: &D, lease: Option<&'a D::File>, signals: &mut S, pid: i32, watched: &Mask,
-    expected: Ghost<(i32, Option<&'a D::File>)>,
+    lease: Option<&'a <P::Command as HookTarget>::File>, signals: &mut S, pid: i32, watched: &Mask,
+    expected: Ghost<(i32, Option<&'a <P::Command as HookTarget>::File>)>,
 ) -> (r: Report<P::Error>)
     where P: Parent<Mask = Mask>,
         S: SignalIo<Mask = Mask, Child = P::Action, Error = P::Error>,
-        D: Duplicate<File = <P::Command as HookTarget>::File, Error = P::Error>,
     requires saved is None,
         old(parent).state() == (State { saved: None, stage: Stage::Initial }),
         old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
         S::members(watched_mask()).contains(17),
+        crate::inheritance::captured_bindings(old(command).captures(),old(parent).table()),
         watched == &watched_mask(), P::watches(*watched), S::members(*watched).contains(17), pid == expected@.0, lease == expected@.1,
     ensures final(parent).state().saved is None, final(command).invocation().0 == old(command).invocation().0,
         launch::reported::<P>(final(parent).state().stage,watched_mask(),r),
         launch::signal_reported(final(parent).state().stage,final(signals),r),
+        launch::lease_report(old(parent),final(parent),old(command),final(command),lease,r),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
             final(parent).invoked() == Some((old(command).invocation().0,Some(admission.group.configured()))),
 {
-    launch::run(parent, command, duplicate, lease, signals, pid, watched)
+    launch::run(parent, command, lease, signals, pid, watched)
 }
 
-fn supervise_command<P, S, D, K>(
-    parent: &mut P, command: &mut P::Command, duplicate: &D, lease: Option<&D::File>,
+fn supervise_command<P, S, K>(
+    parent: &mut P, command: &mut P::Command, lease: Option<&<P::Command as HookTarget>::File>,
     signals: &mut S, kernel: &mut K, arch: Architecture, libc: Libc,
 ) -> (r: Report<P::Error>)
     where P: Parent<Mask = Mask>,
         S: SignalIo<Mask = Mask, Child = P::Action, Error = P::Error>,
-        D: Duplicate<File = <P::Command as HookTarget>::File, Error = P::Error>,
         K: ProcessId,
     requires old(parent).state() == (State { saved: None, stage: Stage::Initial }),
         old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
         S::members(watched_mask()).contains(17),
+        crate::inheritance::captured_bindings(old(command).captures(),old(parent).table()),
     ensures final(parent).state().saved is None, final(command).invocation().0 == old(command).invocation().0,
         launch::reported::<P>(final(parent).state().stage,watched_mask(),r),
         launch::signal_reported(final(parent).state().stage,final(signals),r),
+        launch::lease_report(old(parent),final(parent),old(command),final(command),lease,r),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
             final(parent).invoked() == Some((old(command).invocation().0,Some(admission.group.configured()))),
         final(kernel).queries() == old(kernel).queries().push(getpid_opcode(arch)),
@@ -332,20 +333,21 @@ fn supervise_command<P, S, D, K>(
     include!(concat!(env!("NATIVE_DELIVERY"), "/supervise-command.rs"))
 }
 
-pub(super) fn run_command<P, S, D, K>(
-    parent: &mut P, mut command: P::Command, duplicate: &D, lease: Option<&D::File>,
+pub(super) fn run_command<P, S, K>(
+    parent: &mut P, mut command: P::Command, lease: Option<&<P::Command as HookTarget>::File>,
     signals: &mut S, kernel: &mut K, arch: Architecture, libc: Libc,
 ) -> (r: (Report<P::Error>,P::Command))
     where P: Parent<Mask = Mask>,
         S: SignalIo<Mask = Mask, Child = P::Action, Error = P::Error>,
-        D: Duplicate<File = <P::Command as HookTarget>::File, Error = P::Error>,
         K: ProcessId,
     requires old(parent).state() == (State { saved: None, stage: Stage::Initial }),
         old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
         S::members(watched_mask()).contains(17),
+        crate::inheritance::captured_bindings(command.captures(),old(parent).table()),
     ensures final(parent).state().saved is None, r.1.invocation().0 == command.invocation().0,
         launch::reported::<P>(final(parent).state().stage,watched_mask(),r.0),
         launch::signal_reported(final(parent).state().stage,final(signals),r.0),
+        launch::lease_report(old(parent),final(parent),&command,&r.1,lease,r.0),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
             final(parent).invoked() == Some((command.invocation().0,Some(admission.group.configured()))),
         final(kernel).queries() == old(kernel).queries().push(getpid_opcode(arch)),

@@ -73,6 +73,10 @@ impl<F:OpenFile> HookTarget for Captures<F> {
     closed spec fn captures(&self)->Seq<Seq<Arc<F>>> {
         self.0@.map_values(|h:Hook<F>|h.owners())
     }
+    closed spec fn lease_hook(&self,trailing:int) -> Option<Seq<Arc<F>>> {
+        let ordinal = self.0@.len() - 1 - trailing;
+        if 0 <= ordinal < self.0@.len() { Some(self.0@[ordinal].owners()) } else { None }
+    }
     fn install(&mut self,hook:Hook<F>) {
         self.0.push(hook);
         proof { broadcast use Seq::lemma_push_map_commute; }

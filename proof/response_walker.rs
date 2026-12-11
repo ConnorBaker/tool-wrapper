@@ -20,7 +20,7 @@ use crate::read_budget::{self, FileEvent, ReadState, RegularFiles};
 use crate::replay::{self, Session};
 use crate::response_input::response_open::{Namespace, Os, RegularInput};
 use crate::response_stage::{Kernel, LinuxDescriptors, stage_encoded};
-use crate::staged::{self, Owners, Storage};
+use crate::staged::{self, Duplicate, Owners};
 use crate::supervised_command::{self as child_exec, Child};
 use crate::trace::{event, start};
 use core::ops::ControlFlow;

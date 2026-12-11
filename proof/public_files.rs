@@ -20,7 +20,7 @@ use crate::{
 };
 use crate::{
     inputs, read_budget,
-    staged::{self, OpenFile, Owners, Storage},
+    staged::{self, Duplicate, OpenFile, Owners, Storage},
 };
 
 use std::sync::Arc;

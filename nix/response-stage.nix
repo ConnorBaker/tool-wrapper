@@ -16,7 +16,7 @@ runCommand "native-response-stage-branches" { } ''
   awk '/^    pub fn stage\(/,/^    }/' "$local" > stage
   awk '/^pub fn descriptor_path\(/,/^}/' "$local" > descriptor_path
   sha256sum --check <<'HASHES'
-  155a11f926e248e4978ad27ddb0709cbade6bd27153895754288c98c0201a02c  dup
+  6fa0fa9a2cf3ee23205d576079094aea9466d27aaeac66d77d3f121e42d77f4c  dup
   6b8ad3ec95e0ddf9622d62907036d43cc41da809a2da16dc570df927b30b3053  storage
   c56a29d855b150a2b4d1fa4a75f41db690767ead009e290c2dcde74fee37350b  entry
   d6aaef1f623d9fb57b51755aa36b555d704d867e0c56a53d5c8b203955bea6e7  anonymous_file
@@ -33,7 +33,7 @@ runCommand "native-response-stage-branches" { } ''
       -e 's/MemfdFlags::CLOEXEC/MFD_CLOEXEC/' -e 's/)?))/)?)/'
     echo '}'
   } > "$out/create.rs"
-  sed -n '6p' dup | sed -e 's/fcntl_dupfd_cloexec(/self.duplicate(/' -e 's/libc::STDERR_FILENO/STDERR_FILENO/' \
+  sed -n '6p' dup | sed -e 's/fcntl_dupfd_cloexec(/duplicate(io, /' -e 's/libc::STDERR_FILENO/STDERR_FILENO/' \
     -e 's/?.into()/ ?/' > "$out/dup.rs"
   sed -n '10p' storage | sed 's/file.write_all_at(/fill_file(file, /' > "$out/write.rs"
   sed -n '14p' storage | sed 's/drop(file);/self.close_owned(file)/' > "$out/release.rs"
@@ -103,7 +103,7 @@ runCommand "native-response-stage-branches" { } ''
   sed -n '1505s/unsafe { ret_owned_fd(syscall_readonly!(\(.*\))) }/owned(self.0.memfd(\1))/p' backend/linux_raw/fs/syscalls.rs \
     | sed 's/__NR_memfd_create/MEMFD/' > "$out/memfd.rs"
   {
-    echo 'owned(self.0.fcntl('
+    echo 'owned(io.fcntl('
     sed -n '370,373p' backend/linux_raw/io/syscalls.rs | sed \
       -e 's/__NR_fcntl/FCNTL/' -e 's/c_uint(F_DUPFD_CLOEXEC)/F_DUPFD_CLOEXEC/' -e 's/raw_fd(min)/min/'
     echo '))'

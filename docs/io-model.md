@@ -304,9 +304,22 @@ staged regular file through its procfs path requires permission and yields a
 new open file description with its own offset. Scratch leases follow the
 original open file description, whose lock can persist across exec. Before
 spawning a supervised command, the wrapper duplicates a supplied lease
-above stderr with close-on-exec and gives that owner to the command hook.
-Redirection or closure of the original stdio slot in the child therefore
-preserves the lock. Failure to duplicate the lease yields a launch failure.
+once, after configuring the group and before registering the supervisor
+hook. Without a lease there is no duplicate request. The returning Linux
+request selects the lowest vacant slot above stderr and atomically marks it
+close-on-exec. On success the slot names the original open file description,
+and one initially disarmed command hook retains that exact slot. The
+original and all other bindings remain intact. On failure the descriptor
+table and command captures remain as they were at the attempt, the report
+retains the original error, and launch skips the supervisor hook and fork.
+
+A subsequent successful fork inherits the retained binding in the child.
+The child's standard-stream replacement or closure of the original slot
+therefore preserves the lock. The lease hook clears close-on-exec only when
+reached. This assumes a valid borrowed owner and exclusive mutation of its
+binding and of the retained duplicate until fork. Once the child has its
+own table, closing the parent's copy does not change the child's binding.
+[Linux descriptor duplication](https://man7.org/linux/man-pages/man2/F_DUPFD_CLOEXEC.2const.html)
 [Linux execve](https://man7.org/linux/man-pages/man2/execve.2.html)
 [Linux flock](https://man7.org/linux/man-pages/man2/flock.2.html)
 

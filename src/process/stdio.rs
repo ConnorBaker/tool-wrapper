@@ -1,7 +1,7 @@
 //! Keep Rust's internal spawn allocation above the standard descriptors.
 
 #[cfg(verus_keep_ghost)]
-use super::inheritance::{Descriptor, DescriptorTable};
+use super::inheritance::{Descriptor, DescriptorTable, retains, transitive_retention};
 #[cfg(not(verus_keep_ghost))]
 use rustix::fs::{Mode, OFlags, open};
 #[cfg(not(verus_keep_ghost))]
@@ -25,7 +25,7 @@ verus! {
     }
 
     pub(super) open spec fn prepared(before: DescriptorTable, at_spawn: DescriptorTable) -> bool {
-        &&& occupied(at_spawn, 3)
+        &&& occupied(at_spawn, 3) && retains(before,at_spawn)
         &&& forall|slot: u32| slot < 3 ==> {
             if #[trigger] before.contains_key(slot) {
                 at_spawn[slot] == before[slot]
@@ -67,7 +67,7 @@ proof_trait! {
             spec fn admitted(command: &Self::Command) -> bool;
             spec fn same_command(before: &Self::Command, after: &Self::Command) -> bool;
             spec fn history(&self) -> Self::History;
-            spec fn launched(command: Self::Command, start: Self::History, end: Self::History,
+            spec fn launched(command: Self::Command, table: DescriptorTable, start: Self::History, end: Self::History,
                 reply: Result<Self::Child,Self::Error>) -> bool;
         }
         type Owner;
@@ -101,7 +101,7 @@ proof_trait! {
             ensures extended(old(self).table(),
                     match r { Ok(child) => Self::peers(child), Err(_) => Map::empty() }, final(self).table()),
                 final(self).phase() == Phase::Started(old(self).table(),r),
-                Self::launched(*old(command),old(self).history(),final(self).history(),r),
+                Self::launched(*old(command),old(self).table(),old(self).history(),final(self).history(),r),
                 Self::same_command(old(command), final(command)),
         }
     }
@@ -119,8 +119,8 @@ verus! {
     ensures extended(old(io).table(),returned::<S>(r),final(io).table()),
         *final(command) == *old(command) || S::same_command(old(command),final(command)),
         reported(old(io).table(),slot,final(io).phase(),r),
-        if final(io).phase() is Started {
-            S::launched(*old(command),old(io).history(),final(io).history(),r)
+        if let Phase::Started(at,_) = final(io).phase() {
+            S::launched(*old(command),at,old(io).history(),final(io).history(),r)
         } else { final(io).history() == old(io).history() },
     decreases 3 - slot as int,
 ))]
@@ -172,6 +172,8 @@ pub(super) fn protect<S: Slots>(
             let before = old(io).table();
             let reserved = reservation.0;
             assert(prepared(reserved,at));
+            assert(retains(before,reserved));
+            transitive_retention(before,reserved,at);
             assert forall|fd:u32| fd < 3 implies
                 if #[trigger] before.contains_key(fd) {
                     at[fd] == before[fd]

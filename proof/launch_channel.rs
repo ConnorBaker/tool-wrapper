@@ -1,6 +1,6 @@
 //! Refine the private Linux channel used by Rust's ordinary supervised fork.
 
-use crate::inheritance::{DescriptorTable, Table};
+use crate::inheritance::{DescriptorTable, Table, retains};
 #[cfg(pinned_response)]
 use crate::native_invocation::Running;
 #[cfg(pinned_response)]
@@ -9,6 +9,8 @@ use crate::pre_exec::{
     decode_error, encode_error, frame_footer, os_errno, packet, packet_errno, packet_roundtrip,
     valid_packet_footer,
 };
+#[cfg(pinned_response)]
+use crate::staged::OpenFile;
 use crate::stdio_guard::occupied as reserved_stdio;
 #[cfg(pinned_response)]
 use crate::supervised_command::{Child, ChildState};
@@ -813,7 +815,8 @@ pub(super) fn ordinary_fork<K: Linux>(
         final(io).pipe_history() == old(io).pipe_history(),
         launch_trace(old(io).trace(),final(io).trace(),side),
         view@ is Parent ==> side is Parent,
-        channel_origin(old(io).trace(),final(io).trace()) matches Some(origin) ==> origin.1 == command@ && origin.4 == env@,
+        channel_origin(old(io).trace(),final(io).trace()) matches Some(origin) ==>
+            origin.1 == command@ && origin.4 == env@ && retains(old(io).table(),origin.2),
         view@ is Child && side is Parent ==> (side matches LaunchSide::Parent(Outcome::Error(_))
             && channel_endpoints(old(io).trace(),final(io).trace()) is None),
         side matches LaunchSide::Parent(Outcome::Admit(pid)) ==>
@@ -858,12 +861,15 @@ pub(super) fn ordinary_fork<K: Linux>(
             return LaunchSide::Parent(Outcome::Error(e));
         }
     };
+    proof { assert(retains(before,paired)); }
     if in_child(pid) {
+        let ghost just_forked = io.trace();
         pinned!("child-isolate");
         child_close(io,input);
         proof {
             assert(io.table() =~= before.insert(output as u32,paired[output as u32]));
             assert(io.table().remove(output as u32) =~= before);
+            assert(channel_origin(start,io.trace()) == just_forked.last()->Fork_1);
         }
         LaunchSide::Child { output }
     } else {
@@ -897,6 +903,38 @@ trait ChildProjection: Linux {
             r.0.pid() == channel_origin(begin@,self.trace())->Some_0.0.1,
             (r.0.exec_context().envp,r.0.exec_context().environment) == channel_origin(begin@,self.trace())->Some_0.3,
             r.0.environ() == r.0.exec_context().envp;
+}
+
+#[cfg(pinned_response)]
+proof fn retain_installed_lease<C:native_parent::CallerHooks>(
+    child: &C, invocation: &native_pipes::Command, origin: ForkOrigin,
+)
+    requires invocation.fork_fields() == origin.1,
+        invocation.hooks@.len() > 0,
+        invocation.hooks@.len() > 1 ==> native_parent::lease_enabled(
+            invocation.hooks@[invocation.hooks@.len()-2],child.table()),
+        installed_from_command(child,origin.1),
+    ensures native_pipes::captured_lease(origin.1.1,1) matches Some(owners) ==>
+        forall|i:int| 0 <= i < owners.len() ==> {
+            let owner = #[trigger] owners[i];
+            crate::exec_runtime::installed_fd(supervised_command::installed_image(child).3,owner.slot())
+                == Some(owner.description())
+        },
+{
+    if let Some(owners) = native_pipes::captured_lease(origin.1.1,1) {
+        let index = invocation.hooks@.len()-2;
+        assert(invocation.hooks@.len() > 1);
+        assert(invocation.hooks@[index].capture() == native_pipes::Capture::Lease(owners));
+        let installed = supervised_command::installed_image(child);
+        assert forall|i:int| 0 <= i < owners.len() implies
+            {
+                let owner = #[trigger] owners[i];
+                crate::exec_runtime::installed_fd(installed.3,owner.slot()) == Some(owner.description())
+            } by {
+            let owner = owners[i];
+            crate::exec_runtime::installed_descriptor(installed,(child.table(),installed.4),installed.5,owner.slot());
+        }
+    }
 }
 
 #[cfg(pinned_response)]
@@ -943,6 +981,12 @@ fn fork_child<
                 &&& installed_override(&child,origin@.4)
                 &&& supervised_command::installed_image(&child).5.0 == origin@.0.1
                 &&& !supervised_command::installed_image(&child).3.contains_key(output as u32)
+                &&& native_pipes::captured_lease(origin@.1.1,1) matches Some(owners) ==>
+                    forall|i:int| 0 <= i < owners.len() ==> {
+                        let owner = #[trigger] owners[i];
+                        crate::exec_runtime::installed_fd(supervised_command::installed_image(&child).3,owner.slot())
+                            == Some(owner.description())
+                    }
             }
         },
     },
@@ -950,7 +994,10 @@ fn fork_child<
     let ghost begin = io.trace();
     let choice = ordinary_fork(io,Ghost(Perspective::Child),Ghost(command.fork_fields()),Ghost(borrowed(env)));
     match choice {
-        LaunchSide::Parent(Outcome::Error(errno)) => ChildSide::NoChild(errno),
+        LaunchSide::Parent(Outcome::Error(errno)) => {
+            proof { assert(channel_endpoints(begin,io.trace()) is None); }
+            ChildSide::NoChild(errno)
+        },
         LaunchSide::Child { output } => {
             let ghost cut = io.trace();
             let ghost origin = channel_origin(begin,cut)->Some_0;
@@ -963,6 +1010,14 @@ fn fork_child<
             let end = supervised_child_command(io,output,Ghost(origin.1),command,config,env,
                 ids,child,&mut group,pipe,setup,death,signals);
             proof {
+                if let Ok(ref state) = end {
+                    let (child,invocation,hooks) = state@;
+                    assert(invocation.hooks@.len() > 0);
+                    assert(invocation.fork_fields() == origin.1);
+                    assert(supervised_command::installed_image(&child).5.0 == origin.0.1);
+                    assert(supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(())));
+                    retain_installed_lease(&child,&invocation,origin);
+                }
                 assert(exists|observed:Seq<Event>| #[trigger] launch_trace(begin,observed,LaunchSide::Child { output })
                     && channel_origin(begin,observed) == Some(origin)
                     && terminal_writer(io.trace(),observed,output,match end { Err(stop) => Some(stop), Ok(_) => None },

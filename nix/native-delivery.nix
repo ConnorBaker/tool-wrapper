@@ -67,10 +67,10 @@ runCommand "linux-native-delivery" { } ''
     echo '}'
   }
   body '^    pub fn run_command[(]' \
-    's/Self::supervise_command(/let report = supervise_command(parent, /;s/lease)/duplicate, lease, signals, kernel, arch, libc); (report,command)/' > "$out/run-command.rs"
+    's/Self::supervise_command(/let report = supervise_command(parent, /;s/lease)/lease, signals, kernel, arch, libc); (report,command)/' > "$out/run-command.rs"
   body '^    fn supervise_command[(]' \
     -e 's/launch::run(/drive(/;s/\&mut LinuxLaunch { saved: \(.*\) },/parent, \1,/' \
-    -e 's/\&crate::files::LinuxDescriptors,/duplicate,/;s/\&mut LinuxSignalIo,/signals,/' \
+    -e 's/\&mut LinuxSignalIo,/signals,/' \
     -e 's/rustix::process::getpid().as_raw_pid()/getpid(kernel, arch)/' \
     -e 's/\&watched_signals(),/\&watched_signals(libc), expected,/' > "$out/supervise-command.rs"
   body '^    fn protect[(]' 's/self.saved/*saved/' > "$out/protect-guard.rs"

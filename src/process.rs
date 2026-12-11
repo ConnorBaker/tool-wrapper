@@ -259,7 +259,6 @@ impl Tool {
         launch::run(
             &mut LinuxLaunch { saved: None },
             command,
-            &crate::files::LinuxDescriptors,
             lease,
             &mut LinuxSignalIo,
             rustix::process::getpid().as_raw_pid(),
@@ -449,6 +448,10 @@ impl launch::Parent for LinuxLaunch {
 
     fn configure(&mut self, command: &mut Command, pgid: i32) {
         command.process_group(pgid);
+    }
+
+    fn attach_lease(&mut self, command: &mut Command, file: &File) -> io::Result<()> {
+        crate::files::inheritance::attach_lease(&mut crate::files::LinuxDescriptors, command, file)
     }
 
     fn install(

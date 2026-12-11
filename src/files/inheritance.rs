@@ -17,6 +17,72 @@ verus! {
         spec fn table(&self) -> DescriptorTable;
     }
 
+    pub(super) open spec fn first_vacancy(table: DescriptorTable, minimum: u32, slot: u32) -> bool {
+        &&& minimum <= slot && !table.contains_key(slot)
+        &&& forall|lower:u32| minimum <= lower < slot ==> #[trigger] table.contains_key(lower)
+    }
+
+    pub(super) open spec fn duplicated_table<F: OpenFile,E>(
+        before: DescriptorTable, after: DescriptorTable, source: &F, result: Result<F,E>,
+    ) -> bool {
+        match result {
+            Ok(copy) => {
+                &&& before.contains_key(source.slot()) && before[source.slot()].description == source.description()
+                &&& first_vacancy(before,3,copy.slot())
+                &&& after == before.insert(copy.slot(), Descriptor { description: source.description(), close_on_exec: true })
+            },
+            Err(_) => after == before,
+        }
+    }
+
+    pub(super) open spec fn retains(before: DescriptorTable, after: DescriptorTable) -> bool {
+        forall|slot:u32| #[trigger] before.contains_key(slot) ==>
+            after.contains_key(slot) && after[slot] == before[slot]
+    }
+
+    pub(super) proof fn transitive_retention(start: DescriptorTable, middle: DescriptorTable, end: DescriptorTable)
+        requires retains(start,middle), retains(middle,end),
+        ensures retains(start,end),
+    {}
+
+    pub(crate) open spec fn captured_bindings<F: OpenFile>(captures: Seq<Seq<Arc<F>>>, table: DescriptorTable) -> bool {
+        forall|i:int,j:int| 0 <= i < captures.len() && 0 <= j < captures[i].len() ==> {
+            let owner = #[trigger] captures[i][j];
+            &&& owner.slot() >= 3 && table.contains_key(owner.slot())
+            &&& table[owner.slot()].description == owner.description()
+        }
+    }
+
+    pub(super) proof fn preserve_captures<F: OpenFile>(
+        captures: Seq<Seq<Arc<F>>>, before: DescriptorTable, after: DescriptorTable,
+    )
+        requires captured_bindings(captures,before), retains(before,after),
+        ensures captured_bindings(captures,after),
+    {}
+
+    pub(super) proof fn duplicate_capture<F: OpenFile,E>(
+        prior: Seq<Seq<Arc<F>>>, owners: Seq<Arc<F>>, before: DescriptorTable, after: DescriptorTable, file: &F,
+    )
+        requires captured_bindings(prior,before), owners.len() == 1,
+            super::staged::duplicate_of(file,&*owners[0]),
+            duplicated_table::<F,E>(before,after,file,Ok(*owners[0])),
+        ensures captured_bindings(prior.push(owners),after),
+    {
+        assert(retains(before,after));
+        preserve_captures(prior,before,after);
+        assert forall|i:int,j:int| 0 <= i < prior.push(owners).len() && 0 <= j < prior.push(owners)[i].len()
+            implies {
+                let owner = #[trigger] prior.push(owners)[i][j];
+                owner.slot() >= 3 && after.contains_key(owner.slot()) && after[owner.slot()].description == owner.description()
+            } by {
+                if i == prior.len() {
+                    assert(prior.push(owners)[i] == owners);
+                } else {
+                    assert(prior.push(owners)[i] == prior[i]);
+                }
+            }
+    }
+
     pub(super) type Calls<E> = Seq<(u32, Result<(), E>)>;
 
     pub(super) open spec fn after_exec(slot: u32, table: DescriptorTable) -> Option<int> {
@@ -294,12 +360,14 @@ proof_trait! {
         spec {
             spec fn captures(&self) -> Seq<Seq<Arc<Self::File>>>;
             spec fn invocation(&self) -> (int,Option<i32>);
+            spec fn lease_hook(&self, trailing: int) -> Option<Seq<Arc<Self::File>>>;
         }
         type File: OpenFile;
         fn install(&mut self, hook: Hook<Self::File>) -> (r: ()) {
             requires !hook.armed(),
             ensures final(self).invocation() == old(self).invocation(),
                 final(self).captures() == old(self).captures().push(hook.owners()),
+                final(self).lease_hook(0) == Some(hook.owners()),
         }
     }
 }
@@ -316,13 +384,12 @@ pub(super) fn attach<C: HookTarget>(command: &mut C, files: &[Arc<C::File>]) {
 }
 
 verus! {
-    pub(crate) open spec fn lease_capture<D: Duplicate>(
-        duplicate: &D, lease: D::File, before: Seq<Seq<Arc<D::File>>>, after: Seq<Seq<Arc<D::File>>>,
+    pub(crate) open spec fn lease_capture<F: OpenFile>(
+        lease: F, before: Seq<Seq<Arc<F>>>, after: Seq<Seq<Arc<F>>>,
     ) -> bool {
         let owners = after.last();
         &&& after == before.push(owners) && owners.len() == 1
         &&& super::staged::duplicate_of(&lease,&*owners[0])
-        &&& duplicate.duplicates(lease, Ok(*owners[0]))
     }
 }
 
@@ -330,14 +397,20 @@ verus! {
 // redirect or close the original lease descriptor.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures final(command).invocation() == old(command).invocation(),
+        final(duplicate).releases() == old(duplicate).releases(), old(duplicate).duplicate_scope(final(duplicate)),
         match r {
-        Err(error) => final(command).captures() == old(command).captures()
-            && duplicate.duplicates(*lease, Err(error)),
-        Ok(()) => lease_capture(duplicate, *lease, old(command).captures(), final(command).captures()),
-    },
+            Err(error) => *final(command) == *old(command)
+                && old(duplicate).duplicates(*lease, Err(error))
+                && final(duplicate).table() == old(duplicate).table(),
+            Ok(()) => lease_capture(*lease, old(command).captures(), final(command).captures())
+                && final(command).lease_hook(0) == Some(final(command).captures().last())
+                && old(duplicate).duplicates(*lease, Ok(*final(command).captures().last()[0]))
+                && duplicated_table::<D::File,D::Error>(old(duplicate).table(),final(duplicate).table(),
+                    lease, Ok(*final(command).captures().last()[0])),
+        },
 ))]
 pub(crate) fn attach_lease<D: Duplicate, C: HookTarget<File = D::File>>(
-    duplicate: &D,
+    duplicate: &mut D,
     command: &mut C,
     lease: &D::File,
 ) -> Result<(), D::Error> {

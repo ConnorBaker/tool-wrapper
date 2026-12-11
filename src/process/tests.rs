@@ -91,7 +91,7 @@ fn lease_stays_locked_until_the_command_releases_its_duplicate() -> io::Result<(
     source.lock()?;
     let mut command = Command::new("/unused");
     crate::files::inheritance::attach_lease(
-        &crate::files::LinuxDescriptors,
+        &mut crate::files::LinuxDescriptors,
         &mut command,
         &source,
     )?;

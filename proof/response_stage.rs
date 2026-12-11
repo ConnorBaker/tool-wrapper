@@ -67,27 +67,29 @@ fn owned<F:OpenFile>(raw:Raw<F>) -> (r:Result<F,Error>)
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/owned.rs"))
 }
 
-pub(super) trait Fcntl<F: OpenFile> {
+pub(super) trait Fcntl<F: OpenFile>: Table {
+    type DuplicateFrame;
+    spec fn duplicate_frame(&self) -> Self::DuplicateFrame;
     spec fn duplicated(&self, nr:u32, fd:u32, cmd:u32, min:i32, r:Result<F,Error>) -> bool;
 
-    fn fcntl(&self, nr:u32, fd:&F, cmd:u32, min:i32) -> (raw:Raw<F>)
+    fn fcntl(&mut self, nr:u32, fd:&F, cmd:u32, min:i32) -> (raw:Raw<F>)
         requires nr == LINUX_FCNTL, cmd == 1030, min == 3,
-        ensures raw.valid(), self.duplicated(nr,fd.slot(),cmd,min,raw.result()),
-            raw.result() matches Ok(copy) ==> staged::duplicate_of(fd,&copy);
+        ensures raw.valid(), old(self).duplicated(nr,fd.slot(),cmd,min,raw.result()),
+            raw.result() matches Ok(copy) ==> staged::duplicate_of(fd,&copy),
+            final(self).duplicate_frame() == old(self).duplicate_frame(),
+            inheritance::duplicated_table(old(self).table(),final(self).table(),fd,raw.result());
 }
 
-pub(super) trait Kernel: Fcntl<Scoped<Self::File>> {
+pub(super) trait Kernel: Fcntl<Scoped<Self::File>, DuplicateFrame=Seq<(u32,int)>> {
     type File: Memfd;
     spec fn created(&self, nr:u32, name:Seq<u8>, flags:u32, r:Result<Scoped<Self::File>,Error>) -> bool;
-    spec fn releases(&self) -> Seq<(u32,int)>;
-
     fn memfd(&self, nr:u32, name:&[u8], flags:u32) -> (raw:Raw<Scoped<Self::File>>)
         requires nr == LINUX_MEMFD, flags == 1,
         ensures raw.valid(), self.created(nr,name@,flags,raw.result()),
             raw.result() matches Ok(file) ==> file.bytes().len() == 0 && file.offset() == 0 && file.close_on_exec();
 
     fn close(&mut self, file:Scoped<Self::File>)
-        ensures final(self).releases() == old(self).releases().push((file.slot(),file.description()));
+        ensures final(self).duplicate_frame() == old(self).duplicate_frame().push((file.slot(),file.description()));
 }
 
 pub(super) struct LinuxDescriptors<K>(pub(super) K);
@@ -102,37 +104,33 @@ impl<K: Kernel> LinuxDescriptors<K> {
     }
 
     fn close_owned(&mut self, file:Scoped<K::File>)
-        ensures final(self).releases() == old(self).releases().push((file.slot(),file.description())),
+        ensures final(self).0.duplicate_frame() == old(self).0.duplicate_frame().push((file.slot(),file.description())),
     {
         include!(concat!(env!("RUST_RESPONSE_STAGE"), "/close.rs"))
     }
 }
 
-pub(super) struct Dup<'a,K>(pub(super) &'a K);
+pub(super) open spec fn copied<F: OpenFile,K: Fcntl<F>>(io: &K, file: F, r: Result<F,Error>) -> bool {
+    io.duplicated(LINUX_FCNTL,file.slot(),1030,3,r)
+}
 
-impl<'a,K> Dup<'a,K> {
-    pub(super) open spec fn copied<F: OpenFile>(&self, file: F, r: Result<F,Error>) -> bool
-        where K: Fcntl<F>,
-    {
-        self.0.duplicated(LINUX_FCNTL,file.slot(),1030,3,r)
-    }
+fn duplicate<F: OpenFile,K: Fcntl<F>>(io: &mut K, fd:&F, min:i32) -> (r:Result<F,Error>)
+    requires min == 3,
+    ensures copied(old(io),*fd,r), r matches Ok(copy) ==> staged::duplicate_of(fd,&copy),
+        r matches Err(error) ==> error is Os,
+        final(io).duplicate_frame() == old(io).duplicate_frame(),
+        inheritance::duplicated_table(old(io).table(),final(io).table(),fd,r),
+{
+    include!(concat!(env!("RUST_RESPONSE_STAGE"), "/fcntl.rs"))
+}
 
-    fn duplicate<F: OpenFile>(&self, fd:&F, min:i32) -> (r:Result<F,Error>)
-        where K: Fcntl<F>,
-        requires min == 3,
-        ensures self.copied(*fd,r), r matches Ok(copy) ==> staged::duplicate_of(fd,&copy),
-            r matches Err(error) ==> error is Os,
-    {
-        include!(concat!(env!("RUST_RESPONSE_STAGE"), "/fcntl.rs"))
-    }
-
-    pub(super) fn above_stdio<F: OpenFile>(&self, file:&F) -> (r: Result<F,Error>)
-        where K: Fcntl<F>,
-        ensures self.copied(*file,r), r matches Ok(copy) ==> staged::duplicate_of(file,&copy),
-            r matches Err(error) ==> error is Os,
-    {
-        include!(concat!(env!("RUST_RESPONSE_STAGE"), "/dup.rs"))
-    }
+pub(super) fn above_stdio<F: OpenFile,K: Fcntl<F>>(io: &mut K, file:&F) -> (r: Result<F,Error>)
+    ensures copied(old(io),*file,r), r matches Ok(copy) ==> staged::duplicate_of(file,&copy),
+        r matches Err(error) ==> error is Os,
+        final(io).duplicate_frame() == old(io).duplicate_frame(),
+        inheritance::duplicated_table(old(io).table(),final(io).table(),file,r),
+{
+    include!(concat!(env!("RUST_RESPONSE_STAGE"), "/dup.rs"))
 }
 
 const F_SETFD: u32 = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/F_SETFD.rs"));
@@ -256,11 +254,15 @@ impl<K: Kernel> Duplicate for LinuxDescriptors<K> {
     type Error = Error;
 
     closed spec fn duplicates(&self, file:Self::File, r:Result<Self::File,Error>) -> bool {
-        Dup(&self.0).copied(file,r)
+        copied(&self.0,file,r)
     }
 
-    fn above_stdio(&self, file:&Self::File) -> Result<Self::File,Error> {
-        Dup(&self.0).above_stdio(file)
+    closed spec fn table(&self) -> DescriptorTable { self.0.table() }
+    closed spec fn duplicate_scope(&self, after: &Self) -> bool { self.0.duplicate_frame() == after.0.duplicate_frame() }
+    closed spec fn releases(&self) -> Seq<(u32,int)> { self.0.duplicate_frame() }
+
+    fn above_stdio(&mut self, file:&Self::File) -> Result<Self::File,Error> {
+        above_stdio(&mut self.0,file)
     }
 }
 
@@ -275,8 +277,6 @@ impl<'a,K: Kernel> Storage<&'a [u8]> for LinuxDescriptors<K> {
             Err(e) => exists|partial:Self::File| #[trigger] pwrite::filling(&prior,&partial,contents,Err(e)),
         }
     }
-
-    closed spec fn releases(&self) -> Seq<(u32,int)> { self.0.releases() }
 
     fn create(&self, name:&'a [u8]) -> Result<Self::File,Error> {
         include!(concat!(env!("RUST_RESPONSE_STAGE"), "/create.rs"))

@@ -1,5 +1,7 @@
 //! Store and retain the open files named in arguments.
 
+#[cfg(verus_keep_ghost)]
+use crate::inheritance::{DescriptorTable, duplicated_table};
 use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -87,11 +89,16 @@ proof_trait! {
     pub(crate) trait Duplicate {
         spec {
             spec fn duplicates(&self, file: Self::File, result: Result<Self::File,Self::Error>) -> bool;
+            spec fn duplicate_scope(&self, after: &Self) -> bool;
+            spec fn table(&self) -> DescriptorTable;
+            spec fn releases(&self) -> Seq<(u32,int)>;
         }
         type File: OpenFile;
         type Error;
-        fn above_stdio(&self, file: &Self::File) -> (r: Result<Self::File, Self::Error>) {
-            ensures self.duplicates(*file,r), r matches Ok(copy) ==> duplicate_of(file,&copy),
+        fn above_stdio(&mut self, file: &Self::File) -> (r: Result<Self::File, Self::Error>) {
+            ensures old(self).duplicates(*file,r), r matches Ok(copy) ==> duplicate_of(file,&copy),
+                final(self).releases() == old(self).releases(), old(self).duplicate_scope(final(self)),
+                duplicated_table(old(self).table(),final(self).table(),file,r),
         }
     }
 }
@@ -103,7 +110,6 @@ proof_trait! {
             spec fn creates(&self, name:N, result:Result<Self::File,Self::Error>) -> bool;
             spec fn writes(&self, prior:Self::File, bytes:Seq<u8>,
                 result:Result<Self::File,Self::Error>) -> bool;
-            spec fn releases(&self) -> Seq<(u32,int)>;
         }
         fn create(&self, name: N) -> (r: Result<Self::File, Self::Error>) {
             ensures self.creates(name,r), r matches Ok(file) ==> file.bytes().len() == 0 && file.offset() == 0

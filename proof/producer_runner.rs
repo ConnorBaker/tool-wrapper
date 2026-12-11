@@ -4,7 +4,7 @@ use super::{
     ChildCleanup, LinuxLaunch, Pid, RunOutcome, SignalRestoration, Tool, UnrestoredStop, child,
     launch, producer,
 };
-use crate::{files::inheritance::HookTarget, staged::Duplicate};
+use crate::files::inheritance::HookTarget;
 use producer::Runner;
 use std::fs::File;
 use std::io;
@@ -93,15 +93,10 @@ trait Observe: launch::Parent {
     ) -> launch::CommandResult<Self::Error>;
 }
 
-fn launch_model<
-    P: Observe,
-    S,
-    D: Duplicate<File = <P::Command as HookTarget>::File, Error = P::Error>,
->(
+fn launch_model<P: Observe, S>(
     parent: &mut P,
     command: &mut P::Command,
-    _: &D,
-    lease: Option<&D::File>,
+    lease: Option<&<P::Command as HookTarget>::File>,
     _: &mut S,
     pid: i32,
     mask: &P::Mask,
