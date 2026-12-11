@@ -45,7 +45,7 @@ pub(super) open spec fn fg_reply(answer:Result<i32,i32>) -> Reply {
     }
 }
 
-pub(super) open spec fn foreground_read<K:Observed>(before:&K, after:&K, fd:i32, result:Result<i32,i32>) -> bool {
+pub(super) open spec fn foreground_read<K:DeviceKernel>(before:&K, after:&K, fd:i32, result:Result<i32,i32>) -> bool {
     &&& unchanged_slots(before,after)
     &&& after.history() == before.history().push((tty_ioc(before.target(),fd),fg_reply(result)))
     &&& after.target() == before.target()
@@ -196,7 +196,7 @@ fn acquire<K:Observed>(io: &mut K, path: &[u8], custom_flags: i32) -> Result<i32
     ensures terminal_scope(&before@,final(io)),
 )]
 fn probe_terminal<K:Observed>(io:&mut K, fd:i32, before:Ghost<K>, opened:Ghost<K>) -> Option<i32> {
-    let ghost queried = *io;
+    proof_decl! { let ghost queried = *io; }
     let result = tcgetpgrp(io,Probe::Opened(fd)).ok();
     proof! { native_commit::retain(&opened@,&queried,io); }
     release_terminal(io,fd,before,opened);
@@ -236,7 +236,7 @@ fn tcgetpgrp<K: Observed>(io: &mut K, fd: Probe) -> Result<i32, i32> {
         crate::native_commit::Abi::Arm => IOCTL_ARM,
         crate::native_commit::Abi::X86 => IOCTL_X86,
     };
-    let ghost start = *io;
+    proof_decl! { let ghost start = *io; }
     let raw = include!(concat!(env!("NATIVE_GROUP"), "/raw-ioctl.rs"));
     proof! {
         assert(io.history().take(start.history().len() as int) =~= start.history());
