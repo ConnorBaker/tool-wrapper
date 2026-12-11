@@ -41,6 +41,7 @@ pub(super) enum Call {
     Close(u32, i32),
     // A completed caller invocation. Done acknowledges the checkpoint.
     BuilderReturned(Seq<u8>, bool),
+    CallerDropped(int, bool),
 }
 
 pub(super) enum Reply { Opened(i32), Done, Error(i32), Metadata(Stat), Flags(u32) }
@@ -152,7 +153,7 @@ pub(super) open spec fn released(before:Slots, after:Slots, fd:i32, reply:Reply)
     }
 }
 
-pub(super) open spec fn carrying_close<I:Observations>(before:&I, after:&I, fd:i32, reply:Reply) -> bool {
+pub(super) open spec fn carrying_close<I:Observations + ?Sized>(before:&I, after:&I, fd:i32, reply:Reply) -> bool {
     carries_slots(before,after) && released(current_slots(before),current_slots(after),fd,reply)
 }
 

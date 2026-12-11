@@ -544,21 +544,20 @@ impl<K: ForkTimeline> Duplicate for Guarded<K> {
 }
 
 #[cfg(pinned_response)]
-pub(crate) struct ParentRelease<S> {
+pub(crate) struct ParentRelease<S,K> {
     pub(crate) command: Command,
     pub(crate) stage: Stage<Mask,Error>,
     pub(crate) inherited: Option<(i32,DescriptorTable)>,
     pub(crate) restored: S,
-    pub(crate) before: DescriptorTable,
+    pub(crate) retiring: K,
     pub(crate) callbacks: (Seq<command_drop::Receipt>,DescriptorTable),
-    pub(crate) after: DescriptorTable,
 }
 
 #[cfg(pinned_response)]
 pub(crate) fn run_command<T,K,S,P,const MUSL:bool>(
     terminal: T, pipes: K, command: Command, lease: Option<&Lease>,
     signals: &mut native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>, process: &mut P, arch: Architecture, libc: Libc,
-) -> (r: (Report<Error>,Ghost<ParentRelease<native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>>>,K))
+) -> (r: (Report<Error>,Ghost<ParentRelease<Restored<S,MUSL>,K>>,K))
     where T: native_group::Linux, K: ForkTimeline + command_drop::Runtime,
         S: crate::raw_sigaction::Kernel,
         P: ProcessId,
@@ -575,14 +574,14 @@ pub(crate) fn run_command<T,K,S,P,const MUSL:bool>(
                     let copy = *r.1@.command.captures().last()[0];
                     &&& files::lease_capture(*file,command.captures(),r.1@.command.captures())
                     &&& r.1@.command.lease_hook(1) == Some(r.1@.command.captures().last())
-                    &&& files::duplicated_table::<Lease,Error>(pipes.table(),r.1@.before,file,Ok(copy))
+                    &&& files::duplicated_table::<Lease,Error>(pipes.table(),r.1@.retiring.table(),file,Ok(copy))
                     &&& table[copy.slot()] == (Descriptor { description: file.description(), close_on_exec: true })
                 },
                 None => command.captures() == r.1@.command.captures(),
             }),
-        command_drop::complete(r.1@.command.hooks@,r.1@.callbacks.0,r.1@.before,r.1@.callbacks.1),
-        r.1@.after == retire_configured_stdio(r.1@.callbacks.1,&r.1@.command),
-        r.2.table() == r.1@.after,
+        command_drop::complete(r.1@.command.hooks@,r.1@.callbacks.0,r.1@.retiring.table(),r.1@.callbacks.1),
+        r.2.table() == retire_configured_stdio(r.1@.callbacks.1,&r.1@.command),
+        crate::native_commit::retains(&r.1@.retiring,&r.2),
 {
     proof { delivery::watched_mask_members(); native_signals::watches_child::<S,MUSL>(); }
     let mut parent = LinuxLaunch {
@@ -595,14 +594,14 @@ pub(crate) fn run_command<T,K,S,P,const MUSL:bool>(
     let ghost restored = *signals;
     let ghost stage = parent.stage@;
     let ghost owned = command;
-    let ghost before = parent.pipes.kernel.table();
+    let ghost retiring = parent.pipes.kernel;
     let ghost inherited = parent.inherited();
     proof {
         assert(launch::reported(stage,delivery::watched_mask(),Error::ImplicitPipes,report));
         assert(launch::signal_reported(stage,&restored,report));
     }
     let (after,callbacks) = command_drop::release(parent.pipes.kernel,command);
-    let receipt = Ghost(ParentRelease { command:owned, stage, inherited, restored, before, callbacks:callbacks@, after:after.table() });
+    let receipt = Ghost(ParentRelease { command:owned, stage, inherited, restored, retiring, callbacks:callbacks@ });
     (report,receipt,after)
 }
 
@@ -613,9 +612,9 @@ type Restored<S,const MUSL:bool> = native_signals::LinuxSignalIo<native_signals:
 #[cfg(pinned_response)]
 spec fn publication_entry<K,V,C,S>(
     built:(Reserved<V,TempDir>,Command), editor:C, target:crate::native_fcntl::Target,
-    stage:&public_publication::EnteredStage<K,V,C>, report:Report<Error>, release:ParentRelease<S>,
+    stage:&public_publication::EnteredStage<K,V,C>, report:Report<Error>, release:ParentRelease<S,K>,
 ) -> bool
-    where K:crate::native_publication_io::NativeIo, V:crate::native_publication_io::NativePath,
+    where K:ForkTimeline+crate::native_publication_io::NativeIo, V:crate::native_publication_io::NativePath,
         C:crate::native_publication_io::Editor<Io=K>, S:SignalIo<Mask=Mask,Error=Error>,
 {
     use crate::native_publication_io::Native;
@@ -623,15 +622,16 @@ spec fn publication_entry<K,V,C,S>(
     &&& reserved == built.0 && edit == editor
     &&& native.events().len() == 0 && native.active() && native.libc_target() == target
     &&& native.scope() == Native::<K,V,C>::start_scope(&native.actor(),target)
-    &&& crate::native_directory::descriptors(crate::native_commit::current_slots(&native.actor())) == release.after
+    &&& crate::native_directory::descriptors(crate::native_commit::current_slots(&native.actor())) ==
+        retire_configured_stdio(release.callbacks.1,&release.command)
+    &&& crate::native_commit::retains(&release.retiring,&native.actor())
     &&& release.command.identity@ == built.1.identity@
     &&& launch::reported(release.stage,delivery::watched_mask(),Error::ImplicitPipes,report)
     &&& launch::signal_reported(release.stage,&release.restored,report)
     &&& (release.stage matches Stage::Spawned(admission,_,_) ==> (
         release.inherited matches Some((pid,table)) && pid == admission.pid
         && files::captured_bindings(built.1.captures(),table)))
-    &&& command_drop::complete(release.command.hooks@,release.callbacks.0,release.before,release.callbacks.1)
-    &&& release.after == retire_configured_stdio(release.callbacks.1,&release.command)
+    &&& command_drop::complete(release.command.hooks@,release.callbacks.0,release.retiring.table(),release.callbacks.1)
 }
 
 #[cfg(pinned_response)]
@@ -639,7 +639,7 @@ fn release_to_publication<T,K,S,P,V,C,const MUSL:bool>(
     terminal:T, actor:K, built:(Reserved<V,TempDir>,Command), editor:C,
     signals:&mut Restored<S,MUSL>, process:&mut P,
     target:crate::native_fcntl::Target,
-) -> (r:(Report<Error>,public_publication::EnteredStage<K,V,C>,Ghost<ParentRelease<Restored<S,MUSL>>>))
+) -> (r:(Report<Error>,public_publication::EnteredStage<K,V,C>,Ghost<ParentRelease<Restored<S,MUSL>,K>>))
     where T:native_group::Linux, K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo,
         S:crate::raw_sigaction::Kernel, P:ProcessId,
         V:crate::native_publication_io::NativePath, C:crate::native_publication_io::Editor<Io=K>,
@@ -668,7 +668,7 @@ fn run_built_stage<T,K,S,P,V,C,const MUSL:bool>(
     terminal:T, actor:K, built:(Reserved<V,TempDir>,Command), editor:C,
     signals:&mut Restored<S,MUSL>, process:&mut P, target:crate::native_fcntl::Target,
 ) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
-    Ghost<(Report<Error>,ParentRelease<Restored<S,MUSL>>,
+    Ghost<(Report<Error>,ParentRelease<Restored<S,MUSL>,K>,
         public_publication::EnteredStage<K,V,C>,public_publication::CompletedStage<K,V,C>)>))
     where T:native_group::Linux, K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo
         +crate::native_named_entry::CurrentRoot,
@@ -679,7 +679,7 @@ fn run_built_stage<T,K,S,P,V,C,const MUSL:bool>(
         !built.0._directory.disable_cleanup, !built.0._directory.path@.contains(0u8),
         forall|state:K| #[trigger] state.table() ==
             crate::native_directory::descriptors(crate::native_commit::current_slots(&state)),
-        forall|stage:public_publication::EnteredStage<K,V,C>,report:Report<Error>,release:ParentRelease<Restored<S,MUSL>>|
+        forall|stage:public_publication::EnteredStage<K,V,C>,report:Report<Error>,release:ParentRelease<Restored<S,MUSL>,K>|
             #[trigger] publication_entry(built,editor,target,&stage,report,release)
                 ==> public_publication::stage_cleanup_ready(&stage),
     ensures ({

@@ -46,8 +46,8 @@ runCommand "rust-linux-strong-owners" { } ''
   sed -n '2149s/unsafe { ptr::drop_in_place(\&mut (\*self.ptr.as_ptr()).data) };/self.drop_data()/p' "$arc" > "$out/drop-slow.rs"
   # The same pinned decrement/last-drop branch on a live captured Arc.
   sed -e 's/if self.fetch_sub(1, Release) != 1 {/let prior = io.fetch_release(owner, 1);\n        if prior != 1 {/' \
-    -e 's/return;/return prior;/' -e 's/self.acquire(Acquire)/io.acquire_last(owner, prior)/' \
-    -e 's/self.drop_slow();/io.drop_file(owner, prior);\n        prior/' "$out/drop.rs" > "$out/drop-occurrence.rs"
+    -e 's/return;/return prior;/' -e 's/self.acquire(Acquire)/proof_decl! { let ghost after_fetch = *io; } io.acquire_last(owner, prior)/' \
+    -e 's/self.drop_slow();/proof_decl! { let ghost before_close = *io; }\n        io.drop_file(owner, prior);\n        proof! { retain(old(io),\&after_fetch,\&before_close); retain(old(io),\&before_close,io); }\n        prior/' "$out/drop.rs" > "$out/drop-occurrence.rs"
 
   # The compiler drops Command's initialized fields in declaration order.
   # The callback field owns Vec<Box<dyn FnMut>>, whose pinned Drop passes

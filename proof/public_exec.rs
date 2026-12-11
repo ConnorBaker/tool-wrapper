@@ -285,6 +285,7 @@ pub(super) fn installed_drop<D: DescriptorFlags>(hook: &mut Hook<D::File>, flags
     requires old(flags).calls().len() == 0,
     ensures final(hook).owners() == old(hook).owners(), !final(hook).armed(),
         final(flags).frame() == old(flags).frame(),
+        crate::native_commit::retains(&old(flags).actor(),&final(flags).actor()),
         if old(hook).armed() {
             final(flags).calls().len() == old(hook).owners().len()
                 && inheritance::flag_pass(old(hook).owners(),old(flags).table(),final(flags).table(),final(flags).calls(),true,r)

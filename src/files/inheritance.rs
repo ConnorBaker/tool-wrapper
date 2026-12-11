@@ -220,6 +220,8 @@ verus! {
 proof_trait! {
     trait DescriptorFlags {
         spec {
+            type Actor: crate::native_commit::Observations;
+            spec fn actor(&self) -> Self::Actor;
             spec fn table(&self) -> DescriptorTable;
             spec fn calls(&self) -> Calls<Self::Error>;
             spec fn frame(&self) -> Self::Frame;
@@ -233,6 +235,7 @@ proof_trait! {
                 r is Ok ==> old(self).table().contains_key(file.slot()) && old(self).table()[file.slot()].description == file.description(),
                 final(self).table() == set_bit(old(self).table(),file.slot(),close,r),
                 final(self).frame() == old(self).frame(),
+                crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
         }
     }
 }
@@ -242,6 +245,7 @@ proof_trait! {
     ensures flag_pass(files@,old(io).table(),final(io).table(),final(io).calls(),close,result),
         hook_effect(files@,old(io).table(),final(io).table(),close,result is Ok),
         final(io).frame() == old(io).frame(),
+        crate::native_commit::retains(&old(io).actor(),&final(io).actor()),
 ))]
 pub(super) fn set_flags<D: DescriptorFlags>(
     io: &mut D,
@@ -254,13 +258,15 @@ pub(super) fn set_flags<D: DescriptorFlags>(
         invariant iter.index() == io.calls().len(),
             addressed(files@,io.calls(),old(io).table()), io.table() == after_pass(old(io).table(),io.calls(),close),
             io.frame() == old(io).frame(),
+            crate::native_commit::retains(&old(io).actor(),&io.actor()),
             status == pass_result(io.calls()),
             status is Ok ==> successes(io.calls(),iter.index()), status is Err ==> close,
     ))]
     for file in files {
-        proof_decl! { let ghost prior = io.calls(); let ghost prior_table = io.table(); }
+        proof_decl! { let ghost prior = io.calls(); let ghost prior_table = io.table(); let ghost before = io.actor(); }
         let result = io.set(file, close);
         proof! {
+            crate::native_commit::retain(&old(io).actor(),&before,&io.actor());
             extend(old(io).table(),prior_table,prior,file.slot(),close,result);
             assert(io.calls().drop_last() =~= prior);
         }
@@ -320,6 +326,7 @@ impl<F: OpenFile> Hook<F> {
             flag_pass(old(self).owners(),old(io).table(),final(io).table(),final(io).calls(),false,r),
             hook_effect(old(self).owners(),old(io).table(),final(io).table(),false,r is Ok),
             final(io).frame() == old(io).frame(),
+            crate::native_commit::retains(&old(io).actor(),&final(io).actor()),
             r is Ok ==> forall|i: int, path: Seq<u8>|
                 0 <= i < old(self).owners().len() && #[trigger] super::staged::names_slot(path, old(self).owners()[i].slot()) ==>
                 named_description(path, final(io).table()) == Some(old(self).owners()[i].description()),
@@ -337,6 +344,7 @@ impl<F: OpenFile> Hook<F> {
         requires old(io).calls().len() == 0,
         ensures final(self).owners() == old(self).owners(), !final(self).armed(),
             final(io).frame() == old(io).frame(),
+            crate::native_commit::retains(&old(io).actor(),&final(io).actor()),
             if old(self).armed() {
                 flag_pass(old(self).owners(),old(io).table(),final(io).table(),final(io).calls(),true,r)
             } else { *final(io) == *old(io) && r is Ok },

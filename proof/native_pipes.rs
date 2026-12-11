@@ -49,6 +49,7 @@ pub(super) struct FileDesc {
 
 impl FileDesc {
     pub(super) closed spec fn owned_slot(&self) -> u32 { self.slot as u32 }
+    pub(super) closed spec fn owned_description(&self) -> int { self.description@ }
 }
 
 pub(super) enum Stdio {

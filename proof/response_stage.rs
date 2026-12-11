@@ -5,7 +5,9 @@ use crate::artifact_exact_write::{
     pwrite::{self, Scoped, fill_file},
 };
 use crate::inheritance::{self, Calls, DescriptorFlags, DescriptorTable, Table};
-use crate::native_forward::{self, errno, error_bits};
+use crate::native_commit::{self, Call, Observations, carries_slots, current_slots, unit_word};
+use crate::{native_directory, native_forward};
+use crate::native_forward::{errno, error_bits};
 use crate::native_invocation::Running;
 use crate::native_wait::Error as ProcessError;
 use crate::staged::{self, Duplicate, OpenFile, Owners, Storage};
@@ -159,7 +161,7 @@ pub(super) closed spec fn outcome(raw: i64) -> Result<(),ProcessError> {
     }
 }
 
-pub(super) trait SetFd<F: OpenFile>: Table + Running {
+pub(super) trait SetFd<F: OpenFile>: Table + Running + Observations {
     type FlagFrame;
     spec fn flag_frame(&self) -> Self::FlagFrame;
     spec fn changes(&self) -> Seq<FlagCall>;
@@ -167,6 +169,12 @@ pub(super) trait SetFd<F: OpenFile>: Table + Running {
     fn setfd(&mut self, number: u32, fd: &F, command: u32, flags: u32) -> (raw: i64)
         requires number == LINUX_FCNTL, command == 2, flags <= 1,
         ensures native_forward::valid_reply(raw),
+            final(self).history() == old(self).history().push((
+                Call::SetFlags(number,fd.slot() as i32,flags as u64),unit_word(raw))),
+            carries_slots(old(self),final(self)),
+            raw == 0 ==> native_commit::borrowed(current_slots(old(self)),fd.slot() as i32,fd.description()),
+            current_slots(final(self)) == native_directory::with_cloexec(
+                current_slots(old(self)),fd.slot() as i32,flags != 0,raw),
             final(self).pid() == old(self).pid(),
             final(self).flag_frame() == old(self).flag_frame(),
             final(self).changes() == old(self).changes().push(FlagCall { number, slot: fd.slot(), command, flags, raw }),
@@ -205,6 +213,7 @@ impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
     fn set_fd(&mut self, fd: &F, flags: u32) -> (r: Result<(),ProcessError>)
         requires flags <= 1,
         ensures final(self).2@ == old(self).2@,
+            native_commit::retains(&old(self).0,&final(self).0),
             final(self).0.pid() == old(self).0.pid(),
             final(self).0.flag_frame() == old(self).0.flag_frame(),
             final(self).0.changes() == old(self).0.changes().push(final(self).0.changes().last()),
@@ -230,6 +239,8 @@ impl<K: SetFd<F>, F: OpenFile> DescriptorFlags for LinuxFlags<K,F> {
     type File = F;
     type Error = ProcessError;
     type Frame = (i32,K::FlagFrame);
+    type Actor = K;
+    open spec fn actor(&self) -> K { self.0 }
     open spec fn frame(&self) -> Self::Frame { (self.0.pid(),self.0.flag_frame()) }
     open spec fn table(&self) -> DescriptorTable { self.0.table() }
     closed spec fn calls(&self) -> Calls<ProcessError> {
