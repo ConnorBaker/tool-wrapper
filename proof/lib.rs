@@ -12,6 +12,12 @@ mod proof_macros;
 mod trace;
 
 #[verus_verify]
+mod pre_exec;
+
+#[verus_verify]
+mod musl_startup;
+
+#[verus_verify]
 mod native_forward;
 
 #[cfg(pinned_elf)]
@@ -34,6 +40,9 @@ mod elf_wire_rows;
 mod elf_wire_tables;
 #[verus_verify]
 mod exec_runtime;
+#[cfg(pinned_response)]
+#[verus_verify]
+mod response_input;
 #[cfg(pinned_elf)]
 #[verus_verify]
 mod transfers;

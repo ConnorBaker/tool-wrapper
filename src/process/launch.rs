@@ -58,6 +58,24 @@ verus! {
         Registered(Result<(), E>),
         Rechecked(Option<i32>),
     }
+
+    pub(super) open spec fn child_reply<M,A,E>(
+        setup: &ChildSetup<M,A>, death: ChildPhase<E>, signals: signals::Phase<M,A,E>,
+    ) -> Option<Result<ChildStep,E>> {
+        match death {
+            ChildPhase::Registered(Err(error)) => Some(Err(error)),
+            ChildPhase::Rechecked(pid) if pid != Some(setup.saved().0) =>
+                Some(Ok(ChildStep::Exit(LAUNCH_FAILED))),
+            ChildPhase::Rechecked(_) => match signals::restoration(signals, setup.saved().1, setup.saved().2) {
+                Some(report) => Some(match report.first() {
+                    Ok(()) => Ok(ChildStep::Exec),
+                    Err(error) => Err(error),
+                }),
+                None => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 proof_trait! {
@@ -80,16 +98,12 @@ proof_trait! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(death).phase() is BeforeRegistration,
         old(signals).phase() == signals::Phase::Ready(setup.saved().1, setup.saved().2),
-    ensures match final(death).phase() {
-        ChildPhase::Registered(Err(e)) => r == Err(e) && *final(signals) == *old(signals),
-        ChildPhase::Rechecked(pid) if pid != Some(setup.saved().0) =>
-            r == Ok(ChildStep::Exit(LAUNCH_FAILED)) && *final(signals) == *old(signals),
-        ChildPhase::Rechecked(_) => signals::mask_boundary(final(signals), setup.saved().1) && match signals::restoration(final(signals).phase(), setup.saved().1, setup.saved().2) {
-            Some(report) => match report.first() { Ok(()) => r == Ok(ChildStep::Exec), Err(e) => r == Err(e) },
-            None => false,
-        },
-        _ => false,
-    }
+    ensures child_reply(setup, final(death).phase(), final(signals).phase()) == Some(r),
+        match final(death).phase() {
+            ChildPhase::Rechecked(pid) if pid == Some(setup.saved().0) =>
+                signals::mask_boundary(final(signals), setup.saved().1),
+            _ => *final(signals) == *old(signals),
+        }
 ))]
 pub(super) fn before_exec<D: ParentDeath, S: SignalIo<Error = D::Error>>(
     death: &mut D,

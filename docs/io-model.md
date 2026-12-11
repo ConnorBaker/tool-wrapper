@@ -26,6 +26,20 @@ Content stability during the read depends on the input and its writers.
 [Linux seek](https://man7.org/linux/man-pages/man2/lseek.2.html)
 [Rust `Read`](https://doc.rust-lang.org/std/io/trait.Read.html)
 
+The native response adapter measures with one `lseek64(fd, 0, SEEK_END)`
+and rewinds the same open descriptor with one `lseek64(fd, 0, SEEK_SET)`.
+Successful measurement returns the unsigned form of the offset the kernel
+reported. A successful rewind establishes offset zero. A failed seek
+returns the current OS error from that attempt, including an interruption.
+The Rust seek branches and the conversion of the failed return are verified
+against the pinned source. They assume the descriptor still names the
+same open file description and the Linux seek and errno contracts hold.
+The capped-read wrapper returns the bytes appended by the successful
+stream read and forwards a failed read's error. The stream loop's
+construction of that prefix remains an assumption of this proof.
+[Source-linked read observations](../proof/response_input.rs)
+[Native trace](../nix/tests/response.py)
+
 Each included response file has its own read observation, including repeated
 opens of the same spelling. A successful read consumes the measured bytes
 even if the grammar later rejects the file during decoding or preparation.
@@ -421,6 +435,22 @@ returns an error. The hook makes one flag-setting attempt per selected slot.
 [Capture and bit encoding](../src/process/caller.rs)
 [Native hook](../src/process/invocation.rs)
 
+The pinned musl fixed-address entry passes Linux's initial stack pointer to
+C startup. Verus derives `argv` and `envp` from that address and the argument count. Libc
+prepares TLS and stack protection before running `_init` and the initializer
+array. The proof checks every initializer's address, function identity and
+relative order for any aligned and live array with an exact end address. If
+the linker retains the `save_invocation` pointer, its call precedes Rust's
+standard-descriptor and SIGPIPE setup. With equal real and effective user and
+group IDs and zero `AT_SECURE`, the capture sees inherited standard slots
+and SIGPIPE when libc and the preceding initializers preserve them. Other
+startup profiles can repair standard slots before capture. This step assumes
+Linux's initial stack and auxiliary values, the LP64 entry ABI, and valid
+loads and indirect calls. The packaged x86-64 image is a static PIE with an
+additional relocation stage before common libc startup. Its relocation and
+handoff to the checked sequence are separate obligations.
+[Static startup proof](../proof/musl_startup.rs) · [Pinned source](../nix/musl-startup.nix) · [Linux auxiliary values](https://man7.org/linux/man-pages/man3/getauxval.3.html)
+
 For the packaged shim, Rust copies the ordered Unix argument bytes until
 `argc` or the first null pointer. The kernel-provided array is valid and has
 one NUL-terminated string per argument, including strings of length zero.
@@ -627,8 +657,11 @@ then compares its current parent PID with the one captured before spawn.
 On mismatch it calls `_exit(127)` before running the vendor. Linux associates
 this signal with the death of the creating parent thread. A forked descendant
 starts with this setting cleared, and credential changes or privileged exec
-can clear it in the direct child. Verus checks hook ordering and both
-parent-PID branches. A Linux trace connects that order to the actual child
+can clear it in the direct child. Verus checks the registered closure
+and the pinned Rustix call selection. A successful registration precedes
+the parent check. With a matching parent, the hook attempts the saved
+disposition and mask in that order and retains the first returning error.
+A Linux trace connects that order to the actual child
 syscalls and the public launch result. It faults the registration and
 supplies a zero parent PID in separate runs. An earlier fixture hook can
 deny either child signal restoration or both with independent errnos. The
@@ -640,6 +673,21 @@ parent death. [Linux seccomp filter replies](https://man7.org/linux/man-pages/ma
 [Verified child hook](../src/process/launch.rs) [Native fixture](../nix/tests/process_lifecycle.py)
 [Linux parent-death signal](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html)
 [Lifecycle proof boundary](./verification.md#lifecycle-proof-boundary)
+
+The pinned Rust registration appends the closure with its owned setup and
+selects the fork path. An earlier successful callback permits the next
+callback. When this hook returns an OS error, Rust's eight-byte packet carries
+the exact errno, and its parent waits for the failed child before returning
+a launch error. A hook that calls `_exit(127)` closes the child's channel
+endpoint without sending an error packet. The parent receives EOF and the
+wrapper can reap a child status of 127. The refinement assumes fork preserves
+the closure captures, the native signal and parent-death calls satisfy their
+returning contracts, the private socket delivers a complete packet or EOF,
+and the internal error reap and read retries return. Earlier caller hooks
+and signal handlers govern whether execution reaches these points.
+[Child hook refinement](../proof/pre_exec.rs) · [Pinned source](../nix/pre-exec.nix) ·
+[Rust pre-exec](https://doc.rust-lang.org/std/os/unix/process/trait.CommandExt.html#tymethod.pre_exec) ·
+[Linux sequenced-packet sockets](https://man7.org/linux/man-pages/man7/unix.7.html)
 
 ## Connecting the model to Linux
 

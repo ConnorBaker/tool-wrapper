@@ -9,7 +9,7 @@ use crate::{
         self as wire, Error, Header, ImageData, ReadError, Slices, Views, WireTables,
     },
     metadata_cache::{
-        self as cache, CacheState, Slot,
+        self as cache, CacheState, Slice, Slot,
         history::{self, ReadFailure},
     },
     sections,
@@ -170,7 +170,7 @@ impl<R> Initial<R> {
         let reply = reader.read_at(at, state);
         let header = reply?;
         proof { assert(header.bytes@ =~= self.data.image().take(64)); }
-        Ok(observed_header(self.data, header.bytes, self.data.length()))
+        Ok(observed_header(self.data, header.bytes.bytes(), self.data.length()))
     }
 }
 
@@ -306,8 +306,11 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator> Slices<'a> for Fi
         &&& state.terminal() is Some ==> history::may_fail(self.image().len(),state.calls@)
         &&& loaded(self.origin@,state.io,loads,state.error@)
     }
+    closed spec fn borrowed(self, state: &Self::State, at:u64, n:u64, address:Option<int>) -> bool {
+        cache::retained::<C>(state.cache@@,at,n,address)
+    }
     fn read_bytes_at(self, at: u64, n: u64, state: &mut Self::State)
-        -> (r: Result<&'a [u8], Error>)
+        -> (r: Result<Slice<'a>, Error>)
     {
         let ghost before = *state;
         let ghost kept = before.cache@@.keys();
@@ -350,7 +353,7 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator> Slices<'a> for Fi
             assert(calls.to_set() =~= before.calls@.to_set().insert((at,n)));
         }
         match (reply,pending) {
-            (Ok(part),_) => Ok(part.bytes()),
+            (Ok(part),_) => Ok(part),
             (Err(()), Some(e)) => Err(Error::Io(e)),
             (Err(()), None) => Err(Error::Malformed),
         }
@@ -360,8 +363,12 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator> Slices<'a> for Fi
 impl<'a,C,R: Image<'a>,D,A> wire::Views<'a> for FileImage<'a,C,R,D,A> {
     open spec fn rows(bytes: Seq<u8>, count: usize) -> Seq<WireRow> { R::rows(bytes,count) }
     proof fn rows_at(bytes: Seq<u8>, count: usize) { R::rows_at(bytes,count); }
-    fn byte_base(bytes: &[u8]) -> *const u8 { R::byte_base(bytes) }
-    fn cast_rows(bytes: &'a [u8], count: usize) -> &'a [WireRow] { R::cast_rows(bytes,count) }
+    open spec fn byte_pointer(bytes: Slice<'a>) -> *const u8 { R::byte_pointer(bytes) }
+    fn byte_base(bytes: Slice<'a>) -> *const u8 { R::byte_base(bytes) }
+    fn borrow_prefix<const WIDTH:usize,const ALIGN:usize>(
+        bytes: Slice<'a>,ptr: *const [u8;WIDTH],count:usize,
+    ) -> crate::elf_typed_reads::Borrow<'a,WIDTH> { R::borrow_prefix::<WIDTH,ALIGN>(bytes,ptr,count) }
+    fn cast_rows(table: crate::elf_typed_reads::Borrow<'a,64>) -> &'a [WireRow] { R::cast_rows(table) }
 }
 
 impl<'a,C,R: Image<'a>,D,A> Image<'a> for FileImage<'a,C,R,D,A> {

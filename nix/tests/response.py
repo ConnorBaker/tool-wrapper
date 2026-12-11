@@ -35,7 +35,7 @@ def check(directory, wrapper, ar):
         trace = directory / "trace"
         flags = [] if injection is None else ["-e", f"inject={injection}"]
         result = subprocess.run(
-            ["strace", "-qq", "-y", "-e", "trace=read,close,memfd_create,execve", *flags,
+            ["strace", "-qq", "-y", "-e", "trace=lseek,read,close,memfd_create,execve", *flags,
              "-o", trace, shim, "@outer"],
             cwd=directory, capture_output=True, timeout=10,
         )
@@ -44,6 +44,47 @@ def check(directory, wrapper, ar):
     result, events = traced()
     result.check_returncode()
     assert archive.read_bytes() == expected
+    seeks = [line for line in events if line.startswith("lseek(")]
+    child_seeks = [(i, line) for i, line in enumerate(seeks, 1) if child in line]
+    assert len(child_seeks) == 2, child_seeks
+    (end_number, measured), (rewind_number, rewound) = child_seeks
+    descriptor = measured.split(",", 1)[0].removeprefix("lseek(")
+    assert measured.split("=", 1)[0].strip() == f"lseek({descriptor}, 0, SEEK_END)"
+    assert measured.rsplit("=", 1)[1].strip() == "4", events
+    assert rewound.split("=", 1)[0].strip() == f"lseek({descriptor}, 0, SEEK_SET)"
+    assert rewound.rsplit("=", 1)[1].strip() == "0", events
+    first_read = next(line for line in events if line.startswith("read(") and child in line)
+    assert first_read.startswith(f"read({descriptor},"), events
+    assert events.index(measured) < events.index(rewound) < events.index(first_read), events
+
+    def failed_response(result, events, descriptor, diagnostic):
+        assert result.returncode == 1 and not result.stdout, result
+        assert b"operation" in result.stderr and diagnostic in result.stderr, result
+        assert any(line.startswith(f"close({descriptor})") for line in events), events
+        assert sum(line.startswith("execve(") for line in events) == 1, events
+        assert not any(line.startswith("memfd_create(") for line in events), events
+        assert not archive.exists()
+
+    # A seek error is terminal even when errno is EINTR. The failed attempt
+    # must be the last operation on this file before the descriptor closes.
+    for number, mode, code, measured_first in (
+        (end_number, "SEEK_END", errno.EIO, False),
+        (rewind_number, "SEEK_SET", errno.EINTR, True),
+    ):
+        label = errno.errorcode[code]
+        result, failed_events = traced(f"lseek:error={label}:when={number}")
+        child_calls = [line for line in failed_events if child in line]
+        *seen, failure, closed = child_calls
+        descriptor = failure.split(",", 1)[0].removeprefix("lseek(")
+        assert len(seen) == measured_first, failed_events
+        if measured_first:
+            assert seen[0].startswith(f"lseek({descriptor}, 0, SEEK_END)"), failed_events
+            assert seen[0].rsplit("=", 1)[1].strip() == "4", failed_events
+        assert failure.startswith(f"lseek({descriptor}, 0, {mode})"), failed_events
+        assert f"= -1 {label} " in failure and failure.endswith("(INJECTED)"), failed_events
+        assert closed.startswith(f"close({descriptor})"), failed_events
+        failed_response(result, failed_events, descriptor, f"(os error {code})".encode())
+
     reads = [line for line in events if line.startswith("read(")]
     ordinal = next(i for i, line in enumerate(reads, 1) if child in line)
 
@@ -59,15 +100,10 @@ def check(directory, wrapper, ar):
         ("retval=0", "= 0 ", b"input length differs from its contents"),
     ):
         result, events = traced(f"read:{injection}:when={ordinal}")
-        assert result.returncode == 1 and not result.stdout, result
-        assert b"operation" in result.stderr and diagnostic in result.stderr, result
         failure, = [line for line in events if line.startswith("read(") and child in line]
         assert syscall_result in failure and failure.endswith("(INJECTED)"), events
         descriptor = failure.split(",", 1)[0].removeprefix("read(")
-        assert any(line.startswith(f"close({descriptor})") for line in events), events
-        assert sum(line.startswith("execve(") for line in events) == 1, events
-        assert not any(line.startswith("memfd_create(") for line in events), events
-        assert not archive.exists()
+        failed_response(result, events, descriptor, diagnostic)
 
 
 with tempfile.TemporaryDirectory() as scratch:

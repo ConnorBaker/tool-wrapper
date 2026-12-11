@@ -92,6 +92,7 @@ let
     block '722,724p' row_name
     block '751,755p' row_file_range
     block '767,772p' row_data
+    sed -i 's/\.read_error("Invalid ELF section size or offset")/.map(Slice::bytes).read_error("Invalid ELF section size or offset")/' "$out/row_data.rs"
     for fragment in section_zero program_count section_count name_index program_table section_table section_strings_index row_data; do
       state < "$out/$fragment.rs" > "$out/$fragment.tmp"
       mv "$out/$fragment.tmp" "$out/$fragment.rs"
@@ -119,16 +120,17 @@ let
     typed '107,114p' typed_read_slice
     reader=pod.rs
     # Keep the size, checked multiplication, tail lookup and alignment guards.
-    # The source slice supplies base; retain the operands of the final unsafe
-    # reference construction while using Verus's modeled thin-pointer as-cast.
+    # The source slice supplies the raw base. Interpret &* and from_raw_parts
+    # with the same typed prefix constructor and a modeled thin-pointer cast.
     pod() {
       {
         echo '{'
+        echo 'let data = source.bytes();'
         sed -n "$1" "$reader" | sed \
           -e 's/mem::size_of::<T>()/WIDTH/g; s/mem::align_of::<T>()/ALIGN/g' \
-          -e 's/let ptr = data.as_ptr();/let ptr = base;/' \
-          -e 's/unsafe { \&\*ptr.cast() }/Operand { ptr: ptr as *const [u8; WIDTH], count: 1 }/' \
-          -e 's/unsafe { slice::from_raw_parts(ptr.cast(), count) }/Operand { ptr: ptr as *const [u8; WIDTH], count }/'
+          -e 's/let ptr = data.as_ptr();/let ptr = R::byte_base(source);/' \
+          -e 's/unsafe { \&\*ptr.cast() }/R::borrow_prefix::<WIDTH,ALIGN>(source, ptr as *const [u8; WIDTH], 1)/' \
+          -e 's/unsafe { slice::from_raw_parts(ptr.cast(), count) }/R::borrow_prefix::<WIDTH,ALIGN>(source, ptr as *const [u8; WIDTH], count)/'
         echo '}'
       } > "$out/$2.rs"
     }
@@ -141,6 +143,14 @@ let
   unixFileExt = pkgs.callPackage ./exact-read.nix { };
   nativeForward = pkgs.callPackage ./native-forward.nix { inherit vendor; };
   muslSrc = pkgs.applyPatches { inherit (pkgs.pkgsStatic.musl) src patches; };
+  muslStartup = pkgs.callPackage ./musl-startup.nix {
+    inherit src muslSrc;
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
+  preExec = pkgs.callPackage ./pre-exec.nix {
+    inherit vendor;
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   execTail = pkgs.callPackage ./process-runtime.nix {
     inherit muslSrc;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
@@ -239,9 +249,10 @@ in
   verus = pkgs.runCommand "tool-wrapper-verus-check" { nativeBuildInputs = [ verusRust ]; } ''
     cd ${src}
     OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} RUST_UNIX_FILE_EXT=${unixFileExt} \
-      RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUSTIX_FORWARD=${nativeForward} \
+      RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUST_PRE_EXEC=${preExec} RUSTIX_FORWARD=${nativeForward} \
+      MUSL_STARTUP=${muslStartup} \
       VERUS_USE_RUSTUP=0 \
-      ${verus}/verus --cfg pinned_archive --cfg pinned_elf --crate-type lib --edition 2024 --no-cheating proof/lib.rs
+      ${verus}/verus --cfg pinned_archive --cfg pinned_elf --cfg pinned_response --crate-type lib --edition 2024 --no-cheating proof/lib.rs
     touch "$out"
   '';
   kani =

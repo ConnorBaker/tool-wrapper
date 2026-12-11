@@ -25,6 +25,7 @@ mod borrowed {
     use vstd::prelude::*;
 
     #[cfg_attr(not(verus_keep_ghost), repr(transparent))]
+    #[derive(Clone, Copy)]
     pub(crate) struct Slice<'a> {
         bytes: &'a [u8],
         #[cfg(verus_keep_ghost)]
@@ -48,7 +49,7 @@ mod borrowed {
             Self { bytes }
         }
 
-        #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@))]
+        #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@, r.len() == self@.len()))]
         pub(crate) fn bytes(self) -> &'a [u8] {
             self.bytes
         }
@@ -157,10 +158,10 @@ impl Slot for std::cell::OnceCell<(u64, Vec<u8>)> {
 }
 
 verus! {
-    pub(crate) open spec fn retained<C:Slot>(cache:CacheView, at:u64, n:u64, part:Slice<'_>) -> bool {
+    pub(crate) open spec fn retained<C:Slot>(cache:CacheView, at:u64, n:u64, address:Option<int>) -> bool {
         exists|i:int| 0 <= i < cache.blocks.len() && misses(cache.keys(),i,at,n) &&
             covers(interval(#[trigger] cache.blocks[i]),at,n) &&
-            (n > 0 ==> part.address() == Some(C::allocation(&cache.blocks[i].1) + at - cache.blocks[i].0))
+            (n > 0 ==> address == Some(C::allocation(&cache.blocks[i].1) + at - cache.blocks[i].0))
     }
 
     pub(crate) open spec fn bound(address:(CellId,int), owner:Seq<CellId>) -> bool {
@@ -204,7 +205,7 @@ verus! {
         &&& after.owner == before.owner
         &&& after.image == before.image
         &&& (r matches Ok(part) ==> part@.len() == len && located(before.image,at as int,part@)
-                && retained::<C>(after,at,len,part))
+                && retained::<C>(after,at,len,part.address()))
         &&& if fetch {
             match r {
                 Ok(part) => error is None &&
@@ -256,7 +257,7 @@ pub(super) fn file_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<V
                     let i = iter.index();
                     assert(covers(state@@.keys()[i],at,len));
                     assert(!misses(before.keys(),before.blocks.len() as int,at,len));
-                    assert(retained::<C>(state@@,at,len,part));
+                    assert(retained::<C>(state@@,at,len,part.address()));
                 }
                 return Ok(part);
             }
@@ -286,7 +287,7 @@ pub(super) fn file_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<V
                         }
                         assert(misses(keys,i,at,len));
                         assert(interval(state@@.blocks[i]) == (at,len));
-                        assert(retained::<C>(state@@,at,len,part));
+                        assert(retained::<C>(state@@,at,len,part.address()));
                         assert(loaded(load,*old(io),*io,at,len,Ok(input)));
                         assert(part@ == input@);
                         assert(located(before.image,at as int,part@));

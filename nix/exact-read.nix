@@ -5,6 +5,9 @@ runCommand "rust-unix-exact-read" { } ''
   sha256sum --check <<'EOF'
   038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
   4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  sys/io/error/unix.rs
+  9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
+  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
+  ec6ce2e6327e05c7d9f202ad5a333cabec2d7b3afc37611ecdb988869d0955a0  ../../core/src/io/seek.rs
   6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
   7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  sys/fd/unix.rs
   EOF
@@ -46,6 +49,34 @@ runCommand "rust-unix-exact-read" { } ''
   }
   positioned '194,199p' 201 pread
   positioned '425,430p' 431 pwrite
+
+  # Retain the offset, whence, conversion and result branches. Bind the
+  # indirections for &File, the Unix File, and errno to proof receivers.
+  sed -n '1529p' fs.rs | sed 's/(\&\*self)\.seek/self.borrowed_seek/' > "$out/file_seek.rs"
+  sed -n '1461p' fs.rs | sed 's/self\.inner\.seek/self.unix_seek/' > "$out/borrowed_seek.rs"
+  { echo '{'; sed -n '78,79p' ../../core/src/io/seek.rs; echo '}'; } > "$out/seek_rewind.rs"
+  {
+    echo '{'
+    sed -n '1525,1533p' sys/fs/unix.rs | sed \
+      -e 's/off as i64/#[verifier::truncate] (off as i64)/' \
+      -e 's/let n = cvt(unsafe { lseek64(self.as_raw_fd(), pos as off64_t, whence) })?/let raw = kernel.lseek64(fd, pos, whence);\n        let n = include!(concat!(env!("RUST_UNIX_FILE_EXT"), "\/cvt.rs"))?/'
+    echo '}'
+  } > "$out/unix_seek.rs"
+  awk '/^impl read_budget::ReadSource for File \{/,/^}/' ${../src/files.rs} > "$TMPDIR/read_source"
+  awk '/^impl read_budget::RegularFiles for RegularInput \{/{ getline; print; exit; }' \
+    ${../src/files.rs} > "$TMPDIR/regular_file_type"
+  cd "$TMPDIR"
+  sha256sum --check <<'EOF'
+  192fcba60ccb563bbdceb23776f1e5f56a191353ab5825095a5eca02bc155197  read_source
+  64f1ee067929781fc4ccc9d3a95a9a3243002545ab7724c7a8a2dcd45e61f4ce  regular_file_type
+  EOF
+  sed -n '5p' read_source > "$out/response_seek_end.rs"
+  sed -n '9p' read_source | sed 's/Seek::rewind(self)/self.default_rewind()/' > "$out/response_rewind.rs"
+  {
+    echo '{'
+    sed -n '13,15p' read_source | sed 's/self\.take(limit)\.read_to_end(\&mut bytes)/self.inner.read_to_end_capped(limit, \&mut bytes)/'
+    echo '}'
+  } > "$out/response_read_capped.rs"
 
   # Extract both local functions too. Bind the allocator and the exact-read
   # method to their proof receivers and give the error constructors names.

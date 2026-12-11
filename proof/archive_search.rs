@@ -14,6 +14,9 @@ mod neon;
 #[path = "archive_x86.rs"]
 mod dense;
 
+#[path = "archive_x86_features.rs"]
+mod std_features;
+
 verus! {
 
 pub(super) open(super) spec fn hit(s:Seq<u8>, i:int, a:u8, b:u8) -> bool { s[i] == a || s[i] == b }
@@ -489,8 +492,12 @@ fn avx2_two<S:Vector,A:Vector>(s:&[u8], low:usize, n1:u8, n2:u8) -> (r:Option<us
 #[derive(Clone, Copy)]
 enum X86 { Detect, Avx2, Sse2, Portable }
 
-fn avx2_available(sse2:bool, compiled_avx2:bool, std:bool, reported_avx2:bool) -> (r:bool)
-    ensures r == (sse2 && (compiled_avx2 || std && reported_avx2)),
+fn avx2_available<F:Publication<u64>,I:std_features::Cpu>(
+    features:&mut F, cpu:&I, sse2:bool, compiled_avx2:bool, std:bool,
+) -> (r:bool)
+    requires std_features::valid(old(features),std_features::avx2(cpu,false)),
+    ensures std_features::valid(final(features),std_features::avx2(cpu,false)),
+        r == (sse2 && (compiled_avx2 || std && std_features::avx2(cpu,false))),
 {
     include!(concat!(env!("MEMCHR_SEARCH"),"/x86_avx2_available.rs"))
 }
@@ -509,8 +516,20 @@ spec fn selected(sse2:bool, avx2:bool) -> X86 {
 
 // The history records the values of a single static cell. An atomic load
 // can observe any publication in that history, including the detector.
-trait DispatchCache: Sized {
-    spec fn history(&self) -> Seq<*mut ()>;
+trait Publication<T:Copy>: Sized {
+    spec fn history(&self) -> Seq<T>;
+
+    fn new(value:T) -> (r:Self)
+        ensures r.history() == seq![value];
+
+    fn load(&self) -> (r:T)
+        ensures self.history().contains(r);
+
+    fn store(&mut self, value:T)
+        ensures final(self).history() == old(self).history().push(value);
+}
+
+trait DispatchCache: Publication<*mut ()> {
     spec fn symbol(value:*mut ()) -> Option<X86>;
 
     fn erase(target:X86) -> (r:*mut ())
@@ -519,15 +538,6 @@ trait DispatchCache: Sized {
     fn restore(value:*mut ()) -> (r:X86)
         requires Self::symbol(value).is_some(),
         ensures Self::symbol(value) == Some(r);
-
-    fn new(value:*mut ()) -> (r:Self)
-        ensures r.history() == seq![value];
-
-    fn load(&self) -> (r:*mut ())
-        ensures self.history().contains(r);
-
-    fn store(&mut self, value:*mut ())
-        ensures final(self).history() == old(self).history().push(value);
 }
 
 spec fn dispatch_cache<C:DispatchCache>(cache:&C, chosen:X86) -> bool {
@@ -588,20 +598,21 @@ fn x86_two<S:Vector,A:Vector>(s:&[u8], low:usize, chosen:X86, n1:u8, n2:u8) -> (
 
 
 
-fn x86_forward<C:DispatchCache,S:dense::Instructions<16>,A:dense::Instructions<32>>(
-    cache:&mut C, s:&[u8], low:usize, sse2:bool, compiled_avx2:bool, std:bool, reported_avx2:bool,
+fn x86_forward<C:DispatchCache,F:Publication<u64>,I:std_features::Cpu,S:dense::Instructions<16>,A:dense::Instructions<32>>(
+    cache:&mut C, features:&mut F, cpu:&I, s:&[u8], low:usize, sse2:bool, compiled_avx2:bool, std:bool,
     n1:u8, n2:Option<u8>,
 ) -> (r:Option<usize>)
-    requires low < 32,
-        dispatch_cache(old(cache),selected(sse2, sse2 && (compiled_avx2 || std && reported_avx2))),
-    ensures dispatch_cache(final(cache),selected(sse2, sse2 && (compiled_avx2 || std && reported_avx2))),
+    requires low < 32, std_features::valid(old(features),std_features::avx2(cpu,false)),
+        dispatch_cache(old(cache),selected(sse2, sse2 && (compiled_avx2 || std && std_features::avx2(cpu,false)))),
+    ensures std_features::valid(final(features),std_features::avx2(cpu,false)),
+        dispatch_cache(final(cache),selected(sse2, sse2 && (compiled_avx2 || std && std_features::avx2(cpu,false)))),
         first(s@,0,s.len() as int,n1,n2.unwrap_or(n1),r),
 {
-    let ghost chosen = selected(sse2, sse2 && (compiled_avx2 || std && reported_avx2));
+    let ghost chosen = selected(sse2, sse2 && (compiled_avx2 || std && std_features::avx2(cpu,false)));
     let seen = x86_observe(cache,Ghost(chosen));
     let target = match seen {
         X86::Detect => {
-            let avx2 = avx2_available(sse2,compiled_avx2,std,reported_avx2);
+            let avx2 = avx2_available(features,cpu,sse2,compiled_avx2,std);
             x86_publish(cache,sse2,avx2)
         },
         chosen => chosen,

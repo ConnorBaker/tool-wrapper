@@ -1,4 +1,8 @@
-{ runCommand, vendor }:
+{
+  runCommand,
+  rustPlatform,
+  vendor,
+}:
 runCommand "memchr-2.8.3-search" { } ''
   reader=${vendor}/memchr-2.8.3/src/arch/generic/memchr.rs
   echo "ee2a77afcbf506655e352eb3cd42451a70cc2c39e3da487b2985638bc09ced3e  $reader" | sha256sum --check
@@ -174,7 +178,7 @@ runCommand "memchr-2.8.3-search" { } ''
     -e 's/#\[cfg(not(target_feature = "sse2"))\]/if !sse2/; s/#\[cfg(target_feature = "sse2")\]/else/' \
     -e 's/#\[cfg(target_feature = "avx2")\]/if compiled_avx2/; s/#\[cfg(not(target_feature = "avx2"))\]/else/' \
     -e 's/#\[cfg(feature = "std")\]/if std/; s/#\[cfg(not(feature = "std"))\]/else/' \
-    -e 's/std::is_x86_feature_detected!("avx2")/reported_avx2/'; echo '}'; } > "$out/x86_avx2_available.rs"
+    -e 's/std::is_x86_feature_detected!("avx2")/std_features::reported(features,cpu,false)/'; echo '}'; } > "$out/x86_avx2_available.rs"
   { echo '{'; sed -n '115,116p;121,124p;126p;128,129p;131,132p;134,136p' "$x86/memchr.rs" | sed \
     -e 's/#\[cfg(not(target_feature = "sse2"))\]/if !sse2/; s/#\[cfg(target_feature = "sse2")\]/else/' \
     -e 's/avx2::memchr::.*::is_available()/avx2/; s/sse2::memchr::.*::is_available()/sse2/' \
@@ -254,5 +258,67 @@ runCommand "memchr-2.8.3-search" { } ''
   sed -n '147p' "$vector" > "$out/x86_mask_any.rs"
   sed -n '162s/SensibleMoveMask(\(.*\))/\1/p' "$vector" > "$out/x86_mask_or.rs"
   sed -n '178p' "$vector" > "$out/x86_mask_first.rs"
+
+  # The build's Rust standard library selects this detector for native x86_64.
+  cd ${rustPlatform.rustLibSrc}
+  sha256sum --check <<'EOF'
+  2dbf2cd3b78c1b72e5e3ae211f886dd791c3a10cb9ded9fc722552deeef40ae0  std/Cargo.toml
+  7b423313a62c47d7de24f18017bf2e9e5e999ca3f9c8baf8ea25689acf5070d3  std/src/lib.rs
+  7e42961094ca6980d4852bb5b38350ac505542df04d71a66d86b4f3ff72dd72f  std_detect/Cargo.toml
+  da6089bd029529acef6e6db3335092a475aa92a845b2a979b02ee63e9b1f889f  std_detect/src/detect/os/x86.rs
+  3a453f3cef5b97a92cf9eb06315f277b6e3d30c3e16723f1e462b92697011a26  std_detect/src/detect/arch/x86.rs
+  3773a5030c09f33b3215d0f88562a58ae3e204d7fed716b94ad4d7223946b0f9  std_detect/src/detect/cache.rs
+  41624a9ec6b6af7a5ffd058a5a18d716fecc1b79175d520caa1fe892e1b32ae8  std_detect/src/detect/mod.rs
+  47c40e1f63e6afb5349a0092628115a18b08d7512d29258cb84ee82e30ffb888  std_detect/src/detect/macros.rs
+  b6f801234a4653952d9b53ba82c9edfd9c8d0e15fba4ed8791800d70d2d81a61  std_detect/src/detect/bit.rs
+  EOF
+  expect_source std/src/lib.rs 732 'pub use std_detect::is_x86_feature_detected;'
+  cd std_detect/src/detect
+  expect_source os/x86.rs 28 'let mut value = cache::Initializer::default();'
+  expect_source os/x86.rs 45 'let vendor_id: [[u8; 4]; 3] = [ebx.to_ne_bytes(), edx.to_ne_bytes(), ecx.to_ne_bytes()];'
+  expect_source os/x86.rs 46 'let vendor_id: [u8; 12] = unsafe { mem::transmute(vendor_id) };'
+  expect_source mod.rs 45 'any(target_arch = "x86", target_arch = "x86_64") => {'
+  expect_source mod.rs 47 '#[path = "os/x86.rs"]'
+  expect_source mod.rs 90 'cache::test(x as u32)'
+  expect_source macros.rs 198 '$crate::detect::check_for($crate::detect::Feature::$feature)'
+  expect_source arch/x86.rs 156 '@FEATURE: #[stable(feature = "simd_x86", since = "1.27.0")] avx2: "avx2";'
+  { echo 'verus! { #[allow(non_upper_case_globals)] impl Feature {'
+    sed -En 's/^[[:space:]]*@FEATURE: #\[.*\] ([a-z0-9_]+):.*/\1/p' arch/x86.rs |
+      awk '{print "const " $1 ": u32 = " NR-1 ";"}'
+    echo '} }'
+  } > "$out/std_features.rs"
+  { echo '{'
+    sed -n '28,334p' os/x86.rs | sed -E '
+      1s/cache::Initializer::default\(\)/Initializer(0)/;
+      /let mut enable = \|r, rb, f\|/,+6d;
+      /let vendor_id: \[\[u8; 4\]; 3\]/d;
+      s/let vendor_id: \[u8; 12\] = unsafe \{ mem::transmute\(vendor_id\) \}/let vendor_id = cpu.vendor(ebx, ecx, edx)/;
+      s/\*b"AuthenticAMD"/0/; s/\*b"HygonGenuine"/1/; s/\*b"GenuineIntel"/2/;
+      s/cfg!\(target_env = "sgx"\)/sgx/;
+      s/__cpuid_count\(/cpu.cpuid(/g; s/__cpuid\(([^)]*)\)/cpu.cpuid(\1, 0)/g;
+      s/unsafe \{ _xgetbv\(([0-9]+)\) \}/cpu.xgetbv(\1)/;
+      s/bit::test\(/test_cpu_bit(/; s/proc_info_ecx as usize/proc_info_ecx as u64/g; s/extended_features_ecx as usize/extended_features_ecx as u64/g; s/enable\(/enable(\&mut value, /'
+    echo '}'
+  } > "$out/std_detect.rs"
+  { echo '{'; sed -n '93,97p' os/x86.rs | sed 's/bit::test/test_cpu_bit/; s/r as usize/r as u64/'; echo '}'; } > "$out/std_enable.rs"
+  sed -n '8s/1 <</1u64 <</p' bit.rs > "$out/std_cpu_bit.rs"
+  sed -n '11p' cache.rs > "$out/std_set.rs"
+  sed -n '17p' cache.rs > "$out/std_test.rs"
+  sed -n '23p' cache.rs > "$out/std_unset.rs"
+  sed -n '78s/core::mem::size_of::<usize>()/8/p' cache.rs | sed -E 's/^[^=]*= (.*);/\1/' > "$out/std_cell_capacity.rs"
+  sed -n '79s/Cache::CAPACITY/CAPACITY/; 79s/: usize/: u64/p' cache.rs | sed -E 's/^[^=]*= (.*);/\1/; s/1 <</1u64 <</' > "$out/std_cell_mask.rs"
+  sed -n '80s/Cache::CAPACITY/CAPACITY/; 80s/1usize/1u64/; 80s/: usize/: u64/p' cache.rs | sed -E 's/^[^=]*= (.*);/\1/' > "$out/std_cell_flag.rs"
+  sed -n '85s/.*AtomicUsize::new(\(.*\)))/C::new(\1)/p' cache.rs > "$out/std_cell_new.rs"
+  { echo '{'; sed -n '91,92p' cache.rs | sed 's/self.0.load(Ordering::Relaxed)/cache.load()/'
+    echo '}'; } > "$out/std_cell_read.rs"
+  sed -n '99s/self.0.store(\(.*\), Ordering::Relaxed);/\1/p' cache.rs | sed 's/Cache::INITIALIZED_BIT/INITIALIZED_BIT/' > "$out/std_cell_write.rs"
+  sed -n '162s/.*CACHE\[0\].initialize(\(.*\));/\1/p' cache.rs | sed 's/usize/u64/; s/Cache::MASK/mask/' > "$out/std_cell_payload.rs"
+  { echo '{'; sed -n '195,201p' cache.rs | sed 's/Cache::CAPACITY/CAPACITY/g'
+    echo '(relative_bit, idx)'; echo '}'; } > "$out/std_cell_index.rs"
+  expect_source cache.rs 65 'static CACHE: [Cache; 3] = [Cache::uninitialized(), Cache::uninitialized(), Cache::uninitialized()];'
+  expect_source cache.rs 154 'do_initialize(value);'
+  expect_source cache.rs 155 'value'
+  expect_source cache.rs 178 'initialize(super::os::detect_features())'
+  expect_source cache.rs 202 'CACHE[idx].test(relative_bit).unwrap_or_else(|| detect_and_initialize().test(bit))'
 
 ''
