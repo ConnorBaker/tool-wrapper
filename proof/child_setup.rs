@@ -75,11 +75,11 @@ pub(super) open spec fn effects<
     }
 }
 
-pub(super) open spec fn admissible<F: native_pipes::ForkChild,G: native_group::Child>(
-    input: Inputs, fds: &F, group: &G,
+pub(super) open spec fn admissible<G: native_group::Child>(
+    input: Inputs, table: DescriptorTable, group: &G,
 ) -> bool {
     &&& native_pipes::prepared_fork(input.command,input.config.ours@,*input.config.child)
-    &&& guarded(input.config.original@,fds.table())
+    &&& guarded(input.config.original@,table)
     &&& (input.config.cwd matches Some(path) ==> !supervised_command::nul(path@))
     &&& group.pid() > 0
     &&& (input.command.pgroup matches Some(pgid) && pgid >= 0)
@@ -92,7 +92,7 @@ pub(super) fn prepare<
 >(
     input: Inputs, child: &mut C, ids: &mut I, group: &mut G,
 ) -> (r: Result<(),i32>)
-    requires admissible(input,old(child),old(group)),
+    requires admissible(input,old(child).table(),old(group)),
     ensures native_pipes::same_high(old(child).table(),final(child).table()),
         prepared(input,old(child),final(child),old(ids),final(ids),old(group),final(group),r),
 {
@@ -152,7 +152,7 @@ pub(super) fn do_exec<
     input: Inputs, tail: supervised_command::Dispatch, child: &mut C,
     ids: &mut I, group: &mut G, pipe: &mut P,
 ) -> (r: Result<(),i32>)
-    requires admissible(input,old(child),old(group)), tail.command == input.command,
+    requires admissible(input,old(child).table(),old(group)), tail.command == input.command,
         crate::execvp::live_arguments(tail.program@,crate::execvp::argv_words(tail.argv)),
         !(old(pipe).errno_state() is Pending), old(pipe).image().1 != libc::SIG_ERR,
     ensures r is Ok ==> supervised_command::successful_replacement(final(child),tail.argv@),

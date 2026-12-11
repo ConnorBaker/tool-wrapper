@@ -1,6 +1,6 @@
 //! Refine the private Linux channel used by Rust's ordinary supervised fork.
 
-use crate::inheritance::DescriptorTable;
+use crate::inheritance::{DescriptorTable, Table};
 #[cfg(pinned_response)]
 use crate::native_pipes::native_parent;
 use crate::pre_exec::{
@@ -53,33 +53,33 @@ macro_rules! finish_wait {
     };
 }
 
-const EINTR: i32 = 4;
+pub(super) const EINTR: i32 = 4;
 const AF_UNIX: i32 = 1;
 const SOCK_SEQPACKET: i32 = 5;
 const SOCK_CLOEXEC: i32 = 0x80000;
 
 verus! {
 
-enum Event {
+pub(super) enum Event {
     SocketPair(i32,i32,i32,Result<(i32,i32),i32>),
-    Fork(Result<i32,i32>),
+    Fork(Result<i32,i32>,Option<ForkOrigin>),
     Close(i32),
     Receive(i32,i32,Result<usize,i32>,Option<Seq<u8>>),
     Wait(i32,i32,Result<i32,i32>,Option<i32>),
     Send(i32,Seq<u8>,Result<usize,i32>),
 }
 
-enum Fault { Footer, Read(i32), Short, Wait(i32) }
+pub(super) enum Fault { Footer, Read(i32), Short, Wait(i32) }
 
-enum Outcome { Admit(i32), Error(i32), Panic(Fault) }
+pub(super) enum Outcome { Admit(i32), Error(i32), Panic(Fault) }
 
 enum ChildEnd { Exit(i32), Abort }
 
-spec fn payload(reply: Result<usize,i32>, bytes: Seq<u8>) -> Option<Seq<u8>> {
+pub(super) closed spec fn payload(reply: Result<usize,i32>, bytes: Seq<u8>) -> Option<Seq<u8>> {
     match reply { Ok(n) if n > 0 => Some(bytes.take(n as int)), _ => None }
 }
 
-spec fn received(reply: Result<i32,i32>, word: i32) -> Option<i32> {
+pub(super) closed spec fn received(reply: Result<i32,i32>, word: i32) -> Option<i32> {
     if reply is Ok { Some(word) } else { None }
 }
 
@@ -91,7 +91,7 @@ spec fn pair_at(table: DescriptorTable, input: i32, output: i32) -> bool {
     &&& table[input as u32].close_on_exec && table[output as u32].close_on_exec
 }
 
-spec fn added_pair(before: DescriptorTable, after: DescriptorTable,
+pub(super) closed spec fn added_pair(before: DescriptorTable, after: DescriptorTable,
     flags: i32, r: Result<(i32,i32),i32>) -> bool
 {
     match r {
@@ -113,32 +113,58 @@ spec fn added_pair(before: DescriptorTable, after: DescriptorTable,
     }
 }
 
-trait Linux {
+// The success branches of one kernel fork identify the same newborn
+// process. PID remains the actual libc return on the parent branch.
+pub(super) type Birth = (int,i32);
+
+pub(super) type ForkOrigin = (Birth,native_pipes::ForkFields,DescriptorTable);
+
+pub(super) enum Perspective { Parent, Child }
+
+pub(super) closed spec fn observed_fork(view: Perspective, reply: Result<i32,i32>, birth: Option<Birth>) -> bool {
+    match (view,reply,birth) {
+        (Perspective::Parent,Ok(pid),Some((_,newborn))) => pid > 0 && newborn == pid,
+        (Perspective::Parent,Err(_),None) => true,
+        (Perspective::Child,Ok(0),Some((_,newborn))) => newborn > 0,
+        _ => false,
+    }
+}
+
+pub(super) trait Linux: Table {
+    type History;
+    spec fn pipe_history(&self) -> Self::History;
     spec fn trace(&self) -> Seq<Event>;
-    spec fn table(&self) -> DescriptorTable;
     spec fn recv_interrupts(&self) -> nat;
     spec fn wait_interrupts(&self) -> nat;
 
     fn raw_socketpair(&mut self,family: i32, flags: i32, protocol: i32)
         -> (r: Result<(i32,i32),i32>)
-        ensures final(self).trace() == old(self).trace().push(
+        ensures final(self).pipe_history() == old(self).pipe_history(),
+            final(self).trace() == old(self).trace().push(
             Event::SocketPair(family,flags,protocol,r)),
             added_pair(old(self).table(),final(self).table(),flags,r);
 
     // The positive return names the single child with the same descriptor
     // descriptions. The other return belongs to that child's isolated table.
-    fn raw_fork(&mut self) -> (r: Result<i32,i32>)
-        ensures final(self).trace() == old(self).trace().push(Event::Fork(r)),
-            final(self).table() == old(self).table(),
-            r matches Ok(pid) ==> pid >= 0;
+    fn raw_fork(&mut self, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>) -> (r: Result<i32,i32>)
+        ensures final(self).pipe_history() == old(self).pipe_history(),
+            ({
+                let origin = final(self).trace().last()->Fork_1;
+                &&& final(self).trace() == old(self).trace().push(Event::Fork(r,origin))
+                &&& observed_fork(view@,r,match origin { Some(fields) => Some(fields.0), None => None })
+                &&& origin matches Some(fields) ==> fields.1 == command@ && fields.2 == old(self).table()
+            }),
+            final(self).table() == old(self).table();
 
     fn release(&mut self,fd: i32)
         requires fd >= 0, old(self).table().contains_key(fd as u32),
-        ensures final(self).trace() == old(self).trace().push(Event::Close(fd)),
+        ensures final(self).pipe_history() == old(self).pipe_history(),
+            final(self).trace() == old(self).trace().push(Event::Close(fd)),
             final(self).table() == old(self).table().remove(fd as u32);
 
     fn recv(&mut self,fd: i32, bytes: &mut [u8;8], flags: i32) -> (r: Result<usize,i32>)
-        ensures final(self).trace() == old(self).trace().push(
+        ensures final(self).pipe_history() == old(self).pipe_history(),
+            final(self).trace() == old(self).trace().push(
             Event::Receive(fd,flags,r,payload(r,final(bytes)@))),
             final(self).table() == old(self).table(),
             r matches Ok(n) ==> n <= 8,
@@ -146,7 +172,8 @@ trait Linux {
 
     fn waitpid(&mut self,pid: i32,status: &mut i32,flags: i32) -> (r: Result<i32,i32>)
         requires pid > 0, flags == 0,
-        ensures final(self).trace() == old(self).trace().push(
+        ensures final(self).pipe_history() == old(self).pipe_history(),
+            final(self).trace() == old(self).trace().push(
             Event::Wait(pid,flags,r,received(r,*final(status)))),
             final(self).table() == old(self).table(),
             r matches Ok(observed) ==> observed == pid,
@@ -154,7 +181,8 @@ trait Linux {
 
     fn write(&mut self,fd: i32,bytes: &[u8;8]) -> (r: Result<usize,i32>)
         requires fd >= 0, old(self).table().contains_key(fd as u32),
-        ensures final(self).trace() == old(self).trace().push(Event::Send(fd,bytes@,r)),
+        ensures final(self).pipe_history() == old(self).pipe_history(),
+            final(self).trace() == old(self).trace().push(Event::Send(fd,bytes@,r)),
             final(self).table() == old(self).table(),
             r matches Ok(n) ==> n == 8;
 }
@@ -198,7 +226,8 @@ spec fn same_wait<K: Linux>(io: &K, start: Seq<Event>, pid: i32, flags: i32) -> 
 }
 
 fn socketpair<K: Linux>(io: &mut K, fam: i32, ty: i32) -> (r: Result<(i32,i32),i32>)
-    ensures final(io).trace() == old(io).trace().push(
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        final(io).trace() == old(io).trace().push(
         Event::SocketPair(fam,ty|SOCK_CLOEXEC,0,r)),
         added_pair(old(io).table(),final(io).table(),ty|SOCK_CLOEXEC,r),
 {
@@ -206,7 +235,8 @@ fn socketpair<K: Linux>(io: &mut K, fam: i32, ty: i32) -> (r: Result<(i32,i32),i
 }
 
 fn allocate<K: Linux>(io: &mut K) -> (r: Result<(i32,i32),i32>)
-    ensures final(io).trace() == old(io).trace().push(
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        final(io).trace() == old(io).trace().push(
         Event::SocketPair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,r)),
         added_pair(old(io).table(),final(io).table(),SOCK_SEQPACKET|SOCK_CLOEXEC,r),
         r matches Ok((input,output)) ==> pair_at(final(io).table(),input,output),
@@ -216,16 +246,22 @@ fn allocate<K: Linux>(io: &mut K) -> (r: Result<(i32,i32),i32>)
     reply
 }
 
-fn fork<K: Linux>(io: &mut K) -> (r: Result<i32,i32>)
-    ensures final(io).trace() == old(io).trace().push(Event::Fork(r)),
+fn fork<K: Linux>(io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>) -> (r: Result<i32,i32>)
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        ({
+            let origin = final(io).trace().last()->Fork_1;
+            &&& final(io).trace() == old(io).trace().push(Event::Fork(r,origin))
+            &&& observed_fork(view@,r,match origin { Some(fields) => Some(fields.0), None => None })
+            &&& origin matches Some(fields) ==> fields.1 == command@ && fields.2 == old(io).table()
+        }),
         final(io).table() == old(io).table(),
-        r matches Ok(pid) ==> pid >= 0,
 {
     pinned!("fork")
 }
 
 fn read<K: Linux>(io: &mut K, input: i32, bytes: &mut [u8;8]) -> (r: Result<usize,i32>)
-    ensures final(io).table() == old(io).table(),
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        final(io).table() == old(io).table(),
         completed(final(io).trace(),old(io).trace(),Event::Receive(input,0,Err(EINTR),None),
             Event::Receive(input,0,r,payload(r,final(bytes)@))),
 {
@@ -236,7 +272,8 @@ fn read<K: Linux>(io: &mut K, input: i32, bytes: &mut [u8;8]) -> (r: Result<usiz
 fn wait_retry<K: Linux>(io: &mut K,pid: i32,status: &mut i32,flags: i32)
     -> (r: Result<i32,i32>)
     requires pid > 0, flags == 0,
-    ensures final(io).table() == old(io).table(),
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        final(io).table() == old(io).table(),
         completed(final(io).trace(),old(io).trace(),Event::Wait(pid,flags,Err(EINTR),None),
             Event::Wait(pid,flags,r,received(r,*final(status)))),
         r matches Ok(observed) ==> observed == pid,
@@ -252,7 +289,8 @@ spec fn reaped(trace: Seq<Event>,start: Seq<Event>,pid: i32,reply: Result<i32,i3
 
 fn reap<K: Linux>(io: &mut K,pid: i32) -> (r: Result<i32,i32>)
     requires pid > 0,
-    ensures final(io).table() == old(io).table(), reaped(final(io).trace(),old(io).trace(),pid,r),
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        final(io).table() == old(io).table(), reaped(final(io).trace(),old(io).trace(),pid,r),
 {
     pinned!("wait")
 }
@@ -291,7 +329,8 @@ spec fn observed(reply: Result<usize,i32>, bytes: Seq<u8>, pid: i32,
 fn resolve<K: Linux>(io: &mut K,pid: i32,read: Result<usize,i32>,bytes: &[u8;8])
     -> (outcome: Outcome)
     requires pid > 0, read != Err(EINTR),
-    ensures final(io).table() == old(io).table(),
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        final(io).table() == old(io).table(),
         if needs_wait(read,bytes@) {
             exists|w: Result<i32,i32>| #[trigger] reaped(final(io).trace(),old(io).trace(),pid,w)
                 && outcome == observed(read,bytes@,pid,Some(w))
@@ -304,7 +343,8 @@ fn resolve<K: Linux>(io: &mut K,pid: i32,read: Result<usize,i32>,bytes: &[u8;8])
 
 fn send_error<K: Linux>(io: &mut K, output: i32, raw: Option<i32>) -> (end: ChildEnd)
     requires output >= 0, old(io).table().contains_key(output as u32),
-    ensures final(io).table() == old(io).table(),
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        final(io).table() == old(io).table(),
         final(io).trace().len() == old(io).trace().len() + 1,
         old(io).trace().is_prefix_of(final(io).trace()),
         final(io).trace().last() matches Event::Send(fd, bytes, reply)
@@ -375,6 +415,9 @@ spec fn terminal_writer(trace: Seq<Event>, before: Seq<Event>, output: i32,
     }
 }
 
+#[cfg(pinned_response)]
+type ChildTransfer<C> = Result<Ghost<(C,native_pipes::Command,Seq<supervised_command::Effect>)>,ChildEnd>;
+
 // Split the pinned Rust closure loop at its registered last slot. The
 // invocation receipt ties its group, all preceding slots, and the supervisor
 // capture to the command that prepared stdio and will transfer the image.
@@ -392,8 +435,8 @@ fn supervised_child_command<
     ids: &mut I, mut directory: C, group: &mut G, pipe: &mut P,
     setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
     death: &mut D, signals: &mut S,
-) -> (end: Result<Ghost<(C,native_pipes::Command,Seq<supervised_command::Effect>)>,ChildEnd>)
-    requires child_setup::admissible(child_setup::Inputs { command: &command, config },&directory,old(group)),
+) -> (end: ChildTransfer<C>)
+    requires child_setup::admissible(child_setup::Inputs { command: &command, config },directory.table(),old(group)),
         fork@ == command.fork_fields(),
         crate::execvp::live_arguments(program@,crate::execvp::argv_words(argv)),
         command.hooks@.len() > 0,
@@ -554,7 +597,8 @@ proof fn prove_report_prefix(start: Seq<Event>, trace: Seq<Event>,
 
 fn parent_close<K: Linux>(io: &mut K, output: i32)
     requires output >= 0, old(io).table().contains_key(output as u32),
-    ensures final(io).trace() == old(io).trace().push(Event::Close(output)),
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        final(io).trace() == old(io).trace().push(Event::Close(output)),
         final(io).table() == old(io).table().remove(output as u32),
 {
     pinned!("parent-close");
@@ -562,7 +606,8 @@ fn parent_close<K: Linux>(io: &mut K, output: i32)
 
 fn child_close<K: Linux>(io: &mut K, input: i32)
     requires input >= 0, old(io).table().contains_key(input as u32),
-    ensures final(io).trace() == old(io).trace().push(Event::Close(input)),
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        final(io).trace() == old(io).trace().push(Event::Close(input)),
         final(io).table() == old(io).table().remove(input as u32),
 {
     pinned!("child-close");
@@ -571,7 +616,8 @@ fn child_close<K: Linux>(io: &mut K, input: i32)
 fn parent_channel<K: Linux>(io: &mut K,input: i32,output: i32,pid: i32)
     -> (result: Outcome)
     requires pair_at(old(io).table(),input,output), pid > 0,
-    ensures report(old(io).trace(),final(io).trace(),input,output,pid,result),
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        report(old(io).trace(),final(io).trace(),input,output,pid,result),
         result is Admit ==> result == Outcome::Admit(pid),
         final(io).table() == if result is Panic { old(io).table().remove(output as u32) }
             else { old(io).table().remove(output as u32).remove(input as u32) },
@@ -609,7 +655,8 @@ fn parent_channel<K: Linux>(io: &mut K,input: i32,output: i32,pid: i32)
 
 fn drop_pair<K: Linux>(io: &mut K,input: i32,output: i32)
     requires pair_at(old(io).table(),input,output),
-    ensures final(io).table() == old(io).table().remove(output as u32).remove(input as u32),
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        final(io).table() == old(io).table().remove(output as u32).remove(input as u32),
         final(io).trace() == old(io).trace().push(Event::Close(output)).push(Event::Close(input)),
 {
     io.release(output);
@@ -623,9 +670,9 @@ proof fn unpair(before: DescriptorTable, after: DescriptorTable, input: i32,outp
     assert(after.remove(output as u32).remove(input as u32) =~= before);
 }
 
-enum LaunchSide { Parent(Outcome), Child { output: i32 } }
+pub(super) enum LaunchSide { Parent(Outcome), Child { output: i32 } }
 
-spec fn launch_trace(start: Seq<Event>, trace: Seq<Event>, side: LaunchSide) -> bool {
+pub(super) closed spec fn launch_trace(start: Seq<Event>, trace: Seq<Event>, side: LaunchSide) -> bool {
     let next = start.len() as int;
     &&& start.is_prefix_of(trace)
     &&& trace.len() > next
@@ -637,14 +684,14 @@ spec fn launch_trace(start: Seq<Event>, trace: Seq<Event>, side: LaunchSide) -> 
             &&& input >= 3 && output >= 3
             &&& trace.len() > next + 1
             &&& match trace[next + 1] {
-                Event::Fork(Err(e)) => side == LaunchSide::Parent(Outcome::Error(e))
-                    && trace == paired.push(Event::Fork(Err(e)))
+                Event::Fork(Err(e),None) => side == LaunchSide::Parent(Outcome::Error(e))
+                    && trace == paired.push(Event::Fork(Err(e),None))
                         .push(Event::Close(output)).push(Event::Close(input)),
-                Event::Fork(Ok(0)) => side == LaunchSide::Child { output }
-                    && trace == paired.push(Event::Fork(Ok(0))).push(Event::Close(input)),
-                Event::Fork(Ok(pid)) => pid > 0
+                Event::Fork(Ok(0),origin) => side == LaunchSide::Child { output }
+                    && trace == paired.push(Event::Fork(Ok(0),origin)).push(Event::Close(input)),
+                Event::Fork(Ok(pid),origin) => pid > 0
                     && (side matches LaunchSide::Parent(reply)
-                        && report(paired.push(Event::Fork(Ok(pid))),trace,input,output,pid,reply)),
+                        && report(paired.push(Event::Fork(Ok(pid),origin)),trace,input,output,pid,reply)),
                 _ => false,
             }
         },
@@ -658,10 +705,35 @@ fn in_child(pid: i32) -> (r: bool)
     pinned!("child-branch")
 }
 
-fn ordinary_fork<K: Linux>(io: &mut K) -> (side: LaunchSide)
+pub(super) open spec fn channel_origin(start: Seq<Event>, trace: Seq<Event>) -> Option<ForkOrigin> {
+    if trace.len() >= start.len() + 2 {
+        match trace[start.len() as int + 1] { Event::Fork(_,origin) => origin, _ => None }
+    } else { None }
+}
+
+pub(super) open spec fn channel_birth(start: Seq<Event>, trace: Seq<Event>) -> Option<Birth> {
+    match channel_origin(start,trace) { Some(origin) => Some(origin.0), None => None }
+}
+
+pub(super) open spec fn channel_endpoints(start: Seq<Event>, trace: Seq<Event>) -> Option<(i32,i32)> {
+    if trace.len() > start.len() {
+        match trace[start.len() as int] { Event::SocketPair(_,_,_,Ok(pair)) => Some(pair), _ => None }
+    } else { None }
+}
+
+pub(super) fn ordinary_fork<K: Linux>(
+    io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>,
+) -> (side: LaunchSide)
     requires reserved_stdio(old(io).table(),3),
     ensures
+        final(io).pipe_history() == old(io).pipe_history(),
         launch_trace(old(io).trace(),final(io).trace(),side),
+        view@ is Parent ==> side is Parent,
+        channel_origin(old(io).trace(),final(io).trace()) matches Some(origin) ==> origin.1 == command@,
+        view@ is Child && side is Parent ==> (side matches LaunchSide::Parent(Outcome::Error(_))
+            && channel_endpoints(old(io).trace(),final(io).trace()) is None),
+        side matches LaunchSide::Parent(Outcome::Admit(pid)) ==>
+            channel_birth(old(io).trace(),final(io).trace()) matches Some((_,child)) && pid > 0 && child == pid,
         side matches LaunchSide::Parent(result) && !(result is Panic) ==>
             final(io).table() == old(io).table(),
         side matches LaunchSide::Child { output } ==>
@@ -669,7 +741,14 @@ fn ordinary_fork<K: Linux>(io: &mut K) -> (side: LaunchSide)
                 && final(io).table()[output as u32].close_on_exec
                 && !old(io).table().contains_key(output as u32)
                 && final(io).table() == old(io).table().insert(output as u32,final(io).table()[output as u32])
-                && final(io).table().remove(output as u32) == old(io).table(),
+                && final(io).table().remove(output as u32) == old(io).table()
+                && (channel_birth(old(io).trace(),final(io).trace()) matches Some((_,child)) && child > 0)
+                && match (channel_endpoints(old(io).trace(),final(io).trace()),
+                          channel_origin(old(io).trace(),final(io).trace())) {
+                    (Some((input,writer)),Some(origin)) => writer == output && input >= 3
+                        && input != output && final(io).table() == origin.2.remove(input as u32),
+                    _ => false,
+                },
 {
     let ghost before = io.table();
     let ghost start = io.trace();
@@ -683,7 +762,7 @@ fn ordinary_fork<K: Linux>(io: &mut K) -> (side: LaunchSide)
         if output < 3 { assert(before.contains_key(output as u32)); }
         assert(input >= 3 && output >= 3);
     }
-    let pid = match fork(io) {
+    let pid = match fork(io,view,command) {
         Ok(pid) => pid,
         Err(e) => {
             drop_pair(io,input,output);
@@ -707,8 +786,92 @@ fn ordinary_fork<K: Linux>(io: &mut K) -> (side: LaunchSide)
             assert(start.is_prefix_of(io.trace()));
             assert(io.trace()[start.len() as int] == forked[start.len() as int]);
             assert(io.trace()[start.len() as int + 1] == forked[start.len() as int + 1]);
+            assert(channel_origin(start,io.trace()) == forked.last()->Fork_1);
         }
         LaunchSide::Parent(parent)
+    }
+}
+
+// Reify the executing child at the zero return from the same fork. This is
+// a view of its existing process state, with no second lookup or allocation.
+#[cfg(pinned_response)]
+trait ChildProjection: Linux {
+    type Child: native_parent::CallerHooks + native_pipes::ForkChild;
+
+    fn child_projection(&self, begin: Ghost<Seq<Event>>, output: i32) -> (child: Self::Child)
+        requires launch_trace(begin@,self.trace(),LaunchSide::Child { output }),
+        ensures child.table() == self.table();
+}
+
+#[cfg(pinned_response)]
+enum ChildSide<C> { NoChild(i32), Terminal(i32,Ghost<ForkOrigin>,ChildTransfer<C>) }
+
+#[cfg(pinned_response)]
+fn fork_child<
+    K: ChildProjection, I: command_setup::Linux,
+    G: native_group::Child, P: native_invocation::Linux,
+    D: crate::launch::ParentDeath<Error = i32>,
+    S: crate::signals::SignalIo<
+        Error = i32, Mask = crate::native_delivery::Mask, Child = crate::native_signals::Action,
+    >,
+>(
+    io: &mut K, command: native_pipes::Command, config: child_setup::Configuration,
+    program: &[u8], argv: &[supervised_command::Bytes], env: Option<usize>,
+    ids: &mut I, group: &mut G, pipe: &mut P,
+    setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
+    death: &mut D, signals: &mut S,
+) -> (result: ChildSide<K::Child>)
+    requires child_setup::admissible(child_setup::Inputs { command: &command, config },old(io).table(),old(group)),
+        crate::execvp::live_arguments(program@,crate::execvp::argv_words(argv)),
+        command.hooks@.len() > 0, native_parent::owns_prefix(&command,old(io).table()),
+        command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),
+        old(death).phase() is BeforeRegistration,
+        old(signals).phase() == crate::signals::Phase::Ready(setup@.saved().1,setup@.saved().2),
+        !(old(pipe).errno_state() is Pending),
+        old(pipe).image().1 != native_invocation::libc::SIG_ERR,
+    ensures match result {
+        ChildSide::NoChild(errno) => launch_trace(old(io).trace(),final(io).trace(),
+            LaunchSide::Parent(Outcome::Error(errno))) && channel_endpoints(old(io).trace(),final(io).trace()) is None,
+        ChildSide::Terminal(output,origin,end) => {
+            &&& origin@.1 == command.fork_fields()
+            &&& exists|cut:Seq<Event>| #[trigger] launch_trace(old(io).trace(),cut,LaunchSide::Child { output })
+                && channel_origin(old(io).trace(),cut) == Some(origin@)
+                && terminal_writer(final(io).trace(),cut,output,match end { Err(stop) => Some(stop), Ok(_) => None },
+                    crate::launch::child_reply(&setup@,final(death).phase(),final(signals).phase()))
+            &&& end matches Ok(state) ==> {
+                let (child,invocation,hooks) = state@;
+                &&& invocation.fork_fields() == origin@.1
+                &&& supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(()))
+                &&& supervised_command::successful_replacement(&child,argv@)
+                &&& !supervised_command::installed_image(&child).3.contains_key(output as u32)
+            }
+        },
+    },
+{
+    let ghost begin = io.trace();
+    let choice = ordinary_fork(io,Ghost(Perspective::Child),Ghost(command.fork_fields()));
+    match choice {
+        LaunchSide::Parent(Outcome::Error(errno)) => ChildSide::NoChild(errno),
+        LaunchSide::Child { output } => {
+            let ghost cut = io.trace();
+            let ghost origin = channel_origin(begin,cut)->Some_0;
+            let child = io.child_projection(Ghost(begin),output);
+            proof {
+                assert forall|fd:u32| fd < 3 implies
+                    #[trigger] io.table().contains_key(fd) && io.table()[fd] == old(io).table()[fd]
+                by {}
+            }
+            let end = supervised_child_command(io,output,Ghost(origin.1),command,config,program,argv,env,
+                ids,child,group,pipe,setup,death,signals);
+            proof {
+                assert(exists|observed:Seq<Event>| #[trigger] launch_trace(begin,observed,LaunchSide::Child { output })
+                    && channel_origin(begin,observed) == Some(origin)
+                    && terminal_writer(io.trace(),observed,output,match end { Err(stop) => Some(stop), Ok(_) => None },
+                        crate::launch::child_reply(&setup@,death.phase(),signals.phase()))) by { assert(cut == cut); }
+            }
+            ChildSide::Terminal(output,Ghost(origin),end)
+        }
+        _ => unreachable!(),
     }
 }
 

@@ -8,14 +8,14 @@ block '131,132p' "$socket" | sed \
   -e 's/cvt(libc::socketpair(fam, ty | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()))?;/let fds = io.raw_socketpair(fam, ty | SOCK_CLOEXEC, 0)?;/' \
   -e 's/Ok((Socket(FileDesc::from_raw_fd(fds\[0\])), Socket(FileDesc::from_raw_fd(fds\[1\]))))/Ok(fds)/' \
   > "$out/channel-socketpair.rs"
-block '193p' "$spawn" | sed 's/cvt(libc::fork())/io.raw_fork()/' > "$out/channel-fork.rs"
+block '193p' "$spawn" | sed 's/cvt(libc::fork())/io.raw_fork(view,command)/' > "$out/channel-fork.rs"
 block '78p' "$spawn" | sed \
   -e 's/sys::net::Socket::new_pair(libc::AF_UNIX, libc::SOCK_SEQPACKET)/socketpair(io, AF_UNIX, SOCK_SEQPACKET)/' \
   -e '/^}$/i\        Ok((input,output))' > "$out/channel-allocate.rs"
 
 # The first non-EINTR branch owns the rest of the protocol.
 block '138,164p' "$spawn" | sed \
-  -e 's/^        loop {$/        verus_exec_expr! { loop\n            invariant same_recv(io, start, input), start == old(io).trace(), io.table() == old(io).table(),\n            decreases io.recv_interrupts(),\n        {/' \
+  -e 's/^        loop {$/        verus_exec_expr! { loop\n            invariant same_recv(io, start, input), start == old(io).trace(), io.table() == old(io).table(), io.pipe_history() == old(io).pipe_history(),\n            decreases io.recv_interrupts(),\n        {/' \
   -e '/^}$/i\        }' \
   -e '/^                Ok(0) =>/,/^                Err(ref e) if e.is_interrupted() => {}$/c\                Err(e) if e == EINTR => { remember_recv!(io.trace(), prior, start, input); }' \
   -e '/^                Err(e) => {$/,/^                Ok(..) => {$/d' \
@@ -24,7 +24,7 @@ block '138,164p' "$spawn" | sed \
   > "$out/channel-read.rs"
 
 block '249,254p' "$pal" | sed \
-  -e 's/^    loop {$/    verus_exec_expr! { loop\n        invariant pid > 0, flags == 0, same_wait(io,start,pid,flags), start == old(io).trace(), io.table() == old(io).table(),\n        decreases io.wait_interrupts(),\n    {/' \
+  -e 's/^    loop {$/    verus_exec_expr! { loop\n        invariant pid > 0, flags == 0, same_wait(io,start,pid,flags), start == old(io).trace(), io.table() == old(io).table(), io.pipe_history() == old(io).pipe_history(),\n        decreases io.wait_interrupts(),\n    {/' \
   -e '/^}$/i\    }' \
   -e 's/match cvt(f())/let prior = verus_exec_expr!(Ghost(io.trace()));\n        match io.waitpid(pid,status,flags)/' \
   -e 's/Err(ref e) if e.is_interrupted() => {}/Err(e) if e == EINTR => { remember_wait!(io.trace(),prior,start,pid,flags); }/' \
@@ -64,6 +64,7 @@ grep -Fxq '            drop(input);' "$spawn"
 grep -Fxq '        drop(output);' "$spawn"
 grep -Fxq '        let mut p = unsafe { Process::new(pid, pidfd) };' "$spawn"
 grep -Fxq '        Process { pid, status: None, pidfd }' "$spawn"
+sed -n 's/^        Process { pid, status: None, pidfd }/Process { pid, identity, command }/p' "$spawn" > "$out/channel-process.rs"
 grep -Fxq '            create_pidfd: false,' sys/process/unix/common.rs
 
 block '125p' "$spawn" | sed 's/drop(output)/io.release(output)/' > "$out/channel-parent-close.rs"

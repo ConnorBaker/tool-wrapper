@@ -5,6 +5,7 @@
 pub(super) mod native_parent;
 
 use super::inheritance::{Descriptor, DescriptorTable, after_exec};
+use super::launch_channel;
 use super::native_commit::{
     Abi, Call, Reply, arm, extend as append_reply, fd_word, finished as open_finished,
     interrupted as open_interrupted, musl_return, x86,
@@ -270,42 +271,42 @@ trait Linux: low::Linux {
         ensures Self::raw_errno(r) == errno;
 
     fn pipe2(&mut self, flags: i32) -> (r: Result<(FileDesc,FileDesc),Self::Error>)
-        requires flags == 524288, occupied(old(self).stdio(),3),
+        requires flags == 524288, occupied(old(self).table(),3),
         ensures final(self).pipe_history().closed_input == old(self).pipe_history().closed_input,
             final(self).pipe_history().launches == old(self).pipe_history().launches,
             match r {
                 Ok((reader,writer)) => new_pair(reader,writer)
-                    && fresh(old(self).stdio(),Some(reader)) && fresh(old(self).stdio(),Some(writer))
-                    && final(self).stdio() == adopt(adopt(old(self).stdio(),Some(reader)),Some(writer))
+                    && fresh(old(self).table(),Some(reader)) && fresh(old(self).table(),Some(writer))
+                    && final(self).table() == adopt(adopt(old(self).table(),Some(reader)),Some(writer))
                     && !old(self).pipe_history().allocated.contains(reader.object@) &&
                     final(self).pipe_history().allocated == old(self).pipe_history().allocated.push(reader.object@),
                 Err(_) => final(self).pipe_history().allocated == old(self).pipe_history().allocated
-                    && final(self).stdio() == old(self).stdio(),
+                    && final(self).table() == old(self).table(),
             };
 
     fn fcntl_duplicate(&mut self, source: i32, command: u32, minimum: i32, fd: &FileDesc)
         -> (r: Result<FileDesc,Self::Error>)
         requires source == fd.slot, command == F_DUPFD_CLOEXEC, minimum == 3,
         ensures match r {
-                Ok(dup) => same_description(*fd,dup) && fresh(old(self).stdio(),Some(dup)) &&
-                    final(self).stdio() == adopt(old(self).stdio(),Some(dup)),
-                Err(_) => final(self).stdio() == old(self).stdio(),
+                Ok(dup) => same_description(*fd,dup) && fresh(old(self).table(),Some(dup)) &&
+                    final(self).table() == adopt(old(self).table(),Some(dup)),
+                Err(_) => final(self).table() == old(self).table(),
             },
             final(self).pipe_history().allocated == old(self).pipe_history().allocated, final(self).pipe_history().closed_input == old(self).pipe_history().closed_input,
             final(self).pipe_history().launches == old(self).pipe_history().launches;
 
     fn raw_open_null(&mut self, opcode: u32, dir: Option<i32>, path: &[u8], flags: u32, mode: u32)
         -> (r: RawOpen)
-        requires path@ == b"/dev/null"@, occupied(old(self).stdio(),3),
+        requires path@ == b"/dev/null"@, occupied(old(self).table(),3),
             Call::Open(opcode,dir,path@,flags,mode) == null_call(old(self).target(),path@,0x80000) ||
             Call::Open(opcode,dir,path@,flags,mode) == null_call(old(self).target(),path@,0x80001),
         ensures -4095 <= r.word <= i32::MAX,
             final(self).null_attempts() == old(self).null_attempts().push((Call::Open(opcode,dir,path@,flags,mode),fd_word(r.word))),
             r.word == -4 ==> final(self).open_interruptions() < old(self).open_interruptions(),
             if r.word >= 0 {
-                &&& r.word >= 3 && !old(self).stdio().contains_key(r.word as u32)
-                &&& final(self).stdio() == old(self).stdio().insert(r.word as u32,opened(r))
-            } else { final(self).stdio() == old(self).stdio() },
+                &&& r.word >= 3 && !old(self).table().contains_key(r.word as u32)
+                &&& final(self).table() == old(self).table().insert(r.word as u32,opened(r))
+            } else { final(self).table() == old(self).table() },
             final(self).pipe_history().allocated == old(self).pipe_history().allocated, final(self).pipe_history().closed_input == old(self).pipe_history().closed_input,
             final(self).pipe_history().launches == old(self).pipe_history().launches, final(self).null_device() == old(self).null_device(),
             final(self).target() == old(self).target();
@@ -314,25 +315,41 @@ trait Linux: low::Linux {
     // flag call, successful or failed, preserves this already marked binding.
     fn repeat_cloexec(&mut self, fd: i32, command: i32, value: i32)
         requires fd >= 3, command == 2, value == 1,
-            old(self).stdio().contains_key(fd as u32), old(self).stdio()[fd as u32].close_on_exec,
-        ensures final(self).stdio() == old(self).stdio(), final(self).null_attempts() == old(self).null_attempts(),
+            old(self).table().contains_key(fd as u32), old(self).table()[fd as u32].close_on_exec,
+        ensures final(self).table() == old(self).table(), final(self).null_attempts() == old(self).null_attempts(),
             final(self).pipe_history().allocated == old(self).pipe_history().allocated, final(self).pipe_history().closed_input == old(self).pipe_history().closed_input,
             final(self).pipe_history().launches == old(self).pipe_history().launches, final(self).null_device() == old(self).null_device(),
             final(self).target() == old(self).target(), final(self).open_interruptions() == old(self).open_interruptions();
 
-    // The already verified fork/errno channel supplies the returning Process
-    // or original launch error. It does not reconstruct the parent pipes.
-    fn start(&mut self, command: &Command, stdio: &ChildPipes) -> (r: Result<Process,Self::Error>)
-        requires occupied(old(self).stdio(),3),
-        ensures final(self).stdio() == old(self).stdio(), final(self).pipe_history().launches == old(self).pipe_history().launches.push((*stdio,r)),
-            r matches Ok(process) ==> process.pid > 0 && process.command@ == command.fork_fields(),
-            final(self).pipe_history().allocated == old(self).pipe_history().allocated, final(self).pipe_history().closed_input == old(self).pipe_history().closed_input;
+    // The parent trace already determines this receipt. Record its ghost
+    // occurrence without any descriptor, wait or process operation.
+    fn record_launch(&mut self, begin: Ghost<Seq<launch_channel::Event>>,
+        launch: Ghost<(ChildPipes,Result<Process,Self::Error>)>)
+        requires match launch@.1 {
+            Ok(process) => launch_channel::launch_trace(begin@,old(self).trace(),
+                launch_channel::LaunchSide::Parent(launch_channel::Outcome::Admit(process.key().1)))
+                && launch_channel::channel_birth(begin@,old(self).trace()) == Some(process.key()),
+            Err(error) => launch_channel::launch_trace(begin@,old(self).trace(),
+                launch_channel::LaunchSide::Parent(launch_channel::Outcome::Error(Self::raw_errno(error)))),
+        },
+        ensures final(self).table() == old(self).table(), final(self).trace() == old(self).trace(),
+            final(self).pipe_history().launches == old(self).pipe_history().launches.push(launch@),
+            final(self).pipe_history().allocated == old(self).pipe_history().allocated,
+            final(self).pipe_history().closed_input == old(self).pipe_history().closed_input;
+
+    // Rust's assertion paths leave the returning spawn protocol. Their
+    // unwind or abort outcomes are separate from an ordinary io::Error.
+    fn spawn_panic(&mut self, begin: Ghost<Seq<launch_channel::Event>>,
+        fault: launch_channel::Fault) -> (impossible: ())
+        requires launch_channel::launch_trace(begin@,old(self).trace(),
+            launch_channel::LaunchSide::Parent(launch_channel::Outcome::Panic(fault))),
+        ensures false;
 
     // One Linux close consumes a live private slot even if the return value is
     // an error. `input` selects the explicit public parent-input projection.
     fn close(&mut self, end: FileDesc, input: bool)
-        requires bound_owner(old(self).stdio(),Some(end)),
-        ensures final(self).stdio() == release(old(self).stdio(),Some(end)),
+        requires bound_owner(old(self).table(),Some(end)),
+        ensures final(self).table() == release(old(self).table(),Some(end)),
             final(self).pipe_history().closed_input == if input { old(self).pipe_history().closed_input.push(end) } else { old(self).pipe_history().closed_input },
             final(self).pipe_history().launches == old(self).pipe_history().launches, final(self).pipe_history().allocated == old(self).pipe_history().allocated;
 
@@ -425,13 +442,13 @@ impl FileDesc {
 }
 
 #[verus_spec(r =>
-    requires occupied(old(io).stdio(),3),
+    requires occupied(old(io).table(),3),
     ensures match r {
             Ok((reader,writer)) => new_pair(reader,writer)
-                && fresh(old(io).stdio(),Some(reader)) && fresh(old(io).stdio(),Some(writer))
-                && final(io).stdio() == adopt(adopt(old(io).stdio(),Some(reader)),Some(writer))
+                && fresh(old(io).table(),Some(reader)) && fresh(old(io).table(),Some(writer))
+                && final(io).table() == adopt(adopt(old(io).table(),Some(reader)),Some(writer))
                 && final(io).pipe_history().allocated == old(io).pipe_history().allocated.push(reader.object@),
-            Err(_) => final(io).pipe_history().allocated == old(io).pipe_history().allocated && final(io).stdio() == old(io).stdio(),
+            Err(_) => final(io).pipe_history().allocated == old(io).pipe_history().allocated && final(io).table() == old(io).table(),
         },
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
 )]
@@ -443,9 +460,9 @@ const F_DUPFD_CLOEXEC: u32 = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/F_D
 
 #[verus_spec(r =>
     ensures match r {
-        Ok(duped) => same_description(*fd,duped) && fresh(old(io).stdio(),Some(duped))
-            && final(io).stdio() == adopt(old(io).stdio(),Some(duped)),
-        Err(_) => final(io).stdio() == old(io).stdio(),
+        Ok(duped) => same_description(*fd,duped) && fresh(old(io).table(),Some(duped))
+            && final(io).table() == adopt(old(io).table(),Some(duped)),
+        Err(_) => final(io).table() == old(io).table(),
     }, final(io).pipe_history().allocated == old(io).pipe_history().allocated, final(io).pipe_history().closed_input == old(io).pipe_history().closed_input,
         final(io).pipe_history().launches == old(io).pipe_history().launches,
 )]
@@ -531,15 +548,15 @@ spec fn null_state<K: Linux>(before: &K, after: &K, flags: i32, result: Result<F
     &&& after.pipe_history().launches == before.pipe_history().launches && after.null_device() == before.null_device()
     &&& after.target() == before.target()
     &&& match result {
-        Ok(file) => fresh(before.stdio(),Some(file)) && file.object@ == before.null_device()
-            && file.writer == (flags == 0x80001) && after.stdio() == adopt(before.stdio(),Some(file)),
-        Err(_) => after.stdio() == before.stdio(),
+        Ok(file) => fresh(before.table(),Some(file)) && file.object@ == before.null_device()
+            && file.writer == (flags == 0x80001) && after.table() == adopt(before.table(),Some(file)),
+        Err(_) => after.table() == before.table(),
     }
 }
 
 fn open_once<K: Linux>(io: &mut K, path: &[u8], flags: i32, mode: i32) -> (r: Result<FileDesc,K::Error>)
     requires path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001,
-        mode == 0o666, occupied(old(io).stdio(),3),
+        mode == 0o666, occupied(old(io).table(),3),
     ensures null_state(old(io),final(io),flags,r),
         final(io).null_attempts() == old(io).null_attempts().push((null_call(old(io).target(),path@,flags),open_reply::<K>(r))),
         open_reply::<K>(r) == Reply::Error(4) ==> final(io).open_interruptions() < old(io).open_interruptions(),
@@ -576,7 +593,7 @@ fn open_once<K: Linux>(io: &mut K, path: &[u8], flags: i32, mode: i32) -> (r: Re
 
 #[verus_spec(r =>
     requires path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001,
-        mode == 0o666, occupied(old(io).stdio(),3),
+        mode == 0o666, occupied(old(io).table(),3),
     ensures open_finished(null_call(old(io).target(),path@,flags),old(io).null_attempts(),
             final(io).null_attempts(),open_reply::<K>(r)), null_state(old(io),final(io),flags,r),
 )]
@@ -592,7 +609,7 @@ fn retry_null<K: Linux>(
 
 #[verus_spec(r =>
     requires path@ == b"/dev/null"@, opts.unchanged_defaults(), opts.read != opts.write,
-        occupied(old(io).stdio(),3),
+        occupied(old(io).table(),3),
     ensures open_finished(null_call(old(io).target(),path@,if opts.read { 0x80000 } else { 0x80001 }),
         old(io).null_attempts(),final(io).null_attempts(),open_reply::<K>(r)),
         null_state(old(io),final(io),if opts.read { 0x80000 } else { 0x80001 },r),
@@ -608,12 +625,12 @@ fn open_null<K: Linux>(io: &mut K, path: &[u8], opts: &OpenOptions) -> Result<Fi
 }
 
 #[verus_spec(r =>
-    requires occupied(old(io).stdio(),3),
+    requires occupied(old(io).table(),3),
     ensures match r {
             Ok((child,parent)) => parent_pipe(*stdio,readable,child,parent)
-                && peers(old(io).stdio(),final(io).stdio(),child,parent)
+                && peers(old(io).table(),final(io).table(),child,parent)
                 && final(io).pipe_history().allocated == old(io).pipe_history().allocated + allocated_pipe(parent),
-            Err(_) => final(io).pipe_history().allocated == old(io).pipe_history().allocated && final(io).stdio() == old(io).stdio(),
+            Err(_) => final(io).pipe_history().allocated == old(io).pipe_history().allocated && final(io).table() == old(io).table(),
         },
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
 )]
@@ -622,7 +639,7 @@ fn to_child_stdio<K: Linux>(
     stdio: &Stdio,
     readable: bool,
 ) -> Result<(ChildStdio, Option<FileDesc>), K::Error> {
-    proof_decl! { let ghost before = io.stdio(); }
+    proof_decl! { let ghost before = io.table(); }
     let result = include!(concat!(env!("NATIVE_PIPES"), "/stdio.rs"));
     proof! {
         if let Ok((ref child,ref parent)) = result {
@@ -631,7 +648,7 @@ fn to_child_stdio<K: Linux>(
                     assert(adopt(adopt(before,Some(c)),Some(*p)) =~= adopt(adopt(before,Some(*p)),Some(c)));
                 }
             }
-            prepared_pair(before,io.stdio(),*child,*parent);
+            prepared_pair(before,io.table(),*child,*parent);
         }
     }
     result
@@ -769,8 +786,8 @@ proof fn account(s0: DescriptorTable, s1: DescriptorTable, s2: DescriptorTable, 
 }
 
 #[verus_spec(
-    requires bound_owner(old(io).stdio(),owner),
-    ensures final(io).stdio() == release(old(io).stdio(),owner),
+    requires bound_owner(old(io).table(),owner),
+    ensures final(io).table() == release(old(io).table(),owner),
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
         final(io).pipe_history().allocated == old(io).pipe_history().allocated,
 )]
@@ -781,8 +798,8 @@ fn close_scoped<K: Linux>(io: &mut K, owner: Option<FileDesc>) {
 }
 
 #[verus_spec(
-    requires peers(before@,old(io).stdio(),child,parent),
-    ensures final(io).stdio() == before@,
+    requires peers(before@,old(io).table(),child,parent),
+    ensures final(io).table() == before@,
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
         final(io).pipe_history().allocated == old(io).pipe_history().allocated,
 )]
@@ -801,12 +818,12 @@ fn close_pair<K: Linux>(
 }
 
 #[verus_spec(r =>
-    requires occupied(old(io).stdio(),3),
+    requires occupied(old(io).table(),3),
     ensures match r {
         Ok((ours,theirs)) => prepared(command,default,needs_stdin,ours,theirs)
             && final(io).pipe_history().allocated == old(io).pipe_history().allocated + allocated_pipes(ours)
-            && setup_inventory(old(io).stdio(),final(io).stdio(),ours,theirs),
-        Err(_) => final(io).stdio() == old(io).stdio(),
+            && setup_inventory(old(io).table(),final(io).table(),ours,theirs),
+        Err(_) => final(io).table() == old(io).table(),
     }, final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
 )]
 fn setup_io<K: Linux>(
@@ -826,7 +843,7 @@ fn setup_io<K: Linux>(
             }
         };
     }
-    proof_decl! { let ghost s0 = io.stdio(); }
+    proof_decl! { let ghost s0 = io.table(); }
     include!(concat!(env!("NATIVE_PIPES"), "/setup.rs"))
 }
 
@@ -917,8 +934,8 @@ proof fn close_frame(table: DescriptorTable, owner: Option<FileDesc>, keep: Opti
 }
 
 #[verus_spec(
-    requires exclusive(old(io).stdio(),seq![stdin,stdout,stderr]),
-    ensures final(io).stdio() == without(old(io).stdio(),slots(seq![stdin,stdout,stderr])),
+    requires exclusive(old(io).table(),seq![stdin,stdout,stderr]),
+    ensures final(io).table() == without(old(io).table(),slots(seq![stdin,stdout,stderr])),
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
         final(io).pipe_history().allocated == old(io).pipe_history().allocated,
 )]
@@ -928,7 +945,7 @@ fn close_streams<K: Linux>(
     stdout: Option<FileDesc>,
     stderr: Option<FileDesc>,
 ) {
-    proof_decl! { let ghost before = io.stdio(); }
+    proof_decl! { let ghost before = io.table(); }
     proof! {
         let owners = seq![stdin,stdout,stderr];
         assert(owners[0] == stdin && owners[1] == stdout && owners[2] == stderr);
@@ -949,16 +966,62 @@ fn close_streams<K: Linux>(
                 assert(i == 0 || i == 1 || i == 2);
             }
         }
-        assert(io.stdio() =~= without(before,slots(owners)));
+        assert(io.table() =~= without(before,slots(owners)));
     }
 }
 
+#[verus_spec(result =>
+    requires occupied(old(io).table(),3),
+    ensures final(io).table() == old(io).table(),
+        final(io).pipe_history().launches == old(io).pipe_history().launches.push((*stdio,result)),
+        final(io).pipe_history().allocated == old(io).pipe_history().allocated,
+        final(io).pipe_history().closed_input == old(io).pipe_history().closed_input,
+        result matches Ok(process) ==> process.pid > 0 && process.command@ == command.fork_fields()
+            && launch_channel::channel_birth(old(io).trace(),final(io).trace()) == Some(process.key()),
+)]
+fn launch_parent<K: Linux>(
+    io: &mut K,
+    command: &Command,
+    stdio: &ChildPipes,
+) -> Result<Process, K::Error> {
+    proof_decl! { let ghost initial = io.trace(); }
+    let observed = launch_channel::ordinary_fork(
+        io,
+        verus_exec_expr!(Ghost(launch_channel::Perspective::Parent)),
+        verus_exec_expr!(Ghost(command.fork_fields())),
+    );
+    let launch_channel::LaunchSide::Parent(reply) = observed else {
+        unreachable!()
+    };
+    let result = match reply {
+        launch_channel::Outcome::Admit(pid) => {
+            proof_decl! { let ghost origin = launch_channel::channel_origin(initial,io.trace())->Some_0; }
+            let command = verus_exec_expr!(Ghost(origin.1));
+            let identity = verus_exec_expr!(Ghost(origin.0.0));
+            Ok(include!(concat!(
+                env!("RUST_PRE_EXEC"),
+                "/channel-process.rs"
+            )))
+        }
+        launch_channel::Outcome::Error(errno) => Err(io.from_raw_error(errno)),
+        launch_channel::Outcome::Panic(fault) => {
+            io.spawn_panic(verus_exec_expr!(Ghost(initial)), fault);
+            unreachable!()
+        }
+    };
+    io.record_launch(
+        verus_exec_expr!(Ghost(initial)),
+        verus_exec_expr!(Ghost((*stdio, result))),
+    );
+    result
+}
+
 #[verus_spec(r =>
-    requires occupied(old(io).stdio(),3), setup_inventory(origin@,old(io).stdio(),ours,theirs),
+    requires occupied(old(io).table(),3), setup_inventory(origin@,old(io).table(),ours,theirs),
     ensures match r {
         Ok((process,kept)) => kept == ours && process.pid > 0 && process.command@ == command.fork_fields() &&
-            exclusive(final(io).stdio(),ours.owners()) && without(final(io).stdio(),slots(ours.owners())) == origin@,
-        Err(_) => final(io).stdio() == origin@,
+            exclusive(final(io).table(),ours.owners()) && without(final(io).table(),slots(ours.owners())) == origin@,
+        Err(_) => final(io).table() == origin@,
     }, final(io).pipe_history().launches == old(io).pipe_history().launches.push((theirs,match r { Ok((p,_)) => Ok(p), Err(e) => Err(e) })),
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().allocated == old(io).pipe_history().allocated,
 )]
@@ -969,18 +1032,18 @@ fn finish_spawn<K: Linux>(
     ours: StdioPipes,
     theirs: ChildPipes,
 ) -> Result<(Process, StdioPipes), K::Error> {
-    let launch = io.start(command, &theirs);
+    let launch = launch_parent(io, command, &theirs);
     proof! {
         let child = theirs.owners();
         let both = child + ours.owners();
-        assert forall|i:int| 0 <= i < child.len() implies bound_owner(io.stdio(),#[trigger] child[i]) by {
+        assert forall|i:int| 0 <= i < child.len() implies bound_owner(io.table(),#[trigger] child[i]) by {
             assert(both[i] == child[i]);
         }
         assert forall|i:int,j:int| 0 <= i < j < child.len() implies
             (#[trigger] leaf_set(child[i])).disjoint(#[trigger] leaf_set(child[j])) by {
             assert(both[i] == child[i] && both[j] == child[j]);
         }
-        survivors(io.stdio(),child,ours.owners());
+        survivors(io.table(),child,ours.owners());
     }
     let child_stdin = match theirs.stdin {
         ChildStdio::Owned(fd) => Some(fd),
@@ -1006,11 +1069,11 @@ fn finish_spawn<K: Linux>(
 }
 
 #[verus_spec(r =>
-    requires occupied(old(io).stdio(),3),
-    ensures r is Err ==> final(io).stdio() == old(io).stdio(),
+    requires occupied(old(io).table(),3),
+    ensures r is Err ==> final(io).table() == old(io).table(),
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input,
         r matches Ok((process,ours)) ==> process.pid > 0 && process.command@ == command.fork_fields() &&
-            exclusive(final(io).stdio(),ours.owners()) && without(final(io).stdio(),slots(ours.owners())) == old(io).stdio() &&
+            exclusive(final(io).table(),ours.owners()) && without(final(io).table(),slots(ours.owners())) == old(io).table() &&
             final(io).pipe_history().launches == old(io).pipe_history().launches.push(final(io).pipe_history().launches.last()) &&
             final(io).pipe_history().launches.last().1 == Ok(process) &&
             prepared(command,default,needs_stdin,ours,final(io).pipe_history().launches.last().0) &&
@@ -1022,7 +1085,7 @@ fn start<K: Linux>(
     default: Stdio,
     needs_stdin: bool,
 ) -> Result<(Process, StdioPipes), K::Error> {
-    proof_decl! { let ghost origin = io.stdio(); }
+    proof_decl! { let ghost origin = io.table(); }
     include!(concat!(env!("NATIVE_PIPES"), "/start.rs"))
 }
 
@@ -1081,7 +1144,7 @@ impl<K:Linux> Slots for Guarded<K> {
     type Error = K::Error;
     type History = PipeHistory<K::Error>;
 
-    closed spec fn table(&self) -> DescriptorTable { self.kernel.stdio() }
+    closed spec fn table(&self) -> DescriptorTable { self.kernel.table() }
     closed spec fn phase(&self) -> Phase<Child,K::Error> { self.phase@ }
     closed spec fn descriptor(owner: Holder) -> (u32,Descriptor) { (owner.slot,owner.descriptor@) }
     closed spec fn peers(child: Child) -> DescriptorTable { bindings(child.parent_pipes().owners()) }
@@ -1102,13 +1165,13 @@ impl<K:Linux> Slots for Guarded<K> {
     }
 
     fn launch(&mut self, command: &mut Command) -> (r: Result<Child,K::Error>) {
-        let ghost before = self.kernel.stdio();
+        let ghost before = self.kernel.table();
         let ghost history = self.kernel.pipe_history();
         let result = spawn(&mut self.kernel,command);
         proof {
             if let Ok(ref child) = result {
                 let owners = child.parent_pipes().owners();
-                extended_owners(before,self.kernel.stdio(),owners);
+                extended_owners(before,self.kernel.table(),owners);
                 assert(exclusive(bindings(owners),owners));
             } else {
                 no_peers(before);
@@ -1148,12 +1211,12 @@ fn guarded_spawn<K:Linux>(io: &mut Guarded<K>, command: &mut Command) -> (r: Res
 }
 
 #[verus_spec(r =>
-    requires occupied(old(io).stdio(),3),
-    ensures r is Err ==> final(io).stdio() == old(io).stdio(),
+    requires occupied(old(io).table(),3),
+    ensures r is Err ==> final(io).table() == old(io).table(),
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input,
         r matches Ok(child) ==> child.handle.pid > 0 && child.handle.command@ == command.fork_fields() &&
-            exclusive(final(io).stdio(),seq![endpoint(child.stdin),endpoint(child.stdout),endpoint(child.stderr)]) &&
-            without(final(io).stdio(),slots(seq![endpoint(child.stdin),endpoint(child.stdout),endpoint(child.stderr)])) == old(io).stdio() &&
+            exclusive(final(io).table(),seq![endpoint(child.stdin),endpoint(child.stdout),endpoint(child.stderr)]) &&
+            without(final(io).table(),slots(seq![endpoint(child.stdin),endpoint(child.stdout),endpoint(child.stderr)])) == old(io).table() &&
             final(io).pipe_history().launches == old(io).pipe_history().launches.push(final(io).pipe_history().launches.last()) &&
             final(io).pipe_history().launches.last().1 == Ok(child.handle) &&
             final(io).pipe_history().allocated == old(io).pipe_history().allocated + allocated_pipes(StdioPipes {
@@ -1168,8 +1231,8 @@ fn spawn<K: Linux>(io: &mut K, command: &Command) -> Result<Child, K::Error> {
 }
 
 #[verus_spec(
-    requires bound_owner(old(io).stdio(),endpoint(input)),
-    ensures final(io).stdio() == release(old(io).stdio(),endpoint(input)),
+    requires bound_owner(old(io).table(),endpoint(input)),
+    ensures final(io).table() == release(old(io).table(),endpoint(input)),
         final(io).pipe_history().closed_input == match endpoint(input) {
         Some(end) => old(io).pipe_history().closed_input.push(end), None => old(io).pipe_history().closed_input,
     }, final(io).pipe_history().launches == old(io).pipe_history().launches, final(io).pipe_history().allocated == old(io).pipe_history().allocated,
@@ -1181,8 +1244,8 @@ fn close_input<K: Linux>(io: &mut K, input: Option<Endpoint>) {
 }
 
 #[verus_spec(
-    requires exclusive(old(io).stdio(),child.parent_pipes().owners()),
-    ensures final(io).stdio() == without(old(io).stdio(),slots(child.parent_pipes().owners())),
+    requires exclusive(old(io).table(),child.parent_pipes().owners()),
+    ensures final(io).table() == without(old(io).table(),slots(child.parent_pipes().owners())),
         final(io).pipe_history() == old(io).pipe_history(),
 )]
 fn close_child<K: Linux>(io: &mut K, child: Child) {
@@ -1203,8 +1266,8 @@ fn endpoint_owned(value: Option<Endpoint>) -> Option<FileDesc> {
 }
 
 #[verus_spec(r =>
-    requires child.has_peers(old(io).stdio()),
-    ensures final(io).stdio() == child.without_peers(old(io).stdio()),
+    requires child.has_peers(old(io).table()),
+    ensures final(io).table() == child.without_peers(old(io).table()),
         final(io).pipe_history() == old(io).pipe_history(), r == child.unrestored_stop,
 )]
 fn release_child<K: Linux, M>(io: &mut K, child: LinuxChild<M>) -> Option<UnrestoredStop<i32>> {
@@ -1212,13 +1275,13 @@ fn release_child<K: Linux, M>(io: &mut K, child: LinuxChild<M>) -> Option<Unrest
 }
 
 #[verus_spec(r =>
-    ensures *final(command) == *old(command), r is Err ==> final(io).kernel.stdio() == old(io).kernel.stdio(),
+    ensures *final(command) == *old(command), r is Err ==> final(io).kernel.table() == old(io).kernel.table(),
         r matches Ok(child) ==> child.watched == *watched && child.unrestored_stop is None &&
         child.pid() > 0 && child.process().fork_fields() == old(command).fork_fields() && child.handle.stdin is None &&
-        child.has_peers(final(io).kernel.stdio()) &&
-        child.without_peers(final(io).kernel.stdio()) == old(io).kernel.stdio() &&
-        exclusive(final(io).kernel.stdio(),seq![endpoint(child.handle.stdout),endpoint(child.handle.stderr)]) &&
-        without(final(io).kernel.stdio(),slots(seq![endpoint(child.handle.stdout),endpoint(child.handle.stderr)])) == old(io).kernel.stdio() &&
+        child.has_peers(final(io).kernel.table()) &&
+        child.without_peers(final(io).kernel.table()) == old(io).kernel.table() &&
+        exclusive(final(io).kernel.table(),seq![endpoint(child.handle.stdout),endpoint(child.handle.stderr)]) &&
+        without(final(io).kernel.table(),slots(seq![endpoint(child.handle.stdout),endpoint(child.handle.stderr)])) == old(io).kernel.table() &&
         child.output_pipes() == (requested(old(command)).1 || requested(old(command)).2) &&
         final(io).kernel.pipe_history().launches == old(io).kernel.pipe_history().launches.push(final(io).kernel.pipe_history().launches.last()) &&
         final(io).kernel.pipe_history().launches.last().1 == Ok(child.process()) && (
@@ -1244,7 +1307,7 @@ fn launch_adapter<K: Linux, M: Copy>(
     command: &mut Command,
     watched: &M,
 ) -> Result<LinuxChild<M>, K::Error> {
-    proof_decl! { let ghost initial = io.kernel.stdio(); }
+    proof_decl! { let ghost initial = io.kernel.table(); }
     include!(concat!(env!("NATIVE_PIPES"), "/adapter.rs"))
 }
 

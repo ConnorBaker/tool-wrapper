@@ -29,7 +29,7 @@ trait ForkTimeline: Linux<Error=Error> {
         requires old(self).pipe_history().launches.len() > 0,
             old(self).pipe_history().launches.last().1 == Ok(*process),
         ensures native.owner() == process.key(), final(self).pipe_history() == old(self).pipe_history(),
-            final(self).stdio() == old(self).stdio();
+            final(self).table() == old(self).table(), final(self).trace() == old(self).trace();
 }
 
 struct LinuxLaunch<T: native_group::Linux,K: ForkTimeline> {
@@ -70,7 +70,7 @@ impl<T: native_group::Linux,K: ForkTimeline> Parent for LinuxLaunch<T,K> {
     }
 
     closed spec fn holds(&self, admission: crate::supervision::Admission) -> bool {
-        has_output_peers(self.pipes.kernel.stdio(), admission.peers)
+        has_output_peers(self.pipes.kernel.table(), admission.peers)
     }
 
     closed spec fn invoked(&self) -> Option<(int,Option<i32>)> {
@@ -105,7 +105,7 @@ impl<T: native_group::Linux,K: ForkTimeline> Parent for LinuxLaunch<T,K> {
             }
             Ok(child) => {
                 let native = self.pipes.kernel.established(child.receipt());
-                proof { child.output_peers(self.pipes.kernel.stdio()); }
+                proof { child.output_peers(self.pipes.kernel.table()); }
                 let owned = native_child::admit(child,native,Ghost(group));
                 self.stage = Ghost(Stage::Spawned(owned.state().admission,*watched,None));
                 Ok(owned)
@@ -120,7 +120,7 @@ impl<T: native_group::Linux,K: ForkTimeline> Parent for LinuxLaunch<T,K> {
     ) -> Option<UnrestoredStop<Error>> {
         let ghost state = child.state();
         let handle = child.into_handle();
-        proof { handle.output_peers(self.pipes.kernel.stdio()); }
+        proof { handle.output_peers(self.pipes.kernel.table()); }
         let stop = native_child::stop_error(release_child(&mut self.pipes.kernel,handle));
         self.stage = Ghost(Stage::Spawned(state.admission,self.stage@->Spawned_1,
             Some((reap::completed::<Self::Child>(state.phase)->Some_0,stop))));

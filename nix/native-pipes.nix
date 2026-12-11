@@ -61,9 +61,9 @@ runCommand "rust-spawn-pipe-ownership" { } ''
       -e 's/stdin.to_child_stdio(true)?/step!(stdin, true)/' \
       -e 's/stdout.to_child_stdio(false)?/step!(stdout, false; s0, their_stdin, our_stdin)/' \
       -e 's/stderr.to_child_stdio(false)?/step!(stderr, false; s1, their_stdout, our_stdout; s0, their_stdin, our_stdin)/' \
-      -e '/let (their_stdin,/a proof_decl! { let ghost s1 = io.stdio(); }' \
-      -e '/let (their_stdout,/a proof_decl! { let ghost s2 = io.stdio(); }' \
-      -e '/Ok((ours, theirs))/i proof! { account(s0, s1, s2, io.stdio(), ours, theirs); }'
+      -e '/let (their_stdin,/a proof_decl! { let ghost s1 = io.table(); }' \
+      -e '/let (their_stdout,/a proof_decl! { let ghost s2 = io.table(); }' \
+      -e '/Ok((ours, theirs))/i proof! { account(s0, s1, s2, io.table(), ours, theirs); }'
     echo '}'
   } > "$out/setup.rs"
   test "$(sed -n '71p' sys/process/unix/unix.rs)" = '        let (ours, theirs) = self.setup_io(default, needs_stdin)?;'
@@ -240,7 +240,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
         open_interrupted(call,start,io.null_attempts()), start == old(io).null_attempts(),
         call == null_call(io.target(),path@,flags), io.target() == old(io).target(),
         path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001, mode == 0o666,
-        io.stdio() == old(io).stdio(), occupied(io.stdio(),3), io.null_device() == old(io).null_device(),
+        io.table() == old(io).table(), occupied(io.table(),3), io.null_device() == old(io).null_device(),
       io.pipe_history() == old(io).pipe_history(),
         decreases io.open_interruptions(),
     )]
@@ -331,7 +331,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     sed -n '/^impl launch::Parent for LinuxLaunch/,/^}/p' "$app" | \
       sed -n '/^    fn spawn(/,/^    }/p' | sed '1d;$d' | sed \
         -e 's/stdio::spawn(command)/guarded_spawn(io, command)/' \
-        -e '/drop(handle.stdin.take())/i proof! { closed_input_frame(io.kernel.stdio(),initial,endpoint(handle.stdin),endpoint(handle.stdout),endpoint(handle.stderr)); }' \
+        -e '/drop(handle.stdin.take())/i proof! { closed_input_frame(io.kernel.table(),initial,endpoint(handle.stdin),endpoint(handle.stdout),endpoint(handle.stderr)); }' \
         -e 's/drop(handle.\(stdin\|stdout\|stderr\).take())/close_input(\&mut io.kernel, handle.\1.take())/'
     echo '}'
   } > "$out/adapter.rs"
