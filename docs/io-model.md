@@ -581,7 +581,9 @@ requires directory entries to remain stable against other mutation.
 
 A caller that owns the scratch directory can consume it with `release()`.
 `Removed` confirms recursive removal succeeded. `InUse` means the
-independent lock was busy. `Detached` means the leased directory was
+independent lock was busy. A process created by `fork` can still share the
+locked description before it reaches exec, even when its inherited descriptor
+is close-on-exec. `Detached` means the leased directory was
 absent from its original path or had been replaced. `Unexamined(error)`
 preserves a failed observation before any removal. `RemovalFailed(error)`
 preserves the recursive removal error and permits a partially removed tree.
