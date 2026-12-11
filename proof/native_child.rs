@@ -58,6 +58,7 @@ impl<K: Kernel> LinuxChild<K> {
         &&& wake::guarded(&self.native->Some_0)
         &&& self.child.watched.members() == delivery::watched()
         &&& supervision::wait_receipt(self.state(),self.terminal_attempt())
+        &&& supervision::job_receipts(self.state(),self.chronology())
         &&& (self.job@.requested matches Some(signal) ==> catchable_stop(signal))
         &&& self.child.unrestored_stop is Some ==> self.phase@ is Failed || self.phase@ is Terminate
             || self.phase@ is FinalWait || self.phase@ is Cleaned
@@ -84,6 +85,7 @@ impl<K: Kernel> LinuxChild<K> {
         requires old(self).consistent(), next.admission == old(self).state().admission,
             next.unrestored_stop == old(self).state().unrestored_stop,
             supervision::wait_receipt(next,terminal_attempt(next.phase,old(self).native->Some_0.chronology())),
+            supervision::job_receipts(next,old(self).chronology()),
             next.job.requested matches Some(signal) ==> catchable_stop(signal),
             next.unrestored_stop is Some ==> next.phase is Failed || next.phase is Terminate
                 || next.phase is FinalWait || next.phase is Cleaned,
@@ -156,6 +158,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         terminal_attempt(self.phase@,self.native->Some_0.chronology())
     }
     proof fn observed_terminal(&self) {}
+    proof fn observed_job(&self) {}
     closed spec fn lost(error: Error) -> bool { errno(error) == Some(ECHILD) }
     closed spec fn gone(error: Error) -> bool { errno(error) == Some(ESRCH) }
 
@@ -165,9 +168,31 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
     fn wait_raw(&mut self) -> Result<Option<(i32,i32)>,Error> {
         let ghost start = self.state();
+        let ghost prior = self.chronology();
         let pid = self.child.child_id();
         let result = wait::native_wait(self.native.as_mut().unwrap(), pid as u32);
         let ghost next = supervision::after_poll(start,child::interpreted(pid,result));
+        proof {
+            let log = self.chronology();
+            let owner = (start.admission.handle,start.admission.pid);
+            supervision::retain_job_receipts(start,prior,log);
+            let at = log.len() - 1;
+            assert(log[at] == log.last());
+            if next.phase is Polled {
+                assert(supervision::owned_poll(log,at,owner));
+                assert(exists|i:int| #[trigger] supervision::owned_poll(log,i,owner));
+            }
+            if let Some(signal) = next.job.stopped_by {
+                if child::interpreted(pid,result) matches Ok(child::Child::Stopped(_)) {
+                    assert(supervision::observed_stop(log,at,owner,signal));
+                    assert(exists|i:int| #[trigger] supervision::observed_stop(log,i,owner,signal));
+                } else {
+                    assert(start.job.stopped_by == Some(signal));
+                }
+            }
+            assert(next.job.requested is Some ==> next.job.requested == start.job.requested);
+            assert(supervision::job_receipts(next,log));
+        }
         self.observe(Ghost(next));
         result
     }
@@ -180,25 +205,42 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         let result = os_result(result);
         self.phase = Ghost(match result { Err(error) => Phase::Failed(error), _ => Phase::Polled });
         self.suspended = Ghost(Some(signal));
+        proof {
+            supervision::retain_job_receipts(old(self).state(),old(self).chronology(),self.chronology());
+        }
         result
     }
 
     fn receive(&mut self) -> Result<Notice<Delivery<i32>>,Error> {
         let ghost start = self.state();
+        let ghost prior = self.chronology();
         let native = self.native.as_mut().unwrap();
         let receipt = adapter!("receive");
         let result = os_result(receipt);
         let ghost returned = result;
         let ghost next = supervision::after_receive(start,returned);
         proof {
+            let log = self.chronology();
+            let owner = (start.admission.handle,start.admission.pid);
+            supervision::retain_job_receipts(start,prior,log);
             if let Some(signal) = next.job.requested {
                 match returned {
                     Ok(Notice::Signal(d)) if d.kind is Stop => {
                         assert(d.kind == delivery::kind(d.signal));
-                    }
-                    _ => {},
+                        assert(signal == d.signal);
+                        let poll = choose|i:int| #[trigger] supervision::owned_poll(prior,i,owner);
+                        let at = log.len() - 1;
+                        assert(log[poll] == prior[poll] && log[at] == log.last());
+                        assert(supervision::owned_poll(log,poll,owner));
+                        assert(supervision::stop_request(log,poll,at,signal));
+                        assert(exists|i:int,j:int| #[trigger] supervision::owned_poll(log,i,owner)
+                            && #[trigger] supervision::stop_request(log,i,j,signal));
+                    },
+                    _ => assert(start.job.requested == Some(signal)),
                 }
             }
+            assert(next.job.stopped_by == start.job.stopped_by);
+            assert(supervision::job_receipts(next,log));
         }
         self.observe(Ghost(next));
         result
@@ -220,6 +262,9 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         }
         self.pending = Ghost(None);
         self.phase = Ghost(Phase::Forwarded);
+        proof {
+            supervision::retain_job_receipts(old(self).state(),old(self).chronology(),self.chronology());
+        }
     }
 
     fn lost_child(error: &Error) -> bool { adapter!("lost_child") }
@@ -233,6 +278,9 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
             Some(report) => Phase::Cleaned(*error,report),
             None => Phase::Terminate(*error),
         });
+        proof {
+            supervision::retain_job_receipts(old(self).state(),old(self).chronology(),self.chronology());
+        }
         result
     }
 
@@ -247,6 +295,9 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
             Err(error) if !Self::gone(error) => Phase::Cleaned(primary,ChildCleanup::KillFailed(error)),
             _ => Phase::FinalWait(primary),
         });
+        proof {
+            supervision::retain_job_receipts(old(self).state(),old(self).chronology(),self.chronology());
+        }
         result
     }
 
@@ -254,6 +305,9 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         let pid = self.child.child_id();
         let result = wait::cleanup_reap(self.native.as_mut().unwrap(),pid as u32);
         self.phase = Ghost(Phase::Cleaned(self.phase@->FinalWait_0,reap::waited(result)));
+        proof {
+            supervision::retain_job_receipts(old(self).state(),old(self).chronology(),self.chronology());
+        }
         result
     }
 }

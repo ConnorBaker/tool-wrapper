@@ -406,8 +406,9 @@ fn check_errno<I: Receiver>(io: &mut I, result: i32) -> Result<(), i32> {
             &&& r == notice(observed)
             &&& (r matches Ok(Notice::Signal(_)) ==> observed.raw > 0)
         }),
-        r matches Ok(Notice::Signal(_)) ==> final(io).chronology().len() > old(io).chronology().len()
-            && final(io).chronology().last() is Receive && r == notice(final(io).chronology().last()->Receive_0),
+        r matches Ok(Notice::Signal(d)) ==> final(io).chronology().len() > old(io).chronology().len()
+            && (final(io).chronology().last() matches ChildObservation::Receive(attempt)
+                && attempt.raw == d.signal && attempt.code is Some && r == notice(attempt)),
         r matches Ok(Notice::Signal(d)) ==> d.kind == kind(d.signal),
         match r {
             Ok(Notice::ChildChanged) => wake::consumed(old(io).schedule(),final(io).schedule()),

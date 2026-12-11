@@ -192,6 +192,73 @@ verus! {
         }
     }
 
+    pub(super) open spec fn owned_poll(log: Seq<wake::Observation>, at: int, owner: (int,i32)) -> bool {
+        &&& 0 <= at < log.len()
+        &&& log[at] matches wake::Observation::Wait(wait)
+            && wait.owner == owner && wait.flags == crate::native_wait::FLAGS && wait.raw >= 0
+    }
+
+    pub(super) open spec fn observed_stop(log: Seq<wake::Observation>, at: int, owner: (int,i32), signal: i32) -> bool {
+        &&& owned_poll(log,at,owner)
+        &&& log[at] matches wake::Observation::Wait(wait)
+            && wait.raw == owner.1 && (wait.status matches Some(word)
+                && child::decoded(word) == Some(Child::Stopped(signal)))
+    }
+
+    pub(super) open spec fn stop_request(log: Seq<wake::Observation>, after: int, at: int, signal: i32) -> bool {
+        &&& 0 <= after < at < log.len()
+        &&& log[at] matches wake::Observation::Receive(receipt)
+            && receipt.raw == signal && receipt.code is Some
+            && (crate::native_delivery::notice(receipt) matches Ok(Notice::Signal(delivery))
+                && delivery.kind == SignalKind::Stop(signal))
+    }
+
+    /// Occupied job-control slots refer to the current child's observations.
+    /// The request can precede or follow the stop; it belongs to this drive
+    /// when it follows a poll of the admitted handle.
+    pub(super) open spec fn job_receipts<S,E>(state: Observations<S,E>, log: Seq<wake::Observation>) -> bool {
+        let owner = (state.admission.handle,state.admission.pid);
+        &&& (state.phase is Polled || state.phase is Forwarded) ==>
+            exists|at:int| #[trigger] owned_poll(log,at,owner)
+        &&& state.job.stopped_by matches Some(signal) ==>
+            exists|at:int| #[trigger] observed_stop(log,at,owner,signal)
+        &&& state.job.requested matches Some(signal) ==>
+            exists|poll:int,at:int| #[trigger] owned_poll(log,poll,owner)
+                && #[trigger] stop_request(log,poll,at,signal)
+    }
+
+    pub(super) open spec fn witnessed_suspension(log: Seq<wake::Observation>, admission: Admission, signal: i32) -> bool {
+        let owner = (admission.handle,admission.pid);
+        &&& exists|at:int| #[trigger] observed_stop(log,at,owner,signal)
+        &&& exists|poll:int,at:int| #[trigger] owned_poll(log,poll,owner)
+            && #[trigger] stop_request(log,poll,at,signal)
+    }
+
+    pub(super) proof fn retain_job_receipts<S,E>(
+        state: Observations<S,E>, before: Seq<wake::Observation>, after: Seq<wake::Observation>,
+    )
+        requires job_receipts(state,before), wake::prefix(before,after),
+        ensures job_receipts(state,after),
+    {
+        let owner = (state.admission.handle,state.admission.pid);
+        if state.phase is Polled || state.phase is Forwarded {
+            let i = choose|at:int| #[trigger] owned_poll(before,at,owner);
+            assert(before[i] == after[i]);
+            assert(owned_poll(after,i,owner));
+        }
+        if let Some(signal) = state.job.stopped_by {
+            let i = choose|at:int| #[trigger] observed_stop(before,at,owner,signal);
+            assert(before[i] == after[i]);
+            assert(observed_stop(after,i,owner,signal));
+        }
+        if let Some(signal) = state.job.requested {
+            let (i,j) = choose|poll:int,at:int| #[trigger] owned_poll(before,poll,owner)
+                && #[trigger] stop_request(before,poll,at,signal);
+            assert(before[i] == after[i] && before[j] == after[j]);
+            assert(owned_poll(after,i,owner) && stop_request(after,i,j,signal));
+        }
+    }
+
     pub(super) open spec fn address(shared: bool) -> Target {
         if shared { Target::Process } else { Target::Group }
     }
@@ -257,6 +324,9 @@ proof_trait! {
                 ensures wait_receipt(self.state(),self.terminal_attempt()),
                     self.terminal_attempt() matches Some(attempt) ==>
                         self.chronology().len() > 0 && self.chronology().last() == wake::Observation::Wait(attempt);
+            proof fn observed_job(&self)
+                requires self.consistent(),
+                ensures job_receipts(self.state(),self.chronology());
             spec fn lost(error: Self::Error) -> bool;
             spec fn gone(error: Self::Error) -> bool;
         }
@@ -279,6 +349,7 @@ proof_trait! {
         fn suspend(&mut self, signal: i32) -> (result: Result<(), Self::Error>) {
             requires old(self).consistent(), old(self).state().phase is Polled, old(self).state().suspended is None,
                 old(self).state().job.matched().1 == Some(signal),
+                witnessed_suspension(old(self).chronology(),old(self).state().admission,signal),
             ensures final(self).consistent(),
                 super::signals::stop_history(old(self).chronology(),final(self).chronology(),signal),
                 final(self).state().unrestored_stop matches Some(stop) ==> result is Err && stop.signal == signal,
@@ -373,7 +444,11 @@ pub(super) struct JobControl {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl JobControl {
     #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(observed), open))]
-    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.observed(child),))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == self.observed(child),
+            child matches Child::Stopped(signal) ==> r.0.stopped_by == Some(signal),
+            child is Continued ==> r.0.stopped_by is None && r.0.requested is None,
+    ))]
     pub(super) fn observe(self, child: Child) -> (Self, Option<WaitStatus>) {
         match child {
             Child::Stopped(signal) => (
@@ -420,7 +495,11 @@ impl JobControl {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(requested_by), open))]
-    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.requested_by(kind),))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == self.requested_by(kind),
+            *kind matches SignalKind::Stop(signal) ==> r.requested == Some(signal),
+            *kind is Continue ==> r.requested is None,
+    ))]
     pub(super) fn request(self, kind: &SignalKind) -> Self {
         let requested = match kind {
             SignalKind::Stop(signal) => Some(*signal),
@@ -498,6 +577,7 @@ pub(super) fn supervise<S: DirectChild>(
         job = matched;
         if let Some(signal) = stop {
             proof_decl! { let ghost before_stop = effects.chronology(); }
+            proof! { effects.observed_job(); }
             let suspended = effects.suspend(signal);
             proof! { wake::prefix_transitive(old(effects).chronology(),before_stop,effects.chronology()); }
             suspended?;

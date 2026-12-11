@@ -2616,10 +2616,15 @@ minimum stack size.
    signals from the pending set sampled at that call and the old and saved
    masks. Native tests check the caller and child state on Linux.
    [Signal setup](../src/process/signals.rs)
-10. **Stop and continue.** A matching pending stop and observed child stop
-   cause exactly one suspension with that signal. Continue clears a pending
-   stop. Shared-group `SIGCONT` requires a fresh wait observation before
-   deciding whether to forward. [Supervision](../src/process/supervision.rs)
+10. **Stop and continue.** A suspension requires an initialized raw stop
+   word for the admitted child's handle and an actual receipt of that
+   stop signal after a poll of the same handle. The stop observation and
+   the receipt can arrive in either order. A matching request causes one
+   suspension. A continued wait clears both remembered values, and a
+   received continue clears the request. Shared-group `SIGCONT` requires
+   a fresh wait before deciding whether to forward. Substituting a different
+   catchable stop in either source update fails the native receipt proof.
+   [Supervision](../src/process/supervision.rs) · [Owned receipts](../proof/native_child.rs)
 11. **Forwarding and exit.** The loop attempts to forward only a received
    signal and attempts it at most once. Before the next iteration, it must
    dispatch the signal except for the shared-group cases. There, kernel-origin

@@ -246,6 +246,14 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
         final(io).chronology().len() > old(io).chronology().len(),
         r == as_error(receipt(last_wait(final(io).chronology()))),
         sample(old(io).schedule(),final(io).schedule(),last_wait(final(io).chronology())),
+        ({
+            let last = last_wait(final(io).chronology());
+            &&& last.owner == old(io).owner() && last.flags == FLAGS
+            &&& r is Ok ==> last.raw >= 0
+            &&& child::interpreted(old(io).owner().1,r) matches Ok(Child::Stopped(signal)) ==>
+                last.raw == old(io).owner().1 && (last.status matches Some(word)
+                    && child::decoded(word) == Some(Child::Stopped(signal)))
+        }),
         child::interpreted(old(io).owner().1,r) matches Ok(Child::Exited(status)) ==>
             consumed(last_wait(final(io).chronology()),old(io).owner(),FLAGS,status),
         wait_timing(old(io).schedule(), final(io).schedule(), child::interpreted(old(io).owner().1, r)),
