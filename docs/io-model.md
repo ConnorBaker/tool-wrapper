@@ -514,12 +514,15 @@ coordinate. The standard-library directory builder then reports invalid input
 before a kernel directory request. This failure retains the coordinate and
 the original Rust error.
 
-The descriptor-relative listing owns its own stream descriptor. That slot
-is fresh relative to the retained candidate and the prior descriptor
-table. After preparation reaches a returning result, it closes its
-stream before the candidate is returned or discarded. The Rust stream
-destructor returns on a successful close or `EINTR`. A different
-`closedir` error can panic after the directory changes already made.
+The descriptor-relative listing opens a stream on the retained candidate’s
+procfs spelling. Its descriptor slot is fresh relative to the candidate and
+the prior descriptor table. A returning stream setup failure preserves its
+error and closes any descriptor it opened. The iterator clears errno before
+each libc record read, reports its error or end of stream, and skips `.` and
+`..`. After preparation reaches a returning result it closes the stream
+before the candidate is returned or discarded. The Rust stream destructor
+returns on a successful close or `EINTR`. A different `closedir` error can
+panic after the directory changes already made.
 
 A successful exclusive marker open gives the preparation a temporary
 descriptor. The status sample uses that descriptor. Its scope ends on

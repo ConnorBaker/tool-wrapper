@@ -143,10 +143,10 @@ runCommand "rust-linux-scratch-lease" { } ''
   sed -n '240s/if t.is_minus_one() { Err(io::Error::last_os_error()) } else { Ok(t) }/if word == -1 { Err(errno.unwrap()) } else { Ok(word) }/p' \
     sys/pal/unix/mod.rs > "$out/flock_cvt.rs"
   test -s "$out/flock_cvt.rs"
-  gnu_flock="$TMPDIR/gnu-flock"
-  mkdir "$gnu_flock"
+  gnu_libc="$TMPDIR/gnu-libc"
+  mkdir "$gnu_libc"
   (
-    cd "$gnu_flock"
+    cd "$gnu_libc"
     tar --use-compress-program=${xz.bin}/bin/xz -xf ${gnuSrc} --strip-components=1 --wildcards \
       '*/sysdeps/unix/sysv/linux/syscalls.list' '*/sysdeps/unix/sysv/linux/x86_64/syscalls.list'
     printf '%s  %s\n' '03f686b820b2bff6b4e19ca0463267148ab2e49386ea58abca6dc7fcd0725660' sysdeps/unix/sysv/linux/syscalls.list | sha256sum --check
@@ -155,6 +155,58 @@ runCommand "rust-linux-scratch-lease" { } ''
   )
   printf '%s  %s\n' '1b7f62ab3aaaa2e48063cc2cc7c295dac1fbb3054f4343b1e805b87ac0794a74' ${muslSrc}/src/linux/flock.c | sha256sum --check
   grep -Eq '^[[:blank:]]+return syscall[(]SYS_flock, fd, op[)];$' ${muslSrc}/src/linux/flock.c
+  # The same pinned libc assemblies use different open requests for the
+  # descriptor-relative directory cursor.
+  (
+    cd "$gnu_libc"
+    tar --use-compress-program=${xz.bin}/bin/xz -xf ${gnuSrc} --strip-components=1 --wildcards \
+      '*/sysdeps/unix/sysv/linux/opendir.c' '*/sysdeps/unix/sysv/linux/open64_nocancel.c' \
+      '*/sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h' '*/sysdeps/unix/sysv/linux/x86/bits/fcntl.h'
+    (cd sysdeps/unix/sysv/linux && sha256sum --check) <<'HASHES'
+  0177f7f7c7f9bf084f3047fd100d3e396417994a08b16adf3c0b0dd7fb89f4b8  opendir.c
+  daa78aaa81d7368b823821587ee0f0c04a120dd01f8732a44d0fbde88fc82978  open64_nocancel.c
+  HASHES
+    gnu_open=sysdeps/unix/sysv/linux/opendir.c
+    grep -Fq 'return opendir_tail (__open_nocancel (name, opendir_oflags));' "$gnu_open"
+    grep -Fq 'if (__glibc_unlikely (__fstat64_time64 (fd, &statbuf) < 0))' "$gnu_open"
+    grep -Fq 'if (__glibc_unlikely (! S_ISDIR (statbuf.st_mode)))' "$gnu_open"
+    grep -Fq 'return __alloc_dir (fd, true, 0, &statbuf);' "$gnu_open"
+    sed -n 's/.*enum { allocation_size = \([0-9]*\) };/\1/p' "$gnu_open" > "$out/opendir-gnu-min.rs"
+    sed -n 's/.*enum { max_buffer_size = \([0-9]*\) };/\1/p' "$gnu_open" > "$out/opendir-gnu-max.rs"
+    test -s "$out/opendir-gnu-min.rs" && test -s "$out/opendir-gnu-max.rs"
+    grep -Fq 'opendir_oflags = O_RDONLY|O_NDELAY|O_DIRECTORY|O_LARGEFILE|O_CLOEXEC' sysdeps/unix/sysv/linux/opendir.c
+    grep -Fq 'return INLINE_SYSCALL_CALL (openat, AT_FDCWD, file, oflag | O_LARGEFILE,' sysdeps/unix/sysv/linux/open64_nocancel.c
+    grep -Fxq '  int mode = 0;' sysdeps/unix/sysv/linux/open64_nocancel.c
+    for arch in aarch64 x86; do
+      test "$(awk '$0 ~ /^#[[:blank:]]*define[[:blank:]]+__O_LARGEFILE[[:blank:]]+0$/ {print $NF}' "sysdeps/unix/sysv/linux/$arch/bits/fcntl.h")" = 0
+    done
+  )
+  (cd ${muslSrc}/src && sha256sum --check) <<'HASHES'
+  da4ad78781da4d61461adf6b8915188842b234c7af586418cb460a1da8918a81  dirent/opendir.c
+  ada3215946a79da13834950cdacab667c0bffdbb6bd7fbbb348bd0bf82fe2c88  fcntl/open.c
+  4f9158fa2a76d09d5e51c432c47f3ea67eb5ded62b3964cb277791a4997b79c8  internal/syscall.h
+  HASHES
+  grep -Fq 'open(name, O_RDONLY|O_DIRECTORY|O_CLOEXEC)' ${muslSrc}/src/dirent/opendir.c
+  grep -Fq '__syscall(SYS_fcntl, fd, F_SETFD, FD_CLOEXEC);' ${muslSrc}/src/fcntl/open.c
+  for arch in aarch64 x86_64; do
+    abi_file="${vendor}/linux-raw-sys-0.12.1/src/$arch/general.rs"
+    field() {
+      sed -n "s/^pub const $1: $2 = \(-\{0,1\}[0-9]*\);$/\1/p" "$abi_file"
+    }
+    openat_num=$(field __NR_openat u32)
+    cwd=$(field AT_FDCWD i32)
+    features=$(( $(field O_RDONLY u32) | $(field O_DIRECTORY u32) | $(field O_CLOEXEC u32) ))
+    printf 'DirectoryOpen { number:%s, base:Some(%s), flags:%s, mode:0 }\n' \
+      "$openat_num" "$cwd" "$(( features | $(field O_NONBLOCK u32) ))" > "$out/opendir-gnu-$arch.rs"
+    musl_flags=$(( features | $(field O_LARGEFILE u32) ))
+    if [ "$arch" = aarch64 ]; then
+      printf 'DirectoryOpen { number:%s, base:Some(%s), flags:%s, mode:0 }\n' \
+        "$openat_num" "$cwd" "$musl_flags" > "$out/opendir-musl-$arch.rs"
+    else
+      printf 'DirectoryOpen { number:%s, base:None, flags:%s, mode:0 }\n' \
+        "$(field __NR_open u32)" "$musl_flags" > "$out/opendir-musl-$arch.rs"
+    fi
+  done
   for arch in aarch64 x86_64; do
     sed -n 's/^pub const __NR_flock: u32 = \([0-9]*\);$/\1/p'       "${vendor}/linux-raw-sys-0.12.1/src/$arch/general.rs" > "$out/flock-$arch.rs"
     test -s "$out/flock-$arch.rs"
@@ -175,7 +227,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   {
     echo '{'
     body '^    fn entries[(]' '^    }$' | sed \
-      's/PathBuf::from(descriptor_path(dir))/descriptor_path::<K>(dir.raw())/;s/fs::read_dir(\&directory)/read_dir(io,\&directory,scope)/;s/^            directory,$/            directory, slot, selected, failed, removals,/'
+      's/PathBuf::from(descriptor_path(dir))/descriptor_path::<K>(dir.raw())/;s/fs::read_dir(\&directory)/read_dir(io,target,\&directory,scope)/;s/^            directory,$/            directory, slot, selected, failed, removals, ended: false,/'
     echo '}'
   } > "$out/entries.rs"
   grep -Fxq '    fs_imp::read_dir(path.as_ref()).map(ReadDir)' fs.rs
@@ -184,7 +236,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   {
     echo '{'
     sed -n '1847,1850p;1853,1854p' sys/fs/unix.rs | sed \
-      -e 's/run_path_with_cstr(path, \&|p| unsafe { Ok(libc::opendir(p.as_ptr())) })?/io.opendir(path,scope)/' \
+      -e 's/run_path_with_cstr(path, \&|p| unsafe { Ok(libc::opendir(p.as_ptr())) })?/libc_opendir(io,target,path,scope)/' \
       -e 's/if ptr.is_null()/if let Err(error)=ptr/' \
       -e 's/Err(Error::last_os_error())/Err(error)/' \
       -e 's/Ok(ReadDir::new(inner))/Ok(ptr.unwrap())/'
@@ -203,8 +255,32 @@ runCommand "rust-linux-scratch-lease" { } ''
     sed -n '2,3p' "$TMPDIR/next_body" | sed 's/entry.file_name().into_vec()/entry.bytes()/'
     echo '}'
   } > "$out/name_pair.rs"
-  sed -n '1s/self.entries.next().transpose()?.map(|entry| {/transpose(self.entries.next())?.map(name_pair))/p' "$TMPDIR/next_body" > "$out/next.rs"
+  sed -n '1s/self.entries.next().transpose()?.map(|entry| {/transpose(stream_next(\&mut self.entries,\&mut self.ended))?.map(name_pair))/p' "$TMPDIR/next_body" > "$out/next.rs"
   test "$(sed -n '4p' "$TMPDIR/next_body")" = '        }))'
+  {
+    echo '{'
+    sed -n '867,868p' sys/fs/unix.rs | sed \
+      -e 's/set_errno(0)/io.set_errno(0)/' \
+      -e 's/let entry_ptr: \*const dirent64 = readdir64(self.inner.dirp.0);/io.read_pointer()/'
+    echo '}'
+  } > "$out/std_readdir.rs"
+  {
+    echo '{'
+    sed -n '802,804p' sys/fs/unix.rs | sed 's/self.end_of_stream/*ended/'
+    echo '}'
+  } > "$out/std_readdir_ended.rs"
+  {
+    echo '{'
+    sed -n '872p;876,879p' sys/fs/unix.rs | sed \
+      -e 's/self.end_of_stream/*ended/' -e 's/return match errno()/match io.errno()/' \
+      -e 's/Err(Error::from_raw_os_error(e))/Err(e)/' -e 's/};$/}/'
+    echo '}'
+  } > "$out/std_readdir_null.rs"
+  {
+    echo '{'
+    sed -n '905,907p' sys/fs/unix.rs | sed 's/name_bytes == b"\." || name_bytes == b"\.\."/dot_name(\&key.name)/'
+    echo '}'
+  } > "$out/std_readdir_dot.rs"
   {
     sed -n '1090,1099p' sys/fs/unix.rs | sed -e 's/self.entry.d_type/entry.dtype/' \
       -e 's/Ok(FileType { mode: libc::S_IF\([A-Z]*\) })/Ok(S_IF\1)/' -e 's/libc::DT_/DT_/g' \

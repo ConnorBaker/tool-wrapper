@@ -194,63 +194,294 @@ verus! {
     pub(in crate::scratch_lease) trait Slot:File {
         fn raw(&self)->(slot:i32) ensures slot>=0, slot==self.slot();
     }
+    spec fn dot_bytes(name:Seq<u8>)->bool {
+        (name.len()==1 || name.len()==2) && name[0]==b'.' && (name.len()==1 || name[1]==b'.')
+    }
+    spec fn dot_entry(key:Key)->bool { dot_bytes(key.name@) }
+
+    spec fn visitable(world:DirectoryFacts,key:Key)->bool {
+        &&& key.root@==world.root && prepare::component(key.name@)
+        &&& if key.name@==world.context.marker_name {world.marker!=prepare::Marker::Missing} else {
+            world.contents.contains_key(key.name@) &&
+            (known(key.dtype) ==> (key.dtype==DT_DIR)==world.contents[key.name@].directory)
+        }
+    }
+
     trait Stream: DirectoryState {
-        spec fn yielded(&self)->Option<Result<Key,i32>>;
-        fn next(&mut self)->(r:Option<Result<Key,i32>>)
+        spec fn raw_errno(&self)->i32;
+        spec fn record(&self)->Seq<(Option<Key>,i32)>;
+        fn set_errno(&mut self,value:i32)
+            ensures final(self).raw_errno()==value, final(self).facts()==old(self).facts(),
+                final(self).record()==old(self).record();
+        fn errno(&self)->(ret:i32) ensures ret==self.raw_errno();
+        fn read_pointer(&mut self)->(r:Option<Key>)
+            requires old(self).raw_errno()==0,
             ensures final(self).facts()==(DirectoryFacts{remaining:final(self).facts().remaining,..old(self).facts()}),
-                final(self).yielded()==r, match r {
-                    None=>old(self).facts().contents.dom().is_empty(),
-                    Some(Ok(key))=>{
-                        let world=old(self).facts();
-                        &&& final(self).facts().remaining<world.remaining
-                        &&& key.root@==world.root && prepare::component(key.name@)
-                        &&& if key.name@==world.context.marker_name {world.marker!=prepare::Marker::Missing} else {
-                            world.contents.contains_key(key.name@) &&
-                            (known(key.dtype) ==> (key.dtype==DT_DIR)==world.contents[key.name@].directory)
-                        }
-                    },
-                    Some(Err(_))=>true,
+                final(self).record()==old(self).record().push((r,final(self).raw_errno())),
+                match r {
+                    None=>final(self).raw_errno()==0 ==> old(self).facts().contents.dom().is_empty(),
+                    Some(key)=>final(self).facts().remaining<old(self).facts().remaining &&
+                        (dot_entry(key) || visitable(old(self).facts(),key)),
                 };
+    }
+
+    fn dot_name(name:&[u8])->(yes:bool)
+        ensures yes==dot_bytes(name@),
+    {
+        (name.len()==1 || name.len()==2) && name[0]==b'.' && (name.len()==1 || name[1]==b'.')
+    }
+
+    fn read_pointer<S:Stream>(io:&mut S)->(r:Option<Key>)
+        ensures final(io).facts()==(DirectoryFacts{remaining:final(io).facts().remaining,..old(io).facts()}),
+            final(io).record()==old(io).record().push((r,final(io).raw_errno())),
+            match r {
+                None=>final(io).raw_errno()==0 ==> old(io).facts().contents.dom().is_empty(),
+                Some(key)=>final(io).facts().remaining<old(io).facts().remaining &&
+                    (dot_entry(key) || visitable(old(io).facts(),key)),
+            },
+    {
+        include!(concat!(env!("RUST_SCRATCH"),"/std_readdir.rs"))
+    }
+
+    fn stream_next<S:Stream>(io:&mut S,ended:&mut bool)->(r:Option<Result<Key,i32>>)
+        requires *old(ended) ==> old(io).facts().contents.dom().is_empty(),
+        ensures final(io).facts()==(DirectoryFacts{remaining:final(io).facts().remaining,..old(io).facts()}),
+            match r {
+                None=>old(io).facts().contents.dom().is_empty() && *final(ended),
+                Some(Err(e))=>*final(ended) && final(io).record().last()==(None,e) && e!=0,
+                Some(Ok(key))=>!*final(ended) && final(io).facts().remaining<old(io).facts().remaining &&
+                    visitable(old(io).facts(),key) && final(io).record().last().0==Some(key),
+            },
+    {
+        include!(concat!(env!("RUST_SCRATCH"),"/std_readdir_ended.rs"));
+        let ghost initial=io.facts();
+        loop
+            invariant !*ended, initial==old(io).facts(), io.facts()==(DirectoryFacts{remaining:io.facts().remaining,..initial}),
+                io.facts().remaining<=initial.remaining,
+            decreases io.facts().remaining,
+        {
+            let item=read_pointer(io);
+            proof {assert(io.record().last()==(item,io.raw_errno()));}
+            let key=match item {
+                Some(key)=>key,
+                None=>return include!(concat!(env!("RUST_SCRATCH"),"/std_readdir_null.rs")),
+            };
+            include!(concat!(env!("RUST_SCRATCH"),"/std_readdir_dot.rs"));
+            return Some(Ok(key));
+        }
     }
 
     struct ProcDirectory {
         candidate:u32, context:prepare::DirectoryContext, table:DescriptorTable,
     }
 
+    struct DirectoryOpen {number:u32, base:Option<i32>, flags:u32, mode:u32}
+    spec fn directory_open(target:Target)->DirectoryOpen {
+        match target {
+            Target::Gnu(Abi::Arm)=>DirectoryOpen{number:56,base:Some(-100i32),flags:542720,mode:0},
+            Target::Gnu(Abi::X86)=>DirectoryOpen{number:257,base:Some(-100i32),flags:591872,mode:0},
+            Target::Musl(Abi::Arm)=>DirectoryOpen{number:56,base:Some(-100i32),flags:671744,mode:0},
+            Target::Musl(Abi::X86)=>DirectoryOpen{number:2,base:None,flags:622592,mode:0},
+        }
+    }
+
+    fn directory_request(target:Target)->(r:DirectoryOpen)
+        ensures r==directory_open(target),
+    {
+        match target {
+            Target::Gnu(Abi::Arm)=>include!(concat!(env!("RUST_SCRATCH"),"/opendir-gnu-aarch64.rs")),
+            Target::Gnu(Abi::X86)=>include!(concat!(env!("RUST_SCRATCH"),"/opendir-gnu-x86_64.rs")),
+            Target::Musl(Abi::Arm)=>include!(concat!(env!("RUST_SCRATCH"),"/opendir-musl-aarch64.rs")),
+            Target::Musl(Abi::X86)=>include!(concat!(env!("RUST_SCRATCH"),"/opendir-musl-x86_64.rs")),
+        }
+    }
+
+    #[derive(Clone,Copy)]
+    struct BlockStat {mode:u32, block_size:i64}
+    enum DirectoryBuffer { Clamped(u64), Zeroed }
+    enum DirectoryCall {
+        Open(DirectoryOpen,Seq<u8>,i64),
+        Flag(native_fcntl::Request,i64),
+        Stat(u32,Result<BlockStat,i32>),
+        Allocate(u32,DirectoryBuffer,Result<(),i32>),
+        Close(u32),
+    }
+
     trait ReadDirectory: Utf8 {
         type Stream:Stream+EntryStatus+Mutate;
-        spec fn request(&self)->(Seq<u8>,Result<(),i32>);
+        spec fn operations(&self)->Seq<DirectoryCall>;
+        spec fn opened(&self)->Option<u32>;
         spec fn stream(&self)->Option<u32>;
         spec fn retired(&self)->Seq<u32>;
+        spec fn open_path(&self)->Seq<u8>;
 
-        fn opendir(&mut self,path:&[u8],Ghost(scope):Ghost<ProcDirectory>)->(r:Result<Self::Stream,i32>)
-            requires old(self).stream() is None, scope.table.contains_key(scope.candidate),
+        fn open_slot(&mut self,request:DirectoryOpen,path:&[u8],Ghost(scope):Ghost<ProcDirectory>)->(raw:i64)
+            requires old(self).stream() is None, old(self).opened() is None, scope.table.contains_key(scope.candidate),
                 crate::staged::names_slot(path@,scope.candidate),
-            ensures final(self).request()==(path@,match r {Ok(_)=>Ok(()),Err(e)=>Err(e)}),
-                final(self).retired()==old(self).retired(),
+            ensures -4095<=raw<=i32::MAX, final(self).operations()==old(self).operations().push(DirectoryCall::Open(request,path@,raw)),
+                final(self).retired()==old(self).retired(), final(self).stream() is None, final(self).open_path()==path@,
+                final(self).opened()==if raw<0 {None} else {Some(raw as u32)},
+                raw>=0 ==> !scope.table.contains_key(raw as u32);
+
+        fn mark(&mut self,request:native_fcntl::Request)->(raw:i64)
+            requires request.fd>=0, old(self).opened()==Some(request.fd as u32),
+            ensures final(self).opened()==old(self).opened(), final(self).stream()==old(self).stream(),
+                final(self).retired()==old(self).retired(), final(self).open_path()==old(self).open_path(),
+                final(self).operations()==old(self).operations().push(DirectoryCall::Flag(request,raw)), -4095<=raw<=0;
+
+        fn stat(&mut self,slot:u32)->(r:Result<BlockStat,i32>)
+            requires old(self).opened()==Some(slot),
+            ensures final(self).opened()==old(self).opened(), final(self).stream()==old(self).stream(),
+                final(self).retired()==old(self).retired(), final(self).open_path()==old(self).open_path(),
+                final(self).operations()==old(self).operations().push(DirectoryCall::Stat(slot,r));
+
+        fn buffer(&mut self,slot:u32,kind:DirectoryBuffer,Ghost(scope):Ghost<ProcDirectory>)->(r:Result<Self::Stream,i32>)
+            requires old(self).opened()==Some(slot), old(self).stream() is None, !scope.table.contains_key(slot),
+                crate::staged::names_slot(old(self).open_path(),scope.candidate),
+            ensures final(self).retired()==old(self).retired(), final(self).open_path()==old(self).open_path(),
+                final(self).operations()==old(self).operations().push(DirectoryCall::Allocate(slot,kind,match r {Ok(_)=>Ok(()),Err(e)=>Err(e)})),
                 match r {
                     Ok(stream)=>{
                         let world=stream.facts();
-                        &&& world.root==path@ && world.context==scope.context && world.created is None
-                        &&& final(self).stream()==Some(world.cursor) && !scope.table.contains_key(world.cursor)
+                        &&& world.root==old(self).open_path() && world.context==scope.context && world.created is None
+                        &&& world.cursor==slot && final(self).opened() is None && final(self).stream()==Some(slot)
                     },
-                    Err(_)=>final(self).stream() is None,
+                    Err(_)=>final(self).opened()==Some(slot) && final(self).stream() is None,
                 };
 
-        // The returning branch of Rust's DirStream destructor admits zero or
-        // EINTR. Native error and panic classification is shared with the
-        // recursive directory-stream proof.
+        fn close_opened(&mut self,slot:u32)
+            requires old(self).opened()==Some(slot),
+            ensures final(self).opened() is None, final(self).stream()==old(self).stream(),
+                final(self).retired()==old(self).retired().push(slot), final(self).open_path()==old(self).open_path(),
+                final(self).operations()==old(self).operations().push(DirectoryCall::Close(slot));
+
+        // This contract covers the returning branch of Rust's destructor.
         fn closedir_returning(&mut self,stream:Self::Stream)->(reply:(i32,i32))
             requires old(self).stream()==Some(stream.facts().cursor),
-            ensures final(self).stream() is None, final(self).retired()==old(self).retired().push(stream.facts().cursor),
+            ensures final(self).stream() is None, final(self).opened()==old(self).opened(),
+                final(self).retired()==old(self).retired().push(stream.facts().cursor),
                 reply.0==0 || reply.1==crate::native_dirstream::EINTR;
     }
 
-    fn read_dir<K:ReadDirectory>(io:&mut K,path:&[u8],scope:Ghost<ProcDirectory>)->(r:Result<K::Stream,i32>)
-        requires old(io).stream() is None, scope@.table.contains_key(scope@.candidate),
+    spec fn buffer_for(stat:BlockStat)->DirectoryBuffer {
+        let hint=stat.block_size as u64;
+        DirectoryBuffer::Clamped(if hint<32768 {32768} else if hint>1048576 {1048576} else {hint})
+    }
+
+    const GNU_MIN_BUFFER:u64=include!(concat!(env!("RUST_SCRATCH"),"/opendir-gnu-min.rs"));
+    const GNU_MAX_BUFFER:u64=include!(concat!(env!("RUST_SCRATCH"),"/opendir-gnu-max.rs"));
+
+    fn clamp_buffer(stat:BlockStat)->(r:DirectoryBuffer)
+        ensures r==buffer_for(stat),
+    {
+        let hint=stat.block_size as u64;
+        if hint<GNU_MIN_BUFFER {DirectoryBuffer::Clamped(GNU_MIN_BUFFER)}
+        else if hint>GNU_MAX_BUFFER {DirectoryBuffer::Clamped(GNU_MAX_BUFFER)}
+        else {DirectoryBuffer::Clamped(hint)}
+    }
+
+    spec fn dir_result<S:Stream>(end:Seq<DirectoryCall>,target:Target,path:Seq<u8>,r:Result<S,i32>)->bool {
+        end.len()>0 && match end[0] {
+            DirectoryCall::Open(request,coordinate,raw) if request==directory_open(target) && coordinate==path =>
+                if raw<0 { end.len()==1 && r==Err((-(raw as int)) as i32) } else {
+                    let slot=raw as u32;
+                    end.len()>1 && match (target,end[1]) {
+                        (Target::Gnu(_),DirectoryCall::Stat(fd,reply)) if fd==slot =>
+                            match reply {
+                                Err(e)=>end.len()==3 && end[2]==DirectoryCall::Close(slot) && r==Err(e),
+                                Ok(stat) if stat.mode & 0o170000!=0o040000=>
+                                    end.len()==3 && end[2]==DirectoryCall::Close(slot) && r==Err(ENOTDIR),
+                                Ok(stat)=>allocated(end,slot,buffer_for(stat),r),
+                            },
+                        (Target::Musl(abi),DirectoryCall::Flag(req,_)) if req==native_fcntl::call(abi,slot as i32,2,1) =>
+                            allocated(end,slot,DirectoryBuffer::Zeroed,r),
+                        _=>false,
+                    }
+                },
+            _=>false,
+        }
+    }
+
+    spec fn allocated<S:Stream>(calls:Seq<DirectoryCall>,slot:u32,kind:DirectoryBuffer,r:Result<S,i32>)->bool {
+        calls.len()>2 && match r {
+            Ok(stream)=>calls.len()==3 && calls[2]==DirectoryCall::Allocate(slot,kind,Ok(())) && stream.facts().cursor==slot,
+            Err(e)=>calls.len()==4 && calls[2]==DirectoryCall::Allocate(slot,kind,Err(e)) && calls[3]==DirectoryCall::Close(slot),
+        }
+    }
+
+    const ENOTDIR:i32=include!(concat!(env!("RUST_SCRATCH"),"/ENOTDIR.rs"));
+
+    fn libc_opendir<K:ReadDirectory>(io:&mut K,target:Target,path:&[u8],scope:Ghost<ProcDirectory>)->(r:Result<K::Stream,i32>)
+        requires old(io).stream() is None, old(io).opened() is None, scope@.table.contains_key(scope@.candidate),
             crate::staged::names_slot(path@,scope@.candidate),
-        ensures final(io).request()==(path@,match r {Ok(_)=>Ok(()),Err(e)=>Err(e)}),
-            final(io).retired()==old(io).retired(),
+        ensures final(io).opened() is None, final(io).open_path()==path@,
+            dir_result(final(io).operations().skip(old(io).operations().len() as int),target,path@,r),
+            match r {
+                Ok(stream)=>{
+                    let world=stream.facts();
+                    &&& world.root==path@ && world.context==scope@.context && world.created is None
+                    &&& final(io).stream()==Some(world.cursor) && !scope@.table.contains_key(world.cursor)
+                    &&& final(io).retired()==old(io).retired()
+                },
+                Err(_)=>final(io).stream() is None,
+            },
+    {
+        let request=directory_request(target);
+        let raw=io.open_slot(request,path,scope);
+        let ghost start=old(io).operations().len() as int;
+        proof {
+            assert(io.operations().skip(start) =~= seq![DirectoryCall::Open(request,path@,raw)]);
+        }
+        let slot=match crate::native_commit::owned_fd(raw) {
+            Ok(slot)=>slot as u32,Err(e)=>return Err(e),
+        };
+        let buffer=match target {
+            Target::Gnu(_)=>{
+                let observed=io.stat(slot);
+                proof {assert(io.operations().skip(start) =~=
+                    seq![DirectoryCall::Open(request,path@,raw),DirectoryCall::Stat(slot,observed)]);}
+                let error=match observed {
+                    Err(e)=>Some(e),
+                    Ok(stat) if stat.mode & 0o170000!=0o040000=>Some(ENOTDIR),
+                    Ok(_)=>None,
+                };
+                if let Some(error)=error {
+                    io.close_opened(slot);
+                    proof {assert(io.operations().skip(start) =~=
+                        seq![DirectoryCall::Open(request,path@,raw),DirectoryCall::Stat(slot,observed),DirectoryCall::Close(slot)]);}
+                    return Err(error);
+                }
+                clamp_buffer(observed.unwrap())
+            }
+            Target::Musl(_)=>{
+                let mark=native_fcntl::request(target,slot as i32,2,1);
+                let result=io.mark(mark);
+                proof {assert(io.operations().skip(start) =~=
+                    seq![DirectoryCall::Open(request,path@,raw),DirectoryCall::Flag(mark,result)]);}
+                DirectoryBuffer::Zeroed
+            }
+        };
+        let ghost before=io.operations().skip(start);
+        let result=io.buffer(slot,buffer,scope);
+        proof {
+            let reply=match &result {Ok(_)=>Ok(()),Err(e)=>Err(*e)};
+            assert(io.operations().skip(start) =~= before.push(DirectoryCall::Allocate(slot,buffer,reply)));
+        }
+        if let Err(e)=result {
+            io.close_opened(slot);
+            proof {
+                assert(io.operations().skip(start) =~=
+                    before.push(DirectoryCall::Allocate(slot,buffer,Err(e))).push(DirectoryCall::Close(slot)));
+            }
+        }
+        result
+    }
+
+    fn read_dir<K:ReadDirectory>(io:&mut K,target:Target,path:&[u8],scope:Ghost<ProcDirectory>)->(r:Result<K::Stream,i32>)
+        requires old(io).stream() is None, old(io).opened() is None, scope@.table.contains_key(scope@.candidate),
+            crate::staged::names_slot(path@,scope@.candidate),
+        ensures final(io).opened() is None, final(io).open_path()==path@,
+            dir_result(final(io).operations().skip(old(io).operations().len() as int),target,path@,r),
             match r {
                 Ok(stream)=>{
                     let world=stream.facts();
@@ -265,7 +496,7 @@ verus! {
 
     fn finish_entries<K:ReadDirectory>(io:&mut K,list:DirectoryEntries<K::Stream>)
         requires old(io).stream()==Some(list.cursor()),
-        ensures final(io).stream() is None, final(io).retired()==old(io).retired().push(list.cursor()),
+        ensures final(io).stream() is None, final(io).opened()==old(io).opened(), final(io).retired()==old(io).retired().push(list.cursor()),
     {
         let (raw,errno)=io.closedir_returning(list.entries);
         let continues=crate::native_dirstream::close_continues(raw,errno);
@@ -274,22 +505,21 @@ verus! {
 
     struct CursorKey { raw:Key, parent:Ghost<FileIdentity> }
     struct DirectoryEntries<S> {
-        entries:S, directory:Vec<u8>, slot:Ghost<u32>,
+        entries:S, directory:Vec<u8>, slot:Ghost<u32>, ended:bool,
         selected:Ghost<Option<CursorKey>>, failed:Ghost<Option<Error>>,
         removals:Ghost<Seq<prepare::Removal<Error>>>,
     }
 
-    fn entries<K:ReadDirectory,F:Slot>(io:&mut K,dir:&F,owner:u32,marker:&[u8],Ghost(table):Ghost<DescriptorTable>)
+    fn entries<K:ReadDirectory,F:Slot>(io:&mut K,target:Target,dir:&F,owner:u32,marker:&[u8],Ghost(table):Ghost<DescriptorTable>)
         ->(r:Result<DirectoryEntries<K::Stream>,i32>)
-        requires prepare::component(marker@), old(io).stream() is None, table.contains_key(dir.slot()),
-        ensures crate::staged::names_slot(final(io).request().0,dir.slot()),
-            final(io).retired()==old(io).retired(),
+        requires prepare::component(marker@), old(io).stream() is None, old(io).opened() is None, table.contains_key(dir.slot()),
+        ensures crate::staged::names_slot(final(io).open_path(),dir.slot()), final(io).opened() is None,
             final(io).stream()==match r {Ok(list)=>Some(list.cursor()),Err(_)=>None},
             match r {
-                Ok(list)=>final(io).request().1==Ok(()) && !table.contains_key(list.cursor()) && list.connected() && list.failed() is None &&
+                Ok(list)=>!table.contains_key(list.cursor()) && list.connected() && list.failed() is None &&
                     list@.context.directory==dir.identity() && list@.context.owner==owner &&
                     list@.context.marker_name==marker@ && list@.selected is None && list@.removals.len()==0,
-                Err(e)=>final(io).request().1==Err(e),
+                Err(_)=>true,
             },
     {
         let scope=Ghost(ProcDirectory{candidate:dir.slot(),table,
@@ -308,23 +538,17 @@ verus! {
     impl<S:Stream> DirectoryEntries<S> {
         fn read_next(&mut self)->(r:prepare::NextEntry<Key,i32>)
             requires old(self).entries.facts().root==old(self).directory@,
+                old(self).ended ==> old(self).entries.facts().contents.dom().is_empty(),
             ensures final(self).directory==old(self).directory, final(self).slot==old(self).slot,
                 final(self).selected==old(self).selected, final(self).failed==old(self).failed,
                 final(self).removals==old(self).removals,
                 final(self).entries.facts()==(DirectoryFacts{remaining:final(self).entries.facts().remaining,..old(self).entries.facts()}),
-                match(final(self).entries.yielded(),r) {
-                    (None,Ok(None))=>old(self).entries.facts().contents.dom().is_empty(),
-                    (Some(Err(e)),Err(returned))=>returned==e,
-                    (Some(Ok(k)),Ok(Some((key,name))))=>{
-                        let world=old(self).entries.facts();
-                        &&& key==k && name@==k.name@ && prepare::component(name@) && key.root@==old(self).directory@
-                        &&& final(self).entries.facts().remaining<world.remaining
-                        &&& if name@==world.context.marker_name {world.marker!=prepare::Marker::Missing} else {
-                            world.contents.contains_key(name@) &&
-                            (known(key.dtype) ==> (key.dtype==DT_DIR)==world.contents[name@].directory)
-                        }
-                    },
-                    _=>false,
+                match r {
+                    Ok(None)=>old(self).entries.facts().contents.dom().is_empty() && final(self).ended,
+                    Err(e)=>final(self).ended && final(self).entries.record().last()==(None,e) && e!=0,
+                    Ok(Some((key,name)))=>name@==key.name@ && !final(self).ended &&
+                        final(self).entries.facts().remaining<old(self).entries.facts().remaining &&
+                        visitable(old(self).entries.facts(),key),
                 },
         {
             include!(concat!(env!("RUST_SCRATCH"),"/next.rs"))
@@ -484,6 +708,7 @@ verus! {
             &&& prepare::component(world.context.marker_name)
             &&& crate::staged::names_slot(world.root,self.slot@)
             &&& world.created is None
+            &&& self.ended && self.failed@ is None ==> world.contents.dom().is_empty()
             &&& self.selected@ matches Some(key) ==> {
                 let name=key.raw.name@;
                 &&& key.raw.root@==world.root && key.parent@==world.context.directory
@@ -637,6 +862,7 @@ verus! {
         closed spec fn consistent(&self)->bool {
             &&& self.candidate@.owner matches Some(f) ==> self.path.1.table().contains_key(f.slot()) &&
                 self.path.1.table()[f.slot()].description==f.description()
+            &&& self.listing.opened() is None
             &&& match self.anchor@ {
                 Some((input,r))=>public::anchored(input,self.cwd.observations(),self.path.0,r),
                 None=>self.cwd.observations().len()==0,
@@ -714,7 +940,7 @@ verus! {
         }
 
         fn entries(&mut self,dir:&K::File,owner:u32,marker:&[u8])->Result<DirectoryEntries<R::Stream>,Error> {
-            let result=match entries(&mut self.listing,dir,owner,marker,Ghost(self.path.1.table())) {
+            let result=match entries(&mut self.listing,self.target,dir,owner,marker,Ghost(self.path.1.table())) {
                 Ok(entries)=>Ok(entries),Err(e)=>Err(Error::Os(e)),
             };
             proof {
