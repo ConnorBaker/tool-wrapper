@@ -187,6 +187,16 @@ impl Process {
     pub(super) closed spec fn fork_fields(&self) -> ForkFields { self.origin@.1 }
 
     pub(super) closed spec fn environment(&self) -> Option<Env> { self.origin@.4 }
+
+    pub(super) closed spec fn fork_mask(&self) -> Option<crate::fork_mask::Receipt> { self.origin@.5 }
+
+    #[verifier::type_invariant]
+    spec fn fork_observed(&self) -> bool { launch_channel::reports_parent_fork(self.origin@,self.pid) }
+
+    pub(super) fn observed_fork(&self)
+        ensures self.fork_mask() matches Some(receipt) && crate::fork_mask::captured(receipt)
+            && receipt.fork.1 == Ok(self.key().1),
+    { proof { use_type_invariant(self); } }
 }
 
 struct Endpoint {

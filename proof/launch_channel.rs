@@ -13,7 +13,8 @@ use crate::stdio_guard::occupied as reserved_stdio;
 #[cfg(pinned_response)]
 use crate::supervised_command::{Child, ChildState};
 use crate::{
-    child_setup, command_setup, native_group, native_invocation, native_pipes, supervised_command,
+    child_setup, command_setup, fork_mask, native_group, native_invocation, native_pipes,
+    supervised_command,
 };
 use vstd::prelude::*;
 
@@ -127,9 +128,22 @@ pub(super) type Birth = (int,i32);
 
 pub(super) type InheritedEnvironment = (usize,crate::execvp::Words);
 
-pub(super) type ForkOrigin = (Birth,native_pipes::ForkFields,DescriptorTable,InheritedEnvironment,Option<supervised_command::Env>);
+pub(super) type ForkOrigin = (Birth,native_pipes::ForkFields,DescriptorTable,InheritedEnvironment,
+    Option<supervised_command::Env>,Option<fork_mask::Receipt>);
+
+pub(super) open spec fn reports_parent_fork(origin:ForkOrigin,pid:i32) -> bool {
+    origin.5 matches Some(receipt) && fork_mask::captured(receipt) && receipt.fork.1 == Ok(pid)
+}
 
 pub(super) enum Perspective { Parent, Child }
+
+pub(super) closed spec fn fork_masks(view:Perspective,r:Result<i32,i32>,origin:Option<ForkOrigin>) -> bool {
+    match (view,r,origin) {
+        (Perspective::Parent,Ok(pid),Some(fields)) => reports_parent_fork(fields,pid),
+        (Perspective::Parent,Ok(_),None) => false,
+        _ => true,
+    }
+}
 
 pub(super) closed spec fn observed_fork(view: Perspective, reply: Result<i32,i32>, birth: Option<Birth>) -> bool {
     match (view,reply,birth) {
@@ -189,6 +203,7 @@ pub(super) trait Linux: Table {
                 &&& observed_fork(view@,r,match origin { Some(fields) => Some(fields.0), None => None })
                 &&& origin matches Some(fields) ==> fields.1 == command@ && fields.2 == old(self).table()
                     && fields.3 == Self::locked_environment(guard) && fields.4 == override_env@
+                &&& fork_masks(view@,r,origin)
             }),
             final(self).table() == old(self).table();
 
@@ -293,6 +308,7 @@ fn fork<K: Linux>(io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pi
             &&& observed_fork(view@,r,match origin { Some(fields) => Some(fields.0), None => None })
             &&& origin matches Some(fields) ==> fields.1 == command@ && fields.2 == old(io).table()
                 && fields.3 == K::locked_environment(guard) && fields.4 == override_env@
+            &&& fork_masks(view@,r,origin)
         }),
         final(io).table() == old(io).table(),
 {
@@ -756,6 +772,7 @@ pub(super) closed spec fn launch_trace(start: Seq<Event>, trace: Seq<Event>, sid
                     && trace == guarded.push(Event::Fork(Ok(0),Some(origin))).push(Event::AlwaysAbort)
                         .push(Event::ForgetLock(environment)).push(Event::Close(input)),
                 Event::Fork(Ok(pid),Some(origin)) => pid > 0 && origin.3 == environment
+                    && reports_parent_fork(origin,pid)
                     && (side matches LaunchSide::Parent(reply)
                         && report(guarded.push(Event::Fork(Ok(pid),Some(origin))).push(Event::Unlock(environment)),
                             trace,input,output,pid,reply)),
@@ -800,7 +817,8 @@ pub(super) fn ordinary_fork<K: Linux>(
         view@ is Child && side is Parent ==> (side matches LaunchSide::Parent(Outcome::Error(_))
             && channel_endpoints(old(io).trace(),final(io).trace()) is None),
         side matches LaunchSide::Parent(Outcome::Admit(pid)) ==>
-            channel_birth(old(io).trace(),final(io).trace()) matches Some((_,child)) && pid > 0 && child == pid,
+            channel_origin(old(io).trace(),final(io).trace()) matches Some(origin)
+                && pid > 0 && origin.0.1 == pid && reports_parent_fork(origin,pid),
         side matches LaunchSide::Parent(result) && !(result is Panic) ==>
             final(io).table() == old(io).table(),
         side matches LaunchSide::Child { output } ==>

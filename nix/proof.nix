@@ -327,6 +327,10 @@ let
       hash = "sha256-hzY8JPEOBjIes2J2VSEJTpRHH2v/i84taz5A858ASVM=";
     };
   };
+  forkMask = pkgs.callPackage ./fork-mask.nix {
+    inherit muslSrc;
+    gnuSrc = pkgs.glibc.src;
+  };
   nativeSignals = pkgs.callPackage ./native-signals.nix { inherit src vendor; };
   nativeDiagnostic = pkgs.callPackage ./native-diagnostic.nix {
     inherit src vendor;
@@ -501,6 +505,7 @@ in
     LIBRARY_ENTRY=${libraryEntry} REPORT_CLI=${reportCli} PUBLIC_PRODUCER=${publicProducer} STATIC_EXIT=${staticExit} NATIVE_DIAGNOSTIC=${nativeDiagnostic} PUBLIC_EXEC=${publicExec} \
       NATIVE_UNLINK=${nativeUnlink} \
       RAW_SIGNALS=${rawSignals} \
+      FORK_MASK=${forkMask} \
       NATIVE_PIPES=${nativePipes} NATIVE_GROUP=${nativeGroup} NATIVE_SIGNALS=${nativeSignals} \
       NATIVE_ARCHIVE_API=${archiveApi} \
       NATIVE_ARCHIVE_METADATA=${archiveMetadata} OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} NATIVE_ELF_EDITOR=${nativeElfEditor} NATIVE_ARTIFACT_MUTATION=${nativeArtifactMutation} NATIVE_ARTIFACT_READ=${nativeArtifactRead} RUST_UNIX_FILE_EXT=${unixFileExt} NATIVE_STORE_SCAN=${nativeStoreScan} \

@@ -1460,9 +1460,15 @@ The admitted watched mask includes SIGCHLD after libc normalization and
 kernel filtering. The installed kernel disposition is default with neither
 child-notification suppression nor automatic reaping. Returning spawn
 carries that observation into the wait timeline of its exact new child.
-It assumes the same calling thread and stable parent signal configuration
-across launch. Restoring the forked child's copied state leaves the
-parent's copy in place.
+The ordinary parent fork proof observes an initialized raw mask save
+in every scope. GNU blocks the full set for its clone. Musl blocks the
+application set around an inner full-set block and fork or clone. Both
+restore the saved values in scope order. A failed internal restore may
+keep additional signals blocked while preserving the wait guard. An
+ignored save failure can leave the libc slot without an initialized mask.
+The checked admission assumes each internal save succeeds and atfork
+handlers preserve caller signal state. The forked child changes its own
+separate copy.
 [Native signal refinement](../proof/native_signals.rs) · [Source connection](../nix/native-signals.nix) · [Child admission](../proof/native_parent.rs)
 
 The mask law applies at each kernel observation. glibc strips its reserved

@@ -961,16 +961,29 @@ scheduling remain environmental.
 [Mask projection](../proof/raw_signals.rs) · [Action projection](../proof/raw_sigaction.rs) ·
 [Source connection](../nix/raw-signals.sh) · [Domain law](./design.md#deriving-native-signal-state)
 
-The ordinary parent fork frame assumes successful internal signal-mask
-save and restore calls in libc and atfork handlers that preserve the
-parent's configuration. In pinned GNU libc 2.44, `_Fork` uses the abort
-lock's internal mask save and restore. Musl 1.2.6 does so in both `fork`
-and `_Fork`. Both ignore the raw results, so a syscall filter can prevent
-a saving call from initializing the old mask. This proof assumes those
-internal operations succeed. Adding `SA_NOCLDWAIT` to production setup
-fails the child-admission guarantee. Replacing job control's unblock with
-a block fails the exact raw mask-call assertion.
-[Launch receipt](../proof/launch_channel.rs) · [Setup](../proof/native_signals.rs) · [Stop](../proof/native_stop.rs)
+The parent fork receipt derives its returned calling-thread mask from the
+pinned GNU and musl operations. GNU saves the full mask around clone and
+musl nests a full-mask scope inside an application-mask scope. The source
+check retains the raw mask inputs, eight-byte size, slot ownership,
+syscall arguments and scope order for both ABIs. With initialized saves
+and stable atfork effects, a failed restore can leave additional signals
+blocked and preserves the wait guard. The outer restore's success gives
+the exact original mask under Linux's normalized mask storage.
+Both libcs ignore internal mask syscall errors. A failed save can leave
+uninitialized storage and invalidate the guard even after a successful
+fork. In the returning musl model, a successful outer restore can hide
+an interval when an uninitialized inner restore lost the guard. A mask
+check after fork observes only the returned state. Admission assumes the
+raw saves complete successfully and that other participants preserve the
+calling thread's mask and disposition. The wrapper's report continues to
+use the original Rust launch result. Swapping the GNU save and restore
+in the pinned C body fails the exact operation order proof.
+[Native fork proof](../proof/fork_mask.rs) · [Source connection](../nix/fork-mask.sh) · [Launch receipt](../proof/launch_channel.rs)
+
+Adding `SA_NOCLDWAIT` to production setup fails the child-admission
+guarantee. Replacing job control's unblock with a block fails the exact
+raw mask-call assertion.
+[Setup](../proof/native_signals.rs) · [Stop](../proof/native_stop.rs)
 
 A successful guarded spawn carries the handle, PID and exact output peers
 into the shared supervision and cleanup driver. Its admission derives pipe

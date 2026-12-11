@@ -87,6 +87,7 @@ mod native_forward;
 mod native_fcntl;
 mod native_invocation;
 
+mod fork_mask;
 #[verus_verify]
 mod native_signals;
 mod raw_sigaction;

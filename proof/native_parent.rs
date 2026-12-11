@@ -14,23 +14,30 @@ use crate::supervision::DirectChild;
 use crate::wake::{self, Timeline};
 #[cfg(pinned_response)]
 use crate::{artifact_exact_write, response_stage, supervised_command};
-use crate::{native_group, native_signals};
+use crate::{fork_mask, native_group, native_signals};
 #[cfg(pinned_response)]
 use supervised_command::{Child, Effect, HookBatch};
 
 verus! {
 
-// A successful private launch channel establishes an exclusive wait timeline
-// for that Process. Ordinary parent fork and its private launch handshake
-// preserve the setup observation in this same calling thread. Taking the
-// witness makes no descriptor or process call.
+// The private launch receipt supplies the actual native mask calls in the
+// same calling thread. Atfork handlers and other participants preserve its
+// signal configuration. Linux owns the new child identity and wait clock.
 trait ForkTimeline: Linux<Error=Error> {
     type Child: native_child::Kernel;
 
-    fn established(&mut self, process: &Process, observed: Ghost<(Mask, signals::KernelAction)>) -> (native: Self::Child)
+    fn established(&mut self, process: &Process, observed: Ghost<(Mask, signals::KernelAction)>)
+        -> (native: Self::Child)
         requires old(self).pipe_history().launches.len() > 0,
-            old(self).pipe_history().launches.last().1 == Ok(*process),
-        ensures native.owner() == process.key(), signals::child_observation(&native) == observed@,
+            old(self).pipe_history().launches.last().1 == Ok(*process), process.fork_mask() is Some,
+        ensures native.owner() == process.key(),
+            ({
+                let receipt = process.fork_mask()->Some_0;
+                &&& receipt.entry == observed@.0
+                &&& receipt.target == crate::native_stop::Kernel::target(&native)
+                &&& signals::child_observation(&native) == (receipt.returned,observed@.1)
+                &&& fork_mask::saved(receipt)
+            }),
             final(self).pipe_history() == old(self).pipe_history(),
             final(self).table() == old(self).table(), final(self).trace() == old(self).trace();
 }
@@ -109,8 +116,13 @@ impl<T: native_group::Linux,K: ForkTimeline> Parent for LinuxLaunch<T,K> {
                 Err(error)
             }
             Ok(child) => {
-                let native = self.pipes.kernel.established(child.receipt(),Ghost(signals.child_observation()));
-                proof { child.output_peers(self.pipes.kernel.table()); }
+                let process = child.receipt();
+                process.observed_fork();
+                let native = self.pipes.kernel.established(process,Ghost(signals.child_observation()));
+                proof {
+                    fork_mask::parent_mask(process.fork_mask()->Some_0);
+                    child.output_peers(self.pipes.kernel.table());
+                }
                 let owned = native_child::admit(child,native,Ghost(group));
                 self.stage = Ghost(Stage::Spawned(owned.state().admission,*watched,None));
                 Ok(owned)

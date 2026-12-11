@@ -594,6 +594,19 @@ and only the synchronous receiver can consume it under the exclusive
 consumer premise.
 [Process effects](./io-model.md#process-effects)
 
+A parent that returns from an ordinary fork has the entry signal mask
+when every enclosing mask scope successfully restores what it saved.
+A successful save blocks additional signals and saves the preceding
+mask atomically. A failed restore can leave additional signals blocked.
+With initialized saved masks, a signal blocked on entry stays blocked
+through the parent branch, including after a failed restore. The fork
+itself copies the mask into a different process. Its parent return leaves
+that thread's mask and disposition in place. This law assumes atfork
+handlers and other participants do not change the calling thread's mask
+or the process disposition. An ignored save failure can leave a scope
+with no initialized mask to restore and invalidates this guarantee.
+[Native signal and fork boundary](./verification.md#lifecycle-proof-boundary)
+
 ### Deriving process completion
 
 A returned signal status requests reproduction in the calling process. The
