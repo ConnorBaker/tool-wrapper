@@ -365,6 +365,7 @@ fn allocate_pair<K: Linux>(io: &mut K, family: i32, flags: i32, protocol: i32)
         final(io).trace() == old(io).trace().push(Event::SocketPair(family,flags,protocol,r)),
         native_commit::retains(old(io),final(io)),
         paired_slots(current_slots(old(io)),current_slots(final(io)),flags,r),
+        final(io).history().len() == old(io).history().len() + 1,
         added_pair(old(io).table(),final(io).table(),flags,r),
 {
     let result = io.raw_socketpair(family,flags,protocol);
@@ -403,6 +404,7 @@ fn release<K: Linux>(io: &mut K, fd: i32)
 fn lock_environment<K:Linux>(io: &mut K) -> (guard:K::EnvGuard)
     ensures final(io).pipe_history() == old(io).pipe_history(),
         final(io).trace() == old(io).trace().push(Event::ReadLock(K::locked_environment(&guard))),
+        final(io).history().len() == old(io).history().len() + 1,
         final(io).table() == old(io).table(), native_commit::retains(old(io),final(io)),
         unchanged_slots(old(io),final(io)),
 {
@@ -468,6 +470,7 @@ fn socketpair<K: Linux>(io: &mut K, fam: i32, ty: i32) -> (r: Result<(i32,i32),i
         added_pair(old(io).table(),final(io).table(),ty|SOCK_CLOEXEC,r),
         native_commit::retains(old(io),final(io)),
         paired_slots(current_slots(old(io)),current_slots(final(io)),ty|SOCK_CLOEXEC,r),
+        final(io).history().len() == old(io).history().len() + 1,
 {
     pinned!("socketpair")
 }
@@ -479,6 +482,7 @@ fn allocate<K: Linux>(io: &mut K) -> (r: Result<(i32,i32),i32>)
         added_pair(old(io).table(),final(io).table(),SOCK_SEQPACKET|SOCK_CLOEXEC,r),
         native_commit::retains(old(io),final(io)),
         paired_slots(current_slots(old(io)),current_slots(final(io)),SOCK_SEQPACKET|SOCK_CLOEXEC,r),
+        final(io).history().len() == old(io).history().len() + 1,
         r matches Ok((input,output)) ==> pair_at(final(io).table(),input,output),
 {
     let reply = pinned!("allocate");
@@ -494,8 +498,10 @@ fn fork<K: Linux>(io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pi
         ({
             let origin = final(io).trace().last()->Fork_1;
             &&& final(io).trace() == old(io).trace().push(Event::Fork(r,origin))
+            &&& final(io).history() == old(io).history().push((Call::ForkChannel(Event::Fork(r,origin)),Reply::Done))
             &&& observed_fork(view@,r,match origin { Some(fields) => Some(fields.0), None => None })
-            &&& origin matches Some(fields) ==> fields.1 == command@ && fields.2 == old(io).table()
+            &&& origin matches Some(fields) ==> fields.1 == command@
+                && fields.2 == descriptors(current_slots(old(io)))
                 && fields.3 == K::locked_environment(guard) && fields.4 == override_env@
             &&& fork_masks(view@,r,origin)
         }),
@@ -1023,6 +1029,22 @@ pub(super) open spec fn channel_endpoints(start: Seq<Event>, trace: Seq<Event>) 
     } else { None }
 }
 
+pub(super) open spec fn fork_cut<I:Observations>(before:&I) -> int {
+    before.history().len() as int + 2
+}
+
+proof fn retain_birth<I:Linux>(before:&I,locked:&I,forked:&I,after:&I,reply:Result<i32,i32>,origin:ForkOrigin)
+    requires locked.history().len() == fork_cut(before),
+        forked.history() == locked.history().push((Call::ForkChannel(Event::Fork(reply,Some(origin))),Reply::Done)),
+        origin.2 == descriptors(current_slots(locked)),
+        native_commit::retains(locked,forked), native_commit::retains(forked,after),
+    ensures origin.2 == descriptors(after.slots_at(fork_cut(before))),
+        after.history()[fork_cut(before)].0 == Call::ForkChannel(Event::Fork(reply,Some(origin))),
+{
+    native_commit::retain(locked,forked,after);
+    assert(after.history()[fork_cut(before)] == forked.history()[fork_cut(before)]);
+}
+
 pub(super) fn ordinary_fork<K: Linux>(
     io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>, env: Ghost<Option<supervised_command::Env>>,
 ) -> (side: LaunchSide)
@@ -1034,8 +1056,12 @@ pub(super) fn ordinary_fork<K: Linux>(
         side matches LaunchSide::Parent(result) && !(result is Panic) ==>
             current_slots(final(io)) == current_slots(old(io)),
         view@ is Parent ==> side is Parent,
-        channel_origin(old(io).trace(),final(io).trace()) matches Some(origin) ==>
-            origin.1 == command@ && origin.4 == env@ && retains(old(io).table(),origin.2),
+        channel_origin(old(io).trace(),final(io).trace()) matches Some(origin) ==> {
+            &&& origin.1 == command@ && origin.4 == env@ && retains(old(io).table(),origin.2)
+            &&& origin.2 == descriptors(final(io).slots_at(fork_cut(old(io))))
+            &&& final(io).history()[fork_cut(old(io))].0 matches Call::ForkChannel(Event::Fork(_,Some(at_birth)))
+                && at_birth == origin
+        },
         view@ is Child && side is Parent ==> (side matches LaunchSide::Parent(Outcome::Error(_))
             && channel_endpoints(old(io).trace(),final(io).trace()) is None),
         side matches LaunchSide::Parent(Outcome::Admit(pid)) ==>
@@ -1094,7 +1120,7 @@ pub(super) fn ordinary_fork<K: Linux>(
             return LaunchSide::Parent(Outcome::Error(e));
         }
     };
-    proof { assert(retains(before,paired)); }
+    proof { locked.descriptor_cut(); assert(retains(before,paired)); }
     if in_child(pid) {
         let ghost just_forked = io.trace();
         pinned!("child-isolate");
@@ -1102,6 +1128,8 @@ pub(super) fn ordinary_fork<K: Linux>(
         child_close(io,input);
         proof {
             native_commit::retain(old(io),&isolated,io);
+            native_commit::retain(&forked,&isolated,io);
+            retain_birth(old(io),&locked,&forked,io,reply,just_forked.last()->Fork_1->Some_0);
             assert(io.table() =~= before.insert(output as u32,paired[output as u32]));
             assert(io.table().remove(output as u32) =~= before);
             assert(channel_origin(start,io.trace()) == just_forked.last()->Fork_1);
@@ -1116,6 +1144,8 @@ pub(super) fn ordinary_fork<K: Linux>(
         proof {
             native_commit::retain(old(io),&forked,&unlock_at);
             native_commit::retain(old(io),&unlock_at,io);
+            native_commit::retain(&forked,&unlock_at,io);
+            retain_birth(old(io),&locked,&forked,io,reply,just_forked.last()->Fork_1->Some_0);
             if !(parent is Panic) {
                 assert(current_slots(io) =~= current_slots(old(io)));
             }
