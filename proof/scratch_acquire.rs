@@ -1,6 +1,7 @@
 //! Native scratch requests and their ordinary Linux replies.
 
 use super::*;
+use crate::native_fdopendir::{self, BlockStat};
 pub(super) use crate::native_metadata::{Stat, file_identity};
 use crate::native_readdir::{self, Reader, ScanState};
 use crate::public_files::{Utf8, descriptor_path};
@@ -290,9 +291,7 @@ verus! {
         }
     }
 
-    #[derive(Clone,Copy)]
-    struct BlockStat {mode:u32, block_size:i64}
-    enum DirectoryBuffer { Clamped(u64), Zeroed }
+    enum DirectoryBuffer { Clamped(usize), Zeroed }
     enum DirectoryCall {
         Open(DirectoryOpen,Seq<u8>,i64),
         Flag(native_fcntl::Request,i64),
@@ -361,20 +360,7 @@ verus! {
     }
 
     spec fn buffer_for(stat:BlockStat)->DirectoryBuffer {
-        let hint=stat.block_size as u64;
-        DirectoryBuffer::Clamped(if hint<32768 {32768} else if hint>1048576 {1048576} else {hint})
-    }
-
-    const GNU_MIN_BUFFER:u64=include!(concat!(env!("RUST_SCRATCH"),"/opendir-gnu-min.rs"));
-    const GNU_MAX_BUFFER:u64=include!(concat!(env!("RUST_SCRATCH"),"/opendir-gnu-max.rs"));
-
-    fn clamp_buffer(stat:BlockStat)->(r:DirectoryBuffer)
-        ensures r==buffer_for(stat),
-    {
-        let hint=stat.block_size as u64;
-        if hint<GNU_MIN_BUFFER {DirectoryBuffer::Clamped(GNU_MIN_BUFFER)}
-        else if hint>GNU_MAX_BUFFER {DirectoryBuffer::Clamped(GNU_MAX_BUFFER)}
-        else {DirectoryBuffer::Clamped(hint)}
+        DirectoryBuffer::Clamped(native_fdopendir::clamped(stat))
     }
 
     spec fn dir_result<S:Stream>(end:Seq<DirectoryCall>,target:Target,path:Seq<u8>,r:Result<S,i32>)->bool {
@@ -449,7 +435,7 @@ verus! {
                         seq![DirectoryCall::Open(request,path@,raw),DirectoryCall::Stat(slot,observed),DirectoryCall::Close(slot)]);}
                     return Err(error);
                 }
-                clamp_buffer(observed.unwrap())
+                DirectoryBuffer::Clamped(native_fdopendir::clamp(observed.unwrap()))
             }
             Target::Musl(_)=>{
                 let mark=native_fcntl::request(target,slot as i32,2,1);

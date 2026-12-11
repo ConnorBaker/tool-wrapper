@@ -28,6 +28,8 @@ mod native_arc;
 #[verus_verify]
 mod native_dirstream;
 #[verus_verify]
+mod native_fdopendir;
+#[verus_verify]
 mod native_readdir;
 
 #[verus_verify]

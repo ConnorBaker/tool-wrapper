@@ -171,9 +171,6 @@ runCommand "rust-linux-scratch-lease" { } ''
     grep -Fq 'if (__glibc_unlikely (__fstat64_time64 (fd, &statbuf) < 0))' "$gnu_open"
     grep -Fq 'if (__glibc_unlikely (! S_ISDIR (statbuf.st_mode)))' "$gnu_open"
     grep -Fq 'return __alloc_dir (fd, true, 0, &statbuf);' "$gnu_open"
-    sed -n 's/.*enum { allocation_size = \([0-9]*\) };/\1/p' "$gnu_open" > "$out/opendir-gnu-min.rs"
-    sed -n 's/.*enum { max_buffer_size = \([0-9]*\) };/\1/p' "$gnu_open" > "$out/opendir-gnu-max.rs"
-    test -s "$out/opendir-gnu-min.rs" && test -s "$out/opendir-gnu-max.rs"
     grep -Fq 'opendir_oflags = O_RDONLY|O_NDELAY|O_DIRECTORY|O_LARGEFILE|O_CLOEXEC' sysdeps/unix/sysv/linux/opendir.c
     grep -Fq 'return INLINE_SYSCALL_CALL (openat, AT_FDCWD, file, oflag | O_LARGEFILE,' sysdeps/unix/sysv/linux/open64_nocancel.c
     grep -Fxq '  int mode = 0;' sysdeps/unix/sysv/linux/open64_nocancel.c

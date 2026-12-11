@@ -605,7 +605,11 @@ open acquires no owner. The level borrows that exact slot for `fdopendir`.
 On failure, it samples the error before dropping its raw owner. On success,
 the live stream inherits ownership of that same slot and exposes its number
 as the base for child operations. A child call borrows that base throughout
-the call and leaves the enclosing level live.
+the call and leaves the enclosing level live. GNU checks the directory mode
+and readable status flags, then requires the close-on-exec update before
+allocation. Musl checks the path-only flag and directory mode, allocates
+storage, and attempts the flag update without checking its result. The
+original Rust open requests close-on-exec for both libcs.
 
 A successful open fixes the directory object for the returned slot. The
 opened object is the value of the exact entry looked up in the sampled

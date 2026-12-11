@@ -615,8 +615,15 @@ strong occurrence. Loop scopes, initialized field drops and the contained
 The source boundary covers GNU and musl on aarch64 and x86_64. Both
 `fdopendir` variants retain the input slot on failure and adopt the same
 slot on success. GNU can report a failed close-on-exec flag update during
-admission. musl issues the flag update and ignores its result. The original
-Rust open requests close-on-exec. Both libcs can reuse their record buffer
+admission and checks the directory and status flags before allocation. Musl
+checks its status flags before the directory mode, then allocates and ignores
+the result of the flag update. A failed musl `F_GETFL` reaches its path-only
+bit test as `-1` and yields `EBADF`. GNU returns the errno from its failed
+`F_GETFL`. Linux ignores the unused variadic word for that command. The
+original Rust open requests close-on-exec, so these admission steps preserve
+the descriptor table. The directory metadata sample and allocator are
+scoped boundary inputs. [Pinned admission](../proof/native_fdopendir.rs).
+Both libcs can reuse their record buffer
 on the next read and translate a kernel `getdents64` `ENOENT` to exhaustion.
 Both free the stream and issue one close of its original slot. musl maps a
 kernel close `EINTR` to success. Rust also accepts a libc-level `EINTR`.
