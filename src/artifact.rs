@@ -9,6 +9,11 @@ mod rewrite;
 mod sections;
 mod table_driver;
 
+#[cfg(kani)]
+#[doc(hidden)]
+#[path = "../proof/elf_allocation.rs"]
+pub mod elf_allocation_proof;
+
 use crate::archive::header;
 use crate::file_bytes::{within, write_at};
 use range::range_end;

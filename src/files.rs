@@ -12,6 +12,9 @@ mod inputs;
 #[cfg(kani)]
 #[path = "../proof/response_owners.rs"]
 mod response_owners;
+#[cfg(kani)]
+#[path = "../proof/response_storage.rs"]
+mod response_storage;
 use crate::read_budget;
 pub(crate) mod staged;
 

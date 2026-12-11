@@ -28,6 +28,10 @@
   "direct_close_consumes_one_slot_and_preserves_errno": [
     "successful release ignores stale errno", "interrupted release without retry", "writeback failure preserves errno"
   ],
+  "elf_allocation_failure_stops_before_positioned_read": [
+    "failed ELF header reservation", "failed reservation at a large file offset",
+    "failed reservation with a large byte count"
+  ],
   "files::response_owners::public_rewrite_owners_both": ["both callback owners reach PreparedArgs"],
   "files::response_owners::public_rewrite_owners_break": ["break releases a previously accepted owner"],
   "files::response_owners::public_rewrite_owners_callback_error": ["callback error releases a previously accepted owner"],
@@ -35,6 +39,12 @@
   "files::response_owners::public_rewrite_owners_second": ["only the second owner reaches PreparedArgs"],
   "files::response_owners::public_rewrite_owners_unchanged": ["unchanged rewrite releases tentative owners"],
   "files::response_owners::public_rewrite_owners_validation_error": ["validation error releases accepted owners"],
+  "files::response_storage::native_response_registration_keeps_its_relocated_slot": [
+    "response image moves above stdio with the prior owner retained"
+  ],
+  "files::response_storage::native_response_write_failure_closes_its_candidate": [
+    "partial response write rolls back its unpublished slot"
+  ],
   "job_control_stop_matches_linux_abi": [
     "complete a returning stop", "failed stop install avoids further calls",
     "failed raise skips unblock", "failed unblock still restores",
@@ -87,5 +97,8 @@
     "both restorations succeed", "mask restored after action failure", "mask restoration error",
     "action error beats mask error"
   ],
-  "sparse_reads_return_the_requested_file_bytes": []
+  "sparse_reads_return_the_requested_file_bytes": [],
+  "response::response_loader::public_visit_uses_observed_include_and_stops_before_next_field": [
+    "observed byte is prepared before the only reached callback"
+  ]
 }

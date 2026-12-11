@@ -3,6 +3,8 @@
 #[path = "contracts/descriptor_hooks.rs"]
 mod descriptor_hooks;
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
@@ -17,6 +19,42 @@ use tool_wrapper::{
     },
     wrap_tool,
 };
+
+thread_local! {
+    static ALLOCATION_TO_FAIL: Cell<usize> = const { Cell::new(0) };
+}
+
+struct FixtureAllocator;
+
+// SAFETY: Successful allocations, deallocations and reallocation use System
+// with the original operands. An armed failure returns null once.
+unsafe impl GlobalAlloc for FixtureAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let fail = ALLOCATION_TO_FAIL.try_with(|remaining| {
+            let count = remaining.get();
+            remaining.set(count.saturating_sub(1));
+            count == 1
+        });
+        if matches!(fail, Ok(true)) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: Forward the allocation request unchanged.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Live allocations here originate in System.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: Preserve the live System allocation and original operands.
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: FixtureAllocator = FixtureAllocator;
 
 fn main() -> ExitCode {
     if std::env::args_os()
@@ -50,17 +88,28 @@ fn main() -> ExitCode {
 
                 let mut file = File::options().read(true).write(true).open(path)?;
                 file.seek(SeekFrom::Start(31))?;
-                let changed = tool_wrapper::artifact::edit_elf_sections(
-                    &mut Artifact::file(&file)?,
-                    b".edit",
-                    |payload| {
+                let mut artifact = Artifact::file(&file)?;
+                let allocation = args
+                    .next()
+                    .map(|arg| arg.to_str().unwrap().parse().unwrap());
+                if let Some(ordinal) = allocation {
+                    ALLOCATION_TO_FAIL.set(ordinal);
+                }
+                let changed =
+                    tool_wrapper::artifact::edit_elf_sections(&mut artifact, b".edit", |payload| {
                         assert_eq!(payload, b"old");
                         println!("edit");
                         payload.copy_from_slice(b"new");
                         true
-                    },
-                );
+                    });
+                let remaining = ALLOCATION_TO_FAIL.replace(0);
                 assert_eq!(file.stream_position()?, 31);
+                if allocation.is_some() {
+                    assert_eq!(remaining, 0);
+                    assert_eq!(changed.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+                    println!("allocation failed");
+                    return Ok(0);
+                }
                 assert!(changed?);
                 Ok(0)
             }
@@ -250,7 +299,19 @@ fn main() -> ExitCode {
                             Ok(())
                         })
                         .inspect_err(|e| println!("errno={}", e.raw_os_error().unwrap())),
-                    b"report" => {
+                    b"report"
+                    | b"child-restore-action"
+                    | b"child-restore-mask"
+                    | b"child-restore-both" => {
+                        let (action, mask) = match mode {
+                            b"child-restore-action" => (libc::EACCES, 0),
+                            b"child-restore-mask" => (0, libc::EIO),
+                            b"child-restore-both" => (libc::EACCES, libc::EIO),
+                            _ => (0, 0),
+                        };
+                        if action != 0 || mask != 0 {
+                            fault_child_restoration(&mut command, action, mask);
+                        }
                         let report = Tool::run_command(command, None);
                         if let RunOutcome::SupervisionFailed {
                             unrestored_stop: Some(stop),
@@ -501,6 +562,68 @@ fn check_signal_state() {
         assert_eq!(libc::sigismember(&raw const mask, libc::SIGUSR1), 1);
         assert_eq!(libc::sigismember(&raw const mask, libc::SIGUSR2), 0);
         assert_eq!(libc::sigismember(&raw const mask, libc::SIGCHLD), 0);
+    }
+}
+
+// Install before the wrapper's pre-exec hook, in the child only. The filter
+// supplies a real kernel errno for the two restoration calls on little-endian Linux.
+fn fault_child_restoration(command: &mut Command, action: i32, mask: i32) {
+    use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, SECCOMP_RET_ALLOW};
+    let instruction = |code: u32, k: u32, jf| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf,
+        k,
+    };
+    let load = |offset: usize| instruction(BPF_LD | BPF_W | BPF_ABS, offset as u32, 0);
+    let equals = |value, skip| instruction(BPF_JMP | BPF_JEQ | BPF_K, value, skip);
+    let reply = |errno| {
+        instruction(
+            BPF_RET | BPF_K,
+            if errno == 0 {
+                SECCOMP_RET_ALLOW
+            } else {
+                libc::SECCOMP_RET_ERRNO | errno as u32
+            },
+            0,
+        )
+    };
+    let syscall = load(std::mem::offset_of!(libc::seccomp_data, nr));
+    let argument = load(std::mem::offset_of!(libc::seccomp_data, args));
+    let mut filter = [
+        syscall,
+        equals(libc::SYS_rt_sigaction as u32, 3),
+        argument,
+        equals(libc::SIGCHLD as u32, 1),
+        reply(action),
+        syscall,
+        equals(libc::SYS_rt_sigprocmask as u32, 3),
+        argument,
+        equals(libc::SIG_SETMASK as u32, 1),
+        reply(mask),
+        reply(0),
+    ];
+    // SAFETY: These prctl calls use only the child's initialized stack data.
+    // The kernel copies the filter during PR_SET_SECCOMP.
+    unsafe {
+        command.pre_exec(move || {
+            let program = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_mut_ptr(),
+            };
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize) < 0
+                || libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER as usize,
+                    (&raw const program) as usize,
+                    0usize,
+                    0usize,
+                ) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 }
 

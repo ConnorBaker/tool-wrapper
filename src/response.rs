@@ -9,6 +9,9 @@ mod model;
 mod option;
 mod paths;
 mod replay;
+#[cfg(kani)]
+#[path = "../proof/response_loader.rs"]
+mod response_loader;
 pub use bounds::IncludeField;
 pub use gnu::Gnu;
 pub use option::{Group, Kind, OptionArg, OptionKind, option_group};

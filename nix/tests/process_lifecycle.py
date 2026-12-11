@@ -10,6 +10,7 @@ import select
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import termios
 import time
 
@@ -203,6 +204,71 @@ def restoration(probe):
     ], both
 
 
+def parent_hook_abi(probe):
+    # Follow the actual fork, preserving each PID's syscall order. Compare
+    # only the library's operations before exec and ignore vendor startup.
+    trace = "trace=prctl,getppid,rt_sigaction,rt_sigprocmask,execve,exit,exit_group,wait4"
+    for mode, injection, action_errno, mask_errno, outcome in (
+        ("report", None, 0, 0, f"wait {43 << 8}"),
+        ("report", "prctl:error=EPERM:when=1", 0, 0, f"launch {errno.EPERM}"),
+        ("report", "getppid:retval=0:when=1", 0, 0, f"wait {127 << 8}"),
+        ("child-restore-action", None, errno.EACCES, 0, f"launch {errno.EACCES}"),
+        ("child-restore-mask", None, 0, errno.EIO, f"launch {errno.EIO}"),
+        ("child-restore-both", None, errno.EACCES, errno.EIO, f"launch {errno.EACCES}"),
+    ):
+        flags = [] if injection is None else ["-e", f"inject={injection}"]
+        with TemporaryDirectory() as tmp:
+            run = subprocess.run(
+                ["strace", "-ff", "-qq", "--kill-on-exit", "-e", trace, *flags,
+                 "-o", Path(tmp) / "trace", probe, mode, sys.executable, "-IS", "-c",
+                 "raise SystemExit(43)"],
+                check=True, capture_output=True, text=True, timeout=TIMEOUT,
+            )
+            logs = {file.suffix[1:]: file.read_text() for file in Path(tmp).glob("trace.*")}
+        parent, = [pid for pid, log in logs.items() if log.startswith(f'execve("{probe}",')]
+        child, = [log for pid, log in logs.items() if pid != parent]
+        prefix, execve, _ = child.partition("execve(")
+        calls = [line for line in prefix.splitlines() if line.startswith((
+            "prctl(", "getppid(", "rt_sigaction(SIGCHLD,", "rt_sigprocmask(SIG_SETMASK,",
+            "exit(", "exit_group(",
+        )) and not line.startswith(("prctl(PR_SET_NO_NEW_PRIVS,", "prctl(PR_SET_SECCOMP,"))]
+        # Rust may restore its own fork-time mask before entering pre_exec.
+        if calls and calls[0].startswith("rt_sigprocmask(SIG_SETMASK,"):
+            calls = calls[1:]
+        arm, *rest = calls
+        assert arm.startswith("prctl(PR_SET_PDEATHSIG, SIGKILL)"), calls
+        assert run.stdout.splitlines() == ["restored 0 0", outcome], run
+        if injection is None:
+            parent_read, action, mask, *ending = rest
+            assert arm.endswith("= 0") and parent_read.startswith("getppid()"), calls
+            assert parent_read.endswith(f"= {parent}"), calls
+            assert action.startswith("rt_sigaction(SIGCHLD, {"), calls
+            assert mask.startswith("rt_sigprocmask(SIG_SETMASK, ["), calls
+            for line, error in ((action, action_errno), (mask, mask_errno)):
+                if error:
+                    assert f"= -1 {errno.errorcode[error]} " in line, calls
+                else:
+                    assert line.endswith("= 0"), calls
+            if action_errno or mask_errno:
+                exit_call, = ending
+                assert exit_call.startswith(("exit_group(", "exit(")), calls
+                assert not execve, child
+                assert "WNOHANG" not in logs[parent], logs[parent]
+            else:
+                assert execve and not ending, child
+        else:
+            assert not execve, child
+            if injection.startswith("prctl:"):
+                exit_call, = rest
+                assert "= -1 EPERM " in arm and arm.endswith("(INJECTED)"), calls
+            else:
+                parent_read, exit_call = rest
+                assert arm.endswith("= 0"), calls
+                assert parent_read.startswith("getppid()") and parent_read.endswith("= 0 (INJECTED)"), calls
+                assert exit_call.startswith(("exit_group(127)", "exit(127)")), calls
+            assert exit_call.startswith(("exit_group(", "exit(")), calls
+
+
 def parent_death(probe, early):
     # The early case must exit inside the hook before the vendor executes.
     vendor = "raise SystemExit(42)" if early else "import os; os.write(1, b'V'); os.read(0, 1)"
@@ -375,6 +441,7 @@ if __name__ == "__main__":
     interrupted_wait(sys.argv[1])
     pipe_admission(sys.argv[1])
     restoration(sys.argv[1])
+    parent_hook_abi(sys.argv[1])
     parent_death(sys.argv[1], early=True)
     parent_death(sys.argv[1], early=False)
     forwarding(sys.argv[1], terminal=True)

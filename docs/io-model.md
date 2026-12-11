@@ -575,7 +575,15 @@ On mismatch it calls `_exit(127)` before running the vendor. Linux associates
 this signal with the death of the creating parent thread. A forked descendant
 starts with this setting cleared, and credential changes or privileged exec
 can clear it in the direct child. Verus checks hook ordering and both
-parent-PID branches. The process fixture uses a barrier before registration and a separate post-exec handshake.
+parent-PID branches. A Linux trace connects that order to the actual child
+syscalls and the public launch result. It faults the registration and
+supplies a zero parent PID in separate runs. An earlier fixture hook can
+deny either child signal restoration or both with independent errnos. The
+trace requires both attempts and the public report retains the first failed
+call through Rust’s spawn channel. The child stops before exec and the parent
+separately restores its own state. The process fixture also uses a barrier
+before registration and a separate post-exec handshake to observe actual
+parent death. [Linux seccomp filter replies](https://man7.org/linux/man-pages/man2/seccomp.2.html)
 [Verified child hook](../src/process/launch.rs) [Native fixture](../nix/tests/process_lifecycle.py)
 [Linux parent-death signal](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html)
 [Lifecycle proof boundary](./verification.md#lifecycle-proof-boundary)

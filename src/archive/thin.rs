@@ -53,7 +53,7 @@ fn classify(field: &[u8]) -> Kind {
 
 verus! {
     pub(super) struct Plan {
-        pub valid: bool, pub keys: Set<Seq<u8>>, pub entries: Seq<Indexed>, pub table: Option<TableRange>,
+        pub valid: bool, pub entries: Seq<Indexed>, pub table: Option<TableRange>,
     }
 
     // Fixed-size Rust fields are represented by their byte views in the image.
@@ -69,31 +69,53 @@ verus! {
         assert(raw_at(image,at) =~= raw);
     }
 
-    // Only the first ordinary member with each full field is visited.
-    pub(super) open spec fn project(log:Seq<layout::Member>, image:Seq<u8>) -> Plan
-        decreases log.len(),
-    {
-        if log.len() == 0 {
-            Plan {valid:true, keys:Set::empty(), entries:Seq::empty(), table:None}
-        } else {
-            let m = log.last();
-            let prev = project(log.drop_last(),image);
-            let bytes = raw_at(image,m.offset);
-            let key = bytes@.take(16);
-            let k = kind(key);
-            let ordinary = k is Ordinary || k is Reference;
-            let visit = ordinary && !prev.keys.contains(key);
-            Plan {
-                valid: prev.valid && header::describes(bytes@,m.declared,m.table) && !(k is Invalid)
-                    && (k is Names ==> prev.table is None) && (k is Reference ==> prev.table is Some),
-                keys: if ordinary {prev.keys.insert(key)} else {prev.keys},
-                entries: if log.len() <= PROBE_HEADERS || visit {
-                    prev.entries.push(Indexed {offset:m.offset,raw:bytes,visit})
-                } else {prev.entries},
-                table: if k is Names {Some(TableRange {
-                    start:(m.offset+header::LENGTH) as u64, size:m.declared,
-                })} else {prev.table},
-            }
+    // Select by physical ordinal. Deduplication compares all sixteen wire
+    // bytes, so distinct fields resolving to the same path are both visited.
+    pub(super) open spec fn field_at(log:Seq<layout::Member>, image:Seq<u8>, i:int) -> Seq<u8> {
+        raw_at(image,log[i].offset)@.take(16)
+    }
+    pub(super) open spec fn ordinary(field:Seq<u8>) -> bool { kind(field) is Ordinary || kind(field) is Reference }
+
+    pub(super) open spec fn earlier(log:Seq<layout::Member>, image:Seq<u8>, n:int, key:Seq<u8>) -> bool {
+        exists|j:int| 0 <= j < n && #[trigger] field_at(log,image,j) == key
+    }
+    pub(super) open spec fn table_at(log:Seq<layout::Member>, image:Seq<u8>, i:int) -> bool {
+        kind(field_at(log,image,i)) is Names
+    }
+    pub(super) open spec fn preceding_table(log:Seq<layout::Member>, image:Seq<u8>, n:int) -> bool {
+        exists|j:int| 0 <= j < n && #[trigger] table_at(log,image,j)
+    }
+    pub(super) open spec fn stored_range(m:layout::Member) -> TableRange {
+        TableRange {start:(m.offset+header::LENGTH) as u64, size:m.declared}
+    }
+    pub(super) open spec fn retained(log:Seq<layout::Member>, image:Seq<u8>) -> spec_fn(int) -> Option<Indexed> {
+        |i:int| {
+            let m = log[i];
+            let field = field_at(log,image,i);
+            let visit = ordinary(field) && !earlier(log,image,i,field);
+            if i < PROBE_HEADERS || visit { Some(Indexed {offset:m.offset,raw:raw_at(image,m.offset),visit}) }
+            else { None }
+        }
+    }
+    // All references follow the unique table. A malformed physical layout
+    // invalidates the whole collection before callback dispatch begins.
+    pub(super) open spec fn valid_at(log:Seq<layout::Member>, image:Seq<u8>, i:int) -> bool {
+        let m = log[i];
+        let k = kind(field_at(log,image,i));
+        &&& header::describes(raw_at(image,m.offset)@,m.declared,m.table) && !(k is Invalid)
+        &&& (k is Names ==> !preceding_table(log,image,i))
+        &&& (k is Reference ==> preceding_table(log,image,i))
+    }
+    pub(super) open spec fn positions(n:nat) -> Seq<int> {Seq::new(n,|i:int| i)}
+    pub(super) open spec fn project(log:Seq<layout::Member>, image:Seq<u8>) -> Plan {
+        let n = log.len() as int;
+        Plan {
+            valid: forall|i:int| 0 <= i < n ==> #[trigger] valid_at(log,image,i),
+            entries: positions(log.len()).filter_map(retained(log,image)),
+            table: if preceding_table(log,image,n) {
+                let i=choose|i:int| 0 <= i < n && #[trigger] table_at(log,image,i);
+                Some(stored_range(log[i]))
+            } else { None },
         }
     }
 
@@ -123,12 +145,9 @@ verus! {
     proof fn valid_prefix(prefix: Seq<layout::Member>, tail: Seq<layout::Member>, image: Seq<u8>)
         requires project(prefix + tail, image).valid,
         ensures project(prefix, image).valid,
-        decreases tail.len(),
     {
-        if tail.len() > 0 {
-            assert((prefix + tail).drop_last() =~= prefix + tail.drop_last());
-            valid_prefix(prefix, tail.drop_last(), image);
-        } else { assert(prefix + tail =~= prefix); }
+        assert(prefix.take(prefix.len() as int) =~= (prefix + tail).take(prefix.len() as int));
+        same_prefix(prefix,prefix+tail,image,prefix.len() as int);
     }
 
 }
@@ -205,7 +224,8 @@ pub(super) fn collect<S: Source>(
             layout::members(io.image(),first,size,true) == layout::prepend(log,layout::members(io.image(),offset,size,true)),
             forward_reads(old(io).header_reads(),io.header_reads(),first,size), io.read_errors() == old(io).read_errors(),
             forall|j:int| old(io).header_reads().len() <= j < io.header_reads().len() ==> #[trigger] io.header_reads()[j] < offset,
-            project(log,io.image()).valid, project(log,io.image()).keys == S::keys(&seen),
+            project(log,io.image()).valid,
+            forall|key:Seq<u8>| #[trigger] S::keys(&seen).contains(key) == (ordinary(key) && earlier(log,io.image(),log.len() as int,key)),
             project(log,io.image()).entries == headers@, project(log,io.image()).table == range,
             (headers.len() < PROBE_HEADERS || log.len() < PROBE_HEADERS) ==> headers.len() == log.len(),
             index::ordered(headers@),
@@ -223,6 +243,7 @@ pub(super) fn collect<S: Source>(
         let (raw, member, next) = layout::read_member!(io.read_header, offset, size, true)?;
         proof! {
             read_at(io.image(),offset,raw);
+            append_member(log,member,io.image());
             let prefix = log.push(member);
             assert(prefix.drop_last() =~= log);
             if let Some(tail) = layout::members(io.image(),next,size,true) {
@@ -268,6 +289,7 @@ pub(super) fn collect<S: Source>(
         reveal(wire);
         assert(log + Seq::<layout::Member>::empty() =~= log);
         assert(modeled(io.image(),first,size) == log);
+
     }
     Ok((headers, range))
 }
@@ -479,3 +501,5 @@ pub(super) fn visit<S: Source, V: Visitor>(
 #[cfg(verus_keep_ghost)]
 #[path = "../../proof/thin_archive.rs"]
 mod witness;
+#[cfg(verus_keep_ghost)]
+use witness::{append_member, same_prefix};

@@ -154,7 +154,7 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
         return ordinal, terminal
 
 
-def check_elf(root, editor, extended_count, extended_names, program_count, *, aliases=False):
+def check_elf(root, editor, extended_count, extended_names, program_count, *, aliases=False, base=0):
     artifact = root / "module.elf"
     section_table, payload = 128, 420
     names = 312 if aliases else 384
@@ -163,11 +163,11 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
     header = struct.Struct("<16sHHIQQQIHHHHHH")
     section = struct.Struct("<IIQQQQIIQQ")
     header.pack_into(image, 0, b"\x7fELF\x02\x01\x01", 1, 62, 1, 0,
-                     programs, section_table, 0, 64, 56, program_count,
+                     base + programs if programs else 0, base + section_table, 0, 64, 56, program_count,
                      64, 0 if extended_count else 3, 0xffff if extended_names else 1)
     section.pack_into(image, section_table, 0, 0, 0, 0, 0, 3, 1, 1, 0, 0)
-    section.pack_into(image, section_table + 64, 0, 3, 0, 0, names, 7, 0, 0, 1, 0)
-    section.pack_into(image, section_table + 128, 1, 1, 0, 0, payload, 3, 0, 0, 1, 0)
+    section.pack_into(image, section_table + 64, 0, 3, 0, 0, base + names, 7, 0, 0, 1, 0)
+    section.pack_into(image, section_table + 128, 1, 1, 0, 0, base + payload, 3, 0, 0, 1, 0)
     image[names:names + 7] = b"\0.edit\0"
     image[payload:payload + 3] = b"old"
     updated = image[:payload] + b"new" + image[payload + 3:]
@@ -175,13 +175,24 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
     operation = re.compile(rf"p(read|write)64\((\d+)<{path}>, .*, (\d+), (\d+)\)")
     opened = re.compile(rf"open(?:at2?)?\(.* = (\d+)<{path}>$")
 
-    def run(ordinal=None, error=None):
-        artifact.write_bytes(image)
+    def bytes_after_edit():
+        assert artifact.stat().st_size == base + len(image)
+        with artifact.open("rb") as file:
+            header_bytes = file.read(64)
+            file.seek(base + 64)
+            return header_bytes + file.read(len(image) - 64)
+
+    def run(ordinal=None, error=None, allocation=None):
+        with artifact.open("wb") as file:
+            file.write(image[:64])
+            file.seek(base + 64)
+            file.write(image[64:])
         trace = root / "trace"
         command = ["strace", "-qq", "-y", "-e", "trace=pread64,pwrite64,/^open,close", "-o", trace]
         if ordinal is not None:
             command += ["-e", f"inject=pread64:error={errno.errorcode[error]}:when={ordinal}"]
-        result = subprocess.run([*command, editor, "elf-edit", artifact], capture_output=True,
+        allocation_arg = [] if allocation is None else [str(allocation)]
+        result = subprocess.run([*command, editor, "elf-edit", artifact, *allocation_arg], capture_output=True,
                                 text=True, timeout=10)
         events = trace.read_text().splitlines()
         (opened_at, owner), = [(i, m[1]) for i, event in enumerate(events) if (m := opened.match(event))]
@@ -196,13 +207,16 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
                 effects.append((kind, int(offset), int(count)))
                 if kind == "read":
                     ordinals.append(reads)
-        if error in (None, errno.EINTR):
+        if allocation is not None:
+            assert result.returncode == 0 and result.stdout == "allocation failed\n", result
+            assert bytes_after_edit() == image
+        elif error in (None, errno.EINTR):
             assert result.returncode == 0 and result.stdout == "edit\n", result
-            assert artifact.read_bytes() == updated
+            assert bytes_after_edit() == updated
         else:
             assert result.returncode == 1 and not result.stdout, result
             assert f"(os error {error})" in result.stderr, result
-            assert artifact.read_bytes() == image
+            assert bytes_after_edit() == image
         return ordinals, effects
 
     # The section table subsumes any later section-zero request. In the alias
@@ -210,14 +224,14 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
     # count is the only request for section zero before the full table.
     reads = [("read", 0, 64)]
     if extended_count:
-        reads.append(("read", section_table, 64))
-    reads.append(("read", section_table, 192))
+        reads.append(("read", base + section_table, 64))
+    reads.append(("read", base + section_table, 192))
     if not aliases:
-        reads.append(("read", names, 7))
+        reads.append(("read", base + names, 7))
         if program_count:
-            reads.append(("read", programs, 56))
-    reads.append(("read", payload, 3))
-    write = ("write", payload, 3)
+            reads.append(("read", base + programs, 56))
+    reads.append(("read", base + payload, 3))
+    write = ("write", base + payload, 3)
     ordinals, observed = run()
     assert observed == [*reads, write], observed
     for count, ordinal in enumerate(ordinals, 1):
@@ -226,6 +240,10 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
             assert observed == reads[:count], observed
         _, observed = run(ordinal, errno.EINTR)
         assert observed == [*reads[:count], *reads[count - 1:], write], observed
+    if extended_count and extended_names and program_count == 0xffff:
+        for count in range(len(reads)):
+            _, observed = run(allocation=count + 1)
+            assert observed == reads[:count], observed
 
 
 with tempfile.TemporaryDirectory() as scratch:
@@ -235,6 +253,7 @@ with tempfile.TemporaryDirectory() as scratch:
             for program_count in (0, 1, 0xffff):
                 check_elf(root, sys.argv[3], extended_count, extended_names, program_count)
     check_elf(root, sys.argv[3], True, True, 0xffff, aliases=True)
+    check_elf(root, sys.argv[3], True, True, 0xffff, base=1 << 32)
     (root / "input").write_bytes(ARCHIVE)
     (root / "competitor").write_bytes(b"previous")
     for wrapper, binary in zip(["ar", "cp"], sys.argv[1:3], strict=True):

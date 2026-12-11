@@ -27,14 +27,15 @@ mod memchr {
         pub(super) fn memchr(a:u8,s:&[u8]) -> (r:Option<usize>)
             ensures 0 <= bytes::position(s@,a) <= s.len(), r == (if bytes::position(s@,a) < s.len() {Some(bytes::position(s@,a) as usize)} else {None}),
         {
-            let pos = bytes::first(s,a);
-            if pos < s.len() {Some(pos)} else {None}
+            let r = search::portable_one(s,0,a);
+            proof { search::domain_result(s@,a,a,r); }
+            r
         }
         pub(super) fn memchr2(a:u8,b:u8,s:&[u8]) -> (r:Option<usize>)
             ensures 0 <= first2(s@,a,b) <= s.len(), r == (if first2(s@,a,b) < s.len() {Some(first2(s@,a,b) as usize)} else {None}),
                 r matches Some(p) ==> p < s.len() && (s@[p as int] == a || s@[p as int] == b),
         {
-            let r = search::scalar(s,a,b);
+            let r = search::portable(s,0,a,b);
             proof { search::domain_result(s@,a,b,r); }
             r
         }
