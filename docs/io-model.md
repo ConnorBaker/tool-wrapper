@@ -638,6 +638,8 @@ the destination basename, so no generated suffix can reserve the destination
 itself. This assumes lookup in that parent distinguishes leading dots.
 The initial lookup fixes the rename mode. An absent destination selects
 Linux `RENAME_NOREPLACE`. An existing regular file permits replacement.
+An embedded NUL in that pathname returns `EINVAL` at destination inspection,
+before a stat or creation syscall.
 Reservation requests mode `0700`, retains the returned `TempDir` owner and
 places the original basename inside that directory. Each creation attempt
 uses the same requested parent and prefix followed by six ASCII alphanumeric

@@ -195,6 +195,8 @@ runCommand "native-publication-commit" { } ''
   awk '/^    pub[(]crate[)] fn at[(]/,/^    }/' "$identity" | sed -n 's/statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)/entry_result(statat(io, abi, cwd, path, nofollow))/p' > "$out/entry-at.rs"
   # Both Rustix byte-slice paths give the callback the unchanged bytes
   # with one final NUL, or reject an embedded NUL before the callback.
+  sed -n '/^impl Arg for &PathBuf {/,/^}/p' path/arg.rs | grep -Fxq '        self.as_os_str().into_with_c_str(f)'
+  sed -n '/^impl Arg for &OsStr {/,/^}/p' path/arg.rs | grep -Fxq '        return self.as_bytes().into_with_c_str(f);'
   sed -n '/^impl Arg for &\[u8\] {/,/^}/p' path/arg.rs | grep -Fxq '        with_c_str(self, f)'
   grep -Fxq '        ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, bytes.len());' path/arg.rs
   grep -Fxq '    match CStr::from_bytes_with_nul(unsafe { slice::from_raw_parts(buf_ptr, bytes.len() + 1) }) {' path/arg.rs

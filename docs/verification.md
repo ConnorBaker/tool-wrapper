@@ -300,6 +300,12 @@ with no resolution, lookup, or creation. The public regression distinguishes
 `out/` and `out/.` from a valid basename ending in dots.
 [Reservation proof](../src/output/reservation.rs) · [Filesystem regression](../src/output/tests.rs)
 
+Destination inspection uses the same raw pathname bytes through the pinned
+Rustix short and allocated C-string paths. An embedded NUL returns the original
+`EINVAL` before a stat request. The public fixture passes both sizes and
+checks the reported operation, the raw error and the unchanged parent.
+[Lookup refinement](../proof/native_publication_io.rs) · [Public fixture](../src/output/tests.rs)
+
 The native directory adapter derives each staging candidate from the pinned
 tempfile and fastrand sources. From every initial `u64` state the sampler
 terminates and supplies an ASCII alphanumeric byte. The proof uses the

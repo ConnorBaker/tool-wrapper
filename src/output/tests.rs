@@ -62,6 +62,25 @@ fn rejects_destinations_spelled_as_directories() -> TestResult {
 }
 
 #[test]
+fn embedded_nul_leaves_the_destination_parent_unmodified() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    for len in [8, 4096] {
+        let mut name = vec![b'x'; len];
+        name[3] = 0;
+        let destination = directory.path().join(OsStr::from_bytes(&name));
+        assert!(matches!(
+            PendingOutput::new(&destination),
+            Err(PublishError::NotPublished(UnpublishedCause::Io(
+                PublicationOperation::InspectDestination,
+                error,
+            ))) if error.raw_os_error() == Some(libc::EINVAL)
+        ));
+    }
+    assert_eq!(directory.path().read_dir()?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn publication_editor_unwind_releases_stage_and_does_not_install() -> TestResult {
     use std::io::Read as _;
     use std::os::fd::AsRawFd as _;
