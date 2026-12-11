@@ -80,16 +80,20 @@ runCommand "tool-wrapper-native-diagnostic" { } ''
   sed -n 's/^    io::Error::other("\(.*\)")$/b"\1"/p' "$reader" | head -1 > "$out/invalid_name.rs"
   sed -n 's/^        report_startup(\&self.0, \&\(.*\));$/\1/p' "$reader" > "$out/startup_error.rs"
 
-  reader=${src}/src/process.rs
-  {
-    sed -n '/^fn launch_failed(/,/^}$/p' "$reader"
-    sed -n '/^impl entry::Exec for LinuxExec/,/^}$/p' "$reader"
-  } > "$TMPDIR/diagnostic.rs"
+  process=${src}/src/process.rs
+  sed -n '/^fn launch_failed(/,/^}$/p' "$process" > "$TMPDIR/diagnostic.rs"
   reader="$TMPDIR/diagnostic.rs"
-  grep -Fxq '    let _ = writeln!(' "$reader"
-  grep -Fxq '        io::stderr().lock(),' "$reader"
-  grep -Fxq '        name.to_string_lossy(),' "$reader"
-  grep -Fxq '        Path::new(program).display()' "$reader"
+  test "$(sed '4d' "$reader")" = 'fn launch_failed(name: &OsStr, program: &OsStr, error: &io::Error) {
+      let _ = writeln!(
+          io::stderr().lock(),
+          name.to_string_lossy(),
+          Path::new(program).display()
+      );
+  }'
+  sed -n '4s/^        "{}\(.*\){}\(.*\){error}",$/\(b"\1", b"\2"\)/p' "$reader" > "$out/exec_text.rs"
+  test -s "$out/exec_text.rs"
+  sed -n '/^impl entry::Exec for LinuxExec/,/^}$/p' "$process" > "$TMPDIR/exec-adapter.rs"
+  reader="$TMPDIR/exec-adapter.rs"
   grep -Fxq '        launch_failed(&self.0, OsStr::from_bytes(&program), &error);' "$reader"
   sed -n '/^    fn protect_diagnostic(/,/^    }$/p' "$reader" | sed '1d;$d' |
     sed 's/invocation::ignore_sigpipe()/ignore_sigpipe(io)/' > "$out/protect.rs"
@@ -107,8 +111,6 @@ runCommand "tool-wrapper-native-diagnostic" { } ''
       -e 's/io.report(program, error);/report = Some(report_exec(io,name,program,error,Ghost(before)));/'
     echo '})'
   } > "$out/overlay_exit.rs"
-  reader="$TMPDIR/diagnostic.rs"
-  sed -n 's/^        "{}\(.*\){}\(.*\){error}",$/\(b"\1", b"\2"\)/p' "$reader" > "$out/exec_text.rs"
   # The public Display thunk invokes Debug with the original Path. Retain
   # each forwarding call through Path, OsStr and the Unix byte slice.
   sed -n '/^impl<F> fmt::Display for FromFn<F>/,/^}/p' core/src/fmt/builders.rs |
