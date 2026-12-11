@@ -133,7 +133,7 @@ verus! {
     }
 
     pub(in crate::scratch_lease) trait Actions {
-        spec fn resources(&self)->(native_directory::Slots,native_directory::Allocations);
+        spec fn resources(&self)->(native_directory::Slots,native_directory::Allocations,crate::native_listing::ListingContext);
         spec fn calls(&self)->Seq<Call>;
         spec fn accounted(&self)->bool;
         spec fn completions(&self)->Seq<tree::Frame>;
@@ -255,6 +255,7 @@ verus! {
             final(io).bindings()==old(io).bindings().remove(live.fd),
             final(io).kernel.slots()==old(io).kernel.slots().remove(live.fd as u32),
             final(io).kernel.allocations()==old(io).kernel.allocations().remove(old(dir).cursor.unwrap().handle()),
+            final(io).kernel.frame()==old(io).kernel.frame(),
             final(dir).cursor is None, final(dir).reads()==old(dir).reads(),
             final(dir).request()==old(dir).request(), final(dir).admission()==old(dir).admission(),
             live.anchored(final(io).bindings(),root@),final(io).permits(live.parent,live.path@),
@@ -294,6 +295,7 @@ verus! {
             final(dir).cursor is None,
             final(io).kernel.slots()==old(io).kernel.slots().remove(live.fd as u32),
             final(io).kernel.allocations()==old(io).kernel.allocations().remove(old(dir).cursor.unwrap().handle()),
+            final(io).kernel.frame().listing==old(io).kernel.frame().listing,
             final(io).bindings()==old(io).bindings().remove(live.fd),
             stopped(final(dir).reads(),final(io).calls(),old(dir).reads().len() as int,old(io).calls().len() as int,live.fd,parent_fd,path@,r),
         decreases depth@, 2nat,

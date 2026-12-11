@@ -560,72 +560,99 @@ verus! {
         }
     }
 
-    fn finish_entries<K:ReadDirectory>(io:&mut K,list:DirectoryEntries<K::ListingStream>)
-        requires old(io).frame().listing.stream==Some(list.cursor()), old(io).returning_context(),
-            list.entries.key()!=0, old(io).slots().contains_key(list.cursor().0), list.cursor().0<=i32::MAX,
-            old(io).allocations().contains_key(list.entries.key()), old(io).allocations()[list.entries.key()]==list.cursor().0,
-        ensures final(io).frame().listing==(ListingContext{stream:None,..old(io).frame().listing}),
-            final(io).slots()==old(io).slots().remove(list.cursor().0),
-            final(io).allocations()==old(io).allocations().remove(list.entries.key()), final(io).returning_context(),
-            returned_release(list.cursor().2,list.cursor().1,list.cursor().0 as i32,
-                final(io).events().skip(old(io).events().len() as int)),
-    {
-        let ghost cursor=list.cursor();
-        let dir=list.entries.handle();
-        let (_,_,_,target)=list.entries.position();
-        let report=release::drop_directory(io,target,dir);
-        io.finish_return(list.entries,Ghost(report));
-        proof {
-            let raw=report.raw;
-            assert(-4095<=raw<=0 && (release::status(target,raw) is Ok || release::status(target,raw)==Err(crate::native_dirstream::EINTR)));
-            assert(io.events().skip(old(io).events().len() as int) =~= release::release_order(target,dir,cursor.0 as i32,raw));
-        }
-    }
+    type ListingKey=(u32,usize,Target,DescriptorTable);
 
     struct CursorKey { raw:Key, parent:Ghost<FileIdentity> }
-    struct DirectoryEntries<S> {
-        entries:S, directory:Vec<u8>, slot:Ghost<u32>, ended:bool,
+    struct DirectoryEntries<K:ReadDirectory> {
+        actor:Option<K>, entries:K::ListingStream, directory:Vec<u8>, slot:Ghost<u32>,
+        table:Ghost<DescriptorTable>, ended:bool,
         selected:Ghost<Option<CursorKey>>, failed:Ghost<Option<Error>>,
         removals:Ghost<Seq<prepare::Removal<Error>>>,
     }
 
-    fn entries<K:ReadDirectory,F:Slot>(io:&mut K,target:Target,dir:&F,owner:u32,marker:&[u8],Ghost(table):Ghost<DescriptorTable>)
-        ->(r:Result<DirectoryEntries<K::ListingStream>,i32>)
-        requires prepare::component(marker@), old(io).frame().listing.stream is None, old(io).frame().listing.opened is None, table.contains_key(dir.slot()),
-            table[dir.slot()].description==dir.description(),
+    fn finish_entries<K:ReadDirectory>(list:DirectoryEntries<K>)->(io:K)
+        requires list.connected(),
+        ensures io.frame().listing==(ListingContext{stream:None,..list.actor.unwrap().frame().listing}),
+            io.slots()==list.actor.unwrap().slots().remove(list.cursor().0),
+            io.allocations()==list.actor.unwrap().allocations().remove(list.cursor().1), io.returning_context(),
+            native_directory::descriptors(io.slots())==list.cursor().3,
+            returned_release(list.cursor().2,list.cursor().1,list.cursor().0 as i32,
+                io.events().skip(list.actor.unwrap().events().len() as int)),
+    {
+        let ghost cursor=list.cursor();
+        let ghost initial=list.actor.unwrap();
+        let dir=list.entries.handle();
+        let (_,_,_,target)=list.entries.position();
+        let mut io=list.actor.unwrap();
+        let report=release::drop_directory(&mut io,target,dir);
+        io.finish_return(list.entries,Ghost(report));
+        proof {
+            let raw=report.raw;
+            assert(-4095<=raw<=0 && (release::status(target,raw) is Ok || release::status(target,raw)==Err(crate::native_dirstream::EINTR)));
+            assert(io.events().skip(initial.events().len() as int) =~= release::release_order(target,dir,cursor.0 as i32,raw));
+        }
+        io
+    }
+
+    fn open_listing<K:ReadDirectory,F:Slot>(io:&mut K,target:Target,dir:&F,owner:u32,marker:&[u8],Ghost(table):Ghost<DescriptorTable>)
+        ->(r:Result<(K::ListingStream,Vec<u8>),i32>)
+        requires prepare::component(marker@), old(io).frame().listing.stream is None, old(io).frame().listing.opened is None,
+            table.contains_key(dir.slot()), table[dir.slot()].description==dir.description(),
         ensures final(io).returning_context()==old(io).returning_context(),
             crate::staged::names_slot(final(io).frame().listing.open_path,dir.slot()), final(io).frame().listing.opened is None,
-            final(io).frame().listing.stream==match r {Ok(list)=>Some(list.cursor()),Err(_)=>None},
             match r {
-                Ok(list)=>!table.contains_key(list.cursor().0) && list.connected() && list.failed() is None &&
-                    list@.context.directory==dir.identity() && list@.context.owner==owner &&
-                    list@.context.marker_name==marker@ && list@.selected is None && list@.removals.len()==0 &&
-                    list.entries.key()!=0 && list.cursor().2==target && list.cursor().0<=i32::MAX && final(io).slots().contains_key(list.cursor().0) &&
-                    final(io).allocations().contains_key(list.entries.key()) && final(io).allocations()[list.entries.key()]==list.cursor().0 &&
-                    native_directory::descriptors(final(io).slots().remove(list.cursor().0))==table,
-                Err(_)=>native_directory::descriptors(final(io).slots())==table,
+                Ok((cursor,spelling))=>{
+                    let world=cursor.world();
+                    &&& spelling@==final(io).frame().listing.open_path && world.root==spelling@
+                    &&& world.context==(prepare::DirectoryContext{directory:dir.identity(),owner,marker_name:marker@})
+                    &&& final(io).frame().listing.stream==Some((world.cursor,cursor.key(),cursor.libc()))
+                    &&& world.created is None && native_readdir::valid(cursor) && cursor.libc()==target
+                    &&& cursor.key()!=0 && world.cursor<=i32::MAX && final(io).slots().contains_key(world.cursor)
+                    &&& final(io).allocations().contains_key(cursor.key()) && final(io).allocations()[cursor.key()]==world.cursor
+                    &&& !table.contains_key(world.cursor)
+                    &&& native_directory::descriptors(final(io).slots().remove(world.cursor))==table
+                },
+                Err(_)=>final(io).frame().listing.stream is None && native_directory::descriptors(final(io).slots())==table,
             },
     {
         let scope=Ghost(ProcDirectory{candidate:dir.slot(),description:dir.description(),table,
             context:prepare::DirectoryContext{directory:dir.identity(),owner,marker_name:marker@}});
-        let slot=Ghost(dir.slot());
-        let selected=Ghost(None);
-        let failed=Ghost(None);
-        let removals=Ghost(Seq::empty());
         include!(concat!(env!("RUST_SCRATCH"),"/entries.rs"))
+    }
+
+    fn entries<K:ReadDirectory,F:Slot>(mut io:K,target:Target,dir:&F,owner:u32,marker:&[u8],Ghost(table):Ghost<DescriptorTable>)
+        ->(r:(Option<K>,Result<DirectoryEntries<K>,i32>))
+        requires prepare::component(marker@), io.frame().listing.stream is None, io.frame().listing.opened is None,
+            io.returning_context(), table.contains_key(dir.slot()), table[dir.slot()].description==dir.description(),
+        ensures match r.1 {
+            Ok(list)=>r.0 is None && list.connected() && list.failed() is None &&
+                list@.context==(prepare::DirectoryContext{directory:dir.identity(),owner,marker_name:marker@}) &&
+                list@.selected is None && list@.removals.len()==0 &&
+                list.cursor().2==target && list.cursor().3==table,
+            Err(_)=>r.0 matches Some(ready) && ready.frame().listing.stream is None &&
+                ready.frame().listing.opened is None && ready.returning_context(),
+        },
+    {
+        match open_listing(&mut io,target,dir,owner,marker,Ghost(table)) {
+            Err(error)=>(Some(io),Err(error)),
+            Ok((entries,directory))=>(None,Ok(DirectoryEntries {
+                actor:Some(io), entries, directory, slot:Ghost(dir.slot()), table:Ghost(table), ended:false,
+                selected:Ghost(None),failed:Ghost(None),removals:Ghost(Seq::empty()),
+            })),
+        }
     }
     fn transpose(sample:Option<Result<Key,i32>>)->(r:Result<Option<Key>,i32>)
         ensures r==match sample {Some(Ok(k))=>Ok(Some(k)),Some(Err(e))=>Err(e),None=>Ok(None)},
     {
         include!(concat!(env!("RUST_SCRATCH"),"/transpose.rs"))
     }
-    impl<S:Stream> DirectoryEntries<S> {
+    impl<K:ReadDirectory> DirectoryEntries<K> {
         fn read_next(&mut self)->(r:prepare::NextEntry<Key,i32>)
             requires native_readdir::valid(old(self).entries), old(self).entries.world().root==old(self).directory@,
                 old(self).ended ==> old(self).entries.world().contents.dom().is_empty(),
             ensures native_readdir::valid(final(self).entries), final(self).entries.key()==old(self).entries.key(), final(self).entries.libc()==old(self).entries.libc(), final(self).directory==old(self).directory, final(self).slot==old(self).slot,
                 final(self).selected==old(self).selected, final(self).failed==old(self).failed,
-                final(self).removals==old(self).removals,
+                final(self).removals==old(self).removals, final(self).actor==old(self).actor, final(self).table==old(self).table,
                 final(self).entries.world()==(DirectoryFacts{remaining:final(self).entries.world().remaining,..old(self).entries.world()}),
                 match r {
                     Ok(None)=>old(self).entries.world().contents.dom().is_empty() && final(self).ended,
@@ -986,10 +1013,10 @@ verus! {
         include!(concat!(env!("RUST_SCRATCH"),"/create.rs"))
     }
 
-    impl<S:Stream+EntryStatus+Mutate> prepare::Entries for DirectoryEntries<S> {
+    impl<K:ReadDirectory> prepare::Entries for DirectoryEntries<K> {
         type Key=CursorKey;
         type Error=Error;
-        type Cursor=(u32,usize,Target);
+        type Cursor=ListingKey;
 
         closed spec fn view(&self)->prepare::Listing<Error> {
             let world=self.entries.world();
@@ -1000,6 +1027,12 @@ verus! {
 
         closed spec fn connected(&self)->bool {
             let world=self.entries.world();
+            &&& self.actor matches Some(io)
+            &&& io.returning_context() && io.frame().listing.opened is None
+            &&& io.frame().listing.stream==Some((world.cursor,self.entries.key(),self.entries.libc()))
+            &&& self.entries.key()!=0 && world.cursor<=i32::MAX && io.slots().contains_key(world.cursor)
+            &&& io.allocations().contains_pair(self.entries.key(),world.cursor as i32)
+            &&& native_directory::descriptors(io.slots().remove(world.cursor))==self.table@
             &&& native_readdir::valid(self.entries)
             &&& world.root==self.directory@
             &&& prepare::component(world.context.marker_name)
@@ -1018,7 +1051,7 @@ verus! {
         closed spec fn parent(key:CursorKey)->FileIdentity {key.parent@}
         closed spec fn name(key:CursorKey)->Seq<u8> {key.raw.name@}
         closed spec fn failed(&self)->Option<Error> {self.failed@}
-        closed spec fn cursor(&self)->Self::Cursor {(self.entries.world().cursor,self.entries.key(),self.entries.libc())}
+        closed spec fn cursor(&self)->Self::Cursor {(self.entries.world().cursor,self.entries.key(),self.entries.libc(),self.table@)}
 
         fn inspect(&mut self,name:&[u8])->Result<Option<prepare::MarkerFile>,Error> {
             let answer=match inspect(&mut self.entries,&self.directory,name) {
@@ -1144,7 +1177,8 @@ verus! {
     }
 
     struct NativeScratch<K:Linux,M,S,C,B,R> {
-        path:ScratchPath<K>, mkdir:M, status:S, cwd:Cwd<C>, flock:B, listing:R, target:Target,
+        path:ScratchPath<K>, mkdir:M, status:S, cwd:Cwd<C>, flock:B, listing:Option<R>, target:Target,
+        cursor:Ghost<Option<ListingKey>>,
         anchor:Ghost<Option<(Seq<u8>,Result<(),Reason<i32>>)>>,
         candidate:Ghost<Candidate<K::File>>,
     }
@@ -1153,7 +1187,7 @@ verus! {
         for NativeScratch<K,M,S,C,B,R> where K::File:Slot {
         type Error=Error;
         type Handle=K::File;
-        type Listing=DirectoryEntries<R::ListingStream>;
+        type Listing=DirectoryEntries<R>;
 
         closed spec fn anchored(&self)->bool {
             self.anchor@ matches Some((_,Ok(())))
@@ -1161,11 +1195,11 @@ verus! {
         closed spec fn consistent(&self)->bool {
             &&& self.candidate@.owner matches Some(f) ==> self.path.1.table().contains_key(f.slot()) &&
                 self.path.1.table()[f.slot()].description==f.description()
-            &&& self.listing.frame().listing.opened is None && self.listing.returning_context()
-            &&& self.listing_cursor() matches Some((slot,key,target)) ==> target==self.target && key!=0 && slot<=i32::MAX &&
-                self.listing.slots().contains_key(slot) && self.listing.allocations().contains_key(key) &&
-                self.listing.allocations()[key]==slot &&
-                native_directory::descriptors(self.listing.slots().remove(slot))==self.path.1.table()
+            &&& match self.listing {
+                Some(io)=>self.cursor@ is None && io.frame().listing.opened is None &&
+                    io.frame().listing.stream is None && io.returning_context(),
+                None=>self.cursor@ matches Some((_,_,target,table)) && target==self.target && table==self.path.1.table(),
+            }
             &&& C::libc()==self.target
             &&& self.cwd.first_capture()
             &&& match self.anchor@ {
@@ -1189,7 +1223,7 @@ verus! {
             if self.candidate@.held {self.candidate@.owner} else {None}
         }
         closed spec fn candidate(&self)->Option<K::File> {self.candidate@.owner}
-        closed spec fn listing_cursor(&self)->Option<(u32,usize,Target)> {self.listing.frame().listing.stream}
+        closed spec fn listing_cursor(&self)->Option<ListingKey> {self.cursor@}
         closed spec fn binding(&self)->Option<FileIdentity> {self.candidate@.binding}
         closed spec fn initial_contents(&self,dir:K::File)->prepare::Contents {self.candidate@.contents}
         closed spec fn attempts(&self)->nat {self.mkdir.attempts()}
@@ -1247,19 +1281,27 @@ verus! {
             match result {Ok(binding)=>Ok(binding),Err(e)=>Err(Error::Os(e))}
         }
 
-        fn entries(&mut self,dir:&K::File,owner:u32,marker:&[u8])->Result<DirectoryEntries<R::ListingStream>,Error> {
-            let result=match entries(&mut self.listing,self.target,dir,owner,marker,Ghost(self.path.1.table())) {
-                Ok(entries)=>Ok(entries),Err(e)=>Err(Error::Os(e)),
-            };
-            proof {
-                if let Ok(list)=&result {self.candidate=Ghost(Candidate{contents:list@.contents,..self.candidate@});}
+        fn entries(&mut self,dir:&K::File,owner:u32,marker:&[u8])->Result<DirectoryEntries<R>,Error> {
+            let actor=self.listing.take().unwrap();
+            let (idle,result)=entries(actor,self.target,dir,owner,marker,Ghost(self.path.1.table()));
+            self.listing=idle;
+            match result {
+                Err(error)=>Err(Error::Os(error)),
+                Ok(list)=>{
+                    proof {
+                        self.cursor=Ghost(Some(list.cursor()));
+                        self.candidate=Ghost(Candidate{contents:list@.contents,..self.candidate@});
+                    }
+                    Ok(list)
+                }
             }
-            result
         }
 
-        fn finish_entries(&mut self,list:DirectoryEntries<R::ListingStream>) {
+        fn finish_entries(&mut self,list:DirectoryEntries<R>) {
             include!(concat!(env!("RUST_SCRATCH"),"/finish_entries.rs"));
+            proof { self.cursor=Ghost(None); }
         }
+
     }
 
     impl<K:Linux,M:MakeDirectory,S:Status,C:CwdKernel,B:Blocking,R:ReadDirectory> super::public::Location

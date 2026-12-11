@@ -155,7 +155,7 @@ verus! {
     }
 
     pub(super) open spec fn same_resources<B:Journal>(before:&B,after:&B)->bool {
-        before.slots()==after.slots() && before.allocations()==after.allocations()
+        before.slots()==after.slots() && before.allocations()==after.allocations() && before.frame().listing==after.frame().listing
     }
 
     spec fn at_cut(original:native_unlink::Entries, log:Seq<native_unlink::UnlinkObservation>, i:int)->native_unlink::Entries {
@@ -230,7 +230,7 @@ verus! {
         {}
 
         pub(super) proof fn storage_view(&self)
-            ensures self.resources()==(self.kernel.slots(),self.kernel.allocations()),
+            ensures self.resources()==(self.kernel.slots(),self.kernel.allocations(),self.kernel.frame().listing),
                 self.span().1==self.target,
         {}
 
@@ -292,8 +292,8 @@ verus! {
     }
 
     impl<B:Branch> Actions for Recursive<B> {
-        closed spec fn resources(&self)->(native_directory::Slots,native_directory::Allocations) {
-            (self.kernel.slots(),self.kernel.allocations())
+        closed spec fn resources(&self)->(native_directory::Slots,native_directory::Allocations,crate::native_listing::ListingContext) {
+            (self.kernel.slots(),self.kernel.allocations(),self.kernel.frame().listing)
         }
         closed spec fn calls(&self)->Seq<Call> {self.pending@.calls}
         closed spec fn completions(&self)->Seq<Frame> {self.finished@}
@@ -1027,7 +1027,8 @@ verus! {
     pub(crate) fn run_named<B:Branch>(kernel:B,libc:Target,path:&[u8],observed:Result<Stat,i32>)->(r:(B,Reply))
         requires !path@.contains(0u8), named_admitted(&kernel,path@),
         ensures r.0.slots()==kernel.slots(), r.0.allocations()==kernel.allocations(),
-            r.0.frame().scope==kernel.frame().scope, r.0.returning_context()==kernel.returning_context(),
+            r.0.frame().scope==kernel.frame().scope, r.0.frame().listing==kernel.frame().listing,
+            r.0.returning_context()==kernel.returning_context(),
             r.0.frame().unlinks.len()>=kernel.frame().unlinks.len(),
             r.0.frame().unlinks.take(kernel.frame().unlinks.len() as int)==kernel.frame().unlinks,
             named_outside(&r.0)==named_outside(&kernel),

@@ -231,7 +231,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   {
     echo '{'
     body '^    fn entries[(]' '^    }$' | sed \
-      's/PathBuf::from(descriptor_path(dir))/descriptor_path::<K>(dir.raw())/;s/fs::read_dir(\&directory)/read_dir(io,target,\&directory,scope)/;s/^            directory,$/            directory, slot, selected, failed, removals, ended: false,/'
+      's/PathBuf::from(descriptor_path(dir))/descriptor_path::<K>(dir.raw())/;s/fs::read_dir(\&directory)/read_dir(io,target,\&directory,scope)/;s/Ok(DirectoryEntries {/Ok((/;s/^            entries: /            /;s/^        })$/        ))/'
     echo '}'
   } > "$out/entries.rs"
   grep -Fxq '    fs_imp::read_dir(path.as_ref()).map(ReadDir)' fs.rs
@@ -246,7 +246,7 @@ runCommand "rust-linux-scratch-lease" { } ''
       -e 's/Ok(ReadDir::new(inner))/Ok(ptr.unwrap())/'
     echo '}'
   } > "$out/std_read_dir.rs"
-  body '^    fn finish_entries[(]' '^    }$' | sed 's/drop(list);/finish_entries(\&mut self.listing,list)/' > "$out/finish_entries.rs"
+  body '^    fn finish_entries[(]' '^    }$' | sed 's/drop(list);/self.listing=Some(finish_entries(list))/' > "$out/finish_entries.rs"
   cd ${staticRustLibSrc}/std/src
   sed -n '1010s/self.dir.root.join(self.file_name_os_str())/crate::native_reservation::join(\&entry.root,\&entry.name)/p' sys/fs/unix.rs > "$out/entry_path.rs"
   test -s "$out/entry_path.rs"
