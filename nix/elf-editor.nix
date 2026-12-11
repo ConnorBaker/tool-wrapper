@@ -114,9 +114,6 @@ runCommand "native-elf-editor" { } ''
     -e 's/row.sh_flags(LittleEndian).contains(abi::SHF_COMPRESSED)/row.sh_flags(elf_wire_rows::LittleEndian) \& 0x800 != 0/' | wrap kind
   table_body strings | sed \
     's/self.data.cache.result(row.data(LittleEndian, self.data))/row.data(elf_wire_rows::LittleEndian, \&self.data, state)/' | wrap strings
-  awk '/^impl.*ReadRef.*for NameBytes/,/^}/' "$reader" > "$TMPDIR/names"
-  body "$TMPDIR/names" '    fn read_bytes_at_until(' '    ' |
-    sed '1d; s/\bread_until(/checked_name(/' | wrap name_bytes
   awk '/^impl elf::ObjectRow for SectionHeader64/,/^}/' "$reader" > "$TMPDIR/row"
   body "$TMPDIR/row" "    fn read<" '    ' | sed '1d' | wrap read_row
   body "$reader" '    fn program_count(' '    ' | sed '1d' |

@@ -177,14 +177,37 @@ fn scalar_from(s:&[u8], start:usize, n1:u8, n2:u8) -> (r:Option<usize>)
     None
 }
 
-pub(super) proof fn domain_result(s:Seq<u8>, n1:u8, n2:u8, r:Option<usize>)
+pub(crate) open spec fn first2(s:Seq<u8>, a:u8, b:u8) -> int {
+    vstd::math::min(crate::bytes::position(s,a),crate::bytes::position(s,b))
+}
+
+pub(crate) fn memchr(a:u8,s:&[u8]) -> (r:Option<usize>)
+    ensures 0 <= crate::bytes::position(s@,a) <= s.len(),
+        r == (if crate::bytes::position(s@,a) < s.len() {Some(crate::bytes::position(s@,a) as usize)} else {None}),
+{
+    let r = portable_one(s,0,a);
+    proof { domain_result(s@,a,a,r); }
+    r
+}
+
+pub(crate) fn memchr2(a:u8,b:u8,s:&[u8]) -> (r:Option<usize>)
+    ensures 0 <= first2(s@,a,b) <= s.len(),
+        r == (if first2(s@,a,b) < s.len() {Some(first2(s@,a,b) as usize)} else {None}),
+        r matches Some(p) ==> p < s.len() && (s@[p as int] == a || s@[p as int] == b),
+{
+    let r = portable(s,0,a,b);
+    proof { domain_result(s@,a,b,r); }
+    r
+}
+
+proof fn domain_result(s:Seq<u8>, n1:u8, n2:u8, r:Option<usize>)
     requires first(s,0,s.len() as int,n1,n2,r),
-    ensures ({ let n = super::first2(s,n1,n2);
+    ensures ({ let n = first2(s,n1,n2);
         0 <= n <= s.len() && r == if n < s.len() { Some(n as usize) } else { None } }),
 {
     s.index_of_first_ensures(n1);
     s.index_of_first_ensures(n2);
-    let i = super::first2(s,n1,n2);
+    let i = first2(s,n1,n2);
     assert(i < s.len() ==> hit(s,i,n1,n2));
     match r {
         Some(j) => {
@@ -197,7 +220,7 @@ pub(super) proof fn domain_result(s:Seq<u8>, n1:u8, n2:u8, r:Option<usize>)
 
 fn two<V:Vector>(s:&[u8], low:usize, width:usize, n1:u8, n2:u8) -> (r:Option<usize>)
     requires width == V::width(), width == 16 || width == 32, low < width,
-    ensures ({ let n = super::first2(s@,n1,n2);
+    ensures ({ let n = first2(s@,n1,n2);
         r == if n < s.len() { Some(n as usize) } else { None } }),
 {
     let r = if s.len() < width { scalar(s,n1,n2) } else { two_vectors::<V>(s,low,width,n1,n2) };

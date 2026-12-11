@@ -221,7 +221,9 @@ supplies the string table, so a nonempty name table must borrow from that
 particular offset, even when another extent contains equal bytes. The
 editor skips `SHT_NULL` rows when selecting sections. With a nonempty name
 table, each other row's name starts at its declared byte index and ends
-before the first NUL. An empty table permits only the unnamed index zero
+before the first NUL. An out-of-range index or a suffix without a NUL fails
+before any payload callback. The pinned `object` slice reader supplies the
+name from that table. An empty table permits only the unnamed index zero
 for those rows. A file-backed section's payload coordinates come from the
 same row as its name index. `SHT_NOBITS` has no payload to edit. A matching
 compressed file-backed section is rejected. After layout validation the

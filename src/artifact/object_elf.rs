@@ -101,23 +101,6 @@ impl<'a> ReadRef<'a> for Metadata<'a, '_> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct NameBytes<'a>(&'a [u8]);
-
-impl<'a> ReadRef<'a> for NameBytes<'a> {
-    fn len(self) -> Result<u64, ()> {
-        Ok(self.0.len() as u64)
-    }
-
-    fn read_bytes_at(self, offset: u64, count: u64) -> Result<&'a [u8], ()> {
-        self.0.read_bytes_at(offset, count)
-    }
-
-    fn read_bytes_at_until(self, range: Range<u64>, delimiter: u8) -> Result<&'a [u8], ()> {
-        read_until(self.0, range.start, range.end, delimiter).ok_or(())
-    }
-}
-
 impl ElfHeaderVersion {
     fn from_header(header: &FileHeader64<LittleEndian>) -> Self {
         Self {

@@ -175,6 +175,10 @@ mod elf_wire_tables;
 #[verus_verify]
 mod exec_runtime;
 mod execvp;
+#[cfg(any(pinned_archive, pinned_elf))]
+#[path = "archive_search.rs"]
+#[verus_verify]
+mod memchr;
 #[verus_verify]
 mod native_arguments;
 #[cfg(pinned_elf)]

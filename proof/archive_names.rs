@@ -1,14 +1,12 @@
 //! Wire meaning of names in common archive headers.
 
 use super::{Decoded, Error, ReadRegion, ReadSize, Reader, Table};
-use crate::bytes;
+use crate::{bytes, memchr, memchr::first2};
 #[path = "archive_leaves.rs"]
 #[verus_verify]
 mod leaves;
 use leaves::{inline_end, inline_name, number, parse_u64_digits};
 use vstd::prelude::*;
-#[path = "archive_search.rs"]
-mod search;
 
 verus! {
 
@@ -16,33 +14,6 @@ verus! {
 // name through header/table selection and the public adapter's path check.
 pub(super) open(super) spec fn slice<'a>(s:Seq<u8>) -> &'a [u8] { choose|a:&[u8]| a@ == s }
 
-spec fn first2(s:Seq<u8>,a:u8,b:u8) -> int {
-    vstd::math::min(bytes::position(s,a),bytes::position(s,b))
-}
-}
-
-mod memchr {
-    use super::*;
-    verus! {
-        pub(super) fn memchr(a:u8,s:&[u8]) -> (r:Option<usize>)
-            ensures 0 <= bytes::position(s@,a) <= s.len(), r == (if bytes::position(s@,a) < s.len() {Some(bytes::position(s@,a) as usize)} else {None}),
-        {
-            let r = search::portable_one(s,0,a);
-            proof { search::domain_result(s@,a,a,r); }
-            r
-        }
-        pub(super) fn memchr2(a:u8,b:u8,s:&[u8]) -> (r:Option<usize>)
-            ensures 0 <= first2(s@,a,b) <= s.len(), r == (if first2(s@,a,b) < s.len() {Some(first2(s@,a,b) as usize)} else {None}),
-                r matches Some(p) ==> p < s.len() && (s@[p as int] == a || s@[p as int] == b),
-        {
-            let r = search::portable(s,0,a,b);
-            proof { search::domain_result(s@,a,b,r); }
-            r
-        }
-    }
-}
-
-verus! {
 spec fn sysv(field:Seq<u8>, table:Seq<u8>) -> Option<Seq<u8>> {
     match number(field) {
         Some(at) if at <= usize::MAX && at <= table.len() => {

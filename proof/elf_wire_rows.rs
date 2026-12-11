@@ -3,7 +3,8 @@
 #[cfg(verus_keep_ghost)]
 use crate::{
     bytes, elf,
-    file_bytes::{located, read_until, subregion},
+    file_bytes::{located, subregion},
+    memchr,
 };
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -200,53 +201,47 @@ pub(crate) proof fn name_origin(image: Seq<u8>, shoff: u64, i: int, names_at: u6
     }
 }
 
-// The native NameBytes adapter supplies this operation to object::read::StringTable.
-struct NameBytes<'a>(&'a [u8]);
+fn coordinate(n:u64) -> (r:Result<usize,()>)
+    ensures r == if n <= usize::MAX { Ok(n as usize) } else { Err(()) },
+{
+    if n <= usize::MAX as u64 { Ok(n as usize) } else { Err(()) }
+}
 
-fn checked_name(bytes: &[u8], start: u64, end: u64, delimiter: u8) -> (r: Option<&[u8]>)
+fn slice_get(bytes:&[u8],start:usize,end:usize) -> (r:Option<&[u8]>)
+    ensures r.is_some() == (start <= end <= bytes.len()),
+        r matches Some(s) ==> s@ == bytes@.subrange(start as int,end as int),
+{
+    if start <= end && end <= bytes.len() { Some(&bytes[start..end]) } else { None }
+}
+
+fn read_slice_until(data:&[u8], range:core::ops::Range<u64>, delimiter:u8) -> (r:Result<&[u8],()>)
     requires delimiter == 0,
     ensures match r {
-        Some(name) => name_in(bytes@, start as int, end as int) == Some(name@),
-        None => name_in(bytes@, start as int, end as int) is None,
+        Ok(s) => name_in(data@, range.start as int, range.end as int) == Some(s@),
+        Err(()) => name_in(data@, range.start as int, range.end as int) is None,
     },
 {
-    let got = read_until(bytes, start, end, delimiter);
     proof {
-        if let Some(s) = got {
-            let window = bytes@.subrange(start as int, end as int);
-            window.index_of_first_ensures(0);
-            let n = bytes::position(window, 0);
-            if n < s.len() { assert(s@[n] == 0); assert(s@.contains(0)); }
-            if n > s.len() { assert(window[s.len() as int] == 0); }
-            assert(s@ =~= window.take(n));
+        assert(data@.len() == data.len());
+        assert(data@.len() <= usize::MAX);
+        if range.start <= range.end <= data.len() {
+            data@.subrange(range.start as int,range.end as int).index_of_first_ensures(0);
         }
     }
-    got
+    include!(concat!(env!("OBJECT_ELF_FIELDS"), "/slice_read_until.rs"))
 }
 
-impl<'a> NameBytes<'a> {
-    fn read_bytes_at_until(self, range: core::ops::Range<u64>, delimiter: u8) -> (r: Result<&'a [u8], ()>)
-        requires delimiter == 0,
-        ensures match r {
-            Ok(s) => name_in(self.0@, range.start as int, range.end as int) == Some(s@),
-            Err(()) => name_in(self.0@, range.start as int, range.end as int) is None,
-        },
-    {
-        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/name_bytes.rs"))
-    }
-}
-
-struct StringTable<'a> { data: NameBytes<'a>, start: u64, end: u64 }
+struct StringTable<'a> { data: &'a [u8], start: u64, end: u64 }
 
 impl<'a> StringTable<'a> {
-    fn lazy(data: NameBytes<'a>, start: u64, end: u64) -> (r: Self)
+    fn lazy(data: &'a [u8], start: u64, end: u64) -> (r: Self)
         ensures r.data == data && r.start == start && r.end == end,
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/string_table_lazy.rs")) }
 
     fn get(self, offset: u32) -> (r: Result<&'a [u8], ()>)
         ensures match r {
-            Ok(s) => name_in(self.data.0@, self.start + offset, self.end as int) == Some(s@),
-            Err(()) => name_in(self.data.0@, self.start + offset, self.end as int) is None,
+            Ok(s) => name_in(self.data@, self.start + offset, self.end as int) == Some(s@),
+            Err(()) => name_in(self.data@, self.start + offset, self.end as int) is None,
         },
     {
         let Self { data, start, end } = self;
@@ -278,8 +273,8 @@ impl WireRow {
 
     fn name<'a>(&self, endian: LittleEndian, strings: StringTable<'a>) -> (r: Result<&'a [u8], ()>)
         ensures match r {
-            Ok(s) => name_in(strings.data.0@, strings.start + name_index(self.0@), strings.end as int) == Some(s@),
-            Err(()) => name_in(strings.data.0@, strings.start + name_index(self.0@), strings.end as int) is None,
+            Ok(s) => name_in(strings.data@, strings.start + name_index(self.0@), strings.end as int) == Some(s@),
+            Err(()) => name_in(strings.data@, strings.start + name_index(self.0@), strings.end as int) is None,
         },
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/row_name.rs")) }
 }

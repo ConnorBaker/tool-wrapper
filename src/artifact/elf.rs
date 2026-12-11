@@ -77,7 +77,7 @@ macro_rules! read_row {
         } else {
             $row.name(
                 LittleEndian,
-                StringTable::lazy(NameBytes($names), 0, $names.len() as u64),
+                StringTable::lazy($names, 0, $names.len() as u64),
             )
             .map_err(|_| ())?
         };

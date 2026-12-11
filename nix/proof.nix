@@ -80,6 +80,11 @@ let
     EOF
     mkdir -p "$out"
     block() { { echo '{'; sed -n "$1" "$reader"; echo '}'; } > "$out/$2.rs"; }
+    reader=read/read_ref.rs
+    { echo '{'; sed -n '143,152p' "$reader" | sed '
+      s/range\.\(start\|end\)\.try_into().map_err(|_| ())?/coordinate(range.\1)?/;
+      s/self\.get(start\.\.end)/slice_get(data,start,end)/;
+      s/bytes\.get(\.\.len)/slice_get(bytes,0,len)/'; echo '}'; } > "$out/slice_read_until.rs"
     reader=read/elf/file.rs
     # Replace generic POD dispatch by its exact ELF64 positioned-read contract.
     { echo '{'; sed -n '595,602p' "$reader" | sed 's/\.read_at::<Self>(0)/.read_header_at(0, state)/'; echo '}'; } > "$out/header_parse.rs"
@@ -196,7 +201,7 @@ let
     reader=read/util.rs
     { echo '{'; sed -n '311,317p' "$reader" |
         sed '/data: StringTableData::Lazy {/d; /^            },$/d; s/SkipDebugList(\(.*\))/\1/'; echo '}'; } > "$out/string_table_lazy.rs"
-    block '325,326p' lazy_name
+    { echo '{'; sed -n '325,326p' "$reader" | sed 's/data\.read_bytes_at_until(/read_slice_until(data, /'; echo '}'; } > "$out/lazy_name.rs"
     reader=read/read_ref.rs
     { echo '{'; sed -n '70,72p' "$reader" | sed 's/self\.read_bytes_at(\*offset, size)/self.0.read_bytes_at(*offset, size, state)/'; echo '}'; } > "$out/typed_read_bytes.rs"
     { echo '{'; sed -n '98p' "$reader" | sed 's/\.read(\&mut offset)/.read(\&mut offset, state)/'; echo '}'; } > "$out/typed_read_at.rs"
