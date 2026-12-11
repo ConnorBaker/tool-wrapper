@@ -290,6 +290,18 @@ verus! {
         Reblocked(Action, Result<(), Error>, Result<(), Error>),
         Restored(Result<(), Error>, Result<(), Error>, Result<(), Error>),
     }
+
+    pub(super) open spec fn stop_mask<A,E>(
+        phase: StopPhase<A,E>, signal: i32, before: Mask, after: Mask,
+    ) -> bool {
+        match phase {
+            StopPhase::InstallFailed(_) => after == before,
+            StopPhase::Restored(stopped, reblocked, _) =>
+                after.members().contains(signal) ==
+                    (reblocked is Ok || (stopped is Err && before.members().contains(signal))),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(verus_keep_ghost)]
@@ -303,6 +315,8 @@ proof_trait! {
             spec fn owner(&self) -> (int,i32);
             spec fn connected(&self) -> bool;
             spec fn child_signal(&self) -> (bool,usize,u64);
+            spec fn stop_signal(&self) -> i32;
+            spec fn mask(&self) -> Mask;
         }
 
         type Action;
@@ -312,6 +326,8 @@ proof_trait! {
             requires old(self).connected(), old(self).phase() is Ready,
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
+                final(self).stop_signal() == old(self).stop_signal(),
+                final(self).mask() == old(self).mask(),
                 final(self).phase() == match result {
                 Ok(saved) => StopPhase::Installed(saved),
                 Err(error) => StopPhase::InstallFailed(error),
@@ -322,6 +338,8 @@ proof_trait! {
             requires old(self).connected(), old(self).phase() is Installed,
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
+                final(self).stop_signal() == old(self).stop_signal(),
+                final(self).mask() == old(self).mask(),
                 final(self).phase() == StopPhase::Raised(old(self).phase()->Installed_0, result),
         }
 
@@ -329,6 +347,10 @@ proof_trait! {
             requires old(self).connected(), old(self).phase() matches StopPhase::Raised(_, Ok(())),
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
+                final(self).stop_signal() == old(self).stop_signal(),
+                result is Ok ==> final(self).mask().members() =~=
+                    old(self).mask().members().remove(old(self).stop_signal()),
+                result is Err ==> final(self).mask() == old(self).mask(),
                 final(self).phase() == StopPhase::Unblocked(old(self).phase()->Raised_0, result),
         }
 
@@ -336,6 +358,10 @@ proof_trait! {
             requires old(self).connected(), old(self).phase() matches StopPhase::Raised(_, Err(_)) || old(self).phase() is Unblocked,
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
+                final(self).stop_signal() == old(self).stop_signal(),
+                result is Ok ==> final(self).mask().members() =~=
+                    old(self).mask().members().insert(old(self).stop_signal()),
+                result is Err ==> final(self).mask() == old(self).mask(),
                 match old(self).phase() {
                 StopPhase::Raised(saved, stopped) | StopPhase::Unblocked(saved, stopped) =>
                     final(self).phase() == StopPhase::Reblocked(saved, stopped, result),
@@ -347,6 +373,9 @@ proof_trait! {
             requires old(self).connected(), old(self).phase() matches StopPhase::Reblocked(saved, _, _) && saved == *action,
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
+                final(self).stop_signal() == old(self).stop_signal(),
+                final(self).mask().members().contains(final(self).stop_signal()) ==
+                    old(self).mask().members().contains(old(self).stop_signal()),
                 final(self).phase() == StopPhase::Restored(old(self).phase()->Reblocked_1,
                 old(self).phase()->Reblocked_2, result),
         }
@@ -387,6 +416,8 @@ pub(super) fn stop_result<E>(
     requires old(io).connected(), old(io).phase() is Ready,
     ensures final(io).connected(), wake::undrained(old(io).schedule(),final(io).schedule()),
         final(io).owner() == old(io).owner(), final(io).child_signal() == old(io).child_signal(),
+        final(io).stop_signal() == old(io).stop_signal(),
+        stop_mask(final(io).phase(), old(io).stop_signal(), old(io).mask(), final(io).mask()),
         match final(io).phase() {
         StopPhase::InstallFailed(e) => result == Err(StopFailure::Operation(e)),
         StopPhase::Restored(stopped, blocked, restored) => {

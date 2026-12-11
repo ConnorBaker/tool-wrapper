@@ -1644,8 +1644,14 @@ default disposition, and other stop operations preserve any pending
 child notification until the synchronous receiver consumes it.
 [Linux thread identity](https://man7.org/linux/man-pages/man2/gettid.2.html) · [Linux thread signal](https://man7.org/linux/man-pages/man2/tgkill.2.html)
 
-After a successful install, every returning path attempts to reblock the
-signal and restore the saved action. A failed disposition restoration
+A failed default install preserves the signal mask. After a successful
+install, every returning path attempts to reblock the signal and restore
+the saved action. An explicit unblock or reblock affects only the selected
+bit on success and preserves the mask on failure. When restoration returns,
+the selected signal is blocked exactly when reblocking succeeded
+or when it was blocked on entry and queuing or unblocking failed. Musl's
+disposition restoration can unblock its reserved signals 33 and 34 while
+preserving the selected bit. A failed disposition restoration
 identifies the affected signal and preserves the first earlier error, if
 any. Otherwise the first operation error propagates.
 

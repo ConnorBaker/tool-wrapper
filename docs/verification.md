@@ -2568,10 +2568,15 @@ minimum stack size.
    preserve that signal's original disposition.
    Verus verifies the native singleton masks and their operation flags, the
    saved action passed back to libc, and the report's independent restore
-   errno and first operation errno. Mutating the reblock to unblock or dropping
-   the earlier errno violates these properties. Actual delivery, stopping,
-   continuation, and libc normalization of its opaque action fields remain
+   errno and first operation errno. The selected bit in the actual Linux mask
+   follows the returning suspension law, including a failed reblock and
+   musl's incidental unblock of its reserved signals. Replacing the unblock
+   with a block violates the mask law even when the expected raw request
+   reflects the change. Mutating the reblock to unblock or dropping the earlier
+   errno violates the existing call and report laws. Actual delivery, stopping,
+   continuation, and libc normalization of opaque action fields remain
    environmental obligations.
+   [Returning suspension law](io-model.md#wait-and-delivery-effects)
    [Production stop refinement](../proof/native_stop.rs)
    Given a successful mask restore, Verus identifies newly eligible
    signals from the pending set sampled at that call and the old and saved

@@ -197,6 +197,7 @@ fn check_errno<K: Kernel>(io: &mut K, raw: i32) -> Outcome {
         final(native).pid() == old(native).pid(), final(native).tid() == old(native).tid(),
         final(native).calls() == old(native).calls().push((Attempt::Syscall(number,[args[0],args[1],args[2],0,0,0]),
             match r { Ok(_) => Ok(()), Err(e) => Err(e) })),
+        final(native).blocked() == old(native).blocked(),
         r matches Ok(value) ==> value == success_value(old(native).target().abi(),old(native).pid(),old(native).tid(),number),
 )]
 fn stop_syscall<K: Kernel>(native: &mut K, number: i64, args: [i64; 3]) -> Result<i64, i32> {
@@ -214,6 +215,7 @@ fn install_action<K:Kernel>(native:&mut K,signal:i32,action:&Action,saved:&mut A
         final(native).actions() == old(native).actions().push(final(native).actions().last()),
         final(native).actions().last().0 == raw_sigaction::action_call(old(native).target(),signal,*action,true),
         r == unit(final(native).actions().last().1),
+        r is Err ==> final(native).disposition(signal) == old(native).disposition(signal),
         r is Ok ==> *final(saved) == observed_action(old(native).target(),old(native).disposition(signal),old(saved).sa_restorer),
 {
     let target = native.linux_target();
@@ -231,9 +233,22 @@ fn restore_action<K:Kernel>(native:&mut K,signal:i32,action:&Action,null:bool) -
         final(native).actions() == old(native).actions().push(final(native).actions().last()),
         final(native).actions().last().0 == raw_sigaction::action_call(old(native).target(),signal,*action,false),
         r == unit(final(native).actions().last().1),
+        final(native).blocked().members().contains(signal) == old(native).blocked().members().contains(signal),
 {
     let target = native.linux_target();
-    match raw_sigaction::change_action(native,target,signal,*action,None).0 {
+    let ghost start = *native;
+    let result = raw_sigaction::change_action(native,target,signal,*action,None).0;
+    proof {
+        let prior = start.blocked().word;
+        let next = native.blocked().word;
+        if next != prior {
+            assert(next == prior & !(0x300000000u64 & !0x40100u64));
+            let bit = (signal - 1) as u32;
+            assert((prior & (1u64 << bit) != 0) == (next & (1u64 << bit) != 0))
+                by(bit_vector) requires 19 <= bit <= 21, next == prior & !(0x300000000u64 & !0x40100u64);
+        }
+    }
+    match result {
         Ok(_) => Ok(()),
         Err(e) => Err(e),
     }
@@ -246,13 +261,24 @@ fn change_mask<K:Kernel>(native:&mut K, signal:i32,how:i32,only:&Mask,null:bool)
         final(native).masks() == old(native).masks().push(final(native).masks().last()),
         final(native).masks().last().0 == raw_signals::mask_call(old(native).target(),how,*only,false),
         r == unit(final(native).masks().last().1),
+        r is Err ==> final(native).blocked() == old(native).blocked(),
+        r is Ok ==> final(native).blocked().members() =~= (if how == 0 {
+            old(native).blocked().members().insert(signal)
+        } else {
+            old(native).blocked().members().remove(signal)
+        }),
 {
     let ghost before = *native;
     let target = native.linux_target();
     let r = raw_signals::change_mask(native,target,how,*only,false);
     proof {
         raw_signals::mask_members(target,before.blocked(),how,*only,false);
-        assert(!effective(only.members(),target is Musl).contains(17));
+        let singleton = only.members();
+        let eligible = effective(singleton,target is Musl);
+        assert(eligible =~= singleton) by {
+            assert forall|n:i32| #[trigger] eligible.contains(n) == singleton.contains(n) by { }
+        }
+        assert(!eligible.contains(17));
         assert(wake::same_guard(&before,native));
     }
     match r { Ok(_) => Ok(()), Err(e) => Err(e) }
@@ -275,6 +301,7 @@ fn change_mask<K:Kernel>(native:&mut K, signal:i32,how:i32,only:&Mask,null:bool)
             }
         }),
         final(native).blocked() == old(native).blocked(),
+        r is Err ==> final(native).disposition(signal) == old(native).disposition(signal),
 )]
 fn install_default<K: Kernel>(native: &mut K, signal: i32) -> Result<Action, i32> {
     let libc = libc_family(native.linux_target());
@@ -301,6 +328,9 @@ impl<K: Kernel> StopIo for Stop<K> {
     closed spec fn child_signal(&self) -> (bool,usize,u64) {
         wake::child_guard(&self.native)
     }
+
+    closed spec fn stop_signal(&self) -> i32 { self.signal }
+    closed spec fn mask(&self) -> Mask { self.native.blocked() }
 
     fn install_default(&mut self) -> Result<Action, i32> {
         let result = install_default(&mut self.native, self.signal);
@@ -378,6 +408,7 @@ spec fn queued<K:Kernel>(a:&K,b:&K,signal:i32,result:Outcome) -> bool {
 
 fn queue<K:Kernel>(native:&mut K,signal:i32) -> (r:Outcome)
     ensures wake::undisturbed(old(native),final(native)), queued(old(native),final(native),signal,r),
+        final(native).blocked() == old(native).blocked(),
 {
     let numbers = machine_numbers(native.linux_target().architecture());
     queue_source(native,signal,numbers)
@@ -386,6 +417,7 @@ fn queue<K:Kernel>(native:&mut K,signal:i32) -> (r:Outcome)
 fn queue_source<K:Kernel>(native:&mut K,signal:i32,numbers:Numbers) -> (r:Outcome)
     requires numbers == opcodes(old(native).target().abi()),
     ensures wake::undisturbed(old(native),final(native)), queued(old(native),final(native),signal,r),
+        final(native).blocked() == old(native).blocked(),
 {
     include!(concat!(env!("NATIVE_STOP"), "/raise.rs"))
 }
@@ -491,6 +523,8 @@ fn new_stop<K: Kernel>(native: K, signal: i32) -> Stop<K> {
     requires catchable_stop(signal), wake::guarded(&native),
     ensures reports(r.1.phase(),signal,*old(unrestored_stop),*final(unrestored_stop),r.0),
         wake::undisturbed(&native,&r.1.native),
+        r.1.signal == signal,
+        signals::stop_mask(r.1.phase(),signal,native.blocked(),r.1.native.blocked()),
         (*old(unrestored_stop)) is None ==> ((*final(unrestored_stop)) matches Some(stop)
             ==> r.0 is Err && stop.signal == signal),
 )]
