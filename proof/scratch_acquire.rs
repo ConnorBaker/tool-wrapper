@@ -7,6 +7,7 @@ use crate::native_directory_stat::{self, Observed};
 use crate::native_dirstream::release::{self, Destructor, Report, Streams};
 use crate::native_fdopendir::{self, BlockStat};
 pub(super) use crate::native_metadata::{Stat, file_identity};
+use crate::native_listing::{DirectoryBuffer, DirectoryCall, DirectoryOpen, ListingContext};
 use crate::native_readdir::{self, Reader, ScanState};
 use crate::public_files::{Utf8, descriptor_path};
 use crate::unix_path::prefix;
@@ -287,7 +288,6 @@ verus! {
             scope.table[previous].description!=slots[fd].descriptor.description
     }
 
-    struct DirectoryOpen {number:u32, base:Option<i32>, flags:u32, mode:u32}
     spec fn directory_open(target:Target)->DirectoryOpen {
         match target {
             Target::Gnu(Abi::Arm)=>DirectoryOpen{number:56,base:Some(-100i32),flags:542720,mode:0},
@@ -308,81 +308,68 @@ verus! {
         }
     }
 
-    enum DirectoryBuffer { Clamped(usize), Zeroed }
-    enum DirectoryCall {
-        Open(DirectoryOpen,Seq<u8>,i64),
-        Flag(native_fcntl::Request,i64),
-        Allocate(u32,DirectoryBuffer,Result<(),i32>),
-    }
-
-    struct ListingContext {
-        operations:Seq<DirectoryCall>, opened:Option<(u32,FileIdentity)>, stream:Option<(u32,usize,Target)>, open_path:Seq<u8>, rollback:Seq<release::Event>,
-    }
-
-    trait ReadDirectory:
-        native_fdopendir::State<FrameShape=ListingContext,Stream=Self::ListingStream>
-        +native_directory_stat::Kernel+Streams<Frame=ListingContext> {
+    trait ReadDirectory: traversal::Branch {
         type ListingStream:Stream+EntryStatus+Mutate;
         // The retained procfs link resolves to its current inode at open.
         // Success gives a fresh close-on-exec description of that inode.
         fn open_slot(&mut self,request:DirectoryOpen,path:&[u8],Ghost(scope):Ghost<ProcDirectory>)->(raw:i64)
-            requires old(self).frame().stream is None, old(self).frame().opened is None, retained_candidate(scope),
+            requires old(self).frame().listing.stream is None, old(self).frame().listing.opened is None, retained_candidate(scope),
                 crate::staged::names_slot(path@,scope.candidate), !path@.contains(0u8), request.flags & 0o2000000!=0,
-            ensures final(self).returning_context()==old(self).returning_context(), final(self).metadata()==old(self).metadata(), -4095<=raw<=i32::MAX, final(self).frame().operations==old(self).frame().operations.push(DirectoryCall::Open(request,path@,raw)),
-                final(self).frame().stream is None, final(self).frame().open_path==path@, final(self).frame().rollback==old(self).frame().rollback,
+            ensures final(self).returning_context()==old(self).returning_context(), final(self).metadata()==old(self).metadata(), -4095<=raw<=i32::MAX, final(self).frame().listing.operations==old(self).frame().listing.operations.push(DirectoryCall::Open(request,path@,raw)),
+                final(self).frame().listing.stream is None, final(self).frame().listing.open_path==path@, final(self).frame().listing.rollback==old(self).frame().listing.rollback,
                 final(self).allocations()==old(self).allocations(),
                 if raw<0 {
-                    final(self).frame().opened is None && native_directory::descriptors(final(self).slots())==scope.table
+                    final(self).frame().listing.opened is None && native_directory::descriptors(final(self).slots())==scope.table
                 } else {
-                    final(self).frame().opened==Some((raw as u32,scope.context.directory)) &&
+                    final(self).frame().listing.opened==Some((raw as u32,scope.context.directory)) &&
                         reopened_slot(scope,final(self).slots(),raw as u32)
                 };
 
         fn mark(&mut self,request:native_fcntl::Request)->(raw:i64)
-            requires request.fd>=0, old(self).frame().opened matches Some((slot,_)) && slot==request.fd as u32, old(self).slots().contains_key(request.fd as u32),
-            ensures final(self).returning_context()==old(self).returning_context(), final(self).metadata()==old(self).metadata(), final(self).frame().opened==old(self).frame().opened, final(self).frame().stream==old(self).frame().stream,
-                final(self).frame().open_path==old(self).frame().open_path,
-                final(self).frame().operations==old(self).frame().operations.push(DirectoryCall::Flag(request,raw)), -4095<=raw<=0,
-                final(self).frame().rollback==old(self).frame().rollback, final(self).slots()==native_directory::marked(old(self).slots(),request.fd,raw),
+            requires request.fd>=0, old(self).frame().listing.opened matches Some((slot,_)) && slot==request.fd as u32, old(self).slots().contains_key(request.fd as u32),
+            ensures final(self).returning_context()==old(self).returning_context(), final(self).metadata()==old(self).metadata(), final(self).frame().listing.opened==old(self).frame().listing.opened, final(self).frame().listing.stream==old(self).frame().listing.stream,
+                final(self).frame().listing.open_path==old(self).frame().listing.open_path,
+                final(self).frame().listing.operations==old(self).frame().listing.operations.push(DirectoryCall::Flag(request,raw)), -4095<=raw<=0,
+                final(self).frame().listing.rollback==old(self).frame().listing.rollback, final(self).slots()==native_directory::marked(old(self).slots(),request.fd,raw),
                 final(self).allocations()==old(self).allocations();
 
         fn buffer(&mut self,slot:u32,target:Target,kind:DirectoryBuffer,Ghost(owner):Ghost<u32>,Ghost(marker):Ghost<Seq<u8>>)
             ->(r:Result<Self::ListingStream,i32>)
-            requires slot<=i32::MAX, old(self).frame().opened matches Some((opened,_)) && opened==slot,
-                old(self).frame().stream is None, old(self).slots().contains_key(slot),
-            ensures final(self).returning_context()==old(self).returning_context(), final(self).metadata()==old(self).metadata(), final(self).frame().open_path==old(self).frame().open_path,
-                final(self).slots()==old(self).slots(), final(self).frame().rollback==old(self).frame().rollback,
-                final(self).frame().operations==old(self).frame().operations.push(DirectoryCall::Allocate(slot,kind,match r {Ok(_)=>Ok(()),Err(e)=>Err(e)})),
+            requires slot<=i32::MAX, old(self).frame().listing.opened matches Some((opened,_)) && opened==slot,
+                old(self).frame().listing.stream is None, old(self).slots().contains_key(slot),
+            ensures final(self).returning_context()==old(self).returning_context(), final(self).metadata()==old(self).metadata(), final(self).frame().listing.open_path==old(self).frame().listing.open_path,
+                final(self).slots()==old(self).slots(), final(self).frame().listing.rollback==old(self).frame().listing.rollback,
+                final(self).frame().listing.operations==old(self).frame().listing.operations.push(DirectoryCall::Allocate(slot,kind,match r {Ok(_)=>Ok(()),Err(e)=>Err(e)})),
                 match r {
                     Ok(stream)=>{
                         let world=stream.world();
-                        &&& world.root==old(self).frame().open_path && world.created is None
-                        &&& world.context==(prepare::DirectoryContext{directory:old(self).frame().opened.unwrap().1,owner,marker_name:marker})
-                        &&& world.cursor==slot && final(self).frame().opened is None && final(self).frame().stream==Some((slot,stream.key(),stream.libc()))
+                        &&& world.root==old(self).frame().listing.open_path && world.created is None
+                        &&& world.context==(prepare::DirectoryContext{directory:old(self).frame().listing.opened.unwrap().1,owner,marker_name:marker})
+                        &&& world.cursor==slot && final(self).frame().listing.opened is None && final(self).frame().listing.stream==Some((slot,stream.key(),stream.libc()))
                         &&& native_readdir::valid(stream) && stream.descriptor()==slot && stream.libc()==target
                         &&& stream.cursor()==(native_readdir::Cursor{offset:0,size:0,tell:0})
                         &&& stream.allocation()==match kind {DirectoryBuffer::Clamped(n)=>n,DirectoryBuffer::Zeroed=>2048}
                         &&& native_directory::fresh_allocations(old(self).allocations(),final(self).allocations(),slot as i32,stream.key())
                     },
-                    Err(_)=>final(self).frame().opened==old(self).frame().opened && final(self).frame().stream is None &&
+                    Err(_)=>final(self).frame().listing.opened==old(self).frame().listing.opened && final(self).frame().listing.stream is None &&
                         final(self).allocations()==old(self).allocations(),
                 };
 
         // The rollback syscall releases the raw owner without changing libc errno.
         fn rollback(&mut self,opcode:u32,fd:i32)->(raw:i64)
-            requires native_directory::has_slot(old(self).slots(),fd), old(self).frame().opened matches Some((slot,_)) && slot==fd as u32,
+            requires native_directory::has_slot(old(self).slots(),fd), old(self).frame().listing.opened matches Some((slot,_)) && slot==fd as u32,
             ensures -4095<=raw<=0,
                 final(self).returning_context()==old(self).returning_context(), final(self).metadata()==old(self).metadata(),
-                final(self).frame()==(ListingContext{opened:None,rollback:old(self).frame().rollback.push(
-                    release::Event::Close(crate::native_commit::Call::Close(opcode,fd),raw)),..old(self).frame()}),
+                final(self).frame().listing==(ListingContext{opened:None,rollback:old(self).frame().listing.rollback.push(
+                    release::Event::Close(crate::native_commit::Call::Close(opcode,fd),raw)),..old(self).frame().listing}),
                 final(self).allocations()==old(self).allocations(), final(self).slots()==old(self).slots().remove(fd as u32);
 
         // In the returning source projection, the owner finishes dropping.
         // The native destructor itself has already consumed the resources.
         fn finish_return(&mut self,stream:Self::ListingStream,Ghost(report):Ghost<Report>)
-            requires old(self).frame().stream==Some((stream.world().cursor,stream.key(),stream.libc())),
+            requires old(self).frame().listing.stream==Some((stream.world().cursor,stream.key(),stream.libc())),
                 !old(self).allocations().contains_key(stream.key()), !old(self).slots().contains_key(stream.world().cursor),
-            ensures final(self).frame()==(ListingContext{stream:None,..old(self).frame()}),
+            ensures final(self).frame().listing==(ListingContext{stream:None,..old(self).frame().listing}),
                 final(self).metadata()==old(self).metadata(), final(self).events()==old(self).events(),
                 final(self).slots()==old(self).slots(), final(self).allocations()==old(self).allocations(),
                 final(self).returning_context()==old(self).returning_context(), report.destructor==Destructor::Returned;
@@ -446,11 +433,11 @@ verus! {
     }
 
     fn rollback<K:ReadDirectory>(io:&mut K,target:Target,fd:i32)->(raw:i64)
-        requires native_directory::has_slot(old(io).slots(),fd), old(io).frame().opened matches Some((slot,_)) && slot==fd as u32,
+        requires native_directory::has_slot(old(io).slots(),fd), old(io).frame().listing.opened matches Some((slot,_)) && slot==fd as u32,
         ensures -4095<=raw<=0,
             final(io).returning_context()==old(io).returning_context(), final(io).metadata()==old(io).metadata(),
-            final(io).frame()==(ListingContext{opened:None,rollback:old(io).frame().rollback.push(
-                release::Event::Close(close_call(target.abi(),fd),raw)),..old(io).frame()}),
+            final(io).frame().listing==(ListingContext{opened:None,rollback:old(io).frame().listing.rollback.push(
+                release::Event::Close(close_call(target.abi(),fd),raw)),..old(io).frame().listing}),
             final(io).allocations()==old(io).allocations(), final(io).slots()==old(io).slots().remove(fd as u32),
     {
         let opcode=match target {
@@ -464,23 +451,23 @@ verus! {
     }
 
     fn libc_opendir<K:ReadDirectory>(io:&mut K,target:Target,path:&[u8],scope:Ghost<ProcDirectory>)->(r:Result<K::ListingStream,i32>)
-        requires old(io).frame().stream is None, old(io).frame().opened is None, retained_candidate(scope@), crate::staged::names_slot(path@,scope@.candidate),
+        requires old(io).frame().listing.stream is None, old(io).frame().listing.opened is None, retained_candidate(scope@), crate::staged::names_slot(path@,scope@.candidate),
         ensures final(io).returning_context()==old(io).returning_context(),
-            final(io).frame().opened is None, final(io).frame().open_path==path@,
-            dir_result(final(io).frame().operations.skip(old(io).frame().operations.len() as int),
+            final(io).frame().listing.opened is None, final(io).frame().listing.open_path==path@,
+            dir_result(final(io).frame().listing.operations.skip(old(io).frame().listing.operations.len() as int),
                 final(io).metadata().skip(old(io).metadata().len() as int),target,path@,r),
-            rollback_effect(target,final(io).frame().operations.skip(old(io).frame().operations.len() as int),
-                final(io).frame().rollback.skip(old(io).frame().rollback.len() as int),r),
+            rollback_effect(target,final(io).frame().listing.operations.skip(old(io).frame().listing.operations.len() as int),
+                final(io).frame().listing.rollback.skip(old(io).frame().listing.rollback.len() as int),r),
             match r {
                 Ok(stream)=>{
                     let world=stream.world();
                     &&& world.root==path@ && world.context==scope@.context && world.created is None
-                    &&& final(io).frame().stream==Some((world.cursor,stream.key(),stream.libc())) && !scope@.table.contains_key(world.cursor)
+                    &&& final(io).frame().listing.stream==Some((world.cursor,stream.key(),stream.libc())) && !scope@.table.contains_key(world.cursor)
                     &&& native_readdir::valid(stream) && stream.descriptor()==world.cursor && stream.libc()==target
                     &&& stream.key()!=0 && reopened_slot(scope@,final(io).slots(),world.cursor)
                     &&& final(io).allocations().contains_key(stream.key()) && final(io).allocations()[stream.key()]==world.cursor
                 },
-                Err(_)=>final(io).frame().stream is None && native_directory::descriptors(final(io).slots())==scope@.table,
+                Err(_)=>final(io).frame().listing.stream is None && native_directory::descriptors(final(io).slots())==scope@.table,
             },
     {
         let request=directory_request(target);
@@ -490,10 +477,10 @@ verus! {
                 671744u32 & 0o2000000!=0 && 622592u32 & 0o2000000!=0) by(compute);
         }
         let raw=io.open_slot(request,path,scope);
-        let ghost start=old(io).frame().operations.len() as int;
-        let ghost first=old(io).frame().rollback.len() as int;
+        let ghost start=old(io).frame().listing.operations.len() as int;
+        let ghost first=old(io).frame().listing.rollback.len() as int;
         proof {
-            assert(io.frame().operations.skip(start) =~= seq![DirectoryCall::Open(request,path@,raw)]);
+            assert(io.frame().listing.operations.skip(start) =~= seq![DirectoryCall::Open(request,path@,raw)]);
         }
         let slot=match crate::native_commit::owned_fd(raw) {
             Ok(slot)=>slot as u32,Err(e)=>return Err(e),
@@ -509,7 +496,7 @@ verus! {
                 if let Some(error)=error {
                     let word=rollback(io,target,slot as i32);
                     proof {
-                        assert(io.frame().rollback.skip(first) =~= seq![release::Event::Close(close_call(target.abi(),slot as i32),word)]);
+                        assert(io.frame().listing.rollback.skip(first) =~= seq![release::Event::Close(close_call(target.abi(),slot as i32),word)]);
                     }
                     return Err(error);
                 }
@@ -521,45 +508,45 @@ verus! {
                 let result=io.mark(mark);
                 proof {
                     mark_preserves_ambient(before,slot as i32,result);
-                    assert(io.frame().operations.skip(start) =~=
+                    assert(io.frame().listing.operations.skip(start) =~=
                         seq![DirectoryCall::Open(request,path@,raw),DirectoryCall::Flag(mark,result)]);
                 }
                 DirectoryBuffer::Zeroed
             }
         };
-        let ghost before=io.frame().operations.skip(start);
+        let ghost before=io.frame().listing.operations.skip(start);
         let result=io.buffer(slot,target,buffer,Ghost(scope@.context.owner),Ghost(scope@.context.marker_name));
         proof {
             let reply=match &result {Ok(_)=>Ok(()),Err(e)=>Err(*e)};
-            assert(io.frame().operations.skip(start) =~= before.push(DirectoryCall::Allocate(slot,buffer,reply)));
+            assert(io.frame().listing.operations.skip(start) =~= before.push(DirectoryCall::Allocate(slot,buffer,reply)));
         }
         if let Err(_)=result {
             let word=rollback(io,target,slot as i32);
             proof {
-                assert(io.frame().rollback.skip(first) =~= seq![release::Event::Close(close_call(target.abi(),slot as i32),word)]);
+                assert(io.frame().listing.rollback.skip(first) =~= seq![release::Event::Close(close_call(target.abi(),slot as i32),word)]);
             }
         }
         result
     }
 
     fn read_dir<K:ReadDirectory>(io:&mut K,target:Target,path:&[u8],scope:Ghost<ProcDirectory>)->(r:Result<K::ListingStream,i32>)
-        requires old(io).frame().stream is None, old(io).frame().opened is None, retained_candidate(scope@), crate::staged::names_slot(path@,scope@.candidate),
+        requires old(io).frame().listing.stream is None, old(io).frame().listing.opened is None, retained_candidate(scope@), crate::staged::names_slot(path@,scope@.candidate),
         ensures final(io).returning_context()==old(io).returning_context(),
-            final(io).frame().opened is None, final(io).frame().open_path==path@,
-            dir_result(final(io).frame().operations.skip(old(io).frame().operations.len() as int),
+            final(io).frame().listing.opened is None, final(io).frame().listing.open_path==path@,
+            dir_result(final(io).frame().listing.operations.skip(old(io).frame().listing.operations.len() as int),
                 final(io).metadata().skip(old(io).metadata().len() as int),target,path@,r),
-            rollback_effect(target,final(io).frame().operations.skip(old(io).frame().operations.len() as int),
-                final(io).frame().rollback.skip(old(io).frame().rollback.len() as int),r),
+            rollback_effect(target,final(io).frame().listing.operations.skip(old(io).frame().listing.operations.len() as int),
+                final(io).frame().listing.rollback.skip(old(io).frame().listing.rollback.len() as int),r),
             match r {
                 Ok(stream)=>{
                     let world=stream.world();
                     &&& world.root==path@ && world.context==scope@.context && world.created is None
-                    &&& final(io).frame().stream==Some((world.cursor,stream.key(),stream.libc())) && !scope@.table.contains_key(world.cursor)
+                    &&& final(io).frame().listing.stream==Some((world.cursor,stream.key(),stream.libc())) && !scope@.table.contains_key(world.cursor)
                     &&& native_readdir::valid(stream) && stream.descriptor()==world.cursor && stream.libc()==target
                     &&& stream.key()!=0 && reopened_slot(scope@,final(io).slots(),world.cursor)
                     &&& final(io).allocations().contains_key(stream.key()) && final(io).allocations()[stream.key()]==world.cursor
                 },
-                Err(_)=>final(io).frame().stream is None && native_directory::descriptors(final(io).slots())==scope@.table,
+                Err(_)=>final(io).frame().listing.stream is None && native_directory::descriptors(final(io).slots())==scope@.table,
             },
     {
         include!(concat!(env!("RUST_SCRATCH"),"/std_read_dir.rs"))
@@ -574,10 +561,10 @@ verus! {
     }
 
     fn finish_entries<K:ReadDirectory>(io:&mut K,list:DirectoryEntries<K::ListingStream>)
-        requires old(io).frame().stream==Some(list.cursor()), old(io).returning_context(),
+        requires old(io).frame().listing.stream==Some(list.cursor()), old(io).returning_context(),
             list.entries.key()!=0, old(io).slots().contains_key(list.cursor().0), list.cursor().0<=i32::MAX,
             old(io).allocations().contains_key(list.entries.key()), old(io).allocations()[list.entries.key()]==list.cursor().0,
-        ensures final(io).frame()==(ListingContext{stream:None,..old(io).frame()}),
+        ensures final(io).frame().listing==(ListingContext{stream:None,..old(io).frame().listing}),
             final(io).slots()==old(io).slots().remove(list.cursor().0),
             final(io).allocations()==old(io).allocations().remove(list.entries.key()), final(io).returning_context(),
             returned_release(list.cursor().2,list.cursor().1,list.cursor().0 as i32,
@@ -604,11 +591,11 @@ verus! {
 
     fn entries<K:ReadDirectory,F:Slot>(io:&mut K,target:Target,dir:&F,owner:u32,marker:&[u8],Ghost(table):Ghost<DescriptorTable>)
         ->(r:Result<DirectoryEntries<K::ListingStream>,i32>)
-        requires prepare::component(marker@), old(io).frame().stream is None, old(io).frame().opened is None, table.contains_key(dir.slot()),
+        requires prepare::component(marker@), old(io).frame().listing.stream is None, old(io).frame().listing.opened is None, table.contains_key(dir.slot()),
             table[dir.slot()].description==dir.description(),
         ensures final(io).returning_context()==old(io).returning_context(),
-            crate::staged::names_slot(final(io).frame().open_path,dir.slot()), final(io).frame().opened is None,
-            final(io).frame().stream==match r {Ok(list)=>Some(list.cursor()),Err(_)=>None},
+            crate::staged::names_slot(final(io).frame().listing.open_path,dir.slot()), final(io).frame().listing.opened is None,
+            final(io).frame().listing.stream==match r {Ok(list)=>Some(list.cursor()),Err(_)=>None},
             match r {
                 Ok(list)=>!table.contains_key(list.cursor().0) && list.connected() && list.failed() is None &&
                     list@.context.directory==dir.identity() && list@.context.owner==owner &&
@@ -1174,7 +1161,7 @@ verus! {
         closed spec fn consistent(&self)->bool {
             &&& self.candidate@.owner matches Some(f) ==> self.path.1.table().contains_key(f.slot()) &&
                 self.path.1.table()[f.slot()].description==f.description()
-            &&& self.listing.frame().opened is None && self.listing.returning_context()
+            &&& self.listing.frame().listing.opened is None && self.listing.returning_context()
             &&& self.listing_cursor() matches Some((slot,key,target)) ==> target==self.target && key!=0 && slot<=i32::MAX &&
                 self.listing.slots().contains_key(slot) && self.listing.allocations().contains_key(key) &&
                 self.listing.allocations()[key]==slot &&
@@ -1202,7 +1189,7 @@ verus! {
             if self.candidate@.held {self.candidate@.owner} else {None}
         }
         closed spec fn candidate(&self)->Option<K::File> {self.candidate@.owner}
-        closed spec fn listing_cursor(&self)->Option<(u32,usize,Target)> {self.listing.frame().stream}
+        closed spec fn listing_cursor(&self)->Option<(u32,usize,Target)> {self.listing.frame().listing.stream}
         closed spec fn binding(&self)->Option<FileIdentity> {self.candidate@.binding}
         closed spec fn initial_contents(&self,dir:K::File)->prepare::Contents {self.candidate@.contents}
         closed spec fn attempts(&self)->nat {self.mkdir.attempts()}

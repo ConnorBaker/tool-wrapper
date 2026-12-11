@@ -72,6 +72,7 @@ pub(crate) struct NamespaceFrame<S> {
     pub unlinks: Seq<UnlinkObservation>,
     pub stable: bool,
     pub scope: S,
+    pub listing: crate::native_listing::ListingContext,
 }
 
 pub(crate) trait Kernel: Physical<Frame=NamespaceFrame<Self::Scope>> {
@@ -86,6 +87,7 @@ pub(crate) trait Kernel: Physical<Frame=NamespaceFrame<Self::Scope>> {
             final(self).allocations() == old(self).allocations(),
             final(self).returning_context() == old(self).returning_context(),
             final(self).frame().scope == old(self).frame().scope,
+            final(self).frame().listing == old(self).frame().listing,
             final(self).frame().stable == old(self).frame().stable,
             final(self).frame().unlinks == old(self).frame().unlinks.push(UnlinkObservation {
                 request:operands(number,path@,at), raw,
@@ -111,6 +113,7 @@ pub(crate) open spec fn observed<K:Kernel + ?Sized>(
     &&& after.allocations() == before.allocations()
     &&& after.returning_context() == before.returning_context()
     &&& after.frame().scope == before.frame().scope
+    &&& after.frame().listing == before.frame().listing
     &&& after.frame().stable == before.frame().stable
     &&& after.frame().unlinks == before.frame().unlinks.push(UnlinkObservation {
         request:call, raw, selection:before.resolves(call), before:before.frame().entries, after:after.frame().entries, stable:before.frame().stable,
