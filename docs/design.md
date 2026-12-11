@@ -787,6 +787,26 @@ Persistence assumes a previously durable vendor and storage that honors the
 syncs. Recovery before the final sync depends on the filesystem.
 [Bash status semantics](https://man7.org/linux/man-pages/man1/bash.1.html) · [Rename semantics](https://man7.org/linux/man-pages/man2/rename.2.html) · [Linux fsync semantics](https://man7.org/linux/man-pages/man2/fsync.2.html)
 
+For ordinary nonempty pathnames outside Bash’s special `/dev/fd/` and
+`/dev/std` prefixes, the preflight proof checks both conditions from the hook’s
+tokens through the pinned Bash parser and evaluator. The first failing regular-file
+or effective-execute check stops the remaining calls. If the hidden entry’s
+target stat fails, Bash checks for a symlink with lstat. Two failed lookups
+permit allocation even when the hidden entry exists but cannot be inspected.
+The no-replace link resolves that uncertainty. The syscall results, quote
+expansion of the three path variables, and diagnostic writes are premises.
+
+For each returning cleanup on an admitted non-directory FTS root, GNU `rm -f`
+issues one `unlinkat` with the root’s directory descriptor, access path and
+zero flags. On `EROFS` it retries metadata with no final symlink following.
+GNU accepts `ENOENT`, `ENOTDIR`, `EINVAL` and `EILSEQ` as missing, including
+`ENOENT` from that probe. Success therefore does not certify removal. A
+stream read or close error can follow an applied unlink. Bash’s `|| :` and
+explicit `return 1` preserve the installation failure for every returning
+cleanup status. This check assumes FTS supplies the requested root and a
+normal Bash function-return transfer.
+[Preflight refinement](../nix/tests/installer-admission.sh) · [Cleanup refinement](../nix/tests/installer-cleanup.sh)
+
 The process gate restricts the actual Bash source to the modeled syntax and
 derives its command graph, including the literal path operands and failure
 branches. The proof enumerates the finite quotient of entry identities,
@@ -813,8 +833,8 @@ through gnulib and glibc. It issues one Linux `renameat2` with
 `(AT_FDCWD, HIDDEN, AT_FDCWD, PUBLIC, RENAME_EXCHANGE)`. Unsupported calls
 fail without copying or removing either entry. This result assumes normal
 option decoding, successful utility finalization and the named syscall
-contracts. The projection does not cover admission, command startup or the
-idempotent cleanup utilities.
+contracts. The exchange projection starts after Coreutils admits its two operands. Command
+startup remains external.
 A process can still fail or lose its status after issuing the filesystem
 operation. Native tests check that the pinned tools issue the
 corresponding Linux operations, apply injected errors and distinguish killing

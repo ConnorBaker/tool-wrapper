@@ -102,6 +102,10 @@ def outcomes(effect: str, world: World) -> Iterator[tuple[World, bool]]:
     # A nonzero or lost reply permits the same completed effect as a zero
     # reply. Failure can also precede the effect, or interrupt the copy.
     yield world, False
+    if effect in ("remove-staged", "remove-hidden"):
+        # rm -f also acknowledges errors it classifies as missing. The shell
+        # discards this status, so continuing must never require disappearance.
+        yield world, True
     if effect == "copy":
         for temporary in ("absent", "temporary"):
             yield replace(world, staged=temporary, file_synced=False), False
@@ -141,7 +145,9 @@ def competing_claim(world: World) -> Iterator[World]:
 
 
 def check(steps: list[Step]) -> None:
-    states = {World()}
+    # A negative preflight observation allows allocation even when the
+    # existing hidden entry was inaccessible to both stat and lstat.
+    states = {World(), World(hidden="other")}
     healthy = World()
     staged_name_known = exchanged = False
     for i, step in enumerate(steps):

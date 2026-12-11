@@ -469,17 +469,24 @@ let
       ln -s ${kaniRust} "$out/toolchain"
     '';
   };
+  installerBash = pkgs.applyPatches {
+    name = "installer-bash-source";
+    inherit (pkgs.bash) src patches patchFlags;
+  };
   installerCommands =
     pkgs.runCommand "coreutils-installer-commands"
       {
         nativeBuildInputs = [
           kani
+          pkgs.python3
           pkgs.stdenv.cc
         ];
       }
       ''
         bash ${./tests/installer-sync.sh} ${pkgs.coreutils.src} ${./install-adjacent-wrapper.sh} ${./tests/installer-sync.c} > "$out" || { cat "$out"; exit 1; }
         bash ${./tests/installer-link.sh} ${pkgs.coreutils.src} ${./install-adjacent-wrapper.sh} ${./tests/installer-link.c} >> "$out" || { cat "$out"; exit 1; }
+        bash ${./tests/installer-admission.sh} ${installerBash} ${./install-adjacent-wrapper.sh} ${./tests/installer-admission.c} >> "$out" || { cat "$out"; exit 1; }
+        bash ${./tests/installer-cleanup.sh} ${pkgs.coreutils.src} ${./install-adjacent-wrapper.sh} ${./tests/installer-cleanup.c} ${installerBash} >> "$out" || { cat "$out"; exit 1; }
         bash ${./tests/installer-exchange.sh} ${pkgs.coreutils.src} ${./install-adjacent-wrapper.sh} ${./tests/installer-exchange.c} ${pkgs.glibc.src} >> "$out" || { cat "$out"; exit 1; }
       '';
 in

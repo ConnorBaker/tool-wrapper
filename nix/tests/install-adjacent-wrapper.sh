@@ -18,6 +18,24 @@
     cmp -- "$wrapper" "$program"
     test "$(readlink -- ".$program-wrapped")" = "$vendor_executable"
 
+    # A dangling hidden symlink fails preflight before any temporary file.
+    (
+        mkdir metadata
+        cd metadata
+        ln -s -- "$vendor_executable" program
+        ln -s -- missing .program-wrapped
+        mktemp() { touch allocation-attempted; return 75; }
+        status=0
+        installAdjacentWrapper program "$wrapper" 2>diagnostic || status=$?
+        test "$status" -eq 1
+        printf '%s\n' 'installAdjacentWrapper: ./.program-wrapped already exists' | cmp - diagnostic
+        test "$(readlink -- .program-wrapped)" = missing
+        command unlink -- .program-wrapped
+        installAdjacentWrapper program ./missing 2>diagnostic && exit 1
+        printf '%s\n' 'installAdjacentWrapper: expected executables at ./program and ./missing' | cmp - diagnostic
+        test ! -e allocation-attempted
+    )
+
     # Observe the Linux operations of an unmodified invocation, including
     # what was synced and which two names participated in the atomic change.
     mkdir traced
