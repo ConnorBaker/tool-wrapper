@@ -36,18 +36,20 @@ verus! {
     {
         include!(concat!(env!("RUST_SCRATCH"),"/acquire_open.rs"))
     }
-    enum Location {
+    pub(in crate::scratch_lease) enum Location {
         Fd(u32),
         Path(Seq<u8>),
         Entry(Seq<u8>,Seq<u8>),
     }
-    trait Status {
+    pub(in crate::scratch_lease) trait PathStatus {
         spec fn sampled(&self)->(Location,Result<Stat,i32>);
+        fn lstat(&mut self,path:&[u8])->(r:Result<Stat,i32>)
+            ensures final(self).sampled()==(Location::Path(path@),r);
+    }
+    trait Status:PathStatus {
         fn fstat<F:File>(&mut self, dir:&F)->(r:Result<Stat,i32>)
             ensures final(self).sampled()==(Location::Fd(dir.slot()),r),
                 r matches Ok(s) ==> (s.dev,s.ino)==dir.identity();
-        fn lstat(&mut self,path:&[u8])->(r:Result<Stat,i32>)
-            ensures final(self).sampled()==(Location::Path(path@),r);
         fn lstat_entry(&mut self,root:&[u8],name:&[u8])->(r:Result<Stat,i32>)
             ensures final(self).sampled()==(Location::Entry(root@,name@),r);
     }
@@ -98,7 +100,7 @@ verus! {
 }
 
 verus! {
-    struct Key {root:Vec<u8>,name:Vec<u8>,dtype:u32}
+    pub(in crate::scratch_lease) struct Key { pub(in crate::scratch_lease) root:Vec<u8>, pub(in crate::scratch_lease) name:Vec<u8>, pub(in crate::scratch_lease) dtype:u32 }
     impl Key {
         fn bytes(&self)->(r:Vec<u8>) ensures r@==self.name@ {self.name.clone()}
     }
@@ -256,4 +258,4 @@ verus! {
 }
 
 #[path = "scratch_remove.rs"]
-mod removal;
+pub(super) mod removal;

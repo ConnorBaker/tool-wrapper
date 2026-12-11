@@ -523,6 +523,19 @@ requires disjoint subtrees. A bind mount exposing the same directory elsewhere
 violates that premise, and unlinking a hard link may change inode metadata
 observable through another name. Marker validation excludes NUL before the
 first directory mutation.
+
+Removal follows the directory entry held at the matching pathname lookup.
+Its coordinate is the resolved entry in the namespace, even when an earlier
+component was a symlink. Each child lookup uses the current open directory
+and the raw name just read from it. Any child removals completed before a
+failure remain observable. An exhausted stream may attempt to remove the
+directory itself. A failed stream read stops its level before that attempt.
+An absent child reported by its removal allows the parent to continue. Under
+stable bindings and complete finite enumeration, returning Linux operations
+allow the walk to reach its first unrecoverable failure or finish removal.
+This describes reachable names. It does not claim that an open file object or
+inode metadata elsewhere disappears when an entry is removed.
+
 [Native removal order](../proof/scratch_remove.rs) · [Effects on siblings and descendants](../proof/scratch_tree.rs)
 [Marker protocol](../src/scratch/prepare.rs) [Cleanup](../src/scratch/cleanup.rs)
 

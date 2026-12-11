@@ -4,14 +4,14 @@ use super::*;
 
 verus! {
     const DT_UNKNOWN:u32=include!(concat!(env!("RUST_SCRATCH"),"/DT_UNKNOWN.rs"));
-    const AT_FDCWD:i32=include!(concat!(env!("RUST_SCRATCH"),"/AT_FDCWD.rs"));
+    pub(in crate::scratch_lease) const AT_FDCWD:i32=include!(concat!(env!("RUST_SCRATCH"),"/AT_FDCWD.rs"));
     const AT_REMOVEDIR:u32=include!(concat!(env!("RUST_SCRATCH"),"/AT_REMOVEDIR.rs"));
 
-    type Reply=Result<(),i32>;
-    enum Operation { Recurse, Unlink(u32), UnlinkPath }
-    struct Call { base:i32, name:Seq<u8>, op:Operation, reply:Reply }
+    pub(in crate::scratch_lease) type Reply=Result<(),i32>;
+    pub(in crate::scratch_lease) enum Operation { Recurse, Unlink(u32), UnlinkPath }
+    pub(in crate::scratch_lease) struct Call { pub(in crate::scratch_lease) base:i32, pub(in crate::scratch_lease) name:Seq<u8>, pub(in crate::scratch_lease) op:Operation, pub(in crate::scratch_lease) reply:Reply }
 
-    trait Children {
+    pub(in crate::scratch_lease) trait Children {
         spec fn reads(&self)->Seq<Option<Result<Key,i32>>>;
         spec fn remaining(&self)->nat;
         fn next(&mut self)->(r:Option<Result<Key,i32>>)
@@ -19,7 +19,7 @@ verus! {
                 r is Some ==> final(self).remaining()<old(self).remaining(),
                 r matches Some(Ok(k)) ==> prepare::component(k.name@);
     }
-    trait Actions {
+    pub(in crate::scratch_lease) trait Actions {
         spec fn calls(&self)->Seq<Call>;
         fn unlink(&mut self,path:&[u8])->(r:Reply)
             ensures final(self).calls()==old(self).calls().push(Call{base:AT_FDCWD,name:path@,op:Operation::UnlinkPath,reply:r});
@@ -126,7 +126,7 @@ verus! {
     const ENOTDIR:i32=include!(concat!(env!("RUST_SCRATCH"),"/ENOTDIR.rs"));
     const ELOOP:i32=include!(concat!(env!("RUST_SCRATCH"),"/ELOOP.rs"));
 
-    trait Open {
+    pub(in crate::scratch_lease) trait Open {
         spec fn request(&self)->(i32,Seq<u8>,u32,Result<i32,i32>);
         spec fn streams(&self)->Seq<(i32,Reply)>;
         fn openat_retry(&mut self,base:i32,path:&[u8],flags:u32)->(r:Result<i32,i32>)
@@ -169,16 +169,16 @@ verus! {
             Ok(_)=>walked(prior,next,from,to,before,after,None,path,r),
         }
     }
-    fn root_remove<T:Status,K:Open,S:Children,A:Actions>(status:&mut T,kernel:&mut K,dir:&mut S,io:&mut A,p:&[u8])->(r:Reply)
+    fn root_remove<T:PathStatus,K:Open,S:Children,A:Actions>(status:&mut T,kernel:&mut K,dir:&mut S,io:&mut A,p:&[u8])->(r:Reply)
         ensures root_result(final(status).sampled(),*old(kernel),*final(kernel),*old(dir),*final(dir),*old(io),*final(io),p@,r),
     {include!(concat!(env!("RUST_SCRATCH"),"/remove_root.rs"))}
     struct Named<'a> {path:&'a [u8]}
     impl Named<'_> {
-        fn remove<T:Status,K:Open,S:Children,A:Actions>(&self,status:&mut T,kernel:&mut K,dir:&mut S,io:&mut A)->(r:Reply)
+        fn remove<T:PathStatus,K:Open,S:Children,A:Actions>(&self,status:&mut T,kernel:&mut K,dir:&mut S,io:&mut A)->(r:Reply)
             ensures root_result(final(status).sampled(),*old(kernel),*final(kernel),*old(dir),*final(dir),*old(io),*final(io),self.path@,r),
         {include!(concat!(env!("RUST_SCRATCH"),"/remove_named.rs"))}
     }
 }
 
 #[path = "scratch_tree.rs"]
-mod tree;
+pub(in crate::scratch_lease) mod tree;

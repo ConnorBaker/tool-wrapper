@@ -240,7 +240,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   test "$(sed -n '905p' sys/fs/unix.rs)" = '                if name_bytes == b"." || name_bytes == b".." {'
   test "$(sed -n '906p' sys/fs/unix.rs)" = '                    continue;'
   body '^    fn path_identity[(]&mut self[)]' '^    }$' | sed 's/path_identity(self.path)/self.file.binding_at(self.path)/' > "$out/release_binding.rs"
-  body '^    fn remove[(]&mut self[)]' '^    }$' | sed 's/fs::remove_dir_all(self.path)/self.file.remove_at(self.path)/' > "$out/release_remove.rs"
+  body '^    fn remove[(]&mut self[)]' '^    }$' | sed 's/fs::remove_dir_all(self.path)/traversal::remove(\&mut self.file,self.path)/' > "$out/release_remove.rs"
   body '^    fn anchor[(]' '^    }$' > "$TMPDIR/anchor"
   sed -n '1,2p' "$TMPDIR/anchor" | sed 's/let entry = //;s/self.0.as_os_str().as_bytes()/self.0.as_slice()/;s/?;$//' > "$out/public_entry.rs"
   sed -n '3,4p' "$TMPDIR/anchor" | sed '1i{' | sed '$a}' | sed 's/absolute(OsStr::from_bytes(entry))/coordinates::absolute_entry(io,entry,coordinate)/' > "$out/public_anchor.rs"

@@ -3,6 +3,7 @@
 use crate::cleanup::{Cleanup, LeasePhase, Observation, Reopen};
 use crate::file_identity::FileIdentity;
 use crate::inheritance::{Descriptor, DescriptorTable};
+use acquisition::removal::tree as traversal;
 use vstd::prelude::*;
 
 verus! {
@@ -40,26 +41,16 @@ verus! {
     spec fn lock_reply(raw:Result<(),i32>) -> Result<bool,i32> {
         match raw { Ok(()) => Ok(true), Err(e) if e == EWOULDBLOCK => Ok(false), Err(e) => Err(e) }
     }
-    trait File:Cleanup<Error=i32> {
+    trait File:traversal::RemovalOwner {
         spec fn slot(&self) -> u32;
         // The conflicting lock holder, if any, at this particular flock call.
         spec fn blocker(&self) -> Option<int>;
-        // Existing path-binding and recursive-removal contracts remain the
-        // boundary after the successful independent probe.
-        spec fn requested_path(&self)->Seq<u8>;
         fn binding_at(&mut self,path:&[u8])->(r:Result<Option<FileIdentity>,i32>)
             requires old(self).observation() == Observation::Open(Ok(old(self).identity())), old(self).locked(),
             ensures final(self).identity()==old(self).identity(), final(self).description()==old(self).description(), final(self).locked(),
                 final(self).requested_path()==path@,
                 final(self).observation() matches Observation::Path(answer,tree) && answer==r &&
                     (r==Ok(Some(final(self).identity())) ==> tree is Some);
-        fn remove_at(&mut self,path:&[u8])->(r:Result<(),i32>)
-            requires old(self).locked(), old(self).observation() matches Observation::Path(Ok(Some(id)),Some(_)) && id==old(self).identity(),
-            ensures final(self).identity()==old(self).identity(), final(self).description()==old(self).description(), final(self).locked(),
-                final(self).requested_path()==path@,
-                final(self).observation() matches Observation::Remove(target,reply,before,after) &&
-                    target==old(self).identity() && reply==r && before==old(self).observation()->Path_1->Some_0 &&
-                    crate::cleanup::pruned(before,after,r);
         spec fn errno(&self) -> i32;
         fn last_os_error(&self) -> (e:i32) ensures e == self.errno();
         fn flock(&mut self, flags:u32) -> (raw:i32)
@@ -184,6 +175,7 @@ verus! {
         closed spec fn identity(&self)->FileIdentity {self.file.identity()}
         closed spec fn description(&self)->int {self.file.description()}
         closed spec fn locked(&self)->bool {self.file.locked()}
+        closed spec fn bound(&self)->bool {self.file.requested_path()==self.path@}
         closed spec fn observation(&self)->Observation<i32>{self.file.observation()}
         fn try_lock(&mut self)->(r:Result<bool,i32>) {self.probe()}
         fn opened_identity(&mut self)->(r:Result<FileIdentity,i32>) {self.file.opened_identity()}
@@ -199,7 +191,8 @@ verus! {
                 final(self).observation() matches Observation::Path(answer,tree) && answer==r && (r==Ok(Some(old(self).identity())) ==> tree is Some),
         {include!(concat!(env!("RUST_SCRATCH"),"/release_binding.rs"))}
         fn named_removal(&mut self)->(r:Result<(),i32>)
-            requires old(self).locked(),old(self).observation() matches Observation::Path(Ok(Some(id)),Some(_)) && id==old(self).identity(),
+            requires old(self).locked(),old(self).bound(),
+                old(self).observation() matches Observation::Path(Ok(Some(id)),Some(_)) && id==old(self).identity(),
             ensures final(self).file.requested_path()==old(self).path@,final(self).path==old(self).path,
                 final(self).locked(),final(self).identity()==old(self).identity(),final(self).description()==old(self).description(),
                 final(self).observation() matches Observation::Remove(target,reply,before,after) && target==old(self).identity() &&

@@ -66,6 +66,7 @@ proof_trait! {
             spec fn observation(&self) -> Observation<Self::Error>;
             // An independent, exclusive lock excludes a still-live inherited lease.
             spec fn locked(&self) -> bool;
+            spec fn bound(&self) -> bool;
         }
         type Error;
 
@@ -84,11 +85,11 @@ proof_trait! {
             requires old(self).observation() == Observation::Open(Ok(old(self).identity())), old(self).locked(),
             ensures final(self).description() == old(self).description(), final(self).identity() == old(self).identity(), final(self).locked(),
                 final(self).observation() matches Observation::Path(answer,tree) && answer == r &&
-                    (r == Ok(Some(final(self).identity())) ==> tree is Some),
+                    (r == Ok(Some(final(self).identity())) ==> tree is Some && final(self).bound()),
         }
         // The successful lookup remains current under the stable-binding assumption.
         fn remove(&mut self) -> (r: Result<(),Self::Error>) {
-            requires old(self).locked(),
+            requires old(self).locked(), old(self).bound(),
                 old(self).observation() matches Observation::Path(Ok(Some(id)),Some(_)) && id == old(self).identity(),
             ensures final(self).description() == old(self).description(), final(self).identity() == old(self).identity(), final(self).locked(),
                 final(self).observation() matches Observation::Remove(target,reply,before,after) &&

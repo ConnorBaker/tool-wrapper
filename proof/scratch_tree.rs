@@ -1,10 +1,11 @@
 //! Compose the synchronous child calls of the native traversal. Each receipt
 //! records one invocation. Child indices decrease in completion order.
 use super::*;
+use crate::cleanup::Observation;
 
 verus! {
-    type Path=Seq<Seq<u8>>;
-    struct Level { parent:Option<i32>, name:Seq<u8>, slot:Option<i32>, calls:Seq<Call>, reply:Reply }
+    pub(in crate::scratch_lease) type Path=Seq<Seq<u8>>;
+    pub(in crate::scratch_lease) struct Level { pub(in crate::scratch_lease) parent:Option<i32>, pub(in crate::scratch_lease) name:Seq<u8>, pub(in crate::scratch_lease) slot:Option<i32>, pub(in crate::scratch_lease) calls:Seq<Call>, pub(in crate::scratch_lease) reply:Reply }
     spec fn self_target(f:Level,c:Call)->bool {
         f.slot is None || c.op==Operation::Unlink(AT_REMOVEDIR) || c.op==Operation::UnlinkPath
     }
@@ -55,7 +56,7 @@ verus! {
         }
     }
 
-    struct Frame { level:Level, nested:Map<int,nat> }
+    pub(in crate::scratch_lease) struct Frame { pub(in crate::scratch_lease) level:Level, pub(in crate::scratch_lease) nested:Map<int,nat> }
     spec fn routed(frames:Seq<Frame>,limit:int,calls:Seq<Call>,edges:Map<int,nat>)->bool {
         forall|p:int| 0<=p<calls.len() && #[trigger] calls[p].op==Operation::Recurse ==> {
             let n=edges[p] as int;
@@ -64,11 +65,11 @@ verus! {
             &&& frames[n].level.name==calls[p].name && frames[n].level.reply==calls[p].reply
         }
     }
-    spec fn linked(frames:Seq<Frame>,index:int)->bool {
+    pub(in crate::scratch_lease) closed spec fn linked(frames:Seq<Frame>,index:int)->bool {
         let f=frames[index];
         shape(f.level) && routed(frames,index,f.level.calls,f.nested)
     }
-    spec fn pending(frames:Seq<Frame>,calls:Seq<Call>,edges:Map<int,nat>)->bool {
+    pub(in crate::scratch_lease) closed spec fn pending(frames:Seq<Frame>,calls:Seq<Call>,edges:Map<int,nat>)->bool {
         routed(frames,frames.len() as int,calls,edges)
     }
 
@@ -128,8 +129,8 @@ verus! {
         } by {let n=parent_edges[p] as int;assert(log[n]==frames[n]);}
         record_return(log,parent_calls,parent_edges,fd,name,r);
     }
-    struct Effect { path:Path, fd:i32, name:Seq<u8>, flags:Operation, reply:Reply }
-    spec fn expanded(frames:Seq<Frame>,index:nat,count:nat,target:Path)->Seq<Effect>
+    pub(in crate::scratch_lease) struct Effect { path:Path, fd:i32, name:Seq<u8>, flags:Operation, reply:Reply }
+    pub(in crate::scratch_lease) closed spec fn expanded(frames:Seq<Frame>,index:nat,count:nat,target:Path)->Seq<Effect>
         decreases index,count
     {
         if index>=frames.len() || count==0 || count>frames[index as int].level.calls.len() {Seq::empty()}
@@ -145,7 +146,7 @@ verus! {
               } else {seq![Effect{path,fd:c.base,name:c.name,flags:c.op,reply:c.reply}]}
         }
     }
-    spec fn under(target:Path,path:Path)->bool {
+    pub(in crate::scratch_lease) closed spec fn under(target:Path,path:Path)->bool {
         path.len()>=target.len() && path.take(target.len() as int)==target
     }
     spec fn confined(trace:Seq<Effect>,target:Path)->bool {
@@ -217,8 +218,8 @@ verus! {
         }
     }
 
-    type Namespace=Set<Path>;
-    spec fn subtree(entries:Namespace,target:Path)->Option<crate::cleanup::Tree> {
+    pub(in crate::scratch_lease) type Namespace=Set<Path>;
+    pub(in crate::scratch_lease) closed spec fn subtree(entries:Namespace,target:Path)->Option<crate::cleanup::Tree> {
         if entries.contains(target) {Some(entries.filter(|p:Path| under(target,p) && p.len()>target.len()))} else {None}
     }
     // Each unlink can remove just its own directory entry. A successful
@@ -229,7 +230,7 @@ verus! {
         &&& after==before || after==before.remove(e.path)
         &&& (e.reply is Ok || e.reply==Err(ENOENT)) ==> !after.contains(e.path)
     }
-    spec fn samples(trace:Seq<Effect>,states:Seq<Namespace>)->bool {
+    pub(in crate::scratch_lease) closed spec fn samples(trace:Seq<Effect>,states:Seq<Namespace>)->bool {
         states.len()==trace.len()+1 && forall|i:int| 0<=i<trace.len() ==>
             primitive(states[i],states[i+1],#[trigger] trace[i])
     }
@@ -250,7 +251,7 @@ verus! {
         }
     }
 
-    spec fn reachable_children(entries:Namespace,target:Path)->bool {
+    pub(in crate::scratch_lease) closed spec fn reachable_children(entries:Namespace,target:Path)->bool {
         forall|p:Path| (#[trigger] entries.contains(p)) && under(target,p) ==> entries.contains(target)
     }
     proof fn released_tree(frames:Seq<Frame>,last:nat,target:Path,states:Seq<Namespace>)
@@ -302,6 +303,103 @@ verus! {
         from_root(sample,before,after,from,to,prior,next,name,r);
         finish_frame(frames,f);
         released_tree(frames.push(f),frames.len(),target,states);
+    }
+
+    // The port describes physical unlink replies and their namespace samples.
+    // The named syscall driver supplies the outer frame and its reply.
+    pub(in crate::scratch_lease) trait Journal:Actions {
+        spec fn namespace(&self) -> Namespace;
+        spec fn frames(&self) -> Seq<Frame>;
+        spec fn edges(&self) -> Map<int,nat>;
+        spec fn states(&self) -> Seq<Namespace>;
+
+        proof fn observed(&self, prior:&Self, target:Path, level:Level)
+            requires level.parent is None,
+                level.calls == self.calls().skip(prior.calls().len() as int),
+            ensures pending(self.frames(),level.calls,self.edges()),
+                forall|i:int| 0 <= i < self.frames().len() ==> #[trigger] linked(self.frames(),i),
+                self.states().len() > 0, self.states()[0] == prior.namespace(),
+                self.states().last() == self.namespace(), reachable_children(self.namespace(),target),
+                ({
+                    let f = Frame {level,nested:self.edges()};
+                    samples(expanded(self.frames().push(f),self.frames().len(),level.calls.len(),target),self.states())
+                });
+    }
+
+    fn remove_named<T:PathStatus,K:Open,S:Children,A:Journal>(
+        status:&mut T,kernel:&mut K,streams:&mut S,actions:&mut A,
+        path:&[u8],target:Ghost<Path>,
+    ) -> (r:Reply)
+        requires old(actions).namespace().contains(target@),
+        ensures crate::cleanup::pruned(subtree(old(actions).namespace(),target@).unwrap(),
+                subtree(final(actions).namespace(),target@),r),
+            r is Ok ==> forall|p:Path| under(target@,p) ==> !#[trigger] final(actions).namespace().contains(p),
+            forall|p:Path| !under(target@,p) ==>
+                (#[trigger] final(actions).namespace().contains(p)) == old(actions).namespace().contains(p),
+    {
+        let r = Named {path}.remove(status,kernel,streams,actions);
+        proof {
+            let sample = status.sampled();
+            let frame = root_frame(sample,kernel.request().3,path@,r,
+                actions.calls().skip(old(actions).calls().len() as int),actions.edges());
+            actions.observed(old(actions),target@,frame.level);
+            named_release(sample,*old(kernel),*kernel,*old(streams),*streams,*old(actions),*actions,
+                path@,r,actions.frames(),actions.edges(),target@,actions.states());
+        }
+        r
+    }
+
+    pub(in crate::scratch_lease) struct Removal<T,K,S,A> {
+        pub(in crate::scratch_lease) status:T,
+        pub(in crate::scratch_lease) kernel:K,
+        pub(in crate::scratch_lease) stream:S,
+        pub(in crate::scratch_lease) actions:A,
+    }
+
+    pub(in crate::scratch_lease) trait RemovalOwner: Sized + crate::cleanup::Cleanup<Error=i32> {
+        type Status:PathStatus;
+        type Open:Open;
+        type Stream:Children;
+        type Actions:Journal;
+
+        spec fn requested_path(&self) -> Seq<u8>;
+        spec fn target(&self) -> Path;
+
+        // Borrow the physical observations for the already locked name.
+        fn removal(&mut self, name:&[u8]) -> (io:Removal<Self::Status,Self::Open,Self::Stream,Self::Actions>)
+            requires old(self).locked(), old(self).requested_path()==name@,
+                old(self).observation() matches Observation::Path(Ok(Some(id)),Some(_)) && id == old(self).identity(),
+            ensures *final(self) == *old(self), io.actions.namespace().contains(old(self).target()),
+                subtree(io.actions.namespace(),old(self).target()) == old(self).observation()->Path_1;
+
+        // Commit the result of the checked tree operation to the lease phase.
+        fn completed_removal(&mut self, io:Removal<Self::Status,Self::Open,Self::Stream,Self::Actions>,
+            effect:Ghost<(Seq<u8>,Reply,crate::cleanup::Tree,Option<crate::cleanup::Tree>)>)
+            requires old(self).locked(), old(self).requested_path()==effect@.0,
+                old(self).observation() == Observation::Path(Ok(Some(old(self).identity())),Some(effect@.2)),
+                effect@.3 == subtree(io.actions.namespace(),old(self).target()),
+                crate::cleanup::pruned(effect@.2,effect@.3,effect@.1),
+            ensures final(self).identity()==old(self).identity(), final(self).description()==old(self).description(), final(self).locked(),
+                final(self).requested_path() == effect@.0,
+                final(self).observation() == Observation::Remove(old(self).identity(),effect@.1,effect@.2,effect@.3);
+    }
+
+    pub(in crate::scratch_lease) fn remove<F:RemovalOwner>(owner:&mut F,path:&[u8]) -> (r:Reply)
+        requires old(owner).locked(), old(owner).requested_path()==path@,
+            old(owner).observation() matches Observation::Path(Ok(Some(id)),Some(_)) && id == old(owner).identity(),
+        ensures final(owner).identity()==old(owner).identity(), final(owner).description()==old(owner).description(), final(owner).locked(),
+            final(owner).requested_path()==path@,
+            final(owner).observation() matches Observation::Remove(target,reply,before,after) &&
+                target==old(owner).identity() && reply==r && before==old(owner).observation()->Path_1->Some_0 &&
+                crate::cleanup::pruned(before,after,r),
+    {
+        let mut scope = owner.removal(path);
+        let ghost target = owner.target();
+        let ghost before = subtree(scope.actions.namespace(),target).unwrap();
+        let r = remove_named(&mut scope.status,&mut scope.kernel,&mut scope.stream,&mut scope.actions,path,Ghost(target));
+        let ghost after = subtree(scope.actions.namespace(),target);
+        owner.completed_removal(scope,Ghost((path@,r,before,after)));
+        r
     }
 
     // Observe an arbitrary child of a completed frame. Its position in the
