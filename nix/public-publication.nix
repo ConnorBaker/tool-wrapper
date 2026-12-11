@@ -36,7 +36,7 @@ runCommand "public-publication-branches" { } ''
 
   # Give the two Filesystem values their observation histories. Unix paths
   # are interpreted by their raw byte view, and the Result map by its branches.
-  body < new | sed 's/reservation::reserve(\&mut Filesystem, destination.as_os_str().as_bytes()).map(Self)/match reservation::reserve(fs, destination) { Ok(value) => Ok(Pending(value)), Err(e) => Err(e) }/' > "$out/new.rs"
+  body < new | sed 's/reservation::reserve(\&mut Filesystem, destination.as_os_str().as_bytes()).map(Self)/match reserve_native(cwd,stat,mkdir,abi,destination) { Ok(value) => Ok(Pending(value)), Err(e) => Err(e) }/' > "$out/new.rs"
   body < path > "$out/path.rs"
   sed -n '/let outcome = publication::publish(/,/^        )/p' publish | sed \
     -e '1s/let outcome = //;$s/;$//' -e 's/\&mut Filesystem/fs/' > "$out/publish.rs"

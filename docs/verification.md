@@ -408,8 +408,9 @@ inner kernel error into its display. Linux supplies namespace and permission
 effects and the syscall results.
 [Staging refinement](../proof/native_reservation.rs) · [Linux creation](../proof/native_mkdir.rs) · [Native process check](../nix/tests/producer_effects.py) · [Public error fixture](../src/output/tests.rs)
 
-The concrete constructor uses the same reservation body as both public
-callers. It derives the destination bytes from the pinned absolute-path
+The source-linked `PendingOutput::new` constructor runs the native
+reservation and returns its exact owner. Both public callers use the same
+reservation body. It derives the destination bytes from the pinned absolute-path
 operation and uses that pathname to determine the parent and basename.
 The initial stat and exact stage creation replies determine the public
 result. Rejected destination inspection cannot create a directory.

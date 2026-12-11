@@ -53,7 +53,7 @@ pub(super) enum Error {
     Exhausted(Vec<u8>),
 }
 
-enum ReservationIo<E> {
+pub(super) enum ReservationIo<E> {
     Resolve(ResolveError<E>),
     Os(i32),
     Create(Error),
@@ -105,7 +105,7 @@ verus! {
                 final(self).native_target() == old(self).native_target();
     }
 
-    type Call = (native_mkdir::Request,Seq<u8>,i64);
+    pub(super) type Call = (native_mkdir::Request,Seq<u8>,i64);
 
     spec fn retry(raw:i64) -> bool {
         raw == -(native_mkdir::EEXIST as i64) || raw == -(native_mkdir::EADDRINUSE as i64)
@@ -431,7 +431,7 @@ fn directory_path(directory: &TempDir) -> &[u8] {
 }
 
 verus! {
-type ReservedOutput<E> = Result<Reserved<Vec<u8>,TempDir>,PublicationError<ReservationIo<E>>>;
+pub(super) type ReservedOutput<E> = Result<Reserved<Vec<u8>,TempDir>,PublicationError<ReservationIo<E>>>;
 
 spec fn converted<E>(seen:Lookup<bool,i32>) -> Lookup<bool,ReservationIo<E>> {
     match seen {
@@ -481,7 +481,7 @@ fn build<E,I:Create>(io:&mut I,parent:&[u8],stem:&[u8],mode:u32) -> (r:Result<Te
     }
 }
 
-closed spec fn reserved<E>(input:Seq<u8>, target:Target,
+pub(super) closed spec fn reserved<E>(input:Seq<u8>, target:Target,
     cwd:Seq<Result<Seq<u8>,E>>, stat:Seq<(StatCall,StatReply)>, attempts:Seq<Call>, r:ReservedOutput<E>,
 ) -> bool {
     if directory_spelling(input) {
@@ -535,7 +535,7 @@ proof fn different(directory:Seq<u8>,path:Seq<u8>,parent:Seq<u8>,name:Seq<u8>)
     }
 }
 
-fn reserve_native<W:WorkingDirectory,S:PathIo,M:Create>(cwd:&mut W,stat:&mut S,mkdir:&mut M,abi:Abi,input:&[u8])
+pub(super) fn reserve_native<W:WorkingDirectory,S:PathIo,M:Create>(cwd:&mut W,stat:&mut S,mkdir:&mut M,abi:Abi,input:&[u8])
     -> (r:ReservedOutput<W::Error>)
     requires old(cwd).observations().len() == 0, old(stat).history().len() == 0, old(mkdir).history().len() == 0,
         abi == old(mkdir).native_target().abi(),

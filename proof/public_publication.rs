@@ -8,9 +8,16 @@ use crate::publication::{
 };
 use crate::{
     completion,
+    native_commit::Abi,
+    native_direct_output::PathIo,
     native_directory::Physical,
+    native_mkdir,
     native_path_status::Kernel as PathStatus,
-    native_reservation::{NativeCleanup, TempDir, admits_cleanup, cleaned, cleanup_result, cleanup_retains},
+    native_reservation::{
+        Create, NativeCleanup, ReservationIo, TempDir, admits_cleanup, cleaned, cleanup_result,
+        cleanup_retains, reserve_native, reserved,
+    },
+    path_coordinates::WorkingDirectory,
     producer, publication, reservation,
     scratch_lease::{
         Branch,
@@ -54,10 +61,14 @@ fn retire_native<I:Branch+PathStatus>(
     pinned!("retire.rs")
 }
 
-fn new<A:reservation::Reservation<Directory=TempDir>>(fs:&mut A,destination:&[u8])
-    -> (r:Result<Pending<A::Path>,PublicationError<A::Error>>)
-    requires old(fs).events().len() == 0,
-    ensures reservation::finished::<A>(final(fs).events(),destination@,match r {
+fn new<W:WorkingDirectory,S:PathIo,M:Create>(
+    cwd:&mut W,stat:&mut S,mkdir:&mut M,abi:Abi,destination:&[u8],
+) -> (r:Result<Pending<Vec<u8>>,PublicationError<ReservationIo<W::Error>>>)
+    requires old(cwd).observations().len() == 0, old(stat).history().len() == 0,
+        native_mkdir::Kernel::history(old(mkdir)).len() == 0,
+        abi == old(mkdir).native_target().abi(),
+    ensures reserved(destination@,old(mkdir).native_target(),final(cwd).observations(),
+        final(stat).history(),native_mkdir::Kernel::history(final(mkdir)),match r {
         Ok(pending) => Ok(pending.0), Err(e) => Err(e),
     }),
 {
