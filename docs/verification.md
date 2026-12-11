@@ -425,7 +425,8 @@ The native constructor and producer bind relative paths to the pinned
 Rust and libc cwd sample for the reservation's exact target. The proof
 retains that sample through the reservation, including the GNU fallback
 and returning error. Absolute, empty and directory-only input makes no
-cwd request.
+cwd request. Introducing a cwd request on the directory-only rejection
+branch fails the reservation law.
 The returned owner and staged path derive from the successful native
 creation, including when the original pathname starts with two slashes.
 Returning the final destination from `PendingOutput::path` by storing it
