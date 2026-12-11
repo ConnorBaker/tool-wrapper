@@ -43,7 +43,7 @@ verus! {
 struct Pending<P>(reservation::Reserved<P,TempDir>);
 
 type Returned<E> = Result<(),PublicationError<E>>;
-type RunResult<E,W=E> = PublicationReport<PublishOutcome<producer::RunResult<W>>,E>;
+pub(super) type RunResult<E,W=E> = PublicationReport<PublishOutcome<producer::RunResult<W>>,E>;
 
 type Retirement<I> = (I,Result<(),Error>,Ghost<NativeCleanup<I>>);
 
@@ -176,7 +176,7 @@ fn drop_pending_native<P,K:PathStatus>(pending:Pending<P>,actor:K,target:crate::
 
 // Rust calls the captured closure's own destructor when the callback was
 // never used. Its effects belong to the caller.
-trait DiscardEditor: Editor {
+pub(super) trait DiscardEditor: Editor {
     spec fn discarded(self,before:&Self::Io,after:&Self::Io) -> bool;
     fn drop_unused(self,io:Self::Io) -> (r:Self::Io)
         ensures self.discarded(&io,&r);
@@ -290,41 +290,51 @@ fn finish_stage<I,P,C,S,W>(
     producer::finish_gate(&mut effects,report,None::<S>,captured)
 }
 
-type CompletedStage<I,P,C> = (Native<I,P,C>,I,NativeCleanup<I>);
+pub(super) type EnteredStage<I,P,C> = (reservation::Reserved<P,TempDir>,C,Native<I,P,C>);
+pub(super) type CompletedStage<I,P,C> = (Native<I,P,C>,I,NativeCleanup<I>);
 
-spec fn staged_completion<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,W>(
-    report:producer::RunResult<W>, callback:&Captured<I,P,C>,
+pub(super) closed spec fn staged_completion<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,W>(
+    report:producer::RunResult<W>, stage:&EnteredStage<I,P,C>,
     result:RunResult<Error,W>, after:&I, evidence:CompletedStage<I,P,C>,
 ) -> bool {
-    let reserved = callback.pending.0;
+    let (reserved,edit,native) = *stage;
     let (closed, cleaned_actor, removal) = evidence;
     let path = reserved._directory.path@;
-    &&& closed.scope() == callback.native.scope()
-    &&& reservation::after_supervision(reserved,callback.edit,report,closed.events(),result.outcome)
-    &&& cleaned(&closed.actor(),&cleaned_actor,callback.native.libc_target(),path,removal)
+    &&& closed.scope() == native.scope()
+    &&& reservation::after_supervision(reserved,edit,report,closed.events(),result.outcome)
+    &&& cleaned(&closed.actor(),&cleaned_actor,native.libc_target(),path,removal)
     &&& result.cleanup == StagingCleanup::Attempted(cleanup_result(path,removal))
     &&& if report.result() == Ok(crate::child::Outcome::Exited(crate::child::WaitStatus(0))) {
         &&& cleaned_actor == *after && closed.archived_on(after)
         &&& closed.native_commit(reserved.staged,reserved.destination,reserved.mode)
     } else {
-        &&& closed == callback.native
-        &&& callback.edit.discarded(&cleaned_actor,after)
+        &&& closed == native
+        &&& edit.discarded(&cleaned_actor,after)
     }
 }
 
-fn finish_observed_stage<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,W>(
-    report:producer::RunResult<W>, callback:Captured<I,P,C>,
+pub(super) closed spec fn stage_cleanup_ready<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>>(
+    stage:&EnteredStage<I,P,C>,
+) -> bool {
+    let (reserved,edit,native) = *stage;
+    &&& native.actor().represents_root(reserved._directory.path@)
+    &&& can_close_after_publication(&Pending(reserved),&native,edit)
+}
+
+pub(super) fn finish_observed_stage<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,W>(
+    report:producer::RunResult<W>, stage:EnteredStage<I,P,C>,
 ) -> (r:(RunResult<Error,W>,I,Ghost<CompletedStage<I,P,C>>))
-    requires callback.native.active(), callback.native.events().len() == 0,
-        can_close_after_publication(&callback.pending,&callback.native,callback.edit),
-    ensures staged_completion(report,&callback,r.0,&r.1,r.2@),
+    requires stage.2.active(), stage.2.events().len() == 0, stage_cleanup_ready(&stage),
+        !stage.0._directory.disable_cleanup, !stage.0._directory.path@.contains(0u8),
+    ensures staged_completion(report,&stage,r.0,&r.1,r.2@),
 {
-    proof { use_type_invariant(&callback); }
+    let (reserved,edit,native) = stage;
+    let callback = Captured { pending:Pending(reserved), edit, native };
     let (outcome,cleanup,actor,evidence) = match finish_stage::<I,P,C,(),W>(report,callback) {
         Err((denial,retired)) => {
             let reply = retired.reply;
             let (outcome,cleanup) = { let report = denial; pinned!("producer-rejected.rs") };
-            (outcome,cleanup,retired.after,Ghost((callback.native,retired.stage@.0,retired.stage@.1)))
+            (outcome,cleanup,retired.after,Ghost((stage.2,retired.stage@.0,retired.stage@.1)))
         },
         Ok(Captured { pending, edit, native }) => {
             let (written,actor,receipt) = pending.publish_native(native,edit);
@@ -365,7 +375,6 @@ spec fn builder_returned<M:Create+StatusHistory>(before:&M,after:&M,staged:Seq<u
     &&& after.history() == before.history().push((
         NativeCall::BuilderReturned(staged,built),NativeReply::Done))
     &&& native_commit::retains(before,after)
-    &&& native_commit::current_slots(after) == after.slots()
     &&& before.mkdirs().is_prefix_of(after.mkdirs())
     &&& before.status_history().is_prefix_of(after.status_history())
     &&& before.frame().unlinks.is_prefix_of(after.frame().unlinks)

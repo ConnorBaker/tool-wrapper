@@ -17,7 +17,7 @@ use crate::wake::{self, Timeline};
 #[cfg(pinned_response)]
 use crate::{
     artifact_exact_write, command_drop, launch_channel, native_reservation::TempDir,
-    reservation::Reserved, response_stage, supervised_command,
+    public_publication, reservation::Reserved, response_stage, supervised_command,
 };
 use crate::{fork_mask, native_group, native_signals};
 #[cfg(pinned_response)]
@@ -608,12 +608,38 @@ pub(crate) fn run_command<T,K,S,P,const MUSL:bool>(
 
 
 #[cfg(pinned_response)]
+type Restored<S,const MUSL:bool> = native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>;
+
+#[cfg(pinned_response)]
+spec fn publication_entry<K,V,C,S>(
+    built:(Reserved<V,TempDir>,Command), editor:C, target:crate::native_fcntl::Target,
+    stage:&public_publication::EnteredStage<K,V,C>, report:Report<Error>, release:ParentRelease<S>,
+) -> bool
+    where K:crate::native_publication_io::NativeIo, V:crate::native_publication_io::NativePath,
+        C:crate::native_publication_io::Editor<Io=K>, S:SignalIo<Mask=Mask,Error=Error>,
+{
+    use crate::native_publication_io::Native;
+    let (reserved,edit,native) = *stage;
+    &&& reserved == built.0 && edit == editor
+    &&& native.events().len() == 0 && native.active() && native.libc_target() == target
+    &&& native.scope() == Native::<K,V,C>::start_scope(&native.actor(),target)
+    &&& crate::native_directory::descriptors(crate::native_commit::current_slots(&native.actor())) == release.after
+    &&& release.command.identity@ == built.1.identity@
+    &&& launch::reported(release.stage,delivery::watched_mask(),Error::ImplicitPipes,report)
+    &&& launch::signal_reported(release.stage,&release.restored,report)
+    &&& (release.stage matches Stage::Spawned(admission,_,_) ==> (
+        release.inherited matches Some((pid,table)) && pid == admission.pid
+        && files::captured_bindings(built.1.captures(),table)))
+    &&& command_drop::complete(release.command.hooks@,release.callbacks.0,release.before,release.callbacks.1)
+    &&& release.after == retire_configured_stdio(release.callbacks.1,&release.command)
+}
+
+#[cfg(pinned_response)]
 fn release_to_publication<T,K,S,P,V,C,const MUSL:bool>(
     terminal:T, actor:K, built:(Reserved<V,TempDir>,Command), editor:C,
-    signals:&mut native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>, process:&mut P,
+    signals:&mut Restored<S,MUSL>, process:&mut P,
     target:crate::native_fcntl::Target,
-) -> (r:(Report<Error>,(Reserved<V,TempDir>,C,crate::native_publication_io::Native<K,V,C>),
-    Ghost<ParentRelease<native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>>>))
+) -> (r:(Report<Error>,public_publication::EnteredStage<K,V,C>,Ghost<ParentRelease<Restored<S,MUSL>>>))
     where T:native_group::Linux, K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo,
         S:crate::raw_sigaction::Kernel, P:ProcessId,
         V:crate::native_publication_io::NativePath, C:crate::native_publication_io::Editor<Io=K>,
@@ -622,22 +648,7 @@ fn release_to_publication<T,K,S,P,V,C,const MUSL:bool>(
         (target is Musl) == MUSL,
         forall|state:K| #[trigger] state.table() ==
             crate::native_directory::descriptors(crate::native_commit::current_slots(&state)),
-    ensures
-        ({
-            let (reserved,edit,native) = r.1;
-            &&& reserved == built.0 && edit == editor
-            &&& native.events().len() == 0 && native.active() && native.libc_target() == target
-            &&& native.scope() == crate::native_publication_io::Native::<K,V,C>::start_scope(&native.actor(),target)
-            &&& crate::native_directory::descriptors(crate::native_commit::current_slots(&native.actor())) == r.2@.after
-        }),
-        r.2@.command.identity@ == built.1.identity@,
-        launch::reported(r.2@.stage,delivery::watched_mask(),Error::ImplicitPipes,r.0),
-        launch::signal_reported(r.2@.stage,&r.2@.restored,r.0),
-        r.2@.stage matches Stage::Spawned(admission,_,_) ==> (
-            r.2@.inherited matches Some((pid,table)) && pid == admission.pid
-            && files::captured_bindings(built.1.captures(),table)),
-        command_drop::complete(r.2@.command.hooks@,r.2@.callbacks.0,r.2@.before,r.2@.callbacks.1),
-        r.2@.after == retire_configured_stdio(r.2@.callbacks.1,&r.2@.command),
+    ensures publication_entry(built,editor,target,&r.1,r.0,r.2@),
 {
     use crate::native_commit::Abi;
     use crate::native_fcntl::Target;
@@ -650,6 +661,37 @@ fn release_to_publication<T,K,S,P,V,C,const MUSL:bool>(
     let libc = match target { Target::Gnu(_) => Libc::Gnu, Target::Musl(_) => Libc::Musl };
     let (report,receipt,actor) = run_command(terminal,actor,command,lease,signals,process,arch,libc);
     (report,(reserved,editor,Native::new(actor,target)),receipt)
+}
+
+#[cfg(pinned_response)]
+fn run_built_stage<T,K,S,P,V,C,const MUSL:bool>(
+    terminal:T, actor:K, built:(Reserved<V,TempDir>,Command), editor:C,
+    signals:&mut Restored<S,MUSL>, process:&mut P, target:crate::native_fcntl::Target,
+) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
+    Ghost<(Report<Error>,ParentRelease<Restored<S,MUSL>>,
+        public_publication::EnteredStage<K,V,C>,public_publication::CompletedStage<K,V,C>)>))
+    where T:native_group::Linux, K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo
+        +crate::native_named_entry::CurrentRoot,
+        S:crate::raw_sigaction::Kernel, P:ProcessId,
+        V:crate::native_publication_io::NativePath, C:public_publication::DiscardEditor<Io=K>,
+    requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+        files::captured_bindings(built.1.captures(),actor.table()), (target is Musl) == MUSL,
+        !built.0._directory.disable_cleanup, !built.0._directory.path@.contains(0u8),
+        forall|state:K| #[trigger] state.table() ==
+            crate::native_directory::descriptors(crate::native_commit::current_slots(&state)),
+        forall|stage:public_publication::EnteredStage<K,V,C>,report:Report<Error>,release:ParentRelease<Restored<S,MUSL>>|
+            #[trigger] publication_entry(built,editor,target,&stage,report,release)
+                ==> public_publication::stage_cleanup_ready(&stage),
+    ensures ({
+        let (report,release,entry,finished) = r.2@;
+        &&& publication_entry(built,editor,target,&entry,report,release)
+        &&& public_publication::staged_completion(report,&entry,r.0,&r.1,finished)
+    }),
+{
+    let (report,stage,receipt) = release_to_publication(terminal,actor,built,editor,signals,process,target);
+    let ghost entry = stage;
+    let (result,after,finished) = public_publication::finish_observed_stage(report,stage);
+    (result,after,Ghost((report,receipt@,entry,finished@)))
 }
 
 }

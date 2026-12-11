@@ -349,8 +349,14 @@ publication view moves the original path buffers and uses the pinned Rust
 split to preserve the destination basename and the retained staging directory.
 The native parent adapter consumes the command and capture using the actual
 producer gate operands. Public publication selects no scratch lease and
-disables launch diagnostics. Composing the returning builder checkpoint,
-native supervision and physical cleanup in one theorem remains open.
+disables launch diagnostics. The built-command theorem passes the original
+stage and editor through native supervision and gives completion its exact
+wait and signal report and the physical actor returned by command destruction.
+The theorem covers decline and publication under the local lookup contract
+at the relevant cleanup points and the correspondence between the runner's
+descriptor table and the cleanup driver's physical map. Preserving earlier
+descriptor samples from the actual builder return through supervision and
+command destruction remains open.
 A cleanup lookup error returns directly. On success the proof selects
 the exact no-follow stat or statx reply supplying the returned metadata.
 The stable local lookup contract identifies the current binding and its
