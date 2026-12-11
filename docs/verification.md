@@ -416,6 +416,8 @@ The initial stat and exact stage creation replies determine the public
 result. Rejected destination inspection cannot create a directory.
 The returned owner and staged path derive from the successful native
 creation, including when the original pathname starts with two slashes.
+Returning the final destination from `PendingOutput::path` by storing it
+in place of the staged pathname fails the constructor refinement.
 [Constructor refinement](../proof/native_reservation.rs) · [Byte coordinates](../proof/path_coordinates.rs)
 
 The pinned Unix path proof checks the production `absolute` and
