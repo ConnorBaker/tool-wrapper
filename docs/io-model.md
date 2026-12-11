@@ -613,16 +613,37 @@ coordinates cooperating users of the scratch directory. The traversal also
 requires directory entries to remain stable against other mutation.
 [Acquisition](../src/scratch/acquire.rs) [Public errors](../src/scratch.rs)
 
-A caller that owns the scratch directory can consume it with `release()`.
-`Removed` confirms recursive removal succeeded. `InUse` means the
-independent lock was busy. A process created by `fork` can still share the
-locked description before it reaches exec, even when its inherited descriptor
-is close-on-exec. `Detached` means the leased directory was
-absent from its original path or had been replaced. `Unexamined(error)`
-preserves a failed observation before any removal. `RemovalFailed(error)`
-preserves the recursive removal error and permits a partially removed tree.
-Ordinary drop runs the same procedure and attempts a diagnostic only for a
-failed removal. [Release law and driver](../src/scratch/cleanup.rs)
+A caller can consume a scratch lease explicitly with `release()`. Drop uses
+the same release attempt and emits a diagnostic only for `RemovalFailed`.
+Taking the stored lease prevents the object's destructor from trying again
+after explicit release. Drop on an empty lease makes no observations.
+
+The ordered effects of a returning attempt are relative open of `.` using the
+live lease, retirement of the original slot even if that open failed, then
+an exclusive nonblocking flock on the newly opened description if there is
+one. A successful open preserves the directory identity and gives a fresh
+close-on-exec slot for an independent description. A descendant may still
+hold the original description through an inherited descriptor. The lock
+reply `WouldBlock` reports `InUse`. Other open or flock errors preserve their
+original error in `Unexamined`.
+
+After locking, release reads the device and inode from that same reopened
+descriptor. It samples the original path without following its final
+component and compares the two identities. A missing or mismatched entry
+reports `Detached`. A failed descriptor or pathname observation reports
+`Unexamined`. On a match, recursive removal receives the same path on the
+same native descriptor and namespace state. Its own initial no-follow
+status is a second observation. A failure there is a removal failure. Once
+the removal call begins, `Removed` confirms success and `RemovalFailed`
+keeps the original error and permits a partially removed subtree.
+
+The reopened descriptor is retired after every returning cleanup outcome.
+It stays live while cleanup needs its exclusive lock. The lease leaves
+unrelated descriptors and entries outside the scoped subtree unchanged
+under the native traversal assumptions. The lock relies on Linux's open
+file description lifetime and cooperation from other actors. The pathname
+authorization relies on a stable binding through removal.
+[Release driver](../src/scratch/cleanup.rs) · [Native effects](../proof/scratch_lease.rs)
 
 ### Directory streams during recursive removal
 

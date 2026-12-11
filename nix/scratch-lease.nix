@@ -38,7 +38,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   {
     echo '{'
     sed -n '1384,1393p' sys/fs/unix.rs | sed \
-      -e 's/let result = cvt(unsafe { libc::flock(self.as_raw_fd(), \(.*\)) })/let raw = file.flock(\1); let kernel = \&*file; let result = include!(concat!(env!("RUST_UNIX_FILE_EXT"),"\/cvt.rs"))/' -e 's/libc:://g' \
+      -e 's/let result = cvt(unsafe { libc::flock(self.as_raw_fd(), \(.*\)) })/let result = acquisition::libc_flock(io,target,file.slot as i32,\1)/' -e 's/libc:://g' \
       -e 's/err.kind() == io::ErrorKind::WouldBlock/err == EWOULDBLOCK/'
     echo '}'
   } > "$out/flock.rs"
@@ -89,7 +89,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   } > "$out/relinquish.rs"
   {
     echo '{'
-    body '^    fn try_lock[(]' '^    }$' | sed 's/self.file.try_lock()/std_try_lock(\&mut self.file)/;s/fs::TryLockError/TryLockError/g'
+    body '^    fn try_lock[(]' '^    }$' | sed 's/file.try_lock()/std_try_lock(\&mut self.kernel,self.target,file)/;s/fs::TryLockError/TryLockError/g'
     echo '}'
   } > "$out/probe.rs"
   cd ${staticRustLibSrc}/std/src
@@ -320,7 +320,6 @@ runCommand "rust-linux-scratch-lease" { } ''
   done
   test "$(sed -n '3308p' fs.rs)" = '    fs_imp::remove_dir_all(path.as_ref())'
   test "$(sed -n '2493p' sys/fs/unix.rs)" = '        run_path_with_cstr(p, &remove_dir_all_modern)'
-  test "$(body '^    fn remove[(]&mut self[)]' '^    }$')" = '        fs::remove_dir_all(self.path)'
   test "$(sed -n '2446p' sys/fs/unix.rs)" = '        for child in dir {'
   test "$(sed -n '2447p' sys/fs/unix.rs)" = '            let child = child?;'
   test "$(sed -n '2451p' sys/fs/unix.rs)" = '            let result: io::Result<()> = try {'
@@ -416,9 +415,20 @@ runCommand "rust-linux-scratch-lease" { } ''
   test "$(sed -n '904p' sys/fs/unix.rs)" = '                let name_bytes = name.to_bytes();'
   test "$(sed -n '905p' sys/fs/unix.rs)" = '                if name_bytes == b"." || name_bytes == b".." {'
   test "$(sed -n '906p' sys/fs/unix.rs)" = '                    continue;'
-  grep -Fx '        path_identity(self.path)' "$local_source" | sed 's/path_identity(self.path)/self.file.binding_at(self.path)/' > "$out/release_binding.rs"
+  body '^    fn opened_identity[(]' '^    }$' | sed \
+    's/file.metadata()/kernel.descriptor_status(file)/' > "$out/release_fstat.rs"
+  {
+    echo '{'
+    body '^fn path_identity[(]' '^}$' | sed 's/fs::symlink_metadata(path)/info/;s/e.kind() == io::ErrorKind::NotFound/e == ENOENT/'
+    echo '}'
+  } > "$out/release_binding_projection.rs"
+  body '^    fn path_identity[(]&mut self, _: &File[)]' '^    }$' | sed \
+    's/path_identity(self.0)/release_binding(\&mut self.kernel,self.target,self.path,\&mut witness)/' > "$out/release_binding.rs"
   grep -Fx '        path_identity(&self.0)' "$local_source" | sed 's/path_identity(\&self.0)/binding(\&mut self.status,\&self.path.0)/' > "$out/acquire_binding.rs"
-  body '^    fn remove[(]&mut self[)]' '^    }$' | sed 's/fs::remove_dir_all(self.path)/traversal::remove(\&mut self.file,self.path)/' > "$out/release_remove.rs"
+  body '^    fn remove[(]self, _: &File[)]' '^    }$' > "$TMPDIR/release-remove"
+  test "$(tail -1 "$TMPDIR/release-remove")" = '        (self, reply)'
+  sed -n 's/let reply = fs::remove_dir_all(self.0);/run_named(kernel,target,path,observed)/p' "$TMPDIR/release-remove" > "$out/release_remove.rs"
+  body '^    fn retire[(]' '^    }$' | sed 's/drop(file);/close_owned(\&mut self.kernel,file)/' > "$out/retire.rs"
   body '^    fn anchor[(]' '^    }$' > "$TMPDIR/anchor"
   sed -n '1,2p' "$TMPDIR/anchor" | sed 's/let entry = //;s/self.0.as_os_str().as_bytes()/self.0.as_slice()/;s/?;$//' > "$out/public_entry.rs"
   sed -n '3,4p' "$TMPDIR/anchor" | sed '1i{' | sed '$a}' | sed 's/absolute(OsStr::from_bytes(entry))/coordinates::absolute_entry(io,entry,coordinate)/' > "$out/public_anchor.rs"
@@ -433,11 +443,19 @@ runCommand "rust-linux-scratch-lease" { } ''
   body '^    pub fn acquire[(]' '^    }$' | sed 's/Self::acquire_with_marker(path, "/Self::acquire_with_marker(location,uid,receipt,observed,b"/' > "$out/public_default.rs"
   body '^    pub fn path[(]' '^    }$' > "$out/public_path.rs"
   body '^    pub const fn lease[(]' '^    }$' > "$out/public_lease.rs"
-  body '^    pub fn release[(]mut self[)]' '^    }$' | sed 's/cleanup::release_owned(\&mut ScratchLease(\&self.path), \&mut self.lease)/invoke(io,\&self.path,\&mut self.lease,attempt)/;s/io::Error::other("missing scratch lease")/missing()/' > "$out/public_release.rs"
   {
     echo '{'
-    body '^    fn drop[(]' '^    }$' | sed -e 's/cleanup::release_owned(\&mut ScratchLease(\&self.path), \&mut self.lease)/invoke(io,\&self.path,\&mut self.lease,attempt)/' \
+    body '^    pub fn release[(]mut self[)]' '^    }$' | sed \
+      -e 's/(_, report) = cleanup::release_owned(ScratchLease(\&self.path), \&mut self.lease)/(next, report) = cleanup::release_owned(io, \&mut self.lease)/' \
+      -e 's/report.unwrap_or_else/(next, report.unwrap_or_else/;s/io::Error::other("missing scratch lease")/missing()/;s/^        })$/        }))/'
+    echo '}'
+  } > "$out/public_release.rs"
+  {
+    echo '{'
+    body '^    fn drop[(]' '^    }$' | sed \
+      -e 's/(_, report) = cleanup::release_owned(ScratchLease(\&self.path), \&mut self.lease)/(next, report) = cleanup::release_owned(io, \&mut self.lease)/' \
       -e 's/let _ = writeln!(/let _ = sink.line(/;s/io::stderr().lock(),//;s/quoted_path(\&self.path)/\&self.path,error/'
+    echo '(next, report)'
     echo '}'
   } > "$out/public_drop.rs"
   body '^    fn source[(]' '^    }$' > "$out/public_source.rs"

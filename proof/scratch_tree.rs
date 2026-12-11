@@ -1,9 +1,7 @@
 //! Compose the synchronous child calls of the native traversal. Each receipt
 //! records one invocation. Child indices decrease in completion order.
 use super::*;
-use crate::cleanup::Observation;
 use crate::native_unlink::{self, Target};
-use crate::scratch_lease::named_cleanup::NamedRemoval;
 
 verus! {
     pub(crate) type Path=Seq<Seq<u8>>;
@@ -836,8 +834,6 @@ verus! {
         ->crate::native_dirstream::RootLookup { Some(io.frame().scope.root) }
 
     pub(crate) trait Journal:native_unlink::Kernel<Scope=CoordinateScope> {
-        spec fn stable_scope(&self, target:Path) -> bool;
-
         // The primitive Linux lookup resolves the final component from the
         // live containing directory. The fixed root lookup was admitted
         // under the scoped stable-path assumption before this syscall.
@@ -963,7 +959,6 @@ verus! {
 
     impl<B:Branch> Recursive<B> {
         pub(in crate::scratch_lease) closed spec fn namespace(&self)->Namespace {namespace_at(self.kernel.frame().scope,self.kernel.frame().entries)}
-        pub(in crate::scratch_lease) closed spec fn stable_scope(&self,target:Path)->bool {self.kernel.stable_scope(target)}
     }
 
     fn continue_removal<B:Branch>(
@@ -971,7 +966,7 @@ verus! {
         path:&[u8],target:Ghost<Path>,
     ) -> (r:Reply)
         requires old(actions).accounted(), old(streams).empty(), !path@.contains(0u8), old(actions).calls().len()==0,
-            old(actions).span().4==old(actions).raw_ops().len(), old(actions).stable_scope(target@),
+            old(actions).span().4==old(actions).raw_ops().len(),
             old(actions).namespace().contains(target@),old(actions).permits(None,path@),
             old(actions).at_level(None,path@,old(streams).depth()),
             old(actions).kernel.frame().scope.target==target@,
@@ -1040,9 +1035,18 @@ verus! {
 
     pub(crate) closed spec fn named_admitted<B:Branch>(io:&B,path:Seq<u8>)->bool {
         let scope=io.frame().scope;
-        &&& io.returning_context() && io.frame().stable && io.stable_scope(scope.target)
+        &&& io.returning_context() && io.frame().stable
         &&& layout(scope,io.frame().entries) && scope.root.0==path
         &&& named_tree(io) is Some
+    }
+
+    pub(in crate::scratch_lease) proof fn same_named_scope<B:Branch>(before:&B,after:&B,path:Seq<u8>)
+        requires before.frame()==after.frame(), before.returning_context()==after.returning_context(),
+            named_admitted(before,path),
+        ensures named_admitted(after,path), named_tree(before)==named_tree(after), named_tree(after) is Some,
+    {
+        reveal(named_admitted);
+        reveal(named_tree);
     }
 
     pub(crate) fn run_named<B:Branch>(kernel:B,libc:Target,path:&[u8],observed:Result<Stat,i32>)->(r:(B,Reply))
@@ -1050,6 +1054,7 @@ verus! {
         ensures native_commit::retains(&kernel,&r.0),
             r.0.slots()==kernel.slots(), r.0.allocations()==kernel.allocations(),
             r.0.frame().scope==kernel.frame().scope, r.0.frame().listing==kernel.frame().listing,
+            r.0.frame().stable==kernel.frame().stable,
             r.0.returning_context()==kernel.returning_context(),
             r.0.frame().unlinks.len()>=kernel.frame().unlinks.len(),
             r.0.frame().unlinks.take(kernel.frame().unlinks.len() as int)==kernel.frame().unlinks,
@@ -1100,82 +1105,6 @@ verus! {
             }
         }
         (io.kernel,reply)
-    }
-
-    pub(in crate::scratch_lease) struct Removal<T,B:Branch> {
-        pub(in crate::scratch_lease) status:T,
-        pub(in crate::scratch_lease) stream:Directory<B>,
-        pub(in crate::scratch_lease) actions:Recursive<B>,
-        pub(in crate::scratch_lease) target:Ghost<Path>,
-    }
-
-    impl<T:PathStatus,B:Branch> NamedRemoval for Removal<T,B> {
-        closed spec fn stable_binding(&self,path:Seq<u8>)->bool {
-            &&& root(&self.actions.kernel) matches Some((spelling,_)) && spelling==path
-            &&& self.actions.accounted() && self.stream.empty() && self.actions.calls().len()==0
-            &&& self.actions.span().4==self.actions.raw_ops().len()
-            &&& self.actions.stable_scope(self.target@)
-            &&& self.actions.permits(None,path)
-            &&& self.actions.at_level(None,path,self.stream.depth())
-            &&& self.target@==self.actions.kernel.frame().scope.target
-        }
-        closed spec fn tree(&self)->Option<crate::cleanup::Tree> {subtree(self.actions.namespace(),self.target@)}
-        closed spec fn outside(&self)->crate::cleanup::Tree {
-            self.actions.namespace().filter(|p:Path| !under(self.target@,p))
-        }
-        closed spec fn sampled(&self)->Option<Seq<u8>> {
-            match self.status.sampled().0 {Location::Path(path)=>Some(path),_=>None}
-        }
-
-        fn remove_dir_all(&mut self,path:&[u8])->(r:Reply) {
-            let observed=self.status.lstat(path);
-            let r=continue_removal(observed,&mut self.stream,&mut self.actions,path,self.target);
-            assert(self.outside() =~= old(self).outside());
-            r
-        }
-    }
-
-    pub(in crate::scratch_lease) trait RemovalOwner: Sized + crate::cleanup::Cleanup<Error=i32> {
-        type Status:PathStatus;
-        type Branch:Branch;
-
-        spec fn requested_path(&self) -> Seq<u8>;
-        spec fn target(&self) -> Path;
-
-        // Borrow the physical observations for the already locked name.
-        fn removal(&mut self, name:&[u8]) -> (io:Removal<Self::Status,Self::Branch>)
-            requires old(self).locked(), old(self).requested_path()==name@,
-                old(self).observation() matches Observation::Path(Ok(Some(id)),Some(_)) && id == old(self).identity(),
-            ensures *final(self) == *old(self), io.target@==old(self).target(), io.stable_binding(name@),
-                io.tree()==old(self).observation()->Path_1;
-
-        // Commit the result of the checked tree operation to the lease phase.
-        fn completed_removal(&mut self, io:Removal<Self::Status,Self::Branch>,
-            effect:Ghost<(Seq<u8>,Reply,crate::cleanup::Tree,Option<crate::cleanup::Tree>)>)
-            requires old(self).locked(), old(self).requested_path()==effect@.0,
-                old(self).observation() == Observation::Path(Ok(Some(old(self).identity())),Some(effect@.2)),
-                io.sampled()==Some(effect@.0), effect@.3 == io.tree(),
-                crate::cleanup::pruned(effect@.2,effect@.3,effect@.1),
-            ensures final(self).identity()==old(self).identity(), final(self).description()==old(self).description(), final(self).locked(),
-                final(self).requested_path() == effect@.0,
-                final(self).observation() == Observation::Remove(old(self).identity(),effect@.1,effect@.2,effect@.3);
-    }
-
-    pub(in crate::scratch_lease) fn remove<F:RemovalOwner>(owner:&mut F,path:&[u8]) -> (r:Reply)
-        requires old(owner).locked(), old(owner).requested_path()==path@, !path@.contains(0u8),
-            old(owner).observation() matches Observation::Path(Ok(Some(id)),Some(_)) && id == old(owner).identity(),
-        ensures final(owner).identity()==old(owner).identity(), final(owner).description()==old(owner).description(), final(owner).locked(),
-            final(owner).requested_path()==path@,
-            final(owner).observation() matches Observation::Remove(target,reply,before,after) &&
-                target==old(owner).identity() && reply==r && before==old(owner).observation()->Path_1->Some_0 &&
-                crate::cleanup::pruned(before,after,r),
-    {
-        let mut scope = owner.removal(path);
-        let ghost before = scope.tree().unwrap();
-        let r = scope.remove_dir_all(path);
-        let ghost after = scope.tree();
-        owner.completed_removal(scope,Ghost((path@,r,before,after)));
-        r
     }
 
     // Observe an arbitrary child of a completed frame. Its position in the

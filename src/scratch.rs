@@ -125,17 +125,17 @@ impl ScratchDirectory {
     /// Keep path bindings stable during recursive removal, as on drop.
     #[must_use]
     pub fn release(mut self) -> ScratchRelease {
-        cleanup::release_owned(&mut ScratchLease(&self.path), &mut self.lease).unwrap_or_else(
-            || ScratchRelease::Unexamined(io::Error::other("missing scratch lease")),
-        )
+        let (_, report) = cleanup::release_owned(ScratchLease(&self.path), &mut self.lease);
+        report.unwrap_or_else(|| {
+            ScratchRelease::Unexamined(io::Error::other("missing scratch lease"))
+        })
     }
 }
 
 impl Drop for ScratchDirectory {
     fn drop(&mut self) {
-        if let Some(ScratchRelease::RemovalFailed(error)) =
-            cleanup::release_owned(&mut ScratchLease(&self.path), &mut self.lease)
-        {
+        let (_, report) = cleanup::release_owned(ScratchLease(&self.path), &mut self.lease);
+        if let Some(ScratchRelease::RemovalFailed(error)) = report {
             let _ = writeln!(
                 io::stderr().lock(),
                 "tool wrapper: cannot remove {}: {error}",
@@ -278,47 +278,42 @@ impl acquire::Acquire for ScratchPath {
 
 struct ScratchLease<'a>(&'a Path);
 
-impl<'a> cleanup::Reopen for ScratchLease<'a> {
-    type Lease = File;
-    type Directory = LockedDirectory<'a>;
+impl cleanup::Release for ScratchLease<'_> {
+    type Handle = File;
+    type Error = io::Error;
 
-    fn independent(&mut self, lease: &File) -> io::Result<LockedDirectory<'a>> {
+    fn independent(&mut self, lease: &File) -> io::Result<File> {
         // The vendor or another invocation can still hold the original lease.
-        let file = open_directory(lease, Path::new("."))?;
-        Ok(LockedDirectory { file, path: self.0 })
+        open_directory(lease, Path::new("."))
     }
 
     fn relinquish(&mut self, lease: File) {
         drop(lease);
     }
-}
 
-struct LockedDirectory<'a> {
-    file: File,
-    path: &'a Path,
-}
-
-impl cleanup::Cleanup for LockedDirectory<'_> {
-    type Error = io::Error;
-
-    fn try_lock(&mut self) -> io::Result<bool> {
-        match self.file.try_lock() {
+    fn try_lock(&mut self, file: &File) -> io::Result<bool> {
+        match file.try_lock() {
             Ok(()) => Ok(true),
             Err(fs::TryLockError::WouldBlock) => Ok(false),
             Err(fs::TryLockError::Error(e)) => Err(e),
         }
     }
 
-    fn opened_identity(&mut self) -> io::Result<FileIdentity> {
-        Ok(file_identity(&self.file.metadata()?))
+    fn opened_identity(&mut self, file: &File) -> io::Result<FileIdentity> {
+        Ok(file_identity(&file.metadata()?))
     }
 
-    fn path_identity(&mut self) -> io::Result<Option<FileIdentity>> {
-        path_identity(self.path)
+    fn path_identity(&mut self, _: &File) -> io::Result<Option<FileIdentity>> {
+        path_identity(self.0)
     }
 
-    fn remove(&mut self) -> io::Result<()> {
-        fs::remove_dir_all(self.path)
+    fn remove(self, _: &File) -> (Self, io::Result<()>) {
+        let reply = fs::remove_dir_all(self.0);
+        (self, reply)
+    }
+
+    fn retire(&mut self, file: File) {
+        drop(file);
     }
 }
 
@@ -482,7 +477,7 @@ mod tests {
 
     #[test]
     fn cleanup_reopens_the_locked_inode_after_its_path_is_rebound() -> TestResult {
-        use cleanup::{Cleanup, Reopen};
+        use cleanup::Release;
         use rustix::io::{FdFlags, fcntl_getfd};
 
         let temp = tempfile::tempdir()?;
@@ -495,15 +490,15 @@ mod tests {
         fs::create_dir(&path)?;
 
         let mut lease = ScratchLease(&path);
-        let mut cleanup = lease.independent(&original)?;
-        let reopened = file_identity(&cleanup.file.metadata()?);
+        let file = lease.independent(&original)?;
+        let reopened = file_identity(&file.metadata()?);
         assert_eq!(reopened, file_identity(&original.metadata()?));
         assert_ne!(Some(reopened), path_identity(&path)?);
-        assert!(fcntl_getfd(&cleanup.file)?.contains(FdFlags::CLOEXEC));
+        assert!(fcntl_getfd(&file)?.contains(FdFlags::CLOEXEC));
         lease.relinquish(original);
-        assert!(!cleanup.try_lock()?);
+        assert!(!lease.try_lock(&file)?);
         duplicate.unlock()?;
-        cleanup.file.try_lock()?;
+        assert!(lease.try_lock(&file)?);
         Ok(())
     }
 
@@ -512,13 +507,12 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("ordinary");
         let mut original = Some(File::create(&path)?);
-        let mut lease = ScratchLease(&path);
-        let result = cleanup::release_owned(&mut lease, &mut original);
+        let (lease, result) = cleanup::release_owned(ScratchLease(&path), &mut original);
         assert!(
             matches!(result, Some(ScratchRelease::Unexamined(e)) if e.raw_os_error() == Some(libc::ENOTDIR))
         );
         assert!(original.is_none());
-        assert!(cleanup::release_owned(&mut lease, &mut original).is_none());
+        assert!(cleanup::release_owned(lease, &mut original).1.is_none());
         Ok(())
     }
 

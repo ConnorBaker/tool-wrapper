@@ -62,23 +62,6 @@ verus! {
         {include!(concat!(env!("RUST_SCRATCH"),"/public_lease.rs"))}
     }
 
-    type Attempt<E>=(Seq<u8>,Option<Report<E>>);
-    trait Named:Reopen { spec fn coordinate(&self)->Seq<u8>; }
-    impl<K:Linux> Named for ScratchLease<'_,K> {
-        closed spec fn coordinate(&self)->Seq<u8> {self.path@}
-    }
-    fn invoke<R:Named>(io:&mut R,path:&[u8],slot:&mut Option<R::Lease>,attempt:&mut Ghost<Option<Attempt<<R::Directory as Cleanup>::Error>>>)
-        ->(r:Option<Report<<R::Directory as Cleanup>::Error>>)
-        requires *old(slot) matches Some(h) ==> old(io).phase() is Held && old(io).owns(h) && old(io).coordinate()==path@,
-        ensures final(attempt)@==Some((path@,r)), *final(slot) is None, match *old(slot) {
-            Some(h)=>r matches Some(report) && cleanup::consumed(*final(io),h,report),
-            None=>r is None && *final(io)==*old(io),
-        },
-    {
-        let r=cleanup::release_owned(io,slot);
-        proof{*attempt=Ghost(Some((path@,r)));}
-        r
-    }
     trait Sink {
         spec fn lines(&self)->Seq<(Seq<char>,Seq<u8>,i32,Result<(),i32>)>;
         fn line(&mut self,format:&str,path:&[u8],error:i32)->(r:Result<(),i32>)
@@ -86,71 +69,74 @@ verus! {
     }
     fn missing()->i32 {0} // Unreachable for a value returned by acquisition.
     impl<H> ScratchDirectory<H> {
-        fn explicit<R:Named<Lease=H,Directory=D>,D:Cleanup<Error=i32>>(&mut self,io:&mut R,attempt:&mut Ghost<Option<Attempt<i32>>>)->(r:Report<i32>)
-            requires old(self).lease matches Some(h) && old(io).owns(h) && old(io).phase() is Held && old(io).coordinate()==old(self).path@,
+        fn explicit<R:Release<Handle=H,Error=i32>>(&mut self,io:R)->(r:(R,Report<i32>))
+            requires old(self).lease matches Some(h) && io.ready() && io.owns(h) &&
+                io.phase() is Held && io.coordinate()==old(self).path@,
             ensures final(self).lease is None,final(self).path==old(self).path,
-                final(attempt)@==Some((old(self).path@,Some(r))) && cleanup::consumed(*final(io),old(self).lease.unwrap(),r),
+                r.0.coordinate()==old(self).path@, cleanup::consumed(r.0,old(self).lease.unwrap(),r.1),
+                r.0.slots()==io.slots().remove(R::slot(old(self).lease.unwrap())),
         {include!(concat!(env!("RUST_SCRATCH"),"/public_release.rs"))}
 
-        fn destructor<R:Named<Lease=H,Directory=D>,D:Cleanup<Error=i32>,W:Sink>(&mut self,io:&mut R,
-            sink:&mut W,attempt:&mut Ghost<Option<Attempt<i32>>>)
-            requires old(self).lease matches Some(h) ==> old(io).owns(h) && old(io).phase() is Held && old(io).coordinate()==old(self).path@,
+        fn destructor<R:Release<Handle=H,Error=i32>,W:Sink>(&mut self,io:R,sink:&mut W)->(r:(R,Option<Report<i32>>))
+            requires old(self).lease matches Some(h) ==> io.ready() && io.owns(h) &&
+                io.phase() is Held && io.coordinate()==old(self).path@,
             ensures final(self).lease is None,final(self).path==old(self).path,
-                final(attempt)@ matches Some((name,result)) && name==old(self).path@ && (
-                    match old(self).lease {
-                        Some(h)=>result matches Some(report) && cleanup::consumed(*final(io),h,report),
-                        None=>result is None && *old(io)==*final(io),
-                    }) && (
-                    match result {
-                        Some(Report::RemovalFailed(e))=>final(sink).lines()==old(sink).lines().push(
-                            (("tool wrapper: cannot remove {}: {error}")@,name,e,final(sink).lines().last().3)),
-                        _=>*final(sink)==*old(sink),
-                    }),
+                match old(self).lease {
+                    Some(h)=>r.1 matches Some(report) && cleanup::consumed(r.0,h,report) &&
+                        r.0.coordinate()==old(self).path@ && r.0.slots()==io.slots().remove(R::slot(h)),
+                    None=>r.1 is None && r.0==io,
+                },
+                match r.1 {
+                    Some(Report::RemovalFailed(e))=>final(sink).lines()==old(sink).lines().push(
+                        (("tool wrapper: cannot remove {}: {error}")@,old(self).path@,e,final(sink).lines().last().3)),
+                    _=>*final(sink)==*old(sink),
+                },
         {include!(concat!(env!("RUST_SCRATCH"),"/public_drop.rs"))}
 
-        fn explicit_then_drop<R:Named<Lease=H,Directory=D>,D:Cleanup<Error=i32>,W:Sink>(mut self,io:&mut R,sink:&mut W)->(r:Report<i32>)
-            requires self.lease matches Some(h) && old(io).owns(h) && old(io).phase() is Held && old(io).coordinate()==self.path@,
-            ensures cleanup::consumed(*final(io),self.lease.unwrap(),r), *final(sink)==*old(sink),
+        fn explicit_then_drop<R:Release<Handle=H,Error=i32>,W:Sink>(mut self,io:R,sink:&mut W)->(r:(R,Report<i32>))
+            requires self.lease matches Some(h) && io.ready() && io.owns(h) &&
+                io.phase() is Held && io.coordinate()==self.path@,
+            ensures cleanup::consumed(r.0,self.lease.unwrap(),r.1), *final(sink)==*old(sink),
+                r.0.slots()==io.slots().remove(R::slot(self.lease.unwrap())),
         {
-            let mut first: Ghost<Option<Attempt<i32>>> = Ghost(None);
-            let r=self.explicit(io,&mut first);
-            self.destructor(io,sink,&mut first);
-            r
+            let (io,report)=self.explicit(io);
+            let (io,_)=self.destructor(io,sink);
+            (io,report)
         }
     }
 }
 
-// Instantiate the constructor's resulting coordinates and live handle with
-// the Linux release port. All scratch-specific descriptor and pathname
-// obligations in the generic explicit-then-Drop theorem are supplied here.
 verus! {
-    fn release_owner<K:Linux,W:Sink>(directory:ScratchDirectory<Owner>,kernel:K,sink:&mut W)->(r:(K,Report<i32>))
-        requires directory.lease matches Some(h) && live(kernel.table(),h),
-        ensures !live(r.0.table(),directory.lease.unwrap()),*final(sink)==*old(sink),
+    fn release_owner<K:ReleaseKernel,W:Sink>(directory:ScratchDirectory<Owner>,kernel:K,target:Target,sink:&mut W)
+        ->(r:(K,Report<i32>))
+        requires directory.lease matches Some(h) && live(descriptor_view(&kernel),h), native_ready(&kernel,directory.path@),
+        ensures descriptor_view(&r.0)==descriptor_view(&kernel).remove(directory.lease.unwrap().slot),
+            !live(descriptor_view(&r.0),directory.lease.unwrap()),*final(sink)==*old(sink),
     {
         let path=directory.path().clone();
-        let mut io=ScratchLease{kernel,path:path.as_slice(),stage:Ghost(LeasePhase::Held)};
-        let report=directory.explicit_then_drop(&mut io,sink);
+        let io=ScratchLease{kernel,path:path.as_slice(),target,stage:Ghost(LeasePhase::Held)};
+        let (io,report)=directory.explicit_then_drop(io,sink);
         (io.kernel,report)
     }
-    fn drop_owner<K:Linux,W:Sink>(mut directory:ScratchDirectory<Owner>,kernel:K,sink:&mut W)
-        ->(r:(K,Ghost<Option<Attempt<i32>>>))
-        requires directory.lease matches Some(h) ==> live(kernel.table(),h),
-        ensures r.1@ matches Some((path,report)) && path==directory.path@ &&
-            (match directory.lease {Some(h)=>!live(r.0.table(),h) && report is Some,None=>r.0==kernel && report is None}) &&
-            (match report {
+    fn drop_owner<K:ReleaseKernel,W:Sink>(mut directory:ScratchDirectory<Owner>,kernel:K,target:Target,sink:&mut W)
+        ->(r:(K,Option<Report<i32>>))
+        requires directory.lease matches Some(h) ==> live(descriptor_view(&kernel),h) && native_ready(&kernel,directory.path@),
+        ensures
+            match directory.lease {
+                Some(h)=>descriptor_view(&r.0)==descriptor_view(&kernel).remove(h.slot) && !live(descriptor_view(&r.0),h) && r.1 is Some,
+                None=>r.0==kernel && r.1 is None,
+            },
+            match r.1 {
                 Some(Report::RemovalFailed(e))=>final(sink).lines()==old(sink).lines().push(
-                    (("tool wrapper: cannot remove {}: {error}")@,path,e,final(sink).lines().last().3)),
+                    (("tool wrapper: cannot remove {}: {error}")@,directory.path@,e,final(sink).lines().last().3)),
                 _=>*final(sink)==*old(sink),
-            }),
+            },
     {
         let path=directory.path().clone();
-        let mut io=ScratchLease{kernel,path:path.as_slice(),stage:Ghost(LeasePhase::Held)};
-        let mut record=Ghost(None);
-        directory.destructor(&mut io,sink,&mut record);
-        (io.kernel,record)
+        let io=ScratchLease{kernel,path:path.as_slice(),target,stage:Ghost(LeasePhase::Held)};
+        let (io,report)=directory.destructor(io,sink);
+        (io.kernel,report)
     }
-
 }
 
 use crate::path_coordinates as coordinates;

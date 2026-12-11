@@ -65,7 +65,7 @@ verus! {
                     final(maker).history()==old(maker).history().push((native_mkdir::arguments(target.abi(),0o700),old(self).0@,final(maker).history().last().2))
                 },
                 match created(*final(maker),old(self).0@) {
-                    Err(e) if e!=Error::Os(EEXIST) => r==Err(e) && final(self).1.table()==old(self).1.table() &&
+                    Err(e) if e!=Error::Os(EEXIST) => r==Err(e) && descriptor_view(&final(self).1)==descriptor_view(&old(self).1) &&
                         final(self).1.last_open()==old(self).1.last_open(),
                     _ => {
                         let last=final(self).1.last_open();
@@ -73,10 +73,10 @@ verus! {
                         &&& last.flags == (OFlags::RDONLY|OFlags::DIRECTORY|OFlags::NOFOLLOW|OFlags::CLOEXEC|OFlags::LARGEFILE)
                         &&& match (last.answer,r) {
                             (Ok((slot,ofd,inode)),Ok(Some(f))) => f.slot()==slot && f.description()==ofd && f.identity()==inode &&
-                                fresh(old(self).1.table(),f) && final(self).1.table()==old(self).1.table().insert(slot,
+                                fresh(descriptor_view(&old(self).1),f) && descriptor_view(&final(self).1)==descriptor_view(&old(self).1).insert(slot,
                                     Descriptor{description:ofd,close_on_exec:true}),
-                            (Err(e),Ok(None)) => e==ENOENT && final(self).1.table()==old(self).1.table(),
-                            (Err(e),Err(Error::Os(reported))) => reported==e && e!=ENOENT && e!=EINTR && final(self).1.table()==old(self).1.table(),
+                            (Err(e),Ok(None)) => e==ENOENT && descriptor_view(&final(self).1)==descriptor_view(&old(self).1),
+                            (Err(e),Err(Error::Os(reported))) => reported==e && e!=ENOENT && e!=EINTR && descriptor_view(&final(self).1)==descriptor_view(&old(self).1),
                             _ => false,
                         }
                     }
@@ -87,8 +87,8 @@ verus! {
 
         fn discard(&mut self,dir:K::File)
             where K::File:Slot
-            requires old(self).1.table().contains_key(dir.slot()), old(self).1.table()[dir.slot()].description==dir.description(),
-            ensures final(self).0==old(self).0, final(self).1.table()==old(self).1.table().remove(dir.slot()),
+            requires descriptor_view(&old(self).1).contains_key(dir.slot()), descriptor_view(&old(self).1)[dir.slot()].description==dir.description(),
+            ensures final(self).0==old(self).0, descriptor_view(&final(self).1)==descriptor_view(&old(self).1).remove(dir.slot()),
                 final(self).1.closes()==old(self).1.closes().push(dir.slot()),
         {
             include!(concat!(env!("RUST_SCRATCH"),"/discard.rs"));
@@ -97,8 +97,8 @@ verus! {
 
     fn close_candidate<K:Linux>(io:&mut K,candidate:K::File)
         where K::File:Slot
-        requires old(io).table().contains_key(candidate.slot()), old(io).table()[candidate.slot()].description==candidate.description(),
-        ensures final(io).table()==old(io).table().remove(candidate.slot()), final(io).closes()==old(io).closes().push(candidate.slot()),
+        requires descriptor_view(old(io)).contains_key(candidate.slot()), descriptor_view(old(io))[candidate.slot()].description==candidate.description(),
+        ensures descriptor_view(final(io))==descriptor_view(old(io)).remove(candidate.slot()), final(io).closes()==old(io).closes().push(candidate.slot()),
     {
         close_slot(io,candidate.raw() as u32);
     }
@@ -132,21 +132,6 @@ verus! {
     {
         include!(concat!(env!("RUST_SCRATCH"),"/binding.rs"))
     }
-    fn blocking<F:File>(file:&mut F)->(r:Result<(),i32>)
-        requires old(file).observation() is Ready, !old(file).locked(),
-        ensures final(file).identity()==old(file).identity(), final(file).description()==old(file).description(),
-            r is Ok <==> final(file).locked(), r matches Err(e) ==> e==final(file).errno(),
-    {
-        include!(concat!(env!("RUST_SCRATCH"),"/blocking.rs"))
-    }
-    fn lock<F:File>(dir:&mut F)->(r:Result<(),i32>)
-        requires old(dir).observation() is Ready, !old(dir).locked(),
-        ensures final(dir).identity()==old(dir).identity(), final(dir).description()==old(dir).description(),
-            r is Ok <==> final(dir).locked(), r matches Err(e) ==> e==final(dir).errno(),
-    {
-        include!(concat!(env!("RUST_SCRATCH"),"/acquire_lock.rs"))
-    }
-
     struct DirectoryFacts {
         root:Seq<u8>, context:prepare::DirectoryContext,
         marker:prepare::Marker, contents:prepare::Contents, remaining:nat, created:Option<u32>, cursor:u32,
@@ -1197,21 +1182,38 @@ verus! {
 
     const ARM_FLOCK:u32=include!(concat!(env!("RUST_SCRATCH"),"/flock-aarch64.rs"));
     const X86_FLOCK:u32=include!(concat!(env!("RUST_SCRATCH"),"/flock-x86_64.rs"));
-    spec fn flock_number(target:Target)->u32 {
+    pub(super) closed spec fn flock_number(target:Target)->u32 {
         match target.abi() {Abi::Arm=>ARM_FLOCK,Abi::X86=>X86_FLOCK}
     }
 
-    trait Blocking {
+    pub(super) trait Blocking:Physical + Sized {
         spec fn flock_request(&self)->(u32,i32,u32,i64);
+        // Another open description holding this inode's lock at the attempt.
+        spec fn blocker(&self)->Option<int>;
         fn flock(&mut self,opcode:u32,slot:i32,flags:u32)->(r:i64)
             requires slot>=0,
-            ensures -4095<=r<=0, final(self).flock_request()==(opcode,slot,flags,r);
+            ensures -4095<=r<=0, final(self).flock_request()==(opcode,slot,flags,r),
+                status::preserved(old(self),final(self)),
+                flags==LOCK_EX|LOCK_NB && old(self).slots().contains_key(slot as u32) ==> {
+                    let competing=final(self).blocker() matches Some(other) &&
+                        other!=old(self).slots()[slot as u32].descriptor.description;
+                    &&& (competing ==> r<0)
+                    &&& (r==-(EWOULDBLOCK as i64) ==> competing)
+                };
     }
 
-    fn libc_flock<L:Blocking>(kernel:&mut L,target:Target,slot:i32,flags:u32)->(r:Result<i32,i32>)
+    pub(super) fn libc_flock<L:Blocking>(kernel:&mut L,target:Target,slot:i32,flags:u32)->(r:Result<i32,i32>)
         requires slot>=0,
         ensures final(kernel).flock_request().0==flock_number(target) && final(kernel).flock_request().1==slot &&
-            final(kernel).flock_request().2==flags, r==if final(kernel).flock_request().3<0 {
+            final(kernel).flock_request().2==flags, status::preserved(old(kernel),final(kernel)),
+            -4095<=final(kernel).flock_request().3<=0,
+            flags==LOCK_EX|LOCK_NB && old(kernel).slots().contains_key(slot as u32) ==> {
+                let competing=final(kernel).blocker() matches Some(other) &&
+                    other!=old(kernel).slots()[slot as u32].descriptor.description;
+                &&& (competing ==> r is Err)
+                &&& (r==Err(EWOULDBLOCK) ==> competing)
+            },
+            r==if final(kernel).flock_request().3<0 {
                 Err((-(final(kernel).flock_request().3 as int)) as i32)
             } else {Ok(0)},
     {
@@ -1268,12 +1270,12 @@ verus! {
             self.anchor@ matches Some((_,Ok(())))
         }
         closed spec fn consistent(&self)->bool {
-            &&& self.candidate@.owner matches Some(f) ==> self.path.1.table().contains_key(f.slot()) &&
-                self.path.1.table()[f.slot()].description==f.description()
+            &&& self.candidate@.owner matches Some(f) ==> descriptor_view(&self.path.1).contains_key(f.slot()) &&
+                descriptor_view(&self.path.1)[f.slot()].description==f.description()
             &&& match self.listing {
                 Some(io)=>self.cursor@ is None && io.frame().listing.opened is None &&
                     io.frame().listing.stream is None && io.returning_context(),
-                None=>self.cursor@ matches Some((_,_,target,table)) && target==self.target && table==self.path.1.table(),
+                None=>self.cursor@ matches Some((_,_,target,table)) && target==self.target && table==descriptor_view(&self.path.1),
             }
             &&& C::libc()==self.target
             &&& self.cwd.first_capture()
@@ -1283,7 +1285,7 @@ verus! {
             }
         }
         closed spec fn fresh(&self)->bool { self.anchor@ is None && self.cwd.unused() && self.cwd.observations().len()==0 }
-        closed spec fn descriptors(&self)->DescriptorTable { self.path.1.table() }
+        closed spec fn descriptors(&self)->DescriptorTable { descriptor_view(&self.path.1) }
         closed spec fn slot(h:K::File)->u32 { h.slot() }
         closed spec fn description(h:K::File)->int { h.description() }
         closed spec fn spelling(&self)->Seq<u8> { self.path.0@ }
@@ -1358,7 +1360,7 @@ verus! {
 
         fn entries(&mut self,dir:&K::File,owner:u32,marker:&[u8])->Result<DirectoryEntries<R>,Error> {
             let actor=self.listing.take().unwrap();
-            let (idle,result)=entries(actor,self.target,dir,owner,marker,Ghost(self.path.1.table()));
+            let (idle,result)=entries(actor,self.target,dir,owner,marker,Ghost(descriptor_view(&self.path.1)));
             self.listing=idle;
             match result {
                 Err(error)=>Err(Error::Os(error)),

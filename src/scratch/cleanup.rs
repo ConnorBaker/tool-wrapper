@@ -38,168 +38,201 @@ verus! {
         Remove(FileIdentity, Result<(),E>, Tree, Option<Tree>),
     }
 
-    pub(super) open spec fn released<C: Cleanup>(dir: C, report: ScratchRelease<C::Error>) -> bool {
-        match dir.observation() {
+    pub(super) enum LeasePhase<H,E> {
+        Held,
+        Reopened(H, Result<H,E>),
+        Cleaning(H, H, Observation<E>),
+        Finished(H, Result<(H, Observation<E>),E>),
+    }
+
+    pub(super) open spec fn outcome<E>(identity: FileIdentity, observed: Observation<E>, report: ScratchRelease<E>) -> bool {
+        match observed {
             Observation::Lock(Err(e)) | Observation::Open(Err(e)) | Observation::Path(Err(e),_) =>
                 report == ScratchRelease::Unexamined(e),
             Observation::Lock(Ok(false)) => report == ScratchRelease::InUse,
-            Observation::Path(Ok(binding),_) =>
-                dir.locked() && binding != Some(dir.identity()) && report == ScratchRelease::Detached,
-            Observation::Remove(target,reply,before,after) => {
-                &&& dir.locked() && target == dir.identity()
-                &&& pruned(before,after,reply)
-                &&& match reply {
+            Observation::Path(Ok(binding),_) => binding != Some(identity) && report == ScratchRelease::Detached,
+            Observation::Remove(target,reply,before,after) =>
+                target == identity && pruned(before,after,reply) && match reply {
                     Ok(()) => report == ScratchRelease::Removed,
                     Err(e) => report == ScratchRelease::RemovalFailed(e),
-                }
-            },
+                },
             _ => false,
         }
     }
 }
 
 proof_trait! {
-    trait Cleanup {
+    trait Release: Sized {
         spec {
-            spec fn identity(&self) -> FileIdentity;
-            spec fn description(&self) -> int;
-            spec fn observation(&self) -> Observation<Self::Error>;
-            // An independent, exclusive lock excludes a still-live inherited lease.
-            spec fn locked(&self) -> bool;
-            spec fn bound(&self) -> bool;
+            spec fn identity(lease: Self::Handle) -> FileIdentity;
+            spec fn slot(lease: Self::Handle) -> u32;
+            spec fn description(lease: Self::Handle) -> int;
+            spec fn slots(&self) -> crate::inheritance::DescriptorTable;
+            spec fn coordinate(&self) -> Seq<u8>;
+            spec fn ready(&self) -> bool;
+            spec fn phase(&self) -> LeasePhase<Self::Handle,Self::Error>;
+            spec fn locked(&self, lease:Self::Handle) -> bool;
+
+            open spec fn owns(&self, lease:Self::Handle) -> bool {
+                self.slots().contains_key(Self::slot(lease)) &&
+                    self.slots()[Self::slot(lease)].description == Self::description(lease)
+            }
+
+            open spec fn cleaning(&self, file:Self::Handle) -> bool {
+                self.ready() && (self.phase() matches LeasePhase::Cleaning(old,reopened,_) &&
+                    reopened == file && self.owns(file) && !self.owns(old) &&
+                    Self::identity(file) == Self::identity(old) &&
+                    Self::description(file) != Self::description(old))
+            }
         }
         type Error;
+        type Handle;
 
-        fn try_lock(&mut self) -> (r: Result<bool,Self::Error>) {
-            requires old(self).observation() is Ready, !old(self).locked(),
-            ensures final(self).description() == old(self).description(), final(self).identity() == old(self).identity(),
-                final(self).observation() == Observation::Lock(r), final(self).locked() == (r == Ok(true)),
+        fn independent(&mut self, lease: &Self::Handle) -> (r: Result<Self::Handle,Self::Error>) {
+            requires old(self).ready(), old(self).phase() is Held, old(self).owns(*lease),
+            ensures final(self).coordinate() == old(self).coordinate(), final(self).ready(),
+                final(self).owns(*lease), final(self).phase() == LeasePhase::Reopened(*lease,r),
+                match r {
+                    Ok(file) => final(self).owns(file) && Self::slot(file) != Self::slot(*lease) &&
+                        !old(self).slots().contains_key(Self::slot(file)) && Self::description(file) != Self::description(*lease) &&
+                        Self::identity(file) == Self::identity(*lease) && !final(self).locked(file) &&
+                        final(self).slots() == old(self).slots().insert(Self::slot(file),
+                            crate::inheritance::Descriptor{description:Self::description(file),close_on_exec:true}),
+                    Err(_) => final(self).slots() == old(self).slots(),
+                },
         }
-        fn opened_identity(&mut self) -> (r: Result<FileIdentity,Self::Error>) {
-            requires old(self).observation() == Observation::Lock(Ok(true)), old(self).locked(),
-            ensures final(self).description() == old(self).description(), final(self).identity() == old(self).identity(),
-                final(self).locked(), final(self).observation() == Observation::Open(r),
-                r is Ok ==> r == Ok(final(self).identity()),
+        fn relinquish(&mut self, lease: Self::Handle) -> (r: ()) {
+            requires old(self).ready(), old(self).owns(lease), old(self).phase() is Reopened,
+                old(self).phase()->Reopened_0 == lease,
+                match old(self).phase()->Reopened_1 {
+                    Ok(file) => old(self).owns(file) && !old(self).locked(file) && Self::slot(file) != Self::slot(lease) &&
+                        Self::description(file) != Self::description(lease) && Self::identity(file) == Self::identity(lease),
+                    Err(_) => true,
+                },
+            ensures final(self).coordinate() == old(self).coordinate(),
+                final(self).slots() == old(self).slots().remove(Self::slot(lease)), !final(self).owns(lease),
+                match old(self).phase()->Reopened_1 {
+                    Ok(file) => final(self).cleaning(file) && !final(self).locked(file) &&
+                        final(self).phase() == LeasePhase::Cleaning(lease,file,Observation::Ready),
+                    Err(e) => final(self).phase() == LeasePhase::Finished(lease,Err(e)),
+                },
         }
-        fn path_identity(&mut self) -> (r: Result<Option<FileIdentity>,Self::Error>) {
-            requires old(self).observation() == Observation::Open(Ok(old(self).identity())), old(self).locked(),
-            ensures final(self).description() == old(self).description(), final(self).identity() == old(self).identity(), final(self).locked(),
-                final(self).observation() matches Observation::Path(answer,tree) && answer == r &&
-                    (r == Ok(Some(final(self).identity())) ==> tree is Some && final(self).bound()),
+        fn try_lock(&mut self, file: &Self::Handle) -> (r: Result<bool,Self::Error>) {
+            requires old(self).cleaning(*file), old(self).phase()->Cleaning_2 is Ready, !old(self).locked(*file),
+            ensures final(self).coordinate() == old(self).coordinate(), final(self).slots() == old(self).slots(),
+                final(self).cleaning(*file), final(self).locked(*file) == (r == Ok(true)),
+                final(self).phase() == LeasePhase::Cleaning(old(self).phase()->Cleaning_0,*file,Observation::Lock(r)),
         }
-        // The successful lookup remains current under the stable-binding assumption.
-        fn remove(&mut self) -> (r: Result<(),Self::Error>) {
-            requires old(self).locked(), old(self).bound(),
-                old(self).observation() matches Observation::Path(Ok(Some(id)),Some(_)) && id == old(self).identity(),
-            ensures final(self).description() == old(self).description(), final(self).identity() == old(self).identity(), final(self).locked(),
-                final(self).observation() matches Observation::Remove(target,reply,before,after) &&
-                    target == old(self).identity() && reply == r && before == old(self).observation()->Path_1->Some_0 &&
-                    pruned(before,after,r),
+        fn opened_identity(&mut self, file: &Self::Handle) -> (r: Result<FileIdentity,Self::Error>) {
+            requires old(self).cleaning(*file), old(self).locked(*file), old(self).phase()->Cleaning_2 == Observation::Lock(Ok(true)),
+            ensures final(self).coordinate() == old(self).coordinate(), final(self).slots() == old(self).slots(),
+                final(self).cleaning(*file), final(self).locked(*file), r is Ok ==> r == Ok(Self::identity(*file)),
+                final(self).phase() == LeasePhase::Cleaning(old(self).phase()->Cleaning_0,*file,Observation::Open(r)),
         }
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).observation() is Ready, !old(io).locked(),
-        handoff.phase() == LeasePhase::Released(old(io).identity(),Ok(())),
-    ensures final(io).description() == old(io).description(), final(io).identity() == old(io).identity(), released(*final(io),r),
-))]
-fn cleanup<R: Reopen>(
-    io: &mut R::Directory,
-    #[cfg(verus_keep_ghost)] handoff: &R,
-) -> ScratchRelease<<R::Directory as Cleanup>::Error> {
-    match io.try_lock() {
-        Err(e) => return ScratchRelease::Unexamined(e),
-        Ok(false) => return ScratchRelease::InUse,
-        Ok(true) => {}
-    }
-    let opened = match io.opened_identity() {
-        Err(e) => return ScratchRelease::Unexamined(e),
-        Ok(id) => id,
-    };
-    match io.path_identity() {
-        Err(e) => ScratchRelease::Unexamined(e),
-        Ok(id) if id == Some(opened) => match io.remove() {
-            Ok(()) => ScratchRelease::Removed,
-            Err(e) => ScratchRelease::RemovalFailed(e),
-        },
-        Ok(_) => ScratchRelease::Detached,
-    }
-}
-
-verus! {
-    pub(super) enum LeasePhase<E> {
-        Held,
-        Reopened(FileIdentity, Result<(),E>),
-        Released(FileIdentity, Result<(),E>),
-    }
-}
-
-proof_trait! {
-    trait Reopen {
-        spec {
-            spec fn identity(lease: Self::Lease) -> FileIdentity;
-            spec fn description(lease:Self::Lease) -> int;
-            spec fn owns(&self, lease:Self::Lease) -> bool;
-            spec fn phase(&self) -> LeasePhase<<Self::Directory as Cleanup>::Error>;
+        fn path_identity(&mut self, file: &Self::Handle) -> (r: Result<Option<FileIdentity>,Self::Error>) {
+            requires old(self).cleaning(*file), old(self).locked(*file),
+                old(self).phase()->Cleaning_2 == Observation::Open(Ok(Self::identity(*file))),
+            ensures final(self).coordinate() == old(self).coordinate(), final(self).slots() == old(self).slots(),
+                final(self).cleaning(*file), final(self).locked(*file),
+                final(self).phase() matches LeasePhase::Cleaning(owner,reopened,Observation::Path(answer,tree)) &&
+                    owner == old(self).phase()->Cleaning_0 && reopened == *file && answer == r &&
+                    (r == Ok(Some(Self::identity(*file))) ==> tree is Some),
         }
-        type Lease;
-        type Directory: Cleanup;
-
-        fn independent(&mut self, lease: &Self::Lease) -> (r: Result<Self::Directory,<Self::Directory as Cleanup>::Error>) {
-            requires old(self).phase() is Held, old(self).owns(*lease),
-            ensures final(self).owns(*lease), final(self).phase() == LeasePhase::Reopened(Self::identity(*lease),match r {Ok(_) => Ok(()), Err(e) => Err(e)}),
-                r matches Ok(d) ==> d.description() != Self::description(*lease) && d.identity() == Self::identity(*lease) && d.observation() is Ready && !d.locked(),
+        fn remove(self, file: &Self::Handle) -> (r: (Self,Result<(),Self::Error>)) {
+            requires self.cleaning(*file), self.locked(*file),
+                self.phase()->Cleaning_2 matches Observation::Path(Ok(Some(id)),Some(_)) && id == Self::identity(*file),
+            ensures r.0.coordinate() == self.coordinate(), r.0.slots() == self.slots(),
+                r.0.cleaning(*file), r.0.locked(*file),
+                r.0.phase() matches LeasePhase::Cleaning(owner,reopened,Observation::Remove(id,reply,before,after)) &&
+                    owner == self.phase()->Cleaning_0 && reopened == *file && id == Self::identity(*file) &&
+                    reply == r.1 && before == self.phase()->Cleaning_2->Path_1->Some_0 && pruned(before,after,reply),
         }
-        fn relinquish(&mut self, lease: Self::Lease) -> (r: ()) {
-            requires old(self).owns(lease), old(self).phase() matches LeasePhase::Reopened(id, _) && id == Self::identity(lease),
-            ensures !final(self).owns(lease), final(self).phase() == LeasePhase::Released(Self::identity(lease),old(self).phase()->Reopened_1),
+        fn retire(&mut self, file: Self::Handle) -> (r: ()) {
+            requires old(self).cleaning(file),
+            ensures final(self).coordinate() == old(self).coordinate(),
+                final(self).slots() == old(self).slots().remove(Self::slot(file)), !final(self).owns(file),
+                !final(self).owns(old(self).phase()->Cleaning_0),
+                final(self).phase() == LeasePhase::Finished(old(self).phase()->Cleaning_0,Ok((file,old(self).phase()->Cleaning_2))),
         }
     }
 }
 
 verus! {
-    pub(super) open spec fn consumed<R:Reopen>(state:R, lease:R::Lease, r:ScratchRelease<<R::Directory as Cleanup>::Error>) -> bool {
-        !state.owns(lease) && match state.phase() {
-            LeasePhase::Released(id,Err(e)) => id == R::identity(lease) && r == ScratchRelease::Unexamined(e),
-            LeasePhase::Released(id,Ok(())) => id == R::identity(lease) &&
-                exists|d:R::Directory| d.description() != R::description(lease) && d.identity() == id && #[trigger] released(d,r),
+    pub(super) open spec fn consumed<R:Release>(state:R, lease:R::Handle, report:ScratchRelease<R::Error>) -> bool {
+        &&& !state.owns(lease)
+        &&& match state.phase() {
+            LeasePhase::Finished(owner,Err(e)) => owner == lease && report == ScratchRelease::Unexamined(e),
+            LeasePhase::Finished(owner,Ok((file,observed))) => owner == lease &&
+                !state.owns(file) && R::description(file) != R::description(lease) &&
+                R::identity(file) == R::identity(lease) && outcome(R::identity(file),observed,report),
             _ => false,
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).phase() is Held, old(io).owns(lease),
-    ensures consumed(*final(io),lease,r),
+    requires io.cleaning(*file), io.phase()->Cleaning_2 is Ready, !io.locked(*file),
+    ensures r.0.coordinate() == io.coordinate(), r.0.slots() == io.slots(),
+        r.0.cleaning(*file), r.0.phase()->Cleaning_0 == io.phase()->Cleaning_0,
+        outcome(R::identity(*file),r.0.phase()->Cleaning_2,r.1),
 ))]
-pub(super) fn release<R: Reopen>(
-    io: &mut R,
-    lease: R::Lease,
-) -> ScratchRelease<<R::Directory as Cleanup>::Error> {
+fn cleanup<R: Release>(mut io: R, file: &R::Handle) -> (R, ScratchRelease<R::Error>) {
+    match io.try_lock(file) {
+        Err(e) => return (io, ScratchRelease::Unexamined(e)),
+        Ok(false) => return (io, ScratchRelease::InUse),
+        Ok(true) => {}
+    }
+    let opened = match io.opened_identity(file) {
+        Err(e) => return (io, ScratchRelease::Unexamined(e)),
+        Ok(id) => id,
+    };
+    match io.path_identity(file) {
+        Err(e) => (io, ScratchRelease::Unexamined(e)),
+        Ok(id) if id == Some(opened) => {
+            let (io, reply) = io.remove(file);
+            let report = match reply {
+                Ok(()) => ScratchRelease::Removed,
+                Err(e) => ScratchRelease::RemovalFailed(e),
+            };
+            (io, report)
+        }
+        Ok(_) => (io, ScratchRelease::Detached),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires io.ready(), io.phase() is Held, io.owns(lease),
+    ensures r.0.coordinate() == io.coordinate(), consumed(r.0,lease,r.1),
+        r.0.slots() == io.slots().remove(R::slot(lease)),
+))]
+fn release<R: Release>(mut io: R, lease: R::Handle) -> (R, ScratchRelease<R::Error>) {
     let independent = io.independent(&lease);
     io.relinquish(lease);
     match independent {
-        Ok(mut directory) => cleanup::<R>(
-            &mut directory,
-            #[cfg(verus_keep_ghost)]
-            io,
-        ),
-        Err(e) => ScratchRelease::Unexamined(e),
+        Ok(file) => {
+            let (mut io, report) = cleanup(io, &file);
+            io.retire(file);
+            (io, report)
+        }
+        Err(e) => (io, ScratchRelease::Unexamined(e)),
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires *old(slot) matches Some(lease) ==> old(io).phase() is Held && old(io).owns(lease),
-    ensures *final(slot) is None, match *old(slot) {
-        Some(lease) => r matches Some(report) && consumed(*final(io),lease,report),
-        None => r is None && *final(io) == *old(io),
+    requires *old(slot) matches Some(lease) ==> io.ready() && io.phase() is Held && io.owns(lease),
+    ensures *final(slot) is None, r.0.coordinate() == io.coordinate(), match *old(slot) {
+        Some(lease) => r.1 matches Some(report) && consumed(r.0,lease,report) &&
+            r.0.slots() == io.slots().remove(R::slot(lease)),
+        None => r.1 is None && r.0 == io,
     },
 ))]
-pub(super) fn release_owned<R: Reopen>(
-    io: &mut R,
-    slot: &mut Option<R::Lease>,
-) -> Option<ScratchRelease<<R::Directory as Cleanup>::Error>> {
-    let lease = slot.take()?;
-    Some(release(io, lease))
+pub(super) fn release_owned<R: Release>(
+    io: R,
+    slot: &mut Option<R::Handle>,
+) -> (R, Option<ScratchRelease<R::Error>>) {
+    let Some(lease) = slot.take() else {
+        return (io, None);
+    };
+    let (io, report) = release(io, lease);
+    (io, Some(report))
 }
