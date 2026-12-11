@@ -537,10 +537,14 @@ impl FileDesc {
             else { Reply::PipeEnds(final(fds)@[0],final(fds)@[1]) })),
         pipe_effect(old(io),final(io),final(io).history().last().1),
 )]
-fn allocate_pipe<K: Linux>(io:&mut K, fds:&mut [i32;2], flags:i32) -> Result<(),K::Error> {
+fn allocate_pipe<K: Linux>(io: &mut K, fds: &mut [i32; 2], flags: i32) -> Result<(), K::Error> {
     proof_decl! { let ghost before = *io; }
     let target = io.open_target();
-    let opcode = if matches!(target.architecture(),Abi::Arm) { 59 } else { 293 };
+    let opcode = if matches!(target.architecture(), Abi::Arm) {
+        59
+    } else {
+        293
+    };
     proof! { io.descriptor_cut(); }
     let raw = match target {
         OpenTarget::Gnu(_) => include!(concat!(env!("NATIVE_PIPES"), "/gnu-pipe.rs")),
@@ -556,11 +560,11 @@ fn allocate_pipe<K: Linux>(io:&mut K, fds:&mut [i32;2], flags:i32) -> Result<(),
                 .insert(write,slots[write].descriptor));
         }
     }
-    let (value,error) = match target {
+    let (value, error) = match target {
         OpenTarget::Gnu(_) => gnu_return(raw),
         OpenTarget::Musl(_) => musl_return(raw),
     };
-    match cvt_open(value,error) {
+    match cvt_open(value, error) {
         Ok(_) => Ok(()),
         Err(error) => Err(io.from_raw_error(error)),
     }
@@ -571,9 +575,10 @@ fn allocate_pipe<K: Linux>(io:&mut K, fds:&mut [i32;2], flags:i32) -> Result<(),
     ensures r.slot == fd, r.writer == writer, r.object@ == io.pipe_history().allocated.last(),
         r.description@ == current_slots(io)[fd as u32].descriptor.description,
 )]
-fn pipe_endpoint<K: Linux>(io:&K, fd:i32, writer:bool) -> FileDesc {
+fn pipe_endpoint<K: Linux>(io: &K, fd: i32, writer: bool) -> FileDesc {
     FileDesc {
-        slot: fd, writer,
+        slot: fd,
+        writer,
         object: verus_exec_expr!(Ghost(io.pipe_history().allocated.last())),
         description: verus_exec_expr!(Ghost(current_slots(io)[fd as u32].descriptor.description)),
     }
