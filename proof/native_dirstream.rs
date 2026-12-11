@@ -5,7 +5,7 @@ use vstd::prelude::*;
 
 verus! {
 
-const EINTR: i32 = 4;
+pub(super) const EINTR: i32 = 4;
 
 enum Action {
     CloseRaw(u32),
@@ -39,7 +39,7 @@ fn adopt(dir_fd: u32, ptr: Result<(), i32>) -> (r: Result<u32, i32>)
     include!(concat!(env!("NATIVE_DIRSTREAM"), "/adopt.rs"))
 }
 
-fn close_continues(r: i32, errno: i32) -> (yes: bool)
+pub(super) fn close_continues(r: i32, errno: i32) -> (yes: bool)
     ensures yes == (r == 0 || errno == EINTR),
 { include!(concat!(env!("NATIVE_DIRSTREAM"), "/close.rs")) }
 

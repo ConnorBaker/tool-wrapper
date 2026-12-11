@@ -141,7 +141,7 @@ verus! {
 
     struct DirectoryFacts {
         root:Seq<u8>, context:prepare::DirectoryContext,
-        marker:prepare::Marker, contents:prepare::Contents, remaining:nat, created:Option<u32>,
+        marker:prepare::Marker, contents:prepare::Contents, remaining:nat, created:Option<u32>, cursor:u32,
     }
     trait DirectoryState {
         spec fn facts(&self)->DirectoryFacts;
@@ -213,12 +213,63 @@ verus! {
                 };
     }
 
+    struct ProcDirectory {
+        candidate:u32, context:prepare::DirectoryContext, table:DescriptorTable,
+    }
+
     trait ReadDirectory: Utf8 {
         type Stream:Stream+EntryStatus+Mutate;
         spec fn request(&self)->(Seq<u8>,Result<(),i32>);
-        fn read_dir(&mut self,path:&[u8],Ghost(context):Ghost<prepare::DirectoryContext>)->(r:Result<Self::Stream,i32>)
+        spec fn stream(&self)->Option<u32>;
+        spec fn retired(&self)->Seq<u32>;
+
+        fn opendir(&mut self,path:&[u8],Ghost(scope):Ghost<ProcDirectory>)->(r:Result<Self::Stream,i32>)
+            requires old(self).stream() is None, scope.table.contains_key(scope.candidate),
+                crate::staged::names_slot(path@,scope.candidate),
             ensures final(self).request()==(path@,match r {Ok(_)=>Ok(()),Err(e)=>Err(e)}),
-                r matches Ok(stream) ==> stream.facts().root==path@ && stream.facts().context==context && stream.facts().created is None;
+                final(self).retired()==old(self).retired(),
+                match r {
+                    Ok(stream)=>{
+                        let world=stream.facts();
+                        &&& world.root==path@ && world.context==scope.context && world.created is None
+                        &&& final(self).stream()==Some(world.cursor) && !scope.table.contains_key(world.cursor)
+                    },
+                    Err(_)=>final(self).stream() is None,
+                };
+
+        // The returning branch of Rust's DirStream destructor admits zero or
+        // EINTR. Native error and panic classification is shared with the
+        // recursive directory-stream proof.
+        fn closedir_returning(&mut self,stream:Self::Stream)->(reply:(i32,i32))
+            requires old(self).stream()==Some(stream.facts().cursor),
+            ensures final(self).stream() is None, final(self).retired()==old(self).retired().push(stream.facts().cursor),
+                reply.0==0 || reply.1==crate::native_dirstream::EINTR;
+    }
+
+    fn read_dir<K:ReadDirectory>(io:&mut K,path:&[u8],scope:Ghost<ProcDirectory>)->(r:Result<K::Stream,i32>)
+        requires old(io).stream() is None, scope@.table.contains_key(scope@.candidate),
+            crate::staged::names_slot(path@,scope@.candidate),
+        ensures final(io).request()==(path@,match r {Ok(_)=>Ok(()),Err(e)=>Err(e)}),
+            final(io).retired()==old(io).retired(),
+            match r {
+                Ok(stream)=>{
+                    let world=stream.facts();
+                    &&& world.root==path@ && world.context==scope@.context && world.created is None
+                    &&& final(io).stream()==Some(world.cursor) && !scope@.table.contains_key(world.cursor)
+                },
+                Err(_)=>final(io).stream() is None,
+            },
+    {
+        include!(concat!(env!("RUST_SCRATCH"),"/std_read_dir.rs"))
+    }
+
+    fn finish_entries<K:ReadDirectory>(io:&mut K,list:DirectoryEntries<K::Stream>)
+        requires old(io).stream()==Some(list.cursor()),
+        ensures final(io).stream() is None, final(io).retired()==old(io).retired().push(list.cursor()),
+    {
+        let (raw,errno)=io.closedir_returning(list.entries);
+        let continues=crate::native_dirstream::close_continues(raw,errno);
+        assert(continues);
     }
 
     struct CursorKey { raw:Key, parent:Ghost<FileIdentity> }
@@ -228,18 +279,21 @@ verus! {
         removals:Ghost<Seq<prepare::Removal<Error>>>,
     }
 
-    fn entries<K:ReadDirectory,F:Slot>(io:&mut K,dir:&F,owner:u32,marker:&[u8])
+    fn entries<K:ReadDirectory,F:Slot>(io:&mut K,dir:&F,owner:u32,marker:&[u8],Ghost(table):Ghost<DescriptorTable>)
         ->(r:Result<DirectoryEntries<K::Stream>,i32>)
-        requires prepare::component(marker@),
+        requires prepare::component(marker@), old(io).stream() is None, table.contains_key(dir.slot()),
         ensures crate::staged::names_slot(final(io).request().0,dir.slot()),
+            final(io).retired()==old(io).retired(),
+            final(io).stream()==match r {Ok(list)=>Some(list.cursor()),Err(_)=>None},
             match r {
-                Ok(list)=>final(io).request().1==Ok(()) && list.connected() && list.failed() is None &&
+                Ok(list)=>final(io).request().1==Ok(()) && !table.contains_key(list.cursor()) && list.connected() && list.failed() is None &&
                     list@.context.directory==dir.identity() && list@.context.owner==owner &&
                     list@.context.marker_name==marker@ && list@.selected is None && list@.removals.len()==0,
                 Err(e)=>final(io).request().1==Err(e),
             },
     {
-        let context=Ghost(prepare::DirectoryContext{directory:dir.identity(),owner,marker_name:marker@});
+        let scope=Ghost(ProcDirectory{candidate:dir.slot(),table,
+            context:prepare::DirectoryContext{directory:dir.identity(),owner,marker_name:marker@}});
         let slot=Ghost(dir.slot());
         let selected=Ghost(None);
         let failed=Ghost(None);
@@ -442,6 +496,7 @@ verus! {
         closed spec fn parent(key:CursorKey)->FileIdentity {key.parent@}
         closed spec fn name(key:CursorKey)->Seq<u8> {key.raw.name@}
         closed spec fn failed(&self)->Option<Error> {self.failed@}
+        closed spec fn cursor(&self)->u32 {self.entries.facts().cursor}
 
         fn inspect(&mut self,name:&[u8])->Result<Option<prepare::MarkerFile>,Error> {
             let answer=match inspect(&mut self.entries,&self.directory,name) {
@@ -603,6 +658,7 @@ verus! {
             if self.candidate@.held {self.candidate@.owner} else {None}
         }
         closed spec fn candidate(&self)->Option<K::File> {self.candidate@.owner}
+        closed spec fn listing_slot(&self)->Option<u32> {self.listing.stream()}
         closed spec fn binding(&self)->Option<FileIdentity> {self.candidate@.binding}
         closed spec fn initial_contents(&self,dir:K::File)->prepare::Contents {self.candidate@.contents}
         closed spec fn attempts(&self)->nat {self.mkdir.attempts()}
@@ -658,13 +714,17 @@ verus! {
         }
 
         fn entries(&mut self,dir:&K::File,owner:u32,marker:&[u8])->Result<DirectoryEntries<R::Stream>,Error> {
-            let result=match entries(&mut self.listing,dir,owner,marker) {
+            let result=match entries(&mut self.listing,dir,owner,marker,Ghost(self.path.1.table())) {
                 Ok(entries)=>Ok(entries),Err(e)=>Err(Error::Os(e)),
             };
             proof {
                 if let Ok(list)=&result {self.candidate=Ghost(Candidate{contents:list@.contents,..self.candidate@});}
             }
             result
+        }
+
+        fn finish_entries(&mut self,list:DirectoryEntries<R::Stream>) {
+            include!(concat!(env!("RUST_SCRATCH"),"/finish_entries.rs"));
         }
     }
 
@@ -677,8 +737,8 @@ verus! {
         NativeScratch<K,M,S,C,B,R> where K::File:Slot {
         fn acquire_with_marker<U:Credentials>(&mut self,uid:&U,marker:&[u8])
             ->(r:Result<ScratchDirectory<K::File>,ScratchAcquireError<Error>>)
-            requires old(self).consistent(), old(self).fresh(), old(self).candidate() is None,
-            ensures final(self).consistent(), final(self).original()==old(self).path.0@,
+            requires old(self).consistent(), old(self).fresh(), old(self).candidate() is None, old(self).listing_slot() is None,
+            ensures final(self).consistent(), final(self).original()==old(self).path.0@, final(self).listing_slot() is None,
                 acquire::retained::<Self>(old(self).descriptors(),final(self).descriptors(),final(self).candidate()),
                 match r {
                     Ok(dir)=>dir.path@==final(self).spelling() && dir.lease is Some &&
@@ -694,8 +754,8 @@ verus! {
 
         fn acquire<U:Credentials>(&mut self,uid:&U)
             ->(r:Result<ScratchDirectory<K::File>,ScratchAcquireError<Error>>)
-            requires old(self).consistent(), old(self).fresh(), old(self).candidate() is None,
-            ensures final(self).consistent(), final(self).original()==old(self).path.0@,
+            requires old(self).consistent(), old(self).fresh(), old(self).candidate() is None, old(self).listing_slot() is None,
+            ensures final(self).consistent(), final(self).original()==old(self).path.0@, final(self).listing_slot() is None,
                 acquire::retained::<Self>(old(self).descriptors(),final(self).descriptors(),final(self).candidate()),
                 match r {
                     Ok(dir)=>dir.path@==final(self).spelling() && dir.lease is Some &&

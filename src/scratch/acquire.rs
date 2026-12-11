@@ -100,6 +100,7 @@ proof_trait! {
             spec fn admission(&self) -> Seq<Check<Self::Handle,Self::Error>>;
             spec fn locked(&self) -> Option<Self::Handle>;
             spec fn candidate(&self) -> Option<Self::Handle>;
+            spec fn listing_slot(&self) -> Option<u32>;
             spec fn binding(&self) -> Option<FileIdentity>;
             spec fn initial_contents(&self, h: Self::Handle) -> prepare::Contents;
             // Number of opens remaining until a stable binding or a terminal error.
@@ -112,7 +113,7 @@ proof_trait! {
         fn anchor(&mut self) -> (r: Result<(),ScratchFailure<Self::Error>>) {
             requires old(self).consistent(), old(self).fresh(), !old(self).anchored(),
             ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).anchored() == (r is Ok), final(self).candidate() == old(self).candidate(),
-                final(self).descriptors()==old(self).descriptors(),
+                final(self).descriptors()==old(self).descriptors(), final(self).listing_slot()==old(self).listing_slot(),
                 r matches Err(e) ==> final(self).spelling() == old(self).spelling() && (e is InvalidDirectoryPath || e is Io),
         }
 
@@ -120,6 +121,7 @@ proof_trait! {
             requires old(self).consistent(), old(self).anchored(), old(self).candidate() is None,
             ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).anchored(), final(self).spelling()==old(self).spelling(), final(self).locked() is None,
                 final(self).candidate() == match result { Ok(h) => h, Err(_) => None },
+                final(self).listing_slot()==old(self).listing_slot(),
                 match final(self).candidate() {
                     None=>final(self).descriptors()==old(self).descriptors(),
                     Some(h)=> !old(self).descriptors().contains_key(Self::slot(h)) &&
@@ -136,12 +138,13 @@ proof_trait! {
                 final(self).attempts() == old(self).attempts(),
                 final(self).observed(h) == old(self).observed(h),
                 final(self).descriptors()==old(self).descriptors().remove(Self::slot(h)),
+                final(self).listing_slot()==old(self).listing_slot(),
         }
 
         fn metadata(&mut self, h: &Self::Handle) -> (result: Result<Directory, Self::Error>) {
             requires old(self).consistent(), old(self).candidate() == Some(*h),
             ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).admission()==old(self).admission().push(Check::Status(*h,result)),
-                final(self).descriptors()==old(self).descriptors(),
+                final(self).descriptors()==old(self).descriptors(), final(self).listing_slot()==old(self).listing_slot(),
                 result matches Ok(d) ==> d == final(self).observed(*h),
                 final(self).candidate() == old(self).candidate(), final(self).locked() == old(self).locked(),
                 final(self).anchored() == old(self).anchored(), final(self).spelling() == old(self).spelling(),
@@ -151,7 +154,7 @@ proof_trait! {
         fn lock(&mut self, h: &Self::Handle) -> (result: Result<(), Self::Error>) {
             requires old(self).consistent(), old(self).candidate()==Some(*h), old(self).locked() is None,
             ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).admission()==old(self).admission().push(Check::Lock(*h,result)),
-                final(self).descriptors()==old(self).descriptors(),
+                final(self).descriptors()==old(self).descriptors(), final(self).listing_slot()==old(self).listing_slot(),
                 final(self).anchored() == old(self).anchored(),
                 final(self).candidate() == old(self).candidate(),
                 final(self).spelling()==old(self).spelling(),
@@ -162,23 +165,34 @@ proof_trait! {
         fn path_identity(&mut self) -> (result: Result<Option<FileIdentity>, Self::Error>) {
             requires old(self).consistent(), old(self).locked() is Some,
             ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).locked()==old(self).locked(),
-                final(self).descriptors()==old(self).descriptors(), final(self).candidate()==old(self).candidate(), final(self).anchored()==old(self).anchored(),
+                final(self).descriptors()==old(self).descriptors(), final(self).listing_slot()==old(self).listing_slot(), final(self).candidate()==old(self).candidate(), final(self).anchored()==old(self).anchored(),
                 final(self).spelling()==old(self).spelling(), final(self).attempts()==old(self).attempts(),
                 final(self).observed(old(self).locked().unwrap())==old(self).observed(old(self).locked().unwrap()),
                 result matches Ok(binding) ==> binding == final(self).binding(),
         }
 
         fn entries(&mut self, h: &Self::Handle, owner: u32, marker: &[u8]) -> (result: Result<Self::Listing, Self::Error>) {
-            requires old(self).consistent(), old(self).locked() == Some(*h),
+            requires old(self).consistent(), old(self).locked() == Some(*h), old(self).listing_slot() is None,
                 old(self).binding() == Some(old(self).observed(*h).identity), old(self).observed(*h).uid == owner,
                 old(self).observed(*h).mode & 0o777 == 0o700, prepare::component(marker@),
             ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).locked()==old(self).locked(),
-                final(self).descriptors()==old(self).descriptors(), final(self).candidate()==old(self).candidate(), final(self).anchored()==old(self).anchored(),
+                final(self).descriptors()==old(self).descriptors(),
+                final(self).listing_slot()==match result {Ok(list)=>Some(list.cursor()),Err(_)=>None}, final(self).candidate()==old(self).candidate(), final(self).anchored()==old(self).anchored(),
                 final(self).spelling()==old(self).spelling(), final(self).attempts()==old(self).attempts(),
                 final(self).binding()==old(self).binding(), final(self).observed(*h)==old(self).observed(*h),
                 result matches Ok(list) ==> list.connected() && list.failed() is None && list@.context.directory == final(self).observed(*h).identity &&
                     list@.context.marker_name == marker@ && list@.context.owner == owner && list@.selected is None &&
                     list@.contents == final(self).initial_contents(*h) && list@.removals.len() == 0,
+        }
+
+        fn finish_entries(&mut self, list:Self::Listing) -> (r:()) {
+            requires old(self).consistent(), list.connected(), old(self).listing_slot()==Some(list.cursor()),
+            ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).listing_slot() is None,
+                final(self).descriptors()==old(self).descriptors(), final(self).candidate()==old(self).candidate(),
+                final(self).locked()==old(self).locked(), final(self).anchored()==old(self).anchored(),
+                final(self).spelling()==old(self).spelling(), final(self).attempts()==old(self).attempts(),
+                final(self).binding()==old(self).binding(),
+                old(self).candidate() matches Some(h) ==> final(self).observed(h)==old(self).observed(h),
         }
     }
 }
@@ -224,6 +238,7 @@ verus! {
     ensures final(io).consistent(), final(io).original()==old(io).original(), admitted(final(io).admission().skip(old(io).admission().len() as int),*dir,owner,r),
         final(io).anchored(), final(io).spelling()==old(io).spelling(), final(io).attempts() <= old(io).attempts(),
         final(io).candidate() == old(io).candidate(), final(io).descriptors()==old(io).descriptors(),
+        final(io).listing_slot()==old(io).listing_slot(),
         r matches Ok(d) ==> final(io).locked() == Some(*dir) && d == final(io).observed(*dir) && permitted(&d,owner),
         r == Err(ScratchFailure::UnsafeDirectory) ==> !permitted(&final(io).observed(*dir),owner),
 ))]
@@ -258,8 +273,9 @@ fn lock_private<A: Acquire>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(receipt)@ is None, old(io).candidate() is None, !old(io).anchored(), old(io).fresh(), old(io).consistent(),
+    requires old(receipt)@ is None, old(io).candidate() is None, old(io).listing_slot() is None, !old(io).anchored(), old(io).fresh(), old(io).consistent(),
     ensures final(io).consistent(), final(io).original()==old(io).original(), final(io).candidate() == match result { Ok(h) => Some(h), Err(_) => None },
+        final(io).listing_slot() is None,
         retained::<A>(old(io).descriptors(),final(io).descriptors(),final(io).candidate()),
         !final(io).anchored() ==> final(io).spelling()==old(io).spelling(),
         result matches Ok(h) ==> final(io).anchored() && final(io).locked() == Some(h) && prepare::component(marker@)
@@ -293,7 +309,7 @@ pub(super) fn acquire<A: Acquire>(
     io.anchor()?;
     #[cfg(verus_keep_ghost)]
     let anchored = verus_exec_expr!(Ghost(io.spelling()));
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant io.consistent(), io.original()==old(io).original(), io.descriptors()==old(io).descriptors(), io.anchored(), io.spelling()==anchored@, prepare::component(marker@), receipt@ is None, io.candidate() is None, decreases io.attempts()))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant io.consistent(), io.original()==old(io).original(), io.listing_slot() is None, io.descriptors()==old(io).descriptors(), io.anchored(), io.spelling()==anchored@, prepare::component(marker@), receipt@ is None, io.candidate() is None, decreases io.attempts()))]
     loop {
         let Some(dir) = io.open()? else {
             continue;
@@ -317,11 +333,11 @@ pub(super) fn acquire<A: Acquire>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).consistent(), old(io).anchored(), old(io).locked() is None, old(io).candidate() == Some(*dir),
+    requires old(io).consistent(), old(io).anchored(), old(io).locked() is None, old(io).candidate() == Some(*dir), old(io).listing_slot() is None,
         prepare::component(marker@), old(receipt)@ is None,
     ensures final(io).consistent(), final(io).original()==old(io).original(), final(io).anchored(), final(io).spelling() == old(io).spelling(),
         final(io).candidate() == Some(*dir), final(io).attempts() <= old(io).attempts(),
-        final(io).descriptors()==old(io).descriptors(),
+        final(io).descriptors()==old(io).descriptors(), final(io).listing_slot() is None,
         r == Ok(false) ==> final(receipt)@ is None,
         r == Ok(true) ==> final(io).locked() == Some(*dir)
             && final(io).binding() == Some(final(io).observed(*dir).identity)
@@ -355,6 +371,7 @@ fn prepare_candidate<A: Acquire>(
             initial: io.initial_contents(*dir), listing: entries@, result,
         }));
     }
+    io.finish_entries(entries);
     result?;
     Ok(true)
 }

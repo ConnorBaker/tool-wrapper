@@ -175,9 +175,22 @@ runCommand "rust-linux-scratch-lease" { } ''
   {
     echo '{'
     body '^    fn entries[(]' '^    }$' | sed \
-      's/PathBuf::from(descriptor_path(dir))/descriptor_path::<K>(dir.raw())/;s/fs::read_dir(\&directory)/io.read_dir(\&directory,context)/;s/^            directory,$/            directory, slot, selected, failed, removals,/'
+      's/PathBuf::from(descriptor_path(dir))/descriptor_path::<K>(dir.raw())/;s/fs::read_dir(\&directory)/read_dir(io,\&directory,scope)/;s/^            directory,$/            directory, slot, selected, failed, removals,/'
     echo '}'
   } > "$out/entries.rs"
+  grep -Fxq '    fs_imp::read_dir(path.as_ref()).map(ReadDir)' fs.rs
+  grep -Fxq '    imp::readdir(path)' sys/fs/mod.rs
+  test "$(sed -n '1846p' sys/fs/unix.rs)" = 'pub fn readdir(path: &Path) -> io::Result<ReadDir> {'
+  {
+    echo '{'
+    sed -n '1847,1850p;1853,1854p' sys/fs/unix.rs | sed \
+      -e 's/run_path_with_cstr(path, \&|p| unsafe { Ok(libc::opendir(p.as_ptr())) })?/io.opendir(path,scope)/' \
+      -e 's/if ptr.is_null()/if let Err(error)=ptr/' \
+      -e 's/Err(Error::last_os_error())/Err(error)/' \
+      -e 's/Ok(ReadDir::new(inner))/Ok(ptr.unwrap())/'
+    echo '}'
+  } > "$out/std_read_dir.rs"
+  body '^    fn finish_entries[(]' '^    }$' | sed 's/drop(list);/finish_entries(\&mut self.listing,list)/' > "$out/finish_entries.rs"
   cd ${staticRustLibSrc}/std/src
   test "$(sed -n '1010p' sys/fs/unix.rs)" = '        self.dir.root.join(self.file_name_os_str())'
   test "$(sed -n '1014p' sys/fs/unix.rs)" = '        self.file_name_os_str().to_os_string()'

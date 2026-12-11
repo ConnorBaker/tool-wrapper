@@ -270,6 +270,10 @@ impl acquire::Acquire for ScratchPath {
             directory,
         })
     }
+
+    fn finish_entries(&mut self, list: DirectoryEntries) {
+        drop(list);
+    }
 }
 
 struct ScratchLease<'a>(&'a Path);
@@ -362,6 +366,9 @@ mod tests {
                 marker: &[u8],
             ) -> io::Result<DirectoryEntries> {
                 self.0.entries(h, owner, marker)
+            }
+            fn finish_entries(&mut self, list: DirectoryEntries) {
+                self.0.finish_entries(list);
             }
         }
         let temp = tempfile::tempdir()?;

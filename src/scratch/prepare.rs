@@ -157,6 +157,7 @@ proof_trait! {
         spec {
             spec fn view(&self) -> Listing<Self::Error>;
             spec fn connected(&self) -> bool;
+            spec fn cursor(&self) -> u32;
             spec fn selected_key(&self, key:Self::Key) -> bool;
             spec fn parent(key: Self::Key) -> FileIdentity;
             spec fn name(key: Self::Key) -> Seq<u8>;
@@ -167,12 +168,12 @@ proof_trait! {
         type Error;
         fn inspect(&mut self, name: &[u8]) -> (r: Result<Option<MarkerFile>,Self::Error>) {
             requires old(self).connected(), old(self).failed() is None, name@ == old(self)@.context.marker_name,
-            ensures final(self).connected(), final(self)@ == old(self)@, final(self).failed() == r.err(),
+            ensures final(self).connected(), final(self).cursor()==old(self).cursor(), final(self)@ == old(self)@, final(self).failed() == r.err(),
                 r matches Ok(stat) ==> classification(stat, old(self)@.context.owner) == old(self)@.marker,
         }
         fn next(&mut self) -> (r: NextEntry<Self::Key, Self::Error>) {
             requires old(self).connected(), old(self).failed() is None, old(self)@.selected is None,
-            ensures final(self).connected(), final(self).failed() == r.err(), final(self)@ == (Listing { selected: final(self)@.selected, remaining: final(self)@.remaining, ..old(self)@ }),
+            ensures final(self).connected(), final(self).cursor()==old(self).cursor(), final(self).failed() == r.err(), final(self)@ == (Listing { selected: final(self)@.selected, remaining: final(self)@.remaining, ..old(self)@ }),
                 match r {
                     Err(_) => final(self)@.selected is None,
                     Ok(None) => final(self)@.selected is None && old(self)@.contents.dom().is_empty(),
@@ -189,15 +190,15 @@ proof_trait! {
         fn is_directory(&mut self, key: &Self::Key) -> (r: Result<bool,Self::Error>) {
             requires old(self).connected(), old(self).failed() is None, Self::parent(*key) == old(self)@.context.directory, old(self)@.contents.contains_key(Self::name(*key)),
                 old(self)@.selected == Some(Self::name(*key)), old(self).selected_key(*key),
-            ensures final(self).connected(), final(self).selected_key(*key), final(self)@ == old(self)@, final(self).failed() == r.err(), r matches Ok(b) ==> b == old(self)@.contents[Self::name(*key)].directory,
+            ensures final(self).connected(), final(self).cursor()==old(self).cursor(), final(self).selected_key(*key), final(self)@ == old(self)@, final(self).failed() == r.err(), r matches Ok(b) ==> b == old(self)@.contents[Self::name(*key)].directory,
         }
         fn remove(&mut self, key: Self::Key, recursive: bool) -> (r: Result<(),Self::Error>) {
             requires old(self).connected(), old(self).failed() is None, allowed(old(self)@, Self::parent(key), Self::name(key), recursive), old(self).selected_key(key),
-            ensures final(self).connected(), final(self).failed() == r.err(), removed(old(self)@, final(self)@, Self::parent(key), Self::name(key), recursive, r),
+            ensures final(self).connected(), final(self).cursor()==old(self).cursor(), final(self).failed() == r.err(), removed(old(self)@, final(self)@, Self::parent(key), Self::name(key), recursive, r),
         }
         fn create(&mut self, name: &[u8]) -> (r: Result<MarkerFile,Self::Error>) {
             requires old(self).connected(), old(self).failed() is None, name@ == old(self)@.context.marker_name, old(self)@.marker == Marker::Missing, old(self)@.contents.dom().is_empty(),
-            ensures final(self).connected(), final(self).failed() == r.err(), final(self)@.contents == old(self)@.contents, final(self)@.removals == old(self)@.removals,
+            ensures final(self).connected(), final(self).cursor()==old(self).cursor(), final(self).failed() == r.err(), final(self)@.contents == old(self)@.contents, final(self)@.removals == old(self)@.removals,
                 final(self)@.context == old(self)@.context,
                 r matches Ok(stat) ==> final(self)@.marker == classification(Some(stat),old(self)@.context.owner),
         }
@@ -207,7 +208,7 @@ proof_trait! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).connected(), old(io).failed() is None, old(io)@.context.owner == owner, old(io)@.selected is None, old(io)@.context.marker_name == marker@,
         component(marker@), old(io)@.removals.len() == 0,
-    ensures final(io).connected(), final(io).failed() == match r {Err(ScratchFailure::Io(e)) => Some(e), _ => None},
+    ensures final(io).connected(), final(io).cursor()==old(io).cursor(), final(io).failed() == match r {Err(ScratchFailure::Io(e)) => Some(e), _ => None},
         final(io)@.context == old(io)@.context,
         history(old(io)@.contents, final(io)@.contents, final(io)@.removals, old(io)@.context.directory, marker@),
         final(io)@.removals.len() > 0 && final(io)@.removals.last().result is Err
@@ -244,7 +245,7 @@ pub(super) fn prepare<A: Entries>(
         Marker::Valid =>
         {
             #[cfg_attr(verus_keep_ghost, verus_spec(
-                invariant io.connected(), io.failed() is None, old(io)@.marker == Marker::Valid, io@.marker == Marker::Valid,
+                invariant io.connected(), io.cursor()==old(io).cursor(), io.failed() is None, old(io)@.marker == Marker::Valid, io@.marker == Marker::Valid,
                     io@.contents.submap_of(old(io)@.contents), io@.selected is None, io@.context == old(io)@.context, marker@ == io@.context.marker_name,
                     history(old(io)@.contents, io@.contents, io@.removals, io@.context.directory, marker@),
                     io@.removals.len() > 0 ==> io@.removals.last().result is Ok,

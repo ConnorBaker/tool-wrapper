@@ -26,7 +26,7 @@ verus! {
 
     pub(super) open spec fn acquisition<A:Location>(initial:A,after:A,uid:u32,marker:Seq<u8>,raw:Record<A::Handle,A::Error>,
         prep:Option<acquire::Preparation<A::Error>>,public:Result<ScratchDirectory<A::Handle>,ScratchAcquireError<A::Error>>)->bool {
-        &&& after.consistent() && after.original()==initial.original()
+        &&& after.consistent() && after.original()==initial.original() && after.listing_slot() is None
         &&& after.candidate() == match raw {Ok(h)=>Some(h),Err(_)=>None}
         &&& acquire::retained::<A>(initial.descriptors(),after.descriptors(),after.candidate())
         &&& !after.anchored() ==> after.spelling()==initial.spelling()
@@ -44,7 +44,7 @@ verus! {
     impl<H> ScratchDirectory<H> {
         pub(super) fn acquire_with_marker<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<Option<acquire::Preparation<A::Error>>>,
             observed:&mut Ghost<Option<Record<H,A::Error>>>,marker:&[u8])->(r:Result<Self,ScratchAcquireError<A::Error>>)
-            requires old(receipt)@ is None, old(location).candidate() is None, !old(location).anchored(), old(location).consistent(), old(location).fresh(),
+            requires old(receipt)@ is None, old(location).candidate() is None, old(location).listing_slot() is None, !old(location).anchored(), old(location).consistent(), old(location).fresh(),
             ensures final(observed)@ matches Some(raw) && acquisition(*old(location),*final(location),uid.effective(),marker@,raw,final(receipt)@,r),
         {
             let result=include!(concat!(env!("RUST_SCRATCH"),"/public_request.rs"));
@@ -53,7 +53,7 @@ verus! {
         }
         pub(super) fn acquire<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<Option<acquire::Preparation<A::Error>>>,
             observed:&mut Ghost<Option<Record<H,A::Error>>>)->(r:Result<Self,ScratchAcquireError<A::Error>>)
-            requires old(receipt)@ is None, old(location).candidate() is None, !old(location).anchored(), old(location).consistent(), old(location).fresh(),
+            requires old(receipt)@ is None, old(location).candidate() is None, old(location).listing_slot() is None, !old(location).anchored(), old(location).consistent(), old(location).fresh(),
             ensures final(observed)@ matches Some(raw) && acquisition(*old(location),*final(location),uid.effective(),b".tool-wrapper"@,raw,final(receipt)@,r),
         {include!(concat!(env!("RUST_SCRATCH"),"/public_default.rs"))}
         fn path(&self)->(r:&Vec<u8>) ensures *r==self.path,
