@@ -123,7 +123,18 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   test "$(sed -n '1901p' ../../core/src/option.rs)" = '        mem::replace(self, None)'
   sed -n '220s/let _ = libc::close(self.fd.as_inner());/io.close(end.inner, true)/p' os/fd/owned.rs > "$out/close.rs"
 
-  sed 's/close(end.inner, true)/close_holder(owner)/' "$out/close.rs" > "$out/holder-drop.rs"
+  sed -n '218s/crate::sys::fs::debug_assert_fd_is_open(self.fd.as_inner());/check_open(io,fd)/p' \
+    os/fd/owned.rs > "$out/guard-owner-check.rs"
+  {
+    echo '{'
+    sed -n '967,971p' sys/fs/unix.rs | sed \
+      -e 's/core::ub_checks::check_library_ub()/io.library_ub_checks()/' \
+      -e 's/unsafe { libc::fcntl(fd, libc::F_GETFD) }/library_getfd(io,fd)/' \
+      -e 's/errno() == libc::EBADF/io.errno_word() == EBADF/' \
+      -e 's/rtabort!("IO Safety violation: owned file descriptor already closed");/proof! { assert(false); } unreachable!();/'
+    echo '}'
+  } > "$out/guard-ub-check.rs"
+
   sed 's/end.inner, true/owner, false/' "$out/close.rs" > "$out/scope-drop.rs"
 
   grep -Fxq '        Ok(Self(self.0.try_clone()?))' sys/fd/unix.rs
@@ -335,7 +346,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
       -e 's/super::invocation::descriptor_flags(\([^)]*\))/descriptor_flags(io,\1)/' \
       -e 's/io::Error::last_os_error()/io.last_error()/' \
       -e 's/error.raw_os_error() != Some(libc::EBADF)/io.error_number(\&error) != EBADF/' \
-      -e 's/open(c"\([^"]*\)", /open_root(io,slot,b"\1", /' \
+      -e 's/open(c"\([^"]*\)", /open_root(io,verus_exec_expr!(Ghost(before)),slot,b"\1", /' \
       -e 's/OFlags::PATH/PATH_FLAG/; s/OFlags::CLOEXEC/CLOEXEC_FLAG/; s/Mode::empty()/0/' \
       -e 's/drop(owner)/close_holder(io, owner)/' \
       -e 's/io::Error::other(CONFLICT)/io.conflict(CONFLICT)/'
@@ -368,7 +379,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     sed -n '/^    fn pid(/,/^    }/p' | sed '1d;$d' | \
     sed 's/Pid::from_child(\&self.handle).as_raw_pid()/pid(\&self.handle)/' > "$out/pid.rs"
 
-  for f in pipe stdio setup start spawn-success child close Stdin Stdout Stderr spawn adapter release-child admit pid reserve-stdio release-stdio holder-drop scope-drop child-fd dup-cvt dup-retry remap duplicate null-path null-options null-read null-write null-access null-create null-open null-constants null-retry open-cvt musl-open gnu-open gnu-open-return; do
+  for f in pipe stdio setup start spawn-success child close Stdin Stdout Stderr spawn adapter release-child admit pid reserve-stdio release-stdio guard-owner-check guard-ub-check scope-drop child-fd dup-cvt dup-retry remap duplicate null-path null-options null-read null-write null-access null-create null-open null-constants null-retry open-cvt musl-open gnu-open gnu-open-return; do
     test -s "$out/$f.rs"
   done
 ''

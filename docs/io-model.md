@@ -1446,6 +1446,13 @@ reply is the lowest free descriptor, bound to the kernel's resolution of
 `/` with close-on-exec set. The holder keeps that returned number and
 binding until it closes. This assumes a stable, exclusively mutated
 descriptor table during the guard.
+Each guard probe and reservation preserves earlier descriptor samples.
+Releasing a live placeholder removes only its owned slot and retains the
+close reply in the native history. If Rust library UB checks are active,
+the pinned destructor first probes that slot with `F_GETFD`. The kernel
+ignores the unspecified variadic word on that call. The live ownership
+premise excludes `EBADF` for the diagnostic, and the close can report a
+late error after consuming the slot.
 [Launch guard](../src/process/stdio.rs) ·
 [Linux descriptor flags](https://man7.org/linux/man-pages/man2/F_GETFD.2const.html) ·
 [Linux path handles](https://man7.org/linux/man-pages/man2/open.2.html)

@@ -361,6 +361,12 @@ closes and configured stdio closes. The optional Rust ownership probe is
 projected to the consuming close under the live-descriptor premise.
 Preserving samples from the actual builder return through the preceding
 native launch and supervision remains open.
+The standard descriptor guard now retains earlier samples through each
+pinned probe, placeholder allocation and destructor. Its returning close
+consumes only the admitted slot, after the optional Rust ownership probe.
+Probing a fixed slot or omitting the enabled diagnostic fails Verus. The
+remaining launch composition goes through Rust's stdio setup, the fork
+channel and supervision. [Descriptor guard](../proof/native_stdio_guard.rs)
 A cleanup lookup error returns directly. On success the proof selects
 the exact no-follow stat or statx reply supplying the returned metadata.
 The stable local lookup contract identifies the current binding and its

@@ -1297,7 +1297,7 @@ impl<K:Linux> Slots for Guarded<K> {
 
     closed spec fn table(&self) -> DescriptorTable { self.kernel.table() }
     closed spec fn phase(&self) -> Phase<Child,K::Error> { self.phase@ }
-    closed spec fn descriptor(owner: Holder) -> (u32,Descriptor) { (owner.slot,owner.descriptor@) }
+    closed spec fn descriptor(owner: Holder) -> (u32,Descriptor) { owner.identity() }
     closed spec fn peers(child: Child) -> DescriptorTable { bindings(child.parent_pipes().owners()) }
     closed spec fn admitted(command: &Command) -> bool { command.hooks@.len() > 0 }
     closed spec fn same_command(before: &Command, after: &Command) -> bool { before.unchanged_except_validation(after) }
