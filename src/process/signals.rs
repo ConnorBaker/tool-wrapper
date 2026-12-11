@@ -154,7 +154,9 @@ proof_trait! {
         spec {
             type Event;
             spec fn observations(&self) -> Seq<Self::Event>;
-            spec fn phase_at(&self, cut:int) -> Phase<Self::Mask, Self::Child, Self::Error>;
+            spec fn starting_phase(&self) -> Phase<Self::Mask, Self::Child, Self::Error>;
+            spec fn replay(start:Phase<Self::Mask,Self::Child,Self::Error>, events:Seq<Self::Event>)
+                -> Phase<Self::Mask,Self::Child,Self::Error>;
             spec fn phase(&self) -> Phase<Self::Mask, Self::Child, Self::Error>;
             // Effective mask bits, as interpreted by the calling thread's ABI.
             spec fn members(mask: Self::Mask) -> ISet<i32>;
@@ -168,8 +170,10 @@ proof_trait! {
 
         fn block(&mut self, watched: &Self::Mask) -> (result: Result<Self::Mask, Self::Error>) {
             requires old(self).phase() == Phase::Setup(*watched),
-            ensures observations_extend(old(self).observations(),final(self).observations(),old(self).phase(),
-                |i:int| old(self).phase_at(i), |i:int| final(self).phase_at(i), 1),
+            ensures old(self).observations().is_prefix_of(final(self).observations()),
+                final(self).observations().len() == old(self).observations().len() + 1,
+                final(self).starting_phase() == old(self).starting_phase(),
+                Self::replay(old(self).starting_phase(),old(self).observations()) == old(self).phase(),
                 final(self).phase() == match result {
                 Ok(mask) => Phase::Blocked(mask),
                 Err(error) => Phase::BlockFailed(error),
@@ -180,8 +184,10 @@ proof_trait! {
 
         fn default_child(&mut self) -> (result: Result<Self::Child, Self::Error>) {
             requires old(self).phase() is Blocked,
-            ensures observations_extend(old(self).observations(),final(self).observations(),old(self).phase(),
-                |i:int| old(self).phase_at(i), |i:int| final(self).phase_at(i), 1),
+            ensures old(self).observations().is_prefix_of(final(self).observations()),
+                final(self).observations().len() == old(self).observations().len() + 1,
+                final(self).starting_phase() == old(self).starting_phase(),
+                Self::replay(old(self).starting_phase(),old(self).observations()) == old(self).phase(),
                 final(self).phase() == match result {
                 Ok(child) => Phase::Ready(old(self).phase()->Blocked_0, child),
                 Err(error) => Phase::SetupFailed(old(self).phase()->Blocked_0, error),
@@ -193,8 +199,10 @@ proof_trait! {
 
         fn restore_child(&mut self, child: &Self::Child) -> (result: Result<(), Self::Error>) {
             requires old(self).phase() matches Phase::Ready(_, saved) && saved == *child,
-            ensures observations_extend(old(self).observations(),final(self).observations(),old(self).phase(),
-                |i:int| old(self).phase_at(i), |i:int| final(self).phase_at(i), 1),
+            ensures old(self).observations().is_prefix_of(final(self).observations()),
+                final(self).observations().len() == old(self).observations().len() + 1,
+                final(self).starting_phase() == old(self).starting_phase(),
+                Self::replay(old(self).starting_phase(),old(self).observations()) == old(self).phase(),
                 final(self).phase() == Phase::ChildRestoreAttempted(old(self).phase()->Ready_0, *child, result),
         }
 
@@ -203,8 +211,10 @@ proof_trait! {
                 Phase::SetupFailed(saved, _) | Phase::ChildRestoreAttempted(saved, _, _) => saved == *mask,
                 _ => false,
             },
-            ensures observations_extend(old(self).observations(),final(self).observations(),old(self).phase(),
-                |i:int| old(self).phase_at(i), |i:int| final(self).phase_at(i), 1),
+            ensures old(self).observations().is_prefix_of(final(self).observations()),
+                final(self).observations().len() == old(self).observations().len() + 1,
+                final(self).starting_phase() == old(self).starting_phase(),
+                Self::replay(old(self).starting_phase(),old(self).observations()) == old(self).phase(),
                 final(self).mask_change() matches Some(change) ==> change.after == Self::members(*mask),
                 final(self).mask_change() is Some <==> result is Ok,
                 final(self).phase() == match old(self).phase() {
@@ -217,18 +227,14 @@ proof_trait! {
 }
 
 verus! {
-    pub(super) open spec fn observations_extend<T,P>(prior:Seq<T>, seen:Seq<T>, phase:P,
-        earlier:spec_fn(int) -> P, later:spec_fn(int) -> P, count:nat,
-    ) -> bool {
-        &&& prior.is_prefix_of(seen)
-        &&& seen.len() == prior.len() + count
-        &&& later(prior.len() as int) == phase
-        &&& forall|i:int| 0 <= i <= prior.len() ==> #[trigger] later(i) == earlier(i)
+    pub(super) open spec fn phase_at<S: SignalIo>(io:&S, cut:int) -> Phase<S::Mask,S::Child,S::Error> {
+        S::replay(io.starting_phase(),io.observations().take(cut))
     }
 
-    pub(super) open spec fn extended<S: SignalIo + ?Sized>(before:&S, after:&S, count:nat) -> bool {
-        observations_extend(before.observations(),after.observations(),before.phase(),
-            |i:int| before.phase_at(i), |i:int| after.phase_at(i), count)
+    pub(super) open spec fn extended<S: SignalIo>(before:&S, after:&S, count:nat) -> bool {
+        &&& before.observations().is_prefix_of(after.observations())
+        &&& after.observations().len() == before.observations().len() + count
+        &&& after.starting_phase() == before.starting_phase()
     }
 
     pub(super) proof fn chain<S: SignalIo>(before:&S, cut:&S, after:&S, left:nat, right:nat)
@@ -236,7 +242,6 @@ verus! {
         ensures extended(before,after,left+right),
     {
         assert(after.observations().take(before.observations().len() as int) =~= before.observations());
-        assert(after.phase_at(before.observations().len() as int) == cut.phase_at(before.observations().len() as int));
     }
 
     pub(super) open spec fn restoration<M, A, E>(phase: Phase<M,A,E>, mask: M, action: A) -> Option<SignalRestoration<E>> {
@@ -279,7 +284,7 @@ type SetupResult<M, A, E> = Result<(M, A), (E, SignalRestoration<E>)>;
         Err((error, SignalRestoration::Rollback { mask })) =>
             extended(old(io),final(io),3) && (final(io).phase() matches Phase::RollbackAttempted(saved, original, rollback) &&
                 original == error && rollback == mask && mask_boundary(final(io), saved)
-                && final(io).phase_at((final(io).observations().len() - 1) as int) == Phase::SetupFailed(saved,error)),
+                && phase_at(final(io),(final(io).observations().len() - 1) as int) == Phase::SetupFailed(saved,error)),
         _ => false,
     },
 ))]
@@ -309,6 +314,7 @@ pub(super) fn block<S: SignalIo>(
     requires old(io).phase() == Phase::Ready(*mask, *child),
     ensures mask_boundary(final(io), *mask), restoration(final(io).phase(), *mask, *child) == Some(result),
         extended(old(io),final(io),2),
+        phase_at(final(io),old(io).observations().len() as int) == old(io).phase(),
 ))]
 pub(super) fn restore<S: SignalIo>(
     io: &mut S,

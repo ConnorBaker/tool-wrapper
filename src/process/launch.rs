@@ -32,6 +32,7 @@ impl<M, A> ChildSetup<M, A> {
         ensures signals::restoration(final(signals).phase(),self.saved().1,self.saved().2) == Some(r),
             r is Attempted, signals::mask_boundary(final(signals),self.saved().1),
         signals::extended(old(signals),final(signals),2),
+        signals::phase_at(final(signals),old(signals).observations().len() as int) == old(signals).phase(),
     ))]
     pub(super) fn restore<S: SignalIo<Mask = M, Child = A>>(
         &self,
@@ -251,13 +252,13 @@ verus! {
                 SignalRestoration::Unchanged => io.phase() == signals::Phase::BlockFailed(e),
                 SignalRestoration::Rollback { mask } => io.phase() matches signals::Phase::RollbackAttempted(saved, original, rollback)
                     && original == e && rollback == mask && signals::mask_boundary(io, saved)
-                    && io.phase_at((io.observations().len() - 1) as int) == signals::Phase::SetupFailed(saved,e),
+                    && signals::phase_at(io,(io.observations().len() - 1) as int) == signals::Phase::SetupFailed(saved,e),
                 _ => false,
             }
         } else {
             exists|mask:S::Mask, action:S::Child| #[trigger] signals::restoration(io.phase(), mask, action) == Some(r.restoration)
                 && signals::mask_boundary(io, mask)
-                && io.phase_at((io.observations().len() - 2) as int) == signals::Phase::Ready(mask,action)
+                && signals::phase_at(io,(io.observations().len() - 2) as int) == signals::Phase::Ready(mask,action)
         }
     }
 }

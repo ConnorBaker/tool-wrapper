@@ -308,25 +308,6 @@ spec fn replay(start: Stage, calls: Seq<Call>) -> Stage
 
 pub(super) struct LinuxSignalIo<K: Linux> { kernel: K, start: Ghost<Stage> }
 
-impl<K: Linux> LinuxSignalIo<K> {
-    proof fn preserve_calls(&self, before:&Self, prior:Seq<Call>)
-        requires prior == before.kernel.calls(), self.start@ == before.start@,
-            self.kernel.calls().drop_last() =~= prior,
-            self.kernel.calls().len() == prior.len() + 1,
-        ensures prior.is_prefix_of(self.kernel.calls()),
-            self.kernel.calls().take(prior.len() as int) == prior,
-            forall|i:int| 0 <= i <= prior.len() ==>
-                #[trigger] self.kernel.calls().take(i) == prior.take(i),
-    {
-        let log = self.kernel.calls();
-        assert(log.take(prior.len() as int) =~= prior);
-        assert forall|i:int| 0 <= i <= prior.len() implies
-            #[trigger] log.take(i) == prior.take(i) by {
-            assert(log.take(i) =~= prior.take(i));
-        }
-    }
-}
-
 impl<K: Linux> SignalIo for LinuxSignalIo<K> {
     type Mask = Mask;
     type Child = Action;
@@ -335,7 +316,8 @@ impl<K: Linux> SignalIo for LinuxSignalIo<K> {
     type Event = Call;
 
     closed spec fn observations(&self) -> Seq<Call> { self.kernel.calls() }
-    closed spec fn phase_at(&self, cut:int) -> Stage { replay(self.start@,self.kernel.calls().take(cut)) }
+    closed spec fn starting_phase(&self) -> Stage { self.start@ }
+    closed spec fn replay(start:Stage, events:Seq<Call>) -> Stage { replay(start,events) }
     closed spec fn phase(&self) -> Stage { replay(self.start@, self.kernel.calls()) }
     closed spec fn members(mask: Mask) -> ISet<i32> { effective(mask.members(),K::musl()) }
     closed spec fn child_observation(&self) -> (Mask, KernelAction) { self.kernel.child_observation() }
@@ -349,28 +331,28 @@ impl<K: Linux> SignalIo for LinuxSignalIo<K> {
     fn block(&mut self, watched: &Mask) -> Result<Mask, io::Error> {
         let ghost prior = self.kernel.calls();
         let r = block(&mut self.kernel, watched);
-        proof { self.preserve_calls(old(self), prior); }
+        proof { assert(self.kernel.calls().drop_last() =~= prior); }
         r
     }
 
     fn default_child(&mut self) -> Result<Action, io::Error> {
         let ghost prior = self.kernel.calls();
         let r = install(&mut self.kernel);
-        proof { self.preserve_calls(old(self), prior); }
+        proof { assert(self.kernel.calls().drop_last() =~= prior); }
         r
     }
 
     fn restore_child(&mut self, child: &Action) -> Result<(), io::Error> {
         let ghost prior = self.kernel.calls();
         let r = restore_child(&mut self.kernel, child);
-        proof { self.preserve_calls(old(self), prior); }
+        proof { assert(self.kernel.calls().drop_last() =~= prior); }
         r
     }
 
     fn restore_mask(&mut self, mask: &Mask) -> Result<(), io::Error> {
         let ghost prior = self.kernel.calls();
         let r = restore_mask(&mut self.kernel, mask);
-        proof { self.preserve_calls(old(self), prior); }
+        proof { assert(self.kernel.calls().drop_last() =~= prior); }
         r
     }
 }
