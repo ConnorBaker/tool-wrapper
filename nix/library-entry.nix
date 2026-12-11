@@ -1,0 +1,71 @@
+{ runCommand }:
+runCommand "library-wrapper-entry" { } ''
+  source=${../src/process/invocation.rs}
+  mkdir -p "$out"
+
+  # These wrapper modes share the pinned argument, readlink and diagnostic
+  # leaves with the packaged entry. Bind the public macro and the empty owner.
+  macros=${../src/lib.rs}
+  grep -Fxq '        $crate::wrap_tool!(@invoke $crate::process::Invocation::Launcher, $adapt)' "$macros"
+  grep -Fxq '        $crate::wrap_tool!(@invoke $crate::process::Invocation::Standalone($name), $adapt)' "$macros"
+  grep -Fxq '        $crate::wrap_tool!(@initialize $crate::process::wrapper_main($invocation, $adapt))' "$macros"
+  grep -Fxq '    io::Error::other("invalid installed wrapper name")' "$source"
+  grep -Fxq 'pub type InputFiles = staged::Owners<Arc<File>>;' ${../src/files.rs}
+  grep -Fxq '        Self(Vec::new())' ${../src/files/staged.rs}
+  emit() {
+    {
+      echo 'verus_exec_expr!({'
+      awk -v start="$1" 'index($0, start) == 1 {take = 1} take {print} take && /^    }$/ {exit}' "$source" |
+        sed '1,/'"$2"'/d;$d'
+      echo '})'
+    } > "$out/$3.rs"
+  }
+  emit '    fn new(' 'io::Result<Self> {' tool
+  # For single-line signatures, remove just the signature.
+  emit_line() {
+    {
+      echo 'verus_exec_expr!({'
+      awk -v start="$1" 'index($0, start) == 1 {take = 1; next} take && /^    }$/ {exit} take {print}' "$source"
+      echo '})'
+    } > "$out/$2.rs"
+  }
+  emit_line '    fn name(self)' name
+  emit_line '    fn resolve(' resolve
+  emit_line '    fn prepare(' prepare
+  emit_line '    fn invoke(' invoke
+  emit_line '    fn report(&mut self, error: io::Error)' report
+  {
+    echo 'verus_exec_expr!({'
+    awk '/^pub fn wrapper_main\(/ {take = 1} take && /^\) -> ExitCode \{/ {body = 1; next}
+         take && /^}$/ {exit} body {print}' "$source"
+    echo '})'
+  } > "$out/wrapper.rs"
+  {
+    echo 'verus_exec_expr!({'
+    awk '/^fn read_launcher\(/ {take = 1; next} take && /^}$/ {exit} take {print}' "$source"
+    echo '})'
+  } > "$out/launcher.rs"
+
+  sed -i 's/tool_names(\&executable,/tool_names(executable,/; s/name.map(str::as_bytes)/name/; s/OsStr::from_bytes(names.name).to_owned()/crate::exec_runtime::copy_word(names.name)/;
+    s/OsString::from_vec(names.argv0)/names.argv0/;
+    s/PathBuf::from(OsString::from_vec(names.installed))/names.installed/;
+    s/PathBuf::from(OsString::from_vec(names.vendor))/names.vendor/;
+    s/inputs: InputFiles::default()/inputs: Vec::new()/' "$out/tool.rs"
+  sed -i 's/original_arguments()/self.io.original()/; s/executable()/self.io.executable()/;
+    /let (argv0, args) =/a\
+    proof {\
+        let words = self.io.original_words();\
+        assert(args@ =~= if words.len() == 0 { words } else { words.skip(1) });\
+    }' "$out/resolve.rs"
+  sed -i 's/command_words::launcher::<PathBuf>/command_words::launcher::<P>/;
+    s/PathBuf::from(OsString::from_vec(parts.path))/P::from_word(parts.path)/;
+    s/||io::Error::other("expected an absolute launcher path")/bad_launcher/;
+    s/|| io::Error::other("expected an absolute launcher path")/bad_launcher/' "$out/launcher.rs"
+  sed -i 's/path.file_name()/path.basename()/;
+    s/OsStr::new(name)/name/; s/OsStr::new("tool")/b"tool"/;
+    s/report_startup(label, \&error)/self.io.report(label, error)/;
+    /self.io.report/i\
+    proof { assert(label@ == diagnostic_label(self.invocation,self.launcher)); }' "$out/report.rs"
+  sed -i 's/launcher: None,/launcher: None, io,/;
+    s/ExitCode::from(super::entry::run(\&mut startup, wrapper))/checked_run(startup, wrapper)/' "$out/wrapper.rs"
+''

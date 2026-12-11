@@ -16,7 +16,8 @@ FIELD = b"0           0     0     "
 EDITED = ARCHIVE[:24] + FIELD + ARCHIVE[48:]
 
 
-def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing", unlink_error=False):
+def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing", unlink_error=False,
+          interrupt_syncs=False):
     destination = root / "output"
     if initial == "existing":
         destination.write_bytes(b"previous")
@@ -33,6 +34,8 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
         observer += ["-e", f"inject={inject}:error={errno.errorcode[error]}"]
     if unlink_error:
         observer += ["-e", "inject=/^unlink:error=EPERM"]
+    if interrupt_syncs:
+        observer += ["-e", "inject=fsync:error=EINTR:when=1+2"]
     result = subprocess.run([*observer, shim, *args], cwd=root, capture_output=True, text=True,
                             env={**os.environ, "PRODUCER_EXIT": str(status),
                                  "CREATE_COMPETITOR": str(int(collision))}, timeout=10)
@@ -54,6 +57,14 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
              if line.startswith(f"wait4({child}, ") and line.endswith(f" = {child}")]
     effects = [(i, line) for i, line in enumerate(trace)
                if line.startswith(("pwrite64(", "fsync(", "fdatasync(", "rename"))]
+    if interrupt_syncs:
+        interrupts = [i for i, (_, call) in enumerate(effects)
+                      if call.startswith("fsync(") and " = -1 EINTR " in call]
+        assert len(interrupts) == 2, effects
+        for i in interrupts:
+            request = effects[i][1].split(" = ", 1)[0]
+            assert effects[i + 1][1] == f"{request} = 0", effects
+        effects = [call for i, call in enumerate(effects) if i not in interrupts]
     prep_error = inject and inject.startswith("fcntl:")
     edit_called = not (status or prep_error)
     write_error = inject == "pwrite64"
@@ -284,6 +295,7 @@ sys.exit(int(os.environ["PRODUCER_EXIT"]))
             check(root, shim, inject=commit_call)
         if wrapper == "cp":
             check(root, shim, inject="fsync")
+            check(root, shim, interrupt_syncs=True)
             check(root, shim, inject=commit_call)
             check(root, shim, inject="fsync:when=2")
             check(root, shim, initial="absent")

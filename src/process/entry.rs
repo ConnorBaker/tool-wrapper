@@ -35,30 +35,49 @@ verus! {
 
 proof_trait! {
     trait Startup<C> {
-        spec { spec fn events(&self) -> Seq<Event<Self::Launch, Self::Tool, C, Self::Error>>; }
+        spec {
+            type Frame;
+            spec fn ready(&self) -> bool;
+            #[verifier::prophetic]
+            spec fn callable(callback: C) -> bool;
+            #[verifier::prophetic]
+            spec fn called(callback: C, tool: Self::Tool, result: Result<i32,Self::Error>) -> bool;
+            spec fn frame(&self) -> Self::Frame;
+            spec fn events(&self) -> Seq<Event<Self::Launch, Self::Tool, C, Self::Error>>;
+        }
         type Launch;
         type Tool;
         type Error;
         fn resolve(&mut self) -> (r: Result<Self::Launch, Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Resolved(r)),
+            requires old(self).ready(), old(self).events().len() == 0,
+            ensures final(self).ready(), final(self).frame() == old(self).frame(), final(self).events() == old(self).events().push(Event::Resolved(r)),
         }
         fn prepare(&mut self, launch: Self::Launch) -> (r: Result<Self::Tool, Self::Error>) {
-            requires old(self).events().last() == Event::Resolved(Ok(launch)),
-            ensures final(self).events() == old(self).events().push(Event::Prepared(launch, r)),
+            requires old(self).ready(), old(self).events().len() == 1, old(self).events().last() == Event::Resolved(Ok(launch)),
+            ensures final(self).ready(), final(self).frame() == old(self).frame(), final(self).events() == old(self).events().push(Event::Prepared(launch, r)),
         }
         fn invoke(&mut self, callback: C, tool: Self::Tool) -> (r: Result<i32, Self::Error>) {
-            requires old(self).events().last() matches Event::Prepared(_, Ok(value)) && value == tool,
-            ensures final(self).events() == old(self).events().push(Event::Called(tool, callback, r)),
+            requires old(self).ready(), Self::callable(callback), old(self).events().len() == 2, old(self).events().last() matches Event::Prepared(_, Ok(value)) && value == tool,
+            ensures final(self).ready(), final(self).frame() == old(self).frame(), final(self).events() == old(self).events().push(Event::Called(tool, callback, r)),
+                Self::called(callback,tool,r),
         }
         fn report(&mut self, error: Self::Error) -> (r: ()) {
-            ensures final(self).events() == old(self).events().push(Event::Reported(error)),
+            requires old(self).ready(),
+                (old(self).events().len() == 1 && old(self).events().last() == Event::Resolved(Err(error)))
+                || (old(self).events().len() == 2 && (old(self).events().last() matches Event::Prepared(_, Err(e)) && e == error))
+                || (old(self).events().len() == 3 && (old(self).events().last() matches Event::Called(_, _, Err(e)) && e == error)),
+            ensures final(self).ready(), final(self).frame() == old(self).frame(), final(self).events() == old(self).events().push(Event::Reported(error)),
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(status =>
-    requires old(io).events().len() == 0,
-    ensures returned(final(io).events(), callback, status),
+    requires old(io).ready(), old(io).events().len() == 0, I::callable(callback),
+    ensures final(io).ready(), final(io).frame() == old(io).frame(), returned(final(io).events(), callback, status),
+        final(io).events().len() > 2 ==> match final(io).events()[2] {
+            Event::Called(tool,c,result) => I::called(c,tool,result),
+            _ => true,
+        },
 ))]
 pub(super) fn run<C, I: Startup<C>>(io: &mut I, callback: C) -> u8 {
     let result = match io.resolve() {

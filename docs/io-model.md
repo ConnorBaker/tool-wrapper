@@ -367,6 +367,15 @@ for a create-only reservation. The same file object's `sync_all` provides the
 final reply. Staging-directory cleanup takes place afterward.
 [Publication driver](../src/output/publication.rs) · [Unix adapter](../src/output.rs)
 
+Opening the publication directory submits the parent bytes and uses the
+descriptor returned by Linux. Directory open and both syncs repeat the
+same request on each returned `EINTR` and report the first other reply.
+Rename submits one request and reports its reply. The kernel determines
+which directory open identifies, whether rename changed the namespace,
+and when successful sync makes its changes durable. The proof assumes
+returning syscall attempts and the platform's file and directory sync
+guarantees. [Native syscall refinement](../proof/native_commit.rs)
+
 The domain distinguishes three possible histories for this invocation's
 artifact: it was never installed, it was installed with crash durability
 unconfirmed, or its installation was durable. The public report describes
@@ -544,7 +553,9 @@ fixed linked coordinates. On x86-64 the static PIE first applies its
 relative relocations at the Linux load bias and forwards the original
 stack pointer through `__dls2`. Verus derives the relocation writes for
 an arbitrary table of relative records and the `argv` and `envp`
-addresses from the original stack address and argument count. Libc
+addresses from the original stack address and argument count. The linked
+image supplies exactly one relative relocation for each initializer slot
+of the PIE. Each call target is the relocated word at that slot. Libc
 prepares TLS and stack protection before calling `_init` and visiting
 the linked initializer slots in ascending address order. Verus proves
 the call address, function identity and order for any valid aligned

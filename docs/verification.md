@@ -101,6 +101,7 @@ The flake runs Verus, Kani, and native tests. Its Kani gate requires every liste
 | Scratch lock ownership | Release reopens `.` relative to its live directory descriptor. Success yields the same inode and a fresh close-on-exec open file description. Release consumes its original descriptor once, including on reopen failure. Cleanup can probe only after that handoff. The pinned Unix exclusive nonblocking lock distinguishes contention from other errors. Reopening `..`, clearing `LOCK_NB`, or moving the probe before the close fails verification. A Linux fixture renames and rebinds the path while a duplicate still holds the lock. [Native refinement](../proof/scratch_lease.rs) · [Release and cleanup](../src/scratch/cleanup.rs) · [Linux fixtures](../src/scratch.rs) | The kernel supplies descriptor allocation, close and the conflicting holder at the instant of the probe. Other processes may acquire or release locks between calls. The local Linux open-file-description lock contract and stable path binding during recursive removal remain premises. [openat(2)](https://man7.org/linux/man-pages/man2/openat.2.html) · [flock(2)](https://man7.org/linux/man-pages/man2/flock.2.html) |
 | Scratch acquisition and preparation | The native adapter distinguishes a failed mkdir from a missing entry at open, preserves the requested directory flags and returns the new descriptor. The same handle supplies both owner/mode samples around the exclusive flock. The retained procfs slot supplies the listing root. The actual enumeration adapter delivers raw entry names, checks the directory type with the pinned Linux fallback, and chooses unlink or recursive removal for that entry. The verified removal step preserves sibling entries and accounts for a possible partial recursive removal. New markers undergo the same type, owner, link-count and size checks as existing markers. A failed status read after successful creation can leave the marker. Preparation stops at the first I/O error and retains its successful removal prefix. Dropping the fresh-marker check fails Verus and a native fixture. [Native requests, status and names](../proof/scratch_acquire.rs) · [Acquisition](../src/scratch/acquire.rs) · [Preparation](../src/scratch/prepare.rs) | Filesystem lookup, metadata, procfs descriptor resolution, raw directory iteration, exclusive creation and the effects of recursive removal remain primitive observations. The proof assumes cooperating lockers, stable enumeration and entry bindings during mutation, and disjoint subtrees. A Linux file-status reply can reflect concurrent metadata changes. |
 | Scratch recursive removal | The named release and pinned Linux traversal first inspect the named entry. A read error ends its level, including `ENOENT`. An `ENOENT` returned by a child action allows the parent to continue. Only exhaustion licenses the final parent-relative `AT_REMOVEDIR`. For finite nested calls, the proof derives the exact order, descriptor, raw name and reply of primitive removals. Every intermediate state preserves entries outside the target. Success leaves no reachable entry below or at the target. Failure can leave a partially removed subtree. A checked two-level example loses a file before a child iterator's I/O failure reaches the caller. Omitting that child's effects or returning it under the wrong parent descriptor fails verification. [Native release and per-level errors](../proof/scratch_remove.rs) · [Call composition and namespace effects](../proof/scratch_tree.rs) · [Pinned source binding](../nix/scratch-lease.nix) | Native observations supply C-representable paths, stable descriptor and entry bindings, component-valued Linux directory names, finite synchronous traversal, and the local effect of each unlink/rmdir. Under those premises a successful unlink, or `ENOENT` for its target, leaves that entry absent. The namespace is reachable through its parent directory. Concurrent rebinding, external namespace mutations, remote filesystems with different removal semantics, and exceptional stream destruction lie outside the state claim. |
+| Standalone scratch directory and identifier | `acquire` selects `.tool-wrapper`. Both constructors use the effective UID and return the same prepared, locked handle and path exposed by the public accessors. Invalid markers or failed anchoring retain the supplied spelling. Later failures carry the anchored spelling and original reason. The native anchor applies the pinned Unix absolute-path routine to the validated final component. The independent release port preserves the stored path bytes for its binding lookup and recursive removal. Explicit release returns its cleanup report and leaves its destructor silent. Automatic cleanup attempts one stderr diagnostic only for a failed removal, with the corresponding path and error. The acquisition error exposes its original I/O cause. For any number of byte fields, the public `StableId` methods produce the 16 lowercase hexadecimal digits of wrapping FNV-1a over every field, including its terminal NUL. A different default marker, a changed public rejection, or reporting the wrong cleanup case fails Verus. [Public contracts](../proof/scratch_public.rs) · [Path coordinates](../proof/path_coordinates.rs) · [Stable identifier](../src/scratch/stable_id.rs) | The kernel supplies the effective UID, cwd and filesystem replies. Rust supplies path debug escaping, operating-system error formatting and the stderr write outcome. A write can fail after a partial diagnostic. Automatic cleanup requires the destructor to run. FNV does not guarantee uniqueness and embedded NULs can give distinct field sequences the same input stream. |
 | ELF, archives and arithmetic | Verus checks admission, row coordinates, cache capacity and edit footprints. The exact-read and cache proofs carry the successful reservation's base and the selected displacement through the pinned typed borrow. Pinned NEON, SSE2 and AVX2 searches and atomic dispatch satisfy first-match semantics under the instruction, pointer and CPU observation contracts. [Arithmetic inventory](#index-and-arithmetic-safety) · [ELF admission](../proof/elf_wire_admission.rs) · [Search](../proof/archive_search.rs) | The proof uses Rust allocation and reference premises and the modeled Linux positioned-read outcomes. The thin layout checker and pinned object parser differ on some malformed size fields. [Native boundary matrix](#remaining-proof-obligations) |
 | Byte and argument values | Ordered edits denote exact splices. Normalization leaves no store-hash candidate, so applying it twice preserves the first result. Joining encoded path maps composes their lookup functions. [Client laws](../proof/lib.rs) · [Path rule composition](../src/path_prefix_map/remap.rs) · [Counterexamples](./event-audit.md#value-and-composition-laws) | Successful allocation, the callers’ intended span selections and each vendor’s interpretation remain premises. |
 | Startup, installer and consumers | The proof covers command assembly. Linux tests exercise the static shim, injected syscall failures, the installer’s atomic exchange, and both directory syncs. Tujob has a pinned GNU lexer comparison, and the packaged CUDA adapters have real vendor regressions for response separators and quoted environment flags. [Installer](../nix/tests/install-adjacent-wrapper.sh) · [Consumer results](./simplification.md#native-effects-and-the-two-consumers) | Startup through successful exec still relies on the runtime and kernel. Linux and the filesystem supply exchange and persistence semantics. The published consumer revisions and check results are recorded below. |
@@ -144,6 +145,24 @@ with the ordered protocol. The lookup and rename checks bound the basename to
 one byte and the source to an absolute one-byte component. Linux traces check
 the dependency calls on real paths. [Native adapter checks](../proof/native_publication.rs)
 · [Publication law](../src/output/publication.rs) · [Linux trace](../nix/tests/producer_effects.py)
+
+The native publication proof also checks the returning paths on both
+supported Linux ABIs for arbitrary admitted pathname bytes. The parent
+open uses `openat(AT_FDCWD, …)` on aarch64 and `open(…)` on x86-64,
+selects the architecture's read-only directory, nonblocking, close-on-exec
+and large-file flags, and adopts the returned descriptor into the file.
+Each interrupted open repeats the original operands. The rename chooses a single `renameat` or `renameat2(RENAME_NOREPLACE)` with
+the original source, destination descriptor and basename. Both syncs
+retain the supplied descriptor across retries and preserve the first
+non-interrupted reply through the pinned std and musl branches. The proof checks
+conversion of every admitted raw Linux result, including all error
+numbers from 1 through 4095. A native trace injects `EINTR` at the staged
+file and directory syncs and observes each retry on the same descriptor.
+Removing `O_DIRECTORY` or `RENAME_NOREPLACE`, or suppressing a sync error,
+fails verification. The proof assumes the Rustix raw backend, live handle
+and C-string contracts, and the kernel's returning observations and
+effects on the namespace and stable storage. [Native syscall refinement](../proof/native_commit.rs)
+· [Pinned branches](../nix/native-commit.nix) · [Producer fixture](../nix/tests/producer_effects.py)
 
 The direct adapter shares one output-entry conversion with staged publication.
 Kani checks the exact no-follow lookup, read/write nonblocking close-on-exec
@@ -225,6 +244,15 @@ operations assume valid nonoverlapping runtime and Linux entry storage.
 [Startup proof](../proof/rust_startup.rs) · [Pinned source](../nix/rust-startup.sh)
 · [Linked image](../nix/tests/linked-startup.rs)
 
+For the x86-64 position-independent image, the linked check identifies the
+unique relative relocation for each physical constructor slot. The composed
+entry derives that slot's address and value from the corresponding CRT
+write at the load bias, then runs the constructor loop on the resulting
+words in physical order. The capture target follows from the same relocation
+as the loaded slot. Mapping the image and applying those writes before the
+constructor loop rely on the checked CRT and loader frame.
+[Relocation writes](../proof/musl_startup.rs) · [Composed entry](../proof/exec_runtime.rs)
+
 Musl installs the original `envp` in its global environment cell. The
 linked gate checks that Rust's `environ` symbol and musl's `__environ`
 are that same cell and checks the store, load and kernel exec number in
@@ -238,6 +266,22 @@ environment map by using duplicate names, including repeated identical
 entries, malformed spelling, arbitrary bytes and a zero-length vector.
 [Environment proof](../proof/rust_environment.rs) · [Command setup](../proof/command_runtime.rs)
 · [Raw fixture](../nix/tests/inherited-environment.py)
+
+The returning library entry checks both invocation modes from the
+production startup, tool construction, callback and report bodies. Its trace
+preserves the original byte words, the launcher option split, the tool's
+installed and vendor names, the empty input owners, the supplied callback
+identity and its exact argument. A startup failure prevents the callback. An
+error reaches one report with its original value and the applicable label,
+then returns byte 1. Successful callbacks return the low eight bits and
+make no startup report. The proof uses the Unix byte conversions, original
+argument iterator, procfs lookup, path views and diagnostic writer as
+dependency boundaries. The pinned argument, readlink and path checks
+characterize those observations on their respective domains. Callback
+effects and nonreturning process prefixes remain environmental observations.
+Verus rejects swapping launcher options with callback arguments, discarding
+a resolved diagnostic label, and altering the successful status byte.
+[Library entry](../proof/library_entry.rs) · [Source binding](../nix/library-entry.nix)
 
 The standalone entry derives a single invocation plan before command
 construction. The pinned command and exec proofs consume that plan directly.

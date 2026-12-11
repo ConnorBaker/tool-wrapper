@@ -1,0 +1,336 @@
+//! The library entry, interpreting Unix boundary values as their bytes.
+
+use crate::{
+    command_words::{self, LauncherArgs, Location, UnixName},
+    entry::{self, Startup as _},
+};
+use vstd::{prelude::*, std_specs::iter::IteratorSpec};
+
+verus! {
+
+pub enum Error<E> {
+    Executable(E),
+    LauncherOperand,
+    InvalidName,
+}
+
+pub struct Tool {
+    pub name: Vec<u8>,
+    pub args: Vec<Vec<u8>>,
+    pub launcher_options: Vec<Vec<u8>>,
+    pub argv0: Vec<u8>,
+    pub installed: Vec<u8>,
+    pub vendor: Vec<u8>,
+    pub inputs: Vec<()>,
+}
+
+pub(crate) trait Path: Location + UnixName + Sized {
+    spec fn bytes(&self) -> Seq<u8>;
+    fn from_word(word: Vec<u8>) -> (path: Self)
+        ensures path.bytes() == word@, Self::named(word@) == path.name().is_some();
+}
+
+spec fn view_name(name: Option<&[u8]>) -> Option<Seq<u8>> {
+    match name { Some(bytes) => Some(bytes@), None => None }
+}
+
+#[derive(Clone, Copy)]
+pub enum Invocation {
+    Standalone(Option<&'static [u8]>),
+    Launcher,
+}
+
+impl Invocation {
+    pub open spec fn explicit(&self) -> Option<Seq<u8>> {
+        match *self { Self::Standalone(Some(name)) => Some(name@), _ => None }
+    }
+
+    fn name(self) -> (name: Option<&'static [u8]>)
+        ensures view_name(name) == self.explicit(),
+    {
+        include!(concat!(env!("LIBRARY_ENTRY"), "/name.rs"))
+    }
+}
+
+type Launch<P> = (Option<Vec<u8>>, LauncherArgs<P>);
+
+pub open spec fn split(words: Seq<Vec<u8>>, argv0: Option<Vec<u8>>, args: Seq<Vec<u8>>) -> bool {
+    match argv0 { Some(first) => words == seq![first] + args, None => words.len() == 0 && args.len() == 0 }
+}
+
+spec fn resolved<P: Path,E>(
+    mode: Invocation, words: Seq<Vec<u8>>, executable: Result<P,Error<E>>, result: Result<Launch<P>,Error<E>>,
+) -> bool {
+    match mode {
+        Invocation::Standalone(_) => match executable {
+            Err(error) => result == Err(error),
+            Ok(path) => result matches Ok((argv0, launch)) && launch.path == path
+                && launch.options.len() == 0 && split(words, argv0, launch.arguments@),
+        },
+        Invocation::Launcher => match result {
+            Ok((argv0, launch)) => {
+                let path = launch.path.bytes();
+                    &&& path.len() > 0 && path[0] == b'/' && P::named(path)
+                &&& exists|word:Vec<u8>| #[trigger] word@ == path && split(words, argv0, launch.options@ + seq![word] + launch.arguments@)
+                &&& forall|i:int| 0 <= i < launch.options.len()
+                    ==> command_words::launcher_option(#[trigger] launch.options@[i]@)
+            },
+            Err(error) => error == Error::LauncherOperand && {
+                let args = if words.len() == 0 { words } else { words.skip(1) };
+                forall|i:int| #[trigger] command_words::first_operand(args,i)
+                    ==> args[i].len() == 0 || args[i]@[0] != b'/' || !P::named(args[i]@)
+            },
+        },
+    }
+}
+
+spec fn named_tool<P: Path,E>(
+    location: &P, explicit: Option<Seq<u8>>, argv0: Option<Vec<u8>>, options: Seq<Vec<u8>>, args: Seq<Vec<u8>>,
+    result: Result<Tool, Error<E>>,
+) -> bool {
+    let name = if explicit is Some { explicit } else { location.name() };
+    match name {
+        None => result == Err(Error::InvalidName),
+        Some(name) => result matches Ok(tool)
+            && tool.name@ == name && tool.args@ == args && tool.launcher_options@ == options
+            && tool.argv0@ == match argv0 { Some(word) => word@, None => name }
+            && tool.installed@ == command_words::installed(location.base(), name)
+            && tool.vendor@ == command_words::vendor_path(location.base(), name)
+            && tool.inputs.len() == 0,
+    }
+}
+
+fn invalid_name<E>() -> (error: Error<E>) ensures error == Error::InvalidName { Error::InvalidName }
+
+fn bad_launcher<E>() -> (error: Error<E>) ensures error == Error::LauncherOperand { Error::LauncherOperand }
+
+impl Tool {
+    fn new<P: Path,E>(
+        executable: &P, name: Option<&'static [u8]>, argv0: Option<Vec<u8>>,
+        launcher_options: Vec<Vec<u8>>, args: Vec<Vec<u8>>,
+    ) -> (result: Result<Self,Error<E>>)
+        ensures named_tool(executable, view_name(name), argv0, launcher_options@, args@, result),
+    {
+        include!(concat!(env!("LIBRARY_ENTRY"), "/tool.rs"))
+    }
+}
+
+fn read_launcher<P: Path,E>(args: Vec<Vec<u8>>) -> (result: Result<LauncherArgs<P>,Error<E>>)
+    ensures match result {
+        Ok(launch) => {
+            let path = launch.path.bytes();
+            &&& exists|word:Vec<u8>| #[trigger] word@ == path && args@ == launch.options@ + seq![word] + launch.arguments@
+            &&& path.len() > 0 && path[0] == b'/' && P::named(path)
+            &&& forall|i:int| 0 <= i < launch.options.len()
+                ==> command_words::launcher_option(#[trigger] launch.options@[i]@)
+        },
+        Err(error) => error == Error::LauncherOperand &&
+            forall|i:int| #[trigger] command_words::first_operand(args@,i)
+                ==> args@[i].len() == 0 || args@[i]@[0] != b'/' || !P::named(args@[i]@),
+    },
+{
+    include!(concat!(env!("LIBRARY_ENTRY"), "/launcher.rs"))
+}
+
+pub(crate) trait Runtime<P: Path,E>: Sized {
+    spec fn original_words(&self) -> Seq<Vec<u8>>;
+    spec fn resolved_executable(&self) -> Result<P,Error<E>>;
+    spec fn diagnostics(&self) -> Seq<(Seq<u8>,Error<E>)>;
+
+    fn original(&self) -> (words: std::vec::IntoIter<Vec<u8>>)
+        ensures words.obeys_prophetic_iter_laws(), words.remaining() == self.original_words();
+    fn executable(&self) -> (path: Result<P,Error<E>>)
+        ensures path == self.resolved_executable(), path matches Err(e) ==> e is Executable;
+    fn report(&mut self, label: &[u8], error: Error<E>)
+        ensures final(self).diagnostics() == old(self).diagnostics().push((label@, error)),
+            final(self).original_words() == old(self).original_words(),
+            final(self).resolved_executable() == old(self).resolved_executable();
+}
+
+spec fn diagnostic_label<P: Path>(invocation: Invocation, launcher: Option<P>) -> Seq<u8> {
+    let basename = match launcher { Some(path) => path.name(), None => None };
+    match basename {
+        Some(name) => name,
+        None => match invocation.explicit() { Some(name) => name, None => (b"tool")@ },
+    }
+}
+
+struct Startup<I,P> {
+    invocation: Invocation,
+    launcher: Option<P>,
+    io: I,
+}
+
+impl<I,P> Startup<I,P> {
+    fn resolve_startup<E>(&self) -> (result: Result<Launch<P>,Error<E>>)
+        where I: Runtime<P,E>, P: Path,
+        ensures resolved(self.invocation, self.io.original_words(), self.io.resolved_executable(), result),
+    {
+        include!(concat!(env!("LIBRARY_ENTRY"), "/resolve.rs"))
+    }
+
+    fn prepare_tool<E>(&mut self, (argv0, launch): Launch<P>) -> (result: Result<Tool,Error<E>>)
+        where P: Path,
+        ensures named_tool(&launch.path, old(self).invocation.explicit(), argv0, launch.options@, launch.arguments@, result),
+            final(self).launcher == if old(self).invocation is Launcher { Some(launch.path) } else { old(self).launcher },
+            final(self).invocation == old(self).invocation,
+            final(self).io == old(self).io,
+    {
+        include!(concat!(env!("LIBRARY_ENTRY"), "/prepare.rs"))
+    }
+
+    fn invoke_wrapper<C,E>(wrapper: C, tool: Tool) -> (result: Result<i32,Error<E>>)
+        where C: FnOnce(Tool) -> Result<i32,Error<E>>,
+        requires wrapper.requires((tool,)),
+        ensures wrapper.ensures((tool,), result),
+    {
+        include!(concat!(env!("LIBRARY_ENTRY"), "/invoke.rs"))
+    }
+
+    fn report_startup<E>(&mut self, error: Error<E>)
+        where I: Runtime<P,E>, P: Path,
+        ensures final(self).io.diagnostics() == old(self).io.diagnostics().push((diagnostic_label(old(self).invocation,old(self).launcher),error)),
+            final(self).invocation == old(self).invocation, final(self).launcher == old(self).launcher,
+            final(self).io.original_words() == old(self).io.original_words(),
+            final(self).io.resolved_executable() == old(self).io.resolved_executable(),
+    {
+        include!(concat!(env!("LIBRARY_ENTRY"), "/report.rs"))
+    }
+}
+
+
+type Events<P,C,E> = Seq<entry::Event<Launch<P>,Tool,C,Error<E>>>;
+type Frame<P,E> = (Invocation, Seq<Vec<u8>>, Result<P,Error<E>>, Seq<(Seq<u8>,Error<E>)>);
+
+spec fn launcher_path<P,E>(mode: Invocation, launch: Option<Launch<P>>) -> Option<P> {
+    match (mode, launch) { (Invocation::Launcher, Some((_,launch))) => Some(launch.path), _ => None }
+}
+
+spec fn trace_launcher<P, C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(mode: Invocation, events: Events<P,C,E>) -> Option<P> {
+    if events.len() < 2 { None } else {
+        match events[1] {
+            entry::Event::Prepared(launch, _) => launcher_path::<P,E>(mode, Some(launch)),
+            _ => None,
+        }
+    }
+}
+
+spec fn valid_event<P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(
+    frame: Frame<P,E>, event: entry::Event<Launch<P>,Tool,C,Error<E>>,
+) -> bool {
+    let (invocation, words, executable, _) = frame;
+    match event {
+        entry::Event::Resolved(result) => resolved(invocation, words, executable, result),
+        entry::Event::Prepared((argv0, launch), result) =>
+            named_tool(&launch.path, invocation.explicit(), argv0, launch.options@, launch.arguments@, result),
+        entry::Event::Called(_, _, _) => true,
+        entry::Event::Reported(_) => true,
+    }
+}
+
+spec fn diagnostics<P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(frame: Frame<P,E>, events: Events<P,C,E>) -> Seq<(Seq<u8>,Error<E>)> {
+    if events.len() == 0 { frame.3 } else {
+        match events.last() {
+            entry::Event::Reported(error) => frame.3.push((diagnostic_label(frame.0, trace_launcher(frame.0,events)),error)),
+            _ => frame.3,
+        }
+    }
+}
+
+#[verifier::reject_recursive_types(E)]
+struct Checked<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> {
+    startup: Startup<I,P>,
+    initial_diagnostics: Ghost<Seq<(Seq<u8>,Error<E>)>>,
+    events: Ghost<Events<P,C,E>>,
+}
+
+impl<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> entry::Startup<C> for Checked<I,P,C,E> {
+    type Launch = Launch<P>;
+    type Tool = Tool;
+    type Error = Error<E>;
+    type Frame = Frame<P,E>;
+
+    closed spec fn ready(&self) -> bool {
+        &&& forall|i:int| 0 <= i < self.events@.len() ==> valid_event(self.frame(), #[trigger] self.events@[i])
+        &&& self.startup.io.diagnostics() == diagnostics(self.frame(),self.events@)
+        &&& self.startup.launcher == trace_launcher(self.startup.invocation,self.events@)
+        &&& self.events@.len() <= 4
+        &&& self.events@.len() > 0 ==> self.events@[0] is Resolved
+        &&& self.events@.len() > 1 && (self.events@[0] matches entry::Event::Resolved(Ok(_)))
+            ==> self.events@[1] is Prepared
+    }
+
+    #[verifier::prophetic]
+    closed spec fn callable(wrapper: C) -> bool { forall|tool: Tool| #[trigger] wrapper.requires((tool,)) }
+
+    #[verifier::prophetic]
+    closed spec fn called(wrapper: C, tool: Tool, result: Result<i32,Error<E>>) -> bool {
+        wrapper.ensures((tool,), result)
+    }
+
+    closed spec fn events(&self) -> Events<P,C,E> { self.events@ }
+
+    closed spec fn frame(&self) -> Frame<P,E> {
+        (self.startup.invocation,self.startup.io.original_words(),self.startup.io.resolved_executable(),self.initial_diagnostics@)
+    }
+
+    fn resolve(&mut self) -> (result: Result<Launch<P>,Error<E>>) {
+        let result = self.startup.resolve_startup();
+        self.events = Ghost(self.events@.push(entry::Event::Resolved(result)));
+        result
+    }
+
+    fn prepare(&mut self, launch: Launch<P>) -> (result: Result<Tool,Error<E>>) {
+        let result = self.startup.prepare_tool(launch);
+        self.events = Ghost(self.events@.push(entry::Event::Prepared(launch,result)));
+        result
+    }
+
+    fn invoke(&mut self, wrapper: C, tool: Tool) -> (result: Result<i32,Error<E>>) {
+        let result = Startup::<I,P>::invoke_wrapper(wrapper,tool);
+        self.events = Ghost(self.events@.push(entry::Event::Called(tool,wrapper,result)));
+        result
+    }
+
+    fn report(&mut self, error: Error<E>) {
+        self.startup.report_startup(error);
+        self.events = Ghost(self.events@.push(entry::Event::Reported(error)));
+    }
+}
+
+#[verifier::prophetic]
+spec fn returned<P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
+    frame: Frame<P,E>, callback: C, status: u8, events: Events<P,C,E>, diagnostics_after: Seq<(Seq<u8>,Error<E>)>,
+) -> bool {
+    &&& entry::returned(events,callback,status)
+    &&& forall|i:int| 0 <= i < events.len() ==> valid_event(frame,#[trigger] events[i])
+    &&& events.len() > 2 ==> match events[2] {
+        entry::Event::Called(tool,used,result) => used.ensures((tool,),result),
+        _ => true,
+    }
+    &&& diagnostics_after == diagnostics(frame,events)
+}
+
+fn checked_run<I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
+    startup: Startup<I,P>, wrapper: C,
+) -> (output: (u8,Ghost<(Events<P,C,E>,Seq<(Seq<u8>,Error<E>)>)>))
+    requires startup.launcher is None, forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
+    ensures returned((startup.invocation,startup.io.original_words(),startup.io.resolved_executable(),startup.io.diagnostics()),
+        wrapper,output.0,output.1@.0,output.1@.1),
+{
+    let mut checked = Checked { initial_diagnostics: Ghost(startup.io.diagnostics()), startup, events: Ghost(Seq::empty()) };
+    let byte = entry::run(&mut checked,wrapper);
+    (byte,Ghost((checked.events@,checked.startup.io.diagnostics())))
+}
+
+fn wrapper_main<I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
+    invocation: Invocation, wrapper: C, io: I,
+) -> (output: (u8,Ghost<(Events<P,C,E>,Seq<(Seq<u8>,Error<E>)>)>))
+    requires forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
+    ensures returned((invocation,io.original_words(),io.resolved_executable(),io.diagnostics()),
+        wrapper,output.0,output.1@.0,output.1@.1),
+{
+    include!(concat!(env!("LIBRARY_ENTRY"), "/wrapper.rs"))
+}
+
+} // verus!

@@ -1,0 +1,322 @@
+//! Refine publication's directory, rename and durability effects to Linux.
+
+use vstd::prelude::*;
+
+macro_rules! pinned {
+    ($name:literal) => {
+        include!(concat!(env!("NATIVE_COMMIT"), "/", $name))
+    };
+}
+
+mod arm {
+    include!(concat!(env!("NATIVE_COMMIT"), "/aarch64.rs"));
+}
+mod x86 {
+    include!(concat!(env!("NATIVE_COMMIT"), "/x86_64.rs"));
+}
+
+verus! {
+
+#[derive(Clone, Copy)]
+enum Abi { Arm, X86 }
+
+struct File { descriptor: i32 }
+
+enum Call {
+    Open(u32, Option<i32>, Seq<u8>, u32, u32),
+    Rename(u32, i32, Seq<u8>, i32, Seq<u8>, Option<u32>),
+    Sync(u32, i32),
+}
+
+enum Reply { Opened(i32), Done, Error(i32) }
+
+spec fn fd_reply(r: Result<i32,i32>) -> Reply {
+    match r { Ok(fd) => Reply::Opened(fd), Err(e) => Reply::Error(e) }
+}
+
+spec fn unit_reply(r: Result<(),i32>) -> Reply {
+    match r { Ok(_) => Reply::Done, Err(e) => Reply::Error(e) }
+}
+
+spec fn fd_word(raw: i64) -> Reply {
+    if raw < 0 { Reply::Error((-(raw as int)) as i32) } else { Reply::Opened(raw as i32) }
+}
+
+spec fn unit_word(raw: i64) -> Reply {
+    if raw < 0 { Reply::Error((-(raw as int)) as i32) } else { Reply::Done }
+}
+
+fn errno(raw: i64) -> (r: i32)
+    requires -4095 <= raw < 0,
+    ensures r == -(raw as int),
+{
+    assert((raw as u16 as i16 as i32) == raw as i32) by (bit_vector)
+        requires -4095i64 <= raw < 0;
+    pinned!("decode-errno.rs")
+}
+
+fn owned_fd(raw: i64) -> (r: Result<i32,i32>)
+    requires -4095 <= raw <= i32::MAX,
+    ensures fd_reply(r) == fd_word(raw),
+{
+    pinned!("decode-fd.rs")
+}
+
+fn rustix_unit(raw: i64) -> (r: Result<(),i32>)
+    requires -4095 <= raw <= 0,
+    ensures unit_reply(r) == unit_word(raw),
+{
+    pinned!("decode-unit.rs")
+}
+
+fn std_unit(raw: i64) -> (r: Result<(),i32>)
+    requires -4095 <= raw <= 0,
+    ensures unit_reply(r) == unit_word(raw),
+{
+    // Under the Linux return convention this is musl's unsigned errno test.
+    assert(((raw as u64) > 0xfffffffffffff000u64) == (raw < 0)) by (bit_vector)
+        requires -4095i64 <= raw <= 0;
+    pinned!("decode-musl.rs")
+}
+
+trait Linux {
+    spec fn history(&self) -> Seq<(Call,Reply)>;
+
+    fn open(&mut self, opcode: u32, start: Option<i32>, path: &[u8], flags: u32, mode: u32)
+        -> (r: i64)
+        ensures -4095 <= r <= i32::MAX,
+            final(self).history() == old(self).history().push(
+                (Call::Open(opcode,start,path@,flags,mode),fd_word(r)));
+    fn rename(&mut self, opcode: u32, start: i32, path: &[u8], parent: i32, name: &[u8], flags: Option<u32>)
+        -> (r: i64)
+        ensures -4095 <= r <= 0,
+            final(self).history() == old(self).history().push(
+                (Call::Rename(opcode,start,path@,parent,name@,flags),unit_word(r)));
+    fn fsync(&mut self, opcode: u32, fd: i32) -> (r: i64)
+        ensures -4095 <= r <= 0,
+            final(self).history() == old(self).history().push((Call::Sync(opcode,fd),unit_word(r)));
+}
+
+spec fn interrupted(call: Call, start: Seq<(Call,Reply)>, seen: Seq<(Call,Reply)>) -> bool {
+    &&& start.is_prefix_of(seen)
+    &&& forall|i: int| start.len() <= i < seen.len() ==> #[trigger] seen[i] == (call,Reply::Error(4))
+}
+
+spec fn finished(call: Call, start: Seq<(Call,Reply)>, seen: Seq<(Call,Reply)>, reply: Reply) -> bool {
+    &&& seen.len() > start.len()
+    &&& interrupted(call,start,seen.drop_last())
+    &&& seen.last() == (call,reply)
+    &&& reply != Reply::Error(4)
+}
+
+proof fn extend(call: Call, start: Seq<(Call,Reply)>, prior: Seq<(Call,Reply)>, reply: Reply)
+    requires interrupted(call,start,prior),
+    ensures if reply == Reply::Error(4) {
+        interrupted(call,start,prior.push((call,reply)))
+    } else { finished(call,start,prior.push((call,reply)),reply) },
+{
+    let end = prior.push((call,reply));
+    assert(end.drop_last() =~= prior);
+    if reply == Reply::Error(4) {
+        assert forall|i:int| start.len() <= i < end.len()
+            implies #[trigger] end[i] == (call,Reply::Error(4)) by {
+            if i < prior.len() { assert(end[i] == prior[i]); }
+        }
+    }
+}
+
+spec fn open_call(abi: Abi, path: Seq<u8>, flags: u32, mode: u32) -> Call {
+    match abi {
+        Abi::Arm => Call::Open(56,Some(-100i32),path,flags | 0o400000,mode),
+        Abi::X86 => Call::Open(2,None,path,flags | 0o100000,mode),
+    }
+}
+
+spec fn directory(abi: Abi, path: Seq<u8>) -> Call {
+    match abi {
+        Abi::Arm => Call::Open(56,Some(-100i32),path,0o2444000,0),
+        Abi::X86 => Call::Open(2,None,path,0o2304000,0),
+    }
+}
+
+spec fn rename_call(abi: Abi, start:i32, source: Seq<u8>, fd:i32, name:Seq<u8>, flags:Option<u32>) -> Call {
+    let opcode = match (abi,flags is Some) {
+        (Abi::Arm,false) => 38, (Abi::Arm,true) => 276,
+        (Abi::X86,false) => 264, (Abi::X86,true) => 316,
+    };
+    Call::Rename(opcode,start,source,fd,name,flags)
+}
+
+spec fn sync_call(abi: Abi, fd:i32) -> Call {
+    Call::Sync(match abi { Abi::Arm => 82, Abi::X86 => 74 },fd)
+}
+
+fn open_flags(abi:Abi) -> (r:(u32,u32,u32,u32,u32))
+    ensures r.0 == 0, r.1 == 0o4000, r.2 == 0o2000000,
+        r.3 == (if abi is Arm { 0o40000u32 } else { 0o200000u32 }),
+        r.4 == (if abi is Arm { 0o400000u32 } else { 0o100000u32 }),
+{
+    match abi {
+        Abi::Arm => (arm::O_RDONLY,arm::O_NONBLOCK,arm::O_CLOEXEC,arm::O_DIRECTORY,arm::O_LARGEFILE),
+        Abi::X86 => (x86::O_RDONLY,x86::O_NONBLOCK,x86::O_CLOEXEC,x86::O_DIRECTORY,x86::O_LARGEFILE),
+    }
+}
+
+fn at_open<I:Linux>(io: &mut I, path: &[u8], flags:u32, mode:u32) -> (r:Result<i32,i32>)
+    ensures final(io).history() == old(io).history().push(
+        (open_call(Abi::Arm,path@,flags,mode),fd_reply(r))),
+{
+    let (_,_,_,_,large) = open_flags(Abi::Arm);
+    let raw = pinned!("linux-openat.rs");
+    owned_fd(raw)
+}
+
+fn linux_open<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32, mode:u32)
+    -> (r:Result<i32,i32>)
+    ensures final(io).history() == old(io).history().push(
+        (open_call(abi,path@,flags,mode),fd_reply(r))),
+{
+    let (_,_,_,_,large) = open_flags(abi);
+    assert(((flags | large) | large) == (flags | large)) by (bit_vector);
+    pinned!("linux-open.rs")
+}
+
+fn try_open<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32, mode:u32)
+    -> (r:Result<i32,i32>)
+    requires !path@.contains(0u8),
+    ensures final(io).history() == old(io).history().push(
+        (open_call(abi,path@,flags,mode),fd_reply(r))),
+{
+    pinned!("rustix-open.rs")
+}
+
+#[verifier::exec_allows_no_decreases_clause]
+#[verifier::loop_isolation(false)]
+fn retry_open<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32, mode:u32)
+    -> (r:Result<i32,i32>)
+    requires !path@.contains(0u8),
+    ensures finished(open_call(abi,path@,flags,mode),old(io).history(),final(io).history(),fd_reply(r)),
+{
+    let ghost start = io.history();
+    let ghost call = open_call(abi,path@,flags,mode);
+    pinned!("retry-open.rs")
+}
+
+fn from_owned_fd(fd:i32) -> (r:File)
+    ensures r.descriptor == fd,
+{
+    pinned!("owned-file.rs")
+}
+
+fn open_nonblocking<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32) -> (r:Result<File,i32>)
+    requires !path@.contains(0u8), flags == (if abi is Arm { 0o40000u32 } else { 0o200000u32 }),
+    ensures finished(directory(abi,path@),old(io).history(),final(io).history(),match r {
+        Ok(file) => Reply::Opened(file.descriptor), Err(e) => Reply::Error(e),
+    }),
+{
+    let (_,nonblock,cloexec,_,_) = open_flags(abi);
+    assert((0o40000u32 | 0o4000u32 | 0o2000000u32 | 0o400000u32) == 0o2444000u32) by (bit_vector);
+    assert((0o200000u32 | 0o4000u32 | 0o2000000u32 | 0o100000u32) == 0o2304000u32) by (bit_vector);
+    pinned!("nonblocking.rs")
+}
+
+fn parent<I:Linux>(io:&mut I, abi:Abi, directory_path:&[u8]) -> (r:Result<File,i32>)
+    requires !directory_path@.contains(0u8),
+    ensures finished(directory(abi,directory_path@),old(io).history(),final(io).history(),match r {
+        Ok(file) => Reply::Opened(file.descriptor), Err(e) => Reply::Error(e),
+    }),
+{
+    let (rdonly,_,_,directory,_) = open_flags(abi);
+    assert((0u32 | directory) == directory) by (bit_vector);
+    pinned!("parent.rs")
+}
+
+fn musl_fsync<I:Linux>(io:&mut I, abi:Abi, fd:i32) -> (r:Result<(),i32>)
+    ensures final(io).history() == old(io).history().push((sync_call(abi,fd),unit_reply(r))),
+{
+    let opcode = match abi { Abi::Arm => arm::__NR_FSYNC, Abi::X86 => x86::__NR_FSYNC };
+    let raw = pinned!("musl-fsync.rs");
+    std_unit(raw)
+}
+
+#[verifier::exec_allows_no_decreases_clause]
+#[verifier::loop_isolation(false)]
+fn cvt_r<I:Linux>(io:&mut I, abi:Abi, fd:i32) -> (r:Result<(),i32>)
+    ensures finished(sync_call(abi,fd),old(io).history(),final(io).history(),unit_reply(r)),
+{
+    let ghost start = io.history();
+    let ghost call = sync_call(abi,fd);
+    pinned!("std-retry.rs")
+}
+
+fn std_fsync<I:Linux>(io:&mut I, abi:Abi, file:&File) -> (r:Result<(),i32>)
+    ensures finished(sync_call(abi,file.descriptor),old(io).history(),final(io).history(),unit_reply(r)),
+{
+    pinned!("std-fsync.rs")
+}
+
+fn sync_all<I:Linux>(io:&mut I, abi:Abi, file:&File) -> (r:Result<(),i32>)
+    ensures finished(sync_call(abi,file.descriptor),old(io).history(),final(io).history(),unit_reply(r)),
+{
+    pinned!("sync-all.rs")
+}
+
+fn sync<I:Linux>(io:&mut I, abi:Abi, file:&File) -> (r:Result<(),i32>)
+    ensures finished(sync_call(abi,file.descriptor),old(io).history(),final(io).history(),unit_reply(r)),
+{
+    pinned!("adapter-sync.rs")
+}
+
+
+fn linux_rename<I:Linux>(io:&mut I, abi:Abi, old_dirfd:i32, old_path:&[u8], new_dirfd:i32, new_path:&[u8])
+    -> (r:Result<(),i32>)
+    ensures final(io).history() == old(io).history().push(
+        (rename_call(abi,old_dirfd,old_path@,new_dirfd,new_path@,None),unit_reply(r))),
+{
+    let opcode = match abi { Abi::Arm => arm::__NR_RENAMEAT, Abi::X86 => x86::__NR_RENAMEAT };
+    let raw = pinned!("linux-rename.rs");
+    rustix_unit(raw)
+}
+
+fn linux_exclusive<I:Linux>(io:&mut I, abi:Abi, old_dirfd:i32, old_path:&[u8],
+    new_dirfd:i32, new_path:&[u8], flags:u32) -> (r:Result<(),i32>)
+    ensures final(io).history() == old(io).history().push(
+        (rename_call(abi,old_dirfd,old_path@,new_dirfd,new_path@,Some(flags)),unit_reply(r))),
+{
+    let opcode = match abi { Abi::Arm => arm::__NR_RENAMEAT2, Abi::X86 => x86::__NR_RENAMEAT2 };
+    let raw = pinned!("linux-exclusive.rs");
+    rustix_unit(raw)
+}
+
+fn renameat<I:Linux>(io:&mut I, abi:Abi, old_dirfd:i32, old_path:&[u8], new_dirfd:&File, new_path:&[u8])
+    -> (r:Result<(),i32>)
+    requires !old_path@.contains(0u8), !new_path@.contains(0u8),
+    ensures final(io).history() == old(io).history().push(
+        (rename_call(abi,old_dirfd,old_path@,new_dirfd.descriptor,new_path@,None),unit_reply(r))),
+{
+    pinned!("rustix-rename.rs")
+}
+
+fn renameat_with<I:Linux>(io:&mut I, abi:Abi, old_dirfd:i32, old_path:&[u8],
+    new_dirfd:&File, new_path:&[u8], flags:u32) -> (r:Result<(),i32>)
+    requires !old_path@.contains(0u8), !new_path@.contains(0u8),
+    ensures final(io).history() == old(io).history().push(
+        (rename_call(abi,old_dirfd,old_path@,new_dirfd.descriptor,new_path@,Some(flags)),unit_reply(r))),
+{
+    pinned!("rustix-exclusive.rs")
+}
+
+fn rename<I:Linux>(io:&mut I, abi:Abi, from:&[u8], parent:&File, name:&[u8], exclusive:bool)
+    -> (r:Result<(),i32>)
+    requires !from@.contains(0u8), !name@.contains(0u8),
+    ensures final(io).history() == old(io).history().push(
+        (rename_call(abi,-100i32,from@,parent.descriptor,name@,if exclusive {Some(1)} else {None}),unit_reply(r))),
+{
+    let (cwd,noreplace) = match abi {
+        Abi::Arm => (arm::AT_FDCWD,arm::RENAME_NOREPLACE),
+        Abi::X86 => (x86::AT_FDCWD,x86::RENAME_NOREPLACE),
+    };
+    pinned!("adapter-rename.rs")
+}
+
+}

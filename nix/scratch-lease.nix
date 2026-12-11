@@ -8,18 +8,9 @@
 runCommand "rust-linux-scratch-lease" { } ''
   mkdir -p "$out"
   local_source=${../src/scratch.rs}
-  # Only the two public ownership entry points are guarded as a whole. All
-  # native arguments and result branches below are compiled by Verus.
   body() {
     awk -v start="$1" -v end="$2" '$0 ~ start { active=1; next } active && $0 ~ end { exit } active { print }' "$local_source"
   }
-  body '^    pub fn release[(]mut self[)]' '^    }$' > release
-  body '^    fn drop[(]' '^    }$' > destructor
-  sha256sum --check <<'HASHES'
-  adaed7acebee806c7a375e0638a5204634bf34b7773ac75ca6793b3801d0e46f  release
-  1862853a975d768d0f9904a77ccef13f8f2812f14d4aad479cf53a18ee008ca2  destructor
-  HASHES
-
   cat > expected <<'HASHES'
   60535718ad740747074fb60a9c508156508d3e8129355ac21e8eadf6731e24bf  os/linux/fs.rs
   2dab92cdbec51b006307496b24cc757d7b2bc4056eff156d0fff445f66c1d2f5  ../../core/src/option.rs
@@ -258,4 +249,41 @@ runCommand "rust-linux-scratch-lease" { } ''
   test "$(sed -n '904p' sys/fs/unix.rs)" = '                let name_bytes = name.to_bytes();'
   test "$(sed -n '905p' sys/fs/unix.rs)" = '                if name_bytes == b"." || name_bytes == b".." {'
   test "$(sed -n '906p' sys/fs/unix.rs)" = '                    continue;'
+  body '^    fn path_identity[(]&mut self[)]' '^    }$' | sed 's/path_identity(self.path)/self.file.binding_at(self.path)/' > "$out/release_binding.rs"
+  body '^    fn remove[(]&mut self[)]' '^    }$' | sed 's/fs::remove_dir_all(self.path)/self.file.remove_at(self.path)/' > "$out/release_remove.rs"
+  body '^    fn anchor[(]' '^    }$' > "$TMPDIR/anchor"
+  sed -n '1,2p' "$TMPDIR/anchor" | sed 's/let entry = //;s/self.0.as_os_str().as_bytes()/self.0.as_slice()/;s/?;$//' > "$out/public_entry.rs"
+  sed -n '3,4p' "$TMPDIR/anchor" | sed '1i{' | sed '$a}' | sed 's/absolute(OsStr::from_bytes(entry))/coordinates::absolute_entry(io,entry,coordinate)/' > "$out/public_anchor.rs"
+  # Public constructors and ownership entry points use the same checked drivers.
+  # Only standard-library representation changes and ghost receipts are projected.
+  body '^    pub fn acquire_with_marker[(]' '^    }$' > "$TMPDIR/public"
+  test "$(head -1 "$TMPDIR/public")" = '        let mut location = ScratchPath(path);'
+  sed -n '/let result = /,/^        );/p' "$TMPDIR/public" | sed -e 's/let result = //' \
+    -e 's/\&mut location/location/;s/rustix::process::geteuid().as_raw()/uid.geteuid()/;s/marker.as_bytes()/marker/' \
+    -e '/#\[cfg(verus_keep_ghost)\]/d' -e 's/\&mut vstd::prelude::verus_exec_expr!(vstd::prelude::Ghost(None))/receipt/' -e 's/);$/)/' > "$out/public_request.rs"
+  sed -n '/match result/,$p' "$TMPDIR/public" | sed 's/location\.0/location.export()/g' > "$out/public_pack.rs"
+  body '^    pub fn acquire[(]' '^    }$' | sed 's/Self::acquire_with_marker(path, "/Self::acquire_with_marker(location,uid,receipt,observed,b"/' > "$out/public_default.rs"
+  body '^    pub fn path[(]' '^    }$' > "$out/public_path.rs"
+  body '^    pub const fn lease[(]' '^    }$' > "$out/public_lease.rs"
+  body '^    pub fn release[(]mut self[)]' '^    }$' | sed 's/cleanup::release_owned(\&mut ScratchLease(\&self.path), \&mut self.lease)/invoke(io,\&self.path,\&mut self.lease,attempt)/;s/io::Error::other("missing scratch lease")/missing()/' > "$out/public_release.rs"
+  {
+    echo '{'
+    body '^    fn drop[(]' '^    }$' | sed -e 's/cleanup::release_owned(\&mut ScratchLease(\&self.path), \&mut self.lease)/invoke(io,\&self.path,\&mut self.lease,attempt)/' \
+      -e 's/let _ = writeln!(/let _ = sink.line(/;s/io::stderr().lock(),//;s/quoted_path(\&self.path)/\&self.path,error/'
+    echo '}'
+  } > "$out/public_drop.rs"
+  body '^    fn source[(]' '^    }$' > "$out/public_source.rs"
+  {
+    echo '{'
+    body '^    fn fmt[(]' '^    }$' | sed -e 's/write!(f, /f.prefix(/;s/quoted_path(\&self.path)/\&self.path/;s/std::fmt::Display::fmt(error, f)/f.os(error)/'
+    echo '}'
+  } > "$out/public_fmt.rs"
+  test "$(sed -n '516p' ${staticRustLibSrc}/core/src/str/mod.rs)" = '        unsafe { mem::transmute(self) }'
+  cd ${vendor}/rustix-1.1.6
+  grep -Fqx '    backend::ugid::syscalls::geteuid()' src/process/id.rs
+  grep -Fqx '        let uid = ret_usize_infallible(syscall_readonly!(__NR_geteuid)) as c::uid_t;' src/backend/linux_raw/ugid/syscalls.rs
+  test "$(sed -n '35p' src/backend/linux_raw/ugid/syscalls.rs)" = '    #[cfg(not(any(target_arch = "arm", target_arch = "sparc", target_arch = "x86")))]'
+  test "$(sed -n '38p' src/backend/linux_raw/ugid/syscalls.rs)" = '        Uid::from_raw(uid)'
+  test "$(sed -n '33p' src/ugid.rs)" = '        Self(raw)'
+  test "$(sed -n '47p' src/ugid.rs)" = '        self.0'
 ''

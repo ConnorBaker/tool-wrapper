@@ -39,6 +39,24 @@ knowing which bytes the builder has buffered. [Byte-edit law](../src/byte_edits.
 | Direct output and staged publication | A direct editor acts on an output the producer has already written. A staged publisher attempts to make a particular edited file visible at the destination and establish its crash durability. Even on error, report what this invocation knows about installation. | [Direct edit](../src/files/direct.rs), [publication](../src/output/publication.rs), [filesystem assumptions](./io-model.md#publication). The destination may subsequently be replaced by another writer. |
 | Installation | Until atomic exchange, the public name still runs the vendor. After exchange it runs the shim and the adjacent hidden name reaches the vendor. Completed syncs establish the promised durability under the filesystem assumptions. | [Installer contract](#adjacent-installation) · [Source proof](../nix/tests/installer-proof.py) · [Native fault fixture](../nix/tests/install-adjacent-wrapper.sh) |
 
+The library wrapper captures the original words and preserves an empty first
+word. Standalone mode resolves the installed executable and takes the explicit
+name when supplied. Launcher mode consumes the longest leading run of words
+beginning with `--`, then requires an absolute first operand with a Unix file
+name. The following words are the callback's arguments. When argument capture
+contains no first word, the selected name becomes the callback tool's
+`argv[0]`. The tool retains the installed and vendor paths selected by the
+command naming law and starts with no staged input owners.
+
+A startup error prevents the callback. A successfully constructed tool reaches
+the supplied callback exactly once. A callback that returns successfully
+supplies the low eight bits of its integer as the exit byte. Any returning
+error is passed to one diagnostic attempt and produces byte 1. A diagnostic
+uses the resolved launcher's basename, the explicit standalone name, or
+`tool` when neither is available. These rules describe returning operations.
+The callback controls its own effects and can replace or terminate the
+process. [Library entry refinement](../proof/library_entry.rs)
+
 For the installed pass-through, a successful transfer keeps the process ID
 and replaces its image with the vendor beside the resolved shim. At the
 vendor's kernel entry, the argument bytes, environment, working directory,

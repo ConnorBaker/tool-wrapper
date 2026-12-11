@@ -72,9 +72,9 @@ verus! {
         }
     }
 
-    enum ResolveError<E> { EmptyPath, CurrentDirectory(E) }
+    pub(crate) enum ResolveError<E> { EmptyPath, CurrentDirectory(E) }
 
-    trait WorkingDirectory {
+    pub(crate) trait WorkingDirectory {
         spec fn observations(&self) -> Seq<Result<Seq<u8>,Self::Error>>;
         type Error;
         fn current_dir(&mut self) -> (r: Result<Vec<u8>,Self::Error>)
@@ -83,7 +83,7 @@ verus! {
                 r matches Ok(path) ==> clean_root(path@);
     }
 
-    spec fn resolution<E>(input: Seq<u8>, observations: Seq<Result<Seq<u8>,E>>,
+    pub(crate) closed spec fn resolution<E>(input: Seq<u8>, observations: Seq<Result<Seq<u8>,E>>,
         result: Result<Vec<u8>,ResolveError<E>>) -> bool {
         if input.len() == 0 {
             observations.len() == 0 && (result matches Err(ResolveError::EmptyPath))
@@ -255,13 +255,13 @@ verus! {
         &&& clean_parent(path.take(parent_end(start)))
     }
 
-    spec fn clean_root(path: Seq<u8>) -> bool {
+    pub(crate) closed spec fn clean_root(path: Seq<u8>) -> bool {
         path == DOUBLE_ROOT@ || clean_parent(path)
     }
 
     spec fn bare_name(name: Seq<u8>) -> bool { component(name) && !dotdot(name) }
 
-    spec fn final_name(path: Seq<u8>, name: Seq<u8>) -> bool {
+    pub(crate) closed spec fn final_name(path: Seq<u8>, name: Seq<u8>) -> bool {
         exists|i:int| #[trigger] name_at(path,i) && name == path.skip(i)
     }
 
@@ -486,4 +486,25 @@ fn destination<I: WorkingDirectory>(io: &mut I, input: &[u8])
     }
 }
 
+}
+
+// Scratch admits only a nonempty final ordinary component. That makes the
+// standard library's empty-path error unreachable and preserves the cwd error.
+verus! {
+    pub(crate) fn absolute_entry<I:WorkingDirectory>(io:&mut I,path:&[u8],Ghost(at):Ghost<int>)->(r:Result<Vec<u8>,I::Error>)
+        requires old(io).observations().len()==0,0<=at<path.len(),at==0 || path@[at-1]==b'/',
+            crate::prepare::component(path@.skip(at)),
+        ensures resolution(path@,final(io).observations(),match r {Ok(p)=>Ok(p),Err(e)=>Err(ResolveError::CurrentDirectory(e))}),
+            r matches Ok(p) ==> final_name(p@,path@.skip(at)),
+    {
+        let ghost name=path@.skip(at);
+        assert forall|i:int| at<=i<path.len() implies #[trigger] path@[i]!=b'/' by {
+            assert(name[i-at]==path@[i]); if name[i-at]==b'/' {assert(name.contains(b'/'));}
+        }
+        assert(terminal(path@,at) && bare_name(name));
+        match absolute(io,path,Ghost(at)) {
+            Ok(resolved)=>Ok(resolved), Err(ResolveError::CurrentDirectory(e))=>Err(e),
+            Err(ResolveError::EmptyPath)=>unreachable!(),
+        }
+    }
 }

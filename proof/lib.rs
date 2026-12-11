@@ -16,6 +16,8 @@ mod public_values;
 
 #[verus_verify]
 mod command_runtime;
+#[verus_verify]
+mod library_entry;
 
 #[verus_verify]
 mod startup_path;
@@ -30,6 +32,9 @@ mod musl_startup;
 mod native_reservation;
 #[verus_verify]
 mod path_coordinates;
+
+#[verus_verify]
+mod native_commit;
 
 #[verus_verify]
 mod native_forward;

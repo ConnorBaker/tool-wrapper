@@ -867,6 +867,16 @@ verus! {
         }
     }
 
+    spec fn stack_entry<K:PackagedProcess>(kernel:K, sp:usize, count:u32, argv:Seq<Option<Vec<u8>>>,
+        environment:Seq<Vec<u8>>, aux:Aux, name:int, parent:int) -> bool
+    {
+        &&& crt::ordinary_entry(aux)
+        &&& count <= i32::MAX as u32 && sp + (count as int + 2) * WORD <= usize::MAX
+        &&& count < argv.len() && argv[count as int] is None
+        &&& entry_ready(kernel,count as usize,((sp + WORD) as usize,argv),
+            ((sp + (count as int + 2) * WORD) as usize,environment),name,parent)
+    }
+
     // The linked-image gate selects fixed CRT on aarch64 and the relocated
     // static PIE handoff on x86_64. At that handoff both use the same ABI.
     fn run_loaded<K:PackagedProcess>(
@@ -875,13 +885,9 @@ verus! {
         Ghost(slot):Ghost<int>, Ghost(name):Ghost<int>, Ghost(parent):Ghost<int>,
     ) -> (outcome:(K,RunOutcome<K>,Ghost<K>,Option<Termination>))
         requires
-            crt::ordinary_entry(aux), crt::table(first,end,functions@.len()),
-            count <= i32::MAX as u32, sp + (count as int + 2) * WORD <= usize::MAX,
-            count < argv@.len(), argv@[count as int] is None,
+            stack_entry(kernel,sp,count,argv@,environment@,aux,name,parent), crt::table(first,end,functions@.len()),
             0 <= slot < functions@.len(), functions@[slot] == save,
             forall|i:int| 0 <= i < functions@.len() && i != slot ==> #[trigger] functions@[i] != save,
-            entry_ready(kernel,count as usize,((sp + WORD) as usize,argv@),
-                ((sp + (count as int + 2) * WORD) as usize,environment@),name,parent),
         ensures packaged_result(kernel,(outcome.2@,outcome.1),count as usize,argv@,name),
             finish_after(arch,(outcome.2@,outcome.1),outcome.0,outcome.3,kernel.frame().0.0),
     {
@@ -909,6 +915,19 @@ verus! {
             _ => None,
         };
         (kernel,app,snapshot,terminal)
+    }
+
+    fn run_relocated<K:PackagedProcess>(
+        kernel:K, sp:usize, count:u32, argv:&[Option<Vec<u8>>], environment:&[Vec<u8>],
+        aux:Aux, pie:&crt::Pie, Ghost(slot):Ghost<int>, Ghost(name):Ghost<int>, Ghost(parent):Ghost<int>,
+    ) -> (outcome:(K,RunOutcome<K>,Ghost<K>,Option<Termination>))
+        requires stack_entry(kernel,sp,count,argv@,environment@,aux,name,parent), pie.linked(slot),
+        ensures packaged_result(kernel,(outcome.2@,outcome.1),count as usize,argv@,name),
+            finish_after(static_exit::Arch::X86_64,(outcome.2@,outcome.1),outcome.0,outcome.3,kernel.frame().0.0),
+    {
+        let (functions,first,end,save) = crt::relocated_initializers(pie,Ghost(slot));
+        run_loaded(kernel,static_exit::Arch::X86_64,sp,count,argv,environment,aux,&functions,first,end,save,
+            Ghost(slot),Ghost(name),Ghost(parent))
     }
 
     spec fn missing(state: CallerState, slot: u32) -> bool {

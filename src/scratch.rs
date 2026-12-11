@@ -423,7 +423,7 @@ mod tests {
     #[test]
     fn acquisition_preserves_the_path_and_original_os_error() -> TestResult {
         let temp = tempfile::tempdir()?;
-        let file = temp.path().join("ordinary-file");
+        let file = temp.path().join("ordinary-\"file\n");
         fs::write(&file, [])?;
         let path = file.join("work");
         let error = ScratchDirectory::acquire(path.clone()).err().unwrap();
@@ -435,7 +435,14 @@ mod tests {
             .unwrap()
             .downcast_ref::<io::Error>()
             .unwrap();
-        assert_eq!(cause.raw_os_error(), Some(libc::ENOTDIR));
+        let ScratchFailure::Io(original) = &error.reason else {
+            panic!("expected an I/O failure");
+        };
+        assert!(std::ptr::eq(cause, original));
+        assert_eq!(
+            error.to_string(),
+            format!("scratch directory {path:?}: {original}")
+        );
         Ok(())
     }
 

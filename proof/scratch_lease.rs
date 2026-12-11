@@ -46,14 +46,17 @@ verus! {
         spec fn blocker(&self) -> Option<int>;
         // Existing path-binding and recursive-removal contracts remain the
         // boundary after the successful independent probe.
-        fn binding_at(&mut self,path:u64)->(r:Result<Option<FileIdentity>,i32>)
+        spec fn requested_path(&self)->Seq<u8>;
+        fn binding_at(&mut self,path:&[u8])->(r:Result<Option<FileIdentity>,i32>)
             requires old(self).observation() == Observation::Open(Ok(old(self).identity())), old(self).locked(),
             ensures final(self).identity()==old(self).identity(), final(self).description()==old(self).description(), final(self).locked(),
+                final(self).requested_path()==path@,
                 final(self).observation() matches Observation::Path(answer,tree) && answer==r &&
                     (r==Ok(Some(final(self).identity())) ==> tree is Some);
-        fn remove_at(&mut self,path:u64)->(r:Result<(),i32>)
+        fn remove_at(&mut self,path:&[u8])->(r:Result<(),i32>)
             requires old(self).locked(), old(self).observation() matches Observation::Path(Ok(Some(id)),Some(_)) && id==old(self).identity(),
             ensures final(self).identity()==old(self).identity(), final(self).description()==old(self).description(), final(self).locked(),
+                final(self).requested_path()==path@,
                 final(self).observation() matches Observation::Remove(target,reply,before,after) &&
                     target==old(self).identity() && reply==r && before==old(self).observation()->Path_1->Some_0 &&
                     crate::cleanup::pruned(before,after,r);
@@ -175,8 +178,8 @@ fn std_try_lock<F: File>(file: &mut F) -> Result<(), TryLockError> {
 }
 
 verus! {
-    struct LockedDirectory<F> { file:F, path:u64 }
-    impl<F:File> Cleanup for LockedDirectory<F> {
+    struct LockedDirectory<'a,F> { file:F, path:&'a [u8] }
+    impl<F:File> Cleanup for LockedDirectory<'_,F> {
         type Error=i32;
         closed spec fn identity(&self)->FileIdentity {self.file.identity()}
         closed spec fn description(&self)->int {self.file.description()}
@@ -184,11 +187,24 @@ verus! {
         closed spec fn observation(&self)->Observation<i32>{self.file.observation()}
         fn try_lock(&mut self)->(r:Result<bool,i32>) {self.probe()}
         fn opened_identity(&mut self)->(r:Result<FileIdentity,i32>) {self.file.opened_identity()}
-        fn path_identity(&mut self)->(r:Result<Option<FileIdentity>,i32>) {self.file.binding_at(self.path)}
-        fn remove(&mut self)->(r:Result<(),i32>) {self.file.remove_at(self.path)}
+        fn path_identity(&mut self)->(r:Result<Option<FileIdentity>,i32>) {self.named_binding()}
+        fn remove(&mut self)->(r:Result<(),i32>) {self.named_removal()}
     }
 
-    impl<F:File> LockedDirectory<F> {
+    impl<F:File> LockedDirectory<'_,F> {
+        fn named_binding(&mut self)->(r:Result<Option<FileIdentity>,i32>)
+            requires old(self).locked(),old(self).observation()==Observation::Open(Ok(old(self).identity())),
+            ensures final(self).file.requested_path()==old(self).path@,final(self).path==old(self).path,
+                final(self).locked(),final(self).identity()==old(self).identity(),final(self).description()==old(self).description(),
+                final(self).observation() matches Observation::Path(answer,tree) && answer==r && (r==Ok(Some(old(self).identity())) ==> tree is Some),
+        {include!(concat!(env!("RUST_SCRATCH"),"/release_binding.rs"))}
+        fn named_removal(&mut self)->(r:Result<(),i32>)
+            requires old(self).locked(),old(self).observation() matches Observation::Path(Ok(Some(id)),Some(_)) && id==old(self).identity(),
+            ensures final(self).file.requested_path()==old(self).path@,final(self).path==old(self).path,
+                final(self).locked(),final(self).identity()==old(self).identity(),final(self).description()==old(self).description(),
+                final(self).observation() matches Observation::Remove(target,reply,before,after) && target==old(self).identity() &&
+                    reply==r && before==old(self).observation()->Path_1->Some_0 && crate::cleanup::pruned(before,after,r),
+        {include!(concat!(env!("RUST_SCRATCH"),"/release_remove.rs"))}
         fn probe(&mut self)->(r:Result<bool,i32>)
             requires old(self).observation() is Ready, !old(self).locked(),
             ensures final(self).identity()==old(self).identity(), final(self).description()==old(self).description(),
@@ -199,9 +215,9 @@ verus! {
             include!(concat!(env!("RUST_SCRATCH"),"/probe.rs"))
         }
     }
-    struct ScratchLease<K> { kernel:K, path:u64, stage:Ghost<LeasePhase<i32>> }
-    impl<K:Linux> ScratchLease<K> {
-        fn independent(&mut self,lease:&Owner)->(r:Result<LockedDirectory<K::File>,i32>)
+    struct ScratchLease<'a,K> { kernel:K, path:&'a [u8], stage:Ghost<LeasePhase<i32>> }
+    impl<'a,K:Linux> ScratchLease<'a,K> {
+        fn independent(&mut self,lease:&Owner)->(r:Result<LockedDirectory<'a,K::File>,i32>)
             requires live(old(self).kernel.table(),*lease),
             ensures live(final(self).kernel.table(),*lease), final(self).kernel.closes()==old(self).kernel.closes(),
                 match r {
@@ -222,9 +238,9 @@ verus! {
             include!(concat!(env!("RUST_SCRATCH"),"/relinquish.rs"))
         }
     }
-    impl<K:Linux> Reopen for ScratchLease<K> {
+    impl<'a,K:Linux> Reopen for ScratchLease<'a,K> {
         type Lease=Owner;
-        type Directory=LockedDirectory<K::File>;
+        type Directory=LockedDirectory<'a,K::File>;
         closed spec fn identity(lease:Owner)->FileIdentity {lease.inode}
         closed spec fn description(lease:Owner)->int {lease.description as int}
         closed spec fn owns(&self,lease:Owner)->bool {live(self.kernel.table(),lease)}
@@ -252,3 +268,6 @@ fn close_owned<K: Linux>(io: &mut K, owner: Owner) {
 
 #[path = "scratch_acquire.rs"]
 mod acquisition;
+
+#[path = "scratch_public.rs"]
+mod public;

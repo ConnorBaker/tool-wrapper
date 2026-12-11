@@ -296,11 +296,15 @@ impl<C: FnOnce(Tool) -> io::Result<i32>> super::entry::Startup<C> for Startup {
     }
 
     fn report(&mut self, error: io::Error) {
-        let label = self
-            .launcher
-            .as_deref()
-            .and_then(Path::file_name)
-            .unwrap_or_else(|| OsStr::new(self.invocation.name().unwrap_or("tool")));
+        let launcher = match &self.launcher {
+            Some(path) => path.file_name(),
+            None => None,
+        };
+        let label = match (launcher, self.invocation.name()) {
+            (Some(name), _) => name,
+            (None, Some(name)) => OsStr::new(name),
+            (None, None) => OsStr::new("tool"),
+        };
         report_startup(label, &error);
     }
 }

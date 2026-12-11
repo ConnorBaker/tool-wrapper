@@ -80,6 +80,8 @@ proof_trait! {
         spec {
             spec fn anchor_reply(&self) -> Result<(),ScratchFailure<Self::Error>>;
             spec fn anchored(&self) -> bool;
+            spec fn spelling(&self) -> Seq<u8>;
+            spec fn anchor_path(&self) -> Seq<u8>;
             spec fn observed(&self, handle: Self::Handle) -> Directory;
             spec fn status(&self, handle:Self::Handle) -> Result<Directory,Self::Error>;
             spec fn lock_reply(&self, handle:Self::Handle) -> Result<(),Self::Error>;
@@ -94,13 +96,13 @@ proof_trait! {
         type Listing: Entries<Error = Self::Error>;
 
         fn anchor(&mut self) -> (r: Result<(),ScratchFailure<Self::Error>>) {
-            ensures r == old(self).anchor_reply(), r is Ok ==> final(self).anchored(),
+            ensures r == old(self).anchor_reply(), r is Ok ==> final(self).anchored() && final(self).spelling()==old(self).anchor_path(),
                 r matches Err(e) ==> *final(self) == *old(self) && (e is InvalidDirectoryPath || e is Io),
         }
 
         fn open(&mut self) -> (result: Result<Option<Self::Handle>, Self::Error>) {
             requires old(self).anchored(),
-            ensures final(self).anchored(), final(self).locked() is None,
+            ensures final(self).anchored(), final(self).spelling()==old(self).spelling(), final(self).locked() is None,
                 result is Ok ==> final(self).attempts() < old(self).attempts(),
         }
 
@@ -111,6 +113,7 @@ proof_trait! {
         fn lock(&mut self, h: &Self::Handle) -> (result: Result<(), Self::Error>) {
             requires old(self).locked() is None,
             ensures result == old(self).lock_reply(*h), final(self).anchored() == old(self).anchored(),
+                final(self).spelling()==old(self).spelling(),
                 result is Ok ==> final(self).locked() == Some(*h),
                 final(self).attempts() <= old(self).attempts(),
         }
@@ -157,7 +160,7 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).anchored(), old(io).locked() is None,
     ensures r == admission(old(io).status(*dir),old(io).lock_reply(*dir),final(io).status(*dir),owner),
-        final(io).anchored(), final(io).attempts() <= old(io).attempts(),
+        final(io).anchored(), final(io).spelling()==old(io).spelling(), final(io).attempts() <= old(io).attempts(),
         r matches Ok(d) ==> final(io).locked() == Some(*dir) && d == final(io).observed(*dir) && permitted(&d,owner),
         r == Err(ScratchFailure::UnsafeDirectory) ==> !permitted(&final(io).observed(*dir),owner),
         !(old(io).status(*dir) matches Ok(d) && permitted(&d,owner)) ==> *final(io) == *old(io),
@@ -180,7 +183,10 @@ fn lock_private<A: Acquire>(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(receipt)@ is None,
-    ensures result matches Ok(h) ==> final(io).anchored() && final(io).locked() == Some(h) && prepare::component(marker@)
+    ensures final(io).spelling() == if prepare::component(marker@) && old(io).anchor_reply() is Ok {
+                old(io).anchor_path()
+            } else {old(io).spelling()},
+        result matches Ok(h) ==> final(io).anchored() && final(io).locked() == Some(h) && prepare::component(marker@)
         && final(io).binding() == Some(final(io).observed(h).identity)
         && final(io).observed(h).uid == owner && final(io).observed(h).mode & 0o777 == 0o700
         && (final(receipt)@ matches Some(p) && p.result is Ok && prepared(p, final(io).observed(h).identity, marker@)),
@@ -210,7 +216,7 @@ pub(super) fn acquire<A: Acquire>(
         return Err(ScratchFailure::InvalidMarkerName);
     }
     io.anchor()?;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant old(io).anchor_reply() is Ok, io.anchored(), prepare::component(marker@), receipt@ is None, decreases io.attempts()))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant old(io).anchor_reply() is Ok, io.anchored(), io.spelling()==old(io).anchor_path(), prepare::component(marker@), receipt@ is None, decreases io.attempts()))]
     loop {
         let Some(dir) = io.open()? else {
             continue;

@@ -307,6 +307,88 @@ fn relocate(
 }
 
 verus! {
+    pub(super) struct Pie<'a> {
+        pub(super) bias: usize,
+        pub(super) dynamic: usize,
+        pub(super) dynamic_offset: usize,
+        pub(super) table_offset: usize,
+        pub(super) table_size: usize,
+        pub(super) records: &'a [(usize,usize)],
+        pub(super) init_offset: usize,
+        pub(super) slots: &'a [usize],
+        pub(super) capture_offset: usize,
+    }
+
+    impl<'a> Pie<'a> {
+        pub(super) open spec fn addend(&self, slot:int) -> usize {
+            self.records@[self.slots@[slot] as int].1
+        }
+
+        pub(super) closed spec fn linked(&self, capture:int) -> bool {
+            &&& self.dynamic == self.bias + self.dynamic_offset
+            &&& self.bias % WORD == 0 && self.init_offset % WORD == 0
+            &&& self.table_size == self.records@.len() * WIDTH
+            &&& self.bias + self.table_offset + self.table_size <= usize::MAX
+            &&& self.bias + self.init_offset + self.slots@.len() * WORD <= usize::MAX
+            &&& forall|i:int| 0 <= i < self.records@.len() ==> {
+                let (offset,addend) = #[trigger] self.records@[i];
+                self.bias + offset <= usize::MAX && self.bias + addend <= usize::MAX
+            }
+            &&& forall|i:int| 0 <= i < self.slots@.len() ==> {
+                let record = #[trigger] self.slots@[i];
+                &&& record < self.records@.len()
+                &&& self.records@[record as int].0 == self.init_offset + i * WORD
+                &&& (self.records@[record as int].1 == self.capture_offset) == (i == capture)
+            }
+            &&& 0 <= capture < self.slots@.len()
+        }
+    }
+
+    // Project the CRT's actual writes at the constructor slots identified
+    // by the linked-image check.
+    pub(super) fn relocated_initializers(pie:&Pie, Ghost(capture):Ghost<int>)
+        -> (loaded:(Vec<usize>,usize,usize,usize))
+        requires pie.linked(capture),
+        ensures
+            loaded.0@.len() == pie.slots@.len(),
+            table(loaded.1,loaded.2,loaded.0@.len()),
+            loaded.1 == pie.bias + pie.init_offset,
+            loaded.3 == pie.bias + pie.capture_offset,
+            0 <= capture < loaded.0@.len(),
+            forall|i:int| 0 <= i < loaded.0@.len() ==> #[trigger] loaded.0@[i] == pie.bias + pie.addend(i),
+            loaded.0@[capture] == loaded.3,
+            forall|i:int| 0 <= i < loaded.0@.len() && i != capture ==> #[trigger] loaded.0@[i] != loaded.3,
+    {
+        let base = load_base(pie.dynamic,pie.dynamic_offset,pie.bias);
+        let writes = relocate(base,pie.table_offset,pie.table_size,pie.records);
+        let first = base + pie.init_offset;
+        let mut words = Vec::new();
+        for i in 0..pie.slots.len()
+            invariant
+                words@.len() == i, pie.linked(capture), base == pie.bias, first == base + pie.init_offset,
+                writes@.len() == pie.records@.len(),
+                forall|j:int| 0 <= j < writes@.len() ==> {
+                    let record = pie.records@[j];
+                    let write = #[trigger] writes@[j];
+                    write.0 == base + record.0 && write.1 == base + record.1
+                },
+                forall|j:int| 0 <= j < i ==> #[trigger] words@[j] == base + pie.addend(j),
+        {
+            let (address,word) = writes[pie.slots[i]];
+            assert(address == first + i * WORD);
+            words.push(word);
+        }
+        proof {
+            lemma_fundamental_div_mod(base as int,WORD as int);
+            lemma_mod_multiples_vanish((base / WORD) as int, pie.init_offset as int, WORD as int);
+            assert(first % WORD == 0);
+            assert(pie.addend(capture) == pie.capture_offset);
+        }
+        let save = base + pie.capture_offset;
+        let end = first + words.len() * WORD;
+        (words,first,end,save)
+    }
+
     // The retained Rust pointer can occur anywhere in the linked table. The
     // law names its physical slot and orders the exact call before C main.
     pub(super) proof fn saved_invocation_order(log: Seq<Event>, image: Seq<usize>, first: usize, aux: Aux,
