@@ -141,6 +141,7 @@ fn native_elf_read_retries_and_finishes_the_requested_bytes() {
 }
 
 #[kani::proof]
+#[kani::stub(find_byte, scalar_find)]
 #[kani::unwind(5)]
 fn object_elf64_section_fields_match_wire_bytes() {
     // Every 64-byte record, including values that the editor must reject.
@@ -494,6 +495,7 @@ fn unreachable_positioned_cache<'a, 'file: 'a>(
 
 #[kani::proof]
 #[kani::stub(super::Metadata::file_bytes_at, unreachable_positioned_cache)]
+#[kani::stub(find_byte, scalar_find)]
 #[kani::unwind(7)]
 fn native_tables_and_rows_preserve_name_origin() {
     const ROWS: usize = 64;
@@ -620,6 +622,12 @@ fn object_elf64_header_identification_and_fields() {
         h.e_shstrndx(LittleEndian).0,
         u16::from_le_bytes(word(&original, 62))
     );
+}
+
+// The short-name harnesses execute the first-match law without CPU detection.
+fn scalar_find(delimiter: u8, bytes: &[u8]) -> Option<usize> {
+    let position = crate::bytes::first(bytes, delimiter);
+    (position < bytes.len()).then_some(position)
 }
 
 // The real scan returns its first NUL or the slice length. Quantify over
