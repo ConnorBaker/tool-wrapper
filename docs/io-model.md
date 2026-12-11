@@ -1705,6 +1705,14 @@ after group setup. Either returning failure prevents hooks and image
 replacement. The signal reset preserves the descriptor table and blocked
 signal set.
 
+A captured environment override owns one live C string for each selected
+`key=value` row in byte-key order. Its array has one additional slot after
+those strings, which is null. An empty override still owns that null slot.
+The borrowed address denotes the array through native execution. Until then
+hooks see the current environment cell and cannot access the uninstalled
+array through that cell. The unchanged case passes no override and preserves
+any raw row ordering, duplicate keys and unusual spellings at execution time.
+
 ### Program lookup and image replacement
 
 An admitted native command passes libc its program bytes, argument vector

@@ -20,6 +20,10 @@ block '204p' | sed 's/os2c(dir, \&mut self.saw_nul)/checked(dir, \&mut self.saw_
 block '343,344p' | sed \
   -e 's/self.env.capture_if_changed()/input.capture_if_changed::<M>()/' \
   -e 's/maybe_env.map(|env| construct_envp(env, \&mut self.saw_nul))/if let Some(env) = maybe_env { proof! { captured_nul(input, env@); }; Some(construct_envp(env, saw_nul)) } else { None }/' > "$out/supervised-env.rs"
+test "$(sed -n '385p;397p;399p' "$reader")" = '    for (mut k, v) in env {
+    }
+    result'
+block '384p' | sed 's/let mut result = CStringArray::with_capacity(env.len());/CStringArray::with_capacity(env.len())/' > "$out/supervised-env-array.rs"
 block '387,396p' | sed \
   -e '/reserve_exact/d; s/let Ok(item) = CString::new(k.into_vec())/safe_string(k)/' \
   -e 's/if safe_string(k)/if safe_string(\&k)/' \

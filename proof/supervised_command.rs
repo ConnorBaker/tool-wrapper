@@ -1,6 +1,6 @@
 //! Refine the pinned Rust launcher's caller-supplied cwd and environment.
 
-use crate::command_runtime::os2c as checked;
+use crate::command_runtime::{CStringArray, os2c as checked};
 use crate::command_setup::{self, Credentials};
 use crate::exec_runtime::install_effects;
 use crate::execvp;
@@ -61,7 +61,7 @@ verus! {
 
 pub(super) type Bytes = Vec<u8>;
 type Entry = (Bytes, Bytes);
-pub(super) type Env = Vec<Bytes>;
+pub(super) type Env = CStringArray;
 
 pub(super) open spec fn nul(bytes: Seq<u8>) -> bool { bytes.contains(0u8) }
 
@@ -287,7 +287,7 @@ pub(super) trait Ordered: Sized {
         ensures forall|key: Seq<u8>| #[trigger] final(self).binding(key) ==
             if k@ == key { None } else { old(self).binding(key) };
     fn ordered(self) -> (rows: Vec<Entry>)
-        ensures sorted(rows@),
+        ensures sorted(rows@), rows@.len() < usize::MAX,
             forall|key: Seq<u8>, value: Seq<u8>| #[trigger] row_has(rows@, key, value) ==
                 (self.binding(key) == Some(value));
 }
@@ -367,21 +367,23 @@ impl Environment {
     }
 
     fn capture<M: Ordered>(&self) -> (rows: Vec<Entry>)
-        ensures captured(self, rows@),
+        ensures captured(self, rows@), rows@.len() < usize::MAX,
     {
         pinned!("overlay")
     }
 
     fn capture_if_changed<M: Ordered>(&self) -> (rows: Option<Vec<Entry>>)
         ensures rows is Some == self.overrides(),
-            rows matches Some(values) ==> captured(self, values@),
+            rows matches Some(values) ==> captured(self, values@) && values@.len() < usize::MAX,
     {
         pinned!("capture")
     }
 }
 
 fn append_entry(result: &mut Env, saw_nul: &mut bool, mut k: Bytes, v: &[u8])
-    ensures *final(saw_nul) == (*old(saw_nul) || nul(k@ + seq![b'='] + v@)),
+    requires old(result).terminated(),
+    ensures final(result).terminated(),
+        *final(saw_nul) == (*old(saw_nul) || nul(k@ + seq![b'='] + v@)),
         !nul(k@ + seq![b'='] + v@) ==>
             final(result)@.len() == old(result)@.len() + 1
             && old(result)@.is_prefix_of(final(result)@)
@@ -392,14 +394,15 @@ fn append_entry(result: &mut Env, saw_nul: &mut bool, mut k: Bytes, v: &[u8])
 }
 
 fn construct_envp(env: Vec<Entry>, saw_nul: &mut bool) -> (result: Env)
-    ensures *final(saw_nul) == (*old(saw_nul) || bad(env@)),
+    requires env@.len() < usize::MAX,
+    ensures result.terminated(), *final(saw_nul) == (*old(saw_nul) || bad(env@)),
         !bad(env@) ==> serialized(result, env@),
 {
-    let mut result = Vec::new();
+    let mut result = pinned!("env-array");
     let mut i = 0;
     let ghost initially_bad = *saw_nul;
     while i < env.len()
-        invariant i <= env@.len(),
+        invariant i <= env@.len(), result.terminated(),
             *saw_nul == (initially_bad || bad(env@.take(i as int))),
             !bad(env@.take(i as int)) ==> serialized(result, env@.take(i as int)),
         decreases env.len() - i,
@@ -534,7 +537,7 @@ pub(super) closed spec fn rejects_environment(saw_nul: bool, env: &Environment) 
 pub(super) closed spec fn environment(env: &Environment, native: Option<Env>) -> bool {
     match native {
         None => !env.overrides(),
-        Some(values) => env.overrides() && exists|rows: Seq<Entry>|
+        Some(values) => env.overrides() && values.terminated() && exists|rows: Seq<Entry>|
             captured(env, rows) && serialized(values, rows),
     }
 }

@@ -8,13 +8,23 @@ use crate::exec_runtime::{copy_word, pinned_args};
 // An occupied slot owns a C string, including the empty C string. None is
 // the null pointer. Rust supplies live NUL-terminated storage for each entry
 // and preserves it until the array replaces or drops it.
-struct CStringArray {
+pub(super) struct CStringArray {
     ptrs: Vec<Option<Vec<u8>>>,
 }
 
 verus! {
     impl CStringArray {
-        closed spec fn slots(&self) -> Seq<Option<Vec<u8>>> { self.ptrs@ }
+        pub(super) closed spec fn slots(&self) -> Seq<Option<Vec<u8>>> { self.ptrs@ }
+
+        pub(super) closed spec fn terminated(&self) -> bool { terminated(self.slots()) }
+    }
+
+    impl View for CStringArray {
+        type V = Seq<Vec<u8>>;
+
+        closed spec fn view(&self) -> Self::V {
+            self.slots().drop_last().map_values(|slot:Option<Vec<u8>>| slot->Some_0)
+        }
     }
 
     closed spec fn terminated(words: Seq<Option<Vec<u8>>>) -> bool {
@@ -30,9 +40,9 @@ impl CStringArray {
         requires terminated(self.slots()),
         ensures r@==self.slots().drop_last(),
     { include!(concat!(env!("RUST_EXEC_TAIL"),"/word_slots.rs")) }
-    fn with_capacity(capacity: usize) -> (array: Self)
+    pub(super) fn with_capacity(capacity: usize) -> (array: Self)
         requires capacity < usize::MAX,
-        ensures array.slots() == seq![None],
+        ensures array.slots() == seq![None], array.terminated(), array@ == Seq::<Vec<u8>>::empty(),
     {
         include!(concat!(env!("RUST_EXEC_TAIL"), "/array_new.rs"))
     }
@@ -46,13 +56,17 @@ impl CStringArray {
         proof! { assert(self.slots().last() == old(self).slots().last()); }
     }
 
-    fn push(&mut self, item: Vec<u8>)
-        requires terminated(old(self).slots()),
+    pub(super) fn push(&mut self, item: Vec<u8>)
+        requires old(self).terminated(),
         ensures final(self).slots() == old(self).slots().drop_last().push(Some(item)).push(None),
-            terminated(final(self).slots()),
+            final(self).terminated(), final(self)@ == old(self)@.push(item),
     {
         include!(concat!(env!("RUST_EXEC_TAIL"), "/array_push.rs"));
-        proof! { assert(self.slots() =~= old(self).slots().drop_last().push(Some(item)).push(None)); }
+        proof! {
+            assert(self.slots() =~= old(self).slots().drop_last().push(Some(item)).push(None));
+            assert(self.slots().drop_last() =~= old(self).slots().drop_last().push(Some(item)));
+            assert(self@ =~= old(self)@.push(item));
+        }
     }
 }
 }

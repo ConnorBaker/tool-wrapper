@@ -2588,9 +2588,12 @@ minimum stack size.
     supplementary groups, chroot, setsid and the compiler's broken-pipe
     override. Linux supplies the signed process-group call and the
     process's successful signal-disposition change or the returning error.
-    The remaining terms cover binding the prepared stream state to the
-    private Rust storage and the correspondence between materialized
-    environment storage and the native array. Rust's owning
+    The exact pinned environment constructor reuses the command argument
+    array's owning slots and trailing null proof. Removing the initial
+    null slot fails the constructor proof. The environment address still
+    requires a live pointer projection and must be carried to the exact
+    bytes submitted at exec. The remaining descriptor term ties the
+    prepared stream state to the private Rust storage. Rust's owning
     scopes, hook and destructor
     termination, Display spelling and termination, descriptor and signal
     stability during reporting, and Linux progress remain premises.
@@ -2600,6 +2603,7 @@ minimum stack size.
     [Pinned excerpt](../nix/supervised-command.sh) ·
     [Process group](../proof/native_group.rs) ·
     [Signal reset](../proof/native_invocation.rs) ·
+    [Pointer array storage](../proof/command_runtime.rs) ·
     [Descriptor laws](../proof/native_pipes.rs) ·
     [In-place obligations](./io-model.md#in-place-command-admission) ·
     [Staged owner check](../proof/kani.rs)
