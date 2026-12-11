@@ -6,11 +6,11 @@ use crate::artifact_exact_write::{
 };
 use crate::inheritance::{self, Calls, DescriptorFlags, DescriptorTable, Table};
 use crate::native_commit::{self, Call, Observations, carries_slots, current_slots, unit_word};
-use crate::{native_directory, native_forward};
 use crate::native_forward::{errno, error_bits};
 use crate::native_invocation::Running;
 use crate::native_wait::Error as ProcessError;
 use crate::staged::{self, Duplicate, OpenFile, Owners, Storage};
+use crate::{native_directory, native_forward};
 use std::sync::Arc;
 use vstd::prelude::*;
 
