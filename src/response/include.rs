@@ -37,9 +37,10 @@ use {
             let log = final(io).progress().history;
             let before = render::fields(old(io).progress().history,at,group as int,input@);
             let spelling = field.filename(input@);
-                let base = I::base_path(parent);
+            let base = I::base_path(parent);
             let path = super::paths::resolved(base,spelling);
             let child_trace = log.skip(old(io).progress().history.len() as int);
+            &&& (!I::file_relative() ==> !(decision is Rebase))
             &&& (I::replay_mode(parent) ==> (decision is Stage) == obs::edited(child_trace))
             &&& decision matches PathEdit::Stage(path) ==> child_trace.last() matches Reply::Stage(reg) && reg.image.path == path@
             &&& render::fields(log,at,group as int,input@) == render::Fields {

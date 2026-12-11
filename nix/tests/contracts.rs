@@ -238,6 +238,27 @@ fn main() -> ExitCode {
                 sibling_notifications(&path, &args.next().unwrap())?;
                 Ok(0)
             }
+            b"credential-setup" => {
+                let choices = args.next().unwrap();
+                let mut command = Command::new(path);
+                command.args(["-IS", "-c", "print('vendor reached')"]);
+                // SAFETY: Read this isolated process's current credentials.
+                let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+                if choices == "gid" || choices == "both" {
+                    command.gid(gid);
+                }
+                if choices == "uid" || choices == "both" {
+                    command.uid(uid);
+                }
+                match Tool::run_command(command, None).outcome {
+                    RunOutcome::Exited(status) => assert_eq!(status.0, 0),
+                    RunOutcome::LaunchFailed(error) => {
+                        println!("launch {}", error.raw_os_error().unwrap());
+                    }
+                    outcome => panic!("unexpected credential launch outcome: {outcome:?}"),
+                }
+                Ok(0)
+            }
             b"spawn-closed-stdio" => {
                 let hook = args.next();
                 spawn_closed_stdio(tool, path.into(), hook.as_deref().map(OsStrExt::as_bytes))
@@ -413,6 +434,21 @@ fn main() -> ExitCode {
                         Tool::run_command(command, None).into_cli_status()
                     }
                     b"stdout" | b"stderr" | b"both" => {
+                        let pipe_descriptors = || {
+                            std::fs::read_dir("/proc/self/fd")
+                                .unwrap()
+                                .filter_map(|entry| {
+                                    let entry = entry.unwrap();
+                                    let target = std::fs::read_link(entry.path()).unwrap();
+                                    target
+                                        .as_os_str()
+                                        .as_encoded_bytes()
+                                        .starts_with(b"pipe:")
+                                        .then(|| (entry.file_name(), target))
+                                })
+                                .collect::<std::collections::BTreeSet<_>>()
+                        };
+                        let before = pipe_descriptors();
                         if mode != b"stderr" {
                             command.stdout(Stdio::piped());
                         }
@@ -431,6 +467,7 @@ fn main() -> ExitCode {
                             "supervision requires caller-owned stdout and stderr redirections"
                         );
                         assert!(matches!(cleanup, ChildCleanup::Reaped(_)));
+                        assert_eq!(pipe_descriptors(), before);
                         use rustix::process::{WaitOptions, wait};
                         assert_eq!(
                             wait(WaitOptions::NOHANG).unwrap_err(),

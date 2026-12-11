@@ -1,44 +1,45 @@
 //! Refine the shipping forwarding adapter to one linux-raw kill attempt.
 
 use crate::supervision::Target;
+use crate::wake::{self, Timeline};
 use vstd::prelude::*;
 
 const RUSTIX_KILL: u32 = include!(concat!(env!("RUSTIX_FORWARD"), "/number.rs"));
 #[cfg(target_arch = "aarch64")]
-const KILL: u32 = 129;
+pub(super) const KILL: u32 = 129;
 #[cfg(target_arch = "x86_64")]
-const KILL: u32 = 62;
+pub(super) const KILL: u32 = 62;
 
 const PID_INIT: i32 = include!(concat!(env!("RUSTIX_FORWARD"), "/init.rs"));
 
 verus! {
-    struct Kill {
-        number: u32,
-        address: i32,
-        signal: i32,
-        raw: i64,
+    pub(super) struct Kill {
+        pub(super) number: u32,
+        pub(super) address: i32,
+        pub(super) signal: i32,
+        pub(super) raw: i64,
     }
 
-    spec fn signed(register: usize) -> i32 { #[verifier::truncate] (register as i32) }
+    pub(super) closed spec fn signed(register: usize) -> i32 { #[verifier::truncate] (register as i32) }
 
     pub(super) open spec fn signed_error(bits: u16) -> i16 { #[verifier::truncate] (bits as i16) }
 
-    spec fn valid_reply(raw: i64) -> bool { -4095 <= raw <= 0 }
+    pub(super) open spec fn valid_reply(raw: i64) -> bool { -4095 <= raw <= 0 }
 
-    spec fn reply(raw: i64) -> Result<(), i32> {
+    pub(super) closed spec fn reply(raw: i64) -> Result<(), i32> {
         if raw == 0 { Ok(()) } else { Err((-raw) as i32) }
     }
 
     // pid > 0 is a process id and pid < -1 is a process-group address.
     // Linux reserves 0 and -1 for different sets of processes.
-    spec fn address(pid: i32, target: Target) -> Option<i32> {
+    pub(super) open spec fn address(pid: i32, target: Target) -> Option<i32> {
         match target {
             Target::Process => Some(pid),
             Target::Group => if pid > 1 { Some((-pid) as i32) } else { None },
         }
     }
 
-    spec fn attempted(log: Seq<Kill>, prior: Seq<Kill>, pid: i32, signal: i32) -> bool {
+    pub(super) open spec fn attempted(log: Seq<Kill>, prior: Seq<Kill>, pid: i32, signal: i32) -> bool {
         &&& log.len() == prior.len() + 1
         &&& log.drop_last() == prior
         &&& log.last().number == KILL
@@ -47,12 +48,12 @@ verus! {
         &&& valid_reply(log.last().raw)
     }
 
-    trait Kernel {
+    pub(super) trait Kernel: Timeline {
         spec fn calls(&self) -> Seq<Kill>;
 
         fn kill(&mut self, number: u32, pid: usize, signal: usize) -> (raw: i64)
             requires number == KILL, signed(pid) != 0 && signed(pid) != -1,
-            ensures valid_reply(raw), final(self).calls() == old(self).calls().push(Kill {
+            ensures valid_reply(raw), wake::undisturbed(old(self),final(self)), final(self).calls() == old(self).calls().push(Kill {
                 number, address: signed(pid), signal: signed(signal), raw,
             });
     }
@@ -112,8 +113,8 @@ fn decode(raw: i64) -> Result<(), i32> {
 }
 
 #[verus_spec(r => requires pid > 0,
-    ensures attempted(final(io).calls(), old(io).calls(), pid, sig), r == reply(final(io).calls().last().raw),)]
-fn kill_process<I: Kernel>(io: &mut I, pid: i32, sig: i32) -> Result<(), i32> {
+    ensures wake::undisturbed(old(io),final(io)), attempted(final(io).calls(), old(io).calls(), pid, sig), r == reply(final(io).calls().last().raw),)]
+pub(super) fn kill_process<I: Kernel>(io: &mut I, pid: i32, sig: i32) -> Result<(), i32> {
     proof_decl! { let ghost before = io.calls(); }
     let r = include!(concat!(env!("RUSTIX_FORWARD"), "/process.rs"));
     proof! { assert(io.calls().drop_last() =~= before); }
@@ -121,7 +122,7 @@ fn kill_process<I: Kernel>(io: &mut I, pid: i32, sig: i32) -> Result<(), i32> {
 }
 
 #[verus_spec(r => requires pid > 1,
-    ensures attempted(final(io).calls(), old(io).calls(), (-pid) as i32, sig), r == reply(final(io).calls().last().raw),)]
+    ensures wake::undisturbed(old(io),final(io)), attempted(final(io).calls(), old(io).calls(), (-pid) as i32, sig), r == reply(final(io).calls().last().raw),)]
 fn kill_process_group<I: Kernel>(io: &mut I, pid: i32, sig: i32) -> Result<(), i32> {
     proof_decl! { let ghost before = io.calls(); }
     let r = include!(concat!(env!("RUSTIX_FORWARD"), "/group.rs"));
@@ -133,11 +134,11 @@ fn kill_process_group<I: Kernel>(io: &mut I, pid: i32, sig: i32) -> Result<(), i
 /// outcome, including returning ESRCH and EINTR.
 #[verus_spec(
     requires 0 < child_id <= i32::MAX,
-    ensures match address(child_id as i32, target) {
+    ensures wake::undisturbed(old(io),final(io)), match address(child_id as i32, target) {
         Some(pid) => attempted(final(io).calls(), old(io).calls(), pid, signal),
         None => final(io).calls() == old(io).calls(),
     },
 )]
-fn native_forward<I: Kernel>(io: &mut I, child_id: u32, target: Target, signal: i32) {
+pub(super) fn native_forward<I: Kernel>(io: &mut I, child_id: u32, target: Target, signal: i32) {
     include!(concat!(env!("RUSTIX_FORWARD"), "/forward.rs"))
 }

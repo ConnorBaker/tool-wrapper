@@ -35,48 +35,30 @@ macro_rules! native {
     };
 }
 
-macro_rules! identification {
-    ($get:ident, $bytes:expr) => {
-        Ident {
-            magic: $get!($bytes, 0, u32),
-            class: $get!($bytes, 4, u8),
-            data: $get!($bytes, 5, u8),
-            version: $get!($bytes, 6, u8),
-        }
-    };
-}
-
 // The fixed wire layout supplies both the denotation and the instrumented
 // view consumed by the pinned object's header identifiers and table methods.
 macro_rules! candidate_fields {
-    ($get:ident, $bytes:expr, $data:expr, $size:expr, $version:expr) => {{
-        let header = Header {
-            e_phoff: $get!($bytes, 32, u64),
-            e_shoff: $get!($bytes, 40, u64),
-            e_phentsize: $get!($bytes, 54, u16),
-            e_phnum: $get!($bytes, 56, u16),
-            e_shentsize: $get!($bytes, 58, u16),
-            e_shnum: $get!($bytes, 60, u16),
-            e_shstrndx: $get!($bytes, 62, u16),
-        };
+    ($get:ident, $bytes:expr, $version:expr) => {
         Candidate {
-            ident: identification!($get, $bytes),
-            observed: Identified {
-                source: WireTables {
-                    header,
-                    data: $data,
-                },
-                declared: Declared {
-                    file_size: $size,
-                    header_size: $get!($bytes, 52, u16) as u64,
-                    section_offset: header.e_shoff,
-                    direct_sections: header.e_shnum,
-                    program_offset: header.e_phoff,
-                },
-                version: $version,
+            ident: Ident {
+                magic: $get!($bytes, 0, u32),
+                class: $get!($bytes, 4, u8),
+                data: $get!($bytes, 5, u8),
+                version: $get!($bytes, 6, u8),
             },
+            header: Header {
+                e_phoff: $get!($bytes, 32, u64),
+                e_shoff: $get!($bytes, 40, u64),
+                e_phentsize: $get!($bytes, 54, u16),
+                e_phnum: $get!($bytes, 56, u16),
+                e_shentsize: $get!($bytes, 58, u16),
+                e_shnum: $get!($bytes, 60, u16),
+                e_shstrndx: $get!($bytes, 62, u16),
+            },
+            header_size: $get!($bytes, 52, u16),
+            version: $version,
         }
-    }};
+    };
 }
 
 verus! {
@@ -120,20 +102,39 @@ impl Ident {
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/header_endian.rs")) }
 }
 
-struct Candidate<R> {
+struct Candidate {
     ident: Ident,
-    observed: Identified<WireTables<R>>,
+    header: Header,
+    header_size: u16,
+    version: ElfHeaderVersion,
 }
 
-impl<R> Candidate<R> {
+impl Candidate {
     fn is_supported(&self) -> (r: bool)
         ensures r == object_identified(self.ident),
     { self.ident.is_supported() }
+
+    spec fn project<R: wire::ImageData>(self, data: R) -> Identified<WireTables<R>> {
+        Identified {
+            source: WireTables { header:self.header, data },
+            declared: Declared {
+                file_size: data.size(),
+                header_size: self.header_size as u64,
+                section_offset: self.header.e_shoff,
+                direct_sections: self.header.e_shnum,
+                program_offset: self.header.e_phoff,
+            },
+            version: self.version,
+        }
+    }
 }
 
-spec fn candidate<R: wire::ImageData>(data: R) -> Candidate<R> {
-    let raw = data.image().take(64);
-    candidate_fields!(wire_value, raw, data, data.size(), header_fields(raw))
+spec fn wire_header(raw: Seq<u8>) -> Candidate {
+    candidate_fields!(wire_value, raw, header_fields(raw))
+}
+
+spec fn candidate<R: wire::ImageData>(data: R) -> Candidate {
+    wire_header(data.image().take(64))
 }
 
 spec fn object_identified(ident: Ident) -> bool {
@@ -153,7 +154,7 @@ trait Image<'a>: Slices<'a> {
     fn policy(self, fields: ElfHeaderVersion, before:Ghost<Seq<Request>>,
         visit:&mut Ghost<Option<table_driver::PolicyVisit>>) -> (r: bool)
         requires self.size() >= 64, supported(candidate(self).ident),
-            fields == candidate(self).observed.version,
+            fields == candidate(self).version,
             fields.version > 1, old(visit)@ is None, before@ == seq![(0u64,64u64)],
         ensures r == self.accepts(fields),
             final(visit)@ == Some(table_driver::PolicyVisit { fields, accepted:r, before:before@ });
@@ -175,18 +176,18 @@ fn observed_version(bytes: &[u8]) -> (r: ElfHeaderVersion)
 { native!("version_fields") }
 
 // Interpret only the fields of the POD view modeled by the locked accessors.
-fn observed_header<'a, R: Image<'a>>(data: R, bytes: &[u8], size: u64) -> (r: Candidate<R>)
-    requires bytes@ == data.image().take(64), bytes.len() == 64, size == data.size(),
-    ensures r == candidate(data),
+fn observed_header(bytes: &[u8]) -> (r: Candidate)
+    requires bytes.len() == 64,
+    ensures r == wire_header(bytes@),
 {
     let version = observed_version(bytes);
-    candidate_fields!(read_value, bytes, data, size, version)
+    candidate_fields!(read_value, bytes, version)
 }
 
 struct Initial<R> { data: R }
 
 impl<R> Initial<R> {
-    fn read_header_at<'a>(&self, at: u64, state: &mut R::State) -> (r: Result<Candidate<R>, Error>)
+    fn read_header_at<'a>(&self, at: u64, state: &mut R::State) -> (r: Result<Candidate, Error>)
         where R: Image<'a>
         requires at == 0, self.data.size() >= 64, self.data.ready(old(state)),
             old(state).terminal() is None,
@@ -198,7 +199,7 @@ impl<R> Initial<R> {
         let reply = reader.read_at(at, state);
         let header = reply?;
         proof { assert(header.bytes@ =~= self.data.image().take(64)); }
-        Ok(observed_header(self.data, header.bytes.bytes(), self.data.length()))
+        Ok(observed_header(header.bytes.bytes()))
     }
 }
 
@@ -206,7 +207,7 @@ spec fn header_reply<T>(expected: Result<T, Error>, actual: Result<T, Error>, te
     table_driver::refines((expected,seq![(0u64,64u64)]),actual,seq![(0u64,64u64)],terminal,|e| wire::read_failure(e))
 }
 
-fn parse<'a, R: Image<'a>>(data: &Initial<R>, state: &mut R::State) -> (r: Result<Candidate<R>, Error>)
+fn parse<'a, R: Image<'a>>(data: &Initial<R>, state: &mut R::State) -> (r: Result<Candidate, Error>)
     requires data.data.size() >= 64, data.data.ready(old(state)),
         old(state).terminal() is None,
     ensures data.data.ready(final(state)),
@@ -217,10 +218,23 @@ fn parse<'a, R: Image<'a>>(data: &Initial<R>, state: &mut R::State) -> (r: Resul
         }, r, final(state).terminal()),
 { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/header_parse.rs")) }
 
-fn identify_error(error: Error) -> (r: Error)
-    ensures r == match error { Error::Io(_) => error, _ => Error::Identification },
+fn identification_error(message: &[u8]) -> (r: Error)
+    requires message@ == b"the output isn't a 64-bit little-endian ELF file"@,
+    ensures r == Error::Identification,
+{ Error::Identification }
+
+// The pinned parser propagates its single typed read error immediately.
+// Its result therefore identifies the native cache's pending error here.
+fn finish_header<T>(parsed: Result<T,Error>, format_error: impl FnOnce() -> Error) -> (r: Result<T,Error>)
+    requires parsed matches Err(error) && wire::read_failure(error) is None ==> format_error.requires(()),
+    ensures match parsed {
+        Err(error) => if wire::read_failure(error) is Some { r == Err(error) }
+            else { r matches Err(other) && format_error.ensures((),other) },
+        Ok(value) => r == Ok(value),
+    },
 {
-    match error { Error::Io(_) => error, _ => Error::Identification }
+    let pending = match &parsed { Err(Error::Io(error)) => Some(Error::Io(*error)), _ => None };
+    cache::finish(pending,parsed,format_error)
 }
 
 impl<'a, R: Image<'a>> Start<'a> for Initial<R> {
@@ -228,11 +242,11 @@ impl<'a, R: Image<'a>> Start<'a> for Initial<R> {
     type Observed = WireTables<R>;
 
     closed spec fn ready(&self, state: &R::State) -> bool {
-        candidate(self.data).observed.source.ready(state)
+        candidate(self.data).project(self.data).source.ready(state)
     }
     closed spec fn size(&self) -> u64 { self.data.size() }
     closed spec fn identified(&self) -> Result<Identified<Self::Observed>, Error> {
-        if supported(candidate(self.data).ident) { Ok(candidate(self.data).observed) }
+        if supported(candidate(self.data).ident) { Ok(candidate(self.data).project(self.data)) }
         else { Err(Error::Identification) }
     }
     closed spec fn policy(&self, fields: ElfHeaderVersion) -> bool { self.data.accepts(fields) }
@@ -246,11 +260,7 @@ impl<'a, R: Image<'a>> Start<'a> for Initial<R> {
 
     fn length(&self) -> u64 { self.data.length() }
 
-    fn header(&self, state: &mut R::State) -> Result<Identified<Self::Observed>, Error> {
-        let h = parse(self, state).map_err(identify_error)?;
-        if h.ident.endian().is_err() { return Err(Error::Identification); }
-        Ok(h.observed)
-    }
+    fn header(&self, state: &mut R::State) -> Result<Identified<Self::Observed>, Error> { native!("identify") }
 
     fn allows(self, fields: ElfHeaderVersion, state:&R::State, visit:&mut Ghost<Option<table_driver::PolicyVisit>>) -> bool {
         self.data.policy(fields,Ghost(state.calls()),visit)
@@ -529,9 +539,9 @@ fn admit_image<'a,R:Image<'a>>(data:R, state:&mut R::State, visit:&mut Ghost<Opt
             final(state).calls(), final(state).terminal(), |e| wire::read_failure(e)),
         final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls(),final(state).terminal()),
         data.ready(final(state)),
-        wire::trace_law(&candidate(data).observed.source,final(state).calls(),final(state).terminal()),
+        wire::trace_law(&candidate(data).project(data).source,final(state).calls(),final(state).terminal()),
         metadata matches Ok(t) ==> ({
-            let h = candidate(data).observed;
+            let h = candidate(data).project(data);
             let v = h.version.version;
             &&& data.size() >= 64 && supported(candidate(data).ident)
             &&& (v == 1 || v > 1 && data.accepts(h.version))
@@ -541,7 +551,7 @@ fn admit_image<'a,R:Image<'a>>(data:R, state:&mut R::State, visit:&mut Ghost<Opt
     let tables = native!("admit");
     proof {
         let candidate = candidate(data);
-        let h = candidate.observed;
+        let h = candidate.project(data);
         let v = h.version.version;
         wire::request_bound(&h.source);
         if data.size() >= 64 && supported(candidate.ident) && (v == 1 || v > 1 && data.accepts(h.version)) {
@@ -750,9 +760,9 @@ impl<K:Kernel,A:exact::Allocator,F:Update,B:Reservations> sections::Edits for Se
 
 
 spec fn version_visit<P:Versions>(image:Seq<u8>, policy:P, calls:Seq<Request>, terminal:Terminal) -> Option<PolicyVisit> {
-    let header = image.take(64);
-    let fields = header_fields(header);
-    if image.len() >= 64 && supported(identification!(wire_value,header)) && fields.version > 1 &&
+    let header = wire_header(image.take(64));
+    let fields = header.version;
+    if image.len() >= 64 && supported(header.ident) && fields.version > 1 &&
         !(calls.len() == 1 && terminal is Some) {
         Some(PolicyVisit { fields, accepted:policy.accepts(fields), before:seq![(0u64,64u64)] })
     } else { None }
@@ -844,7 +854,7 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<
     }
     let mut version = Ghost(None);
     let tables = admit_image(data,&mut state,&mut version);
-    proof { no_exhaustion(&candidate(data).observed.source,&state); }
+    proof { no_exhaustion(&candidate(data).project(data).source,&state); }
     let ghost expected = table_driver::admission(Initial { data }).0;
     let ghost observed = table_driver::map_ok(tables,|t| table_driver::table_values(t));
     let ghost terminal = state.terminal();

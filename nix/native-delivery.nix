@@ -73,11 +73,6 @@ runCommand "linux-native-delivery" { } ''
     -e 's/\&crate::files::LinuxDescriptors,/duplicate,/;s/\&mut LinuxSignalIo,/signals,/' \
     -e 's/rustix::process::getpid().as_raw_pid()/getpid(kernel, arch)/' \
     -e 's/\&watched_signals(),/\&watched_signals(libc), expected,/' > "$out/supervise-command.rs"
-  body '^    fn spawn[(]' \
-    's/stdio::spawn(command)/io.stdio_spawn(command)/;s/drop(handle.stdin.take());/io.close_stdin(\&mut handle);/' > "$out/spawn-mask.rs"
-  body '^    fn receive[(]' \
-    's/receive_signal(\&self.watched)/receive_signal(io, \&child.watched)/' > "$out/child-receive.rs"
-
   body '^    fn protect[(]' 's/self.saved/*saved/' > "$out/protect-guard.rs"
   {
     echo '{'
@@ -281,7 +276,7 @@ runCommand "linux-native-delivery" { } ''
   sed -n 's/^pub const SI_KERNEL: u32 = \(.*\);/const SI_KERNEL: i32 = \1;/p' "$abi/general.rs" >> "$out/constants.rs"
   sed -n 's/^pub const EINTR: u32 = \(.*\);/const EINTR: i32 = \1;/p' "$abi/errno.rs" >> "$out/constants.rs"
 
-  for fragment in watched receive errno mask gnu-empty gnu-add musl-empty musl-add named rustix constants exit exit-reset exit-unblock exit-raise new-pid getpid pid-word raw-pid pid-opcodes spawn-mask child-receive supervise-command run-command protect-guard release-guard drop-guard; do
+  for fragment in watched receive errno mask gnu-empty gnu-add musl-empty musl-add named rustix constants exit exit-reset exit-unblock exit-raise new-pid getpid pid-word raw-pid pid-opcodes supervise-command run-command protect-guard release-guard drop-guard; do
     test -s "$out/$fragment.rs"
   done
 ''

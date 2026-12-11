@@ -153,6 +153,7 @@ pub(super) open spec fn field_body(log:History,at:Address,depth:nat,cwd:bool,rep
     if log.last() matches Reply::Encode(address,i,s,_,_) && address == at && i == group && s == start && log.len() > 0 {
         let body = log.drop_last();
         &&& child(body,occurrence,depth,cwd,replaying,spelling,true)
+        &&& (cwd && replaying ==> obs::edited(body))
         &&& (replaying && obs::edited(body) ==> (body.last() matches Reply::Stage(reg) && reg.image.path == log.last()->Encode_3
             && (complete ==> log.last()->Encode_4 is Some)))
     } else {
@@ -325,5 +326,129 @@ pub(super) proof fn close_child(entry:Reply,body:History,stage:Option<Reply>,at:
     } else { assert(elements =~= body); }
 }
 
+
+pub(super) proof fn frame_scope(log:History,at:Address,width:nat,depth:nat,cwd:bool,replaying:bool,index:int,end:ArgEnd)
+    requires groups(log,at,width,depth,cwd,replaying,index,end),
+    ensures obs::grows(Seq::empty(),log,obs::group_suffix(at,index)),
+    decreases log.len(),3int,
+{
+    if log.len() != 0 {
+        if let Some((next,_,shape)) = log[0]->Group_2 {
+            if end is Cut && group(log.skip(1),at,depth,cwd,replaying,index,shape,false) {
+                group_scope(log.skip(1),at,depth,cwd,replaying,index,shape,false);
+            } else {
+                let cut = boundary(log,(at,Site::Group(next)));
+                group_scope(log.subrange(1,cut),at,depth,cwd,replaying,index,shape,true);
+                frame_scope(log.skip(cut),at,width,depth,cwd,replaying,next,end);
+            }
+        }
+        assert forall|i:int| 0 <= i < log.len() implies (obs::group_suffix(at,index))(#[trigger] log[i].key()) by {
+            if i > 0 && log[0]->Group_2 is Some {
+                let (next,_,shape) = log[0]->Group_2->Some_0;
+                let whole = log.skip(1);
+                if end is Cut && group(whole,at,depth,cwd,replaying,index,shape,false) {
+                    assert(whole[i-1] == log[i]);
+                } else {
+                    let cut = boundary(log,(at,Site::Group(next)));
+                    if i < cut { assert(log.subrange(1,cut)[i-1] == log[i]); }
+                    else { assert(log.skip(cut)[i-cut] == log[i]); }
+                }
+            }
+        }
+    }
+}
+
+pub(super) open spec fn only_group(at:Address,index:int) -> obs::Region {
+    |key:Key| (obs::group_suffix(at,index))(key) && !(obs::group_suffix(at,index+1))(key)
+}
+
+pub(super) proof fn group_scope(log:History,at:Address,depth:nat,cwd:bool,replaying:bool,index:int,shape:Shape,complete:bool)
+    requires group(log,at,depth,cwd,replaying,index,shape,complete), index >= 0,
+    ensures obs::grows(Seq::empty(),log,only_group(at,index)),
+    decreases log.len(),2int,
+{
+    if let Shape::Fields(operand,_) = shape {
+        field_scope(log,at,depth,cwd,replaying,index,operand,0,if complete { ListEnd::Done } else { ListEnd::Cut });
+    }
+    assert forall|i:int| 0 <= i < log.len() implies only_group(at,index)(#[trigger] log[i].key()) by {
+        if shape is Fields { assert((obs::field_suffix(at,index,0))(log[i].key())); }
+    }
+}
+
+proof fn field_scope(log:History,at:Address,depth:nat,cwd:bool,replaying:bool,index:int,operand:Seq<u8>,cursor:int,end:ListEnd)
+    requires fields(log,at,depth,cwd,replaying,index,operand,cursor,end), cursor >= 0,
+    ensures obs::grows(Seq::empty(),log,obs::field_suffix(at,index,0)),
+    decreases log.len(),1int,
+{
+    if log.len() != 0 {
+        if log[0]->Field_3 matches Ok(Some(field)) && field.valid(cursor,operand.len()) {
+            let field = log[0]->Field_3->Ok_0->Some_0;
+            if end is Cut && field_body(log.skip(1),at,depth,cwd,replaying,index,field,operand,false) {
+                field_body_scope(log.skip(1),at,depth,cwd,replaying,index,field,operand,false);
+            } else {
+                let cut = boundary(log,(at,Site::Field(index,field.next as int)));
+                field_body_scope(log.subrange(1,cut),at,depth,cwd,replaying,index,field,operand,true);
+                field_scope(log.skip(cut),at,depth,cwd,replaying,index,operand,field.next as int,end);
+            }
+        }
+        assert forall|i:int| 0 <= i < log.len() implies (obs::field_suffix(at,index,0))(#[trigger] log[i].key()) by {
+            if i > 0 {
+                let field = log[0]->Field_3->Ok_0->Some_0;
+                let all = log.skip(1);
+                if end is Cut && field_body(all,at,depth,cwd,replaying,index,field,operand,false) {
+                    assert(all[i-1] == log[i]);
+                } else {
+                    let cut = boundary(log,(at,Site::Field(index,field.next as int)));
+                    if i < cut { assert(log.subrange(1,cut)[i-1] == log[i]); }
+                    else { assert(log.skip(cut)[i-cut] == log[i]); }
+                }
+            }
+        }
+    }
+}
+
+proof fn field_body_scope(log:History,at:Address,depth:nat,cwd:bool,replaying:bool,index:int,field:IncludeField,operand:Seq<u8>,complete:bool)
+    requires field_body(log,at,depth,cwd,replaying,index,field,operand,complete),
+    ensures obs::grows(Seq::empty(),log,obs::field_suffix(at,index,0)),
+    decreases log.len(),5int,
+{
+    let start = field.span.start as int;
+    let at_child = at.push((index,start));
+    let with_encode = log.last() matches Reply::Encode(address,i,s,_,_) && address == at && i == index && s == start && log.len() > 0;
+    let body = if with_encode { log.drop_last() } else { log };
+    child_scope(body,at_child,depth,cwd,replaying,field.filename(operand),complete || with_encode);
+    assert forall|i:int| 0 <= i < log.len() implies (obs::field_suffix(at,index,0))(#[trigger] log[i].key()) by {
+        if i < body.len() {
+            assert(body[i] == log[i]);
+            assert((obs::subtree(at_child))(body[i].key()));
+            let key = log[i].key();
+            assert(super::replay::prefix(at,key.0));
+            assert(key.0[at.len() as int] == (index,start));
+        } else { assert(log[i] == log.last()); }
+    }
+}
+
+proof fn child_scope(log:History,at:Address,depth:nat,cwd:bool,replaying:bool,spelling:Seq<u8>,complete:bool)
+    requires child(log,at,depth,cwd,replaying,spelling,complete),
+    ensures obs::grows(Seq::empty(),log,obs::subtree(at)),
+    decreases log.len(),4int,
+{
+    if log.len() != 0 {
+        let items = log.skip(1);
+        let stage = items.len() > 0 && end_stage(items.last(),at);
+        let groups = if stage { items.drop_last() } else { items };
+        if let Some(data) = log[0]->Read_2 {
+            let end = if stage || complete { ArgEnd::At(data.prepared.len() as int) } else { ArgEnd::Cut };
+            frame_scope(groups,at,data.prepared.len(),(depth-1) as nat,cwd,replaying,0,end);
+        }
+        assert forall|i:int| 0 <= i < log.len() implies (obs::subtree(at))(#[trigger] log[i].key()) by {
+            if i == 0 || stage && i == log.len()-1 {
+                assert(log[i].key().0 == at);
+            } else {
+                assert(groups[i-1] == log[i]);
+            }
+        }
+    }
+}
 
 }

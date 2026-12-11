@@ -165,26 +165,36 @@ pub(crate) proof fn name_origin(image: Seq<u8>, shoff: u64, i: int, names_at: u6
 // The native NameBytes adapter supplies this operation to object::read::StringTable.
 struct NameBytes<'a>(&'a [u8]);
 
+fn checked_name(bytes: &[u8], start: u64, end: u64, delimiter: u8) -> (r: Option<&[u8]>)
+    requires delimiter == 0,
+    ensures match r {
+        Some(name) => name_in(bytes@, start as int, end as int) == Some(name@),
+        None => name_in(bytes@, start as int, end as int) is None,
+    },
+{
+    let got = read_until(bytes, start, end, delimiter);
+    proof {
+        if let Some(s) = got {
+            let window = bytes@.subrange(start as int, end as int);
+            window.index_of_first_ensures(0);
+            let n = bytes::position(window, 0);
+            if n < s.len() { assert(s@[n] == 0); assert(s@.contains(0)); }
+            if n > s.len() { assert(window[s.len() as int] == 0); }
+            assert(s@ =~= window.take(n));
+        }
+    }
+    got
+}
+
 impl<'a> NameBytes<'a> {
-    fn read_bytes_at_until(self, range: core::ops::Range<u64>, delim: u8) -> (r: Result<&'a [u8], ()>)
-        requires delim == 0,
+    fn read_bytes_at_until(self, range: core::ops::Range<u64>, delimiter: u8) -> (r: Result<&'a [u8], ()>)
+        requires delimiter == 0,
         ensures match r {
             Ok(s) => name_in(self.0@, range.start as int, range.end as int) == Some(s@),
             Err(()) => name_in(self.0@, range.start as int, range.end as int) is None,
         },
     {
-        let got = read_until(self.0, range.start, range.end, delim);
-        proof {
-            if let Some(s) = got {
-                let window = self.0@.subrange(range.start as int, range.end as int);
-                window.index_of_first_ensures(0);
-                let n = bytes::position(window, 0);
-                if n < s.len() { assert(s@[n] == 0); assert(s@.contains(0)); }
-                if n > s.len() { assert(window[s.len() as int] == 0); }
-                assert(s@ =~= window.take(n));
-            }
-        }
-        got.ok_or(())
+        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/name_bytes.rs"))
     }
 }
 

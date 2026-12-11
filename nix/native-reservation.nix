@@ -126,6 +126,22 @@ runCommand "native-publication-reservation" { } ''
     -e 's/_ => .*,$/else { Some(Component::Normal(comp)) }/' > "$out/component-bytes.rs"
   sed -n '929s/self.path = \&self.path\[size..\];/path = \&path[size..]/p' std/src/path.rs > "$out/front-consume.rs"
 
+  # Unix starts at StartDir and has no platform prefix. A forward projection
+  # retains only that initial marker and the unconsumed byte slice.
+  grep -Fq '            front: const { if HAS_PREFIXES { State::Prefix } else { State::StartDir } },' std/src/path.rs
+  grep -Fxq 'pub const HAS_PREFIXES: bool = false;' std/src/sys/path/unix.rs
+  sed -n '3246,3247p' std/src/path.rs | sed -e 's/Components {/Self { leading: true,/;s/self.as_u8_slice(),/path }/' > "$out/components-forward.rs"
+  grep -Fq "            [b'.'] => true," std/src/path.rs
+  grep -Fq "            [b'.', b, ..] => self.is_sep_byte(*b)," std/src/path.rs
+  printf '%s\n' "path.len() > 0 && path[0] == b'.' && (path.len() == 1 || path[1] == b'/')" > "$out/component-leading-dot.rs"
+  grep -Fq '    !path.is_empty() && is_sep_byte(path[0])' std/src/path.rs
+  grep -Fq '                    if self.has_physical_root {' std/src/path.rs
+  grep -Fq '                    } else if self.include_cur_dir() {' std/src/path.rs
+  test "$(grep -c -F '                        self.path = &self.path[1..];' std/src/path.rs)" = 2
+
+  grep -Fxq '        self.inner.as_encoded_bytes()' std/src/path.rs
+  grep -Fxq '        self.as_encoded_bytes().eq(other.as_encoded_bytes())' std/src/ffi/os_str.rs
+  grep -Fxq '        &self.as_inner().inner' std/src/os/unix/ffi/os_str.rs
   # The reverse cursor consumes one ordinary final component, then trims
   # empty and '.' components from its parent slice.
   take '796,801p' std/src/path.rs | sed \

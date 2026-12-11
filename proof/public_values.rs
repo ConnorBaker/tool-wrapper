@@ -1,7 +1,16 @@
 //! Public byte and path entry points with std observations projected to byte and component values.
 
 use crate::{blank, lexical, prefix_map_parse as parse, remap, scan::HASH_LEN};
-use vstd::{prelude::*, std_specs::iter::IteratorSpec};
+use crate::{
+    bytes,
+    path_coordinates::{Forward, path_parts},
+};
+use vstd::prelude::*;
+
+#[path = "public_values_environment.rs"]
+mod environment;
+
+use environment::{Environment, lookup, observed, var_os};
 
 mod io {
     pub(super) use super::Error;
@@ -20,17 +29,6 @@ impl Error {
 type Bytes = Seq<u8>;
 type Rules = Seq<(Bytes, Bytes)>;
 type Rule = (Vec<u8>, Vec<u8>);
-type Read = (Seq<char>, Option<Bytes>);
-
-spec fn observed(value: Option<Vec<u8>>) -> Option<Bytes> {
-    match value { Some(bytes) => Some(bytes@), None => None }
-}
-
-trait Environment {
-    spec fn reads(&self) -> Seq<Read>;
-    fn var_os(&mut self, key: &str) -> (value: Option<Vec<u8>>)
-        ensures final(self).reads() == old(self).reads().push((key@, observed(value)));
-}
 
 struct PathPrefixMap(Vec<Rule>);
 
@@ -46,16 +44,15 @@ spec fn map_view(result: Result<PathPrefixMap,Error>) -> Result<Rules,Error> {
 }
 
 impl PathPrefixMap {
-    fn from_environment<E: Environment>(environment: &mut E) -> (r: Result<Self,Error>)
-        ensures
-            final(environment).reads().len() == old(environment).reads().len() + 1,
-            final(environment).reads().drop_last() == old(environment).reads(),
-            ({
-                let (key,value) = final(environment).reads().last();
-                &&& key == ("BUILD_PATH_PREFIX_MAP")@
-                &&& map_view(r) == decoded(value.unwrap_or(Seq::empty()))
-            }),
-    { include!(concat!(env!("PUBLIC_VALUES"), "/environment.rs")) }
+    fn from_environment(environment: &impl Environment) -> (r: Result<Self,Error>)
+        ensures map_view(r) == decoded(lookup(environment.rows(),
+            b"BUILD_PATH_PREFIX_MAP"@).unwrap_or(Seq::empty())),
+    {
+        proof { reveal_byteslit(b"BUILD_PATH_PREFIX_MAP"); }
+        assert(!b"BUILD_PATH_PREFIX_MAP"@.contains(b'='));
+        assert(b""@ =~= Seq::<u8>::empty());
+        include!(concat!(env!("PUBLIC_VALUES"), "/environment.rs"))
+    }
 
     fn parse(encoded: &[u8]) -> (r: Result<Self,Error>)
         ensures map_view(r) == decoded(encoded@),
@@ -70,23 +67,66 @@ impl PathPrefixMap {
     { include!(concat!(env!("PUBLIC_VALUES"), "/remap.rs")) }
 }
 
-enum Component<'a> { RootDir, CurDir, ParentDir, Normal(&'a [u8]) }
+spec fn parent() -> Bytes { (b"..")@ }
 
-// These are the components supplied by std's Unix Path iterator. A successful
-// strip_prefix exposes exactly the suffix after a whole-component prefix.
-type Path<'a> = &'a [Component<'a>];
-trait Paths {
-    fn suffix<'a>(&self, path: Path<'a>, base: Path<'_>) -> (tail: Option<Path<'a>>)
-        ensures
-            match tail {
-                Some(components) => base@.is_prefix_of(path@) && components@ == path@.skip(base.len() as int),
-                None => !base@.is_prefix_of(path@),
-            };
+fn is_parent(part: &[u8]) -> (r: bool)
+    ensures r == (part@ == parent()),
+{
+    bytes::equal(part,b"..")
 }
 
-spec fn suffix_hash(parts: Seq<Component<'_>>) -> Option<Bytes> {
-    if parts.len() > 0 && parts.skip(1).all(|part: Component| !(part is ParentDir)) {
-        match parts[0] { Component::Normal(name) => lexical::item_hash(name@), _ => None }
+spec fn normal(part: Bytes) -> bool {
+    part != (b"/")@ && part != (b".")@ && part != parent()
+}
+
+fn as_normal(part: Option<&[u8]>) -> (r: Option<&[u8]>)
+    ensures r == match part { Some(name) if normal(name@) => Some(name), _ => None },
+{
+    let name = part?;
+    if bytes::equal(name,b"/") || bytes::equal(name,b".") || is_parent(name) {
+        None
+    } else { Some(name) }
+}
+
+fn equal_component(candidate: Option<&[u8]>, expected: &[u8]) -> (r: bool)
+    ensures r == (candidate matches Some(name) && name@ == expected@),
+{
+    match candidate { Some(name) => bytes::equal(name,expected), None => false }
+}
+
+#[verifier::loop_isolation(false)]
+fn contains_parent(parts: &mut Forward<'_>) -> (r: bool)
+    ensures r == old(parts).remaining().contains(parent()),
+{
+    let ghost start = parts.remaining();
+    loop
+        invariant start.contains(parent()) == parts.remaining().contains(parent()),
+        decreases parts.remaining().len(),
+    {
+        let ghost before = parts.remaining();
+        let Some(part) = parts.next() else { return false; };
+        proof {
+            let after = parts.remaining();
+            assert(before[0] == part@);
+            assert(before.skip(1) =~= after);
+            assert(before.contains(parent()) == (part@ == parent() || after.contains(parent()))) by {
+                if before.contains(parent()) && part@ != parent() {
+                    let i = choose|i:int| 0 <= i < before.len() && before[i] == parent();
+                    assert(after[i-1] == parent());
+                }
+                if after.contains(parent()) {
+                    let i = choose|i:int| 0 <= i < after.len() && after[i] == parent();
+                    assert(before[i+1] == parent());
+                }
+            }
+        }
+        if is_parent(part) { return true; }
+    }
+}
+
+spec fn suffix_hash(parts: Seq<Bytes>) -> Option<Bytes> {
+    if parts.len() > 0 && normal(parts[0]) && !parts.skip(1).contains(parent()) {
+        lexical::item_hash(parts[0])
     } else { None }
 }
 
@@ -103,9 +143,10 @@ impl StoreHash {
         ensures hash_view(hash) == if lexical::valid(bytes@) { Some(bytes@) } else { None },
     { include!(concat!(env!("PUBLIC_VALUES"), "/bare_hash.rs")) }
 
-    fn from_store_path(paths: &impl Paths, store_dir: Path<'_>, path: Path<'_>) -> (r: Option<Self>)
-        ensures hash_view(r) == if store_dir@.is_prefix_of(path@) {
-            suffix_hash(path@.skip(store_dir.len() as int))
+    #[verifier::loop_isolation(false)]
+    fn from_store_path(store_dir:&[u8],path:&[u8]) -> (r: Option<Self>)
+        ensures hash_view(r) == if path_parts(store_dir@).is_prefix_of(path_parts(path@)) {
+            suffix_hash(path_parts(path@).skip(path_parts(store_dir@).len() as int))
         } else { None },
     { include!(concat!(env!("PUBLIC_VALUES"), "/store_path.rs")) }
 

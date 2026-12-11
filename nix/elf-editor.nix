@@ -51,6 +51,39 @@ runCommand "native-elf-editor" { } ''
     s/header.e_ident().abi_version/read_value!(bytes, 8, u8)/
     s/header.e_version(LittleEndian)/read_value!(bytes, 20, u32)/
   ' | wrap version_fields
+  body "$reader" '    fn header(' '    ' | sed '1d' |
+    sed -z 's/self\n            \.data\n            \.cache\n            \.finish(Header::parse(self.data), unsupported)/finish_header(parse(self, state), unsupported)/' |
+    sed 's/|| io::Error::other("\(.*\)")/verus_exec_expr!(|| -> (r:Error) ensures r == Error::Identification, { identification_error(b"\1") })/;
+      s/let endian = header.endian()/let _endian = header.ident.endian()/;
+      s/\.map_err(|_| unsupported())/.map_err(verus_exec_expr!(|_:Error| -> (r:Error) ensures r == Error::Identification, { unsupported() }))/;
+      s/Decoded {/WireTables {/; s/^                header,$/                header: header.header,/;
+      s/u64::from(header.e_ehsize(endian))/header.header_size as u64/;
+      s/header.e_shoff(endian)/header.header.e_shoff/;
+      s/header.e_shnum(endian)/header.header.e_shnum/;
+      s/header.e_phoff(endian)/header.header.e_phoff/;
+      s/ElfHeaderVersion::from_header(header)/header.version/;' | wrap identify
+  table_body() {
+    body "$reader" "    fn $1(" '    ' | sed '1d' |
+      sed -z 's/self\.data\n            \.cache\n            \.result/self.data.cache.result/g'
+  }
+  table_body sections | sed \
+    's/self.data.cache.result(self.header.section_headers(LittleEndian, self.data))/section_slice!(R, self.header.section_headers(LittleEndian, \&self.data, state))/' | wrap sections
+  table_body name_index | sed \
+    -e 's/self.data.cache.result(self.header.section_strings_index(LittleEndian, self.data))/self.header.section_strings_index(LittleEndian, \&self.data, state)/' \
+    -e 's/\.map(|index| \(.*\))/.map(verus_exec_expr!(|index:SectionIndex| -> (r:usize) ensures r == index.0, { \1 }))/' | wrap name_index
+  table_body kind | sed \
+    -e 's/table_driver::RowKind/RowKind/; s/row.sh_type(LittleEndian).0/row.sh_type(elf_wire_rows::LittleEndian)/' \
+    -e 's/row.sh_flags(LittleEndian).contains(abi::SHF_COMPRESSED)/row.sh_flags(elf_wire_rows::LittleEndian) \& 0x800 != 0/' | wrap kind
+  table_body strings | sed \
+    's/self.data.cache.result(row.data(LittleEndian, self.data))/row.data(elf_wire_rows::LittleEndian, \&self.data, state)/' | wrap strings
+  awk '/^impl.*ReadRef.*for NameBytes/,/^}/' "$reader" > "$TMPDIR/names"
+  body "$TMPDIR/names" '    fn read_bytes_at_until(' '    ' |
+    sed '1d; s/\bread_until(/checked_name(/' | wrap name_bytes
+  body "$reader" '    fn program_count(' '    ' | sed '1d' |
+    sed -z 's/data\n                \.cache\n                \.result(header.program_headers(LittleEndian, data))/header.program_headers(LittleEndian, \&data, state)/' |
+    sed 's/header.e_phoff(LittleEndian)/header.e_phoff/;
+      s/data.cache.result(header.phnum(LittleEndian, data))/header.phnum(LittleEndian, \&data, state)/;
+      s/rows.len()/program_table_len(rows)/; s/malformed_elf()/Error::Malformed/' | wrap program_count
   body "$reader" '    fn allows(' '    ' | sed '1d; s/(self.policy)(/self.policy.call(/' | wrap version_call
   body "$reader" 'pub(super) fn tables<' "" | sed -n '/    table_driver::admit(/,$p' |
     sed '/data: Metadata { file, cache }/c\        data,
@@ -75,6 +108,9 @@ runCommand "native-elf-editor" { } ''
 
   # The native cache delegates directly to the shared first-error
   # projection. Pinned Verus ReadRef carries that error at the failed call.
-  grep -Fx '        metadata_cache::finish(self.read_error.take(), parsed, format_error)' "$reader"
+  test "$(body "$reader" '    fn result<' '    ' | sed '1d')" = \
+    '        self.finish(parsed, malformed_elf)'
+  test "$(body "$reader" '    fn finish<' '    ' | sed -n '/) -> io::Result<T> {/,$p' | sed '1d')" = \
+    '        metadata_cache::finish(self.read_error.take(), parsed, format_error)'
   grep -Fx '            Artifact::File(_) => self.file_bytes_at(offset, count),' "$reader"
 ''

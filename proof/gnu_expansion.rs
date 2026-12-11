@@ -448,4 +448,453 @@ proof fn staged_arguments<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,initial
     i
 }
 
+// Borrow the staged image when this occurrence's edited spelling names it.
+spec fn replay_files(log:History,other:Files) -> Files {
+    |at:Address,path:Bytes| {
+        match obs::lookup(log,(at,Site::Stage)) {
+            Some(Reply::Stage(reg)) if reg.image.path == path => Some(reg.image.bytes),
+            _ => other(at,path),
+        }
+    }
+}
+
+spec fn edited_reply(log:History,root:Address,argv:Words,other:Files,reply:Reply) -> bool {
+    match reply {
+        Reply::Group(at,i,Some((_,prefix,shape))) =>
+            prefix == (if shape is Word { Bytes::empty() } else { seq![b'@'] })
+                && matches_reply(log,root,argv,other,reply),
+        Reply::Word(_,_,word) =>
+            (word.replacement matches Some(bytes) ==> !include_word(bytes) && !bytes.contains(0))
+                && matches_reply(log,root,argv,other,reply),
+        Reply::Read(at,path,Some(data)) => obs::lookup(log,(at,Site::Stage)) is None ==>
+            other(at,path) == Some(data.contents)
+                && lexer::decoded(data.contents,data.decoded) && data.decoded == data.prepared,
+        Reply::Encode(_,_,_,path,answer) => answer == Some(path),
+        _ => matches_reply(log,root,argv,other,reply),
+    }
+}
+
+spec fn edited_profile(log:History,root:Address,argv:Words,other:Files) -> bool {
+    &&& obs::keys(log).no_duplicates()
+    &&& render::staged_since(Seq::empty(),log,|argv:Words,bytes:Bytes| gnu_represents(bytes,argv))
+    &&& forall|reply:Reply| #[trigger] log.contains(reply) ==> edited_reply(log,root,argv,other,reply)
+}
+
+spec fn edited_words(log:History) -> Words {
+    log.filter(|e:Reply| e is Word)
+        .map_values(|e:Reply| e->Word_2.replacement.unwrap_or(e->Word_2.word[0]))
+}
+
+proof fn edits_join(left:History,right:History)
+    ensures edited_words(left+right) == edited_words(left)+edited_words(right),
+{
+    History::filter_distributes_over_add(left,right,|e:Reply| e is Word);
+    assert(edited_words(left+right) =~= edited_words(left)+edited_words(right));
+}
+
+proof fn edits_single(reply:Reply)
+    ensures edited_words(seq![reply]) == if reply is Word { seq![reply->Word_2.replacement.unwrap_or(reply->Word_2.word[0])] } else { Words::empty() },
+{
+    reveal_with_fuel(Seq::filter,2);
+    assert(seq![reply].drop_last() =~= History::empty());
+    assert(edited_words(seq![reply]) =~= if reply is Word { seq![reply->Word_2.replacement.unwrap_or(reply->Word_2.word[0])] } else { Words::empty() });
+}
+
+proof fn within(log:History,start:int,end:int,reply:Reply,at:int)
+    requires 0 <= start <= end <= log.len(), 0 <= at < end-start, log.subrange(start,end)[at] == reply,
+    ensures log.contains(reply), log[start+at] == reply,
+{
+    log.lemma_index_contains(start+at);
+}
+
+proof fn fresh_upto(log:History,old:int,new:int,region:obs::Region)
+    requires 0 <= old <= new <= log.len(), obs::fresh(log.take(old),region), obs::fresh(log.subrange(old,new),region),
+    ensures obs::fresh(log.take(new),region),
+{
+    assert forall|i:int| 0 <= i < new implies !region(#[trigger] log.take(new)[i].key()) by {
+        if i < old { assert(log.take(new)[i] == log.take(old)[i]); }
+        else { assert(log.take(new)[i] == log.subrange(old,new)[i-old]); }
+    }
+}
+
+proof fn fresh_after(log:History,old:int,new:int,region:obs::Region)
+    requires 0 <= new <= old <= log.len(), obs::fresh(log.skip(old),region), obs::fresh(log.subrange(new,old),region),
+    ensures obs::fresh(log.skip(new),region),
+{
+    assert forall|i:int| 0 <= i < log.len()-new implies !region(#[trigger] log.skip(new)[i].key()) by {
+        if i+new < old { assert(log.skip(new)[i] == log.subrange(new,old)[i]); }
+        else { assert(log.skip(new)[i] == log.skip(old)[(i+new)-old]); }
+    }
+}
+
+spec fn selected_args(log:History,at:Address,argv:Words,rendered:bool) -> Words {
+    if rendered { render::arguments(log,at,argv).words } else { argv }
+}
+
+#[verifier::rlimit(50)]
+proof fn edited_frame(log:History,start:int,end:int,root:Address,original:Words,files:Files,
+    at:Address,argv:Words,depth:nat,index:int,rendered:bool)
+    requires
+        0 <= start <= end <= log.len(),
+        edited_profile(log,root,original,files),
+        source(log,root,original,at) == Some(argv),
+        prefix(root,at),
+        0 <= index <= argv.len(),
+        order::groups(log.subrange(start,end),at,argv.len(),depth,true,true,index,ArgEnd::At(argv.len() as int)),
+        obs::fresh(log.take(start),obs::group_suffix(at,index)),
+        obs::fresh(log.skip(end),obs::group_suffix(at,index)),
+        rendered ==> render::complete(log,at,argv),
+        !rendered ==> !obs::edited(log.subrange(start,end)),
+    ensures vendor(replay_files(log,files),at,selected_args(log,at,argv,rendered),depth,index)
+        == Some(edited_words(log.subrange(start,end))),
+    decreases end-start, 2int,
+{
+    let part = log.subrange(start,end);
+    let actual = selected_args(log,at,argv,rendered);
+    if part.len() == 0 {
+        assert(index == argv.len());
+        if rendered {
+            render::arguments_length(log,at,argv);
+        }
+        assert(actual.len() == argv.len());
+        reveal(vendor);
+        assert(edited_words(part) =~= Words::empty());
+    } else {
+        let entry = part[0];
+        within(log,start,end,entry,0);
+        assert(edited_reply(log,root,original,files,entry));
+        let (next,_,shape) = entry->Group_2->Some_0;
+        assert(next == index+1);
+        let cut = order::boundary(part,(at,Site::Group(next)));
+        let body = part.subrange(1,cut);
+        let tail = part.skip(cut);
+        let split = start + cut;
+        assert(order::group_ending(part,at,argv.len(),depth,true,true,index,next,shape,ArgEnd::At(argv.len() as int),cut));
+        assert(tail =~= log.subrange(split,end));
+        assert(body =~= log.subrange(start+1,split));
+        assert(part =~= seq![entry]+(body+tail));
+        order::group_scope(body,at,depth,true,true,index,shape,true);
+        order::frame_scope(tail,at,argv.len(),depth,true,true,next,ArgEnd::At(argv.len() as int));
+        assert(obs::fresh(log.subrange(start,split),obs::group_suffix(at,next))) by {
+            assert forall|i:int| 0 <= i < split-start implies !(obs::group_suffix(at,next))(#[trigger] log.subrange(start,split)[i].key()) by {
+                if i == 0 { assert(log.subrange(start,split)[i] == entry); }
+                else { assert(log.subrange(start,split)[i] == body[i-1]); }
+            }
+        }
+        assert(obs::fresh(log.take(start),obs::group_suffix(at,next)));
+        fresh_upto(log,start,split,obs::group_suffix(at,next));
+        assert(obs::fresh(log.skip(end),obs::group_suffix(at,next)));
+        obs::edited_join(body,tail);
+        obs::edited_join(seq![entry],body+tail);
+        if rendered {
+            render::selected_word(log,at,argv,entry);
+        }
+        assert(actual.len() == argv.len());
+        assert(next <= actual.len());
+        edited_frame(log,split,end,root,original,files,at,argv,depth,next,rendered);
+        if shape is Word {
+            assert(body.len() == 1);
+            let word = body[0];
+            within(log,start+1,split,word,0);
+            assert(edited_reply(log,root,original,files,word));
+            obs::lookup_observed(log,start+1);
+            let expected = word->Word_2.replacement.unwrap_or(argv[index]);
+            assert(rendered ==> actual[index] == expected);
+            assert(!rendered ==> actual[index] == expected);
+            assert(!include_word(expected));
+            assert(body =~= seq![word]);
+            edits_single(word);
+            reveal(vendor_group);
+            assert(vendor_group(replay_files(log,files),at,actual[index],depth,index) == Some(edited_words(body)));
+        } else {
+            let lane = obs::field_suffix(at,index,0);
+            assert(obs::fresh(log.take(start),lane));
+            assert(obs::fresh(log.subrange(start,start+1),lane));
+            fresh_upto(log,start,start+1,lane);
+            assert(obs::fresh(log.skip(end),lane));
+            assert(obs::fresh(tail,lane));
+            fresh_after(log,end,split,lane);
+            edited_include(log,start+1,split,root,original,files,at,argv,depth,index,entry,rendered);
+        }
+        edits_single(entry);
+        edits_join(seq![entry],body+tail);
+        edits_join(body,tail);
+        reveal(vendor);
+    }
+}
+
+#[verifier::rlimit(80)]
+proof fn edited_include(log:History,start:int,end:int,root:Address,original:Words,files:Files,
+    at:Address,argv:Words,depth:nat,index:int,entry:Reply,rendered:bool)
+    requires
+        0 <= start <= end <= log.len(),
+        edited_profile(log,root,original,files),
+        source(log,root,original,at) == Some(argv), prefix(root,at),
+        0 <= index < argv.len(), include_word(argv[index]),
+        entry == Reply::Group(at,index,Some((index+1,seq![b'@'],Shape::Fields(argv[index].skip(1),None)))),
+        log.contains(entry),
+        order::fields(log.subrange(start,end),at,depth,true,true,index,argv[index].skip(1),0,ListEnd::Done),
+        obs::fresh(log.take(start),obs::field_suffix(at,index,0)),
+        obs::fresh(log.skip(end),obs::field_suffix(at,index,0)),
+        rendered ==> render::complete(log,at,argv),
+        !rendered ==> !obs::edited(log.subrange(start,end)),
+    ensures vendor_group(replay_files(log,files),at,selected_args(log,at,argv,rendered)[index],depth,index)
+        == Some(edited_words(log.subrange(start,end))),
+    decreases end-start, 1int,
+{
+    let group = log.subrange(start,end);
+    let operand = argv[index].skip(1);
+    let length = operand.len() as int;
+    let scan = group[0];
+    within(log,start,end,scan,0);
+    assert(edited_reply(log,root,original,files,scan));
+    let field = scan->Field_3->Ok_0->Some_0;
+    let cut = order::boundary(group,(at,Site::Field(index,length)));
+    assert(scan == Reply::Field(at,index,0,Ok(Some(field))));
+    assert(field.span.start == 0 && field.next == length && field.span.end == length && field.decoded is None);
+    assert(field.filename(operand) =~= operand);
+    assert(order::field_ending(group,at,depth,true,true,index,operand,field,ListEnd::Done,cut));
+    let stop = group[cut];
+    assert(group.skip(cut).len() != 0);
+    within(log,start,end,stop,cut);
+    assert(edited_reply(log,root,original,files,stop));
+    assert(stop == Reply::Field(at,index,length,Ok(None)));
+    assert(group.len() == cut+1);
+    let portion = group.subrange(1,cut);
+    let child = at.push((index,0));
+    assert(order::field_body(portion,at,depth,true,true,index,field,operand,true));
+    assert(portion.len() > 0);
+    let encoded = portion.last() matches Reply::Encode(a,q,r,_,_) && a == at && q == index && r == 0 && portion.len() > 0;
+    let body = if encoded { portion.drop_last() } else { portion };
+    assert(order::child(body,child,depth,true,true,operand,true));
+    assert(body.len() > 0 && depth > 0);
+    let read = body[0];
+    let data = read->Read_2->Some_0;
+    assert(portion[0] == read && read == Reply::Read(child,operand,Some(data)));
+    let rest = body.skip(1);
+    assert(body =~= seq![read]+rest);
+    obs::edited_join(seq![read],rest);
+    let stage = rest.len() > 0 && order::end_stage(rest.last(),child);
+    assert(stage == encoded);
+    let arms = if stage { rest.drop_last() } else { rest };
+    let child_start = start+2;
+    let child_end = child_start+arms.len() as int;
+    assert(arms =~= log.subrange(child_start,child_end));
+    assert(order::groups(arms,child,data.prepared.len(),(depth-1) as nat,true,true,0,ArgEnd::At(data.prepared.len() as int)));
+    order::frame_scope(arms,child,data.prepared.len(),(depth-1) as nat,true,true,0,ArgEnd::At(data.prepared.len() as int));
+    within(log,start,end,read,1);
+    obs::lookup_observed(log,start+1);
+    assert(source(log,root,original,child) == Some(data.prepared));
+    assert(edited_reply(log,root,original,files,read));
+    assert(prefix(root,child));
+    let lane = obs::group_suffix(child,0);
+    assert(obs::fresh(log.take(start),lane));
+    assert(obs::fresh(log.subrange(start,child_start),lane)) by {
+        assert(log.subrange(start,child_start) =~= seq![scan,read]);
+    }
+    fresh_upto(log,start,child_start,lane);
+    assert(obs::fresh(log.skip(end),lane));
+    let payload = if stage { body.last()->Stage_0.image } else { arbitrary() };
+    let out_path = if stage { payload.path } else { operand };
+    if stage {
+        let item = body.last();
+        assert(item is Stage && item->Stage_0.address == child);
+        assert(log[child_end] == item);
+        log.lemma_index_contains(child_end);
+        obs::lookup_observed(log,child_end);
+        assert(edited_reply(log,root,original,files,portion.last())) by {
+            assert(log[child_end+1] == portion.last());
+            log.lemma_index_contains(child_end+1);
+        }
+        assert(portion.last() == Reply::Encode(at,index,0,payload.path,Some(payload.path)));
+        assert(render::stage_image(log,child_end,|argv:Words,bytes:Bytes| gnu_represents(bytes,argv)));
+        let before = log.take(child_end);
+        assert(obs::keys(before) =~= obs::keys(log).take(child_end));
+        assert(obs::keys(before).no_duplicates()) by {
+            assert forall|i:int,j:int| 0 <= i < j < before.len() implies
+                #[trigger] obs::keys(before)[i] != #[trigger] obs::keys(before)[j] by {
+                assert(obs::keys(before)[i] == obs::keys(log)[i]);
+                assert(obs::keys(before)[j] == obs::keys(log)[j]);
+            }
+        }
+        assert(before[start+1] == read);
+        obs::lookup_observed(before,start+1);
+        obs::lookup_prefix(before,log,(child,Site::Read));
+        assert(obs::child_input(log.take(child_end),child) == Some(data));
+        assert(payload.path.len() > 0);
+        lexer::encoded_tokens(payload.bytes,payload.words);
+    } else {
+        assert(!obs::edited(arms));
+    }
+    assert(obs::fresh(log.subrange(child_end,end),lane)) by {
+        if stage { assert(log.subrange(child_end,end) =~= seq![body.last(),portion.last(),stop]); }
+        else { assert(log.subrange(child_end,end) =~= seq![stop]); }
+    }
+    fresh_after(log,end,child_end,lane);
+    if stage {
+        assert(obs::grows(log.take(child_end),log,|key:obs::Key| !lane(key))) by {
+            assert forall|i:int| child_end <= i < log.len() implies !lane(#[trigger] log[i].key()) by {
+                assert(log.skip(child_end)[i-child_end] == log[i]);
+            }
+        }
+        render::arguments_outside(log.take(child_end),log,child,data.prepared,|key:obs::Key| !lane(key));
+        assert(selected_args(log,child,data.prepared,true) == payload.words);
+    } else {
+        assert(portion =~= seq![read]+arms);
+        assert(group =~= seq![scan,read]+arms+seq![stop]);
+        no_stage_outside(log,start,end,at,index,arms,scan,read,stop);
+        lexer::decoded_tokens(data.contents,data.decoded);
+    }
+    edited_frame(log,child_start,child_end,root,original,files,child,data.prepared,(depth-1) as nat,0,stage);
+    let base = seq![scan,read];
+    let through = base+arms;
+    render::append(seq![],at,index,operand,scan);
+    render::append(seq![scan],at,index,operand,read);
+    assert(base =~= seq![scan].push(read));
+    assert(render::fields(History::empty(),at,index,operand) == render::Fields::initial(operand));
+    assert(render::fields(seq![scan],at,index,operand).field == Some(field));
+    assert(render::fields(base,at,index,operand).field == Some(field));
+    assert(render::fields(base,at,index,operand).text == operand);
+    assert(!render::fields(base,at,index,operand).changed && !render::fields(base,at,index,operand).spliced);
+    order::frame_scope(arms,child,data.prepared.len(),(depth-1) as nat,true,true,0,ArgEnd::At(data.prepared.len() as int));
+    assert(obs::grows(base,through,lane)) by {
+        assert forall|i:int| base.len() <= i < through.len() implies lane(#[trigger] through[i].key()) by {
+            assert(through[i] == arms[i-base.len()]);
+        }
+    }
+    render::elsewhere(base,through,at,index,operand,child);
+    let end_body = if stage { through.push(body.last()).push(portion.last()) } else { through };
+    assert(render::fields(through,at,index,operand).text == operand);
+    assert(render::fields(through,at,index,operand).field == Some(field));
+    if stage {
+        render::append(through,at,index,operand,body.last());
+        assert(render::fields(through.push(body.last()),at,index,operand).stage == Some(payload.path));
+        render::append(through.push(body.last()),at,index,operand,portion.last());
+        assert(operand.take(0) =~= Bytes::empty());
+        assert(operand.skip(length) =~= Bytes::empty());
+        let before = render::fields(through.push(body.last()),at,index,operand);
+        assert(before.field == Some(field) && before.text == operand);
+        assert(render::fields(end_body,at,index,operand).text == crate::byte_edits::splice(operand.len(),operand,0,length,payload.path));
+        reveal(crate::byte_edits::splice);
+        assert(render::fields(end_body,at,index,operand).text =~= payload.path);
+        assert(render::fields(end_body,at,index,operand).changed && render::fields(end_body,at,index,operand).spliced);
+    }
+    assert(group =~= end_body.push(stop));
+    render::append(end_body,at,index,operand,stop);
+    render::fields_from_slice(log,start,end,at,index,operand);
+    let fields = render::fields(log,at,index,operand);
+    assert(fields.text == out_path && fields.changed == stage && fields.spliced == stage);
+    if rendered {
+        render::selected_word(log,at,argv,entry);
+        assert(selected_args(log,at,argv,rendered)[index] =~= seq![b'@']+out_path);
+    } else {
+        assert(!stage) by {
+            if stage {
+                assert(obs::edited(body));
+                assert(group =~= seq![scan]+(body+seq![portion.last(),stop]));
+                obs::edited_join(body,seq![portion.last(),stop]);
+                obs::edited_join(seq![scan],body+seq![portion.last(),stop]);
+            }
+        }
+        assert(argv[index] =~= seq![b'@']+out_path);
+    }
+    edits_single(scan);
+    edits_single(read);
+    edits_single(stop);
+    edits_join(seq![scan],seq![read]);
+    assert(base =~= seq![scan]+seq![read]);
+    edits_join(base,arms);
+    if stage {
+        edits_single(body.last());
+        edits_single(portion.last());
+        assert(end_body =~= (through+seq![body.last()])+seq![portion.last()]);
+        edits_join(through,seq![body.last()]);
+        edits_join(through+seq![body.last()],seq![portion.last()]);
+    }
+    assert(group =~= end_body+seq![stop]);
+    edits_join(end_body,seq![stop]);
+    assert(edited_words(group) == edited_words(arms));
+    assert(out_path.len() > 0);
+    let captured = if stage { payload.bytes } else { data.contents };
+    let word = selected_args(log,at,argv,rendered)[index];
+    assert(include_word(word));
+    assert(word.skip(1) =~= out_path);
+    assert(replay_files(log,files)(child,out_path) == Some(captured));
+    assert(lexer::tokens(captured) == selected_args(log,child,data.prepared,stage));
+    assert(vendor_group(replay_files(log,files),at,selected_args(log,at,argv,rendered)[index],depth,index)
+        == vendor(replay_files(log,files),child,selected_args(log,child,data.prepared,stage),(depth-1) as nat,0));
+}
+
+proof fn no_stage_outside(log:History,start:int,end:int,at:Address,
+    index:int,arms:History,scan:Reply,read:Reply,stop:Reply)
+    requires
+        0 <= start <= end <= log.len(),
+        log.subrange(start,end) == seq![scan,read]+arms+seq![stop],
+        scan is Field, read is Read, stop is Field,
+        obs::fresh(log.take(start),obs::field_suffix(at,index,0)),
+        obs::fresh(log.skip(end),obs::field_suffix(at,index,0)),
+        obs::grows(Seq::empty(),arms,obs::group_suffix(at.push((index,0)),0)),
+    ensures obs::lookup(log,(at.push((index,0)),Site::Stage)) is None,
+{
+    let key = (at.push((index,0)),Site::Stage);
+    assert((obs::field_suffix(at,index,0))(key));
+    let keys = obs::keys(log);
+    keys.index_of_first_ensures(key);
+    if let Some(i) = keys.index_of_first(key) {
+        assert(log[i].key() == key);
+        let lane = obs::field_suffix(at,index,0);
+        if i < start { assert(lane(log.take(start)[i].key())); }
+        else if i >= end { assert(lane(log.skip(end)[i-end].key())); }
+        else {
+            let items = log.subrange(start,end);
+            let beginning = seq![scan,read];
+            let body = beginning+arms;
+            assert(items == body+seq![stop]);
+            assert(items.len() == 3+arms.len());
+            assert(log[i] == items[i-start]);
+            if i == start { assert(items[i-start] == scan); }
+            else if i == start+1 { assert(items[i-start] == read); }
+            else if i == end-1 { assert(items[i-start] == stop); }
+            else {
+                assert(2 <= i-start < body.len());
+                assert(items[i-start] == body[i-start]);
+                assert(body[i-start] == arms[i-start-2]);
+                assert((obs::group_suffix(at.push((index,0)),0))(arms[i-start-2].key()));
+            }
+        }
+    }
+}
+
+// Replay sees the edited argv, opening unchanged files through the caller's
+// environment and staged files through the exact retained object.
+proof fn compare_rewritten<I:replay::Session<F,E>,F,E>(
+    frame:&F,depth:nat,initial:I,observed:I,output:replay::ReplayResult<I::File,E>,files:Files,
+)
+    requires
+        replay::returned(frame,depth,initial,observed,output),
+        output matches Ok(core::ops::ControlFlow::Continue(_)),
+        !I::file_relative() && I::replay_mode(frame),
+        initial.progress().history.len() == 0,
+        I::encoding() == |argv:Words,bytes:Bytes| gnu_represents(bytes,argv),
+        forall|reply:Reply| #[trigger] observed.progress().history.contains(reply) ==>
+            edited_reply(observed.progress().history,I::address(frame),I::argv(frame),files,reply),
+    ensures {
+        let log = observed.progress().history;
+        let actual = match output {
+            Ok(core::ops::ControlFlow::Continue(Some((args,_)))) => crate::quoting::word_bytes(args@),
+            _ => I::argv(frame),
+        };
+        vendor(replay_files(log,files),I::address(frame),actual,depth,0) == Some(edited_words(log))
+    },
+{
+    let log = observed.progress().history;
+    let root = I::address(frame);
+    let original = I::argv(frame);
+    let rendered = output matches Ok(core::ops::ControlFlow::Continue(Some(_)));
+    assert(log.subrange(0,log.len() as int) =~= log);
+    assert(log.take(0) =~= History::empty());
+    assert(log.skip(log.len() as int) =~= History::empty());
+    edited_frame(log,0,log.len() as int,root,original,files,root,original,depth,0,rendered);
+}
+
 }

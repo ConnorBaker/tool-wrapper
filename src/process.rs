@@ -488,6 +488,7 @@ impl launch::Parent for LinuxLaunch {
         child: Self::Child,
         _: &impl signals::SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>,
     ) -> Option<UnrestoredStop<io::Error>> {
+        drop(child.handle);
         child.unrestored_stop
     }
 

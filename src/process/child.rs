@@ -101,6 +101,7 @@ impl WaitStatus {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum InvalidWait {
     WrongChild,
     UnknownStatus,

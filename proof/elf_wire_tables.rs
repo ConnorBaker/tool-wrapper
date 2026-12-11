@@ -31,6 +31,19 @@ macro_rules! section_zero {
     };
 }
 
+macro_rules! section_slice {
+    ($reader:ty, $result:expr) => {
+        match $result {
+            Ok(None) => {
+                let empty: &[WireRow] = &[];
+                Ok(empty)
+            }
+            Ok(Some(view)) => Ok(<$reader>::cast_rows(view)),
+            Err(error) => Err(error),
+        }
+    };
+}
+
 verus! {
 
 #[derive(Clone, Copy)]
@@ -458,6 +471,12 @@ impl WireRow {
     }
 }
 
+fn program_table_len(rows: Option<Borrow<'_, PROGRAM_WIDTH>>) -> (n: usize)
+    ensures n == match rows { Some(view) => view.count, None => 0 },
+{
+    match rows { Some(view) => view.count, None => 0 }
+}
+
 impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
     type Error = Error;
     type Raw = WireRow;
@@ -516,37 +535,23 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
     closed spec fn compressed_names_error() -> Error { Error::CompressedNames }
 
     fn sections(&self, state: &mut Self::State) -> Result<&'a [WireRow], Error> {
-        let result = self.header.section_headers(LittleEndian, &self.data, state);
-        match result {
-            Ok(None) => Ok(&[]),
-            Ok(Some(w)) => Ok(R::cast_rows(w)),
-            Err(e) => Err(e),
-        }
+        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/sections.rs"))
     }
 
     fn name_index(&self, state: &mut Self::State) -> Result<usize, Error> {
-        Ok(self.header.section_strings_index(LittleEndian, &self.data, state)?.0)
+        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/name_index.rs"))
     }
 
     fn kind(&self, row: &WireRow) -> RowKind {
-        RowKind {kind:row.sh_type(elf_wire_rows::LittleEndian),
-            compressed:row.sh_flags(elf_wire_rows::LittleEndian) & 0x800 != 0}
+        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/kind.rs"))
     }
 
     fn strings(&self, row: &WireRow, state: &mut Self::State) -> Result<&'a [u8], Error> {
-        row.data(elf_wire_rows::LittleEndian, &self.data, state)
+        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/strings.rs"))
     }
 
     fn program_count(&self, state: &mut Self::State) -> Result<u32, Error> {
-        if self.header.e_phoff == 0 {
-            self.header.phnum(LittleEndian, &self.data, state)
-        } else {
-            let rows = self.header.program_headers(LittleEndian, &self.data, state)?;
-            match rows {
-                Some(view) => u32::try_from(view.count).map_err(|_| Error::Malformed),
-                None => Ok(0),
-            }
-        }
+        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/program_count.rs"))
     }
 
     fn malformed(&self) -> Error { Error::Malformed }

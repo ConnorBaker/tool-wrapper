@@ -1,14 +1,14 @@
 //! Translate a returning synchronous Linux signal observation into supervision state.
 
 use crate::supervision::{Delivery, SignalKind, WatchedSignals};
-use crate::wake::{self, Notice, Schedule};
+use crate::wake::{self, Notice, Schedule, Timeline};
 use vstd::prelude::*;
 
 include!(concat!(env!("NATIVE_DELIVERY"), "/constants.rs"));
 include!(concat!(env!("NATIVE_DELIVERY"), "/rustix.rs"));
 include!(concat!(env!("NATIVE_DELIVERY"), "/watched.rs"));
 
-type Receipt = Result<Notice<Delivery<i32>>, i32>;
+pub(super) type Receipt = Result<Notice<Delivery<i32>>, i32>;
 
 verus! {
     #[derive(Clone, Copy)]
@@ -35,7 +35,7 @@ verus! {
         }
     }
 
-    spec fn watched() -> ISet<i32> {
+    pub(super) open spec fn watched() -> ISet<i32> {
         ISet::new(|n: i32| matches!(n, 1 | 2 | 3 | 10 | 12 | 15 | 17 | 18 | 20 | 21 | 22))
     }
 
@@ -46,7 +46,7 @@ verus! {
         else { prefix(numbers,(count - 1) as nat) | (1u64 << ((numbers[count - 1] - 1) as u32)) }
     }
 
-    spec fn watched_mask() -> Mask { Mask { word: 0x3b4a07 } }
+    pub(super) open spec fn watched_mask() -> Mask { Mask { word: 0x3b4a07 } }
 
     proof fn complete_mask(numbers: Seq<i32>)
         requires numbers == seq![1,15,10,12,2,3,20,21,22,18,17],
@@ -67,7 +67,7 @@ verus! {
         }
     }
 
-    spec fn kind(n: i32) -> SignalKind {
+    pub(super) open spec fn kind(n: i32) -> SignalKind {
         match n {
             20 | 21 | 22 => SignalKind::Stop(n),
             18 => SignalKind::Continue,
@@ -76,13 +76,13 @@ verus! {
         }
     }
 
-    struct Sample {
-        number: i32,
-        errno: i32,
-        code: i32,
+    pub(super) struct Sample {
+        pub(super) number: i32,
+        pub(super) errno: i32,
+        pub(super) code: i32,
     }
 
-    spec fn notice(o: Sample) -> Receipt {
+    pub(super) closed spec fn notice(o: Sample) -> Receipt {
         if o.number == -1 {
             if o.errno == 4 { Ok(Notice::Retry) } else { Err(o.errno) }
         } else if o.number == 17 {
@@ -94,18 +94,17 @@ verus! {
 
     // The result discriminant comes from libc; positive receipts are in the
     // requested blocked set. Only a SIGCHLD receipt can consume its pending bit.
-    spec fn sample(before: Schedule, after: Schedule, o: Sample) -> bool {
+    pub(super) closed spec fn sample(before: Schedule, after: Schedule, o: Sample) -> bool {
         &&& if o.number == -1 { 0 < o.errno <= 4095 } else { watched().contains(o.number) }
         &&& if o.number == 17 { wake::consumed(before,after) }
             else if o.number > 0 || o.errno == 4 { wake::undrained(before,after) }
             else { wake::advances(before,after) }
     }
 
-    trait Receiver {
+    pub(super) trait Receiver: Timeline {
         spec fn reads(&self) -> nat;
         spec fn pending_errno(&self) -> Option<i32>;
         spec fn history(&self) -> Seq<Sample>;
-        spec fn schedule(&self) -> Schedule;
 
         fn wait(&mut self, watched_set: &Mask, output: &mut Option<i32>) -> (number: i32)
             requires watched_set.members() == watched(), wake::offered(old(self).schedule()),
@@ -118,7 +117,8 @@ verus! {
                 } else {
                     *final(output) == Some(final(self).history().last().code)
                 },
-                final(self).reads() == old(self).reads();
+                final(self).reads() == old(self).reads(),
+                final(self).owner() == old(self).owner();
 
         // Reading thread-local errno does not change signal state or kernel history.
         fn errno(&mut self) -> (error: i32)
@@ -127,7 +127,8 @@ verus! {
                 final(self).reads() == old(self).reads() + 1,
                 final(self).pending_errno() is None,
                 final(self).history() == old(self).history(),
-                final(self).schedule() == old(self).schedule();
+                final(self).schedule() == old(self).schedule(),
+                final(self).owner() == old(self).owner();
     }
 }
 
@@ -222,7 +223,8 @@ fn read_code(info: Option<i32>) -> i32 {
 
 #[verus_spec(r =>
     requires result < 0 ==> old(io).pending_errno() is Some,
-    ensures final(io).history() == old(io).history(),
+    ensures final(io).owner() == old(io).owner(),
+        final(io).history() == old(io).history(),
         final(io).schedule() == old(io).schedule(),
         result < 0 ==> r == Err(old(io).pending_errno()->Some_0)
             && final(io).reads() == old(io).reads() + 1,
@@ -234,22 +236,24 @@ fn check_errno<I: Receiver>(io: &mut I, result: i32) -> Result<(), i32> {
 
 #[verus_spec(r =>
     requires watched_set.members() == watched(), wake::offered(old(io).schedule()),
-    ensures final(io).history() == old(io).history().push(final(io).history().last()),
+    ensures final(io).owner() == old(io).owner(),
+        final(io).history() == old(io).history().push(final(io).history().last()),
         r == notice(final(io).history().last()),
         final(io).reads() == old(io).reads() + if final(io).history().last().number < 0 { 1int } else { 0int },
+        r matches Ok(Notice::Signal(d)) ==> d.kind == kind(d.signal),
         match r {
             Ok(Notice::ChildChanged) => wake::consumed(old(io).schedule(),final(io).schedule()),
             Ok(_) => wake::undrained(old(io).schedule(),final(io).schedule()),
             Err(_) => wake::advances(old(io).schedule(),final(io).schedule()),
         },
 )]
-fn receive_signal<I: Receiver>(io: &mut I, watched_set: &Mask) -> Receipt {
+pub(super) fn receive_signal<I: Receiver>(io: &mut I, watched_set: &Mask) -> Receipt {
     include!(concat!(env!("NATIVE_DELIVERY"), "/receive.rs"))
 }
 
 use crate::inheritance::HookTarget;
 use crate::launch::{self, ChildSetup, Parent, Report, Stage, State};
-use crate::signals::{self, SignalIo, UnrestoredStop};
+use crate::signals::{self, SignalIo};
 use crate::staged::Duplicate;
 
 verus! {
@@ -298,47 +302,6 @@ fn getpid<K: ProcessId>(io: &mut K, arch: Architecture) -> (pid: i32)
 {
     let pid = include!(concat!(env!("NATIVE_DELIVERY"), "/getpid.rs"));
     include!(concat!(env!("NATIVE_DELIVERY"), "/pid-word.rs"))
-}
-
-struct LinuxChild<C> {
-    handle: C,
-    watched: Mask,
-    unrestored_stop: Option<UnrestoredStop<i32>>,
-}
-
-trait Spawn {
-    type Command;
-    type Handle;
-    spec fn attempts(&self) -> Seq<Self::Command>;
-    spec fn closed_stdin(&self) -> Seq<Self::Handle>;
-
-    fn stdio_spawn(&mut self, command: &mut Self::Command) -> (r: Result<Self::Handle, i32>)
-        ensures final(self).attempts() == old(self).attempts().push(*old(command)),
-            final(self).closed_stdin() == old(self).closed_stdin();
-
-    fn close_stdin(&mut self, handle: &mut Self::Handle)
-        ensures final(self).closed_stdin() == old(self).closed_stdin().push(*old(handle)),
-            final(self).attempts() == old(self).attempts();
-}
-
-fn spawn<I: Spawn>(io: &mut I, command: &mut I::Command, watched: &Mask)
-    -> (r: Result<LinuxChild<I::Handle>, i32>)
-    ensures final(io).attempts() == old(io).attempts().push(*old(command)),
-        match r {
-            Ok(child) => child.watched == *watched && child.unrestored_stop is None
-                && final(io).closed_stdin() == old(io).closed_stdin().push(final(io).closed_stdin().last()),
-            Err(_) => final(io).closed_stdin() == old(io).closed_stdin(),
-        },
-{
-    include!(concat!(env!("NATIVE_DELIVERY"), "/spawn-mask.rs"))
-}
-
-fn receive<I: Receiver, C>(io: &mut I, child: &LinuxChild<C>) -> (r: Receipt)
-    requires child.watched.members() == watched(), wake::offered(old(io).schedule()),
-    ensures final(io).history() == old(io).history().push(final(io).history().last()),
-        r == notice(final(io).history().last()),
-{
-    include!(concat!(env!("NATIVE_DELIVERY"), "/child-receive.rs"))
 }
 
 fn drive<'a, P, S, D>(

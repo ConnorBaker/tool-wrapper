@@ -25,6 +25,16 @@ verus! {
         pub pending: bool,
     }
 
+    // All native observations share the spawned handle identity, PID, and clock.
+    pub(super) trait Timeline {
+        spec fn schedule(&self) -> Schedule;
+        spec fn owner(&self) -> (int,i32);
+    }
+
+    pub(super) open spec fn undisturbed<T: Timeline + ?Sized>(before: &T, after: &T) -> bool {
+        before.owner() == after.owner() && undrained(before.schedule(), after.schedule())
+    }
+
     impl Schedule {
         pub(super) open spec fn notify_at(self) -> nat { self.waitable_at + self.notify_delay }
 
@@ -51,6 +61,11 @@ verus! {
         &&& advances(a, b)
         &&& a.pending || a.now < a.notify_at() <= b.now ==> b.pending
     }
+
+    pub(super) proof fn undrained_chain(a: Schedule, b: Schedule, c: Schedule)
+        requires undrained(a,b), undrained(b,c),
+        ensures undrained(a,c),
+    {}
 
     /// A finite position by which SIGCHLD stays available until consumed.
     pub(super) closed spec fn offered(s: Schedule) -> bool {

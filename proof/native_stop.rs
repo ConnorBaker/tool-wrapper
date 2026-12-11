@@ -3,12 +3,13 @@
 use crate::native_delivery::{Libc, Mask, sigaddset, sigemptyset};
 include!(concat!(env!("NATIVE_DELIVERY"), "/mask-operations.rs"));
 use crate::signals::{self, StopFailure, StopIo, StopPhase, UnrestoredStop};
+use crate::wake::{self, Schedule, Timeline};
 use vstd::prelude::*;
 
 verus! {
 
 #[derive(Clone, Copy)]
-struct Action {
+pub(super) struct Action {
     sa_sigaction: usize,
     sa_mask: Mask,
     // Opaque flags and other ABI-specific fields carried through the saved buffer.
@@ -19,11 +20,11 @@ spec fn default_action(action: Action) -> bool {
     action.sa_sigaction == 0 && action.sa_mask.members() == ISet::<i32>::empty() && action.other@ == 0
 }
 
-spec fn catchable_stop(signal: i32) -> bool {
+pub(super) open spec fn catchable_stop(signal: i32) -> bool {
     signal == 20 || signal == 21 || signal == 22
 }
 
-enum Attempt {
+pub(super) enum Attempt {
     Install(i32, Action),
     Raise(i32),
     Mask(i32, Ghost<ISet<i32>>, bool),
@@ -31,7 +32,7 @@ enum Attempt {
 }
 
 type Outcome = Result<(), i32>;
-type Calls = Seq<(Attempt, Outcome)>;
+pub(super) type Calls = Seq<(Attempt, Outcome)>;
 
 spec fn raw_observation(calls: Calls, raw: i32) -> bool {
     &&& calls.len() > 0
@@ -40,35 +41,35 @@ spec fn raw_observation(calls: Calls, raw: i32) -> bool {
     }
 }
 
-spec fn attempted(before: Calls, after: Calls, call: Attempt, raw: i32) -> bool {
+pub(super) closed spec fn attempted(before: Calls, after: Calls, call: Attempt, raw: i32) -> bool {
     after == before.push((call, after.last().1)) && raw_observation(after, raw)
 }
 
 // Application-visible state of one signal. Raise may stop the caller during a
 // later unblock. These are contracts at returns, irrespective of when they occur.
-trait Kernel {
+pub(super) trait Kernel: Timeline {
     spec fn calls(&self) -> Calls;
     spec fn action(&self, signal: i32) -> Action;
     spec fn blocked(&self) -> ISet<i32>;
 
     fn install(&mut self, signal: i32, action: &Action, saved: &mut Action) -> (raw: i32)
-        ensures attempted(old(self).calls(), final(self).calls(), Attempt::Install(signal,*action), raw),
+        ensures wake::undisturbed(old(self),final(self)), attempted(old(self).calls(), final(self).calls(), Attempt::Install(signal,*action), raw),
             raw == 0 ==> *final(saved) == old(self).action(signal),
             final(self).action(signal) == if raw == 0 { *action } else { old(self).action(signal) },
             final(self).blocked() == old(self).blocked();
 
     fn restore(&mut self, signal: i32, action: &Action, old_is_null: bool) -> (raw: i32)
-        ensures attempted(old(self).calls(), final(self).calls(), Attempt::Restore(signal,*action,old_is_null), raw),
+        ensures wake::undisturbed(old(self),final(self)), attempted(old(self).calls(), final(self).calls(), Attempt::Restore(signal,*action,old_is_null), raw),
             final(self).action(signal) == if raw == 0 { *action } else { old(self).action(signal) },
             final(self).blocked() == old(self).blocked();
 
     fn raise(&mut self, signal: i32) -> (raw: i32)
-        ensures attempted(old(self).calls(), final(self).calls(), Attempt::Raise(signal), raw),
+        ensures wake::undisturbed(old(self),final(self)), attempted(old(self).calls(), final(self).calls(), Attempt::Raise(signal), raw),
             final(self).action(signal) == old(self).action(signal),
             final(self).blocked() == old(self).blocked();
 
     fn mask(&mut self, signal: i32, how: i32, set: &Mask, old_is_null: bool) -> (raw: i32)
-        ensures attempted(old(self).calls(), final(self).calls(), Attempt::Mask(how,Ghost(set.members()),old_is_null), raw),
+        ensures wake::undisturbed(old(self),final(self)), attempted(old(self).calls(), final(self).calls(), Attempt::Mask(how,Ghost(set.members()),old_is_null), raw),
             final(self).action(signal) == old(self).action(signal),
             final(self).blocked() == if raw != 0 { old(self).blocked() }
                 else if how == 0 { old(self).blocked().union(set.members()) }
@@ -77,16 +78,17 @@ trait Kernel {
 
     fn errno(&mut self) -> (error: i32)
         requires old(self).calls().last().1 is Err,
-        ensures old(self).calls().last().1 == Err(error),
+        ensures final(self).owner() == old(self).owner(), final(self).schedule() == old(self).schedule(),
+            old(self).calls().last().1 == Err(error),
             final(self).calls() == old(self).calls(), final(self).blocked() == old(self).blocked(),
             forall|n: i32| #[trigger] final(self).action(n) == old(self).action(n);
 }
 
-struct Stop<K> {
-    native: K,
-    signal: i32,
-    only: Mask,
-    stage: Ghost<StopPhase<Action, i32>>,
+pub(super) struct Stop<K> {
+    pub(super) native: K,
+    pub(super) signal: i32,
+    pub(super) only: Mask,
+    pub(super) stage: Ghost<StopPhase<Action, i32>>,
 }
 
 }
@@ -117,7 +119,8 @@ fn only_signal(signal: i32) -> Mask {
 
 #[verus_spec(r =>
     requires raw_observation(old(io).calls(), raw),
-    ensures r == old(io).calls().last().1, final(io).calls() == old(io).calls(),
+    ensures final(io).owner() == old(io).owner(), final(io).schedule() == old(io).schedule(),
+        r == old(io).calls().last().1, final(io).calls() == old(io).calls(),
         final(io).blocked() == old(io).blocked(),
         forall|n: i32| #[trigger] final(io).action(n) == old(io).action(n),
 )]
@@ -147,7 +150,8 @@ fn check_errno<K: Kernel>(io: &mut K, raw: i32) -> Outcome {
 }
 
 #[verus_spec(r =>
-    ensures final(native).calls() == old(native).calls().push(final(native).calls().last()),
+    ensures wake::undisturbed(old(native),final(native)),
+        final(native).calls() == old(native).calls().push(final(native).calls().last()),
         final(native).calls().last() matches (Attempt::Install(n,action),outcome)
             && n == signal && default_action(action)
             && match r {
@@ -170,6 +174,9 @@ impl<K: Kernel> StopIo for Stop<K> {
     closed spec fn phase(&self) -> StopPhase<Action, i32> {
         self.stage@
     }
+
+    closed spec fn schedule(&self) -> Schedule { self.native.schedule() }
+    closed spec fn owner(&self) -> (int,i32) { self.native.owner() }
 
     fn install_default(&mut self) -> Result<Action, i32> {
         let result = install_default(&mut self.native, self.signal);
@@ -228,7 +235,7 @@ impl<K: Kernel> StopIo for Stop<K> {
 }
 
 #[verifier::inline]
-spec fn first(earlier: Outcome, later: Outcome) -> Outcome {
+pub(super) open spec fn first(earlier: Outcome, later: Outcome) -> Outcome {
     if earlier is Err { earlier } else { later }
 }
 
@@ -252,7 +259,7 @@ spec fn projected(driver: Result<(),StopFailure<i32>>, signal: i32,
     }
 }
 
-spec fn reports(stage: StopPhase<Action,i32>, signal: i32,
+pub(super) open spec fn reports(stage: StopPhase<Action,i32>, signal: i32,
     before: Option<UnrestoredStop<i32>>, after: Option<UnrestoredStop<i32>>, result: Outcome) -> bool {
     match stage {
         StopPhase::InstallFailed(errno) => result == Err(errno) && before == after,
@@ -326,8 +333,11 @@ fn new_stop<K: Kernel>(native: K, signal: i32) -> Stop<K> {
 #[verus_spec(r =>
     requires catchable_stop(signal),
     ensures reports(r.1.phase(),signal,*old(unrestored_stop),*final(unrestored_stop),r.0),
+        wake::undrained(native.schedule(),r.1.native.schedule()), r.1.native.owner() == native.owner(),
+        (*old(unrestored_stop)) is None ==> ((*final(unrestored_stop)) matches Some(stop)
+            ==> r.0 is Err && stop.signal == signal),
 )]
-fn run_stop<K: Kernel>(
+pub(super) fn run_stop<K: Kernel>(
     native: K,
     signal: i32,
     unrestored_stop: &mut Option<UnrestoredStop<i32>>,

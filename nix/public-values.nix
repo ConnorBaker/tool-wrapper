@@ -1,4 +1,10 @@
-{ runCommand }:
+{
+  runCommand,
+  staticRustLibSrc,
+  muslSrc,
+  gnuSrc,
+  xz,
+}:
 runCommand "public-byte-path-branches" { } ''
   paths=${../src/path_prefix_map.rs}
   stores=${../src/nix_store.rs}
@@ -12,51 +18,79 @@ runCommand "public-byte-path-branches" { } ''
   }
 
   emit "$paths" '    pub fn from_environment(' environment
-  cat > environment-proof.rs <<'VERUS'
-    proof {
-        assert(environment.reads().last() == ("BUILD_PATH_PREFIX_MAP"@, observed(value)));
-        assert((b"")@ =~= Seq::<u8>::empty());
-    }
-  VERUS
-  # Interpret the Unix string and its borrow as the original byte vector.
-  sed -i -e 's/env::var_os/environment.var_os/; s/value.as_deref()/value/; s/as_bytes()/as_slice()/' \
-    -e '/let value =/r environment-proof.rs' "$out/environment.rs"
+  # The fixed UTF-8 ASCII literal has these identical Unix bytes.
+  sed -i -e 's/env::var_os("/var_os(environment, b"/; s/value.as_deref()/value/; s/as_bytes()/as_slice()/' "$out/environment.rs"
+  bash ${./environment-lookup.sh} ${staticRustLibSrc} ${muslSrc} ${gnuSrc} ${xz.bin}/bin/xz "$out"
   emit "$paths" '    pub fn parse(' parse
   emit "$paths" '    pub const fn is_empty(' empty
   emit "$paths" '    pub fn remap(' remap
   emit "$stores" '    pub fn from_bytes(' bare_hash
   emit "$stores" '    pub fn from_store_path(' store_path
 
-  cat > component-before.rs <<'VERUS'
-    let ghost rest = components.remaining();
-    proof {
-        assert(suffix@[0] == Component::Normal(*item));
-        assert(rest.map_values(|part: &Component| *part) =~= suffix@.skip(1));
-    }
-  VERUS
-  cat > component-after.rs <<'VERUS'
-    proof {
-        let tail = suffix@.skip(1);
-        if has_parent {
-            let at = rest.len() - components.remaining().len() - 1;
-            assert(0 <= at < rest.len());
-            assert(*rest[at] == Component::ParentDir);
-            assert(tail[at] == Component::ParentDir);
-        } else {
-            assert forall|i:int| 0 <= i < tail.len() implies !(#[trigger] tail[i] is ParentDir) by {
-                assert(tail[i] == *rest[i]);
+  cat > prefix-invariant.rs <<'VERUS'
+        invariant 0 <= n <= base.len(), n <= full.len(),
+            prefix.remaining() == base.skip(n), components.remaining() == full.skip(n),
+            base.take(n) == full.take(n),
+        decreases base.len() - n,
+        {
+            let ghost prior = prefix.remaining();
+            let Some(expected) = prefix.next() else {
+                proof! { assert(n == base.len()); assert(base =~= full.take(n)); }
+                break;
+            };
+            proof! {
+                assert(prior.len() == base.len()-n);
+                assert(prior[0] == expected@);
+                assert(prior[0] == base[n]);
+                assert(prior.skip(1) =~= prefix.remaining());
+                assert(prior.skip(1) =~= base.skip(n+1));
             }
-        }
-        assert(has_parent == tail.contains(Component::ParentDir));
-    }
   VERUS
-  # The path dependency supplies the component suffix and its borrowed names.
+  cat > prefix-after.rs <<'VERUS'
+            proof! {
+                assert(before.len() > 0);
+                assert(before[0] == expected@);
+                assert(before[0] == full[n]);
+                assert(full.take(n+1) =~= base.take(n+1));
+                assert(before.skip(1) =~= components.remaining());
+                assert(before.skip(1) =~= full.skip(n+1));
+                n = n + 1;
+            }
+  VERUS
+  cat > prefix-before.rs <<'VERUS'
+            let ghost before = components.remaining();
+            let candidate = components.next();
+  VERUS
+  cat > prefix-reject.rs <<'VERUS'
+                proof! {
+                    if base.is_prefix_of(full) {
+                        assert(base.len() <= full.len());
+                        assert(full[n] == base[n]);
+                        assert(before[0] == full[n]);
+                    }
+                }
+  VERUS
+  cat > store-tail.rs <<'VERUS'
+        let ghost tail = components.remaining();
+  VERUS
+  cat > store-name.rs <<'VERUS'
+        proof! { assert(tail[0] == item@); assert(components.remaining() =~= tail.skip(1)); }
+  VERUS
+  # Compare the native component stream in place. The byte-view tokens come
+  # from the pinned Unix cursor, including the distinguished root and dot.
   sed -i \
-    -e 's/path\.strip_prefix(store_dir)\.ok()?/paths.suffix(path, store_dir)?/' \
-    -e 's/suffix\.components()/suffix.iter()/; s/item\.as_bytes()/*item/' \
-    -e 's/\.any(|part| matches!(part, \(Component::[A-Za-z]*\)))/.any(|part: \&Component| -> (b: bool) ensures b == (*part is ParentDir), { matches!(part, \1) })/' \
-    -e '/let has_parent =/e cat component-before.rs' \
-    -e '/let has_parent =/r component-after.rs' "$out/store_path.rs"
+    -e 's/path.components()/Forward::components(path)/' \
+    -e 's/for expected in store_dir.components() {/let mut prefix = Forward::components(store_dir); proof_decl! { let ghost base = path_parts(store_dir@); let ghost full = path_parts(path@); let ghost mut n = 0int; }\n        loop/' \
+    -e '/loop$/r prefix-invariant.rs' \
+    -e '/if components.next()/e cat prefix-before.rs' \
+    -e 's/components.next() != Some(expected)/!equal_component(candidate,expected)/' \
+    -e 's/components.next().is_none()/candidate.is_none()/' \
+    -e '/^            if .* {/r prefix-reject.rs' \
+    -e '/^            }$/r prefix-after.rs' \
+    -e '/let Some(Component::Normal(item))/e cat store-tail.rs' \
+    -e 's/let Some(Component::Normal(item)) = components.next()/let Some(item) = as_normal(components.next())/' \
+    -e '/let has_parent =/e cat store-name.rs' \
+    -e 's/components.any(|part| matches!(part, Component::ParentDir))/contains_parent(\&mut components)/;s/item.as_bytes()/item/' "$out/store_path.rs"
   emit "$stores" '    pub fn blank_in(' blank_hash
   sed -i 's/\.map(Self)/.map(Self::wrap)/' "$out"/{bare_hash,store_path}.rs
   direct=${../src/files.rs}

@@ -4,24 +4,26 @@ use crate::child::{self, Child, InvalidWait, WaitError};
 use crate::native_forward::{errno, error_bits, pid_from_child};
 use crate::reap;
 use crate::supervision::wait_timing;
-use crate::wake::{self, Schedule};
+use crate::wake::{self, Schedule, Timeline};
 use vstd::prelude::*;
 
 include!(concat!(env!("RUSTIX_WAIT"), "/constants.rs"));
 
 #[cfg(target_arch = "aarch64")]
-const WAIT4: u32 = 260;
+pub(super) const WAIT4: u32 = 260;
 #[cfg(target_arch = "x86_64")]
-const WAIT4: u32 = 61;
+pub(super) const WAIT4: u32 = 61;
 
-const FLAGS: u32 = 1 | 2 | 8;
-const EINTR: i32 = 4;
+pub(super) const FLAGS: u32 = 1 | 2 | 8;
+pub(super) const EINTR: i32 = 4;
 type Reply<E> = Result<Option<(i32, i32)>, E>;
 
 verus! {
-    enum Error {
+    #[derive(Clone, Copy)]
+    pub(super) enum Error {
         Os(i32),
         Invalid(InvalidWait),
+        ImplicitPipes,
     }
 
     impl WaitError for Error {
@@ -29,25 +31,25 @@ verus! {
         fn invalid(reason: InvalidWait) -> Self { Self::Invalid(reason) }
     }
 
-    struct Attempt {
-        pid: i32,
-        flags: u32,
-        raw: i64,
-        status: Option<i32>,
-        at: nat,
+    pub(super) struct Attempt {
+        pub(super) pid: i32,
+        pub(super) flags: u32,
+        pub(super) raw: i64,
+        pub(super) status: Option<i32>,
+        pub(super) at: nat,
     }
 
-    spec fn receipt(a: Attempt) -> Reply<i32> {
+    pub(super) closed spec fn receipt(a: Attempt) -> Reply<i32> {
         if a.raw < 0 { Err((-a.raw) as i32) }
         else if a.raw == 0 { Ok(None) }
         else { Ok(Some((a.raw as i32, a.status->Some_0))) }
     }
 
-    spec fn as_error(r: Reply<i32>) -> Reply<Error> {
+    pub(super) closed spec fn as_error(r: Reply<i32>) -> Reply<Error> {
         match r { Ok(value) => Ok(value), Err(errno) => Err(Error::Os(errno)) }
     }
 
-    spec fn sample(before: Schedule, after: Schedule, a: Attempt) -> bool {
+    pub(super) closed spec fn sample(before: Schedule, after: Schedule, a: Attempt) -> bool {
         &&& before.now <= a.at < after.now
         &&& -4095 <= a.raw <= i32::MAX
         &&& if a.raw < 0 { true }
@@ -63,9 +65,7 @@ verus! {
         }
     }
 
-    trait Kernel {
-        spec fn child_id(&self) -> i32;
-        spec fn schedule(&self) -> Schedule;
+    pub(super) trait Kernel: Timeline {
         spec fn attempts(&self) -> Seq<Attempt>;
         // An arbitrary finite budget of returning EINTR for this poll.
         spec fn interrupts(&self) -> nat;
@@ -73,8 +73,8 @@ verus! {
         fn wait4(&mut self, number: u32, pid: i32, status: &mut Option<i32>,
                  flags: u32, usage: usize) -> (raw: i64)
             requires number == WAIT4, valid_flags(flags), usage == 0, *old(status) is None,
-                pid > 0, pid == old(self).child_id(),
-            ensures final(self).child_id() == pid,
+                pid > 0, pid == old(self).owner().1,
+            ensures final(self).owner() == old(self).owner(),
                 wake::undrained(old(self).schedule(), final(self).schedule()),
                 final(self).attempts().len() == old(self).attempts().len() + 1,
                 final(self).attempts() == old(self).attempts().push(final(self).attempts().last()),
@@ -90,7 +90,7 @@ verus! {
         &&& forall|i: int| 0 <= i < prior.len() ==> #[trigger] log[i] == prior[i]
     }
 
-    spec fn valid_flags(flags: u32) -> bool { flags == FLAGS || flags == 1 || flags == 0 }
+    pub(super) closed spec fn valid_flags(flags: u32) -> bool { flags == FLAGS || flags == 1 || flags == 0 }
 
     spec fn interrupted(log: Seq<Attempt>, lo: int, hi: int) -> bool {
         forall|i: int| lo <= i < hi ==> #[trigger] log[i].raw == -(EINTR as i64)
@@ -131,8 +131,8 @@ fn convert_error(observed: Reply<i32>) -> Reply<Error> {
 }
 
 #[verus_spec(r =>
-    requires pid > 0, pid == old(io).child_id(), valid_flags(waitopts),
-    ensures final(io).child_id() == pid, wake::undrained(old(io).schedule(), final(io).schedule()),
+    requires pid > 0, pid == old(io).owner().1, valid_flags(waitopts),
+    ensures final(io).owner() == old(io).owner(), wake::undrained(old(io).schedule(), final(io).schedule()),
         final(io).attempts() == old(io).attempts().push(final(io).attempts().last()),
         sample(old(io).schedule(), final(io).schedule(), final(io).attempts().last()),
         final(io).attempts().last().pid == pid, final(io).attempts().last().flags == waitopts,
@@ -144,11 +144,11 @@ fn wait4<I: Kernel>(io: &mut I, pid: i32, waitopts: u32) -> Reply<i32> {
 }
 
 #[verus_spec(r =>
-    requires old(io).child_id() > 0, pid == Some(old(io).child_id()), valid_flags(waitopts),
-    ensures final(io).child_id() == old(io).child_id(), wake::undrained(old(io).schedule(), final(io).schedule()),
+    requires old(io).owner().1 > 0, pid == Some(old(io).owner().1), valid_flags(waitopts),
+    ensures final(io).owner() == old(io).owner(), wake::undrained(old(io).schedule(), final(io).schedule()),
         final(io).attempts() == old(io).attempts().push(final(io).attempts().last()),
         sample(old(io).schedule(), final(io).schedule(), final(io).attempts().last()),
-        final(io).attempts().last().pid == old(io).child_id(), final(io).attempts().last().flags == waitopts,
+        final(io).attempts().last().pid == old(io).owner().1, final(io).attempts().last().flags == waitopts,
         r == receipt(final(io).attempts().last()),
         r == Err(EINTR) ==> final(io).interrupts() < old(io).interrupts(),
 )]
@@ -176,7 +176,7 @@ verus! {
         ensures wait_timing(boot,end,child::interpreted(a.pid, as_error(receipt(a)))),
     { order(boot,begin,end); }
 
-    spec fn complete(prior: Seq<Attempt>, log: Seq<Attempt>, pid: i32, flags: u32) -> bool {
+    pub(super) closed spec fn complete(prior: Seq<Attempt>, log: Seq<Attempt>, pid: i32, flags: u32) -> bool {
         &&& log.len() > prior.len()
         &&& prefix(prior,log)
         &&& interrupted(log, prior.len() as int, log.len() - 1)
@@ -188,22 +188,22 @@ verus! {
 }
 
 #[verus_spec(r =>
-    requires old(io).child_id() > 0, pid == Some(old(io).child_id()), valid_flags(flags),
-    ensures final(io).child_id() == old(io).child_id(),
-        complete(old(io).attempts(), final(io).attempts(), old(io).child_id(), flags),
+    requires old(io).owner().1 > 0, pid == Some(old(io).owner().1), valid_flags(flags),
+    ensures final(io).owner() == old(io).owner(),
+        complete(old(io).attempts(), final(io).attempts(), old(io).owner().1, flags),
         flags == 0 ==> r != Ok(None),
         r == receipt(final(io).attempts().last()),
-        wait_timing(old(io).schedule(), final(io).schedule(), child::interpreted(old(io).child_id(), as_error(r))),
+        wait_timing(old(io).schedule(), final(io).schedule(), child::interpreted(old(io).owner().1, as_error(r))),
 )]
 fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i32> {
     proof_decl! { let ghost initial = io.attempts(); let ghost boot = io.schedule(); }
     #[verus_spec(
         invariant initial == old(io).attempts(), boot == old(io).schedule(),
-            io.child_id() == old(io).child_id(), io.child_id() > 0, pid == Some(io.child_id()), valid_flags(flags),
+            io.owner() == old(io).owner(), io.owner().1 > 0, pid == Some(io.owner().1), valid_flags(flags),
             wake::undrained(boot, io.schedule()), prefix(initial, io.attempts()),
             interrupted(io.attempts(), initial.len() as int, io.attempts().len() as int),
             forall|i: int| initial.len() <= i < io.attempts().len()
-                ==> (#[trigger] io.attempts()[i]).pid == old(io).child_id() && io.attempts()[i].flags == flags,
+                ==> (#[trigger] io.attempts()[i]).pid == old(io).owner().1 && io.attempts()[i].flags == flags,
         decreases io.interrupts(),
     )]
     loop {
@@ -224,14 +224,14 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
                 assert(log[i] == prior[i]);
             }
             assert forall|i: int| initial.len() <= i < log.len()
-                implies (#[trigger] log[i]).pid == io.child_id() && log[i].flags == flags by {
+                implies (#[trigger] log[i]).pid == io.owner().1 && log[i].flags == flags by {
                 if i < prior.len() { assert(log[i] == prior[i]); }
                 else { assert(log[i] == log.last()); }
             }
-            assert(wait_timing(boot, io.schedule(), child::interpreted(io.child_id(), as_error(observed))));
+            assert(wait_timing(boot, io.schedule(), child::interpreted(io.owner().1, as_error(observed))));
             if observed != Err(EINTR) {
                 assert(log.last().raw != -(EINTR as i64));
-                assert(complete(initial, log, io.child_id(), flags));
+                assert(complete(initial, log, io.owner().1, flags));
             }
         }
         include!(concat!(env!("RUSTIX_WAIT"), "/retry.rs"));
@@ -239,22 +239,22 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
 }
 
 #[verus_spec(r =>
-    requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).child_id(),
-    ensures final(io).child_id() == old(io).child_id(),
-        complete(old(io).attempts(), final(io).attempts(), old(io).child_id(), FLAGS),
+    requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).owner().1,
+    ensures final(io).owner() == old(io).owner(),
+        complete(old(io).attempts(), final(io).attempts(), old(io).owner().1, FLAGS),
         r == as_error(receipt(final(io).attempts().last())),
-        wait_timing(old(io).schedule(), final(io).schedule(), child::interpreted(old(io).child_id(), r)),
+        wait_timing(old(io).schedule(), final(io).schedule(), child::interpreted(old(io).owner().1, r)),
 )]
-fn native_wait<I: Kernel>(io: &mut I, child_id: u32) -> Reply<Error> {
+pub(super) fn native_wait<I: Kernel>(io: &mut I, child_id: u32) -> Reply<Error> {
     include!(concat!(env!("RUSTIX_WAIT"), "/native.rs"))
 }
 
 #[verus_spec(r =>
-    requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).child_id(),
+    requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).owner().1,
     ensures wait_timing(old(io).schedule(), final(io).schedule(), r),
-        complete(old(io).attempts(), final(io).attempts(), old(io).child_id(), FLAGS),
+        complete(old(io).attempts(), final(io).attempts(), old(io).owner().1, FLAGS),
         r matches Ok(Child::Exited(status)) ==>
-            final(io).attempts().last().raw == old(io).child_id()
+            final(io).attempts().last().raw == old(io).owner().1
                 && final(io).attempts().last().status == Some(status.0),
 )]
 fn native_poll<I: Kernel>(io: &mut I, child_id: u32) -> Result<Child, Error> {
@@ -273,37 +273,47 @@ fn native_poll<I: Kernel>(io: &mut I, child_id: u32) -> Result<Child, Error> {
 }
 
 #[verus_spec(r =>
-    requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).child_id(),
-    ensures final(io).child_id() == old(io).child_id(),
+    requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).owner().1,
+    ensures final(io).owner() == old(io).owner(),
         final(io).attempts() == old(io).attempts().push(final(io).attempts().last()),
-        final(io).attempts().last().pid == old(io).child_id(),
+        final(io).attempts().last().pid == old(io).owner().1,
         final(io).attempts().last().flags == 1,
-        r == match child::interpreted(old(io).child_id(), as_error(receipt(final(io).attempts().last()))) {
+        r matches Ok(Some(status)) ==> status == old(io).schedule().terminal
+            && final(io).schedule().now >= old(io).schedule().waitable_at,
+        wake::undrained(old(io).schedule(), final(io).schedule()),
+        r == match child::interpreted(old(io).owner().1, as_error(receipt(final(io).attempts().last()))) {
             Ok(Child::Exited(status)) => Ok(Some(status)),
             Ok(_) => Ok(None),
             Err(error) => Err(error),
         },
 )]
-fn cleanup_probe<I: Kernel>(io: &mut I, child_id: u32) -> Result<Option<child::WaitStatus>, Error> {
+pub(super) fn cleanup_probe<I: Kernel>(
+    io: &mut I,
+    child_id: u32,
+) -> Result<Option<child::WaitStatus>, Error> {
     include!(concat!(env!("RUSTIX_WAIT"), "/cleanup-probe.rs"))
 }
 
 #[verus_spec(r =>
-    requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).child_id(),
+    requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).owner().1,
     ensures wake::undrained(old(io).schedule(), final(io).schedule()),
-        final(io).child_id() == old(io).child_id(),
+        final(io).owner() == old(io).owner(),
         final(io).attempts().len() > old(io).attempts().len(),
-        final(io).attempts().last().pid == old(io).child_id(),
+        final(io).attempts().last().pid == old(io).owner().1,
         final(io).attempts().last().flags == 0,
         r matches Ok(status) ==> status == old(io).schedule().terminal
+            && final(io).schedule().now >= old(io).schedule().waitable_at
             && final(io).attempts().last().status == Some(status.0),
-        r matches Err(error) ==> child::interpreted(old(io).child_id(), as_error(receipt(final(io).attempts().last()))) == Err(error),
+        r matches Err(error) ==> child::interpreted(old(io).owner().1, as_error(receipt(final(io).attempts().last()))) == Err(error),
 )]
-fn cleanup_reap<I: Kernel>(io: &mut I, child_id: u32) -> Result<child::WaitStatus, Error> {
+pub(super) fn cleanup_reap<I: Kernel>(
+    io: &mut I,
+    child_id: u32,
+) -> Result<child::WaitStatus, Error> {
     let pid = pid_from_child(child_id);
     proof_decl! { let ghost boot = io.schedule(); let ghost start = io.attempts(); }
     #[verus_spec(
-        invariant io.child_id() > 0, io.child_id() == pid, pid == old(io).child_id(),
+        invariant io.owner().1 > 0, io.owner() == old(io).owner(), pid == io.owner().1,
             boot == old(io).schedule(), start == old(io).attempts(),
             wake::undrained(boot,io.schedule()), prefix(start,io.attempts()),
         decreases io.schedule().to_exit(),

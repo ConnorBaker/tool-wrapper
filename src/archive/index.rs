@@ -28,6 +28,40 @@ pub(super) struct Table {
 }
 
 verus! {
+    pub(super) enum Read<E> {
+        Header(u64, Result<(),E>),
+        Table(u64, u64, Result<(),E>),
+        Unissued(E),
+    }
+    pub(super) open spec fn fault<E>(event:Read<E>) -> Option<E> {
+        match event {
+            Read::Header(_,reply) | Read::Table(_,_,reply) => match reply {Ok(()) => None,Err(e) => Some(e)},
+            Read::Unissued(error) => Some(error),
+        }
+    }
+    pub(super) open spec fn errors<E>(events:Seq<Read<E>>) -> Seq<E> {
+        events.filter_map(|event:Read<E>| fault(event))
+    }
+    pub(super) proof fn observed<E>(events:Seq<Read<E>>, event:Read<E>)
+        ensures errors(events.push(event)) == match fault(event) {Some(e) => errors(events).push(e),None => errors(events)},
+    {
+        let all = events.push(event);
+        assert(all.take(events.len() as int) =~= events && all.take(events.len() as int+1) =~= all);
+        all.lemma_filter_map_take_succ(|effect:Read<E>| fault(effect),events.len() as int);
+    }
+    pub(super) open spec fn report<E,T>(reply:Result<T,E>) -> Result<(),E> {
+        match reply {Ok(_) => Ok(()),Err(e) => Err(e)}
+    }
+    pub(super) open spec fn table_history<E,T>(before:Seq<Read<E>>, after:Seq<Read<E>>,
+        start:u64, size:u64, reply:Result<T,E>) -> bool {
+        if reply is Ok && size == 0 {
+            after == before
+        } else {
+            (size > 0 && after == before.push(Read::Table(start,size,report(reply)))) ||
+                (reply matches Err(e) && after == before.push(Read::Unissued(e)))
+        }
+    }
+
     /// An error from this visit's positioned reader survives to the caller.
     pub(super) open spec fn propagated<E,T>(prior: Seq<E>, errors: Seq<E>, r: Result<T,E>) -> bool {
         errors == prior || (r matches Err(e) && errors == prior.push(e))
@@ -38,16 +72,17 @@ proof_trait! {
     trait TableIo {
         spec {
             spec fn image(&self) -> Seq<u8>;
-            spec fn header_reads(&self) -> Seq<u64>;
-            spec fn read_errors(&self) -> Seq<Self::Error>;
+            spec fn history(&self) -> Seq<Read<Self::Error>>;
+            open spec fn read_errors(&self) -> Seq<Self::Error> { errors(self.history()) }
             spec fn resources_available(&self) -> bool;
             #[verifier::prophetic]
             open spec fn ready(&self) -> bool { true }
         }
         type Error;
         fn read(&mut self, start:u64, len:u64) -> (r:Result<Vec<u8>,Self::Error>) {
-            requires old(self).ready(),
-            ensures final(self).ready(), final(self).image() == old(self).image(), final(self).header_reads() == old(self).header_reads(),
+            requires old(self).ready(), start >= 8,
+            ensures table_history(old(self).history(),final(self).history(),start,len,r),
+                final(self).ready(), final(self).image() == old(self).image(),
                 final(self).read_errors() == match r { Ok(_) => old(self).read_errors(), Err(e) => old(self).read_errors().push(e) },
                 r matches Ok(bytes) ==> bytes.len() == len && located(old(self).image(), start as int, bytes@),
                 old(self).resources_available() && len <= usize::MAX && start as int + len <= old(self).image().len() ==> r is Ok,
@@ -56,8 +91,12 @@ proof_trait! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).ready(),
-    ensures final(io).ready(), final(io).image() == old(io).image(), final(io).header_reads() == old(io).header_reads(),
+    requires old(io).ready(), range matches Some(region) ==> region.start >= 8,
+    ensures match range {
+            Some(region) => table_history(old(io).history(),final(io).history(),region.start,region.size,r),
+            None => final(io).history() == old(io).history(),
+        },
+        final(io).ready(), final(io).image() == old(io).image(),
         propagated(old(io).read_errors(),final(io).read_errors(),r),
         r matches Ok(table) ==> from_range(old(io).image(), range, &table),
         old(io).resources_available() &&

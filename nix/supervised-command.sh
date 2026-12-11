@@ -8,12 +8,12 @@ block '62,75p' | sed \
   -e 's/"nul byte found in provided data",/Failure::Nul/; s/^            ));$/            );/' \
   -e 's/self.setup_io(default, needs_stdin)/launch.setup_io()/' \
   -e 's/self.posix_spawn(\&theirs, envp.as_ref())/self.posix_spawn(launch)/' \
-  -e 's/Ok((ret, ours))/Ok(None)/' \
-  -e '/^}$/i\        Ok(Some((ours, theirs, envp)))' > "$out/supervised-spawn.rs"
+  -e 's/Ok((ret, ours))/Ok(Admission::Fast(ret, ours))/' \
+  -e '/^}$/i\        Ok(Admission::Fork(ours, theirs, envp))' > "$out/supervised-spawn.rs"
 # This guard closes the alternative spawn path for a registered wrapper hook.
 block '467,475p' | sed \
-  -e 's/self.get_gid().is_some()/self.gid/' \
-  -e 's/self.get_uid().is_some()/self.uid/' \
+  -e 's/self.get_gid()/self.credentials.gid/' \
+  -e 's/self.get_uid()/self.credentials.uid/' \
   -e 's/self.env_saw_path() \&\& !self.program_is_path()/self.path_changed \&\& !self.program_is_path/' \
   -e 's/!self.get_closures().is_empty()/self.hooks > 0/' \
   -e 's/self.get_groups().is_some()/self.groups/; s/self.get_chroot().is_some()/self.chroot/' \
@@ -54,7 +54,7 @@ grep -Fxq '        self.inner.env_mut().clear();' process.rs
 grep -Fxq '        self.inner.spawn(imp::Stdio::Inherit, true).map(Child::from_inner)' process.rs
 grep -Fxq '            command.pre_exec(move || {' "$wrapper/src/process.rs"
 grep -Fxq '        let mut handle = stdio::spawn(command)?;' "$wrapper/src/process.rs"
-grep -Fxq '        self.0.spawn()' "$wrapper/src/process/stdio.rs"
+grep -Fxq '        command.spawn()' "$wrapper/src/process/stdio.rs"
 grep -Fxq '    &raw mut environ' sys/env/unix.rs
 reader=sys/process/env.rs
 block '42p' | sed 's/self.vars.is_empty()/self.edits.is_empty()/' > "$out/supervised-unchanged.rs"

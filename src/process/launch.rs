@@ -245,7 +245,7 @@ proof_trait! {
             }, ..old(self).state() }),
                 r matches Ok(child) ==> child.state().admission.pid > 0
                     && child.state().admission.group == old(self).state().stage->Armed_0
-                    && supervision::ready(child.state()),
+                    && child.consistent() && supervision::ready(child.state()),
         }
         fn pipe_error() -> (r: Self::Error) {
             ensures r == Self::pipe_diagnostic(), !Self::Child::lost(r),
@@ -341,18 +341,7 @@ where
     let outcome = match started {
         Err(error) => CommandResult::LaunchFailed(error),
         Ok(mut child) => {
-            let result = if child.has_output_pipes() {
-                Err(P::pipe_error())
-            } else {
-                supervision::supervise(&mut child, group.shared())
-            };
-            let completed = match result {
-                Ok(status) => Ok(status),
-                Err(error) => {
-                    let cleanup = reap::finish(&mut child, &error);
-                    Err((error, cleanup))
-                }
-            };
+            let completed = supervision::account(&mut child, group.shared(), P::pipe_error);
             let stop = io.release_child(child, signals);
             after_supervision(completed, stop)
         }

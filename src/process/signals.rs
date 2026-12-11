@@ -232,16 +232,25 @@ verus! {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+use super::wake::{self, Schedule};
+
 proof_trait! {
     trait StopIo {
-        spec { spec fn phase(&self) -> StopPhase<Self::Action, Self::Error>; }
+        spec {
+            spec fn phase(&self) -> StopPhase<Self::Action, Self::Error>;
+            spec fn schedule(&self) -> Schedule;
+            spec fn owner(&self) -> (int,i32);
+        }
 
         type Action;
         type Error;
 
         fn install_default(&mut self) -> (result: Result<Self::Action, Self::Error>) {
             requires old(self).phase() is Ready,
-            ensures final(self).phase() == match result {
+            ensures wake::undrained(old(self).schedule(),final(self).schedule()),
+                final(self).owner() == old(self).owner(),
+                final(self).phase() == match result {
                 Ok(saved) => StopPhase::Installed(saved),
                 Err(error) => StopPhase::InstallFailed(error),
             },
@@ -249,17 +258,23 @@ proof_trait! {
 
         fn raise(&mut self) -> (result: Result<(), Self::Error>) {
             requires old(self).phase() is Installed,
-            ensures final(self).phase() == StopPhase::Raised(old(self).phase()->Installed_0, result),
+            ensures wake::undrained(old(self).schedule(),final(self).schedule()),
+                final(self).owner() == old(self).owner(),
+                final(self).phase() == StopPhase::Raised(old(self).phase()->Installed_0, result),
         }
 
         fn unblock(&mut self) -> (result: Result<(), Self::Error>) {
             requires old(self).phase() matches StopPhase::Raised(_, Ok(())),
-            ensures final(self).phase() == StopPhase::Unblocked(old(self).phase()->Raised_0, result),
+            ensures wake::undrained(old(self).schedule(),final(self).schedule()),
+                final(self).owner() == old(self).owner(),
+                final(self).phase() == StopPhase::Unblocked(old(self).phase()->Raised_0, result),
         }
 
         fn reblock(&mut self) -> (result: Result<(), Self::Error>) {
             requires old(self).phase() matches StopPhase::Raised(_, Err(_)) || old(self).phase() is Unblocked,
-            ensures match old(self).phase() {
+            ensures wake::undrained(old(self).schedule(),final(self).schedule()),
+                final(self).owner() == old(self).owner(),
+                match old(self).phase() {
                 StopPhase::Raised(saved, stopped) | StopPhase::Unblocked(saved, stopped) =>
                     final(self).phase() == StopPhase::Reblocked(saved, stopped, result),
                 _ => false,
@@ -268,7 +283,9 @@ proof_trait! {
 
         fn restore(&mut self, action: &Self::Action) -> (result: Result<(), Self::Error>) {
             requires old(self).phase() matches StopPhase::Reblocked(saved, _, _) && saved == *action,
-            ensures final(self).phase() == StopPhase::Restored(old(self).phase()->Reblocked_1,
+            ensures wake::undrained(old(self).schedule(),final(self).schedule()),
+                final(self).owner() == old(self).owner(),
+                final(self).phase() == StopPhase::Restored(old(self).phase()->Reblocked_1,
                 old(self).phase()->Reblocked_2, result),
         }
     }
@@ -306,7 +323,9 @@ pub(super) fn stop_result<E>(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).phase() is Ready,
-    ensures match final(io).phase() {
+    ensures wake::undrained(old(io).schedule(),final(io).schedule()),
+        final(io).owner() == old(io).owner(),
+        match final(io).phase() {
         StopPhase::InstallFailed(e) => result == Err(StopFailure::Operation(e)),
         StopPhase::Restored(stopped, blocked, restored) => {
             let operation = match stopped { Ok(()) => blocked, Err(e) => Err(e) };
@@ -320,10 +339,22 @@ pub(super) fn suspend<S: StopIo>(io: &mut S) -> Result<(), StopFailure<S::Error>
         Ok(saved) => saved,
         Err(e) => return Err(StopFailure::Operation(e)),
     };
+    proof_decl! { let ghost installed = io.schedule(); }
     let stopped = match io.raise() {
-        Ok(()) => io.unblock(),
+        Ok(()) => {
+            proof_decl! { let ghost raised = io.schedule(); }
+            let result = io.unblock();
+            proof! { wake::undrained_chain(installed, raised, io.schedule()); }
+            result
+        }
         Err(error) => Err(error),
     };
+    proof! { wake::undrained_chain(old(io).schedule(), installed, io.schedule()); }
+    proof_decl! { let ghost before_reblock = io.schedule(); }
     let operation = stopped.and(io.reblock());
-    stop_result(operation, io.restore(&saved))
+    proof! { wake::undrained_chain(old(io).schedule(), before_reblock, io.schedule()); }
+    proof_decl! { let ghost before_restore = io.schedule(); }
+    let restored = io.restore(&saved);
+    proof! { wake::undrained_chain(old(io).schedule(), before_restore, io.schedule()); }
+    stop_result(operation, restored)
 }

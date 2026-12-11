@@ -150,6 +150,85 @@ fn parse_next(path: &[u8]) -> (usize, Option<&[u8]>) {
     pinned!("front-component.rs")
 }
 
+verus! {
+    spec fn body_parts(path: Seq<u8>) -> Seq<Seq<u8>>
+        decreases path.len(),
+    {
+        let end = first(path);
+        let size = consume(path,end);
+        if 0 < size <= path.len() {
+            let name = path.take(end);
+            let rest = body_parts(path.skip(size));
+            if component(name) { seq![name] + rest } else { rest }
+        } else { Seq::empty() }
+    }
+
+    spec fn leading_dot(path: Seq<u8>) -> bool {
+        path.len() > 0 && path[0] == b'.' && (path.len() == 1 || path[1] == b'/')
+    }
+
+    pub(crate) closed spec fn path_parts(path: Seq<u8>) -> Seq<Seq<u8>> {
+        if rooted(path) || leading_dot(path) { seq![path.take(1)] + body_parts(path.skip(1)) }
+        else { body_parts(path) }
+    }
+
+    pub(crate) struct Forward<'a> { path: &'a [u8], leading: bool }
+
+    impl<'a> Forward<'a> {
+        pub(crate) closed spec fn remaining(&self) -> Seq<Seq<u8>> {
+            if self.leading { path_parts(self.path@) } else { body_parts(self.path@) }
+        }
+
+        pub(crate) fn components(path: &'a [u8]) -> (r: Self)
+            ensures r.remaining() == path_parts(path@),
+        {
+            pinned!("components-forward.rs")
+        }
+
+        #[verifier::loop_isolation(false)]
+        pub(crate) fn next(&mut self) -> (r: Option<&'a [u8]>)
+            ensures match r {
+                Some(part) => old(self).remaining() == seq![part@] + final(self).remaining(),
+                None => old(self).remaining().len() == 0 && final(self).remaining().len() == 0,
+            },
+        {
+            let ghost original = self.remaining();
+            let mut path = self.path;
+            if self.leading {
+                self.leading = false;
+                if is_absolute(path) || has_leading_dot(path) {
+                    let head = &path[..1];
+                    self.path = &path[1..];
+                    assert(head@ =~= path@.take(1));
+                    assert(self.path@ =~= path@.skip(1));
+                    return Some(head);
+                }
+            }
+            while !path.is_empty()
+                invariant body_parts(path@) == original,
+                decreases path.len(),
+            {
+                let (size, comp) = parse_next(path);
+                let ghost prior = path@;
+                include!(concat!(env!("NATIVE_RESERVATION"), "/front-consume.rs"));
+                assert(path@ =~= prior.skip(size as int));
+                reveal_with_fuel(body_parts,2);
+                if comp.is_some() {
+                    self.path = path;
+                    return comp;
+                }
+            }
+            self.path = path;
+            None
+        }
+    }
+}
+
+#[verus_spec(r => ensures r == leading_dot(path@),)]
+fn has_leading_dot(path: &[u8]) -> bool {
+    pinned!("component-leading-dot.rs")
+}
+
 #[verus_spec(r => requires clean_root(base@), path.len() > 0,
     terminal(path@,at_arg@), bare_name(path@.skip(at_arg@)),
     ensures r@ == normalized(base@,path@), rooted(r@), final_name(r@,path@.skip(at_arg@)),)]

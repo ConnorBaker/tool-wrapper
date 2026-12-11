@@ -6,6 +6,12 @@ use crate::{
 };
 use vstd::{prelude::*, std_specs::iter::IteratorSpec};
 
+#[verus_verify]
+#[path = "native_arguments.rs"]
+mod native_arguments;
+
+use native_arguments::{Memory, Saved};
+
 verus! {
 
 pub enum Error<E> {
@@ -127,17 +133,13 @@ fn read_launcher<P: Path,E>(args: Vec<Vec<u8>>) -> (result: Result<LauncherArgs<
 }
 
 pub(crate) trait Runtime<P: Path,E>: Sized {
-    spec fn original_words(&self) -> Seq<Vec<u8>>;
     spec fn resolved_executable(&self) -> Result<P,Error<E>>;
     spec fn diagnostics(&self) -> Seq<(Seq<u8>,Error<E>)>;
 
-    fn original(&self) -> (words: std::vec::IntoIter<Vec<u8>>)
-        ensures words.obeys_prophetic_iter_laws(), words.remaining() == self.original_words();
     fn executable(&self) -> (path: Result<P,Error<E>>)
         ensures path == self.resolved_executable(), path matches Err(e) ==> e is Executable;
     fn report(&mut self, label: &[u8], error: Error<E>)
         ensures final(self).diagnostics() == old(self).diagnostics().push((label@, error)),
-            final(self).original_words() == old(self).original_words(),
             final(self).resolved_executable() == old(self).resolved_executable();
 }
 
@@ -156,9 +158,9 @@ struct Startup<I,P> {
 }
 
 impl<I,P> Startup<I,P> {
-    fn resolve_startup<E>(&self) -> (result: Result<Launch<P>,Error<E>>)
+    fn resolve_startup<E>(&self, original: Vec<Vec<u8>>) -> (result: Result<Launch<P>,Error<E>>)
         where I: Runtime<P,E>, P: Path,
-        ensures resolved(self.invocation, self.io.original_words(), self.io.resolved_executable(), result),
+        ensures resolved(self.invocation, original@, self.io.resolved_executable(), result),
     {
         include!(concat!(env!("LIBRARY_ENTRY"), "/resolve.rs"))
     }
@@ -185,7 +187,6 @@ impl<I,P> Startup<I,P> {
         where I: Runtime<P,E>, P: Path,
         ensures final(self).io.diagnostics() == old(self).io.diagnostics().push((diagnostic_label(old(self).invocation,old(self).launcher),error)),
             final(self).invocation == old(self).invocation, final(self).launcher == old(self).launcher,
-            final(self).io.original_words() == old(self).io.original_words(),
             final(self).io.resolved_executable() == old(self).io.resolved_executable(),
     {
         include!(concat!(env!("LIBRARY_ENTRY"), "/report.rs"))
@@ -234,6 +235,8 @@ spec fn diagnostics<P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(frame: 
 #[verifier::reject_recursive_types(E)]
 struct Checked<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> {
     startup: Startup<I,P>,
+    initial_words: Ghost<Seq<Vec<u8>>>,
+    original: Option<Vec<Vec<u8>>>,
     initial_diagnostics: Ghost<Seq<(Seq<u8>,Error<E>)>>,
     events: Ghost<Events<P,C,E>>,
 }
@@ -246,6 +249,7 @@ impl<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> entry
 
     closed spec fn ready(&self) -> bool {
         &&& forall|i:int| 0 <= i < self.events@.len() ==> valid_event(self.frame(), #[trigger] self.events@[i])
+        &&& self.events@.len() == 0 ==> (self.original matches Some(words) && words@ == self.initial_words@)
         &&& self.startup.io.diagnostics() == diagnostics(self.frame(),self.events@)
         &&& self.startup.launcher == trace_launcher(self.startup.invocation,self.events@)
         &&& self.events@.len() <= 4
@@ -265,11 +269,11 @@ impl<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> entry
     closed spec fn events(&self) -> Events<P,C,E> { self.events@ }
 
     closed spec fn frame(&self) -> Frame<P,E> {
-        (self.startup.invocation,self.startup.io.original_words(),self.startup.io.resolved_executable(),self.initial_diagnostics@)
+        (self.startup.invocation,self.initial_words@,self.startup.io.resolved_executable(),self.initial_diagnostics@)
     }
 
     fn resolve(&mut self) -> (result: Result<Launch<P>,Error<E>>) {
-        let result = self.startup.resolve_startup();
+        let result = self.startup.resolve_startup(self.original.take().unwrap());
         self.events = Ghost(self.events@.push(entry::Event::Resolved(result)));
         result
     }
@@ -306,25 +310,40 @@ spec fn returned<P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
 }
 
 fn checked_run<I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
-    startup: Startup<I,P>, wrapper: C,
+    startup: Startup<I,P>, wrapper: C, original: Vec<Vec<u8>>,
 ) -> (output: (u8,Ghost<(Events<P,C,E>,Seq<(Seq<u8>,Error<E>)>)>))
     requires startup.launcher is None, forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
-    ensures returned((startup.invocation,startup.io.original_words(),startup.io.resolved_executable(),startup.io.diagnostics()),
+    ensures returned((startup.invocation,original@,startup.io.resolved_executable(),startup.io.diagnostics()),
         wrapper,output.0,output.1@.0,output.1@.1),
 {
-    let mut checked = Checked { initial_diagnostics: Ghost(startup.io.diagnostics()), startup, events: Ghost(Seq::empty()) };
+    let mut checked = Checked { initial_words: Ghost(original@), original: Some(original), initial_diagnostics: Ghost(startup.io.diagnostics()), startup, events: Ghost(Seq::empty()) };
     let byte = entry::run(&mut checked,wrapper);
     (byte,Ghost((checked.events@,checked.startup.io.diagnostics())))
 }
 
-fn wrapper_main<I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
-    invocation: Invocation, wrapper: C, io: I,
+fn wrapper_main<M: Memory,I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
+    invocation: Invocation, wrapper: C, io: I, saved: &Saved, memory: &M,
 ) -> (output: (u8,Ghost<(Events<P,C,E>,Seq<(Seq<u8>,Error<E>)>)>))
-    requires forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
-    ensures returned((invocation,io.original_words(),io.resolved_executable(),io.diagnostics()),
-        wrapper,output.0,output.1@.0,output.1@.1),
+    requires native_arguments::admitted(*saved,memory), forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
+    ensures exists|words: Seq<Vec<u8>>| #[trigger] native_arguments::original(*saved,memory,words) &&
+        returned((invocation,words,io.resolved_executable(),io.diagnostics()),wrapper,output.0,output.1@.0,output.1@.1),
 {
     include!(concat!(env!("LIBRARY_ENTRY"), "/wrapper.rs"))
+}
+
+// Once Rust's main startup reached its argument initializer, both ABI
+// variants use the process-supplied coordinates, irrespective of an earlier
+// GNU constructor store. The callback can itself change external state.
+fn main_after_arguments<M: Memory,I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
+    invocation: Invocation, wrapper: C, io: I, memory: &M, mut prior: Saved, argc: isize, argv: usize,
+) -> (output: (u8,Ghost<(Events<P,C,E>,Seq<(Seq<u8>,Error<E>)>)>))
+    requires native_arguments::admitted(Saved { argc, argv },memory),
+        forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
+    ensures exists|words: Seq<Vec<u8>>| #[trigger] native_arguments::original(Saved { argc, argv },memory,words) &&
+        returned((invocation,words,io.resolved_executable(),io.diagnostics()),wrapper,output.0,output.1@.0,output.1@.1),
+{
+    prior.rust_init(argc,argv);
+    wrapper_main(invocation,wrapper,io,&prior,memory)
 }
 
 } // verus!

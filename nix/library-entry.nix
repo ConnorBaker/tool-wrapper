@@ -51,10 +51,10 @@ runCommand "library-wrapper-entry" { } ''
     s/PathBuf::from(OsString::from_vec(names.installed))/names.installed/;
     s/PathBuf::from(OsString::from_vec(names.vendor))/names.vendor/;
     s/inputs: InputFiles::default()/inputs: crate::staged::Owners(Vec::new())/' "$out/tool.rs"
-  sed -i 's/original_arguments()/self.io.original()/; s/executable()/self.io.executable()/;
+  sed -i 's/original_arguments()/original.into_iter()/; s/executable()/self.io.executable()/;
     /let (argv0, args) =/a\
     proof {\
-        let words = self.io.original_words();\
+        let words = original@;\
         assert(args@ =~= if words.len() == 0 { words } else { words.skip(1) });\
     }' "$out/resolve.rs"
   sed -i 's/command_words::launcher::<PathBuf>/command_words::launcher::<P>/;
@@ -67,5 +67,5 @@ runCommand "library-wrapper-entry" { } ''
     /self.io.report/i\
     proof { assert(label@ == diagnostic_label(self.invocation,self.launcher)); }' "$out/report.rs"
   sed -i 's/launcher: None,/launcher: None, io,/;
-    s/ExitCode::from(super::entry::run(\&mut startup, wrapper))/checked_run(startup, wrapper)/' "$out/wrapper.rs"
+    s/ExitCode::from(super::entry::run(\&mut startup, wrapper))/checked_run(startup, wrapper, native_arguments::copy(saved,memory))/' "$out/wrapper.rs"
 ''

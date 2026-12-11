@@ -38,8 +38,12 @@ impl StoreHash {
     /// below the store directory are rejected.
     #[must_use]
     pub fn from_store_path(store_dir: &Path, path: &Path) -> Option<Self> {
-        let suffix = path.strip_prefix(store_dir).ok()?;
-        let mut components = suffix.components();
+        let mut components = path.components();
+        for expected in store_dir.components() {
+            if components.next() != Some(expected) {
+                return None;
+            }
+        }
         let Some(Component::Normal(item)) = components.next() else {
             return None;
         };

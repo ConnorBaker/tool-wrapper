@@ -124,6 +124,29 @@ pub(super) proof fn untouched(log:History,at:Address,group:int,input:Seq<u8>)
     }
 }
 
+pub(super) proof fn fields_from_slice(log:History,start:int,end:int,at:Address,index:int,input:Seq<u8>)
+    requires 0 <= start <= end <= log.len(),
+        obs::fresh(log.take(start),obs::field_suffix(at,index,0)),
+        obs::fresh(log.skip(end),obs::field_suffix(at,index,0)),
+    ensures fields(log,at,index,input) == fields(log.subrange(start,end),at,index,input),
+{
+    let before = log.take(start);
+    let prefix = log.take(end);
+    let lane = obs::field_suffix(at,index,0);
+    let other = |key:Key| !lane(key);
+    assert(obs::grows(prefix,log,other)) by {
+        assert forall|i:int| end <= i < log.len() implies other(#[trigger] log[i].key()) by {
+            assert(log.skip(end)[i-end] == log[i]);
+        }
+    }
+    outside(prefix,log,at,index,input,other);
+    untouched(before,at,index,input);
+    prefix.lemma_fold_left_split(Fields::initial(input),
+        |state:Fields,reply:Reply| state.transition(at,index,input.len(),reply),start);
+    assert(prefix.take(start) =~= before);
+    assert(prefix.skip(start) =~= log.subrange(start,end));
+}
+
 pub(super) proof fn outside(log:History,completed:History,at:Address,group:int,input:Seq<u8>,region:Region)
     requires obs::grows(log,completed,region),
         forall|key:Key| #[trigger] region(key) ==> !(obs::field_suffix(at,group,0))(key),
@@ -213,7 +236,7 @@ pub(super) proof fn append_group(log:History,reply:Reply,at:Address)
 
 pub(super) proof fn other_groups(a:History,b:History,at:Address,region:Region)
     requires obs::grows(a,b,region),
-        forall|key:Key| #[trigger] region(key) ==> !(key.0 == at && key.1 is Group),
+        forall|key:Key| #[trigger] region(key) ==> match key.1 { Site::Group(i) => key.0 != at || i < 0, _ => true },
     ensures groups(b,at) == groups(a,at),
     decreases b.len()-a.len(),
 {
@@ -301,11 +324,18 @@ pub(super) proof fn completed_group(log:History,after:History,at:Address,index:i
     projected.lemma_fold_left_split(Arguments::initial(original),|before:Arguments,head:Change| before.apply(head),old.len() as int);
 }
 
-pub(super) proof fn stable_arguments(log:History,after:History,at:Address,words:Words,region:Region)
+pub(super) proof fn arguments_outside(log:History,after:History,at:Address,words:Words,region:Region)
     requires obs::grows(log,after,region),
-        forall|key:Key| #[trigger] region(key) ==> key.0 == at && (key.1 is Read || key.1 is Stage),
+        forall|key:Key| #[trigger] region(key) ==> !(obs::group_suffix(at,0))(key),
     ensures arguments(log,at,words) == arguments(after,at,words),
 {
+    assert forall|key:Key| #[trigger] region(key) implies match key.1 {
+        Site::Group(i) => key.0 != at || i < 0, _ => true,
+    } by {
+        if let Site::Group(i) = key.1 {
+            if key.0 == at && i >= 0 { assert((obs::group_suffix(at,0))(key)); }
+        }
+    }
     other_groups(log,after,at,region);
     assert(changes(log,at) =~= changes(after,at)) by {
         assert forall|n:int| 0 <= n < groups(log,at).len() implies #[trigger] changes(log,at)[n] == changes(after,at)[n] by {
@@ -315,6 +345,15 @@ pub(super) proof fn stable_arguments(log:History,after:History,at:Address,words:
             selection_stable(log,after,at,reply->Group_1,end,prefix,shape,region);
         }
     }
+}
+
+pub(super) proof fn stable_arguments(log:History,after:History,at:Address,words:Words,region:Region)
+    requires obs::grows(log,after,region),
+        forall|key:Key| #[trigger] region(key) ==> key.0 == at && (key.1 is Read || key.1 is Stage),
+    ensures arguments(log,at,words) == arguments(after,at,words),
+{
+    assert forall|key:Key| #[trigger] region(key) implies !(obs::group_suffix(at,0))(key) by {};
+    arguments_outside(log,after,at,words,region);
 }
 
 // Each complete group can change only its final word. Edits at later groups
@@ -355,6 +394,26 @@ proof fn at_slot(changes:Seq<Change>,original:Words,pos:int,selected:Option<int>
             assert(pos != last.end-1);
         }
     }
+}
+
+proof fn fold_width(items:Seq<Change>,original:Words)
+    requires items.fold_left(Arguments::initial(original),|a:Arguments,c:Change| a.apply(c)).lawful,
+    ensures items.fold_left(Arguments::initial(original),|a:Arguments,c:Change| a.apply(c)).words.len() == original.len(),
+    decreases items.len(),
+{
+    if items.len() > 0 {
+        items.lemma_fold_left_split(Arguments::initial(original),|a:Arguments,c:Change| a.apply(c),items.len()-1);
+        assert(items.take(items.len()-1) =~= items.drop_last());
+        assert(items.skip(items.len()-1) =~= seq![items.last()]);
+        fold_width(items.drop_last(),original);
+    }
+}
+
+pub(super) proof fn arguments_length(log:History,at:Address,original:Words)
+    requires arguments(log,at,original).lawful,
+    ensures arguments(log,at,original).words.len() == original.len(),
+{
+    fold_width(changes(log,at),original);
 }
 
 pub(super) proof fn selected_word(log:History,at:Address,original:Words,reply:Reply)

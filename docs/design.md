@@ -93,6 +93,15 @@ the observed prefix without a normal exit receipt. A successful exec goes
 directly to the vendor image. Its later termination belongs to that image.
 [Normal termination proof](../proof/static_exit.rs) · [Linux exit group](https://man7.org/linux/man-pages/man2/exit_group.2.html)
 
+A prefix map loaded from the environment uses the first row of the protected
+Unix environment whose key is exactly `BUILD_PATH_PREFIX_MAP`. It parses the
+bytes between that row's equals sign and its terminating NUL, including an
+empty value. A missing row supplies empty bytes. A malformed encoding returns
+the documented `Other` error. The bytes have no Unicode conversion. Rust
+holds its environment read lock from before the libc lookup through the owned
+copy. This requires all environment pointer and row changes to respect the
+lock while the lookup is in progress. [Public value proof](../proof/public_values.rs) · [Guarded lookup](../proof/public_values_environment.rs)
+
 A mapped working directory applies the prefix map to the exact bytes of the
 observed current directory. It returns the absolute nominated path if the
 followed metadata lookup of `.` and then the nominee report the same
@@ -211,6 +220,11 @@ it uses to obtain it. The shared rule sequence derives both the ordered
 request denotation and the executable calls. Composition appends a step's
 requests before continuing with a successful result or returning the error.
 A header read failure ends the prefix before the version predicate can run.
+The header result uses the original positioned error when that read fails.
+With a complete header, admission uses the ELF magic, ELF64 class,
+little-endian data marker and current identification version. The declared
+header size, section offset and count, and program offset come from that
+same header. The recorded file length comes from the artifact.
 Each typed read of one record requests its wire width. A typed slice asks
 for its element count times the wire width at the same offset. A count
 whose byte length cannot be represented is rejected before any byte
@@ -427,6 +441,18 @@ length. The length recorded in stat and the later seek measurement have
 their own sources. Agreement with a vendor's later read requires stable
 input contents. [Regular input](../src/files/read_budget.rs)
 · [File version](../src/file_identity.rs)
+
+### Deriving store path recognition
+
+Store path recognition compares whole Unix path components in order.
+An initial root or relative `.` is a component. Repeated separators
+and later `.` components do not contribute. Parent components remain
+in the sequence, including those in a caller-supplied store prefix.
+The first remaining component must be an ordinary hash-name and no
+remaining component may be `..`. Compare the original component bytes
+and preserve arbitrary Unix names. This is a lexical observation and
+requires no filesystem access. [Store hash](../src/nix_store.rs)
+· [Unix cursor](../proof/path_coordinates.rs)
 
 ### Deriving command descriptor inheritance
 

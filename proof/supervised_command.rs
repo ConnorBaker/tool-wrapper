@@ -1,6 +1,7 @@
 //! Refine the pinned Rust launcher's caller-supplied cwd and environment.
 
 use crate::command_runtime::os2c as checked;
+use crate::command_setup::Credentials;
 use vstd::prelude::*;
 
 macro_rules! pinned {
@@ -446,8 +447,7 @@ struct Command {
     cwd: Option<Bytes>,
     saw_nul: bool,
     hooks: usize,
-    gid: bool,
-    uid: bool,
+    credentials: Credentials,
     groups: bool,
     chroot: bool,
     path_changed: bool,
@@ -538,7 +538,26 @@ spec fn environment(env: &Environment, native: Option<Env>) -> bool {
     }
 }
 
-type ForkInputs = (usize, usize, Option<Env>);
+enum Admission {
+    Fast(usize,usize),
+    Fork(usize,usize,Option<Env>),
+}
+
+spec fn fork_admission<L: Launch>(
+    command: Command, input: &Environment, before: &L, after: &L,
+    result: Result<Admission,Failure>,
+) -> bool {
+    if rejected(command,input) {
+        result == Err(Failure::Nul) && after.attempts() == before.attempts()
+    } else {
+        &&& after.attempts() == before.attempts() + 1
+        &&& match before.streams() {
+            Err(e) => result == Err(e),
+            Ok((parent, child)) => result matches Ok(Admission::Fork(a,b,env))
+                && a == parent && b == child && environment(input,env),
+        }
+    }
+}
 
 impl Command {
     fn cwd(&mut self, dir: &[u8])
@@ -556,6 +575,22 @@ impl Command {
         pinned!("env")
     }
 
+    fn register_wrapper_hook(&mut self)
+        requires old(self).hooks < usize::MAX,
+        ensures *final(self) == (Command { hooks: (old(self).hooks + 1) as usize, ..*old(self) }),
+    {
+        pinned!("register");
+    }
+
+    fn supervised_spawn_prefix<L: Launch,M: Ordered>(&mut self, input: &Environment, launch: &mut L)
+        -> (r: Result<Admission, Failure>)
+        requires old(self).hooks < usize::MAX,
+        ensures fork_admission(*old(self),input,old(launch),final(launch),r),
+    {
+        self.register_wrapper_hook();
+        self.spawn_prefix::<L,M>(input,launch)
+    }
+
     fn posix_spawn<L: Launch>(&self, launch: &mut L) -> (r: Result<Option<usize>, Failure>)
         requires self.hooks > 0,
         ensures r == Ok(None), final(launch).attempts() == old(launch).attempts(),
@@ -564,19 +599,9 @@ impl Command {
     }
 
     fn spawn_prefix<L: Launch,M: Ordered>(&mut self, input: &Environment, launch: &mut L)
-        -> (r: Result<Option<ForkInputs>, Failure>)
+        -> (r: Result<Admission, Failure>)
         requires old(self).hooks > 0,
-        ensures
-            if rejected(*old(self), input) {
-                r == Err(Failure::Nul) && final(launch).attempts() == old(launch).attempts()
-            } else {
-                &&& final(launch).attempts() == old(launch).attempts() + 1
-                &&& match old(launch).streams() {
-                    Err(e) => r == Err(e),
-                    Ok((parent, child)) => r matches Ok(Some((a, b, env)))
-                        && a == parent && b == child && environment(input, env),
-                }
-            },
+        ensures fork_admission(*old(self),input,old(launch),final(launch),r),
     {
         pinned!("spawn")
     }

@@ -185,6 +185,7 @@
                   source ${./nix/tests/install-adjacent-wrapper.sh} "$wrapper" ${pkgs.runtimeShell}
                   python3 ${./nix/tests/supervision.py} ${supervisor}/bin/supervise ${pkgs.runtimeShell} "$wrapper" ${supervisor}/bin/contracts
                   python3 ${./nix/tests/process_lifecycle.py} ${supervisor}/bin/contracts
+                  python3 ${./nix/tests/credential_setup.py} ${supervisor}/bin/contracts
                   python3 ${./nix/tests/descriptor_effects.py} ${supervisor}/bin/contracts
                   python3 ${./nix/tests/startup_hooks.py} "$wrapper" ${supervisor}/bin/contracts
                   python3 ${./nix/tests/inherited-environment.py} check "$wrapper" ${pkgs.coreutils}/bin/env ${supervisor}/bin/contracts

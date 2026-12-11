@@ -20,6 +20,9 @@ runCommand "rust-linux-exec-tail" { } ''
   6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
   ff3d8dab421d35123cce1a8fc54e579ed9f5a13b55f34c39d92be9371394e426  rt.rs
   68a9ad768fb1e8a6c33db1581e84e5c89ba994077119ef6dbde04fbf130046d2  sys/args/unix.rs
+  dc756711ec75fcd0e1ae97169d2481d2cf617f39262784411f450c482f90502a  sys/args/common.rs
+  5db4bdbca5facd9f5df12a17709ca0e7df82acd462bf6e117106752f559f84b3  os/unix/ffi/os_str.rs
+  918a4e12fdb6786d3ec600dd4b699230b640889f4e5ef4b56671772107f42a40  ../../core/src/ffi/c_str.rs
   4707bb7cb940f1978e7dd535f6dc862baabade4e67dc4440435b8517c3ca91e3  env.rs
   93d0ca8a08d7b5ea9abb86c6bd88068ee878b4e2ba4dd59e0a400756d5e2065d  sys/env/unix.rs
   8d536b8de3d2c94ec256208eec6a70f8e3cda0da98a64c797a57c9eaab43080b  sys/process/unix/mod.rs
@@ -115,6 +118,8 @@ runCommand "rust-linux-exec-tail" { } ''
   grep -Fxq '        let argv = ARGV.load(Ordering::Relaxed);' sys/args/unix.rs
   grep -Fxq '        let argc = if argv.is_null() { 0 } else { ARGC.load(Ordering::Relaxed) };' sys/args/unix.rs
 
+  source ${./original-arguments.sh}
+
   # The same command builder runs for the binary and the library. Interpret
   # the observed Restore setting as the native captured caller hook and the
   # inherited owners as the empty set for this specific executable.
@@ -206,6 +211,7 @@ runCommand "rust-linux-exec-tail" { } ''
 
   wrapper=${src}
   source ${./supervised-command.sh}
+  source ${./command-setup.sh}
 
   # The installed pass-through supplies an absolute, NUL-free path. Preserve
   # the slash test and the execve operands in musl's direct-path branch.

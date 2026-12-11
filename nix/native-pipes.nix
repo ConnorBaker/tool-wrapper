@@ -83,6 +83,9 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   grep -Fxq 'pub type Pipe = FileDesc;' sys/pipe/unix.rs
   grep -Fxq 'pub struct FileDesc(OwnedFd);' sys/fd/unix.rs
   test "$(sed -n '298,302p' process.rs | paste -sd ' ')" = 'pub(crate) struct StdioPipes {     pub stdin: Option<imp::ChildPipe>,     pub stdout: Option<imp::ChildPipe>,     pub stderr: Option<imp::ChildPipe>, }'
+  test "$(sed -n '/^pub struct Child {$/,/^}$/p' process.rs | grep -E '^    (pub[(]crate[)] handle|pub std(in|out|err)):' | sed 's/^ *//' | paste -sd '|')" = \
+    'pub(crate) handle: imp::Process,|pub stdin: Option<ChildStdin>,|pub stdout: Option<ChildStdout>,|pub stderr: Option<ChildStderr>,'
+  if grep -Eq '^impl Drop for (Child|Process) ' process.rs sys/process/unix/unix.rs; then exit 1; fi
 
   {
     echo '{'
@@ -99,7 +102,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   test "$(sed -n '1901p' ../../core/src/option.rs)" = '        mem::replace(self, None)'
   sed -n '220s/let _ = libc::close(self.fd.as_inner());/io.close(end.inner, true)/p' os/fd/owned.rs > "$out/close.rs"
 
-  sed 's/end.inner, true/owner/' "$out/close.rs" > "$out/holder-drop.rs"
+  sed 's/close(end.inner, true)/close_holder(owner)/' "$out/close.rs" > "$out/holder-drop.rs"
   sed 's/end.inner, true/owner, false/' "$out/close.rs" > "$out/scope-drop.rs"
 
   grep -Fxq '        Ok(Self(self.0.try_clone()?))' sys/fd/unix.rs
@@ -238,8 +241,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
         call == null_call(io.target(),path@,flags), io.target() == old(io).target(),
         path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001, mode == 0o666,
         io.stdio() == old(io).stdio(), occupied(io.stdio(),3), io.null_device() == old(io).null_device(),
-        io.allocated() == old(io).allocated(), io.closed_input() == old(io).closed_input(),
-        io.launches() == old(io).launches(),
+      io.pipe_history() == old(io).pipe_history(),
         decreases io.open_interruptions(),
     )]
     loop {
@@ -295,18 +297,18 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   } > "$out/remap.rs"
 
   guard=${../src/process/stdio.rs}
-  grep -Fxq '    protect(&mut Native(command), 0)' "$guard"
-  grep -Fxq '        self.0.spawn()' "$guard"
+  grep -Fxq '    protect(&mut Native, command, 0)' "$guard"
+  grep -Fxq '        command.spawn()' "$guard"
   {
     echo '{'
     sed -n '/^    fn reserve(/,/^    }/p' "$guard" | sed '1d;$d' | sed \
       -e 's/unsafe { libc::fcntl(slot as i32, libc::F_GETFD) }/io.getfd(slot, F_GETFD)/' \
-      -e 's/io::Error::last_os_error()/io.errno()/' \
-      -e 's/error.raw_os_error() != Some(libc::EBADF)/error != EBADF/' \
+      -e 's/io::Error::last_os_error()/io.last_error()/' \
+      -e 's/error.raw_os_error() != Some(libc::EBADF)/io.error_number(\&error) != EBADF/' \
       -e 's@open(c"/", @io.open_root(@' \
       -e 's/OFlags::PATH/PATH_FLAG/; s/OFlags::CLOEXEC/CLOEXEC_FLAG/; s/Mode::empty()/0/' \
       -e 's/drop(owner)/close_holder(io, owner)/' \
-      -e 's/io::Error::other(CONFLICT)/CONFLICT/'
+      -e 's/io::Error::other(CONFLICT)/io.conflict(CONFLICT)/'
     echo '}'
   } > "$out/reserve-stdio.rs"
   {
@@ -319,19 +321,24 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     echo '{'
     sed -n '/^impl launch::Parent for LinuxLaunch/,/^}/p' "$app" | \
       sed -n '/^    fn spawn(/,/^    }/p' | sed '1d;$d' | sed \
-        -e 's/stdio::spawn(command)/spawn(io, command)/' \
-        -e '/drop(handle.stdin.take())/i proof! { closed_input_frame(io.stdio(),initial,endpoint(handle.stdin),endpoint(handle.stdout),endpoint(handle.stderr)); }' \
-        -e 's/drop(handle.\(stdin\|stdout\|stderr\).take())/close_input(io, handle.\1.take())/' \
-        -e 's/unrestored_stop: None/unrestored_stop: false/'
+        -e 's/stdio::spawn(command)/guarded_spawn(io, command)/' \
+        -e '/drop(handle.stdin.take())/i proof! { closed_input_frame(io.kernel.stdio(),initial,endpoint(handle.stdin),endpoint(handle.stdout),endpoint(handle.stderr)); }' \
+        -e 's/drop(handle.\(stdin\|stdout\|stderr\).take())/close_input(\&mut io.kernel, handle.\1.take())/'
     echo '}'
   } > "$out/adapter.rs"
+  {
+    echo '{'
+    sed -n '/^impl launch::Parent for LinuxLaunch/,/^}/p' "$app" |
+      sed -n '/^    fn release_child(/,/^    }/p' | sed '1,/^    ) ->/d;$d;s/drop(child.handle)/close_child(io, child.handle)/'
+    echo '}'
+  } > "$out/release-child.rs"
   sed -n '/^impl supervision::DirectChild for LinuxChild/,/^}/p' "$app" | \
     sed -n '/^    fn has_output_pipes(/,/^    }/p' | sed '1d;$d' > "$out/admit.rs"
   sed -n '/^impl supervision::DirectChild for LinuxChild/,/^}/p' "$app" | \
     sed -n '/^    fn pid(/,/^    }/p' | sed '1d;$d' | \
     sed 's/Pid::from_child(\&self.handle).as_raw_pid()/pid(\&self.handle)/' > "$out/pid.rs"
 
-  for f in pipe stdio setup start spawn-success child close Stdin Stdout Stderr spawn adapter admit pid reserve-stdio release-stdio holder-drop scope-drop child-fd dup-cvt dup-retry remap duplicate null-path null-options null-read null-write null-access null-create null-open null-constants null-retry open-cvt musl-open gnu-open gnu-open-return; do
+  for f in pipe stdio setup start spawn-success child close Stdin Stdout Stderr spawn adapter release-child admit pid reserve-stdio release-stdio holder-drop scope-drop child-fd dup-cvt dup-retry remap duplicate null-path null-options null-read null-write null-access null-create null-open null-constants null-retry open-cvt musl-open gnu-open gnu-open-return; do
     test -s "$out/$f.rs"
   done
 ''

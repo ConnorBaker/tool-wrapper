@@ -35,6 +35,17 @@ verus! {
         }
     }
 
+    pub(super) open spec fn extended(before: DescriptorTable, peers: DescriptorTable, after: DescriptorTable) -> bool {
+        &&& forall|slot: u32| #[trigger] peers.contains_key(slot) ==> slot >= 3 && !before.contains_key(slot)
+        &&& after == before.union_prefer_right(peers)
+    }
+
+    pub(super) proof fn no_peers(table: DescriptorTable)
+        ensures extended(table,Map::empty(),table),
+    {
+        assert(table.union_prefer_right(Map::empty()) =~= table);
+    }
+
     pub(super) open spec fn reported<C,E>(
         before: DescriptorTable, slot: u32, phase: Phase<C,E>, r: Result<C,E>,
     ) -> bool {
@@ -52,13 +63,19 @@ proof_trait! {
             spec fn table(&self) -> DescriptorTable;
             spec fn phase(&self) -> Phase<Self::Child,Self::Error>;
             spec fn descriptor(owner: Self::Owner) -> (u32, Descriptor);
+            spec fn peers(child: Self::Child) -> DescriptorTable;
+            spec fn history(&self) -> Self::History;
+            spec fn launched(command: Self::Command, start: Self::History, end: Self::History,
+                reply: Result<Self::Child,Self::Error>) -> bool;
         }
         type Owner;
         type Child;
+        type Command;
         type Error;
+        type History;
         fn reserve(&mut self, slot: u32) -> (r: Result<Option<Self::Owner>, Self::Error>) {
             requires slot < 3, occupied(old(self).table(),slot), old(self).phase() is Preparing,
-            ensures match r {
+            ensures final(self).history() == old(self).history(), match r {
                 Err(error) => final(self).table() == old(self).table() && final(self).phase() == Phase::Failed(slot,error),
                 Ok(None) => old(self).table().contains_key(slot) && final(self).table() == old(self).table()
                     && final(self).phase() is Preparing,
@@ -75,25 +92,51 @@ proof_trait! {
             requires old(self).table().contains_pair(Self::descriptor(owner).0, Self::descriptor(owner).1),
             ensures final(self).table() == old(self).table().remove(Self::descriptor(owner).0),
                 final(self).phase() == old(self).phase(),
+                final(self).history() == old(self).history(),
         }
-        fn launch(&mut self) -> (r: Result<Self::Child,Self::Error>) {
+        fn launch(&mut self, command: &mut Self::Command) -> (r: Result<Self::Child,Self::Error>) {
             requires occupied(old(self).table(),3), old(self).phase() is Preparing,
-            ensures final(self).table() == old(self).table(), final(self).phase() == Phase::Started(old(self).table(),r),
+            ensures extended(old(self).table(),
+                    match r { Ok(child) => Self::peers(child), Err(_) => Map::empty() }, final(self).table()),
+                final(self).phase() == Phase::Started(old(self).table(),r),
+                Self::launched(*old(command),old(self).history(),final(self).history(),r),
+                *final(command) == *old(command),
         }
+    }
+}
+
+verus! {
+    pub(super) open spec fn returned<S: Slots + ?Sized>(r: Result<S::Child,S::Error>) -> DescriptorTable {
+        match r { Ok(child) => S::peers(child), Err(_) => Map::empty() }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires slot <= 3, occupied(old(io).table(),slot), old(io).phase() is Preparing,
-    ensures final(io).table() == old(io).table(), reported(old(io).table(),slot,final(io).phase(),r),
+    ensures extended(old(io).table(),returned::<S>(r),final(io).table()), *final(command) == *old(command),
+        reported(old(io).table(),slot,final(io).phase(),r),
+        if final(io).phase() is Started {
+            S::launched(*old(command),old(io).history(),final(io).history(),r)
+        } else { final(io).history() == old(io).history() },
     decreases 3 - slot as int,
 ))]
-pub(super) fn protect<S: Slots>(io: &mut S, slot: u32) -> Result<S::Child, S::Error> {
+pub(super) fn protect<S: Slots>(
+    io: &mut S,
+    command: &mut S::Command,
+    slot: u32,
+) -> Result<S::Child, S::Error> {
     if slot == 3 {
-        return io.launch();
+        return io.launch(command);
     }
-    let owner = io.reserve(slot)?;
+    let owner = match io.reserve(slot) {
+        Ok(owner) => owner,
+        Err(error) => {
+            #[cfg(verus_keep_ghost)]
+            proof! { no_peers(old(io).table()); }
+            return Err(error);
+        }
+    };
     let next = slot + 1;
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -103,35 +146,66 @@ pub(super) fn protect<S: Slots>(io: &mut S, slot: u32) -> Result<S::Child, S::Er
             }
         }
     }
-    let reply = protect(io, next);
+    proof_decl! { let ghost reservation = (io.table(),owner); }
+    let reply = protect(io, command, next);
     if let Some(owner) = owner {
         #[cfg(verus_keep_ghost)]
         proof! {
             let (held, file) = S::descriptor(owner);
+            let peers = returned::<S>(reply);
+            assert(!peers.contains_key(held));
             assert(io.table().contains_pair(held,file));
-            assert(io.table().remove(held) =~= old(io).table());
+            assert(io.table().remove(held) =~= old(io).table().union_prefer_right(peers));
+            assert forall|fd: u32| #[trigger] peers.contains_key(fd) implies
+                fd >= 3 && !old(io).table().contains_key(fd) by {
+                assert(fd != held);
+            }
         }
         io.release(owner);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if let Phase::Started(at, _) = io.phase() {
+            let before = old(io).table();
+            let reserved = reservation.0;
+            assert(prepared(reserved,at));
+            assert forall|fd:u32| fd < 3 implies
+                if #[trigger] before.contains_key(fd) {
+                    at[fd] == before[fd]
+                } else { at[fd].close_on_exec } by {
+                if reservation.1 is Some {
+                    if fd == slot {
+                        assert(reserved[fd].close_on_exec);
+                        assert(at[fd] == reserved[fd]);
+                    } else {
+                        assert(reserved.contains_key(fd) == before.contains_key(fd));
+                        assert(reserved.contains_key(fd) ==> at[fd] == reserved[fd]);
+                    }
+                }
+            }
+        }
     }
     reply
 }
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn spawn(command: &mut Command) -> io::Result<Child> {
-    protect(&mut Native(command), 0)
+    protect(&mut Native, command, 0)
 }
 
 #[cfg(not(verus_keep_ghost))]
 const CONFLICT: &str = "standard descriptor table changed during launch";
 
 #[cfg(not(verus_keep_ghost))]
-struct Native<'a>(&'a mut Command);
+struct Native;
 
 #[cfg(not(verus_keep_ghost))]
-impl Slots for Native<'_> {
+impl Slots for Native {
     type Error = io::Error;
     type Owner = OwnedFd;
     type Child = Child;
+    type Command = Command;
+    type History = ();
 
     fn reserve(&mut self, slot: u32) -> io::Result<Option<OwnedFd>> {
         // SAFETY: F_GETFD queries the slot without changing it.
@@ -154,7 +228,7 @@ impl Slots for Native<'_> {
         drop(owner);
     }
 
-    fn launch(&mut self) -> io::Result<Child> {
-        self.0.spawn()
+    fn launch(&mut self, command: &mut Command) -> io::Result<Child> {
+        command.spawn()
     }
 }

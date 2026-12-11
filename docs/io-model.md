@@ -147,8 +147,13 @@ A successful rewrite stages every child subtree containing a callback
 replacement. The chronological law ties the field encoder's accepted input to
 that stage’s exact procfs path. The public response result keeps the backing
 owner, and the pinned C-locale lexer applied to its bytes yields the edited
-arguments of that child in order. The full expansion of mixed original and
-staged files after the vendor receives the edited argv still needs composition.
+arguments of that child in order. For a completed rewrite, Verus proves that
+expanding the actual edited argv yields the accepted callback replacements and
+preserved words in callback order. This includes when there were no edits. At
+each unchanged include occurrence, replay reopens the original bytes. At a
+staged occurrence, replay resolves the exact procfs name to its retained image.
+The comparison uses the same C locale, returning operations and pointwise GNU
+grammar contract as the visitor comparison.
 [Publication law](../src/response/chronology.rs) · [GNU staged arguments](../proof/gnu_expansion.rs)
 
 ## File descriptors and ownership
@@ -310,6 +315,12 @@ owners into the returned child. The supervised adapter immediately drops its
 captured input writer. Leaving the guard restores the original closed standard
 slots and preserves all unrelated descriptors and returned owners. This law
 uses Rust's ordinary drop scopes and Linux's single close of a live slot.
+On a returning spawn failure the parent descriptor table equals its
+prelaunch table. On success it contains exactly that table plus the
+returned pipe owners, at distinct slots above stderr. Through supervision,
+the wrapper closes any captured input writer before observing the child.
+It holds any rejected output peers until it has attempted cleanup of the
+same child, then their drops consume exactly those two owners that exist.
 [Native stdio ownership](../proof/native_pipes.rs) · [Pinned source](../nix/native-pipes.nix) · [Rust drop scopes](https://doc.rust-lang.org/reference/destructors.html#drop-scopes) · [Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
 
 ## Artifact source offsets
@@ -385,9 +396,19 @@ stronger footprint for a terminal direct I/O failure depends on the extent
 attempted by its final syscall.
 [Write contract](../src/file_bytes.rs) · [Exact-write proof](../proof/artifact_exact_write.rs) · [Positioned write adapter](../proof/artifact_pwrite.rs)
 
-For thin archives,
-the positioned reader supplies each physical header and the name table
-once per traversal. The object reader consults those retained bytes.
+For thin archives, the magic and size captured at open determine the traversal.
+A visit requests each physical header at the cursor left by the previous
+header. After a complete scan with selected entries, it requests the exact
+nonempty name-table interval once if its buffer is admitted. A reservation
+or range failure before the table call leaves just the earlier reader calls.
+Header and table callbacks receive zero-initialized destination slices.
+The table interval lies inside its padded physical member. When the reader
+and reservations succeed and the image fits the address width, a failing
+visit reports `InvalidData`. A failure after path delivery starts has the
+same report. The pinned object reader consults the captured magic and the retained header
+and table bytes. The caller promises a consistent image over physical reads
+from offset eight onward. Changing the bytes before that offset after open
+has no effect on a visit.
 The reader answers every in-bounds request covered by the magic bytes, the
 name table or any one retained header, plus empty reads. Collection
 preserves the strict offset order used by the header binary search.

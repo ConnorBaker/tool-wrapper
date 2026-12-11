@@ -489,6 +489,18 @@ fn field_gnu(input:&[u8],separator:Option<u8>,cursor:usize) -> (r:Result<Option<
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/field_gnu.rs"))
 }
 
+fn validate_gnu(word:&[u8]) -> (r:Result<(),()>)
+    ensures (r is Ok) == (word.len() <= 1 || word@[0] != b'@'),
+{
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/validate_gnu.rs"))
+}
+
+fn encode_field_gnu(path:Vec<u8>,separator:Option<u8>) -> (r:Option<Vec<u8>>)
+    ensures separator is None && path.len() > 0 ==> r == Some(path),
+{
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/encode_field_gnu.rs"))
+}
+
 fn load_gnu<N:Namespace,P:GnuOs<Error=Os<N>>>(
     files:&mut RegularInput<N>, os:P, spelling:&[u8], remaining:&mut usize,
     Ghost(at):Ghost<Address>, history:&mut Ghost<History>,

@@ -5,6 +5,8 @@ use super::supervision::DirectChild;
 #[cfg(verus_keep_ghost)]
 use super::supervision::{Observations, Phase};
 #[cfg(verus_keep_ghost)]
+use super::wake;
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 /// What the wrapper established about its direct child after supervision failed.
@@ -82,8 +84,11 @@ pub(super) fn after_wait<E>(observed: Result<WaitStatus, E>) -> ChildCleanup<E> 
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(child).state().permits_cleanup(*error), C::lost(*error) ==> old(child).state().phase is Failed,
-    ensures completed::<C>(final(child).state().phase) == Some(Err((*error,r))),
+    requires old(child).consistent(), old(child).state().permits_cleanup(*error), C::lost(*error) ==> old(child).state().phase is Failed,
+    ensures final(child).consistent(), wake::undrained(old(child).schedule(),final(child).schedule()),
+        r matches ChildCleanup::Reaped(status) ==> status == old(child).schedule().terminal
+            && final(child).schedule().now >= old(child).schedule().waitable_at,
+        completed::<C>(final(child).state().phase) == Some(Err((*error,r))),
         final(child).state() == (Observations { phase: final(child).state().phase, ..old(child).state() }),
 ))]
 pub(super) fn finish<C: DirectChild>(child: &mut C, error: &C::Error) -> ChildCleanup<C::Error> {
@@ -93,9 +98,15 @@ pub(super) fn finish<C: DirectChild>(child: &mut C, error: &C::Error) -> ChildCl
     if let Some(report) = after_probe(child.poll(error)) {
         return report;
     }
-    match child.terminate() {
+    proof_decl! { let ghost after_probe = child.schedule(); }
+    let killed = child.terminate();
+    proof! { wake::undrained_chain(old(child).schedule(),after_probe,child.schedule()); }
+    match killed {
         Err(error) if !C::no_such_process(&error) => return ChildCleanup::KillFailed(error),
         _ => (),
     }
-    after_wait(child.reap())
+    proof_decl! { let ghost after_kill = child.schedule(); }
+    let waited = child.reap();
+    proof! { wake::undrained_chain(old(child).schedule(),after_kill,child.schedule()); }
+    after_wait(waited)
 }

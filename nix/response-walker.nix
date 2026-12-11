@@ -38,6 +38,8 @@ runCommand "native-response-walker-branches" { } ''
   awk '/^    fn next<.a>\(/,/^    }/' ${../src/response/gnu.rs} > classify_gnu
   awk '/^    fn next_in<.a>\(/,/^    }/' "$local" > next_in_default
   sed -n '1,/^impl.*replay::Traversal/p' "$local" | awk '/^    fn next_file\(/,/^    }/' > field_default
+  awk '/^    fn validate_replacement\(/,/^    }/' ${../src/response/gnu.rs} > validate_gnu
+  awk '/^    fn encode_file\(&self/,/^    }/' "$local" > encode_field_default
   sha256sum --check <<'HASHES'
   fc77d5b30a14022f0869fa82751a7d88fcd57af46a3fa77cfc6d1e95baf887a6  load
   0a744c288ad8d8d8be5c906565417a1f899eeb60b3fb3eadac335a7ec3a9c2f3  stage
@@ -73,6 +75,8 @@ runCommand "native-response-walker-branches" { } ''
   f535a7c8069a2089c9928693598fed20ea3751d78d19af86aa22f918c3a91df7  classify_gnu
   ed5ee19f2cd162d56b3f91459b961d695b0da0b36f93a1346aa819d3dc866682  next_in_default
   b6dd66aee06a19201f8eb2152e1f23608880fae9f52796d5d079e4c9c3ef9422  field_default
+  b2489c597f76f05e34063571047c3638fb622ffe0bb89ab2d0b132905422701e  validate_gnu
+  a2ca7e28f89e3b7cd74f0e48cfc04939aa1293b0db2471278db9365a2be0accf  encode_field_default
   HASHES
   mkdir -p "$out"
   {
@@ -138,6 +142,13 @@ runCommand "native-response-walker-branches" { } ''
   grep -Fxq '        self.next(words)' next_in_default
   sed -n '2p' classify_gnu | sed 's/gnu_group/bounds::gnu_group/' > "$out/classify_gnu.rs"
   sed -n '7p' field_default > "$out/field_gnu.rs"
+  test -z "$(grep -E '^    fn encode_file' ${../src/response/gnu.rs} || true)"
+  sed -n '2p' encode_field_default > "$out/encode_field_gnu.rs"
+  {
+    echo '{'
+    sed -n '2p;7,8p' validate_gnu | sed 's/gnu_include/bounds::gnu_include/;2i\            return Err(());'
+    echo '}'
+  } > "$out/validate_gnu.rs"
   sed -n '2p' decode_gnu > "$out/decode_gnu.rs"
   sed -n '2p' prepare_default > "$out/prepare_gnu.rs"
   sed -n 's/^    const FILE_RELATIVE: bool = \(.*\);$/\1/p' gnu_relative > "$out/relative_gnu.rs"

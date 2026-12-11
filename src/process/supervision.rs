@@ -4,8 +4,9 @@
 use vstd::prelude::*;
 
 use super::child::{self, Child, WaitError, WaitStatus};
+use super::reap;
 #[cfg(verus_keep_ghost)]
-use super::reap::{self, ChildCleanup};
+use super::reap::ChildCleanup;
 #[cfg(verus_keep_ghost)]
 use super::wake;
 use super::wake::Notice;
@@ -150,9 +151,8 @@ verus! {
         if shared { Target::Process } else { Target::Group }
     }
 
-    pub(super) open spec fn polled<S,E>(old: Observations<S,E>, new: Observations<S,E>, before: wake::Schedule,
-        after: wake::Schedule, result: Result<Child,E>) -> bool {
-        &&& new == Observations {
+    pub(super) open spec fn after_poll<S,E>(old: Observations<S,E>, result: Result<Child,E>) -> Observations<S,E> {
+        Observations {
             phase: match result {
                 Ok(Child::Exited(status)) => Phase::Reaped(status),
                 Err(error) => Phase::Failed(error),
@@ -162,7 +162,23 @@ verus! {
             job: match result { Ok(state) => old.job.observed(state).0, Err(_) => old.job },
             suspended: None, ..old
         }
-        &&& wait_timing(before, after, result)
+    }
+
+    pub(super) open spec fn polled<S,E>(old: Observations<S,E>, new: Observations<S,E>, before: wake::Schedule,
+        after: wake::Schedule, result: Result<Child,E>) -> bool {
+        new == after_poll(old,result) && wait_timing(before, after, result)
+    }
+
+    pub(super) open spec fn after_receive<S,E>(old: Observations<S,E>, result: Result<Notice<Delivery<S>>,E>)
+        -> Observations<S,E> {
+        Observations {
+            job: {
+                let prior = old.job.matched().0;
+                match result { Ok(Notice::Signal(d)) => prior.requested_by(&d.kind), _ => prior }
+            },
+            pending: match result { Ok(Notice::Signal(d)) => Some((d,false)), _ => None },
+            phase: match result { Err(e) => Phase::Failed(e), _ => Phase::Polled }, ..old
+        }
     }
 
     pub(super) open spec fn wait_timing<E>(before: wake::Schedule, after: wake::Schedule, result: Result<Child,E>) -> bool {
@@ -185,6 +201,7 @@ proof_trait! {
     trait DirectChild {
         spec {
             spec fn state(&self) -> Observations<Self::Signal, Self::Error>;
+            spec fn consistent(&self) -> bool;
             spec fn schedule(&self) -> wake::Schedule;
             spec fn lost(error: Self::Error) -> bool;
             spec fn gone(error: Self::Error) -> bool;
@@ -193,20 +210,20 @@ proof_trait! {
         type Signal;
         type Error: WaitError;
 
-        fn pid(&self) -> (id: i32) { ensures id == self.state().admission.pid, }
+        fn pid(&self) -> (id: i32) { requires self.consistent(), ensures id == self.state().admission.pid, }
 
-        fn has_output_pipes(&self) -> (r: bool) { ensures r == (self.state().admission.pipes != (false,false)), }
+        fn has_output_pipes(&self) -> (r: bool) { requires self.consistent(), ensures r == (self.state().admission.pipes != (false,false)), }
 
         fn wait_raw(&mut self) -> (observed: Result<Option<(i32,i32)>, Self::Error>) {
-            requires old(self).state().phase.supervising(),
-            ensures polled(old(self).state(), final(self).state(), old(self).schedule(), final(self).schedule(),
+            requires old(self).consistent(), old(self).state().phase.supervising(),
+            ensures final(self).consistent(), polled(old(self).state(), final(self).state(), old(self).schedule(), final(self).schedule(),
                 child::interpreted(old(self).state().admission.pid, observed)),
         }
 
         fn suspend(&mut self, signal: i32) -> (result: Result<(), Self::Error>) {
-            requires old(self).state().phase is Polled, old(self).state().suspended is None,
+            requires old(self).consistent(), old(self).state().phase is Polled, old(self).state().suspended is None,
                 old(self).state().job.matched().1 == Some(signal),
-            ensures
+            ensures final(self).consistent(),
                 final(self).state().unrestored_stop matches Some(stop) ==> result is Err && stop.signal == signal,
                 final(self).state() == (Observations { suspended: Some(signal),
                     unrestored_stop: final(self).state().unrestored_stop,
@@ -215,17 +232,10 @@ proof_trait! {
         }
 
         fn receive(&mut self) -> (result: Result<Notice<Delivery<Self::Signal>>, Self::Error>) {
-            requires old(self).state().phase is Polled, old(self).state().suspended == old(self).state().job.matched().1,
+            requires old(self).consistent(), old(self).state().phase is Polled, old(self).state().suspended == old(self).state().job.matched().1,
                 wake::offered(old(self).schedule()),
-            ensures
-                final(self).state() == (Observations {
-                    job: {
-                        let prior = old(self).state().job.matched().0;
-                        match result { Ok(Notice::Signal(d)) => prior.requested_by(&d.kind), _ => prior }
-                    },
-                    pending: match result { Ok(Notice::Signal(d)) => Some((d,false)), _ => None },
-                    phase: match result { Err(e) => Phase::Failed(e), _ => Phase::Polled }, ..old(self).state()
-                }),
+            ensures final(self).consistent(),
+                final(self).state() == after_receive(old(self).state(),result),
                 match result {
                     Ok(Notice::ChildChanged) => wake::consumed(old(self).schedule(), final(self).schedule()),
                     Ok(_) => wake::undrained(old(self).schedule(), final(self).schedule()),
@@ -234,10 +244,10 @@ proof_trait! {
         }
 
         fn forward(&mut self, target: Target, delivery: Delivery<Self::Signal>) -> (_result: ()) {
-            requires old(self).state().phase is Polled, target == address(old(self).state().admission.group is Shared),
+            requires old(self).consistent(), old(self).state().phase is Polled, target == address(old(self).state().admission.group is Shared),
                 old(self).state().pending matches Some((seen, repolled)) && seen == delivery
                     && (target is Process ==> !delivery.tty_group_signal() && (delivery.kind is Continue ==> repolled)),
-            ensures
+            ensures final(self).consistent(),
                 final(self).state() == (Observations { pending: None, phase: Phase::Forwarded, ..old(self).state() }),
                 wake::undrained(old(self).schedule(), final(self).schedule()),
         }
@@ -245,16 +255,20 @@ proof_trait! {
         fn lost_child(error: &Self::Error) -> (lost: bool) { ensures lost == Self::lost(*error), }
         fn no_such_process(error: &Self::Error) -> (gone: bool) { ensures gone == Self::gone(*error), }
         fn poll(&mut self, error: &Self::Error) -> (r: Result<Option<WaitStatus>, Self::Error>) {
-            requires old(self).state().permits_cleanup(*error), !Self::lost(*error),
-            ensures final(self).state() == (Observations {
+            requires old(self).consistent(), old(self).state().permits_cleanup(*error), !Self::lost(*error),
+            ensures final(self).consistent(), wake::undrained(old(self).schedule(),final(self).schedule()),
+                r matches Ok(Some(status)) ==> status == old(self).schedule().terminal
+                    && final(self).schedule().now >= old(self).schedule().waitable_at,
+                final(self).state() == (Observations {
                 phase: match reap::probed(r) {
                     Some(report) => Phase::Cleaned(*error, report), None => Phase::Terminate(*error),
                 }, ..old(self).state()
             }),
         }
         fn terminate(&mut self) -> (r: Result<(), Self::Error>) {
-            requires old(self).state().phase is Terminate,
-            ensures final(self).state() == (Observations {
+            requires old(self).consistent(), old(self).state().phase is Terminate,
+            ensures final(self).consistent(), wake::undrained(old(self).schedule(),final(self).schedule()),
+                final(self).state() == (Observations {
                 phase: {
                     let primary = old(self).state().phase->Terminate_0;
                     match r {
@@ -265,8 +279,11 @@ proof_trait! {
             }),
         }
         fn reap(&mut self) -> (r: Result<WaitStatus,Self::Error>) {
-            requires old(self).state().phase is FinalWait,
-            ensures final(self).state() == (Observations {
+            requires old(self).consistent(), old(self).state().phase is FinalWait,
+            ensures final(self).consistent(), wake::undrained(old(self).schedule(),final(self).schedule()),
+                r matches Ok(status) ==> status == old(self).schedule().terminal
+                    && final(self).schedule().now >= old(self).schedule().waitable_at,
+                final(self).state() == (Observations {
                 phase: Phase::Cleaned(old(self).state().phase->FinalWait_0, reap::waited(r)), ..old(self).state()
             }),
         }
@@ -341,8 +358,8 @@ impl JobControl {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).state().phase.supervising(),
-    ensures polled(old(io).state(), final(io).state(), old(io).schedule(), final(io).schedule(), r),
+    requires old(io).consistent(), old(io).state().phase.supervising(),
+    ensures final(io).consistent(), polled(old(io).state(), final(io).state(), old(io).schedule(), final(io).schedule(), r),
         r matches Ok(Child::Exited(status)) ==> child::decoded(status.0) == Some(Child::Exited(status)),
 ))]
 fn poll_child<S: DirectChild>(io: &mut S) -> Result<Child, S::Error> {
@@ -351,9 +368,9 @@ fn poll_child<S: DirectChild>(io: &mut S) -> Result<Child, S::Error> {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires ready(old(effects).state()), (old(effects).state().admission.group is Shared) == shared_group,
+    requires old(effects).consistent(), ready(old(effects).state()), (old(effects).state().admission.group is Shared) == shared_group,
         old(effects).state().admission.pipes == (false,false),
-    ensures final(effects).state().phase.outcome(result),
+    ensures final(effects).consistent(), final(effects).state().phase.outcome(result),
         final(effects).state().admission == old(effects).state().admission,
         wake::advances(old(effects).schedule(), final(effects).schedule()),
         result matches Ok(status) ==> child::decoded(status.0) == Some(Child::Exited(status))
@@ -375,7 +392,7 @@ pub(super) fn supervise<S: DirectChild>(
         requested: None,
     };
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant
+        invariant effects.consistent(),
             effects.state().admission == old(effects).state().admission,
             wake::advances(old(effects).schedule(), effects.schedule()),
             (effects.state().admission.group is Shared) == shared_group, target == address(shared_group),
@@ -421,6 +438,41 @@ pub(super) fn supervise<S: DirectChild>(
         }
         if !shared_group || !delivery.kernel_tty_group_signal() {
             effects.forward(target, delivery);
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(child).consistent(), ready(old(child).state()), (old(child).state().admission.group is Shared) == shared,
+        pipe_error.requires(()),
+        forall|e: S::Error| #[trigger] pipe_error.ensures((),e) ==> !S::lost(e),
+    ensures final(child).consistent(), wake::advances(old(child).schedule(), final(child).schedule()),
+        reap::completed::<S>(final(child).state().phase) == Some(r),
+        final(child).state().admission == old(child).state().admission,
+        r matches Ok(status) ==> old(child).state().admission.pipes == (false,false)
+            && status == old(child).schedule().terminal
+            && child::decoded(status.0) == Some(Child::Exited(status))
+            && final(child).state().unrestored_stop is None,
+        r matches Err((_, ChildCleanup::Reaped(status))) ==> status == old(child).schedule().terminal
+            && final(child).schedule().now >= old(child).schedule().waitable_at,
+        old(child).state().admission.pipes != (false,false) ==> (r matches Err((error, _))
+            && pipe_error.ensures((),error) && final(child).state().unrestored_stop is None),
+))]
+pub(super) fn account<S: DirectChild>(
+    child: &mut S,
+    shared: bool,
+    pipe_error: impl FnOnce() -> S::Error,
+) -> reap::Completed<S::Error> {
+    let result = if child.has_output_pipes() {
+        Err(pipe_error())
+    } else {
+        supervise(child, shared)
+    };
+    match result {
+        Ok(status) => Ok(status),
+        Err(error) => {
+            let cleanup = reap::finish(child, &error);
+            Err((error, cleanup))
         }
     }
 }

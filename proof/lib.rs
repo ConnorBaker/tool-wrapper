@@ -30,6 +30,9 @@ mod library_entry;
 mod supervised_command;
 
 #[verus_verify]
+mod command_setup;
+
+#[verus_verify]
 mod startup_path;
 
 #[verus_verify]
@@ -77,6 +80,8 @@ mod public_exec;
 #[verus_verify]
 mod static_exit;
 
+#[verus_verify]
+mod native_child;
 #[verus_verify]
 mod native_wait;
 

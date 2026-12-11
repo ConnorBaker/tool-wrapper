@@ -127,6 +127,7 @@ verus! {
         entries:Seq<Indexed>, range:Option<TableRange>) -> bool {
         &&& index::ordered(entries)
         &&& index::headers_located(image,entries)
+        &&& range matches Some(region) ==> first <= region.start && region.start as int + region.size <= size
         &&& {
             let log = modeled(image,first,size);
             let plan = project(log,image);
@@ -159,6 +160,7 @@ proof_trait! {
     trait Source: index::TableIo {
         spec {
             spec fn thin_magic() -> Seq<u8>;
+            spec fn malformed_error() -> Self::Error;
             spec fn candidates(image:Seq<u8>, size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> spec_fn(u64) -> Option<Seq<u8>>;
             spec fn key_room(&self, set:&HashSet<[u8;16]>) -> nat;
             spec fn header_room(&self, vec:&Vec<Indexed>) -> nat;
@@ -178,8 +180,9 @@ proof_trait! {
                 self.resources_available() ==> r is Ok,
         }
         fn read_header(&mut self, offset:u64) -> (r:Result<Raw,Self::Error>) {
-            requires old(self).ready(), offset as int + header::LENGTH <= old(self).image().len(),
-            ensures final(self).ready(), final(self).header_reads() == old(self).header_reads().push(offset),
+            requires old(self).ready(), 8 <= offset, offset as int + header::LENGTH <= old(self).image().len(),
+            ensures final(self).history() == old(self).history().push(index::Read::Header(offset,index::report(r))),
+                final(self).ready(),
                 final(self).read_errors() == match r { Ok(_) => old(self).read_errors(), Err(e) => old(self).read_errors().push(e) },
                 final(self).image() == old(self).image(),
                 old(self).resources_available() ==> final(self).resources_available(),
@@ -190,25 +193,99 @@ proof_trait! {
             ensures final(headers)@ == old(headers)@, r is Ok ==> self.header_room(final(headers)) >= 1,
                 self.resources_available() ==> r is Ok,
         }
-        fn malformed(&self) -> (e:Self::Error) {}
+        fn malformed(&self) -> (e:Self::Error) {
+            ensures e == Self::malformed_error(),
+        }
     }
 }
 
 verus! {
-    // The caller can reuse an Archive. Order concerns reads made during this visit.
-    pub(super) open spec fn forward_reads(prior: Seq<u64>, reads: Seq<u64>, first: u64, size: u64) -> bool {
-        &&& prior.is_prefix_of(reads)
-        &&& forall|i:int| prior.len() <= i < reads.len() ==> first <= #[trigger] reads[i] && reads[i] as int + header::LENGTH <= size
-        &&& forall|i:int,j:int| prior.len() <= i < j < reads.len() ==> #[trigger] reads[i] < #[trigger] reads[j]
+    pub(super) open spec fn next_header<E>(image:Seq<u8>, size:u64, reply:index::Read<E>) -> Option<u64> {
+        match reply {
+            index::Read::Header(at,Ok(())) => match layout::decoded_at(
+                image.subrange(at as int,at+header::LENGTH),at,size,true) {
+                Some((_,next)) => Some(next),
+                None => None,
+            },
+            _ => None,
+        }
     }
+
+    // Fold the chronological observer over the original image. The outer
+    // option recognizes a legal request history. The inner option stops it.
+    pub(super) open spec fn transition<E>(image:Seq<u8>,size:u64) -> spec_fn(Option<Option<u64>>,index::Read<E>) -> Option<Option<u64>> {
+        |previous:Option<Option<u64>>, event:index::Read<E>| {
+            if previous matches Some(Some(at)) &&
+                event matches index::Read::Header(request,_) &&
+                request == at && layout::wants_header(at,size)
+            { Some(next_header(image,size,event)) } else { None }
+        }
+    }
+    #[verifier::opaque]
+    pub(super) open spec fn read_cursor<E>(image:Seq<u8>,first:u64,size:u64,
+        prior:Seq<index::Read<E>>, trace:Seq<index::Read<E>>) -> Option<Option<u64>> {
+        if prior.is_prefix_of(trace) {
+            trace.skip(prior.len() as int).fold_left(Some(Some(first)),transition::<E>(image,size))
+        } else { None }
+    }
+
+    proof fn next_read<E>(image:Seq<u8>, first:u64, size:u64, prior:Seq<index::Read<E>>, trace:Seq<index::Read<E>>,
+        at:u64, reply:Result<(),E>)
+        requires read_cursor(image,first,size,prior,trace) == Some(Some(at)), layout::wants_header(at,size),
+        ensures read_cursor(image,first,size,prior,trace.push(index::Read::Header(at,reply)))
+            == Some(next_header(image,size,index::Read::Header(at,reply))),
+    {
+        reveal(read_cursor);
+        let event = index::Read::Header(at,reply);
+        let after = trace.push(event);
+        let older = trace.skip(prior.len() as int);
+        let newer = after.skip(prior.len() as int);
+        let start = Some(Some(first));
+        let step = transition::<E>(image,size);
+        assert(after.take(prior.len() as int) =~= prior);
+        assert(newer =~= older + seq![event]);
+        newer.lemma_fold_left_split(start,step,older.len() as int);
+        assert(newer.take(older.len() as int) =~= older);
+        assert(newer.skip(older.len() as int) =~= seq![event]);
+    }
+
+    pub(super) open spec fn required_table(image:Seq<u8>,first:u64,size:u64) -> Option<TableRange> {
+        let plan = project(modeled(image,first,size),image);
+        if plan.table matches Some(region) && region.size > 0 &&
+            (exists|i:int| 0 <= i < plan.entries.len() && (#[trigger] plan.entries[i]).visit)
+        { plan.table } else { None }
+    }
+
+    #[verifier::opaque]
+    pub(super) open spec fn visit_reads<E>(image:Seq<u8>,first:u64,size:u64,
+        prior:Seq<index::Read<E>>,trace:Seq<index::Read<E>>) -> bool {
+        ||| read_cursor(image,first,size,prior,trace) is Some
+        ||| {
+            let headers = trace.drop_last();
+            let plan = project(modeled(image,first,size),image);
+            &&& read_cursor(image,first,size,prior,headers) == Some(Some(size))
+            &&& wire(modeled(image,first,size),image,first,size)
+            &&& plan.table matches Some(region)
+            &&& (exists|i:int| 0 <= i < plan.entries.len() && (#[trigger] plan.entries[i]).visit)
+            &&& match trace.last() {
+                index::Read::Table(at,len,_) => at == region.start && len == region.size && len > 0,
+                index::Read::Unissued(_) => true,
+                _ => false,
+            }
+        }
+    }
+
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires first <= size, size == old(io).image().len(), old(io).ready(), hash::obeys_key_model::<[u8;16]>(),
-    ensures final(io).ready(), forward_reads(old(io).header_reads(),final(io).header_reads(),first,size),
+    requires 8 <= first <= size, size == old(io).image().len(), old(io).ready(), hash::obeys_key_model::<[u8;16]>(),
+    ensures final(io).ready(),
+        read_cursor(old(io).image(),first,size,old(io).history(),final(io).history()) is Some,
+        r is Ok ==> read_cursor(old(io).image(),first,size,old(io).history(),final(io).history()) == Some(Some(size)),
         index::propagated(old(io).read_errors(),final(io).read_errors(),r),
         final(io).image() == old(io).image(),
         old(io).resources_available() ==> final(io).resources_available(),
+        old(io).resources_available() && r is Err ==> r == Err(S::malformed_error()),
         old(io).resources_available() && wire(modeled(old(io).image(),first,size),
             old(io).image(),first,size) ==> r is Ok,
         r matches Ok((headers,range)) ==> scanned(old(io).image(),first,size,headers@,range),
@@ -221,15 +298,23 @@ pub(super) fn collect<S: Source>(
 ) -> Result<(Vec<Indexed>, Option<TableRange>), S::Error> {
     let mut seen = HashSet::<[u8; 16]>::new();
     let mut headers: Vec<Indexed> = Vec::new();
-    let mut range = None;
+    let mut range: Option<TableRange> = None;
     let mut offset = first;
     proof_decl! { let ghost mut log = Seq::<layout::Member>::empty(); }
+    proof! {
+        reveal(read_cursor);
+        assert(io.history().skip(io.history().len() as int) =~= Seq::empty());
+        assert(read_cursor(io.image(),first,size,io.history(),io.history()) == Some(Some(first)));
+    }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant first <= offset <= size, io.ready(), size == old(io).image().len(), io.image() == old(io).image(),
+        invariant 8 <= first <= offset <= size, io.ready(),
+            range matches Some(region) ==> first <= region.start && region.start as int + region.size <= offset,
+            size == old(io).image().len(), io.image() == old(io).image(),
             old(io).resources_available() ==> io.resources_available(),
             layout::members(io.image(),first,size,true) == layout::prepend(log,layout::members(io.image(),offset,size,true)),
-            forward_reads(old(io).header_reads(),io.header_reads(),first,size), io.read_errors() == old(io).read_errors(),
-            forall|j:int| old(io).header_reads().len() <= j < io.header_reads().len() ==> #[trigger] io.header_reads()[j] < offset,
+            old(io).history().len() <= io.history().len(),
+            read_cursor(io.image(),first,size,old(io).history(),io.history()) == Some(Some(offset)),
+            io.read_errors() == old(io).read_errors(),
             project(log,io.image()).valid,
             hash::hash_set_wf(&seen), hash::obeys_key_model::<[u8;16]>(),
             forall|key:[u8;16]| #[trigger] seen@.contains(key) == (ordinary(key@) && earlier(log,io.image(),log.len() as int,key@)),
@@ -244,11 +329,21 @@ pub(super) fn collect<S: Source>(
         proof! {
             reveal(wire);
             if size - offset >= header::LENGTH {
-                assert(forward_reads(old(io).header_reads(),io.header_reads().push(offset),first,size));
+                assert forall|reply:Result<(),S::Error>| read_cursor(io.image(),first,size,old(io).history(),
+                    #[trigger] io.history().push(index::Read::Header(offset,reply))) ==
+                        Some(next_header(io.image(),size,index::Read::Header(offset,reply))) by {
+                    next_read(io.image(),first,size,old(io).history(),io.history(),offset,reply);
+                }
             }
         }
+        proof_decl! { let ghost before_read = io.history(); }
         let (raw, member, next) = layout::read_member!(io.read_header, offset, size, true)?;
         proof! {
+            assert(old(io).history().len() <= before_read.len());
+            assert(io.history() == before_read.push(index::Read::Header(offset,Ok(()))));
+            assert(io.history().last() == index::Read::Header(offset,Ok(())));
+            assert(layout::decoded_at(raw@,offset,size,true) == Some((member,next)));
+            assert(next_header(io.image(),size,io.history().last()) == Some(next));
             read_at(io.image(),offset,raw);
             append_member(log,member,io.image());
             let prefix = log.push(member);
@@ -266,6 +361,10 @@ pub(super) fn collect<S: Source>(
             Kind::Names => {
                 if range.is_some() {
                     return Err(io.malformed());
+                }
+                proof! {
+                    assert(header::name_field(raw@) == header::NAMES@);
+                    assert(member.table);
                 }
                 range = Some(TableRange {
                     start: offset + header::LENGTH as u64,
@@ -506,11 +605,17 @@ verus! {
         thin ==> old(io).ready() && first == 8 && old(io).image().len() == size && old(io).image().take(8) == S::thin_magic(),
     ensures old(io).ready() ==> final(io).ready(),
         !thin ==> *final(io) == *old(io) && *final(visitor) == *old(visitor),
-        forward_reads(old(io).header_reads(),final(io).header_reads(),first,size),
+        thin ==> visit_reads(old(io).image(),first,size,old(io).history(),final(io).history()),
+        thin && old(io).resources_available() && size <= usize::MAX && r is Err ==> r == Err(S::malformed_error()),
+        thin && r is Ok ==> (required_table(old(io).image(),first,size) matches Some(region) ==>
+            final(io).history().last() == index::Read::Table(region.start,region.size,Ok(()))),
         index::propagated(old(io).read_errors(),final(io).read_errors(),r),
         exists|paths:Seq<Seq<u8>>| #[trigger] path_calls(*old(visitor),paths,*final(visitor)) &&
-            if thin { finished::<S>(old(io).image(),first,size,paths,r is Ok,old(io).resources_available()) }
-            else { r is Ok && paths.len() == 0 && final(io).header_reads() == old(io).header_reads() },
+            if thin {
+                &&& finished::<S>(old(io).image(),first,size,paths,r is Ok,old(io).resources_available())
+                &&& paths.len() > 0 && r is Err ==> r == Err(S::malformed_error())
+            }
+            else { r is Ok && paths.len() == 0 },
 ))]
 pub(super) fn visit<S: Source, V: FnMut(&[u8])>(
     io: &mut S,
@@ -519,7 +624,7 @@ pub(super) fn visit<S: Source, V: FnMut(&[u8])>(
     thin: bool,
     visitor: &mut V,
 ) -> Result<(), S::Error> {
-    proof! { assert(path_calls(*old(visitor),Seq::empty(),*visitor)); }
+    proof! { reveal(visit_reads); assert(path_calls(*old(visitor),Seq::empty(),*visitor)); }
     if !thin {
         return Ok(());
     }
@@ -533,7 +638,24 @@ pub(super) fn visit<S: Source, V: FnMut(&[u8])>(
         return Ok(());
     }
     proof_decl! { let ghost image = io.image(); }
-    let table = index::load_table(io, range)?;
+    proof_decl! { let ghost before_table = io.history(); }
+    let loaded = index::load_table(io, range);
+    proof! {
+        if before_table != io.history() {
+            assert(io.history().drop_last() =~= before_table);
+            assert(range is Some);
+            assert(exists|i:int| 0 <= i < headers@.len() && (#[trigger] headers@[i]).visit);
+            assert(visit_reads(image,first,size,old(io).history(),io.history()));
+        }
+    }
+    proof! {
+        if let (Ok(_),Some(region)) = (&loaded,required_table(image,first,size)) {
+            assert(range == Some(region));
+            assert(index::table_history(before_table,io.history(),region.start,region.size,loaded));
+            assert(io.history().last() == index::Read::Table(region.start,region.size,Ok(())));
+        }
+    }
+    let table = loaded?;
     let Some(archive) = io.parse(size, &headers, &table) else {
         return Err(io.malformed());
     };
