@@ -2,7 +2,7 @@
 
 pub(super) use crate::signals::Mask;
 use crate::supervision::{Delivery, SignalKind, WatchedSignals};
-use crate::wake::{self, Notice, Schedule, Timeline};
+use crate::wake::{self, Notice, Observation as ChildObservation, Schedule, Timeline};
 use vstd::prelude::*;
 
 include!(concat!(env!("NATIVE_DELIVERY"), "/constants.rs"));
@@ -85,32 +85,28 @@ verus! {
             else { wake::advances(before,after) }
     }
 
-    pub(super) trait Receiver: Timeline {
-        spec fn reads(&self) -> nat;
-        spec fn pending_errno(&self) -> Option<i32>;
-        spec fn history(&self) -> Seq<Sample>;
+    pub(super) closed spec fn pending_errno(history: Seq<ChildObservation>) -> Option<i32> {
+        match history.last() {
+            ChildObservation::Receive(Sample { number: -1, errno, .. }) if history.len() > 0 => Some(errno),
+            _ => None,
+        }
+    }
 
+    pub(super) trait Receiver: Timeline {
         fn wait(&mut self, watched_set: &Mask, output: &mut Option<i32>) -> (number: i32)
             requires watched_set.members() == watched(), wake::offered(old(self).schedule()),
                 *old(output) is None,
-            ensures final(self).history() == old(self).history().push(final(self).history().last()),
-                final(self).history().last().number == number,
-                sample(old(self).schedule(),final(self).schedule(),final(self).history().last()),
-                if number == -1 {
-                    final(self).pending_errno() == Some(final(self).history().last().errno)
-                } else {
-                    *final(output) == Some(final(self).history().last().code)
-                },
-                final(self).reads() == old(self).reads(),
+            ensures final(self).chronology() == old(self).chronology().push(ChildObservation::Receive(final(self).chronology().last()->Receive_0)),
+                final(self).chronology().last()->Receive_0.number == number,
+                sample(old(self).schedule(),final(self).schedule(),final(self).chronology().last()->Receive_0),
+                number != -1 ==> *final(output) == Some(final(self).chronology().last()->Receive_0.code),
                 final(self).owner() == old(self).owner(), wake::same_guard(old(self),final(self));
 
-        // Reading thread-local errno does not change signal state or kernel history.
+        // The pinned wrapper reads thread-local errno just after the failed libc receipt.
         fn errno(&mut self) -> (error: i32)
-            requires old(self).pending_errno() is Some,
-            ensures old(self).pending_errno() == Some(error),
-                final(self).reads() == old(self).reads() + 1,
-                final(self).pending_errno() is None,
-                final(self).history() == old(self).history(),
+            requires pending_errno(old(self).chronology()) is Some,
+            ensures pending_errno(old(self).chronology()) == Some(error),
+                final(self).chronology() == old(self).chronology().push(ChildObservation::ReadErrno(error)),
                 final(self).schedule() == old(self).schedule(),
                 final(self).owner() == old(self).owner(), wake::same_guard(old(self),final(self));
     }
@@ -206,13 +202,14 @@ fn read_code(info: Option<i32>) -> i32 {
 }
 
 #[verus_spec(r =>
-    requires result < 0 ==> old(io).pending_errno() is Some,
+    requires result < 0 ==> pending_errno(old(io).chronology()) is Some,
     ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
-        final(io).history() == old(io).history(),
         final(io).schedule() == old(io).schedule(),
-        result < 0 ==> r == Err(old(io).pending_errno()->Some_0)
-            && final(io).reads() == old(io).reads() + 1,
-        result >= 0 ==> r == Ok(()) && final(io).reads() == old(io).reads(),
+        result < 0 ==> {
+            let error = pending_errno(old(io).chronology())->Some_0;
+            r == Err(error) && final(io).chronology() == old(io).chronology().push(ChildObservation::ReadErrno(error))
+        },
+        result >= 0 ==> r == Ok(()) && final(io).chronology() == old(io).chronology(),
 )]
 fn check_errno<I: Receiver>(io: &mut I, result: i32) -> Result<(), i32> {
     include!(concat!(env!("NATIVE_DELIVERY"), "/errno.rs"))
@@ -221,9 +218,14 @@ fn check_errno<I: Receiver>(io: &mut I, result: i32) -> Result<(), i32> {
 #[verus_spec(r =>
     requires watched_set.members() == watched(), wake::offered(old(io).schedule()),
     ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
-        final(io).history() == old(io).history().push(final(io).history().last()),
-        r == notice(final(io).history().last()),
-        final(io).reads() == old(io).reads() + if final(io).history().last().number < 0 { 1int } else { 0int },
+        ({
+            let observed = final(io).chronology()[old(io).chronology().len() as int]->Receive_0;
+            let received = old(io).chronology().push(ChildObservation::Receive(observed));
+            &&& final(io).chronology() == if observed.number == -1 {
+                received.push(ChildObservation::ReadErrno(observed.errno))
+            } else { received }
+            &&& r == notice(observed)
+        }),
         r matches Ok(Notice::Signal(d)) ==> d.kind == kind(d.signal),
         match r {
             Ok(Notice::ChildChanged) => wake::consumed(old(io).schedule(),final(io).schedule()),

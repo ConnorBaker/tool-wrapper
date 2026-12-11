@@ -1,7 +1,7 @@
 //! Refine the shipping forwarding adapter to one linux-raw kill attempt.
 
 use crate::supervision::Target;
-use crate::wake::{self, Timeline};
+use crate::wake::{self, Observation, Timeline};
 use vstd::prelude::*;
 
 const RUSTIX_KILL: u32 = include!(concat!(env!("RUSTIX_FORWARD"), "/number.rs"));
@@ -39,23 +39,20 @@ verus! {
         }
     }
 
-    pub(super) open spec fn attempted(log: Seq<Kill>, prior: Seq<Kill>, pid: i32, signal: i32) -> bool {
+    pub(super) open spec fn attempted(log: Seq<Observation>, prior: Seq<Observation>, pid: i32, signal: i32) -> bool {
         &&& log.len() == prior.len() + 1
         &&& log.drop_last() == prior
-        &&& log.last().number == KILL
-        &&& log.last().address == pid
-        &&& log.last().signal == signal
-        &&& valid_reply(log.last().raw)
+        &&& log.last() matches Observation::Kill(call)
+        &&& call.number == KILL && call.address == pid && call.signal == signal
+        &&& valid_reply(call.raw)
     }
 
     pub(super) trait Kernel: Timeline {
-        spec fn calls(&self) -> Seq<Kill>;
-
         fn kill(&mut self, number: u32, pid: usize, signal: usize) -> (raw: i64)
             requires number == KILL, signed(pid) != 0 && signed(pid) != -1,
-            ensures valid_reply(raw), wake::undisturbed(old(self),final(self)), final(self).calls() == old(self).calls().push(Kill {
+            ensures valid_reply(raw), wake::undisturbed(old(self),final(self)), final(self).chronology() == old(self).chronology().push(Observation::Kill(Kill {
                 number, address: signed(pid), signal: signed(signal), raw,
-            });
+            }));
     }
 }
 
@@ -113,20 +110,20 @@ pub(super) fn decode(raw: i64) -> Result<(), i32> {
 }
 
 #[verus_spec(r => requires pid > 0,
-    ensures wake::undisturbed(old(io),final(io)), attempted(final(io).calls(), old(io).calls(), pid, sig), r == reply(final(io).calls().last().raw),)]
+    ensures wake::undisturbed(old(io),final(io)), attempted(final(io).chronology(), old(io).chronology(), pid, sig), r == reply(final(io).chronology().last()->Kill_0.raw),)]
 pub(super) fn kill_process<I: Kernel>(io: &mut I, pid: i32, sig: i32) -> Result<(), i32> {
-    proof_decl! { let ghost before = io.calls(); }
+    proof_decl! { let ghost before = io.chronology(); }
     let r = include!(concat!(env!("RUSTIX_FORWARD"), "/process.rs"));
-    proof! { assert(io.calls().drop_last() =~= before); }
+    proof! { assert(io.chronology().drop_last() =~= before); }
     r
 }
 
 #[verus_spec(r => requires pid > 1,
-    ensures wake::undisturbed(old(io),final(io)), attempted(final(io).calls(), old(io).calls(), (-pid) as i32, sig), r == reply(final(io).calls().last().raw),)]
+    ensures wake::undisturbed(old(io),final(io)), attempted(final(io).chronology(), old(io).chronology(), (-pid) as i32, sig), r == reply(final(io).chronology().last()->Kill_0.raw),)]
 fn kill_process_group<I: Kernel>(io: &mut I, pid: i32, sig: i32) -> Result<(), i32> {
-    proof_decl! { let ghost before = io.calls(); }
+    proof_decl! { let ghost before = io.chronology(); }
     let r = include!(concat!(env!("RUSTIX_FORWARD"), "/group.rs"));
-    proof! { assert(io.calls().drop_last() =~= before); }
+    proof! { assert(io.chronology().drop_last() =~= before); }
     r
 }
 
@@ -135,8 +132,8 @@ fn kill_process_group<I: Kernel>(io: &mut I, pid: i32, sig: i32) -> Result<(), i
 #[verus_spec(
     requires 0 < child_id <= i32::MAX,
     ensures wake::undisturbed(old(io),final(io)), match address(child_id as i32, target) {
-        Some(pid) => attempted(final(io).calls(), old(io).calls(), pid, signal),
-        None => final(io).calls() == old(io).calls(),
+        Some(pid) => attempted(final(io).chronology(), old(io).chronology(), pid, signal),
+        None => final(io).chronology() == old(io).chronology(),
     },
 )]
 pub(super) fn native_forward<I: Kernel>(io: &mut I, child_id: u32, target: Target, signal: i32) {

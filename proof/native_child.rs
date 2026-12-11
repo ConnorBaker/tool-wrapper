@@ -12,7 +12,7 @@ use crate::signals::UnrestoredStop;
 use crate::supervision::{
     self, Admission, Delivery, DirectChild, JobControl, Observations, Phase, SignalKind, Target,
 };
-use crate::wake::{self, Notice, Schedule, Timeline};
+use crate::wake::{self, Notice, Observation, Schedule, Timeline};
 use vstd::prelude::*;
 
 include!(concat!(env!("NATIVE_CHILD"), "/constants.rs"));
@@ -40,10 +40,12 @@ pub(super) struct LinuxChild<K: Kernel> {
     suspended: Ghost<Option<i32>>,
 }
 
-spec fn terminal_attempt<E>(phase: Phase<E>, attempts: Seq<wait::Attempt>) -> Option<wait::Attempt> {
+spec fn terminal_attempt<E>(phase: Phase<E>, history: Seq<Observation>) -> Option<wait::Attempt> {
     match phase {
         Phase::Reaped(_) | Phase::Cleaned(_,ChildCleanup::Reaped(_)) =>
-            if attempts.len() > 0 { Some(attempts.last()) } else { None },
+            if history.len() > 0 {
+                match history.last() { Observation::Wait(attempt) => Some(attempt), _ => None }
+            } else { None },
         _ => None,
     }
 }
@@ -80,7 +82,7 @@ impl<K: Kernel> LinuxChild<K> {
     fn observe(&mut self, Ghost(next): Ghost<Observations<i32,Error>>)
         requires old(self).consistent(), next.admission == old(self).state().admission,
             next.unrestored_stop == old(self).state().unrestored_stop,
-            supervision::wait_receipt(next,terminal_attempt(next.phase,old(self).native->Some_0.attempts())),
+            supervision::wait_receipt(next,terminal_attempt(next.phase,old(self).native->Some_0.chronology())),
             next.job.requested matches Some(signal) ==> catchable_stop(signal),
             next.unrestored_stop is Some ==> next.phase is Failed || next.phase is Terminate
                 || next.phase is FinalWait || next.phase is Cleaned,
@@ -147,7 +149,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     closed spec fn consistent(&self) -> bool { self.admitted() }
     closed spec fn schedule(&self) -> Schedule { self.native->Some_0.schedule() }
     closed spec fn terminal_attempt(&self) -> Option<wait::Attempt> {
-        terminal_attempt(self.phase@,self.native->Some_0.attempts())
+        terminal_attempt(self.phase@,self.native->Some_0.chronology())
     }
     proof fn observed_terminal(&self) {}
     closed spec fn lost(error: Error) -> bool { errno(error) == Some(ECHILD) }
@@ -201,10 +203,10 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     fn forward(&mut self, target: Target, delivery: Delivery<i32>) {
         let pid = self.child.child_id();
         let native = self.native.as_mut().unwrap();
-        let ghost prior = forward::Kernel::calls(native);
+        let ghost prior = native.chronology();
         forward::native_forward(native,pid as u32,target,delivery.signal);
         proof {
-            let log = forward::Kernel::calls(native);
+            let log = native.chronology();
             match target {
                 Target::Process => assert(forward::attempted(log,prior,pid,delivery.signal)),
                 Target::Group if pid > 1 =>
@@ -234,9 +236,9 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         let ghost primary = self.phase@->Terminate_0;
         let id = self.child.child_id();
         let native = self.native.as_mut().unwrap();
-        let ghost prior = forward::Kernel::calls(native);
+        let ghost prior = native.chronology();
         let result = adapter!("terminate");
-        proof { assert(forward::attempted(forward::Kernel::calls(native),prior,id,9)); }
+        proof { assert(forward::attempted(native.chronology(),prior,id,9)); }
         self.phase = Ghost(match result {
             Err(error) if !Self::gone(error) => Phase::Cleaned(primary,ChildCleanup::KillFailed(error)),
             _ => Phase::FinalWait(primary),

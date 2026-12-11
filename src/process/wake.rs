@@ -28,10 +28,19 @@ verus! {
         pub pending: bool,
     }
 
-    // All native observations share the spawned handle identity, PID, and clock.
+    pub(super) enum Observation {
+        Wait(crate::native_wait::Attempt),
+        Receive(crate::native_delivery::Sample),
+        ReadErrno(i32),
+        Kill(crate::native_forward::Kill),
+    }
+
+    // The supervised child has one observation order, separate from the
+    // environmental clock used to state conditional progress.
     pub(super) trait Timeline: SignalState {
         spec fn schedule(&self) -> Schedule;
         spec fn owner(&self) -> (int,i32);
+        spec fn chronology(&self) -> Seq<Observation>;
     }
 
     pub(super) open spec fn guarded<T:Timeline+?Sized>(state:&T) -> bool {
