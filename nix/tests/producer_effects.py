@@ -48,8 +48,9 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
     if interrupt_syncs:
         observer += ["-e", "inject=fsync:error=EINTR:when=1+2"]
     if interrupt_closes:
-        first, last = interrupt_closes
-        observer += ["-e", f"inject=close:error=EINTR:when={first}..{last}+{last - first}"]
+        first, last = interrupt_closes[0], interrupt_closes[-1]
+        when = str(first) if first == last else f"{first}..{last}+{last - first}"
+        observer += ["-e", f"inject=close:error=EINTR:when={when}"]
     if retry_creation:
         observer += ["-e", f"inject=/^mkdir:error={errno.errorcode[retry_creation]}:when=1"]
     result = subprocess.run([*observer, shim, *args], cwd=root, capture_output=True, text=True,
@@ -165,6 +166,8 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
         if publish and not write_error:
             fd = write.split("(", 1)[1].split(",", 1)[0]
             assert effects[1][1].startswith(f"fsync({fd})"), effects
+            staged_closed = close_for_open(trace, i, fd)
+            closes = (staged_closed,)
             if len(effects) >= 3:
                 assert effects[1][1].endswith(" = 0"), effects
                 rename = effects[2][1]
@@ -181,15 +184,20 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
                     assert rename.startswith("renameat2(") and ", RENAME_NOREPLACE)" in rename, effects
                 if len(effects) == 4:
                     assert rename.endswith(" = 0") and effects[3][1].startswith(f"fsync({parent})"), effects
-                    parent_closed = close_for_open(trace, effects[2][0], parent)
-                    staged_closed = close_for_open(trace, i, fd)
-                    assert effects[3][0] < parent_closed < staged_closed, trace
-                    retirement = tuple(sum(line.startswith("close(") for line in trace[:closed + 1])
-                                       for closed in (parent_closed, staged_closed))
-                    reply = " = -1 EINTR " if interrupt_closes else " = 0"
-                    assert all(reply in trace[closed] for closed in (parent_closed, staged_closed)), trace
-                    if interrupt_closes:
-                        assert retirement == interrupt_closes, trace
+                parent_closed = close_for_open(trace, effects[2][0], parent)
+                assert parent_closed < staged_closed, trace
+                closes = (parent_closed, staged_closed)
+            assert effects[-1][0] < closes[0], trace
+            cleanup, = [j for j, line in enumerate(trace)
+                        if line.startswith("unlinkat(") and "AT_REMOVEDIR" in line
+                        and any(Path(path).name == produced.parent.name for path in re.findall(r'"([^"]*)"', line))]
+            assert closes[-1] < cleanup, trace
+            retirement = tuple(sum(line.startswith("close(") for line in trace[:closed + 1])
+                               for closed in closes)
+            reply = " = -1 EINTR " if interrupt_closes else " = 0"
+            assert all(reply in trace[closed] for closed in closes), trace
+            if interrupt_closes:
+                assert retirement == interrupt_closes, trace
             if inject:
                 assert f" = -1 {errno.errorcode[error]} " in effects[-1][1], effects
 
@@ -222,6 +230,7 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
                              if i > reap and line.startswith(f"fstat({fd}<{produced}>, "))
             inspect = sum(line.startswith("fstat(") for line in trace[:inspected + 1])
         return ordinal, terminal, inspect, retirement
+    return retirement
 
 
 def check_elf(root, editor, extended_count, extended_names, program_count, *, aliases=False, base=0):
@@ -356,9 +365,10 @@ sys.exit(int(os.environ["PRODUCER_EXIT"]))
         if wrapper == "cp":
             check(root, shim, retry_creation=errno.EEXIST)
             check(root, shim, retry_creation=errno.EADDRINUSE)
-            check(root, shim, inject="fsync")
+            staged_only = check(root, shim, inject="fsync")
+            check(root, shim, inject="fsync", interrupt_closes=staged_only)
             check(root, shim, interrupt_syncs=True)
-            check(root, shim, inject=commit_call)
+            check(root, shim, inject=commit_call, interrupt_closes=retirement)
             check(root, shim, interrupt_closes=retirement)
             check(root, shim, inject="fsync:when=2", interrupt_closes=retirement)
             check(root, shim, initial="absent")

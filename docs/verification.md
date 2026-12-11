@@ -252,19 +252,31 @@ own behavior after admission.
 [Public entry](../proof/public_publication.rs) · [Native trace refinement](../proof/native_publication_io.rs)
 · [Source binding](../nix/native-commit.nix) · [Symlink recheck regression](../src/output/tests.rs)
 
-The compiler gate follows each successful open through its result adapter
-and checks the use and retirement of those owners on every returning MIR
-path. The staged owner stays live through the entire attempt. The parent
-owner, once acquired, stays live through destination lookup, rename and
-any subsequent sync. The driver selects its report before dropping each
-acquired owner once, in reverse acquisition order. Both public publication
-paths retain the outer reservation until after those drops. The pinned
-Linux `File` drop submits one close for its descriptor and ignores the
-reply. This relies on Rust's drop semantics, live descriptor ownership and
-Linux release semantics. Moving the staged owner into an explicit drop
-before returning the selected report fails the compiler check. The native
-fixture injects `EINTR` for both closes and checks their order, one attempt
-each, and the original success or directory-sync error.
+The compiler gate follows each successful open through its result
+adapter, checks the actual returning Rust scope, and pins the
+`File`–`OwnedFd` destructor. Verus links that scope to the production
+syscalls on the shared slot map. It uses the Linux table at cuts in the
+same native history. A successful open assigns a fresh description to a
+vacant slot. The staged owner keeps its description through admission,
+the returning editor and all subsequent calls. The parent owner keeps
+its description through lookup, rename and every subsequent sync attempt.
+A close leaves aliases and every other slot alone. GNU and musl
+both use the original descriptor in the returning libc sync and close
+routes. Each published report has already been selected by the time
+that scope drops its acquired owners in reverse order. The two public
+entries retire those slots before returning past the outer reservation.
+The returning close premise releases a live slot on any late error and
+the pinned destructor discards its reply. The callback must respect
+the borrowed slot. The optional Rust library `F_GETFD` diagnostic is
+pinned and projected out of the close trace. Moving the staged owner into
+an explicit drop before returning the report fails the compiler check.
+Syncing the staged file after rename fails the parent-descriptor law and
+the native trace's directory-sync check.
+The native fixture injects `EINTR` into close and checks its single
+attempt, position before staging-directory removal and preservation of the
+original success, staged sync error, rename error or directory-sync error.
+The staging removal refinement receives its own cleanup port. A remaining
+join carries the post-close publication table into that traversal's scope.
 [Compiler gate](../nix/tests/editor-unwind.py) · [Pinned drop](../nix/native-commit.nix)
 · [Native trace](../nix/tests/producer_effects.py)
 

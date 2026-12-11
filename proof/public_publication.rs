@@ -50,9 +50,10 @@ impl<P:PublicationPath> Pending<P> {
     fn publish<H,C,E,F:Publication<P,H,C,E>,L:NamedRemoval>(
         self,fs:&mut F,cleanup:&mut L,edit:C,
     ) -> (r:Returned<E>)
-        requires old(fs).events().len() == 0, !self.0._directory.disable_cleanup, ready(old(cleanup),self.0._directory.path@),
+        requires old(fs).events().len() == 0, old(fs).active(), !self.0._directory.disable_cleanup, ready(old(cleanup),self.0._directory.path@),
         ensures publication::finished(final(fs).events(),self.0.staged,self.0.destination,self.0.mode,edit,r),
             publication::commit_operands(final(fs).events(),self.0.staged,self.0.destination,self.0.mode),
+            publication::owner_operands(final(fs).events()), final(fs).retired(),
             retired(old(cleanup),final(cleanup),self.0._directory.path@),
     {
         let result = pinned!("publish.rs");
@@ -66,9 +67,11 @@ impl<P:NativePath> Pending<P> {
     fn publish_native<I:NativeIo,C:Editor<Io=I>,L:NamedRemoval>(
         self, fs:&mut Native<I,P,C>, cleanup:&mut L, edit:C,
     ) -> (r:Returned<Error>)
-        requires old(fs).events().len() == 0, !self.0._directory.disable_cleanup, ready(old(cleanup),self.0._directory.path@),
+        requires old(fs).events().len() == 0, old(fs).active(), !self.0._directory.disable_cleanup, ready(old(cleanup),self.0._directory.path@),
         ensures publication::finished(final(fs).events(),self.0.staged,self.0.destination,self.0.mode,edit,r),
             publication::commit_operands(final(fs).events(),self.0.staged,self.0.destination,self.0.mode),
+            publication::owner_operands(final(fs).events()), final(fs).retired(),
+            final(fs).publication_descriptors(),
             final(fs).native_receipts(), final(fs).native_commit(self.0.staged,self.0.destination,self.0.mode),
             retired(old(cleanup),final(cleanup),self.0._directory.path@),
     {
@@ -77,6 +80,7 @@ impl<P:NativePath> Pending<P> {
         proof {
             fs.prove_native_receipts();
             fs.prove_native_commit(staged,dest,mode);
+            fs.prove_publication_descriptors();
         }
         report
     }
@@ -122,9 +126,11 @@ fn produce<A,P,R,G,B,C,H,S>(
         R:producer::Runner<Error=A::Error,Scratch=Option<S>>,
         G:completion::Resources<(reservation::Reserved<A::Path,TempDir>,C),Error=A::Error,Scratch=Option<S>>,
         B:producer::Builder<A::Path,Command=R::Command,Error=A::Error>,
-    requires old(reservation).events().len() == 0, old(fs).events().len() == 0,
+    requires old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
         old(tool).run() is None, old(resources).state() is Pending,
     ensures produced(final(reservation),final(fs),final(tool),final(resources),destination@,command,edit,r),
+        publication::owner_operands(final(fs).events()),
+        final(fs).events().len() > 0 ==> final(fs).retired(),
 {
     pinned!("produce.rs")
 }
@@ -137,9 +143,11 @@ fn tool_publish<A,P,R,G,B,C,H,S>(
         R:producer::Runner<Error=A::Error,Scratch=Option<S>>,
         G:completion::Resources<(reservation::Reserved<A::Path,TempDir>,C),Error=A::Error,Scratch=Option<S>>,
         B:producer::Builder<A::Path,Command=R::Command,Error=A::Error>,
-    requires old(reservation).events().len() == 0, old(fs).events().len() == 0,
+    requires old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
         old(tool).run() is None, old(resources).state() is Pending,
     ensures produced(final(reservation),final(fs),final(tool),final(resources),destination@,command,edit,r),
+        publication::owner_operands(final(fs).events()),
+        final(fs).events().len() > 0 ==> final(fs).retired(),
 {
     pinned!("tool.rs")
 }
@@ -153,13 +161,20 @@ fn tool_publish_native<A,P,I,C,R,G,B,S>(
         R:producer::Runner<Error=Error,Scratch=Option<S>>,
         G:completion::Resources<(reservation::Reserved<P,TempDir>,C),Error=Error,Scratch=Option<S>>,
         B:producer::Builder<P,Command=R::Command,Error=Error>,
-    requires old(reservation).events().len() == 0, old(fs).events().len() == 0,
+    requires old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
         old(tool).run() is None, old(resources).state() is Pending,
     ensures produced(final(reservation),final(fs),final(tool),final(resources),destination@,command,edit,r),
-        final(fs).events().len() > 0 ==> final(fs).native_receipts(),
+        publication::owner_operands(final(fs).events()),
+        final(fs).events().len() > 0 ==> final(fs).retired(),
+        final(fs).events().len() > 0 ==> final(fs).native_receipts() && final(fs).publication_descriptors(),
 {
     let report = tool_publish(reservation,fs,tool,resources,destination,command,edit);
-    proof { if fs.events().len() > 0 { fs.prove_native_receipts(); } }
+    proof {
+        if fs.events().len() > 0 {
+            fs.prove_native_receipts();
+            fs.prove_publication_descriptors();
+        }
+    }
     report
 }
 

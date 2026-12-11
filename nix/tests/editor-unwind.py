@@ -232,7 +232,15 @@ def acquisition(body, method, owner):
 
 
 def publication_retirement(mir):
-    body = Body(mir, r"^publish\(_1: &mut I")
+    outer = Body(mir, r"^publish\(_1: &mut I")
+    delegate = outer.call(r"publish_in_scope::<")
+    _, (*statements, call) = outer.blocks[delegate]
+    assert not statements, ("effects before the publication scope", statements)
+    assert re.match(r"_0 = publish_in_scope::<.*>\(copy _1, copy _2, copy _3, copy _4, (?:copy|move) _5\) ->", call), call
+    resume = re.search(RETURN, call)[1]
+    assert outer.blocks[resume] == (False, ["return;"]), ("effects after the publication scope", outer.name)
+
+    body = Body(mir, r"^publish_in_scope\(_1: &mut I")
     staged, parent = (unique(re.findall(rf"debug {name} => (_\d+);", body.body), name)
                       for name in ("file", "parent"))
     bindings = {acquisition(body, "open", staged): staged,
@@ -345,7 +353,7 @@ def check(path, abort):
 
     for signature, call, drops in (
         (r"^direct::edit\(", r"\bOutput<P, H, C, E>>::update\(", ("file",)),
-        (r"^publish\(_1: &mut I", r"\bPublication<P, H, C, E>>::edit\(", ("file",)),
+        (r"^publish_in_scope\(_1: &mut I", r"\bPublication<P, H, C, E>>::edit\(", ("file",)),
         (r"::edit\(_1: GeneratedFile,", r"\bdirect::edit::<PathBuf, std::fs::File,", ("(_1.0: std::path::PathBuf)",)),
         (r"::rewrite_text\(_1: GeneratedFile,", r"\bGeneratedFile::edit::<", ()),
         (r"::rewrite_text::\{closure#0\}\(", r"\bArtifact::<'_>::rewrite::<", ()),

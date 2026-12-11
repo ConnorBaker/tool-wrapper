@@ -52,7 +52,16 @@ macro_rules! proof_trait {
 // Each primitive contributes one event containing its arguments and its reply.
 #[cfg(any(verus_keep_ghost, feature = "wrapper"))]
 macro_rules! observed_trait {
-    (trait $trait:ident <$($parameter:ident),+> observes $event:ident {
+    (trait $trait:ident <$($parameter:ident),+> observes $event:ident $(scope $active:ident $retired:ident $finish:ident)? {
+        $(fn $fn:ident($($arg:ident: $pass:ident $ty:ty),*) -> $reply:ty => $variant:ident;)*
+    }) => {
+        observed_trait!(@spec [$($active $retired $finish)?] [$($active)?]
+            trait $trait <$($parameter),+> observes $event {
+            $(fn $fn($($arg: $pass $ty),*) -> $reply => $variant;)*
+        });
+    };
+    (@spec [$($active:ident $retired:ident $finish:ident)?] $guard:tt
+        trait $trait:ident <$($parameter:ident),+> observes $event:ident {
         $(fn $fn:ident($($arg:ident: $pass:ident $ty:ty),*) -> $reply:ty => $variant:ident;)*
     }) => {
         verus! {
@@ -68,14 +77,26 @@ macro_rules! observed_trait {
         }
         proof_trait! {
             trait $trait <$($parameter),+> {
-                spec { spec fn events(&self) -> Seq<$event <$($parameter),+>>; }
+                spec {
+                    spec fn events(&self) -> Seq<$event <$($parameter),+>>;
+                    $(spec fn $active(&self) -> bool;
+                      spec fn $retired(&self) -> bool;
+                      fn $finish(&mut self)
+                        requires old(self).$active(),
+                        ensures final(self).$retired(), final(self).events() == old(self).events(),
+                      ;)?
+                }
                 $(fn $fn(&mut self $(, $arg: observed_trait!(@type $pass $ty))*) -> (r: $reply) {
+                    requires observed_trait!(@active [old(self)] $guard),
                     ensures final(self).events() ==
                         old(self).events().push($event::$variant($(observed_trait!(@value $pass $arg),)* r)),
+                        observed_trait!(@active [final(self)] $guard),
                 })*
             }
         }
     };
+    (@active [$($io:tt)*] []) => { true };
+    (@active [$($io:tt)*] [$active:ident]) => { ::vstd::prelude::verus_proof_expr!(($($io)*).$active()) };
     (@trace bytes $ty:ty) => { ::vstd::seq::Seq<u8> };
     (@trace $pass:ident $ty:ty) => { $ty };
     (@type bytes $ty:ty) => { &$ty };

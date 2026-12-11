@@ -306,6 +306,7 @@ let
   };
   nativeCommit = pkgs.callPackage ./native-commit.nix {
     inherit muslSrc src vendor;
+    gnuSrc = pkgs.glibc.src;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   nativeUnlink = pkgs.callPackage ./native-unlink.nix {

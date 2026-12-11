@@ -283,12 +283,14 @@ verus! {
     reason = "each mutable argument records a distinct ordered protocol"
 )]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(reservation).events().len() == 0, old(fs).events().len() == 0,
+    requires old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
         old(runner).run() is None, old(resources).state() is Pending,
     ensures exists|target: ReservationResult<A::Path, A::Directory, A::Error>|
         finished::<A>(final(reservation).events(), input@, target) &&
         #[trigger] performed(target,build,scratch,editor,final(runner).run(),final(resources).state(),
             final(fs).events(),r),
+        publication::owner_operands(final(fs).events()),
+        final(fs).events().len() > 0 ==> final(fs).retired(),
         final(fs).events().len() > 0 ==> (final(runner).run() matches Some((_,_,report)) && report.result() == Ok(Outcome::Exited(WaitStatus(0)))),
 ))]
 pub(super) fn produce<A, P, R, G, B, Editor, H>(

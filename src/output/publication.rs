@@ -174,6 +174,23 @@ verus! {
         })
     }
 
+    // The staged and parent owners are acquired in different phases. An
+    // error may end either phase, leaving only its successful acquisitions.
+    pub(super) open spec fn owner_operands<P,H,C,E>(log:Seq<Event<P,H,C,E>>) -> bool {
+        &&& log.len() <= 9
+        &&& forall|i:int| 0 <= i < log.len() ==> match i as u8 {
+            0 => (#[trigger] log[i]) is Open,
+            1 => log[0] matches Event::Open(_,Ok(file)) && log[i] matches Event::Stat(f,_) && f == file,
+            2 => log[0] matches Event::Open(_,Ok(file)) && log[i] matches Event::Edit(f,_,_,_) && f == file,
+            3 => log[0] matches Event::Open(_,Ok(file)) && log[i] matches Event::Sync(f,_) && f == file,
+            4 => log[i] is Lookup,
+            5 => log[i] is Parent,
+            6 => log[5] matches Event::Parent(_,Ok(dir)) && log[i] matches Event::Destination(f,_,_) && f == dir,
+            7 => log[5] matches Event::Parent(_,Ok(dir)) && log[i] matches Event::Rename(_,f,_,_,_) && f == dir,
+            _ => log[5] matches Event::Parent(_,Ok(dir)) && log[i] matches Event::Sync(f,_) && f == dir,
+        }
+    }
+
     // The namespace boundary takes the original source and a directory plus one
     // relative name. A rename's success licenses sync of that directory alone.
     pub(super) open spec fn commit_operands<P:PublicationPath,H,C,E>(log: Seq<Event<P,H,C,E>>,
@@ -279,7 +296,7 @@ pub(super) fn check_staged<E>(
 }
 
 observed_trait! {
-    trait Publication<P,H,C,E> observes Event {
+    trait Publication<P,H,C,E> observes Event scope active retired close_scope {
         fn open(path: borrowed P) -> Result<H,E> => Open;
         fn stat(file: borrowed H) -> Result<Entry,E> => Stat;
         fn edit(file: borrowed H, size: owned u64, editor: owned C) -> Result<Result<(),E>,E> => Edit;
@@ -306,11 +323,34 @@ pub(super) fn io<T, E>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(fs).events().len() == 0,
+    requires old(fs).active(), old(fs).events().len() == 0,
     ensures finished(final(fs).events(),*staged,*destination,mode,editor,r),
         commit_operands(final(fs).events(),*staged,*destination,mode),
+        owner_operands(final(fs).events()),
+        final(fs).retired(),
 ))]
 pub(super) fn publish<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
+    fs: &mut I,
+    staged: &P,
+    destination: &P,
+    mode: RenameMode,
+    editor: C,
+) -> Result<(), PublicationError<E>> {
+    let report = publish_in_scope(fs, staged, destination, mode, editor);
+    // A returning Rust scope drops its File owners before the caller resumes.
+    #[cfg(verus_keep_ghost)]
+    fs.close_scope();
+    report
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(fs).active(), old(fs).events().len() == 0,
+    ensures finished(final(fs).events(),*staged,*destination,mode,editor,r),
+        commit_operands(final(fs).events(),*staged,*destination,mode),
+        owner_operands(final(fs).events()),
+        final(fs).active(),
+))]
+fn publish_in_scope<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
     fs: &mut I,
     staged: &P,
     destination: &P,

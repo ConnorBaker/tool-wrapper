@@ -2,15 +2,22 @@
 
 use crate::file_identity::{Entry, Version};
 use crate::native_commit::{
-    Abi, Call, File, Linux, Reply, arm, finished, open_nonblocking, rustix_unit, unit_reply,
-    unit_word, x86,
+    Abi, Call, File, Linux, Reply, arm, finished, musl_return, open_nonblocking, rustix_unit, unit_reply,
+    carrying_close, unit_word, unchanged_slots, x86,
 };
+use crate::{native_dirstream::EINTR, native_fcntl::Target};
 use crate::native_metadata::Stat;
 use vstd::prelude::*;
 
 macro_rules! pinned {
     ($name:literal) => {
         include!(concat!(env!("NATIVE_COMMIT"), "/", $name))
+    };
+}
+
+macro_rules! close_source {
+    ($name:literal) => {
+        include!(concat!(env!("NATIVE_DIRSTREAM"), "/", $name))
     };
 }
 
@@ -46,27 +53,31 @@ pub(super) trait PathIo: Linux {
         requires (*old(out)) is None,
         ensures -4095 <= raw <= 0, raw == 0 ==> (*final(out)) is Some,
             final(self).history() == old(self).history().push(
-                (Call::StatAt(opcode,dir,path@,flags),reported_stat(raw,*final(out))));
+                (Call::StatAt(opcode,dir,path@,flags),reported_stat(raw,*final(out)))),
+            unchanged_slots(old(self),final(self));
 
     fn fstat(&mut self, opcode:u32, fd:i32, out:&mut Option<Stat>) -> (raw:i64)
         requires (*old(out)) is None,
         ensures -4095 <= raw <= 0, raw == 0 ==> (*final(out)) is Some,
             final(self).history() == old(self).history().push(
-                (Call::StatFd(opcode,fd),reported_stat(raw,*final(out))));
+                (Call::StatFd(opcode,fd),reported_stat(raw,*final(out)))),
+            unchanged_slots(old(self),final(self));
 
     fn unlinkat(&mut self, opcode:u32, dir:i32, path:&[u8], flags:u32) -> (raw:i64)
         ensures -4095 <= raw <= 0,
             final(self).history() == old(self).history().push(
                 (Call::Unlink(opcode,dir,path@,flags),unit_word(raw)));
 
-    fn close(&mut self, opcode:u32, fd:i32) -> (raw:i64)
+    fn kernel_close(&mut self, opcode:u32, fd:i32) -> (raw:i64)
         ensures -4095 <= raw <= 0,
-            final(self).history() == old(self).history().push((Call::Close(opcode,fd),unit_word(raw)));
+            final(self).history() == old(self).history().push((Call::Close(opcode,fd),unit_word(raw))),
+            carrying_close(old(self),final(self),fd,unit_word(raw));
 }
 
 fn linux_statat<I:PathIo>(io:&mut I, abi:Abi, dir:i32, path:&[u8], flags:u32)
     -> (r: Result<Stat,i32>)
     ensures final(io).history() == old(io).history().push((stat_at(abi,dir,path@,flags),stat_reply(r))),
+        unchanged_slots(old(io),final(io)),
 {
     let opcode = if matches!(abi, Abi::Arm) { arm::__NR_NEWFSTATAT } else { x86::__NR_NEWFSTATAT };
     pinned!("linux-statat.rs")
@@ -76,12 +87,14 @@ pub(super) fn statat<I:PathIo>(io:&mut I, abi:Abi, dir:i32, path:&[u8], flags:u3
     -> (r: Result<Stat,i32>)
     requires !path@.contains(0u8),
     ensures final(io).history() == old(io).history().push((stat_at(abi,dir,path@,flags),stat_reply(r))),
+        unchanged_slots(old(io),final(io)),
 {
     pinned!("rustix-statat.rs")
 }
 
 fn linux_fstat<I:PathIo>(io:&mut I, abi:Abi, fd:i32) -> (r:Result<Stat,i32>)
     ensures final(io).history() == old(io).history().push((stat_fd(abi,fd),stat_reply(r))),
+        unchanged_slots(old(io),final(io)),
 {
     let opcode = if matches!(abi, Abi::Arm) { arm::__NR_FSTAT } else { x86::__NR_FSTAT };
     pinned!("linux-fstat.rs")
@@ -89,6 +102,7 @@ fn linux_fstat<I:PathIo>(io:&mut I, abi:Abi, fd:i32) -> (r:Result<Stat,i32>)
 
 pub(super) fn fstat<I:PathIo>(io:&mut I, abi:Abi, file:&File) -> (r:Result<Stat,i32>)
     ensures final(io).history() == old(io).history().push((stat_fd(abi,file.descriptor),stat_reply(r))),
+        unchanged_slots(old(io),final(io)),
 {
     pinned!("rustix-fstat.rs")
 }
@@ -146,6 +160,7 @@ pub(super) fn entry_at<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<En
         h == old(io).history().push((stat_at(abi,-100i32,path@,256),h.last().1))
             && entry_reply(r,h.last().1)
     }),
+        unchanged_slots(old(io),final(io)),
 {
     let (cwd,nofollow) = if matches!(abi, Abi::Arm) {
         (arm::AT_FDCWD,arm::AT_SYMLINK_NOFOLLOW)
@@ -189,6 +204,7 @@ pub(super) fn entry_from_file<I:PathIo>(io:&mut I, abi:Abi, file:&File) -> (r:Re
         let h = final(io).history();
         h == old(io).history().push((stat_fd(abi,file.descriptor),h.last().1)) && entry_reply(r,h.last().1)
     }),
+        unchanged_slots(old(io),final(io)),
 {
     pinned!("entry-file.rs")
 }
@@ -260,6 +276,37 @@ pub(super) fn drop_file<I:PathIo>(io:&mut I, abi:Abi, file:File)
 {
     let opcode = if matches!(abi, Abi::Arm) { arm::__NR_CLOSE } else { x86::__NR_CLOSE };
     pinned!("drop-file.rs")
+}
+
+fn aio_slot(fd:i32) -> (r:i32)
+    ensures r == fd,
+{
+    close_source!("stream-close-aio.rs")
+}
+
+fn close_raw<I:PathIo>(io:&mut I,target:Target,fd:i32) -> (r:i64)
+    ensures final(io).history() == old(io).history().push((close_call(target.abi(),fd),unit_word(r))),
+        carrying_close(old(io),final(io),fd,unit_word(r)),
+{
+    let opcode = match target {
+        Target::Gnu(Abi::Arm) | Target::Musl(Abi::Arm) => arm::__NR_CLOSE,
+        Target::Gnu(Abi::X86) | Target::Musl(Abi::X86) => x86::__NR_CLOSE,
+    };
+    match target {
+        Target::Gnu(_) => close_source!("gnu-raw-close-syscall.rs"),
+        Target::Musl(_) => {
+            let result: (i64,i32,i32) = close_source!("musl-stream-close-syscall.rs");
+            result.0
+        },
+    }
+}
+
+pub(super) fn retire_file<I:PathIo>(io:&mut I,target:Target,file:File) -> (reply:i64)
+    ensures final(io).history() == old(io).history().push((close_call(target.abi(),file.descriptor),unit_word(reply))),
+        carrying_close(old(io),final(io),file.descriptor,unit_word(reply)),
+{
+    let fd = file.descriptor;
+    close_source!("drop-raw-owner.rs")
 }
 
 fn open<I: PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<(File,Entry),i32>)

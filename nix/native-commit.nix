@@ -3,6 +3,8 @@
   rustPlatform,
   staticRustLibSrc,
   muslSrc,
+  gnuSrc,
+  xz,
   vendor,
   src,
 }:
@@ -41,13 +43,13 @@ runCommand "native-publication-commit" { } ''
   block() { { echo '{'; sed -n "$1" "$2"; echo '}'; }; }
   # The verified scalar is the same OwnedFd held by the three move-only wrappers.
   sed -n '343p' os/fd/owned.rs | sed 's/Self::from_inner(FromInner::from_inner(FromInner::from_inner(owned_fd)))/File { descriptor: fd }/' > "$out/owned-file.rs"
-  block '1265,1266p' sys/fs/unix.rs | sed 's/cvt_r(|| unsafe { os_fsync(self.as_raw_fd()) })/cvt_r(io, abi, file.descriptor)/' > "$out/std-fsync.rs"
-  sed -n '775p' fs.rs | sed 's/self.inner.fsync()/std_fsync(io, abi, file)/' > "$out/sync-all.rs"
+  block '1265,1266p' sys/fs/unix.rs | sed 's/cvt_r(|| unsafe { os_fsync(self.as_raw_fd()) })/cvt_r(io, target, file.descriptor)/' > "$out/std-fsync.rs"
+  sed -n '775p' fs.rs | sed 's/self.inner.fsync()/std_fsync(io, target, file)/' > "$out/sync-all.rs"
   grep -Fxq '            libc::fsync(fd)' sys/fs/unix.rs
   grep -Fxq '    errno == libc::EINTR' sys/io/error/unix.rs
   sed -n '157p' sys/io/error/unix.rs | sed 's/libc::ENOENT => NotFound,/errno == 2/' > "$out/not-found.rs"
   grep -Fq 'Self::from_raw_os_error(err.raw_os_error() as _)' ${vendor}/rustix-1.1.6/src/io/errno.rs
-  block '220p' os/fd/owned.rs | sed 's/libc::close(self.fd.as_inner())/io.close(opcode, file.descriptor)/' > "$out/drop-file.rs"
+  block '220p' os/fd/owned.rs | sed 's/libc::close(self.fd.as_inner())/io.kernel_close(opcode, file.descriptor)/' > "$out/drop-file.rs"
 
   grep -Fxq 'pub const EINTR: c_int = 4;' ${vendor}/libc-0.2.191/src/unix/linux_like/linux_l4re_shared.rs
   # cvt's -1 and errno pair is supplied as the returning kernel observation;
@@ -55,17 +57,27 @@ runCommand "native-publication-commit" { } ''
   retry() {
     echo 'verus_exec_expr!({'
     echo 'loop'
-    echo 'invariant interrupted(call,start,io.history()),'
+    echo 'invariant interrupted(call,start,io.history()), unchanged_slots(&baseline, io),'
     echo 'decreases io.interruptions_left(call),'
     echo '{'
-    echo 'let ghost prior = io.history();'
+    echo 'let ghost prior = io.history(); let ghost before = *io;'
     echo "let reply = $1;"
+    if test "$2" = fd_reply; then
+      echo 'proof { extend_opening(&baseline, &before, io, call, fd_reply(reply)); }'
+    else
+      echo 'proof { frame_slots(&baseline, &before, io); }'
+    fi
     echo "proof { extend(call,start,prior,$2(reply)); }"
     sed -n "$3" "$4" | sed "$5"
     echo '})'
   }
-  retry 'musl_fsync(io, abi, fd)' unit_reply '250,254p' sys/pal/unix/mod.rs \
+  retry 'fsync_attempt(io, target, fd)' unit_reply '250,254p' sys/pal/unix/mod.rs \
     's/match cvt(f())/match reply/;s/Err(ref e) if e.is_interrupted()/Err(4)/' > "$out/std-retry.rs"
+
+  tar --use-compress-program=${xz.bin}/bin/xz -xOf ${gnuSrc} glibc-2.44/sysdeps/unix/sysv/linux/fsync.c > "$TMPDIR/gnu-fsync.c"
+  echo "15c43f9e7625b1dc35da867ae62b2759838c0094d93085b5d983d118ff48d989  $TMPDIR/gnu-fsync.c" | sha256sum --check
+  grep -Fxq 'libc_hidden_def (fsync)' "$TMPDIR/gnu-fsync.c"
+  sed -n 's/^  return SYSCALL_CANCEL (fsync, fd);$/io.fsync(opcode, fd)/p' "$TMPDIR/gnu-fsync.c" > "$out/gnu-fsync.rs"
 
   cd ${muslSrc}
   sha256sum --check <<'HASHES'
@@ -286,8 +298,9 @@ runCommand "native-publication-commit" { } ''
       sed '1,/^) -> Result<R, Rejection<E>> {/d;$d' |
       sed -e '/^    proof_decl!/d; /^    proof! {/,/^    }/d' \
         -e 's/admit(io, file, Some(expected))/admit_native(io, abi, file, expected).map_err(admission_error)/' \
-        -e '/^    let reply =/i\proof! { *called = Ghost(Some(io.kernel.history().len() as int)); }' \
-        -e 's/io.invoke(file, size, editor)/editor.invoke(\&mut io.kernel, file, size)/'
+        -e '/^    let reply =/i\proof_decl! { let ghost prepared = io.kernel; } proof! { *called = Ghost(Some(io.kernel.history().len() as int)); }' \
+        -e 's/io.invoke(file, size, editor)/editor.invoke(\&mut io.kernel, file, size)/' \
+        -e '/^    let reply =/a\proof! { retained_after_preparation(\&baseline,\&prepared,\&io.kernel,file.descriptor); }'
     echo '}'
   } > "$out/publication-checked-edit.rs"
   fragment '^    fn stat[(]' "$output" | sed \
@@ -295,7 +308,7 @@ runCommand "native-publication-commit" { } ''
   awk '/^    fn parent\(&mut self, directory:/,/^    }/' "$output" | sed '1d;$d' | sed \
     -e 's/open_nonblocking(/open_nonblocking(io, abi,/' \
     -e 's/OsStr::from_bytes(directory)/directory_path/;s/OFlags::RDONLY/rdonly/;s/OFlags::DIRECTORY/directory/' > "$out/parent.rs"
-  awk '/^    fn sync\(&mut self, file:/,/^    }/' "$output" | sed '1d;$d;s/file.sync_all()/sync_all(io, abi, file)/' > "$out/adapter-sync.rs"
+  awk '/^    fn sync\(&mut self, file:/,/^    }/' "$output" | sed '1d;$d;s/file.sync_all()/sync_all(io, target, file)/' > "$out/adapter-sync.rs"
   {
     echo '{'
     awk '/^pub\(crate\) fn open_nonblocking\(/,/^}/' ${src}/src/files.rs | sed '1d;$d' | sed \

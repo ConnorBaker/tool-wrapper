@@ -1,6 +1,6 @@
 //! Refine publication's directory, rename and durability effects to Linux.
 
-use crate::native_metadata::Stat;
+use crate::{native_directory::{Slots, has_slot}, native_fcntl::Target, native_metadata::Stat, native_pipes::gnu_return};
 use vstd::prelude::*;
 
 macro_rules! pinned {
@@ -97,23 +97,115 @@ fn std_unit(raw: i64) -> (r: Result<(),i32>)
 
 pub(super) trait Observations {
     spec fn history(&self) -> Seq<(Call,Reply)>;
+    // The Linux table at a prefix of this same observation history.
+    spec fn slots_at(&self, cut:int) -> Slots;
     // A finite bound on consecutive EINTR replies to this unchanged request.
     spec fn interruptions_left(&self, call: Call) -> nat;
+}
+
+pub(super) open spec fn current_slots<I:Observations>(io:&I) -> Slots {
+    io.slots_at(io.history().len() as int)
+}
+
+pub(super) open spec fn carries_slots<I:Observations>(before:&I, after:&I) -> bool {
+    forall|i:int| 0 <= i <= before.history().len() ==>
+        #[trigger] after.slots_at(i) == before.slots_at(i)
+}
+
+pub(super) open spec fn unchanged_slots<I:Observations>(before:&I, after:&I) -> bool {
+    &&& carries_slots(before,after)
+    &&& forall|i:int| before.history().len() <= i <= after.history().len() ==>
+        #[trigger] after.slots_at(i) == current_slots(before)
+}
+
+pub(super) open spec fn allocated(before:Slots, after:Slots, call:Call, reply:Reply) -> bool {
+    match reply {
+        Reply::Opened(fd) => {
+            let slot = after[fd as u32];
+            &&& fd >= 0 && !has_slot(before,fd)
+            &&& after == before.insert(fd as u32,slot)
+            &&& slot.descriptor.close_on_exec == (call->Open_3 & 0o2000000u32 != 0)
+            &&& forall|s:u32| #[trigger] before.contains_key(s) ==>
+                before[s].descriptor.description != slot.descriptor.description
+        },
+        _ => after == before,
+    }
+}
+
+pub(super) open spec fn borrowed(slots:Slots, fd:i32, description:int) -> bool {
+    has_slot(slots,fd) && slots[fd as u32].descriptor.description == description
+}
+
+pub(super) open spec fn released(before:Slots, after:Slots, fd:i32, reply:Reply) -> bool {
+    if has_slot(before,fd) {
+        after == before.remove(fd as u32) && reply != Reply::Error(9)
+    } else {
+        after == before && reply == Reply::Error(9)
+    }
+}
+
+pub(super) open spec fn carrying_close<I:Observations>(before:&I, after:&I, fd:i32, reply:Reply) -> bool {
+    carries_slots(before,after) && released(current_slots(before),current_slots(after),fd,reply)
+}
+
+pub(super) open spec fn opening<I:Observations>(before:&I, after:&I, call:Call, reply:Reply) -> bool {
+    &&& carries_slots(before,after)
+    &&& forall|i:int| before.history().len() <= i < after.history().len() ==>
+        #[trigger] after.slots_at(i) == current_slots(before)
+    &&& allocated(current_slots(before),current_slots(after),call,reply)
+}
+
+pub(super) proof fn carry_slots<I:Observations>(before:&I, during:&I, after:&I)
+    requires carries_slots(before,during), carries_slots(during,after),
+        before.history().len() <= during.history().len(),
+    ensures carries_slots(before,after),
+{}
+
+pub(super) proof fn frame_slots<I:Observations>(before:&I, during:&I, after:&I)
+    requires unchanged_slots(before,during), unchanged_slots(during,after),
+        before.history().len() <= during.history().len() <= after.history().len(),
+    ensures unchanged_slots(before,after),
+{
+    carry_slots(before,during,after);
+    assert forall|i:int| before.history().len() <= i <= after.history().len()
+        implies #[trigger] after.slots_at(i) == current_slots(before) by {
+        if i <= during.history().len() {
+            assert(after.slots_at(i) == during.slots_at(i));
+        } else {
+            assert(after.slots_at(i) == current_slots(during));
+        }
+    }
 }
 
 pub(super) trait Linux: Observations + Sized {
     fn open(&mut self, opcode: u32, start: Option<i32>, path: &[u8], flags: u32, mode: u32)
         -> (r: i64)
         ensures -4095 <= r <= i32::MAX,
-            retry_attempt(old(self),final(self),Call::Open(opcode,start,path@,flags,mode),fd_word(r));
+            retry_attempt(old(self),final(self),Call::Open(opcode,start,path@,flags,mode),fd_word(r)),
+            opening(old(self),final(self),Call::Open(opcode,start,path@,flags,mode),fd_word(r));
     fn rename(&mut self, opcode: u32, start: i32, path: &[u8], parent: i32, name: &[u8], flags: Option<u32>)
         -> (r: i64)
         ensures -4095 <= r <= 0,
             final(self).history() == old(self).history().push(
-                (Call::Rename(opcode,start,path@,parent,name@,flags),unit_word(r)));
+                (Call::Rename(opcode,start,path@,parent,name@,flags),unit_word(r))),
+            unchanged_slots(old(self),final(self));
     fn fsync(&mut self, opcode: u32, fd: i32) -> (r: i64)
         ensures -4095 <= r <= 0,
-            retry_attempt(old(self),final(self),Call::Sync(opcode,fd),unit_word(r));
+            retry_attempt(old(self),final(self),Call::Sync(opcode,fd),unit_word(r)),
+            unchanged_slots(old(self),final(self));
+}
+
+pub(super) proof fn extend_opening<I:Observations>(before:&I, during:&I, after:&I, call:Call, reply:Reply)
+    requires unchanged_slots(before,during), opening(during,after,call,reply),
+        before.history().len() <= during.history().len(), after.history().len() == during.history().len()+1,
+    ensures opening(before,after,call,reply),
+        reply == Reply::Error(4) ==> unchanged_slots(before,after),
+{
+    carry_slots(before,during,after);
+    assert forall|i:int| before.history().len() <= i < after.history().len()
+        implies #[trigger] after.slots_at(i) == current_slots(before) by {
+        assert(after.slots_at(i) == during.slots_at(i));
+    }
 }
 
 pub(super) open spec fn retry_attempt<I:Observations>(before:&I, after:&I, call:Call, reply:Reply) -> bool {
@@ -225,6 +317,7 @@ pub(super) fn try_open<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32, mode:
     -> (r:Result<i32,i32>)
     requires !path@.contains(0u8),
     ensures retry_attempt(old(io),final(io),open_call(abi,path@,flags,mode),fd_reply(r)),
+        opening(old(io),final(io),open_call(abi,path@,flags,mode),fd_reply(r)),
 {
     let request = open_request(abi,path,flags,mode);
     owned_fd(io.open(request.opcode,request.start,request.path,request.flags,request.mode))
@@ -235,7 +328,9 @@ fn retry_open<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32, mode:u32)
     -> (r:Result<i32,i32>)
     requires !path@.contains(0u8),
     ensures finished(open_call(abi,path@,flags,mode),old(io).history(),final(io).history(),fd_reply(r)),
+        opening(old(io),final(io),open_call(abi,path@,flags,mode),fd_reply(r)),
 {
+    let ghost baseline = *io;
     let ghost start = io.history();
     let ghost call = open_call(abi,path@,flags,mode);
     pinned!("retry-open.rs")
@@ -252,6 +347,9 @@ pub(super) fn open_nonblocking<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u3
     ensures finished(open_call(abi,path@,flags | 0o2004000u32,0),old(io).history(),final(io).history(),match r {
         Ok(file) => Reply::Opened(file.descriptor), Err(e) => Reply::Error(e),
     }),
+        opening(old(io),final(io),open_call(abi,path@,flags | 0o2004000u32,0),match r {
+            Ok(file) => Reply::Opened(file.descriptor), Err(e) => Reply::Error(e),
+        }),
 {
     let (_,nonblock,cloexec,_,_) = open_flags(abi);
     assert(((flags | 0o4000u32) | 0o2000000u32) == (flags | 0o2004000u32)) by (bit_vector);
@@ -263,6 +361,9 @@ pub(super) fn parent<I:Linux>(io:&mut I, abi:Abi, directory_path:&[u8]) -> (r:Re
     ensures finished(directory(abi,directory_path@),old(io).history(),final(io).history(),match r {
         Ok(file) => Reply::Opened(file.descriptor), Err(e) => Reply::Error(e),
     }),
+        opening(old(io),final(io),directory(abi,directory_path@),match r {
+            Ok(file) => Reply::Opened(file.descriptor), Err(e) => Reply::Error(e),
+        }),
 {
     let (rdonly,_,_,directory,_) = open_flags(abi);
     assert((0u32 | directory) == directory) by (bit_vector);
@@ -271,37 +372,58 @@ pub(super) fn parent<I:Linux>(io:&mut I, abi:Abi, directory_path:&[u8]) -> (r:Re
     pinned!("parent.rs")
 }
 
-fn musl_fsync<I:Linux>(io:&mut I, abi:Abi, fd:i32) -> (r:Result<(),i32>)
-    ensures retry_attempt(old(io),final(io),sync_call(abi,fd),unit_reply(r)),
+pub(super) fn architecture(target:Target) -> (r:Abi)
+    ensures r == target.abi(),
 {
-    let opcode = match abi { Abi::Arm => arm::__NR_FSYNC, Abi::X86 => x86::__NR_FSYNC };
-    let raw = pinned!("musl-fsync.rs");
-    std_unit(raw)
+    match target { Target::Gnu(abi) | Target::Musl(abi) => abi }
+}
+
+fn fsync_attempt<I:Linux>(io:&mut I, target:Target, fd:i32) -> (r:Result<(),i32>)
+    ensures retry_attempt(old(io),final(io),sync_call(target.abi(),fd),unit_reply(r)),
+        unchanged_slots(old(io),final(io)),
+{
+    let opcode = match architecture(target) { Abi::Arm => arm::__NR_FSYNC, Abi::X86 => x86::__NR_FSYNC };
+    match target {
+        Target::Gnu(_) => {
+            let raw = pinned!("gnu-fsync.rs");
+            let (value,error) = gnu_return(raw);
+            if value == -1 { Err(error) } else { Ok(()) }
+        },
+        Target::Musl(_) => {
+            let raw = pinned!("musl-fsync.rs");
+            std_unit(raw)
+        },
+    }
 }
 
 #[verifier::loop_isolation(false)]
-fn cvt_r<I:Linux>(io:&mut I, abi:Abi, fd:i32) -> (r:Result<(),i32>)
-    ensures finished(sync_call(abi,fd),old(io).history(),final(io).history(),unit_reply(r)),
+fn cvt_r<I:Linux>(io:&mut I, target:Target, fd:i32) -> (r:Result<(),i32>)
+    ensures finished(sync_call(target.abi(),fd),old(io).history(),final(io).history(),unit_reply(r)),
+        unchanged_slots(old(io),final(io)),
 {
+    let ghost baseline = *io;
     let ghost start = io.history();
-    let ghost call = sync_call(abi,fd);
+    let ghost call = sync_call(target.abi(),fd);
     pinned!("std-retry.rs")
 }
 
-fn std_fsync<I:Linux>(io:&mut I, abi:Abi, file:&File) -> (r:Result<(),i32>)
-    ensures finished(sync_call(abi,file.descriptor),old(io).history(),final(io).history(),unit_reply(r)),
+fn std_fsync<I:Linux>(io:&mut I, target:Target, file:&File) -> (r:Result<(),i32>)
+    ensures finished(sync_call(target.abi(),file.descriptor),old(io).history(),final(io).history(),unit_reply(r)),
+        unchanged_slots(old(io),final(io)),
 {
     pinned!("std-fsync.rs")
 }
 
-fn sync_all<I:Linux>(io:&mut I, abi:Abi, file:&File) -> (r:Result<(),i32>)
-    ensures finished(sync_call(abi,file.descriptor),old(io).history(),final(io).history(),unit_reply(r)),
+fn sync_all<I:Linux>(io:&mut I, target:Target, file:&File) -> (r:Result<(),i32>)
+    ensures finished(sync_call(target.abi(),file.descriptor),old(io).history(),final(io).history(),unit_reply(r)),
+        unchanged_slots(old(io),final(io)),
 {
     pinned!("sync-all.rs")
 }
 
-pub(super) fn sync<I:Linux>(io:&mut I, abi:Abi, file:&File) -> (r:Result<(),i32>)
-    ensures finished(sync_call(abi,file.descriptor),old(io).history(),final(io).history(),unit_reply(r)),
+pub(super) fn sync<I:Linux>(io:&mut I, target:Target, file:&File) -> (r:Result<(),i32>)
+    ensures finished(sync_call(target.abi(),file.descriptor),old(io).history(),final(io).history(),unit_reply(r)),
+        unchanged_slots(old(io),final(io)),
 {
     pinned!("adapter-sync.rs")
 }
@@ -311,6 +433,7 @@ fn linux_rename<I:Linux>(io:&mut I, abi:Abi, old_dirfd:i32, old_path:&[u8], new_
     -> (r:Result<(),i32>)
     ensures final(io).history() == old(io).history().push(
         (rename_call(abi,old_dirfd,old_path@,new_dirfd,new_path@,None),unit_reply(r))),
+        unchanged_slots(old(io),final(io)),
 {
     let opcode = match abi { Abi::Arm => arm::__NR_RENAMEAT, Abi::X86 => x86::__NR_RENAMEAT };
     let raw = pinned!("linux-rename.rs");
@@ -321,6 +444,7 @@ fn linux_exclusive<I:Linux>(io:&mut I, abi:Abi, old_dirfd:i32, old_path:&[u8],
     new_dirfd:i32, new_path:&[u8], flags:u32) -> (r:Result<(),i32>)
     ensures final(io).history() == old(io).history().push(
         (rename_call(abi,old_dirfd,old_path@,new_dirfd,new_path@,Some(flags)),unit_reply(r))),
+        unchanged_slots(old(io),final(io)),
 {
     let opcode = match abi { Abi::Arm => arm::__NR_RENAMEAT2, Abi::X86 => x86::__NR_RENAMEAT2 };
     let raw = pinned!("linux-exclusive.rs");
@@ -332,6 +456,7 @@ fn renameat<I:Linux>(io:&mut I, abi:Abi, old_dirfd:i32, old_path:&[u8], new_dirf
     requires !old_path@.contains(0u8), !new_path@.contains(0u8),
     ensures final(io).history() == old(io).history().push(
         (rename_call(abi,old_dirfd,old_path@,new_dirfd.descriptor,new_path@,None),unit_reply(r))),
+        unchanged_slots(old(io),final(io)),
 {
     pinned!("rustix-rename.rs")
 }
@@ -341,6 +466,7 @@ fn renameat_with<I:Linux>(io:&mut I, abi:Abi, old_dirfd:i32, old_path:&[u8],
     requires !old_path@.contains(0u8), !new_path@.contains(0u8),
     ensures final(io).history() == old(io).history().push(
         (rename_call(abi,old_dirfd,old_path@,new_dirfd.descriptor,new_path@,Some(flags)),unit_reply(r))),
+        unchanged_slots(old(io),final(io)),
 {
     pinned!("rustix-exclusive.rs")
 }
@@ -350,6 +476,7 @@ pub(super) fn rename<I:Linux>(io:&mut I, abi:Abi, from:&[u8], parent:&File, name
     requires !from@.contains(0u8), !name@.contains(0u8),
     ensures final(io).history() == old(io).history().push(
         (rename_call(abi,-100i32,from@,parent.descriptor,name@,if exclusive {Some(1)} else {None}),unit_reply(r))),
+        unchanged_slots(old(io),final(io)),
 {
     let (cwd,noreplace) = match abi {
         Abi::Arm => (arm::AT_FDCWD,arm::RENAME_NOREPLACE),

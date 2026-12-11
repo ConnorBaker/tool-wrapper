@@ -749,11 +749,29 @@ final reply. At a returning exit, each successfully opened file has one
 owner. The staged owner survives the last publication observation, and the
 parent owner survives all operations relative to it. The compiler schedules
 one parent close when acquired, followed by one staged close when acquired,
-before staging-directory cleanup. The pinned Linux `File` destructor submits
-one close and ignores its reply, including `EINTR`. This relies on a live
-owned descriptor, returning destructors and Linux releasing it on close
-regardless of a late I/O error. The report retains the preceding operation's
-result.
+before staging-directory cleanup. Each successful open allocates a vacant
+descriptor slot and a fresh open file description. A borrowed operand
+addresses the description allocated by its owning open at every syscall
+attempt. A returning editor may change unrelated slots and duplicate its
+borrowed descriptor. It must preserve the wrapper's slot and its
+description. Namespace or storage errors leave the owned slots live.
+The pinned Linux `File` destructor submits one close and ignores its reply.
+Under the returning libc and Linux close contracts, each close removes
+its owned slot even when a late error such as `EINTR` is reported. Aliases
+of the same description retain their own slots. Retirement precedes staging
+cleanup and preserves the selected publication report.
+[Linux open](https://man7.org/linux/man-pages/man2/open.2.html)
+· [Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
+
+The descriptor law applies to returning calls with exclusive control of
+the owned slots, including across the caller's editor. Other actors may
+hold aliases. The native driver composes the table transitions at the
+Linux observation points. The supported libc call must reach its syscall
+and return to Rust. The pinned Rust library can inspect the slot with
+`F_GETFD` before closing when library UB checks are active. This probe
+preserves the table and aborts on `EBADF`. The retirement trace projects
+the consuming close, with a valid, live slot at the destructor boundary.
+[Pinned destructor and compiled scope](../nix/tests/editor-unwind.py)
 The initial destination check uses the resolved path and the current
 working directory selector. The final check uses the basename and the
 descriptor returned by the parent open. Both preserve the raw error
@@ -761,10 +779,10 @@ and treat only `ENOENT` as missing. They classify regularity from the
 same Linux mode field used by direct editing. Both the staged descriptor
 stat and the staged pathname recheck derive their identity from the
 shared stat observation. The native refinement assumes the supplied
-NUL-free bytes reach Linux as a C string and the open descriptor remains
-live and refers to the same directory through lookup, rename and sync.
-The staged pathname must keep identifying the edited inode between
-its recheck and rename.
+NUL-free bytes reach Linux as a C string. Its slot-state samples tie the
+directory operand of lookup, rename and sync to the description acquired
+by the original directory open. The staged pathname must keep identifying
+the edited inode between its recheck and rename.
 [Publication driver](../src/output/publication.rs) · [Unix adapter](../src/output.rs)
 · [Native observation proof](../proof/native_publication_io.rs)
 
