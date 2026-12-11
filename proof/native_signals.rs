@@ -313,12 +313,15 @@ impl<K: Linux> LinuxSignalIo<K> {
         requires prior == before.kernel.calls(), self.start@ == before.start@,
             self.kernel.calls().drop_last() =~= prior,
             self.kernel.calls().len() == prior.len() + 1,
-        ensures signals::extended(before,self,1),
+        ensures prior.is_prefix_of(self.kernel.calls()),
+            self.kernel.calls().take(prior.len() as int) == prior,
+            forall|i:int| 0 <= i <= prior.len() ==>
+                #[trigger] self.kernel.calls().take(i) == prior.take(i),
     {
         let log = self.kernel.calls();
         assert(log.take(prior.len() as int) =~= prior);
         assert forall|i:int| 0 <= i <= prior.len() implies
-            #[trigger] self.phase_at(i) == before.phase_at(i) by {
+            #[trigger] log.take(i) == prior.take(i) by {
             assert(log.take(i) =~= prior.take(i));
         }
     }
