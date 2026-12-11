@@ -21,6 +21,8 @@ runCommand "rust-linux-exec-tail" { } ''
   ff3d8dab421d35123cce1a8fc54e579ed9f5a13b55f34c39d92be9371394e426  rt.rs
   68a9ad768fb1e8a6c33db1581e84e5c89ba994077119ef6dbde04fbf130046d2  sys/args/unix.rs
   4707bb7cb940f1978e7dd535f6dc862baabade4e67dc4440435b8517c3ca91e3  env.rs
+  93d0ca8a08d7b5ea9abb86c6bd88068ee878b4e2ba4dd59e0a400756d5e2065d  sys/env/unix.rs
+  8d536b8de3d2c94ec256208eec6a70f8e3cda0da98a64c797a57c9eaab43080b  sys/process/unix/mod.rs
   HASHES
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
     (cd "$source/std/src" && sha256sum --check) < expected
@@ -181,6 +183,9 @@ runCommand "rust-linux-exec-tail" { } ''
       -e 's/OsStringExt::from_vec(cstr.to_bytes().to_vec())/copy_word(cstr)/'
     echo '}'
   } > "$out/args.rs"
+
+  wrapper=${src}
+  source ${./supervised-command.sh}
 
   # The installed pass-through supplies an absolute, NUL-free path. Preserve
   # the slash test and the execve operands in musl's direct-path branch.

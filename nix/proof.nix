@@ -158,7 +158,9 @@ let
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   libraryEntry = pkgs.callPackage ./library-entry.nix { };
-  reportCli = pkgs.callPackage ./report-cli.nix { };
+  reportCli = pkgs.callPackage ./report-cli.nix {
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   publicProducer = pkgs.callPackage ./public-producer.nix {
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };

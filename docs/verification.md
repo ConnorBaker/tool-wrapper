@@ -539,6 +539,55 @@ invokes the destructor during unwinding.
 [Entry and delivery refinement](../proof/native_delivery.rs)
 · [Pinned branches](../nix/native-delivery.nix) · [Linux fixture](../nix/tests/process_lifecycle.py)
 
+For a caller-configured supervised command, the native launch law starts
+with the cwd and environment configured on that command. Setting cwd with
+a NUL makes the command invalid even if a later call replaces the cwd.
+Only final serialized environment entries can add an environment NUL
+failure. Capture precedes that check. Rejection returns Rust's
+`InvalidInput` before Rust stdio setup or fork. The wrapper can already
+have taken its descriptor and signal guards, which still follow their
+restoration laws.
+
+An unchanged environment uses the child's inherited `environ` pointer
+and preserves its complete vector, including malformed entries, order,
+and duplicate keys. An environment override without clear takes a
+protected snapshot before fork. The first equals sign after byte zero divides an inherited
+entry. A record without such a separator is skipped, and the last
+inherited value for each byte key wins. Final caller edits override or
+remove these values. Clear starts with an empty map. The child uses
+`key=value` strings in byte-key order, including a distinct empty vector
+for a cleared environment with no entries.
+
+The registered wrapper hook forces the pinned Rust fork path. In the
+child, descriptor setup, credentials and chroot precede the optional
+single `chdir`. Its returning error stops subsequent setup and hooks with
+the original errno. Process group, session and signal setup precede
+registered hooks. Each returning hook sees the current cwd and environment,
+and the first hook error ends the launch protocol. After the hooks, exec
+uses the final cwd and inherited environment they left in place, or the
+captured override if one is configured. A returning exec error restores
+the exact pre-install environment pointer after saving the errno. The
+parent does not inherit child cwd or environment changes.
+[Source-linked launch refinement](../proof/supervised_command.rs) ·
+[Pinned Rust and wrapper adapters](../nix/supervised-command.sh) ·
+[Both-architecture process fixture](../nix/tests/inherited-environment.py)
+
+The proof uses the pinned byte-string, BTreeMap, allocation and C-array
+representations, with lexicographic iteration and terminating null
+pointers. The fork contract supplies separate child memory and cwd
+state, retained bytes and registered callbacks. Lawful environment access
+makes the lock-protected snapshot and inherited fork view coherent.
+The child prefix uses the named descriptor, credential, session and
+signal effects. Linux resolves `chdir` from the child's root and cwd and
+returns its error when it fails. The libc `execvp` call uses the actual cwd,
+program, argv and `environ` at dispatch. Lookup and fallback for a bare
+program name are libc behavior. Hook effects, premature termination,
+kernel progress and the failure channel's progress remain in the
+lifecycle boundary. The fixture distinguishes environment application
+before hooks, discarded environment order, and execution after cwd or
+hook failure. The verifier also rejects an inverted clear guard and a
+child setup that skips `chdir`.
+
 The launch driver admits each operation from the preceding stage and uses the
 same saved signal state for the child hook and the parent guard. The session
 owns the spawned child from polling through cleanup. Each operation requires
@@ -1834,6 +1883,13 @@ the public postcondition.
     and produce exactly 16 lowercase hex digits. Distinct inputs can collide.
     [Option groups](../src/response/option.rs) [Splitter](../src/quoting/words.rs)
     [Identifier](../src/scratch/stable_id.rs)
+
+Both public Unix status conversions preserve the entire wait word. The
+proof follows the extracted wrapper bodies through both pinned standard
+library newtypes and the Linux `c_int` field. Formatting a cleanup report
+makes one attempt with the original status or error and selects the text
+for the correct cleanup observation. Rust supplies the semantics and
+returning behavior of the actual formatter. [Projection proof](../proof/report_cli.rs) · [Source binding](../nix/report-cli.nix) · [Report law](./design.md#process-supervision)
 
 The public wait-status replay follows the production default disposition,
 singleton admission, mask application and raise. The pinned GNU and musl

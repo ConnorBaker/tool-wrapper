@@ -1,0 +1,854 @@
+//! Refine the pinned Rust launcher's caller-supplied cwd and environment.
+
+use vstd::prelude::*;
+
+macro_rules! pinned {
+    ($name:literal) => {
+        include!(concat!(
+            env!("RUST_EXEC_TAIL"),
+            "/supervised-",
+            $name,
+            ".rs"
+        ))
+    };
+}
+
+macro_rules! check_hook_failure {
+    ($trace:expr, $ready:expr, $start:expr, $cwd:expr, $hooks:expr, $reply:expr) => {
+        proof! {
+            let setup = $ready@.skip($start.len() as int);
+            let steps = $trace.skip($ready@.len() as int);
+            assert($trace.skip($start.len() as int) =~= setup + steps + Seq::empty());
+            if $reply is Err {
+                join_stages(setup, steps, Seq::empty(), $cwd, $hooks, $reply);
+            }
+        }
+    };
+}
+
+macro_rules! check_exec_attempt {
+    ($trace:expr, $ready:expr, $before:expr, $start:expr, $cwd:expr,
+        $hooks:expr, $program:expr, $argv:expr, $env:expr, $reply:expr) => {
+        proof! {
+            let setup = $ready@.skip($start.len() as int);
+            let steps = $before@.0.skip($ready@.len() as int);
+            let tail = $trace.skip($before@.0.len() as int);
+            assert(tail =~= attempt($program@, $argv@, $before@.1, $before@.2, $env, $reply));
+            let index = if $env is Some { 1int } else { 0int };
+            assert(0 <= index < tail.len());
+            assert(is_exec(tail[index],$reply));
+            assert($before@.0.is_prefix_of($trace));
+            assert($trace.skip($start.len() as int) =~= setup + steps + tail);
+            join_stages(setup, steps, tail, $cwd, $hooks, $reply);
+            assert($start.is_prefix_of($before@.0));
+            assert forall|i: int| 0 <= i < $start.len() implies #[trigger] $trace[i] == $start[i] by {
+                assert($trace[i] == $before@.0[i]);
+            }
+            assert($start.is_prefix_of($trace));
+        }
+    };
+}
+
+verus! {
+
+type Bytes = Vec<u8>;
+type Entry = (Bytes, Bytes);
+type Env = Vec<Bytes>;
+
+spec fn nul(bytes: Seq<u8>) -> bool { bytes.contains(0u8) }
+
+spec fn entry(row: Entry) -> Seq<u8> { row.0@ + seq![b'='] + row.1@ }
+
+spec fn bad(rows: Seq<Entry>) -> bool {
+    exists|i: int| 0 <= i < rows.len() && nul(entry(#[trigger] rows[i]))
+}
+
+spec fn serialized(env: Env, rows: Seq<Entry>) -> bool {
+    &&& env@.len() == rows.len()
+    &&& forall|i: int| 0 <= i < rows.len() ==> (#[trigger] env@[i])@ == entry(rows[i])
+}
+
+fn safe_string(s: &[u8]) -> (ok: bool)
+    ensures ok == !nul(s@),
+{
+    let mut i = 0;
+    while i < s.len()
+        invariant i <= s@.len(), forall|j: int| 0 <= j < i ==> #[trigger] s@[j] != 0,
+        decreases s.len() - i,
+    {
+        if s[i] == 0 {
+            proof { assert(s@[i as int] == 0); }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn append(to: &mut Bytes, from: &[u8])
+    ensures final(to)@ == old(to)@ + from@,
+{
+    let ghost previous = to@;
+    let mut i = 0;
+    while i < from.len()
+        invariant i <= from@.len(), to@ =~= previous + from@.take(i as int),
+        decreases from.len() - i,
+    {
+        to.push(from[i]);
+        i += 1;
+        proof { assert(from@.take(i as int) =~= from@.take(i as int - 1).push(from@[i as int - 1])); }
+    }
+    proof { assert(from@.take(i as int) =~= from@); }
+}
+
+fn checked(dir: &[u8], saw_nul: &mut bool) -> (out: Bytes)
+    ensures *final(saw_nul) == (*old(saw_nul) || nul(dir@)),
+        !nul(dir@) ==> out@ == dir@,
+{
+    let mut out = Vec::new();
+    if safe_string(dir) {
+        append(&mut out, dir);
+    } else {
+        *saw_nul = true;
+    }
+    out
+}
+
+spec fn separator(word: Seq<u8>, i: int) -> bool {
+    1 <= i < word.len() && word[i] == b'='
+}
+
+spec fn first_separator(word: Seq<u8>, i: int) -> bool {
+    separator(word, i) && forall|j: int| 1 <= j < i ==> !separator(word, j)
+}
+
+fn first_equal(input: &[u8]) -> (found: Option<usize>)
+    requires input@.len() > 0,
+    ensures match found {
+        Some(i) => first_separator(input@, i as int),
+        None => forall|j: int| !separator(input@, j),
+    },
+{
+    let mut i = 1;
+    while i < input.len()
+        invariant 1 <= i <= input@.len(),
+            forall|j: int| 1 <= j < i ==> !separator(input@, j),
+        decreases input.len() - i,
+    {
+        if input[i] == b'=' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn copy_slice(input: &[u8], start: usize, end: usize) -> (out: Bytes)
+    requires start <= end <= input@.len(),
+    ensures out@ == input@.subrange(start as int, end as int),
+{
+    let mut result = Vec::new();
+    let mut i = start;
+    while i < end
+        invariant start <= i <= end <= input@.len(),
+            result@ == input@.subrange(start as int, i as int),
+        decreases end - i,
+    {
+        result.push(input[i]);
+        i += 1;
+        proof {
+            assert(input@.subrange(start as int, i as int) =~=
+                input@.subrange(start as int, i as int - 1).push(input@[i as int - 1]));
+        }
+    }
+    result
+}
+
+spec fn parsed(word: Seq<u8>, row: Option<Entry>) -> bool {
+    match row {
+        Some((key,value)) => exists|i: int| #[trigger] first_separator(word,i)
+            && key@ == word.take(i) && value@ == word.skip(i + 1),
+        None => forall|i: int| !separator(word,i),
+    }
+}
+
+fn parse(input: &[u8]) -> (row: Option<Entry>)
+    ensures parsed(input@,row),
+{
+    pinned!("parse")
+}
+
+spec fn byte_pair(row: Entry) -> (Seq<u8>, Seq<u8>) { (row.0@, row.1@) }
+
+spec fn decoded_word(word: Seq<u8>) -> Option<(Seq<u8>, Seq<u8>)> {
+    if exists|i: int| #[trigger] first_separator(word,i) {
+        let i = choose|i: int| #[trigger] first_separator(word,i);
+        Some((word.take(i),word.skip(i + 1)))
+    } else { None }
+}
+
+spec fn decoded(raw: Seq<Bytes>) -> Seq<(Seq<u8>, Seq<u8>)>
+    decreases raw.len(),
+{
+    if raw.len() == 0 { Seq::empty() }
+    else {
+        let preceding = decoded(raw.drop_last());
+        match decoded_word(raw.last()@) {
+            Some(row) => preceding.push(row),
+            None => preceding,
+        }
+    }
+}
+
+proof fn parse_matches(input: Seq<u8>, row: Option<Entry>)
+    requires parsed(input,row),
+    ensures decoded_word(input) == match row { Some(pair) => Some(byte_pair(pair)), None => None },
+{
+    if let Some(pair) = row {
+        let n = choose|n: int| #[trigger] first_separator(input,n)
+            && pair.0@ == input.take(n) && pair.1@ == input.skip(n + 1);
+        assert(first_separator(input,n));
+        let m = choose|m: int| #[trigger] first_separator(input,m);
+        assert(first_separator(input,m));
+        assert(m == n) by {
+            if m < n { assert(!separator(input,m)); }
+            if n < m { assert(!separator(input,n)); }
+        }
+    }
+}
+
+fn snapshot(raw: &[Bytes]) -> (result: Vec<Entry>)
+    ensures result@.map_values(|row: Entry| byte_pair(row)) == decoded(raw@),
+{
+    let mut result = Vec::new();
+    let mut index = 0;
+    while index < raw.len()
+        invariant index <= raw@.len(),
+            result@.map_values(|row: Entry| byte_pair(row)) == decoded(raw@.take(index as int)),
+        decreases raw.len() - index,
+    {
+        pinned!("snapshot-row");
+        proof {
+            let next = raw@.take(index as int + 1);
+            assert(next.drop_last() =~= raw@.take(index as int));
+            assert(next.last() == raw@[index as int]);
+            reveal_with_fuel(decoded,2);
+            assert(result@.map_values(|row: Entry| byte_pair(row)) =~= decoded(next));
+        }
+        index += 1;
+    }
+    proof { assert(raw@.take(index as int) =~= raw@); }
+    result
+}
+
+// The environment is a byte-key map. Its entries' order becomes observable
+// when Rust serializes the map to the exec environment vector.
+type Edit = (Bytes, Option<Bytes>);
+
+spec fn lookup<T>(rows: Seq<(Bytes,T)>, key: Seq<u8>) -> Option<T>
+    decreases rows.len(),
+{
+    if rows.len() == 0 { None }
+    else if rows.last().0@ == key { Some(rows.last().1) }
+    else { lookup(rows.drop_last(), key) }
+}
+
+spec fn lookup_in(rows: Seq<Entry>, key: Seq<u8>) -> Option<Seq<u8>> {
+    match lookup(rows, key) { Some(value) => Some(value@), None => None }
+}
+
+spec fn lookup_after(rows: Seq<Entry>, edits: Seq<Edit>, key: Seq<u8>) -> Option<Seq<u8>> {
+    match lookup(edits, key) {
+        Some(Some(value)) => Some(value@),
+        Some(None) => None,
+        None => lookup_in(rows, key),
+    }
+}
+
+spec fn lex_less(a: Seq<u8>, b: Seq<u8>) -> bool {
+    exists|i: int| 0 <= i <= a.len() && i < b.len()
+        && a.take(i) == #[trigger] b.take(i)
+        && (i == a.len() || a[i] < b[i])
+}
+
+spec fn sorted(rows: Seq<Entry>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < rows.len() ==>
+        lex_less((#[trigger] rows[i]).0@, (#[trigger] rows[j]).0@)
+}
+
+spec fn row_has(rows: Seq<Entry>, key: Seq<u8>, value: Seq<u8>) -> bool {
+    exists|i: int| 0 <= i < rows.len() && (#[trigger] rows[i]).0@ == key && rows[i].1@ == value
+}
+
+trait Ordered: Sized {
+    spec fn binding(&self, key: Seq<u8>) -> Option<Seq<u8>>;
+
+    fn empty() -> (m: Self)
+        ensures forall|key: Seq<u8>| #[trigger] m.binding(key) == None;
+    fn insert(&mut self, k: &Bytes, v: &Bytes)
+        ensures forall|key: Seq<u8>| #[trigger] final(self).binding(key) ==
+            if k@ == key { Some(v@) } else { old(self).binding(key) };
+    fn remove(&mut self, k: &Bytes)
+        ensures forall|key: Seq<u8>| #[trigger] final(self).binding(key) ==
+            if k@ == key { None } else { old(self).binding(key) };
+    fn ordered(self) -> (rows: Vec<Entry>)
+        ensures sorted(rows@),
+            forall|key: Seq<u8>, value: Seq<u8>| #[trigger] row_has(rows@, key, value) ==
+                (self.binding(key) == Some(value));
+}
+
+fn capture_inherited<M: Ordered>(result: &mut M, inherited: &[Entry])
+    requires forall|key: Seq<u8>| #[trigger] old(result).binding(key) == None,
+    ensures forall|key: Seq<u8>| #[trigger] final(result).binding(key) == lookup_in(inherited@, key),
+{
+    let mut i = 0;
+    while i < inherited.len()
+        invariant i <= inherited@.len(),
+            forall|key: Seq<u8>| #[trigger] result.binding(key) == lookup_in(inherited@.take(i as int), key),
+        decreases inherited.len() - i,
+    {
+        let (k, v) = &inherited[i];
+        pinned!("inherited");
+        proof {
+            let prior = inherited@.take(i as int);
+            let next = inherited@.take(i as int + 1);
+            assert(next.drop_last() =~= prior);
+            assert(next.last() == inherited@[i as int]);
+            assert forall|key: Seq<u8>| #[trigger] result.binding(key) == lookup_in(next, key) by {
+                reveal_with_fuel(lookup, 2);
+            }
+        }
+        i += 1;
+    }
+    proof { assert(inherited@.take(i as int) =~= inherited@); }
+}
+
+fn apply_edits<M: Ordered>(result: &mut M, edits: &[Edit], Ghost(base): Ghost<Seq<Entry>>)
+    requires forall|key: Seq<u8>| #[trigger] old(result).binding(key) == lookup_in(base, key),
+    ensures forall|key: Seq<u8>| #[trigger] final(result).binding(key) == lookup_after(base, edits@, key),
+{
+    let mut i = 0;
+    while i < edits.len()
+        invariant i <= edits@.len(),
+            forall|key: Seq<u8>| #[trigger] result.binding(key) == lookup_after(base, edits@.take(i as int), key),
+        decreases edits.len() - i,
+    {
+        let (k, maybe_v) = &edits[i];
+        pinned!("edit");
+        proof {
+            let prior = edits@.take(i as int);
+            let next = edits@.take(i as int + 1);
+            assert(next.drop_last() =~= prior);
+            assert(next.last() == edits@[i as int]);
+            assert forall|key: Seq<u8>| #[trigger] result.binding(key) == lookup_after(base, next, key) by {
+                reveal_with_fuel(lookup, 2);
+            }
+        }
+        i += 1;
+    }
+    proof { assert(edits@.take(i as int) =~= edits@); }
+}
+
+struct Environment {
+    clear: bool,
+    edits: Vec<Edit>,
+    inherited: Vec<Entry>,
+}
+
+spec fn captured(env: &Environment, rows: Seq<Entry>) -> bool {
+    let base = if env.clear { Seq::empty() } else { env.inherited@ };
+    &&& sorted(rows)
+    &&& forall|key: Seq<u8>, value: Seq<u8>| #[trigger] row_has(rows, key, value) ==
+        (lookup_after(base, env.edits@, key) == Some(value))
+}
+
+impl Environment {
+    spec fn overrides(&self) -> bool { self.clear || self.edits@.len() > 0 }
+
+    fn is_unchanged(&self) -> (unchanged: bool)
+        ensures unchanged == !self.overrides(),
+    {
+        pinned!("unchanged")
+    }
+
+    fn capture<M: Ordered>(&self) -> (rows: Vec<Entry>)
+        ensures captured(self, rows@),
+    {
+        pinned!("overlay")
+    }
+
+    fn capture_if_changed<M: Ordered>(&self) -> (rows: Option<Vec<Entry>>)
+        ensures rows is Some == self.overrides(),
+            rows matches Some(values) ==> captured(self, values@),
+    {
+        pinned!("capture")
+    }
+}
+
+fn append_entry(result: &mut Env, saw_nul: &mut bool, mut k: Bytes, v: &[u8])
+    ensures *final(saw_nul) == (*old(saw_nul) || nul(k@ + seq![b'='] + v@)),
+        !nul(k@ + seq![b'='] + v@) ==>
+            final(result)@.len() == old(result)@.len() + 1
+            && old(result)@.is_prefix_of(final(result)@)
+            && final(result)@.last()@ == k@ + seq![b'='] + v@,
+{
+    let ghost input = k@;
+    pinned!("entry");
+}
+
+fn construct_envp(env: Vec<Entry>, saw_nul: &mut bool) -> (result: Env)
+    ensures *final(saw_nul) == (*old(saw_nul) || bad(env@)),
+        !bad(env@) ==> serialized(result, env@),
+{
+    let mut result = Vec::new();
+    let mut i = 0;
+    let ghost initially_bad = *saw_nul;
+    while i < env.len()
+        invariant i <= env@.len(),
+            *saw_nul == (initially_bad || bad(env@.take(i as int))),
+            !bad(env@.take(i as int)) ==> serialized(result, env@.take(i as int)),
+        decreases env.len() - i,
+    {
+        let old_i = i;
+        let ghost prior = result@;
+        let ghost before = bad(env@.take(i as int));
+        let mut k = Vec::new();
+        append(&mut k, &env[i].0);
+        let v = &env[i].1;
+        proof { assert(k@ == env@[i as int].0@); }
+        append_entry(&mut result, saw_nul, k, v);
+        proof {
+            let rows = env@.take(i as int + 1);
+            assert(bad(rows) == (before || nul(entry(env@[i as int])))) by {
+                if bad(rows) {
+                    let j = choose|j: int| 0 <= j < rows.len() && nul(entry(#[trigger] rows[j]));
+                    if j < i { assert(env@.take(i as int)[j] == rows[j]); }
+                    else { assert(rows[j] == env@[i as int]); }
+                }
+                if before {
+                    let j = choose|j: int| 0 <= j < i && nul(entry(#[trigger] env@.take(i as int)[j]));
+                    assert(rows[j] == env@.take(i as int)[j]);
+                }
+                if nul(entry(env@[i as int])) { assert(rows[i as int] == env@[i as int]); }
+            }
+            assert(*saw_nul == (initially_bad || bad(rows)));
+            if !bad(rows) {
+                assert(result@.len() == rows.len());
+                assert forall|j: int| 0 <= j < rows.len() implies (#[trigger] result@[j])@ == entry(rows[j]) by {
+                    if j < i {
+                        assert(result@[j] == prior[j]);
+                        assert(rows[j] == env@.take(i as int)[j]);
+                    } else {
+                        assert(rows[j] == env@[i as int]);
+                        assert(result@[j] == result@.last());
+                    }
+                }
+            }
+        }
+        i += 1;
+        proof { assert(i as int == old_i as int + 1); }
+    }
+    proof { assert(env@.take(i as int) =~= env@); }
+    result
+}
+
+enum Failure { Nul, Native(i32) }
+
+struct Command {
+    cwd: Option<Bytes>,
+    saw_nul: bool,
+    hooks: usize,
+    gid: bool,
+    uid: bool,
+    groups: bool,
+    chroot: bool,
+    path_changed: bool,
+    program_is_path: bool,
+}
+
+trait Launch {
+    spec fn attempts(&self) -> nat;
+    spec fn streams(&self) -> Result<(usize, usize), Failure>;
+
+    fn setup_io(&mut self) -> (r: Result<(usize, usize), Failure>)
+        ensures final(self).attempts() == old(self).attempts() + 1, r == old(self).streams();
+
+    fn fast_path(&mut self) -> Result<Option<usize>, Failure>;
+}
+
+spec fn binding_nul(key: Seq<u8>, value: Option<Seq<u8>>) -> bool {
+    value matches Some(bytes) && (nul(key) || nul(bytes))
+}
+
+spec fn binding_rejects(env: &Environment, key: Seq<u8>) -> bool {
+    let base = if env.clear { Seq::empty() } else { env.inherited@ };
+    binding_nul(key, lookup_after(base,env.edits@,key))
+}
+
+spec fn reject_bytes(env: &Environment) -> bool {
+    exists|key: Seq<u8>| #[trigger] binding_rejects(env,key)
+}
+
+proof fn has_nul(key: Seq<u8>, value: Seq<u8>)
+    ensures nul(key + seq![b'='] + value) == (nul(key) || nul(value)),
+{
+    let word = key + seq![b'='] + value;
+    if nul(word) {
+        let i = choose|i: int| 0 <= i < word.len() && word[i] == 0;
+        if i < key.len() {
+            assert(word[i] == key[i]);
+        } else if i == key.len() {
+            assert(word[i] == b'=');
+        } else {
+            assert(word[i] == value[i - key.len() - 1]);
+        }
+    }
+    if nul(key) {
+        let i = choose|i: int| 0 <= i < key.len() && key[i] == 0;
+        assert(word[i] == key[i]);
+    }
+    if nul(value) {
+        let i = choose|i: int| 0 <= i < value.len() && value[i] == 0;
+        assert(word[i + key.len() + 1] == value[i]);
+    }
+}
+
+proof fn captured_nul(env: &Environment, rows: Seq<Entry>)
+    requires captured(env, rows),
+    ensures bad(rows) == reject_bytes(env),
+{
+    let base = if env.clear { Seq::empty() } else { env.inherited@ };
+    if bad(rows) {
+        let i = choose|i: int| 0 <= i < rows.len() && nul(entry(#[trigger] rows[i]));
+        let (key, value) = (rows[i].0@,rows[i].1@);
+        has_nul(key,value);
+        assert(row_has(rows,key,value));
+        assert(binding_rejects(env,key));
+        assert(reject_bytes(env));
+    }
+    if reject_bytes(env) {
+        let key = choose|key: Seq<u8>| #[trigger] binding_rejects(env,key);
+        let value = lookup_after(base,env.edits@,key)->Some_0;
+        has_nul(key,value);
+        assert(row_has(rows,key,value));
+        let i = choose|i: int| 0 <= i < rows.len()
+            && (#[trigger] rows[i]).0@ == key && rows[i].1@ == value;
+        assert(nul(entry(rows[i])));
+        assert(bad(rows));
+    }
+}
+
+spec fn rejected(c: Command, env: &Environment) -> bool {
+    c.saw_nul || (env.overrides() && reject_bytes(env))
+}
+
+spec fn environment(env: &Environment, native: Option<Env>) -> bool {
+    match native {
+        None => !env.overrides(),
+        Some(values) => env.overrides() && exists|rows: Seq<Entry>|
+            captured(env, rows) && serialized(values, rows),
+    }
+}
+
+type ForkInputs = (usize, usize, Option<Env>);
+
+impl Command {
+    fn cwd(&mut self, dir: &[u8])
+        ensures final(self).saw_nul == (old(self).saw_nul || nul(dir@)),
+            !nul(dir@) ==> (final(self).cwd matches Some(path) && path@ == dir@),
+    {
+        pinned!("cwd")
+    }
+
+    fn capture_env<M: Ordered>(&mut self, input: &Environment) -> (captured: Option<Env>)
+        ensures final(self).saw_nul == rejected(*old(self), input),
+            !final(self).saw_nul ==> environment(input, captured),
+            final(self).hooks == old(self).hooks,
+    {
+        pinned!("env")
+    }
+
+    fn posix_spawn<L: Launch>(&self, launch: &mut L) -> (r: Result<Option<usize>, Failure>)
+        requires self.hooks > 0,
+        ensures r == Ok(None), final(launch).attempts() == old(launch).attempts(),
+    {
+        pinned!("posix")
+    }
+
+    fn spawn_prefix<L: Launch,M: Ordered>(&mut self, input: &Environment, launch: &mut L)
+        -> (r: Result<Option<ForkInputs>, Failure>)
+        requires old(self).hooks > 0,
+        ensures
+            if rejected(*old(self), input) {
+                r == Err(Failure::Nul) && final(launch).attempts() == old(launch).attempts()
+            } else {
+                &&& final(launch).attempts() == old(launch).attempts() + 1
+                &&& match old(launch).streams() {
+                    Err(e) => r == Err(e),
+                    Ok((parent, child)) => r matches Ok(Some((a, b, env)))
+                        && a == parent && b == child && environment(input, env),
+                }
+            },
+    {
+        pinned!("spawn")
+    }
+}
+
+enum Effect {
+    BeforeDirectory(Result<(), i32>),
+    ChangeDirectory(Seq<u8>, Result<usize, i32>),
+    BeforeHooks(Result<(), i32>),
+    Hook(usize, usize, usize, Result<(), i32>),
+    InstallEnvironment(usize),
+    Exec(Seq<u8>, Seq<Seq<u8>>, usize, usize, Result<(), i32>),
+}
+
+trait Child {
+    spec fn trace(&self) -> Seq<Effect>;
+    spec fn directory(&self) -> usize;
+    spec fn environ(&self) -> usize;
+
+    fn chdir(&mut self, path: &[u8]) -> (r: Result<(), i32>)
+        requires !nul(path@),
+        ensures
+            final(self).environ() == old(self).environ(),
+            match r {
+                Ok(()) => final(self).trace() == old(self).trace().push(
+                    Effect::ChangeDirectory(path@, Ok(final(self).directory()))),
+                Err(e) => final(self).directory() == old(self).directory()
+                    && final(self).trace() == old(self).trace().push(
+                        Effect::ChangeDirectory(path@, Err(e))),
+            };
+
+    fn before_directory(&mut self) -> (r: Result<(), i32>)
+        ensures final(self).trace() == old(self).trace().push(Effect::BeforeDirectory(r)),
+            final(self).directory() == old(self).directory(),
+            final(self).environ() == old(self).environ();
+
+    fn before_hooks(&mut self) -> (r: Result<(), i32>)
+        ensures final(self).trace() == old(self).trace().push(Effect::BeforeHooks(r)),
+            final(self).directory() == old(self).directory(),
+            final(self).environ() == old(self).environ();
+
+    // Caller hooks can observe and alter child state. Their effects and
+    // whether they return are governed by each invocation's contract.
+    fn hook(&mut self, index: usize) -> (r: Result<(), i32>)
+        ensures final(self).trace() == old(self).trace().push(Effect::Hook(
+            index, old(self).directory(), old(self).environ(), r));
+
+    fn read_environ(&self) -> (value: usize)
+        ensures value == self.environ();
+
+    fn write_environ(&mut self, value: usize)
+        ensures final(self).directory() == old(self).directory(),
+            final(self).environ() == value,
+            final(self).trace() == old(self).trace().push(Effect::InstallEnvironment(value));
+
+    // A replacement is terminal. Ok represents only this effect, not a Rust return.
+    fn exec(&mut self, program: &[u8], argv: &[Bytes]) -> (r: Result<(), i32>)
+        ensures final(self).directory() == old(self).directory(),
+            final(self).environ() == old(self).environ(),
+            final(self).trace() == old(self).trace().push(
+                Effect::Exec(program@, argv@.map_values(|word: Bytes| word@),
+                    old(self).directory(), old(self).environ(), r));
+}
+
+fn child_cwd<C: Child>(io: &mut C, cwd: Option<&[u8]>) -> (r: Result<(), i32>)
+    requires cwd matches Some(path) ==> !nul(path@),
+    ensures final(io).environ() == old(io).environ(),
+        match cwd {
+            None => r == Ok(()) && final(io).trace() == old(io).trace()
+                && final(io).directory() == old(io).directory(),
+            Some(path) => final(io).trace() == old(io).trace().push(Effect::ChangeDirectory(
+                path@, match r { Ok(()) => Ok(final(io).directory()), Err(e) => Err(e) })),
+        },
+        r is Err ==> final(io).directory() == old(io).directory(),
+{
+    pinned!("chdir")
+}
+
+spec fn hook_prefix(events: Seq<Effect>, limit: usize) -> bool {
+    &&& events.len() <= limit
+    &&& forall|i: int| 0 <= i < events.len() ==>
+        ((#[trigger] events[i]) matches Effect::Hook(index, _, _, Ok(())) && index == i)
+}
+
+spec fn hook_run(events: Seq<Effect>, count: usize, reply: Result<(),i32>) -> bool {
+    match reply {
+        Ok(()) => events.len() == count && hook_prefix(events, count),
+        Err(error) => events.len() > 0 && events.len() <= count
+            && hook_prefix(events.drop_last(), count)
+            && (events.last() matches Effect::Hook(i, _, _, Err(e)) && i == events.len() - 1 && e == error),
+    }
+}
+
+fn run_hooks<C: Child>(io: &mut C, count: usize) -> (r: Result<(), i32>)
+    ensures old(io).trace().is_prefix_of(final(io).trace()),
+        hook_run(final(io).trace().skip(old(io).trace().len() as int),count,r),
+{
+    let ghost start = io.trace();
+    let mut index = 0;
+    while index < count
+        invariant index <= count, start == old(io).trace(), start.is_prefix_of(io.trace()),
+            io.trace().len() == start.len() + index,
+            hook_prefix(io.trace().skip(start.len() as int),count),
+        decreases count - index,
+    {
+        let ghost prior = io.trace();
+        let ghost before = prior.skip(start.len() as int);
+        let reply = run_hook(io,index);
+        proof {
+            let after = io.trace().skip(start.len() as int);
+            assert(after.drop_last() =~= before);
+            assert(start.is_prefix_of(io.trace()));
+            assert(hook_prefix(before,count));
+            assert(after.len() == index + 1);
+            assert(after.last() == io.trace().last());
+            if reply is Ok {
+                assert forall|i: int| 0 <= i < after.len() implies
+                    (#[trigger] after[i]) matches Effect::Hook(k, _, _, Ok(())) && k == i by {
+                    if i < index { assert(after[i] == before[i]); }
+                    else { assert(after[i] == after.last()); }
+                }
+            } else {
+                assert(hook_run(after,count,reply));
+            }
+        }
+        reply?;
+        index += 1;
+    }
+    Ok(())
+}
+
+fn run_hook<C: Child>(io: &mut C,index: usize) -> (r: Result<(),i32>)
+    ensures final(io).trace() == old(io).trace().push(Effect::Hook(
+        index, old(io).directory(), old(io).environ(), r)),
+{
+    pinned!("hook")
+}
+
+fn install<C: Child>(io: &mut C, maybe_envp: Option<usize>) -> (saved: Option<usize>)
+    ensures final(io).directory() == old(io).directory(),
+        match maybe_envp {
+            Some(addr) => saved == Some(old(io).environ())
+                && final(io).environ() == addr
+                && final(io).trace() == old(io).trace().push(Effect::InstallEnvironment(addr)),
+            None => saved == None && final(io).environ() == old(io).environ()
+                && final(io).trace() == old(io).trace(),
+        },
+{
+    pinned!("install")
+}
+
+spec fn attempt(program: Seq<u8>, argv: Seq<Bytes>, cwd: usize, inherited: usize,
+    override_env: Option<usize>, result: Result<(), i32>) -> Seq<Effect>
+{
+    let before = match override_env {
+        Some(addr) => seq![Effect::InstallEnvironment(addr)],
+        None => Seq::empty(),
+    };
+    let environ = override_env.unwrap_or(inherited);
+    let call = Effect::Exec(program, argv.map_values(|word: Bytes| word@), cwd, environ, result);
+    before.push(call) + if override_env is Some && result is Err {
+        seq![Effect::InstallEnvironment(inherited)]
+    } else { Seq::empty() }
+}
+
+fn child_exec<C: Child>(io: &mut C, program: &[u8], argv: &[Bytes], env: Option<usize>)
+    -> (r: Result<(), i32>)
+    ensures old(io).trace().is_prefix_of(final(io).trace()),
+        final(io).directory() == old(io).directory(),
+        final(io).trace() == old(io).trace() + attempt(program@, argv@, old(io).directory(),
+            old(io).environ(), env, r),
+        r is Err ==> final(io).environ() == old(io).environ(),
+{
+    let saved = install(io, env);
+    let reply = pinned!("exec");
+    if let Err(_) = reply {
+        if let Some(previous) = saved {
+            io.write_environ(previous);
+        }
+    }
+    proof { assert(final(io).trace() =~= old(io).trace() + attempt(
+        program@, argv@, old(io).directory(), old(io).environ(), env, reply)); }
+    reply
+}
+
+// The child can run a strict prefix of these phases. A returning failure
+// preserves earlier effects and never starts a later phase.
+spec fn staged(t: Seq<Effect>, cwd: Option<&[u8]>, hooks: usize, result: Result<(),i32>) -> bool {
+    let n = if cwd is Some { 2int } else { 1int };
+    &&& t.len() > 0
+    &&& match t[0] {
+        Effect::BeforeDirectory(Err(e)) => t.len() == 1 && result == Err(e),
+        Effect::BeforeDirectory(Ok(())) => match cwd {
+            Some(path) => t.len() > 1 && match t[1] {
+                Effect::ChangeDirectory(p,Err(e)) => p == path@ && t.len() == 2 && result == Err(e),
+                Effect::ChangeDirectory(p,Ok(_)) => p == path@ && after_cwd(t.skip(n),hooks,result),
+                _ => false,
+            },
+            None => after_cwd(t.skip(n),hooks,result),
+        },
+        _ => false,
+    }
+}
+
+spec fn after_cwd(t: Seq<Effect>, hooks: usize, result: Result<(),i32>) -> bool {
+    &&& t.len() > 0
+    &&& match t[0] {
+        Effect::BeforeHooks(Err(e)) => t.len() == 1 && result == Err(e),
+        Effect::BeforeHooks(Ok(())) =>
+            if t.len() <= hooks + 1 {
+                result is Err && hook_run(t.skip(1),hooks,result)
+            } else {
+                hook_run(t.subrange(1,1 + hooks as int),hooks,Ok(()))
+                && exists|i: int| 1 + hooks <= i < t.len() && is_exec(#[trigger] t[i], result)
+            },
+        _ => false,
+    }
+}
+
+spec fn is_exec(event: Effect, result: Result<(),i32>) -> bool {
+    event matches Effect::Exec(_, _, _, _, reply) && reply == result
+}
+
+proof fn join_stages(prefix: Seq<Effect>, steps: Seq<Effect>, tail: Seq<Effect>,
+    cwd: Option<&[u8]>, hooks: usize, result: Result<(),i32>)
+    requires
+        prefix.len() == if cwd is Some { 3nat } else { 2nat },
+        prefix[0] == Effect::BeforeDirectory(Ok(())),
+        prefix.last() == Effect::BeforeHooks(Ok(())),
+        cwd matches Some(path) ==> (prefix[1] matches
+            Effect::ChangeDirectory(p,Ok(_)) && p == path@),
+        if tail.len() == 0 {
+            result is Err && hook_run(steps,hooks,result)
+        } else {
+            hook_run(steps,hooks,Ok(())) &&
+                exists|i: int| 0 <= i < tail.len() && is_exec(#[trigger] tail[i], result)
+        },
+    ensures staged(prefix + steps + tail,cwd,hooks,result),
+{
+    let n = prefix.len() - 1;
+    let events = (prefix + steps + tail).skip(n);
+    let combined = prefix + steps + tail;
+    assert(events =~= seq![prefix.last()] + steps + tail);
+    if tail.len() == 0 {
+        assert(events.skip(1) =~= steps);
+    } else {
+        assert(events.subrange(1,1 + hooks as int) =~= steps);
+        let i = choose|i: int| 0 <= i < tail.len() && is_exec(#[trigger] tail[i], result);
+        assert(events[i + hooks as int + 1] == tail[i]);
+    }
+}
+
+fn child<C: Child>(io: &mut C, cwd: Option<&[u8]>, hooks: usize,
+    program: &[u8], argv: &[Bytes], env: Option<usize>) -> (r: Result<(),i32>)
+    requires cwd matches Some(path) ==> !nul(path@),
+    ensures old(io).trace().is_prefix_of(final(io).trace()),
+        staged(final(io).trace().skip(old(io).trace().len() as int),cwd,hooks,r),
+{
+    let ghost start = io.trace();
+    pinned!("child")
+}
+
+}

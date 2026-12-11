@@ -108,6 +108,8 @@ fn main() -> ExitCode {
                     tool_wrapper::process::WaitStatus(raw),
                 ))
             }
+            b"read-supervised-environment" => read_supervised_environment(&path),
+            b"supervised-environment" => supervised_environment(&path, &args.next().unwrap()),
             b"elf-edit" => {
                 use std::io::{Seek, SeekFrom};
 
@@ -801,5 +803,103 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
     assert_eq!(tool.forward(), 127);
     assert_eq!(flags(2), -1);
     assert_eq!(flags(fd), libc::FD_CLOEXEC);
+    Ok(0)
+}
+
+fn read_supervised_environment(expected_directory: &OsStr) -> io::Result<i32> {
+    use std::io::Write;
+
+    unsafe extern "C" {
+        static environ: *const *const std::ffi::c_char;
+    }
+    assert_eq!(std::env::current_dir()?.as_os_str(), expected_directory);
+    let mut output = io::stdout().lock();
+    // SAFETY: This isolated command reads the live, NUL-terminated
+    // environment vector before any thread can change its entries.
+    unsafe {
+        let mut row = environ;
+        while !(*row).is_null() {
+            output.write_all(std::ffi::CStr::from_ptr(*row).to_bytes())?;
+            output.write_all(b"\0")?;
+            row = row.add(1);
+        }
+    }
+    Ok(0)
+}
+
+fn supervised_environment(directory: &OsStr, mode: &OsStr) -> io::Result<i32> {
+    let parent_directory = std::env::current_dir()?;
+    let parent_environment = std::env::var_os("Z");
+    let mut command = Command::new("./probe");
+    command
+        .current_dir(directory)
+        .args([OsStr::new("read-supervised-environment"), directory]);
+    match mode.as_bytes() {
+        b"replace" => {
+            command
+                .env_remove("Z")
+                .env("B", OsStr::from_bytes(b"later\0overwritten"))
+                .env("B", "set");
+        }
+        b"clear" => {
+            command
+                .env("B", OsStr::from_bytes(b"later\0cleared"))
+                .env_clear();
+        }
+        b"bad-env" => {
+            command.env("B", OsStr::from_bytes(b"final\0bad"));
+        }
+        b"sticky-cwd" => {
+            command
+                .current_dir(OsStr::from_bytes(b"bad\0cwd"))
+                .current_dir(directory);
+        }
+        b"missing-cwd" => {
+            command.current_dir("tool-wrapper-absent-cwd");
+        }
+        b"inherit" | b"hook-error" => {}
+        _ => unreachable!(),
+    }
+
+    let hook_error = mode == "hook-error";
+    // SAFETY: The hook observes a child path and the inherited environment
+    // using async-signal-safe operations. It takes no locks and allocates no
+    // storage. The environment read uses the already fixed fork snapshot.
+    unsafe {
+        command.pre_exec(move || {
+            unsafe extern "C" {
+                static environ: *const *const std::ffi::c_char;
+            }
+            // Inspect the first raw entry so this check also works with
+            // duplicate keys. A replacement is installed only after hooks.
+            if libc::access(c"./probe".as_ptr(), libc::F_OK) != 0
+                || environ.is_null()
+                || (*environ).is_null()
+                || std::ffi::CStr::from_ptr(*environ) != c"Z=first"
+            {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            if hook_error {
+                return Err(io::Error::from_raw_os_error(libc::EACCES));
+            }
+            Ok(())
+        });
+    }
+    let outcome = Tool::run_command(command, None).outcome;
+    assert_eq!(std::env::current_dir()?, parent_directory);
+    assert_eq!(std::env::var_os("Z"), parent_environment);
+    match (mode.as_bytes(), outcome) {
+        (b"bad-env" | b"sticky-cwd", RunOutcome::LaunchFailed(error)) => {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        (b"missing-cwd", RunOutcome::LaunchFailed(error)) => {
+            assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+        }
+        (b"hook-error", RunOutcome::LaunchFailed(error)) => {
+            assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+        }
+        (b"inherit" | b"replace" | b"clear", RunOutcome::Exited(status)) => assert_eq!(status.0, 0),
+        (_, result) => panic!("unexpected supervised environment result {result:?} for {mode:?}"),
+    }
     Ok(0)
 }

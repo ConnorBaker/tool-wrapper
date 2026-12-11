@@ -897,8 +897,10 @@ impl signals::StopIo for LinuxStop {
     }
 }
 
-/// Return the exit code or reset, unblock, and re-raise the terminating
-/// signal in the wrapper process. Run this after releasing resources.
+/// Return the exit code or attempt to propagate the terminating signal on
+/// the calling thread. A returning attempt yields `128 + signal`. If libc
+/// rejects the signal for the unblock mask, the attempt ends before raising.
+/// Run this after releasing resources.
 #[must_use = "if no signal terminates the wrapper, exit with this status"]
 pub fn exit_status(status: WaitStatus) -> i32 {
     completion::propagate(&mut LinuxExit, status)

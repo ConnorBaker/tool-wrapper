@@ -23,8 +23,11 @@ mod native_metadata;
 
 #[verus_verify]
 mod command_runtime;
+
 #[verus_verify]
 mod library_entry;
+#[verus_verify]
+mod supervised_command;
 
 #[verus_verify]
 mod startup_path;

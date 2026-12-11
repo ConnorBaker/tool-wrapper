@@ -473,6 +473,14 @@ returning CLI projects that report to a diagnostic, an error, a signal, or
 an exit code.
 [Run report](../src/process/launch.rs) · [Restoration](../src/process/signals.rs) · [Composition](../proof/lib.rs)
 
+The standard Unix status view preserves all 32 bits of the wait word in
+both directions, including for values constructed by a caller. Formatting
+a cleanup observation attempts one diagnostic. A reaped child supplies its
+full wait word to the Unix status formatter. Lost ownership supplies a
+literal diagnostic. A failed probe, kill or wait selects that operation's
+text and supplies its original error. The formatter's returned result is
+the result of the attempt.
+
 Each successful spawn introduces one direct child. Supervision and any
 cleanup share that child's identity until the last wait that can release
 it. A group send addresses the membership at the time of the send.
