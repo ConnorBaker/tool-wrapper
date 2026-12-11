@@ -78,21 +78,25 @@ verus! {
 
 proof_trait! {
     pub(crate) trait ExitIo {
-        spec { spec fn phase(&self) -> ExitPhase; }
+        spec {
+            spec fn phase(&self) -> ExitPhase;
+            spec fn step(&self, before: &Self) -> bool;
+        }
 
         fn reset(&mut self, signal: i32) -> (_result: ()) {
             requires 1 <= signal < 127, old(self).phase() is Ready,
-            ensures final(self).phase() == ExitPhase::Reset(signal),
+            ensures final(self).phase() == ExitPhase::Reset(signal), final(self).step(old(self)),
         }
 
         fn unblock(&mut self, signal: i32) -> (admitted: bool) {
             requires 1 <= signal < 127, old(self).phase() == ExitPhase::Reset(signal),
             ensures final(self).phase() == if admitted { ExitPhase::Unblocked(signal) } else { ExitPhase::Refused(signal) },
+                final(self).step(old(self)),
         }
 
         fn raise(&mut self, signal: i32) -> (_result: ()) {
             requires 1 <= signal < 127, old(self).phase() == ExitPhase::Unblocked(signal),
-            ensures final(self).phase() == ExitPhase::Raised(signal),
+            ensures final(self).phase() == ExitPhase::Raised(signal), final(self).step(old(self)),
         }
     }
 }
@@ -112,19 +116,39 @@ verus! {
             _ => phase is Ready,
         }
     }
+
+    pub(super) open spec fn signal_path<I: ExitIo>(before: &I, reset: &I, mask: &I, after: &I, n: i32) -> bool {
+        &&& reset.phase() == ExitPhase::Reset(n) && reset.step(before)
+        &&& mask.step(reset)
+        &&& (mask.phase() == ExitPhase::Refused(n) && *mask == *after
+            || mask.phase() == ExitPhase::Unblocked(n) && after.phase() == ExitPhase::Raised(n) && after.step(mask))
+    }
+
+    pub(super) open spec fn exit_path<I: ExitIo>(status: WaitStatus, before: &I, after: &I) -> bool {
+        match status.cause() {
+            Termination::Signal(n) => exists|reset: I, mask: I| signal_path(before,&reset,&mask,after,n),
+            _ => *before == *after,
+        }
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).phase() is Ready,
-    ensures exit_phase(status, final(io).phase()), result == returning_code(status),
+    ensures exit_phase(status, final(io).phase()), exit_path(status,old(io),final(io)),
+        result == returning_code(status),
 ))]
 pub(super) fn propagate<I: ExitIo>(io: &mut I, status: WaitStatus) -> i32 {
     match status.termination() {
         Termination::Signal(signal) => {
+            proof_decl! { let ghost beginning = *io; }
             io.reset(signal);
-            if io.unblock(signal) {
+            proof_decl! { let ghost reset = *io; }
+            let admitted = io.unblock(signal);
+            proof_decl! { let ghost mask = *io; }
+            if admitted {
                 io.raise(signal);
             }
+            proof! { assert(signal_path(&beginning,&reset,&mask,io,signal)); }
             128 + signal
         }
         Termination::Code(code) => i32::from(code),

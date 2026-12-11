@@ -1966,9 +1966,15 @@ number. Admission rejection leaves the mask and raise untouched. A failed
 mask application after admission can still be followed by raise. Native
 strace distinguishes default-ignored delivery, invalid or reserved fallback,
 and default termination at unblocking versus at the subsequent raise.
+The extracted GNU and musl disposition wrappers share a checked reset path.
+For `SIGABRT`, both temporarily block signals, acquire the libc abort lock,
+install the disposition, release the lock and restore the original mask.
 The source-linked raise checks the calling thread identity and musl's
-save/restore mask. Linux provides the effects of the selected signal and
-job-control eligibility on each reached syscall. Arbitrary signal handlers,
+save/restore mask. The returning completion path retains the exact transition
+relation from the caller's initial selected-signal state. Linux provides the
+effects of the selected signal and job-control eligibility on each reached
+syscall. The native check observes the extra `SIGABRT` block and restore on
+both libcs. Arbitrary signal handlers,
 concurrent disposition changes and a final TLS errno remain outside the
 returning wrapper contract. [Native signal model](../proof/native_exit_signal.rs) ·
 [Boundary law](./io-model.md#process-effects) · [Linux observations](../nix/tests/process_lifecycle.py)

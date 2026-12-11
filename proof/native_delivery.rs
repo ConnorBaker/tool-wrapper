@@ -151,7 +151,7 @@ verus! {
         1 <= number <= 64 && number != 32 && number != 33 && (libc is Gnu || number != 34)
     }
 
-    fn musl_reserved(number: i32) -> (r: bool)
+    pub(super) fn musl_reserved(number: i32) -> (r: bool)
         requires 1 <= number < 127,
         ensures r == (32 <= number <= 34),
     {

@@ -452,8 +452,11 @@ until it exits.
 ### Deriving process completion
 
 A returned signal status requests reproduction in the calling process. The
-wrapper first attempts to set that signal's default disposition. If its libc
-admits the number to a singleton signal set, the wrapper attempts to unblock
+wrapper first attempts to set that signal's default disposition. Both pinned
+libcs temporarily block signals around changing `SIGABRT` and restore the
+calling thread's original mask before returning from that attempt. An eligible
+pending `SIGABRT` may already terminate at that point. If its libc admits the
+number to a singleton signal set, the wrapper attempts to unblock
 that set in the calling thread and raise that signal in the same thread. A
 mask application failure is independent of admission and the raise is still
 attempted. If libc rejects the number, the numeric fallback is returned

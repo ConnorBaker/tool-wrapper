@@ -96,7 +96,14 @@ fn sparse_reads_return_the_requested_file_bytes() {
             || (offset >= base && end <= u128::from(base) + 60)
             || (offset >= base + 64 && end <= u128::from(base) + 124)
             || offset >= base + 128);
-    let observed = index::read_snapshot(size, &magic, &headers, &table, offset, len);
+    let observed = index::read_snapshot(
+        size,
+        &magic,
+        &headers,
+        (table.start, &table.bytes),
+        offset,
+        len,
+    );
     assert_eq!(observed.is_some(), expected);
     if let Some(bytes) = observed {
         assert_eq!(bytes.len() as u64, len);

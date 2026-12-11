@@ -71,11 +71,14 @@ pub(super) trait Kernel: StateView {
     fn gettid(&self) -> (r: i32) ensures r == self.tid();
     fn thread_tid(&self) -> (r: i32) ensures r == self.tid();
 
-    fn reset(&mut self, number: i32, handler: usize) -> (r: bool)
-        requires handler == 0, 1 <= number < 127,
+    fn rt_sigaction(&mut self, number: i32, handler: usize, with_old: bool) -> (r: bool)
+        requires handler == 0, with_old, abi::admitted(old(self).libc(),number),
         ensures fixed(old(self),final(self)), final(self).observations() == old(self).observations(),
-            r ==> abi::admitted(old(self).libc(),number) && !immutable(number),
+            r ==> !immutable(number),
             final(self).state(number) == reset_state(old(self).state(number),number,r);
+
+    fn abort_lock(&mut self) ensures unchanged(old(self),final(self),SIGABRT);
+    fn abort_unlock(&mut self) ensures unchanged(old(self),final(self),SIGABRT);
 
     fn unblock(&mut self, how: i32, only: &Mask, no_output: bool, Ghost(number): Ghost<i32>) -> (r: bool)
         requires how == 1, no_output, only.members() == ISet::<i32>::empty().insert(number),
@@ -84,14 +87,14 @@ pub(super) trait Kernel: StateView {
 
     fn tgkill(&mut self, pid: i32, tid: i32, number: i32) -> (r: Result<(), i32>)
         requires pid == old(self).pid(), tid == old(self).tid(), abi::admitted(old(self).libc(),number),
-        ensures fixed(old(self),final(self)), sends(old(self),final(self),number,r);
+        ensures fixed(old(self),final(self)), sends(old(self),final(self),number,r is Ok);
 
     fn tkill(&mut self, tid: i32, number: i32) -> (r: Result<(), i32>)
         requires tid == old(self).tid(), abi::admitted(old(self).libc(),number),
-        ensures fixed(old(self),final(self)), sends(old(self),final(self),number,r);
+        ensures fixed(old(self),final(self)), sends(old(self),final(self),number,r is Ok);
 
-    fn block_app(&mut self, set: u64, Ghost(number): Ghost<i32>) -> (saved: Mask)
-        requires set == APP_MASK,
+    fn block_signals(&mut self, how: i32, set: u64, Ghost(number): Ghost<i32>) -> (saved: Mask)
+        requires how == SIG_BLOCK, set == APP_MASK || set == u64::MAX,
         ensures fixed(old(self),final(self)), saved.members() == old(self).state(number).blocked,
             final(self).observations() == old(self).observations(),
             final(self).state(number) == (State {
@@ -99,13 +102,18 @@ pub(super) trait Kernel: StateView {
                 ..old(self).state(number)
             });
 
-    fn restore_mask(&mut self, set: Mask, Ghost(number): Ghost<i32>)
+    fn restore_mask(&mut self, how: i32, set: Mask, Ghost(number): Ghost<i32>)
+        requires how == SIG_SETMASK,
         ensures fixed(old(self),final(self)), changes_mask(old(self),final(self),number,set.members());
 }
 
 pub(super) open spec fn fixed<K: StateView + ?Sized>(before: &K, after: &K) -> bool {
     before.pid() == after.pid() && before.tid() == after.tid()
         && before.libc() == after.libc() && before.job_control() == after.job_control()
+}
+
+pub(super) open spec fn unchanged<K: StateView + ?Sized>(before: &K, after: &K, n: i32) -> bool {
+    fixed(before,after) && before.state(n) == after.state(n) && before.observations() == after.observations()
 }
 
 pub(super) open spec fn can_return(observation: Observation, resumed: bool) -> bool {
@@ -119,17 +127,55 @@ pub(super) open spec fn changes_mask<K: StateView + ?Sized>(before: &K, after: &
     &&& can_return(event.1, after.resumed())
 }
 
-pub(super) open spec fn sends<K: StateView + ?Sized>(before: &K, after: &K, n: i32, r: Result<(), i32>) -> bool {
-    let step = if r is Ok { settled(State { pending: true, ..before.state(n) },n,before.job_control()) }
-        else { (before.state(n),Observation::None) };
+pub(super) open spec fn sends<K: StateView + ?Sized>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
+    let step = send(before.state(n),n,before.job_control(),succeeded);
     &&& after.state(n) == step.0
     &&& after.observations() == before.observations().push(step.1)
     &&& can_return(step.1, after.resumed())
 }
 
+pub(super) open spec fn send(state: State, n: i32, job_control: bool, succeeded: bool) -> (State, Observation) {
+    if succeeded { settled(State { pending: true, ..state },n,job_control) }
+    else { (state,Observation::None) }
+}
+
 pub(super) open spec fn returning_unblock<K: StateView>(before: &K, after: &K, n: i32) -> bool {
     let blocked = before.state(n).blocked;
     changes_mask(before,after,n,blocked.remove(n)) || changes_mask(before,after,n,blocked)
+}
+
+pub(super) open spec fn reset_effect<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
+    let state = before.state(n);
+    let updated = reset_state(state,n,succeeded);
+    &&& fixed(before,after)
+    &&& (succeeded ==> abi::admitted(before.libc(),n) && !immutable(n))
+    &&& if n == SIGABRT {
+        let (value,event) = settled(updated,n,before.job_control());
+        after.state(n) == value && after.observations() == before.observations().push(event)
+            && can_return(event,after.resumed())
+    } else {
+        after.state(n) == updated && before.observations() == after.observations()
+    }
+}
+
+fn protected_sigaction<K: Kernel>(io: &mut K, number: i32, selected: usize, with_old: bool) -> (r: bool)
+    requires abi::admitted(old(io).libc(),number), selected == 0, with_old,
+    ensures reset_effect(old(io),final(io),number,r),
+{ include!(concat!(env!("NATIVE_DELIVERY"), "/protected-sigaction.rs")) }
+
+fn musl_sigaction<K: Kernel>(io: &mut K, number: i32, selected: usize, with_old: bool) -> (r: bool)
+    requires old(io).libc() is Musl, 1 <= number < 127, selected == 0, with_old,
+    ensures reset_effect(old(io),final(io),number,r),
+{ include!(concat!(env!("NATIVE_DELIVERY"), "/musl-sigaction.rs")) }
+
+fn reset<K: Kernel>(io: &mut K, number: i32, handler: usize) -> (r: bool)
+    requires handler == 0, 1 <= number < 127,
+    ensures reset_effect(old(io),final(io),number,r),
+{
+    match io.target() {
+        Libc::Gnu => { include!(concat!(env!("NATIVE_DELIVERY"), "/gnu-reset.rs")) },
+        Libc::Musl => include!(concat!(env!("NATIVE_DELIVERY"), "/musl-reset.rs")),
+    }
 }
 
 // On success the selected pending signal has to be considered at the
@@ -141,14 +187,24 @@ pub(super) proof fn terminal_at_unblock<K: StateView>(before: &K, after: &K, n: 
 
 fn gnu_raise<K: Kernel>(io: &mut K, number: i32) -> (r: Result<(), i32>)
     requires old(io).libc() is Gnu, abi::admitted(old(io).libc(),number),
-    ensures fixed(old(io),final(io)), sends(old(io),final(io),number,r),
+    ensures fixed(old(io),final(io)), sends(old(io),final(io),number,r is Ok),
 { include!(concat!(env!("NATIVE_DELIVERY"), "/gnu-raise.rs")) }
+
+pub(super) open spec fn musl_sends<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
+    let initial = before.state(n);
+    let start = State { blocked: blockable(initial.blocked.union((Mask { word: APP_MASK }).members())), ..initial };
+    let (pending, sent) = send(start,n,before.job_control(),succeeded);
+    let (settled, restored) = settled(State { blocked: initial.blocked, ..pending },n,before.job_control());
+    &&& after.state(n) == settled
+    &&& after.observations() == before.observations().push(sent).push(restored)
+}
 
 fn musl_raise<K: Kernel>(io: &mut K, number: i32) -> (r: Result<(), i32>)
     requires old(io).libc() is Musl, abi::admitted(old(io).libc(),number),
     ensures fixed(old(io),final(io)), final(io).state(number).blocked == old(io).state(number).blocked,
         final(io).state(number).disposition == old(io).state(number).disposition,
         final(io).observations().len() == old(io).observations().len() + 2,
+        musl_sends(old(io),final(io),number,r is Ok),
         !old(io).state(number).blocked.contains(number) ==> !final(io).state(number).pending,
         r is Ok && !old(io).state(number).blocked.contains(number) ==>
             !(action(old(io).state(number),number,old(io).job_control()) is Terminated),
@@ -183,9 +239,23 @@ impl<K: Kernel> ExitIo for Exit<K> {
         }
     }
 
+    closed spec fn step(&self, before: &Self) -> bool {
+        let a = &before.native;
+        let b = &self.native;
+        match self.phase() {
+            ExitPhase::Ready => false,
+            ExitPhase::Reset(n) => reset_effect(a,b,n,false) || reset_effect(a,b,n,true),
+            ExitPhase::Refused(n) => !abi::admitted(a.libc(),n) && unchanged(a,b,n),
+            ExitPhase::Unblocked(n) => abi::admitted(a.libc(),n) && fixed(a,b) && returning_unblock(a,b,n),
+            ExitPhase::Raised(n) => raise_effect(a,b,n,false) || raise_effect(a,b,n,true),
+        }
+    }
+
     fn reset(&mut self, signal: i32) {
-        include!(concat!(env!("NATIVE_DELIVERY"), "/exit-reset.rs"));
+        let r = include!(concat!(env!("NATIVE_DELIVERY"), "/exit-reset.rs"));
         self.stage = Ghost(ExitPhase::Reset(signal));
+        assert(reset_effect(&old(self).native,&self.native,signal,r));
+        assert(self.step(old(self)));
     }
 
     fn unblock(&mut self, signal: i32) -> (admitted: bool) {
@@ -195,25 +265,31 @@ impl<K: Kernel> ExitIo for Exit<K> {
     }
 
     fn raise(&mut self, signal: i32) {
-        include!(concat!(env!("NATIVE_DELIVERY"), "/exit-raise.rs"));
+        let r = include!(concat!(env!("NATIVE_DELIVERY"), "/exit-raise.rs"));
         self.stage = Ghost(ExitPhase::Raised(signal));
+        assert(raise_effect(&old(self).native,&self.native,signal,r is Ok));
+        assert(self.step(old(self)));
     }
 }
 
-fn raise<K: Kernel>(io: &mut K, signal: i32)
+pub(super) open spec fn raise_effect<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
+    &&& fixed(before,after)
+    &&& if before.libc() is Gnu { sends(before,after,n,succeeded) } else { musl_sends(before,after,n,succeeded) }
+}
+
+fn raise<K: Kernel>(io: &mut K, signal: i32) -> (r: Result<(),i32>)
     requires abi::admitted(old(io).libc(),signal),
-    ensures fixed(old(io),final(io)), final(io).state(signal).blocked == old(io).state(signal).blocked,
-        final(io).state(signal).disposition == old(io).state(signal).disposition,
+    ensures raise_effect(old(io),final(io),signal,r is Ok),
 {
     match io.target() {
-        Libc::Gnu => { let _ = gnu_raise(io,signal); }
-        Libc::Musl => { let _ = musl_raise(io,signal); }
+        Libc::Gnu => gnu_raise(io,signal),
+        Libc::Musl => musl_raise(io,signal),
     }
 }
 
 pub(super) fn exit_status<K: Kernel>(io: &mut Exit<K>, status: WaitStatus) -> (r: i32)
     requires old(io).phase() is Ready,
-    ensures completion::exit_phase(status, final(io).phase()),
+    ensures completion::exit_phase(status, final(io).phase()), completion::exit_path(status,old(io),final(io)),
         r == completion::returning_code(status), 0 <= r <= 255,
 {
     let low = status.0 as u8;

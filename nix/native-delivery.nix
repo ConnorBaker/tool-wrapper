@@ -45,8 +45,8 @@ runCommand "linux-native-delivery" { } ''
     {
       echo 'verus_exec_expr!({'
       awk -v start="^    fn $1[(]" '$0 ~ start,/^    }/' "$TMPDIR/exit" | sed '1d;$d' | sed \
-        -e 's/unsafe { libc::signal(signal, libc::SIG_DFL) }/self.native.reset(signal, 0)/' \
-        -e 's/unsafe { libc::raise(signal) }/raise(\&mut self.native, signal)/' \
+        -e 's/unsafe { libc::signal(signal, libc::SIG_DFL) };/reset(\&mut self.native, signal, 0)/' \
+        -e 's/unsafe { libc::raise(signal) };/raise(\&mut self.native, signal)/' \
         -e '/^        unsafe {$/d; /^        }$/d' \
         -e 's/std::mem::zeroed()/Mask { word: 0 }/' \
         -e 's/libc::sigemptyset(\&raw mut only)/abi::sigemptyset(self.native.target(), \&mut only)/' \
@@ -97,7 +97,7 @@ runCommand "linux-native-delivery" { } ''
     '*/sysdeps/unix/sysv/linux/bits/types/__sigset_t.h' \
     '*/sysdeps/unix/sysv/linux/internal-signals.h' \
     '*/sysdeps/unix/sysv/linux/bits/signum-arch.h' '*/bits/signum-generic.h' \
-    '*/sysdeps/posix/raise.c' '*/sysdeps/posix/signal.c' '*/nptl/pthread_kill.c' \
+    '*/sysdeps/posix/raise.c' '*/sysdeps/posix/signal.c' '*/signal/sigaction.c' '*/stdlib/abort.c' '*/nptl/pthread_kill.c' \
     '*/nptl/pthread_sigmask.c' '*/sysdeps/unix/sysv/linux/libc_sigaction.c' \
     '*/sysdeps/unix/sysv/linux/sigprocmask.c'
   sha256sum --check <<'HASHES'
@@ -108,6 +108,8 @@ runCommand "linux-native-delivery" { } ''
   5e328843535217693bbe8b1e2fa3c393cb20cf637b49e0d3ace21b10ab7e261e  sysdeps/unix/sysv/linux/internal-signals.h
   a369d13c5ba9c9a1ce656000a58b2aed5938bc61a788136403a5abb59a701c65  sysdeps/posix/raise.c
   7df7f49233a79f0641dc98fa275b3992c173935f77311247ddfb01d9d2065d99  sysdeps/posix/signal.c
+  7a3cf99d4ba2ee55f2283776e235b02f0d4ad5c8381df2842eca26de52b58932  signal/sigaction.c
+  3211db61097ae3554efc786ece2b3880dee828e80cd076cd9e73034c5dbc6770  stdlib/abort.c
   080fa719751e59adc721fcb50c0fabe6668b502cc1376cb39cc954638c895480  nptl/pthread_kill.c
   e8579f9874a86e0e7c7c6f681a469ebdc2bc49c964fc7eed487af5ec66e6573d  nptl/pthread_sigmask.c
   b2e1759382088711247dfd2e672531a540a26f962318c080593a124ea8417dbe  sysdeps/unix/sysv/linux/libc_sigaction.c
@@ -116,6 +118,33 @@ runCommand "linux-native-delivery" { } ''
   grep -Fq '__pthread_kill (__pthread_self (), sig)' sysdeps/posix/raise.c
   grep -Fq 'if (pd == THREAD_SELF)' nptl/pthread_kill.c
   block() { echo 'verus_exec_expr!({'; cat; echo '})'; }
+  grep -Fxq 'weak_alias (__bsd_signal, signal)' sysdeps/posix/signal.c
+  grep -Fq 'kact.k_sa_handler = act->sa_handler;' sysdeps/unix/sysv/linux/libc_sigaction.c
+  sed -n '34,35p;41p;45p' sysdeps/posix/signal.c | sed \
+    -e 's/if (handler == SIG_ERR || sig < 1 || sig >= NSIG/if handler == usize::MAX || number < 1 || number >= 65/' \
+    -e 's/|| is_internal_signal (sig))/|| matches!(number, 32 | 33) { return false; }/' \
+    -e 's/act.sa_handler = handler;/let selected = handler;/' \
+    -e 's/if (__sigaction (sig, \&act, \&oact) < 0)/protected_sigaction(io, number, selected, true)/' | block > "$out/gnu-reset.rs"
+  grep -Fq 'if (sig <= 0 || sig >= NSIG || is_internal_signal (sig))' signal/sigaction.c
+  grep -Fq 'INTERNAL_SYSCALL_CALL (rt_sigprocmask, SIG_BLOCK, &sigall_set, oset,' sysdeps/unix/sysv/linux/internal-signals.h
+  grep -Fq 'INTERNAL_SYSCALL_CALL (rt_sigprocmask, SIG_SETMASK, set, NULL,' sysdeps/unix/sysv/linux/internal-signals.h
+  grep -Fq '.__val = {[0 ...  __NSIG_WORDS-1 ] =  -1 }' sysdeps/unix/sysv/linux/internal-signals.h
+  protected_action() {
+    { echo 'let mut set = Mask { word: 0 };'; cat; } | sed \
+      -e 's/if (sig == SIGABRT) {/if number == SIGABRT {/' \
+      -e 's/__block_all_sigs(\&set);/set = io.block_signals(SIG_BLOCK, u64::MAX, Ghost(number));/' \
+      -e 's/UNLOCK(__abort_lock);/io.abort_unlock();/' \
+      -e 's/LOCK(__abort_lock);/io.abort_lock();/' \
+      -e 's/int r = __libc_sigaction *(sig, \(act, oact\|sa, old\));/let r = io.rt_sigaction(number, selected, with_old);/' \
+      -e 's/__restore_sigs(\&set);/io.restore_mask(SIG_SETMASK, set, Ghost(number));/' \
+      -e 's/return r;/r/' -e '/^$/d' | block
+  }
+  sed -n '36,44p' signal/sigaction.c | sed \
+    -e 's/if (sig == SIGABRT)$/if (sig == SIGABRT) {/' \
+    -e 's/.*__abort_lock_wrlock.*/__block_all_sigs(\&set);\nLOCK(__abort_lock);\n}/' \
+    -e 's/.*__abort_lock_unlock.*/UNLOCK(__abort_lock);\n__restore_sigs(\&set);\n}/' | protected_action > "$out/protected-sigaction.rs"
+  test "$(sed -n '62,63p;69,70p' stdlib/abort.c | xargs)" = \
+    'internal_signal_block_all (set); __libc_rwlock_wrlock (lock); __libc_rwlock_unlock (lock); internal_signal_restore_set (set);'
   sed -n '42,44p' nptl/pthread_kill.c | sed \
     -e 's/pid_t tid = INTERNAL_SYSCALL_CALL (gettid);/let tid = io.gettid();/' \
     -e 's/int ret = INTERNAL_SYSCALL_CALL (tgkill, __getpid (), tid, signo);/let pid = io.getpid(); let ret = io.tgkill(pid, tid, number);/' \
@@ -154,12 +183,24 @@ runCommand "linux-native-delivery" { } ''
     a08decb52c73a8e01d47f1ff8afd9c18e7ac942a66037aba5402e5daa387b079  src/thread/pthread_sigmask.c
   HASHES
     grep -Fq '__syscall(SYS_rt_sigprocmask, SIG_BLOCK, &app_mask, set, _NSIG/8)' src/signal/block.c
+    grep -Fq '__syscall(SYS_rt_sigprocmask, SIG_BLOCK, &all_mask, set, _NSIG/8)' src/signal/block.c
     grep -Fq '__syscall(SYS_rt_sigprocmask, SIG_SETMASK, set, 0, _NSIG/8)' src/signal/block.c
+    test "$(sed -n '11p' src/signal/block.c)" = "$(printf '\t-1UL')"
+    grep -Fq 'ksa.handler = sa->sa_handler;' src/signal/sigaction.c
+    grep -Fq 'if ((uintptr_t)sa->sa_handler > 1UL)' src/signal/sigaction.c
+    sed -n '6,7p' src/signal/signal.c | sed \
+      -e 's/struct sigaction sa_old, sa = { .sa_handler = func, .sa_flags = SA_RESTART };/let selected = handler;/' \
+      -e 's/if (__sigaction(sig, \&sa, \&sa_old) < 0)/musl_sigaction(io, number, selected, true)/' | block > "$out/musl-reset.rs"
+    sed -n '67p' src/signal/sigaction.c | sed \
+      -e 's/if (sig-32U < 3 || sig-1U >= _NSIG-1) {/if abi::musl_reserved(number) || (number - 1) as u32 >= 64 { return false; }/' \
+      -e '$a protected_sigaction(io, number, selected, with_old)' | block > "$out/musl-sigaction.rs"
+    sed -n '75,84p' src/signal/sigaction.c | protected_action > "$TMPDIR/musl-action"
+    diff -w "$out/protected-sigaction.rs" "$TMPDIR/musl-action"
     sed -n -e '/0xfffffffc7fffffff$/s/^[[:blank:]]*\(.*\)$/\1/p' src/signal/block.c > "$out/musl-app-mask.rs"
     sed -n '9,12p' src/signal/raise.c | sed \
-      -e 's/__block_app_sigs(\&set);/let set = io.block_app(APP_MASK, Ghost(number));/' \
+      -e 's/__block_app_sigs(\&set);/let set = io.block_signals(SIG_BLOCK, APP_MASK, Ghost(number));/' \
       -e 's/int ret = syscall(SYS_tkill, __pthread_self()->tid, sig);/let tid = io.thread_tid(); let ret = io.tkill(tid, number);/' \
-      -e 's/__restore_sigs(\&set);/io.restore_mask(set, Ghost(number));/' \
+      -e 's/__restore_sigs(\&set);/io.restore_mask(SIG_SETMASK, set, Ghost(number));/' \
       -e 's/return ret;/ret/' | block > "$out/musl-raise.rs"
     for arch in aarch64 x86_64; do
       grep -Fxq '#define _NSIG 65' "arch/$arch/bits/signal.h"
@@ -234,7 +275,8 @@ runCommand "linux-native-delivery" { } ''
   for s in $signals; do
     sed -n "s/^pub const SIG$s: u32 = \(.*\);/const SIG$s: i32 = \1;/p" "$abi/general.rs"
   done > "$out/constants.rs"
-  sed -n 's/^pub const SIG_\(BLOCK\|UNBLOCK\): u32 = \(.*\);/const SIG_\1: i32 = \2;/p' "$abi/general.rs" > "$out/mask-operations.rs"
+  sed -n 's/^pub const SIG_\(BLOCK\|UNBLOCK\|SETMASK\): u32 = \(.*\);/pub(super) const SIG_\1: i32 = \2;/p' "$abi/general.rs" > "$out/mask-operations.rs"
+  sed -n 's/^pub const SIGABRT: u32 = \(.*\);/pub(super) const SIGABRT: i32 = \1;/p' "$abi/general.rs" >> "$out/mask-operations.rs"
   cat "$out/mask-operations.rs" >> "$out/constants.rs"
   sed -n 's/^pub const SI_KERNEL: u32 = \(.*\);/const SI_KERNEL: i32 = \1;/p' "$abi/general.rs" >> "$out/constants.rs"
   sed -n 's/^pub const EINTR: u32 = \(.*\);/const EINTR: i32 = \1;/p' "$abi/errno.rs" >> "$out/constants.rs"

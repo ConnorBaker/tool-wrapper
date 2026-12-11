@@ -1008,8 +1008,15 @@ saved action. These cleanup attempts can themselves fail. A failed disposition
 restoration identifies the affected signal and preserves the first earlier
 error, if any. Otherwise the first operation error propagates. A terminal wait status has a separate
 protocol. An exit code returns directly. For a signal death the wrapper
-attempts to reset that signal to its default disposition. Its libc must
-admit the number to a singleton set before applying that set or raising the
+attempts to reset that signal to its default disposition. The pinned libcs
+both request an all-signal block, acquire their abort lock, change the
+`SIGABRT` disposition, release the lock and restore the saved mask. This
+path runs only for `SIGABRT`. Its mask restoration can settle an eligible
+pending occurrence before the wrapper reaches singleton admission.
+Returning internal mask and lock operations are assumed to complete under
+stable ownership. The observation summarizes delivery of the selected
+signal at each reached mask or send boundary. Its libc must admit the number
+to a singleton set before applying that set or raising the
 signal. A raw wait word can name a number from 1 through 126. GNU libc
 rejects 32, 33 and numbers above 64. Musl also rejects 34. In particular,
 musl `raise` can otherwise send one of its reserved signals even when
@@ -1017,7 +1024,7 @@ musl `raise` can otherwise send one of its reserved signals even when
 without a mask application or a raise. An admitted request still reaches
 raise after a returning mask error.
 
-An applied mask removes only the selected number. A blocked occurrence
+The explicit singleton unblock removes only the selected number. A blocked occurrence
 becomes eligible at that step. If it terminates the process before that
 step returns, raise is never reached. GNU libc uses `tgkill` with the
 calling process and thread IDs. Musl temporarily blocks application
