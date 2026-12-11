@@ -67,7 +67,7 @@ pub(super) trait Kernel {
 
 pub(super) fn create<K:Kernel>(kernel:&mut K, target:Target, path:&[u8], mode:u32) -> (r:Result<(),Error>)
     ensures if path@.contains(0) {
-        r == Err(Error::InvalidPath) && final(kernel).history() == old(kernel).history()
+        r == Err(Error::InvalidPath) && *final(kernel) == *old(kernel)
     } else {
         let raw = final(kernel).history().last().2;
         final(kernel).history() == old(kernel).history().push((arguments(target.abi(),mode),path@,raw))

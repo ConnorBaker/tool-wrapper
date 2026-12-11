@@ -4,16 +4,16 @@ use crate::{acquire, cleanup, prepare, stable_id};
 use crate::{cleanup::ScratchRelease, prepare::ScratchFailure};
 
 verus! {
-    type Reason<E>=prepare::ScratchFailure<E>;
+    pub(super) type Reason<E>=prepare::ScratchFailure<E>;
     type Report<E>=cleanup::ScratchRelease<E>;
-    type Record<H,E>=Result<H,Reason<E>>;
-    struct ScratchDirectory<H> {path:Vec<u8>,lease:Option<H>}
-    struct ScratchAcquireError<E> {path:Vec<u8>,reason:Reason<E>}
-    trait Location:acquire::Acquire {
+    pub(super) type Record<H,E>=Result<H,Reason<E>>;
+    pub(super) struct ScratchDirectory<H> {pub(super) path:Vec<u8>,pub(super) lease:Option<H>}
+    pub(super) struct ScratchAcquireError<E> {pub(super) path:Vec<u8>,pub(super) reason:Reason<E>}
+    pub(super) trait Location:acquire::Acquire {
         fn export(&self)->(path:Vec<u8>) ensures path@==self.spelling();
     }
-    const GETEUID: u32 = include!(concat!(env!("RUST_SCRATCH"),"/geteuid_opcode.rs"));
-    trait Credentials {
+    pub(super) const GETEUID: u32 = include!(concat!(env!("RUST_SCRATCH"),"/geteuid_opcode.rs"));
+    pub(super) trait Credentials {
         spec fn effective(&self)->u32;
         fn raw_geteuid(&self,opcode:u32)->(word:u64)
             requires opcode == GETEUID,
@@ -24,8 +24,11 @@ verus! {
         ensures r == uid.effective(),
     {include!(concat!(env!("RUST_SCRATCH"),"/geteuid.rs"))}
 
-    spec fn acquisition<A:Location>(initial:A,after:A,uid:u32,marker:Seq<u8>,raw:Record<A::Handle,A::Error>,
+    pub(super) open spec fn acquisition<A:Location>(initial:A,after:A,uid:u32,marker:Seq<u8>,raw:Record<A::Handle,A::Error>,
         prep:Option<acquire::Preparation<A::Error>>,public:Result<ScratchDirectory<A::Handle>,ScratchAcquireError<A::Error>>)->bool {
+        &&& after.consistent() && after.original()==initial.original()
+        &&& after.candidate() == match raw {Ok(h)=>Some(h),Err(_)=>None}
+        &&& acquire::retained::<A>(initial.descriptors(),after.descriptors(),after.candidate())
         &&& !after.anchored() ==> after.spelling()==initial.spelling()
         &&& match (public,raw) {
             (Ok(dir),Ok(h))=>dir.path@==after.spelling() && dir.lease==Some(h) && after.locked()==Some(h) &&
@@ -39,18 +42,18 @@ verus! {
             (raw matches Err(reason) ==> p.result==Err(reason))
     }
     impl<H> ScratchDirectory<H> {
-        fn acquire_with_marker<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<Option<acquire::Preparation<A::Error>>>,
+        pub(super) fn acquire_with_marker<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<Option<acquire::Preparation<A::Error>>>,
             observed:&mut Ghost<Option<Record<H,A::Error>>>,marker:&[u8])->(r:Result<Self,ScratchAcquireError<A::Error>>)
-            requires old(receipt)@ is None, old(location).candidate() is None, !old(location).anchored(),
+            requires old(receipt)@ is None, old(location).candidate() is None, !old(location).anchored(), old(location).consistent(), old(location).fresh(),
             ensures final(observed)@ matches Some(raw) && acquisition(*old(location),*final(location),uid.effective(),marker@,raw,final(receipt)@,r),
         {
             let result=include!(concat!(env!("RUST_SCRATCH"),"/public_request.rs"));
             proof{*observed=Ghost(Some(result));}
             include!(concat!(env!("RUST_SCRATCH"),"/public_pack.rs"))
         }
-        fn acquire<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<Option<acquire::Preparation<A::Error>>>,
+        pub(super) fn acquire<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<Option<acquire::Preparation<A::Error>>>,
             observed:&mut Ghost<Option<Record<H,A::Error>>>)->(r:Result<Self,ScratchAcquireError<A::Error>>)
-            requires old(receipt)@ is None, old(location).candidate() is None, !old(location).anchored(),
+            requires old(receipt)@ is None, old(location).candidate() is None, !old(location).anchored(), old(location).consistent(), old(location).fresh(),
             ensures final(observed)@ matches Some(raw) && acquisition(*old(location),*final(location),uid.effective(),b".tool-wrapper"@,raw,final(receipt)@,r),
         {include!(concat!(env!("RUST_SCRATCH"),"/public_default.rs"))}
         fn path(&self)->(r:&Vec<u8>) ensures *r==self.path,
@@ -153,7 +156,7 @@ verus! {
 use crate::path_coordinates as coordinates;
 verus! {
     pub(super) struct ScratchPath<K>(pub(super) Vec<u8>,pub(super) K);
-    spec fn anchored<E>(input:Seq<u8>,reads:Seq<Result<Seq<u8>,E>>,after:Vec<u8>,r:Result<(),Reason<E>>)->bool {
+    pub(super) open spec fn anchored<E>(input:Seq<u8>,reads:Seq<Result<Seq<u8>,E>>,after:Vec<u8>,r:Result<(),Reason<E>>)->bool {
         if r==Err(Reason::InvalidDirectoryPath) {
             &&& after@==input && reads.len()==0
             &&& forall|s:int,e:int| #[trigger] acquire::cuts(input,s,e) ==> !prepare::component(input.subrange(s,e))
@@ -167,9 +170,9 @@ verus! {
         }
     }
     impl<K> ScratchPath<K> {
-        fn anchor<I:coordinates::WorkingDirectory>(&mut self,io:&mut I)->(r:Result<(),Reason<I::Error>>)
+        pub(super) fn anchor<I:coordinates::WorkingDirectory>(&mut self,io:&mut I)->(r:Result<(),Reason<I::Error>>)
             requires old(io).observations().len()==0,
-            ensures anchored(old(self).0@,final(io).observations(),final(self).0,r),
+            ensures anchored(old(self).0@,final(io).observations(),final(self).0,r), final(self).1==old(self).1,
         {
             let entry=include!(concat!(env!("RUST_SCRATCH"),"/public_entry.rs"))?;
             let ghost path=self.0@;

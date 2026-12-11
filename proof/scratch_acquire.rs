@@ -3,38 +3,56 @@
 use super::*;
 pub(super) use crate::native_metadata::{Stat, file_identity};
 use crate::public_files::{Utf8, descriptor_path};
-use crate::{acquire, prepare};
+use crate::{acquire, native_fcntl::Target, native_mkdir, prepare};
+use native_mkdir::Error;
 
 verus! {
     const ENOENT:i32 = include!(concat!(env!("RUST_SCRATCH"),"/ENOENT.rs"));
-    const EEXIST:i32 = include!(concat!(env!("RUST_SCRATCH"),"/EEXIST.rs"));
+    pub(in crate::scratch_lease) const EEXIST:i32 = include!(concat!(env!("RUST_SCRATCH"),"/EEXIST.rs"));
     use super::public::ScratchPath;
 
-    type Creation = (Seq<u8>,u32,Result<(),i32>);
-    pub(in crate::scratch_lease) trait MakeDirectory: Linux {
-        spec fn request(&self) -> Creation;
-        fn mkdir(&mut self,path:&[u8],mode:u32)->(r:Result<(),i32>)
-            ensures final(self).request()==(path@,mode,r), final(self).table()==old(self).table(),
-                final(self).closes()==old(self).closes(), final(self).last_open()==old(self).last_open();
+    pub(in crate::scratch_lease) trait MakeDirectory: native_mkdir::Kernel + Sized {
+        spec fn attempts(&self)->nat;
+
+        proof fn progress(before:Self,after:Self)
+            requires after.history().drop_last()==before.history(), after.history().len()==before.history().len()+1,
+                after.history().last().2==0 || after.history().last().2==-(EEXIST as int),
+            ensures after.attempts()<before.attempts();
+
     }
 
-    fn mkdir<K:MakeDirectory>(kernel:&mut K,path:&[u8],mode:u32,created:&mut Ghost<Creation>)->(r:Result<(),i32>)
-        ensures final(created)@==(path@,mode,r), final(kernel).table()==old(kernel).table(),
-            final(kernel).closes()==old(kernel).closes(), final(kernel).last_open()==old(kernel).last_open(),
+    spec fn created<M:MakeDirectory>(after:M,path:Seq<u8>)->Result<(),Error> {
+        if path.contains(0) {Err(Error::InvalidPath)} else {native_mkdir::result(after.history().last().2)}
+    }
+
+    fn mkdir<M:MakeDirectory>(maker:&mut M,target:Target,path:&[u8],mode:u32)->(r:Result<(),Error>)
+        ensures r==created(*final(maker),path@),
+            (r is Ok || r==Err(Error::Os(EEXIST))) ==> final(maker).attempts()<old(maker).attempts(),
+            if path@.contains(0) { *final(maker)==*old(maker) } else {
+                final(maker).history()==old(maker).history().push((native_mkdir::arguments(target.abi(),mode),path@,final(maker).history().last().2))
+            },
     {
-        let result=kernel.mkdir(path,mode);
-        proof { *created=Ghost(kernel.request()); }
+        let result=native_mkdir::create(maker,target,path,mode);
+        proof {
+            if !path@.contains(0) {
+                assert(maker.history().drop_last() =~= old(maker).history());
+                if result is Ok || result==Err(Error::Os(EEXIST)) { M::progress(*old(maker),*maker); }
+            }
+        }
         result
     }
 
-    // mkdir and open observe the same stored path and descriptor table.
-    impl<K:MakeDirectory> ScratchPath<K> {
-        fn open(&mut self,created:&mut Ghost<Creation>)->(r:Result<Option<K::File>,i32>)
-            ensures final(self).0@==old(self).0@,
-                final(created)@.0==old(self).0@, final(created)@.1==0o700,
-                final(self).1.closes()==old(self).1.closes(),
-                match final(created)@.2 {
-                    Err(e) if e!=EEXIST => r==Err(e) && final(self).1.table()==old(self).1.table() &&
+    // Both requests observe the one stored path. The mkdir port records
+    // pathname effects and open owns the descriptor table transition.
+    impl<K:Linux> ScratchPath<K> {
+        fn open<M:MakeDirectory>(&mut self,maker:&mut M,target:Target)->(r:Result<Option<K::File>,Error>)
+            ensures final(self).0==old(self).0, final(self).1.closes()==old(self).1.closes(),
+                r is Ok ==> final(maker).attempts()<old(maker).attempts(),
+                if old(self).0@.contains(0) { *final(maker)==*old(maker) } else {
+                    final(maker).history()==old(maker).history().push((native_mkdir::arguments(target.abi(),0o700),old(self).0@,final(maker).history().last().2))
+                },
+                match created(*final(maker),old(self).0@) {
+                    Err(e) if e!=Error::Os(EEXIST) => r==Err(e) && final(self).1.table()==old(self).1.table() &&
                         final(self).1.last_open()==old(self).1.last_open(),
                     _ => {
                         let last=final(self).1.last_open();
@@ -45,7 +63,7 @@ verus! {
                                 fresh(old(self).1.table(),f) && final(self).1.table()==old(self).1.table().insert(slot,
                                     Descriptor{description:ofd,close_on_exec:true}),
                             (Err(e),Ok(None)) => e==ENOENT && final(self).1.table()==old(self).1.table(),
-                            (Err(e),Err(reported)) => reported==e && e!=ENOENT && e!=EINTR && final(self).1.table()==old(self).1.table(),
+                            (Err(e),Err(Error::Os(reported))) => reported==e && e!=ENOENT && e!=EINTR && final(self).1.table()==old(self).1.table(),
                             _ => false,
                         }
                     }
@@ -57,7 +75,7 @@ verus! {
         fn discard(&mut self,dir:K::File)
             where K::File:Slot
             requires old(self).1.table().contains_key(dir.slot()), old(self).1.table()[dir.slot()].description==dir.description(),
-            ensures final(self).0@==old(self).0@, final(self).1.table()==old(self).1.table().remove(dir.slot()),
+            ensures final(self).0==old(self).0, final(self).1.table()==old(self).1.table().remove(dir.slot()),
                 final(self).1.closes()==old(self).1.closes().push(dir.slot()),
         {
             include!(concat!(env!("RUST_SCRATCH"),"/discard.rs"));
@@ -294,3 +312,197 @@ verus! {
 
 #[path = "scratch_remove.rs"]
 pub(super) mod removal;
+
+verus! {
+    use super::public::{self,Credentials,Reason,ScratchAcquireError,ScratchDirectory};
+    use acquire::Acquire;
+    use prepare::Entries;
+    use crate::path_coordinates::WorkingDirectory;
+
+    trait Blocking {
+        spec fn errno(&self)->i32;
+        spec fn flock_request(&self)->(i32,u32,i32);
+        fn last_os_error(&self)->(r:i32) ensures r==self.errno();
+        fn flock(&mut self,slot:i32,flags:u32)->(r:i32)
+            requires slot>=0, flags==LOCK_EX,
+            ensures r==0 || r==-1, final(self).flock_request()==(slot,flags,r);
+    }
+
+    fn lock_slot<L:Blocking,F:Slot>(kernel:&mut L,dir:&F)->(r:Result<(),i32>)
+        ensures final(kernel).flock_request().0==dir.slot(), final(kernel).flock_request().1==LOCK_EX,
+            r==if final(kernel).flock_request().2==-1 {Err(final(kernel).errno())} else {Ok(())},
+    {
+        include!(concat!(env!("RUST_SCRATCH"),"/blocking_slot.rs"))
+    }
+
+    trait ListingSource: Utf8 {
+        type Listing: prepare::Entries<Error=Error>;
+        fn read(&mut self,path:&[u8],owner:u32,marker:&[u8],Ghost(inode):Ghost<FileIdentity>)
+            ->(r:Result<Self::Listing,Error>)
+            ensures r matches Ok(list) ==> list.failed() is None && list@.context.directory==inode &&
+                list@.context.owner==owner && list@.context.marker_name==marker@ &&
+                list@.selected is None && list@.removals.len()==0;
+    }
+
+    struct Candidate<F> {
+        owner:Option<F>, held:bool,
+        binding:Option<FileIdentity>,
+        checks:Seq<acquire::Check<F,Error>>,
+        contents:prepare::Contents,
+    }
+
+    spec fn latest<F:File>(checks:Seq<acquire::Check<F,Error>>,dir:F)->acquire::Directory
+        decreases checks.len(),
+    {
+        if checks.len()==0 {acquire::Directory{identity:dir.identity(),uid:0,mode:0}} else {
+            match checks.last() {
+                acquire::Check::Status(h,Ok(status)) if h==dir => status,
+                _ => latest(checks.drop_last(),dir),
+            }
+        }
+    }
+
+    struct NativeScratch<K:Linux,M,S,C,B,R> {
+        path:ScratchPath<K>, mkdir:M, status:S, cwd:C, flock:B, listing:R, target:Target,
+        anchor:Ghost<Option<(Seq<u8>,Result<(),Reason<i32>>)>>,
+        candidate:Ghost<Candidate<K::File>>,
+    }
+
+    impl<K:Linux,M:MakeDirectory,S:Status,C:WorkingDirectory<Error=i32>,B:Blocking,R:ListingSource> acquire::Acquire
+        for NativeScratch<K,M,S,C,B,R> where K::File:Slot {
+        type Error=Error;
+        type Handle=K::File;
+        type Listing=R::Listing;
+
+        closed spec fn anchored(&self)->bool {
+            self.anchor@ matches Some((_,Ok(())))
+        }
+        closed spec fn consistent(&self)->bool {
+            &&& self.candidate@.owner matches Some(f) ==> self.path.1.table().contains_key(f.slot()) &&
+                self.path.1.table()[f.slot()].description==f.description()
+            &&& match self.anchor@ {
+                Some((input,r))=>public::anchored(input,self.cwd.observations(),self.path.0,r),
+                None=>self.cwd.observations().len()==0,
+            }
+        }
+        closed spec fn fresh(&self)->bool { self.anchor@ is None && self.cwd.observations().len()==0 }
+        closed spec fn descriptors(&self)->DescriptorTable { self.path.1.table() }
+        closed spec fn slot(h:K::File)->u32 { h.slot() }
+        closed spec fn description(h:K::File)->int { h.description() }
+        closed spec fn spelling(&self)->Seq<u8> { self.path.0@ }
+        closed spec fn original(&self)->Seq<u8> {
+            match self.anchor@ {Some((s,_))=>s,None=>self.path.0@}
+        }
+        closed spec fn observed(&self,dir:K::File)->acquire::Directory {
+            acquire::Directory{identity:dir.identity(),..latest(self.candidate@.checks,dir)}
+        }
+        closed spec fn admission(&self)->Seq<acquire::Check<K::File,Error>> {self.candidate@.checks}
+        closed spec fn locked(&self)->Option<K::File> {
+            if self.candidate@.held {self.candidate@.owner} else {None}
+        }
+        closed spec fn candidate(&self)->Option<K::File> {self.candidate@.owner}
+        closed spec fn binding(&self)->Option<FileIdentity> {self.candidate@.binding}
+        closed spec fn initial_contents(&self,dir:K::File)->prepare::Contents {self.candidate@.contents}
+        closed spec fn attempts(&self)->nat {self.mkdir.attempts()}
+
+        fn anchor(&mut self)->Result<(),Reason<Error>> {
+            let ghost input=self.path.0@;
+            let result=ScratchPath::anchor(&mut self.path,&mut self.cwd);
+            proof {self.anchor=Ghost(Some((input,result)));}
+            match result {
+                Ok(())=>Ok(()),
+                Err(Reason::Io(error))=>Err(Reason::Io(Error::Os(error))),
+                Err(_)=>Err(Reason::InvalidDirectoryPath),
+            }
+        }
+
+        fn open(&mut self)->Result<Option<K::File>,Error> {
+            let result=ScratchPath::open(&mut self.path,&mut self.mkdir,self.target);
+            proof {
+                self.candidate=Ghost(Candidate{owner:match &result {Ok(h)=>*h,Err(_)=>None},
+                    held:false,binding:None,..self.candidate@});
+            }
+            result
+        }
+
+        fn discard(&mut self,dir:K::File) {
+            ScratchPath::discard(&mut self.path,dir);
+            proof {self.candidate=Ghost(Candidate{owner:None,held:false,..self.candidate@});}
+        }
+
+        fn metadata(&mut self,dir:&K::File)->Result<acquire::Directory,Error> {
+            let result=match metadata(&mut self.status,dir) {Ok(status)=>Ok(status),Err(e)=>Err(Error::Os(e))};
+            proof {
+                self.candidate=Ghost(Candidate{checks:self.admission().push(acquire::Check::Status(*dir,result)),..self.candidate@});
+            }
+            result
+        }
+
+        fn lock(&mut self,dir:&K::File)->Result<(),Error> {
+            let result=match lock_slot(&mut self.flock,dir) {Ok(())=>Ok(()),Err(e)=>Err(Error::Os(e))};
+            proof {
+                self.candidate=Ghost(Candidate{held:result is Ok,
+                    checks:self.admission().push(acquire::Check::Lock(*dir,result)),..self.candidate@});
+            }
+            result
+        }
+
+        fn path_identity(&mut self)->Result<Option<FileIdentity>,Error> {
+            let result=include!(concat!(env!("RUST_SCRATCH"),"/acquire_binding.rs"));
+            proof {
+                if let Ok(binding)=result {self.candidate=Ghost(Candidate{binding,..self.candidate@});}
+            }
+            match result {Ok(binding)=>Ok(binding),Err(e)=>Err(Error::Os(e))}
+        }
+
+        fn entries(&mut self,dir:&K::File,owner:u32,marker:&[u8])->Result<R::Listing,Error> {
+            let inode=Ghost(dir.identity());
+            let result=include!(concat!(env!("RUST_SCRATCH"),"/native_entries.rs"));
+            proof {
+                if let Ok(list)=&result {self.candidate=Ghost(Candidate{contents:list@.contents,..self.candidate@});}
+            }
+            result
+        }
+    }
+
+    impl<K:Linux,M:MakeDirectory,S:Status,C:WorkingDirectory<Error=i32>,B:Blocking,R:ListingSource> super::public::Location
+        for NativeScratch<K,M,S,C,B,R> where K::File:Slot {
+        fn export(&self)->(r:Vec<u8>) { self.path.0.clone() }
+    }
+
+    impl<K:Linux,M:MakeDirectory,S:Status,C:WorkingDirectory<Error=i32>,B:Blocking,R:ListingSource>
+        NativeScratch<K,M,S,C,B,R> where K::File:Slot {
+        fn acquire_with_marker<U:Credentials>(&mut self,uid:&U,marker:&[u8])
+            ->(r:Result<ScratchDirectory<K::File>,ScratchAcquireError<Error>>)
+            requires old(self).consistent(), old(self).fresh(), old(self).candidate() is None,
+            ensures final(self).consistent(), final(self).original()==old(self).path.0@,
+                acquire::retained::<Self>(old(self).descriptors(),final(self).descriptors(),final(self).candidate()),
+                match r {
+                    Ok(dir)=>dir.path@==final(self).spelling() && dir.lease is Some &&
+                        dir.lease==final(self).candidate() && dir.lease==final(self).locked(),
+                    Err(error)=>error.path@==final(self).spelling() && final(self).candidate() is None,
+                },
+                !prepare::component(marker@) ==> *final(self)==*old(self),
+        {
+            let mut receipt=Ghost(None);
+            let mut observed=Ghost(None);
+            ScratchDirectory::acquire_with_marker(self,uid,&mut receipt,&mut observed,marker)
+        }
+
+        fn acquire<U:Credentials>(&mut self,uid:&U)
+            ->(r:Result<ScratchDirectory<K::File>,ScratchAcquireError<Error>>)
+            requires old(self).consistent(), old(self).fresh(), old(self).candidate() is None,
+            ensures final(self).consistent(), final(self).original()==old(self).path.0@,
+                acquire::retained::<Self>(old(self).descriptors(),final(self).descriptors(),final(self).candidate()),
+                match r {
+                    Ok(dir)=>dir.path@==final(self).spelling() && dir.lease is Some &&
+                        dir.lease==final(self).candidate() && dir.lease==final(self).locked(),
+                    Err(error)=>error.path@==final(self).spelling() && final(self).candidate() is None,
+                },
+        {
+            let mut receipt=Ghost(None);
+            let mut observed=Ghost(None);
+            ScratchDirectory::acquire(self,uid,&mut receipt,&mut observed)
+        }
+    }
+}

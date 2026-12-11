@@ -256,11 +256,11 @@ impl acquire::Acquire for ScratchPath {
         dir.lock()
     }
 
-    fn path_identity(&self) -> io::Result<Option<FileIdentity>> {
+    fn path_identity(&mut self) -> io::Result<Option<FileIdentity>> {
         path_identity(&self.0)
     }
 
-    fn entries(&self, dir: &File, _: u32, _: &[u8]) -> io::Result<DirectoryEntries> {
+    fn entries(&mut self, dir: &File, _: u32, _: &[u8]) -> io::Result<DirectoryEntries> {
         // Anchor both the listing and marker lookup to the still-locked descriptor.
         let directory = PathBuf::from(descriptor_path(dir));
         Ok(DirectoryEntries {
@@ -350,10 +350,15 @@ mod tests {
                 h.set_permissions(fs::Permissions::from_mode(0o750))?;
                 self.0.lock(h)
             }
-            fn path_identity(&self) -> io::Result<Option<FileIdentity>> {
+            fn path_identity(&mut self) -> io::Result<Option<FileIdentity>> {
                 self.0.path_identity()
             }
-            fn entries(&self, h: &File, owner: u32, marker: &[u8]) -> io::Result<DirectoryEntries> {
+            fn entries(
+                &mut self,
+                h: &File,
+                owner: u32,
+                marker: &[u8],
+            ) -> io::Result<DirectoryEntries> {
                 self.0.entries(h, owner, marker)
             }
         }

@@ -107,9 +107,9 @@ runCommand "rust-linux-scratch-lease" { } ''
   {
     echo '{'
     body '^    fn open[(]' '^    }$' | sed \
-      -e 's/DirBuilder::new().mode(\([^)]*\)).create(\&self.0)/mkdir(\&mut self.1,\&self.0,\1,created)/' \
+      -e 's/DirBuilder::new().mode(\([^)]*\)).create(\&self.0)/mkdir(maker,target,\&self.0,\1)/' \
       -e 's/open_directory(CWD, \&self.0)/open_directory(\&mut self.1, At::Cwd, \&self.0)/' \
-      -e 's/e.kind() == io::ErrorKind::AlreadyExists/e == EEXIST/;s/e.kind() == io::ErrorKind::NotFound/e == ENOENT/'
+      -e 's/e.kind() == io::ErrorKind::AlreadyExists/matches!(e,Error::Os(EEXIST))/;s/e.kind() == io::ErrorKind::NotFound/e == ENOENT/;s/Err(e) => Err(e),/Err(e) => Err(Error::Os(e)),/'
     echo '}'
   } > "$out/acquire_open.rs"
   body '^    fn discard[(]' '^    }$' | sed 's/drop(dir);/close_candidate(\&mut self.1, dir)/' > "$out/discard.rs"
@@ -133,6 +133,12 @@ runCommand "rust-linux-scratch-lease" { } ''
   } > "$out/blocking.rs"
   {
     echo '{'
+    sed -n '1336,1337p' sys/fs/unix.rs | sed \
+      's/cvt(unsafe { libc::flock(self.as_raw_fd(), libc::\([^)]*\)) })/let raw = kernel.flock(dir.raw(),\1); include!(concat!(env!("RUST_UNIX_FILE_EXT"),"\/cvt.rs"))/'
+    echo '}'
+  } > "$out/blocking_slot.rs"
+  {
+    echo '{'
     body '^fn marker_file[(]' '^}$' | sed 's/info.is_file()/info.mode \& 0o170000 == 0o100000/g; s/info.uid()/info.uid/g; s/info.nlink()/info.links/g; s/info.len()/info.size/g'
     echo '}'
   } > "$out/marker_file.rs"
@@ -150,6 +156,14 @@ runCommand "rust-linux-scratch-lease" { } ''
       's/PathBuf::from(descriptor_path(dir))/descriptor_path::<K>(dir.raw())/;s/fs::read_dir/io.read_dir/'
     echo '}'
   } > "$out/entries.rs"
+  {
+    echo '{'
+    grep -Fx '        let directory = PathBuf::from(descriptor_path(dir));' "$local_source" | \
+      sed 's/PathBuf::from(descriptor_path(dir))/descriptor_path::<R>(dir.raw())/'
+    grep -Fx '            entries: fs::read_dir(&directory)?,' "$local_source" | \
+      sed 's/entries: fs::read_dir(\&directory)?,/self.listing.read(\&directory,owner,marker,inode)/'
+    echo '}'
+  } > "$out/native_entries.rs"
   cd ${staticRustLibSrc}/std/src
   test "$(sed -n '1010p' sys/fs/unix.rs)" = '        self.dir.root.join(self.file_name_os_str())'
   test "$(sed -n '1014p' sys/fs/unix.rs)" = '        self.file_name_os_str().to_os_string()'
@@ -240,7 +254,8 @@ runCommand "rust-linux-scratch-lease" { } ''
   test "$(sed -n '904p' sys/fs/unix.rs)" = '                let name_bytes = name.to_bytes();'
   test "$(sed -n '905p' sys/fs/unix.rs)" = '                if name_bytes == b"." || name_bytes == b".." {'
   test "$(sed -n '906p' sys/fs/unix.rs)" = '                    continue;'
-  body '^    fn path_identity[(]&mut self[)]' '^    }$' | sed 's/path_identity(self.path)/self.file.binding_at(self.path)/' > "$out/release_binding.rs"
+  grep -Fx '        path_identity(self.path)' "$local_source" | sed 's/path_identity(self.path)/self.file.binding_at(self.path)/' > "$out/release_binding.rs"
+  grep -Fx '        path_identity(&self.0)' "$local_source" | sed 's/path_identity(\&self.0)/binding(\&mut self.status,\&self.path.0)/' > "$out/acquire_binding.rs"
   body '^    fn remove[(]&mut self[)]' '^    }$' | sed 's/fs::remove_dir_all(self.path)/traversal::remove(\&mut self.file,self.path)/' > "$out/release_remove.rs"
   body '^    fn anchor[(]' '^    }$' > "$TMPDIR/anchor"
   sed -n '1,2p' "$TMPDIR/anchor" | sed 's/let entry = //;s/self.0.as_os_str().as_bytes()/self.0.as_slice()/;s/?;$//' > "$out/public_entry.rs"

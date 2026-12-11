@@ -3,6 +3,8 @@
 use super::prepare::{self, Entries, ScratchFailure};
 use crate::file_identity::{FileIdentity, same_identity};
 #[cfg(verus_keep_ghost)]
+use crate::inheritance::{Descriptor, DescriptorTable};
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 pub(super) struct Directory {
@@ -22,6 +24,14 @@ verus! {
         &&& p.listing.context.directory == id && p.listing.context.marker_name == name
         &&& prepare::history(p.initial, p.listing.contents, p.listing.removals, id, name)
         &&& p.result is Ok ==> p.listing.marker == prepare::Marker::Valid && p.listing.contents.dom().is_empty()
+    }
+
+    pub(super) open spec fn retained<A:Acquire>(prior:DescriptorTable,after:DescriptorTable,handle:Option<A::Handle>)->bool {
+        match handle {
+            None=>after==prior,
+            Some(h)=> !prior.contains_key(A::slot(h)) && after==prior.insert(A::slot(h),
+                Descriptor{description:A::description(h),close_on_exec:true}),
+        }
     }
 
     pub(super) open spec fn cuts(path: Seq<u8>, start: int, end: int) -> bool {
@@ -79,7 +89,13 @@ proof_trait! {
     trait Acquire: Sized {
         spec {
             spec fn anchored(&self) -> bool;
+            spec fn consistent(&self) -> bool;
+            spec fn fresh(&self) -> bool;
+            spec fn descriptors(&self) -> DescriptorTable;
+            spec fn slot(h: Self::Handle) -> u32;
+            spec fn description(h: Self::Handle) -> int;
             spec fn spelling(&self) -> Seq<u8>;
+            spec fn original(&self) -> Seq<u8>;
             spec fn observed(&self, handle: Self::Handle) -> Directory;
             spec fn admission(&self) -> Seq<Check<Self::Handle,Self::Error>>;
             spec fn locked(&self) -> Option<Self::Handle>;
@@ -94,29 +110,38 @@ proof_trait! {
         type Listing: Entries<Error = Self::Error>;
 
         fn anchor(&mut self) -> (r: Result<(),ScratchFailure<Self::Error>>) {
-            requires !old(self).anchored(),
-            ensures final(self).anchored() == (r is Ok), final(self).candidate() == old(self).candidate(),
+            requires old(self).consistent(), old(self).fresh(), !old(self).anchored(),
+            ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).anchored() == (r is Ok), final(self).candidate() == old(self).candidate(),
+                final(self).descriptors()==old(self).descriptors(),
                 r matches Err(e) ==> final(self).spelling() == old(self).spelling() && (e is InvalidDirectoryPath || e is Io),
         }
 
         fn open(&mut self) -> (result: Result<Option<Self::Handle>, Self::Error>) {
-            requires old(self).anchored(), old(self).candidate() is None,
-            ensures final(self).anchored(), final(self).spelling()==old(self).spelling(), final(self).locked() is None,
+            requires old(self).consistent(), old(self).anchored(), old(self).candidate() is None,
+            ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).anchored(), final(self).spelling()==old(self).spelling(), final(self).locked() is None,
                 final(self).candidate() == match result { Ok(h) => h, Err(_) => None },
+                match final(self).candidate() {
+                    None=>final(self).descriptors()==old(self).descriptors(),
+                    Some(h)=> !old(self).descriptors().contains_key(Self::slot(h)) &&
+                        final(self).descriptors()==old(self).descriptors().insert(Self::slot(h),
+                            Descriptor{description:Self::description(h),close_on_exec:true}),
+                },
                 result is Ok ==> final(self).attempts() < old(self).attempts(),
         }
 
         fn discard(&mut self, h: Self::Handle) -> (r: ()) {
-            requires old(self).candidate() == Some(h),
-            ensures final(self).candidate() is None, final(self).locked() is None,
+            requires old(self).consistent(), old(self).candidate() == Some(h),
+            ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).candidate() is None, final(self).locked() is None,
                 final(self).anchored() == old(self).anchored(), final(self).spelling() == old(self).spelling(),
                 final(self).attempts() == old(self).attempts(),
                 final(self).observed(h) == old(self).observed(h),
+                final(self).descriptors()==old(self).descriptors().remove(Self::slot(h)),
         }
 
         fn metadata(&mut self, h: &Self::Handle) -> (result: Result<Directory, Self::Error>) {
-            requires old(self).candidate() == Some(*h),
-            ensures final(self).admission()==old(self).admission().push(Check::Status(*h,result)),
+            requires old(self).consistent(), old(self).candidate() == Some(*h),
+            ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).admission()==old(self).admission().push(Check::Status(*h,result)),
+                final(self).descriptors()==old(self).descriptors(),
                 result matches Ok(d) ==> d == final(self).observed(*h),
                 final(self).candidate() == old(self).candidate(), final(self).locked() == old(self).locked(),
                 final(self).anchored() == old(self).anchored(), final(self).spelling() == old(self).spelling(),
@@ -124,8 +149,9 @@ proof_trait! {
         }
 
         fn lock(&mut self, h: &Self::Handle) -> (result: Result<(), Self::Error>) {
-            requires old(self).candidate()==Some(*h), old(self).locked() is None,
-            ensures final(self).admission()==old(self).admission().push(Check::Lock(*h,result)),
+            requires old(self).consistent(), old(self).candidate()==Some(*h), old(self).locked() is None,
+            ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).admission()==old(self).admission().push(Check::Lock(*h,result)),
+                final(self).descriptors()==old(self).descriptors(),
                 final(self).anchored() == old(self).anchored(),
                 final(self).candidate() == old(self).candidate(),
                 final(self).spelling()==old(self).spelling(),
@@ -133,18 +159,26 @@ proof_trait! {
                 final(self).attempts() <= old(self).attempts(),
         }
 
-        fn path_identity(&self) -> (result: Result<Option<FileIdentity>, Self::Error>) {
-            requires self.locked() is Some,
-            ensures result matches Ok(binding) ==> binding == self.binding(),
+        fn path_identity(&mut self) -> (result: Result<Option<FileIdentity>, Self::Error>) {
+            requires old(self).consistent(), old(self).locked() is Some,
+            ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).locked()==old(self).locked(),
+                final(self).descriptors()==old(self).descriptors(), final(self).candidate()==old(self).candidate(), final(self).anchored()==old(self).anchored(),
+                final(self).spelling()==old(self).spelling(), final(self).attempts()==old(self).attempts(),
+                final(self).observed(old(self).locked().unwrap())==old(self).observed(old(self).locked().unwrap()),
+                result matches Ok(binding) ==> binding == final(self).binding(),
         }
 
-        fn entries(&self, h: &Self::Handle, owner: u32, marker: &[u8]) -> (result: Result<Self::Listing, Self::Error>) {
-            requires self.locked() == Some(*h),
-                self.binding() == Some(self.observed(*h).identity), self.observed(*h).uid == owner,
-                self.observed(*h).mode & 0o777 == 0o700, prepare::component(marker@),
-            ensures result matches Ok(list) ==> list.failed() is None && list@.context.directory == self.observed(*h).identity &&
-                list@.context.marker_name == marker@ && list@.context.owner == owner && list@.selected is None &&
-                list@.contents == self.initial_contents(*h) && list@.removals.len() == 0,
+        fn entries(&mut self, h: &Self::Handle, owner: u32, marker: &[u8]) -> (result: Result<Self::Listing, Self::Error>) {
+            requires old(self).consistent(), old(self).locked() == Some(*h),
+                old(self).binding() == Some(old(self).observed(*h).identity), old(self).observed(*h).uid == owner,
+                old(self).observed(*h).mode & 0o777 == 0o700, prepare::component(marker@),
+            ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).locked()==old(self).locked(),
+                final(self).descriptors()==old(self).descriptors(), final(self).candidate()==old(self).candidate(), final(self).anchored()==old(self).anchored(),
+                final(self).spelling()==old(self).spelling(), final(self).attempts()==old(self).attempts(),
+                final(self).binding()==old(self).binding(), final(self).observed(*h)==old(self).observed(*h),
+                result matches Ok(list) ==> list.failed() is None && list@.context.directory == final(self).observed(*h).identity &&
+                    list@.context.marker_name == marker@ && list@.context.owner == owner && list@.selected is None &&
+                    list@.contents == final(self).initial_contents(*h) && list@.removals.len() == 0,
         }
     }
 }
@@ -186,10 +220,10 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).anchored(), old(io).locked() is None, old(io).candidate()==Some(*dir),
-    ensures admitted(final(io).admission().skip(old(io).admission().len() as int),*dir,owner,r),
+    requires old(io).consistent(), old(io).anchored(), old(io).locked() is None, old(io).candidate()==Some(*dir),
+    ensures final(io).consistent(), final(io).original()==old(io).original(), admitted(final(io).admission().skip(old(io).admission().len() as int),*dir,owner,r),
         final(io).anchored(), final(io).spelling()==old(io).spelling(), final(io).attempts() <= old(io).attempts(),
-        final(io).candidate() == old(io).candidate(),
+        final(io).candidate() == old(io).candidate(), final(io).descriptors()==old(io).descriptors(),
         r matches Ok(d) ==> final(io).locked() == Some(*dir) && d == final(io).observed(*dir) && permitted(&d,owner),
         r == Err(ScratchFailure::UnsafeDirectory) ==> !permitted(&final(io).observed(*dir),owner),
 ))]
@@ -224,8 +258,9 @@ fn lock_private<A: Acquire>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(receipt)@ is None, old(io).candidate() is None, !old(io).anchored(),
-    ensures final(io).candidate() == match result { Ok(h) => Some(h), Err(_) => None },
+    requires old(receipt)@ is None, old(io).candidate() is None, !old(io).anchored(), old(io).fresh(), old(io).consistent(),
+    ensures final(io).consistent(), final(io).original()==old(io).original(), final(io).candidate() == match result { Ok(h) => Some(h), Err(_) => None },
+        retained::<A>(old(io).descriptors(),final(io).descriptors(),final(io).candidate()),
         !final(io).anchored() ==> final(io).spelling()==old(io).spelling(),
         result matches Ok(h) ==> final(io).anchored() && final(io).locked() == Some(h) && prepare::component(marker@)
         && final(io).binding() == Some(final(io).observed(h).identity)
@@ -258,7 +293,7 @@ pub(super) fn acquire<A: Acquire>(
     io.anchor()?;
     #[cfg(verus_keep_ghost)]
     let anchored = verus_exec_expr!(Ghost(io.spelling()));
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant io.anchored(), io.spelling()==anchored@, prepare::component(marker@), receipt@ is None, io.candidate() is None, decreases io.attempts()))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant io.consistent(), io.original()==old(io).original(), io.descriptors()==old(io).descriptors(), io.anchored(), io.spelling()==anchored@, prepare::component(marker@), receipt@ is None, io.candidate() is None, decreases io.attempts()))]
     loop {
         let Some(dir) = io.open()? else {
             continue;
@@ -272,20 +307,21 @@ pub(super) fn acquire<A: Acquire>(
             receipt,
         ) {
             Ok(true) => return Ok(dir),
-            Ok(false) => io.discard(dir),
-            Err(error) => {
+            outcome => {
                 io.discard(dir);
-                return Err(error);
+                proof! { assert(io.descriptors() =~= old(io).descriptors()); }
+                outcome?;
             }
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).anchored(), old(io).locked() is None, old(io).candidate() == Some(*dir),
+    requires old(io).consistent(), old(io).anchored(), old(io).locked() is None, old(io).candidate() == Some(*dir),
         prepare::component(marker@), old(receipt)@ is None,
-    ensures final(io).anchored(), final(io).spelling() == old(io).spelling(),
+    ensures final(io).consistent(), final(io).original()==old(io).original(), final(io).anchored(), final(io).spelling() == old(io).spelling(),
         final(io).candidate() == Some(*dir), final(io).attempts() <= old(io).attempts(),
+        final(io).descriptors()==old(io).descriptors(),
         r == Ok(false) ==> final(receipt)@ is None,
         r == Ok(true) ==> final(io).locked() == Some(*dir)
             && final(io).binding() == Some(final(io).observed(*dir).identity)
