@@ -1477,7 +1477,7 @@ late error after consuming the slot.
 
 For a successful spawn, the pinned Rust stdio setup uses each command's
 specified stream or the inherited default. Each `Stdio::piped()`
-allocates a close-on-exec pipe. The parent receives the writer for
+requests a close-on-exec pipe. The parent receives the writer for
 stdin and the reader for stdout or stderr. The peer to each endpoint
 keeps its corresponding child stream in the spawn request. Verus
 follows the process identity and the exact parent endpoints into
@@ -1498,12 +1498,14 @@ GNU propagates `ENOSYS`. Musl follows it with `pipe2(0)` on AArch64 and
 table stays unchanged. If it succeeds, musl tries `F_SETFD(FD_CLOEXEC)`
 on the read end, then on the write end, and returns success regardless
 of either result. Each end is marked exactly when its own flag request
-succeeds. An unmarked high descriptor that the fork child leaves open
-survives exec. The launch proof requires successful Linux flag updates
-on these two live slots when the fallback reaches them. This requires
-stable slots and admission of the two requests by kernel policy and
-any interposition. The wrapper forks after stdio preparation. An
-unrelated concurrent fork could observe the fallback's intermediate
+succeeds. Rust's pipe owners identify the slots and open descriptions.
+The physical table carries each flag through the fork and the child's
+standard-stream remapping. Parent retirement still closes the exact
+owned description. An unmarked high descriptor that the child leaves
+open survives exec. For example, an inherited copy of the stdin writer
+can prevent EOF after the parent closes its copy. Hooks may close the
+descriptor or change its flag. The wrapper forks after stdio preparation.
+An unrelated concurrent fork could observe the fallback's intermediate
 unmarked slots. Linux added `pipe2` in 2.6.27.
 [Native pipe refinement](../proof/native_pipes.rs) ·
 [Linux pipe allocation](https://man7.org/linux/man-pages/man2/pipe2.2.html) ·

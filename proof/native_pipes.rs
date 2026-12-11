@@ -253,12 +253,8 @@ spec fn new_pair(reader: FileDesc, writer: FileDesc) -> bool {
     &&& !reader.writer && writer.writer
 }
 
-spec fn binding(fd: FileDesc) -> Descriptor {
-    Descriptor { description: fd.description@, close_on_exec: true }
-}
-
-spec fn adopt(table: DescriptorTable, owner: Option<FileDesc>) -> DescriptorTable {
-    match owner { Some(fd) => table.insert(fd.slot as u32,binding(fd)), None => table }
+spec fn adopt_marked(table: DescriptorTable, fd: FileDesc) -> DescriptorTable {
+    table.insert(fd.slot as u32,Descriptor { description:fd.description@, close_on_exec:true })
 }
 
 spec fn release<V>(table: Map<u32,V>, owner: Option<FileDesc>) -> Map<u32,V> {
@@ -271,40 +267,29 @@ spec fn fresh(table: DescriptorTable, owner: Option<FileDesc>) -> bool {
 
 spec fn bound_owner(table: DescriptorTable, owner: Option<FileDesc>) -> bool {
     owner matches Some(fd) ==> fd.slot >= 0 && table.contains_key(fd.slot as u32)
-        && table[fd.slot as u32] == binding(fd)
+        && table[fd.slot as u32].description == fd.description@
 }
 
 spec fn peers(before: DescriptorTable, after: DescriptorTable, child: ChildStdio, parent: Option<FileDesc>) -> bool {
-    let adopted = adopt(before,child.owned());
+    let adopted = release(after,parent);
     &&& fresh(before,child.owned())
     &&& fresh(adopted,parent)
-    &&& after == adopt(adopted,parent)
-    &&& release(after,parent) == adopted
     &&& release(adopted,child.owned()) == before
     &&& bound_owner(after,parent)
     &&& bound_owner(adopted,child.owned())
     &&& occupied(before,3) ==> occupied(after,3)
 }
 
-proof fn adoption_preserves(before: DescriptorTable, owner: Option<FileDesc>)
-    requires fresh(before,owner),
-    ensures release(adopt(before,owner),owner) == before,
-        bound_owner(adopt(before,owner),owner),
-        occupied(before,3) ==> occupied(adopt(before,owner),3),
-{
-    if let Some(fd) = owner {
-        let slot = fd.slot as u32;
-        assert(before.insert(slot,binding(fd)).remove(slot) =~= before);
-    }
-}
-
 proof fn prepared_pair(before: DescriptorTable, after: DescriptorTable, child: ChildStdio, parent: Option<FileDesc>)
-    requires fresh(before,child.owned()), fresh(adopt(before,child.owned()),parent),
-        after == adopt(adopt(before,child.owned()),parent),
+    requires fresh(before,child.owned()), fresh(before,parent),
+        bound_owner(after,child.owned()), bound_owner(after,parent),
+        match (child.owned(),parent) { (Some(c),Some(p)) => c.slot != p.slot, _ => true },
+        release(release(after,parent),child.owned()) == before,
     ensures peers(before,after,child,parent),
 {
-    adoption_preserves(before,child.owned());
-    adoption_preserves(adopt(before,child.owned()),parent);
+    assert(occupied(before,3) ==> occupied(after,3)) by {
+        assert forall|s:u32| s < 3 && before.contains_key(s) implies #[trigger] after.contains_key(s) by {}
+    };
 }
 
 pub(super) open spec fn device_call(target: OpenTarget, path: Seq<u8>, flags: i32) -> Call {
@@ -419,9 +404,7 @@ spec fn pipe_reply(fds:[i32;2], raw:i64) -> Reply {
     if raw == 0 { Reply::PipeEnds(fds@[0],fds@[1]) } else { native_commit::unit_word(raw) }
 }
 
-spec fn pipe_effect<K: low::Linux>(
-    before:&K, after:&K, reply:Reply, read_marked:bool, write_marked:bool,
-) -> bool {
+spec fn pipe_layout<K: low::Linux>(before:&K, after:&K, reply:Reply) -> bool {
     let old_slots = current_slots(before);
     let new_slots = current_slots(after);
     &&& after.pipe_history().closed_input == before.pipe_history().closed_input
@@ -433,8 +416,6 @@ spec fn pipe_effect<K: low::Linux>(
             let object = after.pipe_history().allocated.last();
             &&& rd >= 0 && wr >= 0 && rd != wr
             &&& !old_slots.contains_key(rd as u32) && !old_slots.contains_key(wr as u32)
-            &&& read.descriptor.close_on_exec == read_marked
-            &&& write.descriptor.close_on_exec == write_marked
             &&& read.directory is None && write.directory is None
             &&& read.descriptor.description != write.descriptor.description
             &&& forall|i:u32| #[trigger] old_slots.contains_key(i) ==>
@@ -446,6 +427,15 @@ spec fn pipe_effect<K: low::Linux>(
         },
         _ => new_slots == old_slots && after.pipe_history().allocated == before.pipe_history().allocated,
     }
+}
+
+spec fn pipe_effect<K: low::Linux>(
+    before:&K, after:&K, reply:Reply, read_marked:bool, write_marked:bool,
+) -> bool {
+    &&& pipe_layout(before,after,reply)
+    &&& reply matches Reply::PipeEnds(rd,wr) ==>
+        current_slots(after)[rd as u32].descriptor.close_on_exec == read_marked
+        && current_slots(after)[wr as u32].descriptor.close_on_exec == write_marked
 }
 
 spec fn duplicate_call(target:OpenTarget, source:i32, command:u32, minimum:i32) -> Call {
@@ -478,8 +468,6 @@ spec fn pipe_route<K:low::Linux>(before:&K, after:&K, reply:Reply) -> bool {
 }
 
 trait PipeKernel: low::Linux {
-    spec fn pipe_flags_reach_kernel(&self) -> bool;
-
     fn raw_pipe(&mut self, opcode:u32, flags:Option<i32>, fds:&mut [i32;2]) -> (raw:i64)
         requires pipe_syscall(opcode,flags) == pipe_call(old(self).target(),524288)
             || old(self).target() is Musl && pipe_syscall(opcode,flags) == legacy_pipe_call(old(self).target()),
@@ -489,21 +477,18 @@ trait PipeKernel: low::Linux {
             native_commit::carries_slots(old(self),final(self)),
             pipe_effect(old(self),final(self),pipe_reply(*final(fds),raw),
                 flags == Some(524288i32),flags == Some(524288i32)),
-            final(self).target() == old(self).target(),
-            final(self).pipe_flags_reach_kernel() == old(self).pipe_flags_reach_kernel();
+            final(self).target() == old(self).target();
 
     fn set_pipe_flag(&mut self, opcode:u32, fd:i32, command:u32, value:u64) -> (raw:i64)
         requires fd >= 0, has_slot(current_slots(old(self)),fd),
             command == 2, value == 1, Call::SetFlags(opcode,fd,value) == pipe_setfd(old(self).target(),fd),
         ensures -4095 <= raw <= 0,
-            old(self).pipe_flags_reach_kernel() ==> raw == 0,
             final(self).history() == old(self).history().push((
                 Call::SetFlags(opcode,fd,value),native_commit::unit_word(raw))),
             native_commit::carries_slots(old(self),final(self)),
             current_slots(final(self)) == marked(current_slots(old(self)),fd,raw),
             final(self).pipe_history() == old(self).pipe_history(),
-            final(self).target() == old(self).target(),
-            final(self).pipe_flags_reach_kernel() == old(self).pipe_flags_reach_kernel();
+            final(self).target() == old(self).target();
 }
 
 proof fn pipe_marked<K: PipeKernel>(before:&K, opened:&K, after:&K, rd:i32, wr:i32, read:i64, write:i64)
@@ -557,11 +542,6 @@ trait Linux: PipeKernel + DeviceKernel {
         ensures r == Self::invalid_input();
     fn from_raw_error(&self, errno: i32) -> (r: Self::Error)
         ensures Self::raw_errno(r) == errno;
-
-    // Under the supported launch profile these live F_SETFD requests reach
-    // Linux's flag update, without an interposer rejecting either request.
-    proof fn pipe_flags_admitted(&self)
-        ensures self.pipe_flags_reach_kernel();
 
     // A live source and an implemented, unfiltered duplicate command leave
     // the soft fd limit as the reason the zero minimum can return EINVAL.
@@ -698,7 +678,6 @@ impl FileDesc {
             legacy_pipe_call(target),pipe_reply(*final(fds),r))),
         pipe_effect(old(io),final(io),pipe_reply(*final(fds),r),false,false),
         final(io).target() == old(io).target(),
-        final(io).pipe_flags_reach_kernel() == old(io).pipe_flags_reach_kernel(),
 )]
 fn legacy_pipe<K: PipeKernel>(io: &mut K, fds: &mut [i32; 2], target: OpenTarget) -> i64 {
     match target.architecture() {
@@ -711,8 +690,7 @@ fn legacy_pipe<K: PipeKernel>(io: &mut K, fds: &mut [i32; 2], target: OpenTarget
     requires target == old(io).target(), flags == O_CLOEXEC,
     ensures -4095 <= raw <= 0,
         pipe_route(old(io),final(io),pipe_reply(*final(fds),raw)),
-        old(io).pipe_flags_reach_kernel() ==>
-            pipe_effect(old(io),final(io),pipe_reply(*final(fds),raw),true,true),
+        pipe_layout(old(io),final(io),pipe_reply(*final(fds),raw)),
 )]
 fn pipe_raw<K: PipeKernel>(io: &mut K, fds: &mut [i32; 2], target: OpenTarget, flags: i32) -> i64 {
     proof_decl! { let ghost before = *io; }
@@ -739,13 +717,13 @@ fn pipe_raw<K: PipeKernel>(io: &mut K, fds: &mut [i32; 2], target: OpenTarget, f
         } else { final(io).table() == old(io).table() },
         pipe_route(old(io),final(io),if let Err(error) = r { Reply::Error(K::raw_errno(error)) }
             else { Reply::PipeEnds(final(fds)@[0],final(fds)@[1]) }),
-        pipe_effect(old(io),final(io),if let Err(error) = r { Reply::Error(K::raw_errno(error)) }
-            else { Reply::PipeEnds(final(fds)@[0],final(fds)@[1]) },true,true),
+        pipe_layout(old(io),final(io),if let Err(error) = r { Reply::Error(K::raw_errno(error)) }
+            else { Reply::PipeEnds(final(fds)@[0],final(fds)@[1]) }),
 )]
 fn allocate_pipe<K: Linux>(io: &mut K, fds: &mut [i32; 2], flags: i32) -> Result<(), K::Error> {
     proof_decl! { let ghost before = *io; }
     let target = io.open_target();
-    proof! { io.descriptor_cut(); io.pipe_flags_admitted(); }
+    proof! { io.descriptor_cut(); }
     let raw = pipe_raw(io, fds, target, flags);
     proof! {
         io.descriptor_cut();
@@ -790,7 +768,10 @@ fn pipe_endpoint<K: Linux>(io: &K, fd: i32, writer: bool) -> FileDesc {
         match r {
             Ok((reader,writer)) => new_pair(reader,writer)
                 && fresh(old(io).table(),Some(reader)) && fresh(old(io).table(),Some(writer))
-                && final(io).table() == adopt(adopt(old(io).table(),Some(reader)),Some(writer))
+                && final(io).table() == old(io).table()
+                    .insert(reader.slot as u32,final(io).table()[reader.slot as u32])
+                    .insert(writer.slot as u32,final(io).table()[writer.slot as u32])
+                && bound_owner(final(io).table(),Some(reader)) && bound_owner(final(io).table(),Some(writer))
                 && final(io).pipe_history().allocated == old(io).pipe_history().allocated.push(reader.object@)
                 && current_slots(final(io)) == current_slots(old(io))
                     .insert(reader.slot as u32,current_slots(final(io))[reader.slot as u32])
@@ -818,7 +799,7 @@ spec fn duplicate_effect<K:Linux>(before:&K, after:&K, source:FileDesc, r:Result
         Ok(copy) => {
             &&& same_description(source,copy) && fresh(before.table(),Some(copy))
             &&& first_vacancy(before.table(),3,copy.slot as u32)
-            &&& after.table() == adopt(before.table(),Some(copy))
+            &&& after.table() == adopt_marked(before.table(),copy)
             &&& native_commit::duplicate_slots(current_slots(before),current_slots(after),source.slot,3,true,copy.slot as i64)
             &&& after.history()[cut] == (call,Reply::Opened(copy.slot))
             &&& if before.target() is Musl {
@@ -981,7 +962,7 @@ spec fn null_state<K: Linux>(before: &K, after: &K, flags: i32, result: Result<F
     &&& match result {
         Ok(file) => fresh(before.table(),Some(file)) && first_vacancy(before.table(),0,file.slot as u32)
             && file.object@ == before.null_device()
-            && file.writer == (flags == 0x80001) && after.table() == adopt(before.table(),Some(file)),
+            && file.writer == (flags == 0x80001) && after.table() == adopt_marked(before.table(),file),
         Err(_) => after.table() == before.table(),
     }
 }
@@ -1119,11 +1100,14 @@ fn to_child_stdio<K: Linux>(
     let result = include!(concat!(env!("NATIVE_PIPES"), "/stdio.rs"));
     proof! {
         if let Ok((ref child,ref parent)) = result {
-            if let Some(p) = parent {
-                if let Some(c) = child.owned() {
-                    assert(adopt(adopt(before,Some(c)),Some(*p)) =~= adopt(adopt(before,Some(*p)),Some(c)));
+            assert(match (child.owned(),*parent) { (Some(c),Some(p)) => c.slot != p.slot, _ => true }) by {
+                if let Some(p) = parent {
+                    if let Some(c) = child.owned() {
+                        assert(new_pair(if readable { c } else { *p },if readable { *p } else { c }));
+                    }
                 }
             }
+            assert(release(release(io.table(),*parent),child.owned()) =~= before);
             prepared_pair(before,io.table(),*child,*parent);
         }
     }
@@ -1178,62 +1162,78 @@ spec fn exclusive(table: DescriptorTable, owners: Seq<Option<FileDesc>>) -> bool
         (#[trigger] leaf_set(owners[i])).disjoint(#[trigger] leaf_set(owners[j]))
 }
 
-spec fn bindings(owners: Seq<Option<FileDesc>>) -> DescriptorTable {
-    adopt(adopt(adopt(Map::empty(),owners[0]),owners[1]),owners[2])
+spec fn bindings(table: DescriptorTable, owners: Seq<Option<FileDesc>>) -> DescriptorTable {
+    Map::new(table.dom().filter(|fd:u32| slots(owners).contains(fd)),|fd:u32| table[fd])
 }
 
-proof fn binding_slots(owners: Seq<Option<FileDesc>>)
-    requires owners.len() == 3,
-    ensures forall|fd:u32| #[trigger] bindings(owners).contains_key(fd) <==> slots(owners).contains(fd),
+proof fn binding_slots(table: DescriptorTable, owners: Seq<Option<FileDesc>>)
+    requires exclusive(table,owners),
+    ensures forall|fd:u32| #[trigger] bindings(table,owners).contains_key(fd) <==> slots(owners).contains(fd),
 {
-    assert forall|fd:u32| #[trigger] bindings(owners).contains_key(fd) <==> slots(owners).contains(fd) by {
+    assert forall|fd:u32| #[trigger] bindings(table,owners).contains_key(fd) <==> slots(owners).contains(fd) by {
         if slots(owners).contains(fd) {
             let i = choose|i:int| 0 <= i < owners.len() && #[trigger] leaf_set(owners[i]).contains(fd);
-            assert(i == 0 || i == 1 || i == 2);
-        } else {
-            assert(!leaf_set(owners[0]).contains(fd));
-            assert(!leaf_set(owners[1]).contains(fd));
-            assert(!leaf_set(owners[2]).contains(fd));
+            assert(bound_owner(table,owners[i]));
         }
     }
 }
 
-proof fn extended_owners(before: DescriptorTable, after: DescriptorTable, owners: Seq<Option<FileDesc>>)
-    requires owners.len() == 3, exclusive(after,owners), without(after,slots(owners)) == before,
-        occupied(before,3),
-    ensures extended(before,bindings(owners),after), exclusive(bindings(owners),owners),
+proof fn keep_owners(before:DescriptorTable, after:DescriptorTable, owners:Seq<Option<FileDesc>>)
+    requires exclusive(before,owners), retains(before,after),
+    ensures exclusive(after,owners),
 {
-    binding_slots(owners);
-    let peers = bindings(owners);
+    assert forall|i:int| 0 <= i < owners.len() implies bound_owner(after,#[trigger] owners[i]) by {
+        assert(bound_owner(before,owners[i]));
+    }
+}
+
+proof fn each_suffix_owner(table:DescriptorTable, preceding:Seq<Option<FileDesc>>, owners:Seq<Option<FileDesc>>)
+    requires exclusive(table,preceding+owners),
+    ensures exclusive(table,owners),
+{
+    let all = preceding + owners;
+    let n = preceding.len() as int;
+    assert forall|i:int| 0 <= i < owners.len() implies bound_owner(table,#[trigger] owners[i]) by {
+        assert(all[n+i] == owners[i]);
+    }
+    assert forall|i:int,j:int| 0 <= i < j < owners.len() implies
+        (#[trigger] leaf_set(owners[i])).disjoint(#[trigger] leaf_set(owners[j])) by {
+        assert(all[n+i] == owners[i] && all[n+j] == owners[j]);
+    }
+}
+
+proof fn extended_owners(before: DescriptorTable, after: DescriptorTable, fork: DescriptorTable,
+    owners: Seq<Option<FileDesc>>)
+    requires exclusive(after,owners), without(after,slots(owners)) == before,
+        occupied(before,3), retains(after,fork),
+    ensures extended(before,bindings(fork,owners),after), exclusive(fork,owners),
+{
+    keep_owners(after,fork,owners);
+    binding_slots(fork,owners);
+    let peers = bindings(fork,owners);
     assert forall|fd:u32| #[trigger] peers.contains_key(fd) implies
         fd >= 3 && !before.contains_key(fd) && after.contains_key(fd) && peers[fd] == after[fd] by {
         let i = choose|i:int| 0 <= i < owners.len() && #[trigger] leaf_set(owners[i]).contains(fd);
+        assert(bound_owner(after,owners[i]));
         assert(owners[i] matches Some(owner) && owner.slot as u32 == fd);
-        assert(i == 0 || i == 1 || i == 2);
-        assert(bound_owner(after,owners[0]) && bound_owner(after,owners[1]) && bound_owner(after,owners[2]));
+        assert(slots(owners).contains(fd) && !without(after,slots(owners)).contains_key(fd));
         if fd < 3 {
             assert(before.contains_key(fd));
-            assert(slots(owners).contains(fd));
-        }
-    }
-    assert forall|i:int| 0 <= i < owners.len() implies bound_owner(peers,#[trigger] owners[i]) by {
-        if let Some(owner) = owners[i] {
-            let fd = owner.slot as u32;
-            assert(leaf_set(owners[i]).contains(fd));
-            assert(slots(owners).contains(fd));
         }
     }
     assert(after =~= before.union_prefer_right(peers));
 }
 
-proof fn restore_owners(before: DescriptorTable, after: DescriptorTable, owners: Seq<Option<FileDesc>>)
-    requires owners.len() == 3, extended(before,bindings(owners),after), exclusive(bindings(owners),owners),
+proof fn restore_owners(before: DescriptorTable, after: DescriptorTable, fork: DescriptorTable,
+    owners: Seq<Option<FileDesc>>)
+    requires extended(before,bindings(fork,owners),after), exclusive(fork,owners),
     ensures exclusive(after,owners), without(after,slots(owners)) =~= before, high_slots(owners),
 {
-    binding_slots(owners);
+    binding_slots(fork,owners);
     assert forall|i:int| 0 <= i < owners.len() implies bound_owner(after,#[trigger] owners[i]) by {
         if let Some(owner) = owners[i] {
-            assert(bindings(owners).contains_key(owner.slot as u32));
+            assert(leaf_set(owners[i]).contains(owner.slot as u32));
+            assert(bindings(fork,owners).contains_key(owner.slot as u32));
         }
     }
     assert(without(after,slots(owners)) =~= before);
@@ -1619,7 +1619,8 @@ fn launch_parent<K: Linux>(
     ensures native_commit::retains(old(io),final(io)), match r {
         Ok((process,kept)) => kept == ours && process.pid > 0 && process.fork_fields() == command.fork_fields() &&
             process.environment() == launch_channel::borrowed(env) &&
-            retains(origin@,process.fork_table()) &&
+            retains(origin@,process.fork_table()) && retains(final(io).table(),process.fork_table()) &&
+            exclusive(process.fork_table(),theirs.owners()+ours.owners()) &&
             exclusive(final(io).table(),ours.owners()) && without(final(io).table(),slots(ours.owners())) == origin@,
         Err(_) => final(io).table() == origin@,
     }, final(io).pipe_history().launches == old(io).pipe_history().launches.push((theirs,match r { Ok((p,_)) => Ok(p), Err(e) => Err(e) })),
@@ -1644,6 +1645,7 @@ fn finish_spawn<K: Linux>(
                 }
             }
             transitive_retention(origin@,start,process.fork_table());
+            keep_owners(start,process.fork_table(),theirs.owners()+ours.owners());
         }
         let child = theirs.owners();
         let both = child + ours.owners();
@@ -1680,6 +1682,10 @@ fn finish_spawn<K: Linux>(
             return Err(error);
         }
     };
+    proof! {
+        assert(retains(io.table(),forked.table()));
+        transitive_retention(io.table(),forked.table(),p.fork_table());
+    }
     include!(concat!(env!("NATIVE_PIPES"), "/spawn-success.rs"))
 }
 
@@ -1702,10 +1708,11 @@ fn fast_guard<K: Linux>(io: &K, command: &Command) -> Result<Option<()>, K::Erro
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input,
         r matches Ok((process,ours)) ==> process.pid > 0 && process.fork_fields() == old(command).fork_fields() &&
             supervised_command::environment(&old(command).env,process.environment()) &&
-            retains(old(io).table(),process.fork_table()) &&
+            retains(old(io).table(),process.fork_table()) && retains(final(io).table(),process.fork_table()) &&
             exclusive(final(io).table(),ours.owners()) && without(final(io).table(),slots(ours.owners())) == old(io).table() &&
             final(io).pipe_history().launches == old(io).pipe_history().launches.push(final(io).pipe_history().launches.last()) &&
             final(io).pipe_history().launches.last().1 == Ok(process) &&
+            exclusive(process.fork_table(),final(io).pipe_history().launches.last().0.owners()+ours.owners()) &&
             prepared(old(command),default,needs_stdin,ours,final(io).pipe_history().launches.last().0) &&
             final(io).pipe_history().allocated == old(io).pipe_history().allocated + allocated_pipes(ours),
 )]
@@ -1756,7 +1763,7 @@ spec fn spawn_receipt<E>(command: Command, table: DescriptorTable, before: PipeH
         &&& child.pid() > 0 && child.handle.fork_fields() == command.fork_fields()
         &&& supervised_command::environment(&command.env,child.handle.environment())
         &&& retains(table,child.handle.fork_table())
-        &&& exclusive(bindings(ours.owners()),ours.owners())
+        &&& exclusive(child.handle.fork_table(),after.launches.last().0.owners()+ours.owners())
         &&& after.launches == before.launches.push(after.launches.last())
         &&& after.launches.last().1 == Ok(child.handle)
         &&& after.allocated == before.allocated + allocated_pipes(ours)
@@ -1779,7 +1786,7 @@ impl<K:Linux> Slots for Guarded<K> {
     closed spec fn table(&self) -> DescriptorTable { self.kernel.table() }
     closed spec fn phase(&self) -> Phase<Child,K::Error> { self.phase@ }
     closed spec fn descriptor(owner: Holder) -> (u32,Descriptor) { owner.identity() }
-    closed spec fn peers(child: Child) -> DescriptorTable { bindings(child.parent_pipes().owners()) }
+    closed spec fn peers(child: Child) -> DescriptorTable { bindings(child.handle.fork_table(),child.parent_pipes().owners()) }
     closed spec fn admitted(command: &Command) -> bool { command.hooks@.len() > 0 }
     closed spec fn same_command(before: &Command, after: &Command) -> bool { before.unchanged_except_validation(after) }
     closed spec fn history(&self) -> PipeHistory<K::Error> { self.kernel.pipe_history() }
@@ -1815,8 +1822,7 @@ impl<K:Linux> Slots for Guarded<K> {
         proof {
             if let Ok(ref child) = result {
                 let owners = child.parent_pipes().owners();
-                extended_owners(before,self.kernel.table(),owners);
-                assert(exclusive(bindings(owners),owners));
+                extended_owners(before,self.kernel.table(),child.handle.fork_table(),owners);
             } else {
                 no_peers(before);
             }
@@ -1851,7 +1857,8 @@ fn guarded_spawn<K:Linux>(io: &mut Guarded<K>, command: &mut Command) -> (r: Res
     proof {
         if let Ok(ref child) = result {
             let owners = child.parent_pipes().owners();
-            restore_owners(old(io).table(),io.table(),owners);
+            each_suffix_owner(child.handle.fork_table(),io.kernel.pipe_history().launches.last().0.owners(),owners);
+            restore_owners(old(io).table(),io.table(),child.handle.fork_table(),owners);
             let at = io.phase()->Started_0;
             transitive_retention(old(io).table(),at,child.handle.fork_table());
         }
@@ -1872,11 +1879,12 @@ fn guarded_spawn<K:Linux>(io: &mut Guarded<K>, command: &mut Command) -> (r: Res
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input,
         r matches Ok(child) ==> child.handle.pid > 0 && child.handle.fork_fields() == old(command).fork_fields() &&
             supervised_command::environment(&old(command).env,child.handle.environment()) &&
-            retains(old(io).table(),child.handle.fork_table()) &&
+            retains(old(io).table(),child.handle.fork_table()) && retains(final(io).table(),child.handle.fork_table()) &&
             exclusive(final(io).table(),seq![endpoint(child.stdin),endpoint(child.stdout),endpoint(child.stderr)]) &&
             without(final(io).table(),slots(seq![endpoint(child.stdin),endpoint(child.stdout),endpoint(child.stderr)])) == old(io).table() &&
             final(io).pipe_history().launches == old(io).pipe_history().launches.push(final(io).pipe_history().launches.last()) &&
             final(io).pipe_history().launches.last().1 == Ok(child.handle) &&
+            exclusive(child.handle.fork_table(),final(io).pipe_history().launches.last().0.owners()+child.parent_pipes().owners()) &&
             final(io).pipe_history().allocated == old(io).pipe_history().allocated + allocated_pipes(StdioPipes {
                 stdin:endpoint(child.stdin),stdout:endpoint(child.stdout),stderr:endpoint(child.stderr),
             }) &&
@@ -1987,13 +1995,14 @@ verus! {
 
 spec fn peer(end: Option<Endpoint>) -> Peer {
     match endpoint(end) {
-        Some(file) => Some((file.slot,binding(file))),
+        Some(file) => Some((file.slot,file.description@)),
         None => None,
     }
 }
 
 spec fn bound_peer(table: DescriptorTable, peer: Peer) -> bool {
-    peer matches Some((slot,descriptor)) ==> slot >= 3 && table.contains_key(slot as u32) && table[slot as u32] == descriptor
+    peer matches Some((slot,description)) ==> slot >= 3 && table.contains_key(slot as u32)
+        && table[slot as u32].description == description
 }
 
 pub(super) closed spec fn has_output_peers(table: DescriptorTable, peers: (Peer, Peer)) -> bool {
@@ -2469,6 +2478,7 @@ pub(super) open spec fn same_high(before: DescriptorTable, after: DescriptorTabl
     ensures preserves_launch_context(old(io),final(io)),
         routes(child.sources(),recorded(old(io)),recorded(final(io)),r),
         same_high(old(io).table(),final(io).table()),
+        forall|slot:u32| slot >= 3 ==> #[trigger] after_exec(slot,final(io).table()) == after_exec(slot,old(io).table()),
         r == Ok(()) ==> forall|slot:u32| slot < 3 ==>
             #[trigger] after_exec(slot,final(io).table()) ==
                 operand(child.sources(),slot,original@,old(io).table()),
@@ -2492,6 +2502,9 @@ pub(super) fn guarded_remap<K: ForkChild>(
         by { preserved(child.sources(),states,results,0,results.len() as int,fd); }
         assert(same_high(before.table,after.table));
         assert(same_high(old(io).table(),io.table()));
+        assert forall|slot:u32| slot >= 3 implies #[trigger] after_exec(slot,io.table()) == after_exec(slot,before.table) by {
+            assert(io.table().contains_key(slot) == before.table.contains_key(slot));
+        }
 
         if result == Ok(()) {
             assert forall|slot:u32| slot < 3 implies

@@ -123,7 +123,8 @@ verus! {
         }
     }
 
-    pub(super) type Peer = Option<(i32, super::inheritance::Descriptor)>;
+    // A peer owns an open description at a slot. The descriptor table owns its flags.
+    pub(super) type Peer = Option<(i32, int)>;
 
     pub(super) struct Admission {
         // The owned handle's identity survives a consuming wait and PID reuse.
