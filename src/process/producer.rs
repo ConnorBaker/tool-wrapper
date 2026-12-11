@@ -45,6 +45,11 @@ verus! {
         match r { Ok(c) => Ok(c), Err((report,_)) => Err(report) }
     }
 
+    pub(crate) open spec fn before_scratch<C,E>(report:RunResult<E>, callback:C) -> completion::CompletionState<C,E> {
+        if report.result() is Err { completion::CompletionState::CallbackDroppedOnError(callback) }
+        else { completion::CompletionState::Pending }
+    }
+
     pub(crate) open spec fn gated<C,E>(report:RunResult<E>, callback:C,
         state:completion::CompletionState<C,E>, step:Result<C,RunResult<E>>) -> bool {
         match report.result() {
@@ -87,6 +92,7 @@ pub(crate) fn finish_gate<G: Resources<C, Error = E>, C, E>(
     scratch: G::Scratch,
     callback: C,
 ) -> GateResult<C, E, G::Discarded> {
+    proof_decl! { let ghost original = callback; }
     let zero = matches!(&report.outcome, CommandResult::Exited(WaitStatus(0)));
     let discarded = if matches!(
         &report.outcome,
@@ -94,9 +100,11 @@ pub(crate) fn finish_gate<G: Resources<C, Error = E>, C, E>(
     ) || (zero && report.restoration_error().is_some())
     {
         let discarded = effects.discard(callback);
+        proof! { assert(effects.state() == before_scratch(report,original)); }
         effects.release_scratch(scratch);
         discarded
     } else {
+        proof! { assert(effects.state() == before_scratch(report,original)); }
         effects.release_scratch(scratch);
         if zero {
             return Ok(callback);

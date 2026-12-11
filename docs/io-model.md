@@ -1768,14 +1768,38 @@ and success delivers the entire line. Rust may suppress `EBADF` for a
 formatter fragment and continue with the next one, so accepted bytes can
 then omit a lost fragment.
 
-This path leaves the caller's `SIGPIPE` disposition and mask in place. On an
-ordinary untraced process with an unblocked default disposition, a broken
-pipe can end the process after an accepted prefix and before command,
-scratch or callback cleanup. A blocked or ignored signal, or a handler
-that returns while preserving the relevant process state, permits the
-returning I/O and cleanup law. The standalone forwarding path still
-requires a successful explicit `SIGPIPE` guard before its diagnostic.
-[Native diagnostic writer](../proof/native_diagnostic.rs) · [Parent descriptor binding](../proof/native_parent.rs)
+The diagnostics leave the caller's `SIGPIPE` policy in place. In the
+ordinary untraced Linux scope, a nonempty pipe write that reaches a
+readerless check generates `SIGPIPE` for the writing thread. The kernel
+effect is zero accepted bytes with `EPIPE`, or a positive count smaller
+than the offered count if readers disappear after a partial write. With
+an unblocked default disposition stable through delivery, the signal
+terminates the process before userspace receives the write result. No
+libc errno read, later formatter fragment or Rust unwind follows in the
+calling thread. The diagnostic prefix consists of the accepted bytes of
+the earlier attempts and the accepted bytes, if any, of that final write.
+The terminal call records the kernel effect, while the returning writer
+records only calls that returned to Rust. Blocked, ignored and
+state-preserving handled signals admit the returning law. Standalone
+forwarding requires its explicit `SIGPIPE` guard.
+[Linux write](https://man7.org/linux/man-pages/man2/write.2.html) ·
+[Linux signals](https://man7.org/linux/man-pages/man7/signal.7.html) ·
+[Pipe write implementation](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/pipe.c?h=v7.3) ·
+[Writer refinement](../proof/native_diagnostic.rs) · [Terminal cut](../proof/diagnostic_exit.rs)
+
+At a fatal launch diagnostic, the supervision report and restoration
+attempts have occurred while the original command is still owned. Its
+destruction and any scratch or callback retirement lie after the write.
+A fatal scratch warning follows command destruction, the actual failed
+removal attempt, and retirement of the original lease and reopened
+descriptor. A setup or supervision error, or a restoration error after a
+zero status, can already have destroyed the unused callback. On other
+reports the unused callback is still owned at the warning. No callback
+invocation, status propagation or later callback destruction follows
+either fatal diagnostic. Process exit may close remaining descriptors
+through Linux.
+[Parent owner order](../nix/tests/editor-unwind.py) · [Completion cuts](../src/process/producer.rs) ·
+[Scratch lease cut](../proof/scratch_public.rs)
 
 The command retires before either the scratch owner or the callback is
 consumed. Setup and supervision errors discard the callback before releasing

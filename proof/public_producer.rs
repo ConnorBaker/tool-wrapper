@@ -217,6 +217,7 @@ verus! {
     ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
         where K:RunContext<S,C>, S:native_child::Kernel+native_exit_signal::Kernel, P:ProcessId,
         requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+            old(signals).signal_target() == target,
             files::captured_bindings(command.captures(),pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
         ensures settled(&pipes,command,scratch,name,callback,final(signals),final(exit)@,r),
     {
@@ -232,6 +233,7 @@ verus! {
     ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
         where K:RunContext<S,C>, S:native_child::Kernel+native_exit_signal::Kernel, P:ProcessId,
         requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+            old(signals).signal_target() == target,
             files::captured_bindings(command.captures(),pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
         ensures settled(&pipes,command,scratch,name,complete,final(signals),final(exit)@,r),
     {

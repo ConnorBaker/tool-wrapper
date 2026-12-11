@@ -135,22 +135,34 @@ verus! {
     }
 
     #[cfg(pinned_response)]
+    spec fn before_warning<K:ReleaseKernel>(before:&K,cleaned:&K,lease:Option<Owner>,
+        phase:LeasePhase<Owner,i32>,report:Option<Report<i32>>) -> bool
+    {
+        &&& native_commit::retains(before,cleaned)
+        &&& match (lease,report) {
+            (Some(owner),Some(report)) => {
+                &&& descriptor_view(cleaned)==descriptor_view(before).remove(owner.slot())
+                &&& cleanup::finished::<ScratchLease<K>>(descriptor_view(cleaned),phase,owner,report)
+            },
+            (None,None) => *before==*cleaned && phase is Held,
+            _ => false,
+        }
+    }
+
+    #[cfg(pinned_response)]
     pub(crate) closed spec fn used_owner<K:ReleaseKernel+Actor>(scratch:ProducerScratch,cut:ReleaseCut<K>) -> bool
         where K::Stderr: scratch_diagnostic::Formatter,
     {
         &&& release_ready(&cut.before,scratch)
         &&& native_commit::retains(&cut.before,&cut.after)
         &&& match scratch {
-            Some(directory) if directory.held_lease() is Some => {
-                let owner=directory.held_lease().unwrap();
+            Some(directory) => {
                 let (cleaned,warning)=match cut.warning { Some((actor,reply))=>(actor,Some(reply)), None=>(cut.after,None) };
+                &&& before_warning(&cut.before,&cleaned,directory.held_lease(),cut.phase,cut.report)
                 &&& scratch_diagnostic::warned(&cleaned,&cut.after,directory.path@,cut.report,warning)
-                &&& native_commit::retains(&cut.before,&cleaned)
-                &&& descriptor_view(&cut.after)==descriptor_view(&cut.before).remove(owner.slot())
-                &&& cut.report matches Some(report) &&
-                    cleanup::finished::<ScratchLease<K>>(descriptor_view(&cleaned),cut.phase,owner,report)
+                &&& descriptor_view(&cut.after)==descriptor_view(&cleaned)
             },
-            _=>cut.before==cut.after && cut.report is None && cut.phase is Held && cut.warning is None,
+            None=>cut.before==cut.after && cut.report is None && cut.phase is Held && cut.warning is None,
         }
     }
 
@@ -173,8 +185,10 @@ verus! {
         match scratch {
             Some(ScratchDirectory{path,mut lease})=>{
                 let io=ScratchLease{kernel,path:path.as_slice(),target,stage:Ghost(LeasePhase::Held)};
+                let ghost owner=lease;
                 let (mut io,report)=cleanup::release_owned(io,&mut lease);
                 let ghost cleaned=io.kernel;
+                assert(before_warning(&before,&cleaned,owner,io.stage@,report));
                 let reply=scratch_diagnostic::after_cleanup(&mut io.kernel,path.as_slice(),&report);
                 let ghost warning=match reply {Some(written)=>Some((cleaned,written)),None=>None};
                 proof {

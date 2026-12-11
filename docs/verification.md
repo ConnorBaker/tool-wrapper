@@ -3200,6 +3200,15 @@ primitive effects remain premises. [Pinned command](../proof/command_runtime.rs)
 
 ### Direct output, whole-file rewrites and byte grammars
 
+The extracted public `run_command` body passes its original command and
+borrowed lease to the native supervisor with diagnostics disabled. The
+report keeps the exact owned child's terminal word even when restoration
+fails. The source-linked retirement runs before the report is returned, and
+the public proof retains the physical history through retirement. The raw
+entry and the completion entry both take their ABI and libc selection from
+the target of the supplied signal adapter.
+[Public source](../nix/native-delivery.nix) · [Run report refinement](../proof/native_parent.rs)
+
 The source-linked native `run_then` projection uses the actual runner's
 selected tool name and borrowed scratch lease, the same owned command at
 launch and retirement, and the existing completion law. On any returning
@@ -3246,12 +3255,23 @@ same current descriptor 2 to the pinned native writer. The program bytes,
 logical name and whole original error determine the formatter's
 fragments under the platform display contracts. Returning writes record
 that descriptor's description and accepted lengths. They satisfy the
-existing prefix and suppressed-`EBADF` laws. A returning broken-pipe
-receipt is inadmissible under an unblocked default `SIGPIPE` disposition.
-A separate live test induced that nonreturn before either resource
-retired. Ignored, blocked and state-preserving handled signals all
-returned through the original cleanup order. Rebinding the write to
-slot 1 and admitting a default broken-pipe return fail Verus.
+existing prefix and suppressed-`EBADF` laws. The same write receipt
+describes the last kernel effect on a fatal broken-pipe prefix. It admits
+a partial accepted count as well as zero accepted bytes with `EPIPE`.
+The kernel delivery premise excludes an ordinary return, and Verus
+excludes appending that last effect to a returning writer trace. The
+pinned launch body and compiled control flow put the launch diagnostic
+before destruction of the command, scratch owner and callback. Source
+assertions identify the callback state at both scratch calls. The scratch
+proof identifies the original and reopened descriptors as retired before
+the removal-failure warning. This allows an earlier callback discard on
+the error arm without allowing callback invocation or status propagation
+after a fatal write. The existing live fixture induced a fatal launch
+diagnostic and distinguished returning ignored, blocked and
+state-preserving handled signals. Rebinding the write to slot 1 and
+admitting a default broken-pipe return fail Verus.
+[Observable prefix](./io-model.md#process-effects) ·
+[Terminal write law](../proof/diagnostic_exit.rs) · [Compiler cut](../nix/tests/editor-unwind.py)
 
 The theorem relies on the native primitive receipts, the platform's
 `Display` and lossy path conversion contracts, stable descriptors and

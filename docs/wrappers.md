@@ -255,6 +255,13 @@ Remove the temporary directory with `rm -r -- "$demo"` after the demos.
 | The vendor exits or dies by signal | `RunReport::outcome` holds the direct child's terminal `WaitStatus` in `RunOutcome::Exited(status)`. The value carries the raw wait word. Use `status.into_exit_status()` for the standard Unix status accessors. `supervise` and `exit_status` propagate a normal code unchanged. For signal death they attempt to re-raise the same signal, with numeric fallback `128 + signal` if execution continues. |
 | Supervision fails | `RunOutcome::SupervisionFailed { error, cleanup, unrestored_stop }` records the original error, what cleanup observed about the direct child, and any job-control disposition that could not be restored. `supervise` and `run_then` return the original error. |
 | Parent signal restoration fails | `RunReport::restoration` retains each attempted call's result. After an exact zero child wait word, `run_then` skips completion and returns the first restoration error. A failing child or prior error retains priority in the CLI projection. |
+
+`Tool::run_command` returns the structured report after the configured
+command is retired. The wrapper issues no launch diagnostic or status
+propagation for this entry point. Child output and effects from
+caller-supplied hooks can still be visible. When a lease is supplied, a
+successful launch passes the same file description to the child and keeps
+the caller's borrowed owner separate from the command's captured duplicate.
 | The wrapper adapter returns to `wrapper_main` | `Ok(code)` supplies the low eight bits of the process exit code. Startup failure or an adapter `Err` produces a diagnostic attempt and status 1. |
 
 A child hook can terminate the child before exec. For example, a parent-PID

@@ -284,8 +284,7 @@ verified_modules! {
 use vstd::prelude::*;
 
 verus! {
-    spec fn reaped_status<M,E>(stage: launch::Stage<M,E>, report: launch::Report<E>, status:child::WaitStatus) -> bool {
-        &&& status.0 == 0 ==> (report.restoration matches signals::SignalRestoration::Attempted { disposition, mask } && disposition is Ok && mask is Ok)
+    spec fn owned_wait_status<M,E>(stage: launch::Stage<M,E>, status:child::WaitStatus) -> bool {
         &&& stage matches launch::Stage::Spawned(admitted, _, Some(launch::Finished {
             completed: Ok(reaped), stop: None, chronology, ..
         }))
@@ -293,6 +292,11 @@ verus! {
             && chronology.len() > 0 && (chronology.last() matches wake::Observation::Wait(attempt)
                 && native_wait::consumed(attempt,(admitted.handle,admitted.pid),native_wait::FLAGS,status))
         &&& child::decoded(status.0) == Some(child::Child::Exited(status))
+    }
+
+    spec fn reaped_status<M,E>(stage: launch::Stage<M,E>, report: launch::Report<E>, status:child::WaitStatus) -> bool {
+        &&& owned_wait_status(stage,status)
+        &&& status.0 == 0 ==> (report.restoration matches signals::SignalRestoration::Attempted { disposition, mask } && disposition is Ok && mask is Ok)
     }
 
     /// A returning application that passes through run_then's result. The inputs

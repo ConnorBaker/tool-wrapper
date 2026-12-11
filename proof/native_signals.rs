@@ -339,6 +339,10 @@ pub(super) struct LinuxSignalIo<K: Linux> { kernel: K, watched: Ghost<Mask> }
 impl<K:raw_sigaction::Kernel,const MUSL:bool> LinuxSignalIo<Bound<K,MUSL>> {
     pub(super) closed spec fn signal_actor(&self) -> Option<K> { self.kernel.native }
 
+    pub(super) closed spec fn signal_target(&self) -> Target {
+        if MUSL { Target::Musl(self.kernel.abi) } else { Target::Gnu(self.kernel.abi) }
+    }
+
     pub(super) closed spec fn signal_schedule(&self) -> Option<Schedule> {
         match self.signal_actor() {
             Some(native) => Some(native.schedule()),

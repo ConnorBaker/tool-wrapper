@@ -67,8 +67,12 @@ runCommand "linux-native-delivery" { } ''
     awk -v start="$start" '$0 ~ start,/^    }/' "$app" | sed '1d;$d' | sed "$@"
     echo '}'
   }
-  test "$(awk '/^    pub fn run_command[(]/,/^    }/' "$app" | sed '1d;$d')" = \
-    '        Self::run_command_report(command, lease, None)'
+  {
+    echo '{'
+    awk '/^    pub fn run_command[(]/,/^    }/' "$app" | sed '1d;$d' |
+      sed 's/Self::run_command_report(\([^,]*\), \([^,]*\), /run_command(pipes, \1, \2, signals, process, arch, libc, \&mut Silent, /'
+    echo '}'
+  } > "$out/public-run-command.rs"
   awk '/^    fn run_command_report[(]/,/^    }$/' "$app" |
     sed '1,/ -> RunReport {$/d;$d' > "$TMPDIR/report-command"
   head -n 1 "$TMPDIR/report-command" |

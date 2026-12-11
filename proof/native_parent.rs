@@ -822,6 +822,33 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
 type Restored<S,const MUSL:bool> = native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>;
 
 #[cfg(pinned_response)]
+pub(crate) fn run_public<K,S,P,const MUSL:bool>(
+    pipes:K,command:Command,lease:Option<&Lease>,
+    signals:&mut Restored<S,MUSL>,process:&mut P,target:crate::native_fcntl::Target,
+) -> (r:(Report<Error>,Ghost<ParentRelease<Restored<S,MUSL>,K>>,K))
+    where K:ForkTimeline<Child=S>+command_drop::Runtime, S:native_child::Kernel, P:ProcessId,
+    requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+        files::captured_bindings(command.captures(),pipes.table()), old(signals).signal_target() == target,
+    ensures launch::reported(r.1@.stage,delivery::watched_mask(),Error::ImplicitPipes,r.0),
+        launch::signal_reported(r.1@.stage,&r.1@.restored,r.0), *final(signals) == r.1@.restored,
+        r.0.outcome matches launch::CommandResult::Exited(status) ==> crate::owned_wait_status(r.1@.stage,status),
+        r.1@.diagnosed::<Silent>(None), r.1@.command.identity@ == command.identity@,
+        r.1@.stage is Spawned ==> match lease {
+            Some(file) => files::lease_capture(*file,command.captures(),r.1@.command.captures()),
+            None => r.1@.command.captures() == command.captures(),
+        },
+        command_drop::complete(r.1@.command.hooks@,r.1@.callbacks.0,r.1@.retiring.table(),r.1@.callbacks.1),
+        r.2.table() == retire_configured_stdio(r.1@.callbacks.1,&r.1@.command),
+        crate::native_commit::retains(&pipes,&r.2),
+{
+    let (arch,libc) = delivery::platform(target);
+    let ghost before = pipes;
+    let result = include!(concat!(env!("NATIVE_DELIVERY"),"/public-run-command.rs"));
+    proof { crate::native_commit::retain(&before,&result.1@.retiring,&result.2); }
+    result
+}
+
+#[cfg(pinned_response)]
 type StagedRun<K,V,C,S> = (Report<Error>,ParentRelease<S,K>,
     public_publication::EnteredStage<K,V,C>,public_publication::CompletedStage<K,V,C>);
 
