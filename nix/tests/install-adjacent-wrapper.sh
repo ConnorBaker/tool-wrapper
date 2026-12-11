@@ -42,6 +42,7 @@
     (
         cd traced
         cp -- "$vendor_executable" program
+        umask 077
         strace -f -qq -yy -s 1024 -e trace=fsync,link,linkat,unlink,unlinkat,rename,renameat,renameat2 -o calls \
             bash -eu -c 'installAdjacentWrapper program "$1"' bash "$wrapper"
         awk '
@@ -56,6 +57,7 @@
                 events[4] == "directory" && events[5] == "exchange" && events[6] == "directory") }
         ' calls || { cat calls >&2; exit 1; }
         cmp -- "$wrapper" program
+        test "$(stat -c %a -- program)" = 755
         cmp -- "$vendor_executable" .program-wrapped
     )
 
@@ -79,13 +81,20 @@
 
     # Failure or SIGKILL at each boundary leaves the public name executable.
     # A failed final directory sync reports failure with the installed pair visible.
-    for fault in copy file-sync collision release-private absent-private lost-release before-exchange cleanup final-sync \
+    for fault in short-allocation failed-allocation-output copy file-sync collision release-private absent-private lost-release before-exchange cleanup final-sync \
         kill-copy kill-reserve kill-exchange lost-allocation lost-reserve lost-exchange lost-final-sync; do (
         mkdir -- "$fault"
         cd -- "$fault"
         ln -s -- "$vendor_executable" program
         export fault
         mktemp() {
+            if [[ $fault == failed-allocation-output ]]; then command mktemp "$@" >/dev/full; return; fi
+            if [[ $fault == short-allocation ]]; then
+                local name
+                name=$(command mktemp "$@") || return
+                printf '%s' "${name%?}"
+                return
+            fi
             command mktemp "$@" || return
             if [[ $fault == lost-allocation ]]; then kill -KILL "$BASHPID"; fi
         }
@@ -155,7 +164,7 @@
             test "${#staged[@]}" -eq 1
             cmp -- "$wrapper" "${staged[0]}"
             if [[ $fault == kill-reserve ]]; then test "${staged[0]}" -ef .program-wrapped; fi
-        elif [[ $fault == lost-allocation ]]; then
+        elif [[ $fault == lost-allocation || $fault == short-allocation ]]; then
             test "${#staged[@]}" -eq 1
             [[ -f ${staged[0]} && ! -s ${staged[0]} ]]
         else

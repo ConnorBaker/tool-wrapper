@@ -15,7 +15,8 @@ installAdjacentWrapper() {
     fi
 
     staged=$(mktemp -- "$directory/.tool-wrapper.XXXXXXXX") || return
-    if ! install -m 0755 -- "$wrapper" "$staged" || ! sync -- "$staged" ||
+    [[ $staged == "$directory/.tool-wrapper."???????? ]] || return 1
+    if ! install -T -- "$wrapper" "$staged" || ! sync -- "$staged" ||
         ! ln -PT -- "$staged" "$vendor"; then
         rm -f -- "$staged" || :
         return 1

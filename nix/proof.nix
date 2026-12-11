@@ -491,6 +491,7 @@ let
         bash ${./tests/installer-link.sh} ${pkgs.coreutils.src} ${./install-adjacent-wrapper.sh} ${./tests/installer-link.c} >> "$out" || { cat "$out"; exit 1; }
         bash ${./tests/installer-admission.sh} ${installerBash} ${./install-adjacent-wrapper.sh} ${./tests/installer-admission.c} >> "$out" || { cat "$out"; exit 1; }
         bash ${./tests/installer-cleanup.sh} ${pkgs.coreutils.src} ${./install-adjacent-wrapper.sh} ${./tests/installer-cleanup.c} ${installerBash} >> "$out" || { cat "$out"; exit 1; }
+        bash ${./tests/installer-stage.sh} ${pkgs.coreutils.src} ${./install-adjacent-wrapper.sh} ${./tests/installer-allocation.c} ${./tests/installer-copy.c} ${installerBash} >> "$out" || { cat "$out"; exit 1; }
         bash ${./tests/installer-exchange.sh} ${pkgs.coreutils.src} ${./install-adjacent-wrapper.sh} ${./tests/installer-exchange.c} ${pkgs.glibc.src} >> "$out" || { cat "$out"; exit 1; }
       '';
 in

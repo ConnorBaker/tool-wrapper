@@ -34,7 +34,8 @@ fi'''
     assert all(next(lines) == line for line in prefix.split("\n")), "unsupported preflight"
     effects = {
         'staged=$(mktemp -- "$directory/.tool-wrapper.XXXXXXXX")': "allocate",
-        'install -m 0755 -- "$wrapper" "$staged"': "copy",
+        '[[ $staged == "$directory/.tool-wrapper."???????? ]]': "validate-stage",
+        'install -T -- "$wrapper" "$staged"': "copy",
         'sync -- "$staged"': "sync-file",
         'ln -PT -- "$staged" "$vendor"': "reserve",
         'unlink -- "$staged"': "release-private",
@@ -64,6 +65,7 @@ fi'''
 @dataclass(frozen=True)
 class World:
     staged: str = "absent"
+    complete_name: bool = False
     hidden: str = "absent"
     public: str = "original"
     file_synced: bool = False
@@ -75,7 +77,9 @@ def committed(effect: str, world: World) -> World | None:
     """The normal effect of each named command on its exact operands."""
     match effect:
         case "allocate" if world.staged == "absent":
-            return replace(world, staged="temporary")
+            return replace(world, staged="empty", complete_name=True)
+        case "validate-stage" if world.complete_name:
+            return world
         case "copy" if world.staged != "absent":
             return replace(world, staged="shim", file_synced=False)
         case "sync-file" if world.staged != "absent":
@@ -106,8 +110,11 @@ def outcomes(effect: str, world: World) -> Iterator[tuple[World, bool]]:
         # rm -f also acknowledges errors it classifies as missing. The shell
         # discards this status, so continuing must never require disappearance.
         yield world, True
+    if effect == "allocate":
+        # A pipe read may end early even when mktemp itself returns zero.
+        yield replace(world, staged="empty", complete_name=False), True
     if effect == "copy":
-        for temporary in ("absent", "temporary"):
+        for temporary in ("absent", "empty", "partial", "complete-unconfirmed-mode"):
             yield replace(world, staged=temporary, file_synced=False), False
     if (after := committed(effect, world)) is not None:
         yield after, False
@@ -123,6 +130,8 @@ def safe(world: World) -> None:
 
 def authorized(effect: str, world: World) -> bool:
     match effect:
+        case "copy":
+            return world.complete_name
         case "sync-file":
             return world.staged == "shim"
         case "reserve":
@@ -190,7 +199,7 @@ def check(steps: list[Step]) -> None:
             cleanup = "remove-hidden"
         assert step.cleanup == cleanup, ("failure cleanup", step)
         states = next_states
-        staged_name_known |= step.effect == "allocate"
+        staged_name_known |= step.effect == "validate-stage"
         exchanged |= step.effect == "exchange"
     assert states and healthy in states
     for returned_successfully in states:

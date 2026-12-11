@@ -766,7 +766,8 @@ uncontended, and every command returns success, the hook returns zero.
 | Observation | Public name | Hidden name | Returning status |
 | --- | --- | --- | --- |
 | Preflight rejects the request | Original if present | Entry unchanged | 1 |
-| Temporary allocation fails | Original | Absent or competing entry | Allocation status |
+| Temporary allocation reports failure | Original | Absent or competing entry | Allocation status |
+| Allocation reports success with an incomplete private pathname | Original | Absent or competing entry | 1, with no cleanup |
 | Copy, file sync or reservation reports failure | Original | Absent, competing entry, or shim after an unacknowledged reservation | 1 |
 | Reservation is acknowledged, private unlink or preparation sync reports failure | Original | Cleanup may remove the reserved shim | 1 |
 | Exchange reports failure | Original or shim | Shim or original, paired with the public name | 1 |
@@ -775,7 +776,7 @@ uncontended, and every command returns success, the hook returns zero.
 
 A helper's nonzero status leaves room for a completed effect. Its process
 can die after the syscall. Cleanup before an acknowledged reservation targets
-only the unique temporary pathname when its allocation was acknowledged.
+only the unique temporary pathname after the hook has validated its complete spelling.
 Cleanup of the hidden entry requires an acknowledged reservation and a
 failure before the exchange is attempted. If the private unlink fails, its
 name may survive even after cleanup removes the hidden name. The release command
@@ -791,10 +792,29 @@ entries. A later invocation refuses an occupied hidden name.
 These laws assume Bash resolves the setup hook's commands and variables with
 ordinary Nix build semantics. The program, wrapper, and directory bindings
 are stable apart from this installer and competing no-replace claims on a
-vacant hidden name. Successful `mktemp` gives a fresh file in that directory
-and its complete pathname. `install` supplies the original shim bytes and
-mode 0755. An unsuccessful copy can leave a partial file at the private
-name. A successful claim requires hard-link support for the regular staged
+vacant hidden name. Each `mktemp` candidate replaces exactly the eight trailing Xs with ASCII
+letters or decimal digits. A collision retries without establishing ownership.
+Positive creation uses exclusive open with mode 0600, subject to umask. A
+subsequent descriptor-close failure can leave an unreported file. A pathname
+output error triggers one best-effort unlink. A late stderr failure can leave
+the complete printed name and the file while the command returns failure.
+
+Bash can terminate the pipe read before consuming the entire report. Under
+ordinary quoted-variable expansion and returning prefix reads, the shell accepts
+the literal directory and basename prefix followed by exactly eight characters.
+Incomplete reports stop before any copy or cleanup. The trailing printed newline
+is distinguishable because every candidate ends in an ASCII letter or digit.
+
+The `install -T --` command treats the staged operand as a file and applies
+the GNU default mode 0755. With two admitted regular-file descriptors, the copy
+path first attempts a clone. On a clone I/O error it attempts to unlink the
+new destination. Other clone errors select the copy-to-EOF path after a successful
+destination stat. Success requires a completed transfer, private mode setup,
+both descriptor closes and final chmod. A failed copy can leave the private name
+absent, empty, partial, complete with unconfirmed mode or fully installed.
+The check assumes stable regular-file admission, the kernel clone contract and
+the sparse or buffered mover’s byte-transfer contract. Hooks may lose helper
+acknowledgements. The model preserves these states until known-name cleanup. A successful claim requires hard-link support for the regular staged
 file. Linux supplies atomic link creation and `mv --exchange --no-copy`
 uses atomic exchange on the stated entries. A successful `sync` confirms the
 specified file or directory. Unlink acts on exactly the requested entry.
@@ -820,7 +840,7 @@ stream read or close error can follow an applied unlink. Bash’s `|| :` and
 explicit `return 1` preserve the installation failure for every returning
 cleanup status. This check assumes FTS supplies the requested root and a
 normal Bash function-return transfer.
-[Preflight refinement](../nix/tests/installer-admission.sh) · [Cleanup refinement](../nix/tests/installer-cleanup.sh)
+[Staging refinement](../nix/tests/installer-stage.sh) · [Preflight refinement](../nix/tests/installer-admission.sh) · [Cleanup refinement](../nix/tests/installer-cleanup.sh)
 
 The process gate restricts the actual Bash source to the modeled syntax and
 derives its command graph, including the literal path operands and failure
