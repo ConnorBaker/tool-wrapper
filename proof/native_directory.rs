@@ -67,6 +67,9 @@ pub(super) trait Physical: crate::native_commit::Observations {
     spec fn returning_context(&self) -> bool;
     spec fn slots(&self) -> Slots;
     spec fn allocations(&self) -> Allocations;
+
+    proof fn slots_at_current_cut(&self)
+        ensures self.slots() == crate::native_commit::current_slots(self);
 }
 
 pub(super) open spec fn opened(
@@ -220,6 +223,7 @@ impl<S:Finite> NativeDirectory<S> {
 pub(super) struct Admission<S,F> {
     pub sampled: Result<S,i32>,
     pub observed: Context<F>,
+    pub cut: int,
     pub metadata: Seq<native_directory_stat::Call>,
     pub after_admission: Seq<release::Event>,
     pub raw_close: Option<i64>,
@@ -232,7 +236,9 @@ pub(super) fn fdreaddir<K:Directory+release::Streams>(io:&mut K,target:Target,fd
     ensures
         crate::native_commit::retains(old(io),final(io)),
         final(io).frame() == old(io).frame(), final(io).returning_context(),
-        native_fdopendir::sampled_admission(target,fd,old(io).context(),r.1@.observed,
+        r.1@.cut == final(io).history().len() - (if r.0 is Err { 1int } else { 0int }),
+        native_fdopendir::sampled_admission(target,fd,(old(io).context(),old(io).slots()),
+            (r.1@.observed,final(io).slots_at(r.1@.cut)),
             r.1@.metadata.skip(old(io).metadata().len() as int),r.1@.sampled),
         match r.0 {
             Ok(dir) => {

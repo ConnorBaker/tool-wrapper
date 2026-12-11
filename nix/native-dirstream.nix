@@ -244,11 +244,11 @@ runCommand "linux-recursive-directory-stream" { } ''
     echo 'verus_exec_expr!({'
     sed -n '2366,2369p;2372p;2377p' "$rust" |
       sed -e 's/unsafe { fdopendir(dir_fd.as_raw_fd()) }/native_fdopendir::fdopendir(io,target,fd)/' \
-        -e '/let ptr =/a\    proof { native_fdopendir::physical_view(io); } let ghost sampled = ptr; let ghost observed = io.context(); let ghost metadata = io.metadata(); let ghost after_admission = io.events();' \
+        -e '/let ptr =/a\    proof { native_fdopendir::physical_view(io); } let ghost sampled = ptr; let ghost observed = io.context(); let ghost cut = io.history().len() as int; let ghost metadata = io.metadata(); let ghost after_admission = io.events();' \
         -e 's/ptr.is_null()/let Err(error) = ptr/' \
-        -e 's@return Err(io::Error::last_os_error());@let raw = release::drop_raw_owner(io,target,fd); return (Err(error),Ghost(Admission { sampled, observed, metadata, after_admission, raw_close: Some(raw) }));@' \
+        -e 's@return Err(io::Error::last_os_error());@let raw = release::drop_raw_owner(io,target,fd); return (Err(error),Ghost(Admission { sampled, observed, cut, metadata, after_admission, raw_close: Some(raw) }));@' \
         -e 's/dir_fd.into_raw_fd()/into_raw_fd(fd)/' \
-        -e 's/Ok((ReadDir::new(inner), new_parent_fd))/(Ok(NativeDirectory { fd: new_parent_fd, scan: ptr.unwrap(), was: Ghost(expected) }),Ghost(Admission { sampled, observed, metadata, after_admission, raw_close: None }))/'
+        -e 's/Ok((ReadDir::new(inner), new_parent_fd))/(Ok(NativeDirectory { fd: new_parent_fd, scan: ptr.unwrap(), was: Ghost(expected) }),Ghost(Admission { sampled, observed, cut, metadata, after_admission, raw_close: None }))/'
     echo '})'
   } > "$out/fdreaddir.rs"
   {

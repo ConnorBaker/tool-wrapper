@@ -112,8 +112,7 @@ spec fn can_close_after_publication<I:NativeIo+PathStatus,P:NativePath,C:Editor<
     forall|closed:Native<I,P,C>,report:Returned<Error>|
         closed.retired() && closed.scope() == started.scope()
         && #[trigger] publication::finished(closed.events(),pending.0.staged,pending.0.destination,pending.0.mode,edit,report)
-        ==> (closed.slot_at_retirement() == closed.actor().slots() &&
-            closed.actor().represents_root(pending.0._directory.path@))
+        ==> closed.actor().represents_root(pending.0._directory.path@)
 }
 
 impl<P:NativePath> Pending<P> {
@@ -144,6 +143,7 @@ impl<P:NativePath> Pending<P> {
             fs.prove_native_receipts();
             fs.prove_native_commit(self.0.staged,self.0.destination,self.0.mode);
             fs.prove_publication_descriptors();
+            fs.retirement_slots();
         }
         let ghost closed = native;
         let (actor,target) = native.into_actor();

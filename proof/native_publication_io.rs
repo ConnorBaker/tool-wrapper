@@ -12,7 +12,7 @@ use crate::native_direct_output::{
     PathIo, close_call, direct_open, entry_at, entry_from_file, entry_of, entry_reply, entry_value,
     fstat, not_found, regular_mode, retire_file, stat_at, stat_fd, statat,
 };
-use crate::native_directory::{Slots, has_slot};
+use crate::native_directory::{Physical, Slots, has_slot};
 use crate::native_fcntl::{self, Target};
 use crate::native_reservation::TempDir;
 use crate::path_coordinates::{coordinates, same_name, split_output};
@@ -1051,11 +1051,14 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         let log = self.events();
         let cut = self.cuts@[pos];
         let raw = &self.io.kernel;
+        assert(0 <= pos < log.len() && log.len() == self.cuts@.len());
         assert(owner_return(log[pos],parent) == Some(owner.fd));
         self.lifted_at(pos);
         successful_open(self.io.abi,self.prefix(pos),self.prefix(pos+1),cut.1,parent,owner.fd);
         assert(raw.history()[cut.0-1] == self.last(pos));
-        allocated_at(raw,cursor(self.start@,self.cuts@,pos),cut.0,cut.1,owner.fd);
+        let from = cursor(self.start@,self.cuts@,pos);
+        assert(slot_step(raw,from,cut.0,cut.1));
+        allocated_at(raw,from,cut.0,cut.1,owner.fd);
     }
 
     proof fn owner_step(&self, owner:Owner, parent:bool, index:int)
@@ -1260,6 +1263,13 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
 
     pub(super) closed spec fn slot_at_retirement(&self) -> Slots {
         self.io.kernel.slots_at(self.retirement_cut())
+    }
+
+    pub(super) proof fn retirement_slots(&self) where I:Physical
+        requires self.retired(),
+        ensures self.slot_at_retirement() == self.actor().slots(),
+    {
+        self.io.kernel.slots_at_current_cut();
     }
 
     pub(super) closed spec fn libc_target(&self) -> Target { self.target }

@@ -2,7 +2,7 @@
 
 pub(super) use crate::native_directory_stat::BlockStat;
 use crate::{
-    native_commit::musl_return,
+    native_commit::{current_slots, musl_return},
     native_directory::{self, Allocations, Physical, Slots},
     native_directory_stat::{self, Observed},
     native_fcntl::{self, Target},
@@ -55,7 +55,6 @@ pub(super) enum Event {
 pub(super) struct Context<F> {
     pub frame:F,
     pub returning_context:bool,
-    pub slots:Slots,
     pub allocations:Allocations,
     pub events:Seq<Event>,
 }
@@ -64,8 +63,10 @@ impl<K:State> Physical for K {
     type Frame=K::FrameShape;
     open spec fn frame(&self)->Self::Frame {self.context().frame}
     open spec fn returning_context(&self)->bool {self.context().returning_context}
-    open spec fn slots(&self)->Slots {self.context().slots}
+    open spec fn slots(&self)->Slots {current_slots(self)}
     open spec fn allocations(&self)->Allocations {self.context().allocations}
+
+    proof fn slots_at_current_cut(&self) {}
 }
 
 pub(super) trait State: Observed<Context=Context<Self::FrameShape>> {
@@ -74,7 +75,7 @@ pub(super) trait State: Observed<Context=Context<Self::FrameShape>> {
 }
 
 pub(super) proof fn physical_view<K:State>(io:&K)
-    ensures io.frame()==io.context().frame, io.slots()==io.context().slots,
+    ensures io.frame()==io.context().frame, io.slots()==current_slots(io),
         io.allocations()==io.context().allocations, io.returning_context()==io.context().returning_context,
 {}
 
@@ -82,29 +83,28 @@ pub(super) trait Directory:State+native_directory_stat::Kernel {
     // Linux F_GETFL ignores the unused variadic word. The C call has
     // no third argument and its hardware register value is unspecified.
     fn flags(&mut self,number:u32,fd:i32,command:i32)->(raw:i64)
-        requires fd>=0, command==F_GETFL, old(self).context().slots.contains_key(fd as u32),
+        requires fd>=0, command==F_GETFL, old(self).slots().contains_key(fd as u32),
         ensures crate::native_commit::unchanged_history(old(self),final(self)), final(self).metadata()==old(self).metadata(), final(self).context().frame==old(self).context().frame,
             final(self).context().returning_context==old(self).context().returning_context, final(self).context().events==old(self).context().events.push(Event::Flags(number,fd,command,raw)),
-            -4095<=raw<=i32::MAX, final(self).context().slots==old(self).context().slots,
+            -4095<=raw<=i32::MAX, final(self).slots()==old(self).slots(),
             final(self).context().allocations==old(self).context().allocations;
 
     fn install(&mut self,call:native_fcntl::Request)->(raw:i64)
-        requires call.fd>=0, call.command==2, call.argument==1, old(self).context().slots.contains_key(call.fd as u32),
+        requires call.fd>=0, call.command==2, call.argument==1, old(self).slots().contains_key(call.fd as u32),
         ensures crate::native_commit::carries_slots(old(self),final(self)),
             final(self).history()==old(self).history().push((
                 crate::native_commit::Call::SetFlags(call.opcode,call.fd,call.argument),
                 crate::native_commit::unit_word(raw))),
-            crate::native_commit::current_slots(final(self))==final(self).context().slots,
             final(self).metadata()==old(self).metadata(), final(self).context().frame==old(self).context().frame,
             final(self).context().returning_context==old(self).context().returning_context, final(self).context().events==old(self).context().events.push(Event::Install(call,raw)), -4095<=raw<=0,
-            final(self).context().slots==native_directory::marked(old(self).context().slots,call.fd,raw),
+            final(self).slots()==native_directory::marked(old(self).slots(),call.fd,raw),
             final(self).context().allocations==old(self).context().allocations,
-            final(self).context().slots.contains_key(call.fd as u32);
+            final(self).slots().contains_key(call.fd as u32);
 
     fn allocate(&mut self,fd:i32,target:Target,count:usize)->(r:Result<Self::Stream,i32>)
-        requires fd>=0, 0<count, old(self).context().slots.contains_key(fd as u32),
+        requires fd>=0, 0<count, old(self).slots().contains_key(fd as u32),
         ensures crate::native_commit::unchanged_history(old(self),final(self)), final(self).metadata()==old(self).metadata(), final(self).context().frame==old(self).context().frame,
-            final(self).context().returning_context==old(self).context().returning_context, final(self).context().slots==old(self).context().slots,
+            final(self).context().returning_context==old(self).context().returning_context, final(self).slots()==old(self).slots(),
             final(self).context().events==old(self).context().events.push(Event::Allocate(fd,count,unit(r))),
             match r {
                 Ok(stream)=>native_readdir::valid(stream) && stream.descriptor()==fd && stream.libc()==target &&
@@ -143,22 +143,24 @@ pub(super) open spec fn mark(target:Target,fd:i32,raw:i64)->Event {
 // can create a stream. The order of installation and allocation is public
 // to descriptor observers, including a failure after a successful install.
 pub(super) closed spec fn adopted<S:ScanState,F>(target:Target,fd:i32,trace:Seq<Event>,
-    before:Context<F>,after:Context<F>,r:Result<S,i32>)->bool {
+    before:(Context<F>,Slots),after:(Context<F>,Slots),r:Result<S,i32>)->bool {
+    let (before, prior_slots) = before;
+    let (after, slots) = after;
     &&& after.frame==before.frame && after.returning_context==before.returning_context
     &&& trace.len()>0
     &&& match trace[0] {
-        Event::Status(slot,Err(e)) if slot==fd => trace.len()==1 && r==Err(e) && after.slots==before.slots,
+        Event::Status(slot,Err(e)) if slot==fd => trace.len()==1 && r==Err(e) && slots==prior_slots,
         Event::Status(slot,Ok(info)) if slot==fd => {
-            if target is Gnu && !directory(info) {trace.len()==1 && r==Err(ENOTDIR) && after.slots==before.slots}
+            if target is Gnu && !directory(info) {trace.len()==1 && r==Err(ENOTDIR) && slots==prior_slots}
             else {
                 &&& trace.len()>1
                 &&& match trace[1] {
                     Event::Flags(_,_,_,raw) if trace[1]==get_flags(target,fd,raw) => {
                         match denied(target,info,raw) {
-                            Some(e)=>trace.len()==2 && r==Err(e) && after.slots==before.slots,
+                            Some(e)=>trace.len()==2 && r==Err(e) && slots==prior_slots,
                             None if target is Gnu => match trace[2] {
                                 Event::Install(_,raw) if trace[2]==mark(target,fd,raw) => {
-                                    &&& after.slots==native_directory::marked(before.slots,fd,raw)
+                                    &&& slots==native_directory::marked(prior_slots,fd,raw)
                                     &&& if raw<0 {trace.len()==3 && r==Err(errno(raw))}
                                         else {trace.len()==4 && trace[3]==Event::Allocate(fd,clamped(info),unit(r))}
                                 },
@@ -167,9 +169,9 @@ pub(super) closed spec fn adopted<S:ScanState,F>(target:Target,fd:i32,trace:Seq<
                             None=> {
                                 &&& trace[2]==Event::Allocate(fd,2048,unit(r))
                                 &&& match r {
-                                    Err(_)=>trace.len()==3 && after.slots==before.slots,
+                                    Err(_)=>trace.len()==3 && slots==prior_slots,
                                     Ok(_)=>trace.len()==4 && match trace[3] {
-                                        Event::Install(_,raw)=>trace[3]==mark(target,fd,raw) && after.slots==native_directory::marked(before.slots,fd,raw),
+                                        Event::Install(_,raw)=>trace[3]==mark(target,fd,raw) && slots==native_directory::marked(prior_slots,fd,raw),
                                         _=>false,
                                     },
                                 }
@@ -182,9 +184,9 @@ pub(super) closed spec fn adopted<S:ScanState,F>(target:Target,fd:i32,trace:Seq<
         },
         _=>false,
     }
-    &&& after.slots.contains_key(fd as u32)
-    &&& after.slots[fd as u32].descriptor.description==before.slots[fd as u32].descriptor.description
-    &&& after.slots[fd as u32].directory==before.slots[fd as u32].directory
+    &&& slots.contains_key(fd as u32)
+    &&& slots[fd as u32].descriptor.description==prior_slots[fd as u32].descriptor.description
+    &&& slots[fd as u32].directory==prior_slots[fd as u32].directory
     &&& allocation_effect(before.allocations,after.allocations,fd,r)
     &&& r matches Ok(stream) ==> native_readdir::valid(stream) && stream.descriptor()==fd && stream.libc()==target &&
         stream.cursor()==(native_readdir::Cursor{offset:0,size:0,tell:0})
@@ -198,10 +200,10 @@ pub(super) open spec fn allocation_effect<S:ScanState>(prior:Allocations,after:A
 }
 
 fn getfl<K:Directory>(io:&mut K,target:Target,fd:i32)->(out:(i32,i32,Ghost<i64>))
-    requires fd>=0, old(io).context().slots.contains_key(fd as u32),
+    requires fd>=0, old(io).slots().contains_key(fd as u32),
     ensures crate::native_commit::unchanged_history(old(io),final(io)), final(io).metadata()==old(io).metadata(), final(io).context().frame==old(io).context().frame,
         final(io).context().returning_context==old(io).context().returning_context,
-        final(io).context().slots==old(io).context().slots,
+        final(io).slots()==old(io).slots(),
         final(io).context().allocations==old(io).context().allocations,
         final(io).context().events==old(io).context().events.push(get_flags(target,fd,out.2@)),
         -4095<=out.2@<=i32::MAX, out.0==signed(out.2@), out.2@<0 ==> out.1==errno(out.2@),
@@ -213,13 +215,13 @@ fn getfl<K:Directory>(io:&mut K,target:Target,fd:i32)->(out:(i32,i32,Ghost<i64>)
 }
 
 fn cloexec<K:Directory>(io:&mut K,target:Target,fd:i32)->(out:(Result<(),i32>,Ghost<i64>))
-    requires fd>=0, old(io).context().slots.contains_key(fd as u32),
+    requires fd>=0, old(io).slots().contains_key(fd as u32),
     ensures crate::native_commit::retains(old(io),final(io)), final(io).metadata()==old(io).metadata(), final(io).context().frame==old(io).context().frame,
         final(io).context().returning_context==old(io).context().returning_context,
-        final(io).context().slots==native_directory::marked(old(io).context().slots,fd,out.1@),
+        final(io).slots()==native_directory::marked(old(io).slots(),fd,out.1@),
         final(io).context().allocations==old(io).context().allocations,
-        final(io).context().slots.contains_key(fd as u32),
-        old(io).context().slots[fd as u32].descriptor.close_on_exec ==> final(io).context().slots==old(io).context().slots,
+        final(io).slots().contains_key(fd as u32),
+        old(io).slots()[fd as u32].descriptor.close_on_exec ==> final(io).slots()==old(io).slots(),
         final(io).context().allocations==old(io).context().allocations,
         final(io).context().events==old(io).context().events.push(mark(target,fd,out.1@)),
         out.0==if out.1@<0 {Err(errno(out.1@))} else {Ok(())}, out.1@<=0,
@@ -227,8 +229,8 @@ fn cloexec<K:Directory>(io:&mut K,target:Target,fd:i32)->(out:(Result<(),i32>,Gh
     let request=native_fcntl::request(target,fd,2,1);
     let raw=io.install(request);
     proof {
-        if old(io).context().slots[fd as u32].descriptor.close_on_exec {
-            assert(io.context().slots =~= old(io).context().slots);
+        if old(io).slots()[fd as u32].descriptor.close_on_exec {
+            assert(io.slots() =~= old(io).slots());
         }
     }
     let (_,error)=native_fcntl::finish(target,raw);
@@ -236,28 +238,28 @@ fn cloexec<K:Directory>(io:&mut K,target:Target,fd:i32)->(out:(Result<(),i32>,Gh
 }
 
 pub(super) closed spec fn sampled_admission<S:ScanState,F>(
-    target:Target,fd:i32,before:Context<F>,after:Context<F>,metadata:Seq<native_directory_stat::Call>,
+    target:Target,fd:i32,before:(Context<F>,Slots),after:(Context<F>,Slots),metadata:Seq<native_directory_stat::Call>,
     r:Result<S,i32>,
 ) -> bool {
     exists|status:Result<BlockStat,i32>| #[trigger] native_directory_stat::observed(target,fd,metadata,status)
-        && adopted(target,fd,seq![Event::Status(fd,status)] + after.events.skip(before.events.len() as int),
+        && adopted(target,fd,seq![Event::Status(fd,status)] + after.0.events.skip(before.0.events.len() as int),
             before,after,r)
 }
 
 pub(super) fn fdopendir<K:Directory>(io:&mut K,target:Target,fd:i32)->(r:Result<K::Stream,i32>)
-    requires fd>=0, old(io).context().slots.contains_key(fd as u32),
+    requires fd>=0, old(io).slots().contains_key(fd as u32),
     ensures crate::native_commit::retains(old(io),final(io)),
-        sampled_admission(target,fd,old(io).context(),final(io).context(),
+        sampled_admission(target,fd,(old(io).context(),old(io).slots()),(final(io).context(),final(io).slots()),
             final(io).metadata().skip(old(io).metadata().len() as int),r),
-        final(io).context().slots.contains_key(fd as u32),
-        final(io).context().slots[fd as u32].descriptor.description==old(io).context().slots[fd as u32].descriptor.description,
-        final(io).context().slots[fd as u32].directory==old(io).context().slots[fd as u32].directory,
-        final(io).context().slots==old(io).context().slots ||
-            final(io).context().slots==native_directory::marked(old(io).context().slots,fd,0),
+        final(io).slots().contains_key(fd as u32),
+        final(io).slots()[fd as u32].descriptor.description==old(io).slots()[fd as u32].descriptor.description,
+        final(io).slots()[fd as u32].directory==old(io).slots()[fd as u32].directory,
+        final(io).slots()==old(io).slots() ||
+            final(io).slots()==native_directory::marked(old(io).slots(),fd,0),
         allocation_effect(old(io).context().allocations,final(io).context().allocations,fd,r),
         final(io).context().frame==old(io).context().frame,
         final(io).context().returning_context==old(io).context().returning_context,
-        old(io).context().slots[fd as u32].descriptor.close_on_exec ==> final(io).context().slots==old(io).context().slots,
+        old(io).slots()[fd as u32].descriptor.close_on_exec ==> final(io).slots()==old(io).slots(),
         r matches Ok(stream) ==> native_readdir::valid(stream) && stream.descriptor()==fd && stream.libc()==target &&
             stream.cursor()==(native_readdir::Cursor{offset:0,size:0,tell:0}),
 {
