@@ -13,6 +13,7 @@ use super::native_commit::{
     finished as open_finished, interrupted as open_interrupted, musl_return, x86,
 };
 use super::native_fcntl::Target as OpenTarget;
+use super::native_directory::{Slot as PhysicalSlot, Slots as PhysicalSlots};
 use super::native_stdio_guard::{self as low, Holder, PipeHistory};
 use super::signals::UnrestoredStop;
 use super::stdio_guard::{
@@ -315,7 +316,7 @@ spec fn open_reply<K: Linux>(result: Result<FileDesc,K::Error>) -> Reply {
     match result { Ok(fd) => Reply::Opened(fd.slot), Err(error) => Reply::Error(K::raw_errno(error)) }
 }
 
-spec fn null_flag_call(target:OpenTarget, reply:Reply) -> Option<Call> {
+spec fn repeated_cloexec_call(target:OpenTarget, reply:Reply) -> Option<Call> {
     match (target,reply) {
         (OpenTarget::Musl(abi),Reply::Opened(fd)) =>
             Some(Call::SetFlags(super::native_fcntl::call(abi,fd,2,1).opcode,fd,1)),
@@ -328,15 +329,15 @@ spec fn null_terminal(target:OpenTarget, flags:i32, previous:Seq<(Call,Reply)>,
 {
     &&& open_finished(null_call(target,b"/dev/null"@,flags),previous,
         null_opens(target,observed,reply),reply)
-    &&& null_flag_recorded(target,observed,reply)
+    &&& repeated_cloexec_recorded(target,observed,reply)
 }
 
 spec fn null_opens(target:OpenTarget, observed:Seq<(Call,Reply)>, reply:Reply) -> Seq<(Call,Reply)> {
-    if null_flag_call(target,reply) is Some { observed.drop_last() } else { observed }
+    if repeated_cloexec_call(target,reply) is Some { observed.drop_last() } else { observed }
 }
 
-spec fn null_flag_recorded(target:OpenTarget, observed:Seq<(Call,Reply)>, reply:Reply) -> bool {
-    null_flag_call(target,reply) matches Some(flag) ==>
+spec fn repeated_cloexec_recorded(target:OpenTarget, observed:Seq<(Call,Reply)>, reply:Reply) -> bool {
+    repeated_cloexec_call(target,reply) matches Some(flag) ==>
         observed.last().0 == flag && (observed.last().1 is Done || observed.last().1 is Error)
 }
 
@@ -374,6 +375,21 @@ spec fn pipe_effect<K: low::Linux>(before:&K, after:&K, reply:Reply) -> bool {
     }
 }
 
+spec fn duplicate_call(target:OpenTarget, source:i32, command:u32, minimum:i32) -> Call {
+    Call::Duplicate(if target.abi() is Arm { 25 } else { 72 },source,command,minimum)
+}
+
+spec fn duplicate_slots(before:PhysicalSlots, after:PhysicalSlots, source:i32, raw:i64) -> bool {
+    if raw < 0 { after == before } else {
+        let copy = raw as u32;
+        let borrowed = before[source as u32];
+        &&& raw >= 3 && before.contains_key(source as u32) && !before.contains_key(copy)
+        &&& after == before.insert(copy,PhysicalSlot {
+            descriptor: Descriptor { close_on_exec: true, ..borrowed.descriptor }, ..borrowed
+        })
+    }
+}
+
 trait Linux: low::Linux {
     type EnvMap: supervised_command::Ordered;
     fn changed_path_search(&self, command: &Command) -> bool;
@@ -394,16 +410,20 @@ trait Linux: low::Linux {
             native_commit::carries_slots(old(self),final(self)),
             pipe_effect(old(self),final(self),pipe_reply(*final(fds),raw));
 
-    fn fcntl_duplicate(&mut self, source: i32, command: u32, minimum: i32, fd: &FileDesc)
-        -> (r: Result<FileDesc,Self::Error>)
-        requires source == fd.slot, command == F_DUPFD_CLOEXEC, minimum == 3,
-        ensures match r {
-                Ok(dup) => same_description(*fd,dup) && fresh(old(self).table(),Some(dup)) &&
-                    final(self).table() == adopt(old(self).table(),Some(dup)),
-                Err(_) => final(self).table() == old(self).table(),
-            },
-            final(self).pipe_history().allocated == old(self).pipe_history().allocated, final(self).pipe_history().closed_input == old(self).pipe_history().closed_input,
-            final(self).pipe_history().launches == old(self).pipe_history().launches;
+    fn fcntl_duplicate(&mut self, opcode:u32, source:i32, command:u32, minimum:i32, fd:&FileDesc)
+        -> (raw:i64)
+        requires source == fd.slot, source >= 0, command == F_DUPFD_CLOEXEC, minimum == 3,
+            Call::Duplicate(opcode,source,command,minimum) == duplicate_call(old(self).target(),source,command,minimum),
+        ensures -4095 <= raw <= i32::MAX,
+            // The musl retest and fallback after EINVAL need their own effect law.
+            old(self).target() is Musl ==> raw != -22,
+            raw >= 0 ==> current_slots(old(self))[source as u32].descriptor.description == fd.description@,
+            duplicate_slots(current_slots(old(self)),current_slots(final(self)),source,raw),
+            final(self).history() == old(self).history().push((
+                Call::Duplicate(opcode,source,command,minimum),fd_word(raw))),
+            native_commit::carries_slots(old(self),final(self)),
+            final(self).pipe_history() == old(self).pipe_history(),
+            final(self).target() == old(self).target();
 
     fn raw_open_null(&mut self, opcode: u32, dir: Option<i32>, path: &[u8], flags: u32, mode: u32)
         -> (raw:i64)
@@ -625,13 +645,69 @@ fn pipe<K: Linux>(io: &mut K) -> Result<(FileDesc, FileDesc), K::Error> {
 
 const F_DUPFD_CLOEXEC: u32 = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/F_DUPFD_CLOEXEC.rs"));
 
+verus! {
+
+spec fn duplicate_effect<K:Linux>(before:&K, after:&K, source:FileDesc, r:Result<FileDesc,K::Error>) -> bool {
+    let call = duplicate_call(before.target(),source.slot,F_DUPFD_CLOEXEC,3);
+    let cut = before.history().len() as int;
+    &&& native_commit::retains(before,after)
+    &&& after.pipe_history() == before.pipe_history()
+    &&& match r {
+        Ok(copy) => {
+            &&& same_description(source,copy) && fresh(before.table(),Some(copy))
+            &&& after.table() == adopt(before.table(),Some(copy))
+            &&& duplicate_slots(current_slots(before),current_slots(after),source.slot,copy.slot as i64)
+            &&& after.history()[cut] == (call,Reply::Opened(copy.slot))
+            &&& if before.target() is Musl {
+                after.history().len() == cut + 2
+                && repeated_cloexec_recorded(before.target(),after.history(),Reply::Opened(copy.slot))
+            } else { after.history().len() == cut + 1 }
+        },
+        Err(error) => after.history().len() == cut + 1
+            && after.history()[cut] == (call,Reply::Error(K::raw_errno(error)))
+            && after.table() == before.table() && current_slots(after) == current_slots(before),
+    }
+}
+
+}
+
 #[verus_spec(r =>
-    ensures match r {
-        Ok(duped) => same_description(*fd,duped) && fresh(old(io).table(),Some(duped))
-            && final(io).table() == adopt(old(io).table(),Some(duped)),
-        Err(_) => final(io).table() == old(io).table(),
-    }, final(io).pipe_history().allocated == old(io).pipe_history().allocated, final(io).pipe_history().closed_input == old(io).pipe_history().closed_input,
-        final(io).pipe_history().launches == old(io).pipe_history().launches,
+    requires source == fd.slot, source >= 0, command == F_DUPFD_CLOEXEC, minimum == 3,
+    ensures duplicate_effect(old(io),final(io),*fd,r),
+)]
+fn duplicate_once<K: Linux>(
+    io:&mut K, source:i32, command:u32, minimum:i32, fd:&FileDesc,
+) -> Result<FileDesc,K::Error> {
+    proof_decl! { let ghost before = *io; }
+    let target = io.open_target();
+    let opcode = if matches!(target.architecture(),Abi::Arm) { arm::__NR_FCNTL } else { x86::__NR_FCNTL };
+    proof! { io.descriptor_cut(); }
+    let raw = match target {
+        OpenTarget::Gnu(_) => include!(concat!(env!("NATIVE_PIPES"), "/gnu-owned-duplicate.rs")),
+        OpenTarget::Musl(_) => include!(concat!(env!("NATIVE_PIPES"), "/musl-owned-duplicate.rs")),
+    };
+    proof! {
+        io.descriptor_cut();
+        if raw >= 0 {
+            let copy = raw as u32;
+            let slots = current_slots(io);
+            assert(io.table() =~= before.table().insert(copy,slots[copy].descriptor));
+        }
+    }
+    let (value,error) = match target {
+        OpenTarget::Gnu(_) => gnu_return(raw),
+        OpenTarget::Musl(_) => musl_return(raw),
+    };
+    match cvt_open(value,error) {
+        Ok(slot) => Ok(FileDesc {
+            slot, writer: fd.writer, object: fd.object, description: fd.description,
+        }),
+        Err(error) => Err(io.from_raw_error(error)),
+    }
+}
+
+#[verus_spec(r =>
+    ensures duplicate_effect(old(io),final(io),*fd,r),
 )]
 fn duplicate<K: Linux>(io: &mut K, fd: &FileDesc) -> Result<FileDesc, K::Error> {
     include!(concat!(env!("NATIVE_PIPES"), "/duplicate.rs"))
@@ -728,7 +804,7 @@ fn repeat_cloexec<K:Linux>(io:&mut K,fd:i32,command:i32,value:i32)
         old(io).table().contains_key(fd as u32), old(io).table()[fd as u32].close_on_exec,
     ensures native_commit::retains(old(io),final(io)),
         final(io).history().drop_last() =~= old(io).history(),
-        null_flag_recorded(old(io).target(),final(io).history(),Reply::Opened(fd)),
+        repeated_cloexec_recorded(old(io).target(),final(io).history(),Reply::Opened(fd)),
         current_slots(final(io)) == current_slots(old(io)), final(io).table() == old(io).table(),
         final(io).pipe_history() == old(io).pipe_history(), final(io).null_device() == old(io).null_device(),
         final(io).target() == old(io).target(),
@@ -745,7 +821,7 @@ fn open_once<K: Linux>(io: &mut K, path: &[u8], flags: i32, mode: i32) -> (r: Re
     ensures null_state(old(io),final(io),flags,r), native_commit::retains(old(io),final(io)),
         null_opens(old(io).target(),final(io).history(),open_reply::<K>(r)) ==
             old(io).history().push((null_call(old(io).target(),path@,flags),open_reply::<K>(r))),
-        null_flag_recorded(old(io).target(),final(io).history(),open_reply::<K>(r)),
+        repeated_cloexec_recorded(old(io).target(),final(io).history(),open_reply::<K>(r)),
         open_reply::<K>(r) == Reply::Error(4) ==>
             final(io).interruptions_left(null_call(old(io).target(),path@,flags)) <
                 old(io).interruptions_left(null_call(old(io).target(),path@,flags)),

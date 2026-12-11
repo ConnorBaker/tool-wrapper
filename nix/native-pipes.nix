@@ -144,7 +144,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     echo '{'
     sed -n '118p;128,129p' os/fd/owned.rs | sed \
       -e 's/libc::F_DUPFD_CLOEXEC/F_DUPFD_CLOEXEC/' \
-      -e 's/cvt(unsafe { libc::fcntl(self.as_raw_fd(), cmd, 3) })/io.fcntl_duplicate(fd.as_raw_fd(), cmd, 3, fd)/' \
+      -e 's/cvt(unsafe { libc::fcntl(self.as_raw_fd(), cmd, 3) })/duplicate_once(io, fd.as_raw_fd(), cmd, 3, fd)/' \
       -e 's/Ok(unsafe { OwnedFd::from_raw_fd(fd) })/Ok(fd)/'
     echo '}'
   } > "$out/duplicate.rs"
@@ -201,7 +201,19 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   ada3215946a79da13834950cdacab667c0bffdbb6bd7fbbb348bd0bf82fe2c88  src/fcntl/open.c
   4f9158fa2a76d09d5e51c432c47f3ea67eb5ded62b3964cb277791a4997b79c8  src/internal/syscall.h
   4eed462d9419cbaedeea23869fc24cd764ea5cdca6a219ad111a0c35a9a5d919  src/unistd/pipe2.c
+  6dbdeac47ffce25607ce4b1ea6dcb6205ba7e03489ffc10e3ba5946a9c655cf7  src/fcntl/fcntl.c
   HASHES
+    grep -Eq '^#define EINVAL[[:blank:]]+22$' arch/generic/bits/errno.h
+    {
+      echo '{'
+      sed -n '24,28p' src/fcntl/fcntl.c | sed \
+        -e 's/int ret = __syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, arg);/let raw = io.fcntl_duplicate(opcode,source,command,minimum,fd);/' \
+        -e 's/if (ret != -EINVAL) {/proof! { assert(raw != -22); }/' \
+        -e 's/if (ret >= 0)/if raw >= 0 { proof_decl! { let ghost copied = *io; }/' \
+        -e 's/__syscall(SYS_fcntl, ret, F_SETFD, FD_CLOEXEC);/proof! { io.descriptor_cut(); } repeat_cloexec(io,raw as i32,2,1); proof! { native_commit::retain(\&before,\&copied,io); } }/' \
+        -e 's/return __syscall_ret(ret);/raw/'
+      echo '}'
+    } > "$out/musl-owned-duplicate.rs"
     grep -Eq '^#define __NR_pipe2[[:blank:]]+59$' arch/aarch64/bits/syscall.h.in
     grep -Eq '^#define __NR_pipe2[[:blank:]]+293$' arch/x86_64/bits/syscall.h.in
     grep -Eq '^#define ENOSYS[[:blank:]]+38$' arch/generic/bits/errno.h
@@ -241,6 +253,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     tar --use-compress-program=${xz.bin}/bin/xz -xf ${gnuSrc} --strip-components=1 --wildcards \
       '*/io/fcntl.h' '*/nptl/cancellation.c' '*/sysdeps/unix/sysdep.h' \
       '*/sysdeps/unix/sysv/linux/open64.c' '*/sysdeps/unix/sysv/linux/sysdep.h' \
+      '*/sysdeps/unix/sysv/linux/fcntl64.c' '*/sysdeps/unix/sysv/linux/fcntl_nocancel.c' \
       '*/sysdeps/unix/sysv/linux/syscalls.list' \
       '*/sysdeps/unix/sysv/linux/bits/fcntl-linux.h' \
       '*/sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h' '*/sysdeps/unix/sysv/linux/x86/bits/fcntl.h'
@@ -249,12 +262,18 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   cd92028ed11c634751d7fca1f5114c4de0fd0dc3092cf5e435560af0b0965443  nptl/cancellation.c
   386a679967870ed6dbec6fff5b0120d1b865a6e422575792b6eee374e8b873da  sysdeps/unix/sysdep.h
   5340aa674a446f71e94d22382179e2b42687096ba0fa842ebb37fdcc3abfe0bc  sysdeps/unix/sysv/linux/open64.c
+  1a9e2c84a33536480b64ea3c4788ad458ae337bd11c937f8f892fa2b8e67678a  sysdeps/unix/sysv/linux/fcntl64.c
+  039109d85b5bf40f746b48fd64ce406f07129728f3025d61362e2c02633b6d1a  sysdeps/unix/sysv/linux/fcntl_nocancel.c
   8f16f3485c532be1030c90a86770d19dcf74674d4480e2348b274b1ef3174c83  sysdeps/unix/sysv/linux/sysdep.h
   03f686b820b2bff6b4e19ca0463267148ab2e49386ea58abca6dc7fcd0725660  sysdeps/unix/sysv/linux/syscalls.list
   33ca5fffcf66a26c3c115c82ef3458f0147c86a4c6932645839d800a657222a3  sysdeps/unix/sysv/linux/bits/fcntl-linux.h
   fdfba4a3e1d7f6ce33fcab50a6c2ef80917a1c1bbd97f22deadfb697defe477d  sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h
   385d7a9118790e783bb2c6273602faca25ffe71046606d1e3afbe19d5d67d4a8  sysdeps/unix/sysv/linux/x86/bits/fcntl.h
   HASHES
+    grep -Fxq 'weak_alias (__libc_fcntl64, fcntl)' sysdeps/unix/sysv/linux/fcntl64.c
+    grep -Fxq '  return __fcntl64_nocancel_adjusted (fd, cmd, arg);' sysdeps/unix/sysv/linux/fcntl64.c
+    sed -n '63s/return INLINE_SYSCALL_CALL (fcntl64, fd, cmd, (void \*) arg);/io.fcntl_duplicate(opcode,source,command,minimum,fd)/p' \
+      sysdeps/unix/sysv/linux/fcntl_nocancel.c > "$out/gnu-owned-duplicate.rs"
     sed -n -E 's/^pipe2[[:blank:]]+-[[:blank:]]+pipe2[[:blank:]]+i:fi[[:blank:]]+__pipe2[[:blank:]]+pipe2$/io.raw_pipe2(opcode,flags,fds)/p' \
       sysdeps/unix/sysv/linux/syscalls.list > "$out/gnu-pipe.rs"
     for arch in aarch64 x86; do
@@ -399,7 +418,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     sed -n '/^    fn pid(/,/^    }/p' | sed '1d;$d' | \
     sed 's/Pid::from_child(\&self.handle).as_raw_pid()/pid(\&self.handle)/' > "$out/pid.rs"
 
-  for f in pipe musl-pipe gnu-pipe stdio setup start spawn-success child close Stdin Stdout Stderr spawn adapter release-child admit pid reserve-stdio release-stdio guard-owner-check guard-ub-check scope-drop child-fd dup-cvt dup-retry remap duplicate null-path null-options null-read null-write null-access null-create null-open null-constants null-retry open-cvt musl-open gnu-open gnu-open-return; do
+  for f in pipe musl-pipe gnu-pipe stdio setup start spawn-success child close Stdin Stdout Stderr spawn adapter release-child admit pid reserve-stdio release-stdio guard-owner-check guard-ub-check scope-drop child-fd dup-cvt dup-retry remap duplicate gnu-owned-duplicate musl-owned-duplicate null-path null-options null-read null-write null-access null-create null-open null-constants null-retry open-cvt musl-open gnu-open gnu-open-return; do
     test -s "$out/$f.rs"
   done
 ''
