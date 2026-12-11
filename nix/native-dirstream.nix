@@ -72,6 +72,14 @@ runCommand "linux-recursive-directory-stream" { } ''
       sed 's/crate::io::Error::last_os_error().is_interrupted()/errno == EINTR/'
     echo '}'
   } > "$out/close.rs"
+  # Both open and final removal use the enclosing base, with the same
+  # cwd sentinel for the initial pathname. Keep the actual open expression.
+  test "$(sed -n '2357p' "$rust" | tr -d '[:space:]')" = 'parent_fd.unwrap_or(libc::AT_FDCWD),'
+  {
+    echo '{'
+    sed -n '2357s/libc::AT_FDCWD/AT_FDCWD/;2357s/,$//p' "$rust"
+    echo '}'
+  } > "$out/base.rs"
   # Vec's slice-copy contract models the owned slice inside CString.
   {
     echo '{'

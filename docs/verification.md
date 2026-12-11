@@ -544,6 +544,23 @@ a truncated terminating NUL or rejecting interrupted close fails the
 corresponding executable postcondition.
 [Verus refinement](../proof/native_dirstream.rs) · [Pinned sources](../nix/native-dirstream.nix)
 
+The frame bridge uses the unlink adapter's existing native entry map and
+live descriptor-to-directory observations. Its single-open contract
+preserves the incoming table on failure. A successful open inserts its
+returned slot with the directory object found at the exact request
+coordinate. Relative coordinates use the live parent slot's directory
+identity and a copied component. The initial path uses a native
+resolution sample tied to its exact spelling. After the observed close,
+the enclosing binding still supplies the original request for final
+removal, including the pinned cwd sentinel when needed. These laws give
+the recursive namespace proof per-operation obligations for its open,
+child and rmdir snapshots. Mount context belongs to the native directory
+identity. Alias effects and concurrent namespace changes are covered only
+under the corresponding namespace premises.
+[Frame bridge](../proof/native_dirstream.rs) ·
+[Linux relative lookup](https://man7.org/linux/man-pages/man2/openat.2.html) ·
+[Linux relative removal](https://man7.org/linux/man-pages/man2/unlinkat.2.html)
+
 The pinned Rust iterator holds one `Arc<InnerReadDir>` and copies each
 entry's C name, including its terminal NUL, into an independently owned
 buffer. The loop-local entry retains a sibling Arc and the owned name

@@ -1,6 +1,8 @@
 //! Directory stream ownership for the source-bound Linux remove_dir_all frame.
 
 use crate::inheritance::{Descriptor, DescriptorTable};
+use crate::native_unlink::{Entries, Name};
+use crate::prepare::component;
 use vstd::prelude::*;
 
 verus! {
@@ -140,6 +142,148 @@ fn frame(
             assert(preserves_live(removed, initial@));
             Frame { actions: Ghost(removed), result: Outcome::Return(removal), table }
         },
+    }
+}
+
+pub(super) const AT_FDCWD: i32 = include!(concat!(env!("RUST_SCRATCH"), "/AT_FDCWD.rs"));
+
+// These are the views already exposed by the native unlink kernel. The
+// directory object identifies the opened location, including mount context.
+// It is independent of the open-file-description identity in DescriptorTable.
+pub(super) type Bindings = Map<i32, nat>;
+pub(super) type RootLookup = Option<(Seq<u8>, Name)>;
+
+pub(super) open spec fn addressed(
+    table: Bindings, parent: Option<i32>, path: Seq<u8>, root: RootLookup,
+) -> Option<Name> {
+    match parent {
+        Some(fd) => if 0 <= fd && table.contains_key(fd) && component(path) {
+            Some((table[fd], path))
+        } else { None },
+        None => match root {
+            Some((spelling, key)) if spelling == path => Some(key),
+            _ => None,
+        },
+    }
+}
+
+// This is a contract on one returning kernel open, before fdopendir. The
+// final component obeys the pinned O_DIRECTORY | O_NOFOLLOW request.
+pub(super) open spec fn open_effect(
+    before: Bindings, opened: Bindings, entries: Entries,
+    parent: Option<i32>, path: Seq<u8>, root: RootLookup, reply: Result<i32, i32>,
+) -> bool {
+    match reply {
+        Err(_) => opened == before,
+        Ok(fd) => match addressed(before, parent, path, root) {
+            Some(key) => 0 <= fd && !before.contains_key(fd)
+                && entries.contains_key(key) && opened == before.insert(fd, entries[key]),
+            None => false,
+        },
+    }
+}
+
+fn enclosing_slot(parent_fd: Option<i32>) -> (fd: i32)
+    ensures fd == parent_fd.unwrap_or(AT_FDCWD),
+{ include!(concat!(env!("NATIVE_DIRSTREAM"), "/base.rs")) }
+
+pub(super) struct LiveDirectory {
+    pub fd: i32,
+    pub parent: Option<i32>,
+    pub path: Ghost<Seq<u8>>,
+    pub entry: Ghost<Name>,
+    pub object: Ghost<nat>,
+}
+
+impl LiveDirectory {
+    pub(super) open spec fn live(self, table: Bindings) -> bool {
+        table.contains_key(self.fd) && table[self.fd] == self.object@
+    }
+
+    pub(super) open spec fn anchored(self, table: Bindings, root: RootLookup) -> bool {
+        self.parent != Some(self.fd)
+            && addressed(table, self.parent, self.path@, root) == Some(self.entry@)
+    }
+
+    pub(super) fn admit(
+        parent: Option<i32>, path: Ghost<Seq<u8>>, root: Ghost<RootLookup>,
+        entries: Ghost<Entries>, before: Ghost<Bindings>, opened: Ghost<Bindings>,
+        reply: Result<i32, i32>, admission: Result<(), i32>,
+    ) -> (out: (Result<Self, i32>, Ghost<Bindings>))
+        requires open_effect(before@, opened@, entries@, parent, path@, root@, reply),
+        ensures
+            match reply {
+                Err(e) => out.0 == Err(e) && out.1@ == before@,
+                Ok(fd) => match admission {
+                    Err(e) => out.0 == Err(e) && out.1@ == before@,
+                    Ok(()) => {
+                        &&& out.0 matches Ok(dir)
+                        &&& dir.fd == fd && dir.parent == parent && dir.path@ == path@
+                        &&& Some(dir.entry@) == addressed(before@, parent, path@, root@)
+                        &&& dir.object@ == entries@[dir.entry@]
+                        &&& dir.live(out.1@) && out.1@ == opened@
+                        &&& dir.anchored(out.1@, root@)
+                    },
+                },
+            },
+    {
+        let fd = match reply { Ok(fd) => fd, Err(error) => return (Err(error), before) };
+        match adopt(fd as u32, admission) {
+            Err(error) => {
+                let ghost retired = opened@.remove(fd);
+                assert(retired =~= before@);
+                (Err(error), Ghost(retired))
+            },
+            Ok(adopted) => {
+                let ghost key = addressed(before@, parent, path@, root@).unwrap();
+                (Ok(Self { fd: adopted as i32, parent, path,
+                    entry: Ghost(key), object: Ghost(entries@[key]) }), opened)
+            },
+        }
+    }
+
+    // The readdir observation comes from this stream and contains the
+    // original d_name terminator. The returned copy can outlive the refill.
+    pub(super) fn child_operand(
+        &self, before: Ghost<Bindings>, observed: Ghost<(i32, Seq<u8>)>, raw: &[u8],
+    ) -> (out: (i32, Vec<u8>, Ghost<Name>))
+        requires self.live(before@), 0 <= self.fd, observed@ == (self.fd, raw@),
+            raw@.len() > 0, raw@.last() == 0, component(raw@.drop_last()),
+        ensures out.0 == self.fd, out.1@ == observed@.1, out.1@.last() == 0,
+            out.2@ == (self.object@, out.1@.drop_last()),
+            addressed(before@, Some(out.0), out.1@.drop_last(), None) == Some(out.2@),
+    {
+        let owned = own_name(raw);
+        (self.fd, owned, Ghost((self.object@, raw@.drop_last())))
+    }
+
+    // The sampled close has the Linux removal effect on this live slot.
+    // A source-bound close result and exhaustion together license rmdir.
+    pub(super) fn retire(
+        self, before: Ghost<Bindings>, closed: Ghost<Bindings>,
+        root: Ghost<RootLookup>, exhausted: bool, raw: i32, errno: i32,
+    ) -> (out: (bool, Ghost<Option<(i32, Seq<u8>, Name)>>))
+        requires self.live(before@), closed@ == before@.remove(self.fd),
+            self.anchored(before@, root@),
+        ensures
+            !closed@.contains_key(self.fd),
+            self.anchored(closed@, root@),
+            out.0 == (raw == 0 || errno == EINTR),
+            out.1@ == if out.0 && exhausted {
+                let base = self.parent.unwrap_or(AT_FDCWD);
+                Some((base, self.path@, self.entry@))
+            } else { None },
+    {
+        // The actual raw parent value is the saved request, including CWD
+        // for the top-level path. Its slot survives the stream release.
+        let continued = close_continues(raw, errno);
+        if continued && exhausted {
+            let base = enclosing_slot(self.parent);
+            let ghost removal = Some((base, self.path@, self.entry@));
+            (continued, Ghost(removal))
+        } else {
+            (continued, Ghost(None))
+        }
     }
 }
 

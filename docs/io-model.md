@@ -599,6 +599,15 @@ the live stream inherits ownership of that same slot and exposes its number
 as the base for child operations. A child call borrows that base throughout
 the call and leaves the enclosing level live.
 
+A successful open fixes the directory object for the returned slot. The
+opened object is the value of the exact entry looked up in the sampled
+incoming namespace. For a relative component, its entry key is the
+currently live parent's directory object paired with the raw component.
+The initial pathname supplies one native resolution observation for its
+original spelling. A later operation derives its entry key from its own
+live base sample. Final removal uses the original spelling and enclosing
+base after the stream closes.
+
 A returned entry owns a copy of its NUL-terminated name. The level consumes
 that copy as one relative component. The copy and a reference to the same
 stream remain live until the child action returns. A later directory read may
