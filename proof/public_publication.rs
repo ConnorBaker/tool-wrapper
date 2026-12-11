@@ -1,7 +1,6 @@
 //! The public result and retained owner use the reservation and publication laws.
 
 use crate::native_artifact::Error;
-use crate::native_commit::File;
 use crate::native_publication_io::{Editor, Native, NativeIo, NativePath};
 use crate::publication::{
     Publication, PublicationError, PublicationOperation, PublicationPath, PublishOutcome,
@@ -9,9 +8,11 @@ use crate::publication::{
 };
 use crate::{
     completion,
-    native_reservation::TempDir,
+    native_directory::Physical,
+    native_path_status::Kernel as PathStatus,
+    native_reservation::{NativeCleanup, TempDir, admits_cleanup, cleaned},
     producer, publication, reservation,
-    scratch_lease::named_cleanup::{NamedRemoval, ready, retired},
+    scratch_lease::{Branch, named_cleanup::{NamedRemoval, ready, retired}},
 };
 use vstd::prelude::*;
 
@@ -64,25 +65,39 @@ impl<P:PublicationPath> Pending<P> {
 }
 
 impl<P:NativePath> Pending<P> {
-    fn publish_native<I:NativeIo,C:Editor<Io=I>,L:NamedRemoval>(
-        self, fs:&mut Native<I,P,C>, cleanup:&mut L, edit:C,
-    ) -> (r:Returned<Error>)
-        requires old(fs).events().len() == 0, old(fs).active(), !self.0._directory.disable_cleanup, ready(old(cleanup),self.0._directory.path@),
-        ensures publication::finished(final(fs).events(),self.0.staged,self.0.destination,self.0.mode,edit,r),
-            publication::commit_operands(final(fs).events(),self.0.staged,self.0.destination,self.0.mode),
-            publication::owner_operands(final(fs).events()), final(fs).retired(),
-            final(fs).publication_descriptors(),
-            final(fs).native_receipts(), final(fs).native_commit(self.0.staged,self.0.destination,self.0.mode),
-            retired(old(cleanup),final(cleanup),self.0._directory.path@),
+    fn publish_native<I:NativeIo+Branch+PathStatus,C:Editor<Io=I>>(
+        self, mut native:Native<I,P,C>, edit:C,
+    ) -> (r:(Returned<Error>,I,Ghost<(Native<I,P,C>,NativeCleanup<I>)>))
+        requires native.events().len() == 0, native.active(), !self.0._directory.disable_cleanup,
+            !self.0._directory.path@.contains(0u8),
+            forall|closed:Native<I,P,C>,report:Returned<Error>|
+                closed.retired() &&
+                #[trigger] publication::finished(closed.events(),self.0.staged,self.0.destination,self.0.mode,edit,report)
+                ==> (closed.slot_at_retirement() == closed.actor().slots() &&
+                    admits_cleanup(&closed.actor(),closed.libc_target(),self.0._directory.path@)),
+        ensures ({
+            let (closed, cleanup) = r.2@;
+            &&& publication::finished(closed.events(),self.0.staged,self.0.destination,self.0.mode,edit,r.0)
+            &&& publication::commit_operands(closed.events(),self.0.staged,self.0.destination,self.0.mode)
+            &&& publication::owner_operands(closed.events()) && closed.retired()
+            &&& closed.publication_descriptors() && closed.native_receipts()
+            &&& closed.native_commit(self.0.staged,self.0.destination,self.0.mode)
+            &&& cleaned(&closed.actor(),&r.1,closed.libc_target(),self.0._directory.path@,cleanup)
+            &&& r.1.slots() == closed.slot_at_retirement()
+        }),
     {
-        let ghost (staged,dest,mode) = (self.0.staged,self.0.destination,self.0.mode);
-        let report = self.publish::<File,C,Error,Native<I,P,C>,L>(fs,cleanup,edit);
+        let fs = &mut native;
+        let report = pinned!("publish.rs");
         proof {
             fs.prove_native_receipts();
-            fs.prove_native_commit(staged,dest,mode);
+            fs.prove_native_commit(self.0.staged,self.0.destination,self.0.mode);
             fs.prove_publication_descriptors();
         }
-        report
+        let ghost closed = native;
+        let (actor,target) = native.into_actor();
+        // The tail call's returned value has been selected before Rust drops the receiver.
+        let (actor,cleanup) = self.0._directory.drop_native(actor,target);
+        (report,actor,Ghost((closed,cleanup@.unwrap())))
     }
 }
 
@@ -91,6 +106,15 @@ fn drop_pending<P,L:NamedRemoval>(pending:Pending<P>,cleanup:&mut L)
     ensures retired(old(cleanup),final(cleanup),pending.0._directory.path@),
 {
     pending.0._directory.drop(cleanup);
+}
+
+fn drop_pending_native<P,K:Branch+PathStatus>(pending:Pending<P>,actor:K,target:crate::native_fcntl::Target)
+    -> (r:(K,Ghost<Option<NativeCleanup<K>>>))
+    requires !pending.0._directory.disable_cleanup, !pending.0._directory.path@.contains(0u8),
+        admits_cleanup(&actor,target,pending.0._directory.path@),
+    ensures r.1@ matches Some(attempt) && cleaned(&actor,&r.0,target,pending.0._directory.path@,attempt),
+{
+    pending.0._directory.drop_native(actor,target)
 }
 
 // The borrowed argument to a builder is the same retained staged path. Its

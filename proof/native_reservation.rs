@@ -4,7 +4,9 @@ use crate::{
     native_commit::{Abi, Call as StatCall, Reply as StatReply},
     native_direct_output::PathIo,
     native_fcntl::Target,
-    native_mkdir,
+    native_metadata::Stat,
+    native_mkdir, native_named_entry,
+    native_path_status::{self as status, Kernel as PathStatus},
     native_publication_io::{initial, initial_observation, initially_examined},
     path_coordinates::{
         ResolveError, WorkingDirectory, coordinates, resolve_output, resolved_bytes, same_name,
@@ -15,7 +17,10 @@ use crate::{
         Reserved, child_named, chosen, directory_spelling, directory_target, fixed_dots, one_dot,
         staging_prefix,
     },
-    scratch_lease::named_cleanup::{NamedRemoval, ready, retired},
+    scratch_lease::{
+        Branch, named_admitted, named_outside, named_tree, run_named,
+        named_cleanup::{NamedRemoval, ready, retired},
+    },
     unix_path::{directory_prefix, entry_spelling, prefix},
 };
 use vstd::prelude::*;
@@ -284,6 +289,66 @@ impl<'a> Builder<'a> {
     { pinned!("tempdir.rs") }
 }
 
+pub(super) struct NativeCleanup<K> {
+    pub observed: K,
+    // The lookup failure ends removal. Success keeps both observations.
+    pub result: Result<(Stat,Result<(),i32>),i32>,
+}
+
+spec fn probe_received<K:PathStatus>(
+    before:&K, after:&K, target:Target, path:Seq<u8>, r:Result<Stat,i32>,
+) -> bool {
+    &&& status::unchanged(before,after)
+    &&& before.history().is_prefix_of(after.history())
+    &&& status::observed(target,before.linked(),path,after.history().skip(before.history().len() as int),r)
+}
+
+pub(super) closed spec fn admits_cleanup<K:Branch+PathStatus>(
+    io:&K, target:Target, path:Seq<u8>,
+) -> bool {
+    // A returned lookup can identify a stable root for the traversal. An
+    // initial error requires no root, including when the pathname is absent.
+    forall|at:K,s:Stat| #[trigger] probe_received(io,&at,target,path,Ok(s)) ==>
+        named_admitted(&at,path)
+}
+
+pub(super) closed spec fn cleaned<K:Branch+PathStatus>(
+    before:&K, after:&K, target:Target, path:Seq<u8>, attempt:NativeCleanup<K>,
+) -> bool {
+    let r = match attempt.result { Ok((s,_)) => Ok(s), Err(e) => Err(e) };
+    &&& probe_received(before,&attempt.observed,target,path,r)
+    &&& after.slots() == before.slots() && after.allocations() == before.allocations()
+    &&& after.frame().unlinks.take(before.frame().unlinks.len() as int) == before.frame().unlinks
+    &&& match attempt.result {
+        Err(_) => *after == attempt.observed,
+        Ok((_,r)) => {
+            &&& named_admitted(&attempt.observed,path)
+            &&& named_outside(after) == named_outside(&attempt.observed)
+            &&& crate::cleanup::pruned(named_tree(&attempt.observed).unwrap(),named_tree(after),r)
+        },
+    }
+}
+
+fn remove_staged<K:Branch+PathStatus>(mut io:K,target:Target,path:&[u8]) -> (r:(K,Ghost<NativeCleanup<K>>))
+    requires !path@.contains(0u8), admits_cleanup(&io,target,path@),
+    ensures cleaned(&io,&r.0,target,path@,r.1@),
+{
+    let ghost before = io;
+    let result = native_named_entry::probe(&mut io,target,path);
+    let ghost observed = io;
+    assert(probe_received(&before,&observed,target,path@,result));
+    match result {
+        Err(e) => {
+            assert(observed.frame().unlinks.take(before.frame().unlinks.len() as int) =~= before.frame().unlinks);
+            (io,Ghost(NativeCleanup { observed, result:Err(e) }))
+        },
+        Ok(s) => {
+            let (io,reply) = run_named(io,target,path,Ok(s));
+            (io,Ghost(NativeCleanup { observed, result:Ok((s,reply)) }))
+        },
+    }
+}
+
 impl TempDir {
     pub(super) fn path(&self) -> (r: &[u8]) ensures r@ == self.path@, { pinned!("owner-path.rs") }
 
@@ -293,6 +358,15 @@ impl TempDir {
             retired(old(io),final(io),self.path@)
         },
     { pinned!("owner-drop.rs") }
+
+    pub(super) fn drop_native<K:Branch+PathStatus>(self,io:K,target:Target)
+        -> (r:(K,Ghost<Option<NativeCleanup<K>>>))
+        requires self.disable_cleanup || (!self.path@.contains(0u8) && admits_cleanup(&io,target,self.path@)),
+        ensures r.0.slots() == io.slots(),
+            if self.disable_cleanup { r.0 == io && r.1@ is None } else {
+                r.1@ matches Some(attempt) && cleaned(&io,&r.0,target,self.path@,attempt)
+            },
+    { pinned!("owner-drop-native.rs") }
 }
 
 }

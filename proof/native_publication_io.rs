@@ -1167,6 +1167,18 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         }
     }
 
+    pub(super) closed spec fn actor(&self) -> I { self.io.kernel }
+
+    pub(super) closed spec fn slot_at_retirement(&self) -> Slots {
+        self.io.kernel.slots_at(self.retirement_cut())
+    }
+
+    pub(super) closed spec fn libc_target(&self) -> Target { self.target }
+
+    pub(super) fn into_actor(self) -> (r:(I,Target))
+        ensures r == (self.actor(),self.libc_target()),
+    { (self.io.kernel,self.target) }
+
     pub(super) fn new(io:I, target:Target) -> (r:Self)
         ensures r.events().len() == 0, r.active(),
     {

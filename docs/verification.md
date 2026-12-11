@@ -282,9 +282,24 @@ original success, staged sync error, rename error or directory-sync error.
 The publication receipt uses the descriptor map at the end of its close
 scope. An append-only extension preserves the native calls, table samples
 and retired-owner facts for that prefix, including when a later operation
-reuses a retired slot. The staging removal refinement still receives its
-own cleanup port. A remaining join carries the post-close table into that
-traversal's scope.
+reuses a retired slot. The source-linked `PendingOutput::publish` proof
+moves that same physical actor into the retained owner's destructor and
+keeps the selected publication report. Its named lookup observes the
+exact temporary pathname. A returning lookup error keeps its raw errno
+in the cleanup receipt and reaches no unlink or directory-open phase. A
+successful lookup goes to the shared named traversal on the same actor
+and returns with the same descriptor and directory-allocation maps. The
+proof assumes the publication cut's Linux slot sample and the traversal
+view describe the same map. It assumes successful no-follow status can
+admit a stable scope for that actual spelling. Identification with the
+original reservation requires the separate stable pathname premise.
+The same native destructor handles an unused pending owner without any
+publication. Producer scope proofs still track the retained owner and
+compiled drop points. Their remaining join carries one actor into those
+drop points through reservation, command construction and supervision.
+The publication and traversal proofs retain their existing raw
+projections at the seam. [Same-actor cleanup](../proof/public_publication.rs)
+· [Exact lookup and drop](../proof/native_reservation.rs)
 [Compiler gate](../nix/tests/editor-unwind.py) · [Pinned drop](../nix/native-commit.nix)
 · [Native trace](../nix/tests/producer_effects.py)
 
