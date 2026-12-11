@@ -18,8 +18,9 @@ use crate::{
         staging_prefix,
     },
     scratch_lease::{
-        Branch, named_admitted, named_outside, named_tree, run_named,
+        Branch, named_admitted,
         named_cleanup::{NamedRemoval, ready, retired},
+        named_outside, named_tree, run_named,
     },
     unix_path::{directory_prefix, entry_spelling, prefix},
 };

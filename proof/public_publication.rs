@@ -12,7 +12,10 @@ use crate::{
     native_path_status::Kernel as PathStatus,
     native_reservation::{NativeCleanup, TempDir, admits_cleanup, cleaned},
     producer, publication, reservation,
-    scratch_lease::{Branch, named_cleanup::{NamedRemoval, ready, retired}},
+    scratch_lease::{
+        Branch,
+        named_cleanup::{NamedRemoval, ready, retired},
+    },
 };
 use vstd::prelude::*;
 
