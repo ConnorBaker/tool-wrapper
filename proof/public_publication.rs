@@ -10,12 +10,14 @@ use crate::publication::{
 };
 use crate::{
     completion,
+    inheritance::{HookTarget, captured_bindings},
     native_commit::{self, Abi, Call as NativeCall, Reply as NativeReply},
     native_direct_output::PathIo,
-    native_directory::Physical,
+    native_directory::{Physical, descriptors},
     native_mkdir,
     native_named_entry::CurrentRoot as PathStatus,
     native_path_status::History as StatusHistory,
+    native_pipes::Command,
     native_reservation::{
         Create, NativeCleanup, TempDir, cleaned, cleanup_result, cleanup_retains, reserve_native,
         reserved, reserved_binding, reserved_paths,
@@ -389,30 +391,36 @@ spec fn builder_returned<M:Create+StatusHistory>(before:&M,after:&M,staged:Seq<u
     &&& after.native_target() == before.native_target()
 }
 
-trait BuilderWorld: Create + StatusHistory {
+pub(super) trait BuilderWorld: Create + StatusHistory {
     // Observe this process at the actual caller invocation's return.
-    fn observe_builder_return<C,E>(&mut self,staged:&[u8],reply:&Result<C,E>)
-        ensures builder_returned(old(self),final(self),staged@,*reply is Ok);
+    fn observe_builder_return(&mut self,staged:&[u8],reply:&Result<Command,Error>)
+        ensures builder_returned(old(self),final(self),staged@,*reply is Ok),
+            *reply matches Ok(command) ==> command_bindings(final(self),&command);
 }
 
-fn build<M:BuilderWorld,C,E,B:FnOnce(&Vec<u8>)->Result<C,E>>(
+pub(super) open spec fn command_bindings<M:BuilderWorld>(at_return:&M,command:&Command) -> bool {
+    captured_bindings(command.captures(),descriptors(native_commit::current_slots(at_return)))
+}
+
+fn build<M:BuilderWorld,B:FnOnce(&Vec<u8>)->Result<Command,Error>>(
     actor:&mut M,command:B,staged:&Vec<u8>,
-) -> (r:Result<C,E>)
+) -> (r:Result<Command,Error>)
     requires command.requires((staged,)),
     ensures command.ensures((staged,),r),
         builder_returned(old(actor),final(actor),staged@,r is Ok),
+        r matches Ok(command) ==> command_bindings(final(actor),&command),
 {
     let reply = pinned!("build.rs");
     actor.observe_builder_return(staged.as_slice(),&reply);
     reply
 }
 
-type Built<M,C,W> = Result<(reservation::Reserved<OutputPath,TempDir>,C),
+pub(super) type Built<M,W> = Result<(reservation::Reserved<OutputPath,TempDir>,Command),
     (RunResult<Error,W>,Ghost<Option<NativeCleanup<M>>>)>;
 
-spec fn after_builder<M:PathStatus,C,W>(
+spec fn after_builder<M:PathStatus,W>(
     owner:reservation::Reserved<Vec<u8>,TempDir>, target:crate::native_fcntl::Target,
-    at_return:&M, after:&M, reply:Result<C,Error>, result:Built<M,C,W>,
+    at_return:&M, after:&M, reply:Result<Command,Error>, result:Built<M,W>,
 ) -> bool {
     match reply {
         Ok(command) => result matches Ok((view,built)) &&
@@ -423,14 +431,14 @@ spec fn after_builder<M:PathStatus,C,W>(
 }
 
 #[verifier::prophetic]
-spec fn prepared_builder<K,S,M,B,C,W>(
+spec fn prepared_builder<K,S,M,B,W>(
     input:Seq<u8>,target:crate::native_fcntl::Target,cwd:&Cwd<K>,stat:&S,command:B,
-    actor:&M,result:Built<M,C,W>,
+    actor:&M,result:Built<M,W>,
 ) -> bool
     where K:CwdKernel, S:PathIo, M:BuilderWorld<MkdirScope=CoordinateScope>+PathStatus,
-        B:FnOnce(&Vec<u8>)->Result<C,Error>,
+        B:FnOnce(&Vec<u8>)->Result<Command,Error>,
 {
-    exists|before:M,returned:M,owner:reservation::Reserved<Vec<u8>,TempDir>,reply:Result<C,Error>|
+    exists|before:M,returned:M,owner:reservation::Reserved<Vec<u8>,TempDir>,reply:Result<Command,Error>|
         #![trigger after_builder(owner,target,&returned,actor,reply,result),
             builder_returned(&before,&returned,owner.staged@,reply is Ok)]
         reserved(input,target,cwd.observations(),stat.history(),before.mkdirs(),Ok(owner))
@@ -439,28 +447,50 @@ spec fn prepared_builder<K,S,M,B,C,W>(
             && after_builder(owner,target,&returned,actor,reply,result)
 }
 
-fn reserve_and_build<K,S,M,B,C,W>(
-    cwd:&mut Cwd<K>, stat:&mut S, mut actor:M, target:crate::native_fcntl::Target, input:&[u8], command:B,
-) -> (r:(M,Built<M,C,W>))
+pub(super) closed spec fn builder_domain<K,S,M,B>(
+    input:Seq<u8>,target:crate::native_fcntl::Target,command:B,
+) -> bool
     where K:CwdKernel, S:PathIo, M:BuilderWorld<MkdirScope=CoordinateScope>+PathStatus,
-        B:FnOnce(&Vec<u8>)->Result<C,Error>,
-    requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0, actor.mkdirs().len() == 0,
-        target == K::libc(), target == actor.native_target(),
-        forall|c:Cwd<K>,s:S,before:M,owner:reservation::Reserved<Vec<u8>,TempDir>|
-            #[trigger] reserved(input@,target,c.observations(),s.history(),before.mkdirs(),Ok(owner))
-            ==> {
-                &&& command.requires((&owner.staged,))
-                &&& forall|returned:M| #[trigger] builder_returned(&before,&returned,owner.staged@,false)
-                    ==> returned.represents_root(owner._directory.path@)
-            },
-    ensures match r.1 {
+        B:FnOnce(&Vec<u8>)->Result<Command,Error>,
+{
+    forall|c:Cwd<K>,s:S,before:M,owner:reservation::Reserved<Vec<u8>,TempDir>|
+        #[trigger] reserved(input,target,c.observations(),s.history(),before.mkdirs(),Ok(owner))
+        ==> {
+            &&& command.requires((&owner.staged,))
+            &&& forall|returned:M| #[trigger] builder_returned(&before,&returned,owner.staged@,false)
+                ==> returned.represents_root(owner._directory.path@)
+        }
+}
+
+#[verifier::prophetic]
+pub(super) closed spec fn preparation_returned<K,S,M,B,W>(
+    input:Seq<u8>,target:crate::native_fcntl::Target,cwd:&Cwd<K>,stat:&S,command:B,
+    actor:&M,result:Built<M,W>,
+) -> bool
+    where K:CwdKernel, S:PathIo, M:BuilderWorld<MkdirScope=CoordinateScope>+PathStatus,
+        B:FnOnce(&Vec<u8>)->Result<Command,Error>,
+{
+    match result {
         Err((report,receipt)) if receipt@ is None => {
             &&& report.cleanup == StagingCleanup::NoOwner
-            &&& report.outcome matches Err(error) && reserved(input@,target,
-                final(cwd).observations(),final(stat).history(),r.0.mkdirs(),Err(error))
+            &&& report.outcome matches Err(error) && reserved(input,target,
+                cwd.observations(),stat.history(),actor.mkdirs(),Err(error))
         },
-        _ => prepared_builder(input@,target,final(cwd),final(stat),command,&r.0,r.1),
-    },
+        _ => prepared_builder(input,target,cwd,stat,command,actor,result),
+    }
+}
+
+pub(super) fn reserve_and_build<K,S,M,B,W>(
+    cwd:&mut Cwd<K>, stat:&mut S, mut actor:M, target:crate::native_fcntl::Target, input:&[u8], command:B,
+) -> (r:(M,Built<M,W>))
+    where K:CwdKernel, S:PathIo, M:BuilderWorld<MkdirScope=CoordinateScope>+PathStatus,
+        B:FnOnce(&Vec<u8>)->Result<Command,Error>,
+    requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0, actor.mkdirs().len() == 0,
+        target == K::libc(), target == actor.native_target(),
+        builder_domain::<K,S,M,B>(input@,target,command),
+    ensures preparation_returned(input@,target,final(cwd),final(stat),command,&r.0,r.1),
+        r.1 matches Ok((view,built)) ==> command_bindings(&r.0,&built)
+            && !view._directory.disable_cleanup && !view._directory.path@.contains(0u8),
         cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
 {
     use crate::native_reservation as native;
