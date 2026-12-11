@@ -325,7 +325,10 @@ projection depends on the actor and report supplied at completion entry
 and the caller's editor contract. The native parent proof now passes its
 returned actor directly into the initial publication view. The projection
 from that view's physical slots yields the descriptor table after command
-destruction, and the original report keeps the recorded signal restoration.
+destruction. The original report keeps both the wait result derived from
+the native supervision stage and the recorded signal restoration. The
+handoff also retains the inherited capture proof on launch and the ordered
+command destruction report.
 The source-linked reservation passes its exact staged child to the user's
 builder. A reservation error skips that call. The actual callback return
 supplies its command or error and records a checkpoint in the native

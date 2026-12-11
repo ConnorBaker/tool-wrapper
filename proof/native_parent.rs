@@ -563,7 +563,7 @@ pub(crate) fn run_command<T,K,S,P,const MUSL:bool>(
         P: ProcessId,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         files::captured_bindings(command.captures(),pipes.table()),
-    ensures launch::reported::<LinuxLaunch<T,K>>(r.1@.stage,delivery::watched_mask(),r.0),
+    ensures launch::reported(r.1@.stage,delivery::watched_mask(),Error::ImplicitPipes,r.0),
         launch::signal_reported(r.1@.stage,&r.1@.restored,r.0),
         final(process).queries() == old(process).queries().push(delivery::getpid_opcode(arch)),
         r.1@.command.identity@ == command.identity@,
@@ -597,7 +597,7 @@ pub(crate) fn run_command<T,K,S,P,const MUSL:bool>(
     let ghost before = parent.pipes.kernel.table();
     let ghost inherited = parent.inherited();
     proof {
-        assert(launch::reported::<LinuxLaunch<T,K>>(stage,delivery::watched_mask(),report));
+        assert(launch::reported(stage,delivery::watched_mask(),Error::ImplicitPipes,report));
         assert(launch::signal_reported(stage,&restored,report));
     }
     let (after,callbacks) = command_drop::release(parent.pipes.kernel,command);
@@ -626,7 +626,13 @@ fn release_to_publication<T,K,S,P,V,C,const MUSL:bool>(
         crate::native_directory::descriptors(crate::native_commit::current_slots(&r.1.actor())) == r.2@.after,
         r.1.events().len() == 0, r.1.active(), r.1.libc_target() == target,
         r.1.scope() == crate::native_publication_io::Native::<K,V,C>::start_scope(&r.1.actor(),target),
-        crate::launch::signal_reported(r.2@.stage,&r.2@.restored,r.0),
+        launch::reported(r.2@.stage,delivery::watched_mask(),Error::ImplicitPipes,r.0),
+        launch::signal_reported(r.2@.stage,&r.2@.restored,r.0),
+        r.2@.stage matches Stage::Spawned(admission,_,_) ==> (
+            r.2@.inherited matches Some((pid,table)) && pid == admission.pid
+            && files::captured_bindings(command.captures(),table)),
+        command_drop::complete(r.2@.command.hooks@,r.2@.callbacks.0,r.2@.before,r.2@.callbacks.1),
+        r.2@.after == retire_configured_stdio(r.2@.callbacks.1,&r.2@.command),
 {
     use crate::native_commit::Abi;
     use crate::native_fcntl::Target;

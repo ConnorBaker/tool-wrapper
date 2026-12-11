@@ -301,7 +301,7 @@ fn drive<'a, P, S>(
         crate::inheritance::captured_bindings(old(command).captures(),old(parent).table()),
         watched == &watched_mask(), P::watches(*watched), S::members(*watched).contains(17), pid == expected@.0, lease == expected@.1,
     ensures final(parent).state().saved is None, final(command).invocation().0 == old(command).invocation().0,
-        launch::reported::<P>(final(parent).state().stage,watched_mask(),r),
+        launch::reported(final(parent).state().stage,watched_mask(),P::pipe_diagnostic(),r),
         launch::signal_reported(final(parent).state().stage,final(signals),r),
         launch::lease_report(old(parent),final(parent),old(command),final(command),lease,r),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
@@ -322,7 +322,7 @@ fn supervise_command<P, S, K>(
         S::members(watched_mask()).contains(17),
         crate::inheritance::captured_bindings(old(command).captures(),old(parent).table()),
     ensures final(parent).state().saved is None, final(command).invocation().0 == old(command).invocation().0,
-        launch::reported::<P>(final(parent).state().stage,watched_mask(),r),
+        launch::reported(final(parent).state().stage,watched_mask(),P::pipe_diagnostic(),r),
         launch::signal_reported(final(parent).state().stage,final(signals),r),
         launch::lease_report(old(parent),final(parent),old(command),final(command),lease,r),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
@@ -345,7 +345,7 @@ pub(super) fn run_command<P, S, K>(
         S::members(watched_mask()).contains(17),
         crate::inheritance::captured_bindings(command.captures(),old(parent).table()),
     ensures final(parent).state().saved is None, r.1.invocation().0 == command.invocation().0,
-        launch::reported::<P>(final(parent).state().stage,watched_mask(),r.0),
+        launch::reported(final(parent).state().stage,watched_mask(),P::pipe_diagnostic(),r.0),
         launch::signal_reported(final(parent).state().stage,final(signals),r.0),
         launch::lease_report(old(parent),final(parent),&command,&r.1,lease,r.0),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>

@@ -295,7 +295,7 @@ verus! {
         state: completion::CompletionState<K,E>, completed_callback: K, phase: completion::ExitPhase, forwarded: Result<i32,E>,
     )
         requires
-            launch::reported::<P>(stage,watched,report), outcome == report.result(),
+            launch::reported(stage,watched,P::pipe_diagnostic(),report), outcome == report.result(),
             completion::completed(outcome, state, completed_callback, phase, forwarded),
             entry::returned(entry, callback, byte), entry.len() >= 3,
             entry[2] matches entry::Event::Called(_, _, r) && r == forwarded,
@@ -320,7 +320,7 @@ verus! {
         path:P, command:Cmd, scratch:S, editor:C, result:Result<direct::DirectEditOutcome<producer::RunResult<E>>,direct::DirectEditCause<E>>,
     )
         requires direct::produced(log,path,command,scratch,editor,run,result),
-            run matches Some((_,_,r)) ==> r == report && launch::reported::<L>(stage,watched,report),
+            run matches Some((_,_,r)) ==> r == report && launch::reported(stage,watched,L::pipe_diagnostic(),report),
         ensures log.len() > 1 ==> {
             let selected = match (log[0], log[1]) {
                 (direct::Event::Lookup(_,before), direct::Event::Lookup(_,Ok(Some(after))))
@@ -376,7 +376,7 @@ verus! {
         log:Seq<publication::Event<P,H,C,E>>, result:Result<publication::PublishOutcome<producer::RunResult<E>>,publication::PublicationError<E>>,
     )
         requires reservation::performed(target,build,scratch,editor,run,state,log,result),
-            run matches Some((_,_,observed)) ==> observed == report && launch::reported::<L>(stage,watched,report),
+            run matches Some((_,_,observed)) ==> observed == report && launch::reported(stage,watched,L::pipe_diagnostic(),report),
         ensures log.len() > 0 ==> (target matches Ok(reserved) && {
             &&& reaped_status(stage,report,child::WaitStatus(0))
             &&& build.prepared(reserved.staged) matches Ok(command) &&

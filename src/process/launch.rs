@@ -188,8 +188,8 @@ verus! {
 
     }
 
-    pub(super) open spec fn reported<P: Parent>(
-        stage: Stage<P::Mask,P::Error>, watched: P::Mask, report: Report<P::Error>,
+    pub(super) open spec fn reported<M,E>(
+        stage: Stage<M,E>, watched:M, pipe_error:E, report:Report<E>,
     ) -> bool {
         match stage {
             Stage::Initial => report.outcome is SetupFailed,
@@ -202,7 +202,7 @@ verus! {
                 &&& match completed {
                     Ok(status) => admission.pipes() == (false,false) && stop is None
                         && super::child::decoded(status.0) == Some(super::child::Child::Exited(status)),
-                    Err((error,_)) => admission.pipes() != (false,false) ==> error == P::pipe_diagnostic() && stop is None,
+                    Err((error,_)) => admission.pipes() != (false,false) ==> error == pipe_error && stop is None,
                 }
             },
             _ => false,
@@ -381,7 +381,7 @@ verus! {
         old(signals).phase() == signals::Phase::Setup(*watched), P::watches(*watched),
         S::members(*watched).contains(17),
         inheritance::captured_bindings(old(command).captures(),old(io).table()),
-    ensures final(io).state().saved is None, reported::<P>(final(io).state().stage,*watched,r),
+    ensures final(io).state().saved is None, reported(final(io).state().stage,*watched,P::pipe_diagnostic(),r),
         final(command).invocation().0 == old(command).invocation().0,
         final(io).state().stage matches Stage::Spawned(admission,_,_) ==>
             final(io).invoked() == Some((old(command).invocation().0,Some(admission.group.configured()))),
