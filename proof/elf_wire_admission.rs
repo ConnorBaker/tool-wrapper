@@ -306,7 +306,7 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator> Slices<'a> for Fi
         &&& state.terminal() is Some ==> history::may_fail(self.image().len(),state.calls@)
         &&& loaded(self.origin@,state.io,loads,state.error@)
     }
-    fn read_window(self, at: u64, n: u64, state: &mut Self::State)
+    fn read_bytes_at(self, at: u64, n: u64, state: &mut Self::State)
         -> (r: Result<&'a [u8], Error>)
     {
         let ghost before = *state;

@@ -645,6 +645,13 @@ joint native check over a contiguous image and the extracted generic typed
 `ReadRef` arithmetic proof, so it remains a trial.
 [Shared cache proof](../proof/object_elf.rs) · [Typed reads](../proof/elf_typed_reads.rs)
 
+The typed defaults and the admission reader now use one positioned-read
+contract and one byte-window law. Removing the forwarding interface and its
+error projections saves 39 physical lines in the Verus proof and its source
+extraction. Verus rejects changing a malformed window to an unsupported
+version. The locked typed-read arithmetic and native checks still apply.
+[Positioned contract](../proof/elf_wire_tables.rs) · [Typed reads](../proof/elf_typed_reads.rs)
+
 Three aarch64 Kani probes checked the staging adapter's exact creation flag,
 duplication minimum and returned slots or errors, and the actual standard
 library write loop for two-byte payloads. Regressions in the flag, minimum

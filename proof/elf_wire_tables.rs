@@ -2,7 +2,7 @@
 
 use crate::{
     elf::Tables,
-    elf_typed_reads::{self, Borrow, Bytes, Positioned, byte_reply},
+    elf_typed_reads::{self, Borrow, Positioned, byte_reply},
     elf_wire_rows::{self, WireRow, read_value, wire_value},
     file_bytes::located,
     metadata_cache::history::ReadFailure,
@@ -140,32 +140,16 @@ pub(super) trait Slices<'a>: Views<'a> {
     type State: Trace;
     spec fn ready(self, state: &Self::State) -> bool;
 
-    fn read_window(self, at: u64, len: u64, state: &mut Self::State) -> (r: Result<&'a [u8], Error>)
+    fn read_bytes_at(self, at: u64, len: u64, state: &mut Self::State) -> (r: Result<&'a [u8], Error>)
         requires self.ready(old(state)), old(state).terminal() is None,
         ensures self.ready(final(state)),
             final(state).calls() == old(state).calls().push((at,len)),
-            elf_typed_reads::single(byte_reply(self.image(),self.size(),at,len,Error::Malformed), (at,len),
-                map_ok(r, |bytes:&[u8]| bytes@), final(state), |e| read_failure(e)),
+            elf_typed_reads::single(byte_reply(self,at,len), (at,len),
+                map_ok(r, |bytes:&[u8]| bytes@), final(state)),
             final(state).terminal() is Some ==> len > 0 && available(self,at,len),
             r matches Ok(bytes) ==> self.image().len() <= u64::MAX &&
                 bytes.len() == len && located(self.image(), at as int, bytes@);
 
-}
-
-impl<'a,R: Slices<'a>> Bytes<'a> for R {
-    type Error = Error;
-    open spec fn image(&self) -> Seq<u8> { ImageData::image(*self) }
-    open spec fn size(&self) -> u64 { ImageData::size(*self) }
-    type State = <R as Slices<'a>>::State;
-    open spec fn ready(&self, state: &Self::State) -> bool { Slices::ready(*self,state) }
-    open spec fn read_failure(error: Error) -> Option<ReadFailure> { read_failure(error) }
-    open spec fn format_error() -> Error { Error::Malformed }
-    fn byte_base(bytes: &[u8]) -> *const u8 { <R as Views<'a>>::byte_base(bytes) }
-    fn overflow() -> Error { Error::Malformed }
-
-    fn read_bytes_at(&self, at: u64, len: u64, state: &mut Self::State) -> Result<&'a [u8], Error> {
-        self.read_window(at,len,state)
-    }
 }
 
 spec fn maybe(key: Option<Request>) -> Seq<Request> {
@@ -438,7 +422,7 @@ impl WireRow {
         requires old(state).terminal() is None, Slices::ready(*data,old(state)),
         ensures finished(data, match elf_wire_rows::file_range(self.0@) {
             None => { let nothing:&[u8] = &[]; Some(nothing@) },
-            Some((at, len)) => as_option(byte_reply(ImageData::image(*data),ImageData::size(*data),at,len,Error::Malformed)),
+            Some((at, len)) => as_option(byte_reply(*data,at,len)),
         }, map_ok(r, |bytes:&[u8]| bytes@), maybe(elf_wire_rows::file_range(self.0@)), old(state), final(state)),
     {
         broadcast use append_empty;
@@ -481,7 +465,7 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
         let region = elf_wire_rows::file_range(row.0@);
         let bytes = match region {
             None => { let nothing:&[u8] = &[]; Ok(nothing@) },
-            Some((at,len)) => byte_reply(self.data.image(),self.data.size(),at,len,Error::Malformed),
+            Some((at,len)) => byte_reply(self.data,at,len),
         };
         (bytes,maybe(region))
     }

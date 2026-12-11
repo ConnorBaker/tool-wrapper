@@ -109,7 +109,7 @@ let
         sed -n "$1" "$reader" | sed \
           -e 's/mem::size_of::<T>()/WIDTH/g' \
           -e 's/WIDTH\.try_into().map_err(|_| ())?/WIDTH as u64/' \
-          -e '/\.try_into()/d; s/\.ok_or(())?$/.ok_or(R::overflow())? as u64;/; /\.map_err(|_| ())?;/d' \
+          -e '/\.try_into()/d; s/\.ok_or(())?$/.ok_or(Error::Malformed)? as u64;/; /\.map_err(|_| ())?;/d' \
           -e 's/\.read_bytes(offset, size)/.read_bytes(offset, size, state)/' \
           -e 's/from_bytes(bytes)/Self::cast_one(bytes)/; s/slice_from_bytes(bytes, count)/Self::cast_slice(bytes, count)/'
         echo '}'

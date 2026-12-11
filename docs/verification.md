@@ -449,9 +449,10 @@ identifier, byte order, direct and extended counts, and the default typed
 `ReadRef` methods. The typed methods request the wire width, or the checked
 count times the wire width, at the supplied offset. A successful reply
 locates the bytes in the original image. A checked size overflow issues
-no request. The model uses the same width-indexed byte borrow and element count
-from the typed read through table admission. A single wire layout defines
-the header fields for the mathematical view and its instrumented reader.
+no request. The typed defaults use the same positioned byte-read contract as
+table admission. The width-indexed borrow and element count then pass through
+admission. One wire layout defines the header fields for the mathematical view
+and its instrumented reader.
 The Rust compiler checks the native type sizes and alignments. Kani exercises
 scalar fields and physical borrowed addresses through the native casts,
 including an empty file-backed row's declared address in a memory image.

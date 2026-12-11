@@ -1,7 +1,7 @@
 //! Positioned requests made by the locked ReadRef defaults.
 
 use crate::{
-    metadata_cache::history::ReadFailure,
+    elf_wire_tables::{Error, ImageData, Slices, available, read_failure},
     table_driver::{self, Trace},
 };
 use vstd::prelude::*;
@@ -19,53 +19,30 @@ pub(super) open spec fn extent<const WIDTH: usize>(count: usize) -> Option<u64> 
 // A typed borrow carries the exact byte window supplied by ReadRef.
 pub(super) struct Borrow<'a, const WIDTH: usize> { pub(super) bytes: &'a [u8], pub(super) count: usize }
 
-pub(super) trait Bytes<'a> {
-    type Error;
-    spec fn image(&self) -> Seq<u8>;
-    spec fn size(&self) -> u64;
-    type State: Trace;
-    spec fn ready(&self, state: &Self::State) -> bool;
-    spec fn read_failure(error: Self::Error) -> Option<ReadFailure>;
-    spec fn format_error() -> Self::Error;
-    // The base delivered by native [u8]::as_ptr on this invocation.
-    fn byte_base(bytes: &[u8]) -> *const u8;
-    fn overflow() -> (r: Self::Error) ensures r == Self::format_error();
-
-    fn read_bytes_at(&self, at: u64, len: u64, state: &mut Self::State) -> (r: Result<&'a [u8], Self::Error>)
-        requires self.ready(old(state)), old(state).terminal() is None,
-        ensures self.ready(final(state)),
-            final(state).calls() == old(state).calls().push((at, len)),
-            single(byte_reply(self.image(),self.size(),at,len,Self::format_error()), (at,len),
-                table_driver::map_ok(r, |bytes:&[u8]| bytes@), final(state), |e| Self::read_failure(e)),
-            r matches Ok(bytes) ==> at + len <= self.image().len() <= u64::MAX &&
-                bytes@ == self.image().subrange(at as int, at + len);
-}
-
-pub(super) open spec fn single<T,E,S: Trace>(
-    expected: Result<T,E>, key: table_driver::Request, actual: Result<T,E>, state: &S,
-    read_failure: spec_fn(E) -> Option<ReadFailure>,
+pub(super) open spec fn single<T,S: Trace>(
+    expected: Result<T,Error>, key: table_driver::Request, actual: Result<T,Error>, state: &S,
 ) -> bool {
-    table_driver::refines((expected,seq![key]),actual,seq![key],state.terminal(),read_failure)
+    table_driver::refines((expected,seq![key]),actual,seq![key],state.terminal(),|e| read_failure(e))
 }
 
-pub(super) open spec fn byte_reply<E>(image: Seq<u8>, size: u64, at: u64, len: u64, error: E) -> Result<Seq<u8>,E> {
-    if at + len <= size { Ok(image.subrange(at as int,at+len)) } else { Err(error) }
+pub(super) open spec fn byte_reply<R: ImageData>(data: R, at: u64, len: u64) -> Result<Seq<u8>,Error> {
+    if available(data,at,len) { Ok(data.image().subrange(at as int,at+len)) } else { Err(Error::Malformed) }
 }
 
-pub(super) open spec fn issued<'a, R: Bytes<'a>, const WIDTH: usize>(
-    before: &R, offset: u64, count: usize, r: Result<Borrow<'a, WIDTH>, R::Error>,
+pub(super) open spec fn issued<'a, R: Slices<'a>, const WIDTH: usize>(
+    before: &R, offset: u64, count: usize, r: Result<Borrow<'a, WIDTH>, Error>,
     old_state: &R::State, new_state: &R::State,
 ) -> bool {
     &&& before.ready(new_state)
     &&& match extent::<WIDTH>(count) {
         Some(len) => {
-            &&& single(table_driver::map_ok(byte_reply(before.image(),before.size(),offset,len,R::format_error()), |bytes:Seq<u8>| (bytes,count)),
-                (offset,len), table_driver::map_ok(r, |b:Borrow<'a,WIDTH>| (b.bytes@,b.count)), new_state, |e| R::read_failure(e))
+            &&& single(table_driver::map_ok(byte_reply(*before,offset,len), |bytes:Seq<u8>| (bytes,count)),
+                (offset,len), table_driver::map_ok(r, |b:Borrow<'a,WIDTH>| (b.bytes@,b.count)), new_state)
             &&& new_state.calls() == old_state.calls().push((offset, len))
             &&& r matches Ok(b) ==> offset + len <= before.image().len() &&
                 b.bytes@ == before.image().subrange(offset as int, offset + len)
         },
-        None => r == Err(R::format_error()) && new_state.calls() == old_state.calls() && new_state.terminal() is None,
+        None => r == Err(Error::Malformed) && new_state.calls() == old_state.calls() && new_state.terminal() is None,
     }
 }
 
@@ -97,12 +74,12 @@ fn pod_slice<const WIDTH: usize, const ALIGN: usize>(data: &[u8], base: *const u
 
 pub(super) struct Positioned<R, const WIDTH: usize>(pub(super) R);
 
-impl<'a, R: Bytes<'a>, const WIDTH: usize> Positioned<R, WIDTH> {
-    fn read_bytes(&self, offset: &mut u64, size: u64, state: &mut R::State) -> (r: Result<&'a [u8], R::Error>)
+impl<'a, R: Slices<'a>, const WIDTH: usize> Positioned<R, WIDTH> {
+    fn read_bytes(&self, offset: &mut u64, size: u64, state: &mut R::State) -> (r: Result<&'a [u8], Error>)
         requires self.0.ready(old(state)), old(state).terminal() is None,
         ensures self.0.ready(final(state)),
-            single(byte_reply(self.0.image(),self.0.size(),*old(offset),size,R::format_error()), (*old(offset),size),
-                table_driver::map_ok(r, |bytes:&[u8]| bytes@), final(state), |e| R::read_failure(e)),
+            single(byte_reply(self.0,*old(offset),size), (*old(offset),size),
+                table_driver::map_ok(r, |bytes:&[u8]| bytes@), final(state)),
             final(state).calls() == old(state).calls().push((*old(offset), size)),
             r matches Ok(bytes) ==> bytes@ == self.0.image().subrange(*old(offset) as int, *old(offset) + size)
                 && *old(offset) + size <= self.0.image().len()
@@ -110,38 +87,38 @@ impl<'a, R: Bytes<'a>, const WIDTH: usize> Positioned<R, WIDTH> {
             r.is_err() ==> *final(offset) == *old(offset),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/typed_read_bytes.rs")) }
 
-    fn cast_one(bytes: &'a [u8]) -> (r: Result<(Borrow<'a, WIDTH>, ()), R::Error>)
+    fn cast_one(bytes: &'a [u8]) -> (r: Result<(Borrow<'a, WIDTH>, ()), Error>)
         requires bytes.len() == WIDTH,
         ensures r == Ok((Borrow { bytes, count: 1 }, ())),
     {
-        let (typed, _) = pod_single::<WIDTH,1>(bytes, R::byte_base(bytes)).map_err(|_| R::overflow())?;
+        let (typed, _) = pod_single::<WIDTH,1>(bytes, R::byte_base(bytes)).map_err(|_| Error::Malformed)?;
         Ok((Borrow { bytes, count: typed.count }, ()))
     }
 
-    fn cast_slice(bytes: &'a [u8], count: usize) -> (r: Result<(Borrow<'a, WIDTH>, ()), R::Error>)
+    fn cast_slice(bytes: &'a [u8], count: usize) -> (r: Result<(Borrow<'a, WIDTH>, ()), Error>)
         requires bytes.len() == count * WIDTH,
         ensures r == Ok((Borrow { bytes, count }, ())),
     {
-        let (typed, _) = pod_slice::<WIDTH,1>(bytes, R::byte_base(bytes), count).map_err(|_| R::overflow())?;
+        let (typed, _) = pod_slice::<WIDTH,1>(bytes, R::byte_base(bytes), count).map_err(|_| Error::Malformed)?;
         Ok((Borrow { bytes, count: typed.count }, ()))
     }
 
-    fn read(&self, offset: &mut u64, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, R::Error>)
+    fn read(&self, offset: &mut u64, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, Error>)
         requires self.0.ready(old(state)), old(state).terminal() is None,
         ensures issued::<R, WIDTH>(&self.0, *old(offset), 1, r, old(state), final(state)),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/typed_read.rs")) }
 
-    pub(super) fn read_at(&self, mut offset: u64, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, R::Error>)
+    pub(super) fn read_at(&self, mut offset: u64, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, Error>)
         requires self.0.ready(old(state)), old(state).terminal() is None,
         ensures issued::<R, WIDTH>(&self.0, offset, 1, r, old(state), final(state)),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/typed_read_at.rs")) }
 
-    fn read_slice(&self, offset: &mut u64, count: usize, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, R::Error>)
+    fn read_slice(&self, offset: &mut u64, count: usize, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, Error>)
         requires self.0.ready(old(state)), old(state).terminal() is None,
         ensures issued::<R, WIDTH>(&self.0, *old(offset), count, r, old(state), final(state)),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/typed_read_slice.rs")) }
 
-    pub(super) fn read_slice_at(&self, mut offset: u64, count: usize, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, R::Error>)
+    pub(super) fn read_slice_at(&self, mut offset: u64, count: usize, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, Error>)
         requires self.0.ready(old(state)), old(state).terminal() is None,
         ensures issued::<R, WIDTH>(&self.0, offset, count, r, old(state), final(state)),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/typed_read_slice_at.rs")) }
