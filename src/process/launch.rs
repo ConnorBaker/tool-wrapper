@@ -31,6 +31,7 @@ impl<M, A> ChildSetup<M, A> {
         requires old(signals).phase() == signals::Phase::Ready(self.saved().1,self.saved().2),
         ensures signals::restoration(final(signals).phase(),self.saved().1,self.saved().2) == Some(r),
             r is Attempted, signals::mask_boundary(final(signals),self.saved().1),
+            signals::restored_from(final(signals),old(signals).child_observation().0.members()),
         signals::extended(old(signals),final(signals),2),
         signals::phase_at(final(signals),old(signals).observations().len() as int) == old(signals).phase(),
     ))]
@@ -176,6 +177,7 @@ verus! {
         pub(super) completed: reap::Completed<E>,
         pub(super) stop: Option<UnrestoredStop<E>>,
         pub(super) chronology: Seq<crate::wake::Observation>,
+        pub(super) blocked: ISet<i32>,
     }
 
     pub(super) enum Stage<M,E> {
@@ -203,7 +205,7 @@ verus! {
             Stage::Initial => report.outcome is SetupFailed,
             Stage::Configured(_) => report.outcome is LaunchFailed && report.restoration is Attempted,
             Stage::Failed(error) => report.outcome == CommandResult::LaunchFailed(error) && report.restoration is Attempted,
-            Stage::Spawned(admission, mask, Some(Finished { completed, stop, chronology })) => {
+            Stage::Spawned(admission, mask, Some(Finished { completed, stop, chronology, .. })) => {
                 &&& mask == watched && report.restoration is Attempted
                 &&& admission.pid > 0
                 &&& report.outcome == command_result(completed, stop)
@@ -256,7 +258,8 @@ verus! {
                 _ => false,
             }
         } else {
-            exists|mask:S::Mask, action:S::Child| #[trigger] signals::restoration(io.phase(), mask, action) == Some(r.restoration)
+            &&& stage matches Stage::Spawned(_,_,Some(finished)) ==> signals::restored_from(io,finished.blocked)
+            &&& exists|mask:S::Mask, action:S::Child| #[trigger] signals::restoration(io.phase(), mask, action) == Some(r.restoration)
                 && signals::mask_boundary(io, mask)
                 && signals::phase_at(io,(io.observations().len() - 2) as int) == signals::Phase::Ready(mask,action)
         }
@@ -389,7 +392,7 @@ proof_trait! {
                 final(self).state() == (State {
                 stage: Stage::Spawned(child.state().admission, old(self).state().stage->Spawned_1,
                     Some(Finished { completed: reap::completed::<Self::Child>(child.state().phase)->Some_0,
-                        stop: r, chronology: child.chronology() })),
+                        stop: r, chronology: child.chronology(), blocked: child.calling_mask() })),
                 ..old(self).state()
             }),
         }

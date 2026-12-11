@@ -29,11 +29,26 @@ verus! {
 pub(super) enum Request { Mask(i32, Mask, bool), Child(i32, Action, bool) }
 
 pub(super) enum Effect {
-    Mask(MaskChange, Option<Mask>),
+    Mask { pending: ISet<i32>, previous:Option<Mask> },
     Child { pending: ISet<i32>, remaining: ISet<i32>, previous: Option<Action> },
 }
 
-pub(super) struct Call { pub request: Request, pub result: Result<Effect, i32> }
+pub(super) struct Call {
+    pub request: Request,
+    pub result: Result<Effect,i32>,
+    pub masks: (Mask,Mask),
+}
+
+impl Call {
+    closed spec fn mask_change(self) -> Option<MaskChange> {
+        match self.result {
+            Ok(Effect::Mask { pending, .. }) => Some(MaskChange {
+                pending, before:self.masks.0.members(), after:self.masks.1.members(),
+            }),
+            _ => None,
+        }
+    }
+}
 
 spec fn raw_report(call: Call) -> Result<(), i32> {
     match call.result { Ok(_) => Ok(()), Err(errno) => Err(errno) }
@@ -70,12 +85,12 @@ pub(super) trait Linux {
             ({
                 let call = final(self).calls().last();
                 &&& call.request == Request::Mask(how, *set, (*old(out)) is Some)
+                &&& call.masks == (old(self).child_observation().0,final(self).child_observation().0)
                 &&& returned == raw(call)
                 &&& final(self).unread_errno() == (call.result is Err)
                 &&& match call.result {
-                    Ok(Effect::Mask(change, saved)) => {
-                        &&& change.before == old(self).child_observation().0.members()
-                        &&& change.after == final(self).child_observation().0.members()
+                    Ok(Effect::Mask { previous:saved, .. }) => {
+                        let change = call.mask_change()->Some_0;
                         &&& saved == *final(out)
                         &&& (saved is Some) == ((*old(out)) is Some)
                         &&& (saved matches Some(mask) ==> mask.members() =~= saved_member_set(change.before, Self::musl()))
@@ -83,7 +98,7 @@ pub(super) trait Linux {
                         &&& (how == SIG_UNBLOCK ==> change.after == change.before.difference(effective(set.members(),Self::musl())))
                         &&& (how == SIG_SETMASK ==> change.after == effective(set.members(),Self::musl()))
                     },
-                    Err(_) => true,
+                    Err(_) => call.masks.1 == call.masks.0,
                     _ => false,
                 }
             }),
@@ -98,6 +113,7 @@ pub(super) trait Linux {
             ({
                 let call = final(self).calls().last();
                 &&& call.request == Request::Child(signal, *action, (*old(out)) is Some)
+                &&& call.masks == (old(self).child_observation().0,final(self).child_observation().0)
                 &&& returned == raw(call)
                 &&& final(self).unread_errno() == (call.result is Err)
                 &&& match call.result {
@@ -163,7 +179,7 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
     fn sigprocmask(&mut self,how:i32,set:&Mask,out:&mut Option<Mask>) -> i32 {
         let target = self.target();
         let copy = out.is_some();
-        let native = self.native.as_mut().unwrap();
+        let Some(native) = &mut self.native else { unreachable!() };
         let ghost before = native.blocked();
         let ghost pending = native.pending();
         let result = raw_signals::change_mask(native,target,how,*set,copy);
@@ -172,13 +188,11 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
         let (value,error,detail) = match result {
             Ok(previous) => {
                 *out = previous;
-                (0,None,Ghost(Ok(Effect::Mask(MaskChange {
-                    pending,before:before.members(),after:after.members(),
-                },previous))))
+                (0,None,Ghost(Ok(Effect::Mask { pending,previous })))
             },
             Err(errno) => (-1,Some(errno),Ghost(Err(errno))),
         };
-        self.log = Ghost(self.log@.push(Call { request:Request::Mask(how,*set,copy),result:detail@ }));
+        self.log = Ghost(self.log@.push(Call { request:Request::Mask(how,*set,copy),result:detail@,masks:(before,after) }));
         self.errno = error;
         value
     }
@@ -186,7 +200,8 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
     fn sigaction(&mut self,signal:i32,action:&Action,out:&mut Option<Action>) -> i32 {
         let target = self.target();
         let copy = out.is_some();
-        let native = self.native.as_mut().unwrap();
+        let Some(native) = &mut self.native else { unreachable!() };
+        let ghost before = native.blocked();
         let (result,pending) = raw_sigaction::change_action(native,target,signal,*action,*out);
         proof {
             if result is Ok && default_child(*action) {
@@ -215,7 +230,7 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
             },
             Err(errno) => (-1,Some(errno),Ghost(Err(errno))),
         };
-        self.log = Ghost(self.log@.push(Call { request:Request::Child(signal,*action,copy),result:detail@ }));
+        self.log = Ghost(self.log@.push(Call { request:Request::Child(signal,*action,copy),result:detail@,masks:(before,native.blocked()) }));
         self.errno = error;
         value
     }
@@ -279,7 +294,7 @@ fn check<K: Linux>(kernel: &mut K, result: i32) -> (r: Result<(), io::Error>)
 { include!(concat!(env!("NATIVE_SIGNALS"), "/check.rs")) }
 
 spec fn returned_mask(call: Call) -> Result<Mask, Error> {
-    match call.result { Ok(Effect::Mask(_, Some(mask))) => Ok(mask), Err(e) => Err(Error::Os(e)), _ => arbitrary() }
+    match call.result { Ok(Effect::Mask { previous:Some(mask), .. }) => Ok(mask), Err(e) => Err(Error::Os(e)), _ => arbitrary() }
 }
 
 spec fn returned_action(call: Call) -> Result<Action, Error> {
@@ -350,11 +365,9 @@ impl<K: Linux> SignalIo for LinuxSignalIo<K> {
     closed spec fn members(mask: Mask) -> ISet<i32> { effective(mask.members(),K::musl()) }
     closed spec fn child_observation(&self) -> (Mask, KernelAction) { self.kernel.child_observation() }
     closed spec fn mask_effect(event: Call) -> Option<MaskChange> {
-        match event.result {
-            Ok(Effect::Mask(change, _)) => Some(change),
-            _ => None,
-        }
+        event.mask_change()
     }
+    closed spec fn mask_cut(event:Call) -> (Mask,Mask) { event.masks }
 
     fn block(&mut self, watched: &Mask) -> Result<Mask, io::Error> {
         let ghost prior = self.kernel.calls();
@@ -394,8 +407,8 @@ fn block<K: Linux>(kernel: &mut K, watched: &Mask) -> (r: Result<Mask, io::Error
         ({
             let call = final(kernel).calls().last();
             call.request == Request::Mask(SIG_BLOCK, *watched, true) && r == returned_mask(call)
-                && (r is Ok ==> (call.result matches Ok(Effect::Mask(change,_))
-                    && change.after == final(kernel).child_observation().0.members()))
+                && call.masks.1 == final(kernel).child_observation().0
+                && (r is Ok ==> call.mask_change() is Some)
         }),
 { include!(concat!(env!("NATIVE_SIGNALS"), "/block.rs")) }
 
@@ -422,7 +435,8 @@ fn restore_child<K: Linux>(kernel: &mut K, child: &Action) -> (r: Result<(), io:
         final(kernel).calls().len() == old(kernel).calls().len() + 1,
         ({
             let call = final(kernel).calls().last();
-            call.request == Request::Child(SIGCHLD, *child, false) && r == report(call)
+            &&& call.request == Request::Child(SIGCHLD, *child, false) && r == report(call)
+            &&& call.masks == (old(kernel).child_observation().0,final(kernel).child_observation().0)
         }),
         final(kernel).calls().last().result matches Ok(Effect::Child { pending, remaining, .. }) ==>
             remaining == after_action(*child, pending),
@@ -434,12 +448,11 @@ fn restore_mask<K: Linux>(kernel: &mut K, mask: &Mask) -> (r: Result<(), io::Err
         final(kernel).calls().len() == old(kernel).calls().len() + 1,
         ({
             let call = final(kernel).calls().last();
-            call.request == Request::Mask(SIG_SETMASK, *mask, false) && r == report(call)
-        }),
-        final(kernel).calls().last().result matches Ok(effect) ==> effect is Mask,
-        final(kernel).calls().last().result matches Ok(Effect::Mask(_, saved)) ==> saved is None,
-        ({
-            final(kernel).calls().last().result matches Ok(Effect::Mask(change, _)) ==> change.after == effective(mask.members(),K::musl())
+            &&& call.request == Request::Mask(SIG_SETMASK, *mask, false) && r == report(call)
+            &&& call.masks == (old(kernel).child_observation().0,final(kernel).child_observation().0)
+            &&& call.result matches Ok(Effect::Mask { previous, .. }) ==> previous is None
+            &&& call.mask_change() matches Some(change) ==> change.after == effective(mask.members(),K::musl())
+            &&& (call.mask_change() is Some) == (r is Ok)
         }),
 { include!(concat!(env!("NATIVE_SIGNALS"), "/restore_mask.rs")) }
 

@@ -162,6 +162,7 @@ proof_trait! {
             // Effective mask bits, as interpreted by the calling thread's ABI.
             spec fn members(mask: Self::Mask) -> ISet<i32>;
             spec fn mask_effect(event:Self::Event) -> Option<MaskChange>;
+            spec fn mask_cut(event:Self::Event) -> (Mask,Mask);
             spec fn child_observation(&self) -> (Mask, KernelAction);
         }
 
@@ -205,6 +206,8 @@ proof_trait! {
             ensures old(self).observations().is_prefix_of(final(self).observations()),
                 final(self).observations().len() == old(self).observations().len() + 1,
                 final(self).starting_phase() == old(self).starting_phase(),
+                Self::mask_cut(final(self).observations().last()) ==
+                    (old(self).child_observation().0,final(self).child_observation().0),
                 Self::replay(old(self).starting_phase(),old(self).observations()) == old(self).phase(),
                 final(self).phase() == Phase::ChildRestoreAttempted(old(self).phase()->Ready_0, *child, result),
         }
@@ -217,6 +220,8 @@ proof_trait! {
             ensures old(self).observations().is_prefix_of(final(self).observations()),
                 final(self).observations().len() == old(self).observations().len() + 1,
                 final(self).starting_phase() == old(self).starting_phase(),
+                Self::mask_cut(final(self).observations().last()) ==
+                    (old(self).child_observation().0,final(self).child_observation().0),
                 Self::replay(old(self).starting_phase(),old(self).observations()) == old(self).phase(),
                 Self::mask_effect(final(self).observations().last()) matches Some(change) ==> change.after == Self::members(*mask),
                 Self::mask_effect(final(self).observations().last()) is Some <==> result is Ok,
@@ -254,6 +259,16 @@ verus! {
                 None => None,
             }
         } else { None }
+    }
+
+    pub(super) open spec fn restored_from<S:SignalIo>(io:&S, start:ISet<i32>) -> bool {
+        let end = io.observations().len() as int;
+        let action = S::mask_cut(io.observations()[end-2]);
+        let mask = S::mask_cut(io.observations()[end-1]);
+        &&& end >= 2
+        &&& action.0.members() == start
+        &&& action.1 == mask.0
+        &&& mask.1 == io.child_observation().0
     }
 
     pub(super) open spec fn restoration<M, A, E>(phase: Phase<M,A,E>, mask: M, action: A) -> Option<SignalRestoration<E>> {
@@ -329,7 +344,8 @@ pub(super) fn block<S: SignalIo>(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).phase() == Phase::Ready(*mask, *child),
-    ensures mask_boundary(final(io), *mask), restoration(final(io).phase(), *mask, *child) == Some(result),
+    ensures restored_from(final(io),old(io).child_observation().0.members()),
+        mask_boundary(final(io), *mask), restoration(final(io).phase(), *mask, *child) == Some(result),
         extended(old(io),final(io),2),
         phase_at(final(io),old(io).observations().len() as int) == old(io).phase(),
 ))]
@@ -341,7 +357,11 @@ pub(super) fn restore<S: SignalIo>(
     let disposition = io.restore_child(child);
     proof_decl! { let ghost restored = *io; }
     let mask = io.restore_mask(mask);
-    proof! { chain(old(io),&restored,io,1,1); }
+    proof! {
+        chain(old(io),&restored,io,1,1);
+        let action = restored.observations().len() - 1;
+        assert(io.observations()[action as int] == restored.observations()[action as int]);
+    }
     SignalRestoration::Attempted { disposition, mask }
 }
 

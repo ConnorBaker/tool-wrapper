@@ -217,12 +217,13 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
     ) -> Option<UnrestoredStop<Error>> {
         let ghost state = child.state();
         let ghost chronology = child.chronology();
+        let ghost blocked = child.calling_mask();
         let (handle,native) = child.into_handle();
         proof { handle.output_peers(self.pipes.kernel.table()); }
         let stop = native_child::stop_error(release_child(&mut self.pipes.kernel,handle));
         signals.resume(native);
         self.stage = Ghost(Stage::Spawned(state.admission,self.stage@->Spawned_1,
-            Some(launch::Finished { completed: reap::completed::<Self::Child>(state.phase)->Some_0, stop, chronology })));
+            Some(launch::Finished { completed: reap::completed::<Self::Child>(state.phase)->Some_0, stop, chronology, blocked })));
         stop
     }
 
