@@ -232,22 +232,18 @@ impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S>
     }
 }
 
-fn stage_gate<I,P,C,R,S>(
-    tool:&mut R, command:R::Command, captured:Captured<I,P,C>,
+fn finish_stage<I,P,C,S>(
+    report:producer::RunResult<Error>, captured:Captured<I,P,C>,
 ) -> (r:Result<Captured<I,P,C>,(producer::RunResult<Error>,StageRetirement<I,P,C>)>)
     where I:NativeIo+Branch+PathStatus, P:NativePath, C:DiscardEditor<Io=I>,
-        R:producer::Runner<Error=Error,Scratch=Option<S>>,
-    requires old(tool).run() is None,
-    ensures final(tool).run() matches Some((c,s,report)) && c==command && s is None && {
-        if report.result() == Ok(crate::child::Outcome::Exited(crate::child::WaitStatus(0))) {
-            r == Ok(captured)
-        } else {
-            r matches Err((actual,retired)) && actual == report && retired.before@ == captured && retired.finished()
-        }
+    ensures if report.result() == Ok(crate::child::Outcome::Exited(crate::child::WaitStatus(0))) {
+        r == Ok(captured)
+    } else {
+        r matches Err((actual,retired)) && actual == report && retired.before@ == captured && retired.finished()
     },
 {
     let mut effects = StageEffects { stage:StageEffect::Pending, scratch:core::marker::PhantomData };
-    match producer::gate(tool,&mut effects,command,None,captured,false) {
+    match producer::finish_gate(&mut effects,report,None::<S>,captured) {
         Ok(callback) => Ok(callback),
         Err(report) => match effects.stage {
             StageEffect::Retired { receipt:retired, .. } => {

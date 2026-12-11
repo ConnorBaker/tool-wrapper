@@ -341,11 +341,18 @@ def check(path, abort):
 
     gate = Body(mir, r"^gate\(_1: &mut R, _2: &mut G,")
     assert "debug callback => _5;" in gate.body, gate.name
-    discards = [lines for _, lines in gate.blocks.values() if "Resources<C>>::discard(" in lines[-1]]
-    assert len(discards) == 2, (gate.name, discards)
+    finish_call = gate.call(r"= finish_gate::<")
+    _, (*statements, call) = gate.blocks[finish_call]
+    callback = re.search(r", (?:copy|move) (_\d+)\) ->", call)[1]
+    assert callback == "_5" or f"{callback} = move _5;" in statements, (gate.name, call)
+
+    finish = Body(mir, r"^finish_gate\(_1: &mut G,")
+    assert "debug callback => _4;" in finish.body, finish.name
+    discards = [lines for _, lines in finish.blocks.values() if "Resources<C>>::discard(" in lines[-1]]
+    assert len(discards) == 2, (finish.name, discards)
     for *statements, call in discards:
-        callback = re.search(r"::discard\((?:copy|move) _2, (?:copy|move) (_\d+)\) ->", call)[1]
-        assert callback == "_5" or f"{callback} = move _5;" in statements, (gate.name, call)
+        callback = re.search(r"::discard\((?:copy|move) _1, (?:copy|move) (_\d+)\) ->", call)[1]
+        assert callback == "_4" or f"{callback} = move _4;" in statements, (finish.name, call)
 
     discard = Body(mir, r"^process::.*::discard\(_1: &mut RunCompletion, _2: C\)")
     drop_callback = discard.call(r"std::mem::drop::<C>\((?:copy|move) _2\)")

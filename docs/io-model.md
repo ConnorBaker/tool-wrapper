@@ -838,7 +838,10 @@ the last publication observation. Dropping an unused value or returning
 from a consuming operation invokes cleanup of that same directory. For the
 producer entry, the directory stays owned during command construction and
 supervision. It is released on rejected construction or supervision and
-after a publication attempt. A cleanup failure can leave the directory or
+after a publication attempt. On producer rejection, the callback's tuple
+drops that staging owner before dropping the uncalled editor. The caller's
+editor destructor can observe the result of the attempted removal and make
+its own changes after it. A cleanup failure can leave the directory or
 some of its contents. The destructor's reply does not change the report.
 For `PendingOutput` and `Tool::publish_output`, attributing the removals
 to the original private reservation requires its pathname to keep identifying

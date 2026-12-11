@@ -76,6 +76,19 @@ pub(crate) fn gate<R: Runner, G: Resources<C, Scratch = R::Scratch, Error = R::E
         }); }
         report
     };
+    finish_gate(effects, report, scratch, callback)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(effects).state() is Pending,
+    ensures gated(report,callback,final(effects).state(),r),
+))]
+pub(crate) fn finish_gate<G: Resources<C, Error = E>, C, E>(
+    effects: &mut G,
+    report: RunResult<E>,
+    scratch: G::Scratch,
+    callback: C,
+) -> Result<C, RunResult<E>> {
     let zero = matches!(&report.outcome, CommandResult::Exited(WaitStatus(0)));
     if matches!(
         &report.outcome,

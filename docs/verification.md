@@ -196,7 +196,11 @@ observations. Compiled drop scopes on both panic strategies check that a
 builder error drops that owner and that both supervision discard branches
 pass the same retained callback into Rust's drop. Forgetting the callback
 instead fails the compiled check. Completion preserves the identity of
-that callback through discard and any subsequent scratch release. The owner passes its exact
+that callback through discard and any subsequent scratch release. The
+native rejection fixture observes the retained name from the uncalled
+editor's destructor after both a nonzero exit and a signal. In each case
+the staging directory has already been removed.
+[Drop-order fixture](../src/process/tests.rs) The owner passes its exact
 pathname to the shared named removal. The same concrete traversal implements
 that interface for the locked scratch lease and staged-directory retirement. A stable resolved binding confines
 removals to the admitted subtree. A failed removal can leave a prefix of
@@ -295,9 +299,15 @@ view describe the same map. It assumes successful no-follow status can
 admit a stable scope for that actual spelling. Identification with the
 original reservation requires the separate stable pathname premise.
 The same native destructor handles an unused pending owner without any
-publication. Producer scope proofs still track the retained owner and
-compiled drop points. Their remaining join carries one actor into those
-drop points through reservation, command construction and supervision.
+publication. The producer completion adapter refines the actual
+`RunCompletion::discard` call at both branches of the shared gate. Its
+staged owner uses the same named cleanup driver before the caller's editor
+destructor. The gate's returning report identifies the discarded callback
+and the exact cleanup receipt. The adapter assumes the supplied cleanup
+actor describes the physical state at that discard and the caller's
+editor destructor follows its own contract. The remaining joins connect
+that actor to reservation, construction and supervision and link it
+at the producer's other exits.
 The publication and traversal proofs retain their existing raw
 projections at the seam. [Same-actor cleanup](../proof/public_publication.rs)
 · [Exact lookup and drop](../proof/native_reservation.rs)
