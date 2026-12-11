@@ -3,7 +3,12 @@
 use super::*;
 pub(super) use crate::native_metadata::{Stat, file_identity};
 use crate::public_files::{Utf8, descriptor_path};
-use crate::{acquire, native_fcntl::Target, native_mkdir, prepare};
+use crate::{
+    acquire,
+    native_commit::Abi,
+    native_fcntl::{self, Target},
+    native_mkdir, prepare,
+};
 use native_mkdir::Error;
 
 verus! {
@@ -319,18 +324,39 @@ verus! {
     use prepare::Entries;
     use crate::path_coordinates::WorkingDirectory;
 
-    trait Blocking {
-        spec fn errno(&self)->i32;
-        spec fn flock_request(&self)->(i32,u32,i32);
-        fn last_os_error(&self)->(r:i32) ensures r==self.errno();
-        fn flock(&mut self,slot:i32,flags:u32)->(r:i32)
-            requires slot>=0, flags==LOCK_EX,
-            ensures r==0 || r==-1, final(self).flock_request()==(slot,flags,r);
+    const ARM_FLOCK:u32=include!(concat!(env!("RUST_SCRATCH"),"/flock-aarch64.rs"));
+    const X86_FLOCK:u32=include!(concat!(env!("RUST_SCRATCH"),"/flock-x86_64.rs"));
+    spec fn flock_number(target:Target)->u32 {
+        match target.abi() {Abi::Arm=>ARM_FLOCK,Abi::X86=>X86_FLOCK}
     }
 
-    fn lock_slot<L:Blocking,F:Slot>(kernel:&mut L,dir:&F)->(r:Result<(),i32>)
-        ensures final(kernel).flock_request().0==dir.slot(), final(kernel).flock_request().1==LOCK_EX,
-            r==if final(kernel).flock_request().2==-1 {Err(final(kernel).errno())} else {Ok(())},
+    trait Blocking {
+        spec fn flock_request(&self)->(u32,i32,u32,i64);
+        fn flock(&mut self,opcode:u32,slot:i32,flags:u32)->(r:i64)
+            requires slot>=0,
+            ensures -4095<=r<=0, final(self).flock_request()==(opcode,slot,flags,r);
+    }
+
+    fn libc_flock<L:Blocking>(kernel:&mut L,target:Target,slot:i32,flags:u32)->(r:Result<i32,i32>)
+        requires slot>=0,
+        ensures final(kernel).flock_request().0==flock_number(target) && final(kernel).flock_request().1==slot &&
+            final(kernel).flock_request().2==flags, r==if final(kernel).flock_request().3<0 {
+                Err((-(final(kernel).flock_request().3 as int)) as i32)
+            } else {Ok(0)},
+    {
+        let opcode=match target {
+            Target::Gnu(Abi::Arm)|Target::Musl(Abi::Arm)=>ARM_FLOCK,
+            Target::Gnu(Abi::X86)|Target::Musl(Abi::X86)=>X86_FLOCK,
+        };
+        let raw=kernel.flock(opcode,slot,flags);
+        let (word,errno)=native_fcntl::finish(target,raw);
+        include!(concat!(env!("RUST_SCRATCH"),"/flock_cvt.rs"))
+    }
+
+    fn lock_slot<L:Blocking,F:Slot>(kernel:&mut L,target:Target,dir:&F)->(r:Result<(),i32>)
+        ensures final(kernel).flock_request().0==flock_number(target) && final(kernel).flock_request().1==dir.slot() &&
+            final(kernel).flock_request().2==LOCK_EX,
+            r==if final(kernel).flock_request().3<0 {Err((-(final(kernel).flock_request().3 as int)) as i32)} else {Ok(())},
     {
         include!(concat!(env!("RUST_SCRATCH"),"/blocking_slot.rs"))
     }
@@ -439,7 +465,7 @@ verus! {
         }
 
         fn lock(&mut self,dir:&K::File)->Result<(),Error> {
-            let result=match lock_slot(&mut self.flock,dir) {Ok(())=>Ok(()),Err(e)=>Err(Error::Os(e))};
+            let result=match lock_slot(&mut self.flock,self.target,dir) {Ok(())=>Ok(()),Err(e)=>Err(Error::Os(e))};
             proof {
                 self.candidate=Ghost(Candidate{held:result is Ok,
                     checks:self.admission().push(acquire::Check::Lock(*dir,result)),..self.candidate@});

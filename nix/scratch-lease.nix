@@ -1,9 +1,12 @@
 {
   runCommand,
+  gnuSrc,
+  muslSrc,
   rustPlatform,
   staticRustLibSrc,
   stdenv,
   vendor,
+  xz,
 }:
 runCommand "rust-linux-scratch-lease" { } ''
   mkdir -p "$out"
@@ -134,9 +137,28 @@ runCommand "rust-linux-scratch-lease" { } ''
   {
     echo '{'
     sed -n '1336,1337p' sys/fs/unix.rs | sed \
-      's/cvt(unsafe { libc::flock(self.as_raw_fd(), libc::\([^)]*\)) })/let raw = kernel.flock(dir.raw(),\1); include!(concat!(env!("RUST_UNIX_FILE_EXT"),"\/cvt.rs"))/'
+      's/cvt(unsafe { libc::flock(self.as_raw_fd(), libc::\([^)]*\)) })/libc_flock(kernel,target,dir.raw(),\1)/'
     echo '}'
   } > "$out/blocking_slot.rs"
+  sed -n '240s/if t.is_minus_one() { Err(io::Error::last_os_error()) } else { Ok(t) }/if word == -1 { Err(errno.unwrap()) } else { Ok(word) }/p' \
+    sys/pal/unix/mod.rs > "$out/flock_cvt.rs"
+  test -s "$out/flock_cvt.rs"
+  gnu_flock="$TMPDIR/gnu-flock"
+  mkdir "$gnu_flock"
+  (
+    cd "$gnu_flock"
+    tar --use-compress-program=${xz.bin}/bin/xz -xf ${gnuSrc} --strip-components=1 --wildcards \
+      '*/sysdeps/unix/sysv/linux/syscalls.list' '*/sysdeps/unix/sysv/linux/x86_64/syscalls.list'
+    printf '%s  %s\n' '03f686b820b2bff6b4e19ca0463267148ab2e49386ea58abca6dc7fcd0725660' sysdeps/unix/sysv/linux/syscalls.list | sha256sum --check
+    test "$(awk '$1=="flock" {print $3,$4,$5,$6}' sysdeps/unix/sysv/linux/syscalls.list)" = 'flock i:ii __flock flock'
+    test -z "$(awk '$1=="flock" {print}' sysdeps/unix/sysv/linux/x86_64/syscalls.list)"
+  )
+  printf '%s  %s\n' '1b7f62ab3aaaa2e48063cc2cc7c295dac1fbb3054f4343b1e805b87ac0794a74' ${muslSrc}/src/linux/flock.c | sha256sum --check
+  grep -Eq '^[[:blank:]]+return syscall[(]SYS_flock, fd, op[)];$' ${muslSrc}/src/linux/flock.c
+  for arch in aarch64 x86_64; do
+    sed -n 's/^pub const __NR_flock: u32 = \([0-9]*\);$/\1/p'       "${vendor}/linux-raw-sys-0.12.1/src/$arch/general.rs" > "$out/flock-$arch.rs"
+    test -s "$out/flock-$arch.rs"
+  done
   {
     echo '{'
     body '^fn marker_file[(]' '^}$' | sed 's/info.is_file()/info.mode \& 0o170000 == 0o100000/g; s/info.uid()/info.uid/g; s/info.nlink()/info.links/g; s/info.len()/info.size/g'

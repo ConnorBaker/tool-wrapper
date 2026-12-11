@@ -315,7 +315,8 @@ let
   };
   nativeForward = pkgs.callPackage ./native-forward.nix { inherit vendor; };
   scratchLease = pkgs.callPackage ./scratch-lease.nix {
-    inherit vendor;
+    inherit vendor muslSrc;
+    gnuSrc = pkgs.glibc.src;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   nativeSignals = pkgs.callPackage ./native-signals.nix { inherit src vendor; };
