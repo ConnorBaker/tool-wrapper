@@ -334,8 +334,13 @@ at `BuildProducerCommand` and reports the retained owner's close from
 the filesystem left by the builder. The value and ownership handoff
 keeps the callback's usual invocation contract. Carrying the physical
 state from reservation through the callback to native supervision or
-directly to failed-builder cleanup remains open. That state must
-establish the cleanup admission at the applicable cut. Replacing the declined producer report with an invalid-path
+directly to failed-builder cleanup remains open. The callback can add
+descriptors and change the staging tree. The required connection retains
+earlier observations, samples the new state at callback return and supplies
+that state to the next operation. A cleanup lookup error returns directly.
+A successful lookup needs to establish a currently resolved binding and a
+returning traversal scope, which can differ from the creation-time scope.
+Replacing the declined producer report with an invalid-path
 error fails the native completion theorem and the reservation result law
 after authenticating the changed shipping source. Attributing the builder
 error to directory creation fails the native rejection theorem.
