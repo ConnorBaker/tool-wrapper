@@ -488,6 +488,19 @@ use one verified GNU and musl `fcntl` lowering, with numeric slots,
 the exact command and value words, and thread-local errno on a failed
 raw syscall. Replacing `FD_CLOEXEC` with zero in the restoration call
 fails the refinement. [Libc flags refinement](../proof/native_fcntl.rs)
+A successful packaged transfer reads the stored program and the words in
+the pinned command's terminated argument array. It takes the inherited
+environment address from the CRT. For the absolute vendor path, the
+release-image gate checks the linked musl branch, its save and reload of
+all three operands, the syscall number and the returning error call to
+musl's errno conversion.
+The source proof separates terminal transfer from a negative Linux return
+and derives the same errno for the Rust overlay error. Substituting the
+argument array for the environment register at the linked `execve` call
+fails the gate even when both release and symbol-bearing images carry the
+same mutation. The image theorem assumes truthful Linux replacement,
+ordinary ABI calls and stack storage, and the existing loader contract.
+[Packaged transfer](../proof/exec_runtime.rs) · [Linked operands](../nix/tests/linked-startup.rs)
 A failed lookup yields status 1 and a failed
 overlay yields 127. Both select the original error from the same process state
 and prove a diagnostic receipt on fd 2 when reporting is possible. The

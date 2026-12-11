@@ -1126,7 +1126,12 @@ one NUL-terminated string per argument, including strings of length zero.
 The proof keeps the pointer and C string validity as primitive contracts.
 The reported installed executable is an absolute path in a stable installation.
 Its adjacent vendor path takes musl's direct `execve` branch, which passes the
-configured argv and inherited environment to the kernel. The shared builder's
+configured argv and inherited environment to the kernel. For an ordinary
+absolute path, the preceding PATH lookup makes no selection. The linked
+image checks preserve the three incoming operands through the slash branch
+and the Linux syscall. A negative kernel return is converted once to the
+same errno that Rust observes. A successful transfer has no libc or Rust
+return path. The shared builder's
 native constructor, argument replacement and append maintain an array of live
 C strings with one null terminator. Replacing the first word leaves the program
 pathname intact. An empty first word occupies a slot. The builder registers

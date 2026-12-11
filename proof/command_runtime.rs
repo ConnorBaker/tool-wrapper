@@ -398,15 +398,17 @@ pub(super) fn prepare(
 
 // Interpret the C array that the native runtime hands to execve. The count
 // here is the proven extent up to the sole null pointer.
-#[verus_spec(words =>
+#[verus_spec(operands =>
     requires kernel_words(command, first@, tail@),
-    ensures words@.map_values(|word: Vec<u8>| word@) == seq![first@] + tail@.map_values(|word: Vec<u8>| word@),
+    ensures operands.0@ == command.program(),
+        operands.1@.map_values(|word: Vec<u8>| word@) == seq![first@] + tail@.map_values(|word: Vec<u8>| word@),
 )]
-pub(super) fn argv_words(
+pub(super) fn exec_arguments(
     command: &Command,
     first: Ghost<Seq<u8>>,
     tail: Ghost<Seq<Vec<u8>>>,
-) -> Vec<Vec<u8>> {
+) -> (&[u8], Vec<Vec<u8>>) {
+    let program = command.line.get_program_cstr();
     let words = command.line.read_argv();
     proof! {
         let pointers = command.argv();
@@ -426,7 +428,7 @@ pub(super) fn argv_words(
         }
         assert(native =~= expected);
     }
-    words
+    (program, words)
 }
 
 #[verus_verify]

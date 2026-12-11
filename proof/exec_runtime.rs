@@ -10,7 +10,9 @@ use crate::inheritance::{DescriptorTable, after_exec, after_flags};
 use crate::musl_startup::rust_startup::{self, Runtime as RustRuntime, startup_stdio};
 use crate::musl_startup::{self as crt, Aux, Event, Runtime as CrtRuntime, WORD};
 use crate::native_arguments::{self as raw, Memory, Saved, byte_words};
+use crate::native_commit::{self, Abi};
 use crate::native_diagnostic::{self as diag, Formatter};
+use crate::native_fcntl::Target;
 use crate::native_invocation::{self, Errno, Image, Linux, ProcessContext, libc};
 use crate::startup_path::{self, Link, Lookup};
 use crate::static_exit;
@@ -191,12 +193,12 @@ fn execute_packaged<I: Runtime>(
 ) -> Result<(), I::Error> {
     let command = command_runtime::prepare(program, first, state, tail);
     let address = rust_startup::environment::inherited_environment_address(&command, inherited);
-    let words = command_runtime::argv_words(
+    let (path, words) = command_runtime::exec_arguments(
         &command,
         verus_exec_expr!(Ghost(first@)),
         verus_exec_expr!(Ghost(tail@)),
     );
-    let result = pinned_exec_tail(io, program, &words, address, environment);
+    let result = pinned_exec_tail(io, path, &words, address, environment);
     proof! { assert(exec_prefix(io.log(), caller_hooks(state), program@, words@, environment@, result)); }
     result
 }
@@ -271,33 +273,89 @@ verus! {
     trait KernelExec: Linux + RustRuntime<Frame=StartupFrame<Self::Auxiliary>> {
         type EntryMemory: Memory;
         spec fn entry_memory(frame:(ProcessContext,Self::Auxiliary)) -> Self::EntryMemory;
+        spec fn architecture(frame:(ProcessContext,Self::Auxiliary)) -> Abi;
         fn memory(&self) -> (memory: &Self::EntryMemory)
             ensures *memory == Self::entry_memory(self.frame());
         spec fn stack_pointer(frame:(ProcessContext,Self::Auxiliary)) -> usize;
 
         proof fn runtime_view(&self)
             ensures self.runtime_frame() == (self.frame(),self.installed(),!(self.errno_state() is Pending)),
-                self.table() == self.image().0, self.pipe() == self.image().1;
+                self.table() == self.image().0, self.pipe() == self.image().1,
+                self.fcntl_target() == Target::Musl(Self::architecture(self.frame()));
 
         fn saved_cells(&self) -> (saved:&Saved)
             requires self.arguments() is Some,
             ensures self.arguments() == Some((saved.argc,saved.argv));
 
-        // Keep the last wrapper state as a snapshot even after transfer.
-        // The new image obtains each description whose exec flag is clear.
-        fn replace(&mut self, path: &[u8], argv: &[Vec<u8>], envp:usize) -> (r: Result<(),i32>)
+        // A returning kernel execve gives a negative errno. None is a
+        // terminal transfer receipt, since Linux has no successful return.
+        fn raw_execve(&mut self, number:u32, path: &[u8], argv: &[Vec<u8>], envp:usize) -> (r: Option<i64>)
             requires old(self).installed() is None, !(old(self).errno_state() is Pending),
+                number == execve_number(Self::architecture(old(self).frame())),
                 envp != 0, envp % WORD == 0,
                 old(self).image().1 == libc::SIG_DFL || old(self).image().1 == libc::SIG_IGN,
             ensures final(self).image() == old(self).image(), final(self).frame() == old(self).frame(),
-                !(final(self).errno_state() is Pending),
+                final(self).errno_state() == Errno::Clear,
                 match r {
-                    Err(e) => final(self).installed() is None && final(self).errno_state() == Errno::Read(e),
-                    Ok(()) => final(self).installed() matches Some(image)
-                        && image.0 == path@ && image.1 == argv@
-                        && raw::terminated(&Self::entry_memory(old(self).frame()),envp,byte_words(image.2))
-                        && install_effects(image,old(self).image(),old(self).frame().0),
+                    Some(raw) => -4095 <= raw < 0 && final(self).installed() is None,
+                    None => replaced(&Self::entry_memory(old(self).frame()),old(self).image(),
+                        old(self).frame().0,final(self).installed(),path@,argv@,envp),
                 };
+
+        fn write_exec_error(&mut self, error:i32)
+            requires old(self).errno_state() == Errno::Clear,
+            ensures final(self).errno_state() == Errno::Pending(error),
+                final(self).frame() == old(self).frame(), final(self).image() == old(self).image(),
+                final(self).installed() == old(self).installed();
+    }
+
+    spec fn replaced<M:Memory>(memory:&M, before:Image, process:ProcessContext,
+        installed:Option<native_invocation::InstalledImage>, path:Seq<u8>, argv:Seq<Vec<u8>>, envp:usize) -> bool
+    {
+        installed matches Some(image)
+            && image.0 == path && image.1 == argv
+            && raw::terminated(memory,envp,byte_words(image.2))
+            && install_effects(image,before,process)
+    }
+
+    spec fn execve_number(abi:Abi) -> u32 {
+        match abi { Abi::Arm => 221, Abi::X86 => 59 }
+    }
+
+    fn number(abi:Abi) -> (number:u32)
+        ensures number == execve_number(abi),
+    {
+        match abi {
+            Abi::Arm => include!(concat!(env!("RUST_EXEC_TAIL"), "/execve-aarch64.rs")),
+            Abi::X86 => include!(concat!(env!("RUST_EXEC_TAIL"), "/execve-x86_64.rs")),
+        }
+    }
+
+    fn native_execve<K:KernelExec>(kernel:&mut K, path:&[u8], argv:&[Vec<u8>], envp:usize) -> (r:Result<(),i32>)
+        requires old(kernel).installed() is None, !(old(kernel).errno_state() is Pending),
+            envp != 0, envp % WORD == 0,
+            old(kernel).image().1 == libc::SIG_DFL || old(kernel).image().1 == libc::SIG_IGN,
+        ensures final(kernel).image() == old(kernel).image(), final(kernel).frame() == old(kernel).frame(),
+            !(final(kernel).errno_state() is Pending),
+            match r {
+                Err(e) => final(kernel).installed() is None && final(kernel).errno_state() == Errno::Read(e),
+                Ok(()) => replaced(&K::entry_memory(old(kernel).frame()),old(kernel).image(),
+                    old(kernel).frame().0,final(kernel).installed(),path@,argv@,envp),
+            },
+    {
+        proof { kernel.runtime_view(); }
+        let abi = kernel.fcntl_target_word().architecture();
+        let number = number(abi);
+        let raw = include!(concat!(env!("RUST_EXEC_TAIL"), "/raw-execve.rs"));
+        match raw {
+            None => Ok(()),
+            Some(raw) => {
+                let (failed,error) = native_commit::musl_return(raw);
+                assert(failed == -1);
+                kernel.write_exec_error(error);
+                Err(include!(concat!(env!("RUST_EXEC_TAIL"), "/return-exec-error.rs")))
+            }
+        }
     }
 
     spec fn original_environment<K:KernelExec>(frame:(ProcessContext,K::Auxiliary)) -> (usize,Seq<Seq<u8>>) {
@@ -418,7 +476,7 @@ verus! {
                 assert(self.kernel.unwrap().image() == restore_after((self.initial@.0,libc::SIG_DFL),self.state));
             }
             let mut kernel = self.kernel.take().unwrap();
-            let r = kernel.replace(path,words,address);
+            let r = native_execve(&mut kernel,path,words,address);
             proof {
                 if let Some(image) = kernel.installed() {
                     raw::observes_environment(&K::entry_memory(self.frame@),address,byte_words(image.2));
@@ -922,6 +980,10 @@ verus! {
 
     // The linked-image gate selects fixed CRT on aarch64 and the relocated
     // static PIE handoff on x86_64. At that handoff both use the same ABI.
+    spec fn architecture(arch:static_exit::Arch) -> Abi {
+        match arch { static_exit::Arch::Aarch64 => Abi::Arm, static_exit::Arch::X86_64 => Abi::X86 }
+    }
+
     fn run_loaded<K:PackagedProcess>(
         kernel:K, arch:static_exit::Arch, sp:usize,
         aux:Aux, functions:&[usize], first:usize, end:usize, save:usize,
@@ -929,6 +991,7 @@ verus! {
     ) -> (outcome:(K,RunOutcome<K>,Ghost<K>,Option<Termination>))
         requires
             stack_entry(kernel,sp,aux,name,parent), crt::table(first,end,functions@.len()),
+            K::architecture(kernel.frame()) == architecture(arch),
             0 <= slot < functions@.len(), functions@[slot] == save,
             forall|i:int| 0 <= i < functions@.len() && i != slot ==> #[trigger] functions@[i] != save,
         ensures packaged_result(kernel,(outcome.2@,outcome.1),stack_count(kernel,sp),(sp + WORD) as usize,name),
@@ -968,6 +1031,7 @@ verus! {
         aux:Aux, pie:&crt::Pie, Ghost(slot):Ghost<int>, Ghost(name):Ghost<int>, Ghost(parent):Ghost<int>,
     ) -> (outcome:(K,RunOutcome<K>,Ghost<K>,Option<Termination>))
         requires stack_entry(kernel,sp,aux,name,parent), pie.linked(slot),
+            K::architecture(kernel.frame()) == Abi::X86,
         ensures packaged_result(kernel,(outcome.2@,outcome.1),stack_count(kernel,sp),(sp + WORD) as usize,name),
             finish_after(static_exit::Arch::X86_64,(outcome.2@,outcome.1),outcome.0,outcome.3,kernel.frame().0.0),
     {

@@ -43,6 +43,7 @@ runCommand "rust-linux-exec-tail" { } ''
   sed -n '389s/callback()?;/io.callback(index)/p' "$reader" > "$out/callback.rs"
   # Here Ok represents non-returning replacement, and Err the observed errno.
   sed -n '413s/libc::execvp(self.get_program_cstr().as_ptr(), self.get_argv().as_ptr());/musl_execvp(io, program, argv, address, environment)/p' "$reader" > "$out/exec.rs"
+  sed -n '414s/Err(io::Error::last_os_error())/native_invocation::last_error(kernel)/p' "$reader" > "$out/return-exec-error.rs"
 
   # Interpret a C-string pointer as its owned string, and a null pointer as
   # None. Keep the updates to both occupied slots and the null terminator.
@@ -237,6 +238,15 @@ runCommand "rust-linux-exec-tail" { } ''
     echo 'unreachable!()'
     echo '}'
   } > "$out/musl.rs"
+  # Bind the actual musl syscall argument order and both Linux numbers.
+  sed -n 's/^[[:space:]]*return syscall(SYS_execve, path, argv, envp);$/kernel.raw_execve(number, path, argv, envp)/p' \
+    ${muslSrc}/src/process/execve.c > "$out/raw-execve.rs"
+  for arch in aarch64 x86_64; do
+    awk '$1 == "#define" && $2 == "__NR_execve" {print $3}' \
+      "${muslSrc}/arch/$arch/bits/syscall.h.in" > "$out/execve-$arch.rs"
+    test "$(wc -l < "$out/execve-$arch.rs")" -eq 1
+  done
+  for fragment in raw-execve return-exec-error; do test -s "$out/$fragment.rs"; done
   for fragment in reset raw_reset callback exec musl args array_new array_write array_push command_new command_arg0 command_arg register build_command append_word caller_hook setup_io capture_env env_unchanged env_capture inherited_stdio exec_setup; do
     test -s "$out/$fragment.rs"
   done

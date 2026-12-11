@@ -405,6 +405,87 @@ impl Code<'_, '_> {
         (builtin, lock)
     }
 
+    fn direct_exec(&self, execvpe: u64, execve: u64, fixed: bool) {
+        let strchr = symbol(self.file, "strchr");
+        let getenv = symbol(self.file, "getenv");
+        let errno = symbol(self.file, "__errno_location");
+        let syscall_ret = symbol(self.file, "__syscall_ret");
+        if fixed {
+            // Save the three incoming pointers in callee-saved registers.
+            self.a64_words(execvpe, &[0xa9ba7bfd, 0x910003fd, 0xa9025bf5, 0xaa0003f5]);
+            assert_eq!(
+                self.a64_got(execvpe + 0x10, 0),
+                symbol(self.file, "__stack_chk_guard"),
+            );
+            self.a64_words(
+                execvpe + 0x18,
+                &[
+                    0xa90153f3, 0xa90363f7, 0xa9046bf9, 0xaa0103f9, 0xaa0203fa, 0xa90573fb,
+                    0xd10103ff, 0xf9400001, 0xf81f83a1, 0xd2800001,
+                ],
+            );
+            let path = self.a64_address(execvpe + 0x40, 0);
+            assert_eq!(mapped(self.file, self.bytes, path, 5, elf::PF_R), b"PATH\0");
+            self.a64_branch(execvpe + 0x48, 0x94000000, getenv);
+            self.a64_words(execvpe + 0x4c, &[0xaa0003f6]);
+            self.a64_branch(execvpe + 0x50, 0x94000000, errno);
+            self.a64_words(
+                execvpe + 0x54,
+                &[
+                    0xaa0003f4, 0x52800040, 0xb9000280, 0x394002a0, 0x340007c0, 0xaa1503e0,
+                    0x528005e1,
+                ],
+            );
+            self.a64_branch(execvpe + 0x70, 0x94000000, strchr);
+            // CBNZ selects the direct arm. Restore x0, x1 and x2 unchanged.
+            self.a64_words(execvpe + 0x74, &[0xb5000360]);
+            self.a64_words(execvpe + 0xe0, &[0xaa1a03e2, 0xaa1903e1, 0xaa1503e0]);
+            self.a64_branch(execvpe + 0xec, 0x94000000, execve);
+            self.a64_words(execve, &[0xa9bf7bfd, 0xd2801ba8, 0x910003fd, 0xd4000001]);
+            self.a64_branch(execve + 16, 0x94000000, syscall_ret);
+        } else {
+            // Preserve the pathname in r12 and the two arrays in stack slots.
+            assert_eq!(
+                self.at(execvpe, 41),
+                [
+                    0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x49,
+                    0x89, 0xfc, 0x53, 0x48, 0x83, 0xec, 0x58, 0x48, 0x89, 0x75, 0xb8, 0x48, 0x89,
+                    0x55, 0xb0, 0x64, 0x48, 0x8b, 0x3c, 0x25, 0x28, 0, 0, 0, 0x48, 0x89, 0x7d,
+                    0xc8,
+                ]
+            );
+            let path = self.rip_operand(execvpe + 0x29, &[0x48, 0x8d, 0x3d], &[]);
+            assert_eq!(mapped(self.file, self.bytes, path, 5, elf::PF_R), b"PATH\0");
+            self.rip(execvpe + 0x30, &[0xe8], getenv);
+            assert_eq!(self.at(execvpe + 0x35, 3), [0x48, 0x89, 0xc3]);
+            self.rip(execvpe + 0x38, &[0xe8], errno);
+            assert_eq!(
+                self.at(execvpe + 0x3d, 28),
+                [
+                    0xc7, 0, 2, 0, 0, 0, 0x41, 0x80, 0x3c, 0x24, 0, 0x0f, 0x84, 1, 1, 0, 0, 0xbe,
+                    0x2f, 0, 0, 0, 0x4c, 0x89, 0xe7, 0x49, 0x89, 0xc5,
+                ]
+            );
+            self.rip(execvpe + 0x59, &[0xe8], strchr);
+            assert_eq!(self.at(execvpe + 0x5e, 3), [0x48, 0x85, 0xc0]);
+            self.rip(execvpe + 0x61, &[0x0f, 0x85], execvpe + 0xe7);
+            assert_eq!(
+                self.at(execvpe + 0xe7, 11),
+                [
+                    0x48, 0x8b, 0x55, 0xb0, 0x48, 0x8b, 0x75, 0xb8, 0x4c, 0x89, 0xe7,
+                ]
+            );
+            self.rip(execvpe + 0xf2, &[0xe8], execve);
+            assert_eq!(
+                self.at(execve, 14),
+                [
+                    0x55, 0xb8, 0x3b, 0, 0, 0, 0x48, 0x89, 0xe5, 0x0f, 0x05, 0x48, 0x89, 0xc7,
+                ]
+            );
+            self.rip(execve + 14, &[0xe8], syscall_ret);
+        }
+    }
+
     fn environment_and_sigpipe(&self, relative: &BTreeMap<u64, u64>) {
         let environ = symbol(self.file, "__environ");
         let libc = symbol(self.file, "__init_libc");
@@ -416,6 +497,7 @@ impl Code<'_, '_> {
         assert_eq!(symbol(self.file, "environ"), environ);
         assert_eq!(environ % 8, 0);
         assert!(!relative.contains_key(&environ));
+        self.direct_exec(execvpe, execve, relative.is_empty());
         assert!(self.file.elf_program_headers().iter().any(|segment| {
             segment.p_type(LE) == elf::PT_LOAD
                 && segment.p_flags(LE).contains(elf::PF_W)
@@ -427,10 +509,10 @@ impl Code<'_, '_> {
             self.a64_words(libc + 0x10, &[0xaa0003f3]); // envp in x19
             assert_eq!(self.a64_got(libc + 0x28, 0), environ);
             self.a64_words(libc + 0x34, &[0xf9000013]); // store x19
+            self.a64_words(execvp, &[0xa9bf7bfd]);
             assert_eq!(self.a64_got(execvp + 4, 2), environ);
-            self.a64_words(execvp + 20, &[0xf9400042]); // read the cell into x2
+            self.a64_words(execvp + 12, &[0x910003fd, 0xa8c17bfd, 0xf9400042]); // load x2
             self.a64_branch(execvp + 24, 0x14000000, execvpe);
-            self.a64_words(execve + 4, &[0xd2801ba8, 0x910003fd, 0xd4000001]); // SYS_execve
             let signal_sites: Vec<_> = code
                 .chunks_exact(4)
                 .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
@@ -452,10 +534,6 @@ impl Code<'_, '_> {
             self.rip(execvp, &[0x48, 0x8d, 0x05], environ);
             assert_eq!(self.at(execvp + 7, 3), [0x48, 0x8b, 0x10]); // read the cell into rdx
             self.rip(execvp + 10, &[0xe9], execvpe);
-            assert_eq!(
-                self.at(execve + 1, 10),
-                [0xb8, 0x3b, 0, 0, 0, 0x48, 0x89, 0xe5, 0x0f, 0x05]
-            );
             let operands = [0xbe, 1, 0, 0, 0, 0xbf, 13, 0, 0, 0]; // SIG_IGN and SIGPIPE
             let signal_sites: Vec<_> = code
                 .windows(operands.len())
