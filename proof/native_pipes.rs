@@ -531,6 +531,7 @@ fn interrupted<K: Linux>(io: &K, error: &K::Error) -> (r: bool)
 pub(super) fn gnu_return(raw: i64) -> (r: (i32,i32))
     requires -4095 <= raw <= i32::MAX,
     ensures if raw < 0 { r == (-1i32,(-(raw as int)) as i32) } else { r.0 == raw },
+    no_unwind
 {
     assert(((raw as u64) > 0xfffffffffffff000u64) == (raw < 0)) by (bit_vector)
         requires -4095i64 <= raw <= i32::MAX as i64;

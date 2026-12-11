@@ -549,6 +549,36 @@ the flags. A failed in-place exec can leave those flags set in the caller
 until it exits.
 [Caller-state hook](../src/process/invocation.rs) · [Staged descriptor hook](../src/files/inheritance.rs) · [Rust Linux spawn](https://doc.rust-lang.org/src/std/sys/process/unix/unix.rs.html#77-150) · [Linux exec](https://man7.org/linux/man-pages/man2/execve.2.html)
 
+### Deriving native signal state
+
+A returning mask call changes the calling thread's set using the kernel's
+union, subtraction or replacement rule. GNU libc removes its internal
+signals 32 and 33 from the input, then returns the kernel's previous word.
+Musl passes the input word and removes its internal signals 32, 33 and 34
+from the previous word it reports. Linux removes SIGKILL and SIGSTOP from
+the requested word. Both pinned LP64 paths pass an eight-byte signal set.
+A successful restoration installs the effective mask projected from the
+saved value. If the original mask already excluded the affected internal
+signals, that projection restores the full original set. The mask law
+describes the kernel transition before eligible pending handlers run.
+[Linux sigprocmask](https://man7.org/linux/man-pages/man2/sigprocmask.2.html)
+
+A saved action supplies the original handler, active mask and supported
+flags. Restoring it means restoring those effects under the libc's
+trampoline convention. GNU aarch64 forwards a caller's restorer when its
+flag is set. GNU and musl x86_64 select their real-time trampoline. Musl
+aarch64 selects a trampoline based on `SA_SIGINFO`. A prior action
+installed through the same libc has the same kernel projection after
+saving and successfully restoring it. Musl may first attempt to unblock
+signals 33 and 34 on the first installation of a caught handler in a
+single-threaded process. It can attempt that change even when the
+subsequent action syscall fails. Ignoring SIGCHLD, including its default
+disposition, discards that signal's pending instances. The return laws
+assume valid disjoint input and output storage, uninterposed libc and
+exclusive access to the disposition through the save and restore
+operation. Pending sets describe the transition before eligible handlers run.
+[Linux sigaction](https://man7.org/linux/man-pages/man2/sigaction.2.html)
+
 ### Deriving process completion
 
 A returned signal status requests reproduction in the calling process. The

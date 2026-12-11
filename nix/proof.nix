@@ -319,6 +319,14 @@ let
     gnuSrc = pkgs.glibc.src;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
+  rawSignals = pkgs.callPackage ./raw-signals.nix {
+    inherit muslSrc vendor;
+    gnuSrc = pkgs.glibc.src;
+    linuxSrc = pkgs.fetchurl {
+      url = "mirror://kernel/linux/kernel/v7.x/linux-7.3.tar.xz";
+      hash = "sha256-hzY8JPEOBjIes2J2VSEJTpRHH2v/i84taz5A858ASVM=";
+    };
+  };
   nativeSignals = pkgs.callPackage ./native-signals.nix { inherit src vendor; };
   nativeDiagnostic = pkgs.callPackage ./native-diagnostic.nix {
     inherit src vendor;
@@ -477,6 +485,7 @@ in
     cd ${src}
     LIBRARY_ENTRY=${libraryEntry} REPORT_CLI=${reportCli} PUBLIC_PRODUCER=${publicProducer} STATIC_EXIT=${staticExit} NATIVE_DIAGNOSTIC=${nativeDiagnostic} PUBLIC_EXEC=${publicExec} \
       NATIVE_UNLINK=${nativeUnlink} \
+      RAW_SIGNALS=${rawSignals} \
       NATIVE_PIPES=${nativePipes} NATIVE_GROUP=${nativeGroup} NATIVE_SIGNALS=${nativeSignals} \
       NATIVE_ARCHIVE_API=${archiveApi} \
       NATIVE_ARCHIVE_METADATA=${archiveMetadata} OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} NATIVE_ELF_EDITOR=${nativeElfEditor} NATIVE_ARTIFACT_MUTATION=${nativeArtifactMutation} NATIVE_ARTIFACT_READ=${nativeArtifactRead} RUST_UNIX_FILE_EXT=${unixFileExt} NATIVE_STORE_SCAN=${nativeStoreScan} \

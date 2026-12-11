@@ -81,6 +81,8 @@ mod native_invocation;
 
 #[verus_verify]
 mod native_signals;
+mod raw_sigaction;
+mod raw_signals;
 
 #[verus_verify]
 mod native_diagnostic;

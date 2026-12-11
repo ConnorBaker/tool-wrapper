@@ -809,7 +809,17 @@ production member table. Parent setup, guarded spawn and synchronous
 receipt use that value. Parent signal setup retains the original errno and
 distinguishes a failed block from a failed disposition change with a mask
 rollback attempt. Ordinary post-setup returns preserve the exact result of
-both restoration calls against that saved pair.
+both restoration calls against that saved pair. The pinned libc and Linux
+signal projections derive the exact eight-byte syscall mask, input filtering
+on GNU and saved-mask filtering on musl. The SIGCHLD action captures the
+supported fields, restores their kernel projection under the same libc,
+and discards pending SIGCHLD on a default or explicitly ignored
+disposition. The job-control model uses the same projected action, including
+musl's possible initial unmask of signals 33 and 34. The proof assumes live
+C buffers and samples pending state at the kernel transition. Foreign
+handlers and Linux delivery after the transition remain environmental.
+[Mask projection](../proof/raw_signals.rs) · [Action projection](../proof/raw_sigaction.rs) ·
+[Source connection](../nix/raw-signals.sh) · [Domain law](./design.md#deriving-native-signal-state)
 
 A successful guarded spawn carries the handle, PID and exact output peers
 into the shared supervision and cleanup driver. Its admission derives pipe

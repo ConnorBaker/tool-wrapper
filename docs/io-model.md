@@ -1432,11 +1432,11 @@ to the wrapper. Actual signal delivery and resumption are Linux effects.
 · [glibc raise](https://codebrowser.dev/glibc/glibc/sysdeps/posix/raise.c.html)
 · [musl raise](https://github.com/ifduyue/musl/blob/v1.2.6/src/signal/raise.c)
 
-Restoration reinstalls the saved mask and disposition when the calls
-succeed. After disposition restoration, the model samples the pending and
-blocked signals at the mask change. A successful mask restore makes a
-pending, previously blocked signal newly eligible precisely when the saved
-mask omits it. A synchronous receive consumes a pending signal, and
+Successful restoration installs the effective mask and kernel disposition
+projected from the saved values. After disposition restoration, the model
+samples pending and blocked signals at the mask change. A successful mask
+restore makes a pending, previously blocked signal newly eligible precisely
+when the restored effective mask omits it. A synchronous receive consumes a pending signal, and
 standard signals of the same number can coalesce.
 Installing the default `SIGCHLD` action can discard a notification that was
 pending on entry, even if spawn subsequently fails before creating a child.

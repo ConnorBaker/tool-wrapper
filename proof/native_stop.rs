@@ -1,6 +1,10 @@
 //! Returning job-control attempts preserve the selected signal and both reports.
 
 use crate::native_delivery::{Libc, Mask, sigaddset, sigemptyset};
+use crate::native_fcntl::Target;
+pub(super) use crate::raw_sigaction::Action;
+use crate::raw_sigaction::{KernelAction, Restorer, accepted, installed, observed_action};
+use crate::raw_signals::effective;
 include!(concat!(env!("NATIVE_DELIVERY"), "/mask-operations.rs"));
 use crate::signals::{self, StopFailure, StopIo, StopPhase, UnrestoredStop};
 use crate::wake::{self, Schedule, Timeline};
@@ -8,16 +12,8 @@ use vstd::prelude::*;
 
 verus! {
 
-#[derive(Clone, Copy)]
-pub(super) struct Action {
-    sa_sigaction: usize,
-    sa_mask: Mask,
-    // Opaque flags and other ABI-specific fields carried through the saved buffer.
-    other: Ghost<int>,
-}
-
 spec fn default_action(action: Action) -> bool {
-    action.sa_sigaction == 0 && action.sa_mask.members() == ISet::<i32>::empty() && action.other@ == 0
+    action.sa_sigaction == 0 && action.sa_mask.members() == ISet::<i32>::empty() && action.sa_flags == 0 && action.sa_restorer is Absent
 }
 
 pub(super) open spec fn catchable_stop(signal: i32) -> bool {
@@ -49,19 +45,22 @@ pub(super) closed spec fn attempted(before: Calls, after: Calls, call: Attempt, 
 // later unblock. These are contracts at returns, irrespective of when they occur.
 pub(super) trait Kernel: Timeline {
     spec fn calls(&self) -> Calls;
-    spec fn action(&self, signal: i32) -> Action;
+    spec fn target(&self) -> Target;
+    spec fn action(&self, signal: i32) -> KernelAction;
     spec fn blocked(&self) -> ISet<i32>;
 
     fn install(&mut self, signal: i32, action: &Action, saved: &mut Action) -> (raw: i32)
         ensures wake::undisturbed(old(self),final(self)), attempted(old(self).calls(), final(self).calls(), Attempt::Install(signal,*action), raw),
-            raw == 0 ==> *final(saved) == old(self).action(signal),
-            final(self).action(signal) == if raw == 0 { *action } else { old(self).action(signal) },
-            final(self).blocked() == old(self).blocked();
+            raw == 0 ==> *final(saved) == observed_action(old(self).target(),old(self).action(signal),old(saved).sa_restorer),
+            final(self).action(signal) == if raw == 0 { accepted(installed(old(self).target(),*action)) } else { old(self).action(signal) },
+            action.sa_sigaction <= 1 ==> final(self).blocked() == old(self).blocked();
 
     fn restore(&mut self, signal: i32, action: &Action, old_is_null: bool) -> (raw: i32)
         ensures wake::undisturbed(old(self),final(self)), attempted(old(self).calls(), final(self).calls(), Attempt::Restore(signal,*action,old_is_null), raw),
-            final(self).action(signal) == if raw == 0 { *action } else { old(self).action(signal) },
-            final(self).blocked() == old(self).blocked();
+            final(self).action(signal) == if raw == 0 { accepted(installed(old(self).target(),*action)) } else { old(self).action(signal) },
+            final(self).blocked() == old(self).blocked() ||
+                (old(self).target() is Musl && action.sa_sigaction > 1 &&
+                 final(self).blocked() == old(self).blocked().remove(33).remove(34));
 
     fn raise(&mut self, signal: i32) -> (raw: i32)
         ensures wake::undisturbed(old(self),final(self)), attempted(old(self).calls(), final(self).calls(), Attempt::Raise(signal), raw),
@@ -71,10 +70,13 @@ pub(super) trait Kernel: Timeline {
     fn mask(&mut self, signal: i32, how: i32, set: &Mask, old_is_null: bool) -> (raw: i32)
         ensures wake::undisturbed(old(self),final(self)), attempted(old(self).calls(), final(self).calls(), Attempt::Mask(how,Ghost(set.members()),old_is_null), raw),
             final(self).action(signal) == old(self).action(signal),
-            final(self).blocked() == if raw != 0 { old(self).blocked() }
-                else if how == 0 { old(self).blocked().union(set.members()) }
-                else if how == 1 { old(self).blocked().difference(set.members()) }
-                else { set.members() };
+            ({
+                let selected = effective(set.members(),old(self).target() is Musl);
+                final(self).blocked() == if raw != 0 { old(self).blocked() }
+                    else if how == 0 { old(self).blocked().union(selected) }
+                    else if how == 1 { old(self).blocked().difference(selected) }
+                    else { selected }
+            });
 
     fn errno(&mut self) -> (error: i32)
         requires old(self).calls().last().1 is Err,
@@ -105,7 +107,8 @@ fn empty_action() -> Action {
     Action {
         sa_sigaction: 0,
         sa_mask: empty_mask(),
-        other: verus_exec_expr!(Ghost(0)),
+        sa_flags: 0,
+        sa_restorer: Restorer::Absent,
     }
 }
 
@@ -155,8 +158,9 @@ fn check_errno<K: Kernel>(io: &mut K, raw: i32) -> Outcome {
         final(native).calls().last() matches (Attempt::Install(n,action),outcome)
             && n == signal && default_action(action)
             && match r {
-                Ok(saved) => outcome == Ok(()) && saved == old(native).action(signal)
-                    && final(native).action(signal) == action,
+                Ok(saved) => outcome == Ok(()) &&
+                    saved == observed_action(old(native).target(),old(native).action(signal),Restorer::Absent)
+                    && final(native).action(signal) == accepted(installed(old(native).target(),action)),
                 Err(errno) => outcome == Err(errno) && final(native).action(signal) == old(native).action(signal),
             },
         final(native).blocked() == old(native).blocked(),

@@ -26,6 +26,8 @@ runCommand "tool-wrapper-native-signals" { } ''
   sed -n 's/^pub const \(SIG_DFL\|SIG_IGN\): sighandler_t = \(.*\) as sighandler_t;/pub const \1: usize = \2;/p' \
     src/unix/mod.rs >> "$out/constants.rs"
   test "$(wc -l < "$out/constants.rs")" -eq 6
+  sed -i '1iuse vstd::prelude::*; verus! {' "$out/constants.rs"
+  echo '}' >> "$out/constants.rs"
 
   cd "$TMPDIR"
   reader=${src}/src/process.rs
