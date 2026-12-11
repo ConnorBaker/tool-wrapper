@@ -782,6 +782,141 @@ verus! {
         reached(scope.paths,entries,scope.names)
     }
 
+    pub(in crate::scratch_lease) open spec fn coordinates(scope:CoordinateScope) -> (Namespace,Map<native_unlink::Name,Path>,Set<nat>,nat) {
+        (scope.paths,scope.names,scope.directories,scope.height)
+    }
+
+    pub(in crate::scratch_lease) proof fn same_coordinates(a:CoordinateScope,b:CoordinateScope,entries:native_unlink::Entries)
+        requires coordinates(a)==coordinates(b),
+        ensures namespace_at(a,entries)==namespace_at(b,entries),
+            directories_at(a,entries)==directories_at(b,entries),
+    {}
+
+    pub(in crate::scratch_lease) open spec fn focused(scope:CoordinateScope,spelling:Seq<u8>,key:native_unlink::Name) -> CoordinateScope {
+        CoordinateScope{root:(spelling,key),target:scope.names[key],..scope}
+    }
+
+    pub(in crate::scratch_lease) open spec fn root_object<B:Branch>(io:&B)->nat {
+        io.frame().entries[io.frame().scope.root.1]
+    }
+
+    pub(in crate::scratch_lease) open spec fn bound_directory<B:Branch>(io:&B,path:Seq<u8>,slot:u32)->bool {
+        &&& named_admitted(io,path)
+        &&& io.frame().scope.root.0==path
+        &&& io.frame().entries.contains_key(io.frame().scope.root.1)
+        &&& io.frame().scope.directories.contains(root_object(io))
+        &&& io.slots().contains_key(slot) && io.slots()[slot].directory==Some(root_object(io))
+    }
+
+    pub(in crate::scratch_lease) proof fn unchanged_directory<B:Branch>(before:&B,after:&B,path:Seq<u8>,slot:u32)
+        requires bound_directory(before,path,slot),
+            before.frame().scope==after.frame().scope,before.frame().entries==after.frame().entries,
+            before.frame().stable==after.frame().stable,before.returning_context()==after.returning_context(),
+            after.slots().contains_key(slot),after.slots()[slot].directory==before.slots()[slot].directory,
+        ensures bound_directory(after,path,slot),
+    {}
+
+    pub(in crate::scratch_lease) closed spec fn directories_at(scope:CoordinateScope,entries:native_unlink::Entries)->Set<Path> {
+        namespace_at(scope,entries).filter(|p:Path| exists|key:native_unlink::Name| #[trigger] entries.contains_key(key) &&
+            scope.names.contains_key(key) && scope.names[key]==p && scope.directories.contains(entries[key]))
+    }
+
+    pub(in crate::scratch_lease) proof fn stable_types<B:Branch>(io:&B,after:native_unlink::Entries)
+        requires named_admitted(io,io.frame().scope.root.0), after.submap_of(io.frame().entries),
+        ensures forall|p:Path| #[trigger] namespace_at(io.frame().scope,after).contains(p) ==>
+            directories_at(io.frame().scope,io.frame().entries).contains(p)==directories_at(io.frame().scope,after).contains(p),
+    {
+        let scope=io.frame().scope;
+        let before=io.frame().entries;
+        assert forall|p:Path| #[trigger] namespace_at(scope,after).contains(p) implies
+            directories_at(scope,before).contains(p)==directories_at(scope,after).contains(p) by {
+            let key=choose|k:native_unlink::Name| #[trigger] after.contains_key(k) &&
+                scope.names.contains_key(k) && scope.names[k]==p;
+            assert(after.contains_key(key));
+            assert(after.dom().contains(key));
+            assert(before.contains_key(key) && before[key]==after[key]);
+            if directories_at(scope,before).contains(p) {
+                let other=choose|k:native_unlink::Name| #[trigger] before.contains_key(k) &&
+                    scope.names.contains_key(k) && scope.names[k]==p && scope.directories.contains(before[k]);
+                assert(other==key);
+            }
+            if directories_at(scope,after).contains(p) {
+                let other=choose|k:native_unlink::Name| #[trigger] after.contains_key(k) &&
+                    scope.names.contains_key(k) && scope.names[k]==p && scope.directories.contains(after[k]);
+                assert(other==key);
+            }
+        }
+    }
+
+    pub(in crate::scratch_lease) proof fn focus_child<B:Branch>(before:&B,after:&B,path:Seq<u8>,slot:u32,name:Seq<u8>)
+        requires
+            bound_directory(before,before.frame().scope.root.0,slot),
+            prepare::component(name),
+            namespace_at(before.frame().scope,before.frame().entries).contains(before.frame().scope.target.push(name)),
+            after.frame().scope==focused(before.frame().scope,path,(root_object(before),name)),
+            after.frame().entries==before.frame().entries,after.frame().stable==before.frame().stable,
+            after.returning_context()==before.returning_context(),
+        ensures named_admitted(after,path),named_tree(after) is Some, after.frame().scope.target==before.frame().scope.target.push(name),
+    {
+        let base=before.frame().scope;
+        let entries=before.frame().entries;
+        let child=(root_object(before),name);
+        let scope=after.frame().scope;
+        let p=base.target.push(name);
+        assert(in_scope(base,base.root.1)) by { assert(base.target.take(base.target.len() as int) =~= base.target); }
+        assert(layout(base,entries));
+        assert(base.directories.contains(entries[base.root.1]) && entries.contains_key(base.root.1));
+        assert(base.names.contains_key((entries[base.root.1],name)));
+        assert(base.names.contains_key(child) && base.names[child]==p);
+        let witness=choose|k:native_unlink::Name| #[trigger] entries.contains_key(k) &&
+            base.names.contains_key(k) && base.names[k]==p;
+        assert(witness==child);
+        assert(in_scope(base,child)) by { assert(p.take(base.target.len() as int) =~= base.target); }
+        assert forall|k:native_unlink::Name| in_scope(scope,k) implies in_scope(base,k) by {
+            let coordinate=scope.names[k];
+            assert(p.take(base.target.len() as int) =~= base.target);
+            assert(coordinate.take(p.len() as int).take(base.target.len() as int) =~= coordinate.take(base.target.len() as int));
+        }
+        assert(layout(scope,entries));
+    }
+
+    pub(in crate::scratch_lease) proof fn keep_parent<B:Branch>(before:&B,after:&B,path:Seq<u8>,slot:u32,child:Path)
+        requires bound_directory(before,path,slot),after.frame().scope==before.frame().scope,
+            after.frame().entries.submap_of(before.frame().entries),after.slots()==before.slots(),
+            before.returning_context()==after.returning_context(),before.frame().stable==after.frame().stable,
+            forall|p:Path| !under(child,p) ==> #[trigger] namespace_at(after.frame().scope,after.frame().entries).contains(p)
+                ==namespace_at(before.frame().scope,before.frame().entries).contains(p),
+            child.len()>before.frame().scope.target.len(),
+        ensures bound_directory(after,path,slot),
+    {
+        let scope=before.frame().scope;
+        let before_entries=before.frame().entries;
+        let after_entries=after.frame().entries;
+        assert(layout(scope,before_entries));
+        assert forall|k:native_unlink::Name| #[trigger] after_entries.contains_key(k) implies
+            before_entries.contains_key(k) && before_entries[k]==after_entries[k] by {
+            assert(after_entries.contains_key(k));
+            assert(after_entries.dom().contains(k));
+        }
+        assert forall|k:native_unlink::Name| #[trigger] after_entries.contains_key(k) && in_scope(scope,k)
+            implies scope.names[k].len()<=scope.height by {
+            assert(before_entries.contains_key(k));
+        }
+        assert forall|k:native_unlink::Name,n:Seq<u8>| in_scope(scope,k) && after_entries.contains_key(k) &&
+            scope.directories.contains(after_entries[k]) && prepare::component(n) implies
+            (#[trigger] scope.names.contains_key((after_entries[k],n))) && scope.names[(after_entries[k],n)]==scope.names[k].push(n) by {
+            assert(before_entries.contains_key(k));
+            assert(before_entries[k]==after_entries[k]);
+            assert(scope.names.contains_key((before_entries[k],n)));
+        }
+        assert(layout(scope,after_entries));
+        assert(!under(child,scope.target));
+        assert(namespace_at(scope,after_entries).contains(scope.target));
+        let key=choose|k:native_unlink::Name| #[trigger] after_entries.contains_key(k) &&
+            scope.names.contains_key(k) && scope.names[k]==scope.target;
+        assert(key==scope.root.1);
+    }
+
     pub(in crate::scratch_lease) closed spec fn matches_selection(scope:CoordinateScope, event:native_unlink::UnlinkObservation, path:Path)->bool {
         &&& event.selection matches Some(key)
         &&& scope.names.contains_key(key) && scope.names[key]==path
@@ -1068,9 +1203,64 @@ verus! {
         requires before.frame()==after.frame(), before.returning_context()==after.returning_context(),
             named_admitted(before,path),
         ensures named_admitted(after,path), named_tree(before)==named_tree(after), named_tree(after) is Some,
+            named_outside(before)==named_outside(after),
     {
         reveal(named_admitted);
         reveal(named_tree);
+        reveal(named_outside);
+    }
+
+    pub(in crate::scratch_lease) proof fn named_projection<B:Branch>(before:&B,after:&B,r:Reply)
+        requires before.frame().scope==after.frame().scope,named_tree(before) is Some,
+            named_outside(before)==named_outside(after),
+            crate::cleanup::pruned(named_tree(before).unwrap(),named_tree(after),r),
+        ensures
+            subtree(namespace_at(before.frame().scope,before.frame().entries),before.frame().scope.target) is Some,
+            crate::cleanup::pruned(subtree(namespace_at(before.frame().scope,before.frame().entries),before.frame().scope.target).unwrap(),
+                subtree(namespace_at(after.frame().scope,after.frame().entries),before.frame().scope.target),r),
+            forall|p:Path| !under(before.frame().scope.target,p) ==>
+                #[trigger] namespace_at(after.frame().scope,after.frame().entries).contains(p)==namespace_at(before.frame().scope,before.frame().entries).contains(p),
+    {
+        let scope=before.frame().scope;
+        assert forall|p:Path| !under(scope.target,p) implies
+            #[trigger] namespace_at(scope,after.frame().entries).contains(p)==namespace_at(scope,before.frame().entries).contains(p) by {
+            assert(named_outside(after).contains(p)==namespace_at(scope,after.frame().entries).contains(p));
+            assert(named_outside(before).contains(p)==namespace_at(scope,before.frame().entries).contains(p));
+        }
+    }
+
+    pub(in crate::scratch_lease) proof fn named_unlink<B:Branch>(before:&B,after:&B,target:Target,path:Seq<u8>,reply:Reply)
+        requires named_admitted(before,path),native_unlink::observed(before,after,native_unlink::unlink_call(target.abi(),path),reply),
+        ensures named_outside(before)==named_outside(after),
+            crate::cleanup::pruned(named_tree(before).unwrap(),named_tree(after),reply),
+            after.frame().entries.submap_of(before.frame().entries),
+    {
+        let scope=before.frame().scope;
+        let call=native_unlink::unlink_call(target.abi(),path);
+        after.local_lookup(before,call,reply);
+        let event=after.frame().unlinks.last();
+        assert(event.selection==Some(scope.root.1));
+        assert(event.authoritative());
+        let effect=Effect{path:scope.target,call:decoded(event)};
+        assert(effect.call.reply==reply);
+        namespace_step(event.before,event.after,scope.names,scope.paths,scope.root.1,effect);
+        assert(scope.target.take(scope.target.len() as int) =~= scope.target);
+        let prior=namespace_at(scope,event.before);
+        let now=namespace_at(scope,event.after);
+        assert(named_outside(before) =~= named_outside(after)) by {
+            assert forall|p:Path| #[trigger] named_outside(after).contains(p)==named_outside(before).contains(p) by {
+                if !under(scope.target,p) {
+                    assert(p!=scope.target);
+                    assert(prior.contains(p)==now.contains(p));
+                }
+            }
+        }
+        assert(prior.contains(scope.target));
+        subtree_members(prior,scope.target);
+        subtree_members(now,scope.target);
+        if reply is Ok {
+            assert(!now.contains(scope.target));
+        }
     }
 
     pub(crate) fn run_named<B:Branch>(kernel:B,libc:Target,path:&[u8],observed:Result<Stat,i32>)->(r:(B,Reply))
@@ -1080,6 +1270,7 @@ verus! {
             r.0.frame().scope==kernel.frame().scope, r.0.frame().listing==kernel.frame().listing,
             r.0.frame().stable==kernel.frame().stable,
             r.0.returning_context()==kernel.returning_context(),
+            r.0.frame().entries.submap_of(kernel.frame().entries),
             r.0.frame().unlinks.len()>=kernel.frame().unlinks.len(),
             r.0.frame().unlinks.take(kernel.frame().unlinks.len() as int)==kernel.frame().unlinks,
             named_outside(&r.0)==named_outside(&kernel),
@@ -1119,6 +1310,7 @@ verus! {
             }
             assert(io.kernel.frame().unlinks.take(cut as int) =~= saved.frame().unlinks);
             assert(io.kernel.frame().scope==scope);
+            assert(io.accounted());
             assert(named_outside(&io.kernel) =~= named_outside(&saved)) by {
                 assert forall|p:Path| #[trigger] named_outside(&io.kernel).contains(p) ==
                     named_outside(&saved).contains(p) by {

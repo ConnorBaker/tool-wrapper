@@ -260,13 +260,13 @@ runCommand "rust-linux-scratch-lease" { } ''
     sed -n '2,3p' "$TMPDIR/next_body" | sed 's/entry.file_name().into_vec()/entry.bytes()/'
     echo '}'
   } > "$out/name_pair.rs"
-  sed -n '1s/self.entries.next().transpose()?.map(|entry| {/transpose(stream_next(\&mut self.entries,\&mut self.ended))?.map(name_pair))/p' "$TMPDIR/next_body" > "$out/next.rs"
+  sed -n '1s/self.entries.next().transpose()?.map(|entry| {/transpose(stream_next(self.actor.as_ref().unwrap(),\&mut self.entries,\&mut self.ended))?.map(name_pair))/p' "$TMPDIR/next_body" > "$out/next.rs"
   test "$(sed -n '4p' "$TMPDIR/next_body")" = '        }))'
   {
     echo '{'
     sed -n '867,868p' sys/fs/unix.rs | sed \
       -e 's/set_errno(0)/io.set_errno(0)/' \
-      -e 's/let entry_ptr: \*const dirent64 = readdir64(self.inner.dirp.0);/let row = native_readdir::read(io); io.publish(row)/'
+      -e 's/let entry_ptr: \*const dirent64 = readdir64(self.inner.dirp.0);/let row = native_readdir::read(io); actor.publish(io,row)/'
     echo '}'
   } > "$out/std_readdir.rs"
   {
@@ -303,7 +303,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   body '^    fn is_directory[(]' '^    }$' | sed 's/entry.file_type()?.is_dir()/file_type(io,stream,target,entry)? \& 0o170000 == S_IFDIR/' > "$out/is_directory.rs"
   {
     echo '{'
-    body '^    fn remove[(]' '^    }$' | sed 's/fs::remove_dir_all(entry.path())/io.remove_tree(\&entry_path(\&entry),verus_exec_expr!(Ghost(entry.name@)))/;s/fs::remove_file(entry.path())/io.unlink(\&entry_path(\&entry),verus_exec_expr!(Ghost(entry.name@)))/'
+    body '^    fn remove[(]' '^    }$' | sed 's/fs::remove_dir_all(entry.path())/remove_at(io,target,\&entry_path(\&entry),true,world,verus_exec_expr!(Ghost(entry.name@)),listing)/;s/fs::remove_file(entry.path())/remove_at(io,target,\&entry_path(\&entry),false,world,verus_exec_expr!(Ghost(entry.name@)),listing)/'
     echo '}'
   } > "$out/remove.rs"
   {
