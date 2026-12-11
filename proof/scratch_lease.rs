@@ -142,12 +142,7 @@ verus! {
         }
     },
 )]
-fn retry_open<K: Linux>(
-    io: &mut K,
-    path: &[u8],
-    flags: u32,
-    mode: u32,
-) -> Result<K::File, i32> {
+fn retry_open<K: Linux>(io: &mut K, path: &[u8], flags: u32, mode: u32) -> Result<K::File, i32> {
     #[verus_spec(
         invariant io.slots() == old(io).slots(), io.closes() == old(io).closes(),
             io.frame()==old(io).frame(), io.allocations()==old(io).allocations(),
