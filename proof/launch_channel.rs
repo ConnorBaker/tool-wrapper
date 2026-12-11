@@ -1,6 +1,11 @@
 //! Refine the private Linux channel used by Rust's ordinary supervised fork.
 
 use crate::inheritance::{DescriptorTable, Table, retains};
+use crate::native_commit::{self, Call, Observations, Reply, carries_slots, current_slots, unchanged_slots};
+use crate::native_directory::{Slots, descriptors};
+use crate::native_direct_output::close_call;
+use crate::native_fcntl::{self, Target};
+use crate::native_stdio_guard::Bounds;
 #[cfg(pinned_response)]
 use crate::native_invocation::Running;
 #[cfg(pinned_response)]
@@ -61,9 +66,9 @@ macro_rules! finish_wait {
 }
 
 pub(super) const EINTR: i32 = 4;
-const AF_UNIX: i32 = 1;
-const SOCK_SEQPACKET: i32 = 5;
-const SOCK_CLOEXEC: i32 = 0x80000;
+pub(super) const AF_UNIX: i32 = 1;
+pub(super) const SOCK_SEQPACKET: i32 = 5;
+pub(super) const SOCK_CLOEXEC: i32 = 0x80000;
 
 verus! {
 
@@ -78,6 +83,54 @@ pub(super) enum Event {
     Receive(i32,i32,Result<usize,i32>,Option<Seq<u8>>),
     Wait(i32,i32,Result<i32,i32>,Option<i32>),
     Send(i32,Seq<u8>,Result<usize,i32>),
+}
+
+pub(super) open spec fn event(observation: (Call, Reply)) -> Option<Event> {
+    match observation.0 {
+        Call::ForkChannel(event) => Some(event),
+        Call::ForkChannelClose(_,fd) => Some(Event::Close(fd)),
+        _ => None,
+    }
+}
+
+pub(super) trait Chronicle: Observations {
+    spec fn trace(&self) -> Seq<Event>;
+}
+
+impl<I: Observations> Chronicle for I {
+    open spec fn trace(&self) -> Seq<Event> {
+        self.history().filter_map(|observation:(Call, Reply)| event(observation))
+    }
+}
+
+pub(super) proof fn project_event(history: Seq<(Call, Reply)>, step: (Call, Reply))
+    ensures history.push(step).filter_map(|observation:(Call, Reply)| event(observation))
+        == match event(step) {
+            Some(value) => history.filter_map(|observation:(Call, Reply)| event(observation)).push(value),
+            None => history.filter_map(|observation:(Call, Reply)| event(observation)),
+        },
+{
+    let after = history.push(step);
+    after.lemma_filter_map_take_succ(|observation:(Call, Reply)| event(observation), history.len() as int);
+    assert(after.take(history.len() as int) =~= history);
+    assert(after.take(after.len() as int) =~= after);
+}
+
+pub(super) closed spec fn append<I: Observations>(before: &I, after: &I, event: Event, reply: Reply) -> bool {
+    after.history() == before.history().push((Call::ForkChannel(event), reply))
+        && carries_slots(before,after)
+}
+
+pub(super) closed spec fn framed<I: Observations>(before: &I, after: &I, event: Event) -> bool {
+    after.history() == before.history().push((Call::ForkChannel(event), Reply::Done))
+        && unchanged_slots(before,after)
+}
+
+proof fn projected<I: Observations>(before: &I, after: &I, step: Event, reply: Reply)
+    requires after.history() == before.history().push((Call::ForkChannel(step), reply)),
+    ensures after.trace() == before.trace().push(step),
+{
+    project_event(before.history(), (Call::ForkChannel(step), reply));
 }
 
 pub(super) enum Fault { Footer, Read(i32), Short, Wait(i32) }
@@ -124,6 +177,36 @@ pub(super) closed spec fn added_pair(before: DescriptorTable, after: DescriptorT
     }
 }
 
+pub(super) closed spec fn paired_slots(before: Slots, after: Slots, flags: i32, r: Result<(i32,i32),i32>) -> bool {
+    match r {
+        Err(_) => after == before,
+        Ok((input,output)) => {
+            let reader = after[input as u32];
+            let writer = after[output as u32];
+            &&& input >= 0 && output >= 0 && input != output
+            &&& !before.contains_key(input as u32) && !before.contains_key(output as u32)
+            &&& reader.directory is None && writer.directory is None
+            &&& reader.descriptor.close_on_exec == (flags & SOCK_CLOEXEC != 0)
+            &&& writer.descriptor.close_on_exec == (flags & SOCK_CLOEXEC != 0)
+            &&& reader.descriptor.description != writer.descriptor.description
+            &&& forall|fd:u32| #[trigger] before.contains_key(fd) ==>
+                before[fd].descriptor.description != reader.descriptor.description
+                && before[fd].descriptor.description != writer.descriptor.description
+            &&& after == before.insert(input as u32,reader).insert(output as u32,writer)
+        },
+    }
+}
+
+proof fn project_pair(before: Slots, after: Slots, flags: i32, r: Result<(i32,i32),i32>)
+    requires paired_slots(before,after,flags,r),
+    ensures added_pair(descriptors(before),descriptors(after),flags,r),
+{
+    if let Ok((input,output)) = r {
+        assert(descriptors(after) =~= descriptors(before).insert(input as u32,after[input as u32].descriptor)
+            .insert(output as u32,after[output as u32].descriptor));
+    }
+}
+
 // The success branches of one kernel fork identify the same newborn
 // process. PID remains the actual libc return on the parent branch.
 pub(super) type Birth = (int,i32);
@@ -156,88 +239,187 @@ pub(super) closed spec fn observed_fork(view: Perspective, reply: Result<i32,i32
     }
 }
 
-pub(super) trait Linux: Table {
+// The pinned musl socketpair retries without these flags after either error.
+// Its subsequent fcntl replies are ignored, so that route cannot establish
+// atomic close-on-exec allocation.
+pub(super) closed spec fn musl_socketpair_fallback(flags: i32, errno: i32) -> bool {
+    (errno == 22 || errno == 93) && (flags & (SOCK_CLOEXEC | 0x800) != 0)
+}
+
+// OwnedFd can sample F_GETFD when Rust enables the ownership check. The
+// nonreturning invalid-descriptor check and cancellation have separate scopes.
+pub(super) closed spec fn close_observation<I:Observations>(before:&I,after:&I,
+    target:Target,fd:i32,raw:i64) -> bool {
+    let close = (Call::ForkChannelClose(close_call(target.abi(),fd)->Close_0,fd),native_commit::unit_word(raw));
+    let prefix = after.history().drop_last();
+    let probe = native_fcntl::call(target.abi(),fd,1,0);
+    &&& after.history() == prefix.push(close)
+    &&& (prefix == before.history() || {
+        let reply = prefix.last().1;
+        &&& prefix == before.history().push((Call::StatusFlags(probe.opcode,fd,1),reply))
+        &&& after.slots_at(prefix.len() as int) == current_slots(before)
+        &&& ((reply matches Reply::Flags(flags) && flags ==
+                if current_slots(before)[fd as u32].descriptor.close_on_exec { 1u32 } else { 0u32 })
+            || (reply matches Reply::Error(errno) && 0 < errno <= 4095 && errno != 9))
+    })
+    &&& native_commit::carrying_close(before,after,fd,native_commit::unit_word(raw))
+}
+
+pub(super) trait Linux: Bounds + Chronicle + Sized {
     type History;
     type EnvGuard;
     spec fn pipe_history(&self) -> Self::History;
+    spec fn target(&self) -> Target;
     spec fn locked_environment(guard: &Self::EnvGuard) -> InheritedEnvironment;
-    spec fn trace(&self) -> Seq<Event>;
     spec fn recv_interrupts(&self) -> nat;
     spec fn wait_interrupts(&self) -> nat;
 
+    // The first Linux result, decoded by the pinned libc ABI. This scope
+    // requires a direct return on the exact ordinary private-channel request.
+    // A host whose musl call enters the compatibility retry is outside it.
     fn raw_socketpair(&mut self,family: i32, flags: i32, protocol: i32)
         -> (r: Result<(i32,i32),i32>)
+        requires family == AF_UNIX, flags == (SOCK_SEQPACKET | SOCK_CLOEXEC), protocol == 0,
         ensures final(self).pipe_history() == old(self).pipe_history(),
-            final(self).trace() == old(self).trace().push(
-            Event::SocketPair(family,flags,protocol,r)),
-            added_pair(old(self).table(),final(self).table(),flags,r);
+            r matches Err(errno) ==> (0 < errno <= 4095)
+                && (old(self).target() is Musl ==> !musl_socketpair_fallback(flags,errno)),
+            append(old(self),final(self),Event::SocketPair(family,flags,protocol,r),Reply::Done),
+            paired_slots(current_slots(old(self)),current_slots(final(self)),flags,r);
 
     fn env_read_lock(&mut self) -> (guard: Self::EnvGuard)
         ensures final(self).pipe_history() == old(self).pipe_history(),
-            final(self).table() == old(self).table(),
-            final(self).trace() == old(self).trace().push(Event::ReadLock(Self::locked_environment(&guard)));
+            framed(old(self),final(self),Event::ReadLock(Self::locked_environment(&guard)));
 
     fn unlock_environment(&mut self, guard: Self::EnvGuard)
         ensures final(self).pipe_history() == old(self).pipe_history(),
-            final(self).table() == old(self).table(),
-            final(self).trace() == old(self).trace().push(Event::Unlock(Self::locked_environment(&guard)));
+            framed(old(self),final(self),Event::Unlock(Self::locked_environment(&guard)));
 
     fn always_abort(&mut self)
         ensures final(self).pipe_history() == old(self).pipe_history(),
-            final(self).table() == old(self).table(),
-            final(self).trace() == old(self).trace().push(Event::AlwaysAbort);
+            framed(old(self),final(self),Event::AlwaysAbort);
 
     fn forget_environment(&mut self, guard: Self::EnvGuard)
         ensures final(self).pipe_history() == old(self).pipe_history(),
-            final(self).table() == old(self).table(),
-            final(self).trace() == old(self).trace().push(Event::ForgetLock(Self::locked_environment(&guard)));
+            framed(old(self),final(self),Event::ForgetLock(Self::locked_environment(&guard)));
 
-    // The positive return names the single child with the same descriptor
-    // descriptions and locked environment. The other return is in that child.
+    // Atfork handlers and other participants preserve all represented slots
+    // through the birth sample and return. Linux clones those bindings at birth.
     fn raw_fork(&mut self, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>,
         override_env: Ghost<Option<supervised_command::Env>>, guard: &Self::EnvGuard)
         -> (r: Result<i32,i32>)
         requires old(self).trace().last() == Event::ReadLock(Self::locked_environment(guard)),
         ensures final(self).pipe_history() == old(self).pipe_history(),
             ({
-                let origin = final(self).trace().last()->Fork_1;
-                &&& final(self).trace() == old(self).trace().push(Event::Fork(r,origin))
+                let entry = final(self).history().last().0->ForkChannel_0;
+                let origin = entry->Fork_1;
+                &&& framed(old(self),final(self),Event::Fork(r,origin))
                 &&& observed_fork(view@,r,match origin { Some(fields) => Some(fields.0), None => None })
-                &&& origin matches Some(fields) ==> fields.1 == command@ && fields.2 == old(self).table()
+                &&& origin matches Some(fields) ==> fields.1 == command@
+                    && fields.2 == descriptors(current_slots(old(self)))
                     && fields.3 == Self::locked_environment(guard) && fields.4 == override_env@
+                &&& origin matches Some(fields) && fields.5 matches Some(receipt) ==>
+                    receipt.target == old(self).target()
                 &&& fork_masks(view@,r,origin)
-            }),
-            final(self).table() == old(self).table();
+            });
 
-    fn release(&mut self,fd: i32)
-        requires fd >= 0, old(self).table().contains_key(fd as u32),
+    fn raw_release(&mut self,fd: i32) -> (raw: i64)
+        requires fd >= 0, current_slots(old(self)).contains_key(fd as u32),
         ensures final(self).pipe_history() == old(self).pipe_history(),
-            final(self).trace() == old(self).trace().push(Event::Close(fd)),
-            final(self).table() == old(self).table().remove(fd as u32);
+            -4095 <= raw <= 0,
+            close_observation(old(self),final(self),old(self).target(),fd,raw);
 
     fn recv(&mut self,fd: i32, bytes: &mut [u8;8], flags: i32) -> (r: Result<usize,i32>)
         ensures final(self).pipe_history() == old(self).pipe_history(),
-            final(self).trace() == old(self).trace().push(
-            Event::Receive(fd,flags,r,payload(r,final(bytes)@))),
-            final(self).table() == old(self).table(),
+            framed(old(self),final(self),Event::Receive(fd,flags,r,payload(r,final(bytes)@))),
             r matches Ok(n) ==> n <= 8,
             r == Err(EINTR) ==> final(self).recv_interrupts() < old(self).recv_interrupts();
 
     fn waitpid(&mut self,pid: i32,status: &mut i32,flags: i32) -> (r: Result<i32,i32>)
         requires pid > 0, flags == 0,
         ensures final(self).pipe_history() == old(self).pipe_history(),
-            final(self).trace() == old(self).trace().push(
-            Event::Wait(pid,flags,r,received(r,*final(status)))),
-            final(self).table() == old(self).table(),
+            framed(old(self),final(self),Event::Wait(pid,flags,r,received(r,*final(status)))),
             r matches Ok(observed) ==> observed == pid,
             r == Err(EINTR) ==> final(self).wait_interrupts() < old(self).wait_interrupts();
 
     fn write(&mut self,fd: i32,bytes: &[u8;8]) -> (r: Result<usize,i32>)
         requires fd >= 0, old(self).table().contains_key(fd as u32),
         ensures final(self).pipe_history() == old(self).pipe_history(),
-            final(self).trace() == old(self).trace().push(Event::Send(fd,bytes@,r)),
-            final(self).table() == old(self).table(),
+            framed(old(self),final(self),Event::Send(fd,bytes@,r)),
             r matches Ok(n) ==> n == 8;
+}
+
+proof fn preserved<I: Linux>(before: &I, after: &I, event: Event)
+    requires framed(before,after,event),
+    ensures after.trace() == before.trace().push(event), after.table() == before.table(),
+        native_commit::retains(before,after),
+{
+    projected(before,after,event,Reply::Done);
+    before.descriptor_cut();
+    after.descriptor_cut();
+}
+
+fn allocate_pair<K: Linux>(io: &mut K, family: i32, flags: i32, protocol: i32)
+    -> (r: Result<(i32,i32),i32>)
+    requires family == AF_UNIX, flags == (SOCK_SEQPACKET | SOCK_CLOEXEC), protocol == 0,
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        final(io).trace() == old(io).trace().push(Event::SocketPair(family,flags,protocol,r)),
+        native_commit::retains(old(io),final(io)),
+        paired_slots(current_slots(old(io)),current_slots(final(io)),flags,r),
+        added_pair(old(io).table(),final(io).table(),flags,r),
+{
+    let result = io.raw_socketpair(family,flags,protocol);
+    proof {
+        projected(old(io),io,Event::SocketPair(family,flags,protocol,result),Reply::Done);
+        old(io).descriptor_cut();
+        io.descriptor_cut();
+        project_pair(current_slots(old(io)),current_slots(io),flags,result);
+    }
+    result
+}
+
+fn release<K: Linux>(io: &mut K, fd: i32)
+    requires fd >= 0, old(io).table().contains_key(fd as u32),
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        final(io).trace() == old(io).trace().push(Event::Close(fd)),
+        native_commit::retains(old(io),final(io)),
+        current_slots(final(io)) == current_slots(old(io)).remove(fd as u32),
+        final(io).table() == old(io).table().remove(fd as u32),
+{
+    proof { old(io).descriptor_cut(); }
+    let raw = io.raw_release(fd);
+    proof {
+        let prefix = io.history().drop_last();
+        if prefix != old(io).history() {
+            project_event(old(io).history(),prefix.last());
+            assert(prefix.last().0 is StatusFlags);
+        }
+        project_event(prefix,io.history().last());
+        assert(io.history().take(old(io).history().len() as int) =~= old(io).history());
+        io.descriptor_cut();
+        assert(io.table() =~= old(io).table().remove(fd as u32));
+    }
+}
+
+fn lock_environment<K:Linux>(io: &mut K) -> (guard:K::EnvGuard)
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        final(io).trace() == old(io).trace().push(Event::ReadLock(K::locked_environment(&guard))),
+        final(io).table() == old(io).table(), native_commit::retains(old(io),final(io)),
+        unchanged_slots(old(io),final(io)),
+{
+    let guard = io.env_read_lock();
+    proof { preserved(old(io),io,Event::ReadLock(K::locked_environment(&guard))); }
+    guard
+}
+
+fn unlock<K:Linux>(io: &mut K, guard:K::EnvGuard)
+    ensures final(io).pipe_history() == old(io).pipe_history(),
+        final(io).trace() == old(io).trace().push(Event::Unlock(K::locked_environment(&guard))),
+        final(io).table() == old(io).table(), native_commit::retains(old(io),final(io)),
+        unchanged_slots(old(io),final(io)),
+{
+    let ghost environment = K::locked_environment(&guard);
+    io.unlock_environment(guard);
+    proof { preserved(old(io),io,Event::Unlock(environment)); }
 }
 
 spec fn repeat(trace: Seq<Event>, start: Seq<Event>, event: Event) -> bool {
@@ -279,10 +461,13 @@ spec fn same_wait<K: Linux>(io: &K, start: Seq<Event>, pid: i32, flags: i32) -> 
 }
 
 fn socketpair<K: Linux>(io: &mut K, fam: i32, ty: i32) -> (r: Result<(i32,i32),i32>)
+    requires fam == AF_UNIX, ty == SOCK_SEQPACKET,
     ensures final(io).pipe_history() == old(io).pipe_history(),
         final(io).trace() == old(io).trace().push(
         Event::SocketPair(fam,ty|SOCK_CLOEXEC,0,r)),
         added_pair(old(io).table(),final(io).table(),ty|SOCK_CLOEXEC,r),
+        native_commit::retains(old(io),final(io)),
+        paired_slots(current_slots(old(io)),current_slots(final(io)),ty|SOCK_CLOEXEC,r),
 {
     pinned!("socketpair")
 }
@@ -292,6 +477,8 @@ fn allocate<K: Linux>(io: &mut K) -> (r: Result<(i32,i32),i32>)
         final(io).trace() == old(io).trace().push(
         Event::SocketPair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,r)),
         added_pair(old(io).table(),final(io).table(),SOCK_SEQPACKET|SOCK_CLOEXEC,r),
+        native_commit::retains(old(io),final(io)),
+        paired_slots(current_slots(old(io)),current_slots(final(io)),SOCK_SEQPACKET|SOCK_CLOEXEC,r),
         r matches Ok((input,output)) ==> pair_at(final(io).table(),input,output),
 {
     let reply = pinned!("allocate");
@@ -312,14 +499,22 @@ fn fork<K: Linux>(io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pi
                 && fields.3 == K::locked_environment(guard) && fields.4 == override_env@
             &&& fork_masks(view@,r,origin)
         }),
-        final(io).table() == old(io).table(),
+        final(io).table() == old(io).table(), unchanged_slots(old(io),final(io)),
+        native_commit::retains(old(io),final(io)),
 {
-    pinned!("fork")
+    let result = pinned!("fork");
+    proof {
+        old(io).descriptor_cut();
+        let origin = io.history().last().0->ForkChannel_0->Fork_1;
+        preserved(old(io),io,Event::Fork(result,origin));
+    }
+    result
 }
 
 fn read<K: Linux>(io: &mut K, input: i32, bytes: &mut [u8;8]) -> (r: Result<usize,i32>)
     ensures final(io).pipe_history() == old(io).pipe_history(),
-        final(io).table() == old(io).table(),
+        final(io).table() == old(io).table(), unchanged_slots(old(io),final(io)),
+        native_commit::retains(old(io),final(io)),
         completed(final(io).trace(),old(io).trace(),Event::Receive(input,0,Err(EINTR),None),
             Event::Receive(input,0,r,payload(r,final(bytes)@))),
 {
@@ -331,7 +526,8 @@ fn wait_retry<K: Linux>(io: &mut K,pid: i32,status: &mut i32,flags: i32)
     -> (r: Result<i32,i32>)
     requires pid > 0, flags == 0,
     ensures final(io).pipe_history() == old(io).pipe_history(),
-        final(io).table() == old(io).table(),
+        final(io).table() == old(io).table(), unchanged_slots(old(io),final(io)),
+        native_commit::retains(old(io),final(io)),
         completed(final(io).trace(),old(io).trace(),Event::Wait(pid,flags,Err(EINTR),None),
             Event::Wait(pid,flags,r,received(r,*final(status)))),
         r matches Ok(observed) ==> observed == pid,
@@ -349,6 +545,7 @@ fn reap<K: Linux>(io: &mut K,pid: i32) -> (r: Result<i32,i32>)
     requires pid > 0,
     ensures final(io).pipe_history() == old(io).pipe_history(),
         final(io).table() == old(io).table(), reaped(final(io).trace(),old(io).trace(),pid,r),
+        unchanged_slots(old(io),final(io)), native_commit::retains(old(io),final(io)),
 {
     pinned!("wait")
 }
@@ -388,7 +585,8 @@ fn resolve<K: Linux>(io: &mut K,pid: i32,read: Result<usize,i32>,bytes: &[u8;8])
     -> (outcome: Outcome)
     requires pid > 0, read != Err(EINTR),
     ensures final(io).pipe_history() == old(io).pipe_history(),
-        final(io).table() == old(io).table(),
+        final(io).table() == old(io).table(), unchanged_slots(old(io),final(io)),
+        native_commit::retains(old(io),final(io)),
         if needs_wait(read,bytes@) {
             exists|w: Result<i32,i32>| #[trigger] reaped(final(io).trace(),old(io).trace(),pid,w)
                 && outcome == observed(read,bytes@,pid,Some(w))
@@ -402,7 +600,8 @@ fn resolve<K: Linux>(io: &mut K,pid: i32,read: Result<usize,i32>,bytes: &[u8;8])
 fn send_error<K: Linux>(io: &mut K, output: i32, raw: Option<i32>) -> (end: ChildEnd)
     requires output >= 0, old(io).table().contains_key(output as u32),
     ensures final(io).pipe_history() == old(io).pipe_history(),
-        final(io).table() == old(io).table(),
+        final(io).table() == old(io).table(), unchanged_slots(old(io),final(io)),
+        native_commit::retains(old(io),final(io)),
         final(io).trace().len() == old(io).trace().len() + 1,
         old(io).trace().is_prefix_of(final(io).trace()),
         final(io).trace().last() matches Event::Send(fd, bytes, reply)
@@ -681,6 +880,8 @@ fn parent_close<K: Linux>(io: &mut K, output: i32)
     ensures final(io).pipe_history() == old(io).pipe_history(),
         final(io).trace() == old(io).trace().push(Event::Close(output)),
         final(io).table() == old(io).table().remove(output as u32),
+        native_commit::retains(old(io),final(io)),
+        current_slots(final(io)) == current_slots(old(io)).remove(output as u32),
 {
     pinned!("parent-close");
 }
@@ -690,6 +891,8 @@ fn child_close<K: Linux>(io: &mut K, input: i32)
     ensures final(io).pipe_history() == old(io).pipe_history(),
         final(io).trace() == old(io).trace().push(Event::Close(input)),
         final(io).table() == old(io).table().remove(input as u32),
+        native_commit::retains(old(io),final(io)),
+        current_slots(final(io)) == current_slots(old(io)).remove(input as u32),
 {
     pinned!("child-close");
 }
@@ -699,18 +902,26 @@ fn parent_channel<K: Linux>(io: &mut K,input: i32,output: i32,pid: i32)
     requires pair_at(old(io).table(),input,output), pid > 0,
     ensures final(io).pipe_history() == old(io).pipe_history(),
         report(old(io).trace(),final(io).trace(),input,output,pid,result),
+        native_commit::retains(old(io),final(io)),
+        current_slots(final(io)) == if result is Panic { current_slots(old(io)).remove(output as u32) }
+            else { current_slots(old(io)).remove(output as u32).remove(input as u32) },
         result is Admit ==> result == Outcome::Admit(pid),
         final(io).table() == if result is Panic { old(io).table().remove(output as u32) }
             else { old(io).table().remove(output as u32).remove(input as u32) },
 {
     let ghost start = io.trace();
     parent_close(io,output);
+    let ghost closed = *io;
     let mut bytes = pinned!("receive-buffer");
     let read = read(io,input,&mut bytes);
+    let ghost read_at = *io;
     let ghost after_read = io.trace();
     let result = resolve(io,pid,read,&bytes);
+    let ghost resolved_at = *io;
     let ghost after_resolve = io.trace();
     proof {
+        native_commit::retain(old(io),&closed,&read_at);
+        native_commit::retain(old(io),&read_at,io);
         assert(resolved(after_read,after_resolve,pid,read,bytes@,result));
         if result is Admit {
             assert(result == Outcome::Admit(pid));
@@ -720,9 +931,10 @@ fn parent_channel<K: Linux>(io: &mut K,input: i32,output: i32,pid: i32)
     // separate runtime contracts and the observable prefix ends at panic.
     if let Outcome::Panic(_) = result {
     } else {
-        io.release(input);
+        release(io,input);
     }
     proof {
+        native_commit::retain(old(io),&resolved_at,io);
         assert(exists|after_read: Seq<Event>, settled: Seq<Event>, r: Result<usize,i32>, body: Seq<u8>|
             completed(after_read,start.push(Event::Close(output)),
                 Event::Receive(input,0,Err(EINTR),None),
@@ -739,9 +951,13 @@ fn drop_pair<K: Linux>(io: &mut K,input: i32,output: i32)
     ensures final(io).pipe_history() == old(io).pipe_history(),
         final(io).table() == old(io).table().remove(output as u32).remove(input as u32),
         final(io).trace() == old(io).trace().push(Event::Close(output)).push(Event::Close(input)),
+        native_commit::retains(old(io),final(io)),
+        current_slots(final(io)) == current_slots(old(io)).remove(output as u32).remove(input as u32),
 {
-    io.release(output);
-    io.release(input);
+    release(io,output);
+    let ghost closed = *io;
+    release(io,input);
+    proof { native_commit::retain(old(io),&closed,io); }
 }
 
 proof fn unpair(before: DescriptorTable, after: DescriptorTable, input: i32,output: i32)
@@ -814,6 +1030,9 @@ pub(super) fn ordinary_fork<K: Linux>(
     ensures
         final(io).pipe_history() == old(io).pipe_history(),
         launch_trace(old(io).trace(),final(io).trace(),side),
+        native_commit::retains(old(io),final(io)),
+        side matches LaunchSide::Parent(result) && !(result is Panic) ==>
+            current_slots(final(io)) == current_slots(old(io)),
         view@ is Parent ==> side is Parent,
         channel_origin(old(io).trace(),final(io).trace()) matches Some(origin) ==>
             origin.1 == command@ && origin.4 == env@ && retains(old(io).table(),origin.2),
@@ -844,6 +1063,7 @@ pub(super) fn ordinary_fork<K: Linux>(
         Ok(pair) => pair,
         Err(e) => return LaunchSide::Parent(Outcome::Error(e)),
     };
+    let ghost allocated = *io;
     let ghost paired = io.table();
     proof {
         if input < 3 { assert(before.contains_key(input as u32)); }
@@ -851,13 +1071,26 @@ pub(super) fn ordinary_fork<K: Linux>(
         assert(input >= 3 && output >= 3);
     }
     let guard = pinned!("environment-lock");
-    let pid = match fork(io,view,command,env,&guard) {
+    let ghost locked = *io;
+    let reply = fork(io,view,command,env,&guard);
+    let ghost forked = *io;
+    proof {
+        native_commit::retain(old(io),&allocated,&locked);
+        native_commit::retain(old(io),&locked,io);
+    }
+    let pid = match reply {
         Ok(pid) => pid,
         Err(e) => {
             // A failing `?` drops the later-declared environment guard first.
-            io.unlock_environment(guard);
+            unlock(io,guard);
+            let ghost unlocked = *io;
             drop_pair(io,input,output);
-            proof { unpair(before,paired,input,output); }
+            proof {
+                native_commit::retain(old(io),&forked,&unlocked);
+                native_commit::retain(old(io),&unlocked,io);
+                unpair(before,paired,input,output);
+                assert(current_slots(io) =~= current_slots(old(io)));
+            }
             return LaunchSide::Parent(Outcome::Error(e));
         }
     };
@@ -865,8 +1098,10 @@ pub(super) fn ordinary_fork<K: Linux>(
     if in_child(pid) {
         let ghost just_forked = io.trace();
         pinned!("child-isolate");
+        let ghost isolated = *io;
         child_close(io,input);
         proof {
+            native_commit::retain(old(io),&isolated,io);
             assert(io.table() =~= before.insert(output as u32,paired[output as u32]));
             assert(io.table().remove(output as u32) =~= before);
             assert(channel_origin(start,io.trace()) == just_forked.last()->Fork_1);
@@ -876,8 +1111,14 @@ pub(super) fn ordinary_fork<K: Linux>(
         let ghost just_forked = io.trace();
         pinned!("environment-unlock");
         let ghost unlocked = io.trace();
+        let ghost unlock_at = *io;
         let parent = parent_channel(io,input,output,pid);
         proof {
+            native_commit::retain(old(io),&forked,&unlock_at);
+            native_commit::retain(old(io),&unlock_at,io);
+            if !(parent is Panic) {
+                assert(current_slots(io) =~= current_slots(old(io)));
+            }
             unpair(before,paired,input,output);
             prove_report_prefix(unlocked,io.trace(),input,output,pid,parent);
             assert(start.is_prefix_of(io.trace()));

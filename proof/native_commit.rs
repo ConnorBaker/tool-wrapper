@@ -41,6 +41,8 @@ pub(super) enum Call {
     UnlinkPath(u32, Seq<u8>),
     Close(u32, i32),
     Pipe2(u32, i32),
+    ForkChannel(crate::launch_channel::Event),
+    ForkChannelClose(u32,i32),
     // A completed caller invocation. Done acknowledges the checkpoint.
     BuilderReturned(Seq<u8>, bool),
     UnusedBuilderDropped,
