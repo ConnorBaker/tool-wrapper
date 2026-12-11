@@ -158,6 +158,7 @@ pub(crate) enum Control {
 pub(crate) trait Kernel: pread::Kernel + pwrite::Kernel + Copy {
     spec fn control(&self) -> Seq<Control>;
     spec fn flags(&self) -> u32;
+    spec fn resize_interruptions(&self, fd: u32, size: i64) -> nat;
 
     // A descriptor at any phase can provide its permitted-positioned-call state.
     proof fn live(&self)
@@ -188,6 +189,7 @@ pub(crate) trait Kernel: pread::Kernel + pwrite::Kernel + Copy {
         ensures same_descriptor(old(self), final(self)), final(self).flags() == old(self).flags(),
             final(self).buffered() == old(self).buffered(),
             final(self).control() == old(self).control().push(Control::Resize(fd,size,r)),
+            r == Err(Error::Os(EINTR)) ==> final(self).resize_interruptions(fd,size) < old(self).resize_interruptions(fd,size),
             final(self).bytes() == if r is Ok { rewrite::resized(old(self).bytes(), size as u64) } else { old(self).bytes() },
             r matches Err(e) ==> e is Os;
 }
@@ -467,7 +469,6 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         out
     }
 
-    #[verifier::exec_allows_no_decreases_clause]
     #[verifier::loop_isolation(false)]
     fn set_len(&mut self, size: u64) -> (r: Result<(),Error>)
         requires old(self).kernel.flags() & APPEND == 0,
@@ -489,6 +490,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
                 kernel.buffered() == old(self).kernel.buffered(), size as int == wanted,
                 old(self).kernel.control().is_prefix_of(kernel.control()),
                 retries(kernel.control(),old(self).kernel.control().len() as int,fd,size),
+            decreases kernel.resize_interruptions(fd,size),
         {
             let ghost prior = kernel.control();
             native!("truncate_step");

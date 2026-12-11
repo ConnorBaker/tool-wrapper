@@ -343,7 +343,11 @@ Successful syscall prefixes must come from the corresponding range of the
 same image. A returned failure may leave the current syscall's buffer
 suffix unspecified. The library discards that buffer and preserves the
 original error, including EOF without an errno. Repeated interruptions
-may prevent return.
+may prevent return. If each attempt returns and only finitely many
+consecutive attempts are interrupted, the exact read returns. An acknowledged
+nonempty prefix reduces the number of bytes left. An interruption preserves
+that number and consumes one of the remaining interruptions before the next
+non-interrupted observation. Zero bytes return EOF immediately.
 [Exact-read proof](../proof/elf_exact_read.rs) · [Positioned read adapter](../proof/elf_pread.rs) · [Native ABI harness](../proof/positioned_io.rs) · [Rust FileExt](https://doc.rust-lang.org/std/os/unix/fs/trait.FileExt.html#method.read_exact_at)
 
 Linux 6.9 added the per-call `RWF_NOAPPEND` flag for `pwritev2`.
@@ -393,7 +397,11 @@ prefix and direct I/O can leave bytes inconsistent. The callback driver returns
 the original payload I/O error. The exact-write loop preserves previously
 acknowledged bytes and retries an interruption at the same offset. The
 stronger footprint for a terminal direct I/O failure depends on the extent
-attempted by its final syscall.
+attempted by its final syscall. Under the same returning-attempt and finite
+consecutive interruption premises as the exact read, the exact write returns.
+Zero bytes return `WriteZero` immediately. A resize retries the identical
+request only while returning attempts keep reporting interruption. It returns
+the first other observation under the same premise.
 [Write contract](../src/file_bytes.rs) · [Exact-write proof](../proof/artifact_exact_write.rs) · [Positioned write adapter](../proof/artifact_pwrite.rs)
 
 For thin archives, the magic and size captured at open determine the traversal.

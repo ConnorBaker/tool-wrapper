@@ -56,6 +56,7 @@ pub(super) trait Reader {
     open spec fn descriptor(&self) -> i32 { 0 }
     open spec fn descriptor_frame(&self) -> (u32,int,int,bool,int) { (0,0,0,false,0) }
     spec fn calls(&self) -> Seq<Call>;
+    spec fn read_interruptions(&self) -> nat;
     open spec fn permitted_calls(&self) -> ISet<Seq<Call>> { ISet::full() }
     fn read_at(&mut self, buf: &mut [u8], off: u64) -> (r: Result<usize, Error>)
         ensures final(self).descriptor() == old(self).descriptor(),
@@ -64,6 +65,7 @@ pub(super) trait Reader {
             final(self).permitted_calls().contains(final(self).calls()), final(self).image() == old(self).image(),
             final(self).calls() == old(self).calls().push(Call { at: off, buf: old(buf).len(), reply: r }),
             final(self).calls().drop_last() == old(self).calls(),
+            r == Err(Error::Os(libc::EINTR)) ==> final(self).read_interruptions() < old(self).read_interruptions(),
             final(buf).len() == old(buf).len(),
             match r {
                 Ok(n) => n <= old(buf).len() && (n > 0 ==> off <= i64::MAX && off + n <= old(self).image().len() &&
@@ -72,9 +74,7 @@ pub(super) trait Reader {
             };
 }
 
-// Infinite EINTR need never return. Every returned result has a finite trace.
 #[verifier::loop_isolation(false)]
-#[verifier::exec_allows_no_decreases_clause]
 pub(super) fn exact<R: Reader>(reader: &mut R, out: &mut [u8], start: u64) -> (r: Result<(), Error>)
     requires old(reader).permitted_calls().contains(old(reader).calls()), start + old(out).len() <= u64::MAX, start + old(out).len() <= old(reader).image().len(),
     ensures final(out)@.len() == old(out)@.len(),
@@ -113,6 +113,7 @@ pub(super) fn exact<R: Reader>(reader: &mut R, out: &mut [u8], start: u64) -> (r
                 ended(start as int, start + size, before.len(), reader.calls(), Err(Error::UnexpectedEof)) &&
                 error_prefix(start as int, start + size, before.len(), reader.calls(), image, final(out)@)
             },
+        decreases buf.len(), reader.read_interruptions(),
     {
         proof {
             assert(final(out)@.take(offset - start) == image.subrange(start as int, offset as int));
@@ -230,6 +231,7 @@ impl OneByte {
 impl Reader for OneByte {
     closed spec fn image(&self) -> Seq<u8> { seq![self.byte] }
     closed spec fn calls(&self) -> Seq<Call> { self.reads@ }
+    closed spec fn read_interruptions(&self) -> nat { 0 }
     closed spec fn permitted_calls(&self) -> ISet<Seq<Call>> { ISet::new(|s| clean_reads(s)) }
 
     fn read_at(&mut self, buf:&mut [u8], at:u64) -> Result<usize,Error> {

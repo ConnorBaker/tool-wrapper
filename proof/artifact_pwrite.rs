@@ -17,6 +17,7 @@ pub(crate) trait Kernel: OpenFile {
     spec fn buffered(&self) -> bool;
     spec fn calls(&self) -> Seq<RawCall>;
     spec fn errno_reads(&self) -> nat;
+    spec fn remaining_write_interruptions(&self) -> nat;
 
     fn descriptor(&self) -> (fd:i32) ensures fd as int == self.slot();
 
@@ -26,6 +27,7 @@ pub(crate) trait Kernel: OpenFile {
         ensures same_descriptor(old(self), final(self)), final(self).buffered() == old(self).buffered(),
             final(self).calls() == old(self).calls().push(RawCall { fd, offset, count, buf:buf@,
                 raw, errno:final(self).calls().last().errno }),
+            final(self).calls().last().interrupted() ==> final(self).remaining_write_interruptions() < old(self).remaining_write_interruptions(),
             final(self).errno_reads() == old(self).errno_reads(),
             if raw == -1 {
                 let errno = final(self).calls().last().errno;
@@ -40,6 +42,7 @@ pub(crate) trait Kernel: OpenFile {
         requires old(self).calls().len() > 0, old(self).calls().last().raw == -1,
         ensures same_descriptor(old(self), final(self)), final(self).bytes() == old(self).bytes(),
             final(self).buffered() == old(self).buffered(), final(self).calls() == old(self).calls(),
+            final(self).remaining_write_interruptions() == old(self).remaining_write_interruptions(),
             errno == old(self).calls().last().errno, final(self).errno_reads() == old(self).errno_reads()+1;
 }
 
@@ -57,6 +60,7 @@ impl<K: Kernel> OpenFile for Scoped<K> {
 impl<K:Kernel> Writer for Scoped<K> {
     closed spec fn calls(&self) -> Seq<Call> { self.0.calls().map_values(|c:RawCall| call(c)) }
     closed spec fn buffered(&self) -> bool { self.0.buffered() }
+    closed spec fn write_interruptions(&self) -> nat { self.0.remaining_write_interruptions() }
 
     fn write_at(&mut self,buf:&[u8],off:u64) -> Result<usize,Error> {
         let fd = self.0.descriptor();

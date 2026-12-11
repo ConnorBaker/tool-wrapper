@@ -19,6 +19,8 @@ pub(crate) struct Raw<B> {
 pub(crate) open spec fn unsigned(offset: i64) -> u64 { #[verifier::truncate] (offset as u64) }
 
 impl<B> Raw<B> {
+    pub(crate) open spec fn interrupted(self) -> bool { self.raw == -1 && self.errno == libc::EINTR }
+
     pub(crate) open spec fn receipt<E,D>(self, buf: D, os: spec_fn(i32) -> E) -> Call<D,E> {
         Call { at: unsigned(self.offset), buf,
             reply: if self.raw == -1 { Err(os(self.errno)) } else { Ok(self.raw as usize) } }

@@ -1186,6 +1186,17 @@ bypass preserves the loader and allocator state. Allocation success and
 eventual return after interruptions are environmental premises.
 [Exact read](../proof/elf_exact_read.rs) · [Exact write](../proof/artifact_exact_write.rs) · [Write footprint](../src/file_bytes.rs)
 
+The extracted exact read and write loops return if individual syscall
+attempts return and each consecutive run of interruptions is finite. Every
+repeat lowers the remaining byte count or, at the same byte count, lowers
+the finite interruption rank. The pinned errno adapter preserves the rank
+after the syscall has supplied it. The extracted resize loop lowers the
+rank at the unchanged descriptor and length, including when a previous
+operation has already modified the file. The correspondence between these
+ranks and raw kernel replies is a premise on the returning attempts. An
+inserted retry before any native write attempt fails the decrease check at
+that back edge. [Positioned transfer law](./io-model.md#artifact-source-offsets) · [Exact resize](../proof/native_artifact.rs)
+
 The locked `read_at`, `write_at` and `cvt` bodies refine modeled `pread64`
 and `pwrite64` transfers. Verus checks the descriptor, signed offset, count
 capped at `ssize_t::MAX` and the one errno sample on `-1`. A nonnegative

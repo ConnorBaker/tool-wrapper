@@ -61,6 +61,7 @@ pub(crate) open spec fn written(before: Seq<u8>, after: Seq<u8>, at: u64, bytes:
 trait Writer: OpenFile {
     spec fn calls(&self) -> Seq<Call>;
     spec fn buffered(&self) -> bool;
+    spec fn write_interruptions(&self) -> nat;
 
     fn write_at(&mut self, buf: &[u8], off: u64) -> (r: Result<usize, Error>)
         requires off <= old(self).bytes().len(),
@@ -71,6 +72,7 @@ trait Writer: OpenFile {
                 at: off, buf: Write { bytes: buf@, attempted: final(self).calls().last().buf.attempted }, reply: r,
             }),
             final(self).calls().drop_last() == old(self).calls(),
+            r == Err(Error::Os(libc::EINTR)) ==> final(self).write_interruptions() < old(self).write_interruptions(),
             match r {
                 Ok(n) => n <= final(self).calls().last().buf.attempted &&
                     written(old(self).bytes(), final(self).bytes(), off, buf@, n as int, 0),
@@ -101,7 +103,6 @@ spec fn completed<W: Writer>(before: &W, after: &W, start: u64, bytes: Seq<u8>, 
 }
 
 #[verifier::loop_isolation(false)]
-#[verifier::exec_allows_no_decreases_clause]
 fn write_loop<W: Writer>(writer: &mut W, bytes: &[u8], start: u64) -> (r: Result<(), Error>)
     requires start + bytes.len() <= u64::MAX, start <= old(writer).bytes().len(),
         !old(writer).buffered() ==> start + bytes.len() <= old(writer).bytes().len(),
@@ -118,6 +119,7 @@ fn write_loop<W: Writer>(writer: &mut W, bytes: &[u8], start: u64) -> (r: Result
             same_descriptor(&before, writer),
             stop(&before, writer, start, bytes@, Ok(())) == Some(offset - start),
             written(before.bytes(), writer.bytes(), start, bytes@, offset - start, 0),
+        decreases buf.len(), writer.write_interruptions(),
     {
         include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/write_attempt.rs"))
     }

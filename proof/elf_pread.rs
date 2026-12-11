@@ -17,6 +17,8 @@ pub(crate) trait Kernel: OpenFile {
     spec fn allowed(&self) -> ISet<Seq<Call>>;
     spec fn calls(&self) -> Seq<Call>;
     spec fn errno_reads(&self) -> nat;
+    // A returning non-interruption may start a new finite retry sequence.
+    spec fn remaining_read_interruptions(&self) -> nat;
 
     fn descriptor(&self) -> (fd: i32) ensures fd == self.fd();
     fn pread64(&mut self, fd: i32, out: &mut [u8], count: usize, offset: i64) -> (raw: i64)
@@ -29,6 +31,7 @@ pub(crate) trait Kernel: OpenFile {
             final(out).len() == old(out).len(),
             final(self).calls() == old(self).calls().push(Call {buf: old(out).len(), fd,
                 count, offset, raw, errno: final(self).calls().last().errno}),
+            final(self).calls().last().interrupted() ==> final(self).remaining_read_interruptions() < old(self).remaining_read_interruptions(),
             raw == -1 || (0 <= raw <= count && (raw > 0 ==> offset >= 0)),
             final(self).errno_reads() == old(self).errno_reads();
 
@@ -37,6 +40,7 @@ pub(crate) trait Kernel: OpenFile {
         ensures final(self).fd() == old(self).fd(), same_descriptor(old(self), final(self)),
             final(self).bytes() == old(self).bytes(), final(self).read_frame() == old(self).read_frame(),
             final(self).allowed() == old(self).allowed(), final(self).calls() == old(self).calls(),
+            final(self).remaining_read_interruptions() == old(self).remaining_read_interruptions(),
             errno == old(self).calls().last().errno,
             final(self).errno_reads() == old(self).errno_reads() + 1;
 }
@@ -55,6 +59,7 @@ impl<K: Kernel> exact::Reader for Scoped<K> {
         (self.0.slot(),self.0.description(),self.0.offset(),self.0.close_on_exec(),self.0.read_frame())
     }
     closed spec fn calls(&self) -> Seq<exact::Call> { project(self.0.fd(),self.0.calls()) }
+    closed spec fn read_interruptions(&self) -> nat { self.0.remaining_read_interruptions() }
     closed spec fn permitted_calls(&self) -> ISet<Seq<exact::Call>> {
         ISet::new(|s| exists|p: Seq<Call>| #[trigger] self.0.allowed().contains(p) &&
             s == project(self.0.fd(), p))
