@@ -29,7 +29,7 @@ verus! {
 pub(super) enum Request { Mask(i32, Mask, bool), Child(i32, Action, bool) }
 
 pub(super) enum Effect {
-    Mask { pending: ISet<i32>, previous:Option<Mask> },
+    Mask { pending: ISet<i32>, saved:Option<Mask> },
     Child { pending: ISet<i32>, remaining: ISet<i32>, previous: Option<Action> },
 }
 
@@ -40,7 +40,7 @@ pub(super) struct Call {
 }
 
 impl Call {
-    closed spec fn mask_change(self) -> Option<MaskChange> {
+    pub(super) closed spec fn mask_change(self) -> Option<MaskChange> {
         match self.result {
             Ok(Effect::Mask { pending, .. }) => Some(MaskChange {
                 pending, before:self.masks.0.members(), after:self.masks.1.members(),
@@ -89,7 +89,7 @@ pub(super) trait Linux {
                 &&& returned == raw(call)
                 &&& final(self).unread_errno() == (call.result is Err)
                 &&& match call.result {
-                    Ok(Effect::Mask { previous:saved, .. }) => {
+                    Ok(Effect::Mask { saved, .. }) => {
                         let change = call.mask_change()->Some_0;
                         &&& saved == *final(out)
                         &&& (saved is Some) == ((*old(out)) is Some)
@@ -188,7 +188,7 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
         let (value,error,detail) = match result {
             Ok(previous) => {
                 *out = previous;
-                (0,None,Ghost(Ok(Effect::Mask { pending,previous })))
+                (0,None,Ghost(Ok(Effect::Mask { pending,saved:previous })))
             },
             Err(errno) => (-1,Some(errno),Ghost(Err(errno))),
         };
@@ -294,7 +294,7 @@ fn check<K: Linux>(kernel: &mut K, result: i32) -> (r: Result<(), io::Error>)
 { include!(concat!(env!("NATIVE_SIGNALS"), "/check.rs")) }
 
 spec fn returned_mask(call: Call) -> Result<Mask, Error> {
-    match call.result { Ok(Effect::Mask { previous:Some(mask), .. }) => Ok(mask), Err(e) => Err(Error::Os(e)), _ => arbitrary() }
+    match call.result { Ok(Effect::Mask { saved:Some(mask), .. }) => Ok(mask), Err(e) => Err(Error::Os(e)), _ => arbitrary() }
 }
 
 spec fn returned_action(call: Call) -> Result<Action, Error> {
@@ -326,7 +326,15 @@ spec fn replay(start: Stage, calls: Seq<Call>) -> Stage
     }
 }
 
-pub(super) struct LinuxSignalIo<K: Linux> { kernel: K, start: Ghost<Stage> }
+proof fn never_lends(start:Stage,calls:Seq<Call>)
+    requires !(start is Supervising),
+    ensures !(replay(start,calls) is Supervising),
+    decreases calls.len(),
+{
+    if calls.len() > 0 { never_lends(start,calls.drop_last()); }
+}
+
+pub(super) struct LinuxSignalIo<K: Linux> { kernel: K, watched: Ghost<Mask> }
 
 impl<K:raw_sigaction::Kernel,const MUSL:bool> LinuxSignalIo<Bound<K,MUSL>> {
     pub(super) fn lend(&mut self) -> (native:K)
@@ -345,6 +353,10 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> LinuxSignalIo<Bound<K,MUSL>> {
             final(self).phase() == signals::phase_at(old(self),old(self).observations().len() as int),
             final(self).child_observation() == signals::child_observation(&native),
     {
+        proof {
+            never_lends(self.starting_phase(),self.kernel.calls());
+            assert(self.kernel.native is None);
+        }
         self.kernel.native = Some(native);
     }
 }
@@ -357,10 +369,10 @@ impl<K: Linux> SignalIo for LinuxSignalIo<K> {
     type Event = Call;
 
     closed spec fn observations(&self) -> Seq<Call> { self.kernel.calls() }
-    closed spec fn starting_phase(&self) -> Stage { self.start@ }
+    closed spec fn starting_phase(&self) -> Stage { Phase::Setup(self.watched@) }
     closed spec fn replay(start:Stage, events:Seq<Call>) -> Stage { replay(start,events) }
     closed spec fn phase(&self) -> Stage {
-        if self.kernel.available() { replay(self.start@, self.kernel.calls()) } else { Phase::Supervising }
+        if self.kernel.available() { replay(self.starting_phase(), self.kernel.calls()) } else { Phase::Supervising }
     }
     closed spec fn members(mask: Mask) -> ISet<i32> { effective(mask.members(),K::musl()) }
     closed spec fn child_observation(&self) -> (Mask, KernelAction) { self.kernel.child_observation() }
@@ -450,7 +462,7 @@ fn restore_mask<K: Linux>(kernel: &mut K, mask: &Mask) -> (r: Result<(), io::Err
             let call = final(kernel).calls().last();
             &&& call.request == Request::Mask(SIG_SETMASK, *mask, false) && r == report(call)
             &&& call.masks == (old(kernel).child_observation().0,final(kernel).child_observation().0)
-            &&& call.result matches Ok(Effect::Mask { previous, .. }) ==> previous is None
+            &&& call.result matches Ok(Effect::Mask { saved, .. }) ==> saved is None
             &&& call.mask_change() matches Some(change) ==> change.after == effective(mask.members(),K::musl())
             &&& (call.mask_change() is Some) == (r is Ok)
         }),
@@ -460,7 +472,7 @@ pub(super) fn start<K: Linux>(kernel: K, Ghost(watched): Ghost<Mask>) -> (io: Li
     requires kernel.available(), kernel.calls().len() == 0,
     ensures io.phase() == Phase::Setup(watched),
 {
-    LinuxSignalIo { kernel, start: Ghost(Phase::Setup(watched)) }
+    LinuxSignalIo { kernel, watched: Ghost(watched) }
 }
 
 pub(super) proof fn watches_child<K: raw_sigaction::Kernel,const MUSL:bool>()
