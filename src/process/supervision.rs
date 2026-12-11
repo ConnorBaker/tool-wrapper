@@ -156,6 +156,20 @@ verus! {
         }
     }
 
+    /// A terminal report has one consuming observation of this admission.
+    pub(super) open spec fn wait_receipt<S,E>(state: Observations<S,E>,
+        receipt: Option<crate::native_wait::Attempt>) -> bool {
+        let owner = (state.admission.handle,state.admission.pid);
+        match state.phase {
+            Phase::Reaped(status) => receipt matches Some(attempt)
+                && crate::native_wait::consumed(attempt,owner,crate::native_wait::FLAGS,status),
+            Phase::Cleaned(_,ChildCleanup::Reaped(status)) => receipt matches Some(attempt)
+                && (crate::native_wait::consumed(attempt,owner,1,status)
+                    || crate::native_wait::consumed(attempt,owner,0,status)),
+            _ => receipt is None,
+        }
+    }
+
     pub(super) open spec fn address(shared: bool) -> Target {
         if shared { Target::Process } else { Target::Group }
     }
@@ -212,6 +226,10 @@ proof_trait! {
             spec fn state(&self) -> Observations<Self::Signal, Self::Error>;
             spec fn consistent(&self) -> bool;
             spec fn schedule(&self) -> wake::Schedule;
+            spec fn terminal_attempt(&self) -> Option<crate::native_wait::Attempt>;
+            proof fn observed_terminal(&self)
+                requires self.consistent(),
+                ensures wait_receipt(self.state(),self.terminal_attempt());
             spec fn lost(error: Self::Error) -> bool;
             spec fn gone(error: Self::Error) -> bool;
         }
@@ -457,6 +475,7 @@ pub(super) fn supervise<S: DirectChild>(
         forall|e: S::Error| #[trigger] pipe_error.ensures((),e) ==> !S::lost(e),
     ensures final(child).consistent(), wake::advances(old(child).schedule(), final(child).schedule()),
         reap::completed::<S>(final(child).state().phase) == Some(r),
+        wait_receipt(final(child).state(),final(child).terminal_attempt()),
         final(child).state().admission == old(child).state().admission,
         r matches Ok(status) ==> old(child).state().admission.pipes() == (false,false)
             && status == old(child).schedule().terminal
@@ -478,9 +497,13 @@ pub(super) fn account<S: DirectChild>(
         supervise(child, shared)
     };
     match result {
-        Ok(status) => Ok(status),
+        Ok(status) => {
+            proof! { child.observed_terminal(); }
+            Ok(status)
+        }
         Err(error) => {
             let cleanup = reap::finish(child, &error);
+            proof! { child.observed_terminal(); }
             Err((error, cleanup))
         }
     }

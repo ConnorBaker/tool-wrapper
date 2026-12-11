@@ -40,6 +40,14 @@ pub(super) struct LinuxChild<K: Kernel> {
     suspended: Ghost<Option<i32>>,
 }
 
+spec fn terminal_attempt<E>(phase: Phase<E>, attempts: Seq<wait::Attempt>) -> Option<wait::Attempt> {
+    match phase {
+        Phase::Reaped(_) | Phase::Cleaned(_,ChildCleanup::Reaped(_)) =>
+            if attempts.len() > 0 { Some(attempts.last()) } else { None },
+        _ => None,
+    }
+}
+
 impl<K: Kernel> LinuxChild<K> {
     spec fn admitted(&self) -> bool {
         &&& self.native is Some
@@ -47,6 +55,7 @@ impl<K: Kernel> LinuxChild<K> {
         &&& (self.child.identity(),self.child.pid()) == self.native->Some_0.owner()
         &&& wake::guarded(&self.native->Some_0)
         &&& self.child.watched.members() == delivery::watched()
+        &&& supervision::wait_receipt(self.state(),self.terminal_attempt())
         &&& (self.job@.requested matches Some(signal) ==> catchable_stop(signal))
         &&& self.child.unrestored_stop is Some ==> self.phase@ is Failed || self.phase@ is Terminate
             || self.phase@ is FinalWait || self.phase@ is Cleaned
@@ -71,6 +80,7 @@ impl<K: Kernel> LinuxChild<K> {
     fn observe(&mut self, Ghost(next): Ghost<Observations<i32,Error>>)
         requires old(self).consistent(), next.admission == old(self).state().admission,
             next.unrestored_stop == old(self).state().unrestored_stop,
+            supervision::wait_receipt(next,terminal_attempt(next.phase,old(self).native->Some_0.attempts())),
             next.job.requested matches Some(signal) ==> catchable_stop(signal),
             next.unrestored_stop is Some ==> next.phase is Failed || next.phase is Terminate
                 || next.phase is FinalWait || next.phase is Cleaned,
@@ -136,6 +146,10 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
     closed spec fn consistent(&self) -> bool { self.admitted() }
     closed spec fn schedule(&self) -> Schedule { self.native->Some_0.schedule() }
+    closed spec fn terminal_attempt(&self) -> Option<wait::Attempt> {
+        terminal_attempt(self.phase@,self.native->Some_0.attempts())
+    }
+    proof fn observed_terminal(&self) {}
     closed spec fn lost(error: Error) -> bool { errno(error) == Some(ECHILD) }
     closed spec fn gone(error: Error) -> bool { errno(error) == Some(ESRCH) }
 
@@ -269,6 +283,7 @@ pub(super) fn account<K: Kernel>(child: &mut LinuxChild<K>, shared: bool) -> (r:
     requires old(child).consistent(), supervision::ready(old(child).state()), (old(child).state().admission.group is Shared) == shared,
     ensures final(child).consistent(), reap::completed::<LinuxChild<K>>(final(child).state().phase) == Some(r),
         final(child).state().admission == old(child).state().admission,
+        supervision::wait_receipt(final(child).state(),final(child).terminal_attempt()),
         r matches Err((_,ChildCleanup::Reaped(status))) ==> status == old(child).schedule().terminal,
         r matches Ok(status) ==> status == old(child).schedule().terminal
             && old(child).state().admission.pipes() == (false,false)
@@ -286,6 +301,7 @@ pub(super) fn account_spawned<K: Kernel>(
     requires child.closed_input(), child.pid() > 0, (child.identity(),child.pid()) == native.owner(), wake::guarded(&native),
         child.watched.members() == delivery::watched(), child.unrestored_stop is None,
     ensures r.0.consistent(), reap::completed::<LinuxChild<K>>(r.0.state().phase) == Some(r.1),
+        supervision::wait_receipt(r.0.state(),r.0.terminal_attempt()),
         r.0.state().admission ==
             (Admission { handle: child.identity(), pid: child.pid(), group, peers: child.peers() }),
         r.1 matches Ok(status) ==> status == native.schedule().terminal && child.pipes() == (false,false),

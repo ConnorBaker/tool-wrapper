@@ -1,6 +1,6 @@
 //! What the production Linux poll establishes from a returning wait4.
 
-use crate::child::{self, Child, InvalidWait, WaitError};
+use crate::child::{self, Child, InvalidWait, WaitError, WaitStatus};
 use crate::native_forward::{errno, error_bits, pid_from_child};
 use crate::reap;
 use crate::supervision::wait_timing;
@@ -32,11 +32,18 @@ verus! {
     }
 
     pub(super) struct Attempt {
-        pub(super) pid: i32,
+        pub(super) owner: (int,i32),
         pub(super) flags: u32,
         pub(super) raw: i64,
         pub(super) status: Option<i32>,
         pub(super) at: nat,
+    }
+
+    // A consuming return supplies both the admitted owner and its full wait word.
+    pub(super) open spec fn consumed(a: Attempt, owner: (int,i32), flags: u32, status: WaitStatus) -> bool {
+        &&& a.owner == owner && owner.1 > 0
+        &&& a.raw == owner.1 && a.flags == flags && a.status == Some(status.0)
+        &&& child::decoded(status.0) == Some(Child::Exited(status))
     }
 
     pub(super) closed spec fn receipt(a: Attempt) -> Reply<i32> {
@@ -55,7 +62,7 @@ verus! {
         &&& if a.raw < 0 { true }
         else if a.raw == 0 { a.flags != 0 && a.at < before.waitable_at }
         else {
-            &&& a.raw == a.pid
+            &&& a.raw == a.owner.1
             &&& a.status matches Some(word)
             &&& match child::decoded(word) {
                 Some(Child::Exited(status)) => before.waitable_at <= a.at && status == before.terminal,
@@ -79,13 +86,13 @@ verus! {
                 final(self).attempts().len() == old(self).attempts().len() + 1,
                 final(self).attempts() == old(self).attempts().push(final(self).attempts().last()),
                 final(self).attempts().last() matches Attempt {
-                    pid: p, flags: f, raw: r, status: s, ..
-                } && p == pid && f == flags && r == raw && s == *final(status),
+                    owner, flags: f, raw: r, status: s, ..
+                } && owner == old(self).owner() && f == flags && r == raw && s == *final(status),
                 sample(old(self).schedule(), final(self).schedule(), final(self).attempts().last()),
                 raw == -(EINTR as i64) ==> final(self).interrupts() < old(self).interrupts();
     }
 
-    spec fn prefix(prior: Seq<Attempt>, log: Seq<Attempt>) -> bool {
+    pub(super) closed spec fn prefix(prior: Seq<Attempt>, log: Seq<Attempt>) -> bool {
         &&& prior.len() <= log.len()
         &&& forall|i: int| 0 <= i < prior.len() ==> #[trigger] log[i] == prior[i]
     }
@@ -135,7 +142,7 @@ fn convert_error(observed: Reply<i32>) -> Reply<Error> {
     ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)), wake::undrained(old(io).schedule(), final(io).schedule()),
         final(io).attempts() == old(io).attempts().push(final(io).attempts().last()),
         sample(old(io).schedule(), final(io).schedule(), final(io).attempts().last()),
-        final(io).attempts().last().pid == pid, final(io).attempts().last().flags == waitopts,
+        final(io).attempts().last().owner == old(io).owner(), final(io).attempts().last().flags == waitopts,
         r == receipt(final(io).attempts().last()),
         r == Err(EINTR) ==> final(io).interrupts() < old(io).interrupts(),
 )]
@@ -148,7 +155,7 @@ fn wait4<I: Kernel>(io: &mut I, pid: i32, waitopts: u32) -> Reply<i32> {
     ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)), wake::undrained(old(io).schedule(), final(io).schedule()),
         final(io).attempts() == old(io).attempts().push(final(io).attempts().last()),
         sample(old(io).schedule(), final(io).schedule(), final(io).attempts().last()),
-        final(io).attempts().last().pid == old(io).owner().1, final(io).attempts().last().flags == waitopts,
+        final(io).attempts().last().owner == old(io).owner(), final(io).attempts().last().flags == waitopts,
         r == receipt(final(io).attempts().last()),
         r == Err(EINTR) ==> final(io).interrupts() < old(io).interrupts(),
 )]
@@ -173,26 +180,28 @@ verus! {
 
     proof fn finish(boot: Schedule, begin: Schedule, end: Schedule, a: Attempt)
         requires wake::undrained(boot,begin), wake::undrained(begin,end), sample(begin,end,a),
-        ensures wait_timing(boot,end,child::interpreted(a.pid, as_error(receipt(a)))),
+        ensures sample(boot,end,a), wait_timing(boot,end,child::interpreted(a.owner.1, as_error(receipt(a)))),
     { order(boot,begin,end); }
 
-    pub(super) closed spec fn complete(prior: Seq<Attempt>, log: Seq<Attempt>, pid: i32, flags: u32) -> bool {
+    pub(super) closed spec fn complete(prior: Seq<Attempt>, log: Seq<Attempt>, owner: (int,i32), flags: u32) -> bool {
         &&& log.len() > prior.len()
         &&& prefix(prior,log)
         &&& interrupted(log, prior.len() as int, log.len() - 1)
         &&& forall|i: int| prior.len() <= i < log.len()
-            ==> (#[trigger] log[i]).pid == pid && log[i].flags == flags
+            ==> (#[trigger] log[i]).owner == owner && log[i].flags == flags
         &&& log.last().raw != -(EINTR as i64)
-        &&& log.last().raw > 0 ==> log.last().raw == pid && log.last().status is Some
+        &&& log.last().raw > 0 ==> log.last().raw == owner.1 && log.last().status is Some
     }
 }
 
 #[verus_spec(r =>
     requires old(io).owner().1 > 0, pid == Some(old(io).owner().1), valid_flags(flags),
     ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
-        complete(old(io).attempts(), final(io).attempts(), old(io).owner().1, flags),
+        complete(old(io).attempts(), final(io).attempts(), old(io).owner(), flags),
         flags == 0 ==> r != Ok(None),
         r == receipt(final(io).attempts().last()),
+        sample(old(io).schedule(),final(io).schedule(),final(io).attempts().last()),
+        final(io).attempts().last().owner == old(io).owner(), final(io).attempts().last().flags == flags,
         wait_timing(old(io).schedule(), final(io).schedule(), child::interpreted(old(io).owner().1, as_error(r))),
 )]
 fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i32> {
@@ -203,7 +212,7 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
             wake::undrained(boot, io.schedule()), prefix(initial, io.attempts()), wake::same_guard(old(io),io),
             interrupted(io.attempts(), initial.len() as int, io.attempts().len() as int),
             forall|i: int| initial.len() <= i < io.attempts().len()
-                ==> (#[trigger] io.attempts()[i]).pid == old(io).owner().1 && io.attempts()[i].flags == flags,
+                ==> (#[trigger] io.attempts()[i]).owner == old(io).owner() && io.attempts()[i].flags == flags,
         decreases io.interrupts(),
     )]
     loop {
@@ -224,14 +233,14 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
                 assert(log[i] == prior[i]);
             }
             assert forall|i: int| initial.len() <= i < log.len()
-                implies (#[trigger] log[i]).pid == io.owner().1 && log[i].flags == flags by {
+                implies (#[trigger] log[i]).owner == io.owner() && log[i].flags == flags by {
                 if i < prior.len() { assert(log[i] == prior[i]); }
                 else { assert(log[i] == log.last()); }
             }
             assert(wait_timing(boot, io.schedule(), child::interpreted(io.owner().1, as_error(observed))));
             if observed != Err(EINTR) {
                 assert(log.last().raw != -(EINTR as i64));
-                assert(complete(initial, log, io.owner().1, flags));
+                assert(complete(initial, log, io.owner(), flags));
             }
         }
         include!(concat!(env!("RUSTIX_WAIT"), "/retry.rs"));
@@ -241,8 +250,12 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
 #[verus_spec(r =>
     requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).owner().1,
     ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
-        complete(old(io).attempts(), final(io).attempts(), old(io).owner().1, FLAGS),
+        complete(old(io).attempts(), final(io).attempts(), old(io).owner(), FLAGS),
+        final(io).attempts().len() > old(io).attempts().len(),
         r == as_error(receipt(final(io).attempts().last())),
+        sample(old(io).schedule(),final(io).schedule(),final(io).attempts().last()),
+        child::interpreted(old(io).owner().1,r) matches Ok(Child::Exited(status)) ==>
+            consumed(final(io).attempts().last(),old(io).owner(),FLAGS,status),
         wait_timing(old(io).schedule(), final(io).schedule(), child::interpreted(old(io).owner().1, r)),
 )]
 pub(super) fn native_wait<I: Kernel>(io: &mut I, child_id: u32) -> Reply<Error> {
@@ -251,35 +264,13 @@ pub(super) fn native_wait<I: Kernel>(io: &mut I, child_id: u32) -> Reply<Error> 
 
 #[verus_spec(r =>
     requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).owner().1,
-    ensures wait_timing(old(io).schedule(), final(io).schedule(), r),
-        complete(old(io).attempts(), final(io).attempts(), old(io).owner().1, FLAGS),
-        r matches Ok(Child::Exited(status)) ==>
-            final(io).attempts().last().raw == old(io).owner().1
-                && final(io).attempts().last().status == Some(status.0),
-)]
-fn native_poll<I: Kernel>(io: &mut I, child_id: u32) -> Result<Child, Error> {
-    let pid = pid_from_child(child_id);
-    let observed = native_wait(io, child_id);
-    let result = child::poll(pid, observed);
-    proof! {
-        if let Ok(Child::Exited(status)) = result {
-            let last = io.attempts().last();
-            assert(as_error(receipt(last)) == Ok(Some((pid, status.0))));
-            assert(last.raw > 0 && last.raw == pid && last.status is Some);
-            assert(last.status == Some(status.0));
-        }
-    }
-    result
-}
-
-#[verus_spec(r =>
-    requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).owner().1,
     ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
         final(io).attempts() == old(io).attempts().push(final(io).attempts().last()),
-        final(io).attempts().last().pid == old(io).owner().1,
+        final(io).attempts().last().owner == old(io).owner(),
         final(io).attempts().last().flags == 1,
         r matches Ok(Some(status)) ==> status == old(io).schedule().terminal
-            && final(io).schedule().now >= old(io).schedule().waitable_at,
+            && final(io).schedule().now >= old(io).schedule().waitable_at
+            && consumed(final(io).attempts().last(),old(io).owner(),1,status),
         wake::undrained(old(io).schedule(), final(io).schedule()),
         r == match child::interpreted(old(io).owner().1, as_error(receipt(final(io).attempts().last()))) {
             Ok(Child::Exited(status)) => Ok(Some(status)),
@@ -298,12 +289,12 @@ pub(super) fn cleanup_probe<I: Kernel>(
     requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).owner().1,
     ensures wake::undrained(old(io).schedule(), final(io).schedule()),
         final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
-        final(io).attempts().len() > old(io).attempts().len(),
-        final(io).attempts().last().pid == old(io).owner().1,
+        final(io).attempts().len() > old(io).attempts().len(), prefix(old(io).attempts(),final(io).attempts()),
+        final(io).attempts().last().owner == old(io).owner(),
         final(io).attempts().last().flags == 0,
         r matches Ok(status) ==> status == old(io).schedule().terminal
             && final(io).schedule().now >= old(io).schedule().waitable_at
-            && final(io).attempts().last().status == Some(status.0),
+            && consumed(final(io).attempts().last(),old(io).owner(),0,status),
         r matches Err(error) ==> child::interpreted(old(io).owner().1, as_error(receipt(final(io).attempts().last()))) == Err(error),
 )]
 pub(super) fn cleanup_reap<I: Kernel>(
