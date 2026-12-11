@@ -1,10 +1,10 @@
 //! Native no-follow status used by Rust pathname and directory-entry queries.
 use crate::{
     native_commit::Abi,
-    native_directory::{Physical,has_slot},
-    unix_path::prefix,
+    native_directory::{Physical, has_slot},
     native_fcntl::{self, Target},
     native_metadata::Stat,
+    unix_path::prefix,
 };
 use vstd::prelude::*;
 
