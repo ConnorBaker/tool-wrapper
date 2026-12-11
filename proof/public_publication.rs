@@ -402,7 +402,7 @@ pub(super) trait BuilderWorld: Create + StatusHistory {
         ensures unused_builder_dropped(old(self),final(self));
 }
 
-pub(super) closed spec fn unused_builder_dropped<M:native_commit::Observations + ?Sized>(
+pub(super) open spec fn unused_builder_dropped<M:native_commit::Observations + ?Sized>(
     before:&M,after:&M,
 ) -> bool {
     &&& after.history() == before.history().push((NativeCall::UnusedBuilderDropped,NativeReply::Done))

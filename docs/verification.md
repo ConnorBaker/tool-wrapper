@@ -332,7 +332,16 @@ the native supervision stage and the recorded signal restoration. The
 handoff also retains the inherited capture proof on launch and the ordered
 command destruction report.
 The source-linked reservation passes its exact staged child to the user's
-builder. A reservation error skips that call. The actual callback return
+builder. The pinned compiler constructs the original reservation error with
+`NoOwner` before dropping the unused editor, scratch argument and builder
+in that order. Public publication supplies `None` for scratch. The check
+follows drop unwind cleanup and the corresponding unreachable panic-abort
+edges. Moving the builder drop first, substituting the error, or recording
+attempted cleanup fails the compiler check. On an ordinary return, the
+adapter carries the unused builder value through the reservation failure
+so it can account for both caller destructors in that order. Their live
+effects are supplied by the caller and preserve prior observations.
+The actual callback return
 supplies its command or error and records a checkpoint in the native
 chronology. The checkpoint preserves earlier receipt prefixes and descriptor
 samples. The current table and namespace can change on either result.
