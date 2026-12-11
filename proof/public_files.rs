@@ -271,31 +271,29 @@ struct Cwd<K> { kernel: K, calls: Ghost<Seq<CwdSample>> }
 
 impl<K:CwdKernel> Cwd<K> {
     fn current_dir(&mut self) -> (result: Result<Vec<u8>,i32>)
-        ensures cwd_capture(old(self).kernel.libc(),old(self).calls@,final(self).calls@,cwd_reply(result)),
+        ensures cwd_capture(K::libc(),old(self).calls@,final(self).calls@,cwd_reply(result)),
             result matches Ok(path) ==> crate::path_coordinates::clean_root(path@),
     {
         let mut capacity = include!(concat!(env!("PUBLIC_FILES"), "/cwd-initial.rs"));
         let ghost prior = old(self).calls@;
         let ghost start = prior.len() as int;
-        let ghost libc = self.kernel.libc();
+        let ghost libc = K::libc();
         loop
-            invariant capacity >= 512, prior == old(self).calls@, start == prior.len(),
+            invariant 512 <= capacity <= isize::MAX as usize, prior == old(self).calls@, start == prior.len(),
                 prior.is_prefix_of(self.calls@),
                 cwd_reports(self.calls@) == cwd_reports(prior),
-                self.kernel.libc() == libc, libc == old(self).kernel.libc(),
+                libc == K::libc(),
                 forall|i:int| start <= i < self.calls@.len() ==>
                     resolved(libc, (#[trigger] self.calls@[i]).0, self.calls@[i].2, self.calls@[i].1),
                 self.calls@.len() > start ==> self.calls@.last().0 < capacity,
                 forall|i:int| start <= i < self.calls@.len() ==>
                     #[trigger] self.calls@[i].1 == Err(ERANGE) &&
                     (i + 1 < self.calls@.len() ==> self.calls@[i].0 < self.calls@[i+1].0),
-            decreases self.kernel.range_errors_left(),
+            decreases isize::MAX as int - capacity,
         {
             let ghost calls = self.calls@;
-            let ghost native = self.kernel.observations();
-            let reply = getcwd(&mut self.kernel, capacity);
-            self.calls = Ghost(calls.push((capacity,cwd_reply(reply),
-                self.kernel.observations().skip(native.len() as int))));
+            let (reply, native) = getcwd(&mut self.kernel, capacity);
+            self.calls = Ghost(calls.push((capacity,cwd_reply(reply),native@)));
             proof {
                 let log = self.calls@;
                 assert(log.drop_last() =~= calls);
@@ -366,7 +364,7 @@ fn mapped_native<K:CwdKernel,S:Follow>(
 ) -> (result: Option<Vec<u8>>)
     requires old(status).connected(),
     ensures final(status).connected(),
-        cwd_capture(old(cwd_source).kernel.libc(),old(cwd_source).calls@,final(cwd_source).calls@,
+        cwd_capture(K::libc(),old(cwd_source).calls@,final(cwd_source).calls@,
             final(cwd_source).calls@.last().1),
         old(status).samples().is_prefix_of(final(status).samples()),
         match final(cwd_source).calls@.last().1 {

@@ -2142,14 +2142,20 @@ minimum stack size.
     descriptor, ordered entry selection, rewind, exact suffix prepend, and
     error cleanup. Omitting the rewind fails the ordered selection law.
     Omitting release of the previous stream fails the descriptor frame law.
-    The step assumes the returning Linux and libc file
-    operations and stable exclusive use of the observed descriptor
-    bindings. Its openat uses the pinned libc's read-only flags. GNU
-    fdopendir sets close-on-exec later, so a concurrent exec can observe that
-    interval. The repeated walk's root detection, final stream release and
-    integration of this step remain open. Linux buffer writes, stat replies,
-    and stable directory bindings remain premises.
-    [GNU parent step](../proof/public_files_ancestors.rs) [Native cwd](../proof/public_files_cwd.rs) · [Public file helpers](../proof/public_files.rs)
+    Verus composes the complete GNU fallback from its original dot and
+    slash samples, through each selected parent step, to close of the final
+    stream and the caller-buffer move. It verifies the observed device and
+    inode stop rule, slash for an empty component list, the exact names in
+    ancestor-first order, the descriptor frame, and the original terminal
+    errno through cleanup. Comparing only the inode fails the root law.
+    Rust retries at strictly increasing returning
+    allocation capacities bounded by `isize::MAX`. The model assumes
+    returning Linux and libc leaf calls, finite parent opens and directory
+    reads, initialized buffer writes, and stable directory, mount and
+    descriptor bindings for interpreting a path. Its openat uses the pinned
+    libc's read-only flags. GNU fdopendir sets close-on-exec later, so a
+    concurrent exec can observe that interval.
+    [GNU walk](../proof/public_files_ancestors.rs) · [Native cwd](../proof/public_files_cwd.rs) · [Public file helpers](../proof/public_files.rs)
     [Scanner](../src/nix_store/scan.rs)
     [Positioned reads](../src/nix_store/positioned.rs) [Store paths](../src/nix_store/lexical.rs)
     [Editors](../src/nix_store/blank.rs) [Parser](../src/path_prefix_map/parse.rs)

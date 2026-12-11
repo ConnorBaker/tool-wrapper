@@ -125,3 +125,36 @@ sed -n '345s/__set_errno (ENOENT);/2/p' "$reader" > "$out/ancestor-end.rs"
   echo 'path.extend_from_slice(name); path.extend_from_slice(suffix); Ok(path) }'
 } > "$out/ancestor-prepend.rs"
 for file in "$out"/ancestor-*.rs; do test -s "$file"; done
+
+# Outer supplied-buffer walk, selected when opening via openat above.
+sed -n '257s/\*--dirp = '\''\\0'\'';/{ let mut start = Vec::new(); start.push(0u8); start }/p' "$reader" > "$out/ancestor-begin.rs"
+{
+  echo '{'
+  sed -n '259,267p' "$reader" | sed \
+    -e 's/if (__lstat64_time64 ("\.", \&st) < 0)/let start = io.lstat(b".")?;/' \
+    -e 's/if (__lstat64_time64 ("\/", \&st) < 0)/let root = io.lstat(b"\/")?;/' \
+    -e '/goto lose;/d' \
+    -e '/^$/d' \
+    -e 's/thisdev = st.st_dev;/let child_dev = start.dev;/' \
+    -e 's/thisino = st.st_ino;/let child_ino = start.ino;/' \
+    -e 's/rootdev = st.st_dev;/let root_dev = root.dev;/' \
+    -e 's/rootino = st.st_ino;/let root_ino = root.ino;/'
+  echo 'Ok(((child_dev,child_ino),(root_dev,root_ino))) }'
+} > "$out/ancestor-endpoints.rs"
+sed -n  '269s/while (!(thisdev == rootdev \&\& thisino == rootino))/!(child.0 == root.0 \&\& child.1 == root.1)/p' \
+  "$reader" > "$out/ancestor-continue.rs"
+sed -n '446,447p' "$reader" | sed \
+  -e 's/thisdev = dotdev;/{ let thisdev = parent.0;/' \
+  -e 's/thisino = dotino;/let thisino = parent.1; (thisdev,thisino) }/' > "$out/ancestor-advance.rs"
+{
+  echo '{'
+  sed -n '450,454p' "$reader" | sed \
+    -e 's/if (dirstream \&\& __closedir (dirstream) != 0)/if let Some(fd) = owner.stream.take()/' \
+    -e 's/dirstream = NULL;/io.closedir(fd)?;/' \
+    -e '/goto lose;/d'
+  echo '}'
+} > "$out/ancestor-final-release.rs"
+sed -n '456,457p' "$reader" | sed \
+  -e 's/if (dirp == \&dir\[allocated - 1\])/if suffix.len() == 1 {/' \
+  -e "s/\*--dirp = '\/';/{ let mut root_path = Vec::new(); root_path.push(b'\/'); root_path.push(0); root_path } } else { suffix }/" > "$out/ancestor-root-slash.rs"
+for file in "$out"/ancestor-*.rs; do test -s "$file"; done

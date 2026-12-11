@@ -147,7 +147,19 @@ and the selected name to the initialized suffix when they fit. Exhausted
 search reports `ENOENT`, a read error preserves its errno, and insufficient
 space reports `ERANGE`. A failure releases the current stream and any
 unadopted raw descriptor while preserving the reported errno. Success keeps
-the new stream for the next step. [GNU ancestor proof](../proof/public_files_ancestors.rs) · [Linux readdir](https://man7.org/linux/man-pages/man3/readdir.3.html)
+the new stream for the next step.
+
+The GNU fallback samples the device and inode of `.` and then `/`. It
+stops at the first directory whose observed pair equals the sampled root
+pair. A bind mount can share that pair even when its mount identity differs.
+The result starts with a slash and joins the selected names in ancestor-first
+order. Equal starting and root pairs yield `/`. A successful final close
+precedes publication of these bytes. A failed lookup, scan, range check, or
+close returns its original errno after releasing the walk's descriptor
+ownership. Progress is conditional on returning native calls, finite
+directory reads and a finite sequence of parent opens. A path spelling
+for the caller's cwd additionally relies on stable directory, mount and
+descriptor bindings and a first root-pair match at the intended root. [GNU ancestor proof](../proof/public_files_ancestors.rs) · [Linux readdir](https://man7.org/linux/man-pages/man3/readdir.3.html)
 
 A scratch lease names a directory entry. Trailing separators on that entry
 are redundant and are removed before anchoring. The last component must be

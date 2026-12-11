@@ -20,10 +20,10 @@ grep -Fxq '  retval = INLINE_SYSCALL (getcwd, 2, path, alloc_size);' "$reader"
   echo '{'
   sed -n '81p;94,95p;100,101p;117,118p;130p' "$reader" | sed \
     -e "s/if (retval > 0 \&\& path\[0\] == '\/')/if retval > 0 \&\& path[0] == b'\/' {/" \
-    -e 's/return buf;/Ok(remove_nul(path))/' \
+    -e 's/return buf;/(Ok(remove_nul(path)),no_fallback)/' \
     -e 's/if (retval >= 0 || errno == ENAMETOOLONG)/else if retval >= 0 || error == 36/' \
     -e 's/return result;/fall_back(io,capacity)/' \
-    -e 's/return NULL;/else { Err(error) }/'
+    -e 's/return NULL;/else { (Err(error),no_fallback) }/'
   echo '}'
 } > "$out/cwd-gnu.rs"
 

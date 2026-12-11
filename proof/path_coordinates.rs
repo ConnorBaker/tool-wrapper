@@ -340,6 +340,32 @@ verus! {
 
     spec fn bare_name(name: Seq<u8>) -> bool { component(name) && !dotdot(name) }
 
+    pub(crate) proof fn absolute_prepend(name: Seq<u8>, tail: Seq<u8>, out: Seq<u8>)
+        requires name.len() > 0, !name.contains(b'/'), !(name.len() == 1 && name[0] == b'.'),
+            tail.len() == 0 || (clean_root(tail) && tail.len() >= 2 && tail[1] != b'/'),
+            out == seq![b'/'] + name + tail,
+        ensures clean_root(out),
+    {
+        let n = name.len() as int + 1;
+        let start = if tail.len() == 0 { 1 } else {
+            let j = choose|i:int| #[trigger] terminal(tail,i) && component(tail.skip(i));
+            assert(out.skip(n+j) =~= tail.skip(j));
+            n+j
+        };
+        assert(out.skip(start) =~= if tail.len() == 0 { name } else { tail.skip(start-n) });
+        assert(component(out.skip(start)));
+        assert(terminal(out,start)) by {
+            assert(out[start-1] == b'/');
+            assert forall|i:int| start <= i < out.len() implies #[trigger] out[i] != b'/' by {
+                assert(out[i] == out.skip(start)[i-start]);
+            }
+        }
+    }
+
+    pub(crate) proof fn clean_slash()
+        ensures clean_root(seq![b'/']),
+    {}
+
     pub(crate) closed spec fn final_name(path: Seq<u8>, name: Seq<u8>) -> bool {
         exists|i:int| #[trigger] name_at(path,i) && name == path.skip(i)
     }
