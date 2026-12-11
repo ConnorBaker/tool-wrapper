@@ -1571,6 +1571,32 @@ and signal handlers govern whether execution reaches these points.
 [Rust pre-exec](https://doc.rust-lang.org/std/os/unix/process/trait.CommandExt.html#tymethod.pre_exec) ·
 [Linux sequenced-packet sockets](https://man7.org/linux/man-pages/man7/unix.7.html)
 
+### In-place command admission
+
+A public in-place command captures its final environment override before
+admitting a native execution. A previously detected NUL in a command word
+or directory, or a NUL in a final serialized environment entry, reports
+`InvalidInput`. This rejection occurs before descriptor preparation and
+before an execution hook can run. Descriptor preparation uses inheriting
+defaults and allows a configured stdin. A returning preparation error
+ends admission with its original errno. Operations completed within
+preparation follow their own descriptor ownership and cleanup laws.
+
+Once the streams are ready, Rust acquires the environment read guard and
+enters native execution in the caller process. Successful replacement
+consumes the process without returning through the wrapper. A returning
+failure preserves the prior native effects, restores an installed
+environment override, and releases the read guard before returning the
+original error. The wrapper then releases the command and projects the
+returning failure to status 127. The command can retain staged owners
+until it is released, so cleanup after a failed execution remains visible.
+
+A panicking caller hook follows Rust's unwind or abort semantics. If
+unwinding reaches the guard and command owners, their normal drop
+behavior applies. This branch has no returning execution diagnostic or
+status-127 projection. Progress through the guard and a returning hook
+depends on the environment lock and that hook's invocation contract.
+
 ### Program lookup and image replacement
 
 An admitted native command passes libc its program bytes, argument vector

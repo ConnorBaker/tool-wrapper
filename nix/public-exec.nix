@@ -30,7 +30,7 @@ runCommand "tool-wrapper-public-exec-source" { } ''
 
   sed -n '/^impl entry::Exec for LinuxExec/,/^}$/p' "$reader" > "$TMPDIR/impl.rs"
   body 'fn exec' "$TMPDIR/impl.rs" |
-    sed 's/command.exec()/self.kernel.command_exec(command)/' > "$out/exec.rs"
+    sed 's/command.exec()/command_exec(\&mut self.kernel,command)/' > "$out/exec.rs"
   body 'fn release' "$TMPDIR/impl.rs" | sed \
     -e 's/command.get_program().as_bytes().to_vec()/copy_word(command.program_bytes())/' \
     -e 's/drop(command)/self.kernel.drop_command(command)/' | block > "$out/release.rs"

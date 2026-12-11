@@ -9,6 +9,7 @@ use crate::inheritance::{self, DescriptorFlags, Hook, HookTarget};
 use crate::native_diagnostic::{self as diag, Linux};
 use crate::native_invocation::{self, Errno, libc::SIG_ERR};
 use crate::staged::Owners;
+use crate::supervised_command::{self as native, End, Environment, Failure, InPlace, Ordered};
 use std::sync::Arc;
 use vstd::{
     atomic::{PAtomicU8, PermissionU8},
@@ -19,6 +20,9 @@ verus! {
 
 pub(super) trait Command: Image {
     spec fn identity(&self) -> int;
+    spec fn native(&self) -> native::Command;
+    fn native_command(&self) -> (r: native::Command)
+        ensures r == self.native();
     fn program_bytes(&self) -> (r: &[u8])
         ensures r@ == self.program();
 }
@@ -27,9 +31,9 @@ pub(super) open spec fn usable<K: Linux>(io: &K) -> bool {
     !(io.errno_state() is Pending) && io.installed() is None && io.image().1 != SIG_ERR
 }
 
-pub(super) trait Kernel: Linux {
+pub(super) trait Kernel: Linux + InPlace {
+    type Map: Ordered;
     type Command: Command;
-    type Error;
 
     // These two observations admit the effects of caller-provided closures.
     spec fn returned(before: &Self, after: &Self, cmd: Self::Command, updated: Self::Command, error: Self::Error) -> bool;
@@ -37,11 +41,24 @@ pub(super) trait Kernel: Linux {
     spec fn lossy(bytes: Seq<u8>) -> Seq<u8>;
     spec fn display(error: Self::Error) -> Seq<u8>;
 
-    fn command_exec(&mut self, cmd: &mut Self::Command) -> (error: Self::Error)
-        requires usable(old(self)),
-        ensures usable(final(self)),
-            Self::returned(old(self),final(self),*old(cmd),*final(cmd),error),
-            final(cmd).identity() == old(cmd).identity(), final(cmd).program() == old(cmd).program();
+    spec fn input(&self, cmd: &Self::Command) -> Environment;
+    spec fn invalid_input() -> Self::Error;
+
+    fn environment(&self, cmd: &Self::Command) -> (r: Environment)
+        ensures r == self.input(cmd);
+
+    // The native call resumes Rust only for a returning error. This adapter
+    // projects that exact Rust error and the one changed command field.
+    fn returned_error(&self, cmd: &mut Self::Command, updated: native::Command, end: End<Self::Error>,
+        before: Ghost<Self>) -> (error: Self::Error)
+        requires usable(&before@), before@.history().is_prefix_of(self.history()),
+            native::in_place(old(cmd).native(),&before@.input(old(cmd)),
+                self.history().skip(before@.history().len() as int),end),
+        ensures usable(self),
+            end matches End::Failure(failure) && error == project(failure,Self::invalid_input()),
+            Self::returned(&before@,self,*old(cmd),*final(cmd),error),
+            final(cmd).identity() == old(cmd).identity(), final(cmd).program() == old(cmd).program(),
+            final(cmd).native() == updated;
 
     fn drop_command(&mut self, cmd: Self::Command)
         requires usable(old(self)),
@@ -51,6 +68,31 @@ pub(super) trait Kernel: Linux {
         after_name: &[u8], after_program: &[u8]) -> (r: Vec<Vec<u8>>)
         ensures diag::joined(r@) == Self::lossy(name@) + after_name@ + Self::lossy(program@)
             + after_program@ + Self::display(*error) + (b"\n")@;
+}
+
+pub(super) open spec fn project<E>(failure: Failure<E>, invalid:E) -> E {
+    match failure { Failure::Nul => invalid, Failure::Native(error) => error }
+}
+
+pub(super) closed spec fn exec_error<K: Kernel>(before: &K, after: &K, command: &K::Command, error: K::Error)
+    -> bool {
+    &&& before.history().is_prefix_of(after.history())
+    &&& exists|failure: Failure<K::Error>| error == #[trigger] project(failure,K::invalid_input())
+        && native::in_place(command.native(),&before.input(command),
+            after.history().skip(before.history().len() as int),End::Failure(failure))
+}
+
+fn command_exec<K: Kernel>(kernel: &mut K, cmd: &mut K::Command) -> (error: K::Error)
+    requires usable(old(kernel)),
+    ensures usable(final(kernel)), K::returned(old(kernel),final(kernel),*old(cmd),*final(cmd),error),
+        final(cmd).identity() == old(cmd).identity(), final(cmd).program() == old(cmd).program(),
+        exec_error(old(kernel),final(kernel),old(cmd),error),
+{
+    let ghost before = *kernel;
+    let mut native_command = cmd.native_command();
+    let environment = kernel.environment(cmd);
+    let end = native::in_place_exec::<K,K::Map>(&mut native_command,&environment,kernel);
+    kernel.returned_error(cmd,native_command,end,Ghost(before))
 }
 
 pub(super) open spec fn text<K: Kernel>(name: Seq<u8>, program: Seq<u8>, error: K::Error) -> Seq<u8> {
@@ -76,6 +118,7 @@ impl<'a, K: Kernel> Overlay<'a, K> {
         &&& n == 0 ==> self.kernel == self.started@ && usable(&self.kernel)
         &&& n >= 1 ==> (self.trace@[0] matches ExecEvent::Failed(error, before, after) && {
             &&& K::returned(&self.started@,&self.failed@,before,after,error)
+            &&& exec_error(&self.started@,&self.failed@,&before,error)
             &&& before.identity() == after.identity()
             &&& before.program() == after.program()
             &&& n == 1 ==> self.kernel == self.failed@ && usable(&self.kernel)
@@ -122,6 +165,8 @@ impl<K: Kernel> Exec for Overlay<'_, K> {
         let ghost before = *command;
         let error = include!(concat!(env!("PUBLIC_EXEC"), "/exec.rs"));
         proof {
+            assert(self.started@ == old(self).kernel);
+            assert(exec_error(&self.started@,&self.kernel,&before,error));
             self.failed = Ghost(self.kernel);
             self.trace = Ghost(self.trace@.push(ExecEvent::Failed(error,before,*command)));
         }

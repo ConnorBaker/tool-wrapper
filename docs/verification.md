@@ -2422,12 +2422,24 @@ minimum stack size.
     The actual staged attachment and destructor bodies derive their capture
     and restoration rules. Cargo's native checks exercise command destruction
     and Kani checks two retained owners and all bounded flag failures.
-    Rust `CommandExt::exec` and drop glue supply the exact returned error,
-    preserved identity and registered closure destruction. Caller-supplied
-    hooks and destruction, custom Display spelling and termination, descriptor
-    and signal stability during reporting, and native Linux progress remain
-    explicit premises. [Public overlay](../proof/public_exec.rs) ·
-    [Pinned connections](../nix/public-exec.nix) · [Staged owner check](../proof/kani.rs)
+    The public adapter now uses the extracted Rust `CommandExt::exec` prelude.
+    Its returning diagnostic requires a receipt from the original command's
+    native configuration and environment. Invalid input stops before stream
+    setup. After a successful setup, the environment read guard stays in
+    scope through the in-place call. The scope releases it before dropping
+    the retained parent ends on a return or unwind. Transfer and abort have
+    no Rust cleanup within that scope. The returned diagnostic preserves the
+    whole Rust error, including a caller hook's custom error. The native
+    execution transition still supplies the effects of unguarded explicit
+    stdio, any in-place options preceding hooks, closure execution and
+    transfer. Rust's owning scopes and the error representation, caller
+    hook and destructor termination, Display spelling and termination,
+    descriptor and signal stability during reporting, and Linux progress
+    remain premises.
+    [Public overlay](../proof/public_exec.rs) ·
+    [Pinned excerpt](../nix/supervised-command.sh) ·
+    [In-place obligations](./io-model.md#in-place-command-admission) ·
+    [Staged owner check](../proof/kani.rs)
 
 The returning library entry and public Tool methods share the logical name,
 installed path, argv[0], vendor, launcher options, arguments and input owners.

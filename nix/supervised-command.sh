@@ -85,6 +85,28 @@ block '99,108p' | sed \
   -e 's/})$/} else { None }/' > "$out/supervised-parse.rs"
 
 reader=sys/process/unix/unix.rs
+# The in-place entry captures env, rejects NULs, then prepares streams using
+# the public inherited default and needs_stdin=true. The guard and owned ends
+# live through the native call's Rust scope.
+test "$(sed -n '229p;242p;244p' "$reader")" = '    pub fn exec(&mut self, default: Stdio) -> io::Error {
+                    let _lock = sys::env::env_read_lock();
+                    let Err(e) = self.do_exec(theirs, envp.as_ref());'
+block '230,249p' | sed \
+  -e 's/self.capture_env()/self.capture_env::<M>(input)/' \
+  -e 's/self.saw_nul()/self.saw_nul/' \
+  -e 's/return io::const_error!(ErrorKind::InvalidInput, "nul byte found in provided data");/return End::Failure(Failure::Nul);/' \
+  -e 's/self.setup_io(default, true)/io.prepare(default, true)/' \
+  -e 's/Ok((_, theirs))/Ok((ours, theirs))/' \
+  -e '18d' \
+  -e '/^[[:space:]]*unsafe {$/d' \
+  -e 's/let _lock = sys::env::env_read_lock();/let lock = io.lock();/' \
+  -e 's/let Err(e) = self.do_exec(theirs, envp.as_ref());/let end = io.do_exec(theirs, envp.as_ref(), \&lock);/' \
+  -e 's/^                    e$/                    let end = finish(io,ours,lock,end);\n                    proof! { check_run(start,io.history(),input,envp,ours,theirs,lock,end); }\n                    end/' \
+  -e 's/Err(e) => e,/Err(e) => {\n                proof! { assert(io.history().skip(start.len() as int) =~= seq![ExecStep::Prepare(Err(e))]); }\n                End::Failure(Failure::Native(e))\n            },/' > "$out/supervised-in-place.rs"
+reader=os/unix/process.rs
+test "$(sed -n '248p' "$reader")" = '    fn exec(&mut self) -> io::Error {'
+block '251p' | sed 's/self.as_inner_mut().exec(sys::process::Stdio::Inherit)/command.in_place::<L,M>(input,io,crate::native_pipes::Stdio::Inherit)/' > "$out/supervised-exec-extension.rs"
+reader=sys/process/unix/unix.rs
 block '389p' | sed 's/callback()?;/io.hook(index)/' > "$out/supervised-hook.rs"
 # The verified child routines preserve this order around the separately
 # contracted descriptor, credential, session and signal blocks.

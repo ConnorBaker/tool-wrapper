@@ -59,7 +59,7 @@ verus! {
 
 pub(super) type Bytes = Vec<u8>;
 type Entry = (Bytes, Bytes);
-type Env = Vec<Bytes>;
+pub(super) type Env = Vec<Bytes>;
 
 pub(super) open spec fn nul(bytes: Seq<u8>) -> bool { bytes.contains(0u8) }
 
@@ -264,16 +264,16 @@ spec fn lex_less(a: Seq<u8>, b: Seq<u8>) -> bool {
         && (i == a.len() || a[i] < b[i])
 }
 
-spec fn sorted(rows: Seq<Entry>) -> bool {
+pub(super) closed spec fn sorted(rows: Seq<Entry>) -> bool {
     forall|i: int, j: int| 0 <= i < j < rows.len() ==>
         lex_less((#[trigger] rows[i]).0@, (#[trigger] rows[j]).0@)
 }
 
-spec fn row_has(rows: Seq<Entry>, key: Seq<u8>, value: Seq<u8>) -> bool {
+pub(super) closed spec fn row_has(rows: Seq<Entry>, key: Seq<u8>, value: Seq<u8>) -> bool {
     exists|i: int| 0 <= i < rows.len() && (#[trigger] rows[i]).0@ == key && rows[i].1@ == value
 }
 
-trait Ordered: Sized {
+pub(super) trait Ordered: Sized {
     spec fn binding(&self, key: Seq<u8>) -> Option<Seq<u8>>;
 
     fn empty() -> (m: Self)
@@ -342,7 +342,7 @@ fn apply_edits<M: Ordered>(result: &mut M, edits: &[Edit], Ghost(base): Ghost<Se
     proof { assert(edits@.take(i as int) =~= edits@); }
 }
 
-struct Environment {
+pub(super) struct Environment {
     clear: bool,
     edits: Vec<Edit>,
     inherited: Vec<Entry>,
@@ -445,9 +445,9 @@ fn construct_envp(env: Vec<Entry>, saw_nul: &mut bool) -> (result: Env)
     result
 }
 
-enum Failure { Nul, Native(i32) }
+pub(super) enum Failure<E = i32> { Nul, Native(E) }
 
-struct Command {
+pub(super) struct Command {
     cwd: Option<Bytes>,
     saw_nul: bool,
     hooks: usize,
@@ -563,6 +563,129 @@ spec fn fork_admission<L: Launch>(
     }
 }
 
+pub(super) enum End<E> {
+    Failure(Failure<E>),
+    Replaced(InstalledImage),
+    Unwound,
+    Aborted,
+}
+
+pub(super) enum ExecStep<E> {
+    Prepare(Result<(usize,usize),E>),
+    Lock(usize),
+    Run(usize, Option<Env>, usize, End<E>),
+    Unlock(usize),
+    DropStreams(usize),
+}
+
+pub(super) trait InPlace {
+    type Error;
+    spec fn history(&self) -> Seq<ExecStep<Self::Error>>;
+
+    fn prepare(&mut self, default: crate::native_pipes::Stdio, needs_stdin: bool)
+        -> (r: Result<(usize,usize),Self::Error>)
+        requires default is Inherit, needs_stdin,
+        ensures final(self).history() == old(self).history().push(ExecStep::Prepare(r));
+
+    fn lock(&mut self) -> (out: usize)
+        ensures final(self).history() == old(self).history().push(ExecStep::Lock(out));
+
+    fn do_exec(&mut self, prepared: usize, env: Option<&Env>, guard: &usize) -> (end: End<Self::Error>)
+        requires old(self).history().last() == ExecStep::Lock(*guard),
+        ensures final(self).history() == old(self).history().push(
+            ExecStep::Run(prepared,match env { Some(rows) => Some(*rows), None => None },*guard,end));
+
+    fn unlock(&mut self, guard: usize)
+        ensures final(self).history() == old(self).history().push(ExecStep::Unlock(guard));
+
+    fn drop_streams(&mut self, parent: usize)
+        ensures final(self).history() == old(self).history().push(ExecStep::DropStreams(parent));
+}
+
+spec fn cleanup<E>(end: End<E>,guard: usize,parent: usize) -> Seq<ExecStep<E>> {
+    match end {
+        End::Failure(_) | End::Unwound => seq![ExecStep::Unlock(guard),ExecStep::DropStreams(parent)],
+        _ => Seq::empty(),
+    }
+}
+
+fn finish<L: InPlace>(io: &mut L,parent: usize,guard: usize,end: End<L::Error>) -> (out: End<L::Error>)
+    ensures out == end, final(io).history() == old(io).history() + cleanup(end,guard,parent),
+{
+    match &end {
+        End::Failure(_) | End::Unwound => {
+            io.unlock(guard);
+            io.drop_streams(parent);
+        },
+        _ => (),
+    }
+    proof {
+        let log = old(io).history();
+        assert(io.history() =~= log + cleanup(end,guard,parent));
+    }
+    end
+}
+
+pub(super) closed spec fn in_place<E>(command: Command,input: &Environment,steps: Seq<ExecStep<E>>,end: End<E>) -> bool {
+    if rejected(command,input) {
+        steps.len() == 0 && end == End::Failure(Failure::Nul)
+    } else {
+        &&& steps.len() > 0
+        &&& match steps[0] {
+            ExecStep::Prepare(Err(error)) => steps.len() == 1 && end == End::Failure(Failure::Native(error)),
+            ExecStep::Prepare(Ok((parent,child))) =>
+                exists|guard: usize, env: Option<Env>| environment(input,env) &&
+                    steps == seq![steps[0],ExecStep::Lock(guard),ExecStep::Run(child,env,guard,end)]
+                        + cleanup(end,guard,parent),
+            _ => false,
+        }
+    }
+}
+
+proof fn check_run<E>(start: Seq<ExecStep<E>>, end: Seq<ExecStep<E>>, input: &Environment,
+    env: Option<Env>, parent: usize, child: usize, guard: usize, out: End<E>)
+    requires environment(input, env),
+        end == start.push(ExecStep::Prepare(Ok((parent,child))))
+            .push(ExecStep::Lock(guard)).push(ExecStep::Run(child,env,guard,out))
+            + cleanup(out,guard,parent),
+    ensures
+        end.skip(start.len() as int)
+            == seq![ExecStep::Prepare(Ok((parent,child))),ExecStep::Lock(guard),
+                ExecStep::Run(child,env,guard,out)] + cleanup(out,guard,parent),
+{
+    let phases = seq![ExecStep::Prepare(Ok((parent,child))),ExecStep::Lock(guard),
+        ExecStep::Run(child,env,guard,out)];
+    assert(end =~= start + phases + cleanup(out,guard,parent));
+    assert(end.skip(start.len() as int) =~= phases + cleanup(out,guard,parent));
+}
+
+impl Command {
+    pub(super) fn in_place<L: InPlace,M: Ordered>(&mut self,input: &Environment,io: &mut L,
+        default: crate::native_pipes::Stdio) -> (end: End<L::Error>)
+        requires default is Inherit,
+        ensures old(io).history().is_prefix_of(final(io).history()),
+            in_place(*old(self),input,final(io).history().skip(old(io).history().len() as int),end),
+            refreshed(*old(self),*final(self),input),
+    {
+        let ghost start = io.history();
+        pinned!("in-place")
+    }
+}
+
+// The public OS extension selects the inherited default for this same call.
+pub(super) closed spec fn refreshed(old: Command, new:Command,input:&Environment) -> bool {
+    new == (Command { saw_nul: rejected(old,input), ..old })
+}
+
+pub(super) fn in_place_exec<L: InPlace,M: Ordered>(command: &mut Command,input: &Environment,io: &mut L)
+    -> (end: End<L::Error>)
+    ensures old(io).history().is_prefix_of(final(io).history()),
+        in_place(*old(command),input,final(io).history().skip(old(io).history().len() as int),end),
+        refreshed(*old(command),*final(command),input),
+{
+    pinned!("exec-extension")
+}
+
 impl Command {
     fn cwd(&mut self, dir: &[u8])
         ensures final(self).saw_nul == (old(self).saw_nul || nul(dir@)),
@@ -574,7 +697,7 @@ impl Command {
     fn capture_env<M: Ordered>(&mut self, input: &Environment) -> (captured: Option<Env>)
         ensures final(self).saw_nul == rejected(*old(self), input),
             !final(self).saw_nul ==> environment(input, captured),
-            final(self).hooks == old(self).hooks,
+            *final(self) == (Command { saw_nul: final(self).saw_nul, ..*old(self) }),
     {
         pinned!("env")
     }
