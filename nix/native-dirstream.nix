@@ -51,7 +51,7 @@ runCommand "linux-recursive-directory-stream" { } ''
     '*/sysdeps/unix/sysv/linux/readdir64.c' '*/sysdeps/unix/sysv/linux/closedir.c' \
     '*/sysdeps/unix/sysv/linux/dirfd.c' '*/sysdeps/unix/sysv/linux/close_nocancel.c' \
     '*/sysdeps/unix/sysv/linux/close.c' \
-    '*/sysdeps/unix/sysv/linux/getdents64.c' '*/sysdeps/unix/sysv/linux/aarch64/arch-syscall.h' \
+    '*/sysdeps/unix/sysv/linux/dirstream.h' '*/sysdeps/unix/sysv/linux/bits/dirent.h' '*/sysdeps/unix/sysv/linux/getdents64.c' '*/sysdeps/unix/sysv/linux/aarch64/arch-syscall.h' \
     '*/sysdeps/unix/sysv/linux/x86_64/64/arch-syscall.h'
   (cd gnu && sha256sum --check) <<'HASHES'
   9ea17b6bc45c770c3dc2ad8bc13c38e8e4cb8a631de87c2300765fa5875dcfcc  fdopendir.c
@@ -62,10 +62,13 @@ runCommand "linux-recursive-directory-stream" { } ''
   20de82d3d162085cefc716c0a04ccb8a5fac1ca443402ed306f9837af993bbb2  close_nocancel.c
   eb96884c93506922ee82072032337a7b80888c8c75b1346b871c955477d43c5d  close.c
   a01521e13e87e4aed1ded478cd6396c07d00706b1e0e7152a1bbba95e9855e68  getdents64.c
+  4fa363b7517129ddbae5c30e92b3a7bb81bd5a686c0646b65b36acd04d36717d  bits/dirent.h
+  d8a235b2ab259cbb17ffe540d2bbb8c2eb787b6263c1900c3f9c87c4ec1344f7  dirstream.h
   HASHES
   (cd ${muslSrc}/src && sha256sum --check) <<'HASHES'
   69ba74ce4ae269d0bb545a21be68328254b42e780f9563f138784cafb2d23201  dirent/fdopendir.c
   e3f239d10c9305f61949f8f70b0ff138f6d9eef19e43a89889380f3fcb6ed743  dirent/readdir.c
+  66e394f7f0b6921e15af4f81b6a5f9fd21345b9810272012eed6821e1b1166b3  dirent/__dirent.h
   6aa80e09176c48e3f1097ca385cc3092a82b10be020ff40e874d707c3f167184  dirent/closedir.c
   7a2f2895d724ada2c6bd3c27cefff3b11a220f83b97fecdb5fad11f094a71198  dirent/dirfd.c
   0a287fdef55394bdedfafc924efcec2d27e584a252cd2c71553fae0bb8ec9672  unistd/close.c
@@ -160,6 +163,7 @@ runCommand "linux-recursive-directory-stream" { } ''
   grep -Fq 'dirp->size = (size_t) bytes;' gnu/readdir64.c
   grep -Fq 'dirp->offset = 0;' gnu/readdir64.c
   grep -Fq 'dp = (struct dirent64 *) &dirp->data[dirp->offset];' gnu/readdir64.c
+  grep -Fq 'char data[0] __attribute__ ((aligned (__alignof__ (long double))));' gnu/dirstream.h
   grep -Fq 'weak_alias (__readdir64, readdir)' gnu/readdir64.c
   grep -Fq '#define readdir64 readdir' "$musl/include/dirent.h"
   grep -Fq 'int len = __syscall(SYS_getdents, dir->fd, dir->buf, sizeof dir->buf);' "$musl/src/dirent/readdir.c"
@@ -167,6 +171,11 @@ runCommand "linux-recursive-directory-stream" { } ''
   grep -Fq 'dir->buf_end = len;' "$musl/src/dirent/readdir.c"
   grep -Fq 'dir->buf_pos = 0;' "$musl/src/dirent/readdir.c"
   grep -Fq 'de = (void *)(dir->buf + dir->buf_pos);' "$musl/src/dirent/readdir.c"
+  sed -n 's/^[[:space:]]*dp = (struct dirent64 \*) \&dirp->data\[dirp->offset\];$/offset/p' \
+    gnu/readdir64.c > "$out/readdir-gnu-base.rs"
+  sed -n 's@^[[:space:]]*de = (void \*)(dir->buf + dir->buf_pos);$@offset@p' \
+    "$musl/src/dirent/readdir.c" > "$out/readdir-musl-base.rs"
+  bash ${./native-dirent-layout.sh} "$PWD/gnu/bits/dirent.h" "$musl" "$libc" "$out"
   {
     echo '{'
     sed -n 's/^[[:space:]]*if (bytes <= 0)$/if word <= 0 {/p;       s/^[[:space:]]*if (bytes == 0 || errno == ENOENT)$/if word == 0 || io.errno() == ENOENT {/p;       s/^[[:space:]]*__set_errno (saved_errno);$/io.set_errno(saved); }/p;       s/^[[:space:]]*return NULL;$/return None; }/p' gnu/readdir64.c | head -4
@@ -195,6 +204,9 @@ runCommand "linux-recursive-directory-stream" { } ''
   # The loop's iterator consumes ReadDir. Each loop-local child holds a new
   # strong occurrence and a CString, and the parent borrow is used in-place.
   grep -Fxq '        Self { inner: Arc::new(inner), end_of_stream: false }' "$rust"
+  grep -Fxq '                let name = CStr::from_ptr((&raw const (*entry_ptr).d_name).cast());' "$rust"
+  grep -Fxq '                    d_ino: (*entry_ptr).d_ino as u64,' "$rust"
+  grep -Fxq '                    d_type: (*entry_ptr).d_type as u8,' "$rust"
   grep -Fxq '                    name: name.to_owned(),' "$rust"
   grep -Fxq '                    dir: Arc::clone(&self.inner),' "$rust"
   {

@@ -643,6 +643,20 @@ original spelling. A later operation derives its entry key from its own
 live base sample. Final removal uses the original spelling and enclosing
 base after the stream closes.
 
+The successful getdents result describes a chain of records within its
+reported byte count. Each record identifies its successor by its own
+length. The descriptor's buffer supplies the inode, cursor, length and
+type from the ABI field positions, then the name through the first NUL.
+The fields and bytes through that NUL are readable under the Linux
+buffer contract. The record's alignment padding may be untouched. The
+next read can use the same buffer only after this name has been copied.
+Linux can advance the open file description's directory position, update
+its access time and emit an access notification during this read, including
+a read that later reports an error. The namespace and descriptor views
+preserve entry bindings and descriptor identities through the read.
+[Linux iterator effects](https://github.com/torvalds/linux/blob/master/fs/readdir.c).
+
+
 A returned entry owns a copy of its NUL-terminated name. The level consumes
 that copy as one relative component. The copy and a reference to the same
 stream remain live until the child action returns. A later directory read may
