@@ -418,7 +418,7 @@ spec fn project<P,C>(mark:Lift<P,C>, last:(Call,Reply)) -> Report<P,C> {
 }
 
 spec fn chronology<P,C>(h:History, cuts:Seq<Cut<P,C>>) -> Seq<Report<P,C>> {
-    cuts.map_values(|cut:Cut<P,C>| project(cut.1,if cut.0 > 0 { h[cut.0 - 1] } else { arbitrary() }))
+    cuts.map_values(|cut:Cut<P,C>| project(cut.1,h.take(cut.0).last()))
 }
 
 spec fn invalid<P:NativePath,C>(event:Report<P,C>) -> bool {
@@ -512,9 +512,7 @@ proof fn append_cut<P:NativePath,C:Editor>(
     assert forall|i:int| 0 <= i < prior.len() implies #[trigger] chronology(after,next)[i] == chronology(before,prior)[i] by {
         assert(next[i] == prior[i]);
         assert(prior[i].0 <= before.len());
-        if next[i].0 > 0 {
-            assert(after[next[i].0-1] == before[prior[i].0-1]);
-        }
+        assert(after.take(next[i].0) =~= before.take(prior[i].0));
     }
 }
 
@@ -569,15 +567,9 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
             self.events()[i] == project(self.cuts@[i].1,self.last(i)),
     {
         let cut = self.cuts@[i];
-        if cut.0 > 0 {
-            assert(self.last(i) == self.io.kernel.history()[cut.0-1]);
-        } else {
-            assert(self.prefix(i+1) == Seq::empty());
-            match cut.1 {
-                Lift::Edit(_,_,_,_,_) | Lift::PathRejected(_) => {},
-                _ => { assert(false); }
-            }
-        }
+        assert(self.prefix(i+1)==self.io.kernel.history().take(cut.0));
+        let projected=chronology(self.io.kernel.history(),self.cuts@);
+        assert(projected[i]==project(cut.1,self.prefix(i+1).last()));
     }
 
     pub(super) proof fn prove_native_commit(&self, staged:P, dest:P, mode:RenameMode)
