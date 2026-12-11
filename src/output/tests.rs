@@ -81,6 +81,35 @@ fn embedded_nul_leaves_the_destination_parent_unmodified() -> TestResult {
 }
 
 #[test]
+fn staging_creation_preserves_error_kind_and_candidate_context() -> TestResult {
+    use std::error::Error as _;
+
+    let directory = tempfile::tempdir()?;
+    let parent = directory.path().join("missing");
+    let result = PendingOutput::new(&parent.join("output"));
+    let Err(PublishError::NotPublished(UnpublishedCause::Io(
+        PublicationOperation::CreateStagingDirectory,
+        error,
+    ))) = result
+    else {
+        panic!("expected a staging creation error");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert_eq!(error.raw_os_error(), None);
+    assert!(error.source().is_none());
+    let cause = io::Error::from_raw_os_error(libc::ENOENT);
+    let candidate = format!("{:?}", parent.join(".tool-wrapper-"));
+    let prefix = candidate.strip_suffix('"').unwrap();
+    let text = error.to_string();
+    assert!(
+        text.starts_with(&format!("{cause} at path {prefix}")),
+        "{text}"
+    );
+    assert_eq!(directory.path().read_dir()?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn publication_editor_unwind_releases_stage_and_does_not_install() -> TestResult {
     use std::io::Read as _;
     use std::os::fd::AsRawFd as _;

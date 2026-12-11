@@ -655,7 +655,10 @@ before a syscall. Linux applies its namespace, credential and permission
 rules to the supplied mode and returns the creation result. The pinned
 `tempfile` implementation retries only `AlreadyExists` or `AddrInUse`.
 A different error preserves its cause and the attempted pathname in the
-contextual I/O error. Exhaustion reports the parent after the finite attempt
+contextual I/O error. Tempfile reports the original error kind and displays
+the original cause with the pathname. The resulting `io::Error` has no
+`raw_os_error`. For a plain kernel error its source chain ends there.
+Exhaustion reports the parent after the finite attempt
 limit. This progress assumes returning creation calls and allocation.
 A successful attempt gives the owner that same absolute pathname. Dropping
 it attempts recursive removal of that pathname and ignores the reply. The

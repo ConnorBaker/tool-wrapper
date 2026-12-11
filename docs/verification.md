@@ -327,9 +327,11 @@ retry. An immediate error keeps its cause and the attempted pathname, and
 exhaustion reports the parent after 65,536 retryable failures. The retained
 owner names the exact successful candidate. The native process gate injects
 each retryable error and observes the next request, the private sibling mode
-and the pathname supplied to the producer. Linux supplies namespace and
-permission effects and the syscall results.
-[Staging refinement](../proof/native_reservation.rs) · [Linux creation](../proof/native_mkdir.rs) · [Native process check](../nix/tests/producer_effects.py)
+and the pathname supplied to the producer. A missing-parent fixture checks
+the public error kind, contextual pathname, and tempfile's projection of the
+inner kernel error into its display. Linux supplies namespace and permission
+effects and the syscall results.
+[Staging refinement](../proof/native_reservation.rs) · [Linux creation](../proof/native_mkdir.rs) · [Native process check](../nix/tests/producer_effects.py) · [Public error fixture](../src/output/tests.rs)
 
 The concrete constructor uses the same reservation body as both public
 callers. It derives the destination bytes from the pinned absolute-path
