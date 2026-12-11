@@ -15,7 +15,7 @@ use crate::{
     acquire,
     native_commit::Abi,
     native_fcntl::{self, Target},
-    native_mkdir, prepare,
+    native_mkdir, native_path_status, prepare,
 };
 use native_mkdir::Error;
 
@@ -151,19 +151,42 @@ verus! {
         root:Seq<u8>, context:prepare::DirectoryContext,
         marker:prepare::Marker, contents:prepare::Contents, remaining:nat, created:Option<u32>, cursor:u32,
     }
-    trait EntryStatus: Reader<World=DirectoryFacts> {
-        spec fn sample(&self)->(Location,Result<Stat,i32>);
-        fn lstat_entry(&mut self,root:&[u8],name:&[u8])->(r:Result<Stat,i32>)
-            requires root@==old(self).world().root, prepare::component(name@),
-            ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).sample()==(Location::Entry(root@,name@),r), final(self).world()==old(self).world(),
-                name@==old(self).world().context.marker_name ==> match r {
-                    Ok(stat)=>prepare::classification(Some(marker_stat(stat)),old(self).world().context.owner)==old(self).world().marker,
-                    Err(e) if e==ENOENT=>old(self).world().marker==prepare::Marker::Missing,
-                    _=>true,
-                },
-                r matches Ok(stat) ==> (name@!=old(self).world().context.marker_name && old(self).world().contents.contains_key(name@)) ==>
-                    (stat.mode & 0o170000==0o040000)==old(self).world().contents[name@].directory;
+    spec fn listing_status_scope<K:traversal::Journal>(
+        io:&K,world:DirectoryFacts,key:usize,target:Target,
+    )->bool {
+        &&& io.frame().listing.stream==Some((world.cursor,key,target))
+        &&& io.frame().listing.open_path==world.root
+        &&& io.allocations().contains_pair(key,world.cursor as i32)
+        &&& native_directory::has_slot(io.slots(),world.cursor as i32)
     }
+
+    spec fn status_receipts<K:native_path_status::History>(io:&K)->Seq<native_path_status::Observation> {
+        native_path_status::History::status_history(io)
+    }
+
+    trait ListingStatus:native_path_status::Kernel + traversal::Journal {
+        // In the locked, stable directory, the no-follow observation is about
+        // the link selected in the same retained root as the live listing.
+        proof fn marker_observed(&self,before:&Self,world:DirectoryFacts,key:usize,target:Target,
+                reply:Result<Stat,i32>)
+            requires listing_status_scope(before,world,key,target), native_path_status::unchanged(before,self),
+                native_path_status::observed(target,before.linked(),prefix(world.root)+world.context.marker_name,
+                    status_receipts(self).skip(status_receipts(before).len() as int),reply),
+            ensures match reply {
+                Ok(stat)=>prepare::classification(Some(marker_stat(stat)),world.context.owner)==world.marker,
+                Err(e) if e==ENOENT=>world.marker==prepare::Marker::Missing,
+                _=>true,
+            };
+
+        proof fn entry_observed(&self,before:&Self,world:DirectoryFacts,key:usize,target:Target,
+                name:Seq<u8>,reply:Result<Stat,i32>)
+            requires listing_status_scope(before,world,key,target), native_path_status::unchanged(before,self),
+                native_path_status::entry_observed(target,before.linked(),world.cursor as i32,world.root,name,
+                    status_receipts(self).skip(status_receipts(before).len() as int),reply),
+            ensures reply matches Ok(stat) ==> name!=world.context.marker_name && world.contents.contains_key(name) ==>
+                (stat.mode & 0o170000==0o040000)==world.contents[name].directory;
+    }
+
     spec fn marker_stat(info:Stat)->prepare::MarkerFile {
         prepare::MarkerFile{regular:info.mode & 0o170000 == 0o100000,uid:info.uid,links:info.links,size:info.size}
     }
@@ -173,14 +196,39 @@ verus! {
     {
         include!(concat!(env!("RUST_SCRATCH"),"/marker_file.rs"))
     }
-    fn inspect<K:EntryStatus>(io:&mut K,root:&[u8],name:&[u8])->(r:Result<Option<prepare::MarkerFile>,i32>)
-        requires prepare::component(name@), root@==old(io).world().root, name@==old(io).world().context.marker_name,
-        ensures native_readdir::same_buffer(*old(io),*final(io)), final(io).sample().0==Location::Entry(root@,name@), final(io).world()==old(io).world(),
-            match (final(io).sample().1,r) {
-                (Ok(s),Ok(Some(m))) => m==marker_stat(s),
-                (Err(e),Ok(None))=>e==ENOENT, (Err(e),Err(reported))=>reported==e && e!=ENOENT, _=>false,
+    fn marker_status<K:ListingStatus>(io:&mut K,target:Target,root:&[u8],name:&[u8],
+            Ghost(world):Ghost<DirectoryFacts>,Ghost(key):Ghost<usize>)->(r:Result<Stat,i32>)
+        requires listing_status_scope(old(io),world,key,target), !root@.contains(0u8),
+            root@==world.root, name@==world.context.marker_name, prepare::component(name@),
+        ensures native_path_status::unchanged(old(io),final(io)),
+            native_path_status::observed(target,old(io).linked(),prefix(root@)+name@,
+                status_receipts(final(io)).skip(status_receipts(old(io)).len() as int),r),
+            match r {
+                Ok(stat)=>prepare::classification(Some(marker_stat(stat)),world.context.owner)==world.marker,
+                Err(e) if e==ENOENT=>world.marker==prepare::Marker::Missing,
+                _=>true,
             },
-            r matches Ok(m) ==> prepare::classification(m,old(io).world().context.owner)==old(io).world().marker,
+    {
+        let ghost before=*io;
+        let path=native_path_status::joined(root,name);
+        let r=native_path_status::lstat(io,target,&path);
+        proof {io.marker_observed(&before,world,key,target,r);}
+        r
+    }
+
+    fn inspect<K:ListingStatus>(io:&mut K,target:Target,root:&[u8],name:&[u8],
+            Ghost(world):Ghost<DirectoryFacts>,Ghost(key):Ghost<usize>)->(r:Result<Option<prepare::MarkerFile>,i32>)
+        requires listing_status_scope(old(io),world,key,target), !root@.contains(0u8),
+            root@==world.root, name@==world.context.marker_name, prepare::component(name@),
+        ensures native_path_status::unchanged(old(io),final(io)),
+            exists|reply:Result<Stat,i32>| #[trigger] native_path_status::observed(target,old(io).linked(),prefix(root@)+name@,
+                status_receipts(final(io)).skip(status_receipts(old(io)).len() as int),reply) && match (reply,r) {
+                    (Ok(s),Ok(Some(m)))=>m==marker_stat(s),
+                    (Err(e),Ok(None))=>e==ENOENT,
+                    (Err(e),Err(reported))=>reported==e && e!=ENOENT,
+                    _=>false,
+                },
+            r matches Ok(m) ==> prepare::classification(m,world.context.owner)==world.marker,
     {
         include!(concat!(env!("RUST_SCRATCH"),"/inspect.rs"))
     }
@@ -308,8 +356,8 @@ verus! {
         }
     }
 
-    trait ReadDirectory: traversal::Branch {
-        type ListingStream:Stream+EntryStatus+Mutate;
+    trait ReadDirectory: traversal::Branch + ListingStatus {
+        type ListingStream:Stream+Mutate;
         // The retained procfs link resolves to its current inode at open.
         // Success gives a fresh close-on-exec description of that inode.
         fn open_slot(&mut self,request:DirectoryOpen,path:&[u8],Ghost(scope):Ghost<ProcDirectory>)->(raw:i64)
@@ -680,16 +728,39 @@ verus! {
     const DT_SOCK:u32=include!(concat!(env!("RUST_SCRATCH"),"/DT_SOCK.rs"));
     const S_IFSOCK:u32=include!(concat!(env!("RUST_SCRATCH"),"/S_IFSOCK.rs"));
     spec fn known(kind:u32)->bool {kind==DT_FIFO || kind==DT_CHR || kind==DT_DIR || kind==DT_BLK || kind==DT_REG || kind==DT_LNK || kind==DT_SOCK}
-    fn file_type<K:EntryStatus>(io:&mut K,entry:&Key)->(r:Result<u32,i32>)
-        requires prepare::component(entry.name@), entry.root@==old(io).world().root,
-        ensures native_readdir::same_buffer(*old(io),*final(io)), if known(entry.dtype) {*final(io)==*old(io) && r is Ok &&
+    fn entry_status<K:ReadDirectory>(io:&mut K,stream:&K::ListingStream,target:Target,entry:&Key)
+        ->(r:Result<Stat,i32>)
+        requires listing_status_scope(old(io),stream.world(),stream.key(),target), !entry.root@.contains(0u8),
+            entry.root@==stream.world().root, prepare::component(entry.name@),
+        ensures native_path_status::unchanged(old(io),final(io)),
+            native_path_status::entry_observed(target,old(io).linked(),stream.world().cursor as i32,entry.root@,entry.name@,
+                status_receipts(final(io)).skip(status_receipts(old(io)).len() as int),r),
+            r matches Ok(stat) ==> entry.name@!=stream.world().context.marker_name &&
+                stream.world().contents.contains_key(entry.name@) ==>
+                (stat.mode & 0o170000==0o040000)==stream.world().contents[entry.name@].directory,
+    {
+        let ghost before=*io;
+        let handle=stream.handle();
+        let r=native_path_status::entry(io,target,handle,&entry.root,&entry.name);
+        proof {io.entry_observed(&before,stream.world(),handle,target,entry.name@,r);}
+        r
+    }
+
+    fn file_type<K:ReadDirectory>(io:&mut K,stream:&K::ListingStream,target:Target,entry:&Key)->(r:Result<u32,i32>)
+        requires listing_status_scope(old(io),stream.world(),stream.key(),target), !entry.root@.contains(0u8),
+            entry.root@==stream.world().root, prepare::component(entry.name@),
+        ensures native_path_status::unchanged(old(io),final(io)),
+            if known(entry.dtype) {*final(io)==*old(io) && r is Ok &&
                 (r->Ok_0 & 0o170000 == 0o040000) == (entry.dtype==DT_DIR)}
-            else { final(io).world()==old(io).world() && final(io).sample().0==Location::Entry(entry.root@,entry.name@) && r==match final(io).sample().1 {
-                Ok(s)=>Ok(s.mode),Err(e)=>Err(e)
-            } && (r matches Ok(m) ==> old(io).world().contents.contains_key(entry.name@) &&
-                entry.name@!=old(io).world().context.marker_name ==>
-                    (m & 0o170000==0o040000)==old(io).world().contents[entry.name@].directory)
+            else {
+                exists|reply:Result<Stat,i32>| #[trigger] native_path_status::entry_observed(target,old(io).linked(),
+                    stream.world().cursor as i32,entry.root@,entry.name@,status_receipts(final(io)).skip(status_receipts(old(io)).len() as int),reply)
+                    && r==match reply {Ok(s)=>Ok(s.mode),Err(e)=>Err(e)}
             },
+            r matches Ok(m) ==> stream.world().contents.contains_key(entry.name@) &&
+                entry.name@!=stream.world().context.marker_name &&
+                (known(entry.dtype) ==> (entry.dtype==DT_DIR)==stream.world().contents[entry.name@].directory)
+                ==> (m & 0o170000==0o040000)==stream.world().contents[entry.name@].directory,
     {
         proof {
             assert(S_IFDIR & 0o170000u32 == 0o040000u32) by(compute);
@@ -699,16 +770,15 @@ verus! {
         }
         include!(concat!(env!("RUST_SCRATCH"),"/file_type.rs"))
     }
-    fn is_directory<K:EntryStatus>(io:&mut K,entry:&Key)->(r:Result<bool,i32>)
-        requires prepare::component(entry.name@), entry.root@==old(io).world().root,
-        ensures native_readdir::same_buffer(*old(io),*final(io)), if known(entry.dtype) {r==Ok(entry.dtype==DT_DIR) && *final(io)==*old(io)}
-            else { final(io).world()==old(io).world() && final(io).sample().0==Location::Entry(entry.root@,entry.name@) && r==match final(io).sample().1 {
-                Ok(s)=>Ok(s.mode & 0o170000 == 0o040000),Err(e)=>Err(e)
-            }},
-            r matches Ok(directory) ==> old(io).world().contents.contains_key(entry.name@) &&
-                entry.name@!=old(io).world().context.marker_name &&
-                (known(entry.dtype) ==> (entry.dtype==DT_DIR)==old(io).world().contents[entry.name@].directory)
-                ==> directory==old(io).world().contents[entry.name@].directory,
+    fn is_directory<K:ReadDirectory>(io:&mut K,stream:&K::ListingStream,target:Target,entry:&Key)->(r:Result<bool,i32>)
+        requires listing_status_scope(old(io),stream.world(),stream.key(),target), !entry.root@.contains(0u8),
+            entry.root@==stream.world().root, prepare::component(entry.name@),
+        ensures native_path_status::unchanged(old(io),final(io)),
+            known(entry.dtype) ==> r==Ok(entry.dtype==DT_DIR) && *final(io)==*old(io),
+            r matches Ok(directory) ==> stream.world().contents.contains_key(entry.name@) &&
+                entry.name@!=stream.world().context.marker_name &&
+                (known(entry.dtype) ==> (entry.dtype==DT_DIR)==stream.world().contents[entry.name@].directory)
+                ==> directory==stream.world().contents[entry.name@].directory,
     {
         include!(concat!(env!("RUST_SCRATCH"),"/is_directory.rs"))
     }
@@ -1029,7 +1099,7 @@ verus! {
             let world=self.entries.world();
             &&& self.actor matches Some(io)
             &&& io.returning_context() && io.frame().listing.opened is None
-            &&& io.frame().listing.stream==Some((world.cursor,self.entries.key(),self.entries.libc()))
+            &&& listing_status_scope(&io,world,self.entries.key(),self.entries.libc())
             &&& self.entries.key()!=0 && world.cursor<=i32::MAX && io.slots().contains_key(world.cursor)
             &&& io.allocations().contains_pair(self.entries.key(),world.cursor as i32)
             &&& native_directory::descriptors(io.slots().remove(world.cursor))==self.table@
@@ -1054,7 +1124,10 @@ verus! {
         closed spec fn cursor(&self)->Self::Cursor {(self.entries.world().cursor,self.entries.key(),self.entries.libc(),self.table@)}
 
         fn inspect(&mut self,name:&[u8])->Result<Option<prepare::MarkerFile>,Error> {
-            let answer=match inspect(&mut self.entries,&self.directory,name) {
+            proof {descriptor_spelling_without_nul(self.directory@,self.slot@);}
+            let (_,_,_,target)=self.entries.position();
+            let answer=match inspect(self.actor.as_mut().unwrap(),target,&self.directory,name,
+                    Ghost(self.entries.world()),Ghost(self.entries.key())) {
                 Ok(marker)=>Ok(marker),Err(e)=>Err(Error::Os(e)),
             };
             proof {self.failed=Ghost(answer.err());}
@@ -1079,7 +1152,9 @@ verus! {
         }
 
         fn is_directory(&mut self,key:&CursorKey)->Result<bool,Error> {
-            let answer=match is_directory(&mut self.entries,&key.raw) {
+            proof {descriptor_spelling_without_nul(key.raw.root@,self.slot@);}
+            let (_,_,_,target)=self.entries.position();
+            let answer=match is_directory(self.actor.as_mut().unwrap(),&self.entries,target,&key.raw) {
                 Ok(directory)=>Ok(directory),Err(e)=>Err(Error::Os(e)),
             };
             proof {self.failed=Ghost(answer.err());}

@@ -223,7 +223,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   {
     echo '{'
     body '^    fn inspect[(]' '^    }$' | sed \
-      -e ':a;N;$!ba;s/self\n *\.directory\n *\.join(OsStr::from_bytes(marker))\n *\.symlink_metadata()/io.lstat_entry(root,name)/' \
+      -e ':a;N;$!ba;s/self\n *\.directory\n *\.join(OsStr::from_bytes(marker))\n *\.symlink_metadata()/marker_status(io,target,root,name,verus_exec_expr!(Ghost(world)),verus_exec_expr!(Ghost(key)))/' \
       -e 's/info.is_file()/info.mode \& 0o170000 == 0o100000/g; s/info.uid()/info.uid/g; s/info.nlink()/info.links/g; s/info.len()/info.size/g' \
       -e 's/e.kind() == io::ErrorKind::NotFound/e == ENOENT/g'
     echo '}'
@@ -290,7 +290,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   {
     sed -n '1090,1099p' sys/fs/unix.rs | sed -e 's/self.entry.d_type/entry.dtype/' \
       -e 's/Ok(FileType { mode: libc::S_IF\([A-Z]*\) })/Ok(S_IF\1)/' -e 's/libc::DT_/DT_/g' \
-      -e 's/self.metadata().map(|m| m.file_type())/io.lstat_entry(\&entry.root,\&entry.name).map(stat_mode)/'
+      -e 's/self.metadata().map(|m| m.file_type())/entry_status(io,stream,target,entry).map(stat_mode)/'
   } > "$out/file_type.rs"
   for kind in FIFO CHR DIR BLK REG LNK SOCK; do
     sed -n "s/^pub const DT_$kind: u32 = \([0-9]*\);$/\1/p" "$abi/general.rs" > "$out/DT_$kind.rs"
@@ -300,7 +300,7 @@ runCommand "rust-linux-scratch-lease" { } ''
     sed -n "s/^pub const $mode_flag: u32 = \([0-9]*\);$/\1/p" "$abi/general.rs" > "$out/$mode_flag.rs"
     test -s "$out/$mode_flag.rs"
   done
-  body '^    fn is_directory[(]' '^    }$' | sed 's/entry.file_type()?.is_dir()/file_type(io,entry)? \& 0o170000 == S_IFDIR/' > "$out/is_directory.rs"
+  body '^    fn is_directory[(]' '^    }$' | sed 's/entry.file_type()?.is_dir()/file_type(io,stream,target,entry)? \& 0o170000 == S_IFDIR/' > "$out/is_directory.rs"
   {
     echo '{'
     body '^    fn remove[(]' '^    }$' | sed 's/fs::remove_dir_all(entry.path())/io.remove_tree(\&entry_path(\&entry),verus_exec_expr!(Ghost(entry.name@)))/;s/fs::remove_file(entry.path())/io.unlink(\&entry_path(\&entry),verus_exec_expr!(Ghost(entry.name@)))/'
