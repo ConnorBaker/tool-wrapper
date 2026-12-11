@@ -308,13 +308,20 @@ publication. The producer completion adapter refines the actual
 `OutputCompletion::discard` call at both rejection branches of the shared gate.
 Its staged owner uses the same named cleanup driver before the caller's editor
 destructor. The gate's returning report identifies the discarded callback
-and the exact cleanup receipt. The adapter assumes the supplied cleanup
-actor describes the physical state at that discard and the caller's
-editor destructor follows its own contract. The remaining joins connect
-that actor to reservation, construction and supervision and link it
-at the producer's other exits.
-The publication and traversal proofs retain their existing raw
-projections at the seam. [Same-actor cleanup](../proof/public_publication.rs)
+and the exact cleanup receipt. The native completion proof feeds the
+same physical actor into both branches of the source-linked producer
+projection. On rejection, the original supervision report reaches
+`ProducerReturned`, the publication trace stays empty, and closing the
+staging owner precedes the uncalled editor's destructor. On authorization,
+publication starts with the same native syscall prefix and sampled slot
+tables, and the exact retained owner closes after publication descriptors
+retire. Cleanup status comes from that close in both branches. The producer
+projection depends on the actor and report supplied at completion entry
+and the caller's editor contract. Joining that entry to native supervision,
+reservation, and command construction, including a returning builder error,
+remains open. Replacing the declined producer report with an invalid-path
+error fails the native completion theorem and the reservation result law
+after authenticating the changed shipping source. [Same-actor cleanup](../proof/public_publication.rs)
 · [Exact lookup and drop](../proof/native_reservation.rs)
 Inverting the source-extracted destructor's cleanup flag fails the
 independent enabled and disabled cleanup obligations.
