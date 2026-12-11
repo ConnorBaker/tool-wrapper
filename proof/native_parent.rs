@@ -7,6 +7,8 @@ use crate::launch::{self, Parent, Report, Stage, State};
 use crate::native_child;
 use crate::native_delivery::{self as delivery, Architecture, Libc, ProcessId};
 use crate::native_wait::Error;
+#[cfg(pinned_response)]
+use crate::publication::Publication;
 use crate::reap;
 use crate::signals::{self, SignalIo};
 use crate::staged::Duplicate;
@@ -17,8 +19,6 @@ use crate::{
     artifact_exact_write, command_drop, launch_channel, response_stage, supervised_command,
 };
 use crate::{fork_mask, native_group, native_signals};
-#[cfg(pinned_response)]
-use crate::publication::Publication;
 #[cfg(pinned_response)]
 use supervised_command::{Child, Effect, HookBatch};
 
