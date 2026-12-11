@@ -160,7 +160,7 @@ proof_trait! {
             spec fn phase(&self) -> Phase<Self::Mask, Self::Child, Self::Error>;
             // Effective mask bits, as interpreted by the calling thread's ABI.
             spec fn members(mask: Self::Mask) -> ISet<i32>;
-            spec fn mask_change(&self) -> Option<MaskChange>;
+            spec fn mask_effect(event:Self::Event) -> Option<MaskChange>;
             spec fn child_observation(&self) -> (Mask, KernelAction);
         }
 
@@ -180,6 +180,8 @@ proof_trait! {
             },
                 result is Ok ==> final(self).child_observation().0.members() =~=
                     old(self).child_observation().0.members().union(Self::members(*watched)),
+                result is Ok ==> (Self::mask_effect(final(self).observations().last()) matches Some(change)
+                    && change.after == final(self).child_observation().0.members()),
         }
 
         fn default_child(&mut self) -> (result: Result<Self::Child, Self::Error>) {
@@ -215,8 +217,8 @@ proof_trait! {
                 final(self).observations().len() == old(self).observations().len() + 1,
                 final(self).starting_phase() == old(self).starting_phase(),
                 Self::replay(old(self).starting_phase(),old(self).observations()) == old(self).phase(),
-                final(self).mask_change() matches Some(change) ==> change.after == Self::members(*mask),
-                final(self).mask_change() is Some <==> result is Ok,
+                Self::mask_effect(final(self).observations().last()) matches Some(change) ==> change.after == Self::members(*mask),
+                Self::mask_effect(final(self).observations().last()) is Some <==> result is Ok,
                 final(self).phase() == match old(self).phase() {
                 Phase::SetupFailed(saved, error) => Phase::RollbackAttempted(saved, error, result),
                 Phase::ChildRestoreAttempted(mask, saved, child) => Phase::RestoreAttempted(mask, saved, child, result),
@@ -244,6 +246,15 @@ verus! {
         assert(after.observations().take(before.observations().len() as int) =~= before.observations());
     }
 
+    pub(super) open spec fn ready_mask<S: SignalIo>(io:&S, cut:int) -> Option<ISet<i32>> {
+        if 2 <= cut <= io.observations().len() {
+            match S::mask_effect(io.observations()[cut-2]) {
+                Some(effect) => Some(effect.after),
+                None => None,
+            }
+        } else { None }
+    }
+
     pub(super) open spec fn restoration<M, A, E>(phase: Phase<M,A,E>, mask: M, action: A) -> Option<SignalRestoration<E>> {
         match phase {
             Phase::RestoreAttempted(m, a, disposition, mask_result) if m == mask && a == action =>
@@ -260,7 +271,7 @@ verus! {
             _ => None,
         };
         &&& result is Some
-        &&& match io.mask_change() {
+        &&& match S::mask_effect(io.observations().last()) {
             None => result->Some_0 is Err,
             Some(change) => result->Some_0 is Ok && change.after == set &&
                 forall|signal: i32| #[trigger] newly_eligible(change).contains(signal) ==
@@ -278,7 +289,8 @@ type SetupResult<M, A, E> = Result<(M, A), (E, SignalRestoration<E>)>;
             && final(io).child_observation().0.members() =~=
                 old(io).child_observation().0.members().union(S::members(*watched))
             && final(io).child_observation().1.handler == 0
-            && final(io).child_observation().1.flags & 3u64 == 0,
+            && final(io).child_observation().1.flags & 3u64 == 0
+            && ready_mask(final(io),final(io).observations().len() as int) == Some(final(io).child_observation().0.members()),
         Err((error, SignalRestoration::Unchanged)) => extended(old(io),final(io),1)
             && final(io).phase() == Phase::BlockFailed(error),
         Err((error, SignalRestoration::Rollback { mask })) =>
@@ -298,7 +310,11 @@ pub(super) fn block<S: SignalIo>(
     };
     proof_decl! { let ghost blocked = *io; }
     let installed = io.default_child();
-    proof! { chain(old(io),&blocked,io,1,1); }
+    proof! {
+        chain(old(io),&blocked,io,1,1);
+        let end = io.observations().len() as int;
+        assert(io.observations()[end-2] == blocked.observations().last());
+    }
     match installed {
         Ok(child) => Ok((mask, child)),
         Err(error) => {

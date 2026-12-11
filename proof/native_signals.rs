@@ -321,8 +321,8 @@ impl<K: Linux> SignalIo for LinuxSignalIo<K> {
     closed spec fn phase(&self) -> Stage { replay(self.start@, self.kernel.calls()) }
     closed spec fn members(mask: Mask) -> ISet<i32> { effective(mask.members(),K::musl()) }
     closed spec fn child_observation(&self) -> (Mask, KernelAction) { self.kernel.child_observation() }
-    closed spec fn mask_change(&self) -> Option<MaskChange> {
-        match self.kernel.calls().last().result {
+    closed spec fn mask_effect(event: Call) -> Option<MaskChange> {
+        match event.result {
             Ok(Effect::Mask(change, _)) => Some(change),
             _ => None,
         }
@@ -365,6 +365,8 @@ fn block<K: Linux>(kernel: &mut K, watched: &Mask) -> (r: Result<Mask, io::Error
         ({
             let call = final(kernel).calls().last();
             call.request == Request::Mask(SIG_BLOCK, *watched, true) && r == returned_mask(call)
+                && (r is Ok ==> (call.result matches Ok(Effect::Mask(change,_))
+                    && change.after == final(kernel).child_observation().0.members()))
         }),
 { include!(concat!(env!("NATIVE_SIGNALS"), "/block.rs")) }
 
