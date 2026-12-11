@@ -26,6 +26,20 @@ runCommand "linux-launch-group" { } ''
     } > "$out/$1.rs"
   }
   for method in open_tty process_group foreground_group terminal_stream; do group_body "$method"; done
+  grep -Fxq '            .read(true)' "$out/open_tty.rs"
+  grep -Fxq '            .custom_flags(O_NOCTTY)' "$out/open_tty.rs"
+  grep -Fxq '            .open("/dev/tty")' "$out/open_tty.rs"
+  sed 's/\&self.0/io/g' "$out/terminal_stream.rs" > "$out/observe-stream.rs"
+  {
+    echo '{'
+    sed -n '/^pub(super) fn choose</,/^}/p' ${../src/process/group.rs} | sed '1d;$d' | sed \
+      -e 's/let Some(tty) = io.open_tty() else {/let acquired = acquire(io,"\/dev\/tty",O_NOCTTY); let Ok(tty) = acquired else { proof! { scope(\&before,io,io,acquired); }/' \
+      -e 's/io.process_group()/getpgrp(io)/' \
+      -e '/if pgid <= 0 {/a\        release_terminal(io,tty,verus_exec_expr!(Ghost(before)));' \
+      -e 's/io.foreground_group(tty)/probe_terminal(io,tty,verus_exec_expr!(Ghost(before)))/' \
+      -e 's/io.terminal_stream(/probe_stream(io,/g'
+    echo '}'
+  } > "$out/observe-choice.rs"
 
   {
     echo '{'
@@ -87,6 +101,8 @@ runCommand "linux-launch-group" { } ''
     sed -n '1241s/.*open64(path.as_ptr(), flags, opts.mode as c_int).*/opts.kernel.open(path, flags)/p' sys/fs/unix.rs
     echo '}'
   } > "$out/open.rs"
+  sed 's/let custom_flags = opts.custom_flags;/ /; s/opts.custom_flags/custom_flags/g; s/opts.kernel.open/io.open_terminal/' \
+    "$out/open.rs" > "$out/observe-open.rs"
   grep -Fxq '            (true, false, false) => Ok(libc::O_RDONLY),' sys/fs/unix.rs
   grep -Fxq '        self.0.read(read);' fs.rs
   grep -Fxq '        self.as_inner_mut().custom_flags(flags);' os/unix/fs.rs
@@ -104,6 +120,7 @@ runCommand "linux-launch-group" { } ''
   31b5cb3f0bb0674a07beb67026a23520d061217b034f40ccaa53c06ddff58336  src/pid.rs
   HASHES
   test "$(sed -n '73p' src/termios/tc.rs)" = '    backend::termios::syscalls::tcgetpgrp(fd.as_fd())'
+  test "$(sed -n '72p;74p' src/termios/tc.rs | paste -sd ' ')" = 'pub fn tcgetpgrp<Fd: AsFd>(fd: Fd) -> io::Result<Pid> { }'
   test "$(sed -n '86p' src/pid.rs)" = '        self.0.get()'
   test "$(sed -n '62p' src/pid.rs)" = '        Self(NonZeroI32::new_unchecked(raw))'
   {
@@ -126,7 +143,7 @@ runCommand "linux-launch-group" { } ''
     "$abi/general.rs" "$abi/ioctl.rs" > "$out/constants.rs"
   sed -n 's/^pub const EOPNOTSUPP: u32 = \(.*\);/const OPNOTSUPP: i32 = \1;/p' "$abi/errno.rs" >> "$out/constants.rs"
   sed -n 's/^pub const EINVAL: u32 = \(.*\);/pub(super) const EINVAL: i32 = \1;/p' "$abi/errno.rs" >> "$out/constants.rs"
-  for file in open_tty process_group foreground_group terminal_stream configure choose set-group child streams open pgrp ioctl constants; do
+  for file in open_tty process_group foreground_group terminal_stream configure choose set-group child streams open pgrp ioctl constants observe-choice observe-open observe-stream; do
     test -s "$out/$file.rs"
   done
 ''

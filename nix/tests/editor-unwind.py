@@ -415,6 +415,43 @@ def reservation_forwarding(mir):
     assert output.blocks[re.search(RETURN, delegate)[1]] == (False, ["return;"]), output.name
 
 
+def terminal_retirement(mir, abort):
+    choice = Body(mir, r"^choose\(_1: &T\) -> process::group::Group$")
+    owner = unique(re.findall(r"debug tty => (_\d+);", choice.body), "terminal owner")
+    group = choice.call(r"<T as Terminal>::process_group\(")
+    retire = choice.call(rf"^drop\({owner}\)")
+    observe = choice.call(r"<T as Terminal>::foreground_group\(")
+    _, (*moves, call) = choice.blocks[observe]
+    moved = unique(
+        (move[1] for line in moves if (move := re.fullmatch(rf"(_\d+) = move {owner};", line))),
+        "terminal owner passed by value",
+    )
+    assert re.search(rf"::foreground_group\(copy _1, move {moved}\) ->", call), call
+    call = choice.blocks[group][1][-1]
+    pgid = re.fullmatch(r"(_\d+) = <T as Terminal>::process_group\(copy _1\) -> .*", call)
+    assert pgid, call
+    decision = re.search(RETURN, call)[1]
+    _, (compare, branch) = choice.blocks[decision]
+    positive = re.fullmatch(rf"(_\d+) = Le\(copy {pgid[1]}, const 0_i32\);", compare)
+    assert positive and branch == f"switchInt(move {positive[1]}) -> [0: {observe}, otherwise: {retire}];"
+    assert choice.blocks[retire][1][0] == "_0 = process::group::Group::ChildLed;"
+    choice.check_unwind(group, abort, (owner,))
+    choice.check_unwind(observe, abort, ())
+    streams = [block for block, (cleanup, lines) in choice.blocks.items()
+               if not cleanup and "::terminal_stream(" in lines[-1]]
+    assert len(streams) == 3
+    for stream in streams:
+        assert list(choice.at(stream, ("::foreground_group(",), (f"drop({owner})",)))
+
+    # The pinned wrapper consumes the File in rustix, before converting the
+    # result to an Option. rustix borrows only inside that owning callee.
+    foreground = Body(mir, r"::foreground_group\(_1: &LinuxLaunch, _2: std::fs::File\)")
+    tcgetpgrp = foreground.call(r"rustix::termios::tcgetpgrp::<std::fs::File>")
+    assert re.search(r"tcgetpgrp::<std::fs::File>\((?:move|copy) _2\)", foreground.blocks[tcgetpgrp][1][-1])
+    option = foreground.call(r"Result::<rustix::process::Pid, Errno>::ok\(")
+    assert list(foreground.at(option, ("tcgetpgrp::<std::fs::File>",)))
+
+
 def check(path, abort):
     mir = re.findall(r"^fn ([^\n]+) \{\n(.*?)^}", path.read_text(), re.M | re.S)
     reservation = Body(mir, r"^reservation::produce\(")
@@ -426,6 +463,7 @@ def check(path, abort):
     )
     reservation_failure(reservation, reserve_block, returned, abort)
     reservation_forwarding(mir)
+    terminal_retirement(mir, abort)
 
     build = reservation.call(r"Builder<<A as Reservation>::Path>>::command\(")
     _, (*statements, call) = reservation.blocks[build]
@@ -539,7 +577,7 @@ def check(path, abort):
     ):
         boundary(mir, abort, signature, call, drops, file=drops == ("file",))
     publication_retirement(mir)
-    print(f"{path.name}: reservation failure, builder and editor unwind, and publication retirement satisfy the cleanup laws")
+    print(f"{path.name}: terminal retirement, reservation failure, builder and editor unwind, and publication retirement satisfy the cleanup laws")
 
 
 def check_descriptor_drop(rust_source):

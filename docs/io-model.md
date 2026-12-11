@@ -1399,8 +1399,16 @@ close-on-exec and no-controlling-terminal flags. The foreground probe
 uses the opened descriptor. The standard-stream probes use Rust's
 descriptors 2, 0 and 1. The pinned rustix `TIOCGPGRP` adapter accepts
 a positive returned group, treats zero as unsupported, and turns failures
-into absent observations at the selection boundary. One decision supplies
-the command's group argument and the supervision policy. Rust stores that
+into absent observations at the selection boundary. The terminal scope
+preserves every prior descriptor observation. A failed open leaves the
+table unchanged. A successful open adds the lowest free slot and retires
+that exact owner once, even when the local group is zero or the foreground
+probe fails. The standard-stream probes see the restored table. A
+returning close error is ignored under Linux's slot-retirement semantics.
+The open cut relies on the pinned std and libc adapter to supply the
+recorded requests, truthful allocation and finite interruptions. The
+scope assumes no concurrent close or reuse of the owned slot. One
+decision supplies the command's group argument and the supervision policy. Rust stores that
 argument in the command and, if the fork child reaches the group step,
 attempts `setpgid(0, argument)`. A successful call joins the selected
 group or creates the child-led group whose number is the child's PID.
