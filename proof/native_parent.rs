@@ -176,12 +176,12 @@ impl<K: ForkTimeline> Parent for LinuxLaunch<K> {
         &mut self, child: Self::Child, _signals: &impl SignalIo<Mask=Mask,Child=Action,Error=Error>,
     ) -> Option<UnrestoredStop<Error>> {
         let ghost state = child.state();
-        let ghost wait = child.terminal_attempt();
+        let ghost chronology = child.chronology();
         let handle = child.into_handle();
         proof { handle.output_peers(self.pipes.kernel.table()); }
         let stop = native_child::stop_error(release_child(&mut self.pipes.kernel,handle));
         self.stage = Ghost(Stage::Spawned(state.admission,self.stage@->Spawned_1,
-            Some(launch::Finished { completed: reap::completed::<Self::Child>(state.phase)->Some_0, stop, wait })));
+            Some(launch::Finished { completed: reap::completed::<Self::Child>(state.phase)->Some_0, stop, chronology })));
         stop
     }
 

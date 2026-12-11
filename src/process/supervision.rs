@@ -169,6 +169,20 @@ verus! {
         }
     }
 
+    pub(super) open spec fn completed_attempt<E>(completed: reap::Completed<E>,
+        chronology: Seq<wake::Observation>,
+    ) -> Option<crate::native_wait::Attempt> {
+        match completed {
+            Ok(_) | Err((_,ChildCleanup::Reaped(_))) if chronology.len() > 0 => {
+                match chronology.last() {
+                    wake::Observation::Wait(attempt) => Some(attempt),
+                    _ => None,
+                }
+            },
+            _ => None,
+        }
+    }
+
     pub(super) open spec fn wait_receipt<S,E>(state: Observations<S,E>,
         receipt: Option<crate::native_wait::Attempt>) -> bool {
         match state.phase {
@@ -534,6 +548,7 @@ pub(super) fn supervise<S: DirectChild>(
     ensures final(child).consistent(), wake::advances(old(child).schedule(), final(child).schedule()),
         reap::completed::<S>(final(child).state().phase) == Some(r),
         wait_receipt(final(child).state(),final(child).terminal_attempt()),
+        completed_wait(final(child).state().admission,r,completed_attempt(r,final(child).chronology())),
         final(child).terminal_attempt() matches Some(attempt) ==>
             final(child).chronology().len() > 0 && final(child).chronology().last() == wake::Observation::Wait(attempt),
         final(child).state().admission == old(child).state().admission,

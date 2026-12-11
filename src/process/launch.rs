@@ -175,7 +175,7 @@ verus! {
     pub(super) struct Finished<E> {
         pub(super) completed: reap::Completed<E>,
         pub(super) stop: Option<UnrestoredStop<E>>,
-        pub(super) wait: Option<crate::native_wait::Attempt>,
+        pub(super) chronology: Seq<crate::wake::Observation>,
     }
 
     pub(super) enum Stage<M,E> {
@@ -203,11 +203,11 @@ verus! {
             Stage::Initial => report.outcome is SetupFailed,
             Stage::Configured(_) => report.outcome is LaunchFailed && report.restoration is Attempted,
             Stage::Failed(error) => report.outcome == CommandResult::LaunchFailed(error) && report.restoration is Attempted,
-            Stage::Spawned(admission, mask, Some(Finished { completed, stop, wait })) => {
+            Stage::Spawned(admission, mask, Some(Finished { completed, stop, chronology })) => {
                 &&& mask == watched && report.restoration is Attempted
                 &&& admission.pid > 0
                 &&& report.outcome == command_result(completed, stop)
-                &&& supervision::completed_wait(admission,completed,wait)
+                &&& supervision::completed_wait(admission,completed,supervision::completed_attempt(completed,chronology))
                 &&& match completed {
                     Ok(status) => admission.pipes() == (false,false) && stop is None
                         && super::child::decoded(status.0) == Some(super::child::Child::Exited(status)),
@@ -363,7 +363,10 @@ proof_trait! {
                 old(self).state().saved matches Some(setup) && signals.phase() == signals::Phase::Ready(setup.saved().1,setup.saved().2),
                 old(self).holds(child.state().admission), child.consistent(),
                 reap::completed::<Self::Child>(child.state().phase) is Some,
-                supervision::wait_receipt(child.state(),child.terminal_attempt()),
+                supervision::completed_wait(child.state().admission,
+                    reap::completed::<Self::Child>(child.state().phase)->Some_0,
+                    supervision::completed_attempt(reap::completed::<Self::Child>(child.state().phase)->Some_0,
+                        child.chronology())),
             ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
                 r == child.state().unrestored_stop, final(self).invoked() == old(self).invoked(),
                 final(self).inherited() == old(self).inherited(),
@@ -371,7 +374,7 @@ proof_trait! {
                 final(self).state() == (State {
                 stage: Stage::Spawned(child.state().admission, old(self).state().stage->Spawned_1,
                     Some(Finished { completed: reap::completed::<Self::Child>(child.state().phase)->Some_0,
-                        stop: r, wait: child.terminal_attempt() })),
+                        stop: r, chronology: child.chronology() })),
                 ..old(self).state()
             }),
         }
@@ -446,6 +449,7 @@ verus! {
         signals::extended(old(signals),final(signals),signal_steps(r.restoration)),
         group_report(&old(io).actor(),&final(io).actor(),final(io).state().stage,final(command).invocation().1),
 ))]
+#[cfg_attr(verus_keep_ghost, verifier::rlimit(30))]
 pub(super) fn run<P, S>(
     io: &mut P,
     command: &mut P::Command,
