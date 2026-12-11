@@ -364,7 +364,7 @@ let
     gnuSrc = pkgs.glibc.src;
   };
   nativeGroup = pkgs.callPackage ./native-group.nix {
-    inherit muslSrc vendor;
+    inherit vendor;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   nativeStop = pkgs.callPackage ./native-stop.nix {

@@ -1,7 +1,7 @@
 //! Refine the launch-group law to Linux terminal observations and Rust's group request.
 
 use crate::group::{self, Group, Stream};
-use crate::native_commit::{self, current_slots, fd_reply, retains};
+use crate::native_commit::{self, Call, Reply, current_slots, fd_reply, retains, unchanged_slots};
 use crate::native_direct_output::close_call;
 use crate::native_fcntl::Target;
 use crate::native_invocation::Running;
@@ -28,17 +28,29 @@ spec fn stream_fd(stream: Stream) -> i32 {
     }
 }
 
-pub(super) trait Linux {
-    spec fn local_group(&self) -> i32;
-    spec fn foreground_group(&self, fd: Probe) -> Result<i32,i32>;
+impl Probe {
+    pub(super) open spec fn slot(self) -> i32 {
+        match self { Probe::Opened(fd) | Probe::Standard(fd) => fd }
+    }
+}
 
-    fn getpgid(&self, pid: i32) -> (r: i32)
-        requires pid == 0,
-        ensures r == self.local_group();
+pub(super) open spec fn tty_ioc(target:Target, fd:i32) -> Call {
+    Call::ForegroundGroup(if target.abi() is Arm { 29 } else { 16 },fd,21519)
+}
 
-    fn ioctl(&self, fd: Probe, request: i32) -> (r: Result<i32,i32>)
-        requires request == 21519,
-        ensures r == self.foreground_group(fd), r matches Ok(pgid) ==> pgid >= 0;
+pub(super) open spec fn fg_reply(answer:Result<i32,i32>) -> Reply {
+    match answer {
+        Ok(group) => Reply::ProcessGroup(group),
+        Err(errno) => Reply::Error(errno),
+    }
+}
+
+pub(super) open spec fn foreground_read<K:Observed>(before:&K, after:&K, fd:i32, result:Result<i32,i32>) -> bool {
+    &&& unchanged_slots(before,after)
+    &&& after.history() == before.history().push((tty_ioc(before.target(),fd),fg_reply(result)))
+    &&& after.target() == before.target()
+    &&& after.checks_ub() == before.checks_ub()
+    &&& after.pipe_history() == before.pipe_history()
 }
 
 pub(super) open spec fn tty_call(target:Target) -> native_commit::Call {
@@ -49,30 +61,39 @@ spec fn tty_acquired<K:DeviceKernel>(before:&K, after:&K, result:Result<i32,i32>
     device_opened(before,after,b"/dev/tty"@,524544,result)
 }
 
-pub(super) trait Observed: Linux + DeviceKernel {}
+pub(super) trait Observed: DeviceKernel + crate::native_getpgrp::Kernel {
+    fn ioctl(&mut self, nr:u32, fd:Probe, request:i32) -> (r:Result<i32,i32>)
+        requires Call::ForegroundGroup(nr,fd.slot(),request) == tty_ioc(old(self).target(),fd.slot()),
+            fd is Opened ==> native_commit::current_slots(old(self)).contains_key(fd.slot() as u32),
+        ensures foreground_read(old(self),final(self),fd.slot(),r),
+            r matches Ok(group) ==> group >= 0;
+}
+
 
 pub(super) open spec fn terminal_scope<K: Observed>(before:&K, after:&K) -> bool {
-    let cut = before.history().len() as int;
     &&& retains(before,after)
     &&& current_slots(after) == current_slots(before)
     &&& after.pipe_history() == before.pipe_history()
-    &&& exists|open:int, result:Result<i32,i32>| {
+    &&& exists|open:int, close:int, result:Result<i32,i32>| terminal_cut(before,after,open,close,result)
+}
+
+pub(super) open spec fn terminal_cut<K:Observed>(before:&K, after:&K, open:int, close:int, result:Result<i32,i32>) -> bool {
+    let cut = before.history().len() as int;
+
         let reply = fd_reply(result);
         let call = tty_call(before.target());
         &&& cut < open <= after.history().len()
         &&& after.history()[open-1] == (call,reply)
         &&& #[trigger] native_commit::finished(tty_call(before.target()),before.history(),after.history().take(open),fd_reply(result))
         &&& match result {
-            Err(_) => after.history().len() == open,
+            Err(_) => close == open,
             Ok(fd) => {
-                let close = after.history().len() as int;
-                &&& close == open + 1 + (if before.target() is Musl { 1int } else { 0int })
-                    + (if before.checks_ub() { 1int } else { 0int })
+                &&& open < close <= after.history().len()
                 &&& native_commit::allocated(current_slots(before),after.slots_at(open),call,reply)
                 &&& after.history()[close-1].0 == close_call(before.target().abi(),fd)
+                &&& after.slots_at(close) == current_slots(before)
             },
         }
-    }
 }
 
 spec fn decoded(sample: Result<i32,i32>) -> Result<i32,i32> {
@@ -89,40 +110,51 @@ spec fn tty_group(sample: Result<i32,i32>) -> Option<i32> {
     }
 }
 
-proof fn scope<K:Observed>(before:&K, opened:&K, after:&K, result:Result<i32,i32>)
+proof fn scope<K:Observed>(before:&K, opened:&K, queried:&K, after:&K, result:Result<i32,i32>)
     requires tty_acquired(before,opened,result),
-        opened.target() == before.target(), opened.checks_ub() == before.checks_ub(),
-        opened.pipe_history() == before.pipe_history(),
-        after.pipe_history() == opened.pipe_history(),
-        match result { Ok(fd) => retired(opened,after,fd), Err(_) => *after == *opened },
+        retains(opened,queried), current_slots(opened) == current_slots(queried),
+        queried.target() == before.target(), queried.checks_ub() == before.checks_ub(),
+        after.pipe_history() == before.pipe_history(),
+        match result { Ok(fd) => retired(queried,after,fd), Err(_) => *after == *opened },
     ensures terminal_scope(before,after),
 {
     let open = device_attempts(before.target(),opened.history(),fd_reply(result)).len() as int;
     if let Ok(fd) = result {
-        native_commit::retain(before,opened,after);
-        assert(after.history().take(open) =~= opened.history().take(open));
-        assert(opened.history().take(open) =~= if before.target() is Musl {
-            opened.history().drop_last()
-        } else { opened.history() });
-        assert(after.slots_at(open) == opened.slots_at(open));
+        native_commit::retain(before,opened,queried);
+        native_commit::retain(opened,queried,after);
+        native_commit::retain(before,queried,after);
+        assert(after.history().take(open) =~= device_attempts(before.target(),opened.history(),fd_reply(result)));
         let slots = current_slots(before);
         assert(slots.insert(fd as u32,current_slots(opened)[fd as u32]).remove(fd as u32) =~= slots);
     } else {
         assert(after.history().take(open) =~= after.history());
     }
-    assert(after.history()[open-1] == (tty_call(before.target()),fd_reply(result)));
+    assert(terminal_cut(before,after,open,after.history().len() as int,result));
 }
 
-fn release_terminal<K:Observed>(io:&mut K, fd:i32, Ghost(before):Ghost<K>)
-    requires tty_acquired(&before,old(io),Ok(fd)),
+proof fn carry_scope<K:Observed>(before:&K, released:&K, after:&K)
+    requires terminal_scope(before,released), retains(released,after),
+        current_slots(released) == current_slots(after), released.pipe_history() == after.pipe_history(),
+    ensures terminal_scope(before,after),
+{
+    native_commit::retain(before,released,after);
+    let (open,close,result) = choose|open:int,close:int,result:Result<i32,i32>|
+        #[trigger] terminal_cut(before,released,open,close,result);
+    assert(after.history().take(open) =~= released.history().take(open));
+    assert(terminal_cut(before,after,open,close,result));
+}
+
+fn release_terminal<K:Observed>(io:&mut K, fd:i32, Ghost(before):Ghost<K>, Ghost(opened):Ghost<K>)
+    requires tty_acquired(&before,&opened,Ok(fd)), retains(&opened,old(io)),
+        current_slots(&opened) == current_slots(old(io)),
         old(io).target() == before.target(), old(io).checks_ub() == before.checks_ub(),
         old(io).pipe_history() == before.pipe_history(),
     ensures terminal_scope(&before,final(io)),
 {
-    let ghost opened = *io;
+    let ghost queried = *io;
     proof { io.descriptor_cut(); }
     native_stdio_guard::close_owned(io,fd);
-    proof { scope(&before,&opened,io,Ok(fd)); }
+    proof { scope(&before,&opened,&queried,io,Ok(fd)); }
 }
 
 pub(super) trait Child: Running {
@@ -157,23 +189,29 @@ fn acquire<K:Observed>(io: &mut K, path: &[u8], custom_flags: i32) -> Result<i32
 }
 
 #[verus_spec(r =>
-    requires tty_acquired(&before@,old(io),Ok(fd)),
+    requires tty_acquired(&before@,&opened@,Ok(fd)), retains(&opened@,old(io)),
+        current_slots(&opened@) == current_slots(old(io)),
         old(io).target() == before@.target(), old(io).checks_ub() == before@.checks_ub(),
         old(io).pipe_history() == before@.pipe_history(),
     ensures terminal_scope(&before@,final(io)),
-        r == tty_group(old(io).foreground_group(Probe::Opened(fd))),
 )]
-fn probe_terminal<K:Observed>(io:&mut K, fd:i32, before:Ghost<K>) -> Option<i32> {
+fn probe_terminal<K:Observed>(io:&mut K, fd:i32, before:Ghost<K>, opened:Ghost<K>) -> Option<i32> {
+    let ghost queried = *io;
     let result = tcgetpgrp(io,Probe::Opened(fd)).ok();
-    release_terminal(io,fd,before);
+    proof! { native_commit::retain(&opened@,&queried,io); }
+    release_terminal(io,fd,before,opened);
     result
 }
 
 #[verus_spec(r =>
-    ensures r == (tty_group(io.foreground_group(Probe::Standard(stream_fd(stream)))) is Some),
+    requires terminal_scope(&before@,old(io)),
+    ensures terminal_scope(&before@,final(io)),
 )]
-fn probe_stream<K:Linux>(io:&K,stream:Stream) -> bool {
-    include!(concat!(env!("NATIVE_GROUP"), "/observe-stream.rs"))
+fn probe_stream<K:Observed>(io:&mut K, stream:Stream, before:Ghost<K>) -> bool {
+    proof_decl! { let ghost released = *io; }
+    let result = include!(concat!(env!("NATIVE_GROUP"), "/observe-stream.rs"));
+    proof! { carry_scope(&before@,&released,io); }
+    result
 }
 
 #[verus_spec(r =>
@@ -184,19 +222,25 @@ pub(super) fn choose_observed<K:Observed>(io:&mut K) -> Group {
     include!(concat!(env!("NATIVE_GROUP"), "/observe-choice.rs"))
 }
 
-#[verus_spec(r => ensures r == io.local_group(),)]
-fn getpgrp<K: Linux>(io: &K) -> i32 {
-    include!(concat!(env!("NATIVE_GROUP"), "/pgrp.rs"))
-}
-
 #[verus_spec(r =>
-    ensures r == decoded(io.foreground_group(fd)),
-        match r {
-            Ok(pgid) => pgid > 0 && tty_group(io.foreground_group(fd)) == Some(pgid),
-            Err(_) => tty_group(io.foreground_group(fd)) is None,
-        },
+    requires fd is Opened ==> current_slots(old(io)).contains_key(fd.slot() as u32),
+    ensures exists|sample:Result<i32,i32>| #[trigger] foreground_read(old(io),final(io),fd.slot(),sample)
+            && r == decoded(sample)
+            && (r matches Ok(pgid) ==> pgid > 0),
+        retains(old(io),final(io)), current_slots(old(io)) == current_slots(final(io)),
+        final(io).target() == old(io).target(), final(io).checks_ub() == old(io).checks_ub(),
+        final(io).pipe_history() == old(io).pipe_history(),
 )]
-fn tcgetpgrp<K: Linux>(io: &K, fd: Probe) -> Result<i32, i32> {
+fn tcgetpgrp<K: Observed>(io: &mut K, fd: Probe) -> Result<i32, i32> {
+    let nr = match io.open_target().architecture() {
+        crate::native_commit::Abi::Arm => IOCTL_ARM,
+        crate::native_commit::Abi::X86 => IOCTL_X86,
+    };
+    let ghost start = *io;
+    let raw = include!(concat!(env!("NATIVE_GROUP"), "/raw-ioctl.rs"));
+    proof! {
+        assert(io.history().take(start.history().len() as int) =~= start.history());
+    }
     include!(concat!(env!("NATIVE_GROUP"), "/ioctl.rs"))
 }
 

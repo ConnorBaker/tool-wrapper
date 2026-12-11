@@ -42,6 +42,7 @@ pub(super) enum Call {
     Unlink(u32, i32, Seq<u8>, u32),
     UnlinkPath(u32, Seq<u8>),
     Close(u32, i32),
+    ForegroundGroup(u32,i32,i32),
     Pipe(u32),
     Pipe2(u32, i32),
     SocketPair(crate::native_fcntl::Target,u32,i32,i32,i32),

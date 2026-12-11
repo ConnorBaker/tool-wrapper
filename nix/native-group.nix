@@ -1,5 +1,4 @@
 {
-  muslSrc,
   runCommand,
   rustPlatform,
   staticRustLibSrc,
@@ -33,11 +32,11 @@ runCommand "linux-launch-group" { } ''
   {
     echo '{'
     sed -n '/^pub(super) fn choose</,/^}/p' ${../src/process/group.rs} | sed '1d;$d' | sed \
-      -e 's/let Some(tty) = io.open_tty() else {/let acquired = acquire(io,b"\/dev\/tty",O_NOCTTY); let Ok(tty) = acquired else { proof! { scope(\&before,io,io,acquired); }/' \
-      -e 's/io.process_group()/getpgrp(io)/' \
-      -e '/if pgid <= 0 {/a\        release_terminal(io,tty,verus_exec_expr!(Ghost(before)));' \
-      -e 's/io.foreground_group(tty)/probe_terminal(io,tty,verus_exec_expr!(Ghost(before)))/' \
-      -e 's/io.terminal_stream(/probe_stream(io,/g'
+      -e 's/let Some(tty) = io.open_tty() else {/let acquired = acquire(io,b"\/dev\/tty",O_NOCTTY); let Ok(tty) = acquired else { proof! { scope(\&before,io,io,io,acquired); }/' \
+      -e 's/let pgid = io.process_group();/proof_decl! { let ghost opened = *io; } let pgid = crate::native_getpgrp::getpgrp(io); proof! { assert(io.history().take(opened.history().len() as int) =~= opened.history()); }/' \
+      -e '/if pgid <= 0 {/a\        release_terminal(io,tty,verus_exec_expr!(Ghost(before)),verus_exec_expr!(Ghost(opened)));' \
+      -e 's/io.foreground_group(tty)/probe_terminal(io,tty,verus_exec_expr!(Ghost(before)),verus_exec_expr!(Ghost(opened)))/' \
+      -e 's/io.terminal_stream(\(Stream::[A-Za-z]*\))/probe_stream(io,\1,verus_exec_expr!(Ghost(before)))/g'
     echo '}'
   } > "$out/observe-choice.rs"
 
@@ -109,12 +108,6 @@ runCommand "linux-launch-group" { } ''
   grep -Fxq '        self.0.read(read);' fs.rs
   grep -Fxq '        self.as_inner_mut().custom_flags(flags);' os/unix/fs.rs
 
-  (
-    cd ${muslSrc}
-    echo '3a8bf0f553b8be229bd5b7ceb182486c3400e54364322a1febfd9d66386db7c9  src/unistd/getpgrp.c' | sha256sum --check
-    sed -n '6s/.*__syscall(SYS_getpgid, \(.*\)).*/io.getpgid(\1)/p' src/unistd/getpgrp.c > "$out/pgrp.rs"
-  )
-
   cd ${vendor}/rustix-1.1.6
   sha256sum --check <<'HASHES'
   b3a7d18ffad1fb1c8cecfd026b4582da8c3cdcd5d3f6048a7316836a2277f6a5  src/termios/tc.rs
@@ -127,11 +120,14 @@ runCommand "linux-launch-group" { } ''
   test "$(sed -n '62p' src/pid.rs)" = '        Self(NonZeroI32::new_unchecked(raw))'
   {
     echo '{'
-    sed -n '104p;110,114p' src/backend/linux_raw/termios/syscalls.rs | sed \
-      -e 's/ret(syscall!(__NR_ioctl, fd, c_uint(c::\(.*\)), \&mut result))?/let pid = io.ioctl(fd, \1)?/' \
+    sed -n '105p;110,114p' src/backend/linux_raw/termios/syscalls.rs | sed \
+      -e 's/let pid = result.assume_init();/let pid = raw?;/' \
       -e 's/io::Errno::OPNOTSUPP/OPNOTSUPP/; s/Pid::from_raw_unchecked(pid)/pid/'
     echo '}'
   } > "$out/ioctl.rs"
+
+  sed -n  '104s/.*ret(syscall!(__NR_ioctl, fd, c_uint(c::TIOCGPGRP), \&mut result))?.*/io.ioctl(nr,fd,TIOCGPGRP)/p' \
+    src/backend/linux_raw/termios/syscalls.rs > "$out/raw-ioctl.rs"
 
   cd ${vendor}/linux-raw-sys-0.12.1
   sha256sum --check <<'HASHES'
@@ -145,7 +141,9 @@ runCommand "linux-launch-group" { } ''
     "$abi/general.rs" "$abi/ioctl.rs" > "$out/constants.rs"
   sed -n 's/^pub const EOPNOTSUPP: u32 = \(.*\);/const OPNOTSUPP: i32 = \1;/p' "$abi/errno.rs" >> "$out/constants.rs"
   sed -n 's/^pub const EINVAL: u32 = \(.*\);/pub(super) const EINVAL: i32 = \1;/p' "$abi/errno.rs" >> "$out/constants.rs"
-  for file in open_tty process_group foreground_group terminal_stream configure choose set-group child streams open pgrp ioctl constants observe-choice observe-open observe-stream; do
+  sed -n 's/^pub const __NR_ioctl: u32 = \(.*\);/const IOCTL_ARM: u32 = \1;/p' src/aarch64/general.rs >> "$out/constants.rs"
+  sed -n 's/^pub const __NR_ioctl: u32 = \(.*\);/const IOCTL_X86: u32 = \1;/p' src/x86_64/general.rs >> "$out/constants.rs"
+  for file in open_tty process_group foreground_group terminal_stream configure choose set-group child streams open raw-ioctl ioctl constants observe-choice observe-open observe-stream; do
     test -s "$out/$file.rs"
   done
 ''
