@@ -49,7 +49,9 @@ runCommand "linux-recursive-directory-stream" { } ''
   tar --use-compress-program=${xz.bin}/bin/xz -xf ${gnuSrc} -C gnu --strip-components=5 --wildcards \
     '*/sysdeps/unix/sysv/linux/fdopendir.c' '*/sysdeps/unix/sysv/linux/opendir.c' \
     '*/sysdeps/unix/sysv/linux/readdir64.c' '*/sysdeps/unix/sysv/linux/closedir.c' \
-    '*/sysdeps/unix/sysv/linux/dirfd.c' '*/sysdeps/unix/sysv/linux/close_nocancel.c'
+    '*/sysdeps/unix/sysv/linux/dirfd.c' '*/sysdeps/unix/sysv/linux/close_nocancel.c' \
+    '*/sysdeps/unix/sysv/linux/getdents64.c' '*/sysdeps/unix/sysv/linux/aarch64/arch-syscall.h' \
+    '*/sysdeps/unix/sysv/linux/x86_64/64/arch-syscall.h'
   (cd gnu && sha256sum --check) <<'HASHES'
   9ea17b6bc45c770c3dc2ad8bc13c38e8e4cb8a631de87c2300765fa5875dcfcc  fdopendir.c
   0177f7f7c7f9bf084f3047fd100d3e396417994a08b16adf3c0b0dd7fb89f4b8  opendir.c
@@ -57,6 +59,7 @@ runCommand "linux-recursive-directory-stream" { } ''
   ffce60290826c3a9c37063c43bbad13867ed41fe316a63ba3ee544d9371f03dc  closedir.c
   2ce50bfa83d9a14bea643bbdd268794c547523bba0126ad76d0a65affe85583d  dirfd.c
   20de82d3d162085cefc716c0a04ccb8a5fac1ca443402ed306f9837af993bbb2  close_nocancel.c
+  a01521e13e87e4aed1ded478cd6396c07d00706b1e0e7152a1bbba95e9855e68  getdents64.c
   HASHES
   (cd ${muslSrc}/src && sha256sum --check) <<'HASHES'
   69ba74ce4ae269d0bb545a21be68328254b42e780f9563f138784cafb2d23201  dirent/fdopendir.c
@@ -135,6 +138,52 @@ runCommand "linux-recursive-directory-stream" { } ''
     sed -n '34,35p' src/thread/pthread_cancel.c | tr '\n' ' ' | sed -E \
       's/.*if \(r==-EINTR \&\& nr!=SYS_close \&\& self->cancel \&\&[[:space:]]+self->canceldisable != PTHREAD_CANCEL_DISABLE\).*/raw == -(EINTR as i64) \&\& pending \&\& enabled/' > "$out/musl-cancel.rs"
   )
+
+  musl=${muslSrc}
+  test "$(sed -n 's/^#define SYS_getdents \(.*\)$/\1/p' "$musl/src/internal/syscall.h")" = SYS_getdents64
+  test "$(sed -n 's/^[[:space:]]*char buf\[\([0-9]*\)\];$/\1/p' "$musl/src/dirent/__dirent.h")" = 2048
+  for arch in aarch64 x86_64; do
+    gnu_arch=$arch
+    if [ "$arch" = x86_64 ]; then gnu_arch=x86_64/64; fi
+    sed -n 's/^#define __NR_getdents64[[:space:]]\+\([0-9]*\)$/\1/p' "gnu/$gnu_arch/arch-syscall.h" > "$out/readdir-$arch.rs"
+    test -s "$out/readdir-$arch.rs"
+    sed -n 's/^#define __NR_getdents64[[:space:]]\+\([0-9]*\)$/\1/p' "$musl/arch/$arch/bits/syscall.h.in" | cmp "$out/readdir-$arch.rs" -
+  done
+  grep -Fq 'return INLINE_SYSCALL_CALL (getdents64, fd, buf, nbytes);' gnu/getdents64.c
+  sed -n 's/^  if (nbytes > INT_MAX)$/if allocation > MAX_COUNT { MAX_COUNT } else { allocation }/p'     gnu/getdents64.c > "$out/readdir-gnu-count.rs"
+  grep -Fxq '    nbytes = INT_MAX;' gnu/getdents64.c
+  grep -Fq 'bytes = __getdents64 (dirp->fd, dirp->data, maxread);' gnu/readdir64.c
+  grep -Fq 'if (dirp->offset >= dirp->size)' gnu/readdir64.c
+  grep -Fq 'dirp->size = (size_t) bytes;' gnu/readdir64.c
+  grep -Fq 'dirp->offset = 0;' gnu/readdir64.c
+  grep -Fq 'dp = (struct dirent64 *) &dirp->data[dirp->offset];' gnu/readdir64.c
+  grep -Fq 'weak_alias (__readdir64, readdir)' gnu/readdir64.c
+  grep -Fq '#define readdir64 readdir' "$musl/include/dirent.h"
+  grep -Fq 'int len = __syscall(SYS_getdents, dir->fd, dir->buf, sizeof dir->buf);' "$musl/src/dirent/readdir.c"
+  grep -Fq 'if (dir->buf_pos >= dir->buf_end)' "$musl/src/dirent/readdir.c"
+  grep -Fq 'dir->buf_end = len;' "$musl/src/dirent/readdir.c"
+  grep -Fq 'dir->buf_pos = 0;' "$musl/src/dirent/readdir.c"
+  grep -Fq 'de = (void *)(dir->buf + dir->buf_pos);' "$musl/src/dirent/readdir.c"
+  {
+    echo '{'
+    sed -n 's/^[[:space:]]*if (bytes <= 0)$/if word <= 0 {/p;       s/^[[:space:]]*if (bytes == 0 || errno == ENOENT)$/if word == 0 || io.errno() == ENOENT {/p;       s/^[[:space:]]*__set_errno (saved_errno);$/io.set_errno(saved); }/p;       s/^[[:space:]]*return NULL;$/return None; }/p' gnu/readdir64.c | head -4
+    echo 'Some(word as usize) }'
+  } > "$out/readdir-gnu-end.rs"
+  {
+    echo '{'
+    sed -n 's/^[[:space:]]*if (len <= 0) {/if word <= 0 {/p;       s/^[[:space:]]*if (len < 0 \&\& len != -ENOENT) errno = -len;$/if word < 0 \&\& word != -ENOENT { io.set_errno(-word); }/p;       s/^[[:space:]]*return 0;$/return None;/p' "$musl/src/dirent/readdir.c"
+    echo '} Some(word as usize) }'
+  } > "$out/readdir-musl-end.rs"
+  {
+    echo '{ let mut next = loc;'
+    sed -n 's/^[[:space:]]*dirp->offset += dp->d_reclen;$/next.offset += row.reclen as usize;/p;       s/^[[:space:]]*dirp->filepos = dp->d_off;$/next.tell = row.tell;/p' gnu/readdir64.c
+    echo 'next }'
+  } > "$out/readdir-gnu-advance.rs"
+  {
+    echo '{ let mut offset = loc.offset as i32; let mut next = loc;'
+    sed -n 's/^[[:space:]]*dir->buf_pos += de->d_reclen;$/offset += row.reclen as i32; next.offset = offset as usize;/p;       s/^[[:space:]]*dir->tell = de->d_off;$/next.tell = row.tell;/p' "$musl/src/dirent/readdir.c"
+    echo 'next }'
+  } > "$out/readdir-musl-advance.rs"
 
   cd ${staticRustLibSrc}
   rust=std/src/sys/fs/unix.rs

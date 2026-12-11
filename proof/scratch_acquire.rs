@@ -2,6 +2,7 @@
 
 use super::*;
 pub(super) use crate::native_metadata::{Stat, file_identity};
+use crate::native_readdir::{self, Reader, ScanState};
 use crate::public_files::{Utf8, descriptor_path};
 use crate::{
     acquire,
@@ -143,21 +144,18 @@ verus! {
         root:Seq<u8>, context:prepare::DirectoryContext,
         marker:prepare::Marker, contents:prepare::Contents, remaining:nat, created:Option<u32>, cursor:u32,
     }
-    trait DirectoryState {
-        spec fn facts(&self)->DirectoryFacts;
-    }
-    trait EntryStatus: DirectoryState {
+    trait EntryStatus: Reader<World=DirectoryFacts> {
         spec fn sample(&self)->(Location,Result<Stat,i32>);
         fn lstat_entry(&mut self,root:&[u8],name:&[u8])->(r:Result<Stat,i32>)
-            requires root@==old(self).facts().root, prepare::component(name@),
-            ensures final(self).sample()==(Location::Entry(root@,name@),r), final(self).facts()==old(self).facts(),
-                name@==old(self).facts().context.marker_name ==> match r {
-                    Ok(stat)=>prepare::classification(Some(marker_stat(stat)),old(self).facts().context.owner)==old(self).facts().marker,
-                    Err(e) if e==ENOENT=>old(self).facts().marker==prepare::Marker::Missing,
+            requires root@==old(self).world().root, prepare::component(name@),
+            ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).sample()==(Location::Entry(root@,name@),r), final(self).world()==old(self).world(),
+                name@==old(self).world().context.marker_name ==> match r {
+                    Ok(stat)=>prepare::classification(Some(marker_stat(stat)),old(self).world().context.owner)==old(self).world().marker,
+                    Err(e) if e==ENOENT=>old(self).world().marker==prepare::Marker::Missing,
                     _=>true,
                 },
-                r matches Ok(stat) ==> (name@!=old(self).facts().context.marker_name && old(self).facts().contents.contains_key(name@)) ==>
-                    (stat.mode & 0o170000==0o040000)==old(self).facts().contents[name@].directory;
+                r matches Ok(stat) ==> (name@!=old(self).world().context.marker_name && old(self).world().contents.contains_key(name@)) ==>
+                    (stat.mode & 0o170000==0o040000)==old(self).world().contents[name@].directory;
     }
     spec fn marker_stat(info:Stat)->prepare::MarkerFile {
         prepare::MarkerFile{regular:info.mode & 0o170000 == 0o100000,uid:info.uid,links:info.links,size:info.size}
@@ -169,13 +167,13 @@ verus! {
         include!(concat!(env!("RUST_SCRATCH"),"/marker_file.rs"))
     }
     fn inspect<K:EntryStatus>(io:&mut K,root:&[u8],name:&[u8])->(r:Result<Option<prepare::MarkerFile>,i32>)
-        requires prepare::component(name@), root@==old(io).facts().root, name@==old(io).facts().context.marker_name,
-        ensures final(io).sample().0==Location::Entry(root@,name@), final(io).facts()==old(io).facts(),
+        requires prepare::component(name@), root@==old(io).world().root, name@==old(io).world().context.marker_name,
+        ensures native_readdir::same_buffer(*old(io),*final(io)), final(io).sample().0==Location::Entry(root@,name@), final(io).world()==old(io).world(),
             match (final(io).sample().1,r) {
                 (Ok(s),Ok(Some(m))) => m==marker_stat(s),
                 (Err(e),Ok(None))=>e==ENOENT, (Err(e),Err(reported))=>reported==e && e!=ENOENT, _=>false,
             },
-            r matches Ok(m) ==> prepare::classification(m,old(io).facts().context.owner)==old(io).facts().marker,
+            r matches Ok(m) ==> prepare::classification(m,old(io).world().context.owner)==old(io).world().marker,
     {
         include!(concat!(env!("RUST_SCRATCH"),"/inspect.rs"))
     }
@@ -207,21 +205,18 @@ verus! {
         }
     }
 
-    trait Stream: DirectoryState {
-        spec fn raw_errno(&self)->i32;
-        spec fn record(&self)->Seq<(Option<Key>,i32)>;
-        fn set_errno(&mut self,value:i32)
-            ensures final(self).raw_errno()==value, final(self).facts()==old(self).facts(),
-                final(self).record()==old(self).record();
-        fn errno(&self)->(ret:i32) ensures ret==self.raw_errno();
-        fn read_pointer(&mut self)->(r:Option<Key>)
-            requires old(self).raw_errno()==0,
-            ensures final(self).facts()==(DirectoryFacts{remaining:final(self).facts().remaining,..old(self).facts()}),
-                final(self).record()==old(self).record().push((r,final(self).raw_errno())),
-                match r {
-                    None=>final(self).raw_errno()==0 ==> old(self).facts().contents.dom().is_empty(),
-                    Some(key)=>final(self).facts().remaining<old(self).facts().remaining &&
-                        (dot_entry(key) || visitable(old(self).facts(),key)),
+    trait Stream: Reader<World=DirectoryFacts> {
+        // This observes complete enumeration under the directory-stability
+        // premise. Rust copies the name and type from the selected record.
+        fn publish(&mut self,row:Option<native_readdir::Record>)->(r:Option<Key>)
+            ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).error()==old(self).error(),
+                final(self).world()==(DirectoryFacts{remaining:final(self).world().remaining,..old(self).world()}),
+                match (row,r) {
+                    (None,None)=>final(self).error()==0 ==> old(self).world().contents.dom().is_empty(),
+                    (Some(entry),Some(key))=>key.name@==entry.name@ && key.dtype==entry.dtype &&
+                        key.root@==old(self).world().root && final(self).world().remaining<old(self).world().remaining &&
+                        (dot_entry(key) || visitable(old(self).world(),key)),
+                    _=>false,
                 };
     }
 
@@ -232,36 +227,35 @@ verus! {
     }
 
     fn read_pointer<S:Stream>(io:&mut S)->(r:Option<Key>)
-        ensures final(io).facts()==(DirectoryFacts{remaining:final(io).facts().remaining,..old(io).facts()}),
-            final(io).record()==old(io).record().push((r,final(io).raw_errno())),
+        requires native_readdir::valid(*old(io)),
+        ensures native_readdir::valid(*final(io)), final(io).world()==(DirectoryFacts{remaining:final(io).world().remaining,..old(io).world()}),
             match r {
-                None=>final(io).raw_errno()==0 ==> old(io).facts().contents.dom().is_empty(),
-                Some(key)=>final(io).facts().remaining<old(io).facts().remaining &&
-                    (dot_entry(key) || visitable(old(io).facts(),key)),
+                None=>final(io).error()==0 ==> old(io).world().contents.dom().is_empty(),
+                Some(key)=>final(io).world().remaining<old(io).world().remaining &&
+                    (dot_entry(key) || visitable(old(io).world(),key)),
             },
     {
         include!(concat!(env!("RUST_SCRATCH"),"/std_readdir.rs"))
     }
 
     fn stream_next<S:Stream>(io:&mut S,ended:&mut bool)->(r:Option<Result<Key,i32>>)
-        requires *old(ended) ==> old(io).facts().contents.dom().is_empty(),
-        ensures final(io).facts()==(DirectoryFacts{remaining:final(io).facts().remaining,..old(io).facts()}),
+        requires native_readdir::valid(*old(io)), *old(ended) ==> old(io).world().contents.dom().is_empty(),
+        ensures native_readdir::valid(*final(io)), final(io).world()==(DirectoryFacts{remaining:final(io).world().remaining,..old(io).world()}),
             match r {
-                None=>old(io).facts().contents.dom().is_empty() && *final(ended),
-                Some(Err(e))=>*final(ended) && final(io).record().last()==(None,e) && e!=0,
-                Some(Ok(key))=>!*final(ended) && final(io).facts().remaining<old(io).facts().remaining &&
-                    visitable(old(io).facts(),key) && final(io).record().last().0==Some(key),
+                None=>old(io).world().contents.dom().is_empty() && *final(ended),
+                Some(Err(e))=>*final(ended) && final(io).error()==e && e!=0,
+                Some(Ok(key))=>!*final(ended) && final(io).world().remaining<old(io).world().remaining &&
+                    visitable(old(io).world(),key),
             },
     {
         include!(concat!(env!("RUST_SCRATCH"),"/std_readdir_ended.rs"));
-        let ghost initial=io.facts();
+        let ghost initial=io.world();
         loop
-            invariant !*ended, initial==old(io).facts(), io.facts()==(DirectoryFacts{remaining:io.facts().remaining,..initial}),
-                io.facts().remaining<=initial.remaining,
-            decreases io.facts().remaining,
+            invariant native_readdir::valid(*io), !*ended, initial==old(io).world(), io.world()==(DirectoryFacts{remaining:io.world().remaining,..initial}),
+                io.world().remaining<=initial.remaining,
+            decreases io.world().remaining,
         {
             let item=read_pointer(io);
-            proof {assert(io.record().last()==(item,io.raw_errno()));}
             let key=match item {
                 Some(key)=>key,
                 None=>return include!(concat!(env!("RUST_SCRATCH"),"/std_readdir_null.rs")),
@@ -335,16 +329,19 @@ verus! {
                 final(self).retired()==old(self).retired(), final(self).open_path()==old(self).open_path(),
                 final(self).operations()==old(self).operations().push(DirectoryCall::Stat(slot,r));
 
-        fn buffer(&mut self,slot:u32,kind:DirectoryBuffer,Ghost(scope):Ghost<ProcDirectory>)->(r:Result<Self::Stream,i32>)
-            requires old(self).opened()==Some(slot), old(self).stream() is None, !scope.table.contains_key(slot),
+        fn buffer(&mut self,slot:u32,target:Target,kind:DirectoryBuffer,Ghost(scope):Ghost<ProcDirectory>)->(r:Result<Self::Stream,i32>)
+            requires slot<=i32::MAX, old(self).opened()==Some(slot), old(self).stream() is None, !scope.table.contains_key(slot),
                 crate::staged::names_slot(old(self).open_path(),scope.candidate),
             ensures final(self).retired()==old(self).retired(), final(self).open_path()==old(self).open_path(),
                 final(self).operations()==old(self).operations().push(DirectoryCall::Allocate(slot,kind,match r {Ok(_)=>Ok(()),Err(e)=>Err(e)})),
                 match r {
                     Ok(stream)=>{
-                        let world=stream.facts();
+                        let world=stream.world();
                         &&& world.root==old(self).open_path() && world.context==scope.context && world.created is None
                         &&& world.cursor==slot && final(self).opened() is None && final(self).stream()==Some(slot)
+                        &&& native_readdir::valid(stream) && stream.descriptor()==slot && stream.libc()==target
+                        &&& stream.cursor()==(native_readdir::Cursor{offset:0,size:0,tell:0})
+                        &&& stream.allocation()==match kind {DirectoryBuffer::Clamped(n)=>n,DirectoryBuffer::Zeroed=>2048}
                     },
                     Err(_)=>final(self).opened()==Some(slot) && final(self).stream() is None,
                 };
@@ -357,9 +354,9 @@ verus! {
 
         // This contract covers the returning branch of Rust's destructor.
         fn closedir_returning(&mut self,stream:Self::Stream)->(reply:(i32,i32))
-            requires old(self).stream()==Some(stream.facts().cursor),
+            requires old(self).stream()==Some(stream.world().cursor),
             ensures final(self).stream() is None, final(self).opened()==old(self).opened(),
-                final(self).retired()==old(self).retired().push(stream.facts().cursor),
+                final(self).retired()==old(self).retired().push(stream.world().cursor),
                 reply.0==0 || reply.1==crate::native_dirstream::EINTR;
     }
 
@@ -404,7 +401,7 @@ verus! {
 
     spec fn allocated<S:Stream>(calls:Seq<DirectoryCall>,slot:u32,kind:DirectoryBuffer,r:Result<S,i32>)->bool {
         calls.len()>2 && match r {
-            Ok(stream)=>calls.len()==3 && calls[2]==DirectoryCall::Allocate(slot,kind,Ok(())) && stream.facts().cursor==slot,
+            Ok(stream)=>calls.len()==3 && calls[2]==DirectoryCall::Allocate(slot,kind,Ok(())) && stream.world().cursor==slot,
             Err(e)=>calls.len()==4 && calls[2]==DirectoryCall::Allocate(slot,kind,Err(e)) && calls[3]==DirectoryCall::Close(slot),
         }
     }
@@ -418,9 +415,10 @@ verus! {
             dir_result(final(io).operations().skip(old(io).operations().len() as int),target,path@,r),
             match r {
                 Ok(stream)=>{
-                    let world=stream.facts();
+                    let world=stream.world();
                     &&& world.root==path@ && world.context==scope@.context && world.created is None
                     &&& final(io).stream()==Some(world.cursor) && !scope@.table.contains_key(world.cursor)
+                    &&& native_readdir::valid(stream) && stream.descriptor()==world.cursor && stream.libc()==target
                     &&& final(io).retired()==old(io).retired()
                 },
                 Err(_)=>final(io).stream() is None,
@@ -462,7 +460,7 @@ verus! {
             }
         };
         let ghost before=io.operations().skip(start);
-        let result=io.buffer(slot,buffer,scope);
+        let result=io.buffer(slot,target,buffer,scope);
         proof {
             let reply=match &result {Ok(_)=>Ok(()),Err(e)=>Err(*e)};
             assert(io.operations().skip(start) =~= before.push(DirectoryCall::Allocate(slot,buffer,reply)));
@@ -484,9 +482,10 @@ verus! {
             dir_result(final(io).operations().skip(old(io).operations().len() as int),target,path@,r),
             match r {
                 Ok(stream)=>{
-                    let world=stream.facts();
+                    let world=stream.world();
                     &&& world.root==path@ && world.context==scope@.context && world.created is None
                     &&& final(io).stream()==Some(world.cursor) && !scope@.table.contains_key(world.cursor)
+                    &&& native_readdir::valid(stream) && stream.descriptor()==world.cursor && stream.libc()==target
                 },
                 Err(_)=>final(io).stream() is None,
             },
@@ -537,18 +536,18 @@ verus! {
     }
     impl<S:Stream> DirectoryEntries<S> {
         fn read_next(&mut self)->(r:prepare::NextEntry<Key,i32>)
-            requires old(self).entries.facts().root==old(self).directory@,
-                old(self).ended ==> old(self).entries.facts().contents.dom().is_empty(),
-            ensures final(self).directory==old(self).directory, final(self).slot==old(self).slot,
+            requires native_readdir::valid(old(self).entries), old(self).entries.world().root==old(self).directory@,
+                old(self).ended ==> old(self).entries.world().contents.dom().is_empty(),
+            ensures native_readdir::valid(final(self).entries), final(self).directory==old(self).directory, final(self).slot==old(self).slot,
                 final(self).selected==old(self).selected, final(self).failed==old(self).failed,
                 final(self).removals==old(self).removals,
-                final(self).entries.facts()==(DirectoryFacts{remaining:final(self).entries.facts().remaining,..old(self).entries.facts()}),
+                final(self).entries.world()==(DirectoryFacts{remaining:final(self).entries.world().remaining,..old(self).entries.world()}),
                 match r {
-                    Ok(None)=>old(self).entries.facts().contents.dom().is_empty() && final(self).ended,
-                    Err(e)=>final(self).ended && final(self).entries.record().last()==(None,e) && e!=0,
+                    Ok(None)=>old(self).entries.world().contents.dom().is_empty() && final(self).ended,
+                    Err(e)=>final(self).ended && final(self).entries.error()==e && e!=0,
                     Ok(Some((key,name)))=>name@==key.name@ && !final(self).ended &&
-                        final(self).entries.facts().remaining<old(self).entries.facts().remaining &&
-                        visitable(old(self).entries.facts(),key),
+                        final(self).entries.world().remaining<old(self).entries.world().remaining &&
+                        visitable(old(self).entries.world(),key),
                 },
         {
             include!(concat!(env!("RUST_SCRATCH"),"/next.rs"))
@@ -570,14 +569,14 @@ verus! {
     const S_IFSOCK:u32=include!(concat!(env!("RUST_SCRATCH"),"/S_IFSOCK.rs"));
     spec fn known(kind:u32)->bool {kind==DT_FIFO || kind==DT_CHR || kind==DT_DIR || kind==DT_BLK || kind==DT_REG || kind==DT_LNK || kind==DT_SOCK}
     fn file_type<K:EntryStatus>(io:&mut K,entry:&Key)->(r:Result<u32,i32>)
-        requires prepare::component(entry.name@), entry.root@==old(io).facts().root,
-        ensures if known(entry.dtype) {*final(io)==*old(io) && r is Ok &&
+        requires prepare::component(entry.name@), entry.root@==old(io).world().root,
+        ensures native_readdir::same_buffer(*old(io),*final(io)), if known(entry.dtype) {*final(io)==*old(io) && r is Ok &&
                 (r->Ok_0 & 0o170000 == 0o040000) == (entry.dtype==DT_DIR)}
-            else { final(io).facts()==old(io).facts() && final(io).sample().0==Location::Entry(entry.root@,entry.name@) && r==match final(io).sample().1 {
+            else { final(io).world()==old(io).world() && final(io).sample().0==Location::Entry(entry.root@,entry.name@) && r==match final(io).sample().1 {
                 Ok(s)=>Ok(s.mode),Err(e)=>Err(e)
-            } && (r matches Ok(m) ==> old(io).facts().contents.contains_key(entry.name@) &&
-                entry.name@!=old(io).facts().context.marker_name ==>
-                    (m & 0o170000==0o040000)==old(io).facts().contents[entry.name@].directory)
+            } && (r matches Ok(m) ==> old(io).world().contents.contains_key(entry.name@) &&
+                entry.name@!=old(io).world().context.marker_name ==>
+                    (m & 0o170000==0o040000)==old(io).world().contents[entry.name@].directory)
             },
     {
         proof {
@@ -589,76 +588,76 @@ verus! {
         include!(concat!(env!("RUST_SCRATCH"),"/file_type.rs"))
     }
     fn is_directory<K:EntryStatus>(io:&mut K,entry:&Key)->(r:Result<bool,i32>)
-        requires prepare::component(entry.name@), entry.root@==old(io).facts().root,
-        ensures if known(entry.dtype) {r==Ok(entry.dtype==DT_DIR) && *final(io)==*old(io)}
-            else { final(io).facts()==old(io).facts() && final(io).sample().0==Location::Entry(entry.root@,entry.name@) && r==match final(io).sample().1 {
+        requires prepare::component(entry.name@), entry.root@==old(io).world().root,
+        ensures native_readdir::same_buffer(*old(io),*final(io)), if known(entry.dtype) {r==Ok(entry.dtype==DT_DIR) && *final(io)==*old(io)}
+            else { final(io).world()==old(io).world() && final(io).sample().0==Location::Entry(entry.root@,entry.name@) && r==match final(io).sample().1 {
                 Ok(s)=>Ok(s.mode & 0o170000 == 0o040000),Err(e)=>Err(e)
             }},
-            r matches Ok(directory) ==> old(io).facts().contents.contains_key(entry.name@) &&
-                entry.name@!=old(io).facts().context.marker_name &&
-                (known(entry.dtype) ==> (entry.dtype==DT_DIR)==old(io).facts().contents[entry.name@].directory)
-                ==> directory==old(io).facts().contents[entry.name@].directory,
+            r matches Ok(directory) ==> old(io).world().contents.contains_key(entry.name@) &&
+                entry.name@!=old(io).world().context.marker_name &&
+                (known(entry.dtype) ==> (entry.dtype==DT_DIR)==old(io).world().contents[entry.name@].directory)
+                ==> directory==old(io).world().contents[entry.name@].directory,
     {
         include!(concat!(env!("RUST_SCRATCH"),"/is_directory.rs"))
     }
     enum Action {Unlink, RemoveTree, Create{write:bool, mode:u32, exclusive:bool}}
-    trait Mutate:DirectoryState {
+    trait Mutate:Reader<World=DirectoryFacts> {
         spec fn effects(&self)->Seq<(Seq<u8>,Seq<u8>,Action,Result<(),i32>)>;
         spec fn closed(&self)->Seq<u32>;
         spec fn marker_status(&self)->Option<(u32,Result<Stat,i32>)>;
         type Created:Slot;
 
         fn unlink(&mut self,root:&[u8],name:&[u8])->(r:Result<(),i32>)
-            requires root@==old(self).facts().root, old(self).facts().contents.contains_key(name@), !old(self).facts().contents[name@].directory,
-            ensures final(self).effects()==old(self).effects().push((root@,name@,Action::Unlink,r)),
-                final(self).facts()==(DirectoryFacts{contents:final(self).facts().contents,..old(self).facts()}),
-                final(self).facts().contents==old(self).facts().contents.remove(name@) || (r is Err && final(self).facts().contents==old(self).facts().contents);
+            requires root@==old(self).world().root, old(self).world().contents.contains_key(name@), !old(self).world().contents[name@].directory,
+            ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).effects()==old(self).effects().push((root@,name@,Action::Unlink,r)),
+                final(self).world()==(DirectoryFacts{contents:final(self).world().contents,..old(self).world()}),
+                final(self).world().contents==old(self).world().contents.remove(name@) || (r is Err && final(self).world().contents==old(self).world().contents);
         fn remove_tree(&mut self,root:&[u8],name:&[u8])->(r:Result<(),i32>)
-            requires root@==old(self).facts().root, old(self).facts().contents.contains_key(name@), old(self).facts().contents[name@].directory,
-            ensures final(self).effects()==old(self).effects().push((root@,name@,Action::RemoveTree,r)),
-                final(self).facts()==(DirectoryFacts{contents:final(self).facts().contents,..old(self).facts()}),
-                final(self).facts().contents.remove(name@)==old(self).facts().contents.remove(name@),
-                final(self).facts().contents.contains_key(name@) ==> r is Err && final(self).facts().contents[name@].directory &&
-                    final(self).facts().contents[name@].descendants.subset_of(old(self).facts().contents[name@].descendants);
+            requires root@==old(self).world().root, old(self).world().contents.contains_key(name@), old(self).world().contents[name@].directory,
+            ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).effects()==old(self).effects().push((root@,name@,Action::RemoveTree,r)),
+                final(self).world()==(DirectoryFacts{contents:final(self).world().contents,..old(self).world()}),
+                final(self).world().contents.remove(name@)==old(self).world().contents.remove(name@),
+                final(self).world().contents.contains_key(name@) ==> r is Err && final(self).world().contents[name@].directory &&
+                    final(self).world().contents[name@].descendants.subset_of(old(self).world().contents[name@].descendants);
         fn create(&mut self,root:&[u8],name:&[u8],write:bool,mode:u32,exclusive:bool)->(r:Result<Self::Created,i32>)
-            requires root@==old(self).facts().root, name@==old(self).facts().context.marker_name, old(self).facts().created is None,
-                old(self).facts().marker==prepare::Marker::Missing,
-            ensures final(self).effects()==old(self).effects().push((root@,name@,Action::Create{write,mode,exclusive},match r {Ok(_)=>Ok(()),Err(e)=>Err(e)})),
+            requires root@==old(self).world().root, name@==old(self).world().context.marker_name, old(self).world().created is None,
+                old(self).world().marker==prepare::Marker::Missing,
+            ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).effects()==old(self).effects().push((root@,name@,Action::Create{write,mode,exclusive},match r {Ok(_)=>Ok(()),Err(e)=>Err(e)})),
                 final(self).closed()==old(self).closed(),
-                final(self).facts()==(DirectoryFacts{marker:final(self).facts().marker,created:final(self).facts().created,..old(self).facts()}),
-                final(self).facts().created==match r {Ok(file)=>Some(file.slot()),Err(_)=>None};
+                final(self).world()==(DirectoryFacts{marker:final(self).world().marker,created:final(self).world().created,..old(self).world()}),
+                final(self).world().created==match r {Ok(file)=>Some(file.slot()),Err(_)=>None};
         fn fstat_marker(&mut self,file:&Self::Created)->(r:Result<Stat,i32>)
-            requires old(self).facts().created==Some(file.slot()),
-            ensures final(self).facts().created==old(self).facts().created, final(self).effects()==old(self).effects(),
-                final(self).closed()==old(self).closed(), final(self).facts()==old(self).facts(),
+            requires old(self).world().created==Some(file.slot()),
+            ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).world().created==old(self).world().created, final(self).effects()==old(self).effects(),
+                final(self).closed()==old(self).closed(), final(self).world()==old(self).world(),
                 final(self).marker_status()==Some((file.slot(),r)),
-                r matches Ok(stat) ==> prepare::classification(Some(marker_stat(stat)),old(self).facts().context.owner)==old(self).facts().marker;
+                r matches Ok(stat) ==> prepare::classification(Some(marker_stat(stat)),old(self).world().context.owner)==old(self).world().marker;
         fn close_marker(&mut self,file:Self::Created)
-            requires old(self).facts().created==Some(file.slot()),
-            ensures final(self).facts().created is None, final(self).effects()==old(self).effects(),
+            requires old(self).world().created==Some(file.slot()),
+            ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).world().created is None, final(self).effects()==old(self).effects(),
                 final(self).marker_status()==old(self).marker_status(),
                 final(self).closed()==old(self).closed().push(file.slot()),
-                final(self).facts()==(DirectoryFacts{created:None,..old(self).facts()});
+                final(self).world()==(DirectoryFacts{created:None,..old(self).world()});
     }
 
     fn remove<K:Mutate>(io:&mut K,entry:Key,recursive:bool,listing:Ghost<prepare::Listing<Error>>)->(r:Result<(),Error>)
-        requires entry.root@==old(io).facts().root, prepare::component(entry.name@), listing@.contents==old(io).facts().contents,
-            prepare::allowed(listing@,old(io).facts().context.directory,entry.name@,recursive),
-        ensures final(io).facts()==(DirectoryFacts{contents:final(io).facts().contents,..old(io).facts()}),
+        requires entry.root@==old(io).world().root, prepare::component(entry.name@), listing@.contents==old(io).world().contents,
+            prepare::allowed(listing@,old(io).world().context.directory,entry.name@,recursive),
+        ensures native_readdir::same_buffer(*old(io),*final(io)), final(io).world()==(DirectoryFacts{contents:final(io).world().contents,..old(io).world()}),
             final(io).effects()==old(io).effects().push((entry.root@,entry.name@,if recursive {Action::RemoveTree} else {Action::Unlink},
                 final(io).effects().last().3)),
             r==match final(io).effects().last().3 {Ok(())=>Ok(()),Err(e)=>Err(Error::Os(e))},
             ({
-                let parent=old(io).facts().context.directory;
+                let parent=old(io).world().context.directory;
                 let event=prepare::Removal{parent,name:entry.name@,recursive,result:r};
-                let after=prepare::Listing{contents:final(io).facts().contents,selected:None,removals:listing@.removals.push(event),..listing@};
+                let after=prepare::Listing{contents:final(io).world().contents,selected:None,removals:listing@.removals.push(event),..listing@};
                 prepare::removed(listing@,after,parent,entry.name@,recursive,r)
             }),
     {
         let reply=include!(concat!(env!("RUST_SCRATCH"),"/remove.rs"));
         proof {
-            let before=old(io).facts().contents;
-            let now=io.facts().contents;
+            let before=old(io).world().contents;
+            let now=io.world().contents;
             let name=entry.name@;
             assert(before.remove(name) =~= now.remove(name));
             assert forall|k:Seq<u8>| before.contains_key(k) <==> #[trigger] now.insert(name,before[name]).contains_key(k) by {
@@ -673,11 +672,11 @@ verus! {
     }
 
     fn create<K:Mutate>(io:&mut K,root:&[u8],marker:&[u8])->(r:Result<prepare::MarkerFile,i32>)
-        requires prepare::component(marker@), root@==old(io).facts().root, old(io).facts().created is None,
-            marker@==old(io).facts().context.marker_name, old(io).facts().marker==prepare::Marker::Missing,
-        ensures final(io).effects()==old(io).effects().push((root@,marker@,Action::Create{write:true,mode:0o600,exclusive:true},final(io).effects().last().3)),
-            final(io).facts()==(DirectoryFacts{marker:final(io).facts().marker,..old(io).facts()}),
-            final(io).facts().created is None,
+        requires prepare::component(marker@), root@==old(io).world().root, old(io).world().created is None,
+            marker@==old(io).world().context.marker_name, old(io).world().marker==prepare::Marker::Missing,
+        ensures native_readdir::same_buffer(*old(io),*final(io)), final(io).effects()==old(io).effects().push((root@,marker@,Action::Create{write:true,mode:0o600,exclusive:true},final(io).effects().last().3)),
+            final(io).world()==(DirectoryFacts{marker:final(io).world().marker,..old(io).world()}),
+            final(io).world().created is None,
             match final(io).effects().last().3 {
                 Err(e)=>r==Err(e) && final(io).closed()==old(io).closed(),
                 Ok(())=>final(io).marker_status() matches Some((slot,stat)) && final(io).closed()==old(io).closed().push(slot) &&
@@ -686,7 +685,7 @@ verus! {
                         (Err(e),Err(reported))=>reported==e, _=>false,
                     },
             },
-            r matches Ok(stat) ==> final(io).facts().marker==prepare::classification(Some(stat),old(io).facts().context.owner),
+            r matches Ok(stat) ==> final(io).world().marker==prepare::classification(Some(stat),old(io).world().context.owner),
     {
         include!(concat!(env!("RUST_SCRATCH"),"/create.rs"))
     }
@@ -696,14 +695,15 @@ verus! {
         type Error=Error;
 
         closed spec fn view(&self)->prepare::Listing<Error> {
-            let world=self.entries.facts();
+            let world=self.entries.world();
             prepare::Listing{context:world.context,marker:world.marker,contents:world.contents,
                 remaining:world.remaining,selected:match self.selected@ {Some(k)=>Some(k.raw.name@),None=>None},
                 removals:self.removals@}
         }
 
         closed spec fn connected(&self)->bool {
-            let world=self.entries.facts();
+            let world=self.entries.world();
+            &&& native_readdir::valid(self.entries)
             &&& world.root==self.directory@
             &&& prepare::component(world.context.marker_name)
             &&& crate::staged::names_slot(world.root,self.slot@)
@@ -721,7 +721,7 @@ verus! {
         closed spec fn parent(key:CursorKey)->FileIdentity {key.parent@}
         closed spec fn name(key:CursorKey)->Seq<u8> {key.raw.name@}
         closed spec fn failed(&self)->Option<Error> {self.failed@}
-        closed spec fn cursor(&self)->u32 {self.entries.facts().cursor}
+        closed spec fn cursor(&self)->u32 {self.entries.world().cursor}
 
         fn inspect(&mut self,name:&[u8])->Result<Option<prepare::MarkerFile>,Error> {
             let answer=match inspect(&mut self.entries,&self.directory,name) {
@@ -739,9 +739,9 @@ verus! {
                 }
                 Ok(None)=>Ok(None),
                 Ok(Some((raw,name)))=>{
-                    let key=CursorKey{raw,parent:Ghost(self.entries.facts().context.directory)};
+                    let key=CursorKey{raw,parent:Ghost(self.entries.world().context.directory)};
                     proof {
-                        if name@!=self.entries.facts().context.marker_name {self.selected=Ghost(Some(key));}
+                        if name@!=self.entries.world().context.marker_name {self.selected=Ghost(Some(key));}
                     }
                     Ok(Some((key,name)))
                 }

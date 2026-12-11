@@ -261,7 +261,7 @@ runCommand "rust-linux-scratch-lease" { } ''
     echo '{'
     sed -n '867,868p' sys/fs/unix.rs | sed \
       -e 's/set_errno(0)/io.set_errno(0)/' \
-      -e 's/let entry_ptr: \*const dirent64 = readdir64(self.inner.dirp.0);/io.read_pointer()/'
+      -e 's/let entry_ptr: \*const dirent64 = readdir64(self.inner.dirp.0);/let row = native_readdir::read(io); io.publish(row)/'
     echo '}'
   } > "$out/std_readdir.rs"
   {
