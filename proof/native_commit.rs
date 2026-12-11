@@ -155,6 +155,15 @@ pub(super) open spec fn borrowed(slots:Slots, fd:i32, description:int) -> bool {
     has_slot(slots,fd) && slots[fd as u32].descriptor.description == description
 }
 
+pub(super) proof fn new_open_is_distinct(
+    before:Slots, after:Slots, call:Call, new_fd:i32, live_fd:i32, description:int,
+)
+    requires allocated(before,after,call,Reply::Opened(new_fd)), borrowed(before,live_fd,description),
+    ensures new_fd != live_fd, after[new_fd as u32].descriptor.description != description,
+{
+    assert(before.contains_key(live_fd as u32));
+}
+
 pub(super) open spec fn duplicate_slots(
     before:Slots, after:Slots, source:i32, minimum:i32, cloexec:bool, raw:i64,
 ) -> bool {

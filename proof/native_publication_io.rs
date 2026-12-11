@@ -1189,7 +1189,6 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         if let Some(owner) = self.parent { self.preserve_live(before,owner); }
     }
 
-    #[verifier::rlimit(15)]
     proof fn different_publication_owners(&self,file:Owner,parent:Owner)
         requires self.retired(), publication::owner_operands(self.events()),
             self.staged == Some(file), self.parent == Some(parent),
@@ -1206,11 +1205,11 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         assert(borrowed(before,file.fd,self.description(file)));
         assert(self.cuts@[5].1 is Parent && self.last(5).1 == Reply::Opened(parent.fd));
         assert(raw.history()[to-1] == self.last(5));
-        assert(slot_step(raw,from,to,self.cuts@[5].1));
-        reveal(slot_step);
-        assert(allocated(before,after,self.last(5).0,self.last(5).1));
-        assert(parent.fd >= 0 && file.fd >= 0 && parent.fd as u32 != file.fd as u32);
-        assert(before[file.fd as u32].descriptor.description != after[parent.fd as u32].descriptor.description);
+        assert(allocated(before,after,self.last(5).0,Reply::Opened(parent.fd))) by {
+            assert(slot_step(raw,from,to,self.cuts@[5].1));
+            reveal(slot_step);
+        }
+        native_commit::new_open_is_distinct(before,after,self.last(5).0,parent.fd,file.fd,self.description(file));
     }
 
     #[verifier::rlimit(35)]

@@ -78,9 +78,10 @@ runCommand "linux-native-delivery" { } ''
   {
     echo '{'
     sed -n '/^impl launch::Parent for LinuxLaunch {$/,/^}$/p' "$app" |
-      sed -n '/^    fn release[(]/,/^    }/p' | sed '1,/^    ) {/d;$d;s/self.saved/*saved/'
+      sed -n '/^    fn release[(]/,/^    }/p' | sed '1d;$d;s/self.saved/*saved/'
     echo '}'
   } > "$out/release-guard.rs"
+  test "$(wc -l < "$out/release-guard.rs")" -gt 2
   body '^    fn drop[(]' \
     's/self.saved.take()/saved.take()/;s/setup.restore(\&mut LinuxSignalIo)/setup.restore(signals)/' > "$out/drop-guard.rs"
 
