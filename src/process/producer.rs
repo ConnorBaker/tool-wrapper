@@ -130,6 +130,7 @@ pub(super) fn run<
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(effects).state() is Pending, old(exit).phase() is Ready,
     ensures completion::completed(report.result(),final(effects).state(),callback,final(exit).phase(),r),
+        completion::completed_exit(report.result(),old(exit),final(exit)),
 ))]
 pub(super) fn finish<G: Completion<C, Error = E>, I: ExitIo, C, E>(
     effects: &mut G,

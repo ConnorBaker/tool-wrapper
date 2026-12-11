@@ -13,7 +13,7 @@ use crate::{
     command_drop,
     inheritance::{self as files, HookTarget},
     launch::{self, Stage},
-    native_child, native_commit,
+    native_child, native_commit, native_exit_signal,
     native_delivery::{self as delivery, Architecture, Libc, ProcessId},
     native_pipes::native_parent::{self, ForkTimeline, LaunchWriter, ParentRelease},
     native_pipes::{Command as NativeCommand, Lease, retire_configured_stdio},
@@ -98,28 +98,31 @@ verus! {
     }
 
     #[cfg(pinned_response)]
-    pub(crate) closed spec fn settled<K:ForkTimeline,S:signals::SignalIo<Mask=crate::native_delivery::Mask,Error=Error>,C>(
+    pub(crate) closed spec fn settled<K:ForkTimeline,S:signals::SignalIo<Mask=crate::native_delivery::Mask,Error=Error>,
+        X:native_exit_signal::Kernel,C>(
         before:&K, command:NativeCommand, scratch:Scratch, name:&[u8], callback:C,
-        state:completion::CompletionState<C,Error>, phase:completion::ExitPhase, r:NativeRun<K,S>,
+        state:completion::CompletionState<C,Error>, exit_before:&native_exit_signal::Exit<X>,
+        exit_after:&native_exit_signal::Exit<X>, r:NativeRun<K,S>,
     ) -> bool {
         let (report,release) = r.2@;
         &&& supervised(before,command,scratch,Some(name),report,release,&r.1)
-        &&& completion::completed(report.result(),state,callback,phase,r.0)
+        &&& completion::completed(report.result(),state,callback,exit_after.phase(),r.0)
+        &&& completion::completed_exit(report.result(),exit_before,exit_after)
         &&& report.result() matches Ok(Outcome::Exited(status))
             ==> crate::reaped_status(release.stage,report,status)
     }
 
     #[cfg(pinned_response)]
-    fn native_run<K,S,P,D,G,I,C,const MUSL:bool>(
+    fn native_run<K,S,P,D,G,X,C,const MUSL:bool>(
         pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, diagnostic:&mut D, arch:Architecture, libc:Libc,
-        name:&[u8], resources:&mut G, exit:&mut I, command:NativeCommand, scratch:Scratch, callback:C,
+        name:&[u8], resources:&mut G, exit:&mut native_exit_signal::Exit<X>, command:NativeCommand, scratch:Scratch, callback:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>>)
         where K:ForkTimeline<Child=S>+command_drop::Runtime, S:native_child::Kernel, P:ProcessId, D:LaunchWriter<K>,
-            G:Completion<C,Scratch=Scratch,Error=Error>, I:ExitIo,
+            G:Completion<C,Scratch=Scratch,Error=Error>, X:native_exit_signal::Kernel,
         requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
             files::captured_bindings(command.captures(),pipes.table()), old(diagnostic).enabled(),
             old(resources).state() is Pending, old(exit).phase() is Ready,
-        ensures settled(&pipes, command, scratch, name, callback, final(resources).state(),final(exit).phase(),r),
+        ensures settled(&pipes, command, scratch, name, callback, final(resources).state(),old(exit),final(exit),r),
             final(diagnostic).attempts() == match r.2@.1.diagnostic {
                 Some(attempt) => old(diagnostic).attempts().push(attempt), None => old(diagnostic).attempts(),
             },
@@ -128,16 +131,16 @@ verus! {
     }
 
     #[cfg(pinned_response)]
-    pub(crate) fn native_run_then<K,S,P,D,G,I,C,const MUSL:bool>(
+    pub(crate) fn native_run_then<K,S,P,D,G,X,C,const MUSL:bool>(
         pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, diagnostic:&mut D, arch:Architecture, libc:Libc,
-        name:&[u8], resources:&mut G, exit:&mut I, command:NativeCommand, scratch:Scratch, complete:C,
+        name:&[u8], resources:&mut G, exit:&mut native_exit_signal::Exit<X>, command:NativeCommand, scratch:Scratch, complete:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>>)
         where K:ForkTimeline<Child=S>+command_drop::Runtime, S:native_child::Kernel, P:ProcessId, D:LaunchWriter<K>,
-            G:Completion<C,Scratch=Scratch,Error=Error>, I:ExitIo,
+            G:Completion<C,Scratch=Scratch,Error=Error>, X:native_exit_signal::Kernel,
         requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
             files::captured_bindings(command.captures(),pipes.table()), old(diagnostic).enabled(),
             old(resources).state() is Pending, old(exit).phase() is Ready,
-        ensures settled(&pipes, command, scratch, name, complete, final(resources).state(),final(exit).phase(),r),
+        ensures settled(&pipes, command, scratch, name, complete, final(resources).state(),old(exit),final(exit),r),
             final(diagnostic).attempts() == match r.2@.1.diagnostic {
                 Some(attempt) => old(diagnostic).attempts().push(attempt), None => old(diagnostic).attempts(),
             },

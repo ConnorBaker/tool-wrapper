@@ -191,6 +191,13 @@ pub(super) fn cli_status<I: ExitIo, D: LaunchDiagnostic>(
 }
 
 verus! {
+    pub(super) open spec fn completed_exit<E,I: ExitIo>(outcome: Result<Outcome<E>,E>, before: &I, after: &I) -> bool {
+        match outcome {
+            Ok(Outcome::Exited(status)) if status.0 != 0 => exit_path(status,before,after),
+            _ => *before == *after,
+        }
+    }
+
     pub(super) open spec fn completed<C,E>(outcome: Result<Outcome<E>, E>, state: CompletionState<C,E>,
         callback: C, phase: ExitPhase, result: Result<i32,E>) -> bool {
         match outcome {

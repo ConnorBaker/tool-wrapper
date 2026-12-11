@@ -3179,13 +3179,19 @@ launch failure the diagnostic uses the original error and the program from
 the live command, before command cleanup. The same report determines whether
 to discard or call the original callback and how to project the final status.
 An exited result retains the exact terminal word from the owned child's
-wait. Kani executes the production runner with a hook-owned drop observer.
+wait. The returning continuation uses the actual native signal adapter for
+that word, with selected-signal disposition, unmask and raise effects from
+its starting caller state. Every other returning branch preserves that
+state. Erasing the low byte of the wait word fails both the result and
+signal-path postconditions. Kani executes the production runner with a
+hook-owned drop observer.
 Changing the diagnostic to act on setup failure fails both its omission and
 forbidden-emission assertions. The theorem assumes returning logical stderr
-attempts, the native launch contracts, and the completion and exit ports.
-Physical stderr formatting and delivery, caller destructor and callback
-effects, and their possible nonreturn remain explicit boundaries.
-[Producer composition](../proof/public_producer.rs) · [Pinned source](../nix/public-producer.nix) · [Native retirement](../proof/native_parent.rs) · [Kani observer](../proof/producer_runner.rs)
+attempts, the native launch and exit primitive contracts, and the completion
+port. The continuation's starting signal state, physical stderr formatting
+and delivery, caller destructor and callback effects, and possible
+nonreturn remain explicit boundaries.
+[Producer composition](../proof/public_producer.rs) · [Pinned source](../nix/public-producer.nix) · [Native retirement](../proof/native_parent.rs) · [Native exit signals](../proof/native_exit_signal.rs) · [Kani observer](../proof/producer_runner.rs)
 
 `edit_output` observes the pinned Rust command's configured cwd and preserves
 the exact joined bytes at preflight and error projection. A failed preflight
