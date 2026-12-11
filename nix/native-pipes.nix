@@ -208,11 +208,22 @@ runCommand "rust-spawn-pipe-ownership" { } ''
       echo '{'
       sed -n '24,28p' src/fcntl/fcntl.c | sed \
         -e 's/int ret = __syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, arg);/let raw = io.fcntl_duplicate(opcode,source,command,minimum,fd);/' \
-        -e 's/if (ret != -EINVAL) {/proof! { assert(raw != -22); }/' \
+        -e 's/if (ret != -EINVAL) {/if raw != -22 {/' \
         -e 's/if (ret >= 0)/if raw >= 0 { proof_decl! { let ghost copied = *io; }/' \
         -e 's/__syscall(SYS_fcntl, ret, F_SETFD, FD_CLOEXEC);/proof! { io.descriptor_cut(); } repeat_cloexec(io,raw as i32,2,1); proof! { native_commit::retain(\&before,\&copied,io); } }/' \
         -e 's/return __syscall_ret(ret);/raw/'
-      echo '}'
+      echo '} else {'
+      echo 'proof_decl! { let ghost refused = *io; }'
+      sed -n '30,37p' src/fcntl/fcntl.c | sed \
+        -e 's/ret = __syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, 0);/let probe = io.fcntl_duplicate(opcode,source,command,0,fd); proof! { native_commit::retain(\&before,\&refused,io); }/' \
+        -e 's/if (ret != -EINVAL) {/if probe != -22 {/' \
+        -e 's/if (ret >= 0) __syscall(SYS_close, ret);/if probe >= 0 { proof_decl! { let ghost temporary = *io; } let _ = io.kernel_close(closing,probe as i32); proof! { native_commit::retain(\&before,\&temporary,io); assert(current_slots(io) =~= current_slots(\&before)); } }/' \
+        -e 's/return __syscall_ret(-EINVAL);/-22i64/' \
+        -e 's/^[[:blank:]]*}$/} else {/' \
+        -e 's/ret = __syscall(SYS_fcntl, fd, F_DUPFD, arg);/proof_decl! { let ghost retested = *io; } let plain = io.fcntl_duplicate(opcode,source,0,minimum,fd); proof! { native_commit::retain(\&before,\&retested,io); }/' \
+        -e 's/if (ret >= 0) __syscall(SYS_fcntl, ret, F_SETFD, FD_CLOEXEC);/proof! { assert(plain < 0); }/' \
+        -e 's/return __syscall_ret(ret);/plain/'
+      echo '} } }'
     } > "$out/musl-owned-duplicate.rs"
     grep -Eq '^#define __NR_pipe2[[:blank:]]+59$' arch/aarch64/bits/syscall.h.in
     grep -Eq '^#define __NR_pipe2[[:blank:]]+293$' arch/x86_64/bits/syscall.h.in
@@ -374,6 +385,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     uapi=${vendor}/linux-raw-sys-0.12.1/src/$arch/general.rs
     grep -Fxq 'pub const O_PATH: u32 = 2097152;' "$uapi"
     grep -Fxq 'pub const O_CLOEXEC: u32 = 524288;' "$uapi"
+    grep -Fxq 'pub const F_DUPFD: u32 = 0;' "$uapi"
     case "$arch" in aarch64) pipe2=59;; x86_64) pipe2=293;; esac
     grep -Fxq "pub const __NR_pipe2: u32 = $pipe2;" "$uapi"
   done

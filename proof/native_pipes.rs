@@ -379,13 +379,15 @@ spec fn duplicate_call(target:OpenTarget, source:i32, command:u32, minimum:i32) 
     Call::Duplicate(if target.abi() is Arm { 25 } else { 72 },source,command,minimum)
 }
 
-spec fn duplicate_slots(before:PhysicalSlots, after:PhysicalSlots, source:i32, raw:i64) -> bool {
+spec fn duplicate_slots(
+    before:PhysicalSlots, after:PhysicalSlots, source:i32, minimum:i32, cloexec:bool, raw:i64,
+) -> bool {
     if raw < 0 { after == before } else {
         let copy = raw as u32;
         let borrowed = before[source as u32];
-        &&& raw >= 3 && before.contains_key(source as u32) && !before.contains_key(copy)
+        &&& raw >= minimum && before.contains_key(source as u32) && !before.contains_key(copy)
         &&& after == before.insert(copy,PhysicalSlot {
-            descriptor: Descriptor { close_on_exec: true, ..borrowed.descriptor }, ..borrowed
+            descriptor: Descriptor { close_on_exec: cloexec, ..borrowed.descriptor }, ..borrowed
         })
     }
 }
@@ -410,15 +412,22 @@ trait Linux: low::Linux {
             native_commit::carries_slots(old(self),final(self)),
             pipe_effect(old(self),final(self),pipe_reply(*final(fds),raw));
 
+    // A live source and an implemented, unfiltered duplicate command leave
+    // the soft fd limit as the reason the zero minimum can return EINVAL.
+    spec fn descriptor_limit(&self) -> nat;
     fn fcntl_duplicate(&mut self, opcode:u32, source:i32, command:u32, minimum:i32, fd:&FileDesc)
         -> (raw:i64)
-        requires source == fd.slot, source >= 0, command == F_DUPFD_CLOEXEC, minimum == 3,
+        requires source == fd.slot, source >= 0,
+            command == F_DUPFD_CLOEXEC && (minimum == 3 || minimum == 0) || command == 0 && minimum == 3,
             Call::Duplicate(opcode,source,command,minimum) == duplicate_call(old(self).target(),source,command,minimum),
         ensures -4095 <= raw <= i32::MAX,
-            // The musl retest and fallback after EINVAL need their own effect law.
-            old(self).target() is Musl ==> raw != -22,
-            raw >= 0 ==> current_slots(old(self))[source as u32].descriptor.description == fd.description@,
-            duplicate_slots(current_slots(old(self)),current_slots(final(self)),source,raw),
+            raw == -22 && minimum == 0 ==> old(self).descriptor_limit() == 0,
+            final(self).descriptor_limit() == old(self).descriptor_limit(),
+            raw >= 0 ==> raw < old(self).descriptor_limit(),
+            raw >= 0 ==> current_slots(old(self))[source as u32].descriptor.description == fd.description@
+                && first_vacancy(old(self).table(),minimum as u32,raw as u32),
+            duplicate_slots(current_slots(old(self)),current_slots(final(self)),source,minimum,
+                command == F_DUPFD_CLOEXEC,raw),
             final(self).history() == old(self).history().push((
                 Call::Duplicate(opcode,source,command,minimum),fd_word(raw))),
             native_commit::carries_slots(old(self),final(self)),
@@ -655,17 +664,34 @@ spec fn duplicate_effect<K:Linux>(before:&K, after:&K, source:FileDesc, r:Result
     &&& match r {
         Ok(copy) => {
             &&& same_description(source,copy) && fresh(before.table(),Some(copy))
+            &&& first_vacancy(before.table(),3,copy.slot as u32)
             &&& after.table() == adopt(before.table(),Some(copy))
-            &&& duplicate_slots(current_slots(before),current_slots(after),source.slot,copy.slot as i64)
+            &&& duplicate_slots(current_slots(before),current_slots(after),source.slot,3,true,copy.slot as i64)
             &&& after.history()[cut] == (call,Reply::Opened(copy.slot))
             &&& if before.target() is Musl {
                 after.history().len() == cut + 2
                 && repeated_cloexec_recorded(before.target(),after.history(),Reply::Opened(copy.slot))
             } else { after.history().len() == cut + 1 }
         },
-        Err(error) => after.history().len() == cut + 1
-            && after.history()[cut] == (call,Reply::Error(K::raw_errno(error)))
-            && after.table() == before.table() && current_slots(after) == current_slots(before),
+        Err(error) => {
+            let errno = K::raw_errno(error);
+            &&& after.table() == before.table() && current_slots(after) == current_slots(before)
+            &&& if before.target() is Musl && after.history()[cut] == (call,Reply::Error(22)) {
+                let (probe,reply) = after.history()[cut+1];
+                &&& probe == duplicate_call(before.target(),source.slot,F_DUPFD_CLOEXEC,0)
+                &&& match reply {
+                    Reply::Opened(fd) => after.history().len() == cut + 3 && errno == 22
+                        && after.history()[cut+2].0 == super::native_direct_output::close_call(before.target().abi(),fd),
+                    Reply::Error(22) => after.history().len() == cut + 3
+                        && after.history()[cut+2] ==
+                            (duplicate_call(before.target(),source.slot,0,3),Reply::Error(errno)),
+                    Reply::Error(_) => after.history().len() == cut + 2 && errno == 22,
+                    _ => false,
+                }
+            } else {
+                after.history().len() == cut + 1 && after.history()[cut] == (call,Reply::Error(errno))
+            }
+        },
     }
 }
 
@@ -680,7 +706,9 @@ fn duplicate_once<K: Linux>(
 ) -> Result<FileDesc,K::Error> {
     proof_decl! { let ghost before = *io; }
     let target = io.open_target();
-    let opcode = if matches!(target.architecture(),Abi::Arm) { arm::__NR_FCNTL } else { x86::__NR_FCNTL };
+    let (opcode, closing) = if matches!(target.architecture(),Abi::Arm) {
+        (arm::__NR_FCNTL,arm::__NR_CLOSE)
+    } else { (x86::__NR_FCNTL,x86::__NR_CLOSE) };
     proof! { io.descriptor_cut(); }
     let raw = match target {
         OpenTarget::Gnu(_) => include!(concat!(env!("NATIVE_PIPES"), "/gnu-owned-duplicate.rs")),
@@ -688,10 +716,10 @@ fn duplicate_once<K: Linux>(
     };
     proof! {
         io.descriptor_cut();
-        let cut = before.history().len() as int;
-        assert(io.history()[cut] == (duplicate_call(target,source,command,minimum),fd_word(raw)));
-        assert(io.history().len() == cut + if target is Musl && raw >= 0 { 2int } else { 1int });
         if raw >= 0 {
+            let cut = before.history().len() as int;
+            assert(io.history()[cut] == (duplicate_call(target,source,command,minimum),fd_word(raw)));
+            assert(io.history().len() == cut + if target is Musl { 2int } else { 1int });
             let copy = raw as u32;
             let slots = current_slots(io);
             assert(io.table() =~= before.table().insert(copy,slots[copy].descriptor));

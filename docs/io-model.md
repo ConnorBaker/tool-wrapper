@@ -1499,6 +1499,19 @@ redirection allocates above 2 under the reservation law. Capturing the
 sources in advance preserves alias configurations such as exchanging
 stdout and stderr.
 
+On success, owned duplication adds the first free slot at or above the
+minimum. The new slot shares the original open file description and carries
+close-on-exec. Musl repeats the flag write on a successful atomic duplicate.
+After `EINVAL`, musl retests with minimum zero. It closes any temporary
+copy and returns the original `EINVAL`. If the retest returns `EINVAL`
+too, musl tries ordinary duplication. With the implemented Linux commands,
+true kernel replies and a stable soft descriptor limit, this second
+`EINVAL` establishes a zero limit. Ordinary duplication then returns an
+error, which musl propagates. Each returning branch preserves the original
+bindings and prior slot samples. If an environment substitutes `EINVAL`
+or changes the limit during the retest, an ordinary duplicate can reach
+the separately failing flag write.
+
 Before credentials, process-group setup or hooks, the child applies
 stdin, stdout and stderr in order. An inherited stream makes no request.
 Each interrupted `dup2` retries with the same source and destination.
