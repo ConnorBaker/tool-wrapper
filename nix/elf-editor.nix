@@ -117,8 +117,8 @@ runCommand "native-elf-editor" { } ''
     's/self.data.cache.result(row.data(LittleEndian, self.data))/row.data(elf_wire_rows::LittleEndian, \&self.data, state)/' | wrap strings
   awk '/^impl elf::ObjectRow for SectionHeader64/,/^}/' "$reader" > "$TMPDIR/row"
   body "$TMPDIR/row" "    fn read<" '    ' | sed '1d' | wrap read_row
-  table_body program_count | sed -z \
-    's/self.data\n            \.cache\n            \.result(self.header.phnum(LittleEndian, self.data))/self.header.phnum(LittleEndian, \&self.data, state)/' | wrap program_count
+  table_body program_count | sed \
+    's/self.data.cache.result(self.header.phnum(LittleEndian, self.data))/self.header.phnum(LittleEndian, \&self.data, state)/' | wrap program_count
   body "$artifact" 'fn malformed_elf(' "" | sed '1d;
     s/io::Error::other("\(.*\)")/diagnostic(Error::Malformed, b"\1")/' | wrap malformed_elf
   body "$reader" '    fn length(' '    ' | sed '1d;s/self.data.file.size()/self.data.length()/' | wrap artifact_length
