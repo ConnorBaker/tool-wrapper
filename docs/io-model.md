@@ -312,6 +312,11 @@ and one initially disarmed command hook retains that exact slot. The
 original and all other bindings remain intact. On failure the descriptor
 table and command captures remain as they were at the attempt, the report
 retains the original error, and launch skips the supervisor hook and fork.
+The request and returned slot or errno extend the same physical descriptor
+history used for fork and retirement. Projecting its two slot maps gives
+the lease binding law. The raw Rustix syscall uses the lease's slot,
+command 1030 and minimum slot 3.
+[Native duplicate refinement](../proof/response_stage.rs)
 
 A subsequent successful fork inherits the retained binding in the child.
 The child's standard-stream replacement or closure of the original slot
