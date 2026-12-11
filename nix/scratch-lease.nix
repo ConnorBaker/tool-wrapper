@@ -416,7 +416,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   test "$(sed -n '905p' sys/fs/unix.rs)" = '                if name_bytes == b"." || name_bytes == b".." {'
   test "$(sed -n '906p' sys/fs/unix.rs)" = '                    continue;'
   body '^    fn opened_identity[(]' '^    }$' | sed \
-    's/file.metadata()/kernel.descriptor_status(file)/' > "$out/release_fstat.rs"
+    's/file.metadata()/descriptor_status(kernel,target,file)/' > "$out/release_fstat.rs"
   {
     echo '{'
     body '^fn path_identity[(]' '^}$' | sed 's/fs::symlink_metadata(path)/info/;s/e.kind() == io::ErrorKind::NotFound/e == ENOENT/'

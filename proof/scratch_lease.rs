@@ -5,6 +5,7 @@ use crate::file_identity::FileIdentity;
 use crate::inheritance::{Descriptor, DescriptorTable};
 use crate::native_directory::{self, Physical};
 use crate::native_fcntl::Target;
+use crate::native_fd_status;
 use crate::native_metadata::{Stat, file_identity};
 use crate::native_path_status::{self as status, Kernel as PathKernel};
 use acquisition::removal::tree as traversal;
@@ -217,15 +218,12 @@ verus! {
         prefix.is_prefix_of(history) && status::observed(target,before.linked(),path,history.skip(prefix.len() as int),answer)
     }
 
-    struct OpenedStatus {slot:u32, result:Result<Stat,i32>}
-
-    // Linux observations for the one physical actor also used by traversal.
+    // The raw ABI layer supplies the initialized record from this live file.
     trait ReleaseKernel: Linux<File=Owner> + Branch + PathKernel + acquisition::Blocking {
-        spec fn last_fstat(&self) -> OpenedStatus;
-        fn descriptor_status(&mut self,file:&Owner) -> (r:Result<Stat,i32>)
-            requires live(descriptor_view(old(self)),*file),
-            ensures status::preserved(old(self),final(self)), final(self).last_fstat()==(OpenedStatus{slot:file.slot,result:r}),
-                r matches Ok(info) ==> (info.dev,info.ino)==file.inode;
+        proof fn observed_inode(&self,target:Target,file:Owner,receipt:native_fd_status::Receipt,result:Stat)
+            requires live(descriptor_view(self),file), file.slot<=i32::MAX,
+                native_fd_status::observed(target,self.linked(),file.slot as i32,receipt,Ok(result)),
+            ensures (result.dev,result.ino)==file.inode;
 
         // Scope assumption on Linux's matching no-follow status observation.
         // The namespace key selected by the checked path is the live directory
@@ -261,13 +259,22 @@ verus! {
         include!(concat!(env!("RUST_SCRATCH"),"/flock.rs"))
     }
 
-    fn descriptor_identity<K:ReleaseKernel>(kernel:&mut K,file:&Owner)->(r:Result<FileIdentity,i32>)
-        requires live(descriptor_view(old(kernel)),*file),
+    fn descriptor_status<K:ReleaseKernel>(kernel:&mut K,target:Target,file:&Owner)->(r:Result<Stat,i32>)
+        requires live(descriptor_view(old(kernel)),*file), file.slot<=i32::MAX,
         ensures status::preserved(old(kernel),final(kernel)),
-            final(kernel).last_fstat().slot==file.slot,
-            r==match final(kernel).last_fstat().result {
-                Ok(info)=>Ok((info.dev,info.ino)),Err(e)=>Err(e),
-            },
+            r matches Ok(info) ==> (info.dev,info.ino)==file.inode,
+    {
+        let before=Ghost(*kernel);
+        let (answer,receipt)=native_fd_status::fstat(kernel,target,file.slot as i32);
+        proof {
+            if let Ok(info)=answer {before@.observed_inode(target,*file,receipt@,info);}
+        }
+        answer
+    }
+
+    fn descriptor_identity<K:ReleaseKernel>(kernel:&mut K,target:Target,file:&Owner)->(r:Result<FileIdentity,i32>)
+        requires live(descriptor_view(old(kernel)),*file), file.slot<=i32::MAX,
+        ensures status::preserved(old(kernel),final(kernel)),
             r matches Ok(id) ==> id==file.inode,
     {
         include!(concat!(env!("RUST_SCRATCH"),"/release_fstat.rs"))
@@ -343,7 +350,7 @@ verus! {
             r
         }
         fn opened_identity(&mut self,file:&Owner)->(r:Result<FileIdentity,i32>) {
-            let r=descriptor_identity(&mut self.kernel,file);
+            let r=descriptor_identity(&mut self.kernel,self.target,file);
             proof {self.stage=Ghost(LeasePhase::Cleaning(old(self).stage@->Cleaning_0,*file,Observation::Open(r)));}
             r
         }
