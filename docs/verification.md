@@ -777,9 +777,20 @@ proof takes each admitted caller destructor's returning effects from
 that caller and each atomic prior count from the modification order.
 The scope preserves live Rust descriptor ownership and excludes competing
 descriptor mutation during each primitive observation. Linux supplies
-numeric close on each last release. Panic, abort and image replacement
-during destructor code remain distinct from ordinary completion. The
-count stays below machine wrap while any overflow abort is pending. Fork
+numeric close on each last release. Normal parent command destruction
+shares the callback and stdio traversal after the supervised report is
+formed. The whole registered supervisor closure owns only copied setup
+state, so its destruction preserves the descriptor table. A return
+delivers the report formed before any caller destructor, including the
+original primary error, cleanup and restoration observations. An abrupt
+caller destructor hands off the exact completed prefix, active callback
+and pending command to the external runtime. The completion law rejects
+a traversal that continues after that handoff. Rust unwinding supplies any
+subsequent destructor effects, while abort, exit, replacement and pending
+execution have no ordinary report. The count stays below machine wrap
+while any overflow abort is pending.
+[Supervised parent](../proof/native_parent.rs) ·
+[Public command scope](../nix/native-delivery.nix) Fork
 and abrupt termination use the process lifecycle contracts. Application
 leaks can leave an owner permanently live. No production owner uses `Rc`
 or exports a weak reference. The Linux response fixture retains a staged

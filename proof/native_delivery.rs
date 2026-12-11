@@ -301,7 +301,7 @@ fn drive<'a, P, S, D>(
         old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
         S::members(watched_mask()).contains(17),
         watched == &watched_mask(), P::watches(*watched), S::members(*watched).contains(17), pid == expected@.0, lease == expected@.1,
-    ensures final(parent).state().saved is None,
+    ensures final(parent).state().saved is None, final(command).invocation().0 == old(command).invocation().0,
         launch::reported::<P>(final(parent).state().stage,watched_mask(),r),
         launch::signal_reported(final(parent).state().stage,final(signals),r),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
@@ -321,7 +321,7 @@ fn supervise_command<P, S, D, K>(
     requires old(parent).state() == (State { saved: None, stage: Stage::Initial }),
         old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
         S::members(watched_mask()).contains(17),
-    ensures final(parent).state().saved is None,
+    ensures final(parent).state().saved is None, final(command).invocation().0 == old(command).invocation().0,
         launch::reported::<P>(final(parent).state().stage,watched_mask(),r),
         launch::signal_reported(final(parent).state().stage,final(signals),r),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
@@ -335,7 +335,7 @@ fn supervise_command<P, S, D, K>(
 pub(super) fn run_command<P, S, D, K>(
     parent: &mut P, mut command: P::Command, duplicate: &D, lease: Option<&D::File>,
     signals: &mut S, kernel: &mut K, arch: Architecture, libc: Libc,
-) -> (r: Report<P::Error>)
+) -> (r: (Report<P::Error>,P::Command))
     where P: Parent<Mask = Mask>,
         S: SignalIo<Mask = Mask, Child = P::Action, Error = P::Error>,
         D: Duplicate<File = <P::Command as HookTarget>::File, Error = P::Error>,
@@ -343,9 +343,9 @@ pub(super) fn run_command<P, S, D, K>(
     requires old(parent).state() == (State { saved: None, stage: Stage::Initial }),
         old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
         S::members(watched_mask()).contains(17),
-    ensures final(parent).state().saved is None,
-        launch::reported::<P>(final(parent).state().stage,watched_mask(),r),
-        launch::signal_reported(final(parent).state().stage,final(signals),r),
+    ensures final(parent).state().saved is None, r.1.invocation().0 == command.invocation().0,
+        launch::reported::<P>(final(parent).state().stage,watched_mask(),r.0),
+        launch::signal_reported(final(parent).state().stage,final(signals),r.0),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
             final(parent).invoked() == Some((command.invocation().0,Some(admission.group.configured()))),
         final(kernel).queries() == old(kernel).queries().push(getpid_opcode(arch)),

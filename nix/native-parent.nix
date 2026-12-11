@@ -8,7 +8,9 @@ runCommand "tool-wrapper-native-parent" { } ''
   sed -n '/^impl launch::Parent for LinuxLaunch/,/^}/p' "$parent" > "$TMPDIR/parent"
   sed -n '/^    fn install(/,/^    }/p' "$TMPDIR/parent" > "$TMPDIR/install"
   test "$(sed -n '/^            command.pre_exec/p' "$TMPDIR/install")" = '            command.pre_exec(move || {'
-  test "$(sed -n '/^                match launch::before_exec/p' "$TMPDIR/install")" = '                match launch::before_exec(&mut LinuxParentDeath, &mut LinuxSignalIo, &setup)? {'
+  # The whole move closure captures only the copied setup value. Creating
+  # Linux adapters is inside invocation and does not create captured fields.
+  test "$(sed -n '/^            command.pre_exec/,/^            });/p' "$TMPDIR/install" | xargs)" = 'command.pre_exec(move || { match launch::before_exec(&mut LinuxParentDeath, &mut LinuxSignalIo, &setup)? { launch::ChildStep::Exec => Ok(()), launch::ChildStep::Exit(code) => libc::_exit(code), } });'
   sed -n 's/^            command.pre_exec(move || {/crate::pre_exec::register(\&mut command.hooks,CommandHook::Supervisor(setup))/p' "$TMPDIR/install" > "$out/install.rs"
 
   sed -n '/^impl inheritance::HookTarget for Command/,/^}/p' "$files" |

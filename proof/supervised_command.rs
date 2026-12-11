@@ -709,13 +709,6 @@ pub(super) closed spec fn admissible_native(command:&Command) -> bool {
     &&& native_parent::direct_captures(command)
 }
 
-pub(super) proof fn ordinary_callbacks(command:&Command)
-    requires admissible_native(command),
-    ensures forall|i:int| 0 <= i < command.hooks@.len() ==> !(#[trigger] command.hooks@[i] is Supervisor),
-{
-    native_parent::direct_has_no_supervisor(command);
-}
-
 pub(super) open spec fn same_configuration(prior:Command, current:Command) -> bool {
     current == (Command { saw_nul: current.saw_nul, hooks: current.hooks, ..prior })
         && current.fork_fields().1 == prior.fork_fields().1

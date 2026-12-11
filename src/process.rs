@@ -243,8 +243,10 @@ impl Tool {
     ///
     /// The report records setup or supervision errors, launch failure and the
     /// child's terminal status independently of any failure restoring the
-    /// caller's signal state. Inspect restoration before continuing work that
-    /// requires the caller's original signal settings.
+    /// caller's signal state. The report records restoration before the
+    /// consumed command is dropped. Caller-supplied capture destructors can
+    /// change the process afterward. A destructor that does not return
+    /// prevents this call from delivering the report.
     /// An implicit output pipe produces `InvalidInput`. After a fatal supervision
     /// error the wrapper probes the child, sends SIGKILL if still owned, and
     /// waits after success or ESRCH. ECHILD ends cleanup immediately.

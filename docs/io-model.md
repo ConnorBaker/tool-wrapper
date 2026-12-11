@@ -1762,6 +1762,19 @@ lock's observation contract.
 [Fork and exec refinement](../proof/launch_channel.rs) ·
 [Native command admission](../proof/native_pipes.rs)
 
+The by-value supervised call computes its report before destroying its
+parent command. The report keeps the primary and cleanup observations and
+the exact signal restoration attempts at their original point in time.
+The returning call then drops the initialized callbacks and configured
+owned streams of that same parent command. The supervisor callback owns
+only its copied signal and parent data, so its parent destructor issues
+no signals or descriptor operations. Caller destructors can observe those
+earlier effects and can change the process afterward. If a destructor
+does not return, the computed report is never delivered to the caller.
+An unwind releases its still-initialized suffix under Rust's unwind
+contract. Abort, exit, image replacement, and a pending destructor
+expose only the prefix reached.
+
 ### In-place command admission
 
 A public in-place command captures its final environment override before

@@ -13,7 +13,7 @@ use crate::staged::Duplicate;
 use crate::supervision::DirectChild;
 use crate::wake::{self, Timeline};
 #[cfg(pinned_response)]
-use crate::{artifact_exact_write, response_stage, supervised_command};
+use crate::{artifact_exact_write, command_drop, response_stage, supervised_command};
 use crate::{fork_mask, native_group, native_signals};
 #[cfg(pinned_response)]
 use supervised_command::{Child, Effect, HookBatch};
@@ -208,16 +208,6 @@ pub(crate) closed spec fn owns_prefix(command: &Command, table: DescriptorTable)
 #[cfg(pinned_response)]
 pub(crate) closed spec fn direct_captures(command: &Command) -> bool {
     prefix_captures(command,command.hooks@.len() as int, |owner:Arc<Lease>| true)
-}
-
-#[cfg(pinned_response)]
-pub(crate) proof fn direct_has_no_supervisor(command:&Command)
-    requires direct_captures(command),
-    ensures forall|i:int| 0 <= i < command.hooks@.len() ==> !(#[trigger] command.hooks@[i] is Supervisor),
-{
-    assert forall|i:int| 0 <= i < command.hooks@.len() implies !(#[trigger] command.hooks@[i] is Supervisor) by {
-        assert(command.hooks@[i].capture() is Caller || command.hooks@[i].capture() is Lease);
-    }
 }
 
 #[cfg(pinned_response)]
@@ -517,17 +507,30 @@ impl<'a,D: response_stage::Fcntl<Lease>> Duplicate for LeaseDuplicate<'a,D> {
 }
 
 #[cfg(pinned_response)]
+struct ParentRelease<S> {
+    command: Command,
+    stage: Stage<Mask,Error>,
+    restored: S,
+    before: DescriptorTable,
+    callbacks: (Seq<command_drop::Receipt>,DescriptorTable),
+    after: DescriptorTable,
+}
+
+#[cfg(pinned_response)]
 fn run_command<T,K,S,D,P,const MUSL:bool>(
     terminal: T, pipes: K, command: Command, duplicate: &D, lease: Option<&Lease>,
     signals: &mut native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>, process: &mut P, arch: Architecture, libc: Libc,
-) -> (r: Report<Error>)
-    where T: native_group::Linux, K: ForkTimeline,
+) -> (r: (Report<Error>,Ghost<ParentRelease<native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>>>))
+    where T: native_group::Linux, K: ForkTimeline + command_drop::Runtime,
         S: crate::raw_sigaction::Kernel,
         D: response_stage::Fcntl<Lease>, P: ProcessId,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
-    ensures exists|stage: Stage<Mask,Error>| #[trigger] launch::reported::<LinuxLaunch<T,K>>(stage,delivery::watched_mask(),r)
-            && launch::signal_reported(stage,final(signals),r),
+    ensures launch::reported::<LinuxLaunch<T,K>>(r.1@.stage,delivery::watched_mask(),r.0),
+        launch::signal_reported(r.1@.stage,&r.1@.restored,r.0),
         final(process).queries() == old(process).queries().push(delivery::getpid_opcode(arch)),
+        r.1@.command.identity@ == command.identity@,
+        command_drop::complete(r.1@.command.hooks@,r.1@.callbacks.0,r.1@.before,r.1@.callbacks.1),
+        r.1@.after == retire_configured_stdio(r.1@.callbacks.1,&r.1@.command),
 {
     proof { delivery::watched_mask_members(); native_signals::watches_child::<S,MUSL>(); }
     let mut parent = LinuxLaunch {
@@ -536,9 +539,18 @@ fn run_command<T,K,S,D,P,const MUSL:bool>(
         saved: None,
         stage: Ghost(Stage::Initial),
     };
-    let report = delivery::run_command(&mut parent,command,&LeaseDuplicate(response_stage::Dup(duplicate)),lease,signals,process,arch,libc);
-    proof { assert(launch::reported::<LinuxLaunch<T,K>>(parent.stage@,delivery::watched_mask(),report)); }
-    report
+    let (report,command) = delivery::run_command(&mut parent,command,
+        &LeaseDuplicate(response_stage::Dup(duplicate)),lease,signals,process,arch,libc);
+    let ghost restored = *signals;
+    let ghost stage = parent.stage@;
+    let ghost owned = command;
+    let ghost before = parent.pipes.kernel.table();
+    proof {
+        assert(launch::reported::<LinuxLaunch<T,K>>(stage,delivery::watched_mask(),report));
+        assert(launch::signal_reported(stage,&restored,report));
+    }
+    let (after,callbacks) = command_drop::release(parent.pipes.kernel,command);
+    (report,Ghost(ParentRelease { command:owned, stage, restored, before, callbacks:callbacks@, after:after.table() }))
 }
 
 }

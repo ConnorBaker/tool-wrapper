@@ -67,7 +67,7 @@ runCommand "linux-native-delivery" { } ''
     echo '}'
   }
   body '^    pub fn run_command[(]' \
-    's/Self::supervise_command(/supervise_command(parent, /;s/lease)/duplicate, lease, signals, kernel, arch, libc)/' > "$out/run-command.rs"
+    's/Self::supervise_command(/let report = supervise_command(parent, /;s/lease)/duplicate, lease, signals, kernel, arch, libc); (report,command)/' > "$out/run-command.rs"
   body '^    fn supervise_command[(]' \
     -e 's/launch::run(/drive(/;s/\&mut LinuxLaunch { saved: \(.*\) },/parent, \1,/' \
     -e 's/\&crate::files::LinuxDescriptors,/duplicate,/;s/\&mut LinuxSignalIo,/signals,/' \

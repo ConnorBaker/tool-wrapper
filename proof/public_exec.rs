@@ -66,13 +66,13 @@ pub(super) trait Kernel: Linux + InPlace {
     fn destruction_scope(&self) -> (scope:Self::Destruction)
         ensures scope.pid() == self.tail().pid(), scope.table() == self.tail().table();
 
-    // The remaining Command fields deallocate private memory and retire
-    // the still-owned configured Stdio descriptors in declaration order.
-    fn finish_destruction(&mut self, cmd: Self::Command, scope:Self::Destruction, trace:Ghost<Seq<Receipt>>)
+    // Rejoin the actual process after the boxed closures and stdio owners.
+    fn finish_destruction(&mut self, cmd: Self::Command, scope:Self::Destruction, drop:Ghost<(Seq<Receipt>,DescriptorTable)>)
         requires usable(old(self)), scope.pid() == old(self).tail().pid(),
-            command_drop::complete(cmd.native().hooks@,trace@,old(self).tail().table(),scope.table()),
+            command_drop::complete(cmd.native().hooks@,drop@.0,old(self).tail().table(),drop@.1),
+            scope.table() == native_pipes::retire_configured_stdio(drop@.1,&cmd.native()),
         ensures usable(final(self)), Self::destroyed(old(self),final(self),cmd),
-            final(self).tail().table() == native_pipes::retire_configured_stdio(scope.table(),&cmd.native());
+            final(self).tail().table() == scope.table();
 
     fn fragments(&self, name: &[u8], program: &[u8], error: &Self::Error,
         after_name: &[u8], after_program: &[u8]) -> (r: Vec<Vec<u8>>)
@@ -120,8 +120,7 @@ fn drop_command<K:Kernel>(kernel:&mut K, command:K::Command)
 {
     let native = command.native_command();
     let scope = kernel.destruction_scope();
-    proof { native::ordinary_callbacks(&native); }
-    let (scope,trace) = command_drop::drop_callbacks(scope,native);
+    let (scope,trace) = command_drop::release(scope,native);
     kernel.finish_destruction(command,scope,trace);
 }
 

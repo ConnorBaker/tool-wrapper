@@ -60,7 +60,7 @@ runCommand "rust-linux-strong-owners" { } ''
   test "$(sed -n '4358p' alloc/src/vec/mod.rs)" = '            self.as_mut_ptr().cast_slice(self.len).drop_in_place()'
   grep -Fxq '            let layout = Layout::for_value_raw(ptr.as_ptr());' alloc/src/boxed.rs
   grep -Fxq '                self.1.deallocate(From::from(ptr.cast()), layout);' alloc/src/boxed.rs
-  sed -n '4358s/self.as_mut_ptr().cast_slice(self.len).drop_in_place()/{ let len = hooks.len(); drop_slice(\&mut flags,hooks,len) }/p' \
+  sed -n '4358s/self.as_mut_ptr().cast_slice(self.len).drop_in_place()/{ let len = hooks.len(); drop_slice(\&mut flags,hooks,len,owner) }/p' \
     alloc/src/vec/mod.rs > "$out/command-callbacks.rs"
 
   # The active application payload is File and the callback is a moved

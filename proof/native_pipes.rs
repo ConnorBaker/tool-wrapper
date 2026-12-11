@@ -45,6 +45,10 @@ pub(super) struct FileDesc {
     writer: bool,
 }
 
+impl FileDesc {
+    pub(super) closed spec fn owned_slot(&self) -> u32 { self.slot as u32 }
+}
+
 pub(super) enum Stdio {
     Inherit,
     Null,
@@ -815,11 +819,14 @@ pub(super) closed spec fn retire_parent(table:DescriptorTable,parent:&StdioPipes
     without(table,slots(parent.owners()))
 }
 
-pub(super) closed spec fn retire_configured_stdio(table:DescriptorTable,command:&Command) -> DescriptorTable {
-    let stdin = match command.stdin { Some(Stdio::Fd(fd)) => Some(fd), _ => None };
-    let stdout = match command.stdout { Some(Stdio::Fd(fd)) => Some(fd), _ => None };
-    let stderr = match command.stderr { Some(Stdio::Fd(fd)) => Some(fd), _ => None };
-    retire_parent(table,&StdioPipes { stdin, stdout, stderr })
+pub(super) open spec fn retire_configured_stream(table:DescriptorTable,stream:Option<Stdio>) -> DescriptorTable {
+    if let Some(Stdio::Fd(fd)) = stream { table.remove(fd.owned_slot()) } else { table }
+}
+
+pub(super) open spec fn retire_configured_stdio(table:DescriptorTable,command:&Command) -> DescriptorTable {
+    let after_stdin = retire_configured_stream(table,command.stdin);
+    let after_stdout = retire_configured_stream(after_stdin,command.stdout);
+    retire_configured_stream(after_stdout,command.stderr)
 }
 
 proof fn account(s0: DescriptorTable, s1: DescriptorTable, s2: DescriptorTable, s3: DescriptorTable,
