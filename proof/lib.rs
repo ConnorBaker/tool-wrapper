@@ -20,9 +20,9 @@ mod public_values;
 
 #[verus_verify]
 mod native_metadata;
+mod native_mkdir;
 #[verus_verify]
 mod native_path_status;
-mod native_mkdir;
 
 #[verus_verify]
 mod native_arc;
@@ -76,6 +76,7 @@ mod reservation_names;
 
 #[verus_verify]
 mod native_commit;
+mod native_named_entry;
 mod native_unlink;
 
 #[verus_verify]
