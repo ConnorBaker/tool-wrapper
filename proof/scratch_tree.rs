@@ -6,7 +6,7 @@ use crate::native_unlink::{self, Target};
 use crate::scratch_lease::named_cleanup::NamedRemoval;
 
 verus! {
-    pub(in crate::scratch_lease) type Path=Seq<Seq<u8>>;
+    pub(crate) type Path=Seq<Seq<u8>>;
     pub(in crate::scratch_lease) struct Level { pub(in crate::scratch_lease) parent:Option<i32>, pub(in crate::scratch_lease) name:Seq<u8>, pub(in crate::scratch_lease) slot:Option<i32>, pub(in crate::scratch_lease) calls:Seq<Call>, pub(in crate::scratch_lease) reply:Reply }
     spec fn self_target(f:Level,c:Call)->bool {
         f.slot is None || c.op==Operation::Unlink(AT_REMOVEDIR) || c.op==Operation::UnlinkPath
@@ -124,7 +124,7 @@ verus! {
     }
     pub(super) struct PendingFrame { start:nat, calls:Seq<Call>, children:Map<int,nat> }
 
-    pub(in crate::scratch_lease) trait Branch: Sized + Journal
+    pub(crate) trait Branch: Sized + Journal
         + crate::native_dirstream::DirectoryOpen
         + crate::native_fdopendir::Directory<Stream=Self::Cursor>
         + crate::native_dirstream::release::Streams
@@ -141,10 +141,11 @@ verus! {
         // A buffered record can outlive the named entry it observed.
         proof fn enumerated(&self, before:Self::Cursor, after:Self::Cursor,
             row:crate::native_readdir::Record, directory:&NativeDirectory<Self::Cursor>,
-            target:Target, initial:native_unlink::Entries)
+            target:Target, start:nat, initial:native_unlink::Entries)
             requires native_directory::sample(before,after,Some(row)),
                 directory.cursor()==after, directory.live(self.slots(),self.allocations(),target),
-                self.frame().stable, physical(initial,self.frame().unlinks,self.frame().entries),
+                self.frame().stable, start<=self.frame().unlinks.len(),
+                physical(initial,self.frame().unlinks.skip(start as int),self.frame().entries),
                 prepare::component(row.name@),
             ensures initial.contains_key((directory.object(),row.name@));
     }
@@ -161,7 +162,7 @@ verus! {
         if i==0 {original} else {log[i-1].after}
     }
 
-    pub(in crate::scratch_lease) closed spec fn physical(original:native_unlink::Entries, log:Seq<native_unlink::UnlinkObservation>, end:native_unlink::Entries)->bool {
+    pub(crate) closed spec fn physical(original:native_unlink::Entries, log:Seq<native_unlink::UnlinkObservation>, end:native_unlink::Entries)->bool {
         &&& end==at_cut(original,log,log.len() as int)
         &&& end.submap_of(original)
         &&& forall|i:int| 0<=i<log.len() ==> (#[trigger] log[i]).authoritative() && log[i].before==at_cut(original,log,i)
@@ -220,7 +221,7 @@ verus! {
                 directory.live(self.kernel.slots(),self.kernel.allocations(),self.target),prepare::component(row.name@),
             ensures self.origin@.contains_key((directory.object(),row.name@)),
         {
-            self.kernel.enumerated(before,directory.cursor(),row,directory,self.target,self.origin@);
+            self.kernel.enumerated(before,directory.cursor(),row,directory,self.target,self.scope_start@,self.origin@);
         }
 
         pub(super) proof fn binding_view(&self)
@@ -236,19 +237,25 @@ verus! {
         pub(super) proof fn same_storage(before:&Self,after:&Self)
             requires storage_frame(&before.kernel,&after.kernel), before.pending==after.pending,
                 before.finished==after.finished,before.target==after.target,before.origin==after.origin,
+                before.scope_start==after.scope_start,
             ensures before.accounted()==after.accounted(), uninterrupted(before,after),
                 before.calls()==after.calls(),
         {}
 
         spec fn raw_accounted(&self)->bool {
-            &&& self.pending@.start<=self.kernel.frame().unlinks.len()
+            &&& self.scope_start@<=self.pending@.start<=self.kernel.frame().unlinks.len()
             &&& unlink_reports(&self.kernel).skip(self.pending@.start as int)==pending_native(self.finished@,self.pending@,self.target)
+        }
+
+        spec fn scoped_log(&self)->Seq<native_unlink::UnlinkObservation> {
+            self.kernel.frame().unlinks.skip(self.scope_start@ as int)
         }
 
         fn recorded(&mut self, before:Ghost<Self>, call:Ghost<Call>)
             requires before@.accounted(), call@.op!=Operation::Recurse,
                 old(self).pending==before@.pending, old(self).finished==before@.finished,
                 old(self).target==before@.target, old(self).origin==before@.origin,
+                old(self).scope_start==before@.scope_start,
                 native_unlink::observed(&before@.kernel,&old(self).kernel,
                        native_call(before@.target,call@).0,call@.reply),
                 before@.permits(if call@.base==AT_FDCWD {None} else {Some(call@.base)},call@.name),
@@ -264,15 +271,15 @@ verus! {
                 let next=PendingFrame {start:preceding.start,calls:preceding.calls.push(call@),children:preceding.children};
                 record_direct(frames,preceding.calls,preceding.children,call@);
                 native_direct(frames,preceding,next,call@,self.target);
-                append_physical(self.origin@,before@.kernel.frame().unlinks,self.kernel.frame().unlinks.last());
-                assert(self.kernel.frame().unlinks =~= before@.kernel.frame().unlinks.push(self.kernel.frame().unlinks.last()));
                 let raw=self.kernel.frame().unlinks.last();
+                append_physical(self.origin@,before@.scoped_log(),raw);
+                assert(self.scoped_log() =~= before@.scoped_log().push(raw));
                 let report=native_call(self.target,call@);
                 self.kernel.local_lookup(&before@.kernel,report.0,call@.reply);
                 assert(coordinate_sample(self.kernel.frame().scope,raw));
-                let updated=self.kernel.frame().unlinks;
+                let updated=self.scoped_log();
                 assert forall|i:int| 0<=i<updated.len() implies coordinate_sample(self.kernel.frame().scope,#[trigger] updated[i]) by {
-                    if i<before@.kernel.frame().unlinks.len() {assert(updated[i]==before@.kernel.frame().unlinks[i]);}
+                    if i<before@.scoped_log().len() {assert(updated[i]==before@.scoped_log()[i]);}
                     else {assert(updated[i]==raw);}
                 }
                 assert((raw.request,native_unlink::result(raw.raw))==report);
@@ -290,21 +297,23 @@ verus! {
         }
         closed spec fn calls(&self)->Seq<Call> {self.pending@.calls}
         closed spec fn completions(&self)->Seq<Frame> {self.finished@}
-        closed spec fn raw_ops(&self)->Seq<NativeReply> {unlink_reports(&self.kernel)}
+        closed spec fn raw_ops(&self)->Seq<native_unlink::UnlinkObservation> {self.kernel.frame().unlinks}
         closed spec fn bindings(&self)->crate::native_dirstream::Bindings {crate::native_unlink::bindings(&self.kernel)}
         closed spec fn permits(&self,parent:Option<i32>,path:Seq<u8>)->bool {
             available(self.kernel.frame().scope,crate::native_unlink::bindings(&self.kernel),parent,path)
         }
-        closed spec fn span(&self)->(nat,Target,native_unlink::Entries,CoordinateScope) {(self.pending@.start,self.target,self.origin@,self.kernel.frame().scope)}
+        closed spec fn span(&self)->(nat,Target,native_unlink::Entries,CoordinateScope,nat) {
+            (self.pending@.start,self.target,self.origin@,self.kernel.frame().scope,self.scope_start@)
+        }
         closed spec fn accounted(&self)->bool {
             &&& self.raw_accounted()
             &&& self.kernel.frame().stable
             &&& self.kernel.returning_context()
             &&& layout(self.kernel.frame().scope,self.origin@)
             &&& root(&self.kernel)==Some(self.kernel.frame().scope.root)
-            &&& forall|i:int| 0<=i<self.kernel.frame().unlinks.len() ==>
-                coordinate_sample(self.kernel.frame().scope,#[trigger] self.kernel.frame().unlinks[i])
-            &&& physical(self.origin@,self.kernel.frame().unlinks,self.kernel.frame().entries)
+            &&& forall|i:int| 0<=i<self.scoped_log().len() ==>
+                coordinate_sample(self.kernel.frame().scope,#[trigger] self.scoped_log()[i])
+            &&& physical(self.origin@,self.scoped_log(),self.kernel.frame().entries)
             &&& pending(self.finished@,self.pending@.calls,self.pending@.children)
             &&& forall|i:int| 0<=i<self.finished@.len() ==> #[trigger] linked(self.finished@,i)
         }
@@ -400,8 +409,11 @@ verus! {
                 let at=path;
                 native_agree(child_view,after,slot,slot,child_count,path,at,self.target);
                 native_append(expanded(after,parent_index,n,path),expanded(after,slot,child_count,at),self.target);
-                assert(self.raw_ops().skip(parent.start as int) =~=
-                    old(self).raw_ops().skip(parent.start as int)+self.raw_ops().skip(observed.start as int));
+                let old_reports = unlink_reports(&old(self).kernel);
+                let reports = unlink_reports(&self.kernel);
+                assert(reports.take(old_reports.len() as int) =~= old_reports);
+                assert(reports.skip(parent.start as int) =~=
+                    old_reports.skip(parent.start as int)+reports.skip(observed.start as int));
                 self.pending=Ghost(resumed);
             }
             r
@@ -566,7 +578,7 @@ verus! {
         }
     }
 
-    pub(in crate::scratch_lease) type Namespace=Set<Path>;
+    pub(crate) type Namespace=Set<Path>;
     pub(in crate::scratch_lease) closed spec fn subtree(entries:Namespace,target:Path)->Option<crate::cleanup::Tree> {
         if entries.contains(target) {Some(entries.filter(|p:Path| under(target,p) && p.len()>target.len()))} else {None}
     }
@@ -646,7 +658,7 @@ verus! {
         }
     }
 
-    pub(in crate::scratch_lease) closed spec fn reachable_children(entries:Namespace,target:Path)->bool {
+    pub(crate) closed spec fn reachable_children(entries:Namespace,target:Path)->bool {
         forall|p:Path| (#[trigger] entries.contains(p)) && under(target,p) ==> entries.contains(target)
     }
     proof fn released_tree(trace:Seq<Effect>,target:Path,states:Seq<Namespace>,reply:Reply)
@@ -676,13 +688,13 @@ verus! {
         let slot=match sample.1 {Ok(s) if s.mode & 0o170000 != 0o120000=>opened(probe),_=>None};
         Frame{level:Level{parent:None,name,slot,calls,reply:r},nested:edges}
     }
-    pub(in crate::scratch_lease) struct CoordinateScope {
-        pub(in crate::scratch_lease) paths:Namespace,
-        pub(in crate::scratch_lease) names:Map<native_unlink::Name,Path>,
-        pub(in crate::scratch_lease) directories:Set<nat>,
-        pub(in crate::scratch_lease) root:(Seq<u8>,native_unlink::Name),
-        pub(in crate::scratch_lease) target:Path,
-        pub(in crate::scratch_lease) height:nat,
+    pub(crate) struct CoordinateScope {
+        pub(crate) paths:Namespace,
+        pub(crate) names:Map<native_unlink::Name,Path>,
+        pub(crate) directories:Set<nat>,
+        pub(crate) root:(Seq<u8>,native_unlink::Name),
+        pub(crate) target:Path,
+        pub(crate) height:nat,
     }
 
     impl crate::native_dirstream::DirectoryScope for CoordinateScope {
@@ -747,7 +759,7 @@ verus! {
         assert(scope.names[child].take(scope.target.len() as int) =~= scope.target);
     }
 
-    pub(in crate::scratch_lease) closed spec fn namespace_at(scope:CoordinateScope, entries:native_unlink::Entries)->Namespace {
+    pub(crate) closed spec fn namespace_at(scope:CoordinateScope, entries:native_unlink::Entries)->Namespace {
         reached(scope.paths,entries,scope.names)
     }
 
@@ -799,10 +811,10 @@ verus! {
 
     // The scope supplies coordinates for native directory entries. Its
     // lookup obligation is separate from chronology and state-change laws.
-    pub(in crate::scratch_lease) open spec fn root<K:native_unlink::Kernel<Scope=CoordinateScope> + ?Sized>(io:&K)
+    pub(crate) open spec fn root<K:native_unlink::Kernel<Scope=CoordinateScope> + ?Sized>(io:&K)
         ->crate::native_dirstream::RootLookup { Some(io.frame().scope.root) }
 
-    pub(in crate::scratch_lease) trait Journal:native_unlink::Kernel<Scope=CoordinateScope> {
+    pub(crate) trait Journal:native_unlink::Kernel<Scope=CoordinateScope> {
         spec fn stable_scope(&self, target:Path) -> bool;
 
         // The primitive Linux lookup resolves the final component from the
@@ -821,7 +833,7 @@ verus! {
             ensures reachable_children(namespace_at(self.frame().scope,self.frame().entries),self.frame().scope.target);
     }
 
-    pub(in crate::scratch_lease) closed spec fn native_selection(bindings:crate::native_dirstream::Bindings,
+    pub(crate) closed spec fn native_selection(bindings:crate::native_dirstream::Bindings,
             root:crate::native_dirstream::RootLookup,call:native_unlink::Call)->Option<native_unlink::Name> {
         match call {
             native_unlink::Call::UnlinkPath(_,path)=>crate::native_dirstream::addressed(bindings,None,path,root),
@@ -933,25 +945,27 @@ verus! {
         pub(in crate::scratch_lease) closed spec fn stable_scope(&self,target:Path)->bool {self.kernel.stable_scope(target)}
     }
 
-    fn remove_named<T:PathStatus,B:Branch>(
-        status:&mut T,streams:&mut Directory<B>,actions:&mut Recursive<B>,
+    fn continue_removal<B:Branch>(
+        observed:Result<Stat,i32>,streams:&mut Directory<B>,actions:&mut Recursive<B>,
         path:&[u8],target:Ghost<Path>,
     ) -> (r:Reply)
         requires old(actions).accounted(), old(streams).empty(), !path@.contains(0u8), old(actions).calls().len()==0,
-            old(actions).span().0==0, old(actions).raw_ops().len()==0, old(actions).stable_scope(target@),
+            old(actions).span().4==old(actions).raw_ops().len(), old(actions).stable_scope(target@),
             old(actions).namespace().contains(target@),old(actions).permits(None,path@),
             old(actions).at_level(None,path@,old(streams).depth()),
             old(actions).kernel.frame().scope.target==target@,
         ensures crate::cleanup::pruned(subtree(old(actions).namespace(),target@).unwrap(),
                 subtree(final(actions).namespace(),target@),r),
-            final(status).sampled().0==Location::Path(path@),
+            final(actions).accounted(), uninterrupted(old(actions),final(actions)),
+            extends(old(actions).raw_ops(),final(actions).raw_ops()),
+            old(actions).resources()==final(actions).resources(),
             r is Ok ==> forall|p:Path| under(target@,p) ==> !#[trigger] final(actions).namespace().contains(p),
             forall|p:Path| !under(target@,p) ==>
                 (#[trigger] final(actions).namespace().contains(p)) == old(actions).namespace().contains(p),
     {
-        let r = Named {path}.remove(status,streams,actions);
+        let r = root_remove(observed,streams,actions,path);
         proof {
-            let sample = status.sampled();
+            let sample = (Location::Path(path@),observed);
             let frame = root_frame(sample,match streams.request() {Some((_,_,status)) => status, None => Err(ENOENT)},path@,r,
                 actions.calls().skip(old(actions).calls().len() as int),actions.pending@.children);
             let frames=actions.finished@;
@@ -965,10 +979,14 @@ verus! {
             from_root(sample,*old(streams),*streams,*old(actions),*actions,path@,r);
             finish_frame(frames,frame);
             all_levels(tree,frames.len(),count,target@);
-            let log=actions.kernel.frame().unlinks;
-            assert(unlink_reports(&actions.kernel) =~= native_trace(trace,actions.target));
+            let log=actions.scoped_log();
+            assert(actions.scope_start@==old(actions).scope_start@);
+            assert(actions.pending@.start==actions.scope_start@) by {
+                assert(old(actions).pending@.start==old(actions).scope_start@);
+            }
+            assert(unlink_reports(&actions.kernel).skip(actions.scope_start@ as int) =~= native_trace(trace,actions.target));
             actions.kernel.reachable();
-            assert(old(actions).kernel.frame().unlinks.len()==0);
+            assert(old(actions).scoped_log() =~= Seq::empty());
             assert(old(actions).origin@==old(actions).kernel.frame().entries);
             assert(actions.origin@==old(actions).origin@);
             let scope=actions.kernel.frame().scope;
@@ -989,6 +1007,70 @@ verus! {
         r
     }
 
+    pub(crate) closed spec fn named_tree<B:Branch>(io:&B)->Option<crate::cleanup::Tree> {
+        let scope=io.frame().scope;
+        subtree(namespace_at(scope,io.frame().entries),scope.target)
+    }
+
+    pub(crate) closed spec fn named_outside<B:Branch>(io:&B)->crate::cleanup::Tree {
+        let scope=io.frame().scope;
+        namespace_at(scope,io.frame().entries).filter(|p:Path| !under(scope.target,p))
+    }
+
+    pub(crate) closed spec fn named_admitted<B:Branch>(io:&B,path:Seq<u8>)->bool {
+        let scope=io.frame().scope;
+        &&& io.returning_context() && io.frame().stable && io.stable_scope(scope.target)
+        &&& layout(scope,io.frame().entries) && scope.root.0==path
+        &&& named_tree(io) is Some
+    }
+
+    pub(crate) fn run_named<B:Branch>(kernel:B,libc:Target,path:&[u8],observed:Result<Stat,i32>)->(r:(B,Reply))
+        requires !path@.contains(0u8), named_admitted(&kernel,path@),
+        ensures r.0.slots()==kernel.slots(), r.0.allocations()==kernel.allocations(),
+            r.0.frame().scope==kernel.frame().scope, r.0.returning_context()==kernel.returning_context(),
+            r.0.frame().unlinks.len()>=kernel.frame().unlinks.len(),
+            r.0.frame().unlinks.take(kernel.frame().unlinks.len() as int)==kernel.frame().unlinks,
+            named_outside(&r.0)==named_outside(&kernel),
+            crate::cleanup::pruned(named_tree(&kernel).unwrap(),named_tree(&r.0),r.1),
+    {
+        let ghost scope=kernel.frame().scope;
+        let ghost saved=kernel;
+        let ghost cut=kernel.frame().unlinks.len();
+        let ghost origin=kernel.frame().entries;
+        let depth=Ghost((scope.height-scope.target.len()) as nat);
+        let mut dir=Directory::<B>::new(depth);
+        let mut io=Recursive {
+            kernel,target:libc,scope_start:Ghost(cut),origin:Ghost(origin),
+            pending:Ghost(PendingFrame{start:cut,calls:Seq::empty(),children:Map::empty()}),
+            finished:Ghost(Seq::empty()),
+        };
+        proof {
+            assert(io.scoped_log() =~= Seq::empty());
+            assert(unlink_reports(&io.kernel).skip(cut as int) =~= Seq::empty());
+            assert(pending_native(io.finished@,io.pending@,libc) =~= Seq::empty());
+            assert(io.accounted());
+            assert(dir.empty());
+            assert(scope.target.take(scope.target.len() as int) =~= scope.target);
+            assert(in_scope(scope,scope.root.1));
+            assert(io.permits(None,path@));
+        }
+        let reply=continue_removal(observed,&mut dir,&mut io,path,Ghost(scope.target));
+        proof {
+            io.storage_view();
+            assert(io.kernel.frame().unlinks.take(cut as int) =~= saved.frame().unlinks);
+            assert(io.kernel.frame().scope==scope);
+            assert(named_outside(&io.kernel) =~= named_outside(&saved)) by {
+                assert forall|p:Path| #[trigger] named_outside(&io.kernel).contains(p) ==
+                    named_outside(&saved).contains(p) by {
+                    if !under(scope.target,p) {
+                        assert(io.namespace().contains(p)==namespace_at(scope,saved.frame().entries).contains(p));
+                    }
+                }
+            }
+        }
+        (io.kernel,reply)
+    }
+
     pub(in crate::scratch_lease) struct Removal<T,B:Branch> {
         pub(in crate::scratch_lease) status:T,
         pub(in crate::scratch_lease) stream:Directory<B>,
@@ -1000,7 +1082,7 @@ verus! {
         closed spec fn stable_binding(&self,path:Seq<u8>)->bool {
             &&& root(&self.actions.kernel) matches Some((spelling,_)) && spelling==path
             &&& self.actions.accounted() && self.stream.empty() && self.actions.calls().len()==0
-            &&& self.actions.span().0==0 && self.actions.raw_ops().len()==0
+            &&& self.actions.span().4==self.actions.raw_ops().len()
             &&& self.actions.stable_scope(self.target@)
             &&& self.actions.permits(None,path)
             &&& self.actions.at_level(None,path,self.stream.depth())
@@ -1015,7 +1097,8 @@ verus! {
         }
 
         fn remove_dir_all(&mut self,path:&[u8])->(r:Reply) {
-            let r=remove_named(&mut self.status,&mut self.stream,&mut self.actions,path,self.target);
+            let observed=self.status.lstat(path);
+            let r=continue_removal(observed,&mut self.stream,&mut self.actions,path,self.target);
             assert(self.outside() =~= old(self).outside());
             r
         }

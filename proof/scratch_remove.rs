@@ -14,6 +14,7 @@ verus! {
     pub(in crate::scratch_lease) struct Recursive<B> {
         kernel:B,
         target:crate::native_unlink::Target,
+        scope_start:Ghost<nat>,
         origin:Ghost<crate::native_unlink::Entries>,
         pending:Ghost<tree::PendingFrame>,
         finished:Ghost<Seq<tree::Frame>>,
@@ -136,8 +137,8 @@ verus! {
         spec fn calls(&self)->Seq<Call>;
         spec fn accounted(&self)->bool;
         spec fn completions(&self)->Seq<tree::Frame>;
-        spec fn raw_ops(&self)->Seq<tree::NativeReply>;
-        spec fn span(&self)->(nat,crate::native_unlink::Target,crate::native_unlink::Entries,tree::CoordinateScope);
+        spec fn raw_ops(&self)->Seq<native_unlink::UnlinkObservation>;
+        spec fn span(&self)->(nat,crate::native_unlink::Target,crate::native_unlink::Entries,tree::CoordinateScope,nat);
         spec fn bindings(&self)->native_dirstream::Bindings;
         spec fn permits(&self,parent:Option<i32>,name:Seq<u8>)->bool;
         fn unlink(&mut self,path:&[u8])->(r:Reply)
@@ -455,19 +456,17 @@ verus! {
             Ok(_)=>walked(from,to,before,after,None,path,r),
         }
     }
-    fn root_remove<T:PathStatus,B:tree::Branch>(status:&mut T,dir:&mut Directory<B>,io:&mut Recursive<B>,p:&[u8])->(r:Reply)
+    fn root_remove<B:tree::Branch>(observed:Result<Stat,i32>,dir:&mut Directory<B>,io:&mut Recursive<B>,p:&[u8])->(r:Reply)
         requires old(io).accounted(), old(dir).empty(), !p@.contains(0u8), old(io).permits(None,p@), old(io).at_level(None,p@,old(dir).depth()),
-        ensures final(io).accounted(), uninterrupted(old(io),final(io)), root_result(final(status).sampled(),*old(dir),*final(dir),*old(io),*final(io),p@,r),
+        ensures final(io).accounted(), uninterrupted(old(io),final(io)),
+            final(io).resources()==old(io).resources(),
+            root_result((Location::Path(p@),observed),*old(dir),*final(dir),*old(io),*final(io),p@,r),
     {
         let depth = Ghost(dir.depth());
-        include!(concat!(env!("RUST_SCRATCH"),"/remove_root.rs"))
-    }
-    struct Named<'a> {path:&'a [u8]}
-    impl Named<'_> {
-        fn remove<T:PathStatus,B:tree::Branch>(&self,status:&mut T,dir:&mut Directory<B>,io:&mut Recursive<B>)->(r:Reply)
-            requires old(io).accounted(), old(dir).empty(), !self.path@.contains(0u8),old(io).permits(None,self.path@), old(io).at_level(None,self.path@,old(dir).depth()),
-            ensures final(io).accounted(), uninterrupted(old(io),final(io)), root_result(final(status).sampled(),*old(dir),*final(dir),*old(io),*final(io),self.path@,r),
-        {include!(concat!(env!("RUST_SCRATCH"),"/remove_named.rs"))}
+        let ghost before = *io;
+        let r = include!(concat!(env!("RUST_SCRATCH"),"/remove_root.rs"));
+        proof { before.storage_view(); io.storage_view(); }
+        r
     }
 }
 

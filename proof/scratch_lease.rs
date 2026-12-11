@@ -4,6 +4,7 @@ use crate::cleanup::{Cleanup, LeasePhase, Observation, Reopen};
 use crate::file_identity::FileIdentity;
 use crate::inheritance::{Descriptor, DescriptorTable};
 use acquisition::removal::tree as traversal;
+pub(crate) use traversal::{Branch, named_admitted, named_outside, named_tree, run_named};
 use vstd::prelude::*;
 
 pub(crate) mod named_cleanup {

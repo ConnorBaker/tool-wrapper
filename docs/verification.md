@@ -669,6 +669,13 @@ the enclosing slot and DIR allocation. The driver retires the current
 scope before any parent rmdir and on both iterator and child failure.
 The descent rank uses the observed child coordinate in the initial
 namespace. A finite record rank also covers records skipped as dots.
+Replacing the source-linked errno reset with `EIO` fails the independent
+cursor sample postcondition. The named traversal can start after an
+arbitrary existing unlink history on its actor. Its report uses only the
+appended observations interpreted in the admitted subtree, with the
+earlier observations preserved exactly. The actual pathname status can be
+sampled by that same actor before dispatch. The public owner joins use
+this entry once their status and physical-state handoffs are linked.
 Scoped returning operations exclude foreign thread cancellation and
 foreign AIO on the owned descriptor. [Physical directory adapter](../proof/native_directory.rs) ·
 [Pinned Rust and libc extraction](../nix/native-dirstream.nix).

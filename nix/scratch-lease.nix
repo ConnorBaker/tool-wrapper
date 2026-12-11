@@ -343,8 +343,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   done
   test "$(sed -n '758p' sys/fs/unix.rs)" = '        self.is(libc::S_IFLNK)'
   sed -n '2484,2489p' sys/fs/unix.rs | sed '1i{' | sed '$a}' | sed \
-    's/lstat(p)/status.lstat(p)/;s/attr.file_type().is_symlink()/attr.mode \& 0o170000 == S_IFLNK/;s/super::unlink(p)/io.unlink(p)/;s/remove_dir_all_recursive(None, \&p)/walk(dir,io,None,p,depth)/' > "$out/remove_root.rs"
-  body '^    fn remove[(]&mut self[)]' '^    }$' | sed 's/fs::remove_dir_all(self.path)/root_remove(status,dir,io,self.path)/' > "$out/remove_named.rs"
+    's/lstat(p)/observed/;s/attr.file_type().is_symlink()/attr.mode \& 0o170000 == S_IFLNK/;s/super::unlink(p)/io.unlink(p)/;s/remove_dir_all_recursive(None, \&p)/walk(dir,io,None,p,depth)/' > "$out/remove_root.rs"
   sed -n '2356,2360p' sys/fs/unix.rs | sed 's/openat(/kernel.openat_retry(native,/;s/libc::AT_/AT_/;s/p.as_ptr()/p/;s/libc::O_/OFlags::/g' > "$out/remove_open.rs"
   # The owned descriptor's raw number is borrowed by fdopendir. Only a
   # successful adoption transfers ownership and exposes that same child base.
