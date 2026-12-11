@@ -445,12 +445,13 @@ fn reserve_and_build<K,S,M,B,C,W>(
                 &&& forall|returned:M| #[trigger] builder_returned(&before,&returned,owner.staged@,false)
                     ==> returned.represents_root(owner._directory.path@)
             },
-    ensures if r.1 matches Err((report,receipt)) && receipt@ is None {
-        &&& report.cleanup == StagingCleanup::NoOwner
-        &&& report.outcome matches Err(error) && reserved(input@,target,
-            final(cwd).observations(),final(stat).history(),r.0.mkdirs(),Err(error))
-    } else {
-        prepared_builder(input@,target,final(cwd),final(stat),command,&r.0,r.1)
+    ensures match r.1 {
+        Err((report,receipt)) if receipt@ is None => {
+            &&& report.cleanup == StagingCleanup::NoOwner
+            &&& report.outcome matches Err(error) && reserved(input@,target,
+                final(cwd).observations(),final(stat).history(),r.0.mkdirs(),Err(error))
+        },
+        _ => prepared_builder(input@,target,final(cwd),final(stat),command,&r.0,r.1),
     },
         cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
 {
