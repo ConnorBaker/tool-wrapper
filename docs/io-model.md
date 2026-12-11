@@ -358,6 +358,11 @@ flags, length and image stable except for the artifact's own edits.
 The exact-read proof starts after a representable end offset has been
 checked against the recorded size. The pinned standard library caps each
 kernel read and sends its offset to `pread64` as a signed 64-bit value.
+For the fresh byte vector used by a file read, a zero-length reservation
+needs no backing allocation. A count beyond `isize::MAX` cannot make a
+valid byte layout. It fails before allocation or file access. An admitted
+nonempty reservation requests exactly that many bytes at alignment one.
+If it succeeds, the reader initializes and borrows the same allocation.
 Successful syscall prefixes must come from the corresponding range of the
 same image. A returned failure may leave the current syscall's buffer
 suffix unspecified. The library discards that buffer and preserves the

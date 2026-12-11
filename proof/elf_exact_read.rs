@@ -1,6 +1,8 @@
 //! The shipping Unix FileExt loop and its fresh-Vec wrapper.
 #[path = "elf_pread.rs"]
 pub(super) mod pread;
+#[path = "byte_reservation.rs"]
+pub(super) mod reservation;
 
 use crate::metadata_cache::{self as cache, Placement};
 use crate::transfers::{self, libc};
@@ -130,9 +132,12 @@ pub(super) trait Allocator {
     type Failure;
     type Placement: Placement;
     spec fn capacity(bytes: &Vec<u8>) -> usize;
+    open spec fn is_fresh(bytes: &Vec<u8>) -> bool { bytes.len() == 0 }
+    fn fresh() -> (bytes: Vec<u8>) ensures Self::is_fresh(&bytes), bytes.len() == 0;
     spec fn reservations(&self) -> Seq<Reservation>;
     open spec fn permitted_reservations(&self) -> ISet<Seq<Reservation>> { ISet::full() }
     fn try_reserve_exact(&mut self, bytes: &mut Vec<u8>, count: usize) -> (r: Result<(), Self::Failure>)
+        requires Self::is_fresh(old(bytes)),
         ensures final(bytes)@ == old(bytes)@,
             r is Ok ==> count <= Self::capacity(final(bytes)),
             final(self).reservations() == old(self).reservations().push((
@@ -253,6 +258,7 @@ impl Allocator for OneByte {
     type Failure=();
     type Placement=Self;
     closed spec fn capacity(_: &Vec<u8>) -> usize { usize::MAX }
+    fn fresh() -> Vec<u8> { Vec::new() }
     closed spec fn reservations(&self) -> Seq<Reservation> {self.allocations@}
     closed spec fn permitted_reservations(&self)->ISet<Seq<Reservation>> { ISet::new(|s|clean_allocations(s)) }
 

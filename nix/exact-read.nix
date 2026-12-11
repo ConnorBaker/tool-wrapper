@@ -14,8 +14,58 @@ runCommand "rust-unix-exact-read" { } ''
   7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  sys/fd/unix.rs
   e0c798ff16cf1770ef3266d28440d93dd65402b3afe1df4e184f15af17fb1e3e  ../../alloc/src/vec/mod.rs
   cda0e96514e65a55b8ed559b02b7bc5f2dcb7854695a501ac0b03b0eeab0361c  ../../alloc/src/raw_vec/mod.rs
+  907299e0830aa6b5912100ae82c02bb9deaa9dea39f6121a73342fd4b2dbd597  ../../alloc/src/vec/set_len_on_drop.rs
+  f6011e23c99a46ebf8bfed5142b1d2185284889e13ac5188b9772319b8c02c3c  ../../core/src/alloc/layout.rs
   EOF
   mkdir -p "$out"
+  vec=../../alloc/src/vec/mod.rs
+  raw=../../alloc/src/raw_vec/mod.rs
+  layout=../../core/src/alloc/layout.rs
+  # Monomorphize the branches reached by a freshly constructed Vec<u8>.
+  sed -n '1571p' "$vec" | sed 's/self.buf.try_reserve_exact(self.len, additional)/typed_exact(memory, bytes, additional)/' > "$out/vec_exact.rs"
+  sed -n '384p' "$raw" | sed 's/unsafe { self.inner.try_reserve_exact(len, additional, T::LAYOUT) }/raw_exact(memory, bytes, additional)/' > "$out/typed_vec_exact.rs"
+  sed -n '764p' "$raw" | sed 's/self.capacity(elem_layout.size())/capacity/' > "$out/capacity_test.rs"
+  sed -n '97p' "$layout" | sed 's/unsafe { unchecked_sub(isize::MAX as usize + 1, alignment.as_usize()) }/(isize::MAX as usize + 1) - alignment/' > "$out/layout_max.rs"
+  { echo '{'; sed -n '113,118p' "$layout" | sed 's/Layout::is_size_alignment_valid(size, alignment)/size <= max_size(alignment)/'; echo '}'; } > "$out/layout_validate.rs"
+  { echo '{'; sed -n '533,538p' "$layout" | sed '/^ *\/\//d;s/self.size.checked_mul(n)/1usize.checked_mul(n)/;s/Layout::from_size_alignment(size, self.align)/sized_layout(size, 1)/'; echo '}'; } > "$out/layout_repeat.rs"
+  {
+    echo '{'
+    sed -n '549p;559,563p' "$raw" | sed -e 's/layout_array(cap, elem_layout)/byte_layout(cap)/' \
+      -e 's/^ *} else {/let memory = {/' -e 's/self.alloc.allocate(new_layout)/memory.allocate(new_layout)/' \
+      -e 's/const |_| AllocError { layout: new_layout, non_exhaustive: () }.into()/allocator_error/'
+    echo '}'
+  } > "$out/finish_fresh.rs"
+  {
+    echo '{'
+    sed -n '794,801p' "$raw" | sed -e 's/len.checked_add(additional).ok_or(CapacityOverflow)?/checked_count(len, additional)?/' \
+      -e 's/unsafe { self.finish_grow(cap, elem_layout)? }/finish_fresh(memory, cap)?/' \
+      -e 's/unsafe { self.set_ptr_and_cap(ptr, cap) }/M::attach(bytes, ptr, cap)/'
+    echo '}'
+  } > "$out/grow_fresh.rs"
+  {
+    echo '{'
+    sed -n '722p;725p;727p;732p' "$raw" | sed -e 's/self.needs_to_grow(len, additional, elem_layout)/needs_to_grow(M::capacity(bytes), len, additional)/' \
+      -e 's/self.grow_exact(len, additional, elem_layout)/grow_fresh(memory, bytes, len, additional)/'
+    echo '}'
+  } > "$out/raw_exact.rs"
+  grep -Fq 'if elem_layout.size() == 0 || self.cap.as_inner() == 0' "$raw"
+  grep -Fq 'self.ptr = Unique::from(ptr.cast());' "$raw"
+  grep -Fq 'self.cap = unsafe { Cap::new_unchecked(cap) };' "$raw"
+  # Vec::resize uses the reserved allocation, ptr::write, and SetLenOnDrop.
+  sed -n '3572,3578p' "$vec" | sed -e '1i verus_exec_expr!({' -e '$a })' \
+    -e 's/self.len()/bytes.len()/' -e 's/self.extend_with(new_len - len, value)/filled::<M>(bytes, new_len - len, value)/' \
+    -e 's/self.truncate(new_len);/assert(new_len == 0);/' > "$out/resize_empty.rs"
+  grep -Fxq '            for _ in 1..n {' "$vec"
+  grep -Fxq '        self.reserve(n);' "$vec"
+  grep -Fxq '        self.local_len += increment;' ../../alloc/src/vec/set_len_on_drop.rs
+  grep -Fxq '        *self.len = self.local_len;' ../../alloc/src/vec/set_len_on_drop.rs
+  sed -n '3725,3728p' "$vec" | sed -e '1i {' -e '$a }' \
+    -e 's/ptr::write(ptr, value.clone());/M::write_spare(bytes, ptr, value);/' \
+    -e 's/ptr = ptr.add(1);/ptr += 1;/' -e 's/local_len.increment_len(1);/local_len += 1;/' > "$out/extend_write.rs"
+  sed -n '3731,3735p' "$vec" | sed -e '1i {' -e '$a }' \
+    -e 's/ptr::write(ptr, value);/M::write_spare(bytes, ptr, value);/' \
+    -e 's/local_len.increment_len(1);/local_len += 1;/' > "$out/extend_last.rs"
+
   # Split only at the loop boundary to attach invariants. The original body
   # keeps the mutable subslice, offset increment and both error branches.
   sed -n '121s/.*while \(.*\) {$/\1/p' os/unix/fs.rs > "$out/remaining.rs"
@@ -144,7 +194,7 @@ runCommand "rust-unix-exact-read" { } ''
   EOF
   {
     echo '{'
-    sed '1d;$d;s/bytes$/allocator/;s/\.try_reserve_exact(count)/.try_reserve_exact(\&mut bytes, count)/;s/|_| io::ErrorKind::OutOfMemory/alloc_error/' reserve
+    sed '1d;$d;s/Vec::new()/A::fresh()/;s/bytes$/allocator/;s/\.try_reserve_exact(count)/.try_reserve_exact(\&mut bytes, count)/;s/|_| io::ErrorKind::OutOfMemory/alloc_error/' reserve
     echo '}'
   } > "$out/reserve.rs"
   {

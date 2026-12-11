@@ -538,11 +538,11 @@ The [simplification review](./simplification.md) records earlier experiments and
 
 ### Completed integrations
 
-`62e54b7` passed Verus, Kani, Rust, Linux process, formatting and
-pre-commit on both aarch64-linux and x86_64-linux before publication. It
-checks the private Rust fork/exec channel, the exact command and error
-observations, and the physical sources of public byte results.
-[Published revision](https://github.com/ConnorBaker/tool-wrapper/commit/62e54b7ac9a385b880f4ab113b4515e25130f52c)
+`8baa85c` and `62e54b7` passed Verus, Kani, Rust, Linux process,
+formatting and pre-commit on both aarch64-linux and x86_64-linux before
+publication. The later revision also checks guarded launch, exact fd
+release and child lifecycle through the native adapter.
+[Latest revision](https://github.com/ConnorBaker/tool-wrapper/commit/8baa85c78df4145094486d4626dd361a62d8deb9) · [Earlier revision](https://github.com/ConnorBaker/tool-wrapper/commit/62e54b7ac9a385b880f4ab113b4515e25130f52c)
 
 On December 11, `7d9d29a` and `19a4d4b` passed the Rust, Verus,
 Linux process, Kani, formatting and pre-commit gates on aarch64-linux and
@@ -1372,6 +1372,15 @@ the original slice length and unsigned offset. Write requests also retain
 the source bytes. The kernel contracts supply the per-call byte effects and
 replies.
 [Positioned read adapter](../proof/elf_pread.rs) · [Positioned write adapter](../proof/artifact_pwrite.rs) · [Source extraction](../nix/exact-read.nix) · [Linux positioned I/O](https://man7.org/linux/man-pages/man2/pread.2.html)
+
+The fresh byte-vector adapter follows pinned `Vec`, `RawVec` and `Layout`
+through the exact size bound and the one admitted allocation request. Its
+success receipt identifies the returned block installed in the vector. The
+pinned resize fills the same block before publishing its new length. An
+extra representable layout byte failed the size law, and changing bytes in
+the fill loop failed the initialized-prefix invariant. The primitive
+contracts cover the allocator's owned block and Rust's stores and borrows.
+[Byte reservation proof](../proof/byte_reservation.rs) · [Allocation law](./io-model.md#artifact-source-offsets)
 
 The Kani harness runs the compiled `FileExt` methods with a C syscall model.
 It checks the operation, descriptor, actual slice pointer, length, signed
