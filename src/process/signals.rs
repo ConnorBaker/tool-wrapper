@@ -241,15 +241,17 @@ proof_trait! {
             spec fn phase(&self) -> StopPhase<Self::Action, Self::Error>;
             spec fn schedule(&self) -> Schedule;
             spec fn owner(&self) -> (int,i32);
+            spec fn connected(&self) -> bool;
+            spec fn child_signal(&self) -> (bool,usize,u32);
         }
 
         type Action;
         type Error;
 
         fn install_default(&mut self) -> (result: Result<Self::Action, Self::Error>) {
-            requires old(self).phase() is Ready,
-            ensures wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(),
+            requires old(self).connected(), old(self).phase() is Ready,
+            ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
+                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
                 final(self).phase() == match result {
                 Ok(saved) => StopPhase::Installed(saved),
                 Err(error) => StopPhase::InstallFailed(error),
@@ -257,23 +259,23 @@ proof_trait! {
         }
 
         fn raise(&mut self) -> (result: Result<(), Self::Error>) {
-            requires old(self).phase() is Installed,
-            ensures wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(),
+            requires old(self).connected(), old(self).phase() is Installed,
+            ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
+                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
                 final(self).phase() == StopPhase::Raised(old(self).phase()->Installed_0, result),
         }
 
         fn unblock(&mut self) -> (result: Result<(), Self::Error>) {
-            requires old(self).phase() matches StopPhase::Raised(_, Ok(())),
-            ensures wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(),
+            requires old(self).connected(), old(self).phase() matches StopPhase::Raised(_, Ok(())),
+            ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
+                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
                 final(self).phase() == StopPhase::Unblocked(old(self).phase()->Raised_0, result),
         }
 
         fn reblock(&mut self) -> (result: Result<(), Self::Error>) {
-            requires old(self).phase() matches StopPhase::Raised(_, Err(_)) || old(self).phase() is Unblocked,
-            ensures wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(),
+            requires old(self).connected(), old(self).phase() matches StopPhase::Raised(_, Err(_)) || old(self).phase() is Unblocked,
+            ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
+                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
                 match old(self).phase() {
                 StopPhase::Raised(saved, stopped) | StopPhase::Unblocked(saved, stopped) =>
                     final(self).phase() == StopPhase::Reblocked(saved, stopped, result),
@@ -282,9 +284,9 @@ proof_trait! {
         }
 
         fn restore(&mut self, action: &Self::Action) -> (result: Result<(), Self::Error>) {
-            requires old(self).phase() matches StopPhase::Reblocked(saved, _, _) && saved == *action,
-            ensures wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(),
+            requires old(self).connected(), old(self).phase() matches StopPhase::Reblocked(saved, _, _) && saved == *action,
+            ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
+                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
                 final(self).phase() == StopPhase::Restored(old(self).phase()->Reblocked_1,
                 old(self).phase()->Reblocked_2, result),
         }
@@ -322,9 +324,9 @@ pub(super) fn stop_result<E>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(io).phase() is Ready,
-    ensures wake::undrained(old(io).schedule(),final(io).schedule()),
-        final(io).owner() == old(io).owner(),
+    requires old(io).connected(), old(io).phase() is Ready,
+    ensures final(io).connected(), wake::undrained(old(io).schedule(),final(io).schedule()),
+        final(io).owner() == old(io).owner(), final(io).child_signal() == old(io).child_signal(),
         match final(io).phase() {
         StopPhase::InstallFailed(e) => result == Err(StopFailure::Operation(e)),
         StopPhase::Restored(stopped, blocked, restored) => {

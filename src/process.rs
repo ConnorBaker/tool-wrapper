@@ -831,6 +831,31 @@ fn suspend_linux(
     })
 }
 
+#[cfg(not(kani))]
+use libc::syscall as stop_syscall_abi;
+
+#[cfg(kani)]
+unsafe extern "C" {
+    fn stop_syscall_abi(
+        number: libc::c_long,
+        a: libc::c_long,
+        b: libc::c_long,
+        c: libc::c_long,
+        d: libc::c_long,
+        e: libc::c_long,
+        f: libc::c_long,
+    ) -> libc::c_long;
+}
+
+fn stop_syscall(number: libc::c_long, args: [libc::c_long; 3]) -> Result<libc::c_long, i32> {
+    // SAFETY: The stop adapter uses the Linux getpid, gettid and tgkill
+    // signatures. Unused argument registers are filled with zero.
+    let zero = 0 as libc::c_long;
+    let raw = unsafe { stop_syscall_abi(number, args[0], args[1], args[2], zero, zero, zero) };
+    check_errno(raw as libc::c_int)?;
+    Ok(raw)
+}
+
 struct LinuxStop {
     signal: i32,
     only: libc::sigset_t,
@@ -870,8 +895,10 @@ impl signals::StopIo for LinuxStop {
     }
 
     fn raise(&mut self) -> Result<(), i32> {
-        // SAFETY: Queue the selected signal while it is blocked.
-        check_errno(unsafe { libc::raise(self.signal) })
+        let pid = stop_syscall(libc::SYS_getpid, [0; 3])?;
+        let tid = stop_syscall(libc::SYS_gettid, [0; 3])?;
+        stop_syscall(libc::SYS_tgkill, [pid, tid, self.signal as libc::c_long])?;
+        Ok(())
     }
 
     fn unblock(&mut self) -> Result<(), i32> {

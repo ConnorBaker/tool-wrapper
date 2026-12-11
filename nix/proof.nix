@@ -345,7 +345,10 @@ let
     inherit muslSrc vendor;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
-  nativeStop = pkgs.callPackage ./native-stop.nix { inherit muslSrc; };
+  nativeStop = pkgs.callPackage ./native-stop.nix {
+    inherit muslSrc vendor;
+    gnuSrc = pkgs.glibc.src;
+  };
   nativeDelivery = pkgs.callPackage ./native-delivery.nix {
     inherit muslSrc vendor;
     gnuSrc = pkgs.glibc.src;

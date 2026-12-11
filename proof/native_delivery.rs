@@ -122,7 +122,7 @@ verus! {
                     *final(output) == Some(final(self).history().last().code)
                 },
                 final(self).reads() == old(self).reads(),
-                final(self).owner() == old(self).owner();
+                final(self).owner() == old(self).owner(), wake::same_guard(old(self),final(self));
 
         // Reading thread-local errno does not change signal state or kernel history.
         fn errno(&mut self) -> (error: i32)
@@ -132,7 +132,7 @@ verus! {
                 final(self).pending_errno() is None,
                 final(self).history() == old(self).history(),
                 final(self).schedule() == old(self).schedule(),
-                final(self).owner() == old(self).owner();
+                final(self).owner() == old(self).owner(), wake::same_guard(old(self),final(self));
     }
 }
 
@@ -227,7 +227,7 @@ fn read_code(info: Option<i32>) -> i32 {
 
 #[verus_spec(r =>
     requires result < 0 ==> old(io).pending_errno() is Some,
-    ensures final(io).owner() == old(io).owner(),
+    ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
         final(io).history() == old(io).history(),
         final(io).schedule() == old(io).schedule(),
         result < 0 ==> r == Err(old(io).pending_errno()->Some_0)
@@ -240,7 +240,7 @@ fn check_errno<I: Receiver>(io: &mut I, result: i32) -> Result<(), i32> {
 
 #[verus_spec(r =>
     requires watched_set.members() == watched(), wake::offered(old(io).schedule()),
-    ensures final(io).owner() == old(io).owner(),
+    ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
         final(io).history() == old(io).history().push(final(io).history().last()),
         r == notice(final(io).history().last()),
         final(io).reads() == old(io).reads() + if final(io).history().last().number < 0 { 1int } else { 0int },

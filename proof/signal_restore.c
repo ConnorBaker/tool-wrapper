@@ -3,6 +3,7 @@
  * their bit layout. Struct padding is outside the sigaction field contract. */
 #include <signal.h>
 #include <stdint.h>
+#include <sys/syscall.h>
 
 static const uint16_t *errors;
 static size_t index_byte;
@@ -69,12 +70,27 @@ unsigned setup_calls(void) {
     return calls;
 }
 
-static unsigned reblock_step(void) { return errors[1] ? 5 : 6; }
+static unsigned send_calls(void) { return errors[5] ? 1 : errors[6] ? 2 : 3; }
+static int send_failed(void) { return errors[5] || errors[6] || errors[1]; }
+static unsigned reblock_step(void) { return 4 + send_calls() + !send_failed(); }
 
-int raise(int sig) {
-    expect(4);
-    __CPROVER_assert(stop_signal && sig == stop_signal && !errors[0],
-                     "raise the selected stop signal after installing the default action");
+/* The production call always supplies all six long argument slots. */
+long stop_syscall_abi(long number, long pid, long tid, long sig, long pad1, long pad2, long pad3) {
+    __CPROVER_assert(stop_signal && !errors[0] && !pad1 && !pad2 && !pad3,
+                     "the stop uses initialized Linux syscall arguments after installing the default");
+    if (number == SYS_getpid) {
+        expect(4);
+        __CPROVER_assert(!pid && !tid && !sig, "getpid takes no arguments");
+        return result(5) ? -1 : 731;
+    }
+    if (number == SYS_gettid) {
+        expect(5);
+        __CPROVER_assert(!pid && !tid && !sig && !errors[5], "gettid follows a successful getpid");
+        return result(6) ? -1 : 913;
+    }
+    expect(6);
+    __CPROVER_assert(number == SYS_tgkill && pid == 731 && tid == 913 && sig == stop_signal &&
+                     !errors[5] && !errors[6], "target the exact process, calling thread and selected signal");
     return result(1);
 }
 
@@ -93,8 +109,8 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *old) {
         __CPROVER_assert(!old && observed(set) == stop_byte && !errors[0],
                          "use only the selected stop mask after installation");
         if (how == SIG_UNBLOCK) {
-            expect(5);
-            __CPROVER_assert(!errors[1], "unblock only after a successful raise");
+            expect(4 + send_calls());
+            __CPROVER_assert(!send_failed(), "unblock only after a successful send");
             return result(2);
         }
         expect(reblock_step());

@@ -1267,13 +1267,23 @@ restoration calls on each ordinary post-setup return. The report pairs the
 primary outcome with both restoration results. A setup error carries either
 an unchanged state or the result of rolling back the mask. Disarming the guard requires both calls to have returned for the saved pair. Rust also invokes the guard during unwinding while it is armed. The Verus ordering theorem covers ordinary returns.
 The waiter can observe no state change, stop, continue, terminal status, or error. Signal dispatch is an attempt.
-A matching job-control stop installs the default action for that one signal,
-queues it, and unblocks it only if queuing succeeded. After a successful
-install, every returning path attempts to reblock the signal and restore the
-saved action. These cleanup attempts can themselves fail. A failed disposition
-restoration identifies the affected signal and preserves the first earlier
-error, if any. Otherwise the first operation error propagates. A terminal wait status has a separate
-protocol. An exit code returns directly. For a signal death the wrapper
+A matching job-control stop installs the default action for that one signal.
+It samples the process and calling thread identities, queues the selected
+signal to that exact thread through Linux `tgkill`, and unblocks it only if
+queuing succeeded. The first failed identity or send call supplies the
+operation error. A filter denying `getpid`, `gettid` or `tgkill` can
+therefore cause a returning stop failure. These calls leave the thread's
+signal mask alone. During job control, SIGCHLD stays blocked with its
+default disposition, and other stop operations preserve any pending
+child notification until the synchronous receiver consumes it.
+[Linux thread identity](https://man7.org/linux/man-pages/man2/gettid.2.html) · [Linux thread signal](https://man7.org/linux/man-pages/man2/tgkill.2.html)
+
+After a successful install, every returning path attempts to reblock the
+signal and restore the saved action. A failed disposition restoration
+identifies the affected signal and preserves the first earlier error, if
+any. Otherwise the first operation error propagates.
+
+A terminal wait status has a separate protocol. An exit code returns directly. For a signal death the wrapper
 attempts to reset that signal to its default disposition. The pinned libcs
 both request an all-signal block, acquire their abort lock, change the
 `SIGABRT` disposition, release the lock and restore the saved mask. This

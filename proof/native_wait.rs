@@ -74,7 +74,7 @@ verus! {
                  flags: u32, usage: usize) -> (raw: i64)
             requires number == WAIT4, valid_flags(flags), usage == 0, *old(status) is None,
                 pid > 0, pid == old(self).owner().1,
-            ensures final(self).owner() == old(self).owner(),
+            ensures final(self).owner() == old(self).owner(), wake::same_guard(old(self),final(self)),
                 wake::undrained(old(self).schedule(), final(self).schedule()),
                 final(self).attempts().len() == old(self).attempts().len() + 1,
                 final(self).attempts() == old(self).attempts().push(final(self).attempts().last()),
@@ -132,7 +132,7 @@ fn convert_error(observed: Reply<i32>) -> Reply<Error> {
 
 #[verus_spec(r =>
     requires pid > 0, pid == old(io).owner().1, valid_flags(waitopts),
-    ensures final(io).owner() == old(io).owner(), wake::undrained(old(io).schedule(), final(io).schedule()),
+    ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)), wake::undrained(old(io).schedule(), final(io).schedule()),
         final(io).attempts() == old(io).attempts().push(final(io).attempts().last()),
         sample(old(io).schedule(), final(io).schedule(), final(io).attempts().last()),
         final(io).attempts().last().pid == pid, final(io).attempts().last().flags == waitopts,
@@ -145,7 +145,7 @@ fn wait4<I: Kernel>(io: &mut I, pid: i32, waitopts: u32) -> Reply<i32> {
 
 #[verus_spec(r =>
     requires old(io).owner().1 > 0, pid == Some(old(io).owner().1), valid_flags(waitopts),
-    ensures final(io).owner() == old(io).owner(), wake::undrained(old(io).schedule(), final(io).schedule()),
+    ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)), wake::undrained(old(io).schedule(), final(io).schedule()),
         final(io).attempts() == old(io).attempts().push(final(io).attempts().last()),
         sample(old(io).schedule(), final(io).schedule(), final(io).attempts().last()),
         final(io).attempts().last().pid == old(io).owner().1, final(io).attempts().last().flags == waitopts,
@@ -189,7 +189,7 @@ verus! {
 
 #[verus_spec(r =>
     requires old(io).owner().1 > 0, pid == Some(old(io).owner().1), valid_flags(flags),
-    ensures final(io).owner() == old(io).owner(),
+    ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
         complete(old(io).attempts(), final(io).attempts(), old(io).owner().1, flags),
         flags == 0 ==> r != Ok(None),
         r == receipt(final(io).attempts().last()),
@@ -200,7 +200,7 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
     #[verus_spec(
         invariant initial == old(io).attempts(), boot == old(io).schedule(),
             io.owner() == old(io).owner(), io.owner().1 > 0, pid == Some(io.owner().1), valid_flags(flags),
-            wake::undrained(boot, io.schedule()), prefix(initial, io.attempts()),
+            wake::undrained(boot, io.schedule()), prefix(initial, io.attempts()), wake::same_guard(old(io),io),
             interrupted(io.attempts(), initial.len() as int, io.attempts().len() as int),
             forall|i: int| initial.len() <= i < io.attempts().len()
                 ==> (#[trigger] io.attempts()[i]).pid == old(io).owner().1 && io.attempts()[i].flags == flags,
@@ -240,7 +240,7 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
 
 #[verus_spec(r =>
     requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).owner().1,
-    ensures final(io).owner() == old(io).owner(),
+    ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
         complete(old(io).attempts(), final(io).attempts(), old(io).owner().1, FLAGS),
         r == as_error(receipt(final(io).attempts().last())),
         wait_timing(old(io).schedule(), final(io).schedule(), child::interpreted(old(io).owner().1, r)),
@@ -274,7 +274,7 @@ fn native_poll<I: Kernel>(io: &mut I, child_id: u32) -> Result<Child, Error> {
 
 #[verus_spec(r =>
     requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).owner().1,
-    ensures final(io).owner() == old(io).owner(),
+    ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
         final(io).attempts() == old(io).attempts().push(final(io).attempts().last()),
         final(io).attempts().last().pid == old(io).owner().1,
         final(io).attempts().last().flags == 1,
@@ -297,7 +297,7 @@ pub(super) fn cleanup_probe<I: Kernel>(
 #[verus_spec(r =>
     requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).owner().1,
     ensures wake::undrained(old(io).schedule(), final(io).schedule()),
-        final(io).owner() == old(io).owner(),
+        final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
         final(io).attempts().len() > old(io).attempts().len(),
         final(io).attempts().last().pid == old(io).owner().1,
         final(io).attempts().last().flags == 0,
@@ -315,7 +315,7 @@ pub(super) fn cleanup_reap<I: Kernel>(
     #[verus_spec(
         invariant io.owner().1 > 0, io.owner() == old(io).owner(), pid == io.owner().1,
             boot == old(io).schedule(), start == old(io).attempts(),
-            wake::undrained(boot,io.schedule()), prefix(start,io.attempts()),
+            wake::undrained(boot,io.schedule()), prefix(start,io.attempts()), wake::same_guard(old(io),io),
         decreases io.schedule().to_exit(),
     )]
     loop {

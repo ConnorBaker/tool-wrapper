@@ -12,7 +12,7 @@ use crate::signals::UnrestoredStop;
 use crate::supervision::{
     self, Admission, Delivery, DirectChild, JobControl, Observations, Phase, SignalKind, Target,
 };
-use crate::wake::{Notice, Schedule, Timeline};
+use crate::wake::{self, Notice, Schedule, Timeline};
 use vstd::prelude::*;
 
 include!(concat!(env!("NATIVE_CHILD"), "/constants.rs"));
@@ -45,6 +45,7 @@ impl<K: Kernel> LinuxChild<K> {
         &&& self.native is Some
         &&& self.child.closed_input() && self.child.pid() > 0
         &&& (self.child.identity(),self.child.pid()) == self.native->Some_0.owner()
+        &&& wake::guarded(&self.native->Some_0)
         &&& self.child.watched.members() == delivery::watched()
         &&& (self.job@.requested matches Some(signal) ==> catchable_stop(signal))
         &&& self.child.unrestored_stop is Some ==> self.phase@ is Failed || self.phase@ is Terminate
@@ -239,7 +240,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
 pub(super) fn admit<K: Kernel>(child: native_pipes::LinuxChild<Mask>, native: K, Ghost(group): Ghost<Group>)
     -> (r: LinuxChild<K>)
-    requires child.closed_input(), child.pid() > 0, (child.identity(),child.pid()) == native.owner(),
+    requires child.closed_input(), child.pid() > 0, (child.identity(),child.pid()) == native.owner(), wake::guarded(&native),
         child.watched.members() == delivery::watched(), child.unrestored_stop is None,
     ensures r.consistent(), supervision::ready(r.state()), r.handle() == child.process(),
         r.state().admission == (Admission { handle: child.identity(), pid: child.pid(), group, peers: child.peers() }),
@@ -282,7 +283,7 @@ pub(super) fn account<K: Kernel>(child: &mut LinuxChild<K>, shared: bool) -> (r:
 pub(super) fn account_spawned<K: Kernel>(
     child: native_pipes::LinuxChild<Mask>, native: K, group: Group,
 ) -> (r: (LinuxChild<K>, Completed<Error>))
-    requires child.closed_input(), child.pid() > 0, (child.identity(),child.pid()) == native.owner(),
+    requires child.closed_input(), child.pid() > 0, (child.identity(),child.pid()) == native.owner(), wake::guarded(&native),
         child.watched.members() == delivery::watched(), child.unrestored_stop is None,
     ensures r.0.consistent(), reap::completed::<LinuxChild<K>>(r.0.state().phase) == Some(r.1),
         r.0.state().admission ==

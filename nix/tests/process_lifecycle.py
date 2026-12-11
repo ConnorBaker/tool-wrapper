@@ -247,7 +247,7 @@ def restoration(probe):
     def trace(mode, command, injections=()):
         flags = [item for rule in injections for item in ("-e", f"inject={rule}")]
         return subprocess.run(
-            ["strace", "--kill-on-exit", "-qq", "-e", "trace=rt_sigaction,rt_sigprocmask,tgkill,wait4", *flags, probe, mode, *command],
+            ["strace", "--kill-on-exit", "-qq", "-e", "trace=rt_sigaction,rt_sigprocmask,getpid,gettid,tgkill,wait4", *flags, probe, mode, *command],
             capture_output=True, text=True, timeout=TIMEOUT,
         )
 
@@ -299,6 +299,16 @@ def restoration(probe):
     raise_fail = "tgkill:error=EBUSY:when=1"
     before = trace("report", command, (raise_fail,))
     assert before.stdout.splitlines() == ["restored 0 0", f"error {errno.EBUSY}"], before
+    lines = before.stderr.splitlines()
+    queued = next(index for index, line in enumerate(lines) if line.startswith("tgkill("))
+    pid = int(lines[queued - 2].split("=")[1])
+    tid = int(lines[queued - 1].split("=")[1])
+    assert lines[queued - 2].startswith("getpid()") and lines[queued - 1].startswith("gettid()"), before
+    assert lines[queued].startswith(f"tgkill({pid}, {tid}, SIGTSTP)"), before
+    tid_attempt = sum(line.startswith("gettid()") for line in lines[:queued])
+    unavailable = trace("report", command, (f"gettid:error=EACCES:when={tid_attempt}",))
+    assert unavailable.stdout.splitlines() == ["restored 0 0", f"error {errno.EACCES}"], unavailable
+    assert not any(line.startswith("tgkill(") for line in unavailable.stderr.splitlines()), unavailable
     stop_action = ordinals(before, act, "SIGTSTP")[-1]
     both = trace("report", command, (raise_fail, f"{act}:error=EIO:when={stop_action}"))
     assert both.stdout.splitlines() == [

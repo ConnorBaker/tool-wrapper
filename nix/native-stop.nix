@@ -1,5 +1,11 @@
-{ muslSrc, runCommand }:
-runCommand "linux-native-stop" { } ''
+{
+  gnuSrc,
+  muslSrc,
+  runCommand,
+  vendor,
+  xz,
+}:
+runCommand "linux-native-stop" { nativeBuildInputs = [ xz ]; } ''
   mkdir -p "$out"
   app=${../src/process.rs}
   sed -n '/^impl LinuxStop/,/^}/p; /^impl signals::StopIo for LinuxStop/,/^}/p' "$app" > "$TMPDIR/stop"
@@ -21,7 +27,7 @@ runCommand "linux-native-stop" { } ''
         -e 's/Self { signal, only }/only/' \
         -e 's/check_errno(libc::sigaction(/let raw = native.install(/' \
         -e 's/\&raw const action/\&action/; s/\&raw mut saved/\&mut saved/; s/))?;/); check_errno(native, raw)?;/' \
-        -e 's/check_errno(unsafe { libc::raise(self.signal) })/let raw = native.raise(signal); check_errno(native, raw)/' \
+        -e 's/stop_syscall(libc::SYS_getpid,/stop_syscall(native, numbers.pid,/; s/stop_syscall(libc::SYS_gettid,/stop_syscall(native, numbers.tid,/; s/stop_syscall(libc::SYS_tgkill,/stop_syscall(native, numbers.send,/; s/as libc::c_long/as i64/' \
         -e 's/check_errno(unsafe {$/let raw = {/' \
         -e 's/libc::sigprocmask(/native.mask(signal, /; s/libc::SIG_/SIG_/' \
         -e 's/\&raw const self.only/only/; s/std::ptr::null_mut()/true/' \
@@ -45,14 +51,51 @@ runCommand "linux-native-stop" { } ''
     echo '}'
   } > "$out/report.rs"
 
+  # Keep the argument order and error branch from the production syscall helper.
+  grep -Fxq 'use libc::syscall as stop_syscall_abi;' "$app"
+  {
+    echo '{'
+    sed -n '/^fn stop_syscall(/,/^}$/p' "$app" | sed '1d;$d' |
+      sed -e 's/unsafe { stop_syscall_abi(/linux_call(native, /; s/) };/);/' \
+          -e 's/as libc::c_long/as i64/g; s/as libc::c_int/as i32/g; s/check_errno(raw/check_errno(native, raw/'
+    echo '}'
+  } > "$out/syscall.rs"
+  grep -Fq 'linux_call(native, number,' "$out/syscall.rs"
+
+  cd "$TMPDIR"
+  tar -xf ${gnuSrc} glibc-2.44/sysdeps/unix/sysv/linux/{aarch64,x86_64}/syscall.S
+  sha256sum --check <<'HASHES'
+  7387ad43c196848f31680d689be5a47319c2796a59cd2bd267dba2614a04fef5  glibc-2.44/sysdeps/unix/sysv/linux/aarch64/syscall.S
+  7bf7a92bd5124fedd61240629ed24fa189c855e565066295e22eef494abe8ccc  glibc-2.44/sysdeps/unix/sysv/linux/x86_64/syscall.S
+  HASHES
+  libc=${vendor}/libc-0.2.191/src/unix/linux_like/linux
+  for arch in aarch64 x86_64; do
+    gnu_file="$libc/gnu/b64/$arch/mod.rs"
+    if [ "$arch" = x86_64 ]; then gnu_file="$libc/gnu/b64/$arch/not_x32.rs"; fi
+    musl_file="$libc/musl/b64/$arch/mod.rs"
+    uapi=${vendor}/linux-raw-sys-0.12.1/src/$arch/general.rs
+    {
+      echo 'Numbers {'
+      for pair in 'getpid pid' 'gettid tid' 'tgkill send'; do
+        set -- $pair
+        number=$(sed -n -E "s/^pub const __NR_$1: u32 = ([0-9]+);$/\1/p" "$uapi")
+        test -n "$number"
+        grep -Fxq "pub const SYS_$1: c_long = $number;" "$gnu_file"
+        grep -Fxq "pub const SYS_$1: c_long = $number;" "$musl_file"
+        echo "$2:''${number}i64,"
+      done
+      echo '}'
+    } > "$out/$arch.rs"
+  done
+
   cd ${muslSrc}
   sha256sum --check <<'HASHES'
-  f552c570774c9092b83cae411681e9036550dbf8078348b06a1abf8171ce3646  src/signal/sigaction.c
-  48c66663ec46741ef28ff42d21a6bc61cf44d65896271c3515209872e9b1f6bf  src/signal/sigprocmask.c
-  2c662f584cb042b82cf69608aeb11a27bde26066610877fbfc7a5f8de29d43fc  src/signal/raise.c
-  a08decb52c73a8e01d47f1ff8afd9c18e7ac942a66037aba5402e5daa387b079  src/thread/pthread_sigmask.c
+  f886b08872fdd682257573c1808826553a76d7da57a9df0446a41082a4dcd970  src/misc/syscall.c
+  5970af348d822761bd89c19c13c9f3eac14126a5ad328afb3cd7fa55ef09bb42  arch/aarch64/syscall_arch.h
+  11982f6196c27975d0ab0c55e0810eaf8ff7abcf4d4166fc06917b30d025f306  arch/x86_64/syscall_arch.h
   HASHES
-  for fragment in new install_default raise unblock reblock restore report; do
+  grep -Fq 'return __syscall_ret(__syscall(n,a,b,c,d,e,f));' src/misc/syscall.c
+  for fragment in new install_default raise unblock reblock restore report syscall aarch64 x86_64; do
     test -s "$out/$fragment.rs"
   done
 ''

@@ -29,10 +29,22 @@ verus! {
     pub(super) trait Timeline {
         spec fn schedule(&self) -> Schedule;
         spec fn owner(&self) -> (int,i32);
+        spec fn blocked(&self) -> ISet<i32>;
+        spec fn chld_handler(&self) -> usize;
+        spec fn chld_flags(&self) -> u32;
+    }
+
+    pub(super) open spec fn guarded<T:Timeline+?Sized>(state:&T) -> bool {
+        state.blocked().contains(17) && state.chld_handler() == 0 && state.chld_flags() & 3u32 == 0
+    }
+
+    pub(super) open spec fn same_guard<T:Timeline+?Sized>(before:&T,after:&T) -> bool {
+        before.blocked().contains(17) == after.blocked().contains(17) &&
+            before.chld_handler() == after.chld_handler() && before.chld_flags() == after.chld_flags()
     }
 
     pub(super) open spec fn undisturbed<T: Timeline + ?Sized>(before: &T, after: &T) -> bool {
-        before.owner() == after.owner() && undrained(before.schedule(), after.schedule())
+        before.owner() == after.owner() && same_guard(before,after) && undrained(before.schedule(), after.schedule())
     }
 
     impl Schedule {

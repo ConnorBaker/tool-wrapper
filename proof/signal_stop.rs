@@ -19,14 +19,34 @@ pub fn check() {
         signal,
         libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU
     ));
-    let errors: [u16; 5] = kani::any();
-    for error in errors {
-        kani::assume(error <= 4095);
-    }
-    let [install, raise, unblock, reblock, restore] = errors;
+    let errors: [u16; 7] = kani::any();
+    let [install, send, unblock, reblock, restore, pid, tid] = errors;
+    kani::assume(
+        install <= 4095
+            && send <= 4095
+            && unblock <= 4095
+            && reblock <= 4095
+            && restore <= 4095
+            && pid <= 4095
+            && tid <= 4095,
+    );
+    let raise = if pid != 0 {
+        pid
+    } else if tid != 0 {
+        tid
+    } else {
+        send
+    };
+    let send_calls = if pid != 0 {
+        1
+    } else if tid != 0 {
+        2
+    } else {
+        3
+    };
     let witness: usize = kani::any();
     kani::assume(witness < size_of::<libc::sigset_t>());
-    // SAFETY: The linked script uses its five outcomes and one valid byte
+    // SAFETY: The linked script uses its seven outcomes and one valid byte
     // position only within this proof.
     let size = unsafe {
         stop_script(
@@ -57,7 +77,7 @@ pub fn check() {
         if install != 0 {
             4
         } else {
-            7 + u32::from(raise == 0)
+            6 + send_calls + u32::from(raise == 0)
         }
     );
     assert_eq!(

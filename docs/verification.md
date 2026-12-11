@@ -864,7 +864,13 @@ on GNU and saved-mask filtering on musl. The SIGCHLD action captures the
 supported fields, restores their kernel projection under the same libc,
 and discards pending SIGCHLD on a default or explicitly ignored
 disposition. The job-control model uses the same projected action, including
-musl's possible initial unmask of signals 33 and 34. The proof assumes live
+musl's possible initial unmask of signals 33 and 34. Its returning queue
+sequence uses the pinned libc syscall ABI to derive an exact Linux
+`getpid`, `gettid` and `tgkill` prefix and preserves the first errno.
+The stop adapter preserves the same owned wait timeline and keeps
+`SIGCHLD` blocked with its default action and no suppression or automatic
+reaping flags. An admitted child may become waitable during a stop. An
+unconsumed notification stays pending through each job-control transition. The proof assumes live
 C buffers and samples pending state at the kernel transition. Foreign
 handlers and Linux delivery after the transition remain environmental.
 [Mask projection](../proof/raw_signals.rs) · [Action projection](../proof/raw_sigaction.rs) ·

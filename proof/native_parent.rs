@@ -11,7 +11,7 @@ use crate::reap;
 use crate::signals::{self, SignalIo};
 use crate::staged::Duplicate;
 use crate::supervision::DirectChild;
-use crate::wake::Timeline;
+use crate::wake::{self, Timeline};
 #[cfg(pinned_response)]
 use crate::{artifact_exact_write, response_stage, supervised_command};
 use crate::{native_group, native_signals};
@@ -28,7 +28,7 @@ trait ForkTimeline: Linux<Error=Error> {
     fn established(&mut self, process: &Process) -> (native: Self::Child)
         requires old(self).pipe_history().launches.len() > 0,
             old(self).pipe_history().launches.last().1 == Ok(*process),
-        ensures native.owner() == process.key(), final(self).pipe_history() == old(self).pipe_history(),
+        ensures native.owner() == process.key(), wake::guarded(&native), final(self).pipe_history() == old(self).pipe_history(),
             final(self).table() == old(self).table(), final(self).trace() == old(self).trace();
 }
 
