@@ -175,17 +175,9 @@ runCommand "rust-linux-scratch-lease" { } ''
   {
     echo '{'
     body '^    fn entries[(]' '^    }$' | sed \
-      's/PathBuf::from(descriptor_path(dir))/descriptor_path::<K>(dir.raw())/;s/fs::read_dir/io.read_dir/'
+      's/PathBuf::from(descriptor_path(dir))/descriptor_path::<K>(dir.raw())/;s/fs::read_dir(\&directory)/io.read_dir(\&directory,context)/;s/^            directory,$/            directory, slot, selected, failed, removals,/'
     echo '}'
   } > "$out/entries.rs"
-  {
-    echo '{'
-    grep -Fx '        let directory = PathBuf::from(descriptor_path(dir));' "$local_source" | \
-      sed 's/PathBuf::from(descriptor_path(dir))/descriptor_path::<R>(dir.raw())/'
-    grep -Fx '            entries: fs::read_dir(&directory)?,' "$local_source" | \
-      sed 's/entries: fs::read_dir(\&directory)?,/self.listing.read(\&directory,owner,marker,inode)/'
-    echo '}'
-  } > "$out/native_entries.rs"
   cd ${staticRustLibSrc}/std/src
   test "$(sed -n '1010p' sys/fs/unix.rs)" = '        self.dir.root.join(self.file_name_os_str())'
   test "$(sed -n '1014p' sys/fs/unix.rs)" = '        self.file_name_os_str().to_os_string()'
@@ -221,7 +213,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   } > "$out/remove.rs"
   {
     echo '{'
-    body '^    fn create[(]' '^    }$' | sed -e ':a;N;$!ba;s/OpenOptions::new()\n *\.write(\([^)]*\))\n *\.mode(\([^)]*\))\n *\.create_new(\([^)]*\))\n *\.open(self.directory.join(OsStr::from_bytes(marker)))/io.create(root,marker,\1,\2,\3)/;s/file.metadata()/stat.fstat(\&file)/'
+    body '^    fn create[(]' '^    }$' | sed -e ':a;N;$!ba;s/OpenOptions::new()\n *\.write(\([^)]*\))\n *\.mode(\([^)]*\))\n *\.create_new(\([^)]*\))\n *\.open(self.directory.join(OsStr::from_bytes(marker)))/io.create(root,marker,\1,\2,\3)/;s/file.metadata()/io.fstat_marker(\&file)/;s/drop(file)/io.close_marker(file)/'
     echo '}'
   } > "$out/create.rs"
   # Linux remove_dir_all. Keep the child try block local to its action;

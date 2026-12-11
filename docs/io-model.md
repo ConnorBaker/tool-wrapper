@@ -514,6 +514,12 @@ coordinate. The standard-library directory builder then reports invalid input
 before a kernel directory request. This failure retains the coordinate and
 the original Rust error.
 
+A successful exclusive marker open gives the preparation a temporary
+descriptor. The status sample uses that descriptor. Its scope ends on
+both successful and failed status reads, so exactly that temporary
+descriptor is closed. The created name can remain after a failed status
+read. The caller keeps the original status error.
+
 Directory preparation assumes the locked directory remains private, other
 writers respect its lease, and enumeration presents each remaining entry.
 Acquisition samples owner and permission bits both before and after waiting for the exclusive lock. A change while it waits can prevent preparation. It creates a marker only in an empty unmarked directory and checks the regular-file type, UID, one link and zero size on the descriptor returned by exclusive creation. If that status read or validation fails, the newly created entry can remain. An invalid marker

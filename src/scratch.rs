@@ -200,7 +200,9 @@ impl prepare::Entries for DirectoryEntries {
             .mode(0o600)
             .create_new(true)
             .open(self.directory.join(OsStr::from_bytes(marker)))?;
-        Ok(marker_file(file.metadata()?))
+        let metadata = file.metadata();
+        drop(file);
+        Ok(marker_file(metadata?))
     }
 }
 

@@ -176,7 +176,7 @@ proof_trait! {
                 final(self).descriptors()==old(self).descriptors(), final(self).candidate()==old(self).candidate(), final(self).anchored()==old(self).anchored(),
                 final(self).spelling()==old(self).spelling(), final(self).attempts()==old(self).attempts(),
                 final(self).binding()==old(self).binding(), final(self).observed(*h)==old(self).observed(*h),
-                result matches Ok(list) ==> list.failed() is None && list@.context.directory == final(self).observed(*h).identity &&
+                result matches Ok(list) ==> list.connected() && list.failed() is None && list@.context.directory == final(self).observed(*h).identity &&
                     list@.context.marker_name == marker@ && list@.context.owner == owner && list@.selected is None &&
                     list@.contents == final(self).initial_contents(*h) && list@.removals.len() == 0,
         }

@@ -108,8 +108,6 @@ verus! {
         fn fstat<F:File>(&mut self, dir:&F)->(r:Result<Stat,i32>)
             ensures final(self).sampled()==(Location::Fd(dir.slot()),r),
                 r matches Ok(s) ==> (s.dev,s.ino)==dir.identity();
-        fn lstat_entry(&mut self,root:&[u8],name:&[u8])->(r:Result<Stat,i32>)
-            ensures final(self).sampled()==(Location::Entry(root@,name@),r);
     }
     fn metadata<K:Status,F:File>(io:&mut K, dir:&F)->(r:Result<acquire::Directory,i32>)
         ensures final(io).sampled().0==Location::Fd(dir.slot()), match (final(io).sampled().1,r) {
@@ -141,20 +139,47 @@ verus! {
         include!(concat!(env!("RUST_SCRATCH"),"/acquire_lock.rs"))
     }
 
+    struct DirectoryFacts {
+        root:Seq<u8>, context:prepare::DirectoryContext,
+        marker:prepare::Marker, contents:prepare::Contents, remaining:nat, created:Option<u32>,
+    }
+    trait DirectoryState {
+        spec fn facts(&self)->DirectoryFacts;
+    }
+    trait EntryStatus: DirectoryState {
+        spec fn sample(&self)->(Location,Result<Stat,i32>);
+        fn lstat_entry(&mut self,root:&[u8],name:&[u8])->(r:Result<Stat,i32>)
+            requires root@==old(self).facts().root, prepare::component(name@),
+            ensures final(self).sample()==(Location::Entry(root@,name@),r), final(self).facts()==old(self).facts(),
+                name@==old(self).facts().context.marker_name ==> match r {
+                    Ok(stat)=>prepare::classification(Some(marker_stat(stat)),old(self).facts().context.owner)==old(self).facts().marker,
+                    Err(e) if e==ENOENT=>old(self).facts().marker==prepare::Marker::Missing,
+                    _=>true,
+                },
+                r matches Ok(stat) ==> (name@!=old(self).facts().context.marker_name && old(self).facts().contents.contains_key(name@)) ==>
+                    (stat.mode & 0o170000==0o040000)==old(self).facts().contents[name@].directory;
+    }
+    spec fn marker_stat(info:Stat)->prepare::MarkerFile {
+        prepare::MarkerFile{regular:info.mode & 0o170000 == 0o100000,uid:info.uid,links:info.links,size:info.size}
+    }
+
     fn marker_file(info:Stat)->(m:prepare::MarkerFile)
         ensures m.regular==(info.mode & 0o170000 == 0o100000) && m.uid==info.uid && m.links==info.links && m.size==info.size,
     {
         include!(concat!(env!("RUST_SCRATCH"),"/marker_file.rs"))
     }
-    fn inspect<K:Status>(io:&mut K,root:&[u8],name:&[u8])->(r:Result<Option<prepare::MarkerFile>,i32>)
-        requires prepare::component(name@),
-        ensures final(io).sampled().0==Location::Entry(root@,name@), match (final(io).sampled().1,r) {
-            (Ok(s),Ok(Some(m))) => m.regular == (s.mode & 0o170000 == 0o100000) && m.uid==s.uid && m.links==s.links && m.size==s.size,
-            (Err(e),Ok(None))=>e==ENOENT, (Err(e),Err(reported))=>reported==e && e!=ENOENT, _=>false,
-        },
+    fn inspect<K:EntryStatus>(io:&mut K,root:&[u8],name:&[u8])->(r:Result<Option<prepare::MarkerFile>,i32>)
+        requires prepare::component(name@), root@==old(io).facts().root, name@==old(io).facts().context.marker_name,
+        ensures final(io).sample().0==Location::Entry(root@,name@), final(io).facts()==old(io).facts(),
+            match (final(io).sample().1,r) {
+                (Ok(s),Ok(Some(m))) => m==marker_stat(s),
+                (Err(e),Ok(None))=>e==ENOENT, (Err(e),Err(reported))=>reported==e && e!=ENOENT, _=>false,
+            },
+            r matches Ok(m) ==> prepare::classification(m,old(io).facts().context.owner)==old(io).facts().marker,
     {
         include!(concat!(env!("RUST_SCRATCH"),"/inspect.rs"))
     }
+
 }
 
 verus! {
@@ -169,28 +194,56 @@ verus! {
     pub(in crate::scratch_lease) trait Slot:File {
         fn raw(&self)->(slot:i32) ensures slot>=0, slot==self.slot();
     }
-    trait Stream {
-        spec fn root(&self)->Seq<u8>;
-        spec fn sample(&self)->Option<Result<Key,i32>>;
+    trait Stream: DirectoryState {
+        spec fn yielded(&self)->Option<Result<Key,i32>>;
         fn next(&mut self)->(r:Option<Result<Key,i32>>)
-            ensures final(self).root()==old(self).root(), final(self).sample()==r,
-                r matches Some(Ok(key)) ==> key.root@==old(self).root() && prepare::component(key.name@);
+            ensures final(self).facts()==(DirectoryFacts{remaining:final(self).facts().remaining,..old(self).facts()}),
+                final(self).yielded()==r, match r {
+                    None=>old(self).facts().contents.dom().is_empty(),
+                    Some(Ok(key))=>{
+                        let world=old(self).facts();
+                        &&& final(self).facts().remaining<world.remaining
+                        &&& key.root@==world.root && prepare::component(key.name@)
+                        &&& if key.name@==world.context.marker_name {world.marker!=prepare::Marker::Missing} else {
+                            world.contents.contains_key(key.name@) &&
+                            (known(key.dtype) ==> (key.dtype==DT_DIR)==world.contents[key.name@].directory)
+                        }
+                    },
+                    Some(Err(_))=>true,
+                };
     }
-    trait ReadDirectory:Utf8 {
-        type Stream:Stream;
+
+    trait ReadDirectory: Utf8 {
+        type Stream:Stream+EntryStatus+Mutate;
         spec fn request(&self)->(Seq<u8>,Result<(),i32>);
-        fn read_dir(&mut self,path:&[u8])->(r:Result<Self::Stream,i32>)
+        fn read_dir(&mut self,path:&[u8],Ghost(context):Ghost<prepare::DirectoryContext>)->(r:Result<Self::Stream,i32>)
             ensures final(self).request()==(path@,match r {Ok(_)=>Ok(()),Err(e)=>Err(e)}),
-                r matches Ok(stream) ==> stream.root()==path@;
+                r matches Ok(stream) ==> stream.facts().root==path@ && stream.facts().context==context && stream.facts().created is None;
     }
-    struct DirectoryEntries<S> {entries:S,directory:Vec<u8>}
-    fn entries<K:ReadDirectory,F:Slot>(io:&mut K,dir:&F)->(r:Result<DirectoryEntries<K::Stream>,i32>)
+
+    struct CursorKey { raw:Key, parent:Ghost<FileIdentity> }
+    struct DirectoryEntries<S> {
+        entries:S, directory:Vec<u8>, slot:Ghost<u32>,
+        selected:Ghost<Option<CursorKey>>, failed:Ghost<Option<Error>>,
+        removals:Ghost<Seq<prepare::Removal<Error>>>,
+    }
+
+    fn entries<K:ReadDirectory,F:Slot>(io:&mut K,dir:&F,owner:u32,marker:&[u8])
+        ->(r:Result<DirectoryEntries<K::Stream>,i32>)
+        requires prepare::component(marker@),
         ensures crate::staged::names_slot(final(io).request().0,dir.slot()),
             match r {
-                Ok(list)=>final(io).request().1==Ok(()) && list.directory@==final(io).request().0 && list.entries.root()==list.directory@,
-                Err(e)=> final(io).request().1==Err(e),
+                Ok(list)=>final(io).request().1==Ok(()) && list.connected() && list.failed() is None &&
+                    list@.context.directory==dir.identity() && list@.context.owner==owner &&
+                    list@.context.marker_name==marker@ && list@.selected is None && list@.removals.len()==0,
+                Err(e)=>final(io).request().1==Err(e),
             },
     {
+        let context=Ghost(prepare::DirectoryContext{directory:dir.identity(),owner,marker_name:marker@});
+        let slot=Ghost(dir.slot());
+        let selected=Ghost(None);
+        let failed=Ghost(None);
+        let removals=Ghost(Seq::empty());
         include!(concat!(env!("RUST_SCRATCH"),"/entries.rs"))
     }
     fn transpose(sample:Option<Result<Key,i32>>)->(r:Result<Option<Key>,i32>)
@@ -199,12 +252,24 @@ verus! {
         include!(concat!(env!("RUST_SCRATCH"),"/transpose.rs"))
     }
     impl<S:Stream> DirectoryEntries<S> {
-        fn next(&mut self)->(r:prepare::NextEntry<Key,i32>)
-            requires old(self).entries.root()==old(self).directory@,
-            ensures final(self).directory@==old(self).directory@ && final(self).entries.root()==old(self).entries.root(),
-                match(final(self).entries.sample(),r) {
-                    (None,Ok(None))=>true, (Some(Err(e)),Err(returned))=>returned==e,
-                    (Some(Ok(k)),Ok(Some((key,name))))=>key==k && name@==k.name@ && prepare::component(name@) && key.root@==old(self).directory@,
+        fn read_next(&mut self)->(r:prepare::NextEntry<Key,i32>)
+            requires old(self).entries.facts().root==old(self).directory@,
+            ensures final(self).directory==old(self).directory, final(self).slot==old(self).slot,
+                final(self).selected==old(self).selected, final(self).failed==old(self).failed,
+                final(self).removals==old(self).removals,
+                final(self).entries.facts()==(DirectoryFacts{remaining:final(self).entries.facts().remaining,..old(self).entries.facts()}),
+                match(final(self).entries.yielded(),r) {
+                    (None,Ok(None))=>old(self).entries.facts().contents.dom().is_empty(),
+                    (Some(Err(e)),Err(returned))=>returned==e,
+                    (Some(Ok(k)),Ok(Some((key,name))))=>{
+                        let world=old(self).entries.facts();
+                        &&& key==k && name@==k.name@ && prepare::component(name@) && key.root@==old(self).directory@
+                        &&& final(self).entries.facts().remaining<world.remaining
+                        &&& if name@==world.context.marker_name {world.marker!=prepare::Marker::Missing} else {
+                            world.contents.contains_key(name@) &&
+                            (known(key.dtype) ==> (key.dtype==DT_DIR)==world.contents[name@].directory)
+                        }
+                    },
                     _=>false,
                 },
         {
@@ -226,13 +291,16 @@ verus! {
     const DT_SOCK:u32=include!(concat!(env!("RUST_SCRATCH"),"/DT_SOCK.rs"));
     const S_IFSOCK:u32=include!(concat!(env!("RUST_SCRATCH"),"/S_IFSOCK.rs"));
     spec fn known(kind:u32)->bool {kind==DT_FIFO || kind==DT_CHR || kind==DT_DIR || kind==DT_BLK || kind==DT_REG || kind==DT_LNK || kind==DT_SOCK}
-    fn file_type<K:Status>(io:&mut K,entry:&Key)->(r:Result<u32,i32>)
-        requires prepare::component(entry.name@),
+    fn file_type<K:EntryStatus>(io:&mut K,entry:&Key)->(r:Result<u32,i32>)
+        requires prepare::component(entry.name@), entry.root@==old(io).facts().root,
         ensures if known(entry.dtype) {*final(io)==*old(io) && r is Ok &&
                 (r->Ok_0 & 0o170000 == 0o040000) == (entry.dtype==DT_DIR)}
-            else { final(io).sampled().0==Location::Entry(entry.root@,entry.name@) && r==match final(io).sampled().1 {
+            else { final(io).facts()==old(io).facts() && final(io).sample().0==Location::Entry(entry.root@,entry.name@) && r==match final(io).sample().1 {
                 Ok(s)=>Ok(s.mode),Err(e)=>Err(e)
-            }},
+            } && (r matches Ok(m) ==> old(io).facts().contents.contains_key(entry.name@) &&
+                entry.name@!=old(io).facts().context.marker_name ==>
+                    (m & 0o170000==0o040000)==old(io).facts().contents[entry.name@].directory)
+            },
     {
         proof {
             assert(S_IFDIR & 0o170000u32 == 0o040000u32) by(compute);
@@ -242,52 +310,77 @@ verus! {
         }
         include!(concat!(env!("RUST_SCRATCH"),"/file_type.rs"))
     }
-    fn is_directory<K:Status>(io:&mut K,entry:&Key)->(r:Result<bool,i32>)
-        requires prepare::component(entry.name@),
+    fn is_directory<K:EntryStatus>(io:&mut K,entry:&Key)->(r:Result<bool,i32>)
+        requires prepare::component(entry.name@), entry.root@==old(io).facts().root,
         ensures if known(entry.dtype) {r==Ok(entry.dtype==DT_DIR) && *final(io)==*old(io)}
-            else { final(io).sampled().0==Location::Entry(entry.root@,entry.name@) && r==match final(io).sampled().1 {
+            else { final(io).facts()==old(io).facts() && final(io).sample().0==Location::Entry(entry.root@,entry.name@) && r==match final(io).sample().1 {
                 Ok(s)=>Ok(s.mode & 0o170000 == 0o040000),Err(e)=>Err(e)
             }},
+            r matches Ok(directory) ==> old(io).facts().contents.contains_key(entry.name@) &&
+                entry.name@!=old(io).facts().context.marker_name &&
+                (known(entry.dtype) ==> (entry.dtype==DT_DIR)==old(io).facts().contents[entry.name@].directory)
+                ==> directory==old(io).facts().contents[entry.name@].directory,
     {
         include!(concat!(env!("RUST_SCRATCH"),"/is_directory.rs"))
     }
     enum Action {Unlink, RemoveTree, Create{write:bool, mode:u32, exclusive:bool}}
-    trait Mutate {
+    trait Mutate:DirectoryState {
         spec fn effects(&self)->Seq<(Seq<u8>,Seq<u8>,Action,Result<(),i32>)>;
-        type Created:File;
-        spec fn created_slot(&self)->u32;
-        spec fn root(&self)->Seq<u8>;
-        spec fn contents(&self)->prepare::Contents;
+        spec fn closed(&self)->Seq<u32>;
+        spec fn marker_status(&self)->Option<(u32,Result<Stat,i32>)>;
+        type Created:Slot;
+
         fn unlink(&mut self,root:&[u8],name:&[u8])->(r:Result<(),i32>)
-            requires root@==old(self).root(), old(self).contents().contains_key(name@), !old(self).contents()[name@].directory,
+            requires root@==old(self).facts().root, old(self).facts().contents.contains_key(name@), !old(self).facts().contents[name@].directory,
             ensures final(self).effects()==old(self).effects().push((root@,name@,Action::Unlink,r)),
-                final(self).contents()==old(self).contents().remove(name@) || (r is Err && final(self).contents()==old(self).contents());
+                final(self).facts()==(DirectoryFacts{contents:final(self).facts().contents,..old(self).facts()}),
+                final(self).facts().contents==old(self).facts().contents.remove(name@) || (r is Err && final(self).facts().contents==old(self).facts().contents);
         fn remove_tree(&mut self,root:&[u8],name:&[u8])->(r:Result<(),i32>)
-            requires root@==old(self).root(), old(self).contents().contains_key(name@), old(self).contents()[name@].directory,
+            requires root@==old(self).facts().root, old(self).facts().contents.contains_key(name@), old(self).facts().contents[name@].directory,
             ensures final(self).effects()==old(self).effects().push((root@,name@,Action::RemoveTree,r)),
-                final(self).contents().remove(name@)==old(self).contents().remove(name@),
-                final(self).contents().contains_key(name@) ==> r is Err && final(self).contents()[name@].directory &&
-                    final(self).contents()[name@].descendants.subset_of(old(self).contents()[name@].descendants);
+                final(self).facts()==(DirectoryFacts{contents:final(self).facts().contents,..old(self).facts()}),
+                final(self).facts().contents.remove(name@)==old(self).facts().contents.remove(name@),
+                final(self).facts().contents.contains_key(name@) ==> r is Err && final(self).facts().contents[name@].directory &&
+                    final(self).facts().contents[name@].descendants.subset_of(old(self).facts().contents[name@].descendants);
         fn create(&mut self,root:&[u8],name:&[u8],write:bool,mode:u32,exclusive:bool)->(r:Result<Self::Created,i32>)
+            requires root@==old(self).facts().root, name@==old(self).facts().context.marker_name, old(self).facts().created is None,
+                old(self).facts().marker==prepare::Marker::Missing,
             ensures final(self).effects()==old(self).effects().push((root@,name@,Action::Create{write,mode,exclusive},match r {Ok(_)=>Ok(()),Err(e)=>Err(e)})),
-                r matches Ok(file) ==> final(self).created_slot()==file.slot();
+                final(self).closed()==old(self).closed(),
+                final(self).facts()==(DirectoryFacts{marker:final(self).facts().marker,created:final(self).facts().created,..old(self).facts()}),
+                final(self).facts().created==match r {Ok(file)=>Some(file.slot()),Err(_)=>None};
+        fn fstat_marker(&mut self,file:&Self::Created)->(r:Result<Stat,i32>)
+            requires old(self).facts().created==Some(file.slot()),
+            ensures final(self).facts().created==old(self).facts().created, final(self).effects()==old(self).effects(),
+                final(self).closed()==old(self).closed(), final(self).facts()==old(self).facts(),
+                final(self).marker_status()==Some((file.slot(),r)),
+                r matches Ok(stat) ==> prepare::classification(Some(marker_stat(stat)),old(self).facts().context.owner)==old(self).facts().marker;
+        fn close_marker(&mut self,file:Self::Created)
+            requires old(self).facts().created==Some(file.slot()),
+            ensures final(self).facts().created is None, final(self).effects()==old(self).effects(),
+                final(self).marker_status()==old(self).marker_status(),
+                final(self).closed()==old(self).closed().push(file.slot()),
+                final(self).facts()==(DirectoryFacts{created:None,..old(self).facts()});
     }
-    fn remove<K:Mutate>(io:&mut K,entry:Key,recursive:bool,handle:Ghost<Owner>,listing:Ghost<prepare::Listing<i32>>)->(r:Result<(),i32>)
-        requires crate::staged::names_slot(entry.root@,handle@.slot), listing@.contents==old(io).contents(),
-            prepare::allowed(listing@,handle@.inode,entry.name@,recursive), prepare::component(entry.name@), entry.root@==old(io).root(),
-            old(io).contents().contains_key(entry.name@), old(io).contents()[entry.name@].directory==recursive,
-        ensures final(io).effects()==old(io).effects().push((entry.root@,entry.name@,if recursive {Action::RemoveTree} else {Action::Unlink},r)),
-            old(io).contents()==final(io).contents().insert(entry.name@,old(io).contents()[entry.name@]),
+
+    fn remove<K:Mutate>(io:&mut K,entry:Key,recursive:bool,listing:Ghost<prepare::Listing<Error>>)->(r:Result<(),Error>)
+        requires entry.root@==old(io).facts().root, prepare::component(entry.name@), listing@.contents==old(io).facts().contents,
+            prepare::allowed(listing@,old(io).facts().context.directory,entry.name@,recursive),
+        ensures final(io).facts()==(DirectoryFacts{contents:final(io).facts().contents,..old(io).facts()}),
+            final(io).effects()==old(io).effects().push((entry.root@,entry.name@,if recursive {Action::RemoveTree} else {Action::Unlink},
+                final(io).effects().last().3)),
+            r==match final(io).effects().last().3 {Ok(())=>Ok(()),Err(e)=>Err(Error::Os(e))},
             ({
-                let event=prepare::Removal{parent:handle@.inode,name:entry.name@,recursive,result:r};
-                let after=prepare::Listing{contents:final(io).contents(),selected:None,removals:listing@.removals.push(event),..listing@};
-                prepare::removed(listing@,after,handle@.inode,entry.name@,recursive,r)
+                let parent=old(io).facts().context.directory;
+                let event=prepare::Removal{parent,name:entry.name@,recursive,result:r};
+                let after=prepare::Listing{contents:final(io).facts().contents,selected:None,removals:listing@.removals.push(event),..listing@};
+                prepare::removed(listing@,after,parent,entry.name@,recursive,r)
             }),
     {
-        let result=include!(concat!(env!("RUST_SCRATCH"),"/remove.rs"));
+        let reply=include!(concat!(env!("RUST_SCRATCH"),"/remove.rs"));
         proof {
-            let before=old(io).contents();
-            let now=io.contents();
+            let before=old(io).facts().contents;
+            let now=io.facts().contents;
             let name=entry.name@;
             assert(before.remove(name) =~= now.remove(name));
             assert forall|k:Seq<u8>| before.contains_key(k) <==> #[trigger] now.insert(name,before[name]).contains_key(k) by {
@@ -298,21 +391,112 @@ verus! {
             }
             assert(before =~= now.insert(name,before[name]));
         }
-        result
+        match reply {Ok(())=>Ok(()),Err(e)=>Err(Error::Os(e))}
     }
-    fn create<K:Mutate,S:Status>(io:&mut K,stat:&mut S,root:&[u8],marker:&[u8])->(r:Result<prepare::MarkerFile,i32>)
-        requires prepare::component(marker@),
+
+    fn create<K:Mutate>(io:&mut K,root:&[u8],marker:&[u8])->(r:Result<prepare::MarkerFile,i32>)
+        requires prepare::component(marker@), root@==old(io).facts().root, old(io).facts().created is None,
+            marker@==old(io).facts().context.marker_name, old(io).facts().marker==prepare::Marker::Missing,
         ensures final(io).effects()==old(io).effects().push((root@,marker@,Action::Create{write:true,mode:0o600,exclusive:true},final(io).effects().last().3)),
+            final(io).facts()==(DirectoryFacts{marker:final(io).facts().marker,..old(io).facts()}),
+            final(io).facts().created is None,
             match final(io).effects().last().3 {
-                Err(e)=>r==Err(e) && *final(stat)==*old(stat),
-                Ok(())=>final(stat).sampled().0==Location::Fd(final(io).created_slot()) && match (final(stat).sampled().1,r) {
-                    (Ok(s),Ok(m))=>m.regular==(s.mode & 0o170000 == 0o100000) && m.uid==s.uid && m.links==s.links && m.size==s.size,
-                    (Err(e),Err(reported))=>reported==e, _=>false,
-                },
+                Err(e)=>r==Err(e) && final(io).closed()==old(io).closed(),
+                Ok(())=>final(io).marker_status() matches Some((slot,stat)) && final(io).closed()==old(io).closed().push(slot) &&
+                    match (stat,r) {
+                        (Ok(s),Ok(m))=>m==marker_stat(s),
+                        (Err(e),Err(reported))=>reported==e, _=>false,
+                    },
             },
+            r matches Ok(stat) ==> final(io).facts().marker==prepare::classification(Some(stat),old(io).facts().context.owner),
     {
         include!(concat!(env!("RUST_SCRATCH"),"/create.rs"))
     }
+
+    impl<S:Stream+EntryStatus+Mutate> prepare::Entries for DirectoryEntries<S> {
+        type Key=CursorKey;
+        type Error=Error;
+
+        closed spec fn view(&self)->prepare::Listing<Error> {
+            let world=self.entries.facts();
+            prepare::Listing{context:world.context,marker:world.marker,contents:world.contents,
+                remaining:world.remaining,selected:match self.selected@ {Some(k)=>Some(k.raw.name@),None=>None},
+                removals:self.removals@}
+        }
+
+        closed spec fn connected(&self)->bool {
+            let world=self.entries.facts();
+            &&& world.root==self.directory@
+            &&& prepare::component(world.context.marker_name)
+            &&& crate::staged::names_slot(world.root,self.slot@)
+            &&& world.created is None
+            &&& self.selected@ matches Some(key) ==> {
+                let name=key.raw.name@;
+                &&& key.raw.root@==world.root && key.parent@==world.context.directory
+                &&& name!=world.context.marker_name && prepare::component(name) && world.contents.contains_key(name)
+                &&& known(key.raw.dtype) ==> (key.raw.dtype==DT_DIR)==world.contents[name].directory
+            }
+        }
+
+        closed spec fn selected_key(&self,key:CursorKey)->bool {self.selected@==Some(key)}
+        closed spec fn parent(key:CursorKey)->FileIdentity {key.parent@}
+        closed spec fn name(key:CursorKey)->Seq<u8> {key.raw.name@}
+        closed spec fn failed(&self)->Option<Error> {self.failed@}
+
+        fn inspect(&mut self,name:&[u8])->Result<Option<prepare::MarkerFile>,Error> {
+            let answer=match inspect(&mut self.entries,&self.directory,name) {
+                Ok(marker)=>Ok(marker),Err(e)=>Err(Error::Os(e)),
+            };
+            proof {self.failed=Ghost(answer.err());}
+            answer
+        }
+
+        fn next(&mut self)->prepare::NextEntry<CursorKey,Error> {
+            match self.read_next() {
+                Err(e)=>{
+                    proof {self.failed=Ghost(Some(Error::Os(e)));}
+                    Err(Error::Os(e))
+                }
+                Ok(None)=>Ok(None),
+                Ok(Some((raw,name)))=>{
+                    let key=CursorKey{raw,parent:Ghost(self.entries.facts().context.directory)};
+                    proof {
+                        if name@!=self.entries.facts().context.marker_name {self.selected=Ghost(Some(key));}
+                    }
+                    Ok(Some((key,name)))
+                }
+            }
+        }
+
+        fn is_directory(&mut self,key:&CursorKey)->Result<bool,Error> {
+            let answer=match is_directory(&mut self.entries,&key.raw) {
+                Ok(directory)=>Ok(directory),Err(e)=>Err(Error::Os(e)),
+            };
+            proof {self.failed=Ghost(answer.err());}
+            answer
+        }
+
+        fn remove(&mut self,key:CursorKey,recursive:bool)->Result<(),Error> {
+            let listing=Ghost(self@);
+            let ghost name=key.raw.name@;
+            let reply=remove(&mut self.entries,key.raw,recursive,listing);
+            proof {
+                self.failed=Ghost(reply.err());
+                self.selected=Ghost(None);
+                self.removals=Ghost(self.removals@.push(prepare::Removal{parent:key.parent@,name,recursive,result:reply}));
+            }
+            reply
+        }
+
+        fn create(&mut self,name:&[u8])->Result<prepare::MarkerFile,Error> {
+            let answer=match create(&mut self.entries,&self.directory,name) {
+                Ok(marker)=>Ok(marker),Err(e)=>Err(Error::Os(e)),
+            };
+            proof {self.failed=Ghost(answer.err());}
+            answer
+        }
+    }
+
 }
 
 #[path = "scratch_remove.rs"]
@@ -361,14 +545,6 @@ verus! {
         include!(concat!(env!("RUST_SCRATCH"),"/blocking_slot.rs"))
     }
 
-    trait ListingSource: Utf8 {
-        type Listing: prepare::Entries<Error=Error>;
-        fn read(&mut self,path:&[u8],owner:u32,marker:&[u8],Ghost(inode):Ghost<FileIdentity>)
-            ->(r:Result<Self::Listing,Error>)
-            ensures r matches Ok(list) ==> list.failed() is None && list@.context.directory==inode &&
-                list@.context.owner==owner && list@.context.marker_name==marker@ &&
-                list@.selected is None && list@.removals.len()==0;
-    }
 
     struct Candidate<F> {
         owner:Option<F>, held:bool,
@@ -394,11 +570,11 @@ verus! {
         candidate:Ghost<Candidate<K::File>>,
     }
 
-    impl<K:Linux,M:MakeDirectory,S:Status,C:WorkingDirectory<Error=i32>,B:Blocking,R:ListingSource> acquire::Acquire
+    impl<K:Linux,M:MakeDirectory,S:Status,C:WorkingDirectory<Error=i32>,B:Blocking,R:ReadDirectory> acquire::Acquire
         for NativeScratch<K,M,S,C,B,R> where K::File:Slot {
         type Error=Error;
         type Handle=K::File;
-        type Listing=R::Listing;
+        type Listing=DirectoryEntries<R::Stream>;
 
         closed spec fn anchored(&self)->bool {
             self.anchor@ matches Some((_,Ok(())))
@@ -481,9 +657,10 @@ verus! {
             match result {Ok(binding)=>Ok(binding),Err(e)=>Err(Error::Os(e))}
         }
 
-        fn entries(&mut self,dir:&K::File,owner:u32,marker:&[u8])->Result<R::Listing,Error> {
-            let inode=Ghost(dir.identity());
-            let result=include!(concat!(env!("RUST_SCRATCH"),"/native_entries.rs"));
+        fn entries(&mut self,dir:&K::File,owner:u32,marker:&[u8])->Result<DirectoryEntries<R::Stream>,Error> {
+            let result=match entries(&mut self.listing,dir,owner,marker) {
+                Ok(entries)=>Ok(entries),Err(e)=>Err(Error::Os(e)),
+            };
             proof {
                 if let Ok(list)=&result {self.candidate=Ghost(Candidate{contents:list@.contents,..self.candidate@});}
             }
@@ -491,12 +668,12 @@ verus! {
         }
     }
 
-    impl<K:Linux,M:MakeDirectory,S:Status,C:WorkingDirectory<Error=i32>,B:Blocking,R:ListingSource> super::public::Location
+    impl<K:Linux,M:MakeDirectory,S:Status,C:WorkingDirectory<Error=i32>,B:Blocking,R:ReadDirectory> super::public::Location
         for NativeScratch<K,M,S,C,B,R> where K::File:Slot {
         fn export(&self)->(r:Vec<u8>) { self.path.0.clone() }
     }
 
-    impl<K:Linux,M:MakeDirectory,S:Status,C:WorkingDirectory<Error=i32>,B:Blocking,R:ListingSource>
+    impl<K:Linux,M:MakeDirectory,S:Status,C:WorkingDirectory<Error=i32>,B:Blocking,R:ReadDirectory>
         NativeScratch<K,M,S,C,B,R> where K::File:Slot {
         fn acquire_with_marker<U:Credentials>(&mut self,uid:&U,marker:&[u8])
             ->(r:Result<ScratchDirectory<K::File>,ScratchAcquireError<Error>>)
