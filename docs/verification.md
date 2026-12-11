@@ -883,6 +883,16 @@ staged bytes before publishing the adjacent shim. The native gate exercises
 the previously successful bad sparse copy and failed comparator reads and
 closes. [Published library revision](https://github.com/ConnorBaker/tool-wrapper/commit/3d4c5e9613d01787103f9db9a86dbd1a50f7c349)
 
+Both consumers pin the archive with
+`sha256-LCd5ZUFIwwOhRP+aDRoUWqT3lbv5KBFYeCbZ9aSwHRw=`. Both architectures
+passed the packaged installer check at that exact pin. The CUDA NVCC
+packages source its installer during post-install.
+
+| Destination | Checks against `3d4c5e9` |
+| --- | --- |
+| Tujob main `9e42a53` | The packaged executable, 274 Rust tests, formatting and Clippy passed on both architectures. [Published pin](https://github.com/ConnorBaker/nix-tujob/commit/9e42a53dfa4d3f93435e27f7d17cb98ecbf15d98) |
+| Nixpkgs CUDA branch `e7964c3` | Each architecture passed 118 library tests, six wrapper tests and packaged CUDA 13.5.37 regressions. Packaged CUDA 12.6.85 passed on x86-64. CUDA 11 used synthetic fixtures. [Published pin](https://github.com/ConnorBaker/nixpkgs/commit/e7964c385b4e4dcec84c48672fd5cba6bb480e0f) |
+
 Both architectures passed the Rust, Verus, process, Kani, formatting and
 pre-commit gates at `9f88c18`. Verus discharged 2,591 items on each. The
 linked process checks cover the exact process and thread operands sent to
