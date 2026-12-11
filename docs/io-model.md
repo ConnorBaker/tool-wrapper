@@ -1592,6 +1592,12 @@ restoration calls on each ordinary post-setup return. The report pairs the
 primary outcome with both restoration results. A setup error carries either
 an unchanged state or the result of rolling back the mask. Disarming the
 guard requires both calls to have returned for the saved pair.
+Each reached call extends the same setup history. A failed block ends
+before replacing the disposition. A failed disposition install leaves a
+rollback attempt for the saved mask. Successful setup records the actual
+blocked set before launch. The fork receipt derives its entry mask from
+that same observed set. Parent restoration follows the same child's
+accounting and precedes the owning command's retirement.
 
 ### Parent signal restoration during unwinding
 
@@ -1631,8 +1637,13 @@ word from its `WNOHANG` probe or its blocking final wait. Either read
 must return the admitted PID and its initialized status. The handle
 identity distinguishes successive children that reuse a PID.
 A report that leaves the child outstanding or has lost ownership
-contains no terminal observation. Linux supplies truthful initialized
-wait replies and exclusive reaping. Signal dispatch is an attempt.
+contains no terminal observation. The child wait, returning libc signal
+receipt, its errno read on failure, and forwarding attempts share one
+ordered history. A continue repoll occurs after the receipt. On ownership
+loss, no additional cleanup operation can add another observation.
+Linux supplies truthful initialized wait replies and exclusive reaping.
+Signal dispatch is an attempt. Libc's return and errno are the receive
+boundary of this history.
 A matching job-control stop installs the default action for that one signal.
 It samples the process and calling thread identities, queues the selected
 signal to that exact thread through Linux `tgkill`, and unblocks it only if
