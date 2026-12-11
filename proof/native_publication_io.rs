@@ -1225,6 +1225,20 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         (target,history,Seq::new(history.len()+1, |cut:int| actor.slots_at(cut)))
     }
 
+    pub(super) proof fn retains_start(&self,actor:&I,target:Target)
+        requires self.retired(), self.scope() == Self::start_scope(actor,target),
+        ensures crate::native_commit::retains(actor,&self.actor()),
+    {
+        let raw = self.actor();
+        let cut = self.start@;
+        let (_,prefix,slots) = self.scope();
+        assert(cut == actor.history().len());
+        assert(prefix.is_prefix_of(raw.history()));
+        assert forall|i:int| 0 <= i <= cut implies #[trigger] raw.slots_at(i) == actor.slots_at(i) by {
+            assert(raw.slots_at(i) == slots[i] && actor.slots_at(i) == slots[i]);
+        }
+    }
+
     proof fn keep_scope(&self, before:&Self)
         requires self.start@ == before.start@, self.target == before.target,
             0 <= self.start@ <= before.io.kernel.history().len(),

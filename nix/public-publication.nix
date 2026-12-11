@@ -53,7 +53,7 @@ runCommand "public-publication-branches" { } ''
     echo '{'
     sed -n '/let reply = /,/^        reply$/p' discard | sed \
       -e 's/let reply = close_stage(reserved._directory);/let (actor,reply,stage) = close_native(callback.pending.0._directory,actor,target);\n        let retired = verus_exec_expr!(Ghost((actor,stage@)));/' \
-      -e 's/drop(editor);/let actor = callback.edit.drop_unused(actor);/' \
+      -e 's/drop(editor);/let actor = callback.edit.drop_unused(actor);\n        proof! { let start = before.native.actor(); cleanup_retains(\&start,\&retired@.0,target,before.pending.0._directory.path@,retired@.1); native_commit::retain(\&start,\&retired@.0,\&actor); }/' \
       -e 's/^        reply$/        StageRetirement { before:verus_exec_expr!(Ghost(before)), stage:retired, reply, after:actor }/'
     echo '}'
   } > "$out/discard-stage.rs"

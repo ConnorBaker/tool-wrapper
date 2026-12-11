@@ -686,11 +686,13 @@ fn run_built_stage<T,K,S,P,V,C,const MUSL:bool>(
         let (report,release,entry,finished) = r.2@;
         &&& publication_entry(built,editor,target,&entry,report,release)
         &&& public_publication::staged_completion(report,&entry,r.0,&r.1,finished)
+        &&& crate::native_commit::retains(&release.retiring,&r.1)
     }),
 {
     let (report,stage,receipt) = release_to_publication(terminal,actor,built,editor,signals,process,target);
     let ghost entry = stage;
     let (result,after,finished) = public_publication::finish_observed_stage(report,stage);
+    proof { crate::native_commit::retain(&receipt@.retiring,&entry.2.actor(),&after); }
     (result,after,Ghost((report,receipt@,entry,finished@)))
 }
 

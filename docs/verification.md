@@ -354,9 +354,13 @@ stage and editor through native supervision and gives completion its exact
 wait and signal report and the physical actor returned by command destruction.
 The theorem covers decline and publication under the local lookup contract
 at the relevant cleanup points and the correspondence between the runner's
-descriptor table and the cleanup driver's physical map. Preserving earlier
-descriptor samples from the actual builder return through supervision and
-command destruction remains open.
+descriptor table and the cleanup driver's physical map. From the start of
+command destruction, the original samples survive completion and cleanup.
+The proof follows the ordered flag updates, caller destructors, last-owner
+closes and configured stdio closes. The optional Rust ownership probe is
+projected to the consuming close under the live-descriptor premise.
+Preserving samples from the actual builder return through the preceding
+native launch and supervision remains open.
 A cleanup lookup error returns directly. On success the proof selects
 the exact no-follow stat or statx reply supplying the returned metadata.
 The stable local lookup contract identifies the current binding and its
@@ -373,7 +377,8 @@ Swapping the publication path buffers fails the operand-preservation law.
 Forgetting the unused editor after closing the stage fails the compiler
 check, as does moving its destructor before the retained stage on unwind.
 Replacing a nonzero wait result with zero before publication fails
-the native report handoff.
+the native report handoff and the completion join. Removing the last-owner
+close from the pinned Arc adapter fails the descriptor retirement law.
 [Same-actor cleanup](../proof/public_publication.rs)
 · [Native supervision return](../proof/native_parent.rs)
 · [Exact lookup and drop](../proof/native_reservation.rs)

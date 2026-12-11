@@ -121,6 +121,7 @@ impl<P:NativePath> Pending<P> {
     ) -> (r:(PublicationReport<(),Error>,I,Ghost<(Native<I,P,C>,NativeCleanup<I>)>))
         requires native.events().len() == 0, native.active(), !self.0._directory.disable_cleanup,
             !self.0._directory.path@.contains(0u8),
+            native.scope() == Native::<I,P,C>::start_scope(&native.actor(),native.libc_target()),
             can_close_after_publication(&self,&native,edit),
         ensures ({
             let (closed, cleanup) = r.2@;
@@ -132,6 +133,7 @@ impl<P:NativePath> Pending<P> {
             &&& cleaned(&closed.actor(),&r.1,closed.libc_target(),self.0._directory.path@,cleanup)
             &&& r.1.slots() == closed.slot_at_retirement()
             &&& closed.archived_on(&r.1)
+            &&& native_commit::retains(&native.actor(),&r.1)
             &&& closed.scope() == native.scope() && closed.libc_target() == native.libc_target()
             &&& r.0.cleanup == StagingCleanup::Attempted(cleanup_result(self.0._directory.path@,cleanup))
         }),
@@ -153,6 +155,8 @@ impl<P:NativePath> Pending<P> {
             closed.archive(&r.1);
             closed.scope_target();
             started.scope_target();
+            closed.retains_start(&started.actor(),target);
+            native_commit::retain(&started.actor(),&closed.actor(),&r.1);
         }
         r
     }
@@ -179,7 +183,7 @@ fn drop_pending_native<P,K:PathStatus>(pending:Pending<P>,actor:K,target:crate::
 pub(super) trait DiscardEditor: Editor {
     spec fn discarded(self,before:&Self::Io,after:&Self::Io) -> bool;
     fn drop_unused(self,io:Self::Io) -> (r:Self::Io)
-        ensures self.discarded(&io,&r);
+        ensures self.discarded(&io,&r), native_commit::retains(&io,&r);
 }
 
 #[verifier::reject_recursive_types(I)]
@@ -217,6 +221,7 @@ impl<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> StageRetirement<I
             capture.pending.0._directory.path@,self.stage@.1)
         &&& self.reply == cleanup_result(capture.pending.0._directory.path@,self.stage@.1)
         &&& capture.edit.discarded(&self.stage@.0,&self.after)
+        &&& native_commit::retains(&capture.native.actor(),&self.after)
     }
 
     #[verifier::type_invariant]
@@ -301,6 +306,7 @@ pub(super) closed spec fn staged_completion<I:NativeIo+PathStatus,P:NativePath,C
     let (closed, cleaned_actor, removal) = evidence;
     let path = reserved._directory.path@;
     &&& closed.scope() == native.scope()
+    &&& native_commit::retains(&native.actor(),after)
     &&& reservation::after_supervision(reserved,edit,report,closed.events(),result.outcome)
     &&& cleaned(&closed.actor(),&cleaned_actor,native.libc_target(),path,removal)
     &&& result.cleanup == StagingCleanup::Attempted(cleanup_result(path,removal))
@@ -325,8 +331,10 @@ pub(super) fn finish_observed_stage<I:NativeIo+PathStatus,P:NativePath,C:Discard
     report:producer::RunResult<W>, stage:EnteredStage<I,P,C>,
 ) -> (r:(RunResult<Error,W>,I,Ghost<CompletedStage<I,P,C>>))
     requires stage.2.active(), stage.2.events().len() == 0, stage_cleanup_ready(&stage),
+        stage.2.scope() == Native::<I,P,C>::start_scope(&stage.2.actor(),stage.2.libc_target()),
         !stage.0._directory.disable_cleanup, !stage.0._directory.path@.contains(0u8),
     ensures staged_completion(report,&stage,r.0,&r.1,r.2@),
+        native_commit::retains(&stage.2.actor(),&r.1),
 {
     let (reserved,edit,native) = stage;
     let callback = Captured { pending:Pending(reserved), edit, native };

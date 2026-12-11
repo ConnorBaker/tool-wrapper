@@ -801,6 +801,13 @@ returning builder error attempts staging cleanup before dropping the
 unused editor. The primary builder error and cleanup result remain
 independent.
 
+A reservation failure reports no staging owner. An empty destination
+retains the standard library's empty-path cause. A cwd or status failure
+retains the original errno. Directory creation failure retains the
+attempted path and cause. Exhaustion retains the parent and the distinct
+name-exhaustion cause. The no-owner report keeps the same cause produced
+by reservation.
+
 If the builder unwinds, Rust drops the reserved path buffers, then the
 retained directory owner, then the unused editor. If those destructors
 return, the panic continues. A destructor that also panics terminates at
