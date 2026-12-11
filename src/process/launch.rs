@@ -275,6 +275,7 @@ proof_trait! {
             spec fn invoked(&self) -> Option<(int,Option<i32>)>;
             spec fn table(&self) -> inheritance::DescriptorTable;
             spec fn inherited(&self) -> Option<((int,i32),inheritance::DescriptorTable)>;
+            spec fn forked_mask(&self) -> Option<ISet<i32>>;
             spec fn registered(command: &Self::Command, setup: ChildSetup<Self::Mask,Self::Action>) -> bool;
         }
         type Mask: Copy;
@@ -349,6 +350,7 @@ proof_trait! {
                     && child.state().admission.group == old(self).state().stage->Armed_0
                     && final(self).invoked() == Some(old(command).invocation())
                     && final(self).holds(child.state().admission)
+                    && final(self).forked_mask() == Some(signals.child_observation().0.members())
                     && parent_without_peers(final(self).table(),child.state().admission.peers) == old(self).table()
                     && (final(self).inherited() matches Some((owner,table))
                         && owner == (child.state().admission.handle,child.state().admission.pid) && inheritance::retains(old(self).table(),table))
@@ -370,6 +372,7 @@ proof_trait! {
             ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
                 r == child.state().unrestored_stop, final(self).invoked() == old(self).invoked(),
                 final(self).inherited() == old(self).inherited(),
+                final(self).forked_mask() == old(self).forked_mask(),
                 final(self).table() == parent_without_peers(old(self).table(),child.state().admission.peers),
                 final(self).state() == (State {
                 stage: Stage::Spawned(child.state().admission, old(self).state().stage->Spawned_1,
@@ -384,6 +387,7 @@ proof_trait! {
             ensures final(self).actor() == old(self).actor(),
                 final(self).invoked() == old(self).invoked(),
                 final(self).inherited() == old(self).inherited(), final(self).table() == old(self).table(),
+                final(self).forked_mask() == old(self).forked_mask(),
                 final(self).state() == (State { saved: None, ..old(self).state() }),
         }
     }
@@ -447,6 +451,8 @@ verus! {
         crate::native_commit::retains(&old(io).actor(),&final(io).actor()),
         signal_reported(final(io).state().stage,final(signals),r),
         signals::extended(old(signals),final(signals),signal_steps(r.restoration)),
+        final(io).state().stage is Spawned ==> final(io).forked_mask()
+            == signals::ready_mask(final(signals),(final(signals).observations().len()-2) as int),
         group_report(&old(io).actor(),&final(io).actor(),final(io).state().stage,final(command).invocation().1),
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::rlimit(30))]
@@ -528,6 +534,8 @@ where
     proof! {
         crate::native_commit::retain(&selected,&started_actor,&io.actor());
         signals::chain(old(signals),&blocked,signals,2,2);
+        let ready = blocked.observations().len() as int;
+        assert(signals.observations()[ready-2] == blocked.observations()[ready-2]);
     }
     io.release(signals);
     proof! {

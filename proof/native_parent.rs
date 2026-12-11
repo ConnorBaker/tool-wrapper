@@ -63,6 +63,14 @@ spec fn last_fork<K: ForkTimeline>(kernel:&K) -> Option<Process> {
 }
 
 #[cfg(pinned_response)]
+spec fn forked_mask<K: ForkTimeline>(kernel:&K) -> Option<ISet<i32>> {
+    match last_fork(kernel) {
+        Some(child) if child.fork_mask() is Some => Some(child.fork_mask()->Some_0.entry.members()),
+        _ => None,
+    }
+}
+
+#[cfg(pinned_response)]
 spec fn inherited_from<K: ForkTimeline>(kernel:&K) -> Option<((int,i32),DescriptorTable)> {
     match last_fork(kernel) {
         Some(child) => Some((child.key(),child.fork_table())),
@@ -114,6 +122,8 @@ impl<K: ForkTimeline> Parent for LinuxLaunch<K> {
     closed spec fn inherited(&self) -> Option<((int,i32),DescriptorTable)> {
         inherited_from(&self.pipes.kernel)
     }
+
+    closed spec fn forked_mask(&self) -> Option<ISet<i32>> { forked_mask(&self.pipes.kernel) }
 
     fn protect(&mut self, setup: ChildSetup<Mask,Action>) {
         let saved = &mut self.saved;
@@ -585,6 +595,8 @@ pub(crate) fn run_command<K,S,P,const MUSL:bool>(
     ensures launch::reported(r.1@.stage,delivery::watched_mask(),Error::ImplicitPipes,r.0),
         launch::signal_reported(r.1@.stage,&r.1@.restored,r.0),
         signals::extended(old(signals),&r.1@.restored,launch::signal_steps(r.0.restoration)),
+        r.1@.stage is Spawned ==> forked_mask(&r.1@.retiring)
+            == signals::ready_mask(&r.1@.restored,(r.1@.restored.observations().len()-2) as int),
         launch::group_report(&pipes,&r.1@.retiring,r.1@.stage,r.1@.command.invocation().1),
         final(process).queries() == old(process).queries().push(delivery::getpid_opcode(arch)),
         r.1@.command.identity@ == command.identity@,

@@ -308,6 +308,8 @@ fn drive<'a, P, S>(
         crate::native_commit::retains(&old(parent).actor(),&final(parent).actor()),
         launch::signal_reported(final(parent).state().stage,final(signals),r),
         signals::extended(old(signals),final(signals),launch::signal_steps(r.restoration)),
+        final(parent).state().stage is Spawned ==> final(parent).forked_mask()
+            == signals::ready_mask(final(signals),(final(signals).observations().len()-2) as int),
         launch::lease_report(old(parent),final(parent),old(command),final(command),lease,r),
         launch::group_report(&old(parent).actor(),&final(parent).actor(),final(parent).state().stage,final(command).invocation().1),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
@@ -332,6 +334,8 @@ fn supervise_command<P, S, K>(
         crate::native_commit::retains(&old(parent).actor(),&final(parent).actor()),
         launch::signal_reported(final(parent).state().stage,final(signals),r),
         signals::extended(old(signals),final(signals),launch::signal_steps(r.restoration)),
+        final(parent).state().stage is Spawned ==> final(parent).forked_mask()
+            == signals::ready_mask(final(signals),(final(signals).observations().len()-2) as int),
         launch::lease_report(old(parent),final(parent),old(command),final(command),lease,r),
         launch::group_report(&old(parent).actor(),&final(parent).actor(),final(parent).state().stage,final(command).invocation().1),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
@@ -358,6 +362,8 @@ pub(super) fn run_command<P, S, K>(
         crate::native_commit::retains(&old(parent).actor(),&final(parent).actor()),
         launch::signal_reported(final(parent).state().stage,final(signals),r.0),
         signals::extended(old(signals),final(signals),launch::signal_steps(r.0.restoration)),
+        final(parent).state().stage is Spawned ==> final(parent).forked_mask()
+            == signals::ready_mask(final(signals),(final(signals).observations().len()-2) as int),
         launch::lease_report(old(parent),final(parent),&command,&r.1,lease,r.0),
         launch::group_report(&old(parent).actor(),&final(parent).actor(),final(parent).state().stage,r.1.invocation().1),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
