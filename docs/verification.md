@@ -200,6 +200,9 @@ that interface for the locked scratch lease and staged-directory retirement. A s
 removals to the admitted subtree. A failed removal can leave a prefix of
 the allowed unlinks, with any remaining entries drawn from the original.
 The primary publication or producer result survives cleanup failure.
+A public fixture moves the reservation aside, installs a symlink in its
+place and verifies that drop removes the link while keeping its target
+and the moved reservation. [Retained pathname fixture](../src/output/tests.rs)
 Each invoked builder and editor follows its own
 call contract. The error formatting proof preserves the knowledge label,
 operation label, and original cause, stopping after the first formatter

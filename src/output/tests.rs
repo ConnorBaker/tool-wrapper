@@ -62,6 +62,31 @@ fn rejects_destinations_spelled_as_directories() -> TestResult {
 }
 
 #[test]
+fn staging_drop_uses_the_retained_name_without_following_a_link() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let pending = PendingOutput::new(&directory.path().join("out"))?;
+    let staging = pending.path().parent().expect("staged output has a parent");
+    let moved = directory.path().join("moved");
+    let target = directory.path().join("target");
+    fs::write(pending.path(), b"reserved")?;
+    fs::rename(staging, &moved)?;
+    fs::create_dir(&target)?;
+    fs::write(target.join("kept"), b"target")?;
+    symlink(&target, staging)?;
+
+    let staging = staging.to_owned();
+    drop(pending);
+
+    assert_eq!(
+        fs::symlink_metadata(staging).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(fs::read(moved.join("out"))?, b"reserved");
+    assert_eq!(fs::read(target.join("kept"))?, b"target");
+    Ok(())
+}
+
+#[test]
 fn embedded_nul_leaves_the_destination_parent_unmodified() -> TestResult {
     let directory = tempfile::tempdir()?;
     for len in [8, 4096] {

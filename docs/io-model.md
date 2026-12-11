@@ -827,9 +827,14 @@ some of its contents. The destructor's reply does not change the report.
 For `PendingOutput` and `Tool::publish_output`, attributing the removals
 to the original private reservation requires its pathname to keep identifying
 that directory until cleanup. The retained `TempDir` owns the pathname and
-resolves it at removal. Under the named removal law, the binding admitted
-at that lookup must stay stable during traversal. This law needs the cleanup
-call to return. Ordinary Rust destruction is conditional on control reaching
+resolves it at removal. Pinned Rust first asks for status without following
+the final link. A status error returns its original errno to the destructor
+with no removal attempted. If status reports a symlink, Rust issues unlink
+on the original spelling. With a stable binding through unlink, only the
+link can be removed. The target and a former reservation moved elsewhere
+remain in place. Other reported entry types take the directory-open path.
+The name and its admitted binding must stay stable during a recursive walk.
+These effects concern the cleanup attempt and require its calls to return. Ordinary Rust destruction is conditional on control reaching
 a drop point. Process death, deliberate leaks and abandoned nonreturning
 calls can skip cleanup.
 
