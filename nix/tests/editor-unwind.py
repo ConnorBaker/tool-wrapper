@@ -1,4 +1,4 @@
-"""Check the editor boundary in pinned rustc MIR after drop elaboration."""
+"""Check resource lifetimes in pinned rustc MIR after drop elaboration."""
 
 import re
 import sys
@@ -140,6 +140,22 @@ class Body:
         for following in successors(exit, flags):
             self.check_cleanup(following, flags, expected, seen | {block})
 
+    def check_returning_drop(self, block, flags, owner, dropped=False, seen=frozenset()):
+        assert block not in seen, (self.name, "returning control-flow cycle", block)
+        cleanup, (*statements, exit) = self.blocks[block]
+        assert not cleanup, (self.name, block)
+        assert not any(re.search(rf"\b{owner}\b", line) for line in statements), (self.name, owner, statements)
+        if (drop := re.match(DROP, exit)) and drop[1] == owner:
+            assert not dropped, (self.name, "duplicate reservation drop", owner)
+            dropped = True
+        else:
+            assert not re.search(rf"\b{owner}\b", exit), (self.name, owner, exit)
+        if exit == "return;":
+            assert dropped, (self.name, "unretired reservation owner", owner)
+        flags = self.after(statements, flags)
+        for following in successors(exit, flags):
+            self.check_returning_drop(following, flags, owner, dropped, seen | {block})
+
 
 def boundary(mir, abort, signature, call, drops=(), *, file=False):
     body = Body(mir, signature)
@@ -175,6 +191,9 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
     forbidden = (">::resize(", ">::write(") if before else ()
     states = list(body.at(target, before, forbidden))
     assert states, (body.name, "unreachable editor")
+    if signature.startswith((r"::publish\(_1: PendingOutput,", r"^reservation::produce\(")):
+        for flags in states:
+            body.check_returning_drop(re.search(RETURN, exit)[1], flags, drops[0])
     if abort:
         assert edge[2] == "unreachable", (body.name, edge[0])
     else:
@@ -183,6 +202,100 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
                 body.check_cleanup(edge[1], flags, drops)
             else:
                 assert edge[2] == "continue" and not drops, (body.name, edge[0], drops)
+
+
+PUBLICATION = r"<I as Publication<P, H, C, E>>::"
+
+
+def acquisition(body, method, owner):
+    # Follow the returned H through the verified, value-preserving error
+    # adapter, then the compiler's Result success projection and moves.
+    step = body.blocks[body.call(PUBLICATION + method + r"\(")][1][-1]
+    raw = re.match(r"(_\d+) = ", step)[1]
+    step = body.blocks[re.search(RETURN, step)[1]][1][-1]
+    adapted = re.fullmatch(
+        rf"(_\d+) = publication::io::<H, E>\({PLACE}, (?:copy|move) {raw}\).*", step
+    )[1]
+    step = body.blocks[re.search(RETURN, step)[1]][1][-1]
+    branch = re.fullmatch(
+        rf"(_\d+) = <Result<H, PublicationError<E>> as Try>::branch\((?:copy|move) {adapted}\).*", step
+    )[1]
+    selector = body.blocks[re.search(RETURN, step)[1]][1]
+    flag = re.fullmatch(rf"(_\d+) = discriminant\({branch}\);", selector[0])[1]
+    success = re.fullmatch(rf"switchInt\((?:copy|move) {flag}\) -> \[0: (bb\d+), .*\];", selector[1])[1]
+    projections = [line for line in body.blocks[success][1]
+                   if not re.fullmatch(r"_\d+ = const (?:false|true);", line)]
+    temporary = re.fullmatch(rf"(_\d+) = move \(\({branch} as Continue\)\.0: H\);", projections[0])[1]
+    bind = (success, f"{owner} = move {temporary};")
+    assert projections[1] == bind[1], (method, bind)
+    return bind
+
+
+def publication_retirement(mir):
+    body = Body(mir, r"^publish\(_1: &mut I")
+    staged, parent = (unique(re.findall(rf"debug {name} => (_\d+);", body.body), name)
+                      for name in ("file", "parent"))
+    bindings = {acquisition(body, "open", staged): staged,
+                acquisition(body, "parent", parent): parent}
+    borrows = dict(re.findall(rf"(_\d+) = &({staged}|{parent});", body.body))
+    owners = re.compile(rf"\b(?:{staged}|{parent})\b")
+    aliases = re.compile(r"\b(?:" + "|".join(borrows) + r")\b")
+    calls = {
+        "open": ((), None),
+        "stat": ((staged,), 1),
+        "edit": ((staged,), 1),
+        "lookup": ((staged,), None),
+        "parent": ((staged,), None),
+        "destination": ((staged, parent), 1),
+        "rename": ((staged, parent), 2),
+    }
+    returned = set()
+
+    def walk(block, flags, live=(), closed=(), result=False, seen=frozenset()):
+        assert block not in seen, (body.name, "returning control-flow cycle", block)
+        cleanup, (*statements, exit) = body.blocks[block]
+        assert not cleanup, (body.name, block)
+        flags = body.after(statements, flags)
+        for line in (*statements, exit):
+            if re.search(r"\b_0\b", line):
+                assert not result and line.startswith("_0 = "), ("report overwritten or borrowed", line)
+                result = True
+            if owner := bindings.get((block, line)):
+                assert not result and owner not in (*live, *closed), ("duplicate owner", owner)
+                live += (owner,)
+            elif drop := re.match(DROP, line):
+                if owners.fullmatch(drop[1]):
+                    assert result and live and drop[1] == live[-1], ("early or out-of-order close", live, line)
+                    closed += (live[-1],)
+                    live = live[:-1]
+                assert not aliases.search(line), ("dropped publication borrow", line)
+            elif borrow := re.fullmatch(r"(_\d+) = &(_\d+);", line):
+                if owners.fullmatch(borrow[2]):
+                    assert borrow[2] in live and not result, ("borrow outside owner lifetime", line)
+                assert not aliases.search(borrow[2]), ("escaped publication borrow", line)
+            elif call := re.search(PUBLICATION + r"(\w+)\((.*)\) ->", line):
+                method, operands = call.groups()
+                if method == "sync":
+                    expected, index = ((staged, parent) if parent in live else (staged,)), 1
+                else:
+                    expected, index = calls[method]
+                assert live == expected and not result, (method, "publication owner lifetime", live)
+                arguments = operands.split(", ")
+                used = [(i, borrows[name]) for i, arg in enumerate(arguments)
+                        if (match := re.fullmatch(PLACE, arg)) and (name := match[1]) in borrows]
+                assert not owners.search(operands), (method, "moved publication owner", operands)
+                assert used == ([] if index is None else [(index, live[-1])]), (method, used)
+                assert len(aliases.findall(operands)) == len(used), (method, "escaped publication borrow", operands)
+            else:
+                assert not owners.search(line) and not aliases.search(line), ("escaped publication owner or borrow", line)
+        if exit == "return;":
+            assert result and not live, ("unretired publication owner", live)
+            returned.add(closed)
+        for following in successors(exit, flags):
+            walk(following, flags, live, closed, result, seen | {block})
+
+    walk("bb0", {})
+    assert returned == {(), (staged,), (parent, staged)}, (body.name, returned)
 
 
 def check(path, abort):
@@ -204,14 +317,15 @@ def check(path, abort):
         (r"::edit_checked::\{closure#0\}\(", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"::publish\(_1: PendingOutput,", r"= publish::<PathBuf, std::fs::File,", ("_1",)),
         (r"^reservation::produce\(", r"= publish::<<A as Reservation>::Path, H,", ("reserved",)),
-        (r"^output::produce\(", r"\breservation::produce::<Filesystem, Filesystem,", ()),
+        (r"^output::produce\(", r"\breservation::produce::<Filesystem, Filesystem, .*std::fs::File>\(", ()),
         (r"::publish_output\(_1: &Tool,", r"\boutput::produce::<", ()),
         (r"^direct::produce\(", r"\bdirect::edit::<P, H, C,", ()),
         (r"^edit_after\(", r"\bdirect::produce::<'_, PathBuf, std::fs::File,", ("_3",)),
         (r"::edit_output\(_1: &Tool,", r"\bedit_after::<", ()),
     ):
         boundary(mir, abort, signature, call, drops, file=drops == ("file",))
-    print(f"{path.name}: editor boundaries satisfy the cleanup law")
+    publication_retirement(mir)
+    print(f"{path.name}: editor unwind and publication retirement satisfy the cleanup laws")
 
 
 def check_descriptor_drop(rust_source):

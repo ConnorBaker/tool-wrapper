@@ -241,10 +241,26 @@ rename and every directory-sync attempt to the same live descriptor.
 Embedded NUL in a requested path gives EINVAL at C-string conversion
 before any syscall for that step. The pathname must keep identifying the
 edited inode through rename. Linux supplies descriptor identity and
-effects on the namespace and stable storage. Rust owns implicit local
-File destruction. The callback supplies its own behavior after admission.
+effects on the namespace and stable storage. The callback supplies its
+own behavior after admission.
 [Public entry](../proof/public_publication.rs) · [Native trace refinement](../proof/native_publication_io.rs)
 · [Source binding](../nix/native-commit.nix) · [Symlink recheck regression](../src/output/tests.rs)
+
+The compiler gate follows each successful open through its result adapter
+and checks the use and retirement of those owners on every returning MIR
+path. The staged owner stays live through the entire attempt. The parent
+owner, once acquired, stays live through destination lookup, rename and
+any subsequent sync. The driver selects its report before dropping each
+acquired owner once, in reverse acquisition order. Both public publication
+paths retain the outer reservation until after those drops. The pinned
+Linux `File` drop submits one close for its descriptor and ignores the
+reply. This relies on Rust's drop semantics, live descriptor ownership and
+Linux release semantics. Moving the staged owner into an explicit drop
+before returning the selected report fails the compiler check. The native
+fixture injects `EINTR` for both closes and checks their order, one attempt
+each, and the original success or directory-sync error.
+[Compiler gate](../nix/tests/editor-unwind.py) · [Pinned drop](../nix/native-commit.nix)
+· [Native trace](../nix/tests/producer_effects.py)
 
 The direct adapter shares one output-entry conversion with staged publication.
 Kani checks the exact no-follow lookup, read/write nonblocking close-on-exec

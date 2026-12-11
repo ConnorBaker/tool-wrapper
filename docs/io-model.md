@@ -604,7 +604,15 @@ to the Linux operations. Under the Unix path-split contract the basename is
 one relative component. The adapter opens the parent read-only as a directory,
 uses `AT_SYMLINK_NOFOLLOW` for the lookup, and uses `RENAME_NOREPLACE` exactly
 for a create-only reservation. The same file object's `sync_all` provides the
-final reply. Staging-directory cleanup takes place afterward.
+final reply. At a returning exit, each successfully opened file has one
+owner. The staged owner survives the last publication observation, and the
+parent owner survives all operations relative to it. The compiler schedules
+one parent close when acquired, followed by one staged close when acquired,
+before staging-directory cleanup. The pinned Linux `File` destructor submits
+one close and ignores its reply, including `EINTR`. This relies on a live
+owned descriptor, returning destructors and Linux releasing it on close
+regardless of a late I/O error. The report retains the preceding operation's
+result.
 The initial destination check uses the resolved path and the current
 working directory selector. The final check uses the basename and the
 descriptor returned by the parent open. Both preserve the raw error

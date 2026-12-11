@@ -16,8 +16,19 @@ FIELD = b"0           0     0     "
 EDITED = ARCHIVE[:24] + FIELD + ARCHIVE[48:]
 
 
+def close_for_open(trace, before, handle):
+    opened = max(i for i, line in enumerate(trace[:before])
+                 if line.startswith(("open(", "openat(", "openat2(")) and line.endswith(f" = {handle}"))
+    fd = handle.split("<", 1)[0]
+    reused = next((i for i, line in enumerate(trace) if i > opened
+                   and line.startswith(("open(", "openat(", "openat2("))
+                   and re.search(rf" = {fd}(?:<|$)", line)), len(trace))
+    closed, = [i for i in range(opened + 1, reused) if re.match(rf"^close\({fd}(?=[<)])", trace[i])]
+    return closed
+
+
 def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing", unlink_error=False,
-          interrupt_syncs=False):
+          interrupt_syncs=False, interrupt_closes=()):
     destination = root / "output"
     if initial == "existing":
         destination.write_bytes(b"previous")
@@ -36,6 +47,9 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
         observer += ["-e", "inject=/^unlink:error=EPERM"]
     if interrupt_syncs:
         observer += ["-e", "inject=fsync:error=EINTR:when=1+2"]
+    if interrupt_closes:
+        first, last = interrupt_closes
+        observer += ["-e", f"inject=close:error=EINTR:when={first}..{last}+{last - first}"]
     result = subprocess.run([*observer, shim, *args], cwd=root, capture_output=True, text=True,
                             env={**os.environ, "PRODUCER_EXIT": str(status),
                                  "CREATE_COMPETITOR": str(int(collision))}, timeout=10)
@@ -71,6 +85,9 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
     write_error = inject == "pwrite64"
     close_error = inject and inject.startswith("close:")
     directory_error = inject == "fsync:when=2"
+    retirement = ()
+    if interrupt_closes:
+        assert f"(os error {errno.EINTR})" not in result.stderr, result.stderr
     if publish and (inject or collision):
         if directory_error:
             diagnostic = "output published, durability unknown"
@@ -151,7 +168,15 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
                     assert rename.startswith("renameat2(") and ", RENAME_NOREPLACE)" in rename, effects
                 if len(effects) == 4:
                     assert rename.endswith(" = 0") and effects[3][1].startswith(f"fsync({parent})"), effects
-                    assert not any(line.startswith(f"close({parent})") for line in trace[effects[2][0]:effects[3][0]])
+                    parent_closed = close_for_open(trace, effects[2][0], parent)
+                    staged_closed = close_for_open(trace, i, fd)
+                    assert effects[3][0] < parent_closed < staged_closed, trace
+                    retirement = tuple(sum(line.startswith("close(") for line in trace[:closed + 1])
+                                       for closed in (parent_closed, staged_closed))
+                    reply = " = -1 EINTR " if interrupt_closes else " = 0"
+                    assert all(reply in trace[closed] for closed in (parent_closed, staged_closed)), trace
+                    if interrupt_closes:
+                        assert retirement == interrupt_closes, trace
             if inject:
                 assert f" = -1 {errno.errorcode[error]} " in effects[-1][1], effects
 
@@ -183,7 +208,7 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
             inspected = next(i for i, line in enumerate(trace[:target])
                              if i > reap and line.startswith(f"fstat({fd}<{produced}>, "))
             inspect = sum(line.startswith("fstat(") for line in trace[:inspected + 1])
-        return ordinal, terminal, inspect
+        return ordinal, terminal, inspect, retirement
 
 
 def check_elf(root, editor, extended_count, extended_names, program_count, *, aliases=False, base=0):
@@ -307,7 +332,7 @@ print(output, info.st_dev, info.st_ino, os.getpid())
 sys.exit(int(os.environ["PRODUCER_EXIT"]))
 """)
         vendor.chmod(0o755)
-        ordinal, commit_call, inspect = check(root, shim)
+        ordinal, commit_call, inspect, retirement = check(root, shim)
         check(root, shim, status=23)
         check(root, shim, inject=f"fcntl:when={ordinal}")
         check(root, shim, inject="pwrite64")
@@ -319,7 +344,8 @@ sys.exit(int(os.environ["PRODUCER_EXIT"]))
             check(root, shim, inject="fsync")
             check(root, shim, interrupt_syncs=True)
             check(root, shim, inject=commit_call)
-            check(root, shim, inject="fsync:when=2")
+            check(root, shim, interrupt_closes=retirement)
+            check(root, shim, inject="fsync:when=2", interrupt_closes=retirement)
             check(root, shim, initial="absent")
             check(root, shim, initial="competing")
             check(root, shim, initial="absent", inject="renameat2", error=errno.EEXIST)
