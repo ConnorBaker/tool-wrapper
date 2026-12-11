@@ -447,8 +447,12 @@ impl launch::Parent for LinuxLaunch {
         self.saved = Some(setup);
     }
 
-    fn configure(&mut self, command: &mut Command, pgid: i32) {
-        command.process_group(pgid);
+    fn select_group(&mut self) -> group::Group {
+        group::choose(self)
+    }
+
+    fn configure(&mut self, command: &mut Command, group: group::Group) {
+        command.process_group(group.argument());
     }
 
     fn attach_lease(&mut self, command: &mut Command, file: &File) -> io::Result<()> {

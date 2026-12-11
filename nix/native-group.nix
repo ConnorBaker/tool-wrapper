@@ -48,10 +48,11 @@ runCommand "linux-launch-group" { } ''
       sed 's/command.process_group(/process_group(command, /'
     echo '}'
   } > "$out/configure.rs"
+  grep -Fxq '        group::choose(self)' "$app"
   {
     echo '{'
-    sed -n '/^    let group = group::choose(io);$/,/^    let attached =/p' ${../src/process/launch.rs} |
-      sed '$d; /proof! {.*}/d; /proof_decl! {.*}/d; s/io.configure(command, /configure(command, /'
+    sed -n '/^    let group = io.select_group();$/,/^    let attached =/p' ${../src/process/launch.rs} |
+      sed '$d; /proof! {.*}/d; /proof_decl! {.*}/d; s/io.select_group()/choose_observed(io)/; s/io.configure(command, /configure(command, /'
     echo 'group'
     echo '}'
   } > "$out/choose.rs"

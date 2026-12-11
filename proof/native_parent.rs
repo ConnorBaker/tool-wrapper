@@ -1,7 +1,7 @@
 //! Carry the supplied command through the actual Linux parent launch adapter.
 
 use super::*;
-use crate::group::{self, Group, Stream, Terminal};
+use crate::group::Group;
 use crate::inheritance::{self as files, DescriptorFlags};
 use crate::launch::{self, Parent, Report, Stage, State};
 use crate::native_child;
@@ -31,7 +31,7 @@ verus! {
 // same calling thread. Atfork handlers and other participants preserve its
 // signal configuration. Linux owns the new child identity and wait clock.
 #[cfg(pinned_response)]
-pub(crate) trait ForkTimeline: Linux<Error=Error>
+pub(crate) trait ForkTimeline: Linux<Error=Error> + native_group::Observed
     + response_stage::Fcntl<Lease, DuplicateFrame=(PipeHistory<Error>,Seq<launch_channel::Event>)> {
     proof fn observe_duplicate_frame(&self)
         ensures self.duplicate_frame() == (self.pipe_history(),self.trace());
@@ -55,29 +55,14 @@ pub(crate) trait ForkTimeline: Linux<Error=Error>
 }
 
 #[cfg(pinned_response)]
-struct LinuxLaunch<T: native_group::Linux,K: ForkTimeline> {
-    terminal: native_group::Parent<T>,
+struct LinuxLaunch<K: ForkTimeline> {
     pipes: Guarded<K>,
     saved: Option<ChildSetup<Mask,Action>>,
     stage: Ghost<Stage<Mask,Error>>,
 }
 
 #[cfg(pinned_response)]
-impl<T: native_group::Linux,K: ForkTimeline> Terminal for LinuxLaunch<T,K> {
-    type Handle = i32;
-    closed spec fn tty(&self) -> Option<i32> { self.terminal.tty() }
-    closed spec fn pgid(&self) -> i32 { self.terminal.pgid() }
-    closed spec fn foreground(&self, tty: i32) -> Option<i32> { self.terminal.foreground(tty) }
-    closed spec fn interactive(&self, stream: Stream) -> bool { self.terminal.interactive(stream) }
-
-    fn open_tty(&self) -> Option<i32> { self.terminal.open_tty() }
-    fn process_group(&self) -> i32 { self.terminal.process_group() }
-    fn foreground_group(&self, tty: i32) -> Option<i32> { self.terminal.foreground_group(tty) }
-    fn terminal_stream(&self, stream: Stream) -> bool { self.terminal.terminal_stream(stream) }
-}
-
-#[cfg(pinned_response)]
-impl<T: native_group::Linux,K: ForkTimeline> Parent for LinuxLaunch<T,K> {
+impl<K: ForkTimeline> Parent for LinuxLaunch<K> {
     type Mask = Mask;
     type Action = Action;
     type Child = native_child::LinuxChild<K::Child>;
@@ -123,9 +108,15 @@ impl<T: native_group::Linux,K: ForkTimeline> Parent for LinuxLaunch<T,K> {
         include!(concat!(env!("NATIVE_DELIVERY"), "/protect-guard.rs"));
     }
 
-    fn configure(&mut self, command: &mut Command, pgid: i32) {
-        native_group::configure(command,pgid);
-        self.stage = Ghost(Stage::Configured(group::chosen(self)));
+    fn select_group(&mut self) -> Group {
+        let choice = native_group::choose_observed(&mut self.pipes.kernel);
+        proof { old(self).pipes.kernel.descriptor_cut(); self.pipes.kernel.descriptor_cut(); }
+        choice
+    }
+
+    fn configure(&mut self, command: &mut Command, group: Group) {
+        native_group::configure(command,group);
+        self.stage = Ghost(Stage::Configured(group));
     }
 
     fn attach_lease(&mut self, command: &mut Command, file: &Lease) -> Result<(),Error> {
@@ -563,11 +554,11 @@ pub(crate) struct ParentRelease<S,K> {
 }
 
 #[cfg(pinned_response)]
-pub(crate) fn run_command<T,K,S,P,const MUSL:bool>(
-    terminal: T, pipes: K, command: Command, lease: Option<&Lease>,
+pub(crate) fn run_command<K,S,P,const MUSL:bool>(
+    pipes: K, command: Command, lease: Option<&Lease>,
     signals: &mut native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>, process: &mut P, arch: Architecture, libc: Libc,
 ) -> (r: (Report<Error>,Ghost<ParentRelease<Restored<S,MUSL>,K>>,K))
-    where T: native_group::Linux, K: ForkTimeline + command_drop::Runtime,
+    where K: ForkTimeline + command_drop::Runtime,
         S: crate::raw_sigaction::Kernel,
         P: ProcessId,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
@@ -595,7 +586,6 @@ pub(crate) fn run_command<T,K,S,P,const MUSL:bool>(
 {
     proof { delivery::watched_mask_members(); native_signals::watches_child::<S,MUSL>(); }
     let mut parent = LinuxLaunch {
-        terminal: native_group::Parent(terminal),
         pipes: Guarded { kernel: pipes, phase: Ghost(Phase::Preparing) },
         saved: None,
         stage: Ghost(Stage::Initial),
@@ -675,12 +665,12 @@ spec fn completed_release<K,V,C,S>(built:(Reserved<V,TempDir>,Command), editor:C
 }
 
 #[cfg(pinned_response)]
-fn release_to_publication<T,K,S,P,V,C,const MUSL:bool>(
-    terminal:T, actor:K, built:(Reserved<V,TempDir>,Command), editor:C,
+fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
+    actor:K, built:(Reserved<V,TempDir>,Command), editor:C,
     signals:&mut Restored<S,MUSL>, process:&mut P,
     target:crate::native_fcntl::Target,
 ) -> (r:(Report<Error>,public_publication::EnteredStage<K,V,C>,Ghost<ParentRelease<Restored<S,MUSL>,K>>))
-    where T:native_group::Linux, K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo,
+    where K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo,
         S:crate::raw_sigaction::Kernel, P:ProcessId,
         V:crate::native_publication_io::NativePath, C:crate::native_publication_io::Editor<Io=K>,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
@@ -701,18 +691,18 @@ fn release_to_publication<T,K,S,P,V,C,const MUSL:bool>(
     let arch = match target.architecture() { Abi::Arm => Architecture::Aarch64, Abi::X86 => Architecture::X86_64 };
     let libc = match target { Target::Gnu(_) => Libc::Gnu, Target::Musl(_) => Libc::Musl };
     let ghost before = actor;
-    let (report,receipt,actor) = run_command(terminal,actor,command,lease,signals,process,arch,libc);
+    let (report,receipt,actor) = run_command(actor,command,lease,signals,process,arch,libc);
     proof { crate::native_commit::retain(&before,&receipt@.retiring,&actor); }
     (report,(reserved,editor,Native::new(actor,target)),receipt)
 }
 
 #[cfg(pinned_response)]
-fn run_built_stage<T,K,S,P,V,C,const MUSL:bool>(
-    terminal:T, actor:K, built:(Reserved<V,TempDir>,Command), editor:C,
+fn run_built_stage<K,S,P,V,C,const MUSL:bool>(
+    actor:K, built:(Reserved<V,TempDir>,Command), editor:C,
     signals:&mut Restored<S,MUSL>, process:&mut P, target:crate::native_fcntl::Target,
 ) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
     Ghost<StagedRun<K,V,C,Restored<S,MUSL>>>))
-    where T:native_group::Linux, K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo
+    where K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo
         +crate::native_named_entry::CurrentRoot,
         S:crate::raw_sigaction::Kernel, P:ProcessId,
         V:crate::native_publication_io::NativePath, C:public_publication::DiscardEditor<Io=K>,
@@ -726,7 +716,7 @@ fn run_built_stage<T,K,S,P,V,C,const MUSL:bool>(
         crate::native_commit::retains(&actor,&r.1),
 {
     let ghost before = actor;
-    let (report,stage,receipt) = release_to_publication(terminal,actor,built,editor,signals,process,target);
+    let (report,stage,receipt) = release_to_publication(actor,built,editor,signals,process,target);
     let ghost entry = stage;
     let (result,after,finished) = public_publication::finish_observed_stage(report,stage);
     proof {
@@ -737,13 +727,13 @@ fn run_built_stage<T,K,S,P,V,C,const MUSL:bool>(
 }
 
 #[cfg(pinned_response)]
-fn publish_output<T,K,D,F,S,P,B,C,const MUSL:bool>(
-    terminal:T, actor:K, cwd:&mut crate::public_files::Cwd<D>, stat:&mut F,
+fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
+    actor:K, cwd:&mut crate::public_files::Cwd<D>, stat:&mut F,
     input:&[u8], build:B, editor:C, signals:&mut Restored<S,MUSL>, process:&mut P,
     target:crate::native_fcntl::Target,
 ) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
     Ghost<(K,public_publication::Built<K,B,Error>,Option<StagedRun<K,crate::native_publication_io::OutputPath,C,Restored<S,MUSL>>>)>))
-    where T:native_group::Linux, K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo
+    where K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo
         +crate::native_named_entry::CurrentRoot+public_publication::BuilderWorld<MkdirScope=crate::scratch_lease::CoordinateScope>,
         D:crate::public_files::CwdKernel, F:crate::native_direct_output::PathIo,
         S:crate::raw_sigaction::Kernel, P:ProcessId, C:public_publication::DiscardEditor<Io=K>,
@@ -782,7 +772,7 @@ fn publish_output<T,K,D,F,S,P,B,C,const MUSL:bool>(
     let ghost result = prepared;
     match prepared {
         Ok(built) => {
-            let (report,after,receipt) = run_built_stage(terminal,actor,built,editor,signals,process,target);
+            let (report,after,receipt) = run_built_stage(actor,built,editor,signals,process,target);
             assert(crate::native_commit::retains(&before_run,&after));
             assert(completed_release(built,editor,target,report,&after,receipt@));
             (report,after,Ghost((before_run,result,Some(receipt@))))

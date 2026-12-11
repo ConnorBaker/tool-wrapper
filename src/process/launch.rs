@@ -2,7 +2,7 @@
 
 use super::child::{Outcome, WaitStatus};
 use super::entry::LAUNCH_FAILED;
-use super::group::{self, Terminal};
+use super::group;
 use super::reap::{self, ChildCleanup};
 use super::signals::{self, SignalIo, SignalRestoration, UnrestoredStop};
 use super::supervision::{self, DirectChild};
@@ -226,7 +226,7 @@ verus! {
 }
 
 proof_trait! {
-    trait Parent: Terminal {
+    trait Parent {
         spec {
             type Actor: crate::native_commit::Observations;
             spec fn actor(&self) -> Self::Actor;
@@ -251,13 +251,19 @@ proof_trait! {
                 final(self).state() == (State { saved: Some(setup), ..old(self).state() }),
                 final(self).table() == old(self).table(), final(self).inherited() == old(self).inherited(),
         }
-        fn configure(&mut self, command: &mut Self::Command, pgid: i32) -> (r: ()) {
+        fn select_group(&mut self) -> (r: group::Group) {
             requires old(self).state().saved is Some, old(self).state().stage is Initial,
-                pgid == group::chosen(old(self)).configured(),
             ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
-                final(command).invocation() == (old(command).invocation().0,Some(pgid)),
+                final(self).state() == old(self).state(),
+                final(self).table() == old(self).table(), final(self).inherited() == old(self).inherited(),
+                r matches group::Group::Shared(pgid) ==> pgid > 0,
+        }
+        fn configure(&mut self, command: &mut Self::Command, group: group::Group) -> (r: ()) {
+            requires old(self).state().saved is Some, old(self).state().stage is Initial,
+            ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
+                final(command).invocation() == (old(command).invocation().0,Some(group.configured())),
                 final(command).captures() == old(command).captures(),
-                final(self).state() == (State { stage: Stage::Configured(group::chosen(old(self))), ..old(self).state() }),
+                final(self).state() == (State { stage: Stage::Configured(group), ..old(self).state() }),
                 final(self).table() == old(self).table(), final(self).inherited() == old(self).inherited(),
         }
         fn attach_lease(&mut self, command: &mut Self::Command, file: &<Self::Command as HookTarget>::File)
@@ -426,9 +432,11 @@ where
     };
     io.protect(setup);
     proof_decl! { let ghost protected = io.actor(); }
-    let group = group::choose(io);
-    io.configure(command, group.argument());
+    let group = io.select_group();
     proof! { crate::native_commit::retain(&old(io).actor(),&protected,&io.actor()); }
+    proof_decl! { let ghost selected = io.actor(); }
+    io.configure(command, group);
+    proof! { crate::native_commit::retain(&old(io).actor(),&selected,&io.actor()); }
     proof_decl! { let ghost configured = io.actor(); }
     let attached = match lease {
         Some(file) => io.attach_lease(command, file),

@@ -1189,6 +1189,29 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         if let Some(owner) = self.parent { self.preserve_live(before,owner); }
     }
 
+    proof fn different_publication_owners(&self,file:Owner,parent:Owner)
+        requires self.retired(), publication::owner_operands(self.events()),
+            self.staged == Some(file), self.parent == Some(parent),
+            file.position@ == 0, parent.position@ == 5, 5 < self.cuts@.len(),
+        ensures file.fd != parent.fd, self.description(file) != self.description(parent),
+    {
+        self.through(file,false,5);
+        self.lifted_at(5);
+        let raw = &self.io.kernel;
+        let from = cursor(self.start@,self.cuts@,5);
+        let to = self.cuts@[5].0;
+        let before = raw.slots_at(from);
+        let after = raw.slots_at(to);
+        assert(borrowed(before,file.fd,self.description(file)));
+        assert(self.cuts@[5].1 is Parent && self.last(5).1 == Reply::Opened(parent.fd));
+        assert(raw.history()[to-1] == self.last(5));
+        assert(slot_step(raw,from,to,self.cuts@[5].1));
+        reveal(slot_step);
+        assert(allocated(before,after,self.last(5).0,self.last(5).1));
+        assert(parent.fd >= 0 && file.fd >= 0 && parent.fd as u32 != file.fd as u32);
+        assert(before[file.fd as u32].descriptor.description != after[parent.fd as u32].descriptor.description);
+    }
+
     #[verifier::rlimit(35)]
     pub(super) proof fn prove_publication_descriptors(&self)
         requires self.retired(), publication::owner_operands(self.events()),
@@ -1205,16 +1228,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
             assert(borrowed(raw.slots_at(end),file.fd,self.description(file)));
             if let Some(parent) = self.parent {
                 self.through(parent,true,limit);
-                self.through(file,false,5);
-                self.lifted_at(5);
-                let (from,to) = (cursor(self.start@,self.cuts@,5),self.cuts@[5].0);
-                assert(has_slot(raw.slots_at(from),file.fd));
-                assert(self.cuts@[5].1 is Parent && self.last(5).1 == Reply::Opened(parent.fd));
-                assert(raw.history()[to-1] == self.last(5));
-                assert(slot_step(raw,from,to,self.cuts@[5].1));
-                reveal(slot_step);
-                assert(allocated(raw.slots_at(from),raw.slots_at(to),self.last(5).0,self.last(5).1));
-                assert(parent.fd >= 0 && file.fd >= 0 && parent.fd as u32 != file.fd as u32);
+                self.different_publication_owners(file,parent);
                 assert(borrowed(raw.slots_at(end),parent.fd,self.description(parent)));
             }
         } else if self.parent is Some {

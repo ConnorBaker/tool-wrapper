@@ -1578,8 +1578,10 @@ exec and delay the parent’s EOF. Rust's optional unstable
 pidfd setting precedes this receiver with its own ancillary exchange and
 has a separate obligation. The verifier rejects dropping `SOCK_CLOEXEC`
 and returning a valid packet's errno before the consuming wait. The
-native fixture injects pair and fork failures, receive and wait interruption,
-and observes both endpoint releases and the exact eight bytes.
+fallback proof rejects marking the reader twice or returning a flag-write
+errno after the pair succeeded. The native fixture injects pair and fork
+failures, receive and wait interruption, and observes both endpoint
+releases and the exact eight bytes.
 [Source-linked refinement](../proof/launch_channel.rs) ·
 [Pinned adapters](../nix/launch-channel.sh) ·
 [Native fixture](../nix/tests/process_lifecycle.py) ·
