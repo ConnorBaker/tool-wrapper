@@ -30,12 +30,14 @@ fi
 if [[ -e "$vendor" || -L "$vendor" ]]; then
 printf 'installAdjacentWrapper: %s already exists\n' "$vendor" >&2
 return 1
-fi'''
+fi
+[[ $wrapper != - ]] || wrapper=./-'''
     assert all(next(lines) == line for line in prefix.split("\n")), "unsupported preflight"
     effects = {
         'staged=$(mktemp -- "$directory/.tool-wrapper.XXXXXXXX")': "allocate",
         '[[ $staged == "$directory/.tool-wrapper."???????? ]]': "validate-stage",
         'install -T -- "$wrapper" "$staged"': "copy",
+        'cmp -s -- "$wrapper" "$staged"': "compare",
         'sync -- "$staged"': "sync-file",
         'ln -PT -- "$staged" "$vendor"': "reserve",
         'unlink -- "$staged"': "release-private",
@@ -66,6 +68,7 @@ fi'''
 class World:
     staged: str = "absent"
     complete_name: bool = False
+    compared: bool = False
     hidden: str = "absent"
     public: str = "original"
     file_synced: bool = False
@@ -82,6 +85,8 @@ def committed(effect: str, world: World) -> World | None:
             return world
         case "copy" if world.staged != "absent":
             return replace(world, staged="shim", file_synced=False)
+        case "compare" if world.staged == "shim":
+            return replace(world, compared=True)
         case "sync-file" if world.staged != "absent":
             return replace(world, file_synced=world.staged == "shim")
         case "reserve" if world.hidden == "absent" and world.staged != "absent":
@@ -114,6 +119,7 @@ def outcomes(effect: str, world: World) -> Iterator[tuple[World, bool]]:
         # A pipe read may end early even when mktemp itself returns zero.
         yield replace(world, staged="empty", complete_name=False), True
     if effect == "copy":
+        yield replace(world, staged="wrong-bytes-0755"), True
         for temporary in ("absent", "empty", "partial", "complete-unconfirmed-mode"):
             yield replace(world, staged=temporary, file_synced=False), False
     if (after := committed(effect, world)) is not None:
@@ -133,7 +139,7 @@ def authorized(effect: str, world: World) -> bool:
         case "copy":
             return world.complete_name
         case "sync-file":
-            return world.staged == "shim"
+            return world.staged == "shim" and world.compared
         case "reserve":
             return world.staged == "shim" and world.file_synced
         case "release-private":
@@ -161,7 +167,7 @@ def check(steps: list[Step]) -> None:
     staged_name_known = exchanged = False
     for i, step in enumerate(steps):
         # A lost mktemp reply can leave a file without a known pathname.
-        if step.effect in ("copy", "sync-file", "reserve") or step.cleanup == "remove-staged":
+        if step.effect in ("copy", "compare", "sync-file", "reserve") or step.cleanup == "remove-staged":
             assert staged_name_known, step
         if step.effect == "allocate":
             assert not staged_name_known, step
@@ -193,7 +199,7 @@ def check(steps: list[Step]) -> None:
                                 if cleanup_start.hidden == "other":
                                     assert cleaned.hidden == "other"
         cleanup = None
-        if step.effect in ("copy", "sync-file", "reserve"):
+        if step.effect in ("copy", "compare", "sync-file", "reserve"):
             cleanup = "remove-staged"
         if step.effect in ("release-private", "sync-directory") and not exchanged:
             cleanup = "remove-hidden"

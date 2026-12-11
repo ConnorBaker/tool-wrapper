@@ -781,7 +781,7 @@ uncontended, and every command returns success, the hook returns zero.
 | Preflight rejects the request | Original if present | Entry unchanged | 1 |
 | Temporary allocation reports failure | Original | Absent or competing entry | Allocation status |
 | Allocation reports success with an incomplete private pathname | Original | Absent or competing entry | 1, with no cleanup |
-| Copy, file sync or reservation reports failure | Original | Absent, competing entry, or shim after an unacknowledged reservation | 1 |
+| Copy, byte comparison, file sync or reservation reports failure | Original | Absent, competing entry, or shim after an unacknowledged reservation | 1 |
 | Reservation is acknowledged, private unlink or preparation sync reports failure | Original | Cleanup may remove the reserved shim | 1 |
 | Exchange reports failure | Original or shim | Shim or original, paired with the public name | 1 |
 | Exchange is acknowledged, final directory sync reports failure | Shim | Original | Sync status |
@@ -822,13 +822,27 @@ The `install -T --` command treats the staged operand as a file and applies
 the GNU default mode 0755. With two admitted regular-file descriptors, the copy
 path first attempts a clone. On a clone I/O error it attempts to unlink the
 new destination. Other clone errors select the copy-to-EOF path after a successful
-destination stat. Success requires a completed transfer, private mode setup,
+destination stat. GNU install checks the mover’s return, private mode setup,
 both descriptor closes and final chmod. A failed copy can leave the private name
 absent, empty, partial, complete with unconfirmed mode or fully installed.
-The check assumes stable regular-file admission, the kernel clone contract and
-the sparse or buffered mover’s byte-transfer contract. Hooks may lose helper
-acknowledgements. The model preserves these states until known-name cleanup. A successful claim requires hard-link support for the regular staged
-file. Linux supplies atomic link creation and `mv --exchange --no-copy`
+GNU Coreutils 9.12 can diagnose a failed sparse-hole seek, return zero and
+leave a shorter file with mode 0755. Before syncing or claiming a name, the
+hook runs `cmp -s --` on the source and the exact staged entry. A byte mismatch
+or comparison error returns 1 after attempted private cleanup. The original
+stays public. A wrapper argument spelled `-` is read from `./-`.
+Equal distinct ordinary files usually require a second full read of both files.
+
+On stable regular files shorter than `INT64_MAX`, the GNU comparison’s zero
+status implies equal byte sequences. Known unequal sizes reject immediately.
+Otherwise its buffered comparison fills each side through short reads, compares
+every common byte and checks for unequal end positions. Open, transfer and
+explicit close errors can report trouble. Identical pathnames and matching
+regular-file identities can return early. The law assumes stable path bindings
+and contents through publication, trustworthy descriptor lengths and identity,
+Linux read/seek behavior, allocated aligned buffers and native memory comparison.
+Hooks may lose acknowledgements. The model preserves the permitted private
+states until known-name cleanup. A successful claim requires hard-link support
+for the regular staged file. Linux supplies atomic link creation and `mv --exchange --no-copy`
 uses atomic exchange on the stated entries. A successful `sync` confirms the
 specified file or directory. Unlink acts on exactly the requested entry.
 Persistence assumes a previously durable vendor and storage that honors the

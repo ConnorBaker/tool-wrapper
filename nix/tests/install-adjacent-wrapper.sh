@@ -36,6 +36,42 @@
         test ! -e allocation-attempted
     )
 
+    # A named input "-" is a file, including during the byte comparison.
+    (
+        mkdir dash
+        cd dash
+        cp -- "$wrapper" ./-
+        ln -s -- "$vendor_executable" program
+        installAdjacentWrapper program - </dev/null
+        cmp -s -- ./- program
+    )
+
+    # Coreutils 9.12 may diagnose a hole-creation failure but still report a
+    # successful copy. Only the uncommitted private entry may receive its data.
+    (
+        mkdir sparse
+        cd sparse
+        truncate -s 2097152 payload
+        printf data >>payload
+        chmod 0755 payload
+        ln -s -- "$vendor_executable" program
+        install() {
+            local status=0
+            strace -qq -o transfer -e trace=lseek,ioctl -e inject=lseek:error=EINVAL \
+                -e inject=ioctl:error=EOPNOTSUPP "$(type -P install)" "$@" || status=$?
+            printf '%s' "$status" > copy-status
+            return "$status"
+        }
+        status=0
+        installAdjacentWrapper program ./payload || status=$?
+        test "$status" -eq 1
+        test "$(cat copy-status)" = 0
+        test "$(readlink program)" = "$vendor_executable"
+        [[ ! -e .program-wrapped && ! -L .program-wrapped ]]
+        private=(.tool-wrapper.*)
+        test "${#private[@]}" -eq 0
+    )
+
     # Observe the Linux operations of an unmodified invocation, including
     # what was synced and which two names participated in the atomic change.
     mkdir traced
@@ -81,7 +117,7 @@
 
     # Failure or SIGKILL at each boundary leaves the public name executable.
     # A failed final directory sync reports failure with the installed pair visible.
-    for fault in short-allocation failed-allocation-output copy file-sync collision release-private absent-private lost-release before-exchange cleanup final-sync \
+    for fault in short-allocation failed-allocation-output copy corrupt compare-read compare-close file-sync collision release-private absent-private lost-release before-exchange cleanup final-sync \
         kill-copy kill-reserve kill-exchange lost-allocation lost-reserve lost-exchange lost-final-sync; do (
         mkdir -- "$fault"
         cd -- "$fault"
@@ -101,6 +137,9 @@
         install() {
             if [[ $fault == copy ]]; then return 9; fi
             command install "$@" || return
+            if [[ $fault == corrupt ]]; then
+                printf '\0' | dd of="${!#}" conv=notrunc status=none
+            fi
             if [[ $fault == kill-copy ]]; then kill -KILL "$BASHPID"; fi
         }
         after_call() {
@@ -116,6 +155,16 @@
         ln() {
             if [[ $fault == collision ]]; then command ln -s -- competing .program-wrapped; fi
             after_call reserve ln "$@"
+        }
+        cmp() {
+            if [[ $fault == compare-* && $1 == -s ]]; then
+                local op=${fault#compare-} result=0
+                strace -qq -o comparison -P "$3" -e trace="$op" -e inject="$op":error=EIO \
+                    "$(type -P cmp)" "$@" || result=$?
+                printf '%s' "$result" > compare-status
+                return "$result"
+            fi
+            command cmp "$@"
         }
         mv() { after_call exchange mv "$@"; }
         sync() {
@@ -139,7 +188,7 @@
             if [[ $fault == cleanup && ${!#} == ./.program-wrapped ]]; then return 17; fi
             command rm "$@"
         }
-        export -f mktemp install ln mv sync unlink rm after_call
+        export -f mktemp install cmp ln mv sync unlink rm after_call
         status=0
         bash -eu -c 'installAdjacentWrapper program "$1"' bash "$wrapper" || status=$?
         case $fault in
@@ -148,6 +197,10 @@
             *) test "$status" -eq 1 ;;
         esac
 
+        if [[ $fault == compare-* ]]; then
+            test "$(cat compare-status)" = 2
+            grep -q 'INJECTED' comparison
+        fi
         if [[ $fault == *final-sync || $fault == kill-exchange || $fault == lost-exchange ]]; then
             cmp -- "$wrapper" program
             test "$(readlink -- .program-wrapped)" = "$vendor_executable"

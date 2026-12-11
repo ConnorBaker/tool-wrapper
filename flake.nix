@@ -74,6 +74,7 @@
             default = config.packages.tool-wrapper;
             install-adjacent-wrapper-hook = pkgs.makeSetupHook {
               name = "install-adjacent-wrapper-hook";
+              propagatedBuildInputs = [ pkgs.diffutils ];
             } ./nix/install-adjacent-wrapper.sh;
             tool-wrapper = pkgs.pkgsStatic.rustPlatform.buildRustPackage (
               cargoArgs
@@ -192,6 +193,7 @@
                   fi
                   ${supervisor}/bin/linked-startup "$wrapper" ${lib.getExe symbolBearingWrapper}
                   python3 ${./nix/tests/installer-proof.py} ${./nix/install-adjacent-wrapper.sh}
+                  test "$(type -P cmp)" = "${pkgs.diffutils}/bin/cmp"
                   source ${./nix/tests/install-adjacent-wrapper.sh} "$wrapper" ${pkgs.runtimeShell}
                   python3 ${./nix/tests/supervision.py} ${supervisor}/bin/supervise ${pkgs.runtimeShell} "$wrapper" ${supervisor}/bin/contracts
                   python3 ${./nix/tests/process_lifecycle.py} ${supervisor}/bin/contracts

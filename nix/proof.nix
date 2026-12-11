@@ -481,6 +481,33 @@ let
     name = "installer-bash-source";
     inherit (pkgs.bash) src patches patchFlags;
   };
+  installerDiffutils = pkgs.applyPatches {
+    name = "installer-diffutils-source";
+    inherit (pkgs.diffutils) src patches;
+  };
+  installerComparison =
+    pkgs.runCommand "installer-byte-comparison"
+      {
+        nativeBuildInputs = [
+          verusRust
+          pkgs.python3
+          pkgs.stdenv.cc
+        ];
+      }
+      ''
+        mkdir expressions
+        python3 ${./tests/installer-compare.py} ${installerDiffutils} expressions ${./install-adjacent-wrapper.sh}
+        cc -x c -std=gnu11 -c -o abi.o - <<'C'
+        #include <limits.h>
+        #include <signal.h>
+        #include <stdint.h>
+        #include <sys/types.h>
+        _Static_assert(sizeof (void *) == 8 && CHAR_BIT == 8 && INT_MAX == 2147483647, "word");
+        _Static_assert(sizeof (off_t) == 8 && SSIZE_MAX == INT64_MAX && SA_RESTART, "read");
+        C
+        export INSTALLER_CMP="$PWD/expressions" VERUS_USE_RUSTUP=0
+        ${verus}/verus --crate-type lib --edition 2024 --no-cheating ${../proof/installer_compare.rs} > "$out" || { cat "$out"; exit 1; }
+      '';
   installerCommands =
     pkgs.runCommand "coreutils-installer-commands"
       {
@@ -501,6 +528,7 @@ let
 in
 {
   verus = pkgs.runCommand "tool-wrapper-verus-check" { nativeBuildInputs = [ verusRust ]; } ''
+    cat ${installerComparison}
     cd ${src}
     LIBRARY_ENTRY=${libraryEntry} REPORT_CLI=${reportCli} PUBLIC_PRODUCER=${publicProducer} STATIC_EXIT=${staticExit} NATIVE_DIAGNOSTIC=${nativeDiagnostic} PUBLIC_EXEC=${publicExec} \
       NATIVE_UNLINK=${nativeUnlink} \

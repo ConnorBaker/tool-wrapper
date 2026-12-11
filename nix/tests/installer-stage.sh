@@ -4,7 +4,7 @@
 set -euo pipefail
 tar -xJf "$1" coreutils-9.12/{src/{mktemp,install,copy}.c,lib/{tempname,close-stream}.c}
 grep -Fqx '    staged=$(mktemp -- "$directory/.tool-wrapper.XXXXXXXX") || return' "$2"
-grep -Fqx '    if ! install -T -- "$wrapper" "$staged" || ! sync -- "$staged" ||' "$2"
+grep -Fqx '    if ! install -T -- "$wrapper" "$staged" || ! cmp -s -- "$wrapper" "$staged" ||' "$2"
 (
   cd coreutils-9.12
   sha256sum -c <<'HASHES'
