@@ -17,8 +17,8 @@ use crate::{
     native_named_entry::CurrentRoot as PathStatus,
     native_path_status::History as StatusHistory,
     native_reservation::{
-        Create, NativeCleanup, TempDir, cleaned, cleanup_result, cleanup_retains,
-        reserve_native, reserved, reserved_binding, reserved_paths,
+        Create, NativeCleanup, TempDir, cleaned, cleanup_result, cleanup_retains, reserve_native,
+        reserved, reserved_binding, reserved_paths,
     },
     path_coordinates::{WorkingDirectory, cwd_effect},
     producer,
@@ -400,7 +400,7 @@ fn build<M:BuilderWorld,C,E,B:FnOnce(&Vec<u8>)->Result<C,E>>(
 }
 
 type Built<M,C,W> = Result<(reservation::Reserved<OutputPath,TempDir>,C),
-    (RunResult<Error,W>,Ghost<NativeCleanup<M>>)>;
+    (RunResult<Error,W>,Ghost<Option<NativeCleanup<M>>>)>;
 
 spec fn after_builder<M:PathStatus,C,W>(
     owner:reservation::Reserved<Vec<u8>,TempDir>, target:crate::native_fcntl::Target,
@@ -409,8 +409,8 @@ spec fn after_builder<M:PathStatus,C,W>(
     match reply {
         Ok(command) => result matches Ok((view,built)) &&
             built == command && same_output_paths(owner,view) && *after == *at_return,
-        Err(error) => result matches Err((report,receipt)) &&
-            rejected_builder(at_return,after,target,owner._directory.path@,error,report,receipt@),
+        Err(error) => result matches Err((report,receipt)) && receipt@ matches Some(cleanup) &&
+            rejected_builder(at_return,after,target,owner._directory.path@,error,report,cleanup),
     }
 }
 
@@ -433,7 +433,7 @@ spec fn prepared_builder<K,S,M,B,C,W>(
 
 fn reserve_and_build<K,S,M,B,C,W>(
     cwd:&mut Cwd<K>, stat:&mut S, mut actor:M, target:crate::native_fcntl::Target, input:&[u8], command:B,
-) -> (r:(M,Result<Built<M,C,W>,PublicationError<Error>>))
+) -> (r:(M,Built<M,C,W>))
     where K:CwdKernel, S:PathIo, M:BuilderWorld<MkdirScope=CoordinateScope>+PathStatus,
         B:FnOnce(&Vec<u8>)->Result<C,Error>,
     requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0, actor.mkdirs().len() == 0,
@@ -445,9 +445,13 @@ fn reserve_and_build<K,S,M,B,C,W>(
                 &&& forall|returned:M| #[trigger] builder_returned(&before,&returned,owner.staged@,false)
                     ==> returned.represents_root(owner._directory.path@)
             },
-    ensures r.1 matches Err(error) ==> reserved(input@,target,
-            final(cwd).observations(),final(stat).history(),r.0.mkdirs(),Err(error)),
-        r.1 matches Ok(result) ==> prepared_builder(input@,target,final(cwd),final(stat),command,&r.0,result),
+    ensures if r.1 matches Err((report,receipt)) && receipt@ is None {
+        &&& report.cleanup == StagingCleanup::NoOwner
+        &&& report.outcome matches Err(error) && reserved(input@,target,
+            final(cwd).observations(),final(stat).history(),r.0.mkdirs(),Err(error))
+    } else {
+        prepared_builder(input@,target,final(cwd),final(stat),command,&r.0,r.1)
+    },
         cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
 {
     use crate::native_reservation as native;
@@ -471,7 +475,7 @@ fn reserve_and_build<K,S,M,B,C,W>(
                         assert(returned.represents_root(owner._directory.path@));
                     }
                     let (report,actor,receipt) = reject_builder(actor,target,Pending(reserved),error);
-                    (actor,Err((report,receipt)))
+                    (actor,Err((report,Ghost(Some(receipt@)))))
                 },
             };
             proof {
@@ -481,9 +485,13 @@ fn reserve_and_build<K,S,M,B,C,W>(
                 assert(after_builder(owner,target,&returned,&actor,answer,result));
                 assert(prepared_builder(input@,target,cwd,stat,command,&actor,result));
             }
-            (actor,Ok(result))
+            (actor,result)
         },
-        Err(error) => (actor,Err(error)),
+        Err(e) => {
+            let (outcome,cleanup) = pinned!("reservation-rejected.rs");
+            let report = pinned!("producer-report.rs");
+            (actor,Err((report,Ghost(None))))
+        },
     }
 }
 

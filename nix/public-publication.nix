@@ -58,6 +58,7 @@ runCommand "public-publication-branches" { } ''
     echo '}'
   } > "$out/discard-stage.rs"
   sed -n 's/^    let target = reserve(reservation, input);$/native::reserve_native(cwd,stat,mkdir,abi,input)/p' owner_scope > "$out/producer-reserve.rs"
+  sed -n 's/^        Err(e) => \(.*StagingCleanup::NoOwner)\),$/\1/p' owner_scope > "$out/reservation-rejected.rs"
   sed -n 's/^        Ok(reserved) => match build.command(\([^)]*\)) {$/build(mkdir,command,\1)/p' owner_scope > "$out/producer-build.rs"
   sed -n '/^            Err(e) => [(]$/,/^            ),$/p' owner_scope |
     sed -e '1s/^ *Err(e) => //' -e '$s/,$//' \
@@ -98,7 +99,7 @@ runCommand "public-publication-branches" { } ''
   implementation '^impl std::fmt::Display for PublishError' |
     sed -e '/use UnpublishedCause::\*;/d' -e 's/Self::/PublicationError::/g;s/match self {/match this {/' -e 's/write!(f, "{operation}: {e}")/formatted(f, Some(*operation), ": ", e)/' \
       -e 's/write!(f, "\([^"]*\){e}")/formatted(f, None, "\1", e)/g' > "$out/display.rs"
-  for entry in new path publish publish-close discard-stage close retire produce build tool source operation display producer-reserve producer-build producer-scratch producer-gate builder-rejected producer-rejected producer-authorized producer-report; do
+  for entry in new path publish publish-close discard-stage close retire produce build tool source operation display producer-reserve producer-build producer-scratch producer-gate reservation-rejected builder-rejected producer-rejected producer-authorized producer-report; do
     test -s "$out/$entry.rs"
   done
 ''
