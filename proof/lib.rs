@@ -18,6 +18,7 @@ mod public_producer;
 #[verus_verify]
 mod public_values;
 
+mod native_fd_status;
 #[verus_verify]
 mod native_listing;
 #[verus_verify]
@@ -25,7 +26,6 @@ mod native_metadata;
 mod native_mkdir;
 #[verus_verify]
 mod native_path_status;
-mod native_fd_status;
 
 #[verus_verify]
 mod native_arc;
