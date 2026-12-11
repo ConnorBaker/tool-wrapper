@@ -33,7 +33,7 @@ runCommand "tool-wrapper-public-exec-source" { } ''
     sed 's/command.exec()/command_exec(\&mut self.kernel,command)/' > "$out/exec.rs"
   body 'fn release' "$TMPDIR/impl.rs" | sed \
     -e 's/command.get_program().as_bytes().to_vec()/copy_word(command.program_bytes())/' \
-    -e 's/drop(command)/self.kernel.drop_command(command)/' | block > "$out/release.rs"
+    -e 's/drop(command)/drop_command(\&mut self.kernel,command)/' | block > "$out/release.rs"
   body 'fn report' "$TMPDIR/impl.rs" | sed \
     -e 's/\&self.0, OsStr::from_bytes(\&program)/\&mut self.kernel, self.name, program.as_slice()/' \
     -e 's/;[[:space:]]*$//' > "$out/report.rs"

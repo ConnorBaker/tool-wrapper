@@ -1,14 +1,15 @@
 //! Public Tool overlay with arbitrary caller hooks and a whole Rust error.
 
 use crate::caller::{self, CallerState};
+use crate::command_drop::{self, Receipt};
 use crate::command_words::{self, Image};
 use crate::diagnostic_exit::{self, WriteResult};
 use crate::entry::{self, Exec, ExecEvent, Executable};
 use crate::exec_runtime::copy_word;
-use crate::inheritance::{self, DescriptorFlags, Hook, HookTarget, Table};
+use crate::inheritance::{self, DescriptorFlags, DescriptorTable, Hook, HookTarget, Table};
 use crate::native_diagnostic::{self as diag, Linux};
 use crate::native_invocation::{self, Errno, Running, libc::SIG_ERR};
-use crate::native_pipes::Command as NativeCommand;
+use crate::native_pipes::{self, Command as NativeCommand};
 use crate::staged::Owners;
 use crate::supervised_command::{self as native, End, Failure, InPlace, Ordered};
 use std::sync::Arc;
@@ -36,6 +37,7 @@ pub(super) open spec fn usable<K: Linux>(io: &K) -> bool {
 pub(super) trait Kernel: Linux + InPlace {
     type Map: Ordered;
     type Command: Command;
+    type Destruction: command_drop::Runtime;
 
     // These two observations admit the effects of caller-provided closures.
     spec fn returned(before: &Self, after: &Self, cmd: Self::Command, updated: Self::Command, error: Self::Error) -> bool;
@@ -61,9 +63,16 @@ pub(super) trait Kernel: Linux + InPlace {
             final(cmd).identity() == old(cmd).identity(), final(cmd).program() == old(cmd).program(),
             final(cmd).native() == updated;
 
-    fn drop_command(&mut self, cmd: Self::Command)
-        requires usable(old(self)),
-        ensures usable(final(self)), Self::destroyed(old(self),final(self),cmd);
+    fn destruction_scope(&self) -> (scope:Self::Destruction)
+        ensures scope.pid() == self.tail().pid(), scope.table() == self.tail().table();
+
+    // The remaining Command fields deallocate private memory and retire
+    // the still-owned configured Stdio descriptors in declaration order.
+    fn finish_destruction(&mut self, cmd: Self::Command, scope:Self::Destruction, trace:Ghost<Seq<Receipt>>)
+        requires usable(old(self)), scope.pid() == old(self).tail().pid(),
+            command_drop::complete(cmd.native().hooks@,trace@,old(self).tail().table(),scope.table()),
+        ensures usable(final(self)), Self::destroyed(old(self),final(self),cmd),
+            final(self).tail().table() == native_pipes::retire_configured_stdio(scope.table(),&cmd.native());
 
     fn fragments(&self, name: &[u8], program: &[u8], error: &Self::Error,
         after_name: &[u8], after_program: &[u8]) -> (r: Vec<Vec<u8>>)
@@ -98,6 +107,24 @@ fn command_exec<K: Kernel>(kernel: &mut K, cmd: &mut K::Command) -> (error: K::E
     kernel.returned_error(cmd,native_command,end,Ghost(before))
 }
 
+pub(super) closed spec fn command_released<K:Kernel>(before:&K, after:&K, cmd:K::Command) -> bool {
+    &&& K::destroyed(before,after,cmd)
+    &&& exists|trace:Seq<Receipt>, table:DescriptorTable|
+        #[trigger] command_drop::complete(cmd.native().hooks@,trace,before.tail().table(),table)
+        && after.tail().table() == native_pipes::retire_configured_stdio(table,&cmd.native())
+}
+
+fn drop_command<K:Kernel>(kernel:&mut K, command:K::Command)
+    requires usable(old(kernel)),
+    ensures usable(final(kernel)), command_released(old(kernel),final(kernel),command),
+{
+    let native = command.native_command();
+    let scope = kernel.destruction_scope();
+    proof { native::ordinary_callbacks(&native); }
+    let (scope,trace) = command_drop::drop_callbacks(scope,native);
+    kernel.finish_destruction(command,scope,trace);
+}
+
 pub(super) open spec fn text<K: Kernel>(name: Seq<u8>, program: Seq<u8>, error: K::Error) -> Seq<u8> {
     K::lossy(name) + (b" wrapper: error: exec ")@ + K::lossy(program) + (b": ")@
         + K::display(error) + (b"\n")@
@@ -126,7 +153,7 @@ impl<'a, K: Kernel> Overlay<'a, K> {
             &&& before.program() == after.program()
             &&& n == 1 ==> self.kernel == self.failed@ && usable(&self.kernel)
             &&& n >= 2 ==> self.trace@[1] == ExecEvent::Released(after,after.program())
-                && K::destroyed(&self.failed@,&self.dropped@,after)
+                && command_released(&self.failed@,&self.dropped@,after)
         })
         &&& n == 2 ==> self.kernel == self.dropped@ && usable(&self.kernel)
         &&& n == 3 ==> (self.trace@[2] matches ExecEvent::ProtectedDiagnostic(guarded) && {
@@ -258,6 +285,7 @@ pub(super) fn inherit<C: HookTarget>(command: &mut C, inputs: &Owners<Arc<C::Fil
 pub(super) fn installed_drop<D: DescriptorFlags>(hook: &mut Hook<D::File>, flags: &mut D) -> (r: Result<(),D::Error>)
     requires old(flags).calls().len() == 0,
     ensures final(hook).owners() == old(hook).owners(), !final(hook).armed(),
+        final(flags).frame() == old(flags).frame(),
         if old(hook).armed() {
             final(flags).calls().len() == old(hook).owners().len()
                 && inheritance::flag_pass(old(hook).owners(),old(flags).table(),final(flags).table(),final(flags).calls(),true,r)

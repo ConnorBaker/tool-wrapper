@@ -227,6 +227,10 @@ verus! {
     impl<F: OpenFile> Hook<F> {
         pub(super) closed spec fn owners(&self) -> Seq<Arc<F>> { self.files@ }
         pub(super) closed spec fn armed(&self) -> bool { self.armed }
+
+        pub(super) fn retained(&self) -> (files: &[Arc<F>])
+            ensures files@ == self.owners(),
+        { self.files.as_slice() }
     }
 }
 

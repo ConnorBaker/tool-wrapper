@@ -743,16 +743,28 @@ The existing prepared-argument proof moves occurrences into the tool. The
 command recipe copies each selected occurrence into the current hook. The
 lease adapter constructs a one-occurrence hook from the independently
 duplicated slot. The pinned `pre_exec` boxes and appends the move closure to
-the same command. During destruction, Rust drops the command's initialized
-hook entries, dispatches each boxed closure's destructor and drops its
-captured fields. The installed destructor restores armed flags before the
-owner vector is dropped. [Prepared arguments](../proof/tool_values.rs) ·
+the same command. The normal returning public exec release refines
+the exact initialized callback extent from pinned `Vec::drop`. It checks
+ordered dispatch of those captured callbacks and restores armed flags
+before releasing their owner occurrences. Each release uses the checked
+pinned Arc decrement, acquire and last-drop branch. A nonfinal decrement
+leaves the descriptor live. The last occurrence retires its numeric slot
+before returning to the next callback. Configured owned stdio slots retire
+after the callbacks and borrowed slots remain available. The callback
+range mutant omits the last initialized entry and fails the completion law.
+[Prepared arguments](../proof/tool_values.rs) ·
 [Command recipe](../proof/command_materialization.rs) ·
-[Lease history](../src/files/inheritance.rs) · [Restore](../proof/public_exec.rs)
+[Command destruction](../proof/command_drop.rs) ·
+[Native destructor source](../nix/native-arc.nix)
 
-Rust supplies allocation and pointer validity, accurate vector initialization
-and slice destruction, dynamic drop glue and atomic modification order on
-the pinned targets. Linux supplies close for each still-owned slot. The
+Rust supplies the initialized storage and drop glue for struct fields,
+slice order, the actual boxed trait object, and heap deallocation. The
+proof takes each admitted caller destructor's returning effects from
+that caller and each atomic prior count from the modification order.
+The scope preserves live Rust descriptor ownership and excludes competing
+descriptor mutation during each primitive observation. Linux supplies
+numeric close on each last release. Panic, abort and image replacement
+during destructor code remain distinct from ordinary completion. The
 count stays below machine wrap while any overflow abort is pending. Fork
 and abrupt termination use the process lifecycle contracts. Application
 leaks can leave an owner permanently live. No production owner uses `Rc`
@@ -2737,9 +2749,9 @@ minimum stack size.
     captures for destruction. The pinned flag operation preserves cwd
     and the environment cell. The direct callback prefix check rejects
     omitting its last configured callback. The closure drop proof
-    establishes the armed lease's restoration pass. Rust drop traversal
-    remains an external contract when arbitrary destructor code intervenes.
-    Rust's owning scopes, caller hook and destructor
+    establishes the armed lease's restoration pass. The normal public
+    release checks the pinned boxed callback traversal and last-owner
+    close before the diagnostic. Rust's owning scopes, caller hook and destructor
     termination, Display spelling and termination, descriptor and signal
     stability during reporting, and Linux progress remain premises.
     A pinned runtime probe observed fd 1 close on replacement when it

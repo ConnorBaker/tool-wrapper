@@ -44,6 +44,24 @@ runCommand "rust-linux-strong-owners" { } ''
     echo '}'
   } > "$out/drop.rs"
   sed -n '2149s/unsafe { ptr::drop_in_place(\&mut (\*self.ptr.as_ptr()).data) };/self.drop_data()/p' "$arc" > "$out/drop-slow.rs"
+  # The same pinned decrement/last-drop branch on a live captured Arc.
+  sed -e 's/if self.fetch_sub(1, Release) != 1 {/let prior = io.fetch_release(owner, 1);\n        if prior != 1 {/' \
+    -e 's/return;/return prior;/' -e 's/self.acquire(Acquire)/io.acquire_last(owner, prior)/' \
+    -e 's/self.drop_slow();/io.drop_file(owner, prior);\n        prior/' "$out/drop.rs" > "$out/drop-occurrence.rs"
+
+  # The compiler drops Command's initialized fields in declaration order.
+  # The callback field owns Vec<Box<dyn FnMut>>, whose pinned Drop passes
+  # exactly its initialized extent to the slice drop primitive.
+  grep -Fxq '    inner: imp::Command,' std/src/process.rs
+  test "$(sed -n '100p;102,104p' std/src/sys/process/unix/common.rs)" = '    closures: Vec<Box<dyn FnMut() -> io::Result<()> + Send + Sync>>,
+      stdin: Option<Stdio>,
+      stdout: Option<Stdio>,
+      stderr: Option<Stdio>,'
+  test "$(sed -n '4358p' alloc/src/vec/mod.rs)" = '            self.as_mut_ptr().cast_slice(self.len).drop_in_place()'
+  grep -Fxq '            let layout = Layout::for_value_raw(ptr.as_ptr());' alloc/src/boxed.rs
+  grep -Fxq '                self.1.deallocate(From::from(ptr.cast()), layout);' alloc/src/boxed.rs
+  sed -n '4358s/self.as_mut_ptr().cast_slice(self.len).drop_in_place()/{ let len = hooks.len(); drop_slice(\&mut flags,hooks,len) }/p' \
+    alloc/src/vec/mod.rs > "$out/command-callbacks.rs"
 
   # The active application payload is File and the callback is a moved
   # Installed, with a Drop body already checked by public_exec.

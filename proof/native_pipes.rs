@@ -815,6 +815,13 @@ pub(super) closed spec fn retire_parent(table:DescriptorTable,parent:&StdioPipes
     without(table,slots(parent.owners()))
 }
 
+pub(super) closed spec fn retire_configured_stdio(table:DescriptorTable,command:&Command) -> DescriptorTable {
+    let stdin = match command.stdin { Some(Stdio::Fd(fd)) => Some(fd), _ => None };
+    let stdout = match command.stdout { Some(Stdio::Fd(fd)) => Some(fd), _ => None };
+    let stderr = match command.stderr { Some(Stdio::Fd(fd)) => Some(fd), _ => None };
+    retire_parent(table,&StdioPipes { stdin, stdout, stderr })
+}
+
 proof fn account(s0: DescriptorTable, s1: DescriptorTable, s2: DescriptorTable, s3: DescriptorTable,
     ours: StdioPipes, theirs: ChildPipes,
 )

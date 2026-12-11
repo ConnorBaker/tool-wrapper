@@ -211,6 +211,16 @@ pub(crate) closed spec fn direct_captures(command: &Command) -> bool {
 }
 
 #[cfg(pinned_response)]
+pub(crate) proof fn direct_has_no_supervisor(command:&Command)
+    requires direct_captures(command),
+    ensures forall|i:int| 0 <= i < command.hooks@.len() ==> !(#[trigger] command.hooks@[i] is Supervisor),
+{
+    assert forall|i:int| 0 <= i < command.hooks@.len() implies !(#[trigger] command.hooks@[i] is Supervisor) by {
+        assert(command.hooks@[i].capture() is Caller || command.hooks@[i].capture() is Lease);
+    }
+}
+
+#[cfg(pinned_response)]
 pub(crate) proof fn outside_prefix(command: &Command, table: DescriptorTable, private: u32)
     requires owns_prefix(command,table), !table.contains_key(private),
     ensures ignores_channel(command,private),

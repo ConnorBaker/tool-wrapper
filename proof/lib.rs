@@ -37,6 +37,8 @@ mod native_fdopendir;
 mod native_readdir;
 
 #[verus_verify]
+mod command_drop;
+#[verus_verify]
 mod command_runtime;
 
 #[verus_verify]

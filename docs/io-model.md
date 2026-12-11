@@ -1762,6 +1762,20 @@ flags cleared and still leaves that hook armed. A hook that was never
 called retains its previous state. A returning failure consumes the
 same command, giving each armed hook a best-effort restoration pass.
 
+On normal destruction the command consumes its initialized boxed
+callbacks in registration order. A caller closure drops its own captures
+under its invocation's external destruction contract. For a wrapper
+lease closure, the installed destructor runs first. If armed, it requests
+close-on-exec for each retained occurrence in order, even after an
+earlier flag request fails. It then releases those owned occurrences. A
+sibling strong occurrence keeps its descriptor open. The final strong
+occurrence retires the numeric slot. The same callback array owns the
+captured state from execution through this pass. Allocator operations
+preserve process descriptors under the ordinary Rust runtime contract.
+Panic, abort, replacement, and external termination during destruction
+have their own observable prefixes and are outside normal completion.
+[Rust destruction order](https://doc.rust-lang.org/reference/destructors.html)
+
 Once the streams are ready, Rust acquires the environment read guard and
 enters native execution in the caller process. Successful replacement
 consumes the process without returning through the wrapper. A returning
