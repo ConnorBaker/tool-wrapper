@@ -1,6 +1,7 @@
 //! Refine the pinned tempfile builder and owner used by the reservation adapter.
 
 use crate::{
+    native_artifact::Error,
     native_commit::{self, Abi, Call as StatCall, Reply as StatReply},
     native_direct_output::PathIo,
     native_dirstream::DirectoryScope,
@@ -47,17 +48,6 @@ struct Builder<'a> {
     append: bool,
     permissions: Option<u32>,
     disable_cleanup: bool,
-}
-
-pub(super) enum Error {
-    AtPath(native_mkdir::Error, Vec<u8>),
-    Exhausted(Vec<u8>),
-}
-
-pub(super) enum ReservationIo<E> {
-    Resolve(ResolveError<E>),
-    Os(i32),
-    Create(Error),
 }
 
 verus! {
@@ -127,20 +117,22 @@ verus! {
         &&& forall|i:int| 0 <= i < calls.len()-1 ==> rejected(#[trigger] calls[i],parent,stem,target,mode)
         &&& attempted(calls.last(),parent,stem,target,mode)
         &&& match result {
-            Err(Error::Exhausted(base)) => base@ == parent && calls.len() == NUM_RETRIES && retry(calls.last().raw),
+            Err(Error::StagingNamesExhausted { parent: base }) =>
+                base@ == parent && calls.len() == NUM_RETRIES && retry(calls.last().raw),
             Ok(owner) => owner.path@ == calls.last().path && !owner.disable_cleanup && calls.last().raw == 0,
-            Err(Error::AtPath(cause,entry)) => entry@ == calls.last().path
-                && native_mkdir::result(calls.last().raw) == Err(cause) && !retry(calls.last().raw),
+            Err(Error::StagingPath { source,path }) => path@ == calls.last().path
+                && native_mkdir::result(calls.last().raw) == Err(source) && !retry(calls.last().raw),
+            _ => false,
         }
     }
 
     fn collision(error:&Error) -> (r:bool)
-        ensures r == (*error matches Error::AtPath(native_mkdir::Error::Os(n),_) && n == native_mkdir::EEXIST),
-    { matches!(error, Error::AtPath(native_mkdir::Error::Os(n),_) if *n == native_mkdir::EEXIST) }
+        ensures r == (*error matches Error::StagingPath { source: native_mkdir::Error::Os(n), .. } && n == native_mkdir::EEXIST),
+    { matches!(error, Error::StagingPath { source: native_mkdir::Error::Os(n), .. } if *n == native_mkdir::EEXIST) }
 
     fn in_use(error:&Error) -> (r:bool)
-        ensures r == (*error matches Error::AtPath(native_mkdir::Error::Os(n),_) && n == native_mkdir::EADDRINUSE),
-    { matches!(error, Error::AtPath(native_mkdir::Error::Os(n),_) if *n == native_mkdir::EADDRINUSE) }
+        ensures r == (*error matches Error::StagingPath { source: native_mkdir::Error::Os(n), .. } && n == native_mkdir::EADDRINUSE),
+    { matches!(error, Error::StagingPath { source: native_mkdir::Error::Os(n), .. } if *n == native_mkdir::EADDRINUSE) }
 
 }
 
@@ -186,7 +178,7 @@ fn tmpname(state: &mut u64, stem: &[u8], suffix: &[u8], count: usize) -> Vec<u8>
         &&& observation.request == native_mkdir::arguments(target.abi(),permissions.unwrap_or(0o777))
         &&& match r {
             Ok(owner) => raw == 0 && owner.path@ == path@ && owner.disable_cleanup == disable_cleanup,
-            Err(Error::AtPath(error,entry)) => native_mkdir::result(raw) == Err(error) && entry@ == path@,
+            Err(Error::StagingPath { source,path: entry }) => native_mkdir::result(raw) == Err(source) && entry@ == path@,
             _ => false,
         }
     }),)]
@@ -264,7 +256,7 @@ fn create_helper<I: Create>(
         }
         pinned!("reply.rs");
     }
-    Err(Error::Exhausted(copy_path(base)))
+    Err(Error::StagingNamesExhausted { parent: Ghost(base@) })
 }
 
 verus! {
@@ -304,7 +296,7 @@ pub(super) open spec fn cleanup_result<K>(path:Seq<u8>, attempt:NativeCleanup<K>
     -> Result<(),crate::native_artifact::Error> {
     match attempt.result {
         Ok((_,Ok(()))) => Ok(()),
-        Ok((_,Err(errno))) | Err(errno) => Err(crate::native_artifact::Error::StagingRemoval { errno, path:Ghost(path) }),
+        Ok((_,Err(errno))) | Err(errno) => Err(Error::StagingPath { source:native_mkdir::Error::Os(errno), path:Ghost(path) }),
     }
 }
 
@@ -417,60 +409,54 @@ fn directory_path(directory: &TempDir) -> &[u8] {
 }
 
 verus! {
-pub(super) type ReservedOutput<E> = Result<Reserved<Vec<u8>,TempDir>,PublicationError<ReservationIo<E>>>;
+pub(super) type ReservedOutput = Result<Reserved<Vec<u8>,TempDir>,PublicationError<Error>>;
 
-spec fn converted<E>(seen:Lookup<bool,i32>) -> Lookup<bool,ReservationIo<E>> {
+spec fn converted(seen:Lookup<bool,i32>) -> Lookup<bool,Error> {
     match seen {
         Lookup::Present(value) => Lookup::Present(value),
-        Lookup::Missing(errno) => Lookup::Missing(ReservationIo::Os(errno)),
-        Lookup::Failed(errno) => Lookup::Failed(ReservationIo::Os(errno)),
+        Lookup::Missing(errno) => Lookup::Missing(Error::Os(errno)),
+        Lookup::Failed(errno) => Lookup::Failed(Error::Os(errno)),
     }
 }
 
-fn inspect<E,I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Lookup<bool,ReservationIo<E>>)
+fn inspect<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Lookup<bool,Error>)
     ensures initially_examined(abi,path@,old(io).history(),final(io).history()),
         r == converted(initial_observation(path@,final(io).history())),
-        path@.contains(0) ==> r == Lookup::Failed(ReservationIo::Os(22)),
+        path@.contains(0) ==> r == Lookup::Failed(Error::Os(22)),
 {
     match initial(io,abi,path) {
         Lookup::Present(value) => Lookup::Present(value),
-        Lookup::Missing(errno) => Lookup::Missing(ReservationIo::Os(errno)),
-        Lookup::Failed(errno) => Lookup::Failed(ReservationIo::Os(errno)),
+        Lookup::Missing(errno) => Lookup::Missing(Error::Os(errno)),
+        Lookup::Failed(errno) => Lookup::Failed(Error::Os(errno)),
     }
 }
 
-fn resolve<W:WorkingDirectory>(io:&mut W,input:&[u8]) -> (r:Result<Vec<u8>,ReservationIo<W::Error>>)
+spec fn resolution_error(error:ResolveError<i32>) -> Error {
+    match error {
+        ResolveError::EmptyPath => Error::EmptyDestination,
+        ResolveError::CurrentDirectory(errno) => Error::Os(errno),
+    }
+}
+
+fn resolve<W:WorkingDirectory<Error=i32>>(io:&mut W,input:&[u8]) -> (r:Result<Vec<u8>,Error>)
     requires old(io).observations().len() == 0, !directory_spelling(input@),
-    ensures resolved_bytes(input@,final(io).observations()) == Some(match r {
-        Ok(path) => Ok(path@), Err(ReservationIo::Resolve(e)) => Err(e), _ => arbitrary(),
-    }),
+    ensures resolved_bytes(input@,final(io).observations()) matches Some(answer) &&
+        match answer {
+            Ok(path) => r matches Ok(absolute) && absolute@ == path,
+            Err(error) => r == Err(resolution_error(error)),
+        },
         cwd_effect(*old(io),*final(io)),
-        r matches Err(e) ==> e is Resolve,
         r matches Ok(path) ==> same_name(input@,path@),
 {
     match resolve_output(io,input) {
         Ok(path) => Ok(path),
-        Err(e) => Err(ReservationIo::Resolve(e)),
+        Err(ResolveError::EmptyPath) => Err(Error::EmptyDestination),
+        Err(ResolveError::CurrentDirectory(errno)) => Err(Error::Os(errno)),
     }
 }
 
-fn build<E,I:Create>(io:&mut I,parent:&[u8],stem:&[u8],mode:u32) -> (r:Result<TempDir,ReservationIo<E>>)
-    requires old(io).mkdirs().len() == 0, parent.len() > 0, parent@[0] == b'/',
-        component(stem@), !parent@.contains(0), !stem@.contains(0),
-    ensures created(final(io).mkdirs(),parent@,stem@,old(io).native_target(),mode,match r {
-        Ok(dir) => Ok(dir), Err(ReservationIo::Create(e)) => Err(e), _ => arbitrary(),
-    }), r matches Err(e) ==> e is Create,
-        r matches Ok(dir) ==> native_mkdir::at_latest(final(io))
-            && !dir.disable_cleanup && !dir.path@.contains(0) && child_named(dir.path@,parent@,stem@),
-{
-    match create(io,parent,stem,mode) {
-        Ok(owner) => Ok(owner),
-        Err(e) => Err(ReservationIo::Create(e)),
-    }
-}
-
-pub(super) closed spec fn reserved<E>(input:Seq<u8>, target:Target,
-    cwd:Seq<Result<Seq<u8>,E>>, stat:Seq<(StatCall,StatReply)>, attempts:Seq<Call>, r:ReservedOutput<E>,
+pub(super) closed spec fn reserved(input:Seq<u8>, target:Target,
+    cwd:Seq<Result<Seq<u8>,i32>>, stat:Seq<(StatCall,StatReply)>, attempts:Seq<Call>, r:ReservedOutput,
 ) -> bool {
     if directory_spelling(input) {
         cwd.len() == 0 && stat.len() == 0 && attempts.len() == 0 &&
@@ -478,7 +464,7 @@ pub(super) closed spec fn reserved<E>(input:Seq<u8>, target:Target,
     } else {
         match resolved_bytes(input,cwd) {
             Some(Err(e)) => stat.len() == 0 && attempts.len() == 0 &&
-                r == publication::io_result(ResolveDestination,Err(ReservationIo::Resolve(e))),
+                r == publication::io_result(ResolveDestination,Err(resolution_error(e))),
             Some(Ok(path)) => {
                 let (parent,name) = coordinates(path);
                 &&& same_name(input,path)
@@ -487,7 +473,7 @@ pub(super) closed spec fn reserved<E>(input:Seq<u8>, target:Target,
                     Err(e) => attempts.len() == 0 && r == Err(e),
                     Ok(mode) => match r {
                         Err(PublicationError::NotPublished(UnpublishedCause::Io(
-                            CreateStagingDirectory,ReservationIo::Create(e)))) =>
+                            CreateStagingDirectory,e))) =>
                             created(attempts,parent,chosen(name),target,0o700,Err(e)),
                         Ok(value) => {
                             let dir = value._directory;
@@ -506,8 +492,8 @@ pub(super) closed spec fn reserved<E>(input:Seq<u8>, target:Target,
     }
 }
 
-pub(super) proof fn reserved_paths<E>(
-    input:Seq<u8>,target:Target,cwd:Seq<Result<Seq<u8>,E>>,stat:Seq<(StatCall,StatReply)>,
+pub(super) proof fn reserved_paths(
+    input:Seq<u8>,target:Target,cwd:Seq<Result<Seq<u8>,i32>>,stat:Seq<(StatCall,StatReply)>,
     attempts:Seq<Call>,stage:Reserved<Vec<u8>,TempDir>,
 )
     requires reserved(input,target,cwd,stat,attempts,Ok(stage)),
@@ -518,8 +504,8 @@ pub(super) proof fn reserved_paths<E>(
     staged_coordinates(input,stage.destination@,stage._directory.path@,stage.staged@);
 }
 
-pub(super) proof fn reserved_binding<E,M:Create>(
-    input:Seq<u8>, target:Target, cwd:Seq<Result<Seq<u8>,E>>, stat:Seq<(StatCall,StatReply)>,
+pub(super) proof fn reserved_binding<M:Create>(
+    input:Seq<u8>, target:Target, cwd:Seq<Result<Seq<u8>,i32>>, stat:Seq<(StatCall,StatReply)>,
     io:&M, stage:Reserved<Vec<u8>,TempDir>,
 )
     requires reserved(input,target,cwd,stat,io.mkdirs(),Ok(stage)),
@@ -552,8 +538,8 @@ proof fn different(directory:Seq<u8>,path:Seq<u8>,parent:Seq<u8>,name:Seq<u8>)
     }
 }
 
-pub(super) fn reserve_native<W:WorkingDirectory,S:PathIo,M:Create>(cwd:&mut W,stat:&mut S,mkdir:&mut M,abi:Abi,input:&[u8])
-    -> (r:ReservedOutput<W::Error>)
+pub(super) fn reserve_native<W:WorkingDirectory<Error=i32>,S:PathIo,M:Create>(cwd:&mut W,stat:&mut S,mkdir:&mut M,abi:Abi,input:&[u8])
+    -> (r:ReservedOutput)
     requires old(cwd).observations().len() == 0, old(stat).history().len() == 0, old(mkdir).mkdirs().len() == 0,
         abi == old(mkdir).native_target().abi(),
     ensures reserved(input@,old(mkdir).native_target(),final(cwd).observations(),final(stat).history(),final(mkdir).mkdirs(),r),

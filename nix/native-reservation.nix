@@ -32,7 +32,7 @@ runCommand "native-publication-reservation" { } ''
       -e 's/fs.resolve(input)/resolve(cwd,input)/' \
       -e 's/destination.split()/split_output(destination.as_slice(),Ghost(input@))/' \
       -e 's/fs.lookup(\&destination)/inspect(stat,abi,destination.as_slice())/' \
-      -e 's/fs.create(/build(mkdir, /' \
+      -e 's/fs.create(/create(mkdir, /' \
       -e 's/R::directory_path(\&directory)/directory_path(\&directory)/' \
       -e '/fixed_dots(stem@,child);/a\        different(directory.path@,destination@,parent@,basename@);' \
       -e 's/R::owned(directory)/directory.path@/g;s/R::from_bytes(staged)/staged/'
@@ -60,7 +60,7 @@ runCommand "native-publication-reservation" { } ''
   grep -Fxq '                    err: e,' src/error.rs
   take '471p;480p' src/dir/mod.rs | sed \
     -e 's/let result = remove_dir_all(self.path()).with_err_path(|| self.path());/let (io,raw,receipt) = remove_staged(io,target,self.path());/' \
-    -e 's/^        result$/        let result = match raw { Ok(()) => Ok(()), Err(errno) => Err(crate::native_artifact::Error::StagingRemoval { errno, path:verus_exec_expr!(Ghost(self.path@)) }) };\n        (io,result,receipt)/' \
+    -e 's/^        result$/        let result = match raw { Ok(()) => Ok(()), Err(errno) => Err(Error::StagingPath { source:native_mkdir::Error::Os(errno), path:verus_exec_expr!(Ghost(self.path@)) }) };\n        (io,result,receipt)/' \
     > "$out/owner-close.rs"
   grep -Fq '(io,result,receipt)' "$out/owner-close.rs"
 
@@ -102,7 +102,7 @@ runCommand "native-publication-reservation" { } ''
     echo 'match raw {'
     sed -n '22,25p' src/dir/imp/unix.rs | sed -e 's/\.map(|_| TempDir {/Ok(()) => Ok(TempDir {/' \
       -e 's/path.into_boxed_path()/path/' -e 's/})$/}),/'
-    sed -n '21p' src/dir/imp/unix.rs | sed 's/\.with_err_path(|| \&path)/Err(error) => Err(Error::AtPath(error, path)),/'
+    sed -n '21p' src/dir/imp/unix.rs | sed 's/\.with_err_path(|| \&path)/Err(source) => Err(Error::StagingPath { source, path:verus_exec_expr!(Ghost(path@)) }),/'
     echo '} }'
   } > "$out/mkdir.rs"
   grep -Fxq '            io::Error::new(' src/error.rs

@@ -19,6 +19,7 @@ verus! {
 pub(super) const EEXIST:i32 = pinned!("mkdir-eexist.rs");
 pub(super) const EADDRINUSE:i32 = pinned!("mkdir-eaddrinuse.rs");
 
+#[derive(Clone, Copy)]
 pub(super) enum Error {
     InvalidPath,
     Os(i32),

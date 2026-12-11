@@ -17,7 +17,7 @@ use crate::{
     native_named_entry::CurrentRoot as PathStatus,
     native_path_status::History as StatusHistory,
     native_reservation::{
-        Create, NativeCleanup, ReservationIo, TempDir, cleaned, cleanup_result, cleanup_retains,
+        Create, NativeCleanup, TempDir, cleaned, cleanup_result, cleanup_retains,
         reserve_native, reserved, reserved_binding, reserved_paths,
     },
     path_coordinates::{WorkingDirectory, cwd_effect},
@@ -69,7 +69,7 @@ fn retire_native<I:PathStatus>(
 
 fn new<K:CwdKernel,S:PathIo,M:Create<MkdirScope=CoordinateScope>+Branch>(
     cwd:&mut Cwd<K>,stat:&mut S,mkdir:&mut M,abi:Abi,destination:&[u8],
-) -> (r:Result<Pending<Vec<u8>>,PublicationError<ReservationIo<i32>>>)
+) -> (r:Result<Pending<Vec<u8>>,PublicationError<Error>>)
     requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0,
         old(mkdir).mkdirs().len() == 0,
         K::libc() == old(mkdir).native_target(), abi == old(mkdir).native_target().abi(),
@@ -433,7 +433,7 @@ spec fn prepared_builder<K,S,M,B,C,W>(
 
 fn reserve_and_build<K,S,M,B,C,W>(
     cwd:&mut Cwd<K>, stat:&mut S, mut actor:M, target:crate::native_fcntl::Target, input:&[u8], command:B,
-) -> (r:(M,Result<Built<M,C,W>,PublicationError<ReservationIo<i32>>>))
+) -> (r:(M,Result<Built<M,C,W>,PublicationError<Error>>))
     where K:CwdKernel, S:PathIo, M:BuilderWorld<MkdirScope=CoordinateScope>+PathStatus,
         B:FnOnce(&Vec<u8>)->Result<C,Error>,
     requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0, actor.mkdirs().len() == 0,
