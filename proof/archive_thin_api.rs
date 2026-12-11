@@ -4,41 +4,40 @@ use crate::index::{Indexed, Table, TableIo as _};
 use crate::thin::pinned_object as object;
 use crate::{header, index, layout, thin};
 use std::collections::HashSet;
+#[path = "archive_hash.rs"]
+mod keys;
+use keys::{Buckets, Key};
 use vstd::{prelude::*, std_specs::hash};
 
 verus! {
 
-type Key = [u8;16];
+enum Error<E,F,L> { Read(E), Reserve(F), KeyReserve(keys::Failure<L>), Malformed }
 
-enum Error<E,F> { Read(E), Reserve(F), Malformed }
-
-fn size_error<E,F>(_:core::num::TryFromIntError) -> (r:Error<E,F>)
+fn size_error<E,F,L>(_:core::num::TryFromIntError) -> (r:Error<E,F,L>)
     ensures r == Error::Malformed,
 { Error::Malformed }
 
-fn read_error<E,F>(error:E) -> (r:Error<E,F>)
+fn read_error<E,F,L>(error:E) -> (r:Error<E,F,L>)
     ensures r == Error::Read(error),
 { Error::Read(error) }
 
-fn reserve_error<E,F>(error:F) -> (r:Error<E,F>)
+fn reserve_error<E,F,L>(error:F) -> (r:Error<E,F,L>)
     ensures r == Error::Reserve(error),
 { Error::Reserve(error) }
 
-// These are the return-value contracts of the allocator leaves. Reservations
-// preserve values and do not allocate on the later insert/push/resize they admit.
-trait Allocation {
+fn key_reserve_error<E,F,L>(error:keys::Failure<L>) -> (r:Error<E,F,L>)
+    ensures r == Error::KeyReserve(error),
+{ Error::KeyReserve(error) }
+
+// Vector allocation preserves initialized values and admits the following resize or push.
+trait Allocation: Buckets {
     type Failure;
     spec fn vector_room<T>(&self, data:&Vec<T>) -> nat;
-    spec fn key_room(&self, data:&HashSet<Key>) -> nat;
     spec fn available(&self) -> bool;
     fn vector<T>(&self, data:&mut Vec<T>, additional:usize, exact:bool)
         -> (r:Result<(),Self::Failure>)
         ensures final(data)@ == old(data)@, self.available() ==> r is Ok,
             r is Ok ==> self.vector_room(final(data)) >= additional;
-    fn keys(&self, data:&mut HashSet<Key>, additional:usize) -> (r:Result<(),Self::Failure>)
-        ensures final(data)@ == old(data)@, self.available() ==> r is Ok,
-            hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data)),
-            r is Ok ==> self.key_room(final(data)) >= additional;
     fn resize(&self, data:&mut Vec<u8>, count:usize, byte:u8)
         requires old(data).len() == 0, count <= self.vector_room(old(data)),
         ensures final(data)@ == Seq::new(count as nat, |_| byte);
@@ -63,7 +62,7 @@ struct Thin<R,A:Allocation,E> {
     states:Ghost<ISet<R>>,
     snapshot:Ghost<Seq<u8>>,
     reliable:Ghost<bool>,
-    observed:Ghost<Seq<index::Read<Error<E,A::Failure>>>>,
+    observed:Ghost<Seq<index::Read<Error<E,A::Failure,A::Layout>>>>,
 }
 
 impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
@@ -97,7 +96,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
         result
     }
 
-    fn read_table(&mut self, start:u64, size:u64) -> (r:Result<Vec<u8>,Error<E,A::Failure>>)
+    fn read_table(&mut self, start:u64, size:u64) -> (r:Result<Vec<u8>,Error<E,A::Failure,A::Layout>>)
         requires old(self).ready(), 8 <= start,
         ensures final(self).ready(), final(self).image() == old(self).image(),
             match r {
@@ -109,7 +108,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
             old(self).resources_available() && size <= usize::MAX && start as int + size <= old(self).image().len() ==> r is Ok,
     { native!("table") }
 
-    fn visit<V:FnMut(&[u8])>(&mut self, visit:&mut V) -> (r:Result<(),Error<E,A::Failure>>)
+    fn visit<V:FnMut(&[u8])>(&mut self, visit:&mut V) -> (r:Result<(),Error<E,A::Failure,A::Layout>>)
         requires old(self).archive.size >= 8, hash::obeys_key_model::<Key>(),
             old(self).archive.thin ==> old(self).ready() && old(self).image().take(8) == THIN_MAGIC@,
             forall|cb:&mut V,name:&[u8]| #[trigger] cb.requires((name,)),
@@ -129,7 +128,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
 }
 
 impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> index::TableIo for Thin<R,A,E> {
-    type Error = Error<E,A::Failure>;
+    type Error = Error<E,A::Failure,A::Layout>;
 
     closed spec fn image(&self) -> Seq<u8> { self.snapshot@ }
     #[verifier::prophetic]
@@ -138,7 +137,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> index::TableIo for Thi
         &&& self.states@.contains(self.archive.read)
         &&& stable(self.states@,self.image(),self.reliable@)
     }
-    closed spec fn resources_available(&self) -> bool { self.reliable@ && self.alloc.available() }
+    closed spec fn resources_available(&self) -> bool { self.reliable@ && self.alloc.available() && self.alloc.layouts_and_memory_available() }
     closed spec fn history(&self) -> Seq<index::Read<Self::Error>> { self.observed@ }
 
     fn read(&mut self, start:u64, len:u64) -> (r:Result<Vec<u8>,Self::Error>) {
@@ -161,7 +160,6 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> thin::Source for Thin<
     type Object<'a> = object::Parsed<'a>;
     closed spec fn thin_magic() -> Seq<u8> { THIN_MAGIC@ }
     closed spec fn malformed_error() -> Self::Error { Error::Malformed }
-    closed spec fn key_room(&self, set:&HashSet<Key>) -> nat { self.alloc.key_room(set) }
     closed spec fn header_room(&self, vec:&Vec<Indexed>) -> nat { self.alloc.vector_room(vec) }
 
     closed spec fn candidates(image:Seq<u8>, size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> spec_fn(u64)->Option<Seq<u8>> {
@@ -175,8 +173,8 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> thin::Source for Thin<
         native!("parse")
     }
 
-    fn reserve_key(&self, seen:&mut HashSet<Key>) -> (r:Result<(),Self::Error>) {
-        native!("reserve_key")
+    fn remember(&self, seen:&mut HashSet<Key>, key:Key) -> (r:Result<bool,Self::Error>) {
+        native!("remember")
     }
 
     fn reserve(&self, headers:&mut Vec<Indexed>) -> (r:Result<(),Self::Error>) {

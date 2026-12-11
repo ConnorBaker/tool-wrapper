@@ -162,7 +162,6 @@ proof_trait! {
             spec fn thin_magic() -> Seq<u8>;
             spec fn malformed_error() -> Self::Error;
             spec fn candidates(image:Seq<u8>, size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> spec_fn(u64) -> Option<Seq<u8>>;
-            spec fn key_room(&self, set:&HashSet<[u8;16]>) -> nat;
             spec fn header_room(&self, vec:&Vec<Indexed>) -> nat;
             spec fn object_accepts(image:Seq<u8>, size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> bool;
         }
@@ -174,10 +173,14 @@ proof_trait! {
             ensures r.is_some() == Self::object_accepts(self.image(),size,headers@,table.start,table.bytes@),
                 r matches Some(obj) ==> obj.candidates() == Self::candidates(self.image(),size,headers@,table.start,table.bytes@),
         }
-        fn reserve_key(&self, seen:&mut HashSet<[u8;16]>) -> (r:Result<(),Self::Error>) {
-            ensures final(seen)@ == old(seen)@, hash::hash_set_wf(old(seen)) ==> hash::hash_set_wf(final(seen)),
-                r is Ok ==> self.key_room(final(seen)) >= 1,
-                self.resources_available() ==> r is Ok,
+        fn remember(&self, seen:&mut HashSet<[u8;16]>, key:[u8;16]) -> (r:Result<bool,Self::Error>) {
+            requires hash::hash_set_wf(old(seen)), hash::obeys_key_model::<[u8;16]>(),
+            ensures hash::hash_set_wf(final(seen)), self.resources_available() ==> r is Ok,
+                match r {
+                    Ok(fresh) => final(seen)@ == old(seen)@.insert(key) && fresh == !old(seen)@.contains(key)
+                        && forall|k:[u8;16]| k@ == key@ ==> #[trigger] final(seen)@.contains(k),
+                    Err(_) => *final(seen) == *old(seen),
+                },
         }
         fn read_header(&mut self, offset:u64) -> (r:Result<Raw,Self::Error>) {
             requires old(self).ready(), 8 <= offset, offset as int + header::LENGTH <= old(self).image().len(),
@@ -377,12 +380,7 @@ pub(super) fn collect<S: Source>(
             Kind::Reference | Kind::Ordinary => {
                 let mut key = [0; 16];
                 key.copy_from_slice(field);
-                io.reserve_key(&mut seen)?;
-                proof! { assert(io.key_room(&seen) >= 1); }
-                proof_decl! { let ghost prior = seen; }
-                let fresh = seen.insert(key);
-                proof! { witness::inserted(&prior,&seen,key,fresh); }
-                fresh
+                io.remember(&mut seen, key)?
             }
         };
         if headers.len() < PROBE_HEADERS || visit {

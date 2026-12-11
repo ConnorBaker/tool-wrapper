@@ -1,4 +1,8 @@
-{ runCommand, rustPlatform }:
+{
+  runCommand,
+  rustPlatform,
+  staticRustLibSrc,
+}:
 runCommand "tool-wrapper-archive-api-source" { } ''
     src=${../src/archive.rs}
     grep -Fxq '    assert!(header::LENGTH == size_of::<Header>() && align_of::<Header>() == 1);' "$src"
@@ -24,8 +28,8 @@ runCommand "tool-wrapper-archive-api-source" { } ''
           s/bytes.resize(\(.*\), \(.*\))/self.alloc.resize(\&mut bytes, \1, \2)/;
           s/(self.read)(\(.*\), \&mut bytes)/self.table_bytes(\1, \&mut bytes).map_err(read_error)/;
           /Ok(bytes)/i\        proof! { if size == 0 { assert(self.image().subrange(start as int,start as int) =~= bytes@); } }' > "$out/table.rs"
-    body '^    fn reserve_key[(]' |
-      sed 's/seen.try_reserve(\(.*\)).map_err(io::Error::other)/self.alloc.keys(seen, \1).map_err(reserve_error)/' > "$out/reserve_key.rs"
+    body '^    fn remember[(]' |
+      sed 's/seen.try_reserve(\(.*\)).map_err(io::Error::other)/keys::try_reserve(\&self.alloc, seen, \1).map_err(key_reserve_error)/;s/seen.insert(\(.*\))/keys::insert_reserved(\&self.alloc, seen, \1)/' > "$out/remember.rs"
     body '^    fn reserve[(]' |
       sed 's/headers.try_reserve(\(.*\)).map_err(io::Error::other)/self.alloc.vector(headers, \1, false).map_err(reserve_error)/' > "$out/reserve.rs"
     body '^    fn malformed[(]&self' |
@@ -38,6 +42,11 @@ runCommand "tool-wrapper-archive-api-source" { } ''
 
     body '^    pub const fn date[(]' |
       sed 's/header::date(self.fields).trim_ascii()/trim_ascii(header::date(self.fields))/' > "$out/date.rs"
+    bash ${./archive-hash.sh} ${rustPlatform.rustLibSrc} "$out"
+    mkdir -p static
+    bash ${./archive-hash.sh} ${staticRustLibSrc} "$PWD/static"
+    for fragment in static/*.rs; do cmp "$fragment" "$out/$(basename "$fragment")"; done
+
     core=${rustPlatform.rustLibSrc}/core/src
     sha256sum --check <<EOF
   f34e8785b3bcfee8f9e8bc2139f7ab32f708ce0b02c72ded773b13f095212875  $core/slice/ascii.rs

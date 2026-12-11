@@ -473,6 +473,12 @@ A visit requests each physical header at the cursor left by the previous
 header. After a complete scan with selected entries, it requests the exact
 nonempty name-table interval once if its buffer is admitted. A reservation
 or range failure before the table call leaves just the earlier reader calls.
+An ordinary or reference header reserves one more key before deduplication.
+This includes repeated keys. A refusal leaves the already read header prefix
+and calls no path visitor. On success the insertion needs no further growth
+and selects the header exactly when its full 16-byte field is new. Returning
+key reservation errors retain the capacity overflow or allocation cause as an
+`Other` I/O error. Allocating the boxed cause can abort.
 Header and table callbacks receive zero-initialized destination slices.
 The table interval lies inside its padded physical member. When the reader
 and reservations succeed and the image fits the address width, a failing

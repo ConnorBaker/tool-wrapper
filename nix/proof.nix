@@ -260,7 +260,9 @@ let
   '';
   memchrSearch = pkgs.callPackage ./memchr-search.nix { inherit vendor; };
   nativeArtifactMutation = pkgs.callPackage ./artifact-mutation.nix { inherit vendor; };
-  archiveApi = pkgs.callPackage ./archive-api.nix { };
+  archiveApi = pkgs.callPackage ./archive-api.nix {
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   archiveMetadata = pkgs.callPackage ./archive-metadata.nix { inherit vendor; };
   nativeElfEditor = pkgs.callPackage ./elf-editor.nix { };
   nativeArtifactRead = pkgs.callPackage ./artifact-read.nix { inherit vendor; };

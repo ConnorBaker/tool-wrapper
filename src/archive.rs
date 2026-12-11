@@ -145,8 +145,9 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
         .ok()
     }
 
-    fn reserve_key(&self, seen: &mut HashSet<[u8; 16]>) -> io::Result<()> {
-        seen.try_reserve(1).map_err(io::Error::other)
+    fn remember(&self, seen: &mut HashSet<[u8; 16]>, key: [u8; 16]) -> io::Result<bool> {
+        seen.try_reserve(1).map_err(io::Error::other)?;
+        Ok(seen.insert(key))
     }
 
     fn read_header(&mut self, offset: u64) -> io::Result<header::Raw> {
