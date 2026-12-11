@@ -395,6 +395,7 @@ fn supervised_child_command<
 ) -> (end: Result<Ghost<(C,native_pipes::Command,Seq<supervised_command::Effect>)>,ChildEnd>)
     requires child_setup::admissible(child_setup::Inputs { command: &command, config },&directory,old(group)),
         fork@ == command.fork_fields(),
+        crate::execvp::live_arguments(program@,crate::execvp::argv_words(argv)),
         command.hooks@.len() > 0,
         native_parent::owns_prefix(&command,directory.table().remove(output as u32)),
         command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),

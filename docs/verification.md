@@ -878,8 +878,8 @@ makes the lock-protected snapshot and inherited fork view coherent.
 The child prefix uses the named descriptor, credential, session and
 signal effects. Linux resolves `chdir` from the child's root and cwd and
 returns its error when it fails. The libc `execvp` call uses the actual cwd,
-program, argv and `environ` at dispatch. The libc lookup refinement below checks how the pinned libraries turn
-these operands into ordered kernel attempts. Hook effects, premature termination,
+program, argv and `environ` at dispatch. The libc lookup refinement below
+checks how the pinned libraries turn these operands into ordered kernel attempts. Hook effects, premature termination,
 kernel progress and the failure channel's progress remain in the
 lifecycle boundary. The fixture distinguishes environment application
 before hooks, discarded environment order, and execution after cwd or
@@ -899,9 +899,16 @@ and per-thread stack allocation cutoff. Advancing past the colon when
 skipping an oversized GNU field fails the candidate-position proof.
 Live C storage, stable cwd and environment through lookup, thread-local
 errno, compiler and ABI behavior, and Linux request effects remain
-premises. The lookup proof finishes at the kernel transfer or exact
-returning errno. Composing its raw calls with the supervised descriptor
-and installed-image receipt remains an integration obligation.
+premises. The source-linked Rust child dispatcher calls the verified
+lookup on its current environment, cwd and ready table. The high-level
+launch event derives its installed image from the successful raw call,
+including the shell arguments when GNU has used its fallback. The raw
+execution receipt carries the submitted pathname, arguments and environment,
+the surviving descriptors, the post-exec SIGPIPE disposition and the
+same process, directory and blocked signals. Interpretation by a
+kernel-selected script or binary loader is under the Linux image
+contract. Substituting an empty argument vector in the extracted Rust
+call violates the launch event's argument law.
 [Lookup refinement](../proof/execvp.rs) · [Pinned source](../nix/execvp.py)
 
 The supervised entry registers its own child hook on the command it

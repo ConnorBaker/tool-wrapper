@@ -72,7 +72,7 @@ sed -i 's/Some(self.ordered)/Some(self.capture::<M>())/' "$out/supervised-captur
 
 reader=sys/process/unix/unix.rs
 block '413,414p' | sed \
-  -e 's/libc::execvp(self.get_program_cstr().as_ptr(), self.get_argv().as_ptr());/let reply = io.exec(program, argv);/' \
+  -e 's/libc::execvp(self.get_program_cstr().as_ptr(), self.get_argv().as_ptr());/let reply = exec(io,program,argv);/' \
   -e 's/Err(io::Error::last_os_error())/reply/' > "$out/supervised-exec.rs"
 
 reader=sys/env/unix.rs

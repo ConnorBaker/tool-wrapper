@@ -1617,9 +1617,12 @@ ABI, a stable environment cell and its storage throughout lookup, and
 the named effects of Linux `execve`. A returning `execve` attempt
 supplies precisely its saved error. Successful replacement transfers
 the current cwd, selected arguments and environment under the Linux
-loader, descriptor, and signal contracts. Permissions, format
-recognition, mount and namespace resolution, and errors after irreversible
-teardown belong to Linux. Lookup can reach a terminal outcome if each
+loader, descriptor, and signal contracts. A transfer receipt records
+the pathname, arguments and environment submitted to the successful
+kernel call. Linux supplies any interpreter's initial state, including
+its script-specific argument projection. Permissions, format recognition,
+mount and namespace resolution, and errors after irreversible teardown
+belong to Linux. Lookup can reach a terminal outcome if each
 attempt returns or transfers, the necessary internal storage is live,
 and the environment observation makes progress.
 

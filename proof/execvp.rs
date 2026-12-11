@@ -1,4 +1,9 @@
 //! The pinned libc searches one caller context and only transfers through execve.
+use crate::inheritance::after_exec;
+use crate::native_invocation::{
+    Image, InstalledImage, ProcessContext,
+    libc::{SIG_DFL, SIG_IGN},
+};
 use crate::public_values::environment;
 use vstd::{prelude::*, slice::slice_subrange};
 
@@ -31,7 +36,8 @@ const PATH_MAX: usize = 4096;
 pub(super) enum Abi { Gnu, Musl }
 
 pub(super) struct Context {
-    pub(super) directory: usize,
+    pub(super) process: ProcessContext,
+    pub(super) ready: Image,
     pub(super) envp: usize,
     pub(super) environment: Words,
 }
@@ -43,7 +49,28 @@ pub(super) struct Call {
     pub(super) path: Bytes,
     pub(super) args: Words,
     pub(super) context: Context,
-    pub(super) reply: Reply,
+    pub(super) result: Result<InstalledImage, i32>,
+}
+
+impl Call {
+    pub(super) open spec fn reply(self) -> Reply {
+        match self.result { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+
+    pub(super) open spec fn image_agrees(self) -> bool {
+        match self.result {
+            Err(_) => true,
+            Ok(image) => {
+                &&& image.0 == self.path
+                &&& image.1.map_values(|word: Vec<u8>| word@) == self.args
+                &&& image.2.map_values(|word: Vec<u8>| word@) == self.context.environment
+                &&& image.4 == if self.context.ready.1 == SIG_IGN { SIG_IGN } else { SIG_DFL }
+                &&& image.5 == self.context.process
+                &&& forall|fd: u32| #[trigger] after_exec(fd,self.context.ready.0)
+                    == if image.3.contains_key(fd) { Some(image.3[fd]) } else { None }
+            },
+        }
+    }
 }
 
 pub(super) enum ArgumentArray<'a> {
@@ -73,14 +100,22 @@ impl ArgumentArray<'_> {
 }
 
 pub(super) trait Linux {
+    type Frame;
+    spec fn exec_frame(&self) -> Self::Frame;
     spec fn exec_context(&self) -> Context;
     spec fn exec_calls(&self) -> Seq<Call>;
     // A successful transfer is a terminal abstract outcome. On a return
     // Linux preserves this context and sets the caller's errno to the reply.
     fn execve(&mut self, path: &[u8], args: ArgumentArray<'_>) -> (r: Reply)
         ensures final(self).exec_context() == old(self).exec_context(),
-            final(self).exec_calls() == old(self).exec_calls().push(
-                Call { origin: args.origin(), path: path@, args: args.bytes(), context: old(self).exec_context(), reply: r });
+            final(self).exec_frame() == old(self).exec_frame(), ({
+            let call = final(self).exec_calls().last();
+            &&& final(self).exec_calls() == old(self).exec_calls().push(call)
+            &&& call.origin == args.origin()
+            &&& call.path == path@ && call.args == args.bytes()
+            &&& call.context == old(self).exec_context()
+            &&& call.reply() == r && call.image_agrees()
+        });
 }
 
 spec fn colon_at(path: Bytes, p: int, z: int) -> bool {
@@ -248,24 +283,25 @@ spec fn trial(
     abi: Abi, file: Bytes, words: Words, context: Context, calls: Seq<Call>, result: Reply,
 ) -> bool {
     &&& calls.len() > 0
-    &&& calls[0].origin == Origin::Command
+    &&& calls[0].origin == Origin::Command && calls[0].image_agrees()
     &&& direct(calls[0],file,words,context)
-    &&& if abi is Gnu && calls[0].reply == Err(ENOEXEC) {
+    &&& if abi is Gnu && calls[0].reply() == Err(ENOEXEC) {
         if words.len() >= i32::MAX {
             calls.len() == 1 && result == Err(E2BIG)
         } else {
             calls.len() == 2
-            && calls[1].origin == Origin::Shell
+            && calls[1].origin == Origin::Shell && calls[1].image_agrees()
             && direct(calls[1],b"/bin/sh"@,seq![b"/bin/sh"@,file] + remaining_args(words),context)
-            && result == calls[1].reply
+            && result == calls[1].reply()
         }
     } else {
-        calls.len() == 1 && result == calls[0].reply
+        calls.len() == 1 && result == calls[0].reply()
     }
 }
 
 fn run_trial<K: Linux>(io: &mut K,abi: Abi,file: &[u8],argv: &[Vec<u8>]) -> (r: Reply)
     ensures final(io).exec_context() == old(io).exec_context(),
+        final(io).exec_frame() == old(io).exec_frame(),
         old(io).exec_calls().is_prefix_of(final(io).exec_calls()),
         trial(abi,file@,argv_words(argv),old(io).exec_context(),
             final(io).exec_calls().skip(old(io).exec_calls().len() as int),r),
@@ -276,7 +312,8 @@ fn run_trial<K: Linux>(io: &mut K,abi: Abi,file: &[u8],argv: &[Vec<u8>]) -> (r: 
     let ghost original = io.exec_calls().last();
     proof {
         assert(argv_words(argv).len() == argv.len());
-        assert(original == (Call { origin: Origin::Command, path: file@, args: argv_words(argv), context, reply: r }));
+        assert(original.origin is Command && direct(original,file@,argv_words(argv),context));
+        assert(original.reply() == r && original.image_agrees());
         assert(io.exec_calls().skip(entry.len() as int) =~= seq![original]);
     }
     if matches!(abi, Abi::Gnu) && r == Err(ENOEXEC) {
@@ -287,8 +324,9 @@ fn run_trial<K: Linux>(io: &mut K,abi: Abi,file: &[u8],argv: &[Vec<u8>]) -> (r: 
         let shell = io.execve(b"/bin/sh",ArgumentArray::Script(file,argv));
         proof {
             let last = io.exec_calls().last();
-            assert(last == (Call { origin: Origin::Shell, path: b"/bin/sh"@, args: seq![b"/bin/sh"@,file@] +
-                remaining_args(argv_words(argv)), context, reply: shell }));
+            assert(last.origin is Shell && direct(last,b"/bin/sh"@,
+                seq![b"/bin/sh"@,file@] + remaining_args(argv_words(argv)),context));
+            assert(last.reply() == shell && last.image_agrees());
             assert(io.exec_calls().skip(entry.len() as int) =~= seq![original,last]);
             assert(trial(abi,file@,argv_words(argv),context,io.exec_calls().skip(entry.len() as int),shell));
         }
@@ -471,6 +509,7 @@ fn visit_one<K: Linux>(
     requires p <= path.len(), bound == buffer_path_len(path@), file.len() <= NAME_MAX,
     ensures
         final(io).exec_context() == old(io).exec_context(),
+        final(io).exec_frame() == old(io).exec_frame(),
         old(io).exec_calls().is_prefix_of(final(io).exec_calls()),
         math_index(out.0) == position(abi,path@,file@,p as int).next,
         out.0 matches Some(n) ==> p < n <= path.len(),
@@ -494,6 +533,7 @@ fn search<K: Linux>(
 ) -> (r: Reply)
     requires file.len() <= NAME_MAX, bound == buffer_path_len(path@),
     ensures final(io).exec_context() == old(io).exec_context(),
+        final(io).exec_frame() == old(io).exec_frame(),
         old(io).exec_calls().is_prefix_of(final(io).exec_calls()),
         search_report(abi,path@,file@,argv_words(argv),old(io).exec_context(),
             final(io).exec_calls().skip(old(io).exec_calls().len() as int),initial,r),
@@ -512,6 +552,7 @@ fn search<K: Linux>(
     while cursor.is_some()
         invariant
             io.exec_context() == context, context == old(io).exec_context(),
+            io.exec_frame() == old(io).exec_frame(),
             base == old(io).exec_calls(), base.is_prefix_of(io.exec_calls()),
             visits(abi,path@,file@,argv_words(argv),context,steps,io.exec_calls().skip(base.len() as int)),
             covered(steps,io.exec_calls().skip(base.len() as int)),
@@ -611,6 +652,7 @@ pub(super) fn execvp<K: Linux>(
     io: &mut K,abi: Abi,path: Option<&[u8]>,file: &[u8],argv: &[Vec<u8>],cutoff: usize,incoming: i32,
 ) -> (r: Reply)
     ensures final(io).exec_context() == old(io).exec_context(),
+        final(io).exec_frame() == old(io).exec_frame(),
         old(io).exec_calls().is_prefix_of(final(io).exec_calls()),
         lookup_report(abi,match path { Some(raw) => Some(raw@), None => None },
             file@,argv_words(argv),old(io).exec_context(),cutoff,incoming,
@@ -665,6 +707,7 @@ pub(super) fn from_environ<K: Linux>(
 ) -> (r: Reply)
     requires raw_context(rows,old(io).exec_context()), live_arguments(file@,argv_words(argv)),
     ensures final(io).exec_context() == old(io).exec_context(),
+        final(io).exec_frame() == old(io).exec_frame(),
         old(io).exec_calls().is_prefix_of(final(io).exec_calls()),
         lookup_report(abi,environment::lookup(raw_rows(rows),b"PATH"@),
             file@,argv_words(argv),old(io).exec_context(),stack_limit(stackblock_bytes),incoming,
@@ -692,13 +735,14 @@ pub(super) proof fn transferred(
 )
     requires lookup_report(abi,path,file,argv,context,cutoff,incoming,calls,Ok(())),
     ensures
-        calls.len() > 0, calls.last().reply == Ok(()), calls.last().context == context,
+        calls.len() > 0, calls.last().result is Ok, calls.last().context == context,
+        calls.last().image_agrees(),
         match calls.last().origin {
             Origin::Command => calls.last().args == argv,
             Origin::Shell => abi is Gnu && calls.len() >= 2
                 && calls.last().path == b"/bin/sh"@
                 && calls.last().args == seq![b"/bin/sh"@, calls[calls.len() - 2].path] + remaining_args(argv)
-                && calls[calls.len() - 2].reply == Err(ENOEXEC),
+                && calls[calls.len() - 2].reply() == Err(ENOEXEC),
         },
 {
     if file.contains(b'/') {
@@ -731,4 +775,82 @@ pub(super) proof fn transferred(
         }
     }
 }
+
+pub(super) struct Source {
+    pub(super) abi: Abi,
+    pub(super) path: Option<Vec<u8>>,
+    pub(super) stackblock_bytes: usize,
+    pub(super) errno: i32,
+}
+
+impl Source {
+    pub(super) open spec fn observed_path(&self) -> Option<Bytes> {
+        match self.path { Some(path) => Some(path@), None => None }
+    }
+
+    pub(super) open spec fn live(&self, context: Context) -> bool {
+        let rows = if context.envp == 0 { None } else {
+            Some(context.environment.map_values(|row: Bytes| row.push(0)))
+        };
+        self.observed_path() == environment::lookup(rows,b"PATH"@)
+    }
+
+    pub(super) open spec fn report(
+        &self,file: Bytes,argv: Words,context: Context,calls: Seq<Call>,result: Reply,
+    ) -> bool {
+        lookup_report(self.abi,self.observed_path(),
+            file,argv,context,stack_limit(self.stackblock_bytes),self.errno,calls,result)
+    }
+}
+
+pub(super) fn dispatch<K: Linux>(
+    io: &mut K,source: &Source,file: &[u8],argv: &[Vec<u8>],
+) -> (r: (Reply,Ghost<Result<InstalledImage,i32>>))
+    requires source.live(old(io).exec_context()),live_arguments(file@,argv_words(argv)),
+    ensures
+        final(io).exec_context() == old(io).exec_context(),
+        final(io).exec_frame() == old(io).exec_frame(),
+        old(io).exec_calls().is_prefix_of(final(io).exec_calls()),
+        ({
+            let calls = final(io).exec_calls().skip(old(io).exec_calls().len() as int);
+            &&& source.report(file@,argv_words(argv),old(io).exec_context(),calls,r.0)
+            &&& match r.0 {
+                Err(e) => r.1@ == Err(e),
+                Ok(()) => calls.len() > 0 && r.1@ == calls.last().result
+                    && calls.last().image_agrees() && calls.last().context == old(io).exec_context()
+                    && r.1@ is Ok,
+            }
+        }),
+{
+    let path = match &source.path {
+        Some(path) => {
+            let bytes = path.as_slice();
+            proof { assert(source.observed_path() == Some(bytes@)); }
+            Some(bytes)
+        },
+        None => None,
+    };
+    proof { assert(source.observed_path() == match path { Some(bytes) => Some(bytes@), None => None }); }
+    let cutoff = allocation_cutoff(source.stackblock_bytes);
+    let ghost initial = io.exec_calls();
+    let ghost context = io.exec_context();
+    let reply = execvp(io,source.abi,path,file,argv,cutoff,source.errno);
+    let ghost calls = io.exec_calls().skip(initial.len() as int);
+    proof {
+        assert(source.report(file@,argv_words(argv),context,calls,reply));
+        if let Ok(unit) = reply {
+            assert(unit == ());
+            assert(reply == Ok(()));
+            assert(lookup_report(source.abi,source.observed_path(),file@,argv_words(argv),context,
+                stack_limit(source.stackblock_bytes),source.errno,calls,Ok(())));
+            transferred(source.abi,source.observed_path(),file@,argv_words(argv),context,
+                stack_limit(source.stackblock_bytes),source.errno,calls);
+        }
+    }
+    let ghost outcome = match reply {
+        Err(e) => Err(e), Ok(()) => calls.last().result,
+    };
+    (reply,Ghost(outcome))
+}
+
 }

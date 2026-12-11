@@ -153,6 +153,7 @@ pub(super) fn do_exec<
     ids: &mut I, group: &mut G, pipe: &mut P,
 ) -> (r: Result<(),i32>)
     requires admissible(input,old(child),old(group)), tail.command == input.command,
+        crate::execvp::live_arguments(tail.program@,crate::execvp::argv_words(tail.argv)),
         !(old(pipe).errno_state() is Pending), old(pipe).image().1 != libc::SIG_ERR,
     ensures r is Ok ==> supervised_command::successful_replacement(final(child),tail.argv@),
         completed(input,tail,old(child),final(child),old(ids),final(ids),

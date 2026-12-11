@@ -3,6 +3,7 @@
 use crate::command_runtime::os2c as checked;
 use crate::command_setup::Credentials;
 use crate::exec_runtime::install_effects;
+use crate::execvp;
 use crate::inheritance::{DescriptorTable, Table};
 use crate::native_invocation::InstalledImage;
 use vstd::prelude::*;
@@ -665,18 +666,93 @@ pub(super) trait Child: ChildState {
             final(self).environ() == value,
             final(self).trace() == old(self).trace().push(Effect::InstallEnvironment(value));
 
-    // A replacement is terminal. Ok represents only this effect, not a Rust return.
-    fn exec(&mut self, program: &[u8], argv: &[Bytes]) -> (r: Result<(), i32>)
+
+    spec fn exec_context(&self) -> execvp::Context;
+    spec fn native_calls(&self) -> Seq<execvp::Call>;
+    spec fn libc(&self) -> execvp::Abi;
+
+    // Read the live C array and the selected libc's thread-local state.
+    fn exec_source(&self) -> (source: execvp::Source)
+        ensures source.live(self.exec_context()), source.abi == self.libc(),
+            self.exec_context().ready.0 == self.table(),
+            self.exec_context().process.1 == self.directory(),
+            self.exec_context().envp == self.environ();
+
+    // Success represents terminal transfer from the raw Linux attempt.
+    fn kernel_execve(&mut self,path: &[u8],argv: execvp::ArgumentArray<'_>) -> (r: Result<(),i32>)
+        ensures final(self).exec_context() == old(self).exec_context(),
+            final(self).table() == old(self).table(),
+            final(self).directory() == old(self).directory(),
+            final(self).environ() == old(self).environ(),
+            final(self).trace() == old(self).trace(),
+            final(self).moves() == old(self).moves(),
+            ({
+                let call = final(self).native_calls().last();
+                &&& final(self).native_calls() == old(self).native_calls().push(call)
+                &&& call.origin == argv.origin()
+                &&& call.path == path@ && call.args == argv.bytes()
+                &&& call.context == old(self).exec_context()
+                &&& call.reply() == r && call.image_agrees()
+            });
+
+    // This only records the logical projection of the preceding raw calls.
+    fn record_exec(&mut self,program: &[u8],argv: &[Bytes],outcome: Ghost<Result<InstalledImage,i32>>)
         ensures final(self).directory() == old(self).directory(),
             final(self).environ() == old(self).environ(),
             final(self).table() == old(self).table(),
-            ({
-                let outcome = final(self).trace().last()->Exec_4;
-                &&& final(self).trace() == old(self).trace().push(
-                    Effect::Exec(program@, argv@.map_values(|word: Bytes| word@),
-                        old(self).directory(), old(self).environ(), outcome))
-                &&& transfer(outcome,r,old(self).table())
-            });
+            final(self).trace() == old(self).trace().push(
+                Effect::Exec(program@,execvp::argv_words(argv),
+                    old(self).directory(),old(self).environ(),outcome@));
+
+}
+
+impl<C: Child> execvp::Linux for C {
+    type Frame = (Seq<Effect>,DescriptorTable,usize,usize);
+    closed spec fn exec_frame(&self) -> Self::Frame {
+        (self.trace(),self.table(),self.directory(),self.environ())
+    }
+    closed spec fn exec_context(&self) -> execvp::Context { Child::exec_context(self) }
+    closed spec fn exec_calls(&self) -> Seq<execvp::Call> { self.native_calls() }
+
+    fn execve(&mut self,path: &[u8],argv: execvp::ArgumentArray<'_>) -> Result<(),i32> {
+        self.kernel_execve(path,argv)
+    }
+}
+
+fn exec<C: Child>(io: &mut C,program: &[u8],argv: &[Bytes]) -> (r: Result<(),i32>)
+    requires execvp::live_arguments(program@,execvp::argv_words(argv)),
+    ensures final(io).directory() == old(io).directory(),
+        final(io).environ() == old(io).environ(), final(io).table() == old(io).table(),
+        ({
+            &&& final(io).trace().last() is Exec
+            &&& { let outcome = final(io).trace().last()->Exec_4;
+            final(io).trace() == old(io).trace().push(
+                Effect::Exec(program@,execvp::argv_words(argv),old(io).directory(),old(io).environ(),outcome))
+            && transfer(outcome,r,old(io).table()) }
+        }),
+{
+    let source = io.exec_source();
+    let ghost context = io.exec_context();
+    let (reply,installed) = execvp::dispatch(io,&source,program,argv);
+    proof {
+        match reply {
+            Ok(unit) => {
+                assert(unit == ());
+                assert(reply == Ok(()));
+                assert(installed@ is Ok);
+                let image = installed@->Ok_0;
+                assert(install_effects(image,(context.ready.0,image.4),image.5));
+                assert(transfer(installed@,reply,context.ready.0));
+            },
+            Err(error) => {
+                assert(installed@ == Err(error));
+                assert(transfer(installed@,reply,context.ready.0));
+            },
+        }
+        assert(transfer(installed@,reply,context.ready.0));
+    }
+    io.record_exec(program,argv,installed);
+    reply
 }
 
 // Success represents installation as the terminal kernel effect. Returning
@@ -846,6 +922,7 @@ pub(super) open spec fn installed_image<C:Child>(child:&C) -> InstalledImage
 
 pub(super) fn child_exec<C: Child>(io: &mut C, program: &[u8], argv: &[Bytes], env: Option<usize>)
     -> (r: Result<(), i32>)
+    requires execvp::live_arguments(program@,execvp::argv_words(argv)),
     ensures old(io).trace().is_prefix_of(final(io).trace()),
         final(io).directory() == old(io).directory(),
         final(io).table() == old(io).table(),
@@ -948,6 +1025,7 @@ proof fn join_stages(prefix: Seq<Effect>, steps: Seq<Effect>, tail: Seq<Effect>,
 fn child<C: Child>(io: &mut C, cwd: Option<&[u8]>, hooks: usize,
     program: &[u8], argv: &[Bytes], env: Option<usize>) -> (r: Result<(),i32>)
     requires cwd matches Some(path) ==> !nul(path@),
+        execvp::live_arguments(program@,execvp::argv_words(argv)),
     ensures old(io).trace().is_prefix_of(final(io).trace()),
         staged(final(io).trace().skip(old(io).trace().len() as int),cwd,hooks,r),
 {
@@ -977,6 +1055,7 @@ pub(super) closed spec fn dispatched<C: Child>(entry: &C, end: &C, cmd: Dispatch
 }
 
 pub(super) fn dispatch<C: Child>(io: &mut C, cmd: Dispatch) -> (r: Result<(),i32>)
+    requires execvp::live_arguments(cmd.program@,execvp::argv_words(cmd.argv)),
     ensures dispatched(old(io),final(io),cmd,r),
         r is Ok ==> successful_replacement(final(io),cmd.argv@),
 {
