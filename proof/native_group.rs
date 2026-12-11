@@ -158,13 +158,6 @@ spec fn decoded(sample: Result<i32,i32>) -> Result<i32,i32> {
     }
 }
 
-spec fn tty_group(sample: Result<i32,i32>) -> Option<i32> {
-    match sample {
-        Ok(pgid) if pgid > 0 => Some(pgid),
-        _ => None,
-    }
-}
-
 spec fn opened_cut<K:Observed>(before:&K,opened:&K,result:Result<i32,i32>) -> int {
     device_attempts(before.target(),opened.history(),fd_reply(result)).len() as int
 }
