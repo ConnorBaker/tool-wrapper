@@ -163,7 +163,7 @@ proof_trait! {
         }
 
         fn path_identity(&mut self) -> (result: Result<Option<FileIdentity>, Self::Error>) {
-            requires old(self).consistent(), old(self).locked() is Some,
+            requires old(self).consistent(), old(self).locked() is Some, old(self).listing_cursor() is None,
             ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).locked()==old(self).locked(),
                 final(self).descriptors()==old(self).descriptors(), final(self).listing_cursor()==old(self).listing_cursor(), final(self).candidate()==old(self).candidate(), final(self).anchored()==old(self).anchored(),
                 final(self).spelling()==old(self).spelling(), final(self).attempts()==old(self).attempts(),

@@ -538,6 +538,16 @@ coordinate. The standard-library directory builder then reports invalid input
 before a kernel directory request. This failure retains the coordinate and
 the original Rust error.
 
+A candidate can enter preparation only after independent descriptor status
+samples before and after acquiring its exclusive lock show the required owner
+and permissions, and a no-follow lookup of the exact anchored pathname names
+the same device and inode as the second descriptor sample. An absent entry or
+a different identity retires the candidate and retries acquisition. Any other
+lookup errno retires the candidate and is returned as the acquisition error.
+A returning pathname lookup preserves the namespace and live descriptor
+bindings. The identity comparison refers to those samples. The retained
+descriptor continues to name its directory if the pathname later changes.
+
 Scratch release opens `.` relative to the original live slot. Each
 interrupted open leaves that slot and every other binding intact. A success
 creates one fresh close-on-exec description of the same directory, and a

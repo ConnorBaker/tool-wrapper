@@ -137,11 +137,6 @@ runCommand "rust-linux-scratch-lease" { } ''
     echo '}'
   } > "$out/metadata.rs"
   awk '/^pub[(]crate[)] fn file_identity[(]/{getline;print;exit}' ${../src/files.rs} | sed 's/info.dev()/info.dev/;s/info.ino()/info.ino/' > "$out/identity.rs"
-  {
-    echo '{'
-    body '^fn path_identity[(]' '^}$' | sed 's/fs::symlink_metadata(path)/io.lstat(path)/;s/e.kind() == io::ErrorKind::NotFound/e == ENOENT/'
-    echo '}'
-  } > "$out/binding.rs"
   body '^    fn lock[(]' '^    }$' | sed 's/dir.lock()/blocking(dir)/' > "$out/acquire_lock.rs"
   {
     echo '{'
@@ -439,7 +434,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   } > "$out/release_binding_projection.rs"
   body '^    fn path_identity[(]&mut self, _: &File[)]' '^    }$' | sed \
     's/path_identity(self.0)/release_binding(\&mut self.kernel,self.target,self.path,\&mut witness)/' > "$out/release_binding.rs"
-  grep -Fx '        path_identity(&self.0)' "$local_source" | sed 's/path_identity(\&self.0)/binding(\&mut self.status,\&self.path.0)/' > "$out/acquire_binding.rs"
+  grep -Fx '        path_identity(&self.0)' "$local_source" | sed 's/path_identity(\&self.0)/binding(self.listing.as_mut().unwrap(),self.target,\&self.path.0)/' > "$out/acquire_binding.rs"
   body '^    fn remove[(]self, _: &File[)]' '^    }$' > "$TMPDIR/release-remove"
   test "$(tail -1 "$TMPDIR/release-remove")" = '        (self, reply)'
   sed -n 's/let reply = fs::remove_dir_all(self.0);/run_named(kernel,target,path,observed)/p' "$TMPDIR/release-remove" > "$out/release_remove.rs"

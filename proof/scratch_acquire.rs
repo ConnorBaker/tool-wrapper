@@ -103,34 +103,44 @@ verus! {
         close_slot(io,candidate.raw() as u32);
     }
     pub(in crate::scratch_lease) enum Location {
-        Fd(u32),
         Path(Seq<u8>),
-        Entry(Seq<u8>,Seq<u8>),
     }
-    pub(in crate::scratch_lease) trait PathStatus {
-        spec fn sampled(&self)->(Location,Result<Stat,i32>);
-        fn lstat(&mut self,path:&[u8])->(r:Result<Stat,i32>)
-            ensures final(self).sampled()==(Location::Path(path@),r);
-    }
-    trait Status:PathStatus {
+    trait Status {
+        spec fn sampled(&self)->(u32,Result<Stat,i32>);
         fn fstat<F:File>(&mut self, dir:&F)->(r:Result<Stat,i32>)
-            ensures final(self).sampled()==(Location::Fd(dir.slot()),r),
+            ensures final(self).sampled()==(dir.slot(),r),
                 r matches Ok(s) ==> (s.dev,s.ino)==dir.identity();
     }
     fn metadata<K:Status,F:File>(io:&mut K, dir:&F)->(r:Result<acquire::Directory,i32>)
-        ensures final(io).sampled().0==Location::Fd(dir.slot()), match (final(io).sampled().1,r) {
+        ensures final(io).sampled().0==dir.slot(), match (final(io).sampled().1,r) {
             (Ok(s),Ok(d)) => d.identity==(s.dev,s.ino) && d.identity==dir.identity() && d.uid==s.uid && d.mode==s.mode,
             (Err(e),Err(reported)) => reported==e, _=>false,
         },
     {
         include!(concat!(env!("RUST_SCRATCH"),"/metadata.rs"))
     }
-    fn binding<K:Status>(io:&mut K,path:&[u8])->(r:Result<Option<FileIdentity>,i32>)
-        ensures final(io).sampled().0==Location::Path(path@), r==match final(io).sampled().1 {
-            Ok(s)=>Ok(Some((s.dev,s.ino))),Err(e) if e==ENOENT=>Ok(None),Err(e)=>Err(e),
-        },
+    spec fn binding_observed<K:native_path_status::Kernel>(
+        before:&K,after:&K,target:Target,path:Seq<u8>,r:Result<Option<FileIdentity>,i32>,
+    )->bool {
+        &&& native_path_status::unchanged(before,after)
+        &&& exists|reply:Result<Stat,i32>| sampled(before,after,target,path,reply)
+            && r==match reply {
+                Ok(s)=>Ok(Some((s.dev,s.ino))),Err(e) if e==ENOENT=>Ok(None),Err(e)=>Err(e),
+            }
+    }
+
+    fn binding<K:native_path_status::Kernel>(
+        io:&mut K,target:Target,path:&[u8],
+    )->(r:Result<Option<FileIdentity>,i32>)
+        requires !path@.contains(0u8),
+        ensures binding_observed(old(io),final(io),target,path@,r),
     {
-        include!(concat!(env!("RUST_SCRATCH"),"/binding.rs"))
+        let info=native_path_status::lstat(io,target,path);
+        proof {
+            reveal(sampled);
+            assert(sampled(old(io),io,target,path@,info));
+        }
+        include!(concat!(env!("RUST_SCRATCH"),"/release_binding_projection.rs"))
     }
     struct DirectoryFacts {
         root:Seq<u8>, context:prepare::DirectoryContext,
@@ -1395,7 +1405,8 @@ verus! {
             self.anchor@ matches Some((_,Ok(())))
         }
         closed spec fn consistent(&self)->bool {
-            &&& self.candidate@.owner matches Some(f) ==> descriptor_view(&self.path.1).contains_key(f.slot()) &&
+            &&& self.candidate@.owner matches Some(f) ==> self.anchored() && !self.path.0@.contains(0u8) &&
+                descriptor_view(&self.path.1).contains_key(f.slot()) &&
                 descriptor_view(&self.path.1)[f.slot()].description==f.description()
             &&& match self.listing {
                 Some(io)=>self.cursor@ is None && io.frame().listing.opened is None &&
@@ -1478,6 +1489,7 @@ verus! {
         fn path_identity(&mut self)->Result<Option<FileIdentity>,Error> {
             let result=include!(concat!(env!("RUST_SCRATCH"),"/acquire_binding.rs"));
             proof {
+                assert(binding_observed(&old(self).listing.unwrap(),&self.listing.unwrap(),self.target,self.path.0@,result));
                 if let Ok(binding)=result {self.candidate=Ghost(Candidate{binding,..self.candidate@});}
             }
             match result {Ok(binding)=>Ok(binding),Err(e)=>Err(Error::Os(e))}
