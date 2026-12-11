@@ -401,23 +401,28 @@ verus! {
         &&& forall|i:int| prior.len() <= i < prior.len() + calls ==> #[trigger] log[i] is StopSyscall
     }
 
-    pub(super) open spec fn stop_mask_call(prior: Seq<Observation>, log: Seq<Observation>, how: i32) -> bool {
+    pub(super) open spec fn stop_mask_call(prior: Seq<Observation>, log: Seq<Observation>, how: i32, signal: i32) -> bool {
         &&& log == prior.push(log.last())
         &&& log.last() matches Observation::Mask(call,_,_) && call.how == how
+            && !call.copy_previous && call.bytes == 8 && call.input.members() == ISet::<i32>::empty().insert(signal)
     }
 
     pub(super) open spec fn stop_restore(prior: Seq<Observation>, log: Seq<Observation>, signal: i32) -> bool {
         let action = log.last();
         let unmask = log[prior.len() as int];
         &&& stop_action(action,signal,false)
-        &&& (log == prior.push(action) || (unmask is IncidentalMask && log == prior.push(unmask).push(action)))
+        &&& (log == prior.push(action) || {
+            &&& unmask matches Observation::Mask(call,_,_)
+            &&& call.how == 1 && call.input.word == 0x300000000u64
+            &&& log == prior.push(unmask).push(action)
+        })
     }
 
     pub(super) open spec fn stop_tail(installed: Seq<Observation>, queued: Seq<Observation>, eligible: Seq<Observation>,
         reblocked: Seq<Observation>, log: Seq<Observation>, signal: i32) -> bool {
-        &&& ((stop_queue(installed,queued,true) && stop_mask_call(queued,eligible,1))
+        &&& ((stop_queue(installed,queued,true) && stop_mask_call(queued,eligible,1,signal))
             || (stop_queue(installed,queued,false) && eligible == queued))
-        &&& stop_mask_call(eligible,reblocked,0)
+        &&& stop_mask_call(eligible,reblocked,0,signal)
         &&& stop_restore(reblocked,log,signal)
     }
 
@@ -483,7 +488,7 @@ proof_trait! {
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
                 wake::prefix(old(self).chronology(),final(self).chronology()),
-                stop_mask_call(old(self).chronology(),final(self).chronology(),1),
+                stop_mask_call(old(self).chronology(),final(self).chronology(),1,old(self).stop_signal()),
                 final(self).stop_signal() == old(self).stop_signal(),
                 result is Ok ==> final(self).mask().members() =~=
                     old(self).mask().members().remove(old(self).stop_signal()),
@@ -496,7 +501,7 @@ proof_trait! {
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
                 wake::prefix(old(self).chronology(),final(self).chronology()),
-                stop_mask_call(old(self).chronology(),final(self).chronology(),0),
+                stop_mask_call(old(self).chronology(),final(self).chronology(),0,old(self).stop_signal()),
                 final(self).stop_signal() == old(self).stop_signal(),
                 result is Ok ==> final(self).mask().members() =~=
                     old(self).mask().members().insert(old(self).stop_signal()),

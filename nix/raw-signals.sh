@@ -142,11 +142,14 @@ cat > "$out/musl-action-initial.rs" <<'EOF'
     if input.sa_sigaction > 1 {
         if io.caught_handler(sig) {
             proof_decl! { let ghost before = *io; }
-            let raw = io.initial_unmask(sig,mask_number,1,Mask { word:0x300000000 },65/8);
+            let (raw,pending) = io.rt_sigprocmask(mask_number,1,Mask { word:0x300000000 },false,65/8);
             proof! {
-                preserves_child_bit(before.blocked(),io.blocked(),raw);
+                preserves_child_bit(before.blocked(),io.blocked(),raw.word);
                 assert(wake::same_guard(&before,io));
                 assert(wake::same_guard(&start,&before));
+                if wake::guarded(&start) {
+                    wake::unpurged(before.schedule(),io.schedule(),pending@,pending@.signals);
+                }
             }
             io.mark_unmasked(sig);
         }

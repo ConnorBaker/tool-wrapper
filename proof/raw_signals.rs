@@ -91,7 +91,9 @@ proof fn special_members()
 
 pub(crate) proof fn mask_members(target:Target,before:Mask,how:i32,input:Mask,want:bool)
     requires usable(how),
-    ensures ({
+    ensures mask_call(target,how,input,want).input.members() =~=
+        input.members().difference(if target is Musl { ISet::empty() } else { internal(false) }),
+    ({
         let actual = changed(before,how,mask_call(target,how,input,want).input).members();
         let set = effective(input.members(),target is Musl);
         actual =~= if how == 0 { before.members().union(set) } else if how == 1 {

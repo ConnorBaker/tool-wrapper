@@ -626,7 +626,8 @@ The action installation comes first. After it succeeds, the identity and
 send prefix stops at its first failure. Only a successful queue permits
 the explicit unblock. Each returning path after installation attempts the
 reblock and action restoration in that order. A libc-internal mask change
-is part of the same history, at the point the libc attempts it.
+is part of the same history, at the point the libc attempts it. It uses
+the same mask transition and pending-set sample as an explicit request.
 [Job-control effects](./io-model.md#process-effects)
 
 A parent that returns from an ordinary fork has the entry signal mask

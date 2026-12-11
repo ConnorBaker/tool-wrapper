@@ -266,7 +266,8 @@ fn change_mask<K:Kernel>(native:&mut K, signal:i32,how:i32,only:&Mask,null:bool)
         wake::prefix(old(native).chronology(),final(native).chronology()),
         final(native).chronology() == old(native).chronology().push(final(native).chronology().last()),
         final(native).chronology().last() matches Observation::Mask(call,raw,_) &&
-            call == raw_signals::mask_call(old(native).target(),how,*only,false) && r == unit(raw),
+            call == raw_signals::mask_call(old(native).target(),how,*only,false) && r == unit(raw)
+            && call.input.members() == ISet::<i32>::empty().insert(signal),
         r is Err ==> final(native).blocked() == old(native).blocked(),
         r is Ok ==> final(native).blocked().members() =~= (if how == 0 {
             old(native).blocked().members().insert(signal)
@@ -280,6 +281,8 @@ fn change_mask<K:Kernel>(native:&mut K, signal:i32,how:i32,only:&Mask,null:bool)
     proof {
         raw_signals::mask_members(target,before.blocked(),how,*only,false);
         let singleton = only.members();
+        assert(!raw_signals::internal(false).contains(signal));
+        assert(raw_signals::mask_call(target,how,*only,false).input.members() =~= singleton);
         let eligible = effective(singleton,target is Musl);
         assert(eligible =~= singleton) by {
             assert forall|n:i32| #[trigger] eligible.contains(n) == singleton.contains(n) by { }

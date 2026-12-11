@@ -3,7 +3,7 @@ use crate::native_commit::{Abi, musl_return};
 use crate::native_delivery::Mask;
 use crate::native_fcntl::Target;
 use crate::native_pipes::gnu_return;
-use crate::raw_signals::{MaskCall, MaskKernel, changed};
+use crate::raw_signals::{self, MaskKernel, changed};
 pub(crate) use crate::signals::{KernelAction, Restorer};
 use crate::wake::{self, Observation, PendingSample, Scheduled};
 use vstd::{iset::ISet, prelude::*};
@@ -194,18 +194,6 @@ pub(crate) trait Kernel: MaskKernel {
             final(self).schedule() == old(self).schedule(),
         no_unwind;
 
-    fn initial_unmask(&mut self,sig:i32,number:u32,how:i32,input:Mask,bytes:usize) -> (raw:i64)
-        requires how == 1,
-        ensures -4095 <= raw <= 0,
-            final(self).chronology() == old(self).chronology().push(
-                Observation::IncidentalMask(MaskCall { number,how,input,copy_previous:false,bytes },raw)),
-            final(self).blocked() == if raw == 0 { changed(old(self).blocked(),how,input) } else { old(self).blocked() },
-            final(self).owner() == old(self).owner(),
-            forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
-            wake::same_guard(old(self),final(self)) && wake::guarded(old(self))
-                ==> wake::undrained(old(self).schedule(),final(self).schedule()),
-        no_unwind;
-
     fn mark_unmasked(&mut self,sig:i32)
         ensures !final(self).first_unmask(), final(self).blocked() == old(self).blocked(),
             final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
@@ -273,11 +261,10 @@ pub(crate) fn change_action<K:Kernel>(io:&mut K,target:Target,sig:i32,input:Acti
         &&& (sig != 17 ==> final(io).disposition(17) == old(io).disposition(17))
         &&& (sig != 17 && wake::guarded(old(io)) ==> wake::undisturbed(old(io),final(io)))
         &&& ((target is Musl && input.sa_sigaction > 1 && old(io).first_unmask()) ==> {
-            let unmask = MaskCall { number:if target.abi() is Arm { 135 } else { 14 },
-                how:1, input:Mask { word:0x300000000 }, copy_previous:false, bytes:8 };
+            let unmask = raw_signals::mask_call(target,1,Mask { word:0x300000000 },false);
             let call = log[old(io).chronology().len() as int];
-            let reply = call->IncidentalMask_1;
-            &&& call == Observation::IncidentalMask(unmask,reply)
+            let reply = call->Mask_1;
+            &&& call matches Observation::Mask(request,_,_) && request == unmask
             &&& log == old(io).chronology().push(call).push(step)
             &&& final(io).blocked() == if reply == 0 { changed(old(io).blocked(),1,unmask.input) } else { old(io).blocked() }
             &&& !final(io).first_unmask()

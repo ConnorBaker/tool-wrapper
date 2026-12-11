@@ -49,7 +49,6 @@ verus! {
         Kill(crate::native_forward::Kill),
         Mask(crate::raw_signals::MaskCall,i64,PendingSample),
         Action(crate::raw_sigaction::ActionCall,i64,PendingSample),
-        IncidentalMask(crate::raw_signals::MaskCall,i64),
         StopSyscall(crate::native_stop::Syscall),
     }
 
