@@ -47,7 +47,7 @@ runCommand "rustix-1.1.6-native-wait" { } ''
     awk '/^    fn reap\(&mut self\)/,/^    }/' "$app" | sed -n '/let observed = /,/^        }/p' | sed \
       -e '$d; s/retry_on_intr(|| owned_wait(pid, WaitOptions::empty()))/retry_on_intr(io, Some(pid), 0)/' \
       -e 's/observed.map_err(io::Error::from)/convert_error(observed)/; s/pid.as_raw_pid()/pid/' \
-      -e '/let observed = /a\            proof! { order(boot, before, io.schedule()); prefix_transitive(start, prior, io.chronology()); }'
+      -e '/let observed = /a\            proof! { order(boot, before, io.schedule()); wake::prefix_transitive(start, prior, io.chronology()); }'
     echo '}'
   } > "$out/cleanup-loop.rs"
   test "$(awk '/^    fn reap\(&mut self\)/,/^    }/' "$app" | sed -n '2,3p')" = "$(printf '%s\n' \

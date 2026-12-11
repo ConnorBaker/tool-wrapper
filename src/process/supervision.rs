@@ -234,10 +234,14 @@ proof_trait! {
             spec fn state(&self) -> Observations<Self::Signal, Self::Error>;
             spec fn consistent(&self) -> bool;
             spec fn schedule(&self) -> wake::Schedule;
+            spec fn chronology(&self) -> Seq<wake::Observation>;
+            spec fn signal_number(signal: Self::Signal) -> i32;
             spec fn terminal_attempt(&self) -> Option<crate::native_wait::Attempt>;
             proof fn observed_terminal(&self)
                 requires self.consistent(),
-                ensures wait_receipt(self.state(),self.terminal_attempt());
+                ensures wait_receipt(self.state(),self.terminal_attempt()),
+                    self.terminal_attempt() matches Some(attempt) ==>
+                        self.chronology().len() > 0 && self.chronology().last() == wake::Observation::Wait(attempt);
             spec fn lost(error: Self::Error) -> bool;
             spec fn gone(error: Self::Error) -> bool;
         }
@@ -251,14 +255,16 @@ proof_trait! {
 
         fn wait_raw(&mut self) -> (observed: Result<Option<(i32,i32)>, Self::Error>) {
             requires old(self).consistent(), old(self).state().phase.supervising(),
-            ensures final(self).consistent(), polled(old(self).state(), final(self).state(), old(self).schedule(), final(self).schedule(),
-                child::interpreted(old(self).state().admission.pid, observed)),
+            ensures final(self).consistent(), wake::prefix(old(self).chronology(),final(self).chronology()),
+                old(self).chronology().len() < final(self).chronology().len(), final(self).chronology().last() is Wait,
+                polled(old(self).state(), final(self).state(), old(self).schedule(), final(self).schedule(),
+                    child::interpreted(old(self).state().admission.pid, observed)),
         }
 
         fn suspend(&mut self, signal: i32) -> (result: Result<(), Self::Error>) {
             requires old(self).consistent(), old(self).state().phase is Polled, old(self).state().suspended is None,
                 old(self).state().job.matched().1 == Some(signal),
-            ensures final(self).consistent(),
+            ensures final(self).consistent(), final(self).chronology() == old(self).chronology(),
                 final(self).state().unrestored_stop matches Some(stop) ==> result is Err && stop.signal == signal,
                 final(self).state() == (Observations { suspended: Some(signal),
                     unrestored_stop: final(self).state().unrestored_stop,
@@ -269,7 +275,16 @@ proof_trait! {
         fn receive(&mut self) -> (result: Result<Notice<Delivery<Self::Signal>>, Self::Error>) {
             requires old(self).consistent(), old(self).state().phase is Polled, old(self).state().suspended == old(self).state().job.matched().1,
                 wake::offered(old(self).schedule()),
-            ensures final(self).consistent(),
+            ensures final(self).consistent(), wake::prefix(old(self).chronology(),final(self).chronology()),
+                result matches Ok(Notice::Signal(delivery)) ==> {
+                    let start = old(self).chronology();
+                    let event = final(self).chronology().last();
+                    &&& final(self).chronology() == start.push(event)
+                    &&& event matches wake::Observation::Receive(sample)
+                    &&& crate::native_delivery::notice(sample) == Ok(Notice::Signal(Delivery {
+                        signal: Self::signal_number(delivery.signal), kind: delivery.kind, from_kernel: delivery.from_kernel,
+                    }))
+                },
                 final(self).state() == after_receive(old(self).state(),result),
                 match result {
                     Ok(Notice::ChildChanged) => wake::consumed(old(self).schedule(), final(self).schedule()),
@@ -282,7 +297,12 @@ proof_trait! {
             requires old(self).consistent(), old(self).state().phase is Polled, target == address(old(self).state().admission.group is Shared),
                 old(self).state().pending matches Some((seen, repolled)) && seen == delivery
                     && (target is Process ==> !delivery.tty_group_signal() && (delivery.kind is Continue ==> repolled)),
-            ensures final(self).consistent(),
+            ensures final(self).consistent(), wake::prefix(old(self).chronology(),final(self).chronology()),
+                match crate::native_forward::address(old(self).state().admission.pid,target) {
+                    Some(pid) => crate::native_forward::attempted(final(self).chronology(),old(self).chronology(),
+                        pid, Self::signal_number(delivery.signal)),
+                    None => final(self).chronology() == old(self).chronology(),
+                },
                 final(self).state() == (Observations { pending: None, phase: Phase::Forwarded, ..old(self).state() }),
                 wake::undrained(old(self).schedule(), final(self).schedule()),
         }
@@ -292,6 +312,7 @@ proof_trait! {
         fn poll(&mut self, error: &Self::Error) -> (r: Result<Option<WaitStatus>, Self::Error>) {
             requires old(self).consistent(), old(self).state().permits_cleanup(*error), !Self::lost(*error),
             ensures final(self).consistent(), wake::undrained(old(self).schedule(),final(self).schedule()),
+                wake::prefix(old(self).chronology(),final(self).chronology()),
                 r matches Ok(Some(status)) ==> status == old(self).schedule().terminal
                     && final(self).schedule().now >= old(self).schedule().waitable_at,
                 final(self).state() == (Observations {
@@ -303,6 +324,7 @@ proof_trait! {
         fn terminate(&mut self) -> (r: Result<(), Self::Error>) {
             requires old(self).consistent(), old(self).state().phase is Terminate,
             ensures final(self).consistent(), wake::undrained(old(self).schedule(),final(self).schedule()),
+                wake::prefix(old(self).chronology(),final(self).chronology()),
                 final(self).state() == (Observations {
                 phase: {
                     let primary = old(self).state().phase->Terminate_0;
@@ -316,6 +338,7 @@ proof_trait! {
         fn reap(&mut self) -> (r: Result<WaitStatus,Self::Error>) {
             requires old(self).consistent(), old(self).state().phase is FinalWait,
             ensures final(self).consistent(), wake::undrained(old(self).schedule(),final(self).schedule()),
+                wake::prefix(old(self).chronology(),final(self).chronology()),
                 r matches Ok(status) ==> status == old(self).schedule().terminal
                     && final(self).schedule().now >= old(self).schedule().waitable_at,
                 final(self).state() == (Observations {
@@ -394,7 +417,9 @@ impl JobControl {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).consistent(), old(io).state().phase.supervising(),
-    ensures final(io).consistent(), polled(old(io).state(), final(io).state(), old(io).schedule(), final(io).schedule(), r),
+    ensures final(io).consistent(), wake::prefix(old(io).chronology(),final(io).chronology()),
+        old(io).chronology().len() < final(io).chronology().len(), final(io).chronology().last() is Wait,
+        polled(old(io).state(), final(io).state(), old(io).schedule(), final(io).schedule(), r),
         r matches Ok(Child::Exited(status)) ==> child::decoded(status.0) == Some(Child::Exited(status)),
 ))]
 fn poll_child<S: DirectChild>(io: &mut S) -> Result<Child, S::Error> {
@@ -407,6 +432,7 @@ fn poll_child<S: DirectChild>(io: &mut S) -> Result<Child, S::Error> {
         old(effects).state().admission.pipes() == (false,false),
     ensures final(effects).consistent(), final(effects).state().phase.outcome(result),
         final(effects).state().admission == old(effects).state().admission,
+        wake::prefix(old(effects).chronology(),final(effects).chronology()),
         wake::advances(old(effects).schedule(), final(effects).schedule()),
         result matches Ok(status) ==> child::decoded(status.0) == Some(Child::Exited(status))
             && status == old(effects).schedule().terminal
@@ -429,6 +455,7 @@ pub(super) fn supervise<S: DirectChild>(
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant effects.consistent(),
             effects.state().admission == old(effects).state().admission,
+            wake::prefix(old(effects).chronology(),effects.chronology()),
             wake::advances(old(effects).schedule(), effects.schedule()),
             (effects.state().admission.group is Shared) == shared_group, target == address(shared_group),
             effects.state().phase.supervising(), effects.state().unrestored_stop is None, job == effects.state().job,
@@ -441,8 +468,10 @@ pub(super) fn supervise<S: DirectChild>(
         decreases effects.schedule().to_exit(),
     ))]
     loop {
-        proof_decl! { let ghost before_poll = effects.schedule(); }
-        let (observed, exited) = job.observe(poll_child(effects)?);
+        proof_decl! { let ghost before_poll = effects.schedule(); let ghost before_wait = effects.chronology(); }
+        let polled = poll_child(effects);
+        proof! { wake::prefix_transitive(old(effects).chronology(),before_wait,effects.chronology()); }
+        let (observed, exited) = job.observe(polled?);
         job = observed;
         if let Some(status) = exited {
             return Ok(status);
@@ -455,12 +484,23 @@ pub(super) fn supervise<S: DirectChild>(
             effects.suspend(signal)?;
         }
         proof! { wake::poll_to_receive(before_poll, after_poll, effects.schedule()); }
-        let Notice::Signal(delivery) = effects.receive()? else {
+        proof_decl! { let ghost before_receive = effects.chronology(); }
+        let receipt = effects.receive();
+        proof! { wake::prefix_transitive(old(effects).chronology(),before_receive,effects.chronology()); }
+        let Notice::Signal(delivery) = receipt? else {
             continue;
         };
+        proof_decl! { let ghost received = effects.chronology(); }
         job = job.request(&delivery.kind);
         if shared_group && matches!(delivery.kind, SignalKind::Continue) {
-            let (observed, exited) = job.observe(poll_child(effects)?);
+            let polled = poll_child(effects);
+            proof! {
+                wake::prefix_transitive(old(effects).chronology(),received,effects.chronology());
+                let at = before_receive.len() as int;
+                assert(effects.chronology()[at] == received.last());
+                assert(at < effects.chronology().len() - 1);
+            }
+            let (observed, exited) = job.observe(polled?);
             job = observed;
             if let Some(status) = exited {
                 return Ok(status);
@@ -472,7 +512,17 @@ pub(super) fn supervise<S: DirectChild>(
             }
         }
         if !shared_group || !delivery.kernel_tty_group_signal() {
+            proof_decl! { let ghost before_forward = effects.chronology(); }
             effects.forward(target, delivery);
+            proof! {
+                wake::prefix_transitive(old(effects).chronology(),before_forward,effects.chronology());
+                wake::prefix_transitive(received,before_forward,effects.chronology());
+                let at = before_receive.len() as int;
+                assert(effects.chronology()[at] == received.last());
+                if before_forward.len() < effects.chronology().len() {
+                    assert(at < effects.chronology().len() - 1 && effects.chronology().last() is Kill);
+                }
+            }
         }
     }
 }
@@ -484,7 +534,10 @@ pub(super) fn supervise<S: DirectChild>(
     ensures final(child).consistent(), wake::advances(old(child).schedule(), final(child).schedule()),
         reap::completed::<S>(final(child).state().phase) == Some(r),
         wait_receipt(final(child).state(),final(child).terminal_attempt()),
+        final(child).terminal_attempt() matches Some(attempt) ==>
+            final(child).chronology().len() > 0 && final(child).chronology().last() == wake::Observation::Wait(attempt),
         final(child).state().admission == old(child).state().admission,
+        wake::prefix(old(child).chronology(),final(child).chronology()),
         r matches Ok(status) ==> old(child).state().admission.pipes() == (false,false)
             && status == old(child).schedule().terminal
             && child::decoded(status.0) == Some(Child::Exited(status))
@@ -510,8 +563,12 @@ pub(super) fn account<S: DirectChild>(
             Ok(status)
         }
         Err(error) => {
+            proof_decl! { let ghost before_cleanup = child.chronology(); }
             let cleanup = reap::finish(child, &error);
-            proof! { child.observed_terminal(); }
+            proof! {
+                wake::prefix_transitive(old(child).chronology(),before_cleanup,child.chronology());
+                child.observed_terminal();
+            }
             Err((error, cleanup))
         }
     }

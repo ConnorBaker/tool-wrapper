@@ -148,6 +148,8 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
     closed spec fn consistent(&self) -> bool { self.admitted() }
     closed spec fn schedule(&self) -> Schedule { self.native->Some_0.schedule() }
+    closed spec fn chronology(&self) -> Seq<Observation> { self.native->Some_0.chronology() }
+    open spec fn signal_number(signal: i32) -> i32 { signal }
     closed spec fn terminal_attempt(&self) -> Option<wait::Attempt> {
         terminal_attempt(self.phase@,self.native->Some_0.chronology())
     }
@@ -261,6 +263,7 @@ pub(super) fn admit<K: Kernel>(child: native_pipes::LinuxChild<Mask>, native: K,
     ensures r.consistent(), supervision::ready(r.state()), r.handle() == child.process(),
         r.state().admission == (Admission { handle: child.identity(), pid: child.pid(), group, peers: child.peers() }),
         r.watched() == child.watched, r.schedule() == native.schedule(),
+        r.chronology() == native.chronology(),
 {
     LinuxChild {
         child,
@@ -286,6 +289,9 @@ pub(super) fn account<K: Kernel>(child: &mut LinuxChild<K>, shared: bool) -> (r:
     ensures final(child).consistent(), reap::completed::<LinuxChild<K>>(final(child).state().phase) == Some(r),
         final(child).state().admission == old(child).state().admission,
         supervision::wait_receipt(final(child).state(),final(child).terminal_attempt()),
+        wake::prefix(old(child).chronology(), final(child).chronology()),
+        final(child).terminal_attempt() matches Some(attempt) ==>
+            final(child).chronology().len() > 0 && final(child).chronology().last() == Observation::Wait(attempt),
         r matches Err((_,ChildCleanup::Reaped(status))) ==> status == old(child).schedule().terminal,
         r matches Ok(status) ==> status == old(child).schedule().terminal
             && old(child).state().admission.pipes() == (false,false)
@@ -304,6 +310,9 @@ pub(super) fn account_spawned<K: Kernel>(
         child.watched.members() == delivery::watched(), child.unrestored_stop is None,
     ensures r.0.consistent(), reap::completed::<LinuxChild<K>>(r.0.state().phase) == Some(r.1),
         supervision::wait_receipt(r.0.state(),r.0.terminal_attempt()),
+        wake::prefix(native.chronology(),r.0.chronology()),
+        r.0.terminal_attempt() matches Some(attempt) ==>
+            r.0.chronology().len() > 0 && r.0.chronology().last() == Observation::Wait(attempt),
         r.0.state().admission ==
             (Admission { handle: child.identity(), pid: child.pid(), group, peers: child.peers() }),
         r.1 matches Ok(status) ==> status == native.schedule().terminal && child.pipes() == (false,false),

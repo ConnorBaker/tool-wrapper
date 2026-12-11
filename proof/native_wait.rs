@@ -94,11 +94,6 @@ verus! {
         events.last()->Wait_0
     }
 
-    pub(super) closed spec fn prefix(prior: Seq<Observation>, log: Seq<Observation>) -> bool {
-        &&& prior.len() <= log.len()
-        &&& forall|i: int| 0 <= i < prior.len() ==> #[trigger] log[i] == prior[i]
-    }
-
     pub(super) closed spec fn valid_flags(flags: u32) -> bool { flags == FLAGS || flags == 1 || flags == 0 }
 
     spec fn interrupted(log: Seq<Observation>, lo: int, hi: int) -> bool {
@@ -171,15 +166,6 @@ verus! {
         ensures wake::undrained(a,c),
     {}
 
-    proof fn prefix_transitive(a: Seq<Observation>, b: Seq<Observation>, c: Seq<Observation>)
-        requires prefix(a,b), prefix(b,c),
-        ensures prefix(a,c),
-    {
-        assert forall|i: int| 0 <= i < a.len() implies #[trigger] c[i] == a[i] by {
-            assert(c[i] == b[i]);
-        }
-    }
-
     proof fn finish(boot: Schedule, begin: Schedule, end: Schedule, a: Attempt)
         requires wake::undrained(boot,begin), wake::undrained(begin,end), sample(begin,end,a),
         ensures sample(boot,end,a), wait_timing(boot,end,child::interpreted(a.owner.1, as_error(receipt(a)))),
@@ -187,7 +173,7 @@ verus! {
 
     pub(super) closed spec fn complete(prior: Seq<Observation>, log: Seq<Observation>, owner: (int,i32), flags: u32) -> bool {
         &&& log.len() > prior.len()
-        &&& prefix(prior,log)
+        &&& wake::prefix(prior,log)
         &&& interrupted(log, prior.len() as int, log.len() - 1)
         &&& forall|i: int| prior.len() <= i < log.len()
             ==> (#[trigger] log[i] matches Observation::Wait(a) && a.owner == owner && a.flags == flags)
@@ -212,7 +198,7 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
     #[verus_spec(
         invariant initial == old(io).chronology(), boot == old(io).schedule(),
             io.owner() == old(io).owner(), io.owner().1 > 0, pid == Some(io.owner().1), valid_flags(flags),
-            wake::undrained(boot, io.schedule()), prefix(initial, io.chronology()), wake::same_guard(old(io),io),
+            wake::undrained(boot, io.schedule()), wake::prefix(initial, io.chronology()), wake::same_guard(old(io),io),
             interrupted(io.chronology(), initial.len() as int, io.chronology().len() as int),
             forall|i: int| initial.len() <= i < io.chronology().len()
                 ==> (#[trigger] io.chronology()[i] matches Observation::Wait(a)
@@ -255,6 +241,7 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
     requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).owner().1,
     ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
         complete(old(io).chronology(), final(io).chronology(), old(io).owner(), FLAGS),
+        wake::prefix(old(io).chronology(), final(io).chronology()),
         final(io).chronology().last() is Wait,
         final(io).chronology().len() > old(io).chronology().len(),
         r == as_error(receipt(last_wait(final(io).chronology()))),
@@ -294,7 +281,7 @@ pub(super) fn cleanup_probe<I: Kernel>(
     requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).owner().1,
     ensures wake::undrained(old(io).schedule(), final(io).schedule()),
         final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
-        final(io).chronology().len() > old(io).chronology().len(), prefix(old(io).chronology(),final(io).chronology()),
+        final(io).chronology().len() > old(io).chronology().len(), wake::prefix(old(io).chronology(),final(io).chronology()),
         final(io).chronology().last() is Wait,
         last_wait(final(io).chronology()).owner == old(io).owner(),
         last_wait(final(io).chronology()).flags == 0,
@@ -312,7 +299,7 @@ pub(super) fn cleanup_reap<I: Kernel>(
     #[verus_spec(
         invariant io.owner().1 > 0, io.owner() == old(io).owner(), pid == io.owner().1,
             boot == old(io).schedule(), start == old(io).chronology(),
-            wake::undrained(boot,io.schedule()), prefix(start,io.chronology()), wake::same_guard(old(io),io),
+            wake::undrained(boot,io.schedule()), wake::prefix(start,io.chronology()), wake::same_guard(old(io),io),
         decreases io.schedule().to_exit(),
     )]
     loop {

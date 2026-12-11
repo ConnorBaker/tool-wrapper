@@ -192,7 +192,7 @@ pub(crate) trait Kernel: MaskKernel {
             final(self).blocked() == old(self).blocked(), final(self).pending() == old(self).pending(),
             final(self).actions() == old(self).actions(),
             final(self).incidental_masks() == old(self).incidental_masks(),
-            final(self).owner() == old(self).owner(),
+            final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
             forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
             final(self).schedule() == old(self).schedule(),
         no_unwind;
@@ -204,7 +204,7 @@ pub(crate) trait Kernel: MaskKernel {
                 (MaskCall { number,how,input,copy_previous:false,bytes },raw)),
             final(self).blocked() == if raw == 0 { changed(old(self).blocked(),how,input) } else { old(self).blocked() },
             final(self).actions() == old(self).actions(),
-            final(self).owner() == old(self).owner(),
+            final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
             forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
             wake::same_guard(old(self),final(self)) && wake::guarded(old(self))
                 ==> wake::undrained(old(self).schedule(),final(self).schedule()),
@@ -214,7 +214,7 @@ pub(crate) trait Kernel: MaskKernel {
         ensures !final(self).first_unmask(), final(self).blocked() == old(self).blocked(),
             final(self).actions() == old(self).actions(),
             final(self).incidental_masks() == old(self).incidental_masks(),
-            final(self).owner() == old(self).owner(),
+            final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
             forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
             final(self).schedule() == old(self).schedule(),
         no_unwind;
@@ -233,7 +233,7 @@ pub(crate) trait Kernel: MaskKernel {
             final(self).disposition(signal) == if r.word == 0 {
                 accepted(input)
             } else { old(self).disposition(signal) },
-            final(self).owner() == old(self).owner(),
+            final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
             forall|n:i32| n != signal ==> #[trigger] final(self).disposition(n) == old(self).disposition(n),
             signal != 17 && wake::guarded(old(self)) ==> wake::undrained(old(self).schedule(),final(self).schedule()),
         no_unwind;
@@ -275,6 +275,7 @@ pub(crate) fn change_action<K:Kernel>(io:&mut K,target:Target,sig:i32,input:Acti
         &&& final(io).pending() == if r.0 is Ok { purged(sig,input.sa_sigaction,r.1@) } else { r.1@ }
         &&& final(io).disposition(sig) == if r.0 is Ok { accepted(installed.input) } else { old(io).disposition(sig) }
         &&& final(io).owner() == old(io).owner()
+        &&& final(io).chronology() == old(io).chronology()
         &&& (sig != 17 ==> final(io).disposition(17) == old(io).disposition(17))
         &&& (sig != 17 && wake::guarded(old(io)) ==> wake::undisturbed(old(io),final(io)))
         &&& ((target is Musl && input.sa_sigaction > 1 && old(io).first_unmask()) ==> {

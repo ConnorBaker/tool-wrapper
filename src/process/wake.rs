@@ -43,6 +43,20 @@ verus! {
         spec fn chronology(&self) -> Seq<Observation>;
     }
 
+    pub(super) open spec fn prefix(prior: Seq<Observation>, log: Seq<Observation>) -> bool {
+        &&& prior.len() <= log.len()
+        &&& forall|i: int| 0 <= i < prior.len() ==> #[trigger] log[i] == prior[i]
+    }
+
+    pub(super) proof fn prefix_transitive(a: Seq<Observation>, b: Seq<Observation>, c: Seq<Observation>)
+        requires prefix(a,b), prefix(b,c),
+        ensures prefix(a,c),
+    {
+        assert forall|i: int| 0 <= i < a.len() implies #[trigger] c[i] == a[i] by {
+            assert(c[i] == b[i]);
+        }
+    }
+
     pub(super) open spec fn guarded<T:Timeline+?Sized>(state:&T) -> bool {
         signals::can_wait(signals::child_observation(state))
     }

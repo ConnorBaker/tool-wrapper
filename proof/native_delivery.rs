@@ -225,6 +225,7 @@ fn check_errno<I: Receiver>(io: &mut I, result: i32) -> Result<(), i32> {
                 received.push(ChildObservation::ReadErrno(observed.errno))
             } else { received }
             &&& r == notice(observed)
+            &&& (r matches Ok(Notice::Signal(_)) ==> observed.number > 0)
         }),
         r matches Ok(Notice::Signal(d)) ==> d.kind == kind(d.signal),
         match r {

@@ -86,6 +86,8 @@ pub(super) fn after_wait<E>(observed: Result<WaitStatus, E>) -> ChildCleanup<E> 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(child).consistent(), old(child).state().permits_cleanup(*error), C::lost(*error) ==> old(child).state().phase is Failed,
     ensures final(child).consistent(), wake::undrained(old(child).schedule(),final(child).schedule()),
+        wake::prefix(old(child).chronology(),final(child).chronology()),
+        C::lost(*error) ==> final(child).chronology() == old(child).chronology(),
         r matches ChildCleanup::Reaped(status) ==> status == old(child).schedule().terminal
             && final(child).schedule().now >= old(child).schedule().waitable_at,
         completed::<C>(final(child).state().phase) == Some(Err((*error,r))),
@@ -98,15 +100,21 @@ pub(super) fn finish<C: DirectChild>(child: &mut C, error: &C::Error) -> ChildCl
     if let Some(report) = after_probe(child.poll(error)) {
         return report;
     }
-    proof_decl! { let ghost after_probe = child.schedule(); }
+    proof_decl! { let ghost after_probe = child.schedule(); let ghost probe_trace = child.chronology(); }
     let killed = child.terminate();
-    proof! { wake::undrained_chain(old(child).schedule(),after_probe,child.schedule()); }
+    proof! {
+        wake::undrained_chain(old(child).schedule(),after_probe,child.schedule());
+        wake::prefix_transitive(old(child).chronology(),probe_trace,child.chronology());
+    }
     match killed {
         Err(error) if !C::no_such_process(&error) => return ChildCleanup::KillFailed(error),
         _ => (),
     }
-    proof_decl! { let ghost after_kill = child.schedule(); }
+    proof_decl! { let ghost after_kill = child.schedule(); let ghost kill_trace = child.chronology(); }
     let waited = child.reap();
-    proof! { wake::undrained_chain(old(child).schedule(),after_kill,child.schedule()); }
+    proof! {
+        wake::undrained_chain(old(child).schedule(),after_kill,child.schedule());
+        wake::prefix_transitive(old(child).chronology(),kill_trace,child.chronology());
+    }
     after_wait(waited)
 }

@@ -177,7 +177,7 @@ pub(crate) trait MaskKernel: Timeline {
             bytes != 8 ==> r.word == -22,
             final(self).blocked() == if r.word == 0 { changed(old(self).blocked(),how,input) } else { old(self).blocked() },
             r.previous == if r.word == 0 && copy_previous { Some(old(self).blocked()) } else { None },
-            final(self).owner() == old(self).owner(),
+            final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
             forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
             wake::same_guard(old(self),final(self)) && wake::guarded(old(self))
                 ==> wake::undrained(old(self).schedule(),final(self).schedule()),
@@ -220,6 +220,7 @@ pub(crate) fn change_mask<K:MaskKernel>(io:&mut K,target:Target,how:i32,input:Ma
         &&& r == returned(target,raw,old(io).blocked(),copy_previous)
         &&& final(io).blocked() == if r is Ok { changed(old(io).blocked(),how,call.input) } else { old(io).blocked() }
         &&& final(io).owner() == old(io).owner()
+        &&& final(io).chronology() == old(io).chronology()
         &&& (forall|n:i32| #[trigger] final(io).disposition(n) == old(io).disposition(n))
         &&& (wake::same_guard(old(io),final(io)) && wake::guarded(old(io))
             ==> wake::undrained(old(io).schedule(),final(io).schedule()))
