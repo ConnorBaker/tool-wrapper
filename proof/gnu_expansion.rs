@@ -1,14 +1,21 @@
 //! Compare native response visits with the pinned C-locale GNU expansion.
 
-use super::{Address, Event, Trace, Words, backs};
+use super::{Address, Event, Image, Trace, Words, backs};
 use crate::{
     chronology::{self as order, ArgEnd, ListEnd},
+    exec_runtime::{install_effects, installed_descriptor},
+    file_identity::{FileIdentity, Version},
+    inheritance::{self, DescriptorTable},
+    native_invocation::InstalledImage,
     observations::{self as obs, History, Reply, Shape, Site},
     quoting::{gnu_represents, tujob_gnu as lexer},
+    read_budget::{self as read, FileEvent, ReadState, RegularFiles},
     render,
     replay::{self, prefix},
+    response_input::response_open::{self, Namespace, Os, RegularInput},
     staged::OpenFile,
 };
+use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
@@ -448,6 +455,84 @@ proof fn staged_arguments<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,initial
     i
 }
 
+// Later hooks may run arbitrary code. Their frame on a retained slot is
+// needed only from its successful enable through the exec-ready image.
+proof fn installed_stage<F:OpenFile,G:OpenFile>(stage:Image,owner:Arc<F>,
+    captured:Seq<Arc<G>>,j:int,before:DescriptorTable,enabled:DescriptorTable,ready:DescriptorTable,
+    installed:InstalledImage)
+    requires backs(owner,stage), crate::staged::names_slot(stage.path,owner.slot()),
+        0 <= j < captured.len(), captured[j].slot() == owner.slot(),
+        captured[j].description() == owner.description(),
+        inheritance::hook_effect(captured,before,enabled,false,true),
+        ready.contains_key(owner.slot()), ready[owner.slot()] == enabled[owner.slot()],
+        install_effects(installed,(ready,installed.4),installed.5),
+    ensures installed.3.contains_key(stage.slot), installed.3[stage.slot] == stage.description,
+        inheritance::named_description(stage.path,ready) == Some(stage.description),
+{
+    assert(inheritance::marked(captured[j],enabled,false));
+    assert(inheritance::after_exec(owner.slot(),ready) == Some(owner.description()));
+    installed_descriptor(installed,(ready,installed.4),installed.5,stage.slot);
+}
+
+// A successful procfs open uses a fresh open file description of the file
+// named by the inherited slot. The newly opened slot is used for stat and read.
+proof fn reopened_stage<I:RegularFiles<Metadata=Version>>(stage:Image,installed:InstalledImage,
+    events:Seq<FileEvent<Version,I::Error>>,before:usize,after:usize,returned:Bytes,
+    object:spec_fn(int)->FileIdentity, contents:spec_fn(FileIdentity)->Bytes)
+    requires installed.3.contains_key(stage.slot), installed.3[stage.slot] == stage.description,
+        read::read_result::<I>(events,stage.path,before,after,Ok(returned)),
+        // Successful Linux procfs resolution in the child, with the retained
+        // slot left live and the staged file contents stable.
+        events[2] matches FileEvent::Stat(_,Ok((sample,true))) &&
+            sample.sampled_identity() == object(installed.3[stage.slot]) &&
+            returned == contents(sample.sampled_identity()),
+        contents(object(stage.description)) == stage.bytes,
+    ensures returned == stage.bytes,
+        events[1] matches FileEvent::Open(path,Ok(fd)) && path == stage.path &&
+            (events[3] matches FileEvent::Closed(target,ReadState::Observed(_,bytes))
+                && target == fd && bytes == stage.bytes),
+{
+    let t = crate::trace::start(events,Ok::<_,I::Error>(returned));
+    let open = crate::trace::tail(t);
+    let stat = crate::trace::tail(open);
+    let closed = crate::trace::tail(stat);
+    assert(crate::trace::event(open) == events[1]);
+    assert(crate::trace::event(stat) == events[2]);
+    assert(crate::trace::event(closed) == events[3]);
+}
+
+// The live regular response loader provides the successful same-slot
+// open/stat/read/close trace used by the procfs object join.
+fn read_staged<N:Namespace>(input:&mut RegularInput<N>,path:&[u8],remaining:&mut usize,
+    Ghost(stage):Ghost<Image>,Ghost(installed):Ghost<InstalledImage>,
+    Ghost(object):Ghost<spec_fn(int)->FileIdentity>,Ghost(contents):Ghost<spec_fn(FileIdentity)->Bytes>)
+    -> (r:Result<Vec<u8>,Os<N>>)
+    requires old(input).events().len() == 0, path@ == stage.path,
+        installed.3.contains_key(stage.slot), installed.3[stage.slot] == stage.description,
+        contents(object(stage.description)) == stage.bytes,
+    ensures read::read_result::<RegularInput<N>>(final(input).events(),stage.path,*old(remaining),*final(remaining),
+            match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }),
+        match (r,final(input).events()[2]) {
+            (Ok(bytes),FileEvent::Stat(_,Ok((stat,true)))) =>
+                stat.sampled_identity() == object(installed.3[stage.slot]) &&
+                    bytes@ == contents(stat.sampled_identity()) ==> bytes@ == stage.bytes,
+            _ => true,
+        },
+{
+    let ghost budget = *remaining;
+    let r = response_open::read_regular(input,path,remaining);
+    proof {
+        if let Ok(bytes) = &r {
+            let events = input.events();
+            if events[2] matches FileEvent::Stat(_,Ok((stat,true))) &&
+                stat.sampled_identity() == object(installed.3[stage.slot]) && bytes@ == contents(stat.sampled_identity()) {
+                reopened_stage::<RegularInput<N>>(stage,installed,events,budget,*remaining,bytes@,object,contents);
+            }
+        }
+    }
+    r
+}
+
 // Borrow the staged image when this occurrence's edited spelling names it.
 spec fn replay_files(log:History,other:Files) -> Files {
     |at:Address,path:Bytes| {
@@ -456,6 +541,125 @@ spec fn replay_files(log:History,other:Files) -> Files {
             _ => other(at,path),
         }
     }
+}
+
+proof fn same_expansion(left:Files,right:Files,at:Address,argv:Words,depth:nat,i:int)
+    requires forall|at:Address,path:Bytes| #[trigger] left(at,path) == right(at,path),
+    ensures vendor(left,at,argv,depth,i) == vendor(right,at,argv,depth,i),
+    decreases depth, argv.len() - i,
+{
+    reveal_with_fuel(vendor,2);
+    reveal_with_fuel(vendor_group,2);
+    if 0 <= i < argv.len() {
+        let word = argv[i];
+        let child = at.push((i,0));
+        if include_word(word) {
+            let path = word.skip(1);
+            assert(left(child,path) == right(child,path));
+            if depth > 0 {
+                if let Some(bytes) = left(child,path) {
+                    same_expansion(left,right,child,lexer::tokens(bytes),(depth-1) as nat,0);
+                }
+            }
+        }
+        assert(vendor_group(left,at,word,depth,i) == vendor_group(right,at,word,depth,i));
+        same_expansion(left,right,at,argv,depth,i+1);
+    }
+}
+
+pub(crate) type ChildReads = spec_fn(Address,Bytes)->Option<(FileIdentity,Bytes)>;
+
+pub(crate) open spec fn child_bytes(reads:ChildReads) -> Files {
+    |at:Address,path:Bytes| match reads(at,path) {
+        Some((_,bytes)) => Some(bytes), None => None,
+    }
+}
+
+pub(crate) closed spec fn child_expands(log:History,installed:InstalledImage,depth:nat,reads:ChildReads) -> bool {
+    vendor(child_bytes(reads),Address::empty(),crate::quoting::word_bytes(installed.1.skip(1)),depth,0)
+        == Some(edited_words(log))
+}
+
+// The kernel resolves reached staged paths in the installed child. These
+// projections describe a successful reopen and stable contents of that object.
+pub(crate) open spec fn staged_reopens(log:History,installed:InstalledImage,reads:ChildReads,
+    object:spec_fn(int)->FileIdentity, contents:spec_fn(FileIdentity)->Bytes) -> bool {
+    forall|i:int| 0 <= i < log.len() && (#[trigger] log[i]) is Stage ==> {
+        let reg = log[i]->Stage_0;
+        &&& installed.3.contains_key(reg.image.slot) ==> {
+            let sample = object(installed.3[reg.image.slot]);
+            reads(reg.address,reg.image.path) == Some((sample,contents(sample)))
+        }
+        &&& contents(object(reg.image.description)) == reg.image.bytes
+    }
+}
+
+pub(crate) open spec fn captures_slot<G:OpenFile>(captured:Seq<Arc<G>>,slot:u32,description:int) -> bool {
+    exists|j:int| 0 <= j < captured.len() && (#[trigger] captured[j]).slot() == slot &&
+        captured[j].description() == description
+}
+
+pub(crate) open spec fn captured_owners<F:OpenFile,G:OpenFile>(owners:Seq<Arc<F>>,captured:Seq<Arc<G>>) -> bool {
+    forall|i:int| 0 <= i < owners.len() ==>
+        captures_slot(captured,(#[trigger] owners[i]).slot(),owners[i].description())
+}
+
+pub(crate) proof fn captures_prepared<F:OpenFile>(prior:Seq<Arc<F>>,owners:Seq<Arc<F>>,captured:Seq<Arc<F>>)
+    requires captured == prior + owners,
+    ensures captured_owners(owners,captured),
+{
+    assert forall|i:int| 0 <= i < owners.len() implies
+        captures_slot(captured,(#[trigger] owners[i]).slot(),owners[i].description()) by {
+        assert(captured[prior.len() + i] == owners[i]);
+    }
+}
+
+// Use the hook's actual captured owners and the actual exec argument tail.
+// Each staged occurrence is discharged by the same chronological registration
+// that produced its edited field, including nested response images.
+pub(crate) proof fn installed_rewrite<I:replay::Session<F,E>,F,E,G:OpenFile>(
+    frame:&F,depth:nat,initial:I,observed:I,output:replay::ReplayResult<I::File,E>,
+    args:Vec<Vec<u8>>,owners:crate::staged::Owners<Arc<I::File>>,captured:Seq<Arc<G>>,
+    before:DescriptorTable,enabled:DescriptorTable,ready:DescriptorTable,installed:InstalledImage,
+    reads:ChildReads,object:spec_fn(int)->FileIdentity,contents:spec_fn(FileIdentity)->Bytes,
+)
+    requires
+        replay::returned(frame,depth,initial,observed,output),
+        output == Ok(core::ops::ControlFlow::Continue(Some((args,owners)))),
+        initial.progress().history.len() == 0,
+        I::encoding() == |argv:Words,bytes:Bytes| gnu_represents(bytes,argv),
+        rewritten_agrees(observed.progress().history,I::argv(frame),depth,
+            crate::quoting::word_bytes(args@),child_bytes(reads)),
+        installed.1.len() > 0 &&
+            crate::quoting::word_bytes(installed.1.skip(1)) == crate::quoting::word_bytes(args@),
+        captured_owners(owners.0@,captured), inheritance::hook_effect(captured,before,enabled,false,true),
+        forall|j:int| 0 <= j < captured.len() ==> {
+            let slot = (#[trigger] captured[j]).slot();
+            ready.contains_key(slot) && ready[slot] == enabled[slot]
+        },
+        install_effects(installed,(ready,installed.4),installed.5),
+        staged_reopens(observed.progress().history,installed,reads,object,contents),
+    ensures child_expands(observed.progress().history,installed,depth,reads),
+{
+    let log = observed.progress().history;
+    let actual = child_bytes(reads);
+    let borrowed = replay_files(log,actual);
+    assert forall|at:Address,path:Bytes| #[trigger] borrowed(at,path) == actual(at,path) by {
+        if let Some(Reply::Stage(reg)) = obs::lookup(log,(at,Site::Stage)) {
+            if reg.image.path == path {
+                let i = obs::keys(log).index_of_first((at,Site::Stage))->Some_0;
+                obs::keys(log).index_of_first_ensures((at,Site::Stage));
+                assert(log[i] == Reply::Stage(reg) && log[i].key() == (at,Site::Stage));
+                let k = staged_arguments(frame,depth,initial,observed,output,i);
+                let owner = owners.0@[k];
+                let j = choose|j:int| 0 <= j < captured.len() && (#[trigger] captured[j]).slot() == owner.slot()
+                    && captured[j].description() == owner.description();
+                installed_stage(reg.image,owner,captured,j,before,enabled,ready,installed);
+                assert(actual(at,path) == Some(reg.image.bytes));
+            }
+        }
+    }
+    same_expansion(borrowed,actual,Address::empty(),crate::quoting::word_bytes(args@),depth,0);
 }
 
 spec fn edited_reply(log:History,root:Address,argv:Words,other:Files,reply:Reply) -> bool {

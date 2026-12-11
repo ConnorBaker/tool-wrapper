@@ -336,10 +336,16 @@ verus! {
     }
 
     #[verifier::inline]
-    spec fn install_effects(installed:native_invocation::InstalledImage, ready:Image, process:ProcessContext) -> bool {
+    pub(super) open spec fn install_effects(installed:native_invocation::InstalledImage, ready:Image, process:ProcessContext) -> bool {
         &&& installed.4 == ready.1 && installed.5 == process
         &&& forall|fd:u32| #[trigger] after_exec(fd,ready.0) == installed_fd(installed.3,fd)
     }
+
+    pub(super) proof fn installed_descriptor(installed:native_invocation::InstalledImage,ready:Image,
+        process:ProcessContext,fd:u32)
+        requires install_effects(installed,ready,process),
+        ensures after_exec(fd,ready.0) == installed_fd(installed.3,fd),
+    {}
 
     spec fn reported_errno(log:Seq<Attempt<i32>>, errno:Errno) -> bool {
         log.len() > 0 ==> match log.last() {
@@ -424,7 +430,7 @@ verus! {
         }
     }
 
-    spec fn installed_fd(descriptors:Map<u32,int>, fd:u32) -> Option<int> {
+    pub(super) open spec fn installed_fd(descriptors:Map<u32,int>, fd:u32) -> Option<int> {
         if descriptors.contains_key(fd) { Some(descriptors[fd]) } else { None }
     }
 

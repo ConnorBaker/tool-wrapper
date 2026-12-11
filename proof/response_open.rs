@@ -246,9 +246,9 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
 }
 
 
-fn read_regular<N: Namespace>(io: &mut RegularInput<N>, path: &[u8], remaining: &mut usize)
+pub(crate) fn read_regular<N: Namespace>(io: &mut RegularInput<N>, path: &[u8], remaining: &mut usize)
     -> (r: Result<Vec<u8>,Os<N>>)
-    requires old(io).log@.len() == 0,
+    requires old(io).events().len() == 0,
     ensures crate::read_budget::read_result::<RegularInput<N>>(
         final(io).events(), path@, *old(remaining), *final(remaining),
         match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }),

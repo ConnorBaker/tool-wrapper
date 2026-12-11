@@ -175,6 +175,20 @@ each retained staged descriptor. The borrowed and owned root argv projection
 follows the pinned standard-library clone and publication branches.
 [Publication law](../src/response/chronology.rs) · [Concrete GNU session](../proof/response_walker.rs) · [GNU replay](../proof/gnu_expansion.rs)
 
+For a completed rewrite with edits, the installed-child theorem uses the
+argv after its first word and the descriptor table of that same image. Every
+reached staged spelling still names the response owner's open file
+description after its successful hook and exec. A successful procfs reopen
+creates a fresh description of the same object. The native regular reader
+uses the newly opened descriptor for its identity sample, read and close.
+The GNU expansion over successful child reads therefore gives the edited
+words in order. The theorem assumes that later hooks preserve each staged
+slot, the child leaves that slot live until its procfs lookup, permissions
+allow reopening, and the staged object and unchanged inputs supply stable
+bytes. The raw fork adapter still needs to establish that its child tail
+delivers this exact installed descriptor table.
+[Installed replay](../proof/gnu_expansion.rs) · [Pinned exec image](../proof/exec_runtime.rs) · [Linux procfs descriptor links](https://github.com/torvalds/linux/blob/master/fs/proc/fd.c) · [Linux open(2)](https://man7.org/linux/man-pages/man2/open.2.html)
+
 ## File descriptors and ownership
 
 Track a descriptor by its process, slot, and current lifetime. The slot holds
