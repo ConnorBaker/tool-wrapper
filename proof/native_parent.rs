@@ -55,6 +55,22 @@ pub(crate) trait ForkTimeline: Linux<Error=Error> + native_group::Observed
 }
 
 #[cfg(pinned_response)]
+spec fn last_fork<K: ForkTimeline>(kernel:&K) -> Option<Process> {
+    let launches = kernel.pipe_history().launches;
+    if launches.len() > 0 && launches.last().1 is Ok {
+        Some(launches.last().1->Ok_0)
+    } else { None }
+}
+
+#[cfg(pinned_response)]
+spec fn inherited_from<K: ForkTimeline>(kernel:&K) -> Option<((int,i32),DescriptorTable)> {
+    match last_fork(kernel) {
+        Some(child) => Some((child.key(),child.fork_table())),
+        None => None,
+    }
+}
+
+#[cfg(pinned_response)]
 struct LinuxLaunch<K: ForkTimeline> {
     pipes: Guarded<K>,
     saved: Option<ChildSetup<Mask,Action>>,
@@ -87,20 +103,16 @@ impl<K: ForkTimeline> Parent for LinuxLaunch<K> {
     }
 
     closed spec fn invoked(&self) -> Option<(int,Option<i32>)> {
-        let launches = self.pipes.kernel.pipe_history().launches;
-        if launches.len() > 0 && launches.last().1 is Ok {
-            Some(launches.last().1->Ok_0.fork_fields().0)
-        } else { None }
+        match last_fork(&self.pipes.kernel) {
+            Some(child) => Some(child.fork_fields().0),
+            None => None,
+        }
     }
 
     closed spec fn table(&self) -> DescriptorTable { self.pipes.kernel.table() }
 
     closed spec fn inherited(&self) -> Option<((int,i32),DescriptorTable)> {
-        let launches = self.pipes.kernel.pipe_history().launches;
-        if launches.len() > 0 && launches.last().1 is Ok {
-            let process = launches.last().1->Ok_0;
-            Some((process.key(),process.fork_table()))
-        } else { None }
+        inherited_from(&self.pipes.kernel)
     }
 
     fn protect(&mut self, setup: ChildSetup<Mask,Action>) {
@@ -548,10 +560,16 @@ impl<K: ForkTimeline> Duplicate for Guarded<K> {
 pub(crate) struct ParentRelease<S,K> {
     pub(crate) command: Command,
     pub(crate) stage: Stage<Mask,Error>,
-    pub(crate) inherited: Option<((int,i32),DescriptorTable)>,
     pub(crate) restored: S,
     pub(crate) retiring: K,
     pub(crate) callbacks: (Seq<command_drop::Receipt>,DescriptorTable),
+}
+
+#[cfg(pinned_response)]
+impl<S,K: ForkTimeline> ParentRelease<S,K> {
+    pub(crate) closed spec fn inherited(&self) -> Option<((int,i32),DescriptorTable)> {
+        inherited_from(&self.retiring)
+    }
 }
 
 #[cfg(pinned_response)]
@@ -570,7 +588,7 @@ pub(crate) fn run_command<K,S,P,const MUSL:bool>(
         launch::group_report(&pipes,&r.1@.retiring,r.1@.stage,r.1@.command.invocation().1),
         final(process).queries() == old(process).queries().push(delivery::getpid_opcode(arch)),
         r.1@.command.identity@ == command.identity@,
-        r.1@.stage matches Stage::Spawned(admission,_,_) ==> (r.1@.inherited matches Some((owner,table))
+        r.1@.stage matches Stage::Spawned(admission,_,_) ==> (r.1@.inherited() matches Some((owner,table))
             && owner == (admission.handle,admission.pid) && files::captured_bindings(r.1@.command.captures(),table)
             && match lease {
                 Some(file) => {
@@ -598,13 +616,12 @@ pub(crate) fn run_command<K,S,P,const MUSL:bool>(
     let ghost stage = parent.stage@;
     let ghost owned = command;
     let ghost retiring = parent.pipes.kernel;
-    let ghost inherited = parent.inherited();
     proof {
         assert(launch::reported(stage,delivery::watched_mask(),Error::ImplicitPipes,report));
         assert(launch::signal_reported(stage,&restored,report));
     }
     let (after,callbacks) = command_drop::release(parent.pipes.kernel,command);
-    let receipt = Ghost(ParentRelease { command:owned, stage, inherited, restored, retiring, callbacks:callbacks@ });
+    let receipt = Ghost(ParentRelease { command:owned, stage, restored, retiring, callbacks:callbacks@ });
     (report,receipt,after)
 }
 
@@ -636,7 +653,7 @@ spec fn publication_entry<K,V,C,S>(
     &&& launch::reported(release.stage,delivery::watched_mask(),Error::ImplicitPipes,report)
     &&& launch::signal_reported(release.stage,&release.restored,report)
     &&& (release.stage matches Stage::Spawned(admission,_,_) ==> (
-        release.inherited matches Some((owner,table)) && owner == (admission.handle,admission.pid)
+        release.inherited() matches Some((owner,table)) && owner == (admission.handle,admission.pid)
         && files::captured_bindings(built.1.captures(),table)))
     &&& command_drop::complete(release.command.hooks@,release.callbacks.0,release.retiring.table(),release.callbacks.1)
 }
