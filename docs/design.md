@@ -682,6 +682,15 @@ recover a terminal status while the outcome still carries the primary
 supervision error. A launcher can report an error while an executed program
 can exit with status 127.
 
+The scratch directory contributes one original lock owner. Supervision
+borrows its file to install a separate inherited description reference.
+Completion uses the original owner and its anchored path at cleanup, after
+command destruction and any earlier callback disposal. A returning disposal
+may change the namespace before cleanup starts. The scratch operation makes
+its own binding observation during cleanup and uses the same held descriptor
+to reopen the directory. A duplicate in the vendor or a descendant can keep
+the lock and prevent removal.
+
 The report carries caller signal restoration alongside the command outcome.
 Signal setup saves the ABI mask and child disposition before changing them.
 Restoration submits those same values and reports the results independently.

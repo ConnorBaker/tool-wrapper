@@ -8,6 +8,7 @@ use crate::native_fcntl::Target;
 use crate::native_fd_status;
 use crate::native_metadata::{Stat, file_identity};
 use crate::native_path_status::{self as status, Kernel as PathKernel};
+use crate::{native_pipes::Lease, staged::OpenFile};
 use acquisition::removal::tree as traversal;
 pub(crate) use traversal::{
     Branch, CoordinateScope, admit_named_root, named_admitted, named_outside, named_tree,
@@ -65,13 +66,19 @@ verus! {
     const EINTR:i32 = include!(concat!(env!("RUST_SCRATCH"),"/EINTR.rs"));
     const EWOULDBLOCK:i32 = include!(concat!(env!("RUST_SCRATCH"),"/EWOULDBLOCK.rs"));
 
-    struct Owner { slot:u32, description:i64, inode:FileIdentity }
+    pub(crate) struct Owner { pub(crate) file:Lease, inode:FileIdentity }
+
+    impl Owner {
+        fn raw_slot(&self) -> (slot:u32) ensures slot == self.slot() {
+            self.file.raw_slot()
+        }
+    }
     #[derive(Clone,Copy)]
     enum At<'a> { Cwd, Held(&'a Owner) }
     spec fn valid(table:DescriptorTable, at:At) -> bool {
         match at { At::Cwd=>true, At::Held(owner)=>live(table,*owner) }
     }
-    spec fn base(at:At)->Option<u32> {match at {At::Cwd=>None,At::Held(owner)=>Some(owner.slot)}}
+    spec fn base(at:At)->Option<u32> {match at {At::Cwd=>None,At::Held(owner)=>Some(owner.slot())}}
     struct Open {base:Option<u32>, path:Seq<u8>, flags:u32, mode:u32, answer:Result<(u32,int,FileIdentity),i32>}
     spec fn attempted<F:File>(at:At,path:Seq<u8>,flags:u32,mode:u32,r:Result<F,i32>) -> Open {
         Open {base:base(at),path,flags,mode,answer:match r {Ok(f)=>Ok((f.slot(),f.description(),f.identity())),Err(e)=>Err(e)}}
@@ -81,7 +88,7 @@ verus! {
         &&& forall|slot:u32| #[trigger] table.contains_key(slot) ==> table[slot].description!=f.description()
     }
     spec fn live(table:DescriptorTable, owner:Owner) -> bool {
-        table.contains_key(owner.slot) && table[owner.slot].description == owner.description
+        table.contains_key(owner.slot()) && table[owner.slot()].description == owner.description()
     }
     trait File {
         spec fn slot(&self) -> u32;
@@ -89,9 +96,9 @@ verus! {
         spec fn description(&self) -> int;
     }
     impl File for Owner {
-        closed spec fn slot(&self)->u32 {self.slot}
+        closed spec fn slot(&self)->u32 {self.file.slot()}
         closed spec fn identity(&self)->FileIdentity {self.inode}
-        closed spec fn description(&self)->int {self.description as int}
+        closed spec fn description(&self)->int {self.file.description()}
     }
     spec fn descriptor_view<K:Physical+?Sized>(io:&K) -> DescriptorTable {native_directory::descriptors(io.slots())}
     trait Linux: Physical {
@@ -117,7 +124,7 @@ verus! {
                         &&& ((at matches At::Held(_)) && path@ == b"."@ && flags == (OFlags::RDONLY | OFlags::DIRECTORY |
                              OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::LARGEFILE) && mode == 0) ==>
                             (f.identity() == at->Held_0.inode &&
-                                final(self).slots()[f.slot()].directory == old(self).slots()[at->Held_0.slot].directory)
+                                final(self).slots()[f.slot()].directory == old(self).slots()[at->Held_0.slot()].directory)
                     }
                 };
         fn close(&mut self, slot:u32) -> (raw:i32)
@@ -143,7 +150,7 @@ verus! {
             &&& final(io).slots()==old(io).slots().insert(f.slot(),final(io).slots()[f.slot()])
             &&& (at is Held) && path@ == b"."@ && flags == (OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC) && mode == 0 ==>
                 (f.identity() == at->Held_0.inode &&
-                    final(io).slots()[f.slot()].directory == old(io).slots()[at->Held_0.slot].directory)
+                    final(io).slots()[f.slot()].directory == old(io).slots()[at->Held_0.slot()].directory)
         }
     },
 )]
@@ -182,7 +189,7 @@ fn retry_open<K: Linux>(
             descriptor_view(final(io))==descriptor_view(old(io)).insert(f.slot(),Descriptor {description:f.description(),close_on_exec:true}) &&
             final(io).slots()==old(io).slots().insert(f.slot(),final(io).slots()[f.slot()]) &&
             ((at is Held) && path@==b"."@ ==> f.identity()==at->Held_0.inode &&
-                final(io).slots()[f.slot()].directory == old(io).slots()[at->Held_0.slot].directory),
+                final(io).slots()[f.slot()].directory == old(io).slots()[at->Held_0.slot()].directory),
     },
 )]
 fn open_directory<K: Linux>(io: &mut K, at: At, path: &[u8]) -> Result<K::File, i32> {
@@ -194,13 +201,13 @@ fn open_directory<K: Linux>(io: &mut K, at: At, path: &[u8]) -> Result<K::File, 
 
 #[verus_spec(
     requires live(descriptor_view(old(io)),owner),
-    ensures descriptor_view(final(io))==descriptor_view(old(io)).remove(owner.slot),
-        final(io).slots()==old(io).slots().remove(owner.slot), final(io).frame()==old(io).frame(),
+    ensures descriptor_view(final(io))==descriptor_view(old(io)).remove(owner.slot()),
+        final(io).slots()==old(io).slots().remove(owner.slot()), final(io).frame()==old(io).frame(),
         final(io).allocations()==old(io).allocations(), final(io).returning_context()==old(io).returning_context(),
-        final(io).closes()==old(io).closes().push(owner.slot),
+        final(io).closes()==old(io).closes().push(owner.slot()),
 )]
 fn close_owned<K: Linux>(io: &mut K, owner: Owner) {
-    close_slot(io, owner.slot);
+    close_slot(io, owner.raw_slot());
 }
 
 #[verus_spec(
@@ -224,20 +231,20 @@ verus! {
     // The raw ABI layer supplies the initialized record from this live file.
     trait ReleaseKernel: Linux<File=Owner> + Branch + PathKernel + acquisition::Blocking {
         proof fn observed_inode(&self,target:Target,file:Owner,receipt:native_fd_status::Receipt,result:Stat)
-            requires live(descriptor_view(self),file), file.slot<=i32::MAX,
-                native_fd_status::observed(target,self.linked(),file.slot as i32,receipt,Ok(result)),
+            requires live(descriptor_view(self),file), file.slot()<=i32::MAX,
+                native_fd_status::observed(target,self.linked(),file.slot() as i32,receipt,Ok(result)),
             ensures (result.dev,result.ino)==file.inode;
 
         // Scope assumption on Linux's matching no-follow status observation.
         // The namespace key selected by the checked path is the live directory
         // object for this descriptor, under the documented stable finite layout.
         proof fn matched_root(&self,before:&Self,target:Target,path:Seq<u8>,file:Owner,result:Stat)
-            requires native_ready(before,path), live(descriptor_view(before),file), file.slot<=i32::MAX,
+            requires native_ready(before,path), live(descriptor_view(before),file), file.slot()<=i32::MAX,
                 status::unchanged(before,self), sampled(before,self,target,path,Ok(result)),
                 (result.dev,result.ino)==file.inode,
             ensures named_admitted(self,path),
                 self.frame().entries.contains_key(self.frame().scope.root.1),
-                self.slots()[file.slot].directory == Some(self.frame().entries[self.frame().scope.root.1]);
+                self.slots()[file.slot()].directory == Some(self.frame().entries[self.frame().scope.root.1]);
     }
 
     spec fn native_ready<K:Branch>(kernel:&K,path:Seq<u8>) -> bool {
@@ -248,27 +255,27 @@ verus! {
     enum TryLockError { WouldBlock, Error(i32) }
 
     fn std_try_lock<K:ReleaseKernel>(io:&mut K,target:Target,file:&Owner)->(r:Result<(),TryLockError>)
-        requires file.slot<=i32::MAX, live(descriptor_view(old(io)),*file),
+        requires file.slot()<=i32::MAX, live(descriptor_view(old(io)),*file),
         ensures status::preserved(old(io),final(io)),
             final(io).flock_request().0==acquisition::flock_number(target),
-            final(io).flock_request().1==file.slot, final(io).flock_request().2==LOCK_EX|LOCK_NB,
+            final(io).flock_request().1==file.slot(), final(io).flock_request().2==LOCK_EX|LOCK_NB,
             r==match final(io).flock_request().3 {
                 0=>Ok(()), n if n==-(EWOULDBLOCK as i64)=>Err(TryLockError::WouldBlock),
                 n=>Err(TryLockError::Error((-(n as int)) as i32)),
             },
-            r==Err(TryLockError::WouldBlock) ==> (final(io).blocker() matches Some(other) && other!=file.description),
-            r is Ok ==> !(final(io).blocker() matches Some(other) && other!=file.description),
+            r==Err(TryLockError::WouldBlock) ==> (final(io).blocker() matches Some(other) && other!=file.description()),
+            r is Ok ==> !(final(io).blocker() matches Some(other) && other!=file.description()),
     {
         include!(concat!(env!("RUST_SCRATCH"),"/flock.rs"))
     }
 
     fn descriptor_status<K:ReleaseKernel>(kernel:&mut K,target:Target,file:&Owner)->(r:Result<Stat,i32>)
-        requires live(descriptor_view(old(kernel)),*file), file.slot<=i32::MAX,
+        requires live(descriptor_view(old(kernel)),*file), file.slot()<=i32::MAX,
         ensures status::preserved(old(kernel),final(kernel)),
             r matches Ok(info) ==> (info.dev,info.ino)==file.inode,
     {
         let before=Ghost(*kernel);
-        let (answer,receipt)=native_fd_status::fstat(kernel,target,file.slot as i32);
+        let (answer,receipt)=native_fd_status::fstat(kernel,target,file.raw_slot() as i32);
         proof {
             if let Ok(info)=answer {before@.observed_inode(target,*file,receipt@,info);}
         }
@@ -276,7 +283,7 @@ verus! {
     }
 
     fn descriptor_identity<K:ReleaseKernel>(kernel:&mut K,target:Target,file:&Owner)->(r:Result<FileIdentity,i32>)
-        requires live(descriptor_view(old(kernel)),*file), file.slot<=i32::MAX,
+        requires live(descriptor_view(old(kernel)),*file), file.slot()<=i32::MAX,
         ensures status::preserved(old(kernel),final(kernel)),
             r matches Ok(id) ==> id==file.inode,
     {
@@ -311,14 +318,14 @@ verus! {
         type Error=i32;
         type Handle=Owner;
         closed spec fn identity(file:Owner)->FileIdentity {file.inode}
-        closed spec fn slot(file:Owner)->u32 {file.slot}
-        closed spec fn description(file:Owner)->int {file.description as int}
+        closed spec fn slot(file:Owner)->u32 {file.slot()}
+        closed spec fn description(file:Owner)->int {file.description() as int}
         closed spec fn slots(&self)->DescriptorTable {descriptor_view(&self.kernel)}
         closed spec fn coordinate(&self)->Seq<u8> {self.path@}
         closed spec fn ready(&self)->bool {
             native_ready(&self.kernel,self.path@) &&
                 match self.stage@ {
-                    LeasePhase::Reopened(_,Ok(file)) | LeasePhase::Cleaning(_,file,_) => file.slot<=i32::MAX,
+                    LeasePhase::Reopened(_,Ok(file)) | LeasePhase::Cleaning(_,file,_) => file.slot()<=i32::MAX,
                     _=>true,
                 } &&
                 match self.stage@ {

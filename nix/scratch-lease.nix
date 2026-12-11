@@ -38,7 +38,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   {
     echo '{'
     sed -n '1384,1393p' sys/fs/unix.rs | sed \
-      -e 's/let result = cvt(unsafe { libc::flock(self.as_raw_fd(), \(.*\)) })/let result = acquisition::libc_flock(io,target,file.slot as i32,\1)/' -e 's/libc:://g' \
+      -e 's/let result = cvt(unsafe { libc::flock(self.as_raw_fd(), \(.*\)) })/let result = acquisition::libc_flock(io,target,file.raw_slot() as i32,\1)/' -e 's/libc:://g' \
       -e 's/err.kind() == io::ErrorKind::WouldBlock/err == EWOULDBLOCK/'
     echo '}'
   } > "$out/flock.rs"

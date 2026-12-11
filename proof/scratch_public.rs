@@ -63,6 +63,22 @@ verus! {
         {include!(concat!(env!("RUST_SCRATCH"),"/public_lease.rs"))}
     }
 
+    impl ScratchDirectory<Owner> {
+        pub(crate) closed spec fn held_file(&self) -> Option<Lease> {
+            match self.held_lease() { Some(owner) => Some(owner.file), None => None }
+        }
+
+        pub(crate) fn file_lease(&self) -> (r:Option<&Lease>)
+            ensures match (self.held_file(),r) {
+                (Some(owner),Some(file)) => *file == owner,
+                (None,None) => true,
+                _ => false,
+            },
+        {
+            match self.lease() { Some(owner) => Some(&owner.file), None => None }
+        }
+    }
+
     trait Sink {
         spec fn lines(&self)->Seq<(Seq<char>,Seq<u8>,i32,Result<(),i32>)>;
         fn line(&mut self,format:&str,path:&[u8],error:i32)->(r:Result<(),i32>)
@@ -111,7 +127,7 @@ verus! {
     fn release_owner<K:ReleaseKernel,W:Sink>(directory:ScratchDirectory<Owner>,kernel:K,target:Target,sink:&mut W)
         ->(r:(K,Report<i32>))
         requires directory.lease matches Some(h) && live(descriptor_view(&kernel),h), native_ready(&kernel,directory.path@),
-        ensures descriptor_view(&r.0)==descriptor_view(&kernel).remove(directory.lease.unwrap().slot),
+        ensures descriptor_view(&r.0)==descriptor_view(&kernel).remove(directory.lease.unwrap().slot()),
             !live(descriptor_view(&r.0),directory.lease.unwrap()),*final(sink)==*old(sink),
     {
         let path=directory.path().clone();
@@ -124,7 +140,7 @@ verus! {
         requires directory.lease matches Some(h) ==> live(descriptor_view(&kernel),h) && native_ready(&kernel,directory.path@),
         ensures
             match directory.lease {
-                Some(h)=>descriptor_view(&r.0)==descriptor_view(&kernel).remove(h.slot) && !live(descriptor_view(&r.0),h) && r.1 is Some,
+                Some(h)=>descriptor_view(&r.0)==descriptor_view(&kernel).remove(h.slot()) && !live(descriptor_view(&r.0),h) && r.1 is Some,
                 None=>r.0==kernel && r.1 is None,
             },
             match r.1 {

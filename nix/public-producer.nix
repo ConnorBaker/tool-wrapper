@@ -28,7 +28,7 @@ runCommand "linux-public-producer" { } ''
     echo '{'
     method '^    fn supervise[(]' '^    }' "$TMPDIR/runner" |
       sed -e 's/Tool::run_command_report(/(/' \
-        -e 's/scratch.as_ref().and_then(ScratchDirectory::lease)/match scratch { Some(value) => value.lease(), None => None }/' \
+        -e 's/scratch.as_ref().and_then(ScratchDirectory::lease)/match scratch { Some(value) => value.file_lease(), None => None }/' \
         -e 's/Some(self.name())/Some(name)/'
     echo '}'
   } > "$out/supervisor-inputs.rs"

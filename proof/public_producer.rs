@@ -20,7 +20,7 @@ use crate::{
     native_pipes::{Command as NativeCommand, Lease, retire_configured_stdio},
     native_signals,
     native_wait::Error,
-    scratch_lease::public::ScratchDirectory,
+    scratch_lease::{Owner, public::ScratchDirectory},
     signals::{self, SignalIo},
 };
 
@@ -44,7 +44,7 @@ verus! {
     }
 
     #[cfg(pinned_response)]
-    type Scratch = Option<ScratchDirectory<Lease>>;
+    type Scratch = Option<ScratchDirectory<Owner>>;
 
     #[cfg(pinned_response)]
     type Signals<S,const MUSL:bool> = native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>;
@@ -54,7 +54,7 @@ verus! {
 
     #[cfg(pinned_response)]
     spec fn selected_lease(scratch:Scratch) -> Option<Lease> {
-        match scratch { Some(dir) => dir.held_lease(), None => None }
+        match scratch { Some(dir) => dir.held_file(), None => None }
     }
 
     #[cfg(pinned_response)]

@@ -3183,7 +3183,12 @@ wait. The returning continuation uses the actual native signal adapter for
 that word, with selected-signal disposition, unmask and raise effects from
 its starting caller state. Every other returning branch preserves that
 state. Erasing the low byte of the wait word fails both the result and
-signal-path postconditions. Kani executes the production runner with a
+signal-path postconditions. The scratch lease selected by the actual runner
+is a borrowed view of the file in the public scratch owner. A successful
+lease capture is derived from that same file’s slot and open description,
+which also identify the original descriptor consumed by native scratch
+release. Physical cleanup on the continuation’s actor is a separate
+composition obligation. Kani executes the production runner with a
 hook-owned drop observer.
 Changing the diagnostic to act on setup failure fails both its omission and
 forbidden-emission assertions. The theorem assumes returning logical stderr
