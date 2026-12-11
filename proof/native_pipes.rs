@@ -258,7 +258,7 @@ spec fn adopt(table: DescriptorTable, owner: Option<FileDesc>) -> DescriptorTabl
     match owner { Some(fd) => table.insert(fd.slot as u32,binding(fd)), None => table }
 }
 
-spec fn release(table: DescriptorTable, owner: Option<FileDesc>) -> DescriptorTable {
+spec fn release<V>(table: Map<u32,V>, owner: Option<FileDesc>) -> Map<u32,V> {
     match owner { Some(fd) => table.remove(fd.slot as u32), None => table }
 }
 
@@ -456,13 +456,12 @@ trait Linux: low::Linux {
             launch_channel::LaunchSide::Parent(launch_channel::Outcome::Panic(fault))),
         ensures false;
 
-    // One Linux close consumes a live private slot even if the return value is
-    // an error. `input` selects the explicit public parent-input projection.
-    fn close(&mut self, end: FileDesc, input: bool)
-        requires bound_owner(old(self).table(),Some(end)),
-        ensures final(self).table() == release(old(self).table(),Some(end)),
-            final(self).pipe_history().closed_input == if input { old(self).pipe_history().closed_input.push(end) } else { old(self).pipe_history().closed_input },
-            final(self).pipe_history().launches == old(self).pipe_history().launches, final(self).pipe_history().allocated == old(self).pipe_history().allocated;
+    fn record_closed_input(&mut self, end: Ghost<FileDesc>)
+        ensures native_commit::unchanged_history(old(self),final(self)),
+            final(self).table() == old(self).table(),
+            final(self).pipe_history().closed_input == old(self).pipe_history().closed_input.push(end@),
+            final(self).pipe_history().launches == old(self).pipe_history().launches,
+            final(self).pipe_history().allocated == old(self).pipe_history().allocated;
 
 }
 
@@ -893,7 +892,7 @@ spec fn high_slots(owners:Seq<Option<FileDesc>>) -> bool {
     forall|slot:u32| #[trigger] slots(owners).contains(slot) ==> slot >= 3
 }
 
-spec fn without(table: DescriptorTable, slots: ISet<u32>) -> DescriptorTable {
+spec fn without<V>(table: Map<u32,V>, slots: ISet<u32>) -> Map<u32,V> {
     Map::new(table.dom().filter(|slot:u32| !slots.contains(slot)), |slot:u32| table[slot])
 }
 
@@ -1056,8 +1055,34 @@ proof fn account(s0: DescriptorTable, s1: DescriptorTable, s2: DescriptorTable, 
 }
 
 #[verus_spec(
+    requires bound_owner(old(io).table(),Some(end)),
+    ensures final(io).table() == release(old(io).table(),Some(end)),
+        low::retired(old(io),final(io),end.slot),
+        final(io).pipe_history().closed_input == if input {
+            old(io).pipe_history().closed_input.push(end)
+        } else { old(io).pipe_history().closed_input },
+        final(io).pipe_history().launches == old(io).pipe_history().launches,
+        final(io).pipe_history().allocated == old(io).pipe_history().allocated,
+)]
+fn close_endpoint<K: Linux>(io:&mut K,end:FileDesc,input:bool) {
+    proof_decl! { let ghost before = *io; }
+    let fd = end.as_raw_fd();
+    low::close_owned(io,fd);
+    if input {
+        proof_decl! { let ghost closed = *io; }
+        io.record_closed_input(verus_exec_expr!(Ghost(end)));
+        proof! { native_commit::retain(&before,&closed,io); }
+    }
+}
+
+#[verus_spec(
     requires bound_owner(old(io).table(),owner),
     ensures final(io).table() == release(old(io).table(),owner),
+        native_commit::retains(old(io),final(io)),
+        current_slots(final(io)) == release(current_slots(old(io)),owner),
+        if let Some(end) = owner {
+            low::retired(old(io),final(io),end.slot)
+        } else { native_commit::unchanged_history(old(io),final(io)) },
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
         final(io).pipe_history().allocated == old(io).pipe_history().allocated,
 )]
@@ -1070,6 +1095,8 @@ fn close_scoped<K: Linux>(io: &mut K, owner: Option<FileDesc>) {
 #[verus_spec(
     requires peers(before@,old(io).table(),child,parent),
     ensures final(io).table() == before@,
+        native_commit::retains(old(io),final(io)),
+        current_slots(final(io)) == release(release(current_slots(old(io)),parent),child.owned()),
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
         final(io).pipe_history().allocated == old(io).pipe_history().allocated,
 )]
@@ -1079,12 +1106,15 @@ fn close_pair<K: Linux>(
     child: ChildStdio,
     parent: Option<FileDesc>,
 ) {
+    proof_decl! { let ghost start = *io; }
     let owned = match child {
         ChildStdio::Owned(fd) => Some(fd),
         _ => None,
     };
     close_scoped(io, parent);
+    proof_decl! { let ghost first = *io; }
     close_scoped(io, owned);
+    proof! { native_commit::retain(&start,&first,io); }
 }
 
 #[verus_spec(r =>
@@ -1213,6 +1243,8 @@ proof fn close_frame(table: DescriptorTable, owner: Option<FileDesc>, keep: Opti
 #[verus_spec(
     requires exclusive(old(io).table(),seq![stdin,stdout,stderr]),
     ensures final(io).table() == without(old(io).table(),slots(seq![stdin,stdout,stderr])),
+        native_commit::retains(old(io),final(io)),
+        current_slots(final(io)) == without(current_slots(old(io)),slots(seq![stdin,stdout,stderr])),
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
         final(io).pipe_history().allocated == old(io).pipe_history().allocated,
 )]
@@ -1222,6 +1254,7 @@ fn close_streams<K: Linux>(
     stdout: Option<FileDesc>,
     stderr: Option<FileDesc>,
 ) {
+    proof_decl! { let ghost origin = *io; }
     proof_decl! { let ghost before = io.table(); }
     proof! {
         let owners = seq![stdin,stdout,stderr];
@@ -1231,12 +1264,17 @@ fn close_streams<K: Linux>(
         close_frame(release(before,stdin),stdout,stderr);
     }
     close_scoped(io, stdin);
+    proof_decl! { let ghost first = *io; }
     close_scoped(io, stdout);
+    proof_decl! { let ghost second = *io; }
     close_scoped(io, stderr);
     proof! {
+        native_commit::retain(&origin,&first,&second);
+        native_commit::retain(&origin,&second,io);
         let owners = seq![stdin,stdout,stderr];
         stream_slots(owners,stdin,stdout,stderr);
         assert(io.table() =~= without(before,slots(owners)));
+        assert(current_slots(io) =~= without(current_slots(&origin),slots(owners)));
     }
 }
 
@@ -1553,6 +1591,11 @@ fn spawn<K: Linux>(io: &mut K, command: &mut Command) -> Result<Child, K::Error>
 #[verus_spec(
     requires bound_owner(old(io).table(),endpoint(input)),
     ensures final(io).table() == release(old(io).table(),endpoint(input)),
+        native_commit::retains(old(io),final(io)),
+        current_slots(final(io)) == release(current_slots(old(io)),endpoint(input)),
+        if let Some(end) = endpoint(input) {
+            low::retired(old(io),final(io),end.slot)
+        } else { native_commit::unchanged_history(old(io),final(io)) },
         final(io).pipe_history().closed_input == match endpoint(input) {
         Some(end) => old(io).pipe_history().closed_input.push(end), None => old(io).pipe_history().closed_input,
     }, final(io).pipe_history().launches == old(io).pipe_history().launches, final(io).pipe_history().allocated == old(io).pipe_history().allocated,
@@ -1566,6 +1609,8 @@ fn close_input<K: Linux>(io: &mut K, input: Option<Endpoint>) {
 #[verus_spec(
     requires exclusive(old(io).table(),child.parent_pipes().owners()),
     ensures final(io).table() == without(old(io).table(),slots(child.parent_pipes().owners())),
+        native_commit::retains(old(io),final(io)),
+        current_slots(final(io)) == without(current_slots(old(io)),slots(child.parent_pipes().owners())),
         final(io).pipe_history() == old(io).pipe_history(),
 )]
 fn close_child<K: Linux>(io: &mut K, child: Child) {

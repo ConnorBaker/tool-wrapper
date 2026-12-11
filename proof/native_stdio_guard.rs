@@ -71,7 +71,7 @@ pub(super) trait Bounds: Table + Observations {
 }
 
 pub(super) open spec fn gets_flags(target: fcntl::Target, request: fcntl::Request) -> bool {
-    &&& 0 <= request.fd < 3
+    &&& request.fd >= 0
     &&& request.command == libc::F_GETFD
     &&& request.opcode == fcntl::call(target.abi(),request.fd,libc::F_GETFD,0).opcode
 }
@@ -181,7 +181,7 @@ fn fcntl<K: Linux>(kernel: &mut K, fd: i32, command: i32, flags: i32) -> (value:
 }
 
 fn library_getfd<K: Linux>(io: &mut K, fd:i32) -> (value:i32)
-    requires 0 <= fd < 3,
+    requires fd >= 0,
     ensures observed_flags(old(io),final(io),fd,value),
 {
     let target = io.open_target();
@@ -292,7 +292,7 @@ pub(super) open spec fn retired<K: Linux>(before:&K, after:&K, fd:i32) -> bool {
 }
 
 #[verus_spec(
-    requires 0 <= fd < 3, old(io).table().contains_key(fd as u32),
+    requires fd >= 0, old(io).table().contains_key(fd as u32),
     ensures if old(io).checks_ub() { sampled_flags(old(io),final(io),fd) } else { *final(io)==*old(io) },
         final(io).pipe_history() == old(io).pipe_history(),
 )]
@@ -301,17 +301,15 @@ fn check_open<K: Linux>(io: &mut K, fd: i32) {
 }
 
 #[verus_spec(
-    requires old(io).table().contains_pair(owner.slot,owner.descriptor@),
-    ensures final(io).table() == old(io).table().remove(owner.slot),
-        retired(old(io),final(io),owner.slot as i32),
+    requires fd >= 0, old(io).table().contains_key(fd as u32),
+    ensures final(io).table() == old(io).table().remove(fd as u32),
+        retired(old(io),final(io),fd),
         final(io).pipe_history() == old(io).pipe_history(),
 )]
-fn close_holder<K: Linux>(io: &mut K, owner: Holder) {
+pub(super) fn close_owned<K: Linux>(io: &mut K, fd:i32) {
     proof_decl! { let ghost before = *io; }
-    let fd = owner.as_raw_fd();
     let target = io.open_target();
     proof! {
-        use_type_invariant(&owner);
         io.descriptor_cut();
         assert(has_slot(current_slots(io),fd));
         project_close(current_slots(io),fd);
@@ -326,6 +324,18 @@ fn close_holder<K: Linux>(io: &mut K, owner: Holder) {
         }
         io.descriptor_cut();
     }
+}
+
+#[verus_spec(
+    requires old(io).table().contains_pair(owner.slot,owner.descriptor@),
+    ensures final(io).table() == old(io).table().remove(owner.slot),
+        retired(old(io),final(io),owner.slot as i32),
+        final(io).pipe_history() == old(io).pipe_history(),
+)]
+fn close_holder<K: Linux>(io: &mut K, owner: Holder) {
+    let fd = owner.as_raw_fd();
+    proof! { use_type_invariant(&owner); }
+    close_owned(io,fd);
 }
 
 #[verus_spec(r =>
