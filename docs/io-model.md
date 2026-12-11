@@ -516,14 +516,16 @@ the original Rust error.
 
 The descriptor-relative listing opens a stream on the retained candidate’s
 procfs spelling. Its descriptor slot is fresh relative to the candidate and
-the prior descriptor table. A returning stream setup failure preserves its
-error and closes any descriptor it opened. The iterator clears errno before
+the prior descriptor table. Failure at open adds no slot. A returning setup
+failure after open closes exactly the slot it obtained, once, and keeps the
+setup error even if that close returns an error. The iterator clears errno before
 each libc record read and skips `.` and `..`. GNU and musl read the next
 buffered entry by its record length and refill the stream only when they reach
 the end of the initialized bytes. A zero-length kernel reply or `ENOENT`
 ends enumeration. Another kernel error stops the scan with that errno. A
-returned name and type come from the same initialized record. After preparation reaches a returning result it closes the stream
-before the candidate is returned or discarded. The Rust stream destructor
+returned name and type come from the same initialized record. After preparation reaches a returning result, retirement frees that stream’s
+allocation and closes its slot before the candidate is returned or discarded.
+The remaining descriptor bindings are preserved. The Rust stream destructor
 returns on a successful close or `EINTR`. A different `closedir` error can
 panic after the directory changes already made.
 

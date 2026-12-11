@@ -161,16 +161,20 @@ runCommand "rust-linux-scratch-lease" { } ''
     cd "$gnu_libc"
     tar --use-compress-program=${xz.bin}/bin/xz -xf ${gnuSrc} --strip-components=1 --wildcards \
       '*/sysdeps/unix/sysv/linux/opendir.c' '*/sysdeps/unix/sysv/linux/open64_nocancel.c' \
+      '*/sysdeps/unix/sysv/linux/close_nocancel_nostatus.c' \
       '*/sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h' '*/sysdeps/unix/sysv/linux/x86/bits/fcntl.h'
     (cd sysdeps/unix/sysv/linux && sha256sum --check) <<'HASHES'
   0177f7f7c7f9bf084f3047fd100d3e396417994a08b16adf3c0b0dd7fb89f4b8  opendir.c
   daa78aaa81d7368b823821587ee0f0c04a120dd01f8732a44d0fbde88fc82978  open64_nocancel.c
+  6ad05f2b3eae2446cf669cdbe7f555339081f3acaaebd13309026dbfce3af3b0  close_nocancel_nostatus.c
   HASHES
     gnu_open=sysdeps/unix/sysv/linux/opendir.c
     grep -Fq 'return opendir_tail (__open_nocancel (name, opendir_oflags));' "$gnu_open"
     grep -Fq 'if (__glibc_unlikely (__fstat64_time64 (fd, &statbuf) < 0))' "$gnu_open"
     grep -Fq 'if (__glibc_unlikely (! S_ISDIR (statbuf.st_mode)))' "$gnu_open"
     grep -Fq 'return __alloc_dir (fd, true, 0, &statbuf);' "$gnu_open"
+    test "$(sed -n '59s/.*__close_nocancel_nostatus (fd);/yes/p;131s/.*__close_nocancel_nostatus (fd);/yes/p' "$gnu_open" | wc -l)" -eq 2
+    sed -n '26s/.*INTERNAL_SYSCALL_CALL (close, fd);/io.rollback(opcode,fd)/p' sysdeps/unix/sysv/linux/close_nocancel_nostatus.c > "$out/opendir-gnu-rollback.rs"
     grep -Fq 'opendir_oflags = O_RDONLY|O_NDELAY|O_DIRECTORY|O_LARGEFILE|O_CLOEXEC' sysdeps/unix/sysv/linux/opendir.c
     grep -Fq 'return INLINE_SYSCALL_CALL (openat, AT_FDCWD, file, oflag | O_LARGEFILE,' sysdeps/unix/sysv/linux/open64_nocancel.c
     grep -Fxq '  int mode = 0;' sysdeps/unix/sysv/linux/open64_nocancel.c
@@ -184,6 +188,9 @@ runCommand "rust-linux-scratch-lease" { } ''
   4f9158fa2a76d09d5e51c432c47f3ea67eb5ded62b3964cb277791a4997b79c8  internal/syscall.h
   HASHES
   grep -Fq 'open(name, O_RDONLY|O_DIRECTORY|O_CLOEXEC)' ${muslSrc}/src/dirent/opendir.c
+  sed -n '16s/.*__syscall(SYS_close, fd);/io.rollback(opcode,fd)/p' ${muslSrc}/src/dirent/opendir.c > "$out/opendir-musl-rollback.rs"
+  test -s "$out/opendir-gnu-rollback.rs"
+  test -s "$out/opendir-musl-rollback.rs"
   grep -Fq '__syscall(SYS_fcntl, fd, F_SETFD, FD_CLOEXEC);' ${muslSrc}/src/fcntl/open.c
   for arch in aarch64 x86_64; do
     abi_file="${vendor}/linux-raw-sys-0.12.1/src/$arch/general.rs"

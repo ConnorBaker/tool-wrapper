@@ -1,6 +1,7 @@
 //! Native scratch requests and their ordinary Linux replies.
 
 use super::*;
+use crate::native_direct_output::close_call;
 use crate::native_directory::{self, Physical, Slots};
 use crate::native_directory_stat::{self, Observed};
 use crate::native_dirstream::release::{self, Destructor, Report, Streams};
@@ -299,11 +300,10 @@ verus! {
         Open(DirectoryOpen,Seq<u8>,i64),
         Flag(native_fcntl::Request,i64),
         Allocate(u32,DirectoryBuffer,Result<(),i32>),
-        Close(u32),
     }
 
     struct ListingContext {
-        operations:Seq<DirectoryCall>, opened:Option<u32>, stream:Option<(u32,usize)>, retired:Seq<u32>, open_path:Seq<u8>,
+        operations:Seq<DirectoryCall>, opened:Option<u32>, stream:Option<(u32,usize)>, open_path:Seq<u8>, rollback:Seq<release::Event>,
     }
 
     trait ReadDirectory:
@@ -314,7 +314,7 @@ verus! {
             requires old(self).frame().stream is None, old(self).frame().opened is None, scope.table.contains_key(scope.candidate),
                 crate::staged::names_slot(path@,scope.candidate),
             ensures final(self).returning_context()==old(self).returning_context(), final(self).metadata()==old(self).metadata(), -4095<=raw<=i32::MAX, final(self).frame().operations==old(self).frame().operations.push(DirectoryCall::Open(request,path@,raw)),
-                final(self).frame().retired==old(self).frame().retired, final(self).frame().stream is None, final(self).frame().open_path==path@,
+                final(self).frame().stream is None, final(self).frame().open_path==path@, final(self).frame().rollback==old(self).frame().rollback,
                 final(self).frame().opened==if raw<0 {None} else {Some(raw as u32)},
                 final(self).allocations()==old(self).allocations(),
                 if raw>=0 {
@@ -325,16 +325,16 @@ verus! {
         fn mark(&mut self,request:native_fcntl::Request)->(raw:i64)
             requires request.fd>=0, old(self).frame().opened==Some(request.fd as u32), old(self).slots().contains_key(request.fd as u32),
             ensures final(self).returning_context()==old(self).returning_context(), final(self).metadata()==old(self).metadata(), final(self).frame().opened==old(self).frame().opened, final(self).frame().stream==old(self).frame().stream,
-                final(self).frame().retired==old(self).frame().retired, final(self).frame().open_path==old(self).frame().open_path,
+                final(self).frame().open_path==old(self).frame().open_path,
                 final(self).frame().operations==old(self).frame().operations.push(DirectoryCall::Flag(request,raw)), -4095<=raw<=0,
-                final(self).slots()==native_directory::marked(old(self).slots(),request.fd,raw),
+                final(self).frame().rollback==old(self).frame().rollback, final(self).slots()==native_directory::marked(old(self).slots(),request.fd,raw),
                 final(self).allocations()==old(self).allocations();
 
         fn buffer(&mut self,slot:u32,target:Target,kind:DirectoryBuffer,Ghost(scope):Ghost<ProcDirectory>)->(r:Result<Self::ListingStream,i32>)
             requires slot<=i32::MAX, old(self).frame().opened==Some(slot), old(self).frame().stream is None, !scope.table.contains_key(slot),
                 crate::staged::names_slot(old(self).frame().open_path,scope.candidate),
-            ensures final(self).returning_context()==old(self).returning_context(), final(self).metadata()==old(self).metadata(), final(self).frame().retired==old(self).frame().retired, final(self).frame().open_path==old(self).frame().open_path,
-                final(self).slots()==old(self).slots(),
+            ensures final(self).returning_context()==old(self).returning_context(), final(self).metadata()==old(self).metadata(), final(self).frame().open_path==old(self).frame().open_path,
+                final(self).slots()==old(self).slots(), final(self).frame().rollback==old(self).frame().rollback,
                 final(self).frame().operations==old(self).frame().operations.push(DirectoryCall::Allocate(slot,kind,match r {Ok(_)=>Ok(()),Err(e)=>Err(e)})),
                 match r {
                     Ok(stream)=>{
@@ -350,12 +350,14 @@ verus! {
                         final(self).allocations()==old(self).allocations(),
                 };
 
-        fn close_opened(&mut self,slot:u32)
-            requires old(self).frame().opened==Some(slot),
-            ensures final(self).returning_context()==old(self).returning_context(), final(self).metadata()==old(self).metadata(), final(self).frame().opened is None, final(self).frame().stream==old(self).frame().stream,
-                final(self).frame().retired==old(self).frame().retired.push(slot), final(self).frame().open_path==old(self).frame().open_path,
-                final(self).frame().operations==old(self).frame().operations.push(DirectoryCall::Close(slot)),
-                final(self).allocations()==old(self).allocations(), final(self).slots()==old(self).slots().remove(slot);
+        // The rollback syscall releases the raw owner without changing libc errno.
+        fn rollback(&mut self,opcode:u32,fd:i32)->(raw:i64)
+            requires native_directory::has_slot(old(self).slots(),fd), old(self).frame().opened==Some(fd as u32),
+            ensures -4095<=raw<=0,
+                final(self).returning_context()==old(self).returning_context(), final(self).metadata()==old(self).metadata(),
+                final(self).frame()==(ListingContext{opened:None,rollback:old(self).frame().rollback.push(
+                    release::Event::Close(crate::native_commit::Call::Close(opcode,fd),raw)),..old(self).frame()}),
+                final(self).allocations()==old(self).allocations(), final(self).slots()==old(self).slots().remove(fd as u32);
 
         // In the returning source projection, the owner finishes dropping.
         // The native destructor itself has already consumed the resources.
@@ -363,7 +365,6 @@ verus! {
             requires old(self).frame().stream==Some((stream.world().cursor,stream.key())),
                 !old(self).allocations().contains_key(stream.key()), !old(self).slots().contains_key(stream.world().cursor),
             ensures final(self).frame().stream is None, final(self).frame().opened==old(self).frame().opened,
-                final(self).frame().retired==old(self).frame().retired.push(stream.world().cursor),
                 final(self).slots()==old(self).slots(), final(self).allocations()==old(self).allocations(),
                 final(self).returning_context()==old(self).returning_context(), report.destructor==Destructor::Returned;
     }
@@ -381,9 +382,9 @@ verus! {
                         Target::Gnu(_)=>exists|observed:Result<BlockStat,i32>|
                             #[trigger] native_directory_stat::observed(target,slot as i32,metadata,observed) &&
                             match observed {
-                                Err(e)=>end.len()==2 && end[1]==DirectoryCall::Close(slot) && r==Err(e),
+                                Err(e)=>end.len()==1 && r==Err(e),
                                 Ok(stat) if stat.mode & 0o170000!=0o040000=>
-                                    end.len()==2 && end[1]==DirectoryCall::Close(slot) && r==Err(ENOTDIR),
+                                    end.len()==1 && r==Err(ENOTDIR),
                                 Ok(stat)=>allocated(end,1,slot,buffer_for(stat),r),
                             },
                         Target::Musl(abi)=>metadata.len()==0 && end.len()>1 && match end[1] {
@@ -400,7 +401,7 @@ verus! {
     spec fn allocated<S:Stream>(calls:Seq<DirectoryCall>,at:int,slot:u32,kind:DirectoryBuffer,r:Result<S,i32>)->bool {
         calls.len()>at && match r {
             Ok(stream)=>calls.len()==at+1 && calls[at]==DirectoryCall::Allocate(slot,kind,Ok(())) && stream.world().cursor==slot,
-            Err(e)=>calls.len()==at+2 && calls[at]==DirectoryCall::Allocate(slot,kind,Err(e)) && calls[at+1]==DirectoryCall::Close(slot),
+            Err(e)=>calls.len()==at+1 && calls[at]==DirectoryCall::Allocate(slot,kind,Err(e)),
         }
     }
 
@@ -412,6 +413,37 @@ verus! {
         assert(native_directory::marked(slots,fd,raw).remove(fd as u32) =~= slots.remove(fd as u32));
     }
 
+    // An open failure owns no new slot. A later failure releases the one
+    // returned by open, with a single raw close that leaves its error intact.
+    spec fn rollback_effect<S>(target:Target,calls:Seq<DirectoryCall>,events:Seq<release::Event>,r:Result<S,i32>)->bool {
+        match calls.first() {
+            DirectoryCall::Open(_,_,raw) if raw>=0 && r is Err => events.len()==1 &&
+                match events[0] {
+                    release::Event::Close(call,word)=>call==close_call(target.abi(),raw as i32) && -4095<=word<=0,
+                    _=>false,
+                },
+            _=>events.len()==0,
+        }
+    }
+
+    fn rollback<K:ReadDirectory>(io:&mut K,target:Target,fd:i32)->(raw:i64)
+        requires native_directory::has_slot(old(io).slots(),fd), old(io).frame().opened==Some(fd as u32),
+        ensures -4095<=raw<=0,
+            final(io).returning_context()==old(io).returning_context(), final(io).metadata()==old(io).metadata(),
+            final(io).frame()==(ListingContext{opened:None,rollback:old(io).frame().rollback.push(
+                release::Event::Close(close_call(target.abi(),fd),raw)),..old(io).frame()}),
+            final(io).allocations()==old(io).allocations(), final(io).slots()==old(io).slots().remove(fd as u32),
+    {
+        let opcode=match target {
+            Target::Gnu(Abi::Arm)|Target::Musl(Abi::Arm)=>crate::native_commit::arm::__NR_CLOSE,
+            Target::Gnu(Abi::X86)|Target::Musl(Abi::X86)=>crate::native_commit::x86::__NR_CLOSE,
+        };
+        match target {
+            Target::Gnu(_)=>include!(concat!(env!("RUST_SCRATCH"),"/opendir-gnu-rollback.rs")),
+            Target::Musl(_)=>include!(concat!(env!("RUST_SCRATCH"),"/opendir-musl-rollback.rs")),
+        }
+    }
+
     fn libc_opendir<K:ReadDirectory>(io:&mut K,target:Target,path:&[u8],scope:Ghost<ProcDirectory>)->(r:Result<K::ListingStream,i32>)
         requires old(io).frame().stream is None, old(io).frame().opened is None, scope@.table.contains_key(scope@.candidate),
             crate::staged::names_slot(path@,scope@.candidate),
@@ -419,6 +451,8 @@ verus! {
             final(io).frame().opened is None, final(io).frame().open_path==path@,
             dir_result(final(io).frame().operations.skip(old(io).frame().operations.len() as int),
                 final(io).metadata().skip(old(io).metadata().len() as int),target,path@,r),
+            rollback_effect(target,final(io).frame().operations.skip(old(io).frame().operations.len() as int),
+                final(io).frame().rollback.skip(old(io).frame().rollback.len() as int),r),
             match r {
                 Ok(stream)=>{
                     let world=stream.world();
@@ -428,7 +462,6 @@ verus! {
                     &&& final(io).slots().contains_key(world.cursor) && stream.key()!=0
                     &&& native_directory::descriptors(final(io).slots().remove(world.cursor))==scope@.table
                     &&& final(io).allocations().contains_key(stream.key()) && final(io).allocations()[stream.key()]==world.cursor
-                    &&& final(io).frame().retired==old(io).frame().retired
                 },
                 Err(_)=>final(io).frame().stream is None && native_directory::descriptors(final(io).slots())==scope@.table,
             },
@@ -436,6 +469,7 @@ verus! {
         let request=directory_request(target);
         let raw=io.open_slot(request,path,scope);
         let ghost start=old(io).frame().operations.len() as int;
+        let ghost first=old(io).frame().rollback.len() as int;
         proof {
             assert(io.frame().operations.skip(start) =~= seq![DirectoryCall::Open(request,path@,raw)]);
         }
@@ -451,9 +485,10 @@ verus! {
                     Ok(_)=>None,
                 };
                 if let Some(error)=error {
-                    io.close_opened(slot);
-                    proof {assert(io.frame().operations.skip(start) =~=
-                        seq![DirectoryCall::Open(request,path@,raw),DirectoryCall::Close(slot)]);}
+                    let word=rollback(io,target,slot as i32);
+                    proof {
+                        assert(io.frame().rollback.skip(first) =~= seq![release::Event::Close(close_call(target.abi(),slot as i32),word)]);
+                    }
                     return Err(error);
                 }
                 DirectoryBuffer::Clamped(native_fdopendir::clamp(observed.unwrap()))
@@ -476,11 +511,10 @@ verus! {
             let reply=match &result {Ok(_)=>Ok(()),Err(e)=>Err(*e)};
             assert(io.frame().operations.skip(start) =~= before.push(DirectoryCall::Allocate(slot,buffer,reply)));
         }
-        if let Err(e)=result {
-            io.close_opened(slot);
+        if let Err(_)=result {
+            let word=rollback(io,target,slot as i32);
             proof {
-                assert(io.frame().operations.skip(start) =~=
-                    before.push(DirectoryCall::Allocate(slot,buffer,Err(e))).push(DirectoryCall::Close(slot)));
+                assert(io.frame().rollback.skip(first) =~= seq![release::Event::Close(close_call(target.abi(),slot as i32),word)]);
             }
         }
         result
@@ -493,6 +527,8 @@ verus! {
             final(io).frame().opened is None, final(io).frame().open_path==path@,
             dir_result(final(io).frame().operations.skip(old(io).frame().operations.len() as int),
                 final(io).metadata().skip(old(io).metadata().len() as int),target,path@,r),
+            rollback_effect(target,final(io).frame().operations.skip(old(io).frame().operations.len() as int),
+                final(io).frame().rollback.skip(old(io).frame().rollback.len() as int),r),
             match r {
                 Ok(stream)=>{
                     let world=stream.world();
@@ -514,7 +550,6 @@ verus! {
             list.entries.key()!=0, old(io).slots().contains_key(list.cursor().0), list.cursor().0<=i32::MAX,
             old(io).allocations().contains_key(list.entries.key()), old(io).allocations()[list.entries.key()]==list.cursor().0,
         ensures final(io).frame().stream is None, final(io).frame().opened==old(io).frame().opened,
-            final(io).frame().retired==old(io).frame().retired.push(list.cursor().0),
             final(io).slots()==old(io).slots().remove(list.cursor().0),
             final(io).allocations()==old(io).allocations().remove(list.entries.key()), final(io).returning_context(),
     {
