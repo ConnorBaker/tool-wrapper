@@ -644,8 +644,13 @@ the result of the flag update. A failed musl `F_GETFL` reaches its path-only
 bit test as `-1` and yields `EBADF`. GNU returns the errno from its failed
 `F_GETFL`. Linux ignores the unused variadic word for that command. The
 original Rust open requests close-on-exec, so these admission steps preserve
-the descriptor table. The directory metadata sample and allocator are
-scoped boundary inputs. [Pinned admission](../proof/native_fdopendir.rs).
+the descriptor table. GNU issues one raw `fstat`. Musl first issues `fstat`,
+probes `F_GETFD` after `EBADF`, and uses the empty-path status request if
+the descriptor probe succeeds. An `EINVAL` there leads to the scoped
+`/proc/self/fd` lookup. Each branch reports its selected raw error and
+reads initialized mode and block size only on success. The kernel's metadata
+fields, libc allocation and stable procfs binding remain scoped inputs.
+[Pinned admission](../proof/native_fdopendir.rs) · [Native metadata route](../proof/native_directory_stat.rs).
 Both libcs can reuse their record buffer
 on the next read and translate a kernel `getdents64` `ENOENT` to exhaustion.
 Both free the stream and issue one close of its original slot. musl maps a
