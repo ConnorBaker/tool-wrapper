@@ -256,7 +256,7 @@ fn create_helper<I: Create>(
         }
         pinned!("reply.rs");
     }
-    Err(Error::StagingNamesExhausted { parent: Ghost(base@) })
+    verus_exec_expr!(Err(Error::StagingNamesExhausted { parent: Ghost(base@) }))
 }
 
 verus! {
