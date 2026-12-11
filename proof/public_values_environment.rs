@@ -9,8 +9,8 @@ macro_rules! pinned {
 
 verus! {
 
-pub(super) type Bytes = Seq<u8>;
-pub(super) type Rows = Option<Seq<Bytes>>;
+pub(crate) type Bytes = Seq<u8>;
+pub(crate) type Rows = Option<Seq<Bytes>>;
 
 #[derive(Clone, Copy)]
 enum Libc { Gnu, Musl }
@@ -24,7 +24,7 @@ pub(super) closed spec fn raw_rows(guard: Guard<'_>) -> Rows {
     match guard.rows { None => None, Some(rows) => Some(rows.deep_view()) }
 }
 
-pub(super) open spec fn c_row(row: Bytes) -> bool {
+pub(crate) open spec fn c_row(row: Bytes) -> bool {
     row.len() > 0 && row.last() == 0 && !row.drop_last().contains(0)
 }
 
@@ -35,16 +35,16 @@ pub(super) trait Environment {
             match self.rows() { None => true, Some(rows) => rows.all(|row: Bytes| c_row(row)) };
 }
 
-pub(super) open spec fn binding(row: Bytes, name: Bytes) -> bool {
+pub(crate) open spec fn binding(row: Bytes, name: Bytes) -> bool {
     name.len() < row.len() - 1 && row[name.len() as int] == b'=' && name.is_prefix_of(row)
 }
 
-pub(super) open spec fn first(rows: Seq<Bytes>, name: Bytes, index: int) -> bool {
+pub(crate) open spec fn first(rows: Seq<Bytes>, name: Bytes, index: int) -> bool {
     0 <= index < rows.len() && binding(rows[index], name)
         && forall|i: int| 0 <= i < index ==> !binding(rows[i], name)
 }
 
-pub(super) open spec fn lookup(rows: Rows, name: Bytes) -> Option<Bytes> {
+pub(crate) open spec fn lookup(rows: Rows, name: Bytes) -> Option<Bytes> {
     if name.len() == 0 || name.contains(0) {
         None
     } else if let Some(rows) = rows {
@@ -114,6 +114,26 @@ fn libc_getenv<'a>(guard: &Guard<'a>, name: &[u8]) -> (r: Option<(&'a [u8],usize
         i += 1;
     }
     None
+}
+
+// libc execvp borrows the first PATH value from the same live array that
+// its wrapper passes to execvpe. The returned view excludes only the NUL.
+pub(crate) fn exec_path<'a>(rows: Option<&'a [&'a [u8]]>, gnu: bool) -> (path: Option<&'a [u8]>)
+    requires rows matches Some(raw) ==> raw.deep_view().all(|row: Bytes| c_row(row)),
+    ensures match path { Some(value) => Some(value@), None => None }
+        == lookup(match rows { Some(raw) => Some(raw.deep_view()), None => None }, b"PATH"@),
+{
+    let libc = if gnu { Libc::Gnu } else { Libc::Musl };
+    let guard = Guard { rows, libc };
+    proof { reveal_byteslit(b"PATH"); }
+    match libc_getenv(&guard,b"PATH") {
+        Some((row,start)) => {
+            let result = slice_subrange(row,start,row.len() - 1);
+            proof { assert(result@ =~= row@.drop_last().skip(start as int)); }
+            Some(result)
+        },
+        None => None,
+    }
 }
 
 fn copy(row: &[u8], start: usize) -> (r: Vec<u8>)

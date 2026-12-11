@@ -806,13 +806,31 @@ makes the lock-protected snapshot and inherited fork view coherent.
 The child prefix uses the named descriptor, credential, session and
 signal effects. Linux resolves `chdir` from the child's root and cwd and
 returns its error when it fails. The libc `execvp` call uses the actual cwd,
-program, argv and `environ` at dispatch. Lookup and fallback for a bare
-program name are libc behavior. Hook effects, premature termination,
+program, argv and `environ` at dispatch. The libc lookup refinement below checks how the pinned libraries turn
+these operands into ordered kernel attempts. Hook effects, premature termination,
 kernel progress and the failure channel's progress remain in the
 lifecycle boundary. The fixture distinguishes environment application
 before hooks, discarded environment order, and execution after cwd or
 hook failure. The verifier also rejects an inverted clear guard and a
 child setup that skips `chdir`.
+
+The pinned GNU 2.44 and musl 1.2.6 lookup adapters refine the
+[program lookup law](./io-model.md#program-lookup-and-image-replacement)
+through the exact `execvp` environment argument and their native
+`execve` operand projections. The proof derives the first live PATH
+binding, each candidate and the result after any finite returning search.
+The GNU `ENOEXEC` case contributes a shell attempt with the candidate
+pathname and the original argument suffix. Its failure retains the raw
+reply for that candidate. The musl trace has no such attempt. The source
+check uses the patched Nixpkgs libcs and includes the GNU default path
+and per-thread stack allocation cutoff. Advancing past the colon when
+skipping an oversized GNU field fails the candidate-position proof.
+Live C storage, stable cwd and environment through lookup, thread-local
+errno, compiler and ABI behavior, and Linux request effects remain
+premises. The lookup proof finishes at the kernel transfer or exact
+returning errno. Composing its raw calls with the supervised descriptor
+and installed-image receipt remains an integration obligation.
+[Lookup refinement](../proof/execvp.rs) · [Pinned source](../nix/execvp.py)
 
 The supervised entry registers its own child hook on the command it
 passes to Rust. Once argument and environment validation and Rust stdio

@@ -8,7 +8,7 @@ use crate::{
 use vstd::prelude::*;
 
 #[path = "public_values_environment.rs"]
-mod environment;
+pub(super) mod environment;
 
 use environment::{Environment, lookup, observed, var_os};
 

@@ -1513,6 +1513,61 @@ and signal handlers govern whether execution reaches these points.
 [Rust pre-exec](https://doc.rust-lang.org/std/os/unix/process/trait.CommandExt.html#tymethod.pre_exec) ·
 [Linux sequenced-packet sockets](https://man7.org/linux/man-pages/man7/unix.7.html)
 
+### Program lookup and image replacement
+
+An admitted native command passes libc its program bytes, argument vector
+and the environment cell after any command-specific override. The current
+directory and raw environment remain the same throughout one returning
+lookup. The first live `PATH=` entry supplies the search path. An empty
+value is present and an empty field tries the bare name relative to the
+current directory. An absent value uses `/run/current-system/sw/bin:/bin:/usr/bin:/nix/var/nix/profiles/default/bin`
+on the pinned Nixpkgs GNU libc or `/usr/local/bin:/bin:/usr/bin` on musl.
+Each kernel attempt receives the same raw environment pointer and rows
+that the native command installed or inherited.
+
+A blank program name reports `ENOENT` with no execution attempt. A name
+containing a slash starts with a single literal pathname attempt. Other
+names at most 255 bytes are tried in search-path order. A nonempty field
+contributes its bytes followed by a slash and the complete name. Both
+libcs skip fields at least 4096 bytes. On the pinned GNU libc, skipping
+an oversized field that ends in a colon also leads to a bare-name
+attempt before the following field. The GNU stack-allocation guard can
+reject the lookup with `ENAMETOOLONG` before the first attempt. A name
+over 255 bytes is rejected with the same code. No normalization changes
+the candidate spelling or `argv[0]`.
+
+A successful kernel replacement ends the trace. During search both libcs
+continue after `ENOENT`, `ENOTDIR` and `EACCES`. GNU also continues
+after `ESTALE`, `ENAMETOOLONG`, `ENODEV` and `ETIMEDOUT`. Any
+other returning error ends the search. On exhaustion a prior retryable
+`EACCES` takes priority over the last returning error. When every field
+was skipped, musl reports its initial `ENOENT`, and GNU retains incoming
+errno. A literal pathname has no search retries.
+
+A GNU kernel attempt that returns `ENOEXEC` gives the same pathname
+to `/bin/sh` with shell argument zero, the attempted pathname, and
+the original arguments starting at index one. It supplies the same
+environment. A returning shell failure is the error for that candidate.
+With a slash, it is final. In a search it follows the same continuation
+and priority rule as other returning errors. GNU returns `E2BIG`
+before the shell attempt if the argument count reaches `INT_MAX`.
+Musl reports `ENOEXEC` without a shell attempt. The shell's behavior
+after its image is installed belongs to that image.
+
+The law assumes live finite C arrays and strings, the pinned libc and
+ABI, a stable environment cell and its storage throughout lookup, and
+the named effects of Linux `execve`. A returning `execve` attempt
+supplies precisely its saved error. Successful replacement transfers
+the current cwd, selected arguments and environment under the Linux
+loader, descriptor, and signal contracts. Permissions, format
+recognition, mount and namespace resolution, and errors after irreversible
+teardown belong to Linux. Lookup can reach a terminal outcome if each
+attempt returns or transfers, the necessary internal storage is live,
+and the environment observation makes progress.
+
+[Linux exec family](https://man7.org/linux/man-pages/man3/exec.3.html)
+· [Kernel execve contract](https://man7.org/linux/man-pages/man2/execve.2.html)
+
 ## Connecting the model to Linux
 
 The native signal-receipt, setup, restoration and exit-status adapters run in Kani against

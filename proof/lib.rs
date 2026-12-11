@@ -149,6 +149,7 @@ mod elf_wire_rows;
 mod elf_wire_tables;
 #[verus_verify]
 mod exec_runtime;
+mod execvp;
 #[verus_verify]
 mod native_arguments;
 #[cfg(pinned_elf)]
