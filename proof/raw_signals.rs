@@ -4,6 +4,7 @@ use crate::native_commit::{Abi, musl_return};
 use crate::native_delivery::Mask;
 use crate::native_fcntl::Target;
 use crate::native_pipes::gnu_return;
+use crate::wake::{self, Timeline};
 use vstd::{iset::ISet, prelude::*};
 
 macro_rules! pinned {
@@ -161,8 +162,7 @@ pub(crate) struct RawMask {
     pub(crate) previous:Option<Mask>,
 }
 
-pub(crate) trait MaskKernel {
-    spec fn blocked(&self) -> Mask;
+pub(crate) trait MaskKernel: Timeline {
     spec fn pending(&self) -> ISet<i32>;
     spec fn masks(&self) -> Seq<(MaskCall,i64)>;
 
@@ -177,6 +177,10 @@ pub(crate) trait MaskKernel {
             bytes != 8 ==> r.word == -22,
             final(self).blocked() == if r.word == 0 { changed(old(self).blocked(),how,input) } else { old(self).blocked() },
             r.previous == if r.word == 0 && copy_previous { Some(old(self).blocked()) } else { None },
+            final(self).owner() == old(self).owner(),
+            forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
+            wake::same_guard(old(self),final(self)) && wake::guarded(old(self))
+                ==> wake::undrained(old(self).schedule(),final(self).schedule()),
         no_unwind;
 }
 
@@ -212,8 +216,13 @@ pub(crate) fn change_mask<K:MaskKernel>(io:&mut K,target:Target,how:i32,input:Ma
         let call = mask_call(target,how,input,copy_previous);
         let raw = final(io).masks().last().1;
         &&& final(io).masks() == old(io).masks().push((call,raw))
+        &&& -4095 <= raw <= 0
         &&& r == returned(target,raw,old(io).blocked(),copy_previous)
         &&& final(io).blocked() == if r is Ok { changed(old(io).blocked(),how,call.input) } else { old(io).blocked() }
+        &&& final(io).owner() == old(io).owner()
+        &&& (forall|n:i32| #[trigger] final(io).disposition(n) == old(io).disposition(n))
+        &&& (wake::same_guard(old(io),final(io)) && wake::guarded(old(io))
+            ==> wake::undrained(old(io).schedule(),final(io).schedule()))
     }),
     no_unwind
 {

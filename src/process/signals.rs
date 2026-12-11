@@ -3,6 +3,56 @@
 #[cfg(verus_keep_ghost)]
 use vstd::{iset::ISet, prelude::*};
 
+verus! {
+    #[derive(Clone, Copy)]
+    pub(crate) struct Mask {
+        pub(crate) word: u64,
+    }
+
+    impl Mask {
+        pub(crate) open spec fn members(&self) -> ISet<i32> {
+            ISet::new(|n: i32| 1 <= n <= 64 && (self.word & (1u64 << ((n - 1) as u32))) != 0)
+        }
+
+        pub(crate) proof fn empty(self)
+            requires self.word == 0,
+            ensures self.members() =~= ISet::<i32>::empty(),
+        {
+            assert forall|n:i32| !#[trigger] self.members().contains(n) by {
+                let bit = (n - 1) as u32;
+                assert((0u64 & (1u64 << bit)) == 0) by (bit_vector);
+            }
+        }
+    }
+
+#[derive(Clone, Copy)]
+pub(crate) enum Restorer {
+    Absent, Unspecified, Address(usize), GnuRt, Musl, MuslRt,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct KernelAction {
+    pub(crate) handler: usize,
+    pub(crate) flags: u64,
+    pub(crate) restorer: Restorer,
+    pub(crate) mask: Mask,
+}
+
+
+pub(crate) trait SignalState {
+    spec fn blocked(&self) -> Mask;
+    spec fn disposition(&self, signal:i32) -> KernelAction;
+}
+
+pub(crate) open spec fn child_observation<S: SignalState + ?Sized>(state: &S) -> (Mask, KernelAction) {
+    (state.blocked(),state.disposition(17))
+}
+
+pub(crate) open spec fn can_wait(observed: (Mask, KernelAction)) -> bool {
+    observed.0.members().contains(17) && observed.1.handler == 0 && observed.1.flags & 3u64 == 0
+}
+}
+
 /// Failed restoration of a job-control signal disposition during supervision.
 #[derive(Debug)]
 pub struct UnrestoredStop<E> {
@@ -106,6 +156,7 @@ proof_trait! {
             // Effective mask bits, as interpreted by the calling thread's ABI.
             spec fn members(mask: Self::Mask) -> ISet<i32>;
             spec fn mask_change(&self) -> Option<MaskChange>;
+            spec fn child_observation(&self) -> (Mask, KernelAction);
         }
 
         type Mask;
@@ -118,6 +169,8 @@ proof_trait! {
                 Ok(mask) => Phase::Blocked(mask),
                 Err(error) => Phase::BlockFailed(error),
             },
+                result is Ok ==> final(self).child_observation().0.members() =~=
+                    old(self).child_observation().0.members().union(Self::members(*watched)),
         }
 
         fn default_child(&mut self) -> (result: Result<Self::Child, Self::Error>) {
@@ -126,6 +179,9 @@ proof_trait! {
                 Ok(child) => Phase::Ready(old(self).phase()->Blocked_0, child),
                 Err(error) => Phase::SetupFailed(old(self).phase()->Blocked_0, error),
             },
+                final(self).child_observation().0 == old(self).child_observation().0,
+                result is Ok ==> final(self).child_observation().1.handler == 0
+                    && final(self).child_observation().1.flags & 3u64 == 0,
         }
 
         fn restore_child(&mut self, child: &Self::Child) -> (result: Result<(), Self::Error>) {
@@ -180,7 +236,11 @@ type SetupResult<M, A, E> = Result<(M, A), (E, SignalRestoration<E>)>;
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).phase() == Phase::Setup(*watched),
     ensures match result {
-        Ok((mask, child)) => final(io).phase() == Phase::Ready(mask, child),
+        Ok((mask, child)) => final(io).phase() == Phase::Ready(mask, child)
+            && final(io).child_observation().0.members() =~=
+                old(io).child_observation().0.members().union(S::members(*watched))
+            && final(io).child_observation().1.handler == 0
+            && final(io).child_observation().1.flags & 3u64 == 0,
         Err((error, SignalRestoration::Unchanged)) => final(io).phase() == Phase::BlockFailed(error),
         Err((error, SignalRestoration::Rollback { mask })) =>
             final(io).phase() matches Phase::RollbackAttempted(saved, original, rollback) &&
@@ -242,7 +302,7 @@ proof_trait! {
             spec fn schedule(&self) -> Schedule;
             spec fn owner(&self) -> (int,i32);
             spec fn connected(&self) -> bool;
-            spec fn child_signal(&self) -> (bool,usize,u32);
+            spec fn child_signal(&self) -> (bool,usize,u64);
         }
 
         type Action;

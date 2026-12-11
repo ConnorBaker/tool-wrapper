@@ -21,14 +21,17 @@ use supervised_command::{Child, Effect, HookBatch};
 verus! {
 
 // A successful private launch channel establishes an exclusive wait timeline
-// for that Process. Taking its witness makes no descriptor or process call.
+// for that Process. Ordinary parent fork and its private launch handshake
+// preserve the setup observation in this same calling thread. Taking the
+// witness makes no descriptor or process call.
 trait ForkTimeline: Linux<Error=Error> {
     type Child: native_child::Kernel;
 
-    fn established(&mut self, process: &Process) -> (native: Self::Child)
+    fn established(&mut self, process: &Process, observed: Ghost<(Mask, signals::KernelAction)>) -> (native: Self::Child)
         requires old(self).pipe_history().launches.len() > 0,
             old(self).pipe_history().launches.last().1 == Ok(*process),
-        ensures native.owner() == process.key(), wake::guarded(&native), final(self).pipe_history() == old(self).pipe_history(),
+        ensures native.owner() == process.key(), signals::child_observation(&native) == observed@,
+            final(self).pipe_history() == old(self).pipe_history(),
             final(self).table() == old(self).table(), final(self).trace() == old(self).trace();
 }
 
@@ -96,7 +99,9 @@ impl<T: native_group::Linux,K: ForkTimeline> Parent for LinuxLaunch<T,K> {
         self.stage = Ghost(Stage::Armed(self.stage@->Configured_0));
     }
 
-    fn spawn(&mut self, command: &mut Command, watched: &Mask) -> Result<Self::Child,Error> {
+    fn spawn(&mut self, command: &mut Command, watched: &Mask,
+        signals: &impl SignalIo<Mask=Mask,Child=Action,Error=Error>,
+    ) -> Result<Self::Child,Error> {
         let ghost group = self.stage@->Armed_0;
         match launch_adapter(&mut self.pipes,command,watched) {
             Err(error) => {
@@ -104,7 +109,7 @@ impl<T: native_group::Linux,K: ForkTimeline> Parent for LinuxLaunch<T,K> {
                 Err(error)
             }
             Ok(child) => {
-                let native = self.pipes.kernel.established(child.receipt());
+                let native = self.pipes.kernel.established(child.receipt(),Ghost(signals.child_observation()));
                 proof { child.output_peers(self.pipes.kernel.table()); }
                 let owned = native_child::admit(child,native,Ghost(group));
                 self.stage = Ghost(Stage::Spawned(owned.state().admission,*watched,None));
@@ -348,19 +353,19 @@ impl<'a,D: response_stage::Fcntl<Lease>> Duplicate for LeaseDuplicate<'a,D> {
 }
 
 #[cfg(pinned_response)]
-fn run_command<T,K,S,D,P>(
+fn run_command<T,K,S,D,P,const MUSL:bool>(
     terminal: T, pipes: K, command: Command, duplicate: &D, lease: Option<&Lease>,
-    signals: &mut native_signals::LinuxSignalIo<S>, process: &mut P, arch: Architecture, libc: Libc,
+    signals: &mut native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>, process: &mut P, arch: Architecture, libc: Libc,
 ) -> (r: Report<Error>)
     where T: native_group::Linux, K: ForkTimeline,
-        S: native_signals::Linux,
+        S: crate::raw_sigaction::Kernel,
         D: response_stage::Fcntl<Lease>, P: ProcessId,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
     ensures exists|stage: Stage<Mask,Error>| #[trigger] launch::reported::<LinuxLaunch<T,K>>(stage,delivery::watched_mask(),r)
             && launch::signal_reported(stage,final(signals),r),
         final(process).queries() == old(process).queries().push(delivery::getpid_opcode(arch)),
 {
-    proof { delivery::watched_mask_members(); }
+    proof { delivery::watched_mask_members(); native_signals::watches_child::<S,MUSL>(); }
     let mut parent = LinuxLaunch {
         terminal: native_group::Parent(terminal),
         pipes: Guarded { kernel: pipes, phase: Ghost(Phase::Preparing) },

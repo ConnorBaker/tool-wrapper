@@ -22,17 +22,17 @@ runCommand "linux-native-stop" { nativeBuildInputs = [ xz ]; } ''
         -e 's/let mut saved = std::mem::zeroed()/let mut saved = empty_action()/' \
         -e 's/std::mem::zeroed()/empty_mask()/' \
         -e 's/libc::SIG_DFL/0/' \
-        -e 's/libc::sigemptyset(\&raw mut /sigemptyset(Libc::Musl, \&mut /' \
-        -e 's/libc::sigaddset(\&raw mut /sigaddset(Libc::Musl, \&mut /' \
+        -e 's/libc::sigemptyset(\&raw mut /sigemptyset(libc, \&mut /' \
+        -e 's/libc::sigaddset(\&raw mut /sigaddset(libc, \&mut /' \
         -e 's/Self { signal, only }/only/' \
-        -e 's/check_errno(libc::sigaction(/let raw = native.install(/' \
-        -e 's/\&raw const action/\&action/; s/\&raw mut saved/\&mut saved/; s/))?;/); check_errno(native, raw)?;/' \
+        -e 's/check_errno(libc::sigaction(/install_action(native,/' \
+        -e 's/\&raw const action/\&action/; s/\&raw mut saved/\&mut saved/; s/))?;/)?;/' \
         -e 's/stop_syscall(libc::SYS_getpid,/stop_syscall(native, numbers.pid,/; s/stop_syscall(libc::SYS_gettid,/stop_syscall(native, numbers.tid,/; s/stop_syscall(libc::SYS_tgkill,/stop_syscall(native, numbers.send,/; s/as libc::c_long/as i64/' \
-        -e 's/check_errno(unsafe {$/let raw = {/' \
-        -e 's/libc::sigprocmask(/native.mask(signal, /; s/libc::SIG_/SIG_/' \
+        -e 's/check_errno(unsafe {$/ {/' \
+        -e 's/libc::sigprocmask(/change_mask(native, signal, /; s/libc::SIG_/SIG_/' \
         -e 's/\&raw const self.only/only/; s/std::ptr::null_mut()/true/' \
-        -e 's/^        })$/        }; check_errno(native, raw)/' \
-        -e 's/check_errno(unsafe { libc::sigaction(self.signal, action, true) })/let raw = native.restore(signal, action, true); check_errno(native, raw)/' \
+        -e 's/^        })$/        }/' \
+        -e 's/check_errno(unsafe { libc::sigaction(self.signal, action, true) })/restore_action(native, signal, action, true)/' \
         -e 's/self.signal/signal/g'
       echo '}'
     } > "$out/$1.rs"

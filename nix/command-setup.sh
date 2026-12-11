@@ -41,6 +41,6 @@ grep -Fxq '    if t.is_minus_one() { Err(io::Error::last_os_error()) } else { Ok
 test "$(sed -n '/let started = match attached {$/,+5p' "$wrapper/src/process/launch.rs")" = '    let started = match attached {
         Ok(()) => {
             io.install(command, setup);
-            io.spawn(command, watched)
+            io.spawn(command, watched, signals)
         }
         Err(error) => Err(error),'

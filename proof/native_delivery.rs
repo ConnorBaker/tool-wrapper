@@ -1,5 +1,6 @@
 //! Translate a returning synchronous Linux signal observation into supervision state.
 
+pub(super) use crate::signals::Mask;
 use crate::supervision::{Delivery, SignalKind, WatchedSignals};
 use crate::wake::{self, Notice, Schedule, Timeline};
 use vstd::prelude::*;
@@ -12,28 +13,7 @@ pub(super) type Receipt = Result<Notice<Delivery<i32>>, i32>;
 
 verus! {
     #[derive(Clone, Copy)]
-    pub(super) struct Mask {
-        pub(super) word: u64,
-    }
-
-    #[derive(Clone, Copy)]
     pub(super) enum Libc { Gnu, Musl }
-
-    impl Mask {
-        pub(super) open spec fn members(&self) -> ISet<i32> {
-            ISet::new(|n: i32| 1 <= n <= 64 && (self.word & (1u64 << ((n - 1) as u32))) != 0)
-        }
-
-        pub(super) proof fn empty(self)
-            requires self.word == 0,
-            ensures self.members() =~= ISet::<i32>::empty(),
-        {
-            assert forall|n:i32| !#[trigger] self.members().contains(n) by {
-                let bit = (n - 1) as u32;
-                assert((0u64 & (1u64 << bit)) == 0) by (bit_vector);
-            }
-        }
-    }
 
     pub(super) open spec fn watched() -> ISet<i32> {
         ISet::new(|n: i32| matches!(n, 1 | 2 | 3 | 10 | 12 | 15 | 17 | 18 | 20 | 21 | 22))
@@ -319,7 +299,8 @@ fn drive<'a, P, S, D>(
     requires saved is None,
         old(parent).state() == (State { saved: None, stage: Stage::Initial }),
         old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
-        watched == &watched_mask(), P::watches(*watched), pid == expected@.0, lease == expected@.1,
+        S::members(watched_mask()).contains(17),
+        watched == &watched_mask(), P::watches(*watched), S::members(*watched).contains(17), pid == expected@.0, lease == expected@.1,
     ensures final(parent).state().saved is None,
         launch::reported::<P>(final(parent).state().stage,watched_mask(),r),
         launch::signal_reported(final(parent).state().stage,final(signals),r),
@@ -339,6 +320,7 @@ fn supervise_command<P, S, D, K>(
         K: ProcessId,
     requires old(parent).state() == (State { saved: None, stage: Stage::Initial }),
         old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
+        S::members(watched_mask()).contains(17),
     ensures final(parent).state().saved is None,
         launch::reported::<P>(final(parent).state().stage,watched_mask(),r),
         launch::signal_reported(final(parent).state().stage,final(signals),r),
@@ -360,6 +342,7 @@ pub(super) fn run_command<P, S, D, K>(
         K: ProcessId,
     requires old(parent).state() == (State { saved: None, stage: Stage::Initial }),
         old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
+        S::members(watched_mask()).contains(17),
     ensures final(parent).state().saved is None,
         launch::reported::<P>(final(parent).state().stage,watched_mask(),r),
         launch::signal_reported(final(parent).state().stage,final(signals),r),

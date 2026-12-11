@@ -466,7 +466,12 @@ impl launch::Parent for LinuxLaunch {
         }
     }
 
-    fn spawn(&mut self, command: &mut Command, watched: &Self::Mask) -> io::Result<Self::Child> {
+    fn spawn(
+        &mut self,
+        command: &mut Command,
+        watched: &Self::Mask,
+        _: &impl signals::SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>,
+    ) -> io::Result<Self::Child> {
         let mut handle = stdio::spawn(command)?;
         drop(handle.stdin.take());
         Ok(LinuxChild {

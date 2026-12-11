@@ -1422,7 +1422,15 @@ the previous disposition. Returning restoration uses the exact saved
 disposition fields, followed by `SIG_SETMASK` with the same saved mask.
 Each failed call carries the same errno sampled from thread-local storage.
 Successful calls may leave stale errno, which the adapter never samples.
-[Native signal refinement](../proof/native_signals.rs) · [Source connection](../nix/native-signals.nix)
+Successful setup derives a wait guard from the observed raw signal state.
+The admitted watched mask includes SIGCHLD after libc normalization and
+kernel filtering. The installed kernel disposition is default with neither
+child-notification suppression nor automatic reaping. Returning spawn
+carries that observation into the wait timeline of its exact new child.
+It assumes the same calling thread and stable parent signal configuration
+across launch. Restoring the forked child's copied state leaves the
+parent's copy in place.
+[Native signal refinement](../proof/native_signals.rs) · [Source connection](../nix/native-signals.nix) · [Child admission](../proof/native_parent.rs)
 
 The mask law applies at each kernel observation. glibc strips its reserved
 signals from the input on restore, and musl strips its reserved signals
@@ -1452,10 +1460,13 @@ singleton set for the selected job-control signal, checks its use with
 installation to restoration. From the shared suspension protocol it derives
 the public result: the earliest errno is primary, and a failed restoration
 separately records the signal and restore errno. A successful restoration
-preserves any prior report. These laws assume the caller owns the
-application-visible signal state during the operation, with libc returning
-`0` or `-1` plus thread-local errno. Effective stop and continuation are
-properties of Linux delivery and scheduling.
+preserves any prior report. It uses the pinned raw mask and disposition
+projection for the same native state as the supervisor. The selected
+singleton input and any initial musl unmask keep SIGCHLD blocked, and
+the disposition calls affect the selected job-control signal. The proof
+uses exclusive ownership of the signal state and of blocked SIGCHLD
+consumption. Effective stop and continuation are properties of Linux
+delivery and scheduling.
 [Native stop refinement](../proof/native_stop.rs) ·
 [Linux sigaction](https://man7.org/linux/man-pages/man2/sigaction.2.html) ·
 [Linux sigprocmask](https://man7.org/linux/man-pages/man2/sigprocmask.2.html)

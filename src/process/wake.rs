@@ -1,7 +1,10 @@
 //! SIGCHLD wakes the waiter. Only waitpid on the owned child establishes exit.
 
 #[cfg(verus_keep_ghost)]
-use super::child::WaitStatus;
+use super::{
+    child::WaitStatus,
+    signals::{self, SignalState},
+};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -26,21 +29,21 @@ verus! {
     }
 
     // All native observations share the spawned handle identity, PID, and clock.
-    pub(super) trait Timeline {
+    pub(super) trait Timeline: SignalState {
         spec fn schedule(&self) -> Schedule;
         spec fn owner(&self) -> (int,i32);
-        spec fn blocked(&self) -> ISet<i32>;
-        spec fn chld_handler(&self) -> usize;
-        spec fn chld_flags(&self) -> u32;
     }
 
     pub(super) open spec fn guarded<T:Timeline+?Sized>(state:&T) -> bool {
-        state.blocked().contains(17) && state.chld_handler() == 0 && state.chld_flags() & 3u32 == 0
+        signals::can_wait(signals::child_observation(state))
+    }
+
+    pub(super) open spec fn child_guard<T:Timeline+?Sized>(state:&T) -> (bool,usize,u64) {
+        (state.blocked().members().contains(17),state.disposition(17).handler,state.disposition(17).flags)
     }
 
     pub(super) open spec fn same_guard<T:Timeline+?Sized>(before:&T,after:&T) -> bool {
-        before.blocked().contains(17) == after.blocked().contains(17) &&
-            before.chld_handler() == after.chld_handler() && before.chld_flags() == after.chld_flags()
+        child_guard(before) == child_guard(after)
     }
 
     pub(super) open spec fn undisturbed<T: Timeline + ?Sized>(before: &T, after: &T) -> bool {

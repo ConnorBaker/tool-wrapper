@@ -904,14 +904,28 @@ disposition. The job-control model uses the same projected action, including
 musl's possible initial unmask of signals 33 and 34. Its returning queue
 sequence uses the pinned libc syscall ABI to derive an exact Linux
 `getpid`, `gettid` and `tgkill` prefix and preserves the first errno.
-The stop adapter preserves the same owned wait timeline and keeps
-`SIGCHLD` blocked with its default action and no suppression or automatic
-reaping flags. An admitted child may become waitable during a stop. An
-unconsumed notification stays pending through each job-control transition. The proof assumes live
-C buffers and samples pending state at the kernel transition. Foreign
-handlers and Linux delivery after the transition remain environmental.
+Successful setup establishes the blocked `SIGCHLD` and default child
+disposition with neither suppression nor automatic reaping. The raw
+setup observation and successful fork receipt establish the live wait
+guard, under stable parent signal configuration across the fork. The
+stop adapter uses the same native ABI projection and preserves this
+guard. An admitted child may become waitable during a stop and its
+notification remains pending until consumed. Live C buffers, exclusive
+signal-state ownership and receipt, and actual Linux delivery and
+scheduling remain environmental.
 [Mask projection](../proof/raw_signals.rs) · [Action projection](../proof/raw_sigaction.rs) ·
 [Source connection](../nix/raw-signals.sh) · [Domain law](./design.md#deriving-native-signal-state)
+
+The ordinary parent fork frame assumes successful internal signal-mask
+save and restore calls in libc and atfork handlers that preserve the
+parent's configuration. In pinned GNU libc 2.44, `_Fork` uses the abort
+lock's internal mask save and restore. Musl 1.2.6 does so in both `fork`
+and `_Fork`. Both ignore the raw results, so a syscall filter can prevent
+a saving call from initializing the old mask. This proof assumes those
+internal operations succeed. Adding `SA_NOCLDWAIT` to production setup
+fails the child-admission guarantee. Replacing job control's unblock with
+a block fails the exact raw mask-call assertion.
+[Launch receipt](../proof/launch_channel.rs) · [Setup](../proof/native_signals.rs) · [Stop](../proof/native_stop.rs)
 
 A successful guarded spawn carries the handle, PID and exact output peers
 into the shared supervision and cleanup driver. Its admission derives pipe

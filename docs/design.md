@@ -579,6 +579,21 @@ exclusive access to the disposition through the save and restore
 operation. Pending sets describe the transition before eligible handlers run.
 [Linux sigaction](https://man7.org/linux/man-pages/man2/sigaction.2.html)
 
+The parent may use the child notification as a wake only after the effective
+mask contains SIGCHLD and the kernel disposition is default with neither
+`SA_NOCLDSTOP` nor `SA_NOCLDWAIT`. Successful setup supplies those facts
+from its actual mask and disposition. Returning spawn in the same calling
+thread preserves that configuration, assuming exclusive changes to it.
+The returned private launch receipt supplies the direct child identity and
+Linux wait schedule. The configured mask and disposition constrain this
+schedule from the first poll onward. Unblocking a selected job-control
+signal and any incidental musl unmask leave the SIGCHLD bit in place.
+The action changes in that sequence only target the selected job-control
+signal. At each returning transition the notification can become pending,
+and only the synchronous receiver can consume it under the exclusive
+consumer premise.
+[Process effects](./io-model.md#process-effects)
+
 ### Deriving process completion
 
 A returned signal status requests reproduction in the calling process. The

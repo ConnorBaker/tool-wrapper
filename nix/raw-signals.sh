@@ -137,7 +137,28 @@ grep -Fq 'if ((uintptr_t)sa->sa_handler > 1UL)' "$reader"
 grep -Fq 'if (!libc.threaded && !unmask_done)' "$reader"
 grep -Fq 'SIGPT_SET, 0, _NSIG/8);' "$reader"
 grep -Fq 'unmask_done = 1;' "$reader"
-echo '{ if input.sa_sigaction > 1 { if io.caught_handler(sig) { let _ = io.initial_unmask(sig,mask_number,1,Mask { word:0x300000000 },65/8); io.mark_unmasked(sig); } } }' > "$out/musl-action-initial.rs"
+cat > "$out/musl-action-initial.rs" <<'EOF'
+{
+    if input.sa_sigaction > 1 {
+        if io.caught_handler(sig) {
+            proof_decl! { let ghost before = *io; }
+            let raw = io.initial_unmask(sig,mask_number,1,Mask { word:0x300000000 },65/8);
+            proof! {
+                preserves_child_bit(before.blocked(),io.blocked(),raw);
+                assert(wake::same_guard(&before,io));
+                assert(wake::same_guard(&start,&before));
+            }
+            io.mark_unmasked(sig);
+        }
+    }
+    proof! {
+        assert(wake::same_guard(&start,io));
+        if wake::guarded(&start) {
+            assert(wake::undrained(start.schedule(),io.schedule()));
+        }
+    }
+}
+EOF
 
 # Compose the LP64 UAPI flags directly from the pinned kernel declaration.
 grep -Fq 'act->sa.sa_flags &= UAPI_SA_FLAGS;' linux-7.3/kernel/signal.c

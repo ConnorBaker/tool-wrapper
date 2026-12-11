@@ -260,11 +260,14 @@ proof_trait! {
                 Self::registered(final(command),setup),
                 final(self).state() == (State { stage: Stage::Armed(old(self).state().stage->Configured_0), ..old(self).state() }),
         }
-        fn spawn(&mut self, command: &mut Self::Command, watched: &Self::Mask) -> (r: Result<Self::Child,Self::Error>) {
+        fn spawn(&mut self, command: &mut Self::Command, watched: &Self::Mask,
+            signals: &impl SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>,
+        ) -> (r: Result<Self::Child,Self::Error>) {
             requires old(self).state().stage matches Stage::Armed(group)
                     && old(command).invocation().1 == Some(group.configured()),
-                old(self).state().saved matches Some(setup) && Self::registered(old(command),setup),
-                Self::watches(*watched),
+                old(self).state().saved matches Some(setup) && Self::registered(old(command),setup)
+                    && signals.phase() == signals::Phase::Ready(setup.saved().1,setup.saved().2),
+                Self::watches(*watched), signals::can_wait(signals.child_observation()),
             ensures final(command).invocation() == old(command).invocation(),
                 final(command).captures() == old(command).captures(),
                 final(self).state() == (State { stage: match r {
@@ -304,6 +307,7 @@ proof_trait! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).state() == (State { saved: None, stage: Stage::Initial }),
         old(signals).phase() == signals::Phase::Setup(*watched), P::watches(*watched),
+        S::members(*watched).contains(17),
     ensures final(io).state().saved is None, reported::<P>(final(io).state().stage,*watched,r),
         final(command).invocation().0 == old(command).invocation().0,
         final(io).state().stage matches Stage::Spawned(admission,_,_) ==>
@@ -360,7 +364,7 @@ where
     let started = match attached {
         Ok(()) => {
             io.install(command, setup);
-            io.spawn(command, watched)
+            io.spawn(command, watched, signals)
         }
         Err(error) => Err(error),
     };

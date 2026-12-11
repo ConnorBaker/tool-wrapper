@@ -350,7 +350,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   {
     echo '{'
     sed -n '/^impl launch::Parent for LinuxLaunch/,/^}/p' "$app" | \
-      sed -n '/^    fn spawn(/,/^    }/p' | sed '1d;$d' | sed \
+      sed -n '/^    fn spawn(/,/^    }/p' | sed '1,/^    ) ->/d;$d' | sed \
         -e 's/stdio::spawn(command)/guarded_spawn(io, command)/' \
         -e '/drop(handle.stdin.take())/i proof! { closed_input_frame(io.kernel.table(),initial,endpoint(handle.stdin),endpoint(handle.stdout),endpoint(handle.stderr)); }' \
         -e 's/drop(handle.\(stdin\|stdout\|stderr\).take())/close_input(\&mut io.kernel, handle.\1.take())/'
