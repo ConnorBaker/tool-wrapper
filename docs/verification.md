@@ -1273,6 +1273,10 @@ A successful guarded spawn carries the handle, PID and exact output peers
 into the shared supervision and cleanup driver. Its admission derives pipe
 presence from the owned descriptor identities. Wait, signal receipt,
 forwarding and job control advance one Linux schedule for that owned child.
+The ordered native history retains the action and mask syscalls, including
+an incidental libc unmask, and the raw PID, TID, queue and returning errno
+observations. The proof uses the same history to place a matched
+suspension after polling and before receipt or failure cleanup.
 The detailed report gives the exact terminal word or the original failure
 and its cleanup result. Cleanup uses the same child and retains an
 unrestored job-control disposition. After accounting, the same owned
@@ -3261,7 +3265,8 @@ The public APIs compose verified Rust drivers with native adapters. The
 supervised-process theorem connects the same fork handle, the consuming
 wait's full status word, completion and a returning adapter's exit byte.
 One retained child history covers targeted waits, raw signal receive
-attempts and errno reads, and forwarding or cleanup signals. A report
+attempts and errno reads, disposition and mask changes, job-control queue
+attempts, and forwarding or cleanup signals. A report
 with a terminal status derives it from that history. The native fork
 cut uses the same blocked set observed during the parent's setup.
 The calling thread's signal state carries the post-fork mask through

@@ -619,6 +619,16 @@ and only the synchronous receiver can consume it under the exclusive
 consumer premise.
 [Process effects](./io-model.md#process-effects)
 
+A matched stop belongs after the selected child's stopped wait observation
+and before the next synchronous signal receipt or failure cleanup. The
+calling thread's history retains the raw attempts in their execution order.
+The action installation comes first. After it succeeds, the identity and
+send prefix stops at its first failure. Only a successful queue permits
+the explicit unblock. Each returning path after installation attempts the
+reblock and action restoration in that order. A libc-internal mask change
+is part of the same history, at the point the libc attempts it.
+[Job-control effects](./io-model.md#process-effects)
+
 A parent that returns from an ordinary fork has the entry signal mask
 when every enclosing mask scope successfully restores what it saved.
 A successful save blocks additional signals and saves the preceding

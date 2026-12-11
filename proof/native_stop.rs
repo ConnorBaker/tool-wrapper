@@ -22,23 +22,23 @@ pub(super) open spec fn catchable_stop(signal: i32) -> bool {
     signal == 20 || signal == 21 || signal == 22
 }
 
-pub(super) enum Attempt {
-    Syscall(i64,[i64;6]),
+pub(super) struct Syscall {
+    pub(super) number: i64,
+    pub(super) args: [i64;6],
+    pub(super) raw: i64,
 }
 
 type Outcome = Result<(), i32>;
-pub(super) type Calls = Seq<(Attempt, Outcome)>;
 
-spec fn raw_observation(calls: Calls, raw: i32) -> bool {
-    &&& calls.len() > 0
-    &&& if raw >= 0 { calls.last().1 == Ok(()) } else {
-        raw == -1 && calls.last().1 is Err && 0 < calls.last().1->Err_0 <= 4095
-    }
+pub(super) open spec fn raw_observation(log: Seq<Observation>, raw: i64) -> bool {
+    &&& log.len() > 0
+    &&& log.last() matches Observation::StopSyscall(call)
+    &&& -4095 <= call.raw <= i32::MAX
+    &&& raw == if call.raw < 0 { -1i64 } else { call.raw }
 }
 
 // Signal state is the state observed by the same raw ABI used for setup.
 pub(super) trait Kernel: raw_sigaction::Kernel {
-    spec fn calls(&self) -> Calls;
     spec fn target(&self) -> Target;
     spec fn pid(&self) -> i64;
     spec fn tid(&self) -> i64;
@@ -47,20 +47,21 @@ pub(super) trait Kernel: raw_sigaction::Kernel {
 
     fn syscall(&mut self, number:i64, args:[i64;6]) -> (raw:i64)
         requires admitted_call(old(self).target().abi(),old(self).pid(),old(self).tid(),number,args),
-        ensures final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(), wake::undrained(old(self).schedule(),final(self).schedule()),
+        ensures final(self).owner() == old(self).owner(), wake::undrained(old(self).schedule(),final(self).schedule()),
             final(self).disposition(17) == old(self).disposition(17),
             final(self).target() == old(self).target(),
             final(self).pid() == old(self).pid(), final(self).tid() == old(self).tid(),
             final(self).blocked() == old(self).blocked(),
-            final(self).calls() == old(self).calls().push((Attempt::Syscall(number,args),unit(raw))),
+            final(self).chronology() == old(self).chronology().push(Observation::StopSyscall(Syscall { number,args,raw })),
             -4095 <= raw <= i32::MAX,
             raw >= 0 ==> raw == success_value(old(self).target().abi(),old(self).pid(),old(self).tid(),number),
             forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n);
     fn errno(&mut self) -> (error: i32)
-        requires old(self).calls().last().1 is Err,
-        ensures final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(), final(self).schedule() == old(self).schedule(),
-            old(self).calls().last().1 == Err(error), final(self).disposition(17) == old(self).disposition(17),
-            final(self).calls() == old(self).calls(), final(self).blocked() == old(self).blocked(),
+        requires raw_observation(old(self).chronology(),-1i64),
+        ensures final(self).owner() == old(self).owner(), final(self).schedule() == old(self).schedule(),
+            final(self).chronology() == old(self).chronology().push(Observation::ReadErrno(error)),
+            unit(old(self).chronology().last()->StopSyscall_0.raw) == Err(error),
+            final(self).blocked() == old(self).blocked(),
             forall|n: i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
         final(self).target() == old(self).target(), final(self).pid() == old(self).pid(), final(self).tid() == old(self).tid();
 }
@@ -104,15 +105,27 @@ pub(super) closed spec fn success_value(abi:Abi,pid:i64,tid:i64,number:i64) -> i
 }
 pub(super) closed spec fn unit(raw:i64) -> Outcome { if raw < 0 { Err(-raw as i32) } else { Ok(()) } }
 
+spec fn syscall_trace(number:i64,args:[i64;6],raw:i64) -> Seq<Observation> {
+    let call = Observation::StopSyscall(Syscall { number,args,raw });
+    if raw < 0 { seq![call,Observation::ReadErrno(-raw as i32)] } else { seq![call] }
+}
+
+spec fn syscall_result(raw:i64) -> Result<i64,i32> {
+    if raw < 0 { Err(-raw as i32) } else { Ok(raw) }
+}
+
 fn linux_call<K:Kernel>(native:&mut K,number:i64,a:i64,b:i64,c:i64,d:i64,e:i64,f:i64) -> (r:i64)
     requires admitted_call(old(native).target().abi(),old(native).pid(),old(native).tid(),number,[a,b,c,d,e,f]),
-    ensures wake::undisturbed(old(native),final(native)), final(native).chronology() == old(native).chronology(),
+    ensures wake::undisturbed(old(native),final(native)),
         final(native).target() == old(native).target(),
         final(native).pid() == old(native).pid(), final(native).tid() == old(native).tid(),
-        final(native).calls().drop_last() =~= old(native).calls(),
-        final(native).calls().len() == old(native).calls().len() + 1,
-        final(native).calls().last().0 == Attempt::Syscall(number,[a,b,c,d,e,f]),
-        raw_observation(final(native).calls(),r as i32), -1 <= r <= i32::MAX,
+        ({
+            let event = final(native).chronology().last();
+            &&& final(native).chronology() == old(native).chronology().push(event)
+            &&& event->StopSyscall_0.number == number
+            &&& event->StopSyscall_0.args == [a,b,c,d,e,f]
+        }),
+        raw_observation(final(native).chronology(),r), -1 <= r <= i32::MAX,
         r >= 0 ==> r == success_value(old(native).target().abi(),old(native).pid(),old(native).tid(),number),
         final(native).blocked() == old(native).blocked(),
         forall|n:i32| #[trigger] final(native).disposition(n) == old(native).disposition(n),
@@ -158,9 +171,13 @@ fn only_signal(signal: i32, libc: Libc) -> Mask {
 }
 
 #[verus_spec(r =>
-    requires raw_observation(old(io).calls(), raw),
-    ensures final(io).owner() == old(io).owner(), final(io).chronology() == old(io).chronology(), final(io).schedule() == old(io).schedule(),
-        r == old(io).calls().last().1, final(io).calls() == old(io).calls(),
+    requires raw_observation(old(io).chronology(),raw as i64),
+    ensures final(io).owner() == old(io).owner(), final(io).schedule() == old(io).schedule(),
+        r == unit(old(io).chronology().last()->StopSyscall_0.raw),
+        final(io).chronology() == match r {
+            Ok(()) => old(io).chronology(),
+            Err(error) => old(io).chronology().push(Observation::ReadErrno(error)),
+        },
         final(io).blocked() == old(io).blocked(), final(io).disposition(17) == old(io).disposition(17),
         forall|n: i32| #[trigger] final(io).disposition(n) == old(io).disposition(n),
         final(io).target() == old(io).target(), final(io).pid() == old(io).pid(), final(io).tid() == old(io).tid(),
@@ -168,35 +185,22 @@ fn only_signal(signal: i32, libc: Libc) -> Mask {
 fn check_errno<K: Kernel>(io: &mut K, raw: i32) -> Outcome {
     // The generated production function calls its result argument 'result'.
     let result = raw;
-    proof_decl! { let ghost expected = io.calls().last().1; }
-    proof! {
-        match expected {
-            Ok(()) => { assert(raw >= 0); },
-            Err(_) => { assert(raw == -1); },
-        }
-    }
-    let found = include!(concat!(env!("NATIVE_DELIVERY"), "/errno.rs"));
-    proof! {
-        assert(io.calls().last().1 == expected);
-        if raw < 0 {
-            assert(expected is Err);
-            assert(found is Err);
-            assert(found->Err_0 == expected->Err_0);
-        } else {
-            assert(found == Ok(()));
-        }
-        assert(found == expected);
-    }
-    found
+    include!(concat!(env!("NATIVE_DELIVERY"), "/errno.rs"))
 }
 
 #[verus_spec(r =>
     requires admitted_call(old(native).target().abi(),old(native).pid(),old(native).tid(),number,[args[0],args[1],args[2],0,0,0]),
-    ensures wake::undisturbed(old(native),final(native)), final(native).chronology() == old(native).chronology(),
+    ensures wake::undisturbed(old(native),final(native)),
         final(native).target() == old(native).target(),
         final(native).pid() == old(native).pid(), final(native).tid() == old(native).tid(),
-        final(native).calls() == old(native).calls().push((Attempt::Syscall(number,[args[0],args[1],args[2],0,0,0]),
-            match r { Ok(_) => Ok(()), Err(e) => Err(e) })),
+        ({
+            let prior = old(native).chronology();
+            let log = final(native).chronology();
+            let first = log[prior.len() as int];
+            &&& first is StopSyscall
+            &&& r == syscall_result(first->StopSyscall_0.raw)
+            &&& log == prior + syscall_trace(number,[args[0],args[1],args[2],0,0,0],first->StopSyscall_0.raw)
+        }),
         final(native).blocked() == old(native).blocked(),
         r matches Ok(value) ==> value == success_value(old(native).target().abi(),old(native).pid(),old(native).tid(),number),
 )]
@@ -210,11 +214,11 @@ verus! {
 // The shared production check_errno body is checked by the syscall adapter.
 fn install_action<K:Kernel>(native:&mut K,signal:i32,action:&Action,saved:&mut Action) -> (r:Outcome)
     requires catchable_stop(signal), default_action(*action), wake::guarded(old(native)),
-    ensures wake::undisturbed(old(native),final(native)), final(native).chronology() == old(native).chronology(),
+    ensures wake::undisturbed(old(native),final(native)),
         final(native).blocked() == old(native).blocked(),
-        final(native).actions() == old(native).actions().push(final(native).actions().last()),
-        final(native).actions().last().0 == raw_sigaction::action_call(old(native).target(),signal,*action,true),
-        r == unit(final(native).actions().last().1),
+        final(native).chronology() == old(native).chronology().push(final(native).chronology().last()),
+        final(native).chronology().last() matches Observation::Action(call,raw,_) &&
+            call == raw_sigaction::action_call(old(native).target(),signal,*action,true) && r == unit(raw),
         r is Err ==> final(native).disposition(signal) == old(native).disposition(signal),
         r is Ok ==> *final(saved) == observed_action(old(native).target(),old(native).disposition(signal),old(saved).sa_restorer),
 {
@@ -229,10 +233,11 @@ fn install_action<K:Kernel>(native:&mut K,signal:i32,action:&Action,saved:&mut A
 
 fn restore_action<K:Kernel>(native:&mut K,signal:i32,action:&Action,null:bool) -> (r:Outcome)
     requires catchable_stop(signal), null, wake::guarded(old(native)),
-    ensures wake::undisturbed(old(native),final(native)), final(native).chronology() == old(native).chronology(),
-        final(native).actions() == old(native).actions().push(final(native).actions().last()),
-        final(native).actions().last().0 == raw_sigaction::action_call(old(native).target(),signal,*action,false),
-        r == unit(final(native).actions().last().1),
+    ensures wake::undisturbed(old(native),final(native)),
+        wake::prefix(old(native).chronology(),final(native).chronology()),
+        old(native).chronology().len() < final(native).chronology().len(),
+        final(native).chronology().last() matches Observation::Action(call,raw,_) &&
+            call == raw_sigaction::action_call(old(native).target(),signal,*action,false) && r == unit(raw),
         final(native).blocked().members().contains(signal) == old(native).blocked().members().contains(signal),
 {
     let target = native.linux_target();
@@ -257,10 +262,11 @@ fn restore_action<K:Kernel>(native:&mut K,signal:i32,action:&Action,null:bool) -
 fn change_mask<K:Kernel>(native:&mut K, signal:i32,how:i32,only:&Mask,null:bool) -> (r:Outcome)
     requires catchable_stop(signal), how == 0 || how == 1, null, wake::guarded(old(native)),
         only.members() == ISet::<i32>::empty().insert(signal),
-    ensures wake::undisturbed(old(native),final(native)), final(native).chronology() == old(native).chronology(),
-        final(native).masks() == old(native).masks().push(final(native).masks().last()),
-        final(native).masks().last().0 == raw_signals::mask_call(old(native).target(),how,*only,false),
-        r == unit(final(native).masks().last().1),
+    ensures wake::undisturbed(old(native),final(native)),
+        wake::prefix(old(native).chronology(),final(native).chronology()),
+        final(native).chronology() == old(native).chronology().push(final(native).chronology().last()),
+        final(native).chronology().last() matches Observation::Mask(call,raw,_) &&
+            call == raw_signals::mask_call(old(native).target(),how,*only,false) && r == unit(raw),
         r is Err ==> final(native).blocked() == old(native).blocked(),
         r is Ok ==> final(native).blocked().members() =~= (if how == 0 {
             old(native).blocked().members().insert(signal)
@@ -288,16 +294,17 @@ fn change_mask<K:Kernel>(native:&mut K, signal:i32,how:i32,only:&Mask,null:bool)
 
 #[verus_spec(r =>
     requires catchable_stop(signal), wake::guarded(old(native)),
-    ensures wake::undisturbed(old(native),final(native)), final(native).chronology() == old(native).chronology(),
-        final(native).actions() == old(native).actions().push(final(native).actions().last()),
+    ensures wake::undisturbed(old(native),final(native)),
+        final(native).chronology() == old(native).chronology().push(final(native).chronology().last()),
         ({
-            let step = final(native).actions().last();
+            let step = final(native).chronology().last();
             let action = Action { sa_sigaction:0, sa_mask:Mask { word:0 }, sa_flags:0, sa_restorer:Restorer::Absent };
-            &&& step.0 == raw_sigaction::action_call(old(native).target(),signal,action,true)
+            &&& step matches Observation::Action(call,raw,_)
+            &&& call == raw_sigaction::action_call(old(native).target(),signal,action,true)
             &&& match r {
-                Ok(saved) => unit(step.1) is Ok
+                Ok(saved) => unit(raw) is Ok
                     && saved == observed_action(old(native).target(),old(native).disposition(signal),Restorer::Absent),
-                Err(errno) => unit(step.1) == Err(errno),
+                Err(errno) => unit(raw) == Err(errno),
             }
         }),
         final(native).blocked() == old(native).blocked(),
@@ -334,7 +341,9 @@ impl<K: Kernel> StopIo for Stop<K> {
     closed spec fn mask(&self) -> Mask { self.native.blocked() }
 
     fn install_default(&mut self) -> Result<Action, i32> {
+        let ghost history = self.native.chronology();
         let result = install_default(&mut self.native, self.signal);
+        proof { wake::prefix_push(history,self.native.chronology().last()); }
         self.stage = Ghost(match result {
             Ok(saved) => StopPhase::Installed(saved),
             Err(errno) => StopPhase::InstallFailed(errno),
@@ -355,9 +364,9 @@ impl<K: Kernel> StopIo for Stop<K> {
         proof_decl! { let ghost before = *native; }
         let result = include!(concat!(env!("NATIVE_STOP"), "/unblock.rs"));
         proof! {
-            let step = native.masks().last();
-            assert(native.masks() == before.masks().push(step));
-            assert(step.0 == raw_signals::mask_call(before.target(),1,*only,false));
+            let step = native.chronology().last();
+            assert(native.chronology() == before.chronology().push(step));
+            assert(step->Mask_0 == raw_signals::mask_call(before.target(),1,*only,false));
         }
         self.stage = Ghost(StopPhase::Unblocked(self.stage@->Raised_0,result));
         result
@@ -370,9 +379,9 @@ impl<K: Kernel> StopIo for Stop<K> {
         proof_decl! { let ghost before = *native; }
         let result = include!(concat!(env!("NATIVE_STOP"), "/reblock.rs"));
         proof! {
-            let step = native.masks().last();
-            assert(native.masks() == before.masks().push(step));
-            assert(step.0 == raw_signals::mask_call(before.target(),0,*only,false));
+            let step = native.chronology().last();
+            assert(native.chronology() == before.chronology().push(step));
+            assert(step->Mask_0 == raw_signals::mask_call(before.target(),0,*only,false));
         }
         self.stage = Ghost(match self.stage@ {
             StopPhase::Raised(saved,stopped) | StopPhase::Unblocked(saved,stopped) =>
@@ -388,9 +397,8 @@ impl<K: Kernel> StopIo for Stop<K> {
         proof_decl! { let ghost before = *native; }
         let result = include!(concat!(env!("NATIVE_STOP"), "/restore.rs"));
         proof! {
-            let step = native.actions().last();
-            assert(native.actions() == before.actions().push(step));
-            assert(step.0 == raw_sigaction::action_call(before.target(),signal,*action,false));
+            let step = native.chronology().last();
+            assert(step->Action_0 == raw_sigaction::action_call(before.target(),signal,*action,false));
         }
         self.stage = Ghost(StopPhase::Restored(self.stage@->Reblocked_1,self.stage@->Reblocked_2,result));
         result
@@ -399,25 +407,44 @@ impl<K: Kernel> StopIo for Stop<K> {
 
 spec fn queued<K:Kernel>(a:&K,b:&K,signal:i32,result:Outcome) -> bool {
     let n = opcodes(a.target().abi());
-    let pid = Attempt::Syscall(n.pid,[0i64,0,0,0,0,0]);
-    let tid = Attempt::Syscall(n.tid,[0i64,0,0,0,0,0]);
-    let send = Attempt::Syscall(n.send,[a.pid(),a.tid(),signal as i64,0,0,0]);
-    ||| b.calls() == a.calls().push((pid,result)) && result is Err
-    ||| b.calls() == a.calls().push((pid,Ok(()))).push((tid,result)) && result is Err
-    ||| b.calls() == a.calls().push((pid,Ok(()))).push((tid,Ok(()))).push((send,result))
+    let prior = a.chronology();
+    let log = b.chronology();
+    let at = prior.len() as int;
+    let pid = log[at]->StopSyscall_0.raw;
+    let tid = log[at + 1]->StopSyscall_0.raw;
+    let sent = log[at + 2]->StopSyscall_0.raw;
+    let first = prior + syscall_trace(n.pid,[0i64,0,0,0,0,0],pid);
+    let second = first + syscall_trace(n.tid,[0i64,0,0,0,0,0],tid);
+    &&& log[at] is StopSyscall
+    &&& if pid < 0 { log == first && result == unit(pid) } else {
+        &&& pid == a.pid() && log[at + 1] is StopSyscall
+        &&& if tid < 0 { log == second && result == unit(tid) } else {
+            &&& tid == a.tid() && log[at + 2] is StopSyscall
+            &&& log == second + syscall_trace(n.send,[pid,tid,signal as i64,0,0,0],sent)
+            &&& result == unit(sent)
+        }
+    }
 }
 
 fn queue<K:Kernel>(native:&mut K,signal:i32) -> (r:Outcome)
-    ensures wake::undisturbed(old(native),final(native)), final(native).chronology() == old(native).chronology(), queued(old(native),final(native),signal,r),
+    ensures wake::undisturbed(old(native),final(native)), queued(old(native),final(native),signal,r),
+        wake::prefix(old(native).chronology(),final(native).chronology()),
+        old(native).chronology().len() < final(native).chronology().len(),
         final(native).blocked() == old(native).blocked(),
 {
     let numbers = machine_numbers(native.linux_target().architecture());
-    queue_source(native,signal,numbers)
+    let r = queue_source(native,signal,numbers);
+    proof {
+        let prior = old(native).chronology();
+        let log = native.chronology();
+        assert forall|i:int| 0 <= i < prior.len() implies #[trigger] log[i] == prior[i] by { }
+    }
+    r
 }
 
 fn queue_source<K:Kernel>(native:&mut K,signal:i32,numbers:Numbers) -> (r:Outcome)
     requires numbers == opcodes(old(native).target().abi()),
-    ensures wake::undisturbed(old(native),final(native)), final(native).chronology() == old(native).chronology(), queued(old(native),final(native),signal,r),
+    ensures wake::undisturbed(old(native),final(native)), queued(old(native),final(native),signal,r),
         final(native).blocked() == old(native).blocked(),
 {
     include!(concat!(env!("NATIVE_STOP"), "/raise.rs"))
@@ -523,7 +550,8 @@ fn new_stop<K: Kernel>(native: K, signal: i32) -> Stop<K> {
 #[verus_spec(r =>
     requires catchable_stop(signal), wake::guarded(&native),
     ensures reports(r.1.phase(),signal,*old(unrestored_stop),*final(unrestored_stop),r.0),
-        wake::undisturbed(&native,&r.1.native), native.chronology() == r.1.native.chronology(),
+        wake::undisturbed(&native,&r.1.native),
+        signals::stop_history(native.chronology(),r.1.native.chronology(),signal),
         r.1.signal == signal,
         signals::stop_mask(r.1.phase(),signal,native.blocked(),r.1.native.blocked()),
         (*old(unrestored_stop)) is None ==> ((*final(unrestored_stop)) matches Some(stop)

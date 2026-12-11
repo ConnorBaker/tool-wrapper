@@ -4,7 +4,7 @@ use crate::native_commit::{Abi, musl_return};
 use crate::native_delivery::Mask;
 use crate::native_fcntl::Target;
 use crate::native_pipes::gnu_return;
-use crate::wake::{self, PendingSample, Scheduled, Timeline};
+use crate::wake::{self, Observation, PendingSample, Scheduled, Timeline};
 use vstd::{iset::ISet, prelude::*};
 
 macro_rules! pinned {
@@ -163,8 +163,6 @@ pub(crate) struct RawMask {
 }
 
 pub(crate) trait MaskKernel: Timeline {
-    spec fn masks(&self) -> Seq<(MaskCall,i64,PendingSample)>;
-
     // After copy-in the kernel updates the mask before copy-out. Pending
     // membership is sampled at that effect, before entering user handlers.
     // Input is initialized and optional output is writable.
@@ -172,12 +170,12 @@ pub(crate) trait MaskKernel: Timeline {
         -> (r:(RawMask,Ghost<PendingSample>))
         requires usable(how),
         ensures -4095 <= r.0.word <= 0,
-            final(self).masks() == old(self).masks().push(
-                (MaskCall { number,how,input,copy_previous,bytes },r.0.word,r.1@)),
+            final(self).chronology() == old(self).chronology().push(
+                Observation::Mask(MaskCall { number,how,input,copy_previous,bytes },r.0.word,r.1@)),
             bytes != 8 ==> r.0.word == -22,
             final(self).blocked() == if r.0.word == 0 { changed(old(self).blocked(),how,input) } else { old(self).blocked() },
             r.0.previous == if r.0.word == 0 && copy_previous { Some(old(self).blocked()) } else { None },
-            final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
+            final(self).owner() == old(self).owner(),
             forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
             wake::pending_effect(old(self).schedule(),final(self).schedule(),r.1@,r.1@.signals,
                 wake::guarded(old(self)),wake::guarded(final(self))),
@@ -214,15 +212,17 @@ pub(crate) fn change_mask<K:MaskKernel>(io:&mut K,target:Target,how:i32,input:Ma
     requires usable(how),
     ensures ({
         let call = mask_call(target,how,input,copy_previous);
-        let raw = final(io).masks().last().1;
-        &&& final(io).masks() == old(io).masks().push((call,raw,r.1@))
+        let step = final(io).chronology().last();
+        let raw = step->Mask_1;
+        &&& step == Observation::Mask(call,raw,r.1@)
+        &&& wake::prefix(old(io).chronology(),final(io).chronology())
+        &&& final(io).chronology() == old(io).chronology().push(step)
         &&& -4095 <= raw <= 0
         &&& r.0 == returned(target,raw,old(io).blocked(),copy_previous)
         &&& final(io).blocked() == if r.0 is Ok { changed(old(io).blocked(),how,call.input) } else { old(io).blocked() }
         &&& wake::pending_effect(old(io).schedule(),final(io).schedule(),r.1@,r.1@.signals,
             wake::guarded(old(io)),wake::guarded(final(io)))
         &&& final(io).owner() == old(io).owner()
-        &&& final(io).chronology() == old(io).chronology()
         &&& (forall|n:i32| #[trigger] final(io).disposition(n) == old(io).disposition(n))
         &&& (wake::same_guard(old(io),final(io)) && wake::guarded(old(io))
             ==> wake::undrained(old(io).schedule(),final(io).schedule()))
@@ -238,6 +238,8 @@ pub(crate) fn change_mask<K:MaskKernel>(io:&mut K,target:Target,how:i32,input:Ma
         Target::Musl(_) => pinned!("musl-mask-call"),
     };
     proof {
+        let step = Observation::Mask(mask_call(target,how,input,copy_previous),raw.word,pending@);
+        wake::prefix_push(old(io).chronology(),step);
         if wake::same_guard(old(io),io) && wake::guarded(old(io)) {
             assert(wake::guarded(io));
             wake::unpurged(old(io).schedule(),io.schedule(),pending@,pending@.signals);

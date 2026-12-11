@@ -47,6 +47,10 @@ verus! {
         Receive(crate::native_delivery::Attempt),
         ReadErrno(i32),
         Kill(crate::native_forward::Kill),
+        Mask(crate::raw_signals::MaskCall,i64,PendingSample),
+        Action(crate::raw_sigaction::ActionCall,i64,PendingSample),
+        IncidentalMask(crate::raw_signals::MaskCall,i64),
+        StopSyscall(crate::native_stop::Syscall),
     }
 
     // The supervised child has one observation order, separate from the
@@ -80,6 +84,10 @@ verus! {
         &&& prior.len() <= log.len()
         &&& forall|i: int| 0 <= i < prior.len() ==> #[trigger] log[i] == prior[i]
     }
+
+    pub(super) proof fn prefix_push(log: Seq<Observation>, event: Observation)
+        ensures prefix(log,log.push(event)),
+    {}
 
     pub(super) proof fn prefix_transitive(a: Seq<Observation>, b: Seq<Observation>, c: Seq<Observation>)
         requires prefix(a,b), prefix(b,c),

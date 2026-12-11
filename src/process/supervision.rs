@@ -279,7 +279,8 @@ proof_trait! {
         fn suspend(&mut self, signal: i32) -> (result: Result<(), Self::Error>) {
             requires old(self).consistent(), old(self).state().phase is Polled, old(self).state().suspended is None,
                 old(self).state().job.matched().1 == Some(signal),
-            ensures final(self).consistent(), final(self).chronology() == old(self).chronology(),
+            ensures final(self).consistent(),
+                super::signals::stop_history(old(self).chronology(),final(self).chronology(),signal),
                 final(self).state().unrestored_stop matches Some(stop) ==> result is Err && stop.signal == signal,
                 final(self).state() == (Observations { suspended: Some(signal),
                     unrestored_stop: final(self).state().unrestored_stop,
@@ -496,7 +497,10 @@ pub(super) fn supervise<S: DirectChild>(
         let (matched, stop) = job.matching_stop();
         job = matched;
         if let Some(signal) = stop {
-            effects.suspend(signal)?;
+            proof_decl! { let ghost before_stop = effects.chronology(); }
+            let suspended = effects.suspend(signal);
+            proof! { wake::prefix_transitive(old(effects).chronology(),before_stop,effects.chronology()); }
+            suspended?;
         }
         proof! { wake::poll_to_receive(before_poll, after_poll, effects.schedule()); }
         proof_decl! { let ghost before_receive = effects.chronology(); }

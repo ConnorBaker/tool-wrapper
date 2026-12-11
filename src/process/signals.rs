@@ -388,6 +388,17 @@ verus! {
             _ => false,
         }
     }
+
+    pub(super) open spec fn stop_action(event: Observation, signal: i32, save: bool) -> bool {
+        event matches Observation::Action(call,_,_) && call.signal == signal && call.collect == save
+    }
+
+    pub(super) open spec fn stop_history(prior: Seq<Observation>, log: Seq<Observation>, signal: i32) -> bool {
+        &&& wake::prefix(prior,log)
+        &&& prior.len() < log.len()
+        &&& stop_action(log[prior.len() as int],signal,true)
+        &&& log.len() > prior.len() + 1 ==> stop_action(log.last(),signal,false)
+    }
 }
 
 #[cfg(verus_keep_ghost)]
@@ -412,7 +423,10 @@ proof_trait! {
         fn install_default(&mut self) -> (result: Result<Self::Action, Self::Error>) {
             requires old(self).connected(), old(self).phase() is Ready,
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(), final(self).child_signal() == old(self).child_signal(),
+                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
+                wake::prefix(old(self).chronology(),final(self).chronology()),
+                final(self).chronology() == old(self).chronology().push(final(self).chronology().last()),
+                stop_action(final(self).chronology().last(),old(self).stop_signal(),true),
                 final(self).stop_signal() == old(self).stop_signal(),
                 final(self).mask() == old(self).mask(),
                 final(self).phase() == match result {
@@ -424,7 +438,9 @@ proof_trait! {
         fn raise(&mut self) -> (result: Result<(), Self::Error>) {
             requires old(self).connected(), old(self).phase() is Installed,
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(), final(self).child_signal() == old(self).child_signal(),
+                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
+                wake::prefix(old(self).chronology(),final(self).chronology()),
+                old(self).chronology().len() < final(self).chronology().len(),
                 final(self).stop_signal() == old(self).stop_signal(),
                 final(self).mask() == old(self).mask(),
                 final(self).phase() == StopPhase::Raised(old(self).phase()->Installed_0, result),
@@ -433,7 +449,8 @@ proof_trait! {
         fn unblock(&mut self) -> (result: Result<(), Self::Error>) {
             requires old(self).connected(), old(self).phase() matches StopPhase::Raised(_, Ok(())),
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(), final(self).child_signal() == old(self).child_signal(),
+                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
+                wake::prefix(old(self).chronology(),final(self).chronology()),
                 final(self).stop_signal() == old(self).stop_signal(),
                 result is Ok ==> final(self).mask().members() =~=
                     old(self).mask().members().remove(old(self).stop_signal()),
@@ -444,7 +461,8 @@ proof_trait! {
         fn reblock(&mut self) -> (result: Result<(), Self::Error>) {
             requires old(self).connected(), old(self).phase() matches StopPhase::Raised(_, Err(_)) || old(self).phase() is Unblocked,
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(), final(self).child_signal() == old(self).child_signal(),
+                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
+                wake::prefix(old(self).chronology(),final(self).chronology()),
                 final(self).stop_signal() == old(self).stop_signal(),
                 result is Ok ==> final(self).mask().members() =~=
                     old(self).mask().members().insert(old(self).stop_signal()),
@@ -459,13 +477,27 @@ proof_trait! {
         fn restore(&mut self, action: &Self::Action) -> (result: Result<(), Self::Error>) {
             requires old(self).connected(), old(self).phase() matches StopPhase::Reblocked(saved, _, _) && saved == *action,
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(), final(self).child_signal() == old(self).child_signal(),
+                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
+                wake::prefix(old(self).chronology(),final(self).chronology()),
+                old(self).chronology().len() < final(self).chronology().len(),
+                stop_action(final(self).chronology().last(),old(self).stop_signal(),false),
                 final(self).stop_signal() == old(self).stop_signal(),
                 final(self).mask().members().contains(final(self).stop_signal()) ==
                     old(self).mask().members().contains(old(self).stop_signal()),
                 final(self).phase() == StopPhase::Restored(old(self).phase()->Reblocked_1,
                 old(self).phase()->Reblocked_2, result),
         }
+    }
+}
+
+verus! {
+    proof fn stop_prefix<S: StopIo>(a: &S, b: &S, c: &S)
+        requires wake::undrained(a.schedule(),b.schedule()),wake::undrained(b.schedule(),c.schedule()),
+            wake::prefix(a.chronology(),b.chronology()),wake::prefix(b.chronology(),c.chronology()),
+        ensures wake::undrained(a.schedule(),c.schedule()),wake::prefix(a.chronology(),c.chronology()),
+    {
+        wake::undrained_chain(a.schedule(),b.schedule(),c.schedule());
+        wake::prefix_transitive(a.chronology(),b.chronology(),c.chronology());
     }
 }
 
@@ -502,7 +534,8 @@ pub(super) fn stop_result<E>(
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).connected(), old(io).phase() is Ready,
     ensures final(io).connected(), wake::undrained(old(io).schedule(),final(io).schedule()),
-        final(io).owner() == old(io).owner(), final(io).chronology() == old(io).chronology(), final(io).child_signal() == old(io).child_signal(),
+        final(io).owner() == old(io).owner(), final(io).child_signal() == old(io).child_signal(),
+        stop_history(old(io).chronology(),final(io).chronology(),old(io).stop_signal()),
         final(io).stop_signal() == old(io).stop_signal(),
         stop_mask(final(io).phase(), old(io).stop_signal(), old(io).mask(), final(io).mask()),
         match final(io).phase() {
@@ -519,22 +552,26 @@ pub(super) fn suspend<S: StopIo>(io: &mut S) -> Result<(), StopFailure<S::Error>
         Ok(saved) => saved,
         Err(e) => return Err(StopFailure::Operation(e)),
     };
-    proof_decl! { let ghost installed = io.schedule(); }
+    proof_decl! { let ghost installed = *io; }
     let stopped = match io.raise() {
         Ok(()) => {
-            proof_decl! { let ghost raised = io.schedule(); }
+            proof_decl! { let ghost raised = *io; }
             let result = io.unblock();
-            proof! { wake::undrained_chain(installed, raised, io.schedule()); }
+            proof! { stop_prefix(&installed,&raised,io); }
             result
         }
         Err(error) => Err(error),
     };
-    proof! { wake::undrained_chain(old(io).schedule(), installed, io.schedule()); }
-    proof_decl! { let ghost before_reblock = io.schedule(); }
+    proof_decl! { let ghost before_reblock = *io; }
     let operation = stopped.and(io.reblock());
-    proof! { wake::undrained_chain(old(io).schedule(), before_reblock, io.schedule()); }
-    proof_decl! { let ghost before_restore = io.schedule(); }
+    proof! { stop_prefix(&installed,&before_reblock,io); }
+    proof_decl! { let ghost before_restore = *io; }
     let restored = io.restore(&saved);
-    proof! { wake::undrained_chain(old(io).schedule(), before_restore, io.schedule()); }
+    proof! {
+        stop_prefix(&installed,&before_restore,io);
+        stop_prefix(old(io),&installed,io);
+        let first = old(io).chronology().len() as int;
+        assert(io.chronology()[first] == installed.chronology()[first]);
+    }
     stop_result(operation, restored)
 }

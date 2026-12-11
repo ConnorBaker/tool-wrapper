@@ -5,7 +5,7 @@ use crate::native_fcntl::Target;
 use crate::native_pipes::gnu_return;
 use crate::raw_signals::{MaskCall, MaskKernel, changed};
 pub(crate) use crate::signals::{KernelAction, Restorer};
-use crate::wake::{self, PendingSample, Scheduled};
+use crate::wake::{self, Observation, PendingSample, Scheduled};
 use vstd::{iset::ISet, prelude::*};
 
 macro_rules! pinned {
@@ -180,8 +180,6 @@ pub(crate) struct RawReply {
 }
 
 pub(crate) trait Kernel: MaskKernel {
-    spec fn actions(&self) -> Seq<(ActionCall,i64,PendingSample)>;
-    spec fn incidental_masks(&self) -> Seq<(MaskCall,i64)>;
     spec fn first_unmask(&self) -> bool;
 
     // Returning raw operations are the scheduling boundary. The calling
@@ -191,8 +189,6 @@ pub(crate) trait Kernel: MaskKernel {
     fn caught_handler(&mut self,sig:i32) -> (unmask:bool)
         ensures unmask == old(self).first_unmask(),
             final(self).blocked() == old(self).blocked(), final(self).pending() == old(self).pending(),
-            final(self).actions() == old(self).actions(),
-            final(self).incidental_masks() == old(self).incidental_masks(),
             final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
             forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
             final(self).schedule() == old(self).schedule(),
@@ -201,11 +197,10 @@ pub(crate) trait Kernel: MaskKernel {
     fn initial_unmask(&mut self,sig:i32,number:u32,how:i32,input:Mask,bytes:usize) -> (raw:i64)
         requires how == 1,
         ensures -4095 <= raw <= 0,
-            final(self).incidental_masks() == old(self).incidental_masks().push(
-                (MaskCall { number,how,input,copy_previous:false,bytes },raw)),
+            final(self).chronology() == old(self).chronology().push(
+                Observation::IncidentalMask(MaskCall { number,how,input,copy_previous:false,bytes },raw)),
             final(self).blocked() == if raw == 0 { changed(old(self).blocked(),how,input) } else { old(self).blocked() },
-            final(self).actions() == old(self).actions(),
-            final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
+            final(self).owner() == old(self).owner(),
             forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
             wake::same_guard(old(self),final(self)) && wake::guarded(old(self))
                 ==> wake::undrained(old(self).schedule(),final(self).schedule()),
@@ -213,8 +208,6 @@ pub(crate) trait Kernel: MaskKernel {
 
     fn mark_unmasked(&mut self,sig:i32)
         ensures !final(self).first_unmask(), final(self).blocked() == old(self).blocked(),
-            final(self).actions() == old(self).actions(),
-            final(self).incidental_masks() == old(self).incidental_masks(),
             final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
             forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
             final(self).schedule() == old(self).schedule(),
@@ -226,14 +219,13 @@ pub(crate) trait Kernel: MaskKernel {
         ensures -4095 <= r.word <= 0, bytes != 8 ==> r.word == -22,
             final(self).first_unmask() == old(self).first_unmask(),
             final(self).blocked() == old(self).blocked(),
-            final(self).incidental_masks() == old(self).incidental_masks(),
-            final(self).actions() == old(self).actions().push(
-                (ActionCall { number,signal,input,collect,bytes },r.word,r.pending@)),
+            final(self).chronology() == old(self).chronology().push(
+                Observation::Action(ActionCall { number,signal,input,collect,bytes },r.word,r.pending@)),
             r.previous == if r.word == 0 && collect { Some(old(self).disposition(signal)) } else { None },
             final(self).disposition(signal) == if r.word == 0 {
                 accepted(input)
             } else { old(self).disposition(signal) },
-            final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
+            final(self).owner() == old(self).owner(),
             forall|n:i32| n != signal ==> #[trigger] final(self).disposition(n) == old(self).disposition(n),
             wake::pending_effect(old(self).schedule(),final(self).schedule(),r.pending@,
                 if r.word == 0 { purged(signal,input.handler,r.pending@.signals) } else { r.pending@.signals },
@@ -268,28 +260,30 @@ pub(crate) fn change_action<K:Kernel>(io:&mut K,target:Target,sig:i32,input:Acti
     -> (r:(Result<Option<Action>,i32>,Ghost<PendingSample>))
     requires admitted(sig),
     ensures ({
-        let step = final(io).actions().last();
+        let log = final(io).chronology();
+        let step = log.last();
+        let word = step->Action_1;
         let installed = action_call(target,sig,input,out is Some);
-        &&& final(io).actions() == old(io).actions().push(step)
-        &&& step.0 == installed
-        &&& step.2 == r.1@
-        &&& -4095 <= step.1 <= 0
-        &&& r.0 == projected(target,step.1,old(io).disposition(sig),out)
+        &&& step == Observation::Action(installed,word,r.1@)
+        &&& -4095 <= word <= 0
+        &&& r.0 == projected(target,word,old(io).disposition(sig),out)
         &&& final(io).disposition(sig) == if r.0 is Ok { accepted(installed.input) } else { old(io).disposition(sig) }
         &&& final(io).owner() == old(io).owner()
-        &&& final(io).chronology() == old(io).chronology()
+        &&& wake::prefix(old(io).chronology(),log)
         &&& (sig != 17 ==> final(io).disposition(17) == old(io).disposition(17))
         &&& (sig != 17 && wake::guarded(old(io)) ==> wake::undisturbed(old(io),final(io)))
         &&& ((target is Musl && input.sa_sigaction > 1 && old(io).first_unmask()) ==> {
-            let last = final(io).incidental_masks().last();
-            &&& final(io).incidental_masks() == old(io).incidental_masks().push(last)
-            &&& last.0 == MaskCall { number:if target.abi() is Arm { 135 } else { 14 },
-                how:1, input:Mask { word:0x300000000 }, copy_previous:false, bytes:8 }
-            &&& final(io).blocked() == if last.1 == 0 { changed(old(io).blocked(),1,last.0.input) } else { old(io).blocked() }
+            let unmask = MaskCall { number:if target.abi() is Arm { 135 } else { 14 },
+                how:1, input:Mask { word:0x300000000 }, copy_previous:false, bytes:8 };
+            let call = log[old(io).chronology().len() as int];
+            let reply = call->IncidentalMask_1;
+            &&& call == Observation::IncidentalMask(unmask,reply)
+            &&& log == old(io).chronology().push(call).push(step)
+            &&& final(io).blocked() == if reply == 0 { changed(old(io).blocked(),1,unmask.input) } else { old(io).blocked() }
             &&& !final(io).first_unmask()
         })
         &&& ((target is Gnu || input.sa_sigaction <= 1 || !old(io).first_unmask()) ==>
-            final(io).blocked() == old(io).blocked() && final(io).incidental_masks() == old(io).incidental_masks())
+            final(io).blocked() == old(io).blocked() && log == old(io).chronology().push(step))
     }),
     no_unwind
 {
@@ -311,6 +305,11 @@ pub(crate) fn change_action<K:Kernel>(io:&mut K,target:Target,sig:i32,input:Acti
         Target::Musl(_) => pinned!("musl-action-call"),
     };
     proof {
+        wake::prefix_push(prepared.chronology(),io.chronology().last());
+        if target is Musl && input.sa_sigaction > 1 && start.first_unmask() {
+            wake::prefix_push(start.chronology(),prepared.chronology().last());
+        }
+        wake::prefix_transitive(start.chronology(),prepared.chronology(),io.chronology());
         if sig != 17 && wake::guarded(&start) {
             assert(wake::undisturbed(&start,&prepared));
             assert(wake::guarded(&prepared));

@@ -1642,9 +1642,10 @@ word from its `WNOHANG` probe or its blocking final wait. Either read
 must return the admitted PID and its initialized status. The handle
 identity distinguishes successive children that reuse a PID.
 A report that leaves the child outstanding or has lost ownership
-contains no terminal observation. The child wait, returning libc signal
-receipt, its errno read on failure, and forwarding attempts share one
-ordered history. A continue repoll occurs after the receipt. On ownership
+contains no terminal observation. Child waits, raw synchronous receive
+attempts, errno reads, forwarding and job-control effects share one
+ordered history. The calling thread retains its raw action and mask
+observations across fork admission. A continue repoll occurs after the receipt. On ownership
 loss, no additional cleanup operation can add another observation.
 Linux supplies truthful initialized wait replies and exclusive reaping.
 Signal dispatch is an attempt. Libc's return and errno are the receive
