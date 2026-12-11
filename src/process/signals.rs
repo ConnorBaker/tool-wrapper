@@ -155,6 +155,13 @@ proof_trait! {
             type Event;
             spec fn observations(&self) -> Seq<Self::Event>;
             spec fn phase_at(&self, cut:int) -> Phase<Self::Mask, Self::Child, Self::Error>;
+            open spec fn extends(&self, before:&Self, count:nat) -> bool {
+                &&& before.observations().is_prefix_of(self.observations())
+                &&& self.observations().len() == before.observations().len() + count
+                &&& self.phase_at(before.observations().len() as int) == before.phase()
+                &&& forall|i:int| 0 <= i <= before.observations().len()
+                    ==> #[trigger] self.phase_at(i) == before.phase_at(i)
+            }
             spec fn phase(&self) -> Phase<Self::Mask, Self::Child, Self::Error>;
             // Effective mask bits, as interpreted by the calling thread's ABI.
             spec fn members(mask: Self::Mask) -> ISet<i32>;
@@ -168,7 +175,7 @@ proof_trait! {
 
         fn block(&mut self, watched: &Self::Mask) -> (result: Result<Self::Mask, Self::Error>) {
             requires old(self).phase() == Phase::Setup(*watched),
-            ensures extended(old(self),final(self),1),
+            ensures final(self).extends(old(self),1),
                 final(self).phase() == match result {
                 Ok(mask) => Phase::Blocked(mask),
                 Err(error) => Phase::BlockFailed(error),
@@ -179,7 +186,7 @@ proof_trait! {
 
         fn default_child(&mut self) -> (result: Result<Self::Child, Self::Error>) {
             requires old(self).phase() is Blocked,
-            ensures extended(old(self),final(self),1),
+            ensures final(self).extends(old(self),1),
                 final(self).phase() == match result {
                 Ok(child) => Phase::Ready(old(self).phase()->Blocked_0, child),
                 Err(error) => Phase::SetupFailed(old(self).phase()->Blocked_0, error),
@@ -191,7 +198,7 @@ proof_trait! {
 
         fn restore_child(&mut self, child: &Self::Child) -> (result: Result<(), Self::Error>) {
             requires old(self).phase() matches Phase::Ready(_, saved) && saved == *child,
-            ensures extended(old(self),final(self),1),
+            ensures final(self).extends(old(self),1),
                 final(self).phase() == Phase::ChildRestoreAttempted(old(self).phase()->Ready_0, *child, result),
         }
 
@@ -200,7 +207,7 @@ proof_trait! {
                 Phase::SetupFailed(saved, _) | Phase::ChildRestoreAttempted(saved, _, _) => saved == *mask,
                 _ => false,
             },
-            ensures extended(old(self),final(self),1),
+            ensures final(self).extends(old(self),1),
                 final(self).mask_change() matches Some(change) ==> change.after == Self::members(*mask),
                 final(self).mask_change() is Some <==> result is Ok,
                 final(self).phase() == match old(self).phase() {
@@ -214,11 +221,7 @@ proof_trait! {
 
 verus! {
     pub(super) open spec fn extended<S: SignalIo + ?Sized>(before:&S, after:&S, count:nat) -> bool {
-        &&& before.observations().is_prefix_of(after.observations())
-        &&& after.observations().len() == before.observations().len() + count
-        &&& after.phase_at(before.observations().len() as int) == before.phase()
-        &&& forall|i:int| 0 <= i <= before.observations().len()
-            ==> #[trigger] after.phase_at(i) == before.phase_at(i)
+        after.extends(before,count)
     }
 
     pub(super) proof fn chain<S: SignalIo>(before:&S, cut:&S, after:&S, left:nat, right:nat)
