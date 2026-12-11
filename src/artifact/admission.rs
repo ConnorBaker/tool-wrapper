@@ -12,12 +12,18 @@ pub(super) enum Rejection<E> {
 
 proof_trait! {
     trait Inspection<H,E> {
-        spec { spec fn events(&self) -> Seq<Observation<H,E>>; }
+        spec {
+            type Frame;
+            spec fn frame(&self) -> Self::Frame;
+            spec fn events(&self) -> Seq<Observation<H,E>>;
+        }
         fn metadata(&mut self, file: &H) -> (r: Result<(bool,u64),E>) {
-            ensures final(self).events() == old(self).events().push(Observation::Metadata(*file,r)),
+            ensures final(self).frame() == old(self).frame(),
+                final(self).events() == old(self).events().push(Observation::Metadata(*file,r)),
         }
         fn appends(&mut self, file: &H) -> (r: Result<bool,E>) {
-            ensures final(self).events() == old(self).events().push(Observation::Appends(*file,r)),
+            ensures final(self).frame() == old(self).frame(),
+                final(self).events() == old(self).events().push(Observation::Appends(*file,r)),
         }
     }
 }
@@ -56,7 +62,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures final(io).events().len() > old(io).events().len(),
+    ensures final(io).frame() == old(io).frame(), final(io).events().len() > old(io).events().len(),
         admitted(final(io).events().skip(old(io).events().len() as int), *file, expected, r),
 ))]
 pub(super) fn admit<H, E, I: Inspection<H, E>>(

@@ -10,6 +10,25 @@ controller with a trusted Kubernetes adapter.
 [Verus systems paper](https://www.microsoft.com/en-us/research/wp-content/uploads/2024/09/Verus.pdf)
 [Anvil](https://www.usenix.org/system/files/osdi24-sun-xudong.pdf)
 
+## Artifact descriptors
+
+Artifact admission inspects the borrowed descriptor through Rustix
+`fstat` and `F_GETFL`. The former yields the mode and the recorded size.
+The latter can fail independently, or report append mode. A later in-bounds
+write checks status anew and uses the same descriptor with positioned I/O.
+The descriptor slot, open file description, seek position and close-on-exec
+bit survive these operations.
+
+A rewrite reads at offset zero after its initial edit-mode check. Its
+resize adapter checks edit mode again, validates the requested length as
+signed `off64_t`, and retries `ftruncate64` only after `EINTR`. A terminal
+resize failure leaves the file unchanged. Successful shrinking preserves
+the retained prefix, and successful growth zero-fills the extension. A
+later write can fail after that resize has become observable. Ordinary
+buffered writes report an acknowledged prefix. Failed direct I/O can
+also change bytes in the attempted interval.
+[Source-linked adapter](../proof/native_artifact.rs) · [Linux truncate](https://man7.org/linux/man-pages/man2/ftruncate.2.html) · [POSIX resize errors](https://man7.org/linux/man-pages/man3/ftruncate.3p.html)
+
 ## File reads
 
 The model starts with an open regular-file handle. Its next observations
@@ -153,8 +172,15 @@ close-on-exec on each captured file in order and returns the first error.
 With a spawned child, the child's flag changes and hook state are private
 to that process. The parent can reuse the same command or drop it. With
 in-place exec, the flags change in the calling process. On failure,
-`Tool::exec` drops that command before reporting the original error and
-returning 127. An armed hook attempts to set close-on-exec on every
+`Tool::exec` copies the returned command's displayed program bytes before
+consuming that command. The same whole `io::Error` reaches the wrapper
+formatter, even if it contains a payload without a Linux errno. The `SIGPIPE`
+guard and stderr lock follow destruction. The diagnostic therefore uses the
+descriptor 2 binding left by the command and earlier effects. A custom hook
+or destructor can have arbitrary allowed effects before that point. The
+return condition assumes that they return, and the write law assumes that
+formatting returns with stable descriptor and signal ownership during the
+report. An armed hook attempts to set close-on-exec on every
 captured file, even after partial setup. A caller using the raw Unix
 `CommandExt::exec` retains the command on failure and must drop it for this
 cleanup to run. An unused hook has no flag changes to restore.
@@ -318,6 +344,20 @@ file, which the visitor does not read. Layout errors precede thin-path
 callbacks. A later invalid name can follow earlier callbacks.
 [ELF planner](../src/artifact/elf.rs) [ELF edits](../src/artifact/sections.rs)
 [Archive traversal](../src/archive.rs) [Archive slice proofs](../src/archive/index.rs)
+
+Archive normalization checks edit mode before reading the magic, even when
+the image would otherwise be a no-op. One successful reservation gives the
+plan storage for each selected offset. Read, structural and reservation
+failures leave the image unchanged. A later write failure preserves every
+completed field and stops further writes. Within the attempted field,
+buffered writes can leave a changed prefix and direct I/O can leave
+inconsistent bytes. The file length, descriptor slot, open file description,
+seek position and close-on-exec flag survive every outcome under the stable
+file premise. Successful normalization leaves an empty plan on a second scan.
+Returning a boxed `io::Error` assumes the allocation for the error itself
+succeeds. A failure while boxing a scan error can abort before any write.
+[Public normalization proof](../proof/archive_metadata.rs)
+[Archive normal form](../proof/archive_normal_form.rs)
 
 ## Scratch directory contents
 
@@ -886,6 +926,14 @@ raw-word decoder. Kani compares it with Unix standard-library decoding,
 including the terminating signal range. Its public exit-status harness additionally checks the terminating signal, disposition, mask buffer, unblock mode and order at the libc ABI for returning calls.
 [Wait decoder](../src/process/child.rs) [Kani harness](../proof/kani.rs)
 [Exit protocol](../src/process/completion.rs)
+
+The report's CLI projection keeps an original setup or supervision error. A
+restoration error becomes the returned error only if the child returned the
+zero wait word. A reported launch failure attempts one stderr diagnostic with
+the original launch error and returns 127 when the write attempt returns.
+Writer failure can leave a diagnostic prefix. Any other child result uses
+the exact wait word for the separate exit protocol. This projection is used
+after the caller obtains the complete report and releases its resources.
 
 | Linux observation | Input to the verified loop |
 | --- | --- |

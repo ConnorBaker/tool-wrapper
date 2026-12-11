@@ -54,10 +54,12 @@ pub(super) open spec fn error_prefix(
 pub(super) trait Reader {
     spec fn image(&self) -> Seq<u8>;
     open spec fn descriptor(&self) -> i32 { 0 }
+    open spec fn descriptor_frame(&self) -> (u32,int,int,bool,int) { (0,0,0,false,0) }
     spec fn calls(&self) -> Seq<Call>;
     open spec fn permitted_calls(&self) -> ISet<Seq<Call>> { ISet::full() }
     fn read_at(&mut self, buf: &mut [u8], off: u64) -> (r: Result<usize, Error>)
         ensures final(self).descriptor() == old(self).descriptor(),
+            final(self).descriptor_frame() == old(self).descriptor_frame(),
             final(self).permitted_calls() == old(self).permitted_calls(),
             final(self).permitted_calls().contains(final(self).calls()), final(self).image() == old(self).image(),
             final(self).calls() == old(self).calls().push(Call { at: off, buf: old(buf).len(), reply: r }),
@@ -77,6 +79,7 @@ pub(super) fn exact<R: Reader>(reader: &mut R, out: &mut [u8], start: u64) -> (r
     requires old(reader).permitted_calls().contains(old(reader).calls()), start + old(out).len() <= u64::MAX, start + old(out).len() <= old(reader).image().len(),
     ensures final(out)@.len() == old(out)@.len(),
         final(reader).descriptor() == old(reader).descriptor(),
+        final(reader).descriptor_frame() == old(reader).descriptor_frame(),
         final(reader).permitted_calls() == old(reader).permitted_calls(),
         final(reader).permitted_calls().contains(final(reader).calls()),
         r matches Err(e) ==> e is Os || e == Error::UnexpectedEof,
@@ -96,6 +99,7 @@ pub(super) fn exact<R: Reader>(reader: &mut R, out: &mut [u8], start: u64) -> (r
         invariant_except_break read_cursor(start as int, start + size, before.len(), reader.calls(), Ok(())) == Some(offset as int),
         invariant reader.permitted_calls() == permitted, permitted.contains(reader.calls()),
             reader.image() == image, reader.descriptor() == old(reader).descriptor(),
+            reader.descriptor_frame() == old(reader).descriptor_frame(),
             before.is_prefix_of(reader.calls()),
             start <= offset, offset + buf.len() == start + size <= u64::MAX, start + size <= image.len(),
             final(out)@ == image.subrange(start as int, offset as int) + final(buf)@,
@@ -175,6 +179,7 @@ pub(super) open spec fn exact_effect<R:Reader,A:Allocator>(
     let error = match result { Ok(_) => None, Err(e) => Some(e) };
     &&& after.image() == before.image()
     &&& after.descriptor() == before.descriptor()
+    &&& after.descriptor_frame() == before.descriptor_frame()
     &&& after.permitted_calls() == before.permitted_calls()
     &&& final_alloc.permitted_reservations() == initial.permitted_reservations()
     &&& compatible(after,final_alloc)

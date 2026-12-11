@@ -322,6 +322,15 @@ fn formatted<K: Linux>(io: &mut K, parts: &[Vec<u8>], at: usize)
     (rest,Ghost(lost_any))
 }
 
+pub(super) fn write_fragments<K: Linux>(io: &mut K, parts: &[Vec<u8>])
+    -> (r: (Result<(), Error>, Ghost<bool>))
+    requires ready(old(io)),
+    ensures stderr_after(old(io),final(io)), printed(old(io),final(io),joined(parts@),r),
+{
+    assert(parts@.skip(0) =~= parts@);
+    formatted(io,parts,0)
+}
+
 pub(super) closed spec fn message(spell: Spelling, name: Seq<u8>, program: Option<Seq<u8>>, errno: Option<i32>) -> Seq<u8> {
     (spell.lossy)(name) + (match program {
         Some(p) => (b" wrapper: error: exec ")@ + (spell.lossy)(p) + (b": ")@,
@@ -356,12 +365,11 @@ fn report<K: Linux + Formatter>(io: &mut K, name: &[u8], program: Option<&[u8]>,
     let invalid_name: &[u8] = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/invalid_name.rs"));
     let parts = io.fragments(name,program,error,Text { after_name, after_program, before_number, after_number, invalid_name });
     proof {
-        assert(parts@.skip(0) =~= parts@);
         let program_bytes = match program { Some(p) => Some(p@), None => None };
         let errno = match error { Diagnostic::Os(e) => Some(e), Diagnostic::InvalidName => None };
         assert(joined(parts@) =~= message(K::spelling(),name@,program_bytes,errno));
     }
-    formatted(io,parts.as_slice(),0)
+    write_fragments(io,parts.as_slice())
 }
 
 pub(super) fn report_startup<K: Linux + Formatter>(io: &mut K, name: &[u8], error: Option<i32>)

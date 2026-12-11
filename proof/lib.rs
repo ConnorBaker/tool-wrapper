@@ -50,6 +50,8 @@ mod native_diagnostic;
 
 #[verus_verify]
 mod diagnostic_exit;
+#[verus_verify]
+mod public_exec;
 
 #[verus_verify]
 mod static_exit;
@@ -61,6 +63,8 @@ mod native_wait;
 mod native_delivery;
 #[verus_verify]
 mod native_stop;
+#[verus_verify]
+mod report_cli;
 
 #[verus_verify]
 mod native_group;
@@ -78,6 +82,9 @@ mod stdio_guard;
 #[verus_verify]
 mod scratch_lease;
 
+#[cfg(all(pinned_archive, pinned_elf))]
+#[verus_verify]
+mod archive_metadata;
 #[cfg(pinned_elf)]
 #[verus_verify]
 mod artifact_exact_write;
@@ -101,6 +108,9 @@ mod elf_wire_rows;
 mod elf_wire_tables;
 #[verus_verify]
 mod exec_runtime;
+#[cfg(pinned_elf)]
+#[verus_verify]
+mod native_artifact;
 #[cfg(pinned_response)]
 #[verus_verify]
 mod public_files;

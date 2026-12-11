@@ -9,7 +9,7 @@ verus! {
 
 pub(super) type WriteResult = (Result<(), Error>, Ghost<bool>);
 
-fn protect<K: Linux>(io: &mut K) -> (protected: bool)
+pub(super) fn protect<K: Linux>(io: &mut K) -> (protected: bool)
     requires !(old(io).errno_state() is Pending), old(io).installed() is None, old(io).image().1 != SIG_ERR,
     ensures final(io).frame() == old(io).frame(), final(io).installed() == old(io).installed(),
         final(io).image().0 == old(io).image().0,

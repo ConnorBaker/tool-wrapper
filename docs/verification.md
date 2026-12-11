@@ -134,6 +134,22 @@ regressions distinguish preparation failure from an editor failure that could
 trigger cleanup. [Admission law and driver](../src/artifact/admission.rs) ·
 [Native adapter](../src/artifact.rs) · [Direct edit regression](../src/files.rs)
 
+The public artifact constructor now projects that admission law over the
+LP64 Rustix `fstat` mode and size and `F_GETFL` observations of the same
+open descriptor. Verus follows the public memory and file write branches.
+A rejected extent leaves the file untouched. The observed append flag or
+flag error stops before positioned writes. An accepted write inherits the
+exact positioned-write result and prefix on the original descriptor.
+The public rewrite checks edit mode before its snapshot or editor, then
+derives its read, optional resize, and write sequence from the editor's
+decision. The native resize proof checks the signed length conversion,
+every repeated `ftruncate64` operand and the first terminal error. A
+subsequent write failure retains a successful resize and updates the
+artifact's length. File descriptor bindings and status remain stable by
+premise. The kernel supplies the primitive metadata, flag, truncate,
+positioned-read and positioned-write observations.
+[Public artifact adapter](../proof/native_artifact.rs) · [Native source binding](../nix/artifact-mutation.nix) · [Artifact law](./design.md#artifact-file-mutation)
+
 The production publication adapter has bounded Kani checks at the filesystem
 library calls. They exercise a symbolic directory descriptor, byte spellings
 and every Linux errno from 1 through 4095. The destination recheck preserves
@@ -1466,7 +1482,31 @@ minimum stack size.
     earlier successful writes and permits changes only inside the attempted
     field. All bytes outside the selected fields survive. On success, parsing the actual output
     with the same normalization value yields an empty edit plan for regular and thin archives.
-    With a stable file, a second pass issues no writes. [Fixed-point proof](../proof/archive_normal_form.rs)
+    With a stable file, a second pass issues no writes. The public normalizer
+    checks edit mode before inspecting the image, including unrecognized inputs.
+    For a file, this is an `F_GETFL` on the artifact's open file description.
+    An append or flag-read error ends the operation without inspecting the
+    image, reserving storage or writing. Starting with the artifact's recorded
+    size, the proof composes the actual magic and header reads, retained-offset
+    reservation and positioned writes with the native Artifact dispatcher.
+    Each retained offset requires one successful one-slot reservation before
+    insertion. A reservation failure keeps its original cause under
+    `io::ErrorKind::Other` and ends the scan before any image edit, provided
+    Rust can allocate the boxed reservation error. Allocation abort is another
+    terminal prefix, before any image edit. On Linux
+    the header reads retain native errno and unexpected EOF because their
+    possible errors have no `InvalidData` kind. Every outcome preserves the
+    descriptor slot, open file description, seek position and close-on-exec
+    flag. Each attempted file write checks flags on that same description.
+    The proof depends on the Rust `Vec` reservation and spare-capacity push
+    guarantees and the native Artifact assumptions for stable storage and syscall
+    outcomes. Removing the initial check, shifting reads or writes, changing
+    the normalization bytes, relabeling a header I/O error or requesting zero
+    extra slots fails Verus on the extracted bodies.
+    [Public normalization proof](../proof/archive_metadata.rs)
+    [Native Artifact operations](../proof/native_artifact.rs)
+    [Rust Vec capacity contract](https://doc.rust-lang.org/std/vec/struct.Vec.html#guarantees)
+    [Fixed-point proof](../proof/archive_normal_form.rs)
     [Header fields](../src/archive/header.rs) [Traversal](../src/archive/layout.rs)
     [Thin-path driver](../src/archive/thin.rs) [Slices and file coordinates](../src/archive/index.rs) [Metadata writes](../src/artifact/metadata.rs)
     Verus rejects a walker that continues after a visitor break, a writer that
@@ -1584,6 +1624,24 @@ minimum stack size.
     replace its words and append their owners. The native adapter supplies the standard-library setters,
     hook installation and the exec operation. [Command construction](../src/process/command_words.rs)
     [Native bindings](../src/process.rs) [Failed exec](../src/process/entry.rs)
+
+    The public overlay theorem preserves the same command identity across
+    the returning `CommandExt::exec` boundary, takes a byte snapshot from its
+    getter before consuming it, and composes the original whole Rust error
+    with the SIGPIPE guard and fd 2 diagnostic. The shared forward builder
+    uses the current Tool's five inputs, including the caller state decoded
+    from the same atomic word. Its verified program spelling assumes a
+    NUL-free vendor. The argument settings describe the setter inputs.
+    Pinned Rust decides C-string admission, including for embedded NULs.
+    The actual staged attachment and destructor bodies derive their capture
+    and restoration rules. Cargo's native checks exercise command destruction
+    and Kani checks two retained owners and all bounded flag failures.
+    Rust `CommandExt::exec` and drop glue supply the exact returned error,
+    preserved identity and registered closure destruction. Caller-supplied
+    hooks and destruction, custom Display spelling and termination, descriptor
+    and signal stability during reporting, and native Linux progress remain
+    explicit premises. [Public overlay](../proof/public_exec.rs) ·
+    [Pinned connections](../nix/public-exec.nix) · [Staged owner check](../proof/kani.rs)
 
 ### Direct output, whole-file rewrites and byte grammars
 

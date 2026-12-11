@@ -71,6 +71,8 @@ runCommand "rust-linux-exec-tail" { } ''
     -e 's/match self.setup_io(default, true) {/let (ours, theirs) = self.setup_io(default, true)?; Ok((envp, ours, theirs))/' > "$out/exec_setup.rs"
   # These public method calls select the extracted native implementation.
   grep -Fxq '        Command { inner: imp::Command::new(program.as_ref()) }' process.rs
+  grep -Fxq '        self.inner.get_program()' process.rs
+  grep -Fxq '        OsStr::from_bytes(self.program.as_bytes())' sys/process/unix/common.rs
   grep -Fxq '        self.inner.arg(arg.as_ref());' process.rs
   grep -Fxq '        self.as_inner_mut().set_arg_0(arg.as_ref());' os/unix/process.rs
   grep -Fxq '        self.as_inner_mut().exec(sys::process::Stdio::Inherit)' os/unix/process.rs

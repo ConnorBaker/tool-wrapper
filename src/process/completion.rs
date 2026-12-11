@@ -1,8 +1,10 @@
 //! Release resources and finish a supervised run before propagating its status.
 
-use super::child::{Termination, WaitStatus};
-#[cfg(verus_keep_ghost)]
-use super::{child::Outcome, entry::LAUNCH_FAILED};
+use super::{
+    child::{Outcome, Termination, WaitStatus},
+    entry::LAUNCH_FAILED,
+    launch::Report,
+};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -125,6 +127,37 @@ pub(super) fn propagate<I: ExitIo>(io: &mut I, status: WaitStatus) -> i32 {
         }
         Termination::Code(code) => i32::from(code),
         Termination::Other => 1,
+    }
+}
+
+verus! {
+    pub(super) open spec fn cli_projection<E>(primary: Result<Outcome<E>,E>, phase: ExitPhase,
+        before: Seq<E>, after: Seq<E>, result: Result<i32,E>) -> bool {
+        match primary {
+            Err(error) => result == Err(error) && phase is Ready && after == before,
+            Ok(Outcome::LaunchFailed(error)) => result == Ok(LAUNCH_FAILED)
+                && phase is Ready && after == before.push(error),
+            Ok(Outcome::Exited(status)) => result == Ok(returning_code(status))
+                && phase == exit_phase(status) && after == before,
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires old(io).phase() is Ready,
+    ensures cli_projection(report.result(), final(io).phase(), old(diagnostic).reports(), final(diagnostic).reports(), result),
+))]
+pub(super) fn cli_status<I: ExitIo, D: LaunchDiagnostic>(
+    report: Report<D::Error>,
+    io: &mut I,
+    diagnostic: &mut D,
+) -> Result<i32, D::Error> {
+    match report.project()? {
+        Outcome::Exited(status) => Ok(propagate(io, status)),
+        Outcome::LaunchFailed(error) => {
+            diagnostic.report(&error);
+            Ok(LAUNCH_FAILED)
+        }
     }
 }
 

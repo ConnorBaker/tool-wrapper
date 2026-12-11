@@ -207,7 +207,7 @@ fn store(word:&AtomicU8, permission:&mut Tracked<PermissionU8>, bits:u8)
     include!(concat!(env!("NATIVE_INVOCATION"), "/save.rs"));
 }
 
-fn load(word:&AtomicU8, permission:Tracked<&PermissionU8>) -> (state:CallerState)
+pub(super) fn load(word:&AtomicU8, permission:Tracked<&PermissionU8>) -> (state:CallerState)
     requires word.id() == permission@.id(),
     ensures caller::decodes(permission@.value(),state),
 { include!(concat!(env!("NATIVE_INVOCATION"), "/load.rs")) }

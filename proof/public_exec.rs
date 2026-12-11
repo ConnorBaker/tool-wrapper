@@ -1,0 +1,217 @@
+//! Public Tool overlay with arbitrary caller hooks and a whole Rust error.
+
+use crate::caller::{self, CallerState};
+use crate::command_words::{self, Image};
+use crate::diagnostic_exit::{self, WriteResult};
+use crate::entry::{self, Exec, ExecEvent, Executable};
+use crate::exec_runtime::copy_word;
+use crate::inheritance::{self, DescriptorFlags, Hook, HookTarget};
+use crate::native_diagnostic::{self as diag, Linux};
+use crate::native_invocation::{self, Errno, libc::SIG_ERR};
+use crate::staged::Owners;
+use std::sync::Arc;
+use vstd::{
+    atomic::{PAtomicU8, PermissionU8},
+    prelude::*,
+};
+
+verus! {
+
+pub(super) trait Command: Image {
+    spec fn identity(&self) -> int;
+    fn program_bytes(&self) -> (r: &[u8])
+        ensures r@ == self.program();
+}
+
+pub(super) open spec fn usable<K: Linux>(io: &K) -> bool {
+    !(io.errno_state() is Pending) && io.installed() is None && io.image().1 != SIG_ERR
+}
+
+pub(super) trait Kernel: Linux {
+    type Command: Command;
+    type Error;
+
+    // These two observations admit the effects of caller-provided closures.
+    spec fn returned(before: &Self, after: &Self, cmd: Self::Command, updated: Self::Command, error: Self::Error) -> bool;
+    spec fn destroyed(before: &Self, after: &Self, cmd: Self::Command) -> bool;
+    spec fn lossy(bytes: Seq<u8>) -> Seq<u8>;
+    spec fn display(error: Self::Error) -> Seq<u8>;
+
+    fn command_exec(&mut self, cmd: &mut Self::Command) -> (error: Self::Error)
+        requires usable(old(self)),
+        ensures usable(final(self)),
+            Self::returned(old(self),final(self),*old(cmd),*final(cmd),error),
+            final(cmd).identity() == old(cmd).identity(), final(cmd).program() == old(cmd).program();
+
+    fn drop_command(&mut self, cmd: Self::Command)
+        requires usable(old(self)),
+        ensures usable(final(self)), Self::destroyed(old(self),final(self),cmd);
+
+    fn fragments(&self, name: &[u8], program: &[u8], error: &Self::Error,
+        after_name: &[u8], after_program: &[u8]) -> (r: Vec<Vec<u8>>)
+        ensures diag::joined(r@) == Self::lossy(name@) + after_name@ + Self::lossy(program@)
+            + after_program@ + Self::display(*error) + (b"\n")@;
+}
+
+pub(super) open spec fn text<K: Kernel>(name: Seq<u8>, program: Seq<u8>, error: K::Error) -> Seq<u8> {
+    K::lossy(name) + (b" wrapper: error: exec ")@ + K::lossy(program) + (b": ")@
+        + K::display(error) + (b"\n")@
+}
+
+pub(super) struct Overlay<'a, K: Kernel> {
+    name: &'a [u8],
+    kernel: K,
+    trace: Ghost<Seq<ExecEvent<K::Error, K::Command>>>,
+    started: Ghost<K>,
+    failed: Ghost<K>,
+    dropped: Ghost<K>,
+    receipt: Ghost<Option<WriteResult>>,
+}
+
+impl<'a, K: Kernel> Overlay<'a, K> {
+    pub(super) closed spec fn phases(&self) -> bool {
+        let n = self.trace@.len();
+        &&& n <= 4
+        &&& (n == 4) == (self.receipt@ is Some)
+        &&& n == 0 ==> self.kernel == self.started@ && usable(&self.kernel)
+        &&& n >= 1 ==> (self.trace@[0] matches ExecEvent::Failed(error, before, after) && {
+            &&& K::returned(&self.started@,&self.failed@,before,after,error)
+            &&& before.identity() == after.identity()
+            &&& before.program() == after.program()
+            &&& n == 1 ==> self.kernel == self.failed@ && usable(&self.kernel)
+            &&& n >= 2 ==> self.trace@[1] == ExecEvent::Released(after,after.program())
+                && K::destroyed(&self.failed@,&self.dropped@,after)
+        })
+        &&& n == 2 ==> self.kernel == self.dropped@ && usable(&self.kernel)
+        &&& n == 3 ==> (self.trace@[2] matches ExecEvent::ProtectedDiagnostic(guarded) && {
+            &&& self.kernel.frame() == self.dropped@.frame()
+            &&& self.kernel.installed() == self.dropped@.installed()
+            &&& self.kernel.image().0 == self.dropped@.image().0
+            &&& guarded ==> diag::ready(&self.kernel)
+            &&& !guarded ==> self.kernel.image() == self.dropped@.image()
+        })
+        &&& n == 4 ==> self.trace@[2] == ExecEvent::ProtectedDiagnostic(true)
+            && (self.trace@[3] matches ExecEvent::Reported(label, program, error)
+            && (self.receipt@ matches Some(r) && {
+                &&& diag::stderr_after(&self.dropped@,&self.kernel)
+                &&& diag::printed(&self.dropped@,&self.kernel,text::<K>(label,program,error),r)
+            }))
+    }
+
+    fn new(name: &'a [u8], kernel: K) -> (r: Self)
+        requires usable(&kernel),
+        ensures r.valid(), r.events().len() == 0, r.diagnostic_name() == name@, r.initial() == kernel,
+    {
+        let ghost initial = kernel;
+        Self { name, kernel, trace: Ghost(Seq::empty()), started: Ghost(initial), failed: Ghost(initial),
+            dropped: Ghost(initial), receipt: Ghost(None) }
+    }
+}
+
+impl<K: Kernel> Exec for Overlay<'_, K> {
+    type Error = K::Error;
+    type Command = K::Command;
+    type Initial = K;
+
+    closed spec fn initial(&self) -> K { self.started@ }
+    closed spec fn valid(&self) -> bool { self.phases() }
+    closed spec fn events(&self) -> Seq<ExecEvent<Self::Error, Self::Command>> { self.trace@ }
+    closed spec fn diagnostic_name(&self) -> Seq<u8> { self.name@ }
+
+    fn exec(&mut self, command: &mut Self::Command) -> (error: Self::Error) {
+        let ghost before = *command;
+        let error = include!(concat!(env!("PUBLIC_EXEC"), "/exec.rs"));
+        proof {
+            self.failed = Ghost(self.kernel);
+            self.trace = Ghost(self.trace@.push(ExecEvent::Failed(error,before,*command)));
+        }
+        error
+    }
+
+    fn release(&mut self, command: Self::Command) -> (program: Vec<u8>) {
+        let ghost before = command;
+        let program: Vec<u8> = include!(concat!(env!("PUBLIC_EXEC"), "/release.rs"));
+        proof {
+            self.dropped = Ghost(self.kernel);
+            self.trace = Ghost(self.trace@.push(ExecEvent::Released(before,program@)));
+        }
+        program
+    }
+
+    fn protect_diagnostic(&mut self) -> (protected: bool) {
+        let protected = diagnostic_exit::protect(&mut self.kernel);
+        proof { self.trace = Ghost(self.trace@.push(ExecEvent::ProtectedDiagnostic(protected))); }
+        protected
+    }
+
+    fn report(&mut self, program: Vec<u8>, error: Self::Error) -> (r: ()) {
+        let ghost guarded = self.kernel;
+        let receipt = include!(concat!(env!("PUBLIC_EXEC"), "/report.rs"));
+        proof {
+            diag::through_guard(&self.dropped@,&guarded,&self.kernel,text::<K>(self.name@,program@,error),receipt);
+            self.receipt = Ghost(Some(receipt));
+            self.trace = Ghost(self.trace@.push(ExecEvent::Reported(self.name@,program@,error)));
+        }
+    }
+}
+
+fn launch_failed<K: Kernel>(io: &mut K, name: &[u8], program: &[u8], error: &K::Error)
+    -> (r: WriteResult)
+    requires diag::ready(old(io)),
+    ensures diag::stderr_after(old(io),final(io)), diag::printed(old(io),final(io),text::<K>(name@,program@,*error),r),
+{
+    let (after_name, after_program): (&[u8], &[u8]) = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/exec_text.rs"));
+    let parts = io.fragments(name,program,error,after_name,after_program);
+    diag::write_fragments(io,parts.as_slice())
+}
+
+pub(super) struct Tool<F> {
+    pub(super) name: Vec<u8>,
+    pub(super) vendor: Vec<u8>,
+    pub(super) argv0: Vec<u8>,
+    pub(super) inputs: F,
+    pub(super) args: Vec<Vec<u8>>,
+}
+
+impl<F> Tool<F> {
+    pub(super) fn exec<K: Kernel>(&self, kernel: K, command: K::Command) -> (r: (Overlay<'_, K>, i32))
+        requires usable(&kernel),
+        ensures r.1 == 127, r.0.phases(), r.0.initial() == kernel,
+            entry::overlay_failure(r.0.events(),command,self.name@),
+    {
+        let mut io = Overlay::new(self.name.as_slice(),kernel);
+        let code = include!(concat!(env!("PUBLIC_EXEC"), "/tool_exec.rs"));
+        (io,code)
+    }
+
+    pub(super) fn forward<'a, K: Kernel>(&'a self, kernel: K, word: &PAtomicU8,
+        permission: Tracked<&PermissionU8>) -> (r: (Overlay<'a, K>, i32))
+        where K::Command: Image<Inputs=F>
+        requires usable(&kernel), !self.vendor@.contains(0u8), word.id() == permission@.id(),
+        ensures r.1 == 127, r.0.phases(), r.0.initial() == kernel,
+            r.0.events()[0] matches ExecEvent::Failed(_, command, _) && {
+                &&& command.program() == self.vendor@
+                &&& exists|state:CallerState| caller::decodes(permission@.value(),state)
+                    && command.settings() == command_words::settings(self.argv0@,state,self.inputs,self.args@.map_values(|w:Vec<u8>| w@))
+                &&& entry::overlay_failure(r.0.events(),command,self.name@)
+            },
+    { include!(concat!(env!("PUBLIC_EXEC"), "/forward.rs")) }
+}
+
+pub(super) fn inherit<C: HookTarget>(command: &mut C, inputs: &Owners<Arc<C::File>>)
+    ensures final(command).captures() == if inputs.0.len() == 0 { old(command).captures() }
+        else { old(command).captures().push(inputs.0@) },
+{ include!(concat!(env!("PUBLIC_EXEC"), "/attach.rs")); }
+
+// Rust destruction invokes this installed closure's Drop. The verified flag
+// pass describes this destructor alone, even in the presence of other hooks.
+pub(super) fn installed_drop<D: DescriptorFlags>(hook: &mut Hook<D::File>, flags: &mut D) -> (r: Result<(),D::Error>)
+    requires old(flags).calls().len() == 0,
+    ensures final(hook).owners() == old(hook).owners(), !final(hook).armed(),
+        if old(hook).armed() {
+            final(flags).calls().len() == old(hook).owners().len()
+                && inheritance::flag_pass(old(hook).owners(),old(flags).table(),final(flags).table(),final(flags).calls(),true,r)
+        } else { *final(flags) == *old(flags) && r is Ok },
+{ include!(concat!(env!("PUBLIC_EXEC"), "/installed_drop.rs")) }
+
+} // verus!

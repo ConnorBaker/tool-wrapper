@@ -312,11 +312,11 @@ proof_trait! {
             ensures r == self.empty_inputs(),
         }
         fn label(&mut self, name: &[u8]) -> (r: ()) {
-            ensures final(self).events() == old(self).events(), final(self).diagnostic_name() == name@,
+            ensures old(self).valid() ==> final(self).valid(), final(self).events() == old(self).events(), final(self).diagnostic_name() == name@,
                 final(self).empty_inputs() == old(self).empty_inputs(),
         }
         fn startup_failed(&mut self, error: Option<Self::Error>) -> (r: ()) {
-            ensures final(self).events() == old(self).events(), final(self).startup_error() == Some(error),
+            ensures old(self).valid() ==> final(self).valid(), final(self).events() == old(self).events(), final(self).startup_error() == Some(error),
                 final(self).empty_inputs() == old(self).empty_inputs(),
         }
     }
@@ -360,7 +360,7 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(plan =>
     requires old(io).events().len() == 0,
-    ensures final(io).events().len() == 0, match old(io).executable() {
+    ensures old(io).valid() ==> final(io).valid(), final(io).events().len() == 0, match old(io).executable() {
         Err(error) => plan is None && final(io).startup_error() == Some(Some(error)),
         Ok(path) => match path.name() {
             None => plan is None && final(io).startup_error() == Some(None),
@@ -399,8 +399,8 @@ pub(super) fn prepare_standalone<S: Standalone>(io: &mut S) -> Option<Standalone
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(status =>
-    requires old(io).events().len() == 0,
-    ensures match old(io).executable() {
+    requires old(io).valid(), old(io).events().len() == 0,
+    ensures final(io).valid(), match old(io).executable() {
         Err(error) => status == 1 && final(io).events().len() == 0 && final(io).startup_error() == Some(Some(error)),
         Ok(path) => match path.name() {
             None => status == 1 && final(io).events().len() == 0 && final(io).startup_error() == Some(None),

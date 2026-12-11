@@ -140,6 +140,8 @@ let
     block '218p' little_endian
   '';
   memchrSearch = pkgs.callPackage ./memchr-search.nix { inherit vendor; };
+  nativeArtifactMutation = pkgs.callPackage ./artifact-mutation.nix { inherit vendor; };
+  archiveMetadata = pkgs.callPackage ./archive-metadata.nix { inherit vendor; };
   nativeArtifactRead = pkgs.callPackage ./artifact-read.nix { inherit vendor; };
   unixFileExt = pkgs.callPackage ./exact-read.nix { };
   responseStream = pkgs.callPackage ./response-stream.nix { };
@@ -151,6 +153,7 @@ let
   responseWalker = pkgs.callPackage ./response-walker.nix { };
   publicValues = pkgs.callPackage ./public-values.nix { };
   libraryEntry = pkgs.callPackage ./library-entry.nix { };
+  reportCli = pkgs.callPackage ./report-cli.nix { };
   nativeInvocation = pkgs.callPackage ./native-invocation.nix {
     inherit src vendor;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
@@ -170,6 +173,7 @@ let
     inherit src vendor;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
+  publicExec = pkgs.callPackage ./public-exec.nix { inherit src; };
   nativeWait = pkgs.callPackage ./native-wait.nix { inherit vendor; };
   nativePipes = pkgs.callPackage ./native-pipes.nix {
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
@@ -291,9 +295,9 @@ in
 {
   verus = pkgs.runCommand "tool-wrapper-verus-check" { nativeBuildInputs = [ verusRust ]; } ''
     cd ${src}
-    LIBRARY_ENTRY=${libraryEntry} STATIC_EXIT=${staticExit} NATIVE_DIAGNOSTIC=${nativeDiagnostic} \
+    LIBRARY_ENTRY=${libraryEntry} REPORT_CLI=${reportCli} STATIC_EXIT=${staticExit} NATIVE_DIAGNOSTIC=${nativeDiagnostic} PUBLIC_EXEC=${publicExec} \
       NATIVE_PIPES=${nativePipes} NATIVE_GROUP=${nativeGroup} NATIVE_SIGNALS=${nativeSignals} \
-      OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} NATIVE_ARTIFACT_READ=${nativeArtifactRead} RUST_UNIX_FILE_EXT=${unixFileExt} NATIVE_STORE_SCAN=${nativeStoreScan} \
+      NATIVE_ARCHIVE_METADATA=${archiveMetadata} OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} NATIVE_ARTIFACT_MUTATION=${nativeArtifactMutation} NATIVE_ARTIFACT_READ=${nativeArtifactRead} RUST_UNIX_FILE_EXT=${unixFileExt} NATIVE_STORE_SCAN=${nativeStoreScan} \
       PUBLIC_VALUES=${publicValues} RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUST_PRE_EXEC=${preExec} RUSTIX_FORWARD=${nativeForward} RUSTIX_WAIT=${nativeWait} \
       NATIVE_STOP=${nativeStop} NATIVE_DELIVERY=${nativeDelivery} MUSL_STARTUP=${muslStartup} NATIVE_INVOCATION=${nativeInvocation} \
       RUST_SCRATCH=${scratchLease} RUST_RESPONSE_STREAM=${responseStream} RUST_RESPONSE_OPEN=${responseOpen} RUST_RESPONSE_STAGE=${responseStage} RUST_RESPONSE_WALKER=${responseWalker} NATIVE_RESERVATION=${nativeReservation} NATIVE_COMMIT=${nativeCommit} VERUS_USE_RUSTUP=0 \

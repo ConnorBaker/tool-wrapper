@@ -73,16 +73,20 @@ impl RunReport {
     /// # Errors
     /// Returns any setup or supervision error, or a restoration error after exact success.
     pub fn into_cli_status(self) -> io::Result<i32> {
-        match self.project()? {
-            child::Outcome::Exited(status) => Ok(exit_status(status)),
-            child::Outcome::LaunchFailed(error) => {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "wrapper: error launching producer: {error}"
-                );
-                Ok(entry::LAUNCH_FAILED)
-            }
-        }
+        completion::cli_status(self, &mut LinuxExit, &mut ReportLaunchFailure)
+    }
+}
+
+struct ReportLaunchFailure;
+
+impl completion::LaunchDiagnostic for ReportLaunchFailure {
+    type Error = io::Error;
+
+    fn report(&mut self, error: &io::Error) {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "wrapper: error launching producer: {error}"
+        );
     }
 }
 

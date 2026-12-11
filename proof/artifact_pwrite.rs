@@ -84,9 +84,15 @@ impl<K:Kernel> Writer for Scoped<K> {
     }
 }
 
-fn write_file<K:Kernel>(k:K, bytes:&[u8], offset:u64) -> (r: (Result<(),Error>, Scoped<K>))
+pub(crate) closed spec fn writing<K:Kernel>(before:&Scoped<K>, after:&Scoped<K>, offset:u64,
+    bytes:Seq<u8>, r:Result<(),Error>) -> bool {
+    super::completed(before,after,offset,bytes,r)
+}
+
+pub(crate) fn write_file<K:Kernel>(k:K, bytes:&[u8], offset:u64) -> (r: (Result<(),Error>, Scoped<K>))
     requires offset + bytes.len() <= u64::MAX, offset + bytes.len() <= k.bytes().len(),
-    ensures super::completed(&Scoped(k),&r.1,offset,bytes@,r.0),
+    ensures writing(&Scoped(k),&r.1,offset,bytes@,r.0),
+        same_descriptor(&k,&r.1.0), r.1.0.buffered() == k.buffered(),
         crate::file_bytes::positioned_write(k.bytes(),offset,bytes@,r.1.0.bytes(),k.buffered(),r.0),
 {
     let mut writer = Scoped(k);

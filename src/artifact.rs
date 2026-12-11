@@ -18,7 +18,7 @@ pub mod elf_allocation_proof;
 use crate::archive::header;
 use crate::file_bytes::{within, write_at};
 use range::range_end;
-use rustix::fs::{OFlags, fcntl_getfl};
+use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -135,9 +135,13 @@ impl<'a> Artifact<'a> {
     /// can leave some bytes applied.
     pub fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
         match self {
-            Self::Bytes(output) => write_at(output, offset, bytes)
-                .then_some(())
-                .ok_or_else(outside),
+            Self::Bytes(output) => {
+                if write_at(output, offset, bytes) {
+                    Ok(())
+                } else {
+                    Err(outside())
+                }
+            }
             Self::File(open) => {
                 range_end(offset, bytes.len() as u64, open.size).ok_or_else(outside)?;
                 positioned(open.file)?.write_all_at(bytes, offset)
@@ -203,8 +207,14 @@ struct FileInspection;
 
 impl admission::Inspection<File, io::Error> for FileInspection {
     fn metadata(&mut self, file: &File) -> io::Result<(bool, u64)> {
-        let metadata = file.metadata()?;
-        Ok((metadata.is_file(), metadata.len()))
+        let metadata = fstat(file)?;
+        Ok((
+            matches!(
+                FileType::from_raw_mode(metadata.st_mode),
+                FileType::RegularFile
+            ),
+            metadata.st_size as u64,
+        ))
     }
 
     fn appends(&mut self, file: &File) -> io::Result<bool> {
@@ -237,7 +247,10 @@ fn admission_error(error: admission::Rejection<io::Error>) -> io::Error {
 }
 
 fn appends(file: &File) -> io::Result<bool> {
-    Ok(fcntl_getfl(file)?.contains(OFlags::APPEND))
+    match fcntl_getfl(file) {
+        Ok(flags) => Ok(flags.contains(OFlags::APPEND)),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn positioned(file: &File) -> io::Result<&File> {

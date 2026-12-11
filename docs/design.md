@@ -114,6 +114,26 @@ accept only part of the diagnostic. [Diagnostic effects](./io-model.md#process-e
 A terminal interruption can stop execution at any reached
 prefix. [Native process assumptions](./io-model.md#process-effects)
 
+A returning `Tool::exec` attempts the supplied command once. It saves the
+program bytes exposed by that command and consumes the same command. If a
+staged-input hook armed itself, its destructor tries to make every captured
+slot close-on-exec, including after a partial enable or restore. A successful
+restore reinstates the captured bits when the retained slots are stable and
+were close-on-exec before launch. Other hooks and destructors can leave their
+own effects. The diagnostic uses the Tool's name, saved program bytes and
+original whole `io::Error`. After destruction, a failed `SIGPIPE` guard
+suppresses the wrapper diagnostic. A successful guard attempts the diagnostic
+on the then-current descriptor 2. Its bytes can arrive in full or as a prefix
+or lose fragments to Rust's `EBADF` handling. Every returning path yields 127.
+A successful process replacement has no returning report.
+
+`Tool::forward` supplies its current vendor, `argv[0]`, saved caller state,
+staged inputs and argument words in that order to the shared command builder,
+then applies the same overlay law. These are Unix bytes. The standard library
+owns C-string admission and may reject those words. Its recorded program
+spelling is the original vendor for a vendor without an embedded NUL.
+[Public overlay refinement](../proof/public_exec.rs) · [Descriptor and diagnostic effects](./io-model.md#process-effects)
+
 For a successfully decoded ELF layout, section row `i` originates at
 `e_shoff + 64 * i` in the original image. Direct and extended numbering
 choose the row count and the string-table row. The latter row's file extent
@@ -236,6 +256,28 @@ For other artifacts the probe uses four bytes of local storage, so it needs
 no heap reservation. It compares only the prefix, propagating a failed
 prefix read unchanged. ELF structure and version admission belong to the
 `object` reader.
+
+#### Artifact file mutation
+
+Construction observes the opened descriptor's mode and size, then reads
+its status flags. A metadata error, nonregular type, flag error or append
+mode ends the sequence at the first rejecting observation. Recorded size and
+subsequent operations belong to the same live descriptor.
+
+An out-of-bounds write performs no file operation. An in-bounds file write
+checks status flags on the recorded descriptor before the positioned request.
+A failed check reports its exact error before any write. A successful check
+licenses the positioned transfer and its acknowledged or uncertain prefix.
+
+Rewrite checks edit mode before reading a file snapshot or calling the
+editor. The editor's error and decision to keep the image end the prefix.
+A replacement of different length checks edit mode again and requests a
+resize. Resize can retry after interruption and preserves a terminal error.
+Its success changes the recorded and actual length, truncating or
+zero-extending the image before the first write. An error on the subsequent
+flag check or positioned write leaves that resize visible. All calls preserve
+descriptor identity and seek position. Stable descriptor bindings, status
+flags and image contents outside this invocation are premises.
 
 Admission issues at most seven logical byte requests drawn from at most
 five distinct metadata intervals. Their coordinates come from the fixed
