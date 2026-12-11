@@ -11,9 +11,10 @@ pub(in crate::archive_api::thin_api) trait Control {
     spec fn slots(&self, set:&HashSet<Key>) -> Map<usize,Key>;
     spec fn mask(&self, set:&HashSet<Key>) -> usize;
     spec fn bits(&self, mask:&Self::Mask) -> Set<usize>;
+    spec fn lane_width(&self) -> usize;
 
     fn width(&self) -> (r:usize)
-        ensures r == 8 || r == 16;
+        ensures r == self.lane_width(), r == 8 || r == 16;
 
     // Aligned load of the initialized control group, projected to its full
     // lanes after applying the architecture's bitmask iterator normalization.

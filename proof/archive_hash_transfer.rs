@@ -5,7 +5,9 @@ use std::collections::HashSet;
 #[path = "archive_hash_cursor.rs"]
 mod cursor;
 #[path = "archive_hash_lookup.rs"]
-mod lookup;
+pub(super) mod lookup;
+#[path = "archive_hash_duplicate.rs"]
+pub(super) mod duplicate;
 pub(in crate::archive_api::thin_api) use cursor::Control;
 pub(in crate::archive_api::thin_api) use lookup::Table;
 use vstd::{prelude::*, std_specs::hash};
@@ -14,6 +16,37 @@ verus! {
 
 pub(in crate::archive_api::thin_api) open spec fn keys(slots:Map<usize,Key>) -> Set<Key> {
     slots.dom().map(|index:usize| slots[index])
+}
+
+pub(super) open spec fn placed(count:usize, width:usize, slots:Map<usize,Key>,
+    hashes:spec_fn(Key)->u64) -> bool {
+    forall|i:usize| #[trigger] slots.dom().contains(i) ==>
+        lookup::reaches(count,width,slots.dom(),hashes(slots[i]),i)
+}
+
+pub(super) proof fn preserve_placement(count:usize, width:usize, slots:Map<usize,Key>,
+    hashes:spec_fn(Key)->u64, i:usize, key:Key)
+    requires placed(count,width,slots,hashes), !slots.dom().contains(i),
+        lookup::reaches(count,width,slots.dom(),hashes(key),i),
+    ensures placed(count,width,slots.insert(i,key),hashes),
+{
+    let new = slots.insert(i,key);
+    assert(new.dom() =~= slots.dom().insert(i));
+    assert forall|j:usize| #[trigger] new.dom().contains(j) implies
+        lookup::reaches(count,width,new.dom(),hashes(new[j]),j) by {
+        if j != i { assert(slots.dom().contains(j) && new[j] == slots[j]); }
+        lookup::reaches_after_insert(count,width,slots.dom(),hashes(new[j]),j,i);
+    }
+}
+
+pub(super) open spec fn keys_placed<B:Storage>(buckets:&B, data:&HashSet<Key>) -> bool {
+    placed((buckets.mask(data)+1) as usize,buckets.lane_width(),buckets.slots(data),
+        |key:Key| buckets.hash_key(key))
+}
+
+spec fn block_placed<B:Storage>(buckets:&B, block:&B::Block) -> bool {
+    placed((buckets.block_mask(block)+1) as usize,buckets.block_width(block),buckets.new_slots(block),
+        |key:Key| buckets.hash_key(key))
 }
 
 pub(super) open spec fn copied(slots:Map<usize,Key>, left:Set<usize>) -> Set<Key> {
@@ -26,7 +59,7 @@ pub(in crate::archive_api::thin_api) struct NewTable<B> {
     pub(in crate::archive_api::thin_api) items: usize,
 }
 
-pub(in crate::archive_api::thin_api) trait Storage: Control + Table {
+pub(in crate::archive_api::thin_api) trait Storage: Table {
     type Layout;
 
     spec fn room(&self, set:&HashSet<Key>) -> nat;
@@ -43,11 +76,10 @@ pub(in crate::archive_api::thin_api) trait Storage: Control + Table {
         ensures self.layouts_and_memory_available() ==> r is Ok,
             r matches Ok(table) ==> table.items == 0 && capacity <= table.growth_left
                 && table.growth_left == self.empty_room(&table.block)
+                && self.block_width(&table.block) == self.lane_width()
                 && self.new_slots(&table.block) == Map::<usize,Key>::empty()
                 && self.pending(&table.block) is None
                 && self.separate(source,&table.block);
-
-    spec fn hash_key(&self, key:Key) -> u64;
 
     fn hash(&self, set:&HashSet<Key>, index:usize) -> (r:u64)
         requires self.slots(set).dom().contains(index),
@@ -58,14 +90,18 @@ pub(in crate::archive_api::thin_api) trait Storage: Control + Table {
             index <= self.block_mask(old(block)), !self.new_slots(old(block)).dom().contains(index),
         ensures self.pending(final(block)) == Some(index),
             self.new_slots(final(block)) == self.new_slots(old(block)),
-            self.empty_room(final(block)) == self.empty_room(old(block)), self.separate(source,final(block));
+            self.empty_room(final(block)) == self.empty_room(old(block)), self.separate(source,final(block)),
+            self.block_mask(final(block)) == self.block_mask(old(block)),
+            self.block_width(final(block)) == self.block_width(old(block));
 
     fn copy_key(&self, set:&HashSet<Key>, from:usize, block:&mut Self::Block, to:usize, count:usize)
         requires count == 16, self.separate(set,old(block)), self.slots(set).dom().contains(from), self.pending(old(block)) == Some(to),
             !self.new_slots(old(block)).dom().contains(to),
         ensures self.new_slots(final(block)) == self.new_slots(old(block)).insert(to,self.slots(set)[from]),
             self.empty_room(final(block)) == self.empty_room(old(block)),
-            self.pending(final(block)) is None, self.separate(set,final(block));
+            self.pending(final(block)) is None, self.separate(set,final(block)),
+            self.block_mask(final(block)) == self.block_mask(old(block)),
+            self.block_width(final(block)) == self.block_width(old(block));
 
     // Swap the two raw owners and retire the outgoing allocation. Only a
     // complete table with initialized keys and counters can become a set.
@@ -75,6 +111,7 @@ pub(in crate::archive_api::thin_api) trait Storage: Control + Table {
             table.items + table.growth_left == self.empty_room(&table.block),
             keys(self.new_slots(&table.block)) == old(set)@,
         ensures self.slots(final(set)) == self.new_slots(&table.block),
+            self.mask(final(set)) == self.block_mask(&table.block),
             final(set)@ == keys(self.new_slots(&table.block)),
             self.room(final(set)) == table.growth_left,
             hash::hash_set_wf(old(set)) ==> hash::hash_set_wf(final(set));
@@ -113,6 +150,10 @@ fn prepare_slot<B:Buckets>(buckets:&B, data:&HashSet<Key>, block:&mut B::Block, 
     requires buckets.pending(old(block)) is None, buckets.separate(data,old(block)),
         buckets.new_slots(old(block)).dom().len() < buckets.empty_room(old(block)),
     ensures !buckets.new_slots(old(block)).dom().contains(index),
+        lookup::reaches((buckets.block_mask(old(block))+1) as usize,buckets.block_width(old(block)),
+            buckets.new_slots(old(block)).dom(),hash,index),
+        buckets.block_mask(final(block)) == buckets.block_mask(old(block)),
+        buckets.block_width(final(block)) == buckets.block_width(old(block)),
         buckets.pending(final(block)) == Some(index),
         buckets.new_slots(final(block)) == buckets.new_slots(old(block)),
         buckets.empty_room(final(block)) == buckets.empty_room(old(block)), buckets.separate(data,final(block)),
@@ -125,6 +166,7 @@ pub(super) fn resize<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, capacity:usi
         hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data)),
         buckets.layouts_and_memory_available() ==> r is Ok,
         r is Ok ==> buckets.room(final(data)) + old(data)@.len() >= capacity,
+        r is Ok ==> keys_placed(buckets,final(data)),
         r is Err ==> *final(data) == *old(data),
 {
     let (items, _, _) = buckets.counters(data);

@@ -2244,11 +2244,27 @@ set unchanged. The pinned vacancy search reads the group at each wrapped
 probe coordinate. A constructive triangle-number witness bounds how many
 groups can precede a vacant bucket. In a short table, a padding lane can
 mask onto a full bucket. The pinned repair searches the aligned first group
-and returns an actual vacancy. The proof uses allocation and table layout,
-initialized tag loads and bit selection, typed byte transfer, raw owner swap,
-mirrored control-byte layout, in-place rehash and the standard hashing and
-duplicate lookup contracts.
+and returns an actual vacancy. The selected bucket is visible from this
+key's starting group, with all earlier groups full. Each copy preserves
+this property for every previous key because it only fills one bucket.
+The published table retains this reachability on its actual bucket map.
 [Occupied iterator](../proof/archive_hash_cursor.rs) · [Resize proof](../proof/archive_hash_transfer.rs) · [Vacant probe](../proof/archive_hash_lookup.rs)
+
+The pinned duplicate search examines every matching-tag lane in the current
+group before using an EMPTY lane to end the search. A matching tag still
+requires equality of all sixteen bytes. If the sought key is present and
+reachable, the search checks its actual bucket before it can return a
+vacancy. This proof assumes an initialized table with no deleted slots,
+consistent hash tags, and a vacant bucket. Allocation, native group loads and
+mask observations, typed byte equality and transfer, and the owner swap are
+primitive contracts. [Duplicate probe](../proof/archive_hash_duplicate.rs)
+
+The public proof still uses the standard insertion relation for the
+`HashSet::insert` in `Archive::remember`. The remaining join follows that
+same insertion through HashMap and RawTable, connects the initialized live
+control bytes to the matching lanes, and establishes the no-deletion and
+reachability laws from the actual constructor and each selected-slot write.
+The general in-place rehash branch and key hashing still have contracts.
 Allocating the boxed I/O error payload can abort. [Key contract and
 refinement](../proof/archive_hash.rs) · [Pinned source](../nix/archive-hash.sh) [Public refinement](../proof/archive_thin_api.rs) ·
 [Source binding](../nix/archive-api.nix) ·
@@ -2269,7 +2285,10 @@ standard allocation error with capacity overflow fails preservation of the
 error cause. Reading bucket zero for every source coordinate fails the exact
 typed transfer and retained-key laws. Skipping the occupied iterator's
 count decrement fails its remaining-coordinate law. Replacing the probe's
-wrap mask with half that mask fails its coordinate law. Apply each mutation
+wrap mask with half that mask fails its coordinate law. Changing the hash
+used to place a copied key fails the reachability obligation. Skipping a
+matching key in bucket zero fails the matching-lane invariant. Inverting
+the EMPTY test fails the full-prefix invariant. Apply each mutation
 separately in a disposable checkout and run
 `.#checks.<system>.verus` using the command above.
 Verus also rejected dropping a GNU offset digit, accepting a bare LF,
