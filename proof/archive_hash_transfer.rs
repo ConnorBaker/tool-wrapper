@@ -4,10 +4,10 @@ use super::{Buckets, Failure, Key, max_keys};
 use std::collections::HashSet;
 #[path = "archive_hash_cursor.rs"]
 mod cursor;
-#[path = "archive_hash_lookup.rs"]
-pub(super) mod lookup;
 #[path = "archive_hash_duplicate.rs"]
 pub(super) mod duplicate;
+#[path = "archive_hash_lookup.rs"]
+pub(super) mod lookup;
 pub(in crate::archive_api::thin_api) use cursor::Control;
 pub(in crate::archive_api::thin_api) use lookup::Table;
 use vstd::{prelude::*, std_specs::hash};

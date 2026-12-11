@@ -1405,10 +1405,15 @@ table unchanged. A successful open adds the lowest free slot and retires
 that exact owner once, even when the local group is zero or the foreground
 probe fails. The standard-stream probes see the restored table. A
 returning close error is ignored under Linux's slot-retirement semantics.
-The open cut relies on the pinned std and libc adapter to supply the
-recorded requests, truthful allocation and finite interruptions. The
-scope assumes no concurrent close or reuse of the owned slot. One
-decision supplies the command's group argument and the supervision policy. Rust stores that
+The open cut and the raw group replies use the same descriptor history.
+The shared std device open derives the GNU and musl request and the
+interruption prefix from the fixed read-only terminal options. A returning
+local group read can supply zero or a negative value. GNU on AArch64
+returns minus one for errors. The other pinned routes return the raw
+negative value. Every nonpositive local value selects a child-led group.
+The scope assumes returning kernel replies, finite consecutive
+interruptions and exclusive ownership of the opened slot. One decision
+supplies the command's group argument and the supervision policy. Rust stores that
 argument in the command and, if the fork child reaches the group step,
 attempts `setpgid(0, argument)`. A successful call joins the selected
 group or creates the child-led group whose number is the child's PID.

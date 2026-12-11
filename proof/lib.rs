@@ -129,9 +129,9 @@ mod native_stop;
 #[verus_verify]
 mod report_cli;
 
+mod native_getpgrp;
 #[verus_verify]
 mod native_group;
-mod native_getpgrp;
 
 #[verus_verify]
 mod native_pipes;

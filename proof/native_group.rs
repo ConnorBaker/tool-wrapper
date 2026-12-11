@@ -5,7 +5,9 @@ use crate::native_commit::{self, Call, Reply, current_slots, fd_reply, retains, 
 use crate::native_direct_output::close_call;
 use crate::native_fcntl::Target;
 use crate::native_invocation::Running;
-use crate::native_pipes::{Command, DeviceKernel, device_attempts, device_call, device_opened, retry_device};
+use crate::native_pipes::{
+    Command, DeviceKernel, device_attempts, device_call, device_opened, retry_device,
+};
 use crate::native_stdio_guard::{self, retired};
 use std::ffi::c_int;
 use vstd::prelude::*;
@@ -183,8 +185,7 @@ pub(super) trait Child: Running {
         final(io).target() == old(io).target(),
         final(io).checks_ub() == old(io).checks_ub(),
 )]
-fn acquire<K:Observed>(io: &mut K, path: &[u8], custom_flags: i32) -> Result<i32,i32>
-{
+fn acquire<K: Observed>(io: &mut K, path: &[u8], custom_flags: i32) -> Result<i32, i32> {
     include!(concat!(env!("NATIVE_GROUP"), "/observe-open.rs"))
 }
 
@@ -195,11 +196,16 @@ fn acquire<K:Observed>(io: &mut K, path: &[u8], custom_flags: i32) -> Result<i32
         old(io).pipe_history() == before@.pipe_history(),
     ensures terminal_scope(&before@,final(io)),
 )]
-fn probe_terminal<K:Observed>(io:&mut K, fd:i32, before:Ghost<K>, opened:Ghost<K>) -> Option<i32> {
+fn probe_terminal<K: Observed>(
+    io: &mut K,
+    fd: i32,
+    before: Ghost<K>,
+    opened: Ghost<K>,
+) -> Option<i32> {
     proof_decl! { let ghost queried = *io; }
-    let result = tcgetpgrp(io,Probe::Opened(fd)).ok();
+    let result = tcgetpgrp(io, Probe::Opened(fd)).ok();
     proof! { native_commit::retain(&opened@,&queried,io); }
-    release_terminal(io,fd,before,opened);
+    release_terminal(io, fd, before, opened);
     result
 }
 
@@ -207,7 +213,7 @@ fn probe_terminal<K:Observed>(io:&mut K, fd:i32, before:Ghost<K>, opened:Ghost<K
     requires terminal_scope(&before@,old(io)),
     ensures terminal_scope(&before@,final(io)),
 )]
-fn probe_stream<K:Observed>(io:&mut K, stream:Stream, before:Ghost<K>) -> bool {
+fn probe_stream<K: Observed>(io: &mut K, stream: Stream, before: Ghost<K>) -> bool {
     proof_decl! { let ghost released = *io; }
     let result = include!(concat!(env!("NATIVE_GROUP"), "/observe-stream.rs"));
     proof! { carry_scope(&before@,&released,io); }
@@ -217,7 +223,7 @@ fn probe_stream<K:Observed>(io:&mut K, stream:Stream, before:Ghost<K>) -> bool {
 #[verus_spec(r =>
     ensures terminal_scope(old(io),final(io)), r matches Group::Shared(pgid) ==> pgid > 0,
 )]
-pub(super) fn choose_observed<K:Observed>(io:&mut K) -> Group {
+pub(super) fn choose_observed<K: Observed>(io: &mut K) -> Group {
     proof_decl! { let ghost before = *io; }
     include!(concat!(env!("NATIVE_GROUP"), "/observe-choice.rs"))
 }

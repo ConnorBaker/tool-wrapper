@@ -12,7 +12,9 @@ use super::native_commit::{
     self, Abi, Call, Reply, arm, current_slots, extend as append_reply, fd_reply, fd_word,
     finished as open_finished, interrupted as open_interrupted, musl_return, x86,
 };
-use super::native_directory::{Slot as PhysicalSlot, Slots as PhysicalSlots, descriptors, has_slot, marked};
+use super::native_directory::{
+    Slot as PhysicalSlot, Slots as PhysicalSlots, descriptors, has_slot, marked,
+};
 use super::native_fcntl::Target as OpenTarget;
 use super::native_stdio_guard::{self as low, Holder, PipeHistory};
 use super::signals::UnrestoredStop;
@@ -1039,8 +1041,11 @@ fn open_once<K: DeviceKernel>(io: &mut K, path: &[u8], flags: i32, mode: i32) ->
     ensures device_opened(old(io),final(io),path@,flags,r),
 )]
 pub(super) fn retry_device<K: DeviceKernel>(
-    io: &mut K, path: &[u8], flags: i32, mode: i32,
-) -> Result<i32,i32> {
+    io: &mut K,
+    path: &[u8],
+    flags: i32,
+    mode: i32,
+) -> Result<i32, i32> {
     proof_decl! { let ghost start = io.history(); let ghost call = device_call(io.target(),path@,flags); }
     include!(concat!(env!("NATIVE_PIPES"), "/device-retry.rs"))
 }
@@ -1051,11 +1056,14 @@ pub(super) fn retry_device<K: DeviceKernel>(
         null_state(old(io),final(io),flags,r), native_commit::retains(old(io),final(io)),
 )]
 fn retry_null<K: Linux>(
-    io: &mut K, path: &[u8], flags: i32, mode: i32,
+    io: &mut K,
+    path: &[u8],
+    flags: i32,
+    mode: i32,
 ) -> Result<FileDesc, K::Error> {
     proof_decl! { let ghost before = *io; }
     proof! { io.descriptor_cut(); }
-    let result = retry_device(io,path,flags,mode);
+    let result = retry_device(io, path, flags, mode);
     proof! { io.descriptor_cut(); }
     match result {
         Ok(slot) => {
@@ -1071,7 +1079,7 @@ fn retry_null<K: Linux>(
                 description: Ghost(current_slots(io)[slot as u32].descriptor.description),
                 writer: flags == 0x80001,
             }))
-        },
+        }
         Err(errno) => Err(io.from_raw_error(errno)),
     }
 }

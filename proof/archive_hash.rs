@@ -1,10 +1,10 @@
 //! Returning reservation for the thin collector's pinned standard set.
 
 use std::collections::HashSet;
-#[path = "archive_hash_transfer.rs"]
-mod transfer;
 #[path = "archive_hash_live.rs"]
 mod live;
+#[path = "archive_hash_transfer.rs"]
+mod transfer;
 pub(super) use live::{new_set, ready};
 pub(super) use transfer::Storage;
 use vstd::prelude::*;
