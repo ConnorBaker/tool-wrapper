@@ -350,7 +350,7 @@ runCommand "rust-linux-scratch-lease" { } ''
     echo 'let root=verus_exec_expr!(Ghost(io.kernel.root_lookup()));'
     echo 'proof! {io.binding_view();}'
     sed -n '2418,2432p' sys/fs/unix.rs | sed -e '/^ *\/\//d' \
-      -e 's/openat_nofollow_dironly(parent_fd, \&path)/{ let reply=probe(kernel,\&mut io.kernel,parent_fd,path); proof! {Recursive::same_storage(\&start@,io);io.binding_view();} reply }/' \
+      -e 's/openat_nofollow_dironly(parent_fd, \&path)/{ let reply=probe(kernel,\&mut io.kernel,parent_fd,path); proof! {Recursive::same_storage(\&start@,io);io.binding_view(); if reply is Err {Recursive::permit_retained(\&start@,io,parent_fd,path@);} } reply }/' \
       -e 's/matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))/matches!(err, ENOTDIR | ELOOP)/' \
       -e 's/cvt(unsafe { unlinkat(parent_fd, path.as_ptr(), 0) }).map(drop)/{ let before=verus_exec_expr!(Ghost(*io)); let reply=io.unlinkat(parent_fd,path,0); proof! {retain_prefix(\&start@,\&before@,io);} reply }/'
     cat <<'BODY'
@@ -370,6 +370,13 @@ runCommand "rust-linux-scratch-lease" { } ''
             assert(io.bindings()==table@);
         }
         let live=bound?;
+        proof! {
+            assert(native_dirstream::addressed(start@.bindings(),parent_fd,path@,root@)==Some(live.entry@));
+            assert(native_dirstream::addressed(io.bindings(),parent_fd,path@,root@)==Some(live.entry@));
+            assert(tree::storage_frame(&start@.kernel,&io.kernel));
+            io.opened_in_scope(&start@,live);
+            Recursive::permit_retained(&start@,io,parent_fd,path@);
+        }
         let before=verus_exec_expr!(Ghost(*io));
         let r=directory(kernel,dir,io,live,parent_fd,path,depth,root);
         proof! {retain_prefix(&start@,&before@,io);}

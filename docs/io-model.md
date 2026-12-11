@@ -552,7 +552,11 @@ first directory mutation.
 Removal follows the directory entry held at the matching pathname lookup.
 Its coordinate is the resolved entry in the namespace, even when an earlier
 component was a symlink. Each child lookup uses the current open directory
-and the raw name just read from it. Any child removals completed before a
+and the raw name just read from it. With stable bindings and disjoint
+subtrees, that native operand identifies one coordinate inside the selected
+subtree. At every returning prefix, a successful removal leaves its selected
+name absent and preserves other reachable names. An `ENOENT` reply establishes
+that its operand was already absent. Any child removals completed before a
 failure remain observable. An exhausted stream may attempt to remove the
 directory itself. A failed stream read stops its level before that attempt.
 An absent child reported by its removal allows the parent to continue. Under
