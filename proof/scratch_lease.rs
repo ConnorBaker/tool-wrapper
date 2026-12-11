@@ -86,7 +86,7 @@ verus! {
             ensures final(self).identity()==old(self).identity(), final(self).description()==old(self).description(), final(self).locked(),
                 final(self).requested_path()==path@,
                 final(self).observation() matches Observation::Path(answer,tree) && answer==r &&
-                    (r==Ok(Some(final(self).identity())) ==> tree is Some);
+                    (r==Ok(Some(final(self).identity())) ==> tree is Some && !path@.contains(0u8));
         spec fn errno(&self) -> i32;
         fn last_os_error(&self) -> (e:i32) ensures e == self.errno();
         fn flock(&mut self, flags:u32) -> (raw:i32)
@@ -211,7 +211,7 @@ verus! {
         closed spec fn identity(&self)->FileIdentity {self.file.identity()}
         closed spec fn description(&self)->int {self.file.description()}
         closed spec fn locked(&self)->bool {self.file.locked()}
-        closed spec fn bound(&self)->bool {self.file.requested_path()==self.path@}
+        closed spec fn bound(&self)->bool {self.file.requested_path()==self.path@ && !self.path@.contains(0u8)}
         closed spec fn observation(&self)->Observation<i32>{self.file.observation()}
         fn try_lock(&mut self)->(r:Result<bool,i32>) {self.probe()}
         fn opened_identity(&mut self)->(r:Result<FileIdentity,i32>) {self.file.opened_identity()}
@@ -224,7 +224,8 @@ verus! {
             requires old(self).locked(),old(self).observation()==Observation::Open(Ok(old(self).identity())),
             ensures final(self).file.requested_path()==old(self).path@,final(self).path==old(self).path,
                 final(self).locked(),final(self).identity()==old(self).identity(),final(self).description()==old(self).description(),
-                final(self).observation() matches Observation::Path(answer,tree) && answer==r && (r==Ok(Some(old(self).identity())) ==> tree is Some),
+                final(self).observation() matches Observation::Path(answer,tree) && answer==r &&
+                    (r==Ok(Some(old(self).identity())) ==> tree is Some && final(self).bound()),
         {include!(concat!(env!("RUST_SCRATCH"),"/release_binding.rs"))}
         fn named_removal(&mut self)->(r:Result<(),i32>)
             requires old(self).locked(),old(self).bound(),

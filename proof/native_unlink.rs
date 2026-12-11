@@ -16,6 +16,24 @@ verus! {
 pub(crate) type Name = (nat,Seq<u8>);
 pub(crate) type Entries = Map<Name,nat>;
 
+pub(crate) struct UnlinkObservation {
+    pub(crate) request:Call,
+    pub(crate) raw:i64,
+    pub(crate) selection:Option<Name>,
+    pub(crate) before:Entries,
+    pub(crate) after:Entries,
+    pub(crate) stable:bool,
+}
+
+impl UnlinkObservation {
+    pub(crate) open spec fn authoritative(self) -> bool {
+        &&& self.stable
+        &&& name_effect(self.before,self.after,self.selection,result(self.raw))
+        &&& (result(self.raw) == Err(2i32) && self.selection is Some) ==>
+            !self.after.contains_key(self.selection.unwrap())
+    }
+}
+
 pub(crate) open spec fn unlink_call(abi:Abi, path:Seq<u8>) -> Call {
     match abi {
         Abi::Arm => at_call(abi,-100i32,path,0),
@@ -49,7 +67,7 @@ pub(crate) open spec fn name_effect(
 }
 
 pub(crate) trait Kernel {
-    spec fn unlinks(&self) -> Seq<(Call,i64)>;
+    spec fn unlinks(&self) -> Seq<UnlinkObservation>;
     spec fn entries(&self) -> Entries;
     spec fn descriptors(&self) -> Map<i32,nat>;
     // These facts apply to this returning syscall. Resolution includes the
@@ -61,20 +79,31 @@ pub(crate) trait Kernel {
         requires !path@.contains(0u8),
         ensures -4095 <= raw <= 0,
             final(self).descriptors() == old(self).descriptors(),
-            final(self).unlinks() == old(self).unlinks().push((operands(number,path@,at),raw)),
-            old(self).stable_local() ==> name_effect(old(self).entries(),final(self).entries(),
-                old(self).resolves(operands(number,path@,at)),result(raw));
+            final(self).stable_local() == old(self).stable_local(),
+            final(self).unlinks() == old(self).unlinks().push(UnlinkObservation {
+                request:operands(number,path@,at), raw,
+                selection:old(self).resolves(operands(number,path@,at)),
+                before:old(self).entries(), after:final(self).entries(), stable:old(self).stable_local(),
+            }),
+            old(self).stable_local() ==> final(self).unlinks().last().authoritative();
+}
+
+pub(crate) open spec fn raw_events<K:Kernel + ?Sized>(io:&K)->Seq<(Call,i64)> {
+    io.unlinks().map_values(|e:UnlinkObservation| (e.request,e.raw))
 }
 
 pub(crate) open spec fn observed<K:Kernel + ?Sized>(
     before:&K, after:&K, call:Call, report:Result<(),i32>,
 ) -> bool {
+    let raw=match report { Ok(()) => 0i64, Err(errno) => (-(errno as int)) as i64 };
     &&& after.descriptors() == before.descriptors()
-    &&& after.unlinks() == before.unlinks().push(
-        (call, match report { Ok(()) => 0i64, Err(errno) => (-(errno as int)) as i64 }))
-    &&& before.stable_local() ==> name_effect(
-        before.entries(),after.entries(),before.resolves(call),report
-    )
+    &&& after.stable_local() == before.stable_local()
+    &&& after.unlinks() == before.unlinks().push(UnlinkObservation {
+        request:call, raw, selection:before.resolves(call), before:before.entries(), after:after.entries(), stable:before.stable_local(),
+    })
+    &&& raw_events(after) == raw_events(before).push((call,raw))
+    &&& result(raw)==report
+    &&& before.stable_local() ==> after.unlinks().last().authoritative()
 }
 
 fn cvt(value:i32, errno:i32) -> (r: Result<(),i32>)
@@ -95,12 +124,14 @@ pub(crate) fn unlink<K:Kernel>(io:&mut K, target:Target, path:&[u8]) -> (r:Resul
     requires !path@.contains(0u8),
     ensures observed(old(io),final(io),unlink_call(target.abi(),path@),r),
 {
+    let ghost old_events = raw_events(io);
     let raw = match target {
         Target::Gnu(Abi::Arm) => pinned!("gnu-unlink-arm"),
         Target::Gnu(Abi::X86) => pinned!("gnu-unlink-x86"),
         Target::Musl(Abi::Arm) => pinned!("musl-unlink-arm"),
         Target::Musl(Abi::X86) => pinned!("musl-unlink-x86"),
     };
+    assert(raw_events(io) =~= old_events.push((io.unlinks().last().request,raw)));
     decode(target,raw)
 }
 
@@ -110,10 +141,12 @@ pub(crate) fn unlinkat<K:Kernel>(io:&mut K, target:Target, base:i32, path:&[u8],
     ensures observed(old(io),final(io),at_call(target.abi(),base,path@,flags),r),
 {
     let number = match target.architecture() { Abi::Arm => pinned!("arm-unlinkat"), Abi::X86 => pinned!("x86-unlinkat") };
+    let ghost old_events = raw_events(io);
     let raw = match target {
         Target::Gnu(_) => pinned!("gnu-unlinkat"),
         Target::Musl(_) => pinned!("musl-unlinkat"),
     };
+    assert(raw_events(io) =~= old_events.push((io.unlinks().last().request,raw)));
     decode(target,raw)
 }
 

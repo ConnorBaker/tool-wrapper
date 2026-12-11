@@ -246,9 +246,10 @@ runCommand "rust-linux-scratch-lease" { } ''
   sed -n '2407,2413p' sys/fs/unix.rs | sed 's/if let Err(err) = result/if matches!(result, Err(err) /;s/ *\&\& matches!(err.raw_os_error(), Some(libc::ENOENT))/if *err == ENOENT)/' > "$out/remove_enoent.rs"
   sed -n '34,38p' sys/helpers/mod.rs | sed 's/err.kind() == crate::io::ErrorKind::NotFound/err == ENOENT/' > "$out/ignore_notfound.rs"
   sed -n '2452,2466p' sys/fs/unix.rs | sed -e '/^ *\/\//d' \
-    -e 's/remove_dir_all_recursive(Some(fd), \&child.name)?;/io.recurse(fd,\&child.name)/' \
+    -e 's/remove_dir_all_recursive(Some(fd), \&child.name)?;/io.recurse(fd,\&child.name,depth)/' \
     -e 's/cvt(unsafe { unlinkat(fd, child.name.as_ptr(), \([0-9]*\)) })?;/io.unlinkat(fd,\&child.name,\1)/' > "$out/remove_dispatch.rs"
-  sed -n '2468,2470p' sys/fs/unix.rs > "$out/remove_stop.rs"
+  sed -n '2468,2470p' sys/fs/unix.rs | sed \
+    '/return result;/i\                let prior=verus_exec_expr!(Ghost(*io));\n                let _=retire(open,io,live,root,false);\n                proof! {retain_prefix(old(io),\&prior@,io);}' > "$out/remove_stop.rs"
   {
     echo '{'
     sed -n '2474,2477p' sys/fs/unix.rs | sed 's/ignore_notfound(cvt(unsafe {/ignore_notfound(/;s/unlinkat(/io.unlinkat(/;s/libc:://g;s/path.as_ptr()/path/;s/}))?/)?/'
@@ -259,9 +260,9 @@ runCommand "rust-linux-scratch-lease" { } ''
   done
   test "$(sed -n '758p' sys/fs/unix.rs)" = '        self.is(libc::S_IFLNK)'
   sed -n '2484,2489p' sys/fs/unix.rs | sed '1i{' | sed '$a}' | sed \
-    's/lstat(p)/status.lstat(p)/;s/attr.file_type().is_symlink()/attr.mode \& 0o170000 == S_IFLNK/;s/super::unlink(p)/io.unlink(p)/;s/remove_dir_all_recursive(None, \&p)/walk(kernel,dir,io,None,p)/' > "$out/remove_root.rs"
+    's/lstat(p)/status.lstat(p)/;s/attr.file_type().is_symlink()/attr.mode \& 0o170000 == S_IFLNK/;s/super::unlink(p)/io.unlink(p)/;s/remove_dir_all_recursive(None, \&p)/walk(kernel,dir,io,None,p,depth)/' > "$out/remove_root.rs"
   body '^    fn remove[(]&mut self[)]' '^    }$' | sed 's/fs::remove_dir_all(self.path)/root_remove(status,kernel,dir,io,self.path)/' > "$out/remove_named.rs"
-  sed -n '2356,2360p' sys/fs/unix.rs | sed 's/openat(/kernel.openat_retry(/;s/libc::AT_/AT_/;s/p.as_ptr()/p/;s/libc::O_/OFlags::/g' > "$out/remove_open.rs"
+  sed -n '2356,2360p' sys/fs/unix.rs | sed 's/openat(/kernel.openat_retry(native,/;s/libc::AT_/AT_/;s/p.as_ptr()/p/;s/libc::O_/OFlags::/g' > "$out/remove_open.rs"
   # The owned descriptor's raw number is borrowed by fdopendir. Only a
   # successful adoption transfers ownership and exposes that same child base.
   test "$(sed -n '2366p' sys/fs/unix.rs)" = '        let ptr = unsafe { fdopendir(dir_fd.as_raw_fd()) };'
@@ -272,10 +273,35 @@ runCommand "rust-linux-scratch-lease" { } ''
   test "$(sed -n '2435p' sys/fs/unix.rs)" = '        let (dir, fd) = fdreaddir(fd)?;'
   {
     echo '{'
-    sed -n '2418,2432p' sys/fs/unix.rs | sed -e '/^ *\/\//d' -e 's/openat_nofollow_dironly(parent_fd, \&path)/probe(kernel,parent_fd,path)/' \
+    echo 'let start=verus_exec_expr!(Ghost(*io));'
+    echo 'let root=verus_exec_expr!(Ghost(io.kernel.root_lookup()));'
+    echo 'proof! {io.binding_view();}'
+    sed -n '2418,2432p' sys/fs/unix.rs | sed -e '/^ *\/\//d' \
+      -e 's/openat_nofollow_dironly(parent_fd, \&path)/{ let reply=probe(kernel,\&mut io.kernel,parent_fd,path); proof! {Recursive::same_storage(\&start@,io);io.binding_view();} reply }/' \
       -e 's/matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))/matches!(err, ENOTDIR | ELOOP)/' \
-      -e 's/cvt(unsafe { unlinkat(parent_fd, path.as_ptr(), 0) }).map(drop)/io.unlinkat(parent_fd,path,0)/'
-    echo 'kernel.fdopendir(fd)?; directory(dir, io, fd, parent_fd, path)'
+      -e 's/cvt(unsafe { unlinkat(parent_fd, path.as_ptr(), 0) }).map(drop)/{ let before=verus_exec_expr!(Ghost(*io)); let reply=io.unlinkat(parent_fd,path,0); proof! {retain_prefix(\&start@,\&before@,io);} reply }/'
+    cat <<'BODY'
+        let opened=verus_exec_expr!(Ghost(*io));
+        let admission=kernel.fdopendir(&mut io.kernel,fd);
+        proof! {Recursive::same_storage(&opened@,io);retain_prefix(&start@,&opened@,io);io.binding_view();}
+        let (bound,table)=LiveDirectory::admit(parent_fd,verus_exec_expr!(Ghost(path@)),root,
+            verus_exec_expr!(Ghost(start@.kernel.entries())),verus_exec_expr!(Ghost(start@.bindings())),
+            verus_exec_expr!(Ghost(opened@.bindings())),Ok(fd),admission);
+        proof! {
+            if admission is Ok {
+                assert(table@ == opened@.bindings());
+            } else {
+                assert(!start@.bindings().contains_key(fd));
+                assert(opened@.bindings().remove(fd) =~= start@.bindings());
+            }
+            assert(io.bindings()==table@);
+        }
+        let live=bound?;
+        let before=verus_exec_expr!(Ghost(*io));
+        let r=directory(kernel,dir,io,live,parent_fd,path,depth,root);
+        proof! {retain_prefix(&start@,&before@,io);}
+        r
+  BODY
     echo '}'
   } > "$out/remove_walk.rs"
   test "$(sed -n '904p' sys/fs/unix.rs)" = '                let name_bytes = name.to_bytes();'

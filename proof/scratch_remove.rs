@@ -1,11 +1,20 @@
 //! One directory level of the pinned Linux recursive removal, including the
 //! order of its child actions and the distinction between iterator and child errors.
 use super::*;
+use crate::native_dirstream::{self, LiveDirectory};
 
 verus! {
     const DT_UNKNOWN:u32=include!(concat!(env!("RUST_SCRATCH"),"/DT_UNKNOWN.rs"));
     pub(in crate::scratch_lease) const AT_FDCWD:i32=include!(concat!(env!("RUST_SCRATCH"),"/AT_FDCWD.rs"));
     const AT_REMOVEDIR:u32=include!(concat!(env!("RUST_SCRATCH"),"/AT_REMOVEDIR.rs"));
+
+    pub(in crate::scratch_lease) struct Recursive<B> {
+        kernel:B,
+        target:crate::native_unlink::Target,
+        origin:Ghost<crate::native_unlink::Entries>,
+        pending:Ghost<tree::PendingFrame>,
+        finished:Ghost<Seq<tree::Frame>>,
+    }
 
     pub(in crate::scratch_lease) type Reply=Result<(),i32>;
     pub(in crate::scratch_lease) enum Operation { Recurse, Unlink(u32), UnlinkPath }
@@ -14,19 +23,52 @@ verus! {
     pub(in crate::scratch_lease) trait Children {
         spec fn reads(&self)->Seq<Option<Result<Key,i32>>>;
         spec fn remaining(&self)->nat;
+        spec fn depth(&self)->nat;
         fn next(&mut self)->(r:Option<Result<Key,i32>>)
-            ensures final(self).reads()==old(self).reads().push(r),
+            ensures final(self).reads()==old(self).reads().push(r), final(self).depth()==old(self).depth(),
                 r is Some ==> final(self).remaining()<old(self).remaining(),
-                r matches Some(Ok(k)) ==> prepare::component(k.name@);
+                r matches Some(Ok(k)) ==> prepare::component(k.name@) && final(self).depth()>0;
     }
     pub(in crate::scratch_lease) trait Actions {
         spec fn calls(&self)->Seq<Call>;
+        spec fn accounted(&self)->bool;
+        spec fn completions(&self)->Seq<tree::Frame>;
+        spec fn raw_ops(&self)->Seq<tree::NativeReply>;
+        spec fn span(&self)->(nat,crate::native_unlink::Target,crate::native_unlink::Entries);
+        spec fn bindings(&self)->native_dirstream::Bindings;
         fn unlink(&mut self,path:&[u8])->(r:Reply)
-            ensures final(self).calls()==old(self).calls().push(Call{base:AT_FDCWD,name:path@,op:Operation::UnlinkPath,reply:r});
-        fn recurse(&mut self,base:i32,name:&[u8])->(r:Reply)
-            ensures final(self).calls()==old(self).calls().push(Call{base,name:name@,op:Operation::Recurse,reply:r});
+            requires old(self).accounted(), !path@.contains(0u8),
+            ensures final(self).accounted(), extends(old(self).completions(),final(self).completions()),
+                final(self).bindings()==old(self).bindings(),
+                extends(old(self).raw_ops(),final(self).raw_ops()), final(self).span()==old(self).span(), final(self).calls()==old(self).calls().push(Call{base:AT_FDCWD,name:path@,op:Operation::UnlinkPath,reply:r});
         fn unlinkat(&mut self,base:i32,name:&[u8],flags:u32)->(r:Reply)
-            ensures final(self).calls()==old(self).calls().push(Call{base,name:name@,op:Operation::Unlink(flags),reply:r});
+            requires old(self).accounted(), !name@.contains(0u8),
+            ensures final(self).accounted(), extends(old(self).completions(),final(self).completions()),
+                final(self).bindings()==old(self).bindings(),
+                extends(old(self).raw_ops(),final(self).raw_ops()), final(self).span()==old(self).span(), final(self).calls()==old(self).calls().push(Call{base,name:name@,op:Operation::Unlink(flags),reply:r});
+    }
+
+    pub(in crate::scratch_lease) open spec fn extends<T>(before:Seq<T>, after:Seq<T>)->bool {
+        before.len()<=after.len() &&
+        forall|p:int| 0<=p<before.len() ==> #[trigger] after[p]==before[p]
+    }
+
+    spec fn uninterrupted<A:Actions>(before:&A,after:&A)->bool {
+        &&& extends(before.completions(),after.completions())
+        &&& extends(before.raw_ops(),after.raw_ops())
+        &&& before.span()==after.span()
+    }
+
+    proof fn retain_prefix<A:Actions>(first:&A,middle:&A,last:&A)
+        requires uninterrupted(first,middle),uninterrupted(middle,last),
+        ensures uninterrupted(first,last),
+    {
+        assert forall|p:int| 0<=p<first.completions().len() implies #[trigger] last.completions()[p]==first.completions()[p] by {
+            assert(middle.completions()[p]==first.completions()[p]);
+        }
+        assert forall|p:int| 0<=p<first.raw_ops().len() implies #[trigger] last.raw_ops()[p]==first.raw_ops()[p] by {
+            assert(middle.raw_ops()[p]==first.raw_ops()[p]);
+        }
     }
 
     spec fn addressed(k:Key,c:Call,fd:i32)->bool {
@@ -61,11 +103,13 @@ verus! {
     {include!(concat!(env!("RUST_SCRATCH"),"/remove_enoent.rs"))}
     fn ignore_notfound(result:Reply)->(r:Reply) ensures if result==Err(ENOENT) || result is Ok {r is Ok} else {r==result},
     {include!(concat!(env!("RUST_SCRATCH"),"/ignore_notfound.rs"))}
-    fn dispatch<A:Actions>(io:&mut A,fd:i32,child:&Key)->(r:Reply)
-        requires prepare::component(child.name@),
-        ensures final(io).calls().len()==old(io).calls().len()+1,
+    fn dispatch<B:tree::Branch>(io:&mut Recursive<B>,fd:i32,child:&Key,depth:Ghost<nat>)->(r:Reply)
+        requires old(io).accounted(), prepare::component(child.name@), depth@>0, fd>=0,
+        ensures final(io).accounted(), uninterrupted(old(io),final(io)), final(io).bindings()==old(io).bindings(),
+            final(io).calls().len()==old(io).calls().len()+1,
             final(io).calls().drop_last()==old(io).calls(),
             addressed(*child,final(io).calls().last(),fd),final(io).calls().last().reply==r,
+        decreases depth@, 1nat,
     {include!(concat!(env!("RUST_SCRATCH"),"/remove_dispatch.rs"))}
 
     spec fn earlier(reads:Seq<Option<Result<Key,i32>>>,calls:Seq<Call>,i:int,j:int,n:int,fd:i32)->bool {
@@ -82,21 +126,50 @@ verus! {
         }
     }
     fn finish<A:Actions>(io:&mut A,parent_fd:Option<i32>,path:&[u8])->(r:Reply)
-        ensures final(io).calls().len()==old(io).calls().len()+1,
+        requires old(io).accounted(), !path@.contains(0u8),
+        ensures final(io).accounted(), uninterrupted(old(io),final(io)), final(io).bindings()==old(io).bindings(),
+            final(io).calls().len()==old(io).calls().len()+1,
             final(io).calls().drop_last()==old(io).calls(),
             final(io).calls().last().op==Operation::Unlink(AT_REMOVEDIR),
             final(io).calls().last().base==parent_fd.unwrap_or(AT_FDCWD),
             final(io).calls().last().name==path@,
             if final(io).calls().last().reply==Err(ENOENT) || final(io).calls().last().reply is Ok {r is Ok} else {r==final(io).calls().last().reply},
     {include!(concat!(env!("RUST_SCRATCH"),"/remove_final.rs"))}
-    fn directory<S:Children,A:Actions>(dir:&mut S,io:&mut A,fd:i32,parent_fd:Option<i32>,path:&[u8])->(r:Reply)
-        ensures stopped(final(dir).reads(),final(io).calls(),old(dir).reads().len() as int,old(io).calls().len() as int,fd,parent_fd,path@,r),
+    fn retire<B:tree::Branch,K:Open<B>>(open:&mut K,io:&mut Recursive<B>,live:LiveDirectory,
+            root:Ghost<native_dirstream::RootLookup>, exhausted:bool)
+        -> (permit:Ghost<Option<(i32,Seq<u8>,crate::native_unlink::Name)>>)
+        requires old(io).accounted(),live.live(old(io).bindings()),live.anchored(old(io).bindings(),root@),
+        ensures final(io).accounted(), uninterrupted(old(io),final(io)), final(io).calls()==old(io).calls(),
+            final(io).bindings()==old(io).bindings().remove(live.fd), *final(open)==*old(open),
+            permit@==if exhausted {Some((live.parent.unwrap_or(AT_FDCWD),live.path@,live.entry@))} else {None},
+    {
+        let ghost before=*io;
+        let ghost bindings=io.bindings();
+        proof { io.binding_view(); }
+        let (raw,errno)=open.close(&mut io.kernel,live.fd);
+        proof { Recursive::same_storage(&before,io); io.binding_view(); }
+        let (_,permit)=live.retire(Ghost(bindings),Ghost(io.bindings()),root,exhausted,raw,errno);
+        permit
+    }
+    fn directory<B:tree::Branch,K:Open<B>,S:Children>(open:&mut K,dir:&mut S,io:&mut Recursive<B>,
+            live:LiveDirectory, parent_fd:Option<i32>,path:&[u8],depth:Ghost<nat>,
+            root:Ghost<native_dirstream::RootLookup>)->(r:Reply)
+        requires old(io).accounted(), !path@.contains(0u8), old(dir).depth()==depth@, live.fd>=0,
+            live.live(old(io).bindings()),live.anchored(old(io).bindings(),root@),
+            live.parent==parent_fd,live.path@==path@,
+        ensures final(io).accounted(), uninterrupted(old(io),final(io)), *final(open)==*old(open),
+            final(io).bindings()==old(io).bindings().remove(live.fd),
+            stopped(final(dir).reads(),final(io).calls(),old(dir).reads().len() as int,old(io).calls().len() as int,live.fd,parent_fd,path@,r),
+        decreases depth@, 2nat,
     {
         let ghost i=dir.reads().len() as int;
         let ghost j=io.calls().len() as int;
+        let fd=live.fd;
         loop
-            invariant i==old(dir).reads().len(),j==old(io).calls().len(),dir.reads().len()>=i, dir.reads().len()-i==io.calls().len()-j,
+            invariant io.accounted(), !path@.contains(0u8), dir.depth()==depth@, fd>=0, uninterrupted(old(io),io), i==old(dir).reads().len(),j==old(io).calls().len(),dir.reads().len()>=i, dir.reads().len()-i==io.calls().len()-j,
                 earlier(dir.reads(),io.calls(),i,j,dir.reads().len()-i,fd),
+                *open==*old(open), io.bindings()==old(io).bindings(), live.fd==fd,
+                live.live(io.bindings()),live.anchored(io.bindings(),root@),live.parent==parent_fd,live.path@==path@,
             decreases dir.remaining(),
         {
             let ghost old_reads=dir.reads();
@@ -105,12 +178,28 @@ verus! {
             proof { assert(dir.reads().drop_last() =~= old_reads); }
             proof {preserve(old_reads,dir.reads(),old_calls,io.calls(),i,j,fd);}
             let Some(sample)=sample else {
+                let ghost prior=*io;
+                let permit=retire(open,io,live,root,true);
+                proof {retain_prefix(old(io),&prior,io);}
+                let ghost prior=*io;
+                assert(permit@.unwrap().0==parent_fd.unwrap_or(AT_FDCWD));
                 let r=finish(io,parent_fd,path);
+                proof { retain_prefix(old(io),&prior,io); }
                 proof {preserve(old_reads,dir.reads(),old_calls,io.calls(),i,j,fd);}
                 return r
             };
-            let child=sample?;
-            let result=dispatch(io,fd,&child);
+            let child=match sample {
+                Ok(child)=>child,
+                Err(e)=>{
+                    let ghost prior=*io;
+                    let _=retire(open,io,live,root,false);
+                    proof {retain_prefix(old(io),&prior,io);}
+                    return Err(e);
+                }
+            };
+            let ghost prior=*io;
+            let result=dispatch(io,fd,&child,depth);
+            proof { retain_prefix(old(io),&prior,io); }
             proof {preserve(old_reads,dir.reads(),old_calls,io.calls(),i,j,fd); }
             include!(concat!(env!("RUST_SCRATCH"),"/remove_stop.rs"));
             proof {
@@ -126,22 +215,35 @@ verus! {
     const ENOTDIR:i32=include!(concat!(env!("RUST_SCRATCH"),"/ENOTDIR.rs"));
     const ELOOP:i32=include!(concat!(env!("RUST_SCRATCH"),"/ELOOP.rs"));
 
-    pub(in crate::scratch_lease) trait Open {
+    pub(in crate::scratch_lease) trait Open<B:tree::Journal>:Sized {
         spec fn request(&self)->(i32,Seq<u8>,u32,Result<i32,i32>);
         spec fn streams(&self)->Seq<(i32,Reply)>;
-        fn openat_retry(&mut self,base:i32,path:&[u8],flags:u32)->(r:Result<i32,i32>)
+        fn openat_retry(&mut self,io:&mut B,base:i32,path:&[u8],flags:u32)->(r:Result<i32,i32>)
             ensures final(self).request()==(base,path@,flags,r), final(self).streams()==old(self).streams(),
-                r matches Ok(slot) ==> slot>=0;
-        fn fdopendir(&mut self,fd:i32)->(r:Reply)
-            requires fd>=0,
-            ensures final(self).request()==old(self).request(), final(self).streams()==old(self).streams().push((fd,r));
+                r matches Ok(slot) ==> slot>=0,
+                tree::storage_frame(old(io),final(io)),
+                native_dirstream::open_effect(old(io).descriptors(),final(io).descriptors(),old(io).entries(),
+                    if base==AT_FDCWD {None} else {Some(base)},path@,old(io).root_lookup(),r);
+        fn fdopendir(&mut self,io:&mut B,fd:i32)->(r:Reply)
+            requires fd>=0, old(io).descriptors().contains_key(fd),
+            ensures final(self).request()==old(self).request(), final(self).streams()==old(self).streams().push((fd,r)),
+                tree::storage_frame(old(io),final(io)),
+                final(io).descriptors()==if r is Ok {old(io).descriptors()} else {old(io).descriptors().remove(fd)};
+        fn close(&mut self,io:&mut B,fd:i32)->(r:(i32,i32))
+            requires old(io).descriptors().contains_key(fd),
+            ensures *final(self)==*old(self),tree::storage_frame(old(io),final(io)),
+                final(io).descriptors()==old(io).descriptors().remove(fd),r.0==0 || r.1==native_dirstream::EINTR;
     }
     spec fn flags()->u32 { OFlags::CLOEXEC|OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::DIRECTORY }
-    fn probe<K:Open>(kernel:&mut K,parent_fd:Option<i32>,p:&[u8])->(r:Result<i32,i32>)
+    fn probe<B:tree::Branch,K:Open<B>>(kernel:&mut K,native:&mut B,parent_fd:Option<i32>,p:&[u8])->(r:Result<i32,i32>)
+        requires parent_fd matches Some(fd) ==> fd>=0,
         ensures final(kernel).request()==(parent_fd.unwrap_or(AT_FDCWD),p@,flags(),r),final(kernel).streams()==old(kernel).streams(),
             r matches Ok(slot) ==> slot>=0,
+            tree::storage_frame(old(native),final(native)),
+            native_dirstream::open_effect(old(native).descriptors(),final(native).descriptors(),old(native).entries(),
+                 parent_fd,p@,old(native).root_lookup(),r),
     {include!(concat!(env!("RUST_SCRATCH"),"/remove_open.rs"))}
-    spec fn walked<K:Open,S:Children,A:Actions>(prior:K,next:K,from:S,to:S,before:A,after:A,parent_fd:Option<i32>,path:Seq<u8>,r:Reply)->bool {
+    spec fn walked<B:tree::Branch,K:Open<B>,S:Children,A:Actions>(prior:K,next:K,from:S,to:S,before:A,after:A,parent_fd:Option<i32>,path:Seq<u8>,r:Reply)->bool {
         &&& next.request().0==parent_fd.unwrap_or(AT_FDCWD)
         &&& next.request().1==path
         &&& next.request().2==flags()
@@ -149,19 +251,23 @@ verus! {
                 Err(e)=>next.streams()==prior.streams() && to==from && (
                     if (e==ENOTDIR || e==ELOOP) && parent_fd is Some {
                         after.calls()==before.calls().push(Call{base:parent_fd.unwrap(),name:path,op:Operation::Unlink(0),reply:r})
-                    } else { after==before && r==Err(e) }
+                    } else { after.calls()==before.calls() && r==Err(e) }
                 ),
                 Ok(slot)=>next.streams()==prior.streams().push((slot,next.streams().last().1)) && match next.streams().last().1 {
-                    Err(e)=>to==from && after==before && r==Err(e),
+                    Err(e)=>to==from && after.calls()==before.calls() && r==Err(e),
                     Ok(())=>stopped(to.reads(),after.calls(),from.reads().len() as int,before.calls().len() as int,slot,parent_fd,path,r),
                 },
             }
     }
-    fn walk<K:Open,S:Children,A:Actions>(kernel:&mut K,dir:&mut S,io:&mut A,parent_fd:Option<i32>,path:&[u8])->(r:Reply)
-        ensures walked(*old(kernel),*final(kernel),*old(dir),*final(dir),*old(io),*final(io),parent_fd,path@,r),
+    fn walk<B:tree::Branch,K:Open<B>,S:Children>(kernel:&mut K,dir:&mut S,io:&mut Recursive<B>,parent_fd:Option<i32>,path:&[u8],depth:Ghost<nat>)->(r:Reply)
+        requires old(io).accounted(), !path@.contains(0u8), old(dir).depth()==depth@,
+            parent_fd matches Some(fd) ==> fd>=0,
+        ensures final(io).accounted(), uninterrupted(old(io),final(io)), final(io).bindings()==old(io).bindings(),
+            walked(*old(kernel),*final(kernel),*old(dir),*final(dir),*old(io),*final(io),parent_fd,path@,r),
+        decreases depth@, 3nat,
     {include!(concat!(env!("RUST_SCRATCH"),"/remove_walk.rs"))}
 
-    spec fn root_result<K:Open,S:Children,A:Actions>(status:(Location,Result<Stat,i32>),prior:K,next:K,from:S,to:S,before:A,after:A,path:Seq<u8>,r:Reply)->bool {
+    spec fn root_result<B:tree::Branch,K:Open<B>,S:Children,A:Actions>(status:(Location,Result<Stat,i32>),prior:K,next:K,from:S,to:S,before:A,after:A,path:Seq<u8>,r:Reply)->bool {
         status.0==Location::Path(path) && match status.1 {
             Err(e)=>prior==next && from==to && before==after && r==Err(e),
             Ok(s) if s.mode & 0o170000 == 0o120000 => prior==next && from==to &&
@@ -169,13 +275,18 @@ verus! {
             Ok(_)=>walked(prior,next,from,to,before,after,None,path,r),
         }
     }
-    fn root_remove<T:PathStatus,K:Open,S:Children,A:Actions>(status:&mut T,kernel:&mut K,dir:&mut S,io:&mut A,p:&[u8])->(r:Reply)
-        ensures root_result(final(status).sampled(),*old(kernel),*final(kernel),*old(dir),*final(dir),*old(io),*final(io),p@,r),
-    {include!(concat!(env!("RUST_SCRATCH"),"/remove_root.rs"))}
+    fn root_remove<T:PathStatus,B:tree::Branch,K:Open<B>,S:Children>(status:&mut T,kernel:&mut K,dir:&mut S,io:&mut Recursive<B>,p:&[u8])->(r:Reply)
+        requires old(io).accounted(), !p@.contains(0u8),
+        ensures final(io).accounted(), uninterrupted(old(io),final(io)), root_result(final(status).sampled(),*old(kernel),*final(kernel),*old(dir),*final(dir),*old(io),*final(io),p@,r),
+    {
+        let depth = Ghost(dir.depth());
+        include!(concat!(env!("RUST_SCRATCH"),"/remove_root.rs"))
+    }
     struct Named<'a> {path:&'a [u8]}
     impl Named<'_> {
-        fn remove<T:PathStatus,K:Open,S:Children,A:Actions>(&self,status:&mut T,kernel:&mut K,dir:&mut S,io:&mut A)->(r:Reply)
-            ensures root_result(final(status).sampled(),*old(kernel),*final(kernel),*old(dir),*final(dir),*old(io),*final(io),self.path@,r),
+        fn remove<T:PathStatus,B:tree::Branch,K:Open<B>,S:Children>(&self,status:&mut T,kernel:&mut K,dir:&mut S,io:&mut Recursive<B>)->(r:Reply)
+            requires old(io).accounted(), !self.path@.contains(0u8),
+            ensures final(io).accounted(), uninterrupted(old(io),final(io)), root_result(final(status).sampled(),*old(kernel),*final(kernel),*old(dir),*final(dir),*old(io),*final(io),self.path@,r),
         {include!(concat!(env!("RUST_SCRATCH"),"/remove_named.rs"))}
     }
 }
