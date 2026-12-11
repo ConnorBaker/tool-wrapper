@@ -9,8 +9,9 @@ use crate::publication::{
 };
 use crate::{
     completion,
-    native_reservation::{self, Effect, TempDir},
+    native_reservation::TempDir,
     producer, publication, reservation,
+    scratch_lease::named_cleanup::{NamedRemoval, ready, retired},
 };
 use vstd::prelude::*;
 
@@ -45,20 +46,14 @@ impl<P> Pending<P> {
     }
 }
 
-spec fn released<L:native_reservation::Linux>(
-    before:Seq<Effect<L::Error>>, after:Seq<Effect<L::Error>>, owner:TempDir,
-) -> bool {
-    exists|r:Result<(),L::Error>| #![auto] after == before.push(Effect::Remove(owner.path@,r))
-}
-
 impl<P:PublicationPath> Pending<P> {
-    fn publish<H,C,E,F:Publication<P,H,C,E>,L:native_reservation::Linux>(
+    fn publish<H,C,E,F:Publication<P,H,C,E>,L:NamedRemoval>(
         self,fs:&mut F,cleanup:&mut L,edit:C,
     ) -> (r:Returned<E>)
-        requires old(fs).events().len() == 0, !self.0._directory.disable_cleanup,
+        requires old(fs).events().len() == 0, !self.0._directory.disable_cleanup, ready(old(cleanup),self.0._directory.path@),
         ensures publication::finished(final(fs).events(),self.0.staged,self.0.destination,self.0.mode,edit,r),
             publication::commit_operands(final(fs).events(),self.0.staged,self.0.destination,self.0.mode),
-            released::<L>(old(cleanup).effects(),final(cleanup).effects(),self.0._directory),
+            retired(old(cleanup),final(cleanup),self.0._directory.path@),
     {
         let result = pinned!("publish.rs");
         // Rust drops the by-value receiver after evaluating the tail call.
@@ -68,14 +63,14 @@ impl<P:PublicationPath> Pending<P> {
 }
 
 impl<P:NativePath> Pending<P> {
-    fn publish_native<I:NativeIo,C:Editor<Io=I>,L:native_reservation::Linux>(
+    fn publish_native<I:NativeIo,C:Editor<Io=I>,L:NamedRemoval>(
         self, fs:&mut Native<I,P,C>, cleanup:&mut L, edit:C,
     ) -> (r:Returned<Error>)
-        requires old(fs).events().len() == 0, !self.0._directory.disable_cleanup,
+        requires old(fs).events().len() == 0, !self.0._directory.disable_cleanup, ready(old(cleanup),self.0._directory.path@),
         ensures publication::finished(final(fs).events(),self.0.staged,self.0.destination,self.0.mode,edit,r),
             publication::commit_operands(final(fs).events(),self.0.staged,self.0.destination,self.0.mode),
             final(fs).native_receipts(), final(fs).native_commit(self.0.staged,self.0.destination,self.0.mode),
-            released::<L>(old(cleanup).effects(),final(cleanup).effects(),self.0._directory),
+            retired(old(cleanup),final(cleanup),self.0._directory.path@),
     {
         let ghost (staged,dest,mode) = (self.0.staged,self.0.destination,self.0.mode);
         let report = self.publish::<File,C,Error,Native<I,P,C>,L>(fs,cleanup,edit);
@@ -87,9 +82,9 @@ impl<P:NativePath> Pending<P> {
     }
 }
 
-fn drop_pending<P,L:native_reservation::Linux>(pending:Pending<P>,cleanup:&mut L)
-    requires !pending.0._directory.disable_cleanup,
-    ensures released::<L>(old(cleanup).effects(),final(cleanup).effects(),pending.0._directory),
+fn drop_pending<P,L:NamedRemoval>(pending:Pending<P>,cleanup:&mut L)
+    requires !pending.0._directory.disable_cleanup, ready(old(cleanup),pending.0._directory.path@),
+    ensures retired(old(cleanup),final(cleanup),pending.0._directory.path@),
 {
     pending.0._directory.drop(cleanup);
 }

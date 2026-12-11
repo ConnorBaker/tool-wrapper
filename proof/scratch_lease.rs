@@ -6,6 +6,42 @@ use crate::inheritance::{Descriptor, DescriptorTable};
 use acquisition::removal::tree as traversal;
 use vstd::prelude::*;
 
+pub(crate) mod named_cleanup {
+    use crate::cleanup::{Tree, pruned};
+    use vstd::prelude::*;
+
+    verus! {
+        pub(crate) trait NamedRemoval: Sized {
+            // Filesystem lookup of these bytes keeps the admitted root binding.
+            spec fn stable_binding(&self, path:Seq<u8>) -> bool;
+            spec fn tree(&self) -> Option<Tree>;
+            spec fn outside(&self) -> Tree;
+            spec fn sampled(&self) -> Option<Seq<u8>>;
+
+            fn remove_dir_all(&mut self, path:&[u8]) -> (r:Result<(),i32>)
+                requires !path@.contains(0), old(self).stable_binding(path@), old(self).tree() is Some,
+                ensures final(self).sampled() == Some(path@), final(self).outside() == old(self).outside(),
+                    pruned(old(self).tree().unwrap(),final(self).tree(),r);
+        }
+
+        pub(crate) open spec fn ready<R:NamedRemoval>(scope:&R,path:Seq<u8>) -> bool {
+            !path.contains(0) && scope.stable_binding(path) && scope.tree() is Some
+        }
+
+        pub(crate) open spec fn removed<R:NamedRemoval>(
+            before:&R, after:&R, path:Seq<u8>, reply:Result<(),i32>,
+        ) -> bool {
+            retired(before,after,path) && pruned(before.tree().unwrap(),after.tree(),reply)
+        }
+
+        pub(crate) open spec fn retired<R:NamedRemoval>(before:&R,after:&R,path:Seq<u8>) -> bool {
+            &&& after.sampled() == Some(path)
+            &&& after.outside() == before.outside()
+            &&& after.tree() matches Some(tree) ==> tree.subset_of(before.tree().unwrap())
+        }
+    }
+}
+
 verus! {
     struct OFlags;
     impl OFlags {

@@ -15,6 +15,7 @@ use crate::{
         Reserved, child_named, chosen, directory_spelling, directory_target, fixed_dots, one_dot,
         staging_prefix,
     },
+    scratch_lease::named_cleanup::{NamedRemoval, ready, retired},
     unix_path::{directory_prefix, entry_spelling, prefix},
 };
 use vstd::prelude::*;
@@ -53,10 +54,6 @@ enum ReservationIo<E> {
 }
 
 verus! {
-    pub(super) enum Effect<E> {
-        Remove(Seq<u8>,Result<(),E>),
-    }
-
     pub(super) open spec fn letter(b: u8) -> bool {
         b'0' <= b <= b'9' || b'a' <= b <= b'z' || b'A' <= b <= b'Z'
     }
@@ -91,13 +88,6 @@ verus! {
                 assert(letter(name[i]));
             }
         }
-    }
-
-    pub(super) trait Linux {
-        spec fn effects(&self) -> Seq<Effect<Self::Error>>;
-        type Error;
-        fn remove_dir_all(&mut self, path: &[u8]) -> (r: Result<(),Self::Error>)
-            ensures final(self).effects() == old(self).effects().push(Effect::Remove(path@,r));
     }
 
     pub(super) trait Create: native_mkdir::Kernel {
@@ -297,9 +287,10 @@ impl<'a> Builder<'a> {
 impl TempDir {
     pub(super) fn path(&self) -> (r: &[u8]) ensures r@ == self.path@, { pinned!("owner-path.rs") }
 
-    pub(super) fn drop<I: Linux>(self, io: &mut I)
-        ensures if self.disable_cleanup { final(io).effects() == old(io).effects() } else {
-            exists|r:Result<(),I::Error>| #![auto] final(io).effects() == old(io).effects().push(Effect::Remove(self.path@,r))
+    pub(super) fn drop<I:NamedRemoval>(self, io:&mut I)
+        requires self.disable_cleanup || ready(old(io),self.path@),
+        ensures if self.disable_cleanup { *final(io) == *old(io) } else {
+            retired(old(io),final(io),self.path@)
         },
     { pinned!("owner-drop.rs") }
 }

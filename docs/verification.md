@@ -191,15 +191,20 @@ path through construction, inspection, and commit. The proof checks
 `PendingOutput::publish` and the `Tool::publish_output` dispatch with the
 same ordered publication and producer laws. Its consuming proof calls the
 pinned `TempDir` destructor law on the same owner after the publication
-observations. Source-checked Rust drop scopes bind the tool's rejected
-construction and supervision branches to that destructor as well. Recursive
-removal follows the native filesystem contract and its result stays outside
-the publication report. Each invoked builder and editor follows its own
+observations. Compiled drop scopes on both panic strategies check that a
+builder error drops that owner and that both supervision discard branches
+pass the same retained callback into Rust's drop. Forgetting the callback
+instead fails the compiled check. The owner passes its exact
+pathname to the shared named removal. A stable resolved binding confines
+removals to the admitted subtree. A failed removal can leave a prefix of
+the allowed unlinks, with any remaining entries drawn from the original.
+The primary publication or producer result survives cleanup failure.
+Each invoked builder and editor follows its own
 call contract. The error formatting proof preserves the knowledge label,
 operation label, and original cause, stopping after the first formatter
 failure. `Error::source` borrows the original error.
 [Public proof](../proof/public_publication.rs) · [Cleanup adapter](../proof/native_reservation.rs)
-· [Public fixtures](../src/output/tests.rs)
+· [Compiled drop check](../nix/tests/editor-unwind.py) · [Public fixtures](../src/output/tests.rs)
 
 The native publication proof also checks the returning paths on both
 supported Linux ABIs for arbitrary admitted pathname bytes. The parent

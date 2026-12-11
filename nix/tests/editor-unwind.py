@@ -319,6 +319,30 @@ def check(path, abort):
     for flags in states:
         reservation.check_returning_drop(failed, flags, owner)
 
+    # The retained directory moves into the same callback on both discards.
+    block = reservation.call(r"= gate::<R, G, \(Reserved")
+    _, (*statements, call) = reservation.blocks[block]
+    pair = re.search(r", move (_\d+), const false\) ->", call)[1]
+    moved, editor = unique(
+        (fields.groups() for line in statements
+         if (fields := re.fullmatch(rf"{pair} = \(move (_\d+), move (_\d+)\);", line))),
+        (reservation.name, "producer callback fields"),
+    )
+    assert f"{moved} = move {owner};" in statements, (reservation.name, owner, moved)
+    assert f"{editor} = move _8;" in statements, (reservation.name, editor)
+
+    gate = Body(mir, r"^gate\(_1: &mut R, _2: &mut G,")
+    assert "debug callback => _5;" in gate.body, gate.name
+    discards = [lines for _, lines in gate.blocks.values() if "Resources<C>>::discard(" in lines[-1]]
+    assert len(discards) == 2, (gate.name, discards)
+    for *statements, call in discards:
+        callback = re.search(r"::discard\((?:copy|move) _2, (?:copy|move) (_\d+)\) ->", call)[1]
+        assert callback == "_5" or f"{callback} = move _5;" in statements, (gate.name, call)
+
+    discard = Body(mir, r"^process::.*::discard\(_1: &mut RunCompletion, _2: C\)")
+    drop_callback = discard.call(r"std::mem::drop::<C>\((?:copy|move) _2\)")
+    assert drop_callback == "bb0", discard.name
+
     for signature, call, drops in (
         (r"^direct::edit\(", r"\bOutput<P, H, C, E>>::update\(", ("file",)),
         (r"^publish\(_1: &mut I", r"\bPublication<P, H, C, E>>::edit\(", ("file",)),
