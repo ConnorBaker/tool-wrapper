@@ -512,6 +512,14 @@ pub(super) closed spec fn reserved<E>(input:Seq<u8>, target:Target,
     }
 }
 
+pub(super) proof fn reserved_owner<E>(
+    input:Seq<u8>,target:Target,cwd:Seq<Result<Seq<u8>,E>>,stat:Seq<(StatCall,StatReply)>,
+    attempts:Seq<Call>,owner:Reserved<Vec<u8>,TempDir>,
+)
+    requires reserved(input,target,cwd,stat,attempts,Ok(owner)),
+    ensures !owner._directory.disable_cleanup, !owner._directory.path@.contains(0u8),
+{}
+
 pub(super) proof fn reserved_binding<E,M:Create>(
     input:Seq<u8>, target:Target, cwd:Seq<Result<Seq<u8>,E>>, stat:Seq<(StatCall,StatReply)>,
     io:&M, stage:Reserved<Vec<u8>,TempDir>,
