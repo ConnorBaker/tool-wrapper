@@ -10,6 +10,8 @@ runCommand "rust-unix-exact-read" { } ''
   ec6ce2e6327e05c7d9f202ad5a333cabec2d7b3afc37611ecdb988869d0955a0  ../../core/src/io/seek.rs
   6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
   7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  sys/fd/unix.rs
+  e0c798ff16cf1770ef3266d28440d93dd65402b3afe1df4e184f15af17fb1e3e  ../../alloc/src/vec/mod.rs
+  cda0e96514e65a55b8ed559b02b7bc5f2dcb7854695a501ac0b03b0eeab0361c  ../../alloc/src/raw_vec/mod.rs
   EOF
   mkdir -p "$out"
   # Split only at the loop boundary to attach invariants. The original body
@@ -74,7 +76,10 @@ runCommand "rust-unix-exact-read" { } ''
   sed -n '9p' read_source | sed 's/Seek::rewind(self)/self.default_rewind()/' > "$out/response_rewind.rs"
   {
     echo '{'
-    sed -n '13,15p' read_source | sed 's/self\.take(limit)\.read_to_end(\&mut bytes)/self.inner.read_to_end_capped(limit, \&mut bytes)/'
+    sed -n '13,15p' read_source | sed \
+      -e 's/Vec::new()/K::Storage::fresh()/' \
+      -e 's/self\.take(limit)\.read_to_end(\&mut bytes)/read_to_end_capped(\&mut self.inner, limit, \&mut bytes)/' \
+      -e 's/Ok(bytes)/Ok(bytes.into_vec())/'
     echo '}'
   } > "$out/response_read_capped.rs"
 
@@ -94,7 +99,7 @@ runCommand "rust-unix-exact-read" { } ''
   } > "$out/reserve.rs"
   {
     echo '{'
-    sed '1d;$d;s/|_| io::Error::other("byte range exceeds the address space")/address_error/;s/reserve_bytes(count)/reserve_bytes(allocator, count)/;s/file\.read_exact_at(/exact(file, /' read
+    sed '1d;$d;s/|_| io::Error::other("byte range exceeds the address space")/address_error/;s/reserve_bytes(count)/reserve_bytes(allocator, count)/;s/bytes.resize(count, 0)/A::resize(\&mut bytes, count)/;s/file\.read_exact_at(\&mut bytes, /exact(file, A::destination(\&mut bytes), /' read
     echo '}'
   } > "$out/read_file.rs"
 

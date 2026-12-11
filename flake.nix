@@ -125,6 +125,9 @@
 
             process =
               let
+                symbolBearingWrapper = config.packages.tool-wrapper.overrideAttrs (_: {
+                  dontStrip = true;
+                });
                 examples = [
                   "supervise"
                   "contracts"
@@ -132,6 +135,7 @@
                   "rewrite-clang-config"
                   "normalize-ar"
                   "publish-output"
+                  "linked-startup"
                 ];
                 supervisor = pkgs.rustPlatform.buildRustPackage (
                   cargoArgs
@@ -144,6 +148,7 @@
                     ]) examples;
                     postPatch = ''
                       cp ${./nix/tests/contracts.rs} examples/contracts.rs
+                      cp ${./nix/tests/linked-startup.rs} examples/linked-startup.rs
                       mkdir -p examples/contracts
                       cp ${./nix/tests/descriptor_hooks.rs} examples/contracts/descriptor_hooks.rs
                     '';
@@ -175,6 +180,7 @@
                     echo "Expected a static executable: $wrapper" >&2
                     exit 1
                   fi
+                  ${supervisor}/bin/linked-startup "$wrapper" ${lib.getExe symbolBearingWrapper}
                   python3 ${./nix/tests/installer-proof.py} ${./nix/install-adjacent-wrapper.sh}
                   source ${./nix/tests/install-adjacent-wrapper.sh} "$wrapper" ${pkgs.runtimeShell}
                   python3 ${./nix/tests/supervision.py} ${supervisor}/bin/supervise ${pkgs.runtimeShell} "$wrapper" ${supervisor}/bin/contracts

@@ -1,7 +1,9 @@
 //! The pinned OnceCell initialization logic over typed UnsafeCell permissions.
 include!("once.rs");
 
-use super::{CacheState, CacheView, SLOTS, Slice, Slot, bound, bytes_at, covers, needs_load, owns};
+use super::{
+    CacheState, CacheView, Placement, SLOTS, Slice, Slot, bound, bytes_at, covers, needs_load, owns,
+};
 use crate::file_bytes::located;
 use std::{marker::PhantomData, ops::Range};
 use vstd::cell::CellId;
@@ -48,7 +50,7 @@ proof fn empty_state(image: Seq<u8>) -> (tracked state: CacheState)
 
 impl<C:Slot> Slot for Indexed<C> {
     closed spec fn address(&self) -> (CellId,int) { (self.cell.inner.id(), self.index@) }
-    closed spec fn allocation(bytes: &Vec<u8>) -> int { C::allocation(bytes) }
+    type Placement = C::Placement;
     fn slice<'a>(block: &'a Block, range: Range<usize>) -> Slice<'a> {
         C::slice(block,range)
     }
@@ -121,7 +123,7 @@ fn from_fresh<C:Slot>(image:&[u8], at:u64, input:Vec<u8>, next:u64, later:Vec<u8
 {
     let (slots,mut state) = empty::<C>(Ghost(image@));
     let ghost original = input;
-    let ghost expected_base = C::allocation(&input);
+    let ghost expected_base = C::Placement::allocation(&input);
     let len = input.len() as u64;
     let mut pending = None;
     let mut io = ();
@@ -141,7 +143,7 @@ fn from_fresh<C:Slot>(image:&[u8], at:u64, input:Vec<u8>, next:u64, later:Vec<u8
         ensures r == Ok(second_input),
     { Ok(later) };
     let second = bytes_at(image.len() as u64,next,next_len,&slots,&mut pending,&mut io,load_next,&mut state).unwrap();
-    assert(second.address() == Some(C::allocation(&second_input)));
+    assert(second.address() == Some(C::Placement::allocation(&second_input)));
     assert(state@@.blocks =~= seq![(at,original),(next,second_input)]);
     assert(state@@.keys() =~= seq![(at,len),(next,next_len)]);
     assert(covers(state@@.keys()[0],(at+relative) as u64,n));

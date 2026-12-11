@@ -53,9 +53,13 @@ pub(super) fn pack(state: CallerState) -> u8 {
     bits
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(needed =>
-    ensures needed == (state.sigpipe_ignored || exists|fd: int| 0 <= fd < 3 && #[trigger] state.closed_stdio@[fd]),
-))]
+verus! {
+    pub(super) open spec fn restore_needed(state: CallerState) -> bool {
+        state.sigpipe_ignored || exists|fd: int| 0 <= fd < 3 && #[trigger] state.closed_stdio@[fd]
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(needed => ensures needed == restore_needed(state),))]
 pub(super) fn needs_restore(state: CallerState) -> bool {
     let [stdin, stdout, stderr] = state.closed_stdio;
     state.sigpipe_ignored || stdin || stdout || stderr

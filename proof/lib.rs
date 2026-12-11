@@ -12,6 +12,9 @@ mod proof_macros;
 mod trace;
 
 #[verus_verify]
+mod command_runtime;
+
+#[verus_verify]
 mod pre_exec;
 
 #[verus_verify]
@@ -19,6 +22,9 @@ mod musl_startup;
 
 #[verus_verify]
 mod native_forward;
+
+#[verus_verify]
+mod native_wait;
 
 #[cfg(pinned_elf)]
 #[verus_verify]
@@ -43,6 +49,9 @@ mod exec_runtime;
 #[cfg(pinned_response)]
 #[verus_verify]
 mod response_input;
+#[cfg(pinned_response)]
+#[verus_verify]
+mod response_take;
 #[cfg(pinned_elf)]
 #[verus_verify]
 mod transfers;
@@ -58,6 +67,7 @@ macro_rules! verified_modules {
 
 verified_modules! {
     acquire => "../src/scratch/acquire.rs",
+    artifact_admission => "../src/artifact/admission.rs",
     blank => "../src/nix_store/blank.rs",
     bounds => "../src/response/bounds.rs",
     byte_edits => "../src/byte_edits.rs",

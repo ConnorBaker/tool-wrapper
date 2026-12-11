@@ -162,6 +162,10 @@ verus! {
             job: match result { Ok(state) => old.job.observed(state).0, Err(_) => old.job },
             suspended: None, ..old
         }
+        &&& wait_timing(before, after, result)
+    }
+
+    pub(super) open spec fn wait_timing<E>(before: wake::Schedule, after: wake::Schedule, result: Result<Child,E>) -> bool {
         &&& wake::undrained(before, after)
         &&& match result {
             Ok(Child::Exited(status)) => after.now >= before.waitable_at && status == before.terminal,

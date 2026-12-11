@@ -50,6 +50,14 @@ executable image, faithful startup queries and no independent mutation of
 the inherited state. The kernel closes other slots according to their
 close-on-exec flags. Vendor initialization can make further changes.
 
+When Linux supplies an argument array, every word, including an empty first
+word, contributes one C string in the same order. Only the terminator is a
+null pointer. If argument capture yields no word, use the installed basename
+as the first word. The vendor pathname is separate from the first word in
+both cases. Command preparation for this shim inherits the original
+environment and all three standard streams. It supplies no separate working
+directory, credentials or process group.
+
 On reaching Rust's exec tail, a failed signal reset or hook supplies the
 first error and admits no later hook or image transfer. Completed hook
 effects remain observable if the overlay fails. A returning kernel error
@@ -192,8 +200,15 @@ The report describes whether this invocation installed the edited file and
 whether its persistence was confirmed. A failure identifies the operation
 that ended the protocol and preserves its original cause. An editor error
 means the callback ran. An error while preparing its artifact means the
-callback was never called. A failed staged-file sync follows successful
-editing and leaves installation unattempted. A failed directory sync follows
+callback was never called. A metadata read on the retained descriptor must
+report a regular file. The following flag read on the same descriptor must
+report append mode disabled. Its reported length must equal the length already
+authorized by the direct-edit or publication protocol. The callback then
+receives that descriptor with the authorized initial length. A standalone
+`Artifact::file` records the metadata length without a prior authorization.
+[Descriptor admission](../src/artifact/admission.rs)
+
+A failed staged-file sync follows successful editing and leaves installation unattempted. A failed directory sync follows
 successful rename and leaves the file installed with durability unconfirmed.
 These observations remain distinct when every operation returns `EIO`.
 

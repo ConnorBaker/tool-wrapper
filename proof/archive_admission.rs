@@ -311,9 +311,9 @@ impl<'a,R:Reader<'a>> crate::thin::Members for ArchiveFile<'a,R> {
 
 // Compose the shipping sparse reader and callback traversal with the pinned
 // common-archive parser. The physical collection establishes these premises.
-fn visit_snapshot<V:crate::thin::Visitor>(image:Ghost<Seq<u8>>, size:u64, magic:&[u8;8], headers:&[crate::index::Indexed],
+fn visit_snapshot<V:FnMut(&[u8])>(image:Ghost<Seq<u8>>, size:u64, magic:&[u8;8], headers:&[crate::index::Indexed],
     table:&crate::index::Table, visitor:&mut V) -> (r:bool)
-    requires old(visitor).visits().len() == 0, image@.len() == size, magic@ == b"!<thin>\n"@, crate::index::ordered(headers@),
+    requires forall|cb:&mut V,arg:&[u8]| #[trigger] cb.requires((arg,)), image@.len() == size, magic@ == b"!<thin>\n"@, crate::index::ordered(headers@),
         crate::index::snapshot(image@,magic@,headers@,table),
     ensures ({
         let data = Snapshot {size,magic,headers,table,image};
@@ -321,9 +321,11 @@ fn visit_snapshot<V:crate::thin::Visitor>(image:Ghost<Seq<u8>>, size:u64, magic:
         let p = observations(data,8,size,true,empty);
         exists|parsed:Result<ArchiveFile<Snapshot>,Error>|
             #[trigger] admitted(data,p,8,size,empty,parsed) && match parsed {
-                Ok(file) => file.data.0 == data && file.thin && crate::thin::delivery(headers@,table,|at:u64| file.candidate_at(at),final(visitor).visits(),r)
+                Ok(file) => file.data.0 == data && file.thin &&
+                  (exists|paths:Seq<Seq<u8>>| #[trigger] crate::thin::path_calls(*old(visitor),paths,*final(visitor)) &&
+                    crate::thin::delivery(headers@,table,|at:u64| file.candidate_at(at),paths,r))
                   && r == crate::thin::paths_valid(headers@,table.bytes@,|at:u64| file.candidate_at(at)),
-                Err(_) => !r && final(visitor).visits().len() == 0,
+                Err(_) => !r && *final(visitor) == *old(visitor),
             }
     }),
 {

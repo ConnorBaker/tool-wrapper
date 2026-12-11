@@ -71,6 +71,11 @@ verus! {
 
     pub(crate) type Retained = (u64, Vec<u8>);
 
+    pub(crate) trait Placement {
+        // The byte address of Vec::as_ptr(), including a reserved empty Vec.
+        spec fn allocation(bytes: &Vec<u8>) -> int;
+    }
+
     pub(crate) open spec fn interval(block: Retained) -> Interval {
         (block.0,block.1.len() as u64)
     }
@@ -113,13 +118,12 @@ proof_trait! {
     pub(crate) trait Slot {
         spec {
             spec fn address(&self) -> (CellId,int);
-            // Byte address of Vec::as_ptr() for a live nonempty allocation.
-            spec fn allocation(bytes: &Vec<u8>) -> int;
+            type Placement: Placement;
         }
         fn slice<'a>(block:&'a (u64,Vec<u8>), range:Range<usize>) -> (r: Slice<'a>) {
             requires range.start <= range.end <= block.1.len(),
             ensures r@ == block.1@.subrange(range.start as int, range.end as int),
-                r@.len() > 0 ==> r.address() == Some(Self::allocation(&block.1) + range.start),
+                r@.len() > 0 ==> r.address() == Some(Self::Placement::allocation(&block.1) + range.start),
         }
         fn block<'a>(&'a self, #[cfg(verus_keep_ghost)] state:&Tracked<CacheState>)
             -> (r: Option<&'a (u64,Vec<u8>)>) {
@@ -161,7 +165,7 @@ verus! {
     pub(crate) open spec fn retained<C:Slot>(cache:CacheView, at:u64, n:u64, address:Option<int>) -> bool {
         exists|i:int| 0 <= i < cache.blocks.len() && misses(cache.keys(),i,at,n) &&
             covers(interval(#[trigger] cache.blocks[i]),at,n) &&
-            (n > 0 ==> address == Some(C::allocation(&cache.blocks[i].1) + at - cache.blocks[i].0))
+            (n > 0 ==> address == Some(C::Placement::allocation(&cache.blocks[i].1) + at - cache.blocks[i].0))
     }
 
     pub(crate) open spec fn bound(address:(CellId,int), owner:Seq<CellId>) -> bool {
@@ -208,9 +212,12 @@ verus! {
                 && retained::<C>(after,at,len,part.address()))
         &&& if fetch {
             match r {
-                Ok(part) => error is None &&
-                    exists|bytes:Vec<u8>| #[trigger] loaded(load,initial,final_io,at,len,Ok(bytes)) && bytes@ == part@
-                    && after.blocks == before.blocks.push((at,bytes)),
+                Ok(part) => {
+                    let block = after.blocks.last();
+                    error is None && block.0 == at && block.1@ == part@ &&
+                        after.blocks == before.blocks.push(block) &&
+                        loaded(load,initial,final_io,at,len,Ok(block.1))
+                },
                 Err(()) => after.blocks == before.blocks && (error matches Some(e) && loaded(load,initial,final_io,at,len,Err(e))),
             }
         } else {
@@ -291,8 +298,7 @@ pub(super) fn file_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<V
                         assert(loaded(load,*old(io),*io,at,len,Ok(input)));
                         assert(part@ == input@);
                         assert(located(before.image,at as int,part@));
-                        assert(exists|bytes:Vec<u8>| #[trigger] loaded(load,*old(io),*io,at,len,Ok(bytes)) && bytes@ == part@
-                            && after.blocks == before.blocks.push((at,bytes)));
+                        assert(after.blocks.last() == (at,input));
                     }
                     Ok(part)
                 }

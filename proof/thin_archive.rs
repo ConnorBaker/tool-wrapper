@@ -1,8 +1,28 @@
 //! Physical thin-member selection and witnesses for acceptance and callback order.
 
 use super::*;
+use vstd::std_specs::cmp::PartialEqSpec;
 
 verus! {
+    // The standard set's insertion relation uses Rust equality. Array equality
+    // examines all sixteen bytes, exactly the archive's physical-key relation.
+    pub(super) proof fn inserted(before:&HashSet<[u8;16]>, after:&HashSet<[u8;16]>, key:[u8;16], fresh:bool)
+        requires hash::obeys_key_model::<[u8;16]>(), hash::hash_set_wf(before),
+            hash::hash_set_insert_ensures(before,after,key,fresh),
+        ensures after@ == before@.insert(key), fresh == !before@.contains(key),
+            forall|k:[u8;16]| k@ == key@ ==> #[trigger] after@.contains(k),
+    {
+        broadcast use hash::group_hash_axioms;
+        reveal(vstd::laws_eq::obeys_concrete_eq);
+        assert forall|x:[u8;16], y:[u8;16]| #[trigger] x.eq_spec(&y) <==> x == y by {
+            if x.eq_spec(&y) { assert(x@ =~= y@); assert(x =~= y); }
+        }
+        assert(vstd::laws_eq::obeys_concrete_eq::<[u8;16]>());
+        assert(hash::hash_set_inv(before));
+        assert(after@ == before@.insert(key));
+        assert forall|k:[u8;16]| k@ == key@ implies #[trigger] after@.contains(k) by { assert(k =~= key); }
+    }
+
     // An ordinal observes exactly the same prefix when later members are appended.
     pub(super) proof fn same_prefix(a:Seq<layout::Member>, b:Seq<layout::Member>, image:Seq<u8>, n:int)
         requires 0 <= n <= a.len(), n <= b.len(), a.take(n) == b.take(n),

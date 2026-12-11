@@ -89,8 +89,7 @@ pub(crate) fn read_file<K: Kernel, A: exact::Allocator>(kernel: K, allocator: &m
         old(allocator).permitted_reservations().contains(old(allocator).reservations()),
         at + n <= u64::MAX, at + n <= kernel.image().len(),
     ensures
-        exact::exact_effect((Scoped(kernel),*old(allocator)),(out.1,*final(allocator)),(at,n),exact::failure(out.0)),
-        out.0 matches Ok(v) ==> v@ == kernel.image().subrange(at as int,at + n),
+        exact::exact_effect((Scoped(kernel),*old(allocator)),(out.1,*final(allocator)),(at,n),out.0),
         exists|p: Seq<Call>| #[trigger] kernel.allowed().contains(p) &&
             project(kernel.fd(), p) == project(out.1.0.fd(), out.1.0.calls()),
 {

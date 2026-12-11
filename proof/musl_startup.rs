@@ -5,6 +5,7 @@ use vstd::prelude::*;
 
 verus! {
     pub(super) const WORD: usize = 8;
+    const WIDTH: usize = 24;
 
     #[derive(Clone, Copy)]
     pub(super) struct Aux {
@@ -178,6 +179,98 @@ fn libc_start_main<I: Runtime>(
 )]
 fn static_start<I: Runtime>(io: &mut I, p: usize, count: u32, aux: Aux, first: usize, end: usize) {
     include!(concat!(env!("MUSL_STARTUP"), "/start.rs"));
+}
+
+// Static PIE uses the same libc entry after relocating the image. __dls2
+// still receives the original stack pointer and passes the same coordinates.
+#[verus_spec(
+    requires old(io).log().len() == 0, count <= i32::MAX as u32,
+        sp + (count as int + 2) * WORD <= usize::MAX,
+        table(first, end, old(io).image().len()),
+    ensures final(io).image() == old(io).image(),
+        reached_rust(final(io).log(), old(io).image(), first, aux, count, (sp + WORD) as usize,
+            (sp + (count as int + 2) * WORD) as usize),
+)]
+fn pie_start<I: Runtime>(io: &mut I, sp: usize, count: u32, aux: Aux, first: usize, end: usize) {
+    include!(concat!(env!("MUSL_STARTUP"), "/pie_start.rs"));
+}
+
+#[verus_spec(base =>
+    requires dynv == bias + dynamic_offset,
+    ensures base == bias,
+)]
+fn load_base(dynv: usize, dynamic_offset: usize, bias: usize) -> usize {
+    include!(concat!(env!("MUSL_STARTUP"), "/load_base.rs"))
+}
+
+#[verus_spec(write =>
+    requires base + offset <= usize::MAX, base + addend <= usize::MAX,
+    ensures write.0 == base + offset, write.1 == base + addend,
+)]
+fn relative(base: usize, offset: usize, addend: usize) -> (usize, usize) {
+    include!(concat!(env!("MUSL_STARTUP"), "/relative.rs"))
+}
+
+// The linked-image check establishes that every record in the immutable
+// table is relative. Interpret an ELF record load through the input slice
+// and the corresponding memory store as an event with its actual operands.
+#[verus_spec(writes =>
+    requires size == records@.len() * WIDTH,
+        base + table + size <= usize::MAX,
+        forall|i: int| 0 <= i < records@.len() ==> {
+            let record = #[trigger] records@[i];
+            base + record.0 <= usize::MAX && base + record.1 <= usize::MAX
+        },
+    ensures writes@.len() == records@.len(),
+        forall|i: int| 0 <= i < records@.len() ==> {
+            let write = #[trigger] writes@[i];
+            write.0 == base + records@[i].0 && write.1 == base + records@[i].1
+        },
+)]
+fn relocate(
+    base: usize,
+    table: usize,
+    size: usize,
+    records: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut rel = include!(concat!(env!("MUSL_STARTUP"), "/rela_first.rs"));
+    let first = rel;
+    let mut rel_size = size;
+    let mut writes: Vec<(usize, usize)> = Vec::new();
+    #[verus_spec(
+        invariant first == base + table, base + table + size <= usize::MAX,
+            size == records@.len() * WIDTH,
+            writes@.len() <= records@.len(), rel_size == size - writes@.len() * WIDTH,
+            rel == first + writes@.len() * WIDTH,
+            forall|i: int| 0 <= i < records@.len() ==> {
+                let record = #[trigger] records@[i];
+                base + record.0 <= usize::MAX && base + record.1 <= usize::MAX
+            },
+            forall|i: int| 0 <= i < writes@.len() ==> {
+                let write = #[trigger] writes@[i];
+                write.0 == base + records@[i].0 && write.1 == base + records@[i].1
+            },
+        decreases rel_size,
+    )]
+    while include!(concat!(env!("MUSL_STARTUP"), "/rela_range.rs")) {
+        proof! {
+            assert(rel_size != 0);
+            assert(writes@.len() < records@.len());
+            assert(rel_size >= WIDTH);
+            assert(rel + WIDTH <= first + size);
+            lemma_mod_multiples_vanish(writes@.len() as int, 0, WIDTH as int);
+            lemma_fundamental_div_mod(rel - first, WIDTH as int);
+            assert((rel - first) / (WIDTH as int) == writes@.len());
+        }
+        let (offset, addend) = records[(rel - first) / WIDTH];
+        writes.push(relative(base, offset, addend));
+        include!(concat!(env!("MUSL_STARTUP"), "/rela_stride.rs"));
+    }
+    proof! {
+        assert(rel_size == 0);
+        assert(writes@.len() == records@.len());
+    }
+    writes
 }
 
 verus! {

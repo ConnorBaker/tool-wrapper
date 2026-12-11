@@ -141,7 +141,9 @@ let
   '';
   memchrSearch = pkgs.callPackage ./memchr-search.nix { inherit vendor; };
   unixFileExt = pkgs.callPackage ./exact-read.nix { };
+  responseStream = pkgs.callPackage ./response-stream.nix { };
   nativeForward = pkgs.callPackage ./native-forward.nix { inherit vendor; };
+  nativeWait = pkgs.callPackage ./native-wait.nix { inherit vendor; };
   muslSrc = pkgs.applyPatches { inherit (pkgs.pkgsStatic.musl) src patches; };
   muslStartup = pkgs.callPackage ./musl-startup.nix {
     inherit src muslSrc;
@@ -152,7 +154,7 @@ let
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   execTail = pkgs.callPackage ./process-runtime.nix {
-    inherit muslSrc;
+    inherit muslSrc src;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   # The model changes only UnsafeCell access and passes tracked permissions.
@@ -249,9 +251,9 @@ in
   verus = pkgs.runCommand "tool-wrapper-verus-check" { nativeBuildInputs = [ verusRust ]; } ''
     cd ${src}
     OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} RUST_UNIX_FILE_EXT=${unixFileExt} \
-      RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUST_PRE_EXEC=${preExec} RUSTIX_FORWARD=${nativeForward} \
+      RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUST_PRE_EXEC=${preExec} RUSTIX_FORWARD=${nativeForward} RUSTIX_WAIT=${nativeWait} \
       MUSL_STARTUP=${muslStartup} \
-      VERUS_USE_RUSTUP=0 \
+      RUST_RESPONSE_STREAM=${responseStream} VERUS_USE_RUSTUP=0 \
       ${verus}/verus --cfg pinned_archive --cfg pinned_elf --cfg pinned_response --crate-type lib --edition 2024 --no-cheating proof/lib.rs
     touch "$out"
   '';

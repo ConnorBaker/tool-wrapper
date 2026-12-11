@@ -3,12 +3,13 @@
 use vstd::prelude::*;
 
 use crate::caller::{self, CallerState};
+use crate::command_runtime::{self, caller_hooks, nul_free};
 use crate::command_words::{self, Image, Location, Setting, Standalone};
 use crate::entry::Executable;
 use crate::inheritance::{DescriptorTable, after_exec, after_flags};
 
 #[verus_spec(copy => ensures copy@ == bytes@,)]
-fn copy_word(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn copy_word(bytes: &[u8]) -> Vec<u8> {
     let mut copy = Vec::new();
     copy.extend_from_slice(bytes);
     copy
@@ -19,7 +20,7 @@ fn copy_word(bytes: &[u8]) -> Vec<u8> {
     ensures words.len() <= argc, words.len() < argc ==> argv@[words.len() as int] is None,
         forall|i: int| 0 <= i < words.len() ==> (#[trigger] argv@[i] matches Some(word) && word@ == words@[i]@),
 )]
-fn pinned_args(argc: usize, argv: &[Option<Vec<u8>>]) -> Vec<Vec<u8>> {
+pub(super) fn pinned_args(argc: usize, argv: &[Option<Vec<u8>>]) -> Vec<Vec<u8>> {
     let mut vec: Vec<Vec<u8>> = Vec::with_capacity(argc);
     let mut i = 0;
     #[verus_spec(
@@ -45,42 +46,42 @@ fn pinned_args(argc: usize, argv: &[Option<Vec<u8>>]) -> Vec<Vec<u8>> {
 verus! {
     pub(super) enum Attempt<E> {
         DefaultPipe(Result<(), E>),
-        Hook(Result<(), E>),
+        Hook(CallerState, Result<(), E>),
         Transfer(Seq<u8>, Seq<Vec<u8>>, Seq<Vec<u8>>, Result<(), E>),
     }
 
     // Transfer is reachable exactly after a successful reset and every hook.
     pub(super) open spec fn exec_prefix<E>(
-        log: Seq<Attempt<E>>, hooks: nat, program: Seq<u8>, argv: Seq<Vec<u8>>,
+        log: Seq<Attempt<E>>, hooks: Seq<CallerState>, program: Seq<u8>, argv: Seq<Vec<u8>>,
         environment: Seq<Vec<u8>>, result: Result<(), E>,
     ) -> bool {
         &&& log.len() > 0
         &&& match log.last() {
             Attempt::DefaultPipe(Err(error)) => log.len() == 1 && result == Err(error),
-            Attempt::Hook(Err(error)) => log.len() <= hooks + 1 && successful_hooks(log.drop_last()) &&
-                result == Err(error),
-            Attempt::Transfer(path, words, env, reply) => log.len() == hooks + 2 &&
-                successful_hooks(log.drop_last()) && path == program && words == argv && env == environment && result == reply,
+            Attempt::Hook(state, Err(error)) => 2 <= log.len() <= hooks.len() + 1 &&
+                state == hooks[log.len() - 2] && successful_hooks(log.drop_last(), hooks) && result == Err(error),
+            Attempt::Transfer(path, words, env, reply) => log.len() == hooks.len() + 2 &&
+                successful_hooks(log.drop_last(), hooks) && path == program && words == argv && env == environment && result == reply,
             _ => false,
         }
     }
 
-    pub(super) open spec fn successful_hooks<E>(log: Seq<Attempt<E>>) -> bool {
-        &&& log.len() >= 1
+    pub(super) open spec fn successful_hooks<E>(log: Seq<Attempt<E>>, hooks: Seq<CallerState>) -> bool {
+        &&& 1 <= log.len() <= hooks.len() + 1
         &&& log[0] == Attempt::DefaultPipe(Ok(()))
-        &&& forall|i: int| 1 <= i < log.len() ==> #[trigger] log[i] == Attempt::Hook(Ok(()))
+        &&& forall|i: int| 1 <= i < log.len() ==> #[trigger] log[i] == Attempt::Hook(hooks[i - 1], Ok(()))
     }
 }
 
 proof_trait! {
     trait Runtime {
         spec {
-            spec fn hooks(&self) -> nat;
+            spec fn hooks(&self) -> Seq<CallerState>;
             spec fn log(&self) -> Seq<Attempt<Self::Error>>;
         }
         type Error;
         fn hook_count(&self) -> (count: usize) {
-            ensures count == self.hooks(),
+            ensures count == self.hooks().len(),
         }
         fn reset_pipe(&mut self) -> (r: Result<(), Self::Error>) {
             requires old(self).log().len() == 0,
@@ -88,13 +89,13 @@ proof_trait! {
                 final(self).log() == old(self).log().push(Attempt::DefaultPipe(r)),
         }
         fn callback(&mut self, index: usize) -> (r: Result<(), Self::Error>) {
-            requires index < old(self).hooks(), old(self).log().len() == index + 1,
-                successful_hooks(old(self).log()),
+            requires index < old(self).hooks().len(), old(self).log().len() == index + 1,
+                successful_hooks(old(self).log(), old(self).hooks()),
             ensures final(self).hooks() == old(self).hooks(),
-                final(self).log() == old(self).log().push(Attempt::Hook(r)),
+                final(self).log() == old(self).log().push(Attempt::Hook(old(self).hooks()[index as int], r)),
         }
         fn execve(&mut self, program: &[u8], argv: &[Vec<u8>], environment: &[Vec<u8>]) -> (r: Result<(), Self::Error>) {
-            requires old(self).log().len() == old(self).hooks() + 1, successful_hooks(old(self).log()),
+            requires old(self).log().len() == old(self).hooks().len() + 1, successful_hooks(old(self).log(), old(self).hooks()),
             ensures final(self).hooks() == old(self).hooks(),
                 final(self).log() == old(self).log().push(Attempt::Transfer(program@, argv@, environment@, r)),
         }
@@ -102,7 +103,7 @@ proof_trait! {
 }
 
 #[verus_spec(result =>
-    requires old(io).log().len() == old(io).hooks() + 1, successful_hooks(old(io).log()),
+    requires old(io).log().len() == old(io).hooks().len() + 1, successful_hooks(old(io).log(), old(io).hooks()),
         program@.contains(b'/'),
     ensures final(io).log() == old(io).log().push(Attempt::Transfer(program@, argv@, environment@, result)),
 )]
@@ -128,8 +129,8 @@ fn pinned_exec_tail<I: Runtime>(
     include!(concat!(env!("RUST_EXEC_TAIL"), "/reset.rs"))?;
     let count = io.hook_count();
     #[verus_spec(
-        invariant io.hooks() == old(io).hooks(), count == io.hooks(),
-            io.log().len() == index + 1, successful_hooks(io.log()),
+        invariant io.hooks() == old(io).hooks(), count == io.hooks().len(),
+            io.log().len() == index + 1, successful_hooks(io.log(), io.hooks()),
     )]
     for index in 0..count {
         proof_decl! { let ghost prior = io.log(); }
@@ -141,6 +142,33 @@ fn pinned_exec_tail<I: Runtime>(
     let reply = include!(concat!(env!("RUST_EXEC_TAIL"), "/exec.rs"));
     proof! { assert(io.log().drop_last() =~= prior); }
     reply
+}
+
+#[verus_spec(result =>
+    requires old(io).log().len() == 0, program@.contains(b'/'), nul_free(program@), nul_free(first@),
+        old(io).hooks() == caller_hooks(state),
+        forall|i: int| 0 <= i < tail.len() ==> nul_free((#[trigger] tail@[i])@),
+    ensures exists|argv: Seq<Vec<u8>>|
+        #[trigger] exec_prefix(final(io).log(), caller_hooks(state), program@, argv, environment@, result)
+        && argv.map_values(|word: Vec<u8>| word@) == seq![first@] + tail@.map_values(|word: Vec<u8>| word@),
+)]
+fn execute_packaged<I: Runtime>(
+    io: &mut I,
+    program: &[u8],
+    first: &[u8],
+    state: CallerState,
+    tail: &[Vec<u8>],
+    environment: &[Vec<u8>],
+) -> Result<(), I::Error> {
+    let command = command_runtime::prepare(program, first, state, tail);
+    let words = command_runtime::argv_words(
+        &command,
+        verus_exec_expr!(Ghost(first@)),
+        verus_exec_expr!(Ghost(tail@)),
+    );
+    let result = pinned_exec_tail(io, program, &words, environment);
+    proof! { assert(exec_prefix(io.log(), caller_hooks(state), program@, words@, environment@, result)); }
+    result
 }
 
 verus! {
@@ -156,7 +184,7 @@ verus! {
     // This composes the pre-overlay preparation law with the exec-tail proof.
     proof fn transfer_uses_invocation<S: Standalone, E>(
         startup: &S, path: S::Path, name: Seq<u8>, command: S::Command,
-        argv: Seq<Vec<u8>>, environment: Seq<Vec<u8>>, log: Seq<Attempt<E>>, hooks: nat,
+        argv: Seq<Vec<u8>>, environment: Seq<Vec<u8>>, log: Seq<Attempt<E>>, hooks: Seq<CallerState>,
     )
         where S::Command: Image<Inputs = S::Inputs>
         requires

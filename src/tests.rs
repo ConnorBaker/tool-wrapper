@@ -790,7 +790,15 @@ fn output_rejects_a_size_change_between_descriptor_observations() -> io::Result<
     let file = tempfile::tempfile()?;
     let observed = file.metadata()?.len();
     file.set_len(7)?;
-    assert!(Artifact::checked_file(&file, observed).is_err());
-    assert_eq!(Artifact::checked_file(&file, 7)?.size(), 7);
+    assert!(
+        Artifact::edit_checked(&file, observed, |_| panic!(
+            "editor called after a size change"
+        ))
+        .is_err()
+    );
+    Artifact::edit_checked(&file, 7, |artifact| {
+        assert_eq!(artifact.size(), 7);
+        Ok(())
+    })??;
     Ok(())
 }

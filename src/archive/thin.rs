@@ -3,8 +3,11 @@
 use super::header::{self, Raw};
 use super::index::{self, Indexed, Table, TableRange};
 use super::layout;
+use std::collections::HashSet;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::hash;
 
 // Pinned object probes these leading physical headers to determine the archive variant.
 pub(super) const PROBE_HEADERS: usize = 4;
@@ -157,21 +160,15 @@ proof_trait! {
         spec {
             spec fn candidates(size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> spec_fn(u64) -> Option<Seq<u8>>;
             spec fn object_accepts(size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> bool;
-            spec fn keys(seen: &Self::Seen) -> Set<Seq<u8>>;
         }
-        type Seen;
         type Object<'a>: Members;
         fn parse<'a>(size:u64, headers:&'a [Indexed], table:&'a Table) -> (r:Option<Self::Object<'a>>) {
             ensures r.is_some() == Self::object_accepts(size, headers@, table.start, table.bytes@),
                 r matches Some(obj) ==> obj.candidates() == Self::candidates(size, headers@, table.start, table.bytes@),
         }
-        fn empty(&self) -> (seen:Self::Seen) { ensures Self::keys(&seen) == Set::<Seq<u8>>::empty(), }
-        fn reserve_key(&self, seen:&mut Self::Seen) -> (r:Result<(),Self::Error>) {
-            ensures Self::keys(final(seen)) == Self::keys(old(seen)), self.resources_available() ==> r is Ok,
-        }
-        fn insert(&self, seen:&mut Self::Seen, field:[u8;16]) -> (fresh:bool) {
-            ensures fresh == !Self::keys(old(seen)).contains(field@)
-                && Self::keys(final(seen)) == Self::keys(old(seen)).insert(field@),
+        fn reserve_key(&self, seen:&mut HashSet<[u8;16]>) -> (r:Result<(),Self::Error>) {
+            ensures final(seen)@ == old(seen)@, hash::hash_set_wf(old(seen)) ==> hash::hash_set_wf(final(seen)),
+                self.resources_available() ==> r is Ok,
         }
         fn read_header(&mut self, offset:u64) -> (r:Result<Raw,Self::Error>) {
             ensures final(self).header_reads() == old(self).header_reads().push(offset),
@@ -198,7 +195,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires first <= size,
+    requires first <= size, hash::obeys_key_model::<[u8;16]>(),
     ensures forward_reads(old(io).header_reads(),final(io).header_reads(),first,size),
         index::propagated(old(io).read_errors(),final(io).read_errors(),r),
         final(io).image() == old(io).image(),
@@ -213,7 +210,7 @@ pub(super) fn collect<S: Source>(
     first: u64,
     size: u64,
 ) -> Result<(Vec<Indexed>, Option<TableRange>), S::Error> {
-    let mut seen = io.empty();
+    let mut seen = HashSet::<[u8; 16]>::new();
     let mut headers: Vec<Indexed> = Vec::new();
     let mut range = None;
     let mut offset = first;
@@ -225,7 +222,8 @@ pub(super) fn collect<S: Source>(
             forward_reads(old(io).header_reads(),io.header_reads(),first,size), io.read_errors() == old(io).read_errors(),
             forall|j:int| old(io).header_reads().len() <= j < io.header_reads().len() ==> #[trigger] io.header_reads()[j] < offset,
             project(log,io.image()).valid,
-            forall|key:Seq<u8>| #[trigger] S::keys(&seen).contains(key) == (ordinary(key) && earlier(log,io.image(),log.len() as int,key)),
+            hash::hash_set_wf(&seen), hash::obeys_key_model::<[u8;16]>(),
+            forall|key:[u8;16]| #[trigger] seen@.contains(key) == (ordinary(key@) && earlier(log,io.image(),log.len() as int,key@)),
             project(log,io.image()).entries == headers@, project(log,io.image()).table == range,
             (headers.len() < PROBE_HEADERS || log.len() < PROBE_HEADERS) ==> headers.len() == log.len(),
             index::ordered(headers@),
@@ -272,7 +270,10 @@ pub(super) fn collect<S: Source>(
                 let mut key = [0; 16];
                 key.copy_from_slice(field);
                 io.reserve_key(&mut seen)?;
-                io.insert(&mut seen, key)
+                proof_decl! { let ghost prior = seen; }
+                let fresh = seen.insert(key);
+                proof! { witness::inserted(&prior,&seen,key,fresh); }
+                fresh
             }
         };
         if headers.len() < PROBE_HEADERS || visit {
@@ -317,16 +318,32 @@ proof_trait! {
     }
 }
 
-proof_trait! {
-    trait Visitor {
-        spec { spec fn visits(&self) -> Seq<Seq<u8>>; }
-        fn visit(&mut self, path:&[u8]) -> (r:()) {
-            ensures final(self).visits() == old(self).visits().push(path@),
-        }
-    }
+// Consume the reborrow so the one call accounts for the caller's state change.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires visitor.requires((path,)),
+    ensures visitor.ensures((path,),()),
+))]
+fn visit_path<F: FnOnce(&[u8])>(visitor: F, path: &[u8]) {
+    visitor(path);
 }
 
 verus! {
+    #[verifier::prophetic]
+    pub(super) open spec fn path_call<V:FnMut(&[u8])>(before:V, after:V, path:Seq<u8>) -> bool {
+        exists|cb:&mut V, arg:&[u8]| #[trigger] cb.ensures((arg,),()) &&
+            *cb == before && *final(cb) == after && arg@ == path
+    }
+
+    #[verifier::prophetic]
+    pub(super) open spec fn path_calls<V:FnMut(&[u8])>(initial:V, paths:Seq<Seq<u8>>, last:V) -> bool
+        decreases paths.len(),
+    {
+        if paths.len() == 0 { initial == last } else {
+            exists|prior:V| #[trigger] path_call(prior,last,paths.last()) &&
+                path_calls(initial,paths.drop_last(),prior)
+        }
+    }
+
     pub(super) open spec fn resolution(entry:Indexed, table:Seq<u8>, candidates:spec_fn(u64)->Option<Seq<u8>>) -> Option<Seq<u8>> {
         let field = entry.raw@.take(16);
         if let Some(at) = index::nested_offset(field) {index::table_entry(table,at)}
@@ -388,35 +405,49 @@ fn resolve<'a, O: Members>(obj: &O, entry: &'a Indexed, table: &'a Table) -> Opt
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(visitor).visits().len() == 0,
-    ensures delivery(headers@, table, obj.candidates(), final(visitor).visits(), r),
+    requires forall|cb:&mut V,arg:&[u8]| #[trigger] cb.requires((arg,)),
+    ensures exists|paths:Seq<Seq<u8>>| #[trigger] path_calls(*old(visitor),paths,*final(visitor)) &&
+            delivery(headers@,table,obj.candidates(),paths,r),
         r == paths_valid(headers@,table.bytes@,obj.candidates()),
 ))]
-fn dispatch<O: Members, V: Visitor>(
+fn dispatch<O: Members, V: FnMut(&[u8])>(
     obj: &O,
     headers: &[Indexed],
     table: &Table,
     visitor: &mut V,
 ) -> bool {
     let mut i = 0;
+    proof_decl! { let ghost mut paths = Seq::<Seq<u8>>::empty(); }
     proof! {
         reveal(Seq::filter_map);
-        assert(visitor.visits() =~= headers@.take(0).filter_map(selected_name(table.bytes@,obj.candidates())));
+        assert(paths =~= headers@.take(0).filter_map(selected_name(table.bytes@,obj.candidates())));
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= headers.len(), delivered(headers@,i as int,table,obj.candidates(),visitor.visits()),
+        invariant i <= headers.len(), delivered(headers@,i as int,table,obj.candidates(),paths),
+            path_calls(*old(visitor),paths,*visitor),
+            forall|cb:&mut V,arg:&[u8]| #[trigger] cb.requires((arg,)),
         decreases headers.len()-i,
     ))]
     while i < headers.len() {
         let header = &headers[i];
-        proof_decl! { let ghost paths = visitor.visits(); }
         proof! { headers@.lemma_filter_map_take_succ(selected_name(table.bytes@,obj.candidates()),i as int); }
         if header.visit {
             let Some(name) = resolve(obj, header, table) else {
                 return false;
             };
-            visitor.visit(name);
-            proof! { assert(paths.push(name@) =~= paths + seq![name@]); }
+            proof_decl! { let ghost previous = *visitor; }
+            let active = &mut *visitor;
+            visit_path(active, name);
+            proof! {
+                assert(path_call(previous,*visitor,name@));
+                assert(paths.push(name@) =~= paths + seq![name@]);
+                assert(paths.push(name@).drop_last() =~= paths);
+                assert(paths.push(name@).last() == name@);
+                assert(path_calls(*old(visitor),paths,previous));
+                reveal_with_fuel(path_calls,2);
+                assert(path_calls(*old(visitor),paths.push(name@),*visitor));
+                paths = paths.push(name@);
+            }
         }
         proof! {
             assert forall|j:int| 0 <= j < i+1 && (#[trigger] headers@[j]).visit implies
@@ -460,20 +491,21 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires first <= size, old(visitor).visits().len() == 0,
+    requires first <= size, hash::obeys_key_model::<[u8;16]>(), forall|cb:&mut V,arg:&[u8]| #[trigger] cb.requires((arg,)),
     ensures forward_reads(old(io).header_reads(),final(io).header_reads(),first,size),
         index::propagated(old(io).read_errors(),final(io).read_errors(),r),
-        if thin {
-        finished::<S>(old(io).image(),first,size,final(visitor).visits(),r is Ok,old(io).resources_available())
-    } else {r is Ok && final(visitor).visits().len() == 0 && final(io).header_reads() == old(io).header_reads()},
+        exists|paths:Seq<Seq<u8>>| #[trigger] path_calls(*old(visitor),paths,*final(visitor)) &&
+            if thin { finished::<S>(old(io).image(),first,size,paths,r is Ok,old(io).resources_available()) }
+            else { r is Ok && paths.len() == 0 && final(io).header_reads() == old(io).header_reads() },
 ))]
-pub(super) fn visit<S: Source, V: Visitor>(
+pub(super) fn visit<S: Source, V: FnMut(&[u8])>(
     io: &mut S,
     first: u64,
     size: u64,
     thin: bool,
     visitor: &mut V,
 ) -> Result<(), S::Error> {
+    proof! { assert(path_calls(*old(visitor),Seq::empty(),*visitor)); }
     if !thin {
         return Ok(());
     }
@@ -483,7 +515,7 @@ pub(super) fn visit<S: Source, V: Visitor>(
         #[cfg_attr(verus_keep_ghost, verus_spec(r: bool => ensures r == h.visit,))]
         |h: &Indexed| h.visit
     }) {
-        proof! { assert(visited::<S>(io.image(),first,size,headers@,range,visitor.visits(),true)); }
+        proof! { assert(visited::<S>(io.image(),first,size,headers@,range,Seq::empty(),true)); }
         return Ok(());
     }
     proof_decl! { let ghost image = io.image(); }
@@ -493,7 +525,9 @@ pub(super) fn visit<S: Source, V: Visitor>(
     };
     let ok = dispatch(&archive, &headers, &table, visitor);
     proof! {
-        assert(visited::<S>(image,first,size,headers@,range,visitor.visits(),ok));
+        let paths = choose|paths:Seq<Seq<u8>>| #[trigger] path_calls(*old(visitor),paths,*visitor) &&
+            delivery(headers@,&table,archive.candidates(),paths,ok);
+        assert(visited::<S>(image,first,size,headers@,range,paths,ok));
     }
     if ok { Ok(()) } else { Err(io.malformed()) }
 }

@@ -1,5 +1,6 @@
 //! Inspect and edit bounded regions of in-memory and on-disk artifacts.
 
+mod admission;
 mod elf;
 mod metadata;
 mod metadata_cache;
@@ -58,29 +59,20 @@ impl<'a> Artifact<'a> {
     /// Returns an error if descriptor inspection fails, the file is not regular,
     /// or append mode is set.
     pub fn file(file: &'a File) -> io::Result<Self> {
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "artifact requires a regular file",
-            ));
-        }
-        positioned(file)?;
-        Ok(Self::File(FileArtifact {
-            file,
-            size: metadata.len(),
-        }))
+        let size = admission::admit(&mut FileInspection, file, None).map_err(admission_error)?;
+        Ok(Self::File(FileArtifact { file, size }))
     }
 
     #[cfg(feature = "wrapper")]
-    pub(crate) fn checked_file(file: &'a File, observed_size: u64) -> io::Result<Self> {
-        let artifact = Self::file(file)?;
-        if artifact.size() != observed_size {
-            return Err(io::Error::other(
-                "the artifact length changed before editing",
-            ));
-        }
-        Ok(artifact)
+    pub(crate) fn edit_checked(
+        file: &'a File,
+        size: u64,
+        editor: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
+    ) -> io::Result<io::Result<()>> {
+        admission::edit_checked(&mut FileInspection, file, size, |file, size| {
+            editor(&mut Artifact::File(FileArtifact { file, size }))
+        })
+        .map_err(admission_error)
     }
 
     /// Return the buffer length or the recorded file length in bytes. File
@@ -220,12 +212,50 @@ impl rewrite::Backing for &File {
     }
 }
 
-fn positioned(file: &File) -> io::Result<&File> {
-    if fcntl_getfl(file)?.contains(OFlags::APPEND) {
-        return Err(io::Error::new(
+struct FileInspection;
+
+impl admission::Inspection<File, io::Error> for FileInspection {
+    fn metadata(&mut self, file: &File) -> io::Result<(bool, u64)> {
+        let metadata = file.metadata()?;
+        Ok((metadata.is_file(), metadata.len()))
+    }
+
+    fn appends(&mut self, file: &File) -> io::Result<bool> {
+        appends(file)
+    }
+}
+
+#[cfg(feature = "wrapper")]
+impl<C: FnOnce(&File, u64) -> R, R> admission::Editing<File, io::Error, C, R> for FileInspection {
+    fn invoke(&mut self, file: &File, size: u64, editor: C) -> R {
+        editor(file, size)
+    }
+}
+
+fn admission_error(error: admission::Rejection<io::Error>) -> io::Error {
+    match error {
+        admission::Rejection::Io(error) => error,
+        admission::Rejection::NotRegular => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "artifact requires a regular file",
+        ),
+        admission::Rejection::Append => io::Error::new(
             io::ErrorKind::InvalidInput,
             "positioned artifact edits require append mode to be disabled",
-        ));
+        ),
+        admission::Rejection::ChangedLength => {
+            io::Error::other("the artifact length changed before editing")
+        }
+    }
+}
+
+fn appends(file: &File) -> io::Result<bool> {
+    Ok(fcntl_getfl(file)?.contains(OFlags::APPEND))
+}
+
+fn positioned(file: &File) -> io::Result<&File> {
+    if appends(file)? {
+        return Err(admission_error(admission::Rejection::Append));
     }
     Ok(file)
 }

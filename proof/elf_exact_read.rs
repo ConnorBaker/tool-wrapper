@@ -2,7 +2,7 @@
 #[path = "elf_pread.rs"]
 pub(super) mod pread;
 
-use crate::metadata_cache as cache;
+use crate::metadata_cache::{self as cache, Placement};
 use crate::transfers::{self, libc};
 pub(super) use cache::history::ReadFailure as Error;
 use vstd::iset::ISet;
@@ -112,33 +112,48 @@ fn exact<R: Reader>(reader: &mut R, out: &mut [u8], start: u64) -> (r: Result<()
     include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/finish.rs"))
 }
 
-// try_reserve_exact preserves vector contents. On success its physical
-// capacity permits the immediately following resize; Vec capacity, allocator
-// internals and process-wide allocation failure are outside Verus's Vec view.
+type Reservation = (usize, Option<int>);
+
+// The reservation address is the same observation used by the retained cache.
 pub(super) trait Allocator {
     type Failure;
-    spec fn reservations(&self) -> Seq<(usize,bool)>;
-    open spec fn permitted_reservations(&self) -> ISet<Seq<(usize,bool)>> { ISet::full() }
+    type Placement: Placement;
+    spec fn capacity(bytes: &Vec<u8>) -> usize;
+    spec fn reservations(&self) -> Seq<Reservation>;
+    open spec fn permitted_reservations(&self) -> ISet<Seq<Reservation>> { ISet::full() }
     fn try_reserve_exact(&mut self, bytes: &mut Vec<u8>, count: usize) -> (r: Result<(), Self::Failure>)
         ensures final(bytes)@ == old(bytes)@,
-            final(self).reservations() == old(self).reservations().push((count, r.is_ok())),
+            r is Ok ==> count <= Self::capacity(final(bytes)),
+            final(self).reservations() == old(self).reservations().push((
+                count, if r is Ok { Some(Self::Placement::allocation(final(bytes))) } else { None },
+            )),
             final(self).permitted_reservations() == old(self).permitted_reservations(),
             final(self).permitted_reservations().contains(final(self).reservations());
+
+    // Pinned Vec::resize on a reserved empty byte buffer initializes storage
+    // in place. The raw reserve growth check sees sufficient capacity.
+    fn resize(bytes: &mut Vec<u8>, count: usize)
+        requires old(bytes).len() == 0, count <= Self::capacity(old(bytes)),
+        ensures final(bytes).len() == count,
+            Self::Placement::allocation(final(bytes)) == Self::Placement::allocation(old(bytes));
+
+    // DerefMut exposes elements. The borrower cannot alter the Vec header.
+    fn destination(bytes: &mut Vec<u8>) -> (r: &mut [u8])
+        ensures r@ == old(bytes)@, final(r)@ == final(bytes)@,
+            Self::Placement::allocation(final(bytes)) == Self::Placement::allocation(old(bytes));
 }
 
 fn alloc_error<T>(_: T) -> (e: Error) ensures e == Error::Allocation { Error::Allocation }
 fn address_error<T>(_: T) -> (e: Error) ensures e == Error::AddressRange { Error::AddressRange }
 
 fn reserve_bytes<A: Allocator>(allocator: &mut A, count: usize) -> (r: Result<Vec<u8>, Error>)
-    ensures final(allocator).reservations() == old(allocator).reservations().push((count, r.is_ok())),
+    ensures final(allocator).reservations() == old(allocator).reservations().push((
+            count, match r { Ok(bytes) => Some(A::Placement::allocation(&bytes)), Err(_) => None },
+        )),
         final(allocator).permitted_reservations() == old(allocator).permitted_reservations(),
         final(allocator).permitted_reservations().contains(final(allocator).reservations()),
-        match r {Ok(bytes) => bytes.len() == 0, Err(e) => e == Error::Allocation},
+        match r {Ok(bytes) => bytes.len() == 0 && count <= A::capacity(&bytes), Err(e) => e == Error::Allocation},
 { include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/reserve.rs")) }
-
-pub(super) open spec fn failure<T>(r: Result<T, Error>) -> Option<Error> {
-    match r { Ok(_) => None, Err(e) => Some(e) }
-}
 
 pub(super) open spec fn compatible<R: Reader, A: Allocator>(file:R, allocator:A) -> bool {
     file.permitted_calls().contains(file.calls()) &&
@@ -146,11 +161,12 @@ pub(super) open spec fn compatible<R: Reader, A: Allocator>(file:R, allocator:A)
 }
 
 pub(super) open spec fn exact_effect<R:Reader,A:Allocator>(
-    entry:(R,A), exit:(R,A), request:(u64,u64), error:Option<Error>,
+    entry:(R,A), exit:(R,A), request:(u64,u64), result:Result<Vec<u8>,Error>,
 ) -> bool {
     let (before,initial) = entry;
     let (after,final_alloc) = exit;
     let (at,n) = request;
+    let error = match result { Ok(_) => None, Err(e) => Some(e) };
     &&& after.image() == before.image()
     &&& after.permitted_calls() == before.permitted_calls()
     &&& final_alloc.permitted_reservations() == initial.permitted_reservations()
@@ -161,31 +177,37 @@ pub(super) open spec fn exact_effect<R:Reader,A:Allocator>(
         Some(Error::AddressRange | Error::Allocation) => after.calls() == before.calls(),
         _ => ended(at as int,at+n,before.calls().len(),after.calls(),match error { Some(e) => Err(e), None => Ok(()) }),
     }
-    &&& final_alloc.reservations() == if error == Some(Error::AddressRange) {
-        initial.reservations()
+    &&& if error == Some(Error::AddressRange) {
+        final_alloc.reservations() == initial.reservations()
     } else {
-        initial.reservations().push((n as usize, error != Some(Error::Allocation)))
+        let event = final_alloc.reservations().last();
+        &&& final_alloc.reservations() == initial.reservations().push(event)
+        &&& event.0 == n
+        &&& match result {
+            Ok(bytes) => event.1 == Some(A::Placement::allocation(&bytes)) &&
+                bytes@ == before.image().subrange(at as int, at+n),
+            Err(e) => (event.1 is None) == (e == Error::Allocation),
+        }
     }
 }
 
 pub(super) fn read_file<R: Reader, A: Allocator>(file: &mut R, allocator: &mut A, offset: u64, count: u64)
     -> (r: Result<Vec<u8>, Error>)
     requires compatible(*old(file),*old(allocator)), offset + count <= u64::MAX, offset + count <= old(file).image().len(),
-    ensures exact_effect((*old(file),*old(allocator)),(*final(file),*final(allocator)),(offset,count),failure(r)),
-        r matches Ok(bytes) ==> bytes@ == old(file).image().subrange(offset as int, offset + count),
+    ensures exact_effect((*old(file),*old(allocator)),(*final(file),*final(allocator)),(offset,count),r),
 { include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/read_file.rs")) }
 
 // An inhabited environment admits only successful preads (zero denotes EOF)
 // and successful reservations. A nonempty in-bounds exact read must succeed.
-struct OneByte { byte:u8, reads:Ghost<Seq<Call>>, allocations:Ghost<Seq<(usize,bool)>> }
+struct OneByte { byte:u8, reads:Ghost<Seq<Call>>, allocations:Ghost<Seq<Reservation>> }
 
 spec fn clean_reads(s:Seq<Call>) -> bool {
     forall|i:int| 0<=i<s.len() ==> (#[trigger] s[i]).reply ==
         Ok(if s[i].at==0 && s[i].buf>0 { 1usize } else { 0usize })
 }
 
-spec fn clean_allocations(s:Seq<(usize,bool)>) -> bool {
-    forall|i:int| 0<=i<s.len() ==> (#[trigger] s[i]).1
+spec fn clean_allocations(s:Seq<Reservation>) -> bool {
+    forall|i:int| 0<=i<s.len() ==> (#[trigger] s[i]).1 is Some
 }
 
 impl OneByte {
@@ -208,41 +230,45 @@ impl Reader for OneByte {
     }
 }
 
+// This success witness interprets contents only.
+impl Placement for OneByte {
+    closed spec fn allocation(_: &Vec<u8>) -> int { 0 }
+}
+
 impl Allocator for OneByte {
     type Failure=();
-    closed spec fn reservations(&self) -> Seq<(usize,bool)> {self.allocations@}
-    closed spec fn permitted_reservations(&self)->ISet<Seq<(usize,bool)>> { ISet::new(|s|clean_allocations(s)) }
+    type Placement=Self;
+    closed spec fn capacity(_: &Vec<u8>) -> usize { usize::MAX }
+    closed spec fn reservations(&self) -> Seq<Reservation> {self.allocations@}
+    closed spec fn permitted_reservations(&self)->ISet<Seq<Reservation>> { ISet::new(|s|clean_allocations(s)) }
 
     fn try_reserve_exact(&mut self, _bytes: &mut Vec<u8>, count:usize) -> Result<(),()> {
         proof { use_type_invariant(&*self); }
-        let ghost next=self.allocations@.push((count,true));
+        let ghost next=self.allocations@.push((count,Some(0)));
         proof { assert(clean_allocations(next)); }
         self.allocations=Ghost(next);
         Ok(())
     }
+
+    fn resize(bytes: &mut Vec<u8>, count: usize) { bytes.resize(count,0); }
+    fn destination(bytes: &mut Vec<u8>) -> &mut [u8] { bytes.as_mut_slice() }
 }
 
 fn successful_read(byte: u8) {
     let mut file = OneByte { byte, reads:Ghost(Seq::empty()), allocations:Ghost(Seq::empty()) };
     let mut allocator = OneByte { byte, reads:Ghost(Seq::empty()), allocations:Ghost(Seq::empty()) };
-    let ghost initial_file = file;
-    let ghost initial_allocator = allocator;
+    let result = read_file(&mut file, &mut allocator, 0, 1);
     proof {
-        assert forall|after:OneByte, final_allocator:OneByte, error:Option<Error>|
-            #[trigger] exact_effect((initial_file,initial_allocator),(after,final_allocator),(0,1),error)
-            implies error is None by {
-            if let Some(e) = error {
-                if e == Error::Allocation { assert(!final_allocator.reservations().last().1); }
-                else if e != Error::AddressRange {
-                    assert(ended(0,1,0,after.calls(),Err(e)));
-                    let last = after.calls().last();
-                    assert(last.at == 0 && last.buf == 1);
-                    assert(last.reply == Ok(1usize));
-                }
+        if let Err(e) = result {
+            if e == Error::Allocation { assert(allocator.reservations().last().1 is None); }
+            else if e != Error::AddressRange {
+                assert(ended(0,1,0,file.calls(),Err(e)));
+                let last = file.calls().last();
+                assert(last.at == 0 && last.buf == 1);
+                assert(last.reply == Ok(1usize));
             }
         }
     }
-    let result = read_file(&mut file, &mut allocator, 0, 1);
     assert(result matches Ok(bytes) && bytes@ == seq![byte]);
 }
 

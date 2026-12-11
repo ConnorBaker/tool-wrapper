@@ -1,6 +1,7 @@
 //! Refine a regular response file's observations at the pinned std/Linux boundary.
 
 use crate::read_budget::{ReadSource, ReadState};
+use crate::response_take::{Buffer, Reader, collected, read_to_end_capped, terminal_read_error};
 use vstd::prelude::*;
 
 verus! {
@@ -29,52 +30,48 @@ impl SeekFrom {
 
 struct Call<E> { fd: i32, offset: i64, whence: i32, reply: Result<i64, E> }
 
-trait Kernel {
-    type Error;
-    spec fn fd(&self) -> i32;
-    spec fn calls(&self) -> Seq<Call<Self::Error>>;
-    spec fn errno_reads(&self) -> nat;
-    spec fn streamed(&self) -> Seq<u8>;
+struct SeekScope<E> {
+    fd: i32,
+    calls: Seq<Call<E>>,
+    errno_reads: nat,
+}
 
-    fn descriptor(&self) -> (fd: i32) ensures fd == self.fd();
+trait Kernel: Reader<Scope = SeekScope<<Self as Reader>::Error>> {
+    type Storage: Buffer<Self::Error>;
+
+    fn descriptor(&self) -> (fd: i32) ensures fd == self.scope().fd;
 
     fn lseek64(&mut self, fd: i32, offset: i64, whence: i32) -> (raw: i64)
-        requires fd == old(self).fd(),
+        requires fd == old(self).scope().fd,
         ensures
-            final(self).fd() == fd, final(self).errno_reads() == old(self).errno_reads(),
-            final(self).calls() == old(self).calls().push(Call {
-                fd, offset, whence, reply: final(self).calls().last().reply,
+            final(self).scope().fd == fd, final(self).scope().errno_reads == old(self).scope().errno_reads,
+            final(self).scope().calls == old(self).scope().calls.push(Call {
+                fd, offset, whence, reply: final(self).scope().calls.last().reply,
             }),
-            match final(self).calls().last().reply {
+            match final(self).scope().calls.last().reply {
                 Ok(at) => raw == at && at >= 0 && (whence == 0 && offset == 0 ==> at == 0),
                 Err(_) => raw == -1,
             };
 
     fn last_os_error(&mut self) -> (e: Self::Error)
-        requires old(self).calls().len() > 0, old(self).calls().last().reply is Err,
-        ensures final(self).fd() == old(self).fd(), final(self).calls() == old(self).calls(),
-            final(self).errno_reads() == old(self).errno_reads() + 1,
-            old(self).calls().last().reply == Err(e);
+        requires old(self).scope().calls.len() > 0, old(self).scope().calls.last().reply is Err,
+        ensures final(self).scope().fd == old(self).scope().fd, final(self).scope().calls == old(self).scope().calls,
+            final(self).scope().errno_reads == old(self).scope().errno_reads + 1,
+            old(self).scope().calls.last().reply == Err(e);
 
-    // The returning std stream loop supplies observed bytes. Allocation and
-    // the syscall-by-syscall construction of that prefix remain assumptions.
-    fn read_to_end_capped(&mut self, limit: u64, bytes: &mut Vec<u8>) -> (r: Result<usize, Self::Error>)
-        requires old(bytes)@.len() == 0,
-        ensures final(self).fd() == old(self).fd(), final(self).calls() == old(self).calls(),
-            final(self).streamed().len() <= limit,
-            r matches Ok(n) ==> final(bytes)@ == final(self).streamed() && final(bytes)@.len() == n;
+
 }
 
 spec fn sought<K: Kernel>(before: &K, after: &K, pos: SeekFrom, r: Result<u64, K::Error>) -> bool {
-    let reply = after.calls().last().reply;
-    &&& after.fd() == before.fd()
-    &&& after.calls() == before.calls().push(Call {
-        fd: before.fd(), offset: pos.offset(), whence: pos.whence(), reply,
+    let reply = after.scope().calls.last().reply;
+    &&& after.scope().fd == before.scope().fd
+    &&& after.scope().calls == before.scope().calls.push(Call {
+        fd: before.scope().fd, offset: pos.offset(), whence: pos.whence(), reply,
     })
     &&& match reply {
-        Ok(at) => at >= 0 && r == Ok(at as u64) && after.errno_reads() == before.errno_reads()
+        Ok(at) => at >= 0 && r == Ok(at as u64) && after.scope().errno_reads == before.scope().errno_reads
             && (pos == SeekFrom::Start(0) ==> at == 0),
-        Err(e) => r == Err(e) && after.errno_reads() == before.errno_reads() + 1,
+        Err(e) => r == Err(e) && after.scope().errno_reads == before.scope().errno_reads + 1,
     }
 }
 
@@ -118,9 +115,11 @@ impl<K: Kernel> File<K> {
     }
 
     fn capped(&mut self, limit: u64) -> (r: Result<Vec<u8>, K::Error>)
-        ensures final(self).inner.fd() == old(self).inner.fd(),
-            final(self).inner.calls() == old(self).inner.calls(),
-            r matches Ok(bytes) ==> bytes@ == final(self).inner.streamed() && bytes@.len() <= limit,
+        ensures final(self).inner.scope().fd == old(self).inner.scope().fd,
+            final(self).inner.scope().calls == old(self).inner.scope().calls,
+            terminal_read_error(old(self).inner.reads().len(), &final(self).inner) matches Some(e) ==> r == Err(e),
+            r matches Ok(bytes) ==> bytes@.len() <= limit &&
+                collected(final(self).inner.reads()) == collected(old(self).inner.reads()) + bytes@,
     {
         include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/response_read_capped.rs"))
     }
@@ -135,7 +134,7 @@ impl<K: Kernel> File<K> {
 
 impl<K: Kernel> ReadSource for File<K> {
     type Error = K::Error;
-    closed spec fn handle(&self) -> int { self.inner.fd() as int }
+    closed spec fn handle(&self) -> int { self.inner.scope().fd as int }
     closed spec fn state(&self) -> ReadState<K::Error> { self.observation@ }
 
     fn seek_end(&mut self) -> Result<u64, K::Error> {

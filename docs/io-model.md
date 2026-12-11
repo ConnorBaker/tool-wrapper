@@ -34,9 +34,18 @@ returns the current OS error from that attempt, including an interruption.
 The Rust seek branches and the conversion of the failed return are verified
 against the pinned source. They assume the descriptor still names the
 same open file description and the Linux seek and errno contracts hold.
-The capped-read wrapper returns the bytes appended by the successful
-stream read and forwards a failed read's error. The stream loop's
-construction of that prefix remains an assumption of this proof.
+The pinned standard-library `Take` limits both the stack probe and the
+borrowed-buffer read. Each call lowers the remaining allowance by exactly
+the bytes it receives. Exhausting the allowance prevents another underlying
+read. The pinned collector appends those bytes in their observed order,
+including bytes already received when an error stops collection. A terminal
+read error returns its original cause after that commit. On success the count is exactly the appended prefix length. The
+production response wrapper returns that prefix or forwards the error.
+This proof uses truthful per-call reads and the borrowed-buffer and Vec
+memory contracts. Linux fixtures distinguish retry of an interrupted
+buffered read and a terminal error after a successfully read prefix.
+[Source-linked capped collector](../proof/response_take.rs)
+[Pinned standard-library branches](../nix/response-stream.nix)
 [Source-linked read observations](../proof/response_input.rs)
 [Native trace](../nix/tests/response.py)
 
@@ -423,9 +432,8 @@ Before Rust initializes the process, the shim probes descriptors 0 through 2
 with `F_GETFD` and queries the SIGPIPE disposition. It retries interrupted
 queries. Other descriptor-query failures set the corresponding closed bit,
 and a failed signal-action query leaves the ignored bit clear. This describes
-what the shim records when Linux supplies an error. The pre-main hook's
-execution order and the actual fcntl and sigaction results are runtime
-assumptions. During restoration, success marks the slot close-on-exec and
+what the shim records when Linux supplies an error. During restoration,
+success marks the slot close-on-exec and
 `EBADF` confirms it is already absent. Any other errno aborts the hook
 before the next slot, the signal change or exec. Earlier flags stay set.
 They take effect when the kernel replaces the image and remain set if exec
@@ -435,21 +443,39 @@ returns an error. The hook makes one flag-setting attempt per selected slot.
 [Capture and bit encoding](../src/process/caller.rs)
 [Native hook](../src/process/invocation.rs)
 
-The pinned musl fixed-address entry passes Linux's initial stack pointer to
-C startup. Verus derives `argv` and `envp` from that address and the argument count. Libc
-prepares TLS and stack protection before running `_init` and the initializer
-array. The proof checks every initializer's address, function identity and
-relative order for any aligned and live array with an exact end address. If
-the linker retains the `save_invocation` pointer, its call precedes Rust's
-standard-descriptor and SIGPIPE setup. With equal real and effective user and
-group IDs and zero `AT_SECURE`, the capture sees inherited standard slots
-and SIGPIPE when libc and the preceding initializers preserve them. Other
-startup profiles can repair standard slots before capture. This step assumes
-Linux's initial stack and auxiliary values, the LP64 entry ABI, and valid
-loads and indirect calls. The packaged x86-64 image is a static PIE with an
-additional relocation stage before common libc startup. Its relocation and
-handoff to the checked sequence are separate obligations.
-[Static startup proof](../proof/musl_startup.rs) · [Pinned source](../nix/musl-startup.nix) · [Linux auxiliary values](https://man7.org/linux/man-pages/man3/getauxval.3.html)
+The packaged image enters the checked musl `_start`. On aarch64 it uses
+fixed linked coordinates. On x86-64 the static PIE first applies its
+relative relocations at the Linux load bias and forwards the original
+stack pointer through `__dls2`. Verus derives the relocation writes for
+an arbitrary table of relative records and the `argv` and `envp`
+addresses from the original stack address and argument count. Libc
+prepares TLS and stack protection before calling `_init` and visiting
+the linked initializer slots in ascending address order. Verus proves
+the call address, function identity and order for any valid aligned
+table. The retained `save_invocation` runs once before Rust's standard
+descriptor and SIGPIPE initialization.
+
+The release image check compares its loader metadata and every
+file-backed load byte to a symbol-bearing build. It checks the entry,
+the concrete CRT control and address operands, the loop instructions, and
+the unique binding of the registered slot to the capture function. The
+initializer targets come from the aarch64 mapped words or the x86-64
+ELF relative relocation addends. This bridge relies on Linux providing
+the specified mappings, stack and auxiliary vector, the LP64 calling
+conventions, and valid machine loads, stores and calls. It also relies
+on compiler conformance for source-to-machine translations outside the
+checked instruction fragments, including reading the auxiliary vector
+and dynamic tags, and semantic preservation when the startup runtime
+initializes TLS and stack protection. The load bias keeps each image
+address representable. Preceding initializers leave the array live and
+unchanged while startup returns to the caller of each initializer.
+
+With equal real and effective user and group IDs and zero `AT_SECURE`,
+the capture sees inherited standard slots and SIGPIPE when libc and the
+preceding initializers preserve them. Other startup profiles can repair
+standard slots before capture. The Linux fixture checks all sixteen
+combinations of these inherited slots and SIGPIPE for ordinary startup.
+[Static startup proof](../proof/musl_startup.rs) · [Pinned source](../nix/musl-startup.nix) · [Linked-image check](../nix/tests/linked-startup.rs) · [Native startup fixture](../nix/tests/startup_hooks.py) · [Linux auxiliary values](https://man7.org/linux/man-pages/man3/getauxval.3.html)
 
 For the packaged shim, Rust copies the ordered Unix argument bytes until
 `argc` or the first null pointer. The kernel-provided array is valid and has
@@ -457,7 +483,15 @@ one NUL-terminated string per argument, including strings of length zero.
 The proof keeps the pointer and C string validity as primitive contracts.
 The reported installed executable is an absolute path in a stable installation.
 Its adjacent vendor path takes musl's direct `execve` branch, which passes the
-configured argv and inherited environment to the kernel. The successful-state
+configured argv and inherited environment to the kernel. The shared builder's
+native constructor, argument replacement and append maintain an array of live
+C strings with one null terminator. Replacing the first word leaves the program
+pathname intact. An empty first word occupies a slot. The builder registers
+the captured caller state only when a standard slot or ignored SIGPIPE needs
+restoration. The pinned exec loop consumes those captures in order and stops
+at the first error. [Command representation](../proof/command_runtime.rs)
+
+The successful-state
 law assumes ordinary non-secure startup and a nonprivileged vendor image.
 Secure libc startup can populate absent standard slots before the capture.
 Rust and libc startup can abort if they cannot establish their runtime state.
@@ -508,6 +542,21 @@ including the terminating signal range. Its public exit-status harness additiona
 | `sigwaitinfo` returns `SIGCHLD` | No signal to forward. The loop polls the child again. A `SIGCHLD` notification alone supplies neither the child's identity nor its exit status. |
 | `sigwaitinfo` returns a watched signal | The watched signal table classifies job-control stops, continue, terminal interrupts and other deliveries. The shared-group loop skips forwarding kernel-originated `INT`, `QUIT`, `TSTP`, `TTIN` and `TTOU`. Kernel-originated `HUP` and `CONT` can target the session leader alone and are forwarded even if the child may also have received them. |
 | Sending a forwarded signal returns | The native adapter attempts one `kill(child_pid, signal)` for the child or one `kill(-child_pid, signal)` for its group. A group address that would encode the Linux broadcast sentinel `-1` is skipped. The adapter keeps the attempt independent of the supervision result by discarding the send result. |
+
+The source-linked wait proof checks the actual poll adapter and pinned
+rustix against the positive owned PID, all three flags, a fresh status slot
+and null `rusage`. A zero return leaves the slot unread. A positive return
+supplies the matching PID and exact status word. Each negative return
+supplies its original errno. Only `EINTR` retries, and every attempt keeps
+the same PID and flags. Under exclusive reaping, a successful kernel wait
+sample at or after the child's waitability point reports its exact terminal
+word. A nonterminal sample precedes that point. This gives the verified loop
+its timing premise through any finite interrupt sequence. Linux supplies
+the wait sample and status initialization. Scheduling supplies eventual
+return and the position advance.
+[Wait refinement](../proof/native_wait.rs) · [Pinned source](../nix/native-wait.nix) ·
+[Linux wait](https://man7.org/linux/man-pages/man2/waitpid.2.html) ·
+[Linux waitable child selection](https://codebrowser.dev/linux/linux/kernel/exit.c.html#1447)
 
 The Linux wait fixture traces the actual `wait4` calls behind rustix
 `waitpid`. The vendor reports its own PID. From an injected first `EINTR`

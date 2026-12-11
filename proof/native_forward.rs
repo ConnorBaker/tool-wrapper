@@ -21,7 +21,7 @@ verus! {
 
     spec fn signed(register: usize) -> i32 { #[verifier::truncate] (register as i32) }
 
-    spec fn signed_error(bits: u16) -> i16 { #[verifier::truncate] (bits as i16) }
+    pub(super) open spec fn signed_error(bits: u16) -> i16 { #[verifier::truncate] (bits as i16) }
 
     spec fn valid_reply(raw: i64) -> bool { -4095 <= raw <= 0 }
 
@@ -59,7 +59,7 @@ verus! {
 }
 
 #[verus_spec(r => requires 0 < id <= i32::MAX, ensures r as int == id as int,)]
-fn pid_from_child(id: u32) -> i32 {
+pub(super) fn pid_from_child(id: u32) -> i32 {
     include!(concat!(env!("RUSTIX_FORWARD"), "/child.rs"))
 }
 
@@ -92,7 +92,7 @@ fn signal_register(signal: i32) -> usize {
 }
 
 #[verus_spec(r => requires -4095 <= raw < 0, ensures signed_error(r) as i64 == raw,)]
-fn error_bits(raw: i64) -> u16 {
+pub(super) fn error_bits(raw: i64) -> u16 {
     let r = include!(concat!(env!("RUSTIX_FORWARD"), "/error_bits.rs"));
     proof! {
         assert(-4095 <= raw < 0 ==> signed_error(raw as usize as u16) as i64 == raw)
@@ -102,7 +102,7 @@ fn error_bits(raw: i64) -> u16 {
 }
 
 #[verus_spec(r => requires -4095 <= signed_error(raw) < 0, ensures r as int == -signed_error(raw),)]
-fn errno(raw: u16) -> i32 {
+pub(super) fn errno(raw: u16) -> i32 {
     include!(concat!(env!("RUSTIX_FORWARD"), "/errno.rs"))
 }
 

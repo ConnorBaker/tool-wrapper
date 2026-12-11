@@ -274,19 +274,23 @@ impl<C, R: wire::ImageData, D, A> wire::ImageData for FileImage<'_, C, R, D, A> 
 
 // Compose the effects of successful loads and the optional last failure.
 spec fn loaded<D: exact::Reader, A: exact::Allocator>(
-    origin: (D,A), current: (D,A), loads: Seq<Request>, error: Option<ReadFailure>,
+    origin: (D,A), current: (D,A), blocks: Seq<cache::Retained>, failed: Terminal,
 ) -> bool
-    decreases loads.len(),
+    decreases blocks.len(), if failed matches Some((_,Some(_))) { 1int } else { 0int },
 {
-    if loads.len() == 0 {
-        origin == current && error is None
+    if let Some((request,Some(error))) = failed {
+        exists|prior: (D,A)| loaded(origin,prior,blocks,None) &&
+            #[trigger] exact::exact_effect(prior,current,request,Err(error))
+    } else if blocks.len() == 0 {
+        origin == current
     } else {
-        exists|prior: (D,A)| loaded(origin,prior,loads.drop_last(),None) &&
-            #[trigger] exact::exact_effect(prior,current,loads.last(),error)
+        let block = blocks.last();
+        exists|prior: (D,A)| loaded(origin,prior,blocks.drop_last(),None) &&
+            #[trigger] exact::exact_effect(prior,current,cache::interval(block),Ok(block.1))
     }
 }
 
-impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator> Slices<'a> for FileImage<'a,C,R,D,A> {
+impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Placement>> Slices<'a> for FileImage<'a,C,R,D,A> {
     type State = FileState<D,A>;
 
     closed spec fn ready(self, state: &Self::State) -> bool {
@@ -304,7 +308,7 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator> Slices<'a> for Fi
         &&& loads.len() <= cache::SLOTS
         &&& cache.keys() == history::retained(self.image().len(),state.calls@,state.terminal() is Some)
         &&& state.terminal() is Some ==> history::may_fail(self.image().len(),state.calls@)
-        &&& loaded(self.origin@,state.io,loads,state.error@)
+        &&& loaded(self.origin@,state.io,cache.blocks,state.terminal())
     }
     closed spec fn borrowed(self, state: &Self::State, at:u64, n:u64, address:Option<int>) -> bool {
         cache::retained::<C>(state.cache@@,at,n,address)
@@ -320,8 +324,7 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator> Slices<'a> for Fi
         let load = |io: &mut (D,A), p: u64, count: u64| -> (r: Result<Vec<u8>,ReadFailure>)
             requires exact::compatible(old(io).0,old(io).1), p + count <= u64::MAX,
                 p + count <= old(io).0.image().len(),
-            ensures exact::exact_effect(*old(io),*final(io),(p,count),exact::failure(r)),
-                r matches Ok(bytes) ==> bytes@ == old(io).0.image().subrange(p as int,p+count),
+            ensures exact::exact_effect(*old(io),*final(io),(p,count),r),
         { exact::read_file(&mut io.0,&mut io.1,p,count) };
         let mut pending = None;
         let reply = cache::bytes_at(
@@ -331,21 +334,29 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator> Slices<'a> for Fi
         let ghost next_kept = state.cache@@.keys();
         state.calls = Ghost(calls);
         state.error = Ghost(pending);
-        let ghost next_loads = history::load_requests(next_kept,state.terminal());
+        let ghost blocks = state.cache@@.blocks;
+        let ghost terminal = state.terminal();
         proof {
             assert(calls.drop_last() =~= before.calls@);
             assert(next_kept == history::retained(self.image().len(),calls,pending is Some || exhausted));
             assert(state.terminal() is Some <==> pending is Some || exhausted);
             if miss && !exhausted {
-                assert(next_loads =~= kept.push((at,n)));
-                assert(next_loads.drop_last() =~= kept);
-                assert(loaded(self.origin@,before.io,kept,None));
-                assert(exact::exact_effect(before.io,state.io,next_loads.last(),pending));
-                assert(loaded(self.origin@,state.io,next_loads,pending));
+                assert(loaded(self.origin@,before.io,before.cache@@.blocks,None));
                 if pending.is_none() {
+                    assert(terminal is None);
+                    assert(blocks.drop_last() =~= before.cache@@.blocks);
+                    assert(cache::interval(blocks.last()) == (at,n));
+                    assert(exact::exact_effect(before.io,state.io,(at,n),Ok(blocks.last().1)));
+                    assert(loaded(self.origin@,state.io,blocks,None));
                     history::cold_key(kept,at,n);
                     assert(next_kept =~= kept.push((at,n)));
+                    broadcast use vstd::seq_lib::lemma_seq_contains_after_push;
                     assert(next_kept.to_set() =~= kept.to_set().insert((at,n)));
+                } else {
+                    assert(terminal == Some(((at,n),pending)));
+                    assert(blocks == before.cache@@.blocks);
+                    assert(exact::exact_effect(before.io,state.io,(at,n),Err(pending.unwrap())));
+                    assert(loaded(self.origin@,state.io,blocks,terminal));
                 }
             }
             assert(pending.is_some() ==> miss && !exhausted);
@@ -382,7 +393,7 @@ impl<'a,C,R: Image<'a>,D,A> Image<'a> for FileImage<'a,C,R,D,A> {
 
 
 // Full storage cannot reject one of the five windows in the admission prefix.
-proof fn no_exhaustion<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator>(
+proof fn no_exhaustion<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Placement>>(
     source: &WireTables<FileImage<'a,C,R,D,A>>, state: &FileState<D,A>,
 )
     requires source.data.ready(state), wire::trace_law(source,state.calls(),state.terminal()),
@@ -406,7 +417,7 @@ proof fn no_exhaustion<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator>
 }
 
 // Interpret the actual admitted tables before the editor starts its payload effects.
-fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator,
+fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator<Placement = C::Placement>,
     E: sections::Edits<Error = Error>>(
     data: FileImage<'a, C, R, D, A>, state: &mut FileState<D, A>, io: &mut E, name: &[u8],
     visit: &mut Ghost<Option<table_driver::PolicyVisit>>,

@@ -106,5 +106,33 @@ def check(directory, wrapper, ar):
         failed_response(result, events, descriptor, diagnostic)
 
 
+    # A longer child supplies bytes in both the stack probe and the backing
+    # vector. Fault the second read after the first prefix has been consumed.
+    (directory / "operation").write_bytes(b"crU\n" + b" " * 100)
+    result, events = traced()
+    result.check_returncode()
+    assert archive.read_bytes() == expected
+    reads = [line for line in events if line.startswith("read(")]
+    (probe_number, probe), (buffered_number, buffered), *_ = [
+        (number, line) for number, line in enumerate(reads, 1) if child in line
+    ]
+    assert probe_number < buffered_number, events
+    assert all(int(line.rsplit("=", 1)[1]) > 0 for line in (probe, buffered)), events
+
+    result, events = traced(f"read:error=EINTR:when={buffered_number}")
+    result.check_returncode()
+    assert archive.read_bytes() == expected
+    _, interrupted, retried, *_ = [line for line in events if line.startswith("read(") and child in line]
+    assert "= -1 EINTR " in interrupted and interrupted.endswith("(INJECTED)"), events
+    assert interrupted.split(",", 1)[0] == retried.split(",", 1)[0], events
+
+    result, events = traced(f"read:error=EIO:when={buffered_number}")
+    completed_probe, failure = [line for line in events if line.startswith("read(") and child in line]
+    assert int(completed_probe.rsplit("=", 1)[1]) > 0, events
+    assert "= -1 EIO " in failure and failure.endswith("(INJECTED)"), events
+    descriptor = failure.split(",", 1)[0].removeprefix("read(")
+    failed_response(result, events, descriptor, f"(os error {errno.EIO})".encode())
+
+
 with tempfile.TemporaryDirectory() as scratch:
     check(Path(scratch), *sys.argv[1:])

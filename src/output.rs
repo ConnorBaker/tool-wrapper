@@ -226,7 +226,7 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
     }
 
     fn edit(&mut self, file: &File, size: u64, edit: Editor) -> io::Result<io::Result<()>> {
-        Ok(edit(&mut Artifact::checked_file(file, size)?))
+        Artifact::edit_checked(file, size, edit)
     }
 
     fn sync(&mut self, file: &File) -> io::Result<()> {

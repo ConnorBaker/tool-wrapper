@@ -126,7 +126,6 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> index::TableIo for Archive<R> {
 }
 
 impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
-    type Seen = HashSet<[u8; 16]>;
     type Object<'a> = ArchiveFile<'a, Snapshot<'a>>;
 
     fn parse<'a>(
@@ -142,16 +141,8 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
         .ok()
     }
 
-    fn empty(&self) -> Self::Seen {
-        HashSet::new()
-    }
-
-    fn reserve_key(&self, seen: &mut Self::Seen) -> io::Result<()> {
+    fn reserve_key(&self, seen: &mut HashSet<[u8; 16]>) -> io::Result<()> {
         seen.try_reserve(1).map_err(io::Error::other)
-    }
-
-    fn insert(&self, seen: &mut Self::Seen, field: [u8; 16]) -> bool {
-        seen.insert(field)
     }
 
     fn read_header(&mut self, offset: u64) -> io::Result<header::Raw> {
@@ -170,12 +161,6 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
 impl<'a> thin::Members for ArchiveFile<'a, Snapshot<'a>> {
     fn candidate(&self, offset: u64) -> Option<&[u8]> {
         thin::external_name!(self, offset)
-    }
-}
-
-impl<F: FnMut(&[u8])> thin::Visitor for F {
-    fn visit(&mut self, path: &[u8]) {
-        self(path);
     }
 }
 
@@ -224,7 +209,12 @@ impl<'a> ReadRef<'a> for Snapshot<'a> {
 #[test]
 fn thin_paths_distinguish_raw_fields_and_validate_layout_before_callbacks() {
     let mut image = THIN_MAGIC.to_vec();
-    for raw in [b"same".as_slice(), b"same/", b"same", b"later/"] {
+    for raw in [
+        b"abcdefghijklmno".as_slice(),
+        b"abcdefghijklmno/",
+        b"abcdefghijklmno",
+        b"later/",
+    ] {
         let mut bytes = [b' '; header::LENGTH];
         bytes[..raw.len()].copy_from_slice(raw);
         bytes[48] = b'0';
@@ -234,7 +224,10 @@ fn thin_paths_distinguish_raw_fields_and_validate_layout_before_callbacks() {
     let complete = image.len();
     image.push(0);
     for (size, expected) in [
-        (complete, &["same", "same", "later"][..]),
+        (
+            complete,
+            &["abcdefghijklmno", "abcdefghijklmno", "later"][..],
+        ),
         (image.len(), &[]),
     ] {
         let mut archive = Archive::open(size as u64, |at, into: &mut [u8]| {
