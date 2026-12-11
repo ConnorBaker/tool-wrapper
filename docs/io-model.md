@@ -879,6 +879,13 @@ staging owner precedes dropping the uncalled editor. The original
 supervision report determines whether publication is attempted. The
 publication branch begins in the physical state at completion entry,
 with its previous native observations and descriptor samples intact.
+For a returning native command, the initial publication view carries
+the state after destruction of the supervisor's retained command.
+The command's descriptor map and publication's sampled slots are views
+of the Linux descriptor table. At this cut the projection from the slots
+yields the table in the command's release receipt. Signal restoration
+and the child's wait evidence travel in the original report,
+independently of this ownership cut.
 Both branches report the close of the retained staging owner separately
 from the producer or publication outcome. The caller's editor
 destructor can observe the filesystem after the attempted removal and make

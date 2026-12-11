@@ -248,10 +248,10 @@ verus! {
         }
     }
 
-    pub(super) open spec fn after_supervision<P:PublicationPath,D,C,H,E>(
-        reserved:Reserved<P,D>, editor:C, report:producer::RunResult<E>,
+    pub(super) open spec fn after_supervision<P:PublicationPath,D,C,H,E,W>(
+        reserved:Reserved<P,D>, editor:C, report:producer::RunResult<W>,
         log:Seq<publication::Event<P,H,C,E>>,
-        outcome:Result<PublishOutcome<producer::RunResult<E>>,PublicationError<E>>,
+        outcome:Result<PublishOutcome<producer::RunResult<W>>,PublicationError<E>>,
     ) -> bool {
         if report.result() == Ok(Outcome::Exited(WaitStatus(0))) {
             match outcome {

@@ -30,7 +30,7 @@ verus! {
 struct Pending<P>(reservation::Reserved<P,TempDir>);
 
 type Returned<E> = Result<(),PublicationError<E>>;
-type RunResult<E> = PublicationReport<PublishOutcome<producer::RunResult<E>>,E>;
+type RunResult<E,W=E> = PublicationReport<PublishOutcome<producer::RunResult<W>>,E>;
 
 type Retirement<I> = (I,Result<(),Error>,Ghost<NativeCleanup<I>>);
 
@@ -203,19 +203,20 @@ fn retire_capture<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I
 #[verifier::reject_recursive_types(I)]
 #[verifier::reject_recursive_types(P)]
 #[verifier::reject_recursive_types(C)]
-struct StageEffects<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S> {
-    stage: Ghost<completion::CompletionState<Captured<I,P,C>,Error>>,
+#[verifier::reject_recursive_types(W)]
+struct StageEffects<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S,W> {
+    stage: Ghost<completion::CompletionState<Captured<I,P,C>,W>>,
     scratch: core::marker::PhantomData<S>,
 }
 
-impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S>
-    completion::Resources<Captured<I,P,C>> for StageEffects<I,P,C,S>
+impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S,W>
+    completion::Resources<Captured<I,P,C>> for StageEffects<I,P,C,S,W>
 {
     type Scratch = Option<S>;
-    type Error = Error;
+    type Error = W;
     type Discarded = StageRetirement<I,P,C>;
 
-    closed spec fn state(&self) -> completion::CompletionState<Captured<I,P,C>,Error> {
+    closed spec fn state(&self) -> completion::CompletionState<Captured<I,P,C>,W> {
         self.stage@
     }
 
@@ -241,9 +242,9 @@ impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S>
     }
 }
 
-fn finish_stage<I,P,C,S>(
-    report:producer::RunResult<Error>, captured:Captured<I,P,C>,
-) -> (r:Result<Captured<I,P,C>,(producer::RunResult<Error>,StageRetirement<I,P,C>)>)
+fn finish_stage<I,P,C,S,W>(
+    report:producer::RunResult<W>, captured:Captured<I,P,C>,
+) -> (r:Result<Captured<I,P,C>,(producer::RunResult<W>,StageRetirement<I,P,C>)>)
     where I:NativeIo+Branch+PathStatus, P:NativePath, C:DiscardEditor<Io=I>,
     ensures if report.result() == Ok(crate::child::Outcome::Exited(crate::child::WaitStatus(0))) {
         r == Ok(captured)
@@ -257,9 +258,9 @@ fn finish_stage<I,P,C,S>(
 
 type CompletedStage<I,P,C> = (Native<I,P,C>,I,NativeCleanup<I>);
 
-spec fn staged_completion<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>>(
-    report:producer::RunResult<Error>, callback:&Captured<I,P,C>,
-    result:RunResult<Error>, after:&I, evidence:CompletedStage<I,P,C>,
+spec fn staged_completion<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,W>(
+    report:producer::RunResult<W>, callback:&Captured<I,P,C>,
+    result:RunResult<Error,W>, after:&I, evidence:CompletedStage<I,P,C>,
 ) -> bool {
     let reserved = callback.pending.0;
     let (closed, cleaned_actor, removal) = evidence;
@@ -277,15 +278,15 @@ spec fn staged_completion<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEdi
     }
 }
 
-fn finish_observed_stage<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>>(
-    report:producer::RunResult<Error>, callback:Captured<I,P,C>,
-) -> (r:(RunResult<Error>,I,Ghost<CompletedStage<I,P,C>>))
+fn finish_observed_stage<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,W>(
+    report:producer::RunResult<W>, callback:Captured<I,P,C>,
+) -> (r:(RunResult<Error,W>,I,Ghost<CompletedStage<I,P,C>>))
     requires callback.native.active(), callback.native.events().len() == 0,
         can_close_after_publication(&callback.pending,&callback.native,callback.edit),
     ensures staged_completion(report,&callback,r.0,&r.1,r.2@),
 {
     proof { use_type_invariant(&callback); }
-    let (outcome,cleanup,actor,evidence) = match finish_stage::<I,P,C,()>(report,callback) {
+    let (outcome,cleanup,actor,evidence) = match finish_stage::<I,P,C,(),W>(report,callback) {
         Err((denial,retired)) => {
             let reply = retired.reply;
             let (outcome,cleanup) = { let report = denial; pinned!("producer-rejected.rs") };

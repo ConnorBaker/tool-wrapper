@@ -317,11 +317,16 @@ publication starts with the same native syscall prefix and sampled slot
 tables, and the exact retained owner closes after publication descriptors
 retire. Cleanup status comes from that close in both branches. The producer
 projection depends on the actor and report supplied at completion entry
-and the caller's editor contract. Joining that entry to native supervision,
-reservation, and command construction, including a returning builder error,
-remains open. Replacing the declined producer report with an invalid-path
+and the caller's editor contract. The native parent proof now passes its
+returned actor directly into the initial publication view. The projection
+from that view's physical slots yields the descriptor table after command
+destruction, and the original report keeps the recorded signal restoration.
+The reservation and command builder still need to supply the retained owner
+and establish the cleanup conditions at that cut, including for a returning
+builder error. Replacing the declined producer report with an invalid-path
 error fails the native completion theorem and the reservation result law
 after authenticating the changed shipping source. [Same-actor cleanup](../proof/public_publication.rs)
+· [Native supervision return](../proof/native_parent.rs)
 · [Exact lookup and drop](../proof/native_reservation.rs)
 Inverting the source-extracted destructor's cleanup flag fails the
 independent enabled and disabled cleanup obligations.

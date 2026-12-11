@@ -18,6 +18,8 @@ use crate::{
 };
 use crate::{fork_mask, native_group, native_signals};
 #[cfg(pinned_response)]
+use crate::publication::Publication;
+#[cfg(pinned_response)]
 use supervised_command::{Child, Effect, HookBatch};
 
 verus! {
@@ -601,6 +603,38 @@ pub(crate) fn run_command<T,K,S,P,const MUSL:bool>(
     let (after,callbacks) = command_drop::release(parent.pipes.kernel,command);
     let receipt = Ghost(ParentRelease { command:owned, stage, inherited, restored, before, callbacks:callbacks@, after:after.table() });
     (report,receipt,after)
+}
+
+
+#[cfg(pinned_response)]
+fn release_to_publication<T,K,S,P,V,C,const MUSL:bool>(
+    terminal:T, actor:K, command:Command,
+    signals:&mut native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>, process:&mut P,
+    target:crate::native_fcntl::Target,
+) -> (r:(Report<Error>,crate::native_publication_io::Native<K,V,C>,
+    Ghost<ParentRelease<native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>>>))
+    where T:native_group::Linux, K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo,
+        S:crate::raw_sigaction::Kernel, P:ProcessId,
+        V:crate::native_publication_io::NativePath, C:crate::native_publication_io::Editor<Io=K>,
+    requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+        files::captured_bindings(command.captures(),actor.table()),
+        (target is Musl) == MUSL,
+        forall|state:K| #[trigger] state.table() ==
+            crate::native_directory::descriptors(crate::native_commit::current_slots(&state)),
+    ensures
+        r.2@.command.identity@ == command.identity@,
+        crate::native_directory::descriptors(crate::native_commit::current_slots(&r.1.actor())) == r.2@.after,
+        r.1.events().len() == 0, r.1.active(), r.1.libc_target() == target,
+        r.1.scope() == crate::native_publication_io::Native::<K,V,C>::start_scope(&r.1.actor(),target),
+        crate::launch::signal_reported(r.2@.stage,&r.2@.restored,r.0),
+{
+    use crate::native_commit::Abi;
+    use crate::native_fcntl::Target;
+    use crate::native_publication_io::Native;
+    let arch = match target.architecture() { Abi::Arm => Architecture::Aarch64, Abi::X86 => Architecture::X86_64 };
+    let libc = match target { Target::Gnu(_) => Libc::Gnu, Target::Musl(_) => Libc::Musl };
+    let (report,receipt,actor) = run_command(terminal,actor,command,None,signals,process,arch,libc);
+    (report,Native::new(actor,target),receipt)
 }
 
 }
