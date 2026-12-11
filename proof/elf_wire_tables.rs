@@ -7,7 +7,7 @@ use crate::{
     file_bytes::located,
     metadata_cache::{Slice, history::ReadFailure},
     table_driver::{
-        self, Declared, Observation, Request, RowKind, Source, Terminal, Trace, map_ok,
+        self, Declared, Observation, Request, RowKind, Source, TableValues, Terminal, Trace, map_ok,
     },
 };
 use vstd::bytes::{spec_u32_from_le_bytes, spec_u64_from_le_bytes};
@@ -585,7 +585,7 @@ pub(super) proof fn prove_from_image<'a, R: Slices<'a>>(data: R, header: Header,
         shape.file_size == data.size(), shape.program_stride == header.e_phentsize,
         64 <= data.size(), data.size() == data.image().len(),
         table_driver::inspection(&WireTables { header, data },shape,seq![(0u64,64u64)]).0 == Ok(table_driver::table_values(*t)),
-    ensures from_image(data.image(), header, data, *t),
+    ensures from_image(header, data, table_driver::table_values(*t)),
 {
     let count = header.section_table(data).0->Some_0->Some_0;
     let section = data.image().subrange(header.e_shoff as int,header.e_shoff + 64 * count);
@@ -601,23 +601,27 @@ pub(super) proof fn prove_from_image<'a, R: Slices<'a>>(data: R, header: Header,
     }
 }
 
-pub(super) closed spec fn from_image<'a, R: Slices<'a>>(image: Seq<u8>, header: Header, data: R, t: Tables<'a, WireRow>) -> bool {
-    let (offset, len) = t.headers.section_headers;
+pub(super) closed spec fn from_image<R: ImageData>(header: Header, data: R, t: TableValues<WireRow>) -> bool {
+    let (headers, rows, names) = t;
+    let (offset, len) = headers.section_headers;
     let index = header.name_index(data)->Some_0 as int;
-    let (at, size) = elf_wire_rows::file_range(t.rows@[index].0@)->Some_0;
-    &&& offset == header.e_shoff && len == 64 * t.rows.len() && offset + len <= image.len()
+    let (at, size) = elf_wire_rows::file_range(rows[index].0@)->Some_0;
+    let image = data.image();
+    &&& offset == header.e_shoff && len == 64 * rows.len() && offset + len <= image.len()
     &&& header.program_count(data) matches Some(n) &&
         (header.e_phoff == 0) == (n == 0) &&
         (n != 0 ==> header.e_phentsize == 56) &&
-        t.headers.program_headers == (header.e_phoff, (56 * n as u64) as u64) &&
+        headers.program_headers == (header.e_phoff, (56 * n as u64) as u64) &&
         header.e_phoff + 56 * n <= image.len()
-    &&& forall|i: int| 0 <= i < t.rows.len() ==>
-        (#[trigger] t.rows@[i]).0@ == elf_wire_rows::row_at(image, offset, i)
-    &&& 0 < index < t.rows.len() && t.names.len() == size && located(image, at as int, t.names@)
+    &&& forall|i: int| 0 <= i < rows.len() ==>
+        (#[trigger] rows[i]).0@ == elf_wire_rows::row_at(image, offset, i)
+    &&& header.name_index(data) is Some && 0 < index < rows.len()
+    &&& names.len() == size && located(image, at as int, names)
 }
 
 proof fn admitted_name<'a, R: Slices<'a>>(image: Seq<u8>, header: Header, data: R, t: Tables<'a, WireRow>, i: int)
-    requires from_image(image, header, data, t), 0 <= i < t.rows.len(),
+    requires image == data.image(), from_image(header, data, table_driver::table_values(t)),
+        0 <= i < t.rows.len(),
     ensures ({
         let index = header.name_index(data)->Some_0 as int;
         let table_at = elf_wire_rows::file_range(t.rows@[index].0@)->Some_0.0;

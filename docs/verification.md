@@ -1987,8 +1987,11 @@ length for the typed prefix and the remaining byte slice.
 
 The descriptor image and version policy determine the ordered requests if
 physical reads succeed. Verus checks that every actual run follows this
-sequence through its first structural rejection or actual failed miss. If
-it fails on a load, the last logical request has the last physical load's
+sequence through its first structural rejection or actual failed miss.
+The public theorem ties that observation to the starting image and policy.
+Successful tables carry their independent image locations, and the retained
+physical checkpoints come from the same logical prefix. If the editor fails
+on a load, the last logical request has the last physical load's
 coordinates and the returned error has that load's original cause. Section
 zero can fail before the containing section table is requested. The Linux
 fixtures check this case with injected failures on overlapping layouts. The
@@ -3291,13 +3294,19 @@ harnesses and reached all 72 named covers on each architecture.
   disjointness premise admits a one-byte overlap where a later callback
   sees the earlier edit. Selection and callback input are
   relative to the original image. Editing the name table itself can change
-  what a second call selects or make it reject the file. The open wire-level
-  obligation includes an admission and error theorem for the file-backed
-  adapter. Kani checks the pinned reader's direct and extended numbering
+  what a second call selects or make it reject the file. The file-backed
+  admission theorem follows the pinned reader's observations of the initial
+  descriptor image and the supplied version policy. Success locates the
+  admitted tables in that image. A returning metadata error reaches the
+  caller unchanged, before any payload callback or write. The theorem
+  assumes stable descriptor bytes and flags, valid typed reborrows, and
+  the specified returning allocation and Linux syscall effects. Kani
+  checks the pinned reader's direct and extended numbering
   across all wire field values and logical file offsets. The name lookup
   delegates its exact window to a verified first-NUL reader. The verified
   editor operates on the resulting decoded observations.
-  [ELF checks](../proof/object_elf.rs) · [Callback proof](../proof/elf_callbacks.rs)
+  [Admission theorem](../proof/elf_wire_admission.rs) · [ELF checks](../proof/object_elf.rs)
+  · [Callback proof](../proof/elf_callbacks.rs)
   · [Editor contract](../src/artifact/sections.rs)
 
   The pinned reader checks the ELF identification version. The editor accepts

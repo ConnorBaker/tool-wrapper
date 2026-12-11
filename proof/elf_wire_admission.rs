@@ -569,6 +569,14 @@ proof fn no_exhaustion<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<
     }
 }
 
+spec fn admitted_tables<'a,R:Image<'a>>(data:R, tables:TableValues<WireRow>) -> bool {
+    let h = candidate(data);
+    let v = h.version.version;
+    &&& data.size() >= 64 && supported(h.ident)
+    &&& (v == 1 || v > 1 && data.accepts(h.version))
+    &&& wire::from_image(h.header,data,tables)
+}
+
 // Interpret the actual admitted tables before the editor starts its payload effects.
 fn admit_image<'a,R:Image<'a>>(data:R, state:&mut R::State, visit:&mut Ghost<Option<PolicyVisit>>)
     -> (metadata:Result<Tables<'a,WireRow>,Error>)
@@ -581,13 +589,7 @@ fn admit_image<'a,R:Image<'a>>(data:R, state:&mut R::State, visit:&mut Ghost<Opt
         final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls(),final(state).terminal()),
         data.ready(final(state)),
         wire::trace_law(&candidate(data).project(data).source,final(state).calls(),final(state).terminal()),
-        metadata matches Ok(t) ==> ({
-            let h = candidate(data).project(data);
-            let v = h.version.version;
-            &&& data.size() >= 64 && supported(candidate(data).ident)
-            &&& (v == 1 || v > 1 && data.accepts(h.version))
-            &&& wire::from_image(data.image(),h.source.header,data,t)
-        }),
+        metadata matches Ok(t) ==> admitted_tables(data,table_driver::table_values(t)),
 {
     let tables = native!("admit");
     proof {
@@ -629,7 +631,6 @@ struct MetadataRun<K:Kernel,A> {
     requests: Seq<Request>,
     terminal: Terminal,
     version: Option<PolicyVisit>,
-    expected: table_driver::Observation<TableValues<WireRow>,Error>,
     observed: Result<TableValues<WireRow>,Error>,
     planned: Result<Seq<(u64,u64)>,Error>,
 }
@@ -809,16 +810,33 @@ spec fn version_visit<P:Versions>(image:Seq<u8>, policy:P, calls:Seq<Request>, t
     } else { None }
 }
 
-spec fn metadata_run<K:Kernel,A:exact::Allocator>(run:MetadataRun<K,A>) -> bool {
+// The reader witness is tied to the starting descriptor image and the
+// actual version policy. Its live cache slots need not escape admission.
+spec fn metadata_run<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,K:Kernel,A:exact::Allocator,P:Versions>(
+    run:MetadataRun<K,A>, policy:P,
+) -> bool {
+    let keys = run.retained.map_values(|p:cache::Retained| cache::interval(p));
     &&& run.after.0.descriptor_frame() == run.before.0.descriptor_frame()
+    &&& run.after.0.descriptor() == run.before.0.descriptor()
+    &&& keys == history::retained(run.before.0.image().len(),run.requests,run.terminal is Some)
     &&& run.after.0.image() == run.before.0.image()
     &&& loaded(run.before,run.after,run.retained,run.terminal)
-    &&& table_driver::refines(run.expected,run.observed,run.requests,run.terminal,|e| wire::read_failure(e))
+    &&& exists|data:FileImage<'a,C,V,Scoped<K>,A,P>|
+        data.origin@ == run.before && data.size() == run.before.0.image().len() && data.policy == policy
+        && #[trigger] observed_tables(data,run)
     &&& !(run.terminal matches Some((_,None)))
     &&& run.terminal matches Some((_,Some(e))) ==> run.planned == Err(Error::Io(e))
     &&& run.observed matches Err(e) ==> run.planned == Err(e)
-    &&& history::load_requests(run.retained.map_values(|p:cache::Retained| cache::interval(p)),
-        run.terminal).len() <= cache::SLOTS
+    &&& history::load_requests(keys,run.terminal).len() <= cache::SLOTS
+}
+
+spec fn observed_tables<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,K:Kernel,A:exact::Allocator,P:Versions>(
+    data:FileImage<'a,C,V,Scoped<K>,A,P>, run:MetadataRun<K,A>,
+) -> bool {
+    let expected = table_driver::admission(Initial { data }).0;
+    &&& table_driver::refines(expected,run.observed,run.requests,run.terminal,|e| wire::read_failure(e))
+    &&& run.version == table_driver::policy_visit(Initial { data },run.requests,run.terminal)
+    &&& run.observed matches Ok(t) ==> admitted_tables(data,t)
 }
 
 fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<'a>,K:Kernel,A:exact::Allocator,
@@ -837,10 +855,10 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<
         final(io).entry@.0 == old(io).entry@.0,
         if old(io).file_ready() {
             &&& final(io).file_ready()
-            &&& final(io).entry@.1 matches Some(Metadata::File(run)) && metadata_run(run)
+            &&& final(io).entry@.1 matches Some(Metadata::File(run))
+            && metadata_run::<C,V,K,A,P>(run,accept_additional_version)
             && run.before == (Scoped(old(io).current().file.kernel),old(io).current().file.allocator)
             && run.after == (Scoped(final(io).current().file.kernel),final(io).current().file.allocator)
-            && run.version == version_visit(old(io).image(),accept_additional_version,run.requests,run.terminal)
             && editor::meaning(plan) == run.planned
         } else {
             &&& final(io).output == old(io).output
@@ -896,7 +914,6 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<
     let mut version = Ghost(None);
     let tables = admit_image(data,&mut state,&mut version);
     proof { no_exhaustion(&candidate(data).project(data).source,&state); }
-    let ghost expected = table_driver::admission(Initial { data }).0;
     let ghost observed = table_driver::map_ok(tables,|t| table_driver::table_values(t));
     let ghost terminal = state.terminal();
     let ghost endpoint = state.io;
@@ -908,14 +925,17 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<
     }
     io.output = Some(Artifact::File(FileArtifact { file:Backing { kernel,allocator,operations }, size }));
     let plan = native!("prepare");
-    io.entry = Ghost((io.entry@.0,Some(Metadata::File(MetadataRun {
+    let ghost run = MetadataRun {
         before:origin@, after:endpoint, retained:blocks, requests:state.calls@, terminal,
-        version:version@, expected, observed, planned:editor::meaning(plan),
-    }))));
+        version:version@, observed, planned:editor::meaning(plan),
+    };
+    proof { assert(observed_tables(data,run)); }
+    io.entry = Ghost((io.entry@.0,Some(Metadata::File(run))));
     plan
 }
 
-spec fn finished<K:Kernel,A:exact::Allocator,F:Update,B:Reservations,P:Versions>(
+spec fn finished<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,
+    K:Kernel,A:exact::Allocator,F:Update,B:Reservations,P:Versions>(
     before:&SectionEditor<'_,K,A,F,B>, after:&SectionEditor<'_,K,A,F,B>, policy:P, r:Result<bool,Error>,
 ) -> bool {
     &&& after.admitted() && after.descriptor() == before.descriptor()
@@ -934,9 +954,9 @@ spec fn finished<K:Kernel,A:exact::Allocator,F:Update,B:Reservations,P:Versions>
             Err(e) => r == Err(Error::Native(e)) && after.entry@.1 is None
                 && after.image() == before.image() && after.visits() == before.visits()
                 && after.current().file.kernel == checked,
-            Ok(()) => after.entry@.1 matches Some(Metadata::File(run)) && metadata_run(run)
+            Ok(()) => after.entry@.1 matches Some(Metadata::File(run))
+                && metadata_run::<C,V,K,A,P>(run,policy)
                 && run.before.0.0 == checked && run.before.1 == before.current().file.allocator
-                && run.version == version_visit(before.image(),policy,run.requests,run.terminal)
                 && sections::edited(before,after,run.planned,r)
                 && (run.planned is Err ==> after.current().file.kernel == run.after.0.0 &&
                     after.current().file.allocator == run.after.1),
@@ -950,7 +970,7 @@ fn edit_elf_sections_with_versions<C:Slot<Placement=A::Placement>,V:for<'a> Memo
 ) -> (r:Result<bool,Error>)
     requires old(output).admitted(), old(output).entry@ == (None,None),
         old(output).visits().len() == 0, old(output).payload() is Ready,
-    ensures finished(old(output),final(output),accept_additional_version,r),
+    ensures finished::<cache::once::Indexed<C>,V,K,A,F,B,_>(old(output),final(output),accept_additional_version,r),
 { native!("public") }
 
 
@@ -968,7 +988,7 @@ fn edit_elf_sections<C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<'a>,
 ) -> (r:Result<bool,Error>)
     requires old(output).admitted(), old(output).entry@ == (None,None),
         old(output).visits().len() == 0, old(output).payload() is Ready,
-    ensures finished(old(output),final(output),RejectVersions,r),
+    ensures finished::<cache::once::Indexed<C>,V,K,A,F,B,_>(old(output),final(output),RejectVersions,r),
 { native!("default_entry") }
 
 }
