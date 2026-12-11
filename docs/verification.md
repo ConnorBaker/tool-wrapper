@@ -3179,11 +3179,19 @@ launch failure the diagnostic uses the original error and the program from
 the live command, before command cleanup. The same report determines whether
 to discard or call the original callback and how to project the final status.
 An exited result retains the exact terminal word from the owned child's
-wait. The returning continuation uses the actual native signal adapter for
-that word, with selected-signal disposition, unmask and raise effects from
-its starting caller state. Every other returning branch preserves that
-state. Erasing the low byte of the wait word fails both the result and
-signal-path postconditions. The scratch lease selected by the actual runner
+wait. The nonzero exited arm moves the actual restored caller thread into
+status propagation after the source-ordered scratch release and callback
+discard. A returning cut carries the same process, thread and target with
+an extension of the earlier native chronology. It permits intervening
+destructor and cleanup effects on the live mask, dispositions and pending
+set. Reset, unmask and raise derive the selected signal state from that
+thread's current state. Numeric fallback uses the same word without
+issuing a replay operation. Every other branch skips the propagation arm.
+Moving propagation ahead of resource retirement fails the source-linked
+state precondition. Skipping the live-state observation loses the required
+exit cut. Erasing the low byte of the wait word fails the result and
+signal-path postconditions.
+The scratch lease selected by the actual runner
 is a borrowed view of the file in the public scratch owner. A successful
 lease capture is derived from that same file’s slot and open description,
 which also identify the original descriptor consumed by native scratch
@@ -3215,8 +3223,9 @@ slot 1 and admitting a default broken-pipe return fail Verus.
 The theorem relies on the native primitive receipts, the platform's
 `Display` and lossy path conversion contracts, stable descriptors and
 signal state during returning writes, and the completion port. Caller
-callback and destructor effects, ambient interference and asynchronous
-nonreturn remain boundaries. The standalone forwarding path retains
+callback and destructor behavior, ambient interference and asynchronous
+nonreturn remain external. The handoff assumes that intervening effects
+returning to propagation reach its cut on the same thread. The standalone forwarding path retains
 its stronger guarded write precondition.
 [Producer composition](../proof/public_producer.rs) · [Pinned source](../nix/public-producer.nix) · [Native retirement](../proof/native_parent.rs) · [Native diagnostics](../proof/native_diagnostic.rs) · [Native exit signals](../proof/native_exit_signal.rs) · [Kani observer](../proof/producer_runner.rs)
 
@@ -3302,7 +3311,7 @@ For `SIGABRT`, both temporarily block signals, acquire the libc abort lock,
 install the disposition, release the lock and restore the original mask.
 The source-linked raise checks the calling thread identity and musl's
 save/restore mask. The returning completion path retains the exact transition
-relation from the caller's initial selected-signal state. Linux provides the
+relation from the live selected-signal state at propagation. Linux provides the
 effects of the selected signal and job-control eligibility on each reached
 syscall. The native check observes the extra `SIGABRT` block and restore on
 both libcs. Arbitrary signal handlers,

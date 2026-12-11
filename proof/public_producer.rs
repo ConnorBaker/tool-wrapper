@@ -9,8 +9,9 @@ use vstd::prelude::*;
 
 #[cfg(pinned_response)]
 use crate::{
-    child::Outcome,
+    child::{Outcome, WaitStatus},
     command_drop,
+    entry::LAUNCH_FAILED,
     inheritance::{self as files, HookTarget},
     launch::{self, Stage},
     native_child, native_commit,
@@ -20,6 +21,7 @@ use crate::{
     native_pipes::{Command as NativeCommand, Lease, retire_configured_stdio},
     native_signals,
     native_wait::Error,
+    producer::finish_gate,
     scratch_lease::public::ProducerScratch,
     signals::{self, SignalIo},
 };
@@ -88,52 +90,107 @@ verus! {
         requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
             files::captured_bindings(command.captures(),pipes.table()),
         ensures supervised(&pipes,command,*scratch,if diagnose_launch { Some(name) } else { None },r.0,r.1@,&r.2),
+            *final(signals) == r.1@.restored, !(final(signals).phase() is Supervising),
     {
         let (command,lease,diagnostic_name) = include!(concat!(env!("PUBLIC_PRODUCER"),"/supervisor-inputs.rs"));
         native_parent::run_command(pipes,command,lease,signals,process,arch,libc,&mut StderrWriter,diagnostic_name)
     }
 
     #[cfg(pinned_response)]
-    pub(crate) closed spec fn settled<K:StderrActor,S:signals::SignalIo<Mask=crate::native_delivery::Mask,Error=Error>,
-        X:native_exit_signal::Kernel,C>(
+    type ExitReceipt<S> = Option<(native_exit_signal::Exit<S>,native_exit_signal::Exit<S>)>;
+
+    #[cfg(pinned_response)]
+    spec fn exit_phase<S:native_exit_signal::Kernel>(receipt:ExitReceipt<S>) -> completion::ExitPhase {
+        match receipt { Some((_,after)) => after.phase(), None => completion::ExitPhase::Ready }
+    }
+
+    #[cfg(pinned_response)]
+    spec fn continued<S:native_exit_signal::Kernel>(
+        outcome: Result<Outcome<Error>,Error>, restored: Option<S>, live: Option<S>, receipt: ExitReceipt<S>,
+    ) -> bool {
+        match outcome {
+            Ok(Outcome::Exited(status)) if status.0 != 0 => {
+                &&& restored matches Some(prior)
+                &&& receipt matches Some((before,after))
+                &&& native_exit_signal::returning_cut(&prior,&before.thread(),status)
+                &&& before.phase() is Ready && completion::exit_path(status,&before,&after)
+                &&& live == Some(after.thread())
+            },
+            _ => receipt is None,
+        }
+    }
+
+    #[cfg(pinned_response)]
+    fn propagate_restored<S:native_exit_signal::Kernel,G:Completion<C,Error=Error>,C,const MUSL:bool>(
+        effects:&G, signals:&mut Signals<S,MUSL>, receipt:&mut Ghost<ExitReceipt<S>>, status:WaitStatus,
+    ) -> (r:i32)
+        requires effects.state() is Discarded, !(old(signals).phase() is Supervising),
+            old(receipt)@ is None, status.0 != 0,
+        ensures continued(Ok(Outcome::Exited(status)),old(signals).signal_actor(),final(signals).signal_actor(),final(receipt)@),
+            completion::exit_phase(status,exit_phase(final(receipt)@)),
+            r == completion::returning_code(status),
+    {
+        let native = signals.lend();
+        let mut exit = native_exit_signal::Exit::from_return(native,status);
+        let ghost before = exit;
+        let code = native_exit_signal::exit_status(&mut exit,status);
+        *receipt = Ghost(Some((before,exit)));
+        signals.resume(exit.into_thread());
+        code
+    }
+
+    #[cfg(pinned_response)]
+    fn native_finish<S:native_exit_signal::Kernel,G:Completion<C,Error=Error>,C,const MUSL:bool>(
+        effects:&mut G, signals:&mut Signals<S,MUSL>, exit:&mut Ghost<ExitReceipt<S>>,
+        report:RunResult<Error>, scratch:G::Scratch, callback:C,
+    ) -> (r:Result<i32,Error>)
+        requires old(effects).state() is Pending, !(old(signals).phase() is Supervising), old(exit)@ is None,
+        ensures completion::completed(report.result(),final(effects).state(),callback,exit_phase(final(exit)@),r),
+            continued(report.result(),old(signals).signal_actor(),final(signals).signal_actor(),final(exit)@),
+    {
+        include!(concat!(env!("PUBLIC_PRODUCER"),"/native-finish.rs"))
+    }
+
+    #[cfg(pinned_response)]
+    pub(crate) closed spec fn settled<K:StderrActor,S:native_exit_signal::Kernel,C,const MUSL:bool>(
         before:&K, command:NativeCommand, scratch:Scratch, name:&[u8], callback:C,
-        state:completion::CompletionState<C,Error>, exit_before:&native_exit_signal::Exit<X>,
-        exit_after:&native_exit_signal::Exit<X>, r:NativeRun<K,S>,
+        state:completion::CompletionState<C,Error>, signals:&Signals<S,MUSL>, exit:ExitReceipt<S>,
+        r:NativeRun<K,Signals<S,MUSL>>,
     ) -> bool {
         let (report,release) = r.2@;
         &&& supervised(before,command,scratch,Some(name),report,release,&r.1)
-        &&& completion::completed(report.result(),state,callback,exit_after.phase(),r.0)
-        &&& completion::completed_exit(report.result(),exit_before,exit_after)
+        &&& completion::completed(report.result(),state,callback,exit_phase(exit),r.0)
+        &&& continued(report.result(),release.restored.signal_actor(),signals.signal_actor(),exit)
         &&& report.result() matches Ok(Outcome::Exited(status))
             ==> crate::reaped_status(release.stage,report,status)
     }
 
     #[cfg(pinned_response)]
-    fn native_run<K,S,P,G,X,C,const MUSL:bool>(
+    fn native_run<K,S,P,G,C,const MUSL:bool>(
         pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, arch:Architecture, libc:Libc,
-        name:&[u8], resources:&mut G, exit:&mut native_exit_signal::Exit<X>, command:NativeCommand, scratch:Scratch, callback:C,
+        name:&[u8], resources:&mut G, exit:&mut Ghost<ExitReceipt<S>>, command:NativeCommand, scratch:Scratch, callback:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>>)
-        where K:StderrActor<Child=S>, S:native_child::Kernel, P:ProcessId,
-            G:Completion<C,Scratch=Scratch,Error=Error>, X:native_exit_signal::Kernel,
+        where K:StderrActor<Child=S>, S:native_child::Kernel+native_exit_signal::Kernel,
+            P:ProcessId, G:Completion<C,Scratch=Scratch,Error=Error>,
         requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
             files::captured_bindings(command.captures(),pipes.table()),
-            old(resources).state() is Pending, old(exit).phase() is Ready,
-        ensures settled(&pipes, command, scratch, name, callback, final(resources).state(),old(exit),final(exit),r),
+            old(resources).state() is Pending, old(exit)@ is None,
+        ensures settled(&pipes,command,scratch,name,callback,final(resources).state(),final(signals),final(exit)@,r),
     {
         include!(concat!(env!("PUBLIC_PRODUCER"),"/native-run.rs"))
     }
 
     #[cfg(pinned_response)]
-    pub(crate) fn native_run_then<K,S,P,G,X,C,const MUSL:bool>(
+    pub(crate) fn native_run_then<K,S,P,G,C,const MUSL:bool>(
         pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, arch:Architecture, libc:Libc,
-        name:&[u8], resources:&mut G, exit:&mut native_exit_signal::Exit<X>, command:NativeCommand, scratch:Scratch, complete:C,
+        name:&[u8], resources:&mut G, exit:&mut Ghost<ExitReceipt<S>>, command:NativeCommand, scratch:Scratch, complete:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>>)
-        where K:StderrActor<Child=S>, S:native_child::Kernel, P:ProcessId,
-            G:Completion<C,Scratch=Scratch,Error=Error>, X:native_exit_signal::Kernel,
+        where K:StderrActor<Child=S>, S:native_child::Kernel+native_exit_signal::Kernel,
+            P:ProcessId, G:Completion<C,Scratch=Scratch,Error=Error>,
         requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
             files::captured_bindings(command.captures(),pipes.table()),
-            old(resources).state() is Pending, old(exit).phase() is Ready,
-        ensures settled(&pipes, command, scratch, name, complete, final(resources).state(),old(exit),final(exit),r),
+            old(resources).state() is Pending, old(exit)@ is None,
+        ensures settled(&pipes,command,scratch,name,complete,final(resources).state(),final(signals),final(exit)@,r),
     {
         include!(concat!(env!("PUBLIC_PRODUCER"),"/native-run-then.rs"))
     }

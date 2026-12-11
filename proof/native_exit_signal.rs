@@ -3,6 +3,8 @@
 use crate::child::{Termination, WaitStatus};
 use crate::completion::{self, ExitIo, ExitPhase};
 use crate::native_delivery::{self as abi, Libc, Mask};
+use crate::native_stop;
+use crate::wake::{self, Observation as NativeEvent};
 use vstd::prelude::*;
 
 include!(concat!(env!("NATIVE_DELIVERY"), "/mask-operations.rs"));
@@ -55,25 +57,43 @@ pub(super) open spec fn blockable(set: ISet<i32>) -> ISet<i32> { set.remove(9).r
 // The raw operations below are scoped to a valid calling thread, a stable
 // process disposition, and the selected signal. A disposition change by a
 // handler, ptracer, or another actor lies outside this selected-signal law.
-pub(super) trait StateView {
-    spec fn libc(&self) -> Libc;
-    spec fn state(&self, number: i32) -> State;
-    spec fn pid(&self) -> i32;
-    spec fn tid(&self) -> i32;
+pub(super) trait StateView: native_stop::Kernel {
     spec fn job_control(&self) -> bool;
     spec fn resumed(&self) -> bool;
-    spec fn observations(&self) -> Seq<Observation>;
+}
+
+pub(super) trait Selected {
+    spec fn libc(&self) -> Libc;
+    spec fn state(&self, number: i32) -> State;
+}
+
+impl<K: StateView + ?Sized> Selected for K {
+    open spec fn libc(&self) -> Libc {
+        if self.target() is Musl { Libc::Musl } else { Libc::Gnu }
+    }
+
+    open spec fn state(&self, number: i32) -> State {
+        State { disposition:self.disposition(number).handler, blocked:self.blocked().members(),
+            pending:self.pending().contains(number) }
+    }
 }
 
 pub(super) trait Kernel: StateView {
-    fn target(&self) -> (r: Libc) ensures r == self.libc();
-    fn getpid(&self) -> (r: i32) ensures r == self.pid();
-    fn gettid(&self) -> (r: i32) ensures r == self.tid();
-    fn thread_tid(&self) -> (r: i32) ensures r == self.tid();
+    // Retirements and returning caller code can change this thread's live
+    // mask, dispositions and pending signals. Earlier kernel observations
+    // on the participating thread remain valid. The exit path samples the
+    // result only on an ordinary return reaching the propagation arm.
+    fn observe_return(&mut self, status: WaitStatus)
+        ensures returning_cut(old(self),final(self),status);
 
-    fn rt_sigaction(&mut self, number: i32, handler: usize, with_old: bool) -> (r: bool)
+    fn exit_libc(&self) -> (r: Libc) ensures r == self.libc();
+    fn getpid(&self) -> (r: i32) ensures r as i64 == self.pid();
+    fn gettid(&self) -> (r: i32) ensures r as i64 == self.tid();
+    fn thread_tid(&self) -> (r: i32) ensures r as i64 == self.tid();
+
+    fn exit_sigaction(&mut self, number: i32, handler: usize, with_old: bool) -> (r: bool)
         requires handler == 0, with_old, abi::admitted(old(self).libc(),number),
-        ensures fixed(old(self),final(self)), final(self).observations() == old(self).observations(),
+        ensures fixed(old(self),final(self)), final(self).chronology() == old(self).chronology(),
             r ==> !immutable(number),
             final(self).state(number) == reset_state(old(self).state(number),number,r);
 
@@ -86,17 +106,17 @@ pub(super) trait Kernel: StateView {
             if r { remove(old(self).state(number).blocked,only.members()) } else { old(self).state(number).blocked });
 
     fn tgkill(&mut self, pid: i32, tid: i32, number: i32) -> (r: Result<(), i32>)
-        requires pid == old(self).pid(), tid == old(self).tid(), abi::admitted(old(self).libc(),number),
+        requires pid as i64 == old(self).pid(), tid as i64 == old(self).tid(), abi::admitted(old(self).libc(),number),
         ensures fixed(old(self),final(self)), sends(old(self),final(self),number,r is Ok);
 
     fn tkill(&mut self, tid: i32, number: i32) -> (r: Result<(), i32>)
-        requires tid == old(self).tid(), abi::admitted(old(self).libc(),number),
+        requires tid as i64 == old(self).tid(), abi::admitted(old(self).libc(),number),
         ensures fixed(old(self),final(self)), sends(old(self),final(self),number,r is Ok);
 
     fn block_signals(&mut self, how: i32, set: u64, Ghost(number): Ghost<i32>) -> (saved: Mask)
         requires how == SIG_BLOCK, set == APP_MASK || set == u64::MAX,
         ensures fixed(old(self),final(self)), saved.members() == old(self).state(number).blocked,
-            final(self).observations() == old(self).observations(),
+            final(self).chronology() == old(self).chronology(),
             final(self).state(number) == (State {
                 blocked: blockable(saved.members().union((Mask { word: set }).members())),
                 ..old(self).state(number)
@@ -107,13 +127,23 @@ pub(super) trait Kernel: StateView {
         ensures fixed(old(self),final(self)), changes_mask(old(self),final(self),number,set.members());
 }
 
+pub(super) open spec fn same_caller<K: StateView + ?Sized>(before: &K, after: &K) -> bool {
+    before.pid() == after.pid() && before.tid() == after.tid() && before.target() == after.target()
+}
+
 pub(super) open spec fn fixed<K: StateView + ?Sized>(before: &K, after: &K) -> bool {
-    before.pid() == after.pid() && before.tid() == after.tid()
-        && before.libc() == after.libc() && before.job_control() == after.job_control()
+    same_caller(before,after) && before.job_control() == after.job_control()
+}
+
+pub(super) open spec fn returning_cut<K: StateView + ?Sized>(before: &K, live: &K, status: WaitStatus) -> bool {
+    &&& same_caller(before,live)
+    &&& wake::prefix(before.chronology(),live.chronology())
+    &&& before.chronology().len() < live.chronology().len()
+    &&& live.chronology().last() == NativeEvent::ExitCut(status)
 }
 
 pub(super) open spec fn unchanged<K: StateView + ?Sized>(before: &K, after: &K, n: i32) -> bool {
-    fixed(before,after) && before.state(n) == after.state(n) && before.observations() == after.observations()
+    fixed(before,after) && before.state(n) == after.state(n) && before.chronology() == after.chronology()
 }
 
 pub(super) open spec fn can_return(observation: Observation, resumed: bool) -> bool {
@@ -123,14 +153,14 @@ pub(super) open spec fn can_return(observation: Observation, resumed: bool) -> b
 pub(super) open spec fn changes_mask<K: StateView + ?Sized>(before: &K, after: &K, n: i32, blocked: ISet<i32>) -> bool {
     let event = settled(State { blocked, ..before.state(n) },n,before.job_control());
     &&& after.state(n) == event.0
-    &&& after.observations() == before.observations().push(event.1)
+    &&& after.chronology() == before.chronology().push(NativeEvent::ExitDelivery(event.1))
     &&& can_return(event.1, after.resumed())
 }
 
 pub(super) open spec fn sends<K: StateView + ?Sized>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
     let step = send(before.state(n),n,before.job_control(),succeeded);
     &&& after.state(n) == step.0
-    &&& after.observations() == before.observations().push(step.1)
+    &&& after.chronology() == before.chronology().push(NativeEvent::ExitDelivery(step.1))
     &&& can_return(step.1, after.resumed())
 }
 
@@ -151,10 +181,10 @@ pub(super) open spec fn reset_effect<K: StateView>(before: &K, after: &K, n: i32
     &&& (succeeded ==> abi::admitted(before.libc(),n) && !immutable(n))
     &&& if n == SIGABRT {
         let (value,event) = settled(updated,n,before.job_control());
-        after.state(n) == value && after.observations() == before.observations().push(event)
+        after.state(n) == value && after.chronology() == before.chronology().push(NativeEvent::ExitDelivery(event))
             && can_return(event,after.resumed())
     } else {
-        after.state(n) == updated && before.observations() == after.observations()
+        after.state(n) == updated && before.chronology() == after.chronology()
     }
 }
 
@@ -172,7 +202,7 @@ fn reset<K: Kernel>(io: &mut K, number: i32, handler: usize) -> (r: bool)
     requires handler == 0, 1 <= number < 127,
     ensures reset_effect(old(io),final(io),number,r),
 {
-    match io.target() {
+    match io.exit_libc() {
         Libc::Gnu => { include!(concat!(env!("NATIVE_DELIVERY"), "/gnu-reset.rs")) },
         Libc::Musl => include!(concat!(env!("NATIVE_DELIVERY"), "/musl-reset.rs")),
     }
@@ -196,14 +226,14 @@ pub(super) open spec fn musl_sends<K: StateView>(before: &K, after: &K, n: i32, 
     let (pending, sent) = send(start,n,before.job_control(),succeeded);
     let (settled, restored) = settled(State { blocked: initial.blocked, ..pending },n,before.job_control());
     &&& after.state(n) == settled
-    &&& after.observations() == before.observations().push(sent).push(restored)
+    &&& after.chronology() == before.chronology().push(NativeEvent::ExitDelivery(sent)).push(NativeEvent::ExitDelivery(restored))
 }
 
 fn musl_raise<K: Kernel>(io: &mut K, number: i32) -> (r: Result<(), i32>)
     requires old(io).libc() is Musl, abi::admitted(old(io).libc(),number),
     ensures fixed(old(io),final(io)), final(io).state(number).blocked == old(io).state(number).blocked,
         final(io).state(number).disposition == old(io).state(number).disposition,
-        final(io).observations().len() == old(io).observations().len() + 2,
+        final(io).chronology().len() == old(io).chronology().len() + 2,
         musl_sends(old(io),final(io),number,r is Ok),
         !old(io).state(number).blocked.contains(number) ==> !final(io).state(number).pending,
         r is Ok && !old(io).state(number).blocked.contains(number) ==>
@@ -216,6 +246,19 @@ pub(super) struct Exit<K: Kernel> {
 }
 
 impl<K: Kernel> Exit<K> {
+    pub(super) closed spec fn thread(&self) -> K { self.native }
+
+    pub(super) fn from_return(mut native: K, status: WaitStatus) -> (exit: Self)
+        ensures exit.phase() is Ready, returning_cut(&native,&exit.thread(),status),
+    {
+        native.observe_return(status);
+        Self { native, stage:Ghost(ExitPhase::Ready) }
+    }
+
+    pub(super) fn into_thread(self) -> (native: K)
+        ensures native == self.thread(),
+    { self.native }
+
     fn native_unblock(&mut self, signal: i32) -> (admitted: bool)
         requires 1 <= signal < 127,
         ensures final(self).stage@ == old(self).stage@, fixed(&old(self).native,&final(self).native),
@@ -281,7 +324,7 @@ fn raise<K: Kernel>(io: &mut K, signal: i32) -> (r: Result<(),i32>)
     requires abi::admitted(old(io).libc(),signal),
     ensures raise_effect(old(io),final(io),signal,r is Ok),
 {
-    match io.target() {
+    match io.exit_libc() {
         Libc::Gnu => gnu_raise(io,signal),
         Libc::Musl => musl_raise(io,signal),
     }

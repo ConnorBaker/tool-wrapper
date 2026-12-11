@@ -337,19 +337,23 @@ proof fn never_lends(start:Stage,calls:Seq<Call>)
 pub(super) struct LinuxSignalIo<K: Linux> { kernel: K, watched: Ghost<Mask> }
 
 impl<K:raw_sigaction::Kernel,const MUSL:bool> LinuxSignalIo<Bound<K,MUSL>> {
+    pub(super) closed spec fn signal_actor(&self) -> Option<K> { self.kernel.native }
+
     pub(super) closed spec fn signal_schedule(&self) -> Option<Schedule> {
-        match self.kernel.native {
+        match self.signal_actor() {
             Some(native) => Some(native.schedule()),
             None => None,
         }
     }
 
     pub(super) fn lend(&mut self) -> (native:K)
-        requires old(self).phase() is Ready,
+        requires !(old(self).phase() is Supervising),
         ensures final(self).phase() is Supervising,
             signals::extended(old(self),final(self),0),
             signals::phase_at(final(self),final(self).observations().len() as int) == old(self).phase(),
             signals::child_observation(&native) == old(self).child_observation(),
+            old(self).signal_actor() == Some(native),
+            final(self).signal_actor() is None,
             old(self).signal_schedule() == Some(native.schedule()),
             final(self).signal_schedule() is None,
     {
@@ -361,6 +365,7 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> LinuxSignalIo<Bound<K,MUSL>> {
         ensures signals::extended(old(self),final(self),0),
             final(self).phase() == signals::phase_at(old(self),old(self).observations().len() as int),
             final(self).child_observation() == signals::child_observation(&native),
+            final(self).signal_actor() == Some(native),
             final(self).signal_schedule() == Some(native.schedule()),
     {
         proof {

@@ -650,6 +650,15 @@ invalidates this guarantee.
 
 ### Deriving process completion
 
+An exact zero wait word with successful restoration allows the completion
+callback after scratch release. A nonzero wait word reaches status
+propagation only after command retirement, scratch release and destruction
+of the unused callback. The same caller thread and its earlier signal
+observations carry through to that point. The effects before propagation
+can change the live signal mask, dispositions and pending set, or prevent
+the wrapper from reaching propagation. On return to the propagation arm,
+signal reproduction uses the live state at that point.
+
 A returned signal status requests reproduction in the calling process. The
 wrapper first attempts to set that signal's default disposition. Both pinned
 libcs temporarily block signals around changing `SIGABRT` and restore the

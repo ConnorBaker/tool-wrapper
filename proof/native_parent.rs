@@ -778,6 +778,7 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
         files::captured_bindings(command.captures(),pipes.table()),
     ensures launch::reported(r.1@.stage,delivery::watched_mask(),Error::ImplicitPipes,r.0),
         launch::signal_reported(r.1@.stage,&r.1@.restored,r.0),
+        *final(signals) == r.1@.restored, !(final(signals).phase() is Supervising),
         signals::extended(old(signals),&r.1@.restored,launch::signal_steps(r.0.restoration)),
         r.1@.stage is Spawned ==> forked_mask(&r.1@.retiring)
             == signals::ready_mask(&r.1@.restored,(r.1@.restored.observations().len()-2) as int),

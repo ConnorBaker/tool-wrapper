@@ -50,8 +50,8 @@ runCommand "linux-native-delivery" { } ''
         -e 's/unsafe { libc::raise(signal) };/raise(\&mut self.native, signal)/' \
         -e '/^        unsafe {$/d; /^        }$/d' \
         -e 's/std::mem::zeroed()/Mask { word: 0 }/' \
-        -e 's/libc::sigemptyset(\&raw mut only)/abi::sigemptyset(self.native.target(), \&mut only)/' \
-        -e 's/if libc::sigaddset(\&raw mut only, signal) != 0/if !abi::add_if_admitted(self.native.target(), \&mut only, signal)/' \
+        -e 's/libc::sigemptyset(\&raw mut only)/abi::sigemptyset(self.native.exit_libc(), \&mut only)/' \
+        -e 's/if libc::sigaddset(\&raw mut only, signal) != 0/if !abi::add_if_admitted(self.native.exit_libc(), \&mut only, signal)/' \
         -e 's/libc::sigprocmask(libc::SIG_UNBLOCK, \&raw const only, std::ptr::null_mut())/self.native.unblock(SIG_UNBLOCK, \&only, true, Ghost(signal))/'
       echo '})'
     } > "$out/exit-$1.rs"
@@ -162,7 +162,7 @@ runCommand "linux-native-delivery" { } ''
       -e 's/__block_all_sigs(\&set);/set = io.block_signals(SIG_BLOCK, u64::MAX, Ghost(number));/' \
       -e 's/UNLOCK(__abort_lock);/io.abort_unlock();/' \
       -e 's/LOCK(__abort_lock);/io.abort_lock();/' \
-      -e 's/int r = __libc_sigaction *(sig, \(act, oact\|sa, old\));/let r = io.rt_sigaction(number, selected, with_old);/' \
+      -e 's/int r = __libc_sigaction *(sig, \(act, oact\|sa, old\));/let r = io.exit_sigaction(number, selected, with_old);/' \
       -e 's/__restore_sigs(\&set);/io.restore_mask(SIG_SETMASK, set, Ghost(number));/' \
       -e 's/return r;/r/' -e '/^$/d' | block
   }
