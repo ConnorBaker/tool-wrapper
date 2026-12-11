@@ -421,6 +421,11 @@ reservation body. It derives the destination bytes from the pinned absolute-path
 operation and uses that pathname to determine the parent and basename.
 The initial stat and exact stage creation replies determine the public
 result. Rejected destination inspection cannot create a directory.
+The native constructor and producer bind relative paths to the pinned
+Rust and libc cwd sample for the reservation's exact target. The proof
+retains that sample through the reservation, including the GNU fallback
+and returning error. Absolute, empty and directory-only input makes no
+cwd request.
 The returned owner and staged path derive from the successful native
 creation, including when the original pathname starts with two slashes.
 Returning the final destination from `PendingOutput::path` by storing it

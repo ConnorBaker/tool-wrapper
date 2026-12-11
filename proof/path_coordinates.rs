@@ -591,7 +591,7 @@ pub(super) closed spec fn coordinates(path:Seq<u8>) -> (Seq<u8>,Seq<u8>) {
 pub(super) fn resolve_output<I:WorkingDirectory>(io:&mut I,input:&[u8])
     -> (r:Result<Vec<u8>,ResolveError<I::Error>>)
     requires old(io).observations().len() == 0, !directory_spelling(input@),
-    ensures resolution(input@,final(io).observations(),r),
+    ensures resolution(input@,final(io).observations(),r), cwd_effect(*old(io),*final(io)),
         resolved_bytes(input@,final(io).observations()) == Some(match r {
             Ok(path) => Ok(path@), Err(e) => Err(e),
         }),

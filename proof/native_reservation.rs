@@ -9,8 +9,8 @@ use crate::{
     native_path_status::{self as status, Kernel as PathStatus},
     native_publication_io::{initial, initial_observation, initially_examined},
     path_coordinates::{
-        ResolveError, WorkingDirectory, coordinates, resolve_output, resolved_bytes, same_name,
-        split_output,
+        ResolveError, WorkingDirectory, coordinates, cwd_effect, resolve_output, resolved_bytes,
+        same_name, split_output,
     },
     publication::{self, Lookup, PublicationError, PublicationOperation::*, UnpublishedCause},
     reservation::{
@@ -458,6 +458,7 @@ fn resolve<W:WorkingDirectory>(io:&mut W,input:&[u8]) -> (r:Result<Vec<u8>,Reser
     ensures resolved_bytes(input@,final(io).observations()) == Some(match r {
         Ok(path) => Ok(path@), Err(ReservationIo::Resolve(e)) => Err(e), _ => arbitrary(),
     }),
+        cwd_effect(*old(io),*final(io)),
         r matches Err(e) ==> e is Resolve,
         r matches Ok(path) ==> same_name(input@,path@),
 {
@@ -540,6 +541,7 @@ pub(super) fn reserve_native<W:WorkingDirectory,S:PathIo,M:Create>(cwd:&mut W,st
     requires old(cwd).observations().len() == 0, old(stat).history().len() == 0, old(mkdir).history().len() == 0,
         abi == old(mkdir).native_target().abi(),
     ensures reserved(input@,old(mkdir).native_target(),final(cwd).observations(),final(stat).history(),final(mkdir).history(),r),
+        cwd_effect(*old(cwd),*final(cwd)),
 {
     proof { assert(stat.history() =~= Seq::<(StatCall,StatReply)>::empty()); }
     pinned!("reserve-native-body.rs")

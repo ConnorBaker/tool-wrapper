@@ -1309,7 +1309,7 @@ verus! {
             let ghost input=self.path.0@;
             let result=ScratchPath::anchor(&mut self.path,&mut self.cwd);
             proof {
-                if self.cwd.observations().len()>0 { Cwd::<C>::first_sample(old(self).cwd,self.cwd); }
+                Cwd::<C>::first_effect(old(self).cwd,self.cwd);
                 self.anchor=Ghost(Some((input,result)));
             }
             match result {

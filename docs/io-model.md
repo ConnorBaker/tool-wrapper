@@ -804,6 +804,11 @@ the basename relative to the opened parent. Linux applies its pathname
 length and traversal rules to each actual operand. The proof assumes
 cwd returns an absolute usable spelling and namespace bindings remain
 stable where the publication protocol requires it.
+[Native cwd](../proof/public_files_cwd.rs) supplies the same target libc
+and architecture as the reservation. Relative input that reaches anchoring
+uses one completed cwd sample. The sample preserves the Linux requests and
+any GNU fallback. Absolute, empty and directory-only input leaves the
+observer untouched.
 [Path refinement](../proof/path_coordinates.rs) · [Unix path law](../src/unix_path.rs)
 
 Model a pathname as a binding from a directory entry to a file identity.

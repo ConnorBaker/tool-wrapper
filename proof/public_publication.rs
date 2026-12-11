@@ -17,8 +17,10 @@ use crate::{
         Create, NativeCleanup, ReservationIo, TempDir, admits_cleanup, cleaned, cleanup_result,
         cleanup_retains, reserve_native, reserved,
     },
-    path_coordinates::WorkingDirectory,
-    producer, publication, reservation,
+    path_coordinates::{WorkingDirectory, cwd_effect},
+    producer,
+    public_files::{Cwd, CwdKernel},
+    publication, reservation,
     scratch_lease::{
         Branch,
         named_cleanup::{NamedRemoval, ready, retired},
@@ -61,18 +63,21 @@ fn retire_native<I:Branch+PathStatus>(
     pinned!("retire.rs")
 }
 
-fn new<W:WorkingDirectory,S:PathIo,M:Create>(
-    cwd:&mut W,stat:&mut S,mkdir:&mut M,abi:Abi,destination:&[u8],
-) -> (r:Result<Pending<Vec<u8>>,PublicationError<ReservationIo<W::Error>>>)
-    requires old(cwd).observations().len() == 0, old(stat).history().len() == 0,
+fn new<K:CwdKernel,S:PathIo,M:Create>(
+    cwd:&mut Cwd<K>,stat:&mut S,mkdir:&mut M,abi:Abi,destination:&[u8],
+) -> (r:Result<Pending<Vec<u8>>,PublicationError<ReservationIo<i32>>>)
+    requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0,
         native_mkdir::Kernel::history(old(mkdir)).len() == 0,
-        abi == old(mkdir).native_target().abi(),
+        K::libc() == old(mkdir).native_target(), abi == old(mkdir).native_target().abi(),
     ensures reserved(destination@,old(mkdir).native_target(),final(cwd).observations(),
         final(stat).history(),native_mkdir::Kernel::history(final(mkdir)),match r {
         Ok(pending) => Ok(pending.0), Err(e) => Err(e),
     }),
+        cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
 {
-    pinned!("new.rs")
+    let r = pinned!("new.rs");
+    proof { Cwd::<K>::first_effect(*old(cwd),*cwd); }
+    r
 }
 
 impl<P> Pending<P> {
@@ -341,25 +346,27 @@ fn build<P,C,E,B:FnOnce(&P)->Result<C,E>>(command:B,staged:&P) -> (r:Result<C,E>
     pinned!("build.rs")
 }
 
-fn reserve_and_build<W,S,M,B,C,E>(
-    cwd:&mut W, stat:&mut S, mkdir:&mut M, abi:crate::native_commit::Abi, input:&[u8], command:B,
+fn reserve_and_build<K,S,M,B,C,E>(
+    cwd:&mut Cwd<K>, stat:&mut S, mkdir:&mut M, abi:Abi, input:&[u8], command:B,
 ) -> (r:Result<(reservation::Reserved<Vec<u8>,TempDir>,Result<C,E>),
-    PublicationError<crate::native_reservation::ReservationIo<W::Error>>>)
-    where W:crate::path_coordinates::WorkingDirectory, S:crate::native_direct_output::PathIo,
-        M:crate::native_reservation::Create, B:FnOnce(&Vec<u8>)->Result<C,E>,
-    requires old(cwd).observations().len() == 0, old(stat).history().len() == 0, old(mkdir).history().len() == 0,
-        abi == old(mkdir).native_target().abi(),
-        forall|c:W,s:S,m:M,owner:reservation::Reserved<Vec<u8>,TempDir>|
-            #[trigger] crate::native_reservation::reserved(input@,old(mkdir).native_target(),
+    PublicationError<ReservationIo<i32>>>)
+    where K:CwdKernel, S:PathIo, M:Create, B:FnOnce(&Vec<u8>)->Result<C,E>,
+    requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0, old(mkdir).history().len() == 0,
+        K::libc() == old(mkdir).native_target(), abi == old(mkdir).native_target().abi(),
+        forall|c:Cwd<K>,s:S,m:M,owner:reservation::Reserved<Vec<u8>,TempDir>|
+            #[trigger] reserved(input@,old(mkdir).native_target(),
                 c.observations(),s.history(),m.history(),Ok(owner))
             ==> command.requires((&owner.staged,)),
-    ensures crate::native_reservation::reserved(input@,old(mkdir).native_target(),
+    ensures reserved(input@,old(mkdir).native_target(),
         final(cwd).observations(),final(stat).history(),final(mkdir).history(),
         match r { Ok((owner,_)) => Ok(owner), Err(error) => Err(error) }),
         r matches Ok((owner,reply)) ==> command.ensures((&owner.staged,),reply),
+        cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
 {
     use crate::native_reservation as native;
-    match pinned!("producer-reserve.rs") {
+    let target = pinned!("producer-reserve.rs");
+    proof { Cwd::<K>::first_effect(*old(cwd),*cwd); }
+    match target {
         Ok(reserved) => {
             let reply = pinned!("producer-build.rs");
             Ok((reserved,reply))

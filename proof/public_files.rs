@@ -15,7 +15,7 @@ use crate::{
     native_commit::{Abi, Call, Reply},
     native_direct_output::{PathIo, entry_follow, followed_entry},
     native_metadata::{Stat, file_identity},
-    path_coordinates::WorkingDirectory,
+    path_coordinates::{WorkingDirectory, cwd_effect},
     remap::{self, mapped, mapped_directory},
 };
 use crate::{
@@ -278,11 +278,13 @@ impl<K:CwdKernel> Cwd<K> {
         self.unused() || cwd_capture(K::libc(), Seq::empty(), self.calls@, self.calls@.last().1)
     }
 
-    pub(crate) proof fn first_sample(before:Self, after:Self)
-        requires before.unused(), WorkingDirectory::sampled(before,after),
+    pub(crate) proof fn first_effect(before:Self, after:Self)
+        requires before.unused(), cwd_effect(before,after),
         ensures after.first_capture(),
     {
-        assert(before.calls@ =~= Seq::empty());
+        if after.observations().len() > 0 {
+            assert(before.calls@ =~= Seq::empty());
+        }
     }
 
     fn current_dir(&mut self) -> (result: Result<Vec<u8>,i32>)
