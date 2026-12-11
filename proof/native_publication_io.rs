@@ -1189,6 +1189,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         if let Some(owner) = self.parent { self.preserve_live(before,owner); }
     }
 
+    #[verifier::rlimit(15)]
     proof fn different_publication_owners(&self,file:Owner,parent:Owner)
         requires self.retired(), publication::owner_operands(self.events()),
             self.staged == Some(file), self.parent == Some(parent),
