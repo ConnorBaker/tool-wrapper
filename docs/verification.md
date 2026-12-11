@@ -443,7 +443,7 @@ remains open.
 
 One table admission rule sequence derives both the production reader calls
 and the Verus denotation of the same decisions. An independent success
-obligation gives the five observations in order and the file regions each
+obligation gives the file regions each ordered observation
 result designates. Hash-checked fragments from the locked `object` source cover the
 identifier, byte order, direct and extended counts, and the default typed
 `ReadRef` methods. The typed methods request the wire width, or the checked
@@ -476,7 +476,7 @@ including the header and each reached table observation. The denotation
 composes decoded results with their read requests. Each step contributes
 its own requests and continues only on success. The header decision derives
 the version callback from the same admission. Verus derives the order from
-the pinned methods and proves it contains at most eight logical
+the pinned methods and proves it contains at most seven logical
 requests drawn from five distinct intervals. The physical schedule excludes
 empty and out-of-bounds requests. A hit preserves the retained intervals
 and avoids the positioned reader. A successful miss adds the requested

@@ -224,16 +224,16 @@ impl<'a> table_driver::Source<'a> for Decoded<'a, '_> {
     }
 
     fn program_count(&self) -> io::Result<u32> {
-        self.data
-            .cache
-            .result(self.header.phnum(LittleEndian, self.data))
-    }
-
-    fn programs(&self) -> io::Result<u64> {
-        self.data
-            .cache
-            .result(self.header.program_headers(LittleEndian, self.data))
-            .map(|rows| size_of_val(rows) as u64)
+        let header = self.header;
+        let data = self.data;
+        if header.e_phoff(LittleEndian) == 0 {
+            data.cache.result(header.phnum(LittleEndian, data))
+        } else {
+            let rows = data
+                .cache
+                .result(header.program_headers(LittleEndian, data))?;
+            u32::try_from(rows.len()).map_err(|_| malformed_elf())
+        }
     }
 
     fn malformed(&self) -> io::Error {

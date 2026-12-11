@@ -471,18 +471,17 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
     }
 
     closed spec fn resolved_program_count(&self) -> Observation<u32,Error> {
-        let h = self.header;
-        (structural(h.program_count(self.data)),h.zero_read(h.e_phnum == 0xffff))
-    }
-
-    closed spec fn program_bytes(&self) -> Observation<u64,Error> {
-        let (table,reads) = self.header.program_table(self.data);
-        let bytes = match table {
-            Some(None) => Ok(0),
-            Some(Some(n)) => Ok((56 * n) as u64),
-            None => structural(None),
-        };
-        (bytes,reads)
+        let header = self.header;
+        if header.e_phoff == 0 {
+            (structural(header.program_count(self.data)), header.zero_read(header.e_phnum == 0xffff))
+        } else {
+            let (table, reads) = header.program_table(self.data);
+            (structural(match table {
+                Some(None) => Some(0),
+                Some(Some(n)) => Some(n as u32),
+                None => None,
+            }), reads)
+        }
     }
 
     open spec fn read_failure(error: Error) -> Option<ReadFailure> { read_failure(error) }
@@ -512,15 +511,14 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
     }
 
     fn program_count(&self, state: &mut Self::State) -> Result<u32, Error> {
-        self.header.phnum(LittleEndian, &self.data, state)
-    }
-
-    fn programs(&self, state: &mut Self::State) -> Result<u64, Error> {
-        let result = self.header.program_headers(LittleEndian, &self.data, state);
-        match result {
-            Ok(None) => Ok(0),
-            Ok(Some(w)) => Ok(56 * w.count as u64),
-            Err(e) => Err(e),
+        if self.header.e_phoff == 0 {
+            self.header.phnum(LittleEndian, &self.data, state)
+        } else {
+            let rows = self.header.program_headers(LittleEndian, &self.data, state)?;
+            match rows {
+                Some(view) => u32::try_from(view.count).map_err(|_| Error::Malformed),
+                None => Ok(0),
+            }
         }
     }
 
@@ -535,7 +533,7 @@ pub(super) open spec fn permitted<'a,R: Slices<'a>>(s: &WireTables<R>, calls: Se
 }
 
 pub(super) open spec fn trace_law<'a,R: Slices<'a>>(s: &WireTables<R>, calls: Seq<Request>, terminal: Terminal) -> bool {
-    &&& calls.len() <= 8
+    &&& calls.len() <= 7
     &&& permitted(s,calls)
     &&& terminal matches Some((key,_)) ==> calls.len() > 0 && calls.last() == key
 }
@@ -568,9 +566,7 @@ pub(super) proof fn structural_trace<'a,R:Slices<'a>>(s: &WireTables<R>, h: Decl
             assert(permitted(s,strings.1) && strings.1.len() <= 1);
         }
     }
-    let count = s.resolved_program_count().1;
-    let programs = s.program_bytes().1;
-    assert(permitted(s,count) && count.len() <= 1);
+    let programs = s.resolved_program_count().1;
     assert(permitted(s,programs) && programs.len() <= 2);
 }
 

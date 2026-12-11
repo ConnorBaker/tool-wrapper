@@ -624,6 +624,15 @@ proof without changing the shipping Rust. For these routines it increased
 proof material and added toolchain and model obligations, so the maintained
 gate stays with Verus.
 
+Anneal `0.2.0-alpha.17` checks Lean proofs against captured Rust MIR and
+layouts. Its experimental profile covers some borrowed slices and raw
+pointer operations. A proof receipt binds the MIR and its assumptions.
+Capture fidelity, code generation, and external calls remain separate
+obligations. The released toolchain targets x86-64 Linux. The review used
+upstream source and verification evidence.
+[Architecture](https://github.com/google/anneal/blob/anneal-v0.2.0-alpha.17/docs/architecture.md)
+· [MIR profile](https://github.com/google/anneal/blob/anneal-v0.2.0-alpha.17/docs/alpha.md#experimental-mir-profile-v2-borrowed-slices-and-raw-pointers)
+
 ### Native ELF and response adapter experiments
 
 Two aarch64 Kani trials ran the pinned `object` program and section table
@@ -671,3 +680,14 @@ proved the same rendered bytes, trace, retained owners, admission and edit
 presence for every modeled field history. Verus rejects dropping the bytes
 of a selected splice. The expanded production Rust is identical.
 [Field denotation](../src/response/paths.rs) · [Splice law](../src/byte_edits.rs)
+
+At a nonzero program-table offset the pinned reader resolves the count
+while reading the table. Admission now uses that count once and derives
+the byte extent in the shared driver. A zero offset still resolves the
+count independently. The comparison proof preserves the original count,
+extent, structural result and ordered physical loads for every modeled
+header, image and prior cache request sequence. The repeated logical
+request can never be the first failed physical load. The source and proof
+are 11 physical lines shorter. Across 18 layouts, including injected
+read errors, 255 paired native runs agreed on file effects and reports.
+[Table driver](../src/artifact/table_driver.rs) · [Wire proof](../proof/elf_wire_tables.rs)

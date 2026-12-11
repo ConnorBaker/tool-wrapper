@@ -179,7 +179,6 @@ proof_trait! {
             spec fn row_kind(&self, row: Self::Raw) -> RowKind;
             spec fn string_bytes(&self, row: Self::Raw) -> Observation<Seq<u8>, Self::Error>;
             spec fn resolved_program_count(&self) -> Observation<u32, Self::Error>;
-            spec fn program_bytes(&self) -> Observation<u64, Self::Error>;
             spec fn format_error() -> Self::Error;
             spec fn compressed_names_error() -> Self::Error;
         }
@@ -211,11 +210,6 @@ proof_trait! {
             ensures self.ready(final(state)),
                 step_refines(self.resolved_program_count(), r, old(state), final(state), |e| Self::read_failure(e)),
         }
-        fn programs(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<u64, Self::Error>) {
-            requires self.ready(old(state)), old(state).terminal() is None,
-            ensures self.ready(final(state)),
-                step_refines(self.program_bytes(), r, old(state), final(state), |e| Self::read_failure(e)),
-        }
         fn malformed(&self) -> (r: Self::Error) { ensures r == Self::format_error(), }
         fn compressed_names(&self) -> (r: Self::Error) { ensures r == Self::compressed_names_error(), }
     }
@@ -241,10 +235,9 @@ macro_rules! table_steps {
             reject(!names_ok, $s.malformed(), S::format_error());
             count: u32 = $s.program_count() / $s.resolved_program_count();
             reject(($h.program_offset == 0) != (count == 0), $s.malformed(), S::format_error());
-            programs: u64 = $s.programs() / $s.program_bytes();
             result(Headers { size: $h.file_size, header_size: $h.header_size,
                 section_headers: ($h.section_offset, (64 * rows.len() as u64) as u64),
-                program_headers: ($h.program_offset, programs) }, rows, names)
+                program_headers: ($h.program_offset, (56 * count as u64) as u64) }, rows, names)
         )
     };
     (@spec $calls:ident; reject($guard:expr, $exec:expr, $err:expr); $($next:tt)*) => {

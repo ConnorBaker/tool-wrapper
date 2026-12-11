@@ -87,7 +87,9 @@ then applies the image bounds and edit-isolation law to the declared regions.
 
 Once the file-version policy accepts the header, the order of structural
 observations is the section table, the selected name index and its table,
-the resolved program count, then the program table. The first failed
+then the program table and its resolved count. A zero program-table offset
+still requires resolving the count. At a nonzero offset the count is the
+length of the table admitted by the pinned reader. The first failed
 observation supplies the result. On success each table is tied to its
 declared file coordinates, and row projection uses that particular name
 table even when another region contains equal bytes.
@@ -137,7 +139,7 @@ relates the transferred bytes to the stable image. The write relates the
 acknowledged prefix and any uncertain direct-I/O interval to the final image.
 [Cursor law](../proof/transfers.rs)
 
-Admission issues at most eight logical byte requests drawn from at most
+Admission issues at most seven logical byte requests drawn from at most
 five distinct metadata intervals. Their coordinates come from the fixed
 header, section zero, the full section and program tables and the selected
 name table. The cache keeps successful blocks in place during metadata
