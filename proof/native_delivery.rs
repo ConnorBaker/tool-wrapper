@@ -304,6 +304,7 @@ fn drive<'a, P, S>(
         launch::reported(final(parent).state().stage,watched_mask(),P::pipe_diagnostic(),r),
         crate::native_commit::retains(&old(parent).actor(),&final(parent).actor()),
         launch::signal_reported(final(parent).state().stage,final(signals),r),
+        signals::extended(old(signals),final(signals),launch::signal_steps(r.restoration)),
         launch::lease_report(old(parent),final(parent),old(command),final(command),lease,r),
         launch::group_report(&old(parent).actor(),&final(parent).actor(),final(parent).state().stage,final(command).invocation().1),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
@@ -327,6 +328,7 @@ fn supervise_command<P, S, K>(
         launch::reported(final(parent).state().stage,watched_mask(),P::pipe_diagnostic(),r),
         crate::native_commit::retains(&old(parent).actor(),&final(parent).actor()),
         launch::signal_reported(final(parent).state().stage,final(signals),r),
+        signals::extended(old(signals),final(signals),launch::signal_steps(r.restoration)),
         launch::lease_report(old(parent),final(parent),old(command),final(command),lease,r),
         launch::group_report(&old(parent).actor(),&final(parent).actor(),final(parent).state().stage,final(command).invocation().1),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
@@ -352,6 +354,7 @@ pub(super) fn run_command<P, S, K>(
         launch::reported(final(parent).state().stage,watched_mask(),P::pipe_diagnostic(),r.0),
         crate::native_commit::retains(&old(parent).actor(),&final(parent).actor()),
         launch::signal_reported(final(parent).state().stage,final(signals),r.0),
+        signals::extended(old(signals),final(signals),launch::signal_steps(r.0.restoration)),
         launch::lease_report(old(parent),final(parent),&command,&r.1,lease,r.0),
         launch::group_report(&old(parent).actor(),&final(parent).actor(),final(parent).state().stage,r.1.invocation().1),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>

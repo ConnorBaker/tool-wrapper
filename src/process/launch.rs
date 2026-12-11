@@ -31,6 +31,7 @@ impl<M, A> ChildSetup<M, A> {
         requires old(signals).phase() == signals::Phase::Ready(self.saved().1,self.saved().2),
         ensures signals::restoration(final(signals).phase(),self.saved().1,self.saved().2) == Some(r),
             r is Attempted, signals::mask_boundary(final(signals),self.saved().1),
+        signals::extended(old(signals),final(signals),2),
     ))]
     pub(super) fn restore<S: SignalIo<Mask = M, Child = A>>(
         &self,
@@ -234,6 +235,14 @@ verus! {
         }
     }
 
+    pub(super) open spec fn signal_steps<E>(restoration: SignalRestoration<E>) -> nat {
+        match restoration {
+            SignalRestoration::Unchanged => 1,
+            SignalRestoration::Rollback { .. } => 3,
+            SignalRestoration::Attempted { .. } => 4,
+        }
+    }
+
     pub(super) open spec fn signal_reported<S: SignalIo>(
         stage: Stage<S::Mask,S::Error>, io: &S, r: Report<S::Error>,
     ) -> bool {
@@ -241,12 +250,14 @@ verus! {
             r.outcome matches CommandResult::SetupFailed(e) && match r.restoration {
                 SignalRestoration::Unchanged => io.phase() == signals::Phase::BlockFailed(e),
                 SignalRestoration::Rollback { mask } => io.phase() matches signals::Phase::RollbackAttempted(saved, original, rollback)
-                    && original == e && rollback == mask && signals::mask_boundary(io, saved),
+                    && original == e && rollback == mask && signals::mask_boundary(io, saved)
+                    && io.phase_at((io.observations().len() - 1) as int) == signals::Phase::SetupFailed(saved,e),
                 _ => false,
             }
         } else {
             exists|mask:S::Mask, action:S::Child| #[trigger] signals::restoration(io.phase(), mask, action) == Some(r.restoration)
                 && signals::mask_boundary(io, mask)
+                && io.phase_at((io.observations().len() - 2) as int) == signals::Phase::Ready(mask,action)
         }
     }
 }
@@ -366,7 +377,7 @@ proof_trait! {
         fn release(&mut self, signals: &impl SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>) -> (r: ()) {
             requires old(self).state().saved matches Some(setup) &&
                 signals::restoration(signals.phase(), setup.saved().1, setup.saved().2) is Some,
-            ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
+            ensures final(self).actor() == old(self).actor(),
                 final(self).invoked() == old(self).invoked(),
                 final(self).inherited() == old(self).inherited(), final(self).table() == old(self).table(),
                 final(self).state() == (State { saved: None, ..old(self).state() }),
@@ -431,6 +442,7 @@ verus! {
         lease_report(old(io),final(io),old(command),final(command),lease,r),
         crate::native_commit::retains(&old(io).actor(),&final(io).actor()),
         signal_reported(final(io).state().stage,final(signals),r),
+        signals::extended(old(signals),final(signals),signal_steps(r.restoration)),
         group_report(&old(io).actor(),&final(io).actor(),final(io).state().stage,final(command).invocation().1),
 ))]
 pub(super) fn run<P, S>(
@@ -459,6 +471,7 @@ where
         mask,
         action,
     };
+    proof_decl! { let ghost blocked = *signals; }
     io.protect(setup);
     let group = io.select_group();
     proof_decl! { let ghost selected = io.actor(); }
@@ -507,11 +520,12 @@ where
         }
     };
     let restoration = setup.restore(signals);
-    proof! { crate::native_commit::retain(&selected,&started_actor,&io.actor()); }
-    proof_decl! { let ghost supervised = io.actor(); }
+    proof! {
+        crate::native_commit::retain(&selected,&started_actor,&io.actor());
+        signals::chain(old(signals),&blocked,signals,2,2);
+    }
     io.release(signals);
     proof! {
-        crate::native_commit::retain(&selected,&supervised,&io.actor());
         crate::native_commit::retain(&old(io).actor(),&selected,&io.actor());
         assert(group_report(&old(io).actor(),&io.actor(),io.state().stage,command.invocation().1));
         assert(signals::restoration(signals.phase(), mask, action) == Some(restoration));

@@ -566,6 +566,7 @@ pub(crate) fn run_command<K,S,P,const MUSL:bool>(
         files::captured_bindings(command.captures(),pipes.table()),
     ensures launch::reported(r.1@.stage,delivery::watched_mask(),Error::ImplicitPipes,r.0),
         launch::signal_reported(r.1@.stage,&r.1@.restored,r.0),
+        signals::extended(old(signals),&r.1@.restored,launch::signal_steps(r.0.restoration)),
         launch::group_report(&pipes,&r.1@.retiring,r.1@.stage,r.1@.command.invocation().1),
         final(process).queries() == old(process).queries().push(delivery::getpid_opcode(arch)),
         r.1@.command.identity@ == command.identity@,

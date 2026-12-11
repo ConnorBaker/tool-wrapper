@@ -221,7 +221,7 @@ verus! {
             ==> #[trigger] after.phase_at(i) == before.phase_at(i)
     }
 
-    proof fn chain<S: SignalIo>(before:&S, cut:&S, after:&S, left:nat, right:nat)
+    pub(super) proof fn chain<S: SignalIo>(before:&S, cut:&S, after:&S, left:nat, right:nat)
         requires extended(before,cut,left), extended(cut,after,right),
         ensures extended(before,after,left+right),
     {
@@ -267,8 +267,9 @@ type SetupResult<M, A, E> = Result<(M, A), (E, SignalRestoration<E>)>;
         Err((error, SignalRestoration::Unchanged)) => extended(old(io),final(io),1)
             && final(io).phase() == Phase::BlockFailed(error),
         Err((error, SignalRestoration::Rollback { mask })) =>
-            extended(old(io),final(io),3) && final(io).phase() matches Phase::RollbackAttempted(saved, original, rollback) &&
-                original == error && rollback == mask && mask_boundary(final(io), saved),
+            extended(old(io),final(io),3) && (final(io).phase() matches Phase::RollbackAttempted(saved, original, rollback) &&
+                original == error && rollback == mask && mask_boundary(final(io), saved)
+                && final(io).phase_at((final(io).observations().len() - 1) as int) == Phase::SetupFailed(saved,error)),
         _ => false,
     },
 ))]
