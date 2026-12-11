@@ -1,6 +1,6 @@
 //! Refine the last directory stream's destructor to the native release.
 
-use crate::native_commit::{Abi, Call, arm, musl_return, x86};
+use crate::native_commit::{self, Abi, Call, arm, musl_return, x86};
 use crate::native_direct_output::close_call;
 use crate::native_directory::{Physical, has_slot};
 use crate::native_dirstream::{EINTR, close_continues};
@@ -50,6 +50,12 @@ pub(crate) open spec fn release_order(
     }
 }
 
+pub(crate) open spec fn observed_close<I:Physical + ?Sized>(before:&I, after:&I, call:Call, raw:i64)->bool {
+    &&& after.history()==before.history().push((call,native_commit::unit_word(raw)))
+    &&& native_commit::carries_slots(before,after)
+    &&& native_commit::current_slots(after)==after.slots()
+}
+
 pub(crate) trait Streams: Physical {
     // Resource identities for initialized and uniquely owned DIR allocations
     // come from the same slots used by the acquisition route.
@@ -63,7 +69,8 @@ pub(crate) trait Streams: Physical {
     // DIR allocation and preserves the observable close errno.
     fn free_stream(&mut self, dir: usize, errno:i32) -> (kept:i32)
         requires old(self).allocations().contains_key(dir),
-        ensures final(self).allocations() == old(self).allocations().remove(dir),
+        ensures native_commit::unchanged_history(old(self),final(self)),
+            final(self).allocations() == old(self).allocations().remove(dir),
             final(self).slots() == old(self).slots(), kept == errno,
             final(self).events() == old(self).events().push(Event::Free(dir)),
             final(self).frame() == old(self).frame(),
@@ -73,6 +80,7 @@ pub(crate) trait Streams: Physical {
     fn kernel_close(&mut self, opcode:u32, fd:i32) -> (raw:i64)
         requires has_slot(old(self).slots(),fd), old(self).returning_context(),
         ensures -4095 <= raw <= 0,
+            observed_close(old(self),final(self),Call::Close(opcode,fd),raw),
             final(self).slots() == old(self).slots().remove(fd as u32),
             final(self).allocations() == old(self).allocations(),
             final(self).events() == old(self).events().push(Event::Close(Call::Close(opcode,fd),raw)),
@@ -87,6 +95,7 @@ fn syscall_gnu<I:Streams>(io:&mut I, abi:Abi, fd:i32) -> (r:(i64,i32,i32))
         final(io).slots() == old(io).slots().remove(fd as u32),
         final(io).allocations() == old(io).allocations(),
         final(io).events() == old(io).events().push(Event::Close(close_call(abi,fd),r.0)),
+        observed_close(old(io),final(io),close_call(abi,fd),r.0),
         final(io).frame() == old(io).frame(),
         final(io).returning_context(),
 {
@@ -119,6 +128,7 @@ fn syscall_musl<I:Streams>(io:&mut I, abi:Abi, fd:i32) -> (r:(i64,i32,i32))
         final(io).slots() == old(io).slots().remove(fd as u32),
         final(io).allocations() == old(io).allocations(),
         final(io).events() == old(io).events().push(Event::Close(close_call(abi,fd),r.0)),
+        observed_close(old(io),final(io),close_call(abi,fd),r.0),
         final(io).frame() == old(io).frame(),
         final(io).returning_context(),
 {
@@ -137,6 +147,7 @@ fn closedir<I:Streams>(io:&mut I, target:Target, dir:usize) -> (r:(i64,i32,i32))
         final(io).allocations() == old(io).allocations().remove(dir),
         final(io).slots() == old(io).slots().remove(old(io).allocations()[dir] as u32),
         final(io).events() == old(io).events() + release_order(target,dir,old(io).allocations()[dir],r.0),
+        observed_close(old(io),final(io),close_call(target.abi(),old(io).allocations()[dir]),r.0),
         final(io).frame() == old(io).frame(),
         final(io).returning_context(),
 {
@@ -163,6 +174,7 @@ pub(crate) fn drop_directory<I:Streams>(io:&mut I, target:Target, dir:usize) -> 
         final(io).allocations() == old(io).allocations().remove(dir),
         final(io).slots() == old(io).slots().remove(old(io).allocations()[dir] as u32),
         final(io).events() == old(io).events() + release_order(target,dir,old(io).allocations()[dir],r.raw),
+        observed_close(old(io),final(io),close_call(target.abi(),old(io).allocations()[dir]),r.raw),
         final(io).frame() == old(io).frame(),
         final(io).returning_context(),
 {
@@ -187,6 +199,7 @@ fn close_raw<I:Streams>(io:&mut I, target:Target, fd:i32) -> (raw:i64)
         final(io).slots() == old(io).slots().remove(fd as u32),
         final(io).allocations() == old(io).allocations(),
         final(io).events() == old(io).events().push(Event::Close(close_call(target.abi(),fd),raw)),
+        observed_close(old(io),final(io),close_call(target.abi(),fd),raw),
         final(io).frame() == old(io).frame(), final(io).returning_context(),
 {
     match target {
@@ -204,6 +217,7 @@ pub(crate) fn drop_raw_owner<I:Streams>(io:&mut I, target:Target, fd:i32) -> (ra
         final(io).slots() == old(io).slots().remove(fd as u32),
         final(io).allocations() == old(io).allocations(),
         final(io).events() == old(io).events().push(Event::Close(close_call(target.abi(),fd),raw)),
+        observed_close(old(io),final(io),close_call(target.abi(),fd),raw),
         final(io).frame() == old(io).frame(), final(io).returning_context(),
 { pinned!("drop-raw-owner.rs") }
 

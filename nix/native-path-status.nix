@@ -110,15 +110,15 @@ runCommand "native-path-status" { } ''
     awk '
       NR < 167 || NR > 202 {next}
       NR == 169 {
-        print "proof! { assert(io.history().skip(initial.len() as int) =~= seq![Observation::CacheLoad(statx_availability)]); }"
+        print "proof! { assert(io.status_history().skip(initial.len() as int) =~= seq![Observation::CacheLoad(statx_availability)]); }"
       }
       NR == 175 {
-        print "proof! { let tail=seq![Observation::CacheLoad(second)]; assert(io.history() =~= initial+seq![Observation::CacheLoad(statx_availability)]+query@+tail); conclude(initial,io.history(),target.abi(),linkage,base,path@,statx_availability,query@,tail,answer,Some(answer)); }"
+        print "proof! { let tail=seq![Observation::CacheLoad(second)]; assert(io.status_history() =~= initial+seq![Observation::CacheLoad(statx_availability)]+query@+tail); conclude(initial,io.status_history(),target.abi(),linkage,base,path@,statx_availability,query@,tail,answer,Some(answer)); }"
       }
       NR == 194 || NR == 197 {
         stored=(NR == 194 ? "Cache::Present" : "Cache::Unavailable");
         selected=(NR == 194 ? "Some(answer)" : "None");
-        print "proof! { let tail=seq![Observation::CacheLoad(second)]+receipt@+seq![Observation::CacheStore(" stored ")]; assert(io.history() =~= initial+seq![Observation::CacheLoad(statx_availability)]+query@+tail); assert(decision(tail,target.abi(),linkage,statx_availability,answer," selected ")); conclude(initial,io.history(),target.abi(),linkage,base,path@,statx_availability,query@,tail,answer," selected "); }"
+        print "proof! { let tail=seq![Observation::CacheLoad(second)]+receipt@+seq![Observation::CacheStore(" stored ")]; assert(io.status_history() =~= initial+seq![Observation::CacheLoad(statx_availability)]+query@+tail); assert(decision(tail,target.abi(),linkage,statx_availability,answer," selected ")); conclude(initial,io.status_history(),target.abi(),linkage,base,path@,statx_availability,query@,tail,answer," selected "); }"
       }
       {print}
     ' "$rust" | sed -e '/^[[:space:]]*\/\//d' -e '/let mut buf:/d' \
@@ -135,8 +135,8 @@ runCommand "native-path-status" { } ''
     cat <<'RUST'
       proof! {
           let tail=if statx_availability is Unknown {seq![Observation::CacheStore(Cache::Present)]} else {Seq::empty()};
-          assert(io.history() =~= initial+seq![Observation::CacheLoad(statx_availability)]+query@+tail);
-          conclude(initial,io.history(),target.abi(),linkage,base,path@,statx_availability,query@,tail,answer,Some(answer));
+          assert(io.status_history() =~= initial+seq![Observation::CacheLoad(statx_availability)]+query@+tail);
+          conclude(initial,io.status_history(),target.abi(),linkage,base,path@,statx_availability,query@,tail,answer,Some(answer));
       }
   RUST
     echo 'Some(answer)'

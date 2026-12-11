@@ -34,7 +34,7 @@ pub(super) enum Call {
     Path(u32,Seq<u8>,Raw),
 }
 
-pub(super) trait Observed:Sized {
+pub(super) trait Observed:Sized + crate::native_commit::Observations {
     type Context;
     spec fn context(&self)->Self::Context;
     spec fn metadata(&self)->Seq<Call>;
@@ -44,16 +44,20 @@ pub(super) trait Kernel:Observed+Utf8 {
     // Only successful metadata replies expose initialized mode and blksize.
     fn fstat(&mut self,number:u32,fd:i32)->(raw:Raw)
         ensures valid(raw), final(self).context()==old(self).context(),
+            crate::native_commit::unchanged_history(old(self),final(self)),
             final(self).metadata()==old(self).metadata().push(Call::Direct(number,fd,raw));
     fn probe(&mut self,number:u32,fd:i32,cmd:i32)->(raw:i64)
         requires cmd==1,
         ensures -4095<=raw<=1, final(self).context()==old(self).context(),
+            crate::native_commit::unchanged_history(old(self),final(self)),
             final(self).metadata()==old(self).metadata().push(Call::Probe(number,fd,cmd,raw));
     fn statat(&mut self,number:u32,fd:i32,path:&[u8],flags:u32)->(raw:Raw)
         ensures valid(raw), final(self).context()==old(self).context(),
+            crate::native_commit::unchanged_history(old(self),final(self)),
             final(self).metadata()==old(self).metadata().push(Call::At(number,fd,path@,flags,raw));
     fn stat(&mut self,number:u32,path:&[u8])->(raw:Raw)
         ensures valid(raw), final(self).context()==old(self).context(),
+            crate::native_commit::unchanged_history(old(self),final(self)),
             final(self).metadata()==old(self).metadata().push(Call::Path(number,path@,raw));
 }
 
@@ -125,6 +129,7 @@ fn done(target:Target,raw:Raw)->(r:Result<BlockStat,i32>)
 pub(super) fn read<K:Kernel>(io:&mut K,target:Target,fd:i32)->(r:Result<BlockStat,i32>)
     requires fd>=0,
     ensures final(io).context()==old(io).context(),
+        crate::native_commit::unchanged_history(old(io),final(io)),
         observed(target,fd,final(io).metadata().skip(old(io).metadata().len() as int),r),
 {
     let abi=target.architecture();

@@ -83,14 +83,19 @@ pub(super) trait Directory:State+native_directory_stat::Kernel {
     // no third argument and its hardware register value is unspecified.
     fn flags(&mut self,number:u32,fd:i32,command:i32)->(raw:i64)
         requires fd>=0, command==F_GETFL, old(self).context().slots.contains_key(fd as u32),
-        ensures final(self).metadata()==old(self).metadata(), final(self).context().frame==old(self).context().frame,
+        ensures crate::native_commit::unchanged_history(old(self),final(self)), final(self).metadata()==old(self).metadata(), final(self).context().frame==old(self).context().frame,
             final(self).context().returning_context==old(self).context().returning_context, final(self).context().events==old(self).context().events.push(Event::Flags(number,fd,command,raw)),
             -4095<=raw<=i32::MAX, final(self).context().slots==old(self).context().slots,
             final(self).context().allocations==old(self).context().allocations;
 
     fn install(&mut self,call:native_fcntl::Request)->(raw:i64)
         requires call.fd>=0, call.command==2, call.argument==1, old(self).context().slots.contains_key(call.fd as u32),
-        ensures final(self).metadata()==old(self).metadata(), final(self).context().frame==old(self).context().frame,
+        ensures crate::native_commit::carries_slots(old(self),final(self)),
+            final(self).history()==old(self).history().push((
+                crate::native_commit::Call::SetFlags(call.opcode,call.fd,call.argument),
+                crate::native_commit::unit_word(raw))),
+            crate::native_commit::current_slots(final(self))==final(self).context().slots,
+            final(self).metadata()==old(self).metadata(), final(self).context().frame==old(self).context().frame,
             final(self).context().returning_context==old(self).context().returning_context, final(self).context().events==old(self).context().events.push(Event::Install(call,raw)), -4095<=raw<=0,
             final(self).context().slots==native_directory::marked(old(self).context().slots,call.fd,raw),
             final(self).context().allocations==old(self).context().allocations,
@@ -98,7 +103,7 @@ pub(super) trait Directory:State+native_directory_stat::Kernel {
 
     fn allocate(&mut self,fd:i32,target:Target,count:usize)->(r:Result<Self::Stream,i32>)
         requires fd>=0, 0<count, old(self).context().slots.contains_key(fd as u32),
-        ensures final(self).metadata()==old(self).metadata(), final(self).context().frame==old(self).context().frame,
+        ensures crate::native_commit::unchanged_history(old(self),final(self)), final(self).metadata()==old(self).metadata(), final(self).context().frame==old(self).context().frame,
             final(self).context().returning_context==old(self).context().returning_context, final(self).context().slots==old(self).context().slots,
             final(self).context().events==old(self).context().events.push(Event::Allocate(fd,count,unit(r))),
             match r {
@@ -194,7 +199,7 @@ pub(super) open spec fn allocation_effect<S:ScanState>(prior:Allocations,after:A
 
 fn getfl<K:Directory>(io:&mut K,target:Target,fd:i32)->(out:(i32,i32,Ghost<i64>))
     requires fd>=0, old(io).context().slots.contains_key(fd as u32),
-    ensures final(io).metadata()==old(io).metadata(), final(io).context().frame==old(io).context().frame,
+    ensures crate::native_commit::unchanged_history(old(io),final(io)), final(io).metadata()==old(io).metadata(), final(io).context().frame==old(io).context().frame,
         final(io).context().returning_context==old(io).context().returning_context,
         final(io).context().slots==old(io).context().slots,
         final(io).context().allocations==old(io).context().allocations,
@@ -209,7 +214,7 @@ fn getfl<K:Directory>(io:&mut K,target:Target,fd:i32)->(out:(i32,i32,Ghost<i64>)
 
 fn cloexec<K:Directory>(io:&mut K,target:Target,fd:i32)->(out:(Result<(),i32>,Ghost<i64>))
     requires fd>=0, old(io).context().slots.contains_key(fd as u32),
-    ensures final(io).metadata()==old(io).metadata(), final(io).context().frame==old(io).context().frame,
+    ensures crate::native_commit::retains(old(io),final(io)), final(io).metadata()==old(io).metadata(), final(io).context().frame==old(io).context().frame,
         final(io).context().returning_context==old(io).context().returning_context,
         final(io).context().slots==native_directory::marked(old(io).context().slots,fd,out.1@),
         final(io).context().allocations==old(io).context().allocations,
@@ -241,7 +246,8 @@ pub(super) closed spec fn sampled_admission<S:ScanState,F>(
 
 pub(super) fn fdopendir<K:Directory>(io:&mut K,target:Target,fd:i32)->(r:Result<K::Stream,i32>)
     requires fd>=0, old(io).context().slots.contains_key(fd as u32),
-    ensures sampled_admission(target,fd,old(io).context(),final(io).context(),
+    ensures crate::native_commit::retains(old(io),final(io)),
+        sampled_admission(target,fd,old(io).context(),final(io).context(),
             final(io).metadata().skip(old(io).metadata().len() as int),r),
         final(io).context().slots.contains_key(fd as u32),
         final(io).context().slots[fd as u32].descriptor.description==old(io).context().slots[fd as u32].descriptor.description,

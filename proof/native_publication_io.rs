@@ -1268,6 +1268,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Publication<P,File,C,Error> for Nat
             if valid { Lift::Parent } else { Lift::PathRejected(Event::Parent(asked,answer)) }, parent)
     }
 
+    #[verifier::rlimit(65)]
     fn destination(&mut self, parent:&File, name:&[u8]) -> (r:Lookup<bool,Error>) {
         let valid = safe_string(name);
         let ghost asked = name@;
@@ -1277,6 +1278,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Publication<P,File,C,Error> for Nat
             if valid { Lift::Destination } else { Lift::PathRejected(Event::Destination(*parent,asked,answer)) })
     }
 
+    #[verifier::rlimit(65)]
     fn rename(&mut self, from:&P, parent:&File, name:&[u8], exclusive:bool) -> (r:Result<(),Error>) {
         let path = from.as_bytes();
         let valid = safe_string(path) && safe_string(name);

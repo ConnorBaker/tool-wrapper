@@ -631,6 +631,16 @@ the recursive namespace proof per-operation obligations for its open,
 child and rmdir snapshots. Mount context belongs to the native directory
 identity. Alias effects and concurrent namespace changes are covered only
 under the corresponding namespace premises.
+
+The recursive adapter carries the caller's existing raw descriptor receipts
+and table samples. Recursive open attempts, fdopendir's flag update and one
+raw close append receipts. Metadata, unlink and DIR deallocation preserve
+those receipts. The public named traversal exports this prefix law together
+with the namespace pruning law and unchanged final descriptor table. Linux
+supplies the exact raw replies and the physical slot transitions specified
+at those boundaries. [Observation law](../proof/native_commit.rs) ·
+[Named composition](../proof/scratch_tree.rs)
+
 [Frame bridge](../proof/native_dirstream.rs) ·
 [Linux relative lookup](https://man7.org/linux/man-pages/man2/openat.2.html) ·
 [Linux relative removal](https://man7.org/linux/man-pages/man2/unlinkat.2.html)

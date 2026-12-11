@@ -34,6 +34,7 @@ pub(super) enum Call {
     Sync(u32, i32),
     StatFd(u32, i32),
     StatusFlags(u32,i32,u32),
+    SetFlags(u32,i32,u64),
     StatAt(u32, i32, Seq<u8>, u32),
     Unlink(u32, i32, Seq<u8>, u32),
     UnlinkPath(u32, Seq<u8>),
@@ -108,11 +109,11 @@ pub(super) trait Observations {
     spec fn interruptions_left(&self, call: Call) -> nat;
 }
 
-pub(super) open spec fn current_slots<I:Observations>(io:&I) -> Slots {
+pub(super) open spec fn current_slots<I:Observations + ?Sized>(io:&I) -> Slots {
     io.slots_at(io.history().len() as int)
 }
 
-pub(super) open spec fn carries_slots<I:Observations>(before:&I, after:&I) -> bool {
+pub(super) open spec fn carries_slots<I:Observations + ?Sized>(before:&I, after:&I) -> bool {
     forall|i:int| 0 <= i <= before.history().len() ==>
         #[trigger] after.slots_at(i) == before.slots_at(i)
 }
@@ -158,6 +159,22 @@ pub(super) open spec fn opening<I:Observations>(before:&I, after:&I, call:Call, 
     &&& forall|i:int| before.history().len() <= i < after.history().len() ==>
         #[trigger] after.slots_at(i) == current_slots(before)
     &&& allocated(current_slots(before),current_slots(after),call,reply)
+}
+
+pub(super) open spec fn retains<I:Observations + ?Sized>(before:&I, after:&I)->bool {
+    before.history().is_prefix_of(after.history()) && carries_slots(before,after)
+}
+
+pub(super) open spec fn unchanged_history<I:Observations + ?Sized>(before:&I, after:&I)->bool {
+    before.history()==after.history() && carries_slots(before,after)
+}
+
+pub(super) proof fn retain<I:Observations>(before:&I, step:&I, after:&I)
+    requires retains(before,step), retains(step,after),
+    ensures retains(before,after),
+{
+    carry_slots(before,step,after);
+    assert(after.history().take(before.history().len() as int) =~= before.history());
 }
 
 pub(super) proof fn carry_slots<I:Observations>(before:&I, during:&I, after:&I)

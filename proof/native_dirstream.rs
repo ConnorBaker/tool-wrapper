@@ -2,7 +2,8 @@
 
 use crate::inheritance::{Descriptor, DescriptorTable};
 use crate::native_commit::{
-    Abi, Call, Observations, OpenRequest, extend, fd_reply, finished, interrupted, musl_return,
+    self, Abi, Call, Observations, OpenRequest, extend, fd_reply, finished, interrupted,
+    musl_return,
 };
 use crate::native_directory::{self, Physical};
 use crate::native_fcntl::Target;
@@ -328,6 +329,8 @@ pub(super) trait DirectoryOpen: Observations + native_unlink::Kernel<Scope:Direc
             -4095 <= raw <= i32::MAX,
             crate::native_commit::retry_attempt(old(self), final(self), request.call(),
                 crate::native_commit::fd_word(raw)),
+            native_commit::carries_slots(old(self), final(self)),
+            native_commit::current_slots(final(self)) == final(self).slots(),
             final(self).returning_context(),
             final(self).allocations() == old(self).allocations(),
             final(self).frame() == old(self).frame(),
@@ -401,6 +404,8 @@ fn try_open<I:DirectoryOpen>(
     ensures
         crate::native_commit::retry_attempt(old(io),final(io),directory_request(target,parent@,path@),fd_reply(r)),
         binds_open(old(io),final(io),parent@,path@,r),
+        native_commit::retains(old(io), final(io)),
+        native_commit::current_slots(final(io)) == final(io).slots(),
         final(io).allocations() == old(io).allocations(),
         final(io).frame() == old(io).frame(),
         final(io).returning_context(),
@@ -428,6 +433,8 @@ fn retry_open<I:DirectoryOpen>(
     ensures
         finished(directory_request(target,parent@,path@), old(io).history(), final(io).history(), fd_reply(r)),
         binds_open(old(io),final(io),parent@,path@,r),
+        native_commit::retains(old(io), final(io)),
+        native_commit::current_slots(final(io)) == final(io).slots(),
         final(io).allocations() == old(io).allocations(),
         final(io).frame() == old(io).frame(),
         final(io).returning_context(),
@@ -444,6 +451,8 @@ pub(super) fn open_directory<I:DirectoryOpen>(
     ensures
         finished(directory_request(target,parent_fd,p@), old(io).history(), final(io).history(), fd_reply(r)),
         binds_open(old(io),final(io),parent_fd,p@,r),
+        native_commit::retains(old(io), final(io)),
+        native_commit::current_slots(final(io)) == final(io).slots(),
         final(io).allocations() == old(io).allocations(),
         final(io).frame() == old(io).frame(),
         final(io).returning_context(),

@@ -61,7 +61,7 @@ pub(super) enum Observation {
 
 
 pub(super) trait History:Physical + Sized {
-    spec fn history(&self)->Seq<Observation>;
+    spec fn status_history(&self)->Seq<Observation>;
     spec fn linked(&self)->bool;
 }
 
@@ -79,17 +79,17 @@ pub(super) trait Kernel:History {
     // by this invocation, allowing concurrent observations of prior stores.
     fn cache_load(&mut self)->(r:Cache)
         ensures unchanged(old(self),final(self)),
-            final(self).history()==old(self).history().push(Observation::CacheLoad(r));
+            final(self).status_history()==old(self).status_history().push(Observation::CacheLoad(r));
 
     fn cache_store(&mut self,value:Cache)
         ensures unchanged(old(self),final(self)),
-            final(self).history()==old(self).history().push(Observation::CacheStore(value));
+            final(self).status_history()==old(self).status_history().push(Observation::CacheStore(value));
 
     fn statx_word(&mut self,opcode:u32,base:i32,path:Option<&[u8]>,flags:u32,mask:u32)->(r:Raw<Statx>)
         requires safe_path(path),
         ensures unchanged(old(self),final(self)), initialized(r),
             path is None ==> r.word<0,
-            final(self).history()==old(self).history().push(
+            final(self).status_history()==old(self).status_history().push(
                 Observation::Extended(StatxCall{opcode,base,path:bytes(path),flags,mask},r));
 
 
@@ -97,17 +97,18 @@ pub(super) trait Kernel:History {
         requires safe_path(path),
         ensures unchanged(old(self),final(self)), initialized(r),
             path is None ==> r.word<0,
-            final(self).history()==old(self).history().push(
+            final(self).status_history()==old(self).status_history().push(
                 Observation::Legacy(Call::At(opcode,base,bytes(path),flags),r));
 
     fn lstat_word(&mut self,opcode:u32,path:&[u8])->(r:Raw<Stat>)
         requires !path@.contains(0u8),
         ensures unchanged(old(self),final(self)), initialized(r),
-            final(self).history()==old(self).history().push(
+            final(self).status_history()==old(self).status_history().push(
                 Observation::Legacy(Call::Lstat(opcode,path@),r));
 }
 
 pub(super) open spec fn preserved<K:Physical>(before:&K,after:&K)->bool {
+    &&& crate::native_commit::unchanged_history(before,after)
     &&& after.frame()==before.frame()
     &&& after.slots()==before.slots()
     &&& after.allocations()==before.allocations()
@@ -158,8 +159,8 @@ fn legacy_at<K:Kernel>(io:&mut K,target:Target,base:i32,path:Option<&[u8]>,flags
     ->(r:Result<Stat,i32>)
     requires safe_path(path),
     ensures unchanged(old(io),final(io)),
-        final(io).history().last() matches Observation::Legacy(call,raw) &&
-            final(io).history()==old(io).history().push(Observation::Legacy(call,raw)) &&
+        final(io).status_history().last() matches Observation::Legacy(call,raw) &&
+            final(io).status_history()==old(io).status_history().push(Observation::Legacy(call,raw)) &&
             call==at_call(target.abi(),base,bytes(path),flags) && r==raw_result(raw),
 {
     let opcode=match target.architecture() {
@@ -173,8 +174,8 @@ fn legacy_at<K:Kernel>(io:&mut K,target:Target,base:i32,path:Option<&[u8]>,flags
 fn legacy_named<K:Kernel>(io:&mut K,target:Target,path:&[u8])->(r:Result<Stat,i32>)
     requires !path@.contains(0u8),
     ensures unchanged(old(io),final(io)),
-        final(io).history().last() matches Observation::Legacy(call,raw) &&
-            final(io).history()==old(io).history().push(Observation::Legacy(call,raw)) &&
+        final(io).status_history().last() matches Observation::Legacy(call,raw) &&
+            final(io).status_history()==old(io).status_history().push(Observation::Legacy(call,raw)) &&
             call==legacy_path(target,path@) && r==raw_result(raw),
 {
     match target {
@@ -256,10 +257,10 @@ pub(super) closed spec fn extended_call(
 fn native_statx<K:Kernel>(io:&mut K,target:Target,base:i32,path:Option<&[u8]>,flags:u32)
     ->(r:(Result<Stat,i32>,Ghost<Seq<Observation>>))
     requires target is Gnu, safe_path(path), flags==0 || flags==NO_FOLLOW,
-    ensures unchanged(old(io),final(io)), final(io).history()==old(io).history()+r.1@,
+    ensures unchanged(old(io),final(io)), final(io).status_history()==old(io).status_history()+r.1@,
         extended_call(r.1@,target.abi(),old(io).linked(),base,bytes(path),flags,r.0),
 {
-    let ghost start=io.history();
+    let ghost start=io.status_history();
     let opcode=match target.architecture() {
         Abi::Arm=>pinned!("aarch64-statx"), Abi::X86=>pinned!("x86_64-statx"),
     };
@@ -267,13 +268,13 @@ fn native_statx<K:Kernel>(io:&mut K,target:Target,base:i32,path:Option<&[u8]>,fl
     let raw=io.statx_word(opcode,base,path,flags,BASIC_AND_BIRTH);
     let ghost visit=seq![Observation::Extended(statx_call(target.abi(),base,bytes(path),flags),raw)];
     let word=raw.word;
-    assert(io.history() =~= start+visit);
+    assert(io.status_history() =~= start+visit);
     let result=pinned!("gnu-statx-result");
-    let ghost recorded=io.history().skip(start.len() as int);
+    let ghost recorded=io.status_history().skip(start.len() as int);
     proof {
-        assert(io.history() =~= start+recorded);
+        assert(io.status_history() =~= start+recorded);
         if linked && word==-(ENOSYS as i64) {
-            assert(recorded =~= visit.push(io.history().last()));
+            assert(recorded =~= visit.push(io.status_history().last()));
         } else {
             assert(recorded =~= visit);
         }
@@ -350,10 +351,10 @@ proof fn conclude(
 
 fn try_statx<K:Kernel>(io:&mut K,target:Target,base:i32,path:&[u8])->(r:Option<Result<Stat,i32>>)
     requires target is Gnu, !path@.contains(0u8),
-    ensures unchanged(old(io),final(io)), old(io).history().is_prefix_of(final(io).history()),
-        statx_schedule(final(io).history().skip(old(io).history().len() as int),target.abi(),old(io).linked(),base,path@,r),
+    ensures unchanged(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
+        statx_schedule(final(io).status_history().skip(old(io).status_history().len() as int),target.abi(),old(io).linked(),base,path@,r),
 {
-    let ghost initial=io.history();
+    let ghost initial=io.status_history();
     let ghost linkage=io.linked();
     pinned!("rust-try-statx")
 }
@@ -384,24 +385,24 @@ pub(super) open spec fn observed(
 
 fn status<K:Kernel>(io:&mut K,target:Target,base:Option<i32>,path:&[u8])->(r:Result<Stat,i32>)
     requires !path@.contains(0u8), base is Some ==> target is Gnu,
-    ensures unchanged(old(io),final(io)), old(io).history().is_prefix_of(final(io).history()),
-        at_observed(target,old(io).linked(),base,path@,final(io).history().skip(old(io).history().len() as int),r),
+    ensures unchanged(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
+        at_observed(target,old(io).linked(),base,path@,final(io).status_history().skip(old(io).status_history().len() as int),r),
 {
-    let ghost initial=io.history();
+    let ghost initial=io.status_history();
     if matches!(target,Target::Gnu(_)) {
         let dir=base.unwrap_or(AT_FDCWD);
         let ext=try_statx(io,target,dir,path);
         if let Some(report)=ext { return report; }
     }
-    let ghost before=io.history();
+    let ghost before=io.status_history();
     let result=match base {
         Some(fd)=>legacy_at(io,target,fd,Some(path),NO_FOLLOW),
         None=>legacy_named(io,target,path),
     };
     proof {
-        let trace=io.history().skip(initial.len() as int);
-        let last=io.history().last();
-        assert(io.history() =~= before.push(last));
+        let trace=io.status_history().skip(initial.len() as int);
+        let last=io.status_history().last();
+        assert(io.status_history() =~= before.push(last));
         assert(trace.drop_last() =~= before.skip(initial.len() as int));
         assert(trace.skip((trace.len()-1) as int) =~= seq![last]);
     }
@@ -410,8 +411,8 @@ fn status<K:Kernel>(io:&mut K,target:Target,base:Option<i32>,path:&[u8])->(r:Res
 
 pub(super) fn lstat<K:Kernel>(io:&mut K,target:Target,path:&[u8])->(r:Result<Stat,i32>)
     requires !path@.contains(0u8),
-    ensures unchanged(old(io),final(io)), old(io).history().is_prefix_of(final(io).history()),
-        observed(target,old(io).linked(),path@,final(io).history().skip(old(io).history().len() as int),r),
+    ensures unchanged(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
+        observed(target,old(io).linked(),path@,final(io).status_history().skip(old(io).status_history().len() as int),r),
 {
     status(io,target,None,path)
 }
@@ -449,9 +450,9 @@ pub(super) open spec fn entry_observed(
 pub(super) fn entry<K:Kernel>(io:&mut K,target:Target,handle:usize,root:&[u8],name:&[u8])->(r:Result<Stat,i32>)
     requires !root@.contains(0u8), crate::native_reservation::component(name@), !name@.contains(0u8),
         old(io).allocations().contains_key(handle), has_slot(old(io).slots(),old(io).allocations()[handle]),
-    ensures unchanged(old(io),final(io)), old(io).history().is_prefix_of(final(io).history()),
+    ensures unchanged(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
         entry_observed(target,old(io).linked(),old(io).allocations()[handle],root@,name@,
-            final(io).history().skip(old(io).history().len() as int),r),
+            final(io).status_history().skip(old(io).status_history().len() as int),r),
 {
     match target {
         Target::Gnu(_)=>pinned!("gnu-entry"),

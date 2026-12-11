@@ -1,6 +1,7 @@
 //! One directory level of the pinned Linux recursive removal, including the
 //! order of its child actions and the distinction between iterator and child errors.
 use super::*;
+use crate::native_commit::{self, Observations};
 use crate::native_directory::{self, Finite, NativeDirectory, Physical};
 use crate::native_dirstream::{self, LiveDirectory};
 use crate::native_readdir::ScanState;
@@ -132,7 +133,7 @@ verus! {
         }
     }
 
-    pub(in crate::scratch_lease) trait Actions {
+    pub(in crate::scratch_lease) trait Actions: Observations {
         spec fn resources(&self)->(native_directory::Slots,native_directory::Allocations,crate::native_listing::ListingContext);
         spec fn calls(&self)->Seq<Call>;
         spec fn accounted(&self)->bool;
@@ -145,12 +146,14 @@ verus! {
             requires old(self).accounted(), !path@.contains(0u8), old(self).permits(None,path@),
             ensures final(self).accounted(), extends(old(self).completions(),final(self).completions()),
                 final(self).bindings()==old(self).bindings(), final(self).resources()==old(self).resources(),
+                native_commit::unchanged_history(old(self),final(self)),
                 extends(old(self).raw_ops(),final(self).raw_ops()), final(self).span()==old(self).span(), final(self).calls()==old(self).calls().push(Call{base:AT_FDCWD,name:path@,op:Operation::UnlinkPath,reply:r});
         fn unlinkat(&mut self,base:i32,name:&[u8],flags:u32)->(r:Reply)
             requires old(self).accounted(), !name@.contains(0u8),
                 old(self).permits(if base==AT_FDCWD {None} else {Some(base)},name@),
             ensures final(self).accounted(), extends(old(self).completions(),final(self).completions()),
                 final(self).bindings()==old(self).bindings(), final(self).resources()==old(self).resources(),
+                native_commit::unchanged_history(old(self),final(self)),
                 extends(old(self).raw_ops(),final(self).raw_ops()), final(self).span()==old(self).span(), final(self).calls()==old(self).calls().push(Call{base,name:name@,op:Operation::Unlink(flags),reply:r});
     }
 
@@ -162,6 +165,7 @@ verus! {
     spec fn uninterrupted<A:Actions>(before:&A,after:&A)->bool {
         &&& extends(before.completions(),after.completions())
         &&& extends(before.raw_ops(),after.raw_ops())
+        &&& native_commit::retains(before,after)
         &&& before.span()==after.span()
     }
 
@@ -169,6 +173,7 @@ verus! {
         requires uninterrupted(first,middle),uninterrupted(middle,last),
         ensures uninterrupted(first,last),
     {
+        native_commit::retain(first,middle,last);
         assert forall|p:int| 0<=p<first.completions().len() implies #[trigger] last.completions()[p]==first.completions()[p] by {
             assert(middle.completions()[p]==first.completions()[p]);
         }
@@ -385,6 +390,7 @@ verus! {
             r is Ok ==> tree::opens_directory(old(native),parent,path@),
             native_dirstream::binds_open(old(native),final(native),parent,path@,r),
             tree::storage_frame(old(native),final(native)),
+            native_commit::retains(old(native),final(native)),
             final(native).allocations()==old(native).allocations(),
     {
         let ghost before=*native;
@@ -403,6 +409,7 @@ verus! {
         ensures final(frame).request()==old(frame).request(), final(frame).admission()==Some(r),
             final(frame).reads()==old(frame).reads(), final(frame).depth()==old(frame).depth(),
             final(frame).ended==old(frame).ended, tree::storage_frame(old(native),final(native)),
+            native_commit::retains(old(native),final(native)),
             match r {
                 Ok(()) => {
                     &&& final(frame).cursor matches Some(cursor)

@@ -83,6 +83,7 @@ pub(crate) trait Kernel: Physical<Frame=NamespaceFrame<Self::Scope>> {
     fn unlink_syscall(&mut self, number:u32, path:&[u8], at:Option<(i32,u32)>) -> (raw:i64)
         requires !path@.contains(0u8),
         ensures -4095 <= raw <= 0,
+            crate::native_commit::unchanged_history(old(self),final(self)),
             final(self).slots() == old(self).slots(),
             final(self).allocations() == old(self).allocations(),
             final(self).returning_context() == old(self).returning_context(),
@@ -109,6 +110,7 @@ pub(crate) open spec fn observed<K:Kernel + ?Sized>(
     before:&K, after:&K, call:Call, report:Result<(),i32>,
 ) -> bool {
     let raw=match report { Ok(()) => 0i64, Err(errno) => (-(errno as int)) as i64 };
+    &&& crate::native_commit::unchanged_history(before,after)
     &&& after.slots() == before.slots()
     &&& after.allocations() == before.allocations()
     &&& after.returning_context() == before.returning_context()

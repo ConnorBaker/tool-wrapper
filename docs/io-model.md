@@ -658,6 +658,13 @@ returned error remains the originally sampled adoption error. Destruction
 retires the same DIR allocation and removes its exact slot, leaving the
 enclosing level and unrelated descriptors unchanged.
 
+The native descriptor trace keeps a table sample at each observation cut.
+Recursive open attempts, the stream's close-on-exec request and raw owner
+close append to that trace. Path status, unlink and freeing a DIR allocation
+preserve its existing observations and table samples. A named removal that
+starts after another operation retains every prior cut. Reusing a descriptor
+number in the walk leaves the earlier open-file-description sample intact.
+
 The owner resets the thread's errno before advancing its own cursor. A record
 is copied before any child action and keeps the observed type and filename.
 Dot entries are skipped. A null return uses the resulting errno to

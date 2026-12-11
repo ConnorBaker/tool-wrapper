@@ -235,7 +235,8 @@ verus! {
         {}
 
         pub(super) proof fn same_storage(before:&Self,after:&Self)
-            requires storage_frame(&before.kernel,&after.kernel), before.pending==after.pending,
+            requires storage_frame(&before.kernel,&after.kernel),
+                native_commit::retains(&before.kernel,&after.kernel), before.pending==after.pending,
                 before.finished==after.finished,before.target==after.target,before.origin==after.origin,
                 before.scope_start==after.scope_start,
             ensures before.accounted()==after.accounted(), uninterrupted(before,after),
@@ -264,6 +265,7 @@ verus! {
                 final(self).calls()==before@.calls().push(call@), final(self).span()==before@.span(),
                 final(self).raw_ops()==old(self).raw_ops(), final(self).bindings()==before@.bindings(),
                 same_resources(&before@.kernel,&final(self).kernel),
+                native_commit::unchanged_history(&before@.kernel,&final(self).kernel),
         {
             proof {
                 let preceding=self.pending@;
@@ -289,6 +291,12 @@ verus! {
                 self.pending=Ghost(next);
             }
         }
+    }
+
+    impl<B:Branch> Observations for Recursive<B> {
+        closed spec fn history(&self)->Seq<(native_commit::Call,native_commit::Reply)> { self.kernel.history() }
+        closed spec fn slots_at(&self,cut:int)->native_directory::Slots { self.kernel.slots_at(cut) }
+        closed spec fn interruptions_left(&self,call:native_commit::Call)->nat { self.kernel.interruptions_left(call) }
     }
 
     impl<B:Branch> Actions for Recursive<B> {
@@ -367,6 +375,7 @@ verus! {
             }
             let ghost prior = (*self,stream);
             let r = walk(&mut stream,self,Some(base),name,Ghost((depth@-1) as nat));
+            let ghost after_walk = *self;
             proof {
                 let level = Level {parent:Some(base),name:name@,slot:opened(stream.request().unwrap().2),calls:self.calls(),reply:r};
                 let child = Frame {level,nested:self.pending@.children};
@@ -415,6 +424,13 @@ verus! {
                 assert(reports.skip(parent.start as int) =~=
                     old_reports.skip(parent.start as int)+reports.skip(observed.start as int));
                 self.pending=Ghost(resumed);
+                assert(old(self).kernel == prior.0.kernel);
+                assert(after_walk.kernel == self.kernel);
+                assert(native_commit::retains(old(self),&prior.0));
+                assert(native_commit::retains(&prior.0,&after_walk));
+                assert(native_commit::retains(&after_walk,self));
+                native_commit::retain(old(self),&prior.0,&after_walk);
+                native_commit::retain(old(self),&after_walk,self);
             }
             r
         }
@@ -548,12 +564,17 @@ verus! {
                     }
                 }
             } else {
+                let path=if self_target(frame.level,call) {target} else {target.push(call.name)};
+                let effect=Effect{path,call};
+                assert(trace =~= prefix.push(effect));
+                assert(confined(prefix,target));
+                assert(under(target,path)) by { assert(path.take(target.len() as int) =~= target); }
                 assert forall|k:int| 0<=k<trace.len() implies under(target,#[trigger] trace[k].path) && trace[k].call.op!=Operation::Recurse by {
-                    if k<prefix.len() {assert(trace[k]==prefix[k]);}
-                    else {
-                        let path=if self_target(frame.level,call) {target} else {target.push(call.name)};
-                        assert(trace[k]==(seq![Effect{path,call}])[0]);
-                        assert(path.take(target.len() as int) =~= target);
+                    if k<prefix.len() {
+                        assert(trace[k]==prefix[k]);
+                        assert(under(target,prefix[k].path));
+                    } else {
+                        assert(trace[k]==effect);
                     }
                 }
             }
@@ -1026,7 +1047,8 @@ verus! {
 
     pub(crate) fn run_named<B:Branch>(kernel:B,libc:Target,path:&[u8],observed:Result<Stat,i32>)->(r:(B,Reply))
         requires !path@.contains(0u8), named_admitted(&kernel,path@),
-        ensures r.0.slots()==kernel.slots(), r.0.allocations()==kernel.allocations(),
+        ensures native_commit::retains(&kernel,&r.0),
+            r.0.slots()==kernel.slots(), r.0.allocations()==kernel.allocations(),
             r.0.frame().scope==kernel.frame().scope, r.0.frame().listing==kernel.frame().listing,
             r.0.returning_context()==kernel.returning_context(),
             r.0.frame().unlinks.len()>=kernel.frame().unlinks.len(),
@@ -1055,9 +1077,17 @@ verus! {
             assert(in_scope(scope,scope.root.1));
             assert(io.permits(None,path@));
         }
+        let ghost before=io;
         let reply=continue_removal(observed,&mut dir,&mut io,path,Ghost(scope.target));
         proof {
             io.storage_view();
+            assert(before.kernel==saved);
+            assert(native_commit::retains(&before,&io));
+            assert(saved.history().is_prefix_of(io.kernel.history()));
+            assert forall|i:int| 0<=i<=saved.history().len() implies
+                #[trigger] io.kernel.slots_at(i)==saved.slots_at(i) by {
+                assert(io.slots_at(i)==before.slots_at(i));
+            }
             assert(io.kernel.frame().unlinks.take(cut as int) =~= saved.frame().unlinks);
             assert(io.kernel.frame().scope==scope);
             assert(named_outside(&io.kernel) =~= named_outside(&saved)) by {

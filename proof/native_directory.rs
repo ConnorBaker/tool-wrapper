@@ -61,7 +61,7 @@ pub(super) open spec fn fresh_allocations(
     key != 0 && !before.contains_key(key) && after == before.insert(key, fd)
 }
 
-pub(super) trait Physical {
+pub(super) trait Physical: crate::native_commit::Observations {
     type Frame;
     spec fn frame(&self) -> Self::Frame;
     spec fn returning_context(&self) -> bool;
@@ -230,6 +230,7 @@ pub(super) fn fdreaddir<K:Directory+release::Streams>(io:&mut K,target:Target,fd
     requires old(io).returning_context(), has_slot(old(io).slots(),fd),
         old(io).slots()[fd as u32].directory is Some, old(io).slots()[fd as u32].descriptor.close_on_exec,
     ensures
+        crate::native_commit::retains(old(io),final(io)),
         final(io).frame() == old(io).frame(), final(io).returning_context(),
         native_fdopendir::sampled_admission(target,fd,old(io).context(),r.1@.observed,
             r.1@.metadata.skip(old(io).metadata().len() as int),r.1@.sampled),
@@ -263,7 +264,8 @@ pub(super) fn retire<K:release::Streams,S:ScanState>(
     io:&mut K,target:Target,dir:NativeDirectory<S>,
 ) -> (r:release::Report)
     requires old(io).returning_context(), dir.live(old(io).slots(),old(io).allocations(),target),
-    ensures final(io).frame() == old(io).frame(), final(io).returning_context(),
+    ensures crate::native_commit::retains(old(io),final(io)),
+        final(io).frame() == old(io).frame(), final(io).returning_context(),
         final(io).slots() == old(io).slots().remove(dir.descriptor() as u32),
         final(io).allocations() == old(io).allocations().remove(dir.handle()),
         final(io).events() == old(io).events()+release::release_order(target,dir.handle(),dir.descriptor(),r.raw),

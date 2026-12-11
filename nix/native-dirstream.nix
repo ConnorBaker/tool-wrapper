@@ -283,14 +283,18 @@ runCommand "linux-recursive-directory-stream" { } ''
     cat <<'VERUS'
   verus_exec_expr!({
       loop invariant interrupted(call,start,io.history()),
+          native_commit::retains(old(io),io),
           io.slots() == old(io).slots(), io.allocations() == old(io).allocations(),
           io.returning_context(),
           io.frame() == old(io).frame(),
           decreases io.interruptions_left(call),
       {
-          let ghost prior = io.history();
+          let ghost prior = *io;
           let reply = try_open(io, target, base, path, flags, parent);
-          proof { extend(call,start,prior,fd_reply(reply)); }
+          proof {
+              extend(call,start,prior.history(),fd_reply(reply));
+              native_commit::retain(old(io),&prior,io);
+          }
   VERUS
     sed -n '250,254p' "$pal" |
       sed 's/match cvt(f())/match reply/;s/Err(ref e) if e.is_interrupted()/Err(EINTR)/'
