@@ -1,9 +1,9 @@
 //! Translate a returning synchronous Linux signal observation into supervision state.
 
-pub(super) use crate::signals::Mask;
 use crate::native_commit::{Abi, musl_return};
 use crate::native_fcntl::Target;
 use crate::native_pipes::gnu_return;
+pub(super) use crate::signals::Mask;
 use crate::supervision::{Delivery, SignalKind, WatchedSignals};
 use crate::wake::{self, Notice, Observation as ChildObservation, Schedule, Timeline};
 use vstd::prelude::*;

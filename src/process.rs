@@ -508,10 +508,7 @@ impl launch::Parent for LinuxLaunch {
         child.unrestored_stop
     }
 
-    fn release(
-        &mut self,
-        _: &Self::Signals,
-    ) {
+    fn release(&mut self, _: &Self::Signals) {
         self.saved = None;
     }
 }

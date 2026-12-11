@@ -1591,8 +1591,7 @@ fn launch_parent<K: Linux>(
     };
     let result = match reply {
         launch_channel::Outcome::Admit(pid) => {
-            let origin =
-                verus_exec_expr!(Ghost((launch_channel::channel_origin(initial,io.trace())->Some_0,
+            let origin = verus_exec_expr!(Ghost((launch_channel::channel_origin(initial,io.trace())->Some_0,
                     launch_channel::channel_mask(initial,io.trace())->Some_0)));
             Ok(include!(concat!(
                 env!("RUST_PRE_EXEC"),
