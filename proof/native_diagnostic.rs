@@ -288,6 +288,36 @@ pub(super) closed spec fn joined(parts: Seq<Vec<u8>>) -> Seq<u8>
     if parts.len() == 0 { Seq::empty() } else { parts[0]@ + joined(parts.skip(1)) }
 }
 
+pub(super) proof fn joined_concat(left:Seq<Vec<u8>>, right:Seq<Vec<u8>>)
+    ensures joined(left+right) == joined(left)+joined(right),
+    decreases left.len(),
+{
+    if left.len() == 0 {
+        assert(left+right =~= right);
+    } else {
+        assert((left+right)[0] == left[0]);
+        assert((left+right).skip(1) =~= left.skip(1)+right);
+        joined_concat(left.skip(1),right);
+        assert((left[0]@+joined(left.skip(1)))+joined(right)
+            =~= left[0]@+(joined(left.skip(1))+joined(right)));
+    }
+}
+
+pub(super) proof fn joined_empty()
+    ensures joined(Seq::empty()) == Seq::<u8>::empty(),
+{}
+
+pub(super) proof fn joined_one(piece:Vec<u8>)
+    ensures joined(seq![piece]) == piece@,
+{
+    let parts = seq![piece];
+    assert(parts.len() == 1 && parts[0] == piece);
+    assert(parts.skip(1) =~= Seq::<Vec<u8>>::empty());
+    joined_empty();
+    assert(joined(parts) == piece@+Seq::<u8>::empty());
+    assert(piece@+Seq::<u8>::empty() =~= piece@);
+}
+
 pub(super) trait Formatter {
     spec fn spelling() -> Spelling;
 

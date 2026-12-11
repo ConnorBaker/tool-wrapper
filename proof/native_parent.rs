@@ -691,6 +691,17 @@ pub(crate) open spec fn stderr_frame<K:ForkTimeline>(before:&K, after:&K) -> boo
 }
 
 #[cfg(pinned_response)]
+pub(crate) open spec fn stderr_message<K:StderrActor>(before:&K, after:&K, text:Seq<u8>, reply:WriteResult) -> bool {
+    let start = before.stderr();
+    let end = after.stderr();
+    &&& start.image().0 == before.table()
+    &&& start.image().0 == descriptors(current_slots(before))
+    &&& start.frame().0.0 == before.pid()
+    &&& diag::stderr_returned(&start,&end)
+    &&& diag::printed(&start,&end,text,reply)
+}
+
+#[cfg(pinned_response)]
 pub(crate) trait LaunchWriter<K:ForkTimeline> {
     spec fn enabled(&self) -> bool;
     spec fn observed(before:&K, after:&K, operands:ProgramDiagnostic, reply:WriteResult) -> bool;
@@ -721,13 +732,7 @@ pub(crate) struct StderrWriter;
 impl<K:StderrActor> LaunchWriter<K> for StderrWriter {
     open spec fn enabled(&self) -> bool { true }
     open spec fn observed(before:&K, after:&K, operands:ProgramDiagnostic, reply:WriteResult) -> bool {
-        let start = before.stderr();
-        let end = after.stderr();
-        &&& start.image().0 == before.table()
-        &&& start.image().0 == descriptors(current_slots(before))
-        &&& start.frame().0.0 == before.pid()
-        &&& diag::stderr_returned(&start,&end)
-        &&& diag::printed(&start,&end,public_exec::text::<K::Stderr,_>(operands.0,operands.1,operands.2),reply)
+        stderr_message(before,after,public_exec::text::<K::Stderr,_>(operands.0,operands.1,operands.2),reply)
     }
 
     fn write(&mut self, actor:&mut K, name:&[u8], program:&[u8], error:&Error) -> WriteResult {

@@ -107,6 +107,10 @@ mod native_diagnostic;
 #[verus_verify]
 mod quoted_path;
 
+#[cfg(pinned_response)]
+#[verus_verify]
+mod scratch_diagnostic;
+
 #[verus_verify]
 mod diagnostic_exit;
 #[verus_verify]

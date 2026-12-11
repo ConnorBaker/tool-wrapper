@@ -655,6 +655,19 @@ the same release attempt and emits a diagnostic only for `RemovalFailed`.
 Taking the stored lease prevents the object's destructor from trying again
 after explicit release. Drop on an empty lease makes no observations.
 
+A failed removal keeps its original error. After the release attempt has
+retired its reopened descriptor, Drop tries to write one line to the calling
+process's current descriptor 2. It formats the original stored path using
+Rust's quoted Unix byte spelling, followed by the original error's `Display`
+text. The writer result cannot change the removal report. Without a
+suppressed `EBADF`, the accepted bytes form a prefix of that line. Rust can
+suppress `EBADF` for a fragment and continue. The write leaves the caller's
+`SIGPIPE` policy in place. An unblocked default `SIGPIPE` can end the process
+on a broken pipe after removal and descriptor retirement but before the
+caller's continuation. The returning law assumes the descriptor binding and
+the relevant signal and formatter state stay stable during the write.
+[Scratch diagnostic refinement](../proof/scratch_diagnostic.rs)
+
 The ordered effects of a returning attempt are relative open of `.` using the
 live lease, retirement of the original slot even if that open failed, then
 an exclusive nonblocking flock on the newly opened description if there is

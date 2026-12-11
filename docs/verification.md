@@ -118,6 +118,20 @@ UTF-8 partitions, per-scalar Unicode escapes and primitive writer effects.
 Nested OS error text still follows its formatter's contract.
 [Path refinement](../proof/quoted_path.rs) · [Source binding](../nix/native-diagnostic.nix) · [Native prefix control](../src/files.rs)
 
+The scratch diagnostic adapter takes the original stored path, removal
+report and parent state at the post-cleanup cut. The extracted destructor
+branch keeps the parent unchanged for every report except `RemovalFailed`.
+A returning diagnostic borrows the parent's live stderr facet and uses
+its descriptor 2 and open-file description. The shared quoted path proof
+establishes the concatenated path bytes. The pinned formatter contracts
+supply the fragment boundaries and the `Display` bytes for the original
+errno. The shared writer accounts for accepted prefixes, suppressed
+`EBADF`, and nonreturn on an unblocked default `SIGPIPE`. The caller must
+supply the same parent at the cleanup cut and the original report there.
+A live injected `EIO` check retained the escaped path and original errno
+and observed both descriptor closes before the first diagnostic write.
+Successful removal was silent. [Scratch adapter](../proof/scratch_diagnostic.rs) · [Source binding](../nix/native-diagnostic.nix) · [Native writer](../proof/native_diagnostic.rs)
+
 The directory alias, special-file and regular-input APIs use one followed
 status observation. The exact pinned Rustix request uses live CWD, no flags,
 the caller's raw pathname and the target ABI's `newfstatat`. The native

@@ -111,6 +111,27 @@ runCommand "tool-wrapper-native-diagnostic" { } ''
       -e 's/io.report(program, error);/report = Some(report_exec(io,name,program,error,Ghost(before)));/'
     echo '})'
   } > "$out/overlay_exit.rs"
+  reader="$TMPDIR/scratch-drop.rs"
+  sed -n '/^impl Drop for ScratchDirectory {/,/^}$/p' ${src}/src/scratch.rs > "$reader"
+  test "$(sed '4d;7d' "$reader")" = 'impl Drop for ScratchDirectory {
+      fn drop(&mut self) {
+          let (_, report) = cleanup::release_owned(ScratchLease(&self.path), &mut self.lease);
+              let _ = writeln!(
+                  io::stderr().lock(),
+                  quoted_path(&self.path)
+              );
+          }
+      }
+  }'
+  sed -n '7s/^                "\(.*\){}\(.*\){error}",$/\(b"\1", b"\2"\)/p' "$reader" > "$out/scratch-warning-text.rs"
+  {
+    echo '{'
+    sed -n '4p' "$reader"
+    echo 'Some(write_warning(actor, path, error))'
+    echo '} else { None }'
+    echo '}'
+  } > "$out/scratch-warning.rs"
+
   # The public Display thunk invokes Debug with the original Path. Retain
   # each forwarding call through Path, OsStr and the Unix byte slice.
   sed -n '/^impl<F> fmt::Display for FromFn<F>/,/^}/p' core/src/fmt/builders.rs |
