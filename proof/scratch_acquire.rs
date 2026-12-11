@@ -327,7 +327,7 @@ verus! {
         // Success gives a fresh close-on-exec description of that inode.
         fn open_slot(&mut self,request:DirectoryOpen,path:&[u8],Ghost(scope):Ghost<ProcDirectory>)->(raw:i64)
             requires old(self).frame().stream is None, old(self).frame().opened is None, retained_candidate(scope),
-                crate::staged::names_slot(path@,scope.candidate), request.flags & 0o2000000!=0,
+                crate::staged::names_slot(path@,scope.candidate), !path@.contains(0u8), request.flags & 0o2000000!=0,
             ensures final(self).returning_context()==old(self).returning_context(), final(self).metadata()==old(self).metadata(), -4095<=raw<=i32::MAX, final(self).frame().operations==old(self).frame().operations.push(DirectoryCall::Open(request,path@,raw)),
                 final(self).frame().stream is None, final(self).frame().open_path==path@, final(self).frame().rollback==old(self).frame().rollback,
                 final(self).allocations()==old(self).allocations(),
@@ -485,6 +485,7 @@ verus! {
     {
         let request=directory_request(target);
         proof {
+            descriptor_spelling_without_nul(path@,scope@.candidate);
             assert(542720u32 & 0o2000000!=0 && 591872u32 & 0o2000000!=0 &&
                 671744u32 & 0o2000000!=0 && 622592u32 & 0o2000000!=0) by(compute);
         }
@@ -697,11 +698,45 @@ verus! {
     {
         include!(concat!(env!("RUST_SCRATCH"),"/is_directory.rs"))
     }
-    fn entry_path(entry:&Key)->(path:Vec<u8>)
-        requires prepare::component(entry.name@),
-        ensures path@==prefix(entry.root@)+entry.name@,
+    proof fn descriptor_spelling_without_nul(root:Seq<u8>,slot:u32)
+        requires crate::staged::names_slot(root,slot),
+        ensures !root.contains(0u8),
     {
-        include!(concat!(env!("RUST_SCRATCH"),"/entry_path.rs"))
+        let prefix=crate::staged::PROC_SELF_FD@;
+        let suffix=root.skip(prefix.len() as int);
+        if root.contains(0u8) {
+            let i=choose|i:int| 0<=i<root.len() && root[i]==0u8;
+            if i<prefix.len() {
+                assert(root[i]==prefix[i]);
+                assert(prefix =~= seq![b'/',b'p',b'r',b'o',b'c',b'/',b's',b'e',b'l',b'f',b'/',b'f',b'd',b'/']);
+                assert(prefix[i]!=0u8);
+            } else {
+                let j=i-prefix.len() as int;
+                assert(root[i]==suffix[j]);
+                assert(b'0'<=suffix[j]);
+            }
+        }
+    }
+
+    fn entry_path(entry:&Key)->(path:Vec<u8>)
+        requires prepare::component(entry.name@), !entry.root@.contains(0u8),
+        ensures path@==prefix(entry.root@)+entry.name@, !path@.contains(0u8),
+    {
+        let path=include!(concat!(env!("RUST_SCRATCH"),"/entry_path.rs"));
+        proof {
+            let base=prefix(entry.root@);
+            if path@.contains(0u8) {
+                let i=choose|i:int| 0<=i<path@.len() && path@[i]==0u8;
+                if i>=base.len() {
+                    assert(entry.name@.contains(0u8));
+                } else if i>=entry.root@.len() {
+                    assert(base[i]==b'/');
+                } else {
+                    assert(entry.root@.contains(0u8));
+                }
+            }
+        }
+        path
     }
 
     enum Action {Unlink, RemoveTree, Create{write:bool, mode:u32, exclusive:bool}}
@@ -712,12 +747,12 @@ verus! {
         type Created:Slot;
 
         fn unlink(&mut self,path:&[u8],Ghost(name):Ghost<Seq<u8>>)->(r:Result<(),i32>)
-            requires path@==prefix(old(self).world().root)+name, old(self).world().contents.contains_key(name), !old(self).world().contents[name].directory,
+            requires path@==prefix(old(self).world().root)+name, !path@.contains(0u8), old(self).world().contents.contains_key(name), !old(self).world().contents[name].directory,
             ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).effects()==old(self).effects().push((path@,Action::Unlink,r)),
                 final(self).world()==(DirectoryFacts{contents:final(self).world().contents,..old(self).world()}),
                 final(self).world().contents==old(self).world().contents.remove(name) || (r is Err && final(self).world().contents==old(self).world().contents);
         fn remove_tree(&mut self,path:&[u8],Ghost(name):Ghost<Seq<u8>>)->(r:Result<(),i32>)
-            requires path@==prefix(old(self).world().root)+name, old(self).world().contents.contains_key(name), old(self).world().contents[name].directory,
+            requires path@==prefix(old(self).world().root)+name, !path@.contains(0u8), old(self).world().contents.contains_key(name), old(self).world().contents[name].directory,
             ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).effects()==old(self).effects().push((path@,Action::RemoveTree,r)),
                 final(self).world()==(DirectoryFacts{contents:final(self).world().contents,..old(self).world()}),
                 final(self).world().contents.remove(name)==old(self).world().contents.remove(name),
@@ -745,7 +780,7 @@ verus! {
     }
 
     fn remove<K:Mutate>(io:&mut K,entry:Key,recursive:bool,listing:Ghost<prepare::Listing<Error>>)->(r:Result<(),Error>)
-        requires entry.root@==old(io).world().root, prepare::component(entry.name@), listing@.contents==old(io).world().contents,
+        requires entry.root@==old(io).world().root, !entry.root@.contains(0u8), prepare::component(entry.name@), listing@.contents==old(io).world().contents,
             prepare::allowed(listing@,old(io).world().context.directory,entry.name@,recursive),
         ensures native_readdir::same_buffer(*old(io),*final(io)), final(io).world()==(DirectoryFacts{contents:final(io).world().contents,..old(io).world()}),
             final(io).effects()==old(io).effects().push((prefix(entry.root@)+entry.name@,if recursive {Action::RemoveTree} else {Action::Unlink},
@@ -864,6 +899,7 @@ verus! {
         fn remove(&mut self,key:CursorKey,recursive:bool)->Result<(),Error> {
             let listing=Ghost(self@);
             let ghost name=key.raw.name@;
+            proof {descriptor_spelling_without_nul(key.raw.root@,self.slot@);}
             let reply=remove(&mut self.entries,key.raw,recursive,listing);
             proof {
                 self.failed=Ghost(reply.err());
