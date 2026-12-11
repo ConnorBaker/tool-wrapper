@@ -753,6 +753,10 @@ The [simplification review](./simplification.md) records earlier experiments and
 ### Completed integrations
 
 Both architectures passed the Rust, Verus, process, Kani, formatting and
+pre-commit gates at `1071366`. Verus discharged 2,532 items on each.
+[Published library revision](https://github.com/ConnorBaker/tool-wrapper/commit/10713662e6e9e778c213ec7cd104356313ce9463)
+
+Both architectures passed the Rust, Verus, process, Kani, formatting and
 pre-commit gates at `34b9714`. Verus discharged 2,408 items on each.
 The checked consumer packages used source hash
 `sha256-YQBgOXOKjcwq5URiXB31LC/omMgK7wADKtKG0dOEsOw=`.
