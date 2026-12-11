@@ -8,6 +8,8 @@ use crate::native_child;
 use crate::native_delivery::{self as delivery, Architecture, Libc, ProcessId};
 use crate::native_wait::Error;
 #[cfg(pinned_response)]
+use crate::path_coordinates::WorkingDirectory;
+#[cfg(pinned_response)]
 use crate::publication::Publication;
 use crate::reap;
 use crate::signals::{self, SignalIo};
@@ -610,6 +612,10 @@ pub(crate) fn run_command<T,K,S,P,const MUSL:bool>(
 type Restored<S,const MUSL:bool> = native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>;
 
 #[cfg(pinned_response)]
+type StagedRun<K,V,C,S> = (Report<Error>,ParentRelease<S,K>,
+    public_publication::EnteredStage<K,V,C>,public_publication::CompletedStage<K,V,C>);
+
+#[cfg(pinned_response)]
 spec fn publication_entry<K,V,C,S>(
     built:(Reserved<V,TempDir>,Command), editor:C, target:crate::native_fcntl::Target,
     stage:&public_publication::EnteredStage<K,V,C>, report:Report<Error>, release:ParentRelease<S,K>,
@@ -632,6 +638,32 @@ spec fn publication_entry<K,V,C,S>(
         release.inherited matches Some((pid,table)) && pid == admission.pid
         && files::captured_bindings(built.1.captures(),table)))
     &&& command_drop::complete(release.command.hooks@,release.callbacks.0,release.retiring.table(),release.callbacks.1)
+}
+
+#[cfg(pinned_response)]
+spec fn cleanup_domain<K,V,C,S>(built:(Reserved<V,TempDir>,Command), editor:C,
+    target:crate::native_fcntl::Target) -> bool
+    where K:ForkTimeline+crate::native_publication_io::NativeIo+crate::native_named_entry::CurrentRoot,
+        V:crate::native_publication_io::NativePath, C:public_publication::DiscardEditor<Io=K>,
+        S:SignalIo<Mask=Mask,Error=Error>,
+{
+    forall|stage:public_publication::EnteredStage<K,V,C>,report:Report<Error>,release:ParentRelease<S,K>|
+        #[trigger] publication_entry(built,editor,target,&stage,report,release)
+            ==> public_publication::stage_cleanup_ready(&stage)
+}
+
+#[cfg(pinned_response)]
+spec fn completed_release<K,V,C,S>(built:(Reserved<V,TempDir>,Command), editor:C,
+    target:crate::native_fcntl::Target, result:public_publication::RunResult<crate::native_artifact::Error,Error>,
+    after:&K, receipt:StagedRun<K,V,C,S>,) -> bool
+    where K:ForkTimeline+crate::native_publication_io::NativeIo+crate::native_named_entry::CurrentRoot,
+        V:crate::native_publication_io::NativePath, C:public_publication::DiscardEditor<Io=K>,
+        S:SignalIo<Mask=Mask,Error=Error>,
+{
+    let (report,release,entry,finished) = receipt;
+    &&& publication_entry(built,editor,target,&entry,report,release)
+    &&& public_publication::staged_completion(report,&entry,result,after,finished)
+    &&& crate::native_commit::retains(&release.retiring,after)
 }
 
 #[cfg(pinned_response)]
@@ -668,8 +700,7 @@ fn run_built_stage<T,K,S,P,V,C,const MUSL:bool>(
     terminal:T, actor:K, built:(Reserved<V,TempDir>,Command), editor:C,
     signals:&mut Restored<S,MUSL>, process:&mut P, target:crate::native_fcntl::Target,
 ) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
-    Ghost<(Report<Error>,ParentRelease<Restored<S,MUSL>,K>,
-        public_publication::EnteredStage<K,V,C>,public_publication::CompletedStage<K,V,C>)>))
+    Ghost<StagedRun<K,V,C,Restored<S,MUSL>>>))
     where T:native_group::Linux, K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo
         +crate::native_named_entry::CurrentRoot,
         S:crate::raw_sigaction::Kernel, P:ProcessId,
@@ -679,21 +710,63 @@ fn run_built_stage<T,K,S,P,V,C,const MUSL:bool>(
         !built.0._directory.disable_cleanup, !built.0._directory.path@.contains(0u8),
         forall|state:K| #[trigger] state.table() ==
             crate::native_directory::descriptors(crate::native_commit::current_slots(&state)),
-        forall|stage:public_publication::EnteredStage<K,V,C>,report:Report<Error>,release:ParentRelease<Restored<S,MUSL>,K>|
-            #[trigger] publication_entry(built,editor,target,&stage,report,release)
-                ==> public_publication::stage_cleanup_ready(&stage),
-    ensures ({
-        let (report,release,entry,finished) = r.2@;
-        &&& publication_entry(built,editor,target,&entry,report,release)
-        &&& public_publication::staged_completion(report,&entry,r.0,&r.1,finished)
-        &&& crate::native_commit::retains(&release.retiring,&r.1)
-    }),
+        cleanup_domain::<K,V,C,Restored<S,MUSL>>(built,editor,target),
+    ensures completed_release(built,editor,target,r.0,&r.1,r.2@),
 {
     let (report,stage,receipt) = release_to_publication(terminal,actor,built,editor,signals,process,target);
     let ghost entry = stage;
     let (result,after,finished) = public_publication::finish_observed_stage(report,stage);
     proof { crate::native_commit::retain(&receipt@.retiring,&entry.2.actor(),&after); }
     (result,after,Ghost((report,receipt@,entry,finished@)))
+}
+
+#[cfg(pinned_response)]
+fn publish_output<T,K,D,F,S,P,B,C,const MUSL:bool>(
+    terminal:T, actor:K, cwd:&mut crate::public_files::Cwd<D>, stat:&mut F,
+    input:&[u8], build:B, editor:C, signals:&mut Restored<S,MUSL>, process:&mut P,
+    target:crate::native_fcntl::Target,
+) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
+    Ghost<(K,public_publication::Built<K,Error>,Option<StagedRun<K,crate::native_publication_io::OutputPath,C,Restored<S,MUSL>>>)>))
+    where T:native_group::Linux, K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo
+        +crate::native_named_entry::CurrentRoot+public_publication::BuilderWorld<MkdirScope=crate::scratch_lease::CoordinateScope>,
+        D:crate::public_files::CwdKernel, F:crate::native_direct_output::PathIo,
+        S:crate::raw_sigaction::Kernel, P:ProcessId, C:public_publication::DiscardEditor<Io=K>,
+        B:FnOnce(&Vec<u8>)->Result<Command,crate::native_artifact::Error>,
+    requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0,
+        actor.mkdirs().len() == 0, target == D::libc(), target == actor.native_target(),
+        old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()), (target is Musl) == MUSL,
+        public_publication::builder_domain::<D,F,K,B>(input@,target,build),
+        forall|state:K| #[trigger] state.table() ==
+            crate::native_directory::descriptors(crate::native_commit::current_slots(&state)),
+        forall|returned:K,c:crate::public_files::Cwd<D>,f:F,
+            view:Reserved<crate::native_publication_io::OutputPath,TempDir>,command:Command|
+                #![trigger public_publication::staged_for(input@,target,&c,&f,&returned,view),
+                    public_publication::command_bindings(&returned,&command)]
+            public_publication::staged_for(input@,target,&c,&f,&returned,view)
+            && public_publication::command_bindings(&returned,&command)
+                ==> cleanup_domain::<K,crate::native_publication_io::OutputPath,C,Restored<S,MUSL>>((view,command),editor,target),
+    ensures ({
+        let (prepared_at,prepared,ran) = r.2@;
+        &&& public_publication::preparation_returned(input@,target,final(cwd),final(stat),build,&prepared_at,prepared)
+        &&& match prepared {
+            Ok(built) => ran matches Some(receipt) && completed_release(built,editor,target,r.0,&r.1,receipt),
+            Err((report,_)) => ran is None && r.0 == report && editor.discarded(&prepared_at,&r.1),
+        }
+    }),
+{
+    let (actor,prepared) = public_publication::reserve_and_build(cwd,stat,actor,target,input,build);
+    let ghost before_run = actor;
+    let ghost result = prepared;
+    match prepared {
+        Ok(built) => {
+            let (report,after,receipt) = run_built_stage(terminal,actor,built,editor,signals,process,target);
+            (report,after,Ghost((before_run,result,Some(receipt@))))
+        },
+        Err((report,_)) => {
+            let after = editor.drop_unused(actor);
+            (report,after,Ghost((before_run,result,None)))
+        },
+    }
 }
 
 }

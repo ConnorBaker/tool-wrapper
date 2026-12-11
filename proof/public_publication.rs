@@ -381,7 +381,7 @@ fn reject_builder<I:PathStatus,P,W>(
     (result,actor,receipt)
 }
 
-spec fn builder_returned<M:Create+StatusHistory>(before:&M,after:&M,staged:Seq<u8>,built:bool) -> bool {
+pub(super) closed spec fn builder_returned<M:Create+StatusHistory>(before:&M,after:&M,staged:Seq<u8>,built:bool) -> bool {
     &&& after.history() == before.history().push((
         NativeCall::BuilderReturned(staged,built),NativeReply::Done))
     &&& native_commit::retains(before,after)
@@ -418,6 +418,15 @@ fn build<M:BuilderWorld,B:FnOnce(&Vec<u8>)->Result<Command,Error>>(
 pub(super) type Built<M,W> = Result<(reservation::Reserved<OutputPath,TempDir>,Command),
     (RunResult<Error,W>,Ghost<Option<NativeCleanup<M>>>)>;
 
+pub(super) closed spec fn staged_for<K:CwdKernel,S:PathIo,M:BuilderWorld>(
+    input:Seq<u8>,target:crate::native_fcntl::Target,cwd:&Cwd<K>,stat:&S,actor:&M,
+    view:reservation::Reserved<OutputPath,TempDir>,
+) -> bool {
+    exists|origin:Seq<native_mkdir::Call>, owner:reservation::Reserved<Vec<u8>,TempDir>|
+        #[trigger] reserved(input,target,cwd.observations(),stat.history(),origin,Ok(owner))
+        && origin.is_prefix_of(actor.mkdirs()) && same_output_paths(owner,view)
+}
+
 spec fn after_builder<M:PathStatus,W>(
     owner:reservation::Reserved<Vec<u8>,TempDir>, target:crate::native_fcntl::Target,
     at_return:&M, after:&M, reply:Result<Command,Error>, result:Built<M,W>,
@@ -447,6 +456,7 @@ spec fn prepared_builder<K,S,M,B,W>(
             && after_builder(owner,target,&returned,actor,reply,result)
 }
 
+#[verifier::prophetic]
 pub(super) closed spec fn builder_domain<K,S,M,B>(
     input:Seq<u8>,target:crate::native_fcntl::Target,command:B,
 ) -> bool
@@ -490,7 +500,8 @@ pub(super) fn reserve_and_build<K,S,M,B,W>(
         builder_domain::<K,S,M,B>(input@,target,command),
     ensures preparation_returned(input@,target,final(cwd),final(stat),command,&r.0,r.1),
         r.1 matches Ok((view,built)) ==> command_bindings(&r.0,&built)
-            && !view._directory.disable_cleanup && !view._directory.path@.contains(0u8),
+            && !view._directory.disable_cleanup && !view._directory.path@.contains(0u8)
+            && staged_for(input@,target,final(cwd),final(stat),&r.0,view),
         cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
 {
     use crate::native_reservation as native;
@@ -523,6 +534,9 @@ pub(super) fn reserve_and_build<K,S,M,B,W>(
                 assert(command.ensures((&owner.staged,),answer));
                 assert(after_builder(owner,target,&returned,&actor,answer,result));
                 assert(prepared_builder(input@,target,cwd,stat,command,&actor,result));
+                if let Ok((view,_)) = result {
+                    assert(staged_for(input@,target,cwd,stat,&actor,view));
+                }
             }
             (actor,result)
         },
