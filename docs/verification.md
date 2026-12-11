@@ -781,7 +781,14 @@ The [simplification review](./simplification.md) records earlier experiments and
 
 Both architectures passed the Rust, Verus, process, Kani, formatting and
 pre-commit gates at `1071366`. Verus discharged 2,532 items on each.
+Both consumer pins use source hash
+`sha256-p9E4OA0qbcmQXHgoHwplJuuh31dQKPtjHa1Dn5Oqg4Y=`.
 [Published library revision](https://github.com/ConnorBaker/tool-wrapper/commit/10713662e6e9e778c213ec7cd104356313ce9463)
+
+| Destination | Checks against `1071366` |
+| --- | --- |
+| Tujob main `7917d63a` | The packaged executable, 273 Rust tests, formatting and Clippy passed on both architectures. [Published pin](https://github.com/ConnorBaker/nix-tujob/commit/7917d63a5b0bfefa0ef5d56672e0a4d7345784ce) |
+| Nixpkgs CUDA branch `f49f9345` | Both architectures passed 117 library and six CUDA wrapper Rust tests and the packaged CUDA 13.5.37 regressions. Packaged CUDA 12.6.85 passed on x86-64. CUDA 11 used synthetic fixtures. [Published pin](https://github.com/ConnorBaker/nixpkgs/commit/f49f93458d521edc7a659764b4cbbaf19ba9b65c) |
 
 Both architectures passed the Rust, Verus, process, Kani, formatting and
 pre-commit gates at `34b9714`. Verus discharged 2,408 items on each.
