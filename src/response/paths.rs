@@ -86,10 +86,6 @@ verus! {
         }
     }
 
-    pub(super) open spec fn argument(edit: PathEdit<Seq<u8>>, prefix: Seq<u8>, original: Seq<u8>) -> Seq<u8> {
-        match edit { PathEdit::Keep => original, PathEdit::Rebase(word) | PathEdit::Stage(word) => prefix + word }
-    }
-
     pub(super) open spec fn names_field(plan: Plan, group: int, start: int, path: Seq<u8>) -> bool {
         let list = plan.list(group);
         plan.has_list(group, list.input, list.separator) && exists|cursor:int| #[trigger] (list.field)(cursor) matches Ok(Some(f))
@@ -97,28 +93,22 @@ verus! {
             && start == f.span.start && path == resolved(plan.source().base, f.filename(list.input))
     }
 
-    pub(super) struct Splice { pub start: int, pub end: int, pub replacement: Seq<u8> }
+    pub(super) type Edits = Option<spec_fn(Seq<u8>) -> Seq<u8>>;
 
-    pub(super) open spec fn render(original_len: nat, edits: Seq<Splice>, value: Seq<u8>) -> Seq<u8>
-        decreases edits.len(),
-    {
-        if edits.len() == 0 { value } else {
-            let e = edits.first();
-            render(original_len, edits.drop_first(),
-                crate::byte_edits::splice(original_len, value, e.start, e.end, e.replacement))
-        }
+    pub(super) open spec fn apply(edit: Edits, value: Seq<u8>) -> Seq<u8> {
+        match edit { Some(edit) => edit(value), None => value }
     }
 
-    impl Run<Splice> {
+    impl Run<Edits> {
         pub(super) open spec fn edit(self, input: Seq<u8>) -> PathEdit<Seq<u8>> {
-            if self.expansion.changed { PathEdit::Stage(render(input.len(), self.out, input)) }
-            else if self.out.len() > 0 { PathEdit::Rebase(render(input.len(), self.out, input)) }
+            if self.expansion.changed { PathEdit::Stage(apply(self.out,input)) }
+            else if let Some(edit) = self.out { PathEdit::Rebase(edit(input)) }
             else { PathEdit::Keep }
         }
     }
 
-    // Each field contributes its ordered effects, optional splice, and owner.
-    pub(super) open spec fn fields(plan: Plan, depth: nat, group: int, cursor: int) -> Run<Splice>
+    // Each field contributes its ordered effects, optional byte transformation, and owner.
+    pub(super) open spec fn fields(plan: Plan, depth: nat, group: int, cursor: int) -> Run<Edits>
         decreases depth, 2int, plan.list(group).input.len() - cursor,
     {
         let list = plan.list(group);
@@ -137,16 +127,17 @@ verus! {
                 let site = plan.child(group, start);
                 let missed_rebase = replacement is Rebase && bytes is None;
                 Run {
-                    expansion: first.then(Expansion { missed_rebase, ..child }),
+                    expansion: first.then(Expansion { missed_rebase, ..child }).then(rest.expansion),
                     out: match bytes {
-                        Some(replacement) => seq![Splice { start, end: f.span.end as int, replacement }],
-                        None => Seq::empty(),
+                        Some(replacement) => Some(|value| apply(rest.out,
+                            crate::byte_edits::splice(list.input.len(),value,start,f.span.end as int,replacement))),
+                        None => rest.out,
                     },
-                    owners: if replacement is Stage { Set::empty().insert((site, (depth - 1) as nat)) } else { Set::empty() },
-                    admitted: replacement is Stage ==> bytes is Some && depth > 0 && super::model::valid_image(site.source()),
-                }.then(rest)
+                    owners: if replacement is Stage { rest.owners.insert((site, (depth - 1) as nat)) } else { rest.owners },
+                    admitted: rest.admitted && (replacement is Stage ==> bytes is Some && depth > 0 && super::model::valid_image(site.source())),
+                }
             }
-            field => Run { expansion: first, ..Run::empty(field == Ok(None)) },
+            field => Run { expansion: first, ..Run::empty(None,field == Ok(None)) },
         }
     }
 }
@@ -190,9 +181,9 @@ pub(super) fn walk<F, I: Traversal<F>>(
             prefix(old(io).progress().visits, io.progress().visits),
             io.progress().visits + suffix(cursor as int).expansion.trace == old(io).progress().visits + start.expansion.trace,
             cursor <= input.len(), edits.original() == input@, edits.cursor().unwrap_or(0) <= cursor,
-            (edits.cursor() is Some || suffix(cursor as int).out.len() > 0) == (start.out.len() > 0),
+            (edits.cursor() is Some || suffix(cursor as int).out is Some) == (start.out is Some),
             changed ==> edits.cursor() is Some,
-            render(input@.len(), suffix(cursor as int).out, edits.value()) == render(input@.len(), start.out, input@),
+            apply(suffix(cursor as int).out, edits.value()) == apply(start.out, input@),
             (changed || suffix(cursor as int).expansion.changed) == start.expansion.changed,
             (invalid_rebase || suffix(cursor as int).expansion.missed_rebase) == start.expansion.missed_rebase,
             start.admitted == suffix(cursor as int).admitted,
@@ -246,9 +237,6 @@ pub(super) fn walk<F, I: Traversal<F>>(
         };
         edits.replace(start_byte..end_byte, &value);
         changed |= staged;
-        proof! {
-            assert(current.out.drop_first() =~= rest.out);
-        }
     }
 }
 

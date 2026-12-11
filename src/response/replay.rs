@@ -330,7 +330,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
     }
     proof! {
         assert(I::argv(frame).take(index as int) =~= I::argv(frame));
-        assert(suffix(index as int) == model::Run::empty(true));
+        assert(suffix(index as int) == model::Run::empty(Seq::empty(),true));
     }
     Ok(did_edit)
 }

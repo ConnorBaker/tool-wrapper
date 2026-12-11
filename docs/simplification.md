@@ -663,3 +663,11 @@ alongside the maintained checks for the storage protocol, positioned ABI,
 and native descriptor behavior.
 [Storage law](../src/files/staged.rs) · [Positioned ABI](../proof/positioned_io.rs)
 · [Native descriptor fixture](../nix/tests/descriptor_effects.py)
+
+The response field model now composes byte transformations directly from
+the original-offset splice law. This removes the list of splice records
+and its second rendering pass, saving seven physical lines. A comparison
+proved the same rendered bytes, trace, retained owners, admission and edit
+presence for every modeled field history. Verus rejects dropping the bytes
+of a selected splice. The expanded production Rust is identical.
+[Field denotation](../src/response/paths.rs) · [Splice law](../src/byte_edits.rs)

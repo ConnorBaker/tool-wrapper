@@ -46,16 +46,18 @@ verus! {
     // and the occurrence identities of the files that this value names.
     pub(super) struct Run<T> {
         pub expansion: Expansion,
-        pub out: Seq<T>,
+        pub out: T,
         pub owners: Registrations,
         pub admitted: bool,
     }
 
     impl<T> Run<T> {
-        pub(super) open spec fn empty(admitted: bool) -> Self {
-            Self { expansion: Expansion::empty(), out: Seq::empty(), owners: Set::empty(), admitted }
+        pub(super) open spec fn empty(out: T, admitted: bool) -> Self {
+            Self { expansion: Expansion::empty(), out, owners: Set::empty(), admitted }
         }
+    }
 
+    impl Run<Words> {
         pub(super) open spec fn then(self, rest: Self) -> Self {
             Self { expansion: self.expansion.then(rest.expansion), out: self.out + rest.out,
                 owners: self.owners.union(rest.owners), admitted: self.admitted && rest.admitted }
@@ -162,7 +164,7 @@ verus! {
 
         // An ordinary group may replace its final word. An include group
         // renders its selected original spans and retains the files it names.
-        pub(super) open spec fn emit(self, depth: nat, index: int) -> Run<Seq<u8>>
+        pub(super) open spec fn emit(self, depth: nat, index: int) -> Run<Words>
             decreases depth, 3int,
         {
             let source = self.source();
@@ -178,21 +180,24 @@ verus! {
                 Role::Files(list) => {
                     let run = paths::fields(self, depth, index, 0);
                     Run { expansion: run.expansion, owners: run.owners, admitted: run.admitted,
-                        out: preserved.push(paths::argument(run.edit(list.input), group.prefix, original)) }
+                        out: preserved.push(match run.edit(list.input) {
+                            paths::PathEdit::Keep => original,
+                            paths::PathEdit::Rebase(bytes) | paths::PathEdit::Stage(bytes) => group.prefix + bytes,
+                        }) }
                 },
             }
         }
 
-        pub(super) open spec fn remaining(self, depth: nat, index: int) -> Run<Seq<u8>>
+        pub(super) open spec fn remaining(self, depth: nat, index: int) -> Run<Words>
             decreases depth, 4int, self.source().argv.len() - index,
         {
             let source = self.source();
-            if index < 0 || index >= source.argv.len() { Run::empty(index == source.argv.len()) }
+            if index < 0 || index >= source.argv.len() { Run::empty(Seq::empty(), index == source.argv.len()) }
             else {
                 match (source.group)(index) {
                     Some(group) if index < group.end <= source.argv.len() =>
                         self.emit(depth, index).then(self.remaining(depth, group.end)),
-                    _ => Run::empty(false),
+                    _ => Run::empty(Seq::empty(), false),
                 }
             }
         }
