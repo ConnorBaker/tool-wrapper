@@ -6,8 +6,8 @@ use crate::{
     native_dirstream::DirectoryScope,
     native_fcntl::Target,
     native_metadata::Stat,
-    native_mkdir, native_named_entry,
-    native_path_status::{self as status, Kernel as PathStatus},
+    native_mkdir,
+    native_named_entry::{self, CurrentRoot},
     native_publication_io::{initial, initial_observation, initially_examined},
     path_coordinates::{
         ResolveError, WorkingDirectory, coordinates, cwd_effect, resolve_output, resolved_bytes,
@@ -19,9 +19,9 @@ use crate::{
         staging_prefix,
     },
     scratch_lease::{
-        Branch, named_admitted,
+        named_admitted,
         named_cleanup::{NamedRemoval, ready, retired},
-        named_outside, named_tree, run_named, same_named_scope,
+        named_outside, named_tree, run_named,
     },
     unix_path::{directory_prefix, entry_spelling, prefix},
 };
@@ -308,34 +308,24 @@ pub(super) open spec fn cleanup_result<K>(path:Seq<u8>, attempt:NativeCleanup<K>
     }
 }
 
-spec fn probe_received<K:PathStatus>(
-    before:&K, after:&K, target:Target, path:Seq<u8>, r:Result<Stat,i32>,
+pub(super) open spec fn admits_cleanup<K:CurrentRoot>(
+    io:&K, _target:Target, path:Seq<u8>,
 ) -> bool {
-    &&& status::unchanged(before,after)
-    &&& before.status_history().is_prefix_of(after.status_history())
-    &&& status::observed(target,before.linked(),path,after.status_history().skip(before.status_history().len() as int),r)
+    io.represents_root(path)
 }
 
-pub(super) closed spec fn admits_cleanup<K:Branch+PathStatus>(
-    io:&K, target:Target, path:Seq<u8>,
-) -> bool {
-    // A successful lookup inherits the current physical scope. An error
-    // needs no scope, including when the pathname is absent.
-    named_admitted(io,path) ||
-        !(exists|at:K,s:Stat| #[trigger] probe_received(io,&at,target,path,Ok(s)))
-}
-
-pub(super) closed spec fn cleaned<K:Branch+PathStatus>(
+pub(super) closed spec fn cleaned<K:CurrentRoot>(
     before:&K, after:&K, target:Target, path:Seq<u8>, attempt:NativeCleanup<K>,
 ) -> bool {
     let r = match attempt.result { Ok((s,_)) => Ok(s), Err(e) => Err(e) };
-    &&& probe_received(before,&attempt.observed,target,path,r)
+    &&& native_named_entry::received(before,&attempt.observed,target,path,r)
     &&& native_commit::retains(before,after)
     &&& after.slots() == before.slots() && after.allocations() == before.allocations()
     &&& after.frame().unlinks.take(before.frame().unlinks.len() as int) == before.frame().unlinks
     &&& match attempt.result {
         Err(_) => *after == attempt.observed,
-        Ok((_,r)) => {
+        Ok((info,r)) => {
+            &&& native_named_entry::current_binding(&attempt.observed,path,info)
             &&& named_admitted(&attempt.observed,path)
             &&& named_outside(after) == named_outside(&attempt.observed)
             &&& crate::cleanup::pruned(named_tree(&attempt.observed).unwrap(),named_tree(after),r)
@@ -343,7 +333,7 @@ pub(super) closed spec fn cleaned<K:Branch+PathStatus>(
     }
 }
 
-pub(super) proof fn cleanup_retains<K:Branch+PathStatus>(
+pub(super) proof fn cleanup_retains<K:CurrentRoot>(
     before:&K, after:&K, target:Target, path:Seq<u8>, attempt:NativeCleanup<K>,
 )
     requires cleaned(before,after,target,path,attempt),
@@ -351,7 +341,7 @@ pub(super) proof fn cleanup_retains<K:Branch+PathStatus>(
 {}
 
 
-fn remove_staged<K:Branch+PathStatus>(mut io:K,target:Target,path:&[u8]) -> (r:(K,Result<(),i32>,Ghost<NativeCleanup<K>>))
+fn remove_staged<K:CurrentRoot>(mut io:K,target:Target,path:&[u8]) -> (r:(K,Result<(),i32>,Ghost<NativeCleanup<K>>))
     requires !path@.contains(0u8), admits_cleanup(&io,target,path@),
     ensures cleaned(&io,&r.0,target,path@,r.2@),
         r.1 == match r.2@.result { Err(e) => Err(e), Ok((_,reply)) => reply },
@@ -359,17 +349,14 @@ fn remove_staged<K:Branch+PathStatus>(mut io:K,target:Target,path:&[u8]) -> (r:(
     let ghost before = io;
     let result = native_named_entry::probe(&mut io,target,path);
     let ghost observed = io;
-    assert(probe_received(&before,&observed,target,path@,result));
+    assert(native_named_entry::received(&before,&observed,target,path@,result));
     match result {
         Err(e) => {
             assert(observed.frame().unlinks.take(before.frame().unlinks.len() as int) =~= before.frame().unlinks);
             (io,Err(e),Ghost(NativeCleanup { observed, result:Err(e) }))
         },
         Ok(s) => {
-            proof {
-                assert(named_admitted(&before,path@));
-                same_named_scope(&before,&observed,path@);
-            }
+            proof { native_named_entry::admit_current(&before,&observed,target,path@,s); }
             let (io,reply) = run_named(io,target,path,Ok(s));
             proof { native_commit::retain(&before,&observed,&io); }
             (io,reply,Ghost(NativeCleanup { observed, result:Ok((s,reply)) }))
@@ -387,7 +374,7 @@ impl TempDir {
         },
     { pinned!("owner-drop.rs") }
 
-    pub(super) fn drop_native<K:Branch+PathStatus>(self,io:K,target:Target)
+    pub(super) fn drop_native<K:CurrentRoot>(self,io:K,target:Target)
         -> (r:(K,Ghost<Option<NativeCleanup<K>>>))
         requires self.disable_cleanup || (!self.path@.contains(0u8) && admits_cleanup(&io,target,self.path@)),
         ensures r.0.slots() == io.slots(),
@@ -396,7 +383,7 @@ impl TempDir {
             },
     { pinned!("owner-drop-native.rs") }
 
-    pub(super) fn close_native<K:Branch+PathStatus>(self,io:K,target:Target)
+    pub(super) fn close_native<K:CurrentRoot>(self,io:K,target:Target)
         -> (r:(K,Result<(),crate::native_artifact::Error>,Ghost<NativeCleanup<K>>))
         requires !self.path@.contains(0u8), admits_cleanup(&io,target,self.path@),
         ensures cleaned(&io,&r.0,target,self.path@,r.2@), r.0.slots() == io.slots(),

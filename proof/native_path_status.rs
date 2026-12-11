@@ -408,6 +408,41 @@ pub(super) open spec fn observed(
     at_observed(target,linked,None,path,visit,r)
 }
 
+pub(super) open spec fn successful_named(target:Target,path:Seq<u8>,event:Observation,info:Stat)->bool {
+    match event {
+        Observation::Extended(call,raw)=>target is Gnu &&
+            call==statx_call(target.abi(),AT_FDCWD,Some(path),NO_FOLLOW) && extended_reply(raw)==Ok(info),
+        Observation::Legacy(call,raw)=>call==legacy_path(target,path) &&
+            (raw_result(raw) matches Ok(fields) &&
+                (info==fields || (target is Gnu && info==emulated(fields)))),
+        _=>false,
+    }
+}
+
+pub(super) proof fn named_source(
+    target:Target,linked:bool,path:Seq<u8>,visit:Seq<Observation>,info:Stat,
+) -> (index:int)
+    requires observed(target,linked,path,visit,Ok(info)),
+    ensures 0<=index<visit.len(), successful_named(target,path,visit[index],info),
+{
+    if target is Gnu && statx_schedule(visit,target.abi(),linked,AT_FDCWD,path,NO_FOLLOW,Some(Ok(info))) {
+        assert(visit[0] matches Observation::CacheLoad(first) && first !is Unavailable);
+        let first=visit[0]->CacheLoad_0;
+        let (query,tail,reply)=choose|query:Seq<Observation>,tail:Seq<Observation>,reply:Result<Stat,i32>|
+            #[trigger] extended_call(query,target.abi(),linked,AT_FDCWD,Some(path),NO_FOLLOW,reply) &&
+            visit==seq![Observation::CacheLoad(first)]+query+tail &&
+            #[trigger] decision(tail,target.abi(),linked,first,reply,Some(Ok(info)));
+        assert(reply==Ok(info));
+        let index=query.len() as int;
+        assert(visit[index]==query.last());
+        index
+    } else {
+        let index=visit.len() as int-1;
+        assert(visit.skip(index) =~= seq![visit[index]]);
+        index
+    }
+}
+
 fn status<K:Kernel>(io:&mut K,target:Target,base:Option<i32>,path:&[u8])->(r:Result<Stat,i32>)
     requires !path@.contains(0u8), base is Some ==> target is Gnu,
     ensures unchanged(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),

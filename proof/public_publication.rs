@@ -12,7 +12,7 @@ use crate::{
     native_direct_output::PathIo,
     native_directory::Physical,
     native_mkdir,
-    native_path_status::Kernel as PathStatus,
+    native_named_entry::CurrentRoot as PathStatus,
     native_reservation::{
         Create, NativeCleanup, ReservationIo, TempDir, admits_cleanup, cleaned, cleanup_result,
         cleanup_retains, reserve_native, reserved, reserved_binding,
@@ -44,7 +44,7 @@ type RunResult<E,W=E> = PublicationReport<PublishOutcome<producer::RunResult<W>>
 
 type Retirement<I> = (I,Result<(),Error>,Ghost<NativeCleanup<I>>);
 
-fn close_native<I:Branch+PathStatus>(
+fn close_native<I:PathStatus>(
     directory:TempDir, actor:I, target:crate::native_fcntl::Target,
 ) -> (r:Retirement<I>)
     requires !directory.path@.contains(0u8), admits_cleanup(&actor,target,directory.path@),
@@ -54,7 +54,7 @@ fn close_native<I:Branch+PathStatus>(
     pinned!("close.rs")
 }
 
-fn retire_native<I:Branch+PathStatus>(
+fn retire_native<I:PathStatus>(
     directory:TempDir, actor:I, target:crate::native_fcntl::Target,
 ) -> (r:Retirement<I>)
     requires !directory.path@.contains(0u8), admits_cleanup(&actor,target,directory.path@),
@@ -103,7 +103,7 @@ impl<P> Pending<P> {
     }
 }
 
-spec fn can_close_after_publication<I:NativeIo+Branch+PathStatus,P:NativePath,C:Editor<Io=I>>(
+spec fn can_close_after_publication<I:NativeIo+PathStatus,P:NativePath,C:Editor<Io=I>>(
     pending:&Pending<P>, started:&Native<I,P,C>, edit:C,
 ) -> bool {
     forall|closed:Native<I,P,C>,report:Returned<Error>|
@@ -114,7 +114,7 @@ spec fn can_close_after_publication<I:NativeIo+Branch+PathStatus,P:NativePath,C:
 }
 
 impl<P:NativePath> Pending<P> {
-    fn publish_native<I:NativeIo+Branch+PathStatus,C:Editor<Io=I>>(
+    fn publish_native<I:NativeIo+PathStatus,C:Editor<Io=I>>(
         self, mut native:Native<I,P,C>, edit:C,
     ) -> (r:(PublicationReport<(),Error>,I,Ghost<(Native<I,P,C>,NativeCleanup<I>)>))
         requires native.events().len() == 0, native.active(), !self.0._directory.disable_cleanup,
@@ -162,7 +162,7 @@ fn drop_pending<P,L:NamedRemoval>(pending:Pending<P>,cleanup:&mut L)
     pending.0._directory.drop(cleanup);
 }
 
-fn drop_pending_native<P,K:Branch+PathStatus>(pending:Pending<P>,actor:K,target:crate::native_fcntl::Target)
+fn drop_pending_native<P,K:PathStatus>(pending:Pending<P>,actor:K,target:crate::native_fcntl::Target)
     -> (r:(K,Ghost<Option<NativeCleanup<K>>>))
     requires !pending.0._directory.disable_cleanup, !pending.0._directory.path@.contains(0u8),
         admits_cleanup(&actor,target,pending.0._directory.path@),
@@ -182,13 +182,13 @@ trait DiscardEditor: Editor {
 #[verifier::reject_recursive_types(I)]
 #[verifier::reject_recursive_types(P)]
 #[verifier::reject_recursive_types(C)]
-struct Captured<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> {
+struct Captured<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> {
     pending: Pending<P>,
     edit: C,
     native: Native<I,P,C>,
 }
 
-impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> Captured<I,P,C> {
+impl<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> Captured<I,P,C> {
     #[verifier::type_invariant]
     spec fn admitted(&self) -> bool {
         let owner = self.pending.0._directory;
@@ -200,14 +200,14 @@ impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> Captured<I
 #[verifier::reject_recursive_types(I)]
 #[verifier::reject_recursive_types(P)]
 #[verifier::reject_recursive_types(C)]
-struct StageRetirement<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> {
+struct StageRetirement<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> {
     before: Ghost<Captured<I,P,C>>,
     stage: Ghost<(I,NativeCleanup<I>)>,
     reply: Result<(),Error>,
     after: I,
 }
 
-impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> StageRetirement<I,P,C> {
+impl<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> StageRetirement<I,P,C> {
     spec fn finished(&self) -> bool {
         let capture = self.before@;
         &&& cleaned(&capture.native.actor(),&self.stage@.0,capture.native.libc_target(),
@@ -220,7 +220,7 @@ impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> StageRetir
     spec fn exact(&self) -> bool { self.finished() }
 }
 
-fn retire_capture<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>>(
+fn retire_capture<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>>(
     callback:Captured<I,P,C>,
 ) -> (r:StageRetirement<I,P,C>)
     ensures r.before@ == callback, r.finished(),
@@ -235,12 +235,12 @@ fn retire_capture<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I
 #[verifier::reject_recursive_types(P)]
 #[verifier::reject_recursive_types(C)]
 #[verifier::reject_recursive_types(W)]
-struct StageEffects<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S,W> {
+struct StageEffects<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S,W> {
     stage: Ghost<completion::CompletionState<Captured<I,P,C>,W>>,
     scratch: core::marker::PhantomData<S>,
 }
 
-impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S,W>
+impl<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S,W>
     completion::Resources<Captured<I,P,C>> for StageEffects<I,P,C,S,W>
 {
     type Scratch = Option<S>;
@@ -276,7 +276,7 @@ impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S,W>
 fn finish_stage<I,P,C,S,W>(
     report:producer::RunResult<W>, captured:Captured<I,P,C>,
 ) -> (r:Result<Captured<I,P,C>,(producer::RunResult<W>,StageRetirement<I,P,C>)>)
-    where I:NativeIo+Branch+PathStatus, P:NativePath, C:DiscardEditor<Io=I>,
+    where I:NativeIo+PathStatus, P:NativePath, C:DiscardEditor<Io=I>,
     ensures if report.result() == Ok(crate::child::Outcome::Exited(crate::child::WaitStatus(0))) {
         r == Ok(captured)
     } else {
@@ -289,7 +289,7 @@ fn finish_stage<I,P,C,S,W>(
 
 type CompletedStage<I,P,C> = (Native<I,P,C>,I,NativeCleanup<I>);
 
-spec fn staged_completion<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,W>(
+spec fn staged_completion<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,W>(
     report:producer::RunResult<W>, callback:&Captured<I,P,C>,
     result:RunResult<Error,W>, after:&I, evidence:CompletedStage<I,P,C>,
 ) -> bool {
@@ -309,7 +309,7 @@ spec fn staged_completion<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEdi
     }
 }
 
-fn finish_observed_stage<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,W>(
+fn finish_observed_stage<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,W>(
     report:producer::RunResult<W>, callback:Captured<I,P,C>,
 ) -> (r:(RunResult<Error,W>,I,Ghost<CompletedStage<I,P,C>>))
     requires callback.native.active(), callback.native.events().len() == 0,
@@ -334,7 +334,7 @@ fn finish_observed_stage<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEdit
     (result,actor,evidence)
 }
 
-fn reject_builder<I:Branch+PathStatus,P,W>(
+fn reject_builder<I:PathStatus,P,W>(
     actor:I, target:crate::native_fcntl::Target, pending:Pending<P>, e:Error,
 ) -> (r:(RunResult<Error,W>,I,Ghost<NativeCleanup<I>>))
     requires !pending.0._directory.path@.contains(0u8),
