@@ -16,7 +16,7 @@ use std::ops::Range;
 mod kani_proofs;
 
 // These object APIs request at most the file header, section zero, the complete
-// section/program header tables and the section-name table. Returning a slice
+// section header table and the section-name table. Returning a slice
 // already stored in a cell lets object borrow it through later reads.
 #[derive(Default)]
 pub(super) struct Cache {
@@ -126,8 +126,7 @@ const _: () = {
     assert!(size_of::<Header>() == 64 && align_of::<Header>() == 1);
     assert!(size_of::<SectionHeader64<LittleEndian>>() == 64);
     assert!(align_of::<SectionHeader64<LittleEndian>>() == 1);
-    assert!(size_of::<ProgramHeader64<LittleEndian>>() == 56);
-    assert!(align_of::<ProgramHeader64<LittleEndian>>() == 1);
+    assert!(size_of::<ProgramHeader64<LittleEndian>>() as u64 == table_driver::PROGRAM_HEADER_SIZE);
     field_layout!(Header,
         e_ident: 0, e_type: 16, e_machine: 18, e_version: 20, e_phoff: 32, e_shoff: 40,
         e_ehsize: 52, e_phentsize: 54, e_phnum: 56, e_shentsize: 58, e_shnum: 60, e_shstrndx: 62,
@@ -176,6 +175,7 @@ impl<'a, 'file> table_driver::Start<'a> for Initial<'a, 'file> {
                 section_offset: header.e_shoff(endian),
                 direct_sections: header.e_shnum(endian),
                 program_offset: header.e_phoff(endian),
+                program_stride: header.e_phentsize(endian),
             },
             version: ElfHeaderVersion::from_header(header),
         })
@@ -225,16 +225,9 @@ impl<'a> table_driver::Source<'a> for Decoded<'a, '_> {
     }
 
     fn program_count(&self) -> io::Result<u32> {
-        let header = self.header;
-        let data = self.data;
-        if header.e_phoff(LittleEndian) == 0 {
-            data.cache.result(header.phnum(LittleEndian, data))
-        } else {
-            let rows = data
-                .cache
-                .result(header.program_headers(LittleEndian, data))?;
-            u32::try_from(rows.len()).map_err(|_| malformed_elf())
-        }
+        self.data
+            .cache
+            .result(self.header.phnum(LittleEndian, self.data))
     }
 
     fn malformed(&self) -> io::Error {

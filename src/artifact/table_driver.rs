@@ -161,7 +161,11 @@ pub(super) struct Declared {
     pub section_offset: u64,
     pub direct_sections: u16,
     pub program_offset: u64,
+    pub program_stride: u16,
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) const PROGRAM_HEADER_SIZE: u64 = 56;
 
 pub(super) struct RowKind {
     pub kind: u32,
@@ -235,9 +239,14 @@ macro_rules! table_steps {
             reject(!names_ok, $s.malformed(), S::format_error());
             count: u32 = $s.program_count() / $s.resolved_program_count();
             reject(($h.program_offset == 0) != (count == 0), $s.malformed(), S::format_error());
+            reject(count != 0 && $h.program_stride as u64 != PROGRAM_HEADER_SIZE,
+                $s.malformed(), S::format_error());
+            reject($h.program_offset > $h.file_size ||
+                (PROGRAM_HEADER_SIZE * count as u64) as u64 > $h.file_size - $h.program_offset,
+                $s.malformed(), S::format_error());
             result(Headers { size: $h.file_size, header_size: $h.header_size,
                 section_headers: ($h.section_offset, (64 * rows.len() as u64) as u64),
-                program_headers: ($h.program_offset, (56 * count as u64) as u64) }, rows, names)
+                program_headers: ($h.program_offset, (PROGRAM_HEADER_SIZE * count as u64) as u64) }, rows, names)
         )
     };
     (@spec $calls:ident; reject($guard:expr, $exec:expr, $err:expr); $($next:tt)*) => {

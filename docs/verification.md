@@ -1645,9 +1645,9 @@ offset and length in a symbolic image, including an empty extent at EOF.
 
 The wire-row harness runs the production row adapter on every 64-byte row against an empty and a four-byte name table. Its oracle checks the null and no-file-data section types, the compression bit, invalid name indices, and the name's borrowed address. The production adapter passes the original slice to `object`'s section name accessor. Verus checks the pinned slice reader's conversions and bounds and reuses the common first-byte-search proof for `memchr`. It derives that a name is exactly the prefix at the declared index before the first NUL. An invalid window or a missing NUL fails. Kani checks the exact request and the borrowed result, including an address check when equal tables occur at different offsets. The memory-backed admission proofs fail if the editor enters the positioned cache. [Pinned name request](../proof/object_elf.rs) · [Row refinement](../proof/elf_wire_rows.rs) · [Shared byte-search proof](../proof/archive_search.rs)
 
-The five-slot metadata cache check uses up to five independent absolute
+The four-slot metadata cache check uses up to four independent absolute
 origins with equal bytes in distinct allocations. For symbolic retained
-widths up to five bytes and nonempty request lengths through that width,
+widths up to four bytes and nonempty request lengths through that width,
 it checks the earliest covering address and the identity of every retained
 allocation after the request. A separate check supplies any `i32` OS
 error, observes that it blocks reads until it is consumed, and checks that
@@ -1662,13 +1662,15 @@ modeled `read_at` replies. It covers an interrupted call followed by a
 short read, then completion, EOF or a terminal errno. The kernel supplies
 the actual bytes and read progress. [Positioned-read harnesses](../proof/object_elf.rs)
 
-The Linux fixture calls the public editor on 13 three-row ELF layouts.
-The fully extended layout requests five metadata reads, one payload read,
+The Linux fixture calls the public editor on 15 three-row ELF layouts.
+The fully extended layout requests four metadata reads, one payload read,
 and the write at the declared payload offset. The other layouts exercise
 direct numbering, absent program headers and overlapping metadata windows.
 At every read the fixture injects `EIO` and `ENOSPC`, checking the returned
 errno, exact read prefix, absence of callbacks and writes, and unchanged
 file. An injected `EINTR` repeats the same read and permits the edit to finish.
+A separate sparse layout protects a 224 MB program table and edits under
+a 128 MiB virtual-address limit with the same request schedule.
 The complete file-backed Kani attempt was stopped after seven minutes
 with approximately 38 GiB resident for the successful case. The maintained
 checks cover the smaller symbolic laws and the concrete Linux sequence.
@@ -1698,10 +1700,11 @@ identification diagnostic and declared coordinates to that view. It derives
 the declared shape from the one decoded wire header and the artifact length.
 Routing the declared section offset through the program offset fails this
 public adapter proof. [Source connection](../nix/elf-editor.nix)
-The extracted program-count adapter resolves the declared count at a zero
-program offset. At a nonzero offset it obtains the count from the borrowed
-program table, preserving the first failure. Reversing the production branch
-fails the count and request law. [Table refinement](../proof/elf_wire_tables.rs)
+The extracted program-count adapter resolves direct and extended numbering
+via the pinned `phnum`. Admission derives the protected byte region from
+that count, checks a 56-byte stride when the program table exists, and
+checks the full extent against the recorded file length. It needs no
+program-entry bytes. [Table refinement](../proof/elf_wire_tables.rs)
 The shipping section dispatch, name-index projection, row classification and
 string-table call refine the same pinned methods. A successful reply supplies
 the rows or bytes at their declared interval, and a failed reply preserves
@@ -1754,8 +1757,8 @@ including the header and each reached table observation. The denotation
 composes decoded results with their read requests. Each step contributes
 its own requests and continues only on success. The header decision derives
 the version callback from the same admission. Verus derives the order from
-the pinned methods and proves it contains at most seven logical
-requests drawn from five distinct intervals. The physical schedule excludes
+the pinned methods and proves it contains at most six logical
+requests drawn from four distinct intervals. The physical schedule excludes
 empty and out-of-bounds requests. A hit preserves the retained intervals
 and avoids the positioned reader. A successful miss adds the requested
 window, and the first failed miss preserves the retained prefix and ends
@@ -1841,9 +1844,9 @@ physical load order is those coordinates followed by the failed request, if ther
 one. Its coordinates come from the last logical request. Verus checks that
 the effects for this order compose from the starting adapters to the final
 ones. The local reader can model a full cache. Admission proves that this
-stop is unreachable. A miss with five retained intervals would require a
-sixth distinct window in a reached prefix whose layout permits at most five.
-The native fixture includes a successful layout that uses all five slots.
+stop is unreachable. A miss with four retained intervals would require a
+fifth distinct window in a reached prefix whose layout permits at most four.
+The native fixture includes a successful layout that uses all four slots.
 The version-predicate observation records its exact fields,
 returned decision and preceding header request. The observation is absent
 when admission skips the predicate.
@@ -1878,7 +1881,7 @@ kernel results and stable descriptor image supplied to the exact-read proof.
 
 The maintained proof interprets the production compiler's hash-locked
 `OnceCell` constructor and initialization branches over typed
-`UnsafeCell` permissions. Its five default cells start independently
+`UnsafeCell` permissions. Its four default cells start independently
 empty. A store consumes only the selected empty cell's write permission
 and makes that block available to immutable borrows. The interval and base
 address come from the same retained block. The proof establishes that

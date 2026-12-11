@@ -99,6 +99,7 @@ runCommand "native-elf-editor" { } ''
       s/header.e_shoff(endian)/header.header.e_shoff/;
       s/header.e_shnum(endian)/header.header.e_shnum/;
       s/header.e_phoff(endian)/header.header.e_phoff/;
+      s/header.e_phentsize(endian)/header.header.e_phentsize/;
       s/ElfHeaderVersion::from_header(header)/header.version/;' | wrap identify
   table_body() {
     body "$reader" "    fn $1(" '    ' | sed '1d' |
@@ -116,11 +117,8 @@ runCommand "native-elf-editor" { } ''
     's/self.data.cache.result(row.data(LittleEndian, self.data))/row.data(elf_wire_rows::LittleEndian, \&self.data, state)/' | wrap strings
   awk '/^impl elf::ObjectRow for SectionHeader64/,/^}/' "$reader" > "$TMPDIR/row"
   body "$TMPDIR/row" "    fn read<" '    ' | sed '1d' | wrap read_row
-  body "$reader" '    fn program_count(' '    ' | sed '1d' |
-    sed -z 's/data\n                \.cache\n                \.result(header.program_headers(LittleEndian, data))/header.program_headers(LittleEndian, \&data, state)/' |
-    sed 's/header.e_phoff(LittleEndian)/header.e_phoff/;
-      s/data.cache.result(header.phnum(LittleEndian, data))/header.phnum(LittleEndian, \&data, state)/;
-      s/rows.len()/program_table_len(rows)/' | wrap program_count
+  table_body program_count | sed -z \
+    's/self.data\n            \.cache\n            \.result(self.header.phnum(LittleEndian, self.data))/self.header.phnum(LittleEndian, \&self.data, state)/' | wrap program_count
   body "$artifact" 'fn malformed_elf(' "" | sed '1d;
     s/io::Error::other("\(.*\)")/diagnostic(Error::Malformed, b"\1")/' | wrap malformed_elf
   body "$reader" '    fn length(' '    ' | sed '1d;s/self.data.file.size()/self.data.length()/' | wrap artifact_length

@@ -264,12 +264,13 @@ then applies the image bounds and edit-isolation law to the declared regions.
 
 Once the file-version policy accepts the header, the order of structural
 observations is the section table, the selected name index and its table,
-then the program table and its resolved count. A zero program-table offset
-still requires resolving the count. At a nonzero offset the count is the
-length of the table admitted by the pinned reader. The first failed
-observation supplies the result. On success each table is tied to its
-declared file coordinates, and row projection uses that particular name
-table even when another region contains equal bytes.
+then the program count from the pinned reader. Its result completes the
+program region from the declared offset, count and stride. A nonempty
+region must fit in the recorded image and remains protected from edits.
+Resolving that region uses the header and, for extended numbering,
+section zero. It issues no read or reservation for the program entries.
+The first failed observation supplies the result. Row projection uses the
+particular admitted name table even when another region contains equal bytes.
 Each table admission step gives its decoded result and the logical requests
 it uses to obtain it. The shared rule sequence derives both the ordered
 request denotation and the executable calls. Composition appends a step's
@@ -278,7 +279,7 @@ A header read failure ends the prefix before the version predicate can run.
 The header result uses the original positioned error when that read fails.
 With a complete header, admission uses the ELF magic, ELF64 class,
 little-endian data marker and current identification version. The declared
-header size, section offset and count, and program offset come from that
+header size, section offset and count, and program offset and stride come from that
 same header. The recorded file length comes from the artifact.
 Each typed read of one record requests its wire width. A typed slice asks
 for its element count times the wire width at the same offset. A count
@@ -390,10 +391,10 @@ flag check or positioned write leaves that resize visible. All calls preserve
 descriptor identity and seek position. Stable descriptor bindings, status
 flags and image contents outside this invocation are premises.
 
-Admission issues at most seven logical byte requests drawn from at most
-five distinct metadata intervals. Their coordinates come from the fixed
-header, section zero, the full section and program tables and the selected
-name table. The cache keeps successful blocks in place during metadata
+Admission issues at most six logical byte requests drawn from at most
+four distinct metadata intervals. Their coordinates come from the fixed
+header, section zero, the full section table and the selected name table.
+The cache keeps successful blocks in place during metadata
 inspection so later reads preserve outstanding borrows. Equal coordinates
 occupy one slot. The editor projects the admitted rows into an owned layout and
 uses it to derive the payload requests. A metadata failure returns its

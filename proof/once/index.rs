@@ -96,9 +96,9 @@ pub(crate) fn empty<C:Slot>(Ghost(image): Ghost<Seq<u8>>)
     -> (r: ([Indexed<C>; SLOTS],Tracked<CacheState>))
     ensures owns(r.0@,r.1@@), r.1@@.image == image, r.1@@.blocks.len() == 0,
 {
-    let [(a,Tracked(pa)), (b,Tracked(pb)), (c,Tracked(pc)), (d,Tracked(pd)), (e,Tracked(pe))] =
+    let [(a,Tracked(pa)), (b,Tracked(pb)), (c,Tracked(pc)), (d,Tracked(pd))] =
         include!(concat!(env!("RUST_ONCE_CELL"), "/fresh_array.inc"));
-    let slots = [a,b,c,d,e];
+    let slots = [a,b,c,d];
     let ghost owner = Seq::new(SLOTS as nat, |i:int| slots@[i].address().0);
     let tracked mut caps = Map::tracked_empty();
     proof {
@@ -106,7 +106,6 @@ pub(crate) fn empty<C:Slot>(Ghost(image): Ghost<Seq<u8>>)
         caps.tracked_insert(1,pb);
         caps.tracked_insert(2,pc);
         caps.tracked_insert(3,pd);
-        caps.tracked_insert(4,pe);
         assert forall|i:int| 0 <= i < SLOTS implies (#[trigger] slots@[i]).address() == (owner[i],i) by {};
     }
     let tracked cache = CacheState {

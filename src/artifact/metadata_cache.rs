@@ -16,7 +16,7 @@ pub(crate) mod history;
 pub(crate) mod once;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) const SLOTS: usize = 5;
+pub(crate) const SLOTS: usize = 4;
 
 // Carry the address until the native API needs the shared slice itself.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -384,7 +384,7 @@ pub(super) fn finish<T, D, E>(
 
 // Check the OnceCell adapter, including borrow retention, retry, and exhaustion.
 #[test]
-fn five_slot_read_prefix() {
+fn retained_read_prefix() {
     use std::cell::OnceCell;
 
     let cells: [OnceCell<(u64, Vec<u8>)>; SLOTS] = Default::default();
@@ -401,7 +401,7 @@ fn five_slot_read_prefix() {
 
     let first = request(100, 4, Ok(vec![1, 2, 3, 4])).unwrap();
     assert_eq!(request(102, 4, Err(37)), Err(Some(37)));
-    for i in 1..5 {
+    for i in 1..SLOTS as u64 {
         request(100 + 2 * i, 4, Ok(vec![i as u8; 4])).unwrap();
     }
     assert_eq!(
@@ -421,8 +421,9 @@ fn five_slot_read_prefix() {
     assert!(bytes_at(4, 5, 0, &cells, &mut pending, &mut (), forbidden).is_err());
     assert!(bytes_at(256, 102, 2, &cells, &mut pending, &mut (), forbidden).is_err());
     assert_eq!(pending, Some(37));
-    assert_eq!(
-        observed,
-        [(100, 4), (102, 4), (102, 4), (104, 4), (106, 4), (108, 4)]
+    assert!(
+        observed.into_iter().eq([(100, 4), (102, 4)]
+            .into_iter()
+            .chain((1..SLOTS as u64).map(|i| (100 + 2 * i, 4))))
     );
 }

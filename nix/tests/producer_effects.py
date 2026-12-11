@@ -4,6 +4,7 @@ import errno
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import struct
 import subprocess
@@ -233,7 +234,8 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
     return retirement
 
 
-def check_elf(root, editor, extended_count, extended_names, program_count, *, aliases=False, base=0):
+def check_elf(root, editor, extended_count, extended_names, program_count, *, aliases=False,
+              base=0, program_rows=1):
     artifact = root / "module.elf"
     section_table, payload = 128, 420
     names = 312 if aliases else 384
@@ -244,7 +246,7 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
     header.pack_into(image, 0, b"\x7fELF\x02\x01\x01", 1, 62, 1, 0,
                      base + programs if programs else 0, base + section_table, 0, 64, 56, program_count,
                      64, 0 if extended_count else 3, 0xffff if extended_names else 1)
-    section.pack_into(image, section_table, 0, 0, 0, 0, 0, 3, 1, 1, 0, 0)
+    section.pack_into(image, section_table, 0, 0, 0, 0, 0, 3, 1, program_rows, 0, 0)
     section.pack_into(image, section_table + 64, 0, 3, 0, 0, base + names, 7, 0, 0, 1, 0)
     section.pack_into(image, section_table + 128, 1, 1, 0, 0, base + payload, 3, 0, 0, 1, 0)
     image[names:names + 7] = b"\0.edit\0"
@@ -253,9 +255,14 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
     path = re.escape(str(artifact))
     operation = re.compile(rf"p(read|write)64\((\d+)<{path}>, .*, (\d+), (\d+)\)")
     opened = re.compile(rf"open(?:at2?)?\(.* = (\d+)<{path}>$")
+    size = base + max(len(image), programs + 56 * program_rows if programs else 0)
+
+    def limit_address_space():
+        limit = 128 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 
     def bytes_after_edit():
-        assert artifact.stat().st_size == base + len(image)
+        assert artifact.stat().st_size == size
         with artifact.open("rb") as file:
             header_bytes = file.read(64)
             file.seek(base + 64)
@@ -266,13 +273,15 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
             file.write(image[:64])
             file.seek(base + 64)
             file.write(image[64:])
+            file.truncate(size)
         trace = root / "trace"
         command = ["strace", "-qq", "-y", "-e", "trace=pread64,pwrite64,/^open,close", "-o", trace]
         if ordinal is not None:
             command += ["-e", f"inject=pread64:error={errno.errorcode[error]}:when={ordinal}"]
         allocation_arg = [] if allocation is None else [str(allocation)]
         result = subprocess.run([*command, editor, "elf-edit", artifact, *allocation_arg], capture_output=True,
-                                text=True, timeout=10)
+                                text=True, timeout=10,
+                                preexec_fn=limit_address_space if program_rows > 1 else None)
         events = trace.read_text().splitlines()
         (opened_at, owner), = [(i, m[1]) for i, event in enumerate(events) if (m := opened.match(event))]
         closed_at, = [i for i, event in enumerate(events) if event.startswith(f"close({owner}<{artifact}>)")]
@@ -299,20 +308,20 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
         return ordinals, effects
 
     # The section table subsumes any later section-zero request. In the alias
-    # layout it also contains the names and program headers. An extended section
-    # count is the only request for section zero before the full table.
+    # layout it also contains the names. An extended section count is the only
+    # request for section zero before the full table.
     reads = [("read", 0, 64)]
     if extended_count:
         reads.append(("read", base + section_table, 64))
     reads.append(("read", base + section_table, 192))
     if not aliases:
         reads.append(("read", base + names, 7))
-        if program_count:
-            reads.append(("read", base + programs, 56))
     reads.append(("read", base + payload, 3))
     write = ("write", base + payload, 3)
     ordinals, observed = run()
     assert observed == [*reads, write], observed
+    if program_rows > 1:
+        return
     for count, ordinal in enumerate(ordinals, 1):
         for error in (errno.EIO, errno.ENOSPC):
             _, observed = run(ordinal, error)
@@ -333,6 +342,7 @@ with tempfile.TemporaryDirectory() as scratch:
                 check_elf(root, sys.argv[3], extended_count, extended_names, program_count)
     check_elf(root, sys.argv[3], True, True, 0xffff, aliases=True)
     check_elf(root, sys.argv[3], True, True, 0xffff, base=1 << 32)
+    check_elf(root, sys.argv[3], True, True, 0xffff, program_rows=4_000_000)
     (root / "input").write_bytes(ARCHIVE)
     (root / "competitor").write_bytes(b"previous")
     for wrapper, binary in zip(["ar", "cp"], sys.argv[1:3], strict=True):

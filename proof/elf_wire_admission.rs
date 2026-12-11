@@ -122,6 +122,7 @@ impl Candidate {
                 section_offset: self.header.e_shoff,
                 direct_sections: self.header.e_shnum,
                 program_offset: self.header.e_phoff,
+                program_stride: self.header.e_phentsize,
             },
             version: self.version,
         }
@@ -544,7 +545,7 @@ impl<'a,V:MemoryViews<'a>,P:Versions> Image<'a> for MemoryImage<'a,V,P> {
     }
 }
 
-// Full storage cannot reject one of the five windows in the admission prefix.
+// Full storage cannot reject one of the four windows in the admission prefix.
 proof fn no_exhaustion<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Placement>,P:Versions>(
     source: &WireTables<FileImage<'a,C,V,D,A,P>>, state: &FileState<D,A>,
 )

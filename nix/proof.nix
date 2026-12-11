@@ -169,7 +169,6 @@ let
         echo '{'
         sed -n "$1" "$reader" | sed \
           -e 's/mem::size_of::<Self::SectionHeader>()/SECTION_WIDTH/g' \
-          -e 's/mem::size_of::<Self::ProgramHeader>()/PROGRAM_WIDTH/g' \
           -e 's/Ok(\&\[\])/Ok(None)/g; s/\.map(Some)/.map(some)/; /^[[:space:]]*\.into()$/d' \
           -e 's/self\.0/self/g; s/SHN_HIRESERVE, !0/SHN_HIRESERVE, u16::MAX/'
         echo '}'
@@ -181,7 +180,6 @@ let
     block '705,719p' name_index
     # The proof uses the exact byte borrow behind the typed slice. A
     # successful empty slice requests no file bytes in these object methods.
-    body '731,747p' program_table
     body '759,775p' section_table
     { echo '{'; sed -n '786,787p' "$reader" |
       sed 's/|index| SectionIndex(index as usize)/to_section_index/'; echo '}'; } > "$out/section_strings_index.rs"
@@ -194,7 +192,7 @@ let
     block '751,755p' row_file_range
     block '767,772p' row_data
     sed -i 's/\.read_error("Invalid ELF section size or offset")/.map(Slice::bytes).read_error("Invalid ELF section size or offset")/' "$out/row_data.rs"
-    for fragment in section_zero program_count section_count name_index program_table section_table section_strings_index row_data; do
+    for fragment in section_zero program_count section_count name_index section_table section_strings_index row_data; do
       state < "$out/$fragment.rs" > "$out/$fragment.tmp"
       mv "$out/$fragment.tmp" "$out/$fragment.rs"
     done
@@ -408,11 +406,12 @@ let
     block '267,270p' | sed -e 's/self.get()/self.get(st)/' \
       -e 's/self.try_init(f)/self.try_init(f,want,st)/' > "$out/get_or_try_init.inc"
     block '320,325p' | sed 's/self.try_insert(val)/self.try_insert(val,st)/' > "$out/try_init.inc"
-    # Expand the pinned array Default to five separately interpreted calls.
+    # Expand the pinned array Default to independently interpreted calls.
     grep -Fq '[$t::default(), $($ts::default()),*]' "$array"
+    slots=$(sed -nE 's/^pub\(crate\) const SLOTS: usize = ([0-9]+);$/\1/p' ${../src/artifact/metadata_cache.rs})
     {
       echo '['
-      seq 0 4 | sed 's/.*/fresh_index::<C>(verus_exec_expr!(Ghost(&))),/'
+      seq 0 "$((slots - 1))" | sed 's/.*/fresh_index::<C>(verus_exec_expr!(Ghost(&))),/'
       echo ']'
     } > "$out/fresh_array.inc"
   '';
