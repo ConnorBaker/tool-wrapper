@@ -120,6 +120,145 @@ fn drop_pending_native<P,K:Branch+PathStatus>(pending:Pending<P>,actor:K,target:
     pending.0._directory.drop_native(actor,target)
 }
 
+// Rust calls the captured closure's own destructor when the callback was
+// never used. Its effects belong to the caller.
+trait DiscardEditor: Editor {
+    spec fn discarded(self,before:&Self::Io,after:&Self::Io) -> bool;
+    fn drop_unused(self,io:Self::Io) -> (r:Self::Io)
+        ensures self.discarded(&io,&r);
+}
+
+#[verifier::reject_recursive_types(I)]
+#[verifier::reject_recursive_types(P)]
+#[verifier::reject_recursive_types(C)]
+struct Captured<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> {
+    pending: Pending<P>,
+    edit: C,
+    native: Native<I,P,C>,
+}
+
+impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> Captured<I,P,C> {
+    #[verifier::type_invariant]
+    spec fn admitted(&self) -> bool {
+        let owner = self.pending.0._directory;
+        !owner.disable_cleanup && !owner.path@.contains(0u8)
+            && admits_cleanup(&self.native.actor(),self.native.libc_target(),owner.path@)
+    }
+}
+
+#[verifier::reject_recursive_types(I)]
+#[verifier::reject_recursive_types(P)]
+#[verifier::reject_recursive_types(C)]
+struct StageRetirement<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> {
+    before: Ghost<Captured<I,P,C>>,
+    stage: Ghost<(I,NativeCleanup<I>)>,
+    after: I,
+}
+
+impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> StageRetirement<I,P,C> {
+    spec fn finished(&self) -> bool {
+        let capture = self.before@;
+        &&& cleaned(&capture.native.actor(),&self.stage@.0,capture.native.libc_target(),
+            capture.pending.0._directory.path@,self.stage@.1)
+        &&& capture.edit.discarded(&self.stage@.0,&self.after)
+    }
+
+    #[verifier::type_invariant]
+    spec fn exact(&self) -> bool { self.finished() }
+}
+
+fn retire_capture<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>>(
+    callback:Captured<I,P,C>,
+) -> (r:StageRetirement<I,P,C>)
+    ensures r.before@ == callback, r.finished(),
+{
+    proof { use_type_invariant(&callback); }
+    let ghost before = callback;
+    let (actor,target) = callback.native.into_actor();
+    let (actor,stage) = drop_pending_native(callback.pending,actor,target);
+    let ghost retired = (actor,stage@.unwrap());
+    let actor = callback.edit.drop_unused(actor);
+    StageRetirement { before:Ghost(before), stage:Ghost(retired), after:actor }
+}
+
+enum DiscardOrder { BeforeRelease, ReleasedAfterDiscard, AfterRelease }
+
+enum StageEffect<T> {
+    Pending,
+    ScratchReleased,
+    Retired { order:DiscardOrder, receipt:T },
+}
+
+#[verifier::reject_recursive_types(I)]
+#[verifier::reject_recursive_types(P)]
+#[verifier::reject_recursive_types(C)]
+struct StageEffects<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S> {
+    stage: StageEffect<StageRetirement<I,P,C>>,
+    scratch: core::marker::PhantomData<S>,
+}
+
+impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S>
+    completion::Resources<Captured<I,P,C>> for StageEffects<I,P,C,S>
+{
+    type Scratch = Option<S>;
+    type Error = Error;
+
+    closed spec fn state(&self) -> completion::CompletionState<Captured<I,P,C>,Error> {
+        use completion::CompletionState as State;
+        match self.stage {
+            StageEffect::Pending => State::Pending,
+            StageEffect::ScratchReleased => State::ScratchReleased,
+            StageEffect::Retired { order, receipt } => match order {
+                DiscardOrder::BeforeRelease => State::CallbackDroppedOnError(receipt.before@),
+                DiscardOrder::ReleasedAfterDiscard => State::ReleasedOnError(receipt.before@),
+                DiscardOrder::AfterRelease => State::Discarded(receipt.before@),
+            },
+        }
+    }
+
+    fn release_scratch(&mut self, _scratch:Self::Scratch) {
+        if let StageEffect::Retired { order, .. } = &mut self.stage {
+            *order = DiscardOrder::ReleasedAfterDiscard;
+        } else {
+            self.stage = StageEffect::ScratchReleased;
+        }
+    }
+
+    fn discard(&mut self, callback:Captured<I,P,C>) {
+        let retired = pinned!("discard-stage.rs");
+        let order = if matches!(self.stage,StageEffect::Pending) { DiscardOrder::BeforeRelease }
+            else { DiscardOrder::AfterRelease };
+        self.stage = StageEffect::Retired { order, receipt:retired };
+    }
+}
+
+fn stage_gate<I,P,C,R,S>(
+    tool:&mut R, command:R::Command, captured:Captured<I,P,C>,
+) -> (r:Result<Captured<I,P,C>,(producer::RunResult<Error>,StageRetirement<I,P,C>)>)
+    where I:NativeIo+Branch+PathStatus, P:NativePath, C:DiscardEditor<Io=I>,
+        R:producer::Runner<Error=Error,Scratch=Option<S>>,
+    requires old(tool).run() is None,
+    ensures final(tool).run() matches Some((c,s,report)) && c==command && s is None && {
+        if report.result() == Ok(crate::child::Outcome::Exited(crate::child::WaitStatus(0))) {
+            r == Ok(captured)
+        } else {
+            r matches Err((actual,retired)) && actual == report && retired.before@ == captured && retired.finished()
+        }
+    },
+{
+    let mut effects = StageEffects { stage:StageEffect::Pending, scratch:core::marker::PhantomData };
+    match producer::gate(tool,&mut effects,command,None,captured,false) {
+        Ok(callback) => Ok(callback),
+        Err(report) => match effects.stage {
+            StageEffect::Retired { receipt:retired, .. } => {
+                proof { use_type_invariant(&retired); }
+                Err((report,retired))
+            },
+            _ => { assert(false); unreachable!() },
+        },
+    }
+}
+
 // The borrowed argument to a builder is the same retained staged path. Its
 // own behavior follows its contract at this invocation.
 fn build<P,C,E,B:FnOnce(&P)->Result<C,E>>(command:B,staged:&P) -> (r:Result<C,E>)

@@ -23,7 +23,10 @@ runCommand "public-publication-branches" { } ''
   HASHES
   grep -Fxq 'pub struct PendingOutput(reservation::Reserved<PathBuf, TempDir>);' "$output"
   grep -Fxq '    pub _directory: D,' "$reservation"
-  test "$(block '^    fn discard[(]&mut self, callback: C[)]' '^    }' "$process" | body)" = '        drop(callback);'
+  block '^    fn discard[(]&mut self, callback: C[)]' '^    }' "$process" | body > discard
+  test "$(cat discard)" = '        drop(callback);'
+  test "$(block '^    fn release_scratch[(]&mut self, scratch: Self::Scratch[)]' '^    }' "$process" | body)" = '        drop(scratch);'
+  sed 's/drop(callback);/retire_capture(callback)/' discard > "$out/discard-stage.rs"
   test "$(block '^    fn command[(]self, output: &O[)]' '^    }' "$process" | body)" = '        self(output)'
 
   # Give the two Filesystem values their observation histories. Unix paths
