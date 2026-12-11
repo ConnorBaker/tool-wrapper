@@ -1,5 +1,6 @@
 //! Refine the shipped constructor and restoration adapters to Linux operands.
 
+use super::native_fcntl as fcntl;
 use crate::caller::{self, CallerState, Capture, Probe, Reading, RestoreIo};
 use crate::inheritance::{DescriptorTable, set_bit};
 use vstd::{
@@ -39,19 +40,30 @@ pub(super) trait Linux {
     spec fn interrupts(&self) -> nat;
     spec fn faithful_capture(&self) -> bool;
 
-    fn get_flags(&mut self, fd:i32, command:i32) -> (raw:i32)
-        requires 0 <= fd < 3, command == libc::F_GETFD, !(old(self).errno_state() is Pending),
-        ensures final(self).image() == old(self).image(), final(self).installed() == old(self).installed(),
-            final(self).frame() == old(self).frame(),
+    spec fn fcntl_target(&self) -> fcntl::Target;
+    fn fcntl_target_word(&self) -> (target: fcntl::Target)
+        ensures target == self.fcntl_target(),
+        no_unwind;
+
+    fn raw_fcntl(&mut self, request: fcntl::Request) -> (raw: i64)
+        requires fcntl::admitted(old(self).fcntl_target(),request),
+            !(old(self).errno_state() is Pending),
+        ensures fcntl::effect(old(self).image().0,final(self).image().0,request.fd,request.command,raw),
+            final(self).image().1 == old(self).image().1,
+            final(self).installed() == old(self).installed(), final(self).frame() == old(self).frame(),
             final(self).faithful_capture() == old(self).faithful_capture(),
-            (raw < 0) == (final(self).errno_state() is Pending),
-            raw >= 0 ==> final(self).errno_state() == Errno::Clear,
-            raw == -1 || old(self).image().0.contains_key(fd as u32) &&
-                raw == if old(self).image().0[fd as u32].close_on_exec { libc::FD_CLOEXEC } else { 0 },
-            final(self).errno_state() == Errno::Pending(libc::EBADF) ==> !old(self).image().0.contains_key(fd as u32),
-            old(self).faithful_capture() && final(self).errno_state() != Errno::Pending(libc::EINTR) ==>
-                (raw >= 0) == old(self).image().0.contains_key(fd as u32),
-            final(self).errno_state() == Errno::Pending(libc::EINTR) ==> final(self).interrupts() < old(self).interrupts(),
+            final(self).errno_state() == Errno::Clear,
+            request.command == libc::F_GETFD && old(self).faithful_capture() && raw != -(libc::EINTR as int) ==>
+                (raw >= 0) == old(self).image().0.contains_key(request.fd as u32),
+            raw == -(libc::EINTR as int) ==> final(self).interrupts() < old(self).interrupts(),
+        no_unwind;
+
+    fn write_fcntl_error(&mut self, errno: i32)
+        requires old(self).errno_state() == Errno::Clear,
+        ensures final(self).errno_state() == Errno::Pending(errno),
+            final(self).image() == old(self).image(), final(self).installed() == old(self).installed(),
+            final(self).frame() == old(self).frame(), final(self).interrupts() == old(self).interrupts(),
+            final(self).faithful_capture() == old(self).faithful_capture(),
         no_unwind;
 
     fn sigaction(&mut self, signal:i32, input:Option<Action>, output:&mut Option<Action>) -> (raw:i32)
@@ -64,19 +76,6 @@ pub(super) trait Linux {
             raw == -1 || raw == 0 && *final(output) == Some(Action { sa_sigaction: old(self).image().1 }),
             old(self).faithful_capture() && final(self).errno_state() != Errno::Pending(libc::EINTR) ==> raw == 0,
             final(self).errno_state() == Errno::Pending(libc::EINTR) ==> final(self).interrupts() < old(self).interrupts(),
-        no_unwind;
-
-    fn set_flags(&mut self, fd:i32, command:i32, flags:i32) -> (raw:i32)
-        requires 0 <= fd < 3, command == libc::F_SETFD, flags == libc::FD_CLOEXEC, !(old(self).errno_state() is Pending),
-        ensures raw == 0 || raw == -1,
-            final(self).installed() == old(self).installed(),
-            final(self).frame() == old(self).frame(),
-            (raw == -1) == (final(self).errno_state() is Pending),
-            raw == 0 ==> final(self).errno_state() == Errno::Clear,
-            raw == 0 ==> old(self).image().0.contains_key(fd as u32),
-            final(self).errno_state() == Errno::Pending(libc::EBADF) ==> !old(self).image().0.contains_key(fd as u32),
-            final(self).image() == (set_bit(old(self).image().0,fd as u32,true,
-                if raw == 0 { Ok(()) } else { Err(()) }), old(self).image().1),
         no_unwind;
 
     fn signal(&mut self, signal:i32, action:usize) -> (raw:usize)
@@ -99,6 +98,44 @@ pub(super) trait Linux {
             final(self).faithful_capture() == old(self).faithful_capture(),
         no_unwind;
 }
+
+fn fcntl<K: Linux>(kernel: &mut K, fd: i32, command: i32, flags: i32) -> (value: i32)
+    requires 0 <= fd < 3, (command,flags) == (libc::F_GETFD,0)
+            || (command,flags) == (libc::F_SETFD,libc::FD_CLOEXEC),
+        !(old(kernel).errno_state() is Pending),
+    ensures final(kernel).image().1 == old(kernel).image().1,
+        final(kernel).installed() == old(kernel).installed(), final(kernel).frame() == old(kernel).frame(),
+        final(kernel).faithful_capture() == old(kernel).faithful_capture(),
+        exists|raw: i64| #[trigger] fcntl::decoded(raw).0 == value
+            && fcntl::effect(old(kernel).image().0,final(kernel).image().0,fd,command,raw)
+            && final(kernel).errno_state() == if raw < 0 { Errno::Pending((-(raw as int)) as i32) } else { Errno::Clear }
+            && (command == libc::F_GETFD && old(kernel).faithful_capture() && raw != -(libc::EINTR as int) ==>
+                (raw >= 0) == old(kernel).image().0.contains_key(fd as u32))
+            && (raw == -(libc::EINTR as int) ==> final(kernel).interrupts() < old(kernel).interrupts()),
+    no_unwind
+{
+    let target = kernel.fcntl_target_word();
+    let raw = kernel.raw_fcntl(fcntl::request(target,fd,command,flags));
+    let (value,error) = fcntl::finish(target,raw);
+    if let Some(errno) = error { kernel.write_fcntl_error(errno); }
+    value
+}
+
+fn descriptor_flags<K: Linux>(kernel: &mut K, fd: i32) -> (raw: i32)
+    requires 0 <= fd < 3, !(old(kernel).errno_state() is Pending),
+    ensures final(kernel).image() == old(kernel).image(), final(kernel).installed() == old(kernel).installed(),
+        final(kernel).frame() == old(kernel).frame(),
+        final(kernel).faithful_capture() == old(kernel).faithful_capture(),
+        (raw < 0) == (final(kernel).errno_state() is Pending),
+        raw >= 0 ==> final(kernel).errno_state() == Errno::Clear,
+        raw == -1 || old(kernel).image().0.contains_key(fd as u32) &&
+            raw == if old(kernel).image().0[fd as u32].close_on_exec { libc::FD_CLOEXEC } else { 0 },
+        final(kernel).errno_state() == Errno::Pending(libc::EBADF) ==> !old(kernel).image().0.contains_key(fd as u32),
+        old(kernel).faithful_capture() && final(kernel).errno_state() != Errno::Pending(libc::EINTR) ==>
+            (raw >= 0) == old(kernel).image().0.contains_key(fd as u32),
+        final(kernel).errno_state() == Errno::Pending(libc::EINTR) ==> final(kernel).interrupts() < old(kernel).interrupts(),
+    no_unwind
+{ include!(concat!(env!("NATIVE_INVOCATION"), "/get.rs")) }
 
 spec fn describes(image: Image, entry: (Probe,Reading)) -> bool {
     let (probe,r) = entry;

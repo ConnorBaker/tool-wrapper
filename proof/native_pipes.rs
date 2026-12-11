@@ -9,6 +9,7 @@ use super::native_commit::{
     Abi, Call, Reply, arm, extend as append_reply, fd_word, finished as open_finished,
     interrupted as open_interrupted, musl_return, x86,
 };
+use super::native_fcntl::Target as OpenTarget;
 use super::native_stdio_guard::{self as low, Holder, PipeHistory};
 use super::signals::UnrestoredStop;
 use super::stdio_guard::{
@@ -224,9 +225,6 @@ proof fn prepared_pair(before: DescriptorTable, after: DescriptorTable, child: C
     adoption_preserves(adopt(before,child.owned()),parent);
 }
 
-#[derive(Clone, Copy)]
-enum OpenTarget { Gnu(Abi), Musl(Abi) }
-
 struct RawOpen {
     word: i64,
     description: Ghost<int>,
@@ -250,8 +248,6 @@ spec fn open_reply<K: Linux>(result: Result<FileDesc,K::Error>) -> Reply {
 trait Linux: low::Linux {
     spec fn null_device(&self) -> int;
     spec fn null_attempts(&self) -> Seq<(Call,Reply)>;
-    spec fn target(&self) -> OpenTarget;
-    fn open_target(&self) -> (r: OpenTarget) ensures r == self.target();
     spec fn open_interruptions(&self) -> nat;
     fn from_raw_error(&self, errno: i32) -> (r: Self::Error)
         ensures Self::raw_errno(r) == errno;

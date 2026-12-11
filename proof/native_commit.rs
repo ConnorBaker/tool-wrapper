@@ -60,9 +60,10 @@ fn errno(raw: i64) -> (r: i32)
     pinned!("decode-errno.rs")
 }
 
-fn owned_fd(raw: i64) -> (r: Result<i32,i32>)
+pub(super) fn owned_fd(raw: i64) -> (r: Result<i32,i32>)
     requires -4095 <= raw <= i32::MAX,
-    ensures fd_reply(r) == fd_word(raw),
+    ensures r == if raw < 0 { Err((-(raw as int)) as i32) } else { Ok(raw as i32) },
+        fd_reply(r) == fd_word(raw),
 {
     pinned!("decode-fd.rs")
 }
@@ -77,6 +78,7 @@ pub(super) fn rustix_unit(raw: i64) -> (r: Result<(),i32>)
 pub(super) fn musl_return(raw: i64) -> (r: (i32,i32))
     requires -4095 <= raw <= i32::MAX,
     ensures if raw < 0 { r == (-1i32,(-(raw as int)) as i32) } else { r.0 == raw },
+    no_unwind
 {
     assert(((raw as u64) > 0xfffffffffffff000u64) == (raw < 0)) by (bit_vector)
         requires -4095i64 <= raw <= i32::MAX as i64;
@@ -182,21 +184,39 @@ fn open_flags(abi:Abi) -> (r:(u32,u32,u32,u32,u32))
     }
 }
 
-fn at_open<I:Linux>(io: &mut I, path: &[u8], flags:u32, mode:u32) -> (r:Result<i32,i32>)
-    ensures retry_attempt(old(io),final(io),open_call(Abi::Arm,path@,flags,mode),fd_reply(r)),
-{
-    let (_,_,_,_,large) = open_flags(Abi::Arm);
-    let raw = pinned!("linux-openat.rs");
-    owned_fd(raw)
+pub(super) struct OpenRequest<'a> {
+    pub(super) opcode: u32,
+    pub(super) start: Option<i32>,
+    pub(super) path: &'a [u8],
+    pub(super) flags: u32,
+    pub(super) mode: u32,
 }
 
-fn linux_open<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32, mode:u32)
-    -> (r:Result<i32,i32>)
-    ensures retry_attempt(old(io),final(io),open_call(abi,path@,flags,mode),fd_reply(r)),
+impl OpenRequest<'_> {
+    pub(super) open spec fn call(self) -> Call {
+        Call::Open(self.opcode,self.start,self.path@,self.flags,self.mode)
+    }
+}
+
+fn at_open(path: &[u8], flags:u32, mode:u32) -> (r:OpenRequest<'_>)
+    ensures r.call() == open_call(Abi::Arm,path@,flags,mode),
+{
+    let (_,_,_,_,large) = open_flags(Abi::Arm);
+    pinned!("linux-openat.rs")
+}
+
+fn linux_open(abi:Abi, path:&[u8], flags:u32, mode:u32) -> (r:OpenRequest<'_>)
+    ensures r.call() == open_call(abi,path@,flags,mode),
 {
     let (_,_,_,_,large) = open_flags(abi);
     assert(((flags | large) | large) == (flags | large)) by (bit_vector);
     pinned!("linux-open.rs")
+}
+
+pub(super) fn open_request(abi:Abi, path:&[u8], flags:u32, mode:u32) -> (r:OpenRequest<'_>)
+    ensures r.call() == open_call(abi,path@,flags,mode),
+{
+    pinned!("rustix-open.rs")
 }
 
 pub(super) fn try_open<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32, mode:u32)
@@ -204,7 +224,8 @@ pub(super) fn try_open<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32, mode:
     requires !path@.contains(0u8),
     ensures retry_attempt(old(io),final(io),open_call(abi,path@,flags,mode),fd_reply(r)),
 {
-    pinned!("rustix-open.rs")
+    let request = open_request(abi,path,flags,mode);
+    owned_fd(io.open(request.opcode,request.start,request.path,request.flags,request.mode))
 }
 
 #[verifier::loop_isolation(false)]

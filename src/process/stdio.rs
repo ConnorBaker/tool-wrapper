@@ -208,8 +208,7 @@ impl Slots for Native {
     type History = ();
 
     fn reserve(&mut self, slot: u32) -> io::Result<Option<OwnedFd>> {
-        // SAFETY: F_GETFD queries the slot without changing it.
-        if unsafe { libc::fcntl(slot as i32, libc::F_GETFD) } >= 0 {
+        if super::invocation::descriptor_flags(slot as i32) >= 0 {
             return Ok(None);
         }
         let error = io::Error::last_os_error();

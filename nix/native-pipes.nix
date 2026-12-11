@@ -297,15 +297,23 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   } > "$out/remap.rs"
 
   guard=${../src/process/stdio.rs}
+  rustix_flags=${vendor}/rustix-1.1.6/src/backend/linux_raw/fs/types.rs
+  grep -Fxq '        const PATH = linux_raw_sys::general::O_PATH;' "$rustix_flags"
+  grep -Fxq '        const CLOEXEC = linux_raw_sys::general::O_CLOEXEC;' "$rustix_flags"
+  for arch in aarch64 x86_64; do
+    uapi=${vendor}/linux-raw-sys-0.12.1/src/$arch/general.rs
+    grep -Fxq 'pub const O_PATH: u32 = 2097152;' "$uapi"
+    grep -Fxq 'pub const O_CLOEXEC: u32 = 524288;' "$uapi"
+  done
   grep -Fxq '    protect(&mut Native, command, 0)' "$guard"
   grep -Fxq '        command.spawn()' "$guard"
   {
     echo '{'
     sed -n '/^    fn reserve(/,/^    }/p' "$guard" | sed '1d;$d' | sed \
-      -e 's/unsafe { libc::fcntl(slot as i32, libc::F_GETFD) }/io.getfd(slot, F_GETFD)/' \
+      -e 's/super::invocation::descriptor_flags(\([^)]*\))/descriptor_flags(io,\1)/' \
       -e 's/io::Error::last_os_error()/io.last_error()/' \
       -e 's/error.raw_os_error() != Some(libc::EBADF)/io.error_number(\&error) != EBADF/' \
-      -e 's@open(c"/", @io.open_root(@' \
+      -e 's/open(c"\([^"]*\)", /open_root(io,slot,b"\1", /' \
       -e 's/OFlags::PATH/PATH_FLAG/; s/OFlags::CLOEXEC/CLOEXEC_FLAG/; s/Mode::empty()/0/' \
       -e 's/drop(owner)/close_holder(io, owner)/' \
       -e 's/io::Error::other(CONFLICT)/io.conflict(CONFLICT)/'

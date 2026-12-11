@@ -19,7 +19,7 @@ runCommand "native-publication-commit" { } ''
     grep -Fxq 'pub const EINVAL: u32 = 22;' "$arch/errno.rs"
     {
       echo 'vstd::prelude::verus! {'
-      sed -n -E '/^(pub const (O_(RDONLY|RDWR|NOFOLLOW|NOCTTY|NONBLOCK|CLOEXEC|DIRECTORY|LARGEFILE)|AT_FDCWD|AT_SYMLINK_NOFOLLOW|S_IFMT|S_IFREG|RENAME_NOREPLACE|__NR_(open|openat|renameat|renameat2|fsync|newfstatat|fstat|unlinkat|close))): /p' "$arch/general.rs" | sed -E 's/__NR_([[:alnum:]]+)/__NR_\U\1/'
+      sed -n -E '/^(pub const (O_(RDONLY|RDWR|NOFOLLOW|NOCTTY|NONBLOCK|CLOEXEC|DIRECTORY|LARGEFILE)|AT_FDCWD|AT_SYMLINK_NOFOLLOW|S_IFMT|S_IFREG|RENAME_NOREPLACE|__NR_(open|openat|renameat|renameat2|fsync|fcntl|newfstatat|fstat|unlinkat|close))): /p' "$arch/general.rs" | sed -E 's/__NR_([[:alnum:]]+)/__NR_\U\1/'
       echo '}'
     } > "$out/$arch.rs"
   done
@@ -110,19 +110,19 @@ runCommand "native-publication-commit" { } ''
   decode '185p;195,198p' > "$out/decode-fd.rs"
   decode '214p;224,229p' > "$out/decode-unit.rs"
   # Unix Arg supplies a C string preserving the admitted NUL-free bytes.
-  sed -n '47p' fs/abs.rs | sed 's/path.into_with_c_str(|path| backend::fs::syscalls::open(path, flags, mode))/linux_open(io, abi, path, flags, mode)/' > "$out/rustix-open.rs"
+  sed -n '47p' fs/abs.rs | sed 's/path.into_with_c_str(|path| backend::fs::syscalls::open(path, flags, mode))/linux_open(abi, path, flags, mode)/' > "$out/rustix-open.rs"
   {
     echo '{'
     sed -n '57p' backend/linux_raw/fs/syscalls.rs | sed 's/OFlags::LARGEFILE/large/'
     echo 'if matches!(abi, Abi::Arm) {'
-    sed -n '61p' backend/linux_raw/fs/syscalls.rs | sed 's/openat(CWD, path, flags, mode)/at_open(io, path, flags, mode)/'
+    sed -n '61p' backend/linux_raw/fs/syscalls.rs | sed 's/openat(CWD, path, flags, mode)/at_open(path, flags, mode)/'
     echo '} else {'
-    sed -n '65p' backend/linux_raw/fs/syscalls.rs | sed 's/ret_owned_fd(syscall_readonly!(__NR_open, path, flags, mode))/owned_fd(io.open(x86::__NR_OPEN, None, path, flags, mode))/'
+    sed -n '65p' backend/linux_raw/fs/syscalls.rs | sed 's/ret_owned_fd(syscall_readonly!(__NR_open, path, flags, mode))/OpenRequest { opcode: x86::__NR_OPEN, start: None, path, flags, mode }/'
     echo '} }'
   } > "$out/linux-open.rs"
   block '77,79p' backend/linux_raw/fs/syscalls.rs | sed \
     -e 's/OFlags::LARGEFILE/large/' \
-    -e 's/unsafe { ret_owned_fd(syscall_readonly!(__NR_openat, dirfd, path, flags, mode)) }/io.open(arm::__NR_OPENAT, Some(arm::AT_FDCWD), path, flags, mode)/' > "$out/linux-openat.rs"
+    -e 's/unsafe { ret_owned_fd(syscall_readonly!(__NR_openat, dirfd, path, flags, mode)) }/OpenRequest { opcode: arm::__NR_OPENAT, start: Some(arm::AT_FDCWD), path, flags, mode }/' > "$out/linux-openat.rs"
   retry 'try_open(io, abi, path, flags, mode)' fd_reply '69,73p' io/errno.rs \
     's/match f()/match reply/;s/Err(Errno::INTR)/Err(4)/' > "$out/retry-open.rs"
 

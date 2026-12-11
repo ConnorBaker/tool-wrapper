@@ -28,10 +28,7 @@ impl caller::Capture for StartupQueries {
         const { assert!(libc::EINTR == caller::INTERRUPTED) }
         let mut handler = 0;
         let result = match probe {
-            caller::Probe::Flags(fd) => {
-                // SAFETY: F_GETFD only queries this slot, including when it is closed.
-                unsafe { libc::fcntl(fd, libc::F_GETFD) }
-            }
+            caller::Probe::Flags(fd) => descriptor_flags(fd),
             caller::Probe::Pipe => {
                 let mut action = MaybeUninit::<libc::sigaction>::uninit();
                 // SAFETY: a null input queries the disposition; output is valid writable storage.
@@ -88,12 +85,26 @@ impl CallerState {
 
 struct Restore;
 
+pub(super) fn descriptor_flags(fd: i32) -> i32 {
+    descriptor_control(fd, libc::F_GETFD, 0)
+}
+
+fn descriptor_control(fd: i32, command: i32, value: i32) -> i32 {
+    // The pinned libcs read one variadic word even for F_GETFD.
+    #[cfg(target_env = "gnu")]
+    let argument = value as u32 as usize as *mut libc::c_void;
+    #[cfg(not(target_env = "gnu"))]
+    let argument = value as u32 as libc::c_ulong;
+    // SAFETY: F_GETFD and F_SETFD accept raw slots, including closed ones.
+    // Their third word is never dereferenced.
+    unsafe { libc::fcntl(fd, command, argument) }
+}
+
 // Kani replaces this typed boundary because its C linker does not transmit the
 // variadic operand. The native trace checks the actual F_SETFD call.
 #[doc(hidden)]
 pub fn set_descriptor_flags(fd: u32, flags: libc::c_int) -> libc::c_int {
-    // SAFETY: F_SETFD takes an integer and accepts raw slots, including closed ones.
-    unsafe { libc::fcntl(fd as libc::c_int, libc::F_SETFD, flags) }
+    descriptor_control(fd as libc::c_int, libc::F_SETFD, flags)
 }
 
 impl caller::RestoreIo for Restore {

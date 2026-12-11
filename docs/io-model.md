@@ -1042,6 +1042,28 @@ reservation and spawn. Caller hooks that use descriptor flags to
 distinguish a closed slot from a temporary path handle can observe the
 reservation. An unexpectedly allocated slot reports a descriptor-table
 conflict.
+
+The wrapper's startup and launch probes address the numeric slot with
+`fcntl(F_GETFD)`, including when it is closed. A success reports its
+current close-on-exec bit and leaves the table unchanged. `EBADF`
+establishes absence. At startup the restore hook uses `F_SETFD` with
+`FD_CLOEXEC`. Success changes only that bit of the existing slot, and
+failure preserves its binding and flags. The wrapper supplies an explicit
+third argument of the type read by the pinned libc, a pointer-sized
+word on GNU and an unsigned long on musl. The kernel ignores that word
+for `F_GETFD`. Both libc routes return the successful kernel word or
+store the exact error in the calling thread's errno slot and return −1.
+The failure branch reads that slot before making another libc call.
+
+On aarch64, reservation issues one `openat(AT_FDCWD, "/", flags, 0)`
+attempt. On x86-64, it issues one `open("/", flags, 0)` attempt. In both
+cases the pinned Rustix backend adds the architecture's `O_LARGEFILE`
+bit to `O_PATH | O_CLOEXEC`. A returning Linux error leaves the table
+unchanged and becomes the same OS error, including `EINTR`. A successful
+reply is the lowest free descriptor, bound to the kernel's resolution of
+`/` with close-on-exec set. The holder keeps that returned number and
+binding until it closes. This assumes a stable, exclusively mutated
+descriptor table during the guard.
 [Launch guard](../src/process/stdio.rs) ·
 [Linux descriptor flags](https://man7.org/linux/man-pages/man2/F_GETFD.2const.html) ·
 [Linux path handles](https://man7.org/linux/man-pages/man2/open.2.html)

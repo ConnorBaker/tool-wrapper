@@ -67,6 +67,7 @@ mod native_publication_io;
 mod native_forward;
 
 #[verus_verify]
+mod native_fcntl;
 mod native_invocation;
 
 #[verus_verify]

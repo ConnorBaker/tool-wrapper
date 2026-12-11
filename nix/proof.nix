@@ -290,7 +290,8 @@ let
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   nativeInvocation = pkgs.callPackage ./native-invocation.nix {
-    inherit src vendor;
+    inherit src vendor muslSrc;
+    gnuSrc = pkgs.glibc.src;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   publicPublication = pkgs.callPackage ./public-publication.nix { inherit src; };
