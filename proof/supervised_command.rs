@@ -2,6 +2,9 @@
 
 use crate::command_runtime::os2c as checked;
 use crate::command_setup::Credentials;
+use crate::exec_runtime::install_effects;
+use crate::inheritance::{DescriptorTable, Table};
+use crate::native_invocation::InstalledImage;
 use vstd::prelude::*;
 
 macro_rules! pinned {
@@ -35,7 +38,7 @@ macro_rules! check_exec_attempt {
             let setup = $ready@.skip($start.len() as int);
             let steps = $before@.0.skip($ready@.len() as int);
             let tail = $trace.skip($before@.0.len() as int);
-            assert(tail =~= attempt($program@, $argv@, $before@.1, $before@.2, $env, $reply));
+            assert(tail =~= attempt($program@, $argv@, $before@.1, $before@.2, $env, exec_outcome(tail,$env)));
             let index = if $env is Some { 1int } else { 0int };
             assert(0 <= index < tail.len());
             assert(is_exec(tail[index],$reply));
@@ -613,17 +616,21 @@ pub(super) enum Effect {
     BeforeHooks(Result<(), i32>),
     Hook(usize, usize, usize, Result<(), i32>),
     InstallEnvironment(usize),
-    Exec(Seq<u8>, Seq<Seq<u8>>, usize, usize, Result<(), i32>),
+    Exec(Seq<u8>, Seq<Seq<u8>>, usize, usize, Result<InstalledImage,i32>),
 }
 
-pub(super) trait Child {
+pub(super) trait ChildState: Table {
     spec fn trace(&self) -> Seq<Effect>;
     spec fn directory(&self) -> usize;
     spec fn environ(&self) -> usize;
+    spec fn moves(&self) -> Seq<crate::native_pipes::Move>;
+}
 
+pub(super) trait Child: ChildState {
     fn chdir(&mut self, path: &[u8]) -> (r: Result<(), i32>)
         requires !nul(path@),
-        ensures
+        ensures final(self).table() == old(self).table(),
+            final(self).moves() == old(self).moves(),
             final(self).environ() == old(self).environ(),
             match r {
                 Ok(()) => final(self).trace() == old(self).trace().push(
@@ -635,12 +642,12 @@ pub(super) trait Child {
 
     fn before_directory(&mut self) -> (r: Result<(), i32>)
         ensures final(self).trace() == old(self).trace().push(Effect::BeforeDirectory(r)),
-            final(self).directory() == old(self).directory(),
+            final(self).table() == old(self).table(), final(self).directory() == old(self).directory(),
             final(self).environ() == old(self).environ();
 
     fn before_hooks(&mut self) -> (r: Result<(), i32>)
         ensures final(self).trace() == old(self).trace().push(Effect::BeforeHooks(r)),
-            final(self).directory() == old(self).directory(),
+            final(self).table() == old(self).table(), final(self).directory() == old(self).directory(),
             final(self).environ() == old(self).environ();
 
     // Caller hooks can observe and alter child state. Their effects and
@@ -654,6 +661,7 @@ pub(super) trait Child {
 
     fn write_environ(&mut self, value: usize)
         ensures final(self).directory() == old(self).directory(),
+            final(self).table() == old(self).table(),
             final(self).environ() == value,
             final(self).trace() == old(self).trace().push(Effect::InstallEnvironment(value));
 
@@ -661,9 +669,24 @@ pub(super) trait Child {
     fn exec(&mut self, program: &[u8], argv: &[Bytes]) -> (r: Result<(), i32>)
         ensures final(self).directory() == old(self).directory(),
             final(self).environ() == old(self).environ(),
-            final(self).trace() == old(self).trace().push(
-                Effect::Exec(program@, argv@.map_values(|word: Bytes| word@),
-                    old(self).directory(), old(self).environ(), r));
+            final(self).table() == old(self).table(),
+            ({
+                let outcome = final(self).trace().last()->Exec_4;
+                &&& final(self).trace() == old(self).trace().push(
+                    Effect::Exec(program@, argv@.map_values(|word: Bytes| word@),
+                        old(self).directory(), old(self).environ(), outcome))
+                &&& transfer(outcome,r,old(self).table())
+            });
+}
+
+// Success represents installation as the terminal kernel effect. Returning
+// errors retain their errno and have no installed image.
+pub(super) open spec fn transfer(outcome:Result<InstalledImage,i32>,r:Result<(),i32>,
+    ready:DescriptorTable) -> bool {
+    match outcome {
+        Err(e) => r == Err(e),
+        Ok(image) => r == Ok(()) && install_effects(image,(ready,image.4),image.5),
+    }
 }
 
 pub(super) open spec fn cwd_result<C: Child>(before: &C, after: &C, cwd: Option<&[u8]>, r: Result<(),i32>) -> bool {
@@ -680,6 +703,7 @@ pub(super) open spec fn cwd_result<C: Child>(before: &C, after: &C, cwd: Option<
 pub(super) fn child_cwd<C: Child>(io: &mut C, cwd: Option<&[u8]>) -> (r: Result<(), i32>)
     requires cwd matches Some(path) ==> !nul(path@),
     ensures cwd_result(old(io), final(io), cwd, r),
+        final(io).table() == old(io).table(), final(io).moves() == old(io).moves(),
 {
     pinned!("chdir")
 }
@@ -699,28 +723,60 @@ pub(super) closed spec fn hook_run(events: Seq<Effect>, count: usize, reply: Res
     }
 }
 
-pub(super) fn run_hooks<C: Child>(io: &mut C, count: usize) -> (r: Result<(), i32>)
-    ensures old(io).trace().is_prefix_of(final(io).trace()),
-        hook_run(final(io).trace().skip(old(io).trace().len() as int),count,r),
+pub(super) trait HookBatch {
+    type Basis;
+    spec fn hook_log(&self) -> Seq<Effect>;
+    spec fn limit(&self) -> nat;
+    spec fn basis(&self) -> Self::Basis;
+    spec fn valid(&self) -> bool;
+    spec fn last_ok(&self,index:usize) -> bool;
+
+    fn visit(&mut self, index:usize) -> (r: Result<(),i32>)
+        requires index < old(self).limit(), old(self).valid(),
+        ensures final(self).basis() == old(self).basis(), final(self).limit() == old(self).limit(), final(self).valid(),
+            final(self).hook_log() == old(self).hook_log().push(final(self).hook_log().last()),
+            r is Ok ==> final(self).last_ok(index),
+            final(self).hook_log().last() matches Effect::Hook(observed,_,_,reply)
+                && observed == index && reply == r;
+}
+
+impl<C: Child> HookBatch for C {
+    type Basis = ();
+    closed spec fn hook_log(&self) -> Seq<Effect> { self.trace() }
+    closed spec fn limit(&self) -> nat { usize::MAX as nat }
+    closed spec fn basis(&self) -> () { () }
+    closed spec fn valid(&self) -> bool { true }
+    closed spec fn last_ok(&self,index:usize) -> bool { true }
+
+    fn visit(&mut self,index:usize) -> Result<(),i32> { run_hook(self,index) }
+}
+
+pub(super) fn run_hooks<C: HookBatch>(io: &mut C, count: usize) -> (r: Result<(), i32>)
+    requires count <= old(io).limit(), old(io).valid(),
+    ensures final(io).basis() == old(io).basis(), final(io).limit() == old(io).limit(), final(io).valid(),
+        old(io).hook_log().is_prefix_of(final(io).hook_log()),
+        r is Ok && count > 0 ==> final(io).last_ok((count - 1) as usize),
+        hook_run(final(io).hook_log().skip(old(io).hook_log().len() as int),count,r),
 {
-    let ghost start = io.trace();
+    let ghost start = io.hook_log();
     let mut index = 0;
     while index < count
-        invariant index <= count, start == old(io).trace(), start.is_prefix_of(io.trace()),
-            io.trace().len() == start.len() + index,
-            hook_prefix(io.trace().skip(start.len() as int),count),
+        invariant index <= count <= io.limit(), io.limit() == old(io).limit(), io.basis() == old(io).basis(), io.valid(), start == old(io).hook_log(), start.is_prefix_of(io.hook_log()),
+            io.hook_log().len() == start.len() + index,
+            index > 0 ==> io.last_ok((index - 1) as usize),
+            hook_prefix(io.hook_log().skip(start.len() as int),count),
         decreases count - index,
     {
-        let ghost prior = io.trace();
+        let ghost prior = io.hook_log();
         let ghost before = prior.skip(start.len() as int);
-        let reply = run_hook(io,index);
+        let reply = io.visit(index);
         proof {
-            let after = io.trace().skip(start.len() as int);
+            let after = io.hook_log().skip(start.len() as int);
             assert(after.drop_last() =~= before);
-            assert(start.is_prefix_of(io.trace()));
+            assert(start.is_prefix_of(io.hook_log()));
             assert(hook_prefix(before,count));
             assert(after.len() == index + 1);
-            assert(after.last() == io.trace().last());
+            assert(after.last() == io.hook_log().last());
             if reply is Ok {
                 assert forall|i: int| 0 <= i < after.len() implies
                     (#[trigger] after[i]) matches Effect::Hook(k, _, _, Ok(())) && k == i by {
@@ -746,6 +802,7 @@ fn run_hook<C: Child>(io: &mut C,index: usize) -> (r: Result<(),i32>)
 
 fn install<C: Child>(io: &mut C, maybe_envp: Option<usize>) -> (saved: Option<usize>)
     ensures final(io).directory() == old(io).directory(),
+        final(io).table() == old(io).table(),
         match maybe_envp {
             Some(addr) => saved == Some(old(io).environ())
                 && final(io).environ() == addr
@@ -758,36 +815,64 @@ fn install<C: Child>(io: &mut C, maybe_envp: Option<usize>) -> (saved: Option<us
 }
 
 pub(super) closed spec fn attempt(program: Seq<u8>, argv: Seq<Bytes>, cwd: usize, inherited: usize,
-    override_env: Option<usize>, result: Result<(), i32>) -> Seq<Effect>
+    override_env: Option<usize>, outcome: Result<InstalledImage,i32>) -> Seq<Effect>
 {
     let before = match override_env {
         Some(addr) => seq![Effect::InstallEnvironment(addr)],
         None => Seq::empty(),
     };
     let environ = override_env.unwrap_or(inherited);
-    let call = Effect::Exec(program, argv.map_values(|word: Bytes| word@), cwd, environ, result);
-    before.push(call) + if override_env is Some && result is Err {
+    let call = Effect::Exec(program, argv.map_values(|word: Bytes| word@), cwd, environ, outcome);
+    before.push(call) + if override_env is Some && outcome is Err {
         seq![Effect::InstallEnvironment(inherited)]
     } else { Seq::empty() }
+}
+
+pub(super) open spec fn exec_outcome(log:Seq<Effect>, env:Option<usize>) -> Result<InstalledImage,i32> {
+    log[if env is Some { 1 } else { 0 }]->Exec_4
+}
+
+pub(super) open spec fn successful_replacement<C:Child>(child:&C,argv:Seq<Bytes>) -> bool {
+    child.trace().last() matches Effect::Exec(_,requested,_,_,outcome)
+        && requested == argv.map_values(|word:Bytes| word@)
+        && transfer(outcome,Ok(()),child.table())
+}
+
+pub(super) open spec fn installed_image<C:Child>(child:&C) -> InstalledImage
+    recommends child.trace().last() matches Effect::Exec(_,_,_,_,Ok(_)),
+{
+    child.trace().last()->Exec_4->Ok_0
 }
 
 pub(super) fn child_exec<C: Child>(io: &mut C, program: &[u8], argv: &[Bytes], env: Option<usize>)
     -> (r: Result<(), i32>)
     ensures old(io).trace().is_prefix_of(final(io).trace()),
         final(io).directory() == old(io).directory(),
-        final(io).trace() == old(io).trace() + attempt(program@, argv@, old(io).directory(),
-            old(io).environ(), env, r),
+        final(io).table() == old(io).table(),
+        r is Ok ==> successful_replacement(final(io),argv@),
+        {
+            let tail = final(io).trace().skip(old(io).trace().len() as int);
+            let outcome = exec_outcome(tail,env);
+            &&& final(io).trace() == old(io).trace() + attempt(program@,argv@,old(io).directory(),
+                old(io).environ(),env,outcome)
+            &&& transfer(outcome,r,old(io).table())
+        },
         r is Err ==> final(io).environ() == old(io).environ(),
 {
     let saved = install(io, env);
     let reply = pinned!("exec");
+    let ghost outcome = io.trace().last()->Exec_4;
     if let Err(_) = reply {
         if let Some(previous) = saved {
             io.write_environ(previous);
         }
     }
-    proof { assert(final(io).trace() =~= old(io).trace() + attempt(
-        program@, argv@, old(io).directory(), old(io).environ(), env, reply)); }
+    proof {
+        let tail = io.trace().skip(old(io).trace().len() as int);
+        assert(io.trace() =~= old(io).trace() + attempt(
+            program@, argv@, old(io).directory(), old(io).environ(), env, outcome));
+        assert(exec_outcome(tail,env) == outcome);
+    }
     reply
 }
 
@@ -826,7 +911,9 @@ spec fn after_cwd(t: Seq<Effect>, hooks: usize, result: Result<(),i32>) -> bool 
 }
 
 spec fn is_exec(event: Effect, result: Result<(),i32>) -> bool {
-    event matches Effect::Exec(_, _, _, _, reply) && reply == result
+    event matches Effect::Exec(_, _, _, _, outcome) && match outcome {
+        Ok(_) => result == Ok(()), Err(e) => result == Err(e),
+    }
 }
 
 proof fn join_stages(prefix: Seq<Effect>, steps: Seq<Effect>, tail: Seq<Effect>,
@@ -878,17 +965,20 @@ pub(super) struct Dispatch<'a> {
 
 pub(super) closed spec fn dispatched<C: Child>(entry: &C, end: &C, cmd: Dispatch, r: Result<(),i32>) -> bool {
     &&& entry.trace().is_prefix_of(end.trace())
+    &&& r is Ok ==> successful_replacement(end,cmd.argv@)
     &&& {
         let log = end.trace().skip(entry.trace().len() as int);
         ||| r is Err && hook_run(log,cmd.command.hooks.len(),r)
-        ||| exists|observed: Seq<Effect>,cwd: usize,env: usize|
+        ||| exists|observed: Seq<Effect>,cwd: usize,env: usize,outcome:Result<InstalledImage,i32>|
             hook_run(observed,cmd.command.hooks.len(),Ok(())) && log ==
-                observed + attempt(cmd.program@,cmd.argv@,cwd,env,cmd.env,r)
+                observed + attempt(cmd.program@,cmd.argv@,cwd,env,cmd.env,outcome)
+                && transfer(outcome,r,end.table())
     }
 }
 
 pub(super) fn dispatch<C: Child>(io: &mut C, cmd: Dispatch) -> (r: Result<(),i32>)
     ensures dispatched(old(io),final(io),cmd,r),
+        r is Ok ==> successful_replacement(final(io),cmd.argv@),
 {
     let ghost start = io.trace();
     let hook_reply = run_hooks(io,cmd.command.hooks.len());
@@ -896,13 +986,16 @@ pub(super) fn dispatch<C: Child>(io: &mut C, cmd: Dispatch) -> (r: Result<(),i32
     let ghost hooks = io.trace().skip(start.len() as int);
     let ghost cwd = io.directory();
     let ghost environ = io.environ();
+    let ghost prior = io.trace();
     let reply = child_exec(io,cmd.program,cmd.argv,cmd.env);
     proof {
         let log = io.trace().skip(start.len() as int);
-        assert(log =~= hooks + attempt(cmd.program@,cmd.argv@,cwd,environ,cmd.env,reply));
-        assert(exists|seen: Seq<Effect>,directory: usize,environment: usize|
+        let outcome = exec_outcome(io.trace().skip(prior.len() as int),cmd.env);
+        assert(log =~= hooks + attempt(cmd.program@,cmd.argv@,cwd,environ,cmd.env,outcome));
+        assert(exists|seen: Seq<Effect>,directory: usize,environment: usize,observed:Result<InstalledImage,i32>|
             hook_run(seen,cmd.command.hooks.len(),Ok(())) && log ==
-                seen + attempt(cmd.program@,cmd.argv@,directory,environment,cmd.env,reply));
+                seen + attempt(cmd.program@,cmd.argv@,directory,environment,cmd.env,observed)
+                && transfer(observed,reply,io.table()));
     }
     reply
 }

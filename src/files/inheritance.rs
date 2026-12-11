@@ -12,6 +12,11 @@ verus! {
         pub close_on_exec: bool,
     }
     pub(super) type DescriptorTable = Map<u32, Descriptor>;
+
+    pub(super) trait Table {
+        spec fn table(&self) -> DescriptorTable;
+    }
+
     pub(super) type Calls<E> = Seq<(u32, Result<(), E>)>;
 
     pub(super) open spec fn after_exec(slot: u32, table: DescriptorTable) -> Option<int> {

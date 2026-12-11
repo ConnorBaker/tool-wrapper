@@ -1,6 +1,8 @@
 //! Refine the private Linux channel used by Rust's ordinary supervised fork.
 
 use crate::inheritance::DescriptorTable;
+#[cfg(pinned_response)]
+use crate::native_pipes::native_parent;
 use crate::pre_exec::{
     decode_error, encode_error, frame_footer, os_errno, packet, packet_errno, packet_roundtrip,
     valid_packet_footer,
@@ -376,50 +378,80 @@ spec fn terminal_writer(trace: Seq<Event>, before: Seq<Event>, output: i32,
 // Split the pinned Rust closure loop at its registered last slot. The
 // invocation receipt ties its group, all preceding slots, and the supervisor
 // capture to the command that prepared stdio and will transfer the image.
+#[cfg(pinned_response)]
 fn supervised_child_command<
-    K: Linux, F: native_pipes::ForkChild, I: command_setup::Linux,
-    C: supervised_command::Child, G: native_group::Child, P: native_invocation::Linux,
+    K: Linux, I: command_setup::Linux,
+    C: native_parent::CallerHooks + native_pipes::ForkChild, G: native_group::Child, P: native_invocation::Linux,
     D: crate::launch::ParentDeath<Error = i32>,
     S: crate::signals::SignalIo<
         Error = i32, Mask = crate::native_delivery::Mask, Child = crate::native_signals::Action,
     >,
 >(
-    io: &mut K, output: i32, fork: Ghost<native_pipes::ForkFields>, command: child_setup::Inputs,
-    tail: supervised_command::Dispatch, fds: &mut F, ids: &mut I,
-    directory: &mut C, group: &mut G, pipe: &mut P,
+    io: &mut K, output: i32, fork: Ghost<native_pipes::ForkFields>, command: native_pipes::Command,
+    config: child_setup::Configuration, program: &[u8], argv: &[supervised_command::Bytes], env: Option<usize>,
+    ids: &mut I, mut directory: C, group: &mut G, pipe: &mut P,
     setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
     death: &mut D, signals: &mut S,
-) -> (end: Option<ChildEnd>)
-    requires child_setup::admissible(command,old(fds),old(group)),
-        tail.command == command.command,
-        fork@ == command.command.fork_fields(),
-        command.command.hooks@.len() > 0,
-        command.command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),
+) -> (end: Result<Ghost<(C,native_pipes::Command,Seq<supervised_command::Effect>)>,ChildEnd>)
+    requires child_setup::admissible(child_setup::Inputs { command: &command, config },&directory,old(group)),
+        fork@ == command.fork_fields(),
+        command.hooks@.len() > 0, native_parent::ignores_channel(&command,output as u32),
+        command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),
         old(death).phase() is BeforeRegistration,
         old(signals).phase() == crate::signals::Phase::Ready(setup@.saved().1,setup@.saved().2),
         !(old(pipe).errno_state() is Pending),
         old(pipe).image().1 != native_invocation::libc::SIG_ERR,
-        output >= 3, old(io).table() == old(fds).table(),
+        output >= 3, old(io).table() == directory.table(),
         old(io).table().contains_key(output as u32),
         old(io).table()[output as u32].close_on_exec,
     ensures final(io).table() == old(io).table(),
-        final(fds).table().contains_key(output as u32),
-        final(fds).table()[output as u32] == old(io).table()[output as u32],
-        terminal_writer(final(io).trace(),old(io).trace(),output,end,
+        terminal_writer(final(io).trace(),old(io).trace(),output,match end {
+            Err(stop) => Some(stop), Ok(_) => None,
+        },
             crate::launch::child_reply(&setup@,final(death).phase(),final(signals).phase())),
-        end is None ==> crate::inheritance::after_exec(output as u32,final(fds).table()) is None,
+        end matches Ok(state) ==> {
+            let (child,invocation,hooks) = state@;
+            &&& invocation.fork_fields() == fork@
+            &&& invocation.hooks@.len() > 0
+            &&& invocation.hooks@.len() > 1 ==> native_parent::lease_enabled(
+                invocation.hooks@[invocation.hooks@.len()-2],child.table())
+            &&& supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(()))
+            &&& supervised_command::successful_replacement(&child,argv@)
+            &&& !supervised_command::installed_image(&child).3.contains_key(output as u32)
+        },
 {
     macro_rules! observe_slot {
         () => {
             proof! {
-                let before = old(fds).table();
-                let after = fds.table();
+                let before = old(io).table();
+                let after = directory.table();
                 let fd = output as u32;
                 assert(native_pipes::same_high(before,after));
                 assert(after.contains_key(fd));
                 assert(after[fd] == before[fd]);
             }
         };
+    }
+    macro_rules! observe_transfer {
+        ($child:expr, $command:expr, $hooks:expr, $early:expr) => {{
+            proof! {
+                let state = &$child;
+                let invocation = &$command;
+                assert(invocation.fork_fields() == fork@);
+                assert(invocation.hooks@.len() > 0);
+                assert(invocation.hooks@.len() > 1 ==> native_parent::lease_enabled(
+                    invocation.hooks@[invocation.hooks@.len()-2],state.table()));
+                if let Ok(unit) = $early { assert(unit == ()); }
+                assert($early == Ok(()));
+                assert(supervised_command::hook_run($hooks@,(invocation.hooks@.len()-1) as usize,$early));
+                assert(supervised_command::successful_replacement(state,argv@));
+                let image = supervised_command::installed_image(state);
+                crate::exec_runtime::installed_descriptor(
+                    image,(state.table(),image.4),image.5,output as u32);
+                assert(!image.3.contains_key(output as u32));
+            }
+            Ok(verus_exec_expr!(Ghost(($child,$command,$hooks@))))
+        }};
     }
     include!(concat!(env!("RUST_EXEC_TAIL"), "/supervised-fork-command.rs"))
 }

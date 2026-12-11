@@ -20,6 +20,7 @@ use crate::launch::ChildSetup;
 use crate::native_delivery::Mask;
 use crate::native_signals::Action;
 use crate::staged::OpenFile;
+use crate::supervised_command::ChildState;
 use crate::supervision::Peer;
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -91,7 +92,23 @@ pub(super) enum CommandHook {
     Supervisor(ChildSetup<Mask,Action>),
 }
 
-pub(super) type ForkFields = ((int,Option<i32>),Seq<CommandHook>);
+pub(super) enum Capture {
+    Caller(int),
+    Lease(Seq<Arc<Lease>>),
+    Supervisor(ChildSetup<Mask,Action>),
+}
+
+impl CommandHook {
+    pub(super) open spec fn capture(&self) -> Capture {
+        match self {
+            Self::Caller(key) => Capture::Caller(key@),
+            Self::Lease(hook) => Capture::Lease(hook.owners()),
+            Self::Supervisor(setup) => Capture::Supervisor(*setup),
+        }
+    }
+}
+
+pub(super) type ForkFields = ((int,Option<i32>),Seq<Capture>);
 
 pub(super) struct Command {
     pub(super) stdin: Option<Stdio>,
@@ -132,7 +149,7 @@ impl Command {
     }
 
     pub(super) open spec fn fork_fields(&self) -> ForkFields {
-        (self.invocation(),self.hooks@)
+        (self.invocation(),self.hooks@.map_values(|entry:CommandHook| entry.capture()))
     }
 }
 
@@ -1394,16 +1411,21 @@ pub(super) closed spec fn raw_outcome(raw: i32, errno: i32) -> Result<(),i32> {
 
 pub(super) closed spec fn dup_interrupted(errno: i32) -> bool { errno == EINTR }
 
-pub(super) trait ForkChild {
-    spec fn trace(&self) -> Seq<Move>;
-    spec fn table(&self) -> DescriptorTable;
+pub(super) open spec fn preserves_launch_context<C: ChildState + ?Sized>(before: &C, after: &C) -> bool {
+    &&& after.directory() == before.directory()
+    &&& after.environ() == before.environ()
+    &&& after.trace() == before.trace()
+}
+
+pub(super) trait ForkChild: ChildState {
     spec fn interruptions(&self) -> nat;
 
     fn raw_dup2(&mut self, source: i32, target: i32) -> (returned: (i32,i32))
         ensures
+            preserves_launch_context(old(self),final(self)),
             returned.0 == -1 || returned.0 == target,
             returned.0 != -1 ==> old(self).table().contains_key(source as u32),
-            final(self).trace() == old(self).trace().push(Move {
+            final(self).moves() == old(self).moves().push(Move {
                 source, target, result: raw_outcome(returned.0,returned.1),
             }),
             final(self).table() == if returned.0 == -1 { old(self).table() }
@@ -1476,8 +1498,13 @@ impl ChildPipes {
 }
 
 pub(super) closed spec fn recorded<K: ForkChild>(io: &K) -> Snapshot {
-    Snapshot {table:io.table(),moves:io.trace()}
+    Snapshot {table:io.table(),moves:io.moves()}
 }
+
+pub(super) proof fn preserves_remap<K: ForkChild>(before: &K, after: &K)
+    requires before.table() == after.table(), before.moves() == after.moves(),
+    ensures recorded(before) == recorded(after),
+{}
 
 spec fn evolved(before: DescriptorTable, after: DescriptorTable, source: i32, target: i32, r: Result<(),i32>) -> bool {
     if r is Ok {
@@ -1590,7 +1617,8 @@ proof fn exec_projection(
 
 }
 
-#[verus_spec(r => ensures final(io).trace() == old(io).trace().push(Move {source,target,result:r}),
+#[verus_spec(r => ensures preserves_launch_context(old(io),final(io)),
+    final(io).moves() == old(io).moves().push(Move {source,target,result:r}),
     evolved(old(io).table(),final(io).table(),source,target,r),
     r == Err(EINTR) ==> final(io).interruptions() < old(io).interruptions(),
 )]
@@ -1599,15 +1627,18 @@ fn dup2<K: ForkChild>(io: &mut K, source: i32, target: i32) -> Result<(), i32> {
     include!(concat!(env!("NATIVE_PIPES"), "/dup-cvt.rs"))
 }
 
-#[verus_spec(r => ensures finished(old(io).trace(),final(io).trace(),source,target,r),
+#[verus_spec(r => ensures preserves_launch_context(old(io),final(io)),
+    finished(old(io).moves(),final(io).moves(),source,target,r),
     evolved(old(io).table(),final(io).table(),source,target,r),
 )]
 fn dup_until<K: ForkChild>(io: &mut K, source: i32, target: i32) -> Result<(), i32> {
-    proof_decl! { let ghost start = io.trace(); }
+    proof_decl! { let ghost start = io.moves(); }
     include!(concat!(env!("NATIVE_PIPES"), "/dup-retry.rs"))
 }
 
-#[verus_spec(r => ensures bound(source,target,recorded(old(io)),recorded(final(io)),r),)]
+#[verus_spec(r => ensures preserves_launch_context(old(io),final(io)),
+    bound(source,target,recorded(old(io)),recorded(final(io)),r),
+)]
 fn bind<K: ForkChild>(io: &mut K, source: Option<i32>, target: i32) -> Result<(), i32> {
     match source {
         Some(fd) => dup_until(io, fd, target),
@@ -1615,7 +1646,9 @@ fn bind<K: ForkChild>(io: &mut K, source: Option<i32>, target: i32) -> Result<()
     }
 }
 
-#[verus_spec(r => ensures routes(stdio.sources(),recorded(old(io)),recorded(final(io)),r),)]
+#[verus_spec(r => ensures preserves_launch_context(old(io),final(io)),
+    routes(stdio.sources(),recorded(old(io)),recorded(final(io)),r),
+)]
 fn remap<K: ForkChild>(io: &mut K, stdio: &ChildPipes) -> Result<(), i32> {
     macro_rules! finished {
         ($reply:expr, ($($states:ident),+), ($($results:ident),+)) => {
@@ -1664,7 +1697,8 @@ pub(super) open spec fn same_high(before: DescriptorTable, after: DescriptorTabl
 #[verus_spec(r =>
     requires prepared_fork(command,ours@,*child),
         guarded(original@,old(io).table()),
-    ensures routes(child.sources(),recorded(old(io)),recorded(final(io)),r),
+    ensures preserves_launch_context(old(io),final(io)),
+        routes(child.sources(),recorded(old(io)),recorded(final(io)),r),
         same_high(old(io).table(),final(io).table()),
         r == Ok(()) ==> forall|slot:u32| slot < 3 ==>
             #[trigger] after_exec(slot,final(io).table()) ==

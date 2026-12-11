@@ -13,8 +13,10 @@ use crate::staged::Duplicate;
 use crate::supervision::DirectChild;
 use crate::wake::Timeline;
 #[cfg(pinned_response)]
-use crate::{artifact_exact_write, response_stage};
+use crate::{artifact_exact_write, response_stage, supervised_command};
 use crate::{native_group, native_signals};
+#[cfg(pinned_response)]
+use supervised_command::{Child, Effect, HookBatch};
 
 verus! {
 
@@ -137,12 +139,152 @@ pub(super) fn enable_lease<K: response_stage::SetFd<Lease>>(
 ) -> (r: Result<(),Error>)
     requires (*old(entry)) is Lease, old(flags).calls().len() == 0,
     ensures (*final(entry)) is Lease, (*final(entry))->Lease_0.owners() == (*old(entry))->Lease_0.owners(),
-        (*final(entry))->Lease_0.armed(),
+        (*final(entry))->Lease_0.armed(), r is Ok || r matches Err(Error::Os(_)),
         files::flag_pass((*old(entry))->Lease_0.owners(),old(flags).table(),final(flags).table(),final(flags).calls(),false,r),
         files::hook_effect((*old(entry))->Lease_0.owners(),old(flags).table(),final(flags).table(),false,r is Ok),
 {
     let CommandHook::Lease(hook) = entry else { unreachable!() };
-    include!(concat!(env!("NATIVE_PARENT"), "/enable.rs"))
+    let r = include!(concat!(env!("NATIVE_PARENT"), "/enable.rs"));
+    proof { flags.errors_are_os(); }
+    r
+}
+
+#[cfg(pinned_response)]
+pub(crate) trait CallerHooks: Child + response_stage::SetFd<Lease> {
+    fn caller_hook(&mut self, index:usize, key:Ghost<int>, private:Ghost<u32>) -> (r: Result<(),i32>)
+        ensures old(self).table().contains_key(private@) ==> final(self).table().contains_key(private@)
+            && final(self).table()[private@] == old(self).table()[private@],
+            final(self).changes() == old(self).changes(),
+            final(self).trace() == old(self).trace().push(Effect::Hook(index,old(self).directory(),old(self).environ(),r)),
+        no_unwind;
+}
+
+#[cfg(pinned_response)]
+pub(crate) closed spec fn ignores_channel(command: &Command, private: u32) -> bool {
+    forall|i:int| 0 <= i < command.hooks@.len() - 1 ==>
+        match #[trigger] command.hooks@[i].capture() {
+            Capture::Caller(_) => true,
+            Capture::Lease(owners) => forall|j:int| 0 <= j < owners.len() ==> (#[trigger] owners[j].slot()) != private,
+            Capture::Supervisor(_) => false,
+        }
+}
+
+#[cfg(pinned_response)]
+pub(crate) open spec fn lease_enabled(entry: CommandHook, table: DescriptorTable) -> bool {
+    match entry.capture() {
+        Capture::Lease(owners) => forall|i:int| 0 <= i < owners.len()
+            ==> files::marked(#[trigger] owners[i],table,false),
+        _ => true,
+    }
+}
+
+#[cfg(pinned_response)]
+struct NativeHooks<K: CallerHooks> {
+    command: Command,
+    flags: response_stage::LinuxFlags<K,Lease>,
+    channel: Ghost<u32>,
+    visited: Ghost<Seq<Effect>>,
+}
+
+#[cfg(pinned_response)]
+impl<K: CallerHooks> HookBatch for NativeHooks<K> {
+    type Basis = (ForkFields,u32,Option<Descriptor>,CommandHook);
+
+    closed spec fn hook_log(&self) -> Seq<Effect> { self.visited@ }
+    closed spec fn limit(&self) -> nat { (self.command.hooks@.len() - 1) as nat }
+
+    closed spec fn valid(&self) -> bool {
+        &&& ignores_channel(&self.command,self.channel@)
+        &&& self.command.hooks@.len() > 0
+        &&& self.flags.table().contains_key(self.channel@)
+    }
+
+    closed spec fn basis(&self) -> Self::Basis {
+        let table = self.flags.table();
+        (self.command.fork_fields(),self.channel@,
+            if table.contains_key(self.channel@) { Some(table[self.channel@]) } else { None },
+            self.command.hooks@.last())
+    }
+
+    closed spec fn last_ok(&self,index:usize) -> bool {
+        lease_enabled(self.command.hooks@[index as int],self.flags.table())
+    }
+
+    fn visit(&mut self,index:usize) -> Result<(),i32> {
+        let ghost directory = self.flags.0.directory();
+        let ghost environ = self.flags.0.environ();
+        let ghost before = self.command.hooks@;
+        let ghost captures = self.command.fork_fields().1;
+        let ghost selected = before[index as int].capture();
+        let ghost prior = self.flags.table();
+        let ghost private = self.channel@;
+        proof {
+            use_type_invariant(&self.flags);
+            if let Capture::Lease(owners) = selected {
+                assert(!files::captured(owners,private)) by {
+                    if files::captured(owners,private) {
+                        let i = choose|i:int| 0 <= i < owners.len() && owners[i].slot() == private;
+                        assert(owners[i].slot() != private);
+                    }
+                }
+            }
+        }
+        let result = match &mut self.command.hooks[index] {
+            CommandHook::Caller(key) => self.flags.0.caller_hook(index,*key,self.channel),
+            entry @ CommandHook::Lease(_) => {
+                proof { assert((*entry).capture() == selected); }
+                self.flags.begin();
+                let r = enable_lease(entry,&mut self.flags);
+                proof {
+                    assert(self.flags.table().contains_key(private) == prior.contains_key(private));
+                    assert(prior.contains_key(private) ==> self.flags.table()[private] == prior[private]);
+                    assert(r is Ok ==> lease_enabled(*entry,self.flags.table()));
+                }
+                match r {
+                    Ok(()) => Ok(()),
+                    Err(Error::Os(errno)) => Err(errno),
+                    _ => unreachable!(),
+                }
+            }
+            CommandHook::Supervisor(_) => unreachable!(),
+        };
+        self.visited = Ghost(self.visited@.push(Effect::Hook(index,directory,environ,result)));
+        proof {
+            let after = self.command.hooks@.map_values(|entry:CommandHook| entry.capture());
+            assert(captures =~= after);
+            assert(self.command.hooks@.last() == before.last());
+            assert(self.flags.table().contains_key(private) && self.flags.table()[private] == prior[private]);
+        }
+        result
+    }
+}
+
+#[cfg(pinned_response)]
+pub(crate) fn run_ordered_hooks<K: CallerHooks>(
+    command: Command, kernel: K, private:Ghost<u32>,
+) -> (r: (Result<(),i32>,Command,K,Ghost<Seq<Effect>>))
+    requires command.hooks@.len() > 0, ignores_channel(&command,private@),
+        kernel.table().contains_key(private@),
+    ensures r.1.fork_fields() == command.fork_fields(), r.1.hooks@.last() == command.hooks@.last(),
+        r.1.hooks@.len() == command.hooks@.len(),
+        r.2.table().contains_key(private@), r.2.table()[private@] == kernel.table()[private@],
+        supervised_command::hook_run(r.3@,(command.hooks@.len()-1) as usize,r.0),
+        r.0 is Ok && r.1.hooks@.len() > 1
+            ==> lease_enabled(r.1.hooks@[r.1.hooks@.len()-2],r.2.table()),
+{
+    let count = command.hooks.len() - 1;
+    let mut batch = NativeHooks { command, flags: response_stage::LinuxFlags::new(kernel),
+        channel:private, visited:Ghost(Seq::empty()) };
+    let ghost basis = batch.basis();
+    let ghost start = batch.hook_log();
+    proof { assert(basis.1 == private@ && basis.2 == Some(kernel.table()[private@])); }
+    let result = supervised_command::run_hooks(&mut batch,count);
+    proof {
+        assert(batch.channel@ == private@ && batch.basis().2 == basis.2);
+        assert(batch.hook_log().skip(start.len() as int) =~= batch.visited@);
+        assert(batch.flags.table().contains_key(private@) && batch.flags.table()[private@] == kernel.table()[private@]);
+    }
+    (result,batch.command,batch.flags.0,batch.visited)
 }
 
 #[cfg(pinned_response)]

@@ -4,9 +4,9 @@ reader=sys/process/unix/unix.rs
 {
     echo '{'
     sed -n \
-      -e '290,298c\    phase!(native_pipes::guarded_remap(fds,input.command,input.ours,input.child,input.original))?;' \
-      -e '300,341c\    phase!(input.credentials.apply(ids))?;' \
-      -e '342,344c\    phase!(child_cwd(directory,input.cwd))?;' \
+      -e '290,298c\    phase!(native_pipes::guarded_remap(child,input.command,input.config.ours,input.config.child,input.config.original))?;' \
+      -e '300,341c\    phase!(input.config.credentials.apply(ids))?;' \
+      -e '342,344c\    phase!(child_cwd(child,input.config.cwd))?;' \
       -e '346,348c\    phase!(native_group::child_configure(group,input.command))?;' \
       "$reader"
     echo '    Ok(())'
@@ -26,9 +26,9 @@ test "$(sed -n '364p;373p;374p;375p;388p;389p;413p;414p' "$reader")" = '        
 {
     echo '{'
     sed -n \
-      -e '290,352c\    prepare(input,fds,ids,directory,group)?;\n    let setup = verus_exec_expr!(Ghost(*directory));' \
+      -e '290,352c\    prepare(input,child,ids,group)?;\n    let setup = verus_exec_expr!(Ghost(*child));' \
       -e '354,386c\    let signal = native_invocation::default_pipe(pipe);\n    proof! { assert(pipe_result(old(pipe),pipe,signal)); }\n    signal?;' \
-      -e '388,414c\    let reply = supervised_command::dispatch(directory,tail);\n    proof! { assert(exists|prior: D, observed: Result<(),i32>|\n        prior == setup@ \&\& observed == signal \&\&\n        prepared(input,old(fds),fds,old(ids),ids,old(directory),\&prior,old(group),group,Ok(()))\n            \&\& pipe_result(old(pipe),pipe,observed)\n            \&\& supervised_command::dispatched(\&prior,directory,tail,reply)); }\n    reply' \
+      -e '388,414c\    let reply = supervised_command::dispatch(child,tail);\n    proof! { assert(exists|prior: C, observed: Result<(),i32>|\n        prior == setup@ \&\& observed == signal \&\&\n        prepared(input,old(child),\&prior,old(ids),ids,old(group),group,Ok(()))\n            \&\& pipe_result(old(pipe),pipe,observed)\n            \&\& supervised_command::dispatched(\&prior,child,tail,reply)); }\n    reply' \
       "$reader"
     echo '}'
 } > "$out/child-do-exec.rs"
@@ -44,10 +44,10 @@ test "$(sed -n '104p;105p;120p;121p' "$reader")" = '            let Err(err) = u
 {
     echo '{'
     sed -n \
-      -e '290,352c\    let prepared = child_setup::prepare(command,fds,ids,directory,group);\n    observe_slot!();\n    if let Err(errno) = prepared {\n        return Some(send_error(io,output,Some(errno)));\n    }' \
-      -e '354,386c\    if let Err(errno) = native_invocation::default_pipe(pipe) {\n        return Some(send_error(io,output,Some(errno)));\n    }' \
-      -e '388,390c\    if let Err(errno) = supervised_command::run_hooks(directory,tail.command.hooks.len() - 1) {\n        return Some(send_error(io,output,Some(errno)));\n    }\n    match supervisor_terminal(io,output,fork,tail.command,setup,death,signals) {\n        HookDisposition::Terminal(end) => return Some(end),\n        HookDisposition::Continue => {}\n    }' \
-      -e '397,414c\    match supervised_command::child_exec(directory,tail.program,tail.argv,tail.env) {\n        Ok(()) => None,\n        Err(errno) => Some(send_error(io,output,Some(errno))),\n    }' \
+      -e '290,352c\    let inputs = child_setup::Inputs { command: &command, config };\n    let prepared = child_setup::prepare(inputs,&mut directory,ids,group);\n    observe_slot!();\n    if let Err(errno) = prepared {\n        return Err(send_error(io,output,Some(errno)));\n    }' \
+      -e '354,386c\    if let Err(errno) = native_invocation::default_pipe(pipe) {\n        return Err(send_error(io,output,Some(errno)));\n    }' \
+      -e '388,390c\    let (early, command, mut directory, hook_log) = native_parent::run_ordered_hooks(command,directory,verus_exec_expr!(Ghost(output as u32)));\n    if let Err(errno) = early {\n        return Err(send_error(io,output,Some(errno)));\n    }\n    match supervisor_terminal(io,output,fork,&command,setup,death,signals) {\n        HookDisposition::Terminal(end) => return Err(end),\n        HookDisposition::Continue => {}\n    }' \
+      -e '397,414c\    match supervised_command::child_exec(&mut directory,program,argv,env) {\n        Ok(()) => observe_transfer!(directory,command,hook_log,early),\n        Err(errno) => Err(send_error(io,output,Some(errno))),\n    }' \
       "$reader"
     echo '}'
 } > "$out/supervised-fork-command.rs"

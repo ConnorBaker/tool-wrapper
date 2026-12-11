@@ -4,7 +4,7 @@ use crate::artifact_exact_write::{
     Error,
     pwrite::{self, Scoped, fill_file},
 };
-use crate::inheritance::{self, Calls, DescriptorFlags, DescriptorTable};
+use crate::inheritance::{self, Calls, DescriptorFlags, DescriptorTable, Table};
 use crate::native_forward::{self, errno, error_bits};
 use crate::native_wait::Error as ProcessError;
 use crate::staged::{self, Duplicate, OpenFile, Owners, Storage};
@@ -160,8 +160,7 @@ pub(super) closed spec fn outcome(raw: i64) -> Result<(),ProcessError> {
     }
 }
 
-pub(super) trait SetFd<F: OpenFile> {
-    spec fn table(&self) -> DescriptorTable;
+pub(super) trait SetFd<F: OpenFile>: Table {
     spec fn changes(&self) -> Seq<FlagCall>;
 
     fn setfd(&mut self, number: u32, fd: &F, command: u32, flags: u32) -> (raw: i64)
@@ -170,15 +169,40 @@ pub(super) trait SetFd<F: OpenFile> {
             final(self).changes() == old(self).changes().push(FlagCall { number, slot: fd.slot(), command, flags, raw }),
             raw == 0 ==> old(self).table().contains_key(fd.slot())
                 && old(self).table()[fd.slot()].description == fd.description(),
-            final(self).table() == inheritance::set_bit(old(self).table(),fd.slot(),flags != 0,outcome(raw));
+            final(self).table() == inheritance::set_bit(old(self).table(),fd.slot(),flags != 0,outcome(raw)),
+        no_unwind;
 }
 
-pub(super) struct LinuxFlags<K,F>(pub(super) K, pub(super) Ghost<F>);
+pub(super) struct LinuxFlags<K: SetFd<F>, F: OpenFile>(pub(super) K, pub(super) Ghost<F>, pub(super) Ghost<nat>);
+
+impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
+    #[verifier::type_invariant]
+    pub(super) open spec fn started(&self) -> bool { self.2@ <= self.0.changes().len() }
+
+    pub(super) fn new(kernel: K) -> (r: Self)
+        ensures r.0 == kernel, r.calls().len() == 0,
+    {
+        let ghost start = kernel.changes().len();
+        LinuxFlags(kernel,Ghost(arbitrary()),Ghost(start))
+    }
+
+    pub(super) fn begin(&mut self)
+        ensures final(self).0 == old(self).0, final(self).calls().len() == 0,
+    {
+        self.2 = Ghost(self.0.changes().len());
+    }
+
+    pub(super) proof fn errors_are_os(&self)
+        ensures forall|i:int| 0 <= i < self.calls().len() ==>
+            ((#[trigger] self.calls()[i]).1 matches Err(error) ==> error is Os),
+    {}
+}
 
 impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
     fn set_fd(&mut self, fd: &F, flags: u32) -> (r: Result<(),ProcessError>)
         requires flags <= 1,
-        ensures final(self).0.changes() == old(self).0.changes().push(final(self).0.changes().last()),
+        ensures final(self).2@ == old(self).2@,
+            final(self).0.changes() == old(self).0.changes().push(final(self).0.changes().last()),
             ({
                 let call = final(self).0.changes().last();
                 &&& call.number == LINUX_FCNTL && call.command == 2
@@ -188,6 +212,7 @@ impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
                 && old(self).0.table()[fd.slot()].description == fd.description(),
             final(self).0.table() == inheritance::set_bit(old(self).0.table(),fd.slot(),flags != 0,r),
     {
+        proof { use_type_invariant(&*self); }
         let result = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/set-fd-call.rs"));
         match result {
             Ok(()) => Ok(()),
@@ -199,14 +224,20 @@ impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
 impl<K: SetFd<F>, F: OpenFile> DescriptorFlags for LinuxFlags<K,F> {
     type File = F;
     type Error = ProcessError;
-    closed spec fn table(&self) -> DescriptorTable { self.0.table() }
+    open spec fn table(&self) -> DescriptorTable { self.0.table() }
     closed spec fn calls(&self) -> Calls<ProcessError> {
-        self.0.changes().map_values(|call:FlagCall| (call.slot,outcome(call.raw)))
+        self.0.changes().skip(self.2@ as int).map_values(|call:FlagCall| (call.slot,outcome(call.raw)))
     }
 
     fn set(&mut self, file: &F, close: bool) -> Result<(),ProcessError> {
+        proof { use_type_invariant(&*self); }
         let r = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/set-fd.rs"));
-        proof { broadcast use Seq::lemma_push_map_commute; }
+        proof {
+            broadcast use Seq::lemma_push_map_commute;
+            let prior = old(self).0.changes().skip(self.2@ as int);
+            let after = self.0.changes().skip(self.2@ as int);
+            assert(after =~= prior.push(self.0.changes().last()));
+        }
         r
     }
 }

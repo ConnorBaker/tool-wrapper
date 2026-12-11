@@ -9,13 +9,18 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(super) struct Inputs<'a> {
-    pub(super) command: &'a native_pipes::Command,
+#[derive(Clone, Copy)]
+pub(super) struct Configuration<'a> {
     pub(super) ours: Ghost<native_pipes::StdioPipes>,
     pub(super) child: &'a native_pipes::ChildPipes,
     pub(super) original: Ghost<DescriptorTable>,
     pub(super) credentials: &'a command_setup::Credentials,
     pub(super) cwd: Option<&'a [u8]>,
+}
+
+pub(super) struct Inputs<'a> {
+    pub(super) command: &'a native_pipes::Command,
+    pub(super) config: Configuration<'a>,
 }
 
 pub(super) open spec fn child_prefix(replies: Seq<Result<(),i32>>, result: Result<(),i32>) -> bool {
@@ -26,43 +31,41 @@ pub(super) open spec fn child_prefix(replies: Seq<Result<(),i32>>, result: Resul
 }
 
 pub(super) open spec fn prepared<
-    F: native_pipes::ForkChild,
+    C: native_pipes::ForkChild + supervised_command::Child,
     I: command_setup::Linux,
-    D: supervised_command::Child,
     G: native_group::Child,
 >(
-    p: Inputs, f0: &F, f1: &F, i0: &I, i1: &I, d0: &D, d1: &D, g0: &G, g1: &G,
+    p: Inputs, c0: &C, c1: &C, i0: &I, i1: &I, g0: &G, g1: &G,
     r: Result<(),i32>,
 ) -> bool {
     exists|replies: Seq<Result<(),i32>>| #[trigger] child_prefix(replies,r) && effects(
-        p,f0,f1,i0,i1,d0,d1,g0,g1,replies)
+        p,c0,c1,i0,i1,g0,g1,replies)
 }
 
 pub(super) open spec fn effects<
-    F: native_pipes::ForkChild,
+    C: native_pipes::ForkChild + supervised_command::Child,
     I: command_setup::Linux,
-    D: supervised_command::Child,
     G: native_group::Child,
 >(
-    p: Inputs, f0: &F, f1: &F, i0: &I, i1: &I, d0: &D, d1: &D, g0: &G, g1: &G,
+    p: Inputs, c0: &C, c1: &C, i0: &I, i1: &I, g0: &G, g1: &G,
     replies: Seq<Result<(),i32>>,
 ) -> bool {
-    &&& native_pipes::same_high(f0.table(),f1.table())
-    &&& native_pipes::routes(p.child.sources(),native_pipes::recorded(f0),
-        native_pipes::recorded(f1),replies[0])
+    &&& native_pipes::same_high(c0.table(),c1.table())
+    &&& native_pipes::routes(p.config.child.sources(),native_pipes::recorded(c0),
+        native_pipes::recorded(c1),replies[0])
     &&& (replies[0] is Ok ==> forall|fd:u32| fd < 3 ==>
-        #[trigger] after_exec(fd,f1.table()) ==
-            native_pipes::operand(p.child.sources(),fd,p.original@,f0.table()))
+        #[trigger] after_exec(fd,c1.table()) ==
+            native_pipes::operand(p.config.child.sources(),fd,p.config.original@,c0.table()))
     &&& if replies.len() < 2 { i0 == i1 } else {
         let from = i0.trace();
         let to = i1.trace();
         let observed = to.skip(from.len() as int);
         from.is_prefix_of(to)
-            && command_setup::completed(*p.credentials,observed,replies[1])
+            && command_setup::completed(*p.config.credentials,observed,replies[1])
             && i1.credentials() == command_setup::credentials_at(i0.credentials(),observed)
     }
-    &&& if replies.len() < 3 { d0 == d1 } else {
-        supervised_command::cwd_result(d0,d1,p.cwd,replies[2])
+    &&& if replies.len() < 3 { native_pipes::preserves_launch_context(c0,c1) } else {
+        supervised_command::cwd_result(c0,c1,p.config.cwd,replies[2])
     }
     &&& if replies.len() < 4 { g0 == g1 } else {
         let pgid = p.command.pgroup->Some_0;
@@ -75,38 +78,39 @@ pub(super) open spec fn effects<
 pub(super) open spec fn admissible<F: native_pipes::ForkChild,G: native_group::Child>(
     input: Inputs, fds: &F, group: &G,
 ) -> bool {
-    &&& native_pipes::prepared_fork(input.command,input.ours@,*input.child)
-    &&& guarded(input.original@,fds.table())
-    &&& (input.cwd matches Some(path) ==> !supervised_command::nul(path@))
+    &&& native_pipes::prepared_fork(input.command,input.config.ours@,*input.config.child)
+    &&& guarded(input.config.original@,fds.table())
+    &&& (input.config.cwd matches Some(path) ==> !supervised_command::nul(path@))
     &&& group.pid() > 0
     &&& (input.command.pgroup matches Some(pgid) && pgid >= 0)
 }
 
 pub(super) fn prepare<
-    F: native_pipes::ForkChild,
+    C: native_pipes::ForkChild + supervised_command::Child,
     I: command_setup::Linux,
-    D: supervised_command::Child,
     G: native_group::Child,
 >(
-    input: Inputs, fds: &mut F, ids: &mut I, directory: &mut D, group: &mut G,
+    input: Inputs, child: &mut C, ids: &mut I, group: &mut G,
 ) -> (r: Result<(),i32>)
-    requires admissible(input,old(fds),old(group)),
-    ensures native_pipes::same_high(old(fds).table(),final(fds).table()),
-        prepared(input,old(fds),final(fds),old(ids),final(ids),
-                     old(directory),final(directory),old(group),final(group),r),
+    requires admissible(input,old(child),old(group)),
+    ensures native_pipes::same_high(old(child).table(),final(child).table()),
+        prepared(input,old(child),final(child),old(ids),final(ids),old(group),final(group),r),
 {
     let ghost mut replies: Seq<Result<(),i32>> = Seq::empty();
     macro_rules! phase {
         ($call:expr) => {{
+            proof_decl! { let ghost prior = *child; }
             let reply = $call;
             proof! {
                 replies = replies.push(reply);
+                if replies.len() == 3 {
+                    native_pipes::preserves_remap(&prior,child);
+                    assert(supervised_command::cwd_result(old(child),child,input.config.cwd,reply));
+                }
                 if reply is Err || replies.len() == 4 {
                     assert(child_prefix(replies,reply));
-                    assert(effects(input,old(fds),fds,old(ids),ids,
-                                   old(directory),directory,old(group),group,replies));
-                    assert(prepared(input,old(fds),fds,old(ids),ids,
-                                     old(directory),directory,old(group),group,reply));
+                    assert(effects(input,old(child),child,old(ids),ids,old(group),group,replies));
+                    assert(prepared(input,old(child),child,old(ids),ids,old(group),group,reply));
                 }
             }
             reply
@@ -114,7 +118,6 @@ pub(super) fn prepare<
     }
     include!(concat!(env!("RUST_EXEC_TAIL"), "/child-setup.rs"))
 }
-
 
 spec fn pipe_result<P: native_invocation::Linux>(before: &P, after: &P, r: Result<(),i32>) -> bool {
     &&& after.image().0 == before.image().0
@@ -128,33 +131,32 @@ spec fn pipe_result<P: native_invocation::Linux>(before: &P, after: &P, r: Resul
 }
 
 pub(super) closed spec fn completed<
-    F: native_pipes::ForkChild, I: command_setup::Linux, D: supervised_command::Child,
+    C: native_pipes::ForkChild + supervised_command::Child, I: command_setup::Linux,
     G: native_group::Child, P: native_invocation::Linux,
 >(
-    input: Inputs, tail: supervised_command::Dispatch, f0: &F, f1: &F,
-    i0: &I, i1: &I, d0: &D, d1: &D, g0: &G, g1: &G, p0: &P, p1: &P, r: Result<(),i32>,
+    input: Inputs, tail: supervised_command::Dispatch, c0: &C, c1: &C,
+    i0: &I, i1: &I, g0: &G, g1: &G, p0: &P, p1: &P, r: Result<(),i32>,
 ) -> bool {
-    ||| r is Err && p0 == p1 && prepared(input,f0,f1,i0,i1,d0,d1,g0,g1,r)
-    ||| exists|setup: D, signal: Result<(),i32>|
-        prepared(input,f0,f1,i0,i1,d0,&setup,g0,g1,Ok(()))
+    ||| r is Err && p0 == p1 && prepared(input,c0,c1,i0,i1,g0,g1,r)
+    ||| exists|setup: C, signal: Result<(),i32>|
+        prepared(input,c0,&setup,i0,i1,g0,g1,Ok(()))
             && pipe_result(p0,p1,signal)
-            && if signal is Err { d1 == &setup && r == signal }
-               else { supervised_command::dispatched(&setup,d1,tail,r) }
+            && if signal is Err { c1 == &setup && r == signal }
+               else { supervised_command::dispatched(&setup,c1,tail,r) }
 }
 
 pub(super) fn do_exec<
-    F: native_pipes::ForkChild, I: command_setup::Linux, D: supervised_command::Child,
+    C: native_pipes::ForkChild + supervised_command::Child, I: command_setup::Linux,
     G: native_group::Child, P: native_invocation::Linux,
 >(
-    input: Inputs, tail: supervised_command::Dispatch, fds: &mut F,
-    ids: &mut I, directory: &mut D, group: &mut G, pipe: &mut P,
+    input: Inputs, tail: supervised_command::Dispatch, child: &mut C,
+    ids: &mut I, group: &mut G, pipe: &mut P,
 ) -> (r: Result<(),i32>)
-    requires admissible(input,old(fds),old(group)), tail.command == input.command,
+    requires admissible(input,old(child),old(group)), tail.command == input.command,
         !(old(pipe).errno_state() is Pending), old(pipe).image().1 != libc::SIG_ERR,
-    ensures native_pipes::same_high(old(fds).table(),final(fds).table()),
-        completed(input,tail,old(fds),final(fds),old(ids),final(ids),
-                       old(directory),final(directory),old(group),final(group),
-                       old(pipe),final(pipe),r),
+    ensures r is Ok ==> supervised_command::successful_replacement(final(child),tail.argv@),
+        completed(input,tail,old(child),final(child),old(ids),final(ids),
+                       old(group),final(group),old(pipe),final(pipe),r),
 {
     include!(concat!(env!("RUST_EXEC_TAIL"), "/child-do-exec.rs"))
 }

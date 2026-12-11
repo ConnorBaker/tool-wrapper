@@ -270,17 +270,18 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   sed -n '240s/t.is_minus_one()/raw == -1/;240s/io::Error::last_os_error()/errno/;240s/Ok(t)/Ok(())/;240p' "$pal" > "$out/dup-cvt.rs"
   {
     cat <<'VERUS'
-    #[verus_spec(invariant prefix(start,io.trace()), start == old(io).trace(),
-        interrupts(io.trace(),start.len() as int,source,target), io.table() == old(io).table(),
+    #[verus_spec(invariant prefix(start,io.moves()), start == old(io).moves(),
+        interrupts(io.moves(),start.len() as int,source,target), io.table() == old(io).table(),
+        preserves_launch_context(old(io),io),
         decreases io.interruptions(),
     )]
     loop {
   VERUS
-    echo 'proof_decl! { let ghost prior = io.trace(); }'
+    echo 'proof_decl! { let ghost prior = io.moves(); }'
     sed -n '250,253p' "$pal" | sed \
       -e 's/cvt(f())/dup2(io, source, target)/' \
-      -e 's/Err(ref e) if e.is_interrupted() => {}/Err(e) if e == EINTR => { proof! { retain_interrupt(prior, io.trace(), start, source, target); } }/' \
-      -e 's/other => return other/other => { proof! { finish_move(prior, io.trace(), start, source, target, other); } return other; }/'
+      -e 's/Err(ref e) if e.is_interrupted() => {}/Err(e) if e == EINTR => { proof! { retain_interrupt(prior, io.moves(), start, source, target); } }/' \
+      -e 's/other => return other/other => { proof! { finish_move(prior, io.moves(), start, source, target, other); } return other; }/'
     echo '}'
   } > "$out/dup-retry.rs"
   {
