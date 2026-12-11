@@ -114,7 +114,7 @@ pub(super) open spec fn same_stream<R:ScanState>(before:R,after:R)->bool {
 
 pub(super) open spec fn same_buffer<R:ScanState>(before:R,after:R)->bool {
     &&& before.descriptor()==after.descriptor() && before.allocation()==after.allocation()
-    &&& before.libc()==after.libc() && before.cursor()==after.cursor()
+    &&& before.libc()==after.libc() && before.cursor()==after.cursor() && before.key()==after.key()
     &&& before.initialized()==after.initialized() && before.records()==after.records() && before.history()==after.history()
 }
 
