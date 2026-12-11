@@ -25,15 +25,15 @@ body '3081,3088p' std/src/collections/hash/map.rs |
 body '661p' "$brown/set.rs" |
   sed 's/self.map.try_reserve(/map_reserve(buckets, data, /' > "$out/brown_set_reserve.rs"
 body '1132,1133p' "$brown/map.rs" |
-  sed 'N;s/self.table\n.*\.try_reserve(additional, make_hasher::<_, V, S>(\&self.hash_builder))/raw_reserve(buckets, data, additional)/;P;D' > "$out/brown_map_reserve.rs"
+  sed 'N;s/self.table\n.*\.try_reserve(additional, make_hasher::<_, V, S>(\&self.hash_builder))/raw_reserve(buckets, data, additional, buckets.builder(data))/;P;D' > "$out/brown_map_reserve.rs"
 body '929,935p' "$brown/raw.rs" |
-  sed 's/self.table.growth_left/room/;s/unsafe { self.reserve_rehash(additional, hasher, Fallibility::Fallible) }/reserve_rehash(buckets, data, additional, items, room, bucket_mask)/' > "$out/raw_reserve.rs"
+  sed 's/self.table.growth_left/room/;s/unsafe { self.reserve_rehash(additional, hasher, Fallibility::Fallible) }/reserve_rehash(buckets, data, additional, items, room, bucket_mask, builder)/' > "$out/raw_reserve.rs"
 body '183,190p' "$brown/raw.rs" > "$out/bucket_capacity.rs"
 body '2752,2792p' "$brown/raw.rs" |
   sed 's/self.items/items/;s/fallibility.capacity_overflow()/Failure::CapacityOverflow/;s/self.bucket_mask/bucket_mask/;
     s/unsafe {/\{/;s/self.rehash_in_place(hasher, layout.size, drop)/insert_only_rehash(buckets,data)/;
     s/self.resize_inner(/transfer::resize(buckets, data,/;
-    /^[[:space:]]*alloc,$/d; s/^\([[:space:]]*usize::max.*\),$/\1/;
+    /^[[:space:]]*alloc,$/d; s/^\([[:space:]]*usize::max.*\),$/\1, builder/;
     /^[[:space:]]*hasher,$/d; /^[[:space:]]*fallibility,$/d; /^[[:space:]]*layout,$/d' > "$out/raw_rehash.rs"
 
 # The insert wrapper and map use the RawTable lookup that reserves first.
@@ -70,7 +70,7 @@ grep -Fxq '            .find_or_find_insert_index(hash, equivalent, hasher)' "$b
             new_table.growth_left == capacity_before, new_table.items == 0,
             new_table.growth_left == buckets.empty_room(&new_table.block),
             buckets.block_width(&new_table.block) == buckets.lane_width(),
-            block_placed(buckets,&new_table.block),
+            block_placed(buckets,&new_table.block), buckets.block_seed(&new_table.block) == builder,
             buckets.deleted(&new_table.block).is_empty(),
             capacity_before == max_keys(buckets.block_mask(&new_table.block)),
             cursor::ready(buckets,data,&walk),
@@ -85,7 +85,7 @@ grep -Fxq '            .find_or_find_insert_index(hash, equivalent, hasher)' "$b
             items <= capacity <= new_table.growth_left,
             new_table.growth_left == buckets.empty_room(&new_table.block),
             buckets.block_width(&new_table.block) == buckets.lane_width(),
-            block_placed(buckets,&new_table.block),
+            block_placed(buckets,&new_table.block), buckets.block_seed(&new_table.block) == builder,
             buckets.deleted(&new_table.block).is_empty(),
             capacity_before == max_keys(buckets.block_mask(&new_table.block)),
             new_table.growth_left == capacity_before,
@@ -110,7 +110,7 @@ grep -Fxq '            .find_or_find_insert_index(hash, equivalent, hasher)' "$b
         }
 LAW
   sed -n '2906p;2919p;2935,2939p' "$brown/raw.rs" |
-    sed 's/hasher(self, \(.*\))/buckets.hash(data, \1)/;
+    sed 's/hasher(self, \(.*\))/rehash_key(buckets,data,\1,builder)/;
          s/let (new_index, _) = new_table.prepare_insert_index(\(.*\))/let new_index = prepare_slot(buckets, data, \&mut new_table.block, \1)/;
          s/ptr::copy_nonoverlapping(/buckets.copy_key(/
          s/self.bucket_ptr(\(.*\), layout.size)/data, \1, \&mut new_table.block/
@@ -120,7 +120,7 @@ LAW
         proof {
             broadcast use vstd::set::lemma_set_insert_len;
             moved_key(written,new_index,original[full_byte_index]);
-            preserve_placement((mask+1) as usize,width,written,|key:Key| buckets.hash_key(key),
+            preserve_placement((mask+1) as usize,width,written,|key:Key| field_hash(buckets,builder,key),
                 new_index,original[full_byte_index]);
             clear_one(original,left,full_byte_index);
             assert(buckets.new_slots(&new_table.block).dom() =~= written.dom().insert(new_index));
@@ -343,7 +343,7 @@ LAW
             bucket_mask == io.block_mask(block), width == io.block_width(block), io.pending(block) is None,
             width == 8 || width == 16, 2 * bucket_mask + width <= usize::MAX,
             (count < width ==> width % count == 0),
-            hash == io.hash_key(key), tag_hash == lookup::tag_of(hash), tag_hash < 128,
+            hash == field_hash(io,io.block_seed(block),key), tag_hash == lookup::tag_of(hash), tag_hash < 128,
             stop.0 < (if count < width { 1int } else { pow2(groups) as int }),
             count >= width ==> count == pow2(groups)*width,
             control_lane(count,width,group(count,width,hash,stop.0),stop.1) == Some(free),
@@ -416,12 +416,12 @@ body '1162p' "$brown/raw.rs" |
   printf 'verus_exec_expr!({\n'
   # HashSet stores a unit value, so replacing the occupied value writes no key bytes.
   sed -n '1807p;1810p;1812,1815p;1817p;1819,1821p' "$brown/map.rs" |
-    sed 's/make_hash(\&self.hash_builder, \(&.*\))/io.hash_input(data, \1)/;
+    sed 's/make_hash(\&self.hash_builder, \(&.*\))/make_hash(io,io.builder(data),\1)/;
          s/match self/match/;
          s/\.find_or_find_insert_index(hash, equivalent, hasher)/find_raw(io,data,k,hash)/;
          s/Ok(bucket) => Some(mem::replace(unsafe { \&mut bucket.as_mut().1 }, v)),/Ok(index) => {\n            assert(initial.slots.dom().contains(index) \&\& initial.slots[index] == k);\n            assert(transfer::keys(initial.slots).contains(k));\n            Some(())\n        },/;
          s/self.table.insert_at_index(hash, index, (k, v))/insert_at(io,data,hash,index,k)/;
-         /insert_at(io,data/a\            proof {\n                transfer::moved_key(initial.slots,index,k);\n                transfer::preserve_placement((initial.mask+1) as usize,io.lane_width(),initial.slots,\n                    |item:Key| io.hash_key(item),index,k);\n            }'
+         /insert_at(io,data/a\            proof {\n                transfer::moved_key(initial.slots,index,k);\n                transfer::preserve_placement((initial.mask+1) as usize,io.lane_width(),initial.slots,\n                    |item:Key| field_hash(io,initial.seed,item),index,k);\n            }'
   printf '})\n'
 } > "$out/live_insert_map.rs"
 
@@ -449,3 +449,50 @@ body '9p' "$brown/control/tag.rs" |
 body '1495p;1497,1503p' "$brown/raw.rs" |
   sed 's/Self {/Initial {/;
        /ctrl: unsafe {/,+2c\            ctrl: empty_tag(),' > "$out/live_raw_new.rs"
+
+# Keep the owning BuildHasher and the exact length-prefixed [u8; 16]
+# stream. The initialized Sip state and its byte-wise digest are primitives.
+sha256sum --check <<'HASHES'
+3670a47bcf646bbcc69e1f70131df6c0093f12b0602be614ac828266f19e2a1f  core/src/hash/mod.rs
+96b713988c0a1659d698ff89f0c76f0ebb7f7a3e9a4bdfc5da0a3573e6c5353c  core/src/array/mod.rs
+7e4715f54722ae0a1c79d18acfed402ca1aef88e0e911614a1093bf1d33eff23  std/src/hash/random.rs
+a1377fda813201a196cab7a056292781201042421bc460e8004cc3d23a8916b3  core/src/hash/sip.rs
+39968a5edee5ecbe8bf38d38a87b6794e351076087c95483e1da083c8da0a19c  core/src/num/uint_macros.rs
+HASHES
+random=std/src/hash/random.rs
+hash=core/src/hash/mod.rs
+sed -n '131p' "$random" | grep -Fxq '        self.0.write(msg)'
+sed -n '141p' "$random" | grep -Fxq '        self.0.finish()'
+grep -Fxq '        SipHasher13 { hasher: Hasher::new_with_keys(key0, key1) }' core/src/hash/sip.rs
+sed -n '943p' "$hash" | grep -Fxq '            (**self).hash(state);'
+sed -n '819p' "$hash" | grep -Fxq '                    let ptr = data.as_ptr() as *const u8;'
+sed -n '831p' "$hash" | grep -Fxq '        (u8, write_u8),'
+sed -n '4055,4059p' core/src/num/uint_macros.rs | grep -Fxq '            unsafe { mem::transmute(self) }'
+body '150p' "$random" |
+  sed 's/RandomState::new()/io.new_seed()/' > "$out/hash_default_builder.rs"
+body '84p' "$random" |
+  sed 's/DefaultHasher(SipHasher13::new_with_keys(\(.*\)))/io.start(\1)/;s/self\./seed./g' > "$out/hash_build_hasher.rs"
+body '393p' "$hash" |
+  sed 's/self.write(/io.write(state, /;s/i.to_ne_bytes()/u64_to_le_bytes(i as u64)/' > "$out/hash_write_usize.rs"
+body '484p' "$hash" |
+  sed 's/self.write_usize(/write_usize(io,state,/' > "$out/hash_write_length.rs"
+body '818p;824p' "$hash" |
+  sed 's/size_of_val(data)/data.len()/;
+       s/state.write(unsafe { slice::from_raw_parts(ptr, \(.*\)) })/io.write(state,slice_subrange(data,0,\1))/' > "$out/hash_numeric_slice.rs"
+body '934,935p' "$hash" |
+  sed 's/state.write_length_prefix(self.len())/write_length(io,state,data.len())/;
+       s/Hash::hash_slice(self, state)/numeric_bytes(io,data,state)/' > "$out/hash_slice.rs"
+body '350p' core/src/array/mod.rs |
+  sed 's/Hash::hash(\&self\[\.\.\], state)/slice_hash(io,\&key[..],state)/' > "$out/hash_array.rs"
+body '699,701p' "$hash" |
+  sed 's/self.build_hasher()/new_hasher(io,seed)/;s/x.hash(\(.*\))/array_hash(io,x,\1)/;
+       s/hasher.finish()/io.finish(\&hasher)/' > "$out/hash_one.rs"
+body '241p' "$brown/map.rs" |
+  sed 's/hash_builder.hash_one(/hash_one(io,seed,/' > "$out/hash_make_hash.rs"
+body '211p' "$brown/map.rs" |
+  sed 's/move |val| make_hash::<Q, S>(hash_builder,/make_hash(io,seed,/' > "$out/hash_make_hasher.rs"
+body '965p' "$brown/raw.rs" |
+  sed 's/\&|table, index| hasher(table.bucket::<T>(\(.*\)).as_ref()),/invoke_rehash(buckets,builder,\&buckets.read_occupied(data,\1))/' > "$out/hash_rehash_key.rs"
+grep -Fxq '            self.table.reserve_rehash_inner(' "$brown/raw.rs"
+body '441p' "$brown/map.rs" |
+  sed 's/hash_builder,/io.new_table(initial,default_builder(io))/' > "$out/hash_new_map.rs"

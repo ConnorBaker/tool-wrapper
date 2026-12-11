@@ -1,6 +1,7 @@
 //! Vacant coordinate chosen by the pinned allocated hashbrown probe.
 
 use super::{Control, Key};
+use super::super::provider::{Provider, Seed, field_hash};
 use vstd::{arithmetic::power2::pow2, bits::lemma_usize_low_bits_mask_is_mod, prelude::*};
 
 #[path = "archive_hash_probe_math.rs"]
@@ -9,7 +10,7 @@ use walk::{Probe, empty_lane, probe_pos};
 
 verus! {
 
-pub(in crate::archive_api::thin_api) trait Table: Control {
+pub(in crate::archive_api::thin_api) trait Table: Control + Provider {
     type Block;
     spec fn new_slots(&self, block:&Self::Block) -> Map<usize,Key>;
     spec fn block_mask(&self, block:&Self::Block) -> usize;
@@ -17,7 +18,8 @@ pub(in crate::archive_api::thin_api) trait Table: Control {
     spec fn pending(&self, block:&Self::Block) -> Option<usize>;
     spec fn deleted(&self, block:&Self::Block) -> Set<usize>;
     spec fn empty_room(&self, block:&Self::Block) -> usize;
-    spec fn hash_key(&self, key:Key) -> u64;
+    // The seed identifies the map whose hash made the control tags.
+    spec fn block_seed(&self, block:&Self::Block) -> Seed;
 
     fn geometry(&self, block:&Self::Block) -> (r:(usize,usize,Ghost<(nat,nat)>))
         requires self.pending(block) is None,
@@ -45,7 +47,7 @@ pub(in crate::archive_api::thin_api) trait Table: Control {
             at < count, width == 8 || width == 16, self.pending(block) is None, tag < 128,
         ensures forall|i:usize| #[trigger] self.bits(&r).contains(i) == (i < width &&
             (walk::control_lane(count,width,at,i) matches Some(j) && self.new_slots(block).dom().contains(j)
-                && tag == tag_of(self.hash_key(self.new_slots(block)[j]))));
+                && tag == tag_of(field_hash(self,self.block_seed(block),self.new_slots(block)[j]))));
 
     // On the insert-only table, every non-full primary control byte is EMPTY.
     fn has_empty(&self, block:&Self::Block, at:usize, count:usize, width:usize) -> (r:bool)

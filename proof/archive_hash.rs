@@ -1,8 +1,11 @@
 //! Returning reservation for the thin collector's pinned standard set.
 
 use std::collections::HashSet;
+use provider::Seed;
 #[path = "archive_hash_live.rs"]
 mod live;
+#[path = "archive_hash_provider.rs"]
+mod provider;
 #[path = "archive_hash_transfer.rs"]
 mod transfer;
 pub(super) use live::{new_set, ready};
@@ -37,12 +40,12 @@ fn insert_only_rehash<B:Buckets>(buckets:&B, data:&mut HashSet<Key>)
 {}
 
 fn reserve_rehash<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize,
-    items:usize, room:usize, bucket_mask:usize)
+    items:usize, room:usize, bucket_mask:usize, builder:Seed)
     -> (r:Result<(),Failure<B::Layout>>)
     requires additional <= 1, additional > room, items == old(data)@.len(),
         room == buckets.room(old(data)), bucket_mask == buckets.mask(old(data)), bucket_mask < usize::MAX,
-        items + room == max_keys(bucket_mask), ready(buckets,old(data)),
-    ensures final(data)@ == old(data)@,
+        items + room == max_keys(bucket_mask), ready(buckets,old(data)), builder == buckets.seed(old(data)),
+    ensures final(data)@ == old(data)@, buckets.seed(final(data)) == buckets.seed(old(data)),
         ready(buckets,final(data)),
         r is Ok ==> buckets.room(final(data)) >= additional,
         r is Err ==> *final(data) == *old(data),
@@ -57,6 +60,7 @@ fn reserve_rehash<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usiz
 pub(super) open spec fn reserved<B:Buckets>(buckets:&B, before:&HashSet<Key>, after:&HashSet<Key>,
     additional:usize, r:Result<(),Failure<B::Layout>>) -> bool {
     &&& after@ == before@
+    &&& buckets.seed(after) == buckets.seed(before)
     &&& ready(buckets,after)
     &&& r is Ok ==> buckets.room(after) >= additional
     &&& r is Err ==> *after == *before
@@ -64,9 +68,9 @@ pub(super) open spec fn reserved<B:Buckets>(buckets:&B, before:&HashSet<Key>, af
     &&& buckets.layouts_and_memory_available() ==> r is Ok
 }
 
-fn raw_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize)
+fn raw_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize, builder:Seed)
     -> (r:Result<(),Failure<B::Layout>>)
-    requires additional <= 1, ready(buckets,old(data)),
+    requires additional <= 1, ready(buckets,old(data)), builder == buckets.seed(old(data)),
     ensures reserved(buckets,old(data),final(data),additional,r),
 {
     let (items, room, bucket_mask) = buckets.counters(data);
@@ -108,7 +112,7 @@ fn insertion_grows<B:Buckets>(buckets:&B, data:&HashSet<Key>) -> (grows:bool)
 pub(super) fn insert_reserved<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, key:Key) -> (fresh:bool)
     requires buckets.room(old(data)) >= 1, ready(buckets,old(data)),
     ensures final(data)@ == old(data)@.insert(key), fresh == !old(data)@.contains(key),
-        ready(buckets,final(data)),
+        ready(buckets,final(data)), buckets.seed(final(data)) == buckets.seed(old(data)),
         forall|k:Key| k@ == key@ ==> #[trigger] final(data)@.contains(k),
 {
     let fresh = native!("live_std_set_insert");

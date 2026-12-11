@@ -1,6 +1,7 @@
 //! Move the old table's occupied typed buckets into an allocated table.
 
 use super::{Buckets, Failure, Key, max_keys};
+use super::provider::{Seed, field_hash, invoke_rehash};
 use std::collections::HashSet;
 #[path = "archive_hash_cursor.rs"]
 mod cursor;
@@ -41,12 +42,12 @@ pub(super) proof fn preserve_placement(count:usize, width:usize, slots:Map<usize
 
 pub(in crate::archive_api::thin_api) open spec fn keys_placed<B:Storage>(buckets:&B, data:&HashSet<Key>) -> bool {
     placed((buckets.mask(data)+1) as usize,buckets.lane_width(),buckets.slots(data),
-        |key:Key| buckets.hash_key(key))
+        |key:Key| field_hash(buckets,buckets.seed(data),key))
 }
 
 spec fn block_placed<B:Storage>(buckets:&B, block:&B::Block) -> bool {
     placed((buckets.block_mask(block)+1) as usize,buckets.block_width(block),buckets.new_slots(block),
-        |key:Key| buckets.hash_key(key))
+        |key:Key| field_hash(buckets,buckets.block_seed(block),key))
 }
 
 pub(super) open spec fn copied(slots:Map<usize,Key>, left:Set<usize>) -> Set<Key> {
@@ -61,6 +62,12 @@ pub(in crate::archive_api::thin_api) struct NewTable<B> {
 
 pub(in crate::archive_api::thin_api) trait Storage: Table {
     type Layout;
+
+    spec fn seed(&self, set:&HashSet<Key>) -> Seed;
+
+    // The hash builder is a field of the map, outside the allocation that moves.
+    fn builder(&self, set:&HashSet<Key>) -> (r:Seed)
+        ensures r == self.seed(set);
 
     spec fn owner(&self, set:&HashSet<Key>) -> int;
     spec fn block_owner(&self, block:&Self::Block) -> int;
@@ -85,13 +92,14 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
                 && table.growth_left == max_keys(self.block_mask(&table.block))
                 && self.deleted(&table.block).is_empty()
                 && self.block_width(&table.block) == self.lane_width()
+                && self.block_seed(&table.block) == self.seed(source)
                 && self.new_slots(&table.block) == Map::<usize,Key>::empty()
                 && self.pending(&table.block) is None
                 && self.separate(source,&table.block);
 
-    fn hash(&self, set:&HashSet<Key>, index:usize) -> (r:u64)
+    fn read_occupied(&self, set:&HashSet<Key>, index:usize) -> (r:(Key,()))
         requires self.slots(set).dom().contains(index),
-        ensures r == self.hash_key(self.slots(set)[index]);
+        ensures r.0 == self.slots(set)[index];
 
     fn mark_full(&self, source:&HashSet<Key>, block:&mut Self::Block, index:usize, hash:u64)
         requires self.pending(old(block)) is None, self.separate(source,old(block)),
@@ -101,7 +109,8 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
             self.empty_room(final(block)) == self.empty_room(old(block)), self.separate(source,final(block)),
             self.deleted(final(block)) == self.deleted(old(block)),
             self.block_mask(final(block)) == self.block_mask(old(block)),
-            self.block_width(final(block)) == self.block_width(old(block));
+            self.block_width(final(block)) == self.block_width(old(block)),
+            self.block_seed(final(block)) == self.block_seed(old(block));
 
     fn copy_key(&self, set:&HashSet<Key>, from:usize, block:&mut Self::Block, to:usize, count:usize)
         requires count == 16, self.separate(set,old(block)), self.slots(set).dom().contains(from), self.pending(old(block)) == Some(to),
@@ -111,7 +120,8 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
             self.pending(final(block)) is None, self.separate(set,final(block)),
             self.deleted(final(block)) == self.deleted(old(block)),
             self.block_mask(final(block)) == self.block_mask(old(block)),
-            self.block_width(final(block)) == self.block_width(old(block));
+            self.block_width(final(block)) == self.block_width(old(block)),
+            self.block_seed(final(block)) == self.block_seed(old(block));
 
     // Swap the two raw owners and retire the outgoing allocation. Only a
     // complete table with initialized keys and counters can become a set.
@@ -121,6 +131,7 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
             table.items + table.growth_left == self.empty_room(&table.block),
             keys(self.new_slots(&table.block)) == old(set)@,
         ensures self.owner(final(set)) == self.block_owner(&table.block),
+            self.seed(final(set)) == self.seed(old(set)),
             self.slots(final(set)) == self.new_slots(&table.block),
             self.mask(final(set)) == self.block_mask(&table.block),
             final(set)@ == keys(self.new_slots(&table.block)),
@@ -168,15 +179,21 @@ fn prepare_slot<B:Buckets>(buckets:&B, data:&HashSet<Key>, block:&mut B::Block, 
         buckets.deleted(final(block)) == buckets.deleted(old(block)),
         buckets.block_mask(final(block)) == buckets.block_mask(old(block)),
         buckets.block_width(final(block)) == buckets.block_width(old(block)),
+        buckets.block_seed(final(block)) == buckets.block_seed(old(block)),
         buckets.pending(final(block)) == Some(index),
         buckets.new_slots(final(block)) == buckets.new_slots(old(block)),
         buckets.empty_room(final(block)) == buckets.empty_room(old(block)), buckets.separate(data,final(block)),
 { native!("prepare_slot") }
 
-pub(super) fn resize<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, capacity:usize)
+fn rehash_key<B:Buckets>(buckets:&B, data:&HashSet<Key>, index:usize, builder:Seed) -> (r:u64)
+    requires buckets.slots(data).dom().contains(index),
+    ensures r == field_hash(buckets,builder,buckets.slots(data)[index]),
+{ native!("hash_rehash_key") }
+
+pub(super) fn resize<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, capacity:usize, builder:Seed)
     -> (r:Result<(),Failure<B::Layout>>)
-    requires 0 < capacity, old(data)@.len() <= capacity,
-    ensures final(data)@ == old(data)@,
+    requires 0 < capacity, old(data)@.len() <= capacity, builder == buckets.seed(old(data)),
+    ensures final(data)@ == old(data)@, buckets.seed(final(data)) == buckets.seed(old(data)),
         hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data)),
         buckets.layouts_and_memory_available() ==> r is Ok,
         r is Ok ==> buckets.room(final(data)) + old(data)@.len() >= capacity,

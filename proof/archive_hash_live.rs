@@ -1,6 +1,7 @@
 //! The pinned raw write commits one selected bucket in an insert-only archive set.
 
 use super::{Buckets, Key, insertion_grows, max_keys, transfer};
+use super::provider::{Seed, default_builder, field_hash, make_hash};
 use std::collections::HashSet;
 use transfer::Storage;
 use transfer::{duplicate, lookup};
@@ -10,6 +11,7 @@ verus! {
 
 pub(in crate::archive_api::thin_api) struct Image {
     pub(in crate::archive_api::thin_api) owner:int,
+    pub(in crate::archive_api::thin_api) seed:Seed,
     pub(in crate::archive_api::thin_api) mask:usize,
     pub(in crate::archive_api::thin_api) items:nat,
     pub(in crate::archive_api::thin_api) room:nat,
@@ -19,7 +21,7 @@ pub(in crate::archive_api::thin_api) struct Image {
 }
 
 pub(in crate::archive_api::thin_api) open spec fn image<T:Storage>(io:&T, data:&HashSet<Key>) -> Image {
-    Image {owner:io.owner(data), mask:io.mask(data), items:io.raw_items(data), room:io.room(data),
+    Image {owner:io.owner(data), seed:io.seed(data), mask:io.mask(data), items:io.raw_items(data), room:io.room(data),
         deleted:io.tombstones(data), pending:io.pending_slot(data), slots:io.slots(data)}
 }
 
@@ -46,22 +48,19 @@ pub(in crate::archive_api::thin_api) struct Initial {
 
 pub(in crate::archive_api::thin_api) trait Live: Storage + Sized {
     // Observe the native wrapper built from the same initial raw table.
-    fn new_table(&self, initial:Initial) -> (r:HashSet<Key>)
+    fn new_table(&self, initial:Initial, builder:Seed) -> (r:HashSet<Key>)
         requires initial.ctrl == 255,
-        ensures self.raw_items(&r) == initial.items, self.room(&r) == initial.growth_left,
+        ensures self.seed(&r) == builder, self.raw_items(&r) == initial.items, self.room(&r) == initial.growth_left,
             self.mask(&r) == initial.bucket_mask, self.tombstones(&r).is_empty(),
             self.pending_slot(&r) is None, self.slots(&r) == Map::<usize,Key>::empty(),
             r@ == Set::<Key>::empty(), hash::hash_set_wf(&r);
 
     fn table<'a>(&self, data:&'a HashSet<Key>) -> (r:&'a Self::Block)
         requires ready(self,data),
-        ensures self.block_owner(r) == self.owner(data), self.new_slots(r) == self.slots(data),
+        ensures self.block_owner(r) == self.owner(data), self.block_seed(r) == self.seed(data), self.new_slots(r) == self.slots(data),
             self.block_mask(r) == self.mask(data), self.block_width(r) == self.lane_width(),
             self.deleted(r) == self.tombstones(data), self.pending(r) is None,
             self.empty_room(r) == self.room(data) + self.raw_items(data);
-
-    fn hash_input(&self, data:&HashSet<Key>, key:&Key) -> (r:u64)
-        ensures r == self.hash_key(*key);
 
     fn read_empty(&self, set:&HashSet<Key>, index:usize) -> (r:u8)
         requires index <= self.mask(set), self.pending_slot(set) is None,
@@ -88,7 +87,7 @@ pub(in crate::archive_api::thin_api) trait Live: Storage + Sized {
 
     fn store_key(&self, data:&mut HashSet<Key>, bucket:&Bucket, value:Key)
         requires bucket.owner@ == self.owner(old(data)),
-            self.pending_slot(old(data)) == Some((bucket.index,transfer::lookup::tag_of(self.hash_key(value)))),
+            self.pending_slot(old(data)) == Some((bucket.index,transfer::lookup::tag_of(field_hash(self,self.seed(old(data)),value)))),
             !self.slots(old(data)).dom().contains(bucket.index),
         ensures image(self,final(data)) == (Image {
             slots:self.slots(old(data)).insert(bucket.index,value), pending:None,..image(self,old(data))
@@ -105,7 +104,7 @@ pub(in crate::archive_api::thin_api) fn new_set<B:Buckets>(io:&B) -> (r:HashSet<
     ensures ready(io,&r), r@ == Set::<Key>::empty(),
 {
     let initial = native!("live_raw_new");
-    io.new_table(initial)
+    native!("hash_new_map")
 }
 
 fn special_is_empty(ctrl:u8) -> (r:bool)
@@ -133,7 +132,7 @@ fn record<B:Buckets>(io:&B, data:&mut HashSet<Key>, index:usize, old_ctrl:u8, ta
 fn insert_tagged<B:Buckets>(io:&B, data:&mut HashSet<Key>, tag:u8, index:usize, value:Key) -> (r:Bucket)
     requires ready(io,old(data)), io.room(old(data)) > 0,
         index <= io.mask(old(data)), !io.slots(old(data)).dom().contains(index),
-        tag == lookup::tag_of(io.hash_key(value)), tag < 128,
+        tag == lookup::tag_of(field_hash(io,io.seed(old(data)),value)), tag < 128,
     ensures image(io,final(data)) == (Image {
             items:io.raw_items(old(data))+1, room:(io.room(old(data))-1) as nat,
             slots:io.slots(old(data)).insert(index,value), ..image(io,old(data))
@@ -142,7 +141,7 @@ fn insert_tagged<B:Buckets>(io:&B, data:&mut HashSet<Key>, tag:u8, index:usize, 
 { native!("live_insert_tagged") }
 
 fn insert_at<B:Buckets>(io:&B, data:&mut HashSet<Key>, hash:u64, index:usize, value:Key) -> (r:Bucket)
-    requires ready(io,old(data)), io.room(old(data)) > 0, usize::BITS == 64, hash == io.hash_key(value),
+    requires ready(io,old(data)), io.room(old(data)) > 0, usize::BITS == 64, hash == field_hash(io,io.seed(old(data)),value),
         index <= io.mask(old(data)), !io.slots(old(data)).dom().contains(index),
     ensures image(io,final(data)) == (Image {
             items:io.raw_items(old(data))+1, room:(io.room(old(data))-1) as nat,
@@ -152,7 +151,7 @@ fn insert_at<B:Buckets>(io:&B, data:&mut HashSet<Key>, hash:u64, index:usize, va
 { native!("live_insert_at") }
 
 fn find_raw<B:Buckets>(io:&B, data:&HashSet<Key>, key:Key, hash:u64) -> (r:Result<usize,usize>)
-    requires ready(io,data), io.room(data) > 0, hash == io.hash_key(key),
+    requires ready(io,data), io.room(data) > 0, hash == field_hash(io,io.seed(data),key),
     ensures usize::BITS == 64,
         match r {
             Ok(i) => io.slots(data).dom().contains(i) && io.slots(data)[i] == key,
@@ -168,6 +167,7 @@ fn find_raw<B:Buckets>(io:&B, data:&HashSet<Key>, key:Key, hash:u64) -> (r:Resul
 pub(super) fn insert<B:Buckets>(io:&B, data:&mut HashSet<Key>, key:Key) -> (r:bool)
     requires ready(io,old(data)), io.room(old(data)) > 0,
     ensures ready(io,final(data)), io.owner(final(data)) == io.owner(old(data)),
+        io.seed(final(data)) == io.seed(old(data)),
         r == !old(data)@.contains(key), final(data)@ == old(data)@.insert(key),
         !r ==> *final(data) == *old(data),
 {
@@ -178,6 +178,7 @@ pub(super) fn insert<B:Buckets>(io:&B, data:&mut HashSet<Key>, key:Key) -> (r:bo
 fn insert_map<B:Buckets>(io:&B, data:&mut HashSet<Key>, k:Key) -> (r:Option<()>)
     requires ready(io,old(data)), io.room(old(data)) > 0,
     ensures ready(io,final(data)), io.owner(final(data)) == io.owner(old(data)),
+        io.seed(final(data)) == io.seed(old(data)),
         r is None <==> !old(data)@.contains(k), final(data)@ == old(data)@.insert(k),
         r is Some ==> *final(data) == *old(data),
 {
