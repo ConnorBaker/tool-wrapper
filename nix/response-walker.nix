@@ -19,6 +19,19 @@ runCommand "native-response-walker-branches" { } ''
   awk '/^    fn encode\(/,/^    }/' ${../src/response/gnu.rs} > encode_gnu
   awk '/^    const STAGED_NAME:/' ${../src/response/gnu.rs} > name_gnu
   awk '/^    fn can_encode\(/,/^    }/' "$local" > accepts_default
+  awk '/^    fn group<.w>\(/,/^    }/' "$local" > group
+  awk '/^    fn validate\(&mut self/,/^    }/' "$local" > validate
+  awk '/^    fn context\(&self/,/^    }/' "$local" > frame_error
+  awk '/^    fn apply\(/,/^    }/' "$local" > apply
+  sed -n '/^impl.*replay::Traversal/,$p' "$local" | awk '/^    fn next_file\(/,/^    }/' > next_file
+  sed -n '/^impl.*replay::Traversal/,$p' "$local" | awk '/^    fn encode_file\(/,/^    }/' > encode_file
+  awk '/^    fn reject\(/,/^    }/' "$local" > reject
+  awk '/^    fn base<.w>\(/,/^    }/' "$local" > base
+  awk '/^    fn replaying\(/,/^    }/' "$local" > replaying
+  awk '/^    fn replace\(/,/^    }/' "$local" > replace
+  awk '/^    fn into_argv\(/,/^    }/' "$local" > into_argv
+  awk '/^    fn into_files\(/,/^    }/' "$local" > into_files
+  awk '/^    fn len\(/,/^    }/' "$local" > len
   sha256sum --check <<'HASHES'
   fc77d5b30a14022f0869fa82751a7d88fcd57af46a3fa77cfc6d1e95baf887a6  load
   0a744c288ad8d8d8be5c906565417a1f899eeb60b3fb3eadac335a7ec3a9c2f3  stage
@@ -38,8 +51,78 @@ runCommand "native-response-walker-branches" { } ''
   c40ddf18be42f7b7ef6ecebbf23d7bf8419b4665195a8a2337c359f3399af594  encode_gnu
   4fe72cbb3ca0b0b918447249bd9d1380ee7721b5e789eb6d203aeee8c5c6d3c0  name_gnu
   5c576d7a2c7e7cf62993b114633cbafa46b45c0268ac062446dd113883f86a65  accepts_default
+  49c1b4043bc5ffe8cc9540abce2be453c4c643f8abf05847b5155204a35d7ff4  group
+  87fe9374d548fa4ccf5cd9d9c058f16a6e075024b4e66f806604db9745151cbb  validate
+  af14897d3c98ac3078c885ca6be27379cfdc79d4335374ac41b668140d01b90a  frame_error
+  1fe8bd7f882a68049238658763961eb9b335a1617ad950656eba235b6e9ac30c  apply
+  365569f35c13f964e64b1d8e16db1ff553026e542f749d4e8b9c16f429ff79c3  next_file
+  b6cdf59ec79fccb778ba11466e3339258946e10543c7248fa690103209df2392  encode_file
+  34ccbbee389a47701293556c3b26ca497d4ae313ead81f0ad5730fb0ff85a27b  reject
+  ebbfa375c19a9bd60b50a675c31ba1f141a9662cc94d2e196fa12ef8e8d2767c  base
+  cfe17e17ecad58fbab6280de145d15a71c6378dd1c1db2c64d6762f402f5ace3  replaying
+  8db1d6a5853b8c43757624d0be8391bcabca83bc0d51e660cfe1917792a6fce6  replace
+  b171fc5b9ba3fcae5f42e30ff06ee34b4fd7a5037335c5f62a729a35e93bb8ec  into_argv
+  93d6d55537e7f38ff3b064c0ca84ba1299b7bf24227efa58ebd18f149f8d1e92  into_files
+  0d6e4560f82e8e3c80e0db20a4120283ff2ea068be5991a0910f04eda6f8ef32  len
   HASHES
   mkdir -p "$out"
+  {
+    echo '{'
+    sed -n '6,11p' group | sed \
+      -e ':join;N;$!b join' \
+      -e 's/self\n            .syntax\n            .next_in/scanner.next/' \
+      -e 's/\&frame.args\[index\.\.\]/tail/g' -e 's/frame.args.len()/words.len()/g' \
+      -e 's/frame.source.as_deref()/source/' \
+      -e 's/|e| frame.context(e)/with_context/' \
+      -e 's/|| io::Error::other("invalid response-file argument group").into()/invalid_group/'
+    echo '}'
+  } > "$out/group.rs"
+  {
+    echo '{'
+    sed -n '2p' validate
+    echo '        return Err(contextual(source,GrammarError::Nul));'
+    sed -n '9,12p' validate | sed -e '/self.syntax/d' \
+      -e 's/\.validate_replacement(word)/validator.check(word)/' -e 's/|e| frame.context(e).into()/with_context/'
+    echo '}'
+  } > "$out/validate.rs"
+  {
+    echo '{'
+    sed -n '2,5p' frame_error | sed \
+      -e 's/match \&self.source/match source/' \
+      -e 's/file_error(path, error)/(Some(copy(path)),error)/' \
+      -e 's/None => error/None => (None,error)/'
+    echo '}'
+  } > "$out/frame_error.rs"
+  sed -n '7p' apply | sed 's/\&mut self.files/files/;s/\&mut self.edit/edit/' > "$out/apply.rs"
+  {
+    echo '{'
+    sed -n '9,11p' next_file | sed -e '/self.syntax/d' \
+      -e 's/\.next_file(input, separator, cursor)/scanner.next(input, separator, cursor)/' \
+      -e 's/|e| frame.context(e).into()/with_context/'
+    echo '}'
+  } > "$out/next_file.rs"
+  sed -n '9p' encode_file | sed 's/self.syntax.encode_file/encoder.encode/' > "$out/encode_file.rs"
+  {
+    echo '{'
+    sed -n '2,7p' base | sed -e 's/S::FILE_RELATIVE/relative/' \
+      -e 's/frame.source.as_deref().and_then(Path::parent)/source.and_then(parent)/' \
+      -e 's/base.map(|dir| dir.as_os_str().as_bytes())/base/'
+    echo '}'
+  } > "$out/base.rs"
+  {
+    echo '{'
+    sed -n '2p;7,8p;12,13p' reject | sed \
+      -e 's/=> unrepresentable_include()/=> contextual(None,GrammarError::InvalidPath)/' \
+      -e 's/=> frame.context(io::Error::new(/=> contextual(*frame,GrammarError::InvalidSpan),/' \
+      -e 's/=> frame.context(unrepresentable_include())/=> contextual(*frame,GrammarError::InvalidPath)/' \
+      -e '/match reason {/a\        replay::Rejection::Depth(path) => contextual(Some(path),GrammarError::Depth),'
+    echo '}'
+  } > "$out/reject.rs"
+  test "$(sed -n '2p' len)" = '        frame.args.len()'
+  test "$(sed -n '2p' replaying)" = '        self.replay'
+  test "$(sed -n '2p' replace)" = '        replay::replace_word(frame.args.to_mut(), index, word);'
+  test "$(sed -n '2p' into_argv)" = '        frame.args.into_owned()'
+  test "$(sed -n '2p' into_files)" = '        self.files'
   sed -n '2p' decode_gnu > "$out/decode_gnu.rs"
   sed -n '2p' prepare_default > "$out/prepare_gnu.rs"
   sed -n 's/^    const FILE_RELATIVE: bool = \(.*\);$/\1/p' gnu_relative > "$out/relative_gnu.rs"

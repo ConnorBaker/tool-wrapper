@@ -1,6 +1,7 @@
 {
   runCommand,
   rustPlatform,
+  staticRustLibSrc,
   stdenv,
   vendor,
 }:
@@ -9,10 +10,20 @@ runCommand "native-response-stage-branches" { } ''
   awk '/^impl staged::Duplicate for LinuxDescriptors \{/,/^}/' "$local" > dup
   awk '/^impl staged::Storage<&CStr> for LinuxDescriptors \{/,/^}/' "$local" > storage
   awk '/^    pub\(crate\) fn stage_encoded\(/,/^    }/' "$local" > entry
+  awk '/^pub fn anonymous_file\(/,/^}/' "$local" > anonymous_file
+  awk '/^    pub fn reserve\(/,/^    }/' "$local" > reserve
+  awk '/^    pub fn stage_rewrite\(/,/^    }/' "$local" > stage_rewrite
+  awk '/^    pub fn stage\(/,/^    }/' "$local" > stage
+  awk '/^pub fn descriptor_path\(/,/^}/' "$local" > descriptor_path
   sha256sum --check <<'HASHES'
   155a11f926e248e4978ad27ddb0709cbade6bd27153895754288c98c0201a02c  dup
   6b8ad3ec95e0ddf9622d62907036d43cc41da809a2da16dc570df927b30b3053  storage
   c56a29d855b150a2b4d1fa4a75f41db690767ead009e290c2dcde74fee37350b  entry
+  d6aaef1f623d9fb57b51755aa36b555d704d867e0c56a53d5c8b203955bea6e7  anonymous_file
+  759778661cb3a07e6b88fc77f2427e016c25bbb2730f7b0cfd33bd6c13bb2a97  reserve
+  c27e70e75c91399415a15bdced1d07c4648b3ebbda20d01835589d40b794620e  stage_rewrite
+  2ec64c4271d33cff67bec0fc1096f11e143146e138b901cbe2503af7df826739  stage
+  3b25af303656f09b6dcc4cacde1e2aa5f01fb83fc5e58ba3d9ad73df3023efb7  descriptor_path
   HASHES
   mkdir -p "$out"
   {
@@ -27,6 +38,23 @@ runCommand "native-response-stage-branches" { } ''
   sed -n '10p' storage | sed 's/file.write_all_at(/fill_file(file, /' > "$out/write.rs"
   sed -n '14p' storage | sed 's/drop(file);/self.close_owned(file)/' > "$out/release.rs"
   sed -n '8p' entry | sed 's/\&mut LinuxDescriptors, self/io, files/' > "$out/entry.rs"
+
+  # Bind the public methods to the same descriptor and ownership protocols.
+  # CStr and Unix paths are interpreted by their byte views.
+  sed -n '2s/\&LinuxDescriptors/storage/p' anonymous_file > "$out/public_anonymous.rs"
+  sed -n '2s/\&mut LinuxDescriptors, \&mut self.0/storage, \&mut files.0/p' reserve > "$out/public_reserve.rs"
+  sed -n '/^        inputs::rewrite(/,/^        )/p' stage_rewrite |
+    sed -e 's/\&mut RegularInput/reader/' -e 's/\&mut LinuxDescriptors/storage/' \
+      -e 's/\&mut self.0/\&mut files.0/' -e 's/path.as_bytes()/path/' > "$out/public_rewrite.rs"
+  sed -n '2s/\&mut LinuxDescriptors, \&mut self.0/storage, \&mut files.0/p' stage > "$out/public_stage.rs"
+  sed -n '2p' descriptor_path |
+    sed -e 's/String::from_utf8(/ascii_string::<U>(/' -e 's/staged::slot_path(/ascii_slot_path(/' \
+      -e 's/file.as_raw_fd().unsigned_abs()/unsigned_abs(raw)/' > "$out/public_descriptor.rs"
+  grep -Fxq '        .unwrap_or_else(|_| unreachable!("the procfs prefix and decimal digits are ASCII"))' descriptor_path
+  grep -Fxq 'pub type InputFiles = staged::Owners<Arc<File>>;' "$local"
+  for part in anonymous reserve rewrite descriptor stage; do
+    test -s "$out/public_$part.rs"
+  done
 
   cd ${vendor}/rustix-1.1.6/src
   sha256sum --check <<'HASHES'
@@ -76,7 +104,28 @@ runCommand "native-response-stage-branches" { } ''
     test -s "$out/$flag.rs"
   done
 
-  cd ${rustPlatform.rustLibSrc}/std/src
+  cat > "$TMPDIR/descriptor_std" <<'HASHES'
+  3e9e19850a540af6378741210bdf62ef06946b1d0ba6ab34b1bb68330505bb72  alloc/src/string.rs
+  9897722bd21cac0492f63968a0cd7e453403f7e625e668149b88a6abcc135062  core/src/num/int_macros.rs
+  9e9ec27df0d0a27257d09c7590a523a87c013d735708b81914fc5ca026064baf  std/src/os/fd/raw.rs
+  7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  std/src/sys/fd/unix.rs
+  5db4bdbca5facd9f5df12a17709ca0e7df82acd462bf6e117106752f559f84b3  std/src/os/unix/ffi/os_str.rs
+  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  std/src/sys/fs/unix.rs
+  HASHES
+  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
+    (cd "$source" && sha256sum --check) < "$TMPDIR/descriptor_std"
+  done
+  cd ${rustPlatform.rustLibSrc}
+  grep -Fxq '        self.as_inner().as_raw_fd()' std/src/os/fd/raw.rs
+  grep -Fxq '        self.0.as_raw_fd()' std/src/sys/fs/unix.rs
+  # Within the ASCII restriction UTF-8 validation succeeds and String retains its bytes.
+  sed -n '570,573p' alloc/src/string.rs | sed \
+    -e 's/str::from_utf8(\&vec)/U::validate(\&vec)/' \
+    -e 's/Ok(..) => Ok(String { vec })/Ok(()) => Ok(vec)/' \
+    -e 's/Err(e) => Err(FromUtf8Error { bytes: vec, error: e })/Err(e) => Err(e)/' > "$out/ascii_string.rs"
+  sed -n '2486,2490p' core/src/num/int_macros.rs | sed -e 's/self.is_negative()/raw < 0/' -e 's/self.wrapping_neg()/unreachable!()/' -e 's/self/raw/g' > "$out/wrapping_abs.rs"
+  sed -n '2510s/self.wrapping_abs() as \$UnsignedT/wrapping_abs(raw) as u32/p' core/src/num/int_macros.rs > "$out/unsigned_abs.rs"
+  cd std/src
   sha256sum --check <<'HASHES'
   baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  os/fd/owned.rs
   038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs

@@ -146,19 +146,9 @@ runCommand "rust-linux-scratch-lease" { } ''
   {
     echo '{'
     body '^    fn entries[(]' '^    }$' | sed \
-      's/PathBuf::from(descriptor_path(dir))/crate::staged::slot_path(unsigned(dir.raw()))/;s/fs::read_dir/io.read_dir/'
+      's/PathBuf::from(descriptor_path(dir))/descriptor_path::<K>(dir.raw())/;s/fs::read_dir/io.read_dir/'
     echo '}'
   } > "$out/entries.rs"
-  {
-    echo '{ let signed ='
-    sed -n '2486,2490p' ${staticRustLibSrc}/core/src/num/int_macros.rs | sed 's/self.is_negative()/raw < 0/;s/self.wrapping_neg()/unreachable!()/;s/self/raw/g'
-    echo ';'
-    sed -n '2510s/self.wrapping_abs() as .UnsignedT/signed as u32/p' ${staticRustLibSrc}/core/src/num/int_macros.rs
-    echo '}'
-  } > "$out/unsigned.rs"
-  # The owned descriptor supplies the nonnegative slot used by the procfs
-  # spelling. ReadDir owns this same root and DirEntry's raw component.
-  grep -Fq 'String::from_utf8(staged::slot_path(file.as_raw_fd().unsigned_abs()))' ${../src/files.rs}
   cd ${staticRustLibSrc}/std/src
   test "$(sed -n '1010p' sys/fs/unix.rs)" = '        self.dir.root.join(self.file_name_os_str())'
   test "$(sed -n '1014p' sys/fs/unix.rs)" = '        self.file_name_os_str().to_os_string()'

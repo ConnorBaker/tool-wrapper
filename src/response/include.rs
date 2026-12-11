@@ -6,23 +6,52 @@ use super::{
     replay::{self, Rejection, Traversal},
 };
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use {
+    super::{
+        observations::{self as obs, Reply},
+        render,
+    },
+    vstd::prelude::*,
+};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).progress().fault is None,
-        I::plan(parent).has_list(group as int, input@, I::plan(parent).list(group as int).separator),
-        exists|cursor:int| 0 <= cursor && #[trigger] (I::plan(parent).list(group as int).field)(cursor) == Ok(Some(*field)) && field.valid(cursor, input@.len()),
+        obs::keys(old(io).progress().history).no_duplicates(),
+        render::fields(old(io).progress().history,I::address(parent),group as int,input@).field == Some(*field),
+        render::fields(old(io).progress().history,I::address(parent),group as int,input@).stage is None,
+        !render::fields(old(io).progress().history,I::address(parent),group as int,input@).opened,
+        obs::fresh(old(io).progress().history,obs::subtree(I::address(parent).push((group as int,field.span.start as int)))),
+        field.valid(0, input@.len()),
     ensures {
-        let expansion = (I::plan(parent).children(depth as nat, group as int))(field.span.start as int,field.filename(input@));
-        &&& replay::traversal_result(old(io).progress(), final(io).progress(), expansion.trace, r)
+        &&& replay::traversal_result(old(io).progress(), final(io).progress(), r)
+        &&& render::staged_since(old(io).progress().history,final(io).progress().history,I::encoding())
+        &&& obs::keys(final(io).progress().history).no_duplicates()
+        &&& obs::grows(old(io).progress().history,final(io).progress().history,
+            obs::subtree(I::address(parent).push((group as int,field.span.start as int))))
         &&& r matches Ok(decision) ==> {
-            let plan = I::plan(parent);
-            let child = plan.child(group as int, field.span.start as int);
-            &&& super::paths::meaning(decision) == super::paths::field_edit(
-                plan, depth as nat, group as int, field.span.start as int, field.filename(input@))
-            &&& decision is Stage ==> depth > 0
-                && final(io).progress().registrations.contains((child, (depth - 1) as nat))
-                && super::model::valid_image(child.source())
+            let at = I::address(parent);
+            let child = at.push((group as int,field.span.start as int));
+            let log = final(io).progress().history;
+            let before = render::fields(old(io).progress().history,at,group as int,input@);
+            let spelling = field.filename(input@);
+            let base = I::base_path(parent);
+            let path = super::paths::resolved(base,spelling);
+            &&& render::fields(log,at,group as int,input@) == render::Fields {
+                opened: true, stage: match decision { PathEdit::Stage(path) => Some(path@), _ => None }, ..before
+            }
+            &&& depth > 0
+            &&& obs::lookup(log,(child,obs::Site::Read)) matches Some(Reply::Read(_,p,Some(_))) && p == path
+            &&& if let Some(Reply::Read(_,_,Some(data))) = obs::lookup(log,(child,obs::Site::Read)) {
+                let child_args = render::arguments(log,child,data.prepared);
+                let rebased = if base is Some && !super::load::absolute_path(spelling) { Some(path) } else { None };
+                &&& render::complete(log,child,data.prepared)
+                &&& match super::paths::use_child(if child_args.changed { Some(()) } else { None },I::replay_mode(parent),rebased) {
+                    PathEdit::Stage(()) => obs::lookup(log,(child,obs::Site::Stage)) matches Some(Reply::Stage(item))
+                        && super::paths::meaning(decision) == PathEdit::Stage(item.image.path),
+                    PathEdit::Rebase(path) => super::paths::meaning(decision) == PathEdit::Rebase(path),
+                    PathEdit::Keep => decision is Keep,
+                }
+            } else { false }
         }
     },
     decreases depth, 0int,
@@ -46,40 +75,80 @@ pub(super) fn visit<F, I: Traversal<F>>(
         None => original,
     };
     proof! {
-        let plan = I::plan(parent);
-        assert(path@ == super::paths::resolved(plan.source().base, field.filename(input@)));
-        assert(super::paths::names_field(plan, group as int, start as int, path@));
+        let spelling = field.filename(input@);
+        let base = I::base_path(parent);
+        assert(original@ == spelling);
+        assert(path@ == super::paths::resolved(base,spelling));
+        assert(super::paths::rebase_value(rebased) == if base is Some && !super::load::absolute_path(spelling) { Some(path@) } else { None });
     }
     let Some(child_depth) = depth.checked_sub(1) else {
         return Err(io.reject(Rejection::Depth(path)));
     };
-    proof_decl! { let ghost prior = io.progress().visits; let ghost reads = seq![super::model::Event::Read(I::plan(parent).child(group as int,start as int).address,path@)]; }
-    let mut child = io.load(parent, group, start, path)?;
-    proof! {
-        let tail = I::plan(&child).remaining(child_depth as nat,0).expansion;
-        let whole = (I::plan(parent).children(depth as nat,group as int))(start as int,field.filename(input@));
-        assert(io.progress().visits =~= prior + reads);
-        assert(io.progress().visits + tail.trace =~= prior + whole.trace);
+    proof_decl! { let ghost prior_state = io.progress(); }
+    proof_decl! {
+        let ghost parent_address = I::address(parent);
+        let ghost at = I::address(parent).push((group as int,start as int));
+        let ghost region = obs::subtree(at);
     }
+    let loaded = io.load(parent, group, start, path);
+    proof! {
+        let key = (at,obs::Site::Read);
+        obs::fresh_subset(prior_state.history,region,|k:obs::Key| k == key);
+        obs::recorded(prior_state.history,io.progress().history,key,region);
+        render::no_stage(prior_state.history,io.progress().history,I::encoding());
+        obs::lookup_observed(io.progress().history,io.progress().history.len()-1);
+        render::append(prior_state.history,parent_address,group as int,input@,io.progress().history.last());
+        let groups = obs::group_suffix(at,0);
+        obs::fresh_subset(prior_state.history,region,groups);
+        obs::preserve_fresh(prior_state.history,io.progress().history,|k:obs::Key| k == key,groups);
+    }
+    let mut child = loaded?;
+    proof_decl! { let ghost entered = io.progress().history; let ghost original_args = I::argv(&child);
+    let ghost data = I::input(&child)->Some_0; }
     let result = replay::walk(io, &mut child, child_depth);
     proof! {
-        assert forall|i:int| 0 <= i < prior.len() implies io.progress().visits[i] == prior[i] by {
-            assert((prior+reads)[i] == prior[i]);
-        }
+        let groups = obs::group_suffix(at,0);
+        let append = io.progress().history;
+        assert(at =~= parent_address.push((group as int,field.span.start as int)));
+        render::elsewhere(entered,append,parent_address,group as int,input@,at);
+        obs::lookup_prefix(entered,append,(at,obs::Site::Read));
+        render::join_stages(prior_state.history,entered,append,I::encoding());
+        obs::widen(entered,append,groups,region);
+        obs::combine(prior_state.history,entered,io.progress().history,region);
     }
     let changed = if result? { Some(()) } else { None };
     match child_use(changed, io.replaying(parent), rebased) {
         PathEdit::Stage(()) => {
-            proof_decl! { let ghost before = io.progress(); let ghost site = (I::plan(&child), child_depth as nat); }
+            proof_decl! { let ghost before = io.progress(); }
             let staged = io.stage(child, child_depth);
             proof! {
+                let groups = obs::group_suffix(at,0);
+                let key = (at,obs::Site::Stage);
+                let only = |k:obs::Key| k == key;
+                obs::fresh_subset(prior_state.history,region,only);
+                obs::preserve_fresh(prior_state.history,entered,|k:obs::Key| k == (at,obs::Site::Read),only);
+                obs::preserve_fresh(entered,before.history,groups,only);
+                obs::recorded(before.history,io.progress().history,key,region);
+                obs::lookup_observed(io.progress().history,io.progress().history.len()-1);
+                obs::lookup_prefix(before.history,io.progress().history,(at,obs::Site::Read));
+                render::other_groups(before.history,io.progress().history,at,only);
+                render::stable_arguments(before.history,io.progress().history,at,original_args,only);
+                let reply = io.progress().history.last();
+                render::append(before.history,parent_address,group as int,input@,reply);
+                obs::append(before.history,reply);
+                obs::combine(prior_state.history,before.history,io.progress().history,region);
                 if staged is Ok {
-                    super::model::add_registration(before.registrations,site);
-                    if super::model::backed(before.registrations,before.owners) {
-                        super::model::register_owner(before.registrations,before.owners,site,io.progress().owners.last());
+                    let registered = reply->Stage_0;
+                    let owner = io.progress().owners.last();
+                    let done = io.progress().history;
+                    assert(done.take(before.history.len() as int) =~= before.history);
+                    assert(render::stage_image(done,before.history.len() as int,I::encoding()));
+                    if super::model::backed(before.registrations(),before.owners) {
+                        super::model::register_owner(before.registrations(),before.owners,registered,owner);
                     }
                 }
-                super::model::join_registrations(old(io).progress().registrations,before.registrations,io.progress().registrations);
+                assert(render::staged_since(before.history,io.progress().history,I::encoding()));
+                render::join_stages(prior_state.history,before.history,io.progress().history,I::encoding());
             }
             Ok(PathEdit::Stage(staged?))
         }

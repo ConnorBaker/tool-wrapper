@@ -15,7 +15,12 @@ mod io {
 verus! {
 
 #[derive(Copy, Clone)]
-pub(crate) enum Error { Os(i32), WriteZero }
+pub(crate) enum Error {
+    Os(i32),
+    WriteZero,
+    // The public editor may return an arbitrary error with an opaque payload.
+    Other(u64),
+}
 
 impl Error {
     const WRITE_ALL_EOF: Self = Self::WriteZero;

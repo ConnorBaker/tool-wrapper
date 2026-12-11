@@ -9,7 +9,9 @@ runCommand "native-regular-input-branches" { } ''
   awk '/^impl read_budget::RegularFiles for RegularInput \{/,/^}/' ${../src/files.rs} > regular
   awk '/^pub\(crate\) fn open_nonblocking\(/,/^}/' ${../src/files.rs} > nonblocking
   awk '/^pub fn read_regular\(/,/^}/' ${../src/files.rs} > entry
+  awk '/^pub fn open_regular\(/,/^}/' ${../src/files.rs} > public_open
   sha256sum --check <<EOF_SUMS
+  c0752fd1571ad9c71d8542886937440a2ce285983cd4c9fd2ddefebc69c24f2d  public_open
   e5ba57b988d6f2b6cb679c9985a32f69cf86673274c573fbbafa3e1fe1bf51a7  regular
   80433cca4032a8c3f4919627be87e47134e001bccd78b2e2a5c560ca56922dfb  nonblocking
   daeaddafbb04ac5b9d43956e93df624a59d5891e64ff90bee41c4019991ba01a  entry
@@ -83,5 +85,7 @@ runCommand "native-regular-input-branches" { } ''
       -e 's/Err(Errno::INTR)/Err(ref error) if N::Handle::error_code(error) == Some(EINTR)/'
     echo '})'
   } > "$out/open_retry.rs"
+  sed -n '2s/\&mut RegularInput, path.as_ref().as_os_str().as_bytes()/io, path/p' public_open > "$out/public_open.rs"
+  test -s "$out/public_open.rs"
   sed -n '2p' entry | sed 's/\&mut RegularInput, path.as_bytes()/io, path/' > "$out/regular_entry.rs"
 ''

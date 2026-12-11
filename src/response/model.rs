@@ -118,34 +118,39 @@ verus! {
 
     // Internal response registrations only. Files staged by an adapter callback
     // are committed separately and need not contain response-file syntax.
-    pub(super) type Registrations = Set<(Plan, nat)>;
+    pub(super) struct Registration {
+        pub address: Address,
+        pub depth: nat,
+        pub image: Image,
+    }
+    pub(super) type Registrations = Set<Registration>;
     pub(super) open spec fn backs<F: OpenFile>(owner: Arc<F>, image: Image) -> bool {
         &&& owner.slot() == image.slot
         &&& owner.description() == image.description
         &&& owner.bytes() == image.bytes
     }
 
-    pub(super) open spec fn has_owner<F: OpenFile>(owners: Seq<Arc<F>>, occurrence: (Plan,nat)) -> bool {
-        exists|i:int| 0 <= i < owners.len() && #[trigger] backs(owners[i], occurrence.0.source().image)
+    pub(super) open spec fn has_owner<F: OpenFile>(owners: Seq<Arc<F>>, occurrence: Registration) -> bool {
+        exists|i:int| 0 <= i < owners.len() && #[trigger] backs(owners[i], occurrence.image)
     }
 
     pub(super) open spec fn backed<F: OpenFile>(registrations: Registrations, owners: Seq<Arc<F>>) -> bool {
-        forall|occurrence: (Plan,nat)| #[trigger] registrations.contains(occurrence) ==> has_owner(owners, occurrence)
+        forall|occurrence: Registration| #[trigger] registrations.contains(occurrence) ==> has_owner(owners, occurrence)
     }
 
     pub(super) proof fn keep_owners<F: OpenFile>(registrations: Registrations, old: Seq<Arc<F>>, current: Seq<Arc<F>>)
         requires backed(registrations,old), super::replay::prefix(old,current),
         ensures backed(registrations,current),
     {
-        assert forall|occurrence: (Plan,nat)| #[trigger] registrations.contains(occurrence) implies has_owner(current,occurrence) by {
-            let i = choose|i:int| 0 <= i < old.len() && #[trigger] backs(old[i],occurrence.0.source().image);
+        assert forall|occurrence: Registration| #[trigger] registrations.contains(occurrence) implies has_owner(current,occurrence) by {
+            let i = choose|i:int| 0 <= i < old.len() && #[trigger] backs(old[i],occurrence.image);
             assert(current[i] == old[i]);
         }
     }
 
     pub(super) proof fn register_owner<F: OpenFile>(registrations: Registrations, owners: Seq<Arc<F>>,
-        occurrence: (Plan,nat), owner: Arc<F>)
-        requires backed(registrations,owners), backs(owner,occurrence.0.source().image),
+        occurrence: Registration, owner: Arc<F>)
+        requires backed(registrations,owners), backs(owner,occurrence.image),
         ensures backed(registrations.insert(occurrence),owners.push(owner)),
     {
         let current = owners.push(owner);
@@ -156,8 +161,8 @@ verus! {
 
     pub(super) open spec fn registrations_grow(before: Registrations, after: Registrations) -> bool {
         &&& before.subset_of(after)
-        &&& forall|r: (Plan, nat)| #[trigger] after.contains(r) && !before.contains(r) ==>
-            valid_image(r.0.source()) && complete(after, r.0, r.1, r.0.source().image.words)
+        &&& forall|r: Registration| #[trigger] after.contains(r) && !before.contains(r) ==>
+            completed_image(after,r)
     }
 
     pub(super) open spec fn complete(kept: Registrations, plan: Plan, depth: nat, words: Words) -> bool {
@@ -165,18 +170,32 @@ verus! {
         words.len() == plan.source().argv.len() && words == run.out && run.admitted && run.owners.subset_of(kept)
     }
 
-    pub(super) proof fn add_registration(before: Registrations, r: (Plan, nat))
-        requires valid_image(r.0.source()), complete(before, r.0, r.1, r.0.source().image.words),
-        ensures registrations_grow(before, before.insert(r)),
-    {}
+    pub(super) open spec fn completed_image(kept: Registrations, r: Registration) -> bool {
+        exists|plan:Plan| #[trigger] complete(kept, plan, r.depth, r.image.words) &&
+            valid_image(plan.source()) && plan.registration(r.depth) == r
+    }
+
+    pub(super) proof fn add_registration(before: Registrations, plan: Plan, depth: nat)
+        requires valid_image(plan.source()), complete(before, plan, depth, plan.source().image.words),
+        ensures registrations_grow(before, before.insert(plan.registration(depth))),
+    {
+        let r = plan.registration(depth);
+        let after = before.insert(r);
+        assert(complete(after,plan,r.depth,r.image.words) && plan.registration(r.depth) == r);
+        assert(exists|witness:Plan| #[trigger] complete(after,witness,r.depth,r.image.words) &&
+            valid_image(witness.source()) && witness.registration(r.depth) == r);
+    }
 
     pub(super) proof fn join_registrations(a: Registrations, b: Registrations, c: Registrations)
         requires registrations_grow(a,b), registrations_grow(b,c),
         ensures registrations_grow(a,c),
     {
-        assert forall|r: (Plan,nat)| #[trigger] c.contains(r) && !a.contains(r) implies
-            valid_image(r.0.source()) && complete(c, r.0, r.1, r.0.source().image.words) by {
-            if b.contains(r) { assert(b.subset_of(c)); }
+        assert forall|r: Registration| #[trigger] c.contains(r) && !a.contains(r) implies completed_image(c,r) by {
+            if b.contains(r) {
+                let plan = choose|plan:Plan| #[trigger] complete(b,plan,r.depth,r.image.words) &&
+                    valid_image(plan.source()) && plan.registration(r.depth) == r;
+                assert(complete(c,plan,r.depth,r.image.words));
+            }
         }
     }
 
@@ -185,6 +204,10 @@ verus! {
 
         pub(super) open spec fn child(self, group: int, start: int) -> Plan {
             Plan { sources: self.sources, address: self.address.push((group, start)), replay: self.replay }
+        }
+
+        pub(super) open spec fn registration(self, depth:nat) -> Registration {
+            Registration { address: self.address, depth, image: self.source().image }
         }
 
         pub(super) open spec fn group(self, index: int) -> Group {

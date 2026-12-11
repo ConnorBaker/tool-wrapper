@@ -38,8 +38,14 @@ verus! {
     }
 }
 
+#[expect(
+    clippy::byte_char_slices,
+    reason = "Verus reads the elements of an explicit byte array"
+)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(super) const PROC_SELF_FD: &[u8; 14] = b"/proc/self/fd/";
+pub(super) const PROC_SELF_FD: &[u8; 14] = &[
+    b'/', b'p', b'r', b'o', b'c', b'/', b's', b'e', b'l', b'f', b'/', b'f', b'd', b'/',
+];
 
 verus! {
     pub(super) open spec fn names_slot(path: Seq<u8>, slot: u32) -> bool {
@@ -125,6 +131,17 @@ verus! {
                         storage.duplicates(filled,Err(error)) && released(filled) == released(empty))
     }
 
+    pub(super) open spec fn store_success<N,D:Storage<N>>(
+        storage:&D, name:N, bytes:Seq<u8>, retained:D::File, releases:Seq<(u32,int)>,
+    ) -> bool {
+        exists|empty:D::File, filled:D::File|
+            #[trigger] storage.creates(name,Ok(empty)) &&
+            #[trigger] storage.writes(empty,bytes,Ok(filled)) &&
+            if filled.slot() < 3 {
+                storage.duplicates(filled,Ok(retained)) && releases == released(filled)
+            } else { retained == filled && releases.len() == 0 }
+    }
+
     pub(super) open spec fn stored<F: OpenFile,E>(
         before: Seq<Arc<F>>, after: Seq<Arc<F>>, contents: Seq<u8>, result: Result<Vec<u8>, E>,
     ) -> bool {
@@ -145,15 +162,8 @@ verus! {
         old(storage).releases().is_prefix_of(final(storage).releases()),
         r matches Err(e) ==> store_error(old(storage),name,contents@,e,
             final(storage).releases().skip(old(storage).releases().len() as int)),
-        r is Ok ==> exists|empty:D::File, filled:D::File|
-            #[trigger] old(storage).creates(name, Ok(empty)) &&
-            #[trigger] old(storage).writes(empty, contents@, Ok(filled)) && {
-                let retained = *final(files)@.last();
-                if filled.slot() < 3 {
-                    old(storage).duplicates(filled, Ok(retained)) &&
-                        final(storage).releases() == old(storage).releases() + released(filled)
-                } else { retained == filled && final(storage).releases() == old(storage).releases() }
-            },
+        r is Ok ==> store_success(old(storage),name,contents@,*final(files)@.last(),
+            final(storage).releases().skip(old(storage).releases().len() as int)),
 ))]
 pub(super) fn store<N, D: Storage<N>>(
     storage: &mut D,
@@ -192,7 +202,10 @@ pub(super) fn store<N, D: Storage<N>>(
     let path = register(files, Arc::new(retained));
     if let Some(file) = replaced {
         storage.release(file);
-        proof! { assert(storage.releases() =~= prior.releases() + released(filled)); }
+        proof! {
+            let before = prior.releases();
+            assert(storage.releases().skip(before.len() as int) =~= released(filled));
+        }
     }
     Ok(path)
 }

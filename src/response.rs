@@ -6,8 +6,12 @@ mod include;
 mod load;
 #[cfg(verus_keep_ghost)]
 mod model;
+#[cfg(verus_keep_ghost)]
+mod observations;
 mod option;
 mod paths;
+#[cfg(verus_keep_ghost)]
+mod render;
 mod replay;
 #[cfg(kani)]
 #[path = "../proof/response_loader.rs"]
@@ -363,9 +367,10 @@ where
     }
 
     fn encode_file(
-        &self,
+        &mut self,
         _frame: &Frame<'a>,
         _group: usize,
+        _start: usize,
         path: Vec<u8>,
         separator: Option<u8>,
     ) -> Option<Vec<u8>> {

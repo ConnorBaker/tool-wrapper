@@ -144,7 +144,10 @@ let
   unixFileExt = pkgs.callPackage ./exact-read.nix { };
   responseStream = pkgs.callPackage ./response-stream.nix { };
   responseOpen = pkgs.callPackage ./response-open.nix { inherit vendor; };
-  responseStage = pkgs.callPackage ./response-stage.nix { inherit vendor; };
+  responseStage = pkgs.callPackage ./response-stage.nix {
+    inherit vendor;
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   responseWalker = pkgs.callPackage ./response-walker.nix { };
   publicValues = pkgs.callPackage ./public-values.nix { };
   libraryEntry = pkgs.callPackage ./library-entry.nix { };

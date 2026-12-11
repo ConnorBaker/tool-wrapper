@@ -12,7 +12,10 @@ use super::{
 };
 use crate::byte_edits::ByteEdits;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use {
+    super::{observations as obs, render},
+    vstd::prelude::*,
+};
 
 pub(super) enum PathEdit<P = Vec<u8>, S = P> {
     Keep,
@@ -43,7 +46,7 @@ pub(super) fn child_use<P, S>(
 
 verus! {
     pub(super) type Fields = spec_fn(int) -> Result<Option<IncludeField>,()>;
-    pub(super) type Encoder = spec_fn(Seq<u8>) -> Option<Seq<u8>>;
+    pub(super) type Encoder = spec_fn(int, Seq<u8>) -> Option<Seq<u8>>;
 
     pub(super) struct List {
         pub input: Seq<u8>,
@@ -60,6 +63,10 @@ verus! {
 
     pub(super) open spec fn meaning(edit: PathEdit) -> PathEdit<Seq<u8>> {
         match edit { PathEdit::Keep => PathEdit::Keep, PathEdit::Rebase(v) => PathEdit::Rebase(v@), PathEdit::Stage(v) => PathEdit::Stage(v@) }
+    }
+
+    pub(super) open spec fn rebase_value(value: Option<Vec<u8>>) -> Option<Seq<u8>> {
+        match value { Some(path) => Some(path@), None => None }
     }
 
     pub(super) open spec fn resolved(base: Option<Seq<u8>>, spelling: Seq<u8>) -> Seq<u8> {
@@ -121,7 +128,7 @@ verus! {
                 let replacement = edit_path(plan, group, start, word, child.changed);
                 let bytes = match replacement {
                     PathEdit::Keep => None,
-                    PathEdit::Rebase(v) | PathEdit::Stage(v) => (list.encode)(v),
+                    PathEdit::Rebase(v) | PathEdit::Stage(v) => (list.encode)(start,v),
                 };
                 let rest = fields(plan, depth, group, f.next as int);
                 let site = plan.child(group, start);
@@ -133,7 +140,7 @@ verus! {
                             crate::byte_edits::splice(list.input.len(),value,start,f.span.end as int,replacement))),
                         None => rest.out,
                     },
-                    owners: if replacement is Stage { rest.owners.insert((site, (depth - 1) as nat)) } else { rest.owners },
+                    owners: if replacement is Stage { rest.owners.insert(site.registration((depth - 1) as nat)) } else { rest.owners },
                     admitted: rest.admitted && (replacement is Stage ==> bytes is Some && depth > 0 && super::model::valid_image(site.source())),
                 }
             }
@@ -143,14 +150,20 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(io).progress().fault is None, I::plan(frame).has_list(group as int, input@, sep),
+    requires old(io).progress().fault is None,
+        obs::keys(old(io).progress().history).no_duplicates(),
+        obs::fresh(old(io).progress().history,obs::field_suffix(I::address(frame),group as int,0)),
     ensures {
-        let run = fields(I::plan(frame), depth as nat, group as int, 0);
-        &&& super::replay::traversal_result(old(io).progress(), final(io).progress(), run.expansion.trace, result)
+        &&& super::replay::traversal_result(old(io).progress(), final(io).progress(), result)
+        &&& render::staged_since(old(io).progress().history,final(io).progress().history,I::encoding())
+        &&& obs::keys(final(io).progress().history).no_duplicates()
+        &&& obs::grows(old(io).progress().history, final(io).progress().history,
+            obs::field_suffix(I::address(frame),group as int,0))
         &&& result matches Ok((value, invalid_rebase)) ==> {
-            &&& run.admitted && run.owners.subset_of(final(io).progress().registrations)
-            &&& meaning(value) == run.edit(input@)
-            &&& invalid_rebase == run.expansion.missed_rebase
+            &&& meaning(value) == render::fields(final(io).progress().history,I::address(frame),group as int,input@).edit()
+            &&& invalid_rebase == render::fields(final(io).progress().history,I::address(frame),group as int,input@).missed
+            &&& render::fields(final(io).progress().history,I::address(frame),group as int,input@).complete
+            &&& render::fields(final(io).progress().history,I::address(frame),group as int,input@).lawful
         }
     },
     decreases depth, 1int,
@@ -165,44 +178,56 @@ pub(super) fn walk<F, I: Traversal<F>>(
     depth: u8,
 ) -> Result<(PathEdit, bool), I::Error> {
     proof_decl! {
-        let ghost plan = I::plan(frame);
-        let ghost start = fields(plan, depth as nat, group as int, 0);
-        let ghost suffix = |i: int| fields(plan, depth as nat, group as int, i);
+        let ghost at = I::address(frame);
+        let ghost lane = obs::field_suffix(at,group as int,0);
     }
     let mut cursor = 0;
     let mut changed = false;
     let mut invalid_rebase = false;
     let mut edits = ByteEdits::new(input);
+    proof! { render::untouched(io.progress().history,at,group as int,input@); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant super::model::registrations_grow(old(io).progress().registrations, io.progress().registrations),
+        invariant old(io).progress().registrations().subset_of(io.progress().registrations()),
             super::replay::keeps_owners(old(io).progress(),io.progress()),
             io.progress().bytes_left <= old(io).progress().bytes_left, io.progress().fault is None,
-            plan == I::plan(frame), plan.has_list(group as int, input@, sep),
-            start == suffix(0), suffix == (|i: int| fields(plan, depth as nat, group as int, i)),
-            prefix(old(io).progress().visits, io.progress().visits),
-            io.progress().visits + suffix(cursor as int).expansion.trace == old(io).progress().visits + start.expansion.trace,
+            at == I::address(frame),
+            obs::keys(io.progress().history).no_duplicates(),
+            render::staged_since(old(io).progress().history,io.progress().history,I::encoding()),
+            lane == obs::field_suffix(at,group as int,0),
+            obs::grows(old(io).progress().history,io.progress().history,lane),
+            obs::fresh(io.progress().history,obs::field_suffix(at,group as int,cursor as int)),
+            prefix(old(io).progress().visits(), io.progress().visits()),
             cursor <= input.len(), edits.original() == input@, edits.cursor().unwrap_or(0) <= cursor,
-            (edits.cursor() is Some || suffix(cursor as int).out is Some) == (start.out is Some),
             changed ==> edits.cursor() is Some,
-            apply(suffix(cursor as int).out, edits.value()) == apply(start.out, input@),
-            (changed || suffix(cursor as int).expansion.changed) == start.expansion.changed,
-            (invalid_rebase || suffix(cursor as int).expansion.missed_rebase) == start.expansion.missed_rebase,
-            start.admitted == suffix(cursor as int).admitted,
-            start.owners.subset_of(io.progress().registrations.union(suffix(cursor as int).owners)),
+            render::fields(io.progress().history,at,group as int,input@).cursor == cursor,
+            !render::fields(io.progress().history,at,group as int,input@).complete,
+            render::fields(io.progress().history,at,group as int,input@).lawful,
+            render::fields(io.progress().history,at,group as int,input@).field is Some ==>
+                render::fields(io.progress().history,at,group as int,input@).opened,
+            render::fields(io.progress().history,at,group as int,input@).describes(
+                edits.value(),edits.cursor() is Some,changed,invalid_rebase),
         decreases input.len()-cursor,
     ))]
     loop {
-        proof_decl! { let ghost prior = io.progress(); let ghost current = suffix(cursor as int); }
-        let Some(field) = io.next_file(frame, group, input, sep, cursor)? else {
+        proof_decl! { let ghost prior = io.progress(); }
+        let next = io.next_file(frame, group, input, sep, cursor);
+        proof! {
+            let key = (at,obs::Site::Field(group as int,cursor as int));
+            let untouched = obs::field_suffix(at,group as int,cursor as int);
+            obs::fresh_subset(prior.history,untouched,|k:obs::Key| k == key);
+            obs::recorded(prior.history,io.progress().history,key,|k:obs::Key| k == key);
+            render::no_stage(prior.history,io.progress().history,I::encoding());
+            render::join_stages(old(io).progress().history,prior.history,io.progress().history,I::encoding());
+            render::append(prior.history,at,group as int,input@,io.progress().history.last());
+            obs::widen(prior.history,io.progress().history,|k:obs::Key| k == key,lane);
+            obs::combine(old(io).progress().history,prior.history,io.progress().history,lane);
+        }
+        let Some(field) = next? else {
             let value = match edits.finish() {
                 None => PathEdit::Keep,
                 Some(text) if changed => PathEdit::Stage(text),
                 Some(text) => PathEdit::Rebase(text),
             };
-            proof! {
-                assert(current.expansion.trace =~= seq![Event::NextField(plan.address,group as int,cursor as int)]);
-                assert(io.progress().visits =~= old(io).progress().visits + start.expansion.trace);
-            }
             return Ok((value, invalid_rebase));
         };
         if !field.in_bounds(cursor, input.len()) {
@@ -211,17 +236,31 @@ pub(super) fn walk<F, I: Traversal<F>>(
         let start_byte = field.span.start;
         let end_byte = field.span.end;
         proof_decl! {
-            let ghost request = seq![Event::NextField(plan.address,group as int,cursor as int)];
-            let ghost child = (plan.children(depth as nat, group as int))(start_byte as int, field.filename(input@));
-            let ghost rest = suffix(field.next as int);
-            let ghost kept = io.progress().registrations;
+            let ghost scanned = io.progress().history;
+            let ghost child_region = obs::subtree(at.push((group as int,start_byte as int)));
+            let ghost past_field = |k:obs::Key| k == (at,obs::Site::Field(group as int,cursor as int));
+            let ghost pending = obs::field_suffix(at,group as int,cursor as int);
+            let ghost future = obs::field_suffix(at,group as int,field.next as int);
+            let ghost encode_key = (at,obs::Site::Encode(group as int,start_byte as int));
         }
         proof! {
-            assert(io.progress().visits =~= prior.visits + request);
-            assert(io.progress().visits + child.trace + rest.expansion.trace =~= prior.visits + current.expansion.trace);
+            obs::fresh_subset(prior.history,pending,child_region);
+            obs::preserve_fresh(prior.history,scanned,past_field,child_region);
         }
         let decision = include::visit(io, frame, group, input, &field, depth);
-        proof! { super::model::join_registrations(old(io).progress().registrations, kept, io.progress().registrations); }
+        proof! {
+            let current = io.progress().history;
+            obs::widen(scanned,current,child_region,lane);
+            render::join_stages(old(io).progress().history,scanned,current,I::encoding());
+            obs::combine(old(io).progress().history,scanned,current,lane);
+            obs::fresh_subset(prior.history,pending,future);
+            obs::preserve_fresh(prior.history,scanned,past_field,future);
+            obs::preserve_fresh(scanned,current,child_region,future);
+            obs::fresh_subset(prior.history,pending,|k:obs::Key| k == encode_key);
+            obs::preserve_fresh(prior.history,scanned,past_field,|k:obs::Key| k == encode_key);
+            obs::preserve_fresh(scanned,current,child_region,|k:obs::Key| k == encode_key);
+            assert(old(io).progress().registrations().subset_of(io.progress().registrations()));
+        }
         let decision = decision?;
         cursor = field.next;
         let staged = matches!(decision, PathEdit::Stage(_));
@@ -229,7 +268,20 @@ pub(super) fn walk<F, I: Traversal<F>>(
             PathEdit::Keep => continue,
             PathEdit::Rebase(v) | PathEdit::Stage(v) => v,
         };
-        let Some(value) = io.encode_file(frame, group, decoded, sep) else {
+        proof_decl! { let ghost before_encode = io.progress().history; }
+        let encoded = io.encode_file(frame, group, start_byte, decoded, sep);
+        proof! {
+            let current = io.progress().history;
+            let only = |k:obs::Key| k == encode_key;
+            obs::recorded(before_encode,current,encode_key,only);
+            render::no_stage(before_encode,current,I::encoding());
+            render::join_stages(old(io).progress().history,before_encode,current,I::encoding());
+            render::append(before_encode,at,group as int,input@,current.last());
+            obs::widen(before_encode,current,only,lane);
+            obs::combine(old(io).progress().history,before_encode,current,lane);
+            obs::preserve_fresh(before_encode,current,only,future);
+        }
+        let Some(value) = encoded else {
             if staged {
                 return Err(io.reject(Rejection::InvalidPath));
             }

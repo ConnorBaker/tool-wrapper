@@ -103,6 +103,9 @@ mod elf_wire_tables;
 mod exec_runtime;
 #[cfg(pinned_response)]
 #[verus_verify]
+mod public_files;
+#[cfg(pinned_response)]
+#[verus_verify]
 mod response_input;
 #[cfg(pinned_response)]
 #[verus_verify]
@@ -160,6 +163,7 @@ verified_modules! {
     metadata => "../src/artifact/metadata.rs",
     metadata_cache => "../src/artifact/metadata_cache.rs",
     model => "../src/response/model.rs",
+    observations => "../src/response/observations.rs",
     option => "../src/response/option.rs",
     paths => "../src/response/paths.rs",
     positioned => "../src/nix_store/positioned.rs",
@@ -172,6 +176,7 @@ verified_modules! {
     read_budget => "../src/files/read_budget.rs",
     reap => "../src/process/reap.rs",
     remap => "../src/path_prefix_map/remap.rs",
+    render => "../src/response/render.rs",
     replay => "../src/response/replay.rs",
     reservation => "../src/output/reservation.rs",
     rewrite => "../src/artifact/rewrite.rs",

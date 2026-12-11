@@ -499,6 +499,10 @@ mod tests {
         let (path, mut writer) = inputs.reserve(c"reserved")?;
         let mut retained = inputs.0[0].as_ref();
         assert_eq!(path, descriptor_path(retained).as_bytes());
+        assert_eq!(
+            path,
+            format!("/proc/self/fd/{}", retained.as_raw_fd()).as_bytes()
+        );
         assert!(retained.as_raw_fd() >= 3);
         assert_ne!(writer.as_raw_fd(), retained.as_raw_fd());
         for file in [&writer, retained] {
@@ -511,6 +515,45 @@ mod tests {
         drop(writer);
         assert_eq!(fs::read(OsStr::from_bytes(&path))?, b"payload");
 
+        Ok(())
+    }
+
+    #[test]
+    fn regular_open_returns_the_opened_inode_and_preserves_lookup_errors() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("target");
+        let alias = directory.path().join("alias-\n");
+        fs::write(&target, b"contents")?;
+        symlink(&target, &alias)?;
+
+        let (file, observed) = open_regular(&alias)?;
+        let expected = fs::metadata(&target)?;
+        let actual = file.metadata()?;
+        assert_eq!(
+            (observed.dev(), observed.ino()),
+            (expected.dev(), expected.ino())
+        );
+        assert_eq!(
+            (observed.dev(), observed.ino()),
+            (actual.dev(), actual.ino())
+        );
+        assert!(rustix::io::fcntl_getfd(&file)?.contains(FdFlags::CLOEXEC));
+        assert!(rustix::fs::fcntl_getfl(&file)?.contains(OFlags::NONBLOCK));
+        assert_eq!(
+            open_regular(directory.path()).unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+        assert_eq!(
+            open_regular(directory.path().join("missing"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOENT),
+        );
+        let raw = directory.path().join(OsStr::from_bytes(b"missing-\xff"));
+        assert_eq!(
+            open_regular(&raw).unwrap_err().raw_os_error(),
+            fs::metadata(&raw).unwrap_err().raw_os_error(),
+        );
         Ok(())
     }
 

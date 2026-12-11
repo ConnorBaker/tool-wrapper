@@ -40,6 +40,13 @@ contracts, and owned-file release.
 [Linux open](https://man7.org/linux/man-pages/man2/open.2.html)
 [Linux stat](https://man7.org/linux/man-pages/man2/stat.2.html)
 
+The public regular open returns the owned descriptor together with the
+metadata sampled on that descriptor. Each terminal path or open error is
+returned directly. A failed inspection releases the provisional descriptor
+and preserves that inspection error. A successful nonregular classification
+at either check yields the pathname-qualified rejection. Each call uses the
+exact Unix pathname bytes supplied by the caller's path conversion.
+
 The native response adapter measures with one `lseek64(fd, 0, SEEK_END)`
 and rewinds the same open descriptor with one `lseek64(fd, 0, SEEK_SET)`.
 Successful measurement returns the unsigned form of the offset the kernel
@@ -86,8 +93,17 @@ preparation leaves the decoded words intact and selects the invocation
 directory for relative names. Successful staging retains the file whose
 bytes encode those words. A NUL in a staged word fails before any descriptor
 creation. Standard error construction, allocation and the Linux primitive
-contracts are premises. The recursive session uses these local results once
-observations have been related to their occurrences in its `Plan`.
+contracts are premises. The recursive session records the returning group,
+word, field, read, encoding and stage observations once at their occurrence.
+Its public result follows from that chronological history. A returning success
+covers the full argument array and reaches each list's scanner stop after
+opening the preceding fields. Each successful stage uses the completed edited
+arguments of its own observed input, and the saved descriptor backs its exact
+path and encoded bytes. A failure returns the recorded error or stop and keeps
+the successful prefix available to the proof. The independent GNU comparison
+also requires the vendor grammar, matching file observations, and alignment of
+its expanded effects with the run's history.
+[Observation history](../src/response/observations.rs) · [Arguments and staged images](../src/response/render.rs)
 [Source-linked Walker and GNU adapter](../proof/response_walker.rs)
 [GNU expansion correspondence](../proof/gnu_expansion.rs)
 
@@ -146,6 +162,42 @@ cleanup to run. An unused hook has no flag changes to restore.
 [Rust CommandExt](https://doc.rust-lang.org/std/os/unix/process/trait.CommandExt.html)
 [Linux fork](https://man7.org/linux/man-pages/man2/fork.2.html)
 [Linux descriptor flags](https://man7.org/linux/man-pages/man2/F_SETFD.2const.html)
+
+Opening a regular file first observes the pathname's type, then opens that
+pathname read-only with NOCTTY, NONBLOCK and CLOEXEC and verifies the type on
+the returned descriptor. A successful result owns that descriptor and carries
+the metadata sampled on it. If the pathname rebound between its first status
+check and open, success can name a different regular file. A descriptor status
+failure or nonregular type after open releases the descriptor. The original
+lookup, open or status error survives. A nonregular type produces the library's
+rejection. Open retries only EINTR. The pathname and its resolved symlinks
+follow Linux namespace semantics.
+[Public file proof](../proof/public_files.rs) [Native regular-open refinement](../proof/response_open.rs)
+
+The public descriptor path is the literal procfs descriptor prefix followed
+by the canonical decimal slot of the live file. The string contains those
+ASCII bytes exactly. Keeping a path string alone does not pin the descriptor.
+A caller keeps its owner live in the process that resolves the path. The
+anonymous file operation transfers one empty zero-offset close-on-exec
+description or returns the original creation error.
+
+Reserving a staged input leaves prior owners in order. It returns the
+original new writer and appends a distinct slot above stderr for the same
+description. Both slots start close-on-exec with offset zero. The path names
+the appended slot, and a positioned write through the writer leaves the
+shared cursor unchanged. A failed duplicate releases the writer and retains
+no new owner. Creation or duplication returns the original error.
+
+A staged rewrite calls the editor once with the exact complete regular-read
+bytes and only after that read succeeds. A reader or editor error returns
+that same error. An editor decline returns no path. All three outcomes keep
+the previous owner sequence and perform no staging release. A replacement
+is written and registered by the same staging protocol as a direct stage.
+On staging failure its local descriptors are released and the previous owner
+sequence is retained. Any side effects of the supplied editor remain its
+own contract. The primitive Linux contracts supply fresh owned descriptors,
+shared descriptions for duplicates, and truthful file contents and errors.
+[Public file proof](../proof/public_files.rs) [Shared input law](../src/files/inputs.rs)
 
 The Linux descriptor fixture traces the public command path. It checks
 `memfd_create(MFD_CLOEXEC)`, the minimum argument to `F_DUPFD_CLOEXEC`,

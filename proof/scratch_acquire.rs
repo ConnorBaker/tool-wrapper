@@ -1,6 +1,7 @@
 //! Native scratch requests and their ordinary Linux replies.
 
 use super::*;
+use crate::public_files::{Utf8, descriptor_path};
 use crate::{acquire, prepare};
 
 verus! {
@@ -118,15 +119,12 @@ verus! {
             ensures final(self).root()==old(self).root(), final(self).sample()==r,
                 r matches Some(Ok(key)) ==> key.root@==old(self).root() && prepare::component(key.name@);
     }
-    trait ReadDirectory {
+    trait ReadDirectory:Utf8 {
         type Stream:Stream;
         spec fn request(&self)->(Seq<u8>,Result<(),i32>);
         fn read_dir(&mut self,path:&[u8])->(r:Result<Self::Stream,i32>)
             ensures final(self).request()==(path@,match r {Ok(_)=>Ok(()),Err(e)=>Err(e)}),
                 r matches Ok(stream) ==> stream.root()==path@;
-    }
-    fn unsigned(raw:i32)->(slot:u32) requires raw>=0, ensures slot==raw, {
-        include!(concat!(env!("RUST_SCRATCH"),"/unsigned.rs"))
     }
     struct DirectoryEntries<S> {entries:S,directory:Vec<u8>}
     fn entries<K:ReadDirectory,F:Slot>(io:&mut K,dir:&F)->(r:Result<DirectoryEntries<K::Stream>,i32>)

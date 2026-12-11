@@ -2,7 +2,11 @@
 
 use crate::artifact_exact_write::{Error as WriteError, pwrite::Scoped};
 use crate::bounds;
+use crate::bounds::IncludeField;
 use crate::load::{self, FileError, Grammar, Loaded};
+use crate::model::Address;
+use crate::observations::{self, History, Reply};
+use crate::option::Group;
 use crate::quoting::{
     double_quoted_lines, encoded_lines, gnu_represents, split_gnu, tujob_gnu as lexer, word_bytes,
 };
@@ -77,23 +81,236 @@ fn stage<K:Kernel>(
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/stage.rs"))
 }
 
+fn observe_load<N:Namespace,G:Grammar<Error=Os<N>>>(
+    files:&mut RegularInput<N>, grammar:&mut G, spelling:&[u8], relative:bool, remaining:&mut usize,
+    Ghost(at):Ghost<Address>, history:&mut Ghost<History>,
+) -> (r:Loaded<Os<N>>)
+    requires old(files).events().len() == 0, old(grammar).events().len() == 0,
+    ensures *final(remaining) <= *old(remaining),
+        final(history)@ == old(history)@.push(Reply::Read(at,spelling@, if r is Ok {
+            Some(load::input(final(files).events(),final(grammar).events()))
+        } else { None })),
+        r matches Ok((path,words)) ==> load::child_input(load::input(final(files).events(),final(grammar).events()),
+            relative,spelling@,path@,word_bytes(words@),*old(remaining),*final(remaining)),
+{
+    let r = load(files,grammar,spelling,relative,remaining);
+    let ghost reply = Reply::Read(at,spelling@,if r is Ok { Some(load::input(files.events(),grammar.events())) } else { None });
+    *history = Ghost(history@.push(reply));
+    r
+}
+
+fn observe_stage<K:Kernel>(
+    storage:&mut LinuxDescriptors<K>, files:&mut Owners<Arc<Scoped<K::File>>>,
+    name:&[u8], path:&[u8], words:&[Vec<u8>], accepts:impl Fn(&Vec<u8>)->bool,
+    encode:impl FnOnce(&[Vec<u8>])->Vec<u8>, Ghost(at):Ghost<Address>, Ghost(depth):Ghost<nat>, history:&mut Ghost<History>,
+) -> (r:Result<Vec<u8>,FileError<Option<WriteError>>>)
+    requires encode.requires((words,)),
+        forall|i:int| 0 <= i < words.len() ==> accepts.requires((&(#[trigger] words@[i]),)),
+    ensures final(history)@ == old(history)@.push(match r {
+            Ok(path) => Reply::Stage(observations::owned_stage(at,depth,path@,word_bytes(words@),final(files).0@.last())),
+            Err(_) => Reply::FailedStage(at),
+        }),
+        match r {
+            Ok(path) => exists|encoded:Vec<u8>| #[trigger] encode.ensures((words,),encoded) &&
+                staged::stored(old(files).0@,final(files).0@,encoded@,Ok::<_,WriteError>(path)),
+            Err(error) => error.path@ == path@ && final(files).0@ == old(files).0@,
+        },
+{
+    let r = stage(storage,files,name,path,words,accepts,encode);
+    let ghost returned = r;
+    let ghost reply = match returned {
+        Ok(path) => Reply::Stage(observations::owned_stage(at,depth,path@,word_bytes(words@),files.0@.last())),
+        Err(_) => Reply::FailedStage(at),
+    };
+    *history = Ghost(history@.push(reply));
+    r
+}
+
+enum GrammarError<E> { Syntax(E), InvalidGroup, Nul, Depth, InvalidSpan, InvalidPath }
+
+type Contextual<E> = (Option<Vec<u8>>,GrammarError<E>);
+
+spec fn spelling(source:Option<&[u8]>) -> Option<Seq<u8>> {
+    match source { Some(path) => Some(path@), None => None }
+}
+
+spec fn location(source:Option<Vec<u8>>) -> Option<Seq<u8>> {
+    match source { Some(path) => Some(path@), None => None }
+}
+
+fn contextual<E>(source:Option<&[u8]>, error:GrammarError<E>) -> (r:Contextual<E>)
+    ensures location(r.0) == spelling(source), r.1 == error,
+{
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/frame_error.rs"))
+}
+
+trait Classifier<'a,W,E> {
+    spec fn examined(&self) -> Seq<(Seq<Vec<u8>>,Option<Seq<u8>>,Result<Group<'a,W>,E>)>;
+    fn next(&mut self,words:&'a [Vec<u8>],source:Option<&'a [u8]>) -> (r:Result<Group<'a,W>,E>)
+        ensures final(self).examined() == old(self).examined().push((words@,spelling(source),r));
+}
+
+fn group<'a,W,E,C:Classifier<'a,W,E>>(scanner:&mut C, words:&'a[Vec<u8>], source:Option<&'a[u8]>, index:usize)
+    -> (r:Result<(usize,Group<'a,W>),Contextual<E>>)
+    requires index < words.len(),
+    ensures {
+        let call = final(scanner).examined().last();
+        &&& final(scanner).examined() == old(scanner).examined().push((words@.skip(index as int),spelling(source),call.2))
+        &&& match call.2 {
+            Err(e) => r matches Err((p,GrammarError::Syntax(cause))) && location(p) == spelling(source) && cause == e,
+            Ok(group) if 0 < group.words && index as int + group.words <= words.len() =>
+                r matches Ok((next,actual)) && actual == group && next as int == index as int + group.words,
+            Ok(_) => r == Err((None,GrammarError::InvalidGroup)),
+        }
+    },
+{
+    let with_context = |e:E| -> (r:Contextual<E>) ensures location(r.0) == spelling(source), r.1 == GrammarError::Syntax(e),
+    { contextual(source,GrammarError::Syntax(e)) };
+    let invalid_group = || -> (r:Contextual<E>) ensures r == (None,GrammarError::InvalidGroup), {
+        (None,GrammarError::InvalidGroup)
+    };
+    let tail = &words[index..];
+    proof { assert(tail@ =~= words@.skip(index as int)); }
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/group.rs"))
+}
+
+fn observe_group<'a,W,E,C:Classifier<'a,W,E>>(scanner:&mut C, words:&'a[Vec<u8>], source:Option<&'a[u8]>, index:usize,
+    Ghost(at):Ghost<Address>, history:&mut Ghost<History>) -> (r:Result<(usize,Group<'a,W>),Contextual<E>>)
+    requires index < words.len(),
+    ensures final(history)@ == old(history)@.push(replay::group_reply(at,index as int,r)),
+        r matches Ok((next,group)) ==> index < next <= words.len() && next == index + group.words,
+{
+    let r = group(scanner,words,source,index);
+    *history = Ghost(history@.push(replay::group_reply(at,index as int,r)));
+    r
+}
+
+trait Validator<E> {
+    spec fn checked(&self) -> Seq<(Seq<u8>,Result<(),E>)>;
+    fn check(&mut self,word:&[u8]) -> (r:Result<(),E>)
+        ensures final(self).checked() == old(self).checked().push((word@,r));
+}
+
+fn validate<E,V:Validator<E>>(validator:&mut V, source:Option<&[u8]>, word:&[u8]) -> (r:Result<(),Contextual<E>>)
+    ensures if word@.contains(0) {
+        final(validator).checked() == old(validator).checked() && (r matches Err((p,GrammarError::Nul)) && location(p) == spelling(source))
+    } else {
+        let answer = final(validator).checked().last().1;
+        final(validator).checked() == old(validator).checked().push((word@,answer)) && match answer {
+            Ok(()) => r == Ok(()),
+            Err(e) => r matches Err((p,GrammarError::Syntax(error))) && error == e && location(p) == spelling(source),
+        }
+    },
+{
+    let with_context = |e:E| -> (r:Contextual<E>) ensures location(r.0) == spelling(source), r.1 == GrammarError::Syntax(e),
+    { contextual(source,GrammarError::Syntax(e)) };
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/validate.rs"))
+}
+
+fn observe_apply<T,W,E,F:FnMut(W,&mut Owners<T>)->Result<ControlFlow<(),Option<Vec<u8>>>,E>>(
+    files:&mut Owners<T>, word:W, edit:&mut F, Ghost(at):Ghost<Address>, index:usize, Ghost(view):Ghost<load::Argv>, history:&mut Ghost<History>,
+) -> (r:Result<Option<Vec<u8>>,replay::Failure<E>>)
+    requires forall|call:&mut F, scope:&mut Owners<T>| *call == *old(edit) && scope.0@.len() == 0 ==>
+        #[trigger] call.requires((word,scope)),
+    ensures final(history)@ == old(history)@.push(replay::word_reply(at,index as int,view,r)),
+        exists|proposed:Seq<T>,decision:Result<ControlFlow<(),Option<Vec<u8>>>,E>|
+            #[trigger] replay::callback_observed(*old(edit),*final(edit),word,proposed,decision) &&
+            r == replay::callback_outcome(decision) && final(files).0@ == if r matches Ok(Some(_)) {
+                old(files).0@ + proposed
+            } else { old(files).0@ },
+{
+    let r = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/apply.rs"));
+    *history = Ghost(history@.push(replay::word_reply(at,index as int,view,r)));
+    r
+}
+
+trait FieldScanner<E> {
+    spec fn scanned(&self) -> Seq<(Seq<u8>,Option<u8>,usize,Result<Option<IncludeField>,E>)>;
+    fn next(&mut self,input:&[u8],separator:Option<u8>,cursor:usize) -> (r:Result<Option<IncludeField>,E>)
+        ensures final(self).scanned() == old(self).scanned().push((input@,separator,cursor,r));
+}
+
+fn next_file<E,S:FieldScanner<E>>(scanner:&mut S,source:Option<&[u8]>,input:&[u8],separator:Option<u8>,cursor:usize,
+    Ghost(at):Ghost<Address>, group:usize, history:&mut Ghost<History>) -> (r:Result<Option<IncludeField>,Contextual<E>>)
+    ensures {
+        let answer = final(scanner).scanned().last().3;
+        &&& final(scanner).scanned() == old(scanner).scanned().push((input@,separator,cursor,answer))
+        &&& final(history)@ == old(history)@.push(Reply::Field(at,group as int,cursor as int,
+            match answer { Ok(f) => Ok(f), Err(_) => Err(()) }))
+        &&& match answer {
+            Ok(field) => r == Ok(field),
+            Err(e) => r matches Err((path,GrammarError::Syntax(cause))) && location(path) == spelling(source) && cause == e,
+        }
+    },
+{
+    let with_context = |e:E| -> (r:Contextual<E>) ensures location(r.0) == spelling(source), r.1 == GrammarError::Syntax(e),
+    { contextual(source,GrammarError::Syntax(e)) };
+    let r = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/next_file.rs"));
+    let ghost returned = r;
+    let ghost answer = match returned { Ok(field) => Ok(field), Err(_) => Err(()) };
+    *history = Ghost(history@.push(Reply::Field(at,group as int,cursor as int,answer)));
+    r
+}
+
+trait FieldEncoder {
+    spec fn encoded(&self) -> Seq<(Seq<u8>,Option<u8>,Option<Seq<u8>>)>;
+    fn encode(&mut self,path:Vec<u8>,separator:Option<u8>) -> (r:Option<Vec<u8>>)
+        ensures final(self).encoded() == old(self).encoded().push((path@,separator,spelling_vec(r)));
+}
+
+spec fn spelling_vec(value:Option<Vec<u8>>) -> Option<Seq<u8>> {
+    match value { Some(path) => Some(path@), None => None }
+}
+
+fn encode_file<S:FieldEncoder>(encoder:&mut S,path:Vec<u8>,separator:Option<u8>,Ghost(at):Ghost<Address>,
+    group:usize, start:usize, history:&mut Ghost<History>) -> (r:Option<Vec<u8>>)
+    ensures final(encoder).encoded() == old(encoder).encoded().push((path@,separator,spelling_vec(r))),
+        final(history)@ == old(history)@.push(Reply::Encode(at,group as int,start as int,path@,spelling_vec(r))),
+{
+    let ghost operand = path@;
+    let r = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/encode_file.rs"));
+    *history = Ghost(history@.push(Reply::Encode(at,group as int,start as int,operand,spelling_vec(r))));
+    r
+}
+
+fn base<'a>(source:Option<&'a [u8]>,relative:bool,parent:impl Fn(&'a [u8])->Option<&'a [u8]>) -> (r:Option<&'a [u8]>)
+    requires forall|path:&[u8]| relative && source == Some(path) ==> #[trigger] parent.requires((path,)),
+    ensures match source {
+        Some(path) if relative => parent.ensures((path,),r),
+        _ => r is None,
+    },
+{
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/base.rs"))
+}
+
+fn reject(reason: replay::Rejection<'_, Option<&[u8]>>) -> (r:Contextual<()>)
+    ensures match reason {
+        replay::Rejection::Depth(path) => location(r.0) == Some(path@) && r.1 == GrammarError::Depth,
+        replay::Rejection::InvalidPath => r == (None,GrammarError::InvalidPath),
+        replay::Rejection::InvalidSpan(source) => location(r.0) == spelling(*source) && r.1 == GrammarError::InvalidSpan,
+        replay::Rejection::InvalidFrame(source) => location(r.0) == spelling(*source) && r.1 == GrammarError::InvalidPath,
+    },
+{
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/reject.rs"))
+}
+
 type Prepared<F> = (Vec<Vec<u8>>,Owners<Arc<F>>);
 type Outcome<F,E> = Result<ControlFlow<(),Option<Prepared<F>>>,E>;
 
 spec fn root<I:Session<F,E>,F,E>(args:Seq<Vec<u8>>, walker:I, frame:&F, bytes:usize, mode:bool) -> bool {
     let progress = walker.progress();
     &&& I::source_path(frame) is None
-    &&& I::argv(frame) == word_bytes(args) && I::argv(frame) == I::plan(frame).source().argv
-    &&& I::plan(frame).replay == mode
+    &&& I::address(frame) == Seq::empty() && I::input(frame) is None && I::base_path(frame) is None
+    &&& I::argv(frame) == word_bytes(args)
+    &&& I::replay_mode(frame) == mode
     &&& progress.bytes_left == bytes && progress.fault is None
-    &&& progress.visits.len() == 0 && progress.owners.len() == 0
-    &&& progress.registrations == Set::empty()
+    &&& progress.history == Seq::empty() && progress.owners.len() == 0
 }
 
 fn walk<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize, mode:bool)
     -> (r:Outcome<I::File,E>)
     requires root(args@,walker,&frame,bytes,mode),
-    ensures exists|after:I| #[trigger] replay::returned(I::plan(&frame),depth as nat,walker,after,r),
+    ensures exists|after:I| #[trigger] replay::returned(&frame,walker,after,r),
 {
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/walk.rs"))
 }
@@ -102,7 +319,7 @@ fn visit_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8,
     -> (r:Result<ControlFlow<()>,E>)
     requires root(args@,walker,&frame,bytes,false),
     ensures exists|after:I, output:Outcome<I::File,E>|
-        #[trigger] replay::returned(I::plan(&frame),depth as nat,walker,after,output) && r == match output {
+        #[trigger] replay::returned(&frame,walker,after,output) && r == match output {
             Ok(ControlFlow::Break(())) => Ok(ControlFlow::Break(())),
             Ok(ControlFlow::Continue(_)) => Ok(ControlFlow::Continue(())),
             Err(error) => Err(error),
@@ -115,7 +332,7 @@ fn rewrite_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u
     -> (r:Result<Option<Prepared<I::File>>,E>)
     requires root(args@,walker,&frame,bytes,true),
     ensures exists|after:I, output:Outcome<I::File,E>|
-        #[trigger] replay::returned(I::plan(&frame),depth as nat,walker,after,output) && r == match output {
+        #[trigger] replay::returned(&frame,walker,after,output) && r == match output {
             Ok(ControlFlow::Break(())) => Ok(None),
             Ok(ControlFlow::Continue(value)) => Ok(value),
             Err(error) => Err(error),

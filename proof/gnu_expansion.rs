@@ -1,7 +1,7 @@
 //! Correspondence of a completed GNU traversal with Nixpkgs' recursive expander.
 //! File observations are per occurrence, so reopening the same spelling may yield new bytes.
 use super::{Address, Event, Observation, Plan, Role, Trace, Words};
-use crate::{load, paths, quoting::tujob_gnu as lexer, replay};
+use crate::{load, observations as obs, paths, quoting::tujob_gnu as lexer, replay};
 use vstd::prelude::*;
 
 verus! {
@@ -23,7 +23,7 @@ verus! {
             let role = match g.kind {
                 crate::option::Kind::Word(w) => Role::Word(Observation { word: seq![w@], replacement }),
                 crate::option::Kind::Files { paths, separator } => Role::Files(
-                    paths::List { input: paths@, separator, field: |_| Ok(None), encode: |_| None }),
+                    paths::List { input: paths@, separator, field: |_| Ok(None), encode: |_,_| None }),
             };
             assert(g.words == 1 && classified(argv@[0]@, role));
         }
@@ -173,34 +173,23 @@ verus! {
         }
     }
 
-    // Invoke the production driver. A successful callback sequence projects to
-    // the vendor's words for matching successful opens. An error or break may
-    // stop earlier, after a prefix of the same words.
-    fn walk<F, I: replay::Traversal<F>>(io: &mut I, frame: &mut F, depth: u8, Ghost(files): Ghost<Files>)
-        -> (r: Result<bool, I::Error>)
-        requires old(io).progress().fault is None, I::argv(old(frame)) == I::plan(old(frame)).source().argv,
-            matches_gnu(I::plan(old(frame)),files,depth as nat,0),
-        ensures vendor(files, I::plan(old(frame)).address, I::argv(old(frame)), depth as nat, 0)
-            matches Some(expected) && {
-                let added = arguments(final(io).progress().visits.skip(old(io).progress().visits.len() as int));
-                replay::prefix(added, expected) && (r is Ok ==> expected == added)
-            },
+    // Apply the independent vendor induction to the per-occurrence observations.
+    // The alignment premise connects the chronological native event projection
+    // to this grammar-specific reference, including a strict prefix on failure.
+    proof fn compare_observed(log:obs::History,reference:Plan,depth:nat,files:Files,returning:bool)
+        requires matches_gnu(reference,files,depth,0),
+            if returning { obs::effects(log) == reference.remaining(depth,0).expansion.trace }
+            else { replay::prefix(obs::effects(log),reference.remaining(depth,0).expansion.trace) },
+        ensures vendor(files,reference.address,reference.source().argv,depth,0) matches Some(expected) && {
+            let observed = arguments(obs::effects(log));
+            replay::prefix(observed,expected) && (returning ==> expected == observed)
+        },
     {
-        let ghost p = I::plan(frame);
-        let ghost before = io.progress().visits;
-        let r = replay::walk(io,frame,depth);
-        proof {
-            expansion(p, files, depth as nat, 0);
-            let added = io.progress().visits.skip(before.len() as int);
-            let trace = p.remaining(depth as nat, 0).expansion.trace;
-            assert forall|i: int| 0 <= i < added.len() implies #[trigger] added[i] == trace[i] by {
-                let index = before.len() + i;
-                assert(io.progress().visits[index] == (before + trace)[index]);
-            }
-            assert(added + trace.skip(added.len() as int) =~= trace);
-            arguments_join(added,trace.skip(added.len() as int));
-            if r is Ok { assert(added =~= trace); }
-        }
-        r
+        let trace = reference.remaining(depth,0).expansion.trace;
+        let actual = obs::effects(log);
+        expansion(reference,files,depth,0);
+        assert(actual + trace.skip(actual.len() as int) =~= trace);
+        arguments_join(actual,trace.skip(actual.len() as int));
     }
+
 }
