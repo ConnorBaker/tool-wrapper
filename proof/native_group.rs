@@ -286,7 +286,12 @@ fn probe_terminal<K: Observed>(
         final(io).history().last().0 == tty_ioc(old(io).target(),stream_fd(stream)),
         r == (positive_group(final(io).history().last().1) is Some),
 )]
-fn probe_stream<K: Observed>(io: &mut K, stream: Stream, before: Ghost<K>, closed: Ghost<K>) -> bool {
+fn probe_stream<K: Observed>(
+    io: &mut K,
+    stream: Stream,
+    before: Ghost<K>,
+    closed: Ghost<K>,
+) -> bool {
     proof_decl! { let ghost released = *io; }
     let result = include!(concat!(env!("NATIVE_GROUP"), "/observe-stream.rs"));
     proof! {
