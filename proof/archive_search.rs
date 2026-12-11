@@ -1,6 +1,11 @@
-//! First match in the locked memchr two-needle vector search.
+//! First match in the locked memchr two-needle search.
 
+use vstd::bytes::{
+    lemma_auto_spec_u64_to_from_le_bytes, spec_u64_to_le_bytes as bytes, spec_u64_to_le_bytes_open,
+    spec_u64_to_le_bytes_to_open, u64_from_le_bytes,
+};
 use vstd::prelude::*;
+use vstd::slice::slice_subrange;
 
 verus! {
 
@@ -141,8 +146,15 @@ fn two_vectors<V:Vector>(s:&[u8], low:usize, width:usize, n1:u8, n2:u8) -> (r:Op
 pub(super) fn scalar(s:&[u8], n1:u8, n2:u8) -> (r:Option<usize>)
     ensures first(s@,0,s.len() as int,n1,n2,r),
 {
+    scalar_from(s,0,n1,n2)
+}
+
+fn scalar_from(s:&[u8], start:usize, n1:u8, n2:u8) -> (r:Option<usize>)
+    requires start <= s.len(), clear(s@,0,start as int,n1,n2),
+    ensures first(s@,0,s.len() as int,n1,n2,r),
+{
     let end = s.len();
-    let mut ptr = 0;
+    let mut ptr = start;
     while ptr < end
         invariant end == s.len(), ptr <= end, clear(s@,0,ptr as int,n1,n2),
         decreases end-ptr,
@@ -178,6 +190,128 @@ fn two<V:Vector>(s:&[u8], low:usize, width:usize, n1:u8, n2:u8) -> (r:Option<usi
     let r = if s.len() < width { scalar(s,n1,n2) } else { two_vectors::<V>(s,low,width,n1,n2) };
     proof { domain_result(s@,n1,n2,r); }
     r
+}
+
+
+// The portable SWAR path reads one native word and uses a scalar
+// confirmation to find its first candidate, so only membership matters.
+const WIDTH:usize = 8;
+
+fn splat(b:u8) -> (r:u64)
+    ensures r as int == b as int * 0x0101010101010101,
+{
+    include!(concat!(env!("MEMCHR_SEARCH"),"/swar_splat.rs"))
+}
+
+spec fn lane(x:u64,i:u8) -> u8 {
+    ((x >> (8 * i as u64) as u64) & 255) as u8
+}
+
+spec fn no_zero(x:u64) -> bool {
+    (x & 255) as u8 != 0 && ((x >> 8u64) & 255) as u8 != 0 && ((x >> 16u64) & 255) as u8 != 0 && ((x >> 24u64) & 255) as u8 != 0
+        && ((x >> 32u64) & 255) as u8 != 0 && ((x >> 40u64) & 255) as u8 != 0
+        && ((x >> 48u64) & 255) as u8 != 0 && ((x >> 56u64) & 255) as u8 != 0
+}
+
+fn has_zero_byte(x:u64) -> (r:bool)
+    ensures r == bytes(x).contains(0),
+{
+    let r = include!(concat!(env!("MEMCHR_SEARCH"),"/swar_zero.rs"));
+    proof {
+        let y = (((x as int - 0x0101010101010101) + 0x10000000000000000) % 0x10000000000000000) as u64;
+        assert(r == ((y & !x & 0x8080808080808080) != 0));
+        assert(r == !no_zero(x)) by(bit_vector)
+            requires y == (((x as int - 0x0101010101010101) + 0x10000000000000000) % 0x10000000000000000) as u64
+                && r == ((y & !x & 0x8080808080808080) != 0);
+        spec_u64_to_le_bytes_to_open(x);
+        let b = spec_u64_to_le_bytes_open(x);
+        assert(no_zero(x) == !b.contains(0));
+    }
+    r
+}
+
+proof fn bytes_lane(x:u64,i:u8)
+    requires i < 8,
+    ensures bytes(x)[i as int] == lane(x,i),
+{
+    spec_u64_to_le_bytes_to_open(x);
+    assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5 || i == 6 || i == 7);
+    assert(lane(x,0) == (x & 255) as u8) by(bit_vector);
+}
+
+proof fn xor_membership(chunk:u64,v:u64,b:u8)
+    requires v as int == b as int * 0x0101010101010101,
+    ensures bytes(v ^ chunk).contains(0) == bytes(chunk).contains(b),
+{
+    lemma_auto_spec_u64_to_from_le_bytes();
+    let x = v ^ chunk;
+    assert forall|i:int| 0 <= i < 8 implies
+        (#[trigger] bytes(x)[i] == 0) == (#[trigger] bytes(chunk)[i] == b) by {
+        bytes_lane(x,i as u8);
+        bytes_lane(chunk,i as u8);
+        let j = i as u8;
+        assert(lane(v ^ chunk,j) == lane(chunk,j) ^ b) by(bit_vector)
+            requires j < 8 && v == ((b as u64) * 0x0101010101010101u64) as u64;
+        let byte = lane(chunk,j);
+        assert((byte ^ b == 0) == (byte == b)) by(bit_vector);
+    };
+    if bytes(x).contains(0) {
+        let i = choose|i:int| 0 <= i < 8 && bytes(x)[i] == 0;
+        assert(bytes(chunk)[i] == b);
+    }
+    if bytes(chunk).contains(b) {
+        let i = choose|i:int| 0 <= i < 8 && bytes(chunk)[i] == b;
+        assert(bytes(x)[i] == 0);
+    }
+}
+
+fn either(chunk:u64,n1:u8,n2:u8) -> (r:bool)
+    ensures r == (bytes(chunk).contains(n1) || bytes(chunk).contains(n2)),
+{
+    let (v1,v2) = include!(concat!(env!("MEMCHR_SEARCH"),"/swar_needles.rs"));
+    let r = include!(concat!(env!("MEMCHR_SEARCH"),"/swar_either.rs"));
+    proof { xor_membership(chunk,v1,n1); xor_membership(chunk,v2,n2); }
+    r
+}
+
+fn word(s:&[u8], at:usize, low:usize, aligned:bool) -> (r:u64)
+    requires at as int + WIDTH <= s.len(),
+        aligned ==> (at as int + low) % (WIDTH as int) == 0,
+    ensures bytes(r) == s@.subrange(at as int,at+WIDTH),
+{
+    let window = slice_subrange(s,at,at+WIDTH);
+    let r = u64_from_le_bytes(window);
+    proof { lemma_auto_spec_u64_to_from_le_bytes(); }
+    r
+}
+
+proof fn clear_word(s:Seq<u8>, at:int, a:u8, b:u8)
+    requires 0 <= at, at + WIDTH <= s.len(),
+        !s.subrange(at,at+WIDTH).contains(a), !s.subrange(at,at+WIDTH).contains(b),
+    ensures clear(s,at,at+WIDTH,a,b),
+{
+    assert forall|i:int| at <= i < at+WIDTH implies !(#[trigger] hit(s,i,a,b)) by {
+        assert(s.subrange(at,at+WIDTH)[i-at] == s[i]);
+    };
+}
+
+// low is the residue of the starting address modulo the word width.
+fn portable(s:&[u8], low:usize, n1:u8, n2:u8) -> (r:Option<usize>)
+    requires low < WIDTH,
+    ensures first(s@,0,s.len() as int,n1,n2,r),
+{
+    let end = s.len();
+    include!(concat!(env!("MEMCHR_SEARCH"),"/swar_head.rs"));
+    let mut cur = include!(concat!(env!("MEMCHR_SEARCH"),"/swar_align.rs"));
+    proof { assert(clear(s@,0,cur as int,n1,n2)); }
+    while include!(concat!(env!("MEMCHR_SEARCH"),"/swar_has_word.rs"))
+        invariant cur <= end, end == s.len(), WIDTH <= end, low < WIDTH,
+            (low as int + cur) % (WIDTH as int) == 0, clear(s@,0,cur as int,n1,n2),
+        decreases end-cur,
+    {
+        include!(concat!(env!("MEMCHR_SEARCH"),"/swar_step.rs"));
+    }
+    include!(concat!(env!("MEMCHR_SEARCH"),"/swar_tail.rs"))
 }
 
 }

@@ -739,19 +739,7 @@ impl supervision::DirectChild for LinuxChild {
     }
 
     fn suspend(&mut self, signal: i32) -> io::Result<()> {
-        signals::suspend(&mut LinuxStop::new(signal)).map_err(|failure| {
-            let errno = match failure {
-                signals::StopFailure::Operation(e) => e,
-                signals::StopFailure::Disposition { earlier, restore } => {
-                    self.unrestored_stop = Some(UnrestoredStop {
-                        signal,
-                        error: io::Error::from_raw_os_error(restore),
-                    });
-                    earlier.unwrap_or(restore)
-                }
-            };
-            io::Error::from_raw_os_error(errno)
-        })
+        suspend_linux(signal, &mut self.unrestored_stop)
     }
 
     fn forward(&mut self, target: supervision::Target, delivery: Delivery<Signal>) {
@@ -800,6 +788,25 @@ fn receive_signal(watched: &libc::sigset_t) -> io::Result<wake::Notice<Delivery<
     // SAFETY: A successful sigwaitinfo initialized the receipt.
     let from_kernel = unsafe { info.assume_init_ref().si_code } == libc::SI_KERNEL;
     Ok(WATCHED.classify(number, signal, from_kernel))
+}
+
+fn suspend_linux(
+    signal: i32,
+    unrestored_stop: &mut Option<UnrestoredStop<io::Error>>,
+) -> io::Result<()> {
+    signals::suspend(&mut LinuxStop::new(signal)).map_err(|failure| {
+        let errno = match failure {
+            signals::StopFailure::Operation(e) => e,
+            signals::StopFailure::Disposition { earlier, restore } => {
+                *unrestored_stop = Some(UnrestoredStop {
+                    signal,
+                    error: io::Error::from_raw_os_error(restore),
+                });
+                earlier.unwrap_or(restore)
+            }
+        };
+        io::Error::from_raw_os_error(errno)
+    })
 }
 
 struct LinuxStop {
@@ -902,6 +909,11 @@ impl completion::ExitIo for LinuxExit {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+#[doc(hidden)]
+#[path = "../proof/signal_stop.rs"]
+pub mod signal_stop_proof;
 
 #[cfg(kani)]
 #[doc(hidden)]

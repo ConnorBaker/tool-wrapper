@@ -1,4 +1,4 @@
-/* Isolated model for one returning setup and restoration on one thread.
+/* Isolated model for one returning signal restoration or job-control stop.
  * A symbolic byte position compares complete opaque sets without relying on
  * their bit layout. Struct padding is outside the sigaction field contract. */
 #include <signal.h>
@@ -8,6 +8,9 @@ static const uint16_t *errors;
 static size_t index_byte;
 static unsigned calls;
 static unsigned char watched_byte, empty_byte, saved_mask_byte, handlers;
+static int stop_signal;
+static sigset_t *stop_empty;
+static unsigned char stop_byte;
 static struct sigaction saved_action;
 static int thread_errno, pending_errno;
 
@@ -28,6 +31,15 @@ size_t setup_script(sigset_t *watched, const uint16_t *outcomes, size_t set_size
     handlers = choices;
     fill(watched);
     watched_byte = observed(watched);
+    return sizeof(struct sigaction);
+}
+
+size_t stop_script(const uint16_t *outcomes, size_t set_size, size_t witness, unsigned char choices, int signal) {
+    __CPROVER_assert(set_size == sizeof(sigset_t), "use the target signal set size");
+    errors = outcomes;
+    index_byte = witness;
+    handlers = choices;
+    stop_signal = signal;
     return sizeof(struct sigaction);
 }
 
@@ -57,7 +69,38 @@ unsigned setup_calls(void) {
     return calls;
 }
 
+static unsigned reblock_step(void) { return errors[1] ? 5 : 6; }
+
+int raise(int sig) {
+    expect(4);
+    __CPROVER_assert(stop_signal && sig == stop_signal && !errors[0],
+                     "raise the selected stop signal after installing the default action");
+    return result(1);
+}
+
+int sigaddset(sigset_t *set, int sig) {
+    expect(1);
+    __CPROVER_assert(stop_signal && sig == stop_signal && set == stop_empty,
+                     "add only the selected stop signal to the empty set");
+    __CPROVER_assert(observed(set) == stop_byte, "use the result of sigemptyset");
+    fill(set);
+    stop_byte = observed(set);
+    return 0;
+}
+
 int sigprocmask(int how, const sigset_t *set, sigset_t *old) {
+    if (stop_signal) {
+        __CPROVER_assert(!old && observed(set) == stop_byte && !errors[0],
+                         "use only the selected stop mask after installation");
+        if (how == SIG_UNBLOCK) {
+            expect(5);
+            __CPROVER_assert(!errors[1], "unblock only after a successful raise");
+            return result(2);
+        }
+        expect(reblock_step());
+        __CPROVER_assert(how == SIG_BLOCK, "attempt to reblock even after a failure");
+        return result(3);
+    }
     if (calls == 0) {
         expect(0);
         __CPROVER_assert(how == SIG_BLOCK && old && set != old, "block using disjoint input and saved-mask storage");
@@ -73,6 +116,19 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *old) {
 }
 
 int sigemptyset(sigset_t *set) {
+    if (stop_signal) {
+        if (calls == 0) {
+            expect(0);
+            stop_empty = set;
+            fill(set);
+            stop_byte = observed(set);
+            return 0;
+        }
+        expect(2);
+        fill(set);
+        empty_byte = observed(set);
+        return 0;
+    }
     expect(1);
     __CPROVER_assert(!errors[0], "prepare the default action only after blocking");
     fill(set);
@@ -85,12 +141,14 @@ static void info_handler(int sig, siginfo_t *info, void *context) { (void)sig; (
 static void restorer(void) {}
 
 int sigaction(int sig, const struct sigaction *action, struct sigaction *old) {
-    __CPROVER_assert(sig == SIGCHLD, "target SIGCHLD");
-    if (calls == 2) {
-        expect(2);
+    __CPROVER_assert(sig == (stop_signal ? stop_signal : SIGCHLD),
+                     "target the selected stop signal or SIGCHLD");
+    unsigned install_step = stop_signal ? 3 : 2;
+    if (calls == install_step) {
+        expect(install_step);
         __CPROVER_assert(old && old != action, "supply separate saved-action storage");
         __CPROVER_assert(action->sa_handler == SIG_DFL && !action->sa_flags && !action->sa_restorer,
-                         "install the default child disposition and zero flags");
+                         "install the default disposition and zero flags");
         __CPROVER_assert(observed(&action->sa_mask) == empty_byte, "install the empty action mask");
         int flags;
         __CPROVER_havoc_object(&flags);
@@ -105,10 +163,11 @@ int sigaction(int sig, const struct sigaction *action, struct sigaction *old) {
         }
         saved_action.sa_restorer = (handlers & 4) ? restorer : 0;
         *old = saved_action;
-        return result(1);
+        return result(stop_signal ? 0 : 1);
     }
-    expect(3);
-    __CPROVER_assert(!errors[1] && !old, "restore the action only after successful setup");
+    expect(stop_signal ? reblock_step() + 1 : 3);
+    __CPROVER_assert(!errors[stop_signal ? 0 : 1] && !old,
+                     "restore the action only after successful installation");
     if ((handlers & 3) >= 2 && (saved_action.sa_flags & SA_SIGINFO))
         __CPROVER_assert(action->sa_sigaction == saved_action.sa_sigaction, "restore the saved SA_SIGINFO handler");
     else
@@ -116,5 +175,5 @@ int sigaction(int sig, const struct sigaction *action, struct sigaction *old) {
     __CPROVER_assert(action->sa_flags == saved_action.sa_flags && action->sa_restorer == saved_action.sa_restorer,
                      "restore the saved flags and restorer");
     __CPROVER_assert(observed(&action->sa_mask) == observed(&saved_action.sa_mask), "restore the saved action mask");
-    return result(2);
+    return result(stop_signal ? 4 : 2);
 }

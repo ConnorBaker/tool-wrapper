@@ -1,6 +1,10 @@
 //! Stage inputs for child commands and inspect files for byte-preserving edits.
 
 mod direct;
+#[cfg(kani)]
+#[doc(hidden)]
+#[path = "../proof/direct_close.rs"]
+pub mod direct_close_proof;
 pub use direct::{DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntry};
 mod hook;
 pub(crate) mod inheritance;

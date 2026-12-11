@@ -37,4 +37,33 @@ runCommand "memchr-2.8.3-search" { } ''
   sed -i '/let or3 = or1.or(or2);/a\        proof! { pair_defines_hit(or3.lanes(),s@,cur as int,width as int,n1,n2); }' "$out/two_pair.rs"
   sed -i '/let mask = eqa1.movemask().or(eqa2.movemask());/a\        proof! { mask_defines_hit(mask.lanes(),s@,cur as int,cur+width,n1,n2); }' "$out/two_pair.rs"
   sed -i '/let mask = eqb1.movemask().or(eqb2.movemask());/a\        proof! { mask_defines_hit(mask.lanes(),s@,cur+width,cur+2*width,n1,n2); }' "$out/two_pair.rs"
+
+  portable=${vendor}/memchr-2.8.3/src/arch/all/memchr.rs
+  echo "b0b1214aa573ed5d02ae62a77c42c773065566b50274d4096e37817d65ab1594  $portable" | sha256sum --check
+  # Specialize usize words to the pinned 64-bit little-endian targets.
+  # Normalize raw loads to byte windows and constant calls to local calls.
+  sed -n '894p' "$portable" | sed 's/usize/u64/g' > "$out/swar_splat.rs"
+  { echo '{'; sed -n '881,884p' "$portable" | sed \
+    -e 's/const LO: usize/let lo/; s/const HI: usize/let hi/' \
+    -e 's/(LO)/(lo)/; s/\& HI/\& hi/'; echo '}'; } > "$out/swar_zero.rs"
+  { echo '('; sed -n '367,368s/.*: splat(needle\([12]\)),/splat(n\1),/p' "$portable"; echo ')'; } > "$out/swar_needles.rs"
+  sed -n '547p' "$portable" | sed 's/self.v1/v1/; s/self.v2/v2/' > "$out/swar_either.rs"
+  portable_block() {
+    { echo '{'; sed -n "$1" "$portable" | sed \
+      -e '/let confirm/d; /let len/d' \
+      -e 's/start >= end/end == 0/; s/len < USIZE_BYTES/end < WIDTH/' \
+      -e 's/generic::fwd_byte_by_byte(start, end, confirm)/scalar_from(s, 0, n1, n2)/' \
+      -e 's/generic::fwd_byte_by_byte(cur, end, confirm)/scalar_from(s, cur, n1, n2)/' \
+      -e 's/start.cast::<usize>().read_unaligned()/word(s, 0, low, false)/' \
+      -e 's/cur.cast::<usize>().read()/word(s, cur, low, true)/' \
+      -e 's/self.has_needle(chunk)/either(chunk, n1, n2)/' \
+      -e 's/cur.add(USIZE_BYTES)/cur + WIDTH/'; echo '}'; } > "$out/$2.rs"
+  }
+  portable_block '442,456p' swar_head
+  sed -n '464s/.*start.add(USIZE_BYTES - (start.as_usize() \& USIZE_ALIGN));/WIDTH - low/p' "$portable" > "$out/swar_align.rs"
+  sed -n '467s/.*while cur <= end.sub(USIZE_BYTES) {/cur <= end - WIDTH/p' "$portable" > "$out/swar_has_word.rs"
+  portable_block '470,474p' swar_step
+  sed -i '$i\  proof! { clear_word(s@,0,n1,n2); }' "$out/swar_head.rs"
+  sed -i '/cur = cur + WIDTH/i\  proof! { clear_word(s@,cur as int,n1,n2); }' "$out/swar_step.rs"
+  portable_block '476p' swar_tail
 ''

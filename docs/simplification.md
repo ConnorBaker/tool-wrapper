@@ -600,3 +600,59 @@ the same independent syscall and allocation evidence for this library.
 [Aeneas translation](https://arxiv.org/abs/2206.07185)
 · [Aeneas supported subset](https://github.com/AeneasVerif/aeneas#targeted-subset-and-current-limitations)
 · [Lean and Rust integration](https://docs.rs/lean_rust/0.5.0/lean_rust/)
+
+### Aeneas decimal experiment
+
+Aeneas `0a8562f`, Charon `3f69bd9` and Lean 4.36.0 checked independent
+theorems about the unchanged Rust decimal routines at `5e8caea`. Parsing
+terminates for every modeled byte slice and returns its positional base-ten
+value exactly when the input is nonempty, consists of ASCII digits, and
+fits in `u64`. Formatting any `u32` appends one to ten canonical ASCII
+digits and preserves the prefix, provided its length has room for ten more
+bytes in the modeled `usize`. Mutating the generated zero digit to ASCII
+`1` broke the theorem and produced that byte on input zero. The parser
+uses concrete models for range containment, option branching and residual
+conversion. Their correspondence with Rust is an external obligation.
+[Rust and Verus source](../src/decimal.rs)
+· [Pinned Aeneas toolchain](https://github.com/AeneasVerif/aeneas/releases/tag/nightly-2026.12.10-0a8562f)
+
+The handwritten Lean laws and proofs took 236 physical lines, with another
+32 for the three external models. The maintained Verus module takes 100
+physical lines including Rust, and the two statements differ in the bound
+and capacity premise for formatting. The functional extraction enabled a
+proof without changing the shipping Rust. For these routines it increased
+proof material and added toolchain and model obligations, so the maintained
+gate stays with Verus.
+
+### Native ELF and response adapter experiments
+
+Two aarch64 Kani trials ran the pinned `object` program and section table
+methods over one retained file window. The returned table address and length
+had to match the expected subrange without a physical reread. The inputs
+included overlapping intervals, extended counts up to `u32::MAX`, and file
+offsets above `2^63`. The two trials took about seven minutes of verifier time
+on one core. The broader symbolic families remain experiments. The live
+editor composition also needs the allocator and positioned-read contracts.
+[ELF verification boundary](./verification.md#work-status-and-next-steps)
+
+The maintained shared-cache check now uses both pinned table methods. It
+adds eight Rust proof lines and keeps both retained allocations consistent
+with one image. On this host the check took 249 seconds versus 220 seconds
+for the older harness and used about 2.4 times its peak memory. A separate
+draft removed 82 lines by checking ordered reader requests and typed slice
+origins separately. That draft passed Verus and Kani. It relinquishes a
+joint native check over a contiguous image and the extracted generic typed
+`ReadRef` arithmetic proof, so it remains a trial.
+[Shared cache proof](../proof/object_elf.rs) · [Typed reads](../proof/elf_typed_reads.rs)
+
+Three aarch64 Kani probes checked the staging adapter's exact creation flag,
+duplication minimum and returned slots or errors, and the actual standard
+library write loop for two-byte payloads. Regressions in the flag, minimum
+slot and first write offset each failed. These probes modeled the two
+`rustix` calls and the individual positioned writes. The full `Walker::stage`
+probe required a projection of the constant `CStr` label to reach CBMC and
+then exceeded the solver budget. The 166-line harness remains an experiment
+alongside the maintained checks for the storage protocol, positioned ABI,
+and native descriptor behavior.
+[Storage law](../src/files/staged.rs) · [Positioned ABI](../proof/positioned_io.rs)
+· [Native descriptor fixture](../nix/tests/descriptor_effects.py)

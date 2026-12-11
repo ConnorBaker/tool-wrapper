@@ -25,6 +25,9 @@
     "failure at first descriptor", "failure at second descriptor", "uncalled hook dropped",
     "second restore succeeds after first fails"
   ],
+  "direct_close_consumes_one_slot_and_preserves_errno": [
+    "successful release ignores stale errno", "interrupted release without retry", "writeback failure preserves errno"
+  ],
   "files::response_owners::public_rewrite_owners_both": ["both callback owners reach PreparedArgs"],
   "files::response_owners::public_rewrite_owners_break": ["break releases a previously accepted owner"],
   "files::response_owners::public_rewrite_owners_callback_error": ["callback error releases a previously accepted owner"],
@@ -32,6 +35,11 @@
   "files::response_owners::public_rewrite_owners_second": ["only the second owner reaches PreparedArgs"],
   "files::response_owners::public_rewrite_owners_unchanged": ["unchanged rewrite releases tentative owners"],
   "files::response_owners::public_rewrite_owners_validation_error": ["validation error releases accepted owners"],
+  "job_control_stop_matches_linux_abi": [
+    "complete a returning stop", "failed stop install avoids further calls",
+    "failed raise skips unblock", "failed unblock still restores",
+    "reblock error retains distinct failed disposition", "disposition error without an earlier error"
+  ],
   "native_caller_capture_and_restore": [
     "no restore hook required", "all probes retry and all four effects succeed",
     "already closed slot permits later restoration", "failed flag update prevents signal restoration",

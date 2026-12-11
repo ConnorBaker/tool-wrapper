@@ -380,8 +380,13 @@ and leaves the pathname in place. A successful unlink
 removes a name while existing handles can retain the partially edited inode.
 Even a failed read in a whole-file rewrite triggers this cleanup. A successful
 resize followed by a failed write can leave both the new length and a written
-prefix. Linux releases a descriptor on interrupted close, so the wrapper
-treats that outcome as released. [Direct-edit protocol](../src/files/direct.rs)
+prefix. Closing the edited file consumes its descriptor owner and issues one
+close for that slot. Success ignores the saved errno. Failure samples errno
+once. Linux releases an open descriptor even when close reports an error,
+including interruption. The wrapper accepts an interrupted close as a
+completed release and reports every other failure with its original errno.
+A successful release makes no durability claim.
+[Direct-edit protocol](../src/files/direct.rs)
 [Linux unlink](https://man7.org/linux/man-pages/man2/unlink.2.html)
 [Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
 
@@ -474,6 +479,19 @@ restoration. If installation fails, the report retains the mask rollback result.
 During ordinary restoration both independent results survive to the caller.
 The CLI projection selects the first errno after an exact zero child status. The kernel supplies the actual masks and delivery effects.
 [Signal ABI harness](../proof/signal_restore.rs) [C model](../proof/signal_restore.c)
+
+The job-control ABI harness runs the production stop adapter and its report
+conversion for `SIGTSTP`, `SIGTTIN` and `SIGTTOU`. It checks how the adapter
+builds the singleton mask, uses it on both mask changes and restores the
+returned disposition. Every returning install, queue, unblock, reblock and
+restore call has an independent outcome. The first attempted error reaches the
+caller, and a failed disposition restore also retains its own errno and signal.
+The model assumes valid set construction and a target libc that reports failure
+with `-1` and thread-local errno. It describes the calls when control returns
+to the wrapper. Actual signal delivery and resumption are Linux effects.
+[Native stop](../proof/signal_stop.rs) · [C model](../proof/signal_restore.c)
+· [glibc raise](https://codebrowser.dev/glibc/glibc/sysdeps/posix/raise.c.html)
+· [musl raise](https://github.com/ifduyue/musl/blob/v1.2.6/src/signal/raise.c)
 
 Restoration reinstalls the saved mask and disposition when the calls
 succeed. After disposition restoration, the model samples the pending and

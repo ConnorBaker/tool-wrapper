@@ -99,4 +99,10 @@ fn signal_setup_and_restore_match_linux_abi() {
         );
     }
 }
+#[kani::proof]
+#[kani::unwind(6)]
+fn job_control_stop_matches_linux_abi() {
+    tool_wrapper::process::signal_stop_proof::check();
+}
+
 fn main() {}

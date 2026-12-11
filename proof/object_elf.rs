@@ -1091,18 +1091,28 @@ thread_local! {
     static TYPED_FAULT: Cell<Option<(u64, i32)>> = const { Cell::new(None) };
 }
 
+const PROGRAM_AT: u8 = 81;
+
 fn read_typed_metadata(file: &File, at: u64, count: u64) -> io::Result<Vec<u8>> {
     assert!(file.as_raw_fd() == DESCRIPTOR);
-    if count == 64 {
-        assert!(at == 0 && TYPED_HEADER.get().is_null());
-        let bytes = vec![0; 64];
-        TYPED_HEADER.set(bytes.as_ptr());
-        Ok(bytes)
-    } else if count == 252 {
-        assert!(at == 0 && TYPED_WINDOW.get().is_null());
-        let mut bytes = vec![0; 252];
-        bytes[248..].copy_from_slice(b"xyx\0");
-        TYPED_WINDOW.set(bytes.as_ptr());
+    if matches!(count, 64 | 252) {
+        assert_eq!(at, 0);
+        let mut bytes = vec![0; count as usize];
+        bytes[32] = PROGRAM_AT;
+        bytes[40] = 64;
+        bytes[54] = 56;
+        bytes[56..58].copy_from_slice(&u16::MAX.to_le_bytes());
+        bytes[58] = 64;
+        if count == 64 {
+            assert!(TYPED_HEADER.replace(bytes.as_ptr()).is_null());
+        } else {
+            for row in [64, 128] {
+                bytes[row + 32] = 2;
+                bytes[row + 44] = 1;
+            }
+            bytes[248..].copy_from_slice(b"xyx\0");
+            assert!(TYPED_WINDOW.replace(bytes.as_ptr()).is_null());
+        }
         Ok(bytes)
     } else {
         let (expected, errno) = TYPED_FAULT.take().unwrap();
@@ -1115,7 +1125,6 @@ fn read_typed_metadata(file: &File, at: u64, count: u64) -> io::Result<Vec<u8>> 
 #[kani::stub(super::super::read_file, read_typed_metadata)]
 #[kani::unwind(7)]
 fn file_backed_typed_elf_reads_share_a_positioned_cache() {
-    use object::elf::ProgramHeader64;
     let fault_at: u64 = kani::any();
     kani::assume(fault_at >= 252 && fault_at < u64::MAX);
     let errno = kani::any();
@@ -1130,18 +1139,13 @@ fn file_backed_typed_elf_reads_share_a_positioned_cache() {
         file: &file,
         cache: &cache,
     };
-    // The second window overlaps the header and contains the rows and names.
-    // Equal zero-filled rows make pointer displacement observable separately
-    // from byte equality.
+    // Section zero supplies both extended counts. Its bytes overlap both tables,
+    // and identical section rows make address displacement observable.
     let header = data.read_at::<FileHeader64<LittleEndian>>(0).unwrap();
     data.read_bytes_at(0, 252).unwrap();
     let zero = data.read_at::<SectionHeader64<LittleEndian>>(64).unwrap();
-    let rows = data
-        .read_slice_at::<SectionHeader64<LittleEndian>>(64, 2)
-        .unwrap();
-    let programs = data
-        .read_slice_at::<ProgramHeader64<LittleEndian>>(192, 1)
-        .unwrap();
+    let rows = header.section_headers(LittleEndian, data).unwrap();
+    let programs = header.program_headers(LittleEndian, data).unwrap();
     let offset: u8 = kani::any();
     kani::assume(offset < 3);
     let name = data
@@ -1163,7 +1167,11 @@ fn file_backed_typed_elf_reads_share_a_positioned_cache() {
     assert!(std::ptr::from_ref(zero).cast::<u8>() == allocation.wrapping_add(64));
     assert!(rows.len() == 2 && std::ptr::eq(zero, &rows[0]));
     assert!(std::ptr::from_ref(&rows[1]).cast::<u8>() == allocation.wrapping_add(128));
-    assert!(programs.len() == 1 && programs.as_ptr().cast::<u8>() == allocation.wrapping_add(192));
+    assert!(programs.len() == 1);
+    assert_eq!(
+        programs.as_ptr().cast::<u8>(),
+        allocation.wrapping_add(usize::from(PROGRAM_AT))
+    );
     assert!(name.as_ptr() == allocation.wrapping_add(248 + usize::from(offset)));
     assert_eq!(name, &b"xyx"[usize::from(offset)..]);
     kani::cover!(
