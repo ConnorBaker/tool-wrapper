@@ -528,13 +528,14 @@ pub(super) fn reserve_and_build<K,S,M,B,W>(
                     (actor,Err((report,Ghost(Some(receipt@)))))
                 },
             };
+            let ghost provenance = result;
             proof {
                 assert(native::reserved(input@,target,cwd.observations(),stat.history(),before.mkdirs(),Ok(owner)));
                 assert(builder_returned(&before,&returned,owner.staged@,answer is Ok));
                 assert(command.ensures((&owner.staged,),answer));
                 assert(after_builder(owner,target,&returned,&actor,answer,result));
                 assert(prepared_builder(input@,target,cwd,stat,command,&actor,result));
-                if let Ok((view,_)) = result {
+                if let Ok((view,_)) = provenance {
                     assert(staged_for(input@,target,cwd,stat,&actor,view));
                 }
             }
