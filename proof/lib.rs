@@ -73,6 +73,9 @@ mod native_signals;
 mod native_diagnostic;
 
 #[verus_verify]
+mod quoted_path;
+
+#[verus_verify]
 mod diagnostic_exit;
 #[verus_verify]
 mod public_exec;

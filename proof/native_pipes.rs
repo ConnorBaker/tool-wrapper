@@ -792,6 +792,8 @@ proof fn closed_input_frame(table: DescriptorTable, before: DescriptorTable,
     requires exclusive(table,seq![input,out,err]), without(table,slots(seq![input,out,err])) == before,
     ensures exclusive(release(table,input),seq![out,err]),
         without(release(table,input),slots(seq![out,err])) == before,
+        exclusive(release(table,input),seq![None,out,err]),
+        without(release(table,input),slots(seq![None,out,err])) == before,
 {
     let first = seq![input];
     let rest = seq![out,err];
@@ -804,38 +806,10 @@ proof fn closed_input_frame(table: DescriptorTable, before: DescriptorTable,
     }
     assert(without(table,slots(first)) =~= release(table,input));
     survivors(table,first,rest);
-}
-
-// Compose the low placeholders' scope with the returned high owners. The
-// reservation proof accounts for the original table plus precisely its holes.
-spec fn reserved_holes(original: DescriptorTable) -> ISet<u32> {
-    ISet::new(|slot:u32| slot < 3 && !original.contains_key(slot))
-}
-
-proof fn restore_closed_stdio(original: DescriptorTable, prepared: DescriptorTable,
-    after: DescriptorTable, returned: Seq<Option<FileDesc>>,
-)
-    requires guarded(original,prepared), without(prepared,reserved_holes(original)) == original,
-        exclusive(after,returned), without(after,slots(returned)) == prepared,
-    ensures exclusive(without(after,reserved_holes(original)),returned),
-        without(without(after,reserved_holes(original)),slots(returned)) =~= original,
-        forall|slot:u32| slot < 3 ==>
-            #[trigger] without(after,reserved_holes(original)).contains_key(slot) == original.contains_key(slot),
-{
-    let holes = reserved_holes(original);
-    let restored = without(after,holes);
-    assert forall|i:int| 0 <= i < returned.len() implies bound_owner(restored,#[trigger] returned[i]) by {
-        if let Some(fd) = returned[i] { assert(!holes.contains(fd.slot as u32)); }
-    }
-    assert(without(restored,slots(returned)) =~= without(without(after,slots(returned)),holes));
-    assert forall|slot:u32| slot < 3 implies
-        #[trigger] restored.contains_key(slot) == original.contains_key(slot) by {
-        if slots(returned).contains(slot) {
-            let i = choose|i:int| 0 <= i < returned.len() && #[trigger] leaf_set(returned[i]).contains(slot);
-            assert(bound_owner(after,returned[i]));
-            assert(returned[i] matches Some(fd) && fd.slot as u32 == slot);
-        }
-    }
+    let retained = seq![None::<FileDesc>,out,err];
+    assert(forall|i:int| 0 < i < retained.len() ==> #[trigger] retained[i] == rest[i-1]);
+    assert(forall|i:int| 0 <= i < rest.len() ==> #[trigger] rest[i] == retained[i+1]);
+    assert(slots(retained) =~= slots(rest));
 }
 
 proof fn close_frame(table: DescriptorTable, owner: Option<FileDesc>, keep: Option<FileDesc>)
@@ -1150,6 +1124,8 @@ pub(super) fn release_child<K: Linux, M>(
     ensures r is Err ==> final(io).kernel.stdio() == old(io).kernel.stdio(),
         r matches Ok(child) ==> child.watched == *watched && child.unrestored_stop is None &&
         child.pid() > 0 && child.handle.stdin is None &&
+        child.has_peers(final(io).kernel.stdio()) &&
+        child.without_peers(final(io).kernel.stdio()) == old(io).kernel.stdio() &&
         exclusive(final(io).kernel.stdio(),seq![endpoint(child.handle.stdout),endpoint(child.handle.stderr)]) &&
         without(final(io).kernel.stdio(),slots(seq![endpoint(child.handle.stdout),endpoint(child.handle.stderr)])) == old(io).kernel.stdio() &&
         child.output_pipes() == (requested(old(command)).1 || requested(old(command)).2) &&

@@ -454,6 +454,17 @@ and preserve arbitrary Unix names. This is a lexical observation and
 requires no filesystem access. [Store hash](../src/nix_store.rs)
 · [Unix cursor](../proof/path_coordinates.rs)
 
+### Deriving quoted diagnostic paths
+
+A quoted Unix diagnostic path reports the supplied spelling. It starts and
+ends with a double quote. In between it renders each valid Unicode scalar
+with Rust's double-quoted debug escape rules and each malformed byte as
+`\xNN`, using two uppercase hexadecimal digits. Rendering stops at the
+first formatter error. The text already accepted by the destination is a
+prefix of the complete diagnostic path. File-edit, response and scratch
+diagnostics use the same path representation. The nested error retains
+its original formatter and source chain. [Quoted path adapter](../src/files.rs)
+
 ### Deriving command descriptor inheritance
 
 The command selects the descriptors visible to the executed image. A

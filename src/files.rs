@@ -495,6 +495,35 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn quoted_diagnostic_keeps_path_bytes_and_stops_at_formatter_error() {
+        use std::fmt::Write as _;
+
+        struct Limited(Vec<u8>, usize);
+        impl fmt::Write for Limited {
+            fn write_str(&mut self, chunk: &str) -> fmt::Result {
+                let n = (self.1 - self.0.len()).min(chunk.len());
+                self.0.extend_from_slice(&chunk.as_bytes()[..n]);
+                if n == chunk.len() {
+                    Ok(())
+                } else {
+                    Err(fmt::Error)
+                }
+            }
+        }
+
+        let path = Path::new(OsStr::from_bytes(
+            b"\xF0\x9F\xA6\x80/\xff\xe2\x82\0'\"\\\n\t\r",
+        ));
+        let complete = "\"🦀/\\xFF\\xE2\\x82\\0'\\\"\\\\\\n\\t\\r\"";
+        assert_eq!(quoted_path(path).to_string(), complete);
+        for limit in 0..complete.len() {
+            let mut writer = Limited(Vec::new(), limit);
+            assert!(write!(writer, "{}", quoted_path(path)).is_err());
+            assert_eq!(writer.0, complete.as_bytes()[..limit]);
+        }
+    }
+
+    #[test]
     fn reserved_input_shares_its_offset_and_keeps_both_descriptors_close_on_exec() -> io::Result<()>
     {
         let mut inputs = InputFiles::default();
