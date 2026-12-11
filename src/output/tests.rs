@@ -200,6 +200,40 @@ fn competing_publications_honor_the_destination_seen_at_reservation() -> TestRes
 }
 
 #[test]
+fn reservation_preserves_relative_symlink_parent_coordinates() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let parent = root.path().join("outer");
+    fs::create_dir_all(parent.join("inner"))?;
+    symlink("outer/inner", root.path().join("link"))?;
+
+    let cwd = std::env::current_dir()?;
+    let mut relative = PathBuf::new();
+    for _ in cwd.components().skip(1) {
+        relative.push("..");
+    }
+    relative.push(root.path().strip_prefix("/")?);
+    let spelling = relative.join("link//./../artifact");
+    let pending = PendingOutput::new(&spelling)?;
+    assert_eq!(pending.path().file_name(), Some(OsStr::new("artifact")));
+    assert_eq!(
+        pending
+            .path()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .canonicalize()?,
+        parent.canonicalize()?
+    );
+
+    fs::write(pending.path(), b"produced")?;
+    pending.publish(|_| Ok(()))?;
+    assert_eq!(fs::read(parent.join("artifact"))?, b"produced");
+    assert!(!root.path().join("artifact").try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn reservation_owns_a_private_sibling_and_preserves_the_requested_basename() -> TestResult {
     let root = tempfile::tempdir()?;
     for (basename, stem) in [

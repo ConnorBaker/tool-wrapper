@@ -28,6 +28,8 @@ mod musl_startup;
 
 #[verus_verify]
 mod native_reservation;
+#[verus_verify]
+mod path_coordinates;
 
 #[verus_verify]
 mod native_forward;
@@ -59,11 +61,21 @@ mod native_group;
 mod native_pipes;
 
 #[verus_verify]
+mod native_stdio_guard;
+
+#[path = "../src/process/stdio.rs"]
+#[verus_verify]
+mod stdio_guard;
+
+#[verus_verify]
 mod scratch_lease;
 
 #[cfg(pinned_elf)]
 #[verus_verify]
 mod artifact_exact_write;
+#[cfg(pinned_elf)]
+#[verus_verify]
+mod artifact_read;
 #[cfg(pinned_elf)]
 #[verus_verify]
 mod elf_exact_read;

@@ -152,7 +152,7 @@ pub(super) trait Allocator {
 fn alloc_error<T>(_: T) -> (e: Error) ensures e == Error::Allocation { Error::Allocation }
 fn address_error<T>(_: T) -> (e: Error) ensures e == Error::AddressRange { Error::AddressRange }
 
-fn reserve_bytes<A: Allocator>(allocator: &mut A, count: usize) -> (r: Result<Vec<u8>, Error>)
+pub(super) fn reserve_bytes<A: Allocator>(allocator: &mut A, count: usize) -> (r: Result<Vec<u8>, Error>)
     ensures final(allocator).reservations() == old(allocator).reservations().push((
             count, match r { Ok(bytes) => Some(A::Placement::allocation(&bytes)), Err(_) => None },
         )),
@@ -174,6 +174,7 @@ pub(super) open spec fn exact_effect<R:Reader,A:Allocator>(
     let (at,n) = request;
     let error = match result { Ok(_) => None, Err(e) => Some(e) };
     &&& after.image() == before.image()
+    &&& after.descriptor() == before.descriptor()
     &&& after.permitted_calls() == before.permitted_calls()
     &&& final_alloc.permitted_reservations() == initial.permitted_reservations()
     &&& compatible(after,final_alloc)

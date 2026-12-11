@@ -329,10 +329,26 @@ bytes. The pinned `tempfile` implementation retries a directory creation
 only for `AlreadyExists` or `AddrInUse`. A different error preserves its
 cause and the attempted pathname behind the contextual I/O error. Exhaustion
 reports the parent. Drop requests removal of the returned owner's exact
-path and permits failure. Absolute resolution, path decomposition, metadata
-and the effect of attempt and removal are supplied by Rust and Linux.
+path and permits failure. Metadata and the effect of attempt and removal
+are supplied by Linux.
 [Reservation protocol](../src/output/reservation.rs)
 [Filesystem adapter](../src/output.rs) [Native refinement](../proof/native_reservation.rs)
+
+The pinned Unix absolute-path operation reports an empty input before
+requesting cwd. A relative spelling anchors at the returned cwd, and a
+cwd failure retains its original error. The fold discards repeated
+separators and components spelled `.`. It retains every `..` for Linux to
+interpret after following any preceding symlink. Exactly two leading
+slashes stay in the resolved spelling. Linux treats both `/` and `//` as
+the root, so the parent of `//name` is still `/`. Split returns the same
+final name as the caller supplied, including non-UTF-8 bytes. Direct
+editing retains the original spelling it supplies to Linux. The initial
+staged lookup gets the resolved bytes; the final lookup and rename get
+the basename relative to the opened parent. Linux applies its pathname
+length and traversal rules to each actual operand. The proof assumes
+cwd returns an absolute usable spelling and namespace bindings remain
+stable where the publication protocol requires it.
+[Path refinement](../proof/path_coordinates.rs) · [Unix path law](../src/unix_path.rs)
 
 Model a pathname as a binding from a directory entry to a file identity.
 The wrapper uses device and inode to compare the opened staged file with
@@ -535,6 +551,15 @@ the call address, function identity and order for any valid aligned
 table. The retained `save_invocation` runs once before Rust's standard
 descriptor and SIGPIPE initialization.
 
+At ordinary entry, the initial stack supplies `argc` followed by the
+argument pointers, one null pointer, and the inherited environment
+pointers followed by another null. Each occupied slot names its original
+live C string. The capture observes the inherited descriptor table and
+SIGPIPE disposition before Rust may change them. Once the runtime enters
+the application, the original argument vector supplies all command words
+and the original environment address supplies the `execve` operand.
+Startup failure may stop this sequence before the application runs.
+
 The release image check compares its loader metadata and every
 file-backed load byte to a symbol-bearing build. It checks the entry,
 the concrete CRT control and address operands, the loop instructions, and
@@ -680,6 +705,26 @@ returns the original error to Rust's spawn branch.
 [Linux controlling terminal](https://man7.org/linux/man-pages/man4/tty.4.html) ·
 [Linux group operations](https://man7.org/linux/man-pages/man2/getpgrp.2.html)
 
+The supervised launch reserves each missing standard descriptor before
+Rust allocates its command resources. It probes slots 0, 1 and 2 in
+order. A returning probe failure other than `EBADF` ends preparation
+with that error. Each missing slot receives a temporary close-on-exec
+path handle. A failed reservation preserves its error and releases
+the previously acquired handles. Rust can attempt spawn only when all
+three slots are occupied. Its returning result is preserved, and the
+parent releases every temporary handle before supervision or reporting
+the failure. Existing standard descriptors keep their bindings and
+flags throughout. In the child, remapped descriptors get the redirection
+selected by the command, and inherited placeholders close on exec.
+This requires exclusive parent descriptor-table mutation during
+reservation and spawn. Caller hooks that use descriptor flags to
+distinguish a closed slot from a temporary path handle can observe the
+reservation. An unexpectedly allocated slot reports a descriptor-table
+conflict.
+[Launch guard](../src/process/stdio.rs) ·
+[Linux descriptor flags](https://man7.org/linux/man-pages/man2/F_GETFD.2const.html) ·
+[Linux path handles](https://man7.org/linux/man-pages/man2/open.2.html)
+
 For a successful spawn, the pinned Rust stdio setup uses each command's
 specified stream or the inherited default. Each `Stdio::piped()`
 allocates a close-on-exec pipe. The parent receives the writer for
@@ -698,39 +743,32 @@ allocating independent pipe objects and honoring close.
 [Linux pipe allocation](https://man7.org/linux/man-pages/man2/pipe2.2.html) ·
 [Linux descriptor close](https://man7.org/linux/man-pages/man2/close.2.html)
 
-The packaged invocation sends diagnostics to Linux descriptor 2 under
-Rust's stderr lock. Each raw write uses the open file description in that
-slot at the time of the diagnostic. The slot can contain a descriptor that
-runtime startup opened. Its close-on-exec flag does not affect a write after
-a failed exec. An absent slot yields `EBADF`. The pinned stderr writer
-submits the remaining bytes
-of each formatting fragment, retries an interrupted write, and stops on
-zero progress or another error. Rust suppresses `EBADF` for each fragment
-individually. A transient `EBADF`, for example under injected faults or
-descriptor rebinding, can omit the rest of that fragment and continue with
-the next one. When no `EBADF` is suppressed, the bytes acknowledged by
-returning writes form a prefix of the formatted message. Absent an error,
-the whole message is acknowledged. Devices, concurrent writers and
-unacknowledged effects of failed or nonreturning writes remain external.
-[Native diagnostic refinement](../proof/native_diagnostic.rs) · [Linux write](https://man7.org/linux/man-pages/man2/write.2.html)
+Rust prepares each redirection's source before the fork child modifies
+its standard streams. An owned source in slot 0, 1 or 2 gets a duplicate
+of the same open file description above 2, using `F_DUPFD_CLOEXEC`.
+Borrowed sources also get owned duplicates. A pipe endpoint or null
+redirection allocates above 2 under the reservation law. Capturing the
+sources in advance preserves alias configurations such as exchanging
+stdout and stderr.
 
-The diagnostic retains the startup or exec errno in the reported error
-value even if writing the message later changes thread-local errno.
-Rust's formatter uses the platform error description and renders the
-same number in the suffix. The proof treats lossy Unix-path rendering,
-integer formatting, the platform's error description, formatting
-fragment boundaries and lock progress as library or environment inputs.
-The startup diagnostic uses Rust's initial ignored SIGPIPE disposition.
-The returning exec branch must successfully install that disposition before
-reporting. If the guard fails it skips the diagnostic and still returns 127.
-When pipe readers disappear, Linux can generate SIGPIPE and return a
-positive count for bytes it already accepted. It returns `EPIPE` when the
-pipe fails before making progress. The ignored disposition prevents the
-generated signal from taking its default fatal action while reporting. A
-blocked SIGPIPE may remain pending. On returning paths the write outcome
-leaves the startup status 1 and exec status 127 intact. This assumes stable
-ownership of the descriptor table and disposition while the diagnostic runs.
-[Diagnostic exit proof](../proof/diagnostic_exit.rs) · [Diagnostic source connection](../nix/native-diagnostic.nix) · [Linux pipe implementation](https://github.com/torvalds/linux/blob/master/fs/pipe.c) · [Linux signal implementation](https://github.com/torvalds/linux/blob/master/kernel/signal.c)
+Before credentials, process-group setup or hooks, the child applies
+stdin, stdout and stderr in order. An inherited stream makes no request.
+Each interrupted `dup2` retries with the same source and destination.
+The first returning non-interruption error retains its errno and the
+descriptor table from the successful prefix. A successful distinct
+source move installs its open file description with close-on-exec
+clear. Linux leaves a valid same-slot move and its flags unchanged.
+The guarded launch uses sources above the destinations, so no move
+overwrites a later source. At exec, an inherited stream retains the
+state it would have had before reservation. A redirected stream
+retains the prepared source's description. This assumes truthful
+descriptor effects, finite consecutive interruptions, fork preserving
+the prepared handles, and no intervening changes to their bindings.
+Caller hooks and subsequent executable startup can change descriptor
+state.
+[Native pipe refinement](../proof/native_pipes.rs) ·
+[Linux stdio duplication](https://man7.org/linux/man-pages/man2/dup.2.html) ·
+[Linux close-on-exec duplication](https://man7.org/linux/man-pages/man2/F_DUPFD.2const.html)
 
 Keep the supervising thread's signal mask, the process's `SIGCHLD`
 disposition, the child's wait status, and observed signals as separate

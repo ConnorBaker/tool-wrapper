@@ -8,6 +8,12 @@ verus! {
         if dir.len() == 0 || dir.last() == b'/' { dir } else { dir.push(b'/') }
     }
 
+    // Linux gives '/' and exactly two leading slashes the same root.
+    pub(crate) open spec fn entry_spelling(path: Seq<u8>, parent: Seq<u8>, name: Seq<u8>) -> bool {
+        path == prefix(parent) + name
+            || (parent.len() == 1 && parent[0] == b'/' && path == parent + parent + name)
+    }
+
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>

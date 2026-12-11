@@ -88,5 +88,61 @@ runCommand "native-publication-reservation" { } ''
   } > "$out/join.rs"
   grep -Fq 'self._join(path.as_ref())' std/src/path.rs
   grep -Fq 'let mut buf = self.to_path_buf();' std/src/path.rs
+  # Make the production resolve call and pinned Unix component traversal
+  # operate on the same borrowed byte spelling. Linux has no path prefixes.
+  awk '/^    fn resolve\(&mut self, input: &\[u8\]/,/^    }/' "$output" |
+    sed '1d;$d;s/absolute(OsStr::from_bytes(input))/absolute(io, input, at_arg)/' > "$out/resolve.rs"
+  take '4146,4150p' std/src/path.rs | sed \
+    -e 's/path.as_os_str().is_empty()/path.is_empty()/' \
+    -e 's/io::const_error!(io::ErrorKind::InvalidInput, "cannot make an empty path absolute")/ResolveError::EmptyPath/' \
+    -e 's/sys::path::absolute(path)/absolute_unix(io, path, at_arg)/' > "$out/absolute-wrapper.rs"
+  sha256sum --check <<'HASHES'
+  c71b6a705164319a85b8dd572d899dfbaf7ee39059025ae7ca49116c3690072e  std/src/sys/path/unix.rs
+  HASHES
+  # Leading '.' and repeated slash components disappear in the byte fold.
+  # Start with the root component that std either emits or preinstalls.
+  {
+    echo '{'
+    sed -n '30p;36,45p;57p' std/src/sys/path/unix.rs | sed \
+      -e 's/let mut normalized = if path.is_absolute()/let normalized = if is_absolute(path)/' \
+      -e 's/path_os.starts_with(b"\/\/") \&\& !path_os.starts_with(b"\/\/\/")/has_double_root(path)/' \
+      -e '/components.next();/d' \
+      -e 's/PathBuf::from("\/\/")/copy_path(\&DOUBLE_ROOT)/' \
+      -e 's/PathBuf::new()/copy_path(\&ROOT)/' \
+      -e 's/env::current_dir()?/match io.current_dir() { Ok(cwd) => cwd, Err(error) => return Err(ResolveError::CurrentDirectory(error)), }/' \
+      -e 's/normalized.extend(components);/let normalized = extend(normalized, path, at_arg);/'
+    echo '}'
+  } > "$out/absolute-unix.rs"
+  take '783,788p' std/src/path.rs | sed \
+    -e 's/self.path.iter().position(|b| self.is_sep_byte(\*b))/slash/' \
+    -e 's/self\.path/path/g' \
+    -e '/comp.len() + extra/i\        proof! { assert(comp@ =~= path@.take(first(path@))); }' \
+    -e 's/unsafe { self.parse_single_component(comp) }/if component_bytes(comp).is_some() { Some(comp) } else { None }/' > "$out/front-component.rs"
+  take '768,776p' std/src/path.rs | sed \
+    -e '/if HAS_PREFIXES/d; /\/\/ the beginning/d; /\/\/ separately/d; /match comp {/d; /^        }$/d' \
+    -e 's/b"\." => \(None\),.*/if comp.len() == 1 \&\& comp[0] == b\x27.\x27 { \1 }/' \
+    -e 's/b"\.\." => \(.*\),/else if comp.len() == 2 \&\& comp[0] == b\x27.\x27 \&\& comp[1] == b\x27.\x27 { \1 }/' \
+    -e 's/b"" => \(.*\),/else if comp.is_empty() { \1 }/' \
+    -e 's/_ => .*,$/else { Some(Component::Normal(comp)) }/' > "$out/component-bytes.rs"
+  sed -n '929s/self.path = \&self.path\[size..\];/path = \&path[size..]/p' std/src/path.rs > "$out/front-consume.rs"
+
+  # The reverse cursor consumes one ordinary final component, then trims
+  # empty and '.' components from its parent slice.
+  take '796,801p' std/src/path.rs | sed \
+    -e 's/self.path\[start\.\.\].iter().rposition(|b| self.is_sep_byte(\*b))/slash/' \
+    -e 's/self\.path/path/g' \
+    -e '/comp.len() + extra/i\        proof! { assert(comp@ =~= path@.skip(at)); }' \
+    -e 's/unsafe { self.parse_single_component(comp) }/component_bytes(comp)/' > "$out/back-component.rs"
+  sed -n '981s/self.path = \&self.path\[\.\.self.path.len() - size\];/\&path[..path.len() - size]/p' std/src/path.rs > "$out/back-consume.rs"
+  take '2638,2643p' std/src/path.rs | sed \
+    -e 's/comp.and_then(|p| match p {/match component {/' \
+    -e 's/Component::Normal(_) | Component::CurDir | Component::ParentDir/Some(Component::Normal(_) | Component::ParentDir)/' \
+    -e 's/Some(comps.as_path())/Some(trim_parent(rest))/;s/})$/}/' > "$out/path-parent.rs"
+  take '2703,2706p' std/src/path.rs | sed \
+    -e 's/self.components().next_back().and_then(|p| match p {/match component {/' \
+    -e 's/Component::Normal(p)/Some(Component::Normal(p))/;s/})$/}/' > "$out/path-name.rs"
+  awk '/^    fn split\(&self\)/,/^    }/' "$output" | sed '1d;$d' | sed \
+    -e 's/self.parent()?.as_os_str().as_bytes()/parent?/' \
+    -e 's/self.file_name()?.as_bytes()/name?/' > "$out/split.rs"
   for file in "$out"/*.rs; do test -s "$file"; done
 ''

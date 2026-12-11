@@ -237,7 +237,7 @@ proof fn answer_sources(image:Image, log:Observations, faithful:bool)
 pub(super) fn startup<K:Linux>(kernel:K) -> (r:(K, CallerState, Ghost<(Observations,u8)>))
     requires !(kernel.errno_state() is Pending),
     ensures r.0.image() == kernel.image(), !(r.0.errno_state() is Pending), r.0.installed() == kernel.installed(),
-        r.0.frame() == kernel.frame(),
+        r.0.frame() == kernel.frame(), r.0.faithful_capture() == kernel.faithful_capture(),
         caller::captured(r.2@.0,libc::SIG_IGN,r.2@.1), caller::decodes(r.2@.1,r.1),
         kernel.faithful_capture() ==> inherited(r.1,kernel.image()),
 {

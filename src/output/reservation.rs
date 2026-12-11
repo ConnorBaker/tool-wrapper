@@ -74,8 +74,8 @@ verus! {
     }
 
     pub(super) open spec fn directory_spelling(path: Seq<u8>) -> bool {
-        ends(path, (b"/")@) || ends(path, (b"/.")@) || ends(path, (b"/..")@)
-            || path == (b".")@ || path == (b"..")@
+        ends(path, seq![b'/']) || ends(path, seq![b'/', b'.']) || ends(path, seq![b'/', b'.', b'.'])
+            || path == seq![b'.'] || path == seq![b'.', b'.']
     }
 }
 
@@ -87,12 +87,28 @@ fn ends_with(path: &[u8], suffix: &[u8]) -> bool {
 // POSIX gives these spellings directory semantics even when the final entry
 // does not exist. Reject them before `absolute` or `file_name` can erase them.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == directory_spelling(path@),))]
+#[expect(
+    clippy::byte_char_slices,
+    reason = "Verus verifies the individual suffix bytes"
+)]
 fn directory_target(path: &[u8]) -> bool {
-    ends_with(path, b"/")
-        || ends_with(path, b"/.")
-        || ends_with(path, b"/..")
-        || crate::bytes::equal(path, b".")
-        || crate::bytes::equal(path, b"..")
+    let slash = [b'/'];
+    let dot = [b'.'];
+    let dot_dot = [b'.', b'.'];
+    let slash_dot = [b'/', b'.'];
+    let slash_dot_dot = [b'/', b'.', b'.'];
+    proof! {
+        assert(slash@ =~= seq![b'/']);
+        assert(dot@ =~= seq![b'.']);
+        assert(dot_dot@ =~= seq![b'.', b'.']);
+        assert(slash_dot@ =~= seq![b'/', b'.']);
+        assert(slash_dot_dot@ =~= seq![b'/', b'.', b'.']);
+    }
+    ends_with(path, slash.as_slice())
+        || ends_with(path, slash_dot.as_slice())
+        || ends_with(path, slash_dot_dot.as_slice())
+        || crate::bytes::equal(path, dot.as_slice())
+        || crate::bytes::equal(path, dot_dot.as_slice())
 }
 
 // Distinct leading-dot counts prevent a random suffix from reserving the destination.

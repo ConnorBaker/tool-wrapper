@@ -11,6 +11,7 @@ mod launch;
 pub(crate) mod producer;
 mod reap;
 mod signals;
+mod stdio;
 mod supervision;
 mod wake;
 pub use caller::CallerState;
@@ -225,6 +226,9 @@ impl Tool {
     /// may require an explicit wait despite the caller's usual automatic reaping.
     /// The wrapped program may start
     /// its own threads and subprocesses. This method waits for the direct child.
+    /// Keep the descriptor table free from concurrent mutation during spawn.
+    /// The launcher temporarily reserves closed standard slots with close-on-exec
+    /// path handles. The parent releases them before supervision or failure.
     /// The supervisor sets the command's process group from the terminal job,
     /// overriding any earlier process-group selection on the command.
     /// An optional scratch lease is inherited by the child and its descendants.
@@ -459,7 +463,7 @@ impl launch::Parent for LinuxLaunch {
     }
 
     fn spawn(&mut self, command: &mut Command, watched: &Self::Mask) -> io::Result<Self::Child> {
-        let mut handle = command.spawn()?;
+        let mut handle = stdio::spawn(command)?;
         drop(handle.stdin.take());
         Ok(LinuxChild {
             handle,

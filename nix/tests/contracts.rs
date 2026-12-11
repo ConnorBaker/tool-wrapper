@@ -693,6 +693,11 @@ fn spawn_closed_stdio(
     }
 
     let report = Tool::run_command(command, None);
+    for fd in [0, 2] {
+        // SAFETY: F_GETFD queries the raw standard slot even when it is closed.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
+    }
     assert!(report.restoration_error().is_none());
     match report.outcome {
         RunOutcome::LaunchFailed(error) => println!("launch {}", error.raw_os_error().unwrap()),

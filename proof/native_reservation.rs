@@ -46,7 +46,7 @@ verus! {
         &&& forall|i: int| stem.len() <= i < name.len() ==> letter(#[trigger] name[i])
     }
 
-    spec fn component(name: Seq<u8>) -> bool {
+    pub(super) open spec fn component(name: Seq<u8>) -> bool {
         name.len() > 0 && !name.contains(b'/')
     }
 
@@ -116,14 +116,14 @@ verus! {
 }
 
 #[verus_spec(r => ensures r@ == bytes@,)]
-fn copy_path(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn copy_path(bytes: &[u8]) -> Vec<u8> {
     let mut path = Vec::new();
     path.extend_from_slice(bytes);
     path
 }
 
 #[verus_spec(r => requires component(name@), ensures r@ == prefix(base@) + name@,)]
-fn join(base: &[u8], name: &[u8]) -> Vec<u8> {
+pub(super) fn join(base: &[u8], name: &[u8]) -> Vec<u8> {
     pinned!("join.rs")
 }
 

@@ -123,7 +123,7 @@ pub(super) fn before_exec<D: ParentDeath, S: SignalIo<Error = D::Error>>(
 pub enum CommandResult<E> {
     /// The original signal state could not be prepared for supervision.
     SetupFailed(E),
-    /// Lease setup, spawn, or a child hook failed.
+    /// Lease setup, standard descriptor reservation, spawn, or a child hook failed.
     LaunchFailed(E),
     /// A child was launched, but supervision failed before its terminal status was observed.
     SupervisionFailed {

@@ -37,7 +37,7 @@ runCommand "rust-linux-exec-tail" { } ''
     -e 's/io::Error::last_os_error()/last_error(kernel)/' > "$out/raw_reset.rs"
   sed -n '389s/callback()?;/io.callback(index)/p' "$reader" > "$out/callback.rs"
   # Here Ok represents non-returning replacement, and Err the observed errno.
-  sed -n '413s/libc::execvp(self.get_program_cstr().as_ptr(), self.get_argv().as_ptr());/musl_execvp(io, program, argv, environment)/p' "$reader" > "$out/exec.rs"
+  sed -n '413s/libc::execvp(self.get_program_cstr().as_ptr(), self.get_argv().as_ptr());/musl_execvp(io, program, argv, address, environment)/p' "$reader" > "$out/exec.rs"
 
   # Interpret a C-string pointer as its owned string, and a null pointer as
   # None. Keep the updates to both occupied slots and the null terminator.
@@ -191,7 +191,7 @@ runCommand "rust-linux-exec-tail" { } ''
   {
     echo '{'
     sed -e '1s/if (strchr(file, .*))$/if program.contains(\&b\x27\/\x27) {/' \
-      -e '2s/return execve(file, argv, envp);/return io.execve(program, argv, environment);/' direct-path
+      -e '2s/return execve(file, argv, envp);/return io.execve(program, argv, address, environment);/' direct-path
     echo '}'
     echo 'unreachable!()'
     echo '}'

@@ -42,14 +42,15 @@ proof_trait! {
         type Error;
         // On return, Vec provides a capacity at least as large as requested.
         fn capacity(&self, min: usize) -> (capacity: usize) {
-            ensures capacity >= min,
+            requires min <= isize::MAX,
+            ensures min <= capacity <= isize::MAX,
         }
         fn grow(&self, capacity: usize, more: usize) -> (next: usize) {
-            requires more > 0,
-            ensures next >= capacity + more,
+            requires more > 0, capacity + more <= isize::MAX,
+            ensures capacity + more <= next <= isize::MAX,
         }
         fn read_link(&mut self, path: &[u8], capacity: usize) -> (reply: Result<Vec<u8>, Self::Error>) {
-            requires capacity > 0, path@ == old(self).address(), old(self).ready(),
+            requires 0 < capacity <= isize::MAX, path@ == old(self).address(), old(self).ready(),
             ensures final(self).target() == old(self).target(),
                 final(self).ready(),
                 final(self).address() == old(self).address(),
@@ -64,7 +65,7 @@ proof_trait! {
 }
 
 #[verus_spec(result =>
-    requires old(io).log().len() == 0, p@ == old(io).address(), old(io).ready(),
+    requires old(io).log().len() == 0, p@ == old(io).address(), old(io).ready(), old(io).target().len() < isize::MAX,
     ensures resolution(final(io).log(), p@, old(io).target(), result), final(io).frame() == old(io).frame(),
         final(io).ready(), result matches Err(e) ==> final(io).observed_error(e),
 )]
@@ -72,7 +73,7 @@ fn read_link<I: Link>(io: &mut I, p: &[u8]) -> Result<Vec<u8>, I::Error> {
     let mut capacity = include!(concat!(env!("RUST_EXEC_TAIL"), "/link_capacity.rs"));
     #[verus_spec(
         invariant io.target() == old(io).target(), io.frame() == old(io).frame(), io.address() == p@, io.ready(),
-            capacity >= 256, ordered(io.log(),p@),
+            256 <= capacity <= isize::MAX, io.target().len() < isize::MAX, ordered(io.log(),p@),
             io.log().len() > 0 ==> filled(io.log().last()) && io.log().last().1 < capacity,
         decreases if capacity <= io.target().len() { io.target().len() + 1 - capacity } else { 0 },
     )]
@@ -103,6 +104,7 @@ fn read_link<I: Link>(io: &mut I, p: &[u8]) -> Result<Vec<u8>, I::Error> {
 
 #[verus_spec(result =>
     requires old(io).log().len() == 0, old(io).address() == (b"/proc/self/exe")@, old(io).ready(),
+        old(io).target().len() < isize::MAX,
     ensures resolution(final(io).log(), (b"/proc/self/exe")@, old(io).target(), result), final(io).frame() == old(io).frame(),
         final(io).ready(), result matches Err(e) ==> final(io).observed_error(e),
 )]
@@ -267,7 +269,7 @@ verus! {
         Ghost(name): Ghost<int>, Ghost(parent): Ghost<int>,
     ) -> (reply:Result<(Vec<u8>,Vec<u8>,Vec<u8>),I::Error>)
         requires old(io).log().len() == 0, old(io).address() == (b"/proc/self/exe")@, old(io).ready(),
-            installed_name(old(io).target(),name,parent),
+            old(io).target().len() < isize::MAX, installed_name(old(io).target(),name,parent),
         ensures final(io).frame() == old(io).frame(), final(io).ready(), final(io).log().len() > 0, match reply {
             Ok((basename,vendor,argv0)) => {
                 let target = old(io).target();

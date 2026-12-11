@@ -76,6 +76,9 @@ The [event audit](./event-audit.md) records which observations distinguish calle
 
 ## Work status and next steps
 
+The [public API inventory](./public-coverage.md) maps the exported entry points
+for each feature to their laws, evidence and unresolved production connections.
+
 Use this section to track changes in proof scope. For each boundary, record
 the public behavior, the evidence that checks it, and what remains open.
 Whole-program coverage requires a checked refinement for each supported public
@@ -169,10 +172,22 @@ successful candidate and drop attempts recursive removal at that path. The
 proof checks arbitrary returning histories of the retry loop. Changing the
 production wrapper to request mode `0777` instead of forwarding the supplied
 mode fails the adapter proof. The native reservation fixture observes the
-private sibling and removal at drop. Allocation, the RNG alphabet, std
-absolute resolution and path decomposition, filesystem observations and the
-result of cleanup are premises.
+private sibling and removal at drop. Allocation, the RNG alphabet,
+filesystem observations and the result of cleanup are premises.
 [Native refinement](../proof/native_reservation.rs) · [Pinned sources](../nix/native-reservation.nix)
+
+The pinned Unix path proof checks the production `absolute` and
+`parent`/`file_name` calls for every admitted spelling. It derives the
+original final component, the bytes of the initial lookup and the matching
+parent and basename for the final directory-relative operations. Relative
+paths use the exact returning cwd observation or its original error. The
+proof accounts for repeated slashes, discarded `.`, retained `..`, and the
+single-root parent of `//name`. Swapping the parent and basename in the
+production adapter fails Verus. A native fixture follows a relative symlink
+before `..` and confirms the rename reaches that directory. Linux supplies
+cwd, component lookup, descriptor identity, permission and path-length
+checks, and namespace stability.
+[Coordinate refinement](../proof/path_coordinates.rs) · [Native fixture](../src/output/tests.rs)
 
 The scratch spelling proof identifies the unique final ordinary component
 after disregarding trailing separators. Its returned slice preserves every
@@ -245,8 +260,12 @@ SIGPIPE disposition agree with ordinary process entry. A failed hook keeps
 its exact descriptor prefix. A failed lookup yields status 1 and a failed
 overlay yields 127. Both select the original error from the same process state
 and prove a diagnostic receipt on fd 2 when reporting is possible. The
-remaining connections are from the initial stack to the argument and
-environment operands, and from the returned code to Linux process exit.
+fixed and relocated CRT models supply both vector addresses from the same
+initial stack. The checked constructor invokes caller capture at its exact
+linked slot. The Rust argument getter uses the coordinates stored during
+initialization, and the inherited-command branch passes the original
+environment address to musl. A lifecycle connection remains from the
+returned code to Linux process exit.
 [Native restoration](../proof/native_invocation.rs) · [Overlay proof](../proof/exec_runtime.rs)
 
 The two consumers choose their own projections. Tujob can run stock after an
@@ -272,6 +291,8 @@ The [simplification review](./simplification.md) records earlier experiments and
 
 | Owner and boundary | Remaining obligation | Closure condition |
 | --- | --- | --- |
+| Supervised standard descriptor reservation | The returning launch path reserves slots 0, 1 and 2 in order, opens close-on-exec path handles only for missing slots, and launches with every standard slot occupied. All returns restore the original parent standard descriptor table and report either the first reservation error or the exact Rust spawn result. The native fixture checks that the parent slots are absent after return, that inherited placeholders disappear at exec, and that launch errors retain their errno. [Domain and driver](../src/process/stdio.rs) · [Native refinement](../proof/native_stdio_guard.rs) · [Process fixture](../nix/tests/process_lifecycle.py) | Linux must honor lowest-free allocation, descriptor flags and ownership. The scope requires exclusive parent descriptor-table mutation. Ordinary Rust spawn allocations therefore use descriptors above 2. Child hooks can inspect or change descriptors in the child, and abrupt process death remains external. [Effect law](./io-model.md#process-effects) |
+| Fork child standard descriptor transfer | Verus checks pinned Rust source preparation and the actual ordered `dup2` calls. The duplicate preserves the requested open file description and uses a minimum descriptor of 3. Interruptions repeat the exact operands, a terminal error preserves its errno and leaves the successful prefix, and a successful transfer derives the close-on-exec projection from the reservation law. [Native stdio transfer](../proof/native_pipes.rs) | Requires truthful Linux duplication and descriptor flags, inherited prepared handles, stable descriptor bindings, and finite returning interruptions. Later hooks and executable startup can modify descriptor state. [Descriptor effect law](./io-model.md#process-effects) |
 | Library and native command adapter | One launch admission identifies the owned handle, PID, configured group and both pipe observations through release. Verus checks ordering and composes the descriptor capture and duplicate error laws on the same command passed to spawn. Kani checks the native handoff of that command and the optional borrowed lease. Verus follows the pinned Rust stdio choices to the exact parent pipe endpoints and process identity. Each pipe is allocated in stream order, the wrapper closes only the captured stdin writer, and either captured output triggers rejection. Swapping stdout and stderr, closing stdout in place of stdin, and rejecting only when both output pipes are present each fails the refinement. Linux checks all pipe combinations and the vendor PID, and verifies both lease inheritance and the absence of spawn after an injected duplication failure. The child trace checks the parent-death registration, parent PID, signal restoration and exec. It checks the public results after failed registration, a zero parent PID and independently failed child signal restoration. Both child restore attempts precede a returned failure, with the first errno retained by the spawn result and separate parent restoration. Verus checks the registered closure and the pinned Rust spawn packet's errno round trip. The actual parent-death calls refine the phase order and a zero parent PID denotes absence. [Native pipe refinement](../proof/native_pipes.rs) · [Child hook refinement](../proof/pre_exec.rs) · [Child hook trace](../nix/tests/process_lifecycle.py) | The concrete adapter relies on fork preserving closure captures, the private error socket returning a complete packet or EOF, Rust's internal failure reap returning, Linux preserving duplicate open file descriptions, and PID reservation while reaping is exclusive. Arbitrary caller hooks, abrupt death before exec and kernel progress remain external. [Launch](../src/process/launch.rs) · [Handoff](../proof/producer_runner.rs) · [Descriptor faults](../nix/tests/descriptor_effects.py) · [Lifecycle fixture](../nix/tests/process_lifecycle.py) |
 | Library and pinned `object` ELF reader | Verus derives ordered requests, cache reuse and the first failed miss. It carries the first covering allocation and byte displacement through the pinned cell, `ReadRef` and POD address and size guards into the final typed reference, including through section and program reads. An altered constructor address or count fails the proof. | Depends on valid Rust cell access, live Vec storage and the final raw reference constructor obeying its checked provenance, alignment, initialization and extent premises. [Cache](../src/artifact/metadata_cache.rs) · [Cell proof](../proof/once/index.rs) · [POD reborrow](../proof/elf_typed_reads.rs) · [Admission](../proof/elf_wire_admission.rs) |
 | Library and pinned `object` thin-archive reader | For arbitrary retained bytes, Verus composes common-header decoding, member storage and callback delivery. It checks scalar, SWAR and the pinned NEON, SSE2 and AVX2 wrappers for one- and two-needle search. The x86_64 proof composes Rust’s AVX2 detector and feature cache with the relaxed dispatch cache for arbitrary histories of competing detectors. | Requires raw load validity, truthful and stable CPU and OS observations, same-cell atomic load provenance and correctly typed function-pointer round trips. [Search](../proof/archive_search.rs) · [NEON](../proof/archive_neon.rs) · [SSE2 and AVX2](../proof/archive_x86.rs) · [Feature detection](../proof/archive_x86_features.rs) · [Admission](../proof/archive_admission.rs) |
@@ -1525,6 +1546,17 @@ minimum stack size.
     The public constructor takes its length from the same descriptor it reads.
     [Rewrite driver](../src/artifact/rewrite.rs) [Backing adapters](../src/artifact.rs)
 
+    Public range reads and the ELF magic probe also have checked native
+    dispatch. Range rejection precedes allocation and file access. A valid
+    owned read returns the exact interval of the borrowed image or uses the
+    admitted descriptor, retaining the exact reservation and positioned-read
+    result. The stack-backed probe returns false without file access below
+    four bytes. Otherwise it compares exactly the first four bytes to the
+    pinned `object` magic and propagates a terminal read error.
+    The production bodies compose with the checked cursor, with stable
+    descriptor bytes and the Rust allocation and copy contracts as premises.
+    [Public adapter proof](../proof/artifact_read.rs) · [Source extraction](../nix/artifact-read.nix) · [Artifact law](./design.md#public-positioned-reads)
+
 28. **Grammar and identifier helpers.** Named options use the first equals
     sign and the actual classifier response to determine consumed words,
     inline or separate operand, replacement prefix and file separator.
@@ -1548,7 +1580,7 @@ coverage. [Proof root](../proof/lib.rs) [Pass-through binary](../src/bin/tool-wr
 
 | Boundary | Current evidence | What a stronger claim requires |
 | --- | --- | --- |
-| Binary startup, Linux process and fd APIs | The CRT proof gives startup coordinates and the constructor trace. The release image check binds the exact aarch64 and relocated x86-64 capture slots and checks the concrete entry, handoff and loop operands. The checked musl source and linked operands derive the ordinary frame from the environment, auxiliary vector, built-in TLS geometry, ordered thread effects and preceding initializers. The shared builder and pinned command materialization give the adjacent vendor path, null-terminated argument array and captured hooks. The native exec-tail proof checks ordered dispatch, first error, partial hook effects and transfer operands on the same descriptor table. The fixture exercises all 16 startup states and same-PID byte-preserving transfer. [CRT proof](../proof/musl_startup.rs) · [Libc setup](../proof/musl_libc_setup.rs) · [Rust startup](../proof/rust_startup.rs) · [Environment](../proof/rust_environment.rs) · [Linked image](../nix/tests/linked-startup.rs) · [Command representation](../proof/command_runtime.rs) · [Exec tail](../proof/exec_runtime.rs) · [Native fixture](../nix/tests/startup_hooks.py) | Compose the startup stack, pathname, captured state and inherited environment into the resolved inputs for the overlay. General caller-supplied settings in supervised commands need their own scope. The linked-image check is specific to each released artifact. The proofs assume the Linux loader, LP64 ABI, compiler conformance outside the checked instructions, separate stack and TLS storage, live C strings, and the kernel's image replacement and signal behavior. [Startup law](./io-model.md#process-effects) · [Lifecycle boundary](#lifecycle-proof-boundary) |
+| Binary startup, Linux process and fd APIs | The CRT proof gives startup coordinates and the constructor trace. The release image check binds the exact aarch64 and relocated x86-64 capture slots and checks the concrete entry, handoff and loop operands. The checked musl source and linked operands derive the ordinary frame from the environment, auxiliary vector, built-in TLS geometry, ordered thread effects and preceding initializers. The shared builder and pinned command materialization give the adjacent vendor path, null-terminated argument array and captured hooks. The native exec-tail proof checks ordered dispatch, first error, partial hook effects and transfer operands on the same descriptor table. The fixture exercises all 16 startup states and same-PID byte-preserving transfer. [CRT proof](../proof/musl_startup.rs) · [Libc setup](../proof/musl_libc_setup.rs) · [Rust startup](../proof/rust_startup.rs) · [Environment](../proof/rust_environment.rs) · [Linked image](../nix/tests/linked-startup.rs) · [Command representation](../proof/command_runtime.rs) · [Exec tail](../proof/exec_runtime.rs) · [Native fixture](../nix/tests/startup_hooks.py) | Connect a returned application status through Rust runtime cleanup and musl exit to the Linux wait word. General caller-supplied settings in supervised commands need their own scope. The linked-image check is specific to each released artifact. The proofs assume the Linux loader, LP64 ABI, compiler conformance outside the checked instructions, separate stack and TLS storage, live C strings, and the kernel's image replacement and signal behavior. [Startup law](./io-model.md#process-effects) · [Lifecycle boundary](#lifecycle-proof-boundary) |
 | Output and filesystem effects | The producer, direct-edit, rewrite, publication and scratch drivers check ordering, permitted mutations and error priority. Linux fixtures rebind entries, use real locks and induce file errors. | The producer now composes with the file protocols and the public Linux trace checks the resulting operands. The kernel implementation of each operation and identity stability between lookups and removal or rename remain assumptions. [I/O model](./io-model.md) [Adapters](../src/process.rs) |
 | Structured files | ELF admission and row proofs derive coordinates from the image and carry the original allocation through the file cache and pinned typed-read guards. The planner and editor verify ordered callbacks and writes over those observations. The thin-archive wire proof derives candidates from retained regions and checks their delivery against the original image. | Close the native allocation and I/O composition with stable descriptor bytes and the specified Rust and syscall primitives. Thin-archive search relies on valid native byte loads and instructions, truthful stable CPU and OS reporting, and same-cell atomic provenance. GNU, BSD and COFF dispatch and common-member lookup are checked on pinned source. [Wire admission](../proof/elf_wire_admission.rs) · [ELF planner](../src/artifact/elf.rs) · [Thin archive](../src/archive/thin.rs) |
 | Response files and adapters | The source-linked GNU adapter derives prepared words from the actual bytes returned by the regular-file read. Successful decode yields exactly the tokens of the pinned C-locale model. Preparation leaves those words unchanged, and successful staging writes an image that decodes to those words in order. Mutations that ignore the read bytes or staged words fail Verus. GNU ar and Clang exercise the supported replay examples, including file-relative config paths. | The vendor expansion theorem requires matching per-occurrence file bytes, GNU classification and the supported quoting domain. The vendor can preserve an unreadable include as a literal where the library returns a read error. The recursive public bridge still needs an occurrence witness for each native observation. Each custom syntax needs its own classification, preparation, encoding and path-resolution contracts. Effects of caller-supplied callbacks follow those callbacks' contracts. [Native and GNU refinement](../proof/response_walker.rs) · [Expansion theorem](../proof/gnu_expansion.rs) · [Syntax interface](../src/response.rs) · [Native Clang comparison](../nix/tests/clang_config.py) |

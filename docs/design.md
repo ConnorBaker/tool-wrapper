@@ -190,6 +190,25 @@ relates the transferred bytes to the stable image. The write relates the
 acknowledged prefix and any uncertain direct-I/O interval to the final image.
 [Cursor law](../proof/transfers.rs)
 
+#### Public positioned reads
+
+An artifact read selects the half-open byte interval at the requested offset
+and length, including an empty interval at the end. The requested interval
+must fit inside the recorded artifact length. Rejection happens before
+allocation or file access. A successful read owns exactly the selected
+bytes. A borrowed artifact attempts its reservation and copies the selected
+bytes without file access. A file artifact reads the selected interval on its
+admitted descriptor using the exact positioned transfer above. It preserves
+the descriptor's seek position and reports reservation failure or the first
+terminal read error.
+
+ELF identification asks whether the recorded image starts with the four
+ELF magic bytes. A shorter artifact returns false without any file access.
+For other artifacts the probe uses four bytes of local storage, so it needs
+no heap reservation. It compares only the prefix, propagating a failed
+prefix read unchanged. ELF structure and version admission belong to the
+`object` reader.
+
 Admission issues at most seven logical byte requests drawn from at most
 five distinct metadata intervals. Their coordinates come from the fixed
 header, section zero, the full section and program tables and the selected

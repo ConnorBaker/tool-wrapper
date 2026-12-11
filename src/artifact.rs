@@ -19,7 +19,6 @@ use crate::archive::header;
 use crate::file_bytes::{within, write_at};
 use range::range_end;
 use rustix::fs::{OFlags, fcntl_getfl};
-use std::borrow::Cow;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -92,10 +91,6 @@ impl<'a> Artifact<'a> {
         Ok(())
     }
 
-    fn check_range(&self, offset: u64, count: u64) -> io::Result<u64> {
-        range_end(offset, count, self.size()).ok_or_else(outside)
-    }
-
     /// Read a byte range without moving an open file's seek position.
     ///
     /// # Errors
@@ -103,12 +98,16 @@ impl<'a> Artifact<'a> {
     /// Returns an error for an out-of-bounds range, an unrepresentable read
     /// length, an allocation failure, or an I/O failure.
     pub fn read(&self, offset: u64, count: u64) -> io::Result<Vec<u8>> {
-        match self.read_bytes(offset, count)? {
-            Cow::Owned(bytes) => Ok(bytes),
-            Cow::Borrowed(bytes) => {
-                let mut owned = reserve_bytes(bytes.len())?;
-                owned.extend_from_slice(bytes);
+        match self {
+            Self::Bytes(bytes) => {
+                let selected = within(bytes, 0, offset, count).ok_or_else(outside)?;
+                let mut owned = reserve_bytes(selected.len())?;
+                owned.extend_from_slice(selected);
                 Ok(owned)
+            }
+            Self::File(open) => {
+                range_end(offset, count, open.size).ok_or_else(outside)?;
+                read_file(open.file, offset, count)
             }
         }
     }
@@ -122,20 +121,8 @@ impl<'a> Artifact<'a> {
                 Ok(())
             }
             Self::File(open) => {
-                self.check_range(offset, count)?;
+                range_end(offset, count, open.size).ok_or_else(outside)?;
                 open.file.read_exact_at(into, offset)
-            }
-        }
-    }
-
-    fn read_bytes(&self, offset: u64, count: u64) -> io::Result<Cow<'_, [u8]>> {
-        match self {
-            Self::Bytes(bytes) => within(bytes, 0, offset, count)
-                .map(Cow::Borrowed)
-                .ok_or_else(outside),
-            Self::File(open) => {
-                self.check_range(offset, count)?;
-                read_file(open.file, offset, count).map(Cow::Owned)
             }
         }
     }
@@ -281,14 +268,18 @@ fn reserve_bytes(count: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Check for the ELF magic bytes before choosing an artifact parser.
+/// Check the four-byte ELF magic before choosing an artifact parser.
+/// A shorter artifact returns false without reading. The probe uses local storage.
 ///
 /// # Errors
 /// Returns an error if the magic bytes cannot be read from the artifact.
 pub fn is_elf(output: &Artifact<'_>) -> io::Result<bool> {
-    let magic = object::elf::ELFMAG;
-    let size = magic.len() as u64;
-    Ok(output.size() >= size && *output.read_bytes(0, size)? == magic)
+    let mut prefix = [0; object::elf::ELFMAG.len()];
+    if output.size() < prefix.len() as u64 {
+        return Ok(false);
+    }
+    output.read_exact_at(0, &mut prefix)?;
+    Ok(crate::bytes::equal(&prefix, &object::elf::ELFMAG))
 }
 
 /// Update every file-backed section with this name in a version-1 little-endian
