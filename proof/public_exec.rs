@@ -22,7 +22,8 @@ pub(super) trait Command: Image {
     spec fn identity(&self) -> int;
     spec fn native(&self) -> native::Command;
     fn native_command(&self) -> (r: native::Command)
-        ensures r == self.native();
+        ensures r == self.native(), native::admissible_native(&r),
+            native::native_program(r) == crate::command_runtime::native_word(self.program());
     fn program_bytes(&self) -> (r: &[u8])
         ensures r@ == self.program();
 }

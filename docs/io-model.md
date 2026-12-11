@@ -1603,7 +1603,7 @@ or directory, or a NUL in a final serialized environment entry, reports
 `InvalidInput`. This rejection occurs before descriptor preparation and
 before an execution hook can run. Descriptor preparation uses inheriting
 defaults and allows a configured stdin. A returning preparation error
-ends admission with its original errno. Operations completed within
+ends admission with the original Rust error. Operations completed within
 preparation follow their own descriptor ownership and cleanup laws.
 
 Once the streams are ready, Rust acquires the environment read guard and
@@ -1620,6 +1620,13 @@ unwinding reaches the guard and command owners, their normal drop
 behavior applies. This branch has no returning execution diagnostic or
 status-127 projection. Progress through the guard and a returning hook
 depends on the environment lock and that hook's invocation contract.
+
+In-place exec leaves closed standard slots available to Linux allocation.
+For example, opening `/dev/null` for an explicitly configured stdout can
+occupy fd 1 with close-on-exec still set. The source and destination of
+`dup2(1, 1)` then coincide, so the flag remains set and a transfer removes
+that slot. The retained descriptor and its flag, and the ordered effects of
+the earlier assignments, determine the installed standard slots.
 
 ### Program lookup and image replacement
 

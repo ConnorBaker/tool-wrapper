@@ -2480,13 +2480,20 @@ minimum stack size.
     scope through the in-place call. The scope releases it before dropping
     the retained parent ends on a return or unwind. Transfer and abort have
     no Rust cleanup within that scope. The returned diagnostic preserves the
-    whole Rust error, including a caller hook's custom error. The native
-    execution transition still supplies the effects of unguarded explicit
-    stdio, any in-place options preceding hooks, closure execution and
-    transfer. Rust's owning scopes and the error representation, caller
-    hook and destructor termination, Display spelling and termination,
-    descriptor and signal stability during reporting, and Linux progress
-    remain premises.
+    whole Rust error, including a caller hook's custom error. The source
+    sequence after admission uses the same pinned libc lookup and modeled
+    Linux replacement as supervised execution. Its returning prefixes
+    separate failures in native setup, the particular callback, and the
+    final attempt. The caller hook contract determines whether its stop
+    returns a Rust error, unwinds, aborts, or replaces the process. The
+    remaining in-place terms cover the exact descriptor acquisition and
+    release when low slots are empty, the native effects before cwd and
+    hooks, and the correspondence between materialized environment storage
+    and the native array. Rust's owning scopes, hook and destructor
+    termination, Display spelling and termination, descriptor and signal
+    stability during reporting, and Linux progress remain premises.
+    A pinned runtime probe observed fd 1 close on replacement when it
+    started closed and the command chose `Stdio::null()`.
     [Public overlay](../proof/public_exec.rs) ·
     [Pinned excerpt](../nix/supervised-command.sh) ·
     [In-place obligations](./io-model.md#in-place-command-admission) ·
