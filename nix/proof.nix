@@ -377,7 +377,8 @@ let
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   preExec = pkgs.callPackage ./pre-exec.nix {
-    inherit vendor;
+    inherit muslSrc vendor;
+    gnuSrc = pkgs.glibc.src;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   staticExit = pkgs.callPackage ./static-exit.nix {

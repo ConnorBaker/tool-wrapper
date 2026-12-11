@@ -1926,6 +1926,19 @@ and signal handlers govern whether execution reaches these points.
 [Rust pre-exec](https://doc.rust-lang.org/std/os/unix/process/trait.CommandExt.html#tymethod.pre_exec) ·
 [Linux sequenced-packet sockets](https://man7.org/linux/man-pages/man7/unix.7.html)
 
+The private fork socket owns two fresh endpoints, separate from the standard
+descriptor slots. A failed allocation returns its errno before fork. On the
+static musl path, an initial `EINVAL` or `EPROTONOSUPPORT` triggers one retry
+without close-on-exec. Retry failure returns that errno. Retry success
+independently attempts close-on-exec on each returned endpoint and preserves
+both endpoints even when either flag write fails. The child closes the reader
+and the parent closes the writer. A successful exec closes a marked writer
+and inherits an unmarked writer with the same description. Until the child
+and any inheritors close an unmarked writer or send a packet, the parent may
+remain waiting for admission.
+[Launch-channel refinement](../proof/launch_channel.rs) ·
+[Verification inventory](./verification.md#lifecycle-proof-boundary)
+
 ### Supervised command admission
 
 After the wrapper reserves the standard descriptor slots, Rust captures

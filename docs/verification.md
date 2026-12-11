@@ -384,10 +384,11 @@ Probing a fixed slot or omitting the enabled diagnostic fails Verus. The
 guard carries the same physical history through stdio and the fork
 channel. At the observed fork cut the child inherits the recorded table.
 The parent consumes both channel owners before Rust returns and restores
-its standard reservations. The direct musl channel proof assumes the
-pinned call avoids the libc fallback on the two fallback-triggering
-errors. Atfork actions must preserve the full represented descriptor
-frame at child birth and on parent return.
+its standard reservations. On the musl fallback the same history records
+the unmarked socket allocation and both actual flag replies. A private
+writer with its flag still clear survives a successful child exec.
+Atfork actions must preserve the full represented descriptor frame at
+child birth and on parent return.
 [Descriptor guard](../proof/native_stdio_guard.rs) ·
 [Fork channel](../proof/launch_channel.rs)
 A cleanup lookup error returns directly. On success the proof selects
@@ -1266,8 +1267,8 @@ an unlock in the fork child. Replacing the child's `mem::forget` with
 `drop` fails the fork trace law. A complete valid error record supplies
 the original errno after waiting for the same child. EOF admits that
 child's actual Rust Process for supervision under the exclusive-wait
-premise. A successful exec, an early exit or signal death can each close the
-writer without a packet. The public outcome follows the child's terminal
+premise. A successful exec closes a marked writer. An early exit or signal
+death can also close the writer without a packet. The public outcome follows the child's terminal
 wait word. Other read, packet and asserted wait failures take Rust's
 nonreturning paths. Changing the pinned resolver to admit a one-byte
 record fails Verus.
@@ -1537,8 +1538,14 @@ a child that exited before exec. The native fixture distinguishes these
 observations and a real exit 127.
 [Rust spawn implementation](https://github.com/rust-lang/rust/blob/1.99.1/library/std/src/sys/process/unix/unix.rs) · [Fixture](../nix/tests/process_lifecycle.py)
 For an ordinary stable Rust command, the private fork channel reserves two
-fresh connected sequenced-packet endpoints, with close-on-exec set at the
-same operation. The launch guard reserves the standard slots, so neither
+fresh connected sequenced-packet endpoints. The direct Linux request
+allocates both with close-on-exec. On `EINVAL` or `EPROTONOSUPPORT`, the pinned
+musl path retries without the flag, then independently sets it on each
+returned slot. Musl ignores both flag replies. The proof retains the original
+failure, retry, both flag replies, and each affected descriptor cut in one
+native history. A successful exec consumes the writer when the flag was set
+and inherits its same description when the flag write failed. The launch
+guard reserves the standard slots, so neither
 endpoint is a standard descriptor. A socket pair or fork error is the
 launch error, and the parent releases any pair it acquired. A successful fork transfers the same
 descriptions to the child, while each process releases the opposite endpoint.
@@ -1559,12 +1566,15 @@ according to the caller's runtime.
 
 These laws assume the libc call bridge supplies a truthful errno on
 failure and fork gives both continuations the same initial descriptor
-descriptions. Hooks and registered at-fork handlers preserve ownership of
-the private channel. The parent retains exclusive reaping of the identified
-child. Normal endpoint drops use the owned-descriptor close contract. Linux provides atomic close-on-exec allocation, ordered whole
+descriptions. Registered atfork handlers and concurrent code preserve all
+represented slots through fork birth and the returning continuation. Hooks
+preserve the private channel. The parent retains exclusive reaping of the
+identified child. Normal endpoint drops use the owned-descriptor close
+contract. Linux provides the allocation and flag effects, ordered whole
 sequenced packets, inherited descriptor descriptions, and consuming waits.
 Conditional progress additionally needs a peer close or packet, a waitable
-child where needed, and finite interruption. Rust's optional unstable
+child where needed, and finite interruption. An unmarked writer may survive
+exec and delay the parent’s EOF. Rust's optional unstable
 pidfd setting precedes this receiver with its own ancillary exchange and
 has a separate obligation. The verifier rejects dropping `SOCK_CLOEXEC`
 and returning a valid packet's errno before the consuming wait. The

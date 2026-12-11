@@ -5,7 +5,7 @@ use crate::native_commit::{
     self, Call, Observations, Reply, carries_slots, current_slots, unchanged_slots,
 };
 use crate::native_direct_output::close_call;
-use crate::native_directory::{Slots, descriptors};
+use crate::native_directory::{Slots, descriptors, has_slot, marked};
 use crate::native_fcntl::{self, Target};
 #[cfg(pinned_response)]
 use crate::native_invocation::Running;
@@ -71,6 +71,7 @@ pub(super) const EINTR: i32 = 4;
 pub(super) const AF_UNIX: i32 = 1;
 pub(super) const SOCK_SEQPACKET: i32 = 5;
 pub(super) const SOCK_CLOEXEC: i32 = 0x80000;
+const SOCK_NONBLOCK: i32 = 0x800;
 
 verus! {
 
@@ -89,6 +90,11 @@ pub(super) enum Event {
 
 pub(super) open spec fn event(observation: (Call, Reply)) -> Option<Event> {
     match observation.0 {
+        Call::SocketPair(target,_,family,flags,protocol) => {
+            let r = pair_value(observation.1);
+            if target is Musl && (r matches Err(e) && musl_socketpair_fallback(flags,e)) { None }
+            else { Some(Event::SocketPair(family,flags | SOCK_CLOEXEC,protocol,r)) }
+        },
         Call::ForkChannel(event) => Some(event),
         Call::ForkChannelClose(_,fd) => Some(Event::Close(fd)),
         _ => None,
@@ -154,11 +160,10 @@ spec fn pair_at(table: DescriptorTable, input: i32, output: i32) -> bool {
     &&& table.contains_key(input as u32)
     &&& table.contains_key(output as u32)
     &&& table[input as u32].description != table[output as u32].description
-    &&& table[input as u32].close_on_exec && table[output as u32].close_on_exec
 }
 
 pub(super) closed spec fn added_pair(before: DescriptorTable, after: DescriptorTable,
-    flags: i32, r: Result<(i32,i32),i32>) -> bool
+    r: Result<(i32,i32),i32>) -> bool
 {
     match r {
         Err(_) => after == before,
@@ -171,15 +176,13 @@ pub(super) closed spec fn added_pair(before: DescriptorTable, after: DescriptorT
             &&& forall|fd: u32| before.contains_key(fd) ==> (
                 (#[trigger] before[fd]).description != after[input as u32].description
                 && before[fd].description != after[output as u32].description)
-            &&& after[input as u32].close_on_exec == (flags & SOCK_CLOEXEC != 0)
-            &&& after[output as u32].close_on_exec == (flags & SOCK_CLOEXEC != 0)
             &&& after == before.insert(input as u32,after[input as u32])
                 .insert(output as u32,after[output as u32])
         },
     }
 }
 
-pub(super) closed spec fn paired_slots(before: Slots, after: Slots, flags: i32, r: Result<(i32,i32),i32>) -> bool {
+pub(super) closed spec fn paired_slots(before: Slots, after: Slots, read_marked: bool, write_marked: bool, r: Result<(i32,i32),i32>) -> bool {
     match r {
         Err(_) => after == before,
         Ok((input,output)) => {
@@ -188,8 +191,8 @@ pub(super) closed spec fn paired_slots(before: Slots, after: Slots, flags: i32, 
             &&& input >= 0 && output >= 0 && input != output
             &&& !before.contains_key(input as u32) && !before.contains_key(output as u32)
             &&& reader.directory is None && writer.directory is None
-            &&& reader.descriptor.close_on_exec == (flags & SOCK_CLOEXEC != 0)
-            &&& writer.descriptor.close_on_exec == (flags & SOCK_CLOEXEC != 0)
+            &&& reader.descriptor.close_on_exec == read_marked
+            &&& writer.descriptor.close_on_exec == write_marked
             &&& reader.descriptor.description != writer.descriptor.description
             &&& forall|fd:u32| #[trigger] before.contains_key(fd) ==>
                 before[fd].descriptor.description != reader.descriptor.description
@@ -199,9 +202,9 @@ pub(super) closed spec fn paired_slots(before: Slots, after: Slots, flags: i32, 
     }
 }
 
-proof fn project_pair(before: Slots, after: Slots, flags: i32, r: Result<(i32,i32),i32>)
-    requires paired_slots(before,after,flags,r),
-    ensures added_pair(descriptors(before),descriptors(after),flags,r),
+proof fn project_pair(before: Slots, after: Slots, read_marked: bool, write_marked: bool, r: Result<(i32,i32),i32>)
+    requires paired_slots(before,after,read_marked,write_marked,r),
+    ensures added_pair(descriptors(before),descriptors(after),r),
 {
     if let Ok((input,output)) = r {
         assert(descriptors(after) =~= descriptors(before).insert(input as u32,after[input as u32].descriptor)
@@ -241,11 +244,8 @@ pub(super) closed spec fn observed_fork(view: Perspective, reply: Result<i32,i32
     }
 }
 
-// The pinned musl socketpair retries without these flags after either error.
-// Its subsequent fcntl replies are ignored, so that route cannot establish
-// atomic close-on-exec allocation.
 pub(super) closed spec fn musl_socketpair_fallback(flags: i32, errno: i32) -> bool {
-    (errno == 22 || errno == 93) && (flags & (SOCK_CLOEXEC | 0x800) != 0)
+    (errno == 22 || errno == 93) && (flags & (SOCK_CLOEXEC | SOCK_NONBLOCK) != 0)
 }
 
 // OwnedFd can sample F_GETFD when Rust enables the ownership check. The
@@ -276,17 +276,28 @@ pub(super) trait Linux: Bounds + Chronicle + Sized {
     spec fn recv_interrupts(&self) -> nat;
     spec fn wait_interrupts(&self) -> nat;
 
-    // The first Linux result, decoded by the pinned libc ABI. This scope
-    // requires a direct return on the exact ordinary private-channel request.
-    // A host whose musl call enters the compatibility retry is outside it.
-    fn raw_socketpair(&mut self,family: i32, flags: i32, protocol: i32)
-        -> (r: Result<(i32,i32),i32>)
-        requires family == AF_UNIX, flags == (SOCK_SEQPACKET | SOCK_CLOEXEC), protocol == 0,
-        ensures final(self).pipe_history() == old(self).pipe_history(),
-            r matches Err(errno) ==> (0 < errno <= 4095)
-                && (old(self).target() is Musl ==> !musl_socketpair_fallback(flags,errno)),
-            append(old(self),final(self),Event::SocketPair(family,flags,protocol,r),Reply::Done),
-            paired_slots(current_slots(old(self)),current_slots(final(self)),flags,r);
+    fn open_target(&self) -> (target: Target) ensures target == self.target();
+
+    fn raw_socketpair(&mut self, opcode:u32, family:i32, flags:i32, protocol:i32, fds:&mut [i32;2]) -> (raw:i64)
+        requires family == AF_UNIX, protocol == 0, opcode == socket_opcode(old(self).target()),
+            flags == (SOCK_SEQPACKET | SOCK_CLOEXEC) || old(self).target() is Musl && flags == SOCK_SEQPACKET,
+        ensures -4095 <= raw <= 0,
+            final(self).history() == old(self).history().push((
+                Call::SocketPair(old(self).target(),opcode,family,flags,protocol),pair_reply(*final(fds),raw))),
+            carries_slots(old(self),final(self)),
+            paired_slots(current_slots(old(self)),current_slots(final(self)),flags != SOCK_SEQPACKET,
+                flags != SOCK_SEQPACKET,pair_value(pair_reply(*final(fds),raw))),
+            final(self).pipe_history() == old(self).pipe_history(), final(self).target() == old(self).target();
+
+    fn raw_socket_setfd(&mut self, request: native_fcntl::Request) -> (raw:i64)
+        requires old(self).target() is Musl, has_slot(current_slots(old(self)),request.fd),
+            request == native_fcntl::call(old(self).target().abi(),request.fd,2,1),
+        ensures -4095 <= raw <= 0,
+            final(self).history() == old(self).history().push((
+                Call::SetFlags(request.opcode,request.fd,request.argument),native_commit::unit_word(raw))),
+            carries_slots(old(self),final(self)),
+            current_slots(final(self)) == marked(current_slots(old(self)),request.fd,raw),
+            final(self).pipe_history() == old(self).pipe_history(), final(self).target() == old(self).target();
 
     fn env_read_lock(&mut self) -> (guard: Self::EnvGuard)
         ensures final(self).pipe_history() == old(self).pipe_history(),
@@ -360,23 +371,189 @@ proof fn preserved<I: Linux>(before: &I, after: &I, event: Event)
     after.descriptor_cut();
 }
 
+pub(super) open spec fn socket_opcode(target: Target) -> u32 {
+    if target.abi() is Arm { 199 } else { 53 }
+}
+
+pub(super) open spec fn pair_value(reply: Reply) -> Result<(i32,i32),i32> {
+    match reply { Reply::SocketPair(input,output) => Ok((input,output)), _ => Err(reply->Error_0) }
+}
+
+pub(super) open spec fn pair_reply(fds:[i32;2],raw:i64) -> Reply {
+    if raw == 0 { Reply::SocketPair(fds@[0],fds@[1]) } else { native_commit::unit_word(raw) }
+}
+
+spec fn pair_call(target:Target, flags:i32) -> Call {
+    Call::SocketPair(target,socket_opcode(target),AF_UNIX,flags,0)
+}
+
+spec fn setfd_call(target:Target, fd:i32) -> Call {
+    let call = native_fcntl::call(target.abi(),fd,2,1);
+    Call::SetFlags(call.opcode,fd,call.argument)
+}
+
+spec fn socket_retry(flags:i32,raw:i64) -> bool {
+    -4095 <= raw < 0 && musl_socketpair_fallback(flags,(-(raw as int)) as i32)
+}
+
+// All cuts refer to the same actor history. A legacy success may escape
+// close-on-exec independently on either end because musl ignores both errors.
+pub(super) closed spec fn pair_route<K:Linux>(before:&K, after:&K, r:Result<(i32,i32),i32>) -> bool {
+    let cut = before.history().len() as int;
+    let primary = after.history()[cut];
+    let target = before.target();
+    let flags = SOCK_SEQPACKET | SOCK_CLOEXEC;
+    &&& native_commit::retains(before,after)
+    &&& primary.0 == pair_call(target,flags)
+    &&& after.trace() == before.trace().push(Event::SocketPair(AF_UNIX,flags,0,r))
+    &&& if event(primary) is None {
+        let legacy = after.history()[cut+1];
+        &&& target is Musl
+        &&& primary.1 matches Reply::Error(e) && musl_socketpair_fallback(flags,e)
+        &&& legacy.0 == pair_call(target,SOCK_SEQPACKET) && pair_value(legacy.1) == r
+        &&& after.slots_at(cut+1) == current_slots(before)
+        &&& paired_slots(current_slots(before),after.slots_at(cut+2),false,false,r)
+        &&& match r {
+            Ok((input,output)) => {
+                let set_input = after.history()[cut+2];
+                let set_output = after.history()[cut+3];
+                &&& after.history().len() == cut + 4
+                &&& set_input.0 == setfd_call(target,input)
+                &&& set_output.0 == setfd_call(target,output)
+                &&& after.slots_at(cut+3) == marked(after.slots_at(cut+2),input,
+                    if set_input.1 is Done { 0i64 } else { -1i64 })
+                &&& after.slots_at(cut+4) == marked(after.slots_at(cut+3),output,
+                    if set_output.1 is Done { 0i64 } else { -1i64 })
+                &&& paired_slots(current_slots(before),current_slots(after),
+                    set_input.1 is Done,set_output.1 is Done,r)
+            },
+            Err(_) => after.history().len() == cut + 2 && current_slots(after) == current_slots(before),
+        }
+    } else {
+        &&& pair_value(primary.1) == r && after.history().len() == cut + 1
+        &&& paired_slots(current_slots(before),current_slots(after),true,true,r)
+    }
+}
+
+proof fn pair_shape<K:Linux>(before:&K, after:&K, r:Result<(i32,i32),i32>)
+    requires pair_route(before,after,r),
+    ensures added_pair(before.table(),after.table(),r),
+        r is Ok ==> after.history().len() + 1 == fork_cut(before,after),
+{
+    before.descriptor_cut();
+    after.descriptor_cut();
+    let cut = before.history().len() as int;
+    if event(after.history()[cut]) is None && r is Ok {
+        project_pair(current_slots(before),current_slots(after),
+            after.history()[cut+2].1 is Done,after.history()[cut+3].1 is Done,r);
+    } else if event(after.history()[cut]) is Some {
+        project_pair(current_slots(before),current_slots(after),true,true,r);
+    }
+}
+
+proof fn mark_pair(before:Slots, opened:Slots, input:i32, output:i32, read:i64, write:i64)
+    requires paired_slots(before,opened,false,false,Ok((input,output))),
+    ensures paired_slots(before,marked(marked(opened,input,read),output,write),
+        read == 0,write == 0,Ok((input,output))),
+{
+    let after = marked(marked(opened,input,read),output,write);
+    assert(after =~= before.insert(input as u32,after[input as u32])
+        .insert(output as u32,after[output as u32]));
+}
+
+proof fn legacy_marked<K:Linux>(before:&K, refused:&K, opened:&K, first:&K, after:&K,
+    input:i32, output:i32, read:i64, write:i64)
+    requires native_commit::retains(before,refused), native_commit::retains(refused,opened),
+        native_commit::retains(opened,first), native_commit::retains(first,after),
+        current_slots(refused) == current_slots(before),
+        paired_slots(current_slots(refused),current_slots(opened),false,false,Ok((input,output))),
+        current_slots(first) == marked(current_slots(opened),input,read),
+        current_slots(after) == marked(current_slots(first),output,write),
+    ensures native_commit::retains(before,after), native_commit::retains(opened,after),
+        paired_slots(current_slots(before),current_slots(after),read == 0,write == 0,Ok((input,output))),
+{
+    native_commit::retain(before,refused,opened);
+    native_commit::retain(opened,first,after);
+    native_commit::retain(before,opened,after);
+    mark_pair(current_slots(before),current_slots(opened),input,output,read,write);
+}
+
+fn set_socket_flag<K:Linux>(io:&mut K,target:Target,fd:i32,command:i32,value:i32) -> (raw:i64)
+    requires target == old(io).target(), target is Musl,
+        has_slot(current_slots(old(io)),fd), command == 2, value == 1,
+    ensures -4095 <= raw <= 0, native_commit::retains(old(io),final(io)),
+        final(io).history() == old(io).history().push((setfd_call(target,fd),native_commit::unit_word(raw))),
+        current_slots(final(io)) == marked(current_slots(old(io)),fd,raw),
+        final(io).trace() == old(io).trace(), final(io).pipe_history() == old(io).pipe_history(),
+        final(io).target() == target,
+{
+    let request = native_fcntl::request(target,fd,command,value);
+    let result = io.raw_socket_setfd(request);
+    proof { project_event(old(io).history(),io.history().last()); }
+    result
+}
+
+fn pair_attempt<K:Linux>(io:&mut K,target:Target,opcode:u32,family:i32,flags:i32,protocol:i32,fds:&mut [i32;2])
+    -> (reply: (i64,Result<(i32,i32),i32>))
+    requires target == old(io).target(), opcode == socket_opcode(target),
+        family == AF_UNIX, protocol == 0,
+        flags == (SOCK_SEQPACKET | SOCK_CLOEXEC) || target is Musl && flags == SOCK_SEQPACKET,
+    ensures -4095 <= reply.0 <= 0, reply.1 == pair_value(pair_reply(*final(fds),reply.0)),
+        (reply.0 == 0 ==> reply.1 == Ok((final(fds)@[0],final(fds)@[1]))),
+        (reply.0 < 0 ==> reply.1 == Err((-(reply.0 as int)) as i32)),
+        native_commit::retains(old(io),final(io)),
+        final(io).history() == old(io).history().push((pair_call(target,flags),pair_reply(*final(fds),reply.0))),
+        final(io).trace() == if target is Musl && socket_retry(flags,reply.0) { old(io).trace() }
+            else { old(io).trace().push(Event::SocketPair(family,flags|SOCK_CLOEXEC,protocol,reply.1)) },
+        paired_slots(current_slots(old(io)),current_slots(final(io)),flags != SOCK_SEQPACKET,
+            flags != SOCK_SEQPACKET,reply.1),
+        final(io).target() == target, final(io).pipe_history() == old(io).pipe_history(),
+{
+    let raw = io.raw_socketpair(opcode,family,flags,protocol,fds);
+    let (value,err) = native_fcntl::finish(target,raw);
+    let r = if let Some(errno) = err { Err(errno) } else { Ok((fds[0],fds[1])) };
+    proof {
+        assert(r == pair_value(pair_reply(*fds,raw)));
+        project_event(old(io).history(),io.history().last());
+    }
+    (raw,r)
+}
+
+fn pair_raw<K:Linux>(io:&mut K,target:Target,family:i32,flags:i32,protocol:i32) -> (r:Result<(i32,i32),i32>)
+    requires target == old(io).target(), family == AF_UNIX, flags == (SOCK_SEQPACKET | SOCK_CLOEXEC), protocol == 0,
+    ensures pair_route(old(io),final(io),r),
+        final(io).pipe_history() == old(io).pipe_history(),
+{
+    proof_decl! { let ghost before = *io; }
+    let mut fds = [-1i32;2];
+    let opcode = if matches!(target.architecture(),native_commit::Abi::Arm) { 199 } else { 53 };
+    proof {
+        assert((SOCK_SEQPACKET | SOCK_CLOEXEC) & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == SOCK_SEQPACKET) by (bit_vector);
+        assert((SOCK_SEQPACKET | SOCK_CLOEXEC) & (SOCK_CLOEXEC | SOCK_NONBLOCK) == SOCK_CLOEXEC) by (bit_vector);
+        assert(SOCK_SEQPACKET & (SOCK_CLOEXEC | SOCK_NONBLOCK) == 0) by (bit_vector);
+        assert((SOCK_SEQPACKET | SOCK_CLOEXEC) & SOCK_CLOEXEC == SOCK_CLOEXEC) by (bit_vector);
+        assert((SOCK_SEQPACKET | SOCK_CLOEXEC) & SOCK_NONBLOCK == 0) by (bit_vector);
+        assert((SOCK_SEQPACKET | SOCK_CLOEXEC) | SOCK_CLOEXEC == (SOCK_SEQPACKET | SOCK_CLOEXEC)) by (bit_vector);
+    }
+    match target {
+        Target::Gnu(_) => pinned!("gnu-socketpair"),
+        Target::Musl(_) => pinned!("musl-socketpair"),
+    }
+}
+
 fn allocate_pair<K: Linux>(io: &mut K, family: i32, flags: i32, protocol: i32)
     -> (r: Result<(i32,i32),i32>)
     requires family == AF_UNIX, flags == (SOCK_SEQPACKET | SOCK_CLOEXEC), protocol == 0,
     ensures final(io).pipe_history() == old(io).pipe_history(),
         final(io).trace() == old(io).trace().push(Event::SocketPair(family,flags,protocol,r)),
         native_commit::retains(old(io),final(io)),
-        paired_slots(current_slots(old(io)),current_slots(final(io)),flags,r),
-        final(io).history().len() == old(io).history().len() + 1,
-        added_pair(old(io).table(),final(io).table(),flags,r),
+        added_pair(old(io).table(),final(io).table(),r), pair_route(old(io),final(io),r),
+        r is Ok ==> final(io).history().len() + 1 == fork_cut(old(io),final(io)),
+        (r is Err ==> current_slots(final(io)) == current_slots(old(io))),
 {
-    let result = io.raw_socketpair(family,flags,protocol);
-    proof {
-        projected(old(io),io,Event::SocketPair(family,flags,protocol,result),Reply::Done);
-        old(io).descriptor_cut();
-        io.descriptor_cut();
-        project_pair(current_slots(old(io)),current_slots(io),flags,result);
-    }
+    let target = io.open_target();
+    let result = pair_raw(io,target,family,flags,protocol);
+    proof { pair_shape(old(io),io,result); }
     result
 }
 
@@ -469,10 +646,11 @@ fn socketpair<K: Linux>(io: &mut K, fam: i32, ty: i32) -> (r: Result<(i32,i32),i
     ensures final(io).pipe_history() == old(io).pipe_history(),
         final(io).trace() == old(io).trace().push(
         Event::SocketPair(fam,ty|SOCK_CLOEXEC,0,r)),
-        added_pair(old(io).table(),final(io).table(),ty|SOCK_CLOEXEC,r),
+        added_pair(old(io).table(),final(io).table(),r),
+        pair_route(old(io),final(io),r),
         native_commit::retains(old(io),final(io)),
-        paired_slots(current_slots(old(io)),current_slots(final(io)),ty|SOCK_CLOEXEC,r),
-        final(io).history().len() == old(io).history().len() + 1,
+        r is Ok ==> final(io).history().len() + 1 == fork_cut(old(io),final(io)),
+        r is Err ==> current_slots(final(io)) == current_slots(old(io)),
 {
     pinned!("socketpair")
 }
@@ -481,15 +659,14 @@ fn allocate<K: Linux>(io: &mut K) -> (r: Result<(i32,i32),i32>)
     ensures final(io).pipe_history() == old(io).pipe_history(),
         final(io).trace() == old(io).trace().push(
         Event::SocketPair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,r)),
-        added_pair(old(io).table(),final(io).table(),SOCK_SEQPACKET|SOCK_CLOEXEC,r),
+        added_pair(old(io).table(),final(io).table(),r),
+        pair_route(old(io),final(io),r),
         native_commit::retains(old(io),final(io)),
-        paired_slots(current_slots(old(io)),current_slots(final(io)),SOCK_SEQPACKET|SOCK_CLOEXEC,r),
-        final(io).history().len() == old(io).history().len() + 1,
+        r is Ok ==> final(io).history().len() + 1 == fork_cut(old(io),final(io)),
+        r is Err ==> current_slots(final(io)) == current_slots(old(io)),
         r matches Ok((input,output)) ==> pair_at(final(io).table(),input,output),
 {
-    let reply = pinned!("allocate");
-    proof { assert((SOCK_SEQPACKET|SOCK_CLOEXEC)&SOCK_CLOEXEC == SOCK_CLOEXEC) by (bit_vector); }
-    reply
+    pinned!("allocate")
 }
 
 fn fork<K: Linux>(io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>,
@@ -714,7 +891,6 @@ fn supervised_child_command<
         old(pipe).image().1 != native_invocation::libc::SIG_ERR,
         output >= 3, old(io).table() == directory.table(),
         old(io).table().contains_key(output as u32),
-        old(io).table()[output as u32].close_on_exec,
     ensures final(io).table() == old(io).table(),
         final(group).pid() == old(group).pid(),
         terminal_writer(final(io).trace(),old(io).trace(),output,match end {
@@ -731,7 +907,7 @@ fn supervised_child_command<
             &&& installed_from_command(&child,fork@)
             &&& installed_override(&child,borrowed(env))
             &&& supervised_command::installed_image(&child).5.0 == directory.pid()
-            &&& !supervised_command::installed_image(&child).3.contains_key(output as u32)
+            &&& installed_writer(&child,output,old(io).table())
         },
 {
     proof {
@@ -768,12 +944,19 @@ fn supervised_child_command<
                 let image = supervised_command::installed_image(state);
                 crate::exec_runtime::installed_descriptor(
                     image,(state.table(),image.4),image.5,output as u32);
-                assert(!image.3.contains_key(output as u32));
+                assert(installed_writer(state,output,old(io).table()));
             }
             Ok(verus_exec_expr!(Ghost(($child,$command,$hooks@))))
         }};
     }
     include!(concat!(env!("RUST_EXEC_TAIL"), "/supervised-fork-command.rs"))
+}
+
+#[cfg(pinned_response)]
+spec fn installed_writer<C:Child>(child:&C, fd:i32, inherited:DescriptorTable) -> bool {
+    let writer = inherited[fd as u32];
+    crate::exec_runtime::installed_fd(supervised_command::installed_image(child).3,fd as u32)
+        == if writer.close_on_exec { None } else { Some(writer.description) }
 }
 
 #[cfg(pinned_response)]
@@ -969,7 +1152,7 @@ fn drop_pair<K: Linux>(io: &mut K,input: i32,output: i32)
 }
 
 proof fn unpair(before: DescriptorTable, after: DescriptorTable, input: i32,output: i32)
-    requires added_pair(before,after,SOCK_SEQPACKET|SOCK_CLOEXEC,Ok((input,output))),
+    requires added_pair(before,after,Ok((input,output))),
     ensures after.remove(output as u32).remove(input as u32) == before,
 {
     assert(after.remove(output as u32).remove(input as u32) =~= before);
@@ -1031,20 +1214,24 @@ pub(super) open spec fn channel_endpoints(start: Seq<Event>, trace: Seq<Event>) 
     } else { None }
 }
 
-pub(super) open spec fn fork_cut<I:Observations>(before:&I) -> int {
-    before.history().len() as int + 2
+pub(super) open spec fn fork_cut<I:Observations>(before:&I, after:&I) -> int {
+    let start = before.history().len() as int;
+    start + if event(after.history()[start]) is None { 5int } else { 2int }
 }
 
 proof fn retain_birth<I:Linux>(before:&I,locked:&I,forked:&I,after:&I,reply:Result<i32,i32>,origin:ForkOrigin)
-    requires locked.history().len() == fork_cut(before),
+    requires before.history().len() < locked.history().len(),
+        locked.history().len() == fork_cut(before,locked),
+        native_commit::retains(before,locked),
         forked.history() == locked.history().push((Call::ForkChannel(Event::Fork(reply,Some(origin))),Reply::Done)),
         origin.2 == descriptors(current_slots(locked)),
         native_commit::retains(locked,forked), native_commit::retains(forked,after),
-    ensures origin.2 == descriptors(after.slots_at(fork_cut(before))),
-        after.history()[fork_cut(before)].0 == Call::ForkChannel(Event::Fork(reply,Some(origin))),
+    ensures origin.2 == descriptors(after.slots_at(fork_cut(before,after))),
+        after.history()[fork_cut(before,after)].0 == Call::ForkChannel(Event::Fork(reply,Some(origin))),
 {
     native_commit::retain(locked,forked,after);
-    assert(after.history()[fork_cut(before)] == forked.history()[fork_cut(before)]);
+    assert(after.history()[before.history().len() as int] == locked.history()[before.history().len() as int]);
+    assert(after.history()[fork_cut(before,after)] == forked.history()[fork_cut(before,after)]);
 }
 
 pub(super) fn ordinary_fork<K: Linux>(
@@ -1060,8 +1247,8 @@ pub(super) fn ordinary_fork<K: Linux>(
         view@ is Parent ==> side is Parent,
         channel_origin(old(io).trace(),final(io).trace()) matches Some(origin) ==> {
             &&& origin.1 == command@ && origin.4 == env@ && retains(old(io).table(),origin.2)
-            &&& origin.2 == descriptors(final(io).slots_at(fork_cut(old(io))))
-            &&& final(io).history()[fork_cut(old(io))].0 matches Call::ForkChannel(Event::Fork(_,Some(at_birth)))
+            &&& origin.2 == descriptors(final(io).slots_at(fork_cut(old(io),final(io))))
+            &&& final(io).history()[fork_cut(old(io),final(io))].0 matches Call::ForkChannel(Event::Fork(_,Some(at_birth)))
                 && at_birth == origin
         },
         view@ is Child && side is Parent ==> (side matches LaunchSide::Parent(Outcome::Error(_))
@@ -1073,7 +1260,6 @@ pub(super) fn ordinary_fork<K: Linux>(
             final(io).table() == old(io).table(),
         side matches LaunchSide::Child { output } ==>
             output >= 3 && final(io).table().contains_key(output as u32)
-                && final(io).table()[output as u32].close_on_exec
                 && !old(io).table().contains_key(output as u32)
                 && final(io).table() == old(io).table().insert(output as u32,final(io).table()[output as u32])
                 && final(io).table().remove(output as u32) == old(io).table()
@@ -1104,6 +1290,8 @@ pub(super) fn ordinary_fork<K: Linux>(
     let ghost forked = *io;
     proof {
         native_commit::retain(old(io),&allocated,&locked);
+        assert(locked.history()[old(io).history().len() as int]
+            == allocated.history()[old(io).history().len() as int]);
         native_commit::retain(old(io),&locked,io);
     }
     let pid = match reply {
@@ -1253,7 +1441,7 @@ fn fork_child<
                 &&& installed_from_command(&child,origin@.1)
                 &&& installed_override(&child,origin@.4)
                 &&& supervised_command::installed_image(&child).5.0 == origin@.0.1
-                &&& !supervised_command::installed_image(&child).3.contains_key(output as u32)
+                &&& installed_writer(&child,output,origin@.2)
                 &&& native_pipes::captured_lease(origin@.1.1,1) matches Some(owners) ==>
                     forall|i:int| 0 <= i < owners.len() ==> {
                         let owner = #[trigger] owners[i];

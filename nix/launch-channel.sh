@@ -13,6 +13,43 @@ block '78p' "$spawn" | sed \
   -e 's/sys::net::Socket::new_pair(libc::AF_UNIX, libc::SOCK_SEQPACKET)/socketpair(io, AF_UNIX, SOCK_SEQPACKET)/' \
   -e '/^}$/i\        Ok((input,output))' > "$out/channel-allocate.rs"
 
+# On both targets musl expands socketcall to the direct syscall, then
+# __syscall_ret. Neither architecture supplies the socketcall multiplexor.
+(cd "$muslSrc" && sha256sum --check) <<'HASHES'
+3205c2934f631ad7b1ac79a9367db62d33eca767c5641eebfd7cb2c646c58f84  src/network/socketpair.c
+4f9158fa2a76d09d5e51c432c47f3ea67eb5ded62b3964cb277791a4997b79c8  src/internal/syscall.h
+HASHES
+(cd "$gnuSrc" && sha256sum --check) <<'HASHES'
+7ee150ce443b4c5670789dbd616049458023bdda8b078d8b3c4596acac539b22  sysdeps/unix/sysv/linux/socketpair.c
+HASHES
+grep -Eq '^#define __ASSUME_SOCKETPAIR_SYSCALL[[:blank:]]+1$' "$gnuSrc/sysdeps/unix/sysv/linux/kernel-features.h"
+grep -Eq '^#define __NR_socketpair[[:blank:]]+199$' "$muslSrc/arch/aarch64/bits/syscall.h.in"
+grep -Eq '^#define __NR_socketpair[[:blank:]]+53$' "$muslSrc/arch/x86_64/bits/syscall.h.in"
+for arch in aarch64 x86_64; do
+  if grep -Eq '^#define __NR_socketcall[[:blank:]]' "$muslSrc/arch/$arch/bits/syscall.h.in"; then exit 1; fi
+done
+grep -Eq '^#define SOCK_CLOEXEC[[:blank:]]+02000000$' "$muslSrc/include/sys/socket.h"
+grep -Eq '^#define SOCK_NONBLOCK[[:blank:]]+04000$' "$muslSrc/include/sys/socket.h"
+grep -Eq '^#define EINVAL[[:blank:]]+22$' "$muslSrc/arch/generic/bits/errno.h"
+grep -Eq '^#define EPROTONOSUPPORT[[:blank:]]+93$' "$muslSrc/arch/generic/bits/errno.h"
+
+sed -n 's/.*return INLINE_SYSCALL_CALL (socketpair, domain, type, protocol, \&sv\[0\]);/pair_attempt(io,target,opcode,family,flags,protocol,\&mut fds).1/p' \
+  "$gnuSrc/sysdeps/unix/sysv/linux/socketpair.c" > "$out/channel-gnu-socketpair.rs"
+
+block '8,24p' "$muslSrc/src/network/socketpair.c" | sed \
+  -e 's/int r = socketcall(socketpair, domain, type, protocol, fd, 0, 0);/let (first,reply) = pair_attempt(io,target,opcode,family,flags,protocol,\&mut fds);/' \
+  -e 's/if (r<0 \&\& (errno==EINVAL || errno==EPROTONOSUPPORT)/if first < 0 \&\& (reply == Err(22) || reply == Err(93))/' \
+  -e 's/\&\& (type\&(SOCK_CLOEXEC|SOCK_NONBLOCK))) {/\&\& flags \& (SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 { proof_decl! { let ghost refused = *io; }/' \
+  -e ':retry; /r = socketcall(socketpair, domain,$/{N;N;s/r = socketcall(socketpair, domain,[[:space:]]*type \& ~(SOCK_CLOEXEC|SOCK_NONBLOCK),[[:space:]]*protocol, fd, 0, 0);/let (raw,retry) = pair_attempt(io,target,opcode,family,flags \& !(SOCK_CLOEXEC | SOCK_NONBLOCK),protocol,\&mut fds);/;}' \
+  -e 's/if (r < 0) return r;/if raw < 0 { proof! { native_commit::retain(\&before,\&refused,io); } return retry; } proof_decl! { let ghost opened = *io; }/' \
+  -e 's/if (type \& SOCK_CLOEXEC) {/if flags \& SOCK_CLOEXEC != 0 {/' \
+  -e 's/__syscall(SYS_fcntl, fd\[0\], F_SETFD, FD_CLOEXEC);/let read = set_socket_flag(io,target,fds[0],2,1); proof_decl! { let ghost marked_input = *io; }/' \
+  -e 's/__syscall(SYS_fcntl, fd\[1\], F_SETFD, FD_CLOEXEC);/let write = set_socket_flag(io,target,fds[1],2,1); proof! { legacy_marked(\&before,\&refused,\&opened,\&marked_input,io,fds[0],fds[1],read,write); }/' \
+  -e '/if (type \& SOCK_NONBLOCK) {/,/^[[:blank:]]*}/c\        proof! { assert(flags \& SOCK_NONBLOCK == 0); }\n        return retry;' \
+  -e 's/return r;/reply/' > "$out/channel-musl-socketpair.rs"
+test -s "$out/channel-gnu-socketpair.rs"
+test -s "$out/channel-musl-socketpair.rs"
+
 # The first non-EINTR branch owns the rest of the protocol.
 block '138,164p' "$spawn" | sed \
   -e 's/^        loop {$/        verus_exec_expr! { loop\n            invariant same_recv(io, start, input), start == old(io).trace(), io.table() == old(io).table(), io.pipe_history() == old(io).pipe_history(), unchanged_slots(old(io),io), native_commit::retains(old(io),io),\n            decreases io.recv_interrupts(),\n        {/' \

@@ -83,7 +83,6 @@ pub(super) trait Linux: Sized + Bounds + crate::launch_channel::Linux<History=Pi
         ensures r == Self::raw_errno(*error);
     spec fn error(&self) -> i32;
 
-    fn open_target(&self) -> (target: fcntl::Target) ensures target == self.target();
     spec fn checks_ub(&self) -> bool;
     fn library_ub_checks(&self) -> (enabled: bool) ensures enabled == self.checks_ub();
     fn errno_word(&self) -> (errno: i32) ensures errno == self.error();

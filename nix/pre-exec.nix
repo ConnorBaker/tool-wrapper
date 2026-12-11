@@ -1,10 +1,13 @@
 {
   runCommand,
   rustPlatform,
+  muslSrc,
+  gnuSrc,
   staticRustLibSrc,
   vendor,
+  xz,
 }:
-runCommand "rust-linux-pre-exec" { } ''
+runCommand "rust-linux-pre-exec" { nativeBuildInputs = [ xz ]; } ''
   cat > expected <<'HASHES'
   1c0f874f1835e5befa6e8bdd65450903f475248b525d3b7b5e1ce861311a21d0  sys/process/unix/unix.rs
   44b7650a8fba666cd49bcf6af7e34c28a53bb0a49c2c6730f9516989db703bbd  sys/process/unix/common.rs
@@ -56,6 +59,9 @@ runCommand "rust-linux-pre-exec" { } ''
   test "$(sed -n '149p' "$reader")" = '                    assert!(p.wait().is_ok(), "wait() should either return Ok or panic");'
   test "$(sed -n '150p' "$reader")" = '                    return Err(Error::from_raw_os_error(errno));'
   test "$(sed -n '152p' "$reader")" = '                Err(ref e) if e.is_interrupted() => {}'
+  muslSrc=${muslSrc}
+  tar -xf ${gnuSrc} -C "$TMPDIR" glibc-2.44/sysdeps/unix/sysv/linux/{socketpair.c,kernel-features.h}
+  gnuSrc="$TMPDIR/glibc-2.44"
   source ${./launch-channel.sh}
 
   # Keep the native arm and parent adapter around the two returning calls.

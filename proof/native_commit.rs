@@ -43,6 +43,7 @@ pub(super) enum Call {
     Close(u32, i32),
     Pipe(u32),
     Pipe2(u32, i32),
+    SocketPair(crate::native_fcntl::Target,u32,i32,i32,i32),
     ForkChannel(crate::launch_channel::Event),
     ForkChannelClose(u32,i32),
     // A completed caller invocation. Done acknowledges the checkpoint.
@@ -51,7 +52,7 @@ pub(super) enum Call {
     CallerDropped(int, bool),
 }
 
-pub(super) enum Reply { Opened(i32), PipeEnds(i32,i32), Done, Error(i32), Metadata(Stat), Flags(u32) }
+pub(super) enum Reply { Opened(i32), PipeEnds(i32,i32), SocketPair(i32,i32), Done, Error(i32), Metadata(Stat), Flags(u32) }
 
 pub(super) open spec fn fd_reply(r: Result<i32,i32>) -> Reply {
     match r { Ok(fd) => Reply::Opened(fd), Err(e) => Reply::Error(e) }
