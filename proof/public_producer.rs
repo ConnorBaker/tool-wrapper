@@ -9,12 +9,18 @@ use vstd::prelude::*;
 
 #[cfg(pinned_response)]
 use crate::{
-    child::Outcome, command_drop, inheritance::{self as files, HookTarget}, launch::{self, Stage},
+    child::Outcome,
+    command_drop,
+    inheritance::{self as files, HookTarget},
+    launch::{self, Stage},
     native_child, native_commit,
     native_delivery::{self as delivery, Architecture, Libc, ProcessId},
     native_pipes::native_parent::{self, ForkTimeline, LaunchWriter, ParentRelease},
     native_pipes::{Command as NativeCommand, Lease, retire_configured_stdio},
-    native_signals, native_wait::Error, scratch_lease::public::ScratchDirectory, signals::{self, SignalIo},
+    native_signals,
+    native_wait::Error,
+    scratch_lease::public::ScratchDirectory,
+    signals::{self, SignalIo},
 };
 
 verus! {
