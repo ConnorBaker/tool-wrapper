@@ -160,7 +160,8 @@ pub(super) trait Views<'a>: ImageData {
             ptr@.addr == Self::byte_pointer(bytes)@.addr,
             ptr@.provenance == Self::byte_pointer(bytes)@.provenance,
         ensures r.count == count, r.bytes@ == bytes@.take(count * WIDTH),
-            r.bytes.address() == Some(ptr@.addr as int);
+            Self::byte_pointer(r.bytes) == Self::byte_pointer(bytes),
+            r.bytes.address() == bytes.address();
 
     spec fn rows(bytes: Seq<u8>, count: usize) -> Seq<WireRow>;
 
@@ -178,7 +179,7 @@ pub(super) trait Views<'a>: ImageData {
 pub(super) trait Slices<'a>: Views<'a> {
     type State: Trace;
     spec fn ready(self, state: &Self::State) -> bool;
-    spec fn borrowed(self, state: &Self::State, at:u64, len:u64, address:Option<int>) -> bool;
+    spec fn borrowed(self, state: &Self::State, at:u64, len:u64, address:Option<int>, ptr:*const u8) -> bool;
 
     fn read_bytes_at(self, at: u64, len: u64, state: &mut Self::State) -> (r: Result<Slice<'a>, Error>)
         requires self.ready(old(state)), old(state).terminal() is None,
@@ -189,7 +190,8 @@ pub(super) trait Slices<'a>: Views<'a> {
             final(state).terminal() is Some ==> len > 0 && available(self,at,len),
             r matches Ok(bytes) ==> self.image().len() <= u64::MAX &&
                 bytes@.len() == len && located(self.image(), at as int, bytes@)
-                && (len > 0 ==> bytes.address() is Some && self.borrowed(final(state),at,len,bytes.address()));
+                && (len > 0 ==> bytes.address() is Some)
+                && self.borrowed(final(state),at,len,bytes.address(),Self::byte_pointer(bytes));
 
 }
 
@@ -253,7 +255,7 @@ trait TypedSlices<'a>: Slices<'a> {
             map_ok(r, |w| count_of(w)), on(count * WIDTH <= usize::MAX, at, (count * WIDTH) as u64), old(state), final(state)),
             r matches Ok(Some(w)) ==> w.count == count && w.bytes@.len() == count * WIDTH &&
                 located(ImageData::image(*self),at as int,w.bytes@) &&
-                (count * WIDTH > 0 ==> self.borrowed(final(state),at,(count * WIDTH) as u64,w.bytes.address())),
+                self.borrowed(final(state),at,(count * WIDTH) as u64,w.bytes.address(),Self::byte_pointer(w.bytes)),
     {
         broadcast use append_empty, append_one;
         let reader = Positioned::<Self,WIDTH>(*self);
@@ -395,7 +397,7 @@ impl Header {
         requires old(state).terminal() is None, Slices::ready(*data,old(state)),
         ensures finished(data,self.program_table(*data).0,map_ok(r, |w| count_of(w)),self.program_table(*data).1,old(state),final(state)),
             r matches Ok(Some(w)) ==> w.bytes@.len() == 56 * w.count &&
-                (w.count > 0 ==> data.borrowed(final(state),self.e_phoff,(56*w.count) as u64,w.bytes.address())),
+                data.borrowed(final(state),self.e_phoff,(56*w.count) as u64,w.bytes.address(),R::byte_pointer(w.bytes)),
     {
         broadcast use append_assoc, append_empty;
         include!(concat!(env!("OBJECT_ELF_FIELDS"), "/program_table.rs"))
@@ -407,7 +409,7 @@ impl Header {
         ensures finished(data,self.section_table(*data).0,map_ok(r, |w| count_of(w)),self.section_table(*data).1,old(state),final(state)),
             r matches Ok(Some(w)) ==> w.bytes@.len() == 64 * w.count &&
                 located(ImageData::image(*data),self.e_shoff as int,w.bytes@) &&
-                (w.count > 0 ==> data.borrowed(final(state),self.e_shoff,(64*w.count) as u64,w.bytes.address())),
+                data.borrowed(final(state),self.e_shoff,(64*w.count) as u64,w.bytes.address(),R::byte_pointer(w.bytes)),
     {
         broadcast use append_assoc, append_empty;
         include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_table.rs"))

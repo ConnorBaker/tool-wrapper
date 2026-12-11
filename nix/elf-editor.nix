@@ -1,4 +1,8 @@
-{ runCommand }:
+{
+  runCommand,
+  rustPlatform,
+  staticRustLibSrc,
+}:
 runCommand "native-elf-editor" { } ''
   mkdir -p "$out"
   artifact=${../src/artifact.rs}
@@ -16,6 +20,25 @@ runCommand "native-elf-editor" { } ''
     ' "$1"
   }
   wrap() { { echo '{'; cat; echo '}'; } > "$out/$1.rs"; }
+  slice_index=${rustPlatform.rustLibSrc}/core/src/slice/index.rs
+  sha256sum --check <<EOF
+  8c2d4f2dd29808136d4a45878010f2edb7c64c3c197d564f86d034b33df4e8ec  $slice_index
+  EOF
+  cmp "$slice_index" ${staticRustLibSrc}/core/src/slice/index.rs
+  test "$(body "$slice_index" '    fn index(&self, index: I)' '    ' | sed '1d')" = \
+    '        index.index(self)'
+  body "$slice_index" 'const unsafe fn get_offset_len_noubcheck<T>(' "" |
+    sed -n '/    let ptr =/p; /    crate::intrinsics::aggregate_raw_ptr/p' |
+    sed 's/ptr as \*const T/V::thin(slice)/;
+      s/unsafe { crate::intrinsics::offset(ptr, offset) }/V::advance(slice, ptr, offset)/;
+      s/crate::intrinsics::aggregate_raw_ptr(ptr, len)/(ptr, len)/' | wrap rust_offset_len
+  sed -n '/^const unsafe impl<T> SliceIndex<\[T\]> for ops::Range<usize> {$/,/^}$/p' \
+    "$slice_index" > "$TMPDIR/range"
+  body "$TMPDIR/range" '    fn index(self, slice: &[T]) -> &[T] {' '    ' |
+    sed -z 's/if let Some(new_len) = \(.*\)\n *\&\& \(.*\)\n *{\n/match \1 {\n Some(new_len) if \2 => {\n/' |
+    sed '1d; /^ *\/\//d; s/self\./range./g; s/} else {/}, _ => {/;
+      s/unsafe { \&\*get_offset_len_noubcheck(\(.*\)) }/let (ptr,len) = offset_len::<V>(\1); Some(V::shared(slice,ptr,len))/;' |
+    { cat; echo '}'; } | wrap rust_slice_index
   unsupported() {
     sed -z 's/io::Error::new(\n *io::ErrorKind::Unsupported,\n *"\([^"]*\)",\n *)/diagnostic(Error::'"$1"', b"\1")/g'
   }
@@ -49,7 +72,7 @@ runCommand "native-elf-editor" { } ''
       s/\&mut self.file/\&mut state.io/; s/|file, at, len| file.read(at, len),/load, \&mut state.cache,/' | wrap cache_load
   body "$ranges" 'pub(crate) fn within(' "" | sed -n '/    let range =/,/    Some(bytes)/p' |
     sed '/    proof_decl!/d; /    proof! {/,/^    }/d;
-      s/let bytes = \&region\[range\];/let bytes = V::subslice(region,range);/' | wrap memory_window
+      s/let bytes = \&region\[range\];/let bytes = slice_index::<V>(region,range)?;/' | wrap memory_window
   body "$reader" '    fn read_bytes_at(' '    ' | sed '1d' > "$TMPDIR/bytes"
   test "$(sed '/^            Artifact::Bytes(bytes) => /d' "$TMPDIR/bytes")" = "$(printf '%s\n' \
     '        match self.file {' \

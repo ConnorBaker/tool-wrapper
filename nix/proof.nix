@@ -264,7 +264,9 @@ let
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   archiveMetadata = pkgs.callPackage ./archive-metadata.nix { inherit vendor; };
-  nativeElfEditor = pkgs.callPackage ./elf-editor.nix { };
+  nativeElfEditor = pkgs.callPackage ./elf-editor.nix {
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   nativeArtifactRead = pkgs.callPackage ./artifact-read.nix { inherit vendor; };
   unixFileExt = pkgs.callPackage ./exact-read.nix { };
   responseStream = pkgs.callPackage ./response-stream.nix { };

@@ -42,19 +42,20 @@ pub(super) open spec fn issued<'a, R: Slices<'a>, const WIDTH: usize>(
             &&& new_state.calls() == old_state.calls().push((offset, len))
             &&& r matches Ok(b) ==> offset + len <= before.image().len() &&
                 b.bytes@ == before.image().subrange(offset as int, offset + len) &&
-                (len > 0 ==> before.borrowed(new_state,offset,len,b.bytes.address()))
+                before.borrowed(new_state,offset,len,b.bytes.address(),R::byte_pointer(b.bytes))
         },
         None => r == Err(Error::Malformed) && new_state.calls() == old_state.calls() && new_state.terminal() is None,
     }
 }
 
 // Pass the pinned cast operands to the Rust reference constructor model.
-spec fn guarded<'a, const WIDTH: usize, const ALIGN: usize>(input: Slice<'a>, base: *const u8, count: usize,
+spec fn guarded<'a, R: Views<'a>, const WIDTH: usize, const ALIGN: usize>(
+    input: Slice<'a>, base: *const u8, count: usize,
     result: Result<(Borrow<'a, WIDTH>, &[u8]), ()>) -> bool {
     &&& result.is_ok() == (count * WIDTH <= input@.len() && base@.addr % ALIGN == 0)
     &&& result matches Ok((typed, tail)) ==> {
-        &&& typed.count == count && typed.bytes.address() == Some(base@.addr as int)
-        &&& (input.address() is Some ==> typed.bytes.address() == input.address())
+        &&& typed.count == count && typed.bytes.address() == input.address()
+        &&& R::byte_pointer(typed.bytes) == base
         &&& typed.bytes@ == input@.take(count * WIDTH)
         &&& tail@ == input@.skip(count * WIDTH)
     }
@@ -63,13 +64,13 @@ spec fn guarded<'a, const WIDTH: usize, const ALIGN: usize>(input: Slice<'a>, ba
 fn pod_single<'a, R: Views<'a>, const WIDTH: usize, const ALIGN: usize>(source: Slice<'a>)
     -> (r: Result<(Borrow<'a, WIDTH>, &'a [u8]), ()>)
     requires ALIGN > 0,
-    ensures guarded::<WIDTH,ALIGN>(source,R::byte_pointer(source),1,r),
+    ensures guarded::<R,WIDTH,ALIGN>(source,R::byte_pointer(source),1,r),
 { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/pod_single.rs")) }
 
 fn pod_slice<'a, R: Views<'a>, const WIDTH: usize, const ALIGN: usize>(source: Slice<'a>, count: usize)
     -> (r: Result<(Borrow<'a, WIDTH>, &'a [u8]), ()>)
     requires ALIGN > 0,
-    ensures guarded::<WIDTH,ALIGN>(source,R::byte_pointer(source),count,r),
+    ensures guarded::<R,WIDTH,ALIGN>(source,R::byte_pointer(source),count,r),
 { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/pod_slice.rs")) }
 
 pub(super) struct Positioned<R, const WIDTH: usize>(pub(super) R);
@@ -84,20 +85,21 @@ impl<'a, R: Slices<'a>, const WIDTH: usize> Positioned<R, WIDTH> {
             r matches Ok(bytes) ==> bytes@ == self.0.image().subrange(*old(offset) as int, *old(offset) + size)
                 && *old(offset) + size <= self.0.image().len()
                 && *final(offset) == *old(offset) + size
-                && (size > 0 ==> bytes.address() is Some && self.0.borrowed(final(state),*old(offset),size,bytes.address())),
+                && (size > 0 ==> bytes.address() is Some)
+                && self.0.borrowed(final(state),*old(offset),size,bytes.address(),R::byte_pointer(bytes)),
             r.is_err() ==> *final(offset) == *old(offset),
     { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/typed_read_bytes.rs")) }
 
     fn cast_one(bytes: Slice<'a>) -> (r: Result<(Borrow<'a, WIDTH>, &'a [u8]), Error>)
         requires bytes@.len() == WIDTH,
         ensures r matches Ok((b, _)) && b.count == 1 && b.bytes@ == bytes@ &&
-            (bytes.address() is Some ==> b.bytes.address() == bytes.address()),
+            b.bytes.address() == bytes.address() && R::byte_pointer(b.bytes) == R::byte_pointer(bytes),
     { pod_single::<R,WIDTH,1>(bytes).map_err(|_| Error::Malformed) }
 
     fn cast_slice(bytes: Slice<'a>, count: usize) -> (r: Result<(Borrow<'a, WIDTH>, &'a [u8]), Error>)
         requires bytes@.len() == count * WIDTH,
         ensures r matches Ok((b, _)) && b.count == count && b.bytes@ == bytes@ &&
-            (bytes.address() is Some ==> b.bytes.address() == bytes.address()),
+            b.bytes.address() == bytes.address() && R::byte_pointer(b.bytes) == R::byte_pointer(bytes),
     { pod_slice::<R,WIDTH,1>(bytes,count).map_err(|_| Error::Malformed) }
 
     fn read(&self, offset: &mut u64, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, Error>)

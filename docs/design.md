@@ -270,9 +270,11 @@ Each typed read of one record requests its wire width. A typed slice asks
 for its element count times the wire width at the same offset. A count
 whose byte length cannot be represented is rejected before any byte
 request. On success the typed view starts at the first byte of the
-returned interval. In a memory image an empty byte interval borrows at
-its declared coordinate, including EOF. A zero-length file read needs
-no cache allocation.
+returned interval. In a memory image that coordinate uses the original
+slice's provenance and its start address plus the checked displacement.
+The address calculation does not wrap. An empty byte interval retains
+its declared coordinate, including the one-past-end address at EOF.
+A zero-length file read needs no cache allocation.
 [Shared admission and table selection](../src/artifact/table_driver.rs) · [Wire refinement](../proof/elf_wire_admission.rs)
 
 A file edit starts with a status check on the admitted descriptor. Failure
@@ -291,9 +293,10 @@ A borrowed-buffer edit has no descriptor or metadata cache reads. Each
 metadata request borrows its checked window directly from the supplied
 slice, preserving the declared address even for duplicate byte sequences.
 It uses the same version and edit laws as a file. Validated payload writes
-copy into the supplied slice and cannot fail. A planning failure leaves
-the slice unchanged. A later failure to allocate a payload buffer
-preserves the earlier approved disjoint edits.
+overwrite exactly the selected interval of the supplied mutable slice
+and cannot fail. A planning failure leaves the slice unchanged. A later
+failure to allocate a payload buffer preserves the earlier approved
+disjoint edits.
 [Borrowed edit composition](../proof/elf_wire_admission.rs) · [Artifact read](../proof/artifact_read.rs)
 
 A file-backed metadata inspection denotes a prefix of positioned reads of
