@@ -232,7 +232,7 @@ verus! {
     ensures exists|buf:&mut [u8]| #[trigger] read.ensures((at,buf),reply)
         && buf@ == old(buffer)@ && final(buf)@ == final(buffer)@,
 ))]
-fn fill_buffer<E, R: FnOnce(u64, &mut [u8]) -> Result<(), E>>(
+pub(super) fn fill_buffer<E, R: FnOnce(u64, &mut [u8]) -> Result<(), E>>(
     read: R,
     at: u64,
     buffer: &mut [u8],

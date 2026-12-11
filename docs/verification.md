@@ -162,6 +162,21 @@ one byte and the source to an absolute one-byte component. Linux traces check
 the dependency calls on real paths. [Native adapter checks](../proof/native_publication.rs)
 · [Publication law](../src/output/publication.rs) · [Linux trace](../nix/tests/producer_effects.py)
 
+The public publication branches preserve the reservation owner and its child
+path through construction, inspection, and commit. The proof checks
+`PendingOutput::publish` and the `Tool::publish_output` dispatch with the
+same ordered publication and producer laws. Its consuming proof calls the
+pinned `TempDir` destructor law on the same owner after the publication
+observations. Source-checked Rust drop scopes bind the tool's rejected
+construction and supervision branches to that destructor as well. Recursive
+removal follows the native filesystem contract and its result stays outside
+the publication report. Each invoked builder and editor follows its own
+call contract. The error formatting proof preserves the knowledge label,
+operation label, and original cause, stopping after the first formatter
+failure. `Error::source` borrows the original error.
+[Public proof](../proof/public_publication.rs) · [Cleanup adapter](../proof/native_reservation.rs)
+· [Public fixtures](../src/output/tests.rs)
+
 The native publication proof also checks the returning paths on both
 supported Linux ABIs for arbitrary admitted pathname bytes. The parent
 open uses `openat(AT_FDCWD, …)` on aarch64 and `open(…)` on x86-64,
@@ -1473,12 +1488,34 @@ minimum stack size.
     reader determine the observations for a real invocation.
     [Reservation model](../src/artifact/elf.rs) · [Earlier allocation experiment](./simplification.md#measured-alternatives)
 21. **Archive bounds and names.** One physical trajectory determines the
-    admitted members in order and the offset where traversal stops. Each step
-    decodes a 60-byte header at its file offset. A regular member advances past
+    admitted members in order and the offset where traversal stops. The public
+    opener consumes a stateful reader and asks it once for eight bytes at offset
+    zero when the declared length is at least eight. The destination starts
+    zero-filled. A recognized magic retains that reader after the call and the
+    original size. The caller's read error returns unchanged. The public
+    header visitor uses that reader, the retained size and the detected format
+    with a cursor starting at eight. Verus rejects a shifted magic read,
+    a thin magic classified as regular and altered header-visitor arguments.
+    Kani proves that the public date accessor borrows the exact header subrange
+    for all 12-byte date fields. It trims the ASCII whitespace recognized by
+    Rust at both ends, preserving every byte in between.
+    [Public opener and visitor proof](../proof/archive_api.rs)
+    [Date harness](../proof/kani_object.rs)
+
+    Each step decodes a 60-byte header at its file offset. A regular member advances past
     even-padded data. An ordinary external thin member advances past the header
     alone. Verus checks decimal conversion, padding and file-offset arithmetic.
     The layout is complete exactly when the trajectory reaches the archive
-    limit. For the public positioned walk, the trace determines the cursor's
+    limit. A regular member or a physically stored thin table with odd data
+    length needs one byte of physical padding. The wrapper preserves that byte
+    as opaque storage. The pinned object reader can list a final member whose
+    payload fits and whose padding is missing. Its payload read still checks
+    the payload extent. In a native comparison, GNU ar also listed the archive
+    missing the final pad. The wrapper rejects the missing pad before visiting
+    that member, and normalization leaves the whole image unchanged.
+    [Physical layout](../src/archive/layout.rs)
+    [Archive format](https://man.freebsd.org/cgi/man.cgi?apropos=0&manpath=FreeBSD+7.4-RELEASE+and+Ports&query=ar&sektion=5)
+    For the public positioned walk, the trace determines the cursor's
     next request and uses each call's actual reply. The walker supplies the
     exact bytes read for each visited member. A read or visitor error is
     returned unchanged. A short tail requires no read. Every terminal outcome

@@ -1,4 +1,5 @@
 {
+  "archive::kani_object::member_date_borrows_trimmed_field": [],
   "archive::kani_object::object_inline_thin_member_borrows_its_header_name": [],
   "archive::kani_object::object_thin_name_table_borrows_the_encoded_file_offset": [],
   "artifact::object_elf::kani_proofs::file_backed_typed_elf_reads_share_a_positioned_cache": ["high-offset miss with interior typed borrows"],

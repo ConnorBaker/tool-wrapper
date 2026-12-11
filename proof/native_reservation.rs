@@ -11,9 +11,9 @@ macro_rules! pinned {
     };
 }
 
-struct TempDir {
-    path: Vec<u8>,
-    disable_cleanup: bool,
+pub(super) struct TempDir {
+    pub(super) path: Vec<u8>,
+    pub(super) disable_cleanup: bool,
 }
 
 struct Builder<'a> {
@@ -25,18 +25,18 @@ struct Builder<'a> {
     disable_cleanup: bool,
 }
 
-enum Error<E> {
+pub(super) enum Error<E> {
     AtPath(E, Vec<u8>),
     Exhausted(Vec<u8>),
 }
 
 verus! {
-    enum Effect<E> {
+    pub(super) enum Effect<E> {
         Mkdir(Seq<u8>,u32,Result<(),E>),
         Remove(Seq<u8>,Result<(),E>),
     }
 
-    spec fn letter(b: u8) -> bool {
+    pub(super) open spec fn letter(b: u8) -> bool {
         b'0' <= b <= b'9' || b'a' <= b <= b'z' || b'A' <= b <= b'Z'
     }
 
@@ -72,7 +72,7 @@ verus! {
         }
     }
 
-    trait Linux {
+    pub(super) trait Linux {
         spec fn effects(&self) -> Seq<Effect<Self::Error>>;
         spec fn exists(error: Self::Error) -> bool;
         spec fn address_in_use(error: Self::Error) -> bool;
@@ -97,7 +97,7 @@ verus! {
             && candidate(path,parent,stem) && bits == mode && retry::<I>(error)
     }
 
-    spec fn created<I:Linux>(calls: Seq<Effect<I::Error>>, parent:Seq<u8>, stem:Seq<u8>, mode:u32,
+    pub(super) closed spec fn created<I:Linux>(calls: Seq<Effect<I::Error>>, parent:Seq<u8>, stem:Seq<u8>, mode:u32,
         result:Result<TempDir,Error<I::Error>>) -> bool {
         &&& 0 < calls.len() <= NUM_RETRIES
         &&& forall|i:int| 0 <= i < calls.len()-1 ==> rejected::<I>(#[trigger] calls[i],parent,stem,mode)
@@ -252,9 +252,9 @@ impl<'a> Builder<'a> {
 }
 
 impl TempDir {
-    fn path(&self) -> (r: &[u8]) ensures r@ == self.path@, { pinned!("owner-path.rs") }
+    pub(super) fn path(&self) -> (r: &[u8]) ensures r@ == self.path@, { pinned!("owner-path.rs") }
 
-    fn drop<I: Linux>(&self, io: &mut I)
+    pub(super) fn drop<I: Linux>(self, io: &mut I)
         ensures if self.disable_cleanup { final(io).effects() == old(io).effects() } else {
             exists|r:Result<(),I::Error>| #![auto] final(io).effects() == old(io).effects().push(Effect::Remove(self.path@,r))
         },
@@ -265,8 +265,8 @@ impl TempDir {
 
 #[verus_spec(r => requires old(io).effects().len() == 0, parent.len() > 0, parent@[0] == b'/', component(stem@),
     ensures created::<I>(final(io).effects(),parent@,stem@,mode,r),
-        r matches Ok(owner) ==> child_named(owner.path@,parent@,stem@),)]
-fn create<I: Linux>(
+        r matches Ok(owner) ==> !owner.disable_cleanup && child_named(owner.path@,parent@,stem@),)]
+pub(super) fn create<I: Linux>(
     io: &mut I,
     parent: &[u8],
     stem: &[u8],

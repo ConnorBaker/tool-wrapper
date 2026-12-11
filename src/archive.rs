@@ -35,8 +35,9 @@ impl MemberHeader<'_> {
     }
 }
 
-const MAGIC_SIZE: u64 = MAGIC.len() as u64;
+const MAGIC_SIZE: u64 = 8;
 const _: () = {
+    assert!(MAGIC.len() as u64 == MAGIC_SIZE && THIN_MAGIC.len() as u64 == MAGIC_SIZE);
     assert!(header::LENGTH == size_of::<Header>());
     assert!(header::DATE == offset_of!(Header, date));
     assert!(header::MODE == offset_of!(Header, mode));
@@ -57,12 +58,14 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
         if size < MAGIC_SIZE {
             return Ok(None);
         }
-        let mut magic = [0; MAGIC.len()];
+        let mut magic = [0; MAGIC_SIZE as usize];
         read(0, &mut magic)?;
-        let thin = match magic {
-            MAGIC => false,
-            THIN_MAGIC => true,
-            _ => return Ok(None),
+        let thin = if crate::bytes::equal(&magic, &MAGIC) {
+            false
+        } else if crate::bytes::equal(&magic, &THIN_MAGIC) {
+            true
+        } else {
+            return Ok(None);
         };
         Ok(Some(Self { size, thin, read }))
     }

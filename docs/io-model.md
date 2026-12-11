@@ -459,6 +459,28 @@ for a create-only reservation. The same file object's `sync_all` provides the
 final reply. Staging-directory cleanup takes place afterward.
 [Publication driver](../src/output/publication.rs) · [Unix adapter](../src/output.rs)
 
+The public pending value owns the same temporary directory returned by
+reservation. Its borrowed path denotes the child obtained by appending
+the destination basename to that directory. Reading the path does not
+transfer ownership. Consuming the value keeps the directory live through
+the last publication observation. Dropping an unused value or returning
+from a consuming operation invokes cleanup of that same directory. For the
+producer entry, the directory stays owned during command construction and
+supervision. It is released on rejected construction or supervision and
+after a publication attempt. A cleanup failure can leave the directory or
+some of its contents. The destructor's reply does not change the report.
+These laws require the directory's pathname to keep identifying the private
+reservation until cleanup and the cleanup call to return. Ordinary Rust
+destruction is conditional on control reaching a drop point. Process death,
+deliberate leaks and abandoned nonreturning calls can skip cleanup.
+
+The error's display labels the installation knowledge and, for a pre-rename
+I/O failure, identifies the original operation. It delegates error text to the
+original cause. The standard error source borrows the original I/O error for
+all three I/O-bearing forms. A policy rejection with no I/O cause has no
+source. A formatting failure stops at the first failed formatter operation.
+[Public publication refinement](../proof/public_publication.rs)
+
 Opening the publication directory submits the parent bytes and uses the
 descriptor returned by Linux. Directory open and both syncs repeat the
 same request on each returned `EINTR` and report the first other reply.
@@ -934,6 +956,16 @@ the original launch error and returns 127 when the write attempt returns.
 Writer failure can leave a diagnostic prefix. Any other child result uses
 the exact wait word for the separate exit protocol. This projection is used
 after the caller obtains the complete report and releases its resources.
+
+`run_then` passes the original command, optional scratch owner and completion
+callback to supervision and completion. `edit_output` snapshots the command's
+configured working directory before passing the command to the producer. It
+prefixes a nonempty relative output with that directory and retains every
+component byte. An empty path, an absolute path or a command without a
+configured directory keeps the original spelling. That same path labels an
+error and is used for preflight, later lookup and cleanup. A failed preflight
+prevents command launch. Only exact child success and complete restoration
+authorize the direct editor.
 
 | Linux observation | Input to the verified loop |
 | --- | --- |

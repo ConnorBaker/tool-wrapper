@@ -1,0 +1,244 @@
+//! The public result and retained owner use the reservation and publication laws.
+
+use crate::publication::{
+    Publication, PublicationError, PublicationOperation, PublicationPath, PublishOutcome,
+    UnpublishedCause,
+};
+use crate::{
+    completion,
+    native_reservation::{self, Effect, TempDir},
+    producer, publication, reservation,
+};
+use vstd::prelude::*;
+
+macro_rules! pinned {
+    ($name:literal) => {
+        include!(concat!(env!("PUBLIC_PUBLICATION"), "/", $name))
+    };
+}
+
+verus! {
+
+struct Pending<P>(reservation::Reserved<P,TempDir>);
+
+type Returned<E> = Result<(),PublicationError<E>>;
+type RunResult<E> = Result<PublishOutcome<producer::RunResult<E>>,PublicationError<E>>;
+
+fn new<A:reservation::Reservation<Directory=TempDir>>(fs:&mut A,destination:&[u8])
+    -> (r:Result<Pending<A::Path>,PublicationError<A::Error>>)
+    requires old(fs).events().len() == 0,
+    ensures reservation::finished::<A>(final(fs).events(),destination@,match r {
+        Ok(pending) => Ok(pending.0), Err(e) => Err(e),
+    }),
+{
+    pinned!("new.rs")
+}
+
+impl<P> Pending<P> {
+    fn path(&self) -> (r:&P)
+        ensures *r == self.0.staged,
+    {
+        pinned!("path.rs")
+    }
+}
+
+spec fn released<L:native_reservation::Linux>(
+    before:Seq<Effect<L::Error>>, after:Seq<Effect<L::Error>>, owner:TempDir,
+) -> bool {
+    exists|r:Result<(),L::Error>| #![auto] after == before.push(Effect::Remove(owner.path@,r))
+}
+
+impl<P:PublicationPath> Pending<P> {
+    fn publish<H,C,E,F:Publication<P,H,C,E>,L:native_reservation::Linux>(
+        self,fs:&mut F,cleanup:&mut L,edit:C,
+    ) -> (r:Returned<E>)
+        requires old(fs).events().len() == 0, !self.0._directory.disable_cleanup,
+        ensures publication::finished(final(fs).events(),self.0.staged,self.0.destination,self.0.mode,edit,r),
+            publication::commit_operands(final(fs).events(),self.0.staged,self.0.destination,self.0.mode),
+            released::<L>(old(cleanup).effects(),final(cleanup).effects(),self.0._directory),
+    {
+        let result = pinned!("publish.rs");
+        // Rust drops the by-value receiver after evaluating the tail call.
+        self.0._directory.drop(cleanup);
+        result
+    }
+}
+
+fn drop_pending<P,L:native_reservation::Linux>(pending:Pending<P>,cleanup:&mut L)
+    requires !pending.0._directory.disable_cleanup,
+    ensures released::<L>(old(cleanup).effects(),final(cleanup).effects(),pending.0._directory),
+{
+    pending.0._directory.drop(cleanup);
+}
+
+// The borrowed argument to a builder is the same retained staged path. Its
+// own behavior follows its contract at this invocation.
+fn build<P,C,E,B:FnOnce(&P)->Result<C,E>>(command:B,staged:&P) -> (r:Result<C,E>)
+    requires command.requires((staged,)),
+    ensures command.ensures((staged,),r),
+{
+    pinned!("build.rs")
+}
+
+#[verifier::inline]
+spec fn produced<A,P,R,G,B,C,H,S>(
+    reservation:&A, fs:&P, tool:&R, resources:&G, destination:Seq<u8>, command:B, edit:C,
+    result:RunResult<A::Error>,
+) -> bool
+    where A:reservation::Reservation<Directory=TempDir>,
+        P:Publication<A::Path,H,C,A::Error>,
+        R:producer::Runner<Error=A::Error,Scratch=Option<S>>,
+        G:completion::Resources<(reservation::Reserved<A::Path,TempDir>,C),Error=A::Error,Scratch=Option<S>>,
+        B:producer::Builder<A::Path,Command=R::Command,Error=A::Error>,
+{
+    exists|target:reservation::ReservationResult<A::Path,TempDir,A::Error>|
+        reservation::finished::<A>(reservation.events(),destination,target)
+        && #[trigger] reservation::performed(target,command,None::<S>,edit,tool.run(),resources.state(),fs.events(),result)
+}
+
+fn produce<A,P,R,G,B,C,H,S>(
+    reservation:&mut A, fs:&mut P, tool:&mut R, resources:&mut G, destination:&[u8], command:B, edit:C,
+) -> (r:RunResult<A::Error>)
+    where A:reservation::Reservation<Directory=TempDir>,
+        P:Publication<A::Path,H,C,A::Error>,
+        R:producer::Runner<Error=A::Error,Scratch=Option<S>>,
+        G:completion::Resources<(reservation::Reserved<A::Path,TempDir>,C),Error=A::Error,Scratch=Option<S>>,
+        B:producer::Builder<A::Path,Command=R::Command,Error=A::Error>,
+    requires old(reservation).events().len() == 0, old(fs).events().len() == 0,
+        old(tool).run() is None, old(resources).state() is Pending,
+    ensures produced(final(reservation),final(fs),final(tool),final(resources),destination@,command,edit,r),
+{
+    pinned!("produce.rs")
+}
+
+fn tool_publish<A,P,R,G,B,C,H,S>(
+    reservation:&mut A, fs:&mut P, tool:&mut R, resources:&mut G, destination:&[u8], command:B, edit:C,
+) -> (r:RunResult<A::Error>)
+    where A:reservation::Reservation<Directory=TempDir>,
+        P:Publication<A::Path,H,C,A::Error>,
+        R:producer::Runner<Error=A::Error,Scratch=Option<S>>,
+        G:completion::Resources<(reservation::Reserved<A::Path,TempDir>,C),Error=A::Error,Scratch=Option<S>>,
+        B:producer::Builder<A::Path,Command=R::Command,Error=A::Error>,
+    requires old(reservation).events().len() == 0, old(fs).events().len() == 0,
+        old(tool).run() is None, old(resources).state() is Pending,
+    ensures produced(final(reservation),final(fs),final(tool),final(resources),destination@,command,edit,r),
+{
+    pinned!("tool.rs")
+}
+
+enum Fragment<E> { Text(Seq<char>), Cause(E) }
+
+trait Formatter<E> {
+    spec fn writes(&self) -> Seq<(Fragment<E>,Result<(),u8>)>;
+    fn write_str(&mut self,text:&str) -> (r:Result<(),u8>)
+        ensures final(self).writes() == old(self).writes().push((Fragment::Text(text@),r));
+    fn os(&mut self,cause:&E) -> (r:Result<(),u8>)
+        ensures final(self).writes() == old(self).writes().push((Fragment::Cause(*cause),r));
+}
+
+spec fn projected<E>(before:Seq<(Fragment<E>,Result<(),u8>)>, after:Seq<(Fragment<E>,Result<(),u8>)>,
+    wanted:Seq<Fragment<E>>, returned:Result<(),u8>) -> bool
+{
+    let begin = before.len() as int;
+    &&& before.is_prefix_of(after)
+    &&& begin < after.len() <= begin + wanted.len()
+    &&& forall|i:int| begin <= i < after.len() ==> (#[trigger] after[i]).0 == wanted[i-begin]
+    &&& forall|i:int| begin <= i < after.len()-1 ==> (#[trigger] after[i]).1 is Ok
+    &&& after.last().1 == returned
+    &&& returned is Ok ==> after.len() == begin + wanted.len()
+}
+
+spec fn label(operation:PublicationOperation) -> Seq<char> {
+    use PublicationOperation::*;
+    match operation {
+        ResolveDestination => "resolve destination"@,
+        InspectDestination => "inspect destination"@,
+        CreateStagingDirectory => "create staging directory"@,
+        BuildProducerCommand => "build producer command"@,
+        OpenStagedFile => "open staged file"@,
+        InspectStagedFile => "inspect staged file"@,
+        PrepareArtifact => "prepare staged artifact"@,
+        EditArtifact => "edit staged artifact"@,
+        SyncStagedFile => "sync staged file"@,
+        RecheckStagedFile => "recheck staged file"@,
+        OpenDestinationDirectory => "open destination directory"@,
+        RecheckDestination => "recheck destination"@,
+    }
+}
+
+fn operation_label(operation:PublicationOperation) -> (r:&'static str)
+    ensures r@ == label(operation),
+{
+    use PublicationOperation::*;
+    pinned!("operation.rs")
+}
+
+spec fn details<E>(operation:Option<PublicationOperation>, text:Seq<char>, cause:E) -> Seq<Fragment<E>> {
+    let message = seq![Fragment::Text(text),Fragment::Cause(cause)];
+    match operation {
+        Some(op) => seq![Fragment::Text(label(op))] + message,
+        None => message,
+    }
+}
+
+fn formatted<E,W:Formatter<E>>(f:&mut W,operation:Option<PublicationOperation>, text:&str,cause:&E)
+    -> (r:Result<(),u8>)
+    ensures projected(old(f).writes(),final(f).writes(),details(operation,text@,*cause),r),
+{
+    if let Some(operation) = operation { f.write_str(operation_label(operation))?; }
+    f.write_str(text)?;
+    f.os(cause)
+}
+
+spec fn reason<E>(cause:UnpublishedCause<E>) -> Seq<Fragment<E>> {
+    match cause {
+        UnpublishedCause::Io(op,e) => details(Some(op),": "@,e),
+        UnpublishedCause::InvalidPath => seq![Fragment::Text("invalid output path"@)],
+        UnpublishedCause::InvalidStaged => seq![Fragment::Text("expected a new regular output file"@)],
+        UnpublishedCause::ChangedStaged => seq![Fragment::Text("staged output changed before publication"@)],
+        UnpublishedCause::InvalidDestination => seq![Fragment::Text("output path must name a regular file"@)],
+        UnpublishedCause::DestinationExists => seq![Fragment::Text("destination already exists"@)],
+    }
+}
+
+spec fn display_trace<E>(before:Seq<(Fragment<E>,Result<(),u8>)>,after:Seq<(Fragment<E>,Result<(),u8>)>,
+    error:PublicationError<E>,r:Result<(),u8>) -> bool
+{
+    match error {
+        PublicationError::NotPublished(cause) => {
+            let first = Fragment::Text("output not published: "@);
+            (r is Err && after == before.push((first,r)))
+            || projected(before.push((first,Ok(()))),after,reason(cause),r)
+        },
+        PublicationError::PublicationUnknown(e) => projected(
+            before,after,details(None,"output publication unknown: "@,e),r),
+        PublicationError::PublishedDurabilityUnknown(e) => projected(
+            before,after,details(None,"output published, durability unknown: "@,e),r),
+    }
+}
+
+spec fn original<E>(error:PublicationError<E>) -> Option<E> {
+    match error {
+        PublicationError::NotPublished(UnpublishedCause::Io(_,e))
+        | PublicationError::PublicationUnknown(e)
+        | PublicationError::PublishedDurabilityUnknown(e) => Some(e),
+        _ => None,
+    }
+}
+
+fn source<E>(error:&PublicationError<E>) -> (r:Option<&E>)
+    ensures (match r {Some(cause) => Some(*cause), None => None}) == original(*error),
+{
+    let this = error;
+    pinned!("source.rs")
+}
+
+fn display<E,W:Formatter<E>>(error:&PublicationError<E>,f:&mut W) -> (r:Result<(),u8>)
+    ensures display_trace(old(f).writes(),final(f).writes(),*error,r),
+{
+    use UnpublishedCause::*;
+    let this = error;
+    pinned!("display.rs")
+}
+
+}

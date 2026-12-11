@@ -5,6 +5,45 @@ use std::os::unix::fs::{MetadataExt, symlink};
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 #[test]
+fn publication_error_keeps_its_knowledge_label_and_original_cause() {
+    use std::error::Error as _;
+    let cases = [
+        (
+            PublishError::NotPublished(UnpublishedCause::Io(
+                PublicationOperation::SyncStagedFile,
+                io::Error::other("failed"),
+            )),
+            "output not published: sync staged file: failed",
+        ),
+        (
+            PublishError::PublicationUnknown(io::Error::other("failed")),
+            "output publication unknown: failed",
+        ),
+        (
+            PublishError::PublishedDurabilityUnknown(io::Error::other("failed")),
+            "output published, durability unknown: failed",
+        ),
+    ];
+    for (error, expected) in cases {
+        let cause = match &error {
+            PublishError::NotPublished(UnpublishedCause::Io(_, e))
+            | PublishError::PublicationUnknown(e)
+            | PublishError::PublishedDurabilityUnknown(e) => e,
+            PublishError::NotPublished(_) => unreachable!(),
+        };
+        assert_eq!(error.to_string(), expected);
+        let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert!(std::ptr::eq(source, cause));
+    }
+    let rejected = PublishError::NotPublished(UnpublishedCause::InvalidPath);
+    assert_eq!(
+        rejected.to_string(),
+        "output not published: invalid output path"
+    );
+    assert!(rejected.source().is_none());
+}
+
+#[test]
 fn rejects_destinations_spelled_as_directories() -> TestResult {
     let directory = tempfile::tempdir()?;
     for name in ["out/", "out/.", "out/..", "out///"] {

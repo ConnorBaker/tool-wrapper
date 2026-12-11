@@ -35,6 +35,8 @@ mod musl_startup;
 mod native_reservation;
 #[verus_verify]
 mod path_coordinates;
+#[verus_verify]
+mod public_publication;
 
 #[verus_verify]
 mod native_commit;
@@ -85,6 +87,9 @@ mod stdio_guard;
 #[verus_verify]
 mod scratch_lease;
 
+#[cfg(pinned_archive)]
+#[verus_verify]
+mod archive_api;
 #[cfg(all(pinned_archive, pinned_elf))]
 #[verus_verify]
 mod archive_metadata;
