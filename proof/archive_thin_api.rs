@@ -101,7 +101,8 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
         requires old(self).archive.size >= 8, hash::obeys_key_model::<Key>(),
             old(self).archive.thin ==> old(self).ready() && old(self).image().take(8) == THIN_MAGIC@,
             forall|cb:&mut V,name:&[u8]| #[trigger] cb.requires((name,)),
-        ensures thin::forward_reads(old(self).header_reads(),final(self).header_reads(),8,old(self).archive.size),
+        ensures !old(self).archive.thin ==> *final(self) == *old(self) && *final(visit) == *old(visit),
+            thin::forward_reads(old(self).header_reads(),final(self).header_reads(),8,old(self).archive.size),
             index::propagated(old(self).read_errors(),final(self).read_errors(),r),
             exists|paths:Seq<Seq<u8>>| #[trigger] thin::path_calls(*old(visit),paths,*final(visit)) &&
                 if old(self).archive.thin {

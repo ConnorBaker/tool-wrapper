@@ -38,7 +38,7 @@ impl MemberHeader<'_> {
 const MAGIC_SIZE: u64 = 8;
 const _: () = {
     assert!(MAGIC.len() as u64 == MAGIC_SIZE && THIN_MAGIC.len() as u64 == MAGIC_SIZE);
-    assert!(header::LENGTH == size_of::<Header>());
+    assert!(header::LENGTH == size_of::<Header>() && align_of::<Header>() == 1);
     assert!(header::DATE == offset_of!(Header, date));
     assert!(header::MODE == offset_of!(Header, mode));
     assert!(offset_of!(Header, name) == 0 && offset_of!(Header, uid) == 28);

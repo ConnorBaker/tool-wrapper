@@ -317,6 +317,63 @@ pub(super) proof fn stable_arguments(log:History,after:History,at:Address,words:
     }
 }
 
+// Each complete group can change only its final word. Edits at later groups
+// preserve selected slots and leave the original bytes beyond the cursor.
+proof fn at_slot(changes:Seq<Change>,original:Words,pos:int,selected:Option<int>)
+    requires
+        0 <= pos < original.len(),
+        changes.fold_left(Arguments::initial(original),|a:Arguments,c:Change| a.apply(c)).lawful,
+        if let Some(i) = selected { 0 <= i < changes.len() && changes[i].end == pos+1 }
+            else { changes.fold_left(Arguments::initial(original),|a:Arguments,c:Change| a.apply(c)).next <= pos },
+    ensures {
+        let args = changes.fold_left(Arguments::initial(original),|a:Arguments,c:Change| a.apply(c));
+        &&& args.words.len() == original.len()
+        &&& args.words[pos] == match selected { Some(i) => changes[i].replacement.unwrap_or(original[pos]), None => original[pos] }
+        &&& (selected is Some ==> pos < args.next)
+    },
+    decreases changes.len(),
+{
+    if changes.len() == 0 {
+        assert(changes.fold_left(Arguments::initial(original),|a:Arguments,c:Change| a.apply(c)) == Arguments::initial(original));
+    } else {
+        let before = changes.drop_last();
+        let next = before.fold_left(Arguments::initial(original),|a:Arguments,c:Change| a.apply(c));
+        let last = changes.last();
+        let index = (changes.len()-1) as int;
+        changes.lemma_fold_left_split(Arguments::initial(original),|a:Arguments,c:Change| a.apply(c),index);
+        assert(changes.skip(index) =~= seq![last]);
+        assert(changes.take(index) =~= before);
+        assert(changes.fold_left(Arguments::initial(original),|a:Arguments,c:Change| a.apply(c)) == next.apply(last));
+        if selected == Some(index) {
+            assert(next.next < last.end);
+            at_slot(before,original,pos,None);
+        } else {
+            if let Some(i) = selected {
+                assert(before[i] == changes[i]);
+            }
+            at_slot(before,original,pos,selected);
+            assert(pos != last.end-1);
+        }
+    }
+}
+
+pub(super) proof fn selected_word(log:History,at:Address,original:Words,reply:Reply)
+    requires chosen_group(reply,at), log.contains(reply), arguments(log,at,original).lawful,
+        0 < reply->Group_2->Some_0.0 <= original.len(),
+    ensures {
+        let (end,prefix,shape) = reply->Group_2->Some_0;
+        let selected = selection(log,at,reply->Group_1,end,prefix,shape);
+        arguments(log,at,original).words[end-1] == selected.replacement.unwrap_or(original[end-1])
+        && arguments(log,at,original).words.len() == original.len()
+    },
+{
+    let observed = choose|i:int| 0 <= i < log.len() && log[i] == reply;
+    log.lemma_filter_contains(|r:Reply| chosen_group(r,at),observed);
+    let index = choose|i:int| 0 <= i < groups(log,at).len() && groups(log,at)[i] == reply;
+    let end = reply->Group_2->Some_0.0;
+    at_slot(changes(log,at),original,end-1,Some(index));
+}
+
 // A published child uses the fully traversed argument array from its own
 // regular-file read. The prefix ends before the stage itself or a sibling.
 pub(super) open spec fn complete(log:History,at:Address,original:Words) -> bool {

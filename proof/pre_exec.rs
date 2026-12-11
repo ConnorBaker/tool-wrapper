@@ -4,7 +4,7 @@ use crate::launch::{self, ChildPhase, ChildSetup, ChildStep, ParentDeath};
 use crate::signals::{self, SignalIo};
 use vstd::prelude::*;
 
-const EINVAL: i32 = 22;
+pub(super) const EINVAL: i32 = 22;
 
 const SIGKILL: i32 = 9;
 const PR_SET_PDEATHSIG: i32 = include!(concat!(env!("RUST_PRE_EXEC"), "/pdeath-constant.rs"));
@@ -89,23 +89,23 @@ fn callback<D: ParentDeath, S: SignalIo<Error = D::Error>>(
 }
 
 verus! {
-    spec fn unsigned(errno: i32) -> u32 { #[verifier::truncate] (errno as u32) }
-    spec fn low(x: u32) -> u8 { #[verifier::truncate] (x as u8) }
+    pub(super) open spec fn unsigned(errno: i32) -> u32 { #[verifier::truncate] (errno as u32) }
+    pub(super) open spec fn low(x: u32) -> u8 { #[verifier::truncate] (x as u8) }
 
-    spec fn put(x: u32) -> Seq<u8> {
+    pub(super) open spec fn put(x: u32) -> Seq<u8> {
         seq![low(x >> 24), low(x >> 16), low(x >> 8), low(x)]
     }
 
-    spec fn get(a: u8, b: u8, c: u8, d: u8) -> i32 {
+    pub(super) open spec fn get(a: u8, b: u8, c: u8, d: u8) -> i32 {
         #[verifier::truncate]
         (((a as u32) << 24 | (b as u32) << 16 | (c as u32) << 8 | d as u32) as i32)
     }
 
-    spec fn packet(bytes: Seq<u8>, errno: i32) -> bool {
+    pub(super) open spec fn packet(bytes: Seq<u8>, errno: i32) -> bool {
         bytes == put(unsigned(errno)) + seq![b'N', b'O', b'E', b'X']
     }
 
-    spec fn os_errno(raw: Option<i32>) -> i32 {
+    pub(super) open spec fn os_errno(raw: Option<i32>) -> i32 {
         match raw { Some(e) => e, None => EINVAL }
     }
 }
@@ -131,9 +131,14 @@ fn decode_bytes(bytes: [u8; 4]) -> i32 {
         as i32)
 }
 
+#[verus_spec(footer => ensures footer@ == seq![b'N',b'O',b'E',b'X'],)]
+pub(super) fn frame_footer() -> [u8; 4] {
+    include!(concat!(env!("RUST_PRE_EXEC"), "/footer.rs"))
+}
+
 #[verus_spec(r => ensures packet(r@, os_errno(raw)),)]
-fn encode_error(raw: Option<i32>) -> [u8; 8] {
-    let footer = include!(concat!(env!("RUST_PRE_EXEC"), "/footer.rs"));
+pub(super) fn encode_error(raw: Option<i32>) -> [u8; 8] {
+    let footer = frame_footer();
     let r = include!(concat!(env!("RUST_PRE_EXEC"), "/encode.rs"));
     proof! {
         assert(footer@ =~= seq![b'N', b'O', b'E', b'X']);
@@ -142,15 +147,29 @@ fn encode_error(raw: Option<i32>) -> [u8; 8] {
     r
 }
 
-#[verus_spec(r => requires packet(bytes@, original), ensures r == original,)]
-fn decode_error(bytes: &[u8; 8], original: i32) -> i32 {
-    let errno = [bytes[0], bytes[1], bytes[2], bytes[3]];
-    proof! {
+verus! {
+    pub(super) open spec fn packet_errno(bytes: Seq<u8>) -> i32 {
+        get(bytes[0],bytes[1],bytes[2],bytes[3])
+    }
+    pub(super) open spec fn valid_packet_footer(bytes: Seq<u8>) -> bool {
+        bytes.skip(4) == seq![b'N', b'O', b'E', b'X']
+    }
+
+    pub(super) proof fn packet_roundtrip(bytes: Seq<u8>, original: i32)
+        requires packet(bytes, original),
+        ensures packet_errno(bytes) == original, valid_packet_footer(bytes),
+    {
         let u = unsigned(original);
         assert(get(low(u >> 24), low(u >> 16), low(u >> 8), low(u)) == u as i32)
             by (bit_vector);
         assert(unsigned(original) as i32 == original) by (bit_vector);
+        assert(bytes.skip(4) =~= seq![b'N', b'O', b'E', b'X']);
     }
+}
+
+#[verus_spec(r => ensures r == packet_errno(bytes@),)]
+pub(super) fn decode_error(bytes: &[u8; 8]) -> i32 {
+    let errno = [bytes[0], bytes[1], bytes[2], bytes[3]];
     include!(concat!(env!("RUST_PRE_EXEC"), "/decode.rs"))
 }
 
@@ -177,7 +196,8 @@ fn registered_callback<K: Linux, S: SignalIo<Error = i32>>(
     match callback(death, signals, captured) {
         Err(errno) => {
             let frame = encode_error(Some(errno));
-            Err(decode_error(&frame, errno))
+            proof! { packet_roundtrip(frame@,errno); }
+            Err(decode_error(&frame))
         }
         Ok(step) => Ok(step),
     }

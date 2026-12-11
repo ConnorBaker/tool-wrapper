@@ -407,6 +407,48 @@ mod tests {
     }
 
     #[test]
+    fn nul_words_change_the_reported_word_and_prevent_launch() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let missing = directory.path().join("absent");
+        let mut tool = Tool::new(&missing, None, None, vec![], vec![])?;
+        let marker = b"<string-with-nul>".as_slice();
+        let invalid = b"left\0right".as_slice();
+
+        tool.set_vendor(PathBuf::from(OsStr::from_bytes(invalid)));
+        let mut wrapped = tool.command_from([b"".as_slice(), marker]);
+        assert_eq!(wrapped.get_program().as_bytes(), marker);
+        assert!(
+            wrapped
+                .get_args()
+                .map(OsStr::as_bytes)
+                .eq([b"".as_slice(), marker])
+        );
+        let error = wrapped.spawn().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.raw_os_error(), None);
+
+        tool.set_vendor(missing);
+        let mut wrapped = tool.command_from([invalid, b""]);
+        assert!(wrapped.get_args().map(OsStr::as_bytes).eq([marker, b""]));
+        assert_eq!(wrapped.exec().kind(), io::ErrorKind::InvalidInput);
+
+        let mut overwritten = tool.command_from([marker, b""]);
+        overwritten.arg0(OsStr::from_bytes(invalid)).arg0("valid");
+        assert_eq!(
+            overwritten.spawn().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Identically displayed literal words and an empty argument permit the
+        // attempted lookup of the missing executable.
+        assert_eq!(
+            tool.command_from([marker, b""]).spawn().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        Ok(())
+    }
+
+    #[test]
     fn command_images_match_unix_path_and_argument_bytes() {
         let arguments = [b"".as_slice(), b"x\xff", b"with space", b"x\xff"];
         for spelling in [

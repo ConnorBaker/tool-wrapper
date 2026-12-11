@@ -1,11 +1,13 @@
 //! Compare native response visits with the pinned C-locale GNU expansion.
 
-use super::{Address, Event, Trace, Words};
+use super::{Address, Event, Trace, Words, backs};
 use crate::{
     chronology::{self as order, ArgEnd, ListEnd},
     observations::{self as obs, History, Reply, Shape, Site},
-    quoting::tujob_gnu as lexer,
+    quoting::{gnu_represents, tujob_gnu as lexer},
+    render,
     replay::{self, prefix},
+    staged::OpenFile,
 };
 use vstd::prelude::*;
 
@@ -132,9 +134,9 @@ spec fn vendor_group(files:Files,at:Address,word:Bytes,depth:nat,index:int) -> O
 }
 
 proof fn frame(log:History,part:History,root:Address,original:Words,files:Files,at:Address,argv:Words,
-    depth:nat,vendor_depth:nat,index:int,complete:bool)
+    depth:nat,vendor_depth:nat,replaying:bool,index:int,complete:bool)
     requires admitted(log,root,original,files), inside(part,log), prefix(root,at), source(log,root,original,at) == Some(argv),
-        order::groups(part,at,argv.len(),depth,true,index,if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut }),
+        order::groups(part,at,argv.len(),depth,true,replaying,index,if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut }),
         vendor(files,at,argv,vendor_depth,index) is Some,
     ensures {
         let expected = vendor(files,at,argv,vendor_depth,index)->Some_0;
@@ -163,8 +165,8 @@ proof fn frame(log:History,part:History,root:Address,original:Words,files:Files,
             assert(matches_reply(log,root,original,files,entry));
             let whole = part.skip(1);
             slice_inside(part,log,1,part.len() as int);
-            if !complete && order::group(whole,at,depth,true,index,shape,false) {
-                group(log,whole,root,original,files,at,argv,depth,vendor_depth,index,shape,false);
+            if !complete && order::group(whole,at,depth,true,replaying,index,shape,false) {
+                group(log,whole,root,original,files,at,argv,depth,vendor_depth,replaying,index,shape,false);
                 assert(part =~= seq![entry]+whole);
                 joined(seq![entry],whole);
                 combined(used(whole),expected_head->Some_0,Words::empty(),expected_tail->Some_0);
@@ -172,12 +174,12 @@ proof fn frame(log:History,part:History,root:Address,original:Words,files:Files,
                 let cut = order::boundary(part,(at,Site::Group(index+1)));
                 let head = part.subrange(1,cut);
                 let tail = part.skip(cut);
-                assert(order::group_ending(part,at,argv.len(),depth,true,index,index+1,shape,
+                assert(order::group_ending(part,at,argv.len(),depth,true,replaying,index,index+1,shape,
                     if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut },cut));
                 slice_inside(part,log,1,cut);
                 slice_inside(part,log,cut,part.len() as int);
-                group(log,head,root,original,files,at,argv,depth,vendor_depth,index,shape,true);
-                frame(log,tail,root,original,files,at,argv,depth,vendor_depth,index+1,complete);
+                group(log,head,root,original,files,at,argv,depth,vendor_depth,replaying,index,shape,true);
+                frame(log,tail,root,original,files,at,argv,depth,vendor_depth,replaying,index+1,complete);
                 assert(part =~= seq![entry]+(head+tail));
                 joined(seq![entry],head+tail);
                 joined(head,tail);
@@ -188,11 +190,11 @@ proof fn frame(log:History,part:History,root:Address,original:Words,files:Files,
 }
 
 proof fn group(log:History,part:History,root:Address,original:Words,files:Files,at:Address,argv:Words,
-    depth:nat,vendor_depth:nat,index:int,shape:Shape,complete:bool)
+    depth:nat,vendor_depth:nat,replaying:bool,index:int,shape:Shape,complete:bool)
     requires admitted(log,root,original,files), inside(part,log), prefix(root,at), source(log,root,original,at) == Some(argv),
         0 <= index < argv.len(),
         if include_word(argv[index]) { shape == Shape::Fields(argv[index].skip(1),None) } else { shape is Word },
-        order::group(part,at,depth,true,index,shape,complete), vendor_group(files,at,argv[index],vendor_depth,index) is Some,
+        order::group(part,at,depth,true,replaying,index,shape,complete), vendor_group(files,at,argv[index],vendor_depth,index) is Some,
     ensures {
         let expected = vendor_group(files,at,argv[index],vendor_depth,index)->Some_0;
         prefix(used(part),expected) && (complete ==> used(part) == expected)
@@ -209,15 +211,15 @@ proof fn group(log:History,part:History,root:Address,original:Words,files:Files,
             singleton(reply);
         }
     } else {
-        file_list(log,part,root,original,files,at,argv,depth,vendor_depth,index,complete);
+        file_list(log,part,root,original,files,at,argv,depth,vendor_depth,replaying,index,complete);
     }
 }
 
 proof fn file_list(log:History,part:History,root:Address,original:Words,files:Files,at:Address,argv:Words,
-    depth:nat,vendor_depth:nat,index:int,complete:bool)
+    depth:nat,vendor_depth:nat,replaying:bool,index:int,complete:bool)
     requires admitted(log,root,original,files), inside(part,log), prefix(root,at), source(log,root,original,at) == Some(argv),
         0 <= index < argv.len(), include_word(argv[index]),
-        order::fields(part,at,depth,true,index,argv[index].skip(1),0,if complete { ListEnd::Done } else { ListEnd::Cut }),
+        order::fields(part,at,depth,true,replaying,index,argv[index].skip(1),0,if complete { ListEnd::Done } else { ListEnd::Cut }),
         vendor_group(files,at,argv[index],vendor_depth,index) is Some,
     ensures {
         let expected = vendor_group(files,at,argv[index],vendor_depth,index)->Some_0;
@@ -239,23 +241,23 @@ proof fn file_list(log:History,part:History,root:Address,original:Words,files:Fi
                 assert(field.span.start == 0 && field.next == len);
                 let whole = part.skip(1);
                 slice_inside(part,log,1,part.len() as int);
-                if !complete && order::field_body(whole,at,depth,true,index,field,word.skip(1),false) {
-                    included(log,whole,root,original,files,at,argv,depth,vendor_depth,index,field,false);
+                if !complete && order::field_body(whole,at,depth,true,replaying,index,field,word.skip(1),false) {
+                    included(log,whole,root,original,files,at,argv,depth,vendor_depth,replaying,index,field,false);
                     assert(part =~= seq![scan]+whole);
                     joined(seq![scan],whole);
                 } else {
                     let cut = order::boundary(part,(at,Site::Field(index,len as int)));
                     let head = part.subrange(1,cut);
                     let tail = part.skip(cut);
-                    assert(order::field_ending(part,at,depth,true,index,word.skip(1),field,
+                    assert(order::field_ending(part,at,depth,true,replaying,index,word.skip(1),field,
                         if complete { ListEnd::Done } else { ListEnd::Cut },cut));
                     slice_inside(part,log,1,cut);
                     slice_inside(part,log,cut,part.len() as int);
-                    included(log,head,root,original,files,at,argv,depth,vendor_depth,index,field,true);
+                    included(log,head,root,original,files,at,argv,depth,vendor_depth,replaying,index,field,true);
                     if tail.len() > 0 {
                         tail.lemma_index_contains(0);
                         assert(matches_reply(log,root,original,files,tail[0]));
-                        assert(order::fields(tail,at,depth,true,index,word.skip(1),len as int,if complete { ListEnd::Done } else { ListEnd::Cut }));
+                        assert(order::fields(tail,at,depth,true,replaying,index,word.skip(1),len as int,if complete { ListEnd::Done } else { ListEnd::Cut }));
                         assert(tail.len() == 1);
                         assert(tail =~= seq![tail[0]]);
                         singleton(tail[0]);
@@ -271,11 +273,11 @@ proof fn file_list(log:History,part:History,root:Address,original:Words,files:Fi
 }
 
 proof fn included(log:History,part:History,root:Address,original:Words,files:Files,at:Address,argv:Words,
-    depth:nat,vendor_depth:nat,index:int,field:crate::bounds::IncludeField,complete:bool)
+    depth:nat,vendor_depth:nat,replaying:bool,index:int,field:crate::bounds::IncludeField,complete:bool)
     requires admitted(log,root,original,files), inside(part,log), prefix(root,at), source(log,root,original,at) == Some(argv),
         0 <= index < argv.len(), include_word(argv[index]),
         field.span.start == 0 && field.span.end == argv[index].len()-1 && field.decoded is None,
-        order::field_body(part,at,depth,true,index,field,argv[index].skip(1),complete), vendor_group(files,at,argv[index],vendor_depth,index) is Some,
+        order::field_body(part,at,depth,true,replaying,index,field,argv[index].skip(1),complete), vendor_group(files,at,argv[index],vendor_depth,index) is Some,
     ensures {
         let expected = vendor_group(files,at,argv[index],vendor_depth,index)->Some_0;
         prefix(used(part),expected) && (complete ==> used(part) == expected)
@@ -322,28 +324,28 @@ proof fn included(log:History,part:History,root:Address,original:Words,files:Fil
                 }
                 assert(body =~= seq![read]+rest);
                 joined(seq![read],rest);
-                assert((complete || encoded || staged) ==> order::groups(arms,child,input.prepared.len(),(depth-1) as nat,true,0,ArgEnd::At(input.prepared.len() as int)));
-                assert(!(complete || encoded || staged) ==> order::groups(arms,child,input.prepared.len(),(depth-1) as nat,true,0,ArgEnd::Cut));
+                assert((complete || encoded || staged) ==> order::groups(arms,child,input.prepared.len(),(depth-1) as nat,true,replaying,0,ArgEnd::At(input.prepared.len() as int)));
+                assert(!(complete || encoded || staged) ==> order::groups(arms,child,input.prepared.len(),(depth-1) as nat,true,replaying,0,ArgEnd::Cut));
                 slice_inside(body,log,1,1+arms.len() as int);
                 assert(arms =~= body.subrange(1,1+arms.len() as int));
                 assert(vendor_depth > 0);
                 assert(vendor_group(files,at,argv[index],vendor_depth,index) == vendor(files,child,input.prepared,(vendor_depth-1) as nat,0));
-                frame(log,arms,root,original,files,child,input.prepared,(depth-1) as nat,(vendor_depth-1) as nat,0,complete || encoded || staged);
+                frame(log,arms,root,original,files,child,input.prepared,(depth-1) as nat,(vendor_depth-1) as nat,replaying,0,complete || encoded || staged);
             },
         }
     }
 }
 
-proof fn compare(log:History,root:Address,argv:Words,depth:nat,vendor_depth:nat,files:Files,complete:bool)
+proof fn compare(log:History,root:Address,argv:Words,depth:nat,vendor_depth:nat,replaying:bool,files:Files,complete:bool)
     requires admitted(log,root,argv,files),
-        order::groups(log,root,argv.len(),depth,true,0,if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut }),
+        order::groups(log,root,argv.len(),depth,true,replaying,0,if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut }),
         vendor(files,root,argv,vendor_depth,0) is Some,
     ensures {
         let expected = vendor(files,root,argv,vendor_depth,0)->Some_0;
         prefix(used(log),expected) && (complete ==> used(log) == expected)
     },
 {
-    frame(log,log,root,argv,files,root,argv,depth,vendor_depth,0,complete);
+    frame(log,log,root,argv,files,root,argv,depth,vendor_depth,replaying,0,complete);
 }
 
 spec fn visitor_words(trace:Trace) -> Words {
@@ -394,8 +396,56 @@ proof fn compare_returning<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,vendor
     let progress = observed.progress();
     let log = progress.history;
     assert(log.skip(0) =~= log);
-    compare(log,I::address(frame),I::argv(frame),depth,vendor_depth,files,progress.fault is None);
+    compare(log,I::address(frame),I::argv(frame),depth,vendor_depth,I::replay_mode(frame),files,progress.fault is None);
     same_visits(log);
+}
+
+// Compose the actual public output and descriptor identity with the independent C lexer.
+proof fn staged_arguments<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,initial:I,observed:I,output:replay::ReplayResult<I::File,E>,index:int)
+    -> (i:int)
+    requires
+        replay::returned(frame,depth,initial,observed,output),
+        output matches Ok(core::ops::ControlFlow::Continue(Some(_))),
+        initial.progress().history.len() == 0,
+        0 <= index < observed.progress().history.len(),
+        observed.progress().history[index] is Stage,
+        I::encoding() == |argv:Words,bytes:Bytes| gnu_represents(bytes,argv),
+    ensures {
+        let log = observed.progress().history;
+        let tag = log[index]->Stage_0;
+        let child = obs::child_input(log.take(index),tag.address)->Some_0;
+        let owners = match output {
+            Ok(core::ops::ControlFlow::Continue(Some((_,files)))) => files.0@,
+            _ => Seq::empty(),
+        };
+        0 <= i < owners.len() && backs(owners[i],tag.image)
+            && crate::staged::names_slot(tag.image.path,owners[i].slot())
+            && lexer::tokens(owners[i].bytes()) == render::arguments(log.take(index),tag.address,child.prepared).words
+    },
+{
+    let log = observed.progress().history;
+    let item = log[index];
+    let tag = item->Stage_0;
+    assert(render::stage_image(log,index,I::encoding()));
+    log.lemma_index_contains(index);
+    let has_stage = |r:Reply| r is Stage;
+    log.lemma_filter_contains(has_stage,index);
+    let stages = log.filter(has_stage);
+    let k = choose|k:int| 0 <= k < stages.len() && stages[k] == item;
+    let registered = stages.map_values(|r:Reply| r->Stage_0);
+    assert(registered[k] == tag);
+    registered.lemma_index_contains(k);
+    assert(obs::registrations(log).contains(tag));
+    let owners = match output {
+            Ok(core::ops::ControlFlow::Continue(Some((_,files)))) => files.0@,
+            _ => Seq::empty(),
+        };
+    let i = choose|i:int| 0 <= i < owners.len() && #[trigger] backs(owners[i],tag.image);
+    let source = obs::child_input(log.take(index),tag.address)->Some_0;
+    assert(render::arguments(log.take(index),tag.address,source.prepared).words == tag.image.words);
+    assert(crate::staged::names_slot(tag.image.path,owners[i].slot()));
+    lexer::encoded_tokens(owners[i].bytes(),tag.image.words);
+    i
 }
 
 }

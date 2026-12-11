@@ -26,7 +26,7 @@ use {
     ensures {
         &&& replay::traversal_result(old(io).progress(), final(io).progress(), r)
         &&& order::child(final(io).progress().history.skip(old(io).progress().history.len() as int),
-            I::address(parent).push((group as int,field.span.start as int)),depth as nat,!I::file_relative(),field.filename(input@),r is Ok)
+            I::address(parent).push((group as int,field.span.start as int)),depth as nat,!I::file_relative(),I::replay_mode(parent),field.filename(input@),r is Ok)
         &&& render::staged_since(old(io).progress().history,final(io).progress().history,I::encoding())
         &&& obs::keys(final(io).progress().history).no_duplicates()
         &&& obs::grows(old(io).progress().history,final(io).progress().history,
@@ -39,6 +39,9 @@ use {
             let spelling = field.filename(input@);
                 let base = I::base_path(parent);
             let path = super::paths::resolved(base,spelling);
+            let child_trace = log.skip(old(io).progress().history.len() as int);
+            &&& (I::replay_mode(parent) ==> (decision is Stage) == obs::edited(child_trace))
+            &&& decision matches PathEdit::Stage(path) ==> child_trace.last() matches Reply::Stage(reg) && reg.image.path == path@
             &&& render::fields(log,at,group as int,input@) == render::Fields {
                 opened: true, stage: match decision { PathEdit::Stage(path) => Some(path@), _ => None }, ..before
             }
@@ -59,6 +62,7 @@ use {
     },
     decreases depth, 0int,
 ))]
+#[cfg_attr(verus_keep_ghost, verifier::rlimit(40))]
 pub(super) fn visit<F, I: Traversal<F>>(
     io: &mut I,
     parent: &F,
@@ -70,6 +74,7 @@ pub(super) fn visit<F, I: Traversal<F>>(
     proof_decl! {
         let ghost at = I::address(parent).push((group as int,field.span.start as int));
         let ghost cwd = !I::file_relative();
+        let ghost replaying = I::replay_mode(parent);
         let ghost spelling = field.filename(input@);
     }
     let start = field.span.start;
@@ -93,7 +98,7 @@ pub(super) fn visit<F, I: Traversal<F>>(
         proof! {
             let suffix = io.progress().history.skip(old(io).progress().history.len() as int);
             assert(suffix =~= Seq::<Reply>::empty());
-            order::rejected_read(suffix,at,depth as nat,cwd,spelling);
+            order::rejected_read(suffix,at,depth as nat,cwd,replaying,spelling);
         }
         return Err(io.reject(Rejection::Depth(path)));
     };
@@ -112,7 +117,7 @@ pub(super) fn visit<F, I: Traversal<F>>(
         let suffix = io.progress().history.skip(prior_state.history.len() as int);
         assert(suffix =~= seq![io.progress().history.last()]);
         if loaded is Err {
-            order::rejected_read(suffix,at,depth as nat,cwd,spelling);
+            order::rejected_read(suffix,at,depth as nat,cwd,replaying,spelling);
         }
         render::append(prior_state.history,parent_address,group as int,input@,io.progress().history.last());
         let groups = obs::group_suffix(at,0);
@@ -134,8 +139,12 @@ pub(super) fn visit<F, I: Traversal<F>>(
         obs::combine(prior_state.history,entered,io.progress().history,region);
         let body = append.skip(entered.len() as int);
         if body.len() > 0 { assert(groups(append.last().key())); }
-        order::close_child(entered.last(),body,None,at,depth as nat,cwd,spelling,result is Ok);
+        if !(replaying && result == Ok(true)) {
+            order::close_child(entered.last(),body,None,at,depth as nat,cwd,replaying,spelling,result is Ok);
+        }
         order::step_suffix(prior_state.history,entered,append,prior_state.history.len() as int);
+        assert(append.skip(prior_state.history.len() as int) =~= seq![entered.last()]+body);
+        obs::edited_join(seq![entered.last()],body);
     }
     let changed = if result? { Some(()) } else { None };
     match child_use(changed, io.replaying(parent), rebased) {
@@ -157,9 +166,12 @@ pub(super) fn visit<F, I: Traversal<F>>(
                 let reply = io.progress().history.last();
                 let body = before.history.skip(entered.len() as int);
                 if body.len() > 0 { assert(groups(before.history.last().key())); }
-                order::close_child(entered.last(),body,Some(reply),at,depth as nat,cwd,spelling,staged is Ok);
+                order::close_child(entered.last(),body,Some(reply),at,depth as nat,cwd,replaying,spelling,staged is Ok);
                 let complete = io.progress().history;
                 assert(complete.skip(prior_state.history.len() as int) =~= seq![entered.last()]+body.push(reply));
+                assert(body.push(reply) =~= body+seq![reply]);
+                obs::edited_join(body,seq![reply]);
+                obs::edited_join(seq![entered.last()],body.push(reply));
                 render::append(before.history,parent_address,group as int,input@,reply);
                 obs::append(before.history,reply);
                 obs::combine(prior_state.history,before.history,io.progress().history,region);

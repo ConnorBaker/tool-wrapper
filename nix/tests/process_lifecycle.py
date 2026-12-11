@@ -6,6 +6,7 @@ import errno
 import fcntl
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
@@ -144,6 +145,59 @@ def pipe_admission(probe):
         assert normal_wait == (mode == "report"), (mode, run)
         if mode == "report":
             assert run.stdout.splitlines() == ["restored 0 0", f"wait {43 << 8}"], run
+
+
+def launch_channel(probe):
+    trace = ["strace", "--kill-on-exit", "-qq", "-xx", "-e",
+             "trace=socketpair,close,clone,clone3,fork,vfork,recvfrom,wait4"]
+    command = [probe, "spawn-closed-stdio", probe, "reject"]
+
+    def run(injections, expected):
+        checks = [item for value in injections for item in ("-e", "inject=" + value)]
+        trial = subprocess.run(trace + checks + command, check=True, capture_output=True,
+                               text=True, timeout=TIMEOUT)
+        assert trial.stdout.strip() == f"launch {expected}", trial
+        return trial.stderr.splitlines()
+
+    failed_pair = run(("socketpair:error=EMFILE:when=1",), errno.EMFILE)
+    assert any(line.startswith("socketpair(") and "= -1 EMFILE" in line for line in failed_pair)
+    assert not any(line.startswith(("clone", "fork", "vfork", "recvfrom(", "wait4("))
+                   for line in failed_pair), failed_pair
+
+    def endpoints(lines):
+        prefix = r"socketpair\(AF_UNIX, SOCK_SEQPACKET\|SOCK_CLOEXEC, 0, \[(\d+), (\d+)\]\) = 0"
+        (i, pair), = [(i, re.fullmatch(prefix, line)) for i, line in enumerate(lines)
+                      if line.startswith("socketpair(")]
+        assert pair is not None, lines
+        incoming, outgoing = pair.groups()
+        assert incoming != outgoing and int(incoming) > 2 and int(outgoing) > 2, lines
+        return i, incoming, outgoing
+
+    def closed(lines, start, fd):
+        return next(i for i, line in enumerate(lines) if i > start and line.startswith(f"close({fd}) "))
+
+    failed_fork = run(("clone,clone3,fork,vfork:error=EAGAIN:when=1",), errno.EAGAIN)
+    start, incoming, outgoing = endpoints(failed_fork)
+    fork_failed, = [i for i, line in enumerate(failed_fork) if i > start
+                    and line.startswith(("clone", "fork", "vfork")) and "= -1 EAGAIN" in line]
+    assert fork_failed < closed(failed_fork, start, outgoing) < closed(failed_fork, start, incoming)
+    assert not any(line.startswith(("recvfrom(", "wait4(")) for line in failed_fork), failed_fork
+
+    report = run(("recvfrom:error=EINTR:when=1", "wait4:error=EINTR:when=1"), errno.EACCES)
+    start, incoming, outgoing = endpoints(report)
+    forked, = [(i, line.rsplit(" = ", 1)[-1]) for i, line in enumerate(report) if i > start
+               and line.startswith(("clone", "fork", "vfork")) and line.rsplit(" = ", 1)[-1].isdigit()]
+    fork_index, child = forked
+    receives = [(i, line) for i, line in enumerate(report) if line.startswith(f"recvfrom({incoming},")]
+    waits = [(i, line) for i, line in enumerate(report) if line.startswith(f"wait4({child},")]
+    (interrupted_recv, first_recv), (settled_recv, last_recv) = receives
+    (interrupted_wait, first_wait), (settled_wait, last_wait) = waits
+    body = "".join(f"\\x{byte:02x}" for byte in errno.EACCES.to_bytes(4, "big") + b"NOEX")
+    assert "= -1 EINTR" in first_recv and f'"{body}", 8, 0, NULL, NULL) = 8' in last_recv, report
+    assert "= -1 EINTR" in first_wait and last_wait.endswith(f" = {child}"), report
+    assert ", 0, NULL)" in first_wait and ", 0, NULL)" in last_wait, report
+    assert fork_index < closed(report, start, outgoing) < interrupted_recv < settled_recv, report
+    assert settled_recv < interrupted_wait < settled_wait < closed(report, start, incoming), report
 
 
 def closed_stdio_spawn(probe):
@@ -487,6 +541,7 @@ if __name__ == "__main__":
     reraising(sys.argv[1])
     cleanup_report(sys.argv[1])
     closed_stdio_spawn(sys.argv[1])
+    launch_channel(sys.argv[1])
     watched_mask(sys.argv[1])
     interrupted_wait(sys.argv[1])
     pipe_admission(sys.argv[1])

@@ -28,6 +28,12 @@ let
     block '352,356p' lookup
     block '492,495p' inline
     block '498,522p' member_storage
+    {
+      echo '{'
+      sed -n '465,467p' "$reader" |
+        sed 's/let header = data/data/;s/read::<archive::Header>(offset)/read_header(at)/;s/read_error("Invalid archive member header")?;/read_error("Invalid archive member header")/'
+      echo '}'
+    } > "$out/header_member.rs"
     block '739,743p' data
     sed -n '998,1014p' "$reader" > "$out/decimal.rs"
     # Ordinary inline names have an exhaustive 16-byte Kani proof. Use that
@@ -45,6 +51,20 @@ let
     reader=${vendor}/object-0.41.0/src/read/read_ref.rs
     echo "a184ec6e27b724e4ad7f93ca8a174efce2057f6878c9f664f19882a2c458ed02  $reader" | sha256sum --check
     block '70,72p' advance
+    {
+      echo '{'
+      sed -n '86,89p' "$reader" |
+        sed 's/mem::size_of::<T>()/crate::header::LENGTH/;s/from_bytes(bytes)/header_from_bytes(bytes, 0)/'
+      echo '}'
+    } > "$out/header_read_ref.rs"
+    reader=${vendor}/object-0.41.0/src/pod.rs
+    echo "824c596f33ba4c19c2bba92d5de48a72748e32143e22e963a831541a7a4c6e42  $reader" | sha256sum --check
+    {
+      echo '{'
+      sed -n '34,44p' "$reader" |
+        sed 's/mem::size_of::<T>()/crate::header::LENGTH/;s/data.as_ptr()/address/;s/mem::align_of::<T>()/1/;s/let val = unsafe { \&\*ptr.cast() };/let val = data.get(..size).ok_or(())?;/'
+      echo '}'
+    } > "$out/header_pod.rs"
   '';
   elfFields = pkgs.runCommand "object-0.41.0-elf-fields" { } ''
     cd ${vendor}/object-0.41.0/src
@@ -197,6 +217,7 @@ let
   nativeWait = pkgs.callPackage ./native-wait.nix { inherit vendor; };
   nativePipes = pkgs.callPackage ./native-pipes.nix {
     inherit vendor muslSrc;
+    gnuSrc = pkgs.glibc.src;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   nativeGroup = pkgs.callPackage ./native-group.nix {

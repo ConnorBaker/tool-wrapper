@@ -363,11 +363,12 @@ verus! {
         let argv = render::arguments(progress.history,I::address(root),I::argv(root));
         &&& render::staged_since(before.progress().history,progress.history,I::encoding())
         &&& order::groups(progress.history.skip(before.progress().history.len() as int),I::address(root),I::argv(root).len(),
-            depth,!I::file_relative(),0,if progress.fault is None { ArgEnd::At(I::argv(root).len() as int) } else { ArgEnd::Cut })
+            depth,!I::file_relative(),I::replay_mode(root),0,if progress.fault is None { ArgEnd::At(I::argv(root).len() as int) } else { ArgEnd::Cut })
         &&& obs::keys(progress.history).no_duplicates()
         &&& obs::grows(before.progress().history,progress.history,obs::group_suffix(I::address(root),0))
         &&& traversal_result(before.progress(),progress,match progress.fault { None => Ok(()), Some(e) => Err(e) })
-        &&& (progress.fault is None ==> argv.lawful && argv.next == I::argv(root).len())
+        &&& (progress.fault is None ==> argv.lawful && argv.next == I::argv(root).len()
+            && (I::replay_mode(root) ==> argv.changed == obs::edited(progress.history.skip(before.progress().history.len() as int))))
         &&& match progress.fault {
             Some(Failure::Io(e)) => output == Err(e),
             Some(Failure::Stopped) => output == Ok(ControlFlow::Break(())),
@@ -413,7 +414,7 @@ pub(super) fn session<F, E, I: Session<F, E>>(
         &&& traversal_result(old(io).progress(), final(io).progress(), r)
         &&& render::staged_since(old(io).progress().history,final(io).progress().history,I::encoding())
         &&& order::groups(final(io).progress().history.skip(old(io).progress().history.len() as int),at,I::argv(old(frame)).len(),
-            depth as nat,!I::file_relative(),0,if r is Ok { ArgEnd::At(I::argv(old(frame)).len() as int) } else { ArgEnd::Cut })
+            depth as nat,!I::file_relative(),I::replay_mode(old(frame)),0,if r is Ok { ArgEnd::At(I::argv(old(frame)).len() as int) } else { ArgEnd::Cut })
         &&& I::address(final(frame)) == at && I::input(final(frame)) == I::input(old(frame))
         &&& obs::keys(final(io).progress().history).no_duplicates()
         &&& obs::grows(old(io).progress().history,final(io).progress().history,obs::group_suffix(at,0))
@@ -421,6 +422,7 @@ pub(super) fn session<F, E, I: Session<F, E>>(
             let observed = render::arguments(final(io).progress().history,at,I::argv(old(frame)));
             observed.lawful && observed.next == I::argv(old(frame)).len()
                 && I::argv(final(frame)) == observed.words && edited == observed.changed && (!edited || !observed.missed)
+                && (I::replay_mode(old(frame)) ==> edited == obs::edited(final(io).progress().history.skip(old(io).progress().history.len() as int)))
         }
     },
     decreases depth, 2int,
@@ -452,10 +454,12 @@ pub(super) fn walk<F, I: Traversal<F>>(
             io.progress().bytes_left <= old(io).progress().bytes_left, io.progress().fault is None,
             I::address(frame) == at, at == I::address(old(frame)), I::argv(frame).len() == len, len == original.len(),
             I::input(frame) == child_input, child_input == I::input(old(frame)), index <= len,
+            I::replay_mode(frame) == I::replay_mode(old(frame)),
+            I::replay_mode(frame) ==> did_edit == obs::edited(io.progress().history.skip(base)),
             obs::keys(io.progress().history).no_duplicates(),
             render::staged_since(old(io).progress().history,io.progress().history,I::encoding()),
             region == obs::group_suffix(at,0), base == old(io).progress().history.len(),
-            order::groups(io.progress().history.skip(base),at,len as nat,depth as nat,!I::file_relative(),0,ArgEnd::At(index as int)),
+            order::groups(io.progress().history.skip(base),at,len as nat,depth as nat,!I::file_relative(),I::replay_mode(frame),0,ArgEnd::At(index as int)),
             obs::grows(old(io).progress().history,io.progress().history,region),
             obs::fresh(io.progress().history,obs::group_suffix(at,index as int)),
             render::arguments(io.progress().history,at,original).lawful,
@@ -496,8 +500,8 @@ pub(super) fn walk<F, I: Traversal<F>>(
                     order::step_suffix(prior,prior,begun,base);
                     let rejected = begun.skip(prior.len() as int);
                     assert(rejected =~= seq![begun.last()]);
-                    assert(order::groups(rejected,at,len as nat,depth as nat,!I::file_relative(),start,ArgEnd::Cut));
-                    order::join_groups(prior.skip(base),rejected,at,len as nat,depth as nat,!I::file_relative(),0,start,ArgEnd::Cut);
+                    assert(order::groups(rejected,at,len as nat,depth as nat,!I::file_relative(),I::replay_mode(frame),start,ArgEnd::Cut));
+                    order::join_groups(prior.skip(base),rejected,at,len as nat,depth as nat,!I::file_relative(),I::replay_mode(frame),0,start,ArgEnd::Cut);
                 }
             }
             let (next, Group { prefix, kind, .. }) = grouped?;
@@ -525,11 +529,13 @@ pub(super) fn walk<F, I: Traversal<F>>(
                         let body = progress.skip(begun.len() as int);
                         assert(body =~= seq![progress.last()]);
                         order::body_fresh(begun,progress,word,(at,obs::Site::Group(next as int)));
-                        assert(order::group(body,at,depth as nat,!I::file_relative(),start,Shape::Word,true));
-                        order::group_step(selected_group,body,at,len as nat,depth as nat,!I::file_relative(),start,next as int,ArgEnd::At(next as int));
+                        assert(order::group(body,at,depth as nat,!I::file_relative(),I::replay_mode(frame),start,Shape::Word,true));
+                        order::group_step(selected_group,body,at,len as nat,depth as nat,!I::file_relative(),I::replay_mode(frame),start,next as int,ArgEnd::At(next as int));
                         order::step_suffix(prior,begun,progress,base);
-                        order::join_groups(prior.skip(base),seq![selected_group]+body,at,len as nat,depth as nat,!I::file_relative(),0,start,ArgEnd::At(next as int));
-                        order::join_groups(progress.skip(base),Seq::empty(),at,len as nat,depth as nat,!I::file_relative(),0,next as int,ArgEnd::Cut);
+                        obs::edited_join(seq![selected_group],body);
+                        obs::edited_join(prior.skip(base),seq![selected_group]+body);
+                        order::join_groups(prior.skip(base),seq![selected_group]+body,at,len as nat,depth as nat,!I::file_relative(),I::replay_mode(frame),0,start,ArgEnd::At(next as int));
+                        order::join_groups(progress.skip(base),Seq::empty(),at,len as nat,depth as nat,!I::file_relative(),I::replay_mode(frame),0,next as int,ArgEnd::Cut);
                         obs::widen(begun,progress,word,region);
                         obs::combine(old(io).progress().history,begun,progress,region);
                         obs::preserve_fresh(begun,progress,word,later);
@@ -560,9 +566,11 @@ pub(super) fn walk<F, I: Traversal<F>>(
                         let body = progress.skip(begun.len() as int);
                         let end = if selection is Ok { ArgEnd::At(next as int) } else { ArgEnd::Cut };
                         order::body_fresh(begun,progress,fields,(at,obs::Site::Group(next as int)));
-                        order::group_step(selected_group,body,at,len as nat,depth as nat,!I::file_relative(),start,next as int,end);
+                        order::group_step(selected_group,body,at,len as nat,depth as nat,!I::file_relative(),I::replay_mode(frame),start,next as int,end);
                         order::step_suffix(prior,begun,progress,base);
-                        order::join_groups(prior.skip(base),seq![selected_group]+body,at,len as nat,depth as nat,!I::file_relative(),0,start,end);
+                        obs::edited_join(seq![selected_group],body);
+                        obs::edited_join(prior.skip(base),seq![selected_group]+body);
+                        order::join_groups(prior.skip(base),seq![selected_group]+body,at,len as nat,depth as nat,!I::file_relative(),I::replay_mode(frame),0,start,end);
                         obs::combine(old(io).progress().history,begun,progress,region);
                         obs::preserve_fresh(begun,progress,fields,later);
                         assert(old(io).progress().registrations().subset_of(io.progress().registrations()));
@@ -587,7 +595,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
         }
     }
     if did_edit && invalid_rebase {
-        proof! { order::join_groups(io.progress().history.skip(base),Seq::empty(),at,len as nat,depth as nat,!I::file_relative(),0,index as int,ArgEnd::Cut); }
+        proof! { order::join_groups(io.progress().history.skip(base),Seq::empty(),at,len as nat,depth as nat,!I::file_relative(),I::replay_mode(frame),0,index as int,ArgEnd::Cut); }
         return Err(io.reject(Rejection::InvalidFrame(frame)));
     }
     Ok(did_edit)

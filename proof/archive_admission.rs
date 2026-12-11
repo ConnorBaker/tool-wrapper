@@ -43,6 +43,13 @@ impl<'a> ReadRegion<'a> for Result<&'a [u8],()> {
         ensures r == match self {Ok(b) => Ok(b), Err(_) => Err(Error(message))},
     { match self {Ok(b) => Ok(b), Err(_) => Err(Error(message))} }
 }
+// The checked align-one Header fields are views into this same prefix.
+fn header_from_bytes(data:&[u8], address:usize) -> (r:Result<(&[u8],&[u8]),()>)
+    ensures r.is_ok() == (data.len() >= crate::header::LENGTH),
+        r matches Ok((bytes,tail)) ==> bytes@ == data@.take(crate::header::LENGTH as int)
+            && tail@ == data@.skip(crate::header::LENGTH as int),
+{ include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/header_pod.rs")) }
+
 pub(crate) trait Reader<'a>: Copy {
     spec fn region(&self, at:u64, len:u64) -> Result<&'a [u8],()>;
     fn read_bytes_at(self, at:u64, len:u64) -> (r:Result<&'a [u8],()>)
@@ -51,6 +58,20 @@ pub(crate) trait Reader<'a>: Copy {
         ensures r == self.region(*old(offset),size), *final(offset) as int == *old(offset) as int + if r is Ok {size as int} else {0},
             r matches Ok(bytes) ==> bytes.len() == size,
     { include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/advance.rs")) }
+    fn read_header(self, offset:&mut u64) -> (r:Result<&'a [u8],()>)
+        ensures r == self.region(*old(offset),crate::header::LENGTH as u64),
+            *final(offset) as int == *old(offset) as int + if r is Ok {crate::header::LENGTH as int} else {0},
+            r matches Ok(bytes) ==> bytes.len() == crate::header::LENGTH,
+    {
+        let result = include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/header_read_ref.rs"));
+        proof {
+            if let Ok(bytes) = self.region(*old(offset),crate::header::LENGTH as u64) {
+                assert(bytes@.take(crate::header::LENGTH as int) =~= bytes@);
+                if let Ok(head) = result { assert(head =~= bytes); }
+            }
+        }
+        result
+    }
 
 }
 trait ReadSize {
@@ -123,7 +144,7 @@ impl<'a> ArchiveMember<'a> {
         ensures r == observed(data,*old(at),names,thin).result, *final(at) == observed(data,*old(at),names,thin).next,
     {
         broadcast use eq_views;
-        let header = data.read_bytes(at,60).read_error("Invalid archive member header")?;
+        let header = include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/header_member.rs"))?;
         let Decoded {name,header_file_size,file_size,file_offset} = names::decode(data,header,*at,names)?;
         assert((header_file_size & 1) as int == header_file_size as int % 2) by (bit_vector);
         let offset = at;

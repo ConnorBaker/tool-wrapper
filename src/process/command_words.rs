@@ -137,26 +137,31 @@ pub(super) fn launcher<P: UnixName>(input: Vec<Vec<u8>>) -> Option<LauncherArgs>
 proof_trait! {
     trait Image: entry::Executable {
         spec {
+            spec fn materialized(&self) -> bool;
             spec fn settings(&self) -> Seq<Setting<Self::Inputs>>;
         }
         type Inputs;
         fn create(program: &[u8]) -> (r: Self) {
-            ensures r.program() == program@, r.settings().len() == 0,
+            ensures r.materialized(), r.program() == program@, r.settings().len() == 0,
         }
         fn arg0(&mut self, word: &[u8]) -> (r: ()) {
-            ensures final(self).program() == old(self).program(),
+            requires old(self).materialized(),
+            ensures final(self).materialized(), final(self).program() == old(self).program(),
                 final(self).settings() == old(self).settings().push(Setting::Arg0(word@)),
         }
         fn restore(&mut self, state: CallerState) -> (r: ()) {
-            ensures final(self).program() == old(self).program(),
+            requires old(self).materialized(),
+            ensures final(self).materialized(), final(self).program() == old(self).program(),
                 final(self).settings() == old(self).settings().push(Setting::Restore(state)),
         }
         fn inherit(&mut self, inputs: &Self::Inputs) -> (r: ()) {
-            ensures final(self).program() == old(self).program(),
+            requires old(self).materialized(),
+            ensures final(self).materialized(), final(self).program() == old(self).program(),
                 final(self).settings() == old(self).settings().push(Setting::Inherit(*inputs)),
         }
         fn argument(&mut self, word: &[u8]) -> (r: ()) {
-            ensures final(self).program() == old(self).program(),
+            requires old(self).materialized(),
+            ensures final(self).materialized(), final(self).program() == old(self).program(),
                 final(self).settings() == old(self).settings().push(Setting::Arg(word@)),
         }
     }
@@ -171,7 +176,7 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires words.obeys_prophetic_iter_laws(), words.decrease() is Some,
-    ensures r.program() == vendor@, words.produces().all(|p| p),
+    ensures r.materialized(), r.program() == vendor@, words.produces().all(|p| p),
         r.settings() == settings(argv0@,state,*inputs,words.remaining().map_values(|w: &[u8]| w@)),
 ))]
 pub(super) fn command<'a, C: Image>(
@@ -186,7 +191,7 @@ pub(super) fn command<'a, C: Image>(
     command.restore(state);
     command.inherit(inputs);
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-        invariant iter.iter.obeys_prophetic_iter_laws(), iter.iter.decrease() is Some, command.program() == vendor@,
+        invariant iter.iter.obeys_prophetic_iter_laws(), iter.iter.decrease() is Some, command.materialized(), command.program() == vendor@,
             command.settings() == settings(argv0@,state,*inputs,iter.seq().take(iter.index()).map_values(|w: &[u8]| w@)),
     ))]
     for word in words {
@@ -208,7 +213,7 @@ pub(super) fn borrowed(args: &[Vec<u8>]) -> impl Iterator<Item = &[u8]> {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(image =>
-    ensures image.program() == vendor@ &&
+    ensures image.materialized() && image.program() == vendor@ &&
         image.settings() == settings(argv0@,state,*inputs,args@.map_values(|w: Vec<u8>| w@)),
 ))]
 pub(super) fn command_slice<C: Image>(

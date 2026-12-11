@@ -1,0 +1,73 @@
+# Read the pinned Linux branches selected for ordinary commands.
+spawn=sys/process/unix/unix.rs
+socket=sys/net/connection/socket/unix.rs
+pal=sys/pal/unix/mod.rs
+block() { echo '{'; sed -n "$1" "$2"; echo '}'; }
+
+block '131,132p' "$socket" | sed \
+  -e 's/cvt(libc::socketpair(fam, ty | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()))?;/let fds = io.raw_socketpair(fam, ty | SOCK_CLOEXEC, 0)?;/' \
+  -e 's/Ok((Socket(FileDesc::from_raw_fd(fds\[0\])), Socket(FileDesc::from_raw_fd(fds\[1\]))))/Ok(fds)/' \
+  > "$out/channel-socketpair.rs"
+block '193p' "$spawn" | sed 's/cvt(libc::fork())/io.raw_fork()/' > "$out/channel-fork.rs"
+block '78p' "$spawn" | sed \
+  -e 's/sys::net::Socket::new_pair(libc::AF_UNIX, libc::SOCK_SEQPACKET)/socketpair(io, AF_UNIX, SOCK_SEQPACKET)/' \
+  -e '/^}$/i\        Ok((input,output))' > "$out/channel-allocate.rs"
+
+# The first non-EINTR branch owns the rest of the protocol.
+block '138,164p' "$spawn" | sed \
+  -e 's/^        loop {$/        verus_exec_expr! { loop\n            invariant same_recv(io, start, input), start == old(io).trace(), io.table() == old(io).table(),\n            decreases io.recv_interrupts(),\n        {/' \
+  -e '/^}$/i\        }' \
+  -e '/^                Ok(0) =>/,/^                Err(ref e) if e.is_interrupted() => {}$/c\                Err(e) if e == EINTR => { remember_recv!(io.trace(), prior, start, input); }' \
+  -e '/^                Err(e) => {$/,/^                Ok(..) => {$/d' \
+  -e '/^                    \/\/ pipe I\/O/,/^                }$/c\                received => { finish_recv!(io.trace(), prior, start, input, bytes, received); return received; }' \
+  -e 's/match input.read(\&mut bytes)/let prior = verus_exec_expr!(Ghost(io.trace()));\n            match io.recv(input, bytes, 0)/' \
+  > "$out/channel-read.rs"
+
+block '249,254p' "$pal" | sed \
+  -e 's/^    loop {$/    verus_exec_expr! { loop\n        invariant pid > 0, flags == 0, same_wait(io,start,pid,flags), start == old(io).trace(), io.table() == old(io).table(),\n        decreases io.wait_interrupts(),\n    {/' \
+  -e '/^}$/i\    }' \
+  -e 's/match cvt(f())/let prior = verus_exec_expr!(Ghost(io.trace()));\n        match io.waitpid(pid,status,flags)/' \
+  -e 's/Err(ref e) if e.is_interrupted() => {}/Err(e) if e == EINTR => { remember_wait!(io.trace(),prior,start,pid,flags); }/' \
+  -e 's/other => return other,/other => { finish_wait!(io.trace(),prior,start,pid,flags,other); return other; }/' \
+  > "$out/channel-wait-retry.rs"
+
+block '1036,1039p' "$spawn" | sed \
+  -e 's/0 as c_int/0i32/' \
+  -e 's/cvt_r(|| unsafe { libc::waitpid(self.pid, \&mut status, 0) })/wait_retry(io,pid,\&mut status,0)/' \
+  -e '/self.status =/d' \
+  -e 's/ExitStatus::new(status)/status/' > "$out/channel-wait.rs"
+
+block '140,162p' "$spawn" | sed \
+  -e '1a\        match read {' \
+  -e 's/return Ok((p, ours))/return Outcome::Admit(pid)/' \
+  -e '/let (errno, footer)/,/^                    );$/c\                    if !valid_footer(bytes) { return Outcome::Panic(Fault::Footer); }' \
+  -e 's/let errno = i32::from_be_bytes(errno.try_into().unwrap());/let errno = decode_error(bytes);/' \
+  -e 's/assert!(p.wait().is_ok(), "wait() should either return Ok or panic");/if let Err(e) = reap(io,pid) { return Outcome::Panic(Fault::Wait(e)); }/' \
+  -e 's/return Err(Error::from_raw_os_error(errno));/return Outcome::Error(errno);/' \
+  -e '/Err(ref e) if e.is_interrupted()/d' \
+  -e 's/panic!("the CLOEXEC pipe failed: {e:?}")/Outcome::Panic(Fault::Read(e))/' \
+  -e 's/panic!("short read on the CLOEXEC pipe")/Outcome::Panic(Fault::Short)/' \
+  -e '/^}$/i\        }' > "$out/channel-resolve.rs"
+
+block '120,121p' "$spawn" | sed \
+  -e 's/rtassert!(output.write(\&bytes).is_ok());/if io.write(output,\&bytes).is_err() { return ChildEnd::Abort; }/' \
+  -e 's/unsafe { libc::_exit(1) }/ChildEnd::Exit(1)/' > "$out/channel-send.rs"
+
+# Record the exact interfaces that the typed effects stand for.
+grep -Fxq '        self.recv_with_flags(buf.unfilled(), 0)?;' "$socket"
+grep -Fxq '            libc::recv(' "$socket"
+grep -Fxq '        self.0.write(buf)' "$socket"
+grep -Fxq '            libc::write(' sys/fd/unix.rs
+grep -Fxq '        if !$e {' rt.rs
+grep -Fxq '            rtabort!(concat!("assertion failed: ", stringify!($e)));' rt.rs
+grep -Fxq '            drop(input);' "$spawn"
+grep -Fxq '        drop(output);' "$spawn"
+grep -Fxq '        let mut p = unsafe { Process::new(pid, pidfd) };' "$spawn"
+grep -Fxq '        Process { pid, status: None, pidfd }' "$spawn"
+grep -Fxq '            create_pidfd: false,' sys/process/unix/common.rs
+
+block '125p' "$spawn" | sed 's/drop(output)/io.release(output)/' > "$out/channel-parent-close.rs"
+block '99p' "$spawn" | sed 's/drop(input)/io.release(input)/' > "$out/channel-child-close.rs"
+sed -n '96s/.*if \(pid == 0\) {/\1/p' "$spawn" > "$out/channel-child-branch.rs"
+sed -n '135s/let mut bytes = \(.*\);/\1/p' "$spawn" > "$out/channel-receive-buffer.rs"
+grep -Fxq '    if t.is_minus_one() { Err(io::Error::last_os_error()) } else { Ok(t) }' "$pal"

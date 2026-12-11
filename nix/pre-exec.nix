@@ -9,6 +9,10 @@ runCommand "rust-linux-pre-exec" { } ''
   1c0f874f1835e5befa6e8bdd65450903f475248b525d3b7b5e1ce861311a21d0  sys/process/unix/unix.rs
   44b7650a8fba666cd49bcf6af7e34c28a53bb0a49c2c6730f9516989db703bbd  sys/process/unix/common.rs
   bdb7c2b35e531e63075cf71948872388a90589aa3b40fbe2788a13c0e5c8d9d1  os/unix/process.rs
+  c9997415bf1c89a9deb3d6f12840abfd58dc91b6e43c8a16095fc34dd216072c  sys/net/connection/socket/unix.rs
+  7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  sys/fd/unix.rs
+  6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
+  ff3d8dab421d35123cce1a8fc54e579ed9f5a13b55f34c39d92be9371394e426  rt.rs
   HASHES
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
     (cd "$source/std/src" && sha256sum --check) < expected
@@ -52,6 +56,8 @@ runCommand "rust-linux-pre-exec" { } ''
   test "$(sed -n '149p' "$reader")" = '                    assert!(p.wait().is_ok(), "wait() should either return Ok or panic");'
   test "$(sed -n '150p' "$reader")" = '                    return Err(Error::from_raw_os_error(errno));'
   test "$(sed -n '152p' "$reader")" = '                Err(ref e) if e.is_interrupted() => {}'
+  source ${./launch-channel.sh}
+
   # Keep the native arm and parent adapter around the two returning calls.
   # The raw backend returns a nonnegative parent number, with zero mapping
   # to absence. The prctl effect receives its Linux operation and signal.

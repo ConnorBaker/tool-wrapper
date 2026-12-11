@@ -106,7 +106,7 @@ impl<F> Tool<F> {
     fn command_from<'a,C: Image<Inputs=F>,S: Incoming<'a>>(&self, word: &PAtomicU8,
         permission: &mut Tracked<PermissionU8>, args: S, received: &mut Ghost<Option<S::Iter>>) -> (cmd: C)
         requires args.usable(), word.id() == old(permission)@.id(),
-        ensures word.id() == final(permission)@.id(), cmd.program() == self.vendor@,
+        ensures cmd.materialized(), word.id() == final(permission)@.id(), cmd.program() == self.vendor@,
             final(received)@ matches Some(iter) && {
                 &&& args.yields(iter)
                 &&& iter.produces().all(|p| p)
@@ -119,7 +119,7 @@ impl<F> Tool<F> {
     fn command<C: Image<Inputs=F>>(&self, word: &PAtomicU8, permission: &mut Tracked<PermissionU8>,
         args: &[Vec<u8>]) -> (cmd: C)
         requires word.id() == old(permission)@.id(),
-        ensures cmd.program() == self.vendor@,
+        ensures cmd.materialized(), cmd.program() == self.vendor@,
             exists|state:caller::CallerState| caller::decodes(old(permission)@.value(),state)
                 && cmd.settings() == command_words::settings(self.argv0@,state,self.inputs,args@.map_values(|w:Vec<u8>| w@)),
     {
@@ -130,6 +130,31 @@ impl<F> Tool<F> {
             assert(words.remaining().map_values(|w:&[u8]| w@) =~= args@.map_values(|w:Vec<u8>| w@));
         }
         command
+    }
+}
+}
+
+use crate::{command_runtime::materialization, staged::OpenFile};
+verus! {
+// Instantiate the public builder with the pinned Unix implementation. The
+// prepared owner list is the same value presented to the staged hook adapter.
+impl<F:OpenFile> Tool<Owners<Arc<F>>> {
+    fn native_command_from<'a,S:Incoming<'a>>(&self,word:&PAtomicU8,permission:&mut Tracked<PermissionU8>,
+        args:S,received:&mut Ghost<Option<S::Iter>>)->(image:materialization::Physical<F>)
+        requires args.usable(),word.id()==old(permission)@.id(),
+        ensures image.captured()==(if self.inputs.0.len()==0 {Seq::empty()} else {seq![self.inputs.0@]}),
+            exists|s:caller::CallerState| #[trigger] caller::decodes(old(permission)@.value(),s)
+                && image.restoration()==crate::command_runtime::caller_hooks(s),
+            final(received)@ matches Some(iter) && args.yields(iter) &&
+            image.output()==materialization::expected(self.vendor@,self.argv0@,iter.remaining().map_values(|s:&[u8]|s@)),
+    {
+        let image:materialization::Physical<F>=self.command_from(word,permission,args,received);
+        let ghost words=received@.unwrap().remaining().map_values(|s:&[u8]|s@);
+        let ghost state=choose|s:caller::CallerState| #[trigger] caller::decodes(old(permission)@.value(),s)
+            && image.settings()==command_words::settings(self.argv0@,s,self.inputs,words);
+        let _observed=image.inspect();
+        proof { image.identifies(self.argv0@,state,self.inputs,words); }
+        image
     }
 }
 }

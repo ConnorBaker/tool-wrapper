@@ -157,21 +157,21 @@ pub(super) fn propagate<I: ExitIo>(io: &mut I, status: WaitStatus) -> i32 {
 }
 
 verus! {
-    pub(super) open spec fn cli_projection<E>(primary: Result<Outcome<E>,E>, phase: ExitPhase,
+    pub(super) open spec fn cli_projection<E,I: ExitIo>(primary: Result<Outcome<E>,E>, initial: &I, exit: &I,
         before: Seq<E>, after: Seq<E>, result: Result<i32,E>) -> bool {
         match primary {
-            Err(error) => result == Err(error) && phase is Ready && after == before,
+            Err(error) => result == Err(error) && *exit == *initial && after == before,
             Ok(Outcome::LaunchFailed(error)) => result == Ok(LAUNCH_FAILED)
-                && phase is Ready && after == before.push(error),
+                && *exit == *initial && after == before.push(error),
             Ok(Outcome::Exited(status)) => result == Ok(returning_code(status))
-                && exit_phase(status, phase) && after == before,
+                && exit_path(status,initial,exit) && after == before,
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).phase() is Ready,
-    ensures cli_projection(report.result(), final(io).phase(), old(diagnostic).reports(), final(diagnostic).reports(), result),
+    ensures cli_projection(report.result(), old(io), final(io), old(diagnostic).reports(), final(diagnostic).reports(), result),
 ))]
 pub(super) fn cli_status<I: ExitIo, D: LaunchDiagnostic>(
     report: Report<D::Error>,

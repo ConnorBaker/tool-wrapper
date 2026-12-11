@@ -49,6 +49,11 @@ runCommand "rust-linux-exec-tail" { } ''
   block '37,43p' | sed 's/ptr::null()/None/; s/self.ptrs\[argc\] = item.into_raw();/self.ptrs.set(argc, Some(item));/' > "$out/array_push.rs"
 
   reader=sys/process/unix/common.rs
+  # Keep the pinned fallback literal and sticky flag assignment even for
+  # caller-supplied Unix strings that CString::new rejects.
+  sed -n '/^fn os2c(/,/^}$/p' "$reader" | sed -e '1c{' \
+    -e 's/CString::new(s.as_bytes()).unwrap_or_else(|_e| {/match c_string(bytes) { Ok(word) => word, Err(_e) => {/' \
+    -e 's/c"\([^"]*\)"\.to_owned()/copy_word(b"\1")/;s/^    })$/    } }/' > "$out/os2c.rs"
   block '165,189p' | sed \
     -e '/let program_kind =/d; /program_kind,/d' \
     -e 's/args.push(program.clone());/args.push(copy_word(\&program));/' \
@@ -69,8 +74,23 @@ runCommand "rust-linux-exec-tail" { } ''
   reader=sys/process/unix/unix.rs
   block '230,236p' | sed \
     -e 's/if self.saw_nul()/if self.saw_nul/' \
-    -e 's/return io::const_error!.*;/return Err(());/' \
+    -e 's/return io::const_error!(ErrorKind::InvalidInput, \("[^"]*"\));/return Err(SetupError::InvalidInput(\1));/' \
     -e 's/match self.setup_io(default, true) {/let (ours, theirs) = self.setup_io(default, true)?; Ok((envp, ours, theirs))/' > "$out/exec_setup.rs"
+  # The public spawn returns before standard stream setup, posix_spawn or fork
+  # on a bad word, including when the command has no hooks.
+  block '62,69p' | sed -e 's/let envp/let _envp/;s/self.saw_nul()/self.saw_nul/' \
+    -e 's/return Err(io::const_error!(/return Some(SetupError::InvalidInput(/; /ErrorKind::InvalidInput,/d' \
+    -e '/^}$/i\        None' > "$out/spawn_guard.rs"
+  # CStr borrows expose the owned bytes preceding the implicit terminator.
+  # The array iterator excludes the terminal null pointer; get_args skips argv[0].
+  reader=sys/process/unix/common/cstring_array.rs
+  sed -n '/CStringIter { iter: self.ptrs\[/s/.*self.ptrs\[\.\.\(self.ptrs.len() - 1\)\].*/vstd::slice::slice_subrange(self.ptrs.as_slice(),0, \1)/p' "$reader" > "$out/word_slots.rs"
+  grep -Fxq '        self.iter.next().map(|&p| unsafe { CStr::from_ptr(p) })' "$reader"
+  reader=sys/process/unix/common.rs
+  block '258,262p' | sed 's/self.args.iter()/self.args.words().iter()/;s/CommandArgs { iter }/iter/' > "$out/argument_iter.rs"
+  sed -n '/^    pub fn get_program(&self) -> &OsStr {$/,/^    }$/p' "$reader" | sed '1d;$d;s/OsStr::from_bytes(self.program.as_bytes())/self.program.as_slice()/' > "$out/program_word.rs"
+  grep -Fxq '        self.iter.next().map(|cs| OsStr::from_bytes(cs.to_bytes()))' "$reader"
+  grep -Fxq '        CommandArgs { inner: self.inner.get_args() }' process.rs
   # These public method calls select the extracted native implementation.
   grep -Fxq '        Command { inner: imp::Command::new(program.as_ref()) }' process.rs
   grep -Fxq '        self.inner.get_program()' process.rs

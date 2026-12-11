@@ -1,5 +1,6 @@
 //! Refine the pinned Rust launcher's caller-supplied cwd and environment.
 
+use crate::command_runtime::os2c as checked;
 use vstd::prelude::*;
 
 macro_rules! pinned {
@@ -68,8 +69,8 @@ spec fn serialized(env: Env, rows: Seq<Entry>) -> bool {
     &&& forall|i: int| 0 <= i < rows.len() ==> (#[trigger] env@[i])@ == entry(rows[i])
 }
 
-fn safe_string(s: &[u8]) -> (ok: bool)
-    ensures ok == !nul(s@),
+pub(crate) fn safe_string(s: &[u8]) -> (ok: bool)
+    ensures ok == !s@.contains(0u8),
 {
     let mut i = 0;
     while i < s.len()
@@ -99,19 +100,6 @@ fn append(to: &mut Bytes, from: &[u8])
         proof { assert(from@.take(i as int) =~= from@.take(i as int - 1).push(from@[i as int - 1])); }
     }
     proof { assert(from@.take(i as int) =~= from@); }
-}
-
-fn checked(dir: &[u8], saw_nul: &mut bool) -> (out: Bytes)
-    ensures *final(saw_nul) == (*old(saw_nul) || nul(dir@)),
-        !nul(dir@) ==> out@ == dir@,
-{
-    let mut out = Vec::new();
-    if safe_string(dir) {
-        append(&mut out, dir);
-    } else {
-        *saw_nul = true;
-    }
-    out
 }
 
 spec fn separator(word: Seq<u8>, i: int) -> bool {
@@ -555,7 +543,7 @@ type ForkInputs = (usize, usize, Option<Env>);
 impl Command {
     fn cwd(&mut self, dir: &[u8])
         ensures final(self).saw_nul == (old(self).saw_nul || nul(dir@)),
-            !nul(dir@) ==> (final(self).cwd matches Some(path) && path@ == dir@),
+            final(self).cwd matches Some(path) && path@ == crate::command_runtime::native_word(dir@),
     {
         pinned!("cwd")
     }

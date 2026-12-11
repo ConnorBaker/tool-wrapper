@@ -36,6 +36,9 @@ mod startup_path;
 mod pre_exec;
 
 #[verus_verify]
+mod launch_channel;
+
+#[verus_verify]
 mod musl_startup;
 
 #[verus_verify]

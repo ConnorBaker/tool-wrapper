@@ -53,6 +53,30 @@ impl Reply {
     }
 }
 
+pub(super) open spec fn replacement(reply:Reply) -> bool {
+    reply matches Reply::Word(_,_,word) && word.replacement is Some
+}
+
+pub(super) open spec fn edited(log:History) -> bool {
+    exists|i:int| 0 <= i < log.len() && replacement(#[trigger] log[i])
+}
+
+pub(super) proof fn edited_join(left:History,right:History)
+    ensures edited(left+right) == (edited(left) || edited(right)),
+{
+    if edited(left) {
+        let i = choose|i:int| 0 <= i < left.len() && replacement(#[trigger] left[i]);
+        assert((left+right)[i] == left[i]);
+    } else if edited(right) {
+        let i = choose|i:int| 0 <= i < right.len() && replacement(#[trigger] right[i]);
+        assert((left+right)[left.len()+i] == right[i]);
+    } else if edited(left+right) {
+        let i = choose|i:int| 0 <= i < (left+right).len() && replacement(#[trigger] (left+right)[i]);
+        if i < left.len() { assert((left+right)[i] == left[i]); }
+        else { assert((left+right)[i] == right[i-left.len()]); }
+    }
+}
+
 pub(super) open spec fn owned_stage<F:OpenFile>(at:Address,depth:nat,path:Seq<u8>,words:Words,owner:Arc<F>) -> Registration {
     Registration { address: at, depth, image: Image {
         path, words, slot: owner.slot(), description: owner.description(), bytes: owner.bytes(),

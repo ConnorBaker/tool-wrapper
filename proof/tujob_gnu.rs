@@ -101,6 +101,13 @@ verus! {
         prefixes(input);
     }
 
+    pub(crate) proof fn encoded_tokens(input: Seq<u8>, argv: Seq<Seq<u8>>)
+        requires super::gnu_represents(input, argv),
+        ensures tokens(input) == argv,
+    {
+        decoded_tokens(input, argv);
+    }
+
     /// A successful return of the production GNU lexer has exactly the vendor tokens.
     pub(crate) proof fn accepted(input: &[u8], result: Vec<Vec<u8>>)
         requires super::split_gnu.ensures((input,), Some(result)),

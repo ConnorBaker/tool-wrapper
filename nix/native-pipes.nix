@@ -4,6 +4,8 @@
   staticRustLibSrc,
   vendor,
   muslSrc,
+  gnuSrc,
+  xz,
 }:
 runCommand "rust-spawn-pipe-ownership" { } ''
   mkdir -p "$out"
@@ -135,8 +137,11 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     echo '}) }'
   } > "$out/null-create.rs"
   grep -Fxq 'pub struct File(FileDesc);' "$fs"
+  grep -Fxq '        Self(unsafe { FromRawFd::from_raw_fd(raw_fd) })' sys/fd/unix.rs
+  grep -Fxq '        Self { fd: ValidRawFd::new(fd).expect("fd != -1") }' os/fd/owned.rs
   test "$(sed -n '1735p' "$fs")" = '        self.0'
   test "$(sed -n '38p' "$fs")" = '    lstat as lstat64, off_t as off64_t, open as open64, stat as stat64,'
+  grep -Fxq 'use libc::{dirent64, fstat64, ftruncate64, lseek64, lstat64, off64_t, open64, stat64};' "$fs"
   {
     echo '{'
     sed -n '1233,1236p;1241,1242p' "$fs" | sed \
@@ -154,16 +159,83 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     sed -n '/^pub const EINTR:/p' "$libc/linux_l4re_shared.rs"
     echo '}'
   } | sed 's/pub const/pub(super) const/; s/c_int/i32/' > "$out/null-constants.rs"
-  (cd ${muslSrc} && sha256sum --check) <<'HASHES'
+  (
+    cd ${muslSrc}
+    sha256sum --check <<'HASHES'
   ada3215946a79da13834950cdacab667c0bffdbb6bd7fbbb348bd0bf82fe2c88  src/fcntl/open.c
   4f9158fa2a76d09d5e51c432c47f3ea67eb5ded62b3964cb277791a4997b79c8  src/internal/syscall.h
-  d7d4192a8265f4d5ade02b9666b9cb4e164a734c49fec3f5eca965e91404dd98  src/internal/syscall_ret.c
   HASHES
+    # The 64-bit syscall gate lowers open to openat where SYS_open is absent.
+    grep -Fxq '#define __sys_open_cp3(x,pn,fl,mo) __syscall_cp3(SYS_open, pn, (fl)|O_LARGEFILE, mo)' src/internal/syscall.h
+    grep -Fxq '#define __sys_open_cp3(x,pn,fl,mo) __syscall_cp4(SYS_openat, AT_FDCWD, pn, (fl)|O_LARGEFILE, mo)' src/internal/syscall.h
+    grep -Eq '^#define O_LARGEFILE[[:blank:]]+0400000$' arch/aarch64/bits/fcntl.h
+    grep -Eq '^#define O_LARGEFILE[[:blank:]]+0100000$' arch/generic/bits/fcntl.h
+    grep -Eq '^#define O_TMPFILE[[:blank:]]+020040000$' arch/aarch64/bits/fcntl.h
+    grep -Eq '^#define O_TMPFILE[[:blank:]]+020200000$' arch/generic/bits/fcntl.h
+    grep -Fxq '#define FD_CLOEXEC 1' include/fcntl.h
+    for header in arch/aarch64/bits/fcntl.h arch/generic/bits/fcntl.h; do
+      grep -Eq '^#define F_SETFD[[:blank:]]+2$' "$header"
+    done
+    {
+      echo '{'
+      sed -n '7p;9p;12p;14p;16,18p' src/fcntl/open.c | sed \
+        -e 's/mode_t mode = 0;/let mut syscall_mode = 0u32;/' \
+        -e 's/if ((flags \& O_CREAT) || (flags \& O_TMPFILE) == O_TMPFILE) {/if (flags_u32 \& 0o100) != 0 || (flags_u32 \& tmpfile) == tmpfile {/' \
+        -e 's/mode = va_arg(ap, mode_t);/syscall_mode = mode as u32;/' \
+        -e 's/int fd = __sys_open_cp(filename, flags, mode);/let fd = if matches!(abi, Abi::Arm) { io.raw_open_null(arm::__NR_OPENAT, Some(arm::AT_FDCWD), path, flags_u32 | arm::O_LARGEFILE, syscall_mode) } else { io.raw_open_null(x86::__NR_OPEN, None, path, flags_u32 | x86::O_LARGEFILE, syscall_mode) };/' \
+        -e 's/if (fd>=0 \&\& (flags \& O_CLOEXEC))/if fd.word >= 0 \&\& (flags_u32 \& O_CLOEXEC as u32) != 0 {/' \
+        -e 's/__syscall(SYS_fcntl, fd, F_SETFD, FD_CLOEXEC);/io.repeat_cloexec(fd.word as i32,2,1); }/'
+      echo 'fd }'
+    } > "$out/musl-open.rs"
+  )
+  (
+    cd "$TMPDIR"
+    tar --use-compress-program=${xz.bin}/bin/xz -xf ${gnuSrc} --strip-components=1 --wildcards \
+      '*/io/fcntl.h' '*/nptl/cancellation.c' '*/sysdeps/unix/sysdep.h' \
+      '*/sysdeps/unix/sysv/linux/open64.c' '*/sysdeps/unix/sysv/linux/sysdep.h' \
+      '*/sysdeps/unix/sysv/linux/bits/fcntl-linux.h' \
+      '*/sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h' '*/sysdeps/unix/sysv/linux/x86/bits/fcntl.h'
+    sha256sum --check <<'HASHES'
+  91c6a8ff5eee5863af4f6b15b325741ef28c61c9ba5fe6c4e0168d3ecdabd254  io/fcntl.h
+  cd92028ed11c634751d7fca1f5114c4de0fd0dc3092cf5e435560af0b0965443  nptl/cancellation.c
+  386a679967870ed6dbec6fff5b0120d1b865a6e422575792b6eee374e8b873da  sysdeps/unix/sysdep.h
+  5340aa674a446f71e94d22382179e2b42687096ba0fa842ebb37fdcc3abfe0bc  sysdeps/unix/sysv/linux/open64.c
+  8f16f3485c532be1030c90a86770d19dcf74674d4480e2348b274b1ef3174c83  sysdeps/unix/sysv/linux/sysdep.h
+  33ca5fffcf66a26c3c115c82ef3458f0147c86a4c6932645839d800a657222a3  sysdeps/unix/sysv/linux/bits/fcntl-linux.h
+  fdfba4a3e1d7f6ce33fcab50a6c2ef80917a1c1bbd97f22deadfb697defe477d  sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h
+  385d7a9118790e783bb2c6273602faca25ffe71046606d1e3afbe19d5d67d4a8  sysdeps/unix/sysv/linux/x86/bits/fcntl.h
+  HASHES
+    for arch in aarch64 x86; do
+      grep -Eq '^# *define __O_LARGEFILE[[:blank:]]+0$' "sysdeps/unix/sysv/linux/$arch/bits/fcntl.h"
+    done
+    {
+      echo '{'
+      sed -n '31p;33,34p;37p;39p;41,42p' sysdeps/unix/sysv/linux/open64.c | sed \
+        -e 's/int mode = 0;/let mut syscall_mode = 0u32;/' \
+        -e 's/if (__OPEN_NEEDS_MODE (oflag))/if (flags_u32 \& 0o100) != 0 || (flags_u32 \& tmpfile) == tmpfile/' \
+        -e 's/mode = va_arg (arg, int);/syscall_mode = mode as u32;/' \
+        -e 's/return SYSCALL_CANCEL (openat, AT_FDCWD, file, oflag | O_LARGEFILE,/let opcode = if matches!(abi, Abi::Arm) { arm::__NR_OPENAT } else { x86::__NR_OPENAT }; io.raw_open_null(opcode, Some(arm::AT_FDCWD), path, flags_u32,/' \
+        -e 's/mode);/syscall_mode)/'
+      echo '}'
+    } > "$out/gnu-open.rs"
+    # Both GNU cancellation exits which return use the same unsigned error
+    # comparison and thread-local errno write as the direct route.
+    {
+      echo '{'
+      sed -n '77,79p' nptl/cancellation.c | sed \
+        -e 's/return __glibc_unlikely (INTERNAL_SYSCALL_ERROR_P (r))/if (raw as u64) > 0xfffffffffffff000u64 {/' \
+        -e 's/? SYSCALL_ERROR_LABEL (INTERNAL_SYSCALL_ERRNO (r))/(-1, -(raw as i32)) }/' \
+        -e 's/: r;/else { (raw as i32,0) }/'
+      echo '}'
+    } > "$out/gnu-open-return.rs"
+  )
   pal=sys/pal/unix/mod.rs
+  sed -n '240s/t.is_minus_one()/raw == -1/;240s/io::Error::last_os_error()/error/;240s/Ok(t)/Ok(raw)/;240p' "$pal" > "$out/open-cvt.rs"
   {
     cat <<'VERUS'
     #[verus_spec(invariant
-        null_interrupted::<K>(io.null_attempts(),start,path@,flags,mode), start == old(io).null_attempts(),
+        open_interrupted(call,start,io.null_attempts()), start == old(io).null_attempts(),
+        call == null_call(io.target(),path@,flags), io.target() == old(io).target(),
         path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001, mode == 0o666,
         io.stdio() == old(io).stdio(), occupied(io.stdio(),3), io.null_device() == old(io).null_device(),
         io.allocated() == old(io).allocated(), io.closed_input() == old(io).closed_input(),
@@ -174,9 +246,9 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   VERUS
     echo 'proof_decl! { let ghost prior = io.null_attempts(); }'
     sed -n '250,253p' "$pal" | sed \
-      -e 's/cvt(f())/io.raw_open_null(path, flags, mode)/' \
-      -e 's/Err(ref e) if e.is_interrupted() => {}/Err(error) if interrupted(io, \&error) => { proof! { finish_open(io, start, prior, path@, flags, mode, Err(error)); } }/' \
-      -e 's/other => return other/other => { proof! { finish_open(io, start, prior, path@, flags, mode, other); } return other; }/'
+      -e 's/cvt(f())/open_once(io, path, flags, mode)/' \
+      -e 's/Err(ref e) if e.is_interrupted() => {}/Err(error) if interrupted(io, \&error) => { proof! { append_reply(call, start, prior, open_reply::<K>(Err(error))); } }/' \
+      -e 's/other => return other/other => { proof! { append_reply(call, start, prior, open_reply::<K>(other)); } return other; }/'
     echo '}'
   } > "$out/null-retry.rs"
 
@@ -259,7 +331,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     sed -n '/^    fn pid(/,/^    }/p' | sed '1d;$d' | \
     sed 's/Pid::from_child(\&self.handle).as_raw_pid()/pid(\&self.handle)/' > "$out/pid.rs"
 
-  for f in pipe stdio setup start spawn-success child close Stdin Stdout Stderr spawn adapter admit pid reserve-stdio release-stdio holder-drop scope-drop child-fd dup-cvt dup-retry remap duplicate null-path null-options null-read null-write null-access null-create null-open null-constants null-retry; do
+  for f in pipe stdio setup start spawn-success child close Stdin Stdout Stderr spawn adapter admit pid reserve-stdio release-stdio holder-drop scope-drop child-fd dup-cvt dup-retry remap duplicate null-path null-options null-read null-write null-access null-create null-open null-constants null-retry open-cvt musl-open gnu-open gnu-open-return; do
     test -s "$out/$f.rs"
   done
 ''

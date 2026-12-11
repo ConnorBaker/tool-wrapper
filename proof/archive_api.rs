@@ -15,6 +15,49 @@ include! { concat!(env!("NATIVE_ARCHIVE_METADATA"), "/constants.rs") }
 
 verus! {
 
+spec fn date_span(field:Seq<u8>, start:int, end:int) -> bool {
+    &&& 0 <= start <= end <= field.len()
+    &&& forall|i:int| 0 <= i < start ==> header::space(#[trigger] field[i])
+    &&& header::trimmed(field.skip(start),end-start)
+    &&& if start == end { start == field.len() } else { !header::space(field[start]) }
+}
+
+fn ascii_space(byte:u8) -> (r:bool)
+    ensures r == header::space(byte),
+{ native!("ascii_space") }
+
+fn trim_ascii_start(input:&[u8]) -> (r:&[u8])
+    ensures
+        r.len() <= input.len(),
+        r@ == input@.skip(input.len() as int-r.len()),
+        forall|i:int| 0 <= i < input.len()-r.len() ==> header::space(#[trigger] input@[i]),
+        r.len() > 0 ==> !header::space(r@[0]),
+{ native!("trim_ascii_start") }
+
+fn trim_ascii_end(input:&[u8]) -> (r:&[u8])
+    ensures header::trimmed(input@,r.len() as int), r@ == input@.take(r.len() as int),
+{ native!("trim_ascii_end") }
+
+fn trim_ascii(input:&[u8]) -> (r:&[u8])
+    ensures exists|lo:int,hi:int| #[trigger] date_span(input@,lo,hi) && r@ == input@.subrange(lo,hi),
+{ native!("trim_ascii") }
+
+impl MemberHeader<'_> {
+    fn date(&self) -> (r:&[u8])
+        ensures exists|lo:int,hi:int| #[trigger] date_span(self.fields@.subrange(16,28),lo,hi)
+            && r@ == self.fields@.subrange(16+lo,16+hi),
+    {
+        let result = native!("date");
+        proof {
+            let field = self.fields@.subrange(16,28);
+            let (lo,hi) = choose|lo:int,hi:int| #[trigger] date_span(field,lo,hi)
+                && result@ == field.subrange(lo,hi);
+            assert(result@ =~= self.fields@.subrange(16+lo,16+hi));
+        }
+        result
+    }
+}
+
 pub(crate) proof fn archive_identifiers()
     ensures THIN_MAGIC@[0] == b'!', THIN_MAGIC@[2] == b't', MAGIC@[2] == b'a',
 {}

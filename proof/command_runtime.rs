@@ -1,6 +1,6 @@
 //! Materialize the packaged command in the pinned Unix C-string array.
 
-use vstd::prelude::*;
+use vstd::{prelude::*, std_specs::iter::IteratorSpec};
 
 use crate::caller::{self, CallerState};
 use crate::exec_runtime::{copy_word, pinned_args};
@@ -26,6 +26,10 @@ verus! {
 
 verus! {
 impl CStringArray {
+    fn words(&self)->(r:&[Option<Vec<u8>>])
+        requires terminated(self.slots()),
+        ensures r@==self.slots().drop_last(),
+    { include!(concat!(env!("RUST_EXEC_TAIL"),"/word_slots.rs")) }
     fn with_capacity(capacity: usize) -> (array: Self)
         requires capacity < usize::MAX,
         ensures array.slots() == seq![None],
@@ -72,6 +76,10 @@ pub(super) struct Command {
     setsid: bool,
 }
 
+enum SetupError {
+    InvalidInput(&'static str),
+}
+
 enum Stdio {
     Inherit,
     Null,
@@ -95,7 +103,7 @@ struct ChildPipes {
 
 verus! {
     impl Stdio {
-        fn to_child_stdio(&self, readable: bool) -> (reply: Result<(ChildStdio, Option<()>), ()>)
+        fn to_child_stdio(&self, readable: bool) -> (reply: Result<(ChildStdio, Option<()>), SetupError>)
             requires self is Inherit,
             ensures reply == Ok((ChildStdio::Inherit, None)),
         {
@@ -134,16 +142,23 @@ verus! {
             include!(concat!(env!("RUST_EXEC_TAIL"), "/capture_env.rs"))
         }
 
-        fn setup_io(&self, default: Stdio, needs_stdin: bool) -> (reply: Result<(StdioPipes, ChildPipes), ()>)
-            requires self.inherits(), default is Inherit, needs_stdin,
+        fn setup_io(&self, default: Stdio, needs_stdin: bool) -> (reply: Result<(StdioPipes, ChildPipes), SetupError>)
+            requires self.inherited_options(), default is Inherit, needs_stdin,
             ensures reply matches Ok((ours, theirs)) && ours.empty() && theirs.inherited(),
         {
             include!(concat!(env!("RUST_EXEC_TAIL"), "/setup_io.rs"))
         }
 
-        fn exec_setup(&self, default: Stdio) -> (reply: Result<(Option<()>, StdioPipes, ChildPipes), ()>)
-            requires self.inherits(), default is Inherit,
-            ensures reply matches Ok((envp, ours, theirs)) && envp is None && ours.empty() && theirs.inherited(),
+        fn spawn_guard(&self)->(r:Option<SetupError>)
+            requires self.inherited_options(),
+            ensures if self.saw_nul {r matches Some(SetupError::InvalidInput(message)) && message@=="nul byte found in provided data"@}
+                else { r is None },
+        { include!(concat!(env!("RUST_EXEC_TAIL"),"/spawn_guard.rs")) }
+
+        fn exec_setup(&self, default: Stdio) -> (reply: Result<(Option<()>, StdioPipes, ChildPipes), SetupError>)
+            requires self.inherited_options(), default is Inherit,
+            ensures if self.saw_nul { reply matches Err(SetupError::InvalidInput(message)) && message@ == "nul byte found in provided data"@ }
+                else { reply matches Ok((envp, ours, theirs)) && envp is None && ours.empty() && theirs.inherited() },
         {
             include!(concat!(env!("RUST_EXEC_TAIL"), "/exec_setup.rs"))
         }
@@ -164,8 +179,9 @@ verus! {
         pub(super) closed spec fn argv(&self) -> Seq<Option<Vec<u8>>> { self.args.slots() }
         pub(super) closed spec fn program(&self) -> Seq<u8> { self.program@ }
         pub(super) closed spec fn hooks(&self) -> Seq<CallerState> { self.closures@ }
-        pub(super) closed spec fn inherits(&self) -> bool {
-            &&& !self.env_clear && !self.env_modified && !self.saw_nul
+        pub(super) closed spec fn inherits(&self) -> bool { self.inherited_options() && !self.saw_nul }
+        closed spec fn inherited_options(&self) -> bool {
+            &&& !self.env_clear && !self.env_modified
             &&& self.cwd is None && self.chroot is None && self.pgroup is None && !self.setsid
             &&& self.groups is None && self.uid is None && self.gid is None
             &&& self.stdin is None && self.stdout is None && self.stderr is None
@@ -178,13 +194,19 @@ verus! {
     }
 }
 
-// For supported kernel strings, carry the successful CString::new value.
-#[verus_spec(word =>
-    requires nul_free(bytes@),
-    ensures word@ == bytes@, *final(saw_nul) == *old(saw_nul),
-)]
-fn os2c(bytes: &[u8], saw_nul: &mut bool) -> Vec<u8> {
-    copy_word(bytes)
+verus! {
+    pub(crate) open spec fn native_word(bytes:Seq<u8>)->Seq<u8> {
+        if nul_free(bytes) { bytes } else { (b"<string-with-nul>")@ }
+    }
+    // CString storage owns its terminating NUL; logical byte views omit it.
+    fn c_string(bytes:&[u8])->(r:Result<Vec<u8>,()>)
+        ensures match r { Ok(word)=>nul_free(bytes@) && word@==bytes@, Err(())=>!nul_free(bytes@) },
+    {
+        if crate::supervised_command::safe_string(bytes) { Ok(copy_word(bytes)) } else { Err(()) }
+    }
+    pub(crate) fn os2c(bytes:&[u8],saw_nul:&mut bool)->(r:Vec<u8>)
+        ensures r@==native_word(bytes@), *final(saw_nul)==(*old(saw_nul) || !nul_free(bytes@)),
+    { include!(concat!(env!("RUST_EXEC_TAIL"),"/os2c.rs")) }
 }
 
 #[verus_spec(hook => ensures hook == if caller::restore_needed(state) { Some(state) } else { None },)]
@@ -198,36 +220,46 @@ fn restore_hook(state: CallerState) -> Option<CallerState> {
 
 verus! {
 impl Command {
+    fn get_program(&self)->(r:&[u8])
+        ensures r@==self.program(),
+    { include!(concat!(env!("RUST_EXEC_TAIL"),"/program_word.rs")) }
+    fn get_args(&self)->(r:std::slice::Iter<'_,Option<Vec<u8>>>)
+        requires terminated(self.argv()), self.argv().len()>=2,
+        ensures r.remaining().len()+2==self.argv().len(), r.remaining().map_values(|v:&Option<Vec<u8>>|*v)==self.argv().drop_last().skip(1),
+    { include!(concat!(env!("RUST_EXEC_TAIL"),"/argument_iter.rs")) }
     fn new(program: &[u8]) -> (command: Self)
-        requires nul_free(program@),
-        ensures command.program() == program@, command.inherits(), command.closures@.len() == 0,
+        ensures command.program() == native_word(program@), command.inherited_options(),
+            command.saw_nul == !nul_free(program@), command.hooks().len() == 0,
             terminated(command.argv()), command.argv().len() == 2,
-            command.argv()[0] matches Some(initial) && initial@ == program@,
+            command.argv()[0] matches Some(initial) && initial@ == native_word(program@),
     {
         let command = include!(concat!(env!("RUST_EXEC_TAIL"), "/command_new.rs"));
-        proof! { assert(command.argv()[0] matches Some(initial) && initial@ == program@); }
+        proof! { assert(command.argv()[0] matches Some(initial) && initial@ == native_word(program@)); }
         command
     }
 
     fn set_arg_0(&mut self, arg: &[u8])
-        requires nul_free(arg@), terminated(old(self).argv()), old(self).argv().len() > 1,
+        requires terminated(old(self).argv()), old(self).argv().len() > 1,
         ensures final(self).program() == old(self).program(),
-            final(self).inherits() == old(self).inherits(), terminated(final(self).argv()),
+            final(self).inherited_options() == old(self).inherited_options(),
+            final(self).saw_nul == (old(self).saw_nul || !nul_free(arg@)), terminated(final(self).argv()),
             final(self).hooks() == old(self).hooks(),
             final(self).argv().len() == old(self).argv().len(),
-            final(self).argv()[0] matches Some(first) && first@ == arg@,
+            final(self).argv() == old(self).argv().update(0, final(self).argv()[0]),
+            final(self).argv()[0] matches Some(first) && first@ == native_word(arg@),
     {
         include!(concat!(env!("RUST_EXEC_TAIL"), "/command_arg0.rs"));
     }
 
     fn arg(&mut self, arg: &[u8])
-        requires nul_free(arg@), terminated(old(self).argv()),
+        requires terminated(old(self).argv()),
         ensures final(self).program() == old(self).program(), terminated(final(self).argv()),
-            final(self).inherits() == old(self).inherits(),
+            final(self).inherited_options() == old(self).inherited_options(),
+            final(self).saw_nul == (old(self).saw_nul || !nul_free(arg@)),
             final(self).hooks() == old(self).hooks(),
             final(self).argv().len() == old(self).argv().len() + 1,
             final(self).argv().take(old(self).argv().len() - 1) == old(self).argv().drop_last(),
-            final(self).argv()[old(self).argv().len() - 1] matches Some(last) && last@ == arg@,
+            final(self).argv()[old(self).argv().len() - 1] matches Some(last) && last@ == native_word(arg@),
     {
         include!(concat!(env!("RUST_EXEC_TAIL"), "/command_arg.rs"));
         proof! { assert(self.argv().take(old(self).argv().len() - 1) =~= old(self).argv().drop_last()); }
@@ -236,7 +268,7 @@ impl Command {
     fn register(&mut self, f: CallerState)
         ensures final(self).hooks() == old(self).hooks().push(f),
             final(self).program() == old(self).program(), final(self).argv() == old(self).argv(),
-            final(self).inherits() == old(self).inherits(),
+            final(self).inherited_options() == old(self).inherited_options(), final(self).saw_nul == old(self).saw_nul,
     {
         include!(concat!(env!("RUST_EXEC_TAIL"), "/register.rs"));
     }
@@ -244,7 +276,7 @@ impl Command {
     fn restore(&mut self, state: CallerState)
         ensures final(self).hooks() == old(self).hooks() + caller_hooks(state),
             final(self).program() == old(self).program(), final(self).argv() == old(self).argv(),
-            final(self).inherits() == old(self).inherits(),
+            final(self).inherited_options() == old(self).inherited_options(), final(self).saw_nul == old(self).saw_nul,
     {
         include!(concat!(env!("RUST_EXEC_TAIL"), "/caller_hook.rs"));
         proof { assert(self.hooks() =~= old(self).hooks() + caller_hooks(state)); }
@@ -337,3 +369,7 @@ pub(super) fn argv_words(
     }
     words
 }
+
+#[verus_verify]
+#[path = "command_materialization.rs"]
+pub(crate) mod materialization;

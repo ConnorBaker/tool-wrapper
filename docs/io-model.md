@@ -143,6 +143,14 @@ failure from EOF. The comparison concerns callback word order. Staged bytes,
 retained owners, errors and syscall ordering have their own laws.
 [Pinned vendor C](https://raw.githubusercontent.com/NixOS/nixpkgs/885ba4d038f1/pkgs/by-name/ex/expand-response-params/expand-response-params.c) · [Lexer correspondence](../proof/tujob_gnu.rs) · [Linux empty pathname](https://man7.org/linux/man-pages/man7/path_resolution.7.html)
 
+A successful rewrite stages every child subtree containing a callback
+replacement. The chronological law ties the field encoder's accepted input to
+that stage’s exact procfs path. The public response result keeps the backing
+owner, and the pinned C-locale lexer applied to its bytes yields the edited
+arguments of that child in order. The full expansion of mixed original and
+staged files after the vendor receives the edited argv still needs composition.
+[Publication law](../src/response/chronology.rs) · [GNU staged arguments](../proof/gnu_expansion.rs)
+
 ## File descriptors and ownership
 
 Track a descriptor by its process, slot, and current lifetime. The slot holds
@@ -280,8 +288,16 @@ close-on-exec placeholder. While it holds them, Rust prepares stdin, stdout,
 and stderr in that order. Null stdin opens `/dev/null` read-only. Null stdout
 and stderr open it write-only. Each open uses close-on-exec, requests no
 creation or truncation, retries an interrupted call with the same operands,
-and forwards the first terminal errno. A usable null device at that pathname
-and stable Linux descriptor bindings are environmental premises.
+and forwards the first terminal errno. On x86_64 and aarch64, the pinned GNU
+route uses `openat(AT_FDCWD, ...)` with the requested access and close-on-exec
+bits. Musl uses `open` on x86_64 and `openat(AT_FDCWD, ...)` on aarch64 with
+its architecture's large-file bit in addition to the requested flags. Both
+routes pass zero as the kernel mode. A successful call adopts the exact
+kernel slot. A negative kernel error becomes the corresponding positive
+errno, and Rust retries only `EINTR`. Musl repeats the close-on-exec flag
+write on success. Its slot is already marked atomically by the initial open.
+The law assumes a usable null device, stable Linux descriptor bindings,
+returning syscalls, and unmodified thread-local errno between libc and Rust.
 
 Each owned preparation adds a fresh slot above stderr. A pipe adds two distinct
 open file descriptions of the same pipe, with opposite directions. Duplication

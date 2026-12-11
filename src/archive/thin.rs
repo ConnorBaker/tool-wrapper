@@ -505,6 +505,7 @@ verus! {
     requires first <= size, hash::obeys_key_model::<[u8;16]>(), forall|cb:&mut V,arg:&[u8]| #[trigger] cb.requires((arg,)),
         thin ==> old(io).ready() && first == 8 && old(io).image().len() == size && old(io).image().take(8) == S::thin_magic(),
     ensures old(io).ready() ==> final(io).ready(),
+        !thin ==> *final(io) == *old(io) && *final(visitor) == *old(visitor),
         forward_reads(old(io).header_reads(),final(io).header_reads(),first,size),
         index::propagated(old(io).read_errors(),final(io).read_errors(),r),
         exists|paths:Seq<Seq<u8>>| #[trigger] path_calls(*old(visitor),paths,*final(visitor)) &&

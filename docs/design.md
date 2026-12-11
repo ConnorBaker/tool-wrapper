@@ -103,6 +103,14 @@ these same two fields from existing metadata snapshots. `special_file`
 follows symlinks and returns true exactly when a successful lookup describes
 a nonregular entry. [Public file helpers](../proof/public_files.rs)
 
+The Unix cwd adapter returns the first complete NUL-terminated reply to
+the current-directory query, excluding its terminator. A range error
+requires another attempt with strictly more space. Any other error ends
+the query and leaves the directory map's identity lookups untouched.
+This law assumes a live cwd and the pinned libc's reply contract. Progress
+requires returning queries and a finite range-error prefix with successful
+buffer growth.
+
 A scratch lease names a directory entry. Trailing separators on that entry
 are redundant and are removed before anchoring. The last component must be
 an ordinary name. Empty paths, the root spelling, `.` and `..` as the final

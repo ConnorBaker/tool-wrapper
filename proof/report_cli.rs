@@ -33,7 +33,7 @@ verus! {
     fn into_cli_status<E,I: ExitIo,W: Writer<E>>(report: Report<E>, exit: &mut I,
         diagnostic: &mut ReportLaunchFailure<W,E>) -> (result: Result<i32,E>)
         requires old(exit).phase() is Ready,
-        ensures completion::cli_projection(report.result(), final(exit).phase(),
+        ensures completion::cli_projection(report.result(), old(exit), final(exit),
             old(diagnostic).reports(), final(diagnostic).reports(), result),
     {
         include!(concat!(env!("REPORT_CLI"), "/entry.rs"))

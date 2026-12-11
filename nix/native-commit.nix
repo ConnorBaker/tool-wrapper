@@ -75,8 +75,8 @@ runCommand "native-publication-commit" { } ''
   # The thread-local errno write and std's -1 check carry this exact cause.
   block '6,10p' src/internal/syscall_ret.c | sed \
     -e 's/if (r > -4096UL)/if (raw as u64) > 0xfffffffffffff000u64/' \
-    -e 's/errno = -r;/let errno = -(raw as i32);/;s/return -1;/return Err(errno);/' \
-    -e 's/return r;/Ok(())/' > "$out/decode-musl.rs"
+    -e 's/errno = -r;/let errno = -(raw as i32);/;s/return -1;/return (-1,errno);/' \
+    -e 's/return r;/(raw as i32,0)/' > "$out/decode-musl.rs"
 
   cd ${vendor}/rustix-1.1.6/src
   sha256sum --check <<'HASHES'

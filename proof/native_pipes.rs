@@ -1,6 +1,10 @@
 //! Refine captured parent pipe ownership to the pinned Rust spawn path.
 
 use super::inheritance::{Descriptor, DescriptorTable, after_exec};
+use super::native_commit::{
+    Abi, Call, Reply, arm, extend as append_reply, fd_word, finished as open_finished,
+    interrupted as open_interrupted, musl_return, x86,
+};
 use super::stdio_guard::{occupied, prepared as guarded};
 use vstd::prelude::*;
 
@@ -135,17 +139,44 @@ proof fn prepared_pair(before: DescriptorTable, after: DescriptorTable, child: C
     adoption_preserves(adopt(before,child.owned()),parent);
 }
 
+#[derive(Clone, Copy)]
+enum OpenTarget { Gnu(Abi), Musl(Abi) }
+
+struct RawOpen {
+    word: i64,
+    description: Ghost<int>,
+}
+
+spec fn null_call(target: OpenTarget, path: Seq<u8>, flags: i32) -> Call {
+    match target {
+        OpenTarget::Gnu(abi) => Call::Open(if abi is Arm { 56 } else { 257 },Some(-100i32),path,flags as u32,0),
+        OpenTarget::Musl(abi) => super::native_commit::open_call(abi,path,flags as u32,0),
+    }
+}
+
+spec fn opened(raw: RawOpen) -> Descriptor {
+    Descriptor { description: raw.description@, close_on_exec: true }
+}
+
+spec fn open_reply<K: Linux>(result: Result<FileDesc,K::Error>) -> Reply {
+    match result { Ok(fd) => Reply::Opened(fd.slot), Err(error) => Reply::Error(K::raw_errno(error)) }
+}
+
 trait Linux {
     type Error;
     spec fn allocated(&self) -> Seq<int>;
     spec fn closed_input(&self) -> Seq<FileDesc>;
     spec fn launches(&self) -> Seq<(ChildPipes,Result<Process,Self::Error>)>;
     spec fn null_device(&self) -> int;
-    spec fn null_attempts(&self) -> Seq<(Seq<u8>, i32, i32, Result<FileDesc, Self::Error>)>;
+    spec fn null_attempts(&self) -> Seq<(Call,Reply)>;
+    spec fn target(&self) -> OpenTarget;
+    fn open_target(&self) -> (r: OpenTarget) ensures r == self.target();
     spec fn open_interruptions(&self) -> nat;
     spec fn raw_errno(error: Self::Error) -> i32;
     fn error_number(&self, error: &Self::Error) -> (r: i32)
         ensures r == Self::raw_errno(*error);
+    fn from_raw_error(&self, errno: i32) -> (r: Self::Error)
+        ensures Self::raw_errno(r) == errno;
     spec fn stdio(&self) -> DescriptorTable;
 
     fn pipe2(&mut self, flags: i32) -> (r: Result<(FileDesc,FileDesc),Self::Error>)
@@ -173,22 +204,31 @@ trait Linux {
             final(self).allocated() == old(self).allocated(), final(self).closed_input() == old(self).closed_input(),
             final(self).launches() == old(self).launches();
 
-    // libc's returning `open` observation. A live slot receives its own
-    // close-on-exec descriptor, with the access mode specified by the flags.
-    fn raw_open_null(&mut self, path: &[u8], flags: i32, mode: i32)
-        -> (r: Result<FileDesc,Self::Error>)
-        requires path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001,
-            mode == 0o666, occupied(old(self).stdio(),3),
-        ensures final(self).null_attempts() == old(self).null_attempts().push((path@,flags,mode,r)),
-            r matches Err(error) && Self::raw_errno(error) == 4 ==>
-                final(self).open_interruptions() < old(self).open_interruptions(),
-            match r {
-                Ok(file) => fresh(old(self).stdio(),Some(file)) && file.object@ == old(self).null_device()
-                    && file.writer == (flags == 0x80001) && final(self).stdio() == adopt(old(self).stdio(),Some(file)),
-                Err(_) => final(self).stdio() == old(self).stdio(),
-            },
+    fn raw_open_null(&mut self, opcode: u32, dir: Option<i32>, path: &[u8], flags: u32, mode: u32)
+        -> (r: RawOpen)
+        requires path@ == b"/dev/null"@, occupied(old(self).stdio(),3),
+            Call::Open(opcode,dir,path@,flags,mode) == null_call(old(self).target(),path@,0x80000) ||
+            Call::Open(opcode,dir,path@,flags,mode) == null_call(old(self).target(),path@,0x80001),
+        ensures -4095 <= r.word <= i32::MAX,
+            final(self).null_attempts() == old(self).null_attempts().push((Call::Open(opcode,dir,path@,flags,mode),fd_word(r.word))),
+            r.word == -4 ==> final(self).open_interruptions() < old(self).open_interruptions(),
+            if r.word >= 0 {
+                &&& r.word >= 3 && !old(self).stdio().contains_key(r.word as u32)
+                &&& final(self).stdio() == old(self).stdio().insert(r.word as u32,opened(r))
+            } else { final(self).stdio() == old(self).stdio() },
             final(self).allocated() == old(self).allocated(), final(self).closed_input() == old(self).closed_input(),
-            final(self).launches() == old(self).launches(), final(self).null_device() == old(self).null_device();
+            final(self).launches() == old(self).launches(), final(self).null_device() == old(self).null_device(),
+            final(self).target() == old(self).target();
+
+    // Musl repeats the flag write after atomic CLOEXEC allocation. A returning
+    // flag call, successful or failed, preserves this already marked binding.
+    fn repeat_cloexec(&mut self, fd: i32, command: i32, value: i32)
+        requires fd >= 3, command == 2, value == 1,
+            old(self).stdio().contains_key(fd as u32), old(self).stdio()[fd as u32].close_on_exec,
+        ensures final(self).stdio() == old(self).stdio(), final(self).null_attempts() == old(self).null_attempts(),
+            final(self).allocated() == old(self).allocated(), final(self).closed_input() == old(self).closed_input(),
+            final(self).launches() == old(self).launches(), final(self).null_device() == old(self).null_device(),
+            final(self).target() == old(self).target(), final(self).open_interruptions() == old(self).open_interruptions();
 
     // The already verified fork/errno channel supplies the returning Process
     // or original launch error. It does not reconstruct the parent pipes.
@@ -381,48 +421,64 @@ fn interrupted<K: Linux>(io: &K, error: &K::Error) -> (r: bool)
     io.error_number(error) == EINTR
 }
 
-spec fn null_interrupted<K: Linux>(
-    seen: Seq<(Seq<u8>,i32,i32,Result<FileDesc,K::Error>)>,
-    start: Seq<(Seq<u8>,i32,i32,Result<FileDesc,K::Error>)>, path: Seq<u8>, flags: i32, mode: i32,
-) -> bool {
-    &&& start.is_prefix_of(seen)
-    &&& forall|i:int| start.len() <= i < seen.len() ==>
-        match #[trigger] seen[i] {
-            (p, f, m, Err(error)) => p == path && f == flags && m == mode && K::raw_errno(error) == 4,
-            _ => false,
-        }
-}
-
-spec fn null_finished<K: Linux>(io: &K,
-    start: Seq<(Seq<u8>,i32,i32,Result<FileDesc,K::Error>)>, path: Seq<u8>, flags: i32, mode: i32,
-    result: Result<FileDesc,K::Error>,
-) -> bool {
-    let seen = io.null_attempts();
-    &&& start.len() < seen.len()
-    &&& null_interrupted::<K>(seen.drop_last(),start,path,flags,mode)
-    &&& seen.last() == (path, flags, mode, result)
-    &&& (result matches Err(error) ==> K::raw_errno(error) != 4)
-}
-
-proof fn finish_open<K: Linux>(io: &K,
-    start: Seq<(Seq<u8>,i32,i32,Result<FileDesc,K::Error>)>,
-    prior: Seq<(Seq<u8>,i32,i32,Result<FileDesc,K::Error>)>, path: Seq<u8>, flags: i32, mode: i32,
-    result: Result<FileDesc,K::Error>,
-)
-    requires null_interrupted::<K>(prior,start,path,flags,mode),
-        io.null_attempts() == prior.push((path,flags,mode,result)),
-    ensures if result matches Err(error) && K::raw_errno(error) == 4 {
-        null_interrupted::<K>(io.null_attempts(),start,path,flags,mode)
-    } else { null_finished(io,start,path,flags,mode,result) },
+fn gnu_return(raw: i64) -> (r: (i32,i32))
+    requires -4095 <= raw <= i32::MAX,
+    ensures if raw < 0 { r == (-1i32,(-(raw as int)) as i32) } else { r.0 == raw },
 {
-    let seen = io.null_attempts();
-    assert(seen.drop_last() =~= prior);
-    if result matches Err(error) && K::raw_errno(error) == 4 {
-        assert forall|i:int| start.len() <= i < seen.len() implies
-            match #[trigger] seen[i] {
-                (p, f, m, Err(error)) => p == path && f == flags && m == mode && K::raw_errno(error) == 4,
-                _ => false,
-            } by { if i < prior.len() { assert(seen[i] == prior[i]); } }
+    assert(((raw as u64) > 0xfffffffffffff000u64) == (raw < 0)) by (bit_vector)
+        requires -4095i64 <= raw <= i32::MAX as i64;
+    include!(concat!(env!("NATIVE_PIPES"), "/gnu-open-return.rs"))
+}
+
+fn cvt_open(raw: i32, error: i32) -> (r: Result<i32,i32>)
+    ensures r == if raw == -1 { Err(error) } else { Ok(raw) },
+{
+    include!(concat!(env!("NATIVE_PIPES"), "/open-cvt.rs"))
+}
+
+spec fn null_state<K: Linux>(before: &K, after: &K, flags: i32, result: Result<FileDesc,K::Error>) -> bool {
+    &&& after.allocated() == before.allocated() && after.closed_input() == before.closed_input()
+    &&& after.launches() == before.launches() && after.null_device() == before.null_device()
+    &&& after.target() == before.target()
+    &&& match result {
+        Ok(file) => fresh(before.stdio(),Some(file)) && file.object@ == before.null_device()
+            && file.writer == (flags == 0x80001) && after.stdio() == adopt(before.stdio(),Some(file)),
+        Err(_) => after.stdio() == before.stdio(),
+    }
+}
+
+fn open_once<K: Linux>(io: &mut K, path: &[u8], flags: i32, mode: i32) -> (r: Result<FileDesc,K::Error>)
+    requires path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001,
+        mode == 0o666, occupied(old(io).stdio(),3),
+    ensures null_state(old(io),final(io),flags,r),
+        final(io).null_attempts() == old(io).null_attempts().push((null_call(old(io).target(),path@,flags),open_reply::<K>(r))),
+        open_reply::<K>(r) == Reply::Error(4) ==> final(io).open_interruptions() < old(io).open_interruptions(),
+{
+    let target = io.open_target();
+    let abi = match target { OpenTarget::Gnu(abi) | OpenTarget::Musl(abi) => abi };
+    let flags_u32 = flags as u32;
+    let tmpfile = if matches!(abi, Abi::Arm) { 0o20040000u32 } else { 0o20200000u32 };
+    assert((flags_u32 & 0o100u32) == 0 && (flags_u32 & tmpfile) != tmpfile &&
+        (flags_u32 & 0x80000u32) == 0x80000u32) by(bit_vector)
+        requires flags_u32 == 0x80000u32 || flags_u32 == 0x80001u32,
+            tmpfile == 0o20040000u32 || tmpfile == 0o20200000u32;
+    let raw = match target {
+        OpenTarget::Gnu(abi) => include!(concat!(env!("NATIVE_PIPES"), "/gnu-open.rs")),
+        OpenTarget::Musl(abi) => include!(concat!(env!("NATIVE_PIPES"), "/musl-open.rs")),
+    };
+    assert(io.null_attempts() == old(io).null_attempts().push((null_call(old(io).target(),path@,flags),fd_word(raw.word))));
+    let (value,error) = match target {
+        OpenTarget::Gnu(_) => gnu_return(raw.word),
+        OpenTarget::Musl(_) => musl_return(raw.word),
+    };
+    match cvt_open(value,error) {
+        Ok(slot) => Ok(FileDesc {
+            slot,
+            object: Ghost(io.null_device()),
+            description: raw.description,
+            writer: flags == 0x80001,
+        }),
+        Err(errno) => Err(io.from_raw_error(errno)),
     }
 }
 
@@ -431,13 +487,8 @@ proof fn finish_open<K: Linux>(io: &K,
 #[verus_spec(r =>
     requires path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001,
         mode == 0o666, occupied(old(io).stdio(),3),
-    ensures null_finished(final(io),old(io).null_attempts(),path@,flags,mode,r),
-        match r {
-            Ok(file) => fresh(old(io).stdio(),Some(file)) && file.object@ == old(io).null_device()
-                && file.writer == (flags == 0x80001) && final(io).stdio() == adopt(old(io).stdio(),Some(file)),
-            Err(_) => final(io).stdio() == old(io).stdio(),
-        }, final(io).allocated() == old(io).allocated(),
-        final(io).closed_input() == old(io).closed_input(), final(io).launches() == old(io).launches(),
+    ensures open_finished(null_call(old(io).target(),path@,flags),old(io).null_attempts(),
+            final(io).null_attempts(),open_reply::<K>(r)), null_state(old(io),final(io),flags,r),
 )]
 fn retry_null<K: Linux>(
     io: &mut K,
@@ -445,21 +496,16 @@ fn retry_null<K: Linux>(
     flags: i32,
     mode: i32,
 ) -> Result<FileDesc, K::Error> {
-    proof_decl! { let ghost start = io.null_attempts(); }
+    proof_decl! { let ghost start = io.null_attempts(); let ghost call = null_call(io.target(),path@,flags); }
     include!(concat!(env!("NATIVE_PIPES"), "/null-retry.rs"))
 }
 
 #[verus_spec(r =>
     requires path@ == b"/dev/null"@, opts.unchanged_defaults(), opts.read != opts.write,
         occupied(old(io).stdio(),3),
-    ensures null_finished(final(io),old(io).null_attempts(),path@,
-            if opts.read { 0x80000 } else { 0x80001 },0o666,r),
-        match r {
-            Ok(file) => fresh(old(io).stdio(),Some(file)) && file.object@ == old(io).null_device()
-                && file.writer == opts.write && final(io).stdio() == adopt(old(io).stdio(),Some(file)),
-            Err(_) => final(io).stdio() == old(io).stdio(),
-        }, final(io).allocated() == old(io).allocated(),
-        final(io).closed_input() == old(io).closed_input(), final(io).launches() == old(io).launches(),
+    ensures open_finished(null_call(old(io).target(),path@,if opts.read { 0x80000 } else { 0x80001 }),
+        old(io).null_attempts(),final(io).null_attempts(),open_reply::<K>(r)),
+        null_state(old(io),final(io),if opts.read { 0x80000 } else { 0x80001 },r),
 )]
 fn open_null<K: Linux>(io: &mut K, path: &[u8], opts: &OpenOptions) -> Result<FileDesc, K::Error> {
     let access = opts.access().unwrap();

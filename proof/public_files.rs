@@ -172,6 +172,108 @@ impl<S: Follow> remap::Directories for S {
 
 struct PathPrefixMap(Vec<(Vec<u8>,Vec<u8>)>);
 
+const ERANGE: i32 = 34;
+type CwdSample = (usize, Result<Seq<u8>,i32>);
+
+spec fn cwd_capture(before: Seq<CwdSample>, after: Seq<CwdSample>, report: Result<Seq<u8>,i32>) -> bool {
+    &&& before.is_prefix_of(after)
+    &&& after.len() > before.len()
+    &&& after.last().1 == report
+    &&& cwd_reports(after) == cwd_reports(before).push(report)
+    &&& forall|i:int| before.len() <= i < after.len() - 1 ==>
+        #[trigger] after[i].1 == Err(ERANGE) && after[i].0 < after[i+1].0
+}
+
+spec fn cwd_reports(calls:Seq<CwdSample>) -> Seq<Result<Seq<u8>,i32>>
+    decreases calls.len(),
+{
+    if calls.len() == 0 { Seq::empty() }
+    else if calls.last().1 == Err(ERANGE) { cwd_reports(calls.drop_last()) }
+    else { cwd_reports(calls.drop_last()).push(calls.last().1) }
+}
+
+spec fn cwd_reply(r: Result<Vec<u8>,i32>) -> Result<Seq<u8>,i32> {
+    match r { Ok(path) => Ok(path@), Err(error) => Err(error) }
+}
+
+trait CwdKernel {
+    spec fn calls(&self) -> Seq<CwdSample>;
+    spec fn range_errors_left(&self) -> nat;
+
+    fn allocate(&self, requested: usize) -> (capacity: usize)
+        requires requested == 512,
+        ensures capacity >= requested;
+
+    fn getcwd(&mut self, capacity: usize) -> (response: Result<Vec<u8>,i32>)
+        requires capacity >= 512,
+        ensures final(self).calls() == old(self).calls().push((capacity,cwd_reply(response))),
+            response == Err(ERANGE) ==> capacity < usize::MAX && final(self).range_errors_left() < old(self).range_errors_left(),
+            response matches Ok(path) ==> path.len() < capacity && !path@.contains(0) &&
+                crate::path_coordinates::clean_root(path@);
+
+    fn grow(&self, capacity: usize, needed: usize) -> (next: usize)
+        requires capacity < usize::MAX, needed == 1,
+        ensures next > capacity;
+}
+
+struct Cwd<K> { kernel: K }
+
+impl<K:CwdKernel> Cwd<K> {
+    fn current_dir(&mut self) -> (result: Result<Vec<u8>,i32>)
+        ensures cwd_capture(old(self).kernel.calls(),final(self).kernel.calls(),cwd_reply(result)),
+            result matches Ok(path) ==> crate::path_coordinates::clean_root(path@),
+    {
+        let mut capacity = include!(concat!(env!("PUBLIC_FILES"), "/cwd-initial.rs"));
+        let ghost prior = old(self).kernel.calls();
+        let ghost start = prior.len() as int;
+        loop
+            invariant capacity >= 512, prior == old(self).kernel.calls(), start == prior.len(),
+                prior.is_prefix_of(self.kernel.calls()),
+                cwd_reports(self.kernel.calls()) == cwd_reports(prior),
+                self.kernel.calls().len() > start ==> self.kernel.calls().last().0 < capacity,
+                forall|i:int| start <= i < self.kernel.calls().len() ==>
+                    #[trigger] self.kernel.calls()[i].1 == Err(ERANGE) &&
+                    (i + 1 < self.kernel.calls().len() ==> self.kernel.calls()[i].0 < self.kernel.calls()[i+1].0),
+            decreases self.kernel.range_errors_left(),
+        {
+            let ghost calls = self.kernel.calls();
+            let reply = self.kernel.getcwd(capacity);
+            proof {
+                let log = self.kernel.calls();
+                assert(log.drop_last() =~= calls);
+                assert(calls.is_prefix_of(log));
+                assert(prior.is_prefix_of(log));
+                assert(cwd_reports(log) == if cwd_reply(reply) == Err(ERANGE) {
+                    cwd_reports(calls)
+                } else { cwd_reports(calls).push(cwd_reply(reply)) });
+                assert forall|i:int| start <= i < log.len() - 1 implies
+                    #[trigger] log[i].1 == Err(ERANGE) && log[i].0 < log[i+1].0 by {
+                    if i == calls.len() - 1 {
+                        assert(log[i] == calls.last());
+                        assert(log[i+1].0 == capacity);
+                    }
+                }
+            }
+            match reply {
+                Ok(path) => return Ok(path),
+                Err(error) => if include!(concat!(env!("PUBLIC_FILES"), "/cwd-terminal.rs")) { return Err(error); },
+            }
+            capacity = include!(concat!(env!("PUBLIC_FILES"), "/cwd-grow.rs"));
+        }
+    }
+}
+
+impl<K:CwdKernel> WorkingDirectory for Cwd<K> {
+    type Error = i32;
+
+    closed spec fn observations(&self) -> Seq<Result<Seq<u8>,i32>> {
+        cwd_reports(self.kernel.calls())
+    }
+
+    fn current_dir(&mut self) -> Result<Vec<u8>,i32> { Cwd::current_dir(self) }
+}
+
+
 fn working_directory<S: Follow>(paths: &PathPrefixMap, cwd: &[u8], status: &mut S)
     -> (result: Option<Vec<u8>>)
     ensures
@@ -193,6 +295,23 @@ fn mapped_working_directory<C: WorkingDirectory,S: Follow>(
             Err(_) => final(status).samples() == old(status).samples() && result is None,
             Ok(cwd) => crate::path_coordinates::clean_root(cwd) &&
                 mapped_directory(mapped(paths.0.deep_view(),cwd),
+                    remap::identities::<S>(final(status).samples().skip(old(status).samples().len() as int)),bytes(result)),
+        },
+{
+    include!(concat!(env!("PUBLIC_FILES"), "/mapped.rs"))
+}
+
+fn mapped_native<K:CwdKernel,S:Follow>(
+    paths: &PathPrefixMap, cwd_source: &mut Cwd<K>, status: &mut S,
+) -> (result: Option<Vec<u8>>)
+    ensures
+        cwd_capture(old(cwd_source).kernel.calls(),final(cwd_source).kernel.calls(),
+            final(cwd_source).kernel.calls().last().1),
+        old(status).samples().is_prefix_of(final(status).samples()),
+        match final(cwd_source).kernel.calls().last().1 {
+            Err(_) => final(status).samples() == old(status).samples() && result is None,
+            Ok(path) => crate::path_coordinates::clean_root(path) &&
+                mapped_directory(mapped(paths.0.deep_view(),path),
                     remap::identities::<S>(final(status).samples().skip(old(status).samples().len() as int)),bytes(result)),
         },
 {

@@ -74,14 +74,21 @@ pub(super) fn rustix_unit(raw: i64) -> (r: Result<(),i32>)
     pinned!("decode-unit.rs")
 }
 
+pub(super) fn musl_return(raw: i64) -> (r: (i32,i32))
+    requires -4095 <= raw <= i32::MAX,
+    ensures if raw < 0 { r == (-1i32,(-(raw as int)) as i32) } else { r.0 == raw },
+{
+    assert(((raw as u64) > 0xfffffffffffff000u64) == (raw < 0)) by (bit_vector)
+        requires -4095i64 <= raw <= i32::MAX as i64;
+    pinned!("decode-musl.rs")
+}
+
 fn std_unit(raw: i64) -> (r: Result<(),i32>)
     requires -4095 <= raw <= 0,
     ensures unit_reply(r) == unit_word(raw),
 {
-    // Under the Linux return convention this is musl's unsigned errno test.
-    assert(((raw as u64) > 0xfffffffffffff000u64) == (raw < 0)) by (bit_vector)
-        requires -4095i64 <= raw <= 0;
-    pinned!("decode-musl.rs")
+    let (value,error) = musl_return(raw);
+    if value == -1 { Err(error) } else { Ok(()) }
 }
 
 pub(super) trait Linux {
@@ -114,7 +121,7 @@ pub(super) open spec fn finished(call: Call, start: Seq<(Call,Reply)>, seen: Seq
     &&& reply != Reply::Error(4)
 }
 
-proof fn extend(call: Call, start: Seq<(Call,Reply)>, prior: Seq<(Call,Reply)>, reply: Reply)
+pub(super) proof fn extend(call: Call, start: Seq<(Call,Reply)>, prior: Seq<(Call,Reply)>, reply: Reply)
     requires interrupted(call,start,prior),
     ensures if reply == Reply::Error(4) {
         interrupted(call,start,prior.push((call,reply)))
