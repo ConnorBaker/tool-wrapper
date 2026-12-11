@@ -98,6 +98,59 @@ pub(super) open spec fn terminal_cut<K:Observed>(before:&K, after:&K, open:int, 
         }
 }
 
+pub(super) open spec fn positive_group(reply:Reply) -> Option<i32> {
+    match reply {
+        Reply::ProcessGroup(group) if group > 0 => Some(group),
+        _ => None,
+    }
+}
+
+pub(super) open spec fn probed_streams(target:Target, calls:Seq<(Call,Reply)>) -> bool {
+    let standard = seq![2i32,0i32,1i32];
+    &&& 1 <= calls.len() <= standard.len()
+    &&& forall|i:int| 0 <= i < calls.len() ==> {
+        &&& #[trigger] calls[i].0 == tty_ioc(target,standard[i])
+        &&& i + 1 < calls.len() ==> positive_group(calls[i].1) is None
+    }
+    &&& calls.len() < standard.len() ==> positive_group(calls.last().1) is Some
+}
+
+// The observed queries determine one policy. A stream fallback stops with
+// the first positive group, or after all three absent observations.
+pub(super) open spec fn selected<K:Observed>(before:&K, after:&K, choice:Group) -> bool {
+    &&& terminal_scope(before,after)
+    &&& exists|open:int,close:int,tty:Result<i32,i32>| {
+        let log = after.history();
+        let target = before.target();
+        &&& #[trigger] terminal_cut(before,after,open,close,tty)
+        &&& match tty {
+            Err(_) => log.len() == open && choice == Group::ChildLed,
+            Ok(fd) => {
+                let at = open + if target is Musl { 1int } else { 0int };
+                let group = crate::native_getpgrp::value(target,log[at].1);
+                let ownership_probe = if before.checks_ub() { 1int } else { 0int };
+                &&& log[at].0 == crate::native_getpgrp::call(target)
+                &&& if group <= 0 {
+                    close == at + ownership_probe + 2 && log.len() == close && choice == Group::ChildLed
+                } else {
+                    let foreground = positive_group(log[at+1].1);
+                    let streams = log.skip(close);
+                    &&& log[at+1].0 == tty_ioc(target,fd)
+                    &&& close == at + ownership_probe + 3
+                    &&& if foreground == Some(group) {
+                        streams.len() == 0 && choice == Group::Shared(group)
+                    } else {
+                        probed_streams(target,streams)
+                            && choice == if positive_group(streams.last().1) is Some {
+                                Group::Shared(group)
+                            } else { Group::ChildLed }
+                    }
+                }
+            },
+        }
+    }
+}
+
 spec fn decoded(sample: Result<i32,i32>) -> Result<i32,i32> {
     match sample {
         Ok(0) => Err(95),
@@ -112,6 +165,10 @@ spec fn tty_group(sample: Result<i32,i32>) -> Option<i32> {
     }
 }
 
+spec fn opened_cut<K:Observed>(before:&K,opened:&K,result:Result<i32,i32>) -> int {
+    device_attempts(before.target(),opened.history(),fd_reply(result)).len() as int
+}
+
 proof fn scope<K:Observed>(before:&K, opened:&K, queried:&K, after:&K, result:Result<i32,i32>)
     requires tty_acquired(before,opened,result),
         retains(opened,queried), current_slots(opened) == current_slots(queried),
@@ -119,6 +176,7 @@ proof fn scope<K:Observed>(before:&K, opened:&K, queried:&K, after:&K, result:Re
         after.pipe_history() == before.pipe_history(),
         match result { Ok(fd) => retired(queried,after,fd), Err(_) => *after == *opened },
     ensures terminal_scope(before,after),
+        terminal_cut(before,after,opened_cut(before,opened,result),after.history().len() as int,result),
 {
     let open = device_attempts(before.target(),opened.history(),fd_reply(result)).len() as int;
     if let Ok(fd) = result {
@@ -152,11 +210,22 @@ fn release_terminal<K:Observed>(io:&mut K, fd:i32, Ghost(before):Ghost<K>, Ghost
         old(io).target() == before.target(), old(io).checks_ub() == before.checks_ub(),
         old(io).pipe_history() == before.pipe_history(),
     ensures terminal_scope(&before,final(io)),
+        terminal_cut(&before,final(io),opened_cut(&before,&opened,Ok(fd)),
+            final(io).history().len() as int,Ok(fd)),
+        retired(old(io),final(io),fd),
 {
     let ghost queried = *io;
     proof { io.descriptor_cut(); }
     native_stdio_guard::close_owned(io,fd);
     proof { scope(&before,&opened,&queried,io,Ok(fd)); }
+}
+
+proof fn decision_cut<K:Observed>(before:&K, closed:&K, after:&K, open:int, fd:i32)
+    requires terminal_cut(before,closed,open,closed.history().len() as int,Ok(fd)),
+        retains(closed,after),
+    ensures terminal_cut(before,after,open,closed.history().len() as int,Ok(fd)),
+{
+    assert(after.history().take(open) =~= closed.history().take(open));
 }
 
 pub(super) trait Child: Running {
@@ -194,7 +263,15 @@ fn acquire<K: Observed>(io: &mut K, path: &[u8], custom_flags: i32) -> Result<i3
         current_slots(&opened@) == current_slots(old(io)),
         old(io).target() == before@.target(), old(io).checks_ub() == before@.checks_ub(),
         old(io).pipe_history() == before@.pipe_history(),
-    ensures terminal_scope(&before@,final(io)),
+    ensures terminal_scope(&before@,final(io)), retains(old(io),final(io)),
+        terminal_cut(&before@,final(io),opened_cut(&before@,&opened@,Ok(fd)),
+            final(io).history().len() as int,Ok(fd)),
+        final(io).history().len() == old(io).history().len() + 2 + if old(io).checks_ub() { 1int } else { 0int },
+        ({
+            let event = final(io).history()[old(io).history().len() as int];
+            event.0 == tty_ioc(old(io).target(),fd) && r == positive_group(event.1)
+        }),
+        final(io).target() == old(io).target(),
 )]
 fn probe_terminal<K: Observed>(
     io: &mut K,
@@ -210,18 +287,25 @@ fn probe_terminal<K: Observed>(
 }
 
 #[verus_spec(r =>
-    requires terminal_scope(&before@,old(io)),
-    ensures terminal_scope(&before@,final(io)),
+    requires terminal_scope(&before@,old(io)), retains(&closed@,old(io)),
+    ensures terminal_scope(&before@,final(io)), final(io).target() == old(io).target(),
+        retains(&closed@,final(io)),
+        final(io).history() == old(io).history().push(final(io).history().last()),
+        final(io).history().last().0 == tty_ioc(old(io).target(),stream_fd(stream)),
+        r == (positive_group(final(io).history().last().1) is Some),
 )]
-fn probe_stream<K: Observed>(io: &mut K, stream: Stream, before: Ghost<K>) -> bool {
+fn probe_stream<K: Observed>(io: &mut K, stream: Stream, before: Ghost<K>, closed: Ghost<K>) -> bool {
     proof_decl! { let ghost released = *io; }
     let result = include!(concat!(env!("NATIVE_GROUP"), "/observe-stream.rs"));
-    proof! { carry_scope(&before@,&released,io); }
+    proof! {
+        carry_scope(&before@,&released,io);
+        native_commit::retain(&closed@,&released,io);
+    }
     result
 }
 
 #[verus_spec(r =>
-    ensures terminal_scope(old(io),final(io)), r matches Group::Shared(pgid) ==> pgid > 0,
+    ensures selected(old(io),final(io),r), r matches Group::Shared(pgid) ==> pgid > 0,
 )]
 pub(super) fn choose_observed<K: Observed>(io: &mut K) -> Group {
     proof_decl! { let ghost before = *io; }
@@ -234,6 +318,10 @@ pub(super) fn choose_observed<K: Observed>(io: &mut K) -> Group {
             && r == decoded(sample)
             && (r matches Ok(pgid) ==> pgid > 0),
         retains(old(io),final(io)), current_slots(old(io)) == current_slots(final(io)),
+        final(io).history() == old(io).history().push(final(io).history().last()),
+        final(io).history().last().0 == tty_ioc(old(io).target(),fd.slot()),
+        r.is_ok() == (positive_group(final(io).history().last().1) is Some),
+        r matches Ok(group) ==> positive_group(final(io).history().last().1) == Some(group),
         final(io).target() == old(io).target(), final(io).checks_ub() == old(io).checks_ub(),
         final(io).pipe_history() == old(io).pipe_history(),
 )]

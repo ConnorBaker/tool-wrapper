@@ -35,9 +35,19 @@ runCommand "linux-launch-group" { } ''
       -e 's/let Some(tty) = io.open_tty() else {/let acquired = acquire(io,b"\/dev\/tty",O_NOCTTY); let Ok(tty) = acquired else { proof! { scope(\&before,io,io,io,acquired); }/' \
       -e 's/let pgid = io.process_group();/proof_decl! { let ghost opened = *io; } let pgid = crate::native_getpgrp::getpgrp(io); proof! { assert(io.history().take(opened.history().len() as int) =~= opened.history()); }/' \
       -e '/if pgid <= 0 {/a\        release_terminal(io,tty,verus_exec_expr!(Ghost(before)),verus_exec_expr!(Ghost(opened)));' \
-      -e 's/io.foreground_group(tty)/probe_terminal(io,tty,verus_exec_expr!(Ghost(before)),verus_exec_expr!(Ghost(opened)))/' \
-      -e 's/io.terminal_stream(\(Stream::[A-Za-z]*\))/probe_stream(io,\1,verus_exec_expr!(Ghost(before)))/g'
-    echo '}'
+      -e '/return Group::ChildLed;/i\        proof! { assert(selected(\&before,io,Group::ChildLed)); }' \
+      -e 's/if io.foreground_group(tty) == Some(pgid)/let foreground = probe_terminal(io,tty,verus_exec_expr!(Ghost(before)),verus_exec_expr!(Ghost(opened))); proof_decl! { let ghost closed = *io; } let choice = if foreground == Some(pgid)/' \
+      -e 's/io.terminal_stream(\(Stream::[A-Za-z]*\))/probe_stream(io,\1,verus_exec_expr!(Ghost(before)),verus_exec_expr!(Ghost(closed)))/g'
+    cat <<'CHECK'
+  ;
+  proof! {
+      let open = opened_cut(&before,&opened,Ok(tty));
+      decision_cut(&before,&closed,io,open,tty);
+      assert(selected(&before,io,choice));
+  }
+  choice
+  }
+  CHECK
   } > "$out/observe-choice.rs"
 
   {
