@@ -15,15 +15,16 @@ use crate::{
     native_path_status::Kernel as PathStatus,
     native_reservation::{
         Create, NativeCleanup, ReservationIo, TempDir, admits_cleanup, cleaned, cleanup_result,
-        cleanup_retains, reserve_native, reserved,
+        cleanup_retains, reserve_native, reserved, reserved_binding,
     },
     path_coordinates::{WorkingDirectory, cwd_effect},
     producer,
     public_files::{Cwd, CwdKernel},
     publication, reservation,
     scratch_lease::{
-        Branch,
+        Branch, CoordinateScope, admit_named_root, named_admitted,
         named_cleanup::{NamedRemoval, ready, retired},
+        traversal_scope,
     },
 };
 use vstd::prelude::*;
@@ -63,7 +64,7 @@ fn retire_native<I:Branch+PathStatus>(
     pinned!("retire.rs")
 }
 
-fn new<K:CwdKernel,S:PathIo,M:Create>(
+fn new<K:CwdKernel,S:PathIo,M:Create<MkdirScope=CoordinateScope>+Branch>(
     cwd:&mut Cwd<K>,stat:&mut S,mkdir:&mut M,abi:Abi,destination:&[u8],
 ) -> (r:Result<Pending<Vec<u8>>,PublicationError<ReservationIo<i32>>>)
     requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0,
@@ -75,9 +76,22 @@ fn new<K:CwdKernel,S:PathIo,M:Create>(
     }),
         cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
         r is Ok ==> native_mkdir::at_latest(final(mkdir)),
+        r matches Ok(pending) ==> (
+            final(mkdir).mkdirs().last().local && traversal_scope(final(mkdir))
+                ==> named_admitted(final(mkdir),pending.0._directory.path@)),
 {
     let r = pinned!("new.rs");
-    proof { Cwd::<K>::first_effect(*old(cwd),*cwd); }
+    proof {
+        Cwd::<K>::first_effect(*old(cwd),*cwd);
+        if let Ok(pending) = &r {
+            if mkdir.mkdirs().last().local && traversal_scope(mkdir) {
+                reserved_binding(destination@,old(mkdir).native_target(),cwd.observations(),
+                    stat.history(),mkdir,pending.0);
+                let binding = mkdir.mkdirs().last().selected.unwrap();
+                admit_named_root(mkdir,pending.0._directory.path@,binding);
+            }
+        }
+    }
     r
 }
 

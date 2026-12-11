@@ -418,8 +418,11 @@ derives that binding from the actual owner's pathname and the raw request
 for mode `0700`. Both the resolved name and its directory identity come
 from the namespace used by traversal. A negative reply records the original
 error and actual namespace samples. The creation-time binding is available
-at reservation return. A later lookup supplies the current binding after
-any callback effects or rebinding.
+at reservation return. When the sampled frame admits the traversal layout,
+the public constructor establishes that its staged pathname is admitted
+by that same frame. Replacing the native mkdir operand with an unrelated
+pathname fails the creation-effect postcondition. A later lookup supplies
+the current binding after any callback effects or rebinding.
 [Staging refinement](../proof/native_reservation.rs) · [Linux creation](../proof/native_mkdir.rs) · [Native process check](../nix/tests/producer_effects.py) · [Public error fixture](../src/output/tests.rs)
 
 The source-linked `PendingOutput::new` constructor runs the native

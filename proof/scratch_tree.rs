@@ -1040,6 +1040,30 @@ verus! {
         &&& named_tree(io) is Some
     }
 
+    pub(crate) closed spec fn traversal_scope<B:Branch>(io:&B) -> bool {
+        let scope = io.frame().scope;
+        &&& io.returning_context() && io.frame().stable
+        &&& layout(scope,io.frame().entries)
+        &&& scope.paths.contains(scope.target)
+    }
+
+    pub(crate) proof fn admit_named_root<B:Branch>(io:&B,path:Seq<u8>,binding:native_unlink::Name)
+        requires traversal_scope(io),
+            crate::native_dirstream::DirectoryScope::root(io.frame().scope,path) == Some((path,binding)),
+            io.frame().entries.contains_key(binding),
+        ensures named_admitted(io,path),
+    {
+        let scope = io.frame().scope;
+        let entries = io.frame().entries;
+        assert(exists|key:native_unlink::Name| #[trigger] entries.contains_key(key)
+            && scope.names.contains_key(key) && scope.names[key] == scope.target) by {
+            assert(binding == scope.root.1);
+            assert(entries.contains_key(binding) && scope.names.contains_key(binding)
+                && scope.names[binding] == scope.target);
+        }
+        assert(namespace_at(scope,entries).contains(scope.target));
+    }
+
     pub(crate) proof fn same_named_scope<B:Branch>(before:&B,after:&B,path:Seq<u8>)
         requires before.frame()==after.frame(), before.returning_context()==after.returning_context(),
             named_admitted(before,path),
