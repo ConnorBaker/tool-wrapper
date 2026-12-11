@@ -228,6 +228,8 @@ verus! {
 proof_trait! {
     trait Parent: Terminal {
         spec {
+            type Actor: crate::native_commit::Observations;
+            spec fn actor(&self) -> Self::Actor;
             spec fn state(&self) -> State<Self::Mask,Self::Action,Self::Error>;
             spec fn pipe_diagnostic() -> Self::Error;
             spec fn watches(mask: Self::Mask) -> bool;
@@ -245,13 +247,15 @@ proof_trait! {
 
         fn protect(&mut self, setup: ChildSetup<Self::Mask,Self::Action>) -> (r: ()) {
             requires old(self).state().saved is None, old(self).state().stage is Initial,
-            ensures final(self).state() == (State { saved: Some(setup), ..old(self).state() }),
+            ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
+                final(self).state() == (State { saved: Some(setup), ..old(self).state() }),
                 final(self).table() == old(self).table(), final(self).inherited() == old(self).inherited(),
         }
         fn configure(&mut self, command: &mut Self::Command, pgid: i32) -> (r: ()) {
             requires old(self).state().saved is Some, old(self).state().stage is Initial,
                 pgid == group::chosen(old(self)).configured(),
-            ensures final(command).invocation() == (old(command).invocation().0,Some(pgid)),
+            ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
+                final(command).invocation() == (old(command).invocation().0,Some(pgid)),
                 final(command).captures() == old(command).captures(),
                 final(self).state() == (State { stage: Stage::Configured(group::chosen(old(self))), ..old(self).state() }),
                 final(self).table() == old(self).table(), final(self).inherited() == old(self).inherited(),
@@ -259,7 +263,8 @@ proof_trait! {
         fn attach_lease(&mut self, command: &mut Self::Command, file: &<Self::Command as HookTarget>::File)
             -> (r: Result<(),Self::Error>) {
             requires old(self).state().stage is Configured,
-            ensures final(self).state() == old(self).state(), final(self).inherited() == old(self).inherited(),
+            ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
+                final(self).state() == old(self).state(), final(self).inherited() == old(self).inherited(),
                 final(command).invocation() == old(command).invocation(),
                 match r {
                     Ok(()) => inheritance::lease_capture(*file,old(command).captures(),final(command).captures())
@@ -273,7 +278,8 @@ proof_trait! {
             requires old(self).state().stage matches Stage::Configured(group)
                     && old(command).invocation().1 == Some(group.configured()),
                 old(self).state().saved == Some(setup),
-            ensures final(command).invocation() == old(command).invocation(),
+            ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
+                final(command).invocation() == old(command).invocation(),
                 final(command).captures() == old(command).captures(),
                 Self::registered(final(command),setup), final(self).table() == old(self).table(),
                 final(command).lease_hook(1) == old(command).lease_hook(0),
@@ -287,7 +293,8 @@ proof_trait! {
                 old(self).state().saved matches Some(setup) && Self::registered(old(command),setup)
                     && signals.phase() == signals::Phase::Ready(setup.saved().1,setup.saved().2),
                 Self::watches(*watched), signals::can_wait(signals.child_observation()),
-            ensures final(command).invocation() == old(command).invocation(),
+            ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
+                final(command).invocation() == old(command).invocation(),
                 final(command).captures() == old(command).captures(),
                 final(command).lease_hook(1) == old(command).lease_hook(1),
                 final(self).state() == (State { stage: match r {
@@ -312,7 +319,8 @@ proof_trait! {
                 old(self).state().saved matches Some(setup) && signals.phase() == signals::Phase::Ready(setup.saved().1,setup.saved().2),
                 old(self).holds(child.state().admission), child.consistent(),
                 reap::completed::<Self::Child>(child.state().phase) is Some,
-            ensures r == child.state().unrestored_stop, final(self).invoked() == old(self).invoked(),
+            ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
+                r == child.state().unrestored_stop, final(self).invoked() == old(self).invoked(),
                 final(self).inherited() == old(self).inherited(),
                 final(self).table() == parent_without_peers(old(self).table(),child.state().admission.peers),
                 final(self).state() == (State {
@@ -324,7 +332,8 @@ proof_trait! {
         fn release(&mut self, signals: &impl SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>) -> (r: ()) {
             requires old(self).state().saved matches Some(setup) &&
                 signals::restoration(signals.phase(), setup.saved().1, setup.saved().2) is Some,
-            ensures final(self).invoked() == old(self).invoked(),
+            ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
+                final(self).invoked() == old(self).invoked(),
                 final(self).inherited() == old(self).inherited(), final(self).table() == old(self).table(),
                 final(self).state() == (State { saved: None, ..old(self).state() }),
         }
@@ -386,6 +395,7 @@ verus! {
         final(io).state().stage matches Stage::Spawned(admission,_,_) ==>
             final(io).invoked() == Some((old(command).invocation().0,Some(admission.group.configured()))),
         lease_report(old(io),final(io),old(command),final(command),lease,r),
+        crate::native_commit::retains(&old(io).actor(),&final(io).actor()),
         signal_reported(final(io).state().stage,final(signals),r),
 ))]
 pub(super) fn run<P, S>(
@@ -415,14 +425,21 @@ where
         action,
     };
     io.protect(setup);
+    proof_decl! { let ghost protected = io.actor(); }
     let group = group::choose(io);
     io.configure(command, group.argument());
+    proof! { crate::native_commit::retain(&old(io).actor(),&protected,&io.actor()); }
+    proof_decl! { let ghost configured = io.actor(); }
     let attached = match lease {
         Some(file) => io.attach_lease(command, file),
         None => Ok(()),
     };
-    proof_decl! { let ghost attached_table = io.table(); }
+    proof_decl! {
+        let ghost attached_table = io.table();
+        let ghost attached_actor = io.actor();
+    }
     proof! {
+        crate::native_commit::retain(&old(io).actor(),&configured,&attached_actor);
         if let Some(file) = lease {
             if attached is Ok {
                 inheritance::duplicate_capture::<<P::Command as HookTarget>::File,P::Error>(
@@ -433,15 +450,20 @@ where
     let started = match attached {
         Ok(()) => {
             io.install(command, setup);
-            io.spawn(command, watched, signals)
+            proof_decl! { let ghost armed = io.actor(); }
+            let spawned = io.spawn(command, watched, signals);
+            proof! { crate::native_commit::retain(&attached_actor,&armed,&io.actor()); }
+            spawned
         }
         Err(error) => Err(error),
     };
     proof! {
+        crate::native_commit::retain(&old(io).actor(),&attached_actor,&io.actor());
         if started is Ok {
             inheritance::preserve_captures(command.captures(),attached_table,io.inherited()->Some_0.1);
         }
     }
+    proof_decl! { let ghost started_actor = io.actor(); }
     let outcome = match started {
         Err(error) => CommandResult::LaunchFailed(error),
         Ok(mut child) => {
@@ -451,8 +473,13 @@ where
         }
     };
     let restoration = setup.restore(signals);
+    proof! { crate::native_commit::retain(&old(io).actor(),&started_actor,&io.actor()); }
+    proof_decl! { let ghost supervised = io.actor(); }
     io.release(signals);
-    proof! { assert(signals::restoration(signals.phase(), mask, action) == Some(restoration)); }
+    proof! {
+        crate::native_commit::retain(&old(io).actor(),&supervised,&io.actor());
+        assert(signals::restoration(signals.phase(), mask, action) == Some(restoration));
+    }
     Report {
         outcome,
         restoration,

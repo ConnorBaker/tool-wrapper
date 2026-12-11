@@ -302,6 +302,7 @@ fn drive<'a, P, S>(
         watched == &watched_mask(), P::watches(*watched), S::members(*watched).contains(17), pid == expected@.0, lease == expected@.1,
     ensures final(parent).state().saved is None, final(command).invocation().0 == old(command).invocation().0,
         launch::reported(final(parent).state().stage,watched_mask(),P::pipe_diagnostic(),r),
+        crate::native_commit::retains(&old(parent).actor(),&final(parent).actor()),
         launch::signal_reported(final(parent).state().stage,final(signals),r),
         launch::lease_report(old(parent),final(parent),old(command),final(command),lease,r),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
@@ -323,6 +324,7 @@ fn supervise_command<P, S, K>(
         crate::inheritance::captured_bindings(old(command).captures(),old(parent).table()),
     ensures final(parent).state().saved is None, final(command).invocation().0 == old(command).invocation().0,
         launch::reported(final(parent).state().stage,watched_mask(),P::pipe_diagnostic(),r),
+        crate::native_commit::retains(&old(parent).actor(),&final(parent).actor()),
         launch::signal_reported(final(parent).state().stage,final(signals),r),
         launch::lease_report(old(parent),final(parent),old(command),final(command),lease,r),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
@@ -346,6 +348,7 @@ pub(super) fn run_command<P, S, K>(
         crate::inheritance::captured_bindings(command.captures(),old(parent).table()),
     ensures final(parent).state().saved is None, r.1.invocation().0 == command.invocation().0,
         launch::reported(final(parent).state().stage,watched_mask(),P::pipe_diagnostic(),r.0),
+        crate::native_commit::retains(&old(parent).actor(),&final(parent).actor()),
         launch::signal_reported(final(parent).state().stage,final(signals),r.0),
         launch::lease_report(old(parent),final(parent),&command,&r.1,lease,r.0),
         final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>

@@ -37,7 +37,7 @@ runCommand "linux-launch-group" { } ''
   {
     echo '{'
     sed -n '/^    let group = group::choose(io);$/,/^    let attached =/p' ${../src/process/launch.rs} |
-      sed '$d; s/io.configure(command, /configure(command, /'
+      sed '$d; /proof! {.*}/d; /proof_decl! {.*}/d; s/io.configure(command, /configure(command, /'
     echo 'group'
     echo '}'
   } > "$out/choose.rs"

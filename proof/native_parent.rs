@@ -83,6 +83,9 @@ impl<T: native_group::Linux,K: ForkTimeline> Parent for LinuxLaunch<T,K> {
     type Child = native_child::LinuxChild<K::Child>;
     type Command = Command;
     type Error = Error;
+    type Actor = K;
+
+    closed spec fn actor(&self) -> K { self.pipes.kernel }
 
     closed spec fn state(&self) -> State<Mask,Action,Error> { State { saved: self.saved, stage: self.stage@ } }
 
@@ -150,8 +153,10 @@ impl<T: native_group::Linux,K: ForkTimeline> Parent for LinuxLaunch<T,K> {
             Ok(child) => {
                 let process = child.receipt();
                 process.observed_fork();
+                let ghost spawned = self.pipes.kernel;
                 let native = self.pipes.kernel.established(process,Ghost(signals.child_observation()));
                 proof {
+                    crate::native_commit::retain(&old(self).pipes.kernel,&spawned,&self.pipes.kernel);
                     fork_mask::parent_mask(process.fork_mask()->Some_0);
                     child.output_peers(self.pipes.kernel.table());
                 }
@@ -585,6 +590,7 @@ pub(crate) fn run_command<T,K,S,P,const MUSL:bool>(
             }),
         command_drop::complete(r.1@.command.hooks@,r.1@.callbacks.0,r.1@.retiring.table(),r.1@.callbacks.1),
         r.2.table() == retire_configured_stdio(r.1@.callbacks.1,&r.1@.command),
+        crate::native_commit::retains(&pipes,&r.1@.retiring),
         crate::native_commit::retains(&r.1@.retiring,&r.2),
 {
     proof { delivery::watched_mask_members(); native_signals::watches_child::<S,MUSL>(); }
@@ -683,6 +689,7 @@ fn release_to_publication<T,K,S,P,V,C,const MUSL:bool>(
         forall|state:K| #[trigger] state.table() ==
             crate::native_directory::descriptors(crate::native_commit::current_slots(&state)),
     ensures publication_entry(built,editor,target,&r.1,r.0,r.2@),
+        crate::native_commit::retains(&actor,&r.1.2.actor()),
 {
     use crate::native_commit::Abi;
     use crate::native_fcntl::Target;
@@ -693,7 +700,9 @@ fn release_to_publication<T,K,S,P,V,C,const MUSL:bool>(
     assert(lease is None && !diagnose);
     let arch = match target.architecture() { Abi::Arm => Architecture::Aarch64, Abi::X86 => Architecture::X86_64 };
     let libc = match target { Target::Gnu(_) => Libc::Gnu, Target::Musl(_) => Libc::Musl };
+    let ghost before = actor;
     let (report,receipt,actor) = run_command(terminal,actor,command,lease,signals,process,arch,libc);
+    proof { crate::native_commit::retain(&before,&receipt@.retiring,&actor); }
     (report,(reserved,editor,Native::new(actor,target)),receipt)
 }
 
@@ -714,11 +723,16 @@ fn run_built_stage<T,K,S,P,V,C,const MUSL:bool>(
             crate::native_directory::descriptors(crate::native_commit::current_slots(&state)),
         cleanup_domain::<K,V,C,Restored<S,MUSL>>(built,editor,target),
     ensures completed_release(built,editor,target,r.0,&r.1,r.2@),
+        crate::native_commit::retains(&actor,&r.1),
 {
+    let ghost before = actor;
     let (report,stage,receipt) = release_to_publication(terminal,actor,built,editor,signals,process,target);
     let ghost entry = stage;
     let (result,after,finished) = public_publication::finish_observed_stage(report,stage);
-    proof { crate::native_commit::retain(&receipt@.retiring,&entry.2.actor(),&after); }
+    proof {
+        crate::native_commit::retain(&before,&entry.2.actor(),&after);
+        crate::native_commit::retain(&receipt@.retiring,&entry.2.actor(),&after);
+    }
     (result,after,Ghost((report,receipt@,entry,finished@)))
 }
 
@@ -750,10 +764,10 @@ fn publish_output<T,K,D,F,S,P,B,C,const MUSL:bool>(
     ensures ({
         let (prepared_at,prepared,ran) = r.2@;
         &&& public_publication::preparation_returned(input@,target,final(cwd),final(stat),build,&prepared_at,prepared)
+        &&& crate::native_commit::retains(&prepared_at,&r.1)
         &&& match prepared {
             Ok(built) => ran matches Some(receipt) && completed_release(built,editor,target,r.0,&r.1,receipt),
             Err((report,rejected)) => ran is None && r.0 == report
-                && crate::native_commit::retains(&prepared_at,&r.1)
                 && match rejected {
                     public_publication::Rejected::Reservation(_) => exists|after_editor:K|
                         editor.discarded(&prepared_at,&after_editor)
