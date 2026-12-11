@@ -9,10 +9,10 @@ use super::inheritance::{
 };
 use super::launch_channel;
 use super::native_commit::{
-    self, Abi, Call, Reply, arm, current_slots, extend as append_reply, fd_word,
+    self, Abi, Call, Reply, arm, current_slots, extend as append_reply, fd_reply, fd_word,
     finished as open_finished, interrupted as open_interrupted, musl_return, x86,
 };
-use super::native_directory::{Slot as PhysicalSlot, Slots as PhysicalSlots, has_slot, marked};
+use super::native_directory::{Slot as PhysicalSlot, Slots as PhysicalSlots, descriptors, has_slot, marked};
 use super::native_fcntl::Target as OpenTarget;
 use super::native_stdio_guard::{self as low, Holder, PipeHistory};
 use super::signals::UnrestoredStop;
@@ -305,18 +305,34 @@ proof fn prepared_pair(before: DescriptorTable, after: DescriptorTable, child: C
     adoption_preserves(adopt(before,child.owned()),parent);
 }
 
-spec fn null_call(target: OpenTarget, path: Seq<u8>, flags: i32) -> Call {
+pub(super) open spec fn device_call(target: OpenTarget, path: Seq<u8>, flags: i32) -> Call {
     match target {
         OpenTarget::Gnu(abi) => Call::Open(if abi is Arm { 56 } else { 257 },Some(-100i32),path,flags as u32,0),
         OpenTarget::Musl(abi) => super::native_commit::open_call(abi,path,flags as u32,0),
     }
 }
 
+pub(super) open spec fn device_request(path:Seq<u8>, flags:i32) -> bool {
+    path == b"/dev/null"@ && (flags == 0x80000 || flags == 0x80001)
+        || path == b"/dev/tty"@ && flags == 0x80100
+}
+
+pub(super) proof fn device_cloexec(target:OpenTarget, path:Seq<u8>, flags:i32)
+    requires device_request(path,flags),
+    ensures (device_call(target,path,flags)->Open_3 & 0x80000u32) != 0,
+{
+    let raw = device_call(target,path,flags)->Open_3;
+    let flags = flags as u32;
+    assert((raw & 0x80000u32) != 0) by (bit_vector)
+        requires flags == 0x80000u32 || flags == 0x80001u32 || flags == 0x80100u32,
+            raw == flags || raw == (flags | 0o400000u32) || raw == (flags | 0o100000u32);
+}
+
 spec fn open_reply<K: Linux>(result: Result<FileDesc,K::Error>) -> Reply {
     match result { Ok(fd) => Reply::Opened(fd.slot), Err(error) => Reply::Error(K::raw_errno(error)) }
 }
 
-spec fn repeated_cloexec_call(target:OpenTarget, reply:Reply) -> Option<Call> {
+pub(super) open spec fn repeated_cloexec_call(target:OpenTarget, reply:Reply) -> Option<Call> {
     match (target,reply) {
         (OpenTarget::Musl(abi),Reply::Opened(fd)) =>
             Some(Call::SetFlags(super::native_fcntl::call(abi,fd,2,1).opcode,fd,1)),
@@ -324,21 +340,61 @@ spec fn repeated_cloexec_call(target:OpenTarget, reply:Reply) -> Option<Call> {
     }
 }
 
-spec fn null_terminal(target:OpenTarget, flags:i32, previous:Seq<(Call,Reply)>,
+pub(super) open spec fn device_terminal(target:OpenTarget, path:Seq<u8>, flags:i32, previous:Seq<(Call,Reply)>,
     observed:Seq<(Call,Reply)>, reply:Reply) -> bool
 {
-    &&& open_finished(null_call(target,b"/dev/null"@,flags),previous,
-        null_opens(target,observed,reply),reply)
+    &&& open_finished(device_call(target,path,flags),previous,
+        device_attempts(target,observed,reply),reply)
     &&& repeated_cloexec_recorded(target,observed,reply)
 }
 
-spec fn null_opens(target:OpenTarget, observed:Seq<(Call,Reply)>, reply:Reply) -> Seq<(Call,Reply)> {
+pub(super) open spec fn device_attempts(target:OpenTarget, observed:Seq<(Call,Reply)>, reply:Reply) -> Seq<(Call,Reply)> {
     if repeated_cloexec_call(target,reply) is Some { observed.drop_last() } else { observed }
 }
 
-spec fn repeated_cloexec_recorded(target:OpenTarget, observed:Seq<(Call,Reply)>, reply:Reply) -> bool {
+pub(super) open spec fn repeated_cloexec_recorded(target:OpenTarget, observed:Seq<(Call,Reply)>, reply:Reply) -> bool {
     repeated_cloexec_call(target,reply) matches Some(flag) ==>
         observed.last().0 == flag && (observed.last().1 is Done || observed.last().1 is Error)
+}
+
+pub(super) open spec fn device_cut<K: DeviceKernel>(before:&K, after:&K, path:Seq<u8>, flags:i32, reply:Reply)
+    -> bool
+{
+    let end = device_attempts(before.target(),after.history(),reply).len() as int;
+    let slots = current_slots(before);
+    &&& native_commit::retains(before,after)
+    &&& native_commit::allocated(slots,current_slots(after),device_call(before.target(),path,flags),reply)
+    &&& forall|i:int| before.history().len() <= i < end ==> #[trigger] after.slots_at(i) == slots
+    &&& current_slots(after) == after.slots_at(end)
+    &&& reply matches Reply::Opened(fd) ==> first_vacancy(descriptors(slots),0,fd as u32)
+        && current_slots(after)[fd as u32].directory is None
+}
+
+pub(super) open spec fn device_opened<K: DeviceKernel>(
+    before:&K, after:&K, path:Seq<u8>, flags:i32, result:Result<i32,i32>,
+) -> bool {
+    &&& device_cut(before,after,path,flags,fd_reply(result))
+    &&& device_terminal(before.target(),path,flags,before.history(),after.history(),fd_reply(result))
+    &&& after.pipe_history() == before.pipe_history()
+    &&& after.null_device() == before.null_device()
+    &&& after.target() == before.target()
+    &&& after.checks_ub() == before.checks_ub()
+}
+
+proof fn carry_device<K: DeviceKernel>(before:&K, during:&K, after:&K, path:Seq<u8>, flags:i32, reply:Reply)
+    requires native_commit::retains(before,during), native_commit::unchanged_slots(before,during),
+        device_cut(during,after,path,flags,reply), during.target() == before.target(),
+    ensures device_cut(before,after,path,flags,reply),
+        reply == Reply::Error(4) ==> native_commit::unchanged_slots(before,after),
+{
+    native_commit::retain(before,during,after);
+    let end = device_attempts(before.target(),after.history(),reply).len() as int;
+    assert forall|i:int| before.history().len() <= i < end implies
+        #[trigger] after.slots_at(i) == current_slots(before) by {
+        if i < during.history().len() {
+            assert(after.slots_at(i) == during.slots_at(i));
+        }
+    }
 }
 
 spec fn pipe_call(target: OpenTarget, flags:i32) -> Call {
@@ -459,13 +515,44 @@ proof fn pipe_marked<K: PipeKernel>(before:&K, opened:&K, after:&K, rd:i32, wr:i
         .insert(wr as u32,slots[wr as u32]));
 }
 
-trait Linux: PipeKernel {
+pub(super) trait DeviceKernel: low::Linux {
+    spec fn null_device(&self) -> int;
+
+    fn raw_open_device(&mut self, opcode: u32, dir: Option<i32>, path: &[u8], flags: u32, mode: u32,
+        options: Ghost<i32>)
+        -> (raw:i64)
+        requires device_request(path@,options@),
+            Call::Open(opcode,dir,path@,flags,mode) == device_call(old(self).target(),path@,options@),
+        ensures -4095 <= raw <= i32::MAX,
+            native_commit::retry_attempt(old(self),final(self),Call::Open(opcode,dir,path@,flags,mode),fd_word(raw)),
+            native_commit::opening(old(self),final(self),Call::Open(opcode,dir,path@,flags,mode),fd_word(raw)),
+            raw >= 0 ==> first_vacancy(descriptors(current_slots(old(self))),0,raw as u32)
+                && current_slots(final(self))[raw as u32].directory is None,
+            final(self).pipe_history().allocated == old(self).pipe_history().allocated, final(self).pipe_history().closed_input == old(self).pipe_history().closed_input,
+            final(self).pipe_history().launches == old(self).pipe_history().launches, final(self).null_device() == old(self).null_device(),
+            final(self).target() == old(self).target(), final(self).checks_ub() == old(self).checks_ub();
+
+    // Musl repeats the flag write after atomic CLOEXEC allocation. A returning
+    // flag call, successful or failed, preserves this already marked binding.
+    fn raw_repeat_cloexec(&mut self, opcode:u32, fd:i32, command:i32, value:i32) -> (raw:i64)
+        requires fd >= 0, command == 2, value == 1, old(self).target() is Musl,
+            opcode == super::native_fcntl::call(old(self).target().abi(),fd,command,value).opcode,
+            old(self).table().contains_key(fd as u32), old(self).table()[fd as u32].close_on_exec,
+        ensures -4095 <= raw <= 0, native_commit::unchanged_slots(old(self),final(self)),
+            final(self).history() == old(self).history().push((
+                Call::SetFlags(opcode,fd,value as u64),native_commit::unit_word(raw))),
+            final(self).pipe_history().allocated == old(self).pipe_history().allocated, final(self).pipe_history().closed_input == old(self).pipe_history().closed_input,
+            final(self).pipe_history().launches == old(self).pipe_history().launches, final(self).null_device() == old(self).null_device(),
+            final(self).target() == old(self).target(), final(self).checks_ub() == old(self).checks_ub();
+
+}
+
+trait Linux: PipeKernel + DeviceKernel {
     type EnvMap: supervised_command::Ordered;
     fn changed_path_search(&self, command: &Command) -> bool;
     spec fn invalid_input() -> Self::Error;
     fn invalid_command(&self) -> (r: Self::Error)
         ensures r == Self::invalid_input();
-    spec fn null_device(&self) -> int;
     fn from_raw_error(&self, errno: i32) -> (r: Self::Error)
         ensures Self::raw_errno(r) == errno;
 
@@ -494,33 +581,6 @@ trait Linux: PipeKernel {
                 Call::Duplicate(opcode,source,command,minimum),fd_word(raw))),
             native_commit::carries_slots(old(self),final(self)),
             final(self).pipe_history() == old(self).pipe_history(),
-            final(self).target() == old(self).target();
-
-    fn raw_open_null(&mut self, opcode: u32, dir: Option<i32>, path: &[u8], flags: u32, mode: u32)
-        -> (raw:i64)
-        requires path@ == b"/dev/null"@,
-            Call::Open(opcode,dir,path@,flags,mode) == null_call(old(self).target(),path@,0x80000) ||
-            Call::Open(opcode,dir,path@,flags,mode) == null_call(old(self).target(),path@,0x80001),
-        ensures -4095 <= raw <= i32::MAX,
-            native_commit::retry_attempt(old(self),final(self),Call::Open(opcode,dir,path@,flags,mode),fd_word(raw)),
-            native_commit::opening(old(self),final(self),Call::Open(opcode,dir,path@,flags,mode),fd_word(raw)),
-            raw >= 0 ==> first_vacancy(old(self).table(),0,raw as u32)
-                && current_slots(final(self))[raw as u32].directory is None,
-            final(self).pipe_history().allocated == old(self).pipe_history().allocated, final(self).pipe_history().closed_input == old(self).pipe_history().closed_input,
-            final(self).pipe_history().launches == old(self).pipe_history().launches, final(self).null_device() == old(self).null_device(),
-            final(self).target() == old(self).target();
-
-    // Musl repeats the flag write after atomic CLOEXEC allocation. A returning
-    // flag call, successful or failed, preserves this already marked binding.
-    fn raw_repeat_cloexec(&mut self, opcode:u32, fd:i32, command:i32, value:i32) -> (raw:i64)
-        requires fd >= 0, command == 2, value == 1, old(self).target() is Musl,
-            opcode == super::native_fcntl::call(old(self).target().abi(),fd,command,value).opcode,
-            old(self).table().contains_key(fd as u32), old(self).table()[fd as u32].close_on_exec,
-        ensures -4095 <= raw <= 0, native_commit::unchanged_slots(old(self),final(self)),
-            final(self).history() == old(self).history().push((
-                Call::SetFlags(opcode,fd,value as u64),native_commit::unit_word(raw))),
-            final(self).pipe_history().allocated == old(self).pipe_history().allocated, final(self).pipe_history().closed_input == old(self).pipe_history().closed_input,
-            final(self).pipe_history().launches == old(self).pipe_history().launches, final(self).null_device() == old(self).null_device(),
             final(self).target() == old(self).target();
 
     // The parent trace already determines this receipt. Record its ghost
@@ -895,12 +955,6 @@ impl OpenOptions {
     }
 }
 
-fn interrupted<K: Linux>(io: &K, error: &K::Error) -> (r: bool)
-    ensures r == (K::raw_errno(*error) == 4),
-{
-    io.error_number(error) == EINTR
-}
-
 pub(super) fn gnu_return(raw: i64) -> (r: (i32,i32))
     requires -4095 <= raw <= i32::MAX,
     ensures if raw < 0 { r == (-1i32,(-(raw as int)) as i32) } else { r.0 == raw },
@@ -929,7 +983,7 @@ spec fn null_state<K: Linux>(before: &K, after: &K, flags: i32, result: Result<F
     }
 }
 
-fn repeat_cloexec<K:Linux>(io:&mut K,fd:i32,command:i32,value:i32)
+fn repeat_cloexec<K:DeviceKernel>(io:&mut K,fd:i32,command:i32,value:i32)
     requires fd >= 0, command == 2, value == 1, old(io).target() is Musl,
         old(io).table().contains_key(fd as u32), old(io).table()[fd as u32].close_on_exec,
     ensures native_commit::retains(old(io),final(io)),
@@ -939,7 +993,7 @@ fn repeat_cloexec<K:Linux>(io:&mut K,fd:i32,command:i32,value:i32)
         repeated_cloexec_recorded(old(io).target(),final(io).history(),Reply::Opened(fd)),
         current_slots(final(io)) == current_slots(old(io)), final(io).table() == old(io).table(),
         final(io).pipe_history() == old(io).pipe_history(), final(io).null_device() == old(io).null_device(),
-        final(io).target() == old(io).target(),
+        final(io).target() == old(io).target(), final(io).checks_ub() == old(io).checks_ub(),
 {
     let request = super::native_fcntl::request(io.open_target(),fd,command,value);
     proof { io.descriptor_cut(); }
@@ -947,16 +1001,16 @@ fn repeat_cloexec<K:Linux>(io:&mut K,fd:i32,command:i32,value:i32)
     proof { io.descriptor_cut(); }
 }
 
-fn open_once<K: Linux>(io: &mut K, path: &[u8], flags: i32, mode: i32) -> (r: Result<FileDesc,K::Error>)
-    requires path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001,
-        mode == 0o666,
-    ensures null_state(old(io),final(io),flags,r), native_commit::retains(old(io),final(io)),
-        null_opens(old(io).target(),final(io).history(),open_reply::<K>(r)) ==
-            old(io).history().push((null_call(old(io).target(),path@,flags),open_reply::<K>(r))),
-        repeated_cloexec_recorded(old(io).target(),final(io).history(),open_reply::<K>(r)),
-        open_reply::<K>(r) == Reply::Error(4) ==>
-            final(io).interruptions_left(null_call(old(io).target(),path@,flags)) <
-                old(io).interruptions_left(null_call(old(io).target(),path@,flags)),
+fn open_once<K: DeviceKernel>(io: &mut K, path: &[u8], flags: i32, mode: i32) -> (r: Result<i32,i32>)
+    requires device_request(path@,flags), mode == 0o666,
+    ensures device_cut(old(io),final(io),path@,flags,fd_reply(r)),
+        final(io).pipe_history() == old(io).pipe_history(), final(io).null_device() == old(io).null_device(),
+        final(io).target() == old(io).target(), final(io).checks_ub() == old(io).checks_ub(),
+        device_attempts(old(io).target(),final(io).history(),fd_reply(r)) ==
+            old(io).history().push((device_call(old(io).target(),path@,flags),fd_reply(r))),
+        repeated_cloexec_recorded(old(io).target(),final(io).history(),fd_reply(r)),
+        r == Err(4) ==> final(io).interruptions_left(device_call(old(io).target(),path@,flags)) <
+            old(io).interruptions_left(device_call(old(io).target(),path@,flags)),
 {
     let target = io.open_target();
     let abi = match target { OpenTarget::Gnu(abi) | OpenTarget::Musl(abi) => abi };
@@ -964,62 +1018,67 @@ fn open_once<K: Linux>(io: &mut K, path: &[u8], flags: i32, mode: i32) -> (r: Re
     let tmpfile = if matches!(abi, Abi::Arm) { 0o20040000u32 } else { 0o20200000u32 };
     assert((flags_u32 & 0o100u32) == 0 && (flags_u32 & tmpfile) != tmpfile &&
         (flags_u32 & 0x80000u32) == 0x80000u32) by(bit_vector)
-        requires flags_u32 == 0x80000u32 || flags_u32 == 0x80001u32,
+        requires flags_u32 == 0x80000u32 || flags_u32 == 0x80001u32 || flags_u32 == 0x80100u32,
             tmpfile == 0o20040000u32 || tmpfile == 0o20200000u32;
-    assert((null_call(target,path@,flags)->Open_3 & 0x80000u32) != 0) by {
-        assert(((flags_u32 | 0o400000u32) & 0x80000u32) != 0 &&
-            ((flags_u32 | 0o100000u32) & 0x80000u32) != 0) by(bit_vector)
-            requires flags_u32 == 0x80000u32 || flags_u32 == 0x80001u32;
-    }
-    proof { io.descriptor_cut(); }
+    proof { device_cloexec(target,path@,flags); io.descriptor_cut(); }
     let raw = match target {
         OpenTarget::Gnu(abi) => include!(concat!(env!("NATIVE_PIPES"), "/gnu-open.rs")),
         OpenTarget::Musl(abi) => include!(concat!(env!("NATIVE_PIPES"), "/musl-open.rs")),
     };
-    proof {
-        io.descriptor_cut();
-        if raw >= 0 {
-            let slots = current_slots(io);
-            assert(slots[raw as u32].descriptor.close_on_exec);
-            assert(io.table() =~= old(io).table().insert(raw as u32,slots[raw as u32].descriptor));
-        }
-    }
     let (value,error) = match target {
         OpenTarget::Gnu(_) => gnu_return(raw),
         OpenTarget::Musl(_) => musl_return(raw),
     };
-    match cvt_open(value,error) {
-        Ok(slot) => Ok(FileDesc {
-            slot,
-            object: Ghost(io.null_device()),
-            description: Ghost(current_slots(io)[slot as u32].descriptor.description),
-            writer: flags == 0x80001,
-        }),
+    cvt_open(value,error)
+}
+
+}
+
+#[verus_spec(r =>
+    requires device_request(path@,flags), mode == 0o666,
+    ensures device_opened(old(io),final(io),path@,flags,r),
+)]
+pub(super) fn retry_device<K: DeviceKernel>(
+    io: &mut K, path: &[u8], flags: i32, mode: i32,
+) -> Result<i32,i32> {
+    proof_decl! { let ghost start = io.history(); let ghost call = device_call(io.target(),path@,flags); }
+    include!(concat!(env!("NATIVE_PIPES"), "/device-retry.rs"))
+}
+
+#[verus_spec(r =>
+    requires path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001, mode == 0o666,
+    ensures device_terminal(old(io).target(),path@,flags,old(io).history(),final(io).history(),open_reply::<K>(r)),
+        null_state(old(io),final(io),flags,r), native_commit::retains(old(io),final(io)),
+)]
+fn retry_null<K: Linux>(
+    io: &mut K, path: &[u8], flags: i32, mode: i32,
+) -> Result<FileDesc, K::Error> {
+    proof_decl! { let ghost before = *io; }
+    proof! { io.descriptor_cut(); }
+    let result = retry_device(io,path,flags,mode);
+    proof! { io.descriptor_cut(); }
+    match result {
+        Ok(slot) => {
+            proof! {
+                device_cloexec(before.target(),path@,flags);
+                let slots = current_slots(io);
+                assert(slots[slot as u32].descriptor.close_on_exec);
+                assert(io.table() =~= before.table().insert(slot as u32,slots[slot as u32].descriptor));
+            }
+            Ok(verus_exec_expr!(FileDesc {
+                slot,
+                object: Ghost(io.null_device()),
+                description: Ghost(current_slots(io)[slot as u32].descriptor.description),
+                writer: flags == 0x80001,
+            }))
+        },
         Err(errno) => Err(io.from_raw_error(errno)),
     }
 }
 
-}
-
-#[verus_spec(r =>
-    requires path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001,
-        mode == 0o666,
-    ensures null_terminal(old(io).target(),flags,old(io).history(),final(io).history(),open_reply::<K>(r)),
-        null_state(old(io),final(io),flags,r), native_commit::retains(old(io),final(io)),
-)]
-fn retry_null<K: Linux>(
-    io: &mut K,
-    path: &[u8],
-    flags: i32,
-    mode: i32,
-) -> Result<FileDesc, K::Error> {
-    proof_decl! { let ghost start = io.history(); let ghost call = null_call(io.target(),path@,flags); }
-    include!(concat!(env!("NATIVE_PIPES"), "/null-retry.rs"))
-}
-
 #[verus_spec(r =>
     requires path@ == b"/dev/null"@, opts.unchanged_defaults(), opts.read != opts.write,
-    ensures null_terminal(old(io).target(),if opts.read { 0x80000 } else { 0x80001 },
+    ensures device_terminal(old(io).target(),path@,if opts.read { 0x80000 } else { 0x80001 },
         old(io).history(),final(io).history(),open_reply::<K>(r)), native_commit::retains(old(io),final(io)),
         null_state(old(io),final(io),if opts.read { 0x80000 } else { 0x80001 },r),
 )]

@@ -33,7 +33,7 @@ runCommand "linux-launch-group" { } ''
   {
     echo '{'
     sed -n '/^pub(super) fn choose</,/^}/p' ${../src/process/group.rs} | sed '1d;$d' | sed \
-      -e 's/let Some(tty) = io.open_tty() else {/let acquired = acquire(io,"\/dev\/tty",O_NOCTTY); let Ok(tty) = acquired else { proof! { scope(\&before,io,io,acquired); }/' \
+      -e 's/let Some(tty) = io.open_tty() else {/let acquired = acquire(io,b"\/dev\/tty",O_NOCTTY); let Ok(tty) = acquired else { proof! { scope(\&before,io,io,acquired); }/' \
       -e 's/io.process_group()/getpgrp(io)/' \
       -e '/if pgid <= 0 {/a\        release_terminal(io,tty,verus_exec_expr!(Ghost(before)));' \
       -e 's/io.foreground_group(tty)/probe_terminal(io,tty,verus_exec_expr!(Ghost(before)))/' \
@@ -99,10 +99,11 @@ runCommand "linux-launch-group" { } ''
       {}
   }
   PROOF
-    sed -n '1241s/.*open64(path.as_ptr(), flags, opts.mode as c_int).*/opts.kernel.open(path, flags)/p' sys/fs/unix.rs
+    test "$(sed -n '1123p' sys/fs/unix.rs)" = '            mode: 0o666,'
+    sed -n '1241s/.*open64(path.as_ptr(), flags, opts.mode as c_int).*/retry_device(io,path,flags,0o666)/p' sys/fs/unix.rs
     echo '}'
   } > "$out/open.rs"
-  sed 's/let custom_flags = opts.custom_flags;/ /; s/opts.custom_flags/custom_flags/g; s/opts.kernel.open/io.open_terminal/' \
+  sed 's/let custom_flags = opts.custom_flags;/ /; s/opts.custom_flags/custom_flags/g' \
     "$out/open.rs" > "$out/observe-open.rs"
   grep -Fxq '            (true, false, false) => Ok(libc::O_RDONLY),' sys/fs/unix.rs
   grep -Fxq '        self.0.read(read);' fs.rs
@@ -135,7 +136,7 @@ runCommand "linux-launch-group" { } ''
   cd ${vendor}/linux-raw-sys-0.12.1
   sha256sum --check <<'HASHES'
   11ce9980908523605e6ce4c3bb5f1844d1cdd9f0633c1415070e07c084a725ae  src/aarch64/general.rs
-  254249277e24d0a78c4e0b6f16f1c6584df42630680532e2688c4f1607c96e  src/x86_64/general.rs
+  254249277e24d0a78c4e0c0b6f16f1c6584df42630680532e2688c4f1607c96e  src/x86_64/general.rs
   d0ce6571f20a29597adc663d65ed563a329d4d705c02251ff249dcd818510482  src/aarch64/ioctl.rs
   d0ce6571f20a29597adc663d65ed563a329d4d705c02251ff249dcd818510482  src/x86_64/ioctl.rs
   HASHES

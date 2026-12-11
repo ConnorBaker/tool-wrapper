@@ -1,13 +1,11 @@
 //! Refine the launch-group law to Linux terminal observations and Rust's group request.
 
 use crate::group::{self, Group, Stream};
-use crate::inheritance::first_vacancy;
-use crate::native_commit::{self, Call, Observations, current_slots, fd_reply, retains};
+use crate::native_commit::{self, current_slots, fd_reply, retains};
 use crate::native_direct_output::close_call;
-use crate::native_directory::descriptors;
-use crate::native_fcntl::{self, Target};
+use crate::native_fcntl::Target;
 use crate::native_invocation::Running;
-use crate::native_pipes::Command;
+use crate::native_pipes::{Command, DeviceKernel, device_attempts, device_call, device_opened, retry_device};
 use crate::native_stdio_guard::{self, retired};
 use std::ffi::c_int;
 use vstd::prelude::*;
@@ -43,48 +41,15 @@ pub(super) trait Linux {
         ensures r == self.foreground_group(fd), r matches Ok(pgid) ==> pgid >= 0;
 }
 
-pub(super) open spec fn tty_call(target: Target) -> Call {
-    let path = b"/dev/tty"@;
-    match target {
-        Target::Gnu(abi) => Call::Open(if abi is Arm { 56 } else { 257 },Some(-100i32),path,524544,0),
-        Target::Musl(abi) => native_commit::open_call(abi,path,524544,0),
-    }
+pub(super) open spec fn tty_call(target:Target) -> native_commit::Call {
+    device_call(target,b"/dev/tty"@,524544)
 }
 
-pub(super) open spec fn tty_acquired<K: Observations>(before:&K, after:&K, target:Target, result:Result<i32,i32>) -> bool {
-    let call = tty_call(target);
-    let history = after.history();
-    let reply = fd_reply(result);
-    let opens = if target is Musl && result is Ok { history.drop_last() } else { history };
-    let end = opens.len() as int;
-    &&& retains(before,after)
-    &&& native_commit::finished(call,before.history(),opens,reply)
-    &&& native_commit::allocated(current_slots(before),after.slots_at(end),call,reply)
-    &&& forall|i:int| before.history().len() <= i < end ==>
-        #[trigger] after.slots_at(i) == current_slots(before)
-    &&& current_slots(after) == after.slots_at(end)
-    &&& match result {
-        Err(_) => true,
-        Ok(fd) => {
-            &&& first_vacancy(descriptors(current_slots(before)),0,fd as u32)
-            &&& current_slots(after)[fd as u32].directory is None
-            &&& target is Musl ==>
-                history.last().0 == Call::SetFlags(native_fcntl::call(target.abi(),fd,2,1).opcode,fd,1)
-                && (history.last().1 is Done || history.last().1 is Error)
-        },
-    }
+spec fn tty_acquired<K:DeviceKernel>(before:&K, after:&K, result:Result<i32,i32>) -> bool {
+    device_opened(before,after,b"/dev/tty"@,524544,result)
 }
 
-pub(super) trait Observed: Linux + native_stdio_guard::Linux {
-    // The pinned std/ABI adapter returns a File owner through this cut. Its
-    // path binding, allocation and completed interruption sequence are external.
-    fn open_terminal(&mut self, path: &str, flags: i32) -> (r: Result<i32,i32>)
-        requires path@ == "/dev/tty"@, flags == 524544,
-        ensures tty_acquired(old(self),final(self),old(self).target(),r),
-            final(self).pipe_history() == old(self).pipe_history(),
-            final(self).target() == old(self).target(),
-            final(self).checks_ub() == old(self).checks_ub();
-}
+pub(super) trait Observed: Linux + DeviceKernel {}
 
 pub(super) open spec fn terminal_scope<K: Observed>(before:&K, after:&K) -> bool {
     let cut = before.history().len() as int;
@@ -125,16 +90,14 @@ spec fn tty_group(sample: Result<i32,i32>) -> Option<i32> {
 }
 
 proof fn scope<K:Observed>(before:&K, opened:&K, after:&K, result:Result<i32,i32>)
-    requires tty_acquired(before,opened,before.target(),result),
+    requires tty_acquired(before,opened,result),
         opened.target() == before.target(), opened.checks_ub() == before.checks_ub(),
         opened.pipe_history() == before.pipe_history(),
         after.pipe_history() == opened.pipe_history(),
         match result { Ok(fd) => retired(opened,after,fd), Err(_) => *after == *opened },
     ensures terminal_scope(before,after),
 {
-    let open = if before.target() is Musl && result is Ok {
-        opened.history().len() - 1
-    } else { opened.history().len() as int };
+    let open = device_attempts(before.target(),opened.history(),fd_reply(result)).len() as int;
     if let Ok(fd) = result {
         native_commit::retain(before,opened,after);
         assert(after.history().take(open) =~= opened.history().take(open));
@@ -151,7 +114,7 @@ proof fn scope<K:Observed>(before:&K, opened:&K, after:&K, result:Result<i32,i32
 }
 
 fn release_terminal<K:Observed>(io:&mut K, fd:i32, Ghost(before):Ghost<K>)
-    requires tty_acquired(&before,old(io),before.target(),Ok(fd)),
+    requires tty_acquired(&before,old(io),Ok(fd)),
         old(io).target() == before.target(), old(io).checks_ub() == before.checks_ub(),
         old(io).pipe_history() == before.pipe_history(),
     ensures terminal_scope(&before,final(io)),
@@ -182,19 +145,19 @@ pub(super) trait Child: Running {
 }
 
 #[verus_spec(r =>
-    requires path@ == "/dev/tty"@, custom_flags == 256,
-    ensures tty_acquired(old(io),final(io),old(io).target(),r),
+    requires path@ == b"/dev/tty"@, custom_flags == 256,
+    ensures tty_acquired(old(io),final(io),r),
         final(io).pipe_history() == old(io).pipe_history(),
         final(io).target() == old(io).target(),
         final(io).checks_ub() == old(io).checks_ub(),
 )]
-fn acquire<K:Observed>(io: &mut K, path: &str, custom_flags: i32) -> Result<i32,i32>
+fn acquire<K:Observed>(io: &mut K, path: &[u8], custom_flags: i32) -> Result<i32,i32>
 {
     include!(concat!(env!("NATIVE_GROUP"), "/observe-open.rs"))
 }
 
 #[verus_spec(r =>
-    requires tty_acquired(&before@,old(io),before@.target(),Ok(fd)),
+    requires tty_acquired(&before@,old(io),Ok(fd)),
         old(io).target() == before@.target(), old(io).checks_ub() == before@.checks_ub(),
         old(io).pipe_history() == before@.pipe_history(),
     ensures terminal_scope(&before@,final(io)),

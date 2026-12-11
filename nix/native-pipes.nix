@@ -274,7 +274,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
         -e 's/mode_t mode = 0;/let mut syscall_mode = 0u32;/' \
         -e 's/if ((flags \& O_CREAT) || (flags \& O_TMPFILE) == O_TMPFILE) {/if (flags_u32 \& 0o100) != 0 || (flags_u32 \& tmpfile) == tmpfile {/' \
         -e 's/mode = va_arg(ap, mode_t);/syscall_mode = mode as u32;/' \
-        -e 's/int fd = __sys_open_cp(filename, flags, mode);/let fd = if matches!(abi, Abi::Arm) { io.raw_open_null(arm::__NR_OPENAT, Some(arm::AT_FDCWD), path, flags_u32 | arm::O_LARGEFILE, syscall_mode) } else { io.raw_open_null(x86::__NR_OPEN, None, path, flags_u32 | x86::O_LARGEFILE, syscall_mode) }; proof! { io.descriptor_cut(); }/' \
+        -e 's/int fd = __sys_open_cp(filename, flags, mode);/let fd = if matches!(abi, Abi::Arm) { io.raw_open_device(arm::__NR_OPENAT, Some(arm::AT_FDCWD), path, flags_u32 | arm::O_LARGEFILE, syscall_mode, verus_exec_expr!(Ghost(flags))) } else { io.raw_open_device(x86::__NR_OPEN, None, path, flags_u32 | x86::O_LARGEFILE, syscall_mode, verus_exec_expr!(Ghost(flags))) }; proof! { io.descriptor_cut(); }/' \
         -e 's/if (fd>=0 \&\& (flags \& O_CLOEXEC))/if fd >= 0 \&\& (flags_u32 \& O_CLOEXEC as u32) != 0 {/' \
         -e 's/__syscall(SYS_fcntl, fd, F_SETFD, FD_CLOEXEC);/proof_decl! { let ghost allocated = *io; } repeat_cloexec(io,fd as i32,2,1); proof! { native_commit::retain(old(io),\&allocated,io); } }/'
       echo 'fd }'
@@ -317,8 +317,8 @@ runCommand "rust-spawn-pipe-ownership" { } ''
         -e 's/int mode = 0;/let mut syscall_mode = 0u32;/' \
         -e 's/if (__OPEN_NEEDS_MODE (oflag))/if (flags_u32 \& 0o100) != 0 || (flags_u32 \& tmpfile) == tmpfile/' \
         -e 's/mode = va_arg (arg, int);/syscall_mode = mode as u32;/' \
-        -e 's/return SYSCALL_CANCEL (openat, AT_FDCWD, file, oflag | O_LARGEFILE,/let opcode = if matches!(abi, Abi::Arm) { arm::__NR_OPENAT } else { x86::__NR_OPENAT }; io.raw_open_null(opcode, Some(arm::AT_FDCWD), path, flags_u32,/' \
-        -e 's/mode);/syscall_mode)/'
+        -e 's/return SYSCALL_CANCEL (openat, AT_FDCWD, file, oflag | O_LARGEFILE,/let opcode = if matches!(abi, Abi::Arm) { arm::__NR_OPENAT } else { x86::__NR_OPENAT }; io.raw_open_device(opcode, Some(arm::AT_FDCWD), path, flags_u32,/' \
+        -e 's/mode);/syscall_mode, verus_exec_expr!(Ghost(flags)))/'
       echo '}'
     } > "$out/gnu-open.rs"
     # Both GNU cancellation exits which return use the same unsigned error
@@ -339,10 +339,11 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     #[verus_spec(invariant
         open_interrupted(call,start,io.history()), start == old(io).history(),
         native_commit::retains(old(io),io),
-        call == null_call(io.target(),path@,flags), io.target() == old(io).target(),
-        path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001, mode == 0o666,
-        io.table() == old(io).table(), io.null_device() == old(io).null_device(),
-      io.pipe_history() == old(io).pipe_history(),
+        call == device_call(io.target(),path@,flags), io.target() == old(io).target(),
+        device_request(path@,flags), mode == 0o666,
+        native_commit::unchanged_slots(old(io),io),
+        io.pipe_history() == old(io).pipe_history(), io.null_device() == old(io).null_device(),
+        io.checks_ub() == old(io).checks_ub(),
         decreases io.interruptions_left(call),
     )]
     loop {
@@ -350,10 +351,10 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     echo 'proof_decl! { let ghost prior = *io; }'
     sed -n '250,253p' "$pal" | sed \
       -e 's/cvt(f())/open_once(io, path, flags, mode)/' \
-      -e 's/Err(ref e) if e.is_interrupted() => {}/Err(error) if interrupted(io, \&error) => { proof! { native_commit::retain(old(io),\&prior,io); append_reply(call,start,prior.history(),open_reply::<K>(Err(error))); } }/' \
-      -e 's/other => return other/other => { proof! { native_commit::retain(old(io),\&prior,io); append_reply(call,start,prior.history(),open_reply::<K>(other)); } return other; }/'
+      -e 's/Err(ref e) if e.is_interrupted() => {}/Err(error) if error == EINTR => { proof! { carry_device(old(io),\&prior,io,path@,flags,fd_reply(Err(error))); append_reply(call,start,prior.history(),fd_reply(Err(error))); } }/' \
+      -e 's/other => return other/other => { proof! { carry_device(old(io),\&prior,io,path@,flags,fd_reply(other)); append_reply(call,start,prior.history(),fd_reply(other)); } return other; }/'
     echo '}'
-  } > "$out/null-retry.rs"
+  } > "$out/device-retry.rs"
 
   # The fork child uses the prepared peer descriptors before credentials,
   # group changes and hooks. Lower cvt_r's closure to an explicit source and
@@ -452,7 +453,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     sed -n '/^    fn pid(/,/^    }/p' | sed '1d;$d' | \
     sed 's/Pid::from_child(\&self.handle).as_raw_pid()/pid(\&self.handle)/' > "$out/pid.rs"
 
-  for f in pipe musl-pipe musl-legacy-arm musl-legacy-x86 gnu-pipe stdio setup start spawn-success child close Stdin Stdout Stderr spawn adapter release-child admit pid reserve-stdio release-stdio guard-owner-check guard-ub-check scope-drop child-fd dup-cvt dup-retry remap duplicate gnu-owned-duplicate musl-owned-duplicate null-path null-options null-read null-write null-access null-create null-open null-constants null-retry open-cvt musl-open gnu-open gnu-open-return; do
+  for f in pipe musl-pipe musl-legacy-arm musl-legacy-x86 gnu-pipe stdio setup start spawn-success child close Stdin Stdout Stderr spawn adapter release-child admit pid reserve-stdio release-stdio guard-owner-check guard-ub-check scope-drop child-fd dup-cvt dup-retry remap duplicate gnu-owned-duplicate musl-owned-duplicate null-path null-options null-read null-write null-access null-create null-open null-constants device-retry open-cvt musl-open gnu-open gnu-open-return; do
     test -s "$out/$f.rs"
   done
 ''
