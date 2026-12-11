@@ -783,6 +783,8 @@ fn publish_output<T,K,D,F,S,P,B,C,const MUSL:bool>(
     match prepared {
         Ok(built) => {
             let (report,after,receipt) = run_built_stage(terminal,actor,built,editor,signals,process,target);
+            assert(crate::native_commit::retains(&before_run,&after));
+            assert(completed_release(built,editor,target,report,&after,receipt@));
             (report,after,Ghost((before_run,result,Some(receipt@))))
         },
         Err((report,rejected)) => {
@@ -792,6 +794,7 @@ fn publish_output<T,K,D,F,S,P,B,C,const MUSL:bool>(
                 after.drop_unused_builder(unused);
                 proof { crate::native_commit::retain(&before_run,&after_editor,&after); }
             }
+            assert(crate::native_commit::retains(&before_run,&after));
             (report,after,Ghost((before_run,result,None)))
         },
     }
