@@ -3167,17 +3167,28 @@ primitive effects remain premises. [Pinned command](../proof/command_runtime.rs)
 
 ### Direct output, whole-file rewrites and byte grammars
 
-The public producer adapters pass the original command, scratch owner and
-callback to the checked `run_then` protocol. `edit_output` observes the
-pinned Rust command's configured cwd and preserves the exact joined bytes
-at both preflight and error projection. A failed preflight prevents launch.
-`supervise` uses the same protocol with the tool's arguments, no scratch
-owner and a successful empty completion. The adapter checks the actual
-returning `FnOnce` call and the explicit Rust drop sites. Destructor behavior,
-the caller's callback effects and stability of cwd and path bindings
-remain part of the operating contract. Ignoring the configured cwd fails
-the public postcondition.
-[Producer composition](../proof/public_producer.rs) · [Pinned source](../nix/public-producer.nix)
+The source-linked native `run_then` projection uses the actual runner's
+selected tool name and borrowed scratch lease, the same owned command at
+launch and retirement, and the existing completion law. On any returning
+launch failure the diagnostic uses the original error and the program from
+the live command, before command cleanup. The same report determines whether
+to discard or call the original callback and how to project the final status.
+An exited result retains the exact terminal word from the owned child's
+wait. Kani executes the production runner with a hook-owned drop observer.
+Changing the diagnostic to act on setup failure fails both its omission and
+forbidden-emission assertions. The theorem assumes returning logical stderr
+attempts, the native launch contracts, and the completion and exit ports.
+Physical stderr formatting and delivery, caller destructor and callback
+effects, and their possible nonreturn remain explicit boundaries.
+[Producer composition](../proof/public_producer.rs) · [Pinned source](../nix/public-producer.nix) · [Native retirement](../proof/native_parent.rs) · [Kani observer](../proof/producer_runner.rs)
+
+`edit_output` observes the pinned Rust command's configured cwd and preserves
+the exact joined bytes at preflight and error projection. A failed preflight
+prevents launch. `supervise` uses the same protocol with the tool's arguments,
+no scratch owner and a successful empty completion. The adapter checks the
+returning `FnOnce` call and explicit Rust drop sites. It relies on stability
+of cwd and path bindings. Ignoring the configured cwd fails the public
+postcondition. [Producer composition](../proof/public_producer.rs)
 
 26. **Direct-output failure and cleanup.** The expected path uses the command's
     cwd for a nonempty relative name. Preflight records the original version.

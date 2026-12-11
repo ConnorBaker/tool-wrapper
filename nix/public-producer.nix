@@ -21,6 +21,31 @@ runCommand "linux-public-producer" { } ''
     echo '}'
   } > "$out/run-then.rs"
 
+  producer=${../src/process/producer.rs}
+  awk '/^impl producer::Runner for &Tool [{]$/,/^}$/' "$process" > "$TMPDIR/runner"
+  test "$(awk '/^    pub fn name[(]/,/^    }/' "$process" | sed '1d;$d')" = '        &self.name'
+  {
+    echo '{'
+    method '^    fn supervise[(]' '^    }' "$TMPDIR/runner" |
+      sed -e 's/Tool::run_command_report(/(/' \
+        -e 's/scratch.as_ref().and_then(ScratchDirectory::lease)/match scratch { Some(value) => value.lease(), None => None }/' \
+        -e 's/Some(self.name())/Some(name)/'
+    echo '}'
+  } > "$out/supervisor-inputs.rs"
+  {
+    echo '{'
+    method '^pub[(]super[)] fn run<' '^}' "$producer" |
+      sed -e 's/let report = io.supervise(command, \&scratch, true);/let (report,release,after) = native_supervise(pipes, name, command, \&scratch, true, signals, process, diagnostic, arch, libc);/' \
+        -e 's/^    finish(effects, exit, report, scratch, callback)$/    (producer::finish(resources, exit, report, scratch, callback),after,verus_exec_expr!(Ghost((report,release@))))/'
+    echo '}'
+  } > "$out/native-run.rs"
+  sed -e 's/let tool = runner;/let tool = name;/' \
+    -e 's/producer::run(/native_run(pipes, signals, process, diagnostic, arch, libc,/' \
+    "$out/run-then.rs" > "$out/native-run-then.rs"
+  for fragment in supervisor-inputs native-run native-run-then; do
+    test "$(wc -l < "$out/$fragment.rs")" -gt 3
+  done
+
   {
     echo '{'
     method '^    pub fn edit_output[(]' '^    }' "$process" |

@@ -393,4 +393,4 @@ verus! {
 mod acquisition;
 
 #[path = "scratch_public.rs"]
-mod public;
+pub(super) mod public;

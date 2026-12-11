@@ -207,18 +207,44 @@ def supervised_parent(mir, abort):
     retired = scope.call(rf"^drop\({guard[1]}\)")
     assert re.search(RETURN, call)[1] == retired, (scope.name, call)
 
-    # Both callers own the Command. A panic must cross the borrowed driver's
-    # cleanup before entering either caller's Command cleanup.
+    # Both callers transfer the original command to the same owner. An
+    # escaping panic during supervision crosses the guard before the command.
     for signature, command in (
         (r"::run_command\(_1: Command,", "_1"),
         (r"::supervise\(_1: &mut &Tool, _2: Command,", "_2"),
     ):
-        owner = Body(mir, signature)
-        supervise = owner.call(r"Tool::supervise_command\(")
-        call = owner.blocks[supervise][1][-1]
-        ref = re.search(r"\(copy (_\d+),", call)[1]
-        assert f"{ref} = &mut {command};" in owner.blocks["bb0"][1], (owner.name, call)
-        owner.check_unwind(supervise, abort, (command,))
+        caller = Body(mir, signature)
+        handoff = caller.call(r"Tool::run_command_report\(")
+        argument = re.search(r"Tool::run_command_report\((?:copy|move) (_\d+),", caller.blocks[handoff][1][-1])[1]
+        assert argument == command or f"{argument} = move {command};" in caller.blocks["bb0"][1]
+        caller.check_unwind(handoff, abort, ())
+
+    owner = Body(mir, r"::run_command_report\(_1: Command,")
+    supervise_call = "Tool::supervise_command("
+    diagnostic_call = "launch_failed("
+    program_call = "Command::get_program("
+    release_call = "std::mem::drop::<Command>("
+    supervise = owner.call(re.escape(supervise_call))
+    call = owner.blocks[supervise][1][-1]
+    report, ref = re.search(r"(_\d+) = Tool::supervise_command\(copy (_\d+),", call).groups()
+    assert f"{ref} = &mut _1;" in owner.blocks[supervise][1], (owner.name, call)
+    owner.check_unwind(supervise, abort, ("_1",))
+
+    program = owner.call(re.escape(program_call))
+    _, (*statements, call) = owner.blocks[program]
+    copied = re.search(r"Command::get_program\((?:copy|move) (_\d+)\)", call)[1]
+    assert f"{copied} = &_1;" in statements, (owner.name, call)
+    diagnostic = owner.call(re.escape(diagnostic_call))
+    for target in (program, diagnostic):
+        owner.check_unwind(target, abort, (report, "_1"), before=(supervise_call,), forbidden=(release_call,))
+    assert list(owner.at(diagnostic, before=(supervise_call, program_call), forbidden=(release_call,)))
+
+    released = owner.call(re.escape(release_call))
+    _, (*statements, call) = owner.blocks[released]
+    moved = re.search(r"std::mem::drop::<Command>\((?:copy|move) (_\d+)\)", call)[1]
+    assert moved == "_1" or f"{moved} = move _1;" in statements
+    owner.check_unwind(released, abort, (report,), before=(supervise_call,))
+    assert list(owner.at(owner.call(r"^return;$"), before=(release_call,)))
 
     driver = Body(mir, r"^launch::run\(_1: &mut P,")
     protect = "<P as Parent>::protect(copy _1,"

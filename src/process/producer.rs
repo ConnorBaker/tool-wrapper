@@ -1,7 +1,7 @@
 //! Build a command for a prepared output and gate its editor on the producer's exact wait status.
 
 use super::child::{Outcome, WaitStatus};
-use super::completion::{self, Completion, ExitIo, LaunchDiagnostic, Resources};
+use super::completion::{self, Completion, ExitIo, Resources};
 use super::entry::LAUNCH_FAILED;
 use super::launch::{CommandResult, Report};
 #[cfg(verus_keep_ghost)]
@@ -33,10 +33,9 @@ proof_trait! {
         type Command;
         type Error;
         type Scratch;
-        type Diagnostic: LaunchDiagnostic<Error=Self::Error>;
-        fn supervise(&mut self, command: Self::Command, scratch: &Self::Scratch) -> (r: (Self::Diagnostic, RunResult<Self::Error>)) {
+        fn supervise(&mut self, command: Self::Command, scratch: &Self::Scratch, diagnose_launch: bool) -> (r: RunResult<Self::Error>) {
             requires old(self).run() is None,
-            ensures final(self).run() == Some((command, *scratch, r.1)),
+            ensures final(self).run() == Some((command, *scratch, r)),
         }
     }
 }
@@ -71,17 +70,7 @@ pub(crate) fn gate<R: Runner, G: Resources<C, Scratch = R::Scratch, Error = R::E
     callback: C,
     diagnose_launch: bool,
 ) -> GateResult<C, R::Error, G::Discarded> {
-    let report = {
-        let (mut diagnostic, report) = io.supervise(command, &scratch);
-        proof_decl! { let ghost reports = diagnostic.reports(); }
-        if let (true, CommandResult::LaunchFailed(error)) = (diagnose_launch, &report.outcome) {
-            diagnostic.report(error);
-        }
-        proof! { assert(diagnostic.reports() == match report.outcome {
-            CommandResult::LaunchFailed(e) if diagnose_launch => reports.push(e), _ => reports,
-        }); }
-        report
-    };
+    let report = io.supervise(command, &scratch, diagnose_launch);
     finish_gate(effects, report, scratch, callback)
 }
 
@@ -134,7 +123,22 @@ pub(super) fn run<
     scratch: R::Scratch,
     callback: C,
 ) -> Result<i32, R::Error> {
-    match gate(io, effects, command, scratch, callback, true) {
+    let report = io.supervise(command, &scratch, true);
+    finish(effects, exit, report, scratch, callback)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(effects).state() is Pending, old(exit).phase() is Ready,
+    ensures completion::completed(report.result(),final(effects).state(),callback,final(exit).phase(),r),
+))]
+pub(super) fn finish<G: Completion<C, Error = E>, I: ExitIo, C, E>(
+    effects: &mut G,
+    exit: &mut I,
+    report: RunResult<E>,
+    scratch: G::Scratch,
+    callback: C,
+) -> Result<i32, E> {
+    match finish_gate(effects, report, scratch, callback) {
         Ok(callback) => {
             proof! { assert(WaitStatus(0).cause() == super::child::Termination::Code(0)) by(compute_only); }
             effects.complete(callback)?;

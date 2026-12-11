@@ -1717,9 +1717,26 @@ Writer failure can leave a diagnostic prefix. Any other child result uses
 the exact wait word for the separate exit protocol. This projection is used
 after the caller obtains the complete report and releases its resources.
 
-`run_then` passes the original command, optional scratch owner and completion
-callback to supervision and completion. `edit_output` snapshots the command's
-configured working directory before passing the command to the producer. It
+`run_then` supervises the given command with the optional lease borrowed
+from its scratch owner. A launch failure attempts one diagnostic with the
+logical tool name, the program from that still-owned command and the original
+launch error. The diagnostic precedes command destruction, even when parent
+signal restoration also fails. Other outcomes make no launch diagnostic.
+`run_command` shares the supervision and destruction path with diagnostics
+disabled. The source-linked refinement covers returning diagnostic attempts.
+Stderr conversion, delivery and partial writes depend on the writer.
+
+The command retires before either the scratch owner or the callback is
+consumed. Setup and supervision errors discard the callback before releasing
+scratch. A restoration error after an exact zero wait word has the same
+order. Other declines release scratch before discarding the callback and
+projecting the report. Exact zero with successful restoration releases
+scratch before invoking the callback once, and returns the callback's error
+or zero. This order permits the caller's destructor and callback to observe
+which prior resources have been released. [Public producer refinement](../proof/public_producer.rs)
+
+`edit_output` snapshots the command's configured working directory before
+passing the command to the producer. It
 prefixes a nonempty relative output with that directory and retains every
 component byte. An empty path, an absolute path or a command without a
 configured directory keeps the original spelling. That same path labels an

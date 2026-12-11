@@ -97,7 +97,7 @@ runCommand "rust-linux-exec-tail" { } ''
   grep -Fxq '        self.iter.next().map(|&p| unsafe { CStr::from_ptr(p) })' "$reader"
   reader=sys/process/unix/common.rs
   block '258,262p' | sed 's/self.args.iter()/self.line.args.words().iter()/;s/CommandArgs { iter }/iter/' > "$out/argument_iter.rs"
-  sed -n '/^    pub fn get_program(&self) -> &OsStr {$/,/^    }$/p' "$reader" | sed '1d;$d;s/OsStr::from_bytes(self.program.as_bytes())/self.line.program.as_slice()/' > "$out/program_word.rs"
+  sed -n '/^    pub fn get_program(&self) -> &OsStr {$/,/^    }$/p' "$reader" | sed '1d;$d;s/OsStr::from_bytes(self.program.as_bytes())/self.line.get_program_cstr()/' > "$out/program_word.rs"
   sed -n '/^    pub fn get_program_cstr(/,/^    }$/p' "$reader" | sed '1d;$d;s/\&self.program/self.program.as_slice()/' > "$out/exec-program.rs"
   sed -n '/^    pub fn get_argv(/,/^    }$/p' "$reader" | sed '1d;$d' > "$out/exec-argv.rs"
   grep -Fxq '        self.iter.next().map(|cs| OsStr::from_bytes(cs.to_bytes()))' "$reader"

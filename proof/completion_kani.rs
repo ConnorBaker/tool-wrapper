@@ -36,27 +36,25 @@ impl Drop for OnDrop<'_> {
     }
 }
 
-impl completion::LaunchDiagnostic for OnDrop<'_> {
-    type Error = u8;
-    fn report(&mut self, error: &u8) {
-        (self.0)(Event::LaunchError(*error));
-    }
-}
-
 struct ObservedRun(Option<RunReport<u8>>);
 
 impl<'a> producer::Runner for &'a mut ObservedRun {
     type Command = OnDrop<'a>;
     type Error = u8;
     type Scratch = OnDrop<'a>;
-    type Diagnostic = OnDrop<'a>;
 
     fn supervise(
         &mut self,
         command: Self::Command,
         _scratch: &Self::Scratch,
-    ) -> (Self::Diagnostic, producer::RunResult<u8>) {
-        (command, self.0.take().unwrap())
+        diagnose_launch: bool,
+    ) -> producer::RunResult<u8> {
+        let report = self.0.take().unwrap();
+        if let (true, CommandResult::LaunchFailed(error)) = (diagnose_launch, &report.outcome) {
+            (command.0)(Event::LaunchError(*error));
+        }
+        drop(command);
+        report
     }
 }
 

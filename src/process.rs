@@ -251,8 +251,21 @@ impl Tool {
     /// error the wrapper probes the child, sends SIGKILL if still owned, and
     /// waits after success or ESRCH. ECHILD ends cleanup immediately.
     #[must_use]
-    pub fn run_command(mut command: Command, lease: Option<&File>) -> RunReport {
-        Self::supervise_command(&mut command, lease)
+    pub fn run_command(command: Command, lease: Option<&File>) -> RunReport {
+        Self::run_command_report(command, lease, None)
+    }
+
+    fn run_command_report(
+        mut command: Command,
+        lease: Option<&File>,
+        diagnostic_name: Option<&OsStr>,
+    ) -> RunReport {
+        let report = Self::supervise_command(&mut command, lease);
+        if let (Some(name), RunOutcome::LaunchFailed(error)) = (diagnostic_name, &report.outcome) {
+            launch_failed(name, command.get_program(), error);
+        }
+        drop(command);
+        report
     }
 
     fn supervise_command(command: &mut Command, lease: Option<&File>) -> launch::Report<io::Error> {
@@ -352,41 +365,26 @@ impl<O, B: FnOnce(&O) -> io::Result<Command>> producer::Builder<O> for B {
     }
 }
 
-impl<'a> producer::Runner for &'a Tool {
+impl producer::Runner for &Tool {
     type Command = Command;
     type Error = io::Error;
     type Scratch = Option<ScratchDirectory>;
-    type Diagnostic = LaunchDiagnostic<'a>;
 
     fn supervise(
         &mut self,
-        mut command: Command,
+        command: Command,
         scratch: &Self::Scratch,
-    ) -> (Self::Diagnostic, producer::RunResult<io::Error>) {
-        let outcome = Tool::supervise_command(
-            &mut command,
+        diagnose_launch: bool,
+    ) -> RunReport {
+        Tool::run_command_report(
+            command,
             scratch.as_ref().and_then(ScratchDirectory::lease),
-        );
-        (
-            LaunchDiagnostic {
-                tool: self,
-                command,
+            if diagnose_launch {
+                Some(self.name())
+            } else {
+                None
             },
-            outcome,
         )
-    }
-}
-
-pub(crate) struct LaunchDiagnostic<'a> {
-    tool: &'a Tool,
-    command: Command,
-}
-
-impl completion::LaunchDiagnostic for LaunchDiagnostic<'_> {
-    type Error = io::Error;
-
-    fn report(&mut self, error: &io::Error) {
-        launch_failed(self.tool.name(), self.command.get_program(), error);
     }
 }
 

@@ -6,13 +6,17 @@ use super::{
 };
 use crate::files::inheritance::HookTarget;
 use producer::Runner;
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, Ordering::Relaxed};
 
+static RETIRED: AtomicU8 = AtomicU8::new(0);
+static DIAGNOSTIC: AtomicU8 = AtomicU8::new(0);
 static CALLS: AtomicU8 = AtomicU8::new(0);
 static TAG: AtomicU8 = AtomicU8::new(0);
 static RESTORATION: AtomicU8 = AtomicU8::new(0);
@@ -183,11 +187,56 @@ impl Observe for LinuxLaunch {
     }
 }
 
+struct Retirement;
+
+impl Drop for Retirement {
+    fn drop(&mut self) {
+        assert_eq!(CALLS.load(Relaxed), 1);
+        assert_eq!(RETIRED.fetch_add(1, Relaxed), 0);
+    }
+}
+
+fn observe_diagnostic(name: &OsStr, program: &OsStr, error: &io::Error) {
+    assert_eq!(CALLS.load(Relaxed), 1);
+    assert_eq!(RETIRED.load(Relaxed), 0);
+    assert_eq!(DIAGNOSTIC.fetch_add(1, Relaxed), 0);
+    assert_eq!(TAG.load(Relaxed), 1);
+    assert_eq!(name.as_encoded_bytes(), b"tool");
+    assert_eq!(program.as_encoded_bytes(), b"x");
+    assert_eq!(error_word(error), WORD.load(Relaxed));
+}
+
+// Kani does not lower the pinned core runtime strlen call. The borrowed
+// bytes are exactly the initialized prefix before the CStr terminator.
+unsafe fn c_str_borrow<'a>(value: *const std::ffi::c_char) -> &'a CStr {
+    let pointer = value.cast::<u8>();
+    let mut length = 0;
+    // SAFETY: the CStr invariant supplies readable bytes through its first NUL.
+    unsafe {
+        while *pointer.add(length) != 0 {
+            length += 1;
+        }
+        CStr::from_bytes_with_nul_unchecked(std::slice::from_raw_parts(pointer, length + 1))
+    }
+}
+
+unsafe fn c_str_owner(value: *mut std::ffi::c_char) -> CString {
+    // SAFETY: from_raw consumes the matching CString allocation. Its length
+    // was unchanged while raw and includes exactly one terminating NUL.
+    unsafe {
+        let size = c_str_borrow(value).to_bytes_with_nul().len();
+        CString::from_vec_with_nul_unchecked(Vec::from_raw_parts(value.cast(), size, size))
+    }
+}
+
 #[kani::proof]
 #[kani::unwind(5)]
 #[kani::stub(launch::run, launch_model)]
 #[kani::stub(rustix::process::getpid, parent_id)]
 #[kani::stub(super::watched_signals, watched)]
+#[kani::stub(super::launch_failed, observe_diagnostic)]
+#[kani::stub(CStr::from_ptr, c_str_borrow)]
+#[kani::stub(CString::from_raw, c_str_owner)]
 fn native_producer_returns_launch_result() {
     let word: i32 = kani::any();
     let tag: u8 = kani::any_where(|tag| *tag <= 3);
@@ -221,10 +270,10 @@ fn native_producer_returns_launch_result() {
         // SAFETY: the environment supplies one already-open descriptor for the lease.
         crate::scratch::runner_scratch(unsafe { File::from_raw_fd(fd) })
     });
-    // The oracle inspects the owners at handoff to completion, before their destruction.
+    // The caller still owns the scratch lease when the command is retired.
     let scratch = std::mem::ManuallyDrop::new(scratch);
     let tool = Tool {
-        name: Default::default(),
+        name: "tool".into(),
         args: vec![],
         launcher_options: vec![],
         argv0: Default::default(),
@@ -235,11 +284,19 @@ fn native_producer_returns_launch_result() {
     let mut command = Command::new("x");
     command.current_dir("x");
     DIR.store(directory(&command), Relaxed);
-    let (diagnostic, result) = Runner::supervise(&mut &tool, command, &scratch);
+    let retirement = Retirement;
+    // SAFETY: the model never invokes this caller hook.
+    unsafe {
+        command.pre_exec(move || {
+            std::hint::black_box(&retirement);
+            Ok(())
+        });
+    }
+    let diagnose = kani::any::<bool>();
+    let result = Runner::supervise(&mut &tool, command, &scratch, diagnose);
     assert_eq!(CALLS.load(Relaxed), 1);
-    assert!(std::ptr::eq(diagnostic.tool, &tool));
-    assert_eq!(directory(&diagnostic.command), DIR.load(Relaxed));
-    std::mem::forget(diagnostic);
+    assert_eq!(RETIRED.load(Relaxed), 1);
+    assert_eq!(DIAGNOSTIC.load(Relaxed), u8::from(diagnose && tag == 1));
     // Observe the public handoff before the caller drops its arbitrary error payloads.
     let result = std::mem::ManuallyDrop::new(result);
     let (cleanup_result, stop) = match &result.outcome {

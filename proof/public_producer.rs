@@ -7,6 +7,16 @@ use crate::producer::{self, RunResult, Runner};
 use crate::unix_path;
 use vstd::prelude::*;
 
+#[cfg(pinned_response)]
+use crate::{
+    child::Outcome, command_drop, inheritance::{self as files, HookTarget}, launch::{self, Stage},
+    native_child, native_commit,
+    native_delivery::{self as delivery, Architecture, Libc, ProcessId},
+    native_pipes::native_parent::{self, ForkTimeline, LaunchWriter, ParentRelease},
+    native_pipes::{Command as NativeCommand, Lease, retire_configured_stdio},
+    native_signals, native_wait::Error, scratch_lease::public::ScratchDirectory, signals::{self, SignalIo},
+};
+
 verus! {
 
     fn complete<E,C: FnOnce() -> Result<(),E>>(callback: C) -> (result: Result<(),E>)
@@ -24,6 +34,109 @@ verus! {
             && completion::completed(report.result(),final(resources).state(),complete,final(exit).phase(),result),
     {
         include!(concat!(env!("PUBLIC_PRODUCER"), "/run-then.rs"))
+    }
+
+    #[cfg(pinned_response)]
+    type Scratch = Option<ScratchDirectory<Lease>>;
+
+    #[cfg(pinned_response)]
+    type Signals<S,const MUSL:bool> = native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>;
+
+    #[cfg(pinned_response)]
+    type NativeRun<K,S> = (Result<i32,Error>,K,Ghost<(RunResult<Error>,ParentRelease<S,K>)>);
+
+    #[cfg(pinned_response)]
+    spec fn selected_lease(scratch:Scratch) -> Option<Lease> {
+        match scratch { Some(dir) => dir.held_lease(), None => None }
+    }
+
+    #[cfg(pinned_response)]
+    spec fn supervised<K:ForkTimeline,S:signals::SignalIo<Mask=crate::native_delivery::Mask,Error=Error>>(
+        before:&K, command:NativeCommand, scratch:Scratch, name:Option<&[u8]>,
+        report:RunResult<Error>, release:ParentRelease<S,K>, after:&K,
+    ) -> bool {
+        &&& launch::reported(release.stage,delivery::watched_mask(),Error::ImplicitPipes,report)
+        &&& launch::signal_reported(release.stage,&release.restored,report)
+        &&& release.command.identity@ == command.identity@
+        &&& release.diagnostic == native_parent::launch_message(name,release.command.line.program(),report)
+        &&& release.stage matches Stage::Spawned(admission,_,_) ==> (
+            release.inherited() matches Some((owner,table)) && owner == (admission.handle,admission.pid)
+            && files::captured_bindings(release.command.captures(),table)
+            && match selected_lease(scratch) {
+                Some(lease) => files::lease_capture(lease,command.captures(),release.command.captures()),
+                None => release.command.captures() == command.captures(),
+            })
+        &&& command_drop::complete(release.command.hooks@,release.callbacks.0,release.retiring.table(),release.callbacks.1)
+        &&& after.table() == retire_configured_stdio(release.callbacks.1,&release.command)
+        &&& native_commit::retains(before,&release.retiring)
+        &&& native_commit::retains(&release.retiring,after)
+    }
+
+    #[cfg(pinned_response)]
+    fn native_supervise<K,S,P,D,const MUSL:bool>(
+        pipes:K, name:&[u8], command:NativeCommand, scratch:&Scratch, diagnose_launch:bool,
+        signals:&mut Signals<S,MUSL>, process:&mut P, diagnostic:&mut D, arch:Architecture, libc:Libc,
+    ) -> (r:(RunResult<Error>,Ghost<ParentRelease<Signals<S,MUSL>,K>>,K))
+        where K:ForkTimeline<Child=S>+command_drop::Runtime, S:native_child::Kernel, P:ProcessId, D:LaunchWriter<K>,
+        requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+            files::captured_bindings(command.captures(),pipes.table()),
+            diagnose_launch ==> old(diagnostic).enabled(),
+        ensures supervised(&pipes,command,*scratch,if diagnose_launch { Some(name) } else { None },r.0,r.1@,&r.2),
+            final(diagnostic).attempts() == match r.1@.diagnostic {
+                Some(attempt) => old(diagnostic).attempts().push(attempt),
+                None => old(diagnostic).attempts(),
+            },
+    {
+        let (command,lease,diagnostic_name) = include!(concat!(env!("PUBLIC_PRODUCER"),"/supervisor-inputs.rs"));
+        native_parent::run_command(pipes,command,lease,signals,process,arch,libc,diagnostic,diagnostic_name)
+    }
+
+    #[cfg(pinned_response)]
+    pub(crate) closed spec fn settled<K:ForkTimeline,S:signals::SignalIo<Mask=crate::native_delivery::Mask,Error=Error>,C>(
+        before:&K, command:NativeCommand, scratch:Scratch, name:&[u8], callback:C,
+        state:completion::CompletionState<C,Error>, phase:completion::ExitPhase, r:NativeRun<K,S>,
+    ) -> bool {
+        let (report,release) = r.2@;
+        &&& supervised(before,command,scratch,Some(name),report,release,&r.1)
+        &&& completion::completed(report.result(),state,callback,phase,r.0)
+        &&& report.result() matches Ok(Outcome::Exited(status))
+            ==> crate::reaped_status(release.stage,report,status)
+    }
+
+    #[cfg(pinned_response)]
+    fn native_run<K,S,P,D,G,I,C,const MUSL:bool>(
+        pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, diagnostic:&mut D, arch:Architecture, libc:Libc,
+        name:&[u8], resources:&mut G, exit:&mut I, command:NativeCommand, scratch:Scratch, callback:C,
+    ) -> (r:NativeRun<K,Signals<S,MUSL>>)
+        where K:ForkTimeline<Child=S>+command_drop::Runtime, S:native_child::Kernel, P:ProcessId, D:LaunchWriter<K>,
+            G:Completion<C,Scratch=Scratch,Error=Error>, I:ExitIo,
+        requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+            files::captured_bindings(command.captures(),pipes.table()), old(diagnostic).enabled(),
+            old(resources).state() is Pending, old(exit).phase() is Ready,
+        ensures settled(&pipes, command, scratch, name, callback, final(resources).state(),final(exit).phase(),r),
+            final(diagnostic).attempts() == match r.2@.1.diagnostic {
+                Some(attempt) => old(diagnostic).attempts().push(attempt), None => old(diagnostic).attempts(),
+            },
+    {
+        include!(concat!(env!("PUBLIC_PRODUCER"),"/native-run.rs"))
+    }
+
+    #[cfg(pinned_response)]
+    pub(crate) fn native_run_then<K,S,P,D,G,I,C,const MUSL:bool>(
+        pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, diagnostic:&mut D, arch:Architecture, libc:Libc,
+        name:&[u8], resources:&mut G, exit:&mut I, command:NativeCommand, scratch:Scratch, complete:C,
+    ) -> (r:NativeRun<K,Signals<S,MUSL>>)
+        where K:ForkTimeline<Child=S>+command_drop::Runtime, S:native_child::Kernel, P:ProcessId, D:LaunchWriter<K>,
+            G:Completion<C,Scratch=Scratch,Error=Error>, I:ExitIo,
+        requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+            files::captured_bindings(command.captures(),pipes.table()), old(diagnostic).enabled(),
+            old(resources).state() is Pending, old(exit).phase() is Ready,
+        ensures settled(&pipes, command, scratch, name, complete, final(resources).state(),final(exit).phase(),r),
+            final(diagnostic).attempts() == match r.2@.1.diagnostic {
+                Some(attempt) => old(diagnostic).attempts().push(attempt), None => old(diagnostic).attempts(),
+            },
+    {
+        include!(concat!(env!("PUBLIC_PRODUCER"),"/native-run-then.rs"))
     }
 
     trait Command {

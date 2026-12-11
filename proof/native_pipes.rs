@@ -194,6 +194,12 @@ impl Command {
         match &self.cwd { Some(path) => Some(path@), None => None }
     }
 
+    pub(super) fn program_word(&self) -> (name: &[u8])
+        ensures name@ == self.line.program(),
+    {
+        include!(concat!(env!("RUST_EXEC_TAIL"), "/program_word.rs"))
+    }
+
     pub(super) fn get_cwd(&self) -> (r: Option<&[u8]>)
         ensures self.cwd_bytes() == match r { Some(path) => Some(path@), None => None },
     {

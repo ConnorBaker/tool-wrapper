@@ -651,11 +651,54 @@ impl<K: ForkTimeline> Duplicate for Guarded<K> {
 }
 
 #[cfg(pinned_response)]
+pub(crate) type ProgramDiagnostic = (Seq<u8>,Seq<u8>,Error);
+
+#[cfg(pinned_response)]
+pub(crate) open spec fn launch_message(
+    name:Option<&[u8]>, program:Seq<u8>, report:Report<Error>,
+) -> Option<ProgramDiagnostic> {
+    match (name,report.outcome) {
+        (Some(name),launch::CommandResult::LaunchFailed(error)) => Some((name@,program,error)),
+        _ => None,
+    }
+}
+
+#[cfg(pinned_response)]
+pub(crate) trait LaunchWriter<K:ForkTimeline> {
+    spec fn enabled(&self) -> bool;
+    spec fn attempts(&self) -> Seq<ProgramDiagnostic>;
+
+    // Returning stderr attempts retain the physical launch and descriptor
+    // samples. Formatting and partial delivery remain at the writer boundary.
+    fn write(&mut self, actor:&mut K, name:&[u8], program:&[u8], error:&Error)
+        requires old(self).enabled(),
+        ensures final(self).attempts() == old(self).attempts().push((name@,program@,*error)),
+            final(actor).table() == old(actor).table(),
+            final(actor).pipe_history() == old(actor).pipe_history(),
+            final(actor).trace() == old(actor).trace(),
+            crate::native_commit::unchanged_history(old(actor),final(actor));
+}
+
+#[cfg(pinned_response)]
+struct Silent;
+
+#[cfg(pinned_response)]
+impl<K:ForkTimeline> LaunchWriter<K> for Silent {
+    closed spec fn enabled(&self) -> bool { false }
+    closed spec fn attempts(&self) -> Seq<ProgramDiagnostic> { Seq::empty() }
+
+    fn write(&mut self, actor:&mut K, name:&[u8], program:&[u8], error:&Error) {
+        unreachable!()
+    }
+}
+
+#[cfg(pinned_response)]
 pub(crate) struct ParentRelease<S,K> {
     pub(crate) command: Command,
     pub(crate) stage: Stage<Mask,Error>,
     pub(crate) restored: S,
     pub(crate) retiring: K,
+    pub(crate) diagnostic: Option<ProgramDiagnostic>,
     pub(crate) callbacks: (Seq<command_drop::Receipt>,DescriptorTable),
 }
 
@@ -667,14 +710,16 @@ impl<S,K: ForkTimeline> ParentRelease<S,K> {
 }
 
 #[cfg(pinned_response)]
-pub(crate) fn run_command<K,S,P,const MUSL:bool>(
+pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
     pipes: K, command: Command, lease: Option<&Lease>,
     signals: &mut native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>, process: &mut P, arch: Architecture, libc: Libc,
+    diagnostic: &mut D, diagnostic_name: Option<&[u8]>,
 ) -> (r: (Report<Error>,Ghost<ParentRelease<Restored<S,MUSL>,K>>,K))
     where K: ForkTimeline<Child=S> + command_drop::Runtime,
         S: native_child::Kernel,
-        P: ProcessId,
-    requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+        P: ProcessId, D:LaunchWriter<K>,
+    requires diagnostic_name is Some ==> old(diagnostic).enabled(),
+        old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         files::captured_bindings(command.captures(),pipes.table()),
     ensures launch::reported(r.1@.stage,delivery::watched_mask(),Error::ImplicitPipes,r.0),
         launch::signal_reported(r.1@.stage,&r.1@.restored,r.0),
@@ -696,6 +741,11 @@ pub(crate) fn run_command<K,S,P,const MUSL:bool>(
                 },
                 None => command.captures() == r.1@.command.captures(),
             }),
+        r.1@.diagnostic == launch_message(diagnostic_name,r.1@.command.line.program(),r.0),
+        final(diagnostic).attempts() == match r.1@.diagnostic {
+            Some(attempt) => old(diagnostic).attempts().push(attempt),
+            None => old(diagnostic).attempts(),
+        },
         command_drop::complete(r.1@.command.hooks@,r.1@.callbacks.0,r.1@.retiring.table(),r.1@.callbacks.1),
         r.2.table() == retire_configured_stdio(r.1@.callbacks.1,&r.1@.command),
         crate::native_commit::retains(&pipes,&r.1@.retiring),
@@ -711,13 +761,16 @@ pub(crate) fn run_command<K,S,P,const MUSL:bool>(
     let ghost restored = *signals;
     let ghost stage = parent.stage@;
     let ghost owned = command;
-    let ghost retiring = parent.pipes.kernel;
+    let mut actor = parent.pipes.kernel;
+    let ghost supervised = actor;
     proof {
         assert(launch::reported(stage,delivery::watched_mask(),Error::ImplicitPipes,report));
         assert(launch::signal_reported(stage,&restored,report));
     }
-    let (after,callbacks) = command_drop::release(parent.pipes.kernel,command);
-    let receipt = Ghost(ParentRelease { command:owned, stage, restored, retiring, callbacks:callbacks@ });
+    let (report,retiring,after,callbacks) = include!(concat!(env!("NATIVE_DELIVERY"),"/report-retire.rs"));
+    proof { crate::native_commit::retain(&pipes,&supervised,&retiring@); }
+    let receipt = Ghost(ParentRelease { command:owned, stage, restored, retiring:retiring@,
+        diagnostic:launch_message(diagnostic_name,owned.line.program(),report), callbacks:callbacks@ });
     (report,receipt,after)
 }
 
@@ -807,7 +860,7 @@ fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
     let arch = match target.architecture() { Abi::Arm => Architecture::Aarch64, Abi::X86 => Architecture::X86_64 };
     let libc = match target { Target::Gnu(_) => Libc::Gnu, Target::Musl(_) => Libc::Musl };
     let ghost before = actor;
-    let (report,receipt,actor) = run_command(actor,command,lease,signals,process,arch,libc);
+    let (report,receipt,actor) = run_command(actor,command,lease,signals,process,arch,libc,&mut Silent,None);
     proof { crate::native_commit::retain(&before,&receipt@.retiring,&actor); }
     (report,(reserved,editor,Native::new(actor,target)),receipt)
 }

@@ -67,8 +67,24 @@ runCommand "linux-native-delivery" { } ''
     awk -v start="$start" '$0 ~ start,/^    }/' "$app" | sed '1d;$d' | sed "$@"
     echo '}'
   }
-  body '^    pub fn run_command[(]' \
-    's/Self::supervise_command(/let report = supervise_command(parent, /;s/lease)/lease, signals, kernel, arch, libc); (report,command)/' > "$out/run-command.rs"
+  test "$(awk '/^    pub fn run_command[(]/,/^    }/' "$app" | sed '1d;$d')" = \
+    '        Self::run_command_report(command, lease, None)'
+  awk '/^    fn run_command_report[(]/,/^    }$/' "$app" |
+    sed '1,/ -> RunReport {$/d;$d' > "$TMPDIR/report-command"
+  head -n 1 "$TMPDIR/report-command" |
+    sed 's/Self::supervise_command(/supervise_command(parent, /;s/lease);/lease, signals, kernel, arch, libc); (report,command)/' |
+    { echo '{'; cat; echo '}'; } > "$out/run-command.rs"
+  {
+    echo '{'
+    tail -n +2 "$TMPDIR/report-command" |
+      sed -e 's/RunOutcome::/launch::CommandResult::/' \
+        -e 's/launch_failed(name, command.get_program(), error);/diagnostic.write(\&mut actor, name, command.program_word(), error);/' \
+        -e 's/drop(command);/let retiring = verus_exec_expr!(Ghost(actor)); let (actor,callbacks) = command_drop::release(actor,command);/' \
+        -e 's/^        report$/        (report,retiring,actor,callbacks)/'
+    echo '}'
+  } > "$out/report-retire.rs"
+  test "$(wc -l < "$out/run-command.rs")" -eq 3
+  test "$(wc -l < "$out/report-retire.rs")" -gt 4
   body '^    fn supervise_command[(]' \
     -e 's/launch::run(/drive(/;s/\&mut LinuxLaunch { saved: \(.*\) },/parent, \1,/' \
     -e 's/\&mut LinuxSignalIo,/signals,/' \

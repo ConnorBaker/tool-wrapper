@@ -7,7 +7,7 @@ verus! {
     pub(super) type Reason<E>=prepare::ScratchFailure<E>;
     type Report<E>=cleanup::ScratchRelease<E>;
     pub(super) type Record<H,E>=Result<H,Reason<E>>;
-    pub(super) struct ScratchDirectory<H> {pub(super) path:Vec<u8>,pub(super) lease:Option<H>}
+    pub(crate) struct ScratchDirectory<H> {pub(super) path:Vec<u8>,pub(super) lease:Option<H>}
     pub(super) struct ScratchAcquireError<E> {pub(super) path:Vec<u8>,pub(super) reason:Reason<E>}
     pub(super) trait Location:acquire::Acquire {
         fn export(&self)->(path:Vec<u8>) ensures path@==self.spelling();
@@ -58,7 +58,8 @@ verus! {
         {include!(concat!(env!("RUST_SCRATCH"),"/public_default.rs"))}
         fn path(&self)->(r:&Vec<u8>) ensures *r==self.path,
         {include!(concat!(env!("RUST_SCRATCH"),"/public_path.rs"))}
-        fn lease(&self)->(r:Option<&H>) ensures match (self.lease,r) {(Some(h),Some(b))=>h==*b,(None,None)=>true,_=>false},
+        pub(crate) closed spec fn held_lease(&self) -> Option<H> { self.lease }
+        pub(crate) fn lease(&self)->(r:Option<&H>) ensures match (self.held_lease(),r) {(Some(h),Some(b))=>h==*b,(None,None)=>true,_=>false},
         {include!(concat!(env!("RUST_SCRATCH"),"/public_lease.rs"))}
     }
 
