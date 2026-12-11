@@ -122,7 +122,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   test "$(sed -n '2370p' process.rs)" = '        self.handle.id()'
   test "$(sed -n '990p' sys/process/unix/unix.rs)" = '        self.pid as u32'
   test "$(sed -n '1901p' ../../core/src/option.rs)" = '        mem::replace(self, None)'
-  sed -n '220s/let _ = libc::close(self.fd.as_inner());/io.close(end.inner, true)/p' os/fd/owned.rs > "$out/close.rs"
+  sed -n '220s/let _ = libc::close(self.fd.as_inner());/close_endpoint(io,end.inner, true)/p' os/fd/owned.rs > "$out/close.rs"
 
   sed -n '218s/crate::sys::fs::debug_assert_fd_is_open(self.fd.as_inner());/check_open(io,fd)/p' \
     os/fd/owned.rs > "$out/guard-owner-check.rs"
