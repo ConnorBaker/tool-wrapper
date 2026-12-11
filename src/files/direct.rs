@@ -279,3 +279,45 @@ where
         Err(report) => Ok(DirectEditOutcome::ProducerReturned(report)),
     }
 }
+
+#[cfg(test)]
+mod generated_file_tests {
+    use crate::files::{DirectCleanup, DirectEditCause, DirectEditError, GeneratedFile};
+    use std::{error::Error, fs, io, ptr};
+
+    #[test]
+    fn generated_rewrite_accepts_arbitrary_bytes() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("out");
+        let tracked = GeneratedFile::new(path.clone())?;
+        fs::write(&path, [0xff, 0, 0xc0])?;
+        tracked.rewrite_text(|bytes| {
+            assert_eq!(bytes, [0xff, 0, 0xc0]);
+            Ok(Some(vec![0x80, 0]))
+        })?;
+        assert_eq!(fs::read(path)?, [0x80, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn edit_source_borrows_the_primary_error_when_cleanup_fails() {
+        let error = DirectEditError {
+            path: "out".into(),
+            cause: DirectEditCause::EditFailed {
+                error: io::Error::other("primary"),
+                cleanup: DirectCleanup::UnlinkFailed(io::Error::other("secondary")),
+            },
+        };
+        let DirectEditCause::EditFailed { error: primary, .. } = &error.cause else {
+            unreachable!()
+        };
+        assert!(ptr::eq(
+            error.source().unwrap().downcast_ref::<io::Error>().unwrap(),
+            primary,
+        ));
+        assert_eq!(
+            error.to_string(),
+            "\"out\": output edit failed (primary), cleanup unlink failed: secondary"
+        );
+    }
+}

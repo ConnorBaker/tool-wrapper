@@ -12,6 +12,10 @@ mod proof_macros;
 mod trace;
 
 #[verus_verify]
+mod generated_file;
+#[verus_verify]
+mod public_producer;
+#[verus_verify]
 mod public_values;
 
 #[verus_verify]

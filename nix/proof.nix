@@ -158,6 +158,9 @@ let
   };
   libraryEntry = pkgs.callPackage ./library-entry.nix { };
   reportCli = pkgs.callPackage ./report-cli.nix { };
+  publicProducer = pkgs.callPackage ./public-producer.nix {
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   nativeInvocation = pkgs.callPackage ./native-invocation.nix {
     inherit src vendor;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
@@ -303,7 +306,7 @@ in
 {
   verus = pkgs.runCommand "tool-wrapper-verus-check" { nativeBuildInputs = [ verusRust ]; } ''
     cd ${src}
-    LIBRARY_ENTRY=${libraryEntry} REPORT_CLI=${reportCli} STATIC_EXIT=${staticExit} NATIVE_DIAGNOSTIC=${nativeDiagnostic} PUBLIC_EXEC=${publicExec} \
+    LIBRARY_ENTRY=${libraryEntry} REPORT_CLI=${reportCli} PUBLIC_PRODUCER=${publicProducer} STATIC_EXIT=${staticExit} NATIVE_DIAGNOSTIC=${nativeDiagnostic} PUBLIC_EXEC=${publicExec} \
       NATIVE_PIPES=${nativePipes} NATIVE_GROUP=${nativeGroup} NATIVE_SIGNALS=${nativeSignals} \
       NATIVE_ARCHIVE_API=${archiveApi} \
       NATIVE_ARCHIVE_METADATA=${archiveMetadata} OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} NATIVE_ARTIFACT_MUTATION=${nativeArtifactMutation} NATIVE_ARTIFACT_READ=${nativeArtifactRead} RUST_UNIX_FILE_EXT=${unixFileExt} NATIVE_STORE_SCAN=${nativeStoreScan} \

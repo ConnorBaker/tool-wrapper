@@ -1,0 +1,75 @@
+{
+  runCommand,
+  rustPlatform,
+  staticRustLibSrc,
+}:
+runCommand "linux-public-producer" { } ''
+  mkdir -p "$out"
+  process=${../src/process.rs}
+  files=${../src/files.rs}
+
+  method() {
+    awk -v start="$1" -v end="$2" '$0 ~ start,$0 ~ end' "$3" |
+      sed -e '1,/ -> .* {$/d' -e '$d'
+  }
+
+  {
+    echo '{'
+    method '^    pub fn run_then[(]' '^    }' "$process" |
+      sed -e 's/let mut tool = self;/let tool = runner;/' \
+        -e 's/\&mut tool,/tool,/; s/\&mut RunCompletion,/resources,/; s/\&mut LinuxExit,/exit,/'
+    echo '}'
+  } > "$out/run-then.rs"
+
+  {
+    echo '{'
+    method '^    pub fn edit_output[(]' '^    }' "$process" |
+      sed -e 's/^            \.get_current_dir()$/            .get_current_dir();/' \
+        -e '/^            \.map(|dir| dir.as_os_str().as_bytes());$/d' \
+        -e 's/PathBuf::from(OsString::from_vec(crate::unix_path::output_path(/crate::unix_path::output_path(/' \
+        -e 's/output.into_os_string().into_vec(),/output,/' -e 's/^        )));$/        );/' \
+        -e 's/crate::files::edit_after(self, /edit_after(fs, runner, resources, /'
+    echo '}'
+  } > "$out/edit-output.rs"
+
+  {
+    echo '{'
+    method '^pub[(]crate[)] fn edit_after[(]' '^}' "$files" |
+      sed -e 's/let mut runner = tool;/let result =/' \
+        -e 's/\&mut DirectOutput,/fs,/; s/\&mut runner,/runner,/; s/\&mut RunCompletion,/resources,/' \
+        -e 's/^    )$/    );/' \
+        -e 's/^    \.map_err(|cause| DirectEditError { path, cause })$/    match result { Ok(value) => Ok(value), Err(cause) => Err(DirectEditError { path, cause }) }/'
+    echo '}'
+  } > "$out/edit-after.rs"
+
+  awk '/^    pub fn supervise[(]/,/^    }/' "$process" |
+    sed '1d;$d' > "$TMPDIR/supervise"
+  test "$(cat "$TMPDIR/supervise")" = '        self.run_then(self.command(&self.args), None, || Ok(()))'
+
+  sed -n '/^pub(crate) struct RunCompletion;/,/^const WATCHED:/p' "$process" > "$TMPDIR/resources"
+  for drop in 'drop(scratch);' 'drop(callback);'; do
+    grep -Fxq "        $drop" "$TMPDIR/resources"
+  done
+  {
+    echo '{'
+    awk '/^    fn complete[(]/,/^    }/' "$TMPDIR/resources" | sed '1d;$d'
+    echo '}'
+  } > "$out/complete.rs"
+
+  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
+    (
+      cd "$source/std/src"
+      printf '%s\n' \
+        '60b9f8098002b5388531f67e305637ce22b05b8b7e9388c2a93ddca542645f3b  process.rs' \
+        '44b7650a8fba666cd49bcf6af7e34c28a53bb0a49c2c6730f9516989db703bbd  sys/process/unix/common.rs' |
+        sha256sum --check
+      test "$(sed -n '1312p' process.rs)" = '        self.inner.get_current_dir()'
+      test "$(sed -n '278p' sys/process/unix/common.rs)" = \
+        '        self.cwd.as_ref().map(|cs| Path::new(OsStr::from_bytes(cs.as_bytes())))'
+    )
+  done
+
+  for fragment in run-then edit-output edit-after complete; do
+    test "$(wc -l < "$out/$fragment.rs")" -gt 2
+  done
+''

@@ -329,7 +329,7 @@ fn inspect<K:Kernel>(io:&mut FileInspection<K>, file:&u32, expected:Option<u64>)
     status
 }
 
-fn appends_at<K: Kernel>(kernel: &mut K, fd: u32) -> (r: Result<bool,Error>)
+pub(crate) fn appends_at<K: Kernel>(kernel: &mut K, fd: u32) -> (r: Result<bool,Error>)
     ensures match final(kernel).control().last() {
         Control::Flags(observed,command,reply) => observed == fd && command == F_GETFL &&
             final(kernel).control() == old(kernel).control().push(Control::Flags(fd,F_GETFL,reply)) &&
