@@ -190,7 +190,7 @@ def supervised_parent(mir, abort):
     # The restoration proof abstracts the guard as a mutable Option. Bind it
     # to the owned native temporary and its actual compiler cleanup edge.
     scope = Body(mir, r"::supervise_command\(_1: &mut Command,")
-    launch = scope.call(r"launch::run::<LinuxLaunch, LinuxSignalIo>\(")
+    launch = scope.call(r"launch::run::<LinuxLaunch>\(")
     call = scope.blocks[launch][1][-1]
     ref = re.search(r"\(copy (_\d+), copy _1, copy _2,", call)[1]
     saved, initialized, borrowed, *_ = scope.blocks["bb0"][1]
@@ -229,12 +229,12 @@ def supervised_parent(mir, abort):
     ref = re.search(r"\(copy (_\d+), move _\d+,", call)[1]
     group = driver.call(r"process::group::Group::shared\(")
     assert f"{ref} = &mut {child};" in driver.blocks[group][1], (driver.name, call)
-    release = "<P as Parent>::release::<"
+    release = "<P as Parent>::release("
     for block in (group, account):
         driver.check_unwind(block, abort, (child,), before=(protect,), forbidden=(release,))
 
     # An escaping panic during explicit restoration leaves the guard armed.
-    restore = driver.call(r"ChildSetup::<.*>::restore::<S>\(")
+    restore = driver.call(r"ChildSetup::<.*>::restore::<<P as Parent>::Signals>\(")
     outcome = unique(re.findall(r"debug outcome => (_\d+);", driver.body), "primary outcome owner")
     driver.check_unwind(restore, abort, (outcome,), before=(protect,), forbidden=(release,))
 
