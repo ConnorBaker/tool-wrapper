@@ -1,20 +1,48 @@
 {
   runCommand,
+  fetchurl,
   rustPlatform,
   staticRustLibSrc,
   gnuSrc,
   muslSrc,
   xz,
 }:
+let
+  rustLibc = fetchurl {
+    url = "https://static.crates.io/crates/libc/libc-0.2.189.crate";
+    hash = "sha256-Pq8+3j/ubbGkwu4JG/iotNzNxtF/ZW+weJbucoZ2EvI=";
+  };
+in
 runCommand "linux-recursive-directory-stream" { } ''
   cat > rust-hashes <<'HASHES'
   61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  std/src/sys/fs/unix.rs
   baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  std/src/os/fd/owned.rs
   4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  std/src/sys/io/error/unix.rs
+  6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  std/src/sys/pal/unix/mod.rs
   59c4767c527acfe425121a0826ba2e7b4329d2dce00e976ae56df0e0babaf2a0  alloc/src/ffi/c_str.rs
   HASHES
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
     (cd "$source" && sha256sum --check) < rust-hashes
+  done
+
+  # Bind the four Linux Rust-libc layouts selected by the pinned std lock.
+  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
+    grep -A3 -Fx 'name = "libc"' "$source/Cargo.lock" |
+      grep -Fxq 'checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"'
+  done
+  tar -xf ${rustLibc}
+  libc=libc-0.2.189/src/unix/linux_like
+  grep -Fxq 'pub const O_RDONLY: c_int = 0;' "$libc/mod.rs"
+  grep -Fxq 'pub const O_CLOEXEC: c_int = 0x80000;' "$libc/linux/musl/mod.rs"
+  for arch in aarch64 x86_64; do
+    for env in gnu musl; do
+      file="$libc/linux/$env/b64/$arch/mod.rs"
+      if test "$arch" = aarch64; then directory=0x4000; nofollow=0x8000
+      else directory=0x10000; nofollow=0x20000; fi
+      grep -Fxq "pub const O_DIRECTORY: c_int = $directory;" "$file"
+      grep -Fxq "pub const O_NOFOLLOW: c_int = $nofollow;" "$file"
+      if test "$env" = gnu; then grep -Fxq 'pub const O_CLOEXEC: c_int = 0x80000;' "$file"; fi
+    done
   done
 
   mkdir gnu "$out"
@@ -37,6 +65,76 @@ runCommand "linux-recursive-directory-stream" { } ''
   7a2f2895d724ada2c6bd3c27cefff3b11a220f83b97fecdb5fad11f094a71198  dirent/dirfd.c
   0a287fdef55394bdedfafc924efcec2d27e584a252cd2c71553fae0bb8ec9672  unistd/close.c
   HASHES
+
+  (
+    cd gnu
+    tar --use-compress-program=${xz.bin}/bin/xz -xf ${gnuSrc} --strip-components=1 --wildcards \
+      '*/sysdeps/unix/sysv/linux/openat64.c' '*/nptl/cancellation.c' \
+      '*/sysdeps/unix/sysv/linux/aarch64/syscall_cancel.S' '*/sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S' \
+      '*/sysdeps/unix/sysv/linux/sysdep-cancel.h' '*/sysdeps/unix/sysdep.h' \
+      '*/io/fcntl.h' '*/sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h' \
+      '*/sysdeps/unix/sysv/linux/x86/bits/fcntl.h' '*/sysdeps/unix/sysv/linux/bits/fcntl-linux.h'
+    sha256sum --check <<'HASHES'
+  5ecf3aa54378b9e6febb92ddc79a415edcc414f9f5e137b38c309d890e0ef84a  sysdeps/unix/sysv/linux/openat64.c
+  cd92028ed11c634751d7fca1f5114c4de0fd0dc3092cf5e435560af0b0965443  nptl/cancellation.c
+  f0ecf5320282f50e2e3e750268061c404a499045f7ef0e487242b89977b0e8e2  sysdeps/unix/sysv/linux/aarch64/syscall_cancel.S
+  61fb63f8b6e3a139a8e3c2f5f3a3f8971817ba463f54eeb905c661015fa44018  sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S
+  a1ddf1eb71a446f988cc232431d72050bff3ca8274bd51bfe7b266a871c1e8ec  sysdeps/unix/sysv/linux/sysdep-cancel.h
+  386a679967870ed6dbec6fff5b0120d1b865a6e422575792b6eee374e8b873da  sysdeps/unix/sysdep.h
+  91c6a8ff5eee5863af4f6b15b325741ef28c61c9ba5fe6c4e0168d3ecdabd254  io/fcntl.h
+  fdfba4a3e1d7f6ce33fcab50a6c2ef80917a1c1bbd97f22deadfb697defe477d  sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h
+  385d7a9118790e783bb2c6273602faca25ffe71046606d1e3afbe19d5d67d4a8  sysdeps/unix/sysv/linux/x86/bits/fcntl.h
+  33ca5fffcf66a26c3c115c82ef3458f0147c86a4c6932645839d800a657222a3  sysdeps/unix/sysv/linux/bits/fcntl-linux.h
+  HASHES
+    {
+      echo '{'
+      sed -n '30,32p;35p;37p;39p' sysdeps/unix/sysv/linux/openat64.c | sed \
+        -e 's/mode_t mode = 0;/let mut mode = 0u32;/' \
+        -e 's/if (__OPEN_NEEDS_MODE (oflag))/if (flag \& 0o100) != 0 || (flag \& tmpfile) == tmpfile/' \
+        -e 's/va_arg (arg, mode_t)/absent_variadic_mode()/' \
+        -e 's/return SYSCALL_CANCEL (openat, fd, file, oflag | O_LARGEFILE, mode);/OpenRequest { opcode, start: Some(fd), path, flags: flag | large, mode }/'
+      echo '}'
+    } > "$out/gnu-open.rs"
+    grep -Fxq 'weak_alias (__libc_openat64, openat64)' sysdeps/unix/sysv/linux/openat64.c
+    grep -Fq '((oflag) & __O_TMPFILE) == __O_TMPFILE' io/fcntl.h
+    for arch in aarch64 x86; do
+      grep -Eq '^# *define __O_LARGEFILE[[:blank:]]+0$' "sysdeps/unix/sysv/linux/$arch/bits/fcntl.h"
+    done
+    grep -Fq 'if (SINGLE_THREAD_P || !cancel_enabled (ch) || cancel_exiting (ch))' nptl/cancellation.c
+    sed -n '60s/.*if (result == -EINTR .*$/raw == -(EINTR as i64) \&\& enabled \&\& pending/p' nptl/cancellation.c > "$out/gnu-cancel.rs"
+  )
+  (
+    cd ${muslSrc}
+    sha256sum --check <<'HASHES'
+  95b55f682229c3f360d55179470944425d1527a127b7695cd10af17d34000568  src/fcntl/openat.c
+  9bf39f2e3d932dcee04e145bc7fce93f2f6908d08f3a0512a20d642450c437c2  src/thread/__syscall_cp.c
+  aedb26402bbafc18e00129040379d906f9e391302e41752584e3ac1ac3259fb1  src/thread/pthread_cancel.c
+  5216f39b30b3a5ba66cbba9b1d5096f76de744110977d6be84b08d5fbc033a53  src/thread/aarch64/syscall_cp.s
+  3d84c844e6a26b934f80fd35e0c7d814b184e489fdd71cd95b176b8ed15be618  src/thread/x86_64/syscall_cp.s
+  4f9158fa2a76d09d5e51c432c47f3ea67eb5ded62b3964cb277791a4997b79c8  src/internal/syscall.h
+  66c37030b995805fb951315d3b0935d5fb6d0c3e1ddcf651ddf42c6e418b61b7  arch/aarch64/bits/fcntl.h
+  3526dbb894665ab3b155a60d730c8527edce4fa597b3d5e51364a345d0cbdaeb  arch/generic/bits/fcntl.h
+  HASHES
+    grep -Eq '^#define __NR_openat[[:space:]]+56$' arch/aarch64/bits/syscall.h.in
+    grep -Eq '^#define __NR_openat[[:space:]]+257$' arch/x86_64/bits/syscall.h.in
+    grep -Fxq '#define syscall_cp(...) __syscall_ret(__syscall_cp(__VA_ARGS__))' src/internal/syscall.h
+    grep -Eq '^#define O_LARGEFILE[[:blank:]]+0400000$' arch/aarch64/bits/fcntl.h
+    grep -Eq '^#define O_LARGEFILE[[:blank:]]+0100000$' arch/generic/bits/fcntl.h
+    grep -Eq '^#define O_TMPFILE[[:blank:]]+020040000$' arch/aarch64/bits/fcntl.h
+    grep -Eq '^#define O_TMPFILE[[:blank:]]+020200000$' arch/generic/bits/fcntl.h
+    {
+      echo '{'
+      sed -n '7p;9p;12p;14p;16p' src/fcntl/openat.c | sed \
+        -e 's/mode_t mode = 0;/let mut mode = 0u32;/' \
+        -e 's/if ((flags \& O_CREAT) || (flags \& O_TMPFILE) == O_TMPFILE)/if (flag \& 0o100) != 0 || (flag \& tmpfile) == tmpfile/' \
+        -e 's/va_arg(ap, mode_t)/absent_variadic_mode()/' \
+        -e 's/return syscall_cp(SYS_openat, fd, filename, flags|O_LARGEFILE, mode);/OpenRequest { opcode, start: Some(fd), path, flags: flag | large, mode }/'
+      echo '}'
+    } > "$out/musl-open.rs"
+    # The selected syscall is openat, so the close exception is false.
+    sed -n '34,35p' src/thread/pthread_cancel.c | tr '\n' ' ' | sed -E \
+      's/.*if \(r==-EINTR \&\& nr!=SYS_close \&\& self->cancel \&\&[[:space:]]+self->canceldisable != PTHREAD_CANCEL_DISABLE\).*/raw == -(EINTR as i64) \&\& pending \&\& enabled/' > "$out/musl-cancel.rs"
+  )
 
   cd ${staticRustLibSrc}
   rust=std/src/sys/fs/unix.rs
@@ -80,6 +178,37 @@ runCommand "linux-recursive-directory-stream" { } ''
     sed -n '2357s/libc::AT_FDCWD/AT_FDCWD/;2357s/,$//p' "$rust"
     echo '}'
   } > "$out/base.rs"
+  grep -Fxq '    use libc::{fdopendir, openat64 as openat, unlinkat};' "$rust"
+  grep -Fxq '    use libc::{fdopendir, openat, unlinkat};' "$rust"
+  grep -Fxq '        Self { fd: ValidRawFd::new(fd).expect("fd != -1") }' std/src/os/fd/owned.rs
+  {
+    echo '{'
+    sed -n '2355p;2357,2359p;2361,2362p' "$rust" | sed \
+      -e 's/cvt_r(|| unsafe {/retry_open(io, target,/' \
+      -e 's/libc:://g; s/p.as_ptr()/p/' \
+      -e 's/})?/captured_parent)?/' \
+      -e 's/Ok(unsafe { OwnedFd::from_raw_fd(fd) })/Ok(fd)/'
+    echo '}'
+  } > "$out/std-open.rs"
+  pal=std/src/sys/pal/unix/mod.rs
+  sed -n '240s/t.is_minus_one()/raw == -1/;240s/io::Error::last_os_error()/error/;240s/Ok(t)/Ok(raw)/;240p' "$pal" > "$out/open-cvt.rs"
+  {
+    cat <<'VERUS'
+  verus_exec_expr!({
+      loop invariant interrupted(call,start,io.history()),
+          io.bindings() == old(io).bindings(), io.entries() == old(io).entries(),
+          io.root_lookup(path@) == old(io).root_lookup(path@), io.no_foreign_cancellation(),
+          decreases io.interruptions_left(call),
+      {
+          let ghost prior = io.history();
+          let reply = try_open(io, target, base, path, flags, parent);
+          proof { extend(call,start,prior,fd_reply(reply)); }
+  VERUS
+    sed -n '250,254p' "$pal" |
+      sed 's/match cvt(f())/match reply/;s/Err(ref e) if e.is_interrupted()/Err(EINTR)/'
+    echo '})'
+  } > "$out/open-retry.rs"
+
   # Vec's slice-copy contract models the owned slice inside CString.
   {
     echo '{'

@@ -603,6 +603,12 @@ A successful open fixes the directory object for the returned slot. The
 opened object is the value of the exact entry looked up in the sampled
 incoming namespace. For a relative component, its entry key is the
 currently live parent's directory object paired with the raw component.
+The recursive open uses the same base and exact path bytes on each attempt.
+It requests a read-only, close-on-exec directory without following the
+final symlink. Returning interruptions acquire no descriptor and are the
+only replies that cause another attempt. A terminal error is returned as
+observed. Success acquires a fresh slot bound to the opened directory.
+
 The initial pathname supplies one native resolution observation for its
 original spelling. A later operation derives its entry key from its own
 live base sample. Final removal uses the original spelling and enclosing

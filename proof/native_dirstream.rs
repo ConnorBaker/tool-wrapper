@@ -1,6 +1,11 @@
 //! Directory stream ownership for the source-bound Linux remove_dir_all frame.
 
 use crate::inheritance::{Descriptor, DescriptorTable};
+use crate::native_commit::{
+    Abi, Call, Observations, OpenRequest, extend, fd_reply, finished, interrupted, musl_return,
+};
+use crate::native_fcntl::Target;
+use crate::native_pipes::gnu_return;
 use crate::native_unlink::{Entries, Name};
 use crate::prepare::component;
 use vstd::prelude::*;
@@ -285,6 +290,166 @@ impl LiveDirectory {
             (continued, Ghost(None))
         }
     }
+}
+
+// Independent Linux request shape. GNU's LP64 O_LARGEFILE is zero.
+pub(super) open spec fn directory_request(
+    target: Target, parent: Option<i32>, path: Seq<u8>,
+) -> Call {
+    let opcode = if target.abi() is Arm { 56u32 } else { 257u32 };
+    let flags = match target {
+        Target::Gnu(Abi::Arm) => 0o2140000u32,
+        Target::Gnu(Abi::X86) => 0o2600000u32,
+        Target::Musl(Abi::Arm) => 0o2540000u32,
+        Target::Musl(Abi::X86) => 0o2700000u32,
+    };
+    Call::Open(opcode, Some(parent.unwrap_or(AT_FDCWD)), path, flags, 0)
+}
+
+pub(super) trait DirectoryOpen: Observations + Sized {
+    spec fn bindings(&self) -> Bindings;
+    spec fn entries(&self) -> Entries;
+    spec fn root_lookup(&self, path: Seq<u8>) -> RootLookup;
+    // The returning libc route includes the single-thread/disabled fast
+    // path and the enabled path with no foreign pthread cancel pending.
+    spec fn no_foreign_cancellation(&self) -> bool;
+
+    fn openat_syscall(&mut self, target: Target, request: OpenRequest<'_>,
+        parent: Ghost<Option<i32>>) -> (raw: i64)
+        requires
+            old(self).no_foreign_cancellation(),
+            request.call() == directory_request(target,parent@,request.path@),
+            !request.path@.contains(0u8),
+        ensures
+            -4095 <= raw <= i32::MAX,
+            crate::native_commit::retry_attempt(old(self), final(self), request.call(),
+                crate::native_commit::fd_word(raw)),
+            final(self).entries() == old(self).entries(),
+            final(self).root_lookup(request.path@) == old(self).root_lookup(request.path@),
+            final(self).no_foreign_cancellation(),
+            open_effect(old(self).bindings(), final(self).bindings(), old(self).entries(),
+                parent@, request.path@, old(self).root_lookup(request.path@),
+                if raw < 0 { Err((-(raw as int)) as i32) } else { Ok(raw as i32) });
+}
+
+fn std_cvt(raw: i32, error: i32) -> (r: Result<i32, i32>)
+    ensures r == if raw == -1 { Err(error) } else { Ok(raw) },
+{ include!(concat!(env!("NATIVE_DIRSTREAM"), "/open-cvt.rs")) }
+
+fn cancellation_check_after(target: Target, raw:i64, enabled:bool, pending:bool)
+    -> (r:bool)
+    ensures r == (raw == -(EINTR as i64) && enabled && pending),
+{
+    match target {
+        Target::Gnu(_) => include!(concat!(env!("NATIVE_DIRSTREAM"), "/gnu-cancel.rs")),
+        Target::Musl(_) => include!(concat!(env!("NATIVE_DIRSTREAM"), "/musl-cancel.rs")),
+    }
+}
+
+fn absent_variadic_mode() -> u32
+    requires false,
+{ 0 }
+
+fn libc_request(target: Target, fd: i32, path: &[u8], flag: u32) -> (r: OpenRequest<'_>)
+    requires flag == (if target.abi() is Arm { 0o2140000u32 } else { 0o2600000u32 }),
+    ensures r.call() == match directory_request(target, None, path@) {
+        Call::Open(n, _, p, f, m) => Call::Open(n, Some(fd), p, f, m),
+        _ => arbitrary(),
+    },
+{
+    let arm = matches!(target.architecture(), Abi::Arm);
+    let opcode = if arm { 56 } else { 257 };
+    let tmpfile = if arm { 0o20040000u32 } else { 0o20200000u32 };
+    assert(flag & 0o100 == 0 && flag & tmpfile != tmpfile) by (bit_vector)
+        requires flag == 0o2140000u32 || flag == 0o2600000u32,
+            tmpfile == 0o20040000u32 || tmpfile == 0o20200000u32;
+    match target {
+        Target::Gnu(_) => {
+            let large = 0;
+            assert(flag | large == flag) by (bit_vector) requires large == 0u32;
+            include!(concat!(env!("NATIVE_DIRSTREAM"), "/gnu-open.rs"))
+        },
+        Target::Musl(_) => {
+            let large = if arm { 0o400000 } else { 0o100000 };
+            assert((flag | large) == if arm { 0o2540000u32 } else { 0o2700000u32 })
+                by (bit_vector) requires
+                    flag == (if arm { 0o2140000u32 } else { 0o2600000u32 }),
+                    large == (if arm { 0o400000u32 } else { 0o100000u32 });
+            include!(concat!(env!("NATIVE_DIRSTREAM"), "/musl-open.rs"))
+        },
+    }
+}
+
+spec fn binds_open<I:DirectoryOpen>(before:&I, after:&I,
+    parent: Option<i32>, path: Seq<u8>, reply: Result<i32,i32>) -> bool
+{
+    open_effect(before.bindings(), after.bindings(), before.entries(),
+        parent, path, before.root_lookup(path), reply)
+}
+
+fn try_open<I:DirectoryOpen>(
+    io: &mut I, target: Target, base: i32, path: &[u8], flags: u32, parent: Ghost<Option<i32>>,
+) -> (r: Result<i32,i32>)
+    requires old(io).no_foreign_cancellation(), !path@.contains(0u8),
+        base == parent@.unwrap_or(AT_FDCWD),
+        flags == (if target.abi() is Arm { 0o2140000u32 } else { 0o2600000u32 }),
+    ensures
+        crate::native_commit::retry_attempt(old(io),final(io),directory_request(target,parent@,path@),fd_reply(r)),
+        binds_open(old(io),final(io),parent@,path@,r),
+        final(io).entries() == old(io).entries(),
+        final(io).root_lookup(path@) == old(io).root_lookup(path@),
+        final(io).no_foreign_cancellation(),
+{
+    let request = libc_request(target, base, path, flags);
+    let raw = io.openat_syscall(target, request, parent);
+    // The native port rules out a concurrent cancellation request while
+    // allowing the enabled and disabled libc routes.
+    let cancels = cancellation_check_after(target, raw, true, false);
+    assert(!cancels);
+    let (r, errno) = match target {
+        Target::Gnu(_) => gnu_return(raw),
+        Target::Musl(_) => musl_return(raw),
+    };
+    std_cvt(r, errno)
+}
+
+#[verifier::loop_isolation(false)]
+fn retry_open<I:DirectoryOpen>(
+    io: &mut I, target: Target, base: i32, path: &[u8], flags: u32, parent: Ghost<Option<i32>>,
+) -> (r: Result<i32,i32>)
+    requires old(io).no_foreign_cancellation(), !path@.contains(0u8),
+        base == parent@.unwrap_or(AT_FDCWD),
+        flags == (if target.abi() is Arm { 0o2140000u32 } else { 0o2600000u32 }),
+    ensures
+        finished(directory_request(target,parent@,path@), old(io).history(), final(io).history(), fd_reply(r)),
+        binds_open(old(io),final(io),parent@,path@,r),
+{
+    let ghost start = io.history();
+    let ghost call = directory_request(target, parent@, path@);
+    include!(concat!(env!("NATIVE_DIRSTREAM"), "/open-retry.rs"))
+}
+
+pub(super) fn open_directory<I:DirectoryOpen>(
+    io: &mut I, target: Target, parent_fd: Option<i32>, p: &[u8],
+) -> (r: Result<i32,i32>)
+    requires old(io).no_foreign_cancellation(), !p@.contains(0u8),
+    ensures
+        finished(directory_request(target,parent_fd,p@), old(io).history(), final(io).history(), fd_reply(r)),
+        open_effect(old(io).bindings(), final(io).bindings(), old(io).entries(), parent_fd,
+            p@, old(io).root_lookup(p@), r),
+{
+    let captured_parent = Ghost(parent_fd);
+    let O_RDONLY: u32 = 0;
+    let O_CLOEXEC: u32 = 0o2000000;
+    let arm = matches!(target.architecture(), Abi::Arm);
+    let O_DIRECTORY: u32 = if arm { 0o40000 } else { 0o200000 };
+    let O_NOFOLLOW: u32 = if arm { 0o100000 } else { 0o400000 };
+    assert((O_CLOEXEC | O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
+        == if arm { 0o2140000u32 } else { 0o2600000u32 })
+        by (bit_vector) requires O_CLOEXEC == 0o2000000u32, O_RDONLY == 0u32,
+            O_NOFOLLOW == (if arm { 0o100000u32 } else { 0o400000u32 }),
+            O_DIRECTORY == (if arm { 0o40000u32 } else { 0o200000u32 });
+    include!(concat!(env!("NATIVE_DIRSTREAM"), "/std-open.rs"))
 }
 
 } // verus!

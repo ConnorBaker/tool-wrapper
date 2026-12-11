@@ -576,6 +576,24 @@ under the corresponding namespace premises.
 [Linux relative lookup](https://man7.org/linux/man-pages/man2/openat.2.html) ·
 [Linux relative removal](https://man7.org/linux/man-pages/man2/unlinkat.2.html)
 
+The recursive open proof executes the pinned standard-library request,
+GNU `openat64` or musl `openat` flag and mode selection, the returning
+libc errno conversion, and Rust's repeat-on-`EINTR` loop. Both kernels
+receive the enclosing directory slot or the cwd sentinel, the exact path
+and a zero mode. GNU keeps the requested flags. musl also sets the
+architecture's `O_LARGEFILE`. The window for a variadic creation mode is
+unreachable for the recursive flags. Every interrupted attempt preserves
+the current descriptor table and neither the first terminal errno nor the
+nonnegative descriptor is replaced. The fresh descriptor is bound by the same
+single-open law consumed by the directory stream proof. Progress assumes
+finitely many returning interruptions. The returning proof assumes no
+foreign pthread cancellation request during the call. Both libc routes
+can check a pending request before issuing the syscall or when it returns
+`EINTR`. Thread cancellation and its unwinding are separate runtime
+effects. [Open refinement](../proof/native_dirstream.rs) ·
+[Pinned Rust and libc](../nix/native-dirstream.nix) ·
+[Linux open](https://man7.org/linux/man-pages/man2/openat.2.html)
+
 The pinned Rust iterator holds one `Arc<InnerReadDir>` and copies each
 entry's C name, including its terminal NUL, into an independently owned
 buffer. The loop-local entry retains a sibling Arc and the owned name
