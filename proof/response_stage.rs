@@ -38,6 +38,8 @@ pub(super) trait Memfd: pwrite::Kernel {
 pub(super) struct Raw<F> { number:i64, file:Option<F> }
 
 impl<F:OpenFile> Raw<F> {
+    pub(super) closed spec fn returned(&self) -> i64 { self.number }
+
     pub(super) closed spec fn valid(&self) -> bool {
         &&& -4095 <= self.number <= i32::MAX
         &&& if self.number < 0 { self.file is None } else { self.file matches Some(file) && file.slot() == self.number }
@@ -85,10 +87,10 @@ pub(super) trait Fcntl<F: OpenFile>: Table + Observations {
             old(self).table() == native_directory::descriptors(current_slots(old(self))),
             final(self).table() == native_directory::descriptors(current_slots(final(self))),
             final(self).history() == old(self).history().push((
-                Call::Duplicate(nr,fd.slot() as i32,cmd,min), native_commit::fd_word(raw.number))),
+                Call::Duplicate(nr,fd.slot() as i32,cmd,min), native_commit::fd_word(raw.returned()))),
             carries_slots(old(self),final(self)),
             native_commit::duplicate_slots(current_slots(old(self)),current_slots(final(self)),
-                fd.slot() as i32,min,true,raw.number);
+                fd.slot() as i32,min,true,raw.returned());
 }
 
 pub(super) trait Kernel: Fcntl<Scoped<Self::File>, DuplicateFrame=Seq<(u32,int)>> {
