@@ -5,11 +5,12 @@ use crate::command_words::{self, Image};
 use crate::diagnostic_exit::{self, WriteResult};
 use crate::entry::{self, Exec, ExecEvent, Executable};
 use crate::exec_runtime::copy_word;
-use crate::inheritance::{self, DescriptorFlags, Hook, HookTarget};
+use crate::inheritance::{self, DescriptorFlags, Hook, HookTarget, Table};
 use crate::native_diagnostic::{self as diag, Linux};
 use crate::native_invocation::{self, Errno, Running, libc::SIG_ERR};
+use crate::native_pipes::Command as NativeCommand;
 use crate::staged::Owners;
-use crate::supervised_command::{self as native, End, Environment, Failure, InPlace, Ordered};
+use crate::supervised_command::{self as native, End, Failure, InPlace, Ordered};
 use std::sync::Arc;
 use vstd::{
     atomic::{PAtomicU8, PermissionU8},
@@ -20,10 +21,10 @@ verus! {
 
 pub(super) trait Command: Image {
     spec fn identity(&self) -> int;
-    spec fn native(&self) -> native::Command;
-    fn native_command(&self) -> (r: native::Command)
-        ensures r == self.native(), native::admissible_native(&r),
-            native::native_program(r) == crate::command_runtime::native_word(self.program());
+    spec fn native(&self) -> NativeCommand;
+    fn native_command(&self) -> (r: NativeCommand)
+        ensures r == self.native(), native::admissible_native(&r), r.identity@ == self.identity(),
+            r.line.program() == crate::command_runtime::native_word(self.program());
     fn program_bytes(&self) -> (r: &[u8])
         ensures r@ == self.program();
 }
@@ -42,26 +43,24 @@ pub(super) trait Kernel: Linux + InPlace {
     spec fn lossy(bytes: Seq<u8>) -> Seq<u8>;
     spec fn display(error: Self::Error) -> Seq<u8>;
 
-    spec fn input(&self, cmd: &Self::Command) -> Environment;
     spec fn invalid_input() -> Self::Error;
     fn observe_process(&self)
         ensures self.tail().pid() > 0, self.tail().pid() == self.frame().0.0;
 
-    fn environment(&self, cmd: &Self::Command) -> (r: Environment)
-        ensures r == self.input(cmd);
-
     // The native call resumes Rust only for a returning error. This adapter
     // projects that exact Rust error and the one changed command field.
-    fn returned_error(&self, cmd: &mut Self::Command, updated: native::Command, end: End<Self::Error>,
+    fn returned_error(&self, cmd: &mut Self::Command, updated: NativeCommand, end: End<Self::Error>,
         before: Ghost<Self>) -> (error: Self::Error)
         requires usable(&before@), before@.history().is_prefix_of(self.history()),
-            native::in_place(old(cmd).native(),&before@.input(old(cmd)),
+            native::refreshed(old(cmd).native(),updated),
+            native::in_place(old(cmd).native(),before@.tail().table(),
                 self.history().skip(before@.history().len() as int),end),
         ensures usable(self),
             end matches End::Failure(failure) && error == project(failure,Self::invalid_input()),
             Self::returned(&before@,self,*old(cmd),*final(cmd),error),
             final(cmd).identity() == old(cmd).identity(), final(cmd).program() == old(cmd).program(),
-            final(cmd).native() == updated;
+            native::same_configuration(updated,final(cmd).native()),
+            final(cmd).native().saw_nul == updated.saw_nul;
 
     fn drop_command(&mut self, cmd: Self::Command)
         requires usable(old(self)),
@@ -81,7 +80,7 @@ pub(super) closed spec fn exec_error<K: Kernel>(before: &K, after: &K, command: 
     -> bool {
     &&& before.history().is_prefix_of(after.history())
     &&& exists|failure: Failure<K::Error>| error == #[trigger] project(failure,K::invalid_input())
-        && native::in_place(command.native(),&before.input(command),
+        && native::in_place(command.native(),before.tail().table(),
             after.history().skip(before.history().len() as int),End::Failure(failure))
 }
 
@@ -93,9 +92,8 @@ fn command_exec<K: Kernel>(kernel: &mut K, cmd: &mut K::Command) -> (error: K::E
 {
     let ghost before = *kernel;
     let mut native_command = cmd.native_command();
-    let environment = kernel.environment(cmd);
     kernel.observe_process();
-    let end = native::in_place_exec::<K,K::Map>(&mut native_command,&environment,kernel);
+    let end = native::in_place_exec::<K,K::Map>(&mut native_command,kernel);
     kernel.returned_error(cmd,native_command,end,Ghost(before))
 }
 

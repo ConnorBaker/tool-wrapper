@@ -78,23 +78,23 @@ test "$(sed -n '229p;242p;244p' "$reader")" = '    pub fn exec(&mut self, defaul
                     let _lock = sys::env::env_read_lock();
                     let Err(e) = self.do_exec(theirs, envp.as_ref());'
 block '230,249p' | sed \
-  -e 's/self.capture_env()/self.capture_env::<M>(input)/' \
+  -e 's/self.capture_env()/self.capture_env::<M>()/' \
   -e 's/self.saw_nul()/self.saw_nul/' \
   -e 's/return io::const_error!(ErrorKind::InvalidInput, "nul byte found in provided data");/return End::Failure(Failure::Nul);/' \
-  -e 's/self.setup_io(default, true)/io.prepare(\&self.stream_command, default, true)/' \
+  -e 's/self.setup_io(default, true)/prepare(io, self, default, true)/' \
   -e 's/Ok((_, theirs))/Ok((ours, theirs))/' \
   -e '18d' \
   -e '/^[[:space:]]*unsafe {$/d' \
-  -e 's/let _lock = sys::env::env_read_lock();/let lock = io.lock();/' \
+  -e 's/let _lock = sys::env::env_read_lock();/let prepared = verus_exec_expr!(Ghost(io.tail().table()));\n                    let lock = io.lock();/' \
   -e 's/let Err(e) = self.do_exec(theirs, envp.as_ref());/let before = verus_exec_expr!(Ghost(io.tail().trace().len()));\n                    let end = run_in_place(io,self,theirs,envp.as_ref(), \&lock);\n                    let effects = verus_exec_expr!(Ghost(io.tail().trace().skip(before@ as int)));/' \
-  -e 's/^                    e$/                    let end = finish(io,ours,lock,end);\n                    proof! { check_run(start,io.history(),input,envp,ours,theirs,lock,end,effects@); }\n                    end/' \
-  -e 's/Err(e) => e,/Err(e) => {\n                proof! { assert(io.history().skip(start.len() as int) =~= seq![ExecStep::Prepare(Err(e))]); }\n                End::Failure(Failure::Native(e))\n            },/' > "$out/supervised-in-place.rs"
+  -e 's/^                    e$/                    let end = finish(io,ours,lock,end);\n                    proof! { check_run(start,io.history(),\&self.env,prepared@,envp,ours,theirs,lock,end,effects@); }\n                    end/' \
+  -e 's/Err(e) => e,/Err(e) => {\n                proof! { assert(io.history().skip(start.len() as int) =~= seq![ExecStep::Prepare(Err(e),Ghost(io.tail().table()))]); }\n                End::Failure(Failure::Native(e))\n            },/' > "$out/supervised-in-place.rs"
 reader=os/unix/process.rs
 test "$(sed -n '57p;216p;219p' "$reader")" = '    #[unstable(feature = "setgroups", issue = "90747")]
     #[unstable(feature = "process_chroot", issue = "141298")]
     #[unstable(feature = "process_setsid", issue = "105376")]'
 test "$(sed -n '248p' "$reader")" = '    fn exec(&mut self) -> io::Error {'
-block '251p' | sed 's/self.as_inner_mut().exec(sys::process::Stdio::Inherit)/command.in_place::<L,M>(input,io,crate::native_pipes::Stdio::Inherit)/' > "$out/supervised-exec-extension.rs"
+block '251p' | sed 's/self.as_inner_mut().exec(sys::process::Stdio::Inherit)/command.in_place::<L,M>(io,crate::native_pipes::Stdio::Inherit)/' > "$out/supervised-exec-extension.rs"
 reader=sys/process/unix/unix.rs
 block '389p' | sed 's/callback()?;/io.hook(index)/' > "$out/supervised-hook.rs"
 # The verified child routines preserve this order around the separately
@@ -114,9 +114,9 @@ block '290,298p' | sed '2,10c\        configure_streams(io,streams)' > "$out/sup
 block '300,414p' | sed \
   -e '2,/^        if let Some(cwd)/c\        native!(configure_credentials(io,credentials));\n        native!(child_cwd(io,cwd));' \
   -e '/^            cvt(libc::chdir(cwd.as_ptr()))?;$/,+1d' \
-  -e '/^        if let Some(pgroup)/,/^        for callback in self.get_closures()/c\        native!(configure_final(io,stream_command));\n        let ready = verus_exec_expr!(Ghost(io.trace()));\n        let hook_reply = run_hooks(io, hooks);\n        check_hook_failure!(io.trace(), ready, start, cwd, credentials, stream_command.pgroup, hooks, hook_reply);\n        if let Err(error) = hook_reply {\n            proof! { assert(io.trace().last() == io.trace().skip(ready@.len() as int).last()); }\n            return Err(StageError::Hook(error));\n        }' \
+  -e '/^        if let Some(pgroup)/,/^        for callback in self.get_closures()/c\        native!(configure_final(io,command));\n        let ready = verus_exec_expr!(Ghost(io.trace()));\n        let hook_reply = run_hooks(io, hooks);\n        check_hook_failure!(io.trace(), ready, start, cwd, credentials, command.pgroup, hooks, hook_reply);\n        if let Err(error) = hook_reply {\n            proof! { assert(io.trace().last() == io.trace().skip(ready@.len() as int).last()); }\n            return Err(StageError::Hook(error));\n        }' \
   -e '/^            callback()?;$/,+1d' \
-  -e '/^        let mut _reset = None;/,/^        Err(io::Error::last_os_error())$/c\        let before = verus_exec_expr!(Ghost((io.trace(), io.directory(), io.environ())));\n        let reply = child_exec(io, program, argv, env);\n        check_exec_attempt!(io.trace(), ready, before, start, cwd, credentials, stream_command.pgroup, hooks, program, argv, env, reply);\n        match reply { Ok(()) => Ok(()), Err(error) => Err(StageError::Native(error)) }' > "$out/supervised-child.rs"
+  -e '/^        let mut _reset = None;/,/^        Err(io::Error::last_os_error())$/c\        let before = verus_exec_expr!(Ghost((io.trace(), io.directory(), io.environ())));\n        let program = command.line.get_program_cstr();\n        let words = command.line.read_argv();\n        let argv = words.as_slice();\n        let reply = child_exec(io, program, argv, env);\n        check_exec_attempt!(io.trace(), ready, before, start, cwd, credentials, command.pgroup, hooks, program, argv, env, reply);\n        match reply { Ok(()) => Ok(()), Err(error) => Err(StageError::Native(error)) }' > "$out/supervised-child.rs"
 
 reader=sys/env/unix.rs
 block '84,86p' | sed 's/if let Some(key_value) = parse(CStr::from_ptr(\*environ).to_bytes()) {/let row = parse(\&raw[index]); proof! { parse_matches(raw@[index as int]@,row); } if let Some(key_value) = row {/' > "$out/supervised-snapshot-row.rs"

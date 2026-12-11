@@ -156,7 +156,7 @@ pub(super) fn do_exec<
         crate::execvp::live_arguments(tail.program@,crate::execvp::argv_words(tail.argv)),
         supervised_command::live_override(tail.env),
         !(old(pipe).errno_state() is Pending), old(pipe).image().1 != libc::SIG_ERR,
-    ensures r is Ok ==> supervised_command::successful_replacement(final(child),tail.argv@),
+    ensures r is Ok ==> supervised_command::successful_replacement(final(child),crate::execvp::argv_words(tail.argv)),
         completed(input,tail,old(child),final(child),old(ids),final(ids),
                        old(group),final(group),old(pipe),final(pipe),r),
 {

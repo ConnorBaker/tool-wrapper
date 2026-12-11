@@ -537,7 +537,7 @@ fn supervised_child_command<
                 if let Ok(unit) = $early { assert(unit == ()); }
                 assert($early == Ok(()));
                 assert(supervised_command::hook_run($hooks@,(invocation.hooks@.len()-1) as usize,$early));
-                assert(supervised_command::successful_replacement(state,$argv@));
+                assert(supervised_command::successful_replacement(state,$argv@.map_values(|word:Vec<u8>| word@)));
                 assert(installed_from_command(state,fork@));
                 assert(installed_override(state,borrowed(env)));
                 let image = supervised_command::installed_image(state);

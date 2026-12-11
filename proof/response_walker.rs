@@ -963,7 +963,7 @@ pub(crate) proof fn child_rewrites<I:replay::Session<F,E>,F,E,C:Child>(
         I::encoding() == |argv:Words,bytes:Seq<u8>| gnu_represents(bytes,argv),
         rewritten_agrees(observed.progress().history,I::argv(frame),depth,
             crate::quoting::word_bytes(args@),child_bytes(reads)),
-        child_exec::successful_replacement(child,requested),
+        child_exec::successful_replacement(child,requested.map_values(|word:Vec<u8>| word@)),
         {
             let image = child_exec::installed_image(child);
             &&& image.1.len() > 0

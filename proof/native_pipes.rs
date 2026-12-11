@@ -780,6 +780,23 @@ pub(super) closed spec fn in_place_prepared<E>(command: &Command, before:Descrip
     }
 }
 
+pub(super) trait Prepare: crate::inheritance::Table {
+    type Error;
+    fn prepare(&mut self, command:&Command, default:Stdio, needs_stdin:bool)
+        -> (r:Result<(StdioPipes,ChildPipes),Self::Error>)
+        requires default is Inherit, needs_stdin,
+        ensures in_place_prepared(command,old(self).table(),final(self).table(),r);
+}
+
+impl<K:Linux> Prepare for K {
+    type Error = K::Error;
+    fn prepare(&mut self, command:&Command, default:Stdio, needs_stdin:bool)
+        -> Result<(StdioPipes,ChildPipes),Self::Error>
+    {
+        setup_io(self,command,default,needs_stdin)
+    }
+}
+
 pub(super) closed spec fn retire_child(table:DescriptorTable,child:&ChildPipes) -> DescriptorTable {
     without(table,slots(child.owners()))
 }

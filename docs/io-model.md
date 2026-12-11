@@ -1694,6 +1694,11 @@ before an execution hook can run. Descriptor preparation uses inheriting
 defaults and allows a configured stdin. A returning preparation error
 ends admission with the original Rust error. Operations completed within
 preparation follow their own descriptor ownership and cleanup laws.
+Each stage uses the same command's stored words, cwd, credentials,
+environment edits, descriptors, process group, and ordered hooks.
+Returning hooks can change their captured mutable state while retaining
+their identities and retained owners. That state remains with the
+command and controls its cleanup.
 
 Once the streams are ready, Rust acquires the environment read guard and
 enters native execution in the caller process. Successful replacement

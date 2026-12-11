@@ -2668,9 +2668,12 @@ minimum stack size.
     present. A returning failure restores the cell from immediately before
     the store. The external storage contract is a live, nonzero address of
     the same vector allocation whose slots own the C strings during lookup.
-    The remaining descriptor term ties the
-    prepared stream state to the private Rust storage. Rust's owning
-    scopes, hook and destructor
+    The direct adapter reads the same native command fields as the forked
+    child. Both use the checked Rust stream preparation. The direct trace
+    records the resulting descriptor table with the returned stream owners
+    or the original table with the preparation error. The runtime projection
+    supplies the same current process table on both sides of preparation.
+    Rust's owning scopes, caller hook and destructor
     termination, Display spelling and termination, descriptor and signal
     stability during reporting, and Linux progress remain premises.
     A pinned runtime probe observed fd 1 close on replacement when it
