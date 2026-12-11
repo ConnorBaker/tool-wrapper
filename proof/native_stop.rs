@@ -9,7 +9,7 @@ use crate::raw_sigaction::{self, Restorer, observed_action};
 use crate::raw_signals::{self, effective};
 include!(concat!(env!("NATIVE_DELIVERY"), "/mask-operations.rs"));
 use crate::signals::{self, StopFailure, StopIo, StopPhase, UnrestoredStop};
-use crate::wake::{self, Observation, Schedule};
+use crate::wake::{self, Observation, Schedule, Scheduled};
 use vstd::prelude::*;
 
 verus! {
@@ -270,7 +270,7 @@ fn change_mask<K:Kernel>(native:&mut K, signal:i32,how:i32,only:&Mask,null:bool)
 {
     let ghost before = *native;
     let target = native.linux_target();
-    let r = raw_signals::change_mask(native,target,how,*only,false);
+    let (r,_) = raw_signals::change_mask(native,target,how,*only,false);
     proof {
         raw_signals::mask_members(target,before.blocked(),how,*only,false);
         let singleton = only.members();

@@ -1869,10 +1869,15 @@ Successful restoration installs the effective mask and kernel disposition
 projected from the saved values. After disposition restoration, the model
 samples pending and blocked signals at the mask change. A successful mask
 restore makes a pending, previously blocked signal newly eligible precisely
-when the restored effective mask omits it. A synchronous receive consumes a pending signal, and
-standard signals of the same number can coalesce.
-Installing the default `SIGCHLD` action can discard a notification that was
-pending on entry, even if spawn subsequently fails before creating a child.
+when the restored effective mask omits it. The supervisor derives its
+SIGCHLD pending bit from membership in the same native set. The set is
+the union of the calling thread's pending queue and the shared process
+queue. A synchronous receive dequeues one signal. Another queue can still
+hold that signal, and an arrival between the dequeue and return can make
+it pending again.
+Installing the default `SIGCHLD` action discards notifications present at
+the disposition effect, even if spawn subsequently fails before creating
+a child. Notifications that arrive after the effect can remain pending.
 The sibling's waitable status survives. A sibling that exits while the
 temporary action is installed can leave a waitable status even if the
 caller normally requests automatic reaping with `SIG_IGN` or `SA_NOCLDWAIT`.

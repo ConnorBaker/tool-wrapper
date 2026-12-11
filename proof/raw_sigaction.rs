@@ -5,7 +5,7 @@ use crate::native_fcntl::Target;
 use crate::native_pipes::gnu_return;
 use crate::raw_signals::{MaskCall, MaskKernel, changed};
 pub(crate) use crate::signals::{KernelAction, Restorer};
-use crate::wake;
+use crate::wake::{self, PendingSample, Scheduled};
 use vstd::{iset::ISet, prelude::*};
 
 macro_rules! pinned {
@@ -176,10 +176,11 @@ pub(crate) open spec fn action_call(target:Target,sig:i32,a:Action,collect:bool)
 pub(crate) struct RawReply {
     pub(crate) word:i64,
     pub(crate) previous:Option<KernelAction>,
+    pub(crate) pending:Ghost<PendingSample>,
 }
 
 pub(crate) trait Kernel: MaskKernel {
-    spec fn actions(&self) -> Seq<(ActionCall,i64)>;
+    spec fn actions(&self) -> Seq<(ActionCall,i64,PendingSample)>;
     spec fn incidental_masks(&self) -> Seq<(MaskCall,i64)>;
     spec fn first_unmask(&self) -> bool;
 
@@ -227,15 +228,16 @@ pub(crate) trait Kernel: MaskKernel {
             final(self).blocked() == old(self).blocked(),
             final(self).incidental_masks() == old(self).incidental_masks(),
             final(self).actions() == old(self).actions().push(
-                (ActionCall { number,signal,input,collect,bytes },r.word)),
+                (ActionCall { number,signal,input,collect,bytes },r.word,r.pending@)),
             r.previous == if r.word == 0 && collect { Some(old(self).disposition(signal)) } else { None },
-            final(self).pending() == if r.word == 0 { purged(signal,input.handler,old(self).pending()) } else { old(self).pending() },
             final(self).disposition(signal) == if r.word == 0 {
                 accepted(input)
             } else { old(self).disposition(signal) },
             final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
             forall|n:i32| n != signal ==> #[trigger] final(self).disposition(n) == old(self).disposition(n),
-            signal != 17 && wake::guarded(old(self)) ==> wake::undrained(old(self).schedule(),final(self).schedule()),
+            wake::pending_effect(old(self).schedule(),final(self).schedule(),r.pending@,
+                if r.word == 0 { purged(signal,input.handler,r.pending@.signals) } else { r.pending@.signals },
+                wake::guarded(old(self)),wake::guarded(final(self))),
         no_unwind;
 }
 
@@ -263,16 +265,16 @@ proof fn preserves_child_bit(before:Mask,after:Mask,raw:i64)
 }
 
 pub(crate) fn change_action<K:Kernel>(io:&mut K,target:Target,sig:i32,input:Action,out:Option<Action>)
-    -> (r:(Result<Option<Action>,i32>,Ghost<ISet<i32>>))
+    -> (r:(Result<Option<Action>,i32>,Ghost<PendingSample>))
     requires admitted(sig),
     ensures ({
         let step = final(io).actions().last();
         let installed = action_call(target,sig,input,out is Some);
         &&& final(io).actions() == old(io).actions().push(step)
         &&& step.0 == installed
+        &&& step.2 == r.1@
         &&& -4095 <= step.1 <= 0
         &&& r.0 == projected(target,step.1,old(io).disposition(sig),out)
-        &&& final(io).pending() == if r.0 is Ok { purged(sig,input.sa_sigaction,r.1@) } else { r.1@ }
         &&& final(io).disposition(sig) == if r.0 is Ok { accepted(installed.input) } else { old(io).disposition(sig) }
         &&& final(io).owner() == old(io).owner()
         &&& final(io).chronology() == old(io).chronology()
@@ -304,7 +306,6 @@ pub(crate) fn change_action<K:Kernel>(io:&mut K,target:Target,sig:i32,input:Acti
         },
     };
     let ghost prepared = *io;
-    let pending = Ghost(io.pending());
     let raw = match target {
         Target::Gnu(_) => pinned!("gnu-action-call"),
         Target::Musl(_) => pinned!("musl-action-call"),
@@ -312,15 +313,22 @@ pub(crate) fn change_action<K:Kernel>(io:&mut K,target:Target,sig:i32,input:Acti
     proof {
         if sig != 17 && wake::guarded(&start) {
             assert(wake::undisturbed(&start,&prepared));
+            assert(wake::guarded(&prepared));
+            assert(wake::guarded(io));
+            let remaining = if raw.word == 0 {
+                purged(sig,arg.handler,raw.pending@.signals)
+            } else { raw.pending@.signals };
+            assert(remaining.contains(17) == raw.pending@.signals.contains(17));
+            wake::unpurged(prepared.schedule(),io.schedule(),raw.pending@,remaining);
             wake::undrained_chain(start.schedule(),prepared.schedule(),io.schedule());
         }
     }
     let (value,errno) = match target { Target::Gnu(_) => gnu_return(raw.word), Target::Musl(_) => musl_return(raw.word) };
-    if value != 0 { return (Err(errno),pending); }
+    if value != 0 { return (Err(errno),raw.pending); }
     (Ok(match (raw.previous,out) {
         (Some(old),Some(storage)) => Some(receive(target,old,storage)),
         _ => None,
-    }),pending)
+    }),raw.pending)
 }
 
 }

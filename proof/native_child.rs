@@ -12,7 +12,7 @@ use crate::signals::UnrestoredStop;
 use crate::supervision::{
     self, Admission, Delivery, DirectChild, JobControl, Observations, Phase, SignalKind, Target,
 };
-use crate::wake::{self, Notice, Observation, Schedule, Timeline};
+use crate::wake::{self, Notice, Observation, Schedule, Scheduled, Timeline};
 use vstd::prelude::*;
 
 include!(concat!(env!("NATIVE_CHILD"), "/constants.rs"));

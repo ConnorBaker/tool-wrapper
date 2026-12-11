@@ -1,7 +1,7 @@
 //! Refine the shipping forwarding adapter to one linux-raw kill attempt.
 
 use crate::supervision::Target;
-use crate::wake::{self, Observation, Timeline};
+use crate::wake::{self, Observation, Scheduled, Timeline};
 use vstd::prelude::*;
 
 const RUSTIX_KILL: u32 = include!(concat!(env!("RUSTIX_FORWARD"), "/number.rs"));

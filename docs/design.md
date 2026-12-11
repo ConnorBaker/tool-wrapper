@@ -583,6 +583,9 @@ A successful restoration installs the effective mask projected from the
 saved value. If the original mask already excluded the affected internal
 signals, that projection restores the full original set. The mask law
 describes the kernel transition before eligible pending handlers run.
+The pending set at that effect is the union of the thread and shared
+queues visible to the caller. A signal becomes newly eligible exactly
+when this set contains it and the transition removes it from the mask.
 [Linux sigprocmask](https://man7.org/linux/man-pages/man2/sigprocmask.2.html)
 
 A saved action supplies the original handler, active mask and supported

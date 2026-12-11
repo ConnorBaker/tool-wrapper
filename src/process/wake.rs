@@ -6,7 +6,7 @@ use super::{
     signals::{self, SignalState},
 };
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{iset::ISet, prelude::*};
 
 pub(super) enum Notice<D> {
     ChildChanged,
@@ -28,6 +28,20 @@ verus! {
         pub pending: bool,
     }
 
+    pub(super) struct Clock {
+        pub now: nat,
+        pub waitable_at: nat,
+        pub terminal: WaitStatus,
+        pub notify_delay: nat,
+    }
+
+    /// Membership in the pending queues visible to the calling thread,
+    /// sampled at a native operation's effect.
+    pub(super) struct PendingSample {
+        pub at: nat,
+        pub signals: ISet<i32>,
+    }
+
     pub(super) enum Observation {
         Wait(crate::native_wait::Attempt),
         Receive(crate::native_delivery::Attempt),
@@ -38,9 +52,28 @@ verus! {
     // The supervised child has one observation order, separate from the
     // environmental clock used to state conditional progress.
     pub(super) trait Timeline: SignalState {
-        spec fn schedule(&self) -> Schedule;
+        spec fn clock(&self) -> Clock;
+        spec fn pending(&self) -> ISet<i32>;
         spec fn owner(&self) -> (int,i32);
         spec fn chronology(&self) -> Seq<Observation>;
+    }
+
+    impl Clock {
+        pub(super) open spec fn observed(self, pending: ISet<i32>) -> Schedule {
+            Schedule { now:self.now, waitable_at:self.waitable_at,
+                terminal:self.terminal, notify_delay:self.notify_delay,
+                pending:pending.contains(17) }
+        }
+    }
+
+    pub(super) trait Scheduled {
+        spec fn schedule(&self) -> Schedule;
+    }
+
+    impl<T: Timeline + ?Sized> Scheduled for T {
+        open spec fn schedule(&self) -> Schedule {
+            self.clock().observed(self.pending())
+        }
     }
 
     pub(super) open spec fn prefix(prior: Seq<Observation>, log: Seq<Observation>) -> bool {
@@ -103,6 +136,53 @@ verus! {
     pub(super) open spec fn undrained(a: Schedule, b: Schedule) -> bool {
         &&& advances(a, b)
         &&& a.pending || a.now < a.notify_at() <= b.now ==> b.pending
+    }
+
+    pub(super) open spec fn at_effect(s: Schedule, at: nat, pending: ISet<i32>) -> Schedule {
+        Schedule { now:at, pending:pending.contains(17), ..s }
+    }
+
+    /// A disposition may purge or a mask may make a signal eligible at the
+    /// effect. Availability is preserved on each continuously guarded side.
+    pub(super) open spec fn pending_effect(
+        before: Schedule, after: Schedule, sample: PendingSample, remaining: ISet<i32>,
+        guarded_before: bool, guarded_after: bool,
+    ) -> bool {
+        &&& before.now <= sample.at <= after.now
+        &&& guarded_before ==> undrained(before,at_effect(before,sample.at,sample.signals))
+        &&& guarded_after ==> undrained(at_effect(after,sample.at,remaining),after)
+        &&& guarded_before && guarded_after ==> advances(before,after)
+    }
+
+    /// An unrelated action neither requires the calling thread's set to stay
+    /// unchanged nor permits it to omit a due notification. The signal can
+    /// arrive on either side of the action's effect.
+    pub(super) proof fn guarded_arrival(terminal: WaitStatus)
+        ensures ({
+            let empty = ISet::<i32>::empty();
+            let pending = empty.insert(17);
+            let before = Clock { now:1, waitable_at:2, terminal, notify_delay:1 };
+            let returned = Clock { now:3, ..before };
+            let early = PendingSample { at:2, signals:empty };
+            let late = PendingSample { at:3, signals:pending };
+            &&& pending_effect(before.observed(empty),returned.observed(pending),early,empty,true,true)
+            &&& pending_effect(before.observed(empty),returned.observed(pending),late,pending,true,true)
+            &&& !pending_effect(before.observed(empty),returned.observed(empty),early,empty,true,true)
+            &&& !pending_effect(before.observed(empty),returned.observed(pending),
+                PendingSample { at:3, signals:empty },empty,true,true)
+        }),
+    {}
+
+    pub(super) proof fn unpurged(
+        before: Schedule, after: Schedule, sample: PendingSample, remaining: ISet<i32>,
+    )
+        requires pending_effect(before,after,sample,remaining,true,true),
+            sample.signals.contains(17) == remaining.contains(17),
+        ensures undrained(before,after),
+    {
+        let at = at_effect(before,sample.at,sample.signals);
+        assert(at == at_effect(after,sample.at,remaining));
+        undrained_chain(before,at,after);
     }
 
     pub(super) proof fn undrained_chain(a: Schedule, b: Schedule, c: Schedule)
@@ -171,7 +251,8 @@ verus! {
     }
 
     /// Only a successful synchronous receipt of SIGCHLD can clear the bit.
-    /// A new notification may become pending before the system call returns.
+    /// Another queue may still hold it, or a new notification may arrive
+    /// before the system call returns.
     pub(super) open spec fn consumed_at(a: Schedule, at: Schedule, b: Schedule) -> bool {
         undrained(a, at) && at.pending && undrained(Schedule { pending: false, ..at }, b)
     }

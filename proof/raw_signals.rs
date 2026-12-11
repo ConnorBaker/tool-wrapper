@@ -4,7 +4,7 @@ use crate::native_commit::{Abi, musl_return};
 use crate::native_delivery::Mask;
 use crate::native_fcntl::Target;
 use crate::native_pipes::gnu_return;
-use crate::wake::{self, Timeline};
+use crate::wake::{self, PendingSample, Scheduled, Timeline};
 use vstd::{iset::ISet, prelude::*};
 
 macro_rules! pinned {
@@ -163,24 +163,24 @@ pub(crate) struct RawMask {
 }
 
 pub(crate) trait MaskKernel: Timeline {
-    spec fn pending(&self) -> ISet<i32>;
-    spec fn masks(&self) -> Seq<(MaskCall,i64)>;
+    spec fn masks(&self) -> Seq<(MaskCall,i64,PendingSample)>;
 
-    // After copy-in the kernel updates the mask before copy-out. These
-    // instances use live initialized input and writable optional output.
+    // After copy-in the kernel updates the mask before copy-out. Pending
+    // membership is sampled at that effect, before entering user handlers.
+    // Input is initialized and optional output is writable.
     fn rt_sigprocmask(&mut self, number:u32, how:i32, input:Mask, copy_previous:bool, bytes:usize)
-        -> (r:RawMask)
+        -> (r:(RawMask,Ghost<PendingSample>))
         requires usable(how),
-        ensures -4095 <= r.word <= 0,
+        ensures -4095 <= r.0.word <= 0,
             final(self).masks() == old(self).masks().push(
-                (MaskCall { number,how,input,copy_previous,bytes },r.word)),
-            bytes != 8 ==> r.word == -22,
-            final(self).blocked() == if r.word == 0 { changed(old(self).blocked(),how,input) } else { old(self).blocked() },
-            r.previous == if r.word == 0 && copy_previous { Some(old(self).blocked()) } else { None },
+                (MaskCall { number,how,input,copy_previous,bytes },r.0.word,r.1@)),
+            bytes != 8 ==> r.0.word == -22,
+            final(self).blocked() == if r.0.word == 0 { changed(old(self).blocked(),how,input) } else { old(self).blocked() },
+            r.0.previous == if r.0.word == 0 && copy_previous { Some(old(self).blocked()) } else { None },
             final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
             forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
-            wake::same_guard(old(self),final(self)) && wake::guarded(old(self))
-                ==> wake::undrained(old(self).schedule(),final(self).schedule()),
+            wake::pending_effect(old(self).schedule(),final(self).schedule(),r.1@,r.1@.signals,
+                wake::guarded(old(self)),wake::guarded(final(self))),
         no_unwind;
 }
 
@@ -210,15 +210,17 @@ fn adapt_previous(target:Target,out:Option<Mask>) -> (r:Option<Mask>)
 }
 
 pub(crate) fn change_mask<K:MaskKernel>(io:&mut K,target:Target,how:i32,input:Mask,copy_previous:bool)
-    -> (r:Result<Option<Mask>,i32>)
+    -> (r:(Result<Option<Mask>,i32>,Ghost<PendingSample>))
     requires usable(how),
     ensures ({
         let call = mask_call(target,how,input,copy_previous);
         let raw = final(io).masks().last().1;
-        &&& final(io).masks() == old(io).masks().push((call,raw))
+        &&& final(io).masks() == old(io).masks().push((call,raw,r.1@))
         &&& -4095 <= raw <= 0
-        &&& r == returned(target,raw,old(io).blocked(),copy_previous)
-        &&& final(io).blocked() == if r is Ok { changed(old(io).blocked(),how,call.input) } else { old(io).blocked() }
+        &&& r.0 == returned(target,raw,old(io).blocked(),copy_previous)
+        &&& final(io).blocked() == if r.0 is Ok { changed(old(io).blocked(),how,call.input) } else { old(io).blocked() }
+        &&& wake::pending_effect(old(io).schedule(),final(io).schedule(),r.1@,r.1@.signals,
+            wake::guarded(old(io)),wake::guarded(final(io)))
         &&& final(io).owner() == old(io).owner()
         &&& final(io).chronology() == old(io).chronology()
         &&& (forall|n:i32| #[trigger] final(io).disposition(n) == old(io).disposition(n))
@@ -228,15 +230,21 @@ pub(crate) fn change_mask<K:MaskKernel>(io:&mut K,target:Target,how:i32,input:Ma
     no_unwind
 {
     let nr = match target.architecture() { Abi::Arm => pinned!("arm-mask-number"), Abi::X86 => pinned!("x86-mask-number") };
-    let raw = match target {
+    let (raw,pending) = match target {
         Target::Gnu(_) => {
             let input = gnu_input(input);
             pinned!("gnu-mask-call")
         },
         Target::Musl(_) => pinned!("musl-mask-call"),
     };
+    proof {
+        if wake::same_guard(old(io),io) && wake::guarded(old(io)) {
+            assert(wake::guarded(io));
+            wake::unpurged(old(io).schedule(),io.schedule(),pending@,pending@.signals);
+        }
+    }
     let (rv,e) = match target { Target::Gnu(_) => gnu_return(raw.word), Target::Musl(_) => musl_return(raw.word) };
-    if rv == 0 { Ok(adapt_previous(target,raw.previous)) } else { Err(e) }
+    (if rv == 0 { Ok(adapt_previous(target,raw.previous)) } else { Err(e) },pending)
 }
 
 }

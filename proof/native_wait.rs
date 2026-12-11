@@ -4,7 +4,7 @@ use crate::child::{self, Child, InvalidWait, WaitError, WaitStatus};
 use crate::native_forward::{errno, error_bits, pid_from_child};
 use crate::reap;
 use crate::supervision::wait_timing;
-use crate::wake::{self, Observation, Schedule, Timeline};
+use crate::wake::{self, Observation, Schedule, Scheduled, Timeline};
 use vstd::prelude::*;
 
 include!(concat!(env!("RUSTIX_WAIT"), "/constants.rs"));

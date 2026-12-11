@@ -1214,10 +1214,16 @@ distinguishes a failed block from a failed disposition change with a mask
 rollback attempt. Ordinary post-setup returns preserve the exact result of
 both restoration calls against that saved pair. The pinned libc and Linux
 signal projections derive the exact eight-byte syscall mask, input filtering
-on GNU and saved-mask filtering on musl. The SIGCHLD action captures the
-supported fields, restores their kernel projection under the same libc,
-and discards pending SIGCHLD on a default or explicitly ignored
-disposition. The job-control model uses the same projected action, including
+on GNU and saved-mask filtering on musl. Each raw mask or action receipt
+carries the pending-set sample from its effect. The SIGCHLD action captures
+the supported fields and restores their kernel projection under the same
+libc. Installing a default or explicitly ignored disposition purges the
+SIGCHLD membership sampled at that effect. The current set may include
+later arrivals. The schedule's pending bit derives from SIGCHLD membership
+in the native set. The [guarded arrival proof](../src/process/wake.rs)
+admits arrival before or after an unrelated action's effect and rules out
+returning with that notification missing. The job-control model uses the
+same projected action, including
 musl's possible initial unmask of signals 33 and 34. Its returning queue
 sequence uses the pinned libc syscall ABI to derive an exact Linux
 `getpid`, `gettid` and `tgkill` prefix and preserves the first errno.

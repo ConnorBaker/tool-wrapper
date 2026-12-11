@@ -14,7 +14,7 @@ use vstd::{iset::ISet, prelude::*};
 mod libc {
     include!(concat!(env!("NATIVE_SIGNALS"), "/constants.rs"));
 }
-use libc::{SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SIGCHLD};
+use libc::{SIG_BLOCK, SIG_DFL, SIG_SETMASK, SIG_UNBLOCK, SIGCHLD};
 
 macro_rules! checked {
     ($kernel:ident, $call:expr) => {{
@@ -30,7 +30,7 @@ pub(super) enum Request { Mask(i32, Mask, bool), Child(i32, Action, bool) }
 
 pub(super) enum Effect {
     Mask { pending: ISet<i32>, saved:Option<Mask> },
-    Child { pending: ISet<i32>, remaining: ISet<i32>, previous: Option<Action> },
+    Child { pending: ISet<i32>, previous: Option<Action> },
 }
 
 pub(super) struct Call {
@@ -45,6 +45,15 @@ impl Call {
             Ok(Effect::Mask { pending, .. }) => Some(MaskChange {
                 pending, before:self.masks.0.members(), after:self.masks.1.members(),
             }),
+            _ => None,
+        }
+    }
+
+    // The disposition's immediate effect, before any new arrival.
+    pub(super) open spec fn disposition_pending(self) -> Option<ISet<i32>> {
+        match (self.request,self.result) {
+            (Request::Child(signal,action,_),Ok(Effect::Child { pending, .. })) =>
+                Some(raw_sigaction::purged(signal,action.sa_sigaction,pending)),
             _ => None,
         }
     }
@@ -117,11 +126,8 @@ pub(super) trait Linux {
                 &&& returned == raw(call)
                 &&& final(self).unread_errno() == (call.result is Err)
                 &&& match call.result {
-                    Ok(Effect::Child { pending, remaining, previous }) => {
-                        &&& *final(out) == previous
-                        &&& (previous is Some) == ((*old(out)) is Some)
-                        &&& signal == SIGCHLD ==> remaining == after_action(*action, pending)
-                    },
+                    Ok(Effect::Child { previous, .. }) =>
+                        *final(out) == previous && (previous is Some) == ((*old(out)) is Some),
                     Err(_) => true,
                     _ => false,
                 }
@@ -181,14 +187,13 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
         let copy = out.is_some();
         let Some(native) = &mut self.native else { unreachable!() };
         let ghost before = native.blocked();
-        let ghost pending = native.pending();
-        let result = raw_signals::change_mask(native,target,how,*set,copy);
+        let (result,pending) = raw_signals::change_mask(native,target,how,*set,copy);
         proof { raw_signals::mask_members(target,before,how,*set,copy); }
         let ghost after = native.blocked();
         let (value,error,detail) = match result {
             Ok(previous) => {
                 *out = previous;
-                (0,None,Ghost(Ok(Effect::Mask { pending,saved:previous })))
+                (0,None,Ghost(Ok(Effect::Mask { pending:pending@.signals,saved:previous })))
             },
             Err(errno) => (-1,Some(errno),Ghost(Err(errno))),
         };
@@ -226,7 +231,7 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
         let (value,error,detail) = match result {
             Ok(previous) => {
                 *out = previous;
-                (0,None,Ghost(Ok(Effect::Child { pending:pending@,remaining:native.pending(),previous })))
+                (0,None,Ghost(Ok(Effect::Child { pending:pending@.signals,previous })))
             },
             Err(errno) => (-1,Some(errno),Ghost(Err(errno))),
         };
@@ -240,12 +245,6 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
         self.errno = None;
         e
     }
-}
-
-pub(super) closed spec fn after_action(action: Action, pending: ISet<i32>) -> ISet<i32> {
-    if action.sa_sigaction == SIG_DFL || action.sa_sigaction == SIG_IGN {
-        pending.remove(SIGCHLD)
-    } else { pending }
 }
 
 // Used only for initialized out storage. None encodes a null out pointer.
@@ -437,7 +436,8 @@ fn install<K: Linux>(kernel: &mut K) -> (r: Result<Action, io::Error>)
         }),
         ({
             let call = final(kernel).calls().last();
-            call.result matches Ok(Effect::Child { pending, remaining, .. }) ==> remaining == pending.remove(SIGCHLD)
+            call.result matches Ok(Effect::Child { pending, .. }) ==>
+                call.disposition_pending() == Some(pending.remove(SIGCHLD))
         }),
 { include!(concat!(env!("NATIVE_SIGNALS"), "/default_child.rs")) }
 
@@ -450,8 +450,7 @@ fn restore_child<K: Linux>(kernel: &mut K, child: &Action) -> (r: Result<(), io:
             &&& call.request == Request::Child(SIGCHLD, *child, false) && r == report(call)
             &&& call.masks == (old(kernel).child_observation().0,final(kernel).child_observation().0)
         }),
-        final(kernel).calls().last().result matches Ok(Effect::Child { pending, remaining, .. }) ==>
-            remaining == after_action(*child, pending),
+
 { include!(concat!(env!("NATIVE_SIGNALS"), "/restore_child.rs")) }
 
 fn restore_mask<K: Linux>(kernel: &mut K, mask: &Mask) -> (r: Result<(), io::Error>)
