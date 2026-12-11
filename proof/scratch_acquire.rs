@@ -9,6 +9,7 @@ use crate::native_fdopendir::{self, BlockStat};
 pub(super) use crate::native_metadata::{Stat, file_identity};
 use crate::native_readdir::{self, Reader, ScanState};
 use crate::public_files::{Utf8, descriptor_path};
+use crate::unix_path::prefix;
 use crate::{
     acquire,
     native_commit::Abi,
@@ -696,29 +697,36 @@ verus! {
     {
         include!(concat!(env!("RUST_SCRATCH"),"/is_directory.rs"))
     }
+    fn entry_path(entry:&Key)->(path:Vec<u8>)
+        requires prepare::component(entry.name@),
+        ensures path@==prefix(entry.root@)+entry.name@,
+    {
+        include!(concat!(env!("RUST_SCRATCH"),"/entry_path.rs"))
+    }
+
     enum Action {Unlink, RemoveTree, Create{write:bool, mode:u32, exclusive:bool}}
     trait Mutate:Reader<World=DirectoryFacts> {
-        spec fn effects(&self)->Seq<(Seq<u8>,Seq<u8>,Action,Result<(),i32>)>;
+        spec fn effects(&self)->Seq<(Seq<u8>,Action,Result<(),i32>)>;
         spec fn closed(&self)->Seq<u32>;
         spec fn marker_status(&self)->Option<(u32,Result<Stat,i32>)>;
         type Created:Slot;
 
-        fn unlink(&mut self,root:&[u8],name:&[u8])->(r:Result<(),i32>)
-            requires root@==old(self).world().root, old(self).world().contents.contains_key(name@), !old(self).world().contents[name@].directory,
-            ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).effects()==old(self).effects().push((root@,name@,Action::Unlink,r)),
+        fn unlink(&mut self,path:&[u8],Ghost(name):Ghost<Seq<u8>>)->(r:Result<(),i32>)
+            requires path@==prefix(old(self).world().root)+name, old(self).world().contents.contains_key(name), !old(self).world().contents[name].directory,
+            ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).effects()==old(self).effects().push((path@,Action::Unlink,r)),
                 final(self).world()==(DirectoryFacts{contents:final(self).world().contents,..old(self).world()}),
-                final(self).world().contents==old(self).world().contents.remove(name@) || (r is Err && final(self).world().contents==old(self).world().contents);
-        fn remove_tree(&mut self,root:&[u8],name:&[u8])->(r:Result<(),i32>)
-            requires root@==old(self).world().root, old(self).world().contents.contains_key(name@), old(self).world().contents[name@].directory,
-            ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).effects()==old(self).effects().push((root@,name@,Action::RemoveTree,r)),
+                final(self).world().contents==old(self).world().contents.remove(name) || (r is Err && final(self).world().contents==old(self).world().contents);
+        fn remove_tree(&mut self,path:&[u8],Ghost(name):Ghost<Seq<u8>>)->(r:Result<(),i32>)
+            requires path@==prefix(old(self).world().root)+name, old(self).world().contents.contains_key(name), old(self).world().contents[name].directory,
+            ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).effects()==old(self).effects().push((path@,Action::RemoveTree,r)),
                 final(self).world()==(DirectoryFacts{contents:final(self).world().contents,..old(self).world()}),
-                final(self).world().contents.remove(name@)==old(self).world().contents.remove(name@),
-                final(self).world().contents.contains_key(name@) ==> r is Err && final(self).world().contents[name@].directory &&
-                    final(self).world().contents[name@].descendants.subset_of(old(self).world().contents[name@].descendants);
+                final(self).world().contents.remove(name)==old(self).world().contents.remove(name),
+                final(self).world().contents.contains_key(name) ==> r is Err && final(self).world().contents[name].directory &&
+                    final(self).world().contents[name].descendants.subset_of(old(self).world().contents[name].descendants);
         fn create(&mut self,root:&[u8],name:&[u8],write:bool,mode:u32,exclusive:bool)->(r:Result<Self::Created,i32>)
             requires root@==old(self).world().root, name@==old(self).world().context.marker_name, old(self).world().created is None,
                 old(self).world().marker==prepare::Marker::Missing,
-            ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).effects()==old(self).effects().push((root@,name@,Action::Create{write,mode,exclusive},match r {Ok(_)=>Ok(()),Err(e)=>Err(e)})),
+            ensures native_readdir::same_buffer(*old(self),*final(self)), final(self).effects()==old(self).effects().push((prefix(root@)+name@,Action::Create{write,mode,exclusive},match r {Ok(_)=>Ok(()),Err(e)=>Err(e)})),
                 final(self).closed()==old(self).closed(),
                 final(self).world()==(DirectoryFacts{marker:final(self).world().marker,created:final(self).world().created,..old(self).world()}),
                 final(self).world().created==match r {Ok(file)=>Some(file.slot()),Err(_)=>None};
@@ -740,9 +748,9 @@ verus! {
         requires entry.root@==old(io).world().root, prepare::component(entry.name@), listing@.contents==old(io).world().contents,
             prepare::allowed(listing@,old(io).world().context.directory,entry.name@,recursive),
         ensures native_readdir::same_buffer(*old(io),*final(io)), final(io).world()==(DirectoryFacts{contents:final(io).world().contents,..old(io).world()}),
-            final(io).effects()==old(io).effects().push((entry.root@,entry.name@,if recursive {Action::RemoveTree} else {Action::Unlink},
-                final(io).effects().last().3)),
-            r==match final(io).effects().last().3 {Ok(())=>Ok(()),Err(e)=>Err(Error::Os(e))},
+            final(io).effects()==old(io).effects().push((prefix(entry.root@)+entry.name@,if recursive {Action::RemoveTree} else {Action::Unlink},
+                final(io).effects().last().2)),
+            r==match final(io).effects().last().2 {Ok(())=>Ok(()),Err(e)=>Err(Error::Os(e))},
             ({
                 let parent=old(io).world().context.directory;
                 let event=prepare::Removal{parent,name:entry.name@,recursive,result:r};
@@ -770,10 +778,10 @@ verus! {
     fn create<K:Mutate>(io:&mut K,root:&[u8],marker:&[u8])->(r:Result<prepare::MarkerFile,i32>)
         requires prepare::component(marker@), root@==old(io).world().root, old(io).world().created is None,
             marker@==old(io).world().context.marker_name, old(io).world().marker==prepare::Marker::Missing,
-        ensures native_readdir::same_buffer(*old(io),*final(io)), final(io).effects()==old(io).effects().push((root@,marker@,Action::Create{write:true,mode:0o600,exclusive:true},final(io).effects().last().3)),
+        ensures native_readdir::same_buffer(*old(io),*final(io)), final(io).effects()==old(io).effects().push((prefix(root@)+marker@,Action::Create{write:true,mode:0o600,exclusive:true},final(io).effects().last().2)),
             final(io).world()==(DirectoryFacts{marker:final(io).world().marker,..old(io).world()}),
             final(io).world().created is None,
-            match final(io).effects().last().3 {
+            match final(io).effects().last().2 {
                 Err(e)=>r==Err(e) && final(io).closed()==old(io).closed(),
                 Ok(())=>final(io).marker_status() matches Some((slot,stat)) && final(io).closed()==old(io).closed().push(slot) &&
                     match (stat,r) {

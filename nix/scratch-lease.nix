@@ -248,7 +248,8 @@ runCommand "rust-linux-scratch-lease" { } ''
   } > "$out/std_read_dir.rs"
   body '^    fn finish_entries[(]' '^    }$' | sed 's/drop(list);/finish_entries(\&mut self.listing,list)/' > "$out/finish_entries.rs"
   cd ${staticRustLibSrc}/std/src
-  test "$(sed -n '1010p' sys/fs/unix.rs)" = '        self.dir.root.join(self.file_name_os_str())'
+  sed -n '1010s/self.dir.root.join(self.file_name_os_str())/crate::native_reservation::join(\&entry.root,\&entry.name)/p' sys/fs/unix.rs > "$out/entry_path.rs"
+  test -s "$out/entry_path.rs"
   test "$(sed -n '1014p' sys/fs/unix.rs)" = '        self.file_name_os_str().to_os_string()'
   test "$(sed -n '1060p' sys/fs/unix.rs)" = '        run_path_with_cstr(&self.path(), &lstat)'
   test "$(sed -n '1044p' sys/fs/unix.rs)" = '        cvt(unsafe { fstatat64(fd, name, &mut stat, libc::AT_SYMLINK_NOFOLLOW) })?;'
@@ -302,7 +303,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   body '^    fn is_directory[(]' '^    }$' | sed 's/entry.file_type()?.is_dir()/file_type(io,entry)? \& 0o170000 == S_IFDIR/' > "$out/is_directory.rs"
   {
     echo '{'
-    body '^    fn remove[(]' '^    }$' | sed 's/fs::remove_dir_all(entry.path())/io.remove_tree(\&entry.root,\&entry.name)/;s/fs::remove_file(entry.path())/io.unlink(\&entry.root,\&entry.name)/'
+    body '^    fn remove[(]' '^    }$' | sed 's/fs::remove_dir_all(entry.path())/io.remove_tree(\&entry_path(\&entry),verus_exec_expr!(Ghost(entry.name@)))/;s/fs::remove_file(entry.path())/io.unlink(\&entry_path(\&entry),verus_exec_expr!(Ghost(entry.name@)))/'
     echo '}'
   } > "$out/remove.rs"
   {
