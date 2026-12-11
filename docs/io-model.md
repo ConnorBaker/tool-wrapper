@@ -1723,8 +1723,22 @@ logical tool name, the program from that still-owned command and the original
 launch error. The diagnostic precedes command destruction, even when parent
 signal restoration also fails. Other outcomes make no launch diagnostic.
 `run_command` shares the supervision and destruction path with diagnostics
-disabled. The source-linked refinement covers returning diagnostic attempts.
-Stderr conversion, delivery and partial writes depend on the writer.
+disabled. The diagnostic uses the calling parent's current descriptor 2, even
+when the command configures a different child stderr. The pinned writer
+retains the accepted bytes of each returning write on that description.
+Without a suppressed `EBADF`, accepted bytes form a prefix of the diagnostic
+and success delivers the entire line. Rust may suppress `EBADF` for a
+formatter fragment and continue with the next one, so accepted bytes can
+then omit a lost fragment.
+
+This path leaves the caller's `SIGPIPE` disposition and mask in place. On an
+ordinary untraced process with an unblocked default disposition, a broken
+pipe can end the process after an accepted prefix and before command,
+scratch or callback cleanup. A blocked or ignored signal, or a handler
+that returns while preserving the relevant process state, permits the
+returning I/O and cleanup law. The standalone forwarding path still
+requires a successful explicit `SIGPIPE` guard before its diagnostic.
+[Native diagnostic writer](../proof/native_diagnostic.rs) · [Parent descriptor binding](../proof/native_parent.rs)
 
 The command retires before either the scratch owner or the callback is
 consumed. Setup and supervision errors discard the callback before releasing

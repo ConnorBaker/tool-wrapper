@@ -76,11 +76,12 @@ runCommand "linux-native-delivery" { } ''
     { echo '{'; cat; echo '}'; } > "$out/run-command.rs"
   {
     echo '{'
+    echo 'let mut written = None;'
     tail -n +2 "$TMPDIR/report-command" |
       sed -e 's/RunOutcome::/launch::CommandResult::/' \
-        -e 's/launch_failed(name, command.get_program(), error);/diagnostic.write(\&mut actor, name, command.program_word(), error);/' \
+        -e 's/launch_failed(name, command.get_program(), error);/written = Some(diagnostic.write(\&mut actor, name, command.program_word(), error));/' \
         -e 's/drop(command);/let retiring = verus_exec_expr!(Ghost(actor)); let (actor,callbacks) = command_drop::release(actor,command);/' \
-        -e 's/^        report$/        (report,retiring,actor,callbacks)/'
+        -e 's/^        report$/        (report,retiring,actor,callbacks,written)/'
     echo '}'
   } > "$out/report-retire.rs"
   test "$(wc -l < "$out/run-command.rs")" -eq 3

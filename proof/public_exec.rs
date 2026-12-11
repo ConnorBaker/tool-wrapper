@@ -34,7 +34,7 @@ pub(super) open spec fn usable<K: Linux>(io: &K) -> bool {
     !(io.errno_state() is Pending) && io.installed() is None && io.image().1 != SIG_ERR
 }
 
-pub(super) trait Kernel: Linux + InPlace {
+pub(super) trait Kernel: Linux + InPlace + FormatError<<Self as InPlace>::Error> {
     type Map: Ordered;
     type Command: Command;
     type Destruction: command_drop::Runtime;
@@ -42,9 +42,6 @@ pub(super) trait Kernel: Linux + InPlace {
     // These two observations admit the effects of caller-provided closures.
     spec fn returned(before: &Self, after: &Self, cmd: Self::Command, updated: Self::Command, error: Self::Error) -> bool;
     spec fn destroyed(before: &Self, after: &Self, cmd: Self::Command) -> bool;
-    spec fn lossy(bytes: Seq<u8>) -> Seq<u8>;
-    spec fn display(error: Self::Error) -> Seq<u8>;
-
     spec fn invalid_input() -> Self::Error;
     fn observe_process(&self)
         ensures self.tail().pid() > 0, self.tail().pid() == self.frame().0.0;
@@ -74,7 +71,13 @@ pub(super) trait Kernel: Linux + InPlace {
         ensures usable(final(self)), Self::destroyed(old(self),final(self),cmd),
             final(self).tail().table() == scope.table();
 
-    fn fragments(&self, name: &[u8], program: &[u8], error: &Self::Error,
+}
+
+pub(super) trait FormatError<E> {
+    spec fn lossy(bytes: Seq<u8>) -> Seq<u8>;
+    spec fn display(error: E) -> Seq<u8>;
+
+    fn fragments(&self, name: &[u8], program: &[u8], error: &E,
         after_name: &[u8], after_program: &[u8]) -> (r: Vec<Vec<u8>>)
         ensures diag::joined(r@) == Self::lossy(name@) + after_name@ + Self::lossy(program@)
             + after_program@ + Self::display(*error) + (b"\n")@;
@@ -124,7 +127,7 @@ fn drop_command<K:Kernel>(kernel:&mut K, command:K::Command)
     kernel.finish_destruction(command,scope,trace);
 }
 
-pub(super) open spec fn text<K: Kernel>(name: Seq<u8>, program: Seq<u8>, error: K::Error) -> Seq<u8> {
+pub(super) open spec fn text<K: FormatError<E>,E>(name: Seq<u8>, program: Seq<u8>, error: E) -> Seq<u8> {
     K::lossy(name) + (b" wrapper: error: exec ")@ + K::lossy(program) + (b": ")@
         + K::display(error) + (b"\n")@
 }
@@ -166,7 +169,7 @@ impl<'a, K: Kernel> Overlay<'a, K> {
             && (self.trace@[3] matches ExecEvent::Reported(label, program, error)
             && (self.receipt@ matches Some(r) && {
                 &&& diag::stderr_after(&self.dropped@,&self.kernel)
-                &&& diag::printed(&self.dropped@,&self.kernel,text::<K>(label,program,error),r)
+                &&& diag::printed(&self.dropped@,&self.kernel,text::<K,_>(label,program,error),r)
             }))
     }
 
@@ -222,17 +225,17 @@ impl<K: Kernel> Exec for Overlay<'_, K> {
         let ghost guarded = self.kernel;
         let receipt = include!(concat!(env!("PUBLIC_EXEC"), "/report.rs"));
         proof {
-            diag::through_guard(&self.dropped@,&guarded,&self.kernel,text::<K>(self.name@,program@,error),receipt);
+            diag::through_guard(&self.dropped@,&guarded,&self.kernel,text::<K,_>(self.name@,program@,error),receipt);
             self.receipt = Ghost(Some(receipt));
             self.trace = Ghost(self.trace@.push(ExecEvent::Reported(self.name@,program@,error)));
         }
     }
 }
 
-fn launch_failed<K: Kernel>(io: &mut K, name: &[u8], program: &[u8], error: &K::Error)
+pub(super) fn launch_failed<K: Linux + FormatError<E>,E>(io: &mut K, name: &[u8], program: &[u8], error: &E)
     -> (r: WriteResult)
-    requires diag::ready(old(io)),
-    ensures diag::stderr_after(old(io),final(io)), diag::printed(old(io),final(io),text::<K>(name@,program@,*error),r),
+    requires diag::returning_ready(old(io)),
+    ensures diag::stderr_returned(old(io),final(io)), diag::printed(old(io),final(io),text::<K,_>(name@,program@,*error),r),
 {
     let (after_name, after_program): (&[u8], &[u8]) = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/exec_text.rs"));
     let parts = io.fragments(name,program,error,after_name,after_program);

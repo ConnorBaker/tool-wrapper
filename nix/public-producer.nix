@@ -35,12 +35,12 @@ runCommand "linux-public-producer" { } ''
   {
     echo '{'
     method '^pub[(]super[)] fn run<' '^}' "$producer" |
-      sed -e 's/let report = io.supervise(command, \&scratch, true);/let (report,release,after) = native_supervise(pipes, name, command, \&scratch, true, signals, process, diagnostic, arch, libc);/' \
+      sed -e 's/let report = io.supervise(command, \&scratch, true);/let (report,release,after) = native_supervise(pipes, name, command, \&scratch, true, signals, process, arch, libc);/' \
         -e 's/^    finish(effects, exit, report, scratch, callback)$/    (producer::finish(resources, exit, report, scratch, callback),after,verus_exec_expr!(Ghost((report,release@))))/'
     echo '}'
   } > "$out/native-run.rs"
   sed -e 's/let tool = runner;/let tool = name;/' \
-    -e 's/producer::run(/native_run(pipes, signals, process, diagnostic, arch, libc,/' \
+    -e 's/producer::run(/native_run(pipes, signals, process, arch, libc,/' \
     "$out/run-then.rs" > "$out/native-run-then.rs"
   for fragment in supervisor-inputs native-run native-run-then; do
     test "$(wc -l < "$out/$fragment.rs")" -gt 3

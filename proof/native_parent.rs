@@ -23,6 +23,8 @@ use crate::{
 };
 use crate::{fork_mask, native_group, native_signals};
 #[cfg(pinned_response)]
+use crate::{diagnostic_exit::WriteResult, native_diagnostic as diag, native_invocation::Linux as Invocation, public_exec};
+#[cfg(pinned_response)]
 use supervised_command::{Child, Effect, HookBatch};
 
 verus! {
@@ -664,19 +666,36 @@ pub(crate) open spec fn launch_message(
 }
 
 #[cfg(pinned_response)]
+pub(crate) trait StderrActor: ForkTimeline + command_drop::Runtime {
+    type Stderr: diag::Linux + public_exec::FormatError<Error>;
+    spec fn stderr(&self) -> Self::Stderr;
+
+    // The stderr lock writes for this returning parent, using its current
+    // descriptor table. No separate actor or copied write history is admitted.
+    fn stderr_mut(&mut self) -> (r:&mut Self::Stderr)
+        ensures *r == old(self).stderr(), *final(r) == final(self).stderr(),
+            r.image().0 == old(self).table(), r.image().0 == descriptors(current_slots(old(self))),
+            r.frame().0.0 == old(self).pid(), diag::returning_ready(r),
+            final(self).pid() == old(self).pid(), stderr_frame(old(self),final(self));
+}
+
+#[cfg(pinned_response)]
+pub(crate) open spec fn stderr_frame<K:ForkTimeline>(before:&K, after:&K) -> bool {
+    &&& after.table() == before.table()
+    &&& after.pipe_history() == before.pipe_history()
+    &&& after.trace() == before.trace()
+    &&& crate::native_commit::unchanged_history(before,after)
+}
+
+#[cfg(pinned_response)]
 pub(crate) trait LaunchWriter<K:ForkTimeline> {
     spec fn enabled(&self) -> bool;
-    spec fn attempts(&self) -> Seq<ProgramDiagnostic>;
+    spec fn observed(before:&K, after:&K, operands:ProgramDiagnostic, reply:WriteResult) -> bool;
 
-    // Returning stderr attempts retain the physical launch and descriptor
-    // samples. Formatting and partial delivery remain at the writer boundary.
-    fn write(&mut self, actor:&mut K, name:&[u8], program:&[u8], error:&Error)
+    fn write(&mut self, actor:&mut K, name:&[u8], program:&[u8], error:&Error) -> (reply:WriteResult)
         requires old(self).enabled(),
-        ensures final(self).attempts() == old(self).attempts().push((name@,program@,*error)),
-            final(actor).table() == old(actor).table(),
-            final(actor).pipe_history() == old(actor).pipe_history(),
-            final(actor).trace() == old(actor).trace(),
-            crate::native_commit::unchanged_history(old(actor),final(actor));
+        ensures stderr_frame(old(actor),final(actor)),
+            Self::observed(old(actor),final(actor),(name@,program@,*error),reply);
 }
 
 #[cfg(pinned_response)]
@@ -685,10 +704,32 @@ struct Silent;
 #[cfg(pinned_response)]
 impl<K:ForkTimeline> LaunchWriter<K> for Silent {
     closed spec fn enabled(&self) -> bool { false }
-    closed spec fn attempts(&self) -> Seq<ProgramDiagnostic> { Seq::empty() }
+    closed spec fn observed(before:&K, after:&K, operands:ProgramDiagnostic, reply:WriteResult) -> bool { false }
 
-    fn write(&mut self, actor:&mut K, name:&[u8], program:&[u8], error:&Error) {
+    fn write(&mut self, actor:&mut K, name:&[u8], program:&[u8], error:&Error) -> WriteResult {
         unreachable!()
+    }
+}
+
+#[cfg(pinned_response)]
+pub(crate) struct StderrWriter;
+
+#[cfg(pinned_response)]
+impl<K:StderrActor> LaunchWriter<K> for StderrWriter {
+    open spec fn enabled(&self) -> bool { true }
+    open spec fn observed(before:&K, after:&K, operands:ProgramDiagnostic, reply:WriteResult) -> bool {
+        let start = before.stderr();
+        let end = after.stderr();
+        &&& start.image().0 == before.table()
+        &&& start.image().0 == descriptors(current_slots(before))
+        &&& start.frame().0.0 == before.pid()
+        &&& diag::stderr_returned(&start,&end)
+        &&& diag::printed(&start,&end,public_exec::text::<K::Stderr,_>(operands.0,operands.1,operands.2),reply)
+    }
+
+    fn write(&mut self, actor:&mut K, name:&[u8], program:&[u8], error:&Error) -> WriteResult {
+        let stderr = actor.stderr_mut();
+        public_exec::launch_failed(stderr,name,program,error)
     }
 }
 
@@ -697,8 +738,9 @@ pub(crate) struct ParentRelease<S,K> {
     pub(crate) command: Command,
     pub(crate) stage: Stage<Mask,Error>,
     pub(crate) restored: S,
+    pub(crate) supervised: K,
     pub(crate) retiring: K,
-    pub(crate) diagnostic: Option<ProgramDiagnostic>,
+    pub(crate) diagnostic: Option<(ProgramDiagnostic,WriteResult)>,
     pub(crate) callbacks: (Seq<command_drop::Receipt>,DescriptorTable),
 }
 
@@ -706,6 +748,16 @@ pub(crate) struct ParentRelease<S,K> {
 impl<S,K: ForkTimeline> ParentRelease<S,K> {
     pub(crate) closed spec fn inherited(&self) -> Option<((int,i32),DescriptorTable)> {
         inherited_from(&self.retiring)
+    }
+
+    pub(crate) open spec fn diagnosed<D:LaunchWriter<K>>(&self, want:Option<ProgramDiagnostic>) -> bool {
+        match (want,self.diagnostic) {
+            (Some(operands),Some((observed,reply))) => operands == observed
+                && stderr_frame(&self.supervised,&self.retiring)
+                && D::observed(&self.supervised,&self.retiring,operands,reply),
+            (None,None) => self.supervised == self.retiring,
+            _ => false,
+        }
     }
 }
 
@@ -741,11 +793,7 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
                 },
                 None => command.captures() == r.1@.command.captures(),
             }),
-        r.1@.diagnostic == launch_message(diagnostic_name,r.1@.command.line.program(),r.0),
-        final(diagnostic).attempts() == match r.1@.diagnostic {
-            Some(attempt) => old(diagnostic).attempts().push(attempt),
-            None => old(diagnostic).attempts(),
-        },
+        r.1@.diagnosed::<D>(launch_message(diagnostic_name,r.1@.command.line.program(),r.0)),
         command_drop::complete(r.1@.command.hooks@,r.1@.callbacks.0,r.1@.retiring.table(),r.1@.callbacks.1),
         r.2.table() == retire_configured_stdio(r.1@.callbacks.1,&r.1@.command),
         crate::native_commit::retains(&pipes,&r.1@.retiring),
@@ -767,10 +815,13 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
         assert(launch::reported(stage,delivery::watched_mask(),Error::ImplicitPipes,report));
         assert(launch::signal_reported(stage,&restored,report));
     }
-    let (report,retiring,after,callbacks) = include!(concat!(env!("NATIVE_DELIVERY"),"/report-retire.rs"));
+    let (report,retiring,after,callbacks,written) = include!(concat!(env!("NATIVE_DELIVERY"),"/report-retire.rs"));
     proof { crate::native_commit::retain(&pipes,&supervised,&retiring@); }
-    let receipt = Ghost(ParentRelease { command:owned, stage, restored, retiring:retiring@,
-        diagnostic:launch_message(diagnostic_name,owned.line.program(),report), callbacks:callbacks@ });
+    let receipt = Ghost(ParentRelease { command:owned, stage, restored, supervised, retiring:retiring@,
+        diagnostic:match written {
+            Some(reply) => Some((launch_message(diagnostic_name,owned.line.program(),report).unwrap(),reply)),
+            None => None,
+        }, callbacks:callbacks@ });
     (report,receipt,after)
 }
 

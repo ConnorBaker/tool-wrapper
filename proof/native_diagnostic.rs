@@ -1,7 +1,7 @@
 //! Refine stderr diagnostics to the pinned formatter and Linux write receipt.
 
 use crate::native_invocation::{self, Errno, Image, Linux as Invocation};
-use native_invocation::libc::SIG_IGN;
+use native_invocation::libc::{SIG_DFL, SIG_IGN, SIGPIPE};
 use std::cmp;
 use vstd::prelude::*;
 
@@ -41,8 +41,16 @@ pub(super) open spec fn description(image: Image, fd: i32) -> Option<int> {
     if fd >= 0 && image.0.contains_key(fd as u32) { Some(image.0[fd as u32].description) } else { None }
 }
 
+pub(super) open spec fn returning_ready<K: Invocation>(io: &K) -> bool {
+    io.installed() is None && !(io.errno_state() is Pending)
+}
+
 pub(super) open spec fn ready<K: Invocation>(io: &K) -> bool {
-    io.installed() is None && io.image().1 == SIG_IGN && !(io.errno_state() is Pending)
+    returning_ready(io) && io.image().1 == SIG_IGN
+}
+
+pub(super) open spec fn terminates_on_pipe<K: Invocation>(io: &K) -> bool {
+    io.image().1 == SIG_DFL && !io.frame().0.2.contains(SIGPIPE)
 }
 
 pub(super) open spec fn same_image<K: Invocation>(before: &K, after: &K) -> bool {
@@ -52,12 +60,13 @@ pub(super) open spec fn same_image<K: Invocation>(before: &K, after: &K) -> bool
 
 pub(super) trait Linux: Invocation<Auxiliary=Seq<Call>> + Sized {
     fn write(&mut self, fd: i32, buf: &[u8], count: usize) -> (raw: i64)
-        requires ready(old(self)), count <= buf.len(), count <= i64::MAX,
+        requires returning_ready(old(self)), count <= buf.len(), count <= i64::MAX,
         ensures same_image(old(self),final(self)),
             final(self).frame().1 == old(self).frame().1.push(final(self).frame().1.last()),
             ({
                 let call = final(self).frame().1.last();
                 &&& sink(call,old(self).image(),fd)
+                &&& call.broken_pipe ==> !terminates_on_pipe(old(self))
                 &&& call.offered == buf@ && call.count == count && call.raw == raw
                 &&& raw == -1 || 0 <= raw <= count
                 &&& final(self).errno_state() == if raw == -1 { Errno::Pending(call.errno) } else { Errno::Clear }
@@ -94,9 +103,10 @@ pub(super) closed spec fn sink(call: Call, image: Image, fd: i32) -> bool {
 #[verifier::inline]
 spec fn observed<K: Linux>(before: &K, after: &K, fd: i32, bytes: Seq<u8>, r: Result<usize, Error>) -> bool {
     let call = after.frame().1.last();
-    &&& same_image(before,after) && ready(after)
+    &&& same_image(before,after) && returning_ready(after)
     &&& after.frame().1 == before.frame().1.push(call)
     &&& sink(call,before.image(),fd)
+    &&& call.broken_pipe ==> !terminates_on_pipe(before)
     &&& call.offered == bytes
     &&& (call.raw == -1 || 0 <= call.raw <= call.count)
     &&& call.count == if bytes.len() <= READ_LIMIT { bytes.len() } else { READ_LIMIT as nat }
@@ -108,7 +118,7 @@ spec fn observed<K: Linux>(before: &K, after: &K, fd: i32, bytes: Seq<u8>, r: Re
 }
 
 fn descriptor_write<K: Linux>(io: &mut K, fd: i32, buf: &[u8]) -> (r: Result<usize, Error>)
-    requires ready(old(io)),
+    requires returning_ready(old(io)),
     ensures observed(old(io),final(io),fd,buf@,r),
 {
     let ghost before = *io;
@@ -116,7 +126,7 @@ fn descriptor_write<K: Linux>(io: &mut K, fd: i32, buf: &[u8]) -> (r: Result<usi
 }
 
 fn stderr<K: Linux>(io: &mut K, buf: &[u8]) -> (r: Result<usize, Error>)
-    requires ready(old(io)),
+    requires returning_ready(old(io)),
     ensures observed(old(io),final(io),2,buf@,r),
 { include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/stderr.rs")) }
 
@@ -135,31 +145,43 @@ spec fn written<K: Linux>(before: &K, after: &K) -> int {
     delivered(after.frame().1).len() - delivered(before.frame().1).len()
 }
 
-pub(super) open spec fn stderr_after<K: Linux>(before: &K, after: &K) -> bool {
+pub(super) open spec fn stderr_effect<K: Linux>(before: &K, after: &K) -> bool {
     let start = before.frame().1;
     let end = after.frame().1;
     &&& before.image().0 == after.image().0 && before.frame().0 == after.frame().0
-    &&& before.installed() == after.installed() && ready(after)
+    &&& before.installed() == after.installed() && returning_ready(after)
     &&& start.is_prefix_of(end)
     &&& forall|i:int| start.len() <= i < end.len() ==> sink(#[trigger] end[i],before.image(),2)
 }
 
+pub(super) open spec fn stderr_after<K: Linux>(before: &K, after: &K) -> bool {
+    stderr_effect(before,after) && ready(after)
+}
+
+pub(super) open spec fn stderr_returned<K: Linux>(before: &K, after: &K) -> bool {
+    let start = before.frame().1;
+    let end = after.frame().1;
+    &&& stderr_effect(before,after) && before.image().1 == after.image().1
+    &&& terminates_on_pipe(before) ==> forall|i:int| start.len() <= i < end.len() ==> !(#[trigger] end[i]).broken_pipe
+}
+
 proof fn followed<K: Linux>(before: &K, middle: &K, after: &K)
-    requires stderr_after(before,middle), stderr_after(middle,after),
-    ensures stderr_after(before,after),
+    requires stderr_returned(before,middle), stderr_returned(middle,after),
+    ensures stderr_returned(before,after),
 {
     let mid = middle.frame().1;
     let all = after.frame().1;
     assert forall|i:int| before.frame().1.len() <= i < all.len()
-        implies sink(#[trigger] all[i],before.image(),2) by {
+        implies sink(#[trigger] all[i],before.image(),2)
+            && (terminates_on_pipe(before) ==> !all[i].broken_pipe) by {
         if i < mid.len() { assert(all[i] == mid[i]); }
     }
 }
 
 #[verifier::loop_isolation(false)]
 fn write_all<K: Linux>(io: &mut K, data: &[u8]) -> (r: Result<(), Error>)
-    requires ready(old(io)),
-    ensures stderr_after(old(io),final(io)), prefix(old(io),final(io),data@,written(old(io),final(io))),
+    requires returning_ready(old(io)),
+    ensures stderr_returned(old(io),final(io)), prefix(old(io),final(io),data@,written(old(io),final(io))),
         (r is Ok) <==> written(old(io),final(io)) == data@.len(),
         r is Err ==> final(io).frame().1.len() > old(io).frame().1.len() &&
             match r {
@@ -170,11 +192,11 @@ fn write_all<K: Linux>(io: &mut K, data: &[u8]) -> (r: Result<(), Error>)
 {
     let mut buf = data;
     let ghost start = *io;
-    assert(stderr_after(&start,&start));
+    assert(stderr_returned(&start,&start));
     while !buf.is_empty()
         invariant buf.len() <= data.len(), buf@ == data@.skip((data.len()-buf.len()) as int),
             prefix(&start,io,data@,(data.len()-buf.len()) as int),
-            stderr_after(&start,io),
+            stderr_returned(&start,io),
         decreases buf.len(), io.interrupts(),
     {
         let ghost before = buf@;
@@ -183,7 +205,7 @@ fn write_all<K: Linux>(io: &mut K, data: &[u8]) -> (r: Result<(), Error>)
         let outcome = stderr(io, buf);
         proof {
             assert(io.frame().1.drop_last() =~= before_write.frame().1);
-            assert(stderr_after(&before_write,io));
+            assert(stderr_returned(&before_write,io));
             followed(&start,&before_write,io);
             let used = if let Ok(n) = outcome { n as int } else { 0 };
             assert(delivered(io.frame().1) =~= delivered(before_write.frame().1) + before.take(used));
@@ -205,8 +227,8 @@ fn is_ebadf(err: Error) -> (r: bool)
 { include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/ebadf.rs")) }
 
 fn fragment<K: Linux>(io: &mut K, data: &[u8]) -> (r: (Result<(), Error>, Ghost<bool>))
-    requires ready(old(io)),
-    ensures stderr_after(old(io),final(io)), r.1@ ==> r.0 is Ok && final(io).frame().1.last().errno == EBADF,
+    requires returning_ready(old(io)),
+    ensures stderr_returned(old(io),final(io)), r.1@ ==> r.0 is Ok && final(io).frame().1.last().errno == EBADF,
         prefix(old(io),final(io),data@,written(old(io),final(io))),
         (r.0 is Ok && !r.1@) <==> written(old(io),final(io)) == data@.len(),
         r.0 is Err ==> final(io).frame().1.len() > old(io).frame().1.len() &&
@@ -276,8 +298,8 @@ pub(super) trait Formatter {
 
 fn formatted<K: Linux>(io: &mut K, parts: &[Vec<u8>], at: usize)
     -> (r: (Result<(), Error>, Ghost<bool>))
-    requires ready(old(io)), at <= parts.len(),
-    ensures stderr_after(old(io),final(io)), !r.1@ ==> {
+    requires returning_ready(old(io)), at <= parts.len(),
+    ensures stderr_returned(old(io),final(io)), !r.1@ ==> {
         let text = joined(parts@.skip(at as int));
         &&& prefix(old(io),final(io),text,written(old(io),final(io)))
         &&& r.0 is Ok ==> written(old(io),final(io)) == text.len()
@@ -285,7 +307,7 @@ fn formatted<K: Linux>(io: &mut K, parts: &[Vec<u8>], at: usize)
     decreases parts.len() - at,
 {
     if at == parts.len() {
-        assert(stderr_after(io,io));
+        assert(stderr_returned(io,io));
         return (Ok(()),Ghost(false));
     }
     let ghost prior = *io;
@@ -324,8 +346,8 @@ fn formatted<K: Linux>(io: &mut K, parts: &[Vec<u8>], at: usize)
 
 pub(super) fn write_fragments<K: Linux>(io: &mut K, parts: &[Vec<u8>])
     -> (r: (Result<(), Error>, Ghost<bool>))
-    requires ready(old(io)),
-    ensures stderr_after(old(io),final(io)), printed(old(io),final(io),joined(parts@),r),
+    requires returning_ready(old(io)),
+    ensures stderr_returned(old(io),final(io)), printed(old(io),final(io),joined(parts@),r),
 {
     assert(parts@.skip(0) =~= parts@);
     formatted(io,parts,0)
