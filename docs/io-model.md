@@ -1483,6 +1483,14 @@ that error for this request. Linux added the syscall in 2.6.27.
 [Linux pipe allocation](https://man7.org/linux/man-pages/man2/pipe2.2.html) ·
 [Linux descriptor close](https://man7.org/linux/man-pages/man2/close.2.html)
 
+Opening `/dev/null` for stdio records each native open and its exact
+reply. Each interruption leaves the table unchanged and repeats the same
+request. A successful open adds the returned close-on-exec slot. The
+pinned musl success branch repeats the flag write on that slot and ignores
+its reply. That write preserves the already-set bit and has its own place
+in the same history. The Rust owner derives its description from the live
+slot after those calls.
+
 Rust prepares each redirection's source before the fork child modifies
 its standard streams. An owned source in slot 0, 1 or 2 gets a duplicate
 of the same open file description above 2, using `F_DUPFD_CLOEXEC`.

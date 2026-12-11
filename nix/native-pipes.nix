@@ -230,9 +230,9 @@ runCommand "rust-spawn-pipe-ownership" { } ''
         -e 's/mode_t mode = 0;/let mut syscall_mode = 0u32;/' \
         -e 's/if ((flags \& O_CREAT) || (flags \& O_TMPFILE) == O_TMPFILE) {/if (flags_u32 \& 0o100) != 0 || (flags_u32 \& tmpfile) == tmpfile {/' \
         -e 's/mode = va_arg(ap, mode_t);/syscall_mode = mode as u32;/' \
-        -e 's/int fd = __sys_open_cp(filename, flags, mode);/let fd = if matches!(abi, Abi::Arm) { io.raw_open_null(arm::__NR_OPENAT, Some(arm::AT_FDCWD), path, flags_u32 | arm::O_LARGEFILE, syscall_mode) } else { io.raw_open_null(x86::__NR_OPEN, None, path, flags_u32 | x86::O_LARGEFILE, syscall_mode) };/' \
-        -e 's/if (fd>=0 \&\& (flags \& O_CLOEXEC))/if fd.word >= 0 \&\& (flags_u32 \& O_CLOEXEC as u32) != 0 {/' \
-        -e 's/__syscall(SYS_fcntl, fd, F_SETFD, FD_CLOEXEC);/io.repeat_cloexec(fd.word as i32,2,1); }/'
+        -e 's/int fd = __sys_open_cp(filename, flags, mode);/let fd = if matches!(abi, Abi::Arm) { io.raw_open_null(arm::__NR_OPENAT, Some(arm::AT_FDCWD), path, flags_u32 | arm::O_LARGEFILE, syscall_mode) } else { io.raw_open_null(x86::__NR_OPEN, None, path, flags_u32 | x86::O_LARGEFILE, syscall_mode) }; proof! { io.descriptor_cut(); }/' \
+        -e 's/if (fd>=0 \&\& (flags \& O_CLOEXEC))/if fd >= 0 \&\& (flags_u32 \& O_CLOEXEC as u32) != 0 {/' \
+        -e 's/__syscall(SYS_fcntl, fd, F_SETFD, FD_CLOEXEC);/proof_decl! { let ghost allocated = *io; } repeat_cloexec(io,fd as i32,2,1); proof! { native_commit::retain(old(io),\&allocated,io); } }/'
       echo 'fd }'
     } > "$out/musl-open.rs"
   )
@@ -286,20 +286,21 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   {
     cat <<'VERUS'
     #[verus_spec(invariant
-        open_interrupted(call,start,io.null_attempts()), start == old(io).null_attempts(),
+        open_interrupted(call,start,io.history()), start == old(io).history(),
+        native_commit::retains(old(io),io),
         call == null_call(io.target(),path@,flags), io.target() == old(io).target(),
         path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001, mode == 0o666,
         io.table() == old(io).table(), io.null_device() == old(io).null_device(),
       io.pipe_history() == old(io).pipe_history(),
-        decreases io.open_interruptions(),
+        decreases io.interruptions_left(call),
     )]
     loop {
   VERUS
-    echo 'proof_decl! { let ghost prior = io.null_attempts(); }'
+    echo 'proof_decl! { let ghost prior = *io; }'
     sed -n '250,253p' "$pal" | sed \
       -e 's/cvt(f())/open_once(io, path, flags, mode)/' \
-      -e 's/Err(ref e) if e.is_interrupted() => {}/Err(error) if interrupted(io, \&error) => { proof! { append_reply(call, start, prior, open_reply::<K>(Err(error))); } }/' \
-      -e 's/other => return other/other => { proof! { append_reply(call, start, prior, open_reply::<K>(other)); } return other; }/'
+      -e 's/Err(ref e) if e.is_interrupted() => {}/Err(error) if interrupted(io, \&error) => { proof! { native_commit::retain(old(io),\&prior,io); append_reply(call,start,prior.history(),open_reply::<K>(Err(error))); } }/' \
+      -e 's/other => return other/other => { proof! { native_commit::retain(old(io),\&prior,io); append_reply(call,start,prior.history(),open_reply::<K>(other)); } return other; }/'
     echo '}'
   } > "$out/null-retry.rs"
 
