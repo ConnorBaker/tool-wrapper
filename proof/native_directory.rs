@@ -253,6 +253,7 @@ pub(super) fn fdreaddir<K:Directory+release::Streams>(io:&mut K,target:Target,fd
             },
         },
 {
+    proof { native_fdopendir::physical_view(io); }
     let ghost expected = old(io).slots()[fd as u32];
     let into_raw_fd = |fd:i32| -> (out:i32) ensures out==fd { fd };
     include!(concat!(env!("NATIVE_DIRSTREAM"),"/fdreaddir.rs"))

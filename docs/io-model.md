@@ -639,6 +639,17 @@ returned error remains the originally sampled adoption error. Destruction
 retires the same DIR allocation and removes its exact slot, leaving the
 enclosing level and unrelated descriptors unchanged.
 
+The owner resets the thread's errno before advancing its own cursor. A record
+is copied before any child action and keeps the observed type and filename.
+Dot entries are skipped. A null return uses the resulting errno to
+distinguish exhaustion from error. The last cursor and its allocation are
+retired before the parent can return an error or attempt its own removal.
+The admitted namespace gives each child coordinate one more component than
+its parent. Its finite height bounds recursive descent. Conditional progress
+also requires a finite stream of positive records per opened directory,
+including skipped records, and normally returning kernel calls. A buffered
+record may refer to an entry already removed by an earlier action.
+
 The initial pathname supplies one native resolution observation for its
 original spelling. A later operation derives its entry key from its own
 live base sample. Final removal uses the original spelling and enclosing

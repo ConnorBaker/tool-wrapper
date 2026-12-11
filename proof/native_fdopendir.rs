@@ -73,6 +73,11 @@ pub(super) trait State: Observed<Context=Context<Self::FrameShape>> {
     type Stream: ScanState;
 }
 
+pub(super) proof fn physical_view<K:State>(io:&K)
+    ensures io.frame()==io.context().frame, io.slots()==io.context().slots,
+        io.allocations()==io.context().allocations, io.returning_context()==io.context().returning_context,
+{}
+
 pub(super) trait Directory:State+native_directory_stat::Kernel {
     // Linux F_GETFL ignores the unused variadic word. The C call has
     // no third argument and its hardware register value is unspecified.
