@@ -787,6 +787,13 @@ and return to Rust. The pinned Rust library can inspect the slot with
 preserves the table and aborts on `EBADF`. The retirement trace projects
 the consuming close, with a valid, live slot at the destructor boundary.
 [Pinned destructor and compiled scope](../nix/tests/editor-unwind.py)
+
+Retirement is a property of the table at the end of the publication
+scope. A later action in the same process can acquire the same numeric
+slot with a new description. It leaves the publication observations and
+their corresponding table samples intact. A named cleanup on the same
+actor starts at that scope boundary and can therefore inherit its table.
+
 The initial destination check uses the resolved path and the current
 working directory selector. The final check uses the basename and the
 descriptor returned by the parent open. Both preserve the raw error
@@ -811,10 +818,14 @@ producer entry, the directory stays owned during command construction and
 supervision. It is released on rejected construction or supervision and
 after a publication attempt. A cleanup failure can leave the directory or
 some of its contents. The destructor's reply does not change the report.
-These laws require the directory's pathname to keep identifying the private
-reservation until cleanup and the cleanup call to return. Ordinary Rust
-destruction is conditional on control reaching a drop point. Process death,
-deliberate leaks and abandoned nonreturning calls can skip cleanup.
+For `PendingOutput` and `Tool::publish_output`, attributing the removals
+to the original private reservation requires its pathname to keep identifying
+that directory until cleanup. The retained `TempDir` owns the pathname and
+resolves it at removal. Under the named removal law, the binding admitted
+at that lookup must stay stable during traversal. This law needs the cleanup
+call to return. Ordinary Rust destruction is conditional on control reaching
+a drop point. Process death, deliberate leaks and abandoned nonreturning
+calls can skip cleanup.
 
 The error's display labels the installation knowledge and, for a pre-rename
 I/O failure, identifies the original operation. It delegates error text to the

@@ -820,13 +820,16 @@ proof fn frozen_cuts<I:Observations,P:NativePath,C:Editor>(
     before:&I, after:&I, abi:Abi, start:int, cuts:Seq<Cut<P,C>>,
 )
     requires before.history().is_prefix_of(after.history()), carries_slots(before,after),
-        journal::<P,C>(abi,before.history(),start,cuts), slot_journal(before,start,cuts),
+        cursor(start,cuts,cuts.len() as int) <= before.history().len(),
+        journal::<P,C>(abi,before.history().take(cursor(start,cuts,cuts.len() as int)),start,cuts),
+        slot_journal(before,start,cuts),
     ensures
         journal::<P,C>(abi,after.history().take(cursor(start,cuts,cuts.len() as int)),start,cuts),
         slot_journal(after,start,cuts),
         chronology(after.history(),cuts) =~= chronology(before.history(),cuts),
 {
-    assert(after.history().take(before.history().len() as int) =~= before.history());
+    let end = cursor(start,cuts,cuts.len() as int);
+    assert(after.history().take(end) =~= before.history().take(end));
     assert forall|i:int| 0 <= i < cuts.len() implies {
         let cut = #[trigger] cuts[i];
         slot_step(after,cursor(start,cuts,i),cut.0,cut.1)
@@ -870,15 +873,26 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         &&& tracks(self.events(),self.parent,true)
     }
 
+    pub(super) closed spec fn retirement_cut(&self) -> int {
+        close_at(close_at(self.end(),self.parent),self.staged)
+    }
+
     spec fn retirement(&self) -> bool {
         let raw = &self.io.kernel;
-        let begin = self.end();
-        let middle = close_at(begin,self.parent);
-        let last = close_at(middle,self.staged);
+        let middle = close_at(self.end(),self.parent);
         &&& self.sealed@
-        &&& last == raw.history().len()
-        &&& close_observed(raw,self.io.abi,begin,self.parent)
+        &&& self.retirement_cut() <= raw.history().len()
+        &&& close_observed(raw,self.io.abi,self.end(),self.parent)
         &&& close_observed(raw,self.io.abi,middle,self.staged)
+    }
+
+    pub(super) closed spec fn continued(&self, before:&Self) -> bool {
+        &&& self.io.abi == before.io.abi && self.target == before.target
+        &&& self.start == before.start && self.cuts == before.cuts
+        &&& self.parent == before.parent && self.staged == before.staged
+        &&& self.sealed == before.sealed
+        &&& before.io.kernel.history().is_prefix_of(self.io.kernel.history())
+        &&& carries_slots(&before.io.kernel,&self.io.kernel)
     }
 
     pub(super) closed spec fn native_receipts(&self) -> bool {
@@ -976,7 +990,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
             borrowed(#[trigger] self.io.kernel.slots_at(i),owner.fd,self.description(owner))
     }
 
-    #[verifier::rlimit(40)]
+    #[verifier::rlimit(80)]
     proof fn owner_opened(&self, owner:Owner, parent:bool)
         requires self.native_receipts(), self.slot_tracking(),
             (if parent { self.parent } else { self.staged }) == Some(owner),
@@ -1074,8 +1088,8 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
     }
 
     pub(super) closed spec fn publication_descriptors(&self) -> bool {
-        let slots_at_return = current_slots(&self.io.kernel);
-        &&& self.retired()
+        let slots_at_return = self.io.kernel.slots_at(self.retirement_cut());
+        &&& self.recorded() && self.slot_tracking() && self.retirement()
         &&& self.staged matches Some(file) ==> {
             &&& self.live_through(file,self.cuts@.len() as int)
             &&& !has_slot(slots_at_return,file.fd)
@@ -1086,6 +1100,36 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
             &&& self.staged matches Some(file) &&
                 (file.fd != parent.fd && self.description(file) != self.description(parent))
         }
+    }
+
+    proof fn preserve_live(&self,before:&Self,owner:Owner)
+        requires self.continued(before), before.recorded(),
+            0 <= owner.position@ < before.cuts@.len(),
+            before.live_through(owner,before.cuts@.len() as int),
+        ensures self.live_through(owner,self.cuts@.len() as int),
+            self.description(owner) == before.description(owner),
+    {
+        before.lifted_at(owner.position@);
+        let acquired = before.cuts@[owner.position@].0;
+        assert(self.io.kernel.slots_at(acquired) == before.io.kernel.slots_at(acquired));
+        assert forall|i:int| acquired <= i <= self.end() implies
+            borrowed(#[trigger] self.io.kernel.slots_at(i),owner.fd,self.description(owner)) by {
+            assert(self.io.kernel.slots_at(i) == before.io.kernel.slots_at(i));
+        }
+    }
+
+    pub(super) proof fn preserve_publication_descriptors(&self,before:&Self)
+        requires self.continued(before), before.publication_descriptors(),
+        ensures self.publication_descriptors(), self.native_receipts(),
+            self.events() == before.events(), self.retirement_cut() == before.retirement_cut(),
+    {
+        let (old,new) = (&before.io.kernel,&self.io.kernel);
+        frozen_cuts(old,new,self.io.abi,self.start@,self.cuts@);
+        carry_close_observation(old,new,self.io.abi,self.end(),self.parent);
+        carry_close_observation(old,new,self.io.abi,close_at(self.end(),self.parent),self.staged);
+        assert(new.slots_at(self.retirement_cut()) == old.slots_at(before.retirement_cut()));
+        if let Some(owner) = self.staged { self.preserve_live(before,owner); }
+        if let Some(owner) = self.parent { self.preserve_live(before,owner); }
     }
 
     #[verifier::rlimit(35)]
@@ -1148,6 +1192,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Publication<P,File,C,Error> for Nat
 
     closed spec fn retired(&self) -> bool {
         self.recorded() && self.slot_tracking() && self.retirement()
+            && self.retirement_cut() == self.io.kernel.history().len()
     }
 
     fn close_scope(&mut self) {
@@ -1159,6 +1204,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Publication<P,File,C,Error> for Nat
             let after = &self.io.kernel;
             carry_slots(&baseline,&middle,after);
             carry_close_observation(&middle,after,self.io.abi,self.end(),self.parent);
+            assert(baseline.history().take(self.end()) =~= baseline.history());
             frozen_cuts(&baseline,after,self.io.abi,self.start@,self.cuts@);
             self.sealed = Ghost(true);
         }

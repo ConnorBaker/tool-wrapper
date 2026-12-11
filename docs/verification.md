@@ -275,8 +275,12 @@ the native trace's directory-sync check.
 The native fixture injects `EINTR` into close and checks its single
 attempt, position before staging-directory removal and preservation of the
 original success, staged sync error, rename error or directory-sync error.
-The staging removal refinement receives its own cleanup port. A remaining
-join carries the post-close publication table into that traversal's scope.
+The publication receipt uses the descriptor map at the end of its close
+scope. An append-only extension preserves the native calls, table samples
+and retired-owner facts for that prefix, including when a later operation
+reuses a retired slot. The staging removal refinement still receives its
+own cleanup port. A remaining join carries the post-close table into that
+traversal's scope.
 [Compiler gate](../nix/tests/editor-unwind.py) · [Pinned drop](../nix/native-commit.nix)
 · [Native trace](../nix/tests/producer_effects.py)
 
