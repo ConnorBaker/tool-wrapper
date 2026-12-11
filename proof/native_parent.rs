@@ -12,7 +12,7 @@ use crate::path_coordinates::WorkingDirectory;
 #[cfg(pinned_response)]
 use crate::publication::Publication;
 use crate::reap;
-use crate::signals::{self, SignalIo};
+use crate::signals::{self, SignalIo, SignalState};
 use crate::staged::Duplicate;
 use crate::supervision::DirectChild;
 use crate::wake::{self, Timeline};
@@ -59,7 +59,7 @@ pub(crate) trait ForkTimeline: Linux<Error=Error> + native_group::Observed
             ({
                 let receipts = self.trace().skip(start@.len() as int)
                     .filter_map(|e:launch_channel::Event| launch_channel::mask_of(e));
-                if receipts.is_empty() { native.blocked() == prior.blocked() } else {
+                if receipts.len() == 0 { native.blocked() == prior.blocked() } else {
                     let receipt = receipts.last();
                     &&& fork_mask::captured(receipt) && fork_mask::saved(receipt)
                     &&& receipt.entry == prior.blocked() && native.blocked() == receipt.returned
