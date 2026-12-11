@@ -538,6 +538,17 @@ coordinate. The standard-library directory builder then reports invalid input
 before a kernel directory request. This failure retains the coordinate and
 the original Rust error.
 
+Scratch release opens `.` relative to the original live slot. Each
+interrupted open leaves that slot and every other binding intact. A success
+creates one fresh close-on-exec description of the same directory, and a
+terminal error creates no descriptor. Both outcomes close the original
+slot once before any cleanup using the reopened owner. A returning close
+retires its slot even when Linux reports an error. The destructor discards
+that return word, and the descriptor history retains it at the close cut.
+The law assumes a live, exclusively owned slot and a returning Linux
+operation. The close cut starts at the libc call, after Rust's optional
+I/O-safety precheck.
+
 The descriptor-relative listing opens a stream on the retained candidate’s
 procfs spelling. A successful open through that scoped procfs mount refers
 to the same inode through a new close-on-exec open description and a fresh

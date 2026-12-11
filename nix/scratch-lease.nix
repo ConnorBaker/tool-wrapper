@@ -67,24 +67,39 @@ runCommand "rust-linux-scratch-lease" { } ''
   test "$(sed -n '91p' src/fs/at.rs)" = '        backend::fs::syscalls::openat(dirfd.as_fd(), path, oflags, create_mode)'
   test "$(sed -n '77p' src/backend/linux_raw/fs/syscalls.rs)" = '    let flags = flags | OFlags::LARGEFILE;'
   test "$(sed -n '79p' src/backend/linux_raw/fs/syscalls.rs)" = '    unsafe { ret_owned_fd(syscall_readonly!(__NR_openat, dirfd, path, flags, mode)) }'
-  sed -n '69,72p' src/io/errno.rs | sed -e 's/f()/io.openat(at,path,flags | OFlags::LARGEFILE,mode)/' \
+  sed -n '69,72p' src/io/errno.rs | sed -e 's/f()/io.openat(path,flags | OFlags::LARGEFILE,mode)/' \
     -e 's/Errno::INTR/EINTR/' > "$out/retry.rs"
 
   {
     echo '{'
     body '^fn open_directory[(]' '^}$' | sed \
-      's/Ok(retry_on_intr(|| openat(\&at, path, flags, Mode::empty()))?.into())/retry_open(io, at, path, flags, 0)/'
+      's/Ok(retry_on_intr(|| openat(\&at, path, flags, Mode::empty()))?.into())/retry_open(io, path, flags, 0)/'
     echo '}'
   } > "$out/open.rs"
   {
     echo '{'
-    body '^    fn independent[(]' '^    }$' | sed -e 's/open_directory(lease, /open_directory(\&mut self.kernel, At::Held(lease), /' \
+    sed -n '77,79p' src/backend/linux_raw/fs/syscalls.rs | sed \
+      -e 's/OFlags::LARGEFILE/large/' \
+      -e 's/unsafe { ret_owned_fd(syscall_readonly!(__NR_openat, dirfd, path, flags, mode)) }/native_commit::owned_fd(io.reopen_at(target,OpenRequest{opcode,start:Some(dirfd),path,flags,mode},owner))/'
+    echo '}'
+  } > "$out/release_openat.rs"
+  sed -n '69,72p' src/io/errno.rs | sed -e 's/match f()/match next/' -e 's/Errno::INTR/EINTR/' > "$out/release_retry.rs"
+  {
+    echo '{'
+    body '^fn open_directory[(]' '^}$' | sed \
+      -e 's/OFlags::RDONLY/rdonly/g;s/OFlags::DIRECTORY/directory/g;s/OFlags::NOFOLLOW/nofollow/g;s/OFlags::CLOEXEC/cloexec/g' \
+      -e 's/Ok(retry_on_intr(|| openat(\&at, path, flags, Mode::empty()))?.into())/reopen_retry(io,target,owner,path,flags,0)/'
+    echo '}'
+  } > "$out/release_open.rs"
+  {
+    echo '{'
+    body '^    fn independent[(]' '^    }$' | sed -e 's/open_directory(lease, /reopen_directory(\&mut self.kernel, self.target, lease, /' \
       -e 's/Path::new("\([^"]*\)")/b"\1"/' -e 's/self\.0/self.path/'
     echo '}'
   } > "$out/independent.rs"
   {
     echo '{'
-    body '^    fn relinquish[(]' '^    }$' | sed 's/drop(lease)/close_owned(\&mut self.kernel, lease)/'
+    body '^    fn relinquish[(]' '^    }$' | sed 's/drop(lease)/close_owned(\&mut self.kernel, self.target, lease)/'
     echo '}'
   } > "$out/relinquish.rs"
   {
@@ -111,7 +126,7 @@ runCommand "rust-linux-scratch-lease" { } ''
     echo '{'
     body '^    fn open[(]' '^    }$' | sed \
       -e 's/DirBuilder::new().mode(\([^)]*\)).create(\&self.0)/mkdir(maker,target,\&self.0,\1)/' \
-      -e 's/open_directory(CWD, \&self.0)/open_directory(\&mut self.1, At::Cwd, \&self.0)/' \
+      -e 's/open_directory(CWD, \&self.0)/open_directory(\&mut self.1, \&self.0)/' \
       -e 's/e.kind() == io::ErrorKind::AlreadyExists/matches!(e,Error::Os(EEXIST))/;s/e.kind() == io::ErrorKind::NotFound/e == ENOENT/;s/Err(e) => Err(e),/Err(e) => Err(Error::Os(e)),/'
     echo '}'
   } > "$out/acquire_open.rs"
@@ -428,7 +443,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   body '^    fn remove[(]self, _: &File[)]' '^    }$' > "$TMPDIR/release-remove"
   test "$(tail -1 "$TMPDIR/release-remove")" = '        (self, reply)'
   sed -n 's/let reply = fs::remove_dir_all(self.0);/run_named(kernel,target,path,observed)/p' "$TMPDIR/release-remove" > "$out/release_remove.rs"
-  body '^    fn retire[(]' '^    }$' | sed 's/drop(file);/close_owned(\&mut self.kernel,file)/' > "$out/retire.rs"
+  body '^    fn retire[(]' '^    }$' | sed 's/drop(file);/close_owned(\&mut self.kernel,self.target,file)/' > "$out/retire.rs"
   body '^    fn anchor[(]' '^    }$' > "$TMPDIR/anchor"
   sed -n '1,2p' "$TMPDIR/anchor" | sed 's/let entry = //;s/self.0.as_os_str().as_bytes()/self.0.as_slice()/;s/?;$//' > "$out/public_entry.rs"
   sed -n '3,4p' "$TMPDIR/anchor" | sed '1i{' | sed '$a}' | sed 's/absolute(OsStr::from_bytes(entry))/coordinates::absolute_entry(io,entry,coordinate)/' > "$out/public_anchor.rs"

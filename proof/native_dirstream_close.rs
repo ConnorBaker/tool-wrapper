@@ -51,8 +51,9 @@ pub(crate) open spec fn release_order(
 }
 
 pub(crate) open spec fn observed_close<I:Physical + ?Sized>(before:&I, after:&I, call:Call, raw:i64)->bool {
+    &&& call is Close
     &&& after.history()==before.history().push((call,native_commit::unit_word(raw)))
-    &&& native_commit::carries_slots(before,after)
+    &&& native_commit::carrying_close(before,after,call->Close_1,native_commit::unit_word(raw))
     &&& native_commit::current_slots(after)==after.slots()
 }
 

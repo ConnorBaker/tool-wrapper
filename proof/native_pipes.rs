@@ -89,6 +89,14 @@ pub(super) struct Lease {
     cloexec: bool,
 }
 
+impl Lease {
+    pub(super) fn opened_directory(slot: u32, Ghost(description): Ghost<int>) -> (r: Self)
+        ensures r.slot() == slot, r.description() == description, r.close_on_exec(),
+    {
+        Lease { slot, description: Ghost(description), bytes: Ghost(Seq::empty()), offset: Ghost(0), cloexec: true }
+    }
+}
+
 impl OpenFile for Lease {
     closed spec fn slot(&self) -> u32 { self.slot }
     closed spec fn description(&self) -> int { self.description@ }
