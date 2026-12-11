@@ -818,6 +818,14 @@ pre-commit gates at `9f88c18`. Verus discharged 2,591 items on each. The
 linked process checks cover the exact process and thread operands sent to
 Linux for self-signalling. [Published library revision](https://github.com/ConnorBaker/tool-wrapper/commit/9f88c18791a623e28c9bcecc400bb26581f3a9c9)
 
+Both consumers pin this archive as
+`sha256-gJrKvI3qW1bbr4umoU0erFszkzPGvH2ezYwTjP5MW+0=`.
+
+| Destination | Checks against `9f88c18` |
+| --- | --- |
+| Tujob main `228a341c` | The packaged executable, 274 Rust tests, formatting and Clippy passed on both architectures. [Published pin](https://github.com/ConnorBaker/nix-tujob/commit/228a341ca8fa4f7efee196ba3dbcd38c5981ab4f) |
+| Nixpkgs CUDA branch `76469ebb` | Both architectures passed 118 library tests, six wrapper tests and the packaged CUDA 13.5.37 regressions. Packaged CUDA 12.6.85 passed on x86-64. CUDA 11 coverage used synthetic fixtures. [Published pin](https://github.com/ConnorBaker/nixpkgs/commit/76469ebbe8fb765166de8ec09c82d8c59d1a1e0c) |
+
 Both architectures passed the Rust, Verus, process, Kani, formatting and
 pre-commit gates at `1071366`. Verus discharged 2,532 items on each.
 Both consumer pins use source hash
