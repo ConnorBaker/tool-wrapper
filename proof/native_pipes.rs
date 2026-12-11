@@ -612,6 +612,7 @@ trait Linux: PipeKernel + DeviceKernel {
 
     fn record_closed_input(&mut self, end: Ghost<FileDesc>)
         ensures native_commit::unchanged_history(old(self),final(self)),
+            final(self).target() == old(self).target(), final(self).checks_ub() == old(self).checks_ub(),
             final(self).table() == old(self).table(),
             final(self).pipe_history().closed_input == old(self).pipe_history().closed_input.push(end@),
             final(self).pipe_history().launches == old(self).pipe_history().launches,
