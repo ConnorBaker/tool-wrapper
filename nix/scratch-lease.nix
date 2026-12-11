@@ -133,7 +133,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   body '^    fn discard[(]' '^    }$' | sed 's/drop(dir);/close_candidate(\&mut self.1, dir)/' > "$out/discard.rs"
   {
     echo '{'
-    body '^    fn metadata[(]' '^    }$' | sed 's/dir.metadata()/io.fstat(dir)/;s/info.uid()/info.uid/;s/info.mode()/info.mode/'
+    body '^    fn metadata[(]' '^    }$' | sed 's/dir.metadata()/info/;s/info.uid()/info.uid/;s/info.mode()/info.mode/'
     echo '}'
   } > "$out/metadata.rs"
   awk '/^pub[(]crate[)] fn file_identity[(]/{getline;print;exit}' ${../src/files.rs} | sed 's/info.dev()/info.dev/;s/info.ino()/info.ino/' > "$out/identity.rs"

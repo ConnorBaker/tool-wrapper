@@ -105,20 +105,50 @@ verus! {
     pub(in crate::scratch_lease) enum Location {
         Path(Seq<u8>),
     }
-    trait Status {
-        spec fn sampled(&self)->(u32,Result<Stat,i32>);
-        fn fstat<F:File>(&mut self, dir:&F)->(r:Result<Stat,i32>)
-            ensures final(self).sampled()==(dir.slot(),r),
-                r matches Ok(s) ==> (s.dev,s.ino)==dir.identity();
+    spec fn owns_candidate<K:Linux>(io:&K,dir:K::File)->bool {
+        descriptor_view(io).contains_key(dir.slot()) &&
+            descriptor_view(io)[dir.slot()].description==dir.description()
     }
-    fn metadata<K:Status,F:File>(io:&mut K, dir:&F)->(r:Result<acquire::Directory,i32>)
-        ensures final(io).sampled().0==dir.slot(), match (final(io).sampled().1,r) {
-            (Ok(s),Ok(d)) => d.identity==(s.dev,s.ino) && d.identity==dir.identity() && d.uid==s.uid && d.mode==s.mode,
-            (Err(e),Err(reported)) => reported==e, _=>false,
-        },
+    trait CandidateStatus:Linux + native_fd_status::Kernel {
+        // A successful status of this retained Linux descriptor names its inode.
+        proof fn observed_candidate_inode(
+            &self,target:Target,dir:Self::File,receipt:native_fd_status::Receipt,info:Stat,
+        )
+            requires owns_candidate(self,dir), dir.slot()<=i32::MAX,
+                native_fd_status::observed(target,self.linked(),dir.slot() as i32,receipt,Ok(info)),
+            ensures (info.dev,info.ino)==dir.identity();
+    }
+
+    spec fn sampled_directory(answer:Result<Stat,i32>)->Result<acquire::Directory,i32> {
+        match answer {
+            Ok(info)=>Ok(acquire::Directory{identity:(info.dev,info.ino),uid:info.uid,mode:info.mode}),
+            Err(errno)=>Err(errno),
+        }
+    }
+
+    fn directory_metadata(info:Result<Stat,i32>)->(r:Result<acquire::Directory,i32>)
+        ensures r==sampled_directory(info),
     {
         include!(concat!(env!("RUST_SCRATCH"),"/metadata.rs"))
     }
+
+    fn metadata<K:CandidateStatus>(io:&mut K,target:Target,dir:&K::File)
+        ->(r:(Result<acquire::Directory,i32>,Ghost<(Result<Stat,i32>,native_fd_status::Receipt)>))
+        where K::File:Slot
+        requires owns_candidate(old(io),*dir),
+        ensures native_path_status::preserved(old(io),final(io)),
+            native_fd_status::observed(target,old(io).linked(),dir.slot() as i32,r.1@.1,r.1@.0),
+            r.0==sampled_directory(r.1@.0),
+            r.0 matches Ok(d) ==> d.identity==dir.identity(),
+    {
+        let slot=dir.raw();
+        let (info,receipt)=native_fd_status::fstat(io,target,slot);
+        proof {
+            if let Ok(stat)=info {old(io).observed_candidate_inode(target,*dir,receipt@,stat);}
+        }
+        (directory_metadata(info),Ghost((info,receipt@)))
+    }
+
     spec fn binding_observed<K:native_path_status::Kernel>(
         before:&K,after:&K,target:Target,path:Seq<u8>,r:Result<Option<FileIdentity>,i32>,
     )->bool {
@@ -1388,15 +1418,15 @@ verus! {
         }
     }
 
-    struct NativeScratch<K:Linux,M,S,C,B,R> {
-        path:ScratchPath<K>, mkdir:M, status:S, cwd:Cwd<C>, flock:B, listing:Option<R>, target:Target,
+    struct NativeScratch<K:Linux,M,C,B,R> {
+        path:ScratchPath<K>, mkdir:M, cwd:Cwd<C>, flock:B, listing:Option<R>, target:Target,
         cursor:Ghost<Option<ListingKey>>,
         anchor:Ghost<Option<(Seq<u8>,Result<(),Reason<i32>>)>>,
         candidate:Ghost<Candidate<K::File>>,
     }
 
-    impl<K:Linux,M:MakeDirectory,S:Status,C:CwdKernel,B:Blocking,R:ReadDirectory> acquire::Acquire
-        for NativeScratch<K,M,S,C,B,R> where K::File:Slot {
+    impl<K:CandidateStatus,M:MakeDirectory,C:CwdKernel,B:Blocking,R:ReadDirectory> acquire::Acquire
+        for NativeScratch<K,M,C,B,R> where K::File:Slot {
         type Error=Error;
         type Handle=K::File;
         type Listing=DirectoryEntries<R>;
@@ -1406,8 +1436,7 @@ verus! {
         }
         closed spec fn consistent(&self)->bool {
             &&& self.candidate@.owner matches Some(f) ==> self.anchored() && !self.path.0@.contains(0u8) &&
-                descriptor_view(&self.path.1).contains_key(f.slot()) &&
-                descriptor_view(&self.path.1)[f.slot()].description==f.description()
+                owns_candidate(&self.path.1,f)
             &&& match self.listing {
                 Some(io)=>self.cursor@ is None && io.frame().listing.opened is None &&
                     io.frame().listing.stream is None && io.returning_context(),
@@ -1470,8 +1499,15 @@ verus! {
         }
 
         fn metadata(&mut self,dir:&K::File)->Result<acquire::Directory,Error> {
-            let result=match metadata(&mut self.status,dir) {Ok(status)=>Ok(status),Err(e)=>Err(Error::Os(e))};
+            let (sample,receipt)=metadata(&mut self.path.1,self.target,dir);
+            let result=match sample {Ok(status)=>Ok(status),Err(e)=>Err(Error::Os(e))};
             proof {
+                assert(native_fd_status::observed(self.target,old(self).path.1.linked(),dir.slot() as i32,receipt@.1,receipt@.0));
+                assert(match (sampled_directory(receipt@.0),result) {
+                    (Ok(expected),Ok(actual))=>expected==actual,
+                    (Err(expected),Err(Error::Os(actual)))=>expected==actual,
+                    _=>false,
+                });
                 self.candidate=Ghost(Candidate{checks:self.admission().push(acquire::Check::Status(*dir,result)),..self.candidate@});
             }
             result
@@ -1518,13 +1554,13 @@ verus! {
 
     }
 
-    impl<K:Linux,M:MakeDirectory,S:Status,C:CwdKernel,B:Blocking,R:ReadDirectory> super::public::Location
-        for NativeScratch<K,M,S,C,B,R> where K::File:Slot {
+    impl<K:CandidateStatus,M:MakeDirectory,C:CwdKernel,B:Blocking,R:ReadDirectory> super::public::Location
+        for NativeScratch<K,M,C,B,R> where K::File:Slot {
         fn export(&self)->(r:Vec<u8>) { self.path.0.clone() }
     }
 
-    impl<K:Linux,M:MakeDirectory,S:Status,C:CwdKernel,B:Blocking,R:ReadDirectory>
-        NativeScratch<K,M,S,C,B,R> where K::File:Slot {
+    impl<K:CandidateStatus,M:MakeDirectory,C:CwdKernel,B:Blocking,R:ReadDirectory>
+        NativeScratch<K,M,C,B,R> where K::File:Slot {
         fn acquire_with_marker<U:Credentials>(&mut self,uid:&U,marker:&[u8])
             ->(r:Result<ScratchDirectory<K::File>,ScratchAcquireError<Error>>)
             requires old(self).consistent(), old(self).fresh(), old(self).candidate() is None, old(self).listing_cursor() is None,

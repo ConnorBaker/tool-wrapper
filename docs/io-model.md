@@ -545,8 +545,11 @@ the same device and inode as the second descriptor sample. An absent entry or
 a different identity retires the candidate and retries acquisition. Any other
 lookup errno retires the candidate and is returned as the acquisition error.
 A returning pathname lookup preserves the namespace and live descriptor
-bindings. The identity comparison refers to those samples. The retained
-descriptor continues to name its directory if the pathname later changes.
+bindings. Both descriptor samples borrow the exact still-owned slot that
+was opened for that candidate. Each success supplies identity, owner and
+mode from that sample. Each failure preserves its native errno. The
+identity comparison refers to those samples. The retained descriptor
+continues to name its directory if the pathname later changes.
 
 Scratch release opens `.` relative to the original live slot. Each
 interrupted open leaves that slot and every other binding intact. A success
