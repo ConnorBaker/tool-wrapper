@@ -1470,17 +1470,26 @@ file and null redirections provide child descriptors without an implicit
 parent pipe. The child can reconfigure its own descriptors in caller
 hooks or after exec. Rust's destructor scopes release intermediate
 descriptors, with Linux honoring close on the owned slot. A returning
-atomic `pipe2(O_CLOEXEC)` either adds
-the two ordered endpoints of a fresh pipe or reports its errno with the
-descriptor table unchanged. The Rust owners keep the identities of the
-two slots returned by Linux. Both outcomes preserve all earlier table
-observations. The pinned GNU route propagates `ENOSYS`. The pinned musl
-route instead calls `pipe` and sets the close-on-exec flags separately
-on `ENOSYS`, ignoring failures from those flag writes. The atomic musl
-law requires an environment that supports `pipe2` and does not return
-that error for this request. Linux added the syscall in 2.6.27.
+atomic `pipe2(O_CLOEXEC)` either adds the two ordered endpoints of a fresh
+pipe or reports its errno with the descriptor table unchanged. The Rust
+owners keep the identities of the two slots returned by Linux. Each
+operation preserves all earlier descriptor observations.
+
+GNU propagates `ENOSYS`. Musl follows it with `pipe2(0)` on AArch64 and
+`pipe()` on x86-64. If this request fails, its errno is returned and the
+table stays unchanged. If it succeeds, musl tries `F_SETFD(FD_CLOEXEC)`
+on the read end, then on the write end, and returns success regardless
+of either result. Each end is marked exactly when its own flag request
+succeeds. An unmarked high descriptor that the fork child leaves open
+survives exec. The launch proof requires successful Linux flag updates
+on these two live slots when the fallback reaches them. This requires
+stable slots and admission of the two requests by kernel policy and
+any interposition. The wrapper forks after stdio preparation. An
+unrelated concurrent fork could observe the fallback's intermediate
+unmarked slots. Linux added `pipe2` in 2.6.27.
 [Native pipe refinement](../proof/native_pipes.rs) ·
 [Linux pipe allocation](https://man7.org/linux/man-pages/man2/pipe2.2.html) ·
+[Linux flag update](https://github.com/torvalds/linux/blob/v6.12/fs/fcntl.c#L416-L442) ·
 [Linux descriptor close](https://man7.org/linux/man-pages/man2/close.2.html)
 
 Opening `/dev/null` for stdio records each native open and its exact

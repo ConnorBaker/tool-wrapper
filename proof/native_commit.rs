@@ -40,6 +40,7 @@ pub(super) enum Call {
     Unlink(u32, i32, Seq<u8>, u32),
     UnlinkPath(u32, Seq<u8>),
     Close(u32, i32),
+    Pipe(u32),
     Pipe2(u32, i32),
     ForkChannel(crate::launch_channel::Event),
     ForkChannelClose(u32,i32),

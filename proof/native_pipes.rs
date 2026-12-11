@@ -12,7 +12,7 @@ use super::native_commit::{
     self, Abi, Call, Reply, arm, current_slots, extend as append_reply, fd_word,
     finished as open_finished, interrupted as open_interrupted, musl_return, x86,
 };
-use super::native_directory::{Slot as PhysicalSlot, Slots as PhysicalSlots};
+use super::native_directory::{Slot as PhysicalSlot, Slots as PhysicalSlots, has_slot, marked};
 use super::native_fcntl::Target as OpenTarget;
 use super::native_stdio_guard::{self as low, Holder, PipeHistory};
 use super::signals::UnrestoredStop;
@@ -345,11 +345,25 @@ spec fn pipe_call(target: OpenTarget, flags:i32) -> Call {
     Call::Pipe2(if target.abi() is Arm { 59 } else { 293 },flags)
 }
 
+spec fn pipe_syscall(opcode:u32, flags:Option<i32>) -> Call {
+    match flags { Some(flags) => Call::Pipe2(opcode,flags), None => Call::Pipe(opcode) }
+}
+
+spec fn legacy_pipe_call(target:OpenTarget) -> Call {
+    if target.abi() is Arm { Call::Pipe2(59,0) } else { Call::Pipe(22) }
+}
+
+spec fn pipe_setfd(target:OpenTarget, fd:i32) -> Call {
+    Call::SetFlags(if target.abi() is Arm { 25 } else { 72 },fd,1)
+}
+
 spec fn pipe_reply(fds:[i32;2], raw:i64) -> Reply {
     if raw == 0 { Reply::PipeEnds(fds@[0],fds@[1]) } else { native_commit::unit_word(raw) }
 }
 
-spec fn pipe_effect<K: low::Linux>(before:&K, after:&K, reply:Reply) -> bool {
+spec fn pipe_effect<K: low::Linux>(
+    before:&K, after:&K, reply:Reply, read_marked:bool, write_marked:bool,
+) -> bool {
     let old_slots = current_slots(before);
     let new_slots = current_slots(after);
     &&& after.pipe_history().closed_input == before.pipe_history().closed_input
@@ -361,7 +375,8 @@ spec fn pipe_effect<K: low::Linux>(before:&K, after:&K, reply:Reply) -> bool {
             let object = after.pipe_history().allocated.last();
             &&& rd >= 0 && wr >= 0 && rd != wr
             &&& !old_slots.contains_key(rd as u32) && !old_slots.contains_key(wr as u32)
-            &&& read.descriptor.close_on_exec && write.descriptor.close_on_exec
+            &&& read.descriptor.close_on_exec == read_marked
+            &&& write.descriptor.close_on_exec == write_marked
             &&& read.directory is None && write.directory is None
             &&& read.descriptor.description != write.descriptor.description
             &&& forall|i:u32| #[trigger] old_slots.contains_key(i) ==>
@@ -392,7 +407,72 @@ spec fn duplicate_slots(
     }
 }
 
-trait Linux: low::Linux {
+spec fn pipe_route<K:low::Linux>(before:&K, after:&K, reply:Reply) -> bool {
+    let cut = before.history().len() as int;
+    let call = pipe_call(before.target(),524288);
+    let primary = after.history()[cut];
+    &&& native_commit::retains(before,after)
+    &&& if before.target() is Musl && primary == (call,Reply::Error(38)) {
+        &&& after.history()[cut+1] == (legacy_pipe_call(before.target()),reply)
+        &&& match reply {
+            Reply::PipeEnds(rd,wr) => {
+                let (read_call,read_reply) = after.history()[cut+2];
+                let (write_call,write_reply) = after.history()[cut+3];
+                &&& after.history().len() == cut + 4
+                &&& read_call == pipe_setfd(before.target(),rd)
+                &&& write_call == pipe_setfd(before.target(),wr)
+                &&& pipe_effect(before,after,reply,read_reply is Done,write_reply is Done)
+            },
+            _ => after.history().len() == cut + 2 && pipe_effect(before,after,reply,false,false),
+        }
+    } else {
+        &&& primary == (call,reply)
+        &&& after.history().len() == cut + 1
+        &&& pipe_effect(before,after,reply,true,true)
+    }
+}
+
+trait PipeKernel: low::Linux {
+    spec fn pipe_flags_reach_kernel(&self) -> bool;
+
+    fn raw_pipe(&mut self, opcode:u32, flags:Option<i32>, fds:&mut [i32;2]) -> (raw:i64)
+        requires pipe_syscall(opcode,flags) == pipe_call(old(self).target(),524288)
+            || old(self).target() is Musl && pipe_syscall(opcode,flags) == legacy_pipe_call(old(self).target()),
+        ensures -4095 <= raw <= 0,
+            final(self).history() == old(self).history().push((
+                pipe_syscall(opcode,flags),pipe_reply(*final(fds),raw))),
+            native_commit::carries_slots(old(self),final(self)),
+            pipe_effect(old(self),final(self),pipe_reply(*final(fds),raw),
+                flags == Some(524288i32),flags == Some(524288i32)),
+            final(self).target() == old(self).target(),
+            final(self).pipe_flags_reach_kernel() == old(self).pipe_flags_reach_kernel();
+
+    fn set_pipe_flag(&mut self, opcode:u32, fd:i32, command:u32, value:u64) -> (raw:i64)
+        requires fd >= 0, has_slot(current_slots(old(self)),fd),
+            command == 2, value == 1, Call::SetFlags(opcode,fd,value) == pipe_setfd(old(self).target(),fd),
+        ensures -4095 <= raw <= 0,
+            old(self).pipe_flags_reach_kernel() ==> raw == 0,
+            final(self).history() == old(self).history().push((
+                Call::SetFlags(opcode,fd,value),native_commit::unit_word(raw))),
+            native_commit::carries_slots(old(self),final(self)),
+            current_slots(final(self)) == marked(current_slots(old(self)),fd,raw),
+            final(self).pipe_history() == old(self).pipe_history(),
+            final(self).target() == old(self).target(),
+            final(self).pipe_flags_reach_kernel() == old(self).pipe_flags_reach_kernel();
+}
+
+proof fn pipe_marked<K: PipeKernel>(before:&K, opened:&K, after:&K, rd:i32, wr:i32, read:i64, write:i64)
+    requires pipe_effect(before,opened,Reply::PipeEnds(rd,wr),false,false),
+        current_slots(after) == marked(marked(current_slots(opened),rd,read),wr,write),
+        after.pipe_history() == opened.pipe_history(),
+    ensures pipe_effect(before,after,Reply::PipeEnds(rd,wr),read == 0,write == 0),
+{
+    let slots = current_slots(after);
+    assert(slots =~= current_slots(before).insert(rd as u32,slots[rd as u32])
+        .insert(wr as u32,slots[wr as u32]));
+}
+
+trait Linux: PipeKernel {
     type EnvMap: supervised_command::Ordered;
     fn changed_path_search(&self, command: &Command) -> bool;
     spec fn invalid_input() -> Self::Error;
@@ -402,15 +482,10 @@ trait Linux: low::Linux {
     fn from_raw_error(&self, errno: i32) -> (r: Self::Error)
         ensures Self::raw_errno(r) == errno;
 
-    fn raw_pipe2(&mut self, opcode:u32, flags:i32, fds:&mut [i32;2]) -> (raw:i64)
-        requires flags == 524288,
-            Call::Pipe2(opcode,flags) == pipe_call(old(self).target(),flags),
-        ensures -4095 <= raw <= 0,
-            old(self).target() is Musl ==> raw != -38,
-            final(self).history() == old(self).history().push((
-                Call::Pipe2(opcode,flags),pipe_reply(*final(fds),raw))),
-            native_commit::carries_slots(old(self),final(self)),
-            pipe_effect(old(self),final(self),pipe_reply(*final(fds),raw));
+    // Under the supported launch profile these live F_SETFD requests reach
+    // Linux's flag update, without an interposer rejecting either request.
+    proof fn pipe_flags_admitted(&self)
+        ensures self.pipe_flags_reach_kernel();
 
     // A live source and an implemented, unfiltered duplicate command leave
     // the soft fd limit as the reason the zero minimum can return EINVAL.
@@ -567,6 +642,42 @@ impl FileDesc {
 }
 
 #[verus_spec(r =>
+    requires target == old(io).target(), target is Musl,
+    ensures -4095 <= r <= 0, native_commit::retains(old(io),final(io)),
+        final(io).history() == old(io).history().push((
+            legacy_pipe_call(target),pipe_reply(*final(fds),r))),
+        pipe_effect(old(io),final(io),pipe_reply(*final(fds),r),false,false),
+        final(io).target() == old(io).target(),
+        final(io).pipe_flags_reach_kernel() == old(io).pipe_flags_reach_kernel(),
+)]
+fn legacy_pipe<K: PipeKernel>(io: &mut K, fds: &mut [i32; 2], target: OpenTarget) -> i64 {
+    match target.architecture() {
+        Abi::Arm => include!(concat!(env!("NATIVE_PIPES"), "/musl-legacy-arm.rs")),
+        Abi::X86 => include!(concat!(env!("NATIVE_PIPES"), "/musl-legacy-x86.rs")),
+    }
+}
+
+#[verus_spec(raw =>
+    requires target == old(io).target(), flags == O_CLOEXEC,
+    ensures -4095 <= raw <= 0,
+        pipe_route(old(io),final(io),pipe_reply(*final(fds),raw)),
+        old(io).pipe_flags_reach_kernel() ==>
+            pipe_effect(old(io),final(io),pipe_reply(*final(fds),raw),true,true),
+)]
+fn pipe_raw<K: PipeKernel>(io: &mut K, fds: &mut [i32; 2], target: OpenTarget, flags: i32) -> i64 {
+    proof_decl! { let ghost before = *io; }
+    let (opcode, flag_opcode) = if matches!(target.architecture(), Abi::Arm) {
+        (59, 25)
+    } else {
+        (293, 72)
+    };
+    match target {
+        OpenTarget::Gnu(_) => include!(concat!(env!("NATIVE_PIPES"), "/gnu-pipe.rs")),
+        OpenTarget::Musl(_) => include!(concat!(env!("NATIVE_PIPES"), "/musl-pipe.rs")),
+    }
+}
+
+#[verus_spec(r =>
     requires flags == O_CLOEXEC,
     ensures native_commit::retains(old(io),final(io)),
         if r is Ok {
@@ -576,24 +687,16 @@ impl FileDesc {
                 .insert(read,current_slots(final(io))[read].descriptor)
                 .insert(write,current_slots(final(io))[write].descriptor)
         } else { final(io).table() == old(io).table() },
-        final(io).history() == old(io).history().push((pipe_call(old(io).target(),flags),
-            if let Err(error) = r { Reply::Error(K::raw_errno(error)) }
-            else { Reply::PipeEnds(final(fds)@[0],final(fds)@[1]) })),
-        pipe_effect(old(io),final(io),final(io).history().last().1),
+        pipe_route(old(io),final(io),if let Err(error) = r { Reply::Error(K::raw_errno(error)) }
+            else { Reply::PipeEnds(final(fds)@[0],final(fds)@[1]) }),
+        pipe_effect(old(io),final(io),if let Err(error) = r { Reply::Error(K::raw_errno(error)) }
+            else { Reply::PipeEnds(final(fds)@[0],final(fds)@[1]) },true,true),
 )]
 fn allocate_pipe<K: Linux>(io: &mut K, fds: &mut [i32; 2], flags: i32) -> Result<(), K::Error> {
     proof_decl! { let ghost before = *io; }
     let target = io.open_target();
-    let opcode = if matches!(target.architecture(), Abi::Arm) {
-        59
-    } else {
-        293
-    };
-    proof! { io.descriptor_cut(); }
-    let raw = match target {
-        OpenTarget::Gnu(_) => include!(concat!(env!("NATIVE_PIPES"), "/gnu-pipe.rs")),
-        OpenTarget::Musl(_) => include!(concat!(env!("NATIVE_PIPES"), "/musl-pipe.rs")),
-    };
+    proof! { io.descriptor_cut(); io.pipe_flags_admitted(); }
+    let raw = pipe_raw(io, fds, target, flags);
     proof! {
         io.descriptor_cut();
         if raw == 0 {
@@ -630,11 +733,10 @@ fn pipe_endpoint<K: Linux>(io: &K, fd: i32, writer: bool) -> FileDesc {
 
 #[verus_spec(r =>
     ensures native_commit::retains(old(io),final(io)),
-        final(io).history() == old(io).history().push((pipe_call(old(io).target(),O_CLOEXEC),
-            match r {
-                Ok((reader,writer)) => Reply::PipeEnds(reader.slot,writer.slot),
-                Err(error) => Reply::Error(K::raw_errno(error)),
-            })),
+        pipe_route(old(io),final(io),match r {
+            Ok((reader,writer)) => Reply::PipeEnds(reader.slot,writer.slot),
+            Err(error) => Reply::Error(K::raw_errno(error)),
+        }),
         match r {
             Ok((reader,writer)) => new_pair(reader,writer)
                 && fresh(old(io).table(),Some(reader)) && fresh(old(io).table(),Some(writer))

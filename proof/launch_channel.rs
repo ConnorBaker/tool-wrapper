@@ -1,15 +1,17 @@
 //! Refine the private Linux channel used by Rust's ordinary supervised fork.
 
 use crate::inheritance::{DescriptorTable, Table, retains};
-use crate::native_commit::{self, Call, Observations, Reply, carries_slots, current_slots, unchanged_slots};
-use crate::native_directory::{Slots, descriptors};
+use crate::native_commit::{
+    self, Call, Observations, Reply, carries_slots, current_slots, unchanged_slots,
+};
 use crate::native_direct_output::close_call;
+use crate::native_directory::{Slots, descriptors};
 use crate::native_fcntl::{self, Target};
-use crate::native_stdio_guard::Bounds;
 #[cfg(pinned_response)]
 use crate::native_invocation::Running;
 #[cfg(pinned_response)]
 use crate::native_pipes::native_parent;
+use crate::native_stdio_guard::Bounds;
 use crate::pre_exec::{
     decode_error, encode_error, frame_footer, os_errno, packet, packet_errno, packet_roundtrip,
     valid_packet_footer,
