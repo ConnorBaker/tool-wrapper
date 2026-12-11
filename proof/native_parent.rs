@@ -63,7 +63,7 @@ spec fn last_fork<K: ForkTimeline>(kernel:&K) -> Option<Process> {
 }
 
 #[cfg(pinned_response)]
-spec fn forked_mask<K: ForkTimeline>(kernel:&K) -> Option<ISet<i32>> {
+pub(crate) closed spec fn forked_mask<K: ForkTimeline>(kernel:&K) -> Option<ISet<i32>> {
     match last_fork(kernel) {
         Some(child) if child.fork_mask() is Some => Some(child.fork_mask()->Some_0.entry.members()),
         _ => None,
