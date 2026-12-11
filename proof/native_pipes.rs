@@ -187,7 +187,7 @@ pub(super) struct LinuxChild<M> {
 
 spec fn new_pair(reader: FileDesc, writer: FileDesc) -> bool {
     &&& reader.object@ == writer.object@ && reader.description@ != writer.description@
-    &&& reader.slot >= 3 && writer.slot >= 3 && reader.slot != writer.slot
+    &&& reader.slot >= 0 && writer.slot >= 0 && reader.slot != writer.slot
     &&& !reader.writer && writer.writer
 }
 
@@ -204,11 +204,15 @@ spec fn release(table: DescriptorTable, owner: Option<FileDesc>) -> DescriptorTa
 }
 
 spec fn fresh(table: DescriptorTable, owner: Option<FileDesc>) -> bool {
-    owner matches Some(fd) ==> fd.slot >= 3 && !table.contains_key(fd.slot as u32)
+    owner matches Some(fd) ==> fd.slot >= 0 && !table.contains_key(fd.slot as u32)
+}
+
+spec fn first_vacancy(table:DescriptorTable, slot:u32) -> bool {
+    !table.contains_key(slot) && forall|fd:u32| fd < slot ==> #[trigger] table.contains_key(fd)
 }
 
 spec fn bound_owner(table: DescriptorTable, owner: Option<FileDesc>) -> bool {
-    owner matches Some(fd) ==> fd.slot >= 3 && table.contains_key(fd.slot as u32)
+    owner matches Some(fd) ==> fd.slot >= 0 && table.contains_key(fd.slot as u32)
         && table[fd.slot as u32] == binding(fd)
 }
 
@@ -273,7 +277,7 @@ trait Linux: low::Linux {
         ensures Self::raw_errno(r) == errno;
 
     fn pipe2(&mut self, flags: i32) -> (r: Result<(FileDesc,FileDesc),Self::Error>)
-        requires flags == 524288, occupied(old(self).table(),3),
+        requires flags == 524288,
         ensures final(self).pipe_history().closed_input == old(self).pipe_history().closed_input,
             final(self).pipe_history().launches == old(self).pipe_history().launches,
             match r {
@@ -299,14 +303,14 @@ trait Linux: low::Linux {
 
     fn raw_open_null(&mut self, opcode: u32, dir: Option<i32>, path: &[u8], flags: u32, mode: u32)
         -> (r: RawOpen)
-        requires path@ == b"/dev/null"@, occupied(old(self).table(),3),
+        requires path@ == b"/dev/null"@,
             Call::Open(opcode,dir,path@,flags,mode) == null_call(old(self).target(),path@,0x80000) ||
             Call::Open(opcode,dir,path@,flags,mode) == null_call(old(self).target(),path@,0x80001),
         ensures -4095 <= r.word <= i32::MAX,
             final(self).null_attempts() == old(self).null_attempts().push((Call::Open(opcode,dir,path@,flags,mode),fd_word(r.word))),
             r.word == -4 ==> final(self).open_interruptions() < old(self).open_interruptions(),
             if r.word >= 0 {
-                &&& r.word >= 3 && !old(self).table().contains_key(r.word as u32)
+                &&& first_vacancy(old(self).table(),r.word as u32)
                 &&& final(self).table() == old(self).table().insert(r.word as u32,opened(r))
             } else { final(self).table() == old(self).table() },
             final(self).pipe_history().allocated == old(self).pipe_history().allocated, final(self).pipe_history().closed_input == old(self).pipe_history().closed_input,
@@ -316,7 +320,7 @@ trait Linux: low::Linux {
     // Musl repeats the flag write after atomic CLOEXEC allocation. A returning
     // flag call, successful or failed, preserves this already marked binding.
     fn repeat_cloexec(&mut self, fd: i32, command: i32, value: i32)
-        requires fd >= 3, command == 2, value == 1,
+        requires fd >= 0, command == 2, value == 1,
             old(self).table().contains_key(fd as u32), old(self).table()[fd as u32].close_on_exec,
         ensures final(self).table() == old(self).table(), final(self).null_attempts() == old(self).null_attempts(),
             final(self).pipe_history().allocated == old(self).pipe_history().allocated, final(self).pipe_history().closed_input == old(self).pipe_history().closed_input,
@@ -376,7 +380,7 @@ spec fn parent_pipe(choice: Stdio, readable: bool, child: ChildStdio, parent: Op
         Stdio::StaticFd(fd) => parent is None && (child matches ChildStdio::Owned(copy)
             && same_description(fd,copy)),
         Stdio::Null => parent is None && (child matches ChildStdio::Owned(file)
-            && file.slot >= 3 && file.writer != readable),
+            && file.slot >= 0 && file.writer != readable),
         Stdio::Inherit => parent is None && child == ChildStdio::Inherit,
     }
 }
@@ -400,21 +404,6 @@ spec fn prepared(command: &Command, default: Stdio, needs_stdin: bool, ours: Std
 
 spec fn peers_above_stdio(theirs: ChildPipes) -> bool {
     forall|i:int| 0 <= i < 3 ==> ((#[trigger] theirs.sources()[i]) matches Some(fd) ==> fd >= 3)
-}
-
-proof fn prepared_peers(command: &Command, default: Stdio, needs_stdin: bool, ours: StdioPipes, theirs: ChildPipes)
-    requires prepared(command,default,needs_stdin,ours,theirs),
-    ensures peers_above_stdio(theirs),
-{
-    assert forall|i:int| 0 <= i < 3 implies ((#[trigger] theirs.sources()[i]) matches Some(fd) ==> fd >= 3) by {
-        if i == 0 {
-            assert(theirs.sources()[i] == theirs.stdin.source());
-        } else if i == 1 {
-            assert(theirs.sources()[i] == theirs.stdout.source());
-        } else {
-            assert(theirs.sources()[i] == theirs.stderr.source());
-        }
-    }
 }
 
 spec fn allocated_pipe(parent: Option<FileDesc>) -> Seq<int> {
@@ -444,7 +433,6 @@ impl FileDesc {
 }
 
 #[verus_spec(r =>
-    requires occupied(old(io).table(),3),
     ensures match r {
             Ok((reader,writer)) => new_pair(reader,writer)
                 && fresh(old(io).table(),Some(reader)) && fresh(old(io).table(),Some(writer))
@@ -551,7 +539,8 @@ spec fn null_state<K: Linux>(before: &K, after: &K, flags: i32, result: Result<F
     &&& after.pipe_history().launches == before.pipe_history().launches && after.null_device() == before.null_device()
     &&& after.target() == before.target()
     &&& match result {
-        Ok(file) => fresh(before.table(),Some(file)) && file.object@ == before.null_device()
+        Ok(file) => fresh(before.table(),Some(file)) && first_vacancy(before.table(),file.slot as u32)
+            && file.object@ == before.null_device()
             && file.writer == (flags == 0x80001) && after.table() == adopt(before.table(),Some(file)),
         Err(_) => after.table() == before.table(),
     }
@@ -559,7 +548,7 @@ spec fn null_state<K: Linux>(before: &K, after: &K, flags: i32, result: Result<F
 
 fn open_once<K: Linux>(io: &mut K, path: &[u8], flags: i32, mode: i32) -> (r: Result<FileDesc,K::Error>)
     requires path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001,
-        mode == 0o666, occupied(old(io).table(),3),
+        mode == 0o666,
     ensures null_state(old(io),final(io),flags,r),
         final(io).null_attempts() == old(io).null_attempts().push((null_call(old(io).target(),path@,flags),open_reply::<K>(r))),
         open_reply::<K>(r) == Reply::Error(4) ==> final(io).open_interruptions() < old(io).open_interruptions(),
@@ -596,7 +585,7 @@ fn open_once<K: Linux>(io: &mut K, path: &[u8], flags: i32, mode: i32) -> (r: Re
 
 #[verus_spec(r =>
     requires path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001,
-        mode == 0o666, occupied(old(io).table(),3),
+        mode == 0o666,
     ensures open_finished(null_call(old(io).target(),path@,flags),old(io).null_attempts(),
             final(io).null_attempts(),open_reply::<K>(r)), null_state(old(io),final(io),flags,r),
 )]
@@ -612,7 +601,6 @@ fn retry_null<K: Linux>(
 
 #[verus_spec(r =>
     requires path@ == b"/dev/null"@, opts.unchanged_defaults(), opts.read != opts.write,
-        occupied(old(io).table(),3),
     ensures open_finished(null_call(old(io).target(),path@,if opts.read { 0x80000 } else { 0x80001 }),
         old(io).null_attempts(),final(io).null_attempts(),open_reply::<K>(r)),
         null_state(old(io),final(io),if opts.read { 0x80000 } else { 0x80001 },r),
@@ -628,7 +616,6 @@ fn open_null<K: Linux>(io: &mut K, path: &[u8], opts: &OpenOptions) -> Result<Fi
 }
 
 #[verus_spec(r =>
-    requires occupied(old(io).table(),3),
     ensures match r {
             Ok((child,parent)) => parent_pipe(*stdio,readable,child,parent)
                 && peers(old(io).table(),final(io).table(),child,parent)
@@ -675,6 +662,10 @@ spec fn slots(owners: Seq<Option<FileDesc>>) -> ISet<u32> {
     ISet::new(|slot:u32| exists|i:int| 0 <= i < owners.len() && #[trigger] leaf_set(owners[i]).contains(slot))
 }
 
+spec fn high_slots(owners:Seq<Option<FileDesc>>) -> bool {
+    forall|slot:u32| #[trigger] slots(owners).contains(slot) ==> slot >= 3
+}
+
 spec fn without(table: DescriptorTable, slots: ISet<u32>) -> DescriptorTable {
     Map::new(table.dom().filter(|slot:u32| !slots.contains(slot)), |slot:u32| table[slot])
 }
@@ -707,6 +698,7 @@ proof fn binding_slots(owners: Seq<Option<FileDesc>>)
 
 proof fn extended_owners(before: DescriptorTable, after: DescriptorTable, owners: Seq<Option<FileDesc>>)
     requires owners.len() == 3, exclusive(after,owners), without(after,slots(owners)) == before,
+        occupied(before,3),
     ensures extended(before,bindings(owners),after), exclusive(bindings(owners),owners),
 {
     binding_slots(owners);
@@ -717,6 +709,10 @@ proof fn extended_owners(before: DescriptorTable, after: DescriptorTable, owners
         assert(owners[i] matches Some(owner) && owner.slot as u32 == fd);
         assert(i == 0 || i == 1 || i == 2);
         assert(bound_owner(after,owners[0]) && bound_owner(after,owners[1]) && bound_owner(after,owners[2]));
+        if fd < 3 {
+            assert(before.contains_key(fd));
+            assert(slots(owners).contains(fd));
+        }
     }
     assert forall|i:int| 0 <= i < owners.len() implies bound_owner(peers,#[trigger] owners[i]) by {
         if let Some(owner) = owners[i] {
@@ -730,7 +726,7 @@ proof fn extended_owners(before: DescriptorTable, after: DescriptorTable, owners
 
 proof fn restore_owners(before: DescriptorTable, after: DescriptorTable, owners: Seq<Option<FileDesc>>)
     requires owners.len() == 3, extended(before,bindings(owners),after), exclusive(bindings(owners),owners),
-    ensures exclusive(after,owners), without(after,slots(owners)) =~= before,
+    ensures exclusive(after,owners), without(after,slots(owners)) =~= before, high_slots(owners),
 {
     binding_slots(owners);
     assert forall|i:int| 0 <= i < owners.len() implies bound_owner(after,#[trigger] owners[i]) by {
@@ -747,6 +743,23 @@ spec fn setup_inventory(before: DescriptorTable, after: DescriptorTable, ours: S
     &&& slots(owners).disjoint(before.dom().to_iset())
     &&& without(after,slots(owners)) == before
     &&& occupied(before,3) ==> occupied(after,3)
+}
+
+pub(super) closed spec fn in_place_prepared<E>(command: &Command, before:DescriptorTable,
+    after:DescriptorTable,result:Result<(StdioPipes,ChildPipes),E>) -> bool {
+    match result {
+        Ok((ours,theirs)) => prepared(command,Stdio::Inherit,true,ours,theirs)
+            && setup_inventory(before,after,ours,theirs),
+        Err(_) => after == before,
+    }
+}
+
+pub(super) closed spec fn retire_child(table:DescriptorTable,child:&ChildPipes) -> DescriptorTable {
+    without(table,slots(child.owners()))
+}
+
+pub(super) closed spec fn retire_parent(table:DescriptorTable,parent:&StdioPipes) -> DescriptorTable {
+    without(table,slots(parent.owners()))
 }
 
 proof fn account(s0: DescriptorTable, s1: DescriptorTable, s2: DescriptorTable, s3: DescriptorTable,
@@ -821,13 +834,12 @@ fn close_pair<K: Linux>(
 }
 
 #[verus_spec(r =>
-    requires occupied(old(io).table(),3),
     ensures match r {
         Ok((ours,theirs)) => prepared(command,default,needs_stdin,ours,theirs)
             && final(io).pipe_history().allocated == old(io).pipe_history().allocated + allocated_pipes(ours)
             && setup_inventory(old(io).table(),final(io).table(),ours,theirs),
         Err(_) => final(io).table() == old(io).table(),
-    }, final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
+    }, default is Inherit && needs_stdin ==> in_place_prepared(command,old(io).table(),final(io).table(),r), final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
 )]
 fn setup_io<K: Linux>(
     io: &mut K,
@@ -907,6 +919,7 @@ proof fn closed_input_frame(table: DescriptorTable, before: DescriptorTable,
         without(release(table,input),slots(seq![out,err])) == before,
         exclusive(release(table,input),seq![None,out,err]),
         without(release(table,input),slots(seq![None,out,err])) == before,
+        high_slots(seq![input,out,err]) ==> high_slots(seq![None,out,err]),
 {
     let first = seq![input];
     let rest = seq![out,err];
@@ -923,6 +936,13 @@ proof fn closed_input_frame(table: DescriptorTable, before: DescriptorTable,
     assert(forall|i:int| 0 < i < retained.len() ==> #[trigger] retained[i] == rest[i-1]);
     assert(forall|i:int| 0 <= i < rest.len() ==> #[trigger] rest[i] == retained[i+1]);
     assert(slots(retained) =~= slots(rest));
+    if high_slots(first + rest) {
+        assert forall|slot:u32| #[trigger] slots(rest).contains(slot) implies slot >= 3 by {
+            let i = choose|i:int| 0 <= i < rest.len() && #[trigger] leaf_set(rest[i]).contains(slot);
+            assert((first+rest)[i+1] == rest[i]);
+            assert(slots(first+rest).contains(slot));
+        }
+    }
 }
 
 proof fn close_frame(table: DescriptorTable, owner: Option<FileDesc>, keep: Option<FileDesc>)
@@ -1195,7 +1215,8 @@ fn guarded_spawn<K:Linux>(io: &mut Guarded<K>, command: &mut Command) -> (r: Res
         match r {
             Ok(child) => {
                 let owners = child.parent_pipes().owners();
-                exclusive(final(io).table(),owners) && without(final(io).table(),slots(owners)) == old(io).table()
+                exclusive(final(io).table(),owners) && high_slots(owners)
+                    && without(final(io).table(),slots(owners)) == old(io).table()
             },
             Err(_) => final(io).table() == old(io).table(),
         },
@@ -1344,7 +1365,8 @@ impl<M> LinuxChild<M> {
     pub(super) closed spec fn closed_input(&self) -> bool { self.handle.stdin is None }
 
     pub(super) closed spec fn has_peers(&self, table: DescriptorTable) -> bool {
-        exclusive(table,self.handle.parent_pipes().owners())
+        let owners = self.handle.parent_pipes().owners();
+        exclusive(table,owners) && high_slots(owners)
     }
 
     pub(super) proof fn output_peers(&self, table: DescriptorTable)
@@ -1355,8 +1377,6 @@ impl<M> LinuxChild<M> {
         let err = endpoint(self.handle.stderr);
         let owners = self.handle.parent_pipes().owners();
         assert(owners =~= seq![None::<FileDesc>,out,err]);
-        assert(bound_owner(table,out) == bound_peer(table,self.peers().0));
-        assert(bound_owner(table,err) == bound_peer(table,self.peers().1));
         let separate = match self.peers() {
             (Some((out,_)),Some((err,_))) => out != err,
             _ => true,
@@ -1378,6 +1398,14 @@ impl<M> LinuxChild<M> {
         }
         if self.has_peers(table) {
             assert(bound_owner(table,owners[1]) && bound_owner(table,owners[2]));
+            if let Some(file) = out {
+                assert(leaf_set(owners[1]).contains(file.slot as u32));
+                assert(slots(owners).contains(file.slot as u32));
+            }
+            if let Some(file) = err {
+                assert(leaf_set(owners[2]).contains(file.slot as u32));
+                assert(slots(owners).contains(file.slot as u32));
+            }
             assert(leaf_set(owners[1]).disjoint(leaf_set(owners[2])));
             assert(has_output_peers(table,self.peers()));
         } else if has_output_peers(table,self.peers()) {
@@ -1389,6 +1417,10 @@ impl<M> LinuxChild<M> {
                 assert(i == 0 || (i == 1 && j == 2));
             }
             assert(exclusive(table,owners));
+            assert forall|slot:u32| #[trigger] slots(owners).contains(slot) implies slot >= 3 by {
+                let i = choose|i:int| 0 <= i < owners.len() && #[trigger] leaf_set(owners[i]).contains(slot);
+                assert(i == 0 || i == 1 || i == 2);
+            }
         }
     }
 
@@ -1632,6 +1664,25 @@ proof fn preserved(
     }
 }
 
+// A prepared CLOEXEC descriptor can already occupy its own target.
+pub(super) proof fn in_place_self_dup<C:ForkChild>(child:&ChildPipes,before:&C,after:&C,slot:u32)
+    requires slot < 3, child.sources()[slot as int] == Some(slot as i32),
+        routes(child.sources(),recorded(before),recorded(after),Ok(())),
+        before.table().contains_key(slot), before.table()[slot].close_on_exec,
+    ensures after_exec(slot,after.table()) is None,
+{
+    let sources = child.sources();
+    let before = recorded(before);
+    let after = recorded(after);
+    let (states,results) = choose|states:Seq<Snapshot>,results:Seq<Result<(),i32>>|
+        route_prefix(sources,before,after,Ok(()),states,results);
+    let index = slot as int;
+    preserved(sources,states,results,0,index,slot);
+    assert(bound(sources[index],slot as i32,states[index],states[index+1],results[index]));
+    assert(states[index+1].table == states[index].table);
+    preserved(sources,states,results,index+1,3,slot);
+}
+
 pub(super) closed spec fn operand(sources: Seq<Option<i32>>, slot: u32, original: DescriptorTable, child: DescriptorTable) -> Option<int> {
     match sources[slot as int] {
         Some(fd) => Some(child[fd as u32].description),
@@ -1716,7 +1767,7 @@ fn bind<K: ForkChild>(io: &mut K, source: Option<i32>, target: i32) -> Result<()
 #[verus_spec(r => ensures preserves_launch_context(old(io),final(io)),
     routes(stdio.sources(),recorded(old(io)),recorded(final(io)),r),
 )]
-fn remap<K: ForkChild>(io: &mut K, stdio: &ChildPipes) -> Result<(), i32> {
+pub(super) fn remap<K: ForkChild>(io: &mut K, stdio: &ChildPipes) -> Result<(), i32> {
     macro_rules! finished {
         ($reply:expr, ($($states:ident),+), ($($results:ident),+)) => {
             proof! {
@@ -1752,7 +1803,7 @@ fn remap<K: ForkChild>(io: &mut K, stdio: &ChildPipes) -> Result<(), i32> {
 
 verus! {
 pub(super) closed spec fn prepared_fork(command: &Command, ours: StdioPipes, child: ChildPipes) -> bool {
-    prepared(command,Stdio::Inherit,true,ours,child)
+    prepared(command,Stdio::Inherit,true,ours,child) && peers_above_stdio(child)
 }
 
 pub(super) open spec fn same_high(before: DescriptorTable, after: DescriptorTable) -> bool {
@@ -1782,13 +1833,14 @@ pub(super) fn guarded_remap<K: ForkChild>(
     let result = remap(io, child);
     proof! {
         reveal(prepared_fork);
-        prepared_peers(command,Stdio::Inherit,true,ours@,*child);
         let after = recorded(io);
         let (states,results) = choose|states: Seq<Snapshot>, results: Seq<Result<(),i32>>|
             route_prefix(child.sources(),before,after,result,states,results);
         assert forall|fd:u32| 3 <= fd implies (#[trigger] after.table.contains_key(fd)) == before.table.contains_key(fd)
             && (before.table.contains_key(fd) ==> after.table[fd] == before.table[fd])
         by { preserved(child.sources(),states,results,0,results.len() as int,fd); }
+        assert(same_high(before.table,after.table));
+        assert(same_high(old(io).table(),io.table()));
 
         if result == Ok(()) {
             assert forall|slot:u32| slot < 3 implies

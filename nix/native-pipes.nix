@@ -240,7 +240,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
         open_interrupted(call,start,io.null_attempts()), start == old(io).null_attempts(),
         call == null_call(io.target(),path@,flags), io.target() == old(io).target(),
         path@ == b"/dev/null"@, flags == 0x80000 || flags == 0x80001, mode == 0o666,
-        io.table() == old(io).table(), occupied(io.table(),3), io.null_device() == old(io).null_device(),
+        io.table() == old(io).table(), io.null_device() == old(io).null_device(),
       io.pipe_history() == old(io).pipe_history(),
         decreases io.open_interruptions(),
     )]

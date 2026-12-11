@@ -1630,6 +1630,13 @@ occupy fd 1 with close-on-exec still set. The source and destination of
 that slot. The retained descriptor and its flag, and the ordered effects of
 the earlier assignments, determine the installed standard slots.
 
+Stream preparation allocates distinct owned slots that were vacant at the
+point of allocation, including low slots. It prepares stdin, stdout and
+stderr in this order and frees the earlier owners if preparation stops on
+an error. This restores the original bindings on the returning failure.
+The supervised path starts preparation with all three standard slots
+occupied. There, separation from those slots follows from fresh allocation.
+
 ### Program lookup and image replacement
 
 An admitted native command passes libc its program bytes, argument vector

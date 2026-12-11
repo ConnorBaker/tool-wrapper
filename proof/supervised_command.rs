@@ -6,6 +6,7 @@ use crate::exec_runtime::install_effects;
 use crate::execvp;
 use crate::inheritance::{DescriptorTable, Table};
 use crate::native_invocation::{InstalledImage, Running};
+use crate::native_pipes::{self, ChildPipes, Stdio, StdioPipes};
 use vstd::prelude::*;
 
 macro_rules! pinned {
@@ -450,6 +451,7 @@ pub(super) enum Failure<E = i32> { Nul, Native(E) }
 pub(super) struct Command {
     program: Bytes,
     argv: Vec<Bytes>,
+    stream_command: native_pipes::Command,
     cwd: Option<Bytes>,
     saw_nul: bool,
     hooks: usize,
@@ -573,11 +575,11 @@ pub(super) enum End<E> {
 }
 
 pub(super) enum ExecStep<E> {
-    Prepare(Result<(usize,usize),E>),
+    Prepare(Result<(StdioPipes,ChildPipes),E>),
     Lock(usize),
-    Run(usize, Option<Env>, usize, Ghost<Seq<Effect>>, End<E>),
+    Run(ChildPipes, Option<Env>, usize, Ghost<Seq<Effect>>, End<E>),
     Unlock(usize),
-    DropStreams(usize),
+    DropStreams(StdioPipes),
 }
 
 pub(super) trait InPlace {
@@ -586,46 +588,56 @@ pub(super) trait InPlace {
     spec fn tail(&self) -> Self::Tail;
     spec fn history(&self) -> Seq<ExecStep<Self::Error>>;
 
-    fn prepare(&mut self, default: crate::native_pipes::Stdio, needs_stdin: bool)
-        -> (r: Result<(usize,usize),Self::Error>)
+    fn prepare(&mut self, command:&native_pipes::Command, default: Stdio, needs_stdin: bool)
+        -> (r: Result<(StdioPipes,ChildPipes),Self::Error>)
         requires default is Inherit, needs_stdin,
-        ensures final(self).history() == old(self).history().push(ExecStep::Prepare(r));
+        ensures final(self).history() == old(self).history().push(ExecStep::Prepare(r)),
+            final(self).tail().pid() == old(self).tail().pid(),
+            native_pipes::in_place_prepared(command,old(self).tail().table(),final(self).tail().table(),r);
 
     fn lock(&mut self) -> (out: usize)
-        ensures final(self).history() == old(self).history().push(ExecStep::Lock(out));
+        ensures final(self).history() == old(self).history().push(ExecStep::Lock(out)),
+            final(self).tail() == old(self).tail();
 
     // View the same current process while its read guard lives. The address
     // is the live C array for these captured rows, including the empty array.
-    fn scope(&self, prepared: usize, env: Option<&Env>, guard: &usize)
+    fn scope(&self, prepared: &ChildPipes, env: Option<&Env>, guard: &usize)
         -> (r: (Self::Tail,Option<usize>))
         requires self.history().last() == ExecStep::Lock(*guard),
         ensures r.0 == self.tail(), r.1 is Some == env is Some,
             r.1 matches Some(address) ==> r.0.environment_at(address) == env->Some_0@;
 
-    fn record(&mut self, prepared:usize, rows: Option<&Env>, guard: &usize,
+    fn record(&mut self, prepared:&ChildPipes, rows: Option<&Env>, guard: &usize,
         operations: Self::Tail, end: &End<Self::Error>)
         requires old(self).history().last() == ExecStep::Lock(*guard),
             old(self).tail().trace().is_prefix_of(operations.trace()),
-        ensures final(self).tail() == operations,
+        ensures final(self).tail().pid() == operations.pid(),
+            final(self).tail().trace() == operations.trace(),
+            final(self).tail().table() == if *end is Failure || *end is Unwound {
+                native_pipes::retire_child(operations.table(),prepared)
+            } else { operations.table() },
             final(self).history() == old(self).history().push(ExecStep::Run(
-                prepared,match rows { Some(env) => Some(*env), None => None },*guard,
+                *prepared,match rows { Some(env) => Some(*env), None => None },*guard,
                 Ghost(operations.trace().skip(old(self).tail().trace().len() as int)),*end));
 
     fn unlock(&mut self, guard: usize)
-        ensures final(self).history() == old(self).history().push(ExecStep::Unlock(guard));
+        ensures final(self).history() == old(self).history().push(ExecStep::Unlock(guard)),
+            final(self).tail() == old(self).tail();
 
-    fn drop_streams(&mut self, parent: usize)
-        ensures final(self).history() == old(self).history().push(ExecStep::DropStreams(parent));
+    fn drop_streams(&mut self, parent: StdioPipes)
+        ensures final(self).history() == old(self).history().push(ExecStep::DropStreams(parent)),
+            final(self).tail().table() == native_pipes::retire_parent(old(self).tail().table(),&parent),
+            final(self).tail().pid() == old(self).tail().pid();
 }
 
-spec fn cleanup<E>(end: End<E>,guard: usize,parent: usize) -> Seq<ExecStep<E>> {
+spec fn cleanup<E>(end: End<E>,guard: usize,parent: StdioPipes) -> Seq<ExecStep<E>> {
     match end {
         End::Failure(_) | End::Unwound => seq![ExecStep::Unlock(guard),ExecStep::DropStreams(parent)],
         _ => Seq::empty(),
     }
 }
 
-fn finish<L: InPlace>(io: &mut L,parent: usize,guard: usize,end: End<L::Error>) -> (out: End<L::Error>)
+fn finish<L: InPlace>(io: &mut L,parent: StdioPipes,guard: usize,end: End<L::Error>) -> (out: End<L::Error>)
     ensures out == end, final(io).history() == old(io).history() + cleanup(end,guard,parent),
 {
     match &end {
@@ -651,7 +663,7 @@ pub(super) closed spec fn in_place<E>(command: Command,input: &Environment,steps
             ExecStep::Prepare(Err(error)) => steps.len() == 1 && end == End::Failure(Failure::Native(error)),
             ExecStep::Prepare(Ok((parent,child))) =>
                 exists|guard:usize, env:Option<Env>, effects:Seq<Effect>| environment(input,env)
-                    && matching_end(&command,effects,end)
+                    && matching_end(&command,&child,effects,end)
                     && steps == seq![steps[0],ExecStep::Lock(guard),
                         ExecStep::Run(child,env,guard,Ghost(effects),end)] + cleanup(end,guard,parent),
             _ => false,
@@ -660,7 +672,7 @@ pub(super) closed spec fn in_place<E>(command: Command,input: &Environment,steps
 }
 
 proof fn check_run<E>(start: Seq<ExecStep<E>>, end: Seq<ExecStep<E>>, input: &Environment,
-    env: Option<Env>, parent: usize, child: usize, guard: usize, out: End<E>, effects:Seq<Effect>)
+    env: Option<Env>, parent: StdioPipes, child: ChildPipes, guard: usize, out: End<E>, effects:Seq<Effect>)
     requires environment(input, env),
         end == start.push(ExecStep::Prepare(Ok((parent,child))))
             .push(ExecStep::Lock(guard)).push(ExecStep::Run(child,env,guard,Ghost(effects),out))
@@ -678,7 +690,7 @@ proof fn check_run<E>(start: Seq<ExecStep<E>>, end: Seq<ExecStep<E>>, input: &En
 
 impl Command {
     pub(super) fn in_place<L: InPlace,M: Ordered>(&mut self,input: &Environment,io: &mut L,
-        default: crate::native_pipes::Stdio) -> (end: End<L::Error>)
+        default: Stdio) -> (end: End<L::Error>)
         requires default is Inherit, admissible_native(old(self)),
         ensures old(io).history().is_prefix_of(final(io).history()),
             in_place(*old(self),input,final(io).history().skip(old(io).history().len() as int),end),
@@ -760,6 +772,7 @@ impl Command {
 }
 
 pub(super) enum Effect {
+    StreamRemap(Seq<Option<i32>>,Seq<native_pipes::Move>,Result<(),i32>),
     BeforeDirectory(Result<(), i32>),
     ChangeDirectory(Seq<u8>, Result<usize, i32>),
     BeforeHooks(Result<(), i32>),
@@ -793,7 +806,7 @@ pub(super) trait Child: ChildState {
     fn before_directory(&mut self) -> (r: Result<(), i32>)
         ensures final(self).trace() == old(self).trace().push(Effect::BeforeDirectory(r)),
             final(self).pid() == old(self).pid(),
-            final(self).directory() == old(self).directory(),
+            final(self).table() == old(self).table(), final(self).directory() == old(self).directory(),
             final(self).environ() == old(self).environ();
 
     fn before_hooks(&mut self) -> (r: Result<(), i32>)
@@ -1198,34 +1211,86 @@ spec fn code(result: Result<(),StageError>) -> Result<(),i32> {
     }
 }
 
-fn child<C: Child>(io: &mut C, cwd: Option<&[u8]>, hooks: usize,
+fn configure_streams<C:DirectTail>(io:&mut C,streams:&ChildPipes) -> (r:Result<(),i32>)
+    ensures final(io).pid() == old(io).pid(), final(io).directory() == old(io).directory(),
+        final(io).environ() == old(io).environ(),
+        final(io).trace() == old(io).trace().push(Effect::StreamRemap(
+            streams.sources(),final(io).moves().skip(old(io).moves().len() as int),r)),
+        native_pipes::routes(streams.sources(),native_pipes::recorded(old(io)),
+            native_pipes::recorded(final(io)),r),
+{
+    let ghost before = io.moves().len();
+    let reply = native_pipes::remap(io,streams);
+    let ghost moved = *io;
+    io.remap_effect(Ghost(streams.sources()),Ghost(io.moves().skip(before as int)),reply);
+    proof { native_pipes::preserves_remap(&moved,io); }
+    reply
+}
+
+spec fn after_remapping(t:Seq<Effect>, streams:&ChildPipes, cwd:Option<Seq<u8>>, hooks:usize,
+    result:Result<(),i32>) -> bool {
+    &&& t.len() > 0
+    &&& t[0] matches Effect::StreamRemap(sources,_,reply) && sources == streams.sources()
+        && match reply {
+            Ok(()) => staged(t.skip(1),cwd,hooks,result),
+            Err(err) => t.len() == 1 && result == Err(err),
+        }
+}
+
+fn child<C: DirectTail>(io: &mut C, streams: &ChildPipes, cwd: Option<&[u8]>, hooks: usize,
     program: &[u8], argv: &[Bytes], env: Option<usize>) -> (r: Result<(),StageError>)
     requires cwd matches Some(path) ==> !nul(path@),
         execvp::live_arguments(program@,execvp::argv_words(argv)),
     ensures old(io).trace().is_prefix_of(final(io).trace()), final(io).pid() == old(io).pid(),
-        staged(final(io).trace().skip(old(io).trace().len() as int),match cwd { Some(path) => Some(path@), None => None },hooks,code(r)),
+        after_remapping(final(io).trace().skip(old(io).trace().len() as int),streams,match cwd { Some(path) => Some(path@), None => None },hooks,code(r)),
         r is Ok ==> successful_replacement(final(io),argv@) && final(io).trace().last()->Exec_0 == program@,
         r matches Err(StageError::Hook(e)) ==> (
             final(io).trace().last() matches Effect::Hook(_,_,_,Err(observed)) && observed == e),
         r matches Err(StageError::Native(_)) ==> !(final(io).trace().last() is Hook),
 {
-    let ghost start = io.trace();
+    let ghost original = io.trace();
+    macro_rules! observe {
+        ($start:expr, $reply:expr) => {
+            proof! {
+                let before = $start;
+                let after = io.trace();
+                let all = after.skip(original.len() as int);
+                let dir = match cwd { Some(path)=>Some(path@), None=>None };
+                assert(before.is_prefix_of(after));
+                assert(all[0] == before.last());
+                assert(all.skip(1) =~= after.skip(before.len() as int));
+                assert(staged(after.skip(before.len() as int),dir,hooks,$reply));
+                assert(after_remapping(all,streams,dir,hooks,$reply));
+            }
+        };
+    }
     macro_rules! native {
-        ($effect:expr) => {
+        ($effect:expr, $start:expr) => {
             match $effect {
                 Ok(unit) => { proof! { assert(unit == ()); } },
-                Err(error) => return Err(StageError::Native(error)),
+                Err(error) => {
+                    observe!($start,Err(error));
+                    return Err(StageError::Native(error));
+                },
             }
         };
     }
     pinned!("child")
 }
 
-pub(super) trait DirectTail: Child {
+pub(super) trait DirectTail: Child + native_pipes::ForkChild {
     type Error;
     spec fn error(errno:i32) -> Self::Error;
     spec fn hook_end(&self) -> End<Self::Error>;
     spec fn environment_at(&self,address:usize) -> Seq<Bytes>;
+
+    // Record the completed remap without making another native call.
+    fn remap_effect(&mut self,sources:Ghost<Seq<Option<i32>>>,moves:Ghost<Seq<native_pipes::Move>>,
+        reply:Result<(),i32>)
+        ensures final(self).pid() == old(self).pid(), final(self).table() == old(self).table(),
+            final(self).directory() == old(self).directory(), final(self).environ() == old(self).environ(),
+            final(self).moves() == old(self).moves(),
+            final(self).trace() == old(self).trace().push(Effect::StreamRemap(sources@,moves@,reply));
 
     fn errno_error(&self, errno:i32) -> (r: Self::Error)
         ensures r == Self::error(errno);
@@ -1247,30 +1312,30 @@ spec fn tail_failure<E>(effects:Seq<Effect>, end:End<E>, errno:i32) -> bool {
         && !(end is Failure))
 }
 
-spec fn matching_end<E>(command:&Command, effects:Seq<Effect>, end:End<E>) -> bool {
+spec fn matching_end<E>(command:&Command, streams:&ChildPipes, effects:Seq<Effect>, end:End<E>) -> bool {
     let cwd = configured_directory(command);
-    ||| (end matches End::Replaced(image) && staged(effects,cwd,command.hooks,Ok(()))
+    ||| (end matches End::Replaced(image) && after_remapping(effects,streams,cwd,command.hooks,Ok(()))
         && (effects.last() matches Effect::Exec(program,argv,_,_,Ok(installed))
             && program == command.program@ && argv == command.argv@.map_values(|word:Bytes| word@)
             && installed == image@))
     ||| exists|errno:i32| #[trigger] tail_failure(effects,end,errno)
-        && staged(effects,cwd,command.hooks,Err(errno))
+        && after_remapping(effects,streams,cwd,command.hooks,Err(errno))
 }
 
-fn run_in_place<L:InPlace>(io:&mut L, command:&Command, prepared:usize, rows:Option<&Env>,
+fn run_in_place<L:InPlace>(io:&mut L, command:&Command, prepared:ChildPipes, rows:Option<&Env>,
     guard:&usize) -> (end:End<L::Error>)
     requires old(io).history().last() == ExecStep::Lock(*guard), admissible_native(command),
     ensures final(io).history() == old(io).history().push(
             ExecStep::Run(prepared,match rows { Some(env)=>Some(*env),None=>None },*guard,
                 Ghost(final(io).tail().trace().skip(old(io).tail().trace().len() as int)),end)),
         final(io).tail().pid() == old(io).tail().pid(),
-        matching_end(command,final(io).tail().trace().skip(old(io).tail().trace().len() as int),end),
+        matching_end(command,&prepared,final(io).tail().trace().skip(old(io).tail().trace().len() as int),end),
 {
-    let (mut tail,env) = io.scope(prepared,rows,guard);
+    let (mut tail,env) = io.scope(&prepared,rows,guard);
     let ghost before = tail.trace();
     let cwd = match &command.cwd { Some(path) => Some(path.as_slice()), None => None };
     proof { assert(configured_directory(command) == match cwd { Some(path)=>Some(path@), None=>None }); }
-    let reply = child(&mut tail,cwd,command.hooks,command.program.as_slice(),command.argv.as_slice(),env);
+    let reply = child(&mut tail,&prepared,cwd,command.hooks,command.program.as_slice(),command.argv.as_slice(),env);
     let end = match reply {
         Ok(()) => End::Replaced(Ghost(installed_image(&tail))),
         Err(StageError::Native(error)) => End::Failure(Failure::Native(tail.errno_error(error))),
@@ -1279,7 +1344,7 @@ fn run_in_place<L:InPlace>(io:&mut L, command:&Command, prepared:usize, rows:Opt
     proof {
         let seen = tail.trace().skip(before.len() as int);
         let directory = configured_directory(command);
-        assert(staged(seen,directory,command.hooks,code(reply)));
+        assert(after_remapping(seen,&prepared,directory,command.hooks,code(reply)));
         assert(seen.len() > 0);
         assert(seen.last() == tail.trace().last());
         match reply {
@@ -1287,18 +1352,18 @@ fn run_in_place<L:InPlace>(io:&mut L, command:&Command, prepared:usize, rows:Opt
                 assert(successful_replacement(&tail,command.argv@));
                 assert(end->Replaced_0@ == installed_image(&tail));
                 assert(tail.trace().last()->Exec_0 == command.program@);
-                assert(matching_end(command,seen,end));
+                assert(matching_end(command,&prepared,seen,end));
             },
             Err(StageError::Native(error)) | Err(StageError::Hook(error)) => {
-                assert(staged(seen,directory,command.hooks,Err(error)));
+                assert(after_remapping(seen,&prepared,directory,command.hooks,Err(error)));
                 assert(tail_failure(seen,end,error));
                 assert(exists|n:i32| #[trigger] tail_failure(seen,end,n)
-                    && staged(seen,directory,command.hooks,Err(n)));
+                    && after_remapping(seen,&prepared,directory,command.hooks,Err(n)));
             },
         }
-        assert(matching_end(command,seen,end));
+        assert(matching_end(command,&prepared,seen,end));
     }
-    io.record(prepared,rows,guard,tail,&end);
+    io.record(&prepared,rows,guard,tail,&end);
     end
 }
 

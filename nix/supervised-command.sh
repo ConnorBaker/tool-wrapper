@@ -95,7 +95,7 @@ block '230,249p' | sed \
   -e 's/self.capture_env()/self.capture_env::<M>(input)/' \
   -e 's/self.saw_nul()/self.saw_nul/' \
   -e 's/return io::const_error!(ErrorKind::InvalidInput, "nul byte found in provided data");/return End::Failure(Failure::Nul);/' \
-  -e 's/self.setup_io(default, true)/io.prepare(default, true)/' \
+  -e 's/self.setup_io(default, true)/io.prepare(\&self.stream_command, default, true)/' \
   -e 's/Ok((_, theirs))/Ok((ours, theirs))/' \
   -e '18d' \
   -e '/^[[:space:]]*unsafe {$/d' \
@@ -122,11 +122,11 @@ test "$(sed -n '290p;333p;342p;346p;350p;373p;388p;397p;413p' "$reader")" = '   
 # Each translated call represents the named contiguous source interval.
 # Registration is pinned by pre_exec.rs and the fork dispatch above.
 block '290,414p' | sed \
-  -e '2,/^        if let Some(cwd)/c\        native!(io.before_directory());\n        native!(child_cwd(io, cwd));' \
+  -e '2,/^        if let Some(cwd)/c\        let remapped = configure_streams(io,streams);\n        if let Err(error) = remapped { return Err(StageError::Native(error)); }\n        proof_decl! { let ghost start = io.trace(); }\n        proof! { assert(start.len() == original.len() + 1); }\n        native!(io.before_directory(),start);\n        native!(child_cwd(io,cwd),start);' \
   -e '/^            cvt(libc::chdir(cwd.as_ptr()))?;$/,+1d' \
-  -e '/^        if let Some(pgroup)/,/^        for callback in self.get_closures()/c\        native!(io.before_hooks());\n        let ready = verus_exec_expr!(Ghost(io.trace()));\n        let hook_reply = run_hooks(io, hooks);\n        check_hook_failure!(io.trace(), ready, start, cwd, hooks, hook_reply);\n        if let Err(error) = hook_reply {\n            proof! { assert(io.trace().last() == io.trace().skip(ready@.len() as int).last()); }\n            return Err(StageError::Hook(error));\n        }' \
+  -e '/^        if let Some(pgroup)/,/^        for callback in self.get_closures()/c\        native!(io.before_hooks(),start);\n        let ready = verus_exec_expr!(Ghost(io.trace()));\n        let hook_reply = run_hooks(io, hooks);\n        check_hook_failure!(io.trace(), ready, start, cwd, hooks, hook_reply);\n        if let Err(error) = hook_reply {\n            proof! { assert(io.trace().last() == io.trace().skip(ready@.len() as int).last()); }\n            observe!(start,hook_reply);\n            return Err(StageError::Hook(error));\n        }' \
   -e '/^            callback()?;$/,+1d' \
-  -e '/^        let mut _reset = None;/,/^        Err(io::Error::last_os_error())$/c\        let before = verus_exec_expr!(Ghost((io.trace(), io.directory(), io.environ())));\n        let reply = child_exec(io, program, argv, env);\n        check_exec_attempt!(io.trace(), ready, before, start, cwd, hooks, program, argv, env, reply);\n        native!(reply);\n        Ok(())' > "$out/supervised-child.rs"
+  -e '/^        let mut _reset = None;/,/^        Err(io::Error::last_os_error())$/c\        let before = verus_exec_expr!(Ghost((io.trace(), io.directory(), io.environ())));\n        let reply = child_exec(io, program, argv, env);\n        check_exec_attempt!(io.trace(), ready, before, start, cwd, hooks, program, argv, env, reply);\n        observe!(start,reply);\n        native!(reply,start);\n        Ok(())' > "$out/supervised-child.rs"
 
 reader=sys/env/unix.rs
 block '84,86p' | sed 's/if let Some(key_value) = parse(CStr::from_ptr(\*environ).to_bytes()) {/let row = parse(\&raw[index]); proof! { parse_matches(raw@[index as int]@,row); } if let Some(key_value) = row {/' > "$out/supervised-snapshot-row.rs"

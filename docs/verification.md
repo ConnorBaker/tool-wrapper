@@ -2517,16 +2517,24 @@ minimum stack size.
     separate failures in native setup, the particular callback, and the
     final attempt. The caller hook contract determines whether its stop
     returns a Rust error, unwinds, aborts, or replaces the process. The
-    remaining in-place terms cover the exact descriptor acquisition and
-    release when low slots are empty, the native effects before cwd and
-    hooks, and the correspondence between materialized environment storage
-    and the native array. Rust's owning scopes, hook and destructor
+    pinned stream preparation and remap use the same descriptor law for
+    both launch modes. In-place preparation accepts vacant standard slots.
+    The production in-place prefix records the prepared slots and the exact
+    ordered dup2 results before credentials or cwd can act. The returning
+    or unwinding cleanup consumes the actual child owners before releasing
+    the read guard, then consumes the actual parent owners. Each owner
+    refers to a numeric slot, including any binding installed earlier by
+    remap. The remaining terms cover binding the prepared stream state to
+    the private Rust storage, native options before cwd and hooks, and the
+    correspondence between materialized environment storage and the native
+    array. Rust's owning scopes, hook and destructor
     termination, Display spelling and termination, descriptor and signal
     stability during reporting, and Linux progress remain premises.
     A pinned runtime probe observed fd 1 close on replacement when it
     started closed and the command chose `Stdio::null()`.
     [Public overlay](../proof/public_exec.rs) ·
     [Pinned excerpt](../nix/supervised-command.sh) ·
+    [Descriptor laws](../proof/native_pipes.rs) ·
     [In-place obligations](./io-model.md#in-place-command-admission) ·
     [Staged owner check](../proof/kani.rs)
 
