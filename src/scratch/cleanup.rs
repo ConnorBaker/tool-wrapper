@@ -3,6 +3,8 @@
 use crate::file_identity::FileIdentity;
 
 #[cfg(verus_keep_ghost)]
+use crate::native_commit;
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 /// What happened to the scratch directory when its lease was released.
@@ -64,6 +66,8 @@ verus! {
 proof_trait! {
     trait Release: Sized {
         spec {
+            type Native: native_commit::Observations;
+            spec fn native(&self) -> Self::Native;
             spec fn identity(lease: Self::Handle) -> FileIdentity;
             spec fn slot(lease: Self::Handle) -> u32;
             spec fn description(lease: Self::Handle) -> int;
@@ -89,7 +93,8 @@ proof_trait! {
 
         fn independent(&mut self, lease: &Self::Handle) -> (r: Result<Self::Handle,Self::Error>) {
             requires old(self).ready(), old(self).phase() is Held, old(self).owns(*lease),
-            ensures final(self).coordinate() == old(self).coordinate(), final(self).ready(),
+            ensures native_commit::retains(&old(self).native(),&final(self).native()),
+                final(self).coordinate() == old(self).coordinate(), final(self).ready(),
                 final(self).owns(*lease), final(self).phase() == LeasePhase::Reopened(*lease,r),
                 match r {
                     Ok(file) => final(self).owns(file) && Self::slot(file) != Self::slot(*lease) &&
@@ -108,7 +113,8 @@ proof_trait! {
                         Self::description(file) != Self::description(lease) && Self::identity(file) == Self::identity(lease),
                     Err(_) => true,
                 },
-            ensures final(self).coordinate() == old(self).coordinate(),
+            ensures native_commit::retains(&old(self).native(),&final(self).native()),
+                final(self).coordinate() == old(self).coordinate(),
                 final(self).slots() == old(self).slots().remove(Self::slot(lease)), !final(self).owns(lease),
                 match old(self).phase()->Reopened_1 {
                     Ok(file) => final(self).cleaning(file) && !final(self).locked(file) &&
@@ -118,20 +124,23 @@ proof_trait! {
         }
         fn try_lock(&mut self, file: &Self::Handle) -> (r: Result<bool,Self::Error>) {
             requires old(self).cleaning(*file), old(self).phase()->Cleaning_2 is Ready, !old(self).locked(*file),
-            ensures final(self).coordinate() == old(self).coordinate(), final(self).slots() == old(self).slots(),
+            ensures native_commit::retains(&old(self).native(),&final(self).native()),
+                final(self).coordinate() == old(self).coordinate(), final(self).slots() == old(self).slots(),
                 final(self).cleaning(*file), final(self).locked(*file) == (r == Ok(true)),
                 final(self).phase() == LeasePhase::Cleaning(old(self).phase()->Cleaning_0,*file,Observation::Lock(r)),
         }
         fn opened_identity(&mut self, file: &Self::Handle) -> (r: Result<FileIdentity,Self::Error>) {
             requires old(self).cleaning(*file), old(self).locked(*file), old(self).phase()->Cleaning_2 == Observation::Lock(Ok(true)),
-            ensures final(self).coordinate() == old(self).coordinate(), final(self).slots() == old(self).slots(),
+            ensures native_commit::retains(&old(self).native(),&final(self).native()),
+                final(self).coordinate() == old(self).coordinate(), final(self).slots() == old(self).slots(),
                 final(self).cleaning(*file), final(self).locked(*file), r is Ok ==> r == Ok(Self::identity(*file)),
                 final(self).phase() == LeasePhase::Cleaning(old(self).phase()->Cleaning_0,*file,Observation::Open(r)),
         }
         fn path_identity(&mut self, file: &Self::Handle) -> (r: Result<Option<FileIdentity>,Self::Error>) {
             requires old(self).cleaning(*file), old(self).locked(*file),
                 old(self).phase()->Cleaning_2 == Observation::Open(Ok(Self::identity(*file))),
-            ensures final(self).coordinate() == old(self).coordinate(), final(self).slots() == old(self).slots(),
+            ensures native_commit::retains(&old(self).native(),&final(self).native()),
+                final(self).coordinate() == old(self).coordinate(), final(self).slots() == old(self).slots(),
                 final(self).cleaning(*file), final(self).locked(*file),
                 final(self).phase() matches LeasePhase::Cleaning(owner,reopened,Observation::Path(answer,tree)) &&
                     owner == old(self).phase()->Cleaning_0 && reopened == *file && answer == r &&
@@ -140,7 +149,8 @@ proof_trait! {
         fn remove(self, file: &Self::Handle) -> (r: (Self,Result<(),Self::Error>)) {
             requires self.cleaning(*file), self.locked(*file),
                 self.phase()->Cleaning_2 matches Observation::Path(Ok(Some(id)),Some(_)) && id == Self::identity(*file),
-            ensures r.0.coordinate() == self.coordinate(), r.0.slots() == self.slots(),
+            ensures native_commit::retains(&self.native(),&r.0.native()),
+                r.0.coordinate() == self.coordinate(), r.0.slots() == self.slots(),
                 r.0.cleaning(*file), r.0.locked(*file),
                 r.0.phase() matches LeasePhase::Cleaning(owner,reopened,Observation::Remove(id,reply,before,after)) &&
                     owner == self.phase()->Cleaning_0 && reopened == *file && id == Self::identity(*file) &&
@@ -148,7 +158,8 @@ proof_trait! {
         }
         fn retire(&mut self, file: Self::Handle) -> (r: ()) {
             requires old(self).cleaning(file),
-            ensures final(self).coordinate() == old(self).coordinate(),
+            ensures native_commit::retains(&old(self).native(),&final(self).native()),
+                final(self).coordinate() == old(self).coordinate(),
                 final(self).slots() == old(self).slots().remove(Self::slot(file)), !final(self).owns(file),
                 !final(self).owns(old(self).phase()->Cleaning_0),
                 final(self).phase() == LeasePhase::Finished(old(self).phase()->Cleaning_0,Ok((file,old(self).phase()->Cleaning_2))),
@@ -182,24 +193,34 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires io.cleaning(*file), io.phase()->Cleaning_2 is Ready, !io.locked(*file),
-    ensures r.0.coordinate() == io.coordinate(), r.0.slots() == io.slots(),
+    ensures native_commit::retains(&io.native(),&r.0.native()),
+        r.0.coordinate() == io.coordinate(), r.0.slots() == io.slots(),
         r.0.cleaning(*file), r.0.phase()->Cleaning_0 == io.phase()->Cleaning_0,
         outcome(R::identity(*file),r.0.phase()->Cleaning_2,r.1),
 ))]
 fn cleanup<R: Release>(mut io: R, file: &R::Handle) -> (R, ScratchRelease<R::Error>) {
+    proof_decl! { let ghost start = io.native(); }
     match io.try_lock(file) {
         Err(e) => return (io, ScratchRelease::Unexamined(e)),
         Ok(false) => return (io, ScratchRelease::InUse),
         Ok(true) => {}
     }
-    let opened = match io.opened_identity(file) {
+    proof_decl! { let ghost locked = io.native(); }
+    let identity = io.opened_identity(file);
+    proof! { native_commit::retain(&start,&locked,&io.native()); }
+    let opened = match identity {
         Err(e) => return (io, ScratchRelease::Unexamined(e)),
         Ok(id) => id,
     };
-    match io.path_identity(file) {
+    proof_decl! { let ghost opened_cut = io.native(); }
+    let binding = io.path_identity(file);
+    proof! { native_commit::retain(&start,&opened_cut,&io.native()); }
+    match binding {
         Err(e) => (io, ScratchRelease::Unexamined(e)),
         Ok(id) if id == Some(opened) => {
+            proof_decl! { let ghost bound = io.native(); }
             let (io, reply) = io.remove(file);
+            proof! { native_commit::retain(&start,&bound,&io.native()); }
             let report = match reply {
                 Ok(()) => ScratchRelease::Removed,
                 Err(e) => ScratchRelease::RemovalFailed(e),
@@ -212,16 +233,24 @@ fn cleanup<R: Release>(mut io: R, file: &R::Handle) -> (R, ScratchRelease<R::Err
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires io.ready(), io.phase() is Held, io.owns(lease),
-    ensures r.0.coordinate() == io.coordinate(), consumed(r.0,lease,r.1),
+    ensures native_commit::retains(&io.native(),&r.0.native()),
+        r.0.coordinate() == io.coordinate(), consumed(r.0,lease,r.1),
         r.0.slots() == io.slots().remove(R::slot(lease)),
 ))]
 fn release<R: Release>(mut io: R, lease: R::Handle) -> (R, ScratchRelease<R::Error>) {
+    proof_decl! { let ghost start = io.native(); }
     let independent = io.independent(&lease);
+    proof_decl! { let ghost reopened = io.native(); }
     io.relinquish(lease);
+    proof! { native_commit::retain(&start,&reopened,&io.native()); }
     match independent {
         Ok(file) => {
+            proof_decl! { let ghost relinquished = io.native(); }
             let (mut io, report) = cleanup(io, &file);
+            proof! { native_commit::retain(&start,&relinquished,&io.native()); }
+            proof_decl! { let ghost cleaned = io.native(); }
             io.retire(file);
+            proof! { native_commit::retain(&start,&cleaned,&io.native()); }
             (io, report)
         }
         Err(e) => (io, ScratchRelease::Unexamined(e)),
@@ -230,7 +259,8 @@ fn release<R: Release>(mut io: R, lease: R::Handle) -> (R, ScratchRelease<R::Err
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires *old(slot) matches Some(lease) ==> io.ready() && io.phase() is Held && io.owns(lease),
-    ensures *final(slot) is None, r.0.coordinate() == io.coordinate(), match *old(slot) {
+    ensures *final(slot) is None, native_commit::retains(&io.native(),&r.0.native()),
+        r.0.coordinate() == io.coordinate(), match *old(slot) {
         Some(lease) => r.1 matches Some(report) && consumed(r.0,lease,report) &&
             r.0.slots() == io.slots().remove(R::slot(lease)),
         None => r.1 is None && r.0 == io,

@@ -547,7 +547,10 @@ retires its slot even when Linux reports an error. The destructor discards
 that return word, and the descriptor history retains it at the close cut.
 The law assumes a live, exclusively owned slot and a returning Linux
 operation. The close cut starts at the libc call, after Rust's optional
-I/O-safety precheck.
+I/O-safety precheck. Every returning release retains the earlier native
+history and the physical descriptor table at each recorded prefix,
+including after an admission error or partial removal. Dropping an already
+empty lease returns the same history and issues no new operation.
 
 The descriptor-relative listing opens a stream on the retained candidate’s
 procfs spelling. A successful open through that scoped procfs mount refers

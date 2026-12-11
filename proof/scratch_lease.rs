@@ -459,6 +459,9 @@ verus! {
     impl<K:ReleaseKernel> Release for ScratchLease<'_,K> {
         type Error=i32;
         type Handle=Owner;
+        type Native=K;
+        closed spec fn native(&self)->K {self.kernel}
+
         closed spec fn identity(file:Owner)->FileIdentity {file.inode}
         closed spec fn slot(file:Owner)->u32 {file.slot()}
         closed spec fn description(file:Owner)->int {file.description() as int}

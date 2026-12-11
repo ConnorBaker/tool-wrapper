@@ -90,7 +90,7 @@ verus! {
         -> (r:(R,Option<Report<i32>>))
         requires *old(lease) matches Some(h) ==> io.ready() && io.owns(h) &&
             io.phase() is Held && io.coordinate()==path@,
-        ensures *final(lease) is None,
+        ensures *final(lease) is None, native_commit::retains(&io.native(),&r.0.native()),
             match *old(lease) {
                 Some(h)=>r.1 matches Some(report) && cleanup::consumed(r.0,h,report) &&
                     r.0.coordinate()==path@ && r.0.slots()==io.slots().remove(R::slot(h)),
@@ -109,6 +109,7 @@ verus! {
             requires old(self).lease matches Some(h) && io.ready() && io.owns(h) &&
                 io.phase() is Held && io.coordinate()==old(self).path@,
             ensures final(self).lease is None,final(self).path==old(self).path,
+                native_commit::retains(&io.native(),&r.0.native()),
                 r.0.coordinate()==old(self).path@, cleanup::consumed(r.0,old(self).lease.unwrap(),r.1),
                 r.0.slots()==io.slots().remove(R::slot(old(self).lease.unwrap())),
         {include!(concat!(env!("RUST_SCRATCH"),"/public_release.rs"))}
@@ -117,6 +118,7 @@ verus! {
             requires self.lease matches Some(h) && io.ready() && io.owns(h) &&
                 io.phase() is Held && io.coordinate()==self.path@,
             ensures cleanup::consumed(r.0,self.lease.unwrap(),r.1), *final(sink)==*old(sink),
+                native_commit::retains(&io.native(),&r.0.native()),
                 r.0.slots()==io.slots().remove(R::slot(self.lease.unwrap())),
         {
             let (io,report)=self.explicit(io);
@@ -130,7 +132,8 @@ verus! {
     fn release_owner<K:ReleaseKernel,W:Sink>(directory:ScratchDirectory<Owner>,kernel:K,target:Target,sink:&mut W)
         ->(r:(K,Report<i32>))
         requires directory.lease matches Some(h) && live(descriptor_view(&kernel),h), native_ready(&kernel,directory.path@),
-        ensures descriptor_view(&r.0)==descriptor_view(&kernel).remove(directory.lease.unwrap().slot()),
+        ensures native_commit::retains(&kernel,&r.0),
+            descriptor_view(&r.0)==descriptor_view(&kernel).remove(directory.lease.unwrap().slot()),
             !live(descriptor_view(&r.0),directory.lease.unwrap()),*final(sink)==*old(sink),
     {
         let path=directory.path().clone();
@@ -154,6 +157,7 @@ verus! {
 
     pub(crate) closed spec fn used_owner<K:ReleaseKernel>(scratch:ProducerScratch,cut:ReleaseCut<K>) -> bool {
         &&& release_ready(&cut.before,scratch)
+        &&& native_commit::retains(&cut.before,&cut.after)
         &&& match scratch {
             Some(directory) if directory.held_lease() is Some => {
                 let owner=directory.held_lease().unwrap();
@@ -169,6 +173,7 @@ verus! {
         ->(r:(K,Ghost<ReleaseCut<K>>))
         requires release_ready(&kernel,scratch),
         ensures used_owner(scratch,r.1@), r.1@.before==kernel, r.1@.after==r.0,
+            native_commit::retains(&kernel,&r.0),
             match r.1@.report {
                 Some(Report::RemovalFailed(e))=>final(sink).lines()==old(sink).lines().push(
                     (("tool wrapper: cannot remove {}: {error}")@,scratch.unwrap().path_bytes(),e,final(sink).lines().last().3)),
