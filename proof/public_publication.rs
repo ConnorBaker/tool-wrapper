@@ -72,17 +72,23 @@ impl<P> Pending<P> {
     }
 }
 
+spec fn can_close_after_publication<I:NativeIo+Branch+PathStatus,P:NativePath,C:Editor<Io=I>>(
+    pending:&Pending<P>, started:&Native<I,P,C>, edit:C,
+) -> bool {
+    forall|closed:Native<I,P,C>,report:Returned<Error>|
+        closed.retired() && closed.scope() == started.scope()
+        && #[trigger] publication::finished(closed.events(),pending.0.staged,pending.0.destination,pending.0.mode,edit,report)
+        ==> (closed.slot_at_retirement() == closed.actor().slots() &&
+            admits_cleanup(&closed.actor(),closed.libc_target(),pending.0._directory.path@))
+}
+
 impl<P:NativePath> Pending<P> {
     fn publish_native<I:NativeIo+Branch+PathStatus,C:Editor<Io=I>>(
         self, mut native:Native<I,P,C>, edit:C,
     ) -> (r:(PublicationReport<(),Error>,I,Ghost<(Native<I,P,C>,NativeCleanup<I>)>))
         requires native.events().len() == 0, native.active(), !self.0._directory.disable_cleanup,
             !self.0._directory.path@.contains(0u8),
-            forall|closed:Native<I,P,C>,report:Returned<Error>|
-                closed.retired() &&
-                #[trigger] publication::finished(closed.events(),self.0.staged,self.0.destination,self.0.mode,edit,report)
-                ==> (closed.slot_at_retirement() == closed.actor().slots() &&
-                    admits_cleanup(&closed.actor(),closed.libc_target(),self.0._directory.path@)),
+            can_close_after_publication(&self,&native,edit),
         ensures ({
             let (closed, cleanup) = r.2@;
             &&& publication::finished(closed.events(),self.0.staged,self.0.destination,self.0.mode,edit,r.0.outcome)
@@ -247,6 +253,53 @@ fn finish_stage<I,P,C,S>(
 {
     let mut effects = StageEffects { stage:Ghost(completion::CompletionState::Pending), scratch:core::marker::PhantomData };
     producer::finish_gate(&mut effects,report,None::<S>,captured)
+}
+
+type CompletedStage<I,P,C> = (Native<I,P,C>,I,NativeCleanup<I>);
+
+spec fn staged_completion<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>>(
+    report:producer::RunResult<Error>, callback:&Captured<I,P,C>,
+    result:RunResult<Error>, after:&I, evidence:CompletedStage<I,P,C>,
+) -> bool {
+    let reserved = callback.pending.0;
+    let (closed, cleaned_actor, removal) = evidence;
+    let path = reserved._directory.path@;
+    &&& closed.scope() == callback.native.scope()
+    &&& reservation::after_supervision(reserved,callback.edit,report,closed.events(),result.outcome)
+    &&& cleaned(&closed.actor(),&cleaned_actor,callback.native.libc_target(),path,removal)
+    &&& result.cleanup == StagingCleanup::Attempted(cleanup_result(path,removal))
+    &&& if report.result() == Ok(crate::child::Outcome::Exited(crate::child::WaitStatus(0))) {
+        &&& cleaned_actor == *after && closed.archived_on(after)
+        &&& closed.native_commit(reserved.staged,reserved.destination,reserved.mode)
+    } else {
+        &&& closed == callback.native
+        &&& callback.edit.discarded(&cleaned_actor,after)
+    }
+}
+
+fn finish_observed_stage<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>>(
+    report:producer::RunResult<Error>, callback:Captured<I,P,C>,
+) -> (r:(RunResult<Error>,I,Ghost<CompletedStage<I,P,C>>))
+    requires callback.native.active(), callback.native.events().len() == 0,
+        can_close_after_publication(&callback.pending,&callback.native,callback.edit),
+    ensures staged_completion(report,&callback,r.0,&r.1,r.2@),
+{
+    proof { use_type_invariant(&callback); }
+    let (outcome,cleanup,actor,evidence) = match finish_stage::<I,P,C,()>(report,callback) {
+        Err((denial,retired)) => {
+            let reply = retired.reply;
+            let (outcome,cleanup) = { let report = denial; pinned!("producer-rejected.rs") };
+            (outcome,cleanup,retired.after,Ghost((callback.native,retired.stage@.0,retired.stage@.1)))
+        },
+        Ok(Captured { pending, edit, native }) => {
+            let (written,actor,receipt) = pending.publish_native(native,edit);
+            let PublicationReport { outcome:published, cleanup } = written;
+            let (outcome,cleanup) = pinned!("producer-authorized.rs");
+            (outcome,cleanup,actor,Ghost((receipt@.0,actor,receipt@.1)))
+        },
+    };
+    let result = pinned!("producer-report.rs");
+    (result,actor,evidence)
 }
 
 // The borrowed argument to a builder is the same retained staged path. Its

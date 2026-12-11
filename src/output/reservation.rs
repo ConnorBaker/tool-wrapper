@@ -248,6 +248,22 @@ verus! {
         }
     }
 
+    pub(super) open spec fn after_supervision<P:PublicationPath,D,C,H,E>(
+        reserved:Reserved<P,D>, editor:C, report:producer::RunResult<E>,
+        log:Seq<publication::Event<P,H,C,E>>,
+        outcome:Result<PublishOutcome<producer::RunResult<E>>,PublicationError<E>>,
+    ) -> bool {
+        if report.result() == Ok(Outcome::Exited(WaitStatus(0))) {
+            match outcome {
+                Ok(PublishOutcome::PublishedDurably) => publication::finished(log,reserved.staged,reserved.destination,reserved.mode,editor,Ok(())),
+                Err(e) => publication::finished(log,reserved.staged,reserved.destination,reserved.mode,editor,Err(e)),
+                _ => false,
+            }
+        } else {
+            log.len() == 0 && outcome == Ok(PublishOutcome::ProducerReturned(report))
+        }
+    }
+
     pub(super) open spec fn performed<P:PublicationPath,D,Cmd,S,C,H,E,B:producer::Builder<P,Command=Cmd,Error=E>>(
         target: ReservationResult<P,D,E>, build: B, scratch: S, editor: C,
         run: Option<(Cmd,S,producer::RunResult<E>)>, state: completion::CompletionState<(Reserved<P,D>,C),E>,
@@ -259,20 +275,18 @@ verus! {
             Err(e) => idle && e is NotPublished && result == Err(e),
             Ok(reserved) => match build.prepared(reserved.staged) {
                 Err(e) => idle && result == Err(PublicationError::NotPublished(UnpublishedCause::Io(BuildProducerCommand,e))),
-                Ok(command) => run matches Some((c,lease,outcome)) && c == command && lease == scratch &&
-                    if outcome.result() == Ok(Outcome::Exited(WaitStatus(0))) {
-                        &&& state is ScratchReleased
-                        &&& match result {
-                            Ok(PublishOutcome::PublishedDurably) => publication::finished(log,reserved.staged,reserved.destination,reserved.mode,editor,Ok(())),
-                            Err(e) => publication::finished(log,reserved.staged,reserved.destination,reserved.mode,editor,Err(e)),
-                            _ => false,
+                Ok(command) => match run {
+                    Some((c,lease,outcome)) => {
+                        &&& c == command && lease == scratch
+                        &&& after_supervision(reserved,editor,outcome,log,result)
+                        &&& match outcome.result() {
+                            Ok(Outcome::Exited(WaitStatus(0))) => state is ScratchReleased,
+                            Err(_) => state == completion::CompletionState::ReleasedOnError((reserved,editor)),
+                            _ => state == completion::CompletionState::Discarded((reserved,editor)),
                         }
-                    } else {
-                        &&& log.len() == 0
-                        &&& result == Ok(PublishOutcome::ProducerReturned(outcome))
-                        &&& if outcome.result() is Err { state == completion::CompletionState::ReleasedOnError((reserved,editor)) }
-                            else { state == completion::CompletionState::Discarded((reserved,editor)) }
                     },
+                    None => false,
+                },
             },
         }
     }

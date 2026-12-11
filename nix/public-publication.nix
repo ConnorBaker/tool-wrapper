@@ -55,6 +55,20 @@ runCommand "public-publication-branches" { } ''
       -e 's/^        reply$/        StageRetirement { before:verus_exec_expr!(Ghost(before)), stage:retired, reply, after:actor }/'
     echo '}'
   } > "$out/discard-stage.rs"
+  block '^                    Err[(][(]report, reply[)][)] => [{]' '^                    }' owner_scope | body | sed '/proof!/d' > "$out/producer-rejected.rs"
+  block '^                    Ok[(][(]reserved, editor[)][)] => [{]' '^                    }' owner_scope > producer-authorized
+  sed -n '/let published = publication::publish(/,/^ *);$/p' producer-authorized |
+    sed -e '1s/let published = //' -e 's/&reserved\./\&self.0./g' -e 's/reserved\.mode/self.0.mode/' \
+      -e 's/editor,$/edit,/' -e '$s/;$//' | tr -d '[:space:]' > producer-publication
+  tr -d '[:space:]' < "$out/publish.rs" | cmp - producer-publication
+  test "$(sed -n '/let cleanup =/,/resources.retire(/p' producer-authorized | tr -d '[:space:]')" = \
+    'letcleanup=StagingCleanup::Attempted(resources.retire(reserved._directory));'
+  {
+    echo '{'
+    sed -n '/let outcome = match published {/,/(outcome, cleanup)/p' producer-authorized
+    echo '}'
+  } > "$out/producer-authorized.rs"
+  sed -n '/^    PublicationReport { outcome, cleanup }$/p' owner_scope > "$out/producer-report.rs"
   sed -n '/^    reservation::produce(/,/^    )/p' produce | sed \
     -e '/^    reservation::produce(/ { n;s/\&mut Filesystem/reservation/;n;s/\&mut Filesystem/fs/; }' \
     -e 's/\&mut tool/tool/;s/\&mut OutputCompletion/resources/;s/destination.as_os_str().as_bytes()/destination/' \
@@ -71,7 +85,7 @@ runCommand "public-publication-branches" { } ''
   implementation '^impl std::fmt::Display for PublishError' |
     sed -e '/use UnpublishedCause::\*;/d' -e 's/Self::/PublicationError::/g;s/match self {/match this {/' -e 's/write!(f, "{operation}: {e}")/formatted(f, Some(*operation), ": ", e)/' \
       -e 's/write!(f, "\([^"]*\){e}")/formatted(f, None, "\1", e)/g' > "$out/display.rs"
-  for entry in new path publish publish-close discard-stage close retire produce build tool source operation display; do
+  for entry in new path publish publish-close discard-stage close retire produce build tool source operation display producer-rejected producer-authorized producer-report; do
     test -s "$out/$entry.rs"
   done
 ''
