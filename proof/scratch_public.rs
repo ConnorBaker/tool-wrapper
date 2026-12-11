@@ -84,6 +84,24 @@ verus! {
         fn line(&mut self,format:&str,path:&[u8],error:i32)->(r:Result<(),i32>)
             ensures final(self).lines()==old(self).lines().push((format@,path@,error,r));
     }
+
+    fn destructor<H,R:Release<Handle=H,Error=i32>,W:Sink>(path:&[u8],lease:&mut Option<H>,io:R,sink:&mut W)
+        -> (r:(R,Option<Report<i32>>))
+        requires *old(lease) matches Some(h) ==> io.ready() && io.owns(h) &&
+            io.phase() is Held && io.coordinate()==path@,
+        ensures *final(lease) is None,
+            match *old(lease) {
+                Some(h)=>r.1 matches Some(report) && cleanup::consumed(r.0,h,report) &&
+                    r.0.coordinate()==path@ && r.0.slots()==io.slots().remove(R::slot(h)),
+                None=>r.1 is None && r.0==io,
+            },
+            match r.1 {
+                Some(Report::RemovalFailed(e))=>final(sink).lines()==old(sink).lines().push(
+                    (("tool wrapper: cannot remove {}: {error}")@,path@,e,final(sink).lines().last().3)),
+                _=>*final(sink)==*old(sink),
+            },
+    {include!(concat!(env!("RUST_SCRATCH"),"/public_drop.rs"))}
+
     fn missing()->i32 {0} // Unreachable for a value returned by acquisition.
     impl<H> ScratchDirectory<H> {
         fn explicit<R:Release<Handle=H,Error=i32>>(&mut self,io:R)->(r:(R,Report<i32>))
@@ -94,22 +112,6 @@ verus! {
                 r.0.slots()==io.slots().remove(R::slot(old(self).lease.unwrap())),
         {include!(concat!(env!("RUST_SCRATCH"),"/public_release.rs"))}
 
-        fn destructor<R:Release<Handle=H,Error=i32>,W:Sink>(&mut self,io:R,sink:&mut W)->(r:(R,Option<Report<i32>>))
-            requires old(self).lease matches Some(h) ==> io.ready() && io.owns(h) &&
-                io.phase() is Held && io.coordinate()==old(self).path@,
-            ensures final(self).lease is None,final(self).path==old(self).path,
-                match old(self).lease {
-                    Some(h)=>r.1 matches Some(report) && cleanup::consumed(r.0,h,report) &&
-                        r.0.coordinate()==old(self).path@ && r.0.slots()==io.slots().remove(R::slot(h)),
-                    None=>r.1 is None && r.0==io,
-                },
-                match r.1 {
-                    Some(Report::RemovalFailed(e))=>final(sink).lines()==old(sink).lines().push(
-                        (("tool wrapper: cannot remove {}: {error}")@,old(self).path@,e,final(sink).lines().last().3)),
-                    _=>*final(sink)==*old(sink),
-                },
-        {include!(concat!(env!("RUST_SCRATCH"),"/public_drop.rs"))}
-
         fn explicit_then_drop<R:Release<Handle=H,Error=i32>,W:Sink>(mut self,io:R,sink:&mut W)->(r:(R,Report<i32>))
             requires self.lease matches Some(h) && io.ready() && io.owns(h) &&
                 io.phase() is Held && io.coordinate()==self.path@,
@@ -117,7 +119,7 @@ verus! {
                 r.0.slots()==io.slots().remove(R::slot(self.lease.unwrap())),
         {
             let (io,report)=self.explicit(io);
-            let (io,_)=self.destructor(io,sink);
+            let (io,_)=destructor(self.path.as_slice(),&mut self.lease,io,sink);
             (io,report)
         }
     }
@@ -135,13 +137,14 @@ verus! {
         let (io,report)=directory.explicit_then_drop(io,sink);
         (io.kernel,report)
     }
-    fn drop_owner<K:ReleaseKernel,W:Sink>(mut directory:ScratchDirectory<Owner>,kernel:K,target:Target,sink:&mut W)
-        ->(r:(K,Option<Report<i32>>))
+    fn drop_owner<K:ReleaseKernel,W:Sink>(directory:ScratchDirectory<Owner>,kernel:K,target:Target,sink:&mut W)
+        ->(r:(K,Option<Report<i32>>,Ghost<LeasePhase<Owner,i32>>))
         requires directory.lease matches Some(h) ==> live(descriptor_view(&kernel),h) && native_ready(&kernel,directory.path@),
         ensures
             match directory.lease {
-                Some(h)=>descriptor_view(&r.0)==descriptor_view(&kernel).remove(h.slot()) && !live(descriptor_view(&r.0),h) && r.1 is Some,
-                None=>r.0==kernel && r.1 is None,
+                Some(h)=>descriptor_view(&r.0)==descriptor_view(&kernel).remove(h.slot()) &&
+                    (r.1 matches Some(report) && cleanup::finished::<ScratchLease<K>>(descriptor_view(&r.0),r.2@,h,report)),
+                None=>r.0==kernel && r.1 is None && r.2@ is Held,
             },
             match r.1 {
                 Some(Report::RemovalFailed(e))=>final(sink).lines()==old(sink).lines().push(
@@ -149,10 +152,10 @@ verus! {
                 _=>*final(sink)==*old(sink),
             },
     {
-        let path=directory.path().clone();
+        let ScratchDirectory{path,mut lease}=directory;
         let io=ScratchLease{kernel,path:path.as_slice(),target,stage:Ghost(LeasePhase::Held)};
-        let (io,report)=directory.destructor(io,sink);
-        (io.kernel,report)
+        let (io,report)=destructor(path.as_slice(),&mut lease,io,sink);
+        (io.kernel,report,io.stage)
     }
 }
 

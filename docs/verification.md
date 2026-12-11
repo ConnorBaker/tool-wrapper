@@ -3187,7 +3187,10 @@ signal-path postconditions. The scratch lease selected by the actual runner
 is a borrowed view of the file in the public scratch owner. A successful
 lease capture is derived from that same file’s slot and open description,
 which also identify the original descriptor consumed by native scratch
-release. Physical cleanup on the continuation’s actor is a separate
+release. Omitting the borrow in the production runner fails the inherited
+lease postcondition. Native scratch destruction now returns its release
+observation and projects the same consumed-lease law over the final physical
+descriptor table. Physical cleanup on the continuation’s actor is a separate
 composition obligation. Kani executes the production runner with a
 hook-owned drop observer.
 Changing the diagnostic to act on setup failure fails both its omission and

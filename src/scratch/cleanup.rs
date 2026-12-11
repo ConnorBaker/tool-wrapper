@@ -74,8 +74,7 @@ proof_trait! {
             spec fn locked(&self, lease:Self::Handle) -> bool;
 
             open spec fn owns(&self, lease:Self::Handle) -> bool {
-                self.slots().contains_key(Self::slot(lease)) &&
-                    self.slots()[Self::slot(lease)].description == Self::description(lease)
+                owns_lease(self.slots(),Self::slot(lease),Self::description(lease))
             }
 
             open spec fn cleaning(&self, file:Self::Handle) -> bool {
@@ -158,15 +157,26 @@ proof_trait! {
 }
 
 verus! {
-    pub(super) open spec fn consumed<R:Release>(state:R, lease:R::Handle, report:ScratchRelease<R::Error>) -> bool {
-        &&& !state.owns(lease)
-        &&& match state.phase() {
+    pub(super) open spec fn owns_lease(slots:crate::inheritance::DescriptorTable, slot:u32, description:int) -> bool {
+        slots.contains_key(slot) && slots[slot].description == description
+    }
+
+    pub(super) open spec fn finished<R:Release>(
+        slots:crate::inheritance::DescriptorTable, phase:LeasePhase<R::Handle,R::Error>,
+        lease:R::Handle, report:ScratchRelease<R::Error>,
+    ) -> bool {
+        &&& !owns_lease(slots,R::slot(lease),R::description(lease))
+        &&& match phase {
             LeasePhase::Finished(owner,Err(e)) => owner == lease && report == ScratchRelease::Unexamined(e),
             LeasePhase::Finished(owner,Ok((file,observed))) => owner == lease &&
-                !state.owns(file) && R::description(file) != R::description(lease) &&
+                !owns_lease(slots,R::slot(file),R::description(file)) && R::description(file) != R::description(lease) &&
                 R::identity(file) == R::identity(lease) && outcome(R::identity(file),observed,report),
             _ => false,
         }
+    }
+
+    pub(super) open spec fn consumed<R:Release>(state:R, lease:R::Handle, report:ScratchRelease<R::Error>) -> bool {
+        finished::<R>(state.slots(),state.phase(),lease,report)
     }
 }
 
