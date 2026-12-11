@@ -749,13 +749,30 @@ The returning fork boundary must deliver a receipt for the original
 configured command and ordered hooks, and an exclusive wait timeline for
 its handle and PID. The parent uses the pinned Rustix duplication request to obtain a new
 close-on-exec owner above stderr with the same description, bytes and seek
-offset as the borrowed descriptor. The retained owner belongs to the
-registered lease hook. Its pinned child callback sets the flags on those
-same captured owners through `F_SETFD`, in order, stopping at its first
-original errno. Joining this effect to the earlier slots of the same
-fork-child dispatch remains an explicit composition obligation.
-[Native lease refinement](../proof/native_parent.rs) ·
+offset as the borrowed descriptor. The child uses the registered ordinal
+on the same command to reach the retained owners. The pinned hook clears
+close-on-exec through `F_SETFD` in capture order. An error preserves the
+acknowledged flag prefix and carries the first errno into the private
+channel. All earlier callbacks must return successfully before the saved
+supervisor hook runs. Installing the supervisor ahead of the optional
+lease fails Verus at the public driver's spawn call. Duplicating below
+stderr and inverting the requested descriptor flag each fail the native
+descriptor refinement.
+[Native lease and hook refinement](../proof/native_parent.rs) ·
+[Private channel](../proof/launch_channel.rs) ·
 [Shared Rustix descriptor refinement](../proof/response_stage.rs)
+
+One fork-child state carries the descriptor table through stdio remapping,
+the cwd change, every returning hook and image replacement. The child's
+table and the channel agree on the original private socket. The live
+lease owners must exclude this socket, and modeled caller hooks preserve
+its slot and binding. On successful exec the installed image omits this
+close-on-exec writer. The installed image projects the actual ready table
+of the same child, so retained response inputs stay available after
+replacement when intervening callbacks preserve their bindings and the
+enabled flags. Native execvp selection and installed argv and
+environment from that same fork observation remain separate obligations.
+[Child setup](../proof/child_setup.rs) · [Installed child](../proof/launch_channel.rs)
 
 The aarch64 GNU fixture observes a single signal set at both the eight-byte
 kernel block and wait calls and compares the sampled PID with the vendor's
