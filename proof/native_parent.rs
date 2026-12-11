@@ -160,13 +160,44 @@ pub(crate) trait CallerHooks: Child + response_stage::SetFd<Lease> {
 }
 
 #[cfg(pinned_response)]
-pub(crate) closed spec fn ignores_channel(command: &Command, private: u32) -> bool {
+spec fn prefix_captures(command: &Command, admissible: spec_fn(Arc<Lease>) -> bool) -> bool {
     forall|i:int| 0 <= i < command.hooks@.len() - 1 ==>
+        match #[trigger] command.hooks@[i].capture() {
+            Capture::Caller(_) => true,
+            Capture::Lease(owners) => forall|j:int| 0 <= j < owners.len() ==> admissible(#[trigger] owners[j]),
+            Capture::Supervisor(_) => false,
+        }
+}
+
+#[cfg(pinned_response)]
+pub(crate) closed spec fn ignores_channel(command: &Command, private: u32) -> bool {
+    prefix_captures(command, |owner:Arc<Lease>| owner.slot() != private)
+}
+
+#[cfg(pinned_response)]
+pub(crate) closed spec fn owns_prefix(command: &Command, table: DescriptorTable) -> bool {
+    prefix_captures(command, |owner:Arc<Lease>| table.contains_key(owner.slot())
+        && table[owner.slot()].description == owner.description())
+}
+
+#[cfg(pinned_response)]
+pub(crate) proof fn outside_prefix(command: &Command, table: DescriptorTable, private: u32)
+    requires owns_prefix(command,table), !table.contains_key(private),
+    ensures ignores_channel(command,private),
+{
+    assert forall|i:int| 0 <= i < command.hooks@.len() - 1 implies
         match #[trigger] command.hooks@[i].capture() {
             Capture::Caller(_) => true,
             Capture::Lease(owners) => forall|j:int| 0 <= j < owners.len() ==> (#[trigger] owners[j].slot()) != private,
             Capture::Supervisor(_) => false,
         }
+    by {
+        if let Capture::Lease(owners) = command.hooks@[i].capture() {
+            assert forall|j:int| 0 <= j < owners.len() implies (#[trigger] owners[j].slot()) != private by {
+                assert(table.contains_key(owners[j].slot()));
+            }
+        }
+    }
 }
 
 #[cfg(pinned_response)]

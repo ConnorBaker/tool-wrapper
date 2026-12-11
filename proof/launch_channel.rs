@@ -395,7 +395,8 @@ fn supervised_child_command<
 ) -> (end: Result<Ghost<(C,native_pipes::Command,Seq<supervised_command::Effect>)>,ChildEnd>)
     requires child_setup::admissible(child_setup::Inputs { command: &command, config },&directory,old(group)),
         fork@ == command.fork_fields(),
-        command.hooks@.len() > 0, native_parent::ignores_channel(&command,output as u32),
+        command.hooks@.len() > 0,
+        native_parent::owns_prefix(&command,directory.table().remove(output as u32)),
         command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),
         old(death).phase() is BeforeRegistration,
         old(signals).phase() == crate::signals::Phase::Ready(setup@.saved().1,setup@.saved().2),
@@ -420,6 +421,10 @@ fn supervised_child_command<
             &&& !supervised_command::installed_image(&child).3.contains_key(output as u32)
         },
 {
+    proof {
+        let inherited = directory.table().remove(output as u32);
+        native_parent::outside_prefix(&command,inherited,output as u32);
+    }
     macro_rules! observe_slot {
         () => {
             proof! {
@@ -660,7 +665,10 @@ fn ordinary_fork<K: Linux>(io: &mut K) -> (side: LaunchSide)
             final(io).table() == old(io).table(),
         side matches LaunchSide::Child { output } ==>
             output >= 3 && final(io).table().contains_key(output as u32)
-                && final(io).table()[output as u32].close_on_exec,
+                && final(io).table()[output as u32].close_on_exec
+                && !old(io).table().contains_key(output as u32)
+                && final(io).table() == old(io).table().insert(output as u32,final(io).table()[output as u32])
+                && final(io).table().remove(output as u32) == old(io).table(),
 {
     let ghost before = io.table();
     let ghost start = io.trace();
@@ -684,6 +692,10 @@ fn ordinary_fork<K: Linux>(io: &mut K) -> (side: LaunchSide)
     };
     if in_child(pid) {
         child_close(io,input);
+        proof {
+            assert(io.table() =~= before.insert(output as u32,paired[output as u32]));
+            assert(io.table().remove(output as u32) =~= before);
+        }
         LaunchSide::Child { output }
     } else {
         let ghost forked = io.trace();

@@ -809,10 +809,12 @@ descriptor refinement.
 
 One fork-child state carries the descriptor table through stdio remapping,
 the cwd change, every returning hook and image replacement. The child's
-table and the channel agree on the original private socket. The live
-lease owners must exclude this socket, and modeled caller hooks preserve
-its slot and binding. On successful exec the installed image omits this
-close-on-exec writer. The installed image projects the actual ready table
+table and the channel agree on the original private socket. After the
+child closes the read endpoint, its table is the inherited table plus
+one fresh close-on-exec writer. Typed hook owners remain bound to their
+original descriptions in the inherited table, so none can target this
+writer. Modeled caller hooks preserve its slot and binding. Successful
+exec omits the writer from its installed image. The installed image projects the actual ready table
 of the same child, so retained response inputs stay available after
 replacement when intervening callbacks preserve their bindings and the
 enabled flags. Native execvp selection and installed argv and
