@@ -56,62 +56,73 @@
         if installAdjacentWrapper program "$wrapper"; then exit 1; fi
         grep -Eq 'RENAME_EXCHANGE.*EOPNOTSUPP.*INJECTED' denied
         test "$(readlink -- program)" = "$vendor_executable"
-        [[ ! -e .program-wrapped && ! -L .program-wrapped ]]
+        cmp -- "$wrapper" .program-wrapped
     )
 
     # Failure or SIGKILL at each boundary leaves the public name executable.
     # A failed final directory sync reports failure with the installed pair visible.
     for fault in copy file-sync collision before-exchange cleanup final-sync \
-        kill-copy kill-reserve kill-exchange; do (
+        kill-copy kill-reserve kill-exchange lost-allocation lost-reserve lost-exchange lost-final-sync; do (
         mkdir -- "$fault"
         cd -- "$fault"
         ln -s -- "$vendor_executable" program
         export fault
+        mktemp() {
+            command mktemp "$@" || return
+            if [[ $fault == lost-allocation ]]; then kill -KILL "$BASHPID"; fi
+        }
         install() {
             if [[ $fault == copy ]]; then return 9; fi
             command install "$@" || return
             if [[ $fault == kill-copy ]]; then kill -KILL "$BASHPID"; fi
         }
         mv() {
+            local phase=exchange
             if [[ ${@: -2:1} == ./.tool-wrapper.* ]]; then
+                phase=reserve
                 if [[ $fault == collision ]]; then ln -s -- competing .program-wrapped; fi
-                command mv "$@" || return
-                if [[ $fault == kill-reserve ]]; then kill -KILL "$BASHPID"; fi
-            else
-                if [[ $fault == cleanup ]]; then return 9; fi
-                command mv "$@" || return
-                if [[ $fault == kill-exchange ]]; then kill -KILL "$BASHPID"; fi
             fi
+            # The subprocess can commit even when the installer receives failure.
+            if [[ $fault == lost-$phase ]]; then
+                (command mv "$@" && kill -KILL "$BASHPID")
+                return
+            fi
+            command mv "$@" || return
+            if [[ $fault == kill-$phase ]]; then kill -KILL "$BASHPID"; fi
         }
         sync() {
             case "$fault" in
                 file-sync) [[ ${!#} != ./.tool-wrapper.* ]] || return 18 ;;
-                before-exchange) [[ ${!#} != . ]] || return 19 ;;
+                before-exchange|cleanup) [[ ${!#} != . ]] || return 19 ;;
                 final-sync) [[ -L program || ${!#} != . ]] || return 20 ;;
             esac
+            if [[ $fault == lost-final-sync && ${!#} == . && ! -L program ]]; then
+                (command sync "$@" && kill -KILL "$BASHPID")
+                return
+            fi
             command sync "$@"
         }
         rm() {
             if [[ $fault == cleanup ]]; then return 17; fi
             command rm "$@"
         }
-        export -f install mv sync rm
+        export -f mktemp install mv sync rm
         status=0
         bash -eu -c 'installAdjacentWrapper program "$1"' bash "$wrapper" || status=$?
         case $fault in
-            kill-*) test "$status" -eq 137 ;;
+            kill-*|lost-allocation|lost-final-sync) test "$status" -eq 137 ;;
             final-sync) test "$status" -eq 20 ;;
             *) test "$status" -eq 1 ;;
         esac
 
-        if [[ $fault == final-sync || $fault == kill-exchange ]]; then
+        if [[ $fault == *final-sync || $fault == kill-exchange || $fault == lost-exchange ]]; then
             cmp -- "$wrapper" program
             test "$(readlink -- .program-wrapped)" = "$vendor_executable"
         else
             test "$(readlink -- program)" = "$vendor_executable"
             case $fault in
                 collision) test "$(readlink -- .program-wrapped)" = competing ;;
-                cleanup|kill-reserve) cmp -- "$wrapper" .program-wrapped ;;
+                cleanup|kill-reserve|lost-reserve) cmp -- "$wrapper" .program-wrapped ;;
                 *) [[ ! -e .program-wrapped && ! -L .program-wrapped ]] ;;
             esac
         fi
@@ -119,6 +130,9 @@
         if [[ $fault == kill-copy ]]; then
             test "${#staged[@]}" -eq 1
             cmp -- "$wrapper" "${staged[0]}"
+        elif [[ $fault == lost-allocation ]]; then
+            test "${#staged[@]}" -eq 1
+            [[ -f ${staged[0]} && ! -s ${staged[0]} ]]
         else
             test "${#staged[@]}" -eq 0
         fi

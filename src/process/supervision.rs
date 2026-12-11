@@ -164,7 +164,8 @@ verus! {
         }
         &&& wake::undrained(before, after)
         &&& match result {
-            Ok(Child::Exited(_)) | Err(_) => true,
+            Ok(Child::Exited(status)) => after.now >= before.waitable_at && status == before.terminal,
+            Err(_) => true,
             _ => before.now < before.waitable_at && before.now < after.now,
         }
     }
@@ -211,7 +212,7 @@ proof_trait! {
 
         fn receive(&mut self) -> (result: Result<Notice<Delivery<Self::Signal>>, Self::Error>) {
             requires old(self).state().phase is Polled, old(self).state().suspended == old(self).state().job.matched().1,
-                wake::wake_by_notification(old(self).schedule()),
+                wake::offered(old(self).schedule()),
             ensures
                 final(self).state() == (Observations {
                     job: {
@@ -221,8 +222,11 @@ proof_trait! {
                     pending: match result { Ok(Notice::Signal(d)) => Some((d,false)), _ => None },
                     phase: match result { Err(e) => Phase::Failed(e), _ => Phase::Polled }, ..old(self).state()
                 }),
-                if result matches Ok(Notice::ChildChanged) { wake::consumed(old(self).schedule(), final(self).schedule()) }
-                else { wake::undrained(old(self).schedule(), final(self).schedule()) },
+                match result {
+                    Ok(Notice::ChildChanged) => wake::consumed(old(self).schedule(), final(self).schedule()),
+                    Ok(_) => wake::undrained(old(self).schedule(), final(self).schedule()),
+                    Err(_) => wake::advances(old(self).schedule(), final(self).schedule()),
+                },
         }
 
         fn forward(&mut self, target: Target, delivery: Delivery<Self::Signal>) -> (_result: ()) {
@@ -347,7 +351,10 @@ fn poll_child<S: DirectChild>(io: &mut S) -> Result<Child, S::Error> {
         old(effects).state().admission.pipes == (false,false),
     ensures final(effects).state().phase.outcome(result),
         final(effects).state().admission == old(effects).state().admission,
+        wake::advances(old(effects).schedule(), final(effects).schedule()),
         result matches Ok(status) ==> child::decoded(status.0) == Some(Child::Exited(status))
+            && status == old(effects).schedule().terminal
+            && final(effects).schedule().now >= old(effects).schedule().waitable_at
             && final(effects).state().unrestored_stop is None,
 ))]
 pub(super) fn supervise<S: DirectChild>(
@@ -366,6 +373,7 @@ pub(super) fn supervise<S: DirectChild>(
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             effects.state().admission == old(effects).state().admission,
+            wake::advances(old(effects).schedule(), effects.schedule()),
             (effects.state().admission.group is Shared) == shared_group, target == address(shared_group),
             effects.state().phase.supervising(), effects.state().unrestored_stop is None, job == effects.state().job,
             // Only these deliveries may remain unforwarded at the next poll.
@@ -377,17 +385,20 @@ pub(super) fn supervise<S: DirectChild>(
         decreases effects.schedule().to_exit(),
     ))]
     loop {
+        proof_decl! { let ghost before_poll = effects.schedule(); }
         let (observed, exited) = job.observe(poll_child(effects)?);
         job = observed;
         if let Some(status) = exited {
             return Ok(status);
         }
+        proof_decl! { let ghost after_poll = effects.schedule(); }
         // A stop signal and the child's wait status can arrive in either order.
         let (matched, stop) = job.matching_stop();
         job = matched;
         if let Some(signal) = stop {
             effects.suspend(signal)?;
         }
+        proof! { wake::poll_to_receive(before_poll, after_poll, effects.schedule()); }
         let Notice::Signal(delivery) = effects.receive()? else {
             continue;
         };

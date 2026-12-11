@@ -186,10 +186,9 @@ pub fn visit_until<S: Syntax>(
     limits: Limits,
     mut visit: impl FnMut(S::Word<'_>) -> ControlFlow<()>,
 ) -> io::Result<ControlFlow<()>> {
-    walk(args, syntax, limits, false, |word, _| {
+    replay::visited(walk(args, syntax, limits, false, |word, _| {
         Ok(visit(word).map_continue(|()| None))
-    })
-    .map(|outcome| outcome.map_continue(drop))
+    }))
 }
 
 /// Edit effective arguments, staging only the changed files and their ancestors.
@@ -228,9 +227,7 @@ pub fn rewrite_until<S: Syntax>(
     limits: Limits,
     edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
 ) -> io::Result<Option<PreparedArgs>> {
-    Ok(walk(args, syntax, limits, true, edit)?
-        .continue_value()
-        .flatten())
+    replay::rewritten(walk(args, syntax, limits, true, edit))
 }
 
 fn walk<S: Syntax>(
@@ -241,20 +238,18 @@ fn walk<S: Syntax>(
     edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
 ) -> io::Result<ControlFlow<(), Option<PreparedArgs>>> {
     let depth = limits.depth;
-    let mut walker = Walker {
+    let walker = Walker {
         syntax,
         limits,
         files: InputFiles::default(),
         replay,
         edit,
     };
-    let mut frame = Frame {
+    let frame = Frame {
         args: Cow::Borrowed(args),
         source: None,
     };
-    let output = replay::walk(&mut walker, &mut frame, depth)
-        .map(|edited| edited.then(|| frame.args.into_owned()));
-    let output = replay::finish(output, walker.files)?;
+    let output = replay::session(walker, frame, depth)?;
     Ok(output.map_continue(|change| change.map(|(args, files)| PreparedArgs::new(args, files))))
 }
 
@@ -294,6 +289,7 @@ where
     F: FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
 {
     type Error = Error;
+    type File = std::fs::File;
     type Word<'w> = S::Word<'w>;
 
     fn len(&self, frame: &Frame<'a>) -> usize {
@@ -319,9 +315,9 @@ where
         _index: usize,
         word: S::Word<'_>,
     ) -> Result<Option<Argument>, Error> {
-        let mut staged = InputFiles::default();
-        let decision = (self.edit)(word, &mut staged);
-        replay::callback_result(self.files.finish_group(&mut staged, decision))
+        replay::apply(&mut self.files, word, |word, staged| {
+            (self.edit)(word, staged)
+        })
     }
 
     fn validate(&mut self, frame: &Frame<'a>, word: &[u8]) -> Result<(), Error> {
@@ -391,7 +387,8 @@ where
             spelling,
             S::FILE_RELATIVE,
             &mut self.limits.bytes,
-        )?;
+        )
+        .map_err(io::Error::from)?;
         Ok(Frame {
             args: Cow::Owned(words),
             source: Some(OsString::from_vec(path).into()),
@@ -434,6 +431,20 @@ where
     }
 }
 
+impl<'a, S, F> replay::Session<Frame<'a>, io::Error> for Walker<S, F>
+where
+    S: Syntax,
+    F: FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
+{
+    fn into_argv(frame: Frame<'a>) -> Arguments {
+        frame.args.into_owned()
+    }
+
+    fn into_files(self) -> InputFiles {
+        self.files
+    }
+}
+
 struct LoadGrammar<'a, S>(&'a S);
 
 impl<S: Syntax> load::Grammar for LoadGrammar<'_, S> {
@@ -453,16 +464,23 @@ impl<S: Syntax> load::Grammar for LoadGrammar<'_, S> {
         self.0
             .prepare_file(Path::new(OsStr::from_bytes(path)), words)
     }
+}
 
-    fn context(&mut self, path: &[u8], error: io::Error) -> io::Error {
-        file_error(Path::new(OsStr::from_bytes(path)), error)
+type FileError = load::FileError<io::Error>;
+
+impl FileError {
+    fn path(&self) -> &Path {
+        Path::new(OsStr::from_bytes(&self.path))
     }
 }
 
-#[derive(Debug)]
-struct FileError {
-    path: std::path::PathBuf,
-    source: io::Error,
+impl std::fmt::Debug for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileError")
+            .field("path", &self.path())
+            .field("source", &self.source)
+            .finish()
+    }
 }
 
 impl std::fmt::Display for FileError {
@@ -470,7 +488,7 @@ impl std::fmt::Display for FileError {
         write!(
             f,
             "response file {}: {}",
-            quoted_path(&self.path),
+            quoted_path(self.path()),
             self.source
         )
     }
@@ -482,14 +500,18 @@ impl std::error::Error for FileError {
     }
 }
 
+impl From<FileError> for io::Error {
+    fn from(error: FileError) -> Self {
+        Self::new(error.source.kind(), error)
+    }
+}
+
 fn file_error(path: &Path, source: io::Error) -> io::Error {
-    io::Error::new(
-        source.kind(),
-        FileError {
-            path: path.into(),
-            source,
-        },
-    )
+    FileError {
+        path: path.as_os_str().as_bytes().to_vec(),
+        source,
+    }
+    .into()
 }
 
 fn unrepresentable_include() -> io::Error {

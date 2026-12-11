@@ -1,6 +1,8 @@
 //! SIGCHLD wakes the waiter. Only waitpid on the owned child establishes exit.
 
 #[cfg(verus_keep_ghost)]
+use super::child::WaitStatus;
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 pub(super) enum Notice<D> {
@@ -18,12 +20,17 @@ verus! {
     pub(super) struct Schedule {
         pub now: nat,
         pub waitable_at: nat,
+        pub terminal: WaitStatus,
         pub notify_delay: nat,
         pub pending: bool,
     }
 
     impl Schedule {
         pub(super) open spec fn notify_at(self) -> nat { self.waitable_at + self.notify_delay }
+
+        pub(super) open spec fn wake_at(self) -> nat {
+            if self.pending { self.now } else { self.notify_at() }
+        }
 
         pub(super) open spec fn to_exit(self) -> nat {
             if self.now < self.waitable_at { (self.waitable_at - self.now) as nat } else { 0 }
@@ -33,6 +40,7 @@ verus! {
     pub(super) open spec fn advances(a: Schedule, b: Schedule) -> bool {
         &&& a.now <= b.now
         &&& a.waitable_at == b.waitable_at
+        &&& a.terminal == b.terminal
         &&& a.notify_delay == b.notify_delay
     }
 
@@ -44,10 +52,10 @@ verus! {
         &&& a.pending || a.now < a.notify_at() <= b.now ==> b.pending
     }
 
-    /// On a fair continuation that gets as far as the child's notification,
-    /// a waiter either consumed a signal already or has SIGCHLD available.
-    pub(super) open spec fn wake_by_notification(s: Schedule) -> bool {
-        forall|later: Schedule| #[trigger] undrained(s, later) && s.notify_at() <= later.now
+    /// A finite position by which SIGCHLD stays available until consumed.
+    pub(super) closed spec fn offered(s: Schedule) -> bool {
+        &&& s.now <= s.wake_at()
+        &&& forall|later: Schedule| #[trigger] undrained(s, later) && s.wake_at() <= later.now
             ==> later.pending
     }
 
@@ -55,13 +63,69 @@ verus! {
     /// observed it live. Check all interleavings up to the next receive.
     pub(super) proof fn poll_to_receive(before: Schedule, after: Schedule, waiting: Schedule)
         requires before.now < before.waitable_at, undrained(before, after), undrained(after, waiting),
-        ensures wake_by_notification(waiting),
+        ensures offered(waiting),
     {}
+
+    /// Before the receiver dequeues a signal, the kernel schedule can pass
+    /// the notification point without another consumer clearing SIGCHLD.
+    pub(super) open spec fn still_waiting(s: Schedule, run: spec_fn(nat) -> Schedule) -> bool {
+        forall|at: nat| s.now <= at ==> (#[trigger] run(at)).now == at && undrained(s, run(at))
+    }
+
+    /// Weak scheduling fairness for a blocked receiver: a continuously
+    /// available signal permits at least one service of that receiver.
+    pub(super) open spec fn weak_fairness(
+        from: nat, run: spec_fn(nat) -> Schedule, serviced: spec_fn(nat) -> bool,
+    ) -> bool {
+        (forall|at: nat| from <= at ==> (#[trigger] run(at)).pending)
+            ==> (exists|at: nat| from <= at && #[trigger] serviced(at))
+    }
+
+    /// At an enabled service point Linux can return a watched signal or a
+    /// returning error. Fairness concerns service, not which signal wins.
+    pub(super) proof fn waiting_gets_serviced(
+        s: Schedule, run: spec_fn(nat) -> Schedule, serviced: spec_fn(nat) -> bool,
+    )
+        requires offered(s), still_waiting(s, run), weak_fairness(s.wake_at(), run, serviced),
+        ensures exists|at: nat| s.wake_at() <= at && #[trigger] serviced(at) && run(at).pending,
+    {
+        assert forall|at: nat| s.wake_at() <= at implies (#[trigger] run(at)).pending by {
+            assert(undrained(s, run(at)));
+        }
+        let at = choose|at: nat| s.wake_at() <= at && #[trigger] serviced(at);
+        assert(serviced(at) && run(at).pending);
+    }
 
     /// Only a successful synchronous receipt of SIGCHLD can clear the bit.
     /// A new notification may become pending before the system call returns.
-    pub(super) open spec fn consumed(a: Schedule, b: Schedule) -> bool {
-        exists|at: Schedule| #[trigger] undrained(a, at) && at.pending
-            && undrained(Schedule { pending: false, ..at }, b)
+    pub(super) open spec fn consumed_at(a: Schedule, at: Schedule, b: Schedule) -> bool {
+        undrained(a, at) && at.pending && undrained(Schedule { pending: false, ..at }, b)
     }
+
+    pub(super) open spec fn consumed(a: Schedule, b: Schedule) -> bool {
+        advances(a, b) && exists|at: Schedule| #[trigger] consumed_at(a, at, b)
+    }
+
+    /// An older notification can clear while the target is live, or stay
+    /// pending through the target notification and then clear. Both histories
+    /// are admitted for every finite notification lag.
+    pub(super) proof fn receipt_orders(terminal: WaitStatus, waitable_at: nat, notify_delay: nat)
+        requires waitable_at > 0,
+        ensures {
+            let sibling = Schedule { now: 0, waitable_at, terminal, notify_delay, pending: true };
+            let coalesced = Schedule { now: sibling.notify_at(), ..sibling };
+            &&& consumed_at(sibling, sibling, Schedule { pending: false, ..sibling })
+            &&& consumed_at(sibling, sibling, coalesced)
+            &&& consumed_at(sibling, coalesced, Schedule { pending: false, ..coalesced })
+        },
+    {}
+
+    /// An older SIGCHLD either clears before the target notification (which
+    /// then leaves a new pending bit) or clears late enough for the next poll
+    /// to see the terminal child, even if that signal carried a sibling PID.
+    pub(super) proof fn coalesced_or_new(a: Schedule, at: Schedule, b: Schedule)
+        requires consumed_at(a, at, b),
+        ensures at.now < a.notify_at() <= b.now ==> b.pending,
+            at.now >= a.notify_at() ==> b.now >= a.waitable_at,
+    {}
 }

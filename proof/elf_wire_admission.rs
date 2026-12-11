@@ -249,8 +249,8 @@ impl<D, A> Trace for FileState<D, A> {
         let kept = self.cache@@;
         let calls = self.calls@;
         let failed = self.error@ is Some || (
-            kept.keys.len() == cache::SLOTS && history::may_fail(kept.image.len(),calls) &&
-                kept.keys == history::retained(kept.image.len(),calls,true)
+            kept.keys().len() == cache::SLOTS && history::may_fail(kept.image.len(),calls) &&
+                kept.keys() == history::retained(kept.image.len(),calls,true)
         );
         if failed { Some((calls.last(),self.error@)) } else { None }
     }
@@ -291,7 +291,7 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator> Slices<'a> for Fi
 
     closed spec fn ready(self, state: &Self::State) -> bool {
         let cache = state.cache@@;
-        let loads = history::load_requests(cache.keys,state.terminal());
+        let loads = history::load_requests(cache.keys(),state.terminal());
         &&& self.size() == self.image().len()
         &&& self.image() == state.io.0.image()
         &&& exact::compatible(state.io.0,state.io.1)
@@ -300,9 +300,9 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator> Slices<'a> for Fi
         &&& self.slots.len() == cache::SLOTS
         &&& cache.image == self.image()
         &&& cache::owns(self.slots@,cache)
-        &&& cache.keys.no_duplicates() && cache.keys.to_set().subset_of(state.calls@.to_set())
+        &&& cache.keys().no_duplicates() && cache.keys().to_set().subset_of(state.calls@.to_set())
         &&& loads.len() <= cache::SLOTS
-        &&& cache.keys == history::retained(self.image().len(),state.calls@,state.terminal() is Some)
+        &&& cache.keys() == history::retained(self.image().len(),state.calls@,state.terminal() is Some)
         &&& state.terminal() is Some ==> history::may_fail(self.image().len(),state.calls@)
         &&& loaded(self.origin@,state.io,loads,state.error@)
     }
@@ -310,7 +310,7 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator> Slices<'a> for Fi
         -> (r: Result<&'a [u8], Error>)
     {
         let ghost before = *state;
-        let ghost kept = before.cache@@.keys;
+        let ghost kept = before.cache@@.keys();
         let ghost in_bounds = at + n <= self.size();
         let ghost miss = in_bounds && n > 0 && cache::misses(kept,kept.len() as int,at,n);
         let ghost exhausted = miss && kept.len() == self.slots.len();
@@ -325,7 +325,7 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator> Slices<'a> for Fi
             self.length(),at,n,self.slots,&mut pending,&mut state.io,load,&mut state.cache,
         );
         let ghost calls = before.calls@.push((at,n));
-        let ghost next_kept = state.cache@@.keys;
+        let ghost next_kept = state.cache@@.keys();
         state.calls = Ghost(calls);
         state.error = Ghost(pending);
         let ghost next_loads = history::load_requests(next_kept,state.terminal());
@@ -350,7 +350,7 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator> Slices<'a> for Fi
             assert(calls.to_set() =~= before.calls@.to_set().insert((at,n)));
         }
         match (reply,pending) {
-            (Ok(part),_) => Ok(part),
+            (Ok(part),_) => Ok(part.bytes()),
             (Err(()), Some(e)) => Err(Error::Io(e)),
             (Err(()), None) => Err(Error::Malformed),
         }
@@ -384,7 +384,7 @@ proof fn no_exhaustion<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator>
     if state.terminal() matches Some((_,None)) {
         wire::request_bound(source);
         let allowed = wire::requests(source);
-        let kept = state.cache@@.keys;
+        let kept = state.cache@@.keys();
         let calls = state.calls();
         assert forall|key:Request| #[trigger] calls.to_set().contains(key) implies allowed.contains(key) by {
             let i = choose|i:int| 0 <= i < calls.len() && calls[i] == key;
@@ -418,9 +418,9 @@ fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator,
         &&& final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls@,final(state).terminal())
         &&& data.ready(final(state)) && !(final(state).terminal() matches Some((_,None)))
         &&& wire::trace_law(&h.source,final(state).calls(),final(state).terminal())
-        &&& history::load_requests(final(state).cache@@.keys,final(state).terminal()).len() <= cache::SLOTS
+        &&& history::load_requests(final(state).cache@@.keys(),final(state).terminal()).len() <= cache::SLOTS
         &&& final(state).terminal() matches Some((key,_)) ==>
-            history::load_requests(final(state).cache@@.keys,final(state).terminal()).last() == key
+            history::load_requests(final(state).cache@@.keys(),final(state).terminal()).last() == key
         &&& metadata@ matches Ok(t) ==> data.size() >= 64 && supported(candidate.ident) &&
             (v == 1 || v > 1 && data.accepts(h.version)) && wire::from_image(data.image(),h.source.header,data,t)
         &&& sections::edited(old(io),final(io),planned,result)

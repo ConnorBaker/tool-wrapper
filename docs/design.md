@@ -31,13 +31,32 @@ knowing which bytes the builder has buffered. [Byte-edit law](../src/byte_edits.
 
 | Domain | Observable meaning | Refinement boundary |
 | --- | --- | --- |
-| Invocation and supervision | The command denotes a program, an ordered sequence of argument bytes including argv[0], and inherited resources. A supervised run has a child or launch outcome and a parent signal-state outcome. Only a reaped exit zero with successful restoration authorizes completion. A CLI chooses how to project a run to a diagnostic, signal or exit byte. | [Command](../src/process/command_words.rs), [launch](../src/process/launch.rs), [completion](../src/process/completion.rs), [CLI entry](../src/process/entry.rs). Linux supplies fork, exec, waits and signal delivery. |
+| Invocation and supervision | The command denotes a program, an ordered sequence of argument bytes including argv[0], and inherited resources. A supervised run has a child or launch outcome and a parent signal-state outcome. A returning supervision result is the owned child's exact terminal wait word or the first fatal supervision error. If the child becomes waitable and the environment services the wrapper's enabled calls, supervision reaches one of those outcomes. Only a reaped exit zero with successful restoration authorizes completion. A CLI chooses how to project a run to a diagnostic, signal or exit byte. | [Command](../src/process/command_words.rs), [launch](../src/process/launch.rs), [completion](../src/process/completion.rs), [CLI entry](../src/process/entry.rs). Linux supplies fork, exec, waits and signal delivery. |
 | Response files and argument transforms | A list requests each field lazily, opens its decoded filename, and traverses the child before requesting the next field. Read attempts carry their occurrence address and resolved path. A visitor can consume a prefix of the resulting reads and words. Rewriting changes the requested original spans and retains owners of the staged inputs named by the resulting argv. Quoting has a round trip on its supported language. Joining two encoded path maps gives the later map priority wherever it matches. | [Traversal](../src/response/replay.rs), [GNU correspondence](../proof/gnu_expansion.rs), [byte edits](../src/byte_edits.rs), [path mapping](../src/path_prefix_map/remap.rs). Custom grammars and the identity and contents of files opened by the vendor must agree with the consumer. |
 | File descriptors, leases and scratch | An argument naming a staged descriptor designates the same open file across launch. Flag changes preserve the other slots and the open files they designate. Cleanup is authorized by ownership of the lock and identity of the directory. | [Staging](../src/files/staged.rs), [descriptor inheritance](../src/files/inheritance.rs), [scratch cleanup](../src/scratch/cleanup.rs). Linux supplies descriptor lifetime, lock exclusion and namespace observations. |
 | Artifact editing and archives | The input is a byte image. Each named-section callback receives its original payload. Successful writes preserve bytes outside their selected extents. A failed write can have modified part of the attempted range. A normalized regular or thin archive reparses with no pending metadata edits. A thin-member visit identifies original name bytes at a file offset. | [ELF editing](../src/artifact/sections.rs), [archive normalization](../src/artifact/metadata.rs), [thin archives](../src/archive/thin.rs). Positioned I/O, a stable file and the pinned reader's interpretation delimit the guarantees. |
 | Store references | The detection predicate asks whether the original bytes contain a 32-byte base32 window. Blanking denotes the greedy fixed-width replacement in those original bytes and leaves no candidate. The caller decides where a potential reference is incidental. | [Window predicate](../src/nix_store/scan.rs), [rendered value](../src/nix_store/blank.rs). File-backed scans assume truthful reads of the recorded image. |
 | Direct output and staged publication | A direct editor acts on an output the producer has already written. A staged publisher attempts to make a particular edited file visible at the destination and establish its crash durability. Even on error, report what this invocation knows about installation. | [Direct edit](../src/files/direct.rs), [publication](../src/output/publication.rs), [filesystem assumptions](./io-model.md#publication). The destination may subsequently be replaced by another writer. |
-| Installation | Until atomic exchange, the public name still runs the vendor. After exchange it runs the shim and the adjacent hidden name reaches the vendor. Completed syncs establish the promised durability under the filesystem assumptions. | [Installer contract](#adjacent-installation), [interruption and fault fixture](../nix/tests/install-adjacent-wrapper.sh). This shell operation has native evidence. |
+| Installation | Until atomic exchange, the public name still runs the vendor. After exchange it runs the shim and the adjacent hidden name reaches the vendor. Completed syncs establish the promised durability under the filesystem assumptions. | [Installer contract](#adjacent-installation) · [Source proof](../nix/tests/installer-proof.py) · [Native fault fixture](../nix/tests/install-adjacent-wrapper.sh) |
+
+For the installed pass-through, a successful transfer keeps the process ID
+and replaces its image with the vendor beside the resolved shim. At the
+vendor's kernel entry, the argument bytes, environment, working directory,
+signal mask and open standard descriptor descriptions agree with those at
+the shim's entry. A standard descriptor absent at that entry is absent at
+the transfer. The inherited ignored or default `SIGPIPE` disposition agrees
+as well. This law assumes a stable installation, an ordinary nonprivileged
+executable image, faithful startup queries and no independent mutation of
+the inherited state. The kernel closes other slots according to their
+close-on-exec flags. Vendor initialization can make further changes.
+
+On reaching Rust's exec tail, a failed signal reset or hook supplies the
+first error and admits no later hook or image transfer. Completed hook
+effects remain observable if the overlay fails. A returning kernel error
+also prevents the transfer. The shim reports its returning overlay failure
+with status 127 and a diagnostic attempt if it can protect that attempt
+from `SIGPIPE`. A terminal interruption can stop execution at any reached
+prefix. [Native process assumptions](./io-model.md#process-effects)
 
 For a successfully decoded ELF layout, section row `i` originates at
 `e_shoff + 64 * i` in the original image. Direct and extended numbering
@@ -113,7 +132,11 @@ section data needed to resolve counts and names, and the corresponding
 tables. A request must fit inside the image. Empty requests and windows
 already contained in one successful read issue no positioned read. The
 chronological retained intervals determine their bytes in the fixed image.
-A nonempty hit borrows from the first interval that contains the request.
+A nonempty hit borrows from the first interval that contains the request,
+at the difference between the requested file offset and that interval's
+start. Equal bytes in another allocation do not change this choice. A
+successful miss borrows at the beginning of the allocation filled by that
+load. The cache retains both allocations across later requests.
 Each request advances the same cache before the parser decides which observation
 to request next. A miss attempts one allocation and exact read for that
 interval, or rejects an unrepresentable length before allocation. A terminal
@@ -371,28 +394,58 @@ hidden names with `mv -T --exchange --no-copy`, then syncs the directory
 again. A vendor symlink moves as a directory entry and retains its original
 target spelling. [Setup hook](../nix/install-adjacent-wrapper.sh)
 
-| Outcome | Public name | Hidden name |
-| --- | --- | --- |
-| Copy, file sync or reservation fails | Original | Absent or pre-existing entry |
-| Reservation succeeds, then preparation sync or exchange fails | Original | Removal of the reserved shim attempted |
-| Installer killed after reservation and before exchange | Original | Shim |
-| Exchange succeeds, then final directory sync fails | Shim | Original. The hook returns the sync failure. |
-| Final directory sync succeeds | Shim | Original |
+For every execution prefix the public name reaches the original entry, or
+the public name reaches the synced shim and the adjacent hidden name reaches
+that same original entry. The only transition between those outcomes is the
+atomic exchange, after the shim file and its original hidden binding have
+been synced. A zero return confirms the installed pair and the subsequent
+directory sync. When preflight permits installation, the directory stays
+uncontended, and every command returns success, the hook returns zero.
 
-A failed cleanup or an interruption before reservation can leave the staging
-file. An interruption after reservation can leave a hidden shim beside the
-still-public original. A later installer refuses an occupied hidden name.
-These outcomes assume a private build directory with stable bindings apart
-from competitors attempting to claim the hidden name. Filesystems must
-support atomic exchange and file and directory sync. A failed exchange on
-an unsupported filesystem leaves the original public.
+| Observation | Public name | Hidden name | Returning status |
+| --- | --- | --- | --- |
+| Preflight rejects the request | Original if present | Entry unchanged | 1 |
+| Temporary allocation fails | Original | Absent or competing entry | Allocation status |
+| Copy, file sync or reservation reports failure | Original | Absent, competing entry, or shim after an unacknowledged reservation | 1 |
+| Reservation is acknowledged, preparation sync reports failure | Original | Cleanup may remove the reserved shim | 1 |
+| Exchange reports failure | Original or shim | Shim or original, paired with the public name | 1 |
+| Exchange is acknowledged, final directory sync reports failure | Shim | Original | Sync status |
+| Final directory sync succeeds | Shim | Original | 0 |
 
-Successful return confirms the shim-file sync and the post-exchange directory
-sync on that filesystem. Persistence also requires a previously durable vendor
-and storage that honors the syncs. A machine failure before the final sync
-has filesystem-specific recovery behavior. The native fixture checks the
-five successful Linux operations, injects individual failures and kills the
-installer before and after the exchange. [Installer fixture](../nix/tests/install-adjacent-wrapper.sh) · [Linux fsync semantics](https://man7.org/linux/man-pages/man2/fsync.2.html)
+A helper's nonzero status leaves room for a completed effect. Its process
+can die after the syscall. Cleanup before an acknowledged reservation targets
+only the unique temporary pathname when its allocation was acknowledged.
+Cleanup of the hidden entry requires an acknowledged reservation and a
+failure before the exchange is attempted. Once the exchange has been
+attempted, the hidden name may hold the only original entry. An installer
+interruption stops later commands. Its current helper may still finish the
+operation. Cleanup failure and interruptions can leave temporary or hidden
+entries. A later invocation refuses an occupied hidden name.
+
+These laws assume Bash resolves the setup hook's commands and variables with
+ordinary Nix build semantics. The program, wrapper, and directory bindings
+are stable apart from this installer and competing no-replace claims on a
+vacant hidden name. Successful `mktemp` gives a fresh file in that directory
+and its complete pathname. `install` supplies the original shim bytes and
+mode 0755. An unsuccessful copy can leave a partial file at the private
+name. The two `mv` modes perform only their respective no-replace rename
+and exchange, on the stated entries. A successful `sync` confirms the
+specified file or directory. Unlink acts on exactly the requested entry.
+Persistence assumes a previously durable vendor and storage that honors the
+syncs. Recovery before the final sync depends on the filesystem.
+[Bash status semantics](https://man7.org/linux/man-pages/man1/bash.1.html) · [Rename semantics](https://man7.org/linux/man-pages/man2/rename.2.html) · [Linux fsync semantics](https://man7.org/linux/man-pages/man2/fsync.2.html)
+
+The process gate restricts the actual Bash source to the modeled syntax and
+derives its command graph, including the literal path operands and failure
+branches. The proof enumerates the finite quotient of entry identities,
+primitive effects, helper acknowledgements and sync facts. Each primitive
+observes only the relevant classes. Path spellings, executable contents,
+and the nonzero value of a helper status are arbitrary within those classes.
+The safety law holds at every prefix, including before and after an
+unacknowledged effect. Native tests check that the pinned tools issue the
+corresponding Linux operations, apply injected errors and distinguish killing
+the installer from losing only a helper's reply.
+[Source proof](../nix/tests/installer-proof.py) · [Installer fixture](../nix/tests/install-adjacent-wrapper.sh)
 
 ## Response-file reuse
 

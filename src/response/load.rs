@@ -5,13 +5,19 @@ use crate::read_budget::{self, RegularFiles};
 use {
     crate::{
         quoting::word_bytes as argv,
-        trace::{Trace, consume, event, start},
+        trace::{Trace, consume, end, event, start},
     },
     vstd::prelude::*,
 };
 
 pub(super) type Words = Vec<Vec<u8>>;
-pub(super) type Loaded<E> = Result<(Vec<u8>, Words), E>;
+/// An unsuccessful load identifies the supplied or resolved path and its cause.
+pub(super) struct FileError<E> {
+    pub path: Vec<u8>,
+    pub source: E,
+}
+
+pub(super) type Loaded<E> = Result<(Vec<u8>, Words), FileError<E>>;
 
 verus! {
     pub(super) type Argv = Seq<Seq<u8>>;
@@ -19,11 +25,12 @@ verus! {
         Absolute(Seq<u8>, Result<Seq<u8>,E>),
         Decode(Seq<u8>, Result<Argv,E>),
         Prepare(Seq<u8>, Argv, Argv, Result<(),E>),
-        Context(Seq<u8>, E, E),
     }
 
-    pub(super) open spec fn projected<E>(r: Loaded<E>) -> Result<(Seq<u8>,Argv),E> {
-        match r { Ok((path,words)) => Ok((path@,argv(words@))), Err(e) => Err(e) }
+    pub(super) type Report<E> = Result<(Seq<u8>,Argv),(Seq<u8>,E)>;
+
+    pub(super) open spec fn projected<E>(r: Loaded<E>) -> Report<E> {
+        match r { Ok((path,words)) => Ok((path@,argv(words@))), Err(error) => Err((error.path@,error.source)) }
     }
 
     pub(super) open spec fn absolute_path(path: Seq<u8>) -> bool {
@@ -35,7 +42,6 @@ proof_trait! {
     trait Grammar {
         spec {
             spec fn events(&self) -> Seq<Event<Self::Error>>;
-            spec fn contextual(path: Seq<u8>, source: Self::Error) -> Self::Error;
         }
         type Error;
         fn absolute(&mut self, spelling: &[u8]) -> (r: Result<Vec<u8>,Self::Error>) {
@@ -51,48 +57,42 @@ proof_trait! {
             ensures final(words).len() == old(words).len(),
                 final(self).events() == old(self).events().push(Event::Prepare(path@, argv(old(words)@), argv(final(words)@), r)),
         }
-        fn context(&mut self, path: &[u8], error: Self::Error) -> (e: Self::Error) {
-            ensures e == Self::contextual(path@,error), final(self).events() == old(self).events().push(Event::Context(path@,error,e)),
-        }
     }
 }
 
 verus! {
-    pub(super) type LoadTrace<E> = Trace<Event<E>,E,(Seq<u8>,Argv)>;
+    pub(super) type LoadTrace<E> = Trace<Event<E>,(Seq<u8>,E),(Seq<u8>,Argv)>;
 
-    pub(super) open spec fn reported<G: Grammar>(t: LoadTrace<G::Error>, path: Seq<u8>, source: G::Error) -> bool {
-        let error = G::contextual(path,source);
-        t.events.len() == 1 && event(t) == Event::Context(path,source,error) && t.result == Err(error)
-    }
-
-    pub(super) open spec fn parsed<I: RegularFiles, G: Grammar<Error = I::Error>>(path: Seq<u8>,
+    pub(super) open spec fn parsed<I: RegularFiles>(path: Seq<u8>,
         reads: Seq<read_budget::FileEvent<I::Metadata,I::Error>>, t: LoadTrace<I::Error>, before: usize, after: usize) -> bool {
-        match event(t) {
-            Event::Context(_, e, _) => reported::<G>(t,path,e) && read_budget::read_result::<I>(reads,path,before,after,Err(e)),
-            Event::Decode(input, decision) => read_budget::read_result::<I>(reads,path,before,after,Ok(input)) &&
+        if t.events.len() == 0 {
+            t.result matches Err((source,e)) && source == path && read_budget::read_result::<I>(reads,path,before,after,Err(e))
+        } else {
+            event(t) matches Event::Decode(input, decision) &&
+                read_budget::read_result::<I>(reads,path,before,after,Ok(input)) &&
                 consume(t, |t| match decision {
-                    Err(e) => reported::<G>(t,path,e),
+                    Err(e) => end(t,Err((path,e))),
                     Ok(words) => event(t) matches Event::Prepare(source,original,prepared,outcome) &&
                         source == path && original == words && prepared.len() == original.len() &&
                         consume(t, |t| match outcome {
-                            Err(e) => reported::<G>(t,path,e), Ok(()) => crate::trace::end(t,Ok((source,prepared))),
+                            Err(e) => end(t,Err((path,e))), Ok(()) => end(t,Ok((source,prepared))),
                         }),
-                }),
-            _ => false,
+                })
         }
     }
 
-    pub(super) open spec fn loaded<I: RegularFiles, G: Grammar<Error = I::Error>>(relative: bool, spelling: Seq<u8>,
+    pub(super) open spec fn loaded<I: RegularFiles>(relative: bool, spelling: Seq<u8>,
         reads: Seq<read_budget::FileEvent<I::Metadata,I::Error>>, log: Seq<Event<I::Error>>,
-        before: usize, after: usize, result: Result<(Seq<u8>,Argv),I::Error>) -> bool {
+        before: usize, after: usize, result: Report<I::Error>) -> bool {
         let t = start(log,result);
         if relative && !absolute_path(spelling) {
             event(t) matches Event::Absolute(s,r) && s == spelling && consume(t, |t| match r {
-                Err(e) => reads.len() == 0 && before == after && reported::<G>(t,spelling,e),
-                Ok(path) => absolute_path(path) && parsed::<I,G>(path,reads,t,before,after),
+                Err(e) => reads.len() == 0 && before == after && end(t,Err((spelling,e))),
+                Ok(path) => absolute_path(path) && parsed::<I>(path,reads,t,before,after),
             })
-        } else { parsed::<I,G>(spelling,reads,t,before,after) }
+        } else { parsed::<I>(spelling,reads,t,before,after) }
     }
+
 }
 
 verus! {
@@ -125,7 +125,7 @@ verus! {
 }
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(files).events().len() == 0, old(grammar).events().len() == 0,
-    ensures *final(remaining) <= *old(remaining), loaded::<I,G>(relative,spelling@,final(files).events(),final(grammar).events(),
+    ensures *final(remaining) <= *old(remaining), loaded::<I>(relative,spelling@,final(files).events(),final(grammar).events(),
         *old(remaining),*final(remaining),projected(r)),
         r matches Ok((path,words)) ==> child_input(input(final(files).events(),final(grammar).events()),
             relative,spelling@,path@,argv(words@),*old(remaining),*final(remaining)),
@@ -140,13 +140,15 @@ pub(super) fn run<I: RegularFiles, G: Grammar<Error = I::Error>>(
     let path = if relative && spelling.first() != Some(&b'/') {
         match grammar.absolute(spelling) {
             Ok(path) => path,
-            Err(e) => return Err(grammar.context(spelling, e)),
+            Err(e) => {
+                return Err(FileError {
+                    path: path_bytes(spelling),
+                    source: e,
+                });
+            }
         }
     } else {
-        let mut path = Vec::new();
-        path.extend_from_slice(spelling);
-        proof! { assert(path@ =~= spelling@); }
-        path
+        path_bytes(spelling)
     };
     // regular closes the file before decode. The input buffer drops before prepare.
     let decoded = match read_budget::regular(files, &path, remaining) {
@@ -155,10 +157,18 @@ pub(super) fn run<I: RegularFiles, G: Grammar<Error = I::Error>>(
     };
     let mut words = match decoded {
         Ok(words) => words,
-        Err(e) => return Err(grammar.context(&path, e)),
+        Err(e) => return Err(FileError { path, source: e }),
     };
     if let Err(e) = grammar.prepare(&path, &mut words) {
-        return Err(grammar.context(&path, e));
+        return Err(FileError { path, source: e });
     }
     Ok((path, words))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(path => ensures path@ == spelling@,))]
+fn path_bytes(spelling: &[u8]) -> Vec<u8> {
+    let mut path = Vec::new();
+    path.extend_from_slice(spelling);
+    proof! { assert(path@ =~= spelling@); }
+    path
 }

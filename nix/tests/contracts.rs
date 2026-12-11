@@ -118,6 +118,23 @@ fn main() -> ExitCode {
                 let [stdin, stdout, stderr] = state.closed_stdio.map(i32::from);
                 Ok(16 + stdin + 2 * stdout + 4 * stderr + 8 * i32::from(state.sigpipe_ignored))
             }
+            b"transferred-image" => {
+                use std::io::Write;
+
+                let id = std::process::id().to_string();
+                let cwd = std::env::current_dir()?;
+                let value = std::env::var_os("TOOL_WRAPPER_STARTUP_TEST").unwrap();
+                let mut output = io::stdout().lock();
+                for field in [OsStr::new(&id), cwd.as_os_str(), &value]
+                    .into_iter()
+                    .map(OsStr::to_owned)
+                    .chain(std::env::args_os())
+                {
+                    output.write_all(field.as_bytes())?;
+                    output.write_all(b"\0")?;
+                }
+                Ok(0)
+            }
             b"restore-caller" | b"restore-with-closed" => {
                 let mut command = if mode == "restore-caller" {
                     let mut tool = tool;

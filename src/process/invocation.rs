@@ -75,8 +75,7 @@ impl CallerState {
     }
 
     fn restore_hook(self) -> Option<impl FnMut() -> io::Result<()>> {
-        (self.sigpipe_ignored || self.closed_stdio != [false; 3])
-            .then_some(move || caller::restore(&mut Restore, self))
+        caller::needs_restore(self).then_some(move || caller::restore(&mut Restore, self))
     }
 
     /// Exercise the same closure that a command registers with pre_exec.

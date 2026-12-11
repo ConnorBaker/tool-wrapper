@@ -673,10 +673,7 @@ fn include_closes_before_decode_and_charges_before_prepare_errors() -> io::Resul
         fn prepare_file(&self, source: &Path, words: &mut [Argument]) -> io::Result<()> {
             assert_eq!(source, self.0);
             assert_eq!(words, [b"word with spaces"]);
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "injected prepare error",
-            ))
+            Err(io::Error::from_raw_os_error(libc::EIO))
         }
 
         fn encode(&self, words: &[Argument]) -> Vec<u8> {
@@ -685,9 +682,16 @@ fn include_closes_before_decode_and_charges_before_prepare_errors() -> io::Resul
     }
 
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("included");
+    let mut path = directory.path().join(OsStr::from_bytes(b"included-\xff"));
     let input = b"'word with spaces'";
-    fs::write(&path, input)?;
+    match fs::write(&path, input) {
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+            // Some test filesystems require UTF-8 path components.
+            path.set_file_name("included");
+            fs::write(&path, input)?;
+        }
+        result => result?,
+    }
     let mut remaining = input.len() + 7;
     let result = load::run(
         &mut RegularInput,
@@ -696,15 +700,26 @@ fn include_closes_before_decode_and_charges_before_prepare_errors() -> io::Resul
         true,
         &mut remaining,
     );
-    let error = result.unwrap_err();
+    let failure = result.unwrap_err();
+    assert_eq!(failure.path, path.as_os_str().as_bytes());
+    assert_eq!(failure.source.raw_os_error(), Some(libc::EIO));
     assert_eq!(remaining, 7);
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+    let error = visit_until(
+        &[[b"@", path.as_os_str().as_bytes()].concat()],
+        Reject(&path),
+        Limits::default(),
+        |_| unreachable!("preparation failure prevents visiting the file"),
+    )
+    .unwrap_err();
+    let cause = std::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<io::Error>())
+        .expect("the response diagnostic retains the original I/O cause");
+    assert_eq!(cause.raw_os_error(), Some(libc::EIO));
+    assert_eq!(error.kind(), cause.kind());
     assert_eq!(
         error.to_string(),
-        format!(
-            "response file {}: injected prepare error",
-            quoted_path(&path)
-        )
+        format!("response file {}: {cause}", quoted_path(&path))
     );
     Ok(())
 }

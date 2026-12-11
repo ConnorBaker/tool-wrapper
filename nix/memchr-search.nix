@@ -4,10 +4,10 @@ runCommand "memchr-2.8.3-search" { } ''
   echo "ee2a77afcbf506655e352eb3cd42451a70cc2c39e3da487b2985638bc09ced3e  $reader" | sha256sum --check
   mkdir -p "$out"
 
-  # Confirm any source predicate replaced by a call to the verified scalar loop.
-  expect_predicate() {
+  # Check pinned lines whose semantics are specialized by the extraction.
+  expect_source() {
     if [ "$(sed -n "$2"'s/^[[:space:]]*//p' "$1")" != "$3" ]; then
-      echo "$1:$2 does not match the expected scalar predicate: $3" >&2
+      echo "$1:$2 does not match the expected source: $3" >&2
       exit 1
     fi
   }
@@ -69,8 +69,8 @@ runCommand "memchr-2.8.3-search" { } ''
 
   neon=\${vendor}/memchr-2.8.3/src/arch/aarch64/neon/memchr.rs
   echo "e8c00b8fb2c7e2711832ae3cedefe59f32ebedd7dfa4d0ec6de2a566c979daea  $neon" | sha256sum --check
-  expect_predicate "$neon" 167 'b == self.0.needle1()'
-  expect_predicate "$neon" 515 'b == self.0.needle1() || b == self.0.needle2()'
+  expect_source "$neon" 167 'b == self.0.needle1()'
+  expect_source "$neon" 515 'b == self.0.needle1() || b == self.0.needle2()'
   { echo '{'; sed -n '161,173p' "$neon" | sed \
     -e 's/start >= end/s.len() == 0/; s/end.distance(start) < uint8x16_t::BYTES/s.len() < 16/' \
     -e '/b == self.0.needle1()/d; /});/d' \
@@ -80,10 +80,10 @@ runCommand "memchr-2.8.3-search" { } ''
 
   portable=${vendor}/memchr-2.8.3/src/arch/all/memchr.rs
   echo "b0b1214aa573ed5d02ae62a77c42c773065566b50274d4096e37817d65ab1594  $portable" | sha256sum --check
-  expect_predicate "$portable" 135 'let confirm = |b| self.confirm(b);'
-  expect_predicate "$portable" 445 'let confirm = |b| self.confirm(b);'
-  expect_predicate "$portable" 287 'self.s1 == haystack_byte'
-  expect_predicate "$portable" 552 'self.s1 == haystack_byte || self.s2 == haystack_byte'
+  expect_source "$portable" 135 'let confirm = |b| self.confirm(b);'
+  expect_source "$portable" 445 'let confirm = |b| self.confirm(b);'
+  expect_source "$portable" 287 'self.s1 == haystack_byte'
+  expect_source "$portable" 552 'self.s1 == haystack_byte || self.s2 == haystack_byte'
   # Specialize usize words to the pinned 64-bit little-endian targets.
   # Normalize raw loads to byte windows and constant calls to local calls.
   sed -n '894p' "$portable" | sed 's/usize/u64/g' > "$out/swar_splat.rs"
@@ -149,10 +149,10 @@ runCommand "memchr-2.8.3-search" { } ''
   echo "4cf0611c926c3016d1b640880ef14e5654a8d1c1b480fe9a5965956be7eeeeef  $x86/memchr.rs" | sha256sum --check
   echo "576ec0c30f49874f7fd9f6caeb490d56132c0fbbaa4d877b1aa532cafce19323  $x86/avx2/memchr.rs" | sha256sum --check
   echo "0de0444e26d885eaf866220578752aac871e03bebee7b4f5de7fe8a35f5fa97f  $x86/sse2/memchr.rs" | sha256sum --check
-  expect_predicate "$x86/sse2/memchr.rs" 167 'b == self.0.needle1()'
-  expect_predicate "$x86/sse2/memchr.rs" 531 'b == self.0.needle1() || b == self.0.needle2()'
-  expect_predicate "$x86/avx2/memchr.rs" 193 'b == self.sse2.needle1()'
-  expect_predicate "$x86/avx2/memchr.rs" 668 'b == self.sse2.needle1() || b == self.sse2.needle2()'
+  expect_source "$x86/sse2/memchr.rs" 167 'b == self.0.needle1()'
+  expect_source "$x86/sse2/memchr.rs" 531 'b == self.0.needle1() || b == self.0.needle2()'
+  expect_source "$x86/avx2/memchr.rs" 193 'b == self.sse2.needle1()'
+  expect_source "$x86/avx2/memchr.rs" 668 'b == self.sse2.needle1() || b == self.sse2.needle2()'
   x86_wrapper() {
     { echo '{'; sed -n "$1" "$x86/$2/memchr.rs" | sed \
       -e '/^[[:space:]]*\/\//d; /let len = end.distance(start)/d; /b == self.*needle1()/d' \
@@ -179,4 +179,80 @@ runCommand "memchr-2.8.3-search" { } ''
     -e 's/#\[cfg(not(target_feature = "sse2"))\]/if !sse2/; s/#\[cfg(target_feature = "sse2")\]/else/' \
     -e 's/avx2::memchr::.*::is_available()/avx2/; s/sse2::memchr::.*::is_available()/sse2/' \
     -e 's/find_avx2 as RealFn/X86::Avx2/; s/find_sse2 as RealFn/X86::Sse2/; s/find_fallback as RealFn/X86::Portable/'; echo '}'; } > "$out/x86_detect.rs"
+
+  cache="$x86/memchr.rs"
+  expect_source "$cache" 72 'type Fn = *mut ();'
+  expect_source "$cache" 73 'type RealFn = $fnty;'
+  expect_source "$cache" 144 'fun($($needle),+, $hay_start, $hay_end)'
+  expect_source "$cache" 154 '$($needle),+,'
+  expect_source "$cache" 155 '$hay_start,'
+  expect_source "$cache" 156 '$hay_end,'
+  expect_source "$cache" 183 'unsafe fn(u8, *const u8, *const u8) -> Option<*const u8>,'
+  expect_source "$cache" 230 'unsafe fn(u8, u8, *const u8, *const u8) -> Option<*const u8>,'
+  sed -n '74s/.*static FN: AtomicPtr<()> = AtomicPtr::new(\([a-z0-9_]*\) as Fn);/C::new(C::erase(\1))/p' "$cache" |
+    sed -e 's/\<detect\>/X86::Detect/; s/\<find_sse2\>/X86::Sse2/; s/\<find_avx2\>/X86::Avx2/; s/\<find_fallback\>/X86::Portable/' > "$out/x86_cache_init.rs"
+  sed -n '138s/.*FN.store(\([a-z0-9_]*\) as Fn, Ordering::Relaxed);/cache.store(C::erase(\1))/p' "$cache" |
+    sed 's/\<detect\>/X86::Detect/' > "$out/x86_cache_store.rs"
+  { echo '{'; sed -n '152s/FN.load(Ordering::Relaxed)/cache.load()/p;
+      153s/core::mem::transmute::<Fn, RealFn>(\([a-z0-9_]*\))(/C::restore(\1)/p' "$cache"; echo '}'; } > "$out/x86_cache_load.rs"
+
+  vector=${vendor}/memchr-2.8.3/src/vector.rs
+  echo "9b104d0bda9b8e18b10c41633513637af84346282bf113f3be3813725605fe31  $vector" | sha256sum --check
+  expect_source "$vector" 299 'const BYTES: usize = 16;'
+  expect_source "$vector" 300 'const ALIGN: usize = Self::BYTES - 1;'
+  expect_source "$vector" 313 'Self::load_unaligned(data)'
+  # Little-endian reinterprets preserve register bits. The narrowed output
+  # is one 64-bit word, so lane zero extraction preserves that payload.
+  { echo '{'; sed -n '324,327p' "$vector" | sed \
+    -e 's/vreinterpretq_u16_u8(self)/bits/' \
+    -e 's/vshrn_n_u16(/I::vshrn_n_u16(/' \
+    -e 's/vreinterpret_u64_u8(mask)/mask/' \
+    -e 's/vget_lane_u64(asu64, 0)/asu64/'; echo scalar64; echo '}'; } > "$out/neon_movemask_word.rs"
+  sed -n '328s/NeonMoveMask(\(.*\))/\1/p' "$vector" > "$out/neon_movemask_pack.rs"
+  sed -n '395p' "$vector" > "$out/neon_mask_offset_word.rs"
+  sed -n '408p' "$vector" > "$out/neon_mask_any.rs"
+  sed -n '423s/NeonMoveMask(\(.*\))/\1/p' "$vector" > "$out/neon_mask_or.rs"
+  sed -n '455p' "$vector" > "$out/neon_mask_first.rs"
+
+  sed -n '306s/vdupq_n_u8(byte)/I::vdupq_n_u8(needle)/p' "$vector" > "$out/neon_splat.rs"
+  sed -n '318s/vld1q_u8(data)/I::vld1q_u8(s, at)/p' "$vector" > "$out/neon_load.rs"
+  sed -n '345s/vceqq_u8(self, vector2)/I::vceqq_u8(self.0, vector2)/p' "$vector" > "$out/neon_cmpeq.rs"
+  sed -n '355s/vorrq_u8(self, vector2)/self.0 | other.0/p' "$vector" > "$out/neon_or.rs"
+  { echo '{'; sed -n '366s/vreinterpretq_u64_u8(vpmaxq_u8(self, self))/I::vpmaxq_u8(bits, bits)/p' "$vector"; echo low; echo '}'; } > "$out/neon_pairword.rs"
+  sed -n '367s/vgetq_lane_u64(low, 0)/(low as u64)/p' "$vector" > "$out/neon_pair_nonzero.rs"
+  # Both x86 widths use the same proof where the wrappers agree after
+  # renaming the width-specific register instruction and pointer type.
+  expect_source "$vector" 201 'const BYTES: usize = 16;'
+  expect_source "$vector" 202 'const ALIGN: usize = Self::BYTES - 1;'
+  expect_source "$vector" 250 'const BYTES: usize = 32;'
+  expect_source "$vector" 251 'const ALIGN: usize = Self::BYTES - 1;'
+  dense_leaf() {
+    leaf() {
+      sed -n "$1"p "$vector" | sed -E '
+        s/_mm(256)?_/I::/; s/_si(128|256)/_si/;
+        s/data as \*const __m(128|256)i/s, at, low/;
+        s/SensibleMoveMask\((.*)\)/\1/;
+        s/\(self, vector2\)/(self.0, vector2)/; s/\(self\)/(self.0)/;
+        s/\<byte\>/needle/g'
+    }
+    sse=$(leaf "$1")
+    avx=$(leaf "$2")
+    if [ "$sse" != "$avx" ]; then
+      echo "$vector:$1 and $2 disagree after instruction renaming" >&2
+      exit 1
+    fi
+    printf '%s\n' "$sse" > "$out/x86_$3.rs"
+  }
+  dense_leaf 208 257 splat
+  dense_leaf 213 262 aligned
+  dense_leaf 218 267 unaligned
+  dense_leaf 223 272 movemask
+  dense_leaf 228 277 eq
+  dense_leaf 238 287 or
+  sed -n '64s/\.has_non_zero()/\.any()/p' "$vector" > "$out/x86_any_lane.rs"
+  sed -n '133p' "$vector" > "$out/x86_mask_offset.rs"
+  sed -n '147p' "$vector" > "$out/x86_mask_any.rs"
+  sed -n '162s/SensibleMoveMask(\(.*\))/\1/p' "$vector" > "$out/x86_mask_or.rs"
+  sed -n '178p' "$vector" > "$out/x86_mask_first.rs"
+
 ''

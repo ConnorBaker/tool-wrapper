@@ -3,6 +3,8 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+use std::ops::Range;
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures match result {
         Some(end) => end as int == offset as int + count as int && end <= size,
@@ -29,14 +31,25 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.is_some() == (start <= offset && offset as int + len <= start as int + size),
+        r matches Some(range) ==> range.start as int == offset - start
+            && range.end as int == offset - start + len && range.end <= size,
+))]
+pub(crate) fn window(size: usize, start: u64, offset: u64, len: u64) -> Option<Range<usize>> {
+    let first = offset.checked_sub(start)?;
+    let end = range_end(first, len, size as u64)?;
+    Some(first as usize..end as usize)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r.is_some() == (start <= offset && offset as int + len <= start as int + region.len()),
         r matches Some(bytes) ==> bytes@ == region@.subrange(offset - start, offset - start + len)
         && forall|image:Seq<u8>| #[trigger] located(image,start as int,region@) ==> located(image,offset as int,bytes@),
 ))]
 pub(crate) fn within(region: &[u8], start: u64, offset: u64, len: u64) -> Option<&[u8]> {
-    let first = offset.checked_sub(start)?;
-    let end = range_end(first, len, region.len() as u64)?;
-    let bytes = &region[first as usize..end as usize];
+    let range = window(region.len(), start, offset, len)?;
+    proof_decl! { let ghost first = range.start; }
+    let bytes = &region[range];
     proof! {
         assert forall|image:Seq<u8>| #[trigger] located(image,start as int,region@) implies located(image,offset as int,bytes@)
             by { subregion(image,start as int,region@,first as int,bytes@); }

@@ -88,10 +88,32 @@ use PublicationError::{NotPublished, PublicationUnknown, PublishedDurabilityUnkn
 use PublicationOperation::*;
 use UnpublishedCause::*;
 
+verus! {
+    pub(super) open spec fn component(name: Seq<u8>) -> bool {
+        name.len() > 0 && !name.contains(b'/') && name != (b".")@ && name != (b"..")@
+    }
+}
+
+proof_trait! {
+    trait PublicationPath {
+        spec {
+            spec fn bytes(&self) -> Seq<u8>;
+            spec fn parts(bytes: Seq<u8>) -> Option<(Seq<u8>,Seq<u8>)>;
+        }
+        fn split(&self) -> (r: Option<(&[u8], &[u8])>) {
+            ensures match r {
+                None => Self::parts(self.bytes()) is None,
+                Some((parent,name)) => Self::parts(self.bytes()) == Some((parent@,name@)) && component(name@)
+                    && (self.bytes().len() > 0 && self.bytes()[0] == b'/' ==> parent.len() > 0 && parent@[0] == b'/'),
+            },
+        }
+    }
+}
+
 // Bind each operation's observations to its parameters. This description
 // supplies both the live driver and the relation on complete return traces.
 macro_rules! publication_flow {
-    ($mode:ident $source:ident; $staged:ident, $dest:ident, $policy:ident, $editor:ident) => {
+    ($mode:ident $source:ident; $staged:ident, $parts:ident, $policy:ident, $editor:ident) => {
         effect_flow! {
             $mode $source;
             request file = open(@$staged) => |r| io(OpenStagedFile, r);
@@ -102,9 +124,14 @@ macro_rules! publication_flow {
             check () = io(EditArtifact, callback);
             request () = sync(&file) => |r| io(SyncStagedFile, r);
             request () = lookup(@$staged) => |seen| check_staged(entry, seen);
-            request parent = parent(@$dest) => |r| io(OpenDestinationDirectory, r);
-            request () = destination(&parent, @$dest) => |seen| authorize_destination($policy, seen);
-            request () = rename(@$staged, @$dest, &parent, =$policy) => |r| match r {
+            check (directory, name) = match $parts {
+                Some(parts) => Ok(parts),
+                None => Err(NotPublished(InvalidPath)),
+            };
+            request parent = parent(@directory) => |r| io(OpenDestinationDirectory, r);
+            request () = destination(&parent, @name) => |seen| authorize_destination($policy, seen);
+            let exclusive = matches!($policy, RenameMode::Create);
+            request () = rename(@$staged, &parent, @name, =exclusive) => |r| match r {
                 Ok(()) => Ok(()),
                 Err(e) => Err(PublicationUnknown(e)),
             };
@@ -118,10 +145,11 @@ macro_rules! publication_flow {
 }
 
 verus! {
-    pub(super) open spec fn finished<P,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:P, mode:RenameMode, editor:C,
+    pub(super) open spec fn finished<P:PublicationPath,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:P, mode:RenameMode, editor:C,
         result:Result<(),PublicationError<E>>) -> bool {
         let trace = crate::trace::start(log, result);
-        publication_flow!(trace trace; staged, dest, mode, editor)
+        let parts = P::parts(dest.bytes());
+        publication_flow!(trace trace; staged, parts, mode, editor)
     }
 }
 
@@ -140,14 +168,36 @@ verus! {
 
     pub(super) open spec fn observations<P,H,C,E>(log: Seq<Event<P,H,C,E>>, world: ArtifactState) -> bool {
         &&& (forall|i:int| 0 <= i < log.len() ==> !((#[trigger] log[i]) is Rename)) ==> world is Uninstalled
-        &&& forall|i:int| 0 <= i < log.len() ==> ((#[trigger] log[i]) matches Event::Rename(_,_,parent,_,Ok(())) ==> {
+        &&& forall|i:int| 0 <= i < log.len() ==> ((#[trigger] log[i]) matches Event::Rename(_,parent,_,_,Ok(())) ==> {
             &&& !(world is Uninstalled)
             &&& forall|j:int| i < j < log.len() ==> ((#[trigger] log[j]) matches Event::Sync(dir,Ok(())) && dir == parent) ==> world is Durable
         })
     }
 
+    // The namespace boundary takes the original source and a directory plus one
+    // relative name. A rename's success licenses sync of that directory alone.
+    pub(super) open spec fn commit_operands<P:PublicationPath,H,C,E>(log: Seq<Event<P,H,C,E>>,
+        staged:P, dest:P, mode:RenameMode) -> bool {
+        log.len() > 5 ==> (P::parts(dest.bytes()) matches Some((directory,name)) && component(name) && {
+            &&& log[5] matches Event::Parent(bytes,opened) && bytes == directory && {
+                &&& log.len() > 6 ==> (opened matches Ok(parent) &&
+                    log[6] matches Event::Destination(dir,basename,_) && dir == parent && basename == name)
+                &&& log.len() > 7 ==> (opened matches Ok(parent) &&
+                    log[7] matches Event::Rename(source,dir,basename,exclusive,reply) && {
+                        &&& source == staged && dir == parent && basename == name
+                        &&& exclusive == (mode is Create)
+                        &&& match reply {
+                            Err(_) => log.len() == 8,
+                            Ok(()) => log.len() == 9 &&
+                                (log[8] matches Event::Sync(synced,_) && synced == parent),
+                        }
+                    })
+            }
+        })
+    }
+
     /// Interpret the acknowledged commit effects independently of the returned report.
-    pub(super) proof fn publication_knowledge<P,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:P,
+    pub(super) proof fn publication_knowledge<P:PublicationPath,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:P,
         mode:RenameMode, editor:C, result:Result<(),PublicationError<E>>, world:ArtifactState)
         requires finished(log,staged,dest,mode,editor,result),
         ensures permits(result,world) == observations(log,world),
@@ -155,7 +205,7 @@ verus! {
         let rename = log.len() - if log.len() > 0 && log.last() is Rename { 1int } else { 2int };
         assert(forall|i:int| 0 <= i < log.len() && (#[trigger] log[i]) is Rename ==> i == rename);
         if rename >= 0 && log[rename] is Rename {
-            if let Event::Rename(_,_,parent,_,Ok(())) = log[rename] {
+            if let Event::Rename(_,parent,_,_,Ok(())) = log[rename] {
                 assert((log.last() matches Event::Sync(dir,Ok(())) && dir == parent) == (result is Ok));
             }
         } else {
@@ -235,9 +285,9 @@ observed_trait! {
         fn edit(file: borrowed H, size: owned u64, editor: owned C) -> Result<Result<(),E>,E> => Edit;
         fn sync(file: borrowed H) -> Result<(),E> => Sync;
         fn lookup(path: borrowed P) -> Lookup<Entry,E> => Lookup;
-        fn parent(path: borrowed P) -> Result<H,E> => Parent;
-        fn destination(parent: borrowed H, path: borrowed P) -> Lookup<bool,E> => Destination;
-        fn rename(from: borrowed P, to: borrowed P, parent: borrowed H, mode: owned RenameMode) -> Result<(),E> => Rename;
+        fn parent(path: bytes [u8]) -> Result<H,E> => Parent;
+        fn destination(parent: borrowed H, name: bytes [u8]) -> Lookup<bool,E> => Destination;
+        fn rename(from: borrowed P, parent: borrowed H, name: bytes [u8], exclusive: owned bool) -> Result<(),E> => Rename;
     }
 }
 
@@ -258,13 +308,15 @@ pub(super) fn io<T, E>(
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(fs).events().len() == 0,
     ensures finished(final(fs).events(),*staged,*destination,mode,editor,r),
+        commit_operands(final(fs).events(),*staged,*destination,mode),
 ))]
-pub(super) fn publish<P, H, C, E, I: Publication<P, H, C, E>>(
+pub(super) fn publish<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
     fs: &mut I,
     staged: &P,
     destination: &P,
     mode: RenameMode,
     editor: C,
 ) -> Result<(), PublicationError<E>> {
-    publication_flow!(run fs; staged, destination, mode, editor)
+    let parts = destination.split();
+    publication_flow!(run fs; staged, parts, mode, editor)
 }

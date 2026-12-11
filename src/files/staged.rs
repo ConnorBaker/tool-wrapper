@@ -1,29 +1,17 @@
-//! Commit or roll back the resources owned by one argument group.
+//! Store and retain the open files named in arguments.
 
-use std::ops::ControlFlow;
 use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures result == decision, final(staged)@.len() == 0,
-        final(retained)@ == if decision matches Ok(ControlFlow::Continue(Some(_))) {
-            old(retained)@ + old(staged)@
-        } else {
-            old(retained)@
-        },
-))]
-pub(super) fn finish_group<T, R, E>(
-    retained: &mut Vec<T>,
-    staged: &mut Vec<T>,
-    decision: Result<ControlFlow<(), Option<R>>, E>,
-) -> Result<ControlFlow<(), Option<R>>, E> {
-    if matches!(decision, Ok(ControlFlow::Continue(Some(_)))) {
-        retained.append(staged);
-    } else {
-        staged.clear();
+/// Owns the descriptors named by prepared arguments.
+pub struct Owners<T>(pub(crate) Vec<T>);
+
+#[cfg(not(verus_keep_ghost))]
+impl<T> Default for Owners<T> {
+    fn default() -> Self {
+        Self(Vec::new())
     }
-    decision
 }
 
 // A live File supplies its process-local slot for the entire retained lifetime.
@@ -168,19 +156,19 @@ pub(super) fn store<N, D: Storage<N>>(
     requires encode.requires((words,)),
         forall|i: int| 0 <= i < words.len() ==> accepts.requires((&(#[trigger] words@[i]),)),
     ensures match r {
-        Ok(None) => final(files)@ == old(files)@ &&
+        Ok(None) => final(files).0@ == old(files).0@ &&
             exists|i: int| 0 <= i < words.len() && accepts.ensures((&(#[trigger] words@[i]),), false),
-        Err(_) => final(files)@ == old(files)@,
+        Err(_) => final(files).0@ == old(files).0@,
         Ok(Some(path)) => {
             &&& forall|i: int| 0 <= i < words.len() ==> accepts.ensures((&(#[trigger] words@[i]),), true)
             &&& exists|bytes: Vec<u8>| #[trigger] encode.ensures((words,), bytes) &&
-                stored(old(files)@, final(files)@, bytes@, Result::<_, D::Error>::Ok(path))
+                stored(old(files).0@, final(files).0@, bytes@, Result::<_, D::Error>::Ok(path))
         },
     },
 ))]
 pub(super) fn encode_store<N, D: Storage<N>>(
     storage: &D,
-    files: &mut Vec<Arc<D::File>>,
+    files: &mut Owners<Arc<D::File>>,
     name: N,
     words: &[Vec<u8>],
     accepts: impl Fn(&Vec<u8>) -> bool,
@@ -190,7 +178,7 @@ pub(super) fn encode_store<N, D: Storage<N>>(
         return Ok(None);
     }
     let bytes = encode(words);
-    let path = store(storage, files, name, &bytes)?;
+    let path = store(storage, &mut files.0, name, &bytes)?;
     proof! { assert(encode.ensures((words,), bytes)); }
     Ok(Some(path))
 }

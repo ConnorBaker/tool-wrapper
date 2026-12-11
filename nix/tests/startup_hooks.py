@@ -32,6 +32,20 @@ def inherited_states(shim, probe, directory):
             ).returncode
             assert status == 16 + mask, (command, mask, status)
 
+    # Arbitrary Unix word bytes survive the same-PID transfer, and the shim
+    # inherits its process context even when started from an unrelated cwd.
+    cwd = directory / "unrelated"
+    cwd.mkdir()
+    variable = b"raw-\xff-value"
+    for zero in (b"", b"caller-\xfe"):
+        words = [zero, b"transferred-image", b"", b"tail-\xff", b"with spaces"]
+        env = {**os.environb, b"TOOL_WRAPPER_STARTUP_TEST": variable}
+        with subprocess.Popen(words, executable=wrapper, env=env, cwd=cwd,
+                              stdout=subprocess.PIPE) as vendor:
+            output, _ = vendor.communicate(timeout=10)
+            expected = [str(vendor.pid).encode(), os.fsencode(cwd), variable, *words, b""]
+            assert (vendor.returncode, output.split(b"\0")) == (0, expected), output
+
 
 def hook_errors(probe, directory):
     path = directory / "syscalls"

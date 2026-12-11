@@ -185,14 +185,13 @@ impl Tool {
     /// On failure, return the status immediately as described by [`Tool::exec`].
     #[must_use = "return the failed-exec status from the adapter"]
     pub fn forward(&self) -> i32 {
-        command_words::forward(
-            &mut LinuxExec(Cow::Borrowed(self.name())),
+        self.exec(command_words::command_slice(
             self.vendor.as_os_str().as_bytes(),
             self.argv0.as_bytes(),
             caller_state(),
             &self.inputs,
             &self.args,
-        )
+        ))
     }
 
     /// Replace the wrapper with the configured command.
@@ -746,6 +745,8 @@ impl supervision::DirectChild for LinuxChild {
         let pid = Pid::from_child(&self.handle);
         let _ = match target {
             supervision::Target::Process => kill_process(pid, delivery.signal),
+            // kill(-1, ...) broadcasts to eligible processes.
+            supervision::Target::Group if pid == Pid::INIT => return,
             supervision::Target::Group => kill_process_group(pid, delivery.signal),
         };
     }

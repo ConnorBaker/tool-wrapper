@@ -11,6 +11,9 @@ mod proof_macros;
 
 mod trace;
 
+#[verus_verify]
+mod native_forward;
+
 #[cfg(pinned_elf)]
 #[verus_verify]
 mod artifact_exact_write;
@@ -29,6 +32,8 @@ mod elf_wire_rows;
 #[cfg(pinned_elf)]
 #[verus_verify]
 mod elf_wire_tables;
+#[verus_verify]
+mod exec_runtime;
 #[cfg(pinned_elf)]
 #[verus_verify]
 mod transfers;
@@ -192,7 +197,7 @@ verus! {
     {}
 
     /// A rename attempt follows the caller's exact editor and sync on the opened staged file.
-    proof fn published_producer<L:launch::Parent<Error=E>,P,D,Cmd,S,C,H,E,B:producer::Builder<P,Command=Cmd,Error=E>>(
+    proof fn published_producer<L:launch::Parent<Error=E>,P:publication::PublicationPath,D,Cmd,S,C,H,E,B:producer::Builder<P,Command=Cmd,Error=E>>(
         stage: launch::Stage<L::Mask,E>, watched:L::Mask,
         report: launch::Report<E>, target:reservation::ReservationResult<P,D,E>, build:B, scratch:S, editor:C,
         run:Option<(Cmd,S,producer::RunResult<E>)>, state:completion::CompletionState<(reservation::Reserved<P,D>,C),E>,
@@ -221,9 +226,10 @@ verus! {
                 _ => true,
             })
             &&& result == Ok(publication::PublishOutcome::PublishedDurably) ==> (log.len() == 9 && (log.last() matches publication::Event::Sync(_,Ok(()))))
-            &&& log.len() > 7 ==> (log[7] matches publication::Event::Rename(from,to,parent,mode,r) && {
-                &&& from == reserved.staged && to == reserved.destination && mode == reserved.mode
-                &&& log[5] == publication::Event::Parent(to,Ok(parent))
+            &&& log.len() > 7 ==> (log[7] matches publication::Event::Rename(from,parent,name,exclusive,r) && {
+                &&& from == reserved.staged && exclusive == (reserved.mode is Create)
+                &&& P::parts(reserved.destination.bytes()) matches Some((directory,basename)) && name == basename &&
+                    log[5] == publication::Event::Parent(directory,Ok(parent))
                 &&& log[0] matches publication::Event::Open(_,Ok(file)) && {
                     &&& log[1] matches publication::Event::Stat(h,Ok(opened)) && h == file && {
                         &&& opened.regular && opened.links == 1
@@ -232,8 +238,8 @@ verus! {
                             p == from && current.regular && current.links == 1 && current.version.identity == opened.version.identity
                     }
                     &&& log[3] == publication::Event::Sync(file,Ok(()))
-                    &&& log[6] matches publication::Event::Destination(dir,p,seen) && dir == parent && p == to &&
-                        publication::authorized(mode,seen) is Ok
+                    &&& log[6] matches publication::Event::Destination(dir,p,seen) && dir == parent && p == name &&
+                        publication::authorized(reserved.mode,seen) is Ok
                 }
                 &&& match r {
                     Err(e) => log.len() == 8 && result == Err(publication::PublicationError::PublicationUnknown(e)),

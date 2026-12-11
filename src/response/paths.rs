@@ -175,6 +175,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
     let mut edits = ByteEdits::new(input);
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant super::model::registrations_grow(old(io).progress().registrations, io.progress().registrations),
+            super::replay::keeps_owners(old(io).progress(),io.progress()),
             io.progress().bytes_left <= old(io).progress().bytes_left, io.progress().fault is None,
             plan == I::plan(frame), plan.has_list(group as int, input@, sep),
             start == suffix(0), suffix == (|i: int| fields(plan, depth as nat, group as int, i)),

@@ -53,6 +53,14 @@ pub(super) fn pack(state: CallerState) -> u8 {
     bits
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(needed =>
+    ensures needed == (state.sigpipe_ignored || exists|fd: int| 0 <= fd < 3 && #[trigger] state.closed_stdio@[fd]),
+))]
+pub(super) fn needs_restore(state: CallerState) -> bool {
+    let [stdin, stdout, stderr] = state.closed_stdio;
+    state.sigpipe_ignored || stdin || stdout || stderr
+}
+
 // The native adapter checks this against the target's Linux ABI at compile time.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const INTERRUPTED: i32 = 4;

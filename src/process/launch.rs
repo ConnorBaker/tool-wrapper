@@ -7,11 +7,11 @@ use super::reap::{self, ChildCleanup};
 use super::signals::{self, SignalIo, SignalRestoration, UnrestoredStop};
 use super::supervision::{self, DirectChild};
 #[cfg(not(verus_keep_ghost))]
-use crate::files::{inheritance, staged};
+use crate::files::inheritance;
 #[cfg(verus_keep_ghost)]
-use crate::{inheritance, staged};
+use crate::inheritance;
+use crate::staged::Duplicate;
 use inheritance::HookTarget;
-use staged::Duplicate;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 

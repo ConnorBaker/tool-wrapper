@@ -4,7 +4,7 @@ use super::{
     ChildCleanup, LinuxLaunch, Pid, RunOutcome, SignalRestoration, Tool, UnrestoredStop, child,
     launch, producer,
 };
-use crate::files::{inheritance::HookTarget, staged::Duplicate};
+use crate::{files::inheritance::HookTarget, staged::Duplicate};
 use producer::Runner;
 use std::fs::File;
 use std::io;

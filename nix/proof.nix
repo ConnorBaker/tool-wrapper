@@ -139,6 +139,38 @@ let
   '';
   memchrSearch = pkgs.callPackage ./memchr-search.nix { inherit vendor; };
   unixFileExt = pkgs.callPackage ./exact-read.nix { };
+  nativeForward = pkgs.callPackage ./native-forward.nix { inherit vendor; };
+  muslSrc = pkgs.applyPatches { inherit (pkgs.pkgsStatic.musl) src patches; };
+  execTail = pkgs.callPackage ./process-runtime.nix {
+    inherit muslSrc;
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
+  # The model changes only UnsafeCell access and passes tracked permissions.
+  onceCell = pkgs.runCommand "rust-once-cell-branches" { } ''
+    once=${pkgs.rustPlatform.rustLibSrc}/core/src/cell/once.rs
+    array=${pkgs.rustPlatform.rustLibSrc}/core/src/array/mod.rs
+    echo "f094be8a858704da4cffbe5ca7ab40046caeceb685eba156964ecab60a70a38b  $once" | sha256sum --check
+    echo "96b713988c0a1659d698ff89f0c76f0ebb7f7a3e9a4bdfc5da0a3573e6c5353c  $array" | sha256sum --check
+    mkdir -p "$out"
+    block() { echo '{'; sed -n "$1" "$once"; echo '}'; }
+    block '47p' | sed 's/OnceCell { inner: UnsafeCell::new(None) }/PCell::new(None)/' > "$out/fresh.inc"
+    block '159,160p' | sed -e 's/unsafe { \&mut \*self.inner.get() }/cell.borrow_mut(permission)/' \
+      -e 's/Ok(slot.insert(value))/let _ = slot.insert(value);/' > "$out/native_insert.inc"
+    block '151,160p' | sed -e 's/self.get()/self.get(st)/' \
+      -e '/let slot = unsafe/d' -e 's/Ok(slot.insert(value))/Ok(self.insert(value,st))/' > "$out/try_insert.inc"
+    block '192,194p' | sed -e 's/self.get_or_try_init(|| Ok::<T, !>(f()))/self.get_or_try_init(wrapped,want,st)/' \
+      -e 's/Ok(val) => val,/Ok(val) => val, Err(()) => unreachable!(),/' > "$out/get_or_init.inc"
+    block '267,270p' | sed -e 's/self.get()/self.get(st)/' \
+      -e 's/self.try_init(f)/self.try_init(f,want,st)/' > "$out/get_or_try_init.inc"
+    block '320,325p' | sed 's/self.try_insert(val)/self.try_insert(val,st)/' > "$out/try_init.inc"
+    # Expand the pinned array Default to five separately interpreted calls.
+    grep -Fq '[$t::default(), $($ts::default()),*]' "$array"
+    {
+      echo '['
+      seq 0 4 | sed 's/.*/fresh_index::<C>(verus_exec_expr!(Ghost(&))),/'
+      echo ']'
+    } > "$out/fresh_array.inc"
+  '';
   verusVersion = "0.2026.11.29.f823b28";
   verusRust = rust-bin.stable."1.100.0".minimal;
   verusRelease =
@@ -207,7 +239,7 @@ in
   verus = pkgs.runCommand "tool-wrapper-verus-check" { nativeBuildInputs = [ verusRust ]; } ''
     cd ${src}
     OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} RUST_UNIX_FILE_EXT=${unixFileExt} \
-      MEMCHR_SEARCH=${memchrSearch} \
+      RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUSTIX_FORWARD=${nativeForward} \
       VERUS_USE_RUSTUP=0 \
       ${verus}/verus --cfg pinned_archive --cfg pinned_elf --crate-type lib --edition 2024 --no-cheating proof/lib.rs
     touch "$out"

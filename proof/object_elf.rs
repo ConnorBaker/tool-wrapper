@@ -793,7 +793,8 @@ fn native_cache_step_retains_the_first_allocation() {
             hit = Some(bytes.as_ptr());
             Ok(bytes)
         },
-    );
+    )
+    .map(super::super::metadata_cache::Slice::bytes);
     assert_eq!(called, cold);
     match hit {
         Some(ptr) => {

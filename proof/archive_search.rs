@@ -1,11 +1,18 @@
 //! First match in the locked memchr forward byte searches.
 
+use vstd::arithmetic::div_mod::lemma_mod_multiples_vanish;
 use vstd::bytes::{
     lemma_auto_spec_u64_to_from_le_bytes, spec_u64_to_le_bytes as bytes, spec_u64_to_le_bytes_open,
     spec_u64_to_le_bytes_to_open, u64_from_le_bytes,
 };
 use vstd::prelude::*;
 use vstd::slice::slice_subrange;
+
+#[path = "archive_neon.rs"]
+mod neon;
+
+#[path = "archive_x86.rs"]
+mod dense;
 
 verus! {
 
@@ -42,9 +49,10 @@ trait Mask: Copy {
 
 trait Vector: Copy {
     type Mask: Mask;
+    spec fn width() -> usize;
     spec fn lanes(self) -> Seq<u8>;
     fn load(s:&[u8], at:usize, width:usize, low:usize, aligned:bool) -> (r:Self)
-        requires at as int + width <= s.len(),
+        requires width == Self::width(), width <= 32, at as int + width <= s.len(),
             aligned ==> width > 0 && (at as int + low) % (width as int) == 0,
         ensures r.lanes() == s@.subrange(at as int,at+width);
     fn cmpeq(self, needle:u8) -> (r:Self)
@@ -95,14 +103,14 @@ proof fn pair_defines_hit(lanes:Seq<u8>, s:Seq<u8>, lo:int, width:int, a:u8, b:u
 }
 
 fn chunk<V:Vector>(s:&[u8], cur:usize, width:usize, n1:u8, n2:u8) -> (r:Option<usize>)
-    requires cur as int + width <= s.len(),
+    requires width == V::width(), width <= 32, cur as int + width <= s.len(),
     ensures first(s@,cur as int,cur+width,n1,n2,r),
 {
     include!(concat!(env!("MEMCHR_SEARCH"),"/two_chunk.rs"))
 }
 
 fn pair<V:Vector>(s:&[u8], cur:usize, width:usize, low:usize, n1:u8, n2:u8) -> (r:Option<usize>)
-    requires width == 16 || width == 32, cur as int + 2*width <= s.len(),
+    requires width == V::width(), width == 16 || width == 32, cur as int + 2*width <= s.len(),
         (cur as int + low) % (width as int) == 0,
     ensures first(s@,cur as int,cur+2*width,n1,n2,r),
 {
@@ -113,7 +121,7 @@ fn pair<V:Vector>(s:&[u8], cur:usize, width:usize, low:usize, n1:u8, n2:u8) -> (
 // low is the original slice address modulo the vector width. The source's
 // pointer operations are represented by offsets into the original slice.
 fn two_vectors<V:Vector>(s:&[u8], low:usize, width:usize, n1:u8, n2:u8) -> (r:Option<usize>)
-    requires width == 16 || width == 32, low < width <= s.len(),
+    requires width == V::width(), width == 16 || width == 32, low < width <= s.len(),
     ensures first(s@,0,s.len() as int,n1,n2,r),
 {
     let end = s.len();
@@ -124,17 +132,19 @@ fn two_vectors<V:Vector>(s:&[u8], low:usize, width:usize, n1:u8, n2:u8) -> (r:Op
     proof { assert(clear(s@,0,cur as int,n1,n2)); }
     if include!(concat!(env!("MEMCHR_SEARCH"),"/two_unroll.rs")) {
         while include!(concat!(env!("MEMCHR_SEARCH"),"/two_has_pair.rs"))
-            invariant cur <= end, end == s.len(), width == 16 || width == 32,
+            invariant cur <= end, end == s.len(), width == V::width(), width == 16 || width == 32,
                 low < width, clear(s@,0,cur as int,n1,n2),
                 (low as int + cur) % (width as int) == 0, end >= 2 * width,
             decreases end-cur,
         {
             if let Some(r) = pair::<V>(s,cur,width,low,n1,n2) { return Some(r); }
+            let ghost before = cur;
             include!(concat!(env!("MEMCHR_SEARCH"),"/two_step.rs"));
+            proof { lemma_mod_multiples_vanish(2,low as int+before,width as int); }
         }
     }
     while include!(concat!(env!("MEMCHR_SEARCH"),"/two_has_vector.rs"))
-        invariant cur <= end, end == s.len(), width == 16 || width == 32,
+        invariant cur <= end, end == s.len(), width == V::width(), width == 16 || width == 32,
             low < width, width <= end, clear(s@,0,cur as int,n1,n2),
         decreases end-cur,
     {
@@ -183,7 +193,7 @@ pub(super) proof fn domain_result(s:Seq<u8>, n1:u8, n2:u8, r:Option<usize>)
 }
 
 fn two<V:Vector>(s:&[u8], low:usize, width:usize, n1:u8, n2:u8) -> (r:Option<usize>)
-    requires width == 16 || width == 32, low < width,
+    requires width == V::width(), width == 16 || width == 32, low < width,
     ensures ({ let n = super::first2(s@,n1,n2);
         r == if n < s.len() { Some(n as usize) } else { None } }),
 {
@@ -214,14 +224,14 @@ proof fn four_defines_hit(lanes:Seq<u8>, s:Seq<u8>, lo:int, width:int, n:u8)
 }
 
 fn one_chunk<V:Vector>(s:&[u8], cur:usize, width:usize, n1:u8) -> (r:Option<usize>)
-    requires cur as int + width <= s.len(),
+    requires width == V::width(), width <= 32, cur as int + width <= s.len(),
     ensures first(s@,cur as int,cur+width,n1,n1,r),
 {
     include!(concat!(env!("MEMCHR_SEARCH"),"/one_chunk.rs"))
 }
 
 fn one_four<V:Vector>(s:&[u8], cur:usize, width:usize, low:usize, n1:u8) -> (r:Option<usize>)
-    requires width == 16 || width == 32, cur as int + 4*width <= s.len(),
+    requires width == V::width(), width == 16 || width == 32, cur as int + 4*width <= s.len(),
         (cur as int + low) % (width as int) == 0,
     ensures first(s@,cur as int,cur+4*width,n1,n1,r),
 {
@@ -231,7 +241,7 @@ fn one_four<V:Vector>(s:&[u8], cur:usize, width:usize, low:usize, n1:u8) -> (r:O
 
 // low is the original slice address modulo the vector width.
 fn one_vectors<V:Vector>(s:&[u8], low:usize, width:usize, n1:u8) -> (r:Option<usize>)
-    requires width == 16 || width == 32, low < width <= s.len(),
+    requires width == V::width(), width == 16 || width == 32, low < width <= s.len(),
     ensures first(s@,0,s.len() as int,n1,n1,r),
 {
     let end = s.len();
@@ -240,17 +250,19 @@ fn one_vectors<V:Vector>(s:&[u8], low:usize, width:usize, n1:u8) -> (r:Option<us
     proof { assert(clear(s@,0,cur as int,n1,n1)); }
     if include!(concat!(env!("MEMCHR_SEARCH"),"/one_unroll.rs")) {
         while include!(concat!(env!("MEMCHR_SEARCH"),"/one_has_four.rs"))
-            invariant cur <= end, end == s.len(), width == 16 || width == 32,
+            invariant cur <= end, end == s.len(), width == V::width(), width == 16 || width == 32,
                 low < width, clear(s@,0,cur as int,n1,n1),
                 (low as int + cur) % (width as int) == 0, end >= 4 * width,
             decreases end-cur,
         {
             if let Some(r) = one_four::<V>(s,cur,width,low,n1) { return Some(r); }
+            let ghost before = cur;
             include!(concat!(env!("MEMCHR_SEARCH"),"/one_step.rs"));
+            proof { lemma_mod_multiples_vanish(4,low as int+before,width as int); }
         }
     }
     while include!(concat!(env!("MEMCHR_SEARCH"),"/one_has_vector.rs"))
-        invariant cur <= end, end == s.len(), width == 16 || width == 32,
+        invariant cur <= end, end == s.len(), width == V::width(), width == 16 || width == 32,
             low < width, width <= end, clear(s@,0,cur as int,n1,n1),
         decreases end-cur,
     {
@@ -260,14 +272,14 @@ fn one_vectors<V:Vector>(s:&[u8], low:usize, width:usize, n1:u8) -> (r:Option<us
 }
 
 fn neon_one_vectors<V:Vector>(s:&[u8], low:usize, needle:u8) -> (r:Option<usize>)
-    requires low < 16 <= s.len(),
+    requires V::width() == 16, low < 16 <= s.len(),
     ensures first(s@,0,s.len() as int,needle,needle,r),
 {
     include!(concat!(env!("MEMCHR_SEARCH"),"/neon_one_vectors.rs"))
 }
 
 fn neon_one<V:Vector>(s:&[u8], low:usize, needle:u8) -> (r:Option<usize>)
-    requires low < 16,
+    requires V::width() == 16, low < 16,
     ensures first(s@,0,s.len() as int,needle,needle,r),
 {
     include!(concat!(env!("MEMCHR_SEARCH"),"/neon_one.rs"))
@@ -425,7 +437,7 @@ pub(super) fn portable_one(s:&[u8], low:usize, n1:u8) -> (r:Option<usize>)
 
 
 fn aarch64_one<V:Vector>(s:&[u8], low:usize, neon:bool, needle:u8) -> (r:Option<usize>)
-    requires low < if neon { 16 } else { WIDTH },
+    requires V::width() == 16, low < if neon { 16 } else { WIDTH },
     ensures first(s@,0,s.len() as int,needle,needle,r),
 {
     include!(concat!(env!("MEMCHR_SEARCH"),"/aarch64_one.rs"))
@@ -433,42 +445,42 @@ fn aarch64_one<V:Vector>(s:&[u8], low:usize, neon:bool, needle:u8) -> (r:Option<
 
 
 fn neon_two<V:Vector>(s:&[u8], low:usize, n1:u8, n2:u8) -> (r:Option<usize>)
-    requires low < 16,
+    requires V::width() == 16, low < 16,
     ensures first(s@,0,s.len() as int,n1,n2,r),
 {
     include!(concat!(env!("MEMCHR_SEARCH"),"/neon_two.rs"))
 }
 
 fn aarch64_two<V:Vector>(s:&[u8], low:usize, neon:bool, n1:u8, n2:u8) -> (r:Option<usize>)
-    requires low < if neon { 16 } else { WIDTH },
+    requires V::width() == 16, low < if neon { 16 } else { WIDTH },
     ensures first(s@,0,s.len() as int,n1,n2,r),
 {
     include!(concat!(env!("MEMCHR_SEARCH"),"/aarch64_two.rs"))
 }
 
 fn sse2_one<V:Vector>(s:&[u8], low:usize, n1:u8) -> (r:Option<usize>)
-    requires low < 16,
+    requires V::width() == 16, low < 16,
     ensures first(s@,0,s.len() as int,n1,n1,r),
 {
     include!(concat!(env!("MEMCHR_SEARCH"),"/sse2_one.rs"))
 }
 
 fn sse2_two<V:Vector>(s:&[u8], low:usize, n1:u8, n2:u8) -> (r:Option<usize>)
-    requires low < 16,
+    requires V::width() == 16, low < 16,
     ensures first(s@,0,s.len() as int,n1,n2,r),
 {
     include!(concat!(env!("MEMCHR_SEARCH"),"/sse2_two.rs"))
 }
 
 fn avx2_one<S:Vector,A:Vector>(s:&[u8], low:usize, n1:u8) -> (r:Option<usize>)
-    requires low < 32,
+    requires S::width() == 16, A::width() == 32, low < 32,
     ensures first(s@,0,s.len() as int,n1,n1,r),
 {
     include!(concat!(env!("MEMCHR_SEARCH"),"/avx2_one.rs"))
 }
 
 fn avx2_two<S:Vector,A:Vector>(s:&[u8], low:usize, n1:u8, n2:u8) -> (r:Option<usize>)
-    requires low < 32,
+    requires S::width() == 16, A::width() == 32, low < 32,
     ensures first(s@,0,s.len() as int,n1,n2,r),
 {
     include!(concat!(env!("MEMCHR_SEARCH"),"/avx2_two.rs"))
@@ -490,31 +502,68 @@ fn x86_detect(sse2:bool, avx2:bool) -> (r:X86)
     include!(concat!(env!("MEMCHR_SEARCH"),"/x86_detect.rs"))
 }
 
-// The cell contains the initial detector, or a selected function identity.
-// A concurrent detector with the same availability observations can publish
-// only the same identity. Atomic pointer representation is a native boundary.
-spec fn cached_for(target:X86, sse2:bool, avx2:bool) -> bool {
-    match target {
-        X86::Detect => true,
-        X86::Avx2 => sse2 && avx2,
-        X86::Sse2 => sse2 && !avx2,
-        X86::Portable => !sse2,
-    }
+
+spec fn selected(sse2:bool, avx2:bool) -> X86 {
+    if !sse2 { X86::Portable } else if avx2 { X86::Avx2 } else { X86::Sse2 }
 }
 
-fn x86_resolve(cached:X86, sse2:bool, compiled_avx2:bool, std:bool, reported_avx2:bool) -> (r:X86)
-    requires cached_for(cached,sse2,sse2 && (compiled_avx2 || std && reported_avx2)),
-    ensures !(r is Detect), cached_for(r,sse2,sse2 && (compiled_avx2 || std && reported_avx2)),
-        !(cached is Detect) ==> r == cached,
+// The history records the values of a single static cell. An atomic load
+// can observe any publication in that history, including the detector.
+trait DispatchCache: Sized {
+    spec fn history(&self) -> Seq<*mut ()>;
+    spec fn symbol(value:*mut ()) -> Option<X86>;
+
+    fn erase(target:X86) -> (r:*mut ())
+        ensures Self::symbol(r) == Some(target);
+
+    fn restore(value:*mut ()) -> (r:X86)
+        requires Self::symbol(value).is_some(),
+        ensures Self::symbol(value) == Some(r);
+
+    fn new(value:*mut ()) -> (r:Self)
+        ensures r.history() == seq![value];
+
+    fn load(&self) -> (r:*mut ())
+        ensures self.history().contains(r);
+
+    fn store(&mut self, value:*mut ())
+        ensures final(self).history() == old(self).history().push(value);
+}
+
+spec fn dispatch_cache<C:DispatchCache>(cache:&C, chosen:X86) -> bool {
+    let h = cache.history();
+    h.len() > 0 && C::symbol(h[0]) == Some(X86::Detect)
+        && forall|i:int| 0 < i < h.len() ==> C::symbol(#[trigger] h[i]) == Some(chosen)
+}
+
+fn x86_initialize<C:DispatchCache>() -> (r:C)
+    ensures forall|chosen:X86| dispatch_cache(&r,chosen),
 {
-    match cached {
-        X86::Detect => { let avx2 = avx2_available(sse2,compiled_avx2,std,reported_avx2); x86_detect(sse2,avx2) },
-        chosen => chosen,
-    }
+    include!(concat!(env!("MEMCHR_SEARCH"),"/x86_cache_init.rs"))
+}
+
+// A detector can publish to any intervening history that still satisfies
+// the cache contract. Its original load does not constrain the store.
+fn x86_publish<C:DispatchCache>(cache:&mut C, sse2:bool, avx2:bool) -> (r:X86)
+    requires dispatch_cache(old(cache),selected(sse2,avx2)),
+    ensures r == selected(sse2,avx2), dispatch_cache(final(cache),r),
+        final(cache).history().drop_last() == old(cache).history(),
+        final(cache).history().len() == old(cache).history().len() + 1,
+{
+    let fun = x86_detect(sse2,avx2);
+    include!(concat!(env!("MEMCHR_SEARCH"),"/x86_cache_store.rs"));
+    fun
+}
+
+fn x86_observe<C:DispatchCache>(cache:&C, Ghost(chosen):Ghost<X86>) -> (r:X86)
+    requires dispatch_cache(cache,chosen),
+    ensures r == X86::Detect || r == chosen,
+{
+    include!(concat!(env!("MEMCHR_SEARCH"),"/x86_cache_load.rs"))
 }
 
 fn x86_one<S:Vector,A:Vector>(s:&[u8], low:usize, chosen:X86, n1:u8) -> (r:Option<usize>)
-    requires low < 32, !(chosen is Detect),
+    requires S::width() == 16, A::width() == 32, low < 32, !(chosen is Detect),
     ensures first(s@,0,s.len() as int,n1,n1,r),
 {
     match chosen {
@@ -526,7 +575,7 @@ fn x86_one<S:Vector,A:Vector>(s:&[u8], low:usize, chosen:X86, n1:u8) -> (r:Optio
 }
 
 fn x86_two<S:Vector,A:Vector>(s:&[u8], low:usize, chosen:X86, n1:u8, n2:u8) -> (r:Option<usize>)
-    requires low < 32, !(chosen is Detect),
+    requires S::width() == 16, A::width() == 32, low < 32, !(chosen is Detect),
     ensures first(s@,0,s.len() as int,n1,n2,r),
 {
     match chosen {
@@ -538,20 +587,43 @@ fn x86_two<S:Vector,A:Vector>(s:&[u8], low:usize, chosen:X86, n1:u8, n2:u8) -> (
 }
 
 
-fn x86_forward<S:Vector,A:Vector>(
-    s:&[u8], low:usize, cached:X86, sse2:bool, compiled_avx2:bool, std:bool, reported_avx2:bool,
+
+fn x86_forward<C:DispatchCache,S:dense::Instructions<16>,A:dense::Instructions<32>>(
+    cache:&mut C, s:&[u8], low:usize, sse2:bool, compiled_avx2:bool, std:bool, reported_avx2:bool,
     n1:u8, n2:Option<u8>,
-) -> (r:(X86,Option<usize>))
-    requires low < 32, cached_for(cached,sse2,sse2 && (compiled_avx2 || std && reported_avx2)),
-    ensures !(r.0 is Detect), cached_for(r.0,sse2,sse2 && (compiled_avx2 || std && reported_avx2)),
-        first(s@,0,s.len() as int,n1,n2.unwrap_or(n1),r.1),
+) -> (r:Option<usize>)
+    requires low < 32,
+        dispatch_cache(old(cache),selected(sse2, sse2 && (compiled_avx2 || std && reported_avx2))),
+    ensures dispatch_cache(final(cache),selected(sse2, sse2 && (compiled_avx2 || std && reported_avx2))),
+        first(s@,0,s.len() as int,n1,n2.unwrap_or(n1),r),
 {
-    let chosen = x86_resolve(cached,sse2,compiled_avx2,std,reported_avx2);
-    let result = match n2 {
-        Some(n2) => x86_two::<S,A>(s,low,chosen,n1,n2),
-        None => x86_one::<S,A>(s,low,chosen,n1),
+    let ghost chosen = selected(sse2, sse2 && (compiled_avx2 || std && reported_avx2));
+    let seen = x86_observe(cache,Ghost(chosen));
+    let target = match seen {
+        X86::Detect => {
+            let avx2 = avx2_available(sse2,compiled_avx2,std,reported_avx2);
+            x86_publish(cache,sse2,avx2)
+        },
+        chosen => chosen,
     };
-    (chosen,result)
+    match n2 {
+        Some(n2) => x86_two::<dense::Dense<S,16>,dense::Dense<A,32>>(s,low,target,n1,n2),
+        None => x86_one::<dense::Dense<S,16>,dense::Dense<A,32>>(s,low,target,n1),
+    }
+}
+
+fn native_aarch64_one<I:neon::Instructions>(s:&[u8], low:usize, enabled:bool, n1:u8) -> (r:Option<usize>)
+    requires low < if enabled { 16 } else { WIDTH },
+    ensures first(s@,0,s.len() as int,n1,n1,r),
+{
+    aarch64_one::<neon::Neon<I>>(s,low,enabled,n1)
+}
+
+fn native_aarch64_two<I:neon::Instructions>(s:&[u8], low:usize, enabled:bool, n1:u8, n2:u8) -> (r:Option<usize>)
+    requires low < if enabled { 16 } else { WIDTH },
+    ensures first(s@,0,s.len() as int,n1,n2,r),
+{
+    aarch64_two::<neon::Neon<I>>(s,low,enabled,n1,n2)
 }
 
 }

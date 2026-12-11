@@ -1,7 +1,6 @@
 //! Physical layout of a regular or GNU thin archive member.
 
 use super::header::{self, MemberHeader, Raw};
-use super::layout;
 use std::ops::ControlFlow;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -80,16 +79,13 @@ pub(crate) fn decode_at(raw: &Raw, offset: u64, limit: u64, thin: bool) -> Optio
 }
 
 // Keep positioned read failures in the caller's effect contract. Validate the
-// request before the read. The optional proof observes its reply before ?
-// propagates an error.
+// request before the read and propagate its error unchanged.
 macro_rules! read_member {
-    ($io:ident.$read:ident, $at:ident, $limit:ident, $thin:expr $(, $reply:ident => $after:block)?) => {{
+    ($io:ident.$read:ident, $at:ident, $limit:ident, $thin:expr) => {{
         if $limit - $at < header::LENGTH as u64 {
             Err($io.malformed())
         } else {
-            let response = $io.$read($at);
-            $(proof! { let $reply = response; $after })?
-            let raw = response?;
+            let raw = $io.$read($at)?;
             match layout::decode_at(&raw, $at, $limit, $thin) {
                 Some((member, next)) => Ok((raw, member, next)),
                 None => Err($io.malformed()),
@@ -144,15 +140,16 @@ verus! {
         Read(u64),
         Visit(Raw,u64),
         End(Result<ControlFlow<()>,E>),
+        Malformed,
     }
 
-    spec fn at<E>(offset:u64, limit:u64, invalid:E) -> Cursor<E> {
+    spec fn at<E>(offset:u64, limit:u64) -> Cursor<E> {
         if offset == limit { Cursor::End(Ok(ControlFlow::Continue(()))) }
-        else if !wants_header(offset,limit) { Cursor::End(Err(invalid)) }
+        else if !wants_header(offset,limit) { Cursor::Malformed }
         else { Cursor::Read(offset) }
     }
 
-    spec fn advance<E>(cursor:Cursor<E>, event:HeaderEvent<E>, limit:u64, thin:bool, invalid:E)
+    spec fn advance<E>(cursor:Cursor<E>, event:HeaderEvent<E>, limit:u64, thin:bool)
         -> Option<Cursor<E>>
     {
         match (cursor,event) {
@@ -160,82 +157,191 @@ verus! {
                 Err(error) => Cursor::End(Err(error)),
                 Ok(bytes) => match decoded_at(bytes@,offset,limit,thin) {
                     Some((_,next)) => Cursor::Visit(bytes,next),
-                    None => Cursor::End(Err(invalid)),
+                    None => Cursor::Malformed,
                 },
             }),
             (Cursor::Visit(bytes,next),HeaderEvent::Visit(delivered,reply)) if bytes == delivered => Some(match reply {
-                Ok(ControlFlow::Continue(())) => at(next,limit,invalid),
+                Ok(ControlFlow::Continue(())) => at(next,limit),
                 _ => Cursor::End(reply),
             }),
             _ => None,
         }
     }
 
-    pub(super) closed spec fn cursor<E>(events:Seq<HeaderEvent<E>>, first:u64, limit:u64, thin:bool, invalid:E)
+    pub(super) closed spec fn cursor<E>(events:Seq<HeaderEvent<E>>, first:u64, limit:u64, thin:bool)
         -> Option<Cursor<E>>
     {
-        events.fold_left(Some(at(first,limit,invalid)), |previous:Option<Cursor<E>>, event:HeaderEvent<E>|
-            match previous { Some(state) => advance(state,event,limit,thin,invalid), None => None })
+        events.fold_left(Some(at(first,limit)), |previous:Option<Cursor<E>>, event:HeaderEvent<E>|
+            match previous { Some(state) => advance(state,event,limit,thin), None => None })
     }
 
-    proof fn emitted<E>(events:Seq<HeaderEvent<E>>, event:HeaderEvent<E>, first:u64, limit:u64, thin:bool, invalid:E)
-        ensures cursor(events.push(event),first,limit,thin,invalid)
-            == match cursor(events,first,limit,thin,invalid) {
-                Some(state) => advance(state,event,limit,thin,invalid),
+    proof fn emitted<E>(events:Seq<HeaderEvent<E>>, event:HeaderEvent<E>, first:u64, limit:u64, thin:bool)
+        ensures cursor(events.push(event),first,limit,thin)
+            == match cursor(events,first,limit,thin) {
+                Some(state) => advance(state,event,limit,thin),
                 None => None,
             },
     {
         assert(events.push(event).drop_last() =~= events);
     }
-}
-
-proof_trait! {
-    trait HeaderIo {
-        spec {
-            spec fn events(&self) -> Seq<HeaderEvent<Self::Error>>;
-            spec fn invalid(&self) -> Self::Error;
-        }
-        type Error;
-
-        fn read(&mut self, offset:u64) -> (result: Result<Raw,Self::Error>) {
-            ensures final(self).invalid() == old(self).invalid(),
-                final(self).events() == old(self).events().push(HeaderEvent::Read(offset,result)),
-        }
-        fn visit(&mut self, h: &MemberHeader<'_>, member: Member) -> (result: Result<ControlFlow<()>,Self::Error>) {
-            ensures final(self).invalid() == old(self).invalid(),
-                final(self).events() == old(self).events().push(HeaderEvent::Visit(*h.fields,result)),
-        }
-        fn malformed(&self) -> (error:Self::Error) {
-            ensures error == self.invalid(),
+    // A successful positioned read returns exactly the bytes left by the caller.
+    // On error the caller still observes its own state change and retains its error.
+    #[verifier::prophetic]
+    pub(super) open spec fn read_call<E, R: FnMut(u64, &mut [u8]) -> Result<(), E>>(
+        before:R, after:R, offset:u64, result:Result<Raw,E>,
+    ) -> bool {
+        exists|cb:&mut R, buf:&mut [u8], reply:Result<(),E>|
+            #[trigger] cb.ensures((offset,buf),reply) && *cb == before && *final(cb) == after
+            && buf@ == Seq::<u8>::new(header::LENGTH as nat,|_| 0u8)
+            && match (reply,result) {
+                (Ok(()),Ok(raw)) => final(buf)@ == raw@,
+                (Err(e),Err(returned)) => returned == e,
+                _ => false,
+            }
+    }
+    #[verifier::prophetic]
+    pub(super) open spec fn visit_call<E,F:FnMut(&MemberHeader<'_>)->Result<ControlFlow<()>,E>>(
+        before:F, after:F, raw:Raw, result:Result<ControlFlow<()>,E>,
+    ) -> bool {
+        exists|cb:&mut F,h:&MemberHeader<'_>| #[trigger] cb.ensures((h,),result)
+            && *cb == before && *final(cb) == after && *h.fields == raw
+    }
+    // Each event is witnessed by a call of the matching closure. The other
+    // closure keeps its state across that call, including the final one.
+    #[verifier::prophetic]
+    pub(super) open spec fn calls<E,R:FnMut(u64,&mut [u8])->Result<(),E>,
+        F:FnMut(&MemberHeader<'_>)->Result<ControlFlow<()>,E>>(
+        initial_r:R, initial_f:F, r:R, f:F, events:Seq<HeaderEvent<E>>,
+    ) -> bool
+        decreases events.len(),
+    {
+        if events.len()==0 { initial_r == r && initial_f == f } else {
+            match events.last() {
+                HeaderEvent::Read(at,result) => exists|prior:R|
+                    #[trigger] read_call(prior,r,at,result) && calls(initial_r,initial_f,prior,f,events.drop_last()),
+                HeaderEvent::Visit(raw,result) => exists|prior:F|
+                    #[trigger] visit_call(prior,f,raw,result) && calls(initial_r,initial_f,r,prior,events.drop_last()),
+            }
         }
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires first <= limit, old(io).events().len() == 0,
-    ensures cursor(final(io).events(),first,limit,thin,old(io).invalid()) == Some(Cursor::End(result)),
+// Each invocation consumes one reborrow of the caller’s stateful closure.
+#[cfg_attr(verus_keep_ghost, verus_spec(reply =>
+    requires forall|buf:&mut [u8]| #[trigger] read.requires((at,buf)),
+    ensures exists|buf:&mut [u8]| #[trigger] read.ensures((at,buf),reply)
+        && buf@ == old(buffer)@ && final(buf)@ == final(buffer)@,
 ))]
-pub(super) fn visit_headers<H: HeaderIo>(
-    io: &mut H,
+fn fill_buffer<E, R: FnOnce(u64, &mut [u8]) -> Result<(), E>>(
+    read: R,
+    at: u64,
+    buffer: &mut [u8],
+) -> Result<(), E> {
+    read(at, buffer)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(reply =>
+    requires visit.requires((h,)),
+    ensures visit.ensures((h,),reply),
+))]
+fn visit_header<E, F: FnOnce(&MemberHeader<'_>) -> Result<ControlFlow<()>, E>>(
+    visit: F,
+    h: &MemberHeader<'_>,
+) -> Result<ControlFlow<()>, E> {
+    visit(h)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires forall|cb:&mut R, buf:&mut [u8]| #[trigger] cb.requires((offset,buf)),
+    ensures read_call(*old(read),*final(read),offset,result),
+))]
+pub(super) fn read_header<E, R: FnMut(u64, &mut [u8]) -> Result<(), E>>(
+    read: &mut R,
+    offset: u64,
+) -> Result<Raw, E> {
+    let mut raw = [0; header::LENGTH];
+    let buffer: &mut [u8] = &mut raw;
+    proof_decl! { let ghost before = *read; }
+    proof! { assert(buffer@ =~= Seq::<u8>::new(header::LENGTH as nat,|_| 0u8)); }
+    let actual = &mut *read;
+    let reply = fill_buffer(actual, offset, buffer);
+    proof_decl! { let ghost destination=buffer@; }
+    let r = match reply {
+        Ok(()) => Ok(raw),
+        Err(e) => Err(e),
+    };
+    proof! {
+        let (cb,buf) = choose|cb:&mut R, buf:&mut [u8]| #[trigger] cb.ensures((offset,buf),reply)
+            && *cb == before && *final(cb) == *read && buf@ == Seq::<u8>::new(header::LENGTH as nat,|_| 0u8) && final(buf)@ == destination;
+        assert(r matches Ok(bytes) ==> bytes@ == destination);
+        assert(read_call(before,*read,offset,r));
+    }
+    r
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires first <= limit, malformed.requires(()),
+        forall|cb:&mut R, at:u64, buf:&mut [u8]| #[trigger] cb.requires((at,buf)),
+        forall|cb:&mut F, arg:&MemberHeader| #[trigger] cb.requires((arg,)),
+    ensures exists|events:Seq<HeaderEvent<E>>| #[trigger] calls(*old(read),*old(visit),*final(read),*final(visit),events)
+        && match cursor(events,first,limit,thin) {
+            Some(Cursor::End(reply)) => result == reply,
+            Some(Cursor::Malformed) => result matches Err(e) && malformed.ensures((),e),
+            _ => false,
+        },
+))]
+pub(super) fn visit_headers<E, R, F, M>(
+    read: &mut R,
+    visit: &mut F,
     first: u64,
     limit: u64,
     thin: bool,
-) -> Result<ControlFlow<()>, H::Error> {
+    malformed: M,
+) -> Result<ControlFlow<()>, E>
+where
+    R: FnMut(u64, &mut [u8]) -> Result<(), E>,
+    F: FnMut(&MemberHeader<'_>) -> Result<ControlFlow<()>, E>,
+    M: Fn() -> E,
+{
     let mut offset = first;
-    proof_decl! { let ghost invalid = io.invalid(); }
+    proof_decl! { let ghost mut events=Seq::<HeaderEvent<E>>::empty(); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant offset <= limit, io.invalid() == invalid, invalid == old(io).invalid(),
-            cursor(io.events(),first,limit,thin,invalid) == Some(at(offset,limit,invalid)),
+        invariant offset <= limit, calls(*old(read),*old(visit),*read,*visit,events),
+            cursor(events,first,limit,thin) == Some(at(offset,limit)),
+            forall|cb:&mut R, at:u64, buf:&mut [u8]| #[trigger] cb.requires((at,buf)),
+            forall|cb:&mut F, arg:&MemberHeader| #[trigger] cb.requires((arg,)), malformed.requires(()),
         decreases limit-offset,
     ))]
     while offset < limit {
-        proof_decl! { let ghost before = io.events(); }
-        let (fields, member, next) = read_member!(io.read, offset, limit, thin, reply => {
-            emitted(before,HeaderEvent::Read(offset,reply),first,limit,thin,invalid);
-        })?;
-        proof_decl! { let ghost read = io.events(); }
-        let reply = io.visit(&MemberHeader { fields: &fields }, member);
-        proof! { emitted(read,HeaderEvent::Visit(fields,reply),first,limit,thin,invalid); }
+        if limit - offset < header::LENGTH as u64 {
+            return Err(malformed());
+        }
+        proof_decl! { let ghost prior_read = *read; }
+        let response = read_header(read, offset);
+        proof! {
+            let event=HeaderEvent::Read(offset,response);
+            assert(read_call(prior_read,*read,offset,response));
+            emitted(events,event,first,limit,thin);
+            assert(events.push(event).drop_last() =~= events);
+            assert(calls(*old(read),*old(visit),*read,*visit,events.push(event)));
+            events=events.push(event);
+        }
+        let raw = response?;
+        let Some((_, next)) = decode_at(&raw, offset, limit, thin) else {
+            return Err(malformed());
+        };
+        let h = MemberHeader { fields: &raw };
+        proof_decl! { let ghost prior_visit = *visit; }
+        let actual = &mut *visit;
+        let reply = visit_header(actual, &h);
+        proof! {
+            let event=HeaderEvent::Visit(raw,reply);
+            assert(visit_call(prior_visit,*visit,raw,reply));
+            emitted(events,event,first,limit,thin);
+            assert(events.push(event).drop_last() =~= events);
+            assert(calls(*old(read),*old(visit),*read,*visit,events.push(event)));
+            events=events.push(event);
+        }
         match reply {
             Ok(ControlFlow::Continue(())) => offset = next,
             terminal => return terminal,

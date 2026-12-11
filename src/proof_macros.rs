@@ -56,9 +56,9 @@ macro_rules! observed_trait {
         $(fn $fn:ident($($arg:ident: $pass:ident $ty:ty),*) -> $reply:ty => $variant:ident;)*
     }) => {
         verus! {
-            pub(super) enum $event <$($parameter),+> { $($variant($($ty,)* $reply)),* }
+            pub(super) enum $event <$($parameter),+> { $($variant($(observed_trait!(@trace $pass $ty),)* $reply)),* }
             impl <$($parameter),+> $event <$($parameter),+> {
-                $(pub(super) open spec fn $fn(self) -> Option<($($ty,)* $reply,)> {
+                $(pub(super) open spec fn $fn(self) -> Option<($(observed_trait!(@trace $pass $ty),)* $reply,)> {
                     match self {
                         Self::$variant($($arg,)* reply) => Some(($($arg,)* reply,)),
                         _ => None,
@@ -76,8 +76,12 @@ macro_rules! observed_trait {
             }
         }
     };
+    (@trace bytes $ty:ty) => { ::vstd::seq::Seq<u8> };
+    (@trace $pass:ident $ty:ty) => { $ty };
+    (@type bytes $ty:ty) => { &$ty };
     (@type borrowed $ty:ty) => { &$ty };
     (@type owned $ty:ty) => { $ty };
+    (@value bytes $arg:ident) => { $arg.view() };
     (@value borrowed $arg:ident) => { *$arg };
     (@value owned $arg:ident) => { $arg };
 }

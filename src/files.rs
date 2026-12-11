@@ -16,7 +16,7 @@ mod response_owners;
 #[path = "../proof/response_storage.rs"]
 mod response_storage;
 use crate::read_budget;
-pub(crate) mod staged;
+use crate::staged;
 
 use crate::artifact::Artifact;
 use crate::file_identity::{Entry, FileIdentity, Version, same_identity};
@@ -61,8 +61,7 @@ pub fn anonymous_file(name: &CStr) -> io::Result<File> {
 
 /// Owns anonymous files named in arguments. Commands prepared by
 /// `Tool::command` inherit them and keep their descriptor paths valid.
-#[derive(Default)]
-pub struct InputFiles(Vec<Arc<File>>);
+pub type InputFiles = staged::Owners<Arc<File>>;
 
 impl InputFiles {
     /// Store the contents and return the inherited file's path as argument bytes.
@@ -80,7 +79,7 @@ impl InputFiles {
         accepts: impl Fn(&Vec<u8>) -> bool,
         encode: impl FnOnce(&[Vec<u8>]) -> Vec<u8>,
     ) -> io::Result<Option<Vec<u8>>> {
-        staged::encode_store(&LinuxDescriptors, &mut self.0, name, words, accepts, encode)
+        staged::encode_store(&LinuxDescriptors, self, name, words, accepts, encode)
     }
 
     /// Reserve a path now and fill it through the returned handle before launch.
@@ -116,14 +115,6 @@ impl InputFiles {
     #[cfg(test)]
     pub(crate) const fn len(&self) -> usize {
         self.0.len()
-    }
-
-    pub(crate) fn finish_group<R, E>(
-        &mut self,
-        staged: &mut Self,
-        decision: Result<std::ops::ControlFlow<(), Option<R>>, E>,
-    ) -> Result<std::ops::ControlFlow<(), Option<R>>, E> {
-        staged::finish_group(&mut self.0, &mut staged.0, decision)
     }
 
     pub(crate) fn attach(&self, command: &mut Command) {

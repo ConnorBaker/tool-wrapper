@@ -22,9 +22,11 @@ installAdjacentWrapper() {
     fi
 
     # Keep the original public until the two final names can switch together.
-    if ! sync -- "${directory:-/}" || ! mv -T --exchange --no-copy -- "$vendor" "$program"; then
+    if ! sync -- "${directory:-/}"; then
         rm -f -- "$vendor" || :
         return 1
     fi
+    # A lost exchange reply can leave the original at the hidden name.
+    mv -T --exchange --no-copy -- "$vendor" "$program" || return 1
     sync -- "${directory:-/}"
 }

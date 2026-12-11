@@ -79,13 +79,12 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
         mut visit: impl FnMut(&MemberHeader<'_>) -> io::Result<ControlFlow<()>>,
     ) -> io::Result<ControlFlow<()>> {
         layout::visit_headers(
-            &mut HeaderReader {
-                read: &mut self.read,
-                visit: &mut visit,
-            },
+            &mut self.read,
+            &mut visit,
             MAGIC_SIZE,
             self.size,
             self.thin,
+            malformed,
         )
     }
 
@@ -156,7 +155,7 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
     }
 
     fn read_header(&mut self, offset: u64) -> io::Result<header::Raw> {
-        read_header(&mut self.read, offset)
+        layout::read_header(&mut self.read, offset)
     }
 
     fn reserve(&self, headers: &mut Vec<index::Indexed>) -> io::Result<()> {
@@ -222,44 +221,6 @@ impl<'a> ReadRef<'a> for Snapshot<'a> {
     }
 }
 
-fn read_header(
-    read: &mut impl FnMut(u64, &mut [u8]) -> io::Result<()>,
-    offset: u64,
-) -> io::Result<header::Raw> {
-    let mut bytes = [0; header::LENGTH];
-    read(offset, &mut bytes)?;
-    Ok(bytes)
-}
-
-struct HeaderReader<'a, R, F> {
-    read: &'a mut R,
-    visit: &'a mut F,
-}
-
-impl<R, F> layout::HeaderIo for HeaderReader<'_, R, F>
-where
-    R: FnMut(u64, &mut [u8]) -> io::Result<()>,
-    F: FnMut(&MemberHeader<'_>) -> io::Result<ControlFlow<()>>,
-{
-    type Error = io::Error;
-
-    fn read(&mut self, offset: u64) -> io::Result<header::Raw> {
-        read_header(self.read, offset)
-    }
-
-    fn visit(
-        &mut self,
-        header: &MemberHeader<'_>,
-        _member: layout::Member,
-    ) -> io::Result<ControlFlow<()>> {
-        (self.visit)(header)
-    }
-
-    fn malformed(&self) -> io::Error {
-        malformed()
-    }
-}
-
 #[test]
 fn thin_paths_distinguish_raw_fields_and_validate_layout_before_callbacks() {
     let mut image = THIN_MAGIC.to_vec();
@@ -309,6 +270,38 @@ mod sparse_tests {
         })?
         .unwrap();
         archive.visit_thin_paths(|path| paths.push(path.to_vec()))
+    }
+
+    #[test]
+    fn reused_cursor_delivers_the_current_readers_partial_fill() {
+        let mut round = 0_u8;
+        let mut archive = Archive::open(68, |at, into: &mut [u8]| {
+            assert!(into.iter().all(|byte| *byte == 0));
+            match at {
+                0 => into.copy_from_slice(&THIN_MAGIC),
+                8 => {
+                    round += 1;
+                    // Deliberately leave padding and unrelated fields untouched.
+                    into[0] = b'x';
+                    into[16] = round;
+                    into[48..58].copy_from_slice(b"0         ");
+                    into[58..].copy_from_slice(b"`\n");
+                }
+                _ => panic!("unexpected header offset {at}"),
+            }
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        for expected in [1, 2] {
+            let reply = archive.visit_headers(|header| {
+                assert_eq!(header.fields[16], expected);
+                assert_eq!(&header.fields[17..28], &[0; 11]);
+                Ok(ControlFlow::Continue(()))
+            });
+            assert_eq!(reply.unwrap(), ControlFlow::Continue(()));
+        }
+        assert_eq!(round, 2);
     }
 
     #[test]

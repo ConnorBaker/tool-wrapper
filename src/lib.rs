@@ -32,6 +32,9 @@ pub mod response;
 #[cfg(feature = "wrapper")]
 pub mod scratch;
 #[cfg(feature = "wrapper")]
+#[path = "files/staged.rs"]
+mod staged;
+#[cfg(feature = "wrapper")]
 mod unix_path;
 
 /// Run an adapter as a standalone CLI shim, preserving the caller's process state.

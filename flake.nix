@@ -175,6 +175,7 @@
                     echo "Expected a static executable: $wrapper" >&2
                     exit 1
                   fi
+                  python3 ${./nix/tests/installer-proof.py} ${./nix/install-adjacent-wrapper.sh}
                   source ${./nix/tests/install-adjacent-wrapper.sh} "$wrapper" ${pkgs.runtimeShell}
                   python3 ${./nix/tests/supervision.py} ${supervisor}/bin/supervise ${pkgs.runtimeShell} "$wrapper" ${supervisor}/bin/contracts
                   python3 ${./nix/tests/process_lifecycle.py} ${supervisor}/bin/contracts

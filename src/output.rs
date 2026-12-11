@@ -17,7 +17,7 @@ use tempfile::{Builder, TempDir};
 
 mod publication;
 mod reservation;
-use publication::{Lookup, PublicationError, RenameMode};
+use publication::{Lookup, PublicationError, PublicationPath};
 pub use publication::{PublicationOperation, UnpublishedCause};
 /// `PublishedDurably` means both syncs and the installation succeeded.
 /// `ProducerReturned(report)` carries the original [`RunReport`] when the producer skipped publication.
@@ -41,7 +41,8 @@ impl PendingOutput {
     /// Reserve a private sibling directory and return a fresh output path within it.
     ///
     /// # Errors
-    /// Rejects invalid paths and existing nonregular destinations. Returns errors
+    /// Rejects invalid paths and existing nonregular destinations. A trailing
+    /// slash or a final `.` or `..` component denotes a directory. Returns errors
     /// from resolving the working directory, inspecting the destination, or creating the directory.
     pub fn new(destination: &Path) -> Result<Self, PublishError> {
         reservation::reserve(&mut Filesystem, destination.as_os_str().as_bytes()).map(Self)
@@ -121,12 +122,6 @@ fn regular_at(parent: impl AsFd, path: &Path) -> io::Result<bool> {
     Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
 }
 
-fn basename(path: &Path) -> io::Result<&Path> {
-    path.file_name()
-        .map(Path::new)
-        .ok_or(io::ErrorKind::InvalidInput.into())
-}
-
 impl std::fmt::Display for PublishError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use UnpublishedCause::*;
@@ -181,6 +176,15 @@ impl std::error::Error for PublishError {
     }
 }
 
+impl PublicationPath for PathBuf {
+    fn split(&self) -> Option<(&[u8], &[u8])> {
+        Some((
+            self.parent()?.as_os_str().as_bytes(),
+            self.file_name()?.as_bytes(),
+        ))
+    }
+}
+
 impl reservation::Reservation for Filesystem {
     type Path = PathBuf;
     type Directory = TempDir;
@@ -188,13 +192,6 @@ impl reservation::Reservation for Filesystem {
 
     fn resolve(&mut self, input: &[u8]) -> io::Result<PathBuf> {
         absolute(OsStr::from_bytes(input))
-    }
-
-    fn split(path: &PathBuf) -> Option<(&[u8], &[u8])> {
-        Some((
-            path.parent()?.as_os_str().as_bytes(),
-            path.file_name()?.as_bytes(),
-        ))
     }
 
     fn lookup(&mut self, path: &PathBuf) -> Lookup<bool, io::Error> {
@@ -240,26 +237,29 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
         lookup(path.symlink_metadata().map(|stat| Entry::from(&stat)))
     }
 
-    fn parent(&mut self, path: &PathBuf) -> io::Result<File> {
-        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        open_nonblocking(parent, OFlags::RDONLY | OFlags::DIRECTORY)
+    fn parent(&mut self, directory: &[u8]) -> io::Result<File> {
+        open_nonblocking(
+            OsStr::from_bytes(directory),
+            OFlags::RDONLY | OFlags::DIRECTORY,
+        )
     }
 
-    fn destination(&mut self, parent: &File, path: &PathBuf) -> Lookup<bool, io::Error> {
-        lookup(basename(path).and_then(|name| regular_at(parent, name)))
+    fn destination(&mut self, parent: &File, name: &[u8]) -> Lookup<bool, io::Error> {
+        lookup(regular_at(parent, Path::new(OsStr::from_bytes(name))))
     }
 
     fn rename(
         &mut self,
         from: &PathBuf,
-        to: &PathBuf,
         parent: &File,
-        mode: RenameMode,
+        name: &[u8],
+        exclusive: bool,
     ) -> io::Result<()> {
-        let name = basename(to)?;
-        match mode {
-            RenameMode::Create => renameat_with(CWD, from, parent, name, RenameFlags::NOREPLACE),
-            RenameMode::Replace => renameat(CWD, from, parent, name),
+        let name = OsStr::from_bytes(name);
+        if exclusive {
+            renameat_with(CWD, from, parent, name, RenameFlags::NOREPLACE)
+        } else {
+            renameat(CWD, from, parent, name)
         }
         .map_err(io::Error::from)
     }

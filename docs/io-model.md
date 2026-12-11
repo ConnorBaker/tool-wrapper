@@ -236,9 +236,15 @@ failed removal. [Release law and driver](../src/scratch/cleanup.rs)
 
 ## Publication
 
-Reservation resolves the destination, splits the parent and basename, and
-checks the destination before creating the sibling staging directory. The
-driver chooses a hidden prefix whose number of leading dots differs from
+A trailing slash or a final `.` or `..` component requires a directory.
+That spelling returns `NotPublished(InvalidPath)` before reservation
+resolves or inspects the path. This preserves the caller's requested entry
+across Rust's path normalization and the final basename-relative rename.
+[Linux path resolution](https://man7.org/linux/man-pages/man7/path_resolution.7.html)
+
+For other spellings, reservation resolves and splits the destination, then
+checks it before creating the sibling staging directory. The driver chooses
+a hidden prefix whose number of leading dots differs from
 the destination basename, so no generated suffix can reserve the destination
 itself. This assumes lookup in that parent distinguishes leading dots.
 The initial lookup fixes the rename mode. An absent destination selects
@@ -258,7 +264,14 @@ error skips the callback and ends publication. On success the wrapper runs
 the editor, syncs the opened file, and revalidates the staged entry. It opens
 the destination parent for reading. A no-follow lookup of the destination
 basename, the rename into that basename, and the final directory sync all
-use that same descriptor. Staging-directory cleanup takes place afterward.
+use that same descriptor. The shared publication driver derives the parent
+and basename bytes from the resolved destination and supplies them directly
+to the Linux operations. Under the Unix path-split contract the basename is
+one relative component. The adapter opens the parent read-only as a directory,
+uses `AT_SYMLINK_NOFOLLOW` for the lookup, and uses `RENAME_NOREPLACE` exactly
+for a create-only reservation. The same file object's `sync_all` provides the
+final reply. Staging-directory cleanup takes place afterward.
+[Publication driver](../src/output/publication.rs) · [Unix adapter](../src/output.rs)
 
 The domain distinguishes three possible histories for this invocation's
 artifact: it was never installed, it was installed with crash durability
@@ -398,14 +411,27 @@ queries. Other descriptor-query failures set the corresponding closed bit,
 and a failed signal-action query leaves the ignored bit clear. This describes
 what the shim records when Linux supplies an error. The pre-main hook's
 execution order and the actual fcntl and sigaction results are runtime
-assumptions. When restoring a marked slot, success or `EBADF`
-confirms it is closed. Any other errno aborts the hook before the next slot,
-the signal change or exec. Earlier closes stay applied. The failed slot
-might already have been released. The hook never retries its number.
+assumptions. During restoration, success marks the slot close-on-exec and
+`EBADF` confirms it is already absent. Any other errno aborts the hook
+before the next slot, the signal change or exec. Earlier flags stay set.
+They take effect when the kernel replaces the image and remain set if exec
+returns an error. The hook makes one flag-setting attempt per selected slot.
 [Native startup fixture](../nix/tests/startup_hooks.py)
-[Linux close semantics](https://man7.org/linux/man-pages/man2/close.2.html)
+[Linux descriptor flags](https://man7.org/linux/man-pages/man2/F_GETFD.2const.html)
 [Capture and bit encoding](../src/process/caller.rs)
 [Native hook](../src/process/invocation.rs)
+
+For the packaged shim, Rust copies the ordered Unix argument bytes until
+`argc` or the first null pointer. The kernel-provided array is valid and has
+one NUL-terminated string per argument, including strings of length zero.
+The proof keeps the pointer and C string validity as primitive contracts.
+The reported installed executable is an absolute path in a stable installation.
+Its adjacent vendor path takes musl's direct `execve` branch, which passes the
+configured argv and inherited environment to the kernel. The successful-state
+law assumes ordinary non-secure startup and a nonprivileged vendor image.
+Secure libc startup can populate absent standard slots before the capture.
+Rust and libc startup can abort if they cannot establish their runtime state.
+[Argument and exec proof](../proof/exec_runtime.rs) · [Source selection](../nix/process-runtime.nix)
 
 Direct exec has a single process identity. Successful exec replaces its
 image. A supervised run has a parent and one direct child. The parent
@@ -451,7 +477,7 @@ including the terminating signal range. Its public exit-status harness additiona
 | `sigwaitinfo` returns an error | The native receipt decoder consults errno only on a negative return. `EINTR` requests another poll. Every other error propagates unchanged. A successful return permits reading `si_code` for a recognized number. Kani checks the boundary against the Linux ABI model, and Verus checks how the supervisor uses the classified delivery. [Receipt decoder](../src/process.rs) · [Classification](../src/process/supervision.rs) |
 | `sigwaitinfo` returns `SIGCHLD` | No signal to forward. The loop polls the child again. A `SIGCHLD` notification alone supplies neither the child's identity nor its exit status. |
 | `sigwaitinfo` returns a watched signal | The watched signal table classifies job-control stops, continue, terminal interrupts and other deliveries. The shared-group loop skips forwarding kernel-originated `INT`, `QUIT`, `TSTP`, `TTIN` and `TTOU`. Kernel-originated `HUP` and `CONT` can target the session leader alone and are forwarded even if the child may also have received them. |
-| Sending a forwarded signal returns | The model records one dispatch attempt. The native adapter ignores a send error. An explicitly group-directed signal can reach a shared-group child directly and again through the wrapper. |
+| Sending a forwarded signal returns | The native adapter attempts one `kill(child_pid, signal)` for the child or one `kill(-child_pid, signal)` for its group. A group address that would encode the Linux broadcast sentinel `-1` is skipped. The adapter keeps the attempt independent of the supervision result by discarding the send result. |
 
 The Linux wait fixture traces the actual `wait4` calls behind rustix
 `waitpid`. The vendor reports its own PID. From an injected first `EINTR`
@@ -521,24 +547,51 @@ error. A caller that needs its original signal state can inspect
 [Native failure fixture](../nix/tests/process_lifecycle.py) · [Report and projection](../src/process/launch.rs)
 
 The proof's at-most-once property counts forwarding attempts for one
-received observation. Signal generation counts and delivery to descendants
-depend on the environment. [Supervisor](../src/process/supervision.rs)
-[Linux synchronous signal wait](https://man7.org/linux/man-pages/man2/sigwaitinfo.2.html)
-[Linux signals](https://man7.org/linux/man-pages/man7/signal.7.html)
+received observation. The source-linked forwarding check proves the
+attempt's syscall number, signed address and signal for the production
+adapter and pinned rustix linux-raw backend. It checks raw return decoding
+for all Linux error encodings and then the adapter's best-effort projection.
+It assumes a positive, representable child ID supplied by the owned handle,
+Rust's wrapping negation semantics, Linux syscall register lowering and
+the meanings of the `kill` operands. The child ID of a direct child in the
+caller's PID namespace is greater than 1. Signal generation, permissions,
+delivery and group membership depend on the environment. An explicitly
+group-directed signal may reach a shared-group child directly and again
+through the wrapper. [Supervisor](../src/process/supervision.rs)
+[Forwarding refinement](../proof/native_forward.rs)
+[Pinned source](../nix/native-forward.nix)
+[Linux kill](https://man7.org/linux/man-pages/man2/kill.2.html)
+[AArch64 syscall number](https://codebrowser.dev/linux/linux/include/uapi/asm-generic/unistd.h.html#360)
+[x86-64 syscall number](https://github.com/torvalds/linux/blob/master/arch/x86/entry/syscalls/syscall_64.tbl)
+[PID namespaces](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html)
 
-For the target PID, the wake proof tracks the time its terminal status
-becomes waitable by this parent, the time Linux makes its notification
-available, and whether a `SIGCHLD` is already pending.
-Coalescing retains that bit. Once a nonterminal poll has observed the child,
-an exit during the poll or later either leaves the bit pending or supplies a
-future notification for a sleeping waiter. A receive can consume an older
-sibling notification and still lead to the correct terminal poll. This
-requires a single consumer for `SIGCHLD` as well as a single reaper. The
-supervision disposition and blocked mask must stay in effect. Progress
-assumes an eventually waitable child and notification, fair scheduling,
-finite syscall retries and eventual resumption after a stop.
-[Verified wake model](../src/process/wake.rs)
-[Linux notification implementation](https://codebrowser.dev/linux/linux/kernel/signal.c.html#2168)
+The wake model assigns the owned child one terminal wait word, a finite
+position at which it becomes waitable by this parent, and a finite lag until
+Linux makes its notification available. Every successful poll started after
+that position reaps the terminal word. Verus links the same word to both the
+ordinary and continue-repoll return paths. A returning fatal error remains
+an alternate outcome. These positions order execution events and give no
+wall-clock bound. [Verified poll and supervisor](../src/process/supervision.rs)
+
+The loop establishes a finite position at every receive by which `SIGCHLD`
+is pending as long as no receipt has consumed it. A sibling notification
+consumed before the terminal notification permits a fresh pending bit.
+A later receipt can consume the coalesced bit and leave none pending, but
+the child's terminal word is already waitable at the next poll. The
+readiness theorem assumes the schedule can reach the notification position
+and that a continuously enabled receiver eventually gets service. It
+allows Linux to return any watched signal or a returning error. Every
+completed nonterminal iteration advances the rank, even if other signals
+or interruptions keep winning. [Verified wake model](../src/process/wake.rs)
+· [Linux synchronous signal wait](https://man7.org/linux/man-pages/man2/sigwaitinfo.2.html)
+· [Linux notification implementation](https://codebrowser.dev/linux/linux/kernel/signal.c.html#3743)
+
+The environmental premises are exclusive reaping and `SIGCHLD` consumption,
+an eventually waitable child and notification, the supervision signal mask
+and disposition, and scheduling for enabled work. The wrapper must also
+resume after any job-control stop and each native wait retry sequence must
+return. Cleanup after a fatal error and restoration at the caller boundary
+have their own returning-effect contracts.
 
 The session owns the spawned handle. Wait and cleanup get their PID from
 that handle. Forwarding gets the same PID and the target kind selected at

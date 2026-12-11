@@ -150,7 +150,7 @@ fn staging_during_visit<A, E>(
 #[kani::proof]
 #[kani::unwind(4)]
 #[kani::stub(crate::read_budget::regular, regular)]
-#[kani::stub(InputFiles::stage_encoded, staging_during_visit)]
+#[kani::stub(crate::staged::Owners::stage_encoded, staging_during_visit)]
 fn public_visit_uses_observed_include_and_stops_before_next_field() {
     let observed = kani::any();
     OBSERVED.store(observed, Relaxed);

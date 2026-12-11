@@ -5,6 +5,24 @@ use std::os::unix::fs::{MetadataExt, symlink};
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 #[test]
+fn rejects_destinations_spelled_as_directories() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    for name in ["out/", "out/.", "out/..", "out///"] {
+        assert!(matches!(
+            PendingOutput::new(&directory.path().join(name)),
+            Err(PublishError::NotPublished(UnpublishedCause::InvalidPath))
+        ));
+    }
+    assert_eq!(directory.path().read_dir()?.count(), 0);
+    let valid = directory.path().join("out...");
+    let pending = PendingOutput::new(&valid)?;
+    fs::write(pending.path(), b"produced")?;
+    pending.publish(|_| Ok(()))?;
+    assert_eq!(fs::read(valid)?, b"produced");
+    Ok(())
+}
+
+#[test]
 fn preserves_previous_output_on_edit_error() -> TestResult {
     let directory = tempfile::tempdir()?;
     let destination = directory.path().join("archive.a");

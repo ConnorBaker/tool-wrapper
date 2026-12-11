@@ -70,11 +70,16 @@ pub(super) fn visit<F, I: Traversal<F>>(
     let changed = if result? { Some(()) } else { None };
     match child_use(changed, io.replaying(parent), rebased) {
         PathEdit::Stage(()) => {
-            proof_decl! { let ghost before = io.progress().registrations; let ghost site = (I::plan(&child), child_depth as nat); }
+            proof_decl! { let ghost before = io.progress(); let ghost site = (I::plan(&child), child_depth as nat); }
             let staged = io.stage(child, child_depth);
             proof! {
-                if staged is Ok { super::model::add_registration(before, site); }
-                super::model::join_registrations(old(io).progress().registrations, before, io.progress().registrations);
+                if staged is Ok {
+                    super::model::add_registration(before.registrations,site);
+                    if super::model::backed(before.registrations,before.owners) {
+                        super::model::register_owner(before.registrations,before.owners,site,io.progress().owners.last());
+                    }
+                }
+                super::model::join_registrations(old(io).progress().registrations,before.registrations,io.progress().registrations);
             }
             Ok(PathEdit::Stage(staged?))
         }

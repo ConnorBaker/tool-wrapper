@@ -61,6 +61,7 @@ impl Cache {
             metadata_cache::file_at(&self.blocks, offset, count, error, &mut (), |_, p, n| {
                 read(p, n)
             })
+            .map(metadata_cache::Slice::bytes)
         })
     }
 }
@@ -77,6 +78,7 @@ impl<'a> Metadata<'a, '_> {
                 &mut self.file,
                 |file, at, len| file.read(at, len),
             )
+            .map(metadata_cache::Slice::bytes)
         })
     }
 }

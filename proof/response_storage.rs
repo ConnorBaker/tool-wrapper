@@ -75,7 +75,8 @@ fn staged<const FAILS: bool>() -> bool {
     let raw_label = [name, 0];
     let label = CStr::from_bytes_with_nul(&raw_label).unwrap();
     let prior = Arc::new(File::from(witness(PRIOR)));
-    let mut inputs = InputFiles(vec![Arc::clone(&prior)]);
+    let mut inputs = InputFiles::default();
+    inputs.0.push(Arc::clone(&prior));
     LABEL.store(name, Relaxed);
     BYTE.store(encoded, Relaxed);
     let errno: i32 = if FAILS { kani::any() } else { 0 };

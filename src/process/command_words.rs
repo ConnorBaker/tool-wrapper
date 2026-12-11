@@ -203,28 +203,21 @@ pub(super) fn borrowed(args: &[Vec<u8>]) -> impl Iterator<Item = &[u8]> {
     args.iter().map(Vec::as_slice)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(code =>
-    requires old(io).events().len() == 0,
-    ensures code == entry::LAUNCH_FAILED,
-        final(io).events()[0] matches entry::ExecEvent::Failed(_, tried, _) &&
-            entry::overlay_failure(final(io).events(), tried, old(io).diagnostic_name()) &&
-            tried.program() == vendor@ && tried.settings() == settings(argv0@,state,*inputs,args@.map_values(|w: Vec<u8>| w@)),
+#[cfg_attr(verus_keep_ghost, verus_spec(image =>
+    ensures image.program() == vendor@ &&
+        image.settings() == settings(argv0@,state,*inputs,args@.map_values(|w: Vec<u8>| w@)),
 ))]
-pub(super) fn forward<I: entry::Exec>(
-    io: &mut I,
+pub(super) fn command_slice<C: Image>(
     vendor: &[u8],
     argv0: &[u8],
     state: CallerState,
-    inputs: &<I::Command as Image>::Inputs,
+    inputs: &C::Inputs,
     args: &[Vec<u8>],
-) -> i32
-where
-    I::Command: Image,
-{
+) -> C {
     let words = borrowed(args);
     let command = command(vendor, argv0, state, inputs, words);
     proof! { assert(words.remaining().map_values(|w: &[u8]| w@) =~= args@.map_values(|w: Vec<u8>| w@)); }
-    entry::overlay(io, command)
+    command
 }
 
 proof_trait! {
@@ -323,28 +316,32 @@ proof_trait! {
     }
 }
 
-// The shipped adapter is fixed: derive the adjacent executable and overlay
-// this process with every word following the caller's argv[0].
-#[cfg_attr(verus_keep_ghost, verus_spec(status =>
+verus! {
+    // Interpreted before exec, including on runs where exec never returns.
+    pub(super) open spec fn standalone_image<S: Standalone>(io: &S, path: S::Path, name: Seq<u8>, image: S::Command) -> bool
+        where S::Command: Image<Inputs = S::Inputs>
+    {
+        let original = io.original();
+        let zero = if original.len() == 0 { name } else { original[0]@ };
+        let tail = if original.len() == 0 { Seq::<Vec<u8>>::empty() } else { original.skip(1) };
+        &&& path.name() == Some(name)
+        &&& image.program() == prefix(path.base()).push(b'.') + name + (b"-wrapped")@
+        &&& image.settings() == settings(zero,io.caller(),io.empty_inputs(),tail.map_values(|w:Vec<u8>| w@))
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(image =>
     requires old(io).events().len() == 0,
-    ensures match old(io).executable() {
-        Err(error) => status == 1 && final(io).events().len() == 0 && final(io).startup_error() == Some(Some(error)),
+    ensures final(io).events().len() == 0, match old(io).executable() {
+        Err(error) => image is None && final(io).startup_error() == Some(Some(error)),
         Ok(path) => match path.name() {
-            None => status == 1 && final(io).events().len() == 0 && final(io).startup_error() == Some(None),
-            Some(name) => {
-                let original = old(io).original();
-                let zero = if original.len() == 0 { name } else { original[0]@ };
-                let tail = if original.len() == 0 { Seq::<Vec<u8>>::empty() } else { original.skip(1) };
-                &&& status == entry::LAUNCH_FAILED as u8
-                &&& final(io).events()[0] matches entry::ExecEvent::Failed(_, tried, _) &&
-                    entry::overlay_failure(final(io).events(), tried, name) &&
-                    tried.program() == prefix(path.base()).push(b'.') + name + (b"-wrapped")@ &&
-                    tried.settings() == settings(zero,old(io).caller(),old(io).empty_inputs(),tail.map_values(|w:Vec<u8>| w@))
-            },
+            None => image is None && final(io).startup_error() == Some(None),
+            Some(name) => final(io).diagnostic_name() == name &&
+                (image matches Some(tried) && standalone_image(old(io), path, name, tried)),
         },
     },
 ))]
-pub(super) fn standalone<S: Standalone>(io: &mut S) -> u8
+fn prepare_standalone<S: Standalone>(io: &mut S) -> Option<S::Command>
 where
     S::Command: Image<Inputs = S::Inputs>,
 {
@@ -353,12 +350,12 @@ where
         Ok(path) => path,
         Err(error) => {
             io.startup_failed(Some(error));
-            return 1;
+            return None;
         }
     };
     let Some(names) = tool_names(&path, None, argv0) else {
         io.startup_failed(None);
-        return 1;
+        return None;
     };
     let state = io.caller_state();
     let inputs = io.unprepared();
@@ -369,5 +366,33 @@ where
             assert(argv0 matches Some(w) && w == old(io).original()[0]);
         }
     }
-    forward(io, &names.vendor, &names.argv0, state, &inputs, &args) as u8
+    Some(command_slice(
+        &names.vendor,
+        &names.argv0,
+        state,
+        &inputs,
+        &args,
+    ))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(status =>
+    requires old(io).events().len() == 0,
+    ensures match old(io).executable() {
+        Err(error) => status == 1 && final(io).events().len() == 0 && final(io).startup_error() == Some(Some(error)),
+        Ok(path) => match path.name() {
+            None => status == 1 && final(io).events().len() == 0 && final(io).startup_error() == Some(None),
+            Some(name) => status == entry::LAUNCH_FAILED as u8 &&
+                (final(io).events()[0] matches entry::ExecEvent::Failed(_, tried, _) &&
+                    standalone_image(old(io), path, name, tried) && entry::overlay_failure(final(io).events(), tried, name)),
+        },
+    },
+))]
+pub(super) fn standalone<S: Standalone>(io: &mut S) -> u8
+where
+    S::Command: Image<Inputs = S::Inputs>,
+{
+    match prepare_standalone(io) {
+        Some(image) => entry::overlay(io, image) as u8,
+        None => 1,
+    }
 }

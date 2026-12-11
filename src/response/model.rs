@@ -2,6 +2,8 @@
 //! repeated opens of the same spelling can return different contents.
 
 use super::paths;
+use crate::staged::OpenFile;
+use std::sync::Arc;
 use vstd::prelude::*;
 
 #[path = "../../proof/gnu_expansion.rs"]
@@ -85,6 +87,7 @@ verus! {
     pub(super) struct Image {
         pub path: Seq<u8>,
         pub slot: u32,
+        pub description: int,
         pub bytes: Seq<u8>,
         pub words: Words,
     }
@@ -116,6 +119,41 @@ verus! {
     // Internal response registrations only. Files staged by an adapter callback
     // are committed separately and need not contain response-file syntax.
     pub(super) type Registrations = Set<(Plan, nat)>;
+    pub(super) open spec fn backs<F: OpenFile>(owner: Arc<F>, image: Image) -> bool {
+        &&& owner.slot() == image.slot
+        &&& owner.description() == image.description
+        &&& owner.bytes() == image.bytes
+    }
+
+    pub(super) open spec fn has_owner<F: OpenFile>(owners: Seq<Arc<F>>, occurrence: (Plan,nat)) -> bool {
+        exists|i:int| 0 <= i < owners.len() && #[trigger] backs(owners[i], occurrence.0.source().image)
+    }
+
+    pub(super) open spec fn backed<F: OpenFile>(registrations: Registrations, owners: Seq<Arc<F>>) -> bool {
+        forall|occurrence: (Plan,nat)| #[trigger] registrations.contains(occurrence) ==> has_owner(owners, occurrence)
+    }
+
+    pub(super) proof fn keep_owners<F: OpenFile>(registrations: Registrations, old: Seq<Arc<F>>, current: Seq<Arc<F>>)
+        requires backed(registrations,old), super::replay::prefix(old,current),
+        ensures backed(registrations,current),
+    {
+        assert forall|occurrence: (Plan,nat)| #[trigger] registrations.contains(occurrence) implies has_owner(current,occurrence) by {
+            let i = choose|i:int| 0 <= i < old.len() && #[trigger] backs(old[i],occurrence.0.source().image);
+            assert(current[i] == old[i]);
+        }
+    }
+
+    pub(super) proof fn register_owner<F: OpenFile>(registrations: Registrations, owners: Seq<Arc<F>>,
+        occurrence: (Plan,nat), owner: Arc<F>)
+        requires backed(registrations,owners), backs(owner,occurrence.0.source().image),
+        ensures backed(registrations.insert(occurrence),owners.push(owner)),
+    {
+        let current = owners.push(owner);
+        keep_owners(registrations,owners,current);
+        assert(current[owners.len() as int] == owner);
+        assert(has_owner(current,occurrence));
+    }
+
     pub(super) open spec fn registrations_grow(before: Registrations, after: Registrations) -> bool {
         &&& before.subset_of(after)
         &&& forall|r: (Plan, nat)| #[trigger] after.contains(r) && !before.contains(r) ==>
@@ -217,21 +255,21 @@ verus! {
     // Instantiate the same storage/encoder call that Walker uses for GNU.
     // The read-back slice is a kernel observation of the registered file.
     fn gnu_staged_input<N, D: crate::staged::Storage<N>>(
-        storage: &D, files: &mut Vec<std::sync::Arc<D::File>>, name: N,
+        storage: &D, files: &mut crate::staged::Owners<Arc<D::File>>, name: N,
         words: &[Vec<u8>], readback: &[u8],
     ) {
         use crate::staged::OpenFile;
         let accepts = |w: &Vec<u8>| -> (r: bool)
             ensures r == !w@.contains(0),
         { super::bounds::nul_free(w.as_slice()) };
-        let ghost before = files@;
+        let ghost before = files.0@;
         let result = crate::staged::encode_store(storage, files, name, words, accepts, crate::quoting::double_quoted_lines);
         if let Ok(Some(path)) = result {
             assert forall|i:int| 0 <= i < words.len() implies !(#[trigger] words@[i]@.contains(0)) by {
                 assert(accepts.ensures((&words@[i],), true));
             }
-            let ghost owner = files@.last();
-            assert(files@ == before.push(owner));
+            let ghost owner = files.0@.last();
+            assert(files.0@ == before.push(owner));
             assert(owner.slot() >= 3 && owner.offset() == 0 && crate::staged::names_slot(path@, owner.slot()));
             let ghost argv = crate::quoting::word_bytes(words@);
             assert(owner.bytes() == crate::quoting::encoded_lines(argv));
@@ -245,7 +283,7 @@ verus! {
                 if readback@ == owner.bytes() { crate::quoting::tujob_gnu::accepted(readback, decoded->Some_0); }
             }
         } else {
-            assert(files@ == before);
+            assert(files.0@ == before);
         }
     }
 
