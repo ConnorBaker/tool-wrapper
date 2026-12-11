@@ -5,6 +5,7 @@ mod pod;
 #[path = "elf_wire_rows.rs"]
 mod wire_rows;
 
+use memchr::memchr as find_byte;
 use object::LittleEndian;
 use object::elf::{FileHeader64, SectionHeader64};
 use object::read::ReadRef;
@@ -639,7 +640,7 @@ fn arbitrary_end(delimiter: u8, bytes: &[u8]) -> Option<usize> {
 }
 
 #[kani::proof]
-#[kani::stub(memchr::memchr, arbitrary_end)]
+#[kani::stub(find_byte, arbitrary_end)]
 #[kani::unwind(5)]
 fn object_elf64_native_name_origin() {
     let record: [u8; 64] = kani::any();
