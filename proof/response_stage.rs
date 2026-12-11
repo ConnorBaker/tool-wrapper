@@ -4,7 +4,7 @@ use crate::artifact_exact_write::{
     Error,
     pwrite::{self, Scoped, fill_file},
 };
-use crate::inheritance::{self, Calls, DescriptorFlags, DescriptorTable, Table};
+use crate::inheritance::{self, Calls, Descriptor, DescriptorFlags, DescriptorTable, Table};
 use crate::native_commit::{self, Call, Observations, carries_slots, current_slots, unit_word};
 use crate::native_forward::{errno, error_bits};
 use crate::native_invocation::Running;
@@ -69,7 +69,7 @@ fn owned<F:OpenFile>(raw:Raw<F>) -> (r:Result<F,Error>)
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/owned.rs"))
 }
 
-pub(super) trait Fcntl<F: OpenFile>: Table {
+pub(super) trait Fcntl<F: OpenFile>: Table + Observations {
     type DuplicateFrame;
     spec fn duplicate_frame(&self) -> Self::DuplicateFrame;
     spec fn duplicated(&self, nr:u32, fd:u32, cmd:u32, min:i32, r:Result<F,Error>) -> bool;
@@ -77,9 +77,18 @@ pub(super) trait Fcntl<F: OpenFile>: Table {
     fn fcntl(&mut self, nr:u32, fd:&F, cmd:u32, min:i32) -> (raw:Raw<F>)
         requires nr == LINUX_FCNTL, cmd == 1030, min == 3,
         ensures raw.valid(), old(self).duplicated(nr,fd.slot(),cmd,min,raw.result()),
-            raw.result() matches Ok(copy) ==> staged::duplicate_of(fd,&copy),
+            raw.result() matches Ok(copy) ==> staged::duplicate_of(fd,&copy)
+                && fd.slot() <= i32::MAX
+                && inheritance::first_vacancy(old(self).table(),min as u32,copy.slot())
+                && old(self).table()[fd.slot()].description == fd.description(),
             final(self).duplicate_frame() == old(self).duplicate_frame(),
-            inheritance::duplicated_table(old(self).table(),final(self).table(),fd,raw.result());
+            old(self).table() == native_directory::descriptors(current_slots(old(self))),
+            final(self).table() == native_directory::descriptors(current_slots(final(self))),
+            final(self).history() == old(self).history().push((
+                Call::Duplicate(nr,fd.slot() as i32,cmd,min), native_commit::fd_word(raw.number))),
+            carries_slots(old(self),final(self)),
+            native_commit::duplicate_slots(current_slots(old(self)),current_slots(final(self)),
+                fd.slot() as i32,min,true,raw.number);
 }
 
 pub(super) trait Kernel: Fcntl<Scoped<Self::File>, DuplicateFrame=Seq<(u32,int)>> {
@@ -116,20 +125,58 @@ pub(super) open spec fn copied<F: OpenFile,K: Fcntl<F>>(io: &K, file: F, r: Resu
     io.duplicated(LINUX_FCNTL,file.slot(),1030,3,r)
 }
 
+pub(super) open spec fn copy_reply<F:OpenFile>(reply:Result<F,Error>) -> native_commit::Reply {
+    match reply {
+        Ok(file) => native_commit::Reply::Opened(file.slot() as i32),
+        Err(Error::Os(errno)) => native_commit::Reply::Error(errno),
+        _ => arbitrary(),
+    }
+}
+
+// Project the raw duplicate onto the public descriptor table.
+fn fcntl<F: OpenFile,K: Fcntl<F>>(io: &mut K, nr:u32, fd:&F, cmd:u32, min:i32) -> (raw:Raw<F>)
+    requires nr == LINUX_FCNTL, cmd == 1030, min == 3,
+    ensures raw.valid(), old(io).duplicated(nr,fd.slot(),cmd,min,raw.result()),
+        raw.result() matches Ok(copy) ==> staged::duplicate_of(fd,&copy),
+        final(io).duplicate_frame() == old(io).duplicate_frame(),
+        final(io).history() == old(io).history().push((
+            Call::Duplicate(nr,fd.slot() as i32,cmd,min),native_commit::fd_word(raw.number))),
+        native_commit::retains(old(io),final(io)),
+        inheritance::duplicated_table(old(io).table(),final(io).table(),fd,raw.result()),
+{
+    let raw = io.fcntl(nr,fd,cmd,min);
+    proof {
+        if let Ok(file) = raw.result() {
+            let prior = old(io).table();
+            let entry = Descriptor { description: fd.description(), close_on_exec: true };
+            assert(io.table() =~= prior.insert(file.slot(),entry));
+        }
+        assert(io.history().take(old(io).history().len() as int) =~= old(io).history());
+    }
+    raw
+}
+
 fn duplicate<F: OpenFile,K: Fcntl<F>>(io: &mut K, fd:&F, min:i32) -> (r:Result<F,Error>)
     requires min == 3,
     ensures copied(old(io),*fd,r), r matches Ok(copy) ==> staged::duplicate_of(fd,&copy),
         r matches Err(error) ==> error is Os,
         final(io).duplicate_frame() == old(io).duplicate_frame(),
+        native_commit::retains(old(io),final(io)),
+        final(io).history() == old(io).history().push((
+            Call::Duplicate(LINUX_FCNTL,fd.slot() as i32,1030,3),copy_reply(r))),
         inheritance::duplicated_table(old(io).table(),final(io).table(),fd,r),
 {
-    include!(concat!(env!("RUST_RESPONSE_STAGE"), "/fcntl.rs"))
+    let r = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/fcntl.rs"));
+    r
 }
 
 pub(super) fn above_stdio<F: OpenFile,K: Fcntl<F>>(io: &mut K, file:&F) -> (r: Result<F,Error>)
     ensures copied(old(io),*file,r), r matches Ok(copy) ==> staged::duplicate_of(file,&copy),
         r matches Err(error) ==> error is Os,
         final(io).duplicate_frame() == old(io).duplicate_frame(),
+        native_commit::retains(old(io),final(io)),
+        final(io).history() == old(io).history().push((
+            Call::Duplicate(LINUX_FCNTL,file.slot() as i32,1030,3),copy_reply(r))),
         inheritance::duplicated_table(old(io).table(),final(io).table(),file,r),
 {
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/dup.rs"))

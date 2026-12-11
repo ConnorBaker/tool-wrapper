@@ -103,7 +103,7 @@ runCommand "native-response-stage-branches" { } ''
   sed -n '1505s/unsafe { ret_owned_fd(syscall_readonly!(\(.*\))) }/owned(self.0.memfd(\1))/p' backend/linux_raw/fs/syscalls.rs \
     | sed 's/__NR_memfd_create/MEMFD/' > "$out/memfd.rs"
   {
-    echo 'owned(io.fcntl('
+    echo 'owned(fcntl(io,'
     sed -n '370,373p' backend/linux_raw/io/syscalls.rs | sed \
       -e 's/__NR_fcntl/FCNTL/' -e 's/c_uint(F_DUPFD_CLOEXEC)/F_DUPFD_CLOEXEC/' -e 's/raw_fd(min)/min/'
     echo '))'

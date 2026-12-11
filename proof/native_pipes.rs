@@ -394,19 +394,6 @@ spec fn duplicate_call(target:OpenTarget, source:i32, command:u32, minimum:i32) 
     Call::Duplicate(if target.abi() is Arm { 25 } else { 72 },source,command,minimum)
 }
 
-spec fn duplicate_slots(
-    before:PhysicalSlots, after:PhysicalSlots, source:i32, minimum:i32, cloexec:bool, raw:i64,
-) -> bool {
-    if raw < 0 { after == before } else {
-        let copy = raw as u32;
-        let borrowed = before[source as u32];
-        &&& raw >= minimum && before.contains_key(source as u32) && !before.contains_key(copy)
-        &&& after == before.insert(copy,PhysicalSlot {
-            descriptor: Descriptor { close_on_exec: cloexec, ..borrowed.descriptor }, ..borrowed
-        })
-    }
-}
-
 spec fn pipe_route<K:low::Linux>(before:&K, after:&K, reply:Reply) -> bool {
     let cut = before.history().len() as int;
     let call = pipe_call(before.target(),524288);
@@ -501,7 +488,7 @@ trait Linux: PipeKernel {
             raw >= 0 ==> raw < old(self).descriptor_limit(),
             raw >= 0 ==> current_slots(old(self))[source as u32].descriptor.description == fd.description@
                 && first_vacancy(old(self).table(),minimum as u32,raw as u32),
-            duplicate_slots(current_slots(old(self)),current_slots(final(self)),source,minimum,
+            native_commit::duplicate_slots(current_slots(old(self)),current_slots(final(self)),source,minimum,
                 command == F_DUPFD_CLOEXEC,raw),
             final(self).history() == old(self).history().push((
                 Call::Duplicate(opcode,source,command,minimum),fd_word(raw))),
@@ -769,7 +756,7 @@ spec fn duplicate_effect<K:Linux>(before:&K, after:&K, source:FileDesc, r:Result
             &&& same_description(source,copy) && fresh(before.table(),Some(copy))
             &&& first_vacancy(before.table(),3,copy.slot as u32)
             &&& after.table() == adopt(before.table(),Some(copy))
-            &&& duplicate_slots(current_slots(before),current_slots(after),source.slot,3,true,copy.slot as i64)
+            &&& native_commit::duplicate_slots(current_slots(before),current_slots(after),source.slot,3,true,copy.slot as i64)
             &&& after.history()[cut] == (call,Reply::Opened(copy.slot))
             &&& if before.target() is Musl {
                 after.history().len() == cut + 2

@@ -1,7 +1,8 @@
 //! Refine publication's directory, rename and durability effects to Linux.
 
 use crate::{
-    native_directory::{Slots, has_slot},
+    inheritance::Descriptor,
+    native_directory::{Slot, Slots, has_slot},
     native_fcntl::Target,
     native_metadata::Stat,
     native_pipes::gnu_return,
@@ -149,6 +150,19 @@ pub(super) open spec fn allocated(before:Slots, after:Slots, call:Call, reply:Re
 
 pub(super) open spec fn borrowed(slots:Slots, fd:i32, description:int) -> bool {
     has_slot(slots,fd) && slots[fd as u32].descriptor.description == description
+}
+
+pub(super) open spec fn duplicate_slots(
+    before:Slots, after:Slots, source:i32, minimum:i32, cloexec:bool, raw:i64,
+) -> bool {
+    if raw < 0 { after == before } else {
+        let copy = raw as u32;
+        let borrowed = before[source as u32];
+        &&& raw >= minimum && before.contains_key(source as u32) && !before.contains_key(copy)
+        &&& after == before.insert(copy,Slot {
+            descriptor: Descriptor { close_on_exec: cloexec, ..borrowed.descriptor }, ..borrowed
+        })
+    }
 }
 
 pub(super) open spec fn released(before:Slots, after:Slots, fd:i32, reply:Reply) -> bool {

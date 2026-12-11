@@ -50,7 +50,8 @@ pub(crate) trait ForkTimeline: Linux<Error=Error>
                 &&& fork_mask::saved(receipt)
             }),
             final(self).pipe_history() == old(self).pipe_history(),
-            final(self).table() == old(self).table(), final(self).trace() == old(self).trace();
+            final(self).table() == old(self).table(), final(self).trace() == old(self).trace(),
+            crate::native_commit::unchanged_history(old(self),final(self));
 }
 
 #[cfg(pinned_response)]
@@ -522,6 +523,7 @@ impl<K: ForkTimeline> Duplicate for Guarded<K> {
         &&& self.phase@ == after.phase@
         &&& self.kernel.pipe_history() == after.kernel.pipe_history()
         &&& self.kernel.trace() == after.kernel.trace()
+        &&& crate::native_commit::retains(&self.kernel,&after.kernel)
     }
     closed spec fn releases(&self) -> Seq<(u32,int)> { Seq::empty() }
 
