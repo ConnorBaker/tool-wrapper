@@ -42,7 +42,7 @@ pub(crate) trait ForkTimeline: Linux<Error=Error> + native_group::Observed
     fn established(&mut self, process: &Process, prior: Self::Child) -> (native: Self::Child)
         requires old(self).pipe_history().launches.len() > 0,
             old(self).pipe_history().launches.last().1 == Ok(*process),
-        ensures native.owner() == process.key(), same_thread(&prior,&native),
+        ensures native.owner() == process.key(), native.chronology().len() == 0, same_thread(&prior,&native),
             ({
                 let receipt = process.fork_mask();
                 &&& receipt.entry == prior.blocked()
@@ -68,10 +68,10 @@ pub(crate) trait ForkTimeline: Linux<Error=Error> + native_group::Observed
 }
 
 #[cfg(pinned_response)]
-spec fn same_thread<N:native_child::Kernel>(prior:&N, after:&N) -> bool {
+pub(crate) open spec fn same_thread<N:native_child::Kernel>(prior:&N, after:&N) -> bool {
     &&& prior.tid() == after.tid()
     &&& prior.pid() == after.pid()
-    &&& prior.disposition(17) == after.disposition(17)
+    &&& forall|sig:i32| #[trigger] after.disposition(sig) == prior.disposition(sig)
     &&& prior.first_unmask() == after.first_unmask()
     &&& prior.actions() == after.actions()
     &&& prior.masks() == after.masks()
