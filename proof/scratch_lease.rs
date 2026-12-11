@@ -9,7 +9,7 @@ use crate::native_fd_status;
 use crate::native_metadata::{Stat, file_identity};
 use crate::native_path_status::{self as status, Kernel as PathKernel};
 use acquisition::removal::tree as traversal;
-pub(crate) use traversal::{Branch, named_admitted, named_outside, named_tree, run_named};
+pub(crate) use traversal::{Branch, named_admitted, named_outside, named_tree, run_named, same_named_scope};
 use vstd::prelude::*;
 
 pub(crate) mod named_cleanup {

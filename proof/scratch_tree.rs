@@ -1040,7 +1040,7 @@ verus! {
         &&& named_tree(io) is Some
     }
 
-    pub(in crate::scratch_lease) proof fn same_named_scope<B:Branch>(before:&B,after:&B,path:Seq<u8>)
+    pub(crate) proof fn same_named_scope<B:Branch>(before:&B,after:&B,path:Seq<u8>)
         requires before.frame()==after.frame(), before.returning_context()==after.returning_context(),
             named_admitted(before,path),
         ensures named_admitted(after,path), named_tree(before)==named_tree(after), named_tree(after) is Some,

@@ -783,6 +783,10 @@ A successful attempt gives the owner that same absolute pathname. Dropping
 it attempts recursive removal of that pathname and ignores the reply. The
 binding must continue to identify the reserved directory. An unsuccessful
 cleanup can leave any prefix of the allowed removal effects.
+An initial no-follow lookup preserves the current namespace and returning
+context. If the staging pathname already has a stable traversal scope, a
+successful lookup inherits that scope. A failed lookup needs no traversable
+root and starts no removal.
 [Reservation protocol](../src/output/reservation.rs)
 [Filesystem adapter](../src/output.rs) [Native refinement](../proof/native_reservation.rs)
 

@@ -20,7 +20,7 @@ use crate::{
     scratch_lease::{
         Branch, named_admitted,
         named_cleanup::{NamedRemoval, ready, retired},
-        named_outside, named_tree, run_named,
+        named_outside, named_tree, run_named, same_named_scope,
     },
     unix_path::{directory_prefix, entry_spelling, prefix},
 };
@@ -315,10 +315,10 @@ spec fn probe_received<K:PathStatus>(
 pub(super) closed spec fn admits_cleanup<K:Branch+PathStatus>(
     io:&K, target:Target, path:Seq<u8>,
 ) -> bool {
-    // A returned lookup can identify a stable root for the traversal. An
-    // initial error requires no root, including when the pathname is absent.
-    forall|at:K,s:Stat| #[trigger] probe_received(io,&at,target,path,Ok(s)) ==>
-        named_admitted(&at,path)
+    // A successful lookup inherits the current physical scope. An error
+    // needs no scope, including when the pathname is absent.
+    named_admitted(io,path) ||
+        !(exists|at:K,s:Stat| #[trigger] probe_received(io,&at,target,path,Ok(s)))
 }
 
 pub(super) closed spec fn cleaned<K:Branch+PathStatus>(
@@ -362,6 +362,10 @@ fn remove_staged<K:Branch+PathStatus>(mut io:K,target:Target,path:&[u8]) -> (r:(
             (io,Err(e),Ghost(NativeCleanup { observed, result:Err(e) }))
         },
         Ok(s) => {
+            proof {
+                assert(named_admitted(&before,path@));
+                same_named_scope(&before,&observed,path@);
+            }
             let (io,reply) = run_named(io,target,path,Ok(s));
             proof { native_commit::retain(&before,&observed,&io); }
             (io,reply,Ghost(NativeCleanup { observed, result:Ok((s,reply)) }))

@@ -300,9 +300,11 @@ public error uses the dependency's path context and derived error kind. A
 successful lookup goes to the shared named traversal on the same actor
 and returns with the same descriptor and directory-allocation maps. The
 proof assumes the publication cut's Linux slot sample and the traversal
-view describe the same map. It assumes successful no-follow status can
-admit a stable scope for that actual spelling. Identification with the
-original reservation requires the separate stable pathname premise.
+view describe the same map. An admitted scope before the no-follow lookup
+is enough for traversal because lookup preserves that physical frame and
+returning context. The lookup-error case needs no traversal scope.
+Identification with the original reservation requires the separate stable
+pathname premise.
 The native destructor handles an unused pending owner without any
 publication. The producer completion adapter refines the actual
 `OutputCompletion::discard` call at both rejection branches of the shared gate.
