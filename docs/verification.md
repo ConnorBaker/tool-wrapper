@@ -235,15 +235,18 @@ Retaining one extra byte in the extracted parent cursor fails the independent
 split law.
 [Production plan](../src/process/command_words.rs) · [Installed path](../proof/startup_path.rs) · [Invocation composition](../proof/exec_runtime.rs)
 
-The packaged overlay composes this plan with the pinned SIGPIPE reset,
-the actual startup-state restoration callback and the direct musl transfer.
-The proof preserves the original reset or hook error and the exact descriptor
-prefix left by a failed hook. At successful transfer it derives the adjacent
-vendor path, every argument byte, the supplied inherited environment and the
-identity or absence of each inherited standard descriptor. The ignored or
-default SIGPIPE disposition agrees with ordinary process entry. The remaining
-connection is from the actual startup stack and inherited process observations
-to the resolved inputs consumed by that composition.
+The packaged overlay composes the same Linux process state through caller
+capture, pinned Rust initialization, the `/proc/self/exe` read loop, SIGPIPE
+reset, caller restoration and direct musl transfer. At successful transfer it
+derives the adjacent vendor path, every argument byte, the ordered inherited
+environment, and the identity or absence of each inherited standard
+descriptor. The PID, working directory, blocked signal set and inherited
+SIGPIPE disposition agree with ordinary process entry. A failed hook keeps
+its exact descriptor prefix. A failed lookup yields status 1 and a failed
+overlay yields 127. Both select the original error from the same process state
+and prove a diagnostic receipt on fd 2 when reporting is possible. The
+remaining connections are from the initial stack to the argument and
+environment operands, and from the returned code to Linux process exit.
 [Native restoration](../proof/native_invocation.rs) · [Overlay proof](../proof/exec_runtime.rs)
 
 The two consumers choose their own projections. Tujob can run stock after an
@@ -989,15 +992,22 @@ its corresponding assertion. [Retry and errno harness](../proof/rustix_retry.rs)
 | Arguments and edits | A zero, overflowing or overlong group fails before the affected visitor call. On a successful split of N input bytes, at most ⌈N/2⌉ words and at most N payload bytes are produced. GNU line encoding uses the payload plus one byte per escaped quote or backslash and three bytes per word. Each ordered byte edit yields its mathematical splice of the preceding value at adjusted original coordinates. This determines every byte and the exact size, including multiple insertions at one position. [Group bounds](../src/response/replay.rs) [Quoting](../src/quoting.rs) [Byte edits](../src/byte_edits.rs) |
 | Scans, budgets and status | Store scanning advances through blocks bounded by the remaining file size. A successful response read charges exactly its measured length. Wait-status narrowing is intentional and Kani compares all 32-bit wait words to Unix `ExitStatus`. [Positioned scanner](../src/nix_store/positioned.rs) [Read budget](../src/files/read_budget.rs) [Wait decoder](../src/process/child.rs) |
 
-The public `ByteEdits::replace` contract permits a panic for reversed,
-overlapping or out-of-bounds edits. Direct calls to `option_group` require
+The public `ByteEdits::replace` validates the converted range before
+mutating the builder. Any reversed, overlapping or out-of-bounds range
+is rejected with the original state intact. The public method projects
+that rejection to a panic. The checked splice law applies to ranges from
+a terminating conversion that obeys its `Into` contract. The native
+unwind fixture checks all three rejected range categories and finishes
+the unchanged builder after catching each panic. [Byte edits](../src/byte_edits.rs)
+
+Direct calls to `option_group` require
 nonempty input. The walker establishes this precondition. The size theorems
 describe successful results. Vec capacity, allocation, stack, arbitrary
 callbacks and bytes produced by a custom grammar have no application-wide
 resource guarantee. A native aarch64 debug probe completed 255 nested GNU
 files on a 2 MiB thread stack and exhausted a 256 KiB stack at that depth.
 The default depth is 15. These observations do not establish a portable
-minimum stack size. [Edit precondition](../src/byte_edits.rs)
+minimum stack size.
 [Option grouping](../src/response/option.rs) [Limits](../src/response.rs)
 
 ## Properties verified in Rust
@@ -1411,6 +1421,17 @@ minimum stack size. [Edit precondition](../src/byte_edits.rs)
     [Positioned reads](../src/nix_store/positioned.rs) [Store paths](../src/nix_store/lexical.rs)
     [Editors](../src/nix_store/blank.rs) [Parser](../src/path_prefix_map/parse.rs)
     [Path map](../src/path_prefix_map/remap.rs)
+
+    The public map reads exactly one `BUILD_PATH_PREFIX_MAP` value. An
+    unset variable supplies empty bytes. A present value supplies its exact
+    Unix bytes. An invalid encoding yields the stated `Other` error and
+    diagnostic. The public parse, emptiness and lookup methods refine the
+    same rule sequence. The public store path wrapper selects the first
+    normal component after a whole-component prefix and rejects any
+    following parent component. Standard-library Unix environment access,
+    component normalization and the suffix borrow supply these observations.
+    The native fixtures include non-UTF-8 values and path components.
+    [Public values](../proof/public_values.rs)
 
 ### Post-spawn errors
 

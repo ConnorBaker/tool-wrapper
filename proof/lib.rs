@@ -12,6 +12,9 @@ mod proof_macros;
 mod trace;
 
 #[verus_verify]
+mod public_values;
+
+#[verus_verify]
 mod command_runtime;
 
 #[verus_verify]

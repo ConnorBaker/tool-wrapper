@@ -17,12 +17,11 @@ impl PathPrefixMap {
     /// # Errors
     /// Returns an error if the variable contains malformed entries or escapes.
     pub fn from_environment() -> io::Result<Self> {
-        Self::parse(
-            env::var_os("BUILD_PATH_PREFIX_MAP")
-                .as_deref()
-                .unwrap_or_default()
-                .as_bytes(),
-        )
+        let value = env::var_os("BUILD_PATH_PREFIX_MAP");
+        match value.as_deref() {
+            Some(encoded) => Self::parse(encoded.as_bytes()),
+            None => Self::parse(b""),
+        }
     }
 
     /// Parse colon-separated `target=source` entries with the prefix-map escapes.
@@ -35,9 +34,10 @@ impl PathPrefixMap {
     /// Returns an error if an entry lacks its separator, has an unescaped
     /// `=`, or uses an invalid or incomplete escape.
     pub fn parse(encoded: &[u8]) -> io::Result<Self> {
-        parse::parse(encoded)
-            .map(Self)
-            .ok_or_else(|| io::Error::other("invalid BUILD_PATH_PREFIX_MAP"))
+        match parse::parse(encoded) {
+            Some(rules) => Ok(Self(rules)),
+            None => Err(io::Error::other("invalid BUILD_PATH_PREFIX_MAP")),
+        }
     }
 
     /// Check whether the map has any rules.
@@ -98,4 +98,54 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn environment_map_uses_unix_bytes_and_reports_malformed_values() -> io::Result<()> {
+    use std::ffi::OsStr;
+    use std::process::Command;
+
+    let fixture = "TOOL_WRAPPER_TEST_PREFIX_MAP";
+    if let Some(case) = env::var_os(fixture) {
+        let result = PathPrefixMap::from_environment();
+        match case.as_bytes() {
+            b"unset" => assert!(result?.is_empty()),
+            b"binary" => assert_eq!(result?.remap(b"/source/tail"), Some(b"\xff/tail".to_vec())),
+            b"invalid" => {
+                let Err(error) = result else {
+                    panic!("accepted malformed environment map");
+                };
+                assert_eq!(error.kind(), io::ErrorKind::Other);
+                assert_eq!(error.to_string(), "invalid BUILD_PATH_PREFIX_MAP");
+            }
+            _ => panic!("unexpected test case"),
+        }
+        return Ok(());
+    }
+
+    for (case, value) in [
+        ("unset", None),
+        ("binary", Some(b"\xff=/source".as_slice())),
+        ("invalid", Some(b"missing_separator".as_slice())),
+    ] {
+        let mut child = Command::new(env::current_exe()?);
+        child
+            .args([
+                "--exact",
+                "path_prefix_map::environment_map_uses_unix_bytes_and_reports_malformed_values",
+            ])
+            .env(fixture, case)
+            .env_remove("BUILD_PATH_PREFIX_MAP");
+        if let Some(bytes) = value {
+            child.env("BUILD_PATH_PREFIX_MAP", OsStr::from_bytes(bytes));
+        }
+        let output = child.output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{case}: {stdout}"
+        );
+    }
+    Ok(())
 }

@@ -31,6 +31,16 @@ verus! {
             self.output@ + self.input@.skip(self.copied_until.unwrap_or(0) as int)
         }
         pub closed spec fn cursor(&self) -> Option<usize> { self.copied_until }
+        pub open spec fn ordered(&self, range: Range<usize>) -> bool {
+            self.cursor().unwrap_or(0) <= range.start <= range.end <= self.original().len()
+        }
+
+        pub open spec fn applied(before: &Self, after: &Self, range: Range<usize>, replacement: Seq<u8>) -> bool {
+            &&& after.original() == before.original()
+            &&& after.cursor() == Some(range.end)
+            &&& after.value().len() == before.value().len() + replacement.len() - (range.end as int - range.start as int)
+            &&& after.value() == splice(before.original().len(), before.value(), range.start as int, range.end as int, replacement)
+        }
     }
 }
 
@@ -58,24 +68,30 @@ impl<'a> ByteEdits<'a> {
     ///
     /// # Panics
     /// Panics if the range is out of bounds, reversed, or starts before the
-    /// end of the previous edit.
+    /// end of the previous edit. A rejected range leaves the builder
+    /// unchanged after conversion.
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        requires
-            R::obeys_into_spec(),
-            old(self).cursor().unwrap_or(0) <= range.into_spec().start,
-            range.into_spec().start <= range.into_spec().end <= old(self).original().len(),
-        ensures
-            final(self).original() == old(self).original(),
-            final(self).cursor() == Some(range.into_spec().end),
-            final(self).value().len() == old(self).value().len() + replacement@.len()
-                - (range.into_spec().end as int - range.into_spec().start as int),
-            final(self).value() == splice(old(self).original().len(), old(self).value(),
-                range.into_spec().start as int, range.into_spec().end as int, replacement@),
+        requires R::obeys_into_spec(), old(self).ordered(range.into_spec()),
+        ensures Self::applied(old(self), final(self), range.into_spec(), replacement@),
     ))]
     pub fn replace<R: Into<Range<usize>>>(&mut self, range: R, replacement: &[u8]) {
-        let range = range.into();
+        let applied = self.replace_checked(range.into(), replacement);
+        assert!(
+            applied,
+            "byte edit range must be ordered and within the original input"
+        );
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(applied =>
+        ensures applied == old(self).ordered(range),
+            if applied { Self::applied(old(self), final(self), range, replacement@) }
+            else { *final(self) == *old(self) },
+    ))]
+    fn replace_checked(&mut self, range: Range<usize>, replacement: &[u8]) -> bool {
         let start = self.copied_until.unwrap_or(0);
-        assert!(start <= range.start && range.start <= range.end && range.end <= self.input.len());
+        if !(start <= range.start && range.start <= range.end && range.end <= self.input.len()) {
+            return false;
+        }
         proof! {
             reveal(splice);
             use_type_invariant(&*self);
@@ -88,6 +104,11 @@ impl<'a> ByteEdits<'a> {
             .extend_from_slice(&self.input[start..range.start]);
         self.output.extend_from_slice(replacement);
         self.copied_until = Some(range.end);
+        proof! {
+            reveal(splice);
+            assert(self.value() =~= splice(old(self).original().len(), old(self).value(), range.start as int, range.end as int, replacement@));
+        }
+        true
     }
 
     /// Return the edited bytes, or `None` if no edits were made.
@@ -104,5 +125,18 @@ impl<'a> ByteEdits<'a> {
         self.output
             .extend_from_slice(&self.input[self.copied_until?..]);
         Some(self.output)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_edits_panic_before_mutating_the_builder() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    for (start, end) in [(6, 7), (5, 4), (3, 5)] {
+        let mut edits = ByteEdits::new(b"abcdef");
+        edits.replace(2..4, b"X");
+        assert!(catch_unwind(AssertUnwindSafe(|| edits.replace(start..end, b"Y"))).is_err());
+        assert_eq!(edits.finish().as_deref(), Some(b"abXef".as_slice()));
     }
 }

@@ -5,7 +5,7 @@ use crate::command_words::{self, Location};
 use vstd::prelude::*;
 
 verus! {
-    type Lookup<E> = (Seq<u8>, usize, Result<Vec<u8>, E>);
+    pub(super) type Lookup<E> = (Seq<u8>, usize, Result<Vec<u8>, E>);
 
     spec fn filled<E>(read: Lookup<E>) -> bool {
         read.2 matches Ok(bytes) && bytes@.len() == read.1
@@ -33,8 +33,11 @@ proof_trait! {
         spec {
             type Frame;
             spec fn frame(&self) -> Self::Frame;
+            spec fn address(&self) -> Seq<u8>;
             spec fn log(&self) -> Seq<Lookup<Self::Error>>;
             spec fn target(&self) -> Seq<u8>;
+            spec fn ready(&self) -> bool;
+            spec fn observed_error(&self, error: Self::Error) -> bool;
         }
         type Error;
         // On return, Vec provides a capacity at least as large as requested.
@@ -46,10 +49,13 @@ proof_trait! {
             ensures next >= capacity + more,
         }
         fn read_link(&mut self, path: &[u8], capacity: usize) -> (reply: Result<Vec<u8>, Self::Error>) {
-            requires capacity > 0,
+            requires capacity > 0, path@ == old(self).address(), old(self).ready(),
             ensures final(self).target() == old(self).target(),
+                final(self).ready(),
+                final(self).address() == old(self).address(),
                 final(self).frame() == old(self).frame(),
                 final(self).log() == old(self).log().push((path@, capacity, reply)),
+                reply matches Err(e) ==> final(self).observed_error(e),
                 reply matches Ok(bytes) ==> bytes@ == old(self).target().take(
                     if capacity <= old(self).target().len() { capacity as int } else { old(self).target().len() as int }
                 ),
@@ -58,13 +64,15 @@ proof_trait! {
 }
 
 #[verus_spec(result =>
-    requires old(io).log().len() == 0,
+    requires old(io).log().len() == 0, p@ == old(io).address(), old(io).ready(),
     ensures resolution(final(io).log(), p@, old(io).target(), result), final(io).frame() == old(io).frame(),
+        final(io).ready(), result matches Err(e) ==> final(io).observed_error(e),
 )]
 fn read_link<I: Link>(io: &mut I, p: &[u8]) -> Result<Vec<u8>, I::Error> {
     let mut capacity = include!(concat!(env!("RUST_EXEC_TAIL"), "/link_capacity.rs"));
     #[verus_spec(
-        invariant io.target() == old(io).target(), io.frame() == old(io).frame(), capacity >= 256, ordered(io.log(),p@),
+        invariant io.target() == old(io).target(), io.frame() == old(io).frame(), io.address() == p@, io.ready(),
+            capacity >= 256, ordered(io.log(),p@),
             io.log().len() > 0 ==> filled(io.log().last()) && io.log().last().1 < capacity,
         decreases if capacity <= io.target().len() { io.target().len() + 1 - capacity } else { 0 },
     )]
@@ -94,8 +102,9 @@ fn read_link<I: Link>(io: &mut I, p: &[u8]) -> Result<Vec<u8>, I::Error> {
 }
 
 #[verus_spec(result =>
-    requires old(io).log().len() == 0,
+    requires old(io).log().len() == 0, old(io).address() == (b"/proc/self/exe")@, old(io).ready(),
     ensures resolution(final(io).log(), (b"/proc/self/exe")@, old(io).target(), result), final(io).frame() == old(io).frame(),
+        final(io).ready(), result matches Err(e) ==> final(io).observed_error(e),
 )]
 fn installed_executable<I: Link>(io: &mut I) -> Result<Vec<u8>, I::Error> {
     read_link(
@@ -256,11 +265,13 @@ verus! {
 
     pub(super) fn adjacent<I: Link>(io: &mut I, original: Option<Vec<u8>>,
         Ghost(name): Ghost<int>, Ghost(parent): Ghost<int>,
-    ) -> (reply:Result<(Vec<u8>,Vec<u8>),I::Error>)
-        requires old(io).log().len() == 0, installed_name(old(io).target(),name,parent),
-        ensures final(io).frame() == old(io).frame(), final(io).log().len() > 0, match reply {
-            Ok((vendor,argv0)) => {
+    ) -> (reply:Result<(Vec<u8>,Vec<u8>,Vec<u8>),I::Error>)
+        requires old(io).log().len() == 0, old(io).address() == (b"/proc/self/exe")@, old(io).ready(),
+            installed_name(old(io).target(),name,parent),
+        ensures final(io).frame() == old(io).frame(), final(io).ready(), final(io).log().len() > 0, match reply {
+            Ok((basename,vendor,argv0)) => {
                 let target = old(io).target();
+                &&& basename@ == target.skip(name)
                 &&& vendor@ == target.take(name).push(b'.') + target.skip(name) + command_words::WRAPPED@
                 &&& argv0@ == match original { Some(word) => word@, None => target.skip(name) }
                 &&& vendor@.contains(b'/')
@@ -269,13 +280,13 @@ verus! {
                     && (original is None ==> nul_free(argv0@))
                 &&& final(io).log().last().2 matches Ok(bytes) && bytes@ == target
             },
-            Err(e) => final(io).log().last().2 == Err(e),
+            Err(e) => final(io).log().last().2 == Err(e) && final(io).observed_error(e),
         },
     {
         let path = installed_executable(io)?;
         let parts = resolved(&path,Ghost(name),Ghost(parent));
         let selected = command_words::tool_names(&parts,None,original).unwrap();
         proof { assert(selected.vendor@[0] == b'/'); }
-        Ok((selected.vendor,selected.argv0))
+        Ok((crate::exec_runtime::copy_word(selected.name),selected.vendor,selected.argv0))
     }
 }

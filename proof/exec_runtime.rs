@@ -5,10 +5,12 @@ use vstd::prelude::*;
 use crate::caller::{self, CallerState};
 use crate::command_runtime::{self, caller_hooks, nul_free};
 use crate::command_words::{self, Location, Standalone, StandalonePlan};
+use crate::diagnostic_exit::{self, WriteResult};
 use crate::inheritance::{DescriptorTable, after_exec, after_flags};
 use crate::musl_startup::rust_startup::{self, Runtime as RustRuntime, startup_stdio};
+use crate::native_diagnostic::{self as diag, Formatter};
 use crate::native_invocation::{self, Errno, Image, Linux, ProcessContext, libc};
-use crate::startup_path::{self, Link};
+use crate::startup_path::{self, Link, Lookup};
 
 #[verus_spec(copy => ensures copy@ == bytes@,)]
 pub(super) fn copy_word(bytes: &[u8]) -> Vec<u8> {
@@ -405,7 +407,7 @@ verus! {
     // The packaged invocation consumes the resolved plan. Linux supplies a
     // new image only after the actual restoration and direct replacement.
     fn native_overlay<K:KernelExec>(
-        kernel:K, plan:StandalonePlan, environment:&[Vec<u8>], Ghost(entry):Ghost<Image>,
+        kernel:K, plan:&StandalonePlan, environment:&[Vec<u8>], Ghost(entry):Ghost<Image>,
     ) -> (outcome:(K,Result<(),i32>))
         requires
             kernel.installed() is None, !(kernel.errno_state() is Pending), kernel.image().1 != libc::SIG_ERR,
@@ -416,8 +418,9 @@ verus! {
         ensures
             outcome.0.installed() is Some <==> outcome.1 is Ok,
             outcome.0.frame() == kernel.frame(),
+            outcome.0.image().1 != libc::SIG_ERR,
             outcome.1 matches Err(e) ==> outcome.0.errno_state() == Errno::Read(e),
-            outcome.0.installed() matches Some(image) ==> installed_plan(plan,environment@,entry,kernel.frame().0,image),
+            outcome.0.installed() matches Some(image) ==> installed_plan(*plan,environment@,entry,kernel.frame().0,image),
     {
         let state = plan.caller;
         let ghost initial = kernel.image();
@@ -431,7 +434,7 @@ verus! {
             assert(kernel == expected);
             let before = kernel.image();
             let argv = choose|argv:Seq<Vec<u8>>| #[trigger] exec_prefix(log,caller_hooks(state),
-                plan.vendor@,argv,environment@,reply) && argv.map_values(|w:Vec<u8>| w@) == plan_words(plan);
+                plan.vendor@,argv,environment@,reply) && argv.map_values(|w:Vec<u8>| w@) == plan_words(*plan);
             assert(exec_prefix(log,caller_hooks(state),plan.vendor@,argv,environment@,reply));
             if reply is Ok {
                 assert(log.len() > 0 && (log.last() matches Attempt::Transfer(p,a,e,r) &&
@@ -448,7 +451,7 @@ verus! {
                     assert(after_exec(fd,before.0) == if image.3.contains_key(fd) { Some(image.3[fd]) } else { None });
                 }
                 assert(same_stdio(image.3,entry.0));
-                assert(installed_plan(plan,environment@,entry,initial_frame.0,image));
+                assert(installed_plan(*plan,environment@,entry,initial_frame.0,image));
             } else {
                 assert(!(log.last() matches Attempt::Transfer(_,_,_,r) && r is Ok));
                 assert(match log.last() {
@@ -459,35 +462,111 @@ verus! {
         (kernel,reply)
     }
 
-    enum EntryOutcome { RuntimeFailed(rust_startup::Fatal), LookupFailed(i32), Overlay(Result<(),i32>) }
+    enum EntryOutcome {
+        RuntimeFailed(rust_startup::Fatal),
+        LookupFailed(i32),
+        ExecFailed(Vec<u8>, Vec<u8>, i32),
+        Transferred,
+    }
 
-    fn native_entry<K:KernelExec,I:Link<Error=i32>>(
-        kernel:K, link:&mut I, argc:usize, argv_address:usize, argv:&[Option<Vec<u8>>], environment:&[Vec<u8>],
+    trait ExecLookup: KernelExec {
+        spec fn installed_path(frame:(ProcessContext,Self::Auxiliary)) -> Seq<u8>;
+
+        fn allocate(&self, min:usize) -> (capacity:usize)
+            ensures capacity >= min;
+
+        fn reserve(&self, capacity:usize, more:usize) -> (next:usize)
+            requires more > 0,
+            ensures next >= capacity + more;
+
+        fn read_self_link(&mut self, path:&[u8], capacity:usize) -> (reply:Result<Vec<u8>,i32>)
+            requires path@ == (b"/proc/self/exe")@, capacity > 0, !(old(self).errno_state() is Pending),
+            ensures final(self).frame() == old(self).frame(), final(self).image() == old(self).image(),
+                final(self).installed() == old(self).installed(), !(final(self).errno_state() is Pending),
+                match reply {
+                    Ok(bytes) => {
+                        let target = Self::installed_path(old(self).frame());
+                        bytes@ == target.take(if capacity <= target.len() {capacity as int} else {target.len() as int})
+                    },
+                    Err(error) => final(self).errno_state() == Errno::Read(error),
+                },
+            no_unwind;
+    }
+
+    struct LookupSession<K:ExecLookup> {
+        kernel:K,
+        history:Ghost<Seq<Lookup<i32>>>,
+    }
+
+    impl<K:ExecLookup> Link for LookupSession<K> {
+        type Error = i32;
+        type Frame = (Image,StartupFrame<K::Auxiliary>);
+
+        closed spec fn log(&self) -> Seq<Lookup<i32>> { self.history@ }
+        closed spec fn address(&self) -> Seq<u8> { (b"/proc/self/exe")@ }
+        closed spec fn target(&self) -> Seq<u8> { K::installed_path(self.kernel.frame()) }
+        closed spec fn ready(&self) -> bool { !(self.kernel.errno_state() is Pending) }
+        closed spec fn observed_error(&self, error:i32) -> bool { self.kernel.errno_state() == Errno::Read(error) }
+        closed spec fn frame(&self) -> Self::Frame {
+            (self.kernel.image(), (self.kernel.frame(),self.kernel.installed(),!(self.kernel.errno_state() is Pending)))
+        }
+
+        fn capacity(&self, min:usize) -> usize { self.kernel.allocate(min) }
+        fn grow(&self, capacity:usize, more:usize) -> usize { self.kernel.reserve(capacity,more) }
+        fn read_link(&mut self, path:&[u8], capacity:usize) -> Result<Vec<u8>,i32> {
+            let reply = self.kernel.read_self_link(path,capacity);
+            self.history = Ghost(self.history@.push((path@,capacity,reply)));
+            reply
+        }
+    }
+
+    spec fn entry_ready<K:ExecLookup>(kernel:K, argc:usize, argv:Seq<Option<Vec<u8>>>,
+        environment:Seq<Vec<u8>>, name:int, parent:int) -> bool
+    {
+        let path = K::installed_path(kernel.frame());
+        &&& kernel.installed() is None && !(kernel.errno_state() is Pending) && kernel.faithful_capture()
+        &&& (kernel.image().1 == libc::SIG_DFL || kernel.image().1 == libc::SIG_IGN)
+        &&& startup_path::installed_name(path,name,parent) && nul_free(path)
+        &&& argc <= argv.len() && argc <= isize::MAX
+        &&& K::original_environment(kernel.frame()).1 == environment
+        &&& forall|fd:u32| fd < 3 && #[trigger] kernel.image().0.contains_key(fd) ==>
+                !kernel.image().0[fd].close_on_exec
+        &&& forall|i:int| 0 <= i < argc ==> (#[trigger] argv[i] matches Some(word) && nul_free(word@))
+    }
+
+    spec fn vendor_at(path:Seq<u8>, name:int) -> Seq<u8> {
+        path.take(name).push(b'.') + path.skip(name) + command_words::WRAPPED@
+    }
+
+    spec fn transferred<K:ExecLookup>(entry:K, image:native_invocation::InstalledImage,
+        argc:usize, argv:Seq<Option<Vec<u8>>>, name:int) -> bool
+    {
+        let target = K::installed_path(entry.frame());
+        &&& image.0 == vendor_at(target,name)
+        &&& image.1.map_values(|w:Vec<u8>| w@) == if argc == 0 { seq![target.skip(name)] }
+            else { argv.take(argc as int).map_values(|word:Option<Vec<u8>>| (word->Some_0)@) }
+        &&& image.2 == K::original_environment(entry.frame()).1 && image.4 == entry.image().1
+        &&& image.5 == entry.frame().0 && same_stdio(image.3,entry.image().0)
+    }
+
+    fn native_entry<K:ExecLookup>(
+        kernel:K, argc:usize, argv_address:usize, argv:&[Option<Vec<u8>>], environment:&[Vec<u8>],
         Ghost(name):Ghost<int>, Ghost(parent):Ghost<int>,
     ) -> (outcome:(K,EntryOutcome))
-        requires
-            kernel.installed() is None, !(kernel.errno_state() is Pending), kernel.faithful_capture(),
-            kernel.image().1 == libc::SIG_DFL || kernel.image().1 == libc::SIG_IGN,
-            old(link).log().len() == 0, startup_path::installed_name(old(link).target(),name,parent),
-            nul_free(old(link).target()), argc <= argv.len(), argc <= isize::MAX,
-            K::original_environment(kernel.frame()).1 == environment@,
-            forall|fd:u32| fd < 3 && #[trigger] kernel.image().0.contains_key(fd) ==>
-                !kernel.image().0[fd].close_on_exec,
-            forall|i:int| 0 <= i < argc ==> (#[trigger] argv@[i] matches Some(word) && nul_free(word@)),
+        requires entry_ready(kernel,argc,argv@,environment@,name,parent),
         ensures
-            outcome.0.installed() is Some <==> (outcome.1 matches EntryOutcome::Overlay(reply) && reply is Ok),
+            outcome.0.installed() is Some <==> outcome.1 is Transferred,
             outcome.0.frame() == kernel.frame(),
-            outcome.1 matches EntryOutcome::LookupFailed(error) ==> final(link).log().last().2 == Err(error),
-            outcome.1 matches EntryOutcome::Overlay(Err(error)) ==> outcome.0.errno_state() == Errno::Read(error),
-            outcome.0.installed() matches Some(image) ==> {
-                let target = old(link).target();
-                &&& image.0 == target.take(name).push(b'.') + target.skip(name) + command_words::WRAPPED@
-                &&& image.1.map_values(|w:Vec<u8>| w@) == if argc == 0 { seq![target.skip(name)] }
-                    else { argv@.take(argc as int).map_values(|word:Option<Vec<u8>>| (word->Some_0)@) }
-                &&& image.2 == K::original_environment(kernel.frame()).1 && image.4 == kernel.image().1
-                &&& image.5 == kernel.frame().0
-                &&& same_stdio(image.3,kernel.image().0)
+            outcome.1 matches EntryOutcome::LookupFailed(error) ==>
+                outcome.0.errno_state() == Errno::Read(error) && outcome.0.image().1 == libc::SIG_IGN,
+            outcome.1 matches EntryOutcome::ExecFailed(basename, program, error) ==> {
+                let target = K::installed_path(kernel.frame());
+                &&& outcome.0.errno_state() == Errno::Read(error)
+                &&& outcome.0.image().1 != libc::SIG_ERR
+                &&& basename@ == target.skip(name)
+                &&& program@ == vendor_at(target,name)
             },
+            outcome.0.installed() matches Some(image) ==> transferred(kernel,image,argc,argv@,name),
     {
         let ghost entry = kernel.image();
         let (mut kernel,caller,_) = native_invocation::startup(kernel);
@@ -504,7 +583,10 @@ verus! {
         let original = pinned_args(argc,argv);
         let ghost words = original@;
         let (first,arguments) = command_words::capture(original.into_iter());
-        let (vendor,argv0) = match startup_path::adjacent(link,first,Ghost(name),Ghost(parent)) {
+        let mut lookup = LookupSession { kernel, history:Ghost(Seq::empty()) };
+        let result = startup_path::adjacent(&mut lookup,first,Ghost(name),Ghost(parent));
+        let kernel = lookup.kernel;
+        let (basename,vendor,argv0) = match result {
             Ok(parts) => parts,
             Err(error) => return (kernel,EntryOutcome::LookupFailed(error)),
         };
@@ -524,7 +606,7 @@ verus! {
             }
         }
         let plan = StandalonePlan { vendor,argv0,arguments,caller };
-        let ghost target = old(link).target();
+        let ghost target = K::installed_path(kernel.frame());
         proof {
             let expected = if argc == 0 { seq![target.skip(name)] }
                 else { argv@.take(argc as int).map_values(|word:Option<Vec<u8>>| (word->Some_0)@) };
@@ -534,8 +616,66 @@ verus! {
                 }
             }
         }
-        let (kernel,reply) = native_overlay(kernel,plan,environment,Ghost(entry));
-        (kernel,EntryOutcome::Overlay(reply))
+        let (kernel,reply) = native_overlay(kernel,&plan,environment,Ghost(entry));
+        match reply {
+            Ok(()) => (kernel,EntryOutcome::Transferred),
+            Err(error) => (kernel,EntryOutcome::ExecFailed(basename,plan.vendor,error)),
+        }
+    }
+
+    enum RunOutcome<K> {
+        RuntimeFailed(rust_startup::Fatal),
+        Transferred,
+        StartupFailed(u8, i32, WriteResult, Ghost<K>),
+        ExecFailed(i32, i32, Option<WriteResult>, Ghost<K>),
+    }
+
+    fn run_packaged<K:ExecLookup + diag::Linux + Formatter>(
+        kernel:K, argc:usize, argv_address:usize, argv:&[Option<Vec<u8>>], environment:&[Vec<u8>],
+        Ghost(name):Ghost<int>, Ghost(parent):Ghost<int>,
+    ) -> (outcome:(K,RunOutcome<K>))
+        requires entry_ready(kernel,argc,argv@,environment@,name,parent),
+        ensures
+            outcome.0.installed() is Some <==> outcome.1 is Transferred,
+            outcome.0.frame().0 == kernel.frame().0,
+            outcome.0.installed() matches Some(image) ==> transferred(kernel,image,argc,argv@,name),
+            match outcome.1 {
+                RunOutcome::StartupFailed(code,error,receipt,before) => {
+                    &&& code == 1 && before@.frame() == kernel.frame()
+                    &&& before@.errno_state() == Errno::Read(error)
+                    &&& diag::stderr_after(&before@,&outcome.0)
+                    &&& diag::printed(&before@,&outcome.0,
+                        diag::message(K::spelling(),(b"tool")@,None,Some(error)),receipt)
+                },
+                RunOutcome::ExecFailed(code,error,report,before) => {
+                    let path = K::installed_path(kernel.frame());
+                    &&& code == 127 && before@.frame() == kernel.frame()
+                    &&& before@.errno_state() == Errno::Read(error) && before@.image().0 == outcome.0.image().0
+                    &&& match report {
+                        Some(receipt) => diag::stderr_after(&before@,&outcome.0) &&
+                            diag::printed(&before@,&outcome.0,diag::message(K::spelling(),path.skip(name),
+                                Some(vendor_at(path,name)),Some(error)),receipt),
+                        None => outcome.0.image() == before@.image() && outcome.0.frame() == before@.frame(),
+                    }
+                },
+                _ => true,
+            },
+    {
+        let (mut kernel,result) = native_entry(kernel,argc,argv_address,argv,environment,Ghost(name),Ghost(parent));
+        let before = Ghost(kernel);
+        let result = match result {
+            EntryOutcome::RuntimeFailed(reason) => RunOutcome::RuntimeFailed(reason),
+            EntryOutcome::Transferred => RunOutcome::Transferred,
+            EntryOutcome::LookupFailed(error) => {
+                let (code,receipt) = diagnostic_exit::startup_failure(&mut kernel,Some(error));
+                RunOutcome::StartupFailed(code,error,receipt,before)
+            },
+            EntryOutcome::ExecFailed(basename,program,error) => {
+                let (code,receipt) = diagnostic_exit::exec_failure(&mut kernel,&basename,&program,error);
+                RunOutcome::ExecFailed(code,error,receipt,before)
+            },
+        };
+        (kernel,result)
     }
 
     spec fn missing(state: CallerState, slot: u32) -> bool {

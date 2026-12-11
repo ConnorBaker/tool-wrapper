@@ -38,13 +38,13 @@ impl StoreHash {
     /// below the store directory are rejected.
     #[must_use]
     pub fn from_store_path(store_dir: &Path, path: &Path) -> Option<Self> {
-        let mut components = path.strip_prefix(store_dir).ok()?.components();
-        let first = match components.next() {
-            Some(Component::Normal(item)) => Some(item.as_bytes()),
-            _ => None,
+        let suffix = path.strip_prefix(store_dir).ok()?;
+        let mut components = suffix.components();
+        let Some(Component::Normal(item)) = components.next() else {
+            return None;
         };
-        lexical::from_components(first, components.map(|part| part == Component::ParentDir))
-            .map(Self)
+        let has_parent = components.any(|part| matches!(part, Component::ParentDir));
+        lexical::from_component(item.as_bytes(), has_parent).map(Self)
     }
 
     /// Replace nonoverlapping matches with `e` bytes, including bare hashes.
