@@ -304,6 +304,11 @@ let
     inherit muslSrc src vendor;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
+  nativeUnlink = pkgs.callPackage ./native-unlink.nix {
+    inherit muslSrc vendor;
+    gnuSrc = pkgs.glibc.src;
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   nativeForward = pkgs.callPackage ./native-forward.nix { inherit vendor; };
   scratchLease = pkgs.callPackage ./scratch-lease.nix {
     inherit vendor;
@@ -460,6 +465,7 @@ in
   verus = pkgs.runCommand "tool-wrapper-verus-check" { nativeBuildInputs = [ verusRust ]; } ''
     cd ${src}
     LIBRARY_ENTRY=${libraryEntry} REPORT_CLI=${reportCli} PUBLIC_PRODUCER=${publicProducer} STATIC_EXIT=${staticExit} NATIVE_DIAGNOSTIC=${nativeDiagnostic} PUBLIC_EXEC=${publicExec} \
+      NATIVE_UNLINK=${nativeUnlink} \
       NATIVE_PIPES=${nativePipes} NATIVE_GROUP=${nativeGroup} NATIVE_SIGNALS=${nativeSignals} \
       NATIVE_ARCHIVE_API=${archiveApi} \
       NATIVE_ARCHIVE_METADATA=${archiveMetadata} OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} NATIVE_ELF_EDITOR=${nativeElfEditor} NATIVE_ARTIFACT_MUTATION=${nativeArtifactMutation} NATIVE_ARTIFACT_READ=${nativeArtifactRead} RUST_UNIX_FILE_EXT=${unixFileExt} NATIVE_STORE_SCAN=${nativeStoreScan} \

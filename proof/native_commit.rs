@@ -31,6 +31,7 @@ pub(super) enum Call {
     StatusFlags(u32,i32,u32),
     StatAt(u32, i32, Seq<u8>, u32),
     Unlink(u32, i32, Seq<u8>, u32),
+    UnlinkPath(u32, Seq<u8>),
     Close(u32, i32),
 }
 

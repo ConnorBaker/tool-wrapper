@@ -59,6 +59,7 @@ mod public_publication;
 
 #[verus_verify]
 mod native_commit;
+mod native_unlink;
 
 #[verus_verify]
 mod native_direct_output;
