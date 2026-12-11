@@ -16,6 +16,9 @@ runCommand "native-elf-editor" { } ''
     ' "$1"
   }
   wrap() { { echo '{'; cat; echo '}'; } > "$out/$1.rs"; }
+  unsupported() {
+    sed -z 's/io::Error::new(\n *io::ErrorKind::Unsupported,\n *"\([^"]*\)",\n *)/diagnostic(Error::'"$1"', b"\1")/g'
+  }
   section_editor() {
     awk '/^impl<F: FnMut.*sections::Edits /,/^}/' "$artifact" > "$TMPDIR/payload"
     body "$TMPDIR/payload" "    fn $1(" '    ' | sed '1d' | sed "$2" | wrap "payload_$1"
@@ -26,12 +29,20 @@ runCommand "native-elf-editor" { } ''
 
   awk '/^impl<F> elf::Source /,/^}/' "$artifact" > "$TMPDIR/planner"
   body "$TMPDIR/planner" '    fn size(' '    ' | sed '1d;s/self.output.size()/output.size()/' | wrap plan_size
-  body "$TMPDIR/planner" '    fn error(' '    ' | sed '1d;s/elf::Fault::/Fault::/g; s/malformed_elf()/Error::Malformed/;
-    /Fault::Compressed/,+3c\            Fault::Compressed => Error::CompressedSection,' | wrap plan_error
+  body "$TMPDIR/planner" '    fn error(' '    ' | sed '1d;s/elf::Fault::/Fault::/g' |
+    unsupported CompressedSection | wrap plan_error
   body "$TMPDIR/planner" '    fn reserve<' '    ' | sed '1d; /^        items$/d;
     s/\.try_reserve(\(.*\))/self.allocation.try_reserve(items, \1)/; s/|_| io::ErrorKind::OutOfMemory.into()/allocation_error/' | wrap reserve
 
-  body "$reader" '    fn file_bytes_at(' '    ' | sed -n '/metadata_cache::bytes_at(/,/\.map(metadata_cache::Slice::bytes)/p' |
+  body "$reader" '    fn with_pending<' '    ' | sed '1d;
+    s/self.read_error.take()/read_error.take()/;
+    s/read(\&mut pending)/native!("cache_load")/;
+    s/self.read_error.set(\(.*\));/read_error = \1;/' | wrap with_pending
+  body "$reader" '    fn file_bytes_at(' '    ' > "$TMPDIR/file-read"
+  test "$(sed -n '2p' "$TMPDIR/file-read")" = '        self.cache.with_pending(|error| {'
+  test "$(tail -2 "$TMPDIR/file-read")" = "$(printf '%s\n%s' \
+    '            .map(metadata_cache::Slice::bytes)' '        })')"
+  sed -n '/metadata_cache::bytes_at(/,/\.map(metadata_cache::Slice::bytes)/p' "$TMPDIR/file-read" |
     sed '$d; s/metadata_cache::bytes_at/cache::bytes_at/; s/self.file.size()/self.length()/;
       s/\boffset\b/at/g; s/\bcount\b/n/g;
       s/\&self.cache.blocks/self.slots/; s/^                error,/                \&mut pending,/;
@@ -39,8 +50,12 @@ runCommand "native-elf-editor" { } ''
   body "$ranges" 'pub(crate) fn within(' "" | sed -n '/    let range =/,/    Some(bytes)/p' |
     sed '/    proof_decl!/d; /    proof! {/,/^    }/d;
       s/let bytes = \&region\[range\];/let bytes = V::subslice(region,range);/' | wrap memory_window
-  body "$reader" '    fn read_bytes_at(' '    ' |
-    sed -n 's/ *Artifact::Bytes(bytes) => \(.*\),$/\1/p' |
+  body "$reader" '    fn read_bytes_at(' '    ' | sed '1d' > "$TMPDIR/bytes"
+  test "$(sed '/^            Artifact::Bytes(bytes) => /d' "$TMPDIR/bytes")" = "$(printf '%s\n' \
+    '        match self.file {' \
+    '            Artifact::File(_) => self.file_bytes_at(offset, count),' \
+    '        }')"
+  sed -n 's/ *Artifact::Bytes(bytes) => \(.*\),$/\1/p' "$TMPDIR/bytes" |
     sed 's/within(/memory_window::<V>(/; s/offset, count/at, n/; s/ok_or(())/ok_or(Error::Malformed)/' |
     wrap memory_window_call
   body "$reader" '    fn from_header(' '    ' | sed '1d
@@ -53,7 +68,7 @@ runCommand "native-elf-editor" { } ''
   ' | wrap version_fields
   body "$reader" '    fn header(' '    ' | sed '1d' |
     sed -z 's/self\n            \.data\n            \.cache\n            \.finish(Header::parse(self.data), unsupported)/finish_header(parse(self, state), unsupported)/' |
-    sed 's/|| io::Error::other("\(.*\)")/verus_exec_expr!(|| -> (r:Error) ensures r == Error::Identification, { identification_error(b"\1") })/;
+    sed 's/|| io::Error::other("\(.*\)")/verus_exec_expr!(|| -> (r:Error) ensures r == Error::Identification, { diagnostic(Error::Identification, b"\1") })/;
       s/let endian = header.endian()/let _endian = header.ident.endian()/;
       s/\.map_err(|_| unsupported())/.map_err(verus_exec_expr!(|_:Error| -> (r:Error) ensures r == Error::Identification, { unsupported() }))/;
       s/Decoded {/WireTables {/; s/^                header,$/                header: header.header,/;
@@ -79,11 +94,19 @@ runCommand "native-elf-editor" { } ''
   awk '/^impl.*ReadRef.*for NameBytes/,/^}/' "$reader" > "$TMPDIR/names"
   body "$TMPDIR/names" '    fn read_bytes_at_until(' '    ' |
     sed '1d; s/\bread_until(/checked_name(/' | wrap name_bytes
+  awk '/^impl elf::ObjectRow for SectionHeader64/,/^}/' "$reader" > "$TMPDIR/row"
+  body "$TMPDIR/row" "    fn read<" '    ' | sed '1d' | wrap read_row
   body "$reader" '    fn program_count(' '    ' | sed '1d' |
     sed -z 's/data\n                \.cache\n                \.result(header.program_headers(LittleEndian, data))/header.program_headers(LittleEndian, \&data, state)/' |
     sed 's/header.e_phoff(LittleEndian)/header.e_phoff/;
       s/data.cache.result(header.phnum(LittleEndian, data))/header.phnum(LittleEndian, \&data, state)/;
-      s/rows.len()/program_table_len(rows)/; s/malformed_elf()/Error::Malformed/' | wrap program_count
+      s/rows.len()/program_table_len(rows)/' | wrap program_count
+  body "$artifact" 'fn malformed_elf(' "" | sed '1d;
+    s/io::Error::other("\(.*\)")/diagnostic(Error::Malformed, b"\1")/' | wrap malformed_elf
+  body "$reader" '    fn length(' '    ' | sed '1d;s/self.data.file.size()/self.data.length()/' | wrap artifact_length
+  body "$reader" '    fn reject(' '    ' | sed '1d' | unsupported UnsupportedVersion | wrap reject
+  body "$reader" '    fn malformed(' '    ' | sed '1d' | wrap malformed
+  body "$reader" '    fn compressed_names(' '    ' | sed '1d' | unsupported CompressedNames | wrap compressed_names
   body "$reader" '    fn allows(' '    ' | sed '1d; s/(self.policy)(/self.policy.call(/' | wrap version_call
   body "$reader" 'pub(super) fn tables<' "" | sed -n '/    table_driver::admit(/,$p' |
     sed '/data: Metadata { file, cache }/c\        data,
@@ -112,5 +135,4 @@ runCommand "native-elf-editor" { } ''
     '        self.finish(parsed, malformed_elf)'
   test "$(body "$reader" '    fn finish<' '    ' | sed -n '/) -> io::Result<T> {/,$p' | sed '1d')" = \
     '        metadata_cache::finish(self.read_error.take(), parsed, format_error)'
-  grep -Fx '            Artifact::File(_) => self.file_bytes_at(offset, count),' "$reader"
 ''

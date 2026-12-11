@@ -141,8 +141,10 @@ verus! {
                 reply is Err ==> reply == Err(Fatal::Stack),
             no_unwind;
 
-        fn remember_arguments(&mut self, argc: isize, argv: usize)
-            ensures final(self).arguments() == Some((argc,argv)),
+        // The exclusive borrow identifies the two stable std argument cells
+        // in this single-threaded startup phase. Their source performs the stores.
+        fn argument_cells(&mut self) -> (cells: &mut crate::native_arguments::Saved)
+            ensures final(self).arguments() == Some((final(cells).argc,final(cells).argv)),
                 final(self).runtime_frame() == old(self).runtime_frame(),
                 final(self).table() == old(self).table(), final(self).environment() == old(self).environment(),
                 final(self).broken_pipe_used() == old(self).broken_pipe_used(),

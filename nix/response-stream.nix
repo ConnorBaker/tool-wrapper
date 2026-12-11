@@ -52,6 +52,7 @@ runCommand "rust-response-stream" { } ''
       source.scope() == scope,
         old_contents == buf.bytes(), old_room == buf.room(), valid(buf), r.limit == old_limit,
         collected(source.reads()) == before_reads,
+      decreases source.interruptions_left(),
     {
   EOF
     sed -n '867,868p' "$read" | sed 's/r.read(\&mut probe)/r.read(source, \&mut probe)/'
@@ -76,6 +77,7 @@ runCommand "rust-response-stream" { } ''
         valid(buf), start_len == initial.len(),
         initialized(buf, init_until),
         accounts(r, source, buf, initial, prior, original_limit, Seq::<u8>::empty()),
+      decreases r.limit,
   {
   EOF
     sed -n '899,903p' "$read" | sed 's/buf.spare_capacity_mut().len()/buf.capacity() - buf.len()/'
@@ -114,6 +116,7 @@ runCommand "rust-response-stream" { } ''
         buf.bytes().len() + buf_len <= buf.room(),
         initialized(buf, init_until),
         accounts(r, source, buf, initial, prior, original_limit, cursor.bytes@),
+    decreases source.interruptions_left(),
   {
             let ghost before_attempt = cursor.bytes@;
             let ghost before_bytes = collected(source.reads());

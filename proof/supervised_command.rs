@@ -57,7 +57,7 @@ type Bytes = Vec<u8>;
 type Entry = (Bytes, Bytes);
 type Env = Vec<Bytes>;
 
-spec fn nul(bytes: Seq<u8>) -> bool { bytes.contains(0u8) }
+pub(super) open spec fn nul(bytes: Seq<u8>) -> bool { bytes.contains(0u8) }
 
 spec fn entry(row: Entry) -> Seq<u8> { row.0@ + seq![b'='] + row.1@ }
 
@@ -607,7 +607,7 @@ impl Command {
     }
 }
 
-enum Effect {
+pub(super) enum Effect {
     BeforeDirectory(Result<(), i32>),
     ChangeDirectory(Seq<u8>, Result<usize, i32>),
     BeforeHooks(Result<(), i32>),
@@ -616,7 +616,7 @@ enum Effect {
     Exec(Seq<u8>, Seq<Seq<u8>>, usize, usize, Result<(), i32>),
 }
 
-trait Child {
+pub(super) trait Child {
     spec fn trace(&self) -> Seq<Effect>;
     spec fn directory(&self) -> usize;
     spec fn environ(&self) -> usize;
@@ -666,16 +666,20 @@ trait Child {
                     old(self).directory(), old(self).environ(), r));
 }
 
-fn child_cwd<C: Child>(io: &mut C, cwd: Option<&[u8]>) -> (r: Result<(), i32>)
+pub(super) open spec fn cwd_result<C: Child>(before: &C, after: &C, cwd: Option<&[u8]>, r: Result<(),i32>) -> bool {
+    &&& after.environ() == before.environ()
+    &&& match cwd {
+        None => r == Ok(()) && after.trace() == before.trace()
+            && after.directory() == before.directory(),
+        Some(path) => after.trace() == before.trace().push(Effect::ChangeDirectory(
+            path@, match r { Ok(()) => Ok(after.directory()), Err(e) => Err(e) })),
+    }
+    &&& (r is Err ==> after.directory() == before.directory())
+}
+
+pub(super) fn child_cwd<C: Child>(io: &mut C, cwd: Option<&[u8]>) -> (r: Result<(), i32>)
     requires cwd matches Some(path) ==> !nul(path@),
-    ensures final(io).environ() == old(io).environ(),
-        match cwd {
-            None => r == Ok(()) && final(io).trace() == old(io).trace()
-                && final(io).directory() == old(io).directory(),
-            Some(path) => final(io).trace() == old(io).trace().push(Effect::ChangeDirectory(
-                path@, match r { Ok(()) => Ok(final(io).directory()), Err(e) => Err(e) })),
-        },
-        r is Err ==> final(io).directory() == old(io).directory(),
+    ensures cwd_result(old(io), final(io), cwd, r),
 {
     pinned!("chdir")
 }

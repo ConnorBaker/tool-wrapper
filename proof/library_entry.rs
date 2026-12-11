@@ -6,11 +6,7 @@ use crate::{
 };
 use vstd::{prelude::*, std_specs::iter::IteratorSpec};
 
-#[verus_verify]
-#[path = "native_arguments.rs"]
-mod native_arguments;
-
-use native_arguments::{Memory, Saved};
+use crate::native_arguments::{self, Memory, Saved};
 
 verus! {
 

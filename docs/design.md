@@ -110,15 +110,32 @@ or either lookup failure yields `None`. A stable cwd and namespace make
 the two observations evidence of a directory alias. `same_file` compares
 these same two fields from existing metadata snapshots. `special_file`
 follows symlinks and returns true exactly when a successful lookup describes
-a nonregular entry. [Public file helpers](../proof/public_files.rs)
+a nonregular entry. The directory alias check, special-file query and
+regular-input admission use the same status operation. For a byte path
+without NUL it issues one followed status request relative to the live cwd,
+with the original byte spelling. Local rejection of a NUL byte yields
+`EINVAL` before any lookup. A failed lookup retains the original errno
+through the shared operation. The alias and special-file APIs deliberately
+project that failure to `None` and `false` respectively. A regular input
+returns the error. Linux supplies pathname resolution, permission checks
+and the metadata or errno for the single native observation.
+[Public file helpers](../proof/public_files.rs) · [Native status](../proof/native_direct_output.rs)
 
 The Unix cwd adapter returns the first complete NUL-terminated reply to
 the current-directory query, excluding its terminator. A range error
 requires another attempt with strictly more space. Any other error ends
 the query and leaves the directory map's identity lookups untouched.
-This law assumes a live cwd and the pinned libc's reply contract. Progress
-requires returning queries and a finite range-error prefix with successful
-buffer growth.
+The Linux syscall count includes the NUL and bounds the initialized prefix.
+Both libc routes accept a positive absolute reply in the supplied buffer.
+GNU walks ancestors with the same buffer size after a zero or nonabsolute
+reply or `ENAMETOOLONG`. The resulting suffix or terminal errno determines
+the GNU reply. Musl reports `ENOENT` for zero or nonabsolute replies and
+preserves other syscall errors. Both routes return an absolute path on
+success. This law assumes truthful Linux buffer and namespace observations,
+a stable caller buffer, and unmodified thread-local errno. Progress requires
+returning queries and a finite range-error prefix with successful buffer
+growth. Bind mounts can expose the same device and inode with distinct mount
+contexts. [Native cwd refinement](../proof/public_files_cwd.rs) · [Linux getcwd](https://man7.org/linux/man-pages/man3/getcwd.3.html)
 
 A scratch lease names a directory entry. Trailing separators on that entry
 are redundant and are removed before anchoring. The last component must be
@@ -373,6 +390,12 @@ receives that descriptor with the authorized initial length. A standalone
 A failed staged-file sync follows successful editing and leaves installation unattempted. A failed directory sync follows
 successful rename and leaves the file installed with durability unconfirmed.
 These observations remain distinct when every operation returns `EIO`.
+
+A parent open or sync repeats the identical request after a returned
+`EINTR`. Its first success or different errno ends the attempt with that
+reply. When each attempt returns and the unchanged request encounters only
+finitely many consecutive interruptions, the operation reaches that reply.
+[Linux retry contract](./io-model.md#publication)
 
 The four cases are known uninstalled with a cause, installation unknown
 with a cause, installed with durability unknown and a cause, and durably

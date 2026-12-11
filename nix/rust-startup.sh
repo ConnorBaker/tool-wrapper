@@ -41,7 +41,7 @@ grep -Fq '__rust_begin_short_backtrace(main).report().to_i32()' "$reader"
 reader=$rust_src/sys/pal/unix/mod.rs
 {
     echo '{'
-    sed -n '26s/sanitize_standard_fds()/sanitize(io)?/p; 36s/reset_sigpipe(sigpipe)/reset_pipe(io, sigpipe)?/p; 38s/stack_overflow::init()/io.stack_overflow()?/p; 40s/crate::sys::args::init(argc, argv)/io.remember_arguments(argc, argv)/p' "$reader"
+    sed -n '26s/sanitize_standard_fds()/sanitize(io)?/p; 36s/reset_sigpipe(sigpipe)/reset_pipe(io, sigpipe)?/p; 38s/stack_overflow::init()/io.stack_overflow()?/p; 40s/crate::sys::args::init(argc, argv)/io.argument_cells().rust_init(argc, argv)/p' "$reader"
     echo 'Ok(())'
     echo '}'
 } > "$out/pal_init.rs"

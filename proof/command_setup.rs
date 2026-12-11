@@ -32,21 +32,21 @@ impl Credentials {
     }
 }
 
-enum Operation {
+pub(super) enum Operation {
     EffectiveGroup(u32),
     Supplementary(usize,Option<usize>),
     EffectiveUser(u32),
 }
 
-type Receipt = (Operation,Result<(),i32>);
+pub(super) type Receipt = (Operation,Result<(),i32>);
 
-struct State {
+pub(super) struct State {
     gid: u32,
     uid: u32,
     groups: Seq<u32>,
 }
 
-spec fn after(state: State, observed: Receipt) -> State {
+pub(super) closed spec fn after(state: State, observed: Receipt) -> State {
     match observed {
         (Operation::EffectiveGroup(gid),Ok(())) => State { gid,..state },
         (Operation::EffectiveUser(uid),Ok(())) => State { uid,..state },
@@ -55,7 +55,7 @@ spec fn after(state: State, observed: Receipt) -> State {
     }
 }
 
-spec fn credentials_at(initial: State, log: Seq<Receipt>) -> State
+pub(super) closed spec fn credentials_at(initial: State, log: Seq<Receipt>) -> State
     decreases log.len(),
 {
     if log.len() == 0 { initial }
@@ -82,7 +82,7 @@ spec fn fatal(event: Receipt) -> Option<i32> {
     }
 }
 
-spec fn completed(c: Credentials, observations: Seq<Receipt>, r: Result<(),i32>) -> bool {
+pub(super) closed spec fn completed(c: Credentials, observations: Seq<Receipt>, r: Result<(),i32>) -> bool {
     &&& observations.map_values(|e: Receipt| e.0).is_prefix_of(requested(c))
     &&& forall|i: int| 0 <= i < observations.len() - 1 ==> fatal(#[trigger] observations[i]) is None
     &&& match r {
@@ -92,7 +92,7 @@ spec fn completed(c: Credentials, observations: Seq<Receipt>, r: Result<(),i32>)
     }
 }
 
-trait Linux {
+pub(super) trait Linux {
     spec fn credentials(&self) -> State;
     spec fn trace(&self) -> Seq<Receipt>;
 
@@ -111,7 +111,7 @@ trait Linux {
 }
 
 impl Credentials {
-    fn apply<K: Linux>(&self, io: &mut K) -> (r: Result<(),i32>)
+    pub(super) fn apply<K: Linux>(&self, io: &mut K) -> (r: Result<(),i32>)
         ensures old(io).trace().is_prefix_of(final(io).trace()),
             completed(*self,final(io).trace().skip(old(io).trace().len() as int),r),
             final(io).credentials() == credentials_at(old(io).credentials(),

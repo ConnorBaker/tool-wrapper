@@ -16,6 +16,7 @@ runCommand "native-publication-commit" { } ''
   for arch in aarch64 x86_64; do
     grep -Fxq 'pub const EINTR: u32 = 4;' "$arch/errno.rs"
     grep -Fxq 'pub const ENOENT: u32 = 2;' "$arch/errno.rs"
+    grep -Fxq 'pub const EINVAL: u32 = 22;' "$arch/errno.rs"
     {
       echo 'vstd::prelude::verus! {'
       sed -n -E '/^(pub const (O_(RDONLY|RDWR|NOFOLLOW|NOCTTY|NONBLOCK|CLOEXEC|DIRECTORY|LARGEFILE)|AT_FDCWD|AT_SYMLINK_NOFOLLOW|S_IFMT|S_IFREG|RENAME_NOREPLACE|__NR_(open|openat|renameat|renameat2|fsync|newfstatat|fstat|unlinkat|close))): /p' "$arch/general.rs" | sed -E 's/__NR_([[:alnum:]]+)/__NR_\U\1/'
@@ -25,6 +26,8 @@ runCommand "native-publication-commit" { } ''
 
   for platform in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
     (cd "$platform/std/src" && sha256sum --check) <<'HASHES'
+  918a4e12fdb6786d3ec600dd4b699230b640889f4e5ef4b56671772107f42a40  ../../core/src/ffi/c_str.rs
+  59c4767c527acfe425121a0826ba2e7b4329d2dce00e976ae56df0e0babaf2a0  ../../alloc/src/ffi/c_str.rs
   9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
   baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  os/fd/owned.rs
   61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
@@ -53,6 +56,7 @@ runCommand "native-publication-commit" { } ''
     echo 'verus_exec_expr!({'
     echo 'loop'
     echo 'invariant interrupted(call,start,io.history()),'
+    echo 'decreases io.interruptions_left(call),'
     echo '{'
     echo 'let ghost prior = io.history();'
     echo "let reply = $1;"
@@ -181,6 +185,20 @@ runCommand "native-publication-commit" { } ''
     echo '}'
   } > "$out/entry-fields.rs"
   awk '/^    pub[(]crate[)] fn at[(]/,/^    }/' "$identity" | sed -n 's/statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)/entry_result(statat(io, abi, cwd, path, nofollow))/p' > "$out/entry-at.rs"
+  # Both Rustix byte-slice paths give the callback the unchanged bytes
+  # with one final NUL, or reject an embedded NUL before the callback.
+  sed -n '/^impl Arg for &\[u8\] {/,/^}/p' path/arg.rs | grep -Fxq '        with_c_str(self, f)'
+  grep -Fxq '        ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, bytes.len());' path/arg.rs
+  grep -Fxq '    match CStr::from_bytes_with_nul(unsafe { slice::from_raw_parts(buf_ptr, bytes.len() + 1) }) {' path/arg.rs
+  grep -Fxq '        f(&CString::new(bytes).map_err(|_cstr_err| io::Errno::INVAL)?)' path/arg.rs
+  grep -Fq "buf_ptr.add(bytes.len()).write(b'" path/arg.rs
+  grep -Fxq '        Err(_) => Err(io::Errno::INVAL),' path/arg.rs
+  awk '/^    pub[(]crate[)] fn follow[(]/,/^    }/' "$identity" | sed '1d;$d' | sed \
+    -e '/use rustix::fs::{AtFlags, CWD, statat};/d' \
+    -e 's/statat(CWD, path, AtFlags::empty())/entry_result(statat_bytes(io, abi, cwd, path, 0))/' \
+    -e 's/statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)/entry_result(statat_bytes(io, abi, cwd, path, 256))/' \
+    -e '/^[[:space:]]*\.map(Self::from_stat)$/d; /^[[:space:]]*\.map_err(Into::into)$/d' \
+    > "$out/entry-follow.rs"
   awk '/^    pub[(]crate[)] fn from_file[(]/,/^    }/' "$identity" | sed -n 's/rustix::fs::fstat(file)/entry_result(fstat(io, abi, file))/p' > "$out/entry-file.rs"
   grep -Fxq '            .map(Self::from_stat)' "$identity"
   grep -Fxq '            .map_err(Into::into)' "$identity"

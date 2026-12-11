@@ -75,6 +75,13 @@ impl PendingOutput {
     /// Any rename syscall error, including a racing create-only collision, yields
     /// `PublishError::PublicationUnknown` with its original error. A remote
     /// filesystem can install the file and then report failure.
+    ///
+    /// # Panics
+    ///
+    /// An editor panic propagates before sync or installation. Unwinding
+    /// drops the staged file descriptor and attempts to remove the staging
+    /// directory. Writes already performed by the editor can remain visible
+    /// through other open handles.
     pub fn publish(
         self,
         edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,

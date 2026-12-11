@@ -75,6 +75,8 @@ pub(super) trait Kernel {
     spec fn scope(&self) -> SeekScope<Self::Error>;
     spec fn read_calls(&self) -> Seq<ReadCall<Self::Error>>;
     spec fn errno_reads(&self) -> nat;
+    // Finite consecutive EINTR replies at this read position.
+    spec fn interruptions_left(&self) -> nat;
     spec fn pending_errno(&self) -> Option<Self::Error>;
     spec fn raw_errno(e: Self::Error) -> Option<i32>;
     spec fn interrupted_kind(e: Self::Error) -> bool;
@@ -107,6 +109,8 @@ pub(super) trait Kernel {
                 fd, available, count, reply: final(self).read_calls().last().reply,
             }),
             final(self).read_calls().last().returned(raw),
+            final(self).read_calls().last().reply matches Err(e) && Self::raw_errno(e) == Some(EINTR) ==>
+                final(self).interruptions_left() < old(self).interruptions_left(),
             match final(self).read_calls().last().reply {
                 Ok(bytes) => final(buf)@.take(raw as int) == bytes,
                 Err(e) => final(self).pending_errno() == Some(e) && Self::raw_errno(e) is Some,
@@ -123,6 +127,8 @@ pub(super) trait Kernel {
                 fd, available: cursor.available, count, reply: final(self).read_calls().last().reply,
             }),
             final(self).read_calls().last().returned(raw),
+            final(self).read_calls().last().reply matches Err(e) && Self::raw_errno(e) == Some(EINTR) ==>
+                final(self).interruptions_left() < old(self).interruptions_left(),
             final(self).read_calls().last().reply matches Err(e) ==>
                 final(self).pending_errno() == Some(e) && Self::raw_errno(e) is Some;
 
@@ -131,6 +137,7 @@ pub(super) trait Kernel {
         ensures final(self).scope() == old(self).scope(),
             final(self).read_calls() == old(self).read_calls(),
             final(self).errno_reads() == old(self).errno_reads() + 1,
+            final(self).interruptions_left() == old(self).interruptions_left(),
             old(self).pending_errno() == Some(e);
 }
 
@@ -221,6 +228,7 @@ impl<K: Kernel> Reader for File<K> {
 
     closed spec fn scope(&self) -> Self::Scope { self.inner.scope() }
     closed spec fn reads(&self) -> Seq<Transfer<Self::Error>> { projection(self.inner.read_calls()) }
+    closed spec fn interruptions_left(&self) -> nat { self.inner.interruptions_left() }
     closed spec fn retryable(error: Self::Error) -> bool {
         match K::raw_errno(error) { Some(errno) => errno == EINTR, None => K::interrupted_kind(error) }
     }

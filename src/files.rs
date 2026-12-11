@@ -26,12 +26,12 @@ pub use crate::file_identity::Version as FileVersion;
 use crate::file_identity::{Entry, FileIdentity, Version, same_identity};
 use crate::path_prefix_map::PathPrefixMap;
 use crate::process::{RunCompletion, RunReport, Tool};
-use rustix::fs::{AtFlags, CWD, FileType, MemfdFlags, Mode, OFlags, statat};
+use rustix::fs::{MemfdFlags, Mode, OFlags};
 use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd, retry_on_intr};
 use std::env;
 use std::ffi::{CStr, OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File, Metadata};
+use std::fs::{File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -218,7 +218,7 @@ pub(crate) fn file_identity(info: &Metadata) -> FileIdentity {
 /// A missing path or failed metadata lookup returns `false`.
 #[must_use]
 pub fn special_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|info| !info.is_file())
+    Entry::follow(path.as_os_str().as_bytes()).is_ok_and(|info| !info.regular)
 }
 
 pub(crate) fn open_nonblocking(path: impl AsRef<Path>, flags: OFlags) -> io::Result<File> {
@@ -244,8 +244,7 @@ impl read_budget::RegularFiles for RegularInput {
     type Metadata = FileVersion;
 
     fn path_regular(&mut self, path: &[u8]) -> io::Result<bool> {
-        let metadata = statat(CWD, OsStr::from_bytes(path), AtFlags::empty())?;
-        Ok(FileType::from_raw_mode(metadata.st_mode) == FileType::RegularFile)
+        Ok(Entry::follow(path)?.regular)
     }
 
     fn open(&mut self, path: &[u8]) -> io::Result<File> {
@@ -461,6 +460,11 @@ impl GeneratedFile {
     /// already have resized or written the opened inode. An unlink removes a name and existing
     /// handles can continue reading the inode. Keep its pathname binding stable
     /// between the cleanup lookup and unlink.
+    ///
+    /// # Panics
+    ///
+    /// An editor panic propagates. Unwinding drops the opened file descriptor.
+    /// The output name and writes that the editor already performed remain.
     pub fn edit(
         self,
         update: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
@@ -481,6 +485,11 @@ impl GeneratedFile {
     /// A read or callback failure before any write also triggers the cleanup
     /// in [`Self::edit`]. A write failure may leave resized or partially written
     /// data visible through other handles.
+    ///
+    /// # Panics
+    ///
+    /// A rewrite callback panic propagates before the wrapper resizes or
+    /// writes the output. The same unwind rules as [`Self::edit`] apply.
     pub fn rewrite_text(
         self,
         rewrite: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
@@ -492,6 +501,7 @@ impl GeneratedFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -521,6 +531,45 @@ mod tests {
             assert!(write!(writer, "{}", quoted_path(path)).is_err());
             assert_eq!(writer.0, complete.as_bytes()[..limit]);
         }
+    }
+
+    #[test]
+    fn followed_status_distinguishes_symlink_targets_and_lookup_failures() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let target_file = root.path().join("regular");
+        let target_dir = root.path().join("directory");
+        fs::write(&target_file, b"contents")?;
+        fs::create_dir(&target_dir)?;
+
+        let file_link = root.path().join(OsStr::from_bytes(b"file-\xff"));
+        let dir_link = root.path().join(OsStr::from_bytes(b"dir-\xff"));
+        let dangling = root.path().join("dangling");
+        symlink(&target_file, &file_link)?;
+        symlink(&target_dir, &dir_link)?;
+        symlink(root.path().join("missing"), &dangling)?;
+
+        assert!(!special_file(&file_link));
+        assert!(special_file(&dir_link));
+        assert!(!special_file(&dangling));
+        assert_eq!(
+            Entry::follow(dangling.as_os_str().as_bytes())
+                .err()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::ENOENT)
+        );
+
+        let bytes = dir_link.as_os_str().as_bytes();
+        for suffix_length in [1, 1024] {
+            let mut invalid = bytes.to_vec();
+            invalid.resize(bytes.len() + suffix_length, 0);
+            assert!(!special_file(Path::new(OsStr::from_bytes(&invalid))));
+            assert_eq!(
+                Entry::follow(&invalid).err().unwrap().raw_os_error(),
+                Some(libc::EINVAL)
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -615,6 +664,46 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(OsStr::from_bytes(&staged))?, b"replacement");
         assert_eq!(fs::read(path)?, b"input");
+        Ok(())
+    }
+
+    #[test]
+    fn generated_editor_unwind_preserves_output_and_releases_descriptor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("generated");
+        let tracked = GeneratedFile::new(output.clone())?;
+        fs::write(&output, b"original")?;
+        let mut descriptor = None;
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tracked.edit(|artifact| {
+                let Artifact::File(file) = artifact else {
+                    unreachable!();
+                };
+                descriptor = Some(file.handle().as_raw_fd());
+                artifact.write(1, b"XX")?;
+                std::panic::panic_any("direct editor")
+            })
+        }));
+        assert_eq!(failure.unwrap_err().downcast_ref(), Some(&"direct editor"));
+        assert_eq!(fs::read(&output)?, b"oXXginal");
+        let proc_path = format!("/proc/self/fd/{}", descriptor.unwrap());
+        assert_ne!(
+            fs::read_link(proc_path).ok(),
+            Some(fs::canonicalize(&output)?)
+        );
+
+        let output = directory.path().join("snapshot");
+        let tracked = GeneratedFile::new(output.clone())?;
+        fs::write(&output, b"\xff\x00")?;
+        let failure = std::panic::catch_unwind(|| {
+            tracked.rewrite_text(|snapshot| {
+                assert_eq!(snapshot, b"\xff\x00");
+                std::panic::panic_any("byte editor")
+            })
+        });
+        assert_eq!(failure.unwrap_err().downcast_ref(), Some(&"byte editor"));
+        assert_eq!(fs::read(output)?, b"\xff\x00");
         Ok(())
     }
 

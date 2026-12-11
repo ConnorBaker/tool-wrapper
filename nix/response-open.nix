@@ -19,27 +19,15 @@ runCommand "native-regular-input-branches" { } ''
   EOF_SUMS
   mkdir -p "$out"
 
-  # The independent public special-file helper uses std's mode predicate.
-  sed -n '755p' "$unix" | grep -Fq 'self.is(libc::S_IFREG)'
-  sed -n '762p' "$unix" | grep -Fq 'self.masked() == mode'
-  {
-    echo '{'
-    sed -n '766p' "$unix" | sed 's/self.mode/mode/;s/libc::S_IFMT/0xf000/'
-    echo ' == 0x8000'
-    echo '}'
-  } > "$out/is_file.rs"
   fragment() { awk -v start="$1" '$0 ~ start,/^    }/' regular | sed '1d;$d'; }
   {
     echo 'verus_exec_expr!({'
     fragment '^    fn path_regular[(]' | sed \
-      -e 's/let metadata = statat(.*)?;/let r = self.0.path_stat(path); proof! { recorded::<N>(before,Native::PathStat(path@,r)); } let metadata = r?;/' \
-      -e 's/FileType::from_raw_mode(metadata.st_mode) == FileType::RegularFile/regular_mode(metadata.mode)/'
+      -e 's/Ok(Entry::follow(path)?.regular)/let r = self.0.path_stat(path); proof! { recorded::<N>(before,Native::PathStat(path@,r)); } Ok(r?.regular)/'
     echo '})'
   } > "$out/path_regular.rs"
   fragment '^    fn path_regular[(]' | sed -n \
-    -e 's/.*statat(CWD, OsStr::from_bytes(path), AtFlags::empty())?;/statat(io, abi, cwd, path, 0)/p' \
-    -e 's/.*statat(CWD, OsStr::from_bytes(path), AtFlags::SYMLINK_NOFOLLOW)?;/statat(io, abi, cwd, path, 256)/p' \
-    > "$out/response-path-stat.rs"
+    's/Ok(Entry::follow(path)?.regular)/entry_follow(io, abi, path)/p' > "$out/response-path-stat.rs"
   {
     echo 'verus_exec_expr!({'
     fragment '^    fn stat[(]' | sed \
@@ -73,6 +61,7 @@ runCommand "native-regular-input-branches" { } ''
     cat <<'EOF_INVARIANT'
     invariant events::<N>(self.0.log()) == before,
       attempts::<N>(initial,self.0.log(),path@,flags,mode),
+    decreases self.0.interruptions_left(),
     {
       let ghost history = self.0.log();
       let result = self.0.open_path(path, flags, mode);

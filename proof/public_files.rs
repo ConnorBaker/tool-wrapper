@@ -11,8 +11,10 @@ use crate::response_input::{
 };
 use crate::response_stage::{Kernel, LinuxDescriptors};
 use crate::{
-    file_identity::{FileIdentity, same_identity},
-    native_metadata::{Stat, file_identity, is_file, regular},
+    file_identity::{Entry, FileIdentity, same_identity},
+    native_commit::{Abi, Call, Reply},
+    native_direct_output::{PathIo, entry_follow, followed_entry},
+    native_metadata::{Stat, file_identity},
     path_coordinates::WorkingDirectory,
     remap::{self, mapped, mapped_directory},
 };
@@ -23,6 +25,10 @@ use crate::{
 
 use std::sync::Arc;
 use vstd::prelude::*;
+
+#[path = "public_files_cwd.rs"]
+mod cwd_native;
+use cwd_native::{CwdKernel, Libc, Observation, getcwd, resolved};
 
 verus! {
 
@@ -142,14 +148,17 @@ fn descriptor_file<U:Utf8,K:pwrite::Kernel>(file:&K) -> (path:Vec<u8>)
 
 type Bytes = Seq<u8>;
 type Rules = Seq<(Bytes,Bytes)>;
-type Sample<E> = (Bytes,Result<Stat,E>);
+type Sample<E> = (Bytes,Result<Entry,E>);
+type Receipt = (Sample<i32>, Seq<(Call,Reply)>);
 
 pub(crate) trait Follow {
     type Error;
     spec fn samples(&self) -> Seq<Sample<Self::Error>>;
+    spec fn connected(&self) -> bool;
 
-    fn stat(&mut self, path: &[u8]) -> (reply: Result<Stat,Self::Error>)
-        ensures final(self).samples() == old(self).samples().push((path@,reply));
+    fn stat(&mut self, path: &[u8]) -> (reply: Result<Entry,Self::Error>)
+        requires old(self).connected(),
+        ensures final(self).connected(), final(self).samples() == old(self).samples().push((path@,reply));
 }
 
 spec fn bytes(path: Option<Vec<u8>>) -> Option<Bytes> {
@@ -157,12 +166,13 @@ spec fn bytes(path: Option<Vec<u8>>) -> Option<Bytes> {
 }
 
 impl<S: Follow> remap::Directories for S {
-    type Status = Result<Stat,S::Error>;
+    type Status = Result<Entry,S::Error>;
 
     closed spec fn samples(&self) -> Seq<Sample<S::Error>> { Follow::samples(self) }
+    closed spec fn connected(&self) -> bool { Follow::connected(self) }
 
     closed spec fn identity_of(status: Self::Status) -> Option<FileIdentity> {
-        match status { Ok(s) => Some((s.dev,s.ino)), Err(_) => None }
+        match status { Ok(s) => Some(s.version.sampled_identity()), Err(_) => None }
     }
 
     fn identity(&mut self, path: &[u8]) -> (id: Option<FileIdentity>) {
@@ -170,16 +180,77 @@ impl<S: Follow> remap::Directories for S {
     }
 }
 
+spec fn calls(receipts:Seq<Receipt>) -> Seq<(Call,Reply)>
+    decreases receipts.len(),
+{
+    if receipts.len() == 0 { Seq::empty() }
+    else { calls(receipts.drop_last()) + receipts.last().1 }
+}
+
+struct NativeFollow<I:PathIo> {
+    io:I,
+    abi:Abi,
+    base:Ghost<Seq<(Call,Reply)>>,
+    receipts:Ghost<Seq<Receipt>>,
+}
+
+impl<I:PathIo> NativeFollow<I> {
+    spec fn observes(&self) -> bool {
+        self.io.history() == self.base@ + calls(self.receipts@)
+            && forall|i:int| 0 <= i < self.receipts@.len() ==>
+                #[trigger] followed_entry(self.abi,self.receipts@[i].0.0,self.receipts@[i].1,self.receipts@[i].0.1)
+    }
+
+    fn new(io:I,abi:Abi) -> (view:Self)
+        ensures Follow::samples(&view).len() == 0, view.observes(), view.io == io, view.abi == abi,
+    {
+        let ghost base = io.history();
+        NativeFollow { io, abi, base:Ghost(base), receipts:Ghost(Seq::empty()) }
+    }
+}
+
+impl<I:PathIo> Follow for NativeFollow<I> {
+    type Error = i32;
+
+    closed spec fn samples(&self) -> Seq<Sample<i32>> {
+        self.receipts@.map_values(|receipt:Receipt| receipt.0)
+    }
+
+    closed spec fn connected(&self) -> bool { self.observes() }
+
+    fn stat(&mut self,path:&[u8]) -> (reply:Result<Entry,i32>) {
+        let ghost before = self.io.history();
+        let ghost receipts = self.receipts@;
+        let reply = entry_follow(&mut self.io,self.abi,path);
+        proof {
+            let suffix = self.io.history().skip(before.len() as int);
+            let record:Receipt = ((path@,reply),suffix);
+            self.receipts = Ghost(receipts.push(record));
+            assert(self.receipts@.drop_last() =~= receipts);
+            assert(self.io.history() =~= before+suffix);
+            assert(self.io.history() =~= self.base@+calls(self.receipts@));
+            assert(Follow::samples(self) =~= receipts.map_values(|receipt:Receipt| receipt.0).push(record.0));
+            assert forall|i:int| 0 <= i < self.receipts@.len() implies
+                #[trigger] followed_entry(self.abi,self.receipts@[i].0.0,self.receipts@[i].1,self.receipts@[i].0.1) by {
+                    if i < receipts.len() { assert(self.receipts@[i] == receipts[i]); }
+                };
+        }
+        reply
+    }
+}
+
 struct PathPrefixMap(Vec<(Vec<u8>,Vec<u8>)>);
 
 const ERANGE: i32 = 34;
-type CwdSample = (usize, Result<Seq<u8>,i32>);
+type CwdSample = (usize, Result<Seq<u8>,i32>, Seq<Observation>);
 
-spec fn cwd_capture(before: Seq<CwdSample>, after: Seq<CwdSample>, report: Result<Seq<u8>,i32>) -> bool {
+spec fn cwd_capture(libc: Libc, before: Seq<CwdSample>, after: Seq<CwdSample>, report: Result<Seq<u8>,i32>) -> bool {
     &&& before.is_prefix_of(after)
     &&& after.len() > before.len()
     &&& after.last().1 == report
     &&& cwd_reports(after) == cwd_reports(before).push(report)
+    &&& forall|i:int| before.len() <= i < after.len() ==>
+        resolved(libc, (#[trigger] after[i]).0, after[i].2, after[i].1)
     &&& forall|i:int| before.len() <= i < after.len() - 1 ==>
         #[trigger] after[i].1 == Err(ERANGE) && after[i].0 < after[i+1].0
 }
@@ -196,50 +267,37 @@ spec fn cwd_reply(r: Result<Vec<u8>,i32>) -> Result<Seq<u8>,i32> {
     match r { Ok(path) => Ok(path@), Err(error) => Err(error) }
 }
 
-trait CwdKernel {
-    spec fn calls(&self) -> Seq<CwdSample>;
-    spec fn range_errors_left(&self) -> nat;
-
-    fn allocate(&self, requested: usize) -> (capacity: usize)
-        requires requested == 512,
-        ensures capacity >= requested;
-
-    fn getcwd(&mut self, capacity: usize) -> (response: Result<Vec<u8>,i32>)
-        requires capacity >= 512,
-        ensures final(self).calls() == old(self).calls().push((capacity,cwd_reply(response))),
-            response == Err(ERANGE) ==> capacity < usize::MAX && final(self).range_errors_left() < old(self).range_errors_left(),
-            response matches Ok(path) ==> path.len() < capacity && !path@.contains(0) &&
-                crate::path_coordinates::clean_root(path@);
-
-    fn grow(&self, capacity: usize, needed: usize) -> (next: usize)
-        requires capacity < usize::MAX, needed == 1,
-        ensures next > capacity;
-}
-
-struct Cwd<K> { kernel: K }
+struct Cwd<K> { kernel: K, calls: Ghost<Seq<CwdSample>> }
 
 impl<K:CwdKernel> Cwd<K> {
     fn current_dir(&mut self) -> (result: Result<Vec<u8>,i32>)
-        ensures cwd_capture(old(self).kernel.calls(),final(self).kernel.calls(),cwd_reply(result)),
+        ensures cwd_capture(old(self).kernel.libc(),old(self).calls@,final(self).calls@,cwd_reply(result)),
             result matches Ok(path) ==> crate::path_coordinates::clean_root(path@),
     {
         let mut capacity = include!(concat!(env!("PUBLIC_FILES"), "/cwd-initial.rs"));
-        let ghost prior = old(self).kernel.calls();
+        let ghost prior = old(self).calls@;
         let ghost start = prior.len() as int;
+        let ghost libc = self.kernel.libc();
         loop
-            invariant capacity >= 512, prior == old(self).kernel.calls(), start == prior.len(),
-                prior.is_prefix_of(self.kernel.calls()),
-                cwd_reports(self.kernel.calls()) == cwd_reports(prior),
-                self.kernel.calls().len() > start ==> self.kernel.calls().last().0 < capacity,
-                forall|i:int| start <= i < self.kernel.calls().len() ==>
-                    #[trigger] self.kernel.calls()[i].1 == Err(ERANGE) &&
-                    (i + 1 < self.kernel.calls().len() ==> self.kernel.calls()[i].0 < self.kernel.calls()[i+1].0),
+            invariant capacity >= 512, prior == old(self).calls@, start == prior.len(),
+                prior.is_prefix_of(self.calls@),
+                cwd_reports(self.calls@) == cwd_reports(prior),
+                self.kernel.libc() == libc, libc == old(self).kernel.libc(),
+                forall|i:int| start <= i < self.calls@.len() ==>
+                    resolved(libc, (#[trigger] self.calls@[i]).0, self.calls@[i].2, self.calls@[i].1),
+                self.calls@.len() > start ==> self.calls@.last().0 < capacity,
+                forall|i:int| start <= i < self.calls@.len() ==>
+                    #[trigger] self.calls@[i].1 == Err(ERANGE) &&
+                    (i + 1 < self.calls@.len() ==> self.calls@[i].0 < self.calls@[i+1].0),
             decreases self.kernel.range_errors_left(),
         {
-            let ghost calls = self.kernel.calls();
-            let reply = self.kernel.getcwd(capacity);
+            let ghost calls = self.calls@;
+            let ghost native = self.kernel.observations();
+            let reply = getcwd(&mut self.kernel, capacity);
+            self.calls = Ghost(calls.push((capacity,cwd_reply(reply),
+                self.kernel.observations().skip(native.len() as int))));
             proof {
-                let log = self.kernel.calls();
+                let log = self.calls@;
                 assert(log.drop_last() =~= calls);
                 assert(calls.is_prefix_of(log));
                 assert(prior.is_prefix_of(log));
@@ -267,7 +325,7 @@ impl<K:CwdKernel> WorkingDirectory for Cwd<K> {
     type Error = i32;
 
     closed spec fn observations(&self) -> Seq<Result<Seq<u8>,i32>> {
-        cwd_reports(self.kernel.calls())
+        cwd_reports(self.calls@)
     }
 
     fn current_dir(&mut self) -> Result<Vec<u8>,i32> { Cwd::current_dir(self) }
@@ -276,7 +334,8 @@ impl<K:CwdKernel> WorkingDirectory for Cwd<K> {
 
 fn working_directory<S: Follow>(paths: &PathPrefixMap, cwd: &[u8], status: &mut S)
     -> (result: Option<Vec<u8>>)
-    ensures
+    requires old(status).connected(),
+    ensures final(status).connected(),
         old(status).samples().is_prefix_of(final(status).samples()),
         mapped_directory(mapped(paths.0.deep_view(),cwd@),
             remap::identities::<S>(final(status).samples().skip(old(status).samples().len() as int)),bytes(result)),
@@ -287,7 +346,8 @@ fn working_directory<S: Follow>(paths: &PathPrefixMap, cwd: &[u8], status: &mut 
 fn mapped_working_directory<C: WorkingDirectory,S: Follow>(
     paths: &PathPrefixMap, cwd_source: &mut C, status: &mut S,
 ) -> (result: Option<Vec<u8>>)
-    ensures
+    requires old(status).connected(),
+    ensures final(status).connected(),
         final(cwd_source).observations().len() == old(cwd_source).observations().len() + 1,
         final(cwd_source).observations().drop_last() == old(cwd_source).observations(),
         old(status).samples().is_prefix_of(final(status).samples()),
@@ -304,11 +364,12 @@ fn mapped_working_directory<C: WorkingDirectory,S: Follow>(
 fn mapped_native<K:CwdKernel,S:Follow>(
     paths: &PathPrefixMap, cwd_source: &mut Cwd<K>, status: &mut S,
 ) -> (result: Option<Vec<u8>>)
-    ensures
-        cwd_capture(old(cwd_source).kernel.calls(),final(cwd_source).kernel.calls(),
-            final(cwd_source).kernel.calls().last().1),
+    requires old(status).connected(),
+    ensures final(status).connected(),
+        cwd_capture(old(cwd_source).kernel.libc(),old(cwd_source).calls@,final(cwd_source).calls@,
+            final(cwd_source).calls@.last().1),
         old(status).samples().is_prefix_of(final(status).samples()),
-        match final(cwd_source).kernel.calls().last().1 {
+        match final(cwd_source).calls@.last().1 {
             Err(_) => final(status).samples() == old(status).samples() && result is None,
             Ok(path) => crate::path_coordinates::clean_root(path) &&
                 mapped_directory(mapped(paths.0.deep_view(),path),
@@ -324,11 +385,12 @@ fn same_file(a: &Stat, b: &Stat) -> (same: bool)
     include!(concat!(env!("PUBLIC_FILES"), "/same.rs"))
 }
 
-fn special_file<S: Follow>(path: &[u8], status: &mut S) -> (special: bool)
-    ensures final(status).samples().drop_last() == old(status).samples(),
+fn special_file<I:PathIo>(path: &[u8], status: &mut NativeFollow<I>) -> (special: bool)
+    requires Follow::connected(old(status)),
+    ensures Follow::connected(final(status)), final(status).samples().drop_last() == old(status).samples(),
         final(status).samples().len() == old(status).samples().len() + 1,
         final(status).samples().last().0 == path@,
-        special == match final(status).samples().last().1 { Ok(info) => !regular(&info), Err(_) => false },
+        special == match final(status).samples().last().1 { Ok(info) => !info.regular, Err(_) => false },
 {
     include!(concat!(env!("PUBLIC_FILES"), "/special.rs"))
 }

@@ -33,6 +33,9 @@ mod supervised_command;
 mod command_setup;
 
 #[verus_verify]
+mod child_setup;
+
+#[verus_verify]
 mod startup_path;
 
 #[verus_verify]
@@ -142,6 +145,8 @@ mod elf_wire_rows;
 mod elf_wire_tables;
 #[verus_verify]
 mod exec_runtime;
+#[verus_verify]
+mod native_arguments;
 #[cfg(pinned_elf)]
 #[verus_verify]
 mod native_artifact;

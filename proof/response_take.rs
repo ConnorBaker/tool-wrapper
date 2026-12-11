@@ -90,6 +90,7 @@ pub(super) trait Reader {
     spec fn scope(&self) -> Self::Scope;
     type Error;
     spec fn reads(&self) -> Seq<Transfer<Self::Error>>;
+    spec fn interruptions_left(&self) -> nat;
     spec fn retryable(error: Self::Error) -> bool;
     fn interrupted(error: &Self::Error) -> (r: bool) ensures r == Self::retryable(*error);
 
@@ -103,7 +104,9 @@ pub(super) trait Reader {
                 bytes: match r { Ok(n) => final(buf)@.take(n as int), Err(_) => Seq::empty() },
                 reply: match r { Ok(_) => Ok(()), Err(e) => Err(e) },
             }),
-            r matches Ok(n) ==> n <= max;
+            r matches Ok(n) ==> n <= max,
+            r matches Err(e) && Self::retryable(e) ==>
+                final(self).interruptions_left() < old(self).interruptions_left();
 
     fn read_buf(&mut self, buf: &mut Cursor) -> (r: Result<(), Self::Error>)
         requires old(buf).valid(),
@@ -116,7 +119,9 @@ pub(super) trait Reader {
             final(self).reads() == old(self).reads().push(Transfer {
                 requested: old(buf).available, reply: r,
                 bytes: final(buf).bytes@.skip(old(buf).used as int),
-            });
+            }),
+            r matches Err(e) && Self::retryable(e) ==>
+                final(self).interruptions_left() < old(self).interruptions_left();
 }
 
 pub(super) closed spec fn terminal_read_error<R:Reader>(prior: nat, source: &R) -> Option<R::Error> {
@@ -145,6 +150,7 @@ impl Take {
             })
         }
         &&& end.scope() == start.scope()
+        &&& (r matches Err(e) && R::retryable(e) ==> end.interruptions_left() < start.interruptions_left())
         &&& after.limit + bytes.len() == before.limit
         &&& collected(end.reads()) == collected(start.reads()) + bytes
     }
@@ -229,7 +235,6 @@ spec fn accounts<R:Reader,B:Buffer<R::Error>>(reader: &Take, source: &R, buf: &B
 const PROBE_SIZE: usize = include!(concat!(env!("RUST_RESPONSE_STREAM"), "/probe_size.rs"));
 const DEFAULT_BUF_SIZE: usize = include!(concat!(env!("RUST_RESPONSE_STREAM"), "/default_buffer_size.rs"));
 
-#[verifier::exec_allows_no_decreases_clause]
 #[verifier::loop_isolation(false)]
 fn small_probe_read<R:Reader,B:Buffer<R::Error>>(r: &mut Take, source: &mut R, buf: &mut B,
     Ghost(prior_calls): Ghost<nat>) -> (result: Result<usize, R::Error>)
@@ -252,7 +257,6 @@ fn small_probe_read<R:Reader,B:Buffer<R::Error>>(r: &mut Take, source: &mut R, b
     include!(concat!(env!("RUST_RESPONSE_STREAM"), "/small_probe.rs"))
 }
 
-#[verifier::exec_allows_no_decreases_clause]
 #[verifier::loop_isolation(false)]
 fn default_read_to_end<R: Reader, B: Buffer<R::Error>>(r: &mut Take, source: &mut R, buf: &mut B)
     -> (result: Result<usize, R::Error>)

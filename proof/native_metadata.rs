@@ -21,13 +21,6 @@ pub(crate) open spec fn regular(meta: &Stat) -> bool {
     meta.mode & 0xf000 == 0x8000
 }
 
-pub(crate) fn is_file(metadata: &Stat) -> (r: bool)
-    ensures r == regular(metadata),
-{
-    let mode = metadata.mode;
-    include!(concat!(env!("RUST_RESPONSE_OPEN"), "/is_file.rs"))
-}
-
 pub(crate) fn file_identity(info: &Stat) -> (id: FileIdentity)
     ensures id == (info.dev,info.ino),
 {

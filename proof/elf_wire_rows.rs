@@ -253,7 +253,7 @@ impl elf::ObjectRow for WireRow {
         let ghost flags = vstd::bytes::spec_u64_from_le_bytes(self.0@.subrange(8, 16));
         assert((flags & 0x800 != 0) == (flags & 0x800 == 0x800)) by(bit_vector);
         assert(names@.len() == 0 ==> names@ =~= Seq::<u8>::empty());
-        elf::read_row!(self, names)
+        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/read_row.rs"))
     }
 }
 }

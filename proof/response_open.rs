@@ -2,11 +2,10 @@
 
 use super::{File, Kernel};
 use crate::file_identity::{Entry, Version};
-use crate::native_commit::{Abi, File as NativeFile, arm, x86};
+use crate::native_commit::{Abi, File as NativeFile};
 use crate::native_direct_output::{
-    PathIo, entry_from_file, entry_reply, regular_mode, stat_at, stat_fd, stat_reply, statat,
+    PathIo, entry_follow, entry_from_file, entry_reply, followed_entry, stat_fd,
 };
-use crate::native_metadata::{Stat, regular};
 use crate::read_budget::{self, FileEvent, ReadSource, ReadState, RegularFiles};
 use crate::transfers::libc::EINTR;
 use vstd::prelude::*;
@@ -21,7 +20,7 @@ mod flags {
 }
 
 pub(crate) enum Native<E> {
-    PathStat(Seq<u8>, Result<Stat,E>),
+    PathStat(Seq<u8>, Result<Entry,E>),
     Open(Seq<u8>, u32, u32, Result<i32,E>),
     FdStat(i32, Result<Entry,E>),
     Close(i32, ReadState<E>),
@@ -31,18 +30,22 @@ pub(crate) trait Namespace {
     type Handle: Kernel;
 
     spec fn log(&self) -> Seq<Native<<Self::Handle as Kernel>::Error>>;
+    // Finite consecutive EINTR replies at this open request.
+    spec fn interruptions_left(&self) -> nat;
     spec fn rejected(path: Seq<u8>) -> <Self::Handle as Kernel>::Error;
     spec fn too_large() -> <Self::Handle as Kernel>::Error;
     spec fn mismatch() -> <Self::Handle as Kernel>::Error;
 
-    fn path_stat(&mut self, path: &[u8]) -> (r: Result<Stat, <Self::Handle as Kernel>::Error>)
+    fn path_stat(&mut self, path: &[u8]) -> (r: Result<Entry, <Self::Handle as Kernel>::Error>)
         ensures final(self).log() == old(self).log().push(Native::PathStat(path@,r));
 
     fn open_path(&mut self, path: &[u8], flags: u32, mode: u32)
         -> (r: Result<Self::Handle, <Self::Handle as Kernel>::Error>)
         ensures final(self).log() == old(self).log().push(Native::Open(path@,flags,mode,match r {
             Ok(file) => Ok(file.scope().fd), Err(e) => Err(e),
-        }));
+        })),
+            r matches Err(e) && Self::Handle::raw_errno(e) == Some(EINTR) ==>
+                final(self).interruptions_left() < old(self).interruptions_left();
 
     fn fd_stat(&mut self, fd: i32) -> (r: Result<Entry, <Self::Handle as Kernel>::Error>)
         ensures final(self).log() == old(self).log().push(Native::FdStat(fd,r));
@@ -56,11 +59,10 @@ pub(crate) trait Namespace {
 }
 
 // Contracts for the stat call sites used by the live regular input adapter.
-fn path_stat<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<Stat,i32>)
-    requires !path@.contains(0u8),
-    ensures final(io).history() == old(io).history().push((stat_at(abi,-100i32,path@,0),stat_reply(r))),
+fn path_stat<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<Entry,i32>)
+    ensures old(io).history().is_prefix_of(final(io).history()),
+        followed_entry(abi,path@,final(io).history().skip(old(io).history().len() as int),r),
 {
-    let cwd = match abi { Abi::Arm => arm::AT_FDCWD, Abi::X86 => x86::AT_FDCWD };
     include!(concat!(env!("RUST_RESPONSE_OPEN"), "/response-path-stat.rs"))
 }
 
@@ -77,7 +79,7 @@ pub(crate) type Os<N> = <<N as Namespace>::Handle as Kernel>::Error;
 spec fn observation<N: Namespace>(event: Native<Os<N>>) -> Option<FileEvent<Version,Os<N>>> {
     match event {
         Native::PathStat(path,r) => Some(FileEvent::Path(path,match r {
-            Ok(m) => Ok(regular(&m)), Err(e) => Err(e),
+            Ok(m) => Ok(m.regular), Err(e) => Err(e),
         })),
         Native::Open(_,_,_,Err(e)) if N::Handle::raw_errno(e) == Some(EINTR) => None,
         Native::Open(path,_,_,r) => Some(FileEvent::Open(path,match r {
@@ -129,7 +131,6 @@ proof fn appended_attempt<N:Namespace>(start:Seq<Native<Os<N>>>, before:Seq<Nati
 pub(crate) struct RegularInput<N>(pub(crate) N);
 
 impl<N: Namespace> RegularInput<N> {
-    #[verifier::exec_allows_no_decreases_clause]
     #[verifier::loop_isolation(false)]
     fn open_retried(&mut self, path: &[u8], flags: u32, mode: u32) -> (r: Result<N::Handle,Os<N>>)
         ensures attempts::<N>(old(self).0.log(), final(self).0.log(), path@, flags, mode),

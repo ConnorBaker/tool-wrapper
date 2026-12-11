@@ -1,4 +1,4 @@
-//! Returning entry's original Unix argument words. A pointer cell and a byte
+//! Native Unix argument and environment words. A pointer cell and a byte
 //! region are different observations; the null cell is never dereferenced.
 use vstd::prelude::*;
 
@@ -88,13 +88,67 @@ pub(super) open spec fn admitted<M: Memory>(saved: Saved, mem: &M) -> bool {
 pub(super) open spec fn original<M: Memory>(saved: Saved, mem: &M, words: Seq<Vec<u8>>) -> bool {
     &&& words.len() <= saved.count()
     &&& words.len() < saved.count() ==> slot(mem,saved.argv,words.len() as int) == 0
-    &&& forall|i:int| 0 <= i < words.len() ==> {
-        let p = slot(mem,saved.argv,i);
-        let word = #[trigger] words[i]@;
+    &&& entries(mem,saved.argv,byte_words(words))
+}
+
+pub(super) open spec fn byte_words(words: Seq<Vec<u8>>) -> Seq<Seq<u8>> { words.map_values(|w:Vec<u8>| w@) }
+
+pub(super) open spec fn entries<M: Memory>(mem: &M, base: usize, words: Seq<Seq<u8>>) -> bool {
+    forall|i:int| 0 <= i < words.len() ==> {
+        let p = slot(mem,base,i);
+        let word = #[trigger] words[i];
         &&& p != 0
         &&& first_nul(mem.region(p),word.len() as int)
         &&& word == mem.region(p).take(word.len() as int)
     }
+}
+
+// Linux receives envp as a pointer. Its successful kernel read observes this
+// ordered sequence, including duplicate entries and entries without '='.
+pub(super) open spec fn terminated<M: Memory>(mem: &M, base: usize, words: Seq<Seq<u8>>) -> bool {
+    &&& entries(mem,base,words)
+    &&& base != 0 && base % SLOT == 0 && base + SLOT * words.len() <= usize::MAX
+    &&& forall|i:int| 0 <= i <= words.len() ==> #[trigger] mem.slots().contains_key((base + SLOT * i) as usize)
+    &&& slot(mem,base,words.len() as int) == 0
+}
+
+pub(super) proof fn same_environment<M: Memory>(mem: &M, base: usize, a: Seq<Seq<u8>>, b: Seq<Seq<u8>>)
+    requires terminated(mem,base,a), terminated(mem,base,b),
+    ensures a == b,
+{
+    if a.len() < b.len() { let word = b[a.len() as int]; assert(slot(mem,base,a.len() as int) != 0); }
+    if b.len() < a.len() { let word = a[b.len() as int]; assert(slot(mem,base,b.len() as int) != 0); }
+    assert(a.len() == b.len());
+    assert forall|i:int| 0 <= i < a.len() implies #[trigger] a[i] == b[i] by {
+        let bytes = mem.region(slot(mem,base,i));
+        let left = a[i].len() as int;
+        let right = b[i].len() as int;
+        assert(first_nul(bytes,left) && first_nul(bytes,right));
+        if left < right { assert(bytes[left] != 0); }
+        if right < left { assert(bytes[right] != 0); }
+    }
+    assert(a =~= b);
+}
+
+// The only environment view consistent with the addressed C strings.
+pub(super) open spec fn environment<M: Memory>(mem: &M, base: usize) -> Seq<Seq<u8>> {
+    choose|words: Seq<Seq<u8>>| terminated(mem,base,words)
+}
+
+pub(super) proof fn observes_environment<M: Memory>(mem: &M, base: usize, words: Seq<Seq<u8>>)
+    requires terminated(mem,base,words),
+    ensures environment(mem,base) == words,
+{
+    assert(exists|xs:Seq<Seq<u8>>| terminated(mem,base,xs));
+    same_environment(mem,base,words,environment(mem,base));
+}
+
+pub(super) proof fn no_nul<M: Memory>(mem: &M, base: usize, words: Seq<Seq<u8>>, i: int)
+    requires entries(mem,base,words), 0 <= i < words.len(),
+    ensures crate::command_runtime::nul_free(words[i]),
+{
+    let bytes = mem.region(slot(mem,base,i));
+    assert forall|j:int| 0 <= j < words[i].len() implies #[trigger] words[i][j] != 0 by { assert(bytes[j] != 0); }
 }
 
 pub(super) fn copy<M: Memory>(saved: &Saved, mem: &M) -> (words: Vec<Vec<u8>>)
@@ -107,12 +161,7 @@ pub(super) fn copy<M: Memory>(saved: &Saved, mem: &M) -> (words: Vec<Vec<u8>>)
     while i < argc as usize
         invariant argc == saved.count(), argv == saved.argv, admitted(*saved,mem),
             words.len() == i <= argc, reached(mem,argv,i as int),
-            forall|k:int| 0 <= k < i ==> {
-                let p = slot(mem,argv,k);
-                let word = #[trigger] words@[k]@;
-                &&& p != 0 && first_nul(mem.region(p),word.len() as int)
-                &&& word == mem.region(p).take(word.len() as int)
-            },
+            entries(mem,argv,byte_words(words@)),
         decreases argc - i,
     {
         let ghost prior = words@;
@@ -127,12 +176,16 @@ pub(super) fn copy<M: Memory>(saved: &Saved, mem: &M) -> (words: Vec<Vec<u8>>)
             let region = mem.region(slot(mem,argv,i as int));
             assert(words@.drop_last() =~= prior);
             assert(words@.last()@ =~= region.take(words@.last()@.len() as int));
-            assert forall|k:int| 0 <= k <= i implies {
+            assert forall|k:int| 0 <= k < byte_words(words@).len() implies {
                 let p = slot(mem,argv,k);
-                let word = #[trigger] words@[k]@;
-                &&& p != 0 && first_nul(mem.region(p),word.len() as int)
+                let word = #[trigger] byte_words(words@)[k];
+                &&& p != 0
+                &&& first_nul(mem.region(p),word.len() as int)
                 &&& word == mem.region(p).take(word.len() as int)
-            } by { if k < i { assert(words@[k] == prior[k]); } }
+            } by {
+                assert(byte_words(words@)[k] == words@[k]@);
+                if k < i { assert(byte_words(prior)[k] == words@[k]@); }
+            }
         }
         i += 1;
     }

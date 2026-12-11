@@ -59,8 +59,8 @@ struct Directories;
 #[cfg(feature = "wrapper")]
 impl remap::Directories for Directories {
     fn identity(&mut self, path: &[u8]) -> Option<crate::file_identity::FileIdentity> {
-        let info = std::fs::metadata(std::ffi::OsStr::from_bytes(path)).ok()?;
-        Some(crate::files::file_identity(&info))
+        let info = crate::file_identity::Entry::follow(path).ok()?;
+        Some(info.version.identity())
     }
 }
 

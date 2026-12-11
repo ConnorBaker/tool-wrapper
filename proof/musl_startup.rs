@@ -76,7 +76,7 @@ proof_trait! {
             spec fn frame(&self) -> Self::Frame;
         }
         fn libc_init(&mut self, envp: usize, argv: usize) -> (r: ()) {
-            requires old(self).ready(),
+            requires old(self).ready(), old(self).log().len() == 0,
             ensures final(self).image() == old(self).image(),
                 final(self).ready(), final(self).frame() == old(self).frame(),
                 final(self).log() == old(self).log().push(Event::LibcInit(envp, argv)),
@@ -400,11 +400,13 @@ verus! {
             0 <= 2 + (if ordinary_entry(aux) { 0int } else { 1int }) + index < log.len(),
             log[2 + (if ordinary_entry(aux) { 0int } else { 1int }) + index]
                 == Event::Constructor((first + index * WORD) as usize, save),
+            log[0] == Event::LibcInit(envp,argv),
             log.last() == Event::RustMain(argc, argv, envp),
             forall|i: int| 0 <= i < log.len() && ((#[trigger] log[i]) matches Event::Constructor(_, f) && f == save)
                 ==> i == 2 + (if ordinary_entry(aux) { 0int } else { 1int }) + index,
     {
         let base = prefix(aux, argv, envp).len() + 1;
+        assert(log.take(base - 1)[0] == log[0]);
         assert forall|i: int| base <= i < log.len() - 1 implies #[trigger] log[i]
             == Event::Constructor((first + (i - base) * WORD) as usize, image[i - base]) by {
             assert(log.drop_last()[i] == log[i]);

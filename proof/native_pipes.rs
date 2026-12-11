@@ -44,7 +44,7 @@ enum ChildStdio {
     Owned(FileDesc),
 }
 
-struct StdioPipes {
+pub(super) struct StdioPipes {
     stdin: Option<FileDesc>,
     stdout: Option<FileDesc>,
     stderr: Option<FileDesc>,
@@ -56,7 +56,7 @@ pub(super) struct ChildPipes {
     stderr: ChildStdio,
 }
 
-struct Command {
+pub(super) struct Command {
     stdin: Option<Stdio>,
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
@@ -418,7 +418,7 @@ fn interrupted<K: Linux>(io: &K, error: &K::Error) -> (r: bool)
     io.error_number(error) == EINTR
 }
 
-fn gnu_return(raw: i64) -> (r: (i32,i32))
+pub(super) fn gnu_return(raw: i64) -> (r: (i32,i32))
     requires -4095 <= raw <= i32::MAX,
     ensures if raw < 0 { r == (-1i32,(-(raw as int)) as i32) } else { r.0 == raw },
 {
@@ -1220,18 +1220,18 @@ fn pid(child: &Child) -> i32 {
 
 verus! {
 
-struct Move {
-    source: i32,
-    target: i32,
-    result: Result<(), i32>,
+pub(super) struct Move {
+    pub(super) source: i32,
+    pub(super) target: i32,
+    pub(super) result: Result<(), i32>,
 }
 
-struct Snapshot {
+pub(super) struct Snapshot {
     table: DescriptorTable,
     moves: Seq<Move>,
 }
 
-spec fn moved(table: DescriptorTable, source: i32, target: i32) -> DescriptorTable {
+pub(super) closed spec fn moved(table: DescriptorTable, source: i32, target: i32) -> DescriptorTable {
     if source == target {
         table
     } else {
@@ -1239,11 +1239,13 @@ spec fn moved(table: DescriptorTable, source: i32, target: i32) -> DescriptorTab
     }
 }
 
-spec fn raw_outcome(raw: i32, errno: i32) -> Result<(),i32> {
+pub(super) closed spec fn raw_outcome(raw: i32, errno: i32) -> Result<(),i32> {
     if raw == -1 { Err(errno) } else { Ok(()) }
 }
 
-trait ForkChild {
+pub(super) closed spec fn dup_interrupted(errno: i32) -> bool { errno == EINTR }
+
+pub(super) trait ForkChild {
     spec fn trace(&self) -> Seq<Move>;
     spec fn table(&self) -> DescriptorTable;
     spec fn interruptions(&self) -> nat;
@@ -1257,7 +1259,7 @@ trait ForkChild {
             }),
             final(self).table() == if returned.0 == -1 { old(self).table() }
                 else { moved(old(self).table(),source,target) },
-            returned.0 == -1 && returned.1 == EINTR
+            returned.0 == -1 && dup_interrupted(returned.1)
                 ==> final(self).interruptions() < old(self).interruptions();
 }
 
@@ -1319,12 +1321,12 @@ impl ChildStdio {
 }
 
 impl ChildPipes {
-    spec fn sources(&self) -> Seq<Option<i32>> {
+    pub(super) closed spec fn sources(&self) -> Seq<Option<i32>> {
         seq![self.stdin.source(),self.stdout.source(),self.stderr.source()]
     }
 }
 
-spec fn recorded<K: ForkChild>(io: &K) -> Snapshot {
+pub(super) closed spec fn recorded<K: ForkChild>(io: &K) -> Snapshot {
     Snapshot {table:io.table(),moves:io.trace()}
 }
 
@@ -1362,7 +1364,7 @@ spec fn route_prefix(
         bound(sources[i],i as i32,states[i],states[i+1],#[trigger] results[i])
 }
 
-spec fn routes(sources: Seq<Option<i32>>, before: Snapshot, after: Snapshot, r: Result<(),i32>) -> bool {
+pub(super) closed spec fn routes(sources: Seq<Option<i32>>, before: Snapshot, after: Snapshot, r: Result<(),i32>) -> bool {
     exists|states: Seq<Snapshot>, results: Seq<Result<(),i32>>|
         #[trigger] route_prefix(sources,before,after,r,states,results)
 }
@@ -1387,7 +1389,7 @@ proof fn preserved(
     }
 }
 
-spec fn operand(sources: Seq<Option<i32>>, slot: u32, original: DescriptorTable, child: DescriptorTable) -> Option<int> {
+pub(super) closed spec fn operand(sources: Seq<Option<i32>>, slot: u32, original: DescriptorTable, child: DescriptorTable) -> Option<int> {
     match sources[slot as int] {
         Some(fd) => Some(child[fd as u32].description),
         None => after_exec(slot,original),
@@ -1499,15 +1501,21 @@ fn remap<K: ForkChild>(io: &mut K, stdio: &ChildPipes) -> Result<(), i32> {
     include!(concat!(env!("NATIVE_PIPES"), "/remap.rs"))
 }
 
+verus! {
+pub(super) closed spec fn prepared_fork(command: &Command, ours: StdioPipes, child: ChildPipes) -> bool {
+    prepared(command,Stdio::Inherit,true,ours,child)
+}
+}
+
 #[verus_spec(r =>
-    requires prepared(command,Stdio::Inherit,true,ours@,*child),
+    requires prepared_fork(command,ours@,*child),
         guarded(original@,old(io).table()),
     ensures routes(child.sources(),recorded(old(io)),recorded(final(io)),r),
         r == Ok(()) ==> forall|slot:u32| slot < 3 ==>
             #[trigger] after_exec(slot,final(io).table()) ==
                 operand(child.sources(),slot,original@,old(io).table()),
 )]
-fn guarded_remap<K: ForkChild>(
+pub(super) fn guarded_remap<K: ForkChild>(
     io: &mut K,
     command: &Command,
     ours: Ghost<StdioPipes>,
@@ -1517,6 +1525,7 @@ fn guarded_remap<K: ForkChild>(
     proof_decl! { let ghost before = recorded(io); }
     let result = remap(io, child);
     proof! {
+        reveal(prepared_fork);
         prepared_peers(command,Stdio::Inherit,true,ours@,*child);
         if result == Ok(()) {
             assert forall|slot:u32| slot < 3 implies

@@ -60,6 +60,13 @@ impl Entry {
             .map_err(Into::into)
     }
 
+    pub(crate) fn follow(path: &[u8]) -> std::io::Result<Self> {
+        use rustix::fs::{AtFlags, CWD, statat};
+        statat(CWD, path, AtFlags::empty())
+            .map(Self::from_stat)
+            .map_err(Into::into)
+    }
+
     pub(crate) fn from_file(file: &std::fs::File) -> std::io::Result<Self> {
         rustix::fs::fstat(file)
             .map(Self::from_stat)

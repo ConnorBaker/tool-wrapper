@@ -35,7 +35,7 @@ pub(super) enum Call {
 
 pub(super) enum Reply { Opened(i32), Done, Error(i32), Metadata(Stat) }
 
-spec fn fd_reply(r: Result<i32,i32>) -> Reply {
+pub(super) open spec fn fd_reply(r: Result<i32,i32>) -> Reply {
     match r { Ok(fd) => Reply::Opened(fd), Err(e) => Reply::Error(e) }
 }
 
@@ -91,14 +91,17 @@ fn std_unit(raw: i64) -> (r: Result<(),i32>)
     if value == -1 { Err(error) } else { Ok(()) }
 }
 
-pub(super) trait Linux {
+pub(super) trait Observations {
     spec fn history(&self) -> Seq<(Call,Reply)>;
+    // A finite bound on consecutive EINTR replies to this unchanged request.
+    spec fn interruptions_left(&self, call: Call) -> nat;
+}
 
+pub(super) trait Linux: Observations + Sized {
     fn open(&mut self, opcode: u32, start: Option<i32>, path: &[u8], flags: u32, mode: u32)
         -> (r: i64)
         ensures -4095 <= r <= i32::MAX,
-            final(self).history() == old(self).history().push(
-                (Call::Open(opcode,start,path@,flags,mode),fd_word(r)));
+            retry_attempt(old(self),final(self),Call::Open(opcode,start,path@,flags,mode),fd_word(r));
     fn rename(&mut self, opcode: u32, start: i32, path: &[u8], parent: i32, name: &[u8], flags: Option<u32>)
         -> (r: i64)
         ensures -4095 <= r <= 0,
@@ -106,7 +109,12 @@ pub(super) trait Linux {
                 (Call::Rename(opcode,start,path@,parent,name@,flags),unit_word(r)));
     fn fsync(&mut self, opcode: u32, fd: i32) -> (r: i64)
         ensures -4095 <= r <= 0,
-            final(self).history() == old(self).history().push((Call::Sync(opcode,fd),unit_word(r)));
+            retry_attempt(old(self),final(self),Call::Sync(opcode,fd),unit_word(r));
+}
+
+pub(super) open spec fn retry_attempt<I:Observations>(before:&I, after:&I, call:Call, reply:Reply) -> bool {
+    &&& after.history() == before.history().push((call,reply))
+    &&& reply == Reply::Error(4) ==> after.interruptions_left(call) < before.interruptions_left(call)
 }
 
 pub(super) open spec fn interrupted(call: Call, start: Seq<(Call,Reply)>, seen: Seq<(Call,Reply)>) -> bool {
@@ -175,8 +183,7 @@ fn open_flags(abi:Abi) -> (r:(u32,u32,u32,u32,u32))
 }
 
 fn at_open<I:Linux>(io: &mut I, path: &[u8], flags:u32, mode:u32) -> (r:Result<i32,i32>)
-    ensures final(io).history() == old(io).history().push(
-        (open_call(Abi::Arm,path@,flags,mode),fd_reply(r))),
+    ensures retry_attempt(old(io),final(io),open_call(Abi::Arm,path@,flags,mode),fd_reply(r)),
 {
     let (_,_,_,_,large) = open_flags(Abi::Arm);
     let raw = pinned!("linux-openat.rs");
@@ -185,24 +192,21 @@ fn at_open<I:Linux>(io: &mut I, path: &[u8], flags:u32, mode:u32) -> (r:Result<i
 
 fn linux_open<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32, mode:u32)
     -> (r:Result<i32,i32>)
-    ensures final(io).history() == old(io).history().push(
-        (open_call(abi,path@,flags,mode),fd_reply(r))),
+    ensures retry_attempt(old(io),final(io),open_call(abi,path@,flags,mode),fd_reply(r)),
 {
     let (_,_,_,_,large) = open_flags(abi);
     assert(((flags | large) | large) == (flags | large)) by (bit_vector);
     pinned!("linux-open.rs")
 }
 
-fn try_open<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32, mode:u32)
+pub(super) fn try_open<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32, mode:u32)
     -> (r:Result<i32,i32>)
     requires !path@.contains(0u8),
-    ensures final(io).history() == old(io).history().push(
-        (open_call(abi,path@,flags,mode),fd_reply(r))),
+    ensures retry_attempt(old(io),final(io),open_call(abi,path@,flags,mode),fd_reply(r)),
 {
     pinned!("rustix-open.rs")
 }
 
-#[verifier::exec_allows_no_decreases_clause]
 #[verifier::loop_isolation(false)]
 fn retry_open<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32, mode:u32)
     -> (r:Result<i32,i32>)
@@ -245,14 +249,13 @@ fn parent<I:Linux>(io:&mut I, abi:Abi, directory_path:&[u8]) -> (r:Result<File,i
 }
 
 fn musl_fsync<I:Linux>(io:&mut I, abi:Abi, fd:i32) -> (r:Result<(),i32>)
-    ensures final(io).history() == old(io).history().push((sync_call(abi,fd),unit_reply(r))),
+    ensures retry_attempt(old(io),final(io),sync_call(abi,fd),unit_reply(r)),
 {
     let opcode = match abi { Abi::Arm => arm::__NR_FSYNC, Abi::X86 => x86::__NR_FSYNC };
     let raw = pinned!("musl-fsync.rs");
     std_unit(raw)
 }
 
-#[verifier::exec_allows_no_decreases_clause]
 #[verifier::loop_isolation(false)]
 fn cvt_r<I:Linux>(io:&mut I, abi:Abi, fd:i32) -> (r:Result<(),i32>)
     ensures finished(sync_call(abi,fd),old(io).history(),final(io).history(),unit_reply(r)),

@@ -102,10 +102,12 @@ proof_trait! {
         spec {
             type Status;
             spec fn samples(&self) -> Seq<(Seq<u8>,Self::Status)>;
+            spec fn connected(&self) -> bool;
             spec fn identity_of(status: Self::Status) -> Option<crate::file_identity::FileIdentity>;
         }
         fn identity(&mut self, path: &[u8]) -> (id: Option<crate::file_identity::FileIdentity>) {
-            ensures final(self).samples() ==
+            requires old(self).connected(),
+            ensures final(self).connected(), final(self).samples() ==
                     old(self).samples().push((path@,final(self).samples().last().1)),
                 id == Self::identity_of(final(self).samples().last().1),
         }
@@ -141,7 +143,8 @@ verus! {
 // Compare the observed directory identities before presenting a mapped alias.
 #[cfg(any(feature = "wrapper", verus_keep_ghost))]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures old(dirs).samples().is_prefix_of(final(dirs).samples()),
+    requires old(dirs).connected(),
+    ensures final(dirs).connected(), old(dirs).samples().is_prefix_of(final(dirs).samples()),
         mapped_directory(mapped(rules.deep_view(),cwd@),
             identities::<D>(final(dirs).samples().skip(old(dirs).samples().len() as int)),
             match result { None => None, Some(path) => Some(path@) }),

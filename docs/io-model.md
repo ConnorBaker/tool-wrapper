@@ -88,6 +88,16 @@ queries the errno from that attempt and leaves the buffered cursor
 unadvanced. The proof uses Linux's raw-read and buffer-initialization
 contracts and the borrowed-buffer and Vec memory contracts. Linux fixtures distinguish retry of an interrupted
 buffered read and a terminal error after a successfully read prefix.
+
+Response admission and collection return if each underlying syscall and
+runtime operation returns and each repeated request receives finitely
+many consecutive interruptions. An interrupted open repeats the same
+request. An interrupted read retries without consuming its remaining byte
+allowance. A successful zero-byte read ends collection, including the
+synthetic zero-byte reply at the cap. Every continuing collection iteration
+consumes at least one byte from that allowance. The interruption premise
+can start afresh after a successful transfer. It imposes no latency bound
+and requires no stable file contents.
 [Source-linked capped collector](../proof/response_take.rs)
 [Pinned standard-library branches](../nix/response-stream.nix)
 [Source-linked read observations](../proof/response_input.rs)
@@ -581,9 +591,13 @@ descriptor returned by Linux. Directory open and both syncs repeat the
 same request on each returned `EINTR` and report the first other reply.
 Rename submits one request and reports its reply. The kernel determines
 which directory open identifies, whether rename changed the namespace,
-and when successful sync makes its changes durable. The proof assumes
-returning syscall attempts and the platform's file and directory sync
-guarantees. [Native syscall refinement](../proof/native_commit.rs)
+and when successful sync makes its changes durable. Progress assumes each
+attempt returns and the unchanged request encounters only finitely many
+consecutive returned interruptions. The proof uses a finite bound on the
+remaining interruptions as a local decreasing witness. Each request has
+its own bound. Production retries until the terminal reply. Durability
+uses the platform's file and directory sync guarantees.
+[Native syscall refinement](../proof/native_commit.rs)
 
 The domain distinguishes three possible histories for this invocation's
 artifact: it was never installed, it was installed with crash durability
@@ -730,6 +744,38 @@ is borrowed. The kernel determines each metadata sample, descriptor
 allocation and namespace change. The pathname encoding preserves all
 NUL-free bytes through the native call, subject to Linux pathname limits.
 [Native stat and open refinement](../proof/native_direct_output.rs)
+
+### Editor panic and owned resources
+
+A panic at the editor boundary preserves the effects already performed by the
+editor. An artifact callback can have committed positioned writes before
+panicking. For a whole-file rewrite, reading and calling the byte callback
+precede resizing and writing. A panic in that byte callback leaves the
+wrapper's backing bytes and size as observed at its entry, under the same
+exclusive-backing premise as a returned byte edit. A callback's own effects
+remain governed by its contract.
+
+If Rust unwinds through a direct edit, the opened descriptor's owner attempts
+one close, preceded by a descriptor liveness check if the Rust build enables
+that debug check. The ordinary returned-editor-error lookup and unlink are reached
+only after an editor result, so the wrapper leaves the output name in place
+and has no cleanup report to return. In staged publication, the callback must
+return success before file sync, final pathname checks or rename. An unwind
+closes the staged file's owner and drops the still-owned private reservation.
+Dropping the pinned temporary directory attempts recursive removal of that
+directory. Cleanup failure can leave the stage and its edited prefix in place.
+The destination is untouched by the publication driver.
+
+With panic abort, the completed prefix remains and runtime abort supplies
+process termination. Linux releases the process's descriptor table on death.
+Stage removal requires an executing destructor, so an abort can leave the
+staging directory. The unwind rule assumes scope cleanup runs to completion
+and the callback neither transfers resources outside the supplied borrow nor
+modifies the path bindings through another capability. The underlying
+filesystem determines the result of each drop's cleanup operation.
+[Evidence inventory](./verification.md#editor-panic-and-descriptor-scope)
+· [Rust panic strategies](https://doc.rust-lang.org/reference/panic.html#panic-strategy)
+· [Rust drop scopes](https://doc.rust-lang.org/reference/destructors.html#drop-scopes)
 
 ## Process effects
 

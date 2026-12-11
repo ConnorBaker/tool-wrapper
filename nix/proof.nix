@@ -188,6 +188,8 @@ let
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   publicFiles = pkgs.callPackage ./public-files.nix {
+    inherit muslSrc vendor;
+    gnuSrc = pkgs.glibc.src;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   libraryEntry = pkgs.callPackage ./library-entry.nix { };

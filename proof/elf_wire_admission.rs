@@ -7,7 +7,8 @@ use crate::{
     elf_typed_reads::Positioned,
     elf_wire_rows::{WireRow, read_value, wire_value},
     elf_wire_tables::{
-        self as wire, Error, Header, ImageData, ReadError, Slices, Views, WireTables,
+        self as wire, Error, Header, ImageData, ReadError, Slices, Views, WireTables, diagnostic,
+        malformed_elf,
     },
     file_bytes::{located, window},
     metadata_cache::{
@@ -218,11 +219,6 @@ fn parse<'a, R: Image<'a>>(data: &Initial<R>, state: &mut R::State) -> (r: Resul
         }, r, final(state).terminal()),
 { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/header_parse.rs")) }
 
-fn identification_error(message: &[u8]) -> (r: Error)
-    requires message@ == b"the output isn't a 64-bit little-endian ELF file"@,
-    ensures r == Error::Identification,
-{ Error::Identification }
-
 // The pinned parser propagates its single typed read error immediately.
 // Its result therefore identifies the native cache's pending error here.
 fn finish_header<T>(parsed: Result<T,Error>, format_error: impl FnOnce() -> Error) -> (r: Result<T,Error>)
@@ -258,7 +254,7 @@ impl<'a, R: Image<'a>> Start<'a> for Initial<R> {
         }
     }
 
-    fn length(&self) -> u64 { self.data.length() }
+    fn length(&self) -> u64 { native!("artifact_length") }
 
     fn header(&self, state: &mut R::State) -> Result<Identified<Self::Observed>, Error> { native!("identify") }
 
@@ -266,12 +262,7 @@ impl<'a, R: Image<'a>> Start<'a> for Initial<R> {
         self.data.policy(fields,Ghost(state.calls()),visit)
     }
 
-    fn reject(fault: Rejection) -> Error {
-        match fault {
-            Rejection::Malformed => Error::Malformed,
-            Rejection::UnsupportedVersion => Error::UnsupportedVersion,
-        }
-    }
+    fn reject(fault: Rejection) -> Error { native!("reject") }
 }
 
 struct FileState<D, A> {
@@ -374,8 +365,11 @@ impl<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Pla
                 p + count <= old(io).0.image().len(),
             ensures exact::exact_effect(*old(io),*final(io),(p,count),r),
         { exact::read_file(&mut io.0,&mut io.1,p,count) };
-        let mut pending = None;
-        let reply = native!("cache_load");
+        // A returning, non-reentrant Cell take and set move this same option.
+        // The pinned table call never resumes reading after a terminal error.
+        let mut read_error = None;
+        let reply = native!("with_pending");
+        let pending = read_error;
         let ghost calls = before.calls@.push((at,n));
         let ghost next_kept = state.cache@@.keys();
         state.calls = Ghost(calls);

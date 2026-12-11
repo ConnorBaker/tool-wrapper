@@ -121,11 +121,11 @@ impl<K:Linux> Terminal for Parent<K> {
     }
 }
 
-struct Command {
-    pgroup: Option<i32>,
+pub(super) struct Command {
+    pub(super) pgroup: Option<i32>,
 }
 
-trait Child {
+pub(super) trait Child {
     spec fn pid(&self) -> i32;
     spec fn group(&self) -> i32;
     spec fn requests(&self) -> Seq<(i32,i32)>;
@@ -183,7 +183,7 @@ fn choose_and_configure<K: Linux>(io: &Parent<K>, command: &mut Command) -> Grou
             if command.pgroup == Some(0) { old(io).pid() } else { command.pgroup->Some_0 }
         } else { old(io).group() },
 )]
-fn child_configure<K: Child>(io: &mut K, command: &Command) -> Result<(), i32> {
+pub(super) fn child_configure<K: Child>(io: &mut K, command: &Command) -> Result<(), i32> {
     include!(concat!(env!("NATIVE_GROUP"), "/child.rs"))
 }
 

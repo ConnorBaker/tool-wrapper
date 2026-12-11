@@ -212,6 +212,7 @@ runCommand "rust-linux-exec-tail" { } ''
   wrapper=${src}
   source ${./supervised-command.sh}
   source ${./command-setup.sh}
+  source ${./child-setup.sh}
 
   # The installed pass-through supplies an absolute, NUL-free path. Preserve
   # the slash test and the execve operands in musl's direct-path branch.

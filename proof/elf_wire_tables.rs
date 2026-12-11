@@ -82,6 +82,22 @@ const PROGRAM_WIDTH: usize = 56;
 pub(super) enum Error { Malformed, Identification, UnsupportedVersion, CompressedNames, Io(ReadFailure),
     CompressedSection, Reserve, Native(crate::native_artifact::Error) }
 
+// Only the corresponding Rust io::Error constructor is lowered to each tag.
+pub(super) fn diagnostic(tag: Error, message: &[u8]) -> (r: Error)
+    requires match tag {
+        Error::Malformed => message@ == b"the output is a malformed ELF file"@,
+        Error::Identification => message@ == b"the output isn't a 64-bit little-endian ELF file"@,
+        Error::UnsupportedVersion => message@ == b"unsupported ELF object-file version"@,
+        Error::CompressedNames => message@ == b"cannot read compressed ELF section names"@,
+        Error::CompressedSection => message@ == b"cannot edit a compressed ELF section in place"@,
+        _ => false,
+    },
+    ensures r == tag,
+{ tag }
+
+pub(super) fn malformed_elf() -> (r: Error) ensures r == Error::Malformed,
+{ include!(concat!(env!("NATIVE_ELF_EDITOR"), "/malformed_elf.rs")) }
+
 #[allow(non_snake_case)]
 pub(super) fn Error(_message: &'static str) -> (r: Error) ensures r == Error::Malformed { Error::Malformed }
 
@@ -554,8 +570,12 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
         include!(concat!(env!("NATIVE_ELF_EDITOR"), "/program_count.rs"))
     }
 
-    fn malformed(&self) -> Error { Error::Malformed }
-    fn compressed_names(&self) -> Error { Error::CompressedNames }
+    fn malformed(&self) -> Error {
+        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/malformed.rs"))
+    }
+    fn compressed_names(&self) -> Error {
+        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/compressed_names.rs"))
+    }
 }
 
 // Rejection consumes a prefix of the healthy itinerary. Only the final

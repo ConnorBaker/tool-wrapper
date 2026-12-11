@@ -1,6 +1,10 @@
 {
   runCommand,
   rustPlatform,
+  gnuSrc,
+  muslSrc,
+  vendor,
+  xz,
   staticRustLibSrc,
 }:
 runCommand "public-file-helpers" { } ''
@@ -23,25 +27,14 @@ runCommand "public-file-helpers" { } ''
     s/crate::path_prefix_map::working_directory(paths, cwd.as_os_str().as_bytes())/working_directory(paths, \&cwd, status)/;
     s/\.map(|path| PathBuf::from(OsString::from_vec(path)))//' "$out/mapped.rs"
   sed -i 's/    remap::working_directory(\&paths.0, cwd, \&mut Directories)/    remap::working_directory(\&paths.0, cwd, status)/' "$out/directory.rs"
-  sed -i 's/std::fs::metadata(std::ffi::OsStr::from_bytes(path))/self.stat(path)/;
-    s/crate::files::file_identity/file_identity/' "$out/identity.rs"
-  sed -i 's/fs::metadata(path)/status.stat(path)/;
-    s/|info| \(.*\)info.is_file()/|info: Stat| -> (r: bool) ensures r == !regular(\&info), { \1is_file(\&info) }/' "$out/special.rs"
+  sed -i 's/crate::file_identity::Entry::follow(path)/self.stat(path)/' "$out/identity.rs"
+  sed -i 's/Entry::follow(path.as_os_str().as_bytes())/status.stat(path)/;
+    s/|info| \(.*\)info.regular/|info: Entry| -> (r: bool) ensures r == !info.regular, { \1info.regular }/' "$out/special.rs"
 
-  # The std functions pass through these requests on the pinned Unix source.
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
     cd "$source/std/src"
     grep -Fxq '    paths_imp::getcwd()' env.rs
-    grep -Fxq '    fs_imp::metadata(path.as_ref()).map(Metadata)' fs.rs
-    grep -Fxq '    with_native_path(path, &imp::stat)' sys/fs/mod.rs
-    grep -Fxq '        self.file_type().is_file()' fs.rs
-    grep -Fxq '        self.0.is_file()' fs.rs
     printf '%s\n' 'dbdc98f62b05aa10fe4a4247f9488495368384ffabcc2ab815c1bd8641b4ea08  sys/paths/unix.rs' | sha256sum --check
-    body sys/fs/unix.rs '^pub fn stat[(]' '^}$' > "$TMPDIR/stat"
-    grep -Fxq '            libc::AT_FDCWD,' "$TMPDIR/stat"
-    grep -Fxq '            libc::AT_STATX_SYNC_AS_STAT,' "$TMPDIR/stat"
-    grep -Fxq '    cvt(unsafe { stat64(p.as_ptr(), &mut stat) })?;' "$TMPDIR/stat"
-    if grep -Fq SYMLINK_NOFOLLOW "$TMPDIR/stat"; then exit 1; fi
   done
 
   # Use the initialized C-string prefix as the returning libc observation.
@@ -57,5 +50,9 @@ runCommand "public-file-helpers" { } ''
   grep -Fxq '                    return Err(error);' "$TMPDIR/getcwd"
   grep -Fxq '            let cap = buf.capacity();' "$TMPDIR/getcwd"
   grep -Fxq '            buf.set_len(cap);' "$TMPDIR/getcwd"
+  bash ${./current-directory.sh} ${gnuSrc} ${muslSrc} ${vendor} ${xz.bin}/bin/xz "$out"
+  # CStr obtains the initialized length, then std retains only its byte prefix.
+  grep -Fxq '        unsafe { slice::from_raw_parts(bytes.as_ptr(), bytes.len() - 1) }' ../../core/src/ffi/c_str.rs
+  echo 'verus_exec_expr!({ bytes.pop(); bytes })' > "$out/cwd-strip-nul.rs"
   for fragment in "$out"/cwd-*.rs; do test -s "$fragment"; done
 ''

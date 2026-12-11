@@ -62,6 +62,54 @@ fn rejects_destinations_spelled_as_directories() -> TestResult {
 }
 
 #[test]
+fn publication_editor_unwind_releases_stage_and_does_not_install() -> TestResult {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+
+    let directory = tempfile::tempdir()?;
+    let destination = directory.path().join("archive.a");
+    for previous in [None, Some(b"old")] {
+        if let Some(previous) = previous {
+            fs::write(&destination, previous)?;
+        }
+        let pending = PendingOutput::new(&destination)?;
+        let staged = pending.path().to_owned();
+        fs::write(&staged, b"new")?;
+        let mut reader = File::open(&staged)?;
+        let metadata = reader.metadata()?;
+        let mut descriptor = None;
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pending.publish(|artifact| {
+                let Artifact::File(file) = artifact else {
+                    unreachable!();
+                };
+                descriptor = Some(file.handle().as_raw_fd());
+                artifact.write(0, b"bad")?;
+                std::panic::panic_any("staged editor")
+            })
+        }));
+        assert_eq!(failure.unwrap_err().downcast_ref(), Some(&"staged editor"));
+        if let Some(previous) = previous {
+            assert_eq!(fs::read(&destination)?, previous);
+        } else {
+            assert_eq!(
+                fs::read(&destination).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        assert!(!staged.parent().unwrap().exists());
+        let proc_path = format!("/proc/self/fd/{}", descriptor.unwrap());
+        assert!(!fs::metadata(proc_path).is_ok_and(
+            |current| (current.dev(), current.ino()) == (metadata.dev(), metadata.ino())
+        ));
+        let mut committed = Vec::new();
+        reader.read_to_end(&mut committed)?;
+        assert_eq!(committed, b"bad");
+    }
+    Ok(())
+}
+
+#[test]
 fn preserves_previous_output_on_edit_error() -> TestResult {
     let directory = tempfile::tempdir()?;
     let destination = directory.path().join("archive.a");

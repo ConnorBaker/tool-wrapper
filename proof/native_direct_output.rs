@@ -147,6 +147,37 @@ pub(super) fn entry_at<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<En
     pinned!("entry-at.rs")
 }
 
+pub(super) open spec fn followed_entry(
+    abi:Abi, path:Seq<u8>, receipt:Seq<(Call,Reply)>, result:Result<Entry,i32>,
+) -> bool {
+    if path.contains(0u8) { receipt.len() == 0 && result == Err(22) }
+    else {
+        receipt.len() == 1 && receipt[0].0 == stat_at(abi,-100i32,path,0)
+            && entry_reply(result,receipt[0].1)
+    }
+}
+
+fn statat_bytes<I:PathIo>(io:&mut I, abi:Abi, cwd:i32, path:&[u8], flags:u32)
+    -> (r:Result<Stat,i32>)
+    ensures if path@.contains(0u8) {
+        final(io).history() == old(io).history() && r == Err(22)
+    } else {
+        final(io).history() == old(io).history().push((stat_at(abi,cwd,path@,flags),stat_reply(r)))
+    },
+{
+    // Pinned Rustix creates a C path before calling the backend. Its small
+    // stack buffer and owned fallback both preserve the original spelling.
+    if path.contains(&0) { Err(22) } else { statat(io,abi,cwd,path,flags) }
+}
+
+pub(super) fn entry_follow<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<Entry,i32>)
+    ensures old(io).history().is_prefix_of(final(io).history()),
+        followed_entry(abi,path@,final(io).history().skip(old(io).history().len() as int),r),
+{
+    let cwd = match abi { Abi::Arm => arm::AT_FDCWD, Abi::X86 => x86::AT_FDCWD };
+    pinned!("entry-follow.rs")
+}
+
 pub(super) fn entry_from_file<I:PathIo>(io:&mut I, abi:Abi, file:&File) -> (r:Result<Entry,i32>)
     ensures ({
         let h = final(io).history();

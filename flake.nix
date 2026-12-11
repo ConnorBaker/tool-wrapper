@@ -107,7 +107,10 @@
               // {
                 pname = "tool-wrapper-rust-check";
                 checkType = "debug";
-                nativeCheckInputs = [ pkgs.clippy ];
+                nativeCheckInputs = [
+                  pkgs.clippy
+                  pkgs.python3
+                ];
                 cargoTestFlags = [
                   "--locked"
                   "--all-features"
@@ -119,6 +122,13 @@
                   cargo clippy --locked --offline --features wrapper --all-targets -- -D warnings
                   cargo clippy --locked --offline --all-features --all-targets -- -D warnings
                   RUSTDOCFLAGS="-D warnings" cargo doc --locked --offline --all-features --no-deps
+                  for strategy in unwind abort; do
+                    cargo rustc --locked --offline --all-features --lib -- \
+                      --emit=mir="$TMPDIR/editor-$strategy.mir" -C panic="$strategy"
+                  done
+                  python3 -E ${./nix/tests/editor-unwind.py} \
+                    "$TMPDIR/editor-unwind.mir" "$TMPDIR/editor-abort.mir" \
+                    ${pkgs.rustPlatform.rustLibSrc} ${pkgs.pkgsStatic.rustPlatform.rustLibSrc}
                 '';
               }
             );
