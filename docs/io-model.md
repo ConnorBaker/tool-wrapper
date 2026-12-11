@@ -536,6 +536,15 @@ The remaining descriptor bindings are preserved. The Rust stream destructor
 returns on a successful close or `EINTR`. A different `closedir` error can
 panic after the directory changes already made.
 
+A no-follow status query observes the supplied pathname or the selected raw
+name in the live directory stream. GNU Rust uses that stream’s descriptor
+for entry metadata. Musl Rust asks about the byte join of the stream’s
+stored root and name. Both preserve the final symlink during observation.
+GNU Rust may use its cached `statx` availability, probe it after a failed
+query, or fall back to the legacy status request. The initial error
+survives when the cache or probe establishes availability. Each query
+preserves the namespace and the descriptor and allocation tables.
+
 A successful exclusive marker open gives the preparation a temporary
 descriptor. The status sample uses that descriptor. Its scope ends on
 both successful and failed status reads, so exactly that temporary
