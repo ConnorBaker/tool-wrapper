@@ -16,6 +16,7 @@ runCommand "public-publication-branches" { } ''
   block '^    fn discard[(]' '^    }' "$output" > discard
   block '^fn close_stage[(]' '^}' "$output" > close
   block '^    fn retire[(]' '^    }' "$output" > retire
+  block "^impl<'a> producer::Runner for &'a Tool [{]$" '^}' "$process" > runner
   sha256sum --check <<'HASHES'
   25912f1c1aba36dade91fe4627c18faf212b2795f5f26bc117bff69d156910a7  new
   2ac8462d557d5ad05112f4eeaf0fd5c6409b0d1de722d5bb507742c30e04445c  path
@@ -26,6 +27,7 @@ runCommand "public-publication-branches" { } ''
   4e23aa30ea4852ce14e4452ee642b2f82000604e9d207685c919ea2f8ca3722c  discard
   397896d94665da7f114fd97cfbdb5d0914197a3676b4f554581e3cb8a12d3bc2  close
   ef7e6de8bbd73dfa64d42cbefdf2491790b2a783719fc8a3e05ab7577e5938c0  retire
+  3f1591d693df7dc114cd1f743f610fda54fde15e4e3f85d1b08fe51e252bc831  runner
   HASHES
   grep -Fxq 'pub struct PendingOutput(reservation::Reserved<PathBuf, TempDir>);' "$output"
   grep -Fxq '    pub _directory: D,' "$reservation"
@@ -79,6 +81,12 @@ runCommand "public-publication-branches" { } ''
     -e 's/\&mut tool/tool/;s/\&mut OutputCompletion/resources/;s/destination.as_os_str().as_bytes()/destination/' \
     -e 's/|staged: \&PathBuf| command(staged)/command/' > "$out/produce.rs"
   sed -n '/        |staged: \&PathBuf| command(staged),/s/.*| command(staged),/command(staged)/p' produce > "$out/build.rs"
+  sed -n '/        |staged: \&PathBuf| command(staged),/{n;s/^        \(.*\),$/\1/p;}' produce > "$out/producer-scratch.rs"
+  {
+    echo '('
+    sed -n '/^                match producer::gate(/,/^                ) {$/p' owner_scope | sed '1,3d;$d'
+    echo ')'
+  } > "$out/producer-gate.rs"
   sed -n 's/crate::output::produce(self, destination, command, edit)/produce(reservation, fs, tool, resources, destination, command, edit)/p' tool > "$out/tool.rs"
 
   implementation() { block "$1" '^}' "$output" | head -n -2 | tail -n +3; }
@@ -90,7 +98,7 @@ runCommand "public-publication-branches" { } ''
   implementation '^impl std::fmt::Display for PublishError' |
     sed -e '/use UnpublishedCause::\*;/d' -e 's/Self::/PublicationError::/g;s/match self {/match this {/' -e 's/write!(f, "{operation}: {e}")/formatted(f, Some(*operation), ": ", e)/' \
       -e 's/write!(f, "\([^"]*\){e}")/formatted(f, None, "\1", e)/g' > "$out/display.rs"
-  for entry in new path publish publish-close discard-stage close retire produce build tool source operation display producer-reserve producer-build builder-rejected producer-rejected producer-authorized producer-report; do
+  for entry in new path publish publish-close discard-stage close retire produce build tool source operation display producer-reserve producer-build producer-scratch producer-gate builder-rejected producer-rejected producer-authorized producer-report; do
     test -s "$out/$entry.rs"
   done
 ''

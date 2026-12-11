@@ -17,6 +17,7 @@ use crate::wake::{self, Timeline};
 #[cfg(pinned_response)]
 use crate::{
     artifact_exact_write, command_drop, launch_channel, response_stage, supervised_command,
+    native_reservation::TempDir, reservation::Reserved,
 };
 use crate::{fork_mask, native_group, native_signals};
 #[cfg(pinned_response)]
@@ -608,39 +609,47 @@ pub(crate) fn run_command<T,K,S,P,const MUSL:bool>(
 
 #[cfg(pinned_response)]
 fn release_to_publication<T,K,S,P,V,C,const MUSL:bool>(
-    terminal:T, actor:K, command:Command,
+    terminal:T, actor:K, built:(Reserved<V,TempDir>,Command), editor:C,
     signals:&mut native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>, process:&mut P,
     target:crate::native_fcntl::Target,
-) -> (r:(Report<Error>,crate::native_publication_io::Native<K,V,C>,
+) -> (r:(Report<Error>,(Reserved<V,TempDir>,C,crate::native_publication_io::Native<K,V,C>),
     Ghost<ParentRelease<native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>>>))
     where T:native_group::Linux, K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo,
         S:crate::raw_sigaction::Kernel, P:ProcessId,
         V:crate::native_publication_io::NativePath, C:crate::native_publication_io::Editor<Io=K>,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
-        files::captured_bindings(command.captures(),actor.table()),
+        files::captured_bindings(built.1.captures(),actor.table()),
         (target is Musl) == MUSL,
         forall|state:K| #[trigger] state.table() ==
             crate::native_directory::descriptors(crate::native_commit::current_slots(&state)),
     ensures
-        r.2@.command.identity@ == command.identity@,
-        crate::native_directory::descriptors(crate::native_commit::current_slots(&r.1.actor())) == r.2@.after,
-        r.1.events().len() == 0, r.1.active(), r.1.libc_target() == target,
-        r.1.scope() == crate::native_publication_io::Native::<K,V,C>::start_scope(&r.1.actor(),target),
+        ({
+            let (reserved,edit,native) = r.1;
+            &&& reserved == built.0 && edit == editor
+            &&& native.events().len() == 0 && native.active() && native.libc_target() == target
+            &&& native.scope() == crate::native_publication_io::Native::<K,V,C>::start_scope(&native.actor(),target)
+            &&& crate::native_directory::descriptors(crate::native_commit::current_slots(&native.actor())) == r.2@.after
+        }),
+        r.2@.command.identity@ == built.1.identity@,
         launch::reported(r.2@.stage,delivery::watched_mask(),Error::ImplicitPipes,r.0),
         launch::signal_reported(r.2@.stage,&r.2@.restored,r.0),
         r.2@.stage matches Stage::Spawned(admission,_,_) ==> (
             r.2@.inherited matches Some((pid,table)) && pid == admission.pid
-            && files::captured_bindings(command.captures(),table)),
+            && files::captured_bindings(built.1.captures(),table)),
         command_drop::complete(r.2@.command.hooks@,r.2@.callbacks.0,r.2@.before,r.2@.callbacks.1),
         r.2@.after == retire_configured_stdio(r.2@.callbacks.1,&r.2@.command),
 {
     use crate::native_commit::Abi;
     use crate::native_fcntl::Target;
     use crate::native_publication_io::Native;
+    let (reserved,command) = built;
+    let scratch: Option<&Lease> = include!(concat!(env!("PUBLIC_PUBLICATION"),"/producer-scratch.rs"));
+    let (command,lease,(reserved,editor),diagnose) = include!(concat!(env!("PUBLIC_PUBLICATION"),"/producer-gate.rs"));
+    assert(lease is None && !diagnose);
     let arch = match target.architecture() { Abi::Arm => Architecture::Aarch64, Abi::X86 => Architecture::X86_64 };
     let libc = match target { Target::Gnu(_) => Libc::Gnu, Target::Musl(_) => Libc::Musl };
-    let (report,receipt,actor) = run_command(terminal,actor,command,None,signals,process,arch,libc);
-    (report,Native::new(actor,target),receipt)
+    let (report,receipt,actor) = run_command(terminal,actor,command,lease,signals,process,arch,libc);
+    (report,(reserved,editor,Native::new(actor,target)),receipt)
 }
 
 }
