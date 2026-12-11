@@ -305,8 +305,7 @@ verus! {
     ) -> bool {
         let owners = after.last();
         &&& after == before.push(owners) && owners.len() == 1
-        &&& owners[0].slot() >= 3 && owners[0].slot() != lease.slot() && owners[0].close_on_exec()
-        &&& owners[0].description() == lease.description()
+        &&& super::staged::duplicate_of(&lease,&*owners[0])
         &&& duplicate.duplicates(lease, Ok(*owners[0]))
     }
 }

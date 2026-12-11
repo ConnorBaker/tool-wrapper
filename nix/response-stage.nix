@@ -56,6 +56,15 @@ runCommand "native-response-stage-branches" { } ''
     test -s "$out/public_$part.rs"
   done
 
+  # Preserve the production descriptor flag selection. The lower branch
+  # fixes the Rustix request registers and uses the shared void decoder.
+  {
+    echo '{'
+    sed -n '/^impl inheritance::DescriptorFlags for LinuxDescriptors/,/^}/p' "$local" |
+      sed -n '/^    fn set(/,/^    }/p' | sed '1d;$d;s/fcntl_setfd(file, flags)/self.set_fd(file, flags)/'
+    echo '}'
+  } > "$out/set-fd.rs"
+
   cd ${vendor}/rustix-1.1.6/src
   sha256sum --check <<'HASHES'
   b83a5ce6476a226c2098774020481d0dc0ec5c52be09d9a58a877437592e8928  fs/memfd_create.rs
@@ -66,6 +75,7 @@ runCommand "native-response-stage-branches" { } ''
   556a8b7df8c1de133871b61afa8db60298ab9b0164c4efebac1cc9f4834f21d9  backend/linux_raw/io/errno.rs
   3e321750d91d77c835abd09b06b5851ebf3134d3affb3cce306e38329871bec4  backend/linux_raw/reg.rs
   550d4fbe0038b4a5deeaf11d36fe65f3a6529ff0b7f458166bc00d5344b92298  backend/linux_raw/fs/types.rs
+  f08b224f483815ecd843d9aec9b0b4d5682409adee2c8e728ebbb874b71204a2  backend/linux_raw/io/types.rs
   bafbc54acc499e0d0602eb4c15bc4f781f402443742f4346355c8a160df6fc2d  path/arg.rs
   d014b6a4a4d92cda1e75873a074226101b58bccb4b787985ab00517a3dd9b926  io/errno.rs
   HASHES
@@ -98,8 +108,13 @@ runCommand "native-response-stage-branches" { } ''
       -e 's/__NR_fcntl/FCNTL/' -e 's/c_uint(F_DUPFD_CLOEXEC)/F_DUPFD_CLOEXEC/' -e 's/raw_fd(min)/min/'
     echo '))'
   } > "$out/fcntl.rs"
+  test "$(sed -n '69p' io/fcntl.rs)" = '    backend::io::syscalls::fcntl_setfd(fd.as_fd(), flags)'
+  test "$(sed -n '13p' backend/linux_raw/io/types.rs | xargs)" = 'const CLOEXEC = linux_raw_sys::general::FD_CLOEXEC;'
+  sed -n '352s/ret(syscall_readonly!(__NR_fcntl, fd, c_uint(F_SETFD), flags))/native_forward::decode(self.0.setfd(FCNTL, fd, F_SETFD, flags))/p' \
+    backend/linux_raw/io/syscalls.rs > "$out/set-fd-call.rs"
+  test -s "$out/set-fd-call.rs"
   abi=${vendor}/linux-raw-sys-0.12.1/src/${stdenv.hostPlatform.parsed.cpu.name}/general.rs
-  for flag in MFD_CLOEXEC F_DUPFD_CLOEXEC __NR_memfd_create __NR_fcntl; do
+  for flag in MFD_CLOEXEC F_DUPFD_CLOEXEC F_SETFD FD_CLOEXEC __NR_memfd_create __NR_fcntl; do
     sed -n "s/^pub const $flag: u32 = \([0-9]*\);$/\1/p" "$abi" > "$out/$flag.rs"
     test -s "$out/$flag.rs"
   done

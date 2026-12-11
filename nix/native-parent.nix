@@ -13,5 +13,9 @@ runCommand "tool-wrapper-native-parent" { } ''
 
   sed -n '/^impl inheritance::HookTarget for Command/,/^}/p' "$files" |
     sed -n 's/^        unsafe { self.pre_exec(hook::callback(hook, LinuxDescriptors)) };/crate::pre_exec::register(\&mut self.hooks,CommandHook::Lease(hook))/p' > "$out/lease.rs"
-  for f in install lease; do test -s "$out/$f.rs"; done
+  hook=${../src/files/hook.rs}
+  grep -Fxq '    move || installed.enable()' "$hook"
+  sed -n '/^    fn enable(/,/^    }$/p' "$hook" |
+    sed '1d;$d;s/self.hook.enable(\&mut self.flags)/hook.enable(flags)/' > "$out/enable.rs"
+  for f in install lease enable; do test -s "$out/$f.rs"; done
 ''

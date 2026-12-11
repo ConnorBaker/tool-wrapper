@@ -36,6 +36,12 @@ verus! {
         &&& after.slot() == before.slot() && after.description() == before.description()
         &&& after.offset() == before.offset() && after.close_on_exec() == before.close_on_exec()
     }
+
+    pub(crate) open spec fn duplicate_of<F: OpenFile>(original: &F, copy: &F) -> bool {
+        &&& copy.slot() >= 3 && copy.slot() != original.slot() && copy.close_on_exec()
+        &&& copy.description() == original.description()
+        &&& copy.bytes() == original.bytes() && copy.offset() == original.offset()
+    }
 }
 
 #[expect(
@@ -85,9 +91,7 @@ proof_trait! {
         type File: OpenFile;
         type Error;
         fn above_stdio(&self, file: &Self::File) -> (r: Result<Self::File, Self::Error>) {
-            ensures self.duplicates(*file,r), r matches Ok(new_file) ==> new_file.slot() >= 3 && new_file.slot() != file.slot()
-                && new_file.close_on_exec() && new_file.description() == file.description()
-                && new_file.bytes() == file.bytes() && new_file.offset() == file.offset(),
+            ensures self.duplicates(*file,r), r matches Ok(copy) ==> duplicate_of(file,&copy),
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::group::{self, Group, Stream, Terminal};
+use crate::inheritance::{self as files, DescriptorFlags};
 use crate::launch::{self, Parent, Report, Stage, State};
 use crate::native_child;
 use crate::native_delivery::{self as delivery, Architecture, Libc, ProcessId};
@@ -11,6 +12,8 @@ use crate::signals::{self, SignalIo};
 use crate::staged::Duplicate;
 use crate::supervision::DirectChild;
 use crate::wake::Timeline;
+#[cfg(pinned_response)]
+use crate::{artifact_exact_write, response_stage};
 use crate::{native_group, native_signals};
 
 verus! {
@@ -128,13 +131,53 @@ impl<T: native_group::Linux,K: ForkTimeline> Parent for LinuxLaunch<T,K> {
     }
 }
 
+#[cfg(pinned_response)]
+pub(super) fn enable_lease<K: response_stage::SetFd<Lease>>(
+    entry: &mut CommandHook, flags: &mut response_stage::LinuxFlags<K,Lease>,
+) -> (r: Result<(),Error>)
+    requires (*old(entry)) is Lease, old(flags).calls().len() == 0,
+    ensures (*final(entry)) is Lease, (*final(entry))->Lease_0.owners() == (*old(entry))->Lease_0.owners(),
+        (*final(entry))->Lease_0.armed(),
+        files::flag_pass((*old(entry))->Lease_0.owners(),old(flags).table(),final(flags).table(),final(flags).calls(),false,r),
+        files::hook_effect((*old(entry))->Lease_0.owners(),old(flags).table(),final(flags).table(),false,r is Ok),
+{
+    let CommandHook::Lease(hook) = entry else { unreachable!() };
+    include!(concat!(env!("NATIVE_PARENT"), "/enable.rs"))
+}
+
+#[cfg(pinned_response)]
+struct LeaseDuplicate<'a,D>(response_stage::Dup<'a,D>);
+
+#[cfg(pinned_response)]
+impl<'a,D: response_stage::Fcntl<Lease>> Duplicate for LeaseDuplicate<'a,D> {
+    type File = Lease;
+    type Error = Error;
+
+    closed spec fn duplicates(&self, lease: Lease, result: Result<Lease,Error>) -> bool {
+        match result {
+            Ok(file) => self.0.copied(lease,Ok(file)),
+            Err(Error::Os(errno)) => self.0.copied(lease,Err(artifact_exact_write::Error::Os(errno))),
+            _ => false,
+        }
+    }
+
+    fn above_stdio(&self, lease: &Lease) -> Result<Lease,Error> {
+        match self.0.above_stdio(lease) {
+            Ok(file) => Ok(file),
+            Err(artifact_exact_write::Error::Os(errno)) => Err(Error::Os(errno)),
+            Err(_) => unreachable!(),
+        }
+    }
+}
+
+#[cfg(pinned_response)]
 fn run_command<T,K,S,D,P>(
     terminal: T, pipes: K, command: Command, duplicate: &D, lease: Option<&Lease>,
     signals: &mut native_signals::LinuxSignalIo<S>, process: &mut P, arch: Architecture, libc: Libc,
 ) -> (r: Report<Error>)
     where T: native_group::Linux, K: ForkTimeline,
         S: native_signals::Linux,
-        D: Duplicate<File=Lease,Error=Error>, P: ProcessId,
+        D: response_stage::Fcntl<Lease>, P: ProcessId,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
     ensures exists|stage: Stage<Mask,Error>| #[trigger] launch::reported::<LinuxLaunch<T,K>>(stage,delivery::watched_mask(),r)
             && launch::signal_reported(stage,final(signals),r),
@@ -147,7 +190,7 @@ fn run_command<T,K,S,D,P>(
         saved: None,
         stage: Ghost(Stage::Initial),
     };
-    let report = delivery::run_command(&mut parent,command,duplicate,lease,signals,process,arch,libc);
+    let report = delivery::run_command(&mut parent,command,&LeaseDuplicate(response_stage::Dup(duplicate)),lease,signals,process,arch,libc);
     proof { assert(launch::reported::<LinuxLaunch<T,K>>(parent.stage@,delivery::watched_mask(),report)); }
     report
 }

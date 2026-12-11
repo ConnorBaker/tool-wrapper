@@ -4,7 +4,9 @@ use crate::artifact_exact_write::{
     Error,
     pwrite::{self, Scoped, fill_file},
 };
-use crate::native_forward::{errno, error_bits};
+use crate::inheritance::{self, Calls, DescriptorFlags, DescriptorTable};
+use crate::native_forward::{self, errno, error_bits};
+use crate::native_wait::Error as ProcessError;
 use crate::staged::{self, Duplicate, OpenFile, Owners, Storage};
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -64,23 +66,24 @@ fn owned<F:OpenFile>(raw:Raw<F>) -> (r:Result<F,Error>)
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/owned.rs"))
 }
 
-pub(super) trait Kernel {
+pub(super) trait Fcntl<F: OpenFile> {
+    spec fn duplicated(&self, nr:u32, fd:u32, cmd:u32, min:i32, r:Result<F,Error>) -> bool;
+
+    fn fcntl(&self, nr:u32, fd:&F, cmd:u32, min:i32) -> (raw:Raw<F>)
+        requires nr == LINUX_FCNTL, cmd == 1030, min == 3,
+        ensures raw.valid(), self.duplicated(nr,fd.slot(),cmd,min,raw.result()),
+            raw.result() matches Ok(copy) ==> staged::duplicate_of(fd,&copy);
+}
+
+pub(super) trait Kernel: Fcntl<Scoped<Self::File>> {
     type File: Memfd;
     spec fn created(&self, nr:u32, name:Seq<u8>, flags:u32, r:Result<Scoped<Self::File>,Error>) -> bool;
-    spec fn duplicated(&self, nr:u32, fd:u32, cmd:u32, min:i32, r:Result<Scoped<Self::File>,Error>) -> bool;
     spec fn releases(&self) -> Seq<(u32,int)>;
 
     fn memfd(&self, nr:u32, name:&[u8], flags:u32) -> (raw:Raw<Scoped<Self::File>>)
         requires nr == LINUX_MEMFD, flags == 1,
         ensures raw.valid(), self.created(nr,name@,flags,raw.result()),
             raw.result() matches Ok(file) ==> file.bytes().len() == 0 && file.offset() == 0 && file.close_on_exec();
-
-    fn fcntl(&self, nr:u32, fd:&Scoped<Self::File>, cmd:u32, min:i32) -> (raw:Raw<Scoped<Self::File>>)
-        requires nr == LINUX_FCNTL, cmd == 1030, min == 3,
-        ensures raw.valid(), self.duplicated(nr,fd.slot(),cmd,min,raw.result()),
-            raw.result() matches Ok(file) ==> min <= file.slot() && file.slot() != fd.slot() &&
-                file.close_on_exec() && file.description() == fd.description() &&
-                file.bytes() == fd.bytes() && file.offset() == fd.offset();
 
     fn close(&mut self, file:Scoped<Self::File>)
         ensures final(self).releases() == old(self).releases().push((file.slot(),file.description()));
@@ -97,20 +100,114 @@ impl<K: Kernel> LinuxDescriptors<K> {
         include!(concat!(env!("RUST_RESPONSE_STAGE"), "/memfd.rs"))
     }
 
-    fn duplicate(&self, fd:&Scoped<K::File>, min:i32) -> (r:Result<Scoped<K::File>,Error>)
-        requires min == 3,
-        ensures self.duplicates(*fd,r),
-            r matches Ok(file) ==> file.slot() >= 3 && file.slot() != fd.slot() &&
-                file.close_on_exec() && file.description() == fd.description() &&
-                file.bytes() == fd.bytes() && file.offset() == fd.offset(),
-    {
-        include!(concat!(env!("RUST_RESPONSE_STAGE"), "/fcntl.rs"))
-    }
-
     fn close_owned(&mut self, file:Scoped<K::File>)
         ensures final(self).releases() == old(self).releases().push((file.slot(),file.description())),
     {
         include!(concat!(env!("RUST_RESPONSE_STAGE"), "/close.rs"))
+    }
+}
+
+pub(super) struct Dup<'a,K>(pub(super) &'a K);
+
+impl<'a,K> Dup<'a,K> {
+    pub(super) open spec fn copied<F: OpenFile>(&self, file: F, r: Result<F,Error>) -> bool
+        where K: Fcntl<F>,
+    {
+        self.0.duplicated(LINUX_FCNTL,file.slot(),1030,3,r)
+    }
+
+    fn duplicate<F: OpenFile>(&self, fd:&F, min:i32) -> (r:Result<F,Error>)
+        where K: Fcntl<F>,
+        requires min == 3,
+        ensures self.copied(*fd,r), r matches Ok(copy) ==> staged::duplicate_of(fd,&copy),
+            r matches Err(error) ==> error is Os,
+    {
+        include!(concat!(env!("RUST_RESPONSE_STAGE"), "/fcntl.rs"))
+    }
+
+    pub(super) fn above_stdio<F: OpenFile>(&self, file:&F) -> (r: Result<F,Error>)
+        where K: Fcntl<F>,
+        ensures self.copied(*file,r), r matches Ok(copy) ==> staged::duplicate_of(file,&copy),
+            r matches Err(error) ==> error is Os,
+    {
+        include!(concat!(env!("RUST_RESPONSE_STAGE"), "/dup.rs"))
+    }
+}
+
+const F_SETFD: u32 = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/F_SETFD.rs"));
+
+struct FdFlags;
+
+impl FdFlags {
+    const CLOEXEC: u32 = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/FD_CLOEXEC.rs"));
+    fn empty() -> (r: u32)
+        ensures r == 0,
+    { 0 }
+}
+
+pub(super) struct FlagCall {
+    pub number: u32,
+    pub slot: u32,
+    pub command: u32,
+    pub flags: u32,
+    pub raw: i64,
+}
+
+pub(super) closed spec fn outcome(raw: i64) -> Result<(),ProcessError> {
+    match native_forward::reply(raw) {
+        Ok(()) => Ok(()),
+        Err(errno) => Err(ProcessError::Os(errno)),
+    }
+}
+
+pub(super) trait SetFd<F: OpenFile> {
+    spec fn table(&self) -> DescriptorTable;
+    spec fn changes(&self) -> Seq<FlagCall>;
+
+    fn setfd(&mut self, number: u32, fd: &F, command: u32, flags: u32) -> (raw: i64)
+        requires number == LINUX_FCNTL, command == 2, flags <= 1,
+        ensures native_forward::valid_reply(raw),
+            final(self).changes() == old(self).changes().push(FlagCall { number, slot: fd.slot(), command, flags, raw }),
+            raw == 0 ==> old(self).table().contains_key(fd.slot())
+                && old(self).table()[fd.slot()].description == fd.description(),
+            final(self).table() == inheritance::set_bit(old(self).table(),fd.slot(),flags != 0,outcome(raw));
+}
+
+pub(super) struct LinuxFlags<K,F>(pub(super) K, pub(super) Ghost<F>);
+
+impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
+    fn set_fd(&mut self, fd: &F, flags: u32) -> (r: Result<(),ProcessError>)
+        requires flags <= 1,
+        ensures final(self).0.changes() == old(self).0.changes().push(final(self).0.changes().last()),
+            ({
+                let call = final(self).0.changes().last();
+                &&& call.number == LINUX_FCNTL && call.command == 2
+                &&& call.slot == fd.slot() && call.flags == flags && r == outcome(call.raw)
+            }),
+            r is Ok ==> old(self).0.table().contains_key(fd.slot())
+                && old(self).0.table()[fd.slot()].description == fd.description(),
+            final(self).0.table() == inheritance::set_bit(old(self).0.table(),fd.slot(),flags != 0,r),
+    {
+        let result = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/set-fd-call.rs"));
+        match result {
+            Ok(()) => Ok(()),
+            Err(errno) => Err(ProcessError::Os(errno)),
+        }
+    }
+}
+
+impl<K: SetFd<F>, F: OpenFile> DescriptorFlags for LinuxFlags<K,F> {
+    type File = F;
+    type Error = ProcessError;
+    closed spec fn table(&self) -> DescriptorTable { self.0.table() }
+    closed spec fn calls(&self) -> Calls<ProcessError> {
+        self.0.changes().map_values(|call:FlagCall| (call.slot,outcome(call.raw)))
+    }
+
+    fn set(&mut self, file: &F, close: bool) -> Result<(),ProcessError> {
+        let r = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/set-fd.rs"));
+        proof { broadcast use Seq::lemma_push_map_commute; }
+        r
     }
 }
 
@@ -119,11 +216,11 @@ impl<K: Kernel> Duplicate for LinuxDescriptors<K> {
     type Error = Error;
 
     closed spec fn duplicates(&self, file:Self::File, r:Result<Self::File,Error>) -> bool {
-        self.0.duplicated(LINUX_FCNTL,file.slot(),1030,3,r)
+        Dup(&self.0).copied(file,r)
     }
 
     fn above_stdio(&self, file:&Self::File) -> Result<Self::File,Error> {
-        include!(concat!(env!("RUST_RESPONSE_STAGE"), "/dup.rs"))
+        Dup(&self.0).above_stdio(file)
     }
 }
 

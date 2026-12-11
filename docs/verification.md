@@ -538,6 +538,12 @@ The [simplification review](./simplification.md) records earlier experiments and
 
 ### Completed integrations
 
+`62e54b7` passed Verus, Kani, Rust, Linux process, formatting and
+pre-commit on both aarch64-linux and x86_64-linux before publication. It
+checks the private Rust fork/exec channel, the exact command and error
+observations, and the physical sources of public byte results.
+[Published revision](https://github.com/ConnorBaker/tool-wrapper/commit/62e54b7ac9a385b880f4ab113b4515e25130f52c)
+
 On December 11, `7d9d29a` and `19a4d4b` passed the Rust, Verus,
 Linux process, Kani, formatting and pre-commit gates on aarch64-linux and
 x86_64-linux before publication. The latter also checks protected signal
@@ -676,11 +682,15 @@ adapter.
 
 The returning fork boundary must deliver a receipt for the original
 configured command and ordered hooks, and an exclusive wait timeline for
-its handle and PID. The duplicate premise supplies the exact result of a
-single borrowed-lease duplication. Pinned Rust and Rustix branches justify
-the separate child and descriptor refinements. Joining their effects to
-this same parent descriptor and invocation state remains an explicit
-composition obligation.
+its handle and PID. The parent uses the pinned Rustix duplication request to obtain a new
+close-on-exec owner above stderr with the same description, bytes and seek
+offset as the borrowed descriptor. The retained owner belongs to the
+registered lease hook. Its pinned child callback sets the flags on those
+same captured owners through `F_SETFD`, in order, stopping at its first
+original errno. Joining this effect to the earlier slots of the same
+fork-child dispatch remains an explicit composition obligation.
+[Native lease refinement](../proof/native_parent.rs) ·
+[Shared Rustix descriptor refinement](../proof/response_stage.rs)
 
 The aarch64 GNU fixture observes a single signal set at both the eight-byte
 kernel block and wait calls and compares the sampled PID with the vendor's
