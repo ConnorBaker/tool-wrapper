@@ -1,6 +1,10 @@
 {
   runCommand,
+  gnuSrc,
+  muslSrc,
   rustPlatform,
+  staticRustLibSrc,
+  xz,
   vendor,
   src,
 }:
@@ -160,5 +164,57 @@ runCommand "native-publication-reservation" { } ''
   awk '/^    fn split\(&self\)/,/^    }/' "$output" | sed '1d;$d' | sed \
     -e 's/self.parent()?.as_os_str().as_bytes()/parent?/' \
     -e 's/self.file_name()?.as_bytes()/name?/' > "$out/split.rs"
+  # DirBuilder defaults to nonrecursive creation. The Unix mode projection
+  # preserves the u32 mode on both Linux ABIs.
+  for rust in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
+    cd "$rust/std/src"
+    sha256sum --check <<'HASHES'
+  9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
+  038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
+  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
+  6f8b59e7841fcd20e24809e2f182b7120e4c2edff2917877e6de2a5cf5436a73  sys/helpers/small_c_string.rs
+  6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
+  4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  sys/io/error/unix.rs
+  HASHES
+    grep -Fxq '        DirBuilder { inner: fs_imp::DirBuilder::new(), recursive: false }' fs.rs
+    grep -Fxq '        if self.recursive { self.create_dir_all(path) } else { self.inner.mkdir(path) }' fs.rs
+    grep -Fxq '        self.as_inner_mut().set_mode(mode);' os/unix/fs.rs
+    grep -Fxq '        self.mode = mode as mode_t;' sys/fs/unix.rs
+    grep -Fxq '        run_path_with_cstr(p, &|p| cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ()))' sys/fs/unix.rs
+    grep -Fxq '    io::const_error!(io::ErrorKind::InvalidInput, "file name contained an unexpected NUL byte");' sys/helpers/small_c_string.rs
+    grep -Fxq '        libc::EADDRINUSE => AddrInUse,' sys/io/error/unix.rs
+    grep -Fxq '        libc::EEXIST => AlreadyExists,' sys/io/error/unix.rs
+  done
+  sed -n '240s/if t.is_minus_one() { Err(io::Error::last_os_error()) } else { Ok(t) }/if word == -1 { Err(Error::Os(errno.unwrap())) } else { Ok(()) }/p' sys/pal/unix/mod.rs     > "$out/mkdir-cvt.rs"
+
+  # Each libc selects mkdir on x86-64 and mkdirat with AT_FDCWD on aarch64.
+  abi=${vendor}/linux-raw-sys-0.12.1/src
+  mkdir_at=$(sed -n 's/^pub const __NR_mkdirat: u32 = \([0-9]*\);$/\1/p' "$abi/aarch64/general.rs")
+  mkdir=$(sed -n 's/^pub const __NR_mkdir: u32 = \([0-9]*\);$/\1/p' "$abi/x86_64/general.rs")
+  cwd=$(sed -n 's/^pub const AT_FDCWD: i32 = \(-[0-9]*\);$/\1/p' "$abi/aarch64/general.rs")
+  test -n "$mkdir_at" && test -n "$mkdir" && test -n "$cwd"
+  ! grep -q '^pub const __NR_mkdir:' "$abi/aarch64/general.rs"
+  for arch in aarch64 x86_64; do
+    for errno in EEXIST EADDRINUSE; do
+      value=$(sed -n "s/^pub const $errno: u32 = \([0-9]*\);$/\1/p" "$abi/$arch/errno.rs")
+      name=$(printf '%s' "$errno" | tr A-Z a-z)
+      if test -f "$out/mkdir-$name.rs"; then
+        test "$value" = "$(cat "$out/mkdir-$name.rs")"
+      else
+        printf '%s\n' "$value" > "$out/mkdir-$name.rs"
+      fi
+    done
+  done
+
+  cd "$TMPDIR"
+  tar --use-compress-program=${xz.bin}/bin/xz -xf ${gnuSrc} --strip-components=1 --wildcards     '*/sysdeps/unix/sysv/linux/mkdir.c'
+  hash='20ae2018b03a7b33b5e9cd9653d3fb01bbd5e77f8fb35194a10cc738996455d1'
+  printf '%s  %s\n' "$hash" sysdeps/unix/sysv/linux/mkdir.c | sha256sum --check
+  hash='aa13e56b7ae22dd7f7987091189dd144d2c5569cd324a356d9c488fc366a09c6'
+  printf '%s  %s\n' "$hash" ${muslSrc}/src/stat/mkdir.c | sha256sum --check
+  sed -n "30s/return INLINE_SYSCALL_CALL (mkdirat, AT_FDCWD, path, mode);/Request { opcode:$mkdir_at, base:Some($cwd), mode }/p"     sysdeps/unix/sysv/linux/mkdir.c > "$out/mkdir-gnu-aarch64.rs"
+  sed -n "28s/return INLINE_SYSCALL_CALL (mkdir,  path, mode);/Request { opcode:$mkdir, base:None, mode }/p"     sysdeps/unix/sysv/linux/mkdir.c > "$out/mkdir-gnu-x86_64.rs"
+  sed -n "10s/return syscall(SYS_mkdirat, AT_FDCWD, path, mode);/Request { opcode:$mkdir_at, base:Some($cwd), mode }/p"     ${muslSrc}/src/stat/mkdir.c > "$out/mkdir-musl-aarch64.rs"
+  sed -n "8s/return syscall(SYS_mkdir, path, mode);/Request { opcode:$mkdir, base:None, mode }/p"     ${muslSrc}/src/stat/mkdir.c > "$out/mkdir-musl-x86_64.rs"
   for file in "$out"/*.rs; do test -s "$file"; done
 ''

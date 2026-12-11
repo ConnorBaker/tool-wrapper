@@ -299,7 +299,11 @@ let
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   publicPublication = pkgs.callPackage ./public-publication.nix { inherit src; };
-  nativeReservation = pkgs.callPackage ./native-reservation.nix { inherit vendor src; };
+  nativeReservation = pkgs.callPackage ./native-reservation.nix {
+    inherit muslSrc vendor src;
+    gnuSrc = pkgs.glibc.src;
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   nativeCommit = pkgs.callPackage ./native-commit.nix {
     inherit muslSrc src vendor;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;

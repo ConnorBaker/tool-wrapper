@@ -610,13 +610,19 @@ The initial lookup fixes the rename mode. An absent destination selects
 Linux `RENAME_NOREPLACE`. An existing regular file permits replacement.
 Reservation requests mode `0700`, retains the returned `TempDir` owner and
 places the original basename inside that directory. Each creation attempt
-uses the requested parent and prefix followed by six ASCII alphanumeric
-bytes. The pinned `tempfile` implementation retries a directory creation
-only for `AlreadyExists` or `AddrInUse`. A different error preserves its
-cause and the attempted pathname behind the contextual I/O error. Exhaustion
-reports the parent. Drop requests removal of the returned owner's exact
-path and permits failure. Metadata and the effect of attempt and removal
-are supplied by Linux.
+uses the same requested parent and prefix followed by six ASCII alphanumeric
+bytes. Each candidate is submitted once as a nonrecursive directory creation
+with the requested mode. Rust reports an embedded NUL as `InvalidInput`
+before a syscall. Linux applies its namespace, credential and permission
+rules to the supplied mode and returns the creation result. The pinned
+`tempfile` implementation retries only `AlreadyExists` or `AddrInUse`.
+A different error preserves its cause and the attempted pathname in the
+contextual I/O error. Exhaustion reports the parent after the finite attempt
+limit. This progress assumes returning creation calls and allocation.
+A successful attempt gives the owner that same absolute pathname. Dropping
+it attempts recursive removal of that pathname and ignores the reply. The
+binding must continue to identify the reserved directory. An unsuccessful
+cleanup can leave any prefix of the allowed removal effects.
 [Reservation protocol](../src/output/reservation.rs)
 [Filesystem adapter](../src/output.rs) [Native refinement](../proof/native_reservation.rs)
 
