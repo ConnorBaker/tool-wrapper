@@ -15,6 +15,7 @@ pub(in crate::archive_api::thin_api) trait Table: Control {
     spec fn block_mask(&self, block:&Self::Block) -> usize;
     spec fn block_width(&self, block:&Self::Block) -> usize;
     spec fn pending(&self, block:&Self::Block) -> Option<usize>;
+    spec fn deleted(&self, block:&Self::Block) -> Set<usize>;
     spec fn empty_room(&self, block:&Self::Block) -> usize;
     spec fn hash_key(&self, key:Key) -> u64;
 
@@ -48,7 +49,7 @@ pub(in crate::archive_api::thin_api) trait Table: Control {
 
     // On the insert-only table, every non-full primary control byte is EMPTY.
     fn has_empty(&self, block:&Self::Block, at:usize, count:usize, width:usize) -> (r:bool)
-        requires count == self.block_mask(block)+1, width == self.block_width(block),
+        requires self.deleted(block).is_empty(), count == self.block_mask(block)+1, width == self.block_width(block),
             at < count, width == 8 || width == 16, self.pending(block) is None,
         ensures r <==> (exists|i:usize| i < width && #[trigger] empty_lane(count,width,at,i,self.new_slots(block).dom()));
 

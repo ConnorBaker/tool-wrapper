@@ -31,7 +31,7 @@ body '929,935p' "$brown/raw.rs" |
 body '183,190p' "$brown/raw.rs" > "$out/bucket_capacity.rs"
 body '2752,2792p' "$brown/raw.rs" |
   sed 's/self.items/items/;s/fallibility.capacity_overflow()/Failure::CapacityOverflow/;s/self.bucket_mask/bucket_mask/;
-    s/unsafe {/\{/;s/self.rehash_in_place(hasher, layout.size, drop)/buckets.rehash(data)/;
+    s/unsafe {/\{/;s/self.rehash_in_place(hasher, layout.size, drop)/insert_only_rehash(buckets,data)/;
     s/self.resize_inner(/transfer::resize(buckets, data,/;
     /^[[:space:]]*alloc,$/d; s/^\([[:space:]]*usize::max.*\),$/\1/;
     /^[[:space:]]*hasher,$/d; /^[[:space:]]*fallibility,$/d; /^[[:space:]]*layout,$/d' > "$out/raw_rehash.rs"
@@ -71,6 +71,8 @@ grep -Fxq '            .find_or_find_insert_index(hash, equivalent, hasher)' "$b
             new_table.growth_left == buckets.empty_room(&new_table.block),
             buckets.block_width(&new_table.block) == buckets.lane_width(),
             block_placed(buckets,&new_table.block),
+            buckets.deleted(&new_table.block).is_empty(),
+            capacity_before == max_keys(buckets.block_mask(&new_table.block)),
             cursor::ready(buckets,data,&walk),
             forall|i:usize| #[trigger] original.dom().contains(i) ==> i <= buckets.mask(data),
             cursor::left(buckets,data,&walk).subset_of(before),
@@ -84,6 +86,9 @@ grep -Fxq '            .find_or_find_insert_index(hash, equivalent, hasher)' "$b
             new_table.growth_left == buckets.empty_room(&new_table.block),
             buckets.block_width(&new_table.block) == buckets.lane_width(),
             block_placed(buckets,&new_table.block),
+            buckets.deleted(&new_table.block).is_empty(),
+            capacity_before == max_keys(buckets.block_mask(&new_table.block)),
+            new_table.growth_left == capacity_before,
             keys(buckets.new_slots(&new_table.block)) == old(data)@,
         decreases cursor::left(buckets,data,&walk).len(),
     {
@@ -330,7 +335,7 @@ LAW
   sed -n '1805p' "$brown/raw.rs" | sed 's/loop {/loop/'
   cat <<'LAW'
         invariant
-            0 <= step <= stop.0, stop.1 < width,
+            usize::BITS == 64, 0 <= step <= stop.0, stop.1 < width,
             probe_seq.pos == group(count,width,hash,step), probe_seq.pos <= bucket_mask,
             probe_seq.stride == step*width, probe_seq.stride <= bucket_mask,
             home == origin(count,hash), home < count, free < count, !used.contains(free),
@@ -342,7 +347,7 @@ LAW
             stop.0 < (if count < width { 1int } else { pow2(groups) as int }),
             count >= width ==> count == pow2(groups)*width,
             control_lane(count,width,group(count,width,hash,stop.0),stop.1) == Some(free),
-            insert_index is None, lookup::full_prefix(count,width,used,hash,step),
+            io.deleted(block).is_empty(), insert_index is None, lookup::full_prefix(count,width,used,hash,step),
             target matches Some((through,bit,index)) ==> step <= through && bit < width &&
                 control_lane(count,width,group(count,width,hash,through),bit) == Some(index) &&
                 lookup::full_prefix(count,width,used,hash,through) && used.contains(index) && io.new_slots(block)[index] == key,
@@ -369,3 +374,78 @@ LAW
          s/probe_seq.move_next(self.bucket_mask);/assert(step < stop.0);\n            walk::move_next(\&mut probe_seq,bucket_mask,width,Ghost(level),Ghost(home as int),Ghost(step));\n            proof { step = step + 1; }/'
   printf '})\n'
 } > "$out/duplicate_find.rs"
+
+body '30p' "$brown/control/tag.rs" |
+  sed 's/self.0/ctrl/' > "$out/live_special_empty.rs"
+
+{
+  printf '{\n'
+  sed -n '2459p;2461p;2463p' "$brown/raw.rs" |
+    sed 's/self.growth_left/growth_left/;s/old_ctrl.special_is_empty()/special_is_empty(old_ctrl)/;
+         s/usize::from(\(.*\));/\1 as usize;/;
+         /growth_left -=/a\        io.store_room(data,growth_left);
+         s/self.set_ctrl(\(.*\), new_ctrl)/io.store_full_tag(data,\1,tag)/;
+         s/self.items/items/;
+         /items +=/a\        io.store_items(data,items);'
+  printf '}\n'
+} > "$out/live_record.rs"
+
+body '1181,1186p' "$brown/raw.rs" |
+  sed 's/\*self.table.ctrl(\(.*\))/io.read_empty(data,\1)/;
+       s/self.table.record_item_insert_at(/record(io,data,/;
+       s/self.bucket(\(.*\))/io.bucket(data,\1)/;
+       s/bucket.write(\(.*\))/io.store_key(data,\&bucket,\1)/' > "$out/live_insert_tagged.rs"
+
+body '1162p' "$brown/raw.rs" |
+  sed 's/unsafe { self.insert_tagged_at_index(\(.*\)) }/insert_tagged(io,data,\1)/;
+       s/Tag::full(hash)/duplicate::tag(hash)/' > "$out/live_insert_at.rs"
+
+{
+  printf 'verus_exec_expr!({\n'
+  sed -n '1126p' "$brown/raw.rs" |
+    sed 's/self.reserve(1, hasher)/let grows = insertion_grows(io,data)/'
+  printf '    assert(!grows);\n    let raw = io.table(data);\n'
+  sed -n '1136p;1138,1139p;1141,1143p' "$brown/raw.rs" |
+    sed 's/match self/match/;
+         s/\.find_or_find_insert_index_inner(hash, .*$/duplicate::find(io,raw,key,hash)/;
+         s/Ok(self.bucket(\(.*\)))/Ok(\1)/'
+  printf '})\n'
+} > "$out/live_find_raw.rs"
+
+{
+  printf 'verus_exec_expr!({\n'
+  # HashSet stores a unit value, so replacing the occupied value writes no key bytes.
+  sed -n '1807p;1810p;1812,1815p;1817p;1819,1821p' "$brown/map.rs" |
+    sed 's/make_hash(\&self.hash_builder, \(&.*\))/io.hash_input(data, \1)/;
+         s/match self/match/;
+         s/\.find_or_find_insert_index(hash, equivalent, hasher)/find_raw(io,data,k,hash)/;
+         s/Ok(bucket) => Some(mem::replace(unsafe { \&mut bucket.as_mut().1 }, v)),/Ok(index) => {\n            assert(initial.slots.dom().contains(index) \&\& initial.slots[index] == k);\n            assert(transfer::keys(initial.slots).contains(k));\n            Some(())\n        },/;
+         s/self.table.insert_at_index(hash, index, (k, v))/insert_at(io,data,hash,index,k)/;
+         /insert_at(io,data/a\            proof {\n                transfer::moved_key(initial.slots,index,k);\n                transfer::preserve_placement((initial.mask+1) as usize,io.lane_width(),initial.slots,\n                    |item:Key| io.hash_key(item),index,k);\n            }'
+  printf '})\n'
+} > "$out/live_insert_map.rs"
+
+body '1075p' "$brown/set.rs" |
+  sed 's/self.map.insert(\(.*\), ())/insert_map(io,data,\1)/;s/\bvalue\b/key/' > "$out/live_brown_set_insert.rs"
+body '1035p' std/src/collections/hash/set.rs |
+  sed 's/self.base.insert(\(.*\))/live::insert(buckets,data,\1)/;s/\bvalue\b/key/' > "$out/live_std_set_insert.rs"
+
+# The standard constructor wraps the pinned raw singleton without insertion.
+sha256sum --check <<'HASHES'
+bd8366684d86f456b9880940bbc72d7aabfb642d88a7bdd90de66ef7f643fae5  vendor/hashbrown-0.17.1/src/control/group/neon.rs
+53d7d09c72332232b4562aa7dfabf18e5f57c5009a672b2cfac7193ef468b349  vendor/hashbrown-0.17.1/src/control/group/sse2.rs
+HASHES
+sed -n '150p' std/src/collections/hash/set.rs | grep -Fxq '        Default::default()'
+grep -Fxq '                NonNull::new_unchecked(Group::static_empty().as_ptr().cast_mut().cast())' "$brown/raw.rs"
+for group in neon sse2; do
+  grep -Fxq '            tags: [Tag::EMPTY; Group::WIDTH],' "$brown/control/group/$group.rs"
+done
+grep -Fxq '        HashSet { base: base::HashSet::with_hasher(Default::default()) }' std/src/collections/hash/set.rs
+grep -Fxq '            map: HashMap::with_hasher(hasher),' "$brown/set.rs"
+grep -Fxq '            table: RawTable::new(),' "$brown/map.rs"
+grep -Fxq '            table: RawTableInner::NEW,' "$brown/raw.rs"
+body '9p' "$brown/control/tag.rs" |
+  sed 's/.*= Tag(\(.*\));/\1/' > "$out/live_empty_tag.rs"
+body '1495p;1497,1503p' "$brown/raw.rs" |
+  sed 's/Self {/Initial {/;
+       /ctrl: unsafe {/,+2c\            ctrl: empty_tag(),' > "$out/live_raw_new.rs"

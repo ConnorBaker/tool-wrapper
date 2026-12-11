@@ -3,11 +3,11 @@
 use std::collections::HashSet;
 #[path = "archive_hash_transfer.rs"]
 mod transfer;
+#[path = "archive_hash_live.rs"]
+mod live;
+pub(super) use live::{new_set, ready};
 pub(super) use transfer::Storage;
-use vstd::{
-    prelude::*,
-    std_specs::{cmp::PartialEqSpec, hash},
-};
+use vstd::prelude::*;
 
 verus! {
 
@@ -20,20 +20,11 @@ pub(super) open spec fn max_keys(mask:usize) -> nat {
     if mask < 8 { mask as nat } else { ((mask as nat + 1) / 8) * 7 }
 }
 
-pub(super) trait Buckets: Storage {
-
-    // Expose the three counters on the same set whose contents the collector
-    // sees. Rehash and resize perform the raw occupied-bucket transfers.
+pub(super) trait Buckets: live::Live {
+    // Read the three counters on the same set whose contents the collector sees.
     fn counters(&self, set:&HashSet<Key>) -> (r:(usize,usize,usize))
         ensures r.0 == set@.len(), r.1 == self.room(set), r.2 == self.mask(set), r.2 < usize::MAX,
             set@.len() + self.room(set) <= max_keys(r.2);
-
-    fn rehash(&self, set:&mut HashSet<Key>)
-        ensures final(set)@ == old(set)@,
-            hash::hash_set_wf(old(set)) ==> hash::hash_set_wf(final(set)),
-            self.room(final(set)) + old(set)@.len() == max_keys(self.mask(old(set)));
-
-
 }
 
 fn bucket_mask_to_capacity(bucket_mask:usize) -> (r:usize)
@@ -41,14 +32,18 @@ fn bucket_mask_to_capacity(bucket_mask:usize) -> (r:usize)
     ensures r == max_keys(bucket_mask), r < usize::MAX,
 { native!("bucket_capacity") }
 
+fn insert_only_rehash<B:Buckets>(buckets:&B, data:&mut HashSet<Key>)
+    requires false,
+{}
+
 fn reserve_rehash<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize,
     items:usize, room:usize, bucket_mask:usize)
     -> (r:Result<(),Failure<B::Layout>>)
     requires additional <= 1, additional > room, items == old(data)@.len(),
         room == buckets.room(old(data)), bucket_mask == buckets.mask(old(data)), bucket_mask < usize::MAX,
-        items + room <= max_keys(bucket_mask),
+        items + room == max_keys(bucket_mask), ready(buckets,old(data)),
     ensures final(data)@ == old(data)@,
-        hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data)),
+        ready(buckets,final(data)),
         r is Ok ==> buckets.room(final(data)) >= additional,
         r is Err ==> *final(data) == *old(data),
         buckets.layouts_and_memory_available() ==> r is Ok,
@@ -62,7 +57,7 @@ fn reserve_rehash<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usiz
 pub(super) open spec fn reserved<B:Buckets>(buckets:&B, before:&HashSet<Key>, after:&HashSet<Key>,
     additional:usize, r:Result<(),Failure<B::Layout>>) -> bool {
     &&& after@ == before@
-    &&& hash::hash_set_wf(before) ==> hash::hash_set_wf(after)
+    &&& ready(buckets,after)
     &&& r is Ok ==> buckets.room(after) >= additional
     &&& r is Err ==> *after == *before
     &&& additional <= buckets.room(before) ==> r is Ok && *after == *before
@@ -71,7 +66,7 @@ pub(super) open spec fn reserved<B:Buckets>(buckets:&B, before:&HashSet<Key>, af
 
 fn raw_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize)
     -> (r:Result<(),Failure<B::Layout>>)
-    requires additional <= 1,
+    requires additional <= 1, ready(buckets,old(data)),
     ensures reserved(buckets,old(data),final(data),additional,r),
 {
     let (items, room, bucket_mask) = buckets.counters(data);
@@ -80,13 +75,13 @@ fn raw_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize)
 
 fn map_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize)
     -> (r:Result<(),Failure<B::Layout>>)
-    requires additional <= 1,
+    requires additional <= 1, ready(buckets,old(data)),
     ensures reserved(buckets,old(data),final(data),additional,r),
 { native!("brown_map_reserve") }
 
 fn set_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize)
     -> (r:Result<(),Failure<B::Layout>>)
-    requires additional <= 1,
+    requires additional <= 1, ready(buckets,old(data)),
     ensures reserved(buckets,old(data),final(data),additional,r),
 { native!("brown_set_reserve") }
 
@@ -96,7 +91,7 @@ fn map_try_reserve_error<L>(err:Failure<L>) -> (r:Failure<L>)
 
 pub(super) fn try_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize)
     -> (r:Result<(),Failure<B::Layout>>)
-    requires additional <= 1,
+    requires additional <= 1, ready(buckets,old(data)),
     ensures reserved(buckets,old(data),final(data),additional,r),
 { native!("std_set_reserve") }
 
@@ -111,36 +106,14 @@ fn insertion_grows<B:Buckets>(buckets:&B, data:&HashSet<Key>) -> (grows:bool)
 }
 
 pub(super) fn insert_reserved<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, key:Key) -> (fresh:bool)
-    requires buckets.room(old(data)) >= 1, hash::hash_set_wf(old(data)), hash::obeys_key_model::<Key>(),
+    requires buckets.room(old(data)) >= 1, ready(buckets,old(data)),
     ensures final(data)@ == old(data)@.insert(key), fresh == !old(data)@.contains(key),
-        hash::hash_set_wf(final(data)),
+        ready(buckets,final(data)),
         forall|k:Key| k@ == key@ ==> #[trigger] final(data)@.contains(k),
 {
-    let grows = insertion_grows(buckets,data);
-    assert(!grows);
-    let ghost before = *data;
-    let fresh = data.insert(key);
-    proof { inserted(&before,data,key,fresh); }
+    let fresh = native!("live_std_set_insert");
+    assert forall|k:Key| k@ == key@ implies #[trigger] data@.contains(k) by { assert(k =~= key); }
     fresh
-}
-
-// The standard set's insertion relation uses Rust equality. Array equality
-// examines all sixteen bytes, exactly the archive's physical-key relation.
-proof fn inserted(before:&HashSet<[u8;16]>, after:&HashSet<[u8;16]>, key:[u8;16], fresh:bool)
-    requires hash::obeys_key_model::<[u8;16]>(), hash::hash_set_wf(before),
-        hash::hash_set_insert_ensures(before,after,key,fresh),
-    ensures after@ == before@.insert(key), fresh == !before@.contains(key),
-        forall|k:[u8;16]| k@ == key@ ==> #[trigger] after@.contains(k),
-{
-    broadcast use hash::group_hash_axioms;
-    reveal(vstd::laws_eq::obeys_concrete_eq);
-    assert forall|x:[u8;16], y:[u8;16]| #[trigger] x.eq_spec(&y) <==> x == y by {
-        if x.eq_spec(&y) { assert(x@ =~= y@); assert(x =~= y); }
-    }
-    assert(vstd::laws_eq::obeys_concrete_eq::<[u8;16]>());
-    assert(hash::hash_set_inv(before));
-    assert(after@ == before@.insert(key));
-    assert forall|k:[u8;16]| k@ == key@ implies #[trigger] after@.contains(k) by { assert(k =~= key); }
 }
 
 }

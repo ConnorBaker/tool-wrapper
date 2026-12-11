@@ -28,6 +28,8 @@ runCommand "tool-wrapper-archive-api-source" { } ''
           s/bytes.resize(\(.*\), \(.*\))/self.alloc.resize(\&mut bytes, \1, \2)/;
           s/(self.read)(\(.*\), \&mut bytes)/self.table_bytes(\1, \&mut bytes).map_err(read_error)/;
           /Ok(bytes)/i\        proof! { if size == 0 { assert(self.image().subrange(start as int,start as int) =~= bytes@); } }' > "$out/table.rs"
+    body '^    fn new_seen[(]' |
+      sed 's/HashSet::new()/keys::new_set(\&self.alloc)/' > "$out/new_seen.rs"
     body '^    fn remember[(]' |
       sed 's/seen.try_reserve(\(.*\)).map_err(io::Error::other)/keys::try_reserve(\&self.alloc, seen, \1).map_err(key_reserve_error)/;s/seen.insert(\(.*\))/keys::insert_reserved(\&self.alloc, seen, \1)/' > "$out/remember.rs"
     body '^    fn reserve[(]' |

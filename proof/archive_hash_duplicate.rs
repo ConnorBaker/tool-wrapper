@@ -9,7 +9,7 @@ verus! {
 
 struct Tag(u8);
 
-fn tag(hash:u64) -> (r:u8)
+pub(in crate::archive_api::thin_api::keys) fn tag(hash:u64) -> (r:u8)
     requires usize::BITS == 64,
     ensures r == lookup::tag_of(hash), r < 128,
 {
@@ -100,10 +100,10 @@ proof fn actual_key<T:Table>(io:&T, block:&T::Block, count:usize, width:usize, k
 
 pub(in crate::archive_api::thin_api::keys) fn find<T:Table>(io:&T, block:&T::Block, key:Key, hash:u64)
     -> (r:Result<usize,usize>)
-    requires io.pending(block) is None, io.new_slots(block).dom().len() < io.empty_room(block),
+    requires io.pending(block) is None, io.deleted(block).is_empty(), io.new_slots(block).dom().len() < io.empty_room(block),
         hash == io.hash_key(key),
         placed((io.block_mask(block)+1) as usize,io.block_width(block),io.new_slots(block),|k:Key| io.hash_key(k)),
-    ensures match r {
+    ensures usize::BITS == 64, match r {
         Ok(i) => io.new_slots(block).dom().contains(i) && io.new_slots(block)[i] == key,
         Err(i) => !super::keys(io.new_slots(block)).contains(key) && i <= io.block_mask(block)
             && !io.new_slots(block).dom().contains(i)

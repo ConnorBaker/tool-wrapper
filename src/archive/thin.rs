@@ -6,8 +6,6 @@ use super::layout;
 use std::collections::HashSet;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
-use vstd::std_specs::hash;
 
 // Pinned object probes these leading physical headers to determine the archive variant.
 pub(super) const PROBE_HEADERS: usize = 4;
@@ -163,6 +161,7 @@ proof_trait! {
             spec fn malformed_error() -> Self::Error;
             spec fn candidates(image:Seq<u8>, size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> spec_fn(u64) -> Option<Seq<u8>>;
             spec fn header_room(&self, vec:&Vec<Indexed>) -> nat;
+            spec fn keys_ready(&self, seen:&HashSet<[u8;16]>) -> bool;
             spec fn object_accepts(image:Seq<u8>, size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> bool;
         }
         type Object<'a>: Members;
@@ -173,9 +172,12 @@ proof_trait! {
             ensures r.is_some() == Self::object_accepts(self.image(),size,headers@,table.start,table.bytes@),
                 r matches Some(obj) ==> obj.candidates() == Self::candidates(self.image(),size,headers@,table.start,table.bytes@),
         }
+        fn new_seen(&self) -> (r:HashSet<[u8;16]>) {
+            ensures self.keys_ready(&r), r@ == Set::<[u8;16]>::empty(),
+        }
         fn remember(&self, seen:&mut HashSet<[u8;16]>, key:[u8;16]) -> (r:Result<bool,Self::Error>) {
-            requires hash::hash_set_wf(old(seen)), hash::obeys_key_model::<[u8;16]>(),
-            ensures hash::hash_set_wf(final(seen)), self.resources_available() ==> r is Ok,
+            requires self.keys_ready(old(seen)),
+            ensures self.keys_ready(final(seen)), self.resources_available() ==> r is Ok,
                 match r {
                     Ok(fresh) => final(seen)@ == old(seen)@.insert(key) && fresh == !old(seen)@.contains(key)
                         && forall|k:[u8;16]| k@ == key@ ==> #[trigger] final(seen)@.contains(k),
@@ -188,6 +190,7 @@ proof_trait! {
                 final(self).ready(),
                 final(self).read_errors() == match r { Ok(_) => old(self).read_errors(), Err(e) => old(self).read_errors().push(e) },
                 final(self).image() == old(self).image(),
+                forall|seen:&HashSet<[u8;16]>| #[trigger] final(self).keys_ready(seen) == old(self).keys_ready(seen),
                 old(self).resources_available() ==> final(self).resources_available(),
                 old(self).resources_available() && offset as int + header::LENGTH <= old(self).image().len() ==> r is Ok,
                 r matches Ok(raw) ==> index::located(old(self).image(),offset as int,raw@),
@@ -281,7 +284,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires 8 <= first <= size, size == old(io).image().len(), old(io).ready(), hash::obeys_key_model::<[u8;16]>(),
+    requires 8 <= first <= size, size == old(io).image().len(), old(io).ready(),
     ensures final(io).ready(),
         read_cursor(old(io).image(),first,size,old(io).history(),final(io).history()) is Some,
         r is Ok ==> read_cursor(old(io).image(),first,size,old(io).history(),final(io).history()) == Some(Some(size)),
@@ -299,7 +302,7 @@ pub(super) fn collect<S: Source>(
     first: u64,
     size: u64,
 ) -> Result<(Vec<Indexed>, Option<TableRange>), S::Error> {
-    let mut seen = HashSet::<[u8; 16]>::new();
+    let mut seen = io.new_seen();
     let mut headers: Vec<Indexed> = Vec::new();
     let mut range: Option<TableRange> = None;
     let mut offset = first;
@@ -319,7 +322,7 @@ pub(super) fn collect<S: Source>(
             read_cursor(io.image(),first,size,old(io).history(),io.history()) == Some(Some(offset)),
             io.read_errors() == old(io).read_errors(),
             project(log,io.image()).valid,
-            hash::hash_set_wf(&seen), hash::obeys_key_model::<[u8;16]>(),
+            io.keys_ready(&seen),
             forall|key:[u8;16]| #[trigger] seen@.contains(key) == (ordinary(key@) && earlier(log,io.image(),log.len() as int,key@)),
             project(log,io.image()).entries == headers@, project(log,io.image()).table == range,
             (headers.len() < PROBE_HEADERS || log.len() < PROBE_HEADERS) ==> headers.len() == log.len(),
@@ -599,7 +602,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires first <= size, hash::obeys_key_model::<[u8;16]>(), forall|cb:&mut V,arg:&[u8]| #[trigger] cb.requires((arg,)),
+    requires first <= size, forall|cb:&mut V,arg:&[u8]| #[trigger] cb.requires((arg,)),
         thin ==> old(io).ready() && first == 8 && old(io).image().len() == size && old(io).image().take(8) == S::thin_magic(),
     ensures old(io).ready() ==> final(io).ready(),
         !thin ==> *final(io) == *old(io) && *final(visitor) == *old(visitor),

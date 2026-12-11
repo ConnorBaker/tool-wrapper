@@ -2271,12 +2271,29 @@ consistent hash tags, and a vacant bucket. Allocation, native group loads and
 mask observations, typed byte equality and transfer, and the owner swap are
 primitive contracts. [Duplicate probe](../proof/archive_hash_duplicate.rs)
 
-The public proof still uses the standard insertion relation for the
-`HashSet::insert` in `Archive::remember`. The remaining join follows that
-same insertion through HashMap and RawTable, connects the initialized live
-control bytes to the matching lanes, and establishes the no-deletion and
-reachability laws from the actual constructor and each selected-slot write.
-The general in-place rehash branch and key hashing still have contracts.
+The public collector starts with the pinned Rust raw singleton. Its
+physical key map has no keys or deleted controls, its raw counters are
+zero, and its control group is the static EMPTY group. Reservation
+preserves that invariant through the exact allocated-copy publication.
+The live map key count and spare count add up to the native load limit.
+When a single additional slot requires growing this insert-only table,
+the requested count exceeds that limit, ruling out the pinned branch
+that rehashes in place to reclaim deleted slots.
+
+`Archive::remember` first reserves one slot and preserves its error,
+including for a duplicate key. Its insertion follows the pinned
+standard set, hashbrown set and map, and raw table. The raw search sees
+the same bucket map and owner that insertion uses. A duplicate only
+replaces the map's unit value and leaves the physical table unchanged.
+A vacant reply reads the selected EMPTY byte, debits one growth credit,
+marks that bucket full, increments the item count, and writes the same
+sixteen-byte key at the selected coordinate. This restores the
+published table invariant and preserves all older keys' reachability.
+The source-linked boundary still uses the native allocator, actual
+hash-builder and byte-operation contracts. Those include the primitive
+storage of the full control tag and its mirror, and the projection of
+initialized control bytes into matching lanes.
+[Live insertion](../proof/archive_hash_live.rs) · [Public collector](../proof/archive_thin_api.rs)
 Allocating the boxed I/O error payload can abort. [Key contract and
 refinement](../proof/archive_hash.rs) · [Pinned source](../nix/archive-hash.sh) [Public refinement](../proof/archive_thin_api.rs) ·
 [Source binding](../nix/archive-api.nix) ·
@@ -2300,8 +2317,11 @@ count decrement fails its remaining-coordinate law. Replacing the probe's
 wrap mask with half that mask fails its coordinate law. Changing the hash
 used to place a copied key fails the reachability obligation. Skipping a
 matching key in bucket zero fails the matching-lane invariant. Inverting
-the EMPTY test fails the full-prefix invariant. Apply each mutation
-separately in a disposable checkout and run
+the EMPTY test fails the full-prefix invariant. Starting the singleton
+with one item, writing a different bucket than the selected vacancy,
+and omitting the growth debit each fail the corresponding live-state
+law. Reversing the in-place rehash admission fails the insert-only
+capacity proof. Apply each mutation separately in a disposable checkout and run
 `.#checks.<system>.verus` using the command above.
 Verus also rejected dropping a GNU offset digit, accepting a bare LF,
 keeping the BSD data size after consuming its name prefix, dropping the header

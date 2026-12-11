@@ -7,7 +7,7 @@ use std::collections::HashSet;
 #[path = "archive_hash.rs"]
 mod keys;
 use keys::{Buckets, Key};
-use vstd::{prelude::*, std_specs::hash};
+use vstd::prelude::*;
 
 verus! {
 
@@ -109,7 +109,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
     { native!("table") }
 
     fn visit<V:FnMut(&[u8])>(&mut self, visit:&mut V) -> (r:Result<(),Error<E,A::Failure,A::Layout>>)
-        requires old(self).archive.size >= 8, hash::obeys_key_model::<Key>(),
+        requires old(self).archive.size >= 8,
             old(self).archive.thin ==> old(self).ready() && old(self).image().take(8) == THIN_MAGIC@,
             forall|cb:&mut V,name:&[u8]| #[trigger] cb.requires((name,)),
         ensures !old(self).archive.thin ==> *final(self) == *old(self) && *final(visit) == *old(visit),
@@ -161,6 +161,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> thin::Source for Thin<
     closed spec fn thin_magic() -> Seq<u8> { THIN_MAGIC@ }
     closed spec fn malformed_error() -> Self::Error { Error::Malformed }
     closed spec fn header_room(&self, vec:&Vec<Indexed>) -> nat { self.alloc.vector_room(vec) }
+    closed spec fn keys_ready(&self, seen:&HashSet<Key>) -> bool { keys::ready(&self.alloc,seen) }
 
     closed spec fn candidates(image:Seq<u8>, size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> spec_fn(u64)->Option<Seq<u8>> {
         object::names_at(image,size,headers,start,table)
@@ -172,6 +173,8 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> thin::Source for Thin<
     fn parse<'a>(&self,size:u64,headers:&'a [Indexed],table:&'a Table) -> (r:Option<Self::Object<'a>>) {
         native!("parse")
     }
+
+    fn new_seen(&self) -> (r:HashSet<Key>) { native!("new_seen") }
 
     fn remember(&self, seen:&mut HashSet<Key>, key:Key) -> (r:Result<bool,Self::Error>) {
         native!("remember")

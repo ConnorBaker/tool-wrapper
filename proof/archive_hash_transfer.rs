@@ -1,6 +1,6 @@
 //! Move the old table's occupied typed buckets into an allocated table.
 
-use super::{Buckets, Failure, Key};
+use super::{Buckets, Failure, Key, max_keys};
 use std::collections::HashSet;
 #[path = "archive_hash_cursor.rs"]
 mod cursor;
@@ -18,7 +18,7 @@ pub(in crate::archive_api::thin_api) open spec fn keys(slots:Map<usize,Key>) -> 
     slots.dom().map(|index:usize| slots[index])
 }
 
-pub(super) open spec fn placed(count:usize, width:usize, slots:Map<usize,Key>,
+pub(in crate::archive_api::thin_api) open spec fn placed(count:usize, width:usize, slots:Map<usize,Key>,
     hashes:spec_fn(Key)->u64) -> bool {
     forall|i:usize| #[trigger] slots.dom().contains(i) ==>
         lookup::reaches(count,width,slots.dom(),hashes(slots[i]),i)
@@ -39,7 +39,7 @@ pub(super) proof fn preserve_placement(count:usize, width:usize, slots:Map<usize
     }
 }
 
-pub(super) open spec fn keys_placed<B:Storage>(buckets:&B, data:&HashSet<Key>) -> bool {
+pub(in crate::archive_api::thin_api) open spec fn keys_placed<B:Storage>(buckets:&B, data:&HashSet<Key>) -> bool {
     placed((buckets.mask(data)+1) as usize,buckets.lane_width(),buckets.slots(data),
         |key:Key| buckets.hash_key(key))
 }
@@ -62,7 +62,13 @@ pub(in crate::archive_api::thin_api) struct NewTable<B> {
 pub(in crate::archive_api::thin_api) trait Storage: Table {
     type Layout;
 
+    spec fn owner(&self, set:&HashSet<Key>) -> int;
+    spec fn block_owner(&self, block:&Self::Block) -> int;
+
     spec fn room(&self, set:&HashSet<Key>) -> nat;
+    spec fn raw_items(&self, set:&HashSet<Key>) -> nat;
+    spec fn tombstones(&self, set:&HashSet<Key>) -> Set<usize>;
+    spec fn pending_slot(&self, set:&HashSet<Key>) -> Option<(usize,u8)>;
     spec fn layouts_and_memory_available(&self) -> bool;
     spec fn separate(&self, set:&HashSet<Key>, block:&Self::Block) -> bool;
 
@@ -76,6 +82,8 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
         ensures self.layouts_and_memory_available() ==> r is Ok,
             r matches Ok(table) ==> table.items == 0 && capacity <= table.growth_left
                 && table.growth_left == self.empty_room(&table.block)
+                && table.growth_left == max_keys(self.block_mask(&table.block))
+                && self.deleted(&table.block).is_empty()
                 && self.block_width(&table.block) == self.lane_width()
                 && self.new_slots(&table.block) == Map::<usize,Key>::empty()
                 && self.pending(&table.block) is None
@@ -91,6 +99,7 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
         ensures self.pending(final(block)) == Some(index),
             self.new_slots(final(block)) == self.new_slots(old(block)),
             self.empty_room(final(block)) == self.empty_room(old(block)), self.separate(source,final(block)),
+            self.deleted(final(block)) == self.deleted(old(block)),
             self.block_mask(final(block)) == self.block_mask(old(block)),
             self.block_width(final(block)) == self.block_width(old(block));
 
@@ -100,6 +109,7 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
         ensures self.new_slots(final(block)) == self.new_slots(old(block)).insert(to,self.slots(set)[from]),
             self.empty_room(final(block)) == self.empty_room(old(block)),
             self.pending(final(block)) is None, self.separate(set,final(block)),
+            self.deleted(final(block)) == self.deleted(old(block)),
             self.block_mask(final(block)) == self.block_mask(old(block)),
             self.block_width(final(block)) == self.block_width(old(block));
 
@@ -110,10 +120,13 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
             self.new_slots(&table.block).dom().len() == table.items,
             table.items + table.growth_left == self.empty_room(&table.block),
             keys(self.new_slots(&table.block)) == old(set)@,
-        ensures self.slots(final(set)) == self.new_slots(&table.block),
+        ensures self.owner(final(set)) == self.block_owner(&table.block),
+            self.slots(final(set)) == self.new_slots(&table.block),
             self.mask(final(set)) == self.block_mask(&table.block),
             final(set)@ == keys(self.new_slots(&table.block)),
             self.room(final(set)) == table.growth_left,
+            self.raw_items(final(set)) == table.items,
+            self.tombstones(final(set)) == self.deleted(&table.block), self.pending_slot(final(set)) is None,
             hash::hash_set_wf(old(set)) ==> hash::hash_set_wf(final(set));
 }
 
@@ -125,7 +138,7 @@ proof fn clear_one(slots:Map<usize,Key>, left:Set<usize>, i:usize)
     moved_key(slots.remove_keys(left),i,slots[i]);
 }
 
-proof fn moved_key(slots:Map<usize,Key>, i:usize, key:Key)
+pub(super) proof fn moved_key(slots:Map<usize,Key>, i:usize, key:Key)
     requires !slots.dom().contains(i),
     ensures keys(slots.insert(i,key)) == keys(slots).insert(key),
 {
@@ -152,6 +165,7 @@ fn prepare_slot<B:Buckets>(buckets:&B, data:&HashSet<Key>, block:&mut B::Block, 
     ensures !buckets.new_slots(old(block)).dom().contains(index),
         lookup::reaches((buckets.block_mask(old(block))+1) as usize,buckets.block_width(old(block)),
             buckets.new_slots(old(block)).dom(),hash,index),
+        buckets.deleted(final(block)) == buckets.deleted(old(block)),
         buckets.block_mask(final(block)) == buckets.block_mask(old(block)),
         buckets.block_width(final(block)) == buckets.block_width(old(block)),
         buckets.pending(final(block)) == Some(index),
@@ -167,6 +181,9 @@ pub(super) fn resize<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, capacity:usi
         buckets.layouts_and_memory_available() ==> r is Ok,
         r is Ok ==> buckets.room(final(data)) + old(data)@.len() >= capacity,
         r is Ok ==> keys_placed(buckets,final(data)),
+        r is Ok ==> buckets.raw_items(final(data)) == final(data)@.len()
+            && buckets.tombstones(final(data)).is_empty() && buckets.pending_slot(final(data)) is None
+            && final(data)@.len() + buckets.room(final(data)) == max_keys(buckets.mask(final(data))),
         r is Err ==> *final(data) == *old(data),
 {
     let (items, _, _) = buckets.counters(data);
