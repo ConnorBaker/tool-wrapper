@@ -131,6 +131,7 @@ mod report_cli;
 
 #[verus_verify]
 mod native_group;
+mod native_getpgrp;
 
 #[verus_verify]
 mod native_pipes;

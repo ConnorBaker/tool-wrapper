@@ -36,6 +36,7 @@ pub(super) enum Call {
     StatFd(u32, i32),
     StatusFlags(u32,i32,u32),
     SetFlags(u32,i32,u64),
+    GetProcessGroup(u32,Option<i32>),
     Duplicate(u32,i32,u32,i32),
     StatAt(u32, i32, Seq<u8>, u32),
     Unlink(u32, i32, Seq<u8>, u32),
@@ -52,7 +53,7 @@ pub(super) enum Call {
     CallerDropped(int, bool),
 }
 
-pub(super) enum Reply { Opened(i32), PipeEnds(i32,i32), SocketPair(i32,i32), Done, Error(i32), Metadata(Stat), Flags(u32) }
+pub(super) enum Reply { Opened(i32), PipeEnds(i32,i32), SocketPair(i32,i32), ProcessGroup(i32), Done, Error(i32), Metadata(Stat), Flags(u32) }
 
 pub(super) open spec fn fd_reply(r: Result<i32,i32>) -> Reply {
     match r { Ok(fd) => Reply::Opened(fd), Err(e) => Reply::Error(e) }

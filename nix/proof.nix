@@ -359,6 +359,10 @@ let
     gnuSrc = pkgs.glibc.src;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
+  nativeGetpgrp = pkgs.callPackage ./native-getpgrp.nix {
+    inherit muslSrc;
+    gnuSrc = pkgs.glibc.src;
+  };
   nativeGroup = pkgs.callPackage ./native-group.nix {
     inherit muslSrc vendor;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
@@ -550,7 +554,7 @@ in
       NATIVE_UNLINK=${nativeUnlink} \
       RAW_SIGNALS=${rawSignals} \
       FORK_MASK=${forkMask} \
-      NATIVE_PIPES=${nativePipes} NATIVE_GROUP=${nativeGroup} NATIVE_SIGNALS=${nativeSignals} \
+      NATIVE_PIPES=${nativePipes} NATIVE_GROUP=${nativeGroup} NATIVE_GETPGRP=${nativeGetpgrp} NATIVE_SIGNALS=${nativeSignals} \
       NATIVE_ARCHIVE_API=${archiveApi} \
       NATIVE_ARCHIVE_METADATA=${archiveMetadata} OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} NATIVE_ELF_EDITOR=${nativeElfEditor} NATIVE_ARTIFACT_MUTATION=${nativeArtifactMutation} NATIVE_ARTIFACT_READ=${nativeArtifactRead} RUST_UNIX_FILE_EXT=${unixFileExt} NATIVE_STORE_SCAN=${nativeStoreScan} \
       NATIVE_ARC=${nativeArc} NATIVE_DIRSTREAM=${nativeDirstream} NATIVE_PATH_STATUS=${nativePathStatus} NATIVE_FDOPENDIR=${nativeFdopendir} PUBLIC_FILES=${publicFiles} PUBLIC_VALUES=${publicValues} RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUST_PRE_EXEC=${preExec} RUSTIX_FORWARD=${nativeForward} RUSTIX_WAIT=${nativeWait} NATIVE_CHILD=${nativeChild} NATIVE_PARENT=${nativeParent} \
