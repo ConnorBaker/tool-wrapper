@@ -508,6 +508,41 @@ and distinguish staged unlink from rollback by retaining a read handle to
 the edited inode. [TempDir adapter](../proof/native_reservation.rs) ·
 [Direct fixture](../src/files.rs) · [Staging fixture](../src/output/tests.rs)
 
+### Strong owner lifetime
+
+The [strong occurrence law](./io-model.md#strong-owner-occurrences) uses the
+existing hook owner sequence and Linux descriptor table. The pinned Rust
+`Arc::new`, strong clone and last-drop branches refine that law. Clone
+returns the same live slot and changes only the strong count. It aborts
+after incrementing when the atomic reply was above `isize::MAX`. The
+last decrement acquires previous releases and drops the underlying file.
+For any live owner sequence and any dropped slice of occurrences, Verus
+retains the slot whenever a sibling occurrence remains. The last occurrence
+alone consumes the slot. This also covers repeated captures of one slot.
+[Strong refinement](../proof/native_arc.rs) · [Pinned Rust source](../nix/native-arc.nix)
+
+The existing prepared-argument proof moves occurrences into the tool. The
+command recipe copies each selected occurrence into the current hook. The
+lease adapter constructs a one-occurrence hook from the independently
+duplicated slot. The pinned `pre_exec` boxes and appends the move closure to
+the same command. During destruction, Rust drops the command's initialized
+hook entries, dispatches each boxed closure's destructor and drops its
+captured fields. The installed destructor restores armed flags before the
+owner vector is dropped. [Prepared arguments](../proof/tool_values.rs) ·
+[Command recipe](../proof/command_materialization.rs) ·
+[Lease history](../src/files/inheritance.rs) · [Restore](../proof/public_exec.rs)
+
+Rust supplies allocation and pointer validity, accurate vector initialization
+and slice destruction, dynamic drop glue and atomic modification order on
+the pinned targets. Linux supplies close for each still-owned slot. The
+count stays below machine wrap while any overflow abort is pending. Fork
+and abrupt termination use the process lifecycle contracts. Application
+leaks can leave an owner permanently live. No production owner uses `Rc`
+or exports a weak reference. The Linux response fixture retains a staged
+descriptor through two sibling commands and repeated spawns, then observes
+release. The lease fixture independently observes the same lock before and
+after its command drops. [Native cases](../src/process/tests.rs)
+
 ### Open work by owner
 
 The ELF admission adapter checks the section-before-name schedule

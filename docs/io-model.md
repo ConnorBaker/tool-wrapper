@@ -356,6 +356,32 @@ It holds any rejected output peers until it has attempted cleanup of the
 same child, then their drops consume exactly those two owners that exist.
 [Native stdio ownership](../proof/native_pipes.rs) · [Pinned source](../nix/native-pipes.nix) · [Rust drop scopes](https://doc.rust-lang.org/reference/destructors.html#drop-scopes) · [Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
 
+### Strong owner occurrences
+
+For a live staged slot, each entry in an owning vector contributes one
+strong occurrence. Moving a prepared argument collection into a tool moves
+those occurrences. Each command adds one occurrence per captured entry,
+including repeated entries for the same slot. A scratch lease hook begins
+with one occurrence of its own duplicated slot. Its source descriptor
+continues to own a separate slot for the same open file description.
+
+A returning clone refers to exactly the old allocation and has no
+descriptor-table effect. Removing a nonlast occurrence preserves the slot
+and flags. Removing the last occurrence attempts one close of that slot.
+An armed hook attempts its flag restoration while the captured occurrences
+still exist. These effects apply in the current process and assume stable
+slot ownership, successful allocation and returning destructor operations.
+Fork creates separate process-local memory and descriptor lifetimes.
+
+The pinned clone increments the atomic strong count before testing the
+previous count against `isize::MAX`. An observed prior count above that
+threshold aborts the process and yields no usable occurrence. The lifetime
+law assumes the atomic counter cannot wrap while an overflow abort is
+pending. Each returning strong drop subtracts one, and only the transition
+from one to zero acquires prior release operations before dropping the file.
+[Ownership inventory](./verification.md#strong-owner-lifetime) ·
+[Rust atomic ordering](https://doc.rust-lang.org/std/sync/atomic/enum.Ordering.html)
+
 ## Artifact source offsets
 
 For memory, a successful read selects the requested range of the borrowed
@@ -497,6 +523,7 @@ requires disjoint subtrees. A bind mount exposing the same directory elsewhere
 violates that premise, and unlinking a hard link may change inode metadata
 observable through another name. Marker validation excludes NUL before the
 first directory mutation.
+[Native removal order](../proof/scratch_remove.rs) · [Effects on siblings and descendants](../proof/scratch_tree.rs)
 [Marker protocol](../src/scratch/prepare.rs) [Cleanup](../src/scratch/cleanup.rs)
 
 Acquisition checks the marker name before anchoring the path. A failure returns

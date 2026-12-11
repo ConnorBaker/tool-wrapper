@@ -22,6 +22,9 @@ mod public_values;
 mod native_metadata;
 
 #[verus_verify]
+mod native_arc;
+
+#[verus_verify]
 mod command_runtime;
 
 #[verus_verify]

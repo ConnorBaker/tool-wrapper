@@ -32,13 +32,17 @@ fn the_relocated_vendor_inherits_the_installed_name_and_staged_input() -> io::Re
     let executable = env::current_exe()?;
     let mut tool = Tool {
         name: OsString::from("probe"),
-        args: PROBE.map(|arg| arg.as_bytes().to_vec()).into(),
+        args: Vec::new(),
         launcher_options: Vec::new(),
         argv0: OsString::from("some name"),
         installed: PathBuf::from(INSTALLED),
         vendor: PathBuf::from("/adjacent/.probe-wrapped"),
-        inputs,
+        inputs: InputFiles::default(),
     };
+    tool = tool.with_prepared_args(Some(PreparedArgs::new(
+        PROBE.map(|arg| arg.as_bytes().to_vec()).into(),
+        inputs,
+    )));
     tool.set_vendor(executable.clone());
     assert_eq!(tool.installed_path(), Path::new(INSTALLED));
     assert_eq!(tool.argv0(), OsStr::new("some name"));
@@ -62,6 +66,28 @@ fn the_relocated_vendor_inherits_the_installed_name_and_staged_input() -> io::Re
     }
     drop(prepared);
     assert!(!fs::metadata(&path).is_ok_and(|info| crate::files::file_identity(&info) == id));
+    Ok(())
+}
+
+#[test]
+fn lease_stays_locked_until_the_command_releases_its_duplicate() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let source = File::open(directory.path())?;
+    let probe = File::open(directory.path())?;
+    source.lock()?;
+    let mut command = Command::new("/unused");
+    crate::files::inheritance::attach_lease(
+        &crate::files::LinuxDescriptors,
+        &mut command,
+        &source,
+    )?;
+    drop(source);
+    assert!(matches!(
+        probe.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(command);
+    probe.try_lock()?;
     Ok(())
 }
 

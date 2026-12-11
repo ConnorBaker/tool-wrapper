@@ -35,3 +35,7 @@ The [editor panic scope](./verification.md#editor-panic-and-descriptor-scope)
 tracks callback unwinding and abort for the four output-edit entry points and
 the generated-byte rewrite. Returned errors keep the separate public laws
 described in the matrix.
+
+The [strong owner scope](./verification.md#strong-owner-lifetime) connects
+`PreparedArgs`, `InputFiles`, `Tool::command` and `Tool::run_command` through
+the descriptor owners captured by their commands.
