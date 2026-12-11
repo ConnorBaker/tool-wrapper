@@ -221,20 +221,49 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
             matches!(error, PublishError::NotPublished(UnpublishedCause::Io(PublicationOperation::BuildProducerCommand, e)) if e.raw_os_error() == Some(libc::ECANCELED))
         );
 
+        use std::cell::{Cell, RefCell};
+
+        struct ObserveEditorDrop<'a> {
+            staging: &'a RefCell<Option<PathBuf>>,
+            retired: &'a Cell<bool>,
+        }
+
+        impl Drop for ObserveEditorDrop<'_> {
+            fn drop(&mut self) {
+                let staging = self.staging.borrow();
+                self.retired.set(staging.as_ref().is_some_and(|path| {
+                    fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                }));
+            }
+        }
+
         for (script, code, signal) in [
             ("exit 143", Some(143), None),
             ("kill -TERM $$", None, Some(libc::SIGTERM)),
         ] {
+            let staging = RefCell::new(None);
+            let retired = Cell::new(false);
+            let editor = ObserveEditorDrop {
+                staging: &staging,
+                retired: &retired,
+            };
             let outcome = tool
                 .publish_output(
                     &output,
-                    |staged| Ok(sh(script, staged)),
-                    |_| panic!("edited a failed producer"),
+                    |staged| {
+                        *staging.borrow_mut() = staged.parent().map(Path::to_owned);
+                        Ok(sh(script, staged))
+                    },
+                    move |_| {
+                        drop(editor);
+                        panic!("edited a failed producer");
+                    },
                 )
                 .map_err(io::Error::other)?;
             assert!(
                 matches!(outcome, PublishOutcome::ProducerReturned(RunReport { outcome: RunOutcome::Exited(s), .. }) if s.into_exit_status().code() == code && s.into_exit_status().signal() == signal)
             );
+            assert!(retired.get());
         }
 
         let code = tool
