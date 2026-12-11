@@ -110,6 +110,12 @@ fn main() -> ExitCode {
             }
             b"read-supervised-environment" => read_supervised_environment(&path),
             b"supervised-environment" => supervised_environment(&path, &args.next().unwrap()),
+            b"scratch-earlier-callback" | b"scratch-later-callback" => scratch_callback_order(
+                &tool,
+                path.into(),
+                &args.next().unwrap(),
+                mode == "scratch-earlier-callback",
+            ),
             b"elf-edit" => {
                 use std::io::{Seek, SeekFrom};
 
@@ -572,6 +578,45 @@ fn sibling_notifications(python: &std::ffi::OsStr, script: &std::ffi::OsStr) -> 
         assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
     }
     Ok(())
+}
+
+fn scratch_callback_order(
+    tool: &Tool,
+    path: std::path::PathBuf,
+    program: &OsStr,
+    error_before_release: bool,
+) -> io::Result<i32> {
+    struct RebindOnDrop(std::path::PathBuf);
+
+    impl Drop for RebindOnDrop {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                std::fs::rename(&self.0, self.0.with_extension("moved")).unwrap();
+            }
+            std::fs::create_dir(&self.0).unwrap();
+            std::fs::write(self.0.join("replacement"), b"untouched").unwrap();
+        }
+    }
+
+    let scratch =
+        tool_wrapper::scratch::ScratchDirectory::acquire(path.clone()).map_err(io::Error::other)?;
+    std::fs::write(path.join("original"), b"owned")?;
+    let rebind = RebindOnDrop(path);
+    let mut command = Command::new(program);
+    command.args(["-IS", "-c", "raise SystemExit(43)"]);
+    if error_before_release {
+        command.stdout(Stdio::piped());
+    }
+    let result = tool.run_then(command, Some(scratch), move || {
+        std::hint::black_box(&rebind);
+        panic!("failed producer invoked its completion callback");
+    });
+    if error_before_release {
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        Ok(0)
+    } else {
+        result
+    }
 }
 
 fn supervised_signal_state() -> io::Result<()> {

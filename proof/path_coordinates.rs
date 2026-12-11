@@ -599,6 +599,7 @@ proof fn named_coordinates(path:Seq<u8>,name:Seq<u8>)
     terminal_unique(path,at,j);
 }
 
+#[verifier::spinoff_prover]
 pub(super) proof fn staged_coordinates(input:Seq<u8>,destination:Seq<u8>,directory:Seq<u8>,staged:Seq<u8>)
     requires same_name(input,destination),
         child_named(directory,coordinates(destination).0,chosen(coordinates(destination).1)),

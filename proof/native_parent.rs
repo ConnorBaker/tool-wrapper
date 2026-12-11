@@ -905,15 +905,12 @@ fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
     ensures publication_entry(built,editor,target,&r.1,r.0,r.2@),
         crate::native_commit::retains(&actor,&r.1.2.actor()),
 {
-    use crate::native_commit::Abi;
-    use crate::native_fcntl::Target;
     use crate::native_publication_io::Native;
     let (reserved,command) = built;
     let scratch: Option<&Lease> = include!(concat!(env!("PUBLIC_PUBLICATION"),"/producer-scratch.rs"));
     let (command,lease,(reserved,editor),diagnose) = include!(concat!(env!("PUBLIC_PUBLICATION"),"/producer-gate.rs"));
     assert(lease is None && !diagnose);
-    let arch = match target.architecture() { Abi::Arm => Architecture::Aarch64, Abi::X86 => Architecture::X86_64 };
-    let libc = match target { Target::Gnu(_) => Libc::Gnu, Target::Musl(_) => Libc::Musl };
+    let (arch,libc) = delivery::platform(target);
     let ghost before = actor;
     let (report,receipt,actor) = run_command(actor,command,lease,signals,process,arch,libc,&mut Silent,None);
     proof { crate::native_commit::retain(&before,&receipt@.retiring,&actor); }

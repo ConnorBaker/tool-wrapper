@@ -143,9 +143,17 @@ verus! {
     }
     pub(crate) type ProducerScratch = Option<ScratchDirectory<Owner>>;
 
-    pub(crate) closed spec fn release_ready<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
+    pub(crate) closed spec fn holds_owner<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
         scratch matches Some(directory) && directory.held_lease() matches Some(owner) ==>
-            live(descriptor_view(kernel),owner) && native_ready(kernel,directory.path@)
+            live(descriptor_view(kernel),owner)
+    }
+
+    pub(crate) closed spec fn release_ready<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
+        &&& holds_owner(kernel,scratch)
+        &&& match scratch {
+            Some(directory) => (directory.held_lease() is Some) ==> native_ready(kernel,directory.path@),
+            None => true,
+        }
     }
 
     pub(crate) struct ReleaseCut<K> {
@@ -168,6 +176,11 @@ verus! {
             _=>cut.before==cut.after && cut.report is None && cut.phase is Held,
         }
     }
+
+    pub(crate) proof fn owner_history<K:ReleaseKernel>(scratch:ProducerScratch, cut:ReleaseCut<K>)
+        requires used_owner(scratch,cut),
+        ensures native_commit::retains(&cut.before,&cut.after),
+    {}
 
     pub(crate) fn drop_owner<K:ReleaseKernel,W:Sink>(scratch:ProducerScratch,kernel:K,target:Target,sink:&mut W)
         ->(r:(K,Ghost<ReleaseCut<K>>))

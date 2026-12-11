@@ -3198,15 +3198,16 @@ which also identify the original descriptor consumed by native scratch
 release. Omitting the borrow in the production runner fails the inherited
 lease postcondition. Native scratch destruction now returns its release
 observation and projects the same consumed-lease law over the final physical
-descriptor table. The shared completion gate now checks a physical resource
-adapter from a supplied post-retirement actor. An early callback destructor
+descriptor table. The public runner passes the physical actor from command
+retirement into the shared completion gate. A returning callback or
+destructor preserves the earlier descriptor history. An early destructor
 passes its resulting namespace to cleanup. A later destructor or successful
 callback starts from the actor returned by cleanup. The returning theorem
-requires the original live owner and a stable cleanup scope, and uses the
-source-bound resource drop sites. The public runner still needs to supply
-that same actor and scope at the retirement cut. Kani executes the
-production runner with a
-hook-owned drop observer.
+requires the original owner to remain live through command retirement and
+the namespace sampled at the cleanup cut to satisfy the stable cleanup scope.
+A native fixture distinguishes the two destructor orders by rebinding the
+scratch path and observing which directories survive. Kani executes the
+production runner with a hook-owned drop observer.
 Changing the diagnostic to act on setup failure fails both its omission and
 forbidden-emission assertions. The actual pre-retirement actor supplies the
 same current descriptor 2 to the pinned native writer. The program bytes,
@@ -3227,7 +3228,7 @@ callback and destructor behavior, ambient interference and asynchronous
 nonreturn remain external. The handoff assumes that intervening effects
 returning to propagation reach its cut on the same thread. The standalone forwarding path retains
 its stronger guarded write precondition.
-[Producer composition](../proof/public_producer.rs) · [Pinned source](../nix/public-producer.nix) · [Native retirement](../proof/native_parent.rs) · [Native diagnostics](../proof/native_diagnostic.rs) · [Native exit signals](../proof/native_exit_signal.rs) · [Kani observer](../proof/producer_runner.rs)
+[Producer composition](../proof/public_producer.rs) · [Pinned source](../nix/public-producer.nix) · [Native retirement](../proof/native_parent.rs) · [Native diagnostics](../proof/native_diagnostic.rs) · [Native exit signals](../proof/native_exit_signal.rs) · [Native scratch fixture](../nix/tests/process_lifecycle.py) · [Kani observer](../proof/producer_runner.rs)
 
 `edit_output` observes the pinned Rust command's configured cwd and preserves
 the exact joined bytes at preflight and error projection. A failed preflight

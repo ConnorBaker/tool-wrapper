@@ -429,6 +429,15 @@ verus! {
 #[derive(Clone, Copy)]
 pub(super) enum Architecture { Aarch64, X86_64 }
 
+pub(super) fn platform(target:Target) -> (r:(Architecture,Libc))
+    ensures r.0 == match target.abi() { Abi::Arm => Architecture::Aarch64, Abi::X86 => Architecture::X86_64 },
+        r.1 == match target { Target::Gnu(_) => Libc::Gnu, Target::Musl(_) => Libc::Musl },
+{
+    let arch = match target.architecture() { Abi::Arm => Architecture::Aarch64, Abi::X86 => Architecture::X86_64 };
+    let libc = match target { Target::Gnu(_) => Libc::Gnu, Target::Musl(_) => Libc::Musl };
+    (arch,libc)
+}
+
 pub(super) open spec fn getpid_opcode(arch: Architecture) -> u32 {
     match arch { Architecture::Aarch64 => 172, Architecture::X86_64 => 39 }
 }

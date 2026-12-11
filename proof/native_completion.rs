@@ -1,9 +1,9 @@
 //! The returning completion protocol on the parent actor after command retirement.
 
-use crate::completion::{self, Completion, CompletionState as State, Resources};
+use crate::completion::{Completion, CompletionState as State, Resources};
+use crate::native_commit;
 use crate::native_fcntl::Target;
 use crate::native_wait::Error;
-use crate::producer::{self, RunResult};
 use crate::scratch_lease::{
     ReleaseKernel,
     public::{ProducerScratch, ReleaseCut, Sink, drop_owner, release_ready, used_owner},
@@ -20,11 +20,11 @@ pub(crate) trait CallbackEffects<C>: ReleaseKernel {
     // Rust ownership keeps the original live file and the caller provides
     // stable bindings during the cleanup that follows the returning cut.
     fn discard_callback(&mut self,callback:C,protected:Ghost<ProducerScratch>)
-        ensures final(self).discarded(old(self),callback),
+        ensures final(self).discarded(old(self),callback), native_commit::retains(old(self),final(self)),
             release_ready(old(self),protected@) ==> release_ready(final(self),protected@);
 
     fn complete_callback(&mut self,callback:C) -> (reply:Result<(),Error>)
-        ensures final(self).completed(old(self),callback,reply);
+        ensures final(self).completed(old(self),callback,reply), native_commit::retains(old(self),final(self));
 }
 
 pub(crate) open spec fn ordered<K:CallbackEffects<C>,C>(before:K,scratch:ProducerScratch,
@@ -33,12 +33,15 @@ pub(crate) open spec fn ordered<K:CallbackEffects<C>,C>(before:K,scratch:Produce
         State::Unavailable => false,
         State::Pending => after == before && cut is None && release_ready(&after,scratch),
         State::CallbackDroppedOnError(callback) => cut is None && after.discarded(&before,callback)
-            && release_ready(&after,scratch),
+            && native_commit::retains(&before,&after) && release_ready(&after,scratch),
         _ => cut matches Some(release) && used_owner(scratch,release) && match state {
             State::ScratchReleased => release.before == before && after == release.after,
-            State::Discarded(callback) => release.before == before && after.discarded(&release.after,callback),
-            State::Completed(callback,reply) => release.before == before && after.completed(&release.after,callback,reply),
-            State::ReleasedOnError(callback) => release.before.discarded(&before,callback) && after == release.after,
+            State::Discarded(callback) => release.before == before && after.discarded(&release.after,callback)
+                && native_commit::retains(&release.after,&after),
+            State::Completed(callback,reply) => release.before == before && after.completed(&release.after,callback,reply)
+                && native_commit::retains(&release.after,&after),
+            State::ReleasedOnError(callback) => release.before.discarded(&before,callback) && after == release.after
+                && native_commit::retains(&before,&release.before),
             _ => false,
         },
     }
@@ -47,7 +50,7 @@ pub(crate) open spec fn ordered<K:CallbackEffects<C>,C>(before:K,scratch:Produce
 #[verifier::reject_recursive_types(K)]
 #[verifier::reject_recursive_types(C)]
 #[verifier::reject_recursive_types(W)]
-struct Native<K:CallbackEffects<C>,C,W> {
+pub(crate) struct Native<K:CallbackEffects<C>,C,W> {
     // The modeled native scratch owner moves with its actor into the
     // completion scope. The shared gate transfers that owner exactly once.
     current: Option<K>,
@@ -121,22 +124,46 @@ impl<K:CallbackEffects<C>,C,W:Sink> Completion<C> for Native<K,C,W> {
     }
 }
 
-pub(crate) fn finish<K:CallbackEffects<C>,W:Sink,X:completion::ExitIo,C>(actor:K,
-    target:Target,scratch:ProducerScratch,sink:W,exit:&mut X,report:RunResult<Error>,callback:C,
-) -> (r:(Result<i32,Error>,K,W,Ghost<(State<C,Error>,Option<ReleaseCut<K>>)>))
-    requires release_ready(&actor,scratch), old(exit).phase() is Ready,
-    ensures completion::completed(report.result(),r.3@.0,callback,final(exit).phase(),r.0),
-        completion::completed_exit(report.result(),old(exit),final(exit)),
-        ordered(actor,scratch,r.1,r.3@.0,r.3@.1),
-        r.3@.1 is Some,
-{
-    let entry = Ghost((actor,scratch));
-    let mut effects = Native { current:Some(actor), scratch, entry, stage:Ghost(State::Pending),
-        cut:Ghost(None), sink, target };
-    let result = producer::finish(&mut effects,exit,report,(),callback);
-    proof { use_type_invariant(&effects); }
-    let Native {current,stage,cut,sink,..} = effects;
-    (result,current.unwrap(),sink,Ghost((stage@,cut@)))
+pub(crate) struct ResourceCut<K,C> {
+    pub(crate) command_retired:K,
+    pub(crate) state:State<C,Error>,
+    pub(crate) scratch:ReleaseCut<K>,
+}
+
+impl<K:CallbackEffects<C>,C,W:Sink> Native<K,C,W> {
+    pub(crate) fn from_retired(actor:K,target:Target,scratch:ProducerScratch,sink:W) -> (r:Self)
+        requires release_ready(&actor,scratch),
+        ensures r.origin() == (actor,scratch), r.state() is Pending,
+    {
+        let entry = Ghost((actor,scratch));
+        Native { current:Some(actor), scratch, entry, stage:Ghost(State::Pending),
+            cut:Ghost(None), sink, target }
+    }
+
+    pub(crate) fn finish(self) -> (r:(K,W,Ghost<ResourceCut<K,C>>))
+        requires self.state() is Discarded || self.state() is Completed || self.state() is ReleasedOnError,
+        ensures r.2@.command_retired == self.origin().0, r.2@.state == self.state(),
+            ordered(self.origin().0,self.origin().1,r.0,r.2@.state,Some(r.2@.scratch)),
+            native_commit::retains(&self.origin().0,&r.0),
+    {
+        proof { use_type_invariant(&self); }
+        let Native {current,stage,cut,sink,entry,..} = self;
+        let actor = current.unwrap();
+        let ghost release = cut@.unwrap();
+        proof {
+            assert(ordered(entry@.0,entry@.1,actor,stage@,cut@));
+            crate::scratch_lease::public::owner_history(entry@.1,release);
+            match stage@ {
+                State::Discarded(_) | State::Completed(_,_) => {
+                    assert(native_commit::retains(&release.after,&actor));
+                    native_commit::retain(&entry@.0,&release.after,&actor);
+                },
+                State::ReleasedOnError(_) => native_commit::retain(&entry@.0,&release.before,&actor),
+                _ => assert(false),
+            }
+        }
+        (actor,sink,Ghost(ResourceCut {command_retired:entry@.0,state:stage@,scratch:release}))
+    }
 }
 
 }

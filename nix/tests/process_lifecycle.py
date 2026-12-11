@@ -147,6 +147,22 @@ def pipe_admission(probe):
             assert run.stdout.splitlines() == ["restored 0 0", f"wait {43 << 8}"], run
 
 
+def scratch_callback_order(probe):
+    with TemporaryDirectory() as directory:
+        for mode, expected in (("scratch-earlier-callback", 0), ("scratch-later-callback", 43)):
+            root = Path(directory) / mode
+            run = subprocess.run([probe, mode, str(root), sys.executable], capture_output=True,
+                                 timeout=TIMEOUT)
+            assert run.returncode == expected, run
+            assert (root / "replacement").read_bytes() == b"untouched", run
+            assert not (root / "original").exists(), run
+            moved = root.with_suffix(".moved")
+            if expected == 0:
+                assert (moved / "original").read_bytes() == b"owned", run
+            else:
+                assert not moved.exists(), run
+
+
 def launch_channel(probe):
     trace = ["strace", "--kill-on-exit", "-qq", "-xx", "-e",
              "trace=socketpair,close,clone,clone3,fork,vfork,recvfrom,wait4"]
@@ -555,6 +571,7 @@ if __name__ == "__main__":
     watched_mask(sys.argv[1])
     interrupted_wait(sys.argv[1])
     pipe_admission(sys.argv[1])
+    scratch_callback_order(sys.argv[1])
     restoration(sys.argv[1])
     parent_hook_abi(sys.argv[1])
     parent_death(sys.argv[1], early=True)
