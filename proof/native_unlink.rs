@@ -1,5 +1,6 @@
 //! Returning Linux unlink effects used by standard-library cleanup.
 use crate::native_commit::{Abi, musl_return};
+use crate::native_directory::{self, Physical};
 use crate::native_pipes::gnu_return;
 pub(crate) use crate::{native_commit::Call, native_fcntl::Target};
 use vstd::prelude::*;
@@ -66,44 +67,57 @@ pub(crate) open spec fn name_effect(
     }
 }
 
-pub(crate) trait Kernel {
-    spec fn unlinks(&self) -> Seq<UnlinkObservation>;
-    spec fn entries(&self) -> Entries;
-    spec fn descriptors(&self) -> Map<i32,nat>;
-    // These facts apply to this returning syscall. Resolution includes the
-    // cwd or descriptor-relative lookup and Linux's final-component rules.
-    spec fn stable_local(&self) -> bool;
+pub(crate) struct NamespaceFrame<S> {
+    pub entries: Entries,
+    pub unlinks: Seq<UnlinkObservation>,
+    pub stable: bool,
+    pub scope: S,
+}
+
+pub(crate) trait Kernel: Physical<Frame=NamespaceFrame<Self::Scope>> {
+    type Scope;
+    // The kernel resolves the live base and its final component.
     spec fn resolves(&self, call:Call) -> Option<Name>;
 
     fn unlink_syscall(&mut self, number:u32, path:&[u8], at:Option<(i32,u32)>) -> (raw:i64)
         requires !path@.contains(0u8),
         ensures -4095 <= raw <= 0,
-            final(self).descriptors() == old(self).descriptors(),
-            final(self).stable_local() == old(self).stable_local(),
-            final(self).unlinks() == old(self).unlinks().push(UnlinkObservation {
+            final(self).slots() == old(self).slots(),
+            final(self).allocations() == old(self).allocations(),
+            final(self).returning_context() == old(self).returning_context(),
+            final(self).frame().scope == old(self).frame().scope,
+            final(self).frame().stable == old(self).frame().stable,
+            final(self).frame().unlinks == old(self).frame().unlinks.push(UnlinkObservation {
                 request:operands(number,path@,at), raw,
                 selection:old(self).resolves(operands(number,path@,at)),
-                before:old(self).entries(), after:final(self).entries(), stable:old(self).stable_local(),
+                before:old(self).frame().entries, after:final(self).frame().entries, stable:old(self).frame().stable,
             }),
-            old(self).stable_local() ==> final(self).unlinks().last().authoritative();
+            old(self).frame().stable ==> final(self).frame().unlinks.last().authoritative();
+}
+
+pub(crate) open spec fn bindings<K:Kernel + ?Sized>(io:&K) -> Map<i32,nat> {
+    native_directory::bindings(io.slots())
 }
 
 pub(crate) open spec fn raw_events<K:Kernel + ?Sized>(io:&K)->Seq<(Call,i64)> {
-    io.unlinks().map_values(|e:UnlinkObservation| (e.request,e.raw))
+    io.frame().unlinks.map_values(|e:UnlinkObservation| (e.request,e.raw))
 }
 
 pub(crate) open spec fn observed<K:Kernel + ?Sized>(
     before:&K, after:&K, call:Call, report:Result<(),i32>,
 ) -> bool {
     let raw=match report { Ok(()) => 0i64, Err(errno) => (-(errno as int)) as i64 };
-    &&& after.descriptors() == before.descriptors()
-    &&& after.stable_local() == before.stable_local()
-    &&& after.unlinks() == before.unlinks().push(UnlinkObservation {
-        request:call, raw, selection:before.resolves(call), before:before.entries(), after:after.entries(), stable:before.stable_local(),
+    &&& after.slots() == before.slots()
+    &&& after.allocations() == before.allocations()
+    &&& after.returning_context() == before.returning_context()
+    &&& after.frame().scope == before.frame().scope
+    &&& after.frame().stable == before.frame().stable
+    &&& after.frame().unlinks == before.frame().unlinks.push(UnlinkObservation {
+        request:call, raw, selection:before.resolves(call), before:before.frame().entries, after:after.frame().entries, stable:before.frame().stable,
     })
     &&& raw_events(after) == raw_events(before).push((call,raw))
     &&& result(raw)==report
-    &&& before.stable_local() ==> after.unlinks().last().authoritative()
+    &&& before.frame().stable ==> after.frame().unlinks.last().authoritative()
 }
 
 fn cvt(value:i32, errno:i32) -> (r: Result<(),i32>)
@@ -131,7 +145,7 @@ pub(crate) fn unlink<K:Kernel>(io:&mut K, target:Target, path:&[u8]) -> (r:Resul
         Target::Musl(Abi::Arm) => pinned!("musl-unlink-arm"),
         Target::Musl(Abi::X86) => pinned!("musl-unlink-x86"),
     };
-    assert(raw_events(io) =~= old_events.push((io.unlinks().last().request,raw)));
+    assert(raw_events(io) =~= old_events.push((io.frame().unlinks.last().request,raw)));
     decode(target,raw)
 }
 
@@ -146,7 +160,7 @@ pub(crate) fn unlinkat<K:Kernel>(io:&mut K, target:Target, base:i32, path:&[u8],
         Target::Gnu(_) => pinned!("gnu-unlinkat"),
         Target::Musl(_) => pinned!("musl-unlinkat"),
     };
-    assert(raw_events(io) =~= old_events.push((io.unlinks().last().request,raw)));
+    assert(raw_events(io) =~= old_events.push((io.frame().unlinks.last().request,raw)));
     decode(target,raw)
 }
 
@@ -157,8 +171,8 @@ pub(crate) open spec fn removal<K:Kernel>(
 ) -> bool {
     match r {
         Err(PathError::InvalidInput) => path.contains(0u8) &&
-            after.unlinks() == before.unlinks() && after.entries() == before.entries() &&
-            after.descriptors() == before.descriptors(),
+            after.frame().unlinks == before.frame().unlinks && after.frame().entries == before.frame().entries &&
+            after.slots() == before.slots() && after.allocations() == before.allocations(),
         Ok(()) => !path.contains(0u8) && observed(before,after,unlink_call(abi,path),Ok(())),
         Err(PathError::Native(errno)) => !path.contains(0u8) &&
             observed(before,after,unlink_call(abi,path),Err(errno)),

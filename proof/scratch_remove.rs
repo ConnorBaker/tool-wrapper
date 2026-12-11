@@ -240,18 +240,18 @@ verus! {
             ensures final(self).request()==(base,path@,flags,r), final(self).streams()==old(self).streams(),
                 r matches Ok(slot) ==> slot>=0,
                 tree::storage_frame(old(io),final(io)),
-                native_dirstream::open_effect(old(io).descriptors(),final(io).descriptors(),old(io).entries(),
+                native_dirstream::open_effect(crate::native_unlink::bindings(old(io)),crate::native_unlink::bindings(final(io)),old(io).frame().entries,
                     if base==AT_FDCWD {None} else {Some(base)},path@,old(io).root_lookup(),r),
                 r is Ok ==> tree::opens_directory(old(io),if base==AT_FDCWD {None} else {Some(base)},path@);
         fn fdopendir(&mut self,io:&mut B,fd:i32)->(r:Reply)
-            requires fd>=0, old(io).descriptors().contains_key(fd),
+            requires fd>=0, crate::native_unlink::bindings(old(io)).contains_key(fd),
             ensures final(self).request()==old(self).request(), final(self).streams()==old(self).streams().push((fd,r)),
                 tree::storage_frame(old(io),final(io)),
-                final(io).descriptors()==if r is Ok {old(io).descriptors()} else {old(io).descriptors().remove(fd)};
+                crate::native_unlink::bindings(final(io))==if r is Ok {crate::native_unlink::bindings(old(io))} else {crate::native_unlink::bindings(old(io)).remove(fd)};
         fn close(&mut self,io:&mut B,fd:i32)->(r:(i32,i32))
-            requires old(io).descriptors().contains_key(fd),
+            requires crate::native_unlink::bindings(old(io)).contains_key(fd),
             ensures *final(self)==*old(self),tree::storage_frame(old(io),final(io)),
-                final(io).descriptors()==old(io).descriptors().remove(fd),r.0==0 || r.1==native_dirstream::EINTR;
+                crate::native_unlink::bindings(final(io))==crate::native_unlink::bindings(old(io)).remove(fd),r.0==0 || r.1==native_dirstream::EINTR;
     }
     pub(in crate::scratch_lease) closed spec fn flags()->u32 { OFlags::CLOEXEC|OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::DIRECTORY }
     fn probe<B:tree::Branch,K:Open<B>>(kernel:&mut K,native:&mut B,parent_fd:Option<i32>,p:&[u8])->(r:Result<i32,i32>)
@@ -259,7 +259,7 @@ verus! {
         ensures final(kernel).request()==(parent_fd.unwrap_or(AT_FDCWD),p@,flags(),r),final(kernel).streams()==old(kernel).streams(),
             r matches Ok(slot) ==> slot>=0,
             tree::storage_frame(old(native),final(native)),
-            native_dirstream::open_effect(old(native).descriptors(),final(native).descriptors(),old(native).entries(),
+            native_dirstream::open_effect(crate::native_unlink::bindings(old(native)),crate::native_unlink::bindings(final(native)),old(native).frame().entries,
                  parent_fd,p@,old(native).root_lookup(),r),
             r is Ok ==> tree::opens_directory(old(native),parent_fd,p@),
     {include!(concat!(env!("RUST_SCRATCH"),"/remove_open.rs"))}

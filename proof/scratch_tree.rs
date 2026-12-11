@@ -118,10 +118,10 @@ verus! {
     }
 
     pub(in crate::scratch_lease) open spec fn storage_frame<B:Journal>(before:&B,after:&B)->bool {
-        &&& after.entries()==before.entries()
-        &&& after.unlinks()==before.unlinks()
-        &&& after.stable_local()==before.stable_local()
-        &&& after.coordinates()==before.coordinates()
+        &&& after.frame().entries==before.frame().entries
+        &&& after.frame().unlinks==before.frame().unlinks
+        &&& after.frame().stable==before.frame().stable
+        &&& after.frame().scope==before.frame().scope
         &&& after.root_lookup()==before.root_lookup()
     }
 
@@ -177,7 +177,7 @@ verus! {
 
     impl<B:Branch> Recursive<B> {
         pub(super) proof fn binding_view(&self)
-            ensures self.bindings()==self.kernel.descriptors(),
+            ensures self.bindings()==crate::native_unlink::bindings(&self.kernel),
                 self.accounted() ==> self.kernel.root_lookup()==Some(self.span().3.root),
         {}
 
@@ -189,7 +189,7 @@ verus! {
         {}
 
         spec fn raw_accounted(&self)->bool {
-            &&& self.pending@.start<=self.kernel.unlinks().len()
+            &&& self.pending@.start<=self.kernel.frame().unlinks.len()
             &&& unlink_reports(&self.kernel).skip(self.pending@.start as int)==pending_native(self.finished@,self.pending@,self.target)
         }
 
@@ -211,15 +211,15 @@ verus! {
                 let next=PendingFrame {start:preceding.start,calls:preceding.calls.push(call@),children:preceding.children};
                 record_direct(frames,preceding.calls,preceding.children,call@);
                 native_direct(frames,preceding,next,call@,self.target);
-                append_physical(self.origin@,before@.kernel.unlinks(),self.kernel.unlinks().last());
-                assert(self.kernel.unlinks() =~= before@.kernel.unlinks().push(self.kernel.unlinks().last()));
-                let raw=self.kernel.unlinks().last();
+                append_physical(self.origin@,before@.kernel.frame().unlinks,self.kernel.frame().unlinks.last());
+                assert(self.kernel.frame().unlinks =~= before@.kernel.frame().unlinks.push(self.kernel.frame().unlinks.last()));
+                let raw=self.kernel.frame().unlinks.last();
                 let report=native_call(self.target,call@);
                 self.kernel.local_lookup(&before@.kernel,report.0,call@.reply);
-                assert(coordinate_sample(self.kernel.coordinates(),raw));
-                let updated=self.kernel.unlinks();
-                assert forall|i:int| 0<=i<updated.len() implies coordinate_sample(self.kernel.coordinates(),#[trigger] updated[i]) by {
-                    if i<before@.kernel.unlinks().len() {assert(updated[i]==before@.kernel.unlinks()[i]);}
+                assert(coordinate_sample(self.kernel.frame().scope,raw));
+                let updated=self.kernel.frame().unlinks;
+                assert forall|i:int| 0<=i<updated.len() implies coordinate_sample(self.kernel.frame().scope,#[trigger] updated[i]) by {
+                    if i<before@.kernel.frame().unlinks.len() {assert(updated[i]==before@.kernel.frame().unlinks[i]);}
                     else {assert(updated[i]==raw);}
                 }
                 assert((raw.request,native_unlink::result(raw.raw))==report);
@@ -235,19 +235,19 @@ verus! {
         closed spec fn calls(&self)->Seq<Call> {self.pending@.calls}
         closed spec fn completions(&self)->Seq<Frame> {self.finished@}
         closed spec fn raw_ops(&self)->Seq<NativeReply> {unlink_reports(&self.kernel)}
-        closed spec fn bindings(&self)->crate::native_dirstream::Bindings {self.kernel.descriptors()}
+        closed spec fn bindings(&self)->crate::native_dirstream::Bindings {crate::native_unlink::bindings(&self.kernel)}
         closed spec fn permits(&self,parent:Option<i32>,path:Seq<u8>)->bool {
-            available(self.kernel.coordinates(),self.kernel.descriptors(),parent,path)
+            available(self.kernel.frame().scope,crate::native_unlink::bindings(&self.kernel),parent,path)
         }
-        closed spec fn span(&self)->(nat,Target,native_unlink::Entries,CoordinateScope) {(self.pending@.start,self.target,self.origin@,self.kernel.coordinates())}
+        closed spec fn span(&self)->(nat,Target,native_unlink::Entries,CoordinateScope) {(self.pending@.start,self.target,self.origin@,self.kernel.frame().scope)}
         closed spec fn accounted(&self)->bool {
             &&& self.raw_accounted()
-            &&& self.kernel.stable_local()
-            &&& layout(self.kernel.coordinates(),self.origin@)
-            &&& self.kernel.root_lookup()==Some(self.kernel.coordinates().root)
-            &&& forall|i:int| 0<=i<self.kernel.unlinks().len() ==>
-                coordinate_sample(self.kernel.coordinates(),#[trigger] self.kernel.unlinks()[i])
-            &&& physical(self.origin@,self.kernel.unlinks(),self.kernel.entries())
+            &&& self.kernel.frame().stable
+            &&& layout(self.kernel.frame().scope,self.origin@)
+            &&& self.kernel.root_lookup()==Some(self.kernel.frame().scope.root)
+            &&& forall|i:int| 0<=i<self.kernel.frame().unlinks.len() ==>
+                coordinate_sample(self.kernel.frame().scope,#[trigger] self.kernel.frame().unlinks[i])
+            &&& physical(self.origin@,self.kernel.frame().unlinks,self.kernel.frame().entries)
             &&& pending(self.finished@,self.pending@.calls,self.pending@.children)
             &&& forall|i:int| 0<=i<self.finished@.len() ==> #[trigger] linked(self.finished@,i)
         }
@@ -280,7 +280,7 @@ verus! {
             let ghost parent = self.pending@;
             let (mut open,mut stream) = self.kernel.enter(Ghost((depth@-1) as nat));
             proof {
-                self.pending=Ghost(PendingFrame {start:self.kernel.unlinks().len(),calls:Seq::empty(),children:Map::empty()});
+                self.pending=Ghost(PendingFrame {start:self.kernel.frame().unlinks.len(),calls:Seq::empty(),children:Map::empty()});
                 assert(unlink_reports(&self.kernel).skip(self.pending@.start as int) =~= Seq::empty());
                 assert(pending_native(self.finished@,self.pending@,self.target) =~= Seq::empty());
                 assert(self.accounted());
@@ -340,7 +340,7 @@ verus! {
     pub(in crate::scratch_lease) type NativeReply = (native_unlink::Call,Reply);
 
     pub(in crate::scratch_lease) closed spec fn unlink_reports<K:native_unlink::Kernel + ?Sized>(kernel:&K)->Seq<NativeReply> {
-        kernel.unlinks().map_values(|e:native_unlink::UnlinkObservation| (e.request,native_unlink::result(e.raw)))
+        kernel.frame().unlinks.map_values(|e:native_unlink::UnlinkObservation| (e.request,native_unlink::result(e.raw)))
     }
 
     spec fn native_call(target:Target, call:Call)->NativeReply {
@@ -626,8 +626,8 @@ verus! {
     }
 
     pub(in crate::scratch_lease) open spec fn opens_directory<B:Journal>(io:&B,parent:Option<i32>,path:Seq<u8>)->bool {
-        crate::native_dirstream::addressed(io.descriptors(),parent,path,io.root_lookup()) matches Some(k) &&
-        io.entries().contains_key(k) && io.coordinates().directories.contains(io.entries()[k])
+        crate::native_dirstream::addressed(crate::native_unlink::bindings(io),parent,path,io.root_lookup()) matches Some(k) &&
+        io.frame().entries.contains_key(k) && io.frame().scope.directories.contains(io.frame().entries[k])
     }
 
     proof fn named_child(scope:CoordinateScope,origin:native_unlink::Entries,bindings:crate::native_dirstream::Bindings,
@@ -696,8 +696,7 @@ verus! {
 
     // The scope supplies coordinates for native directory entries. Its
     // lookup obligation is separate from chronology and state-change laws.
-    pub(in crate::scratch_lease) trait Journal:native_unlink::Kernel {
-        spec fn coordinates(&self) -> CoordinateScope;
+    pub(in crate::scratch_lease) trait Journal:native_unlink::Kernel<Scope=CoordinateScope> {
         spec fn root_lookup(&self) -> crate::native_dirstream::RootLookup;
         spec fn stable_scope(&self, target:Path) -> bool;
 
@@ -705,16 +704,16 @@ verus! {
         // live containing directory. The fixed root lookup was admitted
         // under the scoped stable-path assumption before this syscall.
         proof fn local_lookup(&self, before:&Self, call:native_unlink::Call, reply:Reply)
-            requires native_unlink::observed(before,self,call,reply), before.stable_local(),
-                before.root_lookup()==Some(before.coordinates().root),
-            ensures self.coordinates()==before.coordinates(), self.root_lookup()==before.root_lookup(),
-                before.resolves(call)==native_selection(before.descriptors(),before.root_lookup(),call);
+            requires native_unlink::observed(before,self,call,reply), before.frame().stable,
+                before.root_lookup()==Some(before.frame().scope.root),
+            ensures self.frame().scope==before.frame().scope, self.root_lookup()==before.root_lookup(),
+                before.resolves(call)==native_selection(crate::native_unlink::bindings(before),before.root_lookup(),call);
 
         // Reachability is the physical namespace in this stable scope.
         // In particular a successful rmdir cannot leave linked descendants.
         proof fn reachable(&self)
-            requires self.stable_local(),
-            ensures reachable_children(namespace_at(self.coordinates(),self.entries()),self.coordinates().target);
+            requires self.frame().stable,
+            ensures reachable_children(namespace_at(self.frame().scope,self.frame().entries),self.frame().scope.target);
     }
 
     pub(in crate::scratch_lease) closed spec fn native_selection(bindings:crate::native_dirstream::Bindings,
@@ -762,18 +761,18 @@ verus! {
 
     impl<B:Branch> Recursive<B> {
         pub(super) closed spec fn owns(&self,stream:crate::native_dirstream::LiveDirectory)->bool {
-            &&& in_scope(self.kernel.coordinates(),stream.entry@)
+            &&& in_scope(self.kernel.frame().scope,stream.entry@)
             &&& self.origin@.contains_key(stream.entry@) && self.origin@[stream.entry@]==stream.object@
-            &&& self.kernel.coordinates().directories.contains(stream.object@)
+            &&& self.kernel.frame().scope.directories.contains(stream.object@)
         }
 
         pub(super) proof fn opened_in_scope(&self, prior:&Self,stream:crate::native_dirstream::LiveDirectory)
             requires prior.accounted(), self.accounted(),storage_frame(&prior.kernel,&self.kernel),
                 self.origin==prior.origin, prior.permits(stream.parent,stream.path@),
                 crate::native_dirstream::addressed(prior.bindings(),stream.parent,stream.path@,prior.kernel.root_lookup())==Some(stream.entry@),
-                prior.kernel.entries().contains_key(stream.entry@),
-                stream.object@==prior.kernel.entries()[stream.entry@],
-                prior.kernel.coordinates().directories.contains(stream.object@),
+                prior.kernel.frame().entries.contains_key(stream.entry@),
+                stream.object@==prior.kernel.frame().entries[stream.entry@],
+                prior.kernel.frame().scope.directories.contains(stream.object@),
             ensures self.owns(stream),
         {}
 
@@ -781,7 +780,7 @@ verus! {
             requires self.accounted(),self.owns(stream),stream.live(self.bindings()),stream.fd>=0,prepare::component(name),
             ensures self.permits(Some(stream.fd),name),
         {
-            named_child(self.kernel.coordinates(),self.origin@,self.bindings(),stream,name);
+            named_child(self.kernel.frame().scope,self.origin@,self.bindings(),stream,name);
         }
 
         pub(super) proof fn retained_scope(before:&Self,after:&Self,stream:crate::native_dirstream::LiveDirectory)
@@ -799,7 +798,7 @@ verus! {
     }
 
     impl<B:Branch> Recursive<B> {
-        pub(in crate::scratch_lease) closed spec fn namespace(&self)->Namespace {namespace_at(self.kernel.coordinates(),self.kernel.entries())}
+        pub(in crate::scratch_lease) closed spec fn namespace(&self)->Namespace {namespace_at(self.kernel.frame().scope,self.kernel.frame().entries)}
         pub(in crate::scratch_lease) closed spec fn stable_scope(&self,target:Path)->bool {self.kernel.stable_scope(target)}
     }
 
@@ -810,7 +809,7 @@ verus! {
         requires old(actions).accounted(), !path@.contains(0u8), old(actions).calls().len()==0,
             old(actions).span().0==0, old(actions).raw_ops().len()==0, old(actions).stable_scope(target@),
             old(actions).namespace().contains(target@),old(actions).permits(None,path@),
-            old(actions).kernel.coordinates().target==target@,
+            old(actions).kernel.frame().scope.target==target@,
         ensures crate::cleanup::pruned(subtree(old(actions).namespace(),target@).unwrap(),
                 subtree(final(actions).namespace(),target@),r),
             final(status).sampled().0==Location::Path(path@),
@@ -834,15 +833,15 @@ verus! {
             from_root(sample,*old(kernel),*kernel,*old(streams),*streams,*old(actions),*actions,path@,r);
             finish_frame(frames,frame);
             all_levels(tree,frames.len(),count,target@);
-            let log=actions.kernel.unlinks();
+            let log=actions.kernel.frame().unlinks;
             assert(unlink_reports(&actions.kernel) =~= native_trace(trace,actions.target));
             actions.kernel.reachable();
-            assert(old(actions).kernel.unlinks().len()==0);
-            assert(old(actions).origin@==old(actions).kernel.entries());
+            assert(old(actions).kernel.frame().unlinks.len()==0);
+            assert(old(actions).origin@==old(actions).kernel.frame().entries);
             assert(actions.origin@==old(actions).origin@);
-            let scope=actions.kernel.coordinates();
-            assert(scope==old(actions).kernel.coordinates());
-            let states=sampled_scope(scope,actions.origin@,log,actions.kernel.entries());
+            let scope=actions.kernel.frame().scope;
+            assert(scope==old(actions).kernel.frame().scope);
+            let states=sampled_scope(scope,actions.origin@,log,actions.kernel.frame().entries);
             let physical=effects(scope,log);
             if r is Ok {
                 assert(scope.root.0==path@) by {
@@ -873,7 +872,7 @@ verus! {
             &&& self.actions.span().0==0 && self.actions.raw_ops().len()==0
             &&& self.actions.stable_scope(self.target@)
             &&& self.actions.permits(None,path)
-            &&& self.target@==self.actions.kernel.coordinates().target
+            &&& self.target@==self.actions.kernel.frame().scope.target
         }
         closed spec fn tree(&self)->Option<crate::cleanup::Tree> {subtree(self.actions.namespace(),self.target@)}
         closed spec fn outside(&self)->crate::cleanup::Tree {

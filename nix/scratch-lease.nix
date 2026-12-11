@@ -358,7 +358,7 @@ runCommand "rust-linux-scratch-lease" { } ''
         let admission=kernel.fdopendir(&mut io.kernel,fd);
         proof! {Recursive::same_storage(&opened@,io);retain_prefix(&start@,&opened@,io);io.binding_view();}
         let (bound,table)=LiveDirectory::admit(parent_fd,verus_exec_expr!(Ghost(path@)),root,
-            verus_exec_expr!(Ghost(start@.kernel.entries())),verus_exec_expr!(Ghost(start@.bindings())),
+            verus_exec_expr!(Ghost(start@.kernel.frame().entries)),verus_exec_expr!(Ghost(start@.bindings())),
             verus_exec_expr!(Ghost(opened@.bindings())),Ok(fd),admission);
         proof! {
             if admission is Ok {
