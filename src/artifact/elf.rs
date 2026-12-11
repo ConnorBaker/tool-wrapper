@@ -40,6 +40,7 @@ pub(super) enum Fault {
 proof_trait! {
     trait Source {
         spec {
+            spec fn ready(&self) -> bool;
             spec fn image(&self) -> Seq<u8>;
             spec fn diagnostic(fault: Fault) -> Self::Error;
             spec fn allocation_error() -> Self::Error;
@@ -48,7 +49,7 @@ proof_trait! {
             spec fn budget<T>(&self) -> nat;
         }
         type Error;
-        fn size(&self) -> (len: u64) { ensures len == self.image().len(), }
+        fn size(&self) -> (len: u64) { requires self.ready(), ensures len == self.image().len(), }
         fn error(&self, fault: Fault) -> (e: Self::Error) { ensures e == Self::diagnostic(fault), }
         fn reserve<T>(&self, items: &mut Vec<T>) -> (r: Result<(), Self::Error>) {
             ensures final(items)@ == old(items)@,
@@ -235,7 +236,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(targets)@ == selection(old(regions)@), fits(old(targets)@,source.image().len()),
+    requires source.ready(), old(targets)@ == selection(old(regions)@), fits(old(targets)@,source.image().len()),
         old(targets).len() == 0 ==> unselected(old(regions)@),
         forall|i:int| 0 <= i < old(regions).len() ==> (#[trigger] old(regions)@[i]).start <= old(regions)@[i].end,
     ensures match record(source,old(regions)@,(offset,size),edit) {
@@ -278,6 +279,7 @@ fn append<S: Source>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires source.ready(),
     ensures meaning(r) == plan(source,target@,admitted),
         r matches Ok(p) ==> fits(p@,source.image().len()) && disjoint(p@),
 ))]
@@ -290,6 +292,7 @@ pub(super) fn prepare<S: Source, R: ObjectRow>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires source.ready(),
     ensures meaning(r) == plan(source,target@,Ok(table)),
         r matches Ok(p) ==> fits(p@,source.image().len()) && disjoint(p@),
 ))]
@@ -316,7 +319,7 @@ pub(super) fn project<S: Source, R: ObjectRow>(
     append(source, &mut regions, &mut targets, h.program_headers, false)?;
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= table.rows.len(),
+        invariant source.ready(), i <= table.rows.len(),
             table.collect(source,target@,i as nat) == Ok(regions@),
             targets@ == selection(regions@), fits(targets@,source.image().len()),
             targets.len() == 0 ==> unselected(regions@),

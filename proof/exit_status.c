@@ -61,12 +61,14 @@ int sigaddset(sigset_t *set, int sig) {
 }
 
 int sigprocmask(int how, const sigset_t *set, sigset_t *old) {
+    __CPROVER_assert(!(outcomes & 4), "only apply an admitted signal set");
     __CPROVER_assert(how == SIG_UNBLOCK && set == mask && !old, "unblock the prepared set");
     __CPROVER_assert(((const unsigned char *)set)[witness] == expected_byte, "preserve the prepared set until sigprocmask");
     return result(3);
 }
 
 int raise(int sig) {
+    __CPROVER_assert(!(outcomes & 4), "only re-raise an admitted signal");
     __CPROVER_assert(sig == expected, "re-raise the terminating signal");
     return result(4) ? raise_error : 0;
 }

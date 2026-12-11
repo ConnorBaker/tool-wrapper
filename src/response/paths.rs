@@ -1,11 +1,7 @@
 //! Visit each nonempty field once and preserve the delimiters in its source spelling.
 
 #[cfg(verus_keep_ghost)]
-use super::{
-    bounds::IncludeField,
-    model::{Event, Expansion, Plan, Run},
-    replay::prefix,
-};
+use super::replay::prefix;
 use super::{
     include,
     replay::{Rejection, Traversal},
@@ -13,7 +9,11 @@ use super::{
 use crate::byte_edits::ByteEdits;
 #[cfg(verus_keep_ghost)]
 use {
-    super::{observations as obs, render},
+    super::{
+        chronology::{self as order, ListEnd},
+        observations::{self as obs, Reply},
+        render,
+    },
     vstd::prelude::*,
 };
 
@@ -45,22 +45,6 @@ pub(super) fn child_use<P, S>(
 }
 
 verus! {
-    pub(super) type Fields = spec_fn(int) -> Result<Option<IncludeField>,()>;
-    pub(super) type Encoder = spec_fn(int, Seq<u8>) -> Option<Seq<u8>>;
-
-    pub(super) struct List {
-        pub input: Seq<u8>,
-        pub separator: Option<u8>,
-        pub field: Fields,
-        pub encode: Encoder,
-    }
-
-    impl List {
-        pub(super) open spec fn describes(self, input: Seq<u8>, separator: Option<u8>) -> bool {
-            self.input == input && self.separator == separator
-        }
-    }
-
     pub(super) open spec fn meaning(edit: PathEdit) -> PathEdit<Seq<u8>> {
         match edit { PathEdit::Keep => PathEdit::Keep, PathEdit::Rebase(v) => PathEdit::Rebase(v@), PathEdit::Stage(v) => PathEdit::Stage(v@) }
     }
@@ -76,77 +60,7 @@ verus! {
         }
     }
 
-    pub(super) open spec fn field_edit(plan: Plan, depth: nat, group: int, start: int, word: Seq<u8>) -> PathEdit<Seq<u8>>
-        decreases depth, 1int,
-    {
-        let changed = (plan.children(depth, group))(start,word).changed;
-        edit_path(plan, group, start, word, changed)
-    }
 
-    pub(super) open spec fn edit_path(plan: Plan, group: int, start: int, word: Seq<u8>, changed: bool) -> PathEdit<Seq<u8>> {
-        let base = plan.source().base;
-        let rebased = if base is Some && !super::load::absolute_path(word) { Some(resolved(base, word)) } else { None };
-        match use_child(if changed { Some(()) } else { None }, plan.replay, rebased) {
-            PathEdit::Stage(()) => PathEdit::Stage(plan.child(group,start).source().image.path),
-            PathEdit::Rebase(path) => PathEdit::Rebase(path),
-            PathEdit::Keep => PathEdit::Keep,
-        }
-    }
-
-    pub(super) open spec fn names_field(plan: Plan, group: int, start: int, path: Seq<u8>) -> bool {
-        let list = plan.list(group);
-        plan.has_list(group, list.input, list.separator) && exists|cursor:int| #[trigger] (list.field)(cursor) matches Ok(Some(f))
-            && 0 <= cursor && f.valid(cursor, list.input.len())
-            && start == f.span.start && path == resolved(plan.source().base, f.filename(list.input))
-    }
-
-    pub(super) type Edits = Option<spec_fn(Seq<u8>) -> Seq<u8>>;
-
-    pub(super) open spec fn apply(edit: Edits, value: Seq<u8>) -> Seq<u8> {
-        match edit { Some(edit) => edit(value), None => value }
-    }
-
-    impl Run<Edits> {
-        pub(super) open spec fn edit(self, input: Seq<u8>) -> PathEdit<Seq<u8>> {
-            if self.expansion.changed { PathEdit::Stage(apply(self.out,input)) }
-            else if let Some(edit) = self.out { PathEdit::Rebase(edit(input)) }
-            else { PathEdit::Keep }
-        }
-    }
-
-    // Each field contributes its ordered effects, optional byte transformation, and owner.
-    pub(super) open spec fn fields(plan: Plan, depth: nat, group: int, cursor: int) -> Run<Edits>
-        decreases depth, 2int, plan.list(group).input.len() - cursor,
-    {
-        let list = plan.list(group);
-        let first = Expansion::event(Event::NextField(plan.address, group, cursor));
-        match (list.field)(cursor) {
-            Ok(Some(f)) if 0 <= cursor && f.valid(cursor, list.input.len()) => {
-                let start = f.span.start as int;
-                let word = f.filename(list.input);
-                let child = (plan.children(depth, group))(start, word);
-                let replacement = edit_path(plan, group, start, word, child.changed);
-                let bytes = match replacement {
-                    PathEdit::Keep => None,
-                    PathEdit::Rebase(v) | PathEdit::Stage(v) => (list.encode)(start,v),
-                };
-                let rest = fields(plan, depth, group, f.next as int);
-                let site = plan.child(group, start);
-                let missed_rebase = replacement is Rebase && bytes is None;
-                Run {
-                    expansion: first.then(Expansion { missed_rebase, ..child }).then(rest.expansion),
-                    out: match bytes {
-                        Some(replacement) => Some(|value| apply(rest.out,
-                            crate::byte_edits::splice(list.input.len(),value,start,f.span.end as int,replacement))),
-                        None => rest.out,
-                    },
-                    owners: if replacement is Stage { rest.owners.insert(site.registration((depth - 1) as nat)) } else { rest.owners },
-                    admitted: rest.admitted && (replacement is Stage ==> bytes is Some && depth > 0 && super::model::valid_image(site.source())),
-                }
-            }
-            field => Run { expansion: first, ..Run::empty(None,field == Ok(None)) },
-        }
-    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
@@ -155,6 +69,8 @@ verus! {
         obs::fresh(old(io).progress().history,obs::field_suffix(I::address(frame),group as int,0)),
     ensures {
         &&& super::replay::traversal_result(old(io).progress(), final(io).progress(), result)
+        &&& order::fields(final(io).progress().history.skip(old(io).progress().history.len() as int),
+            I::address(frame),depth as nat,group as int,input@.len(),0,if result is Ok { ListEnd::Done } else { ListEnd::Cut })
         &&& render::staged_since(old(io).progress().history,final(io).progress().history,I::encoding())
         &&& obs::keys(final(io).progress().history).no_duplicates()
         &&& obs::grows(old(io).progress().history, final(io).progress().history,
@@ -179,18 +95,23 @@ pub(super) fn walk<F, I: Traversal<F>>(
 ) -> Result<(PathEdit, bool), I::Error> {
     proof_decl! {
         let ghost at = I::address(frame);
+        let ghost base = io.progress().history.len() as int;
         let ghost lane = obs::field_suffix(at,group as int,0);
     }
     let mut cursor = 0;
     let mut changed = false;
     let mut invalid_rebase = false;
     let mut edits = ByteEdits::new(input);
-    proof! { render::untouched(io.progress().history,at,group as int,input@); }
+    proof! {
+        render::untouched(io.progress().history,at,group as int,input@);
+        assert(io.progress().history.skip(base) =~= Seq::<Reply>::empty());
+    }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant old(io).progress().registrations().subset_of(io.progress().registrations()),
             super::replay::keeps_owners(old(io).progress(),io.progress()),
             io.progress().bytes_left <= old(io).progress().bytes_left, io.progress().fault is None,
-            at == I::address(frame),
+            at == I::address(frame), base == old(io).progress().history.len(),
+            order::fields(io.progress().history.skip(base),at,depth as nat,group as int,input@.len(),0,ListEnd::At(cursor as int)),
             obs::keys(io.progress().history).no_duplicates(),
             render::staged_since(old(io).progress().history,io.progress().history,I::encoding()),
             lane == obs::field_suffix(at,group as int,0),
@@ -220,7 +141,17 @@ pub(super) fn walk<F, I: Traversal<F>>(
             render::join_stages(old(io).progress().history,prior.history,io.progress().history,I::encoding());
             render::append(prior.history,at,group as int,input@,io.progress().history.last());
             obs::widen(prior.history,io.progress().history,|k:obs::Key| k == key,lane);
-            obs::combine(old(io).progress().history,prior.history,io.progress().history,lane);
+            let log = io.progress().history;
+            obs::combine(old(io).progress().history,prior.history,log,lane);
+            let single = log.skip(prior.history.len() as int);
+            assert(single =~= seq![log.last()]);
+            let returned = next;
+            if !(returned matches Ok(Some(field)) && field.valid(cursor as int,input@.len())) {
+                let end = if next == Ok(None) { ListEnd::Done } else { ListEnd::Cut };
+                assert(order::fields(single,at,depth as nat,group as int,input@.len(),cursor as int,end));
+                order::step_suffix(prior.history,prior.history,log,base);
+                order::join_fields(prior.history.skip(base),single,at,depth as nat,group as int,input@.len(),0,cursor as int,end);
+            }
         }
         let Some(field) = next? else {
             let value = match edits.finish() {
@@ -237,6 +168,8 @@ pub(super) fn walk<F, I: Traversal<F>>(
         let end_byte = field.span.end;
         proof_decl! {
             let ghost scanned = io.progress().history;
+            let ghost scan = scanned.last();
+            let ghost prior_cursor = cursor as int;
             let ghost child_region = obs::subtree(at.push((group as int,start_byte as int)));
             let ghost past_field = |k:obs::Key| k == (at,obs::Site::Field(group as int,cursor as int));
             let ghost pending = obs::field_suffix(at,group as int,cursor as int);
@@ -260,6 +193,15 @@ pub(super) fn walk<F, I: Traversal<F>>(
             obs::preserve_fresh(prior.history,scanned,past_field,|k:obs::Key| k == encode_key);
             obs::preserve_fresh(scanned,current,child_region,|k:obs::Key| k == encode_key);
             assert(old(io).progress().registrations().subset_of(io.progress().registrations()));
+            let body = current.skip(scanned.len() as int);
+            let complete = decision is Ok;
+            if body.len() > 0 { assert(child_region(current.last().key())); }
+            assert(order::field_body(body,at,depth as nat,group as int,start_byte as int,complete));
+            order::body_fresh(scanned,current,child_region,(at,obs::Site::Field(group as int,field.next as int)));
+            let end = if complete { ListEnd::At(field.next as int) } else { ListEnd::Cut };
+            order::field_step(scan,body,at,depth as nat,group as int,input@.len(),prior_cursor,field.next as int,end);
+            order::step_suffix(prior.history,scanned,current,base);
+            order::join_fields(prior.history.skip(base),seq![scan]+body,at,depth as nat,group as int,input@.len(),0,prior_cursor,end);
         }
         let decision = decision?;
         cursor = field.next;
@@ -280,6 +222,19 @@ pub(super) fn walk<F, I: Traversal<F>>(
             obs::widen(before_encode,current,only,lane);
             obs::combine(old(io).progress().history,before_encode,current,lane);
             obs::preserve_fresh(before_encode,current,only,future);
+            let body = current.skip(scanned.len() as int);
+            let enclosed_region = |key:obs::Key| child_region(key) || only(key);
+            obs::widen(scanned,before_encode,child_region,enclosed_region);
+            obs::widen(before_encode,current,only,enclosed_region);
+            obs::combine(scanned,before_encode,current,enclosed_region);
+            order::body_fresh(scanned,current,enclosed_region,(at,obs::Site::Field(group as int,field.next as int)));
+            assert(body.drop_last() =~= before_encode.skip(scanned.len() as int));
+            assert(order::field_body(body,at,depth as nat,group as int,start_byte as int,true));
+            order::field_step(scan,body,at,depth as nat,group as int,input@.len(),prior_cursor,field.next as int,ListEnd::At(field.next as int));
+            order::step_suffix(prior.history,scanned,current,base);
+            let enclosed = seq![scan]+body;
+            order::join_fields(prior.history.skip(base),enclosed,at,depth as nat,group as int,input@.len(),0,prior_cursor,ListEnd::At(field.next as int));
+            order::join_fields(current.skip(base),Seq::empty(),at,depth as nat,group as int,input@.len(),0,field.next as int,ListEnd::Cut);
         }
         let Some(value) = encoded else {
             if staged {

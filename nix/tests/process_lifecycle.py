@@ -19,6 +19,30 @@ TIMEOUT = 8
 PR_SET_CHILD_SUBREAPER = 36
 
 
+def reraising(probe):
+    with TemporaryDirectory() as directory:
+        trace = Path(directory) / "trace"
+        def run(mode, raw):
+            result = subprocess.run(
+                ["strace", "-qq", "-e", "trace=rt_sigprocmask,tkill,tgkill", "-o", trace,
+                 probe, mode, str(raw)],
+                check=False, timeout=TIMEOUT,
+            )
+            return result.returncode, trace.read_text()
+
+        for number in [32, 33, 65, 126]:
+            code, log = run("exit-status", number)
+            assert code == 128 + number and "kill(" not in log, (number, code, log)
+        code, log = run("exit-status", signal.SIGWINCH)
+        assert code == 128 + signal.SIGWINCH and "kill(" in log, (code, log)
+        for mode in ["exit-status-blocked", "exit-status-pending"]:
+            code, log = run(mode, signal.SIGUSR1)
+            assert code == -signal.SIGUSR1 and log.count("kill(") == 1, (mode, code, log)
+            mask = log.index("SIG_UNBLOCK, [USR1]")
+            sent = log.index("kill(")
+            assert (mask < sent) == (mode == "exit-status-blocked"), (mode, log)
+
+
 def children(pid):
     path = Path(f"/proc/{pid}/task/{pid}/children")
     return [int(child) for child in path.read_text().split()]
@@ -460,6 +484,7 @@ if __name__ == "__main__":
     libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
+    reraising(sys.argv[1])
     cleanup_report(sys.argv[1])
     closed_stdio_spawn(sys.argv[1])
     watched_mask(sys.argv[1])

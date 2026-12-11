@@ -65,7 +65,8 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
             request = effects[i][1].split(" = ", 1)[0]
             assert effects[i + 1][1] == f"{request} = 0", effects
         effects = [call for i, call in enumerate(effects) if i not in interrupts]
-    prep_error = inject and inject.startswith("fcntl:")
+    inspect_error = inject and inject.startswith("fstat:")
+    prep_error = inject and (inspect_error or inject.startswith("fcntl:"))
     edit_called = not (status or prep_error)
     write_error = inject == "pwrite64"
     close_error = inject and inject.startswith("close:")
@@ -90,7 +91,22 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
         if not (inject or collision) or directory_error:
             expected.append("fsync")
     assert ["rename" if s.startswith("rename") else s.split("(", 1)[0] for _, s in effects] == expected, effects
-    if prep_error:
+    if inspect_error:
+        inspected, = [i for i, line in enumerate(trace)
+                      if line.startswith("fstat(") and f"<{produced}>, " in line and "(INJECTED)" in line]
+        fd = trace[inspected].split("(", 1)[1].split("<", 1)[0]
+        opened, = [i for i, line in enumerate(trace[:inspected])
+                   if i > reap and line.startswith(("open(", "openat("))
+                   and line.endswith(f" = {fd}<{produced}>")]
+        closed, = [i for i, line in enumerate(trace[inspected + 1:], inspected + 1)
+                   if line.startswith(f"close({fd}<{produced}>)")]
+        assert reap < opened < inspected < closed, trace
+        assert all(flag in trace[opened] for flag in
+                   ("O_RDWR", "O_NONBLOCK", "O_NOFOLLOW", "O_NOCTTY", "O_CLOEXEC")), trace[opened]
+        assert f" = -1 {errno.errorcode[error]} " in trace[inspected], trace[inspected]
+        assert "cannot prepare direct output" in result.stderr, result.stderr
+        assert not any(line.startswith("unlink") for line in trace), trace
+    elif prep_error:
         query, = [line for line in trace if f"<{produced}>, F_GETFL)" in line]
         assert " = -1 EIO " in query, query
     if status:
@@ -162,7 +178,12 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
         terminal = effects[2][1].split("(", 1)[0] if publish else (
             f"close:when={sum(line.startswith('close(') for line in trace[:closed+1])}"
         )
-        return ordinal, terminal
+        inspect = None
+        if not publish:
+            inspected = next(i for i, line in enumerate(trace[:target])
+                             if i > reap and line.startswith(f"fstat({fd}<{produced}>, "))
+            inspect = sum(line.startswith("fstat(") for line in trace[:inspected + 1])
+        return ordinal, terminal, inspect
 
 
 def check_elf(root, editor, extended_count, extended_names, program_count, *, aliases=False, base=0):
@@ -286,11 +307,12 @@ print(output, info.st_dev, info.st_ino, os.getpid())
 sys.exit(int(os.environ["PRODUCER_EXIT"]))
 """)
         vendor.chmod(0o755)
-        ordinal, commit_call = check(root, shim)
+        ordinal, commit_call, inspect = check(root, shim)
         check(root, shim, status=23)
         check(root, shim, inject=f"fcntl:when={ordinal}")
         check(root, shim, inject="pwrite64")
         if wrapper == "ar":
+            check(root, shim, inject=f"fstat:when={inspect}", error=errno.EINTR)
             check(root, shim, inject="pwrite64", unlink_error=True)
             check(root, shim, inject=commit_call)
         if wrapper == "cp":

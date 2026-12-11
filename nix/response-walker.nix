@@ -32,6 +32,9 @@ runCommand "native-response-walker-branches" { } ''
   awk '/^    fn into_argv\(/,/^    }/' "$local" > into_argv
   awk '/^    fn into_files\(/,/^    }/' "$local" > into_files
   awk '/^    fn len\(/,/^    }/' "$local" > len
+  awk '/^    fn next<.a>\(/,/^    }/' ${../src/response/gnu.rs} > classify_gnu
+  awk '/^    fn next_in<.a>\(/,/^    }/' "$local" > next_in_default
+  sed -n '1,/^impl.*replay::Traversal/p' "$local" | awk '/^    fn next_file\(/,/^    }/' > field_default
   sha256sum --check <<'HASHES'
   fc77d5b30a14022f0869fa82751a7d88fcd57af46a3fa77cfc6d1e95baf887a6  load
   0a744c288ad8d8d8be5c906565417a1f899eeb60b3fb3eadac335a7ec3a9c2f3  stage
@@ -64,6 +67,9 @@ runCommand "native-response-walker-branches" { } ''
   b171fc5b9ba3fcae5f42e30ff06ee34b4fd7a5037335c5f62a729a35e93bb8ec  into_argv
   93d6d55537e7f38ff3b064c0ca84ba1299b7bf24227efa58ebd18f149f8d1e92  into_files
   0d6e4560f82e8e3c80e0db20a4120283ff2ea068be5991a0910f04eda6f8ef32  len
+  f535a7c8069a2089c9928693598fed20ea3751d78d19af86aa22f918c3a91df7  classify_gnu
+  ed5ee19f2cd162d56b3f91459b961d695b0da0b36f93a1346aa819d3dc866682  next_in_default
+  b6dd66aee06a19201f8eb2152e1f23608880fae9f52796d5d079e4c9c3ef9422  field_default
   HASHES
   mkdir -p "$out"
   {
@@ -123,6 +129,12 @@ runCommand "native-response-walker-branches" { } ''
   test "$(sed -n '2p' replace)" = '        replay::replace_word(frame.args.to_mut(), index, word);'
   test "$(sed -n '2p' into_argv)" = '        frame.args.into_owned()'
   test "$(sed -n '2p' into_files)" = '        self.files'
+  # The GNU implementation uses Syntax's next_in and next_file defaults.
+  test -z "$(grep -E '^    fn (next_in|next_file)' ${../src/response/gnu.rs} || true)"
+  grep -Fxq "    type Word<'a> = &'a [u8];" ${../src/response/gnu.rs}
+  grep -Fxq '        self.next(words)' next_in_default
+  sed -n '2p' classify_gnu | sed 's/gnu_group/bounds::gnu_group/' > "$out/classify_gnu.rs"
+  sed -n '7p' field_default > "$out/field_gnu.rs"
   sed -n '2p' decode_gnu > "$out/decode_gnu.rs"
   sed -n '2p' prepare_default > "$out/prepare_gnu.rs"
   sed -n 's/^    const FILE_RELATIVE: bool = \(.*\);$/\1/p' gnu_relative > "$out/relative_gnu.rs"

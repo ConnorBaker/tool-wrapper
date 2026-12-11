@@ -90,7 +90,8 @@
   ],
   "process::received_signal_numbers_round_trip": [],
   "public_exit_requests_signal_and_returns_the_fallback": [
-    "all five signal calls return errors", "all five signal calls succeed and return",
+    "signal admission fails before unblock or raise", "all five signal calls succeed and return",
+    "admitted signal mask application and raise fail",
     "nonterminal status", "normal exit status"
   ],
   "rustix_retry::rustix_retries_only_eintr_and_preserves_the_first_result": [],

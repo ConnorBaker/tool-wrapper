@@ -11,7 +11,10 @@ pub(crate) struct Stat {
     pub(crate) uid: u32,
     pub(crate) mode: u32,
     pub(crate) links: u64,
+    // The LP64 signed st_size word as an unsigned length, preserving its bits.
     pub(crate) size: u64,
+    pub(crate) modified: (i64, u64),
+    pub(crate) changed: (i64, u64),
 }
 
 pub(crate) trait Metadata {

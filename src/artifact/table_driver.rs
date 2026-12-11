@@ -276,7 +276,7 @@ verus! {
 pub(super) type Request = (u64, u64);
 pub(super) type Terminal = Option<(Request, Option<ReadFailure>)>;
 pub(super) type Observation<T, E> = (Result<T, E>, Seq<Request>);
-type TableValues<R> = (Headers,Seq<R>,Seq<u8>);
+pub(super) type TableValues<R> = (Headers,Seq<R>,Seq<u8>);
 
 pub(super) open spec fn table_values<R>(table: Tables<'_,R>) -> TableValues<R> {
     (table.headers, table.rows@, table.names@)

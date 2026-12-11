@@ -49,6 +49,13 @@ runCommand "native-artifact-mutation" { } ''
     emit 'fn appends(file:' 's/fcntl_getfl(file)/kernel.fcntl_getfl(fd, F_GETFL)/;s/flags.contains/OFlags(flags).contains/;s/error.into()/error/' appends
     emit 'fn positioned(file:' 's/Ok(file)/Ok(())/' positioned
     emit '    fn check_edit_mode(' 's/positioned(open.file)/positioned(\&mut open.file.kernel)/' check_edit_mode
+    {
+      echo '{'
+      echo 'let Self::File(open) = self else { return Err(outside()) };'
+      fragment '    pub fn read(' | sed -n '/Self::File(open) => {/,/^            }/p' |
+        sed '1d;$d; s/read_file(open.file, \(.*\))/open.file.read_file(\1)/'
+      echo '}'
+    } > "$out/read_file_arm.rs"
     emit '    fn read_exact_at(' 's/open.file.read_exact_at(into, offset)/open.file.read_into(into, offset)/' read_exact
     emit '    pub fn write(' 's/positioned(open.file)?.write_all_at(bytes, \(.*\))/open.file.write_positioned(\1, bytes)/' write
 

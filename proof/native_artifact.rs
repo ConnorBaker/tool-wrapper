@@ -77,13 +77,17 @@ spec fn rejected(rejection: admission::Rejection<Error>) -> Error {
     }
 }
 
-spec fn read_error(error: read::Error) -> Error {
+pub(crate) open spec fn read_error(error: read::Error) -> Error {
     match error {
         read::Error::Os(errno) => Error::Os(errno),
         read::Error::UnexpectedEof => Error::UnexpectedEof,
         read::Error::Allocation => Error::Allocation,
         read::Error::AddressRange => Error::AddressRange,
     }
+}
+
+pub(crate) open spec fn read_result(r: Result<Vec<u8>,read::Error>) -> Result<Vec<u8>,Error> {
+    match r { Ok(bytes) => Ok(bytes), Err(error) => Err(read_error(error)) }
 }
 
 fn transfer(error: read::Error) -> (r: Error)
@@ -387,17 +391,21 @@ spec fn truncate_effect<K:Kernel>(before:K, after:K, size:u64, r:Result<(),Error
 }
 
 impl<K: Kernel,A: read::Allocator> Backing<K,A> {
-    spec fn ready(&self) -> bool {
+    pub(crate) open spec fn ready(&self) -> bool {
         self.allocator.permitted_reservations().contains(self.allocator.reservations())
     }
 
-    fn read_file(&mut self, offset: u64, count: u64) -> (r: Result<Vec<u8>,Error>)
+    pub(crate) fn read_file(&mut self, offset: u64, count: u64) -> (r: Result<Vec<u8>,Error>)
         requires old(self).ready(), offset + count <= old(self).kernel.bytes().len(),
             offset + count <= u64::MAX,
         ensures final(self).ready(), final(self).operations == old(self).operations,
             final(self).kernel.bytes() == old(self).kernel.bytes(),
             same_descriptor(&old(self).kernel,&final(self).kernel),
             final(self).kernel.buffered() == old(self).kernel.buffered(),
+            exists|exact_result: Result<Vec<u8>,read::Error>|
+                #[trigger] read::exact_effect((pread::Scoped(old(self).kernel),old(self).allocator),
+                    (pread::Scoped(final(self).kernel),final(self).allocator),(offset,count),exact_result)
+                && r == read_result(exact_result),
             r matches Ok(bytes) ==> bytes@ == old(self).kernel.bytes().subrange(offset as int,offset+count),
     {
         let mut reader = pread::Scoped(self.kernel);
@@ -405,7 +413,9 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         let result = read::read_file(&mut reader, &mut self.allocator, offset, count);
         self.kernel = reader.0;
         proof { old(self).kernel.live(); self.kernel.live(); }
-        result.map_err(transfer)
+        let projected = result.map_err(transfer);
+        proof { assert(projected == read_result(result)); }
+        projected
     }
 
     fn read_into(&mut self, into: &mut [u8], offset: u64) -> (r: Result<(),Error>)
@@ -537,11 +547,11 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
 }
 
 impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
-    pub(crate) closed spec fn image(&self) -> Seq<u8> {
+    pub(crate) open spec fn image(&self) -> Seq<u8> {
         match self { Self::Bytes(bytes) => bytes@, Self::File(open) => open.file.kernel.bytes() }
     }
 
-    pub(crate) closed spec fn ready(&self) -> bool {
+    pub(crate) open spec fn ready(&self) -> bool {
         match self { Self::Bytes(_) => true,
             Self::File(open) => open.size == open.file.kernel.bytes().len() && open.file.ready(),
         }
@@ -569,8 +579,9 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
     }
 
     pub(crate) fn size(&self) -> (r:u64)
-        requires self.ready(),
-        ensures r == self.image().len(),
+        ensures self.ready() ==> r == self.image().len(),
+            r as nat == match self { Self::Bytes(bytes) => bytes@.len(), Self::File(open) => open.size as nat },
+
     { read_body!("size") }
 
     pub(crate) fn check_edit_mode(&mut self) -> (r: Result<(),Error>)
@@ -579,10 +590,31 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
             final(self).memory() == old(self).memory(), final(self).buffered() == old(self).buffered(),
             match (&*old(self),&*final(self)) {
                 (Self::Bytes(a),Self::Bytes(b)) => a@ == b@ && r == Ok(()),
-                (Self::File(a),Self::File(b)) => a.size == b.size && flag_event(a.file.kernel,b.file.kernel,r),
+                (Self::File(a),Self::File(b)) => a.size == b.size && flag_event(a.file.kernel,b.file.kernel,r)
+                    && a.file.allocator == b.file.allocator && a.file.operations == b.file.operations,
                 _ => false,
             },
     { native!("check_edit_mode") }
+
+    pub(crate) fn read_owned_file(&mut self, offset:u64, count:u64) -> (r:Result<Vec<u8>,Error>)
+        requires old(self).ready(), *old(self) is File,
+        ensures final(self).ready(), *final(self) is File,
+            final(self).image() == old(self).image(), final(self).descriptor() == old(self).descriptor(),
+            final(self).buffered() == old(self).buffered(),
+            if offset + count > old(self).image().len() {
+                r == Err(Error::Outside) && *final(self) == *old(self)
+            } else {
+                let before = (*old(self))->File_0;
+                let after = (*final(self))->File_0;
+                &&& after.size == before.size
+                &&& after.file.operations == before.file.operations
+                &&& r matches Ok(bytes) ==> bytes@ == old(self).image().subrange(offset as int,offset+count)
+                &&& exists|exact_result: Result<Vec<u8>,read::Error>|
+                    #[trigger] read::exact_effect((pread::Scoped(before.file.kernel),before.file.allocator),
+                        (pread::Scoped(after.file.kernel),after.file.allocator),(offset,count),exact_result)
+                    && r == read_result(exact_result)
+            },
+    { native!("read_file_arm") }
 
     pub(crate) fn read_exact_at(&mut self, offset:u64, into:&mut [u8]) -> (r:Result<(),Error>)
         requires old(self).ready(),
@@ -651,7 +683,7 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
 
     pub(crate) open spec fn memory(&self) -> bool { self is Bytes }
 
-    pub(crate) closed spec fn buffered(&self) -> bool {
+    pub(crate) open spec fn buffered(&self) -> bool {
         match self { Self::Bytes(_) => true, Self::File(open) => open.file.kernel.buffered() }
     }
 }

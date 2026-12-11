@@ -84,8 +84,9 @@ impl completion::ExitIo for &Trace<'_> {
     fn reset(&mut self, signal: i32) {
         self(Event::Reset(signal));
     }
-    fn unblock(&mut self, signal: i32) {
+    fn unblock(&mut self, signal: i32) -> bool {
         self(Event::Unblock(signal));
+        true
     }
     fn raise(&mut self, signal: i32) {
         self(Event::Raise(signal));

@@ -6,7 +6,7 @@
   vendor,
   xz,
 }:
-runCommand "linux-native-delivery" { nativeBuildInputs = [ xz ]; } ''
+runCommand "linux-native-delivery" { } ''
   mkdir -p "$out"
   app=${../src/process.rs}
   sed -n '/^const WATCHED:/,/^};/p' "$app" | sed 's/libc:://g' > "$out/watched.rs"
@@ -43,16 +43,16 @@ runCommand "linux-native-delivery" { nativeBuildInputs = [ xz ]; } ''
   sed -n '/^impl completion::ExitIo for LinuxExit/,/^}/p' "$app" > "$TMPDIR/exit"
   exit_body() {
     {
-      echo '{'
+      echo 'verus_exec_expr!({'
       awk -v start="^    fn $1[(]" '$0 ~ start,/^    }/' "$TMPDIR/exit" | sed '1d;$d' | sed \
         -e 's/unsafe { libc::signal(signal, libc::SIG_DFL) }/self.native.reset(signal, 0)/' \
-        -e 's/unsafe { libc::raise(signal) }/self.native.raise(signal)/' \
+        -e 's/unsafe { libc::raise(signal) }/raise(\&mut self.native, signal)/' \
         -e '/^        unsafe {$/d; /^        }$/d' \
         -e 's/std::mem::zeroed()/Mask { word: 0 }/' \
-        -e 's/libc::sigemptyset(\&raw mut only)/self.native.empty(\&mut only)/' \
-        -e 's/libc::sigaddset(\&raw mut only, signal)/self.native.add(\&mut only, signal)/' \
-        -e 's/libc::sigprocmask(libc::SIG_UNBLOCK, \&raw const only, std::ptr::null_mut())/self.native.mask(SIG_UNBLOCK, \&only, true)/'
-      echo '}'
+        -e 's/libc::sigemptyset(\&raw mut only)/abi::sigemptyset(self.native.target(), \&mut only)/' \
+        -e 's/if libc::sigaddset(\&raw mut only, signal) != 0/if !abi::add_if_admitted(self.native.target(), \&mut only, signal)/' \
+        -e 's/libc::sigprocmask(libc::SIG_UNBLOCK, \&raw const only, std::ptr::null_mut())/self.native.unblock(SIG_UNBLOCK, \&only, true, Ghost(signal))/'
+      echo '})'
     } > "$out/exit-$1.rs"
   }
   for method in reset unblock raise; do
@@ -91,24 +91,42 @@ runCommand "linux-native-delivery" { nativeBuildInputs = [ xz ]; } ''
   # The sigset_t buffer is 128 bytes. On LP64 Linux its first 64-bit
   # word contains the whole signal domain. Zeroed Rust storage supplies the tail.
   cd "$TMPDIR"
-  tar -xf ${gnuSrc} --strip-components=1 --wildcards \
+  tar --use-compress-program=${xz.bin}/bin/xz -xf ${gnuSrc} --strip-components=1 --wildcards \
     '*/signal/sigempty.c' '*/signal/sigaddset.c' \
     '*/sysdeps/unix/sysv/linux/sigsetops.h' \
     '*/sysdeps/unix/sysv/linux/bits/types/__sigset_t.h' \
     '*/sysdeps/unix/sysv/linux/internal-signals.h' \
-    '*/sysdeps/unix/sysv/linux/bits/signum-arch.h' '*/bits/signum-generic.h'
+    '*/sysdeps/unix/sysv/linux/bits/signum-arch.h' '*/bits/signum-generic.h' \
+    '*/sysdeps/posix/raise.c' '*/sysdeps/posix/signal.c' '*/nptl/pthread_kill.c' \
+    '*/nptl/pthread_sigmask.c' '*/sysdeps/unix/sysv/linux/libc_sigaction.c' \
+    '*/sysdeps/unix/sysv/linux/sigprocmask.c'
   sha256sum --check <<'HASHES'
   29ecbc1f5c91f6455904f2ba653744dac471be7ff49ee744fcdf03742ef69113  signal/sigempty.c
   dcb03249ef1d316ab1c228f6c7820cee3c3b4a816fc353edf49addfd3b8b1f94  signal/sigaddset.c
   f6a032b90f3ef436d337b0a1c3290fbea5ceccc142c989b2c4ba44f2f514896c  sysdeps/unix/sysv/linux/sigsetops.h
   05291a7d38bb1d0da1ed01c09fe85fa2b1f4d5bc708e06bb930efec672db08d5  sysdeps/unix/sysv/linux/bits/types/__sigset_t.h
   5e328843535217693bbe8b1e2fa3c393cb20cf637b49e0d3ace21b10ab7e261e  sysdeps/unix/sysv/linux/internal-signals.h
+  a369d13c5ba9c9a1ce656000a58b2aed5938bc61a788136403a5abb59a701c65  sysdeps/posix/raise.c
+  7df7f49233a79f0641dc98fa275b3992c173935f77311247ddfb01d9d2065d99  sysdeps/posix/signal.c
+  080fa719751e59adc721fcb50c0fabe6668b502cc1376cb39cc954638c895480  nptl/pthread_kill.c
+  e8579f9874a86e0e7c7c6f681a469ebdc2bc49c964fc7eed487af5ec66e6573d  nptl/pthread_sigmask.c
+  b2e1759382088711247dfd2e672531a540a26f962318c080593a124ea8417dbe  sysdeps/unix/sysv/linux/libc_sigaction.c
+  a0215914d7ef65cf68dec9062e4abc3367208fa4b5e0a40321e730497f815a53  sysdeps/unix/sysv/linux/sigprocmask.c
   HASHES
+  grep -Fq '__pthread_kill (__pthread_self (), sig)' sysdeps/posix/raise.c
+  grep -Fq 'if (pd == THREAD_SELF)' nptl/pthread_kill.c
+  block() { echo 'verus_exec_expr!({'; cat; echo '})'; }
+  sed -n '42,44p' nptl/pthread_kill.c | sed \
+    -e 's/pid_t tid = INTERNAL_SYSCALL_CALL (gettid);/let tid = io.gettid();/' \
+    -e 's/int ret = INTERNAL_SYSCALL_CALL (tgkill, __getpid (), tid, signo);/let pid = io.getpid(); let ret = io.tgkill(pid, tid, number);/' \
+    -e 's/return INTERNAL_SYSCALL_ERROR_P (ret) ? INTERNAL_SYSCALL_ERRNO (ret) : 0;/ret/' | block > "$out/gnu-raise.rs"
   grep -Eq '^#define __SIGRTMIN[[:space:]]+32$' sysdeps/unix/sysv/linux/bits/signum-arch.h
   grep -Eq '^#define __SIGRTMAX[[:space:]]+64$' sysdeps/unix/sysv/linux/bits/signum-arch.h
   grep -Eq '^#define _NSIG[[:space:]]+\(__SIGRTMAX \+ 1\)$' bits/signum-generic.h
+  sed -n '27,28p' signal/sigaddset.c |
+    sed -e 's/if (set == NULL || signo <= 0 || signo >= NSIG/if number <= 0 || number >= 65/'       -e 's/is_internal_signal (signo))/matches!(number, 32 | 33) { return false; }/' | sed '1i {' | sed '$a }' > "$out/gnu-admit.rs"
   ops=sysdeps/unix/sysv/linux/sigsetops.h
-  # Valid 1..31 excludes the range check, reserved signals, and a null pointer.
+  # Mask admission checks the range and reserved values before editing word zero.
   # One iteration of the GNU clearing loop writes word zero.
   sed -n '54s/set->__val\[cnt\] = 0;/{ mask.word = 0; }/p' "$ops" > "$out/gnu-empty.rs"
   {
@@ -128,10 +146,26 @@ runCommand "linux-native-delivery" { nativeBuildInputs = [ xz ]; } ''
   b4a019683d8993f48d6337acb3587fa522c45bc02e138d7c78008bf7918f702f  src/signal/sigtimedwait.c
   9cd943f0b64dc05f8e4e6e44ed996c37c26e11a6fcbcb6c909efc74fa3fe63b3  src/signal/sigemptyset.c
   cd1ca87b0c108ddb9fbb90f0fb869c9f051aacb0b483d542d2a7588873f7e558  src/signal/sigaddset.c
+    5ffb46a04122de060329c46c1d3a0410db1fd9a629745bba75525365dfc01cd0  src/signal/signal.c
+    f552c570774c9092b83cae411681e9036550dbf8078348b06a1abf8171ce3646  src/signal/sigaction.c
+    48c66663ec46741ef28ff42d21a6bc61cf44d65896271c3515209872e9b1f6bf  src/signal/sigprocmask.c
+    2c662f584cb042b82cf69608aeb11a27bde26066610877fbfc7a5f8de29d43fc  src/signal/raise.c
+    c0288b630002171684c42830f219ac2bc94a108f52e18dcddbd7405b3d5477e7  src/signal/block.c
+    a08decb52c73a8e01d47f1ff8afd9c18e7ac942a66037aba5402e5daa387b079  src/thread/pthread_sigmask.c
   HASHES
+    grep -Fq '__syscall(SYS_rt_sigprocmask, SIG_BLOCK, &app_mask, set, _NSIG/8)' src/signal/block.c
+    grep -Fq '__syscall(SYS_rt_sigprocmask, SIG_SETMASK, set, 0, _NSIG/8)' src/signal/block.c
+    sed -n -e '/0xfffffffc7fffffff$/s/^[[:blank:]]*\(.*\)$/\1/p' src/signal/block.c > "$out/musl-app-mask.rs"
+    sed -n '9,12p' src/signal/raise.c | sed \
+      -e 's/__block_app_sigs(\&set);/let set = io.block_app(APP_MASK, Ghost(number));/' \
+      -e 's/int ret = syscall(SYS_tkill, __pthread_self()->tid, sig);/let tid = io.thread_tid(); let ret = io.tkill(tid, number);/' \
+      -e 's/__restore_sigs(\&set);/io.restore_mask(set, Ghost(number));/' \
+      -e 's/return ret;/ret/' | block > "$out/musl-raise.rs"
     for arch in aarch64 x86_64; do
       grep -Fxq '#define _NSIG 65' "arch/$arch/bits/signal.h"
     done
+    sed -n '7p' src/signal/sigaddset.c |
+      sed 's/if (s >= _NSIG-1 || sig-32U < 3) {/if (number - 1) as u32 >= 64 || musl_reserved(number) { return false; }/' | sed '1i {' | sed '$a }' > "$out/musl-admit.rs"
     sed -n '6s/set->__bits\[0\] = 0;/{ mask.word = 0; }/p' src/signal/sigemptyset.c > "$out/musl-empty.rs"
     {
       echo '{'

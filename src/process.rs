@@ -912,18 +912,21 @@ impl completion::ExitIo for LinuxExit {
         unsafe { libc::signal(signal, libc::SIG_DFL) };
     }
 
-    fn unblock(&mut self, signal: i32) {
+    fn unblock(&mut self, signal: i32) -> bool {
         // SAFETY: The singleton mask is initialized before it is used.
         unsafe {
             let mut only = std::mem::zeroed();
             libc::sigemptyset(&raw mut only);
-            libc::sigaddset(&raw mut only, signal);
+            if libc::sigaddset(&raw mut only, signal) != 0 {
+                return false;
+            }
             libc::sigprocmask(libc::SIG_UNBLOCK, &raw const only, std::ptr::null_mut());
         }
+        true
     }
 
     fn raise(&mut self, signal: i32) {
-        // SAFETY: The wait decoder supplies the terminating signal number.
+        // SAFETY: The singleton mask admitted this signal number.
         unsafe { libc::raise(signal) };
     }
 }

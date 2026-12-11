@@ -8,6 +8,7 @@ use super::{
 #[cfg(verus_keep_ghost)]
 use {
     super::{
+        chronology as order,
         observations::{self as obs, Reply},
         render,
     },
@@ -24,6 +25,8 @@ use {
         field.valid(0, input@.len()),
     ensures {
         &&& replay::traversal_result(old(io).progress(), final(io).progress(), r)
+        &&& order::child(final(io).progress().history.skip(old(io).progress().history.len() as int),
+            I::address(parent).push((group as int,field.span.start as int)),depth as nat,r is Ok)
         &&& render::staged_since(old(io).progress().history,final(io).progress().history,I::encoding())
         &&& obs::keys(final(io).progress().history).no_duplicates()
         &&& obs::grows(old(io).progress().history,final(io).progress().history,
@@ -82,6 +85,7 @@ pub(super) fn visit<F, I: Traversal<F>>(
         assert(super::paths::rebase_value(rebased) == if base is Some && !super::load::absolute_path(spelling) { Some(path@) } else { None });
     }
     let Some(child_depth) = depth.checked_sub(1) else {
+        proof! { assert(io.progress().history.skip(old(io).progress().history.len() as int) =~= Seq::<Reply>::empty()); }
         return Err(io.reject(Rejection::Depth(path)));
     };
     proof_decl! { let ghost prior_state = io.progress(); }
@@ -97,6 +101,7 @@ pub(super) fn visit<F, I: Traversal<F>>(
         obs::recorded(prior_state.history,io.progress().history,key,region);
         render::no_stage(prior_state.history,io.progress().history,I::encoding());
         obs::lookup_observed(io.progress().history,io.progress().history.len()-1);
+        assert(io.progress().history.skip(prior_state.history.len() as int) =~= seq![io.progress().history.last()]);
         render::append(prior_state.history,parent_address,group as int,input@,io.progress().history.last());
         let groups = obs::group_suffix(at,0);
         obs::fresh_subset(prior_state.history,region,groups);
@@ -115,6 +120,10 @@ pub(super) fn visit<F, I: Traversal<F>>(
         render::join_stages(prior_state.history,entered,append,I::encoding());
         obs::widen(entered,append,groups,region);
         obs::combine(prior_state.history,entered,io.progress().history,region);
+        let body = append.skip(entered.len() as int);
+        if body.len() > 0 { assert(groups(append.last().key())); }
+        order::close_child(entered.last(),body,None,at,depth as nat,result is Ok);
+        order::step_suffix(prior_state.history,entered,append,prior_state.history.len() as int);
     }
     let changed = if result? { Some(()) } else { None };
     match child_use(changed, io.replaying(parent), rebased) {
@@ -134,6 +143,11 @@ pub(super) fn visit<F, I: Traversal<F>>(
                 render::other_groups(before.history,io.progress().history,at,only);
                 render::stable_arguments(before.history,io.progress().history,at,original_args,only);
                 let reply = io.progress().history.last();
+                let body = before.history.skip(entered.len() as int);
+                if body.len() > 0 { assert(groups(before.history.last().key())); }
+                order::close_child(entered.last(),body,Some(reply),at,depth as nat,staged is Ok);
+                let complete = io.progress().history;
+                assert(complete.skip(prior_state.history.len() as int) =~= seq![entered.last()]+body.push(reply));
                 render::append(before.history,parent_address,group as int,input@,reply);
                 obs::append(before.history,reply);
                 obs::combine(prior_state.history,before.history,io.progress().history,region);

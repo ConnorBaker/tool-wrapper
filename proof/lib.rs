@@ -46,6 +46,9 @@ mod public_publication;
 mod native_commit;
 
 #[verus_verify]
+mod native_direct_output;
+
+#[verus_verify]
 mod native_forward;
 
 #[verus_verify]
@@ -70,6 +73,8 @@ mod native_wait;
 
 #[verus_verify]
 mod native_delivery;
+#[verus_verify]
+mod native_exit_signal;
 #[verus_verify]
 mod native_stop;
 #[verus_verify]
@@ -185,6 +190,7 @@ verified_modules! {
     metadata => "../src/artifact/metadata.rs",
     metadata_cache => "../src/artifact/metadata_cache.rs",
     model => "../src/response/model.rs",
+    chronology => "../src/response/chronology.rs",
     observations => "../src/response/observations.rs",
     option => "../src/response/option.rs",
     paths => "../src/response/paths.rs",

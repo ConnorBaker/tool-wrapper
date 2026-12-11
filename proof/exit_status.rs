@@ -27,19 +27,29 @@ fn public_exit_requests_signal_and_returns_the_fallback() {
     // SAFETY: The linked model returns its call count without any arguments.
     assert_eq!(
         unsafe { exit_calls() },
-        if signal.is_some() { 5 } else { 0 }
+        if signal.is_none() {
+            0
+        } else if outcomes & 4 != 0 {
+            3
+        } else {
+            5
+        }
     );
     assert_eq!(
         code,
         signal.map_or_else(|| status.code().unwrap_or(1), |n| 128 + n)
     );
     kani::cover!(
-        signal.is_some() && outcomes == 31,
-        "all five signal calls return errors"
+        signal.is_some() && outcomes & 4 != 0,
+        "signal admission fails before unblock or raise"
     );
     kani::cover!(
         signal.is_some() && outcomes == 0,
         "all five signal calls succeed and return"
+    );
+    kani::cover!(
+        signal.is_some() && outcomes & 0x1c == 0x18,
+        "admitted signal mask application and raise fail"
     );
     kani::cover!(
         signal.is_none() && status.code().is_none(),

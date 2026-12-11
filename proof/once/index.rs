@@ -10,7 +10,7 @@ use vstd::cell::CellId;
 
 verus! {
 
-pub(super) struct Indexed<C> {
+pub(crate) struct Indexed<C> {
     cell: Once,
     index: Ghost<int>,
     primitive: PhantomData<C>,
@@ -92,7 +92,7 @@ fn fresh_index<C:Slot>(i: Ghost<int>) -> (r:(Indexed<C>,Tracked<State>))
 }
 
 
-fn empty<C:Slot>(Ghost(image): Ghost<Seq<u8>>)
+pub(crate) fn empty<C:Slot>(Ghost(image): Ghost<Seq<u8>>)
     -> (r: ([Indexed<C>; SLOTS],Tracked<CacheState>))
     ensures owns(r.0@,r.1@@), r.1@@.image == image, r.1@@.blocks.len() == 0,
 {

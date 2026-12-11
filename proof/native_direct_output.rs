@@ -1,0 +1,264 @@
+//! Connect direct pathname and descriptor observations to the returning Linux calls.
+
+use crate::file_identity::{Entry, Version};
+use crate::native_commit::{
+    Abi, Call, File, Linux, Reply, arm, finished, open_nonblocking, rustix_unit, unit_reply,
+    unit_word, x86,
+};
+use crate::native_metadata::Stat;
+use vstd::prelude::*;
+
+macro_rules! pinned {
+    ($name:literal) => {
+        include!(concat!(env!("NATIVE_COMMIT"), "/", $name))
+    };
+}
+
+verus! {
+
+pub(super) open spec fn stat_reply(result: Result<Stat,i32>) -> Reply {
+    match result { Ok(s) => Reply::Metadata(s), Err(e) => Reply::Error(e) }
+}
+
+pub(super) open spec fn stat_at(abi: Abi, dir: i32, path: Seq<u8>, flags: u32) -> Call {
+    Call::StatAt(if matches!(abi, Abi::Arm) { 79 } else { 262 },dir,path,flags)
+}
+
+pub(super) open spec fn stat_fd(abi: Abi, fd: i32) -> Call {
+    Call::StatFd(if matches!(abi, Abi::Arm) { 80 } else { 5 },fd)
+}
+
+pub(super) open spec fn unlink_call(abi: Abi, dir: i32, path: Seq<u8>, flags: u32) -> Call {
+    Call::Unlink(if matches!(abi, Abi::Arm) { 35 } else { 263 },dir,path,flags)
+}
+
+pub(super) open spec fn close_call(abi: Abi, fd: i32) -> Call {
+    Call::Close(if matches!(abi, Abi::Arm) { 57 } else { 3 },fd)
+}
+
+pub(super) open spec fn reported_stat(raw:i64, out: Option<Stat>) -> Reply {
+    if raw < 0 { unit_word(raw) } else { Reply::Metadata(out->Some_0) }
+}
+
+pub(super) trait PathIo: Linux {
+    fn newfstatat(&mut self, opcode:u32, dir:i32, path:&[u8], out:&mut Option<Stat>, flags:u32)
+        -> (raw:i64)
+        requires (*old(out)) is None,
+        ensures -4095 <= raw <= 0, raw == 0 ==> (*final(out)) is Some,
+            final(self).history() == old(self).history().push(
+                (Call::StatAt(opcode,dir,path@,flags),reported_stat(raw,*final(out))));
+
+    fn fstat(&mut self, opcode:u32, fd:i32, out:&mut Option<Stat>) -> (raw:i64)
+        requires (*old(out)) is None,
+        ensures -4095 <= raw <= 0, raw == 0 ==> (*final(out)) is Some,
+            final(self).history() == old(self).history().push(
+                (Call::StatFd(opcode,fd),reported_stat(raw,*final(out))));
+
+    fn unlinkat(&mut self, opcode:u32, dir:i32, path:&[u8], flags:u32) -> (raw:i64)
+        ensures -4095 <= raw <= 0,
+            final(self).history() == old(self).history().push(
+                (Call::Unlink(opcode,dir,path@,flags),unit_word(raw)));
+
+    fn close(&mut self, opcode:u32, fd:i32) -> (raw:i64)
+        ensures -4095 <= raw <= 0,
+            final(self).history() == old(self).history().push((Call::Close(opcode,fd),unit_word(raw)));
+}
+
+fn linux_statat<I:PathIo>(io:&mut I, abi:Abi, dir:i32, path:&[u8], flags:u32)
+    -> (r: Result<Stat,i32>)
+    ensures final(io).history() == old(io).history().push((stat_at(abi,dir,path@,flags),stat_reply(r))),
+{
+    let opcode = if matches!(abi, Abi::Arm) { arm::__NR_NEWFSTATAT } else { x86::__NR_NEWFSTATAT };
+    pinned!("linux-statat.rs")
+}
+
+pub(super) fn statat<I:PathIo>(io:&mut I, abi:Abi, dir:i32, path:&[u8], flags:u32)
+    -> (r: Result<Stat,i32>)
+    requires !path@.contains(0u8),
+    ensures final(io).history() == old(io).history().push((stat_at(abi,dir,path@,flags),stat_reply(r))),
+{
+    pinned!("rustix-statat.rs")
+}
+
+fn linux_fstat<I:PathIo>(io:&mut I, abi:Abi, fd:i32) -> (r:Result<Stat,i32>)
+    ensures final(io).history() == old(io).history().push((stat_fd(abi,fd),stat_reply(r))),
+{
+    let opcode = if matches!(abi, Abi::Arm) { arm::__NR_FSTAT } else { x86::__NR_FSTAT };
+    pinned!("linux-fstat.rs")
+}
+
+pub(super) fn fstat<I:PathIo>(io:&mut I, abi:Abi, file:&File) -> (r:Result<Stat,i32>)
+    ensures final(io).history() == old(io).history().push((stat_fd(abi,file.descriptor),stat_reply(r))),
+{
+    pinned!("rustix-fstat.rs")
+}
+
+type PathReply = Result<Option<Entry>,i32>;
+
+pub(super) open spec fn entry_of(entry: Entry, stat: Stat) -> bool {
+    entry.regular == (stat.mode & 0xf000 == 0x8000)
+        && entry.links == stat.links
+        && entry.version == (Version {
+            identity: (stat.dev,stat.ino),
+            size: stat.size,
+            modified: (stat.modified.0, stat.modified.1 as i64),
+            changed: (stat.changed.0, stat.changed.1 as i64),
+        })
+}
+
+pub(super) fn regular_mode(st_mode:u32) -> (r:bool)
+    ensures r == (st_mode & 0xf000 == 0x8000),
+{
+    assert(arm::S_IFMT == x86::S_IFMT && arm::S_IFREG == x86::S_IFREG);
+    let (kind,regular) = (arm::S_IFMT,arm::S_IFREG);
+    pinned!("regular-mode.rs")
+}
+
+pub(super) fn from_stat(info:Stat) -> (r:Entry)
+    ensures entry_of(r,info),
+{
+    pinned!("entry-fields.rs")
+}
+
+pub(super) open spec fn entry_reply(r:Result<Entry,i32>, raw:Reply) -> bool {
+    match r {
+        Ok(e) => raw matches Reply::Metadata(s) && entry_of(e,s),
+        Err(e) => raw == Reply::Error(e),
+    }
+}
+
+fn entry_result(stat:Result<Stat,i32>) -> (r:Result<Entry,i32>)
+    ensures entry_reply(r,stat_reply(stat)),
+{
+    match stat { Ok(s) => Ok(from_stat(s)), Err(e) => Err(e) }
+}
+
+pub(super) fn entry_at<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<Entry,i32>)
+    requires !path@.contains(0u8),
+    ensures ({
+        let h = final(io).history();
+        h == old(io).history().push((stat_at(abi,-100i32,path@,256),h.last().1))
+            && entry_reply(r,h.last().1)
+    }),
+{
+    let (cwd,nofollow) = if matches!(abi, Abi::Arm) {
+        (arm::AT_FDCWD,arm::AT_SYMLINK_NOFOLLOW)
+    } else { (x86::AT_FDCWD,x86::AT_SYMLINK_NOFOLLOW) };
+    pinned!("entry-at.rs")
+}
+
+pub(super) fn entry_from_file<I:PathIo>(io:&mut I, abi:Abi, file:&File) -> (r:Result<Entry,i32>)
+    ensures ({
+        let h = final(io).history();
+        h == old(io).history().push((stat_fd(abi,file.descriptor),h.last().1)) && entry_reply(r,h.last().1)
+    }),
+{
+    pinned!("entry-file.rs")
+}
+
+spec fn lookup_reply(r:PathReply, raw:Reply) -> bool {
+    match r {
+        Ok(Some(e)) => raw matches Reply::Metadata(s) && entry_of(e,s),
+        Ok(None) => raw == Reply::Error(2),
+        Err(e) => e != 2 && raw == Reply::Error(e),
+    }
+}
+
+fn not_found(errno:i32) -> (r:bool)
+    ensures r == (errno == 2),
+{
+    pinned!("not-found.rs")
+}
+
+fn output_metadata<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:PathReply)
+    requires !path@.contains(0u8),
+    ensures ({
+        let h = final(io).history();
+        h == old(io).history().push((stat_at(abi,-100i32,path@,256),h.last().1))
+            && lookup_reply(r,h.last().1)
+    }),
+{
+    pinned!("output-metadata.rs")
+}
+
+fn lookup<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:PathReply)
+    requires !path@.contains(0u8),
+    ensures ({
+        let h = final(io).history();
+        h == old(io).history().push((stat_at(abi,-100i32,path@,256),h.last().1))
+            && lookup_reply(r,h.last().1)
+    }),
+{
+    pinned!("direct-lookup.rs")
+}
+
+spec fn direct_open(abi: Abi, path: Seq<u8>) -> Call {
+    if matches!(abi, Abi::Arm) { Call::Open(56,Some(-100i32),path,0o2504402,0) }
+    else { Call::Open(2,None,path,0o2504402,0) }
+}
+
+spec fn opened(
+    abi:Abi, path:Seq<u8>, start:Seq<(Call,Reply)>, trace:Seq<(Call,Reply)>,
+    r:Result<(File,Entry),i32>,
+) -> bool {
+    let request = direct_open(abi,path);
+    match r {
+        Ok((file,e)) => trace.len() > start.len() + 1
+            && finished(request,start,trace.drop_last(),Reply::Opened(file.descriptor))
+            && trace.last().0 == stat_fd(abi,file.descriptor)
+            && entry_reply(Ok(e),trace.last().1),
+        Err(e) => finished(request,start,trace,Reply::Error(e)) ||
+            exists|fd:i32| {
+                &&& trace.len() > start.len() + 2
+                &&& finished(request,start,trace.drop_last().drop_last(),Reply::Opened(fd))
+                &&& trace.drop_last().last() == (stat_fd(abi,fd),Reply::Error(e))
+                &&& trace.last().0 == close_call(abi,fd)
+            },
+    }
+}
+
+fn drop_file<I:PathIo>(io:&mut I, abi:Abi, file:File)
+    ensures final(io).history() == old(io).history().push(
+        (close_call(abi,file.descriptor),final(io).history().last().1)),
+{
+    let opcode = if matches!(abi, Abi::Arm) { arm::__NR_CLOSE } else { x86::__NR_CLOSE };
+    pinned!("drop-file.rs")
+}
+
+fn open<I: PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<(File,Entry),i32>)
+    requires !path@.contains(0u8),
+    ensures opened(abi,path@,old(io).history(),final(io).history(),r),
+{
+    let (rdwr,nofollow,noctty) = if matches!(abi, Abi::Arm) {
+        (arm::O_RDWR,arm::O_NOFOLLOW,arm::O_NOCTTY)
+    } else { (x86::O_RDWR,x86::O_NOFOLLOW,x86::O_NOCTTY) };
+    assert((2u32 | 32768u32 | 256u32 | 0o2004000u32 | 0o400000u32) == 0o2504402u32) by (bit_vector);
+    assert((2u32 | 131072u32 | 256u32 | 0o2004000u32 | 0o100000u32) == 0o2504402u32) by (bit_vector);
+    let ghost start = io.history();
+    pinned!("direct-open.rs")
+}
+
+fn linux_unlinkat<I:PathIo>(io:&mut I, abi:Abi, dir:i32, path:&[u8], flags:u32)
+    -> (r:Result<(),i32>)
+    ensures final(io).history() == old(io).history().push((unlink_call(abi,dir,path@,flags),unit_reply(r))),
+{
+    let opcode = if matches!(abi, Abi::Arm) { arm::__NR_UNLINKAT } else { x86::__NR_UNLINKAT };
+    pinned!("linux-unlink.rs")
+}
+
+fn unlinkat<I:PathIo>(io:&mut I, abi:Abi, dir:i32, path:&[u8], flags:u32) -> (r:Result<(),i32>)
+    requires !path@.contains(0u8),
+    ensures final(io).history() == old(io).history().push((unlink_call(abi,dir,path@,flags),unit_reply(r))),
+{
+    pinned!("rustix-unlink.rs")
+}
+
+fn unlink<I:PathIo>(io:&mut I, abi:Abi, path:&[u8], _open_file:&File) -> (r:Result<(),i32>)
+    requires !path@.contains(0u8),
+    ensures final(io).history() == old(io).history().push((unlink_call(abi,-100i32,path@,0),unit_reply(r))),
+{
+    let cwd = if matches!(abi, Abi::Arm) { arm::AT_FDCWD } else { x86::AT_FDCWD };
+    pinned!("direct-unlink.rs")
+}
+
+} // verus!

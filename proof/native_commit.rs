@@ -1,5 +1,6 @@
 //! Refine publication's directory, rename and durability effects to Linux.
 
+use crate::native_metadata::Stat;
 use vstd::prelude::*;
 
 macro_rules! pinned {
@@ -8,41 +9,45 @@ macro_rules! pinned {
     };
 }
 
-mod arm {
+pub(super) mod arm {
     include!(concat!(env!("NATIVE_COMMIT"), "/aarch64.rs"));
 }
-mod x86 {
+pub(super) mod x86 {
     include!(concat!(env!("NATIVE_COMMIT"), "/x86_64.rs"));
 }
 
 verus! {
 
 #[derive(Clone, Copy)]
-enum Abi { Arm, X86 }
+pub(super) enum Abi { Arm, X86 }
 
-struct File { descriptor: i32 }
+pub(super) struct File { pub(super) descriptor: i32 }
 
-enum Call {
+pub(super) enum Call {
     Open(u32, Option<i32>, Seq<u8>, u32, u32),
     Rename(u32, i32, Seq<u8>, i32, Seq<u8>, Option<u32>),
     Sync(u32, i32),
+    StatFd(u32, i32),
+    StatAt(u32, i32, Seq<u8>, u32),
+    Unlink(u32, i32, Seq<u8>, u32),
+    Close(u32, i32),
 }
 
-enum Reply { Opened(i32), Done, Error(i32) }
+pub(super) enum Reply { Opened(i32), Done, Error(i32), Metadata(Stat) }
 
 spec fn fd_reply(r: Result<i32,i32>) -> Reply {
     match r { Ok(fd) => Reply::Opened(fd), Err(e) => Reply::Error(e) }
 }
 
-spec fn unit_reply(r: Result<(),i32>) -> Reply {
+pub(super) open spec fn unit_reply(r: Result<(),i32>) -> Reply {
     match r { Ok(_) => Reply::Done, Err(e) => Reply::Error(e) }
 }
 
-spec fn fd_word(raw: i64) -> Reply {
+pub(super) open spec fn fd_word(raw: i64) -> Reply {
     if raw < 0 { Reply::Error((-(raw as int)) as i32) } else { Reply::Opened(raw as i32) }
 }
 
-spec fn unit_word(raw: i64) -> Reply {
+pub(super) open spec fn unit_word(raw: i64) -> Reply {
     if raw < 0 { Reply::Error((-(raw as int)) as i32) } else { Reply::Done }
 }
 
@@ -62,7 +67,7 @@ fn owned_fd(raw: i64) -> (r: Result<i32,i32>)
     pinned!("decode-fd.rs")
 }
 
-fn rustix_unit(raw: i64) -> (r: Result<(),i32>)
+pub(super) fn rustix_unit(raw: i64) -> (r: Result<(),i32>)
     requires -4095 <= raw <= 0,
     ensures unit_reply(r) == unit_word(raw),
 {
@@ -79,7 +84,7 @@ fn std_unit(raw: i64) -> (r: Result<(),i32>)
     pinned!("decode-musl.rs")
 }
 
-trait Linux {
+pub(super) trait Linux {
     spec fn history(&self) -> Seq<(Call,Reply)>;
 
     fn open(&mut self, opcode: u32, start: Option<i32>, path: &[u8], flags: u32, mode: u32)
@@ -97,12 +102,12 @@ trait Linux {
             final(self).history() == old(self).history().push((Call::Sync(opcode,fd),unit_word(r)));
 }
 
-spec fn interrupted(call: Call, start: Seq<(Call,Reply)>, seen: Seq<(Call,Reply)>) -> bool {
+pub(super) open spec fn interrupted(call: Call, start: Seq<(Call,Reply)>, seen: Seq<(Call,Reply)>) -> bool {
     &&& start.is_prefix_of(seen)
     &&& forall|i: int| start.len() <= i < seen.len() ==> #[trigger] seen[i] == (call,Reply::Error(4))
 }
 
-spec fn finished(call: Call, start: Seq<(Call,Reply)>, seen: Seq<(Call,Reply)>, reply: Reply) -> bool {
+pub(super) open spec fn finished(call: Call, start: Seq<(Call,Reply)>, seen: Seq<(Call,Reply)>, reply: Reply) -> bool {
     &&& seen.len() > start.len()
     &&& interrupted(call,start,seen.drop_last())
     &&& seen.last() == (call,reply)
@@ -125,7 +130,7 @@ proof fn extend(call: Call, start: Seq<(Call,Reply)>, prior: Seq<(Call,Reply)>, 
     }
 }
 
-spec fn open_call(abi: Abi, path: Seq<u8>, flags: u32, mode: u32) -> Call {
+pub(super) open spec fn open_call(abi: Abi, path: Seq<u8>, flags: u32, mode: u32) -> Call {
     match abi {
         Abi::Arm => Call::Open(56,Some(-100i32),path,flags | 0o400000,mode),
         Abi::X86 => Call::Open(2,None,path,flags | 0o100000,mode),
@@ -208,15 +213,14 @@ fn from_owned_fd(fd:i32) -> (r:File)
     pinned!("owned-file.rs")
 }
 
-fn open_nonblocking<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32) -> (r:Result<File,i32>)
-    requires !path@.contains(0u8), flags == (if abi is Arm { 0o40000u32 } else { 0o200000u32 }),
-    ensures finished(directory(abi,path@),old(io).history(),final(io).history(),match r {
+pub(super) fn open_nonblocking<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32) -> (r:Result<File,i32>)
+    requires !path@.contains(0u8),
+    ensures finished(open_call(abi,path@,flags | 0o2004000u32,0),old(io).history(),final(io).history(),match r {
         Ok(file) => Reply::Opened(file.descriptor), Err(e) => Reply::Error(e),
     }),
 {
     let (_,nonblock,cloexec,_,_) = open_flags(abi);
-    assert((0o40000u32 | 0o4000u32 | 0o2000000u32 | 0o400000u32) == 0o2444000u32) by (bit_vector);
-    assert((0o200000u32 | 0o4000u32 | 0o2000000u32 | 0o100000u32) == 0o2304000u32) by (bit_vector);
+    assert(((flags | 0o4000u32) | 0o2000000u32) == (flags | 0o2004000u32)) by (bit_vector);
     pinned!("nonblocking.rs")
 }
 
@@ -228,6 +232,8 @@ fn parent<I:Linux>(io:&mut I, abi:Abi, directory_path:&[u8]) -> (r:Result<File,i
 {
     let (rdonly,_,_,directory,_) = open_flags(abi);
     assert((0u32 | directory) == directory) by (bit_vector);
+    assert((0o40000u32 | 0o2004000u32 | 0o400000u32) == 0o2444000u32) by (bit_vector);
+    assert((0o200000u32 | 0o2004000u32 | 0o100000u32) == 0o2304000u32) by (bit_vector);
     pinned!("parent.rs")
 }
 

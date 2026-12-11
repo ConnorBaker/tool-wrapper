@@ -310,7 +310,7 @@ spec fn root<I:Session<F,E>,F,E>(args:Seq<Vec<u8>>, walker:I, frame:&F, bytes:us
 fn walk<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize, mode:bool)
     -> (r:Outcome<I::File,E>)
     requires root(args@,walker,&frame,bytes,mode),
-    ensures exists|after:I| #[trigger] replay::returned(&frame,walker,after,r),
+    ensures exists|after:I| #[trigger] replay::returned(&frame,depth as nat,walker,after,r),
 {
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/walk.rs"))
 }
@@ -319,7 +319,7 @@ fn visit_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8,
     -> (r:Result<ControlFlow<()>,E>)
     requires root(args@,walker,&frame,bytes,false),
     ensures exists|after:I, output:Outcome<I::File,E>|
-        #[trigger] replay::returned(&frame,walker,after,output) && r == match output {
+        #[trigger] replay::returned(&frame,depth as nat,walker,after,output) && r == match output {
             Ok(ControlFlow::Break(())) => Ok(ControlFlow::Break(())),
             Ok(ControlFlow::Continue(_)) => Ok(ControlFlow::Continue(())),
             Err(error) => Err(error),
@@ -332,7 +332,7 @@ fn rewrite_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u
     -> (r:Result<Option<Prepared<I::File>>,E>)
     requires root(args@,walker,&frame,bytes,true),
     ensures exists|after:I, output:Outcome<I::File,E>|
-        #[trigger] replay::returned(&frame,walker,after,output) && r == match output {
+        #[trigger] replay::returned(&frame,depth as nat,walker,after,output) && r == match output {
             Ok(ControlFlow::Break(())) => Ok(None),
             Ok(ControlFlow::Continue(value)) => Ok(value),
             Err(error) => Err(error),
@@ -406,8 +406,33 @@ impl<P:GnuOs> Grammar for GnuGrammar<P> {
     }
 }
 
+fn classify_gnu(words:&[Vec<u8>]) -> (r:Result<Group<'_,&[u8]>,()>)
+    requires words.len() > 0,
+    ensures r matches Ok(group) && group.words == 1 && {
+        let word = words@[0]@;
+        if word.len() > 1 && word[0] == b'@' {
+            group.prefix@ == seq![b'@'] && (group.kind matches crate::option::Kind::Files { paths, separator } && paths@ == word.skip(1) && separator is None)
+        } else {
+            group.prefix@.len() == 0 && (group.kind matches crate::option::Kind::Word(raw) && raw@ == word)
+        }
+    },
+{
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/classify_gnu.rs"))
+}
+
+fn field_gnu(input:&[u8],separator:Option<u8>,cursor:usize) -> (r:Result<Option<IncludeField>,()>)
+    requires separator is None, input.len() > 0, cursor == 0 || cursor == input.len(),
+    ensures if cursor == 0 {
+        r matches Ok(Some(field)) && field.span.start == 0 && field.span.end == input.len()
+            && field.next == input.len() && field.decoded is None
+    } else { r == Ok(None) },
+{
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/field_gnu.rs"))
+}
+
 fn load_gnu<N:Namespace,P:GnuOs<Error=Os<N>>>(
     files:&mut RegularInput<N>, os:P, spelling:&[u8], remaining:&mut usize,
+    Ghost(at):Ghost<Address>, history:&mut Ghost<History>,
 ) -> (r:Loaded<Os<N>>)
     requires old(files).events().len() == 0,
     ensures exists|log:Seq<load::Event<Os<N>>>| {
@@ -415,6 +440,7 @@ fn load_gnu<N:Namespace,P:GnuOs<Error=Os<N>>>(
         &&& #[trigger] load::loaded::<RegularInput<N>>(false,spelling@,final(files).events(),log,
             *old(remaining),*final(remaining),load::projected(r))
         &&& forall|i:int| 0 <= i < log.len() ==> gnu_event::<P>(#[trigger] log[i])
+        &&& final(history)@ == old(history)@.push(Reply::Read(at,spelling@,if r is Ok { Some(load::input(reads,log)) } else { None }))
         &&& r matches Ok((path,words)) ==> {
             let data = load::input(reads,log);
             &&& load::child_input(data,false,spelling@,path@,word_bytes(words@),*old(remaining),*final(remaining))
@@ -427,6 +453,8 @@ fn load_gnu<N:Namespace,P:GnuOs<Error=Os<N>>>(
     let mut grammar = GnuGrammar { os, log:Ghost(Seq::empty()) };
     let r = load(files,&mut grammar,spelling,relative,remaining);
     let ghost returned = r;
+    let ghost data = load::input(files.events(),grammar.events());
+    *history = Ghost(history@.push(Reply::Read(at,spelling@,if returned is Ok { Some(data) } else { None })));
     proof {
         use_type_invariant(&grammar);
         let reads = files.events();

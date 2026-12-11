@@ -56,14 +56,19 @@ proof_trait! {
     trait Edits: Source {
         spec {
             /// In-bounds payload reads and writes succeed for the duration of this edit.
+            type Entry;
+            spec fn entry(&self) -> Self::Entry;
+            spec fn descriptor(&self) -> Option<(u32,int,int,bool)>;
             spec fn payload_io_available(&self) -> bool;
             spec fn buffered(&self) -> bool;
             spec fn payload(&self) -> Payload<Self::Error>;
             spec fn visits(&self) -> Seq<Visit>;
         }
         fn read(&mut self, offset:u64, size:u64) -> (r:Result<Vec<u8>,Self::Error>) {
-            requires old(self).payload() is Ready,
-            ensures final(self).image() == old(self).image(), final(self).buffered() == old(self).buffered(),
+            requires old(self).ready(), old(self).payload() is Ready,
+            ensures final(self).ready(), final(self).descriptor() == old(self).descriptor(),
+                final(self).entry() == old(self).entry(),
+                final(self).image() == old(self).image(), final(self).buffered() == old(self).buffered(),
                 final(self).payload() == match r {
                     Err(e) => Payload::ReadFailed(offset,size,e), Ok(data) => Payload::Read(offset,data@),
                 },
@@ -74,8 +79,10 @@ proof_trait! {
                     data@ == old(self).image().subrange(offset as int, offset as int + size),
         }
         fn update(&mut self, data:&mut [u8]) -> (selected:bool) {
-            requires old(self).payload() matches Payload::Read(_, bytes) && bytes == old(data)@,
-            ensures final(self).payload() == if selected { Payload::AwaitingWrite } else { Payload::Ready },
+            requires old(self).ready(), old(self).payload() matches Payload::Read(_, bytes) && bytes == old(data)@,
+            ensures final(self).ready(), final(self).descriptor() == old(self).descriptor(),
+                final(self).entry() == old(self).entry(),
+                final(self).payload() == if selected { Payload::AwaitingWrite } else { Payload::Ready },
                 final(self).buffered() == old(self).buffered(),
                 final(self).image() == old(self).image(), final(data)@.len() == old(data)@.len(),
                 old(self).payload_io_available() ==> final(self).payload_io_available(),
@@ -84,9 +91,11 @@ proof_trait! {
             }),
         }
         fn write(&mut self, offset:u64, data:&[u8]) -> (r:Result<(),Self::Error>) {
-            requires old(self).payload() is AwaitingWrite, offset as int + data.len() <= old(self).image().len(), old(self).visits().len() > 0, old(self).visits().last().selected,
+            requires old(self).ready(), old(self).payload() is AwaitingWrite, offset as int + data.len() <= old(self).image().len(), old(self).visits().len() > 0, old(self).visits().last().selected,
                 offset == old(self).visits().last().offset, data@ == old(self).visits().last().after,
-            ensures final(self).buffered() == old(self).buffered(),
+            ensures final(self).ready(), final(self).descriptor() == old(self).descriptor(),
+                final(self).entry() == old(self).entry(),
+                final(self).buffered() == old(self).buffered(),
                 final(self).payload() == match r { Err(e) => Payload::WriteFailed(e), Ok(()) => Payload::Ready },
                 final(self).visits() == old(self).visits(),
                 old(self).payload_io_available() ==> final(self).payload_io_available() && r is Ok,
@@ -99,6 +108,7 @@ verus! {
     pub(super) open spec fn edited<E: Edits>(before: &E, after: &E,
         plan: Result<Seq<(u64,u64)>, E::Error>, r: Result<bool,E::Error>,
     ) -> bool {
+        &&& after.ready() && after.descriptor() == before.descriptor()
         &&& edit_image(before.image(), after.image(), after.visits(),
             after.visits().len() - (if after.payload() is WriteFailed { 1int } else { 0int }))
         &&& match after.payload() {
@@ -109,7 +119,8 @@ verus! {
             _ => false,
         }
         &&& match plan {
-            Err(e) => r == Err(e) && *after == *before,
+            Err(e) => r == Err(e) && after.image() == before.image() &&
+                after.visits() == before.visits() && after.payload() == before.payload(),
             Ok(ranges) => {
                 let n = after.visits().len();
                 &&& follows(after.visits(),ranges)
@@ -124,9 +135,11 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).visits().len() == 0, old(io).payload() is Ready,
+    requires old(io).ready(), old(io).visits().len() == 0, old(io).payload() is Ready,
         projected matches Ok(p) ==> elf::fits(p@,old(io).image().len()) && elf::disjoint(p@),
     ensures edited(old(io), final(io), elf::meaning(projected), r),
+        final(io).entry() == old(io).entry(),
+        projected is Err ==> *final(io) == *old(io),
 ))]
 pub(super) fn edit<E: Edits>(
     io: &mut E,
@@ -139,6 +152,7 @@ pub(super) fn edit<E: Edits>(
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant elf::meaning(projected) == Ok(ranges@),
             elf::fits(ranges@,old(io).image().len()), elf::disjoint(ranges@),
+            io.ready(), io.descriptor() == old(io).descriptor(), io.entry() == old(io).entry(),
             io.payload() is Ready, io.buffered() == old(io).buffered(),
             edit_image(old(io).image(), io.image(), io.visits(), i as int), old(io).payload_io_available() ==> io.payload_io_available(),
             i == io.visits().len(), follows(io.visits(), ranges@),

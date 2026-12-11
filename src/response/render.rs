@@ -1,4 +1,4 @@
-//! Denotation of the edits contributed by one observed file list.
+//! Denotation of argument edits and staged images from the occurrence history.
 
 use super::{
     bounds::IncludeField,

@@ -120,11 +120,26 @@ opening the preceding fields. Each successful stage uses the completed edited
 arguments of its own observed input, and the saved descriptor backs its exact
 path and encoded bytes. A failure returns the recorded error or stop and keeps
 the successful prefix available to the proof. The independent GNU comparison
-also requires the vendor grammar, matching file observations, and alignment of
-its expanded effects with the run's history.
-[Observation history](../src/response/observations.rs) · [Arguments and staged images](../src/response/render.rs)
-[Source-linked Walker and GNU adapter](../proof/response_walker.rs)
-[GNU expansion correspondence](../proof/gnu_expansion.rs)
+uses this order to prove that the observed callback words are a prefix of a
+matching finite C-locale expansion. A traversal without a stop or fault visits
+exactly that expansion. Each reached group and field must obey the GNU grammar,
+and each successful read must match the vendor bytes at that occurrence.
+Unread future inputs have no matching obligation. Repeated opens can return
+different bytes, and the two programs can observe them at different times.
+[Observation history](../src/response/observations.rs) · [Chronological law](../src/response/chronology.rs) · [Arguments and staged images](../src/response/render.rs)
+[Source-linked Walker and GNU adapter](../proof/response_walker.rs) · [GNU expansion correspondence](../proof/gnu_expansion.rs)
+
+The vendor reference is the pinned Nixpkgs `expand-response-params` under the
+C locale, on NUL-free arguments and response bytes. It assumes truthful file
+reads and returning allocation and output operations within a finite reference
+depth. This depth can exceed the library's limit. A failed `fopen` can emit the original
+argument. A lone `@` follows that fallback because the empty pathname cannot
+open on Linux. The library reports a failed nonempty include and stops. The
+library also rejects malformed quoting, NUL and measured-read failure. The C
+program can finish an incomplete token at EOF and does not distinguish a read
+failure from EOF. The comparison concerns callback word order. Staged bytes,
+retained owners, errors and syscall ordering have their own laws.
+[Pinned vendor C](https://raw.githubusercontent.com/NixOS/nixpkgs/885ba4d038f1/pkgs/by-name/ex/expand-response-params/expand-response-params.c) · [Lexer correspondence](../proof/tujob_gnu.rs)
 
 ## File descriptors and ownership
 
@@ -620,6 +635,22 @@ A successful release makes no durability claim.
 [Linux unlink](https://man7.org/linux/man-pages/man2/unlink.2.html)
 [Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
 
+A pathname observation sends the supplied directory and pathname bytes with
+`AT_SYMLINK_NOFOLLOW`. Linux resolves the path, including ancestors and
+slash-terminated directory prefixes. Only a pathname observation of
+`ENOENT` establishes absence. Each successful observation derives type, device, inode,
+link count, size, modification time and change time from its one returned
+stat buffer. Open asks for an existing read/write file without following the
+final symlink. Each interrupted open repeats the request with identical bytes
+and flags. The first other reply either returns its error or transfers one
+descriptor owner. The inspection requests metadata on that descriptor. An
+inspection failure returns its error after the owner attempts one close.
+The cleanup unlink submits the original pathname while the edited descriptor
+is borrowed. The kernel determines each metadata sample, descriptor
+allocation and namespace change. The pathname encoding preserves all
+NUL-free bytes through the native call, subject to Linux pathname limits.
+[Native stat and open refinement](../proof/native_direct_output.rs)
+
 ## Process effects
 
 Before Rust initializes the process, the shim probes descriptors 0 through 2
@@ -942,12 +973,34 @@ saved action. These cleanup attempts can themselves fail. A failed disposition
 restoration identifies the affected signal and preserves the first earlier
 error, if any. Otherwise the first operation error propagates. A terminal wait status has a separate
 protocol. An exit code returns directly. For a signal death the wrapper
-attempts to reset, unblock, and raise that signal. The caller can observe a
-signal death or, if control returns, the numeric fallback. Verus checks the
-raw-word decoder. Kani compares it with Unix standard-library decoding,
-including the terminating signal range. Its public exit-status harness additionally checks the terminating signal, disposition, mask buffer, unblock mode and order at the libc ABI for returning calls.
-[Wait decoder](../src/process/child.rs) [Kani harness](../proof/kani.rs)
-[Exit protocol](../src/process/completion.rs)
+attempts to reset that signal to its default disposition. Its libc must
+admit the number to a singleton set before applying that set or raising the
+signal. A raw wait word can name a number from 1 through 126. GNU libc
+rejects 32, 33 and numbers above 64. Musl also rejects 34. In particular,
+musl `raise` can otherwise send one of its reserved signals even when
+`signal` and `sigaddset` rejected that number. Rejection returns `128 + n`
+without a mask application or a raise. An admitted request still reaches
+raise after a returning mask error.
+
+An applied mask removes only the selected number. A blocked occurrence
+becomes eligible at that step. If it terminates the process before that
+step returns, raise is never reached. GNU libc uses `tgkill` with the
+calling process and thread IDs. Musl temporarily blocks application
+signals, uses `tkill` with the calling thread ID, and restores the saved
+mask. On either path a stopped process can return only after resumption.
+SIGKILL and SIGSTOP ignore disposition changes and cannot be blocked.
+The selected-signal law assumes an ordinary untraced process and stable
+ownership of its disposition and calling-thread mask. It accounts for
+expected job-control eligibility and returning operations. Musl's private
+mask save and restore use valid buffers and assume those kernel calls
+operate normally. Asynchronous activity, handler changes to the modeled
+state, or interruption of the process can affect which prefix returns.
+The numeric return deliberately discards the libc errors. Its Kani ABI
+harness checks the singleton buffer through admission, required call
+operands, returning failures and the post-rejection early return.
+[Wait decoder](../src/process/child.rs) · [Exit protocol](../src/process/completion.rs) ·
+[Native signal refinement](../proof/native_exit_signal.rs) · [Kani ABI](../proof/exit_status.rs) ·
+[Linux delivery](https://man7.org/linux/man-pages/man7/signal.7.html) · [Linux thread signal](https://man7.org/linux/man-pages/man2/tgkill.2.html)
 
 The report's CLI projection keeps an original setup or supervision error. A
 restoration error becomes the returned error only if the child returned the

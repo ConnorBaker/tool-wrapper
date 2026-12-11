@@ -83,6 +83,31 @@ fn main() -> ExitCode {
         };
         let path = args.next().unwrap();
         match mode.as_bytes() {
+            b"exit-status" | b"exit-status-blocked" | b"exit-status-pending" => {
+                let raw: i32 = path.to_str().unwrap().parse().unwrap();
+                if mode != "exit-status" {
+                    // SAFETY: Only this isolated fixture thread's mask and selected signal change.
+                    unsafe {
+                        let mut set = std::mem::zeroed();
+                        assert_eq!(libc::sigemptyset(&raw mut set), 0);
+                        assert_eq!(libc::sigaddset(&raw mut set, raw), 0);
+                        assert_eq!(
+                            libc::pthread_sigmask(
+                                libc::SIG_BLOCK,
+                                &raw const set,
+                                std::ptr::null_mut()
+                            ),
+                            0
+                        );
+                        if mode == "exit-status-pending" {
+                            assert_eq!(libc::raise(raw), 0);
+                        }
+                    }
+                }
+                Ok(tool_wrapper::process::exit_status(
+                    tool_wrapper::process::WaitStatus(raw),
+                ))
+            }
             b"elf-edit" => {
                 use std::io::{Seek, SeekFrom};
 

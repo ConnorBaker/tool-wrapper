@@ -71,6 +71,7 @@ verus! {
         Ready,
         Reset(i32),
         Unblocked(i32),
+        Refused(i32),
         Raised(i32),
     }
 }
@@ -80,17 +81,17 @@ proof_trait! {
         spec { spec fn phase(&self) -> ExitPhase; }
 
         fn reset(&mut self, signal: i32) -> (_result: ()) {
-            requires old(self).phase() is Ready,
+            requires 1 <= signal < 127, old(self).phase() is Ready,
             ensures final(self).phase() == ExitPhase::Reset(signal),
         }
 
-        fn unblock(&mut self, signal: i32) -> (_result: ()) {
-            requires old(self).phase() == ExitPhase::Reset(signal),
-            ensures final(self).phase() == ExitPhase::Unblocked(signal),
+        fn unblock(&mut self, signal: i32) -> (admitted: bool) {
+            requires 1 <= signal < 127, old(self).phase() == ExitPhase::Reset(signal),
+            ensures final(self).phase() == if admitted { ExitPhase::Unblocked(signal) } else { ExitPhase::Refused(signal) },
         }
 
         fn raise(&mut self, signal: i32) -> (_result: ()) {
-            requires old(self).phase() == ExitPhase::Unblocked(signal),
+            requires 1 <= signal < 127, old(self).phase() == ExitPhase::Unblocked(signal),
             ensures final(self).phase() == ExitPhase::Raised(signal),
         }
     }
@@ -105,24 +106,25 @@ verus! {
         }
     }
 
-    pub(super) open spec fn exit_phase(status: WaitStatus) -> ExitPhase {
+    pub(super) open spec fn exit_phase(status: WaitStatus, phase: ExitPhase) -> bool {
         match status.cause() {
-            Termination::Signal(s) => ExitPhase::Raised(s),
-            _ => ExitPhase::Ready,
+            Termination::Signal(s) => phase == ExitPhase::Raised(s) || phase == ExitPhase::Refused(s),
+            _ => phase is Ready,
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).phase() is Ready,
-    ensures final(io).phase() == exit_phase(status), result == returning_code(status),
+    ensures exit_phase(status, final(io).phase()), result == returning_code(status),
 ))]
 pub(super) fn propagate<I: ExitIo>(io: &mut I, status: WaitStatus) -> i32 {
     match status.termination() {
         Termination::Signal(signal) => {
             io.reset(signal);
-            io.unblock(signal);
-            io.raise(signal);
+            if io.unblock(signal) {
+                io.raise(signal);
+            }
             128 + signal
         }
         Termination::Code(code) => i32::from(code),
@@ -138,7 +140,7 @@ verus! {
             Ok(Outcome::LaunchFailed(error)) => result == Ok(LAUNCH_FAILED)
                 && phase is Ready && after == before.push(error),
             Ok(Outcome::Exited(status)) => result == Ok(returning_code(status))
-                && phase == exit_phase(status) && after == before,
+                && exit_phase(status, phase) && after == before,
         }
     }
 }
@@ -171,7 +173,7 @@ verus! {
                 &&& if status.0 == 0 { state matches CompletionState::Completed(invoked,_) && invoked == callback } else { state is Discarded }
                 &&& match state {
                     CompletionState::Completed(_,Err(error)) => phase is Ready && result == Err(error),
-                    _ => phase == exit_phase(status) && result == Ok(returning_code(status)),
+                    _ => exit_phase(status, phase) && result == Ok(returning_code(status)),
                 }
             },
         }

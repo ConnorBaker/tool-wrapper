@@ -66,7 +66,8 @@ const PROGRAM_WIDTH: usize = 56;
 /// Errors observable at the editor boundary. Object's private diagnostics
 /// are discarded by the native cache adapter, while positioned failures keep their cause.
 #[derive(Clone, Copy)]
-pub(super) enum Error { Malformed, Identification, UnsupportedVersion, CompressedNames, Io(ReadFailure) }
+pub(super) enum Error { Malformed, Identification, UnsupportedVersion, CompressedNames, Io(ReadFailure),
+    CompressedSection, Reserve, Native(crate::native_artifact::Error) }
 
 #[allow(non_snake_case)]
 pub(super) fn Error(_message: &'static str) -> (r: Error) ensures r == Error::Malformed { Error::Malformed }

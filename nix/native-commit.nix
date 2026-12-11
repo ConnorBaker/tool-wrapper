@@ -15,9 +15,10 @@ runCommand "native-publication-commit" { } ''
   HASHES
   for arch in aarch64 x86_64; do
     grep -Fxq 'pub const EINTR: u32 = 4;' "$arch/errno.rs"
+    grep -Fxq 'pub const ENOENT: u32 = 2;' "$arch/errno.rs"
     {
       echo 'vstd::prelude::verus! {'
-      sed -n -E '/^(pub const (O_(RDONLY|NONBLOCK|CLOEXEC|DIRECTORY|LARGEFILE)|AT_FDCWD|RENAME_NOREPLACE|__NR_(open|openat|renameat|renameat2|fsync))): /p' "$arch/general.rs" | sed -E 's/__NR_([[:alnum:]]+)/__NR_\U\1/'
+      sed -n -E '/^(pub const (O_(RDONLY|RDWR|NOFOLLOW|NOCTTY|NONBLOCK|CLOEXEC|DIRECTORY|LARGEFILE)|AT_FDCWD|AT_SYMLINK_NOFOLLOW|S_IFMT|S_IFREG|RENAME_NOREPLACE|__NR_(open|openat|renameat|renameat2|fsync|newfstatat|fstat|unlinkat|close))): /p' "$arch/general.rs" | sed -E 's/__NR_([[:alnum:]]+)/__NR_\U\1/'
       echo '}'
     } > "$out/$arch.rs"
   done
@@ -41,6 +42,10 @@ runCommand "native-publication-commit" { } ''
   sed -n '775p' fs.rs | sed 's/self.inner.fsync()/std_fsync(io, abi, file)/' > "$out/sync-all.rs"
   grep -Fxq '            libc::fsync(fd)' sys/fs/unix.rs
   grep -Fxq '    errno == libc::EINTR' sys/io/error/unix.rs
+  sed -n '157p' sys/io/error/unix.rs | sed 's/libc::ENOENT => NotFound,/errno == 2/' > "$out/not-found.rs"
+  grep -Fq 'Self::from_raw_os_error(err.raw_os_error() as _)' ${vendor}/rustix-1.1.6/src/io/errno.rs
+  block '220p' os/fd/owned.rs | sed 's/libc::close(self.fd.as_inner())/io.close(opcode, file.descriptor)/' > "$out/drop-file.rs"
+
   grep -Fxq 'pub const EINTR: c_int = 4;' ${vendor}/libc-0.2.191/src/unix/linux_like/linux_l4re_shared.rs
   # cvt's -1 and errno pair is supplied as the returning kernel observation;
   # keep the std comparison and the first-terminal loop.
@@ -77,6 +82,7 @@ runCommand "native-publication-commit" { } ''
   sha256sum --check <<'HASHES'
   393c537e13cd1436b88fdc8fe124f5cfa4f53d7914c9d291fb265fe2afbede02  fs/abs.rs
   1b1a17f596b2c53e5ea146b56cc845aaa8a605a27c2a9577db1a657c5d05ce6a  fs/at.rs
+  41246b5cd4faaa19b38ec21613fc246c46e1d65e3960d8b5330c367e097e528a  fs/fd.rs
   0fc8f16a123444562f93659c30a61196483e2808f88efae86c90e7a7c8a27c93  backend/linux_raw/fs/syscalls.rs
   d014b6a4a4d92cda1e75873a074226101b58bccb4b787985ab00517a3dd9b926  io/errno.rs
   bafbc54acc499e0d0602eb4c15bc4f781f402443742f4346355c8a160df6fc2d  path/arg.rs
@@ -129,6 +135,81 @@ runCommand "native-publication-commit" { } ''
     -e 's/ret(syscall_readonly!(/io.rename(/;s/__NR_renameat,/opcode,/;s/))$/     , None)/' > "$out/linux-rename.rs"
   block '1195,1202p' backend/linux_raw/fs/syscalls.rs | sed \
     -e 's/ret(syscall_readonly!(/io.rename(/;s/__NR_renameat2,/opcode,/;s/^            flags$/            Some(flags)/;s/))$/)/' > "$out/linux-exclusive.rs"
+
+  # Both LP64 stat buffers carry the same field widths and ordering as the
+  # matching kernel layout. x86-64 Rustix reads the timestamp words as signed.
+  # The signed and unsigned eight-byte words have identical layout.
+  layout() {
+    sed -E 's/^[[:space:]]*pub(\(crate\))? //; s/(ffi::|crate::ctypes::)//g; s/__kernel_(u?long)_t/c_\1/g; s/Padding<([^>]+)>/\1/; s/usize\]/]/; s/(st_[acm]time:) c_u?long/\1 i64bits/'
+  }
+  for pair in 'aarch64 669,688' 'x86_64 644,661'; do
+    read -r arch lines <<< "$pair"
+    block_fields=$(sed -n "$lines"p backend/linux_raw/fs/types.rs | layout)
+    kernel_fields=$(sed -n '/^pub struct stat {$/,/^}$/p' "${vendor}/linux-raw-sys-0.12.1/src/$arch/general.rs" | sed '1d;$d' | layout)
+    test "$block_fields" = "$kernel_fields"
+  done
+
+  stat_buffer() {
+    sed -e 's/MaybeUninit::<Stat>::uninit()/None/' \
+      -e 's/ret(syscall!(__NR_newfstatat, dirfd, path, \&mut result, flags))/rustix_unit(io.newfstatat(opcode, dir, path, \&mut result, flags))/' \
+      -e 's/ret(syscall!(__NR_fstat, fd, \&mut result))/rustix_unit(io.fstat(opcode, fd, \&mut result))/' \
+      -e 's/result.assume_init()/result.unwrap()/'
+  }
+  block '662,664p' backend/linux_raw/fs/syscalls.rs | stat_buffer > "$out/linux-statat.rs"
+  { echo '{'; sed -n '537,538p;543p' backend/linux_raw/fs/syscalls.rs; echo '}'; } | stat_buffer > "$out/linux-fstat.rs"
+  sed -n '361s/path.into_with_c_str(|path| backend::fs::syscalls::statat(dirfd.as_fd(), path, flags))/linux_statat(io, abi, dir, path, flags)/p' fs/at.rs > "$out/rustix-statat.rs"
+  sed -n '157s/backend::fs::syscalls::fstat(fd.as_fd())/linux_fstat(io, abi, file.descriptor)/p' fs/fd.rs > "$out/rustix-fstat.rs"
+  sed -n '255s/path.into_with_c_str(|path| backend::fs::syscalls::unlinkat(dirfd.as_fd(), path, flags))/linux_unlinkat(io, abi, dir, path, flags)/p' fs/at.rs > "$out/rustix-unlink.rs"
+  sed -n '1220s/unsafe { ret(syscall_readonly!(__NR_unlinkat, dirfd, path, flags)) }/rustix_unit(io.unlinkat(opcode, dir, path, flags))/p' backend/linux_raw/fs/syscalls.rs > "$out/linux-unlink.rs"
+  {
+    echo '{'
+    sed -n '363s/linux_raw_sys::general::S_IFMT/kind/p' backend/linux_raw/fs/types.rs
+    sed -n '364s/linux_raw_sys::general::S_IFREG => Self::RegularFile/regular => true/p' backend/linux_raw/fs/types.rs |
+      sed 's/^ *regular =>/            n if n == regular =>/'
+    echo '_ => false, } }'
+  } > "$out/regular-mode.rs"
+
+  identity=${src}/src/file_identity.rs
+  {
+    echo '{'
+    awk '/^    fn from_stat[(]/,/^    }/' "$identity" | sed '1d;$d' | sed \
+      -e '/use rustix::fs::FileType;/d;s/Self {/Entry {/' \
+      -e 's/info.st_dev/info.dev/;s/info.st_ino/info.ino/;s/info.st_size/info.size/;s/info.st_nlink/info.links/' \
+      -e 's/info.st_mtime as i64/info.modified.0/;s/info.st_mtime_nsec as i64/#[verifier::truncate] (info.modified.1 as i64)/' \
+      -e 's/info.st_ctime as i64/info.changed.0/;s/info.st_ctime_nsec as i64/#[verifier::truncate] (info.changed.1 as i64)/' \
+      -e 's/FileType::from_raw_mode(info.st_mode) == FileType::RegularFile/regular_mode(info.mode)/'
+    echo '}'
+  } > "$out/entry-fields.rs"
+  awk '/^    pub[(]crate[)] fn at[(]/,/^    }/' "$identity" | sed -n 's/statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)/entry_result(statat(io, abi, cwd, path, nofollow))/p' > "$out/entry-at.rs"
+  awk '/^    pub[(]crate[)] fn from_file[(]/,/^    }/' "$identity" | sed -n 's/rustix::fs::fstat(file)/entry_result(fstat(io, abi, file))/p' > "$out/entry-file.rs"
+  grep -Fxq '            .map(Self::from_stat)' "$identity"
+  grep -Fxq '            .map_err(Into::into)' "$identity"
+
+  files=${src}/src/files.rs
+  fragment() {
+    awk -v start="$1" '$0 ~ start,$0 ~ (start ~ /^\^    / ? "^    }" : "^}")' "$2" | sed '1d;$d'
+  }
+  {
+    echo '{'
+    fragment '^fn output_metadata[(]' "$files" | sed \
+      -e 's/Entry::at(path)/entry_at(io, abi, path)/' \
+      -e 's/error.kind() == io::ErrorKind::NotFound/not_found(error)/'
+    echo '}'
+  } > "$out/output-metadata.rs"
+  awk '/^impl<C:.* direct::Output<PathBuf/,/^}/' "$files" > "$TMPDIR/direct-output"
+  fragment '^    fn lookup[(]' "$TMPDIR/direct-output" | sed 's/output_metadata(path)/output_metadata(io, abi, path)/' > "$out/direct-lookup.rs"
+  {
+    echo '{'
+    fragment '^    fn open[(]' "$TMPDIR/direct-output" | sed \
+      -e 's/open_nonblocking(path, /open_nonblocking(io, abi, path, /;s/OFlags::RDWR/rdwr/;s/OFlags::NOFOLLOW/nofollow/;s/OFlags::NOCTTY/noctty/' \
+      -e 's/let file = \(.*\))?;/let file = match \1) { Ok(file) => file, Err(error) => return Err(error) }; proof_decl! { let ghost after_open = io.history(); }/' \
+      -e 's/let entry = Entry::from_file(\&file)?;/let entry = match entry_from_file(io, abi, \&file) { Ok(entry) => entry, Err(error) => { proof_decl! { let ghost inspected = io.history(); } let fd = file.descriptor; drop_file(io, abi, file); proof! { assert(io.history().drop_last() =~= inspected); assert(inspected.drop_last() =~= after_open); assert(finished(direct_open(abi,path@),start,after_open,Reply::Opened(fd))); assert(opened(abi,path@,start,io.history(),Err(error))); } return Err(error); } };/' \
+      -e 's/^        Ok((file, entry))/        proof! { assert(io.history().drop_last() =~= after_open); } Ok((file, entry))/'
+    echo '}'
+  } > "$out/direct-open.rs"
+  fragment '^    fn unlink[(]' "$TMPDIR/direct-output" | sed \
+    -e 's/rustix::fs::unlinkat(rustix::fs::CWD, path, rustix::fs::AtFlags::empty())/unlinkat(io, abi, cwd, path, 0)/' \
+    -e '/\.map_err(Into::into)/d' > "$out/direct-unlink.rs"
 
   output=${src}/src/output.rs
   awk '/^    fn parent\(&mut self, directory:/,/^    }/' "$output" | sed '1d;$d' | sed \

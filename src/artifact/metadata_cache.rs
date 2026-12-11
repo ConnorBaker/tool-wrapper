@@ -13,7 +13,7 @@ pub(crate) mod history;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../../proof/once/index.rs"]
-mod once;
+pub(crate) mod once;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const SLOTS: usize = 5;

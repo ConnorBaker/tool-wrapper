@@ -143,6 +143,7 @@ let
   nativeArtifactMutation = pkgs.callPackage ./artifact-mutation.nix { inherit vendor; };
   archiveApi = pkgs.callPackage ./archive-api.nix { };
   archiveMetadata = pkgs.callPackage ./archive-metadata.nix { inherit vendor; };
+  nativeElfEditor = pkgs.callPackage ./elf-editor.nix { };
   nativeArtifactRead = pkgs.callPackage ./artifact-read.nix { inherit vendor; };
   unixFileExt = pkgs.callPackage ./exact-read.nix { };
   responseStream = pkgs.callPackage ./response-stream.nix { };
@@ -309,7 +310,7 @@ in
     LIBRARY_ENTRY=${libraryEntry} REPORT_CLI=${reportCli} PUBLIC_PRODUCER=${publicProducer} STATIC_EXIT=${staticExit} NATIVE_DIAGNOSTIC=${nativeDiagnostic} PUBLIC_EXEC=${publicExec} \
       NATIVE_PIPES=${nativePipes} NATIVE_GROUP=${nativeGroup} NATIVE_SIGNALS=${nativeSignals} \
       NATIVE_ARCHIVE_API=${archiveApi} \
-      NATIVE_ARCHIVE_METADATA=${archiveMetadata} OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} NATIVE_ARTIFACT_MUTATION=${nativeArtifactMutation} NATIVE_ARTIFACT_READ=${nativeArtifactRead} RUST_UNIX_FILE_EXT=${unixFileExt} NATIVE_STORE_SCAN=${nativeStoreScan} \
+      NATIVE_ARCHIVE_METADATA=${archiveMetadata} OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} NATIVE_ELF_EDITOR=${nativeElfEditor} NATIVE_ARTIFACT_MUTATION=${nativeArtifactMutation} NATIVE_ARTIFACT_READ=${nativeArtifactRead} RUST_UNIX_FILE_EXT=${unixFileExt} NATIVE_STORE_SCAN=${nativeStoreScan} \
       PUBLIC_FILES=${publicFiles} PUBLIC_VALUES=${publicValues} RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUST_PRE_EXEC=${preExec} RUSTIX_FORWARD=${nativeForward} RUSTIX_WAIT=${nativeWait} \
       NATIVE_STOP=${nativeStop} NATIVE_DELIVERY=${nativeDelivery} MUSL_STARTUP=${muslStartup} NATIVE_INVOCATION=${nativeInvocation} \
       RUST_SCRATCH=${scratchLease} RUST_RESPONSE_STREAM=${responseStream} RUST_RESPONSE_OPEN=${responseOpen} RUST_RESPONSE_STAGE=${responseStage} RUST_RESPONSE_WALKER=${responseWalker} NATIVE_RESERVATION=${nativeReservation} NATIVE_COMMIT=${nativeCommit} PUBLIC_PUBLICATION=${publicPublication} VERUS_USE_RUSTUP=0 \

@@ -146,8 +146,38 @@ pub(super) fn sigemptyset(libc: Libc, mask: &mut Mask) {
     proof! { mask.empty(); }
 }
 
+verus! {
+    pub(super) open spec fn admitted(libc: Libc, number: i32) -> bool {
+        1 <= number <= 64 && number != 32 && number != 33 && (libc is Gnu || number != 34)
+    }
+
+    fn musl_reserved(number: i32) -> (r: bool)
+        requires 1 <= number < 127,
+        ensures r == (32 <= number <= 34),
+    {
+        let offset = #[verifier::truncate] ((number - 32) as u32);
+        assert((offset < 3) == (32 <= number <= 34)) by (bit_vector)
+            requires 1 <= number < 127, offset == (#[verifier::truncate] ((number - 32) as u32));
+        offset < 3
+    }
+
+    pub(super) fn add_if_admitted(libc: Libc, mask: &mut Mask, number: i32) -> (r: bool)
+        requires 1 <= number < 127,
+        ensures r == admitted(libc,number), final(mask).members() == if r {
+            old(mask).members().insert(number)
+        } else { old(mask).members() },
+    {
+        match libc {
+            Libc::Gnu => { include!(concat!(env!("NATIVE_DELIVERY"), "/gnu-admit.rs")); },
+            Libc::Musl => { include!(concat!(env!("NATIVE_DELIVERY"), "/musl-admit.rs")); },
+        }
+        sigaddset(libc,mask,number);
+        true
+    }
+}
+
 #[verus_spec(
-    requires 1 <= number < 32,
+    requires admitted(libc,number),
     ensures final(mask).word == old(mask).word | (1u64 << ((number - 1) as u32)),
         final(mask).members() == old(mask).members().insert(number),
 )]
@@ -215,100 +245,6 @@ fn check_errno<I: Receiver>(io: &mut I, result: i32) -> Result<(), i32> {
 )]
 fn receive_signal<I: Receiver>(io: &mut I, watched_set: &Mask) -> Receipt {
     include!(concat!(env!("NATIVE_DELIVERY"), "/receive.rs"))
-}
-
-use crate::child::WaitStatus;
-use crate::completion::{self, ExitIo, ExitPhase};
-
-verus! {
-    enum ExitAttempt {
-        Reset(i32, usize),
-        Empty,
-        Add(i32, bool),
-        Mask(i32, Ghost<ISet<i32>>, bool),
-        Raise(i32),
-    }
-
-    trait ExitKernel {
-        spec fn calls(&self) -> Seq<ExitAttempt>;
-
-        fn reset(&mut self, signal: i32, handler: usize)
-            ensures final(self).calls() == old(self).calls().push(ExitAttempt::Reset(signal, handler));
-
-        fn empty(&mut self, mask: &mut Mask)
-            ensures final(mask).members() == ISet::<i32>::empty(),
-                final(self).calls() == old(self).calls().push(ExitAttempt::Empty);
-
-        fn add(&mut self, mask: &mut Mask, signal: i32) -> (accepted: bool)
-            ensures final(mask).members() == if accepted {
-                    old(mask).members().insert(signal)
-                } else { old(mask).members() },
-                final(self).calls() == old(self).calls().push(ExitAttempt::Add(signal, accepted));
-
-        fn mask(&mut self, operation: i32, set: &Mask, old_is_null: bool)
-            ensures final(self).calls() == old(self).calls().push(
-                ExitAttempt::Mask(operation,Ghost(set.members()),old_is_null));
-
-        fn raise(&mut self, signal: i32)
-            ensures final(self).calls() == old(self).calls().push(ExitAttempt::Raise(signal));
-    }
-
-    struct Exit<K> {
-        native: K,
-        stage: Ghost<ExitPhase>,
-    }
-}
-
-verus! {
-    impl<K: ExitKernel> ExitIo for Exit<K> {
-        closed spec fn phase(&self) -> ExitPhase {
-            self.stage@
-        }
-
-        fn reset(&mut self, signal: i32) {
-            proof_decl! { let ghost before = self.native.calls(); }
-            include!(concat!(env!("NATIVE_DELIVERY"), "/exit-reset.rs"));
-            proof! { assert(self.native.calls() == before.push(ExitAttempt::Reset(signal,0))); }
-            self.stage = Ghost(ExitPhase::Reset(signal));
-        }
-
-        fn unblock(&mut self, signal: i32) {
-            proof_decl! { let ghost before = self.native.calls(); }
-            include!(concat!(env!("NATIVE_DELIVERY"), "/exit-unblock.rs"));
-            proof! {
-                let calls = self.native.calls();
-                let i = before.len() as int;
-                assert(calls.len() == before.len() + 3);
-                assert(calls[i] == ExitAttempt::Empty);
-                assert(calls[i+1] matches ExitAttempt::Add(n,accepted) && n == signal);
-                let accepted = calls[i+1]->Add_1;
-                assert(calls[i+2] matches ExitAttempt::Mask(how,set,old_is_null)
-                    && how == 1 && old_is_null
-                    && set@ =~= if accepted { ISet::empty().insert(signal) } else { ISet::<i32>::empty() });
-            }
-            self.stage = Ghost(ExitPhase::Unblocked(signal));
-        }
-
-        fn raise(&mut self, signal: i32) {
-            proof_decl! { let ghost before = self.native.calls(); }
-            include!(concat!(env!("NATIVE_DELIVERY"), "/exit-raise.rs"));
-            proof! { assert(self.native.calls() == before.push(ExitAttempt::Raise(signal))); }
-            self.stage = Ghost(ExitPhase::Raised(signal));
-        }
-    }
-}
-
-#[verus_spec(r =>
-    requires old(io).phase() is Ready,
-    ensures final(io).phase() == completion::exit_phase(status),
-        r == completion::returning_code(status), 0 <= r <= 255,
-)]
-fn exit_status<K: ExitKernel>(io: &mut Exit<K>, status: WaitStatus) -> i32 {
-    proof! {
-        let low = status.0 as u8;
-        assert((low & 127u8) <= 127u8) by (bit_vector);
-    }
-    include!(concat!(env!("NATIVE_DELIVERY"), "/exit.rs"))
 }
 
 use crate::inheritance::HookTarget;

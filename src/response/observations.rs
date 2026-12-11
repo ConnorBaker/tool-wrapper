@@ -1,6 +1,6 @@
-//! Project a completed history of native replies into the recursive denotation.
+//! Record one chronological reply for each observation of the recursive traversal.
 
-use super::{bounds::IncludeField, load, model::*, paths};
+use super::{bounds::IncludeField, load, model::*};
 use crate::staged::OpenFile;
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -234,94 +234,5 @@ pub(super) open spec fn child_input(log:History,at:Address) -> Option<load::Inpu
     match lookup(log,(at,Site::Read)) { Some(Reply::Read(_,_,input)) => input, _ => None }
 }
 
-pub(super) open spec fn reply_group(log:History,at:Address,i:int) -> Option<Group> {
-    match lookup(log,(at,Site::Group(i))) {
-        Some(Reply::Group(_,_,Some((end,prefix,shape)))) => {
-            let role = match shape {
-                Shape::Word => match lookup(log,(at,Site::Word(i))) {
-                    Some(Reply::Word(_,_,word)) => Some(Role::Word(word)),
-                    _ => None,
-                },
-                Shape::Fields(input,separator) => Some(Role::Files(paths::List {
-                    input, separator,
-                    field: |cursor| match lookup(log,(at,Site::Field(i,cursor))) {
-                        Some(Reply::Field(_,_,_,r)) => r, _ => Ok(None),
-                    },
-                    encode: |start, path| match lookup(log,(at,Site::Encode(i,start))) {
-                        Some(Reply::Encode(_,_,_,spelling,r)) if spelling == path => r, _ => None,
-                    },
-                })),
-            };
-            match role { Some(role) => Some(Group { end, prefix, role }), None => None }
-        },
-        _ => None,
-    }
-}
-
-// These are grammar laws on byte values. They never supply future callback or I/O replies.
-pub(super) struct Grammar {
-    pub base: spec_fn(Seq<u8>) -> Option<Seq<u8>>,
-    pub encodes: spec_fn(Address,Words,Seq<u8>) -> bool,
-    pub ordinary: spec_fn(Address,Seq<u8>) -> bool,
-}
-
-pub(super) open spec fn plan(log:History,root:Address,argv:Words,replay:bool,g:Grammar) -> Plan {
-    Plan { address: root, replay, sources: |at:Address| {
-        let input = child_input(log,at);
-        Source {
-            input,
-            argv: if at == root { argv } else { match input { Some(data) => data.prepared, None => Seq::empty() } },
-            base: match input { Some(data) => (g.base)(data.source), None => None },
-            image: match lookup(log,(at,Site::Stage)) {
-                Some(Reply::Stage(r)) => r.image,
-                _ => Image { path: Seq::empty(), slot: 0, description: 0, bytes: Seq::empty(), words: Seq::empty() },
-            },
-            encodes: |words,bytes| (g.encodes)(at,words,bytes),
-            ordinary: |word| (g.ordinary)(at,word),
-            group: |i| reply_group(log,at,i),
-        }
-    } }
-}
-
-pub(super) proof fn encoded_reply(log:History,group:int,field:int,at:Address,i:int,start:int,path:Seq<u8>,
-    input:Seq<u8>,sep:Option<u8>,end:int,prefix:Seq<u8>,expected:Option<Seq<u8>>)
-    requires keys(log).no_duplicates(), 0 <= group < log.len(), 0 <= field < log.len(),
-        log[group] == Reply::Group(at,i,Some((end,prefix,Shape::Fields(input,sep)))),
-        log[field] == Reply::Encode(at,i,start,path,expected),
-    ensures reply_group(log,at,i) matches Some(g) && g.role matches Role::Files(list)
-        && list.describes(input,sep) && (list.encode)(start,path) == expected
-        && forall|other:Seq<u8>| other != path ==> #[trigger] (list.encode)(start,other) is None,
-{
-    lookup_observed(log,group);
-    lookup_observed(log,field);
-}
-
-pub(super) proof fn loaded_frame(log:History,source:int,root:Address,argv:Words,replay:bool,grammar:Grammar)
-    requires keys(log).no_duplicates(), 0 <= source < log.len(),
-        log[source] matches Reply::Read(at,_,Some(_)) && at != root,
-    ensures {
-        let at = log[source]->Read_0;
-        let input = log[source]->Read_2->Some_0;
-        let p = plan(log,root,argv,replay,grammar);
-        let frame = (p.sources)(at);
-        &&& frame.input == Some(input)
-        &&& frame.argv == input.prepared
-        &&& frame.base == (grammar.base)(input.source)
-    },
-{
-    lookup_observed(log,source);
-}
-
-pub(super) proof fn registered_image(log:History,index:int,root:Address,argv:Words,replay:bool,grammar:Grammar)
-    requires keys(log).no_duplicates(), 0 <= index < log.len(), log[index] is Stage,
-    ensures {
-        let registration = log[index]->Stage_0;
-        let root_plan = plan(log,root,argv,replay,grammar);
-        let child = Plan { address: registration.address, ..root_plan };
-        child.registration(registration.depth) == registration
-    },
-{
-    lookup_observed(log,index);
-}
 
 }

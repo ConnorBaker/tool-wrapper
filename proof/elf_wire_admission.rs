@@ -1,7 +1,7 @@
 //! Refine the version and table driver from the pinned ELF64 header read.
 
 use crate::{
-    elf::{self as editor, Tables},
+    elf::{self as editor, Fault, Plan, Tables},
     elf_exact_read as exact,
     elf_typed_reads::Positioned,
     elf_wire_rows::{WireRow, read_value, wire_value},
@@ -12,18 +12,54 @@ use crate::{
         self as cache, CacheState, Slice, Slot,
         history::{self, ReadFailure},
     },
+    native_artifact::{self as artifact, Artifact, Backing, FileArtifact, Kernel},
     sections,
+    staged::{OpenFile, same_descriptor},
     table_driver::{
-        self, Declared, ElfHeaderVersion, Identified, Rejection, Request, Source, Start, Terminal,
-        Trace,
+        self, Declared, ElfHeaderVersion, Identified, PolicyVisit, Rejection, Request, Source,
+        Start, TableValues, Terminal, Trace,
     },
 };
+use editor::Source as _;
+use exact::{Reader as _, pread::Scoped};
+use sections::{Edits as _, Payload, Visit};
+use std::marker::PhantomData;
+
 use vstd::prelude::*;
+
+macro_rules! native {
+    ($name:literal) => {
+        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/", $name, ".rs"))
+    };
+}
+
+macro_rules! identification {
+    ($get:ident, $bytes:expr) => {
+        Ident {
+            magic: $get!($bytes, 0, u32),
+            class: $get!($bytes, 4, u8),
+            data: $get!($bytes, 5, u8),
+            version: $get!($bytes, 6, u8),
+        }
+    };
+}
+
+macro_rules! version_fields {
+    ($get:ident, $bytes:expr) => {
+        ElfHeaderVersion {
+            file_type: $get!($bytes, 16, u16),
+            machine: $get!($bytes, 18, u16),
+            os_abi: $get!($bytes, 7, u8),
+            abi_version: $get!($bytes, 8, u8),
+            version: $get!($bytes, 20, u32),
+        }
+    };
+}
 
 // The fixed wire layout supplies both the denotation and the instrumented
 // view consumed by the pinned object's header identifiers and table methods.
 macro_rules! candidate_fields {
-    ($get:ident, $bytes:expr, $data:expr, $size:expr) => {{
+    ($get:ident, $bytes:expr, $data:expr, $size:expr, $version:expr) => {{
         let header = Header {
             e_phoff: $get!($bytes, 32, u64),
             e_shoff: $get!($bytes, 40, u64),
@@ -34,12 +70,7 @@ macro_rules! candidate_fields {
             e_shstrndx: $get!($bytes, 62, u16),
         };
         Candidate {
-            ident: Ident {
-                magic: $get!($bytes, 0, u32),
-                class: $get!($bytes, 4, u8),
-                data: $get!($bytes, 5, u8),
-                version: $get!($bytes, 6, u8),
-            },
+            ident: identification!($get, $bytes),
             observed: Identified {
                 source: WireTables {
                     header,
@@ -52,13 +83,7 @@ macro_rules! candidate_fields {
                     direct_sections: header.e_shnum,
                     program_offset: header.e_phoff,
                 },
-                version: ElfHeaderVersion {
-                    file_type: $get!($bytes, 16, u16),
-                    machine: $get!($bytes, 18, u16),
-                    os_abi: $get!($bytes, 7, u8),
-                    abi_version: $get!($bytes, 8, u8),
-                    version: $get!($bytes, 20, u32),
-                },
+                version: $version,
             },
         }
     }};
@@ -118,7 +143,7 @@ impl<R> Candidate<R> {
 
 spec fn candidate<R: wire::ImageData>(data: R) -> Candidate<R> {
     let raw = data.image().take(64);
-    candidate_fields!(wire_value, raw, data, data.size())
+    candidate_fields!(wire_value, raw, data, data.size(), header_fields(raw))
 }
 
 spec fn object_identified(ident: Ident) -> bool {
@@ -130,7 +155,7 @@ spec fn supported(ident: Ident) -> bool {
     object_identified(ident) && ident.data == 1
 }
 
-trait Image<'a>: wire::Views<'a> {
+trait Image<'a>: Slices<'a> {
     spec fn accepts(self, fields: ElfHeaderVersion) -> bool;
 
     fn length(self) -> (r: u64) ensures r == self.size();
@@ -144,22 +169,29 @@ trait Image<'a>: wire::Views<'a> {
             final(visit)@ == Some(table_driver::PolicyVisit { fields, accepted:r, before:before@ });
 }
 
-trait AdmissionImage<'a>: Image<'a> + Slices<'a> {}
-impl<'a, R: Image<'a> + Slices<'a>> AdmissionImage<'a> for R {}
+spec fn header_fields(bytes:Seq<u8>) -> ElfHeaderVersion {
+    version_fields!(wire_value, bytes)
+}
+
+fn observed_version(bytes: &[u8]) -> (r: ElfHeaderVersion)
+    requires bytes.len() == 64,
+    ensures r == header_fields(bytes@),
+{ native!("version_fields") }
 
 // Interpret only the fields of the POD view modeled by the locked accessors.
 fn observed_header<'a, R: Image<'a>>(data: R, bytes: &[u8], size: u64) -> (r: Candidate<R>)
     requires bytes@ == data.image().take(64), bytes.len() == 64, size == data.size(),
     ensures r == candidate(data),
 {
-    candidate_fields!(read_value, bytes, data, size)
+    let version = observed_version(bytes);
+    candidate_fields!(read_value, bytes, data, size, version)
 }
 
 struct Initial<R> { data: R }
 
 impl<R> Initial<R> {
     fn read_header_at<'a>(&self, at: u64, state: &mut R::State) -> (r: Result<Candidate<R>, Error>)
-        where R: AdmissionImage<'a>
+        where R: Image<'a>
         requires at == 0, self.data.size() >= 64, self.data.ready(old(state)),
             old(state).terminal() is None,
         ensures self.data.ready(final(state)),
@@ -178,7 +210,7 @@ spec fn header_reply<T>(expected: Result<T, Error>, actual: Result<T, Error>, te
     table_driver::refines((expected,seq![(0u64,64u64)]),actual,seq![(0u64,64u64)],terminal,|e| wire::read_failure(e))
 }
 
-fn parse<'a, R: AdmissionImage<'a>>(data: &Initial<R>, state: &mut R::State) -> (r: Result<Candidate<R>, Error>)
+fn parse<'a, R: Image<'a>>(data: &Initial<R>, state: &mut R::State) -> (r: Result<Candidate<R>, Error>)
     requires data.data.size() >= 64, data.data.ready(old(state)),
         old(state).terminal() is None,
     ensures data.data.ready(final(state)),
@@ -195,7 +227,7 @@ fn identify_error(error: Error) -> (r: Error)
     match error { Error::Io(_) => error, _ => Error::Identification }
 }
 
-impl<'a, R: AdmissionImage<'a>> Start<'a> for Initial<R> {
+impl<'a, R: Image<'a>> Start<'a> for Initial<R> {
     type Error = Error;
     type Observed = WireTables<R>;
 
@@ -256,20 +288,28 @@ impl<D, A> Trace for FileState<D, A> {
     }
 }
 
-struct FileImage<'a, C, R, D, A> {
-    slots: &'a [C],
-    source: R,
-    origin: Ghost<(D, A)>,
+trait Versions: Copy {
+    spec fn accepts(self, fields: ElfHeaderVersion) -> bool;
+    fn call(self, fields: ElfHeaderVersion) -> (r: bool)
+        ensures r == self.accepts(fields);
 }
 
-impl<C, R: Copy, D, A> Copy for FileImage<'_, C, R, D, A> {}
-impl<C, R: Copy, D, A> Clone for FileImage<'_, C, R, D, A> {
+struct FileImage<'a, C, V, D, A, P> {
+    slots: &'a [C],
+    size: u64,
+    origin: Ghost<(D, A)>,
+    policy: P,
+    views: PhantomData<V>,
+}
+
+impl<C,V,D,A,P:Copy> Copy for FileImage<'_,C,V,D,A,P> {}
+impl<C,V,D,A,P:Copy> Clone for FileImage<'_,C,V,D,A,P> {
     fn clone(&self) -> Self { *self }
 }
 
-impl<C, R: wire::ImageData, D, A> wire::ImageData for FileImage<'_, C, R, D, A> {
-    closed spec fn image(self) -> Seq<u8> { self.source.image() }
-    closed spec fn size(self) -> u64 { self.source.size() }
+impl<C,V,D:exact::Reader,A,P:Copy> wire::ImageData for FileImage<'_,C,V,D,A,P> {
+    closed spec fn image(self) -> Seq<u8> { self.origin@.0.image() }
+    closed spec fn size(self) -> u64 { self.size }
 }
 
 // Compose the effects of successful loads and the optional last failure.
@@ -290,7 +330,7 @@ spec fn loaded<D: exact::Reader, A: exact::Allocator>(
     }
 }
 
-impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Placement>> Slices<'a> for FileImage<'a,C,R,D,A> {
+impl<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Placement>,P:Versions> Slices<'a> for FileImage<'a,C,V,D,A,P> {
     type State = FileState<D,A>;
 
     closed spec fn ready(self, state: &Self::State) -> bool {
@@ -298,6 +338,8 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Pla
         let loads = history::load_requests(cache.keys(),state.terminal());
         &&& self.size() == self.image().len()
         &&& self.image() == state.io.0.image()
+        &&& state.io.0.descriptor_frame() == self.origin@.0.descriptor_frame()
+        &&& state.io.0.descriptor() == self.origin@.0.descriptor()
         &&& exact::compatible(state.io.0,state.io.1)
         &&& state.io.0.permitted_calls() == self.origin@.0.permitted_calls()
         &&& state.io.1.permitted_reservations() == self.origin@.1.permitted_reservations()
@@ -327,9 +369,7 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Pla
             ensures exact::exact_effect(*old(io),*final(io),(p,count),r),
         { exact::read_file(&mut io.0,&mut io.1,p,count) };
         let mut pending = None;
-        let reply = cache::bytes_at(
-            self.length(),at,n,self.slots,&mut pending,&mut state.io,load,&mut state.cache,
-        );
+        let reply = native!("cache_load");
         let ghost calls = before.calls@.push((at,n));
         let ghost next_kept = state.cache@@.keys();
         state.calls = Ghost(calls);
@@ -371,30 +411,31 @@ impl<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Pla
     }
 }
 
-impl<'a,C,R: Image<'a>,D,A> wire::Views<'a> for FileImage<'a,C,R,D,A> {
-    open spec fn rows(bytes: Seq<u8>, count: usize) -> Seq<WireRow> { R::rows(bytes,count) }
-    proof fn rows_at(bytes: Seq<u8>, count: usize) { R::rows_at(bytes,count); }
-    open spec fn byte_pointer(bytes: Slice<'a>) -> *const u8 { R::byte_pointer(bytes) }
-    fn byte_base(bytes: Slice<'a>) -> *const u8 { R::byte_base(bytes) }
+impl<'a,C,V:Views<'a>,D:exact::Reader,A,P:Copy> wire::Views<'a> for FileImage<'a,C,V,D,A,P> {
+    open spec fn rows(bytes: Seq<u8>, count: usize) -> Seq<WireRow> { V::rows(bytes,count) }
+    proof fn rows_at(bytes: Seq<u8>, count: usize) { V::rows_at(bytes,count); }
+    open spec fn byte_pointer(bytes: Slice<'a>) -> *const u8 { V::byte_pointer(bytes) }
+    fn byte_base(bytes: Slice<'a>) -> *const u8 { V::byte_base(bytes) }
     fn borrow_prefix<const WIDTH:usize,const ALIGN:usize>(
         bytes: Slice<'a>,ptr: *const [u8;WIDTH],count:usize,
-    ) -> crate::elf_typed_reads::Borrow<'a,WIDTH> { R::borrow_prefix::<WIDTH,ALIGN>(bytes,ptr,count) }
-    fn cast_rows(table: crate::elf_typed_reads::Borrow<'a,64>) -> &'a [WireRow] { R::cast_rows(table) }
+    ) -> crate::elf_typed_reads::Borrow<'a,WIDTH> { V::borrow_prefix::<WIDTH,ALIGN>(bytes,ptr,count) }
+    fn cast_rows(table: crate::elf_typed_reads::Borrow<'a,64>) -> &'a [WireRow] { V::cast_rows(table) }
 }
 
-impl<'a,C,R: Image<'a>,D,A> Image<'a> for FileImage<'a,C,R,D,A> {
-    closed spec fn accepts(self, fields: ElfHeaderVersion) -> bool { self.source.accepts(fields) }
-    fn length(self) -> u64 { self.source.length() }
+impl<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement=C::Placement>,P:Versions> Image<'a> for FileImage<'a,C,V,D,A,P> {
+    closed spec fn accepts(self, fields: ElfHeaderVersion) -> bool { self.policy.accepts(fields) }
+    fn length(self) -> u64 { self.size }
     fn policy(self, fields: ElfHeaderVersion, before:Ghost<Seq<Request>>,
-        visit:&mut Ghost<Option<table_driver::PolicyVisit>>) -> bool {
-        self.source.policy(fields,before,visit)
+        visit:&mut Ghost<Option<PolicyVisit>>) -> bool {
+        let accepted = native!("version_call");
+        *visit = Ghost(Some(PolicyVisit { fields,accepted,before:before@ }));
+        accepted
     }
 }
 
-
 // Full storage cannot reject one of the five windows in the admission prefix.
-proof fn no_exhaustion<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Placement>>(
-    source: &WireTables<FileImage<'a,C,R,D,A>>, state: &FileState<D,A>,
+proof fn no_exhaustion<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Placement>,P:Versions>(
+    source: &WireTables<FileImage<'a,C,V,D,A,P>>, state: &FileState<D,A>,
 )
     requires source.data.ready(state), wire::trace_law(source,state.calls(),state.terminal()),
     ensures !(state.terminal() matches Some((_,None))),
@@ -417,35 +458,31 @@ proof fn no_exhaustion<'a,C:Slot,R:Image<'a>,D:exact::Reader,A:exact::Allocator<
 }
 
 // Interpret the actual admitted tables before the editor starts its payload effects.
-fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator<Placement = C::Placement>,
-    E: sections::Edits<Error = Error>>(
-    data: FileImage<'a, C, R, D, A>, state: &mut FileState<D, A>, io: &mut E, name: &[u8],
-    visit: &mut Ghost<Option<table_driver::PolicyVisit>>,
-) -> (run: (Result<bool,Error>, Ghost<Result<Tables<'a,WireRow>,Error>>))
+fn admit_file<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Placement>,P:Versions>(
+    data: FileImage<'a,C,V,D,A,P>, state: &mut FileState<D, A>,
+    visit: &mut Ghost<Option<PolicyVisit>>,
+) -> (metadata: Result<Tables<'a,WireRow>,Error>)
     requires data.ready(old(state)), old(state).calls@ == Seq::empty(),
-        old(state).error@ is None, old(io).image() == data.image(),
-        old(io).visits().len() == 0, old(io).payload() is Ready, old(visit)@ is None,
-    ensures ({
-        let (result, metadata) = run;
-        let planned = editor::plan(old(io),name@,metadata@);
-        let candidate = candidate(data);
-        let h = candidate.observed;
-        let v = h.version.version;
-        &&& table_driver::refines(table_driver::admission(Initial { data }).0, table_driver::map_ok(metadata@,|t| table_driver::table_values(t)),
-            final(state).calls@, final(state).terminal(), |e| wire::read_failure(e))
-        &&& final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls@,final(state).terminal())
-        &&& data.ready(final(state)) && !(final(state).terminal() matches Some((_,None)))
-        &&& wire::trace_law(&h.source,final(state).calls(),final(state).terminal())
-        &&& history::load_requests(final(state).cache@@.keys(),final(state).terminal()).len() <= cache::SLOTS
-        &&& final(state).terminal() matches Some((key,_)) ==>
-            history::load_requests(final(state).cache@@.keys(),final(state).terminal()).last() == key
-        &&& metadata@ matches Ok(t) ==> data.size() >= 64 && supported(candidate.ident) &&
-            (v == 1 || v > 1 && data.accepts(h.version)) && wire::from_image(data.image(),h.source.header,data,t)
-        &&& sections::edited(old(io),final(io),planned,result)
-        &&& metadata@ matches Err(error) ==> result == Err(error) && *final(io) == *old(io)
-    }),
+        old(state).error@ is None, old(visit)@ is None,
+    ensures
+        table_driver::refines(table_driver::admission(Initial { data }).0,
+            table_driver::map_ok(metadata,|t| table_driver::table_values(t)),
+            final(state).calls@, final(state).terminal(), |e| wire::read_failure(e)),
+        final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls@,final(state).terminal()),
+        data.ready(final(state)), !(final(state).terminal() matches Some((_,None))),
+        wire::trace_law(&candidate(data).observed.source,final(state).calls(),final(state).terminal()),
+        history::load_requests(final(state).cache@@.keys(),final(state).terminal()).len() <= cache::SLOTS,
+        final(state).terminal() matches Some((key,_)) ==>
+            history::load_requests(final(state).cache@@.keys(),final(state).terminal()).last() == key,
+        metadata matches Ok(t) ==> ({
+            let h = candidate(data).observed;
+            let v = h.version.version;
+            &&& data.size() >= 64 && supported(candidate(data).ident)
+            &&& (v == 1 || v > 1 && data.accepts(h.version))
+            &&& wire::from_image(data.image(),h.source.header,data,t)
+        }),
 {
-    let tables = table_driver::admit(Initial { data },state,visit);
+    let tables = native!("admit");
     proof {
         let candidate = candidate(data);
         let h = candidate.observed;
@@ -460,10 +497,274 @@ fn edit_file<'a, C: Slot, R: Image<'a>, D: exact::Reader, A: exact::Allocator<Pl
         assert(wire::trace_law(&h.source,state.calls(),state.terminal()));
         no_exhaustion(&h.source,state);
     }
-    let ghost observed = tables;
-    let plan = editor::prepare(&*io,name,tables);
-    let result = sections::edit(io,plan);
-    (result,Ghost(observed))
+    tables
 }
+
+
+/// The callback may keep its own state. The wrapper supplies one mutable,
+/// fixed-length payload and observes its resulting bytes and approval.
+trait Update {
+    fn call(&mut self, bytes: &mut [u8]) -> (selected: bool)
+        ensures final(bytes).len() == old(bytes).len();
+}
+
+trait Reservations {
+    type Error;
+    spec fn budget<T>(&self) -> nat;
+    fn try_reserve<T>(&self, items:&mut Vec<T>, count:usize) -> (r:Result<(),Self::Error>)
+        requires count == 1,
+        ensures final(items)@ == old(items)@, (r is Ok) == (old(items).len() < self.budget::<T>());
+}
+
+struct MetadataRun<K:Kernel,A> {
+    before: (Scoped<K>,A),
+    after: (Scoped<K>,A),
+    retained: Seq<cache::Retained>,
+    requests: Seq<Request>,
+    terminal: Terminal,
+    version: Option<PolicyVisit>,
+    expected: table_driver::Observation<TableValues<WireRow>,Error>,
+    observed: Result<TableValues<WireRow>,Error>,
+    planned: Result<Seq<(u64,u64)>,Error>,
+}
+
+type Admission<K> = (K, K, Result<(),artifact::Error>);
+type Entry<K,A> = (Option<Admission<K>>, Option<MetadataRun<K,A>>);
+
+struct SectionEditor<'f,K:Kernel,A:exact::Allocator,F,B> {
+    output: Option<Artifact<'f,K,A>>,
+    update: F,
+    allocation: B,
+    entry: Ghost<Entry<K,A>>,
+    payload: Ghost<Payload<Error>>,
+    visits: Ghost<Seq<Visit>>,
+}
+
+impl<'f,K:Kernel,A:exact::Allocator,F,B> SectionEditor<'f,K,A,F,B> {
+    spec fn file_ready(&self) -> bool {
+        self.output matches Some(a) && a.ready() && a is File
+    }
+
+    spec fn current(&self) -> FileArtifact<K,A>
+        recommends self.file_ready(),
+    { self.output.unwrap()->File_0 }
+
+    fn check_edit_mode(&mut self) -> (r: Result<(),Error>)
+        requires old(self).file_ready(), old(self).entry@.0 is None,
+        ensures final(self).file_ready(),
+            final(self).output.unwrap().descriptor() == old(self).output.unwrap().descriptor(),
+            final(self).output.unwrap().image() == old(self).output.unwrap().image(),
+            final(self).output.unwrap().buffered() == old(self).output.unwrap().buffered(),
+            final(self).payload == old(self).payload, final(self).visits == old(self).visits,
+            final(self).current().file.allocator == old(self).current().file.allocator,
+            final(self).entry@.1 == old(self).entry@.1,
+            final(self).entry@.0 matches Some((before,after,raw))
+                && before == old(self).current().file.kernel
+                && after == final(self).current().file.kernel && artifact::flag_event(before,after,raw)
+                && r == (match raw { Ok(()) => Ok(()), Err(e) => Err(Error::Native(e)) }),
+    {
+        let ghost prior = self.current().file.kernel;
+        let raw = self.output.as_mut().unwrap().check_edit_mode();
+        self.entry = Ghost((Some((prior,self.current().file.kernel,raw)), self.entry@.1));
+        raw.map_err(native_error)
+    }
+}
+
+fn native_error(error: artifact::Error) -> (r: Error)
+    ensures r == Error::Native(error),
+{ Error::Native(error) }
+
+fn allocation_error<E>(_:E) -> (r: Error) ensures r == Error::Reserve
+{ Error::Reserve }
+
+impl<K:Kernel,A:exact::Allocator,F,B:Reservations> editor::Source for SectionEditor<'_,K,A,F,B> {
+    type Error = Error;
+    closed spec fn ready(&self) -> bool { self.file_ready() }
+    closed spec fn image(&self) -> Seq<u8> {
+        match self.output { Some(output) => output.image(), None => Seq::empty() }
+    }
+    closed spec fn diagnostic(fault:Fault) -> Error {
+        match fault { Fault::Malformed => Error::Malformed, Fault::Compressed => Error::CompressedSection }
+    }
+    closed spec fn allocation_error() -> Error { Error::Reserve }
+    closed spec fn budget<T>(&self) -> nat { self.allocation.budget::<T>() }
+
+    fn size(&self) -> u64 {
+        match &self.output {
+            Some(output) => native!("plan_size"),
+            None => 0,
+        }
+    }
+    fn error(&self, fault:Fault) -> Error { native!("plan_error") }
+    fn reserve<T>(&self, items:&mut Vec<T>) -> Result<(),Error> { native!("reserve") }
+}
+
+impl<K:Kernel,A:exact::Allocator,F:Update,B:Reservations> sections::Edits for SectionEditor<'_,K,A,F,B> {
+    type Entry = Entry<K,A>;
+    closed spec fn entry(&self) -> Self::Entry { self.entry@ }
+    closed spec fn descriptor(&self) -> Option<(u32,int,int,bool)> { self.output.unwrap().descriptor() }
+    closed spec fn buffered(&self) -> bool { self.output.unwrap().buffered() }
+    open spec fn payload_io_available(&self) -> bool { false }
+    closed spec fn payload(&self) -> Payload<Error> { self.payload@ }
+    closed spec fn visits(&self) -> Seq<Visit> { self.visits@ }
+
+    fn read(&mut self, offset:u64, size:u64) -> (r:Result<Vec<u8>,Error>) {
+        let r = native!("payload_read");
+        self.payload = Ghost(match &r {
+            Ok(data) => Payload::Read(offset,data@),
+            Err(e) => Payload::ReadFailed(offset,size,*e),
+        });
+        r
+    }
+
+    fn update(&mut self, bytes:&mut [u8]) -> (r:bool) {
+        let ghost prior = bytes@;
+        let r = native!("payload_update");
+        self.visits = Ghost(self.visits@.push(Visit {
+            offset: old(self).payload@->Read_0, before: prior, after: bytes@, selected:r,
+        }));
+        self.payload = Ghost(if r { Payload::AwaitingWrite } else { Payload::Ready });
+        r
+    }
+
+    fn write(&mut self, offset:u64, bytes:&[u8]) -> (r:Result<(),Error>) {
+        let r = native!("payload_write");
+        self.payload = Ghost(match r { Ok(()) => Payload::Ready, Err(e) => Payload::WriteFailed(e) });
+        r
+    }
+}
+
+
+spec fn version_visit<P:Versions>(image:Seq<u8>, policy:P, calls:Seq<Request>, terminal:Terminal) -> Option<PolicyVisit> {
+    let header = image.take(64);
+    let fields = header_fields(header);
+    if image.len() >= 64 && supported(identification!(wire_value,header)) && fields.version > 1 &&
+        !(calls.len() == 1 && terminal is Some) {
+        Some(PolicyVisit { fields, accepted:policy.accepts(fields), before:seq![(0u64,64u64)] })
+    } else { None }
+}
+
+spec fn metadata_run<K:Kernel,A:exact::Allocator>(run:MetadataRun<K,A>) -> bool {
+    &&& run.after.0.descriptor_frame() == run.before.0.descriptor_frame()
+    &&& run.after.0.image() == run.before.0.image()
+    &&& loaded(run.before,run.after,run.retained,run.terminal)
+    &&& table_driver::refines(run.expected,run.observed,run.requests,run.terminal,|e| wire::read_failure(e))
+    &&& !(run.terminal matches Some((_,None)))
+    &&& run.terminal matches Some((_,Some(e))) ==> run.planned == Err(Error::Io(e))
+    &&& run.observed matches Err(e) ==> run.planned == Err(e)
+    &&& history::load_requests(run.retained.map_values(|p:cache::Retained| cache::interval(p)),
+        run.terminal).len() <= cache::SLOTS
+}
+
+fn prepare_file<'cache,C:Slot<Placement=A::Placement>,V:Views<'cache>,K:Kernel,A:exact::Allocator,
+    F:Update,B:Reservations,P:Versions>(
+    io: &mut SectionEditor<'_,K,A,F,B>, name:&[u8], accept_additional_version: P,
+    slot_storage: &'cache [C], cache_state: Tracked<CacheState>,
+) -> (plan:Result<Plan,Error>)
+    requires old(io).file_ready(), old(io).entry@.1 is None,
+        slot_storage.len() == cache::SLOTS, cache::owns(slot_storage@,cache_state@@),
+        cache_state@@.image == old(io).image(), cache_state@@.blocks.len() == 0,
+    ensures
+        final(io).file_ready(), final(io).image() == old(io).image(),
+        final(io).descriptor() == old(io).descriptor(), final(io).buffered() == old(io).buffered(),
+        final(io).visits == old(io).visits, final(io).payload == old(io).payload,
+        final(io).entry@.0 == old(io).entry@.0,
+        final(io).entry@.1 matches Some(run) && metadata_run(run)
+            && run.before == (Scoped(old(io).current().file.kernel),old(io).current().file.allocator)
+            && run.after == (Scoped(final(io).current().file.kernel),final(io).current().file.allocator)
+            && run.version == version_visit(old(io).image(),accept_additional_version,run.requests,run.terminal)
+            && editor::meaning(plan) == run.planned,
+        plan matches Ok(p) ==> editor::fits(p@,old(io).image().len()) && editor::disjoint(p@),
+{
+    let artifact = io.output.take().unwrap();
+    let Artifact::File(FileArtifact { file:Backing {kernel,allocator,operations}, size }) = artifact else {
+        return Err(Error::Malformed);
+    };
+    let origin = Ghost((Scoped(kernel),allocator));
+    let mut state = FileState {
+        io: (Scoped(kernel),allocator), cache:cache_state, calls:Ghost(Seq::empty()), error:Ghost(None),
+    };
+    let data = FileImage::<C,V,Scoped<K>,A,P> {
+        slots:slot_storage, size, origin, policy:accept_additional_version, views:PhantomData,
+    };
+    proof {
+        kernel.live();
+        assert(exact::compatible(state.io.0,state.io.1));
+        assert(state.io == origin@);
+        assert(data.size() == data.image().len());
+        let kept = state.cache@@;
+        assert(kept.keys() =~= Seq::empty());
+        assert(kept.keys().to_set() =~= Set::empty());
+        assert(state.terminal() is None);
+        assert(history::retained(data.image().len(),state.calls@,false) =~= Seq::empty());
+        assert(loaded(origin@,state.io,kept.blocks,None));
+        assert(data.ready(&state));
+    }
+    let mut version = Ghost(None);
+    let tables = admit_file(data,&mut state,&mut version);
+    let ghost expected = table_driver::admission(Initial { data }).0;
+    let ghost observed = table_driver::map_ok(tables,|t| table_driver::table_values(t));
+    let ghost terminal = state.terminal();
+    let ghost endpoint = state.io;
+    let ghost blocks = state.cache@@.blocks;
+    let (Scoped(kernel), allocator) = state.io;
+    proof {
+        kernel.live();
+        assert(endpoint.0.image() == origin@.0.image());
+    }
+    io.output = Some(Artifact::File(FileArtifact { file:Backing { kernel,allocator,operations }, size }));
+    let plan = native!("prepare");
+    io.entry = Ghost((io.entry@.0,Some(MetadataRun {
+        before:origin@, after:endpoint, retained:blocks, requests:state.calls@, terminal,
+        version:version@, expected, observed, planned:editor::meaning(plan),
+    })));
+    plan
+}
+
+spec fn finished<K:Kernel,A:exact::Allocator,F:Update,B:Reservations,P:Versions>(
+    before:&SectionEditor<'_,K,A,F,B>, after:&SectionEditor<'_,K,A,F,B>, policy:P, r:Result<bool,Error>,
+) -> bool {
+    &&& after.file_ready() && after.descriptor() == before.descriptor()
+    &&& after.entry@.0 matches Some((open,checked,gate))
+        && open == before.current().file.kernel && artifact::flag_event(open,checked,gate)
+        && match gate {
+            Err(e) => r == Err(Error::Native(e)) && after.entry@.1 is None
+                && after.image() == before.image() && after.visits() == before.visits()
+                && after.current().file.kernel == checked,
+            Ok(()) => after.entry@.1 matches Some(run) && metadata_run(run)
+                && run.before.0.0 == checked && run.before.1 == before.current().file.allocator
+                && run.version == version_visit(before.image(),policy,run.requests,run.terminal)
+                && sections::edited(before,after,run.planned,r)
+                && (run.planned is Err ==> after.current().file.kernel == run.after.0.0 &&
+                    after.current().file.allocator == run.after.1),
+        }
+}
+
+fn edit_elf_sections_with_versions<C:Slot<Placement=A::Placement>,V:for<'a> Views<'a>,
+    K:Kernel,A:exact::Allocator,F:Update,B:Reservations,P:Versions>(
+    output:&mut SectionEditor<'_,K,A,F,B>, name:&[u8], accept_additional_version:P,
+) -> (r:Result<bool,Error>)
+    requires old(output).file_ready(), old(output).entry@ == (None,None),
+        old(output).visits().len() == 0, old(output).payload() is Ready,
+    ensures finished(old(output),final(output),accept_additional_version,r),
+{ native!("public") }
+
+
+#[derive(Clone, Copy)]
+struct RejectVersions;
+
+impl Versions for RejectVersions {
+    closed spec fn accepts(self, fields:ElfHeaderVersion) -> bool { false }
+    fn call(self, _version:ElfHeaderVersion) -> bool { native!("default_policy") }
+}
+
+fn edit_elf_sections<C:Slot<Placement=A::Placement>,V:for<'a> Views<'a>,
+    K:Kernel,A:exact::Allocator,F:Update,B:Reservations>(
+    output:&mut SectionEditor<'_,K,A,F,B>, name:&[u8],
+) -> (r:Result<bool,Error>)
+    requires old(output).file_ready(), old(output).entry@ == (None,None),
+        old(output).visits().len() == 0, old(output).payload() is Ready,
+    ensures finished(old(output),final(output),RejectVersions,r),
+{ native!("default_entry") }
 
 }

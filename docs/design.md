@@ -212,6 +212,18 @@ its declared coordinate, including EOF. A zero-length file read needs
 no cache allocation.
 [Shared admission and table selection](../src/artifact/table_driver.rs) · [Wire refinement](../proof/elf_wire_admission.rs)
 
+A file edit starts with a status check on the admitted descriptor. Failure
+ends the edit before any header read, reservation, or callback. On success,
+the metadata reader carries the same open description, recorded length and
+current seek position from its first request to its last. Planning consumes
+only those observations. Each selected payload is read through that same
+description at its original offset, and approval attempts a write at the
+same offset. A metadata read error retains its original cause. A plan
+failure adds no payload operations, and the first payload failure ends the
+ordered prefix. The caller must keep the file contents and status flags
+stable against other operations, including operations from either callback.
+[Public file composition](../proof/elf_wire_admission.rs) · [Native Artifact](../proof/native_artifact.rs)
+
 A file-backed metadata inspection denotes a prefix of positioned reads of
 the image recorded by the descriptor. The reader asks for the ELF header,
 section data needed to resolve counts and names, and the corresponding
@@ -415,6 +427,20 @@ until it exits.
 [Caller-state hook](../src/process/invocation.rs) · [Staged descriptor hook](../src/files/inheritance.rs) · [Rust Linux spawn](https://doc.rust-lang.org/src/std/sys/process/unix/unix.rs.html#77-150) · [Linux exec](https://man7.org/linux/man-pages/man2/execve.2.html)
 
 ### Deriving process completion
+
+A returned signal status requests reproduction in the calling process. The
+wrapper first attempts to set that signal's default disposition. If its libc
+admits the number to a singleton signal set, the wrapper attempts to unblock
+that set in the calling thread and raise that signal in the same thread. A
+mask application failure is independent of admission and the raise is still
+attempted. If libc rejects the number, the numeric fallback is returned
+without unblocking or raising it. GNU libc reserves 32 and 33. Musl reserves
+32 through 34. The Linux signal range ends at 64 on both supported targets.
+SIGKILL and SIGSTOP are admitted despite their immutable dispositions and
+unblockable state. Every returning signal case yields `128 + signal`, while
+an earlier termination leaves only the effects that were reached.
+[Linux effects](./io-model.md#process-effects)
+
 
 A caller waiting for a probe needs two answers. What happened to the command?
 What signal state did the wrapper restore before returning control? An exit
