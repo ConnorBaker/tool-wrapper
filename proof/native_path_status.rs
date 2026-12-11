@@ -2,6 +2,7 @@
 use crate::{
     native_commit::Abi,
     native_directory::{Physical, has_slot},
+    native_directory_stat::AT_EMPTY_PATH,
     native_fcntl::{self, Target},
     native_metadata::Stat,
     unix_path::prefix,
@@ -224,9 +225,31 @@ pub(super) open spec fn emulated(raw:Stat)->Stat {
         changed:(raw.changed.0,(raw.changed.1 as u32) as u64), ..raw}
 }
 
+fn device_parts(encoded:u64)->(parts:(u32,u32))
+    ensures parts.0 == (((encoded & 0x00000000000fff00) >> 8) as u32
+            | ((encoded & 0xfffff00000000000) >> 32) as u32),
+        parts.1 == (((encoded & 0xff) >> 0) as u32
+            | ((encoded & 0x00000ffffff00000) >> 12) as u32),
+{
+    pinned!("device-parts")
+}
+
 fn emulate(raw:Stat)->(r:Stat)
     ensures r==emulated(raw),
 {
+    let encoded=raw.dev;
+    let (major,minor)=device_parts(encoded);
+    let device=make_device(major,minor);
+    proof {
+        assert((0u64 | (((major as u64) & 0x00000fff) << 8) | (((major as u64) & 0xfffff000) << 32) |
+                (((minor as u64) & 0x000000ff) << 0) | (((minor as u64) & 0xffffff00) << 12)) == encoded)
+            by(bit_vector)
+            requires major == (((encoded & 0x00000000000fff00) >> 8) as u32
+                     | ((encoded & 0xfffff00000000000) >> 32) as u32),
+                minor == (((encoded & 0xff) >> 0) as u32
+                     | ((encoded & 0x00000ffffff00000) >> 12) as u32);
+        assert(device==encoded);
+    }
     pinned!("emulated-fields")
 }
 
@@ -256,7 +279,7 @@ pub(super) closed spec fn extended_call(
 
 fn native_statx<K:Kernel>(io:&mut K,target:Target,base:i32,path:Option<&[u8]>,flags:u32)
     ->(r:(Result<Stat,i32>,Ghost<Seq<Observation>>))
-    requires target is Gnu, safe_path(path), flags==0 || flags==NO_FOLLOW,
+    requires target is Gnu, safe_path(path), valid_flags(flags),
     ensures unchanged(old(io),final(io)), final(io).status_history()==old(io).status_history()+r.1@,
         extended_call(r.1@,target.abi(),old(io).linked(),base,bytes(path),flags,r.0),
 {
@@ -304,55 +327,57 @@ pub(super) closed spec fn decision(
     }
 }
 
+pub(super) open spec fn valid_flags(flags:u32)->bool { flags==0 || flags==NO_FOLLOW || flags==AT_EMPTY_PATH }
+
 pub(super) closed spec fn statx_schedule(
-    visit:Seq<Observation>,abi:Abi,linked:bool,base:i32,path:Seq<u8>,r:Option<Result<Stat,i32>>,
+    visit:Seq<Observation>,abi:Abi,linked:bool,base:i32,path:Seq<u8>,flags:u32,r:Option<Result<Stat,i32>>,
 )->bool {
     &&& visit.len()>0
     &&& visit[0] matches Observation::CacheLoad(first)
     &&& if first is Unavailable {visit.len()==1 && r is None} else {
         exists|query:Seq<Observation>,after:Seq<Observation>,answer:Result<Stat,i32>|
-            #[trigger] extended_call(query,abi,linked,base,Some(path),NO_FOLLOW,answer) &&
+            #[trigger] extended_call(query,abi,linked,base,Some(path),flags,answer) &&
             visit==seq![Observation::CacheLoad(first)]+query+after &&
             #[trigger] decision(after,abi,linked,first,answer,r)
     }
 }
 
 proof fn scheduled(
-    visit:Seq<Observation>,abi:Abi,linked:bool,base:i32,path:Seq<u8>,first:Cache,
+    visit:Seq<Observation>,abi:Abi,linked:bool,base:i32,path:Seq<u8>,flags:u32,first:Cache,
     query:Seq<Observation>,after:Seq<Observation>,answer:Result<Stat,i32>,r:Option<Result<Stat,i32>>,
 )
     requires first !is Unavailable, visit==seq![Observation::CacheLoad(first)]+query+after,
-        extended_call(query,abi,linked,base,Some(path),NO_FOLLOW,answer),
+        extended_call(query,abi,linked,base,Some(path),flags,answer),
         decision(after,abi,linked,first,answer,r),
-    ensures statx_schedule(visit,abi,linked,base,path,r),
+    ensures statx_schedule(visit,abi,linked,base,path,flags,r),
 {
     assert(visit[0]==Observation::CacheLoad(first));
     assert(exists|calls:Seq<Observation>,suffix:Seq<Observation>,what:Result<Stat,i32>|
-        #[trigger] extended_call(calls,abi,linked,base,Some(path),NO_FOLLOW,what) &&
+        #[trigger] extended_call(calls,abi,linked,base,Some(path),flags,what) &&
         visit==seq![Observation::CacheLoad(first)]+calls+suffix &&
         #[trigger] decision(suffix,abi,linked,first,what,r));
 }
 
 proof fn conclude(
-    initial:Seq<Observation>,now:Seq<Observation>,abi:Abi,linked:bool,base:i32,path:Seq<u8>,
+    initial:Seq<Observation>,now:Seq<Observation>,abi:Abi,linked:bool,base:i32,path:Seq<u8>,flags:u32,
     first:Cache,query:Seq<Observation>,after:Seq<Observation>,answer:Result<Stat,i32>,r:Option<Result<Stat,i32>>,
 )
     requires now==initial+seq![Observation::CacheLoad(first)]+query+after,
-        first !is Unavailable,extended_call(query,abi,linked,base,Some(path),NO_FOLLOW,answer),
+        first !is Unavailable,extended_call(query,abi,linked,base,Some(path),flags,answer),
         decision(after,abi,linked,first,answer,r),
     ensures initial.is_prefix_of(now),
-        statx_schedule(now.skip(initial.len() as int),abi,linked,base,path,r),
+        statx_schedule(now.skip(initial.len() as int),abi,linked,base,path,flags,r),
 {
     let suffix=seq![Observation::CacheLoad(first)]+query+after;
     assert(now.skip(initial.len() as int) =~= suffix);
-    scheduled(suffix,abi,linked,base,path,first,query,after,answer,r);
+    scheduled(suffix,abi,linked,base,path,flags,first,query,after,answer,r);
 }
 
 
-fn try_statx<K:Kernel>(io:&mut K,target:Target,base:i32,path:&[u8])->(r:Option<Result<Stat,i32>>)
-    requires target is Gnu, !path@.contains(0u8),
+pub(super) fn try_statx<K:Kernel>(io:&mut K,target:Target,base:i32,path:&[u8],flags:u32)->(r:Option<Result<Stat,i32>>)
+    requires target is Gnu, !path@.contains(0u8), valid_flags(flags),
     ensures unchanged(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
-        statx_schedule(final(io).status_history().skip(old(io).status_history().len() as int),target.abi(),old(io).linked(),base,path@,r),
+        statx_schedule(final(io).status_history().skip(old(io).status_history().len() as int),target.abi(),old(io).linked(),base,path@,flags,r),
 {
     let ghost initial=io.status_history();
     let ghost linkage=io.linked();
@@ -371,8 +396,8 @@ pub(super) closed spec fn at_observed(
     let dir=if base is Some {base->Some_0} else {AT_FDCWD};
     if target is Musl {legacy_reply(visit,fallback,r)}
     else {
-        statx_schedule(visit,target.abi(),linked,dir,path,Some(r)) ||
-        (visit.len()>0 && statx_schedule(visit.drop_last(),target.abi(),linked,dir,path,None) &&
+        statx_schedule(visit,target.abi(),linked,dir,path,NO_FOLLOW,Some(r)) ||
+        (visit.len()>0 && statx_schedule(visit.drop_last(),target.abi(),linked,dir,path,NO_FOLLOW,None) &&
             legacy_reply(visit.skip((visit.len()-1) as int),fallback,r))
     }
 }
@@ -391,7 +416,7 @@ fn status<K:Kernel>(io:&mut K,target:Target,base:Option<i32>,path:&[u8])->(r:Res
     let ghost initial=io.status_history();
     if matches!(target,Target::Gnu(_)) {
         let dir=base.unwrap_or(AT_FDCWD);
-        let ext=try_statx(io,target,dir,path);
+        let ext=try_statx(io,target,dir,path,NO_FOLLOW);
         if let Some(report)=ext { return report; }
     }
     let ghost before=io.status_history();

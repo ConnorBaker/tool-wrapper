@@ -3,6 +3,7 @@
 use crate::{
     native_commit::{Abi, musl_return},
     native_fcntl::{self, Target},
+    native_metadata::Stat,
     native_pipes::gnu_return,
     public_files::{Utf8, descriptor_path},
     staged::names_slot,
@@ -23,7 +24,7 @@ pub(super) const AT_FDCWD:i32 = -100;
 pub(super) const AT_EMPTY_PATH:u32 = 4096;
 
 #[derive(Clone,Copy)]
-pub(super) struct BlockStat { pub mode:u32, pub block_size:i64 }
+pub(super) struct BlockStat { pub stat:Stat, pub block_size:i64 }
 
 pub(super) struct Raw { pub word:i64, pub fields:Option<BlockStat> }
 
@@ -41,7 +42,7 @@ pub(super) trait Observed:Sized + crate::native_commit::Observations {
 }
 
 pub(super) trait Kernel:Observed+Utf8 {
-    // Only successful metadata replies expose initialized mode and blksize.
+    // A successful reply exposes one initialized kernel status record.
     fn fstat(&mut self,number:u32,fd:i32)->(raw:Raw)
         ensures valid(raw), final(self).context()==old(self).context(),
             crate::native_commit::unchanged_history(old(self),final(self)),
@@ -62,7 +63,7 @@ pub(super) trait Kernel:Observed+Utf8 {
 }
 
 pub(super) open spec fn valid(raw:Raw)->bool {
-    -4095<=raw.word<=0 && (raw.word==0 ==> raw.fields is Some)
+    -4095<=raw.word<=0 && (raw.fields is Some)==(raw.word==0)
 }
 
 pub(super) open spec fn report(raw:Raw)->Result<BlockStat,i32> {

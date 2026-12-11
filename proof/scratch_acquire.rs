@@ -422,7 +422,7 @@ verus! {
                             #[trigger] native_directory_stat::observed(target,slot as i32,metadata,observed) &&
                             match observed {
                                 Err(e)=>end.len()==1 && r==Err(e),
-                                Ok(stat) if stat.mode & 0o170000!=0o040000=>
+                                Ok(stat) if stat.stat.mode & 0o170000!=0o040000=>
                                     end.len()==1 && r==Err(ENOTDIR),
                                 Ok(stat)=>allocated(end,1,slot,buffer_for(stat),r),
                             },
@@ -523,7 +523,7 @@ verus! {
                 let observed=native_directory_stat::read(io,target,slot as i32);
                 let error=match observed {
                     Err(e)=>Some(e),
-                    Ok(stat) if stat.mode & 0o170000!=0o040000=>Some(ENOTDIR),
+                    Ok(stat) if stat.stat.mode & 0o170000!=0o040000=>Some(ENOTDIR),
                     Ok(_)=>None,
                 };
                 if let Some(error)=error {

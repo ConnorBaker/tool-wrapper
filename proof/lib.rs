@@ -25,6 +25,7 @@ mod native_metadata;
 mod native_mkdir;
 #[verus_verify]
 mod native_path_status;
+mod native_fd_status;
 
 #[verus_verify]
 mod native_arc;

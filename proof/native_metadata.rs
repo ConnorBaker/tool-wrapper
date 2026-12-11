@@ -5,6 +5,7 @@ use vstd::prelude::*;
 
 verus! {
 
+#[derive(Clone, Copy)]
 pub(crate) struct Stat {
     pub(crate) dev: u64,
     pub(crate) ino: u64,

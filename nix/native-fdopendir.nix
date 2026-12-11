@@ -86,6 +86,9 @@ runCommand "native-fdopendir" { } ''
   grep -Fq 'ret = __syscall(SYS_stat, buf, &kst);' "$musl/stat/fstatat.c"
   grep -Fq 'ret = __syscall(SYS_fstatat, AT_FDCWD, buf, &kst, 0);' "$musl/stat/fstatat.c"
   grep -Fq '#define SYS_fstatat SYS_newfstatat' "$musl/internal/syscall.h"
+  grep -Fq 'if (sizeof((struct kstat){0}.st_atime_sec) < sizeof(time_t))' "$musl/stat/fstatat.c"
+  grep -Fq '.st_dev = kst.st_dev,' "$musl/stat/fstatat.c"
+  grep -Fq '.st_ino = kst.st_ino,' "$musl/stat/fstatat.c"
   grep -Fq 'for (i=0; (buf[i] = "/proc/self/fd/"[i]); i++);' "$musl/internal/procfdname.c"
   grep -Fq 'for (; fd; fd/=10) buf[--i] = '"'"'0'"'"' + fd%10;' "$musl/internal/procfdname.c"
   (
@@ -96,6 +99,8 @@ runCommand "native-fdopendir" { } ''
   HASHES
   )
   for arch in aarch64 x86_64; do
+    grep -Fq 'long st_atime_sec;' ${muslSrc}/arch/$arch/kstat.h
+    grep -Fq '#define _Int64 long' ${muslSrc}/arch/$arch/bits/alltypes.h.in
     numbers=${muslSrc}/arch/$arch/bits/syscall.h.in
     for call in fstat stat newfstatat; do
       key=$call
@@ -103,6 +108,7 @@ runCommand "native-fdopendir" { } ''
       sed -n "s/^#define __NR_$call[[:space:]]\+\([0-9]*\)$/\1/p" "$numbers" > "$out/stat-$arch-$key.rs"
     done
   done
+  grep -Fq 'TYPEDEF _Int64 time_t;' ${muslSrc}/include/alltypes.h.in
   cat > "$out/stat-musl.rs" <<'RUST'
   {
       if first.word != -(EBADF as i64) { return done(target,first); }

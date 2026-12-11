@@ -169,6 +169,18 @@ earlier components in order so the filesystem resolves them relative to the
 caller's current directory and any links it encounters. Acquisition compares
 the locked directory with the anchored entry. Release uses that same entry.
 
+Release samples the directory identity through the live descriptor it
+reopened and locked. That status observation preserves the open
+description, the descriptor slot and the lock. Success returns the device
+and inode from one initialized status record. Failure returns the errno
+from that lookup. This descriptor observation does not depend on which
+file the anchored name designates at the time. The separate no-follow
+lookup supplies that name's identity for the comparison before removal.
+On GNU Linux the descriptor query can try `statx` with the empty path and
+`AT_EMPTY_PATH` before the legacy descriptor status route. Static musl
+uses the legacy route. Each route terminates when the primitive calls
+return. [Release](../src/scratch/cleanup.rs)
+
 On reaching Rust's exec tail, a failed signal reset or hook supplies the
 first error and admits no later hook or image transfer. Completed hook
 effects remain observable if the overlay fails. A returning kernel error

@@ -27,11 +27,11 @@ pub(super) const O_ACCMODE:i32 = 3;
 pub(super) const O_WRONLY:i32 = 1;
 pub(super) const F_GETFL:i32 = 3;
 
-pub(super) open spec fn directory(info:BlockStat)->bool {info.mode & 0o170000 == 0o040000}
+pub(super) open spec fn directory(info:BlockStat)->bool {info.stat.mode & 0o170000 == 0o040000}
 
 fn directory_mode(info:BlockStat)->(yes:bool)
     ensures yes==directory(info),
-{ info.mode & 0o170000 == 0o040000 }
+{ info.stat.mode & 0o170000 == 0o040000 }
 
 pub(super) open spec fn clamped(info:BlockStat)->usize {
     let hint=info.block_size as usize;
