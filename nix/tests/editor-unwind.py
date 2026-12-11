@@ -300,6 +300,25 @@ def publication_retirement(mir):
 
 def check(path, abort):
     mir = re.findall(r"^fn ([^\n]+) \{\n(.*?)^}", path.read_text(), re.M | re.S)
+    reservation = Body(mir, r"^reservation::produce\(")
+    build = reservation.call(r"Builder<<A as Reservation>::Path>>::command\(")
+    _, (*statements, call) = reservation.blocks[build]
+    borrow, owner = unique(
+        ((ref[1], ref[2]) for line in statements
+         if (ref := re.fullmatch(r"(_\d+) = &\((_\d+)\.1: .*\);", line))),
+        (reservation.name, "borrow of the built output path"),
+    )
+    assert re.search(rf", (?:copy|move) {borrow}\) ->", call), call
+    assert f"debug reserved => {owner};" in reservation.body, reservation.name
+    result = re.match(r"(_\d+) = ", call)[1]
+    _, (discriminant, branch) = reservation.blocks[re.search(RETURN, call)[1]]
+    tag = re.fullmatch(rf"(_\d+) = discriminant\({result}\);", discriminant)[1]
+    failed = re.fullmatch(rf"switchInt\((?:copy|move) {tag}\) -> \[0: bb\d+, 1: (bb\d+), .*\];", branch)[1]
+    states = list(reservation.at(build))
+    assert states, (reservation.name, "unreachable builder")
+    for flags in states:
+        reservation.check_returning_drop(failed, flags, owner)
+
     for signature, call, drops in (
         (r"^direct::edit\(", r"\bOutput<P, H, C, E>>::update\(", ("file",)),
         (r"^publish\(_1: &mut I", r"\bPublication<P, H, C, E>>::edit\(", ("file",)),

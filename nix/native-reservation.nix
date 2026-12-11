@@ -52,12 +52,13 @@ runCommand "native-publication-reservation" { } ''
   sed -n '18p' src/util.rs | sed 's/buf.push(suffix);/buf.extend_from_slice(suffix)/' > "$out/name-end.rs"
   grep -Fxq '    for c in repeat_with(|| rng.alphanumeric()).take(rand_len) {' src/util.rs
   grep -Fxq '    for i in 0..num_retries {' src/util.rs
+  sed -n 's/^    let mut rng = fastrand::Rng::new();$/io.initial_seed()/p' src/util.rs > "$out/rng-init.rs"
   sed -n '16p' src/util.rs | sed 's/c.encode_utf8(\&mut char_buf)/c/;s/;$/ /' > "$out/name-push.rs"
   sed -n '39,43p' src/util.rs | sed 's/crate:://;s/let num_retries = //;s/^    };/    }/' > "$out/retries.rs"
   sed -n '67p' src/util.rs | sed 's/let path = base.join(tmpname(\&mut rng, prefix, suffix, random_len));/join(base, \&name)/' > "$out/candidate.rs"
   take '68,74p' src/util.rs | sed -e 's/f(path)/reply/' \
-    -e 's/e.kind() == io::ErrorKind::AlreadyExists/I::collision(e)/' \
-    -e 's/e.kind() == io::ErrorKind::AddrInUse/I::in_use(e)/' > "$out/reply.rs"
+    -e 's/e.kind() == io::ErrorKind::AlreadyExists/collision(e)/' \
+    -e 's/e.kind() == io::ErrorKind::AddrInUse/in_use(e)/' > "$out/reply.rs"
   grep -Fq 'if !base.is_absolute() {' src/util.rs
   grep -Fq 'too many temporary files exist' src/util.rs
   grep -Fq 'let mut dir_options = std::fs::DirBuilder::new();' src/dir/imp/unix.rs
@@ -175,6 +176,7 @@ runCommand "native-publication-reservation" { } ''
   6f8b59e7841fcd20e24809e2f182b7120e4c2edff2917877e6de2a5cf5436a73  sys/helpers/small_c_string.rs
   6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
   4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  sys/io/error/unix.rs
+  39968a5edee5ecbe8bf38d38a87b6794e351076087c95483e1da083c8da0a19c  ../../core/src/num/uint_macros.rs
   HASHES
     grep -Fxq '        DirBuilder { inner: fs_imp::DirBuilder::new(), recursive: false }' fs.rs
     grep -Fxq '        if self.recursive { self.create_dir_all(path) } else { self.inner.mkdir(path) }' fs.rs
@@ -184,6 +186,7 @@ runCommand "native-publication-reservation" { } ''
     grep -Fxq '    io::const_error!(io::ErrorKind::InvalidInput, "file name contained an unexpected NUL byte");' sys/helpers/small_c_string.rs
     grep -Fxq '        libc::EADDRINUSE => AddrInUse,' sys/io/error/unix.rs
     grep -Fxq '        libc::EEXIST => AlreadyExists,' sys/io/error/unix.rs
+    grep -Fxq '            (0 as $SelfT).wrapping_sub(self)' ../../core/src/num/uint_macros.rs
   done
   sed -n '240s/if t.is_minus_one() { Err(io::Error::last_os_error()) } else { Ok(t) }/if word == -1 { Err(Error::Os(errno.unwrap())) } else { Ok(()) }/p' sys/pal/unix/mod.rs     > "$out/mkdir-cvt.rs"
 
@@ -216,5 +219,73 @@ runCommand "native-publication-reservation" { } ''
   sed -n "28s/return INLINE_SYSCALL_CALL (mkdir,  path, mode);/Request { opcode:$mkdir, base:None, mode }/p"     sysdeps/unix/sysv/linux/mkdir.c > "$out/mkdir-gnu-x86_64.rs"
   sed -n "10s/return syscall(SYS_mkdirat, AT_FDCWD, path, mode);/Request { opcode:$mkdir_at, base:Some($cwd), mode }/p"     ${muslSrc}/src/stat/mkdir.c > "$out/mkdir-musl-aarch64.rs"
   sed -n "8s/return syscall(SYS_mkdir, path, mode);/Request { opcode:$mkdir, base:None, mode }/p"     ${muslSrc}/src/stat/mkdir.c > "$out/mkdir-musl-x86_64.rs"
+  # Refine the fastrand sampler under an arbitrary initial seed.
+  cd ${vendor}/fastrand-2.5.0
+  sha256sum --check <<'HASHES'
+  858da6a3831589762ec2214df3f8e8b09a1262708fb08072f1cf13c1260d6ce1  src/lib.rs
+  f14c504601f9273bf6fa49621cc9dad2329092fd87d35fe8963e55d99f597de2  src/global_rng.rs
+  HASHES
+  grep -Fxq '        try_with_rng(Rng::fork).unwrap_or_else(|_| Rng::with_seed(0x4d595df4d0f33173))' src/global_rng.rs
+  grep -Fxq 'tempfile = { version = "3.27", default-features = false, optional = true }' ${../Cargo.toml}
+  grep -Fxq 'tempfile = { version = "3.27", default-features = false }' ${../Cargo.toml}
+  sed -n '152s/.*= \(.*\);/\1/p' src/lib.rs > "$out/rng-step.rs"
+  sed -n '153s/.*= \(.*\);/\1/p' src/lib.rs > "$out/rng-mix.rs"
+  sed -n '231p' src/lib.rs > "$out/rng-high.rs"
+  {
+    echo 'verus_exec_expr!({'
+    sed -n '155,156p' src/lib.rs | sed 's/self\.0/(*state)/g;s/WY_CONST_0/STEP/'
+    cat <<'PROOF'
+    let other = s ^ MIX;
+    proof {
+        assert((s as int) * (other as int) <= (u64::MAX as int) * (u64::MAX as int)) by(nonlinear_arith)
+            requires 0 <= s <= u64::MAX, 0 <= other <= u64::MAX;
+    }
+  PROOF
+    sed -n '157,158p' src/lib.rs | sed 's/u128::from(s)/(s as u128)/;s/u128::from(s \^ WY_CONST_1)/(other as u128)/'
+    echo '})'
+  } > "$out/rng-gen.rs"
+  {
+    echo 'verus_exec_expr!({'
+    sed -n '189,193p' src/lib.rs | sed 's/self.gen_u64()/gen_u64(state)/;s/n.wrapping_neg()/0u64.wrapping_sub(n)/'
+    cat <<'PROOF'
+            proof {
+                assert(0u64.wrapping_sub(62) % 62 == 16) by(compute);
+                assert(t == 16);
+            }
+            while lo < t
+                invariant n == 62, t == 16, hi < n, lo == mixed(*state).wrapping_mul(n),
+                decreases distance(*state),
+            {
+                let ghost before = *state;
+                proof {
+                    accept_one(before);
+                    approaches_one(before);
+                }
+  PROOF
+    sed -n '195,200p' src/lib.rs | sed 's/self.gen_u64()/gen_u64(state)/'
+    echo '})'
+  } > "$out/rng-mod.rs"
+  grep -Fxq '                Bound::Included(&x) => x,' src/lib.rs
+  grep -Fxq '                Bound::Excluded(&x) => x.checked_sub(1).unwrap_or_else(panic_empty_range),' src/lib.rs
+  grep -Fxq '        gen_mod_u64,' src/lib.rs
+  take '281,282p' src/lib.rs | sed 's/self\.\$mod(len as \$unsigned_t as _) as \$t/gen_mod_u64(state, len as u64) as usize/' > "$out/rng-range.rs"
+  {
+    echo '{'
+    sed -n '565,571p' src/lib.rs | sed \
+      -e 's/iter.len()/alphabet.len()/;s/self.usize(0..len)/usize_index(state, len)/;s/iter.nth(index)/Some(alphabet[index])/'
+    echo '}'
+  } > "$out/rng-choice.rs"
+  bytes=$(sed -n '335s/.*b"\([^"]*\)";/\1/p' src/lib.rs | tr -d '\n' | od -An -v -tu1)
+  set -- $bytes
+  test "$#" = 62
+  alphabet=$(printf '%s, ' "$@")
+  printf '[%s]\n' "$alphabet" > "$out/rng-alphabet.rs"
+  {
+    printf 'verus_proof_expr!({ assert(ALPHABET@ == seq![%s]);\n' "$alphabet"
+    printf '  assert(i == 0'
+    for index in $(seq 1 61); do printf ' || i == %s' "$index"; done
+    printf '); })\n'
+  } > "$out/rng-alphabet-proof.rs"
+  sed -n '336p' src/lib.rs | sed 's/\*self.choice(CHARS).unwrap() as char/choice(state, \&ALPHABET).unwrap()/' > "$out/rng-byte.rs"
   for file in "$out"/*.rs; do test -s "$file"; done
 ''

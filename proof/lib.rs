@@ -60,6 +60,7 @@ mod native_reservation;
 mod path_coordinates;
 #[verus_verify]
 mod public_publication;
+mod reservation_names;
 
 #[verus_verify]
 mod native_commit;

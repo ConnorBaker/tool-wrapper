@@ -28,7 +28,7 @@ def close_for_open(trace, before, handle):
 
 
 def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing", unlink_error=False,
-          interrupt_syncs=False, interrupt_closes=()):
+          interrupt_syncs=False, interrupt_closes=(), retry_creation=None):
     destination = root / "output"
     if initial == "existing":
         destination.write_bytes(b"previous")
@@ -40,7 +40,7 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
     publish = shim.name == "cp"
     args = ["input", "output"] if publish else ["crU", "output", "input"]
     observer = ["strace", "-qq", "-y", "-s", "4096", "-e",
-                "trace=wait4,fcntl,pwrite64,fsync,fdatasync,/^rename,/^open,/^unlink,/stat,close", "-o", root / "trace"]
+                "trace=wait4,fcntl,pwrite64,fsync,fdatasync,/^mkdir,/^rename,/^open,/^unlink,/stat,close", "-o", root / "trace"]
     if inject:
         observer += ["-e", f"inject={inject}:error={errno.errorcode[error]}"]
     if unlink_error:
@@ -50,6 +50,8 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
     if interrupt_closes:
         first, last = interrupt_closes
         observer += ["-e", f"inject=close:error=EINTR:when={first}..{last}+{last - first}"]
+    if retry_creation:
+        observer += ["-e", f"inject=/^mkdir:error={errno.errorcode[retry_creation]}:when=1"]
     result = subprocess.run([*observer, shim, *args], cwd=root, capture_output=True, text=True,
                             env={**os.environ, "PRODUCER_EXIT": str(status),
                                  "CREATE_COMPETITOR": str(int(collision))}, timeout=10)
@@ -67,6 +69,17 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
         assert produced == destination, produced
 
     trace = (root / "trace").read_text().splitlines()
+    if publish:
+        attempts = [line for line in trace if line.startswith(("mkdir(", "mkdirat("))]
+        assert len(attempts) == (2 if retry_creation else 1), attempts
+        for line in attempts:
+            candidate, = re.findall(r'"([^"]+)"', line)
+            assert Path(candidate).parent == root, line
+            assert re.fullmatch(r"\.tool-wrapper-[A-Za-z0-9]{6}", Path(candidate).name), line
+            assert ", 0700)" in line, line
+        assert f'"{produced.parent}"' in attempts[-1] and attempts[-1].endswith(" = 0"), attempts
+        if retry_creation:
+            assert f" = -1 {errno.errorcode[retry_creation]} " in attempts[0], attempts
     reap, = [i for i, line in enumerate(trace)
              if line.startswith(f"wait4({child}, ") and line.endswith(f" = {child}")]
     effects = [(i, line) for i, line in enumerate(trace)
@@ -341,6 +354,8 @@ sys.exit(int(os.environ["PRODUCER_EXIT"]))
             check(root, shim, inject="pwrite64", unlink_error=True)
             check(root, shim, inject=commit_call)
         if wrapper == "cp":
+            check(root, shim, retry_creation=errno.EEXIST)
+            check(root, shim, retry_creation=errno.EADDRINUSE)
             check(root, shim, inject="fsync")
             check(root, shim, interrupt_syncs=True)
             check(root, shim, inject=commit_call)
