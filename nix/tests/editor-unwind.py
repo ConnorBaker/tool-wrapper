@@ -92,8 +92,9 @@ class Body:
             (self.name, match),
         )
 
-    def at(self, target, before=(), forbidden=()):
-        pending = [("bb0", {}, frozenset())]
+    def at(self, target, before=(), forbidden=(), *, entry=None):
+        start, initial = ("bb0", {}) if entry is None else entry
+        pending = [(start, initial, frozenset())]
         visited = set()
         while pending:
             block, flags, observed = pending.pop()
@@ -339,6 +340,19 @@ def check(path, abort):
     failed = re.fullmatch(rf"switchInt\((?:copy|move) {tag}\) -> \[0: bb\d+, 1: (bb\d+), .*\];", branch)[1]
     resume, reply = reservation.retirement(failed, owner, r"<G as Retire<.*>>::retire")
     reservation.staging_report(resume, reply)
+    returned = unique(
+        (block for block, (cleanup, lines) in reservation.blocks.items()
+         if not cleanup and lines[-1] == "return;"),
+        (reservation.name, "ordinary return"),
+    )
+    editor_drop = "drop(_8)"
+    failures = list(reservation.at(failed, forbidden=(editor_drop,)))
+    assert failures, (reservation.name, "unreachable builder failure")
+    for flags in failures:
+        assert list(reservation.at(
+            returned, before=(editor_drop,), forbidden=("gate::<", "publish::<"),
+            entry=(resume, flags),
+        )), (reservation.name, "builder failure does not return after dropping the editor")
 
     # The retained directory moves into the same callback on both discards.
     block = reservation.call(r"= gate::<R, G, \(Reserved")

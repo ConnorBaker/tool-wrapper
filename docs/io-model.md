@@ -796,7 +796,10 @@ process state to the next operation. A returning builder can alter
 descriptors and the namespace even when it returns an error. Earlier
 observations still describe their original points in time. The builder's
 return is a checkpoint in that order. Later operations use the state after
-the call, and cleanup resolves the retained owner's pathname again.
+the call, and cleanup resolves the retained owner's pathname again. A
+returning builder error attempts staging cleanup before dropping the
+unused editor. The primary builder error and cleanup result remain
+independent.
 
 The no-follow cleanup lookup names the retained absolute pathname.
 A successful kernel reply identifies the current binding and its type.
