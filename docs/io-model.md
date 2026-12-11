@@ -625,6 +625,17 @@ final symlink. Returning interruptions acquire no descriptor and are the
 only replies that cause another attempt. A terminal error is returned as
 observed. Success acquires a fresh slot bound to the opened directory.
 
+The full descriptor table and the live directory bases are views of
+the same slots. A slot records its open file description and close-on-exec
+bit. A directory slot also records the opened directory object. A new
+directory open adds one close-on-exec slot. Adopting it adds one fresh
+non-null DIR allocation that stores this slot. The allocation is a different
+identity from the slot and does not allocate another descriptor. A failed
+adoption adds no allocation and drops the newly opened raw slot once. Its
+returned error remains the originally sampled adoption error. Destruction
+retires the same DIR allocation and removes its exact slot, leaving the
+enclosing level and unrelated descriptors unchanged.
+
 The initial pathname supplies one native resolution observation for its
 original spelling. A later operation derives its entry key from its own
 live base sample. Final removal uses the original spelling and enclosing

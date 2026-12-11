@@ -19,6 +19,9 @@ grep -Fxq '#define __libc_lock_fini(NAME) ((void) 0)' "$gnu/sysdeps/nptl/libc-lo
 } > "$out/gnu-closedir.rs"
 sed -n '26s/return INLINE_SYSCALL_CALL (close, fd);/io.kernel_close(opcode,fd)/p' \
   "$gnu/close_nocancel.c" > "$out/gnu-stream-close-syscall.rs"
+grep -Fxq 'weak_alias (__close, close)' "$gnu/close.c"
+sed -n '27s/return SYSCALL_CANCEL (close, fd);/io.kernel_close(opcode,fd)/p' \
+  "$gnu/close.c" > "$out/gnu-raw-close-syscall.rs"
 sed -n '27s/return dirp->fd;/io.stored(dir)/p' "$gnu/dirfd.c" > "$out/gnu-stream-dirfd.rs"
 
 (

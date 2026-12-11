@@ -2,7 +2,8 @@
 
 use crate::native_commit::{Abi, Call, arm, musl_return, x86};
 use crate::native_direct_output::close_call;
-use crate::native_dirstream::{Bindings, EINTR, close_continues};
+use crate::native_directory::{Physical, has_slot};
+use crate::native_dirstream::{EINTR, close_continues};
 use crate::native_fcntl::Target;
 use crate::native_pipes::gnu_return;
 use vstd::prelude::*;
@@ -49,44 +50,44 @@ pub(crate) open spec fn release_order(
     }
 }
 
-pub(crate) trait Streams {
-    // Resource identities for initialized and uniquely owned DIR allocations.
-    // The field value is the slot also exposed by the admitted stream cursor.
-    spec fn dir_allocations(&self) -> Map<usize,i32>;
-    spec fn bindings(&self) -> Bindings;
+pub(crate) trait Streams: Physical {
+    // Resource identities for initialized and uniquely owned DIR allocations
+    // come from the same slots used by the acquisition route.
     spec fn events(&self) -> Seq<Event>;
-    spec fn returning_context(&self) -> bool;
 
     fn stored(&self, dir: usize) -> (fd:i32)
-        requires self.dir_allocations().contains_key(dir),
-        ensures fd == self.dir_allocations()[dir];
+        requires self.allocations().contains_key(dir),
+        ensures fd == self.allocations()[dir];
 
     // The allocator may retain pages. Its contract ends ownership of this
     // DIR allocation and preserves the observable close errno.
     fn free_stream(&mut self, dir: usize, errno:i32) -> (kept:i32)
-        requires old(self).dir_allocations().contains_key(dir),
-        ensures final(self).dir_allocations() == old(self).dir_allocations().remove(dir),
-            final(self).bindings() == old(self).bindings(), kept == errno,
+        requires old(self).allocations().contains_key(dir),
+        ensures final(self).allocations() == old(self).allocations().remove(dir),
+            final(self).slots() == old(self).slots(), kept == errno,
             final(self).events() == old(self).events().push(Event::Free(dir)),
+            final(self).frame() == old(self).frame(),
             final(self).returning_context() == old(self).returning_context();
 
     // Linux releases a still-owned descriptor even when close reports EINTR.
     fn kernel_close(&mut self, opcode:u32, fd:i32) -> (raw:i64)
-        requires old(self).bindings().contains_key(fd), old(self).returning_context(),
+        requires has_slot(old(self).slots(),fd), old(self).returning_context(),
         ensures -4095 <= raw <= 0,
-            final(self).bindings() == old(self).bindings().remove(fd),
-            final(self).dir_allocations() == old(self).dir_allocations(),
+            final(self).slots() == old(self).slots().remove(fd as u32),
+            final(self).allocations() == old(self).allocations(),
             final(self).events() == old(self).events().push(Event::Close(Call::Close(opcode,fd),raw)),
+            final(self).frame() == old(self).frame(),
             final(self).returning_context();
 }
 
 fn syscall_gnu<I:Streams>(io:&mut I, abi:Abi, fd:i32) -> (r:(i64,i32,i32))
-    requires old(io).bindings().contains_key(fd), old(io).returning_context(),
+    requires has_slot(old(io).slots(),fd), old(io).returning_context(),
     ensures
         -4095 <= r.0 <= 0, if r.0 == 0 { r.1 == 0 } else { r.1 == -1 && r.2 == -(r.0 as int) },
-        final(io).bindings() == old(io).bindings().remove(fd),
-        final(io).dir_allocations() == old(io).dir_allocations(),
+        final(io).slots() == old(io).slots().remove(fd as u32),
+        final(io).allocations() == old(io).allocations(),
         final(io).events() == old(io).events().push(Event::Close(close_call(abi,fd),r.0)),
+        final(io).frame() == old(io).frame(),
         final(io).returning_context(),
 {
     let opcode = if matches!(abi,Abi::Arm) { arm::__NR_CLOSE } else { x86::__NR_CLOSE };
@@ -100,8 +101,8 @@ fn aio_slot(fd:i32) -> (r:i32)
 { pinned!("stream-close-aio.rs") }
 
 fn dirfd<I:Streams>(io:&I,target:Target,dir:usize) -> (fd:i32)
-    requires io.dir_allocations().contains_key(dir),
-    ensures fd == io.dir_allocations()[dir],
+    requires io.allocations().contains_key(dir),
+    ensures fd == io.allocations()[dir],
 {
     match target {
         Target::Gnu(_) => pinned!("gnu-stream-dirfd.rs"),
@@ -110,14 +111,15 @@ fn dirfd<I:Streams>(io:&I,target:Target,dir:usize) -> (fd:i32)
 }
 
 fn syscall_musl<I:Streams>(io:&mut I, abi:Abi, fd:i32) -> (r:(i64,i32,i32))
-    requires old(io).bindings().contains_key(fd), old(io).returning_context(),
+    requires has_slot(old(io).slots(),fd), old(io).returning_context(),
     ensures
         -4095 <= r.0 <= 0,
         if r.0 == 0 || r.0 == -(EINTR as i64) { r.1 == 0 }
         else { r.1 == -1 && r.2 == -(r.0 as int) },
-        final(io).bindings() == old(io).bindings().remove(fd),
-        final(io).dir_allocations() == old(io).dir_allocations(),
+        final(io).slots() == old(io).slots().remove(fd as u32),
+        final(io).allocations() == old(io).allocations(),
         final(io).events() == old(io).events().push(Event::Close(close_call(abi,fd),r.0)),
+        final(io).frame() == old(io).frame(),
         final(io).returning_context(),
 {
     let opcode = if matches!(abi,Abi::Arm) { arm::__NR_CLOSE } else { x86::__NR_CLOSE };
@@ -126,29 +128,31 @@ fn syscall_musl<I:Streams>(io:&mut I, abi:Abi, fd:i32) -> (r:(i64,i32,i32))
 
 fn closedir<I:Streams>(io:&mut I, target:Target, dir:usize) -> (r:(i64,i32,i32))
     requires old(io).returning_context(), dir != 0,
-        old(io).dir_allocations().contains_key(dir),
-        old(io).bindings().contains_key(old(io).dir_allocations()[dir]),
+        old(io).allocations().contains_key(dir),
+        has_slot(old(io).slots(),old(io).allocations()[dir]),
     ensures
         -4095 <= r.0 <= 0,
         (if r.1 == 0 { Ok(()) } else { Err(r.2) }) == status(target,r.0),
         r.1 == 0 || r.1 == -1,
-        final(io).dir_allocations() == old(io).dir_allocations().remove(dir),
-        final(io).bindings() == old(io).bindings().remove(old(io).dir_allocations()[dir]),
-        final(io).events() == old(io).events() + release_order(target,dir,old(io).dir_allocations()[dir],r.0),
+        final(io).allocations() == old(io).allocations().remove(dir),
+        final(io).slots() == old(io).slots().remove(old(io).allocations()[dir] as u32),
+        final(io).events() == old(io).events() + release_order(target,dir,old(io).allocations()[dir],r.0),
+        final(io).frame() == old(io).frame(),
+        final(io).returning_context(),
 {
     let ghost start = io.events();
     let result = match target {
         Target::Gnu(abi) => pinned!("gnu-closedir.rs"),
         Target::Musl(abi) => pinned!("musl-closedir.rs"),
     };
-    assert(io.events() =~= start + release_order(target,dir,old(io).dir_allocations()[dir],result.0));
+    assert(io.events() =~= start + release_order(target,dir,old(io).allocations()[dir],result.0));
     result
 }
 
 pub(crate) fn drop_directory<I:Streams>(io:&mut I, target:Target, dir:usize) -> (r:Report)
     requires old(io).returning_context(), dir != 0,
-        old(io).dir_allocations().contains_key(dir),
-        old(io).bindings().contains_key(old(io).dir_allocations()[dir]),
+        old(io).allocations().contains_key(dir),
+        has_slot(old(io).slots(),old(io).allocations()[dir]),
     ensures
         -4095 <= r.raw <= 0,
         r.status == status(target,r.raw),
@@ -156,12 +160,14 @@ pub(crate) fn drop_directory<I:Streams>(io:&mut I, target:Target, dir:usize) -> 
             Ok(()) => Destructor::Returned,
             Err(err) => if err == EINTR { Destructor::Returned } else { Destructor::Panicking(err) },
         },
-        final(io).dir_allocations() == old(io).dir_allocations().remove(dir),
-        final(io).bindings() == old(io).bindings().remove(old(io).dir_allocations()[dir]),
-        final(io).events() == old(io).events() + release_order(target,dir,old(io).dir_allocations()[dir],r.raw),
+        final(io).allocations() == old(io).allocations().remove(dir),
+        final(io).slots() == old(io).slots().remove(old(io).allocations()[dir] as u32),
+        final(io).events() == old(io).events() + release_order(target,dir,old(io).allocations()[dir],r.raw),
+        final(io).frame() == old(io).frame(),
+        final(io).returning_context(),
 {
     let fd = dirfd(io,target,dir);
-    assert(io.bindings().contains_key(fd));
+    assert(has_slot(io.slots(),fd));
     let (raw, value, errno) = closedir(io,target,dir);
     let status = if value == 0 { Ok(()) } else { Err(errno) };
     let destructor = if close_continues(value,errno) {
@@ -171,5 +177,34 @@ pub(crate) fn drop_directory<I:Streams>(io:&mut I, target:Target, dir:usize) -> 
     };
     Report {raw,status,destructor}
 }
+
+// The returning plain close route takes the same descriptor and uses the
+// same kernel argument as closedir. GNU uses the cancellation wrapper in
+// this branch. The Rust OwnedFd destructor discards the status.
+fn close_raw<I:Streams>(io:&mut I, target:Target, fd:i32) -> (raw:i64)
+    requires has_slot(old(io).slots(),fd), old(io).returning_context(),
+    ensures -4095 <= raw <= 0,
+        final(io).slots() == old(io).slots().remove(fd as u32),
+        final(io).allocations() == old(io).allocations(),
+        final(io).events() == old(io).events().push(Event::Close(close_call(target.abi(),fd),raw)),
+        final(io).frame() == old(io).frame(), final(io).returning_context(),
+{
+    match target {
+        Target::Gnu(abi) => {
+            let opcode = if matches!(abi,Abi::Arm) { arm::__NR_CLOSE } else { x86::__NR_CLOSE };
+            pinned!("gnu-raw-close-syscall.rs")
+        },
+        Target::Musl(abi) => syscall_musl(io,abi,fd).0,
+    }
+}
+
+pub(crate) fn drop_raw_owner<I:Streams>(io:&mut I, target:Target, fd:i32) -> (raw:i64)
+    requires has_slot(old(io).slots(),fd), old(io).returning_context(),
+    ensures -4095 <= raw <= 0,
+        final(io).slots() == old(io).slots().remove(fd as u32),
+        final(io).allocations() == old(io).allocations(),
+        final(io).events() == old(io).events().push(Event::Close(close_call(target.abi(),fd),raw)),
+        final(io).frame() == old(io).frame(), final(io).returning_context(),
+{ pinned!("drop-raw-owner.rs") }
 
 } // verus!

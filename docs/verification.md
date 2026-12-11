@@ -624,6 +624,20 @@ the runtime's separate contracts.
 [Linux closedir](https://man7.org/linux/man-pages/man3/closedir.3.html) ·
 [Linux descriptor release](https://man7.org/linux/man-pages/man2/close.2.html)
 
+One physical slot map now supplies both the full descriptor table and
+the directory-object bindings. The opening route inserts a fresh open
+file description with close-on-exec already set. The pinned Rust
+`fdreaddir` calls the matching libc on that slot. Its successful return
+carries the fresh DIR allocation identity, descriptor, and initial cursor.
+On failure it returns the sampled admission errno after one raw close of
+the still-owned descriptor. A close error cannot replace the admission
+errno. The retirement theorem consumes the same live allocation and slot
+and preserves every other descriptor. The caller can project its namespace
+frame from the unchanged context threaded through all these operations.
+Scoped returning operations exclude foreign thread cancellation and
+foreign AIO on the owned descriptor. [Physical directory adapter](../proof/native_directory.rs) ·
+[Pinned Rust and libc extraction](../nix/native-dirstream.nix).
+
 The pinned Rust iterator holds one `Arc<InnerReadDir>` and copies each
 entry's C name, including its terminal NUL, into an independently owned
 buffer. The loop-local entry retains a sibling Arc and the owned name

@@ -4,6 +4,7 @@ use crate::inheritance::{Descriptor, DescriptorTable};
 use crate::native_commit::{
     Abi, Call, Observations, OpenRequest, extend, fd_reply, finished, interrupted, musl_return,
 };
+use crate::native_directory::{self, Physical};
 use crate::native_fcntl::Target;
 use crate::native_pipes::gnu_return;
 use crate::native_unlink::{Entries, Name};
@@ -310,18 +311,14 @@ pub(super) open spec fn directory_request(
     Call::Open(opcode, Some(parent.unwrap_or(AT_FDCWD)), path, flags, 0)
 }
 
-pub(super) trait DirectoryOpen: Observations + Sized {
-    spec fn bindings(&self) -> Bindings;
+pub(super) trait DirectoryOpen: Observations + Physical + Sized {
     spec fn entries(&self) -> Entries;
     spec fn root_lookup(&self, path: Seq<u8>) -> RootLookup;
-    // The returning libc route includes the single-thread/disabled fast
-    // path and the enabled path with no foreign pthread cancel pending.
-    spec fn no_foreign_cancellation(&self) -> bool;
 
     fn openat_syscall(&mut self, target: Target, request: OpenRequest<'_>,
         parent: Ghost<Option<i32>>) -> (raw: i64)
         requires
-            old(self).no_foreign_cancellation(),
+            old(self).returning_context(),
             request.call() == directory_request(target,parent@,request.path@),
             !request.path@.contains(0u8),
         ensures
@@ -330,8 +327,10 @@ pub(super) trait DirectoryOpen: Observations + Sized {
                 crate::native_commit::fd_word(raw)),
             final(self).entries() == old(self).entries(),
             final(self).root_lookup(request.path@) == old(self).root_lookup(request.path@),
-            final(self).no_foreign_cancellation(),
-            open_effect(old(self).bindings(), final(self).bindings(), old(self).entries(),
+            final(self).returning_context(),
+            final(self).allocations() == old(self).allocations(),
+            final(self).frame() == old(self).frame(),
+            native_directory::opened(old(self).slots(), final(self).slots(), old(self).entries(),
                 parent@, request.path@, old(self).root_lookup(request.path@),
                 if raw < 0 { Err((-(raw as int)) as i32) } else { Ok(raw as i32) });
 }
@@ -387,22 +386,24 @@ fn libc_request(target: Target, fd: i32, path: &[u8], flag: u32) -> (r: OpenRequ
 spec fn binds_open<I:DirectoryOpen>(before:&I, after:&I,
     parent: Option<i32>, path: Seq<u8>, reply: Result<i32,i32>) -> bool
 {
-    open_effect(before.bindings(), after.bindings(), before.entries(),
+    native_directory::opened(before.slots(), after.slots(), before.entries(),
         parent, path, before.root_lookup(path), reply)
 }
 
 fn try_open<I:DirectoryOpen>(
     io: &mut I, target: Target, base: i32, path: &[u8], flags: u32, parent: Ghost<Option<i32>>,
 ) -> (r: Result<i32,i32>)
-    requires old(io).no_foreign_cancellation(), !path@.contains(0u8),
+    requires old(io).returning_context(), !path@.contains(0u8),
         base == parent@.unwrap_or(AT_FDCWD),
         flags == (if target.abi() is Arm { 0o2140000u32 } else { 0o2600000u32 }),
     ensures
         crate::native_commit::retry_attempt(old(io),final(io),directory_request(target,parent@,path@),fd_reply(r)),
         binds_open(old(io),final(io),parent@,path@,r),
+        final(io).allocations() == old(io).allocations(),
+        final(io).frame() == old(io).frame(),
         final(io).entries() == old(io).entries(),
         final(io).root_lookup(path@) == old(io).root_lookup(path@),
-        final(io).no_foreign_cancellation(),
+        final(io).returning_context(),
 {
     let request = libc_request(target, base, path, flags);
     let raw = io.openat_syscall(target, request, parent);
@@ -421,12 +422,17 @@ fn try_open<I:DirectoryOpen>(
 fn retry_open<I:DirectoryOpen>(
     io: &mut I, target: Target, base: i32, path: &[u8], flags: u32, parent: Ghost<Option<i32>>,
 ) -> (r: Result<i32,i32>)
-    requires old(io).no_foreign_cancellation(), !path@.contains(0u8),
+    requires old(io).returning_context(), !path@.contains(0u8),
         base == parent@.unwrap_or(AT_FDCWD),
         flags == (if target.abi() is Arm { 0o2140000u32 } else { 0o2600000u32 }),
     ensures
         finished(directory_request(target,parent@,path@), old(io).history(), final(io).history(), fd_reply(r)),
         binds_open(old(io),final(io),parent@,path@,r),
+        final(io).allocations() == old(io).allocations(),
+        final(io).frame() == old(io).frame(),
+        final(io).entries() == old(io).entries(),
+        final(io).root_lookup(path@) == old(io).root_lookup(path@),
+        final(io).returning_context(),
 {
     let ghost start = io.history();
     let ghost call = directory_request(target, parent@, path@);
@@ -436,11 +442,16 @@ fn retry_open<I:DirectoryOpen>(
 pub(super) fn open_directory<I:DirectoryOpen>(
     io: &mut I, target: Target, parent_fd: Option<i32>, p: &[u8],
 ) -> (r: Result<i32,i32>)
-    requires old(io).no_foreign_cancellation(), !p@.contains(0u8),
+    requires old(io).returning_context(), !p@.contains(0u8),
     ensures
         finished(directory_request(target,parent_fd,p@), old(io).history(), final(io).history(), fd_reply(r)),
-        open_effect(old(io).bindings(), final(io).bindings(), old(io).entries(), parent_fd,
-            p@, old(io).root_lookup(p@), r),
+        native_directory::opened(old(io).slots(),final(io).slots(),old(io).entries(),parent_fd,p@,
+            old(io).root_lookup(p@),r),
+        final(io).allocations() == old(io).allocations(),
+        final(io).frame() == old(io).frame(),
+        final(io).entries() == old(io).entries(),
+        final(io).root_lookup(p@) == old(io).root_lookup(p@),
+        final(io).returning_context(),
 {
     let captured_parent = Ghost(parent_fd);
     let O_RDONLY: u32 = 0;

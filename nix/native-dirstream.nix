@@ -50,6 +50,7 @@ runCommand "linux-recursive-directory-stream" { } ''
     '*/sysdeps/unix/sysv/linux/fdopendir.c' '*/sysdeps/unix/sysv/linux/opendir.c' \
     '*/sysdeps/unix/sysv/linux/readdir64.c' '*/sysdeps/unix/sysv/linux/closedir.c' \
     '*/sysdeps/unix/sysv/linux/dirfd.c' '*/sysdeps/unix/sysv/linux/close_nocancel.c' \
+    '*/sysdeps/unix/sysv/linux/close.c' \
     '*/sysdeps/unix/sysv/linux/getdents64.c' '*/sysdeps/unix/sysv/linux/aarch64/arch-syscall.h' \
     '*/sysdeps/unix/sysv/linux/x86_64/64/arch-syscall.h'
   (cd gnu && sha256sum --check) <<'HASHES'
@@ -59,6 +60,7 @@ runCommand "linux-recursive-directory-stream" { } ''
   ffce60290826c3a9c37063c43bbad13867ed41fe316a63ba3ee544d9371f03dc  closedir.c
   2ce50bfa83d9a14bea643bbdd268794c547523bba0126ad76d0a65affe85583d  dirfd.c
   20de82d3d162085cefc716c0a04ccb8a5fac1ca443402ed306f9837af993bbb2  close_nocancel.c
+  eb96884c93506922ee82072032337a7b80888c8c75b1346b871c955477d43c5d  close.c
   a01521e13e87e4aed1ded478cd6396c07d00706b1e0e7152a1bbba95e9855e68  getdents64.c
   HASHES
   (cd ${muslSrc}/src && sha256sum --check) <<'HASHES'
@@ -202,7 +204,8 @@ runCommand "linux-recursive-directory-stream" { } ''
   grep -Fxq '                        cvt(unsafe { unlinkat(fd, child.name.as_ptr(), 0) })?;' "$rust"
   grep -Fxq '            unlinkat(parent_fd.unwrap_or(libc::AT_FDCWD), path.as_ptr(), libc::AT_REMOVEDIR)' "$rust"
   grep -Fxq '        ManuallyDrop::new(self).fd.as_inner()' std/src/os/fd/owned.rs
-  grep -Fxq '                let _ = libc::close(self.fd.as_inner());' std/src/os/fd/owned.rs
+  sed -n '220s/let _ = libc::close(self.fd.as_inner());/close_raw(io,target,fd)/p' \
+    std/src/os/fd/owned.rs > "$out/drop-raw-owner.rs"
   grep -Fxq '    errno == libc::EINTR' std/src/sys/io/error/unix.rs
 
   # Model a NULL pointer and its sampled errno as Err. Only the returning
@@ -216,6 +219,19 @@ runCommand "linux-recursive-directory-stream" { } ''
         -e 's/Ok((ReadDir::new(inner), new_parent_fd))/Ok(new_parent_fd)/'
     echo '}'
   } > "$out/adopt.rs"
+  # Preserve the Rust ordering of errno capture, failed raw owner drop,
+  # and successful transfer into the one newly allocated DIR.
+  {
+    echo 'verus_exec_expr!({'
+    sed -n '2366,2369p;2372p;2377p' "$rust" |
+      sed -e 's/unsafe { fdopendir(dir_fd.as_raw_fd()) }/native_fdopendir::fdopendir(io,target,fd)/' \
+        -e '/let ptr =/a\    let ghost sampled = ptr; let ghost observed = io.context(); let ghost metadata = io.metadata(); let ghost after_admission = io.events();' \
+        -e 's/ptr.is_null()/let Err(error) = ptr/' \
+        -e 's@return Err(io::Error::last_os_error());@let raw = release::drop_raw_owner(io,target,fd); return (Err(error),Ghost(Admission { sampled, observed, metadata, after_admission, raw_close: Some(raw) }));@' \
+        -e 's/dir_fd.into_raw_fd()/into_raw_fd(fd)/' \
+        -e 's/Ok((ReadDir::new(inner), new_parent_fd))/(Ok(NativeDirectory { fd: new_parent_fd, scan: ptr.unwrap(), was: Ghost(expected) }),Ghost(Admission { sampled, observed, metadata, after_admission, raw_close: None }))/'
+    echo '})'
+  } > "$out/fdreaddir.rs"
   {
     echo '{'
     sed -n '996s/,\s*$//p' "$rust" |
@@ -248,8 +264,10 @@ runCommand "linux-recursive-directory-stream" { } ''
     cat <<'VERUS'
   verus_exec_expr!({
       loop invariant interrupted(call,start,io.history()),
-          io.bindings() == old(io).bindings(), io.entries() == old(io).entries(),
-          io.root_lookup(path@) == old(io).root_lookup(path@), io.no_foreign_cancellation(),
+          io.slots() == old(io).slots(), io.allocations() == old(io).allocations(),
+          io.entries() == old(io).entries(),
+          io.root_lookup(path@) == old(io).root_lookup(path@), io.returning_context(),
+          io.frame() == old(io).frame(),
           decreases io.interruptions_left(call),
       {
           let ghost prior = io.history();

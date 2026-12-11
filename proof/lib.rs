@@ -30,6 +30,8 @@ mod native_directory_stat;
 #[verus_verify]
 mod native_dirstream;
 #[verus_verify]
+mod native_directory;
+#[verus_verify]
 mod native_fdopendir;
 #[verus_verify]
 mod native_readdir;

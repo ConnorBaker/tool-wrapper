@@ -66,6 +66,8 @@ pub(super) open spec fn request(target:Target,fd:i32,allocation:usize)->Request 
 pub(super) trait ScanState: Sized {
     type World;
     spec fn world(&self)->Self::World;
+    spec fn key(&self)->usize;
+    fn handle(&self)->(key:usize) ensures key==self.key();
     spec fn cursor(&self)->Cursor;
     spec fn records(&self)->Records;
     spec fn initialized(&self)->Seq<u8>;
@@ -107,6 +109,7 @@ pub(super) trait Reader: ScanState {
 pub(super) open spec fn same_stream<R:ScanState>(before:R,after:R)->bool {
     &&& before.descriptor()==after.descriptor() && before.allocation()==after.allocation()
     &&& before.libc()==after.libc() && before.world()==after.world()
+    &&& before.key()==after.key()
 }
 
 pub(super) open spec fn same_buffer<R:ScanState>(before:R,after:R)->bool {
