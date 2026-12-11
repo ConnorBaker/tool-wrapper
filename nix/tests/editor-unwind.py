@@ -186,6 +186,59 @@ def reservation_drops(owner):
     )
 
 
+def supervised_parent(mir, abort):
+    # The restoration proof abstracts the guard as a mutable Option. Bind it
+    # to the owned native temporary and its actual compiler cleanup edge.
+    scope = Body(mir, r"::supervise_command\(_1: &mut Command,")
+    launch = scope.call(r"launch::run::<LinuxLaunch, LinuxSignalIo>\(")
+    call = scope.blocks[launch][1][-1]
+    ref = re.search(r"\(copy (_\d+), copy _1, copy _2,", call)[1]
+    saved, initialized, borrowed, *_ = scope.blocks["bb0"][1]
+    initial = re.fullmatch(r"(_\d+) = Option::<ChildSetup<sigset_t, sigaction>>::None;", saved)
+    assert initial, (scope.name, saved)
+    guard = re.fullmatch(rf"(_\d+) = LinuxLaunch {{ saved: move {initial[1]} }};", initialized)
+    assert guard, (scope.name, initialized)
+    scope.check_unwind(launch, abort, (guard[1],))
+    assert borrowed == f"{ref} = &mut {guard[1]};", (scope.name, borrowed, call)
+    for local, assignment in ((guard[1], initialized), (ref, borrowed)):
+        writes = [line for _, lines in scope.blocks.values() for line in lines
+                  if line.startswith(f"{local} = ")]
+        assert writes == [assignment], (scope.name, writes)
+    retired = scope.call(rf"^drop\({guard[1]}\)")
+    assert re.search(RETURN, call)[1] == retired, (scope.name, call)
+
+    # Both callers own the Command. A panic must cross the borrowed driver's
+    # cleanup before entering either caller's Command cleanup.
+    for signature, command in (
+        (r"::run_command\(_1: Command,", "_1"),
+        (r"::supervise\(_1: &mut &Tool, _2: Command,", "_2"),
+    ):
+        owner = Body(mir, signature)
+        supervise = owner.call(r"Tool::supervise_command\(")
+        call = owner.blocks[supervise][1][-1]
+        ref = re.search(r"\(copy (_\d+),", call)[1]
+        assert f"{ref} = &mut {command};" in owner.blocks["bb0"][1], (owner.name, call)
+        owner.check_unwind(supervise, abort, (command,))
+
+    driver = Body(mir, r"^launch::run\(_1: &mut P,")
+    protect = "<P as Parent>::protect(copy _1,"
+    driver.call(re.escape(protect))
+    child = unique(re.findall(r"debug child => (_\d+);", driver.body), "supervised child owner")
+    account = driver.call(r"\baccount::<")
+    call = driver.blocks[account][1][-1]
+    ref = re.search(r"\(copy (_\d+), move _\d+,", call)[1]
+    group = driver.call(r"process::group::Group::shared\(")
+    assert f"{ref} = &mut {child};" in driver.blocks[group][1], (driver.name, call)
+    release = "<P as Parent>::release::<"
+    for block in (group, account):
+        driver.check_unwind(block, abort, (child,), before=(protect,), forbidden=(release,))
+
+    # An escaping panic during explicit restoration leaves the guard armed.
+    restore = driver.call(r"ChildSetup::<.*>::restore::<S>\(")
+    outcome = unique(re.findall(r"debug outcome => (_\d+);", driver.body), "primary outcome owner")
+    driver.check_unwind(restore, abort, (outcome,), before=(protect,), forbidden=(release,))
+
+
 def boundary(mir, abort, signature, call, drops=(), *, file=False):
     body = Body(mir, signature)
     target = body.call(call)
@@ -464,6 +517,7 @@ def check(path, abort):
     reservation_failure(reservation, reserve_block, returned, abort)
     reservation_forwarding(mir)
     terminal_retirement(mir, abort)
+    supervised_parent(mir, abort)
 
     build = reservation.call(r"Builder<<A as Reservation>::Path>>::command\(")
     _, (*statements, call) = reservation.blocks[build]
@@ -577,7 +631,7 @@ def check(path, abort):
     ):
         boundary(mir, abort, signature, call, drops, file=drops == ("file",))
     publication_retirement(mir)
-    print(f"{path.name}: terminal retirement, reservation failure, builder and editor unwind, and publication retirement satisfy the cleanup laws")
+    print(f"{path.name}: parent signal unwind, terminal retirement, reservation, builder, editor and publication cleanup laws hold")
 
 
 def check_descriptor_drop(rust_source):

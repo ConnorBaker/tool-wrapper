@@ -1344,13 +1344,24 @@ observations under the stated wait progress and delivery assumptions.
 [Native child refinement](../proof/native_child.rs) ·
 [Source adapters](../nix/native-child.nix)
 
-Normal release clears the actual guard, leaving its destructor no saved
-state to restore. Destruction while armed consumes the saved state and
-attempts both restorations when the signal adapter is ready for that
-saved pair. The theorem covers returning restoration and assumes Rust
-invokes the destructor during unwinding.
-[Entry and delivery refinement](../proof/native_delivery.rs)
-· [Pinned branches](../nix/native-delivery.nix) · [Linux fixture](../nix/tests/process_lifecycle.py)
+The production post-drop MIR connects the launched guard's borrow to the
+owned `LinuxLaunch` temporary, and checks its destruction on the unwind
+edge before either owning command's cleanup. While supervision still owns
+the child handle, cleanup drops it before the parent guard. Verus follows
+the guarded driver's saved pair into the destructor and proves the two
+restoration replies on returning native calls from the ready phase. Normal
+release clears the saved pair, and an armed destructor takes the pair and
+attempts disposition and mask in order. The MIR check covers both panic
+strategies and rejects a source mutation that wraps the guard in
+`ManuallyDrop`. Progress through earlier callbacks, native operations and
+destructors, and Rust's execution of the checked cleanup edges are external
+contracts. A second escaping cleanup panic terminates the process. An
+aborting panic traverses no unwind edge. Earlier partial restoration may
+already have changed signal state before unwinding.
+[Unwind law](./io-model.md#parent-signal-restoration-during-unwinding) ·
+[Compiler cleanup check](../nix/tests/editor-unwind.py) ·
+[Entry and delivery refinement](../proof/native_delivery.rs) ·
+[Pinned branches](../nix/native-delivery.nix) · [Linux fixture](../nix/tests/process_lifecycle.py)
 
 For a caller-configured supervised command, the native launch law starts
 with the cwd and environment configured on that command. Setting cwd with

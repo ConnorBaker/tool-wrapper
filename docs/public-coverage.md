@@ -39,3 +39,6 @@ described in the matrix.
 The [strong owner scope](./verification.md#strong-owner-lifetime) connects
 `PreparedArgs`, `InputFiles`, `Tool::command` and `Tool::run_command` through
 the descriptor owners captured by their commands.
+
+The [parent signal unwind law](./io-model.md#parent-signal-restoration-during-unwinding)
+tracks attempted restoration before command destruction in the supervised paths.

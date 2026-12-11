@@ -1566,7 +1566,38 @@ order and preserves error priority. A restoration failure during pre-exec
 returns the error to the spawn protocol. The parent explicitly attempts both
 restoration calls on each ordinary post-setup return. The report pairs the
 primary outcome with both restoration results. A setup error carries either
-an unchanged state or the result of rolling back the mask. Disarming the guard requires both calls to have returned for the saved pair. Rust also invokes the guard during unwinding while it is armed. The Verus ordering theorem covers ordinary returns.
+an unchanged state or the result of rolling back the mask. Disarming the
+guard requires both calls to have returned for the saved pair.
+
+### Parent signal restoration during unwinding
+
+A panic that escapes the launch driver can reach the parent signal guard in
+an unwind build. An armed guard takes the saved pair before attempting to
+restore its `SIGCHLD` disposition and then its thread signal mask. A
+returning error from the disposition call still permits the mask attempt.
+The guard discards returning restoration errors and unwinding resumes
+without a `RunReport`. An unarmed or already disarmed guard makes no
+restoration request. A panic before arming can leave earlier setup effects
+in place. A panic during explicit restoration before disarming can leave an
+attempt in the observed prefix, and the armed guard starts with the saved
+`SIGCHLD` disposition again when cleanup reaches it.
+
+When the supervision call unwinds while the driver still owns the child
+handle, its cleanup drops that handle before reaching the signal guard.
+The guard's cleanup precedes the owning command's cleanup in `run_command`
+and the producer's supervisor. A child handle drop alone supplies no
+kill or wait observation. Reaching each cleanup requires that prior
+cleanup returns. A nonreturning call can leave only a prefix, including
+when Linux enters a handler during mask restoration. A second panic
+escaping a cleanup destructor terminates the process. An abort build
+has no panic cleanup requirement. The raw signal effects of these
+requests use the native signal law.
+[Compiler cleanup check](../nix/tests/editor-unwind.py) ·
+[Guard refinement](../proof/native_delivery.rs) ·
+[Raw signal requests](../proof/native_signals.rs)
+
+### Wait and delivery effects
+
 The waiter can observe no state change, stop, continue, terminal status, or error. Signal dispatch is an attempt.
 A matching job-control stop installs the default action for that one signal.
 It samples the process and calling thread identities, queues the selected
