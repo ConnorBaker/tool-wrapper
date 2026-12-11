@@ -93,11 +93,11 @@ trait Observe: launch::Parent {
     ) -> launch::CommandResult<Self::Error>;
 }
 
-fn launch_model<P: Observe, S>(
+fn launch_model<P: Observe>(
     parent: &mut P,
     command: &mut P::Command,
     lease: Option<&<P::Command as HookTarget>::File>,
-    _: &mut S,
+    _: &mut P::Signals,
     pid: i32,
     mask: &P::Mask,
 ) -> launch::Report<P::Error> {
