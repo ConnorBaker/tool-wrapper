@@ -1603,7 +1603,17 @@ requests use the native signal law.
 
 ### Wait and delivery effects
 
-The waiter can observe no state change, stop, continue, terminal status, or error. Signal dispatch is an attempt.
+The waiter can observe no state change, stop, continue, terminal status,
+or error. A public exit status is the full word from a consuming wait on
+the handle established by fork. The same rule applies to a terminal
+status reported during cleanup. Ordinary supervision uses
+`WNOHANG | WUNTRACED | WCONTINUED`. Cleanup can obtain the terminal
+word from its `WNOHANG` probe or its blocking final wait. Either read
+must return the admitted PID and its initialized status. The handle
+identity distinguishes successive children that reuse a PID.
+A report that leaves the child outstanding or has lost ownership
+contains no terminal observation. Linux supplies truthful initialized
+wait replies and exclusive reaping. Signal dispatch is an attempt.
 A matching job-control stop installs the default action for that one signal.
 It samples the process and calling thread identities, queues the selected
 signal to that exact thread through Linux `tgkill`, and unblocks it only if
