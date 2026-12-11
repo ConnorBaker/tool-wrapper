@@ -32,7 +32,7 @@ body '183,190p' "$brown/raw.rs" > "$out/bucket_capacity.rs"
 body '2752,2792p' "$brown/raw.rs" |
   sed 's/self.items/items/;s/fallibility.capacity_overflow()/Failure::CapacityOverflow/;s/self.bucket_mask/bucket_mask/;
     s/unsafe {/\{/;s/self.rehash_in_place(hasher, layout.size, drop)/buckets.rehash(data)/;
-    s/self.resize_inner(/buckets.resize_buckets(data,/;
+    s/self.resize_inner(/transfer::resize(buckets, data,/;
     /^[[:space:]]*alloc,$/d; s/^\([[:space:]]*usize::max.*\),$/\1/;
     /^[[:space:]]*hasher,$/d; /^[[:space:]]*fallibility,$/d; /^[[:space:]]*layout,$/d' > "$out/raw_rehash.rs"
 
@@ -46,3 +46,210 @@ grep -Fxq '            .find_or_find_insert_index(hash, equivalent, hasher)' "$b
   sed -n '910p' "$brown/raw.rs" | sed 's/unlikely(\(.*\))/\1/;s/self.table.growth_left/room/'
   printf 'true } else { false } }\n'
 } > "$out/insert_reserve.rs"
+
+# Keep the typed source and destination, the successful counter writes, and
+# the ownership exchange. Iteration is lowered from for to a verified next.
+{
+  printf 'verus_exec_expr!({\n'
+  sed -n '2898p' "$brown/raw.rs" |
+    sed 's/self.prepare_resize(alloc, layout, \(.*\), fallibility)/buckets.allocate(data, \1)/'
+  sed -n '2904p' "$brown/raw.rs" |
+    sed 's/for full_byte_index in self.full_buckets_indices() {/let mut walk = cursor::start(buckets, data, items);/'
+  cat <<'LAW'
+    let ghost before = cursor::left(buckets,data,&walk);
+    let ghost capacity_before = new_table.growth_left;
+    proof {
+        assert(original.remove_keys(original.dom()) =~= Map::<usize,Key>::empty());
+        assert(buckets.new_slots(&new_table.block).dom().len() == 0);
+    }
+    loop
+        invariant
+            *data == *old(data), before == original.dom(), original == buckets.slots(data),
+            items == before.len(), items <= capacity <= capacity_before, size == 16,
+            keys(original) == old(data)@,
+            new_table.growth_left == capacity_before, new_table.items == 0,
+            new_table.growth_left == buckets.empty_room(&new_table.block),
+            cursor::ready(buckets,data,&walk),
+            forall|i:usize| #[trigger] original.dom().contains(i) ==> i <= buckets.mask(data),
+            cursor::left(buckets,data,&walk).subset_of(before),
+            buckets.pending(&new_table.block) is None, buckets.separate(data,&new_table.block),
+            keys(buckets.new_slots(&new_table.block)) == copied(original,cursor::left(buckets,data,&walk)),
+            buckets.new_slots(&new_table.block).dom().len() + cursor::left(buckets,data,&walk).len() == items,
+        ensures
+            *data == *old(data), buckets.pending(&new_table.block) is None, buckets.separate(data,&new_table.block),
+            buckets.new_slots(&new_table.block).dom().len() == items,
+            items <= capacity <= new_table.growth_left,
+            new_table.growth_left == buckets.empty_room(&new_table.block),
+            keys(buckets.new_slots(&new_table.block)) == old(data)@,
+        decreases cursor::left(buckets,data,&walk).len(),
+    {
+        let ghost left = cursor::left(buckets,data,&walk);
+        let ghost written = buckets.new_slots(&new_table.block);
+        let Some(full_byte_index) = cursor::next(buckets,data,&mut walk) else {
+            proof {
+                assert(cursor::left(buckets,data,&walk) =~= Set::empty());
+                assert(original.remove_keys(cursor::left(buckets,data,&walk)) =~= original);
+            }
+            break;
+        };
+        proof {
+            broadcast use vstd::set::lemma_set_remove_len;
+            assert(cursor::left(buckets,data,&walk).len() + 1 == left.len());
+            assert(original.dom().contains(full_byte_index));
+        }
+LAW
+  sed -n '2906p;2919p;2935,2939p' "$brown/raw.rs" |
+    sed 's/hasher(self, \(.*\))/buckets.hash(data, \1)/;
+         s/let (new_index, _) = new_table.prepare_insert_index(\(.*\))/let new_index = prepare_slot(buckets, data, \&mut new_table.block, \1)/;
+         s/ptr::copy_nonoverlapping(/buckets.copy_key(/
+         s/self.bucket_ptr(\(.*\), layout.size)/data, \1, \&mut new_table.block/
+         s/new_table.bucket_ptr(\(.*\), layout.size)/\1/
+         s/layout.size/size/'
+  cat <<'LAW'
+        proof {
+            broadcast use vstd::set::lemma_set_insert_len;
+            moved_key(written,new_index,original[full_byte_index]);
+            clear_one(original,left,full_byte_index);
+            assert(buckets.new_slots(&new_table.block).dom() =~= written.dom().insert(new_index));
+        }
+    }
+LAW
+  sed -n '2945,2946p;2954,2956p' "$brown/raw.rs" |
+    sed 's/self.items/items/g;s/mem::swap(self, \&mut new_table)/buckets.publish(data, new_table)/'
+  printf '})\n'
+} > "$out/resize_buckets.rs"
+
+# The occupied iterator's two coordinates track the aligned control load and
+# its bucket index. Full control lanes and bit scanning are primitive inputs.
+{
+  printf '{\n'
+  sed -n '2829p;2831p;2834,2840p' "$brown/raw.rs" |
+    sed 's/NonNull::new_unchecked(self.ctrl(\([0-9]*\)).cast::<u8>())/\1/;s/FullBucketsIndices {/Cursor {/;s/current_group: Group::load_aligned(ctrl.as_ptr().cast())/current_group: io.aligned(set,ctrl,width),/
+         /\.match_full()/d; /\.into_iter()/d; s/^ *ctrl,$/                ctrl, width,/;s/items: self.items,/items,/'
+  printf '}\n'
+} > "$out/full_cursor_init.rs"
+
+{
+  printf 'verus_exec_expr!({\n'
+  sed -n '3940p' "$brown/raw.rs" | sed 's/loop {/loop/'
+  cat <<'LAW'
+        invariant
+            valid(io,set,c), c.items == old(c).items,
+            left(io,set,c) == left(io,set,old(c)), c.items > 0,
+            c.items == left(io,set,c).len(),
+            forall|i:usize| #[trigger] io.slots(set).dom().contains(i) ==> i <= io.mask(set),
+        decreases io.mask(set) as int - c.group_first_index,
+    {
+        let ghost before = *c;
+LAW
+  sed -n '3941p' "$brown/raw.rs" | sed 's/self.current_group.next()/io.next_bit(\&mut c.current_group)/'
+  cat <<'LAW'
+            proof {
+                assert(io.bits(&before.current_group).contains(index));
+                assert(left(io,set,&before).contains((before.group_first_index+index) as usize));
+                assert(left(io,set,c) =~= left(io,set,&before).remove((before.group_first_index+index) as usize));
+            }
+LAW
+  sed -n '3944,3945p' "$brown/raw.rs" | sed 's/self.group_first_index/c.group_first_index/'
+  cat <<'LAW'
+        proof {
+            let remaining = left(io,set,&before);
+            assert(remaining.len() > 0);
+            assert(exists|i:usize| #[trigger] remaining.contains(i)) by {
+                if !(exists|i:usize| #[trigger] remaining.contains(i)) {
+                    assert(remaining =~= Set::empty());
+                }
+            }
+            let i = choose|i:usize| #[trigger] remaining.contains(i);
+            assert(io.slots(set).dom().contains(i));
+            assert(i >= before.group_first_index);
+            assert(io.bits(&before.current_group).is_empty());
+            assert(!io.bits(&before.current_group).contains((i-before.group_first_index) as usize));
+            assert(before.group_first_index + before.width <= i <= io.mask(set));
+            vstd::arithmetic::div_mod::lemma_mod_multiples_vanish(1, before.group_first_index as int, before.width as int);
+        }
+LAW
+  sed -n '3969p;3974,3977p' "$brown/raw.rs" |
+    sed 's/self.ctrl = NonNull::new_unchecked(self.ctrl.as_ptr().add(Group::WIDTH));/c.ctrl += c.width;/
+         s/self.current_group = Group::load_aligned(self.ctrl.as_ptr().cast())/c.current_group = io.aligned(set,c.ctrl,c.width);/
+         /\.match_full()/d; /\.into_iter()/d;
+         s/self.group_first_index += Group::WIDTH/c.group_first_index += c.width/'
+  printf '    }\n})\n'
+} > "$out/full_cursor_nonempty.rs"
+
+body '3992,3994p;3999,4004p' "$brown/raw.rs" |
+  sed 's/self.items/c.items/;s/unsafe { self.next_impl() }/next_nonempty(io,set,c)/; /debug_assert!/d' > "$out/full_cursor_next.rs"
+
+body '89,91p' "$brown/raw.rs" |
+  sed 's/self\./probe./g; s/Group::WIDTH/width/g' > "$out/probe_move.rs"
+hash_word=$(sed -n '62s/^ *//p' "$brown/raw.rs")
+body '2449,2454p' "$brown/raw.rs" |
+  sed "s/ProbeSeq/Probe/;s/h1(hash)/($hash_word)/;s/self.bucket_mask/bucket_mask/" > "$out/probe_start.rs"
+
+{
+  printf 'verus_exec_expr!({\n'
+  sed -n '1749p;1751p' "$brown/raw.rs" |
+    sed 's/group.match_empty_or_deleted().lowest_set_bit()/io.first_vacant_lane(block,at,bucket_mask+1,width)/;
+         s/likely(\(.*\))/\1/'
+  cat <<'LAW'
+        let lane = bit.unwrap();
+        proof {
+            vstd::bits::lemma_low_bits_mask_values();
+            lemma_usize_low_bits_mask_is_mod((probe.pos+lane) as usize,level);
+        }
+LAW
+  sed -n '1754,1757p' "$brown/raw.rs" |
+    sed 's/probe_seq.pos/probe.pos/;s/bit.unwrap()/lane/;s/self.bucket_mask/bucket_mask/'
+  printf '})\n'
+} > "$out/probe_index.rs"
+
+{
+  printf 'verus_exec_expr!({\n'
+  sed -n '1711p;1730,1737p' "$brown/raw.rs" |
+    sed 's/unlikely(unsafe { self.is_bucket_full(index) })/io.full(block,index)/;
+         s/index = unsafe {/index = {/;
+         s/Group::load_aligned(self.ctrl(\([0-9]*\)))/let first = io.first_vacant_lane(block,\1,count,width);/
+         /\.match_empty_or_deleted()/d; /\.lowest_set_bit()/d;
+         s/\.unwrap_unchecked()/assert(empty_lane(count,width,0,free,io.new_slots(block).dom()));\n                    let lane = first.unwrap();\n                    proof { walk::short_aligned_first_empty(width,count,io.new_slots(block).dom(),free,lane); }\n                    lane/'
+  printf '})\n'
+} > "$out/probe_fix.rs"
+
+{
+  printf 'verus_exec_expr!({\n'
+  sed -n '1952p' "$brown/raw.rs" |
+    sed 's/self.probe_seq(hash)/walk::start_probe(hash,bucket_mask,Ghost(level),Ghost(width as int))/'
+  cat <<'LAW'
+    let ghost origin = probe_seq.pos;
+    let ghost stop = walk::visit_vacancy(groups,count,width,origin,free);
+    let ghost mut step = 0int;
+LAW
+  sed -n '1953p' "$brown/raw.rs" | sed 's/loop {/loop/'
+  cat <<'LAW'
+        invariant
+            0 <= step <= stop.0, stop.1 < width,
+            probe_seq.pos == probe_pos(origin as int,step,width as int,count as int), probe_seq.pos <= bucket_mask,
+            probe_seq.stride == step * width, probe_seq.stride <= bucket_mask,
+            origin < count, free < count, !io.new_slots(block).dom().contains(free),
+            count == bucket_mask + 1 == pow2(level), level < usize::BITS,
+            bucket_mask == io.block_mask(block), width == io.block_width(block), io.pending(block) is None,
+            width == 8 || width == 16, 2 * bucket_mask + width <= usize::MAX,
+            stop.0 < (if count < width { 1int } else { pow2(groups) as int }),
+            count >= width ==> count == pow2(groups) * width,
+            walk::control_lane(count,width,probe_pos(origin as int,stop.0,width as int,count as int) as usize,stop.1)
+                == Some(free),
+        decreases stop.0-step,
+    {
+        let ghost witness = if step == stop.0 { Some(stop.1) } else { None };
+LAW
+  sed -n '1969p;1971,1972p;1978p;1980,1982p' "$brown/raw.rs" |
+    sed 's/unsafe { Group::load(self.ctrl(\(.*\))) }/\1/;
+         s/self.find_insert_index_in_group(\&group, \&probe_seq)/index_in_group(io,block,group,\&probe_seq,bucket_mask,width,Ghost(level),Ghost(witness))/;
+         s/likely(\(.*\))/\1/;
+         s/self.fix_insert_index(index.unwrap_unchecked())/fix_insert_index(io,block,index.unwrap(),count,width,Ghost(free))/;
+         s/probe_seq.move_next(self.bucket_mask);/assert(step < stop.0);\n            walk::move_next(\&mut probe_seq,bucket_mask,width,Ghost(level),Ghost(origin as int),Ghost(step));\n            proof { step = step + 1; }/'
+  printf '})\n'
+} > "$out/probe_find.rs"
+
+body '1910p;1918p' "$brown/raw.rs" |
+  sed 's/self.find_insert_index(hash)/lookup::find_insert_index(buckets,block,hash)/;
+       s/self.set_ctrl_hash(index, hash);/buckets.mark_full(data,block,index,hash);\n            index/' > "$out/prepare_slot.rs"

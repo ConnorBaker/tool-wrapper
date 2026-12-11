@@ -1,6 +1,9 @@
 //! Returning reservation for the thin collector's pinned standard set.
 
 use std::collections::HashSet;
+#[path = "archive_hash_transfer.rs"]
+mod transfer;
+pub(super) use transfer::Storage;
 use vstd::{
     prelude::*,
     std_specs::{cmp::PartialEqSpec, hash},
@@ -17,11 +20,7 @@ pub(super) open spec fn max_keys(mask:usize) -> nat {
     if mask < 8 { mask as nat } else { ((mask as nat + 1) / 8) * 7 }
 }
 
-pub(super) trait Buckets {
-    type Layout;
-    spec fn room(&self, set:&HashSet<Key>) -> nat;
-    spec fn mask(&self, set:&HashSet<Key>) -> usize;
-    spec fn layouts_and_memory_available(&self) -> bool;
+pub(super) trait Buckets: Storage {
 
     // Expose the three counters on the same set whose contents the collector
     // sees. Rehash and resize perform the raw occupied-bucket transfers.
@@ -34,13 +33,7 @@ pub(super) trait Buckets {
             hash::hash_set_wf(old(set)) ==> hash::hash_set_wf(final(set)),
             self.room(final(set)) + old(set)@.len() == max_keys(self.mask(old(set)));
 
-    fn resize_buckets(&self, set:&mut HashSet<Key>, capacity:usize) -> (r:Result<(),Failure<Self::Layout>>)
-        requires old(set)@.len() <= capacity,
-        ensures final(set)@ == old(set)@,
-            hash::hash_set_wf(old(set)) ==> hash::hash_set_wf(final(set)),
-            self.layouts_and_memory_available() ==> r is Ok,
-            r is Ok ==> self.room(final(set)) + old(set)@.len() >= capacity,
-            r is Err ==> *final(set) == *old(set);
+
 }
 
 fn bucket_mask_to_capacity(bucket_mask:usize) -> (r:usize)
