@@ -1932,17 +1932,32 @@ or interruptions keep winning. [Verified wake model](../src/process/wake.rs)
 · [Linux synchronous signal wait](https://man7.org/linux/man-pages/man2/sigwaitinfo.2.html)
 · [Linux notification implementation](https://codebrowser.dev/linux/linux/kernel/signal.c.html#3743)
 
-Verus follows the native watched-set constructor and the returning
-`sigwaitinfo` path into that model. A positive result supplies a member
-of the watched set and an initialized `si_code`. Rust reads errno once
-only after a libc error. `EINTR` admits retry while every other errno is
-returned unchanged. The packaged musl route retries kernel EINTR inside
-libc before Rust sees a result. The receiver treats any observed `SIGCHLD` as a wake,
-including a notification for a sibling. Each other delivery carries the
-exact native number and the test `si_code == SI_KERNEL`. The code is an
-origin indicator and does not identify the terminal, sender, or target
-group. The shared-group routing law separately assumes that the
-designated kernel terminal signals were sent to that group.
+The native receiver passes the watched signal set and writable siginfo
+storage to Linux `rt_sigtimedwait`, syscall 137 on aarch64 and 128 on
+x86-64. Both pinned libcs use a null timeout and an eight-byte kernel
+signal set. GNU libc makes one returning attempt and maps successful
+`SI_TKILL` to `SI_USER`, preserving the wrapper's `SI_KERNEL` comparison.
+Musl repeats raw `EINTR` on the same request before converting the final
+reply. Each raw attempt extends the supervised child's sequence, in
+order with its waits and forwarded signals. Rust observes the final
+thread-local errno exactly once after a negative libc return. A positive
+return supplies a watched number and an initialized `si_code`.
+[Native receive proof](../proof/native_delivery.rs)
+· [Pinned libc branches](../nix/native-delivery.nix)
+
+The transaction covers an ordinary returning libc cancellation point
+with no cancellation-induced change to the raw reply, including no musl
+masked-cancellation substitution of `ECANCELED`. Service and a finite
+interruption budget are premises for progress through musl's retry loop.
+Foreign cancellation and other signal consumers such as signalfd lie
+outside this execution scope. The ordering and error law applies to
+returning calls. It gives no wall-clock deadline.
+
+Every observed `SIGCHLD`, including one for a sibling, wakes the
+supervisor. Other deliveries retain the native number and the result of
+`si_code == SI_KERNEL`. That code indicates kernel origin. Shared-group
+routing uses a separate premise that the specified terminal signals were
+sent to the shared group.
 For a terminating signal on the CLI path, the native exit proof follows
 the default-disposition attempt, empty-set initialization, singleton
 addition, unblock and re-raise. The unblock uses the set left by

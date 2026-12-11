@@ -1,6 +1,9 @@
 //! Translate a returning synchronous Linux signal observation into supervision state.
 
 pub(super) use crate::signals::Mask;
+use crate::native_commit::{Abi, musl_return};
+use crate::native_fcntl::Target;
+use crate::native_pipes::gnu_return;
 use crate::supervision::{Delivery, SignalKind, WatchedSignals};
 use crate::wake::{self, Notice, Observation as ChildObservation, Schedule, Timeline};
 use vstd::prelude::*;
@@ -60,56 +63,230 @@ verus! {
         }
     }
 
-    pub(super) struct Sample {
-        pub(super) number: i32,
-        pub(super) errno: i32,
-        pub(super) code: i32,
+    pub(super) struct Request {
+        pub(super) number: u32,
+        pub(super) mask: Mask,
+        pub(super) timeout: usize,
+        pub(super) bytes: usize,
     }
 
-    pub(super) closed spec fn notice(o: Sample) -> Receipt {
-        if o.number == -1 {
-            if o.errno == 4 { Ok(Notice::Retry) } else { Err(o.errno) }
-        } else if o.number == 17 {
+    pub(super) struct Attempt {
+        pub(super) request: Request,
+        pub(super) raw: i64,
+        pub(super) code: Option<i32>,
+    }
+
+    pub(super) open spec fn opcode(abi: Abi) -> u32 {
+        if abi is Arm { 137 } else { 128 }
+    }
+
+    pub(super) open spec fn request(abi: Abi, mask: Mask) -> Request {
+        Request { number: opcode(abi), mask, timeout: 0, bytes: 8 }
+    }
+
+    pub(super) closed spec fn notice(o: Attempt) -> Receipt {
+        if o.raw < 0 {
+            if o.raw == -(EINTR as i64) { Ok(Notice::Retry) } else { Err((-o.raw) as i32) }
+        } else if o.raw == 17 {
             Ok(Notice::ChildChanged)
         } else {
-            Ok(Notice::Signal(Delivery { signal: o.number, kind: kind(o.number), from_kernel: o.code == 128 }))
+            let n = o.raw as i32;
+            Ok(Notice::Signal(Delivery { signal: n, kind: kind(n), from_kernel: o.code == Some(128) }))
         }
     }
 
-    // The result discriminant comes from libc; positive receipts are in the
-    // requested blocked set. Only a SIGCHLD receipt can consume its pending bit.
-    pub(super) closed spec fn sample(before: Schedule, after: Schedule, o: Sample) -> bool {
-        &&& if o.number == -1 { 0 < o.errno <= 4095 } else { watched().contains(o.number) }
-        &&& if o.number == 17 { wake::consumed(before,after) }
-            else if o.number > 0 || o.errno == 4 { wake::undrained(before,after) }
+    // A positive number is in the watched set, with initialized siginfo.
+    // Only dequeuing SIGCHLD can clear this blocked notification.
+    pub(super) closed spec fn sample(before: Schedule, after: Schedule, o: Attempt) -> bool {
+        &&& if o.raw < 0 { -4095 <= o.raw && o.code is None }
+            else { o.raw <= 64 && watched().contains(o.raw as i32) && o.code is Some }
+        &&& if o.raw == 17 { wake::consumed(before,after) }
+            else if o.raw > 0 || o.raw == -(EINTR as i64) { wake::undrained(before,after) }
             else { wake::advances(before,after) }
     }
 
     pub(super) closed spec fn pending_errno(history: Seq<ChildObservation>) -> Option<i32> {
         match history.last() {
-            ChildObservation::Receive(Sample { number: -1, errno, .. }) if history.len() > 0 => Some(errno),
+            ChildObservation::Receive(a) if history.len() > 0 && a.raw < 0 => Some((-a.raw) as i32),
             _ => None,
         }
     }
 
-    pub(super) trait Receiver: Timeline {
-        fn wait(&mut self, watched_set: &Mask, output: &mut Option<i32>) -> (number: i32)
-            requires watched_set.members() == watched(), wake::offered(old(self).schedule()),
-                *old(output) is None,
-            ensures final(self).chronology() == old(self).chronology().push(ChildObservation::Receive(final(self).chronology().last()->Receive_0)),
-                final(self).chronology().last()->Receive_0.number == number,
-                sample(old(self).schedule(),final(self).schedule(),final(self).chronology().last()->Receive_0),
-                number != -1 ==> *final(output) == Some(final(self).chronology().last()->Receive_0.code),
-                final(self).owner() == old(self).owner(), wake::same_guard(old(self),final(self));
+    pub(super) trait Receiver: crate::native_stop::Kernel {
+        // Scoped drive premise for libc's internal EINTR loop. The syscall
+        // may block until service, and foreign cancellation does not return.
+        spec fn receive_interrupts(&self) -> nat;
 
-        // The pinned wrapper reads thread-local errno just after the failed libc receipt.
-        fn errno(&mut self) -> (error: i32)
+        fn rt_sigtimedwait(&mut self, call: Request, info: &mut Option<i32>) -> (raw: i64)
+            requires call == request(old(self).target().abi(),call.mask),
+                call.mask.members() == watched(), *old(info) is None,
+                wake::offered(old(self).schedule()),
+            ensures final(self).chronology() == old(self).chronology().push(ChildObservation::Receive(Attempt {
+                    request: call, raw, code: *final(info),
+                })),
+                sample(old(self).schedule(),final(self).schedule(),final(self).chronology().last()->Receive_0),
+                final(self).owner() == old(self).owner(), final(self).target() == old(self).target(),
+                wake::same_guard(old(self),final(self)),
+                old(self).target() is Musl && raw == -4 ==>
+                    final(self).receive_interrupts() < old(self).receive_interrupts();
+
+        // The pinned wrapper reads thread-local errno after the failed libc receipt.
+        fn receive_errno(&mut self) -> (error: i32)
             requires pending_errno(old(self).chronology()) is Some,
             ensures pending_errno(old(self).chronology()) == Some(error),
                 final(self).chronology() == old(self).chronology().push(ChildObservation::ReadErrno(error)),
-                final(self).schedule() == old(self).schedule(),
+                final(self).schedule() == old(self).schedule(), final(self).target() == old(self).target(),
                 final(self).owner() == old(self).owner(), wake::same_guard(old(self),final(self));
     }
+
+
+    spec fn attempts(prior: Seq<ChildObservation>, log: Seq<ChildObservation>, call: Request, end: int) -> bool {
+        forall|i: int| prior.len() <= i < end ==>
+            (#[trigger] log[i] matches ChildObservation::Receive(a) && a.request == call && a.raw == -(EINTR as i64))
+    }
+
+    pub(super) closed spec fn returned(prior: Seq<ChildObservation>, log: Seq<ChildObservation>, call: Request, target: Target) -> bool {
+        &&& wake::prefix(prior,log)
+        &&& prior.len() < log.len()
+        &&& log.last() matches ChildObservation::Receive(attempt)
+        &&& attempt.request == call
+        &&& if target is Gnu { log.len() == prior.len() + 1 } else {
+            attempts(prior,log,call,log.len() - 1) && attempt.raw != -(EINTR as i64)
+        }
+    }
+
+    spec fn signal_number(raw: i64) -> i32 { if raw < 0 { -1i32 } else { raw as i32 } }
+
+    spec fn code(target: Target, value: Option<i32>) -> Option<i32> {
+        if target is Gnu && value == Some(SI_TKILL) { Some(SI_USER) } else { value }
+    }
+
+    proof fn sample_after(a: Schedule, b: Schedule, c: Schedule, observed: Attempt)
+        requires wake::undrained(a,b), sample(b,c,observed),
+        ensures sample(a,c,observed),
+    {
+        if observed.raw == 17 {
+            let at = choose|at: Schedule| #[trigger] wake::consumed_at(b,at,c);
+            wake::undrained_chain(a,b,at);
+            assert(wake::consumed_at(a,at,c));
+        } else if observed.raw > 0 || observed.raw == -(EINTR as i64) {
+            wake::undrained_chain(a,b,c);
+        }
+    }
+
+    fn wait_opcode(abi: Abi) -> (nr: u32)
+        ensures nr == opcode(abi),
+    {
+        match abi { Abi::Arm => WAIT_ARM, Abi::X86 => WAIT_X86 }
+    }
+
+    fn raw_receive<I: Receiver>(io: &mut I, number: u32, set: &Mask, info: &mut Option<i32>,
+        timeout: usize, bytes: usize) -> (raw: i64)
+        requires (Request { number, mask: *set, timeout, bytes }) == request(old(io).target().abi(),*set),
+            set.members() == watched(), *old(info) is None, wake::offered(old(io).schedule()),
+        ensures final(io).chronology() == old(io).chronology().push(ChildObservation::Receive(Attempt {
+                request: request(old(io).target().abi(),*set), raw, code: *final(info),
+            })),
+            sample(old(io).schedule(),final(io).schedule(),final(io).chronology().last()->Receive_0),
+            final(io).owner() == old(io).owner(), final(io).target() == old(io).target(),
+            wake::same_guard(old(io),final(io)),
+            old(io).target() is Musl && raw == -(EINTR as i64) ==>
+                final(io).receive_interrupts() < old(io).receive_interrupts(),
+    {
+        io.rt_sigtimedwait(Request { number, mask: *set, timeout, bytes },info)
+    }
+
+    fn gnu_sigtimedwait<I: Receiver>(io: &mut I, set: &Mask, info: &mut Option<i32>, timeout: usize)
+        -> (result: i32)
+        requires old(io).target() is Gnu, timeout == 0, set.members() == watched(),
+            *old(info) is None, wake::offered(old(io).schedule()),
+        ensures final(io).target() == old(io).target(), final(io).owner() == old(io).owner(),
+            wake::same_guard(old(io),final(io)),
+            returned(old(io).chronology(),final(io).chronology(),request(old(io).target().abi(),*set),old(io).target()),
+            sample(old(io).schedule(),final(io).schedule(),final(io).chronology().last()->Receive_0),
+            result == signal_number(final(io).chronology().last()->Receive_0.raw),
+            *final(info) == code(old(io).target(),final(io).chronology().last()->Receive_0.code),
+    {
+        let target = io.linux_target();
+        let nr = wait_opcode(target.architecture());
+        include!(concat!(env!("NATIVE_DELIVERY"), "/gnu-sigtimedwait.rs"))
+    }
+
+    fn musl_sigtimedwait<I: Receiver>(io: &mut I, set: &Mask, info: &mut Option<i32>, timeout: usize)
+        -> (result: i32)
+        requires old(io).target() is Musl, timeout == 0, set.members() == watched(),
+            *old(info) is None, wake::offered(old(io).schedule()),
+        ensures final(io).target() == old(io).target(), final(io).owner() == old(io).owner(),
+            wake::same_guard(old(io),final(io)),
+            returned(old(io).chronology(),final(io).chronology(),request(old(io).target().abi(),*set),old(io).target()),
+            sample(old(io).schedule(),final(io).schedule(),final(io).chronology().last()->Receive_0),
+            result == signal_number(final(io).chronology().last()->Receive_0.raw),
+            *final(info) == code(old(io).target(),final(io).chronology().last()->Receive_0.code),
+    {
+        let target = io.linux_target();
+        let nr = wait_opcode(target.architecture());
+        let ghost initial = io.chronology();
+        let ghost boot = io.schedule();
+        let ghost call = request(target.abi(),*set);
+        loop
+            invariant timeout == 0, *info is None, set.members() == watched(),
+                target is Musl, target == old(io).target(), io.target() == target, nr == opcode(target.abi()),
+                boot == old(io).schedule(), initial == old(io).chronology(), call == request(target.abi(),*set),
+                io.owner() == old(io).owner(), wake::same_guard(old(io),io),
+                wake::offered(io.schedule()), wake::undrained(boot,io.schedule()),
+                wake::prefix(initial,io.chronology()), attempts(initial,io.chronology(),call,io.chronology().len() as int),
+            decreases io.receive_interrupts(),
+        {
+            let ghost before = io.schedule();
+            let ghost prior = io.chronology();
+            let raw = include!(concat!(env!("NATIVE_DELIVERY"), "/musl-sigtimedwait-call.rs"));
+            proof {
+                let log = io.chronology();
+                let observed = log.last()->Receive_0;
+                assert(wake::prefix(prior,log));
+                wake::prefix_transitive(initial,prior,log);
+                sample_after(boot,before,io.schedule(),observed);
+                assert(attempts(initial,log,call,log.len() - 1)) by {
+                    assert forall|i: int| initial.len() <= i < log.len() - 1 implies
+                        (#[trigger] log[i] matches ChildObservation::Receive(a)
+                            && a.request == call && a.raw == -(EINTR as i64)) by { assert(log[i] == prior[i]); }
+                }
+                if raw == -(EINTR as i64) {
+                    wake::offered_later(before,io.schedule());
+                    assert(attempts(initial,log,call,log.len() as int)) by {
+                        assert forall|i: int| initial.len() <= i < log.len() implies
+                            (#[trigger] log[i] matches ChildObservation::Receive(a)
+                                && a.request == call && a.raw == -(EINTR as i64)) by {
+                            if i == log.len() - 1 { assert(log[i] == log.last()); }
+                        }
+                    }
+                } else {
+                    assert(returned(initial,log,call,target));
+                }
+            }
+            include!(concat!(env!("NATIVE_DELIVERY"), "/musl-sigtimedwait-complete.rs"));
+        }
+    }
+
+    fn libc_wait<I: Receiver>(io: &mut I, set: &Mask, info: &mut Option<i32>) -> (result: i32)
+        requires set.members() == watched(), *old(info) is None, wake::offered(old(io).schedule()),
+        ensures final(io).target() == old(io).target(), final(io).owner() == old(io).owner(),
+            wake::same_guard(old(io),final(io)),
+            returned(old(io).chronology(),final(io).chronology(),request(old(io).target().abi(),*set),old(io).target()),
+            sample(old(io).schedule(),final(io).schedule(),final(io).chronology().last()->Receive_0),
+            result == signal_number(final(io).chronology().last()->Receive_0.raw),
+            *final(info) == code(old(io).target(),final(io).chronology().last()->Receive_0.code),
+    {
+        match io.linux_target() {
+            Target::Gnu(_) => include!(concat!(env!("NATIVE_DELIVERY"), "/gnu-sigwaitinfo.rs")),
+            Target::Musl(_) => include!(concat!(env!("NATIVE_DELIVERY"), "/musl-sigwaitinfo.rs")),
+        }
+    }
+
+    pub(super) closed spec fn signal_calls(log: Seq<ChildObservation>) -> Seq<ChildObservation> {
+        if log.last() is ReadErrno { log.drop_last() } else { log }
+    }
+
 }
 
 #[verus_spec(
@@ -204,7 +381,7 @@ fn read_code(info: Option<i32>) -> i32 {
 #[verus_spec(r =>
     requires result < 0 ==> pending_errno(old(io).chronology()) is Some,
     ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
-        final(io).schedule() == old(io).schedule(),
+        final(io).schedule() == old(io).schedule(), final(io).target() == old(io).target(),
         result < 0 ==> {
             let error = pending_errno(old(io).chronology())->Some_0;
             r == Err(error) && final(io).chronology() == old(io).chronology().push(ChildObservation::ReadErrno(error))
@@ -212,21 +389,25 @@ fn read_code(info: Option<i32>) -> i32 {
         result >= 0 ==> r == Ok(()) && final(io).chronology() == old(io).chronology(),
 )]
 fn check_errno<I: Receiver>(io: &mut I, result: i32) -> Result<(), i32> {
-    include!(concat!(env!("NATIVE_DELIVERY"), "/errno.rs"))
+    include!(concat!(env!("NATIVE_DELIVERY"), "/receive-errno.rs"))
 }
 
 #[verus_spec(r =>
     requires watched_set.members() == watched(), wake::offered(old(io).schedule()),
     ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
+        final(io).target() == old(io).target(), wake::prefix(old(io).chronology(),final(io).chronology()),
         ({
-            let observed = final(io).chronology()[old(io).chronology().len() as int]->Receive_0;
-            let received = old(io).chronology().push(ChildObservation::Receive(observed));
-            &&& final(io).chronology() == if observed.number == -1 {
-                received.push(ChildObservation::ReadErrno(observed.errno))
+            let received = signal_calls(final(io).chronology());
+            let observed = received.last()->Receive_0;
+            &&& returned(old(io).chronology(),received,request(old(io).target().abi(),*watched_set),old(io).target())
+            &&& final(io).chronology() == if observed.raw < 0 {
+                received.push(ChildObservation::ReadErrno((-observed.raw) as i32))
             } else { received }
             &&& r == notice(observed)
-            &&& (r matches Ok(Notice::Signal(_)) ==> observed.number > 0)
+            &&& (r matches Ok(Notice::Signal(_)) ==> observed.raw > 0)
         }),
+        r matches Ok(Notice::Signal(_)) ==> final(io).chronology().len() > old(io).chronology().len()
+            && final(io).chronology().last() is Receive && r == notice(final(io).chronology().last()->Receive_0),
         r matches Ok(Notice::Signal(d)) ==> d.kind == kind(d.signal),
         match r {
             Ok(Notice::ChildChanged) => wake::consumed(old(io).schedule(),final(io).schedule()),

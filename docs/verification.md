@@ -95,7 +95,7 @@ The flake runs Verus, Kani, and native tests. Its Kani gate requires every liste
 
 | Boundary | Connection already checked | Work still open |
 | --- | --- | --- |
-| Signal receipt, child wait and exit | The report retains the primary outcome, any unrestored job-control disposition, direct-child cleanup evidence, and each final restoration result. The detailed output APIs retain that report when completion is skipped. Kani runs the Rust signal and exit adapters against modeled libc calls. For all three job-control stop signals it checks the singleton mask, action restoration, cleanup attempts and both public error fields. [Stop ABI](../proof/signal_stop.rs) A live Linux wait trace checks the vendor PID, flags, retry after interruption and exit status. Verus connects a terminal wait to the returning wrapper's exit byte. [ABI checks](../proof/sigwaitinfo.rs) · [Exit checks](../proof/exit_status.rs) · [Wait trace](../nix/tests/process_lifecycle.py) · [Composition proof](../proof/lib.rs) | Kernel delivery, scheduling and exclusive reaping remain environmental assumptions. [Setup and restoration](../proof/signal_restore.rs) |
+| Signal receipt, child wait and exit | The report retains the primary outcome, any unrestored job-control disposition, direct-child cleanup evidence, and each final restoration result. The detailed output APIs retain that report when completion is skipped. Kani runs the Rust signal and exit adapters against modeled libc calls. For all three job-control stop signals it checks the singleton mask, action restoration, cleanup attempts and both public error fields. [Stop ABI](../proof/signal_stop.rs) A live Linux wait trace checks the vendor PID, flags, retry after interruption and exit status. Verus follows the pinned libc receive paths to Linux and connects a terminal wait to the returning wrapper's exit byte. [ABI checks](../proof/sigwaitinfo.rs) · [Exit checks](../proof/exit_status.rs) · [Wait trace](../nix/tests/process_lifecycle.py) · [Composition proof](../proof/lib.rs) | Kernel delivery, scheduling and exclusive reaping remain environmental assumptions. [Setup and restoration](../proof/signal_restore.rs) |
 | Descriptors and response owners | Verus checks ownership and flag operations for arbitrary collection lengths. With stable bindings and initially private descriptors, a successful restoration recovers the exact descriptor table even after partial enabling. Kani checks concrete Rust reference counts for bounded hooks and public rewrites. At the native response storage entry it checks that a short write either completes and publishes the relocated owner or fails and releases the unpublished slot. [Response storage](../proof/response_storage.rs) The Linux fixture traces memfd creation, duplication and flag changes, including cleanup after failure. [Descriptor fixture](../nix/tests/descriptor_effects.py) · [Response owners](../proof/response_owners.rs) | Rust and Linux supply hook invocation, fork isolation and slot lifetime across exec. For matching successful file reads, an induction relates recursive visits to the pinned GNU expander’s token sequence. Vendor lookup, custom syntax and arbitrary user callbacks retain their own obligations. [Recursive correspondence](../proof/gnu_expansion.rs) [Lexer correspondence](../proof/tujob_gnu.rs) |
 | Artifact writes, direct edits, publication and scratch | The producer and filesystem drivers compose the child's zero wait with the original output path, editor, opened file and file-operation result. Native traces check which file the vendor produced, the editor's write, sync and rename. A direct edit reports its original failure and the separate cleanup observation. Staged publication distinguishes known noninstallation, unknown installation, visible installation with unknown durability, and durable success. Its separate staging-close result preserves cleanup errors after reservation. Explicit scratch release reports the removal evidence. [Composition](../proof/lib.rs) · [Linux trace](../nix/tests/producer_effects.py) · [Staging regression](../src/process/tests.rs) · [Byte contract](../src/file_bytes.rs) | Kani checks the native runner’s binding to the verified launch function with a symbolic result and optional scratch lease, checking the identity of the command retained for diagnostics. Linux supplies the observations made inside that launch and the filesystem operations. [Runner check](../proof/producer_runner.rs) Direct unlink and replacement of an existing destination require stable bindings. Create-only publication enforces absence at rename. Successful publication includes a sync of the directory used by that rename. |
 | Standalone generated output | The initial pathname lookup supplies the stored version. The public edit and byte rewrite pass the same path and callback to the direct driver. Each actual edit event has an admission witness for its exact descriptor and size. After admission, append-mode inspection or snapshot failure invokes no byte callback. Successful reading invokes the supplied returning callback on the exact bytes, including malformed UTF-8. Its observed reply determines the byte effects, cleanup and final report. The error source borrows the primary cause and display retains a failed cleanup separately. [Public refinement](../proof/generated_file.rs) · [Source binding](../nix/public-values.nix) · [Controls](./event-audit.md#files-and-byte-processing) | Stable namespace and admitted descriptor observations, length/content/status through I/O, and a returning callback respecting that stability. Native pread, resize and positioned write supply the physical effects. Linux pathname and metadata operations, Unicode classification, diagnostic writer effects, nested I/O error text, allocation and unwinding supply the primitive contracts. |
@@ -1714,16 +1714,29 @@ lengths. Linux process checks exercise actual fork, exec, and descriptor
 reuse. [Hook harness](../proof/kani.rs) [Command hook](../src/files/hook.rs)
 [Native checks](../src/process/tests.rs)
 
-Verus follows the source of the watched-set constructor and native
-`receive_signal`. It derives receipt classification, raw signal number,
-origin comparison, errno use and the change to the pending model from the
-returning Linux/libc contract. It assumes a successful read supplies the
-watched signal and its initialized code. A received SIGCHLD can carry a
-sibling's notification. Verus rejects inverting the kernel-origin predicate
-or routing a non-EINTR error into a retry. The native exit source refinement
-checks each call's selected signal and argument order. It rejects
-installing an ignored disposition in place of the default.
-[Native delivery and exit proof](../proof/native_delivery.rs)
+Verus follows the native watched-set constructor and `receive_signal`
+through pinned GNU libc and musl to the actual `rt_sigtimedwait` request.
+It checks syscall 137 on aarch64 and 128 on x86-64, the original mask,
+writable siginfo storage, null timeout and eight-byte kernel set. Linux
+supplies a watched value with initialized code or a raw error. GNU libc
+makes one returning attempt and normalizes `SI_TKILL` to `SI_USER`.
+Musl retries `EINTR` on the same operands, recording each attempt before
+the final raw reply. The signal notice and the optional TLS errno read
+derive from that sequence. The source-linked supervisor retains those
+events across forwarding, wait, and cleanup, including a consuming wait
+after a CONT delivery. Verus rejects a 16-byte GNU kernel set, returning
+the interrupted musl attempt, and treating GNU `SI_TKILL` as `SI_KERNEL`.
+The native exit source refinement checks the
+selected signal and call order and rejects an ignored disposition in
+place of the default. [Native delivery and exit proof](../proof/native_delivery.rs)
+· [Pinned libc sources](../nix/native-delivery.nix)
+
+This receipt proof assumes appropriately initialized Linux siginfo,
+ordinary return through the libc cancellation point without cancellation
+substituting a reply, and no competing consumer of the owned notification.
+The musl progress claim assumes a finite number of returning interruptions
+before the decisive call. Nonreturning or masked cancellation and signalfd
+remain outside the verified receive scope.
 
 The Kani signal-receipt harness calls those same production functions.
 Linked C checks the mask against the target's
@@ -3235,13 +3248,14 @@ returning wrapper contract. [Native signal model](../proof/native_exit_signal.rs
 The public APIs compose verified Rust drivers with native adapters. The
 supervised-process theorem connects the same fork handle, the consuming
 wait's full status word, completion and a returning adapter's exit byte.
-One retained child history covers targeted waits, returning libc signal
-receipts and errno reads, and forwarding or cleanup signals. A report
+One retained child history covers targeted waits, raw signal receive
+attempts and errno reads, and forwarding or cleanup signals. A report
 with a terminal status derives it from that history. The native fork
 cut uses the same blocked set observed during the parent's setup.
 The remaining shared-state obligation connects job-control mask changes
-to the actual pre-restoration mask. The native receipt boundary for
-`sigwaitinfo` still needs its raw GNU and musl syscall refinement. The direct-forward proof
+to the actual pre-restoration mask. GNU and musl `sigwaitinfo` derive
+their returning results from the same ordered raw Linux attempts.
+The direct-forward proof
 describes the command handed to exec. Success transfers control to the vendor. A returning exec error goes through
 the wrapper's reporting path. The number of verified
 items counts functions and lemmas. It does not measure whole-program
@@ -3417,7 +3431,7 @@ harnesses and reached all 72 named covers on each architecture.
 | ELF section editing and `object` | The production editor uses the pinned `object` ELF reader for typed headers, section names and file ranges. Verus checks pinned identification and table logic against the byte-coordinate law and verifies the wrapper’s validation and writes over decoded observations. Kani exercises the actual reader on the documented symbolic families. [Object adapter](../src/artifact/object_elf.rs) [Edit policy](../src/artifact/elf.rs) [Dependency harnesses](../proof/object_elf.rs) |
 | GNU archives and `object` | The library still calls `ArchiveFile::parse` and `member` for ordinary thin names. Verus checks that the snapshot serves the right file bytes and that every returned name matches its declared location. A source-extracted Verus proof now identifies the format, selected table and ordinary-member range from common-archive probe observations. It verifies the four-header budget and offset lookups, including the pinned stored/external decision and physical cursor calculation. The wire-name proof covers arbitrary table lengths using first-occurrence semantics. The generic vector and 64-bit little-endian portable one- and two-needle traversals are verified for arbitrary lengths under their load models. The aarch64 and x86_64 wrappers satisfy the same first-match law. The SIMD leaves rely on per-instruction contracts, and the x86_64 dispatch cache relies on atomic load provenance and typed function-pointer round trips. [Admission proof](../proof/archive_admission.rs) Inspecting a containing-archive dependency uses the local GNU nested-name decoder. [Production adapter](../src/archive.rs) [Name validation](../src/archive/index.rs) |
 | Rust standard library | Verus uses library contracts, for example that sorting produces an ordered permutation. Kani can run specific Rust implementations on symbolic inputs: the original wait harness compares every raw wait word to Unix `ExitStatus`, and the command-hook harness executes real `Arc` drops with two owners. This leaves allocation failure, Rust's process-launch implementation and kernel effects as separate obligations. [Sort contract](../src/artifact/elf.rs) [Kani harnesses](../proof/kani.rs) |
-| `libc`, `rustix` and Linux | Kani checks the native receipt through a linked C ABI model, including the watched mask, preservation of errno on failure and the origin of a received signal. It also checks the native setup, restoration and exit-status adapters, named-signal conversion and interrupted retries. Verus checks the shared signal classification and supervision policy. Signal delivery, reaping, fork isolation and descriptor lifetime across exec depend on the kernel. The signal and process fixtures observe these effects on Linux. [Linux model](./io-model.md#process-effects) [Process fixtures](../nix/tests/process_lifecycle.py) |
+| `libc`, `rustix` and Linux | Kani checks the native receipt through a linked C ABI model, including the watched mask, preservation of errno on failure and the origin of a received signal. It also checks the native setup, restoration and exit-status adapters, named-signal conversion and interrupted retries. Verus checks the pinned raw signal receive, shared classification and supervision policy. Signal delivery, reaping, fork isolation and descriptor lifetime across exec depend on the kernel. The signal and process fixtures observe these effects on Linux. [Linux model](./io-model.md#process-effects) [Process fixtures](../nix/tests/process_lifecycle.py) |
 | `tempfile` and the filesystem | The constructor proves that the staging directory basename differs from the destination for every generated suffix. It follows destination preflight, the requested parent and mode, the original staged basename and the returned owner. `Builder::tempdir_in` creates the private directory. Returning publication closes that `TempDir` explicitly and reports the result. Implicit destruction attempts cleanup without a result. The publication proof checks opened-file identity, both syncs, both entry checks, rename mode, and the identity of the destination parent handle. Creation, filesystem namespace changes, and the effects of recursive removal need filesystem contracts. [Staging adapter](../src/output.rs) [Publication protocol](../src/output/publication.rs) |
 
 The ELF name boundary illustrates the tool split. The `object` accessor's

@@ -30,7 +30,7 @@ verus! {
 
     pub(super) enum Observation {
         Wait(crate::native_wait::Attempt),
-        Receive(crate::native_delivery::Sample),
+        Receive(crate::native_delivery::Attempt),
         ReadErrno(i32),
         Kill(crate::native_forward::Kill),
     }
@@ -123,6 +123,22 @@ verus! {
     /// the notification point without another consumer clearing SIGCHLD.
     pub(super) open spec fn still_waiting(s: Schedule, run: spec_fn(nat) -> Schedule) -> bool {
         forall|at: nat| s.now <= at ==> (#[trigger] run(at)).now == at && undrained(s, run(at))
+    }
+
+    pub(super) proof fn offered_later(before: Schedule, after: Schedule)
+        requires offered(before), undrained(before,after),
+        ensures offered(after),
+    {
+        if !after.pending && after.notify_at() <= after.now {
+            assert(undrained(before,after));
+            assert(before.wake_at() <= after.now);
+            assert(after.pending);
+        }
+        assert forall|later: Schedule| #[trigger] undrained(after,later) && after.wake_at() <= later.now
+            implies later.pending by {
+            undrained_chain(before,after,later);
+            if before.wake_at() <= later.now { assert(later.pending); }
+        }
     }
 
     /// Weak scheduling fairness for a blocked receiver: a continuously

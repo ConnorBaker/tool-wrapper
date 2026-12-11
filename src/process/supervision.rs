@@ -294,7 +294,7 @@ proof_trait! {
                 result matches Ok(Notice::Signal(delivery)) ==> {
                     let start = old(self).chronology();
                     let event = final(self).chronology().last();
-                    &&& final(self).chronology() == start.push(event)
+                    &&& final(self).chronology().len() > start.len()
                     &&& event matches wake::Observation::Receive(sample)
                     &&& crate::native_delivery::notice(sample) == Ok(Notice::Signal(Delivery {
                         signal: Self::signal_number(delivery.signal), kind: delivery.kind, from_kernel: delivery.from_kernel,
@@ -511,7 +511,7 @@ pub(super) fn supervise<S: DirectChild>(
             let polled = poll_child(effects);
             proof! {
                 wake::prefix_transitive(old(effects).chronology(),received,effects.chronology());
-                let at = before_receive.len() as int;
+                let at = received.len() - 1;
                 assert(effects.chronology()[at] == received.last());
                 assert(at < effects.chronology().len() - 1);
             }
@@ -532,7 +532,7 @@ pub(super) fn supervise<S: DirectChild>(
             proof! {
                 wake::prefix_transitive(old(effects).chronology(),before_forward,effects.chronology());
                 wake::prefix_transitive(received,before_forward,effects.chronology());
-                let at = before_receive.len() as int;
+                let at = received.len() - 1;
                 assert(effects.chronology()[at] == received.last());
                 if before_forward.len() < effects.chronology().len() {
                     assert(at < effects.chronology().len() - 1 && effects.chronology().last() is Kill);

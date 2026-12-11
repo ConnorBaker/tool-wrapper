@@ -16,7 +16,7 @@ runCommand "linux-native-delivery" { } ''
     echo '{'
     awk '/^fn receive_signal\(/,/^}/' "$app" | sed '1d;$d' | sed \
       -e 's/MaybeUninit::<libc::siginfo_t>::zeroed()/None/' \
-      -e 's/unsafe { libc::sigwaitinfo(watched, info.as_mut_ptr()) }/io.wait(watched_set, \&mut info)/' \
+      -e 's/unsafe { libc::sigwaitinfo(watched, info.as_mut_ptr()) }/libc_wait(io, watched_set, \&mut info)/' \
       -e 's/check_errno(number)/check_errno(io, number)/; s/libc::EINTR/EINTR/; s/io::Error::from_raw_os_error(error)/error/' \
       -e 's/Signal::from_named_raw(number)/named(number)/' \
       -e 's/unsafe { info.assume_init_ref().si_code } == libc::SI_KERNEL/read_code(info) == SI_KERNEL/'
@@ -27,6 +27,7 @@ runCommand "linux-native-delivery" { } ''
     awk '/^fn check_errno\(/,/^}/' "$app" | sed '1d;$d' |       sed 's/unsafe { \*libc::__errno_location() }/io.errno()/'
     echo '}'
   } > "$out/errno.rs"
+  sed 's/io.errno()/io.receive_errno()/' "$out/errno.rs" > "$out/receive-errno.rs"
   {
     echo '{'
     awk '/^fn watched_signals\(/,/^}/' "$app" | sed '1d;$d' | sed \
@@ -94,8 +95,21 @@ runCommand "linux-native-delivery" { } ''
     '*/sysdeps/unix/sysv/linux/bits/signum-arch.h' '*/bits/signum-generic.h' \
     '*/sysdeps/posix/raise.c' '*/sysdeps/posix/signal.c' '*/signal/sigaction.c' '*/stdlib/abort.c' '*/nptl/pthread_kill.c' \
     '*/nptl/pthread_sigmask.c' '*/sysdeps/unix/sysv/linux/libc_sigaction.c' \
-    '*/sysdeps/unix/sysv/linux/sigprocmask.c'
+    '*/sysdeps/unix/sysv/linux/sigprocmask.c' \
+    '*/sysdeps/unix/sysv/linux/sigwaitinfo.c' '*/sysdeps/unix/sysv/linux/sigtimedwait.c' \
+    '*/sysdeps/unix/sysv/linux/kernel-features.h' '*/nptl/cancellation.c' '*/sysdeps/unix/sysdep.h' \
+    '*/sysdeps/unix/sysv/linux/aarch64/syscall_cancel.S' '*/sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S' \
+    '*/sysdeps/unix/sysv/linux/aarch64/arch-syscall.h' '*/sysdeps/unix/sysv/linux/x86_64/64/arch-syscall.h' \
+    '*/sysdeps/unix/sysv/linux/bits/siginfo-consts.h'
   sha256sum --check <<'HASHES'
+  446d1c74e9b04c359f3b6b6b875019d949052b967eb5c6480e7d2f7e469df6b9  sysdeps/unix/sysv/linux/sigwaitinfo.c
+  6c2597a35e6a3e6bb86b905229994b69a72983e4e13a47aed93f35fc2d85a22e  sysdeps/unix/sysv/linux/sigtimedwait.c
+  bbb8ab5aed26002dd50de8ce0f95acde802dc4f562779ececfa9198beaa0afaf  sysdeps/unix/sysv/linux/kernel-features.h
+  cd92028ed11c634751d7fca1f5114c4de0fd0dc3092cf5e435560af0b0965443  nptl/cancellation.c
+  386a679967870ed6dbec6fff5b0120d1b865a6e422575792b6eee374e8b873da  sysdeps/unix/sysdep.h
+  f0ecf5320282f50e2e3e750268061c404a499045f7ef0e487242b89977b0e8e2  sysdeps/unix/sysv/linux/aarch64/syscall_cancel.S
+  61fb63f8b6e3a139a8e3c2f5f3a3f8971817ba463f54eeb905c661015fa44018  sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S
+  35baefa3a44cc71c0446cf09c90daa3a099f8f5584f802d69288e64a08851969  sysdeps/unix/sysv/linux/bits/siginfo-consts.h
   29ecbc1f5c91f6455904f2ba653744dac471be7ff49ee744fcdf03742ef69113  signal/sigempty.c
   dcb03249ef1d316ab1c228f6c7820cee3c3b4a816fc353edf49addfd3b8b1f94  signal/sigaddset.c
   f6a032b90f3ef436d337b0a1c3290fbea5ceccc142c989b2c4ba44f2f514896c  sysdeps/unix/sysv/linux/sigsetops.h
@@ -162,12 +176,41 @@ runCommand "linux-native-delivery" { } ''
     echo '}'
   } > "$out/gnu-add.rs"
 
+  # LP64 selects the one-call GNU time64 path. Both supported syscall
+  # headers provide the native number and no distinct time64 alternate.
+  gnu_linux=sysdeps/unix/sysv/linux
+  grep -Fq '__WORDSIZE == 64' "$gnu_linux/kernel-features.h"
+  grep -Fq 'define __NR_rt_sigtimedwait_time64 __NR_rt_sigtimedwait' "$gnu_linux/sigtimedwait.c"
+  grep -Fxq '#define __NR_rt_sigtimedwait 137' "$gnu_linux/aarch64/arch-syscall.h"
+  grep -Fxq '#define __NR_rt_sigtimedwait 128' "$gnu_linux/x86_64/64/arch-syscall.h"
+  for header in "$gnu_linux/aarch64/arch-syscall.h" "$gnu_linux/x86_64/64/arch-syscall.h"; do
+    if grep -q 'rt_sigtimedwait_time64' "$header"; then exit 1; fi
+  done
+  grep -Fq '#define __NSIG_WORDS (ALIGN_UP ((_NSIG - 1), ULONG_WIDTH) / ULONG_WIDTH)' "$ops"
+  grep -Fq '#define __NSIG_BYTES (__NSIG_WORDS * (ULONG_WIDTH / UCHAR_WIDTH))' "$ops"
+  grep -Fq 'result == -EINTR && cancel_enabled_and_canceled (ch)' nptl/cancellation.c
+  sed -n '25s/return __sigtimedwait (set, info, NULL);/gnu_sigtimedwait(io, set, info, 0)/p' \
+    "$gnu_linux/sigwaitinfo.c" > "$out/gnu-sigwaitinfo.rs"
+  {
+    echo '{'
+    sed -n '31,32p;61,62p;64p' "$gnu_linux/sigtimedwait.c" | sed \
+      -e 'N; s/result = SYSCALL_CANCEL (rt_sigtimedwait_time64, set, info, timeout,\n[[:space:]]*__NSIG_BYTES);/let result = gnu_return(raw_receive(io,nr,set,info,timeout,8)).0;/' \
+      -e 's/if (result != -1 \&\& info != NULL \&\& info->si_code == SI_TKILL)/if result != -1 \&\& *info == Some(SI_TKILL) {/' \
+      -e 's/info->si_code = SI_USER;/*info = Some(SI_USER); }/; s/return result;/result/'
+    echo '}'
+  } > "$out/gnu-sigtimedwait.rs"
+
   # The active 64-bit musl route has no timeout and retries raw EINTR.
   (
     cd ${muslSrc}
     sha256sum --check <<'HASHES'
   81bb0d0abe09554c24ee017b7330294a32eaaa9fa1554c5fc14f826336616a5f  src/signal/sigwaitinfo.c
   b4a019683d8993f48d6337acb3587fa522c45bc02e138d7c78008bf7918f702f  src/signal/sigtimedwait.c
+  9bf39f2e3d932dcee04e145bc7fce93f2f6908d08f3a0512a20d642450c437c2  src/thread/__syscall_cp.c
+  aedb26402bbafc18e00129040379d906f9e391302e41752584e3ac1ac3259fb1  src/thread/pthread_cancel.c
+  5216f39b30b3a5ba66cbba9b1d5096f76de744110977d6be84b08d5fbc033a53  src/thread/aarch64/syscall_cp.s
+  3d84c844e6a26b934f80fd35e0c7d814b184e489fdd71cd95b176b8ed15be618  src/thread/x86_64/syscall_cp.s
+  4f9158fa2a76d09d5e51c432c47f3ea67eb5ded62b3964cb277791a4997b79c8  src/internal/syscall.h
   9cd943f0b64dc05f8e4e6e44ed996c37c26e11a6fcbcb6c909efc74fa3fe63b3  src/signal/sigemptyset.c
   cd1ca87b0c108ddb9fbb90f0fb869c9f051aacb0b483d542d2a7588873f7e558  src/signal/sigaddset.c
     5ffb46a04122de060329c46c1d3a0410db1fd9a629745bba75525365dfc01cd0  src/signal/signal.c
@@ -197,6 +240,8 @@ runCommand "linux-native-delivery" { } ''
       -e 's/int ret = syscall(SYS_tkill, __pthread_self()->tid, sig);/let tid = io.thread_tid(); let ret = io.tkill(tid, number);/' \
       -e 's/__restore_sigs(\&set);/io.restore_mask(SIG_SETMASK, set, Ghost(number));/' \
       -e 's/return ret;/ret/' | block > "$out/musl-raise.rs"
+    grep -Eq '^#define __NR_rt_sigtimedwait[[:space:]]+137$' arch/aarch64/bits/syscall.h.in
+    grep -Eq '^#define __NR_rt_sigtimedwait[[:space:]]+128$' arch/x86_64/bits/syscall.h.in
     for arch in aarch64 x86_64; do
       grep -Fxq '#define _NSIG 65' "arch/$arch/bits/signal.h"
     done
@@ -210,8 +255,22 @@ runCommand "linux-native-delivery" { } ''
         -e 's@set->__bits\[s/8/sizeof \*set->__bits\] |= 1UL<<(s\&8\*sizeof \*set->__bits-1);@proof! { assert(s / 8 / 8 == 0); assert((s \& 63) == s) by (bit_vector) requires s < 64; } mask.word |= 1u64 << (s \& 63);@'
       echo '}'
     } > "$out/musl-add.rs"
-    test "$(sed -n '5p' src/signal/sigwaitinfo.c)" = "$(printf '\treturn sigtimedwait(mask, si, 0);')"
-    test "$(sed -n '30p' src/signal/sigtimedwait.c)" = "$(printf '\twhile (ret==-EINTR);')"
+    for arch in aarch64 x86_64; do
+      grep -Eq '^#define _NSIG 65$' "arch/$arch/bits/signal.h"
+      if grep -q 'rt_sigtimedwait_time64' "arch/$arch/bits/syscall.h.in"; then exit 1; fi
+    done
+    sed -n '5s/return sigtimedwait(mask, si, 0);/musl_sigtimedwait(io, set, info, 0)/p' \
+      src/signal/sigwaitinfo.c > "$out/musl-sigwaitinfo.rs"
+    sed -n '22s/return __syscall_cp(SYS_rt_sigtimedwait, mask, si, ts, _NSIG\/8);/raw_receive(io,nr,set,info,timeout,8)/p' \
+      src/signal/sigtimedwait.c > "$out/musl-sigtimedwait-call.rs"
+    test "$(sed -n '29p' src/signal/sigtimedwait.c | xargs)" = 'do ret = do_sigtimedwait(mask, si, timeout);'
+    {
+      echo '{'
+      sed -n '30,31p' src/signal/sigtimedwait.c | sed \
+        -e 's/while (ret==-EINTR);/if raw != -(EINTR as i64) {/' \
+        -e 's/return __syscall_ret(ret);/return musl_return(raw).0; }/'
+      echo '}'
+    } > "$out/musl-sigtimedwait-complete.rs"
   )
 
   (
@@ -266,6 +325,8 @@ runCommand "linux-native-delivery" { } ''
   HASHES
   sed -n 's/^pub const __NR_getpid: u32 = \(.*\);/const PID_AARCH64: u32 = \1;/p' src/aarch64/general.rs > "$out/pid-opcodes.rs"
   sed -n 's/^pub const __NR_getpid: u32 = \(.*\);/const PID_X86_64: u32 = \1;/p' src/x86_64/general.rs >> "$out/pid-opcodes.rs"
+  sed -n 's/^pub const __NR_rt_sigtimedwait: u32 = \(.*\);/const WAIT_ARM: u32 = \1;/p' src/aarch64/general.rs > "$out/wait-opcodes.rs"
+  sed -n 's/^pub const __NR_rt_sigtimedwait: u32 = \(.*\);/const WAIT_X86: u32 = \1;/p' src/x86_64/general.rs >> "$out/wait-opcodes.rs"
   abi=src/${stdenv.hostPlatform.parsed.cpu.name}
   for s in $signals; do
     sed -n "s/^pub const SIG$s: u32 = \(.*\);/const SIG$s: i32 = \1;/p" "$abi/general.rs"
@@ -275,6 +336,12 @@ runCommand "linux-native-delivery" { } ''
   cat "$out/mask-operations.rs" >> "$out/constants.rs"
   sed -n 's/^pub const SI_KERNEL: u32 = \(.*\);/const SI_KERNEL: i32 = \1;/p' "$abi/general.rs" >> "$out/constants.rs"
   sed -n 's/^pub const EINTR: u32 = \(.*\);/const EINTR: i32 = \1;/p' "$abi/errno.rs" >> "$out/constants.rs"
+
+  cat "$out/wait-opcodes.rs" >> "$out/constants.rs"
+  sed -n 's/^pub const SI_USER: u32 = \(.*\);/const SI_USER: i32 = \1;/p; s/^pub const SI_TKILL: i32 = \(.*\);/const SI_TKILL: i32 = \1;/p' "$abi/general.rs" >> "$out/constants.rs"
+  for f in gnu-sigwaitinfo gnu-sigtimedwait musl-sigwaitinfo musl-sigtimedwait-call musl-sigtimedwait-complete receive-errno; do
+    test -s "$out/$f.rs"
+  done
 
   for fragment in watched receive errno mask gnu-empty gnu-add musl-empty musl-add named rustix constants exit exit-reset exit-unblock exit-raise new-pid getpid pid-word raw-pid pid-opcodes supervise-command run-command protect-guard release-guard drop-guard; do
     test -s "$out/$fragment.rs"
