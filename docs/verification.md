@@ -303,6 +303,9 @@ proof assumes the publication cut's Linux slot sample and the traversal
 view describe the same map. An admitted scope before the no-follow lookup
 is enough for traversal because lookup preserves that physical frame and
 returning context. The lookup-error case needs no traversal scope.
+Allowing successful lookup to enter traversal without an admitted scope
+fails the removal proof. The native retained-pathname fixture distinguishes
+the current pathname binding from the directory created earlier.
 Identification with the original reservation requires the separate stable
 pathname premise.
 The native destructor handles an unused pending owner without any
