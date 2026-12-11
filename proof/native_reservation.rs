@@ -300,8 +300,8 @@ spec fn probe_received<K:PathStatus>(
     before:&K, after:&K, target:Target, path:Seq<u8>, r:Result<Stat,i32>,
 ) -> bool {
     &&& status::unchanged(before,after)
-    &&& before.history().is_prefix_of(after.history())
-    &&& status::observed(target,before.linked(),path,after.history().skip(before.history().len() as int),r)
+    &&& before.status_history().is_prefix_of(after.status_history())
+    &&& status::observed(target,before.linked(),path,after.status_history().skip(before.status_history().len() as int),r)
 }
 
 pub(super) closed spec fn admits_cleanup<K:Branch+PathStatus>(
