@@ -1,6 +1,9 @@
 //! Refine the registered launch hook and the pinned Rust spawn error packet.
 
 use crate::launch::{self, ChildPhase, ChildSetup, ChildStep, ParentDeath};
+use crate::native_delivery::Mask;
+use crate::native_pipes::{Command, CommandHook, ForkFields};
+use crate::native_signals::Action;
 use crate::signals::{self, SignalIo};
 use vstd::prelude::*;
 
@@ -201,4 +204,31 @@ fn registered_callback<K: Linux, S: SignalIo<Error = i32>>(
         }
         Ok(step) => Ok(step),
     }
+}
+
+// The fork report carries the exact appended callback sequence. Earlier
+// returning hooks have succeeded when the dispatcher reaches the last slot.
+#[verus_spec(r =>
+    requires fork@ == command.fork_fields(),
+        command.hooks@.last() == CommandHook::Supervisor(setup@),
+        command.hooks@.len() > 0,
+        old(death).phase() is BeforeRegistration,
+        old(signals).phase() == signals::Phase::Ready(setup@.saved().1, setup@.saved().2),
+    ensures launch::child_reply(&setup@, final(death).phase(), final(signals).phase()) == Some(r),
+)]
+pub(super) fn retained_callback<
+    D: ParentDeath<Error = i32>,
+    S: SignalIo<Error = i32, Mask = Mask, Child = Action>,
+>(
+    fork: Ghost<ForkFields>,
+    command: &Command,
+    setup: Ghost<ChildSetup<Mask, Action>>,
+    death: &mut D,
+    signals: &mut S,
+) -> Result<ChildStep, i32> {
+    let CommandHook::Supervisor(captured) = &command.hooks[command.hooks.len() - 1] else {
+        unreachable!()
+    };
+    proof! { assert(*captured == setup@); }
+    callback(death, signals, captured)
 }

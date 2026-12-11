@@ -90,6 +90,8 @@ pub(super) enum CommandHook {
     Supervisor(ChildSetup<Mask,Action>),
 }
 
+pub(super) type ForkFields = ((int,Option<i32>),Seq<CommandHook>);
+
 pub(super) struct Command {
     pub(super) stdin: Option<Stdio>,
     pub(super) stdout: Option<Stdio>,
@@ -128,7 +130,7 @@ impl Command {
         prior.hooks@.lemma_filter_push(entry,|h: CommandHook| h is Lease);
     }
 
-    pub(super) open spec fn fork_fields(&self) -> ((int,Option<i32>),Seq<CommandHook>) {
+    pub(super) open spec fn fork_fields(&self) -> ForkFields {
         (self.invocation(),self.hooks@)
     }
 }
@@ -136,13 +138,13 @@ impl Command {
 pub(super) struct Process {
     pid: i32,
     identity: Ghost<int>,
-    command: Ghost<((int,Option<i32>),Seq<CommandHook>)>,
+    command: Ghost<ForkFields>,
 }
 
 impl Process {
     pub(super) closed spec fn key(&self) -> (int,i32) { (self.identity@,self.pid) }
 
-    pub(super) closed spec fn fork_fields(&self) -> ((int,Option<i32>),Seq<CommandHook>) { self.command@ }
+    pub(super) closed spec fn fork_fields(&self) -> ForkFields { self.command@ }
 }
 
 struct Endpoint {
@@ -1656,12 +1658,18 @@ verus! {
 pub(super) closed spec fn prepared_fork(command: &Command, ours: StdioPipes, child: ChildPipes) -> bool {
     prepared(command,Stdio::Inherit,true,ours,child)
 }
+
+pub(super) open spec fn same_high(before: DescriptorTable, after: DescriptorTable) -> bool {
+    forall|fd:u32| 3 <= fd ==> (#[trigger] after.contains_key(fd)) == before.contains_key(fd)
+        && (before.contains_key(fd) ==> after[fd] == before[fd])
+}
 }
 
 #[verus_spec(r =>
     requires prepared_fork(command,ours@,*child),
         guarded(original@,old(io).table()),
     ensures routes(child.sources(),recorded(old(io)),recorded(final(io)),r),
+        same_high(old(io).table(),final(io).table()),
         r == Ok(()) ==> forall|slot:u32| slot < 3 ==>
             #[trigger] after_exec(slot,final(io).table()) ==
                 operand(child.sources(),slot,original@,old(io).table()),
@@ -1678,6 +1686,13 @@ pub(super) fn guarded_remap<K: ForkChild>(
     proof! {
         reveal(prepared_fork);
         prepared_peers(command,Stdio::Inherit,true,ours@,*child);
+        let after = recorded(io);
+        let (states,results) = choose|states: Seq<Snapshot>, results: Seq<Result<(),i32>>|
+            route_prefix(child.sources(),before,after,result,states,results);
+        assert forall|fd:u32| 3 <= fd implies (#[trigger] after.table.contains_key(fd)) == before.table.contains_key(fd)
+            && (before.table.contains_key(fd) ==> after.table[fd] == before.table[fd])
+        by { preserved(child.sources(),states,results,0,results.len() as int,fd); }
+
         if result == Ok(()) {
             assert forall|slot:u32| slot < 3 implies
                 #[trigger] after_exec(slot,io.table()) ==

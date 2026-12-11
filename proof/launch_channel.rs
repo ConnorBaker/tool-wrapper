@@ -6,6 +6,9 @@ use crate::pre_exec::{
     valid_packet_footer,
 };
 use crate::stdio_guard::occupied as reserved_stdio;
+use crate::{
+    child_setup, command_setup, native_group, native_invocation, native_pipes, supervised_command,
+};
 use vstd::prelude::*;
 
 macro_rules! pinned {
@@ -308,6 +311,117 @@ fn send_error<K: Linux>(io: &mut K, output: i32, raw: Option<i32>) -> (end: Chil
 {
     let bytes = encode_error(raw);
     pinned!("send")
+}
+
+enum HookDisposition { Continue, Terminal(ChildEnd) }
+
+fn supervisor_terminal<
+    K: Linux,
+    D: crate::launch::ParentDeath<Error = i32>,
+    S: crate::signals::SignalIo<
+        Error = i32, Mask = crate::native_delivery::Mask, Child = crate::native_signals::Action,
+    >,
+>(
+    io: &mut K, output: i32, fork: Ghost<native_pipes::ForkFields>, command: &native_pipes::Command,
+    setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
+    death: &mut D, signals: &mut S,
+) -> (decision: HookDisposition)
+    requires fork@ == command.fork_fields(),
+        command.hooks@.len() > 0,
+        command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),
+        old(death).phase() is BeforeRegistration,
+        old(signals).phase() == crate::signals::Phase::Ready(setup@.saved().1,setup@.saved().2),
+        output >= 3, old(io).table().contains_key(output as u32),
+    ensures final(io).table() == old(io).table(),
+        match crate::launch::child_reply(&setup@,final(death).phase(),final(signals).phase()) {
+            Some(Ok(crate::launch::ChildStep::Exec)) => decision is Continue
+                && final(io).trace() == old(io).trace(),
+            Some(Ok(crate::launch::ChildStep::Exit(code))) =>
+                decision == HookDisposition::Terminal(ChildEnd::Exit(code))
+                && final(io).trace() == old(io).trace(),
+            Some(Err(errno)) => final(io).trace().drop_last() == old(io).trace()
+                && final(io).trace().len() == old(io).trace().len() + 1
+                && (final(io).trace().last() matches Event::Send(fd, bytes, reply)
+                    && fd == output && packet(bytes,errno)
+                    && decision == HookDisposition::Terminal(
+                        if reply == Ok(8usize) { ChildEnd::Exit(1) } else { ChildEnd::Abort })),
+            None => false,
+        },
+{
+    match crate::pre_exec::retained_callback(fork,command,setup,death,signals) {
+        Err(errno) => HookDisposition::Terminal(send_error(io,output,Some(errno))),
+        Ok(crate::launch::ChildStep::Exit(code)) => HookDisposition::Terminal(ChildEnd::Exit(code)),
+        Ok(crate::launch::ChildStep::Exec) => HookDisposition::Continue,
+    }
+}
+
+spec fn terminal_writer(trace: Seq<Event>, before: Seq<Event>, output: i32,
+    end: Option<ChildEnd>, step: Option<Result<crate::launch::ChildStep,i32>>) -> bool {
+    if trace == before {
+        match end {
+            None => step == Some(Ok(crate::launch::ChildStep::Exec)),
+            Some(ChildEnd::Exit(code)) => step == Some(Ok(crate::launch::ChildStep::Exit(code))),
+            Some(ChildEnd::Abort) => false,
+        }
+    } else {
+        &&& trace.drop_last() == before
+        &&& !(step matches Some(Ok(crate::launch::ChildStep::Exit(_))))
+        &&& trace.last() matches Event::Send(fd,bytes,reply)
+            && fd == output
+            && (step matches Some(Err(errno)) ==> packet(bytes,errno))
+            && end == Some(if reply == Ok(8usize) { ChildEnd::Exit(1) } else { ChildEnd::Abort })
+    }
+}
+
+// Split the pinned Rust closure loop at its registered last slot. The
+// invocation receipt ties its group, all preceding slots, and the supervisor
+// capture to the command that prepared stdio and will transfer the image.
+fn supervised_child_command<
+    K: Linux, F: native_pipes::ForkChild, I: command_setup::Linux,
+    C: supervised_command::Child, G: native_group::Child, P: native_invocation::Linux,
+    D: crate::launch::ParentDeath<Error = i32>,
+    S: crate::signals::SignalIo<
+        Error = i32, Mask = crate::native_delivery::Mask, Child = crate::native_signals::Action,
+    >,
+>(
+    io: &mut K, output: i32, fork: Ghost<native_pipes::ForkFields>, command: child_setup::Inputs,
+    tail: supervised_command::Dispatch, fds: &mut F, ids: &mut I,
+    directory: &mut C, group: &mut G, pipe: &mut P,
+    setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
+    death: &mut D, signals: &mut S,
+) -> (end: Option<ChildEnd>)
+    requires child_setup::admissible(command,old(fds),old(group)),
+        tail.command == command.command,
+        fork@ == command.command.fork_fields(),
+        command.command.hooks@.len() > 0,
+        command.command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),
+        old(death).phase() is BeforeRegistration,
+        old(signals).phase() == crate::signals::Phase::Ready(setup@.saved().1,setup@.saved().2),
+        !(old(pipe).errno_state() is Pending),
+        old(pipe).image().1 != native_invocation::libc::SIG_ERR,
+        output >= 3, old(io).table() == old(fds).table(),
+        old(io).table().contains_key(output as u32),
+        old(io).table()[output as u32].close_on_exec,
+    ensures final(io).table() == old(io).table(),
+        final(fds).table().contains_key(output as u32),
+        final(fds).table()[output as u32] == old(io).table()[output as u32],
+        terminal_writer(final(io).trace(),old(io).trace(),output,end,
+            crate::launch::child_reply(&setup@,final(death).phase(),final(signals).phase())),
+        end is None ==> crate::inheritance::after_exec(output as u32,final(fds).table()) is None,
+{
+    macro_rules! observe_slot {
+        () => {
+            proof! {
+                let before = old(fds).table();
+                let after = fds.table();
+                let fd = output as u32;
+                assert(native_pipes::same_high(before,after));
+                assert(after.contains_key(fd));
+                assert(after[fd] == before[fd]);
+            }
+        };
+    }
+    include!(concat!(env!("RUST_EXEC_TAIL"), "/supervised-fork-command.rs"))
 }
 
 // The ordinary peer can queue just its single error record. The channel

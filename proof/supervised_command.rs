@@ -53,7 +53,7 @@ macro_rules! check_exec_attempt {
 
 verus! {
 
-type Bytes = Vec<u8>;
+pub(super) type Bytes = Vec<u8>;
 type Entry = (Bytes, Bytes);
 type Env = Vec<Bytes>;
 
@@ -690,7 +690,7 @@ spec fn hook_prefix(events: Seq<Effect>, limit: usize) -> bool {
         ((#[trigger] events[i]) matches Effect::Hook(index, _, _, Ok(())) && index == i)
 }
 
-spec fn hook_run(events: Seq<Effect>, count: usize, reply: Result<(),i32>) -> bool {
+pub(super) closed spec fn hook_run(events: Seq<Effect>, count: usize, reply: Result<(),i32>) -> bool {
     match reply {
         Ok(()) => events.len() == count && hook_prefix(events, count),
         Err(error) => events.len() > 0 && events.len() <= count
@@ -699,7 +699,7 @@ spec fn hook_run(events: Seq<Effect>, count: usize, reply: Result<(),i32>) -> bo
     }
 }
 
-fn run_hooks<C: Child>(io: &mut C, count: usize) -> (r: Result<(), i32>)
+pub(super) fn run_hooks<C: Child>(io: &mut C, count: usize) -> (r: Result<(), i32>)
     ensures old(io).trace().is_prefix_of(final(io).trace()),
         hook_run(final(io).trace().skip(old(io).trace().len() as int),count,r),
 {
@@ -757,7 +757,7 @@ fn install<C: Child>(io: &mut C, maybe_envp: Option<usize>) -> (saved: Option<us
     pinned!("install")
 }
 
-spec fn attempt(program: Seq<u8>, argv: Seq<Bytes>, cwd: usize, inherited: usize,
+pub(super) closed spec fn attempt(program: Seq<u8>, argv: Seq<Bytes>, cwd: usize, inherited: usize,
     override_env: Option<usize>, result: Result<(), i32>) -> Seq<Effect>
 {
     let before = match override_env {
@@ -771,7 +771,7 @@ spec fn attempt(program: Seq<u8>, argv: Seq<Bytes>, cwd: usize, inherited: usize
     } else { Seq::empty() }
 }
 
-fn child_exec<C: Child>(io: &mut C, program: &[u8], argv: &[Bytes], env: Option<usize>)
+pub(super) fn child_exec<C: Child>(io: &mut C, program: &[u8], argv: &[Bytes], env: Option<usize>)
     -> (r: Result<(), i32>)
     ensures old(io).trace().is_prefix_of(final(io).trace()),
         final(io).directory() == old(io).directory(),
@@ -866,6 +866,45 @@ fn child<C: Child>(io: &mut C, cwd: Option<&[u8]>, hooks: usize,
 {
     let ghost start = io.trace();
     pinned!("child")
+}
+
+
+pub(super) struct Dispatch<'a> {
+    pub(super) command: &'a crate::native_pipes::Command,
+    pub(super) program: &'a [u8],
+    pub(super) argv: &'a [Bytes],
+    pub(super) env: Option<usize>,
+}
+
+pub(super) closed spec fn dispatched<C: Child>(entry: &C, end: &C, cmd: Dispatch, r: Result<(),i32>) -> bool {
+    &&& entry.trace().is_prefix_of(end.trace())
+    &&& {
+        let log = end.trace().skip(entry.trace().len() as int);
+        ||| r is Err && hook_run(log,cmd.command.hooks.len(),r)
+        ||| exists|observed: Seq<Effect>,cwd: usize,env: usize|
+            hook_run(observed,cmd.command.hooks.len(),Ok(())) && log ==
+                observed + attempt(cmd.program@,cmd.argv@,cwd,env,cmd.env,r)
+    }
+}
+
+pub(super) fn dispatch<C: Child>(io: &mut C, cmd: Dispatch) -> (r: Result<(),i32>)
+    ensures dispatched(old(io),final(io),cmd,r),
+{
+    let ghost start = io.trace();
+    let hook_reply = run_hooks(io,cmd.command.hooks.len());
+    hook_reply?;
+    let ghost hooks = io.trace().skip(start.len() as int);
+    let ghost cwd = io.directory();
+    let ghost environ = io.environ();
+    let reply = child_exec(io,cmd.program,cmd.argv,cmd.env);
+    proof {
+        let log = io.trace().skip(start.len() as int);
+        assert(log =~= hooks + attempt(cmd.program@,cmd.argv@,cwd,environ,cmd.env,reply));
+        assert(exists|seen: Seq<Effect>,directory: usize,environment: usize|
+            hook_run(seen,cmd.command.hooks.len(),Ok(())) && log ==
+                seen + attempt(cmd.program@,cmd.argv@,directory,environment,cmd.env,reply));
+    }
+    reply
 }
 
 }
