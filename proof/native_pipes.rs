@@ -688,6 +688,9 @@ fn duplicate_once<K: Linux>(
     };
     proof! {
         io.descriptor_cut();
+        let cut = before.history().len() as int;
+        assert(io.history()[cut] == (duplicate_call(target,source,command,minimum),fd_word(raw)));
+        assert(io.history().len() == cut + if target is Musl && raw >= 0 { 2int } else { 1int });
         if raw >= 0 {
             let copy = raw as u32;
             let slots = current_slots(io);
@@ -803,6 +806,8 @@ fn repeat_cloexec<K:Linux>(io:&mut K,fd:i32,command:i32,value:i32)
     requires fd >= 0, command == 2, value == 1, old(io).target() is Musl,
         old(io).table().contains_key(fd as u32), old(io).table()[fd as u32].close_on_exec,
     ensures native_commit::retains(old(io),final(io)),
+        final(io).history().len() == old(io).history().len() + 1,
+        final(io).history() == old(io).history().push(final(io).history().last()),
         final(io).history().drop_last() =~= old(io).history(),
         repeated_cloexec_recorded(old(io).target(),final(io).history(),Reply::Opened(fd)),
         current_slots(final(io)) == current_slots(old(io)), final(io).table() == old(io).table(),
@@ -902,7 +907,7 @@ fn open_null<K: Linux>(io: &mut K, path: &[u8], opts: &OpenOptions) -> Result<Fi
 }
 
 #[verus_spec(r =>
-    ensures match r {
+    ensures native_commit::retains(old(io),final(io)), match r {
             Ok((child,parent)) => parent_pipe(*stdio,readable,child,parent)
                 && peers(old(io).table(),final(io).table(),child,parent)
                 && final(io).pipe_history().allocated == old(io).pipe_history().allocated + allocated_pipe(parent),
@@ -1194,7 +1199,7 @@ fn close_pair<K: Linux>(
 }
 
 #[verus_spec(r =>
-    ensures match r {
+    ensures native_commit::retains(old(io),final(io)), match r {
         Ok((ours,theirs)) => prepared(command,default,needs_stdin,ours,theirs)
             && final(io).pipe_history().allocated == old(io).pipe_history().allocated + allocated_pipes(ours)
             && setup_inventory(old(io).table(),final(io).table(),ours,theirs),
@@ -1207,16 +1212,24 @@ fn setup_io<K: Linux>(
     default: Stdio,
     needs_stdin: bool,
 ) -> Result<(StdioPipes, ChildPipes), K::Error> {
+    proof_decl! { let ghost initial = *io; }
     macro_rules! step {
-        ($stdio:expr, $readable:literal $(; $prior:ident, $child:ident, $parent:ident)*) => {
-            match to_child_stdio(io,$stdio,$readable) {
+        ($stdio:expr, $readable:literal $(; $prior:ident, $child:ident, $parent:ident)*) => {{
+            proof_decl! { let ghost before = *io; }
+            let result = to_child_stdio(io,$stdio,$readable);
+            proof! { native_commit::retain(&initial,&before,io); }
+            match result {
                 Ok(pair) => pair,
                 Err(error) => {
-                    $(close_pair(io,verus_exec_expr!(Ghost($prior)),$child,$parent);)*
+                    $(
+                        proof_decl! { let ghost before_close = *io; }
+                        close_pair(io,verus_exec_expr!(Ghost($prior)),$child,$parent);
+                        proof! { native_commit::retain(&initial,&before_close,io); }
+                    )*
                     return Err(error);
                 },
             }
-        };
+        }};
     }
     proof_decl! { let ghost s0 = io.table(); }
     include!(concat!(env!("NATIVE_PIPES"), "/setup.rs"))
