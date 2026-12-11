@@ -1054,9 +1054,13 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         assert(0 <= pos < log.len() && log.len() == self.cuts@.len());
         assert(owner_return(log[pos],parent) == Some(owner.fd));
         self.lifted_at(pos);
-        successful_open(self.io.abi,self.prefix(pos),self.prefix(pos+1),cut.1,parent,owner.fd);
-        assert(raw.history()[cut.0-1] == self.last(pos));
         let from = cursor(self.start@,self.cuts@,pos);
+        assert(0 <= from <= cut.0 <= raw.history().len());
+        successful_open(self.io.abi,self.prefix(pos),self.prefix(pos+1),cut.1,parent,owner.fd);
+        assert(0 < cut.0) by { assert(self.prefix(pos+1).len() == cut.0); }
+        assert(raw.history()[cut.0-1] == self.last(pos)) by {
+            assert(self.prefix(pos+1)[cut.0-1] == raw.history()[cut.0-1]);
+        }
         assert(slot_step(raw,from,cut.0,cut.1));
         allocated_at(raw,from,cut.0,cut.1,owner.fd);
     }
