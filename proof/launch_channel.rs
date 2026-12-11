@@ -127,7 +127,7 @@ pub(super) type Birth = (int,i32);
 
 pub(super) type InheritedEnvironment = (usize,crate::execvp::Words);
 
-pub(super) type ForkOrigin = (Birth,native_pipes::ForkFields,DescriptorTable,InheritedEnvironment);
+pub(super) type ForkOrigin = (Birth,native_pipes::ForkFields,DescriptorTable,InheritedEnvironment,Option<supervised_command::Env>);
 
 pub(super) enum Perspective { Parent, Child }
 
@@ -178,7 +178,8 @@ pub(super) trait Linux: Table {
 
     // The positive return names the single child with the same descriptor
     // descriptions and locked environment. The other return is in that child.
-    fn raw_fork(&mut self, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>, guard: &Self::EnvGuard)
+    fn raw_fork(&mut self, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>,
+        override_env: Ghost<Option<supervised_command::Env>>, guard: &Self::EnvGuard)
         -> (r: Result<i32,i32>)
         requires old(self).trace().last() == Event::ReadLock(Self::locked_environment(guard)),
         ensures final(self).pipe_history() == old(self).pipe_history(),
@@ -187,7 +188,7 @@ pub(super) trait Linux: Table {
                 &&& final(self).trace() == old(self).trace().push(Event::Fork(r,origin))
                 &&& observed_fork(view@,r,match origin { Some(fields) => Some(fields.0), None => None })
                 &&& origin matches Some(fields) ==> fields.1 == command@ && fields.2 == old(self).table()
-                    && fields.3 == Self::locked_environment(guard)
+                    && fields.3 == Self::locked_environment(guard) && fields.4 == override_env@
             }),
             final(self).table() == old(self).table();
 
@@ -281,7 +282,8 @@ fn allocate<K: Linux>(io: &mut K) -> (r: Result<(i32,i32),i32>)
     reply
 }
 
-fn fork<K: Linux>(io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>, guard: &K::EnvGuard)
+fn fork<K: Linux>(io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>,
+    override_env: Ghost<Option<supervised_command::Env>>, guard: &K::EnvGuard)
     -> (r: Result<i32,i32>)
     requires old(io).trace().last() == Event::ReadLock(K::locked_environment(guard)),
     ensures final(io).pipe_history() == old(io).pipe_history(),
@@ -290,7 +292,7 @@ fn fork<K: Linux>(io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pi
             &&& final(io).trace() == old(io).trace().push(Event::Fork(r,origin))
             &&& observed_fork(view@,r,match origin { Some(fields) => Some(fields.0), None => None })
             &&& origin matches Some(fields) ==> fields.1 == command@ && fields.2 == old(io).table()
-                && fields.3 == K::locked_environment(guard)
+                && fields.3 == K::locked_environment(guard) && fields.4 == override_env@
         }),
         final(io).table() == old(io).table(),
 {
@@ -469,7 +471,7 @@ fn supervised_child_command<
     >,
 >(
     io: &mut K, output: i32, fork: Ghost<native_pipes::ForkFields>, command: native_pipes::Command,
-    config: child_setup::Configuration, env: Option<usize>,
+    config: child_setup::Configuration, env: Option<&supervised_command::Env>,
     ids: &mut I, mut directory: C, group: &mut G, pipe: &mut P,
     setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
     death: &mut D, signals: &mut S,
@@ -502,6 +504,7 @@ fn supervised_child_command<
                 invocation.hooks@[invocation.hooks@.len()-2],child.table())
             &&& supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(()))
             &&& installed_from_command(&child,fork@)
+            &&& installed_override(&child,borrowed(env))
             &&& supervised_command::installed_image(&child).5.0 == directory.pid()
             &&& !supervised_command::installed_image(&child).3.contains_key(output as u32)
         },
@@ -536,6 +539,7 @@ fn supervised_child_command<
                 assert(supervised_command::hook_run($hooks@,(invocation.hooks@.len()-1) as usize,$early));
                 assert(supervised_command::successful_replacement(state,$argv@));
                 assert(installed_from_command(state,fork@));
+                assert(installed_override(state,borrowed(env)));
                 let image = supervised_command::installed_image(state);
                 crate::exec_runtime::installed_descriptor(
                     image,(state.table(),image.4),image.5,output as u32);
@@ -552,6 +556,16 @@ spec fn installed_from_command<C:Child>(child: &C,fork: native_pipes::ForkFields
     &&& child.trace().last() matches supervised_command::Effect::Exec(program,argv,_,_,outcome)
         && (program,argv) == fork.2
         && supervised_command::transfer(outcome,Ok(()),child.table())
+}
+
+pub(super) open spec fn borrowed(env: Option<&supervised_command::Env>) -> Option<supervised_command::Env> {
+    match env { Some(rows) => Some(*rows), None => None }
+}
+
+#[cfg(pinned_response)]
+spec fn installed_override<C:Child>(child: &C,env: Option<supervised_command::Env>) -> bool {
+    env matches Some(rows) ==>
+        supervised_command::environment_replaced(supervised_command::installed_image(child),rows@)
 }
 
 // The ordinary peer can queue just its single error record. The channel
@@ -775,14 +789,14 @@ pub(super) open spec fn channel_endpoints(start: Seq<Event>, trace: Seq<Event>) 
 }
 
 pub(super) fn ordinary_fork<K: Linux>(
-    io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>,
+    io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>, env: Ghost<Option<supervised_command::Env>>,
 ) -> (side: LaunchSide)
     requires reserved_stdio(old(io).table(),3),
     ensures
         final(io).pipe_history() == old(io).pipe_history(),
         launch_trace(old(io).trace(),final(io).trace(),side),
         view@ is Parent ==> side is Parent,
-        channel_origin(old(io).trace(),final(io).trace()) matches Some(origin) ==> origin.1 == command@,
+        channel_origin(old(io).trace(),final(io).trace()) matches Some(origin) ==> origin.1 == command@ && origin.4 == env@,
         view@ is Child && side is Parent ==> (side matches LaunchSide::Parent(Outcome::Error(_))
             && channel_endpoints(old(io).trace(),final(io).trace()) is None),
         side matches LaunchSide::Parent(Outcome::Admit(pid)) ==>
@@ -816,7 +830,7 @@ pub(super) fn ordinary_fork<K: Linux>(
         assert(input >= 3 && output >= 3);
     }
     let guard = pinned!("environment-lock");
-    let pid = match fork(io,view,command,&guard) {
+    let pid = match fork(io,view,command,env,&guard) {
         Ok(pid) => pid,
         Err(e) => {
             // A failing `?` drops the later-declared environment guard first.
@@ -880,7 +894,7 @@ fn fork_child<
     >,
 >(
     io: &mut K, command: native_pipes::Command, config: child_setup::Configuration,
-    env: Option<usize>,
+    env: Option<&supervised_command::Env>,
     ids: &mut I, pipe: &mut P,
     setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
     death: &mut D, signals: &mut S,
@@ -898,6 +912,7 @@ fn fork_child<
             LaunchSide::Parent(Outcome::Error(errno))) && channel_endpoints(old(io).trace(),final(io).trace()) is None,
         ChildSide::Terminal(output,origin,end) => {
             &&& origin@.1 == command.fork_fields()
+            &&& origin@.4 == borrowed(env)
             &&& exists|cut:Seq<Event>| #[trigger] launch_trace(old(io).trace(),cut,LaunchSide::Child { output })
                 && channel_origin(old(io).trace(),cut) == Some(origin@)
                 && terminal_writer(final(io).trace(),cut,output,match end { Err(stop) => Some(stop), Ok(_) => None },
@@ -907,6 +922,7 @@ fn fork_child<
                 &&& invocation.fork_fields() == origin@.1
                 &&& supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(()))
                 &&& installed_from_command(&child,origin@.1)
+                &&& installed_override(&child,origin@.4)
                 &&& supervised_command::installed_image(&child).5.0 == origin@.0.1
                 &&& !supervised_command::installed_image(&child).3.contains_key(output as u32)
             }
@@ -914,7 +930,7 @@ fn fork_child<
     },
 {
     let ghost begin = io.trace();
-    let choice = ordinary_fork(io,Ghost(Perspective::Child),Ghost(command.fork_fields()));
+    let choice = ordinary_fork(io,Ghost(Perspective::Child),Ghost(command.fork_fields()),Ghost(borrowed(env)));
     match choice {
         LaunchSide::Parent(Outcome::Error(errno)) => ChildSide::NoChild(errno),
         LaunchSide::Child { output } => {

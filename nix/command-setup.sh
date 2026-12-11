@@ -7,7 +7,6 @@ public=os/unix/process.rs
 reader=$common
 block '207p' > "$out/command-set-uid.rs"
 block '210p' > "$out/command-set-gid.rs"
-block '323p' | sed 's/self.closures.push(f)/self.hooks += 1/' > "$out/supervised-register.rs"
 
 # Fixed C types on both supported ABIs: gid_t and uid_t carry the original
 # u32 values. Interpret a null group-list pointer as None.

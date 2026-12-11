@@ -64,6 +64,8 @@ proof_trait! {
             spec fn phase(&self) -> Phase<Self::Child,Self::Error>;
             spec fn descriptor(owner: Self::Owner) -> (u32, Descriptor);
             spec fn peers(child: Self::Child) -> DescriptorTable;
+            spec fn admitted(command: &Self::Command) -> bool;
+            spec fn same_command(before: &Self::Command, after: &Self::Command) -> bool;
             spec fn history(&self) -> Self::History;
             spec fn launched(command: Self::Command, start: Self::History, end: Self::History,
                 reply: Result<Self::Child,Self::Error>) -> bool;
@@ -95,12 +97,12 @@ proof_trait! {
                 final(self).history() == old(self).history(),
         }
         fn launch(&mut self, command: &mut Self::Command) -> (r: Result<Self::Child,Self::Error>) {
-            requires occupied(old(self).table(),3), old(self).phase() is Preparing,
+            requires occupied(old(self).table(),3), old(self).phase() is Preparing, Self::admitted(old(command)),
             ensures extended(old(self).table(),
                     match r { Ok(child) => Self::peers(child), Err(_) => Map::empty() }, final(self).table()),
                 final(self).phase() == Phase::Started(old(self).table(),r),
                 Self::launched(*old(command),old(self).history(),final(self).history(),r),
-                *final(command) == *old(command),
+                Self::same_command(old(command), final(command)),
         }
     }
 }
@@ -113,8 +115,9 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires slot <= 3, occupied(old(io).table(),slot), old(io).phase() is Preparing,
-    ensures extended(old(io).table(),returned::<S>(r),final(io).table()), *final(command) == *old(command),
+    requires slot <= 3, occupied(old(io).table(),slot), old(io).phase() is Preparing, S::admitted(old(command)),
+    ensures extended(old(io).table(),returned::<S>(r),final(io).table()),
+        *final(command) == *old(command) || S::same_command(old(command),final(command)),
         reported(old(io).table(),slot,final(io).phase(),r),
         if final(io).phase() is Started {
             S::launched(*old(command),old(io).history(),final(io).history(),r)

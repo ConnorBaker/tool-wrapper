@@ -22,6 +22,7 @@ use crate::native_delivery::Mask;
 use crate::native_signals::Action;
 use crate::staged::OpenFile;
 use crate::supervised_command::ChildState;
+use crate::supervised_command::{self, Env};
 use crate::supervision::Peer;
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -109,10 +110,15 @@ impl CommandHook {
     }
 }
 
-pub(super) type ForkFields = ((int,Option<i32>),Seq<Capture>,(Seq<u8>,crate::execvp::Words));
+pub(super) type ForkFields = ((int,Option<i32>),Seq<Capture>,(Seq<u8>,crate::execvp::Words),
+    (crate::command_setup::Credentials,Option<Seq<u8>>));
 
 pub(super) struct Command {
     pub(super) line: crate::command_runtime::CommandLine,
+    pub(super) env: supervised_command::Environment,
+    pub(super) saw_nul: bool,
+    pub(super) credentials: crate::command_setup::Credentials,
+    pub(super) cwd: Option<Vec<u8>>,
     pub(super) stdin: Option<Stdio>,
     pub(super) stdout: Option<Stdio>,
     pub(super) stderr: Option<Stdio>,
@@ -152,20 +158,35 @@ impl Command {
 
     pub(super) open spec fn fork_fields(&self) -> ForkFields {
         (self.invocation(),self.hooks@.map_values(|entry:CommandHook| entry.capture()),
-            (self.line.program(),self.line.argv()))
+            (self.line.program(),self.line.argv()),(self.credentials,self.cwd_bytes()))
+    }
+
+    pub(super) open spec fn cwd_bytes(&self) -> Option<Seq<u8>> {
+        match &self.cwd { Some(path) => Some(path@), None => None }
+    }
+
+    pub(super) fn get_cwd(&self) -> (r: Option<&[u8]>)
+        ensures self.cwd_bytes() == match r { Some(path) => Some(path@), None => None },
+    {
+        include!(concat!(env!("RUST_EXEC_TAIL"), "/child-cwd-getter.rs"))
+    }
+
+    pub(super) open spec fn unchanged_except_validation(&self, after: &Self) -> bool {
+        *after == (Self { saw_nul: after.saw_nul, ..*self })
     }
 }
 
 pub(super) struct Process {
     pid: i32,
-    identity: Ghost<int>,
-    command: Ghost<ForkFields>,
+    origin: Ghost<launch_channel::ForkOrigin>,
 }
 
 impl Process {
-    pub(super) closed spec fn key(&self) -> (int,i32) { (self.identity@,self.pid) }
+    pub(super) closed spec fn key(&self) -> (int,i32) { (self.origin@.0.0,self.pid) }
 
-    pub(super) closed spec fn fork_fields(&self) -> ForkFields { self.command@ }
+    pub(super) closed spec fn fork_fields(&self) -> ForkFields { self.origin@.1 }
+
+    pub(super) closed spec fn environment(&self) -> Option<Env> { self.origin@.4 }
 }
 
 struct Endpoint {
@@ -270,6 +291,11 @@ spec fn open_reply<K: Linux>(result: Result<FileDesc,K::Error>) -> Reply {
 }
 
 trait Linux: low::Linux {
+    type EnvMap: supervised_command::Ordered;
+    fn changed_path_search(&self, command: &Command) -> bool;
+    spec fn invalid_input() -> Self::Error;
+    fn invalid_command(&self) -> (r: Self::Error)
+        ensures r == Self::invalid_input();
     spec fn null_device(&self) -> int;
     spec fn null_attempts(&self) -> Seq<(Call,Reply)>;
     spec fn open_interruptions(&self) -> nat;
@@ -999,28 +1025,30 @@ fn close_streams<K: Linux>(
         final(io).pipe_history().launches == old(io).pipe_history().launches.push((*stdio,result)),
         final(io).pipe_history().allocated == old(io).pipe_history().allocated,
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input,
-        result matches Ok(process) ==> process.pid > 0 && process.command@ == command.fork_fields()
+        result matches Ok(process) ==> process.pid > 0 && process.fork_fields() == command.fork_fields()
+            && process.environment() == launch_channel::borrowed(env)
             && launch_channel::channel_birth(old(io).trace(),final(io).trace()) == Some(process.key()),
 )]
 fn launch_parent<K: Linux>(
     io: &mut K,
     command: &Command,
     stdio: &ChildPipes,
+    env: Option<&Env>,
 ) -> Result<Process, K::Error> {
     proof_decl! { let ghost initial = io.trace(); }
     let observed = launch_channel::ordinary_fork(
         io,
         verus_exec_expr!(Ghost(launch_channel::Perspective::Parent)),
         verus_exec_expr!(Ghost(command.fork_fields())),
+        verus_exec_expr!(Ghost(launch_channel::borrowed(env))),
     );
     let launch_channel::LaunchSide::Parent(reply) = observed else {
         unreachable!()
     };
     let result = match reply {
         launch_channel::Outcome::Admit(pid) => {
-            proof_decl! { let ghost origin = launch_channel::channel_origin(initial,io.trace())->Some_0; }
-            let command = verus_exec_expr!(Ghost(origin.1));
-            let identity = verus_exec_expr!(Ghost(origin.0.0));
+            let origin =
+                verus_exec_expr!(Ghost(launch_channel::channel_origin(initial,io.trace())->Some_0));
             Ok(include!(concat!(
                 env!("RUST_PRE_EXEC"),
                 "/channel-process.rs"
@@ -1042,7 +1070,8 @@ fn launch_parent<K: Linux>(
 #[verus_spec(r =>
     requires occupied(old(io).table(),3), setup_inventory(origin@,old(io).table(),ours,theirs),
     ensures match r {
-        Ok((process,kept)) => kept == ours && process.pid > 0 && process.command@ == command.fork_fields() &&
+        Ok((process,kept)) => kept == ours && process.pid > 0 && process.fork_fields() == command.fork_fields() &&
+            process.environment() == launch_channel::borrowed(env) &&
             exclusive(final(io).table(),ours.owners()) && without(final(io).table(),slots(ours.owners())) == origin@,
         Err(_) => final(io).table() == origin@,
     }, final(io).pipe_history().launches == old(io).pipe_history().launches.push((theirs,match r { Ok((p,_)) => Ok(p), Err(e) => Err(e) })),
@@ -1054,8 +1083,9 @@ fn finish_spawn<K: Linux>(
     origin: Ghost<DescriptorTable>,
     ours: StdioPipes,
     theirs: ChildPipes,
+    env: Option<&Env>,
 ) -> Result<(Process, StdioPipes), K::Error> {
-    let launch = launch_parent(io, command, &theirs);
+    let launch = launch_parent(io, command, &theirs, env);
     proof! {
         let child = theirs.owners();
         let both = child + ours.owners();
@@ -1092,19 +1122,32 @@ fn finish_spawn<K: Linux>(
 }
 
 #[verus_spec(r =>
-    requires occupied(old(io).table(),3),
-    ensures r is Err ==> final(io).table() == old(io).table(),
+    requires command.hooks@.len() > 0,
+    ensures r == Ok(None),
+)]
+fn fast_guard<K: Linux>(io: &K, command: &Command) -> Result<Option<()>, K::Error> {
+    include!(concat!(env!("NATIVE_PIPES"), "/fast-guard.rs"))
+}
+
+#[verus_spec(r =>
+    requires occupied(old(io).table(),3), old(command).hooks@.len() > 0,
+    ensures old(command).unchanged_except_validation(final(command)),
+        final(command).saw_nul == supervised_command::rejects_environment(old(command).saw_nul,&old(command).env),
+        final(command).saw_nul ==> r == Err(K::invalid_input()) && final(io).pipe_history() == old(io).pipe_history()
+            && final(io).trace() == old(io).trace() && final(io).null_attempts() == old(io).null_attempts(),
+        r is Err ==> final(io).table() == old(io).table(),
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input,
-        r matches Ok((process,ours)) ==> process.pid > 0 && process.command@ == command.fork_fields() &&
+        r matches Ok((process,ours)) ==> process.pid > 0 && process.fork_fields() == old(command).fork_fields() &&
+            supervised_command::environment(&old(command).env,process.environment()) &&
             exclusive(final(io).table(),ours.owners()) && without(final(io).table(),slots(ours.owners())) == old(io).table() &&
             final(io).pipe_history().launches == old(io).pipe_history().launches.push(final(io).pipe_history().launches.last()) &&
             final(io).pipe_history().launches.last().1 == Ok(process) &&
-            prepared(command,default,needs_stdin,ours,final(io).pipe_history().launches.last().0) &&
+            prepared(old(command),default,needs_stdin,ours,final(io).pipe_history().launches.last().0) &&
             final(io).pipe_history().allocated == old(io).pipe_history().allocated + allocated_pipes(ours),
 )]
 fn start<K: Linux>(
     io: &mut K,
-    command: &Command,
+    command: &mut Command,
     default: Stdio,
     needs_stdin: bool,
 ) -> Result<(Process, StdioPipes), K::Error> {
@@ -1146,7 +1189,8 @@ spec fn spawn_receipt<E>(command: Command, before: PipeHistory<E>, after: PipeHi
     &&& after.closed_input == before.closed_input
     &&& reply matches Ok(child) ==> {
         let ours = child.parent_pipes();
-        &&& child.pid() > 0 && child.handle.command@ == command.fork_fields()
+        &&& child.pid() > 0 && child.handle.fork_fields() == command.fork_fields()
+        &&& supervised_command::environment(&command.env,child.handle.environment())
         &&& exclusive(bindings(ours.owners()),ours.owners())
         &&& after.launches == before.launches.push(after.launches.last())
         &&& after.launches.last().1 == Ok(child.handle)
@@ -1171,9 +1215,15 @@ impl<K:Linux> Slots for Guarded<K> {
     closed spec fn phase(&self) -> Phase<Child,K::Error> { self.phase@ }
     closed spec fn descriptor(owner: Holder) -> (u32,Descriptor) { (owner.slot,owner.descriptor@) }
     closed spec fn peers(child: Child) -> DescriptorTable { bindings(child.parent_pipes().owners()) }
+    closed spec fn admitted(command: &Command) -> bool { command.hooks@.len() > 0 }
+    closed spec fn same_command(before: &Command, after: &Command) -> bool { before.unchanged_except_validation(after) }
     closed spec fn history(&self) -> PipeHistory<K::Error> { self.kernel.pipe_history() }
     closed spec fn launched(command: Command, before: PipeHistory<K::Error>, after: PipeHistory<K::Error>,
-        reply: Result<Child,K::Error>) -> bool { spawn_receipt(command,before,after,reply) }
+        reply: Result<Child,K::Error>) -> bool {
+        &&& spawn_receipt(command,before,after,reply)
+        &&& supervised_command::rejects_environment(command.saw_nul,&command.env) ==>
+            reply == Err(K::invalid_input()) && after == before
+    }
 
     fn reserve(&mut self, slot: u32) -> (r: Result<Option<Holder>,K::Error>) {
         let result = low::reserve(&mut self.kernel,slot);
@@ -1208,9 +1258,12 @@ impl<K:Linux> Slots for Guarded<K> {
 }
 
 fn guarded_spawn<K:Linux>(io: &mut Guarded<K>, command: &mut Command) -> (r: Result<Child,K::Error>)
-    ensures *final(command) == *old(command),
+    requires old(command).hooks@.len() > 0,
+    ensures old(command).unchanged_except_validation(final(command)),
         final(io).phase() is Started ==> guarded(old(io).table(),final(io).phase()->Started_0),
         spawn_receipt(*old(command),old(io).kernel.pipe_history(),final(io).kernel.pipe_history(),r),
+        final(io).phase() is Started && supervised_command::rejects_environment(old(command).saw_nul,&old(command).env) ==>
+            r == Err(K::invalid_input()) && final(io).kernel.pipe_history() == old(io).kernel.pipe_history(),
         final(io).kernel.pipe_history().closed_input == old(io).kernel.pipe_history().closed_input,
         match r {
             Ok(child) => {
@@ -1235,10 +1288,15 @@ fn guarded_spawn<K:Linux>(io: &mut Guarded<K>, command: &mut Command) -> (r: Res
 }
 
 #[verus_spec(r =>
-    requires occupied(old(io).table(),3),
-    ensures r is Err ==> final(io).table() == old(io).table(),
+    requires occupied(old(io).table(),3), old(command).hooks@.len() > 0,
+    ensures old(command).unchanged_except_validation(final(command)),
+        final(command).saw_nul == supervised_command::rejects_environment(old(command).saw_nul,&old(command).env),
+        final(command).saw_nul ==> r == Err(K::invalid_input()) && final(io).pipe_history() == old(io).pipe_history()
+            && final(io).trace() == old(io).trace() && final(io).null_attempts() == old(io).null_attempts(),
+        r is Err ==> final(io).table() == old(io).table(),
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input,
-        r matches Ok(child) ==> child.handle.pid > 0 && child.handle.command@ == command.fork_fields() &&
+        r matches Ok(child) ==> child.handle.pid > 0 && child.handle.fork_fields() == old(command).fork_fields() &&
+            supervised_command::environment(&old(command).env,child.handle.environment()) &&
             exclusive(final(io).table(),seq![endpoint(child.stdin),endpoint(child.stdout),endpoint(child.stderr)]) &&
             without(final(io).table(),slots(seq![endpoint(child.stdin),endpoint(child.stdout),endpoint(child.stderr)])) == old(io).table() &&
             final(io).pipe_history().launches == old(io).pipe_history().launches.push(final(io).pipe_history().launches.last()) &&
@@ -1246,11 +1304,11 @@ fn guarded_spawn<K:Linux>(io: &mut Guarded<K>, command: &mut Command) -> (r: Res
             final(io).pipe_history().allocated == old(io).pipe_history().allocated + allocated_pipes(StdioPipes {
                 stdin:endpoint(child.stdin),stdout:endpoint(child.stdout),stderr:endpoint(child.stderr),
             }) &&
-            prepared(command,Stdio::Inherit,true,
+            prepared(old(command),Stdio::Inherit,true,
                 StdioPipes { stdin:endpoint(child.stdin),stdout:endpoint(child.stdout),stderr:endpoint(child.stderr) },
                 final(io).pipe_history().launches.last().0),
 )]
-fn spawn<K: Linux>(io: &mut K, command: &Command) -> Result<Child, K::Error> {
+fn spawn<K: Linux>(io: &mut K, command: &mut Command) -> Result<Child, K::Error> {
     include!(concat!(env!("NATIVE_PIPES"), "/spawn.rs"))
 }
 
@@ -1299,9 +1357,13 @@ fn release_child<K: Linux, M>(io: &mut K, child: LinuxChild<M>) -> Option<Unrest
 }
 
 #[verus_spec(r =>
-    ensures *final(command) == *old(command), r is Err ==> final(io).kernel.table() == old(io).kernel.table(),
+    requires old(command).hooks@.len() > 0,
+    ensures old(command).unchanged_except_validation(final(command)), r is Err ==> final(io).kernel.table() == old(io).kernel.table(),
+        final(io).phase() is Started && supervised_command::rejects_environment(old(command).saw_nul,&old(command).env) ==>
+            r == Err(K::invalid_input()) && final(io).kernel.pipe_history() == old(io).kernel.pipe_history(),
         r matches Ok(child) ==> child.watched == *watched && child.unrestored_stop is None &&
         child.pid() > 0 && child.process().fork_fields() == old(command).fork_fields() && child.handle.stdin is None &&
+        supervised_command::environment(&old(command).env,child.process().environment()) &&
         child.has_peers(final(io).kernel.table()) &&
         child.without_peers(final(io).kernel.table()) == old(io).kernel.table() &&
         exclusive(final(io).kernel.table(),seq![endpoint(child.handle.stdout),endpoint(child.handle.stderr)]) &&
@@ -1448,7 +1510,7 @@ impl<M> LinuxChild<M> {
         ensures *r == self.process(),
     { &self.handle.handle }
 
-    pub(super) closed spec fn identity(&self) -> int { self.handle.handle.identity@ }
+    pub(super) closed spec fn identity(&self) -> int { self.handle.handle.key().0 }
 
     pub(super) closed spec fn pid(&self) -> i32 { self.handle.pid() }
 

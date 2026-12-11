@@ -67,11 +67,32 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     echo '}'
   } > "$out/setup.rs"
   test "$(sed -n '71p' sys/process/unix/unix.rs)" = '        let (ours, theirs) = self.setup_io(default, needs_stdin)?;'
+  test "$(sed -n '73,75p' sys/process/unix/unix.rs | sed 's/^[[:space:]]*//' | paste -sd ' ')" = 'if let Some(ret) = self.posix_spawn(&theirs, envp.as_ref())? { return Ok((ret, ours)); }'
   test "$(sed -n '140p' sys/process/unix/unix.rs)" = '                Ok(0) => return Ok((p, ours)),'
+  test "$(sed -n '65,68p' sys/process/unix/unix.rs | sed 's/^[[:space:]]*//' | paste -sd ' ')" = 'return Err(io::const_error!( ErrorKind::InvalidInput, "nul byte found in provided data", ));'
   {
     echo '{'
-    sed -n '71s/self.setup_io(default, needs_stdin)/setup_io(io, command, default, needs_stdin)/p' sys/process/unix/unix.rs
-    echo 'finish_spawn(io, command, verus_exec_expr!(Ghost(origin)), ours, theirs)'
+    sed -n '467,475p' sys/process/unix/unix.rs | sed \
+      -e 's/self.get_gid()/command.credentials.gid/; s/self.get_uid()/command.credentials.uid/' \
+      -e 's/self.env_saw_path() \&\& !self.program_is_path()/io.changed_path_search(command)/' \
+      -e 's/self.get_closures()/command.hooks/' \
+      -e 's/self.get_groups().is_some()/false/; s/self.get_chroot().is_some()/false/'
+    echo 'Ok(Some(()))'
+    echo '}'
+  } > "$out/fast-guard.rs"
+  {
+    echo '{'
+    sed -n '62,75p' sys/process/unix/unix.rs | sed \
+      -e 's/self.capture_env()/supervised_command::capture_environment::<K::EnvMap>(\&command.env,\&mut command.saw_nul)/' \
+      -e 's/self.saw_nul()/command.saw_nul/' \
+      -e 's/return Err(io::const_error!(/return Err(io.invalid_command());/' \
+      -e '/                ErrorKind::InvalidInput,/d' \
+      -e '/                "nul byte found in provided data",/d' \
+      -e '/^            ));$/d' \
+      -e 's/self.setup_io(default, needs_stdin)/setup_io(io, command, default, needs_stdin)/' \
+      -e 's/Some(ret) = self.posix_spawn(\&theirs, envp.as_ref())?/Some(_) = fast_guard(io, command)?/' \
+      -e 's/return Ok((ret, ours));/unreachable!();/'
+    echo 'finish_spawn(io, command, verus_exec_expr!(Ghost(origin)), ours, theirs, envp.as_ref())'
     echo '}'
   } > "$out/start.rs"
   sed -n '140s/.*Ok(0) => return \(.*\),/\1/p' sys/process/unix/unix.rs > "$out/spawn-success.rs"

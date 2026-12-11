@@ -14,8 +14,6 @@ pub(super) struct Configuration<'a> {
     pub(super) ours: Ghost<native_pipes::StdioPipes>,
     pub(super) child: &'a native_pipes::ChildPipes,
     pub(super) original: Ghost<DescriptorTable>,
-    pub(super) credentials: &'a command_setup::Credentials,
-    pub(super) cwd: Option<&'a [u8]>,
 }
 
 pub(super) struct Inputs<'a> {
@@ -62,11 +60,11 @@ pub(super) open spec fn effects<
         let to = i1.credential_log();
         let observed = to.skip(from.len() as int);
         from.is_prefix_of(to)
-            && command_setup::completed(*p.config.credentials,observed,replies[1])
+            && command_setup::completed(p.command.credentials,observed,replies[1])
             && i1.credentials() == command_setup::credentials_at(i0.credentials(),observed)
     }
     &&& if replies.len() < 3 { native_pipes::preserves_launch_context(c0,c1) } else {
-        supervised_command::cwd_result(c0,c1,p.config.cwd,replies[2])
+        supervised_command::directory_change(c0,c1,p.command.cwd_bytes(),replies[2])
     }
     &&& if replies.len() < 4 { g0 == g1 } else {
         let pgid = p.command.pgroup->Some_0;
@@ -81,7 +79,7 @@ pub(super) open spec fn admissible(
 ) -> bool {
     &&& native_pipes::prepared_fork(input.command,input.config.ours@,*input.config.child)
     &&& guarded(input.config.original@,table)
-    &&& (input.config.cwd matches Some(path) ==> !supervised_command::nul(path@))
+    &&& (input.command.cwd_bytes() matches Some(path) ==> !supervised_command::nul(path))
     &&& (input.command.pgroup matches Some(pgid) && pgid >= 0)
 }
 
@@ -107,7 +105,7 @@ pub(super) fn prepare<
                 replies = replies.push(reply);
                 if replies.len() == 3 {
                     native_pipes::preserves_remap(&prior,child);
-                    assert(supervised_command::cwd_result(old(child),child,input.config.cwd,reply));
+                    assert(supervised_command::directory_change(old(child),child,input.command.cwd_bytes(),reply));
                 }
                 if reply is Err || replies.len() == 4 {
                     assert(child_prefix(replies,reply));

@@ -7,7 +7,7 @@ use crate::entry::{self, Exec, ExecEvent, Executable};
 use crate::exec_runtime::copy_word;
 use crate::inheritance::{self, DescriptorFlags, Hook, HookTarget};
 use crate::native_diagnostic::{self as diag, Linux};
-use crate::native_invocation::{self, Errno, libc::SIG_ERR};
+use crate::native_invocation::{self, Errno, Running, libc::SIG_ERR};
 use crate::staged::Owners;
 use crate::supervised_command::{self as native, End, Environment, Failure, InPlace, Ordered};
 use std::sync::Arc;
@@ -44,6 +44,8 @@ pub(super) trait Kernel: Linux + InPlace {
 
     spec fn input(&self, cmd: &Self::Command) -> Environment;
     spec fn invalid_input() -> Self::Error;
+    fn observe_process(&self)
+        ensures self.tail().pid() > 0, self.tail().pid() == self.frame().0.0;
 
     fn environment(&self, cmd: &Self::Command) -> (r: Environment)
         ensures r == self.input(cmd);
@@ -92,6 +94,7 @@ fn command_exec<K: Kernel>(kernel: &mut K, cmd: &mut K::Command) -> (error: K::E
     let ghost before = *kernel;
     let mut native_command = cmd.native_command();
     let environment = kernel.environment(cmd);
+    kernel.observe_process();
     let end = native::in_place_exec::<K,K::Map>(&mut native_command,&environment,kernel);
     kernel.returned_error(cmd,native_command,end,Ghost(before))
 }

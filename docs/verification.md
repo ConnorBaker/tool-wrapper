@@ -962,11 +962,25 @@ them through Rust's execution getters before entering libc lookup. A
 successful transfer identifies the original request on that fork origin;
 the checked libc law governs any script fallback's replacement arguments.
 Replacing the pinned program getter with a constant fails its source
-refinement. The fork records the initial environment bytes and pointer.
-Subsequent caller hooks may change them. Joining the prelaunch NUL guard
-and captured environment override to the same fork origin remains open.
+refinement. The fork records the original process environment and the
+optional array captured from the command environment. The captured array
+uses the inherited snapshot at capture time, ordered after the command's
+edits. The later fork guard supplies its own live environment observation.
+Rust's sticky NUL flag rejects invalid values before its stream setup and
+fork. A wrapper reservation error can return before Rust sees the command.
+Inverting the pinned NUL guard fails the returning spawn law. At exec the
+borrowed override supplies the installed image's environment after the
+callbacks have returned. With no override the lookup uses the live
+environment at exec, including modifications by earlier callbacks.
+The same fork origin supplies the configured group and user IDs to the
+pinned credential sequence and the optional directory to Rust's cwd
+getter. Credential failure suppresses the directory operation and later
+steps. Directory failure suppresses group setup, hooks, and exec. The
+returning error uses the exact child packet when the child reaches its
+writer. Lock observations, CStringArray storage, native authorization
+and successful directory bindings remain environmental premises.
 [Child setup](../proof/child_setup.rs) · [Installed child](../proof/launch_channel.rs)
-[Command words](../proof/command_runtime.rs)
+[Command words](../proof/command_runtime.rs) · [Admission](io-model.md#supervised-command-admission)
 
 The aarch64 GNU fixture observes a single signal set at both the eight-byte
 kernel block and wait calls and compares the sampled PID with the vendor's
@@ -1062,10 +1076,12 @@ The supervised entry registers its own child hook on the command it
 passes to Rust. Once argument and environment validation and Rust stdio
 setup have succeeded, this hook makes Rust's `posix_spawn` predicate decline
 the fast path. The private fork channel is the only next launch route for
-these entry points. In the generic Rust dispatcher, a successful fast
-spawn returns the new child directly, a returning fast-spawn error
-terminates launch, and only an explicit decline permits the fork route.
+these entry points. The guarded spawn path checks that predicate on the
+same command with the registered hook, immediately after stream setup.
+Removing the closure test from pinned Rust allows the fast branch and
+fails the source-linked fork admission check.
 The wrapper's in-place `Tool::exec` takes the native exec entry directly.
+[Native admission](../proof/native_pipes.rs) · [Pinned source](../nix/native-pipes.nix)
 
 Stable caller options can request a UID and GID. The child first
 configures stdio. It then applies a requested GID. A requested UID
@@ -2565,12 +2581,16 @@ minimum stack size.
     refers to a numeric slot, including any binding installed earlier by
     remap. In-place credentials use the same exact group ID, implicit
     supplementary group clearing and user ID effects as fork-child setup.
-    A credential failure prevents the later stages from acting. The
-    stable scope excludes nightly-only explicit supplementary groups,
-    chroot and setsid. The remaining terms cover binding the prepared
-    stream state to the private Rust storage, configured process group
-    and SIGPIPE effects before hooks, and the correspondence between
-    materialized environment storage and the native array. Rust's owning
+    After cwd, the exact signed optional process-group request precedes
+    the default SIGPIPE reset. A failure of either operation prevents hooks
+    and replacement. The signal reset preserves the blocked set and
+    descriptor table. The stable scope excludes nightly-only explicit
+    supplementary groups, chroot, setsid and the compiler's broken-pipe
+    override. Linux supplies the signed process-group call and the
+    process's successful signal-disposition change or the returning error.
+    The remaining terms cover binding the prepared stream state to the
+    private Rust storage and the correspondence between materialized
+    environment storage and the native array. Rust's owning
     scopes, hook and destructor
     termination, Display spelling and termination, descriptor and signal
     stability during reporting, and Linux progress remain premises.
@@ -2578,6 +2598,8 @@ minimum stack size.
     started closed and the command chose `Stdio::null()`.
     [Public overlay](../proof/public_exec.rs) ·
     [Pinned excerpt](../nix/supervised-command.sh) ·
+    [Process group](../proof/native_group.rs) ·
+    [Signal reset](../proof/native_invocation.rs) ·
     [Descriptor laws](../proof/native_pipes.rs) ·
     [In-place obligations](./io-model.md#in-place-command-admission) ·
     [Staged owner check](../proof/kani.rs)

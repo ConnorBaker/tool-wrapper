@@ -125,6 +125,7 @@ runCommand "linux-launch-group" { } ''
   sed -n 's/^pub const \(O_ACCMODE\|O_CLOEXEC\|O_NOCTTY\|O_RDONLY\|TIOCGPGRP\): u32 = \(.*\);/const \1: i32 = \2;/p' \
     "$abi/general.rs" "$abi/ioctl.rs" > "$out/constants.rs"
   sed -n 's/^pub const EOPNOTSUPP: u32 = \(.*\);/const OPNOTSUPP: i32 = \1;/p' "$abi/errno.rs" >> "$out/constants.rs"
+  sed -n 's/^pub const EINVAL: u32 = \(.*\);/pub(super) const EINVAL: i32 = \1;/p' "$abi/errno.rs" >> "$out/constants.rs"
   for file in open_tty process_group foreground_group terminal_stream configure choose set-group child streams open pgrp ioctl constants; do
     test -s "$out/$file.rs"
   done

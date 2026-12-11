@@ -8,7 +8,7 @@ block '131,132p' "$socket" | sed \
   -e 's/cvt(libc::socketpair(fam, ty | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()))?;/let fds = io.raw_socketpair(fam, ty | SOCK_CLOEXEC, 0)?;/' \
   -e 's/Ok((Socket(FileDesc::from_raw_fd(fds\[0\])), Socket(FileDesc::from_raw_fd(fds\[1\]))))/Ok(fds)/' \
   > "$out/channel-socketpair.rs"
-block '193p' "$spawn" | sed 's/cvt(libc::fork())/io.raw_fork(view,command,guard)/' > "$out/channel-fork.rs"
+block '193p' "$spawn" | sed 's/cvt(libc::fork())/io.raw_fork(view,command,override_env,guard)/' > "$out/channel-fork.rs"
 block '78p' "$spawn" | sed \
   -e 's/sys::net::Socket::new_pair(libc::AF_UNIX, libc::SOCK_SEQPACKET)/socketpair(io, AF_UNIX, SOCK_SEQPACKET)/' \
   -e '/^}$/i\        Ok((input,output))' > "$out/channel-allocate.rs"
@@ -64,7 +64,7 @@ grep -Fxq '            drop(input);' "$spawn"
 grep -Fxq '        drop(output);' "$spawn"
 grep -Fxq '        let mut p = unsafe { Process::new(pid, pidfd) };' "$spawn"
 grep -Fxq '        Process { pid, status: None, pidfd }' "$spawn"
-sed -n 's/^        Process { pid, status: None, pidfd }/Process { pid, identity, command }/p' "$spawn" > "$out/channel-process.rs"
+sed -n 's/^        Process { pid, status: None, pidfd }/Process { pid, origin }/p' "$spawn" > "$out/channel-process.rs"
 grep -Fxq '            create_pidfd: false,' sys/process/unix/common.rs
 
 test "$(sed -n '93,94p' "$spawn")" = '        let env_lock = sys::env::env_read_lock();

@@ -1628,6 +1628,27 @@ and signal handlers govern whether execution reaches these points.
 [Rust pre-exec](https://doc.rust-lang.org/std/os/unix/process/trait.CommandExt.html#tymethod.pre_exec) ·
 [Linux sequenced-packet sockets](https://man7.org/linux/man-pages/man7/unix.7.html)
 
+### Supervised command admission
+
+After the wrapper reserves the standard descriptor slots, Rust captures
+the command's final environment. The inherited values used to build an
+override are sampled at capture. A previously detected NUL in a command
+word or directory, or a NUL in a final serialized environment entry,
+reports `InvalidInput` before Rust prepares the native streams or forks.
+An earlier reservation failure returns its own error.
+
+Fork retains the original command words, working directory, credentials,
+and optional environment override in the child. The state inherited by
+fork includes the live environment observed under the environment read
+guard. The child retains the guard without unlocking it. Successful exec
+installs a captured override after the hooks, or uses the then-current
+live environment when the command supplied no override. An earlier hook
+may change that live environment. The proof uses the pinned Rust
+CStringArray pointer and allocation correspondence and the environment
+lock's observation contract.
+[Fork and exec refinement](../proof/launch_channel.rs) ·
+[Native command admission](../proof/native_pipes.rs)
+
 ### In-place command admission
 
 A public in-place command captures its final environment override before
@@ -1675,6 +1696,14 @@ attempt. Any other returning credential failure skips directory changes,
 group setup, hooks, and exec. The projection records effective IDs and the
 supplementary group list. Linux and the pinned libc govern authorization,
 additional credential state, and delivery to other threads.
+
+A configured process group requests `setpgid(0, group)` after the directory
+change. Zero selects the caller's process ID and Linux rejects a negative
+group with `EINVAL`. Absence preserves the group through this phase. The
+stable executable attempts to restore SIGPIPE to its default disposition
+after group setup. Either returning failure prevents hooks and image
+replacement. The signal reset preserves the descriptor table and blocked
+signal set.
 
 ### Program lookup and image replacement
 
