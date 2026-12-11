@@ -665,11 +665,41 @@ the captured caller state only when a standard slot or ignored SIGPIPE needs
 restoration. The pinned exec loop consumes those captures in order and stops
 at the first error. [Command representation](../proof/command_runtime.rs)
 
-The successful-state
-law assumes ordinary non-secure startup and a nonprivileged vendor image.
+The successful-state law assumes ordinary non-secure startup and a
+nonprivileged vendor image. An unexpected terminal descriptor probe error
+applies the captured closed-slot policy to that slot. A failed SIGPIPE
+query leaves the restore-ignored bit clear. The vendor observes restoration
+of the original descriptor table and disposition when those probes faithfully
+describe the inherited state. Otherwise its input follows the captured bits
+and the actual standard descriptors present after runtime initialization.
 Secure libc startup can populate absent standard slots before the capture.
 Rust and libc startup can abort if they cannot establish their runtime state.
 [Argument and exec proof](../proof/exec_runtime.rs) · [Source selection](../nix/process-runtime.nix)
+
+Returning from the packaged shim's Rust main converts its exit byte to the
+same C integer through the pinned `ExitCode` and `Termination` functions.
+Rust runs its once-only runtime cleanup and claims the exit path before
+returning the integer to musl. Cleanup initializes a zero-capacity stdout
+writer or attempts to replace the existing one under its lock. The Unix
+platform cleanup is empty. Rust's unique-exit guard uses the current
+thread's TLS errno address. Musl then claims its exit lock using the
+current TID, invokes registered exit handlers, walks the finalizer array in
+reverse before calling `_fini`, and runs its C stream cleanup. The linked shim
+binds its exit-handler call to an empty stub. C stream cleanup can flush
+buffered writes and seek back before unread bytes. The model assumes the
+locks, finalizers and streams return for normal exit. A failed or pending
+stage preserves the observed prefix. [Source-linked shutdown](../nix/static-exit.nix) · [Linked operands](../nix/tests/linked-startup.rs)
+
+Musl forwards the same C integer to `exit_group`. For an ordinary accepting
+Linux kernel, with no competing group exit or exec, this terminates the
+process and its threads. An eligible
+reaper receives the normal wait word from that status. The resulting
+startup and exec failure wait words are respectively 256 and 32512.
+The linked fallback retries the raw thread exit with the same integer only
+if the group syscall returns. Syscall denial, externally forced death,
+the effects of individual finalizers and pending device writes are outside
+the normal completion premise.
+[Normal termination proof](../proof/static_exit.rs) · [Linux exit status](https://man7.org/linux/man-pages/man2/_exit.2.html) · [Kernel exit group and wait](https://github.com/torvalds/linux/blob/master/kernel/exit.c#L1067)
 
 Direct exec has a single process identity. Successful exec replaces its
 image. A supervised run has a parent and one direct child. The parent

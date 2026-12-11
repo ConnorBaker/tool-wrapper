@@ -47,6 +47,9 @@ mod native_diagnostic;
 mod diagnostic_exit;
 
 #[verus_verify]
+mod static_exit;
+
+#[verus_verify]
 mod native_wait;
 
 #[verus_verify]

@@ -3,6 +3,7 @@
 import errno
 import os
 from pathlib import Path
+import resource
 import shutil
 import signal
 import subprocess
@@ -131,7 +132,7 @@ def long_installed_path(shim, probe, directory):
 
     def run(*options):
         result = subprocess.run(
-            ["strace", "-qq", "-s", "1024", "-e", "trace=readlink,readlinkat,execve", "-o", trace,
+            ["strace", "-qq", "-s", "1024", "-e", "trace=poll,ppoll,readlink,readlinkat,execve,exit,exit_group", "-o", trace,
              *options, wrapper, "captured-state", "_"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10,
         )
@@ -152,9 +153,22 @@ def long_installed_path(shim, probe, directory):
     result, reads, execs, lines = run("-e", f"inject={call}:error=EIO:when={count}")
     assert result.returncode == 1 and len(reads) == 2 and len(execs) == 1, lines
     assert "EIO" in reads[-1] and b"(os error 5)" in result.stderr, (reads, result.stderr)
+    assert [line.split(" ", 1)[0] for line in lines if line.startswith(("exit(", "exit_group("))] == ["exit_group(1)"], lines
+
+    poll = next(line.split("(", 1)[0] for line in lines if line.startswith(("poll(", "ppoll(")))
+    result, reads, execs, lines = run("-e", f"inject={poll}:error=EIO:when=1")
+    assert result.returncode == -signal.SIGABRT and not reads and len(execs) == 1, lines
+    assert not any(line.startswith(("exit(", "exit_group(")) for line in lines), lines
+
+    (nested / ".tool-wrapped").unlink()
+    result, reads, execs, lines = run()
+    assert result.returncode == 127 and len(execs) == 2 and "ENOENT" in execs[-1], lines
+    assert [line.split(" ", 1)[0] for line in lines if line.startswith(("exit(", "exit_group("))] == ["exit_group(127)"], lines
+
 
 
 if __name__ == "__main__":
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory() as tmp:
         probe = Path(sys.argv[2]).resolve()
         inherited_states(sys.argv[1], probe, Path(tmp))

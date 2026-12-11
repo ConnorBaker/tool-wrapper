@@ -587,6 +587,149 @@ impl Code<'_, '_> {
         );
     }
 
+    fn a64_exit(&self) {
+        let stage2 = symbol(self.file, "libc_start_main_stage2");
+        let exit = symbol(self.file, "exit");
+        self.a64_branch(stage2 + 52, 0x94000000, exit); // pass main's unchanged w0
+
+        // Keep the C status in callee-saved w19 across the three cleanup calls.
+        assert_eq!(self.a64(exit + 52), 0x2a0003f3);
+        for (delta, target) in [
+            (56, "__funcs_on_exit"),
+            (60, "__libc_exit_fini"),
+            (64, "__stdio_exit"),
+            (72, "_Exit"),
+        ] {
+            self.a64_branch(exit + delta, 0x94000000, symbol(self.file, target));
+        }
+        assert_eq!(self.a64(exit + 68), 0x2a1303e0);
+        self.a64_words(
+            symbol(self.file, "__funcs_on_exit"),
+            &[0xa9bf7bfd, 0x910003fd, 0xa8c17bfd, 0xd65f03c0],
+        );
+        let fini = symbol(self.file, "__libc_exit_fini");
+        assert_eq!(
+            self.a64_got(fini + 12, 19),
+            symbol(self.file, "__fini_array_end")
+        );
+        assert_eq!(
+            self.a64_got(fini + 20, 20),
+            symbol(self.file, "__fini_array_start")
+        );
+        self.a64_words(
+            fini + 28,
+            &[0x14000003, 0xf85f8e60, 0xd63f0000, 0xeb13029f, 0x54ffffa3],
+        );
+        self.a64_branch(fini + 56, 0x14000000, symbol(self.file, "_fini"));
+
+        // Pass the signed C int in x0 and select exit_group in x8. The raw
+        // exit syscall loop is the fallback only if the first svc returns.
+        self.a64_words(
+            symbol(self.file, "_Exit") + 4,
+            &[
+                0x93407c01, 0xd2800bc8, 0x910003fd, 0xaa0103e0, 0xd4000001, 0xaa0103e0, 0xd2800ba8,
+                0xd4000001, 0x17fffffd,
+            ],
+        );
+
+        let main = self.file.symbol_by_name("main").unwrap();
+        let bytes = self.at(main.address(), main.size() as usize);
+        let status = main.address()
+            + 4 * bytes
+                .chunks_exact(4)
+                .position(|word| word == 0x12001c13u32.to_le_bytes())
+                .unwrap() as u64;
+        let backtrace = self
+            .file
+            .symbols()
+            .find(|s| {
+                s.name().is_ok_and(|name| {
+                    name.contains("__rust_begin_short_backtrace") && name.contains("ExitCode")
+                })
+            })
+            .unwrap();
+        self.a64_branch(status - 4, 0x94000000, backtrace.address());
+        self.a64_branch(
+            status + 20,
+            0x94000000,
+            symbol(self.file, "__errno_location"),
+        );
+        self.a64_branch(
+            status + 44,
+            0x94000000,
+            symbol(self.file, "__aarch64_cas8_acq"),
+        );
+        assert_eq!(self.a64(status + 56), 0x2a1303e0); // return widened byte from w19
+        assert_eq!(self.a64(status + 84), 0xd65f03c0);
+    }
+
+    fn x86_exit(&self, relative: &BTreeMap<u64, u64>) {
+        let stage2 = symbol(self.file, "libc_start_main_stage2");
+        let exit = symbol(self.file, "exit");
+        assert_eq!(self.at(stage2 + 44, 2), [0x89, 0xc7]); // eax to edi
+        self.rip(stage2 + 46, &[0xe8], exit);
+        assert_eq!(self.at(exit + 45, 2), [0x89, 0xfb]); // retain status in ebx
+        for (delta, target) in [
+            (51, "__funcs_on_exit"),
+            (56, "__libc_exit_fini"),
+            (63, "__stdio_exit"),
+            (70, "_Exit"),
+        ] {
+            self.rip(exit + delta, &[0xe8], symbol(self.file, target));
+        }
+        assert_eq!(self.at(exit + 68, 2), [0x89, 0xdf]);
+        assert_eq!(self.at(symbol(self.file, "__funcs_on_exit"), 1), [0xc3]);
+        let fini = symbol(self.file, "__libc_exit_fini");
+        self.rip(
+            fini + 6,
+            &[0x4c, 0x8d, 0x25],
+            symbol(self.file, "__fini_array_start"),
+        );
+        self.rip(
+            fini + 14,
+            &[0x48, 0x8d, 0x1d],
+            symbol(self.file, "__fini_array_end"),
+        );
+        assert_eq!(
+            self.at(fini + 21, 15),
+            [
+                0xeb, 0x08, 0x48, 0x83, 0xeb, 0x08, 0x31, 0xc0, 0xff, 0x13, 0x49, 0x39, 0xdc, 0x72,
+                0xf3,
+            ]
+        );
+        self.rip(fini + 42, &[0xe9], symbol(self.file, "_fini"));
+        assert_eq!(
+            self.at(symbol(self.file, "_Exit"), 19),
+            [
+                0x48, 0x63, 0xff, 0xb8, 0xe7, 0, 0, 0, 0x0f, 0x05, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05,
+                0xeb, 0xf7,
+            ]
+        );
+
+        let main = self.file.symbol_by_name("main").unwrap();
+        let bytes = self.at(main.address(), main.size() as usize);
+        let status = main.address()
+            + bytes
+                .windows(5)
+                .position(|word| word == [0x0f, 0xb6, 0xd8, 0x8b, 0x05])
+                .unwrap() as u64;
+        let backtrace = self
+            .file
+            .symbols()
+            .find(|s| {
+                s.name().is_ok_and(|name| {
+                    name.contains("__rust_begin_short_backtrace") && name.contains("ExitCode")
+                })
+            })
+            .unwrap();
+        self.rip(status - 5, &[0xe8], backtrace.address());
+        let errno = self.rip_operand(status + 17, &[0xff, 0x15], &[]);
+        assert_eq!(relative[&errno], symbol(self.file, "__errno_location"));
+        assert_eq!(self.at(status + 28, 5), [0xf0, 0x48, 0x0f, 0xb1, 0x0d]);
+        assert_eq!(self.at(status + 39, 2), [0x89, 0xd8]); // return widened byte from ebx
+        assert_eq!(self.at(status + 58, 1), [0xc3]);
+    }
+
     fn x86_64(&self, first: u64, end: u64) {
         let start = symbol(self.file, "_start");
         let crt = self.file.symbol_by_name("_start_c").unwrap();
@@ -695,10 +838,12 @@ fn main() {
         elf::EM_AARCH64 => {
             code.aarch64(first, end);
             code.a64_libc_setup();
+            code.a64_exit();
         }
         elf::EM_X86_64 => {
             code.x86_64(first, end);
             code.x86_libc_setup();
+            code.x86_exit(&relative);
         }
         _ => unreachable!(),
     }

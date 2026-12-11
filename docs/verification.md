@@ -254,9 +254,11 @@ The packaged overlay composes the same Linux process state through caller
 capture, pinned Rust initialization, the `/proc/self/exe` read loop, SIGPIPE
 reset, caller restoration and direct musl transfer. At successful transfer it
 derives the adjacent vendor path, every argument byte, the ordered inherited
-environment, and the identity or absence of each inherited standard
-descriptor. The PID, working directory, blocked signal set and inherited
-SIGPIPE disposition agree with ordinary process entry. A failed hook keeps
+environment, and the open file descriptions that remain after the actual
+descriptor flags are applied. The PID, working directory and blocked signal
+set agree with ordinary process entry. Faithful startup probes additionally
+give the original standard descriptor state and SIGPIPE disposition. Unexpected
+probe errors take the documented captured-bit fallback. A failed hook keeps
 its exact descriptor prefix. A failed lookup yields status 1 and a failed
 overlay yields 127. Both select the original error from the same process state
 and prove a diagnostic receipt on fd 2 when reporting is possible. The
@@ -264,8 +266,9 @@ fixed and relocated CRT models supply both vector addresses from the same
 initial stack. The checked constructor invokes caller capture at its exact
 linked slot. The Rust argument getter uses the coordinates stored during
 initialization, and the inherited-command branch passes the original
-environment address to musl. A lifecycle connection remains from the
-returned code to Linux process exit.
+environment address to musl. The same process enters normal shutdown only
+when the application returns a failure status. Successful replacement and
+fatal Rust initialization take no returning-main exit path.
 [Native restoration](../proof/native_invocation.rs) · [Overlay proof](../proof/exec_runtime.rs)
 
 The two consumers choose their own projections. Tujob can run stock after an
@@ -274,6 +277,22 @@ another execution. The CUDA diagnostic probe can use output from an
 unsuccessful discovery command. Its output-editing CLIs propagate the
 vendor’s terminating signal. The consumer repositories own these policies
 and their executable fixtures. [Tujob contract](https://github.com/ConnorBaker/nix-tujob/blob/main/docs/design/rust-port.md) · [Tujob probe fixtures](https://github.com/ConnorBaker/nix-tujob/blob/main/rust/tujob/tests/scan.rs) · [CUDA contract](https://github.com/ConnorBaker/nixpkgs/blob/cuda-tool-wrappers-rust-deps/pkgs/development/cuda-modules/wrapper/README.rust.md)
+
+The returning packaged failures pass through the pinned Rust status
+conversion and cleanup, musl's main return path and exit sequence, then
+the Linux `exit_group` operands. The Verus theorem applies to every
+returned byte. With a completed shutdown an eligible reaper gets wait word
+256 after lookup failure or 32,512 after a returned overlay failure. With an
+interrupted or pending cleanup the theorem
+retains its ordered prefix. The linked release checks the executable
+status operands, finalizer traversal, empty exit-handler stub, and group
+syscall on aarch64 and x86-64. Linux fixtures distinguish a startup failure
+and an exec failure from a runtime abort before main dispatch. Successful
+exec transfers control to the vendor, whose exit is outside this theorem.
+The primitive assumptions cover ordinary kernel exit handling, compiler
+conformance outside the checked operands, and the action and progress of
+the Rust and C cleanup operations.
+[Termination proof](../proof/static_exit.rs) · [Linked operands](../nix/tests/linked-startup.rs) · [Native paths](../nix/tests/startup_hooks.py)
 
 ### Open work by owner
 
@@ -1580,7 +1599,7 @@ coverage. [Proof root](../proof/lib.rs) [Pass-through binary](../src/bin/tool-wr
 
 | Boundary | Current evidence | What a stronger claim requires |
 | --- | --- | --- |
-| Binary startup, Linux process and fd APIs | The CRT proof gives startup coordinates and the constructor trace. The release image check binds the exact aarch64 and relocated x86-64 capture slots and checks the concrete entry, handoff and loop operands. The checked musl source and linked operands derive the ordinary frame from the environment, auxiliary vector, built-in TLS geometry, ordered thread effects and preceding initializers. The shared builder and pinned command materialization give the adjacent vendor path, null-terminated argument array and captured hooks. The native exec-tail proof checks ordered dispatch, first error, partial hook effects and transfer operands on the same descriptor table. The fixture exercises all 16 startup states and same-PID byte-preserving transfer. [CRT proof](../proof/musl_startup.rs) · [Libc setup](../proof/musl_libc_setup.rs) · [Rust startup](../proof/rust_startup.rs) · [Environment](../proof/rust_environment.rs) · [Linked image](../nix/tests/linked-startup.rs) · [Command representation](../proof/command_runtime.rs) · [Exec tail](../proof/exec_runtime.rs) · [Native fixture](../nix/tests/startup_hooks.py) | Connect a returned application status through Rust runtime cleanup and musl exit to the Linux wait word. General caller-supplied settings in supervised commands need their own scope. The linked-image check is specific to each released artifact. The proofs assume the Linux loader, LP64 ABI, compiler conformance outside the checked instructions, separate stack and TLS storage, live C strings, and the kernel's image replacement and signal behavior. [Startup law](./io-model.md#process-effects) · [Lifecycle boundary](#lifecycle-proof-boundary) |
+| Binary startup, Linux process and fd APIs | The CRT proof gives startup coordinates and the constructor trace. The release image check binds the exact aarch64 and relocated x86-64 capture slots and checks the concrete entry, handoff and loop operands. The checked musl source and linked operands derive the ordinary frame from the environment, auxiliary vector, built-in TLS geometry, ordered thread effects and preceding initializers. The shared builder and pinned command materialization give the adjacent vendor path, null-terminated argument array and captured hooks. The native exec-tail proof checks ordered dispatch, first error, partial hook effects and transfer operands on the same descriptor table. The fixture exercises all 16 startup states and same-PID byte-preserving transfer. [CRT proof](../proof/musl_startup.rs) · [Libc setup](../proof/musl_libc_setup.rs) · [Rust startup](../proof/rust_startup.rs) · [Environment](../proof/rust_environment.rs) · [Linked image](../nix/tests/linked-startup.rs) · [Command representation](../proof/command_runtime.rs) · [Exec tail](../proof/exec_runtime.rs) · [Native fixture](../nix/tests/startup_hooks.py) | For the packaged ordinary entry, load-time mapping, pinned CRT primitive effects, valid process storage and cleanup progress remain premises. General caller-supplied settings in supervised commands need their own scope. The linked-image check is specific to each released artifact. The proofs assume the Linux loader, LP64 ABI, compiler conformance outside the checked instructions, separate stack and TLS storage, live C strings, and the kernel's image replacement and signal behavior. [Startup law](./io-model.md#process-effects) · [Lifecycle boundary](#lifecycle-proof-boundary) |
 | Output and filesystem effects | The producer, direct-edit, rewrite, publication and scratch drivers check ordering, permitted mutations and error priority. Linux fixtures rebind entries, use real locks and induce file errors. | The producer now composes with the file protocols and the public Linux trace checks the resulting operands. The kernel implementation of each operation and identity stability between lookups and removal or rename remain assumptions. [I/O model](./io-model.md) [Adapters](../src/process.rs) |
 | Structured files | ELF admission and row proofs derive coordinates from the image and carry the original allocation through the file cache and pinned typed-read guards. The planner and editor verify ordered callbacks and writes over those observations. The thin-archive wire proof derives candidates from retained regions and checks their delivery against the original image. | Close the native allocation and I/O composition with stable descriptor bytes and the specified Rust and syscall primitives. Thin-archive search relies on valid native byte loads and instructions, truthful stable CPU and OS reporting, and same-cell atomic provenance. GNU, BSD and COFF dispatch and common-member lookup are checked on pinned source. [Wire admission](../proof/elf_wire_admission.rs) · [ELF planner](../src/artifact/elf.rs) · [Thin archive](../src/archive/thin.rs) |
 | Response files and adapters | The source-linked GNU adapter derives prepared words from the actual bytes returned by the regular-file read. Successful decode yields exactly the tokens of the pinned C-locale model. Preparation leaves those words unchanged, and successful staging writes an image that decodes to those words in order. Mutations that ignore the read bytes or staged words fail Verus. GNU ar and Clang exercise the supported replay examples, including file-relative config paths. | The vendor expansion theorem requires matching per-occurrence file bytes, GNU classification and the supported quoting domain. The vendor can preserve an unreadable include as a literal where the library returns a read error. The recursive public bridge still needs an occurrence witness for each native observation. Each custom syntax needs its own classification, preparation, encoding and path-resolution contracts. Effects of caller-supplied callbacks follow those callbacks' contracts. [Native and GNU refinement](../proof/response_walker.rs) · [Expansion theorem](../proof/gnu_expansion.rs) · [Syntax interface](../src/response.rs) · [Native Clang comparison](../nix/tests/clang_config.py) |

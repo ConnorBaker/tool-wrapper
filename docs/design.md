@@ -65,6 +65,16 @@ on any lookup is the startup error and prevents exec. This law assumes the
 entry is stable during resolution. Each returning successful lookup supplies
 the prefix that fit in its buffer.
 
+On a returning packaged startup failure the shim supplies byte 1. On a
+returning exec failure it supplies byte 127, including when its diagnostic
+could not be written. Once shutdown completes and Linux accepts the exit
+request, an eligible reaper sees normal termination with exactly that byte.
+The wait word is the byte multiplied by 256. Shutdown includes Rust runtime
+cleanup and musl's ordered finalization. An abort or pending cleanup retains
+the observed prefix without a normal exit receipt. A successful exec goes
+directly to the vendor image. Its later termination belongs to that image.
+[Normal termination proof](../proof/static_exit.rs) · [Linux exit group](https://man7.org/linux/man-pages/man2/exit_group.2.html)
+
 A scratch lease names a directory entry. Trailing separators on that entry
 are redundant and are removed before anchoring. The last component must be
 an ordinary name. Empty paths, the root spelling, `.` and `..` as the final

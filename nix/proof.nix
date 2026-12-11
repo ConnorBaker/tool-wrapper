@@ -181,6 +181,10 @@ let
     inherit vendor;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
+  staticExit = pkgs.callPackage ./static-exit.nix {
+    inherit muslSrc;
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   execTail = pkgs.callPackage ./process-runtime.nix {
     inherit muslSrc src;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
@@ -279,7 +283,7 @@ in
 {
   verus = pkgs.runCommand "tool-wrapper-verus-check" { nativeBuildInputs = [ verusRust ]; } ''
     cd ${src}
-    NATIVE_DIAGNOSTIC=${nativeDiagnostic} \
+    STATIC_EXIT=${staticExit} NATIVE_DIAGNOSTIC=${nativeDiagnostic} \
       NATIVE_PIPES=${nativePipes} NATIVE_GROUP=${nativeGroup} NATIVE_SIGNALS=${nativeSignals} \
       OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} NATIVE_ARTIFACT_READ=${nativeArtifactRead} RUST_UNIX_FILE_EXT=${unixFileExt} NATIVE_STORE_SCAN=${nativeStoreScan} \
       PUBLIC_VALUES=${publicValues} RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUST_PRE_EXEC=${preExec} RUSTIX_FORWARD=${nativeForward} RUSTIX_WAIT=${nativeWait} \
