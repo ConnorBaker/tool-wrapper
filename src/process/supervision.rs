@@ -249,6 +249,7 @@ proof_trait! {
             spec fn consistent(&self) -> bool;
             spec fn schedule(&self) -> wake::Schedule;
             spec fn chronology(&self) -> Seq<wake::Observation>;
+            spec fn calling_mask(&self) -> ISet<i32>;
             spec fn signal_number(signal: Self::Signal) -> i32;
             spec fn terminal_attempt(&self) -> Option<crate::native_wait::Attempt>;
             proof fn observed_terminal(&self)

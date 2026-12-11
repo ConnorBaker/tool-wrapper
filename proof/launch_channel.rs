@@ -78,7 +78,7 @@ verus! {
 pub(super) enum Event {
     SocketPair(i32,i32,i32,Result<(i32,i32),i32>),
     ReadLock(InheritedEnvironment),
-    Fork(Result<i32,i32>,Option<ForkOrigin>),
+    Fork(Result<i32,i32>,Option<ForkOrigin>,Option<fork_mask::Receipt>),
     Unlock(InheritedEnvironment),
     AlwaysAbort,
     ForgetLock(InheritedEnvironment),
@@ -219,19 +219,19 @@ pub(super) type Birth = (int,i32);
 pub(super) type InheritedEnvironment = (usize,crate::execvp::Words);
 
 pub(super) type ForkOrigin = (Birth,native_pipes::ForkFields,DescriptorTable,InheritedEnvironment,
-    Option<supervised_command::Env>,Option<fork_mask::Receipt>);
+    Option<supervised_command::Env>);
 
-pub(super) open spec fn reports_parent_fork(origin:ForkOrigin,pid:i32) -> bool {
-    origin.5 matches Some(receipt) && fork_mask::captured(receipt) && receipt.fork.1 == Ok(pid)
+pub(super) open spec fn reports_fork(receipt:fork_mask::Receipt,result:Result<i32,i32>) -> bool {
+    fork_mask::captured(receipt) && receipt.fork.1 == result
 }
 
 pub(super) enum Perspective { Parent, Child }
 
-pub(super) closed spec fn fork_masks(view:Perspective,r:Result<i32,i32>,origin:Option<ForkOrigin>) -> bool {
-    match (view,r,origin) {
-        (Perspective::Parent,Ok(pid),Some(fields)) => reports_parent_fork(fields,pid),
-        (Perspective::Parent,Ok(_),None) => false,
-        _ => true,
+pub(super) closed spec fn fork_masks(view:Perspective, reply:Result<i32,i32>, mask:Option<fork_mask::Receipt>) -> bool {
+    match (view,mask) {
+        (Perspective::Parent,Some(receipt)) => reports_fork(receipt,reply),
+        (Perspective::Child,None) => true,
+        _ => false,
     }
 }
 
@@ -325,14 +325,15 @@ pub(super) trait Linux: Bounds + Chronicle + Sized {
             ({
                 let entry = final(self).history().last().0->ForkChannel_0;
                 let origin = entry->Fork_1;
-                &&& framed(old(self),final(self),Event::Fork(r,origin))
+                let mask = entry->Fork_2;
+                &&& framed(old(self),final(self),Event::Fork(r,origin,mask))
                 &&& observed_fork(view@,r,match origin { Some(fields) => Some(fields.0), None => None })
                 &&& origin matches Some(fields) ==> fields.1 == command@
                     && fields.2 == descriptors(current_slots(old(self)))
                     && fields.3 == Self::locked_environment(guard) && fields.4 == override_env@
-                &&& origin matches Some(fields) && fields.5 matches Some(receipt) ==>
+                &&& mask matches Some(receipt) ==>
                     receipt.target == old(self).target()
-                &&& fork_masks(view@,r,origin)
+                &&& fork_masks(view@,r,mask)
             });
 
     fn raw_release(&mut self,fd: i32) -> (raw: i64)
@@ -676,13 +677,14 @@ fn fork<K: Linux>(io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pi
     ensures final(io).pipe_history() == old(io).pipe_history(),
         ({
             let origin = final(io).trace().last()->Fork_1;
-            &&& final(io).trace() == old(io).trace().push(Event::Fork(r,origin))
-            &&& final(io).history() == old(io).history().push((Call::ForkChannel(Event::Fork(r,origin)),Reply::Done))
+            let mask = final(io).trace().last()->Fork_2;
+            &&& final(io).trace() == old(io).trace().push(Event::Fork(r,origin,mask))
+            &&& final(io).history() == old(io).history().push((Call::ForkChannel(Event::Fork(r,origin,mask)),Reply::Done))
             &&& observed_fork(view@,r,match origin { Some(fields) => Some(fields.0), None => None })
             &&& origin matches Some(fields) ==> fields.1 == command@
                 && fields.2 == descriptors(current_slots(old(io)))
                 && fields.3 == K::locked_environment(guard) && fields.4 == override_env@
-            &&& fork_masks(view@,r,origin)
+            &&& fork_masks(view@,r,mask)
         }),
         final(io).table() == old(io).table(), unchanged_slots(old(io),final(io)),
         native_commit::retains(old(io),final(io)),
@@ -690,8 +692,8 @@ fn fork<K: Linux>(io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pi
     let result = pinned!("fork");
     proof {
         old(io).descriptor_cut();
-        let origin = io.history().last().0->ForkChannel_0->Fork_1;
-        preserved(old(io),io,Event::Fork(result,origin));
+        let event = io.history().last().0->ForkChannel_0;
+        preserved(old(io),io,Event::Fork(result,event->Fork_1,event->Fork_2));
     }
     result
 }
@@ -1173,17 +1175,18 @@ pub(super) closed spec fn launch_trace(start: Seq<Event>, trace: Seq<Event>, sid
             &&& input >= 3 && output >= 3
             &&& trace.len() > next + 2 && trace[next + 1] is ReadLock
             &&& match trace[next + 2] {
-                Event::Fork(Err(e),None) => side == LaunchSide::Parent(Outcome::Error(e))
-                    && trace == guarded.push(Event::Fork(Err(e),None)).push(Event::Unlock(environment))
+                Event::Fork(Err(e),None,Some(mask)) => side == LaunchSide::Parent(Outcome::Error(e))
+                    && reports_fork(mask,Err(e))
+                    && trace == guarded.push(Event::Fork(Err(e),None,Some(mask))).push(Event::Unlock(environment))
                         .push(Event::Close(output)).push(Event::Close(input)),
-                Event::Fork(Ok(0),Some(origin)) => side == LaunchSide::Child { output }
+                Event::Fork(Ok(0),Some(origin),None) => side == LaunchSide::Child { output }
                     && origin.3 == environment
-                    && trace == guarded.push(Event::Fork(Ok(0),Some(origin))).push(Event::AlwaysAbort)
+                    && trace == guarded.push(Event::Fork(Ok(0),Some(origin),None)).push(Event::AlwaysAbort)
                         .push(Event::ForgetLock(environment)).push(Event::Close(input)),
-                Event::Fork(Ok(pid),Some(origin)) => pid > 0 && origin.3 == environment
-                    && reports_parent_fork(origin,pid)
+                Event::Fork(Ok(pid),Some(origin),Some(mask)) => pid > 0 && origin.3 == environment
+                    && reports_fork(mask,Ok(pid))
                     && (side matches LaunchSide::Parent(reply)
-                        && report(guarded.push(Event::Fork(Ok(pid),Some(origin))).push(Event::Unlock(environment)),
+                        && report(guarded.push(Event::Fork(Ok(pid),Some(origin),Some(mask))).push(Event::Unlock(environment)),
                             trace,input,output,pid,reply)),
                 _ => false,
             }
@@ -1200,8 +1203,16 @@ fn in_child(pid: i32) -> (r: bool)
 
 pub(super) open spec fn channel_origin(start: Seq<Event>, trace: Seq<Event>) -> Option<ForkOrigin> {
     if trace.len() >= start.len() + 3 {
-        match trace[start.len() as int + 2] { Event::Fork(_,origin) => origin, _ => None }
+        match trace[start.len() as int + 2] { Event::Fork(_,origin,_) => origin, _ => None }
     } else { None }
+}
+
+pub(super) open spec fn mask_of(event:Event) -> Option<fork_mask::Receipt> {
+    match event { Event::Fork(_,_,mask) => mask, _ => None }
+}
+
+pub(super) open spec fn channel_mask(start:Seq<Event>, trace:Seq<Event>) -> Option<fork_mask::Receipt> {
+    if trace.len() >= start.len() + 3 { mask_of(trace[start.len() as int + 2]) } else { None }
 }
 
 pub(super) open spec fn channel_birth(start: Seq<Event>, trace: Seq<Event>) -> Option<Birth> {
@@ -1219,15 +1230,15 @@ pub(super) open spec fn fork_cut<I:Observations>(before:&I, after:&I) -> int {
     start + if event(after.history()[start]) is None { 5int } else { 2int }
 }
 
-proof fn retain_birth<I:Linux>(before:&I,locked:&I,forked:&I,after:&I,reply:Result<i32,i32>,origin:ForkOrigin)
+proof fn retain_birth<I:Linux>(before:&I,locked:&I,forked:&I,after:&I,reply:Result<i32,i32>,origin:ForkOrigin,mask:Option<fork_mask::Receipt>)
     requires before.history().len() < locked.history().len(),
         locked.history().len() == fork_cut(before,locked),
         native_commit::retains(before,locked),
-        forked.history() == locked.history().push((Call::ForkChannel(Event::Fork(reply,Some(origin))),Reply::Done)),
+        forked.history() == locked.history().push((Call::ForkChannel(Event::Fork(reply,Some(origin),mask)),Reply::Done)),
         origin.2 == descriptors(current_slots(locked)),
         native_commit::retains(locked,forked), native_commit::retains(forked,after),
     ensures origin.2 == descriptors(after.slots_at(fork_cut(before,after))),
-        after.history()[fork_cut(before,after)].0 == Call::ForkChannel(Event::Fork(reply,Some(origin))),
+        after.history()[fork_cut(before,after)].0 == Call::ForkChannel(Event::Fork(reply,Some(origin),mask)),
 {
     native_commit::retain(locked,forked,after);
     assert(after.history()[before.history().len() as int] == locked.history()[before.history().len() as int]);
@@ -1249,14 +1260,15 @@ pub(super) fn ordinary_fork<K: Linux>(
         channel_origin(old(io).trace(),final(io).trace()) matches Some(origin) ==> {
             &&& origin.1 == command@ && origin.4 == env@ && retains(old(io).table(),origin.2)
             &&& origin.2 == descriptors(final(io).slots_at(fork_cut(old(io),final(io))))
-            &&& final(io).history()[fork_cut(old(io),final(io))].0 matches Call::ForkChannel(Event::Fork(_,Some(at_birth)))
+            &&& final(io).history()[fork_cut(old(io),final(io))].0 matches Call::ForkChannel(Event::Fork(_,Some(at_birth),_))
                 && at_birth == origin
         },
         view@ is Child && side is Parent ==> (side matches LaunchSide::Parent(Outcome::Error(_))
             && channel_endpoints(old(io).trace(),final(io).trace()) is None),
         side matches LaunchSide::Parent(Outcome::Admit(pid)) ==>
             channel_origin(old(io).trace(),final(io).trace()) matches Some(origin)
-                && pid > 0 && origin.0.1 == pid && reports_parent_fork(origin,pid),
+                && pid > 0 && origin.0.1 == pid
+                && (channel_mask(old(io).trace(),final(io).trace()) matches Some(mask) && reports_fork(mask,Ok(pid))),
         side matches LaunchSide::Parent(result) && !(result is Panic) ==>
             final(io).table() == old(io).table(),
         side matches LaunchSide::Child { output } ==>
@@ -1320,7 +1332,7 @@ pub(super) fn ordinary_fork<K: Linux>(
         proof {
             native_commit::retain(old(io),&isolated,io);
             native_commit::retain(&forked,&isolated,io);
-            retain_birth(old(io),&locked,&forked,io,reply,just_forked.last()->Fork_1->Some_0);
+            retain_birth(old(io),&locked,&forked,io,reply,just_forked.last()->Fork_1->Some_0,just_forked.last()->Fork_2);
             assert(io.table() =~= before.insert(output as u32,paired[output as u32]));
             assert(io.table().remove(output as u32) =~= before);
             assert(channel_origin(start,io.trace()) == just_forked.last()->Fork_1);
@@ -1336,7 +1348,7 @@ pub(super) fn ordinary_fork<K: Linux>(
             native_commit::retain(old(io),&forked,&unlock_at);
             native_commit::retain(old(io),&unlock_at,io);
             native_commit::retain(&forked,&unlock_at,io);
-            retain_birth(old(io),&locked,&forked,io,reply,just_forked.last()->Fork_1->Some_0);
+            retain_birth(old(io),&locked,&forked,io,reply,just_forked.last()->Fork_1->Some_0,just_forked.last()->Fork_2);
             if !(parent is Panic) {
                 assert(current_slots(io) =~= current_slots(old(io)));
             }

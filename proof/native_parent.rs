@@ -37,21 +37,46 @@ pub(crate) trait ForkTimeline: Linux<Error=Error> + native_group::Observed
         ensures self.duplicate_frame() == (self.pipe_history(),self.trace());
     type Child: native_child::Kernel;
 
-    fn established(&mut self, process: &Process, observed: Ghost<(Mask, signals::KernelAction)>)
-        -> (native: Self::Child)
+    // The fork receipt changes the mask of the existing calling thread
+    // and selects the identity to use in its next wait operation.
+    fn established(&mut self, process: &Process, prior: Self::Child) -> (native: Self::Child)
         requires old(self).pipe_history().launches.len() > 0,
-            old(self).pipe_history().launches.last().1 == Ok(*process), process.fork_mask() is Some,
-        ensures native.owner() == process.key(),
+            old(self).pipe_history().launches.last().1 == Ok(*process),
+        ensures native.owner() == process.key(), same_thread(&prior,&native),
             ({
-                let receipt = process.fork_mask()->Some_0;
-                &&& receipt.entry == observed@.0
+                let receipt = process.fork_mask();
+                &&& receipt.entry == prior.blocked()
                 &&& receipt.target == crate::native_stop::Kernel::target(&native)
-                &&& signals::child_observation(&native) == (receipt.returned,observed@.1)
+                &&& native.blocked() == receipt.returned
                 &&& fork_mask::saved(receipt)
             }),
             final(self).pipe_history() == old(self).pipe_history(),
             final(self).table() == old(self).table(), final(self).trace() == old(self).trace(),
             crate::native_commit::unchanged_history(old(self),final(self));
+
+    fn rejected(&self, prior:Self::Child, start:Ghost<Seq<launch_channel::Event>>) -> (native:Self::Child)
+        ensures same_thread(&prior,&native), native.owner() == prior.owner(),
+            ({
+                let receipts = self.trace().skip(start@.len() as int)
+                    .filter_map(|e:launch_channel::Event| launch_channel::mask_of(e));
+                if receipts.is_empty() { native.blocked() == prior.blocked() } else {
+                    let receipt = receipts.last();
+                    &&& fork_mask::captured(receipt) && fork_mask::saved(receipt)
+                    &&& receipt.entry == prior.blocked() && native.blocked() == receipt.returned
+                }
+            });
+}
+
+#[cfg(pinned_response)]
+spec fn same_thread<N:native_child::Kernel>(prior:&N, after:&N) -> bool {
+    &&& prior.tid() == after.tid()
+    &&& prior.pid() == after.pid()
+    &&& prior.disposition(17) == after.disposition(17)
+    &&& prior.first_unmask() == after.first_unmask()
+    &&& prior.actions() == after.actions()
+    &&& prior.masks() == after.masks()
+    &&& prior.incidental_masks() == after.incidental_masks()
+
 }
 
 #[cfg(pinned_response)]
@@ -65,7 +90,7 @@ spec fn last_fork<K: ForkTimeline>(kernel:&K) -> Option<Process> {
 #[cfg(pinned_response)]
 pub(crate) closed spec fn forked_mask<K: ForkTimeline>(kernel:&K) -> Option<ISet<i32>> {
     match last_fork(kernel) {
-        Some(child) if child.fork_mask() is Some => Some(child.fork_mask()->Some_0.entry.members()),
+        Some(child) => Some(child.fork_mask().entry.members()),
         _ => None,
     }
 }
@@ -79,20 +104,21 @@ spec fn inherited_from<K: ForkTimeline>(kernel:&K) -> Option<((int,i32),Descript
 }
 
 #[cfg(pinned_response)]
-struct LinuxLaunch<K: ForkTimeline> {
+struct LinuxLaunch<K: ForkTimeline, const MUSL:bool> {
     pipes: Guarded<K>,
     saved: Option<ChildSetup<Mask,Action>>,
     stage: Ghost<Stage<Mask,Error>>,
 }
 
 #[cfg(pinned_response)]
-impl<K: ForkTimeline> Parent for LinuxLaunch<K> {
+impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
     type Mask = Mask;
     type Action = Action;
     type Child = native_child::LinuxChild<K::Child>;
     type Command = Command;
     type Error = Error;
     type Actor = K;
+    type Signals = Restored<K::Child,MUSL>;
 
     closed spec fn actor(&self) -> K { self.pipes.kernel }
 
@@ -155,11 +181,14 @@ impl<K: ForkTimeline> Parent for LinuxLaunch<K> {
     }
 
     fn spawn(&mut self, command: &mut Command, watched: &Mask,
-        signals: &impl SignalIo<Mask=Mask,Child=Action,Error=Error>,
+        signals: &mut Self::Signals,
     ) -> Result<Self::Child,Error> {
         let ghost group = self.stage@->Armed_0;
         match launch_adapter(&mut self.pipes,command,watched) {
             Err(error) => {
+                let prior = signals.lend();
+                let native = self.pipes.kernel.rejected(prior,Ghost(old(self).pipes.kernel.trace()));
+                signals.resume(native);
                 self.stage = Ghost(Stage::Failed(error));
                 Err(error)
             }
@@ -167,10 +196,11 @@ impl<K: ForkTimeline> Parent for LinuxLaunch<K> {
                 let process = child.receipt();
                 process.observed_fork();
                 let ghost spawned = self.pipes.kernel;
-                let native = self.pipes.kernel.established(process,Ghost(signals.child_observation()));
+                let prior = signals.lend();
+                let native = self.pipes.kernel.established(process,prior);
                 proof {
                     crate::native_commit::retain(&old(self).pipes.kernel,&spawned,&self.pipes.kernel);
-                    fork_mask::parent_mask(process.fork_mask()->Some_0);
+                    fork_mask::parent_mask(process.fork_mask());
                     child.output_peers(self.pipes.kernel.table());
                 }
                 let owned = native_child::admit(child,native,Ghost(group));
@@ -183,19 +213,20 @@ impl<K: ForkTimeline> Parent for LinuxLaunch<K> {
     fn pipe_error() -> Error { native_child::pipe_error_for::<K::Child>() }
 
     fn release_child(
-        &mut self, child: Self::Child, _signals: &impl SignalIo<Mask=Mask,Child=Action,Error=Error>,
+        &mut self, child: Self::Child, signals: &mut Self::Signals,
     ) -> Option<UnrestoredStop<Error>> {
         let ghost state = child.state();
         let ghost chronology = child.chronology();
-        let handle = child.into_handle();
+        let (handle,native) = child.into_handle();
         proof { handle.output_peers(self.pipes.kernel.table()); }
         let stop = native_child::stop_error(release_child(&mut self.pipes.kernel,handle));
+        signals.resume(native);
         self.stage = Ghost(Stage::Spawned(state.admission,self.stage@->Spawned_1,
             Some(launch::Finished { completed: reap::completed::<Self::Child>(state.phase)->Some_0, stop, chronology })));
         stop
     }
 
-    fn release(&mut self, _signals: &impl SignalIo<Mask=Mask,Child=Action,Error=Error>) {
+    fn release(&mut self, _signals: &Self::Signals) {
         let saved = &mut self.saved;
         include!(concat!(env!("NATIVE_DELIVERY"), "/release-guard.rs"));
     }
@@ -587,8 +618,8 @@ pub(crate) fn run_command<K,S,P,const MUSL:bool>(
     pipes: K, command: Command, lease: Option<&Lease>,
     signals: &mut native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>, process: &mut P, arch: Architecture, libc: Libc,
 ) -> (r: (Report<Error>,Ghost<ParentRelease<Restored<S,MUSL>,K>>,K))
-    where K: ForkTimeline + command_drop::Runtime,
-        S: crate::raw_sigaction::Kernel,
+    where K: ForkTimeline<Child=S> + command_drop::Runtime,
+        S: native_child::Kernel,
         P: ProcessId,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         files::captured_bindings(command.captures(),pipes.table()),
@@ -618,7 +649,7 @@ pub(crate) fn run_command<K,S,P,const MUSL:bool>(
         crate::native_commit::retains(&r.1@.retiring,&r.2),
 {
     proof { delivery::watched_mask_members(); native_signals::watches_child::<S,MUSL>(); }
-    let mut parent = LinuxLaunch {
+    let mut parent = LinuxLaunch::<K,MUSL> {
         pipes: Guarded { kernel: pipes, phase: Ghost(Phase::Preparing) },
         saved: None,
         stage: Ghost(Stage::Initial),
@@ -702,8 +733,8 @@ fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
     signals:&mut Restored<S,MUSL>, process:&mut P,
     target:crate::native_fcntl::Target,
 ) -> (r:(Report<Error>,public_publication::EnteredStage<K,V,C>,Ghost<ParentRelease<Restored<S,MUSL>,K>>))
-    where K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo,
-        S:crate::raw_sigaction::Kernel, P:ProcessId,
+    where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_publication_io::NativeIo,
+        S:native_child::Kernel, P:ProcessId,
         V:crate::native_publication_io::NativePath, C:crate::native_publication_io::Editor<Io=K>,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         files::captured_bindings(built.1.captures(),actor.table()),
@@ -734,9 +765,9 @@ fn run_built_stage<K,S,P,V,C,const MUSL:bool>(
     signals:&mut Restored<S,MUSL>, process:&mut P, target:crate::native_fcntl::Target,
 ) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
     Ghost<StagedRun<K,V,C,Restored<S,MUSL>>>))
-    where K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo
+    where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_publication_io::NativeIo
         +crate::native_named_entry::CurrentRoot,
-        S:crate::raw_sigaction::Kernel, P:ProcessId,
+        S:native_child::Kernel, P:ProcessId,
         V:crate::native_publication_io::NativePath, C:public_publication::DiscardEditor<Io=K>,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         files::captured_bindings(built.1.captures(),actor.table()), (target is Musl) == MUSL,
@@ -765,10 +796,10 @@ fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
     target:crate::native_fcntl::Target,
 ) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
     Ghost<(K,public_publication::Built<K,B,Error>,Option<StagedRun<K,crate::native_publication_io::OutputPath,C,Restored<S,MUSL>>>)>))
-    where K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo
+    where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_publication_io::NativeIo
         +crate::native_named_entry::CurrentRoot+public_publication::BuilderWorld<MkdirScope=crate::scratch_lease::CoordinateScope>,
         D:crate::public_files::CwdKernel, F:crate::native_direct_output::PathIo,
-        S:crate::raw_sigaction::Kernel, P:ProcessId, C:public_publication::DiscardEditor<Io=K>,
+        S:native_child::Kernel, P:ProcessId, C:public_publication::DiscardEditor<Io=K>,
         B:FnOnce(&Vec<u8>)->Result<Command,crate::native_artifact::Error>,
     requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0,
         actor.mkdirs().len() == 0, target == D::libc(), target == actor.native_target(),

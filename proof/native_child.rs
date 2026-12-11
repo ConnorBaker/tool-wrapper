@@ -67,12 +67,13 @@ impl<K: Kernel> LinuxChild<K> {
 
     pub(super) closed spec fn watched(&self) -> Mask { self.child.watched }
 
-    pub(super) fn into_handle(self) -> (r: native_pipes::LinuxChild<Mask>)
+    pub(super) fn into_handle(self) -> (r: (native_pipes::LinuxChild<Mask>,K))
         requires self.consistent(),
-        ensures r.peers() == self.state().admission.peers, r.closed_input(),
-            observed_stop(r.unrestored_stop) == self.state().unrestored_stop,
+        ensures r.0.peers() == self.state().admission.peers, r.0.closed_input(),
+            r.1.blocked().members() == self.calling_mask(),
+            observed_stop(r.0.unrestored_stop) == self.state().unrestored_stop,
     {
-        self.child
+        (self.child,self.native.unwrap())
     }
 
     spec fn stop_report(&self) -> Option<UnrestoredStop<Error>> {
@@ -149,6 +150,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     closed spec fn consistent(&self) -> bool { self.admitted() }
     closed spec fn schedule(&self) -> Schedule { self.native->Some_0.schedule() }
     closed spec fn chronology(&self) -> Seq<Observation> { self.native->Some_0.chronology() }
+    closed spec fn calling_mask(&self) -> ISet<i32> { self.native->Some_0.blocked().members() }
     open spec fn signal_number(signal: i32) -> i32 { signal }
     closed spec fn terminal_attempt(&self) -> Option<wait::Attempt> {
         terminal_attempt(self.phase@,self.native->Some_0.chronology())

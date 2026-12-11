@@ -295,7 +295,7 @@ fn drive<'a, P, S>(
     lease: Option<&'a <P::Command as HookTarget>::File>, signals: &mut S, pid: i32, watched: &Mask,
     expected: Ghost<(i32, Option<&'a <P::Command as HookTarget>::File>)>,
 ) -> (r: Report<P::Error>)
-    where P: Parent<Mask = Mask>,
+    where P: Parent<Mask = Mask, Signals = S>,
         S: SignalIo<Mask = Mask, Child = P::Action, Error = P::Error>,
     requires saved is None,
         old(parent).state() == (State { saved: None, stage: Stage::Initial }),
@@ -322,7 +322,7 @@ fn supervise_command<P, S, K>(
     parent: &mut P, command: &mut P::Command, lease: Option<&<P::Command as HookTarget>::File>,
     signals: &mut S, kernel: &mut K, arch: Architecture, libc: Libc,
 ) -> (r: Report<P::Error>)
-    where P: Parent<Mask = Mask>,
+    where P: Parent<Mask = Mask, Signals = S>,
         S: SignalIo<Mask = Mask, Child = P::Action, Error = P::Error>,
         K: ProcessId,
     requires old(parent).state() == (State { saved: None, stage: Stage::Initial }),
@@ -350,7 +350,7 @@ pub(super) fn run_command<P, S, K>(
     parent: &mut P, mut command: P::Command, lease: Option<&<P::Command as HookTarget>::File>,
     signals: &mut S, kernel: &mut K, arch: Architecture, libc: Libc,
 ) -> (r: (Report<P::Error>,P::Command))
-    where P: Parent<Mask = Mask>,
+    where P: Parent<Mask = Mask, Signals = S>,
         S: SignalIo<Mask = Mask, Child = P::Action, Error = P::Error>,
         K: ProcessId,
     requires old(parent).state() == (State { saved: None, stage: Stage::Initial }),

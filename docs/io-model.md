@@ -1801,6 +1801,16 @@ ignored save failure can leave the libc slot without an initialized mask.
 The checked admission assumes each internal save succeeds and atfork
 handlers preserve caller signal state. The forked child changes its own
 separate copy.
+
+After a successful spawn, the calling thread supervises that child using its
+own post-fork signal state. The same thread restores the saved state after
+retiring the child handle. A returning stop may change the mask even when it
+reports an error. The final restoration therefore starts from the mask left
+by the actual supervision and any incidental libc mask change during
+disposition restoration. A failed spawn or lease attachment restores from
+the calling thread's state on that path. These transitions assume that
+callbacks, signal handlers and other participants preserve the calling
+thread's signal configuration between the checked operations.
 [Native signal refinement](../proof/native_signals.rs) · [Source connection](../nix/native-signals.nix) · [Child admission](../proof/native_parent.rs)
 
 The mask law applies at each kernel observation. glibc strips its reserved

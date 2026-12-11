@@ -143,6 +143,7 @@ verus! {
         SetupFailed(Mask, Error),
         // The parent saved this pair before spawn. The child inherits a copy.
         Ready(Mask, Child),
+        Supervising,
         RollbackAttempted(Mask, Error, Result<(),Error>),
         ChildRestoreAttempted(Mask, Child, Result<(), Error>),
         RestoreAttempted(Mask, Child, Result<(), Error>, Result<(), Error>),

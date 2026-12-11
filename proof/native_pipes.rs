@@ -207,26 +207,25 @@ impl Command {
 
 pub(super) struct Process {
     pid: i32,
-    origin: Ghost<launch_channel::ForkOrigin>,
+    origin: Ghost<(launch_channel::ForkOrigin,crate::fork_mask::Receipt)>,
 }
 
 impl Process {
-    pub(super) closed spec fn key(&self) -> (int,i32) { (self.origin@.0.0,self.pid) }
+    pub(super) closed spec fn key(&self) -> (int,i32) { (self.origin@.0.0.0,self.pid) }
 
-    pub(super) closed spec fn fork_fields(&self) -> ForkFields { self.origin@.1 }
+    pub(super) closed spec fn fork_fields(&self) -> ForkFields { self.origin@.0.1 }
 
-    pub(super) closed spec fn fork_table(&self) -> DescriptorTable { self.origin@.2 }
+    pub(super) closed spec fn fork_table(&self) -> DescriptorTable { self.origin@.0.2 }
 
-    pub(super) closed spec fn environment(&self) -> Option<Env> { self.origin@.4 }
+    pub(super) closed spec fn environment(&self) -> Option<Env> { self.origin@.0.4 }
 
-    pub(super) closed spec fn fork_mask(&self) -> Option<crate::fork_mask::Receipt> { self.origin@.5 }
+    pub(super) closed spec fn fork_mask(&self) -> crate::fork_mask::Receipt { self.origin@.1 }
 
     #[verifier::type_invariant]
-    spec fn fork_observed(&self) -> bool { launch_channel::reports_parent_fork(self.origin@,self.pid) }
+    spec fn fork_observed(&self) -> bool { launch_channel::reports_fork(self.origin@.1,Ok(self.pid)) }
 
     pub(super) fn observed_fork(&self)
-        ensures self.fork_mask() matches Some(receipt) && crate::fork_mask::captured(receipt)
-            && receipt.fork.1 == Ok(self.key().1),
+        ensures crate::fork_mask::captured(self.fork_mask()), self.fork_mask().fork.1 == Ok(self.key().1),
     { proof { use_type_invariant(self); } }
 }
 
@@ -1593,7 +1592,8 @@ fn launch_parent<K: Linux>(
     let result = match reply {
         launch_channel::Outcome::Admit(pid) => {
             let origin =
-                verus_exec_expr!(Ghost(launch_channel::channel_origin(initial,io.trace())->Some_0));
+                verus_exec_expr!(Ghost((launch_channel::channel_origin(initial,io.trace())->Some_0,
+                    launch_channel::channel_mask(initial,io.trace())->Some_0)));
             Ok(include!(concat!(
                 env!("RUST_PRE_EXEC"),
                 "/channel-process.rs"

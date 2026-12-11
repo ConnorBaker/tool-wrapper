@@ -442,6 +442,7 @@ impl launch::Parent for LinuxLaunch {
     type Child = LinuxChild;
     type Command = Command;
     type Error = io::Error;
+    type Signals = LinuxSignalIo;
 
     fn protect(&mut self, setup: launch::ChildSetup<Self::Mask, Self::Action>) {
         self.saved = Some(setup);
@@ -480,7 +481,7 @@ impl launch::Parent for LinuxLaunch {
         &mut self,
         command: &mut Command,
         watched: &Self::Mask,
-        _: &impl signals::SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>,
+        _: &mut Self::Signals,
     ) -> io::Result<Self::Child> {
         let mut handle = stdio::spawn(command)?;
         drop(handle.stdin.take());
@@ -501,7 +502,7 @@ impl launch::Parent for LinuxLaunch {
     fn release_child(
         &mut self,
         child: Self::Child,
-        _: &impl signals::SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>,
+        _: &mut Self::Signals,
     ) -> Option<UnrestoredStop<io::Error>> {
         drop(child.handle);
         child.unrestored_stop
@@ -509,7 +510,7 @@ impl launch::Parent for LinuxLaunch {
 
     fn release(
         &mut self,
-        _: &impl signals::SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>,
+        _: &Self::Signals,
     ) {
         self.saved = None;
     }
