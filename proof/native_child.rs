@@ -43,7 +43,7 @@ pub(super) struct LinuxChild<K: Kernel> {
 impl<K: Kernel> LinuxChild<K> {
     spec fn admitted(&self) -> bool {
         &&& self.native is Some
-        &&& self.child.pid() > 0
+        &&& self.child.closed_input() && self.child.pid() > 0
         &&& (self.child.identity(),self.child.pid()) == self.native->Some_0.owner()
         &&& self.child.watched.members() == delivery::watched()
         &&& (self.job@.requested matches Some(signal) ==> catchable_stop(signal))
@@ -55,11 +55,16 @@ impl<K: Kernel> LinuxChild<K> {
 
     pub(super) closed spec fn watched(&self) -> Mask { self.child.watched }
 
+    pub(super) fn into_handle(self) -> (r: native_pipes::LinuxChild<Mask>)
+        requires self.consistent(),
+        ensures r.peers() == self.state().admission.peers, r.closed_input(),
+            observed_stop(r.unrestored_stop) == self.state().unrestored_stop,
+    {
+        self.child
+    }
+
     spec fn stop_report(&self) -> Option<UnrestoredStop<Error>> {
-        match self.child.unrestored_stop {
-            Some(stop) => Some(UnrestoredStop { signal: stop.signal, error: Error::Os(stop.error) }),
-            None => None,
-        }
+        observed_stop(self.child.unrestored_stop)
     }
 
     fn observe(&mut self, Ghost(next): Ghost<Observations<i32,Error>>)
@@ -75,6 +80,22 @@ impl<K: Kernel> LinuxChild<K> {
         self.job = Ghost(next.job);
         self.pending = Ghost(next.pending);
         self.suspended = Ghost(next.suspended);
+    }
+}
+
+pub(super) open spec fn observed_stop(stop: Option<UnrestoredStop<i32>>) -> Option<UnrestoredStop<Error>> {
+    match stop {
+        Some(stop) => Some(UnrestoredStop { signal: stop.signal, error: Error::Os(stop.error) }),
+        None => None,
+    }
+}
+
+pub(super) fn stop_error(stop: Option<UnrestoredStop<i32>>) -> (r: Option<UnrestoredStop<Error>>)
+    ensures r == observed_stop(stop),
+{
+    match stop {
+        Some(stop) => Some(UnrestoredStop { signal: stop.signal, error: Error::Os(stop.error) }),
+        None => None,
     }
 }
 
@@ -105,7 +126,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     closed spec fn state(&self) -> Observations<i32,Error> {
         Observations {
             admission: Admission {
-                handle: self.child.identity(), pid: self.child.pid(), group: self.group@, pipes: self.child.pipes(),
+                handle: self.child.identity(), pid: self.child.pid(), group: self.group@, peers: self.child.peers(),
             },
             phase: self.phase@, pending: self.pending@, job: self.job@, suspended: self.suspended@,
             unrestored_stop: self.stop_report(),
@@ -218,10 +239,10 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
 pub(super) fn admit<K: Kernel>(child: native_pipes::LinuxChild<Mask>, native: K, Ghost(group): Ghost<Group>)
     -> (r: LinuxChild<K>)
-    requires child.pid() > 0, (child.identity(),child.pid()) == native.owner(),
+    requires child.closed_input(), child.pid() > 0, (child.identity(),child.pid()) == native.owner(),
         child.watched.members() == delivery::watched(), child.unrestored_stop is None,
     ensures r.consistent(), supervision::ready(r.state()), r.handle() == child.process(),
-        r.state().admission == (Admission { handle: child.identity(), pid: child.pid(), group, pipes: child.pipes() }),
+        r.state().admission == (Admission { handle: child.identity(), pid: child.pid(), group, peers: child.peers() }),
         r.watched() == child.watched, r.schedule() == native.schedule(),
 {
     LinuxChild {
@@ -235,6 +256,10 @@ pub(super) fn admit<K: Kernel>(child: native_pipes::LinuxChild<Mask>, native: K,
     }
 }
 
+pub(super) fn pipe_error_for<K: Kernel>() -> (r: Error)
+    ensures r == Error::ImplicitPipes, !LinuxChild::<K>::lost(r),
+{ pipe_error() }
+
 fn pipe_error() -> (r: Error)
     ensures r == Error::ImplicitPipes, errno(r) is None,
 { adapter!("pipe-error") }
@@ -245,9 +270,9 @@ pub(super) fn account<K: Kernel>(child: &mut LinuxChild<K>, shared: bool) -> (r:
         final(child).state().admission == old(child).state().admission,
         r matches Err((_,ChildCleanup::Reaped(status))) ==> status == old(child).schedule().terminal,
         r matches Ok(status) ==> status == old(child).schedule().terminal
-            && old(child).state().admission.pipes == (false,false)
+            && old(child).state().admission.pipes() == (false,false)
             && final(child).state().unrestored_stop is None,
-        old(child).state().admission.pipes != (false,false) ==> r is Err && r->Err_0.0 == Error::ImplicitPipes,
+        old(child).state().admission.pipes() != (false,false) ==> r is Err && r->Err_0.0 == Error::ImplicitPipes,
 {
     supervision::account(child,shared,pipe_error)
 }
@@ -257,11 +282,11 @@ pub(super) fn account<K: Kernel>(child: &mut LinuxChild<K>, shared: bool) -> (r:
 pub(super) fn account_spawned<K: Kernel>(
     child: native_pipes::LinuxChild<Mask>, native: K, group: Group,
 ) -> (r: (LinuxChild<K>, Completed<Error>))
-    requires child.pid() > 0, (child.identity(),child.pid()) == native.owner(),
+    requires child.closed_input(), child.pid() > 0, (child.identity(),child.pid()) == native.owner(),
         child.watched.members() == delivery::watched(), child.unrestored_stop is None,
     ensures r.0.consistent(), reap::completed::<LinuxChild<K>>(r.0.state().phase) == Some(r.1),
         r.0.state().admission ==
-            (Admission { handle: child.identity(), pid: child.pid(), group, pipes: child.pipes() }),
+            (Admission { handle: child.identity(), pid: child.pid(), group, peers: child.peers() }),
         r.1 matches Ok(status) ==> status == native.schedule().terminal && child.pipes() == (false,false),
         r.1 matches Err((_,ChildCleanup::Reaped(status))) ==> status == native.schedule().terminal,
 {

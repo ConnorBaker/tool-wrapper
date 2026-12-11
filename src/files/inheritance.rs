@@ -275,17 +275,22 @@ impl<F: OpenFile> Hook<F> {
 
 proof_trait! {
     pub(crate) trait HookTarget {
-        spec { spec fn captures(&self) -> Seq<Seq<Arc<Self::File>>>; }
+        spec {
+            spec fn captures(&self) -> Seq<Seq<Arc<Self::File>>>;
+            spec fn invocation(&self) -> (int,Option<i32>);
+        }
         type File: OpenFile;
         fn install(&mut self, hook: Hook<Self::File>) -> (r: ()) {
             requires !hook.armed(),
-            ensures final(self).captures() == old(self).captures().push(hook.owners()),
+            ensures final(self).invocation() == old(self).invocation(),
+                final(self).captures() == old(self).captures().push(hook.owners()),
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(
-    ensures final(command).captures() == if files.len() == 0 { old(command).captures() }
+    ensures final(command).invocation() == old(command).invocation(),
+        final(command).captures() == if files.len() == 0 { old(command).captures() }
         else { old(command).captures().push(files@) },
 ))]
 pub(super) fn attach<C: HookTarget>(command: &mut C, files: &[Arc<C::File>]) {
@@ -309,7 +314,8 @@ verus! {
 // Take an independent close-on-exec slot before child stdio setup can
 // redirect or close the original lease descriptor.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures match r {
+    ensures final(command).invocation() == old(command).invocation(),
+        match r {
         Err(error) => final(command).captures() == old(command).captures()
             && duplicate.duplicates(*lease, Err(error)),
         Ok(()) => lease_capture(duplicate, *lease, old(command).captures(), final(command).captures()),

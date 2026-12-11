@@ -1,6 +1,7 @@
 //! Refine the launch-group law to Linux terminal observations and Rust's group request.
 
 use crate::group::{self, Group, Stream, Terminal};
+use crate::native_pipes::Command;
 use std::ffi::c_int;
 use vstd::prelude::*;
 
@@ -9,7 +10,7 @@ include!(concat!(env!("NATIVE_GROUP"), "/streams.rs"));
 
 verus! {
 
-enum Probe {
+pub(super) enum Probe {
     Opened(i32),
     Standard(i32),
 }
@@ -22,7 +23,7 @@ spec fn stream_fd(stream: Stream) -> i32 {
     }
 }
 
-trait Linux {
+pub(super) trait Linux {
     spec fn terminal(&self) -> Result<i32,i32>;
     spec fn local_group(&self) -> i32;
     spec fn foreground_group(&self, fd: Probe) -> Result<i32,i32>;
@@ -54,7 +55,7 @@ spec fn tty_group(sample: Result<i32,i32>) -> Option<i32> {
     }
 }
 
-struct Parent<K>(K);
+pub(super) struct Parent<K>(pub(super) K);
 
 // The flags always come from the read-only, non-creating builder.
 struct Options<'a,K> {
@@ -121,10 +122,6 @@ impl<K:Linux> Terminal for Parent<K> {
     }
 }
 
-pub(super) struct Command {
-    pub(super) pgroup: Option<i32>,
-}
-
 pub(super) trait Child {
     spec fn pid(&self) -> i32;
     spec fn group(&self) -> i32;
@@ -157,13 +154,13 @@ fn tcgetpgrp<K: Linux>(io: &K, fd: Probe) -> Result<i32, i32> {
     include!(concat!(env!("NATIVE_GROUP"), "/ioctl.rs"))
 }
 
-#[verus_spec(ensures final(command).pgroup == Some(pgroup),)]
+#[verus_spec(ensures *final(command) == (Command { pgroup: Some(pgroup), ..*old(command) }),)]
 fn process_group(command: &mut Command, pgroup: i32) {
     include!(concat!(env!("NATIVE_GROUP"), "/set-group.rs"));
 }
 
-#[verus_spec(ensures final(command).pgroup == Some(pgid),)]
-fn configure(command: &mut Command, pgid: i32) {
+#[verus_spec(ensures *final(command) == (Command { pgroup: Some(pgid), ..*old(command) }),)]
+pub(super) fn configure(command: &mut Command, pgid: i32) {
     include!(concat!(env!("NATIVE_GROUP"), "/configure.rs"));
 }
 

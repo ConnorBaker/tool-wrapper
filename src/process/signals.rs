@@ -1,7 +1,7 @@
 //! Save and restore the signal state shared by the supervisor and its child.
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{iset::ISet, prelude::*};
 
 /// Failed restoration of a job-control signal disposition during supervision.
 #[derive(Debug)]
@@ -77,12 +77,12 @@ verus! {
     // mask change, after the disposition restore. Handlers may run before
     // userspace regains control; the sample does not predict their return.
     pub(super) struct MaskChange {
-        pub pending: Set<i32>,
-        pub before: Set<i32>,
-        pub after: Set<i32>,
+        pub pending: ISet<i32>,
+        pub before: ISet<i32>,
+        pub after: ISet<i32>,
     }
 
-    pub(super) open spec fn newly_eligible(change: MaskChange) -> Set<i32> {
+    pub(super) open spec fn newly_eligible(change: MaskChange) -> ISet<i32> {
         change.pending.difference(change.after).difference(change.pending.difference(change.before))
     }
 
@@ -104,7 +104,7 @@ proof_trait! {
         spec {
             spec fn phase(&self) -> Phase<Self::Mask, Self::Child, Self::Error>;
             // Effective mask bits, as interpreted by the calling thread's ABI.
-            spec fn members(mask: Self::Mask) -> Set<i32>;
+            spec fn members(mask: Self::Mask) -> ISet<i32>;
             spec fn mask_change(&self) -> Option<MaskChange>;
         }
 

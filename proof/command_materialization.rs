@@ -69,6 +69,7 @@ proof fn extend<F>(p:Seq<u8>, prior:Settings<F>, s:Setting<Owners<Arc<F>>>)
 struct Captures<F:OpenFile>(Vec<Hook<F>>);
 impl<F:OpenFile> HookTarget for Captures<F> {
     type File=F;
+    closed spec fn invocation(&self) -> (int,Option<i32>) { (0,None) }
     closed spec fn captures(&self)->Seq<Seq<Arc<F>>> {
         self.0@.map_values(|h:Hook<F>|h.owners())
     }

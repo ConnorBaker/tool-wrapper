@@ -123,12 +123,20 @@ verus! {
         }
     }
 
+    pub(super) type Peer = Option<(i32, super::inheritance::Descriptor)>;
+
     pub(super) struct Admission {
         // The owned handle's identity survives a consuming wait and PID reuse.
         pub handle: int,
         pub pid: i32,
         pub group: super::group::Group,
-        pub pipes: (bool, bool),
+        pub peers: (Peer, Peer),
+    }
+
+    impl Admission {
+        pub(super) open spec fn pipes(&self) -> (bool,bool) {
+            (self.peers.0 is Some, self.peers.1 is Some)
+        }
     }
 
     pub(super) struct Observations<S, E> {
@@ -143,7 +151,7 @@ verus! {
 
     impl<S,E> Observations<S,E> {
         pub(super) open spec fn permits_cleanup(self, primary: E) -> bool {
-            (self.phase is Initial && self.admission.pipes != (false,false)) || self.phase == Phase::Failed(primary)
+            (self.phase is Initial && self.admission.pipes() != (false,false)) || self.phase == Phase::Failed(primary)
         }
     }
 
@@ -212,7 +220,7 @@ proof_trait! {
 
         fn pid(&self) -> (id: i32) { requires self.consistent(), ensures id == self.state().admission.pid, }
 
-        fn has_output_pipes(&self) -> (r: bool) { requires self.consistent(), ensures r == (self.state().admission.pipes != (false,false)), }
+        fn has_output_pipes(&self) -> (r: bool) { requires self.consistent(), ensures r == (self.state().admission.pipes() != (false,false)), }
 
         fn wait_raw(&mut self) -> (observed: Result<Option<(i32,i32)>, Self::Error>) {
             requires old(self).consistent(), old(self).state().phase.supervising(),
@@ -369,7 +377,7 @@ fn poll_child<S: DirectChild>(io: &mut S) -> Result<Child, S::Error> {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(effects).consistent(), ready(old(effects).state()), (old(effects).state().admission.group is Shared) == shared_group,
-        old(effects).state().admission.pipes == (false,false),
+        old(effects).state().admission.pipes() == (false,false),
     ensures final(effects).consistent(), final(effects).state().phase.outcome(result),
         final(effects).state().admission == old(effects).state().admission,
         wake::advances(old(effects).schedule(), final(effects).schedule()),
@@ -449,13 +457,13 @@ pub(super) fn supervise<S: DirectChild>(
     ensures final(child).consistent(), wake::advances(old(child).schedule(), final(child).schedule()),
         reap::completed::<S>(final(child).state().phase) == Some(r),
         final(child).state().admission == old(child).state().admission,
-        r matches Ok(status) ==> old(child).state().admission.pipes == (false,false)
+        r matches Ok(status) ==> old(child).state().admission.pipes() == (false,false)
             && status == old(child).schedule().terminal
             && child::decoded(status.0) == Some(Child::Exited(status))
             && final(child).state().unrestored_stop is None,
         r matches Err((_, ChildCleanup::Reaped(status))) ==> status == old(child).schedule().terminal
             && final(child).schedule().now >= old(child).schedule().waitable_at,
-        old(child).state().admission.pipes != (false,false) ==> (r matches Err((error, _))
+        old(child).state().admission.pipes() != (false,false) ==> (r matches Err((error, _))
             && pipe_error.ensures((),error) && final(child).state().unrestored_stop is None),
 ))]
 pub(super) fn account<S: DirectChild>(

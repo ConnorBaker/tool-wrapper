@@ -32,7 +32,7 @@ runCommand "rust-linux-pre-exec" { } ''
   } > "$out/hook.rs"
   test "$(head -n 1 "$TMPDIR/hook")" = '            command.pre_exec(move || {'
   test "$(sed -n '244p' os/unix/process.rs)" = '        self.as_inner_mut().pre_exec(Box::new(f));'
-  sed -n '323s/self.closures.push(f);/command.push(Some(setup))/p' sys/process/unix/common.rs > "$out/register.rs"
+  sed -n '323s/self.closures.push(f);/command.push(hook)/p' sys/process/unix/common.rs > "$out/register.rs"
 
   reader=sys/process/unix/unix.rs
   sed -n '470s/.*|| !self.get_closures().is_empty()/!command.is_empty()/p' "$reader" > "$out/fork.rs"

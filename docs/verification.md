@@ -632,21 +632,45 @@ for observations allowed by those contracts. [Caller-visible outcomes](./wrapper
 
 ### Lifecycle proof boundary
 
-The source-linked `Tool::run_command` entry calls the shared launch driver
-with the original command and borrowed lease, unarmed restoration guard,
-watched set, and the live PID returned by one architecture-specific Rustix
-`getpid` query. Verus checks the LP64 mask word produced by the pinned GNU
-and musl constructors from the production member table. A successful spawn
-copies that exact mask into its child object. The verifier admits that
-same object, carrying the handle, PID, watched set and output ownership,
-to the shared supervision and cleanup driver. Native wait, synchronous
-signal receipt, forwarding and job-control methods advance one Linux
-schedule anchored to that handle and PID. The result carries either the
-exact terminal word or the original failure and its cleanup report. A
-successful cleanup reports that same child's terminal word. The returning
-cleanup kill is a SIGKILL addressed to the child itself. ECHILD on the
-primary error ends cleanup, and ESRCH from SIGKILL permits the final wait.
-The original job-control restoration error survives cleanup.
+The source-linked `Tool::run_command` entry carries the supplied command,
+borrowed lease and live PID from one architecture-specific Rustix `getpid`
+query through the concrete Linux parent adapter. The terminal probes select
+one group. The pinned Rust setter stores that group on the same command
+that receives the supervisor hook and reaches guarded spawn. The stored
+field is also the one the pinned fork child reads. The wrapper appends its
+hook after any caller hooks and successful lease registration. It captures
+the same PID, previous mask and previous `SIGCHLD` action that the parent
+saved. A failed duplicate retains its error and prevents supervisor hook
+registration and spawn.
+
+The GNU and musl constructors build the same LP64 watched mask from the
+production member table. Parent setup, guarded spawn and synchronous
+receipt use that value. Parent signal setup retains the original errno and
+distinguishes a failed block from a failed disposition change with a mask
+rollback attempt. Ordinary post-setup returns preserve the exact result of
+both restoration calls against that saved pair.
+
+A successful guarded spawn carries the handle, PID and exact output peers
+into the shared supervision and cleanup driver. Its admission derives pipe
+presence from the owned descriptor identities. Wait, signal receipt,
+forwarding and job control advance one Linux schedule for that owned child.
+The detailed report gives the exact terminal word or the original failure
+and its cleanup result. Cleanup uses the same child and retains an
+unrestored job-control disposition. After accounting, the same owned
+handle releases exactly those returned output descriptors before normal
+parent signal restoration. Stdin had already been released by the launch
+adapter.
+[Concrete parent refinement](../proof/native_parent.rs) ·
+[Native signal setup](../proof/native_signals.rs) ·
+[Descriptor refinement](../proof/native_pipes.rs)
+
+The returning fork boundary must deliver a receipt for the original
+configured command and ordered hooks, and an exclusive wait timeline for
+its handle and PID. The duplicate premise supplies the exact result of a
+single borrowed-lease duplication. Pinned Rust and Rustix branches justify
+the separate child and descriptor refinements. Joining their effects to
+this same parent descriptor and invocation state remains an explicit
+composition obligation.
 
 The aarch64 GNU fixture observes a single signal set at both the eight-byte
 kernel block and wait calls and compares the sampled PID with the vendor's

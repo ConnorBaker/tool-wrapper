@@ -67,6 +67,10 @@ verus! {
         }
     }
 
+    pub(super) proof fn watched_mask_members()
+        ensures watched_mask().members() == watched(),
+    { complete_mask(seq![1,15,10,12,2,3,20,21,22,18,17]); }
+
     pub(super) open spec fn kind(n: i32) -> SignalKind {
         match n {
             20 | 21 | 22 => SignalKind::Stop(n),
@@ -259,13 +263,13 @@ use crate::staged::Duplicate;
 verus! {
 
 #[derive(Clone, Copy)]
-enum Architecture { Aarch64, X86_64 }
+pub(super) enum Architecture { Aarch64, X86_64 }
 
-spec fn getpid_opcode(arch: Architecture) -> u32 {
+pub(super) open spec fn getpid_opcode(arch: Architecture) -> u32 {
     match arch { Architecture::Aarch64 => 172, Architecture::X86_64 => 39 }
 }
 
-trait ProcessId {
+pub(super) trait ProcessId {
     spec fn caller(&self) -> i32;
     spec fn queries(&self) -> Seq<u32>;
 
@@ -314,10 +318,13 @@ fn drive<'a, P, S, D>(
         D: Duplicate<File = <P::Command as HookTarget>::File, Error = P::Error>,
     requires saved is None,
         old(parent).state() == (State { saved: None, stage: Stage::Initial }),
-        old(signals).phase() == signals::Phase::Setup(watched_mask()),
-        watched == &watched_mask(), pid == expected@.0, lease == expected@.1,
+        old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
+        watched == &watched_mask(), P::watches(*watched), pid == expected@.0, lease == expected@.1,
     ensures final(parent).state().saved is None,
         launch::reported::<P>(final(parent).state().stage,watched_mask(),r),
+        launch::signal_reported(final(parent).state().stage,final(signals),r),
+        final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
+            final(parent).invoked() == Some((old(command).invocation().0,Some(admission.group.configured()))),
 {
     launch::run(parent, command, duplicate, lease, signals, pid, watched)
 }
@@ -331,16 +338,19 @@ fn supervise_command<P, S, D, K>(
         D: Duplicate<File = <P::Command as HookTarget>::File, Error = P::Error>,
         K: ProcessId,
     requires old(parent).state() == (State { saved: None, stage: Stage::Initial }),
-        old(signals).phase() == signals::Phase::Setup(watched_mask()),
+        old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
     ensures final(parent).state().saved is None,
         launch::reported::<P>(final(parent).state().stage,watched_mask(),r),
+        launch::signal_reported(final(parent).state().stage,final(signals),r),
+        final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
+            final(parent).invoked() == Some((old(command).invocation().0,Some(admission.group.configured()))),
         final(kernel).queries() == old(kernel).queries().push(getpid_opcode(arch)),
 {
     let expected = Ghost((kernel.caller(), lease));
     include!(concat!(env!("NATIVE_DELIVERY"), "/supervise-command.rs"))
 }
 
-fn run_command<P, S, D, K>(
+pub(super) fn run_command<P, S, D, K>(
     parent: &mut P, mut command: P::Command, duplicate: &D, lease: Option<&D::File>,
     signals: &mut S, kernel: &mut K, arch: Architecture, libc: Libc,
 ) -> (r: Report<P::Error>)
@@ -349,9 +359,12 @@ fn run_command<P, S, D, K>(
         D: Duplicate<File = <P::Command as HookTarget>::File, Error = P::Error>,
         K: ProcessId,
     requires old(parent).state() == (State { saved: None, stage: Stage::Initial }),
-        old(signals).phase() == signals::Phase::Setup(watched_mask()),
+        old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
     ensures final(parent).state().saved is None,
         launch::reported::<P>(final(parent).state().stage,watched_mask(),r),
+        launch::signal_reported(final(parent).state().stage,final(signals),r),
+        final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
+            final(parent).invoked() == Some((command.invocation().0,Some(admission.group.configured()))),
         final(kernel).queries() == old(kernel).queries().push(getpid_opcode(arch)),
 {
     include!(concat!(env!("NATIVE_DELIVERY"), "/run-command.rs"))

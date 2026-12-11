@@ -15,7 +15,6 @@ pub(super) struct Inputs<'a> {
     pub(super) original: Ghost<DescriptorTable>,
     pub(super) credentials: &'a command_setup::Credentials,
     pub(super) cwd: Option<&'a [u8]>,
-    pub(super) group: &'a native_group::Command,
 }
 
 pub(super) open spec fn child_prefix(replies: Seq<Result<(),i32>>, result: Result<(),i32>) -> bool {
@@ -64,7 +63,7 @@ pub(super) open spec fn effects<
         supervised_command::cwd_result(d0,d1,p.cwd,replies[2])
     }
     &&& if replies.len() < 4 { g0 == g1 } else {
-        let pgid = p.group.pgroup->Some_0;
+        let pgid = p.command.pgroup->Some_0;
         g1.pid() == g0.pid() && g1.requests() == g0.requests().push((0,pgid))
             && g1.group() == if replies[3] is Err { g0.group() }
                 else if pgid == 0 { g0.pid() } else { pgid }
@@ -83,7 +82,7 @@ pub(super) fn prepare<
         native_pipes::prepared_fork(input.command,input.ours@,*input.child),
         guarded(input.original@,old(fds).table()),
         input.cwd matches Some(path) ==> !supervised_command::nul(path@),
-        old(group).pid() > 0, input.group.pgroup matches Some(pgid) && pgid >= 0,
+        old(group).pid() > 0, input.command.pgroup matches Some(pgid) && pgid >= 0,
     ensures prepared(input,old(fds),final(fds),old(ids),final(ids),
                      old(directory),final(directory),old(group),final(group),r),
 {

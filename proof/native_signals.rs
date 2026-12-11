@@ -1,7 +1,9 @@
 //! Refine the returning Linux signal setup and restoration calls.
 
+use crate::native_delivery::Mask;
+use crate::native_wait::Error;
 use crate::signals::{self, MaskChange, Phase, SignalIo};
-use vstd::prelude::*;
+use vstd::{iset::ISet, prelude::*};
 
 mod libc {
     include!(concat!(env!("NATIVE_SIGNALS"), "/constants.rs"));
@@ -17,13 +19,8 @@ macro_rules! checked {
 
 verus! {
 
-// The opaque bytes provide identity. Each libc's membership and projection
-// are interpreted on those bytes, independent of padding in a sigaction.
 #[derive(Clone, Copy)]
-struct Mask { bytes: Ghost<Seq<u8>> }
-
-#[derive(Clone, Copy)]
-struct Action {
+pub(super) struct Action {
     sa_sigaction: usize,
     sa_mask: Mask,
     sa_flags: i32,
@@ -31,36 +28,37 @@ struct Action {
 }
 
 #[derive(Clone, Copy)]
-enum Request { Mask(i32, Mask, bool), Child(i32, Action, bool) }
+pub(super) enum Request { Mask(i32, Mask, bool), Child(i32, Action, bool) }
 
-enum Effect {
+pub(super) enum Effect {
     Mask(MaskChange, Option<Mask>),
-    Child { pending: Set<i32>, remaining: Set<i32>, previous: Action },
+    Child { pending: ISet<i32>, remaining: ISet<i32>, previous: Action },
 }
 
-struct Call { request: Request, result: Result<Effect, i32> }
+pub(super) struct Call { pub request: Request, pub result: Result<Effect, i32> }
 
-spec fn report(call: Call) -> Result<(), i32> {
+spec fn raw_report(call: Call) -> Result<(), i32> {
     match call.result { Ok(_) => Ok(()), Err(errno) => Err(errno) }
 }
 
-spec fn raw(call: Call) -> i32 { if call.result is Ok { 0 } else { -1i32 } }
-
-spec fn default_child<K: Linux>(action: Action) -> bool {
-    action.sa_sigaction == SIG_DFL && action.sa_flags == 0
-        && action.sa_restorer is None && K::members(action.sa_mask) =~= Set::empty()
+spec fn report(call: Call) -> Result<(), Error> {
+    match call.result { Ok(_) => Ok(()), Err(errno) => Err(Error::Os(errno)) }
 }
 
-trait Linux {
+pub(super) open spec fn raw(call: Call) -> i32 { if call.result is Ok { 0 } else { -1i32 } }
+
+spec fn default_child(action: Action) -> bool {
+    action.sa_sigaction == SIG_DFL && action.sa_flags == 0
+        && action.sa_restorer is None && action.sa_mask.members() =~= ISet::empty()
+}
+
+pub(super) trait Linux {
     spec fn calls(&self) -> Seq<Call>;
     spec fn unread_errno(&self) -> bool;
-    // Interpretation of a libc input, excluding any bits the target
-    // ABI or Linux drops. A saved mask can only restore this projection.
-    spec fn members(mask: Mask) -> Set<i32>;
     spec fn musl() -> bool;
 
     fn sigemptyset(&mut self, set: &mut Mask)
-        ensures Self::members(*final(set)) =~= Set::empty(),
+        ensures final(set).members() =~= ISet::empty(),
             final(self).calls() == old(self).calls(), final(self).unread_errno() == old(self).unread_errno(),
         no_unwind;
 
@@ -76,10 +74,10 @@ trait Linux {
                     Ok(Effect::Mask(change, saved)) => {
                         &&& saved == *final(out)
                         &&& (saved is Some) == ((*old(out)) is Some)
-                        &&& (saved matches Some(mask) ==> Self::members(mask) =~= restorable(change.before, Self::musl()))
-                        &&& (how == SIG_BLOCK ==> change.after == change.before.union(Self::members(*set)))
-                        &&& (how == SIG_UNBLOCK ==> change.after == change.before.difference(Self::members(*set)))
-                        &&& (how == SIG_SETMASK ==> change.after == Self::members(*set))
+                        &&& (saved matches Some(mask) ==> mask.members() =~= restorable(change.before, Self::musl()))
+                        &&& (how == SIG_BLOCK ==> change.after == change.before.union(set.members()))
+                        &&& (how == SIG_UNBLOCK ==> change.after == change.before.difference(set.members()))
+                        &&& (how == SIG_SETMASK ==> change.after == set.members())
                     },
                     Err(_) => true,
                     _ => false,
@@ -112,18 +110,18 @@ trait Linux {
         no_unwind;
 }
 
-spec fn restorable(blocked: Set<i32>, musl: bool) -> Set<i32> {
-    blocked.difference(if musl { set![32i32, 33i32, 34i32] } else { set![32i32, 33i32] })
+pub(super) open spec fn restorable(blocked: ISet<i32>, musl: bool) -> ISet<i32> {
+    blocked.difference(if musl { iset![32i32, 33i32, 34i32] } else { iset![32i32, 33i32] })
 }
 
-spec fn after_action(action: Action, pending: Set<i32>) -> Set<i32> {
+pub(super) closed spec fn after_action(action: Action, pending: ISet<i32>) -> ISet<i32> {
     if action.sa_sigaction == SIG_DFL || action.sa_sigaction == SIG_IGN {
         pending.remove(SIGCHLD)
     } else { pending }
 }
 
 // Used only for initialized out storage. None encodes a null out pointer.
-fn zeroed() -> Mask { Mask { bytes: Ghost(Seq::new(128, |i| 0u8)) } }
+fn zeroed() -> Mask { Mask { word: 0 } }
 
 fn zero_action() -> (r: Action)
     ensures r.sa_flags == 0, r.sa_restorer is None,
@@ -141,19 +139,19 @@ fn saved<T>(slot: Option<T>) -> (r: T)
 
 mod io {
     use super::*;
-    pub(super) type Error = i32;
+    pub(super) type Error = crate::native_wait::Error;
 
     // std stores an OS error's number and raw_os_error returns that number.
     pub(super) fn from_raw_os_error(errno: i32) -> (error: Error)
-        ensures error == errno,
+        ensures error == Error::Os(errno),
         no_unwind
-    { errno }
+    { Error::Os(errno) }
 }
 
 fn check_errno<K: Linux>(kernel: &mut K, result: i32) -> (r: Result<(), i32>)
     requires result == raw(old(kernel).calls().last()),
         old(kernel).unread_errno() == (result < 0),
-    ensures r == report(old(kernel).calls().last()),
+    ensures r == raw_report(old(kernel).calls().last()),
         final(kernel).calls() == old(kernel).calls(), !final(kernel).unread_errno(),
     no_unwind
 { include!(concat!(env!("NATIVE_SIGNALS"), "/check_errno.rs")) }
@@ -165,27 +163,27 @@ fn check<K: Linux>(kernel: &mut K, result: i32) -> (r: Result<(), io::Error>)
         final(kernel).calls() == old(kernel).calls(), !final(kernel).unread_errno(),
 { include!(concat!(env!("NATIVE_SIGNALS"), "/check.rs")) }
 
-spec fn returned_mask(call: Call) -> Result<Mask, i32> {
-    match call.result { Ok(Effect::Mask(_, Some(mask))) => Ok(mask), Err(e) => Err(e), _ => arbitrary() }
+spec fn returned_mask(call: Call) -> Result<Mask, Error> {
+    match call.result { Ok(Effect::Mask(_, Some(mask))) => Ok(mask), Err(e) => Err(Error::Os(e)), _ => arbitrary() }
 }
 
-spec fn returned_action(call: Call) -> Result<Action, i32> {
-    match call.result { Ok(Effect::Child { previous, .. }) => Ok(previous), Err(e) => Err(e), _ => arbitrary() }
+spec fn returned_action(call: Call) -> Result<Action, Error> {
+    match call.result { Ok(Effect::Child { previous, .. }) => Ok(previous), Err(e) => Err(Error::Os(e)), _ => arbitrary() }
 }
 
 type Stage = Phase<Mask, Action, io::Error>;
 
 // Interpret the observed calls. This is the adapter's only phase state.
-spec fn replay<K: Linux>(start: Stage, calls: Seq<Call>) -> Stage
+spec fn replay(start: Stage, calls: Seq<Call>) -> Stage
     decreases calls.len()
 {
     if calls.len() == 0 { start } else {
         let step = calls.last();
-        let prior = replay::<K>(start, calls.drop_last());
+        let prior = replay(start, calls.drop_last());
         match (prior, step.request) {
             (Phase::Setup(watched), Request::Mask(SIG_BLOCK, input, true)) if watched == input =>
                 match returned_mask(step) { Ok(mask) => Phase::Blocked(mask), Err(e) => Phase::BlockFailed(e) },
-            (Phase::Blocked(mask), Request::Child(SIGCHLD, action, true)) if default_child::<K>(action) =>
+            (Phase::Blocked(mask), Request::Child(SIGCHLD, action, true)) if default_child(action) =>
                 match returned_action(step) { Ok(child) => Phase::Ready(mask, child), Err(e) => Phase::SetupFailed(mask, e) },
             (Phase::Ready(mask, child), Request::Child(SIGCHLD, input, false)) if child == input =>
                 Phase::ChildRestoreAttempted(mask, child, report(step)),
@@ -198,15 +196,15 @@ spec fn replay<K: Linux>(start: Stage, calls: Seq<Call>) -> Stage
     }
 }
 
-struct LinuxSignalIo<K: Linux> { kernel: K, start: Ghost<Stage> }
+pub(super) struct LinuxSignalIo<K: Linux> { kernel: K, start: Ghost<Stage> }
 
 impl<K: Linux> SignalIo for LinuxSignalIo<K> {
     type Mask = Mask;
     type Child = Action;
     type Error = io::Error;
 
-    closed spec fn phase(&self) -> Stage { replay::<K>(self.start@, self.kernel.calls()) }
-    closed spec fn members(mask: Mask) -> Set<i32> { K::members(mask) }
+    closed spec fn phase(&self) -> Stage { replay(self.start@, self.kernel.calls()) }
+    closed spec fn members(mask: Mask) -> ISet<i32> { mask.members() }
     closed spec fn mask_change(&self) -> Option<MaskChange> {
         match self.kernel.calls().last().result {
             Ok(Effect::Mask(change, _)) => Some(change),
@@ -257,7 +255,7 @@ fn install<K: Linux>(kernel: &mut K) -> (r: Result<Action, io::Error>)
         final(kernel).calls().len() == old(kernel).calls().len() + 1,
         ({
             let call = final(kernel).calls().last();
-            call.request matches Request::Child(SIGCHLD, input, true) && default_child::<K>(input)
+            call.request matches Request::Child(SIGCHLD, input, true) && default_child(input)
                 && r == returned_action(call)
         }),
         ({
@@ -287,16 +285,23 @@ fn restore_mask<K: Linux>(kernel: &mut K, mask: &Mask) -> (r: Result<(), io::Err
         final(kernel).calls().last().result matches Ok(effect) ==> effect is Mask,
         final(kernel).calls().last().result matches Ok(Effect::Mask(_, saved)) ==> saved is None,
         ({
-            final(kernel).calls().last().result matches Ok(Effect::Mask(change, _)) ==> change.after == K::members(*mask)
+            final(kernel).calls().last().result matches Ok(Effect::Mask(change, _)) ==> change.after == mask.members()
         }),
 { include!(concat!(env!("NATIVE_SIGNALS"), "/restore_mask.rs")) }
+
+pub(super) fn start<K: Linux>(kernel: K, Ghost(watched): Ghost<Mask>) -> (io: LinuxSignalIo<K>)
+    requires kernel.calls().len() == 0,
+    ensures io.phase() == Phase::Setup(watched),
+{
+    LinuxSignalIo { kernel, start: Ghost(Phase::Setup(watched)) }
+}
 
 // The same instantiated driver is used at launch and during child/parent
 // restoration. A child starts at Ready with the pair copied through fork.
 fn round_trip<K: Linux>(kernel: K, watched: &Mask) -> (r: (Result<(), io::Error>, signals::SignalRestoration<io::Error>))
     requires kernel.calls().len() == 0,
 {
-    let mut io = LinuxSignalIo { kernel, start: Ghost(Phase::Setup(*watched)) };
+    let mut io = start(kernel, Ghost(*watched));
     match signals::block(&mut io, watched) {
         Err((error, restoration)) => (Err(error), restoration),
         Ok((mask, action)) => (Ok(()), signals::restore(&mut io, &mask, &action)),

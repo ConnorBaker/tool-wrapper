@@ -59,9 +59,9 @@ fn ppid<K: Linux>(io: &mut K) -> Option<i32> {
 }
 
 #[verus_spec(
-    ensures final(command)@ == old(command)@.push(Some(setup)),
+    ensures final(command)@ == old(command)@.push(hook),
 )]
-fn register<M, A>(command: &mut Vec<Option<ChildSetup<M, A>>>, setup: ChildSetup<M, A>) {
+pub(super) fn register<H>(command: &mut Vec<H>, hook: H) {
     include!(concat!(env!("RUST_PRE_EXEC"), "/register.rs"));
 }
 
@@ -188,7 +188,7 @@ fn registered_callback<K: Linux, S: SignalIo<Error = i32>>(
     death: &mut NativeDeath<K>,
     signals: &mut S,
 ) -> Result<ChildStep, i32> {
-    register(command, setup);
+    register(command, Some(setup));
     assert!(requires_fork(command));
     let Some(captured) = &command[command.len() - 1] else {
         unreachable!()

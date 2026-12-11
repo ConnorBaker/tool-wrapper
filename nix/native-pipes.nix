@@ -71,7 +71,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   {
     echo '{'
     sed -n '71s/self.setup_io(default, needs_stdin)/setup_io(io, command, default, needs_stdin)/p' sys/process/unix/unix.rs
-    echo 'finish_spawn(io, verus_exec_expr!(Ghost(origin)), ours, theirs)'
+    echo 'finish_spawn(io, command, verus_exec_expr!(Ghost(origin)), ours, theirs)'
     echo '}'
   } > "$out/start.rs"
   sed -n '140s/.*Ok(0) => return \(.*\),/\1/p' sys/process/unix/unix.rs > "$out/spawn-success.rs"

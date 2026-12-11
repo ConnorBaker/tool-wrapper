@@ -1,0 +1,17 @@
+{ runCommand }:
+runCommand "tool-wrapper-native-parent" { } ''
+  mkdir -p "$out"
+  parent=${../src/process.rs}
+  files=${../src/files.rs}
+  # Keep the production registration of the supervisor callback. Its actual
+  # returning child body is checked by the pinned pre-exec refinement.
+  sed -n '/^impl launch::Parent for LinuxLaunch/,/^}/p' "$parent" > "$TMPDIR/parent"
+  sed -n '/^    fn install(/,/^    }/p' "$TMPDIR/parent" > "$TMPDIR/install"
+  test "$(sed -n '/^            command.pre_exec/p' "$TMPDIR/install")" = '            command.pre_exec(move || {'
+  test "$(sed -n '/^                match launch::before_exec/p' "$TMPDIR/install")" = '                match launch::before_exec(&mut LinuxParentDeath, &mut LinuxSignalIo, &setup)? {'
+  sed -n 's/^            command.pre_exec(move || {/crate::pre_exec::register(\&mut command.hooks,CommandHook::Supervisor(setup))/p' "$TMPDIR/install" > "$out/install.rs"
+
+  sed -n '/^impl inheritance::HookTarget for Command/,/^}/p' "$files" |
+    sed -n 's/^        unsafe { self.pre_exec(hook::callback(hook, LinuxDescriptors)) };/crate::pre_exec::register(\&mut self.hooks,CommandHook::Lease(hook))/p' > "$out/lease.rs"
+  for f in install lease; do test -s "$out/$f.rs"; done
+''

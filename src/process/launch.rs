@@ -199,12 +199,27 @@ verus! {
                 &&& admission.pid > 0
                 &&& report.outcome == command_result(completed, stop)
                 &&& match completed {
-                    Ok(status) => admission.pipes == (false,false) && stop is None
+                    Ok(status) => admission.pipes() == (false,false) && stop is None
                         && super::child::decoded(status.0) == Some(super::child::Child::Exited(status)),
-                    Err((error,_)) => admission.pipes != (false,false) ==> error == P::pipe_diagnostic() && stop is None,
+                    Err((error,_)) => admission.pipes() != (false,false) ==> error == P::pipe_diagnostic() && stop is None,
                 }
             },
             _ => false,
+        }
+    }
+    pub(super) open spec fn signal_reported<S: SignalIo>(
+        stage: Stage<S::Mask,S::Error>, io: &S, r: Report<S::Error>,
+    ) -> bool {
+        if stage is Initial {
+            r.outcome matches CommandResult::SetupFailed(e) && match r.restoration {
+                SignalRestoration::Unchanged => io.phase() == signals::Phase::BlockFailed(e),
+                SignalRestoration::Rollback { mask } => io.phase() matches signals::Phase::RollbackAttempted(saved, original, rollback)
+                    && original == e && rollback == mask && signals::mask_boundary(io, saved),
+                _ => false,
+            }
+        } else {
+            exists|mask:S::Mask, action:S::Child| #[trigger] signals::restoration(io.phase(), mask, action) == Some(r.restoration)
+                && signals::mask_boundary(io, mask)
         }
     }
 }
@@ -214,6 +229,10 @@ proof_trait! {
         spec {
             spec fn state(&self) -> State<Self::Mask,Self::Action,Self::Error>;
             spec fn pipe_diagnostic() -> Self::Error;
+            spec fn watches(mask: Self::Mask) -> bool;
+            spec fn holds(&self, admission: supervision::Admission) -> bool;
+            spec fn invoked(&self) -> Option<(int,Option<i32>)>;
+            spec fn registered(command: &Self::Command, setup: ChildSetup<Self::Mask,Self::Action>) -> bool;
         }
         type Mask: Copy;
         type Action: Copy;
@@ -228,23 +247,34 @@ proof_trait! {
         fn configure(&mut self, command: &mut Self::Command, pgid: i32) -> (r: ()) {
             requires old(self).state().saved is Some, old(self).state().stage is Initial,
                 pgid == group::chosen(old(self)).configured(),
-            ensures final(command).captures() == old(command).captures(),
+            ensures final(command).invocation() == (old(command).invocation().0,Some(pgid)),
+                final(command).captures() == old(command).captures(),
                 final(self).state() == (State { stage: Stage::Configured(group::chosen(old(self))), ..old(self).state() }),
         }
         fn install(&mut self, command: &mut Self::Command, setup: ChildSetup<Self::Mask,Self::Action>) -> (r: ()) {
-            requires old(self).state().stage is Configured, old(self).state().saved == Some(setup),
-            ensures final(command).captures() == old(command).captures(),
+            requires old(self).state().stage matches Stage::Configured(group)
+                    && old(command).invocation().1 == Some(group.configured()),
+                old(self).state().saved == Some(setup),
+            ensures final(command).invocation() == old(command).invocation(),
+                final(command).captures() == old(command).captures(),
+                Self::registered(final(command),setup),
                 final(self).state() == (State { stage: Stage::Armed(old(self).state().stage->Configured_0), ..old(self).state() }),
         }
         fn spawn(&mut self, command: &mut Self::Command, watched: &Self::Mask) -> (r: Result<Self::Child,Self::Error>) {
-            requires old(self).state().stage is Armed,
-            ensures final(command).captures() == old(command).captures(),
+            requires old(self).state().stage matches Stage::Armed(group)
+                    && old(command).invocation().1 == Some(group.configured()),
+                old(self).state().saved matches Some(setup) && Self::registered(old(command),setup),
+                Self::watches(*watched),
+            ensures final(command).invocation() == old(command).invocation(),
+                final(command).captures() == old(command).captures(),
                 final(self).state() == (State { stage: match r {
                 Ok(child) => Stage::Spawned(child.state().admission, *watched, None),
                 Err(e) => Stage::Failed(e),
             }, ..old(self).state() }),
                 r matches Ok(child) ==> child.state().admission.pid > 0
                     && child.state().admission.group == old(self).state().stage->Armed_0
+                    && final(self).invoked() == Some(old(command).invocation())
+                    && final(self).holds(child.state().admission)
                     && child.consistent() && supervision::ready(child.state()),
         }
         fn pipe_error() -> (r: Self::Error) {
@@ -253,8 +283,10 @@ proof_trait! {
         fn release_child(&mut self, child: Self::Child, signals: &impl SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>) -> (r: Option<UnrestoredStop<Self::Error>>) {
             requires old(self).state().stage matches Stage::Spawned(admission, _, None) && admission == child.state().admission,
                 old(self).state().saved matches Some(setup) && signals.phase() == signals::Phase::Ready(setup.saved().1,setup.saved().2),
+                old(self).holds(child.state().admission), child.consistent(),
                 reap::completed::<Self::Child>(child.state().phase) is Some,
-            ensures r == child.state().unrestored_stop, final(self).state() == (State {
+            ensures r == child.state().unrestored_stop, final(self).invoked() == old(self).invoked(),
+                final(self).state() == (State {
                 stage: Stage::Spawned(child.state().admission, old(self).state().stage->Spawned_1,
                     Some((reap::completed::<Self::Child>(child.state().phase)->Some_0, r))),
                 ..old(self).state()
@@ -263,15 +295,19 @@ proof_trait! {
         fn release(&mut self, signals: &impl SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>) -> (r: ()) {
             requires old(self).state().saved matches Some(setup) &&
                 signals::restoration(signals.phase(), setup.saved().1, setup.saved().2) is Some,
-            ensures final(self).state() == (State { saved: None, ..old(self).state() }),
+            ensures final(self).invoked() == old(self).invoked(),
+                final(self).state() == (State { saved: None, ..old(self).state() }),
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).state() == (State { saved: None, stage: Stage::Initial }),
-        old(signals).phase() == signals::Phase::Setup(*watched),
+        old(signals).phase() == signals::Phase::Setup(*watched), P::watches(*watched),
     ensures final(io).state().saved is None, reported::<P>(final(io).state().stage,*watched,r),
+        final(command).invocation().0 == old(command).invocation().0,
+        final(io).state().stage matches Stage::Spawned(admission,_,_) ==>
+            final(io).invoked() == Some((old(command).invocation().0,Some(admission.group.configured()))),
         match final(io).state().stage {
             Stage::Initial => final(command).captures() == old(command).captures(),
             Stage::Configured(_) => {
@@ -284,17 +320,7 @@ proof_trait! {
                 None => final(command).captures() == old(command).captures(),
             },
         },
-        if final(io).state().stage is Initial {
-            r.outcome matches CommandResult::SetupFailed(e) && match r.restoration {
-                SignalRestoration::Unchanged => final(signals).phase() == signals::Phase::BlockFailed(e),
-                SignalRestoration::Rollback { mask } => final(signals).phase() matches signals::Phase::RollbackAttempted(saved, original, rollback)
-                    && original == e && rollback == mask && signals::mask_boundary(final(signals), saved),
-                _ => false,
-            }
-        } else {
-            exists|mask:P::Mask, action:P::Action| #[trigger] signals::restoration(final(signals).phase(), mask, action) == Some(r.restoration)
-                && signals::mask_boundary(final(signals), mask)
-        },
+        signal_reported(final(io).state().stage,final(signals),r),
 ))]
 pub(super) fn run<P, S, D>(
     io: &mut P,
