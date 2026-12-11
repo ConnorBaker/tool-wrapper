@@ -65,6 +65,7 @@ type Callback<'a> = (OnDrop<'a>, Result<(), u8>);
 impl<'a> completion::Resources<Callback<'a>> for &Trace<'_> {
     type Scratch = OnDrop<'a>;
     type Error = u8;
+    type Discarded = ();
     fn release_scratch(&mut self, _scratch: Self::Scratch) {
         self(Event::ReleaseScratch);
     }

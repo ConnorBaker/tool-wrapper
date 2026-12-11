@@ -42,6 +42,7 @@ pub(crate) enum Error {
     UnexpectedEof,
     WriteZero,
     InvalidSize,
+    StagingRemoval { errno: i32, path: Ghost<Seq<u8>> },
     Other(u64),
 }
 

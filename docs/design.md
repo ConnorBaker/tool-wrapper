@@ -470,9 +470,13 @@ live from open through editing, sync and any rename attempt. The parent
 descriptor stays live from open through the final lookup, rename and its
 sync. Every return releases each acquired descriptor once, in reverse
 acquisition order, before the outer reservation is cleaned up. Implicit
-close replies do not retry or change the publication report. Preparation
-failure ends the trace before the editor runs. The public publication report
-follows from the native receipts in invocation order. An operation can
+descriptor-close replies do not retry or change the publication outcome.
+After reservation succeeds, a returning operation reports the one removal
+attempt on the retained directory independently of the producer or publication
+outcome. A failed removal can leave part of the original staging tree. Before
+reservation succeeds there is no owner to close. Preparation failure ends
+the publication trace before the editor runs. The report follows from the
+native receipts in invocation order. An operation can
 contribute several syscall replies, one returning callback, or a pathname
 conversion error before Linux receives a request.
 [Composition](../proof/lib.rs)

@@ -277,7 +277,7 @@ where
                 Err(e) => Err(e),
             }
         }
-        Err(report) => Ok(DirectEditOutcome::ProducerReturned(report)),
+        Err((report, _)) => Ok(DirectEditOutcome::ProducerReturned(report)),
     }
 }
 

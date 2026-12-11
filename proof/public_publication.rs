@@ -3,14 +3,14 @@
 use crate::native_artifact::Error;
 use crate::native_publication_io::{Editor, Native, NativeIo, NativePath};
 use crate::publication::{
-    Publication, PublicationError, PublicationOperation, PublicationPath, PublishOutcome,
-    UnpublishedCause,
+    Publication, PublicationError, PublicationOperation, PublicationPath, PublicationReport,
+    PublishOutcome, StagingCleanup, UnpublishedCause,
 };
 use crate::{
     completion,
     native_directory::Physical,
     native_path_status::Kernel as PathStatus,
-    native_reservation::{NativeCleanup, TempDir, admits_cleanup, cleaned},
+    native_reservation::{NativeCleanup, TempDir, admits_cleanup, cleaned, cleanup_result},
     producer, publication, reservation,
     scratch_lease::{
         Branch,
@@ -30,7 +30,29 @@ verus! {
 struct Pending<P>(reservation::Reserved<P,TempDir>);
 
 type Returned<E> = Result<(),PublicationError<E>>;
-type RunResult<E> = Result<PublishOutcome<producer::RunResult<E>>,PublicationError<E>>;
+type RunResult<E> = PublicationReport<PublishOutcome<producer::RunResult<E>>,E>;
+
+type Retirement<I> = (I,Result<(),Error>,Ghost<NativeCleanup<I>>);
+
+fn close_native<I:Branch+PathStatus>(
+    directory:TempDir, actor:I, target:crate::native_fcntl::Target,
+) -> (r:Retirement<I>)
+    requires !directory.path@.contains(0u8), admits_cleanup(&actor,target,directory.path@),
+    ensures cleaned(&actor,&r.0,target,directory.path@,r.2@), r.0.slots() == actor.slots(),
+        r.1 == cleanup_result(directory.path@,r.2@),
+{
+    pinned!("close.rs")
+}
+
+fn retire_native<I:Branch+PathStatus>(
+    directory:TempDir, actor:I, target:crate::native_fcntl::Target,
+) -> (r:Retirement<I>)
+    requires !directory.path@.contains(0u8), admits_cleanup(&actor,target,directory.path@),
+    ensures cleaned(&actor,&r.0,target,directory.path@,r.2@), r.0.slots() == actor.slots(),
+        r.1 == cleanup_result(directory.path@,r.2@),
+{
+    pinned!("retire.rs")
+}
 
 fn new<A:reservation::Reservation<Directory=TempDir>>(fs:&mut A,destination:&[u8])
     -> (r:Result<Pending<A::Path>,PublicationError<A::Error>>)
@@ -50,27 +72,10 @@ impl<P> Pending<P> {
     }
 }
 
-impl<P:PublicationPath> Pending<P> {
-    fn publish<H,C,E,F:Publication<P,H,C,E>,L:NamedRemoval>(
-        self,fs:&mut F,cleanup:&mut L,edit:C,
-    ) -> (r:Returned<E>)
-        requires old(fs).events().len() == 0, old(fs).active(), !self.0._directory.disable_cleanup, ready(old(cleanup),self.0._directory.path@),
-        ensures publication::finished(final(fs).events(),self.0.staged,self.0.destination,self.0.mode,edit,r),
-            publication::commit_operands(final(fs).events(),self.0.staged,self.0.destination,self.0.mode),
-            publication::owner_operands(final(fs).events()), final(fs).retired(),
-            retired(old(cleanup),final(cleanup),self.0._directory.path@),
-    {
-        let result = pinned!("publish.rs");
-        // Rust drops the by-value receiver after evaluating the tail call.
-        self.0._directory.drop(cleanup);
-        result
-    }
-}
-
 impl<P:NativePath> Pending<P> {
     fn publish_native<I:NativeIo+Branch+PathStatus,C:Editor<Io=I>>(
         self, mut native:Native<I,P,C>, edit:C,
-    ) -> (r:(Returned<Error>,I,Ghost<(Native<I,P,C>,NativeCleanup<I>)>))
+    ) -> (r:(PublicationReport<(),Error>,I,Ghost<(Native<I,P,C>,NativeCleanup<I>)>))
         requires native.events().len() == 0, native.active(), !self.0._directory.disable_cleanup,
             !self.0._directory.path@.contains(0u8),
             forall|closed:Native<I,P,C>,report:Returned<Error>|
@@ -80,17 +85,18 @@ impl<P:NativePath> Pending<P> {
                     admits_cleanup(&closed.actor(),closed.libc_target(),self.0._directory.path@)),
         ensures ({
             let (closed, cleanup) = r.2@;
-            &&& publication::finished(closed.events(),self.0.staged,self.0.destination,self.0.mode,edit,r.0)
+            &&& publication::finished(closed.events(),self.0.staged,self.0.destination,self.0.mode,edit,r.0.outcome)
             &&& publication::commit_operands(closed.events(),self.0.staged,self.0.destination,self.0.mode)
             &&& publication::owner_operands(closed.events()) && closed.retired()
             &&& closed.publication_descriptors() && closed.native_receipts()
             &&& closed.native_commit(self.0.staged,self.0.destination,self.0.mode)
             &&& cleaned(&closed.actor(),&r.1,closed.libc_target(),self.0._directory.path@,cleanup)
             &&& r.1.slots() == closed.slot_at_retirement()
+            &&& r.0.cleanup == StagingCleanup::Attempted(cleanup_result(self.0._directory.path@,cleanup))
         }),
     {
         let fs = &mut native;
-        let report = pinned!("publish.rs");
+        let outcome = pinned!("publish.rs");
         proof {
             fs.prove_native_receipts();
             fs.prove_native_commit(self.0.staged,self.0.destination,self.0.mode);
@@ -98,9 +104,7 @@ impl<P:NativePath> Pending<P> {
         }
         let ghost closed = native;
         let (actor,target) = native.into_actor();
-        // The tail call's returned value has been selected before Rust drops the receiver.
-        let (actor,cleanup) = self.0._directory.drop_native(actor,target);
-        (report,actor,Ghost((closed,cleanup@.unwrap())))
+        pinned!("publish-close.rs")
     }
 }
 
@@ -152,6 +156,7 @@ impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> Captured<I
 struct StageRetirement<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> {
     before: Ghost<Captured<I,P,C>>,
     stage: Ghost<(I,NativeCleanup<I>)>,
+    reply: Result<(),Error>,
     after: I,
 }
 
@@ -160,6 +165,7 @@ impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> StageRetir
         let capture = self.before@;
         &&& cleaned(&capture.native.actor(),&self.stage@.0,capture.native.libc_target(),
             capture.pending.0._directory.path@,self.stage@.1)
+        &&& self.reply == cleanup_result(capture.pending.0._directory.path@,self.stage@.1)
         &&& capture.edit.discarded(&self.stage@.0,&self.after)
     }
 
@@ -175,25 +181,14 @@ fn retire_capture<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I
     proof { use_type_invariant(&callback); }
     let ghost before = callback;
     let (actor,target) = callback.native.into_actor();
-    let (actor,stage) = drop_pending_native(callback.pending,actor,target);
-    let ghost retired = (actor,stage@.unwrap());
-    let actor = callback.edit.drop_unused(actor);
-    StageRetirement { before:Ghost(before), stage:Ghost(retired), after:actor }
-}
-
-enum DiscardOrder { BeforeRelease, ReleasedAfterDiscard, AfterRelease }
-
-enum StageEffect<T> {
-    Pending,
-    ScratchReleased,
-    Retired { order:DiscardOrder, receipt:T },
+    pinned!("discard-stage.rs")
 }
 
 #[verifier::reject_recursive_types(I)]
 #[verifier::reject_recursive_types(P)]
 #[verifier::reject_recursive_types(C)]
 struct StageEffects<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S> {
-    stage: StageEffect<StageRetirement<I,P,C>>,
+    stage: Ghost<completion::CompletionState<Captured<I,P,C>,Error>>,
     scratch: core::marker::PhantomData<S>,
 }
 
@@ -202,33 +197,31 @@ impl<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S>
 {
     type Scratch = Option<S>;
     type Error = Error;
+    type Discarded = StageRetirement<I,P,C>;
 
     closed spec fn state(&self) -> completion::CompletionState<Captured<I,P,C>,Error> {
-        use completion::CompletionState as State;
-        match self.stage {
-            StageEffect::Pending => State::Pending,
-            StageEffect::ScratchReleased => State::ScratchReleased,
-            StageEffect::Retired { order, receipt } => match order {
-                DiscardOrder::BeforeRelease => State::CallbackDroppedOnError(receipt.before@),
-                DiscardOrder::ReleasedAfterDiscard => State::ReleasedOnError(receipt.before@),
-                DiscardOrder::AfterRelease => State::Discarded(receipt.before@),
-            },
-        }
+        self.stage@
+    }
+
+    closed spec fn discarded(callback:Captured<I,P,C>, result:Self::Discarded) -> bool {
+        result.before@ == callback && result.finished()
     }
 
     fn release_scratch(&mut self, _scratch:Self::Scratch) {
-        if let StageEffect::Retired { order, .. } = &mut self.stage {
-            *order = DiscardOrder::ReleasedAfterDiscard;
-        } else {
-            self.stage = StageEffect::ScratchReleased;
-        }
+        use completion::CompletionState as State;
+        self.stage = Ghost(match self.stage@ {
+            State::CallbackDroppedOnError(callback) => State::ReleasedOnError(callback),
+            _ => State::ScratchReleased,
+        });
     }
 
-    fn discard(&mut self, callback:Captured<I,P,C>) {
-        let retired = pinned!("discard-stage.rs");
-        let order = if matches!(self.stage,StageEffect::Pending) { DiscardOrder::BeforeRelease }
-            else { DiscardOrder::AfterRelease };
-        self.stage = StageEffect::Retired { order, receipt:retired };
+    fn discard(&mut self, callback:Captured<I,P,C>) -> Self::Discarded {
+        use completion::CompletionState as State;
+        let retired = retire_capture(callback);
+        self.stage = Ghost(if self.stage@ is Pending {
+            State::CallbackDroppedOnError(retired.before@)
+        } else { State::Discarded(retired.before@) });
+        retired
     }
 }
 
@@ -242,17 +235,8 @@ fn finish_stage<I,P,C,S>(
         r matches Err((actual,retired)) && actual == report && retired.before@ == captured && retired.finished()
     },
 {
-    let mut effects = StageEffects { stage:StageEffect::Pending, scratch:core::marker::PhantomData };
-    match producer::finish_gate(&mut effects,report,None::<S>,captured) {
-        Ok(callback) => Ok(callback),
-        Err(report) => match effects.stage {
-            StageEffect::Retired { receipt:retired, .. } => {
-                proof { use_type_invariant(&retired); }
-                Err((report,retired))
-            },
-            _ => { assert(false); unreachable!() },
-        },
-    }
+    let mut effects = StageEffects { stage:Ghost(completion::CompletionState::Pending), scratch:core::marker::PhantomData };
+    producer::finish_gate(&mut effects,report,None::<S>,captured)
 }
 
 // The borrowed argument to a builder is the same retained staged path. Its
@@ -272,12 +256,13 @@ spec fn produced<A,P,R,G,B,C,H,S>(
     where A:reservation::Reservation<Directory=TempDir>,
         P:Publication<A::Path,H,C,A::Error>,
         R:producer::Runner<Error=A::Error,Scratch=Option<S>>,
-        G:completion::Resources<(reservation::Reserved<A::Path,TempDir>,C),Error=A::Error,Scratch=Option<S>>,
+        G:reservation::Retire<A::Path,TempDir,C,A::Error,Scratch=Option<S>>,
         B:producer::Builder<A::Path,Command=R::Command,Error=A::Error>,
 {
     exists|target:reservation::ReservationResult<A::Path,TempDir,A::Error>|
         reservation::finished::<A>(reservation.events(),destination,target)
-        && #[trigger] reservation::performed(target,command,None::<S>,edit,tool.run(),resources.state(),fs.events(),result)
+        && #[trigger] reservation::performed(target,command,None::<S>,edit,tool.run(),resources.state(),fs.events(),result.outcome)
+        && reservation::reports_cleanup::<A::Path,TempDir,C,A::Error,G>(target,result.cleanup)
 }
 
 fn produce<A,P,R,G,B,C,H,S>(
@@ -286,7 +271,7 @@ fn produce<A,P,R,G,B,C,H,S>(
     where A:reservation::Reservation<Directory=TempDir>,
         P:Publication<A::Path,H,C,A::Error>,
         R:producer::Runner<Error=A::Error,Scratch=Option<S>>,
-        G:completion::Resources<(reservation::Reserved<A::Path,TempDir>,C),Error=A::Error,Scratch=Option<S>>,
+        G:reservation::Retire<A::Path,TempDir,C,A::Error,Scratch=Option<S>>,
         B:producer::Builder<A::Path,Command=R::Command,Error=A::Error>,
     requires old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
         old(tool).run() is None, old(resources).state() is Pending,
@@ -303,7 +288,7 @@ fn tool_publish<A,P,R,G,B,C,H,S>(
     where A:reservation::Reservation<Directory=TempDir>,
         P:Publication<A::Path,H,C,A::Error>,
         R:producer::Runner<Error=A::Error,Scratch=Option<S>>,
-        G:completion::Resources<(reservation::Reserved<A::Path,TempDir>,C),Error=A::Error,Scratch=Option<S>>,
+        G:reservation::Retire<A::Path,TempDir,C,A::Error,Scratch=Option<S>>,
         B:producer::Builder<A::Path,Command=R::Command,Error=A::Error>,
     requires old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
         old(tool).run() is None, old(resources).state() is Pending,
@@ -321,7 +306,7 @@ fn tool_publish_native<A,P,I,C,R,G,B,S>(
     where A:reservation::Reservation<Path=P,Directory=TempDir,Error=Error>,
         P:NativePath, I:NativeIo, C:Editor<Io=I>,
         R:producer::Runner<Error=Error,Scratch=Option<S>>,
-        G:completion::Resources<(reservation::Reserved<P,TempDir>,C),Error=Error,Scratch=Option<S>>,
+        G:reservation::Retire<P,TempDir,C,Error,Scratch=Option<S>>,
         B:producer::Builder<P,Command=R::Command,Error=Error>,
     requires old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
         old(tool).run() is None, old(resources).state() is Pending,

@@ -8,6 +8,7 @@ use super::launch::{CommandResult, Report};
 use vstd::prelude::*;
 
 pub(crate) type RunResult<E> = Report<E>;
+pub(crate) type GateResult<C, E, D> = Result<C, (RunResult<E>, D)>;
 
 #[cfg(any(feature = "publish", verus_keep_ghost))]
 proof_trait! {
@@ -41,6 +42,10 @@ proof_trait! {
 }
 
 verus! {
+    pub(crate) open spec fn primary<C,E,D>(r:GateResult<C,E,D>) -> Result<C,RunResult<E>> {
+        match r { Ok(c) => Ok(c), Err((report,_)) => Err(report) }
+    }
+
     pub(crate) open spec fn gated<C,E>(report:RunResult<E>, callback:C,
         state:completion::CompletionState<C,E>, step:Result<C,RunResult<E>>) -> bool {
         match report.result() {
@@ -54,7 +59,8 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).run() is None, old(effects).state() is Pending,
     ensures final(io).run() matches Some((cmd,lease,report)) && cmd == command && lease == scratch &&
-        gated(report,callback,final(effects).state(),r),
+        gated(report,callback,final(effects).state(),primary(r)),
+        r matches Err((_,discarded)) ==> G::discarded(callback,discarded),
 ))]
 /// Authorize the callback or return the original report, releasing the command before its lease.
 pub(crate) fn gate<R: Runner, G: Resources<C, Scratch = R::Scratch, Error = R::Error>, C>(
@@ -64,7 +70,7 @@ pub(crate) fn gate<R: Runner, G: Resources<C, Scratch = R::Scratch, Error = R::E
     scratch: R::Scratch,
     callback: C,
     diagnose_launch: bool,
-) -> Result<C, RunResult<R::Error>> {
+) -> GateResult<C, R::Error, G::Discarded> {
     let report = {
         let (mut diagnostic, report) = io.supervise(command, &scratch);
         proof_decl! { let ghost reports = diagnostic.reports(); }
@@ -81,30 +87,32 @@ pub(crate) fn gate<R: Runner, G: Resources<C, Scratch = R::Scratch, Error = R::E
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(effects).state() is Pending,
-    ensures gated(report,callback,final(effects).state(),r),
+    ensures gated(report,callback,final(effects).state(),primary(r)),
+        r matches Err((_,discarded)) ==> G::discarded(callback,discarded),
 ))]
 pub(crate) fn finish_gate<G: Resources<C, Error = E>, C, E>(
     effects: &mut G,
     report: RunResult<E>,
     scratch: G::Scratch,
     callback: C,
-) -> Result<C, RunResult<E>> {
+) -> GateResult<C, E, G::Discarded> {
     let zero = matches!(&report.outcome, CommandResult::Exited(WaitStatus(0)));
-    if matches!(
+    let discarded = if matches!(
         &report.outcome,
         CommandResult::SetupFailed(_) | CommandResult::SupervisionFailed { .. }
     ) || (zero && report.restoration_error().is_some())
     {
-        effects.discard(callback);
+        let discarded = effects.discard(callback);
         effects.release_scratch(scratch);
+        discarded
     } else {
         effects.release_scratch(scratch);
         if zero {
             return Ok(callback);
         }
-        effects.discard(callback);
-    }
-    Err(report)
+        effects.discard(callback)
+    };
+    Err((report, discarded))
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -132,7 +140,7 @@ pub(super) fn run<
             effects.complete(callback)?;
             Ok(0)
         }
-        Err(report) => match report.project()? {
+        Err((report, _)) => match report.project()? {
             Outcome::Exited(status) => Ok(completion::propagate(exit, status)),
             Outcome::LaunchFailed(_) => Ok(LAUNCH_FAILED),
         },

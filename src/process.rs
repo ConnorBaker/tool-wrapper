@@ -299,9 +299,9 @@ impl Tool {
     /// The caller can inspect the child and restoration results directly or
     /// opt into CLI signal and exit handling with `RunReport::into_cli_status`.
     ///
-    /// # Errors
     /// Returns staging, command preparation, or publication errors with the known
-    /// publication state. A failed preparation or producer releases the staging directory.
+    /// publication state. The cleanup field reports whether removal of the
+    /// staging directory was attempted and preserves the returned error if it failed.
     /// Publication requires read access to the destination directory. See
     /// [`PendingOutput::publish`](crate::output::PendingOutput::publish) for
     /// concurrent creation and errors reported after a successful rename.
@@ -311,7 +311,7 @@ impl Tool {
         destination: &Path,
         command: impl FnOnce(&Path) -> io::Result<Command>,
         edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
-    ) -> Result<crate::output::PublishOutcome, crate::output::PublishError> {
+    ) -> crate::output::PublishReport<crate::output::PublishOutcome> {
         crate::output::produce(self, destination, command, edit)
     }
 
@@ -395,6 +395,7 @@ pub(crate) struct RunCompletion;
 impl<C> completion::Resources<C> for RunCompletion {
     type Scratch = Option<ScratchDirectory>;
     type Error = io::Error;
+    type Discarded = ();
 
     fn release_scratch(&mut self, scratch: Self::Scratch) {
         drop(scratch);

@@ -3,7 +3,8 @@
 use crate::artifact::Artifact;
 use crate::file_identity::Entry;
 use crate::files::open_nonblocking;
-use crate::process::{RunCompletion, RunReport, Tool};
+use crate::process::{RunReport, Tool, completion};
+use crate::scratch::ScratchDirectory;
 use rustix::fs::{AtFlags, CWD, FileType, OFlags, RenameFlags, renameat, renameat_with, statat};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Permissions};
@@ -18,7 +19,7 @@ use tempfile::{Builder, TempDir};
 mod publication;
 mod reservation;
 use publication::{Lookup, PublicationError, PublicationPath};
-pub use publication::{PublicationOperation, UnpublishedCause};
+pub use publication::{PublicationOperation, StagingCleanup, UnpublishedCause};
 /// `PublishedDurably` means both syncs and the installation succeeded.
 /// `ProducerReturned(report)` carries the original [`RunReport`] when the producer skipped publication.
 pub type PublishOutcome = publication::PublishOutcome<RunReport>;
@@ -28,6 +29,9 @@ pub type PublishOutcome = publication::PublishOutcome<RunReport>;
 /// `PublicationUnknown(error)` preserves a failed rename's error. A remote server may have installed the file.
 /// `PublishedDurabilityUnknown(error)` preserves the directory-sync error after successful rename.
 pub type PublishError = PublicationError<io::Error>;
+
+/// The publication outcome and the independent result of removing its staging directory.
+pub type PublishReport<T> = publication::PublicationReport<T, io::Error>;
 
 /// A private path for a producer that writes a fresh, single-file output.
 ///
@@ -61,9 +65,7 @@ impl PendingOutput {
     /// publishes with `RENAME_NOREPLACE`. If it observed a regular file,
     /// successful publishers replace the destination in rename order.
     /// Success requires syncing both the edited file and the destination directory.
-    /// The subsequent removal of the temporary staging directory is best effort.
-    ///
-    /// # Errors
+    /// The report includes the result of removing the temporary staging directory.
     ///
     /// Rejects a staged entry that is nonregular, multiply linked, or changed
     /// before publication. Editing, syncing the staged file, or opening the
@@ -85,14 +87,16 @@ impl PendingOutput {
     pub fn publish(
         self,
         edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
-    ) -> Result<(), PublishError> {
-        publication::publish(
+    ) -> PublishReport<()> {
+        let outcome = publication::publish(
             &mut Filesystem,
             &self.0.staged,
             &self.0.destination,
             self.0.mode,
             edit,
-        )
+        );
+        let cleanup = StagingCleanup::Attempted(close_stage(self.0._directory));
+        PublishReport { outcome, cleanup }
     }
 }
 
@@ -103,17 +107,48 @@ pub(crate) fn produce(
     destination: &Path,
     command: impl FnOnce(&Path) -> io::Result<Command>,
     edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
-) -> Result<PublishOutcome, PublishError> {
+) -> PublishReport<PublishOutcome> {
     reservation::produce(
         &mut Filesystem,
         &mut Filesystem,
         &mut tool,
-        &mut RunCompletion,
+        &mut OutputCompletion,
         destination.as_os_str().as_bytes(),
         |staged: &PathBuf| command(staged),
         None,
         edit,
     )
+}
+
+struct OutputCompletion;
+
+fn close_stage(directory: TempDir) -> io::Result<()> {
+    directory.close()
+}
+
+impl<C> completion::Resources<(reservation::Reserved<PathBuf, TempDir>, C)> for OutputCompletion {
+    type Scratch = Option<ScratchDirectory>;
+    type Error = io::Error;
+    type Discarded = io::Result<()>;
+
+    fn release_scratch(&mut self, scratch: Self::Scratch) {
+        drop(scratch);
+    }
+
+    fn discard(
+        &mut self,
+        (reserved, editor): (reservation::Reserved<PathBuf, TempDir>, C),
+    ) -> Self::Discarded {
+        let reply = close_stage(reserved._directory);
+        drop(editor);
+        reply
+    }
+}
+
+impl<C> reservation::Retire<PathBuf, TempDir, C, io::Error> for OutputCompletion {
+    fn retire(&mut self, directory: TempDir) -> io::Result<()> {
+        close_stage(directory)
+    }
 }
 
 fn lookup<T>(result: io::Result<T>) -> Lookup<T, io::Error> {

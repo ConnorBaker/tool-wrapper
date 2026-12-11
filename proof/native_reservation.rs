@@ -296,6 +296,14 @@ pub(super) struct NativeCleanup<K> {
     pub result: Result<(Stat,Result<(),i32>),i32>,
 }
 
+pub(super) open spec fn cleanup_result<K>(path:Seq<u8>, attempt:NativeCleanup<K>)
+    -> Result<(),crate::native_artifact::Error> {
+    match attempt.result {
+        Ok((_,Ok(()))) => Ok(()),
+        Ok((_,Err(errno))) | Err(errno) => Err(crate::native_artifact::Error::StagingRemoval { errno, path:Ghost(path) }),
+    }
+}
+
 spec fn probe_received<K:PathStatus>(
     before:&K, after:&K, target:Target, path:Seq<u8>, r:Result<Stat,i32>,
 ) -> bool {
@@ -330,9 +338,10 @@ pub(super) closed spec fn cleaned<K:Branch+PathStatus>(
     }
 }
 
-fn remove_staged<K:Branch+PathStatus>(mut io:K,target:Target,path:&[u8]) -> (r:(K,Ghost<NativeCleanup<K>>))
+fn remove_staged<K:Branch+PathStatus>(mut io:K,target:Target,path:&[u8]) -> (r:(K,Result<(),i32>,Ghost<NativeCleanup<K>>))
     requires !path@.contains(0u8), admits_cleanup(&io,target,path@),
-    ensures cleaned(&io,&r.0,target,path@,r.1@),
+    ensures cleaned(&io,&r.0,target,path@,r.2@),
+        r.1 == match r.2@.result { Err(e) => Err(e), Ok((_,reply)) => reply },
 {
     let ghost before = io;
     let result = native_named_entry::probe(&mut io,target,path);
@@ -341,11 +350,11 @@ fn remove_staged<K:Branch+PathStatus>(mut io:K,target:Target,path:&[u8]) -> (r:(
     match result {
         Err(e) => {
             assert(observed.frame().unlinks.take(before.frame().unlinks.len() as int) =~= before.frame().unlinks);
-            (io,Ghost(NativeCleanup { observed, result:Err(e) }))
+            (io,Err(e),Ghost(NativeCleanup { observed, result:Err(e) }))
         },
         Ok(s) => {
             let (io,reply) = run_named(io,target,path,Ok(s));
-            (io,Ghost(NativeCleanup { observed, result:Ok((s,reply)) }))
+            (io,reply,Ghost(NativeCleanup { observed, result:Ok((s,reply)) }))
         },
     }
 }
@@ -368,6 +377,13 @@ impl TempDir {
                 r.1@ matches Some(attempt) && cleaned(&io,&r.0,target,self.path@,attempt)
             },
     { pinned!("owner-drop-native.rs") }
+
+    pub(super) fn close_native<K:Branch+PathStatus>(self,io:K,target:Target)
+        -> (r:(K,Result<(),crate::native_artifact::Error>,Ghost<NativeCleanup<K>>))
+        requires !self.path@.contains(0u8), admits_cleanup(&io,target,self.path@),
+        ensures cleaned(&io,&r.0,target,self.path@,r.2@), r.0.slots() == io.slots(),
+            r.1 == cleanup_result(self.path@,r.2@),
+    { pinned!("owner-close.rs") }
 }
 
 }

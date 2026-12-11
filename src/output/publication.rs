@@ -84,6 +84,24 @@ pub enum PublishOutcome<Report> {
     ProducerReturned(Report),
 }
 
+/// What happened when the operation closed its private staging directory.
+#[derive(Debug)]
+pub enum StagingCleanup<E> {
+    /// Reservation returned without giving the operation a directory owner.
+    NoOwner,
+    /// The result of removing the retained staging directory. Failure can leave a partial tree.
+    Attempted(Result<(), E>),
+}
+
+/// Publication and staging cleanup report separate observations.
+#[derive(Debug)]
+pub struct PublicationReport<T, E> {
+    /// The producer or publication result, including what is known about installation.
+    pub outcome: Result<T, PublicationError<E>>,
+    /// The cleanup result for this operation's staging directory.
+    pub cleanup: StagingCleanup<E>,
+}
+
 use PublicationError::{NotPublished, PublicationUnknown, PublishedDurabilityUnknown};
 use PublicationOperation::*;
 use UnpublishedCause::*;

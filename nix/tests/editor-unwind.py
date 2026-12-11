@@ -140,21 +140,24 @@ class Body:
         for following in successors(exit, flags):
             self.check_cleanup(following, flags, expected, seen | {block})
 
-    def check_returning_drop(self, block, flags, owner, dropped=False, seen=frozenset()):
-        assert block not in seen, (self.name, "returning control-flow cycle", block)
-        cleanup, (*statements, exit) = self.blocks[block]
+    def retirement(self, block, owner, operation):
+        cleanup, (*statements, call) = self.blocks[block]
         assert not cleanup, (self.name, block)
-        assert not any(re.search(rf"\b{owner}\b", line) for line in statements), (self.name, owner, statements)
-        if (drop := re.match(DROP, exit)) and drop[1] == owner:
-            assert not dropped, (self.name, "duplicate reservation drop", owner)
-            dropped = True
-        else:
-            assert not re.search(rf"\b{owner}\b", exit), (self.name, owner, exit)
-        if exit == "return;":
-            assert dropped, (self.name, "unretired reservation owner", owner)
-        flags = self.after(statements, flags)
-        for following in successors(exit, flags):
-            self.check_returning_drop(following, flags, owner, dropped, seen | {block})
+        temp, field = unique(
+            (match.groups() for line in statements
+             if (match := re.fullmatch(rf"(_\d+) = move \(({owner})\.3: .*\);", line))),
+            (self.name, "move of retained staging directory"),
+        )
+        actual = re.fullmatch(rf"(_\d+) = {operation}\((?:copy _4, )?move {temp}\) -> .*", call)
+        assert actual, (self.name, field, call)
+        resume = re.search(RETURN, call)[1]
+        return resume, actual[1]
+
+    def staging_report(self, block, reply):
+        assert any(
+            re.fullmatch(rf"_\d+ = StagingCleanup::<.*>::Attempted\((?:copy|move) {reply}\);", line)
+            for line in self.blocks[block][1]
+        ), (self.name, "retirement report discarded", block, reply)
 
 
 def boundary(mir, abort, signature, call, drops=(), *, file=False):
@@ -183,7 +186,22 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
             ),
             (body.name, "publication reservation"),
         )
-        drops = (owner,)
+        resume, reply = body.retirement(re.search(RETURN, exit)[1], re.escape(owner), r"<G as Retire<.*>>::retire")
+        body.staging_report(resume, reply)
+        drops = (
+            f"({owner}.0: <A as output::reservation::Reservation>::Path)",
+            f"({owner}.1: <A as output::reservation::Reservation>::Path)",
+            f"({owner}.3: <A as output::reservation::Reservation>::Directory)",
+        )
+    elif drops == ("pending",):
+        owner = "(_1.0: output::reservation::Reserved<std::path::PathBuf, tempfile::TempDir>)"
+        resume, reply = body.retirement(re.search(RETURN, exit)[1], re.escape(owner), "close_stage")
+        body.staging_report(resume, reply)
+        drops = (
+            f"({owner}.0: std::path::PathBuf)",
+            f"({owner}.1: std::path::PathBuf)",
+            f"({owner}.3: tempfile::TempDir)",
+        )
 
     edge = re.search(EDGE, exit)
     assert edge, (body.name, exit)
@@ -191,9 +209,6 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
     forbidden = (">::resize(", ">::write(") if before else ()
     states = list(body.at(target, before, forbidden))
     assert states, (body.name, "unreachable editor")
-    if signature.startswith((r"::publish\(_1: PendingOutput,", r"^reservation::produce\(")):
-        for flags in states:
-            body.check_returning_drop(re.search(RETURN, exit)[1], flags, drops[0])
     if abort:
         assert edge[2] == "unreachable", (body.name, edge[0])
     else:
@@ -322,10 +337,8 @@ def check(path, abort):
     _, (discriminant, branch) = reservation.blocks[re.search(RETURN, call)[1]]
     tag = re.fullmatch(rf"(_\d+) = discriminant\({result}\);", discriminant)[1]
     failed = re.fullmatch(rf"switchInt\((?:copy|move) {tag}\) -> \[0: bb\d+, 1: (bb\d+), .*\];", branch)[1]
-    states = list(reservation.at(build))
-    assert states, (reservation.name, "unreachable builder")
-    for flags in states:
-        reservation.check_returning_drop(failed, flags, owner)
+    resume, reply = reservation.retirement(failed, owner, r"<G as Retire<.*>>::retire")
+    reservation.staging_report(resume, reply)
 
     # The retained directory moves into the same callback on both discards.
     block = reservation.call(r"= gate::<R, G, \(Reserved")
@@ -357,6 +370,22 @@ def check(path, abort):
     discard = Body(mir, r"^process::.*::discard\(_1: &mut RunCompletion, _2: C\)")
     drop_callback = discard.call(r"std::mem::drop::<C>\((?:copy|move) _2\)")
     assert drop_callback == "bb0", discard.name
+    discard = Body(mir, r"^output::.*::discard\(_1: &mut OutputCompletion,")
+    stage = unique(re.findall(r"debug reserved => (_\d+);", discard.body), discard.name)
+    editor = unique(re.findall(r"debug editor => (_\d+);", discard.body), discard.name)
+    assert f"{stage} = move (_2.0: output::reservation::Reserved<std::path::PathBuf, tempfile::TempDir>);" in discard.blocks["bb0"][1]
+    assert f"{editor} = move (_2.1: C);" in discard.blocks["bb0"][1]
+    resume, reply = discard.retirement("bb0", stage, "close_stage")
+    _, (*statements, call) = discard.blocks[resume]
+    dropped = re.search(r"std::mem::drop::<C>\((?:copy|move) (_\d+)\)", call)[1]
+    assert dropped == editor or f"{dropped} = move {editor};" in statements, (discard.name, call)
+    if reply != "_0":
+        assert f"_0 = move {reply};" in discard.blocks[re.search(RETURN, call)[1]][1]
+
+    close = Body(mir, r"^close_stage\(_1: TempDir\)")
+    assert close.call(r"_0 = TempDir::close\((?:copy|move) _1\)") == "bb0", close.name
+    retire = Body(mir, r"^output::.*::retire\(_1: &mut OutputCompletion, _2: TempDir\)")
+    assert retire.call(r"_0 = close_stage\((?:copy|move) _2\)") == "bb0", retire.name
 
     for signature, call, drops in (
         (r"^direct::edit\(", r"\bOutput<P, H, C, E>>::update\(", ("file",)),
@@ -373,7 +402,7 @@ def check(path, abort):
         (r"^edit_checked\(_1: &mut I,", r"\bEditing<H, E, C, R>>::invoke\(", ()),
         (r"::invoke\(_1: &mut FileInspection,", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"::edit_checked::\{closure#0\}\(", r"\bFnOnce<.*>>::call_once\(", ()),
-        (r"::publish\(_1: PendingOutput,", r"= publish::<PathBuf, std::fs::File,", ("_1",)),
+        (r"::publish\(_1: PendingOutput,", r"= publish::<PathBuf, std::fs::File,", ("pending",)),
         (r"^reservation::produce\(", r"= publish::<<A as Reservation>::Path, H,", ("reserved",)),
         (r"^output::produce\(", r"\breservation::produce::<Filesystem, Filesystem, .*std::fs::File>\(", ()),
         (r"::publish_output\(_1: &Tool,", r"\boutput::produce::<", ()),

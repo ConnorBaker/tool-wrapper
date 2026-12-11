@@ -197,15 +197,24 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
 
     #[cfg(feature = "publish")]
     {
-        use crate::output::{PublicationOperation, PublishError, PublishOutcome, UnpublishedCause};
+        use crate::output::{
+            PublicationOperation, PublishError, PublishOutcome, StagingCleanup, UnpublishedCause,
+        };
+        let invalid = tool.publish_output(
+            &directory.path().join("output/"),
+            |_| panic!("built a producer for an invalid destination"),
+            |_| panic!("published an invalid destination"),
+        );
+        assert!(matches!(invalid.cleanup, StagingCleanup::NoOwner));
         let missing = tool.publish_output(
             &output,
             |_| Ok(Command::new(directory.path().join("missing-producer"))),
             |_| panic!("published after exec failed"),
         );
         assert!(
-            matches!(missing, Ok(PublishOutcome::ProducerReturned(RunReport { outcome: RunOutcome::LaunchFailed(e), .. })) if e.raw_os_error() == Some(libc::ENOENT))
+            matches!(missing.outcome, Ok(PublishOutcome::ProducerReturned(RunReport { outcome: RunOutcome::LaunchFailed(e), .. })) if e.raw_os_error() == Some(libc::ENOENT))
         );
+        assert!(matches!(missing.cleanup, StagingCleanup::Attempted(Ok(()))));
 
         let error = tool
             .publish_output(
@@ -216,10 +225,41 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
                 },
                 |_| panic!("published after command preparation failed"),
             )
+            .outcome
             .unwrap_err();
         assert!(
             matches!(error, PublishError::NotPublished(UnpublishedCause::Io(PublicationOperation::BuildProducerCommand, e)) if e.raw_os_error() == Some(libc::ECANCELED))
         );
+
+        if !rustix::process::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt;
+            let mut abandoned = None;
+            let report = tool.publish_output(
+                &output,
+                |staged| {
+                    fs::write(staged, b"unremoved")?;
+                    let parent = staged.parent().unwrap();
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o500))?;
+                    abandoned = Some(staged.to_owned());
+                    Err(io::Error::from_raw_os_error(libc::ECANCELED))
+                },
+                |_| panic!("published after command preparation failed"),
+            );
+            let abandoned = abandoned.expect("builder made the staging directory read-only");
+            let parent = abandoned.parent().unwrap();
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            assert_eq!(fs::read(&abandoned)?, b"unremoved");
+            assert!(matches!(
+                report.cleanup,
+                StagingCleanup::Attempted(Err(e)) if e.kind() == io::ErrorKind::PermissionDenied
+            ));
+            assert!(matches!(
+                report.outcome,
+                Err(PublishError::NotPublished(UnpublishedCause::Io(PublicationOperation::BuildProducerCommand, e)))
+                    if e.raw_os_error() == Some(libc::ECANCELED)
+            ));
+            fs::remove_dir_all(parent)?;
+        }
 
         use std::cell::{Cell, RefCell};
 
@@ -259,6 +299,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
                         panic!("edited a failed producer");
                     },
                 )
+                .outcome
                 .map_err(io::Error::other)?;
             assert!(
                 matches!(outcome, PublishOutcome::ProducerReturned(RunReport { outcome: RunOutcome::Exited(s), .. }) if s.into_exit_status().code() == code && s.into_exit_status().signal() == signal)
@@ -272,6 +313,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
                 |staged| Ok(sh("printf unpublished > \"$1\"; exit 127", staged)),
                 |_| panic!("published after a failed producer"),
             )
+            .outcome
             .map_err(io::Error::other)?;
         assert!(
             matches!(code, PublishOutcome::ProducerReturned(RunReport { outcome: RunOutcome::Exited(s), .. }) if s.into_exit_status().code() == Some(127))
@@ -285,6 +327,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
                 |staged| Ok(sh("printf published > \"$1\"", staged)),
                 |file| file.write(0, b"P"),
             )
+            .outcome
             .map_err(io::Error::other)?;
         assert!(matches!(code, PublishOutcome::PublishedDurably));
         assert_eq!(fs::read(&output)?, b"Published");

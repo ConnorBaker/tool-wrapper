@@ -47,10 +47,22 @@ runCommand "native-publication-reservation" { } ''
   take '500,502p' src/dir/mod.rs | sed 's/remove_dir_all(self.path())/io.remove_dir_all(self.path())/' > "$out/owner-drop.rs"
   {
     echo '{'
-    sed '1d;$d;s/let _ = io.remove_dir_all(self.path());/let (io,report) = remove_staged(io,target,self.path()); return (io,verus_exec_expr!(Ghost(Some(report@))));/' "$out/owner-drop.rs"
+    sed '1d;$d;s/let _ = io.remove_dir_all(self.path());/let (io,_,report) = remove_staged(io,target,self.path()); return (io,verus_exec_expr!(Ghost(Some(report@))));/' "$out/owner-drop.rs"
     echo '    (io,verus_exec_expr!(Ghost(None)))'
     echo '}'
   } > "$out/owner-drop-native.rs"
+  # A normal close invokes the same walk once, then disarms destruction. In
+  # the projection preserve the error's kind source and its retained path.
+  grep -Fxq '        self.path = PathBuf::new().into_boxed_path();' src/dir/mod.rs
+  grep -Fxq '        mem::forget(self);' src/dir/mod.rs
+  grep -Fxq '                e.kind(),' src/error.rs
+  grep -Fxq '                    path: path().into(),' src/error.rs
+  grep -Fxq '                    err: e,' src/error.rs
+  take '471p;480p' src/dir/mod.rs | sed \
+    -e 's/let result = remove_dir_all(self.path()).with_err_path(|| self.path());/let (io,raw,receipt) = remove_staged(io,target,self.path());/' \
+    -e 's/^        result$/        let result = match raw { Ok(()) => Ok(()), Err(errno) => Err(crate::native_artifact::Error::StagingRemoval { errno, path:verus_exec_expr!(Ghost(self.path@)) }) };\n        (io,result,receipt)/' \
+    > "$out/owner-close.rs"
+  grep -Fq '(io,result,receipt)' "$out/owner-close.rs"
 
   # Keep the builder's fields and assignments. The shipping call uses an empty
   # suffix, the default random length and automatic cleanup.

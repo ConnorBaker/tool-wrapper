@@ -23,10 +23,12 @@ proof_trait! {
     pub(crate) trait Resources<Callback> {
         spec {
             spec fn state(&self) -> CompletionState<Callback,Self::Error>;
+            spec fn discarded(callback:Callback, result:Self::Discarded) -> bool;
         }
 
         type Scratch;
         type Error;
+        type Discarded;
 
         fn release_scratch(&mut self, scratch: Self::Scratch) -> (_result: ()) {
             requires old(self).state() is Pending || old(self).state() is CallbackDroppedOnError,
@@ -36,11 +38,11 @@ proof_trait! {
             },
         }
 
-        fn discard(&mut self, callback: Callback) -> (_result: ()) {
+        fn discard(&mut self, callback: Callback) -> (result: Self::Discarded) {
             requires old(self).state() is Pending || old(self).state() is ScratchReleased,
             ensures final(self).state() == if old(self).state() is Pending {
                 CompletionState::CallbackDroppedOnError(callback)
-            } else { CompletionState::Discarded(callback) },
+            } else { CompletionState::Discarded(callback) }, Self::discarded(callback,result),
         }
     }
 }

@@ -56,7 +56,9 @@ fn rejects_destinations_spelled_as_directories() -> TestResult {
     let valid = directory.path().join("out...");
     let pending = PendingOutput::new(&valid)?;
     fs::write(pending.path(), b"produced")?;
-    pending.publish(|_| Ok(()))?;
+    let report = pending.publish(|_| Ok(()));
+    assert!(matches!(report.cleanup, StagingCleanup::Attempted(Ok(()))));
+    report.outcome?;
     assert_eq!(fs::read(valid)?, b"produced");
     Ok(())
 }
@@ -192,30 +194,33 @@ fn preserves_previous_output_on_edit_error() -> TestResult {
     let staged = pending.path().to_owned();
     assert_eq!(staged.file_name(), destination.file_name());
     fs::write(&staged, b"new")?;
-    let error = pending.publish(|output| {
+    let report = pending.publish(|output| {
         output.write(0, b"bad")?;
         output.rewrite(|_| Err(io::Error::other("edit failed")))
     });
     assert!(
-        matches!(error, Err(PublishError::NotPublished(UnpublishedCause::Io(PublicationOperation::EditArtifact, e))) if e.to_string() == "edit failed")
+        matches!(report.outcome, Err(PublishError::NotPublished(UnpublishedCause::Io(PublicationOperation::EditArtifact, e))) if e.to_string() == "edit failed")
     );
+    assert!(matches!(report.cleanup, StagingCleanup::Attempted(Ok(()))));
     assert_eq!(fs::read(&destination)?, b"old");
     assert!(!staged.exists());
 
     let pending = PendingOutput::new(&destination)?;
     fs::write(pending.path(), b"new")?;
-    pending.publish(|output| {
-        output.rewrite(|bytes| {
-            assert_eq!(bytes, b"new");
-            Ok(Some(b"longer".to_vec()))
-        })?;
-        assert_eq!(output.size(), 6);
-        assert_eq!(output.read(0, 6)?, b"longer");
-        output.rewrite(|_| Ok(Some(b"ok".to_vec())))?;
-        assert_eq!(output.size(), 2);
-        assert!(output.read(0, 3).is_err());
-        Ok(())
-    })?;
+    pending
+        .publish(|output| {
+            output.rewrite(|bytes| {
+                assert_eq!(bytes, b"new");
+                Ok(Some(b"longer".to_vec()))
+            })?;
+            assert_eq!(output.size(), 6);
+            assert_eq!(output.read(0, 6)?, b"longer");
+            output.rewrite(|_| Ok(Some(b"ok".to_vec())))?;
+            assert_eq!(output.size(), 2);
+            assert!(output.read(0, 3).is_err());
+            Ok(())
+        })
+        .outcome?;
     assert_eq!(fs::read(&destination)?, b"ok");
     Ok(())
 }
@@ -231,6 +236,7 @@ fn refuses_symlinks_and_hardlinked_outputs() -> TestResult {
     assert!(
         pending
             .publish(|_| panic!("edited an existing inode"))
+            .outcome
             .is_err()
     );
     assert_eq!(fs::read(&destination)?, b"old");
@@ -238,7 +244,12 @@ fn refuses_symlinks_and_hardlinked_outputs() -> TestResult {
 
     let pending = PendingOutput::new(&destination)?;
     symlink(&destination, pending.path())?;
-    assert!(pending.publish(|_| panic!("followed a symlink")).is_err());
+    assert!(
+        pending
+            .publish(|_| panic!("followed a symlink"))
+            .outcome
+            .is_err()
+    );
     assert_eq!(fs::read(&destination)?, b"old");
 
     let alias = directory.path().join("alias.a");
@@ -263,6 +274,7 @@ fn refuses_a_staged_path_replaced_during_edit() -> TestResult {
             assert_eq!(output.read(0, 5)?, b"first");
             Ok(())
         })
+        .outcome
         .unwrap_err();
     assert!(matches!(
         error,
@@ -287,6 +299,7 @@ fn rechecks_destination_after_edit_without_following_a_symlink() -> TestResult {
             symlink(&referent, &destination)?;
             Ok(())
         })
+        .outcome
         .unwrap_err();
 
     assert!(matches!(
@@ -307,7 +320,7 @@ fn rename_replaces_only_the_destination_link() -> TestResult {
     fs::hard_link(&destination, &hard_link)?;
     let pending = PendingOutput::new(&destination)?;
     fs::write(pending.path(), b"produced")?;
-    pending.publish(|_| Ok(()))?;
+    pending.publish(|_| Ok(())).outcome?;
     assert_eq!(fs::read(&destination)?, b"produced");
     assert_eq!(fs::read(&hard_link)?, b"previous");
     Ok(())
@@ -331,7 +344,7 @@ fn competing_publications_honor_the_destination_seen_at_reservation() -> TestRes
         let barrier = std::sync::Barrier::new(2);
         let publish = |pending: PendingOutput| {
             barrier.wait();
-            pending.publish(|_| Ok(()))
+            pending.publish(|_| Ok(())).outcome
         };
         let (a, b) = std::thread::scope(|threads| {
             let other = threads.spawn(|| publish(a));
@@ -387,7 +400,7 @@ fn reservation_preserves_relative_symlink_parent_coordinates() -> TestResult {
     );
 
     fs::write(pending.path(), b"produced")?;
-    pending.publish(|_| Ok(()))?;
+    pending.publish(|_| Ok(())).outcome?;
     assert_eq!(fs::read(parent.join("artifact"))?, b"produced");
     assert!(!root.path().join("artifact").try_exists()?);
     Ok(())

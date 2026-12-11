@@ -1,8 +1,8 @@
 //! Preflight a destination, then retain the private directory that will hold its staged basename.
 
 use super::publication::{
-    self, Lookup, PublicationError, PublicationOperation::*, PublicationPath, PublishOutcome,
-    RenameMode, UnpublishedCause,
+    self, Lookup, PublicationError, PublicationOperation::*, PublicationPath, PublicationReport,
+    PublishOutcome, RenameMode, StagingCleanup, UnpublishedCause,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::process::{completion, producer};
@@ -22,6 +22,20 @@ pub(super) struct Reserved<P, D> {
     pub staged: P,
     pub mode: RenameMode,
     pub _directory: D,
+}
+
+proof_trait! {
+    pub(super) trait Retire<P,D,C,E>: completion::Resources<(Reserved<P,D>,C),Error=E,Discarded=Result<(),E>> {
+        spec {
+            spec fn closed(directory:D, result:Result<(),E>) -> bool;
+            proof fn discarded_stage(capture:(Reserved<P,D>,C), result:Result<(),E>)
+                requires Self::discarded(capture,result),
+                ensures Self::closed(capture.0._directory,result);
+        }
+        fn retire(&mut self, directory:D) -> (result:Result<(),E>) {
+            ensures final(self).state() == old(self).state(), Self::closed(directory,result),
+        }
+    }
 }
 
 // The two directory prefixes are "..tool-wrapper-" and its suffix ".tool-wrapper-".
@@ -225,6 +239,15 @@ pub(super) fn reserve<R: Reservation>(
 }
 
 verus! {
+    pub(super) open spec fn reports_cleanup<P,D,C,E,G:Retire<P,D,C,E>>(
+        target:ReservationResult<P,D,E>, cleanup:StagingCleanup<E>,
+    ) -> bool {
+        match target {
+            Err(_) => cleanup is NoOwner,
+            Ok(reserved) => cleanup matches StagingCleanup::Attempted(reply) && G::closed(reserved._directory,reply),
+        }
+    }
+
     pub(super) open spec fn performed<P:PublicationPath,D,Cmd,S,C,H,E,B:producer::Builder<P,Command=Cmd,Error=E>>(
         target: ReservationResult<P,D,E>, build: B, scratch: S, editor: C,
         run: Option<(Cmd,S,producer::RunResult<E>)>, state: completion::CompletionState<(Reserved<P,D>,C),E>,
@@ -289,7 +312,8 @@ verus! {
     ensures exists|target: ReservationResult<A::Path, A::Directory, A::Error>|
         finished::<A>(final(reservation).events(), input@, target) &&
         #[trigger] performed(target,build,scratch,editor,final(runner).run(),final(resources).state(),
-            final(fs).events(),r),
+            final(fs).events(),r.outcome) &&
+        reports_cleanup::<A::Path,A::Directory,Editor,A::Error,G>(target,r.cleanup),
         publication::owner_operands(final(fs).events()),
         final(fs).events().len() > 0 ==> final(fs).retired(),
         final(fs).events().len() > 0 ==> (final(runner).run() matches Some((_,_,report)) && report.result() == Ok(Outcome::Exited(WaitStatus(0)))),
@@ -303,27 +327,27 @@ pub(super) fn produce<A, P, R, G, B, Editor, H>(
     build: B,
     scratch: R::Scratch,
     editor: Editor,
-) -> Result<PublishOutcome<producer::RunResult<A::Error>>, PublicationError<A::Error>>
+) -> PublicationReport<PublishOutcome<producer::RunResult<A::Error>>, A::Error>
 where
     A: Reservation,
     P: publication::Publication<A::Path, H, Editor, A::Error>,
     R: producer::Runner<Error = A::Error>,
-    G: completion::Resources<
-            (Reserved<A::Path, A::Directory>, Editor),
-            Scratch = R::Scratch,
-            Error = A::Error,
-        >,
+    G: Retire<A::Path, A::Directory, Editor, A::Error, Scratch = R::Scratch>,
     B: producer::Builder<A::Path, Command = R::Command, Error = A::Error>,
 {
     let target = reserve(reservation, input);
-    let result = match target {
-        Err(e) => Err(e),
+    let (outcome, cleanup) = match target {
+        Err(e) => (Err(e), StagingCleanup::NoOwner),
         Ok(reserved) => match build.command(&reserved.staged) {
-            Err(e) => Err(PublicationError::NotPublished(UnpublishedCause::Io(
-                BuildProducerCommand,
-                e,
-            ))),
+            Err(e) => (
+                Err(PublicationError::NotPublished(UnpublishedCause::Io(
+                    BuildProducerCommand,
+                    e,
+                ))),
+                StagingCleanup::Attempted(resources.retire(reserved._directory)),
+            ),
             Ok(command) => {
+                proof_decl! { let ghost captured = (reserved,editor); }
                 match producer::gate(
                     runner,
                     resources,
@@ -332,7 +356,13 @@ where
                     (reserved, editor),
                     false,
                 ) {
-                    Err(report) => Ok(PublishOutcome::ProducerReturned(report)),
+                    Err((report, reply)) => {
+                        proof! { G::discarded_stage(captured,reply); }
+                        (
+                            Ok(PublishOutcome::ProducerReturned(report)),
+                            StagingCleanup::Attempted(reply),
+                        )
+                    }
                     Ok((reserved, editor)) => {
                         let published = publication::publish(
                             fs,
@@ -341,17 +371,21 @@ where
                             reserved.mode,
                             editor,
                         );
-                        match published {
+                        let cleanup =
+                            StagingCleanup::Attempted(resources.retire(reserved._directory));
+                        let outcome = match published {
                             Ok(()) => Ok(PublishOutcome::PublishedDurably),
                             Err(e) => Err(e),
-                        }
+                        };
+                        (outcome, cleanup)
                     }
                 }
             }
         },
     };
     proof! {
-        assert(performed(target,build,scratch,editor,runner.run(),resources.state(),fs.events(),result));
+        assert(performed(target,build,scratch,editor,runner.run(),resources.state(),fs.events(),outcome));
+        assert(reports_cleanup::<A::Path,A::Directory,Editor,A::Error,G>(target,cleanup));
     }
-    result
+    PublicationReport { outcome, cleanup }
 }

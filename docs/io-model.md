@@ -868,20 +868,25 @@ The public pending value owns the same temporary directory returned by
 reservation. Its borrowed path denotes the child obtained by appending
 the destination basename to that directory. Reading the path does not
 transfer ownership. Consuming the value keeps the directory live through
-the last publication observation. Dropping an unused value or returning
-from a consuming operation invokes cleanup of that same directory. For the
+the last publication observation. A returning operation reports its
+publication result and the separate result of closing that same directory.
+A failure before reservation reports that no directory owner was obtained.
+Dropping an unused value or unwinding invokes best-effort cleanup. For the
 producer entry, the directory stays owned during command construction and
 supervision. It is released on rejected construction or supervision and
-after a publication attempt. On producer rejection, the callback's tuple
-drops that staging owner before dropping the uncalled editor. The caller's
-editor destructor can observe the result of the attempted removal and make
-its own changes after it. A cleanup failure can leave the directory or
-some of its contents. The destructor's reply does not change the report.
+after a publication attempt. On producer rejection, closing the retained
+staging owner precedes dropping the uncalled editor. The caller's editor
+destructor can observe the filesystem after the attempted removal and make
+its own changes. A cleanup failure can leave the directory or
+some of its contents. The cleanup report preserves the dependency's
+error and leaves the publication status and primary cause intact. The
+publication example writes cleanup errors to stderr and takes its exit
+or signal behavior from the primary outcome.
 For `PendingOutput` and `Tool::publish_output`, attributing the removals
 to the original private reservation requires its pathname to keep identifying
 that directory until cleanup. The retained `TempDir` owns the pathname and
 resolves it at removal. Pinned Rust first asks for status without following
-the final link. A status error returns its original errno to the destructor
+the final link. A status error returns its original errno to the removal caller
 with no removal attempted. If status reports a symlink, Rust issues unlink
 on the original spelling. With a stable binding through unlink, only the
 link can be removed. The target and a former reservation moved elsewhere
