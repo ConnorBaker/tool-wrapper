@@ -61,6 +61,30 @@ def expect(pipe, marker):
     assert received == marker, (received, marker)
 
 
+def watched_mask(probe):
+    # Keep one receipt observable even if the child is already waitable.
+    run = subprocess.run(
+        ["strace", "--kill-on-exit", "-qq", "-X", "raw", "-e",
+         "trace=getpid,rt_sigprocmask,rt_sigtimedwait,wait4",
+         "-e", "inject=wait4:retval=0:when=1",
+         probe, "supervise-child", sys.executable, "-IS", "-c",
+         "import os; print(os.getppid(), flush=True)"],
+        check=True, capture_output=True, text=True, timeout=TIMEOUT,
+    )
+    parent = int(run.stdout)
+    expected = "[1 2 3 10 12 15 17 18 20 21 22]"
+    trace = run.stderr.splitlines()
+    pid_queries = [i for i, call in enumerate(trace)
+                   if call.startswith("getpid() ") and call.endswith(f" = {parent}")]
+    block, = [i for i, call in enumerate(trace)
+              if call.startswith(f"rt_sigprocmask(0, {expected}, ")
+              and call.endswith(", 8) = 0")]
+    receive, = [i for i, call in enumerate(trace)
+                if call.startswith(f"rt_sigtimedwait({expected}, ")
+                and ", NULL, 8) = 17" in call]
+    assert pid_queries and pid_queries[0] < block < receive, trace
+
+
 def interrupted_wait(probe):
     # Trace the supervisor only. The executed vendor reports its own PID.
     run = subprocess.run(
@@ -438,6 +462,7 @@ if __name__ == "__main__":
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
     cleanup_report(sys.argv[1])
     closed_stdio_spawn(sys.argv[1])
+    watched_mask(sys.argv[1])
     interrupted_wait(sys.argv[1])
     pipe_admission(sys.argv[1])
     restoration(sys.argv[1])

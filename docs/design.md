@@ -93,6 +93,16 @@ the observed prefix without a normal exit receipt. A successful exec goes
 directly to the vendor image. Its later termination belongs to that image.
 [Normal termination proof](../proof/static_exit.rs) · [Linux exit group](https://man7.org/linux/man-pages/man2/exit_group.2.html)
 
+A mapped working directory applies the prefix map to the exact bytes of the
+observed current directory. It returns the absolute nominated path if the
+followed metadata lookup of `.` and then the nominee report the same
+device and inode. A failed cwd observation, absent or nonabsolute nominee,
+or either lookup failure yields `None`. A stable cwd and namespace make
+the two observations evidence of a directory alias. `same_file` compares
+these same two fields from existing metadata snapshots. `special_file`
+follows symlinks and returns true exactly when a successful lookup describes
+a nonregular entry. [Public file helpers](../proof/public_files.rs)
+
 A scratch lease names a directory entry. Trailing separators on that entry
 are redundant and are removed before anchoring. The last component must be
 an ordinary name. Empty paths, the root spelling, `.` and `..` as the final

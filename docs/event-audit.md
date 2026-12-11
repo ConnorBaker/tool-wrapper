@@ -35,6 +35,14 @@ own lookup is outside the shim trace.
 
 ## Files and byte processing
 
+A successful cwd lookup with a failed first metadata lookup returns the
+same empty result as a failed cwd lookup. The first run samples `.` and
+the second performs no metadata request. The alias law preserves the
+request prefix and accepts only a nominee with both matching identity
+fields. Verus rejects sampling the nominee in place of `.`, comparing a
+metadata snapshot to itself, and classifying regular files as special.
+[Public file helpers](../proof/public_files.rs) · [Alias law](../src/path_prefix_map/remap.rs)
+
 | Observation | Consequence and evidence |
 | --- | --- |
 | Producer output open/stat/edit/sync, pathname lookups and rename | We checked two histories with Verus. After an editor succeeds and sync returns EIO, returning EIO immediately satisfies the publication contract. Adding a destination lookup and returning the same EIO fails it. The direct-edit and reservation paths similarly depend on the identity of the opened file, the callback operand and which later operations remain permitted. [Publication](../src/output/publication.rs) · [Reservation](../src/output/reservation.rs) · [Direct edit](../src/files/direct.rs) |

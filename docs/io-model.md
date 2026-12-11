@@ -975,6 +975,18 @@ signal and origin. Notification timing, coalescing and delivery remain kernel
 assumptions exercised by the native process fixtures.
 [Receipt harness](../proof/sigwaitinfo.rs) [C ABI model](../proof/sigwaitinfo.c)
 
+Supervision queries its live PID once before blocking signals. It sends the
+caller's command and borrowed lease to the launch driver with an unarmed
+restoration guard and the watched set. The set contains HUP, INT, QUIT,
+USR1, USR2, TERM, CHLD, CONT, TSTP, TTIN and TTOU. On both supported
+LP64 ABIs, the GNU and musl constructors write this membership into the
+first word. The Rust zeroed initialization supplies the unused words. A
+successful spawn copies the exact set used to begin launch into the child
+supervision state. Each receive reads that copy. The kernel supplies the
+live process identity and the receipt or error for each wait.
+[Entry and delivery refinement](../proof/native_delivery.rs)
+· [Linux fixture](../nix/tests/process_lifecycle.py)
+
 Verus interprets the four production `LinuxSignalIo` methods using the
 successful and failed libc calls. The observed call sequence determines the
 phase consumed by the existing setup and restoration drivers. A successful

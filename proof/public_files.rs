@@ -11,9 +11,16 @@ use crate::response_input::{
 };
 use crate::response_stage::{Kernel, LinuxDescriptors};
 use crate::{
+    file_identity::{FileIdentity, same_identity},
+    native_metadata::{Stat, file_identity, is_file, regular},
+    path_coordinates::WorkingDirectory,
+    remap::{self, mapped, mapped_directory},
+};
+use crate::{
     inputs, read_budget,
     staged::{self, OpenFile, Owners, Storage},
 };
+
 use std::sync::Arc;
 use vstd::prelude::*;
 
@@ -131,6 +138,80 @@ fn descriptor_file<U:Utf8,K:pwrite::Kernel>(file:&K) -> (path:Vec<u8>)
     ensures staged::names_slot(path@,file.slot()),
 {
     descriptor_path::<U>(file.descriptor())
+}
+
+type Bytes = Seq<u8>;
+type Rules = Seq<(Bytes,Bytes)>;
+type Sample<E> = (Bytes,Result<Stat,E>);
+
+pub(crate) trait Follow {
+    type Error;
+    spec fn samples(&self) -> Seq<Sample<Self::Error>>;
+
+    fn stat(&mut self, path: &[u8]) -> (reply: Result<Stat,Self::Error>)
+        ensures final(self).samples() == old(self).samples().push((path@,reply));
+}
+
+spec fn bytes(path: Option<Vec<u8>>) -> Option<Bytes> {
+    match path { Some(path) => Some(path@), None => None }
+}
+
+impl<S: Follow> remap::Directories for S {
+    type Status = Result<Stat,S::Error>;
+
+    closed spec fn samples(&self) -> Seq<Sample<S::Error>> { Follow::samples(self) }
+
+    closed spec fn identity_of(status: Self::Status) -> Option<FileIdentity> {
+        match status { Ok(s) => Some((s.dev,s.ino)), Err(_) => None }
+    }
+
+    fn identity(&mut self, path: &[u8]) -> (id: Option<FileIdentity>) {
+        include!(concat!(env!("PUBLIC_FILES"), "/identity.rs"))
+    }
+}
+
+struct PathPrefixMap(Vec<(Vec<u8>,Vec<u8>)>);
+
+fn working_directory<S: Follow>(paths: &PathPrefixMap, cwd: &[u8], status: &mut S)
+    -> (result: Option<Vec<u8>>)
+    ensures
+        old(status).samples().is_prefix_of(final(status).samples()),
+        mapped_directory(mapped(paths.0.deep_view(),cwd@),
+            remap::identities::<S>(final(status).samples().skip(old(status).samples().len() as int)),bytes(result)),
+{
+    include!(concat!(env!("PUBLIC_FILES"), "/directory.rs"))
+}
+
+fn mapped_working_directory<C: WorkingDirectory,S: Follow>(
+    paths: &PathPrefixMap, cwd_source: &mut C, status: &mut S,
+) -> (result: Option<Vec<u8>>)
+    ensures
+        final(cwd_source).observations().len() == old(cwd_source).observations().len() + 1,
+        final(cwd_source).observations().drop_last() == old(cwd_source).observations(),
+        old(status).samples().is_prefix_of(final(status).samples()),
+        match final(cwd_source).observations().last() {
+            Err(_) => final(status).samples() == old(status).samples() && result is None,
+            Ok(cwd) => crate::path_coordinates::clean_root(cwd) &&
+                mapped_directory(mapped(paths.0.deep_view(),cwd),
+                    remap::identities::<S>(final(status).samples().skip(old(status).samples().len() as int)),bytes(result)),
+        },
+{
+    include!(concat!(env!("PUBLIC_FILES"), "/mapped.rs"))
+}
+
+fn same_file(a: &Stat, b: &Stat) -> (same: bool)
+    ensures same == (a.dev == b.dev && a.ino == b.ino),
+{
+    include!(concat!(env!("PUBLIC_FILES"), "/same.rs"))
+}
+
+fn special_file<S: Follow>(path: &[u8], status: &mut S) -> (special: bool)
+    ensures final(status).samples().drop_last() == old(status).samples(),
+        final(status).samples().len() == old(status).samples().len() + 1,
+        final(status).samples().last().0 == path@,
+        special == match final(status).samples().last().1 { Ok(info) => !regular(&info), Err(_) => false },
+{
+    include!(concat!(env!("PUBLIC_FILES"), "/special.rs"))
 }
 
 }

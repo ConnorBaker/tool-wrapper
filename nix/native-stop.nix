@@ -16,8 +16,8 @@ runCommand "linux-native-stop" { } ''
         -e 's/let mut saved = std::mem::zeroed()/let mut saved = empty_action()/' \
         -e 's/std::mem::zeroed()/empty_mask()/' \
         -e 's/libc::SIG_DFL/0/' \
-        -e 's/libc::sigemptyset(\&raw mut /sigemptyset(\&mut /' \
-        -e 's/libc::sigaddset(\&raw mut /sigaddset(\&mut /' \
+        -e 's/libc::sigemptyset(\&raw mut /sigemptyset(Libc::Musl, \&mut /' \
+        -e 's/libc::sigaddset(\&raw mut /sigaddset(Libc::Musl, \&mut /' \
         -e 's/Self { signal, only }/only/' \
         -e 's/check_errno(libc::sigaction(/let raw = native.install(/' \
         -e 's/\&raw const action/\&action/; s/\&raw mut saved/\&mut saved/; s/))?;/); check_errno(native, raw)?;/' \

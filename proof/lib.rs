@@ -15,6 +15,9 @@ mod trace;
 mod public_values;
 
 #[verus_verify]
+mod native_metadata;
+
+#[verus_verify]
 mod command_runtime;
 #[verus_verify]
 mod library_entry;

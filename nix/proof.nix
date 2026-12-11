@@ -152,6 +152,9 @@ let
   };
   responseWalker = pkgs.callPackage ./response-walker.nix { };
   publicValues = pkgs.callPackage ./public-values.nix { };
+  publicFiles = pkgs.callPackage ./public-files.nix {
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   libraryEntry = pkgs.callPackage ./library-entry.nix { };
   reportCli = pkgs.callPackage ./report-cli.nix { };
   nativeInvocation = pkgs.callPackage ./native-invocation.nix {
@@ -183,7 +186,10 @@ let
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   nativeStop = pkgs.callPackage ./native-stop.nix { inherit muslSrc; };
-  nativeDelivery = pkgs.callPackage ./native-delivery.nix { inherit muslSrc vendor; };
+  nativeDelivery = pkgs.callPackage ./native-delivery.nix {
+    inherit muslSrc vendor;
+    gnuSrc = pkgs.glibc.src;
+  };
   muslSrc = pkgs.applyPatches { inherit (pkgs.pkgsStatic.musl) src patches; };
   muslStartup = pkgs.callPackage ./musl-startup.nix {
     inherit src muslSrc;
@@ -298,7 +304,7 @@ in
     LIBRARY_ENTRY=${libraryEntry} REPORT_CLI=${reportCli} STATIC_EXIT=${staticExit} NATIVE_DIAGNOSTIC=${nativeDiagnostic} PUBLIC_EXEC=${publicExec} \
       NATIVE_PIPES=${nativePipes} NATIVE_GROUP=${nativeGroup} NATIVE_SIGNALS=${nativeSignals} \
       NATIVE_ARCHIVE_METADATA=${archiveMetadata} OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} NATIVE_ARTIFACT_MUTATION=${nativeArtifactMutation} NATIVE_ARTIFACT_READ=${nativeArtifactRead} RUST_UNIX_FILE_EXT=${unixFileExt} NATIVE_STORE_SCAN=${nativeStoreScan} \
-      PUBLIC_VALUES=${publicValues} RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUST_PRE_EXEC=${preExec} RUSTIX_FORWARD=${nativeForward} RUSTIX_WAIT=${nativeWait} \
+      PUBLIC_FILES=${publicFiles} PUBLIC_VALUES=${publicValues} RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUST_PRE_EXEC=${preExec} RUSTIX_FORWARD=${nativeForward} RUSTIX_WAIT=${nativeWait} \
       NATIVE_STOP=${nativeStop} NATIVE_DELIVERY=${nativeDelivery} MUSL_STARTUP=${muslStartup} NATIVE_INVOCATION=${nativeInvocation} \
       RUST_SCRATCH=${scratchLease} RUST_RESPONSE_STREAM=${responseStream} RUST_RESPONSE_OPEN=${responseOpen} RUST_RESPONSE_STAGE=${responseStage} RUST_RESPONSE_WALKER=${responseWalker} NATIVE_RESERVATION=${nativeReservation} NATIVE_COMMIT=${nativeCommit} VERUS_USE_RUSTUP=0 \
       ${verus}/verus --cfg pinned_archive --cfg pinned_elf --cfg pinned_response --crate-type lib --edition 2024 --no-cheating proof/lib.rs

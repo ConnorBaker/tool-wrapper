@@ -1,6 +1,6 @@
 //! Returning job-control attempts preserve the selected signal and both reports.
 
-use crate::native_delivery::{Mask, sigaddset, sigemptyset};
+use crate::native_delivery::{Libc, Mask, sigaddset, sigemptyset};
 include!(concat!(env!("NATIVE_DELIVERY"), "/mask-operations.rs"));
 use crate::signals::{self, StopFailure, StopIo, StopPhase, UnrestoredStop};
 use vstd::prelude::*;
@@ -16,7 +16,7 @@ struct Action {
 }
 
 spec fn default_action(action: Action) -> bool {
-    action.sa_sigaction == 0 && action.sa_mask.numbers@ == Set::<i32>::empty() && action.other@ == 0
+    action.sa_sigaction == 0 && action.sa_mask.members() == ISet::<i32>::empty() && action.other@ == 0
 }
 
 spec fn catchable_stop(signal: i32) -> bool {
@@ -26,7 +26,7 @@ spec fn catchable_stop(signal: i32) -> bool {
 enum Attempt {
     Install(i32, Action),
     Raise(i32),
-    Mask(i32, Ghost<Set<i32>>, bool),
+    Mask(i32, Ghost<ISet<i32>>, bool),
     Restore(i32, Action, bool),
 }
 
@@ -49,7 +49,7 @@ spec fn attempted(before: Calls, after: Calls, call: Attempt, raw: i32) -> bool 
 trait Kernel {
     spec fn calls(&self) -> Calls;
     spec fn action(&self, signal: i32) -> Action;
-    spec fn blocked(&self) -> Set<i32>;
+    spec fn blocked(&self) -> ISet<i32>;
 
     fn install(&mut self, signal: i32, action: &Action, saved: &mut Action) -> (raw: i32)
         ensures attempted(old(self).calls(), final(self).calls(), Attempt::Install(signal,*action), raw),
@@ -68,12 +68,12 @@ trait Kernel {
             final(self).blocked() == old(self).blocked();
 
     fn mask(&mut self, signal: i32, how: i32, set: &Mask, old_is_null: bool) -> (raw: i32)
-        ensures attempted(old(self).calls(), final(self).calls(), Attempt::Mask(how,set.numbers,old_is_null), raw),
+        ensures attempted(old(self).calls(), final(self).calls(), Attempt::Mask(how,Ghost(set.members()),old_is_null), raw),
             final(self).action(signal) == old(self).action(signal),
             final(self).blocked() == if raw != 0 { old(self).blocked() }
-                else if how == 0 { old(self).blocked().union(set.numbers@) }
-                else if how == 1 { old(self).blocked().difference(set.numbers@) }
-                else { set.numbers@ };
+                else if how == 0 { old(self).blocked().union(set.members()) }
+                else if how == 1 { old(self).blocked().difference(set.members()) }
+                else { set.members() };
 
     fn errno(&mut self) -> (error: i32)
         requires old(self).calls().last().1 is Err,
@@ -91,11 +91,11 @@ struct Stop<K> {
 
 }
 
-#[verus_spec(r => ensures r.numbers@ == Set::<i32>::empty(),)]
+#[verus_spec(r => ensures r.members() == ISet::<i32>::empty(),)]
 fn empty_mask() -> Mask {
-    Mask {
-        numbers: verus_exec_expr!(Ghost(Set::empty())),
-    }
+    let mask = Mask { word: 0 };
+    proof! { mask.empty(); }
+    mask
 }
 
 #[verus_spec(r => ensures default_action(r),)]
@@ -109,7 +109,7 @@ fn empty_action() -> Action {
 
 #[verus_spec(r =>
     requires catchable_stop(signal),
-    ensures r.numbers@ =~= set![signal],
+    ensures r.members() =~= ISet::empty().insert(signal),
 )]
 fn only_signal(signal: i32) -> Mask {
     include!(concat!(env!("NATIVE_STOP"), "/new.rs"))
@@ -196,7 +196,7 @@ impl<K: Kernel> StopIo for Stop<K> {
         let only = &self.only;
         proof_decl! { let ghost before = native.calls(); }
         let result = include!(concat!(env!("NATIVE_STOP"), "/unblock.rs"));
-        proof! { assert(native.calls() == before.push((Attempt::Mask(1,only.numbers,true),result))); }
+        proof! { assert(native.calls() == before.push((Attempt::Mask(1,Ghost(only.members()),true),result))); }
         self.stage = Ghost(StopPhase::Unblocked(self.stage@->Raised_0,result));
         result
     }
@@ -207,7 +207,7 @@ impl<K: Kernel> StopIo for Stop<K> {
         let only = &self.only;
         proof_decl! { let ghost before = native.calls(); }
         let result = include!(concat!(env!("NATIVE_STOP"), "/reblock.rs"));
-        proof! { assert(native.calls() == before.push((Attempt::Mask(0,only.numbers,true),result))); }
+        proof! { assert(native.calls() == before.push((Attempt::Mask(0,Ghost(only.members()),true),result))); }
         self.stage = Ghost(match self.stage@ {
             StopPhase::Raised(saved,stopped) | StopPhase::Unblocked(saved,stopped) =>
                 StopPhase::Reblocked(saved,stopped,result),
@@ -311,7 +311,7 @@ proof fn report_law(stage: StopPhase<Action,i32>, driver: Result<(),StopFailure<
 
 #[verus_spec(io =>
     requires catchable_stop(signal),
-    ensures io.signal == signal, io.only.numbers@ =~= set![signal],
+    ensures io.signal == signal, io.only.members() =~= ISet::empty().insert(signal),
         io.phase() is Ready, io.native == native,
 )]
 fn new_stop<K: Kernel>(native: K, signal: i32) -> Stop<K> {

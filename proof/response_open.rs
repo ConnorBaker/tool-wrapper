@@ -1,6 +1,7 @@
 //! Refine the regular-file path and descriptor checks to native observations.
 
 use super::{File, Kernel};
+use crate::native_metadata::{Metadata, is_file, regular};
 use crate::read_budget::{self, FileEvent, ReadSource, ReadState, RegularFiles};
 use crate::transfers::libc::EINTR;
 use vstd::prelude::*;
@@ -12,22 +13,6 @@ mod flags {
     pub const NOCTTY: u32 = 0o400;
     pub const NONBLOCK: u32 = 0o4000;
     pub const CLOEXEC: u32 = 0o2000000;
-}
-
-pub(crate) trait Metadata {
-    spec fn mode(&self) -> u32;
-    fn file_mode(&self) -> (out: u32) ensures out == self.mode();
-}
-
-spec fn regular<M: Metadata>(meta: &M) -> bool {
-    (meta.mode() & 0xf000) == 0x8000
-}
-
-fn is_file<M: Metadata>(metadata: &M) -> (r: bool)
-    ensures r == regular(metadata),
-{
-    let mode = metadata.file_mode();
-    include!(concat!(env!("RUST_RESPONSE_OPEN"), "/is_file.rs"))
 }
 
 pub(crate) enum Native<M,E> {

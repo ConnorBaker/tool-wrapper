@@ -264,7 +264,8 @@ For the x86-64 position-independent image, the linked check identifies the
 unique relative relocation for each physical constructor slot. The composed
 entry derives that slot's address and value from the corresponding CRT
 write at the load bias, then runs the constructor loop on the resulting
-words in physical order. The capture target follows from the same relocation
+words in physical order. Reusing the first relocation for every slot fails
+the checked address equality. The capture target follows from the same relocation
 as the loaded slot. Mapping the image and applying those writes before the
 constructor loop rely on the checked CRT and loader frame.
 [Relocation writes](../proof/musl_startup.rs) · [Composed entry](../proof/exec_runtime.rs)
@@ -298,6 +299,14 @@ effects and nonreturning process prefixes remain environmental observations.
 Verus rejects swapping launcher options with callback arguments, discarding
 a resolved diagnostic label, and altering the successful status byte.
 [Library entry](../proof/library_entry.rs) · [Source binding](../nix/library-entry.nix)
+
+`RunReport::into_cli_status` separately checks the production projection of
+original setup and supervisor errors, the restoration error after exact zero,
+and the one launch diagnostic with the original failure and byte 127. A
+terminal result uses the same wait word for its status or signal protocol.
+Replacing it with zero fails Verus. The output primitive supplies Rust error
+formatting and the returned stderr write outcome.
+[CLI projection](../proof/report_cli.rs) · [Source binding](../nix/report-cli.nix)
 
 The standalone entry derives a single invocation plan before command
 construction. The pinned command and exec proofs consume that plan directly.
@@ -464,6 +473,24 @@ for observations allowed by those contracts. [Caller-visible outcomes](./wrapper
 | Preserve failures and release resources before propagation | Cleanup probes the owned child before any kill and preserves the first fatal error. Completion runs once after an exact zero child wait, successful signal restoration and scratch release. On child failure the unused callback drops before status propagation. | Verus checks cleanup against the pinned raw wait adapter. A traced stop admits termination during the probe and keeps the final wait open. Only the exact terminal word can produce `Reaped`. The blocking phase assumes finite returning interruptions and eventual waitability. A failed cleanup syscall can leave an outstanding child. A successful direct child can leave descendants holding a lease. Native fixtures check a traced stop, cleanup with a live sibling and forwarding to group members. [Native wait](../proof/native_wait.rs) [Cleanup](../src/process/reap.rs) [Process tests](../src/process/tests.rs) [Group tests](../nix/tests/process_lifecycle.py) |
 
 ### Lifecycle proof boundary
+
+The source-linked `Tool::run_command` entry calls the shared launch driver
+with the original command and borrowed lease, unarmed restoration guard,
+watched set, and the live PID returned by one architecture-specific Rustix
+`getpid` query. Verus checks the LP64 mask word produced by the pinned GNU
+and musl constructors from the production member table. A successful spawn
+copies that exact mask into its child object and each receive passes the
+copy to the libc receipt adapter. The aarch64 GNU fixture observes a single
+signal set at both the eight-byte kernel block and wait calls and compares
+the sampled PID with the vendor's parent PID. The proof retains contracts
+for the native launch operations, libc receipt and Linux process identity.
+Normal release clears the actual guard, leaving its destructor no saved
+state to restore. Destruction while armed consumes the saved state and
+attempts both restorations when the signal adapter is ready for that
+saved pair. The theorem covers returning restoration and assumes Rust
+invokes the destructor during unwinding.
+[Entry and delivery refinement](../proof/native_delivery.rs)
+· [Pinned branches](../nix/native-delivery.nix) · [Linux fixture](../nix/tests/process_lifecycle.py)
 
 The launch driver admits each operation from the preceding stage and uses the
 same saved signal state for the child hook and the parent guard. The session
@@ -1550,6 +1577,13 @@ minimum stack size.
     parse. A lookup in the joined map uses the second map’s result wherever it matches and
     otherwise uses the first map’s result. A mapped working directory must be absolute
     and both metadata lookups must identify the same device and inode.
+    Verus checks the public cwd failure, alias and nonregular-file branches.
+    The remap uses the original cwd bytes and makes no stat request after a
+    failed cwd read or a nonabsolute nomination. It samples `.` first and
+    samples the nominated alias only when that lookup succeeds. The same
+    native metadata fields supply scratch identity, response-file mode and
+    the public comparisons. Native getcwd, stat replies, and stable directory
+    bindings remain assumptions. [Public file helpers](../proof/public_files.rs)
     [Scanner](../src/nix_store/scan.rs)
     [Positioned reads](../src/nix_store/positioned.rs) [Store paths](../src/nix_store/lexical.rs)
     [Editors](../src/nix_store/blank.rs) [Parser](../src/path_prefix_map/parse.rs)

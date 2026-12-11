@@ -99,9 +99,41 @@ pub(super) fn remap(rules: &[(Vec<u8>, Vec<u8>)], path: &[u8]) -> Option<Vec<u8>
 #[cfg(any(feature = "wrapper", verus_keep_ghost))]
 proof_trait! {
     trait Directories {
-        spec { spec fn identity_at(&self, path: Seq<u8>) -> Option<crate::file_identity::FileIdentity>; }
-        fn identity(&self, path: &[u8]) -> (id: Option<crate::file_identity::FileIdentity>) {
-            ensures id == self.identity_at(path@),
+        spec {
+            type Status;
+            spec fn samples(&self) -> Seq<(Seq<u8>,Self::Status)>;
+            spec fn identity_of(status: Self::Status) -> Option<crate::file_identity::FileIdentity>;
+        }
+        fn identity(&mut self, path: &[u8]) -> (id: Option<crate::file_identity::FileIdentity>) {
+            ensures final(self).samples() ==
+                    old(self).samples().push((path@,final(self).samples().last().1)),
+                id == Self::identity_of(final(self).samples().last().1),
+        }
+    }
+}
+
+verus! {
+    pub(super) open spec fn identities<D: Directories>(samples: Seq<(Seq<u8>,D::Status)>)
+        -> Seq<(Seq<u8>,Option<crate::file_identity::FileIdentity>)>
+    {
+        samples.map_values(|sample: (Seq<u8>,D::Status)| (sample.0,D::identity_of(sample.1)))
+    }
+
+    pub(super) open spec fn mapped_directory(
+        candidate: Option<Seq<u8>>,
+        lookups: Seq<(Seq<u8>,Option<crate::file_identity::FileIdentity>)>,
+        returned: Option<Seq<u8>>,
+    ) -> bool {
+        match candidate {
+            Some(path) if path.len() > 0 && path[0] == b'/' => {
+                &&& lookups.len() > 0 && lookups[0].0 == (b".")@
+                &&& match lookups[0].1 {
+                    None => lookups.len() == 1 && returned is None,
+                    Some(actual) => lookups.len() == 2 && lookups[1].0 == path
+                        && returned == if lookups[1].1 == Some(actual) { Some(path) } else { None },
+                }
+            }
+            _ => lookups.len() == 0 && returned is None,
         }
     }
 }
@@ -109,16 +141,15 @@ proof_trait! {
 // Compare the observed directory identities before presenting a mapped alias.
 #[cfg(any(feature = "wrapper", verus_keep_ghost))]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures (match result {None => None, Some(path) => Some(path@)}) == match mapped(rules.deep_view(),cwd@) {
-        Some(path) if path.len() > 0 && path[0] == b'/' && dirs.identity_at((b".")@) is Some &&
-            dirs.identity_at((b".")@) == dirs.identity_at(path) => Some(path),
-        _ => None,
-    },
+    ensures old(dirs).samples().is_prefix_of(final(dirs).samples()),
+        mapped_directory(mapped(rules.deep_view(),cwd@),
+            identities::<D>(final(dirs).samples().skip(old(dirs).samples().len() as int)),
+            match result { None => None, Some(path) => Some(path@) }),
 ))]
 pub(super) fn working_directory<D: Directories>(
     rules: &[(Vec<u8>, Vec<u8>)],
     cwd: &[u8],
-    dirs: &D,
+    dirs: &mut D,
 ) -> Option<Vec<u8>> {
     let mapped = remap(rules, cwd)?;
     if mapped.first() != Some(&b'/') {
@@ -126,8 +157,22 @@ pub(super) fn working_directory<D: Directories>(
     }
     let dot: &[u8] = b".";
     proof! { assert(dot@ =~= (b".")@); }
-    let actual = dirs.identity(dot)?;
-    let alias = dirs.identity(&mapped)?;
+    proof_decl! { let ghost before = dirs.samples(); }
+    let actual = dirs.identity(dot);
+    proof! {
+        let last = dirs.samples().last();
+        assert(dirs.samples().skip(before.len() as int) =~= seq![last]);
+        assert(identities::<D>(seq![last]) =~= seq![(dot@,actual)]);
+    }
+    let actual = actual?;
+    proof_decl! { let ghost first = dirs.samples().last(); }
+    let alias = dirs.identity(&mapped);
+    proof! {
+        let last = dirs.samples().last();
+        assert(dirs.samples().skip(before.len() as int) =~= seq![first,last]);
+        assert(identities::<D>(seq![first,last]) =~= seq![(dot@,Some(actual)),(mapped@,alias)]);
+    }
+    let alias = alias?;
     if crate::file_identity::same_identity(actual, alias) {
         Some(mapped)
     } else {

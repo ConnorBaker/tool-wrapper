@@ -54,17 +54,19 @@ impl PathPrefixMap {
 }
 
 #[cfg(feature = "wrapper")]
-pub(crate) fn working_directory(paths: &PathPrefixMap, cwd: &[u8]) -> Option<Vec<u8>> {
-    struct Directories;
+struct Directories;
 
-    impl remap::Directories for Directories {
-        fn identity(&self, path: &[u8]) -> Option<crate::file_identity::FileIdentity> {
-            let info = std::fs::metadata(std::ffi::OsStr::from_bytes(path)).ok()?;
-            Some(crate::files::file_identity(&info))
-        }
+#[cfg(feature = "wrapper")]
+impl remap::Directories for Directories {
+    fn identity(&mut self, path: &[u8]) -> Option<crate::file_identity::FileIdentity> {
+        let info = std::fs::metadata(std::ffi::OsStr::from_bytes(path)).ok()?;
+        Some(crate::files::file_identity(&info))
     }
+}
 
-    remap::working_directory(&paths.0, cwd, &Directories)
+#[cfg(feature = "wrapper")]
+pub(crate) fn working_directory(paths: &PathPrefixMap, cwd: &[u8]) -> Option<Vec<u8>> {
+    remap::working_directory(&paths.0, cwd, &mut Directories)
 }
 
 #[cfg(all(test, feature = "wrapper"))]

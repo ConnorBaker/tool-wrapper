@@ -1,6 +1,7 @@
 //! Native scratch requests and their ordinary Linux replies.
 
 use super::*;
+pub(super) use crate::native_metadata::{Stat, file_identity};
 use crate::public_files::{Utf8, descriptor_path};
 use crate::{acquire, prepare};
 
@@ -35,7 +36,6 @@ verus! {
     {
         include!(concat!(env!("RUST_SCRATCH"),"/acquire_open.rs"))
     }
-    struct Stat {dev:u64, ino:u64, uid:u32, mode:u32, links:u64, size:u64}
     enum Location {
         Fd(u32),
         Path(Seq<u8>),
@@ -50,9 +50,6 @@ verus! {
             ensures final(self).sampled()==(Location::Path(path@),r);
         fn lstat_entry(&mut self,root:&[u8],name:&[u8])->(r:Result<Stat,i32>)
             ensures final(self).sampled()==(Location::Entry(root@,name@),r);
-    }
-    fn file_identity(info:&Stat)->(id:FileIdentity) ensures id==(info.dev,info.ino) {
-        include!(concat!(env!("RUST_SCRATCH"),"/identity.rs"))
     }
     fn metadata<K:Status,F:File>(io:&mut K, dir:&F)->(r:Result<acquire::Directory,i32>)
         ensures final(io).sampled().0==Location::Fd(dir.slot()), match (final(io).sampled().1,r) {
