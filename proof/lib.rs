@@ -20,6 +20,8 @@ mod public_values;
 
 #[verus_verify]
 mod native_metadata;
+#[verus_verify]
+mod native_path_status;
 mod native_mkdir;
 
 #[verus_verify]

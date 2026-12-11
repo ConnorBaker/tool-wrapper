@@ -311,6 +311,12 @@ let
     gnuSrc = pkgs.glibc.src;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
+  nativePathStatus = pkgs.callPackage ./native-path-status.nix {
+    inherit muslSrc;
+    gnuConfigureFlags = pkgs.glibc.configureFlags;
+    gnuSrc = pkgs.glibc.src;
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   nativeUnlink = pkgs.callPackage ./native-unlink.nix {
     inherit muslSrc vendor;
     gnuSrc = pkgs.glibc.src;
@@ -540,7 +546,7 @@ in
       NATIVE_PIPES=${nativePipes} NATIVE_GROUP=${nativeGroup} NATIVE_SIGNALS=${nativeSignals} \
       NATIVE_ARCHIVE_API=${archiveApi} \
       NATIVE_ARCHIVE_METADATA=${archiveMetadata} OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} NATIVE_ELF_EDITOR=${nativeElfEditor} NATIVE_ARTIFACT_MUTATION=${nativeArtifactMutation} NATIVE_ARTIFACT_READ=${nativeArtifactRead} RUST_UNIX_FILE_EXT=${unixFileExt} NATIVE_STORE_SCAN=${nativeStoreScan} \
-      NATIVE_ARC=${nativeArc} NATIVE_DIRSTREAM=${nativeDirstream} NATIVE_FDOPENDIR=${nativeFdopendir} PUBLIC_FILES=${publicFiles} PUBLIC_VALUES=${publicValues} RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUST_PRE_EXEC=${preExec} RUSTIX_FORWARD=${nativeForward} RUSTIX_WAIT=${nativeWait} NATIVE_CHILD=${nativeChild} NATIVE_PARENT=${nativeParent} \
+      NATIVE_ARC=${nativeArc} NATIVE_DIRSTREAM=${nativeDirstream} NATIVE_PATH_STATUS=${nativePathStatus} NATIVE_FDOPENDIR=${nativeFdopendir} PUBLIC_FILES=${publicFiles} PUBLIC_VALUES=${publicValues} RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUST_PRE_EXEC=${preExec} RUSTIX_FORWARD=${nativeForward} RUSTIX_WAIT=${nativeWait} NATIVE_CHILD=${nativeChild} NATIVE_PARENT=${nativeParent} \
       NATIVE_STOP=${nativeStop} NATIVE_DELIVERY=${nativeDelivery} MUSL_STARTUP=${muslStartup} NATIVE_INVOCATION=${nativeInvocation} \
       RUST_SCRATCH=${scratchLease} RUST_RESPONSE_STREAM=${responseStream} RUST_RESPONSE_OPEN=${responseOpen} RUST_RESPONSE_STAGE=${responseStage} RUST_RESPONSE_WALKER=${responseWalker} NATIVE_RESERVATION=${nativeReservation} NATIVE_COMMIT=${nativeCommit} PUBLIC_PUBLICATION=${publicPublication} VERUS_USE_RUSTUP=0 \
       PINNED_EXECVP=${execvp} \
