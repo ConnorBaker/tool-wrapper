@@ -39,7 +39,7 @@ runCommand "rust-linux-scratch-lease" { } ''
       -e 's/err.kind() == io::ErrorKind::WouldBlock/err == EWOULDBLOCK/'
     echo '}'
   } > "$out/flock.rs"
-  sed -n '220s/let _ = libc::close(self.fd.as_inner());/{ let _ = io.close(owner.slot); }/p' os/fd/owned.rs > "$out/close.rs"
+  sed -n '220s/let _ = libc::close(self.fd.as_inner());/{ let _ = io.close(slot); }/p' os/fd/owned.rs > "$out/close.rs"
 
   abi=${vendor}/linux-raw-sys-0.12.1/src/${stdenv.hostPlatform.parsed.cpu.name}
   for flag in O_RDONLY O_DIRECTORY O_NOFOLLOW O_CLOEXEC O_LARGEFILE LOCK_EX LOCK_NB; do
@@ -107,11 +107,12 @@ runCommand "rust-linux-scratch-lease" { } ''
   {
     echo '{'
     body '^    fn open[(]' '^    }$' | sed \
-      -e 's/DirBuilder::new().mode(\([^)]*\)).create(\&self.0)/maker.mkdir(path,\1)/' \
-      -e 's/open_directory(CWD, \&self.0)/open_directory(kernel, At::Cwd, path)/' \
+      -e 's/DirBuilder::new().mode(\([^)]*\)).create(\&self.0)/mkdir(\&mut self.1,\&self.0,\1,created)/' \
+      -e 's/open_directory(CWD, \&self.0)/open_directory(\&mut self.1, At::Cwd, \&self.0)/' \
       -e 's/e.kind() == io::ErrorKind::AlreadyExists/e == EEXIST/;s/e.kind() == io::ErrorKind::NotFound/e == ENOENT/'
     echo '}'
   } > "$out/acquire_open.rs"
+  body '^    fn discard[(]' '^    }$' | sed 's/drop(dir);/close_candidate(\&mut self.1, dir)/' > "$out/discard.rs"
   {
     echo '{'
     body '^    fn metadata[(]' '^    }$' | sed 's/dir.metadata()/io.fstat(dir)/;s/info.uid()/info.uid/;s/info.mode()/info.mode/'
@@ -249,7 +250,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   body '^    pub fn acquire_with_marker[(]' '^    }$' > "$TMPDIR/public"
   test "$(head -1 "$TMPDIR/public")" = '        let mut location = ScratchPath(path);'
   sed -n '/let result = /,/^        );/p' "$TMPDIR/public" | sed -e 's/let result = //' \
-    -e 's/\&mut location/location/;s/rustix::process::geteuid().as_raw()/uid.geteuid()/;s/marker.as_bytes()/marker/' \
+    -e 's/\&mut location/location/;s/rustix::process::geteuid().as_raw()/effective_uid(uid)/;s/marker.as_bytes()/marker/' \
     -e '/#\[cfg(verus_keep_ghost)\]/d' -e 's/\&mut vstd::prelude::verus_exec_expr!(vstd::prelude::Ghost(None))/receipt/' -e 's/);$/)/' > "$out/public_request.rs"
   sed -n '/match result/,$p' "$TMPDIR/public" | sed 's/location\.0/location.export()/g' > "$out/public_pack.rs"
   body '^    pub fn acquire[(]' '^    }$' | sed 's/Self::acquire_with_marker(path, "/Self::acquire_with_marker(location,uid,receipt,observed,b"/' > "$out/public_default.rs"
@@ -276,4 +277,19 @@ runCommand "rust-linux-scratch-lease" { } ''
   test "$(sed -n '38p' src/backend/linux_raw/ugid/syscalls.rs)" = '        Uid::from_raw(uid)'
   test "$(sed -n '33p' src/ugid.rs)" = '        Self(raw)'
   test "$(sed -n '47p' src/ugid.rs)" = '        self.0'
+  test "$(sed -n '962p' src/backend/linux_raw/conv.rs)" = '        decode_usize_infallible(raw)'
+  test "$(sed -n '257p' src/backend/linux_raw/io/errno.rs)" = '    raw.decode_usize()'
+  test "$(sed -n '117p' src/backend/linux_raw/reg.rs)" = '        self.raw as usize'
+  for item in 'aarch64 175' 'x86_64 107'; do
+    read -r arch code <<< "$item"
+    grep -Fxq "pub const __NR_geteuid: u32 = $code;" "${vendor}/linux-raw-sys-0.12.1/src/$arch/general.rs"
+  done
+  sed -n 's/^pub const __NR_geteuid: u32 = \([0-9]*\);$/\1u32/p' "$abi/general.rs" > "$out/geteuid_opcode.rs"
+  {
+    echo '{'
+    sed -n '37p' src/backend/linux_raw/ugid/syscalls.rs | sed \
+      's/ret_usize_infallible(syscall_readonly!(__NR_geteuid)) as c::uid_t/uid.raw_geteuid(include!(concat!(env!("RUST_SCRATCH"), "\/geteuid_opcode.rs"))) as u32/'
+    echo 'uid'
+    echo '}'
+  } > "$out/geteuid.rs"
 ''

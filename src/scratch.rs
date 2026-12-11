@@ -239,7 +239,11 @@ impl acquire::Acquire for ScratchPath {
         }
     }
 
-    fn metadata(&self, dir: &File) -> io::Result<acquire::Directory> {
+    fn discard(&mut self, dir: File) {
+        drop(dir);
+    }
+
+    fn metadata(&mut self, dir: &File) -> io::Result<acquire::Directory> {
         let info = dir.metadata()?;
         Ok(acquire::Directory {
             identity: file_identity(&info),
@@ -336,7 +340,10 @@ mod tests {
             fn open(&mut self) -> io::Result<Option<File>> {
                 self.0.open()
             }
-            fn metadata(&self, h: &File) -> io::Result<acquire::Directory> {
+            fn discard(&mut self, h: File) {
+                self.0.discard(h);
+            }
+            fn metadata(&mut self, h: &File) -> io::Result<acquire::Directory> {
                 self.0.metadata(h)
             }
             fn lock(&mut self, h: &File) -> io::Result<()> {

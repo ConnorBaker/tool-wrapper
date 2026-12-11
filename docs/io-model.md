@@ -549,7 +549,16 @@ also match `InvalidMarkerName`, `UnsafeDirectory`, `InvalidMarker` or
 `UnmarkedContents`.
 An operating-system error retains its original value and errno in `Io` and
 in the error's source chain. An error while clearing a valid marked directory
-can follow earlier successful removals. [Acquisition](../src/scratch/acquire.rs) [Public errors](../src/scratch.rs)
+can follow earlier successful removals. A directory opened during acquisition
+remains live through both status samples, the lock, the path identity check,
+and preparation if reached. A rejected or superseded candidate closes before
+the next attempt or the returning error. Success transfers that same live
+candidate to the returned lease. This assumes returning descriptor
+operations, finite rebinding retries, and an enumeration that reports every
+remaining entry despite removal of already visited entries. Exclusive flock
+coordinates cooperating users of the scratch directory. The traversal also
+requires directory entries to remain stable against other mutation.
+[Acquisition](../src/scratch/acquire.rs) [Public errors](../src/scratch.rs)
 
 A caller that owns the scratch directory can consume it with `release()`.
 `Removed` confirms recursive removal succeeded. `InUse` means the

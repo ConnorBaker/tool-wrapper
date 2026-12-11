@@ -256,6 +256,15 @@ verus! {
         final(io).closes()==old(io).closes().push(owner.slot),
 )]
 fn close_owned<K: Linux>(io: &mut K, owner: Owner) {
+    close_slot(io, owner.slot);
+}
+
+#[verus_spec(
+    requires old(io).table().contains_key(slot),
+    ensures final(io).table()==old(io).table().remove(slot),
+        final(io).closes()==old(io).closes().push(slot),
+)]
+fn close_slot<K: Linux>(io: &mut K, slot: u32) {
     include!(concat!(env!("RUST_SCRATCH"), "/close.rs"));
 }
 

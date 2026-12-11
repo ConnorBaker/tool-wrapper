@@ -78,14 +78,12 @@ pub(super) fn directory_entry(path: &[u8]) -> Option<&[u8]> {
 proof_trait! {
     trait Acquire: Sized {
         spec {
-            spec fn anchor_reply(&self) -> Result<(),ScratchFailure<Self::Error>>;
             spec fn anchored(&self) -> bool;
             spec fn spelling(&self) -> Seq<u8>;
-            spec fn anchor_path(&self) -> Seq<u8>;
             spec fn observed(&self, handle: Self::Handle) -> Directory;
-            spec fn status(&self, handle:Self::Handle) -> Result<Directory,Self::Error>;
-            spec fn lock_reply(&self, handle:Self::Handle) -> Result<(),Self::Error>;
+            spec fn admission(&self) -> Seq<Check<Self::Handle,Self::Error>>;
             spec fn locked(&self) -> Option<Self::Handle>;
+            spec fn candidate(&self) -> Option<Self::Handle>;
             spec fn binding(&self) -> Option<FileIdentity>;
             spec fn initial_contents(&self, h: Self::Handle) -> prepare::Contents;
             // Number of opens remaining until a stable binding or a terminal error.
@@ -96,23 +94,40 @@ proof_trait! {
         type Listing: Entries<Error = Self::Error>;
 
         fn anchor(&mut self) -> (r: Result<(),ScratchFailure<Self::Error>>) {
-            ensures r == old(self).anchor_reply(), r is Ok ==> final(self).anchored() && final(self).spelling()==old(self).anchor_path(),
-                r matches Err(e) ==> *final(self) == *old(self) && (e is InvalidDirectoryPath || e is Io),
+            requires !old(self).anchored(),
+            ensures final(self).anchored() == (r is Ok), final(self).candidate() == old(self).candidate(),
+                r matches Err(e) ==> final(self).spelling() == old(self).spelling() && (e is InvalidDirectoryPath || e is Io),
         }
 
         fn open(&mut self) -> (result: Result<Option<Self::Handle>, Self::Error>) {
-            requires old(self).anchored(),
+            requires old(self).anchored(), old(self).candidate() is None,
             ensures final(self).anchored(), final(self).spelling()==old(self).spelling(), final(self).locked() is None,
+                final(self).candidate() == match result { Ok(h) => h, Err(_) => None },
                 result is Ok ==> final(self).attempts() < old(self).attempts(),
         }
 
-        fn metadata(&self, h: &Self::Handle) -> (result: Result<Directory, Self::Error>) {
-            ensures result == self.status(*h), result matches Ok(d) ==> d == self.observed(*h),
+        fn discard(&mut self, h: Self::Handle) -> (r: ()) {
+            requires old(self).candidate() == Some(h),
+            ensures final(self).candidate() is None, final(self).locked() is None,
+                final(self).anchored() == old(self).anchored(), final(self).spelling() == old(self).spelling(),
+                final(self).attempts() == old(self).attempts(),
+                final(self).observed(h) == old(self).observed(h),
+        }
+
+        fn metadata(&mut self, h: &Self::Handle) -> (result: Result<Directory, Self::Error>) {
+            requires old(self).candidate() == Some(*h),
+            ensures final(self).admission()==old(self).admission().push(Check::Status(*h,result)),
+                result matches Ok(d) ==> d == final(self).observed(*h),
+                final(self).candidate() == old(self).candidate(), final(self).locked() == old(self).locked(),
+                final(self).anchored() == old(self).anchored(), final(self).spelling() == old(self).spelling(),
+                final(self).attempts() == old(self).attempts(),
         }
 
         fn lock(&mut self, h: &Self::Handle) -> (result: Result<(), Self::Error>) {
-            requires old(self).locked() is None,
-            ensures result == old(self).lock_reply(*h), final(self).anchored() == old(self).anchored(),
+            requires old(self).candidate()==Some(*h), old(self).locked() is None,
+            ensures final(self).admission()==old(self).admission().push(Check::Lock(*h,result)),
+                final(self).anchored() == old(self).anchored(),
+                final(self).candidate() == old(self).candidate(),
                 final(self).spelling()==old(self).spelling(),
                 result is Ok ==> final(self).locked() == Some(*h),
                 final(self).attempts() <= old(self).attempts(),
@@ -145,36 +160,63 @@ pub(super) fn private(directory: &Directory, owner: u32) -> bool {
 // An unsafe observation refuses the directory immediately. The blocking
 // call separates two independent status samples of the same handle.
 verus! {
-    spec fn admission<E>(before:Result<Directory,E>, lock:Result<(),E>, after:Result<Directory,E>, owner:u32)
-        -> Result<Directory,ScratchFailure<E>> {
-        match (before,lock,after) {
-            (Err(e),_,_) => Err(ScratchFailure::Io(e)),
-            (Ok(d),_,_) if !permitted(&d,owner) => Err(ScratchFailure::UnsafeDirectory),
-            (_,Err(e),_) | (_,Ok(()),Err(e)) => Err(ScratchFailure::Io(e)),
-            (_,_,Ok(d)) if !permitted(&d,owner) => Err(ScratchFailure::UnsafeDirectory),
-            (_,_,Ok(d)) => Ok(d),
+    pub(super) enum Check<H,E> { Status(H,Result<Directory,E>), Lock(H,Result<(),E>) }
+
+    spec fn admitted<H,E>(calls:Seq<Check<H,E>>, h:H, owner:u32, r:Result<Directory,ScratchFailure<E>>)->bool {
+        calls.len()>0 && match calls[0] {
+            Check::Status(first,before) if first==h => match before {
+                Err(e)=>calls.len()==1 && r==Err(ScratchFailure::Io(e)),
+                Ok(d) if !permitted(&d,owner)=>calls.len()==1 && r==Err(ScratchFailure::UnsafeDirectory),
+                Ok(_) => calls.len()>1 && match calls[1] {
+                    Check::Lock(locked,Err(e))=>locked==h && calls.len()==2 && r==Err(ScratchFailure::Io(e)),
+                    Check::Lock(locked,Ok(()))=>locked==h && calls.len()==3 && match calls[2] {
+                        Check::Status(second,after) if second==h => match after {
+                            Err(e)=>r==Err(ScratchFailure::Io(e)),
+                            Ok(d) if !permitted(&d,owner)=>r==Err(ScratchFailure::UnsafeDirectory),
+                            Ok(d)=>r==Ok(d),
+                        },
+                        _=>false,
+                    },
+                    _=>false,
+                },
+            },
+            _=>false,
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).anchored(), old(io).locked() is None,
-    ensures r == admission(old(io).status(*dir),old(io).lock_reply(*dir),final(io).status(*dir),owner),
+    requires old(io).anchored(), old(io).locked() is None, old(io).candidate()==Some(*dir),
+    ensures admitted(final(io).admission().skip(old(io).admission().len() as int),*dir,owner,r),
         final(io).anchored(), final(io).spelling()==old(io).spelling(), final(io).attempts() <= old(io).attempts(),
+        final(io).candidate() == old(io).candidate(),
         r matches Ok(d) ==> final(io).locked() == Some(*dir) && d == final(io).observed(*dir) && permitted(&d,owner),
         r == Err(ScratchFailure::UnsafeDirectory) ==> !permitted(&final(io).observed(*dir),owner),
-        !(old(io).status(*dir) matches Ok(d) && permitted(&d,owner)) ==> *final(io) == *old(io),
 ))]
 fn lock_private<A: Acquire>(
     io: &mut A,
     dir: &A::Handle,
     owner: u32,
 ) -> Result<Directory, ScratchFailure<A::Error>> {
-    if !private(&io.metadata(dir)?, owner) {
+    let before = io.metadata(dir);
+    proof! {
+        assert(io.admission().skip(old(io).admission().len() as int) =~= seq![Check::Status(*dir,before)]);
+    }
+    if !private(&before?, owner) {
         return Err(ScratchFailure::UnsafeDirectory);
     }
-    io.lock(dir)?;
-    let metadata = io.metadata(dir)?;
+    let locking = io.lock(dir);
+    proof! {
+        assert(io.admission().skip(old(io).admission().len() as int) =~=
+            seq![Check::Status(*dir,before),Check::Lock(*dir,locking)]);
+    }
+    locking?;
+    let after = io.metadata(dir);
+    proof! {
+        assert(io.admission().skip(old(io).admission().len() as int) =~=
+            seq![Check::Status(*dir,before),Check::Lock(*dir,locking),Check::Status(*dir,after)]);
+    }
+    let metadata = after?;
     if !private(&metadata, owner) {
         return Err(ScratchFailure::UnsafeDirectory);
     }
@@ -182,10 +224,9 @@ fn lock_private<A: Acquire>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(receipt)@ is None,
-    ensures final(io).spelling() == if prepare::component(marker@) && old(io).anchor_reply() is Ok {
-                old(io).anchor_path()
-            } else {old(io).spelling()},
+    requires old(receipt)@ is None, old(io).candidate() is None, !old(io).anchored(),
+    ensures final(io).candidate() == match result { Ok(h) => Some(h), Err(_) => None },
+        !final(io).anchored() ==> final(io).spelling()==old(io).spelling(),
         result matches Ok(h) ==> final(io).anchored() && final(io).locked() == Some(h) && prepare::component(marker@)
         && final(io).binding() == Some(final(io).observed(h).identity)
         && final(io).observed(h).uid == owner && final(io).observed(h).mode & 0o777 == 0o700
@@ -194,10 +235,9 @@ fn lock_private<A: Acquire>(
             match result { Ok(_) => p.result is Ok, Err(e) => p.result == Err(e) },
         (result == Err(ScratchFailure::InvalidMarkerName)) == !prepare::component(marker@),
         !prepare::component(marker@) ==> *final(io) == *old(io),
-        old(io).anchor_reply() matches Err(e) ==> prepare::component(marker@) ==>
-            result == Err(e) && *final(io) == *old(io) && final(receipt)@ is None,
-        result == Err(ScratchFailure::InvalidDirectoryPath) ==>
-            old(io).anchor_reply() == Err(ScratchFailure::InvalidDirectoryPath) && final(receipt)@ is None,
+        !final(io).anchored() ==> final(receipt)@ is None &&
+            (result matches Err(e) && (e is InvalidMarkerName || e is InvalidDirectoryPath || e is Io)),
+        result == Err(ScratchFailure::InvalidDirectoryPath) ==> !final(io).anchored(),
         result == Err(ScratchFailure::UnsafeDirectory) ==> exists|h:A::Handle| {
             let d = #[trigger] final(io).observed(h);
             d.uid != owner || d.mode & 0o777 != 0o700
@@ -216,25 +256,69 @@ pub(super) fn acquire<A: Acquire>(
         return Err(ScratchFailure::InvalidMarkerName);
     }
     io.anchor()?;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant old(io).anchor_reply() is Ok, io.anchored(), io.spelling()==old(io).anchor_path(), prepare::component(marker@), receipt@ is None, decreases io.attempts()))]
+    #[cfg(verus_keep_ghost)]
+    let anchored = verus_exec_expr!(Ghost(io.spelling()));
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant io.anchored(), io.spelling()==anchored@, prepare::component(marker@), receipt@ is None, io.candidate() is None, decreases io.attempts()))]
     loop {
         let Some(dir) = io.open()? else {
             continue;
         };
-        let metadata = lock_private(io, &dir, owner)?;
-        let Some(binding) = io.path_identity()? else {
-            continue;
-        };
-        if same_identity(metadata.identity, binding) {
-            let mut entries = io.entries(&dir, owner, marker)?;
-            let result = prepare::prepare(&mut entries, marker, owner);
-            proof! {
-                *receipt = Ghost(Some(Preparation {
-                    initial: io.initial_contents(dir), listing: entries@, result,
-                }));
+        match prepare_candidate(
+            io,
+            &dir,
+            owner,
+            marker,
+            #[cfg(verus_keep_ghost)]
+            receipt,
+        ) {
+            Ok(true) => return Ok(dir),
+            Ok(false) => io.discard(dir),
+            Err(error) => {
+                io.discard(dir);
+                return Err(error);
             }
-            result?;
-            return Ok(dir);
         }
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(io).anchored(), old(io).locked() is None, old(io).candidate() == Some(*dir),
+        prepare::component(marker@), old(receipt)@ is None,
+    ensures final(io).anchored(), final(io).spelling() == old(io).spelling(),
+        final(io).candidate() == Some(*dir), final(io).attempts() <= old(io).attempts(),
+        r == Ok(false) ==> final(receipt)@ is None,
+        r == Ok(true) ==> final(io).locked() == Some(*dir)
+            && final(io).binding() == Some(final(io).observed(*dir).identity)
+            && final(io).observed(*dir).uid == owner && final(io).observed(*dir).mode & 0o777 == 0o700
+            && (final(receipt)@ matches Some(p) && p.result is Ok && prepared(p, final(io).observed(*dir).identity, marker@)),
+        final(receipt)@ matches Some(p) ==> prepared(p, p.listing.context.directory, marker@) &&
+            match r { Ok(_) => p.result is Ok, Err(e) => p.result == Err(e) },
+        r == Err(ScratchFailure::UnsafeDirectory) ==> !permitted(&final(io).observed(*dir),owner),
+        r != Err(ScratchFailure::InvalidMarkerName) && r != Err(ScratchFailure::InvalidDirectoryPath),
+        r == Err(ScratchFailure::InvalidMarker) || r == Err(ScratchFailure::UnmarkedContents)
+            ==> final(receipt)@ is Some,
+))]
+fn prepare_candidate<A: Acquire>(
+    io: &mut A,
+    dir: &A::Handle,
+    owner: u32,
+    marker: &[u8],
+    #[cfg(verus_keep_ghost)] receipt: &mut Ghost<Option<Preparation<A::Error>>>,
+) -> Result<bool, ScratchFailure<A::Error>> {
+    let metadata = lock_private(io, dir, owner)?;
+    let Some(binding) = io.path_identity()? else {
+        return Ok(false);
+    };
+    if !same_identity(metadata.identity, binding) {
+        return Ok(false);
+    }
+    let mut entries = io.entries(dir, owner, marker)?;
+    let result = prepare::prepare(&mut entries, marker, owner);
+    proof! {
+        *receipt = Ghost(Some(Preparation {
+            initial: io.initial_contents(*dir), listing: entries@, result,
+        }));
+    }
+    result?;
+    Ok(true)
 }

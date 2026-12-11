@@ -8,33 +8,68 @@ use crate::{acquire, prepare};
 verus! {
     const ENOENT:i32 = include!(concat!(env!("RUST_SCRATCH"),"/ENOENT.rs"));
     const EEXIST:i32 = include!(concat!(env!("RUST_SCRATCH"),"/EEXIST.rs"));
-    trait MakeDirectory {
-        spec fn request(&self) -> (Seq<u8>,u32,Result<(),i32>);
+    use super::public::ScratchPath;
+
+    type Creation = (Seq<u8>,u32,Result<(),i32>);
+    pub(in crate::scratch_lease) trait MakeDirectory: Linux {
+        spec fn request(&self) -> Creation;
         fn mkdir(&mut self,path:&[u8],mode:u32)->(r:Result<(),i32>)
-            ensures final(self).request()==(path@,mode,r);
+            ensures final(self).request()==(path@,mode,r), final(self).table()==old(self).table(),
+                final(self).closes()==old(self).closes(), final(self).last_open()==old(self).last_open();
     }
 
-    // The first unsuccessful create (other than an existing entry) is
-    // terminal. A missing directory after creation restarts acquisition.
-    fn open<K:Linux,M:MakeDirectory>(kernel:&mut K,maker:&mut M,path:&[u8])->(r:Result<Option<K::File>,i32>)
-        ensures final(maker).request().0==path@, final(maker).request().1==0o700,
-            match final(maker).request().2 {
-                Err(e) if e!=EEXIST => r==Err(e) && *final(kernel)==*old(kernel),
-                _ => {
-                    let last=final(kernel).last_open();
-                    &&& last.base is None && last.path==path@ && last.mode==0
-                    &&& last.flags == (OFlags::RDONLY|OFlags::DIRECTORY|OFlags::NOFOLLOW|OFlags::CLOEXEC|OFlags::LARGEFILE)
-                    &&& match (last.answer,r) {
-                        (Ok((slot,ofd,inode)),Ok(Some(f))) => f.slot()==slot && f.description()==ofd && f.identity()==inode &&
-                            fresh(old(kernel).table(),f) && final(kernel).table()[slot].close_on_exec,
-                        (Err(e),Ok(None)) => e==ENOENT,
-                        (Err(e),Err(reported)) => reported==e && e!=ENOENT && e!=EINTR,
-                        _ => false,
-                    }
-                }
-            },
+    fn mkdir<K:MakeDirectory>(kernel:&mut K,path:&[u8],mode:u32,created:&mut Ghost<Creation>)->(r:Result<(),i32>)
+        ensures final(created)@==(path@,mode,r), final(kernel).table()==old(kernel).table(),
+            final(kernel).closes()==old(kernel).closes(), final(kernel).last_open()==old(kernel).last_open(),
     {
-        include!(concat!(env!("RUST_SCRATCH"),"/acquire_open.rs"))
+        let result=kernel.mkdir(path,mode);
+        proof { *created=Ghost(kernel.request()); }
+        result
+    }
+
+    // mkdir and open observe the same stored path and descriptor table.
+    impl<K:MakeDirectory> ScratchPath<K> {
+        fn open(&mut self,created:&mut Ghost<Creation>)->(r:Result<Option<K::File>,i32>)
+            ensures final(self).0@==old(self).0@,
+                final(created)@.0==old(self).0@, final(created)@.1==0o700,
+                final(self).1.closes()==old(self).1.closes(),
+                match final(created)@.2 {
+                    Err(e) if e!=EEXIST => r==Err(e) && final(self).1.table()==old(self).1.table() &&
+                        final(self).1.last_open()==old(self).1.last_open(),
+                    _ => {
+                        let last=final(self).1.last_open();
+                        &&& last.base is None && last.path==old(self).0@ && last.mode==0
+                        &&& last.flags == (OFlags::RDONLY|OFlags::DIRECTORY|OFlags::NOFOLLOW|OFlags::CLOEXEC|OFlags::LARGEFILE)
+                        &&& match (last.answer,r) {
+                            (Ok((slot,ofd,inode)),Ok(Some(f))) => f.slot()==slot && f.description()==ofd && f.identity()==inode &&
+                                fresh(old(self).1.table(),f) && final(self).1.table()==old(self).1.table().insert(slot,
+                                    Descriptor{description:ofd,close_on_exec:true}),
+                            (Err(e),Ok(None)) => e==ENOENT && final(self).1.table()==old(self).1.table(),
+                            (Err(e),Err(reported)) => reported==e && e!=ENOENT && e!=EINTR && final(self).1.table()==old(self).1.table(),
+                            _ => false,
+                        }
+                    }
+                },
+        {
+            include!(concat!(env!("RUST_SCRATCH"),"/acquire_open.rs"))
+        }
+
+        fn discard(&mut self,dir:K::File)
+            where K::File:Slot
+            requires old(self).1.table().contains_key(dir.slot()), old(self).1.table()[dir.slot()].description==dir.description(),
+            ensures final(self).0@==old(self).0@, final(self).1.table()==old(self).1.table().remove(dir.slot()),
+                final(self).1.closes()==old(self).1.closes().push(dir.slot()),
+        {
+            include!(concat!(env!("RUST_SCRATCH"),"/discard.rs"));
+        }
+    }
+
+    fn close_candidate<K:Linux>(io:&mut K,candidate:K::File)
+        where K::File:Slot
+        requires old(io).table().contains_key(candidate.slot()), old(io).table()[candidate.slot()].description==candidate.description(),
+        ensures final(io).table()==old(io).table().remove(candidate.slot()), final(io).closes()==old(io).closes().push(candidate.slot()),
+    {
+        close_slot(io,candidate.raw() as u32);
     }
     pub(in crate::scratch_lease) enum Location {
         Fd(u32),
@@ -108,7 +143,7 @@ verus! {
         include!(concat!(env!("RUST_SCRATCH"),"/name_pair.rs"))
     }
     fn stat_mode(stat:Stat)->(r:u32) ensures r==stat.mode {stat.mode}
-    trait Slot:File {
+    pub(in crate::scratch_lease) trait Slot:File {
         fn raw(&self)->(slot:i32) ensures slot>=0, slot==self.slot();
     }
     trait Stream {
