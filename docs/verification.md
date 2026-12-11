@@ -838,8 +838,14 @@ adapter.
 The parent launch follows the pinned Rust fork channel with the descriptor
 table prepared by the stdio guard. Its origin records the same newborn
 process, configured command and inherited descriptor table for the
-positive parent and zero child projections. The parent closes its writer
-and retries interrupted receives. A complete valid error record supplies
+positive parent and zero child projections. The pinned environment read
+guard also supplies the child's inherited environment at that fork.
+The parent releases the guard before closing its writer and retries
+interrupted receives. A failed fork drops the guard before the private
+descriptors. The zero branch sets abort-on-panic and forgets the guard
+before closing the reader, preserving the inherited environment without
+an unlock in the fork child. Replacing the child's `mem::forget` with
+`drop` fails the fork trace law. A complete valid error record supplies
 the original errno after waiting for the same child. EOF admits that
 child's actual Rust Process for supervision under the exclusive-wait
 premise. A successful exec, an early exit or signal death can each close the
@@ -886,8 +892,10 @@ that the parent admits and waits for. Changing Rust to request
 The kernel supplies the authentic birth and isolated inherited state,
 packet and EOF delivery, and progress under the exclusive-wait premise.
 The child uses the checked libc lookup on its admitted program, argv
-and environment. Deriving those operands from the command at the exact
-fork site remains separate work.
+and environment. The fork records the original environment bytes and
+pointer. Subsequent caller hooks may change them. Joining the command's
+captured environment override, program and arguments to the same fork
+origin remains a separate obligation.
 [Child setup](../proof/child_setup.rs) · [Installed child](../proof/launch_channel.rs)
 
 The aarch64 GNU fixture observes a single signal set at both the eight-byte

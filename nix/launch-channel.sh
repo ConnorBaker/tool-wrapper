@@ -8,7 +8,7 @@ block '131,132p' "$socket" | sed \
   -e 's/cvt(libc::socketpair(fam, ty | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()))?;/let fds = io.raw_socketpair(fam, ty | SOCK_CLOEXEC, 0)?;/' \
   -e 's/Ok((Socket(FileDesc::from_raw_fd(fds\[0\])), Socket(FileDesc::from_raw_fd(fds\[1\]))))/Ok(fds)/' \
   > "$out/channel-socketpair.rs"
-block '193p' "$spawn" | sed 's/cvt(libc::fork())/io.raw_fork(view,command)/' > "$out/channel-fork.rs"
+block '193p' "$spawn" | sed 's/cvt(libc::fork())/io.raw_fork(view,command,guard)/' > "$out/channel-fork.rs"
 block '78p' "$spawn" | sed \
   -e 's/sys::net::Socket::new_pair(libc::AF_UNIX, libc::SOCK_SEQPACKET)/socketpair(io, AF_UNIX, SOCK_SEQPACKET)/' \
   -e '/^}$/i\        Ok((input,output))' > "$out/channel-allocate.rs"
@@ -66,6 +66,17 @@ grep -Fxq '        let mut p = unsafe { Process::new(pid, pidfd) };' "$spawn"
 grep -Fxq '        Process { pid, status: None, pidfd }' "$spawn"
 sed -n 's/^        Process { pid, status: None, pidfd }/Process { pid, identity, command }/p' "$spawn" > "$out/channel-process.rs"
 grep -Fxq '            create_pidfd: false,' sys/process/unix/common.rs
+
+test "$(sed -n '93,94p' "$spawn")" = '        let env_lock = sys::env::env_read_lock();
+        let pid = unsafe { self.do_fork()? };'
+grep -Fxq '    ENV_LOCK.read().unwrap_or_else(PoisonError::into_inner)' sys/env/unix.rs
+grep -Fxq '    crate::panicking::panic_count::set_always_abort();' panic.rs
+sed -n '93s/let env_lock = sys::env::env_read_lock();/io.env_read_lock()/p' "$spawn" > "$out/channel-environment-lock.rs"
+block '124p' "$spawn" | sed 's/drop(env_lock)/io.unlock_environment(guard)/' > "$out/channel-environment-unlock.rs"
+block '97,98p' "$spawn" | sed \
+  -e 's/crate::panic::always_abort()/io.always_abort()/' \
+  -e 's/drop(env_lock)/io.unlock_environment(guard)/' \
+  -e 's/mem::forget(env_lock)/io.forget_environment(guard)/' > "$out/channel-child-isolate.rs"
 
 block '125p' "$spawn" | sed 's/drop(output)/io.release(output)/' > "$out/channel-parent-close.rs"
 block '99p' "$spawn" | sed 's/drop(input)/io.release(input)/' > "$out/channel-child-close.rs"

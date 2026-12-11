@@ -10,6 +10,8 @@ use crate::pre_exec::{
     valid_packet_footer,
 };
 use crate::stdio_guard::occupied as reserved_stdio;
+#[cfg(pinned_response)]
+use crate::supervised_command::{Child, ChildState};
 use crate::{
     child_setup, command_setup, native_group, native_invocation, native_pipes, supervised_command,
 };
@@ -64,7 +66,11 @@ verus! {
 
 pub(super) enum Event {
     SocketPair(i32,i32,i32,Result<(i32,i32),i32>),
+    ReadLock(InheritedEnvironment),
     Fork(Result<i32,i32>,Option<ForkOrigin>),
+    Unlock(InheritedEnvironment),
+    AlwaysAbort,
+    ForgetLock(InheritedEnvironment),
     Close(i32),
     Receive(i32,i32,Result<usize,i32>,Option<Seq<u8>>),
     Wait(i32,i32,Result<i32,i32>,Option<i32>),
@@ -119,7 +125,9 @@ pub(super) closed spec fn added_pair(before: DescriptorTable, after: DescriptorT
 // process. PID remains the actual libc return on the parent branch.
 pub(super) type Birth = (int,i32);
 
-pub(super) type ForkOrigin = (Birth,native_pipes::ForkFields,DescriptorTable);
+pub(super) type InheritedEnvironment = (usize,crate::execvp::Words);
+
+pub(super) type ForkOrigin = (Birth,native_pipes::ForkFields,DescriptorTable,InheritedEnvironment);
 
 pub(super) enum Perspective { Parent, Child }
 
@@ -134,7 +142,9 @@ pub(super) closed spec fn observed_fork(view: Perspective, reply: Result<i32,i32
 
 pub(super) trait Linux: Table {
     type History;
+    type EnvGuard;
     spec fn pipe_history(&self) -> Self::History;
+    spec fn locked_environment(guard: &Self::EnvGuard) -> InheritedEnvironment;
     spec fn trace(&self) -> Seq<Event>;
     spec fn recv_interrupts(&self) -> nat;
     spec fn wait_interrupts(&self) -> nat;
@@ -146,15 +156,38 @@ pub(super) trait Linux: Table {
             Event::SocketPair(family,flags,protocol,r)),
             added_pair(old(self).table(),final(self).table(),flags,r);
 
+    fn env_read_lock(&mut self) -> (guard: Self::EnvGuard)
+        ensures final(self).pipe_history() == old(self).pipe_history(),
+            final(self).table() == old(self).table(),
+            final(self).trace() == old(self).trace().push(Event::ReadLock(Self::locked_environment(&guard)));
+
+    fn unlock_environment(&mut self, guard: Self::EnvGuard)
+        ensures final(self).pipe_history() == old(self).pipe_history(),
+            final(self).table() == old(self).table(),
+            final(self).trace() == old(self).trace().push(Event::Unlock(Self::locked_environment(&guard)));
+
+    fn always_abort(&mut self)
+        ensures final(self).pipe_history() == old(self).pipe_history(),
+            final(self).table() == old(self).table(),
+            final(self).trace() == old(self).trace().push(Event::AlwaysAbort);
+
+    fn forget_environment(&mut self, guard: Self::EnvGuard)
+        ensures final(self).pipe_history() == old(self).pipe_history(),
+            final(self).table() == old(self).table(),
+            final(self).trace() == old(self).trace().push(Event::ForgetLock(Self::locked_environment(&guard)));
+
     // The positive return names the single child with the same descriptor
-    // descriptions. The other return belongs to that child's isolated table.
-    fn raw_fork(&mut self, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>) -> (r: Result<i32,i32>)
+    // descriptions and locked environment. The other return is in that child.
+    fn raw_fork(&mut self, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>, guard: &Self::EnvGuard)
+        -> (r: Result<i32,i32>)
+        requires old(self).trace().last() == Event::ReadLock(Self::locked_environment(guard)),
         ensures final(self).pipe_history() == old(self).pipe_history(),
             ({
                 let origin = final(self).trace().last()->Fork_1;
                 &&& final(self).trace() == old(self).trace().push(Event::Fork(r,origin))
                 &&& observed_fork(view@,r,match origin { Some(fields) => Some(fields.0), None => None })
                 &&& origin matches Some(fields) ==> fields.1 == command@ && fields.2 == old(self).table()
+                    && fields.3 == Self::locked_environment(guard)
             }),
             final(self).table() == old(self).table();
 
@@ -248,13 +281,16 @@ fn allocate<K: Linux>(io: &mut K) -> (r: Result<(i32,i32),i32>)
     reply
 }
 
-fn fork<K: Linux>(io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>) -> (r: Result<i32,i32>)
+fn fork<K: Linux>(io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>, guard: &K::EnvGuard)
+    -> (r: Result<i32,i32>)
+    requires old(io).trace().last() == Event::ReadLock(K::locked_environment(guard)),
     ensures final(io).pipe_history() == old(io).pipe_history(),
         ({
             let origin = final(io).trace().last()->Fork_1;
             &&& final(io).trace() == old(io).trace().push(Event::Fork(r,origin))
             &&& observed_fork(view@,r,match origin { Some(fields) => Some(fields.0), None => None })
             &&& origin matches Some(fields) ==> fields.1 == command@ && fields.2 == old(io).table()
+                && fields.3 == K::locked_environment(guard)
         }),
         final(io).table() == old(io).table(),
 {
@@ -685,18 +721,22 @@ pub(super) closed spec fn launch_trace(start: Seq<Event>, trace: Seq<Event>, sid
         Event::SocketPair(family,flags,0,Err(e)) if family == AF_UNIX && flags == SOCK_SEQPACKET|SOCK_CLOEXEC =>
             side == LaunchSide::Parent(Outcome::Error(e)) && trace.len() == next + 1,
         Event::SocketPair(family,flags,0,Ok((input,output))) if family == AF_UNIX && flags == SOCK_SEQPACKET|SOCK_CLOEXEC => {
-            let paired = start.push(trace[next]);
+            let environment = trace[next + 1]->ReadLock_0;
+            let guarded = start.push(trace[next]).push(Event::ReadLock(environment));
             &&& input >= 3 && output >= 3
-            &&& trace.len() > next + 1
-            &&& match trace[next + 1] {
+            &&& trace.len() > next + 2 && trace[next + 1] is ReadLock
+            &&& match trace[next + 2] {
                 Event::Fork(Err(e),None) => side == LaunchSide::Parent(Outcome::Error(e))
-                    && trace == paired.push(Event::Fork(Err(e),None))
+                    && trace == guarded.push(Event::Fork(Err(e),None)).push(Event::Unlock(environment))
                         .push(Event::Close(output)).push(Event::Close(input)),
-                Event::Fork(Ok(0),origin) => side == LaunchSide::Child { output }
-                    && trace == paired.push(Event::Fork(Ok(0),origin)).push(Event::Close(input)),
-                Event::Fork(Ok(pid),origin) => pid > 0
+                Event::Fork(Ok(0),Some(origin)) => side == LaunchSide::Child { output }
+                    && origin.3 == environment
+                    && trace == guarded.push(Event::Fork(Ok(0),Some(origin))).push(Event::AlwaysAbort)
+                        .push(Event::ForgetLock(environment)).push(Event::Close(input)),
+                Event::Fork(Ok(pid),Some(origin)) => pid > 0 && origin.3 == environment
                     && (side matches LaunchSide::Parent(reply)
-                        && report(paired.push(Event::Fork(Ok(pid),origin)),trace,input,output,pid,reply)),
+                        && report(guarded.push(Event::Fork(Ok(pid),Some(origin))).push(Event::Unlock(environment)),
+                            trace,input,output,pid,reply)),
                 _ => false,
             }
         },
@@ -711,8 +751,8 @@ fn in_child(pid: i32) -> (r: bool)
 }
 
 pub(super) open spec fn channel_origin(start: Seq<Event>, trace: Seq<Event>) -> Option<ForkOrigin> {
-    if trace.len() >= start.len() + 2 {
-        match trace[start.len() as int + 1] { Event::Fork(_,origin) => origin, _ => None }
+    if trace.len() >= start.len() + 3 {
+        match trace[start.len() as int + 2] { Event::Fork(_,origin) => origin, _ => None }
     } else { None }
 }
 
@@ -767,15 +807,19 @@ pub(super) fn ordinary_fork<K: Linux>(
         if output < 3 { assert(before.contains_key(output as u32)); }
         assert(input >= 3 && output >= 3);
     }
-    let pid = match fork(io,view,command) {
+    let guard = pinned!("environment-lock");
+    let pid = match fork(io,view,command,&guard) {
         Ok(pid) => pid,
         Err(e) => {
+            // A failing `?` drops the later-declared environment guard first.
+            io.unlock_environment(guard);
             drop_pair(io,input,output);
             proof { unpair(before,paired,input,output); }
             return LaunchSide::Parent(Outcome::Error(e));
         }
     };
     if in_child(pid) {
+        pinned!("child-isolate");
         child_close(io,input);
         proof {
             assert(io.table() =~= before.insert(output as u32,paired[output as u32]));
@@ -783,15 +827,17 @@ pub(super) fn ordinary_fork<K: Linux>(
         }
         LaunchSide::Child { output }
     } else {
-        let ghost forked = io.trace();
+        let ghost just_forked = io.trace();
+        pinned!("environment-unlock");
+        let ghost unlocked = io.trace();
         let parent = parent_channel(io,input,output,pid);
         proof {
             unpair(before,paired,input,output);
-            prove_report_prefix(forked,io.trace(),input,output,pid,parent);
+            prove_report_prefix(unlocked,io.trace(),input,output,pid,parent);
             assert(start.is_prefix_of(io.trace()));
-            assert(io.trace()[start.len() as int] == forked[start.len() as int]);
-            assert(io.trace()[start.len() as int + 1] == forked[start.len() as int + 1]);
-            assert(channel_origin(start,io.trace()) == forked.last()->Fork_1);
+            assert forall|i:int| 0 <= i < just_forked.len() implies
+                #[trigger] io.trace()[i] == just_forked[i] by { assert(unlocked[i] == just_forked[i]); }
+            assert(channel_origin(start,io.trace()) == just_forked.last()->Fork_1);
         }
         LaunchSide::Parent(parent)
     }
@@ -808,7 +854,9 @@ trait ChildProjection: Linux {
     fn child_projection(&self, begin: Ghost<Seq<Event>>, output: i32) -> (r: (Self::Child,Self::Group))
         requires launch_trace(begin@,self.trace(),LaunchSide::Child { output }),
         ensures r.0.table() == self.table(), r.0.pid() == r.1.pid(),
-            r.0.pid() == channel_origin(begin@,self.trace())->Some_0.0.1;
+            r.0.pid() == channel_origin(begin@,self.trace())->Some_0.0.1,
+            (r.0.exec_context().envp,r.0.exec_context().environment) == channel_origin(begin@,self.trace())->Some_0.3,
+            r.0.environ() == r.0.exec_context().envp;
 }
 
 #[cfg(pinned_response)]
