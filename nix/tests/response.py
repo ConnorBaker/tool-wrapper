@@ -66,6 +66,12 @@ def check(directory, wrapper, ar):
     handle_status, = [
         line for line in events if line.startswith(stat_names) and child in line and line.endswith(" = 0")
     ]
+    assert path_status.startswith((
+        'newfstatat(AT_FDCWD, "operation",',
+        f'newfstatat(AT_FDCWD<{directory}>, "operation",',
+    )), events
+    assert ', 0) = 0' in path_status, events
+    assert handle_status.startswith(f"fstat({descriptor},"), events
     assert 'S_IFREG' in path_status and 'S_IFREG' in handle_status, events
     for flag in ("O_RDONLY", "O_NOCTTY", "O_NONBLOCK", "O_CLOEXEC"):
         assert flag in opened, events

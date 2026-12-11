@@ -51,20 +51,20 @@ repeats the same request. The pathname can change after the first check.
 The second check classifies the mode observed on the opened descriptor.
 It authorizes reading only a regular file. Failure or rejection at the
 second check releases that descriptor and preserves the original error.
-The refinement uses the production call sites, Rustix’s interrupted-open
-loop and the pinned standard-library file-mode predicate. Its premises are
-truthful path and descriptor metadata, Rustix’s open and ownership
-contracts, and owned-file release.
+A NUL-free input uses one `newfstatat(AT_FDCWD, spelling, …, 0)`, which
+follows symlinks, and one `fstat` on the returned descriptor. The wrapper
+uses the same pinned Rustix stat and file-entry projection as direct
+editing and publication. Rustix rejects an embedded NUL with `EINVAL`
+during path encoding before any lookup. The proof assumes the C-string,
+Linux metadata, live descriptor and owned-file release contracts.
 [Source-linked admission](../proof/response_open.rs)
-[Linux open](https://man7.org/linux/man-pages/man2/open.2.html)
-[Linux stat](https://man7.org/linux/man-pages/man2/stat.2.html)
+[Shared Linux metadata](../proof/native_direct_output.rs)
 
-The public regular open returns the owned descriptor together with the
-metadata sampled on that descriptor. Each terminal path or open error is
-returned directly. A failed inspection releases the provisional descriptor
-and preserves that inspection error. A successful nonregular classification
-at either check yields the pathname-qualified rejection. Each call uses the
-exact Unix pathname bytes supplied by the caller's path conversion.
+The public regular open returns the owned descriptor and its observed file
+version. The size and device/inode accessors project that one stat result.
+A failed inspection releases the provisional descriptor and preserves its
+error. A successful nonregular classification at either check yields the
+pathname-qualified rejection.
 
 The native response adapter measures with one `lseek64(fd, 0, SEEK_END)`
 and rewinds the same open descriptor with one `lseek64(fd, 0, SEEK_SET)`.

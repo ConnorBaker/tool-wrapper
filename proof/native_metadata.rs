@@ -17,24 +17,14 @@ pub(crate) struct Stat {
     pub(crate) changed: (i64, u64),
 }
 
-pub(crate) trait Metadata {
-    spec fn mode(&self) -> u32;
-    fn file_mode(&self) -> (out: u32) ensures out == self.mode();
+pub(crate) open spec fn regular(meta: &Stat) -> bool {
+    meta.mode & 0xf000 == 0x8000
 }
 
-impl Metadata for Stat {
-    closed spec fn mode(&self) -> u32 { self.mode }
-    fn file_mode(&self) -> u32 { self.mode }
-}
-
-pub(crate) open spec fn regular<M: Metadata>(meta: &M) -> bool {
-    meta.mode() & 0xf000 == 0x8000
-}
-
-pub(crate) fn is_file<M: Metadata>(metadata: &M) -> (r: bool)
+pub(crate) fn is_file(metadata: &Stat) -> (r: bool)
     ensures r == regular(metadata),
 {
-    let mode = metadata.file_mode();
+    let mode = metadata.mode;
     include!(concat!(env!("RUST_RESPONSE_OPEN"), "/is_file.rs"))
 }
 

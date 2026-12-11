@@ -8,6 +8,9 @@ runCommand "native-response-walker-branches" { } ''
   awk '/^fn walk<S: Syntax>/,/^}/' "$local" > walk
   awk '/^pub fn visit_until<S: Syntax>/,/^}/' "$local" > visit
   awk '/^pub fn rewrite_until<S: Syntax>/,/^}/' "$local" > rewrite
+  awk '/^pub fn visit<S: Syntax>/,/^}/' "$local" > visit_all
+  awk '/^pub fn rewrite<S: Syntax>/,/^}/' "$local" > rewrite_all
+  sed -n '/^impl Default for Limits {$/,/^}$/p' "$local" > limits
   awk '/^    pub const fn new\(args: Arguments, inputs: InputFiles\)/,/^    }/' ${../src/process.rs} > prepared
   awk '/^    fn decode\(/,/^    }/' ${../src/response/gnu.rs} > decode_gnu
   awk '/^fn invalid_input\(/,/^}/' ${../src/response/gnu.rs} > invalid_gnu
@@ -158,6 +161,16 @@ runCommand "native-response-walker-branches" { } ''
   } > "$out/walk.rs"
   sed -n '7s/walk(args, syntax, limits, \(false\), .*/walk(args, walker, frame, depth, bytes, \1)) /p' visit > "$out/visit.rs"
   sed -n '7p' rewrite | sed 's/walk(args, syntax, limits, \(true\), edit)/walk(args, walker, frame, depth, bytes, \1)/' > "$out/rewrite.rs"
+
+  # The generic walker executes the lifted callback through the same
+  # FnMut contract as the early-stop API. Check each adapter body and
+  # retain the outer argument/effect projection from the live methods.
+  sed -n '7,10p' visit_all | sed '1s/^.*|word| {/ {/; $s/^    }).*/}/' > "$out/continue_visit.rs"
+  sed -n '8s/^ *\(.*\)\.map(\(ControlFlow::[A-Za-z]*\))$/\1/p' rewrite_all > "$out/rewrite_decision.rs"
+  sed -n '8s/^ *\(.*\)\.map(\(ControlFlow::[A-Za-z]*\))$/verus_exec_expr! { decision.map(|word: Option<Vec<u8>>| -> (r: ControlFlow<(),Option<Vec<u8>>>) ensures r == \2(word), { \2(word) }) }/p' rewrite_all > "$out/rewrite_lift.rs"
+  sed -n '7,11p' visit_all | sed '/^        /d; s/^    visit_until(args, syntax, limits, |word| {/visit_until(args, walker, frame, depth, bytes)/; /^    })$/d' > "$out/visit_all.rs"
+  sed -n '7s/rewrite_until(args, syntax, limits, |word, files| {/rewrite_until(args, walker, frame, depth, bytes)/p' rewrite_all > "$out/rewrite_all.rs"
+  sed -n '2,7p' limits | sed -e '1c\{' -e 's/Self {/Limits {/' > "$out/limits.rs"
 
   {
     echo '{'

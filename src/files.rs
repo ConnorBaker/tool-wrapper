@@ -22,10 +22,11 @@ use crate::read_budget;
 use crate::staged;
 
 use crate::artifact::Artifact;
+pub use crate::file_identity::Version as FileVersion;
 use crate::file_identity::{Entry, FileIdentity, Version, same_identity};
 use crate::path_prefix_map::PathPrefixMap;
 use crate::process::{RunCompletion, RunReport, Tool};
-use rustix::fs::{MemfdFlags, Mode, OFlags};
+use rustix::fs::{AtFlags, CWD, FileType, MemfdFlags, Mode, OFlags, statat};
 use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd, retry_on_intr};
 use std::env;
 use std::ffi::{CStr, OsStr, OsString};
@@ -226,11 +227,12 @@ pub(crate) fn open_nonblocking(path: impl AsRef<Path>, flags: OFlags) -> io::Res
     Ok(File::from(fd))
 }
 
-/// Open a regular input and return its descriptor and the metadata verified on it.
+/// Open a regular input and return its descriptor and the version observed on it.
 ///
 /// # Errors
-/// Rejects nonregular inputs and returns errors from opening or inspecting the file.
-pub fn open_regular(path: impl AsRef<Path>) -> io::Result<(File, Metadata)> {
+/// Rejects nonregular inputs and preserves the errors from opening or inspecting the file.
+/// A pathname containing a NUL byte returns `EINVAL` before lookup.
+pub fn open_regular(path: impl AsRef<Path>) -> io::Result<(File, FileVersion)> {
     read_budget::open(&mut RegularInput, path.as_ref().as_os_str().as_bytes())
 }
 
@@ -239,20 +241,20 @@ pub(crate) struct RegularInput;
 impl read_budget::RegularFiles for RegularInput {
     type File = File;
     type Error = io::Error;
-    type Metadata = Metadata;
+    type Metadata = FileVersion;
 
     fn path_regular(&mut self, path: &[u8]) -> io::Result<bool> {
-        Ok(fs::metadata(OsStr::from_bytes(path))?.is_file())
+        let metadata = statat(CWD, OsStr::from_bytes(path), AtFlags::empty())?;
+        Ok(FileType::from_raw_mode(metadata.st_mode) == FileType::RegularFile)
     }
 
     fn open(&mut self, path: &[u8]) -> io::Result<File> {
         open_nonblocking(OsStr::from_bytes(path), OFlags::RDONLY | OFlags::NOCTTY)
     }
 
-    fn stat(&mut self, file: &File) -> io::Result<(Metadata, bool)> {
-        let metadata = file.metadata()?;
-        let regular = metadata.is_file();
-        Ok((metadata, regular))
+    fn stat(&mut self, file: &File) -> io::Result<(FileVersion, bool)> {
+        let entry = Entry::from_file(file)?;
+        Ok((entry.version, entry.regular))
     }
 
     fn close(&mut self, file: File) {
@@ -529,14 +531,10 @@ mod tests {
         let (file, observed) = open_regular(&alias)?;
         let expected = fs::metadata(&target)?;
         let actual = file.metadata()?;
-        assert_eq!(
-            (observed.dev(), observed.ino()),
-            (expected.dev(), expected.ino())
-        );
-        assert_eq!(
-            (observed.dev(), observed.ino()),
-            (actual.dev(), actual.ino())
-        );
+        assert_eq!(observed.identity(), (expected.dev(), expected.ino()));
+        assert_eq!(observed.identity(), (actual.dev(), actual.ino()));
+        assert_eq!(observed.len(), actual.len());
+        assert!(!observed.is_empty());
         assert!(rustix::io::fcntl_getfd(&file)?.contains(FdFlags::CLOEXEC));
         assert!(rustix::fs::fcntl_getfl(&file)?.contains(OFlags::NONBLOCK));
         assert_eq!(
@@ -548,6 +546,12 @@ mod tests {
                 .unwrap_err()
                 .raw_os_error(),
             Some(libc::ENOENT),
+        );
+        assert_eq!(
+            open_regular(OsStr::from_bytes(b"bad\0path"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
         );
         let raw = directory.path().join(OsStr::from_bytes(b"missing-\xff"));
         assert_eq!(

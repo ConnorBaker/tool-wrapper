@@ -406,6 +406,20 @@ version and link count together.
 The [verification inventory](./verification.md#work-status-and-next-steps)
 records the current refinement and the open obligations for each domain.
 
+### Deriving regular input observation
+
+A regular input has two distinct observations. A followed pathname lookup
+authorizes an attempt to open the supplied spelling. The descriptor must
+itself report a regular file before the library hands it out or starts a
+read. The descriptor's stat supplies the returned version, including its
+device, inode, length and times. A failed descriptor check releases that file
+and preserves its original error. Bounded inspection measures and rewinds
+that same descriptor and accepts only a complete read of the measured
+length. The length recorded in stat and the later seek measurement have
+their own sources. Agreement with a vendor's later read requires stable
+input contents. [Regular input](../src/files/read_budget.rs)
+· [File version](../src/file_identity.rs)
+
 ### Deriving command descriptor inheritance
 
 The command selects the descriptors visible to the executed image. A
@@ -707,6 +721,13 @@ returns a break, the first error, or a completed walk with optional edited
 arguments and their owners. A visitor exposes the break. A rewriter discards
 pending output on a break and returns no replacement.
 [Composition law](../src/response/model.rs) · [Field denotation](../src/response/paths.rs)
+
+`visit` supplies one observation per reached word and has no early-stop
+reply. `rewrite` can supply a replacement, absence or error, and likewise
+has no early-stop reply. Both use the same input and limits as their
+early-stop variants and preserve the first error. `Limits::default` admits
+15 active include levels and a total of 67,108,864 input bytes. A caller
+can choose other limits.
 
 The optional `publish` feature uses `tempfile::TempDir` for private sibling
 directories and normal-return cleanup. Keeping the producer's basename

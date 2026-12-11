@@ -1,7 +1,12 @@
 //! Refine the regular-file path and descriptor checks to native observations.
 
 use super::{File, Kernel};
-use crate::native_metadata::{Metadata, is_file, regular};
+use crate::file_identity::{Entry, Version};
+use crate::native_commit::{Abi, File as NativeFile, arm, x86};
+use crate::native_direct_output::{
+    PathIo, entry_from_file, entry_reply, regular_mode, stat_at, stat_fd, stat_reply, statat,
+};
+use crate::native_metadata::{Stat, regular};
 use crate::read_budget::{self, FileEvent, ReadSource, ReadState, RegularFiles};
 use crate::transfers::libc::EINTR;
 use vstd::prelude::*;
@@ -15,23 +20,22 @@ mod flags {
     pub const CLOEXEC: u32 = 0o2000000;
 }
 
-pub(crate) enum Native<M,E> {
-    PathStat(Seq<u8>, Result<M,E>),
+pub(crate) enum Native<E> {
+    PathStat(Seq<u8>, Result<Stat,E>),
     Open(Seq<u8>, u32, u32, Result<i32,E>),
-    FdStat(i32, Result<M,E>),
+    FdStat(i32, Result<Entry,E>),
     Close(i32, ReadState<E>),
 }
 
 pub(crate) trait Namespace {
     type Handle: Kernel;
-    type Info: Metadata;
 
-    spec fn log(&self) -> Seq<Native<Self::Info, <Self::Handle as Kernel>::Error>>;
+    spec fn log(&self) -> Seq<Native<<Self::Handle as Kernel>::Error>>;
     spec fn rejected(path: Seq<u8>) -> <Self::Handle as Kernel>::Error;
     spec fn too_large() -> <Self::Handle as Kernel>::Error;
     spec fn mismatch() -> <Self::Handle as Kernel>::Error;
 
-    fn path_stat(&mut self, path: &[u8]) -> (r: Result<Self::Info, <Self::Handle as Kernel>::Error>)
+    fn path_stat(&mut self, path: &[u8]) -> (r: Result<Stat, <Self::Handle as Kernel>::Error>)
         ensures final(self).log() == old(self).log().push(Native::PathStat(path@,r));
 
     fn open_path(&mut self, path: &[u8], flags: u32, mode: u32)
@@ -40,7 +44,7 @@ pub(crate) trait Namespace {
             Ok(file) => Ok(file.scope().fd), Err(e) => Err(e),
         }));
 
-    fn fd_stat(&mut self, fd: i32) -> (r: Result<Self::Info, <Self::Handle as Kernel>::Error>)
+    fn fd_stat(&mut self, fd: i32) -> (r: Result<Entry, <Self::Handle as Kernel>::Error>)
         ensures final(self).log() == old(self).log().push(Native::FdStat(fd,r));
 
     fn close_fd(&mut self, file: Self::Handle, Ghost(state): Ghost<ReadState<<Self::Handle as Kernel>::Error>>)
@@ -51,9 +55,26 @@ pub(crate) trait Namespace {
     fn mismatched_error() -> (e: <Self::Handle as Kernel>::Error) ensures e == Self::mismatch();
 }
 
+// Contracts for the stat call sites used by the live regular input adapter.
+fn path_stat<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<Stat,i32>)
+    requires !path@.contains(0u8),
+    ensures final(io).history() == old(io).history().push((stat_at(abi,-100i32,path@,0),stat_reply(r))),
+{
+    let cwd = match abi { Abi::Arm => arm::AT_FDCWD, Abi::X86 => x86::AT_FDCWD };
+    include!(concat!(env!("RUST_RESPONSE_OPEN"), "/response-path-stat.rs"))
+}
+
+fn fd_stat<I:PathIo>(io:&mut I, abi:Abi, file:&NativeFile) -> (r:Result<Entry,i32>)
+    ensures final(io).history() == old(io).history().push(
+        (stat_fd(abi,file.descriptor),final(io).history().last().1)),
+        entry_reply(r,final(io).history().last().1),
+{
+    include!(concat!(env!("RUST_RESPONSE_OPEN"), "/response-fd-stat.rs"))
+}
+
 pub(crate) type Os<N> = <<N as Namespace>::Handle as Kernel>::Error;
 
-spec fn observation<N: Namespace>(event: Native<N::Info,Os<N>>) -> Option<FileEvent<N::Info,Os<N>>> {
+spec fn observation<N: Namespace>(event: Native<Os<N>>) -> Option<FileEvent<Version,Os<N>>> {
     match event {
         Native::PathStat(path,r) => Some(FileEvent::Path(path,match r {
             Ok(m) => Ok(regular(&m)), Err(e) => Err(e),
@@ -63,17 +84,17 @@ spec fn observation<N: Namespace>(event: Native<N::Info,Os<N>>) -> Option<FileEv
             Ok(fd) => Ok(fd as int), Err(e) => Err(e),
         })),
         Native::FdStat(fd,r) => Some(FileEvent::Stat(fd as int,match r {
-            Ok(m) => Ok((m,regular(&m))), Err(e) => Err(e),
+            Ok(entry) => Ok((entry.version,entry.regular)), Err(e) => Err(e),
         })),
         Native::Close(fd,state) => Some(FileEvent::Closed(fd as int,state)),
     }
 }
 
-spec fn events<N: Namespace>(log: Seq<Native<N::Info,Os<N>>>) -> Seq<FileEvent<N::Info,Os<N>>> {
+spec fn events<N: Namespace>(log: Seq<Native<Os<N>>>) -> Seq<FileEvent<Version,Os<N>>> {
     log.filter(|e| observation::<N>(e) is Some).map_values(|e| observation::<N>(e)->Some_0)
 }
 
-proof fn recorded<N: Namespace>(before: Seq<Native<N::Info,Os<N>>>, event: Native<N::Info,Os<N>>)
+proof fn recorded<N: Namespace>(before: Seq<Native<Os<N>>>, event: Native<Os<N>>)
     ensures events::<N>(before.push(event)) ==
         match observation::<N>(event) {
             Some(e) => events::<N>(before).push(e), None => events::<N>(before),
@@ -86,14 +107,14 @@ proof fn recorded<N: Namespace>(before: Seq<Native<N::Info,Os<N>>>, event: Nativ
         });
 }
 
-spec fn attempts<N:Namespace>(start:Seq<Native<N::Info,Os<N>>>, end:Seq<Native<N::Info,Os<N>>>,
+spec fn attempts<N:Namespace>(start:Seq<Native<Os<N>>>, end:Seq<Native<Os<N>>>,
     path:Seq<u8>, flags:u32, mode:u32) -> bool {
     &&& start.is_prefix_of(end)
     &&& forall|i:int| start.len() <= i < end.len() ==>
         (#[trigger] end[i] matches Native::Open(p,f,m,_) && p == path && f == flags && m == mode)
 }
 
-proof fn appended_attempt<N:Namespace>(start:Seq<Native<N::Info,Os<N>>>, before:Seq<Native<N::Info,Os<N>>>,
+proof fn appended_attempt<N:Namespace>(start:Seq<Native<Os<N>>>, before:Seq<Native<Os<N>>>,
     path:Seq<u8>, flags:u32, mode:u32, reply:Result<i32,Os<N>>)
     requires attempts::<N>(start,before,path,flags,mode),
     ensures attempts::<N>(start,before.push(Native::Open(path,flags,mode,reply)),path,flags,mode),
@@ -135,7 +156,7 @@ impl<N: Namespace> RegularInput<N> {
 impl<N: Namespace> RegularFiles for RegularInput<N> {
     type File = File<N::Handle>;
     type Error = Os<N>;
-    type Metadata = N::Info;
+    type Metadata = Version;
 
     closed spec fn events(&self) -> Seq<FileEvent<Self::Metadata, Self::Error>> { events::<N>(self.0.log()) }
     closed spec fn not_regular_error(path: Seq<u8>) -> Self::Error { N::rejected(path) }

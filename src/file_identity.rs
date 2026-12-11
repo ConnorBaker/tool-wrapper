@@ -5,12 +5,43 @@ use vstd::prelude::*;
 
 pub(crate) type FileIdentity = (u64, u64);
 
-#[derive(Clone, Copy)]
-pub(crate) struct Version {
+/// Length and identity recorded by a single Linux file status observation.
+#[derive(Clone, Copy, Debug)]
+pub struct Version {
     pub(crate) identity: FileIdentity,
     pub(crate) size: u64,
     pub(crate) modified: (i64, i64),
     pub(crate) changed: (i64, i64),
+}
+
+verus! {
+    impl Version {
+        pub closed spec fn sampled_identity(&self) -> (u64, u64) { self.identity }
+        pub closed spec fn sampled_length(&self) -> u64 { self.size }
+    }
+}
+
+impl Version {
+    /// The observed file's device and inode numbers.
+    #[must_use]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.sampled_identity(),))]
+    pub const fn identity(&self) -> (u64, u64) {
+        self.identity
+    }
+
+    /// The length in bytes reported by that observation.
+    #[must_use]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.sampled_length(),))]
+    pub const fn len(&self) -> u64 {
+        self.size
+    }
+
+    /// Whether that observation reported zero bytes.
+    #[must_use]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (self.sampled_length() == 0),))]
+    pub const fn is_empty(&self) -> bool {
+        self.size == 0
+    }
 }
 
 #[derive(Clone, Copy)]

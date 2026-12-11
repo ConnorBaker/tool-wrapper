@@ -341,6 +341,65 @@ fn rewrite_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/rewrite.rs"))
 }
 
+struct Limits { depth: u8, bytes: usize }
+
+fn default_limits() -> (r:Limits)
+    ensures r.depth == 15, r.bytes == 67_108_864,
+{
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/limits.rs"))
+}
+
+fn continue_visit<W,V:FnMut(W)>(visit:&mut V,word:W) -> (r:ControlFlow<()>)
+    requires forall|call:&mut V| *call == *old(visit) ==> #[trigger] call.requires((word,)),
+    ensures r == ControlFlow::Continue(()),
+        exists|call:&mut V| *call == *old(visit) && *final(call) == *final(visit) && #[trigger] call.ensures((word,),()),
+{
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/continue_visit.rs"))
+}
+
+fn continue_rewrite<T,W,E,F:FnMut(W,&mut Owners<T>)->Result<Option<Vec<u8>>,E>>(
+    edit:&mut F,word:W,files:&mut Owners<T>,
+) -> (r:Result<ControlFlow<(),Option<Vec<u8>>>,E>)
+    requires forall|call:&mut F,scope:&mut Owners<T>| *call == *old(edit) && *scope == *old(files) ==>
+        #[trigger] call.requires((word,scope)),
+    ensures exists|call:&mut F,scope:&mut Owners<T>,decision:Result<Option<Vec<u8>>,E>|
+        *call == *old(edit) && *final(call) == *final(edit) && *scope == *old(files) && *final(scope) == *final(files) &&
+        #[trigger] call.ensures((word,scope),decision) &&
+        r == match decision { Ok(replacement) => Ok(ControlFlow::Continue(replacement)), Err(e) => Err(e) },
+{
+    let decision = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/rewrite_decision.rs"));
+    proof {
+        assert(exists|call:&mut F,scope:&mut Owners<T>|
+            *call == *old(edit) && *final(call) == *edit && *scope == *old(files) && *final(scope) == *files &&
+            #[trigger] call.ensures((word,scope),decision));
+    }
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/rewrite_lift.rs"))
+}
+
+fn visit_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,bytes:usize)
+    -> (r:Result<(),E>)
+    requires root(args@,walker,&frame,bytes,false),
+    ensures exists|after:I,output:Outcome<I::File,E>|
+        #[trigger] replay::returned(&frame,depth as nat,walker,after,output) && r == match output {
+            Ok(_) => Ok(()), Err(error) => Err(error),
+        },
+{
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/visit_all.rs"))
+}
+
+fn rewrite_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,bytes:usize)
+    -> (r:Result<Option<Prepared<I::File>>,E>)
+    requires root(args@,walker,&frame,bytes,true),
+    ensures exists|after:I,output:Outcome<I::File,E>|
+        #[trigger] replay::returned(&frame,depth as nat,walker,after,output) && r == match output {
+            Ok(ControlFlow::Break(())) => Ok(None),
+            Ok(ControlFlow::Continue(value)) => Ok(value),
+            Err(error) => Err(error),
+        },
+{
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/rewrite_all.rs"))
+}
+
 // The two std leaves are path absolutization and construction of the source-
 // linked InvalidData diagnostic. GNU never calls the absolutization method.
 trait GnuOs {
