@@ -303,6 +303,24 @@ fn finish_observed_stage<I:NativeIo+Branch+PathStatus,P:NativePath,C:DiscardEdit
     (result,actor,evidence)
 }
 
+fn reject_builder<I:Branch+PathStatus,P,W>(
+    actor:I, target:crate::native_fcntl::Target, pending:Pending<P>, e:Error,
+) -> (r:(RunResult<Error,W>,I,Ghost<NativeCleanup<I>>))
+    requires !pending.0._directory.path@.contains(0u8),
+        admits_cleanup(&actor,target,pending.0._directory.path@),
+    ensures
+        r.0.outcome == Err(PublicationError::NotPublished(UnpublishedCause::Io(
+            PublicationOperation::BuildProducerCommand,e))),
+        cleaned(&actor,&r.1,target,pending.0._directory.path@,r.2@),
+        r.0.cleanup == StagingCleanup::Attempted(cleanup_result(pending.0._directory.path@,r.2@)),
+{
+    use crate::publication::PublicationOperation::BuildProducerCommand;
+    let (actor,reply,receipt) = retire_native(pending.0._directory,actor,target);
+    let (outcome,cleanup) = pinned!("builder-rejected.rs");
+    let result = pinned!("producer-report.rs");
+    (result,actor,receipt)
+}
+
 // The borrowed argument to a builder is the same retained staged path. Its
 // own behavior follows its contract at this invocation.
 fn build<P,C,E,B:FnOnce(&P)->Result<C,E>>(command:B,staged:&P) -> (r:Result<C,E>)

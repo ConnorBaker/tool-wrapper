@@ -321,11 +321,15 @@ and the caller's editor contract. The native parent proof now passes its
 returned actor directly into the initial publication view. The projection
 from that view's physical slots yields the descriptor table after command
 destruction, and the original report keeps the recorded signal restoration.
-The reservation and command builder still need to supply the retained owner
-and establish the cleanup conditions at that cut, including for a returning
-builder error. Replacing the declined producer report with an invalid-path
+A returning builder error preserves the original cause at
+`BuildProducerCommand` and reports the retained owner's close from the
+filesystem left by the builder. The reservation and command builder still
+need to supply the retained owner and establish the cleanup conditions at
+each cut. Replacing the declined producer report with an invalid-path
 error fails the native completion theorem and the reservation result law
-after authenticating the changed shipping source. [Same-actor cleanup](../proof/public_publication.rs)
+after authenticating the changed shipping source. Attributing the builder
+error to directory creation fails the native rejection theorem.
+[Same-actor cleanup](../proof/public_publication.rs)
 · [Native supervision return](../proof/native_parent.rs)
 · [Exact lookup and drop](../proof/native_reservation.rs)
 Inverting the source-extracted destructor's cleanup flag fails the

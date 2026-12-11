@@ -874,7 +874,10 @@ A failure before reservation reports that no directory owner was obtained.
 Dropping an unused value or unwinding invokes best-effort cleanup. For the
 producer entry, the directory stays owned during command construction and
 supervision. It is released on rejected construction or supervision and
-after a publication attempt. On producer rejection, closing the retained
+after a publication attempt. A returning builder failure reports that
+error at command construction without starting supervision or invoking
+the editor. The cleanup report comes from closing the retained directory
+on the filesystem left by the builder. On producer rejection, closing the retained
 staging owner precedes dropping the uncalled editor. The original
 supervision report determines whether publication is attempted. The
 publication branch begins in the physical state at completion entry,
