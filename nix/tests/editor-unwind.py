@@ -141,20 +141,22 @@ class Body:
         for following in successors(exit, flags):
             self.check_cleanup(following, flags, expected, seen | {block})
 
-    def check_unwind(self, target, abort, drops, *, before=(), forbidden=()):
-        exit = self.blocks[target][1][-1]
+    def check_unwind_edge(self, exit, flags, abort, drops):
         edge = re.search(EDGE, exit)
         assert edge, (self.name, exit)
-        states = list(self.at(target, before, forbidden))
-        assert states, (self.name, "unreachable call", target)
         if abort:
             assert edge[2] == "unreachable", (self.name, edge[0])
+        elif edge[1]:
+            self.check_cleanup(edge[1], flags, drops)
         else:
-            for flags in states:
-                if edge[1]:
-                    self.check_cleanup(edge[1], flags, drops)
-                else:
-                    assert edge[2] == "continue" and not drops, (self.name, edge[0], drops)
+            assert edge[2] == "continue" and not drops, (self.name, edge[0], drops)
+
+    def check_unwind(self, target, abort, drops, *, before=(), forbidden=()):
+        exit = self.blocks[target][1][-1]
+        states = list(self.at(target, before, forbidden))
+        assert states, (self.name, "unreachable call", target)
+        for flags in states:
+            self.check_unwind_edge(exit, flags, abort, drops)
 
     def retirement(self, block, owner, operation):
         cleanup, (*statements, call) = self.blocks[block]
@@ -330,9 +332,101 @@ def publication_retirement(mir):
     assert returned == {(), (staged,), (parent, staged)}, (body.name, returned)
 
 
+def reservation_failure(body, reserve, returned, abort):
+    # Reserve takes the original path before any use of these owned arguments.
+    owners = ("_8", "_7", "_6")
+    assert all(f"debug {name} => {owner};" in body.body
+               for name, owner in zip(("editor", "scratch", "build"), owners))
+    assert reserve == "bb0", (body.name, reserve)
+    _, (*initial, call) = body.blocks[reserve]
+    drop_flag = r"_\d+ = const (?:true|false);"
+    assert all(re.fullmatch(drop_flag, line) for line in initial), (body.name, initial)
+    supplied = re.fullmatch(r"(_\d+) = reservation::reserve::<A>\(copy _1, copy _5\) -> .*", call)[1]
+    flags = body.after(initial, {})
+    body.check_unwind_edge(call, flags, abort, owners)
+
+    _, (discriminant, select) = body.blocks[re.search(RETURN, call)[1]]
+    tag = re.fullmatch(rf"(_\d+) = discriminant\({supplied}\);", discriminant)[1]
+    failed = re.fullmatch(rf"switchInt\((?:copy|move) {tag}\) -> \[0: bb\d+, 1: (bb\d+), .+\];", select)[1]
+
+    # Follow the original Err payload and the NoOwner value into the return place.
+    _, (*statements, jump) = body.blocks[failed]
+    assert len(statements) == 4, (body.name, "reservation failure has additional effects", statements, jump)
+    payload, error, cleanup, pair = statements
+    source = re.fullmatch(rf"(_\d+) = move \(\({supplied} as Err\)\.0: .*PublicationError<.*>\);", payload)
+    assert source, (body.name, "original reservation error discarded", payload)
+    outcome = re.fullmatch(rf"(_\d+) = Result::<.*>::Err\((?:copy|move) {source[1]}\);", error)
+    assert outcome, (body.name, "reservation error replaced", error)
+    reason = re.fullmatch(r"(_\d+) = StagingCleanup::<.*>::NoOwner;", cleanup)
+    assert reason, (body.name, "reservation failure had no staging owner", cleanup)
+    packed = re.fullmatch(rf"(_\d+) = \(move {outcome[1]}, move {reason[1]}\);", pair)[1]
+    join = re.fullmatch(r"goto -> (bb\d+);", jump)[1]
+    _, (take_outcome, take_cleanup, report, exit) = body.blocks[join]
+    bindings = tuple(re.fullmatch(rf"(_\d+) = move \({packed}\.{i}: .*\);", line)[1]
+                     for i, line in enumerate((take_outcome, take_cleanup)))
+    assert re.fullmatch(
+        rf"_0 = PublicationReport::<.*> {{ outcome: (?:copy|move) {bindings[0]}, cleanup: (?:copy|move) {bindings[1]} }};",
+        report,
+    ), (body.name, "reservation report changed", report)
+    assert exit.startswith(("switchInt(", "goto -> ")), (body.name, exit)
+
+    def walk(block, flags, remaining, seen=frozenset()):
+        assert block not in seen, (body.name, "reservation failure cycle", block)
+        cleaning, (*statements, exit) = body.blocks[block]
+        assert not cleaning and all(re.fullmatch(drop_flag, line) for line in statements), (body.name, block)
+        flags = body.after(statements, flags)
+        if exit == "return;":
+            assert block == returned and not remaining, (body.name, "missing reservation failure drops", remaining)
+            return
+        if drop := re.match(DROP, exit):
+            assert remaining and drop[1] == remaining[0], (body.name, "reservation failure drop order", remaining, exit)
+            remaining = remaining[1:]
+            body.check_unwind_edge(exit, flags, abort, remaining)
+        else:
+            assert exit.startswith(("switchInt(", "goto -> ")), (body.name, "unexpected reservation failure effect", exit)
+        for following in successors(exit, flags):
+            walk(following, flags, remaining, seen | {block})
+
+    for following in successors(exit, flags):
+        walk(following, flags, owners)
+
+
+def reservation_forwarding(mir):
+    public = Body(mir, r"::publish_output\(_1: &Tool,")
+    call = public.call(r"output::produce::<")
+    _, (delegate,) = public.blocks[call]
+    assert call == "bb0" and re.fullmatch(
+        r"_0 = output::produce::<.*>\(copy _1, copy _2, (?:copy|move) _3, (?:copy|move) _4\) -> .*", delegate
+    ), (public.name, delegate)
+    assert public.blocks[re.search(RETURN, delegate)[1]] == (False, ["return;"]), public.name
+
+    output = Body(mir, r"^output::produce\(")
+    call = output.call(r"reservation::produce::<")
+    _, (*statements, delegate) = output.blocks[call]
+    captures = re.fullmatch(
+        r"_0 = reservation::produce::<.*>\((?:copy _\d+, ){5}(?:copy|move) (_\d+), (?:copy|move) (_\d+), (?:copy|move) (_\d+)\) -> .*",
+        delegate,
+    )
+    assert captures, (output.name, delegate)
+    build, scratch, editor = captures.groups()
+    assert any(re.fullmatch(rf"{build} = {{closure@.*}} {{ command: move _3 }};", line) for line in statements), (output.name, build)
+    assert f"{scratch} = Option::<ScratchDirectory>::None;" in statements, (output.name, scratch)
+    assert editor == "_4" or f"{editor} = move _4;" in statements, (output.name, editor)
+    assert output.blocks[re.search(RETURN, delegate)[1]] == (False, ["return;"]), output.name
+
+
 def check(path, abort):
     mir = re.findall(r"^fn ([^\n]+) \{\n(.*?)^}", path.read_text(), re.M | re.S)
     reservation = Body(mir, r"^reservation::produce\(")
+    reserve_block = reservation.call(r"= reservation::reserve::<A>\(")
+    returned = unique(
+        (block for block, (cleanup, lines) in reservation.blocks.items()
+         if not cleanup and lines[-1] == "return;"),
+        (reservation.name, "ordinary return"),
+    )
+    reservation_failure(reservation, reserve_block, returned, abort)
+    reservation_forwarding(mir)
+
     build = reservation.call(r"Builder<<A as Reservation>::Path>>::command\(")
     _, (*statements, call) = reservation.blocks[build]
     borrow, owner = unique(
@@ -344,7 +438,7 @@ def check(path, abort):
     assert f"debug reserved => {owner};" in reservation.body, reservation.name
     # The reached builder owns the original builder argument and borrows
     # the staged field from the successful reservation.
-    reserve = reservation.blocks[reservation.call(r"= reservation::reserve::<A>\(")][1][-1]
+    reserve = reservation.blocks[reserve_block][1][-1]
     supplied = re.match(r"(_\d+) = ", reserve)[1]
     assert any(re.fullmatch(rf"{owner} = move \(\({supplied} as Ok\)\.0: .*Reserved<.*>\);", line)
                for line in statements), (reservation.name, owner, supplied)
@@ -362,11 +456,6 @@ def check(path, abort):
     failed = re.fullmatch(rf"switchInt\((?:copy|move) {tag}\) -> \[0: bb\d+, 1: (bb\d+), .*\];", branch)[1]
     resume, reply = reservation.retirement(failed, owner, r"<G as Retire<.*>>::retire")
     reservation.staging_report(resume, reply)
-    returned = unique(
-        (block for block, (cleanup, lines) in reservation.blocks.items()
-         if not cleanup and lines[-1] == "return;"),
-        (reservation.name, "ordinary return"),
-    )
     editor_drop = "drop(_8)"
     failures = list(reservation.at(failed, forbidden=(editor_drop,)))
     assert failures, (reservation.name, "unreachable builder failure")
@@ -450,7 +539,7 @@ def check(path, abort):
     ):
         boundary(mir, abort, signature, call, drops, file=drops == ("file",))
     publication_retirement(mir)
-    print(f"{path.name}: builder and editor unwind and publication retirement satisfy the cleanup laws")
+    print(f"{path.name}: reservation failure, builder and editor unwind, and publication retirement satisfy the cleanup laws")
 
 
 def check_descriptor_drop(rust_source):

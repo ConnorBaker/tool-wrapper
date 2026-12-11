@@ -726,7 +726,7 @@ fn publish_output<T,K,D,F,S,P,B,C,const MUSL:bool>(
     input:&[u8], build:B, editor:C, signals:&mut Restored<S,MUSL>, process:&mut P,
     target:crate::native_fcntl::Target,
 ) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
-    Ghost<(K,public_publication::Built<K,Error>,Option<StagedRun<K,crate::native_publication_io::OutputPath,C,Restored<S,MUSL>>>)>))
+    Ghost<(K,public_publication::Built<K,B,Error>,Option<StagedRun<K,crate::native_publication_io::OutputPath,C,Restored<S,MUSL>>>)>))
     where T:native_group::Linux, K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo
         +crate::native_named_entry::CurrentRoot+public_publication::BuilderWorld<MkdirScope=crate::scratch_lease::CoordinateScope>,
         D:crate::public_files::CwdKernel, F:crate::native_direct_output::PathIo,
@@ -750,7 +750,14 @@ fn publish_output<T,K,D,F,S,P,B,C,const MUSL:bool>(
         &&& public_publication::preparation_returned(input@,target,final(cwd),final(stat),build,&prepared_at,prepared)
         &&& match prepared {
             Ok(built) => ran matches Some(receipt) && completed_release(built,editor,target,r.0,&r.1,receipt),
-            Err((report,_)) => ran is None && r.0 == report && editor.discarded(&prepared_at,&r.1),
+            Err((report,rejected)) => ran is None && r.0 == report
+                && crate::native_commit::retains(&prepared_at,&r.1)
+                && match rejected {
+                    public_publication::Rejected::Reservation(_) => exists|after_editor:K|
+                        editor.discarded(&prepared_at,&after_editor)
+                        && #[trigger] public_publication::unused_builder_dropped(&after_editor,&r.1),
+                    public_publication::Rejected::Builder(_) => editor.discarded(&prepared_at,&r.1),
+                },
         }
     }),
 {
@@ -762,8 +769,13 @@ fn publish_output<T,K,D,F,S,P,B,C,const MUSL:bool>(
             let (report,after,receipt) = run_built_stage(terminal,actor,built,editor,signals,process,target);
             (report,after,Ghost((before_run,result,Some(receipt@))))
         },
-        Err((report,_)) => {
-            let after = editor.drop_unused(actor);
+        Err((report,rejected)) => {
+            let mut after = editor.drop_unused(actor);
+            if let public_publication::Rejected::Reservation(unused) = rejected {
+                let ghost after_editor = after;
+                after.drop_unused_builder(unused);
+                proof { crate::native_commit::retain(&before_run,&after_editor,&after); }
+            }
             (report,after,Ghost((before_run,result,None)))
         },
     }

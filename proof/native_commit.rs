@@ -42,6 +42,7 @@ pub(super) enum Call {
     Pipe2(u32, i32),
     // A completed caller invocation. Done acknowledges the checkpoint.
     BuilderReturned(Seq<u8>, bool),
+    UnusedBuilderDropped,
     CallerDropped(int, bool),
 }
 

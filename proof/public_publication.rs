@@ -396,6 +396,17 @@ pub(super) trait BuilderWorld: Create + StatusHistory {
     fn observe_builder_return(&mut self,staged:&[u8],reply:&Result<Command,Error>)
         ensures builder_returned(old(self),final(self),staged@,*reply is Ok),
             *reply matches Ok(command) ==> command_bindings(final(self),&command);
+
+    // The compiler check fixes the place of this caller destructor.
+    fn drop_unused_builder<B>(&mut self,builder:B)
+        ensures unused_builder_dropped(old(self),final(self));
+}
+
+pub(super) closed spec fn unused_builder_dropped<M:native_commit::Observations + ?Sized>(
+    before:&M,after:&M,
+) -> bool {
+    &&& after.history() == before.history().push((NativeCall::UnusedBuilderDropped,NativeReply::Done))
+    &&& native_commit::retains(before,after)
 }
 
 pub(super) open spec fn command_bindings<M:native_commit::Observations + ?Sized>(at_return:&M,command:&Command) -> bool {
@@ -415,8 +426,13 @@ fn build<M:BuilderWorld,B:FnOnce(&Vec<u8>)->Result<Command,Error>>(
     reply
 }
 
-pub(super) type Built<M,W> = Result<(reservation::Reserved<OutputPath,TempDir>,Command),
-    (RunResult<Error,W>,Ghost<Option<NativeCleanup<M>>>)>;
+pub(super) enum Rejected<M,B> {
+    Reservation(B),
+    Builder(Ghost<NativeCleanup<M>>),
+}
+
+pub(super) type Built<M,B,W> = Result<(reservation::Reserved<OutputPath,TempDir>,Command),
+    (RunResult<Error,W>,Rejected<M,B>)>;
 
 pub(super) closed spec fn staged_for<K:CwdKernel,S:PathIo,M:BuilderWorld>(
     input:Seq<u8>,target:crate::native_fcntl::Target,cwd:&Cwd<K>,stat:&S,actor:&M,
@@ -427,22 +443,22 @@ pub(super) closed spec fn staged_for<K:CwdKernel,S:PathIo,M:BuilderWorld>(
         && origin.is_prefix_of(actor.mkdirs()) && same_output_paths(owner,view)
 }
 
-spec fn after_builder<M:PathStatus,W>(
+spec fn after_builder<M:PathStatus,B,W>(
     owner:reservation::Reserved<Vec<u8>,TempDir>, target:crate::native_fcntl::Target,
-    at_return:&M, after:&M, reply:Result<Command,Error>, result:Built<M,W>,
+    at_return:&M, after:&M, reply:Result<Command,Error>, result:Built<M,B,W>,
 ) -> bool {
     match reply {
         Ok(command) => result matches Ok((view,built)) &&
             built == command && same_output_paths(owner,view) && *after == *at_return,
-        Err(error) => result matches Err((report,receipt)) && receipt@ matches Some(cleanup) &&
-            rejected_builder(at_return,after,target,owner._directory.path@,error,report,cleanup),
+        Err(error) => result matches Err((report,Rejected::Builder(receipt))) &&
+            rejected_builder(at_return,after,target,owner._directory.path@,error,report,receipt@),
     }
 }
 
 #[verifier::prophetic]
 spec fn prepared_builder<K,S,M,B,W>(
     input:Seq<u8>,target:crate::native_fcntl::Target,cwd:&Cwd<K>,stat:&S,command:B,
-    actor:&M,result:Built<M,W>,
+    actor:&M,result:Built<M,B,W>,
 ) -> bool
     where K:CwdKernel, S:PathIo, M:BuilderWorld<MkdirScope=CoordinateScope>+PathStatus,
         B:FnOnce(&Vec<u8>)->Result<Command,Error>,
@@ -475,14 +491,14 @@ pub(super) closed spec fn builder_domain<K,S,M,B>(
 #[verifier::prophetic]
 pub(super) closed spec fn preparation_returned<K,S,M,B,W>(
     input:Seq<u8>,target:crate::native_fcntl::Target,cwd:&Cwd<K>,stat:&S,command:B,
-    actor:&M,result:Built<M,W>,
+    actor:&M,result:Built<M,B,W>,
 ) -> bool
     where K:CwdKernel, S:PathIo, M:BuilderWorld<MkdirScope=CoordinateScope>+PathStatus,
         B:FnOnce(&Vec<u8>)->Result<Command,Error>,
 {
     match result {
-        Err((report,receipt)) if receipt@ is None => {
-            &&& report.cleanup == StagingCleanup::NoOwner
+        Err((report,Rejected::Reservation(unused))) => {
+            &&& unused == command && report.cleanup == StagingCleanup::NoOwner
             &&& report.outcome matches Err(error) && reserved(input,target,
                 cwd.observations(),stat.history(),actor.mkdirs(),Err(error))
         },
@@ -492,7 +508,7 @@ pub(super) closed spec fn preparation_returned<K,S,M,B,W>(
 
 pub(super) fn reserve_and_build<K,S,M,B,W>(
     cwd:&mut Cwd<K>, stat:&mut S, mut actor:M, target:crate::native_fcntl::Target, input:&[u8], command:B,
-) -> (r:(M,Built<M,W>))
+) -> (r:(M,Built<M,B,W>))
     where K:CwdKernel, S:PathIo, M:BuilderWorld<MkdirScope=CoordinateScope>+PathStatus,
         B:FnOnce(&Vec<u8>)->Result<Command,Error>,
     requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0, actor.mkdirs().len() == 0,
@@ -525,7 +541,7 @@ pub(super) fn reserve_and_build<K,S,M,B,W>(
                         assert(returned.represents_root(owner._directory.path@));
                     }
                     let (report,actor,receipt) = reject_builder(actor,target,Pending(reserved),error);
-                    (actor,Err((report,Ghost(Some(receipt@)))))
+                    (actor,Err((report,Rejected::Builder(receipt))))
                 },
             };
             let ghost provenance = result;
@@ -544,7 +560,7 @@ pub(super) fn reserve_and_build<K,S,M,B,W>(
         Err(e) => {
             let (outcome,cleanup) = pinned!("reservation-rejected.rs");
             let report = pinned!("producer-report.rs");
-            (actor,Err((report,Ghost(None))))
+            (actor,Err((report,Rejected::Reservation(command))))
         },
     }
 }
