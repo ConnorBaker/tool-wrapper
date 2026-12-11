@@ -69,6 +69,11 @@ verus! {
         child_guard(before) == child_guard(after)
     }
 
+    pub(super) open spec fn same_configuration<T:SignalState+?Sized>(before:&T,after:&T) -> bool {
+        &&& before.blocked() == after.blocked()
+        &&& forall|signal:i32| #[trigger] after.disposition(signal) == before.disposition(signal)
+    }
+
     pub(super) open spec fn undisturbed<T: Timeline + ?Sized>(before: &T, after: &T) -> bool {
         before.owner() == after.owner() && same_guard(before,after) && undrained(before.schedule(), after.schedule())
     }

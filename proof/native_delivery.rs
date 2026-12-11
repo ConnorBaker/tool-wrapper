@@ -126,7 +126,7 @@ verus! {
                 })),
                 sample(old(self).schedule(),final(self).schedule(),final(self).chronology().last()->Receive_0),
                 final(self).owner() == old(self).owner(), final(self).target() == old(self).target(),
-                wake::same_guard(old(self),final(self)),
+                wake::same_configuration(old(self),final(self)),
                 old(self).target() is Musl && raw == -4 ==>
                     final(self).receive_interrupts() < old(self).receive_interrupts();
 
@@ -136,7 +136,7 @@ verus! {
             ensures pending_errno(old(self).chronology()) == Some(error),
                 final(self).chronology() == old(self).chronology().push(ChildObservation::ReadErrno(error)),
                 final(self).schedule() == old(self).schedule(), final(self).target() == old(self).target(),
-                final(self).owner() == old(self).owner(), wake::same_guard(old(self),final(self));
+                final(self).owner() == old(self).owner(), wake::same_configuration(old(self),final(self));
     }
 
 
@@ -189,7 +189,7 @@ verus! {
             })),
             sample(old(io).schedule(),final(io).schedule(),final(io).chronology().last()->Receive_0),
             final(io).owner() == old(io).owner(), final(io).target() == old(io).target(),
-            wake::same_guard(old(io),final(io)),
+            wake::same_configuration(old(io),final(io)),
             old(io).target() is Musl && raw == -(EINTR as i64) ==>
                 final(io).receive_interrupts() < old(io).receive_interrupts(),
     {
@@ -201,7 +201,7 @@ verus! {
         requires old(io).target() is Gnu, timeout == 0, set.members() == watched(),
             *old(info) is None, wake::offered(old(io).schedule()),
         ensures final(io).target() == old(io).target(), final(io).owner() == old(io).owner(),
-            wake::same_guard(old(io),final(io)),
+            wake::same_configuration(old(io),final(io)),
             returned(old(io).chronology(),final(io).chronology(),request(old(io).target().abi(),*set),old(io).target()),
             sample(old(io).schedule(),final(io).schedule(),final(io).chronology().last()->Receive_0),
             result == signal_number(final(io).chronology().last()->Receive_0.raw),
@@ -217,7 +217,7 @@ verus! {
         requires old(io).target() is Musl, timeout == 0, set.members() == watched(),
             *old(info) is None, wake::offered(old(io).schedule()),
         ensures final(io).target() == old(io).target(), final(io).owner() == old(io).owner(),
-            wake::same_guard(old(io),final(io)),
+            wake::same_configuration(old(io),final(io)),
             returned(old(io).chronology(),final(io).chronology(),request(old(io).target().abi(),*set),old(io).target()),
             sample(old(io).schedule(),final(io).schedule(),final(io).chronology().last()->Receive_0),
             result == signal_number(final(io).chronology().last()->Receive_0.raw),
@@ -232,7 +232,7 @@ verus! {
             invariant timeout == 0, *info is None, set.members() == watched(),
                 target is Musl, target == old(io).target(), io.target() == target, nr == opcode(target.abi()),
                 boot == old(io).schedule(), initial == old(io).chronology(), call == request(target.abi(),*set),
-                io.owner() == old(io).owner(), wake::same_guard(old(io),io),
+                io.owner() == old(io).owner(), wake::same_configuration(old(io),io),
                 wake::offered(io.schedule()), wake::undrained(boot,io.schedule()),
                 wake::prefix(initial,io.chronology()), attempts(initial,io.chronology(),call,io.chronology().len() as int),
             decreases io.receive_interrupts(),
@@ -271,7 +271,7 @@ verus! {
     fn libc_wait<I: Receiver>(io: &mut I, set: &Mask, info: &mut Option<i32>) -> (result: i32)
         requires set.members() == watched(), *old(info) is None, wake::offered(old(io).schedule()),
         ensures final(io).target() == old(io).target(), final(io).owner() == old(io).owner(),
-            wake::same_guard(old(io),final(io)),
+            wake::same_configuration(old(io),final(io)),
             returned(old(io).chronology(),final(io).chronology(),request(old(io).target().abi(),*set),old(io).target()),
             sample(old(io).schedule(),final(io).schedule(),final(io).chronology().last()->Receive_0),
             result == signal_number(final(io).chronology().last()->Receive_0.raw),
@@ -380,7 +380,7 @@ fn read_code(info: Option<i32>) -> i32 {
 
 #[verus_spec(r =>
     requires result < 0 ==> pending_errno(old(io).chronology()) is Some,
-    ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
+    ensures final(io).owner() == old(io).owner(), wake::same_configuration(old(io),final(io)),
         final(io).schedule() == old(io).schedule(), final(io).target() == old(io).target(),
         result < 0 ==> {
             let error = pending_errno(old(io).chronology())->Some_0;
@@ -394,7 +394,7 @@ fn check_errno<I: Receiver>(io: &mut I, result: i32) -> Result<(), i32> {
 
 #[verus_spec(r =>
     requires watched_set.members() == watched(), wake::offered(old(io).schedule()),
-    ensures final(io).owner() == old(io).owner(), wake::same_guard(old(io),final(io)),
+    ensures final(io).owner() == old(io).owner(), wake::same_configuration(old(io),final(io)),
         final(io).target() == old(io).target(), wake::prefix(old(io).chronology(),final(io).chronology()),
         ({
             let received = signal_calls(final(io).chronology());

@@ -50,7 +50,7 @@ verus! {
     pub(super) trait Kernel: Timeline {
         fn kill(&mut self, number: u32, pid: usize, signal: usize) -> (raw: i64)
             requires number == KILL, signed(pid) != 0 && signed(pid) != -1,
-            ensures valid_reply(raw), wake::undisturbed(old(self),final(self)), final(self).chronology() == old(self).chronology().push(Observation::Kill(Kill {
+            ensures valid_reply(raw), wake::undisturbed(old(self),final(self)), wake::same_configuration(old(self),final(self)), final(self).chronology() == old(self).chronology().push(Observation::Kill(Kill {
                 number, address: signed(pid), signal: signed(signal), raw,
             }));
     }
@@ -110,7 +110,7 @@ pub(super) fn decode(raw: i64) -> Result<(), i32> {
 }
 
 #[verus_spec(r => requires pid > 0,
-    ensures wake::undisturbed(old(io),final(io)), attempted(final(io).chronology(), old(io).chronology(), pid, sig), r == reply(final(io).chronology().last()->Kill_0.raw),)]
+    ensures wake::undisturbed(old(io),final(io)), wake::same_configuration(old(io),final(io)), attempted(final(io).chronology(), old(io).chronology(), pid, sig), r == reply(final(io).chronology().last()->Kill_0.raw),)]
 pub(super) fn kill_process<I: Kernel>(io: &mut I, pid: i32, sig: i32) -> Result<(), i32> {
     proof_decl! { let ghost before = io.chronology(); }
     let r = include!(concat!(env!("RUSTIX_FORWARD"), "/process.rs"));
@@ -119,7 +119,7 @@ pub(super) fn kill_process<I: Kernel>(io: &mut I, pid: i32, sig: i32) -> Result<
 }
 
 #[verus_spec(r => requires pid > 1,
-    ensures wake::undisturbed(old(io),final(io)), attempted(final(io).chronology(), old(io).chronology(), (-pid) as i32, sig), r == reply(final(io).chronology().last()->Kill_0.raw),)]
+    ensures wake::undisturbed(old(io),final(io)), wake::same_configuration(old(io),final(io)), attempted(final(io).chronology(), old(io).chronology(), (-pid) as i32, sig), r == reply(final(io).chronology().last()->Kill_0.raw),)]
 fn kill_process_group<I: Kernel>(io: &mut I, pid: i32, sig: i32) -> Result<(), i32> {
     proof_decl! { let ghost before = io.chronology(); }
     let r = include!(concat!(env!("RUSTIX_FORWARD"), "/group.rs"));
@@ -131,7 +131,7 @@ fn kill_process_group<I: Kernel>(io: &mut I, pid: i32, sig: i32) -> Result<(), i
 /// outcome, including returning ESRCH and EINTR.
 #[verus_spec(
     requires 0 < child_id <= i32::MAX,
-    ensures wake::undisturbed(old(io),final(io)), match address(child_id as i32, target) {
+    ensures wake::undisturbed(old(io),final(io)), wake::same_configuration(old(io),final(io)), match address(child_id as i32, target) {
         Some(pid) => attempted(final(io).chronology(), old(io).chronology(), pid, signal),
         None => final(io).chronology() == old(io).chronology(),
     },
