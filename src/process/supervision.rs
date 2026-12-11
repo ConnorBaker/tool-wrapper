@@ -172,8 +172,8 @@ verus! {
     pub(super) open spec fn completed_attempt<E>(completed: reap::Completed<E>,
         chronology: Seq<wake::Observation>,
     ) -> Option<crate::native_wait::Attempt> {
-        match completed {
-            Ok(_) | Err((_,ChildCleanup::Reaped(_))) if chronology.len() > 0 => {
+        match (completed,chronology.len() > 0) {
+            (Ok(_),true) | (Err((_,ChildCleanup::Reaped(_))),true) => {
                 match chronology.last() {
                     wake::Observation::Wait(attempt) => Some(attempt),
                     _ => None,
