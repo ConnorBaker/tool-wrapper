@@ -185,6 +185,7 @@
                   ];
                 }
                 ''
+                  cat ${import ./nix/directory-unwind.nix { inherit pkgs; }}/receipt
                   wrapper=${lib.getExe config.packages.tool-wrapper}
                   headers=$(readelf -lW -dW "$wrapper")
                   if grep -Eq '^[[:space:]]+INTERP[[:space:]]|\(NEEDED\)' <<< "$headers"; then

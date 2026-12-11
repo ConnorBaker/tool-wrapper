@@ -811,12 +811,31 @@ allocator and lock operations. The contract covers exclusively owned
 streams with no foreign POSIX AIO or cancellation affecting this slot.
 Rust's optional diagnostic `F_GETFD` precedes the release on an already
 live descriptor. The proof's event order concerns the stream release and
-kernel close. Ancestor drops and process termination after a panic follow
-the runtime's separate contracts.
+kernel close.
 [Stream release proof](../proof/native_dirstream_close.rs) ·
 [Pinned release sources](../nix/native-dirstream-close.sh) ·
 [Linux closedir](https://man7.org/linux/man-pages/man3/closedir.3.html) ·
 [Linux descriptor release](https://man7.org/linux/man-pages/man2/close.2.html)
+
+The process gate checks the actual pinned standard-library recursion after
+drop elaboration on GNU and musl, on aarch64 and x86_64, with both Rust
+panic strategies. Both recursive call branches in the unwind build drop
+the initialized entry and then the iterator. The initiating iterator drop
+cannot reach another drop of that owner or the final namespace operation
+on unwind. Changing the ancestor's cleanup-termination edge to resume
+fails the check. The abort build has no unwind edge at those sites. Native
+fixtures call `std::fs::remove_dir_all` and report a simulated close error
+only after libc closes the real stream and the slot is observed released.
+They distinguish the committed prefix after a normal removal error, the
+same prefix after a panic that supersedes the error, a late close failure
+after descendant removal, ordered ancestor releases, double panic, and
+panic abort. The composition uses the stream retirement and strong-release
+laws above together with Rust's panic-runtime contract. Panic hooks, foreign
+cancellation, kernel/process teardown, and errors before retirement keep
+their own contracts.
+[Compiler check](../nix/tests/directory-unwind-mir.py) ·
+[Native fixture](../nix/tests/directory-unwind.py) ·
+[Maintained gate](../nix/directory-unwind.nix)
 
 One physical slot map now supplies both the full descriptor table and
 the directory-object bindings. The opening route inserts a fresh open
@@ -877,14 +896,12 @@ on the next read and translate a kernel `getdents64` `ENOENT` to exhaustion.
 Both free the stream and issue one close of its original slot. musl maps a
 kernel close `EINTR` to success. Rust also accepts a libc-level `EINTR`.
 Another reported close error causes Rust to panic after the attempt and
-precludes that frame's final removal. The proof tracks returning traversal
-and this local panic boundary. It assumes returning native operations,
-valid libc allocation and record initialization, thread-local errno, and
-stable ownership of live descriptor slots. Linux supplies successful-open
-identity, valid directory records and release of the still-owned slot on
-close, including interrupted close. Cancellation from foreign threads,
-allocator abort and ancestor effects after a panic require their separate
-runtime contracts.
+precludes that frame's final removal. The proof assumes returning native
+operations, valid libc allocation and record initialization, thread-local
+errno, and stable ownership of live descriptor slots. Linux supplies
+successful-open identity, valid directory records and release of the
+still-owned slot on close, including interrupted close. Cancellation from
+foreign threads and allocator abort remain separate runtime effects.
 [Linux directory records](https://man7.org/linux/man-pages/man2/getdents.2.html) ·
 [Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
 

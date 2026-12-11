@@ -746,12 +746,31 @@ the original slot. A completed close consumes the same stream allocation
 and slot even when Linux reports an interrupted close. GNU frees the
 allocation before closing the slot. musl closes the slot before freeing
 the allocation, preserves the close error through the free, and treats
-a kernel close interruption as success. The exhausted stream closes before the final removal
-of its own name through its parent. A child read or action error closes
-the same stream before the error returns. The Rust destructor accepts
-success and an interrupted close. A different close error can panic after
-the release attempt. Finite enumeration and returning native operations
-are progress premises. [Stream proof inventory](./verification.md#recursive-directory-stream-ownership)
+a kernel close interruption as success. The exhausted stream closes before
+the final removal of its own name through its parent. A returning error
+ends that level after its stream is retired. Completed unlink and directory
+removal effects stay in the namespace, in the order reported. The
+enclosing level can continue after a child action reports `ENOENT`.
+
+The first close error other than interruption starts a panic after release
+of that stream's allocation and slot. A pending return value is lost. The
+namespace reflects the same completed traversal prefix, including any
+already removed descendants. The panicking level and its ancestors
+perform no further traversal operations. In unwind mode each enclosing
+level drops the suspended child entry and its name, then the iterator that
+still owns its stream. The entry releases its shared occurrence and the
+iterator releases the last one. These drops retire streams from inner to
+outer. If an ancestor close also panics, cleanup terminates after that
+release. If every ancestor close returns, the original panic propagates
+out of the traversal. In abort mode no ancestor drop runs. Linux process
+teardown may release the remaining slots after abort. Panic hooks, drops
+outside the traversal, and other actors supply their own effects.
+
+This law assumes exclusively owned streams, returning scoped native
+operations and the selected Rust panic runtime. Completion of unwinding also
+assumes panic hooks and allocation cleanup return. Finite enumeration is a
+progress premise for the traversal.
+[Stream proof inventory](./verification.md#recursive-directory-stream-ownership)
 
 ## Publication
 
