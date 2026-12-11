@@ -8,6 +8,7 @@ pub(super) use crate::raw_sigaction::Action;
 use crate::raw_sigaction::Restorer;
 use crate::raw_signals::{effective, saved as saved_member_set};
 use crate::signals::{self, KernelAction, MaskChange, Phase, SignalIo};
+use crate::wake::{Schedule, Scheduled};
 use crate::{raw_sigaction, raw_signals};
 use vstd::{iset::ISet, prelude::*};
 
@@ -336,12 +337,21 @@ proof fn never_lends(start:Stage,calls:Seq<Call>)
 pub(super) struct LinuxSignalIo<K: Linux> { kernel: K, watched: Ghost<Mask> }
 
 impl<K:raw_sigaction::Kernel,const MUSL:bool> LinuxSignalIo<Bound<K,MUSL>> {
+    pub(super) closed spec fn signal_schedule(&self) -> Option<Schedule> {
+        match self.kernel.native {
+            Some(native) => Some(native.schedule()),
+            None => None,
+        }
+    }
+
     pub(super) fn lend(&mut self) -> (native:K)
         requires old(self).phase() is Ready,
         ensures final(self).phase() is Supervising,
             signals::extended(old(self),final(self),0),
             signals::phase_at(final(self),final(self).observations().len() as int) == old(self).phase(),
             signals::child_observation(&native) == old(self).child_observation(),
+            old(self).signal_schedule() == Some(native.schedule()),
+            final(self).signal_schedule() is None,
     {
         self.kernel.native.take().unwrap()
     }
@@ -351,6 +361,7 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> LinuxSignalIo<Bound<K,MUSL>> {
         ensures signals::extended(old(self),final(self),0),
             final(self).phase() == signals::phase_at(old(self),old(self).observations().len() as int),
             final(self).child_observation() == signals::child_observation(&native),
+            final(self).signal_schedule() == Some(native.schedule()),
     {
         proof {
             never_lends(self.starting_phase(),self.kernel.calls());

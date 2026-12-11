@@ -1799,8 +1799,14 @@ restore the saved values in scope order. A failed internal restore may
 keep additional signals blocked while preserving the wait guard. An
 ignored save failure can leave the libc slot without an initialized mask.
 The checked admission assumes each internal save succeeds and atfork
-handlers preserve caller signal state. The forked child changes its own
-separate copy.
+handlers preserve caller signal state. The forked child changes its own separate copy. In the parent, neither
+fork nor the wait to reap a failed exec child drains an already pending
+SIGCHLD. This holds when the fork mask scopes keep SIGCHLD blocked, the
+disposition remains in place, and no other receiver consumes it. A
+successful spawn includes a due notification in the calling thread's
+pending set when the newly admitted child's notification time has passed
+at the return cut. A failed spawn can also leave a notification. A reaped
+status alone supplies no notification time.
 
 After a successful spawn, the calling thread supervises that child using its
 own post-fork signal state. The same thread restores the saved state after

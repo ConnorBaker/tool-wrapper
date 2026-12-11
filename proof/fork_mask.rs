@@ -112,12 +112,26 @@ spec fn scoped(entry:Mask,scope:Scope) -> bool {
     &&& (scope.save.1.previous matches Some(prior) ==> scope.restore.0.input == prior)
 }
 
-pub(crate) closed spec fn captured(receipt:Receipt) -> bool {
-    let inner = path(receipt.inner,seq![Op::Fork(receipt.fork.0)]);
-    let before_fork = match receipt.outer {
+spec fn inner_entry(receipt:Receipt) -> Mask {
+    match receipt.outer {
         Some(outer) => entered(receipt.entry,outer),
         None => receipt.entry,
-    };
+    }
+}
+
+pub(crate) closed spec fn protects_notification(receipt:Receipt) -> bool {
+    let entry = inner_entry(receipt);
+    let blocked = entered(entry,receipt.inner);
+    &&& receipt.entry.members().contains(17)
+    &&& entry.members().contains(17)
+    &&& blocked.members().contains(17)
+    &&& left(blocked,receipt.inner).members().contains(17)
+    &&& receipt.returned.members().contains(17)
+}
+
+pub(crate) closed spec fn captured(receipt:Receipt) -> bool {
+    let inner = path(receipt.inner,seq![Op::Fork(receipt.fork.0)]);
+    let before_fork = inner_entry(receipt);
     let after_fork = left(entered(before_fork,receipt.inner),receipt.inner);
     &&& scoped(before_fork,receipt.inner)
     &&& match receipt.outer {
@@ -172,7 +186,8 @@ proof fn preserve_scope(entry:Mask,scope:Scope,inside:Mask)
 
 pub(crate) proof fn parent_mask(receipt:Receipt)
     requires captured(receipt), saved(receipt),
-    ensures receipt.entry.members().contains(17) ==> receipt.returned.members().contains(17),
+    ensures receipt.entry.members().contains(17) ==> receipt.returned.members().contains(17)
+            && protects_notification(receipt),
         successful_restore(receipt) && normalized(receipt.entry) ==> receipt.returned == receipt.entry,
 {
     let inner = receipt.inner;
@@ -210,6 +225,7 @@ pub(crate) proof fn parent_mask(receipt:Receipt)
 proof fn lost_before_restore(target:Target)
     ensures exists|e:Receipt| #[trigger] captured(e) && !saved(e)
         && e.fork.1 == Ok(2i32) && e.entry.members().contains(17)
+        && !protects_notification(e)
         && !left(e.entry,e.inner).members().contains(17)
         && (target is Musl ==> e.returned == e.entry),
 {

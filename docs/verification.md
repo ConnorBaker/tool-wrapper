@@ -1253,8 +1253,14 @@ fork. In the returning musl model, a successful outer restore can hide
 an interval when an uninitialized inner restore lost the guard. A mask
 check after fork observes only the returned state. Admission assumes the
 raw saves complete successfully and that other participants preserve the
-calling thread's mask and disposition. The wrapper's report continues to
-use the original Rust launch result. Swapping the GNU save and restore
+calling thread's mask and disposition. The proof checks the intermediate
+mask cuts before applying the guarded Linux pending-set contract. The
+same parent pending state reaches the new child admission on success and
+returns to the signal adapter before restoration on failure. Only admission provides a
+new child timing epoch. A wait for an exec-failed child can reap its
+status without consuming SIGCHLD. This contract assumes no other receiver
+drains the shared or thread-local queue. The wrapper's report uses the
+original Rust launch result. Swapping the GNU save and restore
 in the pinned C body fails the exact operation order proof.
 [Native fork proof](../proof/fork_mask.rs) · [Source connection](../nix/fork-mask.sh) · [Launch receipt](../proof/launch_channel.rs)
 

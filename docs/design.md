@@ -625,11 +625,16 @@ A successful save blocks additional signals and saves the preceding
 mask atomically. A failed restore can leave additional signals blocked.
 With initialized saved masks, a signal blocked on entry stays blocked
 through the parent branch, including after a failed restore. The fork
-itself copies the mask into a different process. Its parent return leaves
-that thread's mask and disposition in place. This law assumes atfork
-handlers and other participants do not change the calling thread's mask
-or the process disposition. An ignored save failure can leave a scope
-with no initialized mask to restore and invalidates this guarantee.
+itself copies the mask into a different process. The parent keeps its
+own pending set. On a continuously guarded parent interval, fork and a
+status wait preserve a pending SIGCHLD and allow new arrivals. A successful
+spawn admits a new child's notification time against the returning parent's
+clock. A failed spawn keeps the prior epoch even when the launch path reaped
+a child after an exec error. This law assumes atfork handlers and other
+participants preserve the calling thread's mask and process disposition
+and leave blocked SIGCHLD for the wrapper to receive. An ignored save
+failure can leave a scope with no initialized mask to restore and
+invalidates this guarantee.
 [Native signal and fork boundary](./verification.md#lifecycle-proof-boundary)
 
 ### Deriving process completion

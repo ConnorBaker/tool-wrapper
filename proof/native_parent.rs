@@ -15,7 +15,7 @@ use crate::reap;
 use crate::signals::{self, SignalIo, SignalState};
 use crate::staged::Duplicate;
 use crate::supervision::DirectChild;
-use crate::wake::{self, Timeline};
+use crate::wake::{self, Schedule, Scheduled, Timeline};
 #[cfg(pinned_response)]
 use crate::{
     artifact_exact_write, command_drop, launch_channel, native_reservation::TempDir,
@@ -27,9 +27,48 @@ use supervised_command::{Child, Effect, HookBatch};
 
 verus! {
 
+// The parent observes a common elapsed clock but admits a fresh child epoch
+// only when spawn returns a handle. A failed launch can add a notification.
+#[cfg(pinned_response)]
+pub(crate) open spec fn pending_after_spawn(before:Schedule,after:Schedule,admitted:bool) -> bool {
+    &&& before.now <= after.now
+    &&& before.pending ==> after.pending
+    &&& if admitted { after.notify_at() <= after.now ==> after.pending }
+        else { wake::advances(before,after) }
+}
+
+#[cfg(pinned_response)]
+proof fn pending_cut_cases(terminal: crate::child::WaitStatus)
+    ensures ({
+        let before = Schedule { now:1, waitable_at:2, terminal, notify_delay:0, pending:true };
+        let rejected = Schedule { now:3, ..before };
+        let admitted = Schedule { now:3, waitable_at:3, notify_delay:0, ..before };
+        &&& pending_after_spawn(before,admitted,true)
+        &&& !pending_after_spawn(before,Schedule { pending:false, ..admitted },true)
+        &&& !pending_after_spawn(Schedule { pending:false, ..before },Schedule { pending:false, ..admitted },true)
+        &&& pending_after_spawn(Schedule { pending:false, ..before },rejected,false)
+        &&& pending_after_spawn(Schedule { pending:false, ..before },Schedule { pending:false, ..rejected },false)
+        &&& !pending_after_spawn(before,Schedule { pending:false, ..rejected },false)
+    }),
+{}
+
+#[cfg(pinned_response)]
+pub(crate) closed spec fn parent_mask_receipts<K: crate::native_commit::Observations>(entry:&K,returned:&K)
+    -> Seq<fork_mask::Receipt>
+{
+    returned.history().skip(entry.history().len() as int)
+        .filter_map(|event:(crate::native_commit::Call,crate::native_commit::Reply)|
+            match event.0 {
+                crate::native_commit::Call::ForkChannel(call) => launch_channel::mask_of(call),
+                _ => None,
+            })
+}
+
 // The private launch receipt supplies the actual native mask calls in the
 // same calling thread. Atfork handlers and other participants preserve its
-// signal configuration. Linux owns the new child identity and wait clock.
+// signal configuration and do not consume blocked SIGCHLD. A guarded
+// parent wait can reap a status without dequeuing this signal. Linux
+// supplies elapsed time and the new child's identity and notification time.
 #[cfg(pinned_response)]
 pub(crate) trait ForkTimeline: Linux<Error=Error> + native_group::Observed
     + response_stage::Fcntl<Lease, DuplicateFrame=(PipeHistory<Error>,Seq<launch_channel::Event>)> {
@@ -49,6 +88,8 @@ pub(crate) trait ForkTimeline: Linux<Error=Error> + native_group::Observed
                 &&& receipt.target == crate::native_stop::Kernel::target(&native)
                 &&& native.blocked() == receipt.returned
                 &&& fork_mask::saved(receipt)
+                &&& wake::guarded(&prior) && fork_mask::protects_notification(receipt) ==>
+                    pending_after_spawn(prior.schedule(),native.schedule(),true)
             }),
             final(self).pipe_history() == old(self).pipe_history(),
             final(self).table() == old(self).table(), final(self).trace() == old(self).trace(),
@@ -58,17 +99,15 @@ pub(crate) trait ForkTimeline: Linux<Error=Error> + native_group::Observed
         requires crate::native_commit::retains(&start@,self),
         ensures same_thread(&prior,&native), native.owner() == prior.owner(),
             ({
-                let receipts = self.history().skip(start@.history().len() as int)
-                    .filter_map(|event:(crate::native_commit::Call,crate::native_commit::Reply)|
-                        match event.0 {
-                            crate::native_commit::Call::ForkChannel(call) => launch_channel::mask_of(call),
-                            _ => None,
-                        });
-                if receipts.len() == 0 { native.blocked() == prior.blocked() } else {
+                let receipts = parent_mask_receipts(&start@,self);
+                &&& if receipts.len() == 0 { native.blocked() == prior.blocked() } else {
                     let receipt = receipts.last();
                     &&& fork_mask::captured(receipt) && fork_mask::saved(receipt)
                     &&& receipt.entry == prior.blocked() && native.blocked() == receipt.returned
                 }
+                &&& wake::guarded(&prior) &&
+                    (receipts.len() == 0 || fork_mask::protects_notification(receipts.last())) ==>
+                    pending_after_spawn(prior.schedule(),native.schedule(),false)
             });
 }
 
@@ -193,8 +232,15 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
         match launch_adapter(&mut self.pipes,command,watched) {
             Err(error) => {
                 let prior = signals.lend();
+                let ghost before = old(signals).signal_schedule()->Some_0;
                 let native = self.pipes.kernel.rejected(prior,Ghost(old(self).pipes.kernel));
+                proof {
+                    let receipts = parent_mask_receipts(&old(self).pipes.kernel,&self.pipes.kernel);
+                    if receipts.len() > 0 { fork_mask::parent_mask(receipts.last()); }
+                    assert(pending_after_spawn(before,native.schedule(),false));
+                }
                 signals.resume(native);
+                proof { assert(pending_after_spawn(before,signals.signal_schedule()->Some_0,false)); }
                 self.stage = Ghost(Stage::Failed(error));
                 Err(error)
             }
@@ -203,13 +249,16 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
                 process.observed_fork();
                 let ghost spawned = self.pipes.kernel;
                 let prior = signals.lend();
+                let ghost before = old(signals).signal_schedule()->Some_0;
                 let native = self.pipes.kernel.established(process,prior);
                 proof {
                     crate::native_commit::retain(&old(self).pipes.kernel,&spawned,&self.pipes.kernel);
                     fork_mask::parent_mask(process.fork_mask());
+                    assert(pending_after_spawn(before,native.schedule(),true));
                     child.output_peers(self.pipes.kernel.table());
                 }
                 let owned = native_child::admit(child,native,Ghost(group));
+                proof { assert(pending_after_spawn(before,owned.schedule(),true)); }
                 self.stage = Ghost(Stage::Spawned(owned.state().admission,*watched,None));
                 Ok(owned)
             }
