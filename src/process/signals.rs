@@ -152,6 +152,9 @@ verus! {
 proof_trait! {
     trait SignalIo {
         spec {
+            type Event;
+            spec fn observations(&self) -> Seq<Self::Event>;
+            spec fn phase_at(&self, cut:int) -> Phase<Self::Mask, Self::Child, Self::Error>;
             spec fn phase(&self) -> Phase<Self::Mask, Self::Child, Self::Error>;
             // Effective mask bits, as interpreted by the calling thread's ABI.
             spec fn members(mask: Self::Mask) -> ISet<i32>;
@@ -165,7 +168,8 @@ proof_trait! {
 
         fn block(&mut self, watched: &Self::Mask) -> (result: Result<Self::Mask, Self::Error>) {
             requires old(self).phase() == Phase::Setup(*watched),
-            ensures final(self).phase() == match result {
+            ensures extended(old(self),final(self),1),
+                final(self).phase() == match result {
                 Ok(mask) => Phase::Blocked(mask),
                 Err(error) => Phase::BlockFailed(error),
             },
@@ -175,7 +179,8 @@ proof_trait! {
 
         fn default_child(&mut self) -> (result: Result<Self::Child, Self::Error>) {
             requires old(self).phase() is Blocked,
-            ensures final(self).phase() == match result {
+            ensures extended(old(self),final(self),1),
+                final(self).phase() == match result {
                 Ok(child) => Phase::Ready(old(self).phase()->Blocked_0, child),
                 Err(error) => Phase::SetupFailed(old(self).phase()->Blocked_0, error),
             },
@@ -186,7 +191,8 @@ proof_trait! {
 
         fn restore_child(&mut self, child: &Self::Child) -> (result: Result<(), Self::Error>) {
             requires old(self).phase() matches Phase::Ready(_, saved) && saved == *child,
-            ensures final(self).phase() == Phase::ChildRestoreAttempted(old(self).phase()->Ready_0, *child, result),
+            ensures extended(old(self),final(self),1),
+                final(self).phase() == Phase::ChildRestoreAttempted(old(self).phase()->Ready_0, *child, result),
         }
 
         fn restore_mask(&mut self, mask: &Self::Mask) -> (result: Result<(), Self::Error>) {
@@ -194,7 +200,8 @@ proof_trait! {
                 Phase::SetupFailed(saved, _) | Phase::ChildRestoreAttempted(saved, _, _) => saved == *mask,
                 _ => false,
             },
-            ensures final(self).mask_change() matches Some(change) ==> change.after == Self::members(*mask),
+            ensures extended(old(self),final(self),1),
+                final(self).mask_change() matches Some(change) ==> change.after == Self::members(*mask),
                 final(self).mask_change() is Some <==> result is Ok,
                 final(self).phase() == match old(self).phase() {
                 Phase::SetupFailed(saved, error) => Phase::RollbackAttempted(saved, error, result),
@@ -206,6 +213,22 @@ proof_trait! {
 }
 
 verus! {
+    pub(super) open spec fn extended<S: SignalIo + ?Sized>(before:&S, after:&S, count:nat) -> bool {
+        &&& before.observations().is_prefix_of(after.observations())
+        &&& after.observations().len() == before.observations().len() + count
+        &&& after.phase_at(before.observations().len() as int) == before.phase()
+        &&& forall|i:int| 0 <= i <= before.observations().len()
+            ==> #[trigger] after.phase_at(i) == before.phase_at(i)
+    }
+
+    proof fn chain<S: SignalIo>(before:&S, cut:&S, after:&S, left:nat, right:nat)
+        requires extended(before,cut,left), extended(cut,after,right),
+        ensures extended(before,after,left+right),
+    {
+        assert(after.observations().take(before.observations().len() as int) =~= before.observations());
+        assert(after.phase_at(before.observations().len() as int) == cut.phase_at(before.observations().len() as int));
+    }
+
     pub(super) open spec fn restoration<M, A, E>(phase: Phase<M,A,E>, mask: M, action: A) -> Option<SignalRestoration<E>> {
         match phase {
             Phase::RestoreAttempted(m, a, disposition, mask_result) if m == mask && a == action =>
@@ -236,14 +259,15 @@ type SetupResult<M, A, E> = Result<(M, A), (E, SignalRestoration<E>)>;
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).phase() == Phase::Setup(*watched),
     ensures match result {
-        Ok((mask, child)) => final(io).phase() == Phase::Ready(mask, child)
+        Ok((mask, child)) => extended(old(io),final(io),2) && final(io).phase() == Phase::Ready(mask, child)
             && final(io).child_observation().0.members() =~=
                 old(io).child_observation().0.members().union(S::members(*watched))
             && final(io).child_observation().1.handler == 0
             && final(io).child_observation().1.flags & 3u64 == 0,
-        Err((error, SignalRestoration::Unchanged)) => final(io).phase() == Phase::BlockFailed(error),
+        Err((error, SignalRestoration::Unchanged)) => extended(old(io),final(io),1)
+            && final(io).phase() == Phase::BlockFailed(error),
         Err((error, SignalRestoration::Rollback { mask })) =>
-            final(io).phase() matches Phase::RollbackAttempted(saved, original, rollback) &&
+            extended(old(io),final(io),3) && final(io).phase() matches Phase::RollbackAttempted(saved, original, rollback) &&
                 original == error && rollback == mask && mask_boundary(final(io), saved),
         _ => false,
     },
@@ -256,10 +280,15 @@ pub(super) fn block<S: SignalIo>(
         Ok(mask) => mask,
         Err(error) => return Err((error, SignalRestoration::Unchanged)),
     };
-    match io.default_child() {
+    proof_decl! { let ghost blocked = *io; }
+    let installed = io.default_child();
+    proof! { chain(old(io),&blocked,io,1,1); }
+    match installed {
         Ok(child) => Ok((mask, child)),
         Err(error) => {
+            proof_decl! { let ghost failed = *io; }
             let mask = io.restore_mask(&mask);
+            proof! { chain(old(io),&failed,io,2,1); }
             Err((error, SignalRestoration::Rollback { mask }))
         }
     }
@@ -268,6 +297,7 @@ pub(super) fn block<S: SignalIo>(
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).phase() == Phase::Ready(*mask, *child),
     ensures mask_boundary(final(io), *mask), restoration(final(io).phase(), *mask, *child) == Some(result),
+        extended(old(io),final(io),2),
 ))]
 pub(super) fn restore<S: SignalIo>(
     io: &mut S,
@@ -275,7 +305,9 @@ pub(super) fn restore<S: SignalIo>(
     child: &S::Child,
 ) -> SignalRestoration<S::Error> {
     let disposition = io.restore_child(child);
+    proof_decl! { let ghost restored = *io; }
     let mask = io.restore_mask(mask);
+    proof! { chain(old(io),&restored,io,1,1); }
     SignalRestoration::Attempted { disposition, mask }
 }
 
