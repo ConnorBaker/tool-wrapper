@@ -787,6 +787,7 @@ verus! {
     use acquire::Acquire;
     use prepare::Entries;
     use crate::path_coordinates::WorkingDirectory;
+    use crate::public_files::{Cwd,CwdKernel};
 
     const ARM_FLOCK:u32=include!(concat!(env!("RUST_SCRATCH"),"/flock-aarch64.rs"));
     const X86_FLOCK:u32=include!(concat!(env!("RUST_SCRATCH"),"/flock-x86_64.rs"));
@@ -845,12 +846,12 @@ verus! {
     }
 
     struct NativeScratch<K:Linux,M,S,C,B,R> {
-        path:ScratchPath<K>, mkdir:M, status:S, cwd:C, flock:B, listing:R, target:Target,
+        path:ScratchPath<K>, mkdir:M, status:S, cwd:Cwd<C>, flock:B, listing:R, target:Target,
         anchor:Ghost<Option<(Seq<u8>,Result<(),Reason<i32>>)>>,
         candidate:Ghost<Candidate<K::File>>,
     }
 
-    impl<K:Linux,M:MakeDirectory,S:Status,C:WorkingDirectory<Error=i32>,B:Blocking,R:ReadDirectory> acquire::Acquire
+    impl<K:Linux,M:MakeDirectory,S:Status,C:CwdKernel,B:Blocking,R:ReadDirectory> acquire::Acquire
         for NativeScratch<K,M,S,C,B,R> where K::File:Slot {
         type Error=Error;
         type Handle=K::File;
@@ -863,12 +864,14 @@ verus! {
             &&& self.candidate@.owner matches Some(f) ==> self.path.1.table().contains_key(f.slot()) &&
                 self.path.1.table()[f.slot()].description==f.description()
             &&& self.listing.opened() is None
+            &&& C::libc()==self.target
+            &&& self.cwd.first_capture()
             &&& match self.anchor@ {
                 Some((input,r))=>public::anchored(input,self.cwd.observations(),self.path.0,r),
                 None=>self.cwd.observations().len()==0,
             }
         }
-        closed spec fn fresh(&self)->bool { self.anchor@ is None && self.cwd.observations().len()==0 }
+        closed spec fn fresh(&self)->bool { self.anchor@ is None && self.cwd.unused() && self.cwd.observations().len()==0 }
         closed spec fn descriptors(&self)->DescriptorTable { self.path.1.table() }
         closed spec fn slot(h:K::File)->u32 { h.slot() }
         closed spec fn description(h:K::File)->int { h.description() }
@@ -892,7 +895,10 @@ verus! {
         fn anchor(&mut self)->Result<(),Reason<Error>> {
             let ghost input=self.path.0@;
             let result=ScratchPath::anchor(&mut self.path,&mut self.cwd);
-            proof {self.anchor=Ghost(Some((input,result)));}
+            proof {
+                if self.cwd.observations().len()>0 { Cwd::<C>::first_sample(old(self).cwd,self.cwd); }
+                self.anchor=Ghost(Some((input,result)));
+            }
             match result {
                 Ok(())=>Ok(()),
                 Err(Reason::Io(error))=>Err(Reason::Io(Error::Os(error))),
@@ -954,12 +960,12 @@ verus! {
         }
     }
 
-    impl<K:Linux,M:MakeDirectory,S:Status,C:WorkingDirectory<Error=i32>,B:Blocking,R:ReadDirectory> super::public::Location
+    impl<K:Linux,M:MakeDirectory,S:Status,C:CwdKernel,B:Blocking,R:ReadDirectory> super::public::Location
         for NativeScratch<K,M,S,C,B,R> where K::File:Slot {
         fn export(&self)->(r:Vec<u8>) { self.path.0.clone() }
     }
 
-    impl<K:Linux,M:MakeDirectory,S:Status,C:WorkingDirectory<Error=i32>,B:Blocking,R:ReadDirectory>
+    impl<K:Linux,M:MakeDirectory,S:Status,C:CwdKernel,B:Blocking,R:ReadDirectory>
         NativeScratch<K,M,S,C,B,R> where K::File:Slot {
         fn acquire_with_marker<U:Credentials>(&mut self,uid:&U,marker:&[u8])
             ->(r:Result<ScratchDirectory<K::File>,ScratchAcquireError<Error>>)

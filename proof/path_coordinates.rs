@@ -74,13 +74,18 @@ verus! {
 
     pub(crate) enum ResolveError<E> { EmptyPath, CurrentDirectory(E) }
 
-    pub(crate) trait WorkingDirectory {
+    pub(crate) trait WorkingDirectory: Sized {
         spec fn observations(&self) -> Seq<Result<Seq<u8>,Self::Error>>;
+        spec fn sampled(before:Self, after:Self) -> bool;
         type Error;
         fn current_dir(&mut self) -> (r: Result<Vec<u8>,Self::Error>)
             ensures final(self).observations() == old(self).observations().push(
                 match r { Ok(path) => Ok(path@), Err(e) => Err(e) }),
-                r matches Ok(path) ==> clean_root(path@);
+                r matches Ok(path) ==> clean_root(path@), Self::sampled(*old(self), *final(self));
+    }
+
+    pub(crate) open spec fn cwd_effect<I:WorkingDirectory>(before:I,after:I) -> bool {
+        if after.observations().len() == 0 { after == before } else { I::sampled(before,after) }
     }
 
     pub(crate) closed spec fn resolution<E>(input: Seq<u8>, observations: Seq<Result<Seq<u8>,E>>,
@@ -286,7 +291,7 @@ fn has_double_root(path: &[u8]) -> bool {
 
 #[verus_spec(r => requires old(io).observations().len() == 0,
     path.len() == 0 || (terminal(path@,at_arg@) && bare_name(path@.skip(at_arg@))),
-    ensures resolution(path@,final(io).observations(),r),
+    ensures resolution(path@,final(io).observations(),r), cwd_effect(*old(io),*final(io)),
         r matches Ok(p) ==> final_name(p@,path@.skip(at_arg@)),)]
 fn absolute<I: WorkingDirectory>(
     io: &mut I,
@@ -298,7 +303,7 @@ fn absolute<I: WorkingDirectory>(
 
 #[verus_spec(r => requires old(io).observations().len() == 0, path.len() > 0,
     terminal(path@,at_arg@), bare_name(path@.skip(at_arg@)),
-    ensures resolution(path@,final(io).observations(),r),
+    ensures resolution(path@,final(io).observations(),r), cwd_effect(*old(io),*final(io)),
         r matches Ok(p) ==> final_name(p@,path@.skip(at_arg@)),)]
 fn absolute_unix<I: WorkingDirectory>(
     io: &mut I,
@@ -311,7 +316,7 @@ fn absolute_unix<I: WorkingDirectory>(
 
 #[verus_spec(r => requires old(io).observations().len() == 0,
     input.len() == 0 || (terminal(input@,at_arg@) && bare_name(input@.skip(at_arg@))),
-    ensures resolution(input@,final(io).observations(),r),
+    ensures resolution(input@,final(io).observations(),r), cwd_effect(*old(io),*final(io)),
         r matches Ok(p) ==> final_name(p@,input@.skip(at_arg@)),)]
 fn resolve<I: WorkingDirectory>(
     io: &mut I,
@@ -638,6 +643,7 @@ verus! {
         requires old(io).observations().len()==0,0<=at<path.len(),at==0 || path@[at-1]==b'/',
             crate::prepare::component(path@.skip(at)),
         ensures resolution(path@,final(io).observations(),match r {Ok(p)=>Ok(p),Err(e)=>Err(ResolveError::CurrentDirectory(e))}),
+            cwd_effect(*old(io),*final(io)),
             r matches Ok(p) ==> final_name(p@,path@.skip(at)),
     {
         let ghost name=path@.skip(at);

@@ -173,6 +173,7 @@ verus! {
         pub(super) fn anchor<I:coordinates::WorkingDirectory>(&mut self,io:&mut I)->(r:Result<(),Reason<I::Error>>)
             requires old(io).observations().len()==0,
             ensures anchored(old(self).0@,final(io).observations(),final(self).0,r), final(self).1==old(self).1,
+                coordinates::cwd_effect(*old(io),*final(io)),
         {
             let entry=include!(concat!(env!("RUST_SCRATCH"),"/public_entry.rs"))?;
             let ghost path=self.0@;

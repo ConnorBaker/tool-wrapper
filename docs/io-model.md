@@ -566,8 +566,10 @@ the attempted path with a reason. `InvalidDirectoryPath` means the input
 has no final ordinary name after removing trailing separators. It reports
 without resolving a path, acquiring a lock or changing a directory. The
 earlier components still use Linux resolution, including earlier symlinks.
-The lease retains the resulting absolute entry spelling. Applications can
-also match `InvalidMarkerName`, `UnsafeDirectory`, `InvalidMarker` or
+A valid relative spelling obtains its base through the same native `getcwd`
+adapter as the public path-mapping helper. A valid absolute spelling needs
+no working-directory lookup. The lease retains the resulting absolute entry
+spelling. Applications can also match `InvalidMarkerName`, `UnsafeDirectory`, `InvalidMarker` or
 `UnmarkedContents`.
 An operating-system error retains its original value and errno in `Io` and
 in the error's source chain. An error while clearing a valid marked directory

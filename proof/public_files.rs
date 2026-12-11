@@ -28,7 +28,9 @@ use vstd::prelude::*;
 
 #[path = "public_files_cwd.rs"]
 mod cwd_native;
-use cwd_native::{CwdKernel, Libc, Observation, getcwd, resolved};
+use crate::native_fcntl::Target as Libc;
+pub(crate) use cwd_native::CwdKernel;
+use cwd_native::{Observation, getcwd, resolved};
 
 verus! {
 
@@ -267,9 +269,22 @@ spec fn cwd_reply(r: Result<Vec<u8>,i32>) -> Result<Seq<u8>,i32> {
     match r { Ok(path) => Ok(path@), Err(error) => Err(error) }
 }
 
-struct Cwd<K> { kernel: K, calls: Ghost<Seq<CwdSample>> }
+pub(crate) struct Cwd<K> { kernel: K, calls: Ghost<Seq<CwdSample>> }
 
 impl<K:CwdKernel> Cwd<K> {
+    pub(crate) closed spec fn unused(&self) -> bool { self.calls@.len() == 0 }
+
+    pub(crate) closed spec fn first_capture(&self) -> bool {
+        self.unused() || cwd_capture(K::libc(), Seq::empty(), self.calls@, self.calls@.last().1)
+    }
+
+    pub(crate) proof fn first_sample(before:Self, after:Self)
+        requires before.unused(), WorkingDirectory::sampled(before,after),
+        ensures after.first_capture(),
+    {
+        assert(before.calls@ =~= Seq::empty());
+    }
+
     fn current_dir(&mut self) -> (result: Result<Vec<u8>,i32>)
         ensures cwd_capture(K::libc(),old(self).calls@,final(self).calls@,cwd_reply(result)),
             result matches Ok(path) ==> crate::path_coordinates::clean_root(path@),
@@ -324,6 +339,10 @@ impl<K:CwdKernel> WorkingDirectory for Cwd<K> {
 
     closed spec fn observations(&self) -> Seq<Result<Seq<u8>,i32>> {
         cwd_reports(self.calls@)
+    }
+
+    closed spec fn sampled(before:Self, after:Self) -> bool {
+        cwd_capture(K::libc(),before.calls@,after.calls@,after.calls@.last().1)
     }
 
     fn current_dir(&mut self) -> Result<Vec<u8>,i32> { Cwd::current_dir(self) }

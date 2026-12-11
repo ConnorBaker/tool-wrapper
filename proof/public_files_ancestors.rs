@@ -13,9 +13,9 @@ verus! {
 
 pub(super) type Identity = (u64,u64);
 
-pub(in crate::public_files) struct Entry {
-    pub(in crate::public_files) ino: u64,
-    pub(in crate::public_files) name: Vec<u8>,
+pub(crate) struct Entry {
+    pub(crate) ino: u64,
+    pub(crate) name: Vec<u8>,
 }
 
 type Bytes = Seq<u8>;
@@ -32,11 +32,11 @@ pub(crate) enum Event {
     Inspect(i32, Bytes, u32, Result<Stat,i32>),
 }
 
-pub(in crate::public_files) open spec fn row(r: Result<Option<Entry>,i32>) -> Result<Option<(u64,Bytes)>,i32> {
+pub(crate) open spec fn row(r: Result<Option<Entry>,i32>) -> Result<Option<(u64,Bytes)>,i32> {
     match r { Ok(Some(d)) => Ok(Some((d.ino,d.name@))), Ok(None) => Ok(None), Err(err) => Err(err) }
 }
 
-pub(in crate::public_files) open spec fn filename(name: Bytes) -> bool {
+pub(crate) open spec fn filename(name: Bytes) -> bool {
     name.len() > 0 && !name.contains(0) && !name.contains(b'/')
 }
 
@@ -60,7 +60,7 @@ pub(super) open spec fn selected(event: Event, fd: i32, child: Identity) -> Opti
     }
 }
 
-pub(in crate::public_files) trait Native {
+pub(crate) trait Native {
     spec fn live(&self) -> Set<i32>;
     spec fn events(&self) -> Seq<Event>;
     spec fn reads_left(&self) -> nat;

@@ -1,6 +1,7 @@
 //! Linux getcwd syscalls and pinned libc return paths for Rust's supplied buffer.
 
 use crate::native_commit::{Abi, musl_return};
+use crate::native_fcntl::Target as Libc;
 use crate::native_pipes::gnu_return;
 use crate::path_coordinates::clean_root;
 use ancestors::{Event, Hop, Native, reached, rejected, walk};
@@ -17,12 +18,9 @@ macro_rules! pinned {
 
 verus! {
 
-#[derive(Clone, Copy)]
-pub(super) enum Libc { Gnu(Abi), Musl(Abi) }
-
-pub(super) struct Raw {
-    pub(super) word: i64,
-    pub(super) initialized: Vec<u8>,
+pub(crate) struct Raw {
+    pub(crate) word: i64,
+    pub(crate) initialized: Vec<u8>,
 }
 
 type Bytes = Seq<u8>;
@@ -32,11 +30,11 @@ pub(super) enum Observation {
     Walk(usize, Result<Bytes,i32>, Seq<Event>, Seq<Hop>),
 }
 
-pub(super) open spec fn c_string(bytes: Bytes) -> bool {
+pub(crate) open spec fn c_string(bytes: Bytes) -> bool {
     bytes.len() > 0 && bytes.last() == 0 && !bytes.drop_last().contains(0)
 }
 
-pub(super) open spec fn c_path(bytes: Bytes, capacity: usize) -> bool {
+pub(crate) open spec fn c_path(bytes: Bytes, capacity: usize) -> bool {
     c_string(bytes) && 2 <= bytes.len() <= capacity && bytes[0] == b'/'
         && clean_root(bytes.drop_last())
 }
@@ -45,14 +43,14 @@ pub(super) open spec fn answer(result: Result<Vec<u8>,i32>) -> Result<Bytes,i32>
     match result { Ok(bytes) => Ok(bytes@), Err(errno) => Err(errno) }
 }
 
-pub(super) open spec fn opcode(libc: Libc) -> u32 {
+pub(crate) open spec fn opcode(libc: Libc) -> u32 {
     match libc {
         Libc::Gnu(Abi::Arm) | Libc::Musl(Abi::Arm) => 17,
         Libc::Gnu(Abi::X86) | Libc::Musl(Abi::X86) => 79,
     }
 }
 
-pub(super) trait CwdKernel: Native {
+pub(crate) trait CwdKernel: Native {
     spec fn libc() -> Libc;
 
     fn target(&self) -> (target: Libc) ensures target == Self::libc();
