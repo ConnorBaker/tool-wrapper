@@ -422,7 +422,7 @@ pub(super) closed spec fn staged_for<K:CwdKernel,S:PathIo,M:BuilderWorld>(
     input:Seq<u8>,target:crate::native_fcntl::Target,cwd:&Cwd<K>,stat:&S,actor:&M,
     view:reservation::Reserved<OutputPath,TempDir>,
 ) -> bool {
-    exists|origin:Seq<native_mkdir::Call>, owner:reservation::Reserved<Vec<u8>,TempDir>|
+    exists|origin:Seq<native_mkdir::Observation>, owner:reservation::Reserved<Vec<u8>,TempDir>|
         #[trigger] reserved(input,target,cwd.observations(),stat.history(),origin,Ok(owner))
         && origin.is_prefix_of(actor.mkdirs()) && same_output_paths(owner,view)
 }
