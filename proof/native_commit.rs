@@ -39,6 +39,8 @@ pub(super) enum Call {
     Unlink(u32, i32, Seq<u8>, u32),
     UnlinkPath(u32, Seq<u8>),
     Close(u32, i32),
+    // A completed caller invocation. Done acknowledges the checkpoint.
+    BuilderReturned(Seq<u8>, bool),
 }
 
 pub(super) enum Reply { Opened(i32), Done, Error(i32), Metadata(Stat), Flags(u32) }

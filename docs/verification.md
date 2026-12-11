@@ -329,17 +329,24 @@ destruction, and the original report keeps the recorded signal restoration.
 The source-linked builder handoff calls the native reservation and
 passes its exact staged child to the user's builder. A reservation error
 skips the call. Either returning builder result carries the same original
-directory owner. A returning builder error preserves the original cause
-at `BuildProducerCommand` and reports the retained owner's close from
+directory owner. The actual returning call supplies the exact command or
+error and one checkpoint in the existing native chronology. The external
+observation supplies the same actor's post-call state. The checkpoint
+retains older receipt prefixes and descriptor snapshots, while the current
+table and namespace can change even on a builder error. Skipping the
+checkpoint while returning the original callback result fails Verus.
+A returning builder error preserves the original cause at
+`BuildProducerCommand` and reports the retained owner's close from
 the filesystem left by the builder. The value and ownership handoff
-keeps the callback's usual invocation contract. Carrying the physical
-state from reservation through the callback to native supervision or
-directly to failed-builder cleanup remains open. The callback can add
-descriptors and change the staging tree. The required connection retains
-earlier observations, samples the new state at callback return and supplies
-that state to the next operation. A cleanup lookup error returns directly.
-A successful lookup needs to establish a currently resolved binding and a
-returning traversal scope, which can differ from the creation-time scope.
+keeps the callback's usual invocation contract. The actor from that
+checkpoint still needs to be consumed by native supervision or directly by
+failed-builder cleanup in the same production-linked proof.
+A cleanup lookup error returns directly. On success the proof selects
+the exact no-follow stat or statx reply supplying the returned metadata.
+The stable local lookup contract identifies the current binding and its
+directory classification in the same namespace map. The driver derives
+traversal admission after that observation and can use a different binding
+from the creation-time sample.
 Replacing the declined producer report with an invalid-path
 error fails the native completion theorem and the reservation result law
 after authenticating the changed shipping source. Attributing the builder

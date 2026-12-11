@@ -789,10 +789,23 @@ attempts recursive removal of its pathname and ignores the reply.
 Attributing that removal to the reserved directory requires continued
 binding stability. An unsuccessful cleanup can leave any prefix of the
 allowed removal effects.
-An initial no-follow lookup preserves the current namespace and returning
-context. If the staging pathname already has a stable traversal scope, a
-successful lookup inherits that scope. A failed lookup needs no traversable
-root and starts no removal.
+
+The producer calls the builder once after reservation returns an owner.
+The builder borrows the staged child and leaves its result and current
+process state to the next operation. A returning builder can alter
+descriptors and the namespace even when it returns an error. Earlier
+observations still describe their original points in time. The builder's
+return is a checkpoint in that order. Later operations use the state after
+the call, and cleanup resolves the retained owner's pathname again.
+
+The no-follow cleanup lookup names the retained absolute pathname.
+A successful kernel reply identifies the current binding and its type.
+For a stable local namespace whose traversal layout is represented,
+cleanup starts from that resolved entry. This permits a replacement
+binding. Attributing removal to the originally created directory
+requires the earlier binding-stability premise. A failed lookup
+preserves its original errno, needs no traversable root and starts no
+removal.
 [Reservation protocol](../src/output/reservation.rs)
 [Filesystem adapter](../src/output.rs) [Native refinement](../proof/native_reservation.rs)
 

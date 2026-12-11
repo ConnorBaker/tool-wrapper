@@ -56,7 +56,7 @@ runCommand "public-publication-branches" { } ''
     echo '}'
   } > "$out/discard-stage.rs"
   sed -n 's/^    let target = reserve(reservation, input);$/native::reserve_native(cwd,stat,mkdir,abi,input)/p' owner_scope > "$out/producer-reserve.rs"
-  sed -n 's/^        Ok(reserved) => match build.command(\([^)]*\)) {$/build(command,\1)/p' owner_scope > "$out/producer-build.rs"
+  sed -n 's/^        Ok(reserved) => match build.command(\([^)]*\)) {$/build(mkdir,command,\1)/p' owner_scope > "$out/producer-build.rs"
   sed -n '/^            Err(e) => [(]$/,/^            ),$/p' owner_scope |
     sed -e '1s/^ *Err(e) => //' -e '$s/,$//' \
       -e 's/resources.retire(reserved._directory)/reply/' > "$out/builder-rejected.rs"

@@ -8,11 +8,12 @@ use crate::publication::{
 };
 use crate::{
     completion,
-    native_commit::Abi,
+    native_commit::{self, Abi, Call as NativeCall, Reply as NativeReply},
     native_direct_output::PathIo,
     native_directory::Physical,
     native_mkdir,
     native_named_entry::CurrentRoot as PathStatus,
+    native_path_status::History as StatusHistory,
     native_reservation::{
         Create, NativeCleanup, ReservationIo, TempDir, admits_cleanup, cleaned, cleanup_result,
         cleanup_retains, reserve_native, reserved, reserved_binding,
@@ -352,30 +353,54 @@ fn reject_builder<I:PathStatus,P,W>(
     (result,actor,receipt)
 }
 
-// The borrowed argument to a builder is the same retained staged path. Its
-// own behavior follows its contract at this invocation.
-fn build<P,C,E,B:FnOnce(&P)->Result<C,E>>(command:B,staged:&P) -> (r:Result<C,E>)
+spec fn builder_returned<M:Create+StatusHistory>(before:&M,after:&M,staged:Seq<u8>,built:bool) -> bool {
+    &&& after.history() == before.history().push((
+        NativeCall::BuilderReturned(staged,built),NativeReply::Done))
+    &&& native_commit::retains(before,after)
+    &&& native_commit::current_slots(after) == after.slots()
+    &&& before.mkdirs().is_prefix_of(after.mkdirs())
+    &&& before.status_history().is_prefix_of(after.status_history())
+    &&& before.frame().unlinks.is_prefix_of(after.frame().unlinks)
+    &&& after.native_target() == before.native_target()
+}
+
+trait BuilderWorld: Create + StatusHistory {
+    // Observe this process at the actual caller invocation's return.
+    fn observe_builder_return<C,E>(&mut self,staged:&[u8],reply:&Result<C,E>)
+        ensures builder_returned(old(self),final(self),staged@,*reply is Ok);
+}
+
+fn build<M:BuilderWorld,C,E,B:FnOnce(&Vec<u8>)->Result<C,E>>(
+    actor:&mut M,command:B,staged:&Vec<u8>,
+) -> (r:Result<C,E>)
     requires command.requires((staged,)),
     ensures command.ensures((staged,),r),
+        builder_returned(old(actor),final(actor),staged@,r is Ok),
 {
-    pinned!("build.rs")
+    let reply = pinned!("build.rs");
+    actor.observe_builder_return(staged.as_slice(),&reply);
+    reply
 }
 
 fn reserve_and_build<K,S,M,B,C,E>(
     cwd:&mut Cwd<K>, stat:&mut S, mkdir:&mut M, abi:Abi, input:&[u8], command:B,
 ) -> (r:Result<(reservation::Reserved<Vec<u8>,TempDir>,Result<C,E>),
     PublicationError<ReservationIo<i32>>>)
-    where K:CwdKernel, S:PathIo, M:Create, B:FnOnce(&Vec<u8>)->Result<C,E>,
+    where K:CwdKernel, S:PathIo, M:BuilderWorld, B:FnOnce(&Vec<u8>)->Result<C,E>,
     requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0, old(mkdir).mkdirs().len() == 0,
         K::libc() == old(mkdir).native_target(), abi == old(mkdir).native_target().abi(),
         forall|c:Cwd<K>,s:S,m:M,owner:reservation::Reserved<Vec<u8>,TempDir>|
             #[trigger] reserved(input@,old(mkdir).native_target(),
                 c.observations(),s.history(),m.mkdirs(),Ok(owner))
             ==> command.requires((&owner.staged,)),
-    ensures reserved(input@,old(mkdir).native_target(),
-        final(cwd).observations(),final(stat).history(),final(mkdir).mkdirs(),
-        match r { Ok((owner,_)) => Ok(owner), Err(error) => Err(error) }),
-        r matches Ok((owner,reply)) ==> command.ensures((&owner.staged,),reply),
+    ensures match r {
+            Err(error) => reserved(input@,old(mkdir).native_target(),
+                final(cwd).observations(),final(stat).history(),final(mkdir).mkdirs(),Err(error)),
+            Ok((owner,reply)) => command.ensures((&owner.staged,),reply)
+                && exists|before:M| #[trigger] builder_returned(&before,final(mkdir),owner.staged@,reply is Ok)
+                    && reserved(input@,old(mkdir).native_target(),
+                        final(cwd).observations(),final(stat).history(),before.mkdirs(),Ok(owner)),
+        },
         cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
 {
     use crate::native_reservation as native;
@@ -383,7 +408,9 @@ fn reserve_and_build<K,S,M,B,C,E>(
     proof { Cwd::<K>::first_effect(*old(cwd),*cwd); }
     match target {
         Ok(reserved) => {
+            let ghost before = *mkdir;
             let reply = pinned!("producer-build.rs");
+            proof { assert(builder_returned(&before,mkdir,reserved.staged@,reply is Ok)); }
             Ok((reserved,reply))
         },
         Err(error) => Err(error),
