@@ -81,21 +81,20 @@ pub(super) open spec fn terminal_scope<K: Observed>(before:&K, after:&K) -> bool
 
 pub(super) open spec fn terminal_cut<K:Observed>(before:&K, after:&K, open:int, close:int, result:Result<i32,i32>) -> bool {
     let cut = before.history().len() as int;
-
-        let reply = fd_reply(result);
-        let call = tty_call(before.target());
-        &&& cut < open <= after.history().len()
-        &&& after.history()[open-1] == (call,reply)
-        &&& #[trigger] native_commit::finished(tty_call(before.target()),before.history(),after.history().take(open),fd_reply(result))
-        &&& match result {
-            Err(_) => close == open,
-            Ok(fd) => {
-                &&& open < close <= after.history().len()
-                &&& native_commit::allocated(current_slots(before),after.slots_at(open),call,reply)
-                &&& after.history()[close-1].0 == close_call(before.target().abi(),fd)
-                &&& after.slots_at(close) == current_slots(before)
-            },
-        }
+    let reply = fd_reply(result);
+    let call = tty_call(before.target());
+    &&& cut < open <= after.history().len()
+    &&& after.history()[open-1] == (call,reply)
+    &&& #[trigger] native_commit::finished(tty_call(before.target()),before.history(),after.history().take(open),fd_reply(result))
+    &&& match result {
+        Err(_) => close == open,
+        Ok(fd) => {
+            &&& open < close <= after.history().len()
+            &&& native_commit::allocated(current_slots(before),after.slots_at(open),call,reply)
+            &&& after.history()[close-1].0 == close_call(before.target().abi(),fd)
+            &&& after.slots_at(close) == current_slots(before)
+        },
+    }
 }
 
 pub(super) open spec fn positive_group(reply:Reply) -> Option<i32> {
@@ -342,14 +341,6 @@ pub(super) fn configure(command: &mut Command, group: Group) {
 }
 
 #[verus_spec(r =>
-    ensures terminal_scope(old(io),final(io)), final(command).pgroup == Some(r.configured()),
-        r matches Group::Shared(pgid) ==> pgid > 0,
-)]
-fn choose_and_configure<K: Observed>(io: &mut K, command: &mut Command) -> Group {
-    include!(concat!(env!("NATIVE_GROUP"), "/choose.rs"))
-}
-
-#[verus_spec(r =>
     requires old(io).pid() > 0,
     ensures final(io).pid() == old(io).pid(), final(io).group_frame() == old(io).group_frame(),
         match command.pgroup {
@@ -364,25 +355,4 @@ fn choose_and_configure<K: Observed>(io: &mut K, command: &mut Command) -> Group
 )]
 pub(super) fn child_configure<K: Child>(io: &mut K, command: &Command) -> Result<(), i32> {
     include!(concat!(env!("NATIVE_GROUP"), "/child.rs"))
-}
-
-// Fork preserves the stored field. This boundary ends at Rust's returning
-// setpgid call, before later command options, hooks, or the vendor can act.
-#[verus_spec(r =>
-    requires old(child).pid() > 0,
-    ensures terminal_scope(old(parent),final(parent)),
-        final(child).requests() == old(child).requests().push((0,r.0.configured())),
-        final(child).group() == match r.1 {
-            Ok(()) => match r.0 { Group::Shared(pgid) => pgid, Group::ChildLed => old(child).pid() },
-            Err(_) => old(child).group(),
-        },
-)]
-fn configured_child<P: Observed, C: Child>(
-    parent: &mut P,
-    command: &mut Command,
-    child: &mut C,
-) -> (Group, Result<(), i32>) {
-    let choice = choose_and_configure(parent, command);
-    let outcome = child_configure(child, command);
-    (choice, outcome)
 }

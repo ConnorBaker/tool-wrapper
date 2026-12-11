@@ -1396,11 +1396,14 @@ shared job and the child-led group in a separate job. [Launch adapter](../src/pr
 The launch-group refinement starts with the controlling-terminal open
 and the wrapper's local process-group number. The open uses read-only,
 close-on-exec and no-controlling-terminal flags. The foreground probe
-uses the opened descriptor. The standard-stream probes use Rust's
-descriptors 2, 0 and 1. The pinned rustix `TIOCGPGRP` adapter accepts
-a positive returned group, treats zero as unsupported, and turns failures
-into absent observations at the selection boundary. The terminal scope
-preserves every prior descriptor observation. A failed open leaves the
+uses the opened descriptor. An open failure or nonpositive local group
+selects a child-led group without consulting the standard streams. A
+foreground reply equal to the positive local group selects that shared
+group. Otherwise the standard-stream probes address descriptors 2, 0 and 1
+in order, stopping at the first positive group. Any positive reply selects
+the local shared group. Three absent replies select a child-led group. The
+pinned rustix `TIOCGPGRP` adapter treats zero as unsupported and maps
+returning failures to absent observations at the selection boundary. The terminal scope preserves every prior descriptor observation. A failed open leaves the
 table unchanged. A successful open adds the lowest free slot and retires
 that exact owner once, even when the local group is zero or the foreground
 probe fails. The standard-stream probes see the restored table. A

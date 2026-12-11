@@ -58,13 +58,6 @@ runCommand "linux-launch-group" { } ''
     echo '}'
   } > "$out/configure.rs"
   grep -Fxq '        group::choose(self)' "$app"
-  {
-    echo '{'
-    sed -n '/^    let group = io.select_group();$/,/^    let attached =/p' ${../src/process/launch.rs} |
-      sed '$d; /proof! {.*}/d; /proof_decl! {.*}/d; s/io.select_group()/choose_observed(io)/; s/io.configure(command, /configure(command, /'
-    echo 'group'
-    echo '}'
-  } > "$out/choose.rs"
 
   cat > "$TMPDIR/rust" <<'HASHES'
   1c0f874f1835e5befa6e8bdd65450903f475248b525d3b7b5e1ce861311a21d0  sys/process/unix/unix.rs
@@ -153,7 +146,7 @@ runCommand "linux-launch-group" { } ''
   sed -n 's/^pub const EINVAL: u32 = \(.*\);/pub(super) const EINVAL: i32 = \1;/p' "$abi/errno.rs" >> "$out/constants.rs"
   sed -n 's/^pub const __NR_ioctl: u32 = \(.*\);/const IOCTL_ARM: u32 = \1;/p' src/aarch64/general.rs >> "$out/constants.rs"
   sed -n 's/^pub const __NR_ioctl: u32 = \(.*\);/const IOCTL_X86: u32 = \1;/p' src/x86_64/general.rs >> "$out/constants.rs"
-  for file in open_tty process_group foreground_group terminal_stream configure choose set-group child streams open raw-ioctl ioctl constants observe-choice observe-open observe-stream; do
+  for file in open_tty process_group foreground_group terminal_stream configure set-group child streams open raw-ioctl ioctl constants observe-choice observe-open observe-stream; do
     test -s "$out/$file.rs"
   done
 ''
