@@ -306,7 +306,7 @@ fn check_open<K: Linux>(io: &mut K, fd: i32) {
         retired(old(io),final(io),fd),
         final(io).pipe_history() == old(io).pipe_history(),
 )]
-pub(super) fn close_owned<K: Linux>(io: &mut K, fd:i32) {
+pub(super) fn close_owned<K: Linux>(io: &mut K, fd: i32) {
     proof_decl! { let ghost before = *io; }
     let target = io.open_target();
     proof! {
@@ -335,7 +335,7 @@ pub(super) fn close_owned<K: Linux>(io: &mut K, fd:i32) {
 fn close_holder<K: Linux>(io: &mut K, owner: Holder) {
     let fd = owner.as_raw_fd();
     proof! { use_type_invariant(&owner); }
-    close_owned(io,fd);
+    close_owned(io, fd);
 }
 
 #[verus_spec(r =>

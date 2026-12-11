@@ -12,8 +12,8 @@ use super::native_commit::{
     self, Abi, Call, Reply, arm, current_slots, extend as append_reply, fd_word,
     finished as open_finished, interrupted as open_interrupted, musl_return, x86,
 };
-use super::native_fcntl::Target as OpenTarget;
 use super::native_directory::{Slot as PhysicalSlot, Slots as PhysicalSlots};
+use super::native_fcntl::Target as OpenTarget;
 use super::native_stdio_guard::{self as low, Holder, PipeHistory};
 use super::signals::UnrestoredStop;
 use super::stdio_guard::{
@@ -702,13 +702,19 @@ spec fn duplicate_effect<K:Linux>(before:&K, after:&K, source:FileDesc, r:Result
     ensures duplicate_effect(old(io),final(io),*fd,r),
 )]
 fn duplicate_once<K: Linux>(
-    io:&mut K, source:i32, command:u32, minimum:i32, fd:&FileDesc,
-) -> Result<FileDesc,K::Error> {
+    io: &mut K,
+    source: i32,
+    command: u32,
+    minimum: i32,
+    fd: &FileDesc,
+) -> Result<FileDesc, K::Error> {
     proof_decl! { let ghost before = *io; }
     let target = io.open_target();
-    let (opcode, closing) = if matches!(target.architecture(),Abi::Arm) {
-        (arm::__NR_FCNTL,arm::__NR_CLOSE)
-    } else { (x86::__NR_FCNTL,x86::__NR_CLOSE) };
+    let (opcode, closing) = if matches!(target.architecture(), Abi::Arm) {
+        (arm::__NR_FCNTL, arm::__NR_CLOSE)
+    } else {
+        (x86::__NR_FCNTL, x86::__NR_CLOSE)
+    };
     proof! { io.descriptor_cut(); }
     let raw = match target {
         OpenTarget::Gnu(_) => include!(concat!(env!("NATIVE_PIPES"), "/gnu-owned-duplicate.rs")),
@@ -725,13 +731,16 @@ fn duplicate_once<K: Linux>(
             assert(io.table() =~= before.table().insert(copy,slots[copy].descriptor));
         }
     }
-    let (value,error) = match target {
+    let (value, error) = match target {
         OpenTarget::Gnu(_) => gnu_return(raw),
         OpenTarget::Musl(_) => musl_return(raw),
     };
-    match cvt_open(value,error) {
+    match cvt_open(value, error) {
         Ok(slot) => Ok(FileDesc {
-            slot, writer: fd.writer, object: fd.object, description: fd.description,
+            slot,
+            writer: fd.writer,
+            object: fd.object,
+            description: fd.description,
         }),
         Err(error) => Err(io.from_raw_error(error)),
     }
@@ -1173,10 +1182,10 @@ proof fn account(s0: DescriptorTable, s1: DescriptorTable, s2: DescriptorTable, 
         final(io).pipe_history().launches == old(io).pipe_history().launches,
         final(io).pipe_history().allocated == old(io).pipe_history().allocated,
 )]
-fn close_endpoint<K: Linux>(io:&mut K,end:FileDesc,input:bool) {
+fn close_endpoint<K: Linux>(io: &mut K, end: FileDesc, input: bool) {
     proof_decl! { let ghost before = *io; }
     let fd = end.as_raw_fd();
-    low::close_owned(io,fd);
+    low::close_owned(io, fd);
     if input {
         proof_decl! { let ghost closed = *io; }
         io.record_closed_input(verus_exec_expr!(Ghost(end)));
