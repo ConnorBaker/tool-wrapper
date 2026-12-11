@@ -99,11 +99,13 @@ pub(super) trait Linux: Sized + Bounds + crate::launch_channel::Linux<History=Pi
             )),
             unchanged_slots(old(self),final(self)),
             final(self).pipe_history() == old(self).pipe_history(),
-            final(self).error() == old(self).error();
+            final(self).error() == old(self).error(),
+            final(self).target() == old(self).target(), final(self).checks_ub() == old(self).checks_ub();
 
     fn write_fcntl_error(&mut self, errno: i32)
         ensures final(self).error() == errno, unchanged_history(old(self),final(self)),
-            final(self).pipe_history() == old(self).pipe_history();
+            final(self).pipe_history() == old(self).pipe_history(),
+            final(self).target() == old(self).target(), final(self).checks_ub() == old(self).checks_ub();
 
     fn last_error(&self) -> (r: Self::Error)
         ensures Self::raw_errno(r) == self.error();
@@ -128,7 +130,8 @@ pub(super) trait Linux: Sized + Bounds + crate::launch_channel::Linux<History=Pi
         ensures -4095 <= raw <= 0,
             final(self).history() == old(self).history().push((Call::Close(opcode,fd),unit_word(raw))),
             carrying_close(old(self),final(self),fd,unit_word(raw)),
-            final(self).pipe_history() == old(self).pipe_history();
+            final(self).pipe_history() == old(self).pipe_history(),
+            final(self).target() == old(self).target(), final(self).checks_ub() == old(self).checks_ub();
 
 }
 
@@ -139,6 +142,7 @@ pub(super) open spec fn status_flags(target: fcntl::Target, fd: i32) -> Call {
 spec fn sampled_flags<K: Linux>(before:&K, after:&K, fd:i32) -> bool {
     &&& retains(before,after)
     &&& current_slots(after) == current_slots(before)
+    &&& after.target() == before.target() && after.checks_ub() == before.checks_ub()
     &&& after.history() == before.history().push((
         status_flags(before.target(),fd),after.history().last().1))
 }
@@ -262,6 +266,7 @@ fn aio_slot(fd:i32) -> (r:i32)
 fn close_raw<K: Linux>(io:&mut K,target:fcntl::Target,fd:i32) -> (raw:i64)
     ensures final(io).history() == old(io).history().push((close_call(target.abi(),fd),unit_word(raw))),
         carrying_close(old(io),final(io),fd,unit_word(raw)),
+        final(io).target() == old(io).target(), final(io).checks_ub() == old(io).checks_ub(),
         final(io).pipe_history() == old(io).pipe_history(),
 {
     let opcode = match target {
@@ -280,6 +285,7 @@ fn close_raw<K: Linux>(io:&mut K,target:fcntl::Target,fd:i32) -> (raw:i64)
 pub(super) open spec fn retired<K: Linux>(before:&K, after:&K, fd:i32) -> bool {
     let count: nat = if before.checks_ub() { 2 } else { 1 };
     &&& retains(before,after)
+    &&& after.target() == before.target() && after.checks_ub() == before.checks_ub()
     &&& current_slots(after) == current_slots(before).remove(fd as u32)
     &&& after.history().last().0 == close_call(before.target().abi(),fd)
     &&& after.history().len() == before.history().len() + count
