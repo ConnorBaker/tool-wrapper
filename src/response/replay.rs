@@ -321,10 +321,11 @@ proof_trait! {
 }
 
 type SessionResult<T, K, E> = Result<ControlFlow<(), Option<(T, K)>>, E>;
+type ReplayResult<F, E> = SessionResult<Vec<Vec<u8>>, Owners<Arc<F>>, E>;
 
 verus! {
     pub(super) open spec fn returned<I: Session<F,E>,F,E>(root: Plan, depth: nat, before: I, after: I,
-        output: SessionResult<Vec<Vec<u8>>,Owners<Arc<I::File>>,E>) -> bool {
+        output: ReplayResult<I::File,E>) -> bool {
         let run = root.remaining(depth,0);
         let progress = after.progress();
         &&& traversal_result(before.progress(),progress,run.expansion.trace,
@@ -349,7 +350,7 @@ pub(super) fn session<F, E, I: Session<F, E>>(
     mut io: I,
     mut frame: F,
     depth: u8,
-) -> SessionResult<Vec<Vec<u8>>, Owners<Arc<I::File>>, E> {
+) -> ReplayResult<I::File, E> {
     proof_decl! { let ghost initial = io; let ghost root = I::plan(&frame); }
     let traversed = walk(&mut io, &mut frame, depth);
     proof_decl! { let ghost after = io; }
