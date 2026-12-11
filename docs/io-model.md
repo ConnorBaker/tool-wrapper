@@ -515,8 +515,9 @@ before a kernel directory request. This failure retains the coordinate and
 the original Rust error.
 
 The descriptor-relative listing opens a stream on the retained candidate’s
-procfs spelling. Its descriptor slot is fresh relative to the candidate and
-the prior descriptor table. Failure at open adds no slot. A returning setup
+procfs spelling. A successful open through that scoped procfs mount refers
+to the same inode through a new close-on-exec open description and a fresh
+slot. Stream allocation and iteration use that slot and its recorded inode. Failure at open adds no slot. A returning setup
 failure after open closes exactly the slot it obtained, once, and keeps the
 setup error even if that close returns an error. The iterator clears errno before
 each libc record read and skips `.` and `..`. GNU and musl read the next

@@ -157,7 +157,8 @@ proof_trait! {
         spec {
             spec fn view(&self) -> Listing<Self::Error>;
             spec fn connected(&self) -> bool;
-            spec fn cursor(&self) -> (u32, usize);
+            type Cursor;
+            spec fn cursor(&self) -> Self::Cursor;
             spec fn selected_key(&self, key:Self::Key) -> bool;
             spec fn parent(key: Self::Key) -> FileIdentity;
             spec fn name(key: Self::Key) -> Seq<u8>;

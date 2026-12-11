@@ -100,7 +100,7 @@ proof_trait! {
             spec fn admission(&self) -> Seq<Check<Self::Handle,Self::Error>>;
             spec fn locked(&self) -> Option<Self::Handle>;
             spec fn candidate(&self) -> Option<Self::Handle>;
-            spec fn listing_cursor(&self) -> Option<(u32, usize)>;
+            spec fn listing_cursor(&self) -> Option<<Self::Listing as Entries>::Cursor>;
             spec fn binding(&self) -> Option<FileIdentity>;
             spec fn initial_contents(&self, h: Self::Handle) -> prepare::Contents;
             // Number of opens remaining until a stable binding or a terminal error.
