@@ -398,7 +398,7 @@ pub(super) trait BuilderWorld: Create + StatusHistory {
             *reply matches Ok(command) ==> command_bindings(final(self),&command);
 }
 
-pub(super) open spec fn command_bindings<M:BuilderWorld>(at_return:&M,command:&Command) -> bool {
+pub(super) open spec fn command_bindings<M:native_commit::Observations + ?Sized>(at_return:&M,command:&Command) -> bool {
     captured_bindings(command.captures(),descriptors(native_commit::current_slots(at_return)))
 }
 

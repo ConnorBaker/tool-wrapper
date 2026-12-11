@@ -1468,9 +1468,17 @@ descriptor before entering supervision. It detects either output pipe
 and uses the launch driver's rejection and cleanup path. Existing
 file and null redirections provide child descriptors without an implicit
 parent pipe. The child can reconfigure its own descriptors in caller
-hooks or after exec. The refinement uses Rust's existing ownership and
-destructor rules for intermediate descriptors and relies on Linux
-allocating independent pipe objects and honoring close.
+hooks or after exec. Rust's destructor scopes release intermediate
+descriptors, with Linux honoring close on the owned slot. A returning
+atomic `pipe2(O_CLOEXEC)` either adds
+the two ordered endpoints of a fresh pipe or reports its errno with the
+descriptor table unchanged. The Rust owners keep the identities of the
+two slots returned by Linux. Both outcomes preserve all earlier table
+observations. The pinned GNU route propagates `ENOSYS`. The pinned musl
+route instead calls `pipe` and sets the close-on-exec flags separately
+on `ENOSYS`, ignoring failures from those flag writes. The atomic musl
+law requires an environment that supports `pipe2` and does not return
+that error for this request. Linux added the syscall in 2.6.27.
 [Native pipe refinement](../proof/native_pipes.rs) ·
 [Linux pipe allocation](https://man7.org/linux/man-pages/man2/pipe2.2.html) ·
 [Linux descriptor close](https://man7.org/linux/man-pages/man2/close.2.html)
