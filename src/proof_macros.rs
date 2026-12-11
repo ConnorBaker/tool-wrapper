@@ -79,11 +79,13 @@ macro_rules! observed_trait {
             trait $trait <$($parameter),+> {
                 spec {
                     spec fn events(&self) -> Seq<$event <$($parameter),+>>;
-                    $(spec fn $active(&self) -> bool;
+                    $(type Scope;
+                      spec fn scope(&self) -> Self::Scope;
+                      spec fn $active(&self) -> bool;
                       spec fn $retired(&self) -> bool;
                       fn $finish(&mut self)
                         requires old(self).$active(),
-                        ensures final(self).$retired(), final(self).events() == old(self).events(),
+                        ensures final(self).$retired(), final(self).events() == old(self).events(), final(self).scope() == old(self).scope(),
                       ;)?
                 }
                 $(fn $fn(&mut self $(, $arg: observed_trait!(@type $pass $ty))*) -> (r: $reply) {
@@ -91,12 +93,17 @@ macro_rules! observed_trait {
                     ensures final(self).events() ==
                         old(self).events().push($event::$variant($(observed_trait!(@value $pass $arg),)* r)),
                         observed_trait!(@active [final(self)] $guard),
+                        observed_trait!(@scope [old(self)] [final(self)] $guard),
                 })*
             }
         }
     };
     (@active [$($io:tt)*] []) => { true };
     (@active [$($io:tt)*] [$active:ident]) => { ::vstd::prelude::verus_proof_expr!(($($io)*).$active()) };
+    (@scope [$($before:tt)*] [$($after:tt)*] []) => { true };
+    (@scope [$($before:tt)*] [$($after:tt)*] [$active:ident]) => {
+        ::vstd::prelude::verus_proof_expr!(($($after)*).scope() == ($($before)*).scope())
+    };
     (@trace bytes $ty:ty) => { ::vstd::seq::Seq<u8> };
     (@trace $pass:ident $ty:ty) => { $ty };
     (@type bytes $ty:ty) => { &$ty };

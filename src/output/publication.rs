@@ -345,7 +345,7 @@ pub(super) fn io<T, E>(
     ensures finished(final(fs).events(),*staged,*destination,mode,editor,r),
         commit_operands(final(fs).events(),*staged,*destination,mode),
         owner_operands(final(fs).events()),
-        final(fs).retired(),
+        final(fs).retired(), final(fs).scope() == old(fs).scope(),
 ))]
 pub(super) fn publish<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
     fs: &mut I,
@@ -366,7 +366,7 @@ pub(super) fn publish<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
     ensures finished(final(fs).events(),*staged,*destination,mode,editor,r),
         commit_operands(final(fs).events(),*staged,*destination,mode),
         owner_operands(final(fs).events()),
-        final(fs).active(),
+        final(fs).active(), final(fs).scope() == old(fs).scope(),
 ))]
 fn publish_in_scope<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
     fs: &mut I,

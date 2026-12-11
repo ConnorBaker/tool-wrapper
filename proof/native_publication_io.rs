@@ -173,6 +173,7 @@ macro_rules! observe_call {
             reveal(slot_step);
             append_slot_cut(&baseline,&$io.io.kernel,$io.start@,prior,mark);
             $io.cuts = Ghost(prior.push((after.len() as int,mark)));
+            $io.keep_scope(&previous);
             let event = project(mark,after.last());
             assert($io.events() =~= log.push(event));
             track_append(log,event,previous.staged,$io.staged,false);
@@ -1167,6 +1168,45 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         }
     }
 
+    pub(super) closed spec fn start_scope(actor:&I,target:Target) -> (Target,History,Seq<Slots>) {
+        let history = actor.history();
+        (target,history,Seq::new(history.len()+1, |cut:int| actor.slots_at(cut)))
+    }
+
+    proof fn keep_scope(&self, before:&Self)
+        requires self.start@ == before.start@, self.target == before.target,
+            0 <= self.start@ <= before.io.kernel.history().len(),
+            crate::native_commit::retains(&before.io.kernel,&self.io.kernel),
+        ensures self.scope() == before.scope(),
+    {
+        let prefix = self.start@;
+        let a = before.io.kernel;
+        let b = self.io.kernel;
+        assert(a.history().take(prefix) =~= b.history().take(prefix));
+        assert(Seq::new((prefix+1) as nat,|cut:int| a.slots_at(cut)) =~=
+            Seq::new((prefix+1) as nat,|cut:int| b.slots_at(cut)));
+    }
+
+    spec fn at_actor(&self,actor:I) -> Self {
+        Self { io:Inspect {kernel:actor, ..self.io}, ..*self }
+    }
+
+    pub(super) closed spec fn archived_on(&self,actor:&I) -> bool {
+        let after = self.at_actor(*actor);
+        &&& after.publication_descriptors() && after.native_receipts()
+        &&& after.events() == self.events() && after.retirement_cut() == self.retirement_cut()
+        &&& after.scope() == self.scope()
+    }
+
+    pub(super) proof fn archive(&self,actor:&I)
+        requires self.publication_descriptors(), crate::native_commit::retains(&self.actor(),actor),
+        ensures self.archived_on(actor),
+    {
+        let after = self.at_actor(*actor);
+        after.preserve_publication_descriptors(self);
+        after.keep_scope(self);
+    }
+
     pub(super) closed spec fn actor(&self) -> I { self.io.kernel }
 
     pub(super) closed spec fn slot_at_retirement(&self) -> Slots {
@@ -1175,17 +1215,24 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
 
     pub(super) closed spec fn libc_target(&self) -> Target { self.target }
 
+    pub(super) proof fn scope_target(&self)
+        ensures self.scope().0 == self.libc_target(),
+    {}
+
     pub(super) fn into_actor(self) -> (r:(I,Target))
         ensures r == (self.actor(),self.libc_target()),
     { (self.io.kernel,self.target) }
 
     pub(super) fn new(io:I, target:Target) -> (r:Self)
-        ensures r.events().len() == 0, r.active(),
+        ensures r.events().len() == 0, r.active(), r.actor() == io, r.libc_target() == target,
+            r.scope() == Self::start_scope(&io,target),
     {
         let ghost begin = io.history().len() as int;
         let abi = architecture(target);
-        Self { io: Inspect { kernel: io, abi, begin: Ghost(begin) }, target,
-            staged: None, parent: None, sealed: Ghost(false), start: Ghost(begin), cuts: Ghost(Seq::empty()) }
+        let result = Self { io: Inspect { kernel: io, abi, begin: Ghost(begin) }, target,
+            staged: None, parent: None, sealed: Ghost(false), start: Ghost(begin), cuts: Ghost(Seq::empty()) };
+        proof { assert(io.history().take(begin) =~= io.history()); }
+        result
 
     }
 }
@@ -1193,6 +1240,14 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
 
 verus! {
 impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Publication<P,File,C,Error> for Native<I,P,C> {
+    type Scope = (Target,History,Seq<Slots>);
+
+    closed spec fn scope(&self) -> Self::Scope {
+        let cut = self.start@;
+        (self.target,self.io.kernel.history().take(cut),
+            Seq::new((cut+1) as nat, |i:int| self.io.kernel.slots_at(i)))
+    }
+
     closed spec fn events(&self) -> Seq<Report<P,C>> {
         chronology(self.io.kernel.history(),self.cuts@)
     }
@@ -1208,6 +1263,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Publication<P,File,C,Error> for Nat
     }
 
     fn close_scope(&mut self) {
+        let ghost before = *self;
         let ghost baseline = self.io.kernel;
         close_owner(&mut self.io.kernel,self.target,self.parent);
         let ghost middle = self.io.kernel;
@@ -1219,6 +1275,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Publication<P,File,C,Error> for Nat
             assert(baseline.history().take(self.end()) =~= baseline.history());
             frozen_cuts(&baseline,after,self.io.abi,self.start@,self.cuts@);
             self.sealed = Ghost(true);
+            self.keep_scope(&before);
         }
     }
 

@@ -875,7 +875,12 @@ Dropping an unused value or unwinding invokes best-effort cleanup. For the
 producer entry, the directory stays owned during command construction and
 supervision. It is released on rejected construction or supervision and
 after a publication attempt. On producer rejection, closing the retained
-staging owner precedes dropping the uncalled editor. The caller's editor
+staging owner precedes dropping the uncalled editor. The original
+supervision report determines whether publication is attempted. The
+publication branch begins in the physical state at completion entry,
+with its previous native observations and descriptor samples intact.
+Both branches report the close of the retained staging owner separately
+from the producer or publication outcome. The caller's editor
 destructor can observe the filesystem after the attempted removal and make
 its own changes. A cleanup failure can leave the directory or
 some of its contents. The cleanup report preserves the dependency's

@@ -1,7 +1,7 @@
 //! Refine the pinned tempfile builder and owner used by the reservation adapter.
 
 use crate::{
-    native_commit::{Abi, Call as StatCall, Reply as StatReply},
+    native_commit::{self, Abi, Call as StatCall, Reply as StatReply},
     native_direct_output::PathIo,
     native_fcntl::Target,
     native_metadata::Stat,
@@ -326,6 +326,7 @@ pub(super) closed spec fn cleaned<K:Branch+PathStatus>(
 ) -> bool {
     let r = match attempt.result { Ok((s,_)) => Ok(s), Err(e) => Err(e) };
     &&& probe_received(before,&attempt.observed,target,path,r)
+    &&& native_commit::retains(before,after)
     &&& after.slots() == before.slots() && after.allocations() == before.allocations()
     &&& after.frame().unlinks.take(before.frame().unlinks.len() as int) == before.frame().unlinks
     &&& match attempt.result {
@@ -337,6 +338,14 @@ pub(super) closed spec fn cleaned<K:Branch+PathStatus>(
         },
     }
 }
+
+pub(super) proof fn cleanup_retains<K:Branch+PathStatus>(
+    before:&K, after:&K, target:Target, path:Seq<u8>, attempt:NativeCleanup<K>,
+)
+    requires cleaned(before,after,target,path,attempt),
+    ensures native_commit::retains(before,after),
+{}
+
 
 fn remove_staged<K:Branch+PathStatus>(mut io:K,target:Target,path:&[u8]) -> (r:(K,Result<(),i32>,Ghost<NativeCleanup<K>>))
     requires !path@.contains(0u8), admits_cleanup(&io,target,path@),
@@ -354,6 +363,7 @@ fn remove_staged<K:Branch+PathStatus>(mut io:K,target:Target,path:&[u8]) -> (r:(
         },
         Ok(s) => {
             let (io,reply) = run_named(io,target,path,Ok(s));
+            proof { native_commit::retain(&before,&observed,&io); }
             (io,reply,Ghost(NativeCleanup { observed, result:Ok((s,reply)) }))
         },
     }

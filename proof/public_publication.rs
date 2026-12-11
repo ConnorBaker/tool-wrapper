@@ -10,7 +10,7 @@ use crate::{
     completion,
     native_directory::Physical,
     native_path_status::Kernel as PathStatus,
-    native_reservation::{NativeCleanup, TempDir, admits_cleanup, cleaned, cleanup_result},
+    native_reservation::{NativeCleanup, TempDir, admits_cleanup, cleaned, cleanup_result, cleanup_retains},
     producer, publication, reservation,
     scratch_lease::{
         Branch,
@@ -92,9 +92,12 @@ impl<P:NativePath> Pending<P> {
             &&& closed.native_commit(self.0.staged,self.0.destination,self.0.mode)
             &&& cleaned(&closed.actor(),&r.1,closed.libc_target(),self.0._directory.path@,cleanup)
             &&& r.1.slots() == closed.slot_at_retirement()
+            &&& closed.archived_on(&r.1)
+            &&& closed.scope() == native.scope() && closed.libc_target() == native.libc_target()
             &&& r.0.cleanup == StagingCleanup::Attempted(cleanup_result(self.0._directory.path@,cleanup))
         }),
     {
+        let ghost started = native;
         let fs = &mut native;
         let outcome = pinned!("publish.rs");
         proof {
@@ -104,7 +107,14 @@ impl<P:NativePath> Pending<P> {
         }
         let ghost closed = native;
         let (actor,target) = native.into_actor();
-        pinned!("publish-close.rs")
+        let r = pinned!("publish-close.rs");
+        proof {
+            cleanup_retains(&closed.actor(),&r.1,target,self.0._directory.path@,r.2@.1);
+            closed.archive(&r.1);
+            closed.scope_target();
+            started.scope_target();
+        }
+        r
     }
 }
 
