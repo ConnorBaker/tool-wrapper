@@ -1723,6 +1723,12 @@ Returning hooks can change their captured mutable state while retaining
 their identities and retained owners. That state remains with the
 command and controls its cleanup.
 
+An attempted descriptor lease hook arms its own captured owner before
+the first descriptor flag request. A failed request may leave earlier
+flags cleared and still leaves that hook armed. A hook that was never
+called retains its previous state. A returning failure consumes the
+same command, giving each armed hook a best-effort restoration pass.
+
 Once the streams are ready, Rust acquires the environment read guard and
 enters native execution in the caller process. Successful replacement
 consumes the process without returning through the wrapper. A returning

@@ -162,12 +162,15 @@ pub(super) closed spec fn outcome(raw: i64) -> Result<(),ProcessError> {
 }
 
 pub(super) trait SetFd<F: OpenFile>: Table + Running {
+    type FlagFrame;
+    spec fn flag_frame(&self) -> Self::FlagFrame;
     spec fn changes(&self) -> Seq<FlagCall>;
 
     fn setfd(&mut self, number: u32, fd: &F, command: u32, flags: u32) -> (raw: i64)
         requires number == LINUX_FCNTL, command == 2, flags <= 1,
         ensures native_forward::valid_reply(raw),
             final(self).pid() == old(self).pid(),
+            final(self).flag_frame() == old(self).flag_frame(),
             final(self).changes() == old(self).changes().push(FlagCall { number, slot: fd.slot(), command, flags, raw }),
             raw == 0 ==> old(self).table().contains_key(fd.slot())
                 && old(self).table()[fd.slot()].description == fd.description(),
@@ -205,6 +208,7 @@ impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
         requires flags <= 1,
         ensures final(self).2@ == old(self).2@,
             final(self).0.pid() == old(self).0.pid(),
+            final(self).0.flag_frame() == old(self).0.flag_frame(),
             final(self).0.changes() == old(self).0.changes().push(final(self).0.changes().last()),
             ({
                 let call = final(self).0.changes().last();
@@ -227,8 +231,8 @@ impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
 impl<K: SetFd<F>, F: OpenFile> DescriptorFlags for LinuxFlags<K,F> {
     type File = F;
     type Error = ProcessError;
-    type Frame = i32;
-    open spec fn frame(&self) -> i32 { self.0.pid() }
+    type Frame = (i32,K::FlagFrame);
+    open spec fn frame(&self) -> Self::Frame { (self.0.pid(),self.0.flag_frame()) }
     open spec fn table(&self) -> DescriptorTable { self.0.table() }
     closed spec fn calls(&self) -> Calls<ProcessError> {
         self.0.changes().skip(self.2@ as int).map_values(|call:FlagCall| (call.slot,outcome(call.raw)))

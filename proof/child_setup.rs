@@ -1,9 +1,8 @@
 //! Refine Rust's fork-child setup through the prepared descriptor and command fields.
 
 use crate::inheritance::{DescriptorTable, after_exec};
-use crate::native_invocation::libc;
 use crate::stdio_guard::prepared as guarded;
-use crate::{command_setup, native_group, native_invocation, native_pipes, supervised_command};
+use crate::{command_setup, native_group, native_pipes, supervised_command};
 use supervised_command::child_cwd;
 use vstd::prelude::*;
 
@@ -117,50 +116,6 @@ pub(super) fn prepare<
         }};
     }
     include!(concat!(env!("RUST_EXEC_TAIL"), "/child-setup.rs"))
-}
-
-spec fn pipe_result<P: native_invocation::Linux>(before: &P, after: &P, r: Result<(),i32>) -> bool {
-    &&& after.image().0 == before.image().0
-    &&& after.frame() == before.frame()
-    &&& after.installed() == before.installed()
-    &&& after.image().1 == if r is Ok { libc::SIG_DFL } else { before.image().1 }
-    &&& after.errno_state() == match r {
-        Ok(()) => native_invocation::Errno::Clear,
-        Err(e) => native_invocation::Errno::Read(e),
-    }
-}
-
-pub(super) closed spec fn completed<
-    C: native_pipes::ForkChild + supervised_command::Child, I: command_setup::Linux,
-    G: native_group::Child, P: native_invocation::Linux,
->(
-    input: Inputs, tail: supervised_command::Dispatch, c0: &C, c1: &C,
-    i0: &I, i1: &I, g0: &G, g1: &G, p0: &P, p1: &P, r: Result<(),i32>,
-) -> bool {
-    ||| r is Err && p0 == p1 && prepared(input,c0,c1,i0,i1,g0,g1,r)
-    ||| exists|setup: C, signal: Result<(),i32>|
-        prepared(input,c0,&setup,i0,i1,g0,g1,Ok(()))
-            && pipe_result(p0,p1,signal)
-            && if signal is Err { c1 == &setup && r == signal }
-               else { supervised_command::dispatched(&setup,c1,tail,r) }
-}
-
-pub(super) fn do_exec<
-    C: native_pipes::ForkChild + supervised_command::Child, I: command_setup::Linux,
-    G: native_group::Child, P: native_invocation::Linux,
->(
-    input: Inputs, tail: supervised_command::Dispatch, child: &mut C,
-    ids: &mut I, group: &mut G, pipe: &mut P,
-) -> (r: Result<(),i32>)
-    requires admissible(input,old(child).table()), old(group).pid() > 0, tail.command == input.command,
-        crate::execvp::live_arguments(tail.program@,crate::execvp::argv_words(tail.argv)),
-        supervised_command::live_override(tail.env),
-        !(old(pipe).errno_state() is Pending), old(pipe).image().1 != libc::SIG_ERR,
-    ensures r is Ok ==> supervised_command::successful_replacement(final(child),crate::execvp::argv_words(tail.argv)),
-        completed(input,tail,old(child),final(child),old(ids),final(ids),
-                       old(group),final(group),old(pipe),final(pipe),r),
-{
-    include!(concat!(env!("RUST_EXEC_TAIL"), "/child-do-exec.rs"))
 }
 
 }

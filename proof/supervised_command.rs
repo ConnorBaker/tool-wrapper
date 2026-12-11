@@ -7,7 +7,7 @@ use crate::execvp;
 use crate::inheritance::{DescriptorTable, Table};
 use crate::native_group;
 use crate::native_invocation::{self, Errno, InstalledImage, Running, libc};
-use crate::native_pipes::{self, ChildPipes, Command, Prepare, Stdio, StdioPipes};
+use crate::native_pipes::{self, ChildPipes, Command, Prepare, Stdio, StdioPipes, native_parent};
 use vstd::prelude::*;
 
 macro_rules! pinned {
@@ -22,13 +22,16 @@ macro_rules! pinned {
 }
 
 macro_rules! check_hook_failure {
-    ($trace:expr, $ready:expr, $start:expr, $cwd:expr, $credentials:expr, $group:expr, $hooks:expr, $reply:expr) => {
+    ($trace:expr, $ready:expr, $start:expr, $cwd:expr, $credentials:expr, $group:expr, $hooks:expr,
+        $reply:expr, $initial:expr, $current:expr, $visited:expr) => {
         proof! {
             let setup = $ready@.skip($start.len() as int);
             let steps = $trace.skip($ready@.len() as int);
             assert($trace.skip($start.len() as int) =~= setup + steps + Seq::empty());
             if $reply is Err {
                 join_stages(setup, steps, Seq::empty(), $cwd, $credentials, $group, $hooks, $reply);
+                assert(steps == $visited@);
+                native_parent::retain_hooks(&$initial,&$current,steps,setup,Seq::empty());
             }
         }
     };
@@ -36,7 +39,8 @@ macro_rules! check_hook_failure {
 
 macro_rules! check_exec_attempt {
     ($trace:expr, $ready:expr, $before:expr, $start:expr, $cwd:expr,
-        $credentials:expr, $group:expr, $hooks:expr, $program:expr, $argv:expr, $env:expr, $reply:expr) => {
+        $credentials:expr, $group:expr, $hooks:expr, $program:expr, $argv:expr, $env:expr, $reply:expr,
+        $initial:expr, $current:expr, $visited:expr) => {
         proof! {
             let setup = $ready@.skip($start.len() as int);
             let steps = $before@.0.skip($ready@.len() as int);
@@ -48,6 +52,13 @@ macro_rules! check_exec_attempt {
             assert(is_exec(tail[index],$reply));
             assert($before@.0.is_prefix_of($trace));
             assert($trace.skip($start.len() as int) =~= setup + steps + tail);
+            assert(steps == $visited@);
+            assert(native_parent::no_hook_events(tail)) by {
+                assert forall|i:int| 0 <= i < tail.len() implies !(#[trigger] tail[i] is Hook) by {
+                    native_tail_has_no_hooks($program@,$argv@,$before@.1,$before@.2,address,exec_outcome(tail,address),i);
+                }
+            }
+            native_parent::retain_hooks(&$initial,&$current,steps,setup,tail);
             join_stages(setup, steps, tail, $cwd, $credentials, $group, $hooks, $reply);
             assert($start.is_prefix_of($before@.0));
             assert forall|i: int| 0 <= i < $start.len() implies #[trigger] $trace[i] == $start[i] by {
@@ -680,13 +691,14 @@ proof fn check_run<E>(start: Seq<ExecStep<E>>, end: Seq<ExecStep<E>>, input: &En
 }
 
 impl Command {
-    fn in_place<L: InPlace,M: Ordered>(&mut self,io: &mut L,default: Stdio) -> (end: End<L::Error>)
-        requires default is Inherit, admissible_native(old(self)), old(io).tail().pid() > 0,
+    fn in_place<L: InPlace,M: Ordered>(mut self,io: &mut L,default: Stdio) -> (r: (End<L::Error>,Command))
+        requires default is Inherit, admissible_native(&self), old(io).tail().pid() > 0,
         ensures old(io).history().is_prefix_of(final(io).history()),
-            in_place(*old(self),old(io).tail().table(),final(io).history().skip(old(io).history().len() as int),end),
-            refreshed(*old(self),*final(self)),
+            in_place(self,old(io).tail().table(),final(io).history().skip(old(io).history().len() as int),r.0),
+            refreshed(self,r.1,final(io).history().skip(old(io).history().len() as int)),
     {
         let ghost start = io.history();
+        let ghost initial = self;
         pinned!("in-place")
     }
 }
@@ -694,23 +706,30 @@ impl Command {
 pub(super) closed spec fn admissible_native(command:&Command) -> bool {
     &&& (command.cwd_bytes() matches Some(path) ==> !nul(path))
     &&& command.line.live()
+    &&& native_parent::direct_captures(command)
 }
 
-pub(super) closed spec fn same_configuration(prior:Command, current:Command) -> bool {
+pub(super) open spec fn same_configuration(prior:Command, current:Command) -> bool {
     current == (Command { saw_nul: current.saw_nul, hooks: current.hooks, ..prior })
         && current.fork_fields().1 == prior.fork_fields().1
+        && current.hooks@.len() == prior.hooks@.len()
 }
 
-pub(super) closed spec fn refreshed(old: Command, new:Command) -> bool {
-    same_configuration(old,new) && new.saw_nul == rejected(old)
+pub(super) closed spec fn refreshed<E>(old:Command, new:Command, steps:Seq<ExecStep<E>>) -> bool {
+    let log = if steps.len() >= 3 {
+        match steps[2] { ExecStep::Run(_,_,_,effects,_) => effects@, _ => Seq::empty() }
+    } else { Seq::empty() };
+    &&& same_configuration(old,new)
+    &&& new.saw_nul == rejected(old)
+    &&& native_parent::armed_after(&old,&new,log)
 }
 
-pub(super) fn in_place_exec<L: InPlace,M: Ordered>(command: &mut Command,io: &mut L)
-    -> (end: End<L::Error>)
-    requires admissible_native(old(command)), old(io).tail().pid() > 0,
+pub(super) fn in_place_exec<L: InPlace,M: Ordered>(command: Command,io: &mut L)
+    -> (r: (End<L::Error>,Command))
+    requires admissible_native(&command), old(io).tail().pid() > 0,
     ensures old(io).history().is_prefix_of(final(io).history()),
-        in_place(*old(command),old(io).tail().table(),final(io).history().skip(old(io).history().len() as int),end),
-        refreshed(*old(command),*final(command)),
+        in_place(command,old(io).tail().table(),final(io).history().skip(old(io).history().len() as int),r.0),
+        refreshed(command,r.1,final(io).history().skip(old(io).history().len() as int)),
 {
     pinned!("exec-extension")
 }
@@ -779,11 +798,6 @@ pub(super) trait Child: ChildState {
 
     // Caller hooks can observe and alter child state. Their effects and
     // whether they return are governed by each invocation's contract.
-    fn hook(&mut self, index: usize) -> (r: Result<(), i32>)
-        ensures final(self).pid() == old(self).pid(),
-            final(self).trace() == old(self).trace().push(Effect::Hook(
-            index, old(self).directory(), old(self).environ(), r));
-
     fn read_environ(&self) -> (value: usize)
         ensures value == self.environ();
 
@@ -958,17 +972,6 @@ pub(super) trait HookBatch {
                 && observed == index && reply == r;
 }
 
-impl<C: Child> HookBatch for C {
-    type Basis = i32;
-    closed spec fn hook_log(&self) -> Seq<Effect> { self.trace() }
-    closed spec fn limit(&self) -> nat { usize::MAX as nat }
-    closed spec fn basis(&self) -> i32 { self.pid() }
-    closed spec fn valid(&self) -> bool { true }
-    closed spec fn last_ok(&self,index:usize) -> bool { true }
-
-    fn visit(&mut self,index:usize) -> Result<(),i32> { run_hook(self,index) }
-}
-
 pub(super) fn run_hooks<C: HookBatch>(io: &mut C, count: usize) -> (r: Result<(), i32>)
     requires count <= old(io).limit(), old(io).valid(),
     ensures final(io).basis() == old(io).basis(), final(io).limit() == old(io).limit(), final(io).valid(),
@@ -1011,14 +1014,6 @@ pub(super) fn run_hooks<C: HookBatch>(io: &mut C, count: usize) -> (r: Result<()
     Ok(())
 }
 
-fn run_hook<C: Child>(io: &mut C,index: usize) -> (r: Result<(),i32>)
-    ensures final(io).pid() == old(io).pid(),
-        final(io).trace() == old(io).trace().push(Effect::Hook(
-        index, old(io).directory(), old(io).environ(), r)),
-{
-    pinned!("hook")
-}
-
 pub(super) open spec fn live_override(env:Option<&Env>) -> bool {
     env matches Some(rows) ==> rows.terminated()
 }
@@ -1056,6 +1051,12 @@ pub(super) closed spec fn attempt(program: Seq<u8>, argv: Seq<Bytes>, cwd: usize
         seq![Effect::InstallEnvironment(inherited)]
     } else { Seq::empty() }
 }
+
+proof fn native_tail_has_no_hooks(program:Seq<u8>,argv:Seq<Bytes>,cwd:usize,inherited:usize,
+    address:Option<usize>, outcome:Result<InstalledImage,i32>,i:int)
+    requires 0 <= i < attempt(program,argv,cwd,inherited,address,outcome).len(),
+    ensures !(attempt(program,argv,cwd,inherited,address,outcome)[i] is Hook),
+{}
 
 pub(super) open spec fn exec_outcome(log:Seq<Effect>, env:Option<usize>) -> Result<InstalledImage,i32> {
     log[if env is Some { 1 } else { 0 }]->Exec_4
@@ -1242,19 +1243,25 @@ proof fn join_remapping(original: Seq<Effect>, ready: Seq<Effect>, end: Seq<Effe
     assert(all.skip(1) =~= end.skip(ready.len() as int));
 }
 
-fn after_streams<C: DirectTail>(io: &mut C, command:&Command, env: Option<&Env>) -> (r: Result<(),StageError>)
-    requires old(io).pid() > 0, admissible_native(command), live_override(env),
-    ensures old(io).trace().is_prefix_of(final(io).trace()), final(io).pid() == old(io).pid(),
-        staged(final(io).trace().skip(old(io).trace().len() as int),command.cwd_bytes(),
-            command.credentials,command.pgroup,command.hooks.len(),code(r)),
-        r is Ok ==> successful_replacement(final(io),command.line.argv())
-            && final(io).trace().last()->Exec_0 == command.line.program(),
-        r is Ok ==> (env matches Some(rows) ==> environment_replaced(installed_image(final(io)),rows@)),
-        r matches Err(StageError::Hook(e)) ==> (
-            final(io).trace().last() matches Effect::Hook(_,_,_,Err(observed)) && observed == e),
-        r matches Err(StageError::Native(_)) ==> !(final(io).trace().last() is Hook),
+// These verification views thread the same command and process to expose
+// Rust's mutable borrow of the callback vector to the common visitor.
+fn after_streams<C: DirectTail>(mut io:C, command:Command, env:Option<&Env>)
+    -> (r:(C,Command,Result<(),StageError>))
+    requires io.pid() > 0, admissible_native(&command), live_override(env),
+    ensures io.trace().is_prefix_of(r.0.trace()), r.0.pid() == io.pid(),
+        same_configuration(command,r.1), r.1.saw_nul == command.saw_nul,
+        native_parent::armed_after(&command,&r.1,r.0.trace().skip(io.trace().len() as int)),
+        staged(r.0.trace().skip(io.trace().len() as int),command.cwd_bytes(),
+            command.credentials,command.pgroup,command.hooks.len(),code(r.2)),
+        r.2 is Ok ==> successful_replacement(&r.0,command.line.argv())
+            && r.0.trace().last()->Exec_0 == command.line.program(),
+        r.2 is Ok ==> (env matches Some(rows) ==> environment_replaced(installed_image(&r.0),rows@)),
+        r.2 matches Err(StageError::Hook(e)) ==> (
+            r.0.trace().last() matches Effect::Hook(_,_,_,Err(observed)) && observed == e),
+        r.2 matches Err(StageError::Native(_)) ==> !(r.0.trace().last() is Hook),
 {
     let ghost start = io.trace();
+    let ghost original = command;
     let cwd = command.get_cwd();
     let hooks = command.hooks.len();
     let credentials = command.credentials;
@@ -1262,39 +1269,62 @@ fn after_streams<C: DirectTail>(io: &mut C, command:&Command, env: Option<&Env>)
         ($effect:expr) => {
             match $effect {
                 Ok(unit) => { proof! { assert(unit == ()); } },
-                Err(error) => return Err(StageError::Native(error)),
+                Err(error) => {
+                    proof! {
+                        let prefix = io.trace().skip(start.len() as int);
+                        native_parent::no_hooks(&command,&command);
+                        assert(native_parent::no_hook_events(prefix));
+                        native_parent::retain_hooks(&command,&command,Seq::empty(),prefix,Seq::empty());
+                    }
+                    return (io,command,Err(StageError::Native(error)));
+                },
             }
         };
     }
     pinned!("child")
 }
 
-fn child<C: DirectTail>(io: &mut C, streams: &ChildPipes, command:&Command, env: Option<&Env>)
-    -> (r: Result<(),StageError>)
-    requires old(io).pid() > 0, admissible_native(command), live_override(env),
-    ensures old(io).trace().is_prefix_of(final(io).trace()), final(io).pid() == old(io).pid(),
-        after_remapping(final(io).trace().skip(old(io).trace().len() as int),streams,command.cwd_bytes(),
-            command.credentials,command.pgroup,command.hooks.len(),code(r)),
-        r is Ok ==> successful_replacement(final(io),command.line.argv())
-            && final(io).trace().last()->Exec_0 == command.line.program(),
-        r is Ok ==> (env matches Some(rows) ==> environment_replaced(installed_image(final(io)),rows@)),
-        r matches Err(StageError::Hook(e)) ==> (
-            final(io).trace().last() matches Effect::Hook(_,_,_,Err(observed)) && observed == e),
-        r matches Err(StageError::Native(_)) ==> !(final(io).trace().last() is Hook),
+fn child<C: DirectTail>(mut io:C, streams:&ChildPipes, command:Command, env:Option<&Env>)
+    -> (r:(C,Command,Result<(),StageError>))
+    requires io.pid() > 0, admissible_native(&command), live_override(env),
+    ensures io.trace().is_prefix_of(r.0.trace()), r.0.pid() == io.pid(),
+        same_configuration(command,r.1), r.1.saw_nul == command.saw_nul,
+        native_parent::armed_after(&command,&r.1,r.0.trace().skip(io.trace().len() as int)),
+        after_remapping(r.0.trace().skip(io.trace().len() as int),streams,command.cwd_bytes(),
+            command.credentials,command.pgroup,command.hooks.len(),code(r.2)),
+        r.2 is Ok ==> successful_replacement(&r.0,command.line.argv())
+            && r.0.trace().last()->Exec_0 == command.line.program(),
+        r.2 is Ok ==> (env matches Some(rows) ==> environment_replaced(installed_image(&r.0),rows@)),
+        r.2 matches Err(StageError::Hook(e)) ==> (
+            r.0.trace().last() matches Effect::Hook(_,_,_,Err(observed)) && observed == e),
+        r.2 matches Err(StageError::Native(_)) ==> !(r.0.trace().last() is Hook),
 {
     let ghost original = io.trace();
     let remapped = pinned!("remap");
-    if let Err(error) = remapped { return Err(StageError::Native(error)); }
-    let ghost ready = io.trace();
-    let reply = after_streams(io,command,env);
-    proof {
-        join_remapping(original,ready,io.trace(),streams,command.cwd_bytes(),command.credentials,
-            command.pgroup,command.hooks.len(),code(reply));
+    if let Err(error) = remapped {
+        proof {
+            let prefix = io.trace().skip(original.len() as int);
+            native_parent::no_hooks(&command,&command);
+            assert(prefix =~= seq![io.trace().last()]);
+            native_parent::retain_hooks(&command,&command,Seq::empty(),prefix,Seq::empty());
+        }
+        return (io,command,Err(StageError::Native(error)));
     }
-    reply
+    let ghost ready = io.trace();
+    let ghost configured = command;
+    let (io,command,reply) = after_streams(io,command,env);
+    proof {
+        join_remapping(original,ready,io.trace(),streams,configured.cwd_bytes(),configured.credentials,
+            configured.pgroup,configured.hooks.len(),code(reply));
+        let prefix = seq![ready.last()];
+        let remainder = io.trace().skip(ready.len() as int);
+        assert(io.trace().skip(original.len() as int) =~= prefix + remainder + Seq::empty());
+        native_parent::retain_hooks(&configured,&command,remainder,prefix,Seq::empty());
+    }
+    (io,command,reply)
 }
 
-pub(super) type CredentialFrame = (i32,DescriptorTable,usize,usize,Seq<Effect>,Seq<native_pipes::Move>);
+type CredentialFrame = (i32,DescriptorTable,usize,usize,Seq<Effect>,Seq<native_pipes::Move>);
 
 pub(super) closed spec fn credential_frame<C:Child + ?Sized>(io:&C) -> CredentialFrame {
     (io.pid(),io.table(),io.directory(),io.environ(),io.trace(),io.moves())
@@ -1362,6 +1392,7 @@ fn configure_final<C:DirectTail>(io:&mut C,command:&native_pipes::Command) -> (r
 
 pub(super) trait DirectTail: Child + native_pipes::ForkChild + command_setup::Linux<Frame=CredentialFrame>
     + native_group::Child<Frame=GroupFrame> + native_invocation::Linux<Auxiliary=SignalFrame>
+    + native_parent::CallerHooks
 {
     type Error;
     spec fn error(errno:i32) -> Self::Error;
@@ -1402,14 +1433,22 @@ pub(super) trait DirectTail: Child + native_pipes::ForkChild + command_setup::Li
             final(self).moves() == old(self).moves(),
             final(self).trace() == old(self).trace().push(Effect::StreamRemap(sources@,moves@,reply));
 
+    // Record the actual visited prefix on the current process without a syscall.
+    fn record_hooks(&mut self, ready:Ghost<Seq<Effect>>, visited:Ghost<Seq<Effect>>)
+        ensures final(self).pid() == old(self).pid(), final(self).table() == old(self).table(),
+            final(self).directory() == old(self).directory(), final(self).environ() == old(self).environ(),
+            final(self).moves() == old(self).moves(),
+            final(self).trace() == ready@ + visited@;
+
     fn errno_error(&self, errno:i32) -> (r: Self::Error)
         ensures r == Self::error(errno);
 
-    // The raw hook observation may denote a whole Rust error or terminal
-    // panic/exit. The callback supplies the exact outcome at this ordinal.
-    fn callback_end(&self,errno:i32) -> (r: End<Self::Error>)
+    // A captured lease produces the exact OS error. A caller closure may
+    // return its own whole error, unwind, abort, or replace the process.
+    fn callback_end(&self,errno:i32, lease:Ghost<bool>) -> (r: End<Self::Error>)
         requires self.trace().last() matches Effect::Hook(_,_,_,Err(e)) && e == errno,
-        ensures r == self.hook_end(), r != End::Failure(Failure::Nul);
+        ensures r == self.hook_end(), r != End::Failure(Failure::Nul),
+            lease@ ==> r == End::Failure(Failure::Native(Self::error(errno)));
 }
 
 spec fn tail_failure<E>(effects:Seq<Effect>, end:End<E>, errno:i32) -> bool {
@@ -1429,30 +1468,34 @@ spec fn matching_end<E>(command:&Command, streams:&ChildPipes, env:Option<Env>, 
         && after_remapping(effects,streams,cwd,command.credentials,command.pgroup,command.hooks.len(),Err(errno))
 }
 
-fn run_in_place<L:InPlace>(io:&mut L, command:&Command, prepared:ChildPipes, rows:Option<&Env>,
-    guard:&usize) -> (end:End<L::Error>)
-    requires old(io).history().last() == ExecStep::Lock(*guard), admissible_native(command), old(io).tail().pid() > 0,
+fn run_in_place<L:InPlace>(io:&mut L, command:Command, prepared:ChildPipes, rows:Option<&Env>,
+    guard:&usize) -> (r:(End<L::Error>,Command))
+    requires old(io).history().last() == ExecStep::Lock(*guard), admissible_native(&command), old(io).tail().pid() > 0,
         live_override(rows),
     ensures final(io).history() == old(io).history().push(
             ExecStep::Run(prepared,match rows { Some(env)=>Some(*env),None=>None },*guard,
-                Ghost(final(io).tail().trace().skip(old(io).tail().trace().len() as int)),end)),
+                Ghost(final(io).tail().trace().skip(old(io).tail().trace().len() as int)),r.0)),
         final(io).tail().pid() == old(io).tail().pid(),
-        matching_end(command,&prepared,crate::launch_channel::borrowed(rows),
-            final(io).tail().trace().skip(old(io).tail().trace().len() as int),end),
+        same_configuration(command,r.1), r.1.saw_nul == command.saw_nul,
+        native_parent::armed_after(&command,&r.1,final(io).tail().trace().skip(old(io).tail().trace().len() as int)),
+        matching_end(&command,&prepared,crate::launch_channel::borrowed(rows),
+            final(io).tail().trace().skip(old(io).tail().trace().len() as int),r.0),
 {
-    let mut tail = io.scope(&prepared,guard);
+    let ghost original = command;
+    let tail = io.scope(&prepared,guard);
     let ghost before = tail.trace();
-    let reply = child(&mut tail,&prepared,command,rows);
+    let (tail,command,reply) = child(tail,&prepared,command,rows);
     let end = match reply {
         Ok(()) => End::Replaced(Ghost(installed_image(&tail))),
         Err(StageError::Native(error)) => End::Failure(Failure::Native(tail.errno_error(error))),
-        Err(StageError::Hook(error)) => tail.callback_end(error),
+        Err(StageError::Hook(error)) =>
+            tail.callback_end(error,Ghost(native_parent::last_lease(&command,tail.trace()))),
     };
     proof {
         let seen = tail.trace().skip(before.len() as int);
-        let directory = command.cwd_bytes();
-        let hooks = command.hooks.len();
-        assert(after_remapping(seen,&prepared,directory,command.credentials,command.pgroup,hooks,code(reply)));
+        let directory = original.cwd_bytes();
+        let hooks = original.hooks.len();
+        assert(after_remapping(seen,&prepared,directory,original.credentials,original.pgroup,hooks,code(reply)));
         assert(seen.len() > 0);
         assert(seen.last() == tail.trace().last());
         match reply {
@@ -1460,68 +1503,19 @@ fn run_in_place<L:InPlace>(io:&mut L, command:&Command, prepared:ChildPipes, row
                 assert(successful_replacement(&tail,command.line.argv()));
                 assert(end->Replaced_0@ == installed_image(&tail));
                 assert(tail.trace().last()->Exec_0 == command.line.program());
-                assert(matching_end(command,&prepared,crate::launch_channel::borrowed(rows),seen,end));
+                assert(matching_end(&original,&prepared,crate::launch_channel::borrowed(rows),seen,end));
             },
             Err(StageError::Native(error)) | Err(StageError::Hook(error)) => {
-                assert(after_remapping(seen,&prepared,directory,command.credentials,command.pgroup,hooks,Err(error)));
+                assert(after_remapping(seen,&prepared,directory,original.credentials,original.pgroup,hooks,Err(error)));
                 assert(tail_failure(seen,end,error));
                 assert(exists|n:i32| #[trigger] tail_failure(seen,end,n)
-                    && after_remapping(seen,&prepared,directory,command.credentials,command.pgroup,hooks,Err(n)));
+                    && after_remapping(seen,&prepared,directory,original.credentials,original.pgroup,hooks,Err(n)));
             },
         }
-        assert(matching_end(command,&prepared,crate::launch_channel::borrowed(rows),seen,end));
+        assert(matching_end(&original,&prepared,crate::launch_channel::borrowed(rows),seen,end));
     }
     io.record(&prepared,rows,guard,tail,&end);
-    end
-}
-
-pub(super) struct Dispatch<'a> {
-    pub(super) command: &'a crate::native_pipes::Command,
-    pub(super) program: &'a [u8],
-    pub(super) argv: &'a [Bytes],
-    pub(super) env: Option<&'a Env>,
-}
-
-pub(super) closed spec fn dispatched<C: Child>(entry: &C, end: &C, cmd: Dispatch, r: Result<(),i32>) -> bool {
-    &&& entry.trace().is_prefix_of(end.trace())
-    &&& r is Ok ==> successful_replacement(end,execvp::argv_words(cmd.argv))
-    &&& r is Ok ==> (cmd.env matches Some(rows) ==> environment_replaced(installed_image(end),rows@))
-    &&& {
-        let log = end.trace().skip(entry.trace().len() as int);
-        ||| r is Err && hook_run(log,cmd.command.hooks.len(),r)
-        ||| exists|observed: Seq<Effect>,cwd: usize,env: usize,outcome:Result<InstalledImage,i32>|
-            hook_run(observed,cmd.command.hooks.len(),Ok(())) && log ==
-                observed + attempt(cmd.program@,cmd.argv@,cwd,env,override_used(log.skip(observed.len() as int),cmd.env),outcome)
-                && transfer(outcome,r,end.table())
-    }
-}
-
-pub(super) fn dispatch<C: Child>(io: &mut C, cmd: Dispatch) -> (r: Result<(),i32>)
-    requires execvp::live_arguments(cmd.program@,execvp::argv_words(cmd.argv)), live_override(cmd.env),
-    ensures dispatched(old(io),final(io),cmd,r),
-        r is Ok ==> successful_replacement(final(io),execvp::argv_words(cmd.argv)),
-{
-    let ghost start = io.trace();
-    let hook_reply = run_hooks(io,cmd.command.hooks.len());
-    hook_reply?;
-    let ghost hooks = io.trace().skip(start.len() as int);
-    let ghost cwd = io.directory();
-    let ghost environ = io.environ();
-    let ghost prior = io.trace();
-    let reply = child_exec(io,cmd.program,cmd.argv,cmd.env);
-    proof {
-        let log = io.trace().skip(start.len() as int);
-        let tail = io.trace().skip(prior.len() as int);
-        let address = override_used(tail,cmd.env);
-        let outcome = exec_outcome(tail,address);
-        assert(log =~= hooks + attempt(cmd.program@,cmd.argv@,cwd,environ,address,outcome));
-        assert(log.skip(hooks.len() as int) =~= tail);
-        assert(exists|seen: Seq<Effect>,directory: usize,environment: usize,observed:Result<InstalledImage,i32>|
-            hook_run(seen,cmd.command.hooks.len(),Ok(())) && log ==
-                seen + attempt(cmd.program@,cmd.argv@,directory,environment,override_used(log.skip(seen.len() as int),cmd.env),observed)
-                && transfer(observed,reply,io.table()));
-    }
-    reply
+    (end,command)
 }
 
 }

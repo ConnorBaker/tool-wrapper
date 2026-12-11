@@ -2707,6 +2707,15 @@ minimum stack size.
     records the resulting descriptor table with the returned stream owners
     or the original table with the preparation error. The runtime projection
     supplies the same current process table on both sides of preparation.
+    The pinned in-place and fork paths share the mutable callback visitor.
+    The exact attempted ordinals determine which retained leases become
+    armed even when the first flag request fails. Unvisited callbacks keep
+    their original state and the returned command retains the updated
+    captures for destruction. The pinned flag operation preserves cwd
+    and the environment cell. The direct callback prefix check rejects
+    omitting its last configured callback. The closure drop proof
+    establishes the armed lease's restoration pass. Rust drop traversal
+    remains an external contract when arbitrary destructor code intervenes.
     Rust's owning scopes, caller hook and destructor
     termination, Display spelling and termination, descriptor and signal
     stability during reporting, and Linux progress remain premises.
@@ -2718,6 +2727,7 @@ minimum stack size.
     [Signal reset](../proof/native_invocation.rs) ·
     [Pointer array storage](../proof/command_runtime.rs) ·
     [Descriptor laws](../proof/native_pipes.rs) ·
+    [Mutable callback visitor](../proof/native_parent.rs) ·
     [In-place obligations](./io-model.md#in-place-command-admission) ·
     [Staged owner check](../proof/kani.rs)
 

@@ -24,16 +24,6 @@ test "$(sed -n '364p;373p;374p;375p;388p;389p;413p;414p' "$reader")" = '        
             callback()?;
         libc::execvp(self.get_program_cstr().as_ptr(), self.get_argv().as_ptr());
         Err(io::Error::last_os_error())'
-{
-    echo '{'
-    sed -n \
-      -e '290,352c\    prepare(input,child,ids,group)?;\n    let setup = verus_exec_expr!(Ghost(*child));' \
-      -e '354,386c\    let signal = native_invocation::default_pipe(pipe);\n    proof! { assert(pipe_result(old(pipe),pipe,signal)); }\n    signal?;' \
-      -e '388,414c\    let reply = supervised_command::dispatch(child,tail);\n    proof! { assert(exists|prior: C, observed: Result<(),i32>|\n        prior == setup@ \&\& observed == signal \&\&\n        prepared(input,old(child),\&prior,old(ids),ids,old(group),group,Ok(()))\n            \&\& pipe_result(old(pipe),pipe,observed)\n            \&\& supervised_command::dispatched(\&prior,child,tail,reply)); }\n    reply' \
-      "$reader"
-    echo '}'
-} > "$out/child-do-exec.rs"
-
 # A replacement exits Rust's control flow. The only Rust return carries the
 # error projected by the checked private socket send and _exit/abort branch.
 test "$(sed -n '104p;105p;120p;121p' "$reader")" = '            let Err(err) = unsafe { self.do_exec(theirs, envp.as_ref()) };

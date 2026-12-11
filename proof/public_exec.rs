@@ -48,19 +48,18 @@ pub(super) trait Kernel: Linux + InPlace {
         ensures self.tail().pid() > 0, self.tail().pid() == self.frame().0.0;
 
     // The native call resumes Rust only for a returning error. This adapter
-    // projects that exact Rust error and the one changed command field.
+    // projects that exact Rust error and the state of the same command.
     fn returned_error(&self, cmd: &mut Self::Command, updated: NativeCommand, end: End<Self::Error>,
         before: Ghost<Self>) -> (error: Self::Error)
         requires usable(&before@), before@.history().is_prefix_of(self.history()),
-            native::refreshed(old(cmd).native(),updated),
+            native::refreshed(old(cmd).native(),updated,self.history().skip(before@.history().len() as int)),
             native::in_place(old(cmd).native(),before@.tail().table(),
                 self.history().skip(before@.history().len() as int),end),
         ensures usable(self),
             end matches End::Failure(failure) && error == project(failure,Self::invalid_input()),
             Self::returned(&before@,self,*old(cmd),*final(cmd),error),
             final(cmd).identity() == old(cmd).identity(), final(cmd).program() == old(cmd).program(),
-            native::same_configuration(updated,final(cmd).native()),
-            final(cmd).native().saw_nul == updated.saw_nul;
+            final(cmd).native() == updated;
 
     fn drop_command(&mut self, cmd: Self::Command)
         requires usable(old(self)),
@@ -76,24 +75,26 @@ pub(super) open spec fn project<E>(failure: Failure<E>, invalid:E) -> E {
     match failure { Failure::Nul => invalid, Failure::Native(error) => error }
 }
 
-pub(super) closed spec fn exec_error<K: Kernel>(before: &K, after: &K, command: &K::Command, error: K::Error)
+pub(super) closed spec fn exec_error<K: Kernel>(before: &K, after: &K, command: &K::Command,
+    updated: &K::Command, error: K::Error)
     -> bool {
+    let steps = after.history().skip(before.history().len() as int);
     &&& before.history().is_prefix_of(after.history())
+    &&& native::refreshed(command.native(),updated.native(),steps)
     &&& exists|failure: Failure<K::Error>| error == #[trigger] project(failure,K::invalid_input())
-        && native::in_place(command.native(),before.tail().table(),
-            after.history().skip(before.history().len() as int),End::Failure(failure))
+        && native::in_place(command.native(),before.tail().table(),steps,End::Failure(failure))
 }
 
 fn command_exec<K: Kernel>(kernel: &mut K, cmd: &mut K::Command) -> (error: K::Error)
     requires usable(old(kernel)),
     ensures usable(final(kernel)), K::returned(old(kernel),final(kernel),*old(cmd),*final(cmd),error),
         final(cmd).identity() == old(cmd).identity(), final(cmd).program() == old(cmd).program(),
-        exec_error(old(kernel),final(kernel),old(cmd),error),
+        exec_error(old(kernel),final(kernel),old(cmd),final(cmd),error),
 {
     let ghost before = *kernel;
-    let mut native_command = cmd.native_command();
+    let native_command = cmd.native_command();
     kernel.observe_process();
-    let end = native::in_place_exec::<K,K::Map>(&mut native_command,kernel);
+    let (end,native_command) = native::in_place_exec::<K,K::Map>(native_command,kernel);
     kernel.returned_error(cmd,native_command,end,Ghost(before))
 }
 
@@ -120,7 +121,7 @@ impl<'a, K: Kernel> Overlay<'a, K> {
         &&& n == 0 ==> self.kernel == self.started@ && usable(&self.kernel)
         &&& n >= 1 ==> (self.trace@[0] matches ExecEvent::Failed(error, before, after) && {
             &&& K::returned(&self.started@,&self.failed@,before,after,error)
-            &&& exec_error(&self.started@,&self.failed@,&before,error)
+            &&& exec_error(&self.started@,&self.failed@,&before,&after,error)
             &&& before.identity() == after.identity()
             &&& before.program() == after.program()
             &&& n == 1 ==> self.kernel == self.failed@ && usable(&self.kernel)
@@ -168,7 +169,7 @@ impl<K: Kernel> Exec for Overlay<'_, K> {
         let error = include!(concat!(env!("PUBLIC_EXEC"), "/exec.rs"));
         proof {
             assert(self.started@ == old(self).kernel);
-            assert(exec_error(&self.started@,&self.kernel,&before,error));
+            assert(exec_error(&self.started@,&self.kernel,&before,command,error));
             self.failed = Ghost(self.kernel);
             self.trace = Ghost(self.trace@.push(ExecEvent::Failed(error,before,*command)));
         }
