@@ -308,12 +308,6 @@ pub(super) open spec fn cleanup_result<K>(path:Seq<u8>, attempt:NativeCleanup<K>
     }
 }
 
-pub(super) open spec fn admits_cleanup<K:CurrentRoot>(
-    io:&K, _target:Target, path:Seq<u8>,
-) -> bool {
-    io.represents_root(path)
-}
-
 pub(super) closed spec fn cleaned<K:CurrentRoot>(
     before:&K, after:&K, target:Target, path:Seq<u8>, attempt:NativeCleanup<K>,
 ) -> bool {
@@ -342,7 +336,7 @@ pub(super) proof fn cleanup_retains<K:CurrentRoot>(
 
 
 fn remove_staged<K:CurrentRoot>(mut io:K,target:Target,path:&[u8]) -> (r:(K,Result<(),i32>,Ghost<NativeCleanup<K>>))
-    requires !path@.contains(0u8), admits_cleanup(&io,target,path@),
+    requires !path@.contains(0u8), io.represents_root(path@),
     ensures cleaned(&io,&r.0,target,path@,r.2@),
         r.1 == match r.2@.result { Err(e) => Err(e), Ok((_,reply)) => reply },
 {
@@ -376,7 +370,7 @@ impl TempDir {
 
     pub(super) fn drop_native<K:CurrentRoot>(self,io:K,target:Target)
         -> (r:(K,Ghost<Option<NativeCleanup<K>>>))
-        requires self.disable_cleanup || (!self.path@.contains(0u8) && admits_cleanup(&io,target,self.path@)),
+        requires self.disable_cleanup || (!self.path@.contains(0u8) && io.represents_root(self.path@)),
         ensures r.0.slots() == io.slots(),
             if self.disable_cleanup { r.0 == io && r.1@ is None } else {
                 r.1@ matches Some(attempt) && cleaned(&io,&r.0,target,self.path@,attempt)
@@ -385,7 +379,7 @@ impl TempDir {
 
     pub(super) fn close_native<K:CurrentRoot>(self,io:K,target:Target)
         -> (r:(K,Result<(),crate::native_artifact::Error>,Ghost<NativeCleanup<K>>))
-        requires !self.path@.contains(0u8), admits_cleanup(&io,target,self.path@),
+        requires !self.path@.contains(0u8), io.represents_root(self.path@),
         ensures cleaned(&io,&r.0,target,self.path@,r.2@), r.0.slots() == io.slots(),
             r.1 == cleanup_result(self.path@,r.2@),
     { pinned!("owner-close.rs") }

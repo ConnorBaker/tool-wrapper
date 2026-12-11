@@ -15,8 +15,8 @@ use crate::{
     native_named_entry::CurrentRoot as PathStatus,
     native_path_status::History as StatusHistory,
     native_reservation::{
-        Create, NativeCleanup, ReservationIo, TempDir, admits_cleanup, cleaned, cleanup_result,
-        cleanup_retains, reserve_native, reserved, reserved_binding,
+        Create, NativeCleanup, ReservationIo, TempDir, cleaned, cleanup_result, cleanup_retains,
+        reserve_native, reserved, reserved_binding, reserved_owner,
     },
     path_coordinates::{WorkingDirectory, cwd_effect},
     producer,
@@ -48,7 +48,7 @@ type Retirement<I> = (I,Result<(),Error>,Ghost<NativeCleanup<I>>);
 fn close_native<I:PathStatus>(
     directory:TempDir, actor:I, target:crate::native_fcntl::Target,
 ) -> (r:Retirement<I>)
-    requires !directory.path@.contains(0u8), admits_cleanup(&actor,target,directory.path@),
+    requires !directory.path@.contains(0u8), actor.represents_root(directory.path@),
     ensures cleaned(&actor,&r.0,target,directory.path@,r.2@), r.0.slots() == actor.slots(),
         r.1 == cleanup_result(directory.path@,r.2@),
 {
@@ -58,7 +58,7 @@ fn close_native<I:PathStatus>(
 fn retire_native<I:PathStatus>(
     directory:TempDir, actor:I, target:crate::native_fcntl::Target,
 ) -> (r:Retirement<I>)
-    requires !directory.path@.contains(0u8), admits_cleanup(&actor,target,directory.path@),
+    requires !directory.path@.contains(0u8), actor.represents_root(directory.path@),
     ensures cleaned(&actor,&r.0,target,directory.path@,r.2@), r.0.slots() == actor.slots(),
         r.1 == cleanup_result(directory.path@,r.2@),
 {
@@ -111,7 +111,7 @@ spec fn can_close_after_publication<I:NativeIo+PathStatus,P:NativePath,C:Editor<
         closed.retired() && closed.scope() == started.scope()
         && #[trigger] publication::finished(closed.events(),pending.0.staged,pending.0.destination,pending.0.mode,edit,report)
         ==> (closed.slot_at_retirement() == closed.actor().slots() &&
-            admits_cleanup(&closed.actor(),closed.libc_target(),pending.0._directory.path@))
+            closed.actor().represents_root(pending.0._directory.path@))
 }
 
 impl<P:NativePath> Pending<P> {
@@ -166,7 +166,7 @@ fn drop_pending<P,L:NamedRemoval>(pending:Pending<P>,cleanup:&mut L)
 fn drop_pending_native<P,K:PathStatus>(pending:Pending<P>,actor:K,target:crate::native_fcntl::Target)
     -> (r:(K,Ghost<Option<NativeCleanup<K>>>))
     requires !pending.0._directory.disable_cleanup, !pending.0._directory.path@.contains(0u8),
-        admits_cleanup(&actor,target,pending.0._directory.path@),
+        actor.represents_root(pending.0._directory.path@),
     ensures r.1@ matches Some(attempt) && cleaned(&actor,&r.0,target,pending.0._directory.path@,attempt),
 {
     pending.0._directory.drop_native(actor,target)
@@ -194,7 +194,7 @@ impl<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>> Captured<I,P,C> {
     spec fn admitted(&self) -> bool {
         let owner = self.pending.0._directory;
         !owner.disable_cleanup && !owner.path@.contains(0u8)
-            && admits_cleanup(&self.native.actor(),self.native.libc_target(),owner.path@)
+            && self.native.actor().represents_root(owner.path@)
     }
 }
 
@@ -335,16 +335,22 @@ fn finish_observed_stage<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I
     (result,actor,evidence)
 }
 
+spec fn rejected_builder<I:PathStatus,W>(
+    before:&I,after:&I,target:crate::native_fcntl::Target,path:Seq<u8>,error:Error,
+    report:RunResult<Error,W>,receipt:NativeCleanup<I>,
+) -> bool {
+    &&& report.outcome == Err(PublicationError::NotPublished(UnpublishedCause::Io(
+        PublicationOperation::BuildProducerCommand,error)))
+    &&& cleaned(before,after,target,path,receipt)
+    &&& report.cleanup == StagingCleanup::Attempted(cleanup_result(path,receipt))
+}
+
 fn reject_builder<I:PathStatus,P,W>(
     actor:I, target:crate::native_fcntl::Target, pending:Pending<P>, e:Error,
 ) -> (r:(RunResult<Error,W>,I,Ghost<NativeCleanup<I>>))
     requires !pending.0._directory.path@.contains(0u8),
-        admits_cleanup(&actor,target,pending.0._directory.path@),
-    ensures
-        r.0.outcome == Err(PublicationError::NotPublished(UnpublishedCause::Io(
-            PublicationOperation::BuildProducerCommand,e))),
-        cleaned(&actor,&r.1,target,pending.0._directory.path@,r.2@),
-        r.0.cleanup == StagingCleanup::Attempted(cleanup_result(pending.0._directory.path@,r.2@)),
+        actor.represents_root(pending.0._directory.path@),
+    ensures rejected_builder(&actor,&r.1,target,pending.0._directory.path@,e,r.0,r.2@),
 {
     use crate::publication::PublicationOperation::BuildProducerCommand;
     let (actor,reply,receipt) = retire_native(pending.0._directory,actor,target);
@@ -382,38 +388,90 @@ fn build<M:BuilderWorld,C,E,B:FnOnce(&Vec<u8>)->Result<C,E>>(
     reply
 }
 
-fn reserve_and_build<K,S,M,B,C,E>(
-    cwd:&mut Cwd<K>, stat:&mut S, mkdir:&mut M, abi:Abi, input:&[u8], command:B,
-) -> (r:Result<(reservation::Reserved<Vec<u8>,TempDir>,Result<C,E>),
-    PublicationError<ReservationIo<i32>>>)
-    where K:CwdKernel, S:PathIo, M:BuilderWorld, B:FnOnce(&Vec<u8>)->Result<C,E>,
-    requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0, old(mkdir).mkdirs().len() == 0,
-        K::libc() == old(mkdir).native_target(), abi == old(mkdir).native_target().abi(),
-        forall|c:Cwd<K>,s:S,m:M,owner:reservation::Reserved<Vec<u8>,TempDir>|
-            #[trigger] reserved(input@,old(mkdir).native_target(),
-                c.observations(),s.history(),m.mkdirs(),Ok(owner))
-            ==> command.requires((&owner.staged,)),
-    ensures match r {
-            Err(error) => reserved(input@,old(mkdir).native_target(),
-                final(cwd).observations(),final(stat).history(),final(mkdir).mkdirs(),Err(error)),
-            Ok((owner,reply)) => command.ensures((&owner.staged,),reply)
-                && exists|before:M| #[trigger] builder_returned(&before,final(mkdir),owner.staged@,reply is Ok)
-                    && reserved(input@,old(mkdir).native_target(),
-                        final(cwd).observations(),final(stat).history(),before.mkdirs(),Ok(owner)),
-        },
+type Built<M,C,W> = Result<(reservation::Reserved<Vec<u8>,TempDir>,C),
+    (RunResult<Error,W>,Ghost<NativeCleanup<M>>)>;
+
+spec fn after_builder<M:PathStatus,C,W>(
+    owner:reservation::Reserved<Vec<u8>,TempDir>, target:crate::native_fcntl::Target,
+    at_return:&M, after:&M, reply:Result<C,Error>, result:Built<M,C,W>,
+) -> bool {
+    match reply {
+        Ok(command) => result == Ok((owner,command)) && *after == *at_return,
+        Err(error) => result matches Err((report,receipt)) &&
+            rejected_builder(at_return,after,target,owner._directory.path@,error,report,receipt@),
+    }
+}
+
+#[verifier::prophetic]
+spec fn prepared_builder<K,S,M,B,C,W>(
+    input:Seq<u8>,target:crate::native_fcntl::Target,cwd:&Cwd<K>,stat:&S,command:B,
+    actor:&M,result:Built<M,C,W>,
+) -> bool
+    where K:CwdKernel, S:PathIo, M:BuilderWorld<MkdirScope=CoordinateScope>+PathStatus,
+        B:FnOnce(&Vec<u8>)->Result<C,Error>,
+{
+    exists|before:M,returned:M,owner:reservation::Reserved<Vec<u8>,TempDir>,reply:Result<C,Error>|
+        #![trigger after_builder(owner,target,&returned,actor,reply,result),
+            builder_returned(&before,&returned,owner.staged@,reply is Ok)]
+        reserved(input,target,cwd.observations(),stat.history(),before.mkdirs(),Ok(owner))
+            && builder_returned(&before,&returned,owner.staged@,reply is Ok)
+            && command.ensures((&owner.staged,),reply)
+            && after_builder(owner,target,&returned,actor,reply,result)
+}
+
+fn reserve_and_build<K,S,M,B,C,W>(
+    cwd:&mut Cwd<K>, stat:&mut S, mut actor:M, target:crate::native_fcntl::Target, input:&[u8], command:B,
+) -> (r:(M,Result<Built<M,C,W>,PublicationError<ReservationIo<i32>>>))
+    where K:CwdKernel, S:PathIo, M:BuilderWorld<MkdirScope=CoordinateScope>+PathStatus,
+        B:FnOnce(&Vec<u8>)->Result<C,Error>,
+    requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0, actor.mkdirs().len() == 0,
+        target == K::libc(), target == actor.native_target(),
+        forall|c:Cwd<K>,s:S,before:M,owner:reservation::Reserved<Vec<u8>,TempDir>|
+            #[trigger] reserved(input@,target,c.observations(),s.history(),before.mkdirs(),Ok(owner))
+            ==> {
+                &&& command.requires((&owner.staged,))
+                &&& forall|returned:M| #[trigger] builder_returned(&before,&returned,owner.staged@,false)
+                    ==> returned.represents_root(owner._directory.path@)
+            },
+    ensures r.1 matches Err(error) ==> reserved(input@,target,
+            final(cwd).observations(),final(stat).history(),r.0.mkdirs(),Err(error)),
+        r.1 matches Ok(result) ==> prepared_builder(input@,target,final(cwd),final(stat),command,&r.0,result),
         cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
 {
     use crate::native_reservation as native;
-    let target = pinned!("producer-reserve.rs");
+    let abi = target.architecture();
+    let mkdir = &mut actor;
+    let sampled = pinned!("producer-reserve.rs");
     proof { Cwd::<K>::first_effect(*old(cwd),*cwd); }
-    match target {
+    match sampled {
         Ok(reserved) => {
             let ghost before = *mkdir;
             let reply = pinned!("producer-build.rs");
-            proof { assert(builder_returned(&before,mkdir,reserved.staged@,reply is Ok)); }
-            Ok((reserved,reply))
+            let ghost returned = *mkdir;
+            let ghost owner = reserved;
+            let ghost answer = reply;
+            let (actor,result) = match reply {
+                Ok(command) => (actor,Ok((reserved,command))),
+                Err(error) => {
+                    proof {
+                        reserved_owner(input@,target,cwd.observations(),stat.history(),before.mkdirs(),owner);
+                        assert(builder_returned(&before,&returned,owner.staged@,false));
+                        assert(returned.represents_root(owner._directory.path@));
+                    }
+                    let (report,actor,receipt) = reject_builder(actor,target,Pending(reserved),error);
+                    (actor,Err((report,receipt)))
+                },
+            };
+            proof {
+                assert(native::reserved(input@,target,cwd.observations(),stat.history(),before.mkdirs(),Ok(owner)));
+                assert(builder_returned(&before,&returned,owner.staged@,answer is Ok));
+                assert(command.ensures((&owner.staged,),answer));
+                assert(after_builder(owner,target,&returned,&actor,answer,result));
+                assert(prepared_builder(input@,target,cwd,stat,command,&actor,result));
+            }
+            (actor,Ok(result))
         },
-        Err(error) => Err(error),
+        Err(error) => (actor,Err(error)),
     }
 }
 

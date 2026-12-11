@@ -326,21 +326,17 @@ and the caller's editor contract. The native parent proof now passes its
 returned actor directly into the initial publication view. The projection
 from that view's physical slots yields the descriptor table after command
 destruction, and the original report keeps the recorded signal restoration.
-The source-linked builder handoff calls the native reservation and
-passes its exact staged child to the user's builder. A reservation error
-skips the call. Either returning builder result carries the same original
-directory owner. The actual returning call supplies the exact command or
-error and one checkpoint in the existing native chronology. The external
-observation supplies the same actor's post-call state. The checkpoint
-retains older receipt prefixes and descriptor snapshots, while the current
-table and namespace can change even on a builder error. Skipping the
-checkpoint while returning the original callback result fails Verus.
-A returning builder error preserves the original cause at
-`BuildProducerCommand` and reports the retained owner's close from
-the filesystem left by the builder. The value and ownership handoff
-keeps the callback's usual invocation contract. The actor from that
-checkpoint still needs to be consumed by native supervision or directly by
-failed-builder cleanup in the same production-linked proof.
+The source-linked reservation passes its exact staged child to the user's
+builder. A reservation error skips that call. The actual callback return
+supplies its command or error and records a checkpoint in the native
+chronology. The checkpoint preserves earlier receipt prefixes and descriptor
+samples. The current table and namespace can change on either result.
+A builder error passes that same actor to close the original staging owner,
+reports the original `BuildProducerCommand` error, and keeps the close result
+separate. This assumes a represented local cleanup lookup at the callback
+cut. A successful builder hands over its exact command, stage and actor.
+Connecting that handoff to native supervision and the subsequent completion
+remains open.
 A cleanup lookup error returns directly. On success the proof selects
 the exact no-follow stat or statx reply supplying the returned metadata.
 The stable local lookup contract identifies the current binding and its
