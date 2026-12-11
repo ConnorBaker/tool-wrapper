@@ -16,8 +16,8 @@ use crate::supervision::DirectChild;
 use crate::wake::{self, Timeline};
 #[cfg(pinned_response)]
 use crate::{
-    artifact_exact_write, command_drop, launch_channel, response_stage, supervised_command,
-    native_reservation::TempDir, reservation::Reserved,
+    artifact_exact_write, command_drop, launch_channel, native_reservation::TempDir,
+    reservation::Reserved, response_stage, supervised_command,
 };
 use crate::{fork_mask, native_group, native_signals};
 #[cfg(pinned_response)]
