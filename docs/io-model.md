@@ -634,7 +634,11 @@ dot-dot entries have no action.
 
 Each returning exit from the child loop consumes its iterator and any
 retained entry. Dropping the last stream owner attempts one `closedir` on
-the original slot. The exhausted stream closes before the final removal
+the original slot. A completed close consumes the same stream allocation
+and slot even when Linux reports an interrupted close. GNU frees the
+allocation before closing the slot. musl closes the slot before freeing
+the allocation, preserves the close error through the free, and treats
+a kernel close interruption as success. The exhausted stream closes before the final removal
 of its own name through its parent. A child read or action error closes
 the same stream before the error returns. The Rust destructor accepts
 success and an interrupted close. A different close error can panic after

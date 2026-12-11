@@ -75,7 +75,7 @@ runCommand "linux-recursive-directory-stream" { } ''
       '*/sysdeps/unix/sysv/linux/openat64.c' '*/nptl/cancellation.c' \
       '*/sysdeps/unix/sysv/linux/aarch64/syscall_cancel.S' '*/sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S' \
       '*/sysdeps/unix/sysv/linux/sysdep-cancel.h' '*/sysdeps/unix/sysdep.h' \
-      '*/io/fcntl.h' '*/sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h' \
+      '*/io/fcntl.h' '*/sysdeps/nptl/libc-lockP.h' '*/sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h' \
       '*/sysdeps/unix/sysv/linux/x86/bits/fcntl.h' '*/sysdeps/unix/sysv/linux/bits/fcntl-linux.h'
     sha256sum --check <<'HASHES'
   5ecf3aa54378b9e6febb92ddc79a415edcc414f9f5e137b38c309d890e0ef84a  sysdeps/unix/sysv/linux/openat64.c
@@ -85,6 +85,7 @@ runCommand "linux-recursive-directory-stream" { } ''
   a1ddf1eb71a446f988cc232431d72050bff3ca8274bd51bfe7b266a871c1e8ec  sysdeps/unix/sysv/linux/sysdep-cancel.h
   386a679967870ed6dbec6fff5b0120d1b865a6e422575792b6eee374e8b873da  sysdeps/unix/sysdep.h
   91c6a8ff5eee5863af4f6b15b325741ef28c61c9ba5fe6c4e0168d3ecdabd254  io/fcntl.h
+  14ced066d3ef7c3fb79266598f879a9cbd1d7805099a7067a481e6bd515520b4  sysdeps/nptl/libc-lockP.h
   fdfba4a3e1d7f6ce33fcab50a6c2ef80917a1c1bbd97f22deadfb697defe477d  sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h
   385d7a9118790e783bb2c6273602faca25ffe71046606d1e3afbe19d5d67d4a8  sysdeps/unix/sysv/linux/x86/bits/fcntl.h
   33ca5fffcf66a26c3c115c82ef3458f0147c86a4c6932645839d800a657222a3  sysdeps/unix/sysv/linux/bits/fcntl-linux.h
@@ -184,6 +185,8 @@ runCommand "linux-recursive-directory-stream" { } ''
     sed -n 's/^[[:space:]]*dir->buf_pos += de->d_reclen;$/offset += row.reclen as i32; next.offset = offset as usize;/p;       s/^[[:space:]]*dir->tell = de->d_off;$/next.tell = row.tell;/p' "$musl/src/dirent/readdir.c"
     echo 'next }'
   } > "$out/readdir-musl-advance.rs"
+
+  bash ${./native-dirstream-close.sh} "$PWD/gnu" ${staticRustLibSrc} ${muslSrc} "$out"
 
   cd ${staticRustLibSrc}
   rust=std/src/sys/fs/unix.rs

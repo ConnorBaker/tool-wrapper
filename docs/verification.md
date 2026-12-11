@@ -602,6 +602,28 @@ effects. [Open refinement](../proof/native_dirstream.rs) ·
 [Pinned Rust and libc](../nix/native-dirstream.nix) ·
 [Linux open](https://man7.org/linux/man-pages/man2/openat.2.html)
 
+The stream release proof follows the stored slot through both pinned
+`closedir` implementations. GNU frees the `DIR` allocation before its
+non-cancellable close. musl closes the same slot before freeing the
+allocation and preserves the sampled errno through that free. At the
+kernel boundary both issue one close, numbered 57 on aarch64 and 3 on
+x86_64. The proof distinguishes the raw close reply from libc's report.
+GNU carries `EINTR` to Rust, which accepts it. musl maps the same kernel
+reply to success. Other close errors cause a Rust panic after both
+resources are released. Dropping the musl errno normalization, freeing a
+different allocation or changing the raw close slot violates the checked
+law. Linux supplies release of the live slot and libc supplies valid
+allocator and lock operations. The contract covers exclusively owned
+streams with no foreign POSIX AIO or cancellation affecting this slot.
+Rust's optional diagnostic `F_GETFD` precedes the release on an already
+live descriptor. The proof's event order concerns the stream release and
+kernel close. Ancestor drops and process termination after a panic follow
+the runtime's separate contracts.
+[Stream release proof](../proof/native_dirstream_close.rs) ·
+[Pinned release sources](../nix/native-dirstream-close.sh) ·
+[Linux closedir](https://man7.org/linux/man-pages/man3/closedir.3.html) ·
+[Linux descriptor release](https://man7.org/linux/man-pages/man2/close.2.html)
+
 The pinned Rust iterator holds one `Arc<InnerReadDir>` and copies each
 entry's C name, including its terminal NUL, into an independently owned
 buffer. The loop-local entry retains a sibling Arc and the owned name

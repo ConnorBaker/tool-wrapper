@@ -10,6 +10,10 @@ use crate::native_unlink::{Entries, Name};
 use crate::prepare::component;
 use vstd::prelude::*;
 
+#[path = "native_dirstream_close.rs"]
+#[verus_verify]
+pub(super) mod release;
+
 verus! {
 
 pub(super) const EINTR: i32 = 4;
