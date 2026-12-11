@@ -1,7 +1,8 @@
 //! Compare native response visits with the pinned C-locale GNU expansion.
 
-use super::{Address, Event, Image, Trace, Words, backs};
+use super::{Address, Event, Image, Registration, Trace, Words, backs};
 use crate::{
+    bounds::IncludeField,
     chronology::{self as order, ArgEnd, ListEnd},
     exec_runtime::{install_effects, installed_descriptor},
     file_identity::{FileIdentity, Version},
@@ -455,21 +456,16 @@ proof fn staged_arguments<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,initial
     i
 }
 
-// Later hooks may run arbitrary code. Their frame on a retained slot is
-// needed only from its successful enable through the exec-ready image.
 proof fn installed_stage<F:OpenFile,G:OpenFile>(stage:Image,owner:Arc<F>,
-    captured:Seq<Arc<G>>,j:int,before:DescriptorTable,enabled:DescriptorTable,ready:DescriptorTable,
+    capture:Arc<G>,ready:DescriptorTable,
     installed:InstalledImage)
     requires backs(owner,stage), crate::staged::names_slot(stage.path,owner.slot()),
-        0 <= j < captured.len(), captured[j].slot() == owner.slot(),
-        captured[j].description() == owner.description(),
-        inheritance::hook_effect(captured,before,enabled,false,true),
-        ready.contains_key(owner.slot()), ready[owner.slot()] == enabled[owner.slot()],
+        capture.slot() == owner.slot(), capture.description() == owner.description(),
+        inheritance::marked(capture,ready,false),
         install_effects(installed,(ready,installed.4),installed.5),
     ensures installed.3.contains_key(stage.slot), installed.3[stage.slot] == stage.description,
         inheritance::named_description(stage.path,ready) == Some(stage.description),
 {
-    assert(inheritance::marked(captured[j],enabled,false));
     assert(inheritance::after_exec(owner.slot(),ready) == Some(owner.description()));
     installed_descriptor(installed,(ready,installed.4),installed.5,stage.slot);
 }
@@ -620,7 +616,7 @@ pub(crate) proof fn captures_prepared<F:OpenFile>(prior:Seq<Arc<F>>,owners:Seq<A
 pub(crate) proof fn installed_rewrite<I:replay::Session<F,E>,F,E,G:OpenFile>(
     frame:&F,depth:nat,initial:I,observed:I,output:replay::ReplayResult<I::File,E>,
     args:Vec<Vec<u8>>,owners:crate::staged::Owners<Arc<I::File>>,captured:Seq<Arc<G>>,
-    before:DescriptorTable,enabled:DescriptorTable,ready:DescriptorTable,installed:InstalledImage,
+    ready:DescriptorTable,installed:InstalledImage,
     reads:ChildReads,object:spec_fn(int)->FileIdentity,contents:spec_fn(FileIdentity)->Bytes,
 )
     requires
@@ -632,11 +628,8 @@ pub(crate) proof fn installed_rewrite<I:replay::Session<F,E>,F,E,G:OpenFile>(
             crate::quoting::word_bytes(args@),child_bytes(reads)),
         installed.1.len() > 0 &&
             crate::quoting::word_bytes(installed.1.skip(1)) == crate::quoting::word_bytes(args@),
-        captured_owners(owners.0@,captured), inheritance::hook_effect(captured,before,enabled,false,true),
-        forall|j:int| 0 <= j < captured.len() ==> {
-            let slot = (#[trigger] captured[j]).slot();
-            ready.contains_key(slot) && ready[slot] == enabled[slot]
-        },
+        captured_owners(owners.0@,captured),
+        forall|j:int| 0 <= j < captured.len() ==> inheritance::marked(#[trigger] captured[j],ready,false),
         install_effects(installed,(ready,installed.4),installed.5),
         staged_reopens(observed.progress().history,installed,reads,object,contents),
     ensures child_expands(observed.progress().history,installed,depth,reads),
@@ -654,7 +647,7 @@ pub(crate) proof fn installed_rewrite<I:replay::Session<F,E>,F,E,G:OpenFile>(
                 let owner = owners.0@[k];
                 let j = choose|j:int| 0 <= j < captured.len() && (#[trigger] captured[j]).slot() == owner.slot()
                     && captured[j].description() == owner.description();
-                installed_stage(reg.image,owner,captured,j,before,enabled,ready,installed);
+                installed_stage(reg.image,owner,captured[j],ready,installed);
                 assert(actual(at,path) == Some(reg.image.bytes));
             }
         }
@@ -827,7 +820,80 @@ proof fn edited_frame(log:History,start:int,end:int,root:Address,original:Words,
     }
 }
 
-#[verifier::rlimit(80)]
+spec fn include_body(at:Address,index:int,field:IncludeField,read:Reply,
+    arms:History,staged:Option<Registration>) -> History {
+    let visited = seq![Reply::Field(at,index,0,Ok(Some(field))),read] + arms;
+    match staged {
+        Some(reg) => visited.push(Reply::Stage(reg))
+            .push(Reply::Encode(at,index,0,reg.image.path,Some(reg.image.path))),
+        None => visited,
+    }
+}
+
+proof fn rendered_include(log:History,start:int,end:int,at:Address,index:int,operand:Bytes,
+    field:IncludeField,read:Reply,arms:History,staged:Option<Registration>)
+    requires 0 <= start <= end <= log.len(),
+        field.span.start == 0 && field.span.end == operand.len(),
+        read matches Reply::Read(addr,path,Some(_)) && addr == at.push((index,0)) && path == operand,
+        staged matches Some(reg) ==> reg.address == at.push((index,0)),
+        obs::grows(History::empty(),arms,obs::group_suffix(at.push((index,0)),0)),
+        log.subrange(start,end) == include_body(at,index,field,read,arms,staged)
+            .push(Reply::Field(at,index,operand.len() as int,Ok(None))),
+        obs::fresh(log.take(start),obs::field_suffix(at,index,0)),
+        obs::fresh(log.skip(end),obs::field_suffix(at,index,0)),
+    ensures {
+        let fields = render::fields(log,at,index,operand);
+        &&& fields.text == match staged { Some(reg) => reg.image.path, None => operand }
+        &&& fields.changed == (staged is Some)
+        &&& fields.spliced == (staged is Some)
+        &&& edited_words(log.subrange(start,end)) == edited_words(arms)
+    },
+{
+    let scan = Reply::Field(at,index,0,Ok(Some(field)));
+    let stop = Reply::Field(at,index,operand.len() as int,Ok(None));
+    let base = seq![scan,read];
+    let through = base+arms;
+    let child = at.push((index,0));
+    let lane = obs::group_suffix(child,0);
+    render::append(History::empty(),at,index,operand,scan);
+    render::append(seq![scan],at,index,operand,read);
+    assert(base =~= seq![scan].push(read));
+    assert(obs::grows(base,through,lane)) by {
+        assert forall|i:int| base.len() <= i < through.len() implies lane(#[trigger] through[i].key()) by {
+            assert(through[i] == arms[i-base.len()]);
+        }
+    }
+    render::elsewhere(base,through,at,index,operand,child);
+    edits_single(scan);
+    edits_single(read);
+    edits_single(stop);
+    edits_join(seq![scan],seq![read]);
+    assert(base =~= seq![scan]+seq![read]);
+    edits_join(base,arms);
+    if let Some(reg) = staged {
+        let path = reg.image.path;
+        let stage = Reply::Stage(reg);
+        let encode = Reply::Encode(at,index,0,path,Some(path));
+        render::append(through,at,index,operand,stage);
+        render::append(through.push(stage),at,index,operand,encode);
+        assert(operand.take(0) =~= Bytes::empty());
+        assert(operand.skip(operand.len() as int) =~= Bytes::empty());
+        reveal(crate::byte_edits::splice);
+        edits_single(stage);
+        edits_single(encode);
+        assert(through.push(stage) =~= through+seq![stage]);
+        assert(through.push(stage).push(encode) =~= (through+seq![stage])+seq![encode]);
+        edits_join(through,seq![stage]);
+        edits_join(through+seq![stage],seq![encode]);
+    }
+    let body = include_body(at,index,field,read,arms,staged);
+    render::append(body,at,index,operand,stop);
+    render::fields_from_slice(log,start,end,at,index,operand);
+    assert(body.push(stop) =~= body+seq![stop]);
+    edits_join(body,seq![stop]);
+}
+
+#[verifier::rlimit(35)]
 proof fn edited_include(log:History,start:int,end:int,root:Address,original:Words,files:Files,
     at:Address,argv:Words,depth:nat,index:int,entry:Reply,rendered:bool)
     requires
@@ -950,44 +1016,15 @@ proof fn edited_include(log:History,start:int,end:int,root:Address,original:Word
         lexer::decoded_tokens(data.contents,data.decoded);
     }
     edited_frame(log,child_start,child_end,root,original,files,child,data.prepared,(depth-1) as nat,0,stage);
-    let base = seq![scan,read];
-    let through = base+arms;
-    render::append(seq![],at,index,operand,scan);
-    render::append(seq![scan],at,index,operand,read);
-    assert(base =~= seq![scan].push(read));
-    assert(render::fields(History::empty(),at,index,operand) == render::Fields::initial(operand));
-    assert(render::fields(seq![scan],at,index,operand).field == Some(field));
-    assert(render::fields(base,at,index,operand).field == Some(field));
-    assert(render::fields(base,at,index,operand).text == operand);
-    assert(!render::fields(base,at,index,operand).changed && !render::fields(base,at,index,operand).spliced);
-    order::frame_scope(arms,child,data.prepared.len(),(depth-1) as nat,true,true,0,ArgEnd::At(data.prepared.len() as int));
-    assert(obs::grows(base,through,lane)) by {
-        assert forall|i:int| base.len() <= i < through.len() implies lane(#[trigger] through[i].key()) by {
-            assert(through[i] == arms[i-base.len()]);
-        }
-    }
-    render::elsewhere(base,through,at,index,operand,child);
-    let end_body = if stage { through.push(body.last()).push(portion.last()) } else { through };
-    assert(render::fields(through,at,index,operand).text == operand);
-    assert(render::fields(through,at,index,operand).field == Some(field));
+    let staged = if stage { Some(body.last()->Stage_0) } else { None };
+    let base = seq![scan,read] + arms;
     if stage {
-        render::append(through,at,index,operand,body.last());
-        assert(render::fields(through.push(body.last()),at,index,operand).stage == Some(payload.path));
-        render::append(through.push(body.last()),at,index,operand,portion.last());
-        assert(operand.take(0) =~= Bytes::empty());
-        assert(operand.skip(length) =~= Bytes::empty());
-        let before = render::fields(through.push(body.last()),at,index,operand);
-        assert(before.field == Some(field) && before.text == operand);
-        assert(render::fields(end_body,at,index,operand).text == crate::byte_edits::splice(operand.len(),operand,0,length,payload.path));
-        reveal(crate::byte_edits::splice);
-        assert(render::fields(end_body,at,index,operand).text =~= payload.path);
-        assert(render::fields(end_body,at,index,operand).changed && render::fields(end_body,at,index,operand).spliced);
+        assert(rest =~= arms.push(body.last()));
+        assert(portion =~= body.push(portion.last()));
+        assert(group =~= base.push(body.last()).push(portion.last()).push(stop));
     }
-    assert(group =~= end_body.push(stop));
-    render::append(end_body,at,index,operand,stop);
-    render::fields_from_slice(log,start,end,at,index,operand);
-    let fields = render::fields(log,at,index,operand);
-    assert(fields.text == out_path && fields.changed == stage && fields.spliced == stage);
+    assert(group =~= include_body(at,index,field,read,arms,staged).push(stop));
+    rendered_include(log,start,end,at,index,operand,field,read,arms,staged);
     if rendered {
         render::selected_word(log,at,argv,entry);
         assert(selected_args(log,at,argv,rendered)[index] =~= seq![b'@']+out_path);
@@ -1002,22 +1039,6 @@ proof fn edited_include(log:History,start:int,end:int,root:Address,original:Word
         }
         assert(argv[index] =~= seq![b'@']+out_path);
     }
-    edits_single(scan);
-    edits_single(read);
-    edits_single(stop);
-    edits_join(seq![scan],seq![read]);
-    assert(base =~= seq![scan]+seq![read]);
-    edits_join(base,arms);
-    if stage {
-        edits_single(body.last());
-        edits_single(portion.last());
-        assert(end_body =~= (through+seq![body.last()])+seq![portion.last()]);
-        edits_join(through,seq![body.last()]);
-        edits_join(through+seq![body.last()],seq![portion.last()]);
-    }
-    assert(group =~= end_body+seq![stop]);
-    edits_join(end_body,seq![stop]);
-    assert(edited_words(group) == edited_words(arms));
     assert(out_path.len() > 0);
     let captured = if stage { payload.bytes } else { data.contents };
     let word = selected_args(log,at,argv,rendered)[index];

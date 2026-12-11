@@ -3,8 +3,14 @@
 use crate::artifact_exact_write::{Error as WriteError, pwrite::Scoped};
 use crate::bounds;
 use crate::bounds::IncludeField;
+use crate::file_identity::FileIdentity;
 use crate::load::{self, FileError, Grammar, Loaded};
+use crate::model::gnu_expansion::{
+    ChildReads, captured_owners, child_bytes, child_expands, installed_rewrite, rewritten_agrees,
+    staged_reopens,
+};
 use crate::model::{Address, Words};
+use crate::native_pipes::{Capture, Command, native_parent::lease_enabled};
 use crate::observations::{self, History, Reply};
 use crate::option::Group;
 use crate::quoting::{
@@ -15,6 +21,7 @@ use crate::replay::{self, Session};
 use crate::response_input::response_open::{Namespace, Os, RegularInput};
 use crate::response_stage::{Kernel, LinuxDescriptors, stage_encoded};
 use crate::staged::{self, Owners, Storage};
+use crate::supervised_command::{self as child_exec, Child};
 use crate::trace::{event, start};
 use core::ops::ControlFlow;
 use std::sync::Arc;
@@ -941,4 +948,37 @@ fn rewrite_gnu<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     }
     r
 }
+// A response capture can occur before application hooks. Its original
+// descriptors must still be enabled in the child that installed this image.
+pub(crate) proof fn child_rewrites<I:replay::Session<F,E>,F,E,C:Child>(
+    frame:&F,depth:nat,initial:I,observed:I,output:replay::ReplayResult<I::File,E>,
+    args:Vec<Vec<u8>>,owners:crate::staged::Owners<Arc<I::File>>,
+    child:&C,requested:Seq<Vec<u8>>,invocation:&Command,slot:int,
+    reads:ChildReads,object:spec_fn(int)->FileIdentity,contents:spec_fn(FileIdentity)->Seq<u8>,
+)
+    requires
+        replay::returned(frame,depth,initial,observed,output),
+        output == Ok(core::ops::ControlFlow::Continue(Some((args,owners)))),
+        initial.progress().history.len() == 0,
+        I::encoding() == |argv:Words,bytes:Seq<u8>| gnu_represents(bytes,argv),
+        rewritten_agrees(observed.progress().history,I::argv(frame),depth,
+            crate::quoting::word_bytes(args@),child_bytes(reads)),
+        child_exec::successful_replacement(child,requested),
+        {
+            let image = child_exec::installed_image(child);
+            &&& image.1.len() > 0
+            &&& crate::quoting::word_bytes(image.1.skip(1)) == crate::quoting::word_bytes(args@)
+            &&& staged_reopens(observed.progress().history,image,reads,object,contents)
+        },
+        0 <= slot < invocation.hooks@.len(),
+        invocation.hooks@[slot].capture() matches Capture::Lease(captured) &&
+            captured_owners(owners.0@,captured) && lease_enabled(invocation.hooks@[slot],child.table()),
+    ensures child_expands(observed.progress().history,child_exec::installed_image(child),depth,reads),
+{
+    let entry = invocation.hooks@[slot].capture();
+    installed_rewrite(frame,depth,initial,observed,output,args,owners,entry->Lease_0,child.table(),
+        child_exec::installed_image(child),reads,object,contents);
+}
+
+
 }
