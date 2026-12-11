@@ -54,11 +54,16 @@ pub(crate) trait ForkTimeline: Linux<Error=Error> + native_group::Observed
             final(self).table() == old(self).table(), final(self).trace() == old(self).trace(),
             crate::native_commit::unchanged_history(old(self),final(self));
 
-    fn rejected(&self, prior:Self::Child, start:Ghost<Seq<launch_channel::Event>>) -> (native:Self::Child)
+    fn rejected(&self, prior:Self::Child, start:Ghost<Self>) -> (native:Self::Child)
+        requires crate::native_commit::retains(&start@,self),
         ensures same_thread(&prior,&native), native.owner() == prior.owner(),
             ({
-                let receipts = self.trace().skip(start@.len() as int)
-                    .filter_map(|e:launch_channel::Event| launch_channel::mask_of(e));
+                let receipts = self.history().skip(start@.history().len() as int)
+                    .filter_map(|event:(crate::native_commit::Call,crate::native_commit::Reply)|
+                        match event.0 {
+                            crate::native_commit::Call::ForkChannel(call) => launch_channel::mask_of(call),
+                            _ => None,
+                        });
                 if receipts.len() == 0 { native.blocked() == prior.blocked() } else {
                     let receipt = receipts.last();
                     &&& fork_mask::captured(receipt) && fork_mask::saved(receipt)
@@ -71,6 +76,7 @@ pub(crate) trait ForkTimeline: Linux<Error=Error> + native_group::Observed
 pub(crate) open spec fn same_thread<N:native_child::Kernel>(prior:&N, after:&N) -> bool {
     &&& prior.tid() == after.tid()
     &&& prior.pid() == after.pid()
+    &&& crate::native_stop::Kernel::target(prior) == crate::native_stop::Kernel::target(after)
     &&& forall|sig:i32| #[trigger] after.disposition(sig) == prior.disposition(sig)
     &&& prior.first_unmask() == after.first_unmask()
     &&& prior.actions() == after.actions()
@@ -187,7 +193,7 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
         match launch_adapter(&mut self.pipes,command,watched) {
             Err(error) => {
                 let prior = signals.lend();
-                let native = self.pipes.kernel.rejected(prior,Ghost(old(self).pipes.kernel.trace()));
+                let native = self.pipes.kernel.rejected(prior,Ghost(old(self).pipes.kernel));
                 signals.resume(native);
                 self.stage = Ghost(Stage::Failed(error));
                 Err(error)
