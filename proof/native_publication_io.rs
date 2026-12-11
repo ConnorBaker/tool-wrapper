@@ -14,7 +14,10 @@ use crate::native_direct_output::{
 };
 use crate::native_directory::{Slots, has_slot};
 use crate::native_fcntl::{self, Target};
+use crate::native_reservation::TempDir;
+use crate::path_coordinates::{coordinates, same_name, split_output};
 use crate::publication::{self, Event, Lookup, Publication, PublicationPath, RenameMode};
+use crate::reservation::Reserved;
 use crate::supervised_command::safe_string;
 use vstd::prelude::*;
 
@@ -189,6 +192,52 @@ verus! {
 pub(super) trait NativePath: PublicationPath {
     fn as_bytes(&self) -> (r:&[u8])
         ensures r@ == self.bytes();
+}
+
+pub(super) struct OutputPath { bytes: Vec<u8> }
+
+impl OutputPath {
+    #[verifier::type_invariant]
+    spec fn admitted(&self) -> bool { same_name(self.bytes@,self.bytes@) }
+}
+
+impl PublicationPath for OutputPath {
+    closed spec fn bytes(&self) -> Seq<u8> { self.bytes@ }
+
+    closed spec fn parts(bytes:Seq<u8>) -> Option<(Seq<u8>,Seq<u8>)> {
+        if same_name(bytes,bytes) { Some(coordinates(bytes)) } else { None }
+    }
+
+    fn split(&self) -> Option<(&[u8],&[u8])> {
+        proof { use_type_invariant(self); }
+        split_output(self.bytes.as_slice(),Ghost(self.bytes@))
+    }
+}
+
+impl NativePath for OutputPath {
+    fn as_bytes(&self) -> &[u8] { self.bytes.as_slice() }
+}
+
+pub(super) open spec fn same_output_paths(
+    stage:Reserved<Vec<u8>,TempDir>,view:Reserved<OutputPath,TempDir>,
+) -> bool {
+    &&& view.destination.bytes() == stage.destination@
+    &&& view.staged.bytes() == stage.staged@
+    &&& OutputPath::parts(view.destination.bytes()) == Some(coordinates(stage.destination@))
+    &&& OutputPath::parts(view.staged.bytes()) == Some(coordinates(stage.staged@))
+    &&& view.mode == stage.mode && view._directory == stage._directory
+}
+
+pub(super) fn output_paths(stage:Reserved<Vec<u8>,TempDir>) -> (r:Reserved<OutputPath,TempDir>)
+    requires same_name(stage.destination@,stage.destination@), same_name(stage.staged@,stage.staged@),
+    ensures same_output_paths(stage,r),
+{
+    Reserved {
+        destination: OutputPath { bytes:stage.destination },
+        staged: OutputPath { bytes:stage.staged },
+        mode: stage.mode,
+        _directory: stage._directory,
+    }
 }
 
 type EditResult = Result<Result<(),Error>,Error>;

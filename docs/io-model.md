@@ -801,6 +801,10 @@ returning builder error attempts staging cleanup before dropping the
 unused editor. The primary builder error and cleanup result remain
 independent.
 
+On builder success, publication uses the original absolute destination and
+staged child. Both have the reserved basename. The staged child's parent
+is the directory named by the retained owner.
+
 The no-follow cleanup lookup names the retained absolute pathname.
 A successful kernel reply identifies the current binding and its type.
 For a stable local namespace whose traversal layout is represented,

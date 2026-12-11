@@ -1,7 +1,9 @@
 //! The public result and retained owner use the reservation and publication laws.
 
 use crate::native_artifact::Error;
-use crate::native_publication_io::{Editor, Native, NativeIo, NativePath};
+use crate::native_publication_io::{
+    Editor, Native, NativeIo, NativePath, OutputPath, output_paths, same_output_paths,
+};
 use crate::publication::{
     Publication, PublicationError, PublicationOperation, PublicationPath, PublicationReport,
     PublishOutcome, StagingCleanup, UnpublishedCause,
@@ -16,7 +18,7 @@ use crate::{
     native_path_status::History as StatusHistory,
     native_reservation::{
         Create, NativeCleanup, ReservationIo, TempDir, cleaned, cleanup_result, cleanup_retains,
-        reserve_native, reserved, reserved_binding, reserved_owner,
+        reserve_native, reserved, reserved_binding, reserved_paths,
     },
     path_coordinates::{WorkingDirectory, cwd_effect},
     producer,
@@ -388,7 +390,7 @@ fn build<M:BuilderWorld,C,E,B:FnOnce(&Vec<u8>)->Result<C,E>>(
     reply
 }
 
-type Built<M,C,W> = Result<(reservation::Reserved<Vec<u8>,TempDir>,C),
+type Built<M,C,W> = Result<(reservation::Reserved<OutputPath,TempDir>,C),
     (RunResult<Error,W>,Ghost<NativeCleanup<M>>)>;
 
 spec fn after_builder<M:PathStatus,C,W>(
@@ -396,7 +398,8 @@ spec fn after_builder<M:PathStatus,C,W>(
     at_return:&M, after:&M, reply:Result<C,Error>, result:Built<M,C,W>,
 ) -> bool {
     match reply {
-        Ok(command) => result == Ok((owner,command)) && *after == *at_return,
+        Ok(command) => result matches Ok((view,built)) &&
+            built == command && same_output_paths(owner,view) && *after == *at_return,
         Err(error) => result matches Err((report,receipt)) &&
             rejected_builder(at_return,after,target,owner._directory.path@,error,report,receipt@),
     }
@@ -450,11 +453,11 @@ fn reserve_and_build<K,S,M,B,C,W>(
             let ghost returned = *mkdir;
             let ghost owner = reserved;
             let ghost answer = reply;
+            proof { reserved_paths(input@,target,cwd.observations(),stat.history(),before.mkdirs(),owner); }
             let (actor,result) = match reply {
-                Ok(command) => (actor,Ok((reserved,command))),
+                Ok(command) => (actor,Ok((output_paths(reserved),command))),
                 Err(error) => {
                     proof {
-                        reserved_owner(input@,target,cwd.observations(),stat.history(),before.mkdirs(),owner);
                         assert(builder_returned(&before,&returned,owner.staged@,false));
                         assert(returned.represents_root(owner._directory.path@));
                     }

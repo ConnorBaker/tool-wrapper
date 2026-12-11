@@ -337,7 +337,11 @@ samples. The current table and namespace can change on either result.
 A builder error passes that same actor to close the original staging owner,
 reports the original `BuildProducerCommand` error, and keeps the close result
 separate. This assumes a represented local cleanup lookup at the callback
-cut. A successful builder hands over its exact command, stage and actor.
+cut. The compiler check follows the returning error past cleanup and
+through the unused editor's destructor, with both panic strategies. A
+successful builder hands over its exact command, stage and actor. The
+publication view moves the original path buffers and uses the pinned Rust
+split to preserve the destination basename and the retained staging directory.
 Connecting that handoff to native supervision and the subsequent completion
 remains open.
 A cleanup lookup error returns directly. On success the proof selects
@@ -352,6 +356,10 @@ after authenticating the changed shipping source. Attributing the builder
 error to directory creation fails the native rejection theorem.
 Passing the destination to the builder instead of the staged child fails
 both the native callback-operand proof and the producer result law.
+Swapping the publication path buffers fails the operand-preservation law.
+Forgetting the unused editor after closing the stage fails the compiler
+check. Replacing a nonzero wait result with zero before publication fails
+the native report handoff.
 [Same-actor cleanup](../proof/public_publication.rs)
 · [Native supervision return](../proof/native_parent.rs)
 · [Exact lookup and drop](../proof/native_reservation.rs)

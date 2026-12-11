@@ -11,7 +11,7 @@ use crate::{
     native_publication_io::{initial, initial_observation, initially_examined},
     path_coordinates::{
         ResolveError, WorkingDirectory, coordinates, cwd_effect, resolve_output, resolved_bytes,
-        same_name, split_output,
+        same_name, split_output, staged_coordinates,
     },
     publication::{self, Lookup, PublicationError, PublicationOperation::*, UnpublishedCause},
     reservation::{
@@ -506,13 +506,17 @@ pub(super) closed spec fn reserved<E>(input:Seq<u8>, target:Target,
     }
 }
 
-pub(super) proof fn reserved_owner<E>(
+pub(super) proof fn reserved_paths<E>(
     input:Seq<u8>,target:Target,cwd:Seq<Result<Seq<u8>,E>>,stat:Seq<(StatCall,StatReply)>,
-    attempts:Seq<Call>,owner:Reserved<Vec<u8>,TempDir>,
+    attempts:Seq<Call>,stage:Reserved<Vec<u8>,TempDir>,
 )
-    requires reserved(input,target,cwd,stat,attempts,Ok(owner)),
-    ensures !owner._directory.disable_cleanup, !owner._directory.path@.contains(0u8),
-{}
+    requires reserved(input,target,cwd,stat,attempts,Ok(stage)),
+    ensures !stage._directory.disable_cleanup, !stage._directory.path@.contains(0u8),
+        same_name(stage.destination@,stage.destination@), same_name(stage.staged@,stage.staged@),
+        coordinates(stage.staged@) == (stage._directory.path@,coordinates(stage.destination@).1),
+{
+    staged_coordinates(input,stage.destination@,stage._directory.path@,stage.staged@);
+}
 
 pub(super) proof fn reserved_binding<E,M:Create>(
     input:Seq<u8>, target:Target, cwd:Seq<Result<Seq<u8>,E>>, stat:Seq<(StatCall,StatReply)>,

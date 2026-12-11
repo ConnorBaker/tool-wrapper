@@ -2,7 +2,7 @@
 
 use crate::{
     native_reservation::{copy_path, join},
-    reservation::directory_spelling,
+    reservation::{child_named, chosen, directory_spelling},
     unix_path::{entry_spelling, prefix},
 };
 use vstd::prelude::*;
@@ -588,6 +588,39 @@ pub(super) closed spec fn coordinates(path:Seq<u8>) -> (Seq<u8>,Seq<u8>) {
     (path.take(parent_end(j)),path.skip(j))
 }
 
+proof fn named_coordinates(path:Seq<u8>,name:Seq<u8>)
+    requires final_name(path,name),
+    ensures same_name(path,path), coordinates(path).1 == name,
+        clean_parent(coordinates(path).0), bare_name(name),
+{
+    let at = choose|i:int| #[trigger] name_at(path,i) && name == path.skip(i);
+    assert(same_name(path,path)) by { assert(terminal(path,at) && final_name(path,path.skip(at))); }
+    let j = choose|i:int| #[trigger] name_at(path,i);
+    terminal_unique(path,at,j);
+}
+
+pub(super) proof fn staged_coordinates(input:Seq<u8>,destination:Seq<u8>,directory:Seq<u8>,staged:Seq<u8>)
+    requires same_name(input,destination),
+        child_named(directory,coordinates(destination).0,chosen(coordinates(destination).1)),
+        staged == prefix(directory) + coordinates(destination).1,
+    ensures same_name(destination,destination), same_name(staged,staged),
+        coordinates(staged) == (directory,coordinates(destination).1),
+{
+    let at = choose|i:int| #[trigger] terminal(input,i) && final_name(destination,input.skip(i));
+    named_coordinates(destination,input.skip(at));
+    let (parent,name) = coordinates(destination);
+    let child = directory.skip(prefix(parent).len() as int);
+    assert(chosen(name).len() >= 2);
+    assert(component(child));
+    appended(parent,child,directory);
+    appended(directory,name,staged);
+    named_coordinates(staged,name);
+    let j = choose|i:int| #[trigger] name_at(staged,i);
+    assert(directory.len() > 1 && directory.last() == child.last() && child.last() != b'/');
+    assert(j == directory.len() + 1);
+    assert(staged.take(parent_end(j)) =~= directory);
+}
+
 pub(super) fn resolve_output<I:WorkingDirectory>(io:&mut I,input:&[u8])
     -> (r:Result<Vec<u8>,ResolveError<I::Error>>)
     requires old(io).observations().len() == 0, !directory_spelling(input@),
@@ -609,6 +642,7 @@ pub(super) fn split_output<'a>(path:&'a [u8],Ghost(input):Ghost<Seq<u8>>)
     ensures r matches Some((parent,name))
         && parent.len() > 0 && parent@[0] == b'/' && entry_spelling(path@,parent@,name@)
         && (parent@,name@) == coordinates(path@),
+        r matches Some((_,name)) ==> crate::publication::component(name@),
         !path@.contains(0) ==> (r matches Some((parent,name)) && !parent@.contains(0) && !name@.contains(0)),
 {
     let ghost at = choose|i:int| #[trigger] terminal(input,i) && final_name(path@,input.skip(i));
@@ -618,6 +652,12 @@ pub(super) fn split_output<'a>(path:&'a [u8],Ghost(input):Ghost<Seq<u8>>)
     proof {
         let (parent,name) = r.unwrap();
         assert(rooted(parent@));
+        assert(name_at(path@,last));
+        reveal_byteslit(b".");
+        reveal_byteslit(b"..");
+        assert(b"."@ =~= seq![b'.']);
+        assert(b".."@ =~= seq![b'.',b'.']);
+        assert(crate::publication::component(name@));
         if !path@.contains(0) {
             if parent@.contains(0) {
                 let i = choose|i:int| 0 <= i < parent.len() && parent@[i] == 0;
