@@ -1209,7 +1209,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
             assert(slot_step(raw,from,to,self.cuts@[5].1));
             reveal(slot_step);
         }
-        native_commit::new_open_is_distinct(before,after,self.last(5).0,parent.fd,file.fd,self.description(file));
+        crate::native_commit::new_open_is_distinct(before,after,self.last(5).0,parent.fd,file.fd,self.description(file));
     }
 
     #[verifier::rlimit(35)]
