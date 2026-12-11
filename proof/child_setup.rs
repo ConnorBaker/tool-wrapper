@@ -50,6 +50,7 @@ pub(super) open spec fn effects<
     p: Inputs, c0: &C, c1: &C, i0: &I, i1: &I, g0: &G, g1: &G,
     replies: Seq<Result<(),i32>>,
 ) -> bool {
+    &&& c0.pid() == c1.pid()
     &&& native_pipes::same_high(c0.table(),c1.table())
     &&& native_pipes::routes(p.config.child.sources(),native_pipes::recorded(c0),
         native_pipes::recorded(c1),replies[0])
@@ -75,13 +76,12 @@ pub(super) open spec fn effects<
     }
 }
 
-pub(super) open spec fn admissible<G: native_group::Child>(
-    input: Inputs, table: DescriptorTable, group: &G,
+pub(super) open spec fn admissible(
+    input: Inputs, table: DescriptorTable,
 ) -> bool {
     &&& native_pipes::prepared_fork(input.command,input.config.ours@,*input.config.child)
     &&& guarded(input.config.original@,table)
     &&& (input.config.cwd matches Some(path) ==> !supervised_command::nul(path@))
-    &&& group.pid() > 0
     &&& (input.command.pgroup matches Some(pgid) && pgid >= 0)
 }
 
@@ -92,8 +92,10 @@ pub(super) fn prepare<
 >(
     input: Inputs, child: &mut C, ids: &mut I, group: &mut G,
 ) -> (r: Result<(),i32>)
-    requires admissible(input,old(child).table(),old(group)),
+    requires admissible(input,old(child).table()), old(group).pid() > 0,
     ensures native_pipes::same_high(old(child).table(),final(child).table()),
+        final(child).pid() == old(child).pid(),
+        final(group).pid() == old(group).pid(),
         prepared(input,old(child),final(child),old(ids),final(ids),old(group),final(group),r),
 {
     let ghost mut replies: Seq<Result<(),i32>> = Seq::empty();
@@ -152,7 +154,7 @@ pub(super) fn do_exec<
     input: Inputs, tail: supervised_command::Dispatch, child: &mut C,
     ids: &mut I, group: &mut G, pipe: &mut P,
 ) -> (r: Result<(),i32>)
-    requires admissible(input,old(child).table(),old(group)), tail.command == input.command,
+    requires admissible(input,old(child).table()), old(group).pid() > 0, tail.command == input.command,
         crate::execvp::live_arguments(tail.program@,crate::execvp::argv_words(tail.argv)),
         !(old(pipe).errno_state() is Pending), old(pipe).image().1 != libc::SIG_ERR,
     ensures r is Ok ==> supervised_command::successful_replacement(final(child),tail.argv@),

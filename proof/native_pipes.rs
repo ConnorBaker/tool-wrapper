@@ -1475,6 +1475,7 @@ pub(super) closed spec fn raw_outcome(raw: i32, errno: i32) -> Result<(),i32> {
 pub(super) closed spec fn dup_interrupted(errno: i32) -> bool { errno == EINTR }
 
 pub(super) open spec fn preserves_launch_context<C: ChildState + ?Sized>(before: &C, after: &C) -> bool {
+    &&& after.pid() == before.pid()
     &&& after.directory() == before.directory()
     &&& after.environ() == before.environ()
     &&& after.trace() == before.trace()

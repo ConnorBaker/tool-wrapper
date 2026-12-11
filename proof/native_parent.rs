@@ -139,6 +139,7 @@ pub(super) fn enable_lease<K: response_stage::SetFd<Lease>>(
 ) -> (r: Result<(),Error>)
     requires (*old(entry)) is Lease, old(flags).calls().len() == 0,
     ensures (*final(entry)) is Lease, (*final(entry))->Lease_0.owners() == (*old(entry))->Lease_0.owners(),
+        final(flags).frame() == old(flags).frame(),
         (*final(entry))->Lease_0.armed(), r is Ok || r matches Err(Error::Os(_)),
         files::flag_pass((*old(entry))->Lease_0.owners(),old(flags).table(),final(flags).table(),final(flags).calls(),false,r),
         files::hook_effect((*old(entry))->Lease_0.owners(),old(flags).table(),final(flags).table(),false,r is Ok),
@@ -154,6 +155,7 @@ pub(crate) trait CallerHooks: Child + response_stage::SetFd<Lease> {
     fn caller_hook(&mut self, index:usize, key:Ghost<int>, private:Ghost<u32>) -> (r: Result<(),i32>)
         ensures old(self).table().contains_key(private@) ==> final(self).table().contains_key(private@)
             && final(self).table()[private@] == old(self).table()[private@],
+            final(self).pid() == old(self).pid(),
             final(self).changes() == old(self).changes(),
             final(self).trace() == old(self).trace().push(Effect::Hook(index,old(self).directory(),old(self).environ(),r)),
         no_unwind;
@@ -219,7 +221,7 @@ struct NativeHooks<K: CallerHooks> {
 
 #[cfg(pinned_response)]
 impl<K: CallerHooks> HookBatch for NativeHooks<K> {
-    type Basis = (ForkFields,u32,Option<Descriptor>,CommandHook);
+    type Basis = (ForkFields,u32,Option<Descriptor>,CommandHook,i32);
 
     closed spec fn hook_log(&self) -> Seq<Effect> { self.visited@ }
     closed spec fn limit(&self) -> nat { (self.command.hooks@.len() - 1) as nat }
@@ -234,7 +236,7 @@ impl<K: CallerHooks> HookBatch for NativeHooks<K> {
         let table = self.flags.table();
         (self.command.fork_fields(),self.channel@,
             if table.contains_key(self.channel@) { Some(table[self.channel@]) } else { None },
-            self.command.hooks@.last())
+            self.command.hooks@.last(),self.flags.0.pid())
     }
 
     closed spec fn last_ok(&self,index:usize) -> bool {
@@ -297,6 +299,7 @@ pub(crate) fn run_ordered_hooks<K: CallerHooks>(
     requires command.hooks@.len() > 0, ignores_channel(&command,private@),
         kernel.table().contains_key(private@),
     ensures r.1.fork_fields() == command.fork_fields(), r.1.hooks@.last() == command.hooks@.last(),
+        r.2.pid() == kernel.pid(),
         r.1.hooks@.len() == command.hooks@.len(),
         r.2.table().contains_key(private@), r.2.table()[private@] == kernel.table()[private@],
         supervised_command::hook_run(r.3@,(command.hooks@.len()-1) as usize,r.0),

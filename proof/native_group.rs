@@ -1,6 +1,7 @@
 //! Refine the launch-group law to Linux terminal observations and Rust's group request.
 
 use crate::group::{self, Group, Stream, Terminal};
+use crate::native_invocation::Running;
 use crate::native_pipes::Command;
 use std::ffi::c_int;
 use vstd::prelude::*;
@@ -122,8 +123,7 @@ impl<K:Linux> Terminal for Parent<K> {
     }
 }
 
-pub(super) trait Child {
-    spec fn pid(&self) -> i32;
+pub(super) trait Child: Running {
     spec fn group(&self) -> i32;
     spec fn requests(&self) -> Seq<(i32,i32)>;
 

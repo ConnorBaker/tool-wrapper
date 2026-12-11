@@ -6,6 +6,7 @@ use crate::artifact_exact_write::{
 };
 use crate::inheritance::{self, Calls, DescriptorFlags, DescriptorTable, Table};
 use crate::native_forward::{self, errno, error_bits};
+use crate::native_invocation::Running;
 use crate::native_wait::Error as ProcessError;
 use crate::staged::{self, Duplicate, OpenFile, Owners, Storage};
 use std::sync::Arc;
@@ -160,12 +161,13 @@ pub(super) closed spec fn outcome(raw: i64) -> Result<(),ProcessError> {
     }
 }
 
-pub(super) trait SetFd<F: OpenFile>: Table {
+pub(super) trait SetFd<F: OpenFile>: Table + Running {
     spec fn changes(&self) -> Seq<FlagCall>;
 
     fn setfd(&mut self, number: u32, fd: &F, command: u32, flags: u32) -> (raw: i64)
         requires number == LINUX_FCNTL, command == 2, flags <= 1,
         ensures native_forward::valid_reply(raw),
+            final(self).pid() == old(self).pid(),
             final(self).changes() == old(self).changes().push(FlagCall { number, slot: fd.slot(), command, flags, raw }),
             raw == 0 ==> old(self).table().contains_key(fd.slot())
                 && old(self).table()[fd.slot()].description == fd.description(),
@@ -202,6 +204,7 @@ impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
     fn set_fd(&mut self, fd: &F, flags: u32) -> (r: Result<(),ProcessError>)
         requires flags <= 1,
         ensures final(self).2@ == old(self).2@,
+            final(self).0.pid() == old(self).0.pid(),
             final(self).0.changes() == old(self).0.changes().push(final(self).0.changes().last()),
             ({
                 let call = final(self).0.changes().last();
@@ -224,6 +227,8 @@ impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
 impl<K: SetFd<F>, F: OpenFile> DescriptorFlags for LinuxFlags<K,F> {
     type File = F;
     type Error = ProcessError;
+    type Frame = i32;
+    open spec fn frame(&self) -> i32 { self.0.pid() }
     open spec fn table(&self) -> DescriptorTable { self.0.table() }
     closed spec fn calls(&self) -> Calls<ProcessError> {
         self.0.changes().skip(self.2@ as int).map_values(|call:FlagCall| (call.slot,outcome(call.raw)))

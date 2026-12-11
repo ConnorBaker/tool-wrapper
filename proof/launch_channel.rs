@@ -2,6 +2,8 @@
 
 use crate::inheritance::{DescriptorTable, Table};
 #[cfg(pinned_response)]
+use crate::native_invocation::Running;
+#[cfg(pinned_response)]
 use crate::native_pipes::native_parent;
 use crate::pre_exec::{
     decode_error, encode_error, frame_footer, os_errno, packet, packet_errno, packet_roundtrip,
@@ -436,9 +438,10 @@ fn supervised_child_command<
     setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
     death: &mut D, signals: &mut S,
 ) -> (end: ChildTransfer<C>)
-    requires child_setup::admissible(child_setup::Inputs { command: &command, config },directory.table(),old(group)),
+    requires child_setup::admissible(child_setup::Inputs { command: &command, config },directory.table()), old(group).pid() > 0,
         fork@ == command.fork_fields(),
         crate::execvp::live_arguments(program@,crate::execvp::argv_words(argv)),
+        directory.pid() == old(group).pid(),
         command.hooks@.len() > 0,
         native_parent::owns_prefix(&command,directory.table().remove(output as u32)),
         command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),
@@ -450,6 +453,7 @@ fn supervised_child_command<
         old(io).table().contains_key(output as u32),
         old(io).table()[output as u32].close_on_exec,
     ensures final(io).table() == old(io).table(),
+        final(group).pid() == old(group).pid(),
         terminal_writer(final(io).trace(),old(io).trace(),output,match end {
             Err(stop) => Some(stop), Ok(_) => None,
         },
@@ -462,6 +466,7 @@ fn supervised_child_command<
                 invocation.hooks@[invocation.hooks@.len()-2],child.table())
             &&& supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(()))
             &&& supervised_command::successful_replacement(&child,argv@)
+            &&& supervised_command::installed_image(&child).5.0 == directory.pid()
             &&& !supervised_command::installed_image(&child).3.contains_key(output as u32)
         },
 {
@@ -797,10 +802,13 @@ pub(super) fn ordinary_fork<K: Linux>(
 #[cfg(pinned_response)]
 trait ChildProjection: Linux {
     type Child: native_parent::CallerHooks + native_pipes::ForkChild;
+    type Group: native_group::Child;
 
-    fn child_projection(&self, begin: Ghost<Seq<Event>>, output: i32) -> (child: Self::Child)
+    // These are the descriptor and group views of the very task that received zero.
+    fn child_projection(&self, begin: Ghost<Seq<Event>>, output: i32) -> (r: (Self::Child,Self::Group))
         requires launch_trace(begin@,self.trace(),LaunchSide::Child { output }),
-        ensures child.table() == self.table();
+        ensures r.0.table() == self.table(), r.0.pid() == r.1.pid(),
+            r.0.pid() == channel_origin(begin@,self.trace())->Some_0.0.1;
 }
 
 #[cfg(pinned_response)]
@@ -809,7 +817,7 @@ enum ChildSide<C> { NoChild(i32), Terminal(i32,Ghost<ForkOrigin>,ChildTransfer<C
 #[cfg(pinned_response)]
 fn fork_child<
     K: ChildProjection, I: command_setup::Linux,
-    G: native_group::Child, P: native_invocation::Linux,
+    P: native_invocation::Linux,
     D: crate::launch::ParentDeath<Error = i32>,
     S: crate::signals::SignalIo<
         Error = i32, Mask = crate::native_delivery::Mask, Child = crate::native_signals::Action,
@@ -817,11 +825,11 @@ fn fork_child<
 >(
     io: &mut K, command: native_pipes::Command, config: child_setup::Configuration,
     program: &[u8], argv: &[supervised_command::Bytes], env: Option<usize>,
-    ids: &mut I, group: &mut G, pipe: &mut P,
+    ids: &mut I, pipe: &mut P,
     setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
     death: &mut D, signals: &mut S,
 ) -> (result: ChildSide<K::Child>)
-    requires child_setup::admissible(child_setup::Inputs { command: &command, config },old(io).table(),old(group)),
+    requires child_setup::admissible(child_setup::Inputs { command: &command, config },old(io).table()),
         crate::execvp::live_arguments(program@,crate::execvp::argv_words(argv)),
         command.hooks@.len() > 0, native_parent::owns_prefix(&command,old(io).table()),
         command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),
@@ -843,6 +851,7 @@ fn fork_child<
                 &&& invocation.fork_fields() == origin@.1
                 &&& supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(()))
                 &&& supervised_command::successful_replacement(&child,argv@)
+                &&& supervised_command::installed_image(&child).5.0 == origin@.0.1
                 &&& !supervised_command::installed_image(&child).3.contains_key(output as u32)
             }
         },
@@ -855,14 +864,14 @@ fn fork_child<
         LaunchSide::Child { output } => {
             let ghost cut = io.trace();
             let ghost origin = channel_origin(begin,cut)->Some_0;
-            let child = io.child_projection(Ghost(begin),output);
+            let (child,mut group) = io.child_projection(Ghost(begin),output);
             proof {
                 assert forall|fd:u32| fd < 3 implies
                     #[trigger] io.table().contains_key(fd) && io.table()[fd] == old(io).table()[fd]
                 by {}
             }
             let end = supervised_child_command(io,output,Ghost(origin.1),command,config,program,argv,env,
-                ids,child,group,pipe,setup,death,signals);
+                ids,child,&mut group,pipe,setup,death,signals);
             proof {
                 assert(exists|observed:Seq<Event>| #[trigger] launch_trace(begin,observed,LaunchSide::Child { output })
                     && channel_origin(begin,observed) == Some(origin)

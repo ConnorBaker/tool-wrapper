@@ -178,6 +178,7 @@ struct Flags {
 impl inheritance::DescriptorFlags for &Flags {
     type File = u32;
     type Error = u32;
+    type Frame = ();
 
     fn set(&mut self, slot: &u32, close: bool) -> Result<(), u32> {
         let pass = usize::from(close);

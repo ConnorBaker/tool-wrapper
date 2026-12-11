@@ -185,6 +185,7 @@ impl staged::Storage<&CStr> for LinuxDescriptors {
 impl inheritance::DescriptorFlags for LinuxDescriptors {
     type File = File;
     type Error = io::Error;
+    type Frame = ();
 
     fn set(&mut self, file: &File, close: bool) -> io::Result<()> {
         let flags = if close {

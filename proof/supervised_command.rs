@@ -5,7 +5,7 @@ use crate::command_setup::Credentials;
 use crate::exec_runtime::install_effects;
 use crate::execvp;
 use crate::inheritance::{DescriptorTable, Table};
-use crate::native_invocation::InstalledImage;
+use crate::native_invocation::{InstalledImage, Running};
 use vstd::prelude::*;
 
 macro_rules! pinned {
@@ -743,7 +743,7 @@ pub(super) enum Effect {
     Exec(Seq<u8>, Seq<Seq<u8>>, usize, usize, Result<InstalledImage,i32>),
 }
 
-pub(super) trait ChildState: Table {
+pub(super) trait ChildState: Table + Running {
     spec fn trace(&self) -> Seq<Effect>;
     spec fn directory(&self) -> usize;
     spec fn environ(&self) -> usize;
@@ -754,6 +754,7 @@ pub(super) trait Child: ChildState {
     fn chdir(&mut self, path: &[u8]) -> (r: Result<(), i32>)
         requires !nul(path@),
         ensures final(self).table() == old(self).table(),
+            final(self).pid() == old(self).pid(),
             final(self).moves() == old(self).moves(),
             final(self).environ() == old(self).environ(),
             match r {
@@ -766,18 +767,21 @@ pub(super) trait Child: ChildState {
 
     fn before_directory(&mut self) -> (r: Result<(), i32>)
         ensures final(self).trace() == old(self).trace().push(Effect::BeforeDirectory(r)),
+            final(self).pid() == old(self).pid(),
             final(self).table() == old(self).table(), final(self).directory() == old(self).directory(),
             final(self).environ() == old(self).environ();
 
     fn before_hooks(&mut self) -> (r: Result<(), i32>)
         ensures final(self).trace() == old(self).trace().push(Effect::BeforeHooks(r)),
+            final(self).pid() == old(self).pid(),
             final(self).table() == old(self).table(), final(self).directory() == old(self).directory(),
             final(self).environ() == old(self).environ();
 
     // Caller hooks can observe and alter child state. Their effects and
     // whether they return are governed by each invocation's contract.
     fn hook(&mut self, index: usize) -> (r: Result<(), i32>)
-        ensures final(self).trace() == old(self).trace().push(Effect::Hook(
+        ensures final(self).pid() == old(self).pid(),
+            final(self).trace() == old(self).trace().push(Effect::Hook(
             index, old(self).directory(), old(self).environ(), r));
 
     fn read_environ(&self) -> (value: usize)
@@ -785,6 +789,7 @@ pub(super) trait Child: ChildState {
 
     fn write_environ(&mut self, value: usize)
         ensures final(self).directory() == old(self).directory(),
+            final(self).pid() == old(self).pid(),
             final(self).table() == old(self).table(),
             final(self).environ() == value,
             final(self).trace() == old(self).trace().push(Effect::InstallEnvironment(value));
@@ -798,12 +803,14 @@ pub(super) trait Child: ChildState {
     fn exec_source(&self) -> (source: execvp::Source)
         ensures source.live(self.exec_context()), source.abi == self.libc(),
             self.exec_context().ready.0 == self.table(),
+            self.exec_context().process.0 == self.pid(),
             self.exec_context().process.1 == self.directory(),
             self.exec_context().envp == self.environ();
 
     // Success represents terminal transfer from the raw Linux attempt.
     fn kernel_execve(&mut self,path: &[u8],argv: execvp::ArgumentArray<'_>) -> (r: Result<(),i32>)
         ensures final(self).exec_context() == old(self).exec_context(),
+            final(self).pid() == old(self).pid(),
             final(self).table() == old(self).table(),
             final(self).directory() == old(self).directory(),
             final(self).environ() == old(self).environ(),
@@ -821,6 +828,7 @@ pub(super) trait Child: ChildState {
     // This only records the logical projection of the preceding raw calls.
     fn record_exec(&mut self,program: &[u8],argv: &[Bytes],outcome: Ghost<Result<InstalledImage,i32>>)
         ensures final(self).directory() == old(self).directory(),
+            final(self).pid() == old(self).pid(),
             final(self).environ() == old(self).environ(),
             final(self).table() == old(self).table(),
             final(self).trace() == old(self).trace().push(
@@ -830,9 +838,9 @@ pub(super) trait Child: ChildState {
 }
 
 impl<C: Child> execvp::Linux for C {
-    type Frame = (Seq<Effect>,DescriptorTable,usize,usize);
+    type Frame = (Seq<Effect>,DescriptorTable,usize,usize,i32);
     closed spec fn exec_frame(&self) -> Self::Frame {
-        (self.trace(),self.table(),self.directory(),self.environ())
+        (self.trace(),self.table(),self.directory(),self.environ(),self.pid())
     }
     closed spec fn exec_context(&self) -> execvp::Context { Child::exec_context(self) }
     closed spec fn exec_calls(&self) -> Seq<execvp::Call> { self.native_calls() }
@@ -845,13 +853,15 @@ impl<C: Child> execvp::Linux for C {
 fn exec<C: Child>(io: &mut C,program: &[u8],argv: &[Bytes]) -> (r: Result<(),i32>)
     requires execvp::live_arguments(program@,execvp::argv_words(argv)),
     ensures final(io).directory() == old(io).directory(),
+        final(io).pid() == old(io).pid(),
         final(io).environ() == old(io).environ(), final(io).table() == old(io).table(),
         ({
             &&& final(io).trace().last() is Exec
             &&& { let outcome = final(io).trace().last()->Exec_4;
             final(io).trace() == old(io).trace().push(
                 Effect::Exec(program@,execvp::argv_words(argv),old(io).directory(),old(io).environ(),outcome))
-            && transfer(outcome,r,old(io).table()) }
+            && transfer(outcome,r,old(io).table())
+            && (outcome matches Ok(image) ==> image.5.0 == old(io).pid()) }
         }),
 {
     let source = io.exec_source();
@@ -902,6 +912,7 @@ pub(super) open spec fn cwd_result<C: Child>(before: &C, after: &C, cwd: Option<
 pub(super) fn child_cwd<C: Child>(io: &mut C, cwd: Option<&[u8]>) -> (r: Result<(), i32>)
     requires cwd matches Some(path) ==> !nul(path@),
     ensures cwd_result(old(io), final(io), cwd, r),
+        final(io).pid() == old(io).pid(),
         final(io).table() == old(io).table(), final(io).moves() == old(io).moves(),
 {
     pinned!("chdir")
@@ -940,10 +951,10 @@ pub(super) trait HookBatch {
 }
 
 impl<C: Child> HookBatch for C {
-    type Basis = ();
+    type Basis = i32;
     closed spec fn hook_log(&self) -> Seq<Effect> { self.trace() }
     closed spec fn limit(&self) -> nat { usize::MAX as nat }
-    closed spec fn basis(&self) -> () { () }
+    closed spec fn basis(&self) -> i32 { self.pid() }
     closed spec fn valid(&self) -> bool { true }
     closed spec fn last_ok(&self,index:usize) -> bool { true }
 
@@ -993,7 +1004,8 @@ pub(super) fn run_hooks<C: HookBatch>(io: &mut C, count: usize) -> (r: Result<()
 }
 
 fn run_hook<C: Child>(io: &mut C,index: usize) -> (r: Result<(),i32>)
-    ensures final(io).trace() == old(io).trace().push(Effect::Hook(
+    ensures final(io).pid() == old(io).pid(),
+        final(io).trace() == old(io).trace().push(Effect::Hook(
         index, old(io).directory(), old(io).environ(), r)),
 {
     pinned!("hook")
@@ -1001,6 +1013,7 @@ fn run_hook<C: Child>(io: &mut C,index: usize) -> (r: Result<(),i32>)
 
 fn install<C: Child>(io: &mut C, maybe_envp: Option<usize>) -> (saved: Option<usize>)
     ensures final(io).directory() == old(io).directory(),
+        final(io).pid() == old(io).pid(),
         final(io).table() == old(io).table(),
         match maybe_envp {
             Some(addr) => saved == Some(old(io).environ())
@@ -1035,6 +1048,7 @@ pub(super) open spec fn successful_replacement<C:Child>(child:&C,argv:Seq<Bytes>
     child.trace().last() matches Effect::Exec(_,requested,_,_,outcome)
         && requested == argv.map_values(|word:Bytes| word@)
         && transfer(outcome,Ok(()),child.table())
+        && outcome->Ok_0.5.0 == child.pid()
 }
 
 pub(super) open spec fn installed_image<C:Child>(child:&C) -> InstalledImage
@@ -1048,6 +1062,7 @@ pub(super) fn child_exec<C: Child>(io: &mut C, program: &[u8], argv: &[Bytes], e
     requires execvp::live_arguments(program@,execvp::argv_words(argv)),
     ensures old(io).trace().is_prefix_of(final(io).trace()),
         final(io).directory() == old(io).directory(),
+        final(io).pid() == old(io).pid(),
         final(io).table() == old(io).table(),
         r is Ok ==> successful_replacement(final(io),argv@),
         {

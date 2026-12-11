@@ -850,13 +850,17 @@ projects the actual ready table of the same child, so retained response
 inputs stay available after replacement when intervening callbacks
 preserve their bindings and the enabled flags. The zero-side projection
 runs this source-linked child body after the exact close of the reader.
-The raw fork observation supplies the inherited process state, authentic
-birth and PID, and the channel observation supplies Linux packet and
-EOF delivery. Other code must leave the child exclusively waitable for
-this wrapper. The child uses the checked libc lookup on its admitted
-program, argv and environment. The fork origin carries the configured
-group, hook captures and descriptor table. Deriving the program and
-environment materialization from that same origin remains separate work.
+It derives the group and execution views from the newborn’s PID. The
+pinned `setpgid(0, ...)` targets that process. Descriptor moves, the
+directory change, returning hooks and the environment installation
+preserve the PID, so the installed image identifies the same process
+that the parent admits and waits for. Changing Rust to request
+`setpgid(1, ...)` fails the native group refinement.
+The kernel supplies the authentic birth and isolated inherited state,
+packet and EOF delivery, and progress under the exclusive-wait premise.
+The child uses the checked libc lookup on its admitted program, argv
+and environment. Deriving those operands from the command at the exact
+fork site remains separate work.
 [Child setup](../proof/child_setup.rs) · [Installed child](../proof/launch_channel.rs)
 
 The aarch64 GNU fixture observes a single signal set at both the eight-byte

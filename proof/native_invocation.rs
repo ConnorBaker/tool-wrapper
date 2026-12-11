@@ -23,6 +23,10 @@ pub(super) type ProcessContext = (i32, int, Set<i32>);
 pub(super) type InstalledImage = (Seq<u8>, Seq<Vec<u8>>, Seq<Vec<u8>>, Map<u32, int>, usize, ProcessContext);
 type Observations = Seq<(Probe,Reading)>;
 
+pub(super) trait Running {
+    spec fn pid(&self) -> i32;
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Action { pub(super) sa_sigaction: usize }
 
