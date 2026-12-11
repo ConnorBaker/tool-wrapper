@@ -16,13 +16,13 @@ installAdjacentWrapper() {
 
     staged=$(mktemp -- "$directory/.tool-wrapper.XXXXXXXX") || return
     if ! install -m 0755 -- "$wrapper" "$staged" || ! sync -- "$staged" ||
-        ! mv -T --no-copy --update=none-fail -- "$staged" "$vendor"; then
+        ! ln -PT -- "$staged" "$vendor"; then
         rm -f -- "$staged" || :
         return 1
     fi
 
     # Keep the original public until the two final names can switch together.
-    if ! sync -- "${directory:-/}"; then
+    if ! rm -f -- "$staged" || ! sync -- "${directory:-/}"; then
         rm -f -- "$vendor" || :
         return 1
     fi

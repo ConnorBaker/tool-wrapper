@@ -132,6 +132,12 @@ impl ElfHeaderVersion {
 
 type Header = FileHeader64<LittleEndian>;
 
+macro_rules! field_layout {
+    ($record:ty, $($field:ident: $at:literal,)+) => {
+        $(assert!(std::mem::offset_of!($record, $field) == $at);)+
+    };
+}
+
 // The positioned-read contracts use these exact widths at any file offset.
 const _: () = {
     assert!(size_of::<Header>() == 64 && align_of::<Header>() == 1);
@@ -139,6 +145,16 @@ const _: () = {
     assert!(align_of::<SectionHeader64<LittleEndian>>() == 1);
     assert!(size_of::<ProgramHeader64<LittleEndian>>() == 56);
     assert!(align_of::<ProgramHeader64<LittleEndian>>() == 1);
+    field_layout!(Header,
+        e_ident: 0, e_type: 16, e_machine: 18, e_version: 20, e_phoff: 32, e_shoff: 40,
+        e_ehsize: 52, e_phentsize: 54, e_phnum: 56, e_shentsize: 58, e_shnum: 60, e_shstrndx: 62,
+    );
+    field_layout!(abi::Ident,
+        magic: 0, class: 4, data: 5, version: 6, os_abi: 7, abi_version: 8,
+    );
+    field_layout!(SectionHeader64<LittleEndian>,
+        sh_name: 0, sh_type: 4, sh_flags: 8, sh_offset: 24, sh_size: 32, sh_link: 40, sh_info: 44,
+    );
 };
 
 struct Decoded<'a, 'file> {

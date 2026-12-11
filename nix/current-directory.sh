@@ -29,6 +29,7 @@ grep -Fxq '  retval = INLINE_SYSCALL (getcwd, 2, path, alloc_size);' "$reader"
 
 # The generic walk constructs its suffix backwards within this caller
 # buffer. Only that suffix is initialized before the exact final move.
+bash "$6" "$gnu" "$xz" "$out"
 reader=sysdeps/posix/getcwd.c
 sed -n '464s/used = dir + allocated - dirp;/capacity - (capacity - suffix.len())/p' \
   "$reader" > "$out/cwd-walk-used.rs"

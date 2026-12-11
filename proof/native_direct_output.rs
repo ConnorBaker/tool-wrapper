@@ -248,7 +248,7 @@ spec fn opened(
     }
 }
 
-fn drop_file<I:PathIo>(io:&mut I, abi:Abi, file:File)
+pub(super) fn drop_file<I:PathIo>(io:&mut I, abi:Abi, file:File)
     ensures final(io).history() == old(io).history().push(
         (close_call(abi,file.descriptor),final(io).history().last().1)),
 {

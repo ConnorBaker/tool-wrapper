@@ -60,11 +60,11 @@ runCommand "native-elf-editor" { } ''
     wrap memory_window_call
   body "$reader" '    fn from_header(' '    ' | sed '1d
     s/Self {/ElfHeaderVersion {/
-    s/header.e_type(LittleEndian).0/read_value!(bytes, 16, u16)/
-    s/header.e_machine(LittleEndian).0/read_value!(bytes, 18, u16)/
-    s/header.e_ident().os_abi.0/read_value!(bytes, 7, u8)/
-    s/header.e_ident().abi_version/read_value!(bytes, 8, u8)/
-    s/header.e_version(LittleEndian)/read_value!(bytes, 20, u32)/
+    s@header.e_type(LittleEndian).0@include!(concat!(env!("OBJECT_ELF_FIELDS"), "/e_type.rs"))@
+    s@header.e_machine(LittleEndian).0@include!(concat!(env!("OBJECT_ELF_FIELDS"), "/e_machine.rs"))@
+    s/header.e_ident().os_abi.0/read_value!(bytes, layout::e_ident + layout::os_abi, u8)/
+    s/header.e_ident().abi_version/read_value!(bytes, layout::e_ident + layout::abi_version, u8)/
+    s@header.e_version(LittleEndian)@include!(concat!(env!("OBJECT_ELF_FIELDS"), "/e_version.rs"))@
   ' | wrap version_fields
   body "$reader" '    fn header(' '    ' | sed '1d' |
     sed -z 's/self\n            \.data\n            \.cache\n            \.finish(Header::parse(self.data), unsupported)/finish_header(parse(self, state), unsupported)/' |

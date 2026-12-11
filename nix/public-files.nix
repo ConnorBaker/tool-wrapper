@@ -50,7 +50,7 @@ runCommand "public-file-helpers" { } ''
   grep -Fxq '                    return Err(error);' "$TMPDIR/getcwd"
   grep -Fxq '            let cap = buf.capacity();' "$TMPDIR/getcwd"
   grep -Fxq '            buf.set_len(cap);' "$TMPDIR/getcwd"
-  bash ${./current-directory.sh} ${gnuSrc} ${muslSrc} ${vendor} ${xz.bin}/bin/xz "$out"
+  bash ${./current-directory.sh} ${gnuSrc} ${muslSrc} ${vendor} ${xz.bin}/bin/xz "$out" ${./cwd-ancestors.sh}
   # CStr obtains the initialized length, then std retains only its byte prefix.
   grep -Fxq '        unsafe { slice::from_raw_parts(bytes.as_ptr(), bytes.len() - 1) }' ../../core/src/ffi/c_str.rs
   echo 'verus_exec_expr!({ bytes.pop(); bytes })' > "$out/cwd-strip-nul.rs"

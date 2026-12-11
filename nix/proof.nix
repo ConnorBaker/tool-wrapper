@@ -76,6 +76,7 @@ let
     a184ec6e27b724e4ad7f93ca8a174efce2057f6878c9f664f19882a2c458ed02  read/read_ref.rs
     11aa14d819cdffea5620e639453276ba826f285018cfce8b079ea0d149d68bc1  elf.rs
     e0f3ae7d66cefccace217bc7e4de02ffd3697c5d66be118f108f283a3fabe6cc  endian.rs
+    6ae9620401e973778ade017bc00edfbdd41659bf550d7a6587212c085d0da6af  constants.rs
     EOF
     mkdir -p "$out"
     block() { { echo '{'; sed -n "$1" "$reader"; echo '}'; } > "$out/$2.rs"; }
@@ -84,6 +85,72 @@ let
     { echo '{'; sed -n '595,602p' "$reader" | sed 's/\.read_at::<Self>(0)/.read_header_at(0, state)/'; echo '}'; } > "$out/header_parse.rs"
     block '609,615p' header_supported
     { echo '{'; sed -n '635p' "$reader" | sed 's/Self::Endian/LittleEndian/'; echo '}'; } > "$out/header_endian.rs"
+    block '619p' is_class_32
+    block '623p' is_class_64
+    block '627p' is_little_endian
+    block '631p' is_big_endian
+    block '943p' is_type_64
+    { echo '{'; sed -n '956p' "$reader" | sed 's/\&self.e_ident/self/'; echo '}'; } > "$out/e_ident.rs"
+    # The native Rust compiler checks these offsets against the actual POD fields.
+    {
+      echo 'verus! { #[allow(non_upper_case_globals)] pub(super) mod layout {'
+      sed -nE '/^    field_layout!/,/^    \);$/{
+        /field_layout!|\);/d; s/[[:space:]]+//g; s/,/\n/g;
+        s/([a-z_]+):([0-9]+)/pub const \1: usize = \2;/g; p;
+      }' ${../src/artifact/object_elf.rs}
+      sed -nE 's/^    (ELFCLASS32|ELFCLASS64|ELFDATA2LSB|ELFDATA2MSB|EV_CURRENT) = ([0-9]+),/pub const \1: u8 = \2;/p' elf.rs
+      test "$(sed -n '/^pub const ELFMAG:/p' elf.rs)" = "pub const ELFMAG: [u8; 4] = [0x7f, b'E', b'L', b'F'];"
+      echo '} }'
+    } > "$out/layout.rs"
+    getter() {
+      awk -v method="    fn $1(" '
+        index($0, method) == 1 { active=1; next }
+        active && /^    }/ { exit }
+        active { print }
+        END { if (!active) exit 1 }
+      ' "$2"
+    }
+    raw_getter() {
+      getter "$1" "$2" |
+        sed -E 's/self\.([a-z_]+)\.get\(endian\)/read_value!('"$3"', layout::\1, '"$4"')/'
+    }
+    sed -n '931,$p' read/elf/file.rs > "$TMPDIR/header_fields"
+    sed -n '1262,$p' read/elf/section.rs > "$TMPDIR/row_fields"
+    decoded_getters() {
+      local receiver="$1" source="$2"
+      shift 2
+      echo "impl $receiver {"
+      for pair; do
+        local field="''${pair%:*}" type="''${pair#*:}"
+        echo "fn $field(&self, _: LittleEndian) -> (r: $type) ensures r == self.$field, {"
+        getter "$field" "$source" | sed 's/\.get(endian)//'
+        echo '}'
+      done
+      echo '}'
+    }
+    {
+      echo 'verus! {'
+      decoded_getters Header "$TMPDIR/header_fields" e_shoff:u64 e_phoff:u64 e_shentsize:u16 \
+        e_phentsize:u16 e_shnum:u16 e_phnum:u16 e_shstrndx:u16
+      decoded_getters Zero "$TMPDIR/row_fields" sh_size:u64 sh_link:u32 sh_info:u32
+      echo '}'
+    } > "$out/table_fields.rs"
+    for pair in e_type:u16 e_machine:u16 e_version:u32 e_ehsize:u16; do
+      field=''${pair%:*}
+      { echo '{'; raw_getter "$field" "$TMPDIR/header_fields" 'bytes' "''${pair#*:}"; echo '}'; } > "$out/$field.rs"
+    done
+    {
+      echo 'verus! { impl WireRow {'
+      for pair in sh_name:32 sh_type:32 sh_flags:64 sh_offset:64 sh_size:64; do
+        field=''${pair%:*}
+        width=''${pair#*:}
+        echo "pub(crate) fn $field(&self, _: LittleEndian) -> (r: u$width)"
+        echo "ensures r == vstd::bytes::spec_u''${width}_from_le_bytes(self.0@.subrange(layout::$field as int, layout::$field + $((width / 8)))), {"
+        raw_getter "$field" "$TMPDIR/row_fields" '\&self.0' "u$width"
+        echo '}'
+      done
+      echo '} }'
+    } > "$out/row_fields.rs"
     # Pass the same verification state through positioned reads, including
     # calls from one locked dependency method into another.
     state() {
@@ -127,6 +194,8 @@ let
       mv "$out/$fragment.tmp" "$out/$fragment.rs"
     done
     reader=read/util.rs
+    { echo '{'; sed -n '311,317p' "$reader" |
+        sed '/data: StringTableData::Lazy {/d; /^            },$/d; s/SkipDebugList(\(.*\))/\1/'; echo '}'; } > "$out/string_table_lazy.rs"
     block '325,326p' lazy_name
     reader=read/read_ref.rs
     { echo '{'; sed -n '70,72p' "$reader" | sed 's/self\.read_bytes_at(\*offset, size)/self.0.read_bytes_at(*offset, size, state)/'; echo '}'; } > "$out/typed_read_bytes.rs"
@@ -167,6 +236,27 @@ let
     pod '77,87p' pod_slice
     reader=endian.rs
     block '218p' little_endian
+    block '223p' little_endian_is_big
+    # Each Wrap specialization preserves the inner scalar on projection.
+    test "$(sed -n '35p;46p' constants.rs | tr -d '[:space:]')" = 'Self(inner)inner'
+    {
+      echo 'verus! { impl LittleEndian {'
+      for pair in 16:41,45p 32:51,55p 64:61,65p; do
+        width=''${pair%:*}
+        params="(self, n: [u8; $((width / 8))]) -> (r: u$width)"
+        law="ensures r == vstd::bytes::spec_u''${width}_from_le_bytes(n@), {"
+        echo "fn read_u$width$params $law"
+        # The unselected primitive must remain unreachable on LittleEndian.
+        sed -n "''${pair#*:}" "$reader" |
+          sed 's/u'"$width"'::from_be_bytes(n)/{ proof { assert(false); } 0 }/'
+        echo '}'
+        echo "pub(super) fn get_u$width$params $law"
+        sed -n '/pub fn get(self, e: E) -> T {/{ n; /e\.read_u'"$width"'(/p; }' "$reader" |
+          sed 's/T::from_inner(\(.*\))/\1/; s/e\./self./; s/self\.0/n/'
+        echo '}'
+      done
+      echo '} }'
+    } > "$out/scalars.rs"
   '';
   memchrSearch = pkgs.callPackage ./memchr-search.nix { inherit vendor; };
   nativeArtifactMutation = pkgs.callPackage ./artifact-mutation.nix { inherit vendor; };
@@ -344,6 +434,18 @@ let
       ln -s ${kaniRust} "$out/toolchain"
     '';
   };
+  installerCommands =
+    pkgs.runCommand "coreutils-installer-commands"
+      {
+        nativeBuildInputs = [
+          kani
+          pkgs.stdenv.cc
+        ];
+      }
+      ''
+        bash ${./tests/installer-sync.sh} ${pkgs.coreutils.src} ${./install-adjacent-wrapper.sh} ${./tests/installer-sync.c} > "$out" || { cat "$out"; exit 1; }
+        bash ${./tests/installer-link.sh} ${pkgs.coreutils.src} ${./install-adjacent-wrapper.sh} ${./tests/installer-link.c} >> "$out" || { cat "$out"; exit 1; }
+      '';
 in
 {
   verus = pkgs.runCommand "tool-wrapper-verus-check" { nativeBuildInputs = [ verusRust ]; } ''
@@ -369,6 +471,7 @@ in
       }
       ''
         mkdir -p "$out"
+        cp ${installerCommands} "$out/installer-commands.txt"
         RUSTFLAGS='--edition=2024 --cfg=feature="wrapper"' kani \
           --target-dir "$TMPDIR/standalone" -Z unstable-options --export-json "$out/standalone.json" \
           --output-format terse --solver kissat ${src}/proof/kani.rs

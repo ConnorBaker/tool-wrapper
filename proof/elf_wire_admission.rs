@@ -5,7 +5,7 @@ use crate::{
     elf::{self as editor, Fault, Plan, Tables},
     elf_exact_read as exact,
     elf_typed_reads::Positioned,
-    elf_wire_rows::{WireRow, read_value, wire_value},
+    elf_wire_rows::{LittleEndian, WireRow, layout, native_value, read_value, wire_value},
     elf_wire_tables::{
         self as wire, Error, Header, ImageData, ReadError, Slices, Views, WireTables, diagnostic,
         malformed_elf,
@@ -39,24 +39,24 @@ macro_rules! native {
 // The fixed wire layout supplies both the denotation and the instrumented
 // view consumed by the pinned object's header identifiers and table methods.
 macro_rules! candidate_fields {
-    ($get:ident, $bytes:expr, $version:expr) => {
+    ($get:ident, $bytes:expr, $ident:expr, $header_size:expr, $version:expr) => {
         Candidate {
             ident: Ident {
-                magic: $get!($bytes, 0, u32),
-                class: $get!($bytes, 4, u8),
-                data: $get!($bytes, 5, u8),
-                version: $get!($bytes, 6, u8),
+                magic: $get!($ident, magic, 0, u32),
+                class: $get!($ident, class, 4, u8),
+                data: $get!($ident, data, 5, u8),
+                version: $get!($ident, version, 6, u8),
             },
             header: Header {
-                e_phoff: $get!($bytes, 32, u64),
-                e_shoff: $get!($bytes, 40, u64),
-                e_phentsize: $get!($bytes, 54, u16),
-                e_phnum: $get!($bytes, 56, u16),
-                e_shentsize: $get!($bytes, 58, u16),
-                e_shnum: $get!($bytes, 60, u16),
-                e_shstrndx: $get!($bytes, 62, u16),
+                e_phoff: $get!($bytes, e_phoff, 32, u64),
+                e_shoff: $get!($bytes, e_shoff, 40, u64),
+                e_phentsize: $get!($bytes, e_phentsize, 54, u16),
+                e_phnum: $get!($bytes, e_phnum, 56, u16),
+                e_shentsize: $get!($bytes, e_shentsize, 58, u16),
+                e_shnum: $get!($bytes, e_shnum, 60, u16),
+                e_shstrndx: $get!($bytes, e_shstrndx, 62, u16),
             },
-            header_size: $get!($bytes, 52, u16),
+            header_size: $header_size,
             version: $version,
         }
     };
@@ -75,24 +75,22 @@ struct Ident {
 mod elf {
     use super::*;
     pub(super) const ELFMAG: u32 = 0x464c457f;
-    pub(super) const EV_CURRENT: u8 = 1;
-}
-
-struct LittleEndian;
-
-impl LittleEndian {
-    fn from_big_endian(big_endian: bool) -> (endian: Option<Self>)
-        ensures endian.is_some() == !big_endian,
-    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/little_endian.rs")) }
+    pub(super) use layout::{ELFCLASS32, ELFCLASS64, ELFDATA2LSB, ELFDATA2MSB, EV_CURRENT};
 }
 
 impl Ident {
-    fn e_ident(&self) -> (r: &Self) ensures r == self, { self }
-    fn is_type_64(&self) -> (r: bool) ensures r, { true }
-    fn is_class_32(&self) -> (r: bool) ensures r == (self.class == 1), { self.class == 1 }
-    fn is_class_64(&self) -> (r: bool) ensures r == (self.class == 2), { self.class == 2 }
-    fn is_little_endian(&self) -> (r: bool) ensures r == (self.data == 1), { self.data == 1 }
-    fn is_big_endian(&self) -> (r: bool) ensures r == (self.data == 2), { self.data == 2 }
+    fn e_ident(&self) -> (r: &Self) ensures r == self,
+    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/e_ident.rs")) }
+    fn is_type_64(&self) -> (r: bool) ensures r,
+    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/is_type_64.rs")) }
+    fn is_class_32(&self) -> (r: bool) ensures r == (self.class == 1),
+    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/is_class_32.rs")) }
+    fn is_class_64(&self) -> (r: bool) ensures r == (self.class == 2),
+    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/is_class_64.rs")) }
+    fn is_little_endian(&self) -> (r: bool) ensures r == (self.data == 1),
+    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/is_little_endian.rs")) }
+    fn is_big_endian(&self) -> (r: bool) ensures r == (self.data == 2),
+    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/is_big_endian.rs")) }
 
     fn is_supported(&self) -> (r: bool)
         ensures r == object_identified(*self),
@@ -131,7 +129,7 @@ impl Candidate {
 }
 
 spec fn wire_header(raw: Seq<u8>) -> Candidate {
-    candidate_fields!(wire_value, raw, header_fields(raw))
+    candidate_fields!(wire_value, raw, raw, wire_value!(raw, 52, u16), header_fields(raw))
 }
 
 spec fn candidate<R: wire::ImageData>(data: R) -> Candidate {
@@ -182,7 +180,10 @@ fn observed_header(bytes: &[u8]) -> (r: Candidate)
     ensures r == wire_header(bytes@),
 {
     let version = observed_version(bytes);
-    candidate_fields!(read_value, bytes, version)
+    let ident = &bytes[layout::e_ident..];
+    assert(ident@ =~= bytes@);
+    let header_size = include!(concat!(env!("OBJECT_ELF_FIELDS"), "/e_ehsize.rs"));
+    candidate_fields!(native_value, bytes, ident, header_size, version)
 }
 
 struct Initial<R> { data: R }

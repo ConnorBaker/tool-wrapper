@@ -24,24 +24,24 @@
     (
         cd traced
         cp -- "$vendor_executable" program
-        strace -f -qq -yy -s 1024 -e trace=fsync,rename,renameat,renameat2 -o calls \
+        strace -f -qq -yy -s 1024 -e trace=fsync,link,linkat,unlink,unlinkat,rename,renameat,renameat2 -o calls \
             bash -eu -c 'installAdjacentWrapper program "$1"' bash "$wrapper"
         awk '
             / = 0$/ && /fsync\(/ { events[++n] = /\/\.tool-wrapper\./ ? "shim" : /\/traced>/ ? "directory" : "unexpected" }
+            / = 0$/ && /linkat\(AT_FDCWD[^,]*, "\.\/\.tool-wrapper\.[^"]+", AT_FDCWD[^,]*, "\.\/\.program-wrapped", 0\)/ { events[++n] = "reserve" }
+            n >= 2 && / = 0$/ && /unlink(at)?\(/ && /\.tool-wrapper\./ { events[++n] = "release" }
             / = 0$/ && /rename(at2?)?\(/ {
-                if (/\.tool-wrapper\./ && /"\.\/\.program-wrapped", RENAME_NOREPLACE/) events[++n] = "reserve"
-                else if (/"\.\/\.program-wrapped", AT_FDCWD[^,]*, "\.\/program", RENAME_EXCHANGE/) events[++n] = "exchange"
+                if (/"\.\/\.program-wrapped", AT_FDCWD[^,]*, "\.\/program", RENAME_EXCHANGE/) events[++n] = "exchange"
                 else events[++n] = "unexpected"
             }
-            END { exit !(n == 5 && events[1] == "shim" && events[2] == "reserve" &&
-                events[3] == "directory" && events[4] == "exchange" && events[5] == "directory") }
+            END { exit !(n == 6 && events[1] == "shim" && events[2] == "reserve" && events[3] == "release" &&
+                events[4] == "directory" && events[5] == "exchange" && events[6] == "directory") }
         ' calls || { cat calls >&2; exit 1; }
         cmp -- "$wrapper" program
         cmp -- "$vendor_executable" .program-wrapped
     )
 
-    # Deny the actual kernel exchange in Coreutils. Each mv runs in a new
-    # process, so intercept the exchange invocation after its reservation.
+    # Deny the actual kernel exchange after the hard-link claim.
     (
         mkdir unsupported
         cd unsupported
@@ -61,7 +61,7 @@
 
     # Failure or SIGKILL at each boundary leaves the public name executable.
     # A failed final directory sync reports failure with the installed pair visible.
-    for fault in copy file-sync collision before-exchange cleanup final-sync \
+    for fault in copy file-sync collision release-private lost-release before-exchange cleanup final-sync \
         kill-copy kill-reserve kill-exchange lost-allocation lost-reserve lost-exchange lost-final-sync; do (
         mkdir -- "$fault"
         cd -- "$fault"
@@ -76,20 +76,21 @@
             command install "$@" || return
             if [[ $fault == kill-copy ]]; then kill -KILL "$BASHPID"; fi
         }
-        mv() {
-            local phase=exchange
-            if [[ ${@: -2:1} == ./.tool-wrapper.* ]]; then
-                phase=reserve
-                if [[ $fault == collision ]]; then ln -s -- competing .program-wrapped; fi
-            fi
-            # The subprocess can commit even when the installer receives failure.
+        after_call() {
+            local phase=$1
+            shift
             if [[ $fault == lost-$phase ]]; then
-                (command mv "$@" && kill -KILL "$BASHPID")
+                (command "$@" && kill -KILL "$BASHPID")
                 return
             fi
-            command mv "$@" || return
+            command "$@" || return
             if [[ $fault == kill-$phase ]]; then kill -KILL "$BASHPID"; fi
         }
+        ln() {
+            if [[ $fault == collision ]]; then command ln -s -- competing .program-wrapped; fi
+            after_call reserve ln "$@"
+        }
+        mv() { after_call exchange mv "$@"; }
         sync() {
             case "$fault" in
                 file-sync) [[ ${!#} != ./.tool-wrapper.* ]] || return 18 ;;
@@ -103,10 +104,15 @@
             command sync "$@"
         }
         rm() {
-            if [[ $fault == cleanup ]]; then return 17; fi
-            command rm "$@"
+            if [[ $fault == cleanup && ${!#} == ./.program-wrapped ]]; then return 17; fi
+            if [[ ${!#} == ./.tool-wrapper.* ]]; then
+                if [[ $fault == release-private ]]; then return 18; fi
+                after_call release rm "$@"
+            else
+                command rm "$@"
+            fi
         }
-        export -f mktemp install mv sync rm
+        export -f mktemp install ln mv sync rm after_call
         status=0
         bash -eu -c 'installAdjacentWrapper program "$1"' bash "$wrapper" || status=$?
         case $fault in
@@ -127,9 +133,10 @@
             esac
         fi
         staged=(.tool-wrapper.*)
-        if [[ $fault == kill-copy ]]; then
+        if [[ $fault == kill-copy || $fault == kill-reserve || $fault == release-private ]]; then
             test "${#staged[@]}" -eq 1
             cmp -- "$wrapper" "${staged[0]}"
+            if [[ $fault == kill-reserve ]]; then test "${staged[0]}" -ef .program-wrapped; fi
         elif [[ $fault == lost-allocation ]]; then
             test "${#staged[@]}" -eq 1
             [[ -f ${staged[0]} && ! -s ${staged[0]} ]]

@@ -12,6 +12,9 @@ pub(crate) struct WireRow(pub(crate) [u8; 64]);
 #[derive(Clone, Copy)]
 pub(crate) struct LittleEndian;
 
+#[cfg(verus_keep_ghost)]
+include!(concat!(env!("OBJECT_ELF_FIELDS"), "/layout.rs"));
+
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires at as int + N <= bytes.len(), ensures r@ == bytes@.subrange(at as int, at + N),
 ))]
@@ -25,6 +28,9 @@ pub(super) fn word<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
 #[cfg(verus_keep_ghost)]
 #[allow(unused_macros)] // The second Verus pass erases its specification calls.
 macro_rules! wire_value {
+    ($raw:expr, $field:ident, $at:literal, $ty:ident) => {
+        wire_value!($raw, $at, $ty)
+    };
     ($raw:expr, $at:literal, u8) => {
         verus_proof_expr!($raw[$at])
     };
@@ -49,31 +55,53 @@ pub(super) use wire_value;
 
 #[cfg(verus_keep_ghost)]
 macro_rules! read_value {
-    ($bytes:expr, $at:literal, u8) => {
+    ($bytes:expr, $at:expr, u8) => {
         $bytes[$at]
     };
-    ($bytes:expr, $at:literal, $ty:ident) => {
-        $ty::from_le_bytes(crate::elf_wire_rows::word($bytes, $at))
+    ($bytes:expr, $at:expr, u16) => {
+        crate::elf_wire_rows::LittleEndian.get_u16(crate::elf_wire_rows::word($bytes, $at))
+    };
+    ($bytes:expr, $at:expr, u32) => {
+        crate::elf_wire_rows::LittleEndian.get_u32(crate::elf_wire_rows::word($bytes, $at))
+    };
+    ($bytes:expr, $at:expr, u64) => {
+        crate::elf_wire_rows::LittleEndian.get_u64(crate::elf_wire_rows::word($bytes, $at))
     };
 }
 #[cfg(verus_keep_ghost)]
 pub(super) use read_value;
 
-// Kani compares each of these accessors with object on an arbitrary wire row.
+#[cfg(verus_keep_ghost)]
+macro_rules! native_value {
+    ($bytes:expr, $field:ident, $at:literal, $ty:ident) => {
+        crate::elf_wire_rows::read_value!($bytes, crate::elf_wire_rows::layout::$field, $ty)
+    };
+}
+#[cfg(verus_keep_ghost)]
+pub(super) use native_value;
+
+#[cfg(verus_keep_ghost)]
+include!(concat!(env!("OBJECT_ELF_FIELDS"), "/scalars.rs"));
+#[cfg(verus_keep_ghost)]
+include!(concat!(env!("OBJECT_ELF_FIELDS"), "/row_fields.rs"));
+
+// Kani independently compares the wire oracle with native object.
+#[cfg(not(verus_keep_ghost))]
 macro_rules! field {
-    ($name:ident, $width:ident, $spec:ident, $at:literal, $n:literal) => {
-        #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == vstd::bytes::$spec(self.0@.subrange($at, $at as int + $n))))]
+    ($name:ident, $width:ident, $at:literal) => {
         pub(crate) fn $name(&self, _endian: LittleEndian) -> $width {
             $width::from_le_bytes(word(&self.0, $at))
         }
     };
 }
+
+#[cfg(not(verus_keep_ghost))]
 impl WireRow {
-    field!(sh_name, u32, spec_u32_from_le_bytes, 0, 4);
-    field!(sh_type, u32, spec_u32_from_le_bytes, 4, 4);
-    field!(sh_flags, u64, spec_u64_from_le_bytes, 8, 8);
-    field!(sh_offset, u64, spec_u64_from_le_bytes, 24, 8);
-    field!(sh_size, u64, spec_u64_from_le_bytes, 32, 8);
+    field!(sh_name, u32, 0);
+    field!(sh_type, u32, 4);
+    field!(sh_flags, u64, 8);
+    field!(sh_offset, u64, 24);
+    field!(sh_size, u64, 32);
 }
 
 #[cfg(verus_keep_ghost)]
@@ -87,6 +115,16 @@ mod abi {
 }
 
 verus! {
+impl LittleEndian {
+    pub(super) fn from_big_endian(big_endian: bool) -> (endian: Option<Self>)
+        ensures endian.is_some() == !big_endian,
+    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/little_endian.rs")) }
+
+    fn is_big_endian(self) -> (r: bool)
+        ensures !r,
+    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/little_endian_is_big.rs")) }
+}
+
 pub(crate) type Observation = Result<Option<(Seq<u8>, Option<(u64, u64)>, bool)>, ()>;
 
 pub(crate) open spec fn row_at(image: Seq<u8>, shoff: u64, i: int) -> Seq<u8> {
@@ -203,7 +241,7 @@ struct StringTable<'a> { data: NameBytes<'a>, start: u64, end: u64 }
 impl<'a> StringTable<'a> {
     fn lazy(data: NameBytes<'a>, start: u64, end: u64) -> (r: Self)
         ensures r.data == data && r.start == start && r.end == end,
-    { Self { data, start, end } }
+    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/string_table_lazy.rs")) }
 
     fn get(self, offset: u32) -> (r: Result<&'a [u8], ()>)
         ensures match r {

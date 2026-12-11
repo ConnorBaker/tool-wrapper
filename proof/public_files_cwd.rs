@@ -5,6 +5,9 @@ use crate::native_pipes::gnu_return;
 use crate::path_coordinates::clean_root;
 use vstd::{prelude::*, slice::slice_subrange};
 
+#[path = "public_files_ancestors.rs"]
+mod ancestors;
+
 macro_rules! pinned {
     ($fragment:literal) => {
         include!(concat!(env!("PUBLIC_FILES"), "/", $fragment, ".rs"))

@@ -218,7 +218,7 @@ fn retry_open<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32, mode:u32)
     pinned!("retry-open.rs")
 }
 
-fn from_owned_fd(fd:i32) -> (r:File)
+pub(super) fn from_owned_fd(fd:i32) -> (r:File)
     ensures r.descriptor == fd,
 {
     pinned!("owned-file.rs")

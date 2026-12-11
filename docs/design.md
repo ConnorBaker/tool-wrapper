@@ -137,6 +137,18 @@ returning queries and a finite range-error prefix with successful buffer
 growth. Bind mounts can expose the same device and inode with distinct mount
 contexts. [Native cwd refinement](../proof/public_files_cwd.rs) · [Linux getcwd](https://man7.org/linux/man-pages/man3/getcwd.3.html)
 
+One GNU ancestor step opens `..` relative to the current directory
+descriptor and samples the new parent's device and inode. It searches that
+parent in observed entry order. The first pass uses the inode filter unless
+the parent has a different device. EOF causes one rewind and an unfiltered
+pass. A successful candidate has the current child's device and inode and
+directory mode in the no-follow metadata reply. The step prepends one slash
+and the selected name to the initialized suffix when they fit. Exhausted
+search reports `ENOENT`, a read error preserves its errno, and insufficient
+space reports `ERANGE`. A failure releases the current stream and any
+unadopted raw descriptor while preserving the reported errno. Success keeps
+the new stream for the next step. [GNU ancestor proof](../proof/public_files_ancestors.rs) · [Linux readdir](https://man7.org/linux/man-pages/man3/readdir.3.html)
+
 A scratch lease names a directory entry. Trailing separators on that entry
 are redundant and are removed before anchoring. The last component must be
 an ordinary name. Empty paths, the root spelling, `.` and `..` as the final
@@ -670,10 +682,12 @@ implementation both change together. [Scanner predicate](../src/nix_store/scan.r
 
 The setup hook copies the shim into a private file in the program's directory
 and syncs its bytes and mode. It then claims `.<name>-wrapped` for that copy
-with a same-directory no-replace rename. The original program stays public.
-After syncing the directory, the hook atomically exchanges the public and
-hidden names with `mv -T --exchange --no-copy`, then syncs the directory
-again. A vendor symlink moves as a directory entry and retains its original
+with a same-directory hard link. An occupied name makes the claim fail.
+While both names exist they address the same synced file. The hook unlinks
+its private name and syncs the directory. The original program stays public
+until the hook atomically exchanges the public and
+hidden names with `mv -T --exchange --no-copy`. A final directory sync
+acknowledges the installed pair. A vendor symlink moves as a directory entry and retains its original
 target spelling. [Setup hook](../nix/install-adjacent-wrapper.sh)
 
 For every execution prefix the public name reaches the original entry, or
@@ -689,7 +703,7 @@ uncontended, and every command returns success, the hook returns zero.
 | Preflight rejects the request | Original if present | Entry unchanged | 1 |
 | Temporary allocation fails | Original | Absent or competing entry | Allocation status |
 | Copy, file sync or reservation reports failure | Original | Absent, competing entry, or shim after an unacknowledged reservation | 1 |
-| Reservation is acknowledged, preparation sync reports failure | Original | Cleanup may remove the reserved shim | 1 |
+| Reservation is acknowledged, private unlink or preparation sync reports failure | Original | Cleanup may remove the reserved shim | 1 |
 | Exchange reports failure | Original or shim | Shim or original, paired with the public name | 1 |
 | Exchange is acknowledged, final directory sync reports failure | Shim | Original | Sync status |
 | Final directory sync succeeds | Shim | Original | 0 |
@@ -698,7 +712,9 @@ A helper's nonzero status leaves room for a completed effect. Its process
 can die after the syscall. Cleanup before an acknowledged reservation targets
 only the unique temporary pathname when its allocation was acknowledged.
 Cleanup of the hidden entry requires an acknowledged reservation and a
-failure before the exchange is attempted. Once the exchange has been
+failure before the exchange is attempted. If the private unlink fails, its
+name may survive even after cleanup removes the hidden name. An interrupted
+claim can leave both aliases. Once the exchange has been
 attempted, the hidden name may hold the only original entry. An installer
 interruption stops later commands. Its current helper may still finish the
 operation. Cleanup failure and interruptions can leave temporary or hidden
@@ -710,8 +726,9 @@ are stable apart from this installer and competing no-replace claims on a
 vacant hidden name. Successful `mktemp` gives a fresh file in that directory
 and its complete pathname. `install` supplies the original shim bytes and
 mode 0755. An unsuccessful copy can leave a partial file at the private
-name. The two `mv` modes perform only their respective no-replace rename
-and exchange, on the stated entries. A successful `sync` confirms the
+name. A successful claim requires hard-link support for the regular staged
+file. Linux supplies atomic link creation and `mv --exchange --no-copy`
+uses atomic exchange on the stated entries. A successful `sync` confirms the
 specified file or directory. Unlink acts on exactly the requested entry.
 Persistence assumes a previously durable vendor and storage that honors the
 syncs. Recovery before the final sync depends on the filesystem.
@@ -724,10 +741,20 @@ primitive effects, helper acknowledgements and sync facts. Each primitive
 observes only the relevant classes. Path spellings, executable contents,
 and the nonzero value of a helper status are arbitrary within those classes.
 The safety law holds at every prefix, including before and after an
-unacknowledged effect. Native tests check that the pinned tools issue the
+unacknowledged effect. CBMC checks the pinned Coreutils hard-link path for
+the hook’s exact options and positional operands. Across arbitrary returning
+stat and link errors, that path tries at most one physical link and leaves
+an occupied name intact. The check assumes normal option parsing, stable
+operands, diagnostics that preserve the namespace, and Linux’s link and stat
+contracts. The pinned `sync -- PATH` proof checks that opening either
+mode reaches the same operand and that the utility clears only `O_NONBLOCK`
+before issuing `fsync` on the opened descriptor. Its normal success also
+requires a successful close. A close failure can follow a completed sync.
+A process can still fail or lose its status after issuing the filesystem
+operation. Native tests check that the pinned tools issue the
 corresponding Linux operations, apply injected errors and distinguish killing
 the installer from losing only a helper's reply.
-[Source proof](../nix/tests/installer-proof.py) · [Installer fixture](../nix/tests/install-adjacent-wrapper.sh)
+[Source proof](../nix/tests/installer-proof.py) · [Link refinement](../nix/tests/installer-link.sh) · [Sync refinement](../nix/tests/installer-sync.sh) · [Installer fixture](../nix/tests/install-adjacent-wrapper.sh)
 
 ## Response-file reuse
 

@@ -3,7 +3,7 @@
 use crate::{
     elf::Tables,
     elf_typed_reads::{self, Borrow, Positioned, byte_reply},
-    elf_wire_rows::{self, WireRow, read_value, wire_value},
+    elf_wire_rows::{self, LittleEndian, WireRow, native_value, wire_value},
     file_bytes::located,
     metadata_cache::{Slice, history::ReadFailure},
     table_driver::{
@@ -13,20 +13,12 @@ use crate::{
 use vstd::bytes::{spec_u32_from_le_bytes, spec_u64_from_le_bytes};
 use vstd::prelude::*;
 
-macro_rules! fields {
-    ($ty:ty, $($name:ident: $out:ty),* $(,)?) => {
-        verus! { impl $ty { $(fn $name(&self, _: LittleEndian) -> (r: $out)
-            ensures r == self.$name,
-        { self.$name })* } }
-    };
-}
-
 macro_rules! section_zero {
     ($get:ident, $bytes:expr) => {
         Zero {
-            sh_size: $get!($bytes, 32, u64),
-            sh_link: $get!($bytes, 40, u32),
-            sh_info: $get!($bytes, 44, u32),
+            sh_size: $get!($bytes, sh_size, 32, u64),
+            sh_link: $get!($bytes, sh_link, 40, u32),
+            sh_info: $get!($bytes, sh_info, 44, u32),
         }
     };
 }
@@ -45,9 +37,6 @@ macro_rules! section_slice {
 }
 
 verus! {
-
-#[derive(Clone, Copy)]
-struct LittleEndian;
 
 mod elf {
     use super::*;
@@ -252,7 +241,7 @@ trait TypedSlices<'a>: Slices<'a> {
         let reader = Positioned::<Self,64>(*self);
         let view = reader.read_at(at, state)?;
         proof { assert(view.bytes@.len() == 64); }
-        Ok(section_zero!(read_value, view.bytes.bytes()))
+        Ok(section_zero!(native_value, view.bytes.bytes()))
     }
 
     fn read_slice_at<const WIDTH: usize>(&self, at: u64, count: usize, state: &mut Self::State)
@@ -668,6 +657,4 @@ proof fn admitted_name<'a, R: Slices<'a>>(image: Seq<u8>, header: Header, data: 
 
 }
 
-fields!(Header, e_shoff: u64, e_phoff: u64, e_shentsize: u16, e_phentsize: u16,
-    e_shnum: u16, e_phnum: u16, e_shstrndx: u16);
-fields!(Zero, sh_size: u64, sh_link: u32, sh_info: u32);
+include!(concat!(env!("OBJECT_ELF_FIELDS"), "/table_fields.rs"));

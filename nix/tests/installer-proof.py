@@ -36,7 +36,8 @@ fi'''
         'staged=$(mktemp -- "$directory/.tool-wrapper.XXXXXXXX")': "allocate",
         'install -m 0755 -- "$wrapper" "$staged"': "copy",
         'sync -- "$staged"': "sync-file",
-        'mv -T --no-copy --update=none-fail -- "$staged" "$vendor"': "reserve",
+        'ln -PT -- "$staged" "$vendor"': "reserve",
+        'rm -f -- "$staged"': "release-private",
         'sync -- "${directory:-/}"': "sync-directory",
         'mv -T --exchange --no-copy -- "$vendor" "$program"': "exchange",
     }
@@ -80,7 +81,9 @@ def committed(effect: str, world: World) -> World | None:
         case "sync-file" if world.staged != "absent":
             return replace(world, file_synced=world.staged == "shim")
         case "reserve" if world.hidden == "absent" and world.staged != "absent":
-            return replace(world, hidden=world.staged, staged="absent")
+            return replace(world, hidden=world.staged)
+        case "release-private":
+            return replace(world, staged="absent")
         case "sync-directory":
             if world.public == "original":
                 return replace(world, prepared=world.hidden == "shim")
@@ -120,9 +123,13 @@ def authorized(effect: str, world: World) -> bool:
             return world.staged == "shim"
         case "reserve":
             return world.staged == "shim" and world.file_synced
+        case "release-private":
+            return world.staged == world.hidden == "shim" and world.public == "original"
         case "exchange":
-            return world.public == "original" and world.hidden == "shim" and world.prepared
+            return world.staged == "absent" and world.public == "original" and world.hidden == "shim" and world.prepared
         case "sync-directory":
+            if world.staged != "absent":
+                return False
             return world.hidden == "shim" if world.public == "original" else world.hidden == "original"
     return True
 
@@ -158,16 +165,22 @@ def check(steps: list[Step]) -> None:
                     # The installer may die at any prefix, including while a
                     # command commits. Checking the states also covers no return.
                     safe(after)
+                    if before.hidden == "other":
+                        assert after.hidden == "other", ("competing binding changed", step, before, after)
+                    if step.effect == "reserve":
+                        assert after.staged == before.staged, ("link consumed private name", step)
                     if acknowledged:
                         next_states.add(after)
                     elif step.cleanup:
                         for cleanup_start in competing_claim(after):
                             for cleaned, _ in outcomes(step.cleanup, cleanup_start):
                                 safe(cleaned)
+                                if cleanup_start.hidden == "other":
+                                    assert cleaned.hidden == "other"
         cleanup = None
         if step.effect in ("copy", "sync-file", "reserve"):
             cleanup = "remove-staged"
-        if step.effect == "sync-directory" and not exchanged:
+        if step.effect in ("release-private", "sync-directory") and not exchanged:
             cleanup = "remove-hidden"
         assert step.cleanup == cleanup, ("failure cleanup", step)
         states = next_states

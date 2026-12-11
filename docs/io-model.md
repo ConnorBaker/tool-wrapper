@@ -47,7 +47,11 @@ Content stability during the read depends on the input and its writers.
 
 Response admission first checks the pathname and then opens it read-only
 with `O_NOCTTY`, `O_NONBLOCK`, and `O_CLOEXEC`. Each interrupted open
-repeats the same request. The pathname can change after the first check.
+repeats the same request. On aarch64 Linux this is `openat` relative to the
+working directory and on x86-64 Linux it is `open`. The pinned Rustix
+backend adds the architecture's large-file flag. A successful reply
+transfers the exact numbered slot to the Rust file owner. The pathname
+can change after the first check.
 The second check classifies the mode observed on the opened descriptor.
 It authorizes reading only a regular file. Failure or rejection at the
 second check releases that descriptor and preserves the original error.
