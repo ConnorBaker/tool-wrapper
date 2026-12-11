@@ -170,12 +170,18 @@ verus! {
         pub stage: Stage<M,E>,
     }
 
+    pub(super) struct Finished<E> {
+        pub(super) completed: reap::Completed<E>,
+        pub(super) stop: Option<UnrestoredStop<E>>,
+        pub(super) wait: Option<crate::native_wait::Attempt>,
+    }
+
     pub(super) enum Stage<M,E> {
         Initial,
         Configured(group::Group),
         Armed(group::Group),
         Failed(E),
-        Spawned(supervision::Admission, M, Option<(reap::Completed<E>, Option<UnrestoredStop<E>>)>),
+        Spawned(supervision::Admission, M, Option<Finished<E>>),
     }
 
     impl<E> Report<E> {
@@ -195,10 +201,11 @@ verus! {
             Stage::Initial => report.outcome is SetupFailed,
             Stage::Configured(_) => report.outcome is LaunchFailed && report.restoration is Attempted,
             Stage::Failed(error) => report.outcome == CommandResult::LaunchFailed(error) && report.restoration is Attempted,
-            Stage::Spawned(admission, mask, Some((completed, stop))) => {
+            Stage::Spawned(admission, mask, Some(Finished { completed, stop, wait })) => {
                 &&& mask == watched && report.restoration is Attempted
                 &&& admission.pid > 0
                 &&& report.outcome == command_result(completed, stop)
+                &&& supervision::completed_wait(admission,completed,wait)
                 &&& match completed {
                     Ok(status) => admission.pipes() == (false,false) && stop is None
                         && super::child::decoded(status.0) == Some(super::child::Child::Exited(status)),
@@ -255,7 +262,7 @@ proof_trait! {
             spec fn holds(&self, admission: supervision::Admission) -> bool;
             spec fn invoked(&self) -> Option<(int,Option<i32>)>;
             spec fn table(&self) -> inheritance::DescriptorTable;
-            spec fn inherited(&self) -> Option<(i32,inheritance::DescriptorTable)>;
+            spec fn inherited(&self) -> Option<((int,i32),inheritance::DescriptorTable)>;
             spec fn registered(command: &Self::Command, setup: ChildSetup<Self::Mask,Self::Action>) -> bool;
         }
         type Mask: Copy;
@@ -331,8 +338,8 @@ proof_trait! {
                     && final(self).invoked() == Some(old(command).invocation())
                     && final(self).holds(child.state().admission)
                     && parent_without_peers(final(self).table(),child.state().admission.peers) == old(self).table()
-                    && (final(self).inherited() matches Some((pid,table))
-                        && pid == child.state().admission.pid && inheritance::retains(old(self).table(),table))
+                    && (final(self).inherited() matches Some((owner,table))
+                        && owner == (child.state().admission.handle,child.state().admission.pid) && inheritance::retains(old(self).table(),table))
                     && child.consistent() && supervision::ready(child.state()),
                 r is Err ==> final(self).table() == old(self).table(),
         }
@@ -344,13 +351,15 @@ proof_trait! {
                 old(self).state().saved matches Some(setup) && signals.phase() == signals::Phase::Ready(setup.saved().1,setup.saved().2),
                 old(self).holds(child.state().admission), child.consistent(),
                 reap::completed::<Self::Child>(child.state().phase) is Some,
+                supervision::wait_receipt(child.state(),child.terminal_attempt()),
             ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
                 r == child.state().unrestored_stop, final(self).invoked() == old(self).invoked(),
                 final(self).inherited() == old(self).inherited(),
                 final(self).table() == parent_without_peers(old(self).table(),child.state().admission.peers),
                 final(self).state() == (State {
                 stage: Stage::Spawned(child.state().admission, old(self).state().stage->Spawned_1,
-                    Some((reap::completed::<Self::Child>(child.state().phase)->Some_0, r))),
+                    Some(Finished { completed: reap::completed::<Self::Child>(child.state().phase)->Some_0,
+                        stop: r, wait: child.terminal_attempt() })),
                 ..old(self).state()
             }),
         }
@@ -397,7 +406,7 @@ verus! {
         }
         &&& stage matches Stage::Spawned(admission,_,_) ==> {
             let table = after.inherited()->Some_0.1;
-            &&& after.inherited() matches Some((pid,_)) && pid == admission.pid
+            &&& after.inherited() matches Some((owner,_)) && owner == (admission.handle,admission.pid)
             &&& inheritance::captured_bindings(command.captures(),table)
             &&& match lease {
                 Some(file) => {

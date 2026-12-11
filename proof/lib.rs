@@ -282,8 +282,11 @@ use vstd::prelude::*;
 verus! {
     spec fn reaped_status<M,E>(stage: launch::Stage<M,E>, report: launch::Report<E>, status:child::WaitStatus) -> bool {
         &&& status.0 == 0 ==> (report.restoration matches signals::SignalRestoration::Attempted { disposition, mask } && disposition is Ok && mask is Ok)
-        &&& stage matches launch::Stage::Spawned(admitted, _, Some((Ok(reaped), None)))
+        &&& stage matches launch::Stage::Spawned(admitted, _, Some(launch::Finished {
+            completed: Ok(reaped), stop: None, wait: Some(attempt),
+        }))
             && reaped == status && admitted.pid > 0 && admitted.pipes() == (false,false)
+            && native_wait::consumed(attempt,(admitted.handle,admitted.pid),native_wait::FLAGS,status)
         &&& child::decoded(status.0) == Some(child::Child::Exited(status))
     }
 

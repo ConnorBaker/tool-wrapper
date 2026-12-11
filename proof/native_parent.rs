@@ -95,11 +95,11 @@ impl<K: ForkTimeline> Parent for LinuxLaunch<K> {
 
     closed spec fn table(&self) -> DescriptorTable { self.pipes.kernel.table() }
 
-    closed spec fn inherited(&self) -> Option<(i32,DescriptorTable)> {
+    closed spec fn inherited(&self) -> Option<((int,i32),DescriptorTable)> {
         let launches = self.pipes.kernel.pipe_history().launches;
         if launches.len() > 0 && launches.last().1 is Ok {
             let process = launches.last().1->Ok_0;
-            Some((process.key().1,process.fork_table()))
+            Some((process.key(),process.fork_table()))
         } else { None }
     }
 
@@ -164,11 +164,12 @@ impl<K: ForkTimeline> Parent for LinuxLaunch<K> {
         &mut self, child: Self::Child, _signals: &impl SignalIo<Mask=Mask,Child=Action,Error=Error>,
     ) -> Option<UnrestoredStop<Error>> {
         let ghost state = child.state();
+        let ghost wait = child.terminal_attempt();
         let handle = child.into_handle();
         proof { handle.output_peers(self.pipes.kernel.table()); }
         let stop = native_child::stop_error(release_child(&mut self.pipes.kernel,handle));
         self.stage = Ghost(Stage::Spawned(state.admission,self.stage@->Spawned_1,
-            Some((reap::completed::<Self::Child>(state.phase)->Some_0,stop))));
+            Some(launch::Finished { completed: reap::completed::<Self::Child>(state.phase)->Some_0, stop, wait })));
         stop
     }
 
@@ -547,7 +548,7 @@ impl<K: ForkTimeline> Duplicate for Guarded<K> {
 pub(crate) struct ParentRelease<S,K> {
     pub(crate) command: Command,
     pub(crate) stage: Stage<Mask,Error>,
-    pub(crate) inherited: Option<(i32,DescriptorTable)>,
+    pub(crate) inherited: Option<((int,i32),DescriptorTable)>,
     pub(crate) restored: S,
     pub(crate) retiring: K,
     pub(crate) callbacks: (Seq<command_drop::Receipt>,DescriptorTable),
@@ -568,8 +569,8 @@ pub(crate) fn run_command<K,S,P,const MUSL:bool>(
         launch::group_report(&pipes,&r.1@.retiring,r.1@.stage,r.1@.command.invocation().1),
         final(process).queries() == old(process).queries().push(delivery::getpid_opcode(arch)),
         r.1@.command.identity@ == command.identity@,
-        r.1@.stage matches Stage::Spawned(admission,_,_) ==> (r.1@.inherited matches Some((pid,table))
-            && pid == admission.pid && files::captured_bindings(r.1@.command.captures(),table)
+        r.1@.stage matches Stage::Spawned(admission,_,_) ==> (r.1@.inherited matches Some((owner,table))
+            && owner == (admission.handle,admission.pid) && files::captured_bindings(r.1@.command.captures(),table)
             && match lease {
                 Some(file) => {
                     let copy = *r.1@.command.captures().last()[0];
@@ -634,7 +635,7 @@ spec fn publication_entry<K,V,C,S>(
     &&& launch::reported(release.stage,delivery::watched_mask(),Error::ImplicitPipes,report)
     &&& launch::signal_reported(release.stage,&release.restored,report)
     &&& (release.stage matches Stage::Spawned(admission,_,_) ==> (
-        release.inherited matches Some((pid,table)) && pid == admission.pid
+        release.inherited matches Some((owner,table)) && owner == (admission.handle,admission.pid)
         && files::captured_bindings(built.1.captures(),table)))
     &&& command_drop::complete(release.command.hooks@,release.callbacks.0,release.retiring.table(),release.callbacks.1)
 }

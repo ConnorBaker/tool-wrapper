@@ -156,16 +156,24 @@ verus! {
         }
     }
 
-    /// A terminal report has one consuming observation of this admission.
-    pub(super) open spec fn wait_receipt<S,E>(state: Observations<S,E>,
+    pub(super) open spec fn completed_wait<E>(admission: Admission, completed: reap::Completed<E>,
         receipt: Option<crate::native_wait::Attempt>) -> bool {
-        let owner = (state.admission.handle,state.admission.pid);
-        match state.phase {
-            Phase::Reaped(status) => receipt matches Some(attempt)
+        let owner = (admission.handle,admission.pid);
+        match completed {
+            Ok(status) => receipt matches Some(attempt)
                 && crate::native_wait::consumed(attempt,owner,crate::native_wait::FLAGS,status),
-            Phase::Cleaned(_,ChildCleanup::Reaped(status)) => receipt matches Some(attempt)
+            Err((_,ChildCleanup::Reaped(status))) => receipt matches Some(attempt)
                 && (crate::native_wait::consumed(attempt,owner,1,status)
                     || crate::native_wait::consumed(attempt,owner,0,status)),
+            _ => receipt is None,
+        }
+    }
+
+    pub(super) open spec fn wait_receipt<S,E>(state: Observations<S,E>,
+        receipt: Option<crate::native_wait::Attempt>) -> bool {
+        match state.phase {
+            Phase::Reaped(status) => completed_wait::<E>(state.admission,Ok(status),receipt),
+            Phase::Cleaned(error,cleanup) => completed_wait(state.admission,Err((error,cleanup)),receipt),
             _ => receipt is None,
         }
     }
