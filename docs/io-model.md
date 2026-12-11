@@ -541,6 +541,10 @@ writers respect its lease, and enumeration presents each remaining entry.
 Acquisition samples owner and permission bits both before and after waiting for the exclusive lock. A change while it waits can prevent preparation. It creates a marker only in an empty unmarked directory and checks the regular-file type, UID, one link and zero size on the descriptor returned by exclusive creation. If that status read or validation fails, the newly created entry can remain. An invalid marker
 stops the operation. A valid marker permits removal of each other entry
 returned by enumeration. The preparation step acts on that selected entry using the same byte path produced by joining its retained procfs root and observed name.
+Preparation lists the surviving direct children of the locked directory,
+excluding the marker. Each directory child carries the surviving paths
+relative to that child. A removal changes only the selected child’s
+subtree, so every sibling retains the same name, type and relative paths.
 Preparation and release use the same subtree law. Successful removal
 leaves no entry, and a recursive removal error can leave a remainder of
 the original subtree. Destruction acquires an independent lock

@@ -739,6 +739,176 @@ verus! {
         path
     }
 
+    // The recursive walker reports full namespace coordinates. Preparation
+    // observes each live child and the paths relative to that child.
+    pub(in crate::scratch_lease) open spec fn relative_tree(
+        tree:crate::cleanup::Tree,root:traversal::Path,
+    )->crate::cleanup::Tree {
+        tree.filter(|path:traversal::Path| traversal::under(root,path) && path.len()>root.len())
+            .map(|path:traversal::Path| path.skip(root.len() as int))
+    }
+
+    pub(in crate::scratch_lease) open spec fn children_at(
+        namespace:traversal::Namespace,parent:traversal::Path,marker:Seq<u8>,
+    )->traversal::Namespace {
+        namespace.filter(|path:traversal::Path| path.len()==parent.len()+1 &&
+            path.take(parent.len() as int)==parent && path.last()!=marker)
+    }
+
+    pub(in crate::scratch_lease) open spec fn child_names(
+        children:traversal::Namespace,
+    )->Set<Seq<u8>> {
+        children.map(|path:traversal::Path| path.last())
+    }
+
+    pub(in crate::scratch_lease) open spec fn contents_at(
+        namespace:traversal::Namespace,directories:Set<traversal::Path>,parent:traversal::Path,marker:Seq<u8>,
+    )->prepare::Contents {
+        Map::new(child_names(children_at(namespace,parent,marker)), |name:Seq<u8>| {
+            let child=parent.push(name);
+            let directory=directories.contains(child);
+            let descendants=match traversal::subtree(namespace,child) {
+                Some(tree) if directory=>relative_tree(tree,child),
+                _=>Set::empty(),
+            };
+            prepare::Node {directory,descendants}
+        })
+    }
+
+    pub(in crate::scratch_lease) proof fn relative_pruning<E>(
+        root:traversal::Path,before:crate::cleanup::Tree,after:Option<crate::cleanup::Tree>,reply:Result<(),E>,
+    )
+        requires crate::cleanup::pruned(before,after,reply),
+        ensures crate::cleanup::pruned(relative_tree(before,root),
+            match after {Some(tree)=>Some(relative_tree(tree,root)),None=>None},reply),
+    {
+        if let Some(next)=after {
+            let filtered=|path:traversal::Path| traversal::under(root,path) && path.len()>root.len();
+            assert forall|suffix:traversal::Path| relative_tree(next,root).contains(suffix) implies
+                relative_tree(before,root).contains(suffix) by {
+                let witness=choose|path:traversal::Path| #[trigger] next.filter(filtered).contains(path) &&
+                    path.skip(root.len() as int)==suffix;
+                assert(before.filter(filtered).contains(witness));
+            }
+        }
+    }
+
+    proof fn projected_child(
+        namespace:traversal::Namespace,directories:Set<traversal::Path>,parent:traversal::Path,marker:Seq<u8>,name:Seq<u8>,
+    )
+        ensures contents_at(namespace,directories,parent,marker).contains_key(name)==
+            (name!=marker && namespace.contains(parent.push(name))),
+    {
+        let children=children_at(namespace,parent,marker);
+        let names=child_names(children);
+        assert(contents_at(namespace,directories,parent,marker).dom()==names);
+        if names.contains(name) {
+            let child=choose|path:traversal::Path| #[trigger] children.contains(path) && path.last()==name;
+            assert(namespace.contains(child) && child.last()!=marker);
+            assert(child =~= parent.push(name));
+        }
+        let child=parent.push(name);
+        if name!=marker && namespace.contains(child) {
+            assert(child.take(parent.len() as int) =~= parent);
+            assert(child.last()==name && child.len()==parent.len()+1);
+            assert(children.contains(child));
+            assert(names.contains(child.last()));
+        }
+    }
+
+    proof fn outside_selected(parent:traversal::Path,selected:Seq<u8>,sibling:Seq<u8>,path:traversal::Path)
+        requires sibling!=selected, traversal::under(parent.push(sibling),path),
+        ensures !traversal::under(parent.push(selected),path),
+    {
+        let lhs=parent.push(sibling);
+        let rhs=parent.push(selected);
+        traversal::prefix(lhs,path);
+        traversal::prefix(rhs,path);
+        assert(lhs.len()==parent.len()+1 && rhs.len()==parent.len()+1);
+        if traversal::under(rhs,path) {
+            assert(lhs==rhs);
+            assert(lhs.last()==sibling && rhs.last()==selected);
+        }
+    }
+
+    pub(in crate::scratch_lease) proof fn projected_removal<E>(
+        before:traversal::Namespace,after:traversal::Namespace,directories:Set<traversal::Path>,
+        parent:traversal::Path,event:prepare::Removal<E>,marker:Seq<u8>,
+    )
+        requires {
+            let child=parent.push(event.name);
+            &&& event.name!=marker && event.recursive==directories.contains(child) && before.contains(child)
+            &&& traversal::subtree(before,child) is Some
+            &&& crate::cleanup::pruned(traversal::subtree(before,child).unwrap(),traversal::subtree(after,child),event.result)
+            &&& forall|p:traversal::Path| !traversal::under(child,p) ==>
+                before.contains(p)==#[trigger] after.contains(p)
+        },
+        ensures {
+            let initial=contents_at(before,directories,parent,marker);
+            let final_contents=contents_at(after,directories,parent,marker);
+            &&& initial.contains_key(event.name)
+            &&& initial.remove(event.name)==final_contents.remove(event.name)
+            &&& prepare::confined(event,initial[event.name],final_contents)
+        },
+    {
+        let initial=contents_at(before,directories,parent,marker);
+        let final_contents=contents_at(after,directories,parent,marker);
+        let child=parent.push(event.name);
+        projected_child(before,directories,parent,marker,event.name);
+        projected_child(after,directories,parent,marker,event.name);
+        traversal::subtree_members(before,child);
+        traversal::subtree_members(after,child);
+        relative_pruning(child,traversal::subtree(before,child).unwrap(),traversal::subtree(after,child),event.result);
+        assert(initial.remove(event.name) =~= final_contents.remove(event.name)) by {
+            assert forall|name:Seq<u8>| initial.remove(event.name).contains_key(name) ==
+                #[trigger] final_contents.remove(event.name).contains_key(name) by {
+                if name!=event.name {
+                    let sibling=parent.push(name);
+                    assert(sibling.take(sibling.len() as int) =~= sibling);
+                    traversal::prefix(sibling,sibling);
+                    outside_selected(parent,event.name,name,sibling);
+                    assert(before.contains(sibling)==after.contains(sibling));
+                    projected_child(before,directories,parent,marker,name);
+                    projected_child(after,directories,parent,marker,name);
+                }
+            }
+            assert forall|name:Seq<u8>| initial.remove(event.name).contains_key(name) implies
+                initial.remove(event.name)[name]==#[trigger] final_contents.remove(event.name)[name] by {
+                let sibling=parent.push(name);
+                assert(name!=event.name);
+                assert(sibling.take(sibling.len() as int) =~= sibling);
+                traversal::prefix(sibling,sibling);
+                outside_selected(parent,event.name,name,sibling);
+                assert(before.contains(sibling)==after.contains(sibling));
+                projected_child(before,directories,parent,marker,name);
+                projected_child(after,directories,parent,marker,name);
+                assert(final_contents.contains_key(name));
+                traversal::subtree_members(before,sibling);
+                traversal::subtree_members(after,sibling);
+                let old_tree=traversal::subtree(before,sibling).unwrap();
+                let new_tree=traversal::subtree(after,sibling).unwrap();
+                assert(initial.remove(event.name)[name]==initial[name]);
+                assert(final_contents.remove(event.name)[name]==final_contents[name]);
+                assert(old_tree =~= new_tree) by {
+                    assert forall|p:traversal::Path| old_tree.contains(p)==#[trigger] new_tree.contains(p) by {
+                        if traversal::under(sibling,p) {
+                            outside_selected(parent,event.name,name,p);
+                            assert(before.contains(p)==after.contains(p));
+                        }
+                        let inside=traversal::under(sibling,p) && p.len()>sibling.len();
+                        assert(old_tree.contains(p)==(before.contains(p)&&inside));
+                        assert(new_tree.contains(p)==(after.contains(p)&&inside));
+                    }
+                }
+                assert(traversal::subtree(after,sibling)==Some(old_tree));
+                let directory=directories.contains(sibling);
+                let descendants=if directory {relative_tree(old_tree,sibling)} else {Set::empty()};
+                assert(initial[name]==(prepare::Node{directory,descendants}));
+                assert(final_contents[name]==(prepare::Node{directory,descendants}));
+            }
+        }
+    }
+
     enum Action {Unlink, RemoveTree, Create{write:bool, mode:u32, exclusive:bool}}
     trait Mutate:Reader<World=DirectoryFacts> {
         spec fn effects(&self)->Seq<(Seq<u8>,Action,Result<(),i32>)>;
