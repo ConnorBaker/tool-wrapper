@@ -478,7 +478,7 @@ fn supervised_child_command<
 ) -> (end: ChildTransfer<C>)
     requires child_setup::admissible(child_setup::Inputs { command: &command, config },directory.table()), old(group).pid() > 0,
         fork@ == command.fork_fields(),
-        command.line.live(),
+        command.line.live(), supervised_command::live_override(env),
         directory.pid() == old(group).pid(),
         command.hooks@.len() > 0,
         native_parent::owns_prefix(&command,directory.table().remove(output as u32)),
@@ -900,7 +900,7 @@ fn fork_child<
     death: &mut D, signals: &mut S,
 ) -> (result: ChildSide<K::Child>)
     requires child_setup::admissible(child_setup::Inputs { command: &command, config },old(io).table()),
-        command.line.live(),
+        command.line.live(), supervised_command::live_override(env),
         command.hooks@.len() > 0, native_parent::owns_prefix(&command,old(io).table()),
         command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),
         old(death).phase() is BeforeRegistration,

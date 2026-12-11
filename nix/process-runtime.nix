@@ -50,6 +50,9 @@ runCommand "rust-linux-exec-tail" { } ''
   block '18,20p' | sed 's/ptr::null()/None/' > "$out/array_new.rs"
   block '25,27p' | sed 's/let ptr = \&mut self.ptrs\[\.\.argc\]\[index\];/if index >= argc { unreachable!() }/; s/let old = mem::replace(ptr, item.into_raw());/self.ptrs.set(index, Some(item));/' > "$out/array_write.rs"
   block '37,43p' | sed 's/ptr::null()/None/; s/self.ptrs\[argc\] = item.into_raw();/self.ptrs.set(argc, Some(item));/' > "$out/array_push.rs"
+  test "$(sed -n '47p' "$reader")" = '    pub fn as_ptr(&self) -> *const *const c_char {'
+  test "$(sed -n '48p' "$reader")" = '        self.ptrs.as_ptr()'
+  test "$(sed -n '49p' "$reader")" = '    }'
 
   reader=sys/process/unix/common.rs
   # Keep the pinned fallback literal and sticky flag assignment even for

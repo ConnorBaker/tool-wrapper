@@ -1742,6 +1742,9 @@ The borrowed address denotes the array through native execution. Until then
 hooks see the current environment cell and cannot access the uninstalled
 array through that cell. The unchanged case passes no override and preserves
 any raw row ordering, duplicate keys and unusual spellings at execution time.
+After the last returning hook, installation changes the cell to the borrowed
+array and lookup reads those exact rows. A returning lookup error restores
+the pointer left by the hooks, after saving the lookup error.
 
 ### Program lookup and image replacement
 

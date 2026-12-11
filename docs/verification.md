@@ -2645,9 +2645,13 @@ minimum stack size.
     process's successful signal-disposition change or the returning error.
     The exact pinned environment constructor reuses the command argument
     array's owning slots and trailing null proof. Removing the initial
-    null slot fails the constructor proof. The environment address still
-    requires a live pointer projection and must be carried to the exact
-    bytes submitted at exec. The remaining descriptor term ties the
+    null slot fails the constructor proof. Direct and supervised execution
+    borrow the array's address at the pinned post-hook environment store.
+    The replacement receipt carries those exact rows when an override is
+    present. A returning failure restores the cell from immediately before
+    the store. The external storage contract is a live, nonzero address of
+    the same vector allocation whose slots own the C strings during lookup.
+    The remaining descriptor term ties the
     prepared stream state to the private Rust storage. Rust's owning
     scopes, hook and destructor
     termination, Display spelling and termination, descriptor and signal

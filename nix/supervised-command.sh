@@ -9,7 +9,7 @@ block '397,411p' | sed \
   -e '/            struct Reset(/,/^            }$/d' \
   -e '/            impl Drop for Reset {/,/^            }$/d' \
   -e 's/_reset = Some(Reset(\*sys::env::environ()));/reset = Some(io.read_environ());/' \
-  -e 's/\*sys::env::environ() = envp.as_ptr();/io.write_environ(envp);/' \
+  -e 's/\*sys::env::environ() = envp.as_ptr();/let address = io.environment_address(envp);\n            io.write_environ(address);/' \
   -e '/^}$/i\        reset' > "$out/supervised-install.rs"
 grep -Fxq '                        *sys::env::environ() = self.0;' "$reader"
 grep -Fxq '        libc::execvp(self.get_program_cstr().as_ptr(), self.get_argv().as_ptr());' "$reader"
