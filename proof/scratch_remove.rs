@@ -1,7 +1,10 @@
 //! One directory level of the pinned Linux recursive removal, including the
 //! order of its child actions and the distinction between iterator and child errors.
 use super::*;
+use crate::native_directory::{self, Finite, NativeDirectory};
 use crate::native_dirstream::{self, LiveDirectory};
+use crate::native_fdopendir::State;
+use crate::native_readdir::ScanState;
 
 verus! {
     const DT_UNKNOWN:u32=include!(concat!(env!("RUST_SCRATCH"),"/DT_UNKNOWN.rs"));
@@ -19,6 +22,70 @@ verus! {
     pub(in crate::scratch_lease) type Reply=Result<(),i32>;
     pub(in crate::scratch_lease) enum Operation { Recurse, Unlink(u32), UnlinkPath }
     pub(in crate::scratch_lease) struct Call { pub(in crate::scratch_lease) base:i32, pub(in crate::scratch_lease) name:Seq<u8>, pub(in crate::scratch_lease) op:Operation, pub(in crate::scratch_lease) reply:Reply }
+
+    pub(in crate::scratch_lease) type Directory<B>=DirectoryFrame<<B as State>::Stream>;
+
+    pub(in crate::scratch_lease) struct DirectoryFrame<S> {
+        request:Ghost<Option<(Option<i32>,Seq<u8>,Result<i32,i32>)>>,
+        adoption:Ghost<Option<Reply>>,
+        reads:Ghost<Seq<Option<Result<Key,i32>>>>,
+        depth:Ghost<nat>,
+        cursor:Option<NativeDirectory<S>>,
+        ended:bool,
+    }
+
+    impl<S:Finite> DirectoryFrame<S> {
+        spec fn request(&self)->Option<(Option<i32>,Seq<u8>,Result<i32,i32>)> {self.request@}
+        spec fn admission(&self)->Option<Reply> {self.adoption@}
+        spec fn reads(&self)->Seq<Option<Result<Key,i32>>> {self.reads@}
+        spec fn depth(&self)->nat {self.depth@}
+        spec fn remaining(&self)->nat {
+            if let Some(cursor)=self.cursor {cursor.cursor().remaining()} else {0}
+        }
+
+        fn new(depth:Ghost<nat>)->(r:Self)
+            ensures r.depth()==depth@, r.request() is None, r.admission() is None,
+                r.reads()==Seq::empty(), r.cursor is None, !r.ended,
+        {
+            Self {request:Ghost(None),adoption:Ghost(None),reads:Ghost(Seq::empty()),depth,
+                cursor:None,ended:false}
+        }
+    }
+
+    fn dot_name(name:&[u8])->(r:bool)
+        ensures r==(name@ =~= seq![b'.'] || name@ =~= seq![b'.',b'.']),
+    { (name.len()==1 || name.len()==2) && name[0]==b'.' && (name.len()==1 || name[1]==b'.') }
+
+    fn next_record<S:Finite>(cursor:&mut NativeDirectory<S>,ended:&mut bool)->(r:Option<Result<Key,i32>>)
+        requires crate::native_readdir::valid(old(cursor).cursor()), !*old(ended),
+        ensures crate::native_readdir::valid(final(cursor).cursor()),
+            final(cursor).descriptor()==old(cursor).descriptor(), final(cursor).original()==old(cursor).original(),
+            final(cursor).handle()==old(cursor).handle(),
+            final(cursor).cursor().libc()==old(cursor).cursor().libc(),
+            final(cursor).cursor().descriptor()==old(cursor).cursor().descriptor(),
+            r matches Some(Ok(k)) ==> !*final(ended) && prepare::component(k.name@) &&
+                final(cursor).cursor().remaining()<old(cursor).cursor().remaining(),
+    {
+        loop
+            invariant crate::native_readdir::valid(cursor.cursor()), !*ended,
+                cursor.descriptor()==old(cursor).descriptor(), cursor.original()==old(cursor).original(),
+                cursor.handle()==old(cursor).handle(),
+                cursor.cursor().libc()==old(cursor).cursor().libc(),
+                cursor.cursor().descriptor()==old(cursor).cursor().descriptor(),
+                cursor.cursor().remaining()<=old(cursor).cursor().remaining(),
+            decreases cursor.cursor().remaining(),
+        {
+            let ghost prior=cursor.cursor();
+            let (record,errno)=cursor.read_scoped();
+            let Some(record)=record else {
+                return include!(concat!(env!("RUST_SCRATCH"),"/remove_read_end.rs"));
+            };
+            proof {native_directory::name_bytes(prior,cursor.cursor(),record);}
+            let key=Key{root:Vec::new(),name:record.name,dtype:record.dtype as u32};
+            include!(concat!(env!("RUST_SCRATCH"),"/std_readdir_dot.rs"));
+            return Some(Ok(key));
+        }
+    }
 
     pub(in crate::scratch_lease) trait Children {
         spec fn reads(&self)->Seq<Option<Result<Key,i32>>>;

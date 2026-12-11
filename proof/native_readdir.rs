@@ -147,6 +147,8 @@ pub(super) open spec fn result<R:ScanState>(before:R,after:R,r:Option<Record>)->
         }
     }
     &&& r matches Some(row) ==> end.tell==row.tell
+    &&& r matches Some(row) ==> row.name@.len()>0 &&
+        !row.name@.contains(0u8) && !row.name@.contains(b'/')
 }
 
 fn words(target:Target,fd:i32,allocation:usize)->(r:Request)

@@ -1,12 +1,12 @@
 //! The physical slot and DIR identity shared by the pinned directory adapters.
 
 use crate::inheritance::{Descriptor, DescriptorTable};
+use crate::native_direct_output::close_call;
+use crate::native_directory_stat;
 use crate::native_dirstream::{self, Bindings, RootLookup, release};
 use crate::native_fcntl::Target;
 use crate::native_fdopendir::{self, Context, Directory};
-use crate::native_directory_stat;
-use crate::native_readdir::{ScanState, Reader, Record};
-use crate::native_direct_output::close_call;
+use crate::native_readdir::{Reader, Record, ScanState};
 use crate::native_unlink::Entries;
 use vstd::prelude::*;
 
@@ -166,6 +166,57 @@ impl<S: Reader> NativeDirectory<S> {
     }
 }
 
+pub(super) open spec fn sample<S: Reader>(before:S, after:S, row:Option<Record>)->bool {
+    exists|reset:S| #[trigger] crate::native_readdir::result(reset,after,row) &&
+        crate::native_readdir::same_stream(before,reset) &&
+        crate::native_readdir::same_buffer(before,reset) && reset.error()==0
+}
+
+// The finite-rank premise concerns the actual stream. It applies only to
+// positive records obtained from the buffered index or the next kernel
+// batch, with the same descriptor and DIR allocation.
+pub(super) trait Finite:Reader {
+    spec fn remaining(&self)->nat;
+    proof fn next_record(&self,after:&Self,row:Record)
+        requires sample(*self,*after,Some(row)),
+        ensures after.remaining()<self.remaining();
+}
+
+pub(super) proof fn name_bytes<S:Reader>(before:S, after:S, row:Record)
+    requires sample(before,after,Some(row)), crate::native_readdir::valid(before),
+    ensures row.name@.len()>0 && !row.name@.contains(0u8) && !row.name@.contains(b'/'),
+{
+
+}
+
+fn sample_row<S:Reader>(scan:&mut S)->(r:Option<Record>)
+    requires crate::native_readdir::valid(*old(scan)),
+    ensures sample(*old(scan),*final(scan),r),
+        crate::native_readdir::valid(*final(scan)),
+        final(scan).descriptor()==old(scan).descriptor(), final(scan).libc()==old(scan).libc(),
+        final(scan).key()==old(scan).key(),
+{
+    include!(concat!(env!("NATIVE_DIRSTREAM"), "/read-with-reset.rs"))
+}
+
+impl<S:Finite> NativeDirectory<S> {
+    pub(super) fn read_scoped(&mut self)->(r:(Option<Record>,i32))
+        requires crate::native_readdir::valid(old(self).cursor()),
+        ensures sample(old(self).cursor(),final(self).cursor(),r.0),
+            final(self).descriptor()==old(self).descriptor(), final(self).original()==old(self).original(),
+            final(self).handle()==old(self).handle(), final(self).cursor().libc()==old(self).cursor().libc(),
+            final(self).cursor().descriptor()==old(self).cursor().descriptor(),
+            crate::native_readdir::valid(final(self).cursor()), r.1==final(self).cursor().error(),
+            r.0 is Some ==> final(self).cursor().remaining()<old(self).cursor().remaining(),
+    {
+        let ghost initial=self.scan;
+        let row=sample_row(&mut self.scan);
+        proof { if row is Some {initial.next_record(&self.scan,row.unwrap());} }
+        let errno=self.scan.errno();
+        (row,errno)
+    }
+}
+
 pub(super) struct Admission<S,F> {
     pub sampled: Result<S,i32>,
     pub observed: Context<F>,
@@ -215,7 +266,7 @@ pub(super) fn retire<K:release::Streams,S:ScanState>(
         final(io).slots() == old(io).slots().remove(dir.descriptor() as u32),
         final(io).allocations() == old(io).allocations().remove(dir.handle()),
         final(io).events() == old(io).events()+release::release_order(target,dir.handle(),dir.descriptor(),r.raw),
-        r.status == release::status(target,r.raw),
+        -4095 <= r.raw <= 0, r.status == release::status(target,r.raw),
         r.destructor == match r.status {
             Ok(()) => release::Destructor::Returned,
             Err(e) if e == native_dirstream::EINTR => release::Destructor::Returned,

@@ -7,7 +7,7 @@ use crate::native_commit::{
 use crate::native_directory::{self, Physical};
 use crate::native_fcntl::Target;
 use crate::native_pipes::gnu_return;
-use crate::native_unlink::{Entries, Name};
+use crate::native_unlink::{self, Entries, Name};
 use crate::prepare::component;
 use vstd::prelude::*;
 
@@ -311,9 +311,12 @@ pub(super) open spec fn directory_request(
     Call::Open(opcode, Some(parent.unwrap_or(AT_FDCWD)), path, flags, 0)
 }
 
-pub(super) trait DirectoryOpen: Observations + Physical + Sized {
-    spec fn entries(&self) -> Entries;
-    spec fn root_lookup(&self, path: Seq<u8>) -> RootLookup;
+pub(super) trait DirectoryScope: Sized {
+    spec fn root(self, path: Seq<u8>) -> RootLookup;
+    spec fn directories(self) -> Set<nat>;
+}
+
+pub(super) trait DirectoryOpen: Observations + native_unlink::Kernel<Scope:DirectoryScope> + Sized {
 
     fn openat_syscall(&mut self, target: Target, request: OpenRequest<'_>,
         parent: Ghost<Option<i32>>) -> (raw: i64)
@@ -325,13 +328,10 @@ pub(super) trait DirectoryOpen: Observations + Physical + Sized {
             -4095 <= raw <= i32::MAX,
             crate::native_commit::retry_attempt(old(self), final(self), request.call(),
                 crate::native_commit::fd_word(raw)),
-            final(self).entries() == old(self).entries(),
-            final(self).root_lookup(request.path@) == old(self).root_lookup(request.path@),
             final(self).returning_context(),
             final(self).allocations() == old(self).allocations(),
             final(self).frame() == old(self).frame(),
-            native_directory::opened(old(self).slots(), final(self).slots(), old(self).entries(),
-                parent@, request.path@, old(self).root_lookup(request.path@),
+            binds_open(old(self),final(self),parent@,request.path@,
                 if raw < 0 { Err((-(raw as int)) as i32) } else { Ok(raw as i32) });
 }
 
@@ -383,11 +383,13 @@ fn libc_request(target: Target, fd: i32, path: &[u8], flag: u32) -> (r: OpenRequ
     }
 }
 
-spec fn binds_open<I:DirectoryOpen>(before:&I, after:&I,
+pub(super) open spec fn binds_open<I:native_unlink::Kernel<Scope:DirectoryScope>>(before:&I, after:&I,
     parent: Option<i32>, path: Seq<u8>, reply: Result<i32,i32>) -> bool
 {
-    native_directory::opened(before.slots(), after.slots(), before.entries(),
-        parent, path, before.root_lookup(path), reply)
+    &&& native_directory::opened(before.slots(), after.slots(), before.frame().entries,
+        parent, path, before.frame().scope.root(path), reply)
+    &&& reply matches Ok(fd) ==>
+        before.frame().scope.directories().contains(after.slots()[fd as u32].directory.unwrap())
 }
 
 fn try_open<I:DirectoryOpen>(
@@ -401,8 +403,6 @@ fn try_open<I:DirectoryOpen>(
         binds_open(old(io),final(io),parent@,path@,r),
         final(io).allocations() == old(io).allocations(),
         final(io).frame() == old(io).frame(),
-        final(io).entries() == old(io).entries(),
-        final(io).root_lookup(path@) == old(io).root_lookup(path@),
         final(io).returning_context(),
 {
     let request = libc_request(target, base, path, flags);
@@ -430,8 +430,6 @@ fn retry_open<I:DirectoryOpen>(
         binds_open(old(io),final(io),parent@,path@,r),
         final(io).allocations() == old(io).allocations(),
         final(io).frame() == old(io).frame(),
-        final(io).entries() == old(io).entries(),
-        final(io).root_lookup(path@) == old(io).root_lookup(path@),
         final(io).returning_context(),
 {
     let ghost start = io.history();
@@ -445,12 +443,9 @@ pub(super) fn open_directory<I:DirectoryOpen>(
     requires old(io).returning_context(), !p@.contains(0u8),
     ensures
         finished(directory_request(target,parent_fd,p@), old(io).history(), final(io).history(), fd_reply(r)),
-        native_directory::opened(old(io).slots(),final(io).slots(),old(io).entries(),parent_fd,p@,
-            old(io).root_lookup(p@),r),
+        binds_open(old(io),final(io),parent_fd,p@,r),
         final(io).allocations() == old(io).allocations(),
         final(io).frame() == old(io).frame(),
-        final(io).entries() == old(io).entries(),
-        final(io).root_lookup(p@) == old(io).root_lookup(p@),
         final(io).returning_context(),
 {
     let captured_parent = Ghost(parent_fd);

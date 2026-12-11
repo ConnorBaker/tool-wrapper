@@ -197,6 +197,13 @@ runCommand "linux-recursive-directory-stream" { } ''
   grep -Fxq '        Self { inner: Arc::new(inner), end_of_stream: false }' "$rust"
   grep -Fxq '                    name: name.to_owned(),' "$rust"
   grep -Fxq '                    dir: Arc::clone(&self.inner),' "$rust"
+  {
+    echo '{'
+    sed -n '867,868p' "$rust" | sed \
+      -e 's/set_errno(0)/scan.set_errno(0)/' \
+      -e 's/let entry_ptr: \*const dirent64 = readdir64(self.inner.dirp.0);/crate::native_readdir::read(scan)/'
+    echo '}'
+  } > "$out/read-with-reset.rs"
   grep -Fxq '        let (dir, fd) = fdreaddir(fd)?;' "$rust"
   grep -Fxq '        for child in dir {' "$rust"
   grep -Fxq '            let child = child?;' "$rust"
@@ -265,8 +272,7 @@ runCommand "linux-recursive-directory-stream" { } ''
   verus_exec_expr!({
       loop invariant interrupted(call,start,io.history()),
           io.slots() == old(io).slots(), io.allocations() == old(io).allocations(),
-          io.entries() == old(io).entries(),
-          io.root_lookup(path@) == old(io).root_lookup(path@), io.returning_context(),
+          io.returning_context(),
           io.frame() == old(io).frame(),
           decreases io.interruptions_left(call),
       {

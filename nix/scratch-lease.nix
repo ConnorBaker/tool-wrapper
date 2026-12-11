@@ -273,6 +273,7 @@ runCommand "rust-linux-scratch-lease" { } ''
       -e 's/Err(Error::from_raw_os_error(e))/Err(e)/' -e 's/};$/}/'
     echo '}'
   } > "$out/std_readdir_null.rs"
+  sed 's/match io.errno()/match errno/' "$out/std_readdir_null.rs" > "$out/remove_read_end.rs"
   {
     echo '{'
     sed -n '905,907p' sys/fs/unix.rs | sed 's/name_bytes == b"\." || name_bytes == b"\.\."/dot_name(\&key.name)/'

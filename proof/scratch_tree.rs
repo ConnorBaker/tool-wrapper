@@ -605,6 +605,13 @@ verus! {
         pub(in crate::scratch_lease) target:Path,
     }
 
+    impl crate::native_dirstream::DirectoryScope for CoordinateScope {
+        closed spec fn root(self,path:Seq<u8>)->crate::native_dirstream::RootLookup {
+            if self.root.0 == path { Some(self.root) } else { None }
+        }
+        closed spec fn directories(self)->Set<nat> { self.directories }
+    }
+
     pub(in crate::scratch_lease) closed spec fn in_scope(scope:CoordinateScope,key:native_unlink::Name)->bool {
         scope.names.contains_key(key) && under(scope.target,scope.names[key])
     }
