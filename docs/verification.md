@@ -3190,8 +3190,14 @@ which also identify the original descriptor consumed by native scratch
 release. Omitting the borrow in the production runner fails the inherited
 lease postcondition. Native scratch destruction now returns its release
 observation and projects the same consumed-lease law over the final physical
-descriptor table. Physical cleanup on the continuation’s actor is a separate
-composition obligation. Kani executes the production runner with a
+descriptor table. The shared completion gate now checks a physical resource
+adapter from a supplied post-retirement actor. An early callback destructor
+passes its resulting namespace to cleanup. A later destructor or successful
+callback starts from the actor returned by cleanup. The returning theorem
+requires the original live owner and a stable cleanup scope, and uses the
+source-bound resource drop sites. The public runner still needs to supply
+that same actor and scope at the retirement cut. Kani executes the
+production runner with a
 hook-owned drop observer.
 Changing the diagnostic to act on setup failure fails both its omission and
 forbidden-emission assertions. The actual pre-retirement actor supplies the

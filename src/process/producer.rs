@@ -60,6 +60,7 @@ verus! {
     ensures final(io).run() matches Some((cmd,lease,report)) && cmd == command && lease == scratch &&
         gated(report,callback,final(effects).state(),primary(r)),
         r matches Err((_,discarded)) ==> G::discarded(callback,discarded),
+        final(effects).origin() == old(effects).origin(),
 ))]
 /// Authorize the callback or return the original report, releasing the command before its lease.
 pub(crate) fn gate<R: Runner, G: Resources<C, Scratch = R::Scratch, Error = R::Error>, C>(
@@ -78,6 +79,7 @@ pub(crate) fn gate<R: Runner, G: Resources<C, Scratch = R::Scratch, Error = R::E
     requires old(effects).state() is Pending,
     ensures gated(report,callback,final(effects).state(),primary(r)),
         r matches Err((_,discarded)) ==> G::discarded(callback,discarded),
+        final(effects).origin() == old(effects).origin(),
 ))]
 pub(crate) fn finish_gate<G: Resources<C, Error = E>, C, E>(
     effects: &mut G,
@@ -131,6 +133,7 @@ pub(super) fn run<
     requires old(effects).state() is Pending, old(exit).phase() is Ready,
     ensures completion::completed(report.result(),final(effects).state(),callback,final(exit).phase(),r),
         completion::completed_exit(report.result(),old(exit),final(exit)),
+        final(effects).origin() == old(effects).origin(),
 ))]
 pub(super) fn finish<G: Completion<C, Error = E>, I: ExitIo, C, E>(
     effects: &mut G,

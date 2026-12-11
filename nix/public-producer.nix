@@ -72,8 +72,13 @@ runCommand "linux-public-producer" { } ''
   test "$(cat "$TMPDIR/supervise")" = '        self.run_then(self.command(&self.args), None, || Ok(()))'
 
   sed -n '/^pub(crate) struct RunCompletion;/,/^const WATCHED:/p' "$process" > "$TMPDIR/resources"
-  for drop in 'drop(scratch);' 'drop(callback);'; do
-    grep -Fxq "        $drop" "$TMPDIR/resources"
+  for operation in release_scratch discard; do
+    case "$operation" in
+      release_scratch) argument=scratch ;;
+      discard) argument=callback ;;
+    esac
+    body=$(awk -v method="^    fn $operation[(]" '$0 ~ method,/^    }/' "$TMPDIR/resources" | sed '1d;$d')
+    test "$body" = "        drop($argument);"
   done
   {
     echo '{'

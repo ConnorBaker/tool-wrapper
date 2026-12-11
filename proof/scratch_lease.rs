@@ -341,30 +341,36 @@ verus! {
         }
 
         fn independent(&mut self,lease:&Owner)->(r:Result<Owner,i32>) {
+            proof { assert(old(self).owns(*lease)); }
             let r=include!(concat!(env!("RUST_SCRATCH"),"/independent.rs"));
             proof {self.stage=Ghost(LeasePhase::Reopened(*lease,r));}
             r
         }
         fn relinquish(&mut self,lease:Owner) {
+            proof { assert(old(self).owns(lease)); }
             include!(concat!(env!("RUST_SCRATCH"),"/relinquish.rs"));
             proof {
                 self.stage=Ghost(match old(self).stage@->Reopened_1 {
                     Ok(file)=>LeasePhase::Cleaning(lease,file,Observation::Ready),
                     Err(e)=>LeasePhase::Finished(lease,Err(e)),
                 });
+                if let Ok(file)=old(self).stage@->Reopened_1 { assert(self.cleaning(file)); }
             }
         }
         fn try_lock(&mut self,file:&Owner)->(r:Result<bool,i32>) {
+            proof { assert(old(self).cleaning(*file)); }
             let r=include!(concat!(env!("RUST_SCRATCH"),"/probe.rs"));
             proof {self.stage=Ghost(LeasePhase::Cleaning(old(self).stage@->Cleaning_0,*file,Observation::Lock(r)));}
             r
         }
         fn opened_identity(&mut self,file:&Owner)->(r:Result<FileIdentity,i32>) {
+            proof { assert(old(self).cleaning(*file)); }
             let r=descriptor_identity(&mut self.kernel,self.target,file);
             proof {self.stage=Ghost(LeasePhase::Cleaning(old(self).stage@->Cleaning_0,*file,Observation::Open(r)));}
             r
         }
         fn path_identity(&mut self,file:&Owner)->(r:Result<Option<FileIdentity>,i32>) {
+            proof { assert(old(self).cleaning(*file)); }
             let checkpoint=Ghost(self.kernel);
             let mut witness=Ghost(Err(0));
             let r=include!(concat!(env!("RUST_SCRATCH"),"/release_binding.rs"));
@@ -380,6 +386,7 @@ verus! {
             r
         }
         fn remove(self,file:&Owner)->(r:(Self,Result<(),i32>)) {
+            proof { assert(self.cleaning(*file)); }
             let ScratchLease{mut kernel,path,target,stage}=self;
             let ghost before=named_tree(&kernel).unwrap();
             let observed=crate::native_named_entry::probe(&mut kernel,target,path);
@@ -390,6 +397,7 @@ verus! {
             (ScratchLease{kernel,path,target,stage},reply)
         }
         fn retire(&mut self,file:Owner) {
+            proof { assert(old(self).cleaning(file)); }
             include!(concat!(env!("RUST_SCRATCH"),"/retire.rs"));
             proof {self.stage=Ghost(LeasePhase::Finished(old(self).stage@->Cleaning_0,Ok((file,old(self).stage@->Cleaning_2))));}
         }
@@ -401,3 +409,7 @@ mod acquisition;
 
 #[path = "scratch_public.rs"]
 pub(super) mod public;
+
+#[cfg(pinned_response)]
+#[path = "native_completion.rs"]
+pub(crate) mod completion;

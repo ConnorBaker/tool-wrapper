@@ -10,6 +10,7 @@ use vstd::prelude::*;
 
 verus! {
     pub(super) enum CompletionState<Callback,Error> {
+        Unavailable,
         Pending,
         ScratchReleased,
         Completed(Callback, Result<(), Error>),
@@ -22,6 +23,8 @@ verus! {
 proof_trait! {
     pub(crate) trait Resources<Callback> {
         spec {
+            type Origin;
+            spec fn origin(&self) -> Self::Origin;
             spec fn state(&self) -> CompletionState<Callback,Self::Error>;
             spec fn discarded(callback:Callback, result:Self::Discarded) -> bool;
         }
@@ -35,7 +38,7 @@ proof_trait! {
             ensures final(self).state() == match old(self).state() {
                 CompletionState::CallbackDroppedOnError(callback) => CompletionState::ReleasedOnError(callback),
                 _ => CompletionState::ScratchReleased,
-            },
+            }, final(self).origin() == old(self).origin(),
         }
 
         fn discard(&mut self, callback: Callback) -> (result: Self::Discarded) {
@@ -43,6 +46,7 @@ proof_trait! {
             ensures final(self).state() == if old(self).state() is Pending {
                 CompletionState::CallbackDroppedOnError(callback)
             } else { CompletionState::Discarded(callback) }, Self::discarded(callback,result),
+                final(self).origin() == old(self).origin(),
         }
     }
 }
@@ -53,6 +57,7 @@ proof_trait! {
         fn complete(&mut self, callback: Callback) -> (result: Result<(), Self::Error>) {
             requires old(self).state() is ScratchReleased,
             ensures final(self).state() == CompletionState::Completed(callback,result),
+                final(self).origin() == old(self).origin(),
         }
     }
 }

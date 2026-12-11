@@ -20,7 +20,7 @@ use crate::{
     native_pipes::{Command as NativeCommand, Lease, retire_configured_stdio},
     native_signals,
     native_wait::Error,
-    scratch_lease::{Owner, public::ScratchDirectory},
+    scratch_lease::public::ProducerScratch,
     signals::{self, SignalIo},
 };
 
@@ -44,7 +44,7 @@ verus! {
     }
 
     #[cfg(pinned_response)]
-    type Scratch = Option<ScratchDirectory<Owner>>;
+    type Scratch = ProducerScratch;
 
     #[cfg(pinned_response)]
     type Signals<S,const MUSL:bool> = native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>;

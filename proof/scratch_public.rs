@@ -5,7 +5,7 @@ use crate::{cleanup::ScratchRelease, prepare::ScratchFailure};
 
 verus! {
     pub(super) type Reason<E>=prepare::ScratchFailure<E>;
-    type Report<E>=cleanup::ScratchRelease<E>;
+    pub(crate) type Report<E>=cleanup::ScratchRelease<E>;
     pub(super) type Record<H,E>=Result<H,Reason<E>>;
     pub(crate) struct ScratchDirectory<H> {pub(super) path:Vec<u8>,pub(super) lease:Option<H>}
     pub(super) struct ScratchAcquireError<E> {pub(super) path:Vec<u8>,pub(super) reason:Reason<E>}
@@ -58,6 +58,7 @@ verus! {
         {include!(concat!(env!("RUST_SCRATCH"),"/public_default.rs"))}
         fn path(&self)->(r:&Vec<u8>) ensures *r==self.path,
         {include!(concat!(env!("RUST_SCRATCH"),"/public_path.rs"))}
+        pub(crate) closed spec fn path_bytes(&self) -> Seq<u8> { self.path@ }
         pub(crate) closed spec fn held_lease(&self) -> Option<H> { self.lease }
         pub(crate) fn lease(&self)->(r:Option<&H>) ensures match (self.held_lease(),r) {(Some(h),Some(b))=>h==*b,(None,None)=>true,_=>false},
         {include!(concat!(env!("RUST_SCRATCH"),"/public_lease.rs"))}
@@ -79,7 +80,7 @@ verus! {
         }
     }
 
-    trait Sink {
+    pub(crate) trait Sink {
         spec fn lines(&self)->Seq<(Seq<char>,Seq<u8>,i32,Result<(),i32>)>;
         fn line(&mut self,format:&str,path:&[u8],error:i32)->(r:Result<(),i32>)
             ensures final(self).lines()==old(self).lines().push((format@,path@,error,r));
@@ -137,26 +138,58 @@ verus! {
         let (io,report)=directory.explicit_then_drop(io,sink);
         (io.kernel,report)
     }
-    fn drop_owner<K:ReleaseKernel,W:Sink>(directory:ScratchDirectory<Owner>,kernel:K,target:Target,sink:&mut W)
-        ->(r:(K,Option<Report<i32>>,Ghost<LeasePhase<Owner,i32>>))
-        requires directory.lease matches Some(h) ==> live(descriptor_view(&kernel),h) && native_ready(&kernel,directory.path@),
-        ensures
-            match directory.lease {
-                Some(h)=>descriptor_view(&r.0)==descriptor_view(&kernel).remove(h.slot()) &&
-                    (r.1 matches Some(report) && cleanup::finished::<ScratchLease<K>>(descriptor_view(&r.0),r.2@,h,report)),
-                None=>r.0==kernel && r.1 is None && r.2@ is Held,
+    pub(crate) type ProducerScratch = Option<ScratchDirectory<Owner>>;
+
+    pub(crate) closed spec fn release_ready<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
+        scratch matches Some(directory) && directory.held_lease() matches Some(owner) ==>
+            live(descriptor_view(kernel),owner) && native_ready(kernel,directory.path@)
+    }
+
+    pub(crate) struct ReleaseCut<K> {
+        pub(crate) before:K,
+        pub(crate) after:K,
+        pub(crate) phase:LeasePhase<Owner,i32>,
+        pub(crate) report:Option<Report<i32>>,
+    }
+
+    pub(crate) closed spec fn used_owner<K:ReleaseKernel>(scratch:ProducerScratch,cut:ReleaseCut<K>) -> bool {
+        &&& release_ready(&cut.before,scratch)
+        &&& match scratch {
+            Some(directory) if directory.held_lease() is Some => {
+                let owner=directory.held_lease().unwrap();
+                &&& descriptor_view(&cut.after)==descriptor_view(&cut.before).remove(owner.slot())
+                &&& cut.report matches Some(report) &&
+                    cleanup::finished::<ScratchLease<K>>(descriptor_view(&cut.after),cut.phase,owner,report)
             },
-            match r.1 {
+            _=>cut.before==cut.after && cut.report is None && cut.phase is Held,
+        }
+    }
+
+    pub(crate) fn drop_owner<K:ReleaseKernel,W:Sink>(scratch:ProducerScratch,kernel:K,target:Target,sink:&mut W)
+        ->(r:(K,Ghost<ReleaseCut<K>>))
+        requires release_ready(&kernel,scratch),
+        ensures used_owner(scratch,r.1@), r.1@.before==kernel, r.1@.after==r.0,
+            match r.1@.report {
                 Some(Report::RemovalFailed(e))=>final(sink).lines()==old(sink).lines().push(
-                    (("tool wrapper: cannot remove {}: {error}")@,directory.path@,e,final(sink).lines().last().3)),
+                    (("tool wrapper: cannot remove {}: {error}")@,scratch.unwrap().path_bytes(),e,final(sink).lines().last().3)),
                 _=>*final(sink)==*old(sink),
             },
     {
-        let ScratchDirectory{path,mut lease}=directory;
-        let io=ScratchLease{kernel,path:path.as_slice(),target,stage:Ghost(LeasePhase::Held)};
-        let (io,report)=destructor(path.as_slice(),&mut lease,io,sink);
-        (io.kernel,report,io.stage)
+        let ghost before=kernel;
+        match scratch {
+            Some(ScratchDirectory{path,mut lease})=>{
+                let io=ScratchLease{kernel,path:path.as_slice(),target,stage:Ghost(LeasePhase::Held)};
+                let (io,report)=destructor(path.as_slice(),&mut lease,io,sink);
+                let cut=Ghost(ReleaseCut {before,after:io.kernel,phase:io.stage@,report});
+                (io.kernel,cut)
+            },
+            None=>{
+                let cut=Ghost(ReleaseCut {before,after:kernel,phase:LeasePhase::Held,report:None});
+                (kernel,cut)
+            },
+        }
     }
+
 }
 
 use crate::path_coordinates as coordinates;

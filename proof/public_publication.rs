@@ -256,6 +256,9 @@ impl<I:NativeIo+PathStatus,P:NativePath,C:DiscardEditor<Io=I>,S,W>
     type Scratch = Option<S>;
     type Error = W;
     type Discarded = StageRetirement<I,P,C>;
+    type Origin = ();
+
+    closed spec fn origin(&self) -> Self::Origin { () }
 
     closed spec fn state(&self) -> completion::CompletionState<Captured<I,P,C>,W> {
         self.stage@
