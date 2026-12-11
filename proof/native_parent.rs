@@ -22,10 +22,7 @@ use crate::{
     public_publication, reservation::Reserved, response_stage, supervised_command,
 };
 #[cfg(pinned_response)]
-use crate::{
-    diagnostic_exit::WriteResult, native_diagnostic as diag,
-    native_invocation::Linux as Invocation, public_exec,
-};
+use crate::{diagnostic_exit::WriteResult, native_diagnostic as diag, public_exec};
 use crate::{fork_mask, native_group, native_signals};
 #[cfg(pinned_response)]
 use supervised_command::{Child, Effect, HookBatch};
@@ -669,17 +666,11 @@ pub(crate) open spec fn launch_message(
 }
 
 #[cfg(pinned_response)]
-pub(crate) trait StderrActor: ForkTimeline + command_drop::Runtime {
-    type Stderr: diag::Linux + public_exec::FormatError<Error>;
-    spec fn stderr(&self) -> Self::Stderr;
-
-    // The stderr lock writes for this returning parent, using its current
-    // descriptor table. No separate actor or copied write history is admitted.
-    fn stderr_mut(&mut self) -> (r:&mut Self::Stderr)
-        ensures *r == old(self).stderr(), *final(r) == final(self).stderr(),
-            r.image().0 == old(self).table(), r.image().0 == descriptors(current_slots(old(self))),
-            r.frame().0.0 == old(self).pid(), diag::returning_ready(r),
-            final(self).pid() == old(self).pid(), stderr_frame(old(self),final(self));
+pub(crate) trait StderrActor: ForkTimeline + command_drop::Runtime
+    + diag::Actor<Context=(DescriptorTable,PipeHistory<Error>,Seq<launch_channel::Event>)> {
+    proof fn stderr_parent_context(&self)
+        ensures self.stderr_context() == (self.table(),self.pipe_history(),self.trace()),
+            self.table() == descriptors(current_slots(self));
 }
 
 #[cfg(pinned_response)]
@@ -688,17 +679,6 @@ pub(crate) open spec fn stderr_frame<K:ForkTimeline>(before:&K, after:&K) -> boo
     &&& after.pipe_history() == before.pipe_history()
     &&& after.trace() == before.trace()
     &&& crate::native_commit::unchanged_history(before,after)
-}
-
-#[cfg(pinned_response)]
-pub(crate) open spec fn stderr_message<K:StderrActor>(before:&K, after:&K, text:Seq<u8>, reply:WriteResult) -> bool {
-    let start = before.stderr();
-    let end = after.stderr();
-    &&& start.image().0 == before.table()
-    &&& start.image().0 == descriptors(current_slots(before))
-    &&& start.frame().0.0 == before.pid()
-    &&& diag::stderr_returned(&start,&end)
-    &&& diag::printed(&start,&end,text,reply)
 }
 
 #[cfg(pinned_response)]
@@ -732,12 +712,15 @@ pub(crate) struct StderrWriter;
 impl<K:StderrActor> LaunchWriter<K> for StderrWriter {
     open spec fn enabled(&self) -> bool { true }
     open spec fn observed(before:&K, after:&K, operands:ProgramDiagnostic, reply:WriteResult) -> bool {
-        stderr_message(before,after,public_exec::text::<K::Stderr,_>(operands.0,operands.1,operands.2),reply)
+        diag::actor_message(before,after,public_exec::text::<K::Stderr,_>(operands.0,operands.1,operands.2),reply)
     }
 
     fn write(&mut self, actor:&mut K, name:&[u8], program:&[u8], error:&Error) -> WriteResult {
+        proof { actor.stderr_parent_context(); }
         let stderr = actor.stderr_mut();
-        public_exec::launch_failed(stderr,name,program,error)
+        let result = public_exec::launch_failed(stderr,name,program,error);
+        proof { actor.stderr_parent_context(); }
+        result
     }
 }
 

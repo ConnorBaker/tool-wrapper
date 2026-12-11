@@ -2,8 +2,8 @@
 
 use crate::completion::{Completion, CompletionState as State, Resources};
 use crate::native_commit;
+use crate::native_diagnostic;
 use crate::native_fcntl::Target;
-use crate::native_pipes::native_parent::StderrActor;
 use crate::native_wait::Error;
 use crate::scratch_diagnostic::Formatter;
 use crate::scratch_lease::{
@@ -14,7 +14,7 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(crate) trait CallbackEffects<C>: ReleaseKernel + StderrActor<Stderr=Self::Diagnostic> {
+pub(crate) trait CallbackEffects<C>: ReleaseKernel + native_diagnostic::Actor<Stderr=Self::Diagnostic> {
     type Diagnostic: Formatter;
     spec fn discarded(&self,before:&Self,callback:C) -> bool;
     spec fn completed(&self,before:&Self,callback:C,result:Result<(),Error>) -> bool;

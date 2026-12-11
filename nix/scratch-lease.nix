@@ -461,18 +461,10 @@ runCommand "rust-linux-scratch-lease" { } ''
   {
     echo '{'
     body '^    pub fn release[(]mut self[)]' '^    }$' | sed \
-      -e 's/(_, report) = cleanup::release_owned(ScratchLease(\&self.path), \&mut self.lease)/(next, report) = cleanup::release_owned(io, \&mut self.lease)/' \
+      -e 's/(_, report) = cleanup::release_owned(ScratchLease(\&self.path), \&mut self.lease)/(next, report) = cleanup::release_owned(io, lease)/' \
       -e 's/report.unwrap_or_else/(next, report.unwrap_or_else/;s/io::Error::other("missing scratch lease")/missing()/;s/^        })$/        }))/'
     echo '}'
   } > "$out/public_release.rs"
-  {
-    echo '{'
-    body '^    fn drop[(]' '^    }$' | sed \
-      -e 's/(_, report) = cleanup::release_owned(ScratchLease(\&self.path), \&mut self.lease)/(next, report) = cleanup::release_owned(io, lease)/' \
-      -e 's/let _ = writeln!(/let _ = sink.line(/;s/io::stderr().lock(),//;s/quoted_path(\&self.path)/path,error/'
-    echo '(next, report)'
-    echo '}'
-  } > "$out/public_drop.rs"
   body '^    fn source[(]' '^    }$' > "$out/public_source.rs"
   {
     echo '{'

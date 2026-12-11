@@ -127,10 +127,12 @@ establishes the concatenated path bytes. The pinned formatter contracts
 supply the fragment boundaries and the `Display` bytes for the original
 errno. The shared writer accounts for accepted prefixes, suppressed
 `EBADF`, and nonreturn on an unblocked default `SIGPIPE`. The public
-`run_then` completion proof supplies the same actor and the original
-report directly from the release attempt. It preserves the prior descriptor
-history through the warning and any later callback. The standalone public
-destructor still uses a separate presentation port.
+`run_then` completion proof and the standalone public destructor supply
+the same actor and original report directly from the release attempt. The
+writer uses the descriptor table at that cut without requiring a fork
+history for standalone use. Explicit release empties the lease before the
+same destructor runs, so it adds no warning and no descriptor observations.
+The completion proof retains the prior history through any later callback.
 A live injected `EIO` check retained the escaped path and original errno
 and observed both descriptor closes before the first diagnostic write.
 Successful removal was silent. [Scratch adapter](../proof/scratch_diagnostic.rs) · [Source binding](../nix/native-diagnostic.nix) · [Native writer](../proof/native_diagnostic.rs)

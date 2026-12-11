@@ -1,6 +1,11 @@
 //! Refine stderr diagnostics to the pinned formatter and Linux write receipt.
 
-use crate::native_invocation::{self, Errno, Image, Linux as Invocation};
+use crate::diagnostic_exit::WriteResult;
+use crate::native_commit::{self, Observations, current_slots};
+use crate::native_directory::descriptors;
+use crate::native_invocation::{self, Errno, Image, Linux as Invocation, Running};
+use crate::native_wait::Error as IoError;
+use crate::public_exec::FormatError;
 use native_invocation::libc::{SIG_DFL, SIG_IGN, SIGPIPE};
 use std::cmp;
 use vstd::prelude::*;
@@ -73,6 +78,36 @@ pub(super) trait Linux: Invocation<Auxiliary=Seq<Call>> + Sized {
                 &&& final(self).interrupts() <= old(self).interrupts()
                 &&& (raw == -1 && call.errno == EINTR ==> final(self).interrupts() < old(self).interrupts())
             });
+}
+
+pub(super) trait Actor: Observations + Running + Sized {
+    type Stderr: Linux + FormatError<IoError>;
+    type Context;
+    spec fn stderr(&self) -> Self::Stderr;
+    spec fn stderr_context(&self) -> Self::Context;
+
+    // The lock writes in this process using the table at this native cut.
+    fn stderr_mut(&mut self) -> (r:&mut Self::Stderr)
+        ensures *r == old(self).stderr(), *final(r) == final(self).stderr(),
+            r.image().0 == descriptors(current_slots(old(self))),
+            r.frame().0.0 == old(self).pid(), returning_ready(r),
+            final(self).pid() == old(self).pid(), final(self).stderr_context() == old(self).stderr_context(),
+            native_commit::unchanged_history(old(self),final(self));
+}
+
+pub(super) open spec fn actor_frame<K:Actor>(before:&K,after:&K) -> bool {
+    &&& after.pid() == before.pid()
+    &&& after.stderr_context() == before.stderr_context()
+    &&& native_commit::unchanged_history(before,after)
+}
+
+pub(super) open spec fn actor_message<K:Actor>(before:&K,after:&K,text:Seq<u8>,reply:WriteResult) -> bool {
+    let start = before.stderr();
+    let end = after.stderr();
+    &&& start.image().0 == descriptors(current_slots(before))
+    &&& start.frame().0.0 == before.pid()
+    &&& stderr_returned(&start,&end)
+    &&& printed(&start,&end,text,reply)
 }
 
 spec fn delivered(trace: Seq<Call>) -> Seq<u8>

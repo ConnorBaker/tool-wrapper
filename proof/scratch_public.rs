@@ -4,9 +4,7 @@ use crate::{acquire, cleanup, prepare, stable_id};
 use crate::{cleanup::ScratchRelease, prepare::ScratchFailure};
 
 #[cfg(pinned_response)]
-use crate::{
-    diagnostic_exit::WriteResult, native_pipes::native_parent::StderrActor, scratch_diagnostic,
-};
+use crate::{diagnostic_exit::WriteResult, native_diagnostic::Actor, scratch_diagnostic};
 
 verus! {
     pub(super) type Reason<E>=prepare::ScratchFailure<E>;
@@ -85,66 +83,32 @@ verus! {
         }
     }
 
-    pub(crate) trait Sink {
-        spec fn lines(&self)->Seq<(Seq<char>,Seq<u8>,i32,Result<(),i32>)>;
-        fn line(&mut self,format:&str,path:&[u8],error:i32)->(r:Result<(),i32>)
-            ensures final(self).lines()==old(self).lines().push((format@,path@,error,r));
-    }
-
-    fn destructor<H,R:Release<Handle=H,Error=i32>,W:Sink>(path:&[u8],lease:&mut Option<H>,io:R,sink:&mut W)
-        -> (r:(R,Option<Report<i32>>))
-        requires *old(lease) matches Some(h) ==> io.ready() && io.owns(h) &&
-            io.phase() is Held && io.coordinate()==path@,
-        ensures *final(lease) is None, native_commit::retains(&io.native(),&r.0.native()),
-            match *old(lease) {
-                Some(h)=>r.1 matches Some(report) && cleanup::consumed(r.0,h,report) &&
-                    r.0.coordinate()==path@ && r.0.slots()==io.slots().remove(R::slot(h)),
-                None=>r.1 is None && r.0==io,
-            },
-            match r.1 {
-                Some(Report::RemovalFailed(e))=>final(sink).lines()==old(sink).lines().push(
-                    (("tool wrapper: cannot remove {}: {error}")@,path@,e,final(sink).lines().last().3)),
-                _=>*final(sink)==*old(sink),
-            },
-    {include!(concat!(env!("RUST_SCRATCH"),"/public_drop.rs"))}
-
     fn missing()->i32 {0} // Unreachable for a value returned by acquisition.
-    impl<H> ScratchDirectory<H> {
-        fn explicit<R:Release<Handle=H,Error=i32>>(&mut self,io:R)->(r:(R,Report<i32>))
-            requires old(self).lease matches Some(h) && io.ready() && io.owns(h) &&
-                io.phase() is Held && io.coordinate()==old(self).path@,
-            ensures final(self).lease is None,final(self).path==old(self).path,
-                native_commit::retains(&io.native(),&r.0.native()),
-                r.0.coordinate()==old(self).path@, cleanup::consumed(r.0,old(self).lease.unwrap(),r.1),
-                r.0.slots()==io.slots().remove(R::slot(old(self).lease.unwrap())),
-        {include!(concat!(env!("RUST_SCRATCH"),"/public_release.rs"))}
-
-        fn explicit_then_drop<R:Release<Handle=H,Error=i32>,W:Sink>(mut self,io:R,sink:&mut W)->(r:(R,Report<i32>))
-            requires self.lease matches Some(h) && io.ready() && io.owns(h) &&
-                io.phase() is Held && io.coordinate()==self.path@,
-            ensures cleanup::consumed(r.0,self.lease.unwrap(),r.1), *final(sink)==*old(sink),
-                native_commit::retains(&io.native(),&r.0.native()),
-                r.0.slots()==io.slots().remove(R::slot(self.lease.unwrap())),
-        {
-            let (io,report)=self.explicit(io);
-            let (io,_)=destructor(self.path.as_slice(),&mut self.lease,io,sink);
-            (io,report)
-        }
-    }
+    fn explicit<H,R:Release<Handle=H,Error=i32>>(lease:&mut Option<H>,io:R)->(r:(R,Report<i32>))
+        requires *old(lease) matches Some(h) && io.ready() && io.owns(h) && io.phase() is Held,
+        ensures *final(lease) is None, native_commit::retains(&io.native(),&r.0.native()),
+            r.0.coordinate()==io.coordinate(), cleanup::consumed(r.0,old(lease).unwrap(),r.1),
+            r.0.slots()==io.slots().remove(R::slot(old(lease).unwrap())),
+    {include!(concat!(env!("RUST_SCRATCH"),"/public_release.rs"))}
 }
 
 verus! {
-    fn release_owner<K:ReleaseKernel,W:Sink>(directory:ScratchDirectory<Owner>,kernel:K,target:Target,sink:&mut W)
+    #[cfg(pinned_response)]
+    fn release_owner<K:ReleaseKernel+Actor>(directory:ScratchDirectory<Owner>,kernel:K,target:Target)
         ->(r:(K,Report<i32>))
+        where K::Stderr: scratch_diagnostic::Formatter,
         requires directory.lease matches Some(h) && live(descriptor_view(&kernel),h), native_ready(&kernel,directory.path@),
         ensures native_commit::retains(&kernel,&r.0),
             descriptor_view(&r.0)==descriptor_view(&kernel).remove(directory.lease.unwrap().slot()),
-            !live(descriptor_view(&r.0),directory.lease.unwrap()),*final(sink)==*old(sink),
+            !live(descriptor_view(&r.0),directory.lease.unwrap()),
     {
-        let path=directory.path().clone();
+        let ScratchDirectory{path,mut lease}=directory;
         let io=ScratchLease{kernel,path:path.as_slice(),target,stage:Ghost(LeasePhase::Held)};
-        let (io,report)=directory.explicit_then_drop(io,sink);
-        (io.kernel,report)
+        let (ScratchLease{kernel,..},report)=explicit(&mut lease,io);
+        let ghost released=kernel;
+        let (after,cut)=drop_owner(Some(ScratchDirectory{path,lease}),kernel,target);
+        assert(cut@.before==released && cut@.after==released);
+        (after,report)
     }
     pub(crate) type ProducerScratch = Option<ScratchDirectory<Owner>>;
 
@@ -171,7 +135,7 @@ verus! {
     }
 
     #[cfg(pinned_response)]
-    pub(crate) closed spec fn used_owner<K:ReleaseKernel+StderrActor>(scratch:ProducerScratch,cut:ReleaseCut<K>) -> bool
+    pub(crate) closed spec fn used_owner<K:ReleaseKernel+Actor>(scratch:ProducerScratch,cut:ReleaseCut<K>) -> bool
         where K::Stderr: scratch_diagnostic::Formatter,
     {
         &&& release_ready(&cut.before,scratch)
@@ -191,14 +155,14 @@ verus! {
     }
 
     #[cfg(pinned_response)]
-    pub(crate) proof fn owner_history<K:ReleaseKernel+StderrActor>(scratch:ProducerScratch, cut:ReleaseCut<K>)
+    pub(crate) proof fn owner_history<K:ReleaseKernel+Actor>(scratch:ProducerScratch, cut:ReleaseCut<K>)
         where K::Stderr: scratch_diagnostic::Formatter,
         requires used_owner(scratch,cut),
         ensures native_commit::retains(&cut.before,&cut.after),
     {}
 
     #[cfg(pinned_response)]
-    pub(crate) fn drop_owner<K:ReleaseKernel+StderrActor>(scratch:ProducerScratch,kernel:K,target:Target)
+    pub(crate) fn drop_owner<K:ReleaseKernel+Actor>(scratch:ProducerScratch,kernel:K,target:Target)
         ->(r:(K,Ghost<ReleaseCut<K>>))
         where K::Stderr: scratch_diagnostic::Formatter,
         requires release_ready(&kernel,scratch),

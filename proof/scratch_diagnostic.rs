@@ -4,7 +4,6 @@ use crate::cleanup::ScratchRelease;
 use crate::diagnostic_exit::WriteResult;
 use crate::exec_runtime::copy_word;
 use crate::native_diagnostic as diag;
-use crate::native_pipes::native_parent::{StderrActor, stderr_frame, stderr_message};
 use crate::native_wait::Error;
 use crate::public_exec::FormatError;
 use crate::quoted_path as quote;
@@ -67,10 +66,10 @@ pub(crate) open spec fn message<F:Formatter>(path:Seq<u8>, errno:i32) -> Seq<u8>
         + F::display(Error::Os(errno)) + b"\n"@
 }
 
-fn write_warning<K:StderrActor>(actor:&mut K, path:&[u8], errno:&i32) -> (r:WriteResult)
+fn write_warning<K:diag::Actor>(actor:&mut K, path:&[u8], errno:&i32) -> (r:WriteResult)
     where K::Stderr: Formatter,
-    ensures stderr_frame(old(actor),final(actor)),
-        stderr_message(old(actor),final(actor),message::<K::Stderr>(path@,*errno),r),
+    ensures diag::actor_frame(old(actor),final(actor)),
+        diag::actor_message(old(actor),final(actor),message::<K::Stderr>(path@,*errno),r),
 {
     let io = actor.stderr_mut();
     let (prefix,suffix):(&[u8],&[u8]) = include!(concat!(env!("NATIVE_DIAGNOSTIC"),"/scratch-warning-text.rs"));
@@ -90,19 +89,19 @@ fn write_warning<K:StderrActor>(actor:&mut K, path:&[u8], errno:&i32) -> (r:Writ
     diag::write_fragments(io,parts.as_slice())
 }
 
-pub(crate) open spec fn warned<K:StderrActor>(before:&K,after:&K,path:Seq<u8>,
+pub(crate) open spec fn warned<K:diag::Actor>(before:&K,after:&K,path:Seq<u8>,
     report:Option<ScratchRelease<i32>>,reply:Option<WriteResult>) -> bool
     where K::Stderr: Formatter,
 {
     match report {
         Some(ScratchRelease::RemovalFailed(errno)) => reply matches Some(written)
-            && stderr_frame(before,after)
-            && stderr_message(before,after,message::<K::Stderr>(path,errno),written),
+            && diag::actor_frame(before,after)
+            && diag::actor_message(before,after,message::<K::Stderr>(path,errno),written),
         _ => reply is None && *after == *before,
     }
 }
 
-pub(crate) fn after_cleanup<K:StderrActor>(actor:&mut K,path:&[u8],report:&Option<ScratchRelease<i32>>)
+pub(crate) fn after_cleanup<K:diag::Actor>(actor:&mut K,path:&[u8],report:&Option<ScratchRelease<i32>>)
     -> (r:Option<WriteResult>)
     where K::Stderr: Formatter,
     ensures warned(old(actor),final(actor),path@,*report,r),
