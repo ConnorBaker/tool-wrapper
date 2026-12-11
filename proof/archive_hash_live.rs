@@ -1,11 +1,12 @@
 //! The pinned raw write commits one selected bucket in an insert-only archive set.
 
+use super::control;
 use super::provider::{Seed, default_builder, field_hash, make_hash};
 use super::{Buckets, Key, insertion_grows, max_keys, transfer};
 use std::collections::HashSet;
 use transfer::Storage;
 use transfer::{duplicate, lookup};
-use vstd::{prelude::*, std_specs::hash};
+use vstd::{arithmetic::power2::pow2, prelude::*, std_specs::hash};
 
 verus! {
 
@@ -18,11 +19,19 @@ pub(in crate::archive_api::thin_api) struct Image {
     pub(in crate::archive_api::thin_api) deleted:Set<usize>,
     pub(in crate::archive_api::thin_api) pending:Option<(usize,u8)>,
     pub(in crate::archive_api::thin_api) slots:Map<usize,Key>,
+    pub(in crate::archive_api::thin_api) controls:Seq<u8>,
 }
 
 pub(in crate::archive_api::thin_api) open spec fn image<T:Storage>(io:&T, data:&HashSet<Key>) -> Image {
     Image {owner:io.owner(data), seed:io.seed(data), mask:io.mask(data), items:io.raw_items(data), room:io.room(data),
-        deleted:io.tombstones(data), pending:io.pending_slot(data), slots:io.slots(data)}
+        deleted:io.tombstones(data), pending:io.pending_slot(data), slots:io.slots(data),
+        controls:io.live_control_bytes(data)}
+}
+
+pub(in crate::archive_api::thin_api) open spec fn controls_ready<T:Storage>(io:&T, data:&HashSet<Key>) -> bool {
+    io.mask(data) > 0 ==> io.live_control_bytes(data) ==
+        control::controls((io.mask(data)+1) as usize,io.lane_width(),io.slots(data),
+            |key:Key| field_hash(io,io.seed(data),key))
 }
 
 pub(in crate::archive_api::thin_api) open spec fn ready<T:Storage>(io:&T, data:&HashSet<Key>) -> bool {
@@ -31,6 +40,7 @@ pub(in crate::archive_api::thin_api) open spec fn ready<T:Storage>(io:&T, data:&
     &&& io.raw_items(data) == data@.len()
     &&& io.raw_items(data) + io.room(data) == max_keys(io.mask(data))
     &&& transfer::keys_placed(io,data)
+    &&& controls_ready(io,data)
     &&& hash::hash_set_wf(data)
 }
 
@@ -60,22 +70,26 @@ pub(in crate::archive_api::thin_api) trait Live: Storage + Sized {
         ensures self.block_owner(r) == self.owner(data), self.block_seed(r) == self.seed(data), self.new_slots(r) == self.slots(data),
             self.block_mask(r) == self.mask(data), self.block_width(r) == self.lane_width(),
             self.deleted(r) == self.tombstones(data), self.pending(r) is None,
-            self.empty_room(r) == self.room(data) + self.raw_items(data);
+            self.empty_room(r) == self.room(data) + self.raw_items(data),
+            self.control_bytes(r) == self.live_control_bytes(data);
 
-    fn read_empty(&self, set:&HashSet<Key>, index:usize) -> (r:u8)
-        requires index <= self.mask(set), self.pending_slot(set) is None,
-            !self.slots(set).dom().contains(index), !self.tombstones(set).contains(index),
-        ensures r == 255;
+    fn load_control(&self, set:&HashSet<Key>, index:usize) -> (r:u8)
+        requires index < self.live_control_bytes(set).len(),
+        ensures r == self.live_control_bytes(set)[index as int];
 
     fn store_room(&self, data:&mut HashSet<Key>, room:usize)
         ensures image(self,final(data)) == (Image {room:room as nat,..image(self,old(data))}),
             final(data)@ == old(data)@, hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data));
 
-    fn store_full_tag(&self, data:&mut HashSet<Key>, index:usize, tag:u8)
-        requires index <= self.mask(old(data)), self.pending_slot(old(data)) is None, tag < 128,
-            !self.slots(old(data)).dom().contains(index), !self.tombstones(old(data)).contains(index),
-        ensures image(self,final(data)) == (Image {pending:Some((index,tag)),..image(self,old(data))}),
-            final(data)@ == old(data)@, hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data));
+    // Reborrow the same initialized control region as the shared raw table.
+    fn live_control_mut<'a>(&self, data:&'a mut HashSet<Key>, Ghost(index):Ghost<usize>) -> (r:&'a mut [u8])
+        requires self.pending_slot(old(data)) is None, index <= self.mask(old(data)),
+            !self.slots(old(data)).dom().contains(index),
+        ensures r@ == self.live_control_bytes(old(data)), final(r)@ == self.live_control_bytes(final(data)),
+            image(self,final(data)) == (Image {
+                pending: if final(r)@[index as int] < 128 { Some((index,final(r)@[index as int])) } else { None },
+                controls:final(r)@, ..image(self,old(data))
+            }), final(data)@ == old(data)@, hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data));
 
     fn store_items(&self, data:&mut HashSet<Key>, items:usize)
         ensures image(self,final(data)) == (Image {items:items as nat,..image(self,old(data))}),
@@ -107,6 +121,16 @@ pub(in crate::archive_api::thin_api) fn new_set<B:Buckets>(io:&B) -> (r:HashSet<
     native!("hash_new_map")
 }
 
+fn read_empty<B:Buckets>(io:&B, data:&HashSet<Key>, index:usize) -> (r:u8)
+    requires ready(io,data), io.room(data) > 0,
+        index <= io.mask(data), !io.slots(data).dom().contains(index),
+    ensures r == 255,
+{
+    let (_,_,mask) = io.counters(data);
+    assert(mask > 0);
+    io.load_control(data,index)
+}
+
 fn special_is_empty(ctrl:u8) -> (r:bool)
     requires ctrl == 255,
     ensures r,
@@ -116,37 +140,77 @@ fn special_is_empty(ctrl:u8) -> (r:bool)
     r
 }
 
+fn write_live_ctrl<B:Buckets>(io:&B, data:&mut HashSet<Key>, index:usize, tag:u8, mask:usize,
+    width:usize, level:Ghost<nat>)
+    requires io.pending_slot(old(data)) is None, index <= mask == io.mask(old(data)),
+        !io.slots(old(data)).dom().contains(index), tag < 128, usize::BITS == 64,
+        level@ < 64, mask+1 == pow2(level@), 0 < width, mask+1+width <= usize::MAX,
+        mask+1 < width ==> width % (mask+1) as usize == 0,
+        io.live_control_bytes(old(data)).len() == mask+1+width,
+    ensures image(io,final(data)) == (Image {
+            pending:Some((index,tag)),
+            controls:control::written(mask as int+1,width as int,io.live_control_bytes(old(data)),index,tag),
+            ..image(io,old(data))
+        }), final(data)@ == old(data)@, hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data)),
+{
+    let bytes = io.live_control_mut(data,Ghost(index));
+    control::set(bytes,index,tag,mask,width,level);
+    assert(bytes@[index as int] == tag);
+}
+
 fn record<B:Buckets>(io:&B, data:&mut HashSet<Key>, index:usize, old_ctrl:u8, tag:u8)
     requires ready(io,old(data)), io.room(old(data)) > 0,
         index <= io.mask(old(data)), !io.slots(old(data)).dom().contains(index), old_ctrl == 255, tag < 128,
-    ensures image(io,final(data)) == (Image {
+    ensures io.mask(old(data)) < usize::MAX, 0 < io.lane_width(),
+        image(io,final(data)) == (Image {
             items:io.raw_items(old(data))+1, room:(io.room(old(data))-1) as nat, pending:Some((index,tag)),
+            controls:control::written(io.mask(old(data)) as int+1,io.lane_width() as int,
+                io.live_control_bytes(old(data)),index,tag),
             ..image(io,old(data))
         }), final(data)@ == old(data)@, hash::hash_set_wf(final(data)),
 {
     let (mut items,mut growth_left,_) = io.counters(data);
+    let raw = io.table(data);
+    let (mask,width,geometry) = io.geometry(raw);
+    let level = Ghost(geometry@.0);
     assert(items + growth_left <= usize::MAX);
+    assert(io.mask(data) > 0);
     native!("live_record")
+}
+
+spec fn inserted<B:Buckets>(io:&B, before:&HashSet<Key>, index:usize, value:Key) -> Image {
+    let img = image(io,before);
+    let slots = img.slots.insert(index,value);
+    Image {
+        items:img.items+1, room:(img.room-1) as nat, slots,
+        controls:control::controls((img.mask+1) as usize,io.lane_width(),slots,|key:Key| field_hash(io,img.seed,key)),
+        ..img
+    }
 }
 
 fn insert_tagged<B:Buckets>(io:&B, data:&mut HashSet<Key>, tag:u8, index:usize, value:Key) -> (r:Bucket)
     requires ready(io,old(data)), io.room(old(data)) > 0,
         index <= io.mask(old(data)), !io.slots(old(data)).dom().contains(index),
         tag == lookup::tag_of(field_hash(io,io.seed(old(data)),value)), tag < 128,
-    ensures image(io,final(data)) == (Image {
-            items:io.raw_items(old(data))+1, room:(io.room(old(data))-1) as nat,
-            slots:io.slots(old(data)).insert(index,value), ..image(io,old(data))
-        }), final(data)@ == transfer::keys(io.slots(final(data))), hash::hash_set_wf(final(data)),
+    ensures image(io,final(data)) == inserted(io,old(data),index,value),
+        final(data)@ == transfer::keys(io.slots(final(data))), hash::hash_set_wf(final(data)),
         r.index == index, r.owner@ == io.owner(old(data)),
-{ native!("live_insert_tagged") }
+{
+    let ghost before = image(io,data);
+    let inserted_bucket = native!("live_insert_tagged");
+    assert(before.mask > 0);
+    proof {
+        control::inserted((before.mask+1) as usize,io.lane_width(),before.slots,
+            |key:Key| field_hash(io,before.seed,key),index,value);
+    }
+    inserted_bucket
+}
 
 fn insert_at<B:Buckets>(io:&B, data:&mut HashSet<Key>, hash:u64, index:usize, value:Key) -> (r:Bucket)
     requires ready(io,old(data)), io.room(old(data)) > 0, usize::BITS == 64, hash == field_hash(io,io.seed(old(data)),value),
         index <= io.mask(old(data)), !io.slots(old(data)).dom().contains(index),
-    ensures image(io,final(data)) == (Image {
-            items:io.raw_items(old(data))+1, room:(io.room(old(data))-1) as nat,
-            slots:io.slots(old(data)).insert(index,value), ..image(io,old(data))
-        }), final(data)@ == transfer::keys(io.slots(final(data))), hash::hash_set_wf(final(data)),
+    ensures image(io,final(data)) == inserted(io,old(data),index,value),
+        final(data)@ == transfer::keys(io.slots(final(data))), hash::hash_set_wf(final(data)),
         r.index == index, r.owner@ == io.owner(old(data)),
 { native!("live_insert_at") }
 

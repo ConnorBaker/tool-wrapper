@@ -1,5 +1,6 @@
 //! Move the old table's occupied typed buckets into an allocated table.
 
+use super::control;
 use super::provider::{Seed, field_hash, invoke_rehash};
 use super::{Buckets, Failure, Key, max_keys};
 use std::collections::HashSet;
@@ -50,6 +51,11 @@ spec fn block_placed<B:Storage>(buckets:&B, block:&B::Block) -> bool {
         |key:Key| field_hash(buckets,buckets.block_seed(block),key))
 }
 
+pub(in crate::archive_api::thin_api) open spec fn block_controls<B:Table>(buckets:&B, block:&B::Block) -> Seq<u8> {
+    control::controls((buckets.block_mask(block)+1) as usize,buckets.block_width(block),buckets.new_slots(block),
+        |key:Key| field_hash(buckets,buckets.block_seed(block),key))
+}
+
 pub(super) open spec fn copied(slots:Map<usize,Key>, left:Set<usize>) -> Set<Key> {
     keys(slots.remove_keys(left))
 }
@@ -73,6 +79,7 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
     spec fn block_owner(&self, block:&Self::Block) -> int;
 
     spec fn room(&self, set:&HashSet<Key>) -> nat;
+    spec fn live_control_bytes(&self, set:&HashSet<Key>) -> Seq<u8>;
     spec fn raw_items(&self, set:&HashSet<Key>) -> nat;
     spec fn tombstones(&self, set:&HashSet<Key>) -> Set<usize>;
     spec fn pending_slot(&self, set:&HashSet<Key>) -> Option<(usize,u8)>;
@@ -95,16 +102,21 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
                 && self.block_seed(&table.block) == self.seed(source)
                 && self.new_slots(&table.block) == Map::<usize,Key>::empty()
                 && self.pending(&table.block) is None
+                && self.control_bytes(&table.block) == block_controls(self,&table.block)
                 && self.separate(source,&table.block);
 
     fn read_occupied(&self, set:&HashSet<Key>, index:usize) -> (r:(Key,()))
         requires self.slots(set).dom().contains(index),
         ensures r.0 == self.slots(set)[index];
 
-    fn mark_full(&self, source:&HashSet<Key>, block:&mut Self::Block, index:usize, hash:u64)
+    // Reborrow the initialized control region of this raw allocation. The
+    // outstanding primary tag becomes pending until its key bytes are copied.
+    fn block_control_mut<'a>(&self, source:&HashSet<Key>, block:&'a mut Self::Block,
+        Ghost(index):Ghost<usize>) -> (r:&'a mut [u8])
         requires self.pending(old(block)) is None, self.separate(source,old(block)),
             index <= self.block_mask(old(block)), !self.new_slots(old(block)).dom().contains(index),
-        ensures self.pending(final(block)) == Some(index),
+        ensures r@ == self.control_bytes(old(block)), final(r)@ == self.control_bytes(final(block)),
+            final(r)@[index as int] < 128 ==> self.pending(final(block)) == Some(index),
             self.new_slots(final(block)) == self.new_slots(old(block)),
             self.empty_room(final(block)) == self.empty_room(old(block)), self.separate(source,final(block)),
             self.deleted(final(block)) == self.deleted(old(block)),
@@ -121,7 +133,8 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
             self.deleted(final(block)) == self.deleted(old(block)),
             self.block_mask(final(block)) == self.block_mask(old(block)),
             self.block_width(final(block)) == self.block_width(old(block)),
-            self.block_seed(final(block)) == self.block_seed(old(block));
+            self.block_seed(final(block)) == self.block_seed(old(block)),
+            self.control_bytes(final(block)) == self.control_bytes(old(block));
 
     // Swap the two raw owners and retire the outgoing allocation. Only a
     // complete table with initialized keys and counters can become a set.
@@ -133,6 +146,7 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
         ensures self.owner(final(set)) == self.block_owner(&table.block),
             self.seed(final(set)) == self.seed(old(set)),
             self.slots(final(set)) == self.new_slots(&table.block),
+            self.live_control_bytes(final(set)) == self.control_bytes(&table.block),
             self.mask(final(set)) == self.block_mask(&table.block),
             final(set)@ == keys(self.new_slots(&table.block)),
             self.room(final(set)) == table.growth_left,
@@ -170,10 +184,38 @@ pub(super) proof fn moved_key(slots:Map<usize,Key>, i:usize, key:Key)
     assert(keys(slots.insert(i,key)) =~= keys(slots).insert(key));
 }
 
+fn write_block_ctrl<B:Buckets>(buckets:&B, data:&HashSet<Key>, block:&mut B::Block, index:usize, hash:u64)
+    requires buckets.pending(old(block)) is None, buckets.separate(data,old(block)),
+        !buckets.new_slots(old(block)).dom().contains(index), index <= buckets.block_mask(old(block)),
+        buckets.control_bytes(old(block)) == block_controls(buckets,old(block)),
+    ensures buckets.pending(final(block)) == Some(index),
+        buckets.block_mask(old(block)) < usize::MAX,
+        buckets.new_slots(final(block)) == buckets.new_slots(old(block)),
+        buckets.empty_room(final(block)) == buckets.empty_room(old(block)), buckets.separate(data,final(block)),
+        buckets.deleted(final(block)) == buckets.deleted(old(block)),
+        buckets.block_mask(final(block)) == buckets.block_mask(old(block)),
+        buckets.block_width(final(block)) == buckets.block_width(old(block)),
+        buckets.block_seed(final(block)) == buckets.block_seed(old(block)),
+        buckets.control_bytes(final(block)) == updated_block_controls(buckets,old(block),index,lookup::tag_of(hash)),
+{
+    let (mask,width,geometry) = buckets.geometry(block);
+    let level = Ghost(geometry@.0);
+    let bytes = buckets.block_control_mut(data,block,Ghost(index));
+    native!("control_block_hash");
+    assert(bytes@[index as int] == lookup::tag_of(hash));
+}
+
+spec fn updated_block_controls<B:Storage>(buckets:&B, block:&B::Block, index:usize, tag:u8) -> Seq<u8> {
+    let n = buckets.block_mask(block) as int + 1;
+    control::written(n,buckets.block_width(block) as int,buckets.control_bytes(block),index,tag)
+}
+
 fn prepare_slot<B:Buckets>(buckets:&B, data:&HashSet<Key>, block:&mut B::Block, hash:u64) -> (index:usize)
     requires buckets.pending(old(block)) is None, buckets.separate(data,old(block)),
         buckets.new_slots(old(block)).dom().len() < buckets.empty_room(old(block)),
+        buckets.control_bytes(old(block)) == block_controls(buckets,old(block)),
     ensures !buckets.new_slots(old(block)).dom().contains(index),
+        index <= buckets.block_mask(old(block)) < usize::MAX,
         lookup::reaches((buckets.block_mask(old(block))+1) as usize,buckets.block_width(old(block)),
             buckets.new_slots(old(block)).dom(),hash,index),
         buckets.deleted(final(block)) == buckets.deleted(old(block)),
@@ -181,6 +223,7 @@ fn prepare_slot<B:Buckets>(buckets:&B, data:&HashSet<Key>, block:&mut B::Block, 
         buckets.block_width(final(block)) == buckets.block_width(old(block)),
         buckets.block_seed(final(block)) == buckets.block_seed(old(block)),
         buckets.pending(final(block)) == Some(index),
+        buckets.control_bytes(final(block)) == updated_block_controls(buckets,old(block),index,lookup::tag_of(hash)),
         buckets.new_slots(final(block)) == buckets.new_slots(old(block)),
         buckets.empty_room(final(block)) == buckets.empty_room(old(block)), buckets.separate(data,final(block)),
 { native!("prepare_slot") }
@@ -197,7 +240,7 @@ pub(super) fn resize<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, capacity:usi
         hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data)),
         buckets.layouts_and_memory_available() ==> r is Ok,
         r is Ok ==> buckets.room(final(data)) + old(data)@.len() >= capacity,
-        r is Ok ==> keys_placed(buckets,final(data)),
+        r is Ok ==> keys_placed(buckets,final(data)) && super::live::controls_ready(buckets,final(data)),
         r is Ok ==> buckets.raw_items(final(data)) == final(data)@.len()
             && buckets.tombstones(final(data)).is_empty() && buckets.pending_slot(final(data)) is None
             && final(data)@.len() + buckets.room(final(data)) == max_keys(buckets.mask(final(data))),

@@ -2379,9 +2379,24 @@ This gives equal byte fields the same probe start and tag, even if
 different fields can collide. The duplicate decision still compares all
 16 bytes. The primitive hash contract is a deterministic digest of a
 seed and its written byte stream. Seed generation and SipHash state
-transitions are external. Native allocation, typed loads and writes,
-mirrored tag stores and the initialized-control lane projection also have
+transitions are external.
+
+Live insertion and growth share one proof of the pinned
+`RawTableInner::set_ctrl` body. Both store into an exclusive reborrow of
+the same initialized allocation that owns the selected bucket. The
+proof derives the second address from the actual wrapping expression.
+For a short table the copy starts after one group width and the padding
+stays EMPTY. For a longer table the first group's tags are copied after
+the primary region, and later primary stores repeat the same address.
+The two native byte stores refine one change to the control projection
+of the typed bucket map. The live debit reads the original primary byte
+from that same projection and derives EMPTY for the selected vacant slot.
+Replacing the mirrored write with a second primary write fails the
+byte-sequence postcondition. Flipping a hash bit in the tag window during growth fails
+the same-key control tag law. Raw memory borrows, allocation, single-byte
+loads and stores, typed key operations, and SIMD lane reports retain
 primitive contracts.
+[Control projection and stores](../proof/archive_hash_control.rs)
 [Hash input](../proof/archive_hash_provider.rs) · [Pinned source](../nix/archive-hash.sh)
 [Live insertion](../proof/archive_hash_live.rs) · [Public collector](../proof/archive_thin_api.rs)
 Allocating the boxed I/O error payload can abort. [Key contract and

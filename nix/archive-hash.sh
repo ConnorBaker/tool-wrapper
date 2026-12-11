@@ -71,6 +71,7 @@ grep -Fxq '            .find_or_find_insert_index(hash, equivalent, hasher)' "$b
             new_table.growth_left == buckets.empty_room(&new_table.block),
             buckets.block_width(&new_table.block) == buckets.lane_width(),
             block_placed(buckets,&new_table.block), buckets.block_seed(&new_table.block) == builder,
+            buckets.control_bytes(&new_table.block) == block_controls(buckets,&new_table.block),
             buckets.deleted(&new_table.block).is_empty(),
             capacity_before == max_keys(buckets.block_mask(&new_table.block)),
             cursor::ready(buckets,data,&walk),
@@ -86,6 +87,7 @@ grep -Fxq '            .find_or_find_insert_index(hash, equivalent, hasher)' "$b
             new_table.growth_left == buckets.empty_room(&new_table.block),
             buckets.block_width(&new_table.block) == buckets.lane_width(),
             block_placed(buckets,&new_table.block), buckets.block_seed(&new_table.block) == builder,
+            buckets.control_bytes(&new_table.block) == block_controls(buckets,&new_table.block),
             buckets.deleted(&new_table.block).is_empty(),
             capacity_before == max_keys(buckets.block_mask(&new_table.block)),
             new_table.growth_left == capacity_before,
@@ -120,6 +122,8 @@ LAW
         proof {
             broadcast use vstd::set::lemma_set_insert_len;
             moved_key(written,new_index,original[full_byte_index]);
+            control::inserted((mask+1) as usize,width,written,|key:Key| field_hash(buckets,builder,key),
+                new_index,original[full_byte_index]);
             preserve_placement((mask+1) as usize,width,written,|key:Key| field_hash(buckets,builder,key),
                 new_index,original[full_byte_index]);
             clear_one(original,left,full_byte_index);
@@ -266,7 +270,7 @@ LAW
 
 body '1910p;1918p' "$brown/raw.rs" |
   sed 's/self.find_insert_index(hash)/lookup::find_insert_index(buckets,block,hash)/;
-       s/self.set_ctrl_hash(index, hash);/buckets.mark_full(data,block,index,hash);\n            index/' > "$out/prepare_slot.rs"
+       s/self.set_ctrl_hash(index, hash);/write_block_ctrl(buckets,data,block,index,hash);\n            index/' > "$out/prepare_slot.rs"
 
 sha256sum --check <<'HASHES'
 691dc7aa8d720e6df59a82ac11d66c72802ffffc684620c8ff29523352aefd13  vendor/hashbrown-0.17.1/src/control/tag.rs
@@ -384,14 +388,14 @@ body '30p' "$brown/control/tag.rs" |
     sed 's/self.growth_left/growth_left/;s/old_ctrl.special_is_empty()/special_is_empty(old_ctrl)/;
          s/usize::from(\(.*\));/\1 as usize;/;
          /growth_left -=/a\        io.store_room(data,growth_left);
-         s/self.set_ctrl(\(.*\), new_ctrl)/io.store_full_tag(data,\1,tag)/;
+         s/self.set_ctrl(\(.*\), new_ctrl)/write_live_ctrl(io,data,\1,tag,mask,width,level)/;
          s/self.items/items/;
          /items +=/a\        io.store_items(data,items);'
   printf '}\n'
 } > "$out/live_record.rs"
 
 body '1181,1186p' "$brown/raw.rs" |
-  sed 's/\*self.table.ctrl(\(.*\))/io.read_empty(data,\1)/;
+  sed 's/\*self.table.ctrl(\(.*\))/read_empty(io,data,\1)/;
        s/self.table.record_item_insert_at(/record(io,data,/;
        s/self.bucket(\(.*\))/io.bucket(data,\1)/;
        s/bucket.write(\(.*\))/io.store_key(data,\&bucket,\1)/' > "$out/live_insert_tagged.rs"
@@ -496,3 +500,15 @@ body '965p' "$brown/raw.rs" |
 grep -Fxq '            self.table.reserve_rehash_inner(' "$brown/raw.rs"
 body '441p' "$brown/map.rs" |
   sed 's/hash_builder,/io.new_table(initial,default_builder(io))/' > "$out/hash_new_map.rs"
+
+# Reuse the identical native set_ctrl body for live and resized tables.
+sed -n '2624p' "$brown/raw.rs" | grep -Fxq '        unsafe { self.ctrl.as_ptr().add(index).cast() }'
+sed -n '2651p' "$brown/raw.rs" | grep -Fxq '        self.bucket_mask + 1 + Group::WIDTH'
+grep -Fxq 'pub(crate) struct Tag(pub(super) u8);' "$brown/control/tag.rs"
+grep -Fxq '#[repr(transparent)]' "$brown/control/tag.rs"
+body '2589p' "$brown/raw.rs" |
+  sed 's/let index2 = //;s/;$//;s/Group::WIDTH/width/g;s/self.bucket_mask/bucket_mask/g' > "$out/control_second.rs"
+body '2593,2594p' "$brown/raw.rs" |
+  sed 's/\*self.ctrl(\([^)]*\)) = \(.*\);/bytes[\1] = \2;/' > "$out/control_stores.rs"
+body '2502p' "$brown/raw.rs" |
+  sed 's/self.set_ctrl(\([^,]*\), Tag::full(\([^)]*\)))/control::set(bytes,\1,duplicate::tag(\2),mask,width,level)/' > "$out/control_block_hash.rs"

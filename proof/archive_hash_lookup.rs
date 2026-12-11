@@ -15,6 +15,7 @@ pub(in crate::archive_api::thin_api) trait Table: Control + Provider {
     spec fn new_slots(&self, block:&Self::Block) -> Map<usize,Key>;
     spec fn block_mask(&self, block:&Self::Block) -> usize;
     spec fn block_width(&self, block:&Self::Block) -> usize;
+    spec fn control_bytes(&self, block:&Self::Block) -> Seq<u8>;
     spec fn pending(&self, block:&Self::Block) -> Option<usize>;
     spec fn deleted(&self, block:&Self::Block) -> Set<usize>;
     spec fn empty_room(&self, block:&Self::Block) -> usize;
