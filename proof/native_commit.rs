@@ -1,6 +1,11 @@
 //! Refine publication's directory, rename and durability effects to Linux.
 
-use crate::{native_directory::{Slots, has_slot}, native_fcntl::Target, native_metadata::Stat, native_pipes::gnu_return};
+use crate::{
+    native_directory::{Slots, has_slot},
+    native_fcntl::Target,
+    native_metadata::Stat,
+    native_pipes::gnu_return,
+};
 use vstd::prelude::*;
 
 macro_rules! pinned {

@@ -4,13 +4,13 @@ use crate::artifact_admission::{self as admission, Inspection};
 use crate::file_identity::Entry;
 use crate::native_artifact::{APPEND, Error, F_GETFL, admission_error, rejected};
 use crate::native_commit::{
-    Abi, Call, File, Observations, Reply, arm, directory, errno, finished, open_nonblocking,
-    allocated, architecture, borrowed, carry_slots, carries_slots, current_slots, opening,
-    parent, released, rename, rename_call, sync, sync_call, unchanged_slots, unit_word, x86,
+    Abi, Call, File, Observations, Reply, allocated, architecture, arm, borrowed, carries_slots,
+    carry_slots, current_slots, directory, errno, finished, open_nonblocking, opening, parent,
+    released, rename, rename_call, sync, sync_call, unchanged_slots, unit_word, x86,
 };
 use crate::native_direct_output::{
-    PathIo, direct_open, entry_at, entry_from_file, entry_of, entry_reply, entry_value, fstat,
-    close_call, not_found, regular_mode, retire_file, stat_at, stat_fd, statat,
+    PathIo, close_call, direct_open, entry_at, entry_from_file, entry_of, entry_reply, entry_value,
+    fstat, not_found, regular_mode, retire_file, stat_at, stat_fd, statat,
 };
 use crate::native_directory::{Slots, has_slot};
 use crate::native_fcntl::{self, Target};

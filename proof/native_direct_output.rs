@@ -2,11 +2,11 @@
 
 use crate::file_identity::{Entry, Version};
 use crate::native_commit::{
-    Abi, Call, File, Linux, Reply, arm, finished, musl_return, open_nonblocking, rustix_unit, unit_reply,
-    carrying_close, unit_word, unchanged_slots, x86,
+    Abi, Call, File, Linux, Reply, arm, carrying_close, finished, musl_return, open_nonblocking,
+    rustix_unit, unchanged_slots, unit_reply, unit_word, x86,
 };
-use crate::{native_dirstream::EINTR, native_fcntl::Target};
 use crate::native_metadata::Stat;
+use crate::{native_dirstream::EINTR, native_fcntl::Target};
 use vstd::prelude::*;
 
 macro_rules! pinned {
