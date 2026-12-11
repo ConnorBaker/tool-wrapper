@@ -1,7 +1,7 @@
 //! Vacant coordinate chosen by the pinned allocated hashbrown probe.
 
-use super::{Control, Key};
 use super::super::provider::{Provider, Seed, field_hash};
+use super::{Control, Key};
 use vstd::{arithmetic::power2::pow2, bits::lemma_usize_low_bits_mask_is_mod, prelude::*};
 
 #[path = "archive_hash_probe_math.rs"]

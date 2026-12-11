@@ -1,8 +1,8 @@
 //! Distinguish full physical keys in the pinned hashbrown probe.
 
+use super::super::provider::field_hash;
 use super::lookup::{self, group, origin, walk};
 use super::{Key, Table, placed};
-use super::super::provider::field_hash;
 use vstd::{arithmetic::power2::pow2, prelude::*};
 use walk::{Probe, control_lane, empty_lane, probe_pos};
 

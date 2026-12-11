@@ -126,8 +126,11 @@ its descriptor 2 and open-file description. The shared quoted path proof
 establishes the concatenated path bytes. The pinned formatter contracts
 supply the fragment boundaries and the `Display` bytes for the original
 errno. The shared writer accounts for accepted prefixes, suppressed
-`EBADF`, and nonreturn on an unblocked default `SIGPIPE`. The caller must
-supply the same parent at the cleanup cut and the original report there.
+`EBADF`, and nonreturn on an unblocked default `SIGPIPE`. The public
+`run_then` completion proof supplies the same actor and the original
+report directly from the release attempt. It preserves the prior descriptor
+history through the warning and any later callback. The standalone public
+destructor still uses a separate presentation port.
 A live injected `EIO` check retained the escaped path and original errno
 and observed both descriptor closes before the first diagnostic write.
 Successful removal was silent. [Scratch adapter](../proof/scratch_diagnostic.rs) · [Source binding](../nix/native-diagnostic.nix) · [Native writer](../proof/native_diagnostic.rs)
@@ -3229,8 +3232,12 @@ callback starts from the actor returned by cleanup. The returning theorem
 requires the original owner to remain live through command retirement and
 the namespace sampled at the cleanup cut to satisfy the stable cleanup scope.
 A native fixture distinguishes the two destructor orders by rebinding the
-scratch path and observing which directories survive. Kani executes the
-production runner with a hook-owned drop observer.
+scratch path and observing which directories survive. Reversing the early
+discard and release loses the moved directory and fails the gate's
+independent order law. On removal failure the same cleanup actor supplies
+the current stderr slot and original report before either a later callback
+or status propagation. Kani executes the production runner with a
+hook-owned drop observer.
 Changing the diagnostic to act on setup failure fails both its omission and
 forbidden-emission assertions. The actual pre-retirement actor supplies the
 same current descriptor 2 to the pinned native writer. The program bytes,

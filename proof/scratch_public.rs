@@ -3,6 +3,11 @@ use super::*;
 use crate::{acquire, cleanup, prepare, stable_id};
 use crate::{cleanup::ScratchRelease, prepare::ScratchFailure};
 
+#[cfg(pinned_response)]
+use crate::{
+    diagnostic_exit::WriteResult, native_pipes::native_parent::StderrActor, scratch_diagnostic,
+};
+
 verus! {
     pub(super) type Reason<E>=prepare::ScratchFailure<E>;
     pub(crate) type Report<E>=cleanup::ScratchRelease<E>;
@@ -156,53 +161,70 @@ verus! {
         }
     }
 
+    #[cfg(pinned_response)]
     pub(crate) struct ReleaseCut<K> {
         pub(crate) before:K,
         pub(crate) after:K,
         pub(crate) phase:LeasePhase<Owner,i32>,
         pub(crate) report:Option<Report<i32>>,
+        pub(crate) warning:Option<(K,WriteResult)>,
     }
 
-    pub(crate) closed spec fn used_owner<K:ReleaseKernel>(scratch:ProducerScratch,cut:ReleaseCut<K>) -> bool {
+    #[cfg(pinned_response)]
+    pub(crate) closed spec fn used_owner<K:ReleaseKernel+StderrActor>(scratch:ProducerScratch,cut:ReleaseCut<K>) -> bool
+        where K::Stderr: scratch_diagnostic::Formatter,
+    {
         &&& release_ready(&cut.before,scratch)
         &&& native_commit::retains(&cut.before,&cut.after)
         &&& match scratch {
             Some(directory) if directory.held_lease() is Some => {
                 let owner=directory.held_lease().unwrap();
+                let (cleaned,warning)=match cut.warning { Some((actor,reply))=>(actor,Some(reply)), None=>(cut.after,None) };
+                &&& scratch_diagnostic::warned(&cleaned,&cut.after,directory.path@,cut.report,warning)
+                &&& native_commit::retains(&cut.before,&cleaned)
                 &&& descriptor_view(&cut.after)==descriptor_view(&cut.before).remove(owner.slot())
                 &&& cut.report matches Some(report) &&
-                    cleanup::finished::<ScratchLease<K>>(descriptor_view(&cut.after),cut.phase,owner,report)
+                    cleanup::finished::<ScratchLease<K>>(descriptor_view(&cleaned),cut.phase,owner,report)
             },
-            _=>cut.before==cut.after && cut.report is None && cut.phase is Held,
+            _=>cut.before==cut.after && cut.report is None && cut.phase is Held && cut.warning is None,
         }
     }
 
-    pub(crate) proof fn owner_history<K:ReleaseKernel>(scratch:ProducerScratch, cut:ReleaseCut<K>)
+    #[cfg(pinned_response)]
+    pub(crate) proof fn owner_history<K:ReleaseKernel+StderrActor>(scratch:ProducerScratch, cut:ReleaseCut<K>)
+        where K::Stderr: scratch_diagnostic::Formatter,
         requires used_owner(scratch,cut),
         ensures native_commit::retains(&cut.before,&cut.after),
     {}
 
-    pub(crate) fn drop_owner<K:ReleaseKernel,W:Sink>(scratch:ProducerScratch,kernel:K,target:Target,sink:&mut W)
+    #[cfg(pinned_response)]
+    pub(crate) fn drop_owner<K:ReleaseKernel+StderrActor>(scratch:ProducerScratch,kernel:K,target:Target)
         ->(r:(K,Ghost<ReleaseCut<K>>))
+        where K::Stderr: scratch_diagnostic::Formatter,
         requires release_ready(&kernel,scratch),
         ensures used_owner(scratch,r.1@), r.1@.before==kernel, r.1@.after==r.0,
             native_commit::retains(&kernel,&r.0),
-            match r.1@.report {
-                Some(Report::RemovalFailed(e))=>final(sink).lines()==old(sink).lines().push(
-                    (("tool wrapper: cannot remove {}: {error}")@,scratch.unwrap().path_bytes(),e,final(sink).lines().last().3)),
-                _=>*final(sink)==*old(sink),
-            },
     {
         let ghost before=kernel;
         match scratch {
             Some(ScratchDirectory{path,mut lease})=>{
                 let io=ScratchLease{kernel,path:path.as_slice(),target,stage:Ghost(LeasePhase::Held)};
-                let (io,report)=destructor(path.as_slice(),&mut lease,io,sink);
-                let cut=Ghost(ReleaseCut {before,after:io.kernel,phase:io.stage@,report});
-                (io.kernel,cut)
+                let (mut io,report)=cleanup::release_owned(io,&mut lease);
+                let ghost cleaned=io.kernel;
+                let reply=scratch_diagnostic::after_cleanup(&mut io.kernel,path.as_slice(),&report);
+                let ghost warning=match reply {Some(written)=>Some((cleaned,written)),None=>None};
+                proof {
+                    assert(native_commit::unchanged_history(&cleaned,&io.kernel));
+                    assert(native_commit::retains(&cleaned,&io.kernel));
+                    native_commit::retain(&before,&cleaned,&io.kernel);
+                    cleaned.slots_at_current_cut();
+                    io.kernel.slots_at_current_cut();
+                    assert(io.kernel.slots_at(cleaned.history().len() as int)==native_commit::current_slots(&cleaned));
+                }
+                (io.kernel,Ghost(ReleaseCut {before,after:io.kernel,phase:io.stage@,report,warning}))
             },
             None=>{
-                let cut=Ghost(ReleaseCut {before,after:kernel,phase:LeasePhase::Held,report:None});
+                let cut=Ghost(ReleaseCut {before,after:kernel,phase:LeasePhase::Held,report:None,warning:None});
                 (kernel,cut)
             },
         }

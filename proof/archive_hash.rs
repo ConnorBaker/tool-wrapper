@@ -1,7 +1,7 @@
 //! Returning reservation for the thin collector's pinned standard set.
 
-use std::collections::HashSet;
 use provider::Seed;
+use std::collections::HashSet;
 #[path = "archive_hash_live.rs"]
 mod live;
 #[path = "archive_hash_provider.rs"]

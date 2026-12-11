@@ -3,16 +3,19 @@
 use crate::completion::{Completion, CompletionState as State, Resources};
 use crate::native_commit;
 use crate::native_fcntl::Target;
+use crate::native_pipes::native_parent::StderrActor;
 use crate::native_wait::Error;
+use crate::scratch_diagnostic::Formatter;
 use crate::scratch_lease::{
     ReleaseKernel,
-    public::{ProducerScratch, ReleaseCut, Sink, drop_owner, release_ready, used_owner},
+    public::{ProducerScratch, ReleaseCut, drop_owner, release_ready, used_owner},
 };
 use vstd::prelude::*;
 
 verus! {
 
-pub(crate) trait CallbackEffects<C>: ReleaseKernel {
+pub(crate) trait CallbackEffects<C>: ReleaseKernel + StderrActor<Stderr=Self::Diagnostic> {
+    type Diagnostic: Formatter;
     spec fn discarded(&self,before:&Self,callback:C) -> bool;
     spec fn completed(&self,before:&Self,callback:C,result:Result<(),Error>) -> bool;
 
@@ -49,8 +52,7 @@ pub(crate) open spec fn ordered<K:CallbackEffects<C>,C>(before:K,scratch:Produce
 
 #[verifier::reject_recursive_types(K)]
 #[verifier::reject_recursive_types(C)]
-#[verifier::reject_recursive_types(W)]
-pub(crate) struct Native<K:CallbackEffects<C>,C,W> {
+pub(crate) struct Native<K:CallbackEffects<C>,C> {
     // The modeled native scratch owner moves with its actor into the
     // completion scope. The shared gate transfers that owner exactly once.
     current: Option<K>,
@@ -58,11 +60,10 @@ pub(crate) struct Native<K:CallbackEffects<C>,C,W> {
     entry: Ghost<(K,ProducerScratch)>,
     stage: Ghost<State<C,Error>>,
     cut: Ghost<Option<ReleaseCut<K>>>,
-    sink: W,
     target: Target,
 }
 
-impl<K:CallbackEffects<C>,C,W> Native<K,C,W> {
+impl<K:CallbackEffects<C>,C> Native<K,C> {
     #[verifier::type_invariant]
     spec fn consistent(self) -> bool {
         self.current matches Some(actor) ==> {
@@ -74,7 +75,7 @@ impl<K:CallbackEffects<C>,C,W> Native<K,C,W> {
     }
 }
 
-impl<K:CallbackEffects<C>,C,W:Sink> Resources<C> for Native<K,C,W> {
+impl<K:CallbackEffects<C>,C> Resources<C> for Native<K,C> {
     type Origin = (K,ProducerScratch);
     type Scratch = ();
     type Error = Error;
@@ -90,7 +91,7 @@ impl<K:CallbackEffects<C>,C,W:Sink> Resources<C> for Native<K,C,W> {
         proof { use_type_invariant(&*self); }
         let actor = self.current.take().unwrap();
         let scratch = self.scratch.take();
-        let (actor,cut) = drop_owner(scratch,actor,self.target,&mut self.sink);
+        let (actor,cut) = drop_owner(scratch,actor,self.target);
         self.cut = Ghost(Some(cut@));
         self.stage = Ghost(match self.stage@ {
             State::CallbackDroppedOnError(callback) => State::ReleasedOnError(callback),
@@ -112,7 +113,7 @@ impl<K:CallbackEffects<C>,C,W:Sink> Resources<C> for Native<K,C,W> {
     }
 }
 
-impl<K:CallbackEffects<C>,C,W:Sink> Completion<C> for Native<K,C,W> {
+impl<K:CallbackEffects<C>,C> Completion<C> for Native<K,C> {
     fn complete(&mut self,callback:C) -> (reply:Result<(),Error>) {
         proof { use_type_invariant(&*self); }
         let ghost key = callback;
@@ -130,24 +131,24 @@ pub(crate) struct ResourceCut<K,C> {
     pub(crate) scratch:ReleaseCut<K>,
 }
 
-impl<K:CallbackEffects<C>,C,W:Sink> Native<K,C,W> {
-    pub(crate) fn from_retired(actor:K,target:Target,scratch:ProducerScratch,sink:W) -> (r:Self)
+impl<K:CallbackEffects<C>,C> Native<K,C> {
+    pub(crate) fn from_retired(actor:K,target:Target,scratch:ProducerScratch) -> (r:Self)
         requires release_ready(&actor,scratch),
         ensures r.origin() == (actor,scratch), r.state() is Pending,
     {
         let entry = Ghost((actor,scratch));
         Native { current:Some(actor), scratch, entry, stage:Ghost(State::Pending),
-            cut:Ghost(None), sink, target }
+            cut:Ghost(None), target }
     }
 
-    pub(crate) fn finish(self) -> (r:(K,W,Ghost<ResourceCut<K,C>>))
+    pub(crate) fn finish(self) -> (r:(K,Ghost<ResourceCut<K,C>>))
         requires self.state() is Discarded || self.state() is Completed || self.state() is ReleasedOnError,
-        ensures r.2@.command_retired == self.origin().0, r.2@.state == self.state(),
-            ordered(self.origin().0,self.origin().1,r.0,r.2@.state,Some(r.2@.scratch)),
+        ensures r.1@.command_retired == self.origin().0, r.1@.state == self.state(),
+            ordered(self.origin().0,self.origin().1,r.0,r.1@.state,Some(r.1@.scratch)),
             native_commit::retains(&self.origin().0,&r.0),
     {
         proof { use_type_invariant(&self); }
-        let Native {current,stage,cut,sink,entry,..} = self;
+        let Native {current,stage,cut,entry,..} = self;
         let actor = current.unwrap();
         let ghost release = cut@.unwrap();
         proof {
@@ -162,7 +163,7 @@ impl<K:CallbackEffects<C>,C,W:Sink> Native<K,C,W> {
                 _ => assert(false),
             }
         }
-        (actor,sink,Ghost(ResourceCut {command_retired:entry@.0,state:stage@,scratch:release}))
+        (actor,Ghost(ResourceCut {command_retired:entry@.0,state:stage@,scratch:release}))
     }
 }
 

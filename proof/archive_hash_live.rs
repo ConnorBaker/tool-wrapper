@@ -1,7 +1,7 @@
 //! The pinned raw write commits one selected bucket in an insert-only archive set.
 
-use super::{Buckets, Key, insertion_grows, max_keys, transfer};
 use super::provider::{Seed, default_builder, field_hash, make_hash};
+use super::{Buckets, Key, insertion_grows, max_keys, transfer};
 use std::collections::HashSet;
 use transfer::Storage;
 use transfer::{duplicate, lookup};

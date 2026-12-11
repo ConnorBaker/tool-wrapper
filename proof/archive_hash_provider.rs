@@ -1,7 +1,11 @@
 //! Carry one hash builder and the complete archive field into the pinned hash.
 
 use super::Key;
-use vstd::{bytes::{spec_u64_to_le_bytes, u64_to_le_bytes}, prelude::*, slice::slice_subrange};
+use vstd::{
+    bytes::{spec_u64_to_le_bytes, u64_to_le_bytes},
+    prelude::*,
+    slice::slice_subrange,
+};
 
 verus! {
 

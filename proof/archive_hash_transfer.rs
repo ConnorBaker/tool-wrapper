@@ -1,7 +1,7 @@
 //! Move the old table's occupied typed buckets into an allocated table.
 
-use super::{Buckets, Failure, Key, max_keys};
 use super::provider::{Seed, field_hash, invoke_rehash};
+use super::{Buckets, Failure, Key, max_keys};
 use std::collections::HashSet;
 #[path = "archive_hash_cursor.rs"]
 mod cursor;

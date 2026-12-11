@@ -90,15 +90,22 @@ fn write_warning<K:StderrActor>(actor:&mut K, path:&[u8], errno:&i32) -> (r:Writ
     diag::write_fragments(io,parts.as_slice())
 }
 
+pub(crate) open spec fn warned<K:StderrActor>(before:&K,after:&K,path:Seq<u8>,
+    report:Option<ScratchRelease<i32>>,reply:Option<WriteResult>) -> bool
+    where K::Stderr: Formatter,
+{
+    match report {
+        Some(ScratchRelease::RemovalFailed(errno)) => reply matches Some(written)
+            && stderr_frame(before,after)
+            && stderr_message(before,after,message::<K::Stderr>(path,errno),written),
+        _ => reply is None && *after == *before,
+    }
+}
+
 pub(crate) fn after_cleanup<K:StderrActor>(actor:&mut K,path:&[u8],report:&Option<ScratchRelease<i32>>)
     -> (r:Option<WriteResult>)
     where K::Stderr: Formatter,
-    ensures match report {
-        Some(ScratchRelease::RemovalFailed(errno)) => r matches Some(reply)
-            && stderr_frame(old(actor),final(actor))
-            && stderr_message(old(actor),final(actor),message::<K::Stderr>(path@,*errno),reply),
-        _ => r is None && *final(actor) == *old(actor),
-    },
+    ensures warned(old(actor),final(actor),path@,*report,r),
 {
     include!(concat!(env!("NATIVE_DIAGNOSTIC"),"/scratch-warning.rs"))
 }
