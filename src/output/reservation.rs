@@ -247,7 +247,8 @@ verus! {
                     } else {
                         &&& log.len() == 0
                         &&& result == Ok(PublishOutcome::ProducerReturned(outcome))
-                        &&& if outcome.result() is Err { state is ReleasedOnError } else { state is Discarded }
+                        &&& if outcome.result() is Err { state == completion::CompletionState::ReleasedOnError((reserved,editor)) }
+                            else { state == completion::CompletionState::Discarded((reserved,editor)) }
                     },
             },
         }

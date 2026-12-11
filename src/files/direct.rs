@@ -241,7 +241,8 @@ verus! {
             None => *final(resources) == *old(resources),
             Some((_,_,report)) => if report.result() == Ok(Outcome::Exited(WaitStatus(0))) {
                 final(resources).state() is ScratchReleased
-            } else { final(resources).state() == if report.result() is Err { completion::CompletionState::ReleasedOnError } else { completion::CompletionState::Discarded } },
+            } else if report.result() is Err { final(resources).state() is ReleasedOnError }
+            else { final(resources).state() is Discarded },
         },
 ))]
 pub(super) fn produce<'a, P, H, C, F, R, G>(

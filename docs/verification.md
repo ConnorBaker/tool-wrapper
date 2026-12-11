@@ -195,7 +195,8 @@ pinned `TempDir` destructor law on the same owner after the publication
 observations. Compiled drop scopes on both panic strategies check that a
 builder error drops that owner and that both supervision discard branches
 pass the same retained callback into Rust's drop. Forgetting the callback
-instead fails the compiled check. The owner passes its exact
+instead fails the compiled check. Completion preserves the identity of
+that callback through discard and any subsequent scratch release. The owner passes its exact
 pathname to the shared named removal. The same concrete traversal implements
 that interface for the locked scratch lease and staged-directory retirement. A stable resolved binding confines
 removals to the admitted subtree. A failed removal can leave a prefix of
@@ -300,6 +301,8 @@ drop points through reservation, command construction and supervision.
 The publication and traversal proofs retain their existing raw
 projections at the seam. [Same-actor cleanup](../proof/public_publication.rs)
 · [Exact lookup and drop](../proof/native_reservation.rs)
+Inverting the source-extracted destructor's cleanup flag fails the
+independent enabled and disabled cleanup obligations.
 [Compiler gate](../nix/tests/editor-unwind.py) · [Pinned drop](../nix/native-commit.nix)
 · [Native trace](../nix/tests/producer_effects.py)
 

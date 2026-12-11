@@ -44,9 +44,9 @@ verus! {
     pub(crate) open spec fn gated<C,E>(report:RunResult<E>, callback:C,
         state:completion::CompletionState<C,E>, step:Result<C,RunResult<E>>) -> bool {
         match report.result() {
-            Err(_) => state is ReleasedOnError && step == Err(report),
+            Err(_) => state == completion::CompletionState::ReleasedOnError(callback) && step == Err(report),
             Ok(Outcome::Exited(WaitStatus(0))) => state is ScratchReleased && step == Ok(callback),
-            _ => state is Discarded && step == Err(report),
+            _ => state == completion::CompletionState::Discarded(callback) && step == Err(report),
         }
     }
 }

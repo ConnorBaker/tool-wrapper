@@ -13,9 +13,9 @@ verus! {
         Pending,
         ScratchReleased,
         Completed(Callback, Result<(), Error>),
-        Discarded,
-        CallbackDroppedOnError,
-        ReleasedOnError,
+        Discarded(Callback),
+        CallbackDroppedOnError(Callback),
+        ReleasedOnError(Callback),
     }
 }
 
@@ -30,16 +30,17 @@ proof_trait! {
 
         fn release_scratch(&mut self, scratch: Self::Scratch) -> (_result: ()) {
             requires old(self).state() is Pending || old(self).state() is CallbackDroppedOnError,
-            ensures final(self).state() == if old(self).state() is Pending {
-                CompletionState::ScratchReleased
-            } else { CompletionState::ReleasedOnError },
+            ensures final(self).state() == match old(self).state() {
+                CompletionState::CallbackDroppedOnError(callback) => CompletionState::ReleasedOnError(callback),
+                _ => CompletionState::ScratchReleased,
+            },
         }
 
         fn discard(&mut self, callback: Callback) -> (_result: ()) {
             requires old(self).state() is Pending || old(self).state() is ScratchReleased,
             ensures final(self).state() == if old(self).state() is Pending {
-                CompletionState::CallbackDroppedOnError
-            } else { CompletionState::Discarded },
+                CompletionState::CallbackDroppedOnError(callback)
+            } else { CompletionState::Discarded(callback) },
         }
     }
 }
@@ -191,10 +192,10 @@ verus! {
     pub(super) open spec fn completed<C,E>(outcome: Result<Outcome<E>, E>, state: CompletionState<C,E>,
         callback: C, phase: ExitPhase, result: Result<i32,E>) -> bool {
         match outcome {
-            Err(error) => state is ReleasedOnError && phase is Ready && result == Err(error),
-            Ok(Outcome::LaunchFailed(_)) => state is Discarded && phase is Ready && result == Ok(LAUNCH_FAILED),
+            Err(error) => state == CompletionState::ReleasedOnError(callback) && phase is Ready && result == Err(error),
+            Ok(Outcome::LaunchFailed(_)) => state == CompletionState::Discarded(callback) && phase is Ready && result == Ok(LAUNCH_FAILED),
             Ok(Outcome::Exited(status)) => {
-                &&& if status.0 == 0 { state matches CompletionState::Completed(invoked,_) && invoked == callback } else { state is Discarded }
+                &&& if status.0 == 0 { state matches CompletionState::Completed(invoked,_) && invoked == callback } else { state == CompletionState::Discarded(callback) }
                 &&& match state {
                     CompletionState::Completed(_,Err(error)) => phase is Ready && result == Err(error),
                     _ => exit_phase(status, phase) && result == Ok(returning_code(status)),
