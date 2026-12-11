@@ -541,8 +541,8 @@ mod tests {
         fs::write(&target_file, b"contents")?;
         fs::create_dir(&target_dir)?;
 
-        let file_link = root.path().join(OsStr::from_bytes(b"file-\xff"));
-        let dir_link = root.path().join(OsStr::from_bytes(b"dir-\xff"));
+        let file_link = root.path().join("file-link");
+        let dir_link = root.path().join("dir-link");
         let dangling = root.path().join("dangling");
         symlink(&target_file, &file_link)?;
         symlink(&target_dir, &dir_link)?;
@@ -551,6 +551,15 @@ mod tests {
         assert!(!special_file(&file_link));
         assert!(special_file(&dir_link));
         assert!(!special_file(&dangling));
+        let raw_link = root.path().join(OsStr::from_bytes(b"dir-\xff"));
+        match symlink(&target_dir, &raw_link) {
+            Ok(()) => assert!(special_file(&raw_link)),
+            // Some test filesystems reject these name bytes at creation.
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+                assert!(!special_file(&raw_link));
+            }
+            Err(error) => return Err(error),
+        }
         assert_eq!(
             Entry::follow(dangling.as_os_str().as_bytes())
                 .err()

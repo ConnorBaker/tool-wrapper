@@ -67,6 +67,8 @@ verus! {
     requires old(io).progress().fault is None,
         obs::keys(old(io).progress().history).no_duplicates(),
         obs::fresh(old(io).progress().history,obs::field_suffix(I::address(frame),group as int,0)),
+        I::gnu() ==> (obs::original(old(io).progress().history,old(io).progress().root_words,I::address(frame),group as int)
+            matches Some(raw) && obs::gnu_include(raw) && raw.skip(1) == input@ && sep is None),
     ensures {
         &&& super::replay::traversal_result(old(io).progress(), final(io).progress(), result)
         &&& order::fields(final(io).progress().history.skip(old(io).progress().history.len() as int),
@@ -76,6 +78,7 @@ verus! {
         &&& obs::grows(old(io).progress().history, final(io).progress().history,
             obs::field_suffix(I::address(frame),group as int,0))
         &&& result matches Ok((value, invalid_rebase)) ==> {
+            &&& (I::gnu() ==> obs::admissible(final(io).progress().history,old(io).progress().history.len() as int,|word:Seq<u8>| I::ordinary(word)))
             &&& (I::replay_mode(frame) ==> (value is Stage) == obs::edited(final(io).progress().history.skip(old(io).progress().history.len() as int)))
             &&& meaning(value) == render::fields(final(io).progress().history,I::address(frame),group as int,input@).edit()
             &&& invalid_rebase == render::fields(final(io).progress().history,I::address(frame),group as int,input@).missed
@@ -98,6 +101,8 @@ pub(super) fn walk<F, I: Traversal<F>>(
         let ghost at = I::address(frame);
         let ghost base = io.progress().history.len() as int;
         let ghost lane = obs::field_suffix(at,group as int,0);
+        let ghost initial = io.progress();
+        let ghost raw = obs::original(initial.history,initial.root_words,at,group as int);
     }
     let mut cursor = 0;
     let mut changed = false;
@@ -111,7 +116,11 @@ pub(super) fn walk<F, I: Traversal<F>>(
         invariant old(io).progress().registrations().subset_of(io.progress().registrations()),
             super::replay::keeps_owners(old(io).progress(),io.progress()),
             io.progress().bytes_left <= old(io).progress().bytes_left, io.progress().fault is None,
-            at == I::address(frame), base == old(io).progress().history.len(),
+            at == I::address(frame), base == old(io).progress().history.len(), initial == old(io).progress(),
+            io.progress().root_words == initial.root_words,
+            I::gnu() ==> (raw matches Some(word) && obs::gnu_include(word) && word.skip(1) == input@ && sep is None),
+            I::gnu() ==> obs::original(io.progress().history,initial.root_words,at,group as int) == raw,
+            I::gnu() ==> obs::admissible(io.progress().history,base,|word:Seq<u8>| I::ordinary(word)),
             order::fields(io.progress().history.skip(base),at,depth as nat,!I::file_relative(),I::replay_mode(frame),group as int,input@,0,ListEnd::At(cursor as int)),
             obs::keys(io.progress().history).no_duplicates(),
             render::staged_since(old(io).progress().history,io.progress().history,I::encoding()),
@@ -144,6 +153,10 @@ pub(super) fn walk<F, I: Traversal<F>>(
             render::append(prior.history,at,group as int,input@,io.progress().history.last());
             obs::widen(prior.history,io.progress().history,|k:obs::Key| k == key,lane);
             let log = io.progress().history;
+            if I::gnu() {
+                obs::preserve_source(prior.history,log,initial.root_words,at);
+                obs::join_admissible(prior.history,log,base,|word:Seq<u8>| I::ordinary(word));
+            }
             obs::combine(old(io).progress().history,prior.history,log,lane);
             let single = log.skip(prior.history.len() as int);
             assert(single =~= seq![log.last()]);
@@ -187,6 +200,10 @@ pub(super) fn walk<F, I: Traversal<F>>(
         proof! {
             let current = io.progress().history;
             obs::widen(scanned,current,child_region,lane);
+            if I::gnu() && decision is Ok {
+                obs::preserve_source(scanned,current,initial.root_words,at);
+                obs::join_admissible(scanned,current,base,|word:Seq<u8>| I::ordinary(word));
+            }
             render::join_stages(old(io).progress().history,scanned,current,I::encoding());
             obs::combine(old(io).progress().history,scanned,current,lane);
             obs::fresh_subset(prior.history,pending,future);
@@ -227,6 +244,10 @@ pub(super) fn walk<F, I: Traversal<F>>(
             render::join_stages(old(io).progress().history,before_encode,current,I::encoding());
             render::append(before_encode,at,group as int,input@,current.last());
             obs::widen(before_encode,current,only,lane);
+            if I::gnu() {
+                obs::preserve_source(before_encode,current,initial.root_words,at);
+                obs::join_admissible(before_encode,current,base,|word:Seq<u8>| I::ordinary(word));
+            }
             obs::combine(old(io).progress().history,before_encode,current,lane);
             obs::preserve_fresh(before_encode,current,only,future);
             let body = current.skip(scanned.len() as int);

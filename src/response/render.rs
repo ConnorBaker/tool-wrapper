@@ -409,6 +409,13 @@ proof fn fold_width(items:Seq<Change>,original:Words)
     }
 }
 
+pub(super) proof fn unchanged_slot(log:History,at:Address,original:Words,index:int)
+    requires arguments(log,at,original).lawful, arguments(log,at,original).next <= index < original.len(),
+    ensures arguments(log,at,original).words[index] == original[index],
+{
+    at_slot(changes(log,at),original,index,None);
+}
+
 pub(super) proof fn arguments_length(log:History,at:Address,original:Words)
     requires arguments(log,at,original).lawful,
     ensures arguments(log,at,original).words.len() == original.len(),

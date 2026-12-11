@@ -32,7 +32,7 @@ spec fn vendor(files: Files, at: Address, argv: Words, depth: nat, i: int) -> Op
     }
 }
 
-spec fn include_word(word:Bytes) -> bool { word.len() > 1 && word[0] == b'@' }
+spec fn include_word(word:Bytes) -> bool { obs::gnu_include(word) }
 
 spec fn source(log:History,root:Address,argv:Words,at:Address) -> Option<Words> {
     if at == root { Some(argv) }
@@ -58,7 +58,7 @@ spec fn matches_reply(log:History,root:Address,argv:Words,files:Files,reply:Repl
         Reply::Field(at,i,cursor,Ok(reply)) => spelling(log,root,argv,at,i) matches Some(raw) && include_word(raw) && {
             let len = raw.len()-1;
             match reply {
-                Some(field) => cursor == 0 && field.span.start == 0 && field.span.end == len
+                Some(field) => 0 <= cursor < len && field.span.start == cursor && field.span.end == len
                     && field.next == len && field.decoded is None,
                 None => cursor == len,
             }
@@ -895,6 +895,78 @@ proof fn compare_rewritten<I:replay::Session<F,E>,F,E>(
     assert(log.take(0) =~= History::empty());
     assert(log.skip(log.len() as int) =~= History::empty());
     edited_frame(log,0,log.len() as int,root,original,files,root,original,depth,0,rendered);
+}
+
+// The environment supplies bytes only for occurrences that still open their
+// original files after replay. A staged occurrence uses its registered image.
+pub(crate) closed spec fn unchanged_files(log:History,files:spec_fn(Address,Bytes)->Option<Bytes>) -> bool {
+    forall|i:int| 0 <= i < log.len() ==> match #[trigger] log[i] {
+        Reply::Read(at,path,Some(input)) => obs::lookup(log,(at,Site::Stage)) is None ==> files(at,path) == Some(input.contents),
+        _ => true,
+    }
+}
+
+pub(crate) closed spec fn rewritten_agrees(log:History,original:Words,depth:nat,actual:Words,
+    files:spec_fn(Address,Bytes)->Option<Bytes>) -> bool {
+    vendor(replay_files(log,files),Seq::empty(),actual,depth,0) == Some(edited_words(log))
+}
+
+pub(crate) proof fn native_rewrite<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,initial:I,observed:I,
+    output:replay::ReplayResult<I::File,E>,files:spec_fn(Address,Bytes)->Option<Bytes>)
+    requires
+        replay::returned(frame,depth,initial,observed,output),
+        output matches Ok(core::ops::ControlFlow::Continue(_)),
+        I::address(frame).len() == 0,
+        !I::file_relative() && I::replay_mode(frame),
+        initial.progress().history.len() == 0,
+        I::gnu(),
+        forall|word:Bytes| #[trigger] I::ordinary(word) ==> !obs::gnu_include(word),
+        I::encoding() == |argv:Words,bytes:Bytes| gnu_represents(bytes,argv),
+        obs::gnu_profile(observed.progress().history,I::argv(frame)),
+        unchanged_files(observed.progress().history,files),
+    ensures {
+        let actual = match output {
+            Ok(core::ops::ControlFlow::Continue(Some((args,_)))) => crate::quoting::word_bytes(args@),
+            _ => I::argv(frame),
+        };
+        rewritten_agrees(observed.progress().history,I::argv(frame),depth,actual,files)
+    },
+{
+    let log = observed.progress().history;
+    let at = I::address(frame);
+    let original = I::argv(frame);
+    assert(at =~= Address::empty());
+    assert forall|reply:Reply| #[trigger] log.contains(reply) implies edited_reply(log,at,original,files,reply) by {
+        let i = choose|i:int| 0 <= i < log.len() && log[i] == reply;
+        assert(obs::gnu_reply(log,original,reply));
+        match reply {
+            Reply::Group(addr,k,Some(_)) | Reply::Word(addr,k,_) | Reply::Field(addr,k,_,Ok(_)) => {
+                assert(obs::original(log,original,addr,k) == spelling(log,at,original,addr,k)) by {
+                    if addr.len() == 0 { assert(addr =~= at); }
+                }
+                if let Reply::Group(_,_,Some((_,prefix,Shape::Word))) = reply {
+                    assert(prefix =~= Bytes::empty());
+                }
+                if let Reply::Word(_,_,word) = reply {
+                    if let Some(value) = word.replacement {
+                        assert(obs::admitted_word(log[i],|word:Bytes| I::ordinary(word)));
+                        assert(!value.contains(0) && I::ordinary(value));
+                        assert(!include_word(value));
+                    }
+                }
+                assert(matches_reply(log,at,original,files,reply));
+                assert(edited_reply(log,at,original,files,reply));
+            },
+            Reply::Read(addr,path,Some(input)) => {
+                if obs::lookup(log,(addr,Site::Stage)) is None {
+                    assert(files(addr,path) == Some(input.contents));
+                }
+                assert(edited_reply(log,at,original,files,reply));
+            },
+            _ => { assert(edited_reply(log,at,original,files,reply)); },
+        }
+    }
+    compare_rewritten(frame,depth,initial,observed,output,files);
 }
 
 }

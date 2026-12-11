@@ -157,6 +157,32 @@ runCommand "native-response-walker-branches" { } ''
   sed -n '2p' encode_gnu > "$out/encode_gnu.rs"
   sed -n '2p' accepts_default | sed 's/bounds::nul_free(value)/bounds::nul_free(word.as_slice())/' > "$out/accepts_gnu.rs"
   sed -n 's/^    const STAGED_NAME: .* = c"\(.*\)";$/b"\1"/p' name_gnu > "$out/name_gnu.rs"
+  # The checked argv projection follows the borrowed and owned Cow branches.
+  # A returning slice clone initializes one slot per source element before
+  # publishing the length. Cloning each Vec<u8> copies its byte slice.
+  alloc=${rustPlatform.rustLibSrc}/alloc/src
+  sed -n '/^    pub fn to_mut(/,/^    }/p' "$alloc/borrow.rs" > cow_mut
+  sed -n '/^    pub fn into_owned(/,/^    }/p' "$alloc/borrow.rs" > cow_into
+  sed -n '/^    fn deref(/,/^    }/p' "$alloc/borrow.rs" > cow_borrow
+  sed -n '/^    pub fn to_vec(/,/^    }/p' "$alloc/slice.rs" > slice_copy
+  sed -n '/^    pub fn to_vec_in</,/^    }/p' "$alloc/slice.rs" > slice_clone
+  sed -n '/^    fn clone(&self) -> Self {$/,/^    }/p' "$alloc/vec/mod.rs" > vec_clone
+  sed -n '/^    fn borrow(&self) -> &\[T\] {$/,/^    }/p' "$alloc/slice.rs" > vec_borrow
+  grep -Fq '    fn to_owned(&self) -> Vec<T> {' "$alloc/slice.rs"
+  sed -n '/^    fn to_owned(&self) -> Vec<T> {$/,/^    }/p' "$alloc/slice.rs" > slice_owned
+  grep -Fxq '        self.to_vec()' slice_owned
+  sha256sum --check <<'COW_HASHES'
+  d7a21b2a1e641b3abf0f37d24eb4e1eb88f2dc293fc586dbd7c901963044d989  cow_mut
+  8f7ebca449fd5348f9d83877290ee584062d6b9c3747e0f22ae8845f70adec5c  cow_into
+  40c093bc6d8a834dc3bd6dd32bb50972b7db52a320ffdc88d734192f4abc5e00  cow_borrow
+  e1c324fd456c8d49b63dfe6029b8ea439b9f90d9a42a0783694fe615baf08b0e  slice_copy
+  5817077bbe39fd07171261098d19eed29573157d424a7dc04d8f0f965b41e62e  slice_clone
+  ec59f85ada8a4749f0f017cc8e2fc23804025e3573e56b656db76ef20ebd690e  vec_clone
+  4b9b0f65a594a8f6a844ae80a77800e62a2c747709c97efb5e44ac9168620b8f  vec_borrow
+  COW_HASHES
+  test "$(sed -n '12p' walk)" = '        files: InputFiles::default(),'
+  test "$(sed -n '17p' walk)" = '        args: Cow::Borrowed(args),'
+  test "$(sed -n '18p' walk)" = '        source: None,'
   std=${rustPlatform.rustLibSrc}/std/src
   # These conversions place the same owned byte vector inside OsString and PathBuf.
   test "$(sed -n '29p' "$std/os/unix/ffi/os_str.rs")" = '        FromInner::from_inner(Buf { inner: vec })'

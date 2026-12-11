@@ -162,9 +162,14 @@ expanding the actual edited argv yields the accepted callback replacements and
 preserved words in callback order. This includes when there were no edits. At
 each unchanged include occurrence, replay reopens the original bytes. At a
 staged occurrence, replay resolves the exact procfs name to its retained image.
-The comparison uses the same C locale, returning operations and pointwise GNU
-grammar contract as the visitor comparison.
-[Publication law](../src/response/chronology.rs) · [GNU staged arguments](../proof/gnu_expansion.rs)
+The concrete GNU session certifies the grouping, field bounds, decoding,
+preparation and encoding of the occurrence history it produced. The replay
+proof derives replacement admission from the actual validation call. It
+assumes a C-locale consumer that can receive the argv as C strings, returning
+primitive operations, stable bytes for unchanged includes and procfs lookup of
+each retained staged descriptor. The borrowed and owned root argv projection
+follows the pinned standard-library clone and publication branches.
+[Publication law](../src/response/chronology.rs) · [Concrete GNU session](../proof/response_walker.rs) · [GNU replay](../proof/gnu_expansion.rs)
 
 ## File descriptors and ownership
 

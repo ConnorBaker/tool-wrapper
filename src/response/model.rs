@@ -5,7 +5,7 @@ use std::sync::Arc;
 use vstd::prelude::*;
 
 #[path = "../../proof/gnu_expansion.rs"]
-mod gnu_expansion;
+pub(super) mod gnu_expansion;
 
 verus! {
     pub(super) type Words = Seq<Seq<u8>>;

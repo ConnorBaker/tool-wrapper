@@ -170,6 +170,7 @@ verus! {
 
     pub(super) struct Progress<E,F> {
         pub history: History,
+        pub root_words: Words,
         pub bytes_left: usize,
         pub owners: Seq<Arc<F>>,
         pub fault: Option<E>,
@@ -183,6 +184,7 @@ verus! {
     // Each reply ends at one point in the same history. The first failure is
     // meaningful together with that history and carries no second copy of it.
     pub(super) open spec fn observed<T,E,F>(before: Progress<E,F>, after: Progress<E,F>, events: Trace, reply: Result<T,E>) -> bool {
+        &&& after.root_words == before.root_words
         &&& after.visits() == before.visits() + events
         &&& after.fault == match reply { Ok(_) => None, Err(e) => Some(e) }
     }
@@ -220,6 +222,7 @@ proof_trait! {
         spec {
             spec fn progress(&self) -> Progress<Self::Error,Self::File>;
             spec fn file_relative() -> bool;
+            spec fn gnu() -> bool;
             spec fn source_path(frame: &F) -> Option<Seq<u8>>;
             spec fn observe(word: &Self::Word<'_>) -> Words;
             spec fn argv(frame: &F) -> Words;
@@ -237,12 +240,25 @@ proof_trait! {
 
         fn group<'a>(&mut self, frame: &'a F, index: usize) -> (r: Result<(usize, Group<'a, Self::Word<'a>>), Self::Error>) {
             requires old(self).progress().fault is None, index < Self::argv(frame).len(),
+                Self::gnu() ==> obs::original(old(self).progress().history,old(self).progress().root_words,Self::address(frame),index as int)
+                    == Some(Self::argv(frame)[index as int]),
             ensures local(old(self).progress(), final(self).progress(), Seq::empty(), r),
                 final(self).progress().history == old(self).progress().history.push(group_reply(Self::address(frame),index as int,r)),
                 r matches Ok((next, group)) ==> index < next <= Self::argv(frame).len() && next == index + group.words,
+                Self::gnu() ==> match r {
+                    Ok((_,Group { prefix, kind:Kind::Word(word), .. })) =>
+                        prefix@.len() == 0 && !obs::gnu_include(Self::argv(frame)[index as int])
+                            && Self::observe(&word) == seq![Self::argv(frame)[index as int]],
+                    Ok((_,Group { kind:Kind::Files { paths, separator }, .. })) =>
+                        obs::gnu_include(Self::argv(frame)[index as int]) && paths@ == Self::argv(frame)[index as int].skip(1)
+                            && separator is None && paths.len() > 0,
+                    Err(_) => true,
+                },
         }
         fn apply(&mut self, frame: &F, index: usize, word: Self::Word<'_>) -> (r: Result<Option<Vec<u8>>, Self::Error>) {
             requires old(self).progress().fault is None,
+                Self::gnu() ==> (obs::original(old(self).progress().history,old(self).progress().root_words,Self::address(frame),index as int)
+                    matches Some(raw) && !obs::gnu_include(raw) && Self::observe(&word) == seq![raw]),
             ensures {
                 let reply = word_reply(Self::address(frame),index as int,Self::observe(&word),r);
                 &&& observed(old(self).progress(), final(self).progress(), seq![reply.effect()->Some_0], r)
@@ -270,6 +286,7 @@ proof_trait! {
         fn base(frame: &F) -> (r: Option<&[u8]>) {
             ensures Self::base_path(frame) == match r { Some(base) => Some(base@), None => None },
                 !Self::file_relative() ==> r is None,
+                Self::gnu() ==> !Self::file_relative(),
         }
         fn replaying(&self, frame: &F) -> (r: bool) { ensures r == Self::replay_mode(frame), }
         fn load(&mut self, parent: &F, group: usize, start: usize, path: &[u8]) -> (r: Result<F, Self::Error>) {
@@ -287,7 +304,7 @@ proof_trait! {
                             Self::argv(&child), old(self).progress().bytes_left, final(self).progress().bytes_left)),
         }
         fn stage(&mut self, child: F, depth: u8) -> (r: Result<Vec<u8>, Self::Error>) {
-            requires old(self).progress().fault is None,
+            requires old(self).progress().fault is None && Self::source_path(&child) is Some,
             ensures observed(old(self).progress(), final(self).progress(), Seq::empty(), r),
                 final(self).progress().history == old(self).progress().history.push(match r {
                     Ok(path) => Reply::Stage(obs::owned_stage(Self::address(&child),depth as nat,
@@ -307,12 +324,15 @@ proof_trait! {
         }
         fn next_file(&mut self, frame: &F, group:usize, input:&[u8], separator:Option<u8>, cursor:usize) -> (r: Result<Option<super::bounds::IncludeField>,Self::Error>) {
             requires old(self).progress().fault is None, cursor <= input.len(),
+                Self::gnu() ==> (obs::original(old(self).progress().history,old(self).progress().root_words,Self::address(frame),group as int)
+                    matches Some(raw) && obs::gnu_include(raw) && raw.skip(1) == input@ && separator is None),
             ensures local(old(self).progress(), final(self).progress(), seq![model::Event::NextField(Self::address(frame),group as int,cursor as int)], r),
                 final(self).progress().history == old(self).progress().history.push(Reply::Field(
                     Self::address(frame),group as int,cursor as int,match r { Ok(f) => Ok(f), Err(_) => Err(()) })),
         }
         fn encode_file(&mut self, frame:&F, group:usize, start:usize, path:Vec<u8>, separator:Option<u8>) -> (r:Option<Vec<u8>>) {
             requires old(self).progress().fault is None,
+                Self::gnu() ==> separator is None && path.len() > 0,
             ensures local::<(),_,_>(old(self).progress(), final(self).progress(), Seq::empty(), Ok(())),
                 final(self).progress().history == old(self).progress().history.push(Reply::Encode(
                     Self::address(frame),group as int,start as int,path@,match r { Some(b) => Some(b@), None => None })),
@@ -330,6 +350,7 @@ verus! {
     // observed prefix. The budget and registrations remain monotone even if the
     // last observation returns an error.
     pub(super) open spec fn traversal_result<T,E,F:OpenFile>(before: Progress<E,F>, after: Progress<E,F>, result: Result<T,E>) -> bool {
+        &&& after.root_words == before.root_words
         &&& after.bytes_left <= before.bytes_left
         &&& before.registrations().subset_of(after.registrations())
         &&& keeps_owners(before,after)
@@ -341,14 +362,14 @@ verus! {
 
 proof_trait! {
     trait Session<F, E>: Traversal<F, Error = Failure<E>> {
-        spec {}
+        spec { spec fn certified(&self) -> bool; }
 
         fn into_argv(frame: F) -> (args: Vec<Vec<u8>>) {
             ensures crate::quoting::word_bytes(args@) == Self::argv(&frame),
         }
 
         fn into_files(self) -> (files: Owners<Arc<Self::File>>) {
-            ensures files.0@ == self.progress().owners,
+            ensures files.0@ == self.progress().owners, self.certified(),
         }
     }
 }
@@ -361,12 +382,14 @@ verus! {
         output: ReplayResult<I::File,E>) -> bool {
         let progress = after.progress();
         let argv = render::arguments(progress.history,I::address(root),I::argv(root));
+        &&& after.certified()
         &&& render::staged_since(before.progress().history,progress.history,I::encoding())
         &&& order::groups(progress.history.skip(before.progress().history.len() as int),I::address(root),I::argv(root).len(),
             depth,!I::file_relative(),I::replay_mode(root),0,if progress.fault is None { ArgEnd::At(I::argv(root).len() as int) } else { ArgEnd::Cut })
         &&& obs::keys(progress.history).no_duplicates()
         &&& obs::grows(before.progress().history,progress.history,obs::group_suffix(I::address(root),0))
         &&& traversal_result(before.progress(),progress,match progress.fault { None => Ok(()), Some(e) => Err(e) })
+        &&& (I::gnu() && progress.fault is None ==> obs::admissible(progress.history,before.progress().history.len() as int,|word:Seq<u8>| I::ordinary(word)))
         &&& (progress.fault is None ==> argv.lawful && argv.next == I::argv(root).len()
             && (I::replay_mode(root) ==> argv.changed == obs::edited(progress.history.skip(before.progress().history.len() as int))))
         &&& match progress.fault {
@@ -385,6 +408,7 @@ verus! {
         model::backed(io.progress().registrations(),io.progress().owners),
         obs::keys(io.progress().history).no_duplicates(),
         obs::fresh(io.progress().history,obs::group_suffix(I::address(&frame),0)),
+        I::gnu() ==> obs::source(io.progress().history,io.progress().root_words,I::address(&frame)) == Some(I::argv(&frame)),
     ensures exists|after:I| #[trigger] returned(&frame,depth as nat,io,after,output),
 ))]
 pub(super) fn session<F, E, I: Session<F, E>>(
@@ -409,6 +433,7 @@ pub(super) fn session<F, E, I: Session<F, E>>(
     requires old(io).progress().fault is None,
         obs::keys(old(io).progress().history).no_duplicates(),
         obs::fresh(old(io).progress().history,obs::group_suffix(I::address(old(frame)),0)),
+        I::gnu() ==> obs::source(old(io).progress().history,old(io).progress().root_words,I::address(old(frame))) == Some(I::argv(old(frame))),
     ensures {
         let at = I::address(old(frame));
         &&& traversal_result(old(io).progress(), final(io).progress(), r)
@@ -416,11 +441,13 @@ pub(super) fn session<F, E, I: Session<F, E>>(
         &&& order::groups(final(io).progress().history.skip(old(io).progress().history.len() as int),at,I::argv(old(frame)).len(),
             depth as nat,!I::file_relative(),I::replay_mode(old(frame)),0,if r is Ok { ArgEnd::At(I::argv(old(frame)).len() as int) } else { ArgEnd::Cut })
         &&& I::address(final(frame)) == at && I::input(final(frame)) == I::input(old(frame))
+        &&& I::source_path(final(frame)) == I::source_path(old(frame))
         &&& obs::keys(final(io).progress().history).no_duplicates()
         &&& obs::grows(old(io).progress().history,final(io).progress().history,obs::group_suffix(at,0))
         &&& r matches Ok(edited) ==> {
             let observed = render::arguments(final(io).progress().history,at,I::argv(old(frame)));
-            observed.lawful && observed.next == I::argv(old(frame)).len()
+            (I::gnu() ==> obs::admissible(final(io).progress().history,old(io).progress().history.len() as int,|word:Seq<u8>| I::ordinary(word)))
+                && observed.lawful && observed.next == I::argv(old(frame)).len()
                 && I::argv(final(frame)) == observed.words && edited == observed.changed && (!edited || !observed.missed)
                 && (I::replay_mode(old(frame)) ==> edited == obs::edited(final(io).progress().history.skip(old(io).progress().history.len() as int)))
         }
@@ -454,6 +481,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
             io.progress().bytes_left <= old(io).progress().bytes_left, io.progress().fault is None,
             I::address(frame) == at, at == I::address(old(frame)), I::argv(frame).len() == len, len == original.len(),
             I::input(frame) == child_input, child_input == I::input(old(frame)), index <= len,
+            I::source_path(frame) == I::source_path(old(frame)),
             I::replay_mode(frame) == I::replay_mode(old(frame)),
             I::replay_mode(frame) ==> did_edit == obs::edited(io.progress().history.skip(base)),
             obs::keys(io.progress().history).no_duplicates(),
@@ -468,6 +496,9 @@ pub(super) fn walk<F, I: Traversal<F>>(
             render::arguments(io.progress().history,at,original).words == I::argv(frame),
             render::arguments(io.progress().history,at,original).missed == invalid_rebase,
             original == I::argv(old(frame)),
+            io.progress().root_words == old(io).progress().root_words,
+            I::gnu() ==> obs::source(io.progress().history,io.progress().root_words,at) == Some(original),
+            I::gnu() ==> obs::admissible(io.progress().history,base,|word:Seq<u8>| I::ordinary(word)),
             prefix(old(io).progress().visits(), io.progress().visits()),
         decreases len-index,
     ))]
@@ -479,7 +510,9 @@ pub(super) fn walk<F, I: Traversal<F>>(
             let ghost group_key = (at,obs::Site::Group(start));
             let ghost word_key = (at,obs::Site::Word(start));
             let ghost fields = obs::field_suffix(at,start,0);
+            let ghost root_words = io.progress().root_words;
         }
+        proof! { render::unchanged_slot(prior,at,original,start); }
         let (next, replacement) = {
             let grouped = io.group(frame, index);
             proof_decl! { let ghost begun = io.progress().history; let ghost beginning = |k:obs::Key| k == group_key; }
@@ -490,6 +523,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
                 render::no_stage(prior,begun,I::encoding());
                 render::join_stages(old(io).progress().history,prior,begun,I::encoding());
                 render::append_group(prior,begun.last(),at);
+                if I::gnu() { obs::preserve_source(prior,begun,root_words,at); }
                 obs::widen(prior,begun,beginning,region);
                 obs::combine(old(io).progress().history,prior,begun,region);
                 obs::fresh_subset(prior,untouched,fields);
@@ -506,6 +540,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
             }
             let (next, Group { prefix, kind, .. }) = grouped?;
             proof_decl! { let ghost selected_group = begun.last(); let ghost later = obs::group_suffix(at,next as int); }
+            proof! { if I::gnu() { obs::join_admissible(prior,begun,base,|word:Seq<u8>| I::ordinary(word)); } }
             proof! {
                 obs::fresh_subset(prior,untouched,later);
                 obs::preserve_fresh(prior,begun,beginning,later);
@@ -543,14 +578,17 @@ pub(super) fn walk<F, I: Traversal<F>>(
                             model::keep_owners(before.registrations(),before.owners,io.progress().owners);
                         }
                     }
-                    match decision? {
+                    let replacement = match decision? {
                         Some(value) => {
                             let word = prefixed(prefix, value);
                             io.validate(frame, &word)?;
+                            proof! { assert(I::gnu() ==> word@ == value@); }
                             Some((word, true))
                         }
                         None => None,
-                    }
+                    };
+                    proof! { if I::gnu() { obs::join_admissible(begun,io.progress().history,base,|word:Seq<u8>| I::ordinary(word)); } }
+                    replacement
                 }
                 Kind::Files { paths, separator } => {
                     let selection = paths::walk(io, frame, index, paths, separator, depth);
@@ -576,6 +614,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
                         assert(old(io).progress().registrations().subset_of(io.progress().registrations()));
                     }
                     let (selection, missed_here) = selection?;
+                    proof! { if I::gnu() { obs::join_admissible(begun,io.progress().history,base,|word:Seq<u8>| I::ordinary(word)); } }
                     invalid_rebase |= missed_here;
                     let edited = matches!(selection, paths::PathEdit::Stage(_));
                     match selection {
@@ -588,6 +627,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
             };
             (next, replacement)
         };
+        proof! { if I::gnu() { obs::preserve_source(prior,io.progress().history,root_words,at); } }
         index = next;
         if let Some((word, edited)) = replacement {
             io.replace(frame, index - 1, word);

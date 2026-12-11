@@ -116,6 +116,94 @@ pub(super) open spec fn keys(log:History) -> Seq<Key> {
     log.map_values(|r:Reply| r.key())
 }
 
+// The argv at an occurrence comes from the caller or that occurrence's read.
+pub(super) open spec fn source(log:History,root:Words,at:Address) -> Option<Words> {
+    if at.len() == 0 { Some(root) } else {
+        match child_input(log,at) { Some(read) => Some(read.prepared), None => None }
+    }
+}
+
+pub(super) open spec fn original(log:History,root:Words,at:Address,index:int) -> Option<Seq<u8>> {
+    match source(log,root,at) {
+        Some(words) if 0 <= index < words.len() => Some(words[index]),
+        _ => None,
+    }
+}
+
+pub(super) proof fn preserve_source(before:History,after:History,root:Words,at:Address)
+    requires super::replay::prefix(before,after), source(before,root,at) is Some,
+    ensures source(after,root,at) == source(before,root,at),
+{
+    if at.len() > 0 { lookup_prefix(before,after,(at,Site::Read)); }
+}
+
+pub(super) open spec fn gnu_include(word:Seq<u8>) -> bool { word.len() > 1 && word[0] == b'@' }
+
+pub(super) open spec fn gnu_reply(log:History,root:Words,reply:Reply) -> bool {
+    match reply {
+        Reply::Group(at,i,Some((next,prefix,shape))) =>
+            original(log,root,at,i) matches Some(raw) && next == i+1 &&
+            if gnu_include(raw) { prefix == seq![b'@'] && shape == Shape::Fields(raw.skip(1),None) }
+            else { prefix.len() == 0 && shape is Word },
+        Reply::Word(at,i,word) => original(log,root,at,i) matches Some(raw) && !gnu_include(raw) && word.word == seq![raw],
+        Reply::Field(at,i,cursor,Ok(answer)) =>
+            original(log,root,at,i) matches Some(raw) && gnu_include(raw) && {
+                let len = raw.len()-1;
+                match answer {
+                    Some(field) => 0 <= cursor < len && field.span.start == cursor && field.span.end == len
+                        && field.next == len && field.decoded is None,
+                    None => cursor == len,
+                }
+            },
+        Reply::Read(_,_,Some(read)) => crate::quoting::tujob_gnu::decoded(read.contents,read.decoded) && read.decoded == read.prepared,
+        Reply::Encode(_,_,_,path,answer) => answer == Some(path),
+        _ => true,
+    }
+}
+
+pub(super) open spec fn gnu_profile(log:History,root:Words) -> bool {
+    forall|i:int| 0 <= i < log.len() ==> gnu_reply(log,root,#[trigger] log[i])
+}
+
+pub(super) proof fn checked_append(log:History,root:Words,reply:Reply)
+    requires gnu_profile(log,root), gnu_reply(log.push(reply),root,reply),
+    ensures gnu_profile(log.push(reply),root),
+{
+    let updated = log.push(reply);
+    assert(super::replay::prefix(log,updated));
+    assert forall|i:int| 0 <= i < updated.len() implies gnu_reply(updated,root,#[trigger] updated[i]) by {
+        if i < log.len() {
+            assert(updated[i] == log[i]);
+            assert(gnu_reply(log,root,log[i]));
+            match log[i] {
+                Reply::Group(at,_,Some(_)) | Reply::Word(at,_,_) | Reply::Field(at,_,_,Ok(_)) =>
+                    preserve_source(log,updated,root,at),
+                _ => (),
+            }
+        }
+    }
+}
+
+pub(super) open spec fn admitted_word(reply:Reply,ordinary:spec_fn(Seq<u8>)->bool) -> bool {
+    match reply {
+        Reply::Word(_,_,word) => word.replacement matches Some(value) ==> !value.contains(0) && ordinary(value),
+        _ => true,
+    }
+}
+
+pub(super) open spec fn admissible(log:History,base:int,ordinary:spec_fn(Seq<u8>)->bool) -> bool {
+    forall|i:int| 0 <= i && base <= i < log.len() ==> admitted_word(#[trigger] log[i],ordinary)
+}
+
+pub(super) proof fn join_admissible(before:History,after:History,base:int,ordinary:spec_fn(Seq<u8>)->bool)
+    requires super::replay::prefix(before,after), admissible(before,base,ordinary), admissible(after,before.len() as int,ordinary),
+    ensures admissible(after,base,ordinary),
+{
+    assert forall|i:int| 0 <= i && base <= i < after.len() implies admitted_word(#[trigger] after[i],ordinary) by {
+        if i < before.len() { assert(before[i] == after[i]); }
+    }
+}
+
 pub(super) open spec fn lookup(log:History, key:Key) -> Option<Reply> {
     match keys(log).index_of_first(key) { Some(i) => Some(log[i]), None => None }
 }
