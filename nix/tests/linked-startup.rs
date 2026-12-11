@@ -177,6 +177,16 @@ impl Code<'_, '_> {
         u32::from_le_bytes(self.at(ip, 4).try_into().unwrap())
     }
 
+    fn a64_words(&self, ip: u64, words: &[u32]) {
+        for (i, &word) in words.iter().enumerate() {
+            assert_eq!(
+                self.a64(ip + 4 * i as u64),
+                word,
+                "instruction at {ip:#x}+{i}*4"
+            );
+        }
+    }
+
     fn a64_branch(&self, ip: u64, opcode: u32, target: u64) {
         let inst = self.a64(ip);
         assert_eq!(inst & 0xfc000000, opcode);
@@ -200,11 +210,156 @@ impl Code<'_, '_> {
         word(mapped(self.file, self.bytes, address, 8, elf::PF_R))
     }
 
-    fn rip(&self, ip: u64, opcode: &[u8], target: u64) {
+    fn rip_operand(&self, ip: u64, opcode: &[u8], suffix: &[u8]) -> u64 {
         assert_eq!(self.at(ip, opcode.len()), opcode);
-        let next = ip + opcode.len() as u64 + 4;
-        let delta = i32::from_le_bytes(self.at(next - 4, 4).try_into().unwrap());
-        assert_eq!(next.checked_add_signed(i64::from(delta)).unwrap(), target);
+        let displacement = ip + opcode.len() as u64;
+        let delta = i32::from_le_bytes(self.at(displacement, 4).try_into().unwrap());
+        let end_of_displacement = displacement + 4;
+        if !suffix.is_empty() {
+            assert_eq!(self.at(end_of_displacement, suffix.len()), suffix);
+        }
+        (end_of_displacement + suffix.len() as u64)
+            .checked_add_signed(i64::from(delta))
+            .unwrap()
+    }
+
+    fn rip(&self, ip: u64, opcode: &[u8], target: u64) {
+        assert_eq!(self.rip_operand(ip, opcode, &[]), target);
+    }
+
+    fn private_flag(&self, address: u64, name: &str, array: std::ops::Range<u64>) {
+        let flag = self.file.symbol_by_name(name).unwrap();
+        assert_eq!(flag.kind(), SymbolKind::Data);
+        assert_eq!(flag.address(), address);
+        assert_eq!(flag.size(), 1);
+        assert!(!array.contains(&address));
+        assert!(self.file.elf_program_headers().iter().any(|p| {
+            p.p_type(LE) == elf::PT_LOAD
+                && p.p_flags(LE).contains(elf::PF_W)
+                && !p.p_flags(LE).contains(elf::PF_X)
+                && address
+                    .checked_sub(p.p_vaddr(LE))
+                    .is_some_and(|offset| offset < p.p_memsz(LE))
+        }));
+    }
+
+    // The reads use the initialized musl auxv pointer or its secure byte.
+    // The only non-stack write is to this thread's errno on a missing key.
+    fn a64_auxv(&self, aux: u64) {
+        self.a64_words(aux, &[0xf1005c1f, 0x54000120]);
+        let libc = symbol(self.file, "__libc");
+        let page = self.a64_page(aux + 8, 1);
+        let load = self.a64(aux + 12);
+        assert_eq!(load & 0xffc003ff, 0xf9400022);
+        assert_eq!(page + 8 * u64::from((load >> 10) & 0xfff), libc + 8);
+        self.a64_words(
+            aux + 16,
+            &[
+                0xf9400041, 0xb40001e1, 0xeb00003f, 0x540000c0, 0x91004042, 0x17fffffb,
+            ],
+        );
+        let page = self.a64_page(aux + 40, 0);
+        let load = self.a64(aux + 44);
+        assert_eq!(load & 0xffc003ff, 0x39400001);
+        assert_eq!(page + u64::from((load >> 10) & 0xfff), libc + 2);
+        self.a64_words(
+            aux + 48,
+            &[
+                0x14000002, 0xf9400441, 0xaa0103e0, 0xd2800001, 0xd2800002, 0xd2800010, 0xd2800011,
+                0xd65f03c0, 0xa9be7bfd, 0x910003fd, 0xf9000fe1,
+            ],
+        );
+        let errno = symbol(self.file, "__errno_location");
+        self.a64_branch(aux + 92, 0x94000000, errno);
+        self.a64_words(
+            aux + 96,
+            &[
+                0x52800042, 0xb9000002, 0xd2800001, 0xaa0103e0, 0xa8c27bfd, 0xd2800001, 0xd2800002,
+                0xd2800010, 0xd2800011, 0xd65f03c0,
+            ],
+        );
+        self.a64_words(
+            errno,
+            &[
+                0xa9bf7bfd, 0xd53bd040, 0x910003fd, 0xd1029000, 0xa8c17bfd, 0xd65f03c0,
+            ],
+        );
+    }
+
+    fn a64_predecessors(&self, first: u64, end: u64, predecessors: &[u64]) {
+        let lse = symbol(self.file, "init_have_lse_atomics");
+        let unwind = symbol(self.file, "__do_init");
+        assert_eq!(predecessors, [lse, unwind]);
+        self.a64_words(
+            symbol(self.file, "_init"),
+            &[0xa9bf7bfd, 0x910003fd, 0xa8c17bfd, 0xd65f03c0],
+        );
+
+        self.a64_words(lse, &[0xf81f0ffe, 0xd2800200]); // __getauxval(AT_HWCAP)
+        let aux = symbol(self.file, "__getauxval");
+        self.a64_branch(lse + 8, 0x94000000, aux);
+        self.a64_auxv(aux);
+        self.a64_words(lse + 12, &[0xd3482000]); // extract HWCAP_ATOMICS
+        let page = self.a64_page(lse + 16, 1);
+        assert_eq!(self.a64(lse + 20), 0xf84107fe); // restore LR
+        let store = self.a64(lse + 24);
+        assert_eq!(store & 0xffc003ff, 0x39000020);
+        self.private_flag(
+            page + u64::from((store >> 10) & 0xfff),
+            "__aarch64_have_lse_atomics",
+            first..end,
+        );
+        assert_eq!(self.a64(lse + 28), 0xd65f03c0);
+
+        assert_eq!(self.a64(unwind), 0xa9bf7bfd);
+        let page = self.a64_page(unwind + 4, 1);
+        assert_eq!(self.a64(unwind + 8), 0x910003fd);
+        let read = self.a64(unwind + 12);
+        assert_eq!(read & 0xffc003ff, 0x39400020);
+        assert_eq!(self.a64(unwind + 16), 0x37000180); // already initialized, return
+        assert_eq!(
+            self.a64_got(unwind + 20, 0),
+            0,
+            "unexpected unwind registration target"
+        );
+        assert_eq!(self.a64(unwind + 28), 0x52800022);
+        let store = self.a64(unwind + 32);
+        assert_eq!(store & 0xffc003ff, 0x39000022);
+        assert_eq!((read >> 10) & 0xfff, (store >> 10) & 0xfff);
+        self.private_flag(
+            page + u64::from((store >> 10) & 0xfff),
+            "__initialized.2",
+            first..end,
+        );
+        assert_eq!(self.a64(unwind + 36), 0xb40000e0); // null target, return
+        self.a64_words(unwind + 64, &[0xa8c17bfd, 0xd65f03c0]);
+    }
+
+    fn x86_predecessors(
+        &self,
+        first: u64,
+        end: u64,
+        predecessors: &[u64],
+        relative: &BTreeMap<u64, u64>,
+    ) {
+        let unwind = symbol(self.file, "__do_init");
+        assert_eq!(predecessors, [unwind]);
+        assert_eq!(self.at(symbol(self.file, "_init"), 3), [0x50, 0x58, 0xc3]);
+        let flag = self.rip_operand(unwind, &[0x80, 0x3d], &[0]);
+        assert_eq!(self.at(unwind + 7, 2), [0x75, 0x27]); // already initialized, return
+        let weak = self.rip_operand(unwind + 9, &[0x48, 0x83, 0x3d], &[0]);
+        assert_eq!(weak % 8, 0);
+        assert!(!relative.contains_key(&weak));
+        assert_eq!(
+            word(mapped(self.file, self.bytes, weak, 8, elf::PF_R)),
+            0,
+            "unexpected unwind registration target"
+        );
+        assert_eq!(self.rip_operand(unwind + 17, &[0xc6, 0x05], &[1]), flag);
+        self.private_flag(flag, "__initialized.2", first..end);
+        assert!(!(weak..weak + 8).contains(&flag));
+        assert_eq!(self.at(unwind + 24, 2), [0x74, 0x16]); // null target, return
+        assert_eq!(self.at(unwind + 48, 1), [0xc3]);
     }
 
     fn aarch64(&self, first: u64, end: u64) {
@@ -235,10 +390,10 @@ impl Code<'_, '_> {
         self.a64_branch(init + 12, 0x94000000, symbol(self.file, "_init"));
         assert_eq!(self.a64_got(init + 16, 19), first);
         assert_eq!(self.a64_got(init + 24, 20), end);
-        let loop_code = [0x14000003, 0xf8408660, 0xd63f0000, 0xeb13029f, 0x54ffffa8];
-        for (i, inst) in loop_code.into_iter().enumerate() {
-            assert_eq!(self.a64(init + 32 + 4 * i as u64), inst);
-        }
+        self.a64_words(
+            init + 32,
+            &[0x14000003, 0xf8408660, 0xd63f0000, 0xeb13029f, 0x54ffffa8],
+        );
     }
 
     fn x86_64(&self, first: u64, end: u64) {
@@ -372,6 +527,7 @@ fn main() {
     assert_eq!(capture.kind(), SymbolKind::Text);
 
     assert_eq!(words.len() % 8, 0);
+    let mut predecessors = Vec::new();
     for (i, bytes) in words.chunks_exact(8).enumerate() {
         let address = first + 8 * i as u64;
         let target = if relative.is_empty() {
@@ -385,6 +541,14 @@ fn main() {
             address == slot.address(),
             "retained slot has wrong capture binding at {address:#x}"
         );
+        if address < slot.address() {
+            predecessors.push(target);
+        }
+    }
+    match header.e_machine(LE) {
+        elf::EM_AARCH64 => code.a64_predecessors(first, end, &predecessors),
+        elf::EM_X86_64 => code.x86_predecessors(first, end, &predecessors, &relative),
+        _ => unreachable!(),
     }
     println!(
         "linked startup: initializer slot {} of {} targets save_invocation",

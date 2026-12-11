@@ -10,7 +10,11 @@ runCommand "rust-linux-exec-tail" { } ''
   1c0f874f1835e5befa6e8bdd65450903f475248b525d3b7b5e1ce861311a21d0  sys/process/unix/unix.rs
   44b7650a8fba666cd49bcf6af7e34c28a53bb0a49c2c6730f9516989db703bbd  sys/process/unix/common.rs
   da58be83d8e01123bcac5016a9764db12f578d02ce6c49879cc148ab1216ef7a  sys/process/unix/common/cstring_array.rs
+  7f3844cdb47f284e399161b65d05ae314a6764a566e9ef46733762704418ae69  sys/process/env.rs
   60b9f8098002b5388531f67e305637ce22b05b8b7e9388c2a93ddca542645f3b  process.rs
+  9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
+  beea876a1583b502268458d5ed9f967d6380f38845c4b316f38cbd07c53bfe0d  sys/fs/mod.rs
+  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
   bdb7c2b35e531e63075cf71948872388a90589aa3b40fbe2788a13c0e5c8d9d1  os/unix/process.rs
   6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
   ff3d8dab421d35123cce1a8fc54e579ed9f5a13b55f34c39d92be9371394e426  rt.rs
@@ -42,11 +46,25 @@ runCommand "rust-linux-exec-tail" { } ''
   block '165,189p' | sed \
     -e '/let program_kind =/d; /program_kind,/d' \
     -e 's/args.push(program.clone());/args.push(copy_word(\&program));/' \
-    -e 's/env: Default::default(),/env_unchanged: true,/' \
+    -e 's/env: Default::default(),/env_clear: false, env_modified: false,/' \
     -e '/cfg(target_os = "linux")/d; /create_pidfd: false/d' > "$out/command_new.rs"
   block '193,195p' > "$out/command_arg0.rs"
   block '199,200p' > "$out/command_arg.rs"
   block '323p' > "$out/register.rs"
+  block '362,372p' > "$out/setup_io.rs"
+  block '343,344p' | sed 's/self.env.capture_if_changed()/self.capture_if_changed()/; s/maybe_env.map(|env| construct_envp(env, \&mut self.saw_nul))/maybe_env/' > "$out/capture_env.rs"
+  reader=sys/process/env.rs
+  block '42p' | sed 's/self.clear/self.env_clear/; s/self.vars.is_empty()/!self.env_modified/' > "$out/env_unchanged.rs"
+  block '46p' | sed 's/Some(self.capture())/Some(())/' > "$out/env_capture.rs"
+  # The only File effect in this source fragment requires an explicit or
+  # redirected standard stream. In the inherited branch, no pipe is opened.
+  reader=sys/process/unix/common.rs
+  block '405p' | sed 's/Stdio::Inherit => //; s/)),/))/' > "$out/inherited_stdio.rs"
+  reader=sys/process/unix/unix.rs
+  block '230,236p' | sed \
+    -e 's/if self.saw_nul()/if self.saw_nul/' \
+    -e 's/return io::const_error!.*;/return Err(());/' \
+    -e 's/match self.setup_io(default, true) {/let (ours, theirs) = self.setup_io(default, true)?; Ok((envp, ours, theirs))/' > "$out/exec_setup.rs"
   # These public method calls select the extracted native implementation.
   grep -Fxq '        Command { inner: imp::Command::new(program.as_ref()) }' process.rs
   grep -Fxq '        self.inner.arg(arg.as_ref());' process.rs
@@ -85,6 +103,22 @@ runCommand "rust-linux-exec-tail" { } ''
     echo '}'
   } > "$out/caller_hook.rs"
 
+  # Interpret readlink's raw output pointer as the bytes initialized in the
+  # supplied capacity. PathBuf and OsString preserve their Unix byte view.
+  grep -Fxq '    fs::read_link("/proc/self/exe")' "$reader"
+  sed -n 's/    fs::read_link(\("\/proc\/self\/exe"\))/b\1/p' "$reader" > "$out/self_exe.rs"
+  grep -Fxq '    fs_imp::read_link(path.as_ref())' fs.rs
+  grep -Fxq '    with_native_path(path, &imp::readlink)' sys/fs/mod.rs
+  reader=sys/fs/unix.rs
+  sed -n '1910s/let mut buf = Vec::with_capacity(256);/io.capacity(256)/p' "$reader" > "$out/link_capacity.rs"
+  block '1913,1918p' | sed \
+    -e '/let buf_read =/d' \
+    -e 's/cvt(unsafe { libc::readlink(p, buf.as_mut_ptr() as \*mut _, buf.capacity()) })? as usize;/io.read_link(p, capacity)/' \
+    -e '/unsafe {$/,+2d' > "$out/link_read.rs"
+  sed -n '1920s/.*if \(buf_read != buf.capacity()\) {.*/\1/p' "$reader" | sed 's/buf.capacity()/capacity/' > "$out/link_complete.rs"
+  block '1921,1923p' | sed '/buf.shrink_to_fit()/d; s/Ok(PathBuf::from(OsString::from_vec(buf)))/Ok(buf)/' > "$out/link_return.rs"
+  sed -n '1929s/buf.reserve(1);/io.grow(capacity, 1)/p' "$reader" > "$out/link_grow.rs"
+
   # Replace the C-string pointer and Unix OsString by their byte views.
   reader=sys/args/unix.rs
   {
@@ -113,7 +147,10 @@ runCommand "rust-linux-exec-tail" { } ''
     echo 'unreachable!()'
     echo '}'
   } > "$out/musl.rs"
-  for fragment in reset callback exec musl args array_new array_write array_push command_new command_arg0 command_arg register build_command append_word caller_hook; do
+  for fragment in reset callback exec musl args array_new array_write array_push command_new command_arg0 command_arg register build_command append_word caller_hook setup_io capture_env env_unchanged env_capture inherited_stdio exec_setup; do
+    test -s "$out/$fragment.rs"
+  done
+  for fragment in link_capacity link_read link_complete link_return link_grow; do
     test -s "$out/$fragment.rs"
   done
 ''

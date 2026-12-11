@@ -1,12 +1,17 @@
 //! Refine a regular response file's observations at the pinned std/Linux boundary.
 
 use crate::read_budget::{ReadSource, ReadState};
-use crate::response_take::{Buffer, Reader, collected, read_to_end_capped, terminal_read_error};
+use crate::response_take::{
+    Buffer, Cursor, Reader, Transfer, collected, read_to_end_capped, terminal_read_error,
+};
+use crate::transfers::{READ_LIMIT, libc::EINTR};
 use vstd::prelude::*;
 
 verus! {
+broadcast use vstd::seq_lib::group_seq_properties;
 
 mod libc {
+    pub(super) use crate::transfers::libc::EINTR;
     pub const SEEK_SET: i32 = 0;
     pub const SEEK_CUR: i32 = 1;
     pub const SEEK_END: i32 = 2;
@@ -33,45 +38,119 @@ struct Call<E> { fd: i32, offset: i64, whence: i32, reply: Result<i64, E> }
 struct SeekScope<E> {
     fd: i32,
     calls: Seq<Call<E>>,
-    errno_reads: nat,
 }
 
-trait Kernel: Reader<Scope = SeekScope<<Self as Reader>::Error>> {
+struct ReadCall<E> {
+    fd: i32,
+    available: usize,
+    count: usize,
+    reply: Result<Seq<u8>, E>,
+}
+
+impl<E> ReadCall<E> {
+    spec fn transfer(self) -> Transfer<E> {
+        Transfer {
+            requested: self.available,
+            bytes: match self.reply { Ok(bytes) => bytes, Err(_) => Seq::empty() },
+            reply: match self.reply { Ok(_) => Ok(()), Err(error) => Err(error) },
+        }
+    }
+
+    spec fn returned(self, raw: i64) -> bool {
+        match self.reply {
+            Ok(bytes) => bytes.len() == raw && bytes.len() <= self.count,
+            Err(_) => raw == -1,
+        }
+    }
+}
+
+trait Kernel {
+    type Error;
     type Storage: Buffer<Self::Error>;
 
+    spec fn scope(&self) -> SeekScope<Self::Error>;
+    spec fn read_calls(&self) -> Seq<ReadCall<Self::Error>>;
+    spec fn errno_reads(&self) -> nat;
+    spec fn pending_errno(&self) -> Option<Self::Error>;
+    spec fn raw_errno(e: Self::Error) -> Option<i32>;
+    spec fn interrupted_kind(e: Self::Error) -> bool;
+
     fn descriptor(&self) -> (fd: i32) ensures fd == self.scope().fd;
+    fn error_code(e: &Self::Error) -> (code: Option<i32>) ensures code == Self::raw_errno(*e);
+    fn other_interrupted(e: &Self::Error) -> (r: bool) ensures r == Self::interrupted_kind(*e);
 
     fn lseek64(&mut self, fd: i32, offset: i64, whence: i32) -> (raw: i64)
         requires fd == old(self).scope().fd,
         ensures
-            final(self).scope().fd == fd, final(self).scope().errno_reads == old(self).scope().errno_reads,
+            final(self).scope().fd == fd, final(self).errno_reads() == old(self).errno_reads(),
+            final(self).read_calls() == old(self).read_calls(),
             final(self).scope().calls == old(self).scope().calls.push(Call {
                 fd, offset, whence, reply: final(self).scope().calls.last().reply,
             }),
             match final(self).scope().calls.last().reply {
                 Ok(at) => raw == at && at >= 0 && (whence == 0 && offset == 0 ==> at == 0),
-                Err(_) => raw == -1,
+                Err(e) => raw == -1 && final(self).pending_errno() == Some(e),
             };
 
+    // A syscall can fill only the requested part of the initialized slice.
+    fn read_slice(&mut self, fd: i32, buf: &mut [u8], available: usize, count: usize) -> (raw: i64)
+        requires fd == old(self).scope().fd, count <= available <= old(buf).len(),
+        ensures
+            final(self).scope() == old(self).scope(),
+            final(self).errno_reads() == old(self).errno_reads(),
+            final(buf).len() == old(buf).len(),
+            final(self).read_calls() == old(self).read_calls().push(ReadCall {
+                fd, available, count, reply: final(self).read_calls().last().reply,
+            }),
+            final(self).read_calls().last().returned(raw),
+            match final(self).read_calls().last().reply {
+                Ok(bytes) => final(buf)@.take(raw as int) == bytes,
+                Err(e) => final(self).pending_errno() == Some(e) && Self::raw_errno(e) is Some,
+            };
+
+    // The physical write is into the unfilled extent. Its return makes those
+    // bytes available to advance the cursor, which still has its old extent.
+    fn read_cursor(&mut self, fd: i32, cursor: &Cursor, count: usize) -> (raw: i64)
+        requires fd == old(self).scope().fd, cursor.valid(), count <= cursor.available,
+        ensures
+            final(self).scope() == old(self).scope(),
+            final(self).errno_reads() == old(self).errno_reads(),
+            final(self).read_calls() == old(self).read_calls().push(ReadCall {
+                fd, available: cursor.available, count, reply: final(self).read_calls().last().reply,
+            }),
+            final(self).read_calls().last().returned(raw),
+            final(self).read_calls().last().reply matches Err(e) ==>
+                final(self).pending_errno() == Some(e) && Self::raw_errno(e) is Some;
+
     fn last_os_error(&mut self) -> (e: Self::Error)
-        requires old(self).scope().calls.len() > 0, old(self).scope().calls.last().reply is Err,
-        ensures final(self).scope().fd == old(self).scope().fd, final(self).scope().calls == old(self).scope().calls,
-            final(self).scope().errno_reads == old(self).scope().errno_reads + 1,
-            old(self).scope().calls.last().reply == Err(e);
+        requires old(self).pending_errno() is Some,
+        ensures final(self).scope() == old(self).scope(),
+            final(self).read_calls() == old(self).read_calls(),
+            final(self).errno_reads() == old(self).errno_reads() + 1,
+            old(self).pending_errno() == Some(e);
+}
 
+spec fn projection<E>(calls: Seq<ReadCall<E>>) -> Seq<Transfer<E>> {
+    calls.map_values(|call: ReadCall<E>| call.transfer())
+}
 
+proof fn projected_push<E>(before: Seq<ReadCall<E>>, call: ReadCall<E>)
+    ensures projection(before.push(call)) == projection(before).push(call.transfer()),
+{
+    assert(projection(before.push(call)) =~= projection(before).push(call.transfer()));
 }
 
 spec fn sought<K: Kernel>(before: &K, after: &K, pos: SeekFrom, r: Result<u64, K::Error>) -> bool {
     let reply = after.scope().calls.last().reply;
     &&& after.scope().fd == before.scope().fd
+    &&& after.read_calls() == before.read_calls()
     &&& after.scope().calls == before.scope().calls.push(Call {
         fd: before.scope().fd, offset: pos.offset(), whence: pos.whence(), reply,
     })
     &&& match reply {
-        Ok(at) => at >= 0 && r == Ok(at as u64) && after.scope().errno_reads == before.scope().errno_reads
+        Ok(at) => at >= 0 && r == Ok(at as u64) && after.errno_reads() == before.errno_reads()
             && (pos == SeekFrom::Start(0) ==> at == 0),
-        Err(e) => r == Err(e) && after.scope().errno_reads == before.scope().errno_reads + 1,
+        Err(e) => r == Err(e) && after.errno_reads() == before.errno_reads() + 1,
     }
 }
 
@@ -117,9 +196,9 @@ impl<K: Kernel> File<K> {
     fn capped(&mut self, limit: u64) -> (r: Result<Vec<u8>, K::Error>)
         ensures final(self).inner.scope().fd == old(self).inner.scope().fd,
             final(self).inner.scope().calls == old(self).inner.scope().calls,
-            terminal_read_error(old(self).inner.reads().len(), &final(self).inner) matches Some(e) ==> r == Err(e),
+            terminal_read_error(old(self).reads().len(), final(self)) matches Some(e) ==> r == Err(e),
             r matches Ok(bytes) ==> bytes@.len() <= limit &&
-                collected(final(self).inner.reads()) == collected(old(self).inner.reads()) + bytes@,
+                collected(final(self).reads()) == collected(old(self).reads()) + bytes@,
     {
         include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/response_read_capped.rs"))
     }
@@ -129,6 +208,38 @@ impl<K: Kernel> File<K> {
             match r { Ok(()) => Ok(0), Err(e) => Err(e) }),
     {
         include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/seek_rewind.rs"))
+    }
+}
+
+impl<K: Kernel> Reader for File<K> {
+    type Scope = SeekScope<K::Error>;
+    type Error = K::Error;
+
+    closed spec fn scope(&self) -> Self::Scope { self.inner.scope() }
+    closed spec fn reads(&self) -> Seq<Transfer<Self::Error>> { projection(self.inner.read_calls()) }
+    closed spec fn retryable(error: Self::Error) -> bool {
+        match K::raw_errno(error) { Some(errno) => errno == EINTR, None => K::interrupted_kind(error) }
+    }
+
+    fn interrupted(error: &Self::Error) -> bool {
+        match K::error_code(error) {
+            Some(errno) => include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/interrupted.rs")),
+            None => K::other_interrupted(error),
+        }
+    }
+
+    fn read(&mut self, buf: &mut [u8], max: usize) -> Result<usize, K::Error> {
+        let fd = self.inner.descriptor();
+        let ghost history = self.inner.read_calls();
+        let kernel = &mut self.inner;
+        include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/response_read.rs"))
+    }
+
+    fn read_buf(&mut self, cursor: &mut Cursor) -> Result<(), K::Error> {
+        let fd = self.inner.descriptor();
+        let ghost history = self.inner.read_calls();
+        let kernel = &mut self.inner;
+        include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/response_read_buf.rs"))
     }
 }
 

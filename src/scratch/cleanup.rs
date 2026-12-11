@@ -62,6 +62,7 @@ proof_trait! {
     trait Cleanup {
         spec {
             spec fn identity(&self) -> FileIdentity;
+            spec fn description(&self) -> int;
             spec fn observation(&self) -> Observation<Self::Error>;
             // An independent, exclusive lock excludes a still-live inherited lease.
             spec fn locked(&self) -> bool;
@@ -70,18 +71,18 @@ proof_trait! {
 
         fn try_lock(&mut self) -> (r: Result<bool,Self::Error>) {
             requires old(self).observation() is Ready, !old(self).locked(),
-            ensures final(self).identity() == old(self).identity(),
+            ensures final(self).description() == old(self).description(), final(self).identity() == old(self).identity(),
                 final(self).observation() == Observation::Lock(r), final(self).locked() == (r == Ok(true)),
         }
         fn opened_identity(&mut self) -> (r: Result<FileIdentity,Self::Error>) {
             requires old(self).observation() == Observation::Lock(Ok(true)), old(self).locked(),
-            ensures final(self).identity() == old(self).identity(),
+            ensures final(self).description() == old(self).description(), final(self).identity() == old(self).identity(),
                 final(self).locked(), final(self).observation() == Observation::Open(r),
                 r is Ok ==> r == Ok(final(self).identity()),
         }
         fn path_identity(&mut self) -> (r: Result<Option<FileIdentity>,Self::Error>) {
             requires old(self).observation() == Observation::Open(Ok(old(self).identity())), old(self).locked(),
-            ensures final(self).identity() == old(self).identity(), final(self).locked(),
+            ensures final(self).description() == old(self).description(), final(self).identity() == old(self).identity(), final(self).locked(),
                 final(self).observation() matches Observation::Path(answer,tree) && answer == r &&
                     (r == Ok(Some(final(self).identity())) ==> tree is Some),
         }
@@ -89,7 +90,7 @@ proof_trait! {
         fn remove(&mut self) -> (r: Result<(),Self::Error>) {
             requires old(self).locked(),
                 old(self).observation() matches Observation::Path(Ok(Some(id)),Some(_)) && id == old(self).identity(),
-            ensures final(self).identity() == old(self).identity(), final(self).locked(),
+            ensures final(self).description() == old(self).description(), final(self).identity() == old(self).identity(), final(self).locked(),
                 final(self).observation() matches Observation::Remove(target,reply,before,after) &&
                     target == old(self).identity() && reply == r && before == old(self).observation()->Path_1->Some_0 &&
                     pruned(before,after,r),
@@ -99,9 +100,13 @@ proof_trait! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).observation() is Ready, !old(io).locked(),
-    ensures final(io).identity() == old(io).identity(), released(*final(io),r),
+        handoff.phase() == LeasePhase::Released(old(io).identity(),Ok(())),
+    ensures final(io).description() == old(io).description(), final(io).identity() == old(io).identity(), released(*final(io),r),
 ))]
-fn cleanup<C: Cleanup>(io: &mut C) -> ScratchRelease<C::Error> {
+fn cleanup<R: Reopen>(
+    io: &mut R::Directory,
+    #[cfg(verus_keep_ghost)] handoff: &R,
+) -> ScratchRelease<<R::Directory as Cleanup>::Error> {
     match io.try_lock() {
         Err(e) => return ScratchRelease::Unexamined(e),
         Ok(false) => return ScratchRelease::InUse,
@@ -133,31 +138,39 @@ proof_trait! {
     trait Reopen {
         spec {
             spec fn identity(lease: Self::Lease) -> FileIdentity;
+            spec fn description(lease:Self::Lease) -> int;
+            spec fn owns(&self, lease:Self::Lease) -> bool;
             spec fn phase(&self) -> LeasePhase<<Self::Directory as Cleanup>::Error>;
         }
         type Lease;
         type Directory: Cleanup;
 
         fn independent(&mut self, lease: &Self::Lease) -> (r: Result<Self::Directory,<Self::Directory as Cleanup>::Error>) {
-            requires old(self).phase() is Held,
-            ensures final(self).phase() == LeasePhase::Reopened(Self::identity(*lease),match r {Ok(_) => Ok(()), Err(e) => Err(e)}),
-                r matches Ok(d) ==> d.identity() == Self::identity(*lease) && d.observation() is Ready && !d.locked(),
+            requires old(self).phase() is Held, old(self).owns(*lease),
+            ensures final(self).owns(*lease), final(self).phase() == LeasePhase::Reopened(Self::identity(*lease),match r {Ok(_) => Ok(()), Err(e) => Err(e)}),
+                r matches Ok(d) ==> d.description() != Self::description(*lease) && d.identity() == Self::identity(*lease) && d.observation() is Ready && !d.locked(),
         }
         fn relinquish(&mut self, lease: Self::Lease) -> (r: ()) {
-            requires old(self).phase() matches LeasePhase::Reopened(id, _) && id == Self::identity(lease),
-            ensures final(self).phase() == LeasePhase::Released(Self::identity(lease),old(self).phase()->Reopened_1),
+            requires old(self).owns(lease), old(self).phase() matches LeasePhase::Reopened(id, _) && id == Self::identity(lease),
+            ensures !final(self).owns(lease), final(self).phase() == LeasePhase::Released(Self::identity(lease),old(self).phase()->Reopened_1),
+        }
+    }
+}
+
+verus! {
+    pub(super) open spec fn consumed<R:Reopen>(state:R, lease:R::Lease, r:ScratchRelease<<R::Directory as Cleanup>::Error>) -> bool {
+        !state.owns(lease) && match state.phase() {
+            LeasePhase::Released(id,Err(e)) => id == R::identity(lease) && r == ScratchRelease::Unexamined(e),
+            LeasePhase::Released(id,Ok(())) => id == R::identity(lease) &&
+                exists|d:R::Directory| d.description() != R::description(lease) && d.identity() == id && #[trigger] released(d,r),
+            _ => false,
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).phase() is Held,
-    ensures match final(io).phase() {
-        LeasePhase::Released(id,Err(e)) => id == R::identity(lease) && r == ScratchRelease::Unexamined(e),
-        LeasePhase::Released(id,Ok(())) => id == R::identity(lease) &&
-            exists|d:R::Directory| d.identity() == id && #[trigger] released(d,r),
-        _ => false,
-    },
+    requires old(io).phase() is Held, old(io).owns(lease),
+    ensures consumed(*final(io),lease,r),
 ))]
 pub(super) fn release<R: Reopen>(
     io: &mut R,
@@ -166,7 +179,26 @@ pub(super) fn release<R: Reopen>(
     let independent = io.independent(&lease);
     io.relinquish(lease);
     match independent {
-        Ok(mut directory) => cleanup(&mut directory),
+        Ok(mut directory) => cleanup::<R>(
+            &mut directory,
+            #[cfg(verus_keep_ghost)]
+            io,
+        ),
         Err(e) => ScratchRelease::Unexamined(e),
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires *old(slot) matches Some(lease) ==> old(io).phase() is Held && old(io).owns(lease),
+    ensures *final(slot) is None, match *old(slot) {
+        Some(lease) => r matches Some(report) && consumed(*final(io),lease,report),
+        None => r is None && *final(io) == *old(io),
+    },
+))]
+pub(super) fn release_owned<R: Reopen>(
+    io: &mut R,
+    slot: &mut Option<R::Lease>,
+) -> Option<ScratchRelease<<R::Directory as Cleanup>::Error>> {
+    let lease = slot.take()?;
+    Some(release(io, lease))
 }

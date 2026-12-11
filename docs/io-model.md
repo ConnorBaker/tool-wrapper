@@ -242,8 +242,13 @@ first directory mutation.
 [Marker protocol](../src/scratch/prepare.rs) [Cleanup](../src/scratch/cleanup.rs)
 
 Acquisition checks the marker name before anchoring the path. A failure returns
-the attempted path with a reason. Applications can match
-`InvalidMarkerName`, `UnsafeDirectory`, `InvalidMarker` or `UnmarkedContents`.
+the attempted path with a reason. `InvalidDirectoryPath` means the input
+has no final ordinary name after removing trailing separators. It reports
+without resolving a path, acquiring a lock or changing a directory. The
+earlier components still use Linux resolution, including earlier symlinks.
+The lease retains the resulting absolute entry spelling. Applications can
+also match `InvalidMarkerName`, `UnsafeDirectory`, `InvalidMarker` or
+`UnmarkedContents`.
 An operating-system error retains its original value and errno in `Io` and
 in the error's source chain. An error while clearing a valid marked directory
 can follow earlier successful removals. [Acquisition](../src/scratch/acquire.rs) [Public errors](../src/scratch.rs)
@@ -443,6 +448,24 @@ returns an error. The hook makes one flag-setting attempt per selected slot.
 [Capture and bit encoding](../src/process/caller.rs)
 [Native hook](../src/process/invocation.rs)
 
+The source-linked adapter checks the queried slot and command, the null
+input and initialized handler returned by the SIGPIPE query, and the
+slot and flag passed to restoration. The Linux model permits stale
+thread-local errno after success. Only failure gives the adapter
+permission to read errno, and a reported failure keeps that value.
+The saved state comes from the same atomic byte that pre-main capture
+stores. This uses the shim's single initializer before the consuming
+load and Rust's relaxed atomic semantics for that ordering.
+[Native adapter proof](../proof/native_invocation.rs) · [Source bindings](../nix/native-invocation.nix)
+
+The shim reads the original kernel executable pathname through
+`/proc/self/exe`. A lookup fills at most the allocated capacity with a prefix
+of the target bytes. A full reply requires a second lookup of the same link
+with strictly greater capacity. The first shorter reply is the whole target.
+An error ends the sequence with its errno. Progress assumes stable target
+bytes, returning lookups, and each required buffer allocation succeeding.
+[Resolution proof](../proof/startup_path.rs) · [Linux readlink](https://man7.org/linux/man-pages/man2/readlink.2.html)
+
 The packaged image enters the checked musl `_start`. On aarch64 it uses
 fixed linked coordinates. On x86-64 the static PIE first applies its
 relative relocations at the Linux load bias and forwards the original
@@ -467,13 +490,27 @@ on compiler conformance for source-to-machine translations outside the
 checked instruction fragments, including reading the auxiliary vector
 and dynamic tags, and semantic preservation when the startup runtime
 initializes TLS and stack protection. The load bias keeps each image
-address representable. Preceding initializers leave the array live and
-unchanged while startup returns to the caller of each initializer.
+address representable.
+
+From libc setup returning to entry into the capture, the legacy and
+array initializers preserve the three standard slots, the SIGPIPE
+disposition and the remaining initializer table. The linked-image check
+fixes the exact list of preceding targets. On both architectures `_init`
+only uses the stack and `__do_init` tests or sets a private byte. The
+unwind registration branch is unreachable because the checked optional
+target is zero and no PIE relocation writes that word. On aarch64,
+`init_have_lse_atomics` reads `AT_HWCAP` from musl's auxiliary vector and
+writes the private LSE flag. The checked lookup can write TLS `errno`
+when a key is absent. These instruction paths contain no Linux calls.
+They rely on valid separate stack and TLS storage, a valid terminated
+auxiliary vector, and prior libc setup preserving the initializer and
+optional-target words. Later constructors still require the array to
+remain live and unchanged for the trace through Rust dispatch.
 
 With equal real and effective user and group IDs and zero `AT_SECURE`,
-the capture sees inherited standard slots and SIGPIPE when libc and the
-preceding initializers preserve them. Other startup profiles can repair
-standard slots before capture. The Linux fixture checks all sixteen
+the capture sees inherited standard slots and SIGPIPE when libc setup
+preserves those observations. Other startup profiles can repair standard
+slots before capture. The Linux fixture checks all sixteen
 combinations of these inherited slots and SIGPIPE for ordinary startup.
 [Static startup proof](../proof/musl_startup.rs) · [Pinned source](../nix/musl-startup.nix) · [Linked-image check](../nix/tests/linked-startup.rs) · [Native startup fixture](../nix/tests/startup_hooks.py) · [Linux auxiliary values](https://man7.org/linux/man-pages/man3/getauxval.3.html)
 
@@ -682,16 +719,19 @@ The admission preserves the handle's identity separately from its numeric
 PID, which may be reused after a consuming wait. The native refinement
 depends on Rust's `Child` owning the returned handle and the pinned
 `rustix::process::Pid::from_child` obtaining its positive representable PID
-from `Child::id`. Cleanup uses that same handle's methods. Verus checks that
-the launch driver retains the original admission through release.
+from `Child::id`. Ordinary polling and cleanup use that positive PID and
+interpret the same raw wait word. Verus checks that the launch driver
+retains the original admission through release.
 [Session contracts](../src/process/supervision.rs) · [Linux wait](https://man7.org/linux/man-pages/man2/waitpid.2.html)
 
 On a fatal error it preserves the original error. An initial
-`ECHILD` ends cleanup immediately. Otherwise `try_wait` can reap a terminal
-child or confirm that the child remains outstanding. Only the latter result
-permits a direct `SIGKILL`. Cleanup waits after success or `ESRCH`. Any
-other kill error ends the attempt without a blocking wait. A failed probe
-also ends cleanup. A failed cleanup call can leave the child alive or
+`ECHILD` ends cleanup immediately. Otherwise a nonblocking raw wait can
+reap a terminal child, fail, or observe an outstanding child. Linux can
+report a traced stop even without `WUNTRACED`. A traced stop leaves the
+child outstanding and permits direct `SIGKILL`. The final blocking wait
+after a successful kill request or `ESRCH` retries `EINTR` and skips
+nonterminal observations. It returns the complete terminal word or the
+returning error. A failed cleanup call can leave the child alive or
 unreaped. Cleanup runs before the parent restores its signal state.
 [Cleanup driver](../src/process/reap.rs)
 [Signal setup](../src/process/signals.rs)

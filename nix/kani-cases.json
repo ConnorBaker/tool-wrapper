@@ -32,6 +32,9 @@
     "failed ELF header reservation", "failed reservation at a large file offset",
     "failed reservation with a large byte count"
   ],
+  "files::native_direct::native_direct_lookup_preserves_entry_or_errno": ["only ENOENT means direct path absent"],
+  "files::native_direct::native_direct_open_checks_the_new_descriptor": ["interrupted open retries and checks retained descriptor", "no-follow open preserves ELOOP", "failed descriptor stat releases the new slot"],
+  "files::native_direct::native_direct_unlink_uses_path_while_file_is_borrowed": ["unlink race is retained as ENOENT"],
   "files::response_owners::public_rewrite_owners_both": ["both callback owners reach PreparedArgs"],
   "files::response_owners::public_rewrite_owners_break": ["break releases a previously accepted owner"],
   "files::response_owners::public_rewrite_owners_callback_error": ["callback error releases a previously accepted owner"],
@@ -58,6 +61,9 @@
   "native_positioned_io_matches_linux_abi": [
     "write signed offset with errno", "short interior read", "failed read", "empty write succeeds"
   ],
+  "output::native_publication::native_destination_checks_exact_directory_name_and_nofollow": ["symlink entry stays nonregular", "absent destination preserves ENOENT", "other lookup error stays a failure"],
+  "output::native_publication::native_rename_checks_source_directory_and_exclusivity": ["replacement uses renameat", "exclusive collision preserves EEXIST", "unavailable renameat2 preserves ENOSYS"],
+  "output::native_publication::native_sync_passes_the_exact_descriptor_and_errno": ["sync error preserves EIO"],
   "physical_member_end_matches_widened_layout": [],
   "pinned_inline_name_borrows_the_first_delimited_prefix": [
     "empty inline name", "full sixteen-byte inline name", "slash preserves an embedded space",

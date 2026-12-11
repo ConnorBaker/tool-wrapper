@@ -309,14 +309,20 @@ proof_trait! {
         }
         fn label(&mut self, name: &[u8]) -> (r: ()) {
             ensures final(self).events() == old(self).events(), final(self).diagnostic_name() == name@,
+                final(self).empty_inputs() == old(self).empty_inputs(),
         }
         fn startup_failed(&mut self, error: Option<Self::Error>) -> (r: ()) {
             ensures final(self).events() == old(self).events(), final(self).startup_error() == Some(error),
+                final(self).empty_inputs() == old(self).empty_inputs(),
         }
     }
 }
 
 verus! {
+    pub(super) open spec fn vendor_path(directory: Seq<u8>, name: Seq<u8>) -> Seq<u8> {
+        prefix(directory).push(b'.') + name + (b"-wrapped")@
+    }
+
     // Interpreted before exec, including on runs where exec never returns.
     pub(super) open spec fn standalone_image<S: Standalone>(io: &S, path: S::Path, name: Seq<u8>, image: S::Command) -> bool
         where S::Command: Image<Inputs = S::Inputs>
@@ -325,26 +331,41 @@ verus! {
         let zero = if original.len() == 0 { name } else { original[0]@ };
         let tail = if original.len() == 0 { Seq::<Vec<u8>>::empty() } else { original.skip(1) };
         &&& path.name() == Some(name)
-        &&& image.program() == prefix(path.base()).push(b'.') + name + (b"-wrapped")@
+        &&& image.program() == vendor_path(path.base(),name)
         &&& image.settings() == settings(zero,io.caller(),io.empty_inputs(),tail.map_values(|w:Vec<u8>| w@))
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(image =>
+pub(super) struct StandalonePlan {
+    pub vendor: Vec<u8>,
+    pub argv0: Vec<u8>,
+    pub arguments: Vec<Vec<u8>>,
+    pub caller: CallerState,
+}
+
+verus! {
+    pub(super) open spec fn plan_for<S: Standalone>(io: &S, path: S::Path, name: Seq<u8>, plan: StandalonePlan) -> bool {
+        let original = io.original();
+        &&& path.name() == Some(name)
+        &&& plan.vendor@ == vendor_path(path.base(),name)
+        &&& plan.caller == io.caller()
+        &&& if original.len() == 0 { plan.argv0@ == name && plan.arguments.len() == 0 }
+            else { plan.argv0@ == original[0]@ && plan.arguments@ == original.skip(1) }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(plan =>
     requires old(io).events().len() == 0,
     ensures final(io).events().len() == 0, match old(io).executable() {
-        Err(error) => image is None && final(io).startup_error() == Some(Some(error)),
+        Err(error) => plan is None && final(io).startup_error() == Some(Some(error)),
         Ok(path) => match path.name() {
-            None => image is None && final(io).startup_error() == Some(None),
+            None => plan is None && final(io).startup_error() == Some(None),
             Some(name) => final(io).diagnostic_name() == name &&
-                (image matches Some(tried) && standalone_image(old(io), path, name, tried)),
+                (plan matches Some(chosen) && plan_for(old(io),path,name,chosen)),
         },
-    },
+    }, final(io).empty_inputs() == old(io).empty_inputs(),
 ))]
-fn prepare_standalone<S: Standalone>(io: &mut S) -> Option<S::Command>
-where
-    S::Command: Image<Inputs = S::Inputs>,
-{
+pub(super) fn prepare_standalone<S: Standalone>(io: &mut S) -> Option<StandalonePlan> {
     let (argv0, args) = capture(io.arguments());
     let path = match io.installed_executable() {
         Ok(path) => path,
@@ -358,7 +379,6 @@ where
         return None;
     };
     let state = io.caller_state();
-    let inputs = io.unprepared();
     io.label(names.name);
     proof! {
         if old(io).original().len() > 0 {
@@ -366,13 +386,12 @@ where
             assert(argv0 matches Some(w) && w == old(io).original()[0]);
         }
     }
-    Some(command_slice(
-        &names.vendor,
-        &names.argv0,
-        state,
-        &inputs,
-        &args,
-    ))
+    Some(StandalonePlan {
+        vendor: names.vendor,
+        argv0: names.argv0,
+        arguments: args,
+        caller: state,
+    })
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(status =>
@@ -392,7 +411,16 @@ where
     S::Command: Image<Inputs = S::Inputs>,
 {
     match prepare_standalone(io) {
-        Some(image) => entry::overlay(io, image) as u8,
+        Some(plan) => {
+            let image = command_slice(
+                &plan.vendor,
+                &plan.argv0,
+                plan.caller,
+                &io.unprepared(),
+                &plan.arguments,
+            );
+            entry::overlay(io, image) as u8
+        }
         None => 1,
     }
 }

@@ -4,8 +4,7 @@ use vstd::prelude::*;
 
 use crate::caller::{self, CallerState};
 use crate::command_runtime::{self, caller_hooks, nul_free};
-use crate::command_words::{self, Image, Location, Setting, Standalone};
-use crate::entry::Executable;
+use crate::command_words::{self, Location, Standalone};
 use crate::inheritance::{DescriptorTable, after_exec, after_flags};
 
 #[verus_spec(copy => ensures copy@ == bytes@,)]
@@ -161,6 +160,7 @@ fn execute_packaged<I: Runtime>(
     environment: &[Vec<u8>],
 ) -> Result<(), I::Error> {
     let command = command_runtime::prepare(program, first, state, tail);
+    command.verify_inherited_setup();
     let words = command_runtime::argv_words(
         &command,
         verus_exec_expr!(Ghost(first@)),
@@ -172,50 +172,68 @@ fn execute_packaged<I: Runtime>(
 }
 
 verus! {
-    // Unix Command creates a C-string vector, replaces its initial word with
-    // arg0, and appends each later argument. Its other settings add no words.
-    spec fn command_arguments<F>(settings: Seq<Setting<F>>, argv: Seq<Vec<u8>>) -> bool {
-        &&& argv.len() > 0 && settings.len() == argv.len() + 2
-        &&& settings[0] == Setting::Arg0(argv[0]@)
-        &&& forall|i: int| 1 <= i < argv.len() ==> settings[i + 2] == Setting::Arg(#[trigger] argv[i]@)
+    spec fn invoked_words(original: Seq<Vec<u8>>, name: Seq<u8>) -> Seq<Seq<u8>> {
+        if original.len() > 0 { original.map_values(|w: Vec<u8>| w@) } else { seq![name] }
     }
 
-    // The only successful overlay observation comes from the prepared image.
-    // This composes the pre-overlay preparation law with the exec-tail proof.
-    proof fn transfer_uses_invocation<S: Standalone, E>(
-        startup: &S, path: S::Path, name: Seq<u8>, command: S::Command,
-        argv: Seq<Vec<u8>>, environment: Seq<Vec<u8>>, log: Seq<Attempt<E>>, hooks: Seq<CallerState>,
-    )
-        where S::Command: Image<Inputs = S::Inputs>
-        requires
-            command_words::standalone_image(startup,path,name,command),
-            command_arguments(command.settings(),argv),
-            path.base().len() > 0 && path.base()[0] == b'/',
-            exec_prefix(log,hooks,command.program(),argv,environment,Ok(())),
-        ensures
-            log.last() == Attempt::Transfer(command.program(), argv, environment, Ok(())),
-            command.program().len() > 0 && command.program()[0] == b'/',
-            startup.original().len() > 0 ==> argv.map_values(|w: Vec<u8>| w@) == startup.original().map_values(|w: Vec<u8>| w@),
-            startup.original().len() == 0 ==> argv.map_values(|w: Vec<u8>| w@) == seq![name],
-    {
-        let original = startup.original();
-        let zero = if original.len() == 0 { name } else { original[0]@ };
-        let tail = if original.len() == 0 { Seq::<Vec<u8>>::empty() } else { original.skip(1) };
-        let words = tail.map_values(|w: Vec<u8>| w@);
-        let settings = command_words::settings(zero,startup.caller(),startup.empty_inputs(),words);
-        assert(settings[0] == Setting::Arg0(zero));
-        assert(settings.len() == tail.len() + 3);
-        assert(argv[0]@ == zero);
-        assert forall|i: int| 1 <= i < argv.len() implies argv[i]@ == original[i]@ by {
-            assert(settings[i + 2] == Setting::Arg(words[i - 1]));
-        }
-        if original.len() == 0 {
-            assert(argv.map_values(|w: Vec<u8>| w@) =~= seq![name]);
-        } else {
-            assert(argv.map_values(|w: Vec<u8>| w@) =~= original.map_values(|w: Vec<u8>| w@));
-        }
+    // These properties are supplied by kernel C strings and the resolved
+    // installed path. They exclude a NUL that would prevent a native exec.
+    spec fn viable<L: Location>(path: L, name: Seq<u8>) -> bool {
+        let program = command_words::vendor_path(path.base(),name);
+        &&& program.len() > 0 && program[0] == b'/'
+        &&& nul_free(program) && nul_free(name)
     }
+}
 
+#[verus_spec(result =>
+    requires old(startup).events().len() == 0, old(io).log().len() == 0,
+        old(io).hooks() == caller_hooks(old(startup).caller()),
+        old(startup).executable() matches Ok(path) && path.name() matches Some(name) ==> viable(path,name),
+        forall|i: int| 0 <= i < old(startup).original().len() ==> nul_free((#[trigger] old(startup).original()[i])@),
+    ensures match old(startup).executable() {
+        Err(error) => result is None && final(io).log().len() == 0 && final(startup).startup_error() == Some(Some(error)),
+        Ok(path) => match path.name() {
+            None => result is None && final(io).log().len() == 0 && final(startup).startup_error() == Some(None),
+            Some(name) => result matches Some(reply) && final(startup).diagnostic_name() == name &&
+                exists|argv: Seq<Vec<u8>>| #[trigger] exec_prefix(
+                    final(io).log(), caller_hooks(old(startup).caller()),
+                    command_words::vendor_path(path.base(),name), argv, environment@, reply,
+                ) && argv.map_values(|w: Vec<u8>| w@) == invoked_words(old(startup).original(),name),
+        },
+    },
+)]
+fn execute_prepared_invocation<S: Standalone, I: Runtime>(
+    startup: &mut S,
+    io: &mut I,
+    environment: &[Vec<u8>],
+) -> Option<Result<(), I::Error>> {
+    let plan = command_words::prepare_standalone(startup)?;
+    proof_decl! {
+        let ghost original = old(startup).original();
+        let ghost name = old(startup).executable()->Ok_0.name()->Some_0;
+    }
+    proof! {
+        assert(plan.vendor@.contains(b'/')) by { assert(plan.vendor@[0] == b'/'); }
+        assert forall|i: int| 0 <= i < plan.arguments.len() implies
+            nul_free((#[trigger] plan.arguments@[i])@) by {
+            assert(plan.arguments@[i] == original[i + 1]);
+        }
+        if original.len() > 0 {
+            assert(nul_free(original[0]@));
+        }
+        assert(seq![plan.argv0@] + plan.arguments@.map_values(|w:Vec<u8>| w@) =~= invoked_words(original,name));
+    }
+    Some(execute_packaged(
+        io,
+        &plan.vendor,
+        &plan.argv0,
+        plan.caller,
+        &plan.arguments,
+        environment,
+    ))
+}
+
+verus! {
     spec fn missing(state: CallerState, slot: u32) -> bool {
         slot < 3 && state.closed_stdio@[slot as int]
     }

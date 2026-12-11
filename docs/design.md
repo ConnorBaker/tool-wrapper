@@ -58,6 +58,21 @@ both cases. Command preparation for this shim inherits the original
 environment and all three standard streams. It supplies no separate working
 directory, credentials or process group.
 
+The packaged shim uses the byte value of `/proc/self/exe` to locate its
+vendor. A full lookup buffer may contain a truncated name. The shim
+continues with a larger buffer and uses the first complete value. An error
+on any lookup is the startup error and prevents exec. This law assumes the
+entry is stable during resolution. Each returning successful lookup supplies
+the prefix that fit in its buffer.
+
+A scratch lease names a directory entry. Trailing separators on that entry
+are redundant and are removed before anchoring. The last component must be
+an ordinary name. Empty paths, the root spelling, `.` and `..` as the final
+component are rejected before any lookup, lock or directory change. Keep
+earlier components in order so the filesystem resolves them relative to the
+caller's current directory and any links it encounters. Acquisition compares
+the locked directory with the anchored entry. Release uses that same entry.
+
 On reaching Rust's exec tail, a failed signal reset or hook supplies the
 first error and admits no later hook or image transfer. Completed hook
 effects remain observable if the overlay fails. A returning kernel error
@@ -229,6 +244,10 @@ Keeping the descriptor live pins the inode until the cleanup attempt returns.
 The editor's error remains primary. A failed close reports its original error
 and ends the operation at close, because the wrapper has released its handle.
 Cleanup still requires a stable pathname between lookup and unlink.
+A pathname containing a NUL byte is rejected during pathname conversion with
+`EINVAL`. A direct lookup reports ordinary absence only after `ENOENT`.
+The opened descriptor supplies its own metadata before any editor runs.
+
 Staged publication authorizes rename
 with a successful edit and sync on the opened file, a recheck of its pathname,
 and approval of the destination in the directory used for rename. The final
@@ -331,10 +350,12 @@ A shared-group continue must also see a nonterminal poll after receipt.
 An error during supervision retains its original cause. Given that cause,
 the latest cleanup observation determines both what can happen next and
 what the caller learns. A successful command or a primary `ECHILD` issues
-no cleanup operations. A probe either recovers status, fails, or admits
-termination. Termination success or `ESRCH` admits a final wait. Every
-other termination error ends cleanup. The final wait reports its status
-or error and closes the wrapper's access to the child. The current
+no cleanup operations. A probe either consumes a terminal word, fails, or
+admits termination. A traced stop remains an outstanding child.
+Termination success or `ESRCH` admits a final wait. Every other
+termination error ends cleanup. The final wait skips nonterminal
+observations and reports the terminal word or error. Either report closes
+the wrapper's access to the child. The current
 observation establishes which earlier steps admitted it and determines the
 reported outcome.
 [Cleanup](../src/process/reap.rs) · [Linux PID and group assumptions](./io-model.md#process-effects)

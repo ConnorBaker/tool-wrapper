@@ -35,7 +35,7 @@ runCommand "rust-response-stream" { } ''
       -e '/unfilled_before_advance\[limit\.\.\].write_filled(0);/d' \
       -e 's/unsafe { buf.set_init() }/buf.set_init()/' \
       -e '/^[[:space:]]*unsafe {$/d' \
-      -e 's/buf.advance(filled);/buf.advance(filled, \&sliced_buf);/' \
+      -e 's/buf.advance(filled);/buf.advance(filled, verus_exec_expr!(Ghost(sliced_buf.bytes@)));/' \
       -e '/buf.advance(filled/ { n; d; }' \
       -e 's/buf.reborrow()/buf/'
     echo '}'

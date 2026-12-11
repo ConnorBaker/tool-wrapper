@@ -8,6 +8,8 @@ runCommand "rust-unix-exact-read" { } ''
   9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
   61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
   ec6ce2e6327e05c7d9f202ad5a333cabec2d7b3afc37611ecdb988869d0955a0  ../../core/src/io/seek.rs
+  32d505184d6d5bb1475d327c10dbda2d810c0aba626c3edf9110d2783a290206  ../../core/src/io/borrowed_buf.rs
+  f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  ../../core/src/io/error.rs
   6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
   7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  sys/fd/unix.rs
   e0c798ff16cf1770ef3266d28440d93dd65402b3afe1df4e184f15af17fb1e3e  ../../alloc/src/vec/mod.rs
@@ -52,6 +54,54 @@ runCommand "rust-unix-exact-read" { } ''
   positioned '194,199p' 201 pread
   positioned '425,430p' 431 pwrite
 
+  # Project the shared cursor's initialized-prefix advance. The focus of
+  # the memory contract is the exact unfilled extent passed to libc.
+  sed -n '267p' ../../core/src/io/borrowed_buf.rs | grep -Fq 'get_unchecked_mut(self.buf.filled..)'
+  { echo '{'; sed -n '304p' ../../core/src/io/borrowed_buf.rs | sed 's/self.buf.filled/self.used/'; echo '}'; } \
+    > "$out/cursor_advance.rs"
+  sed -n '487p' ../../core/src/io/error.rs | grep -Fq 'ErrorData::Os(code) => is_interrupted(code)'
+
+  # The two stack/borrowed paths follow File, &File, Unix File, then FileDesc.
+  sed -n '1490p' fs.rs | grep -Fxq '        (&*self).read(buf)'
+  sed -n '1496p' fs.rs | grep -Fxq '        (&*self).read_buf(cursor)'
+  sed -n '1330p' fs.rs | grep -Fxq '        self.inner.read(buf)'
+  sed -n '1351p' fs.rs | grep -Fxq '        self.inner.read_buf(cursor)'
+  sed -n '1470p' sys/fs/unix.rs | grep -Fxq '        self.0.read(buf)'
+  sed -n '1487p' sys/fs/unix.rs | grep -Fxq '        self.0.read_buf(cursor)'
+  {
+    echo 'verus_exec_expr!({'
+    sed -n '143s/.*cmp::min(buf.len(), \(.*\)),/let count = std::cmp::min(max, \1);/p' sys/fd/unix.rs
+    echo 'assert(count == if max <= READ_LIMIT { max } else { READ_LIMIT });'
+    sed -n '140,144p' sys/fd/unix.rs | sed \
+      -e '1s/^ *libc::read(/let raw = kernel.read_slice(/' \
+      -e 's/self.as_raw_fd()/fd/' -e 's/buf.as_mut_ptr() as \*mut libc::c_void/buf, max/' \
+      -e 's/cmp::min(buf.len(), READ_LIMIT)/count/' -e '$s/)/);/'
+    echo 'proof { projected_push(history, kernel.read_calls().last()); }'
+    echo 'let ret = include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/cvt.rs"))?;'
+    sed -n '146p' sys/fd/unix.rs
+    echo '})'
+  } > "$out/response_read.rs"
+  {
+    echo 'verus_exec_expr!({'
+    echo 'let available = cursor.capacity(); let ghost prior = cursor.bytes@;'
+    sed -n '210s/.*cmp::min(cursor.capacity(), \(.*\)),/let count = std::cmp::min(available, \1);/p' sys/fd/unix.rs
+    echo 'assert(count == if available <= READ_LIMIT { available } else { READ_LIMIT });'
+    sed -n '207,211p' sys/fd/unix.rs | sed \
+      -e '1s/^ *libc::read(/let raw = kernel.read_cursor(/' \
+      -e 's/self.as_raw_fd()/fd/' -e 's/cursor.as_mut().as_mut_ptr().cast::<libc::c_void>()/cursor/' \
+      -e 's/cmp::min(cursor.capacity(), READ_LIMIT)/count/' -e '$s/)/);/'
+    echo 'proof {
+      projected_push(history, kernel.read_calls().last());
+      assert(cursor.bytes@.skip(cursor.used as int) =~= Seq::<u8>::empty());
+    }'
+    echo 'let ret = include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/cvt.rs"))?;'
+    sed -n '216p' sys/fd/unix.rs | sed \
+      's/ret as usize/ret as usize, Ghost(kernel.read_calls().last().reply->Ok_0)/'
+    echo 'proof { assert(cursor.bytes@.skip(prior.len() as int) =~= kernel.read_calls().last().reply->Ok_0); }'
+    sed -n '218p' sys/fd/unix.rs
+    echo '})'
+  } > "$out/response_read_buf.rs"
+
   # Retain the offset, whence, conversion and result branches. Bind the
   # indirections for &File, the Unix File, and errno to proof receivers.
   sed -n '1529p' fs.rs | sed 's/(\&\*self)\.seek/self.borrowed_seek/' > "$out/file_seek.rs"
@@ -78,7 +128,7 @@ runCommand "rust-unix-exact-read" { } ''
     echo '{'
     sed -n '13,15p' read_source | sed \
       -e 's/Vec::new()/K::Storage::fresh()/' \
-      -e 's/self\.take(limit)\.read_to_end(\&mut bytes)/read_to_end_capped(\&mut self.inner, limit, \&mut bytes)/' \
+      -e 's/self\.take(limit)\.read_to_end(\&mut bytes)/read_to_end_capped(self, limit, \&mut bytes)/' \
       -e 's/Ok(bytes)/Ok(bytes.into_vec())/'
     echo '}'
   } > "$out/response_read_capped.rs"

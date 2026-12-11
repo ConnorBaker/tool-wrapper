@@ -222,7 +222,7 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
     }
 
     fn stat(&mut self, file: &File) -> io::Result<Entry> {
-        Ok(Entry::from(&file.metadata()?))
+        Entry::from_file(file)
     }
 
     fn edit(&mut self, file: &File, size: u64, edit: Editor) -> io::Result<io::Result<()>> {
@@ -234,7 +234,7 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
     }
 
     fn lookup(&mut self, path: &PathBuf) -> Lookup<Entry, io::Error> {
-        lookup(path.symlink_metadata().map(|stat| Entry::from(&stat)))
+        lookup(Entry::at(path))
     }
 
     fn parent(&mut self, directory: &[u8]) -> io::Result<File> {
@@ -267,3 +267,7 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+#[path = "../proof/native_publication.rs"]
+mod native_publication;

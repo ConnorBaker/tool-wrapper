@@ -23,12 +23,62 @@ verus! {
         &&& prepare::history(p.initial, p.listing.contents, p.listing.removals, id, name)
         &&& p.result is Ok ==> p.listing.marker == prepare::Marker::Valid && p.listing.contents.dom().is_empty()
     }
+
+    pub(super) open spec fn cuts(path: Seq<u8>, start: int, end: int) -> bool {
+        &&& 0 <= start <= end <= path.len()
+        &&& (end == 0 || path[end - 1] != b'/')
+        &&& (start == 0 || path[start - 1] == b'/')
+        &&& forall|i: int| end <= i < path.len() ==> #[trigger] path[i] == b'/'
+        &&& forall|i: int| start <= i < end ==> #[trigger] path[i] != b'/'
+    }
+
+    proof fn unique(path: Seq<u8>, start: int, end: int, other_start: int, other_end: int)
+        requires cuts(path,start,end), cuts(path,other_start,other_end),
+        ensures (start,end) == (other_start,other_end),
+    {
+        if end > other_end { assert(path[end-1] == b'/'); }
+        if other_end > end { assert(path[other_end-1] == b'/'); }
+        if start > other_start { assert(path[start-1] != b'/'); }
+        if other_start > start { assert(path[other_start-1] != b'/'); }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures match result {
+    Some(bytes) => exists|start: int, end: int| #[trigger] cuts(path@,start,end)
+        && bytes@ == path@.take(end) && prepare::component(path@.subrange(start,end)),
+    None => forall|start: int, end: int| #[trigger] cuts(path@,start,end) ==>
+        !prepare::component(path@.subrange(start,end)),
+},))]
+pub(super) fn directory_entry(path: &[u8]) -> Option<&[u8]> {
+    let mut end = path.len();
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant end <= path.len(),
+        forall|i: int| end <= i < path.len() ==> #[trigger] path@[i] == b'/', decreases end,))]
+    while end > 0 && path[end - 1] == b'/' {
+        end -= 1;
+    }
+    let mut start = end;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant start <= end <= path.len(),
+        forall|i: int| start <= i < end ==> #[trigger] path@[i] != b'/', decreases start,))]
+    while start > 0 && path[start - 1] != b'/' {
+        start -= 1;
+    }
+    let named = prepare::marker_component(&path[start..end]);
+    proof! {
+        assert(cuts(path@, start as int, end as int));
+        if !named {
+            assert forall|s: int, e: int| #[trigger] cuts(path@,s,e) implies
+                !prepare::component(path@.subrange(s,e)) by {
+                unique(path@, start as int, end as int, s, e);
+            }
+        }
+    }
+    if named { Some(&path[..end]) } else { None }
 }
 
 proof_trait! {
     trait Acquire: Sized {
         spec {
-            spec fn anchor_reply(&self) -> Result<(),Self::Error>;
+            spec fn anchor_reply(&self) -> Result<(),ScratchFailure<Self::Error>>;
             spec fn anchored(&self) -> bool;
             spec fn observed(&self, handle: Self::Handle) -> Directory;
             spec fn locked(&self) -> Option<Self::Handle>;
@@ -41,9 +91,9 @@ proof_trait! {
         type Error;
         type Listing: Entries<Error = Self::Error>;
 
-        fn anchor(&mut self) -> (r: Result<(),Self::Error>) {
+        fn anchor(&mut self) -> (r: Result<(),ScratchFailure<Self::Error>>) {
             ensures r == old(self).anchor_reply(), r is Ok ==> final(self).anchored(),
-                r is Err ==> *final(self) == *old(self),
+                r matches Err(e) ==> *final(self) == *old(self) && (e is InvalidDirectoryPath || e is Io),
         }
 
         fn open(&mut self) -> (result: Result<Option<Self::Handle>, Self::Error>) {
@@ -90,7 +140,9 @@ proof_trait! {
         (result == Err(ScratchFailure::InvalidMarkerName)) == !prepare::component(marker@),
         !prepare::component(marker@) ==> *final(io) == *old(io),
         old(io).anchor_reply() matches Err(e) ==> prepare::component(marker@) ==>
-            result == Err(ScratchFailure::Io(e)) && *final(io) == *old(io) && final(receipt)@ is None,
+            result == Err(e) && *final(io) == *old(io) && final(receipt)@ is None,
+        result == Err(ScratchFailure::InvalidDirectoryPath) ==>
+            old(io).anchor_reply() == Err(ScratchFailure::InvalidDirectoryPath) && final(receipt)@ is None,
         result == Err(ScratchFailure::UnsafeDirectory) ==> exists|h:A::Handle| {
             let d = #[trigger] final(io).observed(h);
             d.uid != owner || d.mode & 0o777 != 0o700

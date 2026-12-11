@@ -21,12 +21,16 @@ pub struct CallerState {
     pub sigpipe_ignored: bool,
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(state =>
-    ensures state.closed_stdio@[0] == (bits & 1 != 0),
-        state.closed_stdio@[1] == (bits & 2 != 0),
-        state.closed_stdio@[2] == (bits & 4 != 0),
-        state.sigpipe_ignored == (bits & 8 != 0),
-))]
+verus! {
+    pub(super) open spec fn decodes(bits:u8, state:CallerState) -> bool {
+        &&& state.closed_stdio@[0] == (bits & 1 != 0)
+        &&& state.closed_stdio@[1] == (bits & 2 != 0)
+        &&& state.closed_stdio@[2] == (bits & 4 != 0)
+        &&& state.sigpipe_ignored == (bits & 8 != 0)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(state => ensures decodes(bits,state),))]
 pub(super) fn unpack(bits: u8) -> CallerState {
     CallerState {
         closed_stdio: [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0],
@@ -35,10 +39,7 @@ pub(super) fn unpack(bits: u8) -> CallerState {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(bits =>
-    ensures bits < 16, bits & 1 != 0 <==> state.closed_stdio@[0],
-        bits & 2 != 0 <==> state.closed_stdio@[1],
-        bits & 4 != 0 <==> state.closed_stdio@[2],
-        bits & 8 != 0 <==> state.sigpipe_ignored,
+    ensures bits < 16, decodes(bits,state),
 ))]
 pub(super) fn pack(state: CallerState) -> u8 {
     let [a, b, c] = state.closed_stdio;
@@ -115,26 +116,30 @@ verus! {
 proof_trait! {
     trait Capture {
         spec {
+            spec fn observed(&self) -> (DescriptorTable,usize);
             spec fn reads(&self) -> Seq<(Probe,Reading)>;
             spec fn stored(&self) -> Option<u8>;
             // Finite consecutive interruptions on each query.
             spec fn interruptions(&self) -> nat;
         }
         fn query(&mut self, probe:Probe) -> (r: Reading) {
-            requires old(self).stored() is None,
-            ensures final(self).reads() == old(self).reads().push((probe,r)), final(self).stored() is None,
+            requires old(self).stored() is None, probe matches Probe::Flags(fd) ==> 0 <= fd < 3,
+            ensures final(self).observed() == old(self).observed(),
+                final(self).reads() == old(self).reads().push((probe,r)), final(self).stored() is None,
                 r.result < 0 && r.errno == INTERRUPTED ==> final(self).interruptions() < old(self).interruptions(),
         }
         fn save(&mut self, bits:u8) -> (_r: ()) {
             requires old(self).stored() is None,
-            ensures final(self).reads() == old(self).reads(), final(self).stored() == Some(bits),
+            ensures final(self).observed() == old(self).observed(),
+                final(self).reads() == old(self).reads(), final(self).stored() == Some(bits),
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(
     requires old(io).reads().len() == 0, old(io).stored() is None,
-    ensures final(io).stored() matches Some(bits) && captured(final(io).reads(),ignored,bits),
+    ensures final(io).observed() == old(io).observed(),
+        final(io).stored() matches Some(bits) && captured(final(io).reads(),ignored,bits),
 ))]
 pub(super) fn capture<C: Capture>(io: &mut C, ignored: usize) {
     let mut state = CallerState {
@@ -143,7 +148,7 @@ pub(super) fn capture<C: Capture>(io: &mut C, ignored: usize) {
     };
     let mut slot = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant slot <= 4, io.stored() is None, scheduled(io.reads()), answers(io.reads()).len() == slot,
+        invariant slot <= 4, io.observed() == old(io).observed(), io.stored() is None, scheduled(io.reads()), answers(io.reads()).len() == slot,
             forall|i:int| 0 <= i < slot && i < 3 ==>
                 state.closed_stdio@[i] == (#[trigger] answers(io.reads())[i].1.result < 0),
             slot == 4 ==> state.sigpipe_ignored == (answers(io.reads())[3].1.result == 0 &&
@@ -182,13 +187,15 @@ proof_trait! {
             spec fn confirmed(&self) -> Set<u32>;
             spec fn failed(&self) -> Option<(u32, Self::Error)>;
             spec fn pipe(&self) -> Option<Result<(), Self::Error>>;
+            spec fn sigpipe(&self) -> usize;
+            spec fn ignored_pipe() -> usize;
         }
         type Error;
         fn close_on_exec(&mut self, fd: u32) -> (result: Result<(), Self::Error>) {
             requires fd < 3, old(self).pipe() is None, old(self).failed() is None,
                 forall|i:u32| #[trigger] old(self).confirmed().contains(i) ==> i < fd,
             ensures final(self).table() == set_bit(old(self).table(),fd,true,result),
-                final(self).pipe() is None, match result {
+                final(self).sigpipe() == old(self).sigpipe(), final(self).pipe() is None, match result {
                 Ok(()) => final(self).confirmed() == old(self).confirmed().insert(fd) && final(self).failed() is None,
                 Err(e) => final(self).confirmed() == old(self).confirmed() && final(self).failed() == Some((fd, e)),
             },
@@ -197,25 +204,35 @@ proof_trait! {
             requires old(self).pipe() is None, old(self).failed() is None,
             ensures final(self).pipe() == Some(result), final(self).confirmed() == old(self).confirmed(),
                 final(self).failed() is None, final(self).table() == old(self).table(),
+                final(self).sigpipe() == if result is Ok { Self::ignored_pipe() } else { old(self).sigpipe() },
         }
+    }
+}
+
+verus! {
+    pub(super) open spec fn restored<R:RestoreIo>(
+        table:DescriptorTable, signal:usize, after:&R, state:CallerState, result:Result<(),R::Error>,
+    ) -> bool {
+        &&& after.sigpipe() == if after.pipe() matches Some(Ok(())) { R::ignored_pipe() } else { signal }
+        &&& after.table() == after_flags(table,|i:u32| after.confirmed().contains(i),true)
+        &&& forall|i:u32| #[trigger] after.confirmed().contains(i) ==> after_exec(i,after.table()) is None
+        &&& match after.failed() {
+            Some((fd,e)) => fd < 3 && state.closed_stdio@[fd as int] && result == Err(e) && after.pipe() is None,
+            None => if state.sigpipe_ignored { after.pipe() == Some(result) } else { after.pipe() is None && result is Ok },
+        }
+        &&& forall|i:u32| #[trigger] after.confirmed().contains(i) ==
+            (i < match after.failed() { Some((fd,_)) => fd, None => 3 } && state.closed_stdio@[i as int])
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).confirmed().is_empty(), old(io).failed() is None, old(io).pipe() is None,
-    ensures final(io).table() == after_flags(old(io).table(),|i:u32| final(io).confirmed().contains(i),true),
-        forall|i:u32| #[trigger] final(io).confirmed().contains(i) ==> after_exec(i,final(io).table()) is None,
-        match final(io).failed() {
-        Some((fd, e)) => fd < 3 && state.closed_stdio@[fd as int] && result == Err(e) && final(io).pipe() is None,
-        None => if state.sigpipe_ignored { final(io).pipe() == Some(result) } else { final(io).pipe() is None && result is Ok },
-    },
-        forall|i:u32| #[trigger] final(io).confirmed().contains(i) ==
-            (i < match final(io).failed() { Some((fd,_)) => fd, None => 3 } && state.closed_stdio@[i as int]),
+    ensures restored(old(io).table(),old(io).sigpipe(),final(io),state,result),
 ))]
 pub(super) fn restore<R: RestoreIo>(io: &mut R, state: CallerState) -> Result<(), R::Error> {
     proof! { assert(io.table() =~= after_flags(io.table(),|i:u32| io.confirmed().contains(i),true)); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant io.pipe() is None, io.failed() is None,
+        invariant io.pipe() is None, io.failed() is None, io.sigpipe() == old(io).sigpipe(),
             io.table() == after_flags(old(io).table(),|i:u32| io.confirmed().contains(i),true),
             forall|i:u32| #[trigger] io.confirmed().contains(i) == (i < fd && state.closed_stdio@[i as int]),
     ))]

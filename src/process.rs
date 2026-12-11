@@ -713,6 +713,11 @@ impl child::WaitError for io::Error {
     }
 }
 
+fn owned_wait(pid: Pid, flags: WaitOptions) -> rustix::io::Result<Option<(i32, i32)>> {
+    waitpid(Some(pid), flags)
+        .map(|pair| pair.map(|(actual, status)| (actual.as_raw_pid(), status.as_raw())))
+}
+
 impl supervision::DirectChild for LinuxChild {
     type Signal = Signal;
     type Error = io::Error;
@@ -728,8 +733,7 @@ impl supervision::DirectChild for LinuxChild {
     fn wait_raw(&mut self) -> io::Result<Option<(i32, i32)>> {
         let pid = Pid::from_child(&self.handle);
         let flags = WaitOptions::NOHANG | WaitOptions::UNTRACED | WaitOptions::CONTINUED;
-        let observed = retry_on_intr(|| waitpid(Some(pid), flags))
-            .map(|pair| pair.map(|(actual, status)| (actual.as_raw_pid(), status.as_raw())));
+        let observed = retry_on_intr(|| owned_wait(pid, flags));
         observed.map_err(io::Error::from)
     }
 
@@ -760,17 +764,25 @@ impl supervision::DirectChild for LinuxChild {
     }
 
     fn poll(&mut self, _: &io::Error) -> io::Result<Option<child::WaitStatus>> {
-        self.handle
-            .try_wait()
-            .map(|status| status.map(child::WaitStatus::from_exit_status))
+        let pid = Pid::from_child(&self.handle);
+        let observed = owned_wait(pid, WaitOptions::NOHANG).map_err(io::Error::from);
+        reap::terminal(pid.as_raw_pid(), observed)
     }
 
     fn terminate(&mut self) -> io::Result<()> {
-        self.handle.kill()
+        kill_process(Pid::from_child(&self.handle), Signal::KILL).map_err(io::Error::from)
     }
 
     fn reap(&mut self) -> io::Result<child::WaitStatus> {
-        self.handle.wait().map(child::WaitStatus::from_exit_status)
+        let pid = Pid::from_child(&self.handle);
+        loop {
+            let observed = retry_on_intr(|| owned_wait(pid, WaitOptions::empty()));
+            if let Some(status) =
+                reap::terminal(pid.as_raw_pid(), observed.map_err(io::Error::from))?
+            {
+                return Ok(status);
+            }
+        }
     }
 }
 

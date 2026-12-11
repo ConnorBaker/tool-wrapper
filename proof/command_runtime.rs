@@ -56,7 +56,8 @@ impl CStringArray {
 pub(super) struct Command {
     program: Vec<u8>,
     args: CStringArray,
-    env_unchanged: bool,
+    env_clear: bool,
+    env_modified: bool,
     cwd: Option<()>,
     chroot: Option<()>,
     uid: Option<()>,
@@ -64,11 +65,96 @@ pub(super) struct Command {
     saw_nul: bool,
     closures: Vec<CallerState>,
     groups: Option<()>,
+    stdin: Option<Stdio>,
+    stdout: Option<Stdio>,
+    stderr: Option<Stdio>,
+    pgroup: Option<()>,
+    setsid: bool,
+}
+
+enum Stdio {
+    Inherit,
+    Null,
+}
+
+enum ChildStdio {
+    Inherit,
+}
+
+struct StdioPipes {
     stdin: Option<()>,
     stdout: Option<()>,
     stderr: Option<()>,
-    pgroup: Option<()>,
-    setsid: bool,
+}
+
+struct ChildPipes {
+    stdin: ChildStdio,
+    stdout: ChildStdio,
+    stderr: ChildStdio,
+}
+
+verus! {
+    impl Stdio {
+        fn to_child_stdio(&self, readable: bool) -> (reply: Result<(ChildStdio, Option<()>), ()>)
+            requires self is Inherit,
+            ensures reply == Ok((ChildStdio::Inherit, None)),
+        {
+            include!(concat!(env!("RUST_EXEC_TAIL"), "/inherited_stdio.rs"))
+        }
+    }
+
+    impl ChildPipes {
+        spec fn inherited(&self) -> bool {
+            self.stdin is Inherit && self.stdout is Inherit && self.stderr is Inherit
+        }
+    }
+
+    impl StdioPipes {
+        spec fn empty(&self) -> bool {
+            self.stdin is None && self.stdout is None && self.stderr is None
+        }
+    }
+
+    impl Command {
+        fn is_unchanged(&self) -> (result: bool)
+            ensures result == (!self.env_clear && !self.env_modified),
+        {
+            include!(concat!(env!("RUST_EXEC_TAIL"), "/env_unchanged.rs"))
+        }
+
+        fn capture_if_changed(&self) -> (env: Option<()>)
+            ensures env is None <==> !self.env_clear && !self.env_modified,
+        {
+            include!(concat!(env!("RUST_EXEC_TAIL"), "/env_capture.rs"))
+        }
+
+        fn capture_env(&self) -> (env: Option<()>)
+            ensures env is None <==> !self.env_clear && !self.env_modified,
+        {
+            include!(concat!(env!("RUST_EXEC_TAIL"), "/capture_env.rs"))
+        }
+
+        fn setup_io(&self, default: Stdio, needs_stdin: bool) -> (reply: Result<(StdioPipes, ChildPipes), ()>)
+            requires self.inherits(), default is Inherit, needs_stdin,
+            ensures reply matches Ok((ours, theirs)) && ours.empty() && theirs.inherited(),
+        {
+            include!(concat!(env!("RUST_EXEC_TAIL"), "/setup_io.rs"))
+        }
+
+        fn exec_setup(&self, default: Stdio) -> (reply: Result<(Option<()>, StdioPipes, ChildPipes), ()>)
+            requires self.inherits(), default is Inherit,
+            ensures reply matches Ok((envp, ours, theirs)) && envp is None && ours.empty() && theirs.inherited(),
+        {
+            include!(concat!(env!("RUST_EXEC_TAIL"), "/exec_setup.rs"))
+        }
+
+        pub(super) fn verify_inherited_setup(&self)
+            requires self.inherits(),
+        {
+            // The public CommandExt entry selects the inherited default.
+            let Ok((None, _, _)) = self.exec_setup(Stdio::Inherit) else { unreachable!() };
+        }
+    }
 }
 
 verus! {
@@ -77,7 +163,7 @@ verus! {
         pub(super) closed spec fn program(&self) -> Seq<u8> { self.program@ }
         pub(super) closed spec fn hooks(&self) -> Seq<CallerState> { self.closures@ }
         pub(super) closed spec fn inherits(&self) -> bool {
-            &&& self.env_unchanged && !self.saw_nul
+            &&& !self.env_clear && !self.env_modified && !self.saw_nul
             &&& self.cwd is None && self.chroot is None && self.pgroup is None && !self.setsid
             &&& self.groups is None && self.uid is None && self.gid is None
             &&& self.stdin is None && self.stdout is None && self.stderr is None

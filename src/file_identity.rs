@@ -21,18 +21,33 @@ pub(crate) struct Entry {
 }
 
 #[cfg(not(verus_keep_ghost))]
-impl From<&std::fs::Metadata> for Entry {
-    fn from(info: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
+impl Entry {
+    pub(crate) fn at(path: &std::path::Path) -> std::io::Result<Self> {
+        use rustix::fs::{AtFlags, CWD, statat};
+        statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)
+            .map(Self::from_stat)
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn from_file(file: &std::fs::File) -> std::io::Result<Self> {
+        rustix::fs::fstat(file)
+            .map(Self::from_stat)
+            .map_err(Into::into)
+    }
+
+    // Rustix stat uses architecture-specific integer aliases.
+    #[allow(clippy::unnecessary_cast)]
+    fn from_stat(info: rustix::fs::Stat) -> Self {
+        use rustix::fs::FileType;
         Self {
             version: Version {
-                identity: (info.dev(), info.ino()),
-                size: info.len(),
-                modified: (info.mtime(), info.mtime_nsec()),
-                changed: (info.ctime(), info.ctime_nsec()),
+                identity: (info.st_dev as u64, info.st_ino as u64),
+                size: info.st_size as u64,
+                modified: (info.st_mtime as i64, info.st_mtime_nsec as i64),
+                changed: (info.st_ctime as i64, info.st_ctime_nsec as i64),
             },
-            regular: info.is_file(),
-            links: info.nlink(),
+            regular: FileType::from_raw_mode(info.st_mode) == FileType::RegularFile,
+            links: info.st_nlink as u64,
         }
     }
 }

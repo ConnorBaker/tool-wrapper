@@ -12,6 +12,8 @@ use vstd::prelude::*;
 pub enum ScratchFailure<E = std::io::Error> {
     /// The marker name was not a single ordinary pathname component.
     InvalidMarkerName,
+    /// The requested directory path had no final ordinary component.
+    InvalidDirectoryPath,
     /// The opened directory had the wrong owner or permissions.
     UnsafeDirectory,
     /// An existing marker had the wrong type, owner, link count or size.
@@ -207,7 +209,8 @@ proof_trait! {
         r is Ok ==> final(io)@.marker == Marker::Valid && final(io)@.contents.dom().is_empty(),
         r == Err(ScratchFailure::InvalidMarker) ==> old(io)@.marker == Marker::Invalid,
         r == Err(ScratchFailure::UnmarkedContents) ==> old(io)@.marker == Marker::Missing && !old(io)@.contents.dom().is_empty(),
-        r != Err(ScratchFailure::InvalidMarkerName) && r != Err(ScratchFailure::UnsafeDirectory),
+        r != Err(ScratchFailure::InvalidMarkerName) && r != Err(ScratchFailure::InvalidDirectoryPath)
+            && r != Err(ScratchFailure::UnsafeDirectory),
         old(io)@.marker == Marker::Valid ==> final(io)@.marker == Marker::Valid,
         old(io)@.marker == Marker::Invalid ==> final(io)@.contents == old(io)@.contents
             && final(io)@.marker == old(io)@.marker && r is Err,

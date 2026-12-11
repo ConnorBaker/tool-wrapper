@@ -5,6 +5,9 @@ mod direct;
 #[doc(hidden)]
 #[path = "../proof/direct_close.rs"]
 pub mod direct_close_proof;
+#[cfg(kani)]
+#[path = "../proof/native_direct.rs"]
+mod native_direct;
 pub use direct::{DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntry};
 mod hook;
 pub(crate) mod inheritance;
@@ -314,8 +317,8 @@ pub struct GeneratedFile {
 }
 
 fn output_metadata(path: &Path) -> io::Result<Option<Entry>> {
-    match path.symlink_metadata() {
-        Ok(info) => Ok(Some(Entry::from(&info))),
+    match Entry::at(path) {
+        Ok(entry) => Ok(Some(entry)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -332,7 +335,7 @@ impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<PathBuf, Fil
 
     fn open(&mut self, path: &PathBuf) -> io::Result<(File, Entry)> {
         let file = open_nonblocking(path, OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NOCTTY)?;
-        let entry = Entry::from(&file.metadata()?);
+        let entry = Entry::from_file(&file)?;
         Ok((file, entry))
     }
 
@@ -357,7 +360,8 @@ impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<PathBuf, Fil
 
     fn unlink(&mut self, path: &PathBuf, _open_file: &File) -> io::Result<()> {
         // Borrow the still-open descriptor so the edited inode stays alive.
-        fs::remove_file(path)
+        rustix::fs::unlinkat(rustix::fs::CWD, path, rustix::fs::AtFlags::empty())
+            .map_err(Into::into)
     }
 }
 
@@ -563,6 +567,22 @@ mod tests {
                 .to_string()
                 .starts_with(&format!("{invalid:?}: "))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn direct_lookup_rejects_an_embedded_nul() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let regular = directory.path().join("out");
+        fs::write(&regular, b"some data")?;
+        let invalid = regular.with_file_name(OsStr::from_bytes(b"out\0other"));
+        let Err(error) = GeneratedFile::new(invalid) else {
+            panic!("accepted a NUL in the output path");
+        };
+        assert!(
+            matches!(error.cause, DirectEditCause::BeforeEdit(e) if e.raw_os_error() == Some(libc::EINVAL))
+        );
+        assert_eq!(fs::read(regular)?, b"some data");
         Ok(())
     }
 

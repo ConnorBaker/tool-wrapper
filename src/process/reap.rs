@@ -1,6 +1,6 @@
 //! Finish a supervised operation while its single-threaded caller still owns reaping.
 
-use super::child::WaitStatus;
+use super::child::{self, Child, WaitError, WaitStatus};
 use super::supervision::DirectChild;
 #[cfg(verus_keep_ghost)]
 use super::supervision::{Observations, Phase};
@@ -33,6 +33,25 @@ verus! {
             _ => None,
         }
     }
+}
+
+/// Project a wait observation onto a consuming terminal status.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures match child::interpreted::<E>(expected, observed) {
+        Ok(Child::Exited(status)) => r == Ok(Some(status)),
+        Ok(_) => r == Ok(None),
+        Err(error) => r == Err(error),
+    },
+        r matches Ok(Some(status)) ==> observed == Ok(Some((expected, status.0))),
+))]
+pub(super) fn terminal<E: WaitError>(
+    expected: i32,
+    observed: Result<Option<(i32, i32)>, E>,
+) -> Result<Option<WaitStatus>, E> {
+    Ok(match child::poll(expected, observed)? {
+        Child::Exited(status) => Some(status),
+        _ => None,
+    })
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(probed), open))]

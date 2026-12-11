@@ -142,7 +142,15 @@ let
   memchrSearch = pkgs.callPackage ./memchr-search.nix { inherit vendor; };
   unixFileExt = pkgs.callPackage ./exact-read.nix { };
   responseStream = pkgs.callPackage ./response-stream.nix { };
+  nativeInvocation = pkgs.callPackage ./native-invocation.nix {
+    inherit src vendor;
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   nativeForward = pkgs.callPackage ./native-forward.nix { inherit vendor; };
+  scratchLease = pkgs.callPackage ./scratch-lease.nix {
+    inherit vendor;
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   nativeWait = pkgs.callPackage ./native-wait.nix { inherit vendor; };
   muslSrc = pkgs.applyPatches { inherit (pkgs.pkgsStatic.musl) src patches; };
   muslStartup = pkgs.callPackage ./musl-startup.nix {
@@ -252,8 +260,8 @@ in
     cd ${src}
     OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} RUST_UNIX_FILE_EXT=${unixFileExt} \
       RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUST_PRE_EXEC=${preExec} RUSTIX_FORWARD=${nativeForward} RUSTIX_WAIT=${nativeWait} \
-      MUSL_STARTUP=${muslStartup} \
-      RUST_RESPONSE_STREAM=${responseStream} VERUS_USE_RUSTUP=0 \
+      MUSL_STARTUP=${muslStartup} NATIVE_INVOCATION=${nativeInvocation} \
+      RUST_SCRATCH=${scratchLease} RUST_RESPONSE_STREAM=${responseStream} VERUS_USE_RUSTUP=0 \
       ${verus}/verus --cfg pinned_archive --cfg pinned_elf --cfg pinned_response --crate-type lib --edition 2024 --no-cheating proof/lib.rs
     touch "$out"
   '';
@@ -320,7 +328,7 @@ in
         directory = "${vendor}"
         EOF
         # Comparing eight bytes of archive magic needs nine loop heads in CBMC's memcmp.
-        kani-driver kani --lib --features wrapper -Z stubbing -Z unstable-options \
+        kani-driver kani --lib --features publish -Z stubbing -Z unstable-options \
           --export-json "$out/dependencies.json" --solver kissat --output-format terse --jobs 2 \
           --cbmc-args --unwindset memcmp.0:9
         OBJECT_ARCHIVE_FIELDS=${archiveBranches} \

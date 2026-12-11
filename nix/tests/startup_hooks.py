@@ -119,8 +119,43 @@ def hook_errors(probe, directory):
     assert any(s.startswith(marks[1]) and "EBADF" in s and "(INJECTED)" not in s for s in lines), lines
 
 
+def long_installed_path(shim, probe, directory):
+    nested = directory.joinpath(*(f"component-{index}-" + "x" * 45 for index in range(6)))
+    nested.mkdir(parents=True)
+    wrapper = nested / "tool"
+    shutil.copyfile(shim, wrapper)
+    wrapper.chmod(0o755)
+    (nested / ".tool-wrapped").symlink_to(probe)
+    trace = directory / "executable-lookups"
+
+    def run(*options):
+        result = subprocess.run(
+            ["strace", "-qq", "-s", "1024", "-e", "trace=readlink,readlinkat,execve", "-o", trace,
+             *options, wrapper, "captured-state", "_"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10,
+        )
+        lines = trace.read_text().splitlines()
+        execs = [line for line in lines if line.startswith("execve(")]
+        cutoff = lines.index(execs[1]) if len(execs) > 1 else len(lines)
+        reads = [line for line in lines[:cutoff] if '"/proc/self/exe"' in line]
+        return result, reads, execs, lines
+
+    result, reads, execs, lines = run()
+    assert result.returncode == 16 and len(reads) >= 2 and len(execs) == 2, lines
+    assert reads[0].endswith(", 256) = 256"), reads
+    assert str(wrapper) in reads[-1], reads
+    assert str(nested / ".tool-wrapped") in execs[-1], execs
+
+    call = reads[1].split("(", 1)[0]
+    count = sum(line.startswith(call + "(") for line in lines[:lines.index(reads[1]) + 1])
+    result, reads, execs, lines = run("-e", f"inject={call}:error=EIO:when={count}")
+    assert result.returncode == 1 and len(reads) == 2 and len(execs) == 1, lines
+    assert "EIO" in reads[-1] and b"(os error 5)" in result.stderr, (reads, result.stderr)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         probe = Path(sys.argv[2]).resolve()
         inherited_states(sys.argv[1], probe, Path(tmp))
         hook_errors(probe, Path(tmp))
+        long_installed_path(sys.argv[1], probe, Path(tmp))

@@ -24,12 +24,34 @@ runCommand "rustix-1.1.6-native-wait" { } ''
       sed '1d;$d' | sed \
         -e 's/Pid::from_child(\&self.handle)/pid_from_child(child_id)/' \
         -e 's/WaitOptions::/RUSTIX_/g' \
-        -e 's/retry_on_intr(|| waitpid(/retry_on_intr(io, /; s/flags))/flags)/' \
-        -e '/\.map(|pair| pair.map(|(actual, status)| (actual.as_raw_pid(), status.as_raw())));/c\        ;' \
+        -e 's/retry_on_intr(|| owned_wait(pid, flags))/retry_on_intr(io, Some(pid), flags)/' \
         -e 's/observed.map_err(io::Error::from)/convert_error(observed)/'
     echo '}'
   } > "$out/native.rs"
 
+  test "$(sed -n '/^fn owned_wait(/,/^}/p' ${../src/process.rs} | sed -n '2,3p')" = "$(printf '%s\n' \
+    '    waitpid(Some(pid), flags)' \
+    '        .map(|pair| pair.map(|(actual, status)| (actual.as_raw_pid(), status.as_raw())))')"
+  app=${../src/process.rs}
+  {
+    echo '{'
+    awk '/^    fn poll\(&mut self, _:/,/^    }/' "$app" | sed '1d;$d' | sed \
+      -e 's/Pid::from_child(\&self.handle)/pid_from_child(child_id)/; s/WaitOptions::NOHANG/RUSTIX_NOHANG/' \
+      -e 's/owned_wait(pid, RUSTIX_NOHANG)/waitpid(io, Some(pid), RUSTIX_NOHANG)/' \
+      -e 's/let observed = \(.*\).map_err(io::Error::from);/let observed = convert_error(\1);/' \
+      -e 's/pid.as_raw_pid()/pid/'
+    echo '}'
+  } > "$out/cleanup-probe.rs"
+  {
+    echo '{'
+    awk '/^    fn reap\(&mut self\)/,/^    }/' "$app" | sed -n '/let observed = /,/^        }/p' | sed \
+      -e '$d; s/retry_on_intr(|| owned_wait(pid, WaitOptions::empty()))/retry_on_intr(io, Some(pid), 0)/' \
+      -e 's/observed.map_err(io::Error::from)/convert_error(observed)/; s/pid.as_raw_pid()/pid/' \
+      -e '/let observed = /a\            proof! { order(boot, before, io.schedule()); prefix_transitive(start, prior, io.attempts()); }'
+    echo '}'
+  } > "$out/cleanup-loop.rs"
+  test "$(awk '/^    fn reap\(&mut self\)/,/^    }/' "$app" | sed -n '2,3p')" = "$(printf '%s\n' \
+    '        let pid = Pid::from_child(&self.handle);' '        loop {')"
   test "$(sed -n '26p' src/process/wait.rs)" = '        const NOHANG = bitcast!(backend::process::wait::WNOHANG);'
   test "$(sed -n '31p' src/process/wait.rs)" = '        const UNTRACED = bitcast!(backend::process::wait::WUNTRACED);'
   test "$(sed -n '37p' src/process/wait.rs)" = '        const CONTINUED = bitcast!(backend::process::wait::WCONTINUED);'
@@ -90,7 +112,7 @@ runCommand "rustix-1.1.6-native-wait" { } ''
     -e 's/pub const W\(NOHANG\|UNTRACED\|CONTINUED\): u32 = \(.*\);/const RUSTIX_\1: u32 = \2;/p' \
     "$arch/general.rs" > "$out/constants.rs"
   sed -n 's/pub const EINTR: u32 = \(.*\);/const RUSTIX_EINTR: i32 = \1;/p' "$arch/errno.rs" >> "$out/constants.rs"
-  for fragment in native waitpid wait4 raw-pid reply retry constants; do
+  for fragment in native waitpid wait4 raw-pid reply retry constants cleanup-probe cleanup-loop; do
     test -s "$out/$fragment.rs"
   done
 ''

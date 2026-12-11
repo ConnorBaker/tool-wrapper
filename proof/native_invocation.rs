@@ -1,0 +1,318 @@
+//! Refine the shipped constructor and restoration adapters to Linux operands.
+
+use crate::caller::{self, CallerState, Capture, Probe, Reading, RestoreIo};
+use crate::inheritance::{DescriptorTable, set_bit};
+use vstd::{
+    atomic::{PAtomicU8 as AtomicU8, PermissionU8},
+    prelude::*,
+};
+
+pub(super) mod libc {
+    #[allow(non_camel_case_types)]
+    pub type c_int = std::ffi::c_int;
+    include!(concat!(env!("NATIVE_INVOCATION"), "/constants.rs"));
+}
+use libc::SIGPIPE;
+
+verus! {
+
+pub(super) type Image = (DescriptorTable,usize);
+type Observations = Seq<(Probe,Reading)>;
+
+#[derive(Clone, Copy)]
+pub(super) struct Action { pub(super) sa_sigaction: usize }
+
+// One observation for the current libc call. A successful call can leave
+// the physical slot stale and issues no read permission.
+#[derive(Clone, Copy)]
+pub(super) enum Errno { Clear, Pending(i32), Read(i32) }
+
+pub(super) trait Linux {
+    spec fn image(&self) -> Image;
+    spec fn errno_state(&self) -> Errno;
+    spec fn interrupts(&self) -> nat;
+
+    fn get_flags(&mut self, fd:i32, command:i32) -> (raw:i32)
+        requires 0 <= fd < 3, command == libc::F_GETFD, !(old(self).errno_state() is Pending),
+        ensures final(self).image() == old(self).image(),
+            (raw < 0) == (final(self).errno_state() is Pending),
+            raw >= 0 ==> final(self).errno_state() == Errno::Clear,
+            raw == -1 || old(self).image().0.contains_key(fd as u32) &&
+                raw == if old(self).image().0[fd as u32].close_on_exec { libc::FD_CLOEXEC } else { 0 },
+            final(self).errno_state() == Errno::Pending(libc::EBADF) ==> !old(self).image().0.contains_key(fd as u32),
+            final(self).errno_state() == Errno::Pending(libc::EINTR) ==> final(self).interrupts() < old(self).interrupts(),
+        no_unwind;
+
+    fn sigaction(&mut self, signal:i32, input:Option<Action>, output:&mut Option<Action>) -> (raw:i32)
+        requires signal == SIGPIPE, input is None, (*old(output)) is None, !(old(self).errno_state() is Pending),
+        ensures final(self).image() == old(self).image(),
+            (raw < 0) == (final(self).errno_state() is Pending),
+            raw >= 0 ==> final(self).errno_state() == Errno::Clear,
+            raw == -1 || raw == 0 && *final(output) == Some(Action { sa_sigaction: old(self).image().1 }),
+            final(self).errno_state() == Errno::Pending(libc::EINTR) ==> final(self).interrupts() < old(self).interrupts(),
+        no_unwind;
+
+    fn set_flags(&mut self, fd:i32, command:i32, flags:i32) -> (raw:i32)
+        requires 0 <= fd < 3, command == libc::F_SETFD, flags == libc::FD_CLOEXEC, !(old(self).errno_state() is Pending),
+        ensures raw == 0 || raw == -1,
+            (raw == -1) == (final(self).errno_state() is Pending),
+            raw == 0 ==> final(self).errno_state() == Errno::Clear,
+            raw == 0 ==> old(self).image().0.contains_key(fd as u32),
+            final(self).errno_state() == Errno::Pending(libc::EBADF) ==> !old(self).image().0.contains_key(fd as u32),
+            final(self).image() == (set_bit(old(self).image().0,fd as u32,true,
+                if raw == 0 { Ok(()) } else { Err(()) }), old(self).image().1),
+        no_unwind;
+
+    fn signal(&mut self, signal:i32, action:usize) -> (raw:usize)
+        requires signal == SIGPIPE, action == libc::SIG_IGN, !(old(self).errno_state() is Pending),
+            old(self).image().1 != libc::SIG_ERR,
+        ensures (raw == libc::SIG_ERR) == (final(self).errno_state() is Pending),
+            raw != libc::SIG_ERR ==> raw == old(self).image().1 && final(self).errno_state() == Errno::Clear,
+            final(self).image() == (old(self).image().0, if raw == libc::SIG_ERR { old(self).image().1 } else { action }),
+        no_unwind;
+
+    fn errno(&mut self) -> (errno:i32)
+        requires old(self).errno_state() is Pending,
+        ensures old(self).errno_state() == Errno::Pending(errno), final(self).errno_state() == Errno::Read(errno),
+            final(self).image() == old(self).image(), final(self).interrupts() == old(self).interrupts(),
+        no_unwind;
+}
+
+spec fn describes(image: Image, entry: (Probe,Reading)) -> bool {
+    let (probe,r) = entry;
+    &&& r.result >= 0 ==> r.errno == 0
+    &&& match probe {
+        Probe::Flags(fd) => {
+            &&& 0 <= fd < 3 && r.handler == 0
+            &&& r.result == -1 || image.0.contains_key(fd as u32) &&
+                r.result == if image.0[fd as u32].close_on_exec { libc::FD_CLOEXEC } else { 0 }
+            &&& r.result == -1 && r.errno == libc::EBADF ==> !image.0.contains_key(fd as u32)
+        }
+        Probe::Pipe => if r.result == 0 { r.handler == image.1 } else { r.result == -1 && r.handler == 0 },
+    }
+}
+
+fn handler_of(action:Option<Action>) -> (r:usize)
+    requires action is Some,
+    ensures r == action.unwrap().sa_sigaction,
+    no_unwind
+{
+    match action { Some(a) => a.sa_sigaction, None => unreachable!() }
+}
+
+fn observe<K:Linux>(kernel:&mut K, probe:Probe) -> (r:Reading)
+    requires !(old(kernel).errno_state() is Pending), probe matches Probe::Flags(fd) ==> 0 <= fd < 3,
+    ensures final(kernel).image() == old(kernel).image(), describes(old(kernel).image(),(probe,r)),
+        final(kernel).errno_state() == if r.result < 0 { Errno::Read(r.errno) } else { Errno::Clear },
+        r.result < 0 && r.errno == libc::EINTR ==> final(kernel).interrupts() < old(kernel).interrupts(),
+    no_unwind
+{ include!(concat!(env!("NATIVE_INVOCATION"), "/query.rs")) }
+
+struct StartupQueries<K:Linux> {
+    kernel: K,
+    word: AtomicU8,
+    permission: Tracked<PermissionU8>,
+    log: Ghost<Observations>,
+    saved: Ghost<bool>,
+}
+
+impl<K:Linux> StartupQueries<K> {
+    #[verifier::type_invariant]
+    spec fn connected(&self) -> bool {
+        &&& self.word.id() == self.permission@.id()
+        &&& !(self.kernel.errno_state() is Pending)
+        &&& forall|i:int| 0 <= i < self.log@.len() ==> describes(self.kernel.image(), #[trigger] self.log@[i])
+    }
+}
+
+impl<K:Linux> Capture for StartupQueries<K> {
+    closed spec fn observed(&self) -> Image { self.kernel.image() }
+    closed spec fn reads(&self) -> Observations { self.log@ }
+    closed spec fn stored(&self) -> Option<u8> {
+        if self.saved@ { Some(self.permission@.value()) } else { None }
+    }
+    closed spec fn interruptions(&self) -> nat { self.kernel.interrupts() }
+
+    fn query(&mut self, probe:Probe) -> Reading {
+        proof { use_type_invariant(&*self); }
+        let r = observe(&mut self.kernel,probe);
+        let ghost previous = self.log@;
+        self.log = Ghost(previous.push((probe,r)));
+        proof {
+            assert(libc::EINTR == caller::INTERRUPTED);
+            assert forall|i:int| 0<= i < self.log@.len() implies describes(self.kernel.image(), #[trigger] self.log@[i]) by {
+                if i < previous.len() { assert(self.log@[i] == previous[i]); }
+            }
+        }
+        r
+    }
+
+    fn save(&mut self,bits:u8) {
+        proof { use_type_invariant(&*self); }
+        store(&self.word,&mut self.permission,bits);
+        self.saved = Ghost(true);
+    }
+}
+
+fn store(word:&AtomicU8, permission:&mut Tracked<PermissionU8>, bits:u8)
+    requires word.id() == old(permission)@.id(),
+    ensures word.id() == final(permission)@.id(), final(permission)@.value() == bits,
+    no_unwind
+{
+    let permission = Tracked(permission.borrow_mut());
+    include!(concat!(env!("NATIVE_INVOCATION"), "/save.rs"));
+}
+
+fn load(word:&AtomicU8, permission:Tracked<&PermissionU8>) -> (state:CallerState)
+    requires word.id() == permission@.id(),
+    ensures caller::decodes(permission@.value(),state),
+{ include!(concat!(env!("NATIVE_INVOCATION"), "/load.rs")) }
+
+proof fn answer_sources(image:Image, log:Observations)
+    requires caller::scheduled(log),
+        forall|i:int| 0 <= i < log.len() ==> describes(image, #[trigger] log[i]),
+    ensures forall|i:int| 0 <= i < caller::answers(log).len() ==> {
+        let entry = #[trigger] caller::answers(log)[i];
+        describes(image,entry) && entry.0 == if i < 3 { Probe::Flags(i as i32) } else { Probe::Pipe }
+    },
+    decreases log.len(),
+{
+    reveal(Seq::filter);
+    if log.len() > 0 {
+        let prior = log.drop_last();
+        let last = log.last();
+        assert(log =~= prior.push(last));
+        answer_sources(image,prior);
+    }
+}
+
+fn startup<K:Linux>(kernel:K) -> (r:(StartupQueries<K>, CallerState))
+    requires !(kernel.errno_state() is Pending),
+    ensures r.0.observed() == kernel.image(), !(r.0.kernel.errno_state() is Pending),
+        r.0.stored() matches Some(bits) && caller::captured(r.0.reads(),libc::SIG_IGN,bits),
+        ({
+            let answers = caller::answers(r.0.reads());
+            &&& forall|fd:u32| fd < 3 ==> r.1.closed_stdio@[fd as int] == ((#[trigger] answers[fd as int]).1.result < 0)
+            &&& r.1.sigpipe_ignored == (answers[3].1.result == 0 && kernel.image().1 == libc::SIG_IGN)
+        }),
+{
+    let (word,permission) = include!(concat!(env!("NATIVE_INVOCATION"), "/word.rs"));
+    let mut io = StartupQueries { kernel, word, permission, log:Ghost(Seq::empty()), saved:Ghost(false) };
+    include!(concat!(env!("NATIVE_INVOCATION"), "/capture.rs"));
+    proof { use_type_invariant(&io); }
+    let state = load(&io.word,Tracked(io.permission.borrow()));
+    proof {
+        let final_reads = caller::answers(io.reads());
+        answer_sources(io.kernel.image(),io.reads());
+        assert(final_reads[3].0 == Probe::Pipe);
+        assert forall|fd:u32| fd < 3 implies state.closed_stdio@[fd as int] ==
+            ((#[trigger] final_reads[fd as int]).1.result < 0) by {
+            assert(fd == 0 || fd == 1 || fd == 2);
+        }
+    }
+    (io,state)
+}
+
+fn last_error<K:Linux>(kernel:&mut K) -> (r:i32)
+    requires old(kernel).errno_state() is Pending,
+    ensures final(kernel).errno_state() == Errno::Read(r), final(kernel).image() == old(kernel).image(),
+        old(kernel).errno_state() == Errno::Pending(r),
+    no_unwind
+{ include!(concat!(env!("NATIVE_INVOCATION"), "/last_error.rs")) }
+
+fn set_descriptor_flags<K:Linux>(kernel:&mut K, fd:u32, flags:i32) -> (raw:i32)
+    requires fd < 3, flags == libc::FD_CLOEXEC, !(old(kernel).errno_state() is Pending),
+    ensures raw == 0 || raw == -1, (raw == -1) == (final(kernel).errno_state() is Pending),
+        raw == 0 ==> final(kernel).errno_state() == Errno::Clear,
+        final(kernel).errno_state() == Errno::Pending(libc::EBADF) ==> !old(kernel).image().0.contains_key(fd),
+        final(kernel).image() == (set_bit(old(kernel).image().0,fd,true,
+            if raw == 0 { Ok(()) } else { Err(()) }), old(kernel).image().1),
+    no_unwind
+{ include!(concat!(env!("NATIVE_INVOCATION"), "/set.rs")) }
+
+fn mark<K:Linux>(kernel:&mut K,fd:u32) -> (r:Result<(),i32>)
+    requires fd < 3, !(old(kernel).errno_state() is Pending),
+    ensures !(final(kernel).errno_state() is Pending), final(kernel).image().1 == old(kernel).image().1,
+        final(kernel).image().0 == set_bit(old(kernel).image().0,fd,true,r),
+        match final(kernel).errno_state() {
+            Errno::Clear | Errno::Read(libc::EBADF) => r is Ok,
+            Errno::Read(e) => r == Err(e),
+            Errno::Pending(_) => false,
+        },
+    no_unwind
+{
+    let out = include!(concat!(env!("NATIVE_INVOCATION"), "/mark.rs"));
+    proof { assert(final(kernel).image().0 =~= set_bit(old(kernel).image().0,fd,true,out)); }
+    out
+}
+
+fn ignore_sigpipe<K:Linux>(kernel:&mut K) -> (r:Result<(),i32>)
+    requires !(old(kernel).errno_state() is Pending), old(kernel).image().1 != libc::SIG_ERR,
+    ensures !(final(kernel).errno_state() is Pending), final(kernel).image().0 == old(kernel).image().0,
+        final(kernel).image().1 != libc::SIG_ERR,
+        final(kernel).image().1 == if r is Ok { libc::SIG_IGN } else { old(kernel).image().1 },
+        final(kernel).errno_state() == match r { Ok(()) => Errno::Clear, Err(e) => Errno::Read(e) },
+    no_unwind
+{
+    assert(libc::SIG_IGN != libc::SIG_ERR) by (bit_vector);
+    include!(concat!(env!("NATIVE_INVOCATION"), "/ignore.rs"))
+}
+
+struct Restore<K:Linux> {
+    kernel: K,
+    marked: Ghost<Set<u32>>,
+    failed: Ghost<Option<(u32,i32)>>,
+    pipe: Ghost<Option<Result<(),i32>>>,
+}
+
+impl<K:Linux> Restore<K> {
+    #[verifier::type_invariant]
+    spec fn connected(&self) -> bool {
+        &&& !(self.kernel.errno_state() is Pending) && self.kernel.image().1 != libc::SIG_ERR
+        &&& self.failed@ matches Some((_,e)) ==> self.kernel.errno_state() == Errno::Read(e)
+        &&& self.pipe@ matches Some(Err(e)) ==> self.kernel.errno_state() == Errno::Read(e)
+    }
+}
+
+impl<K:Linux> RestoreIo for Restore<K> {
+    type Error=i32;
+
+    closed spec fn table(&self) -> DescriptorTable { self.kernel.image().0 }
+    closed spec fn confirmed(&self) -> Set<u32> { self.marked@ }
+    closed spec fn failed(&self) -> Option<(u32,i32)> { self.failed@ }
+    closed spec fn pipe(&self) -> Option<Result<(),i32>> { self.pipe@ }
+    closed spec fn sigpipe(&self) -> usize { self.kernel.image().1 }
+    closed spec fn ignored_pipe() -> usize { libc::SIG_IGN }
+
+    fn close_on_exec(&mut self,fd:u32) -> Result<(),i32> {
+        proof { use_type_invariant(&*self); }
+        let r = mark(&mut self.kernel,fd);
+        match r {
+            Ok(()) => { self.marked = Ghost(self.marked@.insert(fd)); }
+            Err(e) => { self.failed = Ghost(Some((fd,e))); }
+        }
+        r
+    }
+
+    fn ignore_pipe(&mut self) -> Result<(),i32> {
+        proof { use_type_invariant(&*self); assert(self.failed@ is None && self.pipe@ is None); }
+        let r = include!(concat!(env!("NATIVE_INVOCATION"), "/restore_pipe.rs"));
+        self.pipe = Ghost(Some(r));
+        r
+    }
+}
+
+
+fn restore<K:Linux>(kernel:K,state:CallerState) -> (r:(Restore<K>,Result<(),i32>))
+    requires !(kernel.errno_state() is Pending), kernel.image().1 != libc::SIG_ERR,
+    ensures !(r.0.kernel.errno_state() is Pending),
+        r.1 matches Err(e) ==> r.0.kernel.errno_state() == Errno::Read(e),
+        caller::restored(kernel.image().0,kernel.image().1,&r.0,state,r.1),
+{
+    let mut io = Restore { kernel, marked:Ghost(Set::empty()), failed:Ghost(None), pipe:Ghost(None) };
+    let result = include!(concat!(env!("NATIVE_INVOCATION"), "/restore.rs"));
+    proof { use_type_invariant(&io); }
+    (io,result)
+}
+
+}

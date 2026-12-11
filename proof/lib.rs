@@ -15,6 +15,9 @@ mod trace;
 mod command_runtime;
 
 #[verus_verify]
+mod startup_path;
+
+#[verus_verify]
 mod pre_exec;
 
 #[verus_verify]
@@ -24,7 +27,13 @@ mod musl_startup;
 mod native_forward;
 
 #[verus_verify]
+mod native_invocation;
+
+#[verus_verify]
 mod native_wait;
+
+#[verus_verify]
+mod scratch_lease;
 
 #[cfg(pinned_elf)]
 #[verus_verify]

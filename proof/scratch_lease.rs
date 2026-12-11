@@ -1,0 +1,234 @@
+//! Linux open-file descriptions at the scratch release boundary.
+
+use crate::cleanup::{Cleanup, LeasePhase, Observation, Reopen};
+use crate::file_identity::FileIdentity;
+use crate::inheritance::{Descriptor, DescriptorTable};
+use vstd::prelude::*;
+
+verus! {
+    struct OFlags;
+    impl OFlags {
+        const RDONLY:u32 = include!(concat!(env!("RUST_SCRATCH"),"/O_RDONLY.rs"));
+        const DIRECTORY:u32 = include!(concat!(env!("RUST_SCRATCH"),"/O_DIRECTORY.rs"));
+        const NOFOLLOW:u32 = include!(concat!(env!("RUST_SCRATCH"),"/O_NOFOLLOW.rs"));
+        const CLOEXEC:u32 = include!(concat!(env!("RUST_SCRATCH"),"/O_CLOEXEC.rs"));
+        const LARGEFILE:u32 = include!(concat!(env!("RUST_SCRATCH"),"/O_LARGEFILE.rs"));
+    }
+    const LOCK_EX:u32 = include!(concat!(env!("RUST_SCRATCH"),"/LOCK_EX.rs"));
+    const LOCK_NB:u32 = include!(concat!(env!("RUST_SCRATCH"),"/LOCK_NB.rs"));
+    const EINTR:i32 = include!(concat!(env!("RUST_SCRATCH"),"/EINTR.rs"));
+    const EWOULDBLOCK:i32 = include!(concat!(env!("RUST_SCRATCH"),"/EWOULDBLOCK.rs"));
+
+    struct Owner { slot:u32, description:i64, inode:FileIdentity }
+    spec fn live(table:DescriptorTable, owner:Owner) -> bool {
+        table.contains_key(owner.slot) && table[owner.slot].description == owner.description
+    }
+    spec fn lock_reply(raw:Result<(),i32>) -> Result<bool,i32> {
+        match raw { Ok(()) => Ok(true), Err(e) if e == EWOULDBLOCK => Ok(false), Err(e) => Err(e) }
+    }
+    trait File:Cleanup<Error=i32> {
+        spec fn slot(&self) -> u32;
+        // The conflicting lock holder, if any, at this particular flock call.
+        spec fn blocker(&self) -> Option<int>;
+        // Existing path-binding and recursive-removal contracts remain the
+        // boundary after the successful independent probe.
+        fn binding_at(&mut self,path:u64)->(r:Result<Option<FileIdentity>,i32>)
+            requires old(self).observation() == Observation::Open(Ok(old(self).identity())), old(self).locked(),
+            ensures final(self).identity()==old(self).identity(), final(self).description()==old(self).description(), final(self).locked(),
+                final(self).observation() matches Observation::Path(answer,tree) && answer==r &&
+                    (r==Ok(Some(final(self).identity())) ==> tree is Some);
+        fn remove_at(&mut self,path:u64)->(r:Result<(),i32>)
+            requires old(self).locked(), old(self).observation() matches Observation::Path(Ok(Some(id)),Some(_)) && id==old(self).identity(),
+            ensures final(self).identity()==old(self).identity(), final(self).description()==old(self).description(), final(self).locked(),
+                final(self).observation() matches Observation::Remove(target,reply,before,after) &&
+                    target==old(self).identity() && reply==r && before==old(self).observation()->Path_1->Some_0 &&
+                    crate::cleanup::pruned(before,after,r);
+        spec fn errno(&self) -> i32;
+        fn last_os_error(&self) -> (e:i32) ensures e == self.errno();
+        fn flock(&mut self, flags:u32) -> (raw:i32)
+            requires old(self).observation() is Ready, !old(self).locked(),
+            ensures raw == -1 || raw == 0, final(self).identity()==old(self).identity(), final(self).description()==old(self).description(),
+                flags == (LOCK_EX | LOCK_NB) ==> {
+                    let r = if raw == -1 {Err(final(self).errno())} else {Ok(())};
+                    &&& final(self).observation() == Observation::Lock(lock_reply(r))
+                    &&& final(self).locked() == (r is Ok)
+                    &&& (old(self).blocker() matches Some(other) && other != old(self).description()) ==> r is Err
+                    &&& r == Err(EWOULDBLOCK) ==> (old(self).blocker() matches Some(other) && other != old(self).description())
+                };
+    }
+    trait Linux {
+        type File:File;
+        spec fn table(&self) -> DescriptorTable;
+        spec fn closes(&self) -> Seq<u32>;
+        spec fn interrupts(&self) -> nat;
+        fn openat(&mut self, at:&Owner, path:&[u8], flags:u32, mode:u32) -> (r:Result<Self::File,i32>)
+            requires live(old(self).table(),*at),
+            ensures final(self).closes() == old(self).closes(),
+                match r {
+                    Err(e) => final(self).table() == old(self).table() &&
+                        (e == EINTR ==> final(self).interrupts() < old(self).interrupts()),
+                    Ok(f) => {
+                        &&& !old(self).table().contains_key(f.slot())
+                        &&& forall|slot:u32| #[trigger] old(self).table().contains_key(slot) ==>
+                            old(self).table()[slot].description != f.description()
+                        &&& final(self).table() == old(self).table().insert(f.slot(),Descriptor {
+                            description:f.description(),close_on_exec: flags & OFlags::CLOEXEC != 0,
+                        })
+                        &&& (path@ == b"."@ && flags == (OFlags::RDONLY | OFlags::DIRECTORY |
+                             OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::LARGEFILE) && mode == 0) ==> f.identity() == at.inode
+                        &&& f.observation() is Ready && !f.locked()
+                    }
+                };
+        fn close(&mut self, slot:u32) -> (raw:i32)
+            requires old(self).table().contains_key(slot),
+            ensures final(self).table() == old(self).table().remove(slot),
+                final(self).closes() == old(self).closes().push(slot);
+    }
+}
+
+#[verus_spec(r =>
+    requires live(old(io).table(),*at),
+    ensures final(io).closes() == old(io).closes(), match r {
+        Err(e) => e != EINTR && final(io).table() == old(io).table(),
+        Ok(f) => {
+            &&& live(final(io).table(),*at) && f.description() != at.description
+            &&& final(io).table() == old(io).table().insert(f.slot(),Descriptor {description:f.description(),close_on_exec:flags & OFlags::CLOEXEC != 0})
+            &&& !old(io).table().contains_key(f.slot())
+            &&& path@ == b"."@ && flags == (OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC) && mode == 0 ==> f.identity() == at.inode
+            &&& f.observation() is Ready && !f.locked()
+        }
+    },
+)]
+fn retry_open<K: Linux>(
+    io: &mut K,
+    at: &Owner,
+    path: &[u8],
+    flags: u32,
+    mode: u32,
+) -> Result<K::File, i32> {
+    #[verus_spec(
+        invariant io.table() == old(io).table(), io.closes() == old(io).closes(), live(io.table(),*at),
+        decreases io.interrupts(),
+    )]
+    loop {
+        proof! {
+            let large = OFlags::LARGEFILE;
+            let cloexec = OFlags::CLOEXEC;
+            assert(OFlags::LARGEFILE & OFlags::CLOEXEC == 0) by(compute);
+            assert(((flags | large) & cloexec) == (flags & cloexec)) by(bit_vector) requires large & cloexec == 0;
+        }
+        include!(concat!(env!("RUST_SCRATCH"), "/retry.rs"));
+    }
+}
+
+#[verus_spec(r =>
+    requires live(old(io).table(),*at),
+    ensures final(io).closes()==old(io).closes(), live(final(io).table(),*at), match r {
+        Err(e) => e != EINTR && final(io).table()==old(io).table(),
+        Ok(f) => f.description()!=at.description && !old(io).table().contains_key(f.slot()) &&
+            final(io).table()==old(io).table().insert(f.slot(),Descriptor {description:f.description(),close_on_exec:true}) &&
+            (path@==b"."@ ==> f.identity()==at.inode) && f.observation() is Ready && !f.locked(),
+    },
+)]
+fn open_directory<K: Linux>(io: &mut K, at: &Owner, path: &[u8]) -> Result<K::File, i32> {
+    proof! {
+        assert(((OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC) & OFlags::CLOEXEC) != 0) by(compute);
+    }
+    include!(concat!(env!("RUST_SCRATCH"), "/open.rs"))
+}
+
+enum TryLockError {
+    WouldBlock,
+    Error(i32),
+}
+
+#[verus_spec(r =>
+    requires old(file).observation() is Ready, !old(file).locked(),
+    ensures final(file).description()==old(file).description(), final(file).identity()==old(file).identity(),
+        match r {
+            Ok(()) => final(file).locked() && final(file).observation() == Observation::Lock(Ok(true))
+                && !(old(file).blocker() matches Some(other) && other != old(file).description()),
+            Err(TryLockError::WouldBlock) => !final(file).locked() && final(file).observation() == Observation::Lock(Ok(false))
+                && (old(file).blocker() matches Some(other) && other != old(file).description()),
+            Err(TryLockError::Error(e)) => !final(file).locked() && e != EWOULDBLOCK && final(file).observation() == Observation::Lock(Err(e)),
+        },
+)]
+fn std_try_lock<F: File>(file: &mut F) -> Result<(), TryLockError> {
+    include!(concat!(env!("RUST_SCRATCH"), "/flock.rs"))
+}
+
+verus! {
+    struct LockedDirectory<F> { file:F, path:u64 }
+    impl<F:File> Cleanup for LockedDirectory<F> {
+        type Error=i32;
+        closed spec fn identity(&self)->FileIdentity {self.file.identity()}
+        closed spec fn description(&self)->int {self.file.description()}
+        closed spec fn locked(&self)->bool {self.file.locked()}
+        closed spec fn observation(&self)->Observation<i32>{self.file.observation()}
+        fn try_lock(&mut self)->(r:Result<bool,i32>) {self.probe()}
+        fn opened_identity(&mut self)->(r:Result<FileIdentity,i32>) {self.file.opened_identity()}
+        fn path_identity(&mut self)->(r:Result<Option<FileIdentity>,i32>) {self.file.binding_at(self.path)}
+        fn remove(&mut self)->(r:Result<(),i32>) {self.file.remove_at(self.path)}
+    }
+
+    impl<F:File> LockedDirectory<F> {
+        fn probe(&mut self)->(r:Result<bool,i32>)
+            requires old(self).observation() is Ready, !old(self).locked(),
+            ensures final(self).identity()==old(self).identity(), final(self).description()==old(self).description(),
+                final(self).observation()==Observation::Lock(r), final(self).locked()==(r==Ok(true)),
+                (old(self).file.blocker() matches Some(other) && other!=old(self).description()) ==> r != Ok(true),
+                r == Ok(false) ==> (old(self).file.blocker() matches Some(other) && other!=old(self).description()),
+        {
+            include!(concat!(env!("RUST_SCRATCH"),"/probe.rs"))
+        }
+    }
+    struct ScratchLease<K> { kernel:K, path:u64, stage:Ghost<LeasePhase<i32>> }
+    impl<K:Linux> ScratchLease<K> {
+        fn independent(&mut self,lease:&Owner)->(r:Result<LockedDirectory<K::File>,i32>)
+            requires live(old(self).kernel.table(),*lease),
+            ensures live(final(self).kernel.table(),*lease), final(self).kernel.closes()==old(self).kernel.closes(),
+                match r {
+                    Ok(d) => d.path==old(self).path && d.file.identity()==lease.inode &&
+                        d.file.description()!=lease.description && d.file.observation() is Ready && !d.file.locked() &&
+                        !old(self).kernel.table().contains_key(d.file.slot()) &&
+                        final(self).kernel.table()==old(self).kernel.table().insert(d.file.slot(),Descriptor {description:d.file.description(),close_on_exec:true}),
+                    Err(e) => e!=EINTR && final(self).kernel.table()==old(self).kernel.table(),
+                },
+        {
+            include!(concat!(env!("RUST_SCRATCH"),"/independent.rs"))
+        }
+        fn relinquish(&mut self,lease:Owner)
+            requires live(old(self).kernel.table(),lease),
+            ensures final(self).kernel.table()==old(self).kernel.table().remove(lease.slot),
+                final(self).kernel.closes()==old(self).kernel.closes().push(lease.slot),
+        {
+            include!(concat!(env!("RUST_SCRATCH"),"/relinquish.rs"))
+        }
+    }
+    impl<K:Linux> Reopen for ScratchLease<K> {
+        type Lease=Owner;
+        type Directory=LockedDirectory<K::File>;
+        closed spec fn identity(lease:Owner)->FileIdentity {lease.inode}
+        closed spec fn description(lease:Owner)->int {lease.description as int}
+        closed spec fn owns(&self,lease:Owner)->bool {live(self.kernel.table(),lease)}
+        closed spec fn phase(&self)->LeasePhase<i32> {self.stage@}
+        fn independent(&mut self,lease:&Owner)->(r:Result<Self::Directory,i32>) {
+            let result=ScratchLease::independent(self,lease);
+            proof {self.stage=Ghost(LeasePhase::Reopened(lease.inode,match result {Ok(_)=>Ok(()),Err(e)=>Err(e)}));}
+            result
+        }
+        fn relinquish(&mut self,lease:Owner) {
+            ScratchLease::relinquish(self,lease);
+            proof {self.stage=Ghost(LeasePhase::Released(lease.inode,old(self).stage@->Reopened_1));}
+        }
+    }
+}
+
+#[verus_spec(
+    requires live(old(io).table(),owner),
+    ensures final(io).table()==old(io).table().remove(owner.slot),
+        final(io).closes()==old(io).closes().push(owner.slot),
+)]
+fn close_owned<K: Linux>(io: &mut K, owner: Owner) {
+    include!(concat!(env!("RUST_SCRATCH"), "/close.rs"));
+}

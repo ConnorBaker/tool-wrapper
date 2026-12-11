@@ -20,7 +20,7 @@ pub(super) struct Cursor {
 }
 
 impl Cursor {
-    pub(super) closed spec fn valid(&self) -> bool {
+    pub(super) open spec fn valid(&self) -> bool {
         self.bytes@.len() == self.used && self.available + self.used <= usize::MAX
     }
 
@@ -28,7 +28,7 @@ impl Cursor {
         ensures r.valid(), r.available == available, r.used == 0,
     { Cursor { available, used: 0, initialized: false, bytes: Ghost(Seq::empty()) } }
 
-    fn capacity(&self) -> (n: usize) ensures n == self.available, { self.available }
+    pub(super) fn capacity(&self) -> (n: usize) ensures n == self.available, { self.available }
 
     fn written(&self) -> (n: usize) ensures n == self.used, { self.used }
 
@@ -56,16 +56,16 @@ impl Cursor {
         self.initialized = true;
     }
 
-    fn advance(&mut self, n: usize, sub: &Self)
+    pub(super) fn advance(&mut self, n: usize, Ghost(bytes): Ghost<Seq<u8>>)
         requires old(self).valid(), n <= old(self).available,
-            sub.bytes@.len() == n,
+            bytes.len() == n,
         ensures final(self).valid(), final(self).used == old(self).used + n,
             final(self).available + n == old(self).available,
-            final(self).bytes@ == old(self).bytes@ + sub.bytes@,
+            final(self).bytes@ == old(self).bytes@ + bytes,
     {
         self.available -= n;
-        self.used += n;
-        self.bytes = Ghost(self.bytes@ + sub.bytes@);
+        include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/cursor_advance.rs"));
+        self.bytes = Ghost(self.bytes@ + bytes);
     }
 }
 
