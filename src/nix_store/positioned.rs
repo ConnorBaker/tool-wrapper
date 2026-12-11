@@ -109,10 +109,19 @@ verus! {
 
 proof_trait! {
     trait Reader {
-        spec { spec fn reads(&self) -> Seq<Read<Self::Error>>; }
+        spec {
+            spec fn reads(&self) -> Seq<Read<Self::Error>>;
+            spec fn source(&self) -> (i32, Seq<u8>);
+            spec fn admissible(&self) -> bool;
+        }
         type Error;
         fn read(&mut self, offset: u64, block: &mut [u8]) -> (r: Result<(), Self::Error>) {
-            ensures final(block)@.len() == old(block)@.len(),
+            requires old(self).admissible(), old(block).len() > 0,
+                offset + old(block).len() <= old(self).source().1.len(),
+                offset + old(block).len() <= u64::MAX,
+            ensures final(self).admissible(),
+                final(self).source() == old(self).source(),
+                final(block)@.len() == old(block)@.len(),
                 final(self).reads() == old(self).reads().push(Read {
                     offset, length: old(block).len(),
                     reply: match r { Ok(()) => Ok(final(block)@), Err(error) => Err(error) },
@@ -122,8 +131,9 @@ proof_trait! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(file).reads().len() == 0,
-    ensures finished(final(file).reads(),size,r),
+    requires old(file).admissible(), old(file).reads().len() == 0, size <= old(file).source().1.len(),
+    ensures finished(final(file).reads(),size,r), final(file).admissible(),
+        final(file).source() == old(file).source(),
 ))]
 pub(super) fn scan_file<F: Reader>(file: &mut F, size: u64) -> Result<bool, F::Error> {
     if size < HASH_LEN as u64 {
@@ -135,7 +145,9 @@ pub(super) fn scan_file<F: Reader>(file: &mut F, size: u64) -> Result<bool, F::E
     let mut offset = 0u64;
     proof! { scan_from_zero(observed(file.reads())); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant size >= HASH_LEN, offset <= size, buffer.len() == capacity,
+        invariant size >= HASH_LEN, offset <= size <= file.source().1.len(),
+            file.admissible(), file.source() == old(file).source(),
+            buffer.len() == capacity,
             capacity == if size < BLOCK_SIZE { size as int } else { BLOCK_SIZE as int },
             scheduled(file.reads(),size),
             file.reads().len() == 0 || file.reads().last().reply is Ok,

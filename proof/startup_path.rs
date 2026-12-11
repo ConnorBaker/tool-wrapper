@@ -29,8 +29,10 @@ verus! {
 }
 
 proof_trait! {
-    trait Link {
+    pub(super) trait Link {
         spec {
+            type Frame;
+            spec fn frame(&self) -> Self::Frame;
             spec fn log(&self) -> Seq<Lookup<Self::Error>>;
             spec fn target(&self) -> Seq<u8>;
         }
@@ -46,6 +48,7 @@ proof_trait! {
         fn read_link(&mut self, path: &[u8], capacity: usize) -> (reply: Result<Vec<u8>, Self::Error>) {
             requires capacity > 0,
             ensures final(self).target() == old(self).target(),
+                final(self).frame() == old(self).frame(),
                 final(self).log() == old(self).log().push((path@, capacity, reply)),
                 reply matches Ok(bytes) ==> bytes@ == old(self).target().take(
                     if capacity <= old(self).target().len() { capacity as int } else { old(self).target().len() as int }
@@ -56,12 +59,12 @@ proof_trait! {
 
 #[verus_spec(result =>
     requires old(io).log().len() == 0,
-    ensures resolution(final(io).log(), p@, old(io).target(), result),
+    ensures resolution(final(io).log(), p@, old(io).target(), result), final(io).frame() == old(io).frame(),
 )]
 fn read_link<I: Link>(io: &mut I, p: &[u8]) -> Result<Vec<u8>, I::Error> {
     let mut capacity = include!(concat!(env!("RUST_EXEC_TAIL"), "/link_capacity.rs"));
     #[verus_spec(
-        invariant io.target() == old(io).target(), capacity >= 256, ordered(io.log(),p@),
+        invariant io.target() == old(io).target(), io.frame() == old(io).frame(), capacity >= 256, ordered(io.log(),p@),
             io.log().len() > 0 ==> filled(io.log().last()) && io.log().last().1 < capacity,
         decreases if capacity <= io.target().len() { io.target().len() + 1 - capacity } else { 0 },
     )]
@@ -92,7 +95,7 @@ fn read_link<I: Link>(io: &mut I, p: &[u8]) -> Result<Vec<u8>, I::Error> {
 
 #[verus_spec(result =>
     requires old(io).log().len() == 0,
-    ensures resolution(final(io).log(), (b"/proc/self/exe")@, old(io).target(), result),
+    ensures resolution(final(io).log(), (b"/proc/self/exe")@, old(io).target(), result), final(io).frame() == old(io).frame(),
 )]
 fn installed_executable<I: Link>(io: &mut I) -> Result<Vec<u8>, I::Error> {
     read_link(
@@ -121,7 +124,7 @@ verus! {
 
     // The kernel supplied an absolute pathname with ordinary last and
     // penultimate components. Earlier bytes are kept by both Rust slices.
-    spec fn installed_name(path: Seq<u8>, name: int, parent: int) -> bool {
+    pub(super) closed spec fn installed_name(path: Seq<u8>, name: int, parent: int) -> bool {
         &&& final_component(path,name)
         &&& name != 1 ==> final_component(path.take(directory_end(name)),parent)
     }
@@ -251,15 +254,19 @@ verus! {
         result
     }
 
-    fn adjacent<I: Link>(io: &mut I, original: Option<Vec<u8>>,
+    pub(super) fn adjacent<I: Link>(io: &mut I, original: Option<Vec<u8>>,
         Ghost(name): Ghost<int>, Ghost(parent): Ghost<int>,
     ) -> (reply:Result<(Vec<u8>,Vec<u8>),I::Error>)
         requires old(io).log().len() == 0, installed_name(old(io).target(),name,parent),
-        ensures match reply {
+        ensures final(io).frame() == old(io).frame(), final(io).log().len() > 0, match reply {
             Ok((vendor,argv0)) => {
                 let target = old(io).target();
                 &&& vendor@ == target.take(name).push(b'.') + target.skip(name) + command_words::WRAPPED@
                 &&& argv0@ == match original { Some(word) => word@, None => target.skip(name) }
+                &&& vendor@.contains(b'/')
+                &&& nul_free(target) ==> nul_free(vendor@)
+                    && (original matches Some(word) ==> nul_free(word@) ==> nul_free(argv0@))
+                    && (original is None ==> nul_free(argv0@))
                 &&& final(io).log().last().2 matches Ok(bytes) && bytes@ == target
             },
             Err(e) => final(io).log().last().2 == Err(e),
@@ -268,6 +275,7 @@ verus! {
         let path = installed_executable(io)?;
         let parts = resolved(&path,Ghost(name),Ghost(parent));
         let selected = command_words::tool_names(&parts,None,original).unwrap();
+        proof { assert(selected.vendor@[0] == b'/'); }
         Ok((selected.vendor,selected.argv0))
     }
 }

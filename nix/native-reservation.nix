@@ -1,0 +1,92 @@
+{
+  runCommand,
+  rustPlatform,
+  vendor,
+  src,
+}:
+runCommand "native-publication-reservation" { } ''
+  mkdir -p "$out"
+  cd ${vendor}/tempfile-3.27.0
+  sha256sum --check <<'HASHES'
+  d182721b62c126916b73bb4865ced5d3637bd1a4a77d27ea9e9708973e5f9493  src/lib.rs
+  f70d9ecc5a778a01c783dd84baaa6ab81ab48a6faac0693cfec124ee42db421b  src/util.rs
+  cc7d8eace0fff11cb342158d2885d5637bfb14b24ef30755e808554772039c5f  src/error.rs
+  d144325a6528a9a6e7c78a42e0eec42ee401c3b834ef5851376323725756f219  src/dir/mod.rs
+  fd1f2162b5fd741f6395c8ef0b34c2430fe9ffb1414bc381c17d5193828e3806  src/dir/imp/unix.rs
+  HASHES
+  take() {
+    printf '{\n'
+    sed -n "$1" "$2"
+    printf '}\n'
+  }
+
+  # Lower Unix path and permission views to borrowed bytes and mode bits.
+  output=${src}/src/output.rs
+  awk '/^    fn create\(&mut self, parent: &\[u8\], stem: &\[u8\], mode: u32\)/,/^    }/' "$output" |
+    sed '1d;$d' | sed -e 's/OsStr::from_bytes(stem)/stem/;s/Permissions::from_mode(\([^)]*\))/\1/;s/OsStr::from_bytes(parent)/io, parent/' > "$out/adapter.rs"
+  awk '/^    fn directory_path\(directory: &TempDir\)/,/^    }/' "$output" |
+    sed '1d;$d;s/\.as_os_str()\.as_bytes()//' > "$out/directory-path.rs"
+  take '380p' src/dir/mod.rs | sed 's/self.path.as_ref()/self.path.as_slice()/' > "$out/owner-path.rs"
+  take '500,502p' src/dir/mod.rs | sed 's/remove_dir_all(self.path())/io.remove_dir_all(self.path())/' > "$out/owner-drop.rs"
+
+  # Keep the builder's fields and assignments. The shipping call uses an empty
+  # suffix, the default random length and automatic cleanup.
+  sed -n '194,195p' src/lib.rs > "$out/constants.rs"
+  take '229,236p' src/lib.rs | sed 's/crate:://;s/OsStr::new("\.tmp")/b".tmp"/;s/OsStr::new("")/b""/' > "$out/builder.rs"
+  take '327,328p' src/lib.rs | sed 's/prefix.as_ref()/prefix/' > "$out/prefix.rs"
+  take '461,462p' src/lib.rs > "$out/permissions.rs"
+  take '622,628p' src/lib.rs | sed -e 's/util::create_helper(/create_helper(io,/' -e 's/dir.as_ref()/dir/' \
+    -e 's/|path| dir::create(path, self.permissions.as_ref(), self.disable_cleanup)/self.permissions, self.disable_cleanup/' > "$out/tempdir.rs"
+
+  # An ASCII character's encoding is one byte. The random generator and
+  # filesystem replies supply those bytes and observations.
+  {
+    echo '{'
+    sed -n '12,13p' src/util.rs | sed 's/OsString::with_capacity(capacity)/Vec::new()/;s/buf.push(prefix)/buf.extend_from_slice(prefix)/'
+    echo 'buf }'
+  } > "$out/name-initial.rs"
+  sed -n '18p' src/util.rs | sed 's/buf.push(suffix);/buf.extend_from_slice(suffix)/' > "$out/name-end.rs"
+  grep -Fxq '    for c in repeat_with(|| rng.alphanumeric()).take(rand_len) {' src/util.rs
+  grep -Fxq '    for i in 0..num_retries {' src/util.rs
+  sed -n '16p' src/util.rs | sed 's/c.encode_utf8(\&mut char_buf)/c/;s/;$/ /' > "$out/name-push.rs"
+  sed -n '39,43p' src/util.rs | sed 's/crate:://;s/let num_retries = //;s/^    };/    }/' > "$out/retries.rs"
+  sed -n '67p' src/util.rs | sed 's/let path = base.join(tmpname(\&mut rng, prefix, suffix, random_len));/join(base, \&name)/' > "$out/candidate.rs"
+  take '68,74p' src/util.rs | sed -e 's/f(path)/reply/' \
+    -e 's/e.kind() == io::ErrorKind::AlreadyExists/I::collision(e)/' \
+    -e 's/e.kind() == io::ErrorKind::AddrInUse/I::in_use(e)/' > "$out/reply.rs"
+  grep -Fq 'if !base.is_absolute() {' src/util.rs
+  grep -Fq 'too many temporary files exist' src/util.rs
+  grep -Fq 'let mut dir_options = std::fs::DirBuilder::new();' src/dir/imp/unix.rs
+  sed -n '16p' src/dir/imp/unix.rs | sed 's/dir_options.mode(p.mode());/mode = p/' > "$out/set-mode.rs"
+  # Lower the two Result maps to their branches. On error the context owns
+  # the original candidate and the original error. On success TempDir owns it.
+  {
+    echo '{'
+    grep -Fxq '        .create(&path)' src/dir/imp/unix.rs
+    echo 'match raw {'
+    sed -n '22,25p' src/dir/imp/unix.rs | sed -e 's/\.map(|_| TempDir {/Ok(()) => Ok(TempDir {/' \
+      -e 's/path.into_boxed_path()/path/' -e 's/})$/}),/'
+    sed -n '21p' src/dir/imp/unix.rs | sed 's/\.with_err_path(|| \&path)/Err(error) => Err(Error::AtPath(error, path)),/'
+    echo '} }'
+  } > "$out/mkdir.rs"
+  grep -Fq 'io::Error::new(' src/error.rs
+  grep -Fq 'e.kind(),' src/error.rs
+
+  # The normal relative-component branch of the pinned Unix PathBuf push.
+  cd ${rustPlatform.rustLibSrc}
+  sha256sum --check <<'HASHES'
+  a41beffcf2ecd2b331c71cc7d6d2e7ca18f85e613106abee770821dd0e53be14  std/src/path.rs
+  HASHES
+  {
+    echo '{'
+    echo 'let mut path = copy_path(base);'
+    sed -n '1344p' std/src/path.rs | sed 's/let mut need_sep = buf.last().map(|c| !is_sep_byte(\*c)).unwrap_or(false);/let need_sep = !base.is_empty() \&\& base.last() != Some(\&b\x27\/\x27);/'
+    sed -n '1415,1419p' std/src/path.rs | sed -e 's/} else if/if/' \
+      -e 's/self.inner.push(MAIN_SEPARATOR_STR);/path.push(b\x27\/\x27);/' \
+      -e 's/self.inner.push(path);/path.extend_from_slice(name);/'
+    echo 'path }'
+  } > "$out/join.rs"
+  grep -Fq 'self._join(path.as_ref())' std/src/path.rs
+  grep -Fq 'let mut buf = self.to_path_buf();' std/src/path.rs
+  for file in "$out"/*.rs; do test -s "$file"; done
+''

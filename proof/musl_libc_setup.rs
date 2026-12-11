@@ -49,7 +49,11 @@ verus! {
     ensures addresses.0 == env_address,
         addresses.1 == env_address + (stop@ as int + 1) * WORD,
 )]
-fn environment_addresses(env_address: usize, envp: &[usize], stop: Ghost<usize>) -> (usize, usize) {
+pub(super) fn environment_addresses(
+    env_address: usize,
+    envp: &[usize],
+    stop: Ghost<usize>,
+) -> (usize, usize) {
     let environ = include!(concat!(env!("MUSL_STARTUP"), "/environ.rs"));
     let mut i: usize = 0;
     #[verus_spec(

@@ -17,7 +17,9 @@ use libc::SIGPIPE;
 verus! {
 
 pub(super) type Image = (DescriptorTable,usize);
-pub(super) type InstalledImage = (Seq<u8>, Seq<Vec<u8>>, Seq<Vec<u8>>, Map<u32, int>, usize);
+// Process identity, current directory identity, and the thread's blocked set.
+pub(super) type ProcessContext = (i32, int, Set<i32>);
+pub(super) type InstalledImage = (Seq<u8>, Seq<Vec<u8>>, Seq<Vec<u8>>, Map<u32, int>, usize, ProcessContext);
 type Observations = Seq<(Probe,Reading)>;
 
 #[derive(Clone, Copy)]
@@ -29,28 +31,38 @@ pub(super) struct Action { pub(super) sa_sigaction: usize }
 pub(super) enum Errno { Clear, Pending(i32), Read(i32) }
 
 pub(super) trait Linux {
+    type Auxiliary;
     spec fn image(&self) -> Image;
+    spec fn frame(&self) -> (ProcessContext,Self::Auxiliary);
     spec fn installed(&self) -> Option<InstalledImage>;
     spec fn errno_state(&self) -> Errno;
     spec fn interrupts(&self) -> nat;
+    spec fn faithful_capture(&self) -> bool;
 
     fn get_flags(&mut self, fd:i32, command:i32) -> (raw:i32)
         requires 0 <= fd < 3, command == libc::F_GETFD, !(old(self).errno_state() is Pending),
-        ensures final(self).image() == old(self).image(),
+        ensures final(self).image() == old(self).image(), final(self).installed() == old(self).installed(),
+            final(self).frame() == old(self).frame(),
+            final(self).faithful_capture() == old(self).faithful_capture(),
             (raw < 0) == (final(self).errno_state() is Pending),
             raw >= 0 ==> final(self).errno_state() == Errno::Clear,
             raw == -1 || old(self).image().0.contains_key(fd as u32) &&
                 raw == if old(self).image().0[fd as u32].close_on_exec { libc::FD_CLOEXEC } else { 0 },
             final(self).errno_state() == Errno::Pending(libc::EBADF) ==> !old(self).image().0.contains_key(fd as u32),
+            old(self).faithful_capture() && final(self).errno_state() != Errno::Pending(libc::EINTR) ==>
+                (raw >= 0) == old(self).image().0.contains_key(fd as u32),
             final(self).errno_state() == Errno::Pending(libc::EINTR) ==> final(self).interrupts() < old(self).interrupts(),
         no_unwind;
 
     fn sigaction(&mut self, signal:i32, input:Option<Action>, output:&mut Option<Action>) -> (raw:i32)
         requires signal == SIGPIPE, input is None, (*old(output)) is None, !(old(self).errno_state() is Pending),
-        ensures final(self).image() == old(self).image(),
+        ensures final(self).image() == old(self).image(), final(self).installed() == old(self).installed(),
+            final(self).frame() == old(self).frame(),
+            final(self).faithful_capture() == old(self).faithful_capture(),
             (raw < 0) == (final(self).errno_state() is Pending),
             raw >= 0 ==> final(self).errno_state() == Errno::Clear,
             raw == -1 || raw == 0 && *final(output) == Some(Action { sa_sigaction: old(self).image().1 }),
+            old(self).faithful_capture() && final(self).errno_state() != Errno::Pending(libc::EINTR) ==> raw == 0,
             final(self).errno_state() == Errno::Pending(libc::EINTR) ==> final(self).interrupts() < old(self).interrupts(),
         no_unwind;
 
@@ -58,6 +70,7 @@ pub(super) trait Linux {
         requires 0 <= fd < 3, command == libc::F_SETFD, flags == libc::FD_CLOEXEC, !(old(self).errno_state() is Pending),
         ensures raw == 0 || raw == -1,
             final(self).installed() == old(self).installed(),
+            final(self).frame() == old(self).frame(),
             (raw == -1) == (final(self).errno_state() is Pending),
             raw == 0 ==> final(self).errno_state() == Errno::Clear,
             raw == 0 ==> old(self).image().0.contains_key(fd as u32),
@@ -72,6 +85,7 @@ pub(super) trait Linux {
             old(self).image().1 != libc::SIG_ERR,
         ensures (raw == libc::SIG_ERR) == (final(self).errno_state() is Pending),
             final(self).installed() == old(self).installed(),
+            final(self).frame() == old(self).frame(),
             raw != libc::SIG_ERR ==> raw == old(self).image().1 && final(self).errno_state() == Errno::Clear,
             final(self).image() == (old(self).image().0, if raw == libc::SIG_ERR { old(self).image().1 } else { action }),
         no_unwind;
@@ -80,7 +94,9 @@ pub(super) trait Linux {
         requires old(self).errno_state() is Pending,
         ensures old(self).errno_state() == Errno::Pending(errno), final(self).errno_state() == Errno::Read(errno),
             final(self).installed() == old(self).installed(),
+            final(self).frame() == old(self).frame(),
             final(self).image() == old(self).image(), final(self).interrupts() == old(self).interrupts(),
+            final(self).faithful_capture() == old(self).faithful_capture(),
         no_unwind;
 }
 
@@ -98,6 +114,14 @@ spec fn describes(image: Image, entry: (Probe,Reading)) -> bool {
     }
 }
 
+spec fn reliable_reply(image:Image, entry:(Probe,Reading)) -> bool {
+    let (probe, reply) = entry;
+    reply.result >= 0 || reply.errno != libc::EINTR ==> match probe {
+        Probe::Flags(fd) => (reply.result >= 0) == image.0.contains_key(fd as u32),
+        Probe::Pipe => reply.result == 0,
+    }
+}
+
 fn handler_of(action:Option<Action>) -> (r:usize)
     requires action is Some,
     ensures r == action.unwrap().sa_sigaction,
@@ -109,6 +133,10 @@ fn handler_of(action:Option<Action>) -> (r:usize)
 fn observe<K:Linux>(kernel:&mut K, probe:Probe) -> (r:Reading)
     requires !(old(kernel).errno_state() is Pending), probe matches Probe::Flags(fd) ==> 0 <= fd < 3,
     ensures final(kernel).image() == old(kernel).image(), describes(old(kernel).image(),(probe,r)),
+        final(kernel).installed() == old(kernel).installed(),
+        final(kernel).frame() == old(kernel).frame(),
+        final(kernel).faithful_capture() == old(kernel).faithful_capture(),
+        old(kernel).faithful_capture() ==> reliable_reply(old(kernel).image(),(probe,r)),
         final(kernel).errno_state() == if r.result < 0 { Errno::Read(r.errno) } else { Errno::Clear },
         r.result < 0 && r.errno == libc::EINTR ==> final(kernel).interrupts() < old(kernel).interrupts(),
     no_unwind
@@ -120,6 +148,7 @@ struct StartupQueries<K:Linux> {
     permission: Tracked<PermissionU8>,
     log: Ghost<Observations>,
     saved: Ghost<bool>,
+    initial: Ghost<(bool,Option<InstalledImage>)>,
 }
 
 impl<K:Linux> StartupQueries<K> {
@@ -127,12 +156,16 @@ impl<K:Linux> StartupQueries<K> {
     spec fn connected(&self) -> bool {
         &&& self.word.id() == self.permission@.id()
         &&& !(self.kernel.errno_state() is Pending)
+        &&& self.kernel.faithful_capture() == self.initial@.0 && self.kernel.installed() == self.initial@.1
         &&& forall|i:int| 0 <= i < self.log@.len() ==> describes(self.kernel.image(), #[trigger] self.log@[i])
+        &&& self.initial@.0 ==> forall|i:int| 0 <= i < self.log@.len() ==>
+            reliable_reply(self.kernel.image(), #[trigger] self.log@[i])
     }
 }
 
 impl<K:Linux> Capture for StartupQueries<K> {
-    closed spec fn observed(&self) -> Image { self.kernel.image() }
+    type Observation = (Image, (bool,Option<InstalledImage>), (ProcessContext,K::Auxiliary));
+    closed spec fn observed(&self) -> Self::Observation { (self.kernel.image(),self.initial@,self.kernel.frame()) }
     closed spec fn reads(&self) -> Observations { self.log@ }
     closed spec fn stored(&self) -> Option<u8> {
         if self.saved@ { Some(self.permission@.value()) } else { None }
@@ -148,6 +181,11 @@ impl<K:Linux> Capture for StartupQueries<K> {
             assert(libc::EINTR == caller::INTERRUPTED);
             assert forall|i:int| 0<= i < self.log@.len() implies describes(self.kernel.image(), #[trigger] self.log@[i]) by {
                 if i < previous.len() { assert(self.log@[i] == previous[i]); }
+            }
+            if self.initial@.0 {
+                assert forall|i:int| 0<= i < self.log@.len() implies reliable_reply(self.kernel.image(), #[trigger] self.log@[i]) by {
+                    if i < previous.len() { assert(self.log@[i] == previous[i]); }
+                }
             }
         }
         r
@@ -174,13 +212,16 @@ fn load(word:&AtomicU8, permission:Tracked<&PermissionU8>) -> (state:CallerState
     ensures caller::decodes(permission@.value(),state),
 { include!(concat!(env!("NATIVE_INVOCATION"), "/load.rs")) }
 
-proof fn answer_sources(image:Image, log:Observations)
+proof fn answer_sources(image:Image, log:Observations, faithful:bool)
     requires caller::scheduled(log),
         forall|i:int| 0 <= i < log.len() ==> describes(image, #[trigger] log[i]),
+        faithful ==> forall|i:int| 0 <= i < log.len() ==> reliable_reply(image, #[trigger] log[i]),
     ensures forall|i:int| 0 <= i < caller::answers(log).len() ==> {
         let entry = #[trigger] caller::answers(log)[i];
         describes(image,entry) && entry.0 == if i < 3 { Probe::Flags(i as i32) } else { Probe::Pipe }
-    },
+    }, faithful ==> forall|i:int| 0 <= i < caller::answers(log).len() ==>
+        reliable_reply(image, #[trigger] caller::answers(log)[i]) &&
+        (caller::answers(log)[i].1.result >= 0 || caller::answers(log)[i].1.errno != libc::EINTR),
     decreases log.len(),
 {
     reveal(Seq::filter);
@@ -188,42 +229,57 @@ proof fn answer_sources(image:Image, log:Observations)
         let prior = log.drop_last();
         let last = log.last();
         assert(log =~= prior.push(last));
-        answer_sources(image,prior);
+        assert(libc::EINTR == caller::INTERRUPTED);
+        answer_sources(image,prior,faithful);
     }
 }
 
-fn startup<K:Linux>(kernel:K) -> (r:(StartupQueries<K>, CallerState))
+pub(super) fn startup<K:Linux>(kernel:K) -> (r:(K, CallerState, Ghost<(Observations,u8)>))
     requires !(kernel.errno_state() is Pending),
-    ensures r.0.observed() == kernel.image(), !(r.0.kernel.errno_state() is Pending),
-        r.0.stored() matches Some(bits) && caller::captured(r.0.reads(),libc::SIG_IGN,bits),
-        ({
-            let answers = caller::answers(r.0.reads());
-            &&& forall|fd:u32| fd < 3 ==> r.1.closed_stdio@[fd as int] == ((#[trigger] answers[fd as int]).1.result < 0)
-            &&& r.1.sigpipe_ignored == (answers[3].1.result == 0 && kernel.image().1 == libc::SIG_IGN)
-        }),
+    ensures r.0.image() == kernel.image(), !(r.0.errno_state() is Pending), r.0.installed() == kernel.installed(),
+        r.0.frame() == kernel.frame(),
+        caller::captured(r.2@.0,libc::SIG_IGN,r.2@.1), caller::decodes(r.2@.1,r.1),
+        kernel.faithful_capture() ==> inherited(r.1,kernel.image()),
 {
     let (word,permission) = include!(concat!(env!("NATIVE_INVOCATION"), "/word.rs"));
-    let mut io = StartupQueries { kernel, word, permission, log:Ghost(Seq::empty()), saved:Ghost(false) };
+    let ghost initial = (kernel.faithful_capture(),kernel.installed());
+    let mut io = StartupQueries { kernel, word, permission, log:Ghost(Seq::empty()), saved:Ghost(false), initial:Ghost(initial) };
     include!(concat!(env!("NATIVE_INVOCATION"), "/capture.rs"));
     proof { use_type_invariant(&io); }
     let state = load(&io.word,Tracked(io.permission.borrow()));
+    let ghost bits = io.permission@.value();
     proof {
+        use_type_invariant(&io);
+        assert(io.initial@ == initial);
+        assert(io.reads() == io.log@);
         let final_reads = caller::answers(io.reads());
-        answer_sources(io.kernel.image(),io.reads());
+        assert(caller::captured(io.reads(),libc::SIG_IGN,bits) && caller::decodes(bits,state));
+        answer_sources(io.kernel.image(),io.reads(),initial.0);
         assert(final_reads[3].0 == Probe::Pipe);
-        assert forall|fd:u32| fd < 3 implies state.closed_stdio@[fd as int] ==
-            ((#[trigger] final_reads[fd as int]).1.result < 0) by {
-            assert(fd == 0 || fd == 1 || fd == 2);
+        if initial.0 {
+            assert(final_reads[3].1.result == 0);
+            assert forall|fd:u32| fd < 3 implies #[trigger] state.closed_stdio@[fd as int] ==
+                !io.kernel.image().0.contains_key(fd) by {
+                let answer = final_reads[fd as int];
+                assert(answer.0 == Probe::Flags(fd as i32));
+                assert(fd == 0 || fd == 1 || fd == 2);
+            }
         }
     }
-    (io,state)
+    (io.kernel,state,Ghost((io.log@,bits)))
 }
 
-fn last_error<K:Linux>(kernel:&mut K) -> (r:i32)
+pub(super) open spec fn inherited(state:CallerState,image:Image) -> bool {
+    &&& forall|fd:u32| fd < 3 ==> #[trigger] state.closed_stdio@[fd as int] == !image.0.contains_key(fd)
+    &&& state.sigpipe_ignored == (image.1 == libc::SIG_IGN)
+}
+
+pub(super) fn last_error<K:Linux>(kernel:&mut K) -> (r:i32)
     requires old(kernel).errno_state() is Pending,
     ensures final(kernel).errno_state() == Errno::Read(r), final(kernel).image() == old(kernel).image(),
         final(kernel).installed() == old(kernel).installed(),
-        old(kernel).errno_state() == Errno::Pending(r),
+        final(kernel).frame() == old(kernel).frame(),
+        old(kernel).errno_state() == Errno::Pending(r), final(kernel).interrupts() == old(kernel).interrupts(),
     no_unwind
 { include!(concat!(env!("NATIVE_INVOCATION"), "/last_error.rs")) }
 
@@ -231,6 +287,7 @@ pub(super) fn default_pipe<K:Linux>(kernel:&mut K) -> (r:Result<(),i32>)
     requires !(old(kernel).errno_state() is Pending), old(kernel).image().1 != libc::SIG_ERR,
     ensures final(kernel).image().0 == old(kernel).image().0,
         final(kernel).installed() == old(kernel).installed(),
+        final(kernel).frame() == old(kernel).frame(),
         final(kernel).image().1 == if r is Ok { libc::SIG_DFL } else { old(kernel).image().1 },
         final(kernel).image().1 != libc::SIG_ERR,
         final(kernel).errno_state() == match r { Ok(()) => Errno::Clear, Err(e) => Errno::Read(e) },
@@ -245,6 +302,7 @@ fn set_descriptor_flags<K:Linux>(kernel:&mut K, fd:u32, flags:i32) -> (raw:i32)
     requires fd < 3, flags == libc::FD_CLOEXEC, !(old(kernel).errno_state() is Pending),
     ensures raw == 0 || raw == -1, (raw == -1) == (final(kernel).errno_state() is Pending),
         final(kernel).installed() == old(kernel).installed(),
+        final(kernel).frame() == old(kernel).frame(),
         raw == 0 ==> final(kernel).errno_state() == Errno::Clear,
         final(kernel).errno_state() == Errno::Pending(libc::EBADF) ==> !old(kernel).image().0.contains_key(fd),
         final(kernel).image() == (set_bit(old(kernel).image().0,fd,true,
@@ -256,6 +314,7 @@ fn mark<K:Linux>(kernel:&mut K,fd:u32) -> (r:Result<(),i32>)
     requires fd < 3, !(old(kernel).errno_state() is Pending),
     ensures !(final(kernel).errno_state() is Pending), final(kernel).image().1 == old(kernel).image().1,
         final(kernel).installed() == old(kernel).installed(),
+        final(kernel).frame() == old(kernel).frame(),
         final(kernel).image().0 == set_bit(old(kernel).image().0,fd,true,r),
         match final(kernel).errno_state() {
             Errno::Clear | Errno::Read(libc::EBADF) => r is Ok,
@@ -269,10 +328,11 @@ fn mark<K:Linux>(kernel:&mut K,fd:u32) -> (r:Result<(),i32>)
     out
 }
 
-fn ignore_sigpipe<K:Linux>(kernel:&mut K) -> (r:Result<(),i32>)
+pub(super) fn ignore_sigpipe<K:Linux>(kernel:&mut K) -> (r:Result<(),i32>)
     requires !(old(kernel).errno_state() is Pending), old(kernel).image().1 != libc::SIG_ERR,
     ensures !(final(kernel).errno_state() is Pending), final(kernel).image().0 == old(kernel).image().0,
         final(kernel).installed() == old(kernel).installed(),
+        final(kernel).frame() == old(kernel).frame(),
         final(kernel).image().1 != libc::SIG_ERR,
         final(kernel).image().1 == if r is Ok { libc::SIG_IGN } else { old(kernel).image().1 },
         final(kernel).errno_state() == match r { Ok(()) => Errno::Clear, Err(e) => Errno::Read(e) },
@@ -301,7 +361,9 @@ impl<K:Linux> Restore<K> {
 
 impl<K:Linux> RestoreIo for Restore<K> {
     type Error=i32;
+    type Frame=(ProcessContext,K::Auxiliary);
 
+    closed spec fn frame(&self) -> Self::Frame { self.kernel.frame() }
     closed spec fn table(&self) -> DescriptorTable { self.kernel.image().0 }
     closed spec fn confirmed(&self) -> Set<u32> { self.marked@ }
     closed spec fn failed(&self) -> Option<(u32,i32)> { self.failed@ }
@@ -331,6 +393,7 @@ impl<K:Linux> RestoreIo for Restore<K> {
 fn restore<K:Linux>(kernel:K,state:CallerState) -> (r:(Restore<K>,Result<(),i32>))
     requires !(kernel.errno_state() is Pending), kernel.image().1 != libc::SIG_ERR, kernel.installed() is None,
     ensures !(r.0.kernel.errno_state() is Pending),
+        r.0.kernel.frame() == kernel.frame(),
         r.1 matches Err(e) ==> r.0.kernel.errno_state() == Errno::Read(e),
         caller::restored(kernel.image().0,kernel.image().1,&r.0,state,r.1),
 {
@@ -348,6 +411,7 @@ pub(super) fn call_restore<K:Linux>(kernel:K,state:CallerState) -> (r:(K,Result<
     requires !(kernel.errno_state() is Pending), kernel.image().1 != libc::SIG_ERR, kernel.installed() is None,
     ensures !(r.0.errno_state() is Pending), r.0.image().1 != libc::SIG_ERR,
         r.0.installed() is None,
+        r.0.frame() == kernel.frame(),
         r.1 matches Err(e) ==> r.0.errno_state() == Errno::Read(e),
         r.1 is Ok ==> r.0.image() == (
             prefix_closed(kernel.image().0,state,3),

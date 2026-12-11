@@ -259,3 +259,6 @@ verus! {
         include!(concat!(env!("RUST_SCRATCH"),"/create.rs"))
     }
 }
+
+#[path = "scratch_remove.rs"]
+mod removal;

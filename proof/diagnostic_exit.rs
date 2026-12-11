@@ -1,0 +1,61 @@
+//! Join returned overlay or startup failure to the native diagnostic receipt.
+
+use crate::entry::LAUNCH_FAILED;
+use crate::native_diagnostic::{self as diag, Error, Formatter, Linux};
+use crate::native_invocation::{Errno, ignore_sigpipe, libc::SIG_ERR};
+use vstd::prelude::*;
+
+verus! {
+
+pub(super) type WriteResult = (Result<(), Error>, Ghost<bool>);
+
+fn protect<K: Linux>(io: &mut K) -> (protected: bool)
+    requires !(old(io).errno_state() is Pending), old(io).installed() is None, old(io).image().1 != SIG_ERR,
+    ensures final(io).frame() == old(io).frame(), final(io).installed() == old(io).installed(),
+        final(io).image().0 == old(io).image().0,
+        protected ==> diag::ready(final(io)),
+        !protected ==> final(io).image() == old(io).image(),
+{ include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/protect.rs")) }
+
+fn report_exec<K: Linux + Formatter>(io: &mut K, name: &[u8], program: &[u8], error: i32,
+    Ghost(before): Ghost<K>) -> (receipt: WriteResult)
+    requires diag::ready(old(io)), before.frame() == old(io).frame(),
+        before.image().0 == old(io).image().0, before.installed() == old(io).installed(),
+    ensures diag::stderr_after(&before,final(io)),
+        diag::printed(&before,final(io),diag::message(K::spelling(),name@,Some(program@),Some(error)),receipt),
+{
+    let ghost guarded = *io;
+    let receipt = diag::report_exec(io,name,program,error);
+    proof { diag::through_guard(&before,&guarded,io,diag::message(K::spelling(),name@,Some(program@),Some(error)),receipt); }
+    receipt
+}
+
+pub(super) fn exec_failure<K: Linux + Formatter>(io: &mut K, name: &[u8], program: &[u8], error: i32)
+    -> (r: (i32, Option<WriteResult>))
+    requires old(io).errno_state() == Errno::Read(error), old(io).installed() is None, old(io).image().1 != SIG_ERR,
+    ensures r.0 == 127, final(io).frame().0 == old(io).frame().0,
+        final(io).image().0 == old(io).image().0, final(io).installed() == old(io).installed(),
+        match r.1 {
+            Some(receipt) => diag::stderr_after(old(io),final(io))
+                && diag::printed(old(io),final(io),diag::message(K::spelling(),name@,Some(program@),Some(error)),receipt),
+            None => final(io).image() == old(io).image() && final(io).frame() == old(io).frame(),
+        },
+{
+    let mut report = None;
+    let ghost before = *io;
+    let code = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/overlay_exit.rs"));
+    (code,report)
+}
+
+pub(super) fn startup_failure<K: Linux + Formatter>(io: &mut K, error: Option<i32>)
+    -> (r: (u8, WriteResult))
+    requires diag::ready(old(io)),
+    ensures r.0 == 1, diag::stderr_after(old(io),final(io)),
+        diag::printed(old(io),final(io),diag::message(K::spelling(),(b"tool")@,None,error),r.1),
+{
+    let name: &[u8] = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/startup_name.rs"));
+    let receipt = diag::report_startup(io,name,error);
+    (include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/startup_exit.rs")),receipt)
+}
+
+} // verus!

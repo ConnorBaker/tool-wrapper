@@ -77,6 +77,20 @@ the bytes at registration time. The consuming process can subsequently
 change a writable file. [Response load and staging](../src/response.rs)
 [Staged-file protocol](../src/files/staged.rs) [Recursive model](../src/response/model.rs)
 
+The `Walker` load and stage branches preserve the returned path and words,
+the shared byte debit, and the file context and original cause on failure.
+For GNU, the exact production decoder runs on the read's observed bytes.
+The successful result uses the tokens of the pinned C-locale lexer model.
+Malformed quoting produces the existing `InvalidData` diagnostic. GNU's
+preparation leaves the decoded words intact and selects the invocation
+directory for relative names. Successful staging retains the file whose
+bytes encode those words. A NUL in a staged word fails before any descriptor
+creation. Standard error construction, allocation and the Linux primitive
+contracts are premises. The recursive session uses these local results once
+observations have been related to their occurrences in its `Plan`.
+[Source-linked Walker and GNU adapter](../proof/response_walker.rs)
+[GNU expansion correspondence](../proof/gnu_expansion.rs)
+
 ## File descriptors and ownership
 
 Track a descriptor by its process, slot, and current lifetime. The slot holds
@@ -309,11 +323,16 @@ itself. This assumes lookup in that parent distinguishes leading dots.
 The initial lookup fixes the rename mode. An absent destination selects
 Linux `RENAME_NOREPLACE`. An existing regular file permits replacement.
 Reservation requests mode `0700`, retains the returned `TempDir` owner and
-places the original basename inside that directory. The adapter supplies
-Unix path decomposition, metadata and `tempfile`'s directory-creation
-result. Filesystem permissions and best-effort removal on drop are effects
-of those primitives. [Reservation protocol](../src/output/reservation.rs)
-[Filesystem adapter](../src/output.rs)
+places the original basename inside that directory. Each creation attempt
+uses the requested parent and prefix followed by six ASCII alphanumeric
+bytes. The pinned `tempfile` implementation retries a directory creation
+only for `AlreadyExists` or `AddrInUse`. A different error preserves its
+cause and the attempted pathname behind the contextual I/O error. Exhaustion
+reports the parent. Drop requests removal of the returned owner's exact
+path and permits failure. Absolute resolution, path decomposition, metadata
+and the effect of attempt and removal are supplied by Rust and Linux.
+[Reservation protocol](../src/output/reservation.rs)
+[Filesystem adapter](../src/output.rs) [Native refinement](../proof/native_reservation.rs)
 
 Model a pathname as a binding from a directory entry to a file identity.
 The wrapper uses device and inode to compare the opened staged file with
@@ -576,6 +595,37 @@ profiles can repair standard slots before capture. The Linux fixture checks all 
 combinations of these inherited slots and SIGPIPE for ordinary startup.
 [Static startup proof](../proof/musl_startup.rs) · [Pinned source](../nix/musl-startup.nix) · [Linked-image check](../nix/tests/linked-startup.rs) · [Native startup fixture](../nix/tests/startup_hooks.py) · [Linux auxiliary values](https://man7.org/linux/man-pages/man3/getauxval.3.html)
 
+The ordinary standalone shim forwards an ordered environment of raw byte
+strings. Every entry up to the first null pointer reaches the vendor
+`execve` in its original position and with its original bytes. This includes
+duplicate names, empty entries, strings without an equals sign, and non-UTF-8
+bytes. The same vector is used on every attempted vendor transfer. No
+normalization or name lookup is part of the standalone invocation. The Linux
+ELF loader must install the original sequence as live C strings and a
+null-terminated pointer array, and no asynchronous actor may modify that
+storage or the libc environment cell during the invocation.
+[Linux argument and environment copy](https://github.com/torvalds/linux/blob/master/fs/exec.c)
+· [Linux ELF entry stack](https://github.com/torvalds/linux/blob/master/fs/binfmt_elf.c)
+· [Linux execve interface](https://man7.org/linux/man-pages/man2/execve.2.html)
+
+After capture and before application entry, Rust can fill absent standard
+descriptors using read-write `/dev/null` or a duplicate of an earlier repair.
+An occupied standard slot keeps its original open description and descriptor
+flags through every repair prefix. Repairs only allocate the lowest free
+slot. The poll path retries interruptions and repairs every accurately
+reported hole. The fallback checks `F_GETFD` in slot order and repairs
+`EBADF` replies. Other fallback query failures can leave an absent slot.
+A fatal poll, a failed repair open or failed SIGPIPE installation prevents
+application dispatch, with completed descriptor repairs still reflected in
+the preceding trace. On the returning default path, Rust ignores SIGPIPE,
+sets up stack overflow handling, then publishes the argument coordinates.
+These steps preserve the inherited environment. Conditional progress requires
+finitely many interrupted poll replies and returning kernel operations.
+[Linux poll](https://man7.org/linux/man-pages/man2/poll.2.html)
+· [Linux open](https://man7.org/linux/man-pages/man2/open.2.html)
+· [Linux dup](https://man7.org/linux/man-pages/man2/dup.2.html)
+· [Linux alternate signal stack](https://man7.org/linux/man-pages/man2/sigaltstack.2.html)
+
 For the packaged shim, Rust copies the ordered Unix argument bytes until
 `argc` or the first null pointer. The kernel-provided array is valid and has
 one NUL-terminated string per argument, including strings of length zero.
@@ -609,6 +659,78 @@ already requested a different group. It reads output-pipe presence from
 the owned child handle after spawn. It forwards to the child PID in a
 shared job and the child-led group in a separate job. [Launch adapter](../src/process.rs)
 [Public outcomes](./wrappers.md#invocation-semantics)
+
+The launch-group refinement starts with the controlling-terminal open
+and the wrapper's local process-group number. The open uses read-only,
+close-on-exec and no-controlling-terminal flags. The foreground probe
+uses the opened descriptor. The standard-stream probes use Rust's
+descriptors 2, 0 and 1. The pinned rustix `TIOCGPGRP` adapter accepts
+a positive returned group, treats zero as unsupported, and turns failures
+into absent observations at the selection boundary. One decision supplies
+the command's group argument and the supervision policy. Rust stores that
+argument in the command and, if the fork child reaches the group step,
+attempts `setpgid(0, argument)`. A successful call joins the selected
+group or creates the child-led group whose number is the child's PID.
+This assumes a truthful `/dev/tty` binding and that Rust carries the
+stored field into the child. Terminal membership can change between
+probes, and later command options, caller hooks, or the vendor may move
+the child again. A failed group call preserves the previous group and
+returns the original error to Rust's spawn branch.
+[Native group refinement](../proof/native_group.rs) ·
+[Linux controlling terminal](https://man7.org/linux/man-pages/man4/tty.4.html) ·
+[Linux group operations](https://man7.org/linux/man-pages/man2/getpgrp.2.html)
+
+For a successful spawn, the pinned Rust stdio setup uses each command's
+specified stream or the inherited default. Each `Stdio::piped()`
+allocates a close-on-exec pipe. The parent receives the writer for
+stdin and the reader for stdout or stderr. The peer to each endpoint
+keeps its corresponding child stream in the spawn request. Verus
+follows the process identity and the exact parent endpoints into
+`Child`. The wrapper takes the stdin writer once and closes that
+descriptor before entering supervision. It detects either output pipe
+and uses the launch driver's rejection and cleanup path. Existing
+file and null redirections provide child descriptors without an implicit
+parent pipe. The child can reconfigure its own descriptors in caller
+hooks or after exec. The refinement uses Rust's existing ownership and
+destructor rules for intermediate descriptors and relies on Linux
+allocating independent pipe objects and honoring close.
+[Native pipe refinement](../proof/native_pipes.rs) ·
+[Linux pipe allocation](https://man7.org/linux/man-pages/man2/pipe2.2.html) ·
+[Linux descriptor close](https://man7.org/linux/man-pages/man2/close.2.html)
+
+The packaged invocation sends diagnostics to Linux descriptor 2 under
+Rust's stderr lock. Each raw write uses the open file description in that
+slot at the time of the diagnostic. The slot can contain a descriptor that
+runtime startup opened. Its close-on-exec flag does not affect a write after
+a failed exec. An absent slot yields `EBADF`. The pinned stderr writer
+submits the remaining bytes
+of each formatting fragment, retries an interrupted write, and stops on
+zero progress or another error. Rust suppresses `EBADF` for each fragment
+individually. A transient `EBADF`, for example under injected faults or
+descriptor rebinding, can omit the rest of that fragment and continue with
+the next one. When no `EBADF` is suppressed, the bytes acknowledged by
+returning writes form a prefix of the formatted message. Absent an error,
+the whole message is acknowledged. Devices, concurrent writers and
+unacknowledged effects of failed or nonreturning writes remain external.
+[Native diagnostic refinement](../proof/native_diagnostic.rs) · [Linux write](https://man7.org/linux/man-pages/man2/write.2.html)
+
+The diagnostic retains the startup or exec errno in the reported error
+value even if writing the message later changes thread-local errno.
+Rust's formatter uses the platform error description and renders the
+same number in the suffix. The proof treats lossy Unix-path rendering,
+integer formatting, the platform's error description, formatting
+fragment boundaries and lock progress as library or environment inputs.
+The startup diagnostic uses Rust's initial ignored SIGPIPE disposition.
+The returning exec branch must successfully install that disposition before
+reporting. If the guard fails it skips the diagnostic and still returns 127.
+When pipe readers disappear, Linux can generate SIGPIPE and return a
+positive count for bytes it already accepted. It returns `EPIPE` when the
+pipe fails before making progress. The ignored disposition prevents the
+generated signal from taking its default fatal action while reporting. A
+blocked SIGPIPE may remain pending. On returning paths the write outcome
+leaves the startup status 1 and exec status 127 intact. This assumes stable
+ownership of the descriptor table and disposition while the diagnostic runs.
+[Diagnostic exit proof](../proof/diagnostic_exit.rs) · [Diagnostic source connection](../nix/native-diagnostic.nix) · [Linux pipe implementation](https://github.com/torvalds/linux/blob/master/fs/pipe.c) · [Linux signal implementation](https://github.com/torvalds/linux/blob/master/kernel/signal.c)
 
 Keep the supervising thread's signal mask, the process's `SIGCHLD`
 disposition, the child's wait status, and observed signals as separate

@@ -124,8 +124,20 @@ fn main() -> ExitCode {
                 let id = std::process::id().to_string();
                 let cwd = std::env::current_dir()?;
                 let value = std::env::var_os("TOOL_WRAPPER_STARTUP_TEST").unwrap();
+                let mut blocked = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+                // SAFETY: A successful read initializes the complete mask.
+                let mask = unsafe {
+                    assert_eq!(
+                        libc::sigprocmask(0, std::ptr::null(), blocked.as_mut_ptr()),
+                        0
+                    );
+                    let blocked = blocked.assume_init();
+                    let first = libc::sigismember(&raw const blocked, libc::SIGUSR1);
+                    let second = libc::sigismember(&raw const blocked, libc::SIGUSR2);
+                    format!("{first}{second}")
+                };
                 let mut output = io::stdout().lock();
-                for field in [OsStr::new(&id), cwd.as_os_str(), &value]
+                for field in [OsStr::new(&id), cwd.as_os_str(), &value, OsStr::new(&mask)]
                     .into_iter()
                     .map(OsStr::to_owned)
                     .chain(std::env::args_os())

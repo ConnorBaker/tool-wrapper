@@ -1,0 +1,108 @@
+{
+  runCommand,
+  rustPlatform,
+  src,
+  staticRustLibSrc,
+  vendor,
+}:
+runCommand "tool-wrapper-native-diagnostic" { } ''
+  mkdir -p "$out"
+  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
+    (cd "$source" && sha256sum --check) <<'HASHES'
+  a05acbc7ff16c933da7c09199f1a96fb010fd124414efc1918b9b99c57d9f332  core/src/fmt/mod.rs
+  f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  core/src/io/error.rs
+  a6c344ba3ef0b8d9d0ec8ee85c8b0ece1f1a522a0e0f897e5ee911ffe21234ea  core/src/io/write.rs
+  af6f7c1c71eef0923e1f4128729e744e2ca6b6c9954245cc8b87e5c579713f66  core/src/macros/mod.rs
+  fc18fd9479db9a95a94d96bd7b4c5ac5b479fbef97d13c2545aebebbbb2af9c0  std/src/ffi/os_str.rs
+  78710ae8be5b0d60e00bc265e13e99ce3bbe7e43b597d4e415f84f8be827ee75  std/src/io/error.rs
+  1f153042bcb99252db274392242ff825bc51e39c6ccf2dbe080776fb4d894737  std/src/io/stdio.rs
+  a41beffcf2ecd2b331c71cc7d6d2e7ca18f85e613106abee770821dd0e53be14  std/src/path.rs
+  7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  std/src/sys/fd/unix.rs
+  4ac04298541758028422e9460960618d460d7e224809ed452d  std/src/sys/io/error/unix.rs
+  6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  std/src/sys/pal/unix/mod.rs
+  50e156984af5bc199c850cf3024e78a1624c020216d4c9ff931d80d5779134b4  std/src/sys/stdio/unix.rs
+  HASHES
+  done
+  cd ${vendor}/libc-0.2.191
+  sha256sum --check <<'HASHES'
+  3f633a8c6776d1442f014717785fea3f068d1d3edbfad545d445f8076cb58447  src/new/common/posix/unistd.rs
+  14b34f908d2cbd0a482c874ed3ed7fb7de0d5a31ab02bda509b7ff6afe061243  src/unix/linux_like/linux_l4re_shared.rs
+  HASHES
+  sed -n 's/^pub const \(EBADF\|EINTR\|EPIPE\|STDERR_FILENO\): c_int = \(.*\);/pub(super) const \1: i32 = \2;/p' \
+    src/new/common/posix/unistd.rs src/unix/linux_like/linux_l4re_shared.rs > "$out/constants.rs"
+  test "$(wc -l < "$out/constants.rs")" -eq 4
+
+  cd ${staticRustLibSrc}
+  block() { echo '{'; sed -n "$1" "$reader"; echo '}'; }
+  reader=std/src/sys/fd/unix.rs
+  {
+    echo 'verus_exec_expr!({'
+    sed -n '379s/.*cmp::min(\(.*\)),/let count = cmp::min(\1);/p' "$reader"
+    echo 'assert(count == if buf.len() <= READ_LIMIT { buf.len() } else { READ_LIMIT });'
+    sed -n '376,382p' "$reader" | sed \
+      -e 's/libc::write(/let raw = io.write(/' \
+      -e 's/self.as_raw_fd()/fd/; s/buf.as_ptr().*/buf,/' \
+      -e 's/cmp::min(buf.len(), READ_LIMIT)/count/' \
+      -e 's/^            )$/            );/; s/})?;/proof { assert(io.frame().1.drop_last() =~= before.frame().1); } let ret = cvt(io, raw)?;/'
+    echo '})'
+  } > "$out/descriptor_write.rs"
+  sed -n '85s/libc::ssize_t::MAX/i64::MAX/p' "$reader" > "$out/limit.rs"
+  reader=std/src/sys/pal/unix/mod.rs
+  sed -n '240s/t.is_minus_one()/t == -1/;240s/io::Error::last_os_error()/Error::Os(native_invocation::last_error(io))/p' "$reader" > "$out/cvt.rs"
+  reader=std/src/sys/stdio/unix.rs
+  block '74p' | sed 's/unsafe { ManuallyDrop::new(FileDesc::from_raw_fd(STDERR_FILENO)).write(buf) }/descriptor_write(io, STDERR_FILENO, buf)/' > "$out/stderr.rs"
+  sed -n '93s/err.raw_os_error()/raw_errno(err)/;93s/EBADF as i32/EBADF/p' "$reader" > "$out/ebadf.rs"
+  reader=std/src/io/stdio.rs
+  block '204,207p' | sed 's/stdio::is_ebadf(e)/is_ebadf(*e)/; s/default()/Ok(())/' > "$out/handle_ebadf.rs"
+  grep -Fxq '        handle_ebadf(self.0.write_all(buf), || Ok(()))' "$reader"
+  grep -Fxq '        self.inner.borrow_mut().write_all(buf)' "$reader"
+  reader=core/src/io/write.rs
+  block '216,223p' | sed \
+    -e 's/match self.write(buf)/match outcome/' \
+    -e 's/Error::WRITE_ALL_EOF/Error::NoProgress/' \
+    -e 's/\&buf\[n\.\.\]/tail(buf,n)/' \
+    -e 's/e.is_interrupted()/raw_errno(*e) == Some(EINTR)/' > "$out/advance.rs"
+  grep -Fxq '            match self.inner.write_all(s.as_bytes()) {' "$reader"
+  grep -Fxq '        $dst.write_fmt($crate::format_args_nl!($($arg)*))' core/src/macros/mod.rs
+  sed -n '526s/^ *write!(fmt, "{detail}\(.*\){code}\(.*\)")$/\(b"\1", b"\2"\)/p' \
+    core/src/io/error.rs > "$out/os_text.rs"
+
+  reader=${src}/src/process/invocation.rs
+  grep -Fxq '    let _ = writeln!(' "$reader"
+  grep -Fxq '        io::stderr().lock(),' "$reader"
+  grep -Fxq '        label.to_string_lossy()' "$reader"
+  sed -n 's/^        "{}\(.*\){error}",$/b"\1"/p' "$reader" > "$out/startup_text.rs"
+  sed -n 's/^    io::Error::other("\(.*\)")$/b"\1"/p' "$reader" | head -1 > "$out/invalid_name.rs"
+  sed -n 's/^        report_startup(\&self.0, \&\(.*\));$/\1/p' "$reader" > "$out/startup_error.rs"
+
+  reader=${src}/src/process.rs
+  {
+    sed -n '/^fn launch_failed(/,/^}$/p' "$reader"
+    sed -n '/^impl entry::Exec for LinuxExec/,/^}$/p' "$reader"
+  } > "$TMPDIR/diagnostic.rs"
+  reader="$TMPDIR/diagnostic.rs"
+  grep -Fxq '    let _ = writeln!(' "$reader"
+  grep -Fxq '        io::stderr().lock(),' "$reader"
+  grep -Fxq '        name.to_string_lossy(),' "$reader"
+  grep -Fxq '        Path::new(program).display()' "$reader"
+  grep -Fxq '        launch_failed(&self.0, OsStr::from_bytes(&program), &error);' "$reader"
+  sed -n '/^    fn protect_diagnostic(/,/^    }$/p' "$reader" | sed '1d;$d' |
+    sed 's/invocation::ignore_sigpipe()/ignore_sigpipe(io)/' > "$out/protect.rs"
+  reader=${src}/src/process/invocation.rs
+  sed -n '/^pub fn forward_main()/,/^}$/p' "$reader" |
+    sed -n 's/^ *OsStr::new("\(.*\)"),$/b"\1"/p' > "$out/startup_name.rs"
+  reader=${src}/src/process/command_words.rs
+  sed -n '/^pub(super) fn standalone</,/^}$/p' "$reader" |
+    sed -n 's/^ *None => \(.*\),$/\1/p' > "$out/startup_exit.rs"
+  reader=${src}/src/process/entry.rs
+  {
+    echo 'verus_exec_expr!({'
+    sed -n '/^    if .*io.protect_diagnostic()/,/^    LAUNCH_FAILED$/p' "$reader" | sed \
+      -e 's/io.protect_diagnostic()/protect(io)/' \
+      -e 's/io.report(program, error);/report = Some(report_exec(io,name,program,error,Ghost(before)));/'
+    echo '})'
+  } > "$out/overlay_exit.rs"
+  reader="$TMPDIR/diagnostic.rs"
+  sed -n 's/^        "{}\(.*\){}\(.*\){error}",$/\(b"\1", b"\2"\)/p' "$reader" > "$out/exec_text.rs"
+  for fragment in "$out"/*.rs; do test -s "$fragment"; done
+''

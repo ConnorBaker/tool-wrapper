@@ -206,4 +206,56 @@ runCommand "rust-linux-scratch-lease" { } ''
     body '^    fn create[(]' '^    }$' | sed -e ':a;N;$!ba;s/OpenOptions::new()\n *\.write(\([^)]*\))\n *\.mode(\([^)]*\))\n *\.create_new(\([^)]*\))\n *\.open(self.directory.join(OsStr::from_bytes(marker)))/io.create(root,marker,\1,\2,\3)/;s/file.metadata()/stat.fstat(\&file)/'
     echo '}'
   } > "$out/create.rs"
+  # Linux remove_dir_all. Keep the child try block local to its action;
+  # a failed readdir is returned by the immediately preceding question mark.
+  cd ${staticRustLibSrc}/std/src
+  sed -n 's/^pub const AT_FDCWD: i32 = \(-[0-9]*\);$/\1/p' "$abi/general.rs" > "$out/AT_FDCWD.rs"
+  for flag in AT_REMOVEDIR DT_UNKNOWN; do
+    sed -n "s/^pub const $flag: u32 = \([0-9]*\);$/\1/p" "$abi/general.rs" > "$out/$flag.rs"
+  done
+  test "$(sed -n '3308p' fs.rs)" = '    fs_imp::remove_dir_all(path.as_ref())'
+  test "$(sed -n '2493p' sys/fs/unix.rs)" = '        run_path_with_cstr(p, &remove_dir_all_modern)'
+  test "$(body '^    fn remove[(]&mut self[)]' '^    }$')" = '        fs::remove_dir_all(self.path)'
+  test "$(sed -n '2446p' sys/fs/unix.rs)" = '        for child in dir {'
+  test "$(sed -n '2447p' sys/fs/unix.rs)" = '            let child = child?;'
+  test "$(sed -n '2451p' sys/fs/unix.rs)" = '            let result: io::Result<()> = try {'
+  sed -n '2399,2403p' sys/fs/unix.rs | sed 's/ent.entry.d_type/ent.dtype/;s/libc:://g' > "$out/remove_kind.rs"
+  sed -n '2407,2413p' sys/fs/unix.rs | sed 's/if let Err(err) = result/if matches!(result, Err(err) /;s/ *\&\& matches!(err.raw_os_error(), Some(libc::ENOENT))/if *err == ENOENT)/' > "$out/remove_enoent.rs"
+  sed -n '34,38p' sys/helpers/mod.rs | sed 's/err.kind() == crate::io::ErrorKind::NotFound/err == ENOENT/' > "$out/ignore_notfound.rs"
+  sed -n '2452,2466p' sys/fs/unix.rs | sed -e '/^ *\/\//d' \
+    -e 's/remove_dir_all_recursive(Some(fd), \&child.name)?;/io.recurse(fd,\&child.name)/' \
+    -e 's/cvt(unsafe { unlinkat(fd, child.name.as_ptr(), \([0-9]*\)) })?;/io.unlinkat(fd,\&child.name,\1)/' > "$out/remove_dispatch.rs"
+  sed -n '2468,2470p' sys/fs/unix.rs > "$out/remove_stop.rs"
+  {
+    echo '{'
+    sed -n '2474,2477p' sys/fs/unix.rs | sed 's/ignore_notfound(cvt(unsafe {/ignore_notfound(/;s/unlinkat(/io.unlinkat(/;s/libc:://g;s/path.as_ptr()/path/;s/}))?/)?/'
+    echo '}'
+  } > "$out/remove_final.rs"
+  for error in ELOOP ENOTDIR; do
+    sed -n "s/^pub const $error: u32 = \([0-9]*\);$/\1/p" "$abi/errno.rs" > "$out/$error.rs"
+  done
+  test "$(sed -n '758p' sys/fs/unix.rs)" = '        self.is(libc::S_IFLNK)'
+  sed -n '2484,2489p' sys/fs/unix.rs | sed '1i{' | sed '$a}' | sed \
+    's/lstat(p)/status.lstat(p)/;s/attr.file_type().is_symlink()/attr.mode \& 0o170000 == S_IFLNK/;s/super::unlink(p)/io.unlink(p)/;s/remove_dir_all_recursive(None, \&p)/walk(kernel,dir,io,None,p)/' > "$out/remove_root.rs"
+  body '^    fn remove[(]&mut self[)]' '^    }$' | sed 's/fs::remove_dir_all(self.path)/root_remove(status,kernel,dir,io,self.path)/' > "$out/remove_named.rs"
+  sed -n '2356,2360p' sys/fs/unix.rs | sed 's/openat(/kernel.openat_retry(/;s/libc::AT_/AT_/;s/p.as_ptr()/p/;s/libc::O_/OFlags::/g' > "$out/remove_open.rs"
+  # The owned descriptor's raw number is borrowed by fdopendir. Only a
+  # successful adoption transfers ownership and exposes that same child base.
+  test "$(sed -n '2366p' sys/fs/unix.rs)" = '        let ptr = unsafe { fdopendir(dir_fd.as_raw_fd()) };'
+  test "$(sed -n '2367p' sys/fs/unix.rs)" = '        if ptr.is_null() {'
+  test "$(sed -n '2368p' sys/fs/unix.rs)" = '            return Err(io::Error::last_os_error());'
+  test "$(sed -n '2372p' sys/fs/unix.rs)" = '        let new_parent_fd = dir_fd.into_raw_fd();'
+  test "$(sed -n '2377p' sys/fs/unix.rs)" = '        Ok((ReadDir::new(inner), new_parent_fd))'
+  test "$(sed -n '2435p' sys/fs/unix.rs)" = '        let (dir, fd) = fdreaddir(fd)?;'
+  {
+    echo '{'
+    sed -n '2418,2432p' sys/fs/unix.rs | sed -e '/^ *\/\//d' -e 's/openat_nofollow_dironly(parent_fd, \&path)/probe(kernel,parent_fd,path)/' \
+      -e 's/matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))/matches!(err, ENOTDIR | ELOOP)/' \
+      -e 's/cvt(unsafe { unlinkat(parent_fd, path.as_ptr(), 0) }).map(drop)/io.unlinkat(parent_fd,path,0)/'
+    echo 'kernel.fdopendir(fd)?; directory(dir, io, fd, parent_fd, path)'
+    echo '}'
+  } > "$out/remove_walk.rs"
+  test "$(sed -n '904p' sys/fs/unix.rs)" = '                let name_bytes = name.to_bytes();'
+  test "$(sed -n '905p' sys/fs/unix.rs)" = '                if name_bytes == b"." || name_bytes == b".." {'
+  test "$(sed -n '906p' sys/fs/unix.rs)" = '                    continue;'
 ''

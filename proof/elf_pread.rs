@@ -47,6 +47,7 @@ pub(crate) open spec fn project(fd: i32, trace: Seq<Call>) -> Seq<exact::Call> {
 pub(crate) struct Scoped<K: Kernel>(pub(crate) K);
 impl<K: Kernel> exact::Reader for Scoped<K> {
     closed spec fn image(&self) -> Seq<u8> { self.0.image() }
+    closed spec fn descriptor(&self) -> i32 { self.0.fd() }
     closed spec fn calls(&self) -> Seq<exact::Call> { project(self.0.fd(),self.0.calls()) }
     closed spec fn permitted_calls(&self) -> ISet<Seq<exact::Call>> {
         ISet::new(|s| exists|p: Seq<Call>| #[trigger] self.0.allowed().contains(p) &&

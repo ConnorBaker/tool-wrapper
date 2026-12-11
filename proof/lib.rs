@@ -24,6 +24,9 @@ mod pre_exec;
 mod musl_startup;
 
 #[verus_verify]
+mod native_reservation;
+
+#[verus_verify]
 mod native_forward;
 
 #[verus_verify]
@@ -33,12 +36,24 @@ mod native_invocation;
 mod native_signals;
 
 #[verus_verify]
+mod native_diagnostic;
+
+#[verus_verify]
+mod diagnostic_exit;
+
+#[verus_verify]
 mod native_wait;
 
 #[verus_verify]
 mod native_delivery;
 #[verus_verify]
 mod native_stop;
+
+#[verus_verify]
+mod native_group;
+
+#[verus_verify]
+mod native_pipes;
 
 #[verus_verify]
 mod scratch_lease;
@@ -72,6 +87,12 @@ mod response_stage;
 #[cfg(pinned_response)]
 #[verus_verify]
 mod response_take;
+#[cfg(pinned_response)]
+#[verus_verify]
+mod response_walker;
+#[cfg(pinned_elf)]
+#[verus_verify]
+mod store_scan;
 #[cfg(pinned_elf)]
 #[verus_verify]
 mod transfers;

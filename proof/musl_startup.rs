@@ -7,6 +7,10 @@ use vstd::prelude::*;
 #[path = "musl_libc_setup.rs"]
 mod libc_setup;
 
+#[verus_verify]
+#[path = "rust_startup.rs"]
+pub(crate) mod rust_startup;
+
 verus! {
     pub(super) const WORD: usize = 8;
     const WIDTH: usize = 24;

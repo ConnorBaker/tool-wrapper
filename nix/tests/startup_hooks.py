@@ -37,13 +37,14 @@ def inherited_states(shim, probe, directory):
     cwd = directory / "unrelated"
     cwd.mkdir()
     variable = b"raw-\xff-value"
-    for zero in (b"", b"caller-\xfe"):
+    for zero, blocked, mask in ((b"", signal.SIGUSR1, b"10"), (b"caller-\xfe", signal.SIGUSR2, b"01")):
         words = [zero, b"transferred-image", b"", b"tail-\xff", b"with spaces"]
         env = {**os.environb, b"TOOL_WRAPPER_STARTUP_TEST": variable}
         with subprocess.Popen(words, executable=wrapper, env=env, cwd=cwd,
+                              preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, {blocked}),
                               stdout=subprocess.PIPE) as vendor:
             output, _ = vendor.communicate(timeout=10)
-            expected = [str(vendor.pid).encode(), os.fsencode(cwd), variable, *words, b""]
+            expected = [str(vendor.pid).encode(), os.fsencode(cwd), variable, mask, *words, b""]
             assert (vendor.returncode, output.split(b"\0")) == (0, expected), output
 
 

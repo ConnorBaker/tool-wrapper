@@ -2,7 +2,7 @@
 
 #[verus_verify]
 #[path = "response_open.rs"]
-mod response_open;
+pub(super) mod response_open;
 
 use crate::read_budget::{ReadSource, ReadState};
 use crate::response_take::{
@@ -37,18 +37,18 @@ impl SeekFrom {
     }
 }
 
-struct Call<E> { fd: i32, offset: i64, whence: i32, reply: Result<i64, E> }
+pub(super) struct Call<E> { pub(super) fd: i32, pub(super) offset: i64, pub(super) whence: i32, pub(super) reply: Result<i64, E> }
 
-struct SeekScope<E> {
-    fd: i32,
-    calls: Seq<Call<E>>,
+pub(super) struct SeekScope<E> {
+    pub(super) fd: i32,
+    pub(super) calls: Seq<Call<E>>,
 }
 
-struct ReadCall<E> {
-    fd: i32,
-    available: usize,
-    count: usize,
-    reply: Result<Seq<u8>, E>,
+pub(super) struct ReadCall<E> {
+    pub(super) fd: i32,
+    pub(super) available: usize,
+    pub(super) count: usize,
+    pub(super) reply: Result<Seq<u8>, E>,
 }
 
 impl<E> ReadCall<E> {
@@ -60,7 +60,7 @@ impl<E> ReadCall<E> {
         }
     }
 
-    spec fn returned(self, raw: i64) -> bool {
+    pub(super) closed spec fn returned(self, raw: i64) -> bool {
         match self.reply {
             Ok(bytes) => bytes.len() == raw && bytes.len() <= self.count,
             Err(_) => raw == -1,
@@ -68,7 +68,7 @@ impl<E> ReadCall<E> {
     }
 }
 
-trait Kernel {
+pub(super) trait Kernel {
     type Error;
     type Storage: Buffer<Self::Error>;
 
@@ -158,7 +158,7 @@ spec fn sought<K: Kernel>(before: &K, after: &K, pos: SeekFrom, r: Result<u64, K
     }
 }
 
-struct File<K: Kernel> {
+pub(super) struct File<K: Kernel> {
     inner: K,
     observation: Ghost<ReadState<K::Error>>,
 }

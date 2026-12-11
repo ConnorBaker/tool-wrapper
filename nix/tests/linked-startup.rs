@@ -405,6 +405,73 @@ impl Code<'_, '_> {
         (builtin, lock)
     }
 
+    fn environment_and_sigpipe(&self, relative: &BTreeMap<u64, u64>) {
+        let environ = symbol(self.file, "__environ");
+        let libc = symbol(self.file, "__init_libc");
+        let execvp = symbol(self.file, "execvp");
+        let execvpe = symbol(self.file, "__execvpe");
+        let execve = symbol(self.file, "execve");
+        let main = self.file.symbol_by_name("main").unwrap();
+        let signal = symbol(self.file, "signal");
+        assert_eq!(symbol(self.file, "environ"), environ);
+        assert_eq!(environ % 8, 0);
+        assert!(!relative.contains_key(&environ));
+        assert!(self.file.elf_program_headers().iter().any(|segment| {
+            segment.p_type(LE) == elf::PT_LOAD
+                && segment.p_flags(LE).contains(elf::PF_W)
+                && segment.p_vaddr(LE) <= environ
+                && environ + 8 <= segment.p_vaddr(LE) + segment.p_memsz(LE)
+        }));
+        let code = self.at(main.address(), main.size() as usize);
+        if relative.is_empty() {
+            self.a64_words(libc + 0x10, &[0xaa0003f3]); // envp in x19
+            assert_eq!(self.a64_got(libc + 0x28, 0), environ);
+            self.a64_words(libc + 0x34, &[0xf9000013]); // store x19
+            assert_eq!(self.a64_got(execvp + 4, 2), environ);
+            self.a64_words(execvp + 20, &[0xf9400042]); // read the cell into x2
+            self.a64_branch(execvp + 24, 0x14000000, execvpe);
+            self.a64_words(execve + 4, &[0xd2801ba8, 0x910003fd, 0xd4000001]); // SYS_execve
+            let signal_sites: Vec<_> = code
+                .chunks_exact(4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                .collect::<Vec<_>>()
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, pair)| (pair == [0x528001a0, 0x52800021]).then_some(i))
+                .collect();
+            assert_eq!(signal_sites.len(), 1);
+            self.a64_branch(
+                main.address() + 4 * signal_sites[0] as u64 + 8,
+                0x94000000,
+                signal,
+            );
+        } else {
+            assert_eq!(self.at(libc + 0xb, 3), [0x49, 0x89, 0xfc]); // envp in r12
+            self.rip(libc + 0x27, &[0x48, 0x8d, 0x05], environ);
+            assert_eq!(self.at(libc + 0x2e, 3), [0x4c, 0x89, 0x20]); // store r12
+            self.rip(execvp, &[0x48, 0x8d, 0x05], environ);
+            assert_eq!(self.at(execvp + 7, 3), [0x48, 0x8b, 0x10]); // read the cell into rdx
+            self.rip(execvp + 10, &[0xe9], execvpe);
+            assert_eq!(
+                self.at(execve + 1, 10),
+                [0xb8, 0x3b, 0, 0, 0, 0x48, 0x89, 0xe5, 0x0f, 0x05]
+            );
+            let operands = [0xbe, 1, 0, 0, 0, 0xbf, 13, 0, 0, 0]; // SIG_IGN and SIGPIPE
+            let signal_sites: Vec<_> = code
+                .windows(operands.len())
+                .enumerate()
+                .filter_map(|(i, bytes)| (bytes == operands).then_some(i))
+                .collect();
+            assert_eq!(signal_sites.len(), 1);
+            let got = self.rip_operand(
+                main.address() + signal_sites[0] as u64 + 10,
+                &[0xff, 0x15],
+                &[],
+            );
+            assert_eq!(relative[&got], signal);
+        }
+    }
+
     fn a64_libc_setup(&self) {
         let (builtin, lock) = self.tls_storage();
         let libc = symbol(self.file, "__init_libc");
@@ -635,6 +702,7 @@ fn main() {
         }
         _ => unreachable!(),
     }
+    code.environment_and_sigpipe(&relative);
     let words = mapped(&twin, &debug, first, array.size(), elf::PF_R);
     assert_eq!(words, array.data().unwrap());
     let mut retained = twin.symbols().filter(|s| {

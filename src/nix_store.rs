@@ -64,14 +64,13 @@ impl StoreHash {
 /// # Errors
 /// Returns a positioned read error if an inspected part of the file cannot be read.
 pub fn contains_store_hash_candidate(output: &Artifact<'_>) -> io::Result<bool> {
+    let size = output.size();
     match output {
         Artifact::Bytes(bytes) => {
             let mut run = 0;
             Ok(scan_candidates(bytes, &mut run))
         }
-        Artifact::File(open) => {
-            positioned::scan_file(&mut PositionedFile(open.handle()), output.size())
-        }
+        Artifact::File(open) => positioned::scan_file(&mut PositionedFile(open.handle()), size),
     }
 }
 

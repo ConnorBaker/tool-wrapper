@@ -37,18 +37,19 @@ verus! {
     }
 
     #[verifier::prophetic]
-    pub(super) open spec fn callback_observed<T,W,R,E,F:FnOnce(W,&mut Owners<T>)->Result<ControlFlow<(),Option<R>>,E>>(
-        edit:F, word:W, proposed: Seq<T>, decision: Result<ControlFlow<(),Option<R>>,E>,
+    pub(super) open spec fn callback_observed<T,W,R,E,F:FnMut(W,&mut Owners<T>)->Result<ControlFlow<(),Option<R>>,E>>(
+        before:F, after:F, word:W, proposed: Seq<T>, decision: Result<ControlFlow<(),Option<R>>,E>,
     ) -> bool {
-        exists|scope:&mut Owners<T>| scope.0@.len() == 0 && final(scope).0@ == proposed
-            && #[trigger] edit.ensures((word,scope),decision)
+        exists|call:&mut F, scope:&mut Owners<T>| scope.0@.len() == 0 && final(scope).0@ == proposed
+            && *call == before && *final(call) == after && #[trigger] call.ensures((word,scope),decision)
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires forall|scope:&mut Owners<T>| scope.0@.len() == 0 ==> #[trigger] edit.requires((word,scope)),
+    requires forall|call:&mut F, scope:&mut Owners<T>| *call == *old(edit) && scope.0@.len() == 0 ==>
+        #[trigger] call.requires((word,scope)),
     ensures exists|proposed:Seq<T>, decision:Result<ControlFlow<(),Option<R>>,E>|
-        #[trigger] callback_observed(edit,word,proposed,decision) &&
+        #[trigger] callback_observed(*old(edit),*final(edit),word,proposed,decision) &&
         r == callback_outcome(decision) &&
         final(retained).0@ == if decision matches Ok(ControlFlow::Continue(Some(_))) {
             old(retained).0@ + proposed
@@ -59,16 +60,16 @@ pub(super) fn apply<
     W,
     R,
     E,
-    F: FnOnce(W, &mut Owners<T>) -> Result<ControlFlow<(), Option<R>>, E>,
+    F: FnMut(W, &mut Owners<T>) -> Result<ControlFlow<(), Option<R>>, E>,
 >(
     retained: &mut Owners<T>,
     word: W,
-    edit: F,
+    edit: &mut F,
 ) -> Result<Option<R>, Failure<E>> {
     let mut staged = Owners(Vec::new());
-    let decision = edit(word, &mut staged);
+    let decision = (*edit)(word, &mut staged);
     proof! {
-        assert(callback_observed(edit,word,staged.0@,decision));
+        assert(callback_observed(*old(edit),*edit,word,staged.0@,decision));
     }
     match decision {
         Ok(ControlFlow::Continue(Some(word))) => {

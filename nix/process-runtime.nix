@@ -76,6 +76,21 @@ runCommand "rust-linux-exec-tail" { } ''
   grep -Fxq '        self.as_inner_mut().exec(sys::process::Stdio::Inherit)' os/unix/process.rs
   grep -Fxq '        self.as_inner_mut().pre_exec(Box::new(f));' os/unix/process.rs
 
+  # Bind the real shim entry and the public argument iterator to the original
+  # argument storage used by the pinned copy loop below.
+  entry_src=${src}/src/process/invocation.rs
+  test "$(sed -n '/^fn main() -> ExitCode {$/ {n;p;}' ${src}/src/bin/tool-wrapper.rs)" = '    wrap_tool!(@forward)'
+  grep -Fxq '        $crate::wrap_tool!(@initialize $crate::process::forward_main())' ${src}/src/lib.rs
+  grep -Fxq '    ExitCode::from(command_words::standalone(&mut LinuxExec(Cow::Borrowed(' "$entry_src"
+  grep -Fxq '    Original(env::args_os())' "$entry_src"
+  grep -Fxq '        self.0.next().map(OsString::into_vec)' "$entry_src"
+  grep -Fxq '    ArgsOs { inner: sys::args::args() }' env.rs
+  grep -Fxq '    let (argc, argv) = imp::argc_argv();' sys/args/unix.rs
+  grep -Fxq '        ARGC.store(argc, Ordering::Relaxed);' sys/args/unix.rs
+  grep -Fxq '        ARGV.store(argv as *mut _, Ordering::Relaxed);' sys/args/unix.rs
+  grep -Fxq '        let argv = ARGV.load(Ordering::Relaxed);' sys/args/unix.rs
+  grep -Fxq '        let argc = if argv.is_null() { 0 } else { ARGC.load(Ordering::Relaxed) };' sys/args/unix.rs
+
   # The same command builder runs for the binary and the library. Interpret
   # the observed Restore setting as the native captured caller hook and the
   # inherited owners as the empty set for this specific executable.

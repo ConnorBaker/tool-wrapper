@@ -1,0 +1,131 @@
+{
+  muslSrc,
+  runCommand,
+  rustPlatform,
+  staticRustLibSrc,
+  stdenv,
+  vendor,
+}:
+runCommand "linux-launch-group" { } ''
+  mkdir -p "$out"
+  app=${../src/process.rs}
+  sed -n '/^    fn supervise_command(/,/^    }/p' "$app" > "$TMPDIR/entry"
+  grep -Fxq '        launch::run(' "$TMPDIR/entry"
+  grep -Fxq '            &mut LinuxLaunch { saved: None },' "$TMPDIR/entry"
+  sed -n '/^impl group::Terminal for LinuxLaunch/,/^}/p' "$app" > "$TMPDIR/probes"
+  group_body() {
+    {
+      echo '{'
+      sed -n "/^    fn $1(/,/^    }/p" "$TMPDIR/probes" | sed '1d;$d' | sed \
+        -e 's/OpenOptions::new()/Options::new(\&self.0)/' \
+        -e 's/libc::O_NOCTTY/O_NOCTTY/' \
+        -e 's/unsafe { libc::getpgrp() }/getpgrp(\&self.0)/' \
+        -e 's/tcgetpgrp(tty).ok().map(Pid::as_raw_pid)/tcgetpgrp(\&self.0, Probe::Opened(tty)).ok()/' \
+        -e 's/tcgetpgrp(io::\(stdin\|stdout\|stderr\)())/tcgetpgrp(\&self.0, Probe::Standard(\1()))/'
+      echo '}'
+    } > "$out/$1.rs"
+  }
+  for method in open_tty process_group foreground_group terminal_stream; do group_body "$method"; done
+
+  {
+    echo '{'
+    sed -n '/^impl launch::Parent for LinuxLaunch/,/^}/p' "$app" | \
+      sed -n '/^    fn configure(/,/^    }/p' | sed '1d;$d' | \
+      sed 's/command.process_group(/process_group(command, /'
+    echo '}'
+  } > "$out/configure.rs"
+  {
+    echo '{'
+    sed -n '/^    let group = group::choose(io);$/,/^    let attached =/p' ${../src/process/launch.rs} |
+      sed '$d; s/io.configure(command, /configure(command, /'
+    echo 'group'
+    echo '}'
+  } > "$out/choose.rs"
+
+  cat > "$TMPDIR/rust" <<'HASHES'
+  1c0f874f1835e5befa6e8bdd65450903f475248b525d3b7b5e1ce861311a21d0  sys/process/unix/unix.rs
+  44b7650a8fba666cd49bcf6af7e34c28a53bb0a49c2c6730f9516989db703bbd  sys/process/unix/common.rs
+  bdb7c2b35e531e63075cf71948872388a90589aa3b40fbe2788a13c0e5c8d9d1  os/unix/process.rs
+  baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  os/fd/owned.rs
+  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
+  9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
+  038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
+  HASHES
+  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
+    (cd "$source/std/src" && sha256sum --check) < "$TMPDIR/rust"
+  done
+  cd ${staticRustLibSrc}/std/src
+  test "$(sed -n '263p' os/unix/process.rs)" = '        self.as_inner_mut().pgroup(pgroup);'
+  test "$(sed -n '307p' sys/process/unix/common.rs)" = '        self.pgroup'
+  { echo '{'; sed -n '216s/self.pgroup/command.pgroup/p' sys/process/unix/common.rs; echo '}'; } > "$out/set-group.rs"
+  {
+    echo '{'
+    sed -n '346,348p' sys/process/unix/unix.rs | \
+      sed 's/self.get_pgroup()/command.pgroup/; s/cvt(libc::setpgid(\(.*\)))/io.setpgid(\1)/'
+    echo 'Ok(())'
+    echo '}'
+  } > "$out/child.rs"
+
+  for stream in stdin stdout stderr; do
+    case "$stream" in stdin) line=488;; stdout) line=505;; stderr) line=522;; esac
+    sed -n "''${line}s/.*BorrowedFd::borrow_raw(\([0-9]\)).*/#[verus_spec(r => ensures r == \1,)] fn $stream() -> i32 { \1 }/p" os/fd/owned.rs
+  done > "$out/streams.rs"
+  for stream in stdin stdout stderr; do grep -Fq "fn $stream()" "$out/streams.rs"; done
+  {
+    echo '{'
+    sed -n '1233,1236p' sys/fs/unix.rs | sed \
+      -e 's/libc:://g; s/opts.get_access_mode()?/O_RDONLY/; s/opts.get_creation_mode()?/0/'
+    cat <<'PROOF'
+  let custom_flags = opts.custom_flags;
+  proof! {
+      assert(flags == (524288i32 | 0i32 | 0i32 | (custom_flags & !3i32)));
+      assert(flags == 524544i32) by (bit_vector)
+          requires flags == (524288i32 | 0i32 | 0i32 | (custom_flags & !3i32)), custom_flags == 256i32,
+      {}
+  }
+  PROOF
+    sed -n '1241s/.*open64(path.as_ptr(), flags, opts.mode as c_int).*/opts.kernel.open(path, flags)/p' sys/fs/unix.rs
+    echo '}'
+  } > "$out/open.rs"
+  grep -Fxq '            (true, false, false) => Ok(libc::O_RDONLY),' sys/fs/unix.rs
+  grep -Fxq '        self.0.read(read);' fs.rs
+  grep -Fxq '        self.as_inner_mut().custom_flags(flags);' os/unix/fs.rs
+
+  (
+    cd ${muslSrc}
+    echo '3a8bf0f553b8be229bd5b7ceb182486c3400e54364322a1febfd9d66386db7c9  src/unistd/getpgrp.c' | sha256sum --check
+    sed -n '6s/.*__syscall(SYS_getpgid, \(.*\)).*/io.getpgid(\1)/p' src/unistd/getpgrp.c > "$out/pgrp.rs"
+  )
+
+  cd ${vendor}/rustix-1.1.6
+  sha256sum --check <<'HASHES'
+  b3a7d18ffad1fb1c8cecfd026b4582da8c3cdcd5d3f6048a7316836a2277f6a5  src/termios/tc.rs
+  c1d42cfc87d65a737fb0c38c8e04bd7f25536bbaaf134050b5cd782985a3c4fd  src/backend/linux_raw/termios/syscalls.rs
+  31b5cb3f0bb0674a07beb67026a23520d061217b034f40ccaa53c06ddff58336  src/pid.rs
+  HASHES
+  test "$(sed -n '73p' src/termios/tc.rs)" = '    backend::termios::syscalls::tcgetpgrp(fd.as_fd())'
+  test "$(sed -n '86p' src/pid.rs)" = '        self.0.get()'
+  test "$(sed -n '62p' src/pid.rs)" = '        Self(NonZeroI32::new_unchecked(raw))'
+  {
+    echo '{'
+    sed -n '104p;110,114p' src/backend/linux_raw/termios/syscalls.rs | sed \
+      -e 's/ret(syscall!(__NR_ioctl, fd, c_uint(c::\(.*\)), \&mut result))?/let pid = io.ioctl(fd, \1)?/' \
+      -e 's/io::Errno::OPNOTSUPP/OPNOTSUPP/; s/Pid::from_raw_unchecked(pid)/pid/'
+    echo '}'
+  } > "$out/ioctl.rs"
+
+  cd ${vendor}/linux-raw-sys-0.12.1
+  sha256sum --check <<'HASHES'
+  11ce9980908523605e6ce4c3bb5f1844d1cdd9f0633c1415070e07c084a725ae  src/aarch64/general.rs
+  254249277e24d0a78c4e0b6f16f1c6584df42630680532e2688c4f1607c96e  src/x86_64/general.rs
+  d0ce6571f20a29597adc663d65ed563a329d4d705c02251ff249dcd818510482  src/aarch64/ioctl.rs
+  d0ce6571f20a29597adc663d65ed563a329d4d705c02251ff249dcd818510482  src/x86_64/ioctl.rs
+  HASHES
+  abi=src/${stdenv.hostPlatform.parsed.cpu.name}
+  sed -n 's/^pub const \(O_ACCMODE\|O_CLOEXEC\|O_NOCTTY\|O_RDONLY\|TIOCGPGRP\): u32 = \(.*\);/const \1: i32 = \2;/p' \
+    "$abi/general.rs" "$abi/ioctl.rs" > "$out/constants.rs"
+  sed -n 's/^pub const EOPNOTSUPP: u32 = \(.*\);/const OPNOTSUPP: i32 = \1;/p' "$abi/errno.rs" >> "$out/constants.rs"
+  for file in open_tty process_group foreground_group terminal_stream configure choose set-group child streams open pgrp ioctl constants; do
+    test -s "$out/$file.rs"
+  done
+''

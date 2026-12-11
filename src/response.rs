@@ -315,9 +315,7 @@ where
         _index: usize,
         word: S::Word<'_>,
     ) -> Result<Option<Argument>, Error> {
-        replay::apply(&mut self.files, word, |word, staged| {
-            (self.edit)(word, staged)
-        })
+        replay::apply(&mut self.files, word, &mut self.edit)
     }
 
     fn validate(&mut self, frame: &Frame<'a>, word: &[u8]) -> Result<(), Error> {

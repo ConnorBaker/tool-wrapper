@@ -116,7 +116,8 @@ verus! {
 proof_trait! {
     trait Capture {
         spec {
-            spec fn observed(&self) -> (DescriptorTable,usize);
+            type Observation;
+            spec fn observed(&self) -> Self::Observation;
             spec fn reads(&self) -> Seq<(Probe,Reading)>;
             spec fn stored(&self) -> Option<u8>;
             // Finite consecutive interruptions on each query.
@@ -182,6 +183,8 @@ pub(super) fn capture<C: Capture>(io: &mut C, ignored: usize) {
 proof_trait! {
     trait RestoreIo {
         spec {
+            type Frame;
+            spec fn frame(&self) -> Self::Frame;
             // Each confirmed slot is absent or marked close-on-exec.
             spec fn table(&self) -> DescriptorTable;
             spec fn confirmed(&self) -> Set<u32>;
@@ -195,6 +198,7 @@ proof_trait! {
             requires fd < 3, old(self).pipe() is None, old(self).failed() is None,
                 forall|i:u32| #[trigger] old(self).confirmed().contains(i) ==> i < fd,
             ensures final(self).table() == set_bit(old(self).table(),fd,true,result),
+                final(self).frame() == old(self).frame(),
                 final(self).sigpipe() == old(self).sigpipe(), final(self).pipe() is None, match result {
                 Ok(()) => final(self).confirmed() == old(self).confirmed().insert(fd) && final(self).failed() is None,
                 Err(e) => final(self).confirmed() == old(self).confirmed() && final(self).failed() == Some((fd, e)),
@@ -203,6 +207,7 @@ proof_trait! {
         fn ignore_pipe(&mut self) -> (result: Result<(), Self::Error>) {
             requires old(self).pipe() is None, old(self).failed() is None,
             ensures final(self).pipe() == Some(result), final(self).confirmed() == old(self).confirmed(),
+                final(self).frame() == old(self).frame(),
                 final(self).failed() is None, final(self).table() == old(self).table(),
                 final(self).sigpipe() == if result is Ok { Self::ignored_pipe() } else { old(self).sigpipe() },
         }
@@ -227,12 +232,12 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).confirmed().is_empty(), old(io).failed() is None, old(io).pipe() is None,
-    ensures restored(old(io).table(),old(io).sigpipe(),final(io),state,result),
+    ensures restored(old(io).table(),old(io).sigpipe(),final(io),state,result), final(io).frame() == old(io).frame(),
 ))]
 pub(super) fn restore<R: RestoreIo>(io: &mut R, state: CallerState) -> Result<(), R::Error> {
     proof! { assert(io.table() =~= after_flags(io.table(),|i:u32| io.confirmed().contains(i),true)); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant io.pipe() is None, io.failed() is None, io.sigpipe() == old(io).sigpipe(),
+        invariant io.pipe() is None, io.failed() is None, io.sigpipe() == old(io).sigpipe(), io.frame() == old(io).frame(),
             io.table() == after_flags(old(io).table(),|i:u32| io.confirmed().contains(i),true),
             forall|i:u32| #[trigger] io.confirmed().contains(i) == (i < fd && state.closed_stdio@[i as int]),
     ))]

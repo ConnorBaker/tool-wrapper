@@ -1,0 +1,389 @@
+//! Refine stderr diagnostics to the pinned formatter and Linux write receipt.
+
+use crate::native_invocation::{self, Errno, Image, Linux as Invocation};
+use native_invocation::libc::SIG_IGN;
+use std::cmp;
+use vstd::prelude::*;
+
+include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/constants.rs"));
+const READ_LIMIT: usize = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/limit.rs"));
+
+verus! {
+
+#[derive(Clone, Copy)]
+pub(super) enum Error { Os(i32), NoProgress }
+
+#[verifier::inline]
+spec fn errno_value(error: Error) -> Option<i32> {
+    match error { Error::Os(errno) => Some(errno), Error::NoProgress => None }
+}
+
+fn raw_errno(error: Error) -> (r: Option<i32>)
+    ensures r == errno_value(error),
+{ match error { Error::Os(errno) => Some(errno), Error::NoProgress => None } }
+
+pub(super) struct Call {
+    pub(super) fd: i32,
+    pub(super) description: Option<int>,
+    // At the kernel pipe step, the write found no readers and generated SIGPIPE.
+    pub(super) broken_pipe: bool,
+    pub(super) offered: Seq<u8>,
+    pub(super) count: usize,
+    pub(super) raw: i64,
+    pub(super) errno: i32,
+}
+
+pub(super) closed spec fn accepted(call: Call) -> Seq<u8> {
+    if call.raw < 0 { Seq::empty() } else { call.offered.take(call.raw as int) }
+}
+
+pub(super) open spec fn description(image: Image, fd: i32) -> Option<int> {
+    if fd >= 0 && image.0.contains_key(fd as u32) { Some(image.0[fd as u32].description) } else { None }
+}
+
+pub(super) open spec fn ready<K: Invocation>(io: &K) -> bool {
+    io.installed() is None && io.image().1 == SIG_IGN && !(io.errno_state() is Pending)
+}
+
+pub(super) open spec fn same_image<K: Invocation>(before: &K, after: &K) -> bool {
+    before.image() == after.image() && before.frame().0 == after.frame().0
+        && before.installed() == after.installed()
+}
+
+pub(super) trait Linux: Invocation<Auxiliary=Seq<Call>> + Sized {
+    fn write(&mut self, fd: i32, buf: &[u8], count: usize) -> (raw: i64)
+        requires ready(old(self)), count <= buf.len(), count <= i64::MAX,
+        ensures same_image(old(self),final(self)),
+            final(self).frame().1 == old(self).frame().1.push(final(self).frame().1.last()),
+            ({
+                let call = final(self).frame().1.last();
+                &&& sink(call,old(self).image(),fd)
+                &&& call.offered == buf@ && call.count == count && call.raw == raw
+                &&& raw == -1 || 0 <= raw <= count
+                &&& final(self).errno_state() == if raw == -1 { Errno::Pending(call.errno) } else { Errno::Clear }
+                &&& final(self).interrupts() <= old(self).interrupts()
+                &&& (raw == -1 && call.errno == EINTR ==> final(self).interrupts() < old(self).interrupts())
+            });
+}
+
+spec fn delivered(trace: Seq<Call>) -> Seq<u8>
+    decreases trace.len(),
+{
+    if trace.len() == 0 { Seq::empty() } else { delivered(trace.drop_last()) + accepted(trace.last()) }
+}
+
+spec fn reply(call: Call) -> Result<usize, Error> {
+    if call.raw == -1 { Err(Error::Os(call.errno)) } else { Ok(call.raw as usize) }
+}
+
+fn cvt<K: Linux>(io: &mut K, t: i64) -> (r: Result<i64, Error>)
+    requires old(io).frame().1.len() > 0, old(io).frame().1.last().raw == t,
+        old(io).errno_state() == if t == -1 { Errno::Pending(old(io).frame().1.last().errno) } else { Errno::Clear },
+    ensures r == if t == -1 { Err(Error::Os(old(io).frame().1.last().errno)) } else { Ok(t) },
+        final(io).frame() == old(io).frame(), same_image(old(io),final(io)), !(final(io).errno_state() is Pending),
+        final(io).interrupts() == old(io).interrupts(),
+{ include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/cvt.rs")) }
+
+pub(super) closed spec fn sink(call: Call, image: Image, fd: i32) -> bool {
+    &&& call.fd == fd
+    &&& call.description == description(image,fd)
+    &&& call.description is None ==> call.raw == -1 && call.errno == EBADF
+    &&& call.broken_pipe ==> call.description is Some && (0 < call.raw || call.raw == -1 && call.errno == EPIPE)
+}
+
+#[verifier::inline]
+spec fn observed<K: Linux>(before: &K, after: &K, fd: i32, bytes: Seq<u8>, r: Result<usize, Error>) -> bool {
+    let call = after.frame().1.last();
+    &&& same_image(before,after) && ready(after)
+    &&& after.frame().1 == before.frame().1.push(call)
+    &&& sink(call,before.image(),fd)
+    &&& call.offered == bytes
+    &&& (call.raw == -1 || 0 <= call.raw <= call.count)
+    &&& call.count == if bytes.len() <= READ_LIMIT { bytes.len() } else { READ_LIMIT as nat }
+    &&& r == reply(call)
+    &&& delivered(after.frame().1) == delivered(before.frame().1) + accepted(call)
+    &&& after.interrupts() <= before.interrupts()
+    &&& (r == Err(Error::Os(EINTR)) ==> after.interrupts() < before.interrupts())
+    &&& (r matches Ok(n) ==> n <= bytes.len())
+}
+
+fn descriptor_write<K: Linux>(io: &mut K, fd: i32, buf: &[u8]) -> (r: Result<usize, Error>)
+    requires ready(old(io)),
+    ensures observed(old(io),final(io),fd,buf@,r),
+{
+    let ghost before = *io;
+    include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/descriptor_write.rs"))
+}
+
+fn stderr<K: Linux>(io: &mut K, buf: &[u8]) -> (r: Result<usize, Error>)
+    requires ready(old(io)),
+    ensures observed(old(io),final(io),2,buf@,r),
+{ include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/stderr.rs")) }
+
+fn tail(buf: &[u8], n: usize) -> (r: &[u8])
+    requires n <= buf.len(),
+    ensures r@ == buf@.skip(n as int),
+{ &buf[n..] }
+
+#[verifier::inline]
+spec fn prefix<K: Linux>(before: &K, after: &K, want: Seq<u8>, n: int) -> bool {
+    0 <= n <= want.len() && delivered(after.frame().1) == delivered(before.frame().1) + want.take(n)
+}
+
+#[verifier::inline]
+spec fn written<K: Linux>(before: &K, after: &K) -> int {
+    delivered(after.frame().1).len() - delivered(before.frame().1).len()
+}
+
+pub(super) open spec fn stderr_after<K: Linux>(before: &K, after: &K) -> bool {
+    let start = before.frame().1;
+    let end = after.frame().1;
+    &&& before.image().0 == after.image().0 && before.frame().0 == after.frame().0
+    &&& before.installed() == after.installed() && ready(after)
+    &&& start.is_prefix_of(end)
+    &&& forall|i:int| start.len() <= i < end.len() ==> sink(#[trigger] end[i],before.image(),2)
+}
+
+proof fn followed<K: Linux>(before: &K, middle: &K, after: &K)
+    requires stderr_after(before,middle), stderr_after(middle,after),
+    ensures stderr_after(before,after),
+{
+    let mid = middle.frame().1;
+    let all = after.frame().1;
+    assert forall|i:int| before.frame().1.len() <= i < all.len()
+        implies sink(#[trigger] all[i],before.image(),2) by {
+        if i < mid.len() { assert(all[i] == mid[i]); }
+    }
+}
+
+#[verifier::loop_isolation(false)]
+fn write_all<K: Linux>(io: &mut K, data: &[u8]) -> (r: Result<(), Error>)
+    requires ready(old(io)),
+    ensures stderr_after(old(io),final(io)), prefix(old(io),final(io),data@,written(old(io),final(io))),
+        (r is Ok) <==> written(old(io),final(io)) == data@.len(),
+        r is Err ==> final(io).frame().1.len() > old(io).frame().1.len() &&
+            match r {
+                Err(Error::NoProgress) => final(io).frame().1.last().raw == 0,
+                Err(Error::Os(e)) => final(io).frame().1.last().raw == -1 && final(io).frame().1.last().errno == e && e != EINTR,
+                _ => false,
+            },
+{
+    let mut buf = data;
+    let ghost start = *io;
+    assert(stderr_after(&start,&start));
+    while !buf.is_empty()
+        invariant buf.len() <= data.len(), buf@ == data@.skip((data.len()-buf.len()) as int),
+            prefix(&start,io,data@,(data.len()-buf.len()) as int),
+            stderr_after(&start,io),
+        decreases buf.len(), io.interrupts(),
+    {
+        let ghost before = buf@;
+        let ghost before_write = *io;
+        let ghost at = (data.len()-buf.len()) as int;
+        let outcome = stderr(io, buf);
+        proof {
+            assert(io.frame().1.drop_last() =~= before_write.frame().1);
+            assert(stderr_after(&before_write,io));
+            followed(&start,&before_write,io);
+            let used = if let Ok(n) = outcome { n as int } else { 0 };
+            assert(delivered(io.frame().1) =~= delivered(before_write.frame().1) + before.take(used));
+            assert(data@.take(at) + before.take(used) =~= data@.take(at + used));
+            assert(delivered(io.frame().1) =~= delivered(start.frame().1) + data@.take(at + used));
+        }
+        include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/advance.rs"));
+        proof {
+            let consumed = before.len() - buf.len();
+            assert(data@.take(at) + before.take(consumed) =~= data@.take(at + consumed));
+            assert(before.skip(consumed) =~= data@.skip(at + consumed));
+        }
+    }
+    Ok(())
+}
+
+fn is_ebadf(err: Error) -> (r: bool)
+    ensures r == (err == Error::Os(EBADF)),
+{ include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/ebadf.rs")) }
+
+fn fragment<K: Linux>(io: &mut K, data: &[u8]) -> (r: (Result<(), Error>, Ghost<bool>))
+    requires ready(old(io)),
+    ensures stderr_after(old(io),final(io)), r.1@ ==> r.0 is Ok && final(io).frame().1.last().errno == EBADF,
+        prefix(old(io),final(io),data@,written(old(io),final(io))),
+        (r.0 is Ok && !r.1@) <==> written(old(io),final(io)) == data@.len(),
+        r.0 is Err ==> final(io).frame().1.len() > old(io).frame().1.len() &&
+            match r.0 {
+                Err(Error::NoProgress) => final(io).frame().1.last().raw == 0,
+                Err(Error::Os(e)) => final(io).frame().1.last().raw == -1 &&
+                    final(io).frame().1.last().errno == e && e != EBADF && e != EINTR,
+                _ => false,
+            },
+{
+    let r = write_all(io, data);
+    let ghost hidden = r == Err(Error::Os(EBADF));
+    let shown = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/handle_ebadf.rs"));
+    (shown, Ghost(hidden))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Diagnostic { Os(i32), InvalidName }
+
+fn invalid_name() -> (r: Diagnostic) ensures r is InvalidName { Diagnostic::InvalidName }
+
+fn startup_error(error: Option<Diagnostic>) -> (r: Diagnostic)
+    ensures r == match error { Some(e) => e, None => Diagnostic::InvalidName },
+{ include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/startup_error.rs")) }
+
+pub(super) struct Spelling {
+    pub(super) lossy: spec_fn(Seq<u8>) -> Seq<u8>,
+    pub(super) decimal: spec_fn(i32) -> Seq<u8>,
+    pub(super) strerror: spec_fn(i32) -> Seq<u8>,
+}
+
+pub(super) struct Text<'a> {
+    pub(super) after_name: &'a [u8],
+    pub(super) after_program: &'a [u8],
+    pub(super) before_number: &'a [u8],
+    pub(super) after_number: &'a [u8],
+    pub(super) invalid_name: &'a [u8],
+}
+
+pub(super) closed spec fn format_text(spell: Spelling, name: Seq<u8>, program: Option<Seq<u8>>,
+    error: Diagnostic, text: Text) -> Seq<u8>
+{
+    (spell.lossy)(name) + text.after_name@ +
+    (match program { Some(p) => (spell.lossy)(p) + text.after_program@, None => Seq::empty() }) +
+    (match error {
+        Diagnostic::Os(e) => (spell.strerror)(e) + text.before_number@ + (spell.decimal)(e) + text.after_number@,
+        Diagnostic::InvalidName => text.invalid_name@,
+    }) + (b"\n")@
+}
+
+// The pinned formatter sends its ordered string fragments to write_all and
+// stops on the first error that escapes StderrRaw. Its actual decomposition
+// of each Display value is deliberately unconstrained.
+pub(super) closed spec fn joined(parts: Seq<Vec<u8>>) -> Seq<u8>
+    decreases parts.len()
+{
+    if parts.len() == 0 { Seq::empty() } else { parts[0]@ + joined(parts.skip(1)) }
+}
+
+pub(super) trait Formatter {
+    spec fn spelling() -> Spelling;
+
+    fn fragments(&self, name: &[u8], program: Option<&[u8]>, error: Diagnostic, text: Text)
+        -> (r: Vec<Vec<u8>>)
+        ensures joined(r@) == format_text(Self::spelling(),name@, match program { Some(p) => Some(p@), None => None },error,text);
+}
+
+fn formatted<K: Linux>(io: &mut K, parts: &[Vec<u8>], at: usize)
+    -> (r: (Result<(), Error>, Ghost<bool>))
+    requires ready(old(io)), at <= parts.len(),
+    ensures stderr_after(old(io),final(io)), !r.1@ ==> {
+        let text = joined(parts@.skip(at as int));
+        &&& prefix(old(io),final(io),text,written(old(io),final(io)))
+        &&& r.0 is Ok ==> written(old(io),final(io)) == text.len()
+    },
+    decreases parts.len() - at,
+{
+    if at == parts.len() {
+        assert(stderr_after(io,io));
+        return (Ok(()),Ghost(false));
+    }
+    let ghost prior = *io;
+    let ghost remaining = parts@.skip(at as int);
+    let ghost suffix = parts@.skip(at as int + 1);
+    let piece = &parts[at];
+    proof {
+        assert(remaining[0] == *piece);
+        assert(remaining.skip(1) =~= suffix);
+        assert(joined(remaining) == piece@ + joined(suffix));
+    }
+    let (result, lost) = fragment(io, piece.as_slice());
+    let ghost mid = *io;
+    if result.is_err() {
+        proof {
+            let n = written(&prior,io);
+            assert(n <= piece.len());
+            assert(joined(remaining).take(n) =~= piece@.take(n));
+        }
+        return (result,lost);
+    }
+    let (rest, next_lost) = formatted(io,parts,at+1);
+    let ghost lost_any = lost@ || next_lost@;
+    proof {
+        followed(&prior,&mid,io);
+        if !lost_any {
+            let n = written(&mid,io);
+            assert(delivered(mid.frame().1) == delivered(prior.frame().1) + piece@);
+            assert(joined(remaining).take(piece.len() + n) =~= piece@ + joined(suffix).take(n));
+            assert(delivered(io.frame().1) =~= delivered(prior.frame().1) + joined(remaining).take(piece.len() + n));
+            assert(written(&prior,io) == piece.len() + n);
+        }
+    }
+    (rest,Ghost(lost_any))
+}
+
+pub(super) closed spec fn message(spell: Spelling, name: Seq<u8>, program: Option<Seq<u8>>, errno: Option<i32>) -> Seq<u8> {
+    (spell.lossy)(name) + (match program {
+        Some(p) => (b" wrapper: error: exec ")@ + (spell.lossy)(p) + (b": ")@,
+        None => (b" wrapper: error: ")@,
+    }) + (match errno {
+        Some(e) => (spell.strerror)(e) + (b" (os error ")@ + (spell.decimal)(e) + (b")")@,
+        None => (b"invalid installed wrapper name")@,
+    }) + (b"\n")@
+}
+
+pub(super) closed spec fn printed<K: Linux>(before: &K, after: &K, text: Seq<u8>,
+    outcome: (Result<(), Error>, Ghost<bool>)) -> bool
+{
+    !outcome.1@ ==> {
+        &&& prefix(before,after,text,written(before,after))
+        &&& outcome.0 is Ok ==> written(before,after) == text.len()
+    }
+}
+
+fn report<K: Linux + Formatter>(io: &mut K, name: &[u8], program: Option<&[u8]>, error: Diagnostic)
+    -> (r: (Result<(), Error>, Ghost<bool>))
+    requires ready(old(io)),
+    ensures stderr_after(old(io),final(io)), printed(old(io),final(io),message(K::spelling(),name@,
+        match program { Some(p) => Some(p@), None => None },
+        match error { Diagnostic::Os(e) => Some(e), Diagnostic::InvalidName => None }),r),
+{
+    let (after_name, after_program): (&[u8], &[u8]) = match program {
+        Some(_) => include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/exec_text.rs")),
+        None => (include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/startup_text.rs")),b""),
+    };
+    let (before_number, after_number): (&[u8], &[u8]) = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/os_text.rs"));
+    let invalid_name: &[u8] = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/invalid_name.rs"));
+    let parts = io.fragments(name,program,error,Text { after_name, after_program, before_number, after_number, invalid_name });
+    proof {
+        assert(parts@.skip(0) =~= parts@);
+        let program_bytes = match program { Some(p) => Some(p@), None => None };
+        let errno = match error { Diagnostic::Os(e) => Some(e), Diagnostic::InvalidName => None };
+        assert(joined(parts@) =~= message(K::spelling(),name@,program_bytes,errno));
+    }
+    formatted(io,parts.as_slice(),0)
+}
+
+pub(super) fn report_startup<K: Linux + Formatter>(io: &mut K, name: &[u8], error: Option<i32>)
+    -> (r: (Result<(), Error>, Ghost<bool>))
+    requires ready(old(io)),
+    ensures stderr_after(old(io),final(io)), printed(old(io),final(io),message(K::spelling(),name@,None,error),r),
+{
+    let observed = match error { Some(e) => Some(Diagnostic::Os(e)), None => None };
+    report(io,name,None,startup_error(observed))
+}
+
+pub(super) fn report_exec<K: Linux + Formatter>(io: &mut K, name: &[u8], program: &[u8], errno: i32)
+    -> (r: (Result<(), Error>, Ghost<bool>))
+    requires ready(old(io)),
+    ensures stderr_after(old(io),final(io)), printed(old(io),final(io),message(K::spelling(),name@,Some(program@),Some(errno)),r),
+{ report(io,name,Some(program),Diagnostic::Os(errno)) }
+
+pub(super) proof fn through_guard<K: Linux>(before: &K, guarded: &K, after: &K,
+    text: Seq<u8>, outcome: (Result<(),Error>,Ghost<bool>))
+    requires before.frame() == guarded.frame(), before.image().0 == guarded.image().0,
+        before.installed() == guarded.installed(), stderr_after(guarded,after), printed(guarded,after,text,outcome),
+    ensures stderr_after(before,after), printed(before,after,text,outcome),
+{}
+
+} // verus!

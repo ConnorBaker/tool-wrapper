@@ -29,6 +29,7 @@ runCommand "musl-1.2.6-static-startup" { } ''
   6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
   HASHES
   mkdir -p "$out"
+  bash ${./rust-startup.sh} ${staticRustLibSrc} ${muslSrc}
   # Tie the linked initializer contract to the shipped macro and binary.
   cp ${src}/src/bin/tool-wrapper.rs "$out/entrypoint.rs"
   sed -n '/^macro_rules! wrap_tool {$/,/^}$/p' ${src}/src/lib.rs > "$out/macro.rs"

@@ -14,7 +14,7 @@ mod flags {
     pub const CLOEXEC: u32 = 0o2000000;
 }
 
-trait Metadata {
+pub(crate) trait Metadata {
     spec fn mode(&self) -> u32;
     fn file_mode(&self) -> (out: u32) ensures out == self.mode();
 }
@@ -30,14 +30,14 @@ fn is_file<M: Metadata>(metadata: &M) -> (r: bool)
     include!(concat!(env!("RUST_RESPONSE_OPEN"), "/is_file.rs"))
 }
 
-enum Native<M,E> {
+pub(crate) enum Native<M,E> {
     PathStat(Seq<u8>, Result<M,E>),
     Open(Seq<u8>, u32, u32, Result<i32,E>),
     FdStat(i32, Result<M,E>),
     Close(i32, ReadState<E>),
 }
 
-trait Namespace {
+pub(crate) trait Namespace {
     type Handle: Kernel;
     type Info: Metadata;
 
@@ -66,7 +66,7 @@ trait Namespace {
     fn mismatched_error() -> (e: <Self::Handle as Kernel>::Error) ensures e == Self::mismatch();
 }
 
-type Os<N> = <<N as Namespace>::Handle as Kernel>::Error;
+pub(crate) type Os<N> = <<N as Namespace>::Handle as Kernel>::Error;
 
 spec fn observation<N: Namespace>(event: Native<N::Info,Os<N>>) -> Option<FileEvent<N::Info,Os<N>>> {
     match event {
@@ -120,7 +120,7 @@ proof fn appended_attempt<N:Namespace>(start:Seq<Native<N::Info,Os<N>>>, before:
     }
 }
 
-struct RegularInput<N>(N);
+pub(crate) struct RegularInput<N>(pub(crate) N);
 
 impl<N: Namespace> RegularInput<N> {
     #[verifier::exec_allows_no_decreases_clause]

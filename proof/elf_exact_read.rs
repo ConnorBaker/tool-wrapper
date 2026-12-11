@@ -53,10 +53,12 @@ pub(super) open spec fn error_prefix(
 // over a stable descriptor image and raw syscall outcomes in the pread module.
 pub(super) trait Reader {
     spec fn image(&self) -> Seq<u8>;
+    open spec fn descriptor(&self) -> i32 { 0 }
     spec fn calls(&self) -> Seq<Call>;
     open spec fn permitted_calls(&self) -> ISet<Seq<Call>> { ISet::full() }
     fn read_at(&mut self, buf: &mut [u8], off: u64) -> (r: Result<usize, Error>)
-        ensures final(self).permitted_calls() == old(self).permitted_calls(),
+        ensures final(self).descriptor() == old(self).descriptor(),
+            final(self).permitted_calls() == old(self).permitted_calls(),
             final(self).permitted_calls().contains(final(self).calls()), final(self).image() == old(self).image(),
             final(self).calls() == old(self).calls().push(Call { at: off, buf: old(buf).len(), reply: r }),
             final(self).calls().drop_last() == old(self).calls(),
@@ -71,9 +73,11 @@ pub(super) trait Reader {
 // Infinite EINTR need never return. Every returned result has a finite trace.
 #[verifier::loop_isolation(false)]
 #[verifier::exec_allows_no_decreases_clause]
-fn exact<R: Reader>(reader: &mut R, out: &mut [u8], start: u64) -> (r: Result<(), Error>)
+pub(super) fn exact<R: Reader>(reader: &mut R, out: &mut [u8], start: u64) -> (r: Result<(), Error>)
     requires old(reader).permitted_calls().contains(old(reader).calls()), start + old(out).len() <= u64::MAX, start + old(out).len() <= old(reader).image().len(),
-    ensures final(reader).permitted_calls() == old(reader).permitted_calls(),
+    ensures final(out)@.len() == old(out)@.len(),
+        final(reader).descriptor() == old(reader).descriptor(),
+        final(reader).permitted_calls() == old(reader).permitted_calls(),
         final(reader).permitted_calls().contains(final(reader).calls()),
         r matches Err(e) ==> e is Os || e == Error::UnexpectedEof,
         final(reader).image() == old(reader).image(), old(reader).calls().is_prefix_of(final(reader).calls()),
@@ -91,10 +95,12 @@ fn exact<R: Reader>(reader: &mut R, out: &mut [u8], start: u64) -> (r: Result<()
     while include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/remaining.rs"))
         invariant_except_break read_cursor(start as int, start + size, before.len(), reader.calls(), Ok(())) == Some(offset as int),
         invariant reader.permitted_calls() == permitted, permitted.contains(reader.calls()),
-            reader.image() == image, before.is_prefix_of(reader.calls()),
+            reader.image() == image, reader.descriptor() == old(reader).descriptor(),
+            before.is_prefix_of(reader.calls()),
             start <= offset, offset + buf.len() == start + size <= u64::MAX, start + size <= image.len(),
             final(out)@ == image.subrange(start as int, offset as int) + final(buf)@,
         ensures reader.permitted_calls() == permitted, permitted.contains(reader.calls()),
+            reader.descriptor() == old(reader).descriptor(),
             before.is_prefix_of(reader.calls()),
             if buf.len() == 0 {
                 ended(start as int, start + size, before.len(), reader.calls(), Ok(())) &&

@@ -148,11 +148,13 @@ verus! {
             include!(concat!(env!("RUST_EXEC_TAIL"), "/exec_setup.rs"))
         }
 
-        pub(super) fn verify_inherited_setup(&self)
+        pub(super) fn verify_inherited_setup(&self) -> (envp: Option<()>)
             requires self.inherits(),
+            ensures envp is None,
         {
             // The public CommandExt entry selects the inherited default.
-            let Ok((None, _, _)) = self.exec_setup(Stdio::Inherit) else { unreachable!() };
+            let Ok((envp, _, _)) = self.exec_setup(Stdio::Inherit) else { unreachable!() };
+            envp
         }
     }
 }

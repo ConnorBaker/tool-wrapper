@@ -144,17 +144,30 @@ let
   responseStream = pkgs.callPackage ./response-stream.nix { };
   responseOpen = pkgs.callPackage ./response-open.nix { inherit vendor; };
   responseStage = pkgs.callPackage ./response-stage.nix { inherit vendor; };
+  responseWalker = pkgs.callPackage ./response-walker.nix { };
   nativeInvocation = pkgs.callPackage ./native-invocation.nix {
     inherit src vendor;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
+  nativeReservation = pkgs.callPackage ./native-reservation.nix { inherit vendor src; };
   nativeForward = pkgs.callPackage ./native-forward.nix { inherit vendor; };
   scratchLease = pkgs.callPackage ./scratch-lease.nix {
     inherit vendor;
     staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   nativeSignals = pkgs.callPackage ./native-signals.nix { inherit src vendor; };
+  nativeDiagnostic = pkgs.callPackage ./native-diagnostic.nix {
+    inherit src vendor;
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   nativeWait = pkgs.callPackage ./native-wait.nix { inherit vendor; };
+  nativePipes = pkgs.callPackage ./native-pipes.nix {
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
+  nativeGroup = pkgs.callPackage ./native-group.nix {
+    inherit muslSrc vendor;
+    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
+  };
   nativeStop = pkgs.callPackage ./native-stop.nix { inherit muslSrc; };
   nativeDelivery = pkgs.callPackage ./native-delivery.nix { inherit muslSrc vendor; };
   muslSrc = pkgs.applyPatches { inherit (pkgs.pkgsStatic.musl) src patches; };
@@ -196,6 +209,7 @@ let
       echo ']'
     } > "$out/fresh_array.inc"
   '';
+  nativeStoreScan = pkgs.callPackage ./store-scan.nix { };
   verusVersion = "0.2026.11.29.f823b28";
   verusRust = rust-bin.stable."1.100.0".minimal;
   verusRelease =
@@ -263,11 +277,12 @@ in
 {
   verus = pkgs.runCommand "tool-wrapper-verus-check" { nativeBuildInputs = [ verusRust ]; } ''
     cd ${src}
-    NATIVE_SIGNALS=${nativeSignals} \
-      OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} RUST_UNIX_FILE_EXT=${unixFileExt} \
+    NATIVE_DIAGNOSTIC=${nativeDiagnostic} \
+      NATIVE_PIPES=${nativePipes} NATIVE_GROUP=${nativeGroup} NATIVE_SIGNALS=${nativeSignals} \
+      OBJECT_ARCHIVE_FIELDS=${archiveBranches} OBJECT_ELF_FIELDS=${elfFields} RUST_UNIX_FILE_EXT=${unixFileExt} NATIVE_STORE_SCAN=${nativeStoreScan} \
       RUST_ONCE_CELL=${onceCell} MEMCHR_SEARCH=${memchrSearch} RUST_EXEC_TAIL=${execTail} RUST_PRE_EXEC=${preExec} RUSTIX_FORWARD=${nativeForward} RUSTIX_WAIT=${nativeWait} \
       NATIVE_STOP=${nativeStop} NATIVE_DELIVERY=${nativeDelivery} MUSL_STARTUP=${muslStartup} NATIVE_INVOCATION=${nativeInvocation} \
-      RUST_SCRATCH=${scratchLease} RUST_RESPONSE_STREAM=${responseStream} RUST_RESPONSE_OPEN=${responseOpen} RUST_RESPONSE_STAGE=${responseStage} VERUS_USE_RUSTUP=0 \
+      RUST_SCRATCH=${scratchLease} RUST_RESPONSE_STREAM=${responseStream} RUST_RESPONSE_OPEN=${responseOpen} RUST_RESPONSE_STAGE=${responseStage} RUST_RESPONSE_WALKER=${responseWalker} NATIVE_RESERVATION=${nativeReservation} VERUS_USE_RUSTUP=0 \
       ${verus}/verus --cfg pinned_archive --cfg pinned_elf --cfg pinned_response --crate-type lib --edition 2024 --no-cheating proof/lib.rs
     touch "$out"
   '';

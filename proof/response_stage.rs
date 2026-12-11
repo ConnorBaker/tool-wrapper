@@ -17,28 +17,28 @@ const F_DUPFD_CLOEXEC: u32 = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/F_D
 const STDERR_FILENO: i32 = 2;
 
 #[cfg(target_arch = "aarch64")]
-const LINUX_MEMFD: u32 = 279;
+pub(super) const LINUX_MEMFD: u32 = 279;
 #[cfg(target_arch = "x86_64")]
-const LINUX_MEMFD: u32 = 319;
+pub(super) const LINUX_MEMFD: u32 = 319;
 #[cfg(target_arch = "aarch64")]
-const LINUX_FCNTL: u32 = 25;
+pub(super) const LINUX_FCNTL: u32 = 25;
 #[cfg(target_arch = "x86_64")]
-const LINUX_FCNTL: u32 = 72;
+pub(super) const LINUX_FCNTL: u32 = 72;
 
-trait Memfd: pwrite::Kernel {
+pub(super) trait Memfd: pwrite::Kernel {
     proof fn buffered_memfd(&self) ensures self.buffered();
 }
 
 // A nonnegative Linux return transfers ownership of the same numbered slot.
-struct Raw<F> { number:i64, file:Option<F> }
+pub(super) struct Raw<F> { number:i64, file:Option<F> }
 
 impl<F:OpenFile> Raw<F> {
-    spec fn valid(&self) -> bool {
+    pub(super) closed spec fn valid(&self) -> bool {
         &&& -4095 <= self.number <= i32::MAX
         &&& if self.number < 0 { self.file is None } else { self.file matches Some(file) && file.slot() == self.number }
     }
 
-    spec fn result(&self) -> Result<F,Error> {
+    pub(super) closed spec fn result(&self) -> Result<F,Error> {
         if self.number < 0 { Err(Error::Os((-self.number) as i32)) } else { Ok(self.file->Some_0) }
     }
 }
@@ -64,7 +64,7 @@ fn owned<F:OpenFile>(raw:Raw<F>) -> (r:Result<F,Error>)
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/owned.rs"))
 }
 
-trait Kernel {
+pub(super) trait Kernel {
     type File: Memfd;
     spec fn created(&self, nr:u32, name:Seq<u8>, flags:u32, r:Result<Scoped<Self::File>,Error>) -> bool;
     spec fn duplicated(&self, nr:u32, fd:u32, cmd:u32, min:i32, r:Result<Scoped<Self::File>,Error>) -> bool;
@@ -86,7 +86,7 @@ trait Kernel {
         ensures final(self).releases() == old(self).releases().push((file.slot(),file.description()));
 }
 
-struct LinuxDescriptors<K>(K);
+pub(super) struct LinuxDescriptors<K>(pub(super) K);
 
 impl<K: Kernel> LinuxDescriptors<K> {
     fn make(&self, name:&[u8], flags:u32) -> (r:Result<Scoped<K::File>,Error>)
@@ -167,7 +167,7 @@ impl<'a,K: Kernel> Storage<&'a [u8]> for LinuxDescriptors<K> {
     }
 }
 
-fn stage_encoded<K:Kernel>(
+pub(super) fn stage_encoded<K:Kernel>(
     io:&mut LinuxDescriptors<K>, files:&mut Owners<Arc<Scoped<K::File>>>,
     name:&[u8], words:&[Vec<u8>], accepts:impl Fn(&Vec<u8>)->bool,
     encode:impl FnOnce(&[Vec<u8>])->Vec<u8>,
@@ -175,9 +175,13 @@ fn stage_encoded<K:Kernel>(
     requires encode.requires((words,)),
         forall|i:int| 0 <= i < words.len() ==> accepts.requires((&(#[trigger] words@[i]),)),
     ensures match r {
-        Ok(Some(path)) => exists|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes) &&
-            staged::stored(old(files).0@,final(files).0@,bytes@,Ok::<_,Error>(path)),
-        Ok(None) => final(files).0@ == old(files).0@ && final(io).releases() == old(io).releases(),
+        Ok(Some(path)) => {
+            &&& forall|i:int| 0 <= i < words.len() ==> accepts.ensures((&(#[trigger] words@[i]),),true)
+            &&& exists|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes) &&
+                staged::stored(old(files).0@,final(files).0@,bytes@,Ok::<_,Error>(path))
+        },
+        Ok(None) => final(files).0@ == old(files).0@ && final(io).releases() == old(io).releases() &&
+            exists|i:int| 0 <= i < words.len() && accepts.ensures((&(#[trigger] words@[i]),),false),
         Err(e) => final(files).0@ == old(files).0@ && exists|bytes:Vec<u8>|
             #[trigger] encode.ensures((words,),bytes) && staged::store_error(old(io),name,bytes@,e,
                 final(io).releases().skip(old(io).releases().len() as int)),
