@@ -19,12 +19,12 @@ mod public_producer;
 mod public_values;
 
 #[verus_verify]
+mod native_listing;
+#[verus_verify]
 mod native_metadata;
 mod native_mkdir;
 #[verus_verify]
 mod native_path_status;
-#[verus_verify]
-mod native_listing;
 
 #[verus_verify]
 mod native_arc;

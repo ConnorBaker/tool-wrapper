@@ -645,8 +645,11 @@ under the corresponding namespace premises.
 The recursive adapter carries the caller's existing raw descriptor receipts
 and table samples. Recursive open attempts, fdopendir's flag update and one
 raw close append receipts. Metadata, unlink and DIR deallocation preserve
-those receipts. The public named traversal exports this prefix law together
-with the namespace pruning law and unchanged final descriptor table. Linux
+those receipts. Removing only the allocator's preservation of earlier slot
+samples causes the checked close postcondition to fail even though the
+current descriptor table still retires the right slot. The public named
+traversal exports the prefix law with namespace pruning and an unchanged
+final descriptor table. Linux
 supplies the exact raw replies and the physical slot transitions specified
 at those boundaries. [Observation law](../proof/native_commit.rs) ·
 [Named composition](../proof/scratch_tree.rs)
@@ -872,6 +875,13 @@ The [simplification review](./simplification.md) records earlier experiments and
 **Environmental assumptions** have different closure criteria. A stronger startup theorem requires a contract for Rust’s pre-exec hooks, fork and successful exec. Progress requires an eventually waitable child and fair delivery. Stable namespace bindings, truthful I/O, and storage honoring successful syncs are premises of the corresponding filesystem laws. Native tests exercise particular environments. [Startup and lifecycle](#lifecycle-proof-boundary) · [Filesystem assumptions](./io-model.md)
 
 ### Completed integrations
+
+Both architectures passed the Rust, Verus, process, Kani, formatting and
+pre-commit gates at `3d4c5e9`. Verus discharged 2,674 items and 10 separate
+installer comparison obligations on each. The installer now verifies the
+staged bytes before publishing the adjacent shim. The native gate exercises
+the previously successful bad sparse copy and failed comparator reads and
+closes. [Published library revision](https://github.com/ConnorBaker/tool-wrapper/commit/3d4c5e9613d01787103f9db9a86dbd1a50f7c349)
 
 Both architectures passed the Rust, Verus, process, Kani, formatting and
 pre-commit gates at `9f88c18`. Verus discharged 2,591 items on each. The

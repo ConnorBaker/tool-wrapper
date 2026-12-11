@@ -2,7 +2,7 @@
 use crate::{
     file_identity::FileIdentity,
     native_dirstream::release,
-    native_fcntl::{self,Target},
+    native_fcntl::{self, Target},
 };
 use vstd::prelude::*;
 
