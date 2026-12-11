@@ -1234,6 +1234,7 @@ proof fn retain_birth<I:Linux>(before:&I,locked:&I,forked:&I,after:&I,reply:Resu
     assert(after.history()[fork_cut(before,after)] == forked.history()[fork_cut(before,after)]);
 }
 
+#[verifier::rlimit(20)]
 pub(super) fn ordinary_fork<K: Linux>(
     io: &mut K, view: Ghost<Perspective>, command: Ghost<native_pipes::ForkFields>, env: Ghost<Option<supervised_command::Env>>,
 ) -> (side: LaunchSide)
