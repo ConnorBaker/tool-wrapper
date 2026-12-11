@@ -320,7 +320,9 @@ projection. On rejection, the original supervision report reaches
 staging owner precedes the uncalled editor's destructor. On authorization,
 publication starts with the same native syscall prefix and sampled slot
 tables, and the exact retained owner closes after publication descriptors
-retire. Cleanup status comes from that close in both branches. The producer
+retire. The opening and cleanup drivers now derive their physical descriptor
+map from the same history. The publication retirement cut determines the
+map handed to cleanup. Cleanup status comes from that close in both branches. The producer
 projection depends on the actor and report supplied at completion entry
 and the caller's editor contract. The native parent proof now passes its
 returned actor directly into the initial publication view. The projection
@@ -338,12 +340,17 @@ A builder error passes that same actor to close the original staging owner,
 reports the original `BuildProducerCommand` error, and keeps the close result
 separate. This assumes a represented local cleanup lookup at the callback
 cut. The compiler check follows the returning error past cleanup and
-through the unused editor's destructor, with both panic strategies. A
+through the unused editor's destructor. With unwind enabled, it follows
+the builder's unwind edge through the retained stage and unused editor
+drops, including termination on a second panic. It checks that the
+builder's unwind edge is unreachable with panic abort. A
 successful builder hands over its exact command, stage and actor. The
 publication view moves the original path buffers and uses the pinned Rust
 split to preserve the destination basename and the retained staging directory.
-Connecting that handoff to native supervision and the subsequent completion
-remains open.
+The native parent adapter consumes the command and capture using the actual
+producer gate operands. Public publication selects no scratch lease and
+disables launch diagnostics. Composing the returning builder checkpoint,
+native supervision and physical cleanup in one theorem remains open.
 A cleanup lookup error returns directly. On success the proof selects
 the exact no-follow stat or statx reply supplying the returned metadata.
 The stable local lookup contract identifies the current binding and its
@@ -358,7 +365,8 @@ Passing the destination to the builder instead of the staged child fails
 both the native callback-operand proof and the producer result law.
 Swapping the publication path buffers fails the operand-preservation law.
 Forgetting the unused editor after closing the stage fails the compiler
-check. Replacing a nonzero wait result with zero before publication fails
+check, as does moving its destructor before the retained stage on unwind.
+Replacing a nonzero wait result with zero before publication fails
 the native report handoff.
 [Same-actor cleanup](../proof/public_publication.rs)
 · [Native supervision return](../proof/native_parent.rs)

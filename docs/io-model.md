@@ -801,6 +801,13 @@ returning builder error attempts staging cleanup before dropping the
 unused editor. The primary builder error and cleanup result remain
 independent.
 
+If the builder unwinds, Rust drops the reserved path buffers, then the
+retained directory owner, then the unused editor. If those destructors
+return, the panic continues. A destructor that also panics terminates at
+that point in cleanup. With panic abort, the builder panic terminates
+without this cleanup. Removal from the owner's destructor remains a
+best-effort effect.
+
 On builder success, publication uses the original absolute destination and
 staged child. Both have the reserved basename. The staged child's parent
 is the directory named by the retained owner.

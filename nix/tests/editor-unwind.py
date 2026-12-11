@@ -141,6 +141,21 @@ class Body:
         for following in successors(exit, flags):
             self.check_cleanup(following, flags, expected, seen | {block})
 
+    def check_unwind(self, target, abort, drops, *, before=(), forbidden=()):
+        exit = self.blocks[target][1][-1]
+        edge = re.search(EDGE, exit)
+        assert edge, (self.name, exit)
+        states = list(self.at(target, before, forbidden))
+        assert states, (self.name, "unreachable call", target)
+        if abort:
+            assert edge[2] == "unreachable", (self.name, edge[0])
+        else:
+            for flags in states:
+                if edge[1]:
+                    self.check_cleanup(edge[1], flags, drops)
+                else:
+                    assert edge[2] == "continue" and not drops, (self.name, edge[0], drops)
+
     def retirement(self, block, owner, operation):
         cleanup, (*statements, call) = self.blocks[block]
         assert not cleanup, (self.name, block)
@@ -159,6 +174,14 @@ class Body:
             re.fullmatch(rf"_\d+ = StagingCleanup::<.*>::Attempted\((?:copy|move) {reply}\);", line)
             for line in self.blocks[block][1]
         ), (self.name, "retirement report discarded", block, reply)
+
+
+def reservation_drops(owner):
+    return (
+        f"({owner}.0: <A as output::reservation::Reservation>::Path)",
+        f"({owner}.1: <A as output::reservation::Reservation>::Path)",
+        f"({owner}.3: <A as output::reservation::Reservation>::Directory)",
+    )
 
 
 def boundary(mir, abort, signature, call, drops=(), *, file=False):
@@ -189,11 +212,7 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
         )
         resume, reply = body.retirement(re.search(RETURN, exit)[1], re.escape(owner), r"<G as Retire<.*>>::retire")
         body.staging_report(resume, reply)
-        drops = (
-            f"({owner}.0: <A as output::reservation::Reservation>::Path)",
-            f"({owner}.1: <A as output::reservation::Reservation>::Path)",
-            f"({owner}.3: <A as output::reservation::Reservation>::Directory)",
-        )
+        drops = reservation_drops(owner)
     elif drops == ("pending",):
         owner = "(_1.0: output::reservation::Reserved<std::path::PathBuf, tempfile::TempDir>)"
         resume, reply = body.retirement(re.search(RETURN, exit)[1], re.escape(owner), "close_stage")
@@ -204,20 +223,9 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
             f"({owner}.3: tempfile::TempDir)",
         )
 
-    edge = re.search(EDGE, exit)
-    assert edge, (body.name, exit)
     before = (">::snapshot(",) if signature.startswith(r"^file\(") else ()
     forbidden = (">::resize(", ">::write(") if before else ()
-    states = list(body.at(target, before, forbidden))
-    assert states, (body.name, "unreachable editor")
-    if abort:
-        assert edge[2] == "unreachable", (body.name, edge[0])
-    else:
-        for flags in states:
-            if edge[1]:
-                body.check_cleanup(edge[1], flags, drops)
-            else:
-                assert edge[2] == "continue" and not drops, (body.name, edge[0], drops)
+    body.check_unwind(target, abort, drops, before=before, forbidden=forbidden)
 
 
 PUBLICATION = r"<I as Publication<P, H, C, E>>::"
@@ -334,6 +342,20 @@ def check(path, abort):
     )
     assert re.search(rf", (?:copy|move) {borrow}\) ->", call), call
     assert f"debug reserved => {owner};" in reservation.body, reservation.name
+    # The reached builder owns the original builder argument and borrows
+    # the staged field from the successful reservation.
+    reserve = reservation.blocks[reservation.call(r"= reservation::reserve::<A>\(")][1][-1]
+    supplied = re.match(r"(_\d+) = ", reserve)[1]
+    assert any(re.fullmatch(rf"{owner} = move \(\({supplied} as Ok\)\.0: .*Reserved<.*>\);", line)
+               for line in statements), (reservation.name, owner, supplied)
+    builder = re.search(r"::command\(move (_\d+),", call)[1]
+    assert f"{builder} = move _6;" in statements, (reservation.name, call)
+    assert "debug editor => _8;" in reservation.body and "debug scratch => _7;" in reservation.body
+    drops = (*reservation_drops(owner), "_8", "_7")
+    reservation.check_unwind(
+        build, abort, drops, before=("reservation::reserve::<A>(",),
+        forbidden=("gate::<", "publish::<", "::retire(", *(f"drop({place})" for place in drops)),
+    )
     result = re.match(r"(_\d+) = ", call)[1]
     _, (discriminant, branch) = reservation.blocks[re.search(RETURN, call)[1]]
     tag = re.fullmatch(rf"(_\d+) = discriminant\({result}\);", discriminant)[1]
@@ -402,6 +424,8 @@ def check(path, abort):
     assert retire.call(r"_0 = close_stage\((?:copy|move) _2\)") == "bb0", retire.name
 
     for signature, call, drops in (
+        (r"::command\(_1: B, _2: &O\)", r"\bFnOnce<.*>>::call_once\(", ()),
+        (r"^output::produce::\{closure#0\}\(", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"^direct::edit\(", r"\bOutput<P, H, C, E>>::update\(", ("file",)),
         (r"^publish_in_scope\(_1: &mut I", r"\bPublication<P, H, C, E>>::edit\(", ("file",)),
         (r"::edit\(_1: GeneratedFile,", r"\bdirect::edit::<PathBuf, std::fs::File,", ("(_1.0: std::path::PathBuf)",)),
@@ -426,7 +450,7 @@ def check(path, abort):
     ):
         boundary(mir, abort, signature, call, drops, file=drops == ("file",))
     publication_retirement(mir)
-    print(f"{path.name}: editor unwind and publication retirement satisfy the cleanup laws")
+    print(f"{path.name}: builder and editor unwind and publication retirement satisfy the cleanup laws")
 
 
 def check_descriptor_drop(rust_source):
