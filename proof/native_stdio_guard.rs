@@ -16,7 +16,9 @@ use super::stdio_guard::occupied;
 use vstd::prelude::*;
 
 macro_rules! close_source {
-    ($name:literal) => { include!(concat!(env!("NATIVE_DIRSTREAM"), "/", $name)) };
+    ($name:literal) => {
+        include!(concat!(env!("NATIVE_DIRSTREAM"), "/", $name))
+    };
 }
 
 pub(super) const EBADF: i32 = 9;
