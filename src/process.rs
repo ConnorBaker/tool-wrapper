@@ -848,9 +848,9 @@ unsafe extern "C" {
 }
 
 fn stop_syscall(number: libc::c_long, args: [libc::c_long; 3]) -> Result<libc::c_long, i32> {
+    let zero = 0 as libc::c_long;
     // SAFETY: The stop adapter uses the Linux getpid, gettid and tgkill
     // signatures. Unused argument registers are filled with zero.
-    let zero = 0 as libc::c_long;
     let raw = unsafe { stop_syscall_abi(number, args[0], args[1], args[2], zero, zero, zero) };
     check_errno(raw as libc::c_int)?;
     Ok(raw)
