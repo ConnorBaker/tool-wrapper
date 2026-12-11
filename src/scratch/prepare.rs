@@ -158,16 +158,19 @@ proof_trait! {
             spec fn view(&self) -> Listing<Self::Error>;
             spec fn parent(key: Self::Key) -> FileIdentity;
             spec fn name(key: Self::Key) -> Seq<u8>;
+            // The first failed primitive ends preparation. Previous removals remain visible.
+            spec fn failed(&self) -> Option<Self::Error>;
         }
         type Key;
         type Error;
-        fn inspect(&self, name: &[u8]) -> (r: Result<Option<MarkerFile>,Self::Error>) {
-            requires name@ == self@.context.marker_name,
-            ensures r matches Ok(stat) ==> classification(stat, self@.context.owner) == self@.marker,
+        fn inspect(&mut self, name: &[u8]) -> (r: Result<Option<MarkerFile>,Self::Error>) {
+            requires old(self).failed() is None, name@ == old(self)@.context.marker_name,
+            ensures final(self)@ == old(self)@, final(self).failed() == r.err(),
+                r matches Ok(stat) ==> classification(stat, old(self)@.context.owner) == old(self)@.marker,
         }
         fn next(&mut self) -> (r: NextEntry<Self::Key, Self::Error>) {
-            requires old(self)@.selected is None,
-            ensures final(self)@ == (Listing { selected: final(self)@.selected, remaining: final(self)@.remaining, ..old(self)@ }),
+            requires old(self).failed() is None, old(self)@.selected is None,
+            ensures final(self).failed() == r.err(), final(self)@ == (Listing { selected: final(self)@.selected, remaining: final(self)@.remaining, ..old(self)@ }),
                 match r {
                     Err(_) => final(self)@.selected is None,
                     Ok(None) => final(self)@.selected is None && old(self)@.contents.dom().is_empty(),
@@ -181,33 +184,35 @@ proof_trait! {
                     },
                 },
         }
-        fn is_directory(&self, key: &Self::Key) -> (r: Result<bool,Self::Error>) {
-            requires Self::parent(*key) == self@.context.directory, self@.contents.contains_key(Self::name(*key)),
-                self@.selected == Some(Self::name(*key)),
-            ensures r matches Ok(b) ==> b == self@.contents[Self::name(*key)].directory,
+        fn is_directory(&mut self, key: &Self::Key) -> (r: Result<bool,Self::Error>) {
+            requires old(self).failed() is None, Self::parent(*key) == old(self)@.context.directory, old(self)@.contents.contains_key(Self::name(*key)),
+                old(self)@.selected == Some(Self::name(*key)),
+            ensures final(self)@ == old(self)@, final(self).failed() == r.err(), r matches Ok(b) ==> b == old(self)@.contents[Self::name(*key)].directory,
         }
         fn remove(&mut self, key: Self::Key, recursive: bool) -> (r: Result<(),Self::Error>) {
-            requires allowed(old(self)@, Self::parent(key), Self::name(key), recursive),
-            ensures removed(old(self)@, final(self)@, Self::parent(key), Self::name(key), recursive, r),
+            requires old(self).failed() is None, allowed(old(self)@, Self::parent(key), Self::name(key), recursive),
+            ensures final(self).failed() == r.err(), removed(old(self)@, final(self)@, Self::parent(key), Self::name(key), recursive, r),
         }
-        fn create(&mut self, name: &[u8]) -> (r: Result<(),Self::Error>) {
-            requires name@ == old(self)@.context.marker_name, old(self)@.marker == Marker::Missing, old(self)@.contents.dom().is_empty(),
-            ensures final(self)@.contents == old(self)@.contents, final(self)@.removals == old(self)@.removals,
+        fn create(&mut self, name: &[u8]) -> (r: Result<MarkerFile,Self::Error>) {
+            requires old(self).failed() is None, name@ == old(self)@.context.marker_name, old(self)@.marker == Marker::Missing, old(self)@.contents.dom().is_empty(),
+            ensures final(self).failed() == r.err(), final(self)@.contents == old(self)@.contents, final(self)@.removals == old(self)@.removals,
                 final(self)@.context == old(self)@.context,
-                r is Ok ==> final(self)@.marker == Marker::Valid,
+                r matches Ok(stat) ==> final(self)@.marker == classification(Some(stat),old(self)@.context.owner),
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io)@.context.owner == owner, old(io)@.selected is None, old(io)@.context.marker_name == marker@,
+    requires old(io).failed() is None, old(io)@.context.owner == owner, old(io)@.selected is None, old(io)@.context.marker_name == marker@,
         component(marker@), old(io)@.removals.len() == 0,
-    ensures final(io)@.context == old(io)@.context,
+    ensures final(io).failed() == match r {Err(ScratchFailure::Io(e)) => Some(e), _ => None},
+        final(io)@.context == old(io)@.context,
         history(old(io)@.contents, final(io)@.contents, final(io)@.removals, old(io)@.context.directory, marker@),
         final(io)@.removals.len() > 0 && final(io)@.removals.last().result is Err
             ==> r == Err(ScratchFailure::Io(final(io)@.removals.last().result->Err_0)),
         r is Ok ==> final(io)@.marker == Marker::Valid && final(io)@.contents.dom().is_empty(),
-        r == Err(ScratchFailure::InvalidMarker) ==> old(io)@.marker == Marker::Invalid,
+        r == Err(ScratchFailure::InvalidMarker) ==> old(io)@.marker == Marker::Invalid ||
+            (old(io)@.marker == Marker::Missing && old(io)@.contents.dom().is_empty() && final(io)@.marker == Marker::Invalid),
         r == Err(ScratchFailure::UnmarkedContents) ==> old(io)@.marker == Marker::Missing && !old(io)@.contents.dom().is_empty(),
         r != Err(ScratchFailure::InvalidMarkerName) && r != Err(ScratchFailure::InvalidDirectoryPath)
             && r != Err(ScratchFailure::UnsafeDirectory),
@@ -228,13 +233,16 @@ pub(super) fn prepare<A: Entries>(
             if io.next()?.is_some() {
                 return Err(ScratchFailure::UnmarkedContents);
             }
-            io.create(marker)?;
-            Ok(())
+            let created = io.create(marker)?;
+            match classify(Some(created), owner) {
+                Marker::Valid => Ok(()),
+                _ => Err(ScratchFailure::InvalidMarker),
+            }
         }
         Marker::Valid =>
         {
             #[cfg_attr(verus_keep_ghost, verus_spec(
-                invariant old(io)@.marker == Marker::Valid, io@.marker == Marker::Valid,
+                invariant io.failed() is None, old(io)@.marker == Marker::Valid, io@.marker == Marker::Valid,
                     io@.contents.submap_of(old(io)@.contents), io@.selected is None, io@.context == old(io)@.context, marker@ == io@.context.marker_name,
                     history(old(io)@.contents, io@.contents, io@.removals, io@.context.directory, marker@),
                     io@.removals.len() > 0 ==> io@.removals.last().result is Ok,

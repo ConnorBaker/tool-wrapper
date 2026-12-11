@@ -13,6 +13,7 @@ runCommand "rust-linux-exec-tail" { } ''
   7f3844cdb47f284e399161b65d05ae314a6764a566e9ef46733762704418ae69  sys/process/env.rs
   60b9f8098002b5388531f67e305637ce22b05b8b7e9388c2a93ddca542645f3b  process.rs
   9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
+  a41beffcf2ecd2b331c71cc7d6d2e7ca18f85e613106abee770821dd0e53be14  path.rs
   beea876a1583b502268458d5ed9f967d6380f38845c4b316f38cbd07c53bfe0d  sys/fs/mod.rs
   61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
   bdb7c2b35e531e63075cf71948872388a90589aa3b40fbe2788a13c0e5c8d9d1  os/unix/process.rs
@@ -26,17 +27,20 @@ runCommand "rust-linux-exec-tail" { } ''
   done
   cd ${staticRustLibSrc}/std/src
   mkdir -p "$out"
+  block() { echo '{'; sed -n "$1" "$reader"; echo '}'; }
   reader=sys/process/unix/unix.rs
   # Linux, the default SIGPIPE policy, and the shim's inherited configuration
   # specialize do_exec. Model signal and errno together and index the hooks.
   sed -n '373s/let ret = sys::signal(libc::SIGPIPE, libc::SIG_DFL);/io.reset_pipe()/p' "$reader" > "$out/reset.rs"
+  block '373,376p' | sed \
+    -e 's/sys::signal(/kernel.signal(/' \
+    -e 's/io::Error::last_os_error()/last_error(kernel)/' > "$out/raw_reset.rs"
   sed -n '389s/callback()?;/io.callback(index)/p' "$reader" > "$out/callback.rs"
   # Here Ok represents non-returning replacement, and Err the observed errno.
   sed -n '413s/libc::execvp(self.get_program_cstr().as_ptr(), self.get_argv().as_ptr());/musl_execvp(io, program, argv, environment)/p' "$reader" > "$out/exec.rs"
 
   # Interpret a C-string pointer as its owned string, and a null pointer as
   # None. Keep the updates to both occupied slots and the null terminator.
-  block() { echo '{'; sed -n "$1" "$reader"; echo '}'; }
   reader=sys/process/unix/common/cstring_array.rs
   block '18,20p' | sed 's/ptr::null()/None/' > "$out/array_new.rs"
   block '25,27p' | sed 's/let ptr = \&mut self.ptrs\[\.\.argc\]\[index\];/if index >= argc { unreachable!() }/; s/let old = mem::replace(ptr, item.into_raw());/self.ptrs.set(index, Some(item));/' > "$out/array_write.rs"
@@ -119,6 +123,36 @@ runCommand "rust-linux-exec-tail" { } ''
   block '1921,1923p' | sed '/buf.shrink_to_fit()/d; s/Ok(PathBuf::from(OsString::from_vec(buf)))/Ok(buf)/' > "$out/link_return.rs"
   sed -n '1929s/buf.reserve(1);/io.grow(capacity, 1)/p' "$reader" > "$out/link_grow.rs"
 
+  # Canonical procfs paths give a rooted Unix Components cursor. Preserve
+  # the right-hand split, component classification, and remainder slices.
+  reader=path.rs
+  block '768,776p' | sed \
+    -e '/if HAS_PREFIXES/d; /\/\/ the beginning/d; /\/\/ separately/d; /match comp {/d; /^        }$/d' \
+    -e 's/b"\." => \(None\),.*/if comp.len() == 1 \&\& comp[0] == b\x27.\x27 { \1 }/' \
+    -e 's/b"\.\." => \(.*\),/else if comp.len() == 2 \&\& comp[0] == b\x27.\x27 \&\& comp[1] == b\x27.\x27 { \1 }/' \
+    -e 's/b"" => \(.*\),/else if comp.is_empty() { \1 }/' \
+    -e 's/_ => \(.*\),/else { \1 }/' \
+    -e 's/unsafe { OsStr::from_encoded_bytes_unchecked(comp) }/comp/' > "$out/path_component.rs"
+  block '796,801p' | sed \
+    -e 's/self.path\[start\.\.\].iter().rposition(|b| self.is_sep_byte(\*b))/right_separator(path, verus_exec_expr!(Ghost(split)))/' \
+    -e 's/self\.path/path/g' \
+    -e 's/Some(i) => (1, \(&path\[start + i + 1\.\.\]\)),/Some(i) => { proof! { assert(start as int + i as int + 1 < path.len()); } (1, \1) },/' \
+    -e '/(comp.len() + extra,/i\        proof! { assert(comp@ =~= path@.skip(split)); }' \
+    -e 's/unsafe { self.parse_single_component(comp) }/parse_component(comp)/' > "$out/path_back.rs"
+  sed -n '981s/self.path = \&self.path\[\.\.self.path.len() - size\];/\&path[..path.len() - size]/p' "$reader" > "$out/path_pop.rs"
+  block '2703,2706p' | sed 's/self.components().next_back().and_then(|p| match p {/match component {/;s/Component::Normal(p)/Some(Component::Normal(p))/;s/})$/}/' > "$out/path_name.rs"
+  block '2638,2643p' | sed \
+    -e 's/comp.and_then(|p| match p {/match component {/' \
+    -e 's/Component::Normal(_) | Component::CurDir | Component::ParentDir/Some(Component::Normal(_) | Component::ParentDir)/' \
+    -e 's/Some(comps.as_path())/Some(rest)/;s/})$/}/' > "$out/path_parent.rs"
+  grep -Fxq '                    if comp.is_some() {' "$reader"
+  grep -Fxq '        if comps.back == State::Body {' "$reader"
+  grep -Fxq '            comps.trim_right();' "$reader"
+  grep -Fxq '            if comp.is_some() {' "$reader"
+  grep -Fxq '                return;' "$reader"
+  grep -Fxq '            .and_then(|_| executable.parent())' ${src}/src/process/invocation.rs
+  grep -Fxq '        self.as_ref().file_name().map(OsStrExt::as_bytes)' ${src}/src/process/invocation.rs
+
   # Replace the C-string pointer and Unix OsString by their byte views.
   reader=sys/args/unix.rs
   {
@@ -147,10 +181,10 @@ runCommand "rust-linux-exec-tail" { } ''
     echo 'unreachable!()'
     echo '}'
   } > "$out/musl.rs"
-  for fragment in reset callback exec musl args array_new array_write array_push command_new command_arg0 command_arg register build_command append_word caller_hook setup_io capture_env env_unchanged env_capture inherited_stdio exec_setup; do
+  for fragment in reset raw_reset callback exec musl args array_new array_write array_push command_new command_arg0 command_arg register build_command append_word caller_hook setup_io capture_env env_unchanged env_capture inherited_stdio exec_setup; do
     test -s "$out/$fragment.rs"
   done
-  for fragment in link_capacity link_read link_complete link_return link_grow; do
+  for fragment in self_exe link_capacity link_read link_complete link_return link_grow path_component path_back path_pop path_name path_parent; do
     test -s "$out/$fragment.rs"
   done
 ''

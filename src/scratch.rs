@@ -87,6 +87,7 @@ impl ScratchDirectory {
     /// Rejects invalid marker names and directory entries, unsafe permissions, and unrecognized
     /// contents with a typed [`ScratchFailure`]. Filesystem failures retain their
     /// original [`io::Error`]. If clearing fails, some entries may already be gone.
+    /// A newly created marker may remain if reading or validating its metadata fails.
     pub fn acquire_with_marker(path: PathBuf, marker: &str) -> Result<Self, ScratchAcquireError> {
         let mut location = ScratchPath(path);
         let result = acquire::acquire(
@@ -149,22 +150,26 @@ struct DirectoryEntries {
     directory: PathBuf,
 }
 
+fn marker_file(info: fs::Metadata) -> prepare::MarkerFile {
+    prepare::MarkerFile {
+        regular: info.is_file(),
+        uid: info.uid(),
+        links: info.nlink(),
+        size: info.len(),
+    }
+}
+
 impl prepare::Entries for DirectoryEntries {
     type Key = fs::DirEntry;
     type Error = io::Error;
 
-    fn inspect(&self, marker: &[u8]) -> io::Result<Option<prepare::MarkerFile>> {
+    fn inspect(&mut self, marker: &[u8]) -> io::Result<Option<prepare::MarkerFile>> {
         match self
             .directory
             .join(OsStr::from_bytes(marker))
             .symlink_metadata()
         {
-            Ok(info) => Ok(Some(prepare::MarkerFile {
-                regular: info.is_file(),
-                uid: info.uid(),
-                links: info.nlink(),
-                size: info.len(),
-            })),
+            Ok(info) => Ok(Some(marker_file(info))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
@@ -177,7 +182,7 @@ impl prepare::Entries for DirectoryEntries {
         }))
     }
 
-    fn is_directory(&self, entry: &fs::DirEntry) -> io::Result<bool> {
+    fn is_directory(&mut self, entry: &fs::DirEntry) -> io::Result<bool> {
         Ok(entry.file_type()?.is_dir())
     }
 
@@ -189,13 +194,13 @@ impl prepare::Entries for DirectoryEntries {
         }
     }
 
-    fn create(&mut self, marker: &[u8]) -> io::Result<()> {
-        OpenOptions::new()
+    fn create(&mut self, marker: &[u8]) -> io::Result<prepare::MarkerFile> {
+        let file = OpenOptions::new()
             .write(true)
             .mode(0o600)
             .create_new(true)
             .open(self.directory.join(OsStr::from_bytes(marker)))?;
-        Ok(())
+        Ok(marker_file(file.metadata()?))
     }
 }
 
@@ -312,6 +317,66 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn acquisition_rechecks_permissions_after_the_blocking_lock() -> TestResult {
+        use acquire::Acquire;
+        use std::os::unix::fs::PermissionsExt;
+
+        // The previous lessee changes the mode after the first fstat. All
+        // filesystem observations and the lock itself use the native adapter.
+        struct Handoff(ScratchPath);
+        impl Acquire for Handoff {
+            type Handle = File;
+            type Error = io::Error;
+            type Listing = DirectoryEntries;
+            fn anchor(&mut self) -> Result<(), ScratchFailure> {
+                self.0.anchor()
+            }
+            fn open(&mut self) -> io::Result<Option<File>> {
+                self.0.open()
+            }
+            fn metadata(&self, h: &File) -> io::Result<acquire::Directory> {
+                self.0.metadata(h)
+            }
+            fn lock(&mut self, h: &File) -> io::Result<()> {
+                h.set_permissions(fs::Permissions::from_mode(0o750))?;
+                self.0.lock(h)
+            }
+            fn path_identity(&self) -> io::Result<Option<FileIdentity>> {
+                self.0.path_identity()
+            }
+            fn entries(&self, h: &File, owner: u32, marker: &[u8]) -> io::Result<DirectoryEntries> {
+                self.0.entries(h, owner, marker)
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("work");
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        fs::write(path.join("marker"), [])?;
+        fs::write(path.join("keep"), b"untouched")?;
+        let mut io = Handoff(ScratchPath(path.clone()));
+        let result = acquire::acquire(&mut io, rustix::process::geteuid().as_raw(), b"marker");
+        assert!(matches!(result, Err(ScratchFailure::UnsafeDirectory)));
+        assert_eq!(fs::read(path.join("keep"))?, b"untouched");
+        Ok(())
+    }
+
+    #[test]
+    fn newly_created_marker_must_have_the_requested_owner() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let mut listing = DirectoryEntries {
+            entries: fs::read_dir(temp.path())?,
+            directory: temp.path().to_owned(),
+        };
+        let requested_owner = temp.path().metadata()?.uid() ^ 1;
+        let result = prepare::prepare(&mut listing, b"marker", requested_owner);
+        assert!(matches!(result, Err(ScratchFailure::InvalidMarker)));
+        let created = temp.path().join("marker").metadata()?;
+        assert_ne!(created.uid(), requested_owner);
+        assert_eq!(created.len(), 0);
+        Ok(())
+    }
 
     #[test]
     fn invalid_marker_does_not_create_a_directory() -> TestResult {

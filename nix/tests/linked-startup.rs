@@ -210,6 +210,12 @@ impl Code<'_, '_> {
         word(mapped(self.file, self.bytes, address, 8, elf::PF_R))
     }
 
+    fn a64_address(&self, ip: u64, register: u32) -> u64 {
+        let add = self.a64(ip + 4);
+        assert_eq!(add & 0xffc003ff, 0x91000000 | register << 5 | register);
+        self.a64_page(ip, register) + u64::from((add >> 10) & 0xfff)
+    }
+
     fn rip_operand(&self, ip: u64, opcode: &[u8], suffix: &[u8]) -> u64 {
         assert_eq!(self.at(ip, opcode.len()), opcode);
         let displacement = ip + opcode.len() as u64;
@@ -362,6 +368,124 @@ impl Code<'_, '_> {
         assert_eq!(self.at(unwind + 48, 1), [0xc3]);
     }
 
+    fn tls_storage(&self) -> (u64, u64) {
+        // The linked static template is empty. In both ABIs the TLS
+        // coordinate selected by the loader is 8-byte aligned.
+        let mut headers = self.file.elf_program_headers().iter();
+        assert!(!headers.clone().any(|p| p.p_type(LE) == elf::PT_PHDR));
+        let tls = headers.find(|p| p.p_type(LE) == elf::PT_TLS).unwrap();
+        assert!(!headers.any(|p| p.p_type(LE) == elf::PT_TLS));
+        assert_eq!(
+            (tls.p_filesz(LE), tls.p_memsz(LE), tls.p_align(LE)),
+            (0, 24, 8)
+        );
+        assert_eq!(tls.p_vaddr(LE) % 8, 0);
+        fn zero_filled(file: &Elf<'_>, name: &str, size: u64, alignment: u64) -> u64 {
+            let sym = file.symbol_by_name(name).unwrap();
+            let address = sym.address();
+            assert_eq!(sym.kind(), SymbolKind::Data);
+            assert_eq!(sym.size(), size);
+            assert_eq!(address % alignment, 0);
+            assert!(file.elf_program_headers().iter().any(|p| {
+                p.p_type(LE) == elf::PT_LOAD
+                    && p.p_flags(LE).contains(elf::PF_W)
+                    && !p.p_flags(LE).contains(elf::PF_X)
+                    && address.checked_sub(p.p_vaddr(LE)).is_some_and(|offset| {
+                        offset >= p.p_filesz(LE)
+                            && offset
+                                .checked_add(size)
+                                .is_some_and(|end| end <= p.p_memsz(LE))
+                    })
+            }));
+            address
+        }
+        let builtin = zero_filled(self.file, "builtin_tls", 336, 8);
+        let lock = zero_filled(self.file, "__thread_list_lock", 4, 4);
+        assert!(builtin + 336 <= lock || lock + 4 <= builtin);
+        (builtin, lock)
+    }
+
+    fn a64_libc_setup(&self) {
+        let (builtin, lock) = self.tls_storage();
+        let libc = symbol(self.file, "__init_libc");
+        let tls = symbol(self.file, "__init_tls");
+        let setup = symbol(self.file, "__init_tp");
+        let tp = symbol(self.file, "__set_thread_area");
+        self.a64_branch(libc + 0x24, 0x94000000, symbol(self.file, "memset"));
+        self.a64_words(libc + 0xfc, &[0x910183e0]); // the copied aux slots
+        self.a64_branch(libc + 0x100, 0x94000000, tls);
+        self.a64_words(libc + 0x104, &[0xf94097e0]); // AT_RANDOM
+        self.a64_branch(libc + 0x108, 0x94000000, symbol(self.file, "__init_ssp"));
+        self.a64_words(libc + 0x10c, &[0xa94b83e1, 0xeb00003f, 0x54000280]); // equal UIDs
+        self.a64_words(
+            libc + 0x164,
+            &[
+                0xa94c83e1, 0xeb00003f, 0x54fffd61, 0xf9408fe0, 0xb5fffd20, 0x14000012,
+            ],
+        ); // equal GIDs and zero AT_SECURE branch to the exit
+        self.a64_words(tls + 0x140, &[0xf105403f, 0x54000449]); // size <= builtin_tls
+        assert_eq!(self.a64_address(tls + 0x1cc, 0), builtin);
+        self.a64_branch(tls + 0x1d4, 0x14000000, tls + 0x164);
+        self.a64_branch(tls + 0x164, 0x94000000, symbol(self.file, "__copy_tls"));
+        self.a64_branch(tls + 0x168, 0x94000000, setup);
+        self.a64_words(setup + 0x14, &[0x91032000]); // td + 200
+        self.a64_branch(setup + 0x18, 0x94000000, tp);
+        self.a64_words(tp + 8, &[0xd51bd040]); // msr tpidr_el0, x0
+        self.a64_words(setup + 0x34, &[0xd2800c08]); // set_tid_address
+        assert_eq!(self.a64_address(setup + 0x3c, 0), lock);
+        self.a64_words(setup + 0x44, &[0xd4000001]);
+    }
+
+    fn x86_libc_setup(&self) {
+        let (builtin, lock) = self.tls_storage();
+        let libc = symbol(self.file, "__init_libc");
+        let tls = symbol(self.file, "__init_tls");
+        let tp = symbol(self.file, "__set_thread_area");
+        self.rip(libc + 0x22, &[0xe8], symbol(self.file, "memset"));
+        assert_eq!(
+            self.at(libc + 0xf6, 7),
+            [0x48, 0x8d, 0xbd, 0xc0, 0xfe, 0xff, 0xff]
+        );
+        self.rip(libc + 0xfd, &[0xe8], tls);
+        assert_eq!(self.at(libc + 0x102, 4), [0x48, 0x8b, 0x7d, 0x88]); // AT_RANDOM
+        self.rip(libc + 0x106, &[0xe8], symbol(self.file, "__init_ssp"));
+        assert_eq!(
+            self.at(libc + 0x10b, 16),
+            [
+                0x48, 0x8b, 0x85, 0x20, 0xff, 0xff, 0xff, 0x48, 0x39, 0x85, 0x18, 0xff, 0xff, 0xff,
+                0x74, 0x5b,
+            ]
+        ); // equal UIDs
+        assert_eq!(
+            self.at(libc + 0x176, 28),
+            [
+                0x48, 0x8b, 0x85, 0x30, 0xff, 0xff, 0xff, 0x48, 0x39, 0x85, 0x28, 0xff, 0xff, 0xff,
+                0x75, 0x95, 0x48, 0x83, 0xbd, 0x78, 0xff, 0xff, 0xff, 0x00, 0x75, 0x8b, 0xeb, 0x33,
+            ]
+        ); // equal GIDs and zero AT_SECURE branch to the exit
+        self.rip(tls + 0x11d, &[0x48, 0x8d, 0x3d], builtin);
+        assert_eq!(
+            self.at(tls + 0x12f, 9),
+            [0x48, 0x81, 0xfe, 0x50, 0x01, 0x00, 0x00, 0x76, 0x21]
+        );
+        self.rip(tls + 0x159, &[0xe8], symbol(self.file, "__copy_tls"));
+        assert_eq!(
+            self.at(tls + 0x15e, 9),
+            [0x48, 0x89, 0x00, 0x48, 0x89, 0xc7, 0x48, 0x89, 0xc3]
+        );
+        self.rip(tls + 0x167, &[0xe8], tp);
+        assert_eq!(
+            self.at(tp, 16),
+            [
+                0x48, 0x89, 0xfe, 0xbf, 0x02, 0x10, 0x00, 0x00, 0xb8, 0x9e, 0x00, 0x00, 0x00, 0x0f,
+                0x05, 0xc3,
+            ]
+        ); // arch_prctl(ARCH_SET_FS, td)
+        assert_eq!(self.at(tls + 0x184, 5), [0xb8, 0xda, 0, 0, 0]); // set_tid_address
+        self.rip(tls + 0x189, &[0x48, 0x8d, 0x3d], lock);
+        assert_eq!(self.at(tls + 0x190, 2), [0x0f, 0x05]);
+    }
+
     fn aarch64(&self, first: u64, end: u64) {
         let start = symbol(self.file, "_start");
         let crt = symbol(self.file, "_start_c");
@@ -501,8 +625,14 @@ fn main() {
         bytes: &debug,
     };
     match header.e_machine(LE) {
-        elf::EM_AARCH64 => code.aarch64(first, end),
-        elf::EM_X86_64 => code.x86_64(first, end),
+        elf::EM_AARCH64 => {
+            code.aarch64(first, end);
+            code.a64_libc_setup();
+        }
+        elf::EM_X86_64 => {
+            code.x86_64(first, end);
+            code.x86_libc_setup();
+        }
         _ => unreachable!(),
     }
     let words = mapped(&twin, &debug, first, array.size(), elf::PF_R);

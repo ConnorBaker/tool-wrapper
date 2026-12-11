@@ -13,6 +13,16 @@ runCommand "musl-1.2.6-static-startup" { } ''
   14dcdc316f356e3d51217c1a2d73e7942d852d7f42be3308afce19e927a97999  arch/aarch64/crt_arch.h
   3dceeb0644f95a5003201705ac78ba869b595c729d868d56f4fd84824a857a7b  arch/x86_64/crt_arch.h
   5e5487e579a3c8f14fcb38bb54f2ede10a74f94130ebb9134dcba8d5f28c0cf4  src/env/__libc_start_main.c
+  6cb2c2f1ce53b87b9c7f2452010925ddf3356c4ae40d5e8a77f7bee3960febd6  src/env/__init_tls.c
+  2ea4d8cf6758daddecf8973913ac196ffa76fdb355cea391ca890aeafdc2ac6c  src/env/__stack_chk_fail.c
+  7a0e9b3afecb9d0d5e02d07994f402a90f2e082209ce6565f4e0cdd03721832a  src/thread/aarch64/__set_thread_area.c
+  9a6299228be5f8f467652263e8f98c1f9ab2e0937243589b8c5642f0ebe3236d  src/thread/x86_64/__set_thread_area.s
+  e21f0af30f4d3f72d924c0e322a18ab0e2782eacf052d8b29ddb96536cebade5  arch/aarch64/pthread_arch.h
+  aeed976249571c9150401ee20e3d307516872bdac13665d40f0e5bdb62ffb57a  arch/x86_64/pthread_arch.h
+  31d6608bb8325e2acd8311d54f6c9ba4217bb2fe9e468532f96a8aaf9273958b  src/internal/pthread_impl.h
+  28c2656a8b7e8ef827113c0daeb55a270f77542291a2e3518064b57ac6e54f52  src/internal/libc.h
+  384a465d0f677301e3faed0f3d0e38aa991e65132d360da9eb0ce1d3494d48bf  arch/aarch64/bits/syscall.h.in
+  9a1f95e86f647cb81c94b70cbddba8989df6dae2dc51f86ac198399fc9e1f0ad  arch/x86_64/bits/syscall.h.in
   HASHES
   (cd ${staticRustLibSrc}/std/src && sha256sum --check) <<'HASHES'
   ff3d8dab421d35123cce1a8fc54e579ed9f5a13b55f34c39d92be9371394e426  rt.rs
@@ -74,4 +84,48 @@ runCommand "musl-1.2.6-static-startup" { } ''
     test -s "$out/$fragment.rs"
   done
   sed -i 's/^/{ /;s/$/ }/' "$out/rela_stride.rs"
+  # Interpret array loads through valid Linux envp/auxv word slices.
+  sed -n '18s/#define AUX_CNT \([0-9]*\)/\1/p' "$startup" > "$out/aux_cap.rs"
+  sed -n '26s/__environ = envp;/env_address/p' "$startup" > "$out/environ.rs"
+  sed -n '27s/for (i=0; \(envp\[i\]\); i++);/\1 != 0/p' "$startup" > "$out/env_more.rs"
+  sed -n '27s/for (i=0; envp\[i\]; i++);/i += 1/p' "$startup" > "$out/env_step.rs"
+  sed -n '28s/libc.auxv = auxv = (void \*)(envp+i+1);/env_address + (i + 1) * WORD/p' "$startup" > "$out/aux_at.rs"
+  sed -n '29s/.*for (i=0; \(auxv\[i\]\); .*/\1 != 0/p' "$startup" > "$out/aux_more.rs"
+  sed -n '29s/.*for (i=0; auxv\[i\]; \(i+=2\)).*/\1/p' "$startup" > "$out/aux_step.rs"
+  sed -n '29s/.*if (\(auxv\[i\]<AUX_CNT\)) \(aux\[auxv\[i\]\] = auxv\[i+1\];\)/if \1 { \2 }/p' "$startup" > "$out/aux_store.rs"
+  sed -n '32s/libc.page_size = aux\[AT_PAGESZ\];/aux[AT_PAGESZ]/p' "$startup" > "$out/aux_page.rs"
+  for tag in PAGESZ UID EUID GID EGID SECURE IGNORE HWCAP HWCAP2 HWCAP3 HWCAP4; do
+    sed -n -E "s/^#define[[:space:]]+AT_$tag[[:space:]]+([0-9]+)$/\1/p" include/elf.h > "$out/at_$tag.rs"
+    test -s "$out/at_$tag.rs"
+  done
+
+  tls=src/env/__init_tls.c
+  # Specialize the C size_t arithmetic and pthread layout to the linked LP64
+  # image; the native gate checks the TLS header and builtin bounds.
+  sed -n '114,115p' "$tls" | sed -e 's/main_tls.size += (-main_tls.size - (uintptr_t)main_tls.image)/size + (0u64.wrapping_sub(size).wrapping_sub(image))/' \
+    -e 's/\& (main_tls.align-1);/\& (align - 1)/' -e '1s/size + (/size + ((/' -e '2s/$/)/' > "$out/tls_size_pad.rs"
+  sed -n '118,119p' "$tls" | sed -e 's/main_tls.offset += (-GAP_ABOVE_TP + (uintptr_t)main_tls.image)/GAP + (image.wrapping_sub(GAP)/' \
+    -e 's/\& (main_tls.align-1);/\& (align - 1))/' > "$out/tls_offset_pad.rs"
+  sed -n '126,131p' "$tls" | sed -e 's/libc.tls_size = /(/' -e 's/sizeof(void \*)/WORD as u64/g' -e 's/sizeof(struct pthread)/PTHREAD/' \
+    -e '/^#if/d; /^#endif/d;' -e 's/+ main_tls.offset/+ above_offset/' \
+    -e 's/main_tls.size + main_tls.align/size + align/' -e 's/+ MIN_TLS_ALIGN-1 \& -MIN_TLS_ALIGN;/+ WORD as u64 - 1) \& !(WORD as u64 - 1)/' > "$out/tls_size.rs"
+  sed -n '133s/if (libc.tls_size > sizeof builtin_tls) {/tls_size > BUILTIN/p' "$tls" > "$out/tls_needs_mapping.rs"
+  sed -n '47s/dtv = (uintptr_t\*)(mem + libc.tls_size) - (libc.tls_cnt + 1);/mem + tls_size - 2 * WORD as u64/p' "$tls" > "$out/tls_dtv_above.rs"
+  sed -n '49s/mem += -((uintptr_t)mem + sizeof(struct pthread)) \& (libc.tls_align-1);/mem + (0u64.wrapping_sub(mem + PTHREAD) \& 7)/p' "$tls" > "$out/tls_td_above.rs"
+  block '60,61p' "$tls" tls_td_below
+  sed -i -e 's/mem += libc.tls_size - sizeof(struct pthread);/let aligned = mem + tls_size - PTHREAD;/' \
+    -e 's/mem -= (uintptr_t)mem \& (libc.tls_align-1);/aligned - (aligned \& 7)/' "$out/tls_td_below.rs"
+  sed -n '54s/dtv\[i\] = (uintptr_t)(mem + p->offset) + DTP_OFFSET;/td + PTHREAD + offset/p' "$tls" > "$out/tls_template_above.rs"
+  sed -n '65s/dtv\[i\] = (uintptr_t)(mem - p->offset) + DTP_OFFSET;/td - offset/p' "$tls" > "$out/tls_template_below.rs"
+  sed -n '149s/if (__init_tp(__copy_tls(mem)) < 0)/install_tp(io, td, above, lock)/p' "$tls" > "$out/tls_install.rs"
+  sed -n '18s/int r = __set_thread_area(TP_ADJ(p));/io.thread_area(tp, above)/p' "$tls" > "$out/thread_area.rs"
+  sed -n '19s/if (r < 0) return -1;/r < 0/p' "$tls" > "$out/thread_error.rs"
+  sed -n '22s/td->tid = __syscall(SYS_set_tid_address, \&__thread_list_lock);/io.set_clear_tid(lock)/p' "$tls" > "$out/clear_tid.rs"
+  block '14,23p' src/thread/aarch64/__set_thread_area.c aarch64_aux_pair
+  sed -i -E -e 's/if \((.*)\) \{/if \1 {/' -e 's/v\[0\]/tag/g; s/v\[1\]/value/g;' \
+    -e 's/~+/!/; s/BITRANGE/bitrange/g' -e 's@ /\*.*\*/@@' "$out/aarch64_aux_pair.rs"
+  for fragment in aux_cap environ env_more env_step aux_at aux_more aux_step aux_store aux_page \
+    tls_size_pad tls_offset_pad tls_size tls_needs_mapping tls_dtv_above tls_td_above tls_template_above tls_template_below tls_install thread_area thread_error clear_tid; do
+    test -s "$out/$fragment.rs"
+  done
 ''

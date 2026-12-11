@@ -30,7 +30,15 @@ mod native_forward;
 mod native_invocation;
 
 #[verus_verify]
+mod native_signals;
+
+#[verus_verify]
 mod native_wait;
+
+#[verus_verify]
+mod native_delivery;
+#[verus_verify]
+mod native_stop;
 
 #[verus_verify]
 mod scratch_lease;
@@ -58,6 +66,9 @@ mod exec_runtime;
 #[cfg(pinned_response)]
 #[verus_verify]
 mod response_input;
+#[cfg(pinned_response)]
+#[verus_verify]
+mod response_stage;
 #[cfg(pinned_response)]
 #[verus_verify]
 mod response_take;

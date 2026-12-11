@@ -3,6 +3,10 @@
 use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_mod_multiples_vanish};
 use vstd::prelude::*;
 
+#[verus_verify]
+#[path = "musl_libc_setup.rs"]
+mod libc_setup;
+
 verus! {
     pub(super) const WORD: usize = 8;
     const WIDTH: usize = 24;

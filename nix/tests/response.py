@@ -35,7 +35,7 @@ def check(directory, wrapper, ar):
         trace = directory / "trace"
         flags = [] if injection is None else ["-e", f"inject={injection}"]
         result = subprocess.run(
-            ["strace", "-qq", "-y", "-e", "trace=lseek,read,close,memfd_create,execve", *flags,
+            ["strace", "-qq", "-y", "-e", "trace=open,openat,statx,newfstatat,fstat,lseek,read,pwrite64,close,memfd_create,execve", *flags,
              "-o", trace, shim, "@outer"],
             cwd=directory, capture_output=True, timeout=10,
         )
@@ -57,6 +57,49 @@ def check(directory, wrapper, ar):
     assert first_read.startswith(f"read({descriptor},"), events
     assert events.index(measured) < events.index(rewound) < events.index(first_read), events
 
+    stat_names = ("statx(", "newfstatat(", "fstat(")
+    path_status, = [
+        line for line in events if line.startswith(stat_names) and '"operation"' in line
+        and line.endswith(" = 0")
+    ]
+    opened, = [line for line in events if line.startswith(("open(", "openat(")) and child in line]
+    handle_status, = [
+        line for line in events if line.startswith(stat_names) and child in line and line.endswith(" = 0")
+    ]
+    assert 'S_IFREG' in path_status and 'S_IFREG' in handle_status, events
+    for flag in ("O_RDONLY", "O_NOCTTY", "O_NONBLOCK", "O_CLOEXEC"):
+        assert flag in opened, events
+    assert opened.rsplit("=", 1)[1].strip() == descriptor, events
+    assert handle_status.split("(", 1)[1].startswith(f"{descriptor},"), events
+    assert events.index(path_status) < events.index(opened) < events.index(handle_status) < events.index(measured), events
+
+    child_stage, parent_stage = [line for line in events if line.startswith("memfd_create(")]
+    assert child_stage.startswith('memfd_create("gnu-response", MFD_CLOEXEC)'), child_stage
+    candidate = child_stage.rsplit("=", 1)[1].strip()
+    request = rf'pwrite64({candidate}, "\"crD\"\n", 6, 0)'
+    child_write, parent_write = [line for line in events if line.startswith("pwrite64(")]
+    assert child_write == f"{request} = 6", child_write
+    assert events.index(child_stage) < events.index(child_write) < events.index(parent_stage) < events.index(parent_write)
+
+    for injection, diagnostic in (
+        ("memfd_create:error=ENOMEM", f"(os error {errno.ENOMEM})".encode()),
+        ("pwrite64:error=EIO", f"(os error {errno.EIO})".encode()),
+        ("pwrite64:retval=0", b"failed to write whole buffer"),
+    ):
+        result, staged_events = traced(f"{injection}:when=1")
+        assert result.returncode == 1 and b"operation" in result.stderr and diagnostic in result.stderr, result
+        assert sum(line.startswith("execve(") for line in staged_events) == 1, staged_events
+        assert not archive.exists()
+        creation, = [line for line in staged_events if line.startswith("memfd_create(")]
+        writes = [line for line in staged_events if line.startswith("pwrite64(")]
+        if injection.startswith("memfd_create"):
+            assert creation.endswith("(INJECTED)") and not writes, staged_events
+        else:
+            write, = writes
+            assert write.startswith(request) and write.endswith("(INJECTED)"), staged_events
+            close, = [line for line in staged_events if line.startswith(f"close({candidate})")]
+            assert staged_events.index(creation) < staged_events.index(write) < staged_events.index(close), staged_events
+
     def failed_response(result, events, descriptor, diagnostic):
         assert result.returncode == 1 and not result.stdout, result
         assert b"operation" in result.stderr and diagnostic in result.stderr, result
@@ -64,6 +107,17 @@ def check(directory, wrapper, ar):
         assert sum(line.startswith("execve(") for line in events) == 1, events
         assert not any(line.startswith("memfd_create(") for line in events), events
         assert not archive.exists()
+
+    # A failed descriptor stat must release the opened slot before returning.
+    stat_call = handle_status.split("(", 1)[0]
+    attempts = [line for line in events if line.startswith(f"{stat_call}(")]
+    number = attempts.index(handle_status) + 1
+    result, failed_events = traced(f"{stat_call}:error=EIO:when={number}")
+    failed_stat, = [line for line in failed_events if line.startswith(f"{stat_call}(") and child in line]
+    assert "= -1 EIO " in failed_stat and failed_stat.endswith("(INJECTED)"), failed_events
+    failed_handle = failed_stat.split("(", 1)[1].split(",", 1)[0]
+    assert not any(line.startswith((f"lseek({failed_handle},", f"read({failed_handle},")) for line in failed_events), failed_events
+    failed_response(result, failed_events, failed_handle, f"(os error {errno.EIO})".encode())
 
     # A seek error is terminal even when errno is EINTR. The failed attempt
     # must be the last operation on this file before the descriptor closes.
@@ -73,7 +127,9 @@ def check(directory, wrapper, ar):
     ):
         label = errno.errorcode[code]
         result, failed_events = traced(f"lseek:error={label}:when={number}")
-        child_calls = [line for line in failed_events if child in line]
+        child_calls = [
+            line for line in failed_events if child in line and line.startswith(("lseek(", "close(", "read("))
+        ]
         *seen, failure, closed = child_calls
         descriptor = failure.split(",", 1)[0].removeprefix("lseek(")
         assert len(seen) == measured_first, failed_events

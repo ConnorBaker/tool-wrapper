@@ -255,7 +255,7 @@ verus! {
     // Instantiate the same storage/encoder call that Walker uses for GNU.
     // The read-back slice is a kernel observation of the registered file.
     fn gnu_staged_input<N, D: crate::staged::Storage<N>>(
-        storage: &D, files: &mut crate::staged::Owners<Arc<D::File>>, name: N,
+        storage: &mut D, files: &mut crate::staged::Owners<Arc<D::File>>, name: N,
         words: &[Vec<u8>], readback: &[u8],
     ) {
         use crate::staged::OpenFile;

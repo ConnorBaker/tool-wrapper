@@ -1,5 +1,9 @@
 //! Refine a regular response file's observations at the pinned std/Linux boundary.
 
+#[verus_verify]
+#[path = "response_open.rs"]
+mod response_open;
+
 use crate::read_budget::{ReadSource, ReadState};
 use crate::response_take::{
     Buffer, Cursor, Reader, Transfer, collected, read_to_end_capped, terminal_read_error,

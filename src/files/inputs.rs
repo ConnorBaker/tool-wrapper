@@ -10,12 +10,15 @@ use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures match r {
-        Err(e) => final(files)@ == old(files)@ && (storage.creates(name,Err(e)) || exists|file:D::File|
-            #[trigger] storage.creates(name,Ok(file)) && storage.duplicates(file,Err(e))),
+        Err(e) => final(files)@ == old(files)@ && (old(storage).creates(name,Err(e))
+            && final(storage).releases() == old(storage).releases() || exists|file:D::File|
+            #[trigger] old(storage).creates(name,Ok(file)) && old(storage).duplicates(file,Err(e)) &&
+                final(storage).releases() == old(storage).releases() + staged::released(file)),
         Ok((path, writer)) => {
             let retained = final(files)@.last();
             &&& final(files)@ == old(files)@.push(retained)
-            &&& storage.creates(name,Ok(writer)) && storage.duplicates(writer,Ok(*retained))
+            &&& old(storage).creates(name,Ok(writer)) && old(storage).duplicates(writer,Ok(*retained))
+            &&& final(storage).releases() == old(storage).releases()
             &&& staged::names_slot(path@,retained.slot()) && retained.slot() >= 3
             &&& retained.slot() != writer.slot() && retained.description() == writer.description()
             &&& retained.close_on_exec() && writer.close_on_exec()
@@ -25,12 +28,18 @@ use vstd::prelude::*;
     },
 ))]
 pub(super) fn reserve<N, D: Storage<N>>(
-    storage: &D,
+    storage: &mut D,
     files: &mut Vec<Arc<D::File>>,
     name: N,
 ) -> Result<(Vec<u8>, D::File), D::Error> {
     let file = storage.create(name)?;
-    let retained = storage.above_stdio(&file)?;
+    let retained = match storage.above_stdio(&file) {
+        Ok(retained) => retained,
+        Err(error) => {
+            storage.release(file);
+            return Err(error);
+        }
+    };
     let path = staged::register(files, Arc::new(retained));
     Ok((path, file))
 }
@@ -38,7 +47,7 @@ pub(super) fn reserve<N, D: Storage<N>>(
 verus! {
     #[verifier::prophetic]
     pub(super) open spec fn edited<N,D:Storage<N>,C:FnOnce(&[u8])->Result<Option<Vec<u8>>,D::Error>>(
-        storage:&D, name:N,
+        storage:&D, name:N, releases:Seq<(u32,int)>,
         before:Seq<Arc<D::File>>, after:Seq<Arc<D::File>>, read:Result<Seq<u8>,D::Error>,
         editor:C, result:Result<Option<Vec<u8>>,D::Error>,
     ) -> bool {
@@ -52,7 +61,7 @@ verus! {
                     Ok(Some(replacement)) => match result {
                         Ok(None) => false,
                         Ok(Some(path)) => staged::stored(before,after,replacement@,Result::<_,D::Error>::Ok(path)),
-                        Err(e) => after == before && staged::store_error(storage,name,replacement@,e),
+                        Err(e) => after == before && staged::store_error(storage,name,replacement@,e,releases),
                     }
                 },
         }
@@ -63,7 +72,8 @@ verus! {
     requires old(reader).events().len() == 0, forall|input:&[u8]| #[trigger] editor.requires((input,)),
     ensures exists|remaining:usize, read:Result<Seq<u8>,I::Error>|
         #[trigger] read_budget::read_result::<I>(final(reader).events(),path@,usize::MAX,remaining,read)
-        && edited(storage,name,old(files)@,final(files)@,read,editor,r),
+        && edited(old(storage),name,final(storage).releases().skip(old(storage).releases().len() as int),
+            old(files)@,final(files)@,read,editor,r),
 ))]
 pub(super) fn rewrite<
     N,
@@ -72,7 +82,7 @@ pub(super) fn rewrite<
     C: FnOnce(&[u8]) -> Result<Option<Vec<u8>>, I::Error>,
 >(
     reader: &mut I,
-    storage: &D,
+    storage: &mut D,
     files: &mut Vec<Arc<D::File>>,
     name: N,
     path: &[u8],
@@ -83,6 +93,7 @@ pub(super) fn rewrite<
     let bytes = read?;
     let input = bytes.as_slice();
     let decision = editor(input);
+    proof_decl! { let ghost initial = *storage; }
     let result = match decision {
         Err(error) => Err(error),
         Ok(None) => Ok(None),
@@ -90,7 +101,8 @@ pub(super) fn rewrite<
     };
     proof! {
         assert(editor.ensures((input,),decision));
-        assert(edited(storage,name,old(files)@,files@,Ok(bytes@),editor,result));
+        assert(edited(&initial,name,storage.releases().skip(initial.releases().len() as int),
+            old(files)@,files@,Ok(bytes@),editor,result));
     }
     result
 }

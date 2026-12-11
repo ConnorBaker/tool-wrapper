@@ -21,6 +21,9 @@ runCommand "rust-linux-scratch-lease" { } ''
   HASHES
 
   cat > expected <<'HASHES'
+  60535718ad740747074fb60a9c508156508d3e8129355ac21e8eadf6731e24bf  os/linux/fs.rs
+  2dab92cdbec51b006307496b24cc757d7b2bc4056eff156d0fff445f66c1d2f5  ../../core/src/option.rs
+  038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
   9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
   61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
   7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  sys/fd/unix.rs
@@ -52,7 +55,7 @@ runCommand "rust-linux-scratch-lease" { } ''
     sed -n "s/^pub const $flag: u32 = \([0-9]*\);$/\1/p" "$abi/general.rs" > "$out/$flag.rs"
     test -s "$out/$flag.rs"
   done
-  for error in EINTR EAGAIN EWOULDBLOCK; do
+  for error in EINTR EAGAIN EWOULDBLOCK EEXIST ENOENT; do
     sed -n "s/^pub const $error: u32 = \([0-9]*\);$/\1/p" "$abi/errno.rs" > "$out/$error.rs"
     test -s "$out/$error.rs"
   done
@@ -81,7 +84,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   } > "$out/open.rs"
   {
     echo '{'
-    body '^    fn independent[(]' '^    }$' | sed -e 's/open_directory(/open_directory(\&mut self.kernel, /' \
+    body '^    fn independent[(]' '^    }$' | sed -e 's/open_directory(lease, /open_directory(\&mut self.kernel, At::Held(lease), /' \
       -e 's/Path::new("\([^"]*\)")/b"\1"/' -e 's/self\.0/self.path/'
     echo '}'
   } > "$out/independent.rs"
@@ -95,4 +98,112 @@ runCommand "rust-linux-scratch-lease" { } ''
     body '^    fn try_lock[(]' '^    }$' | sed 's/self.file.try_lock()/std_try_lock(\&mut self.file)/;s/fs::TryLockError/TryLockError/g'
     echo '}'
   } > "$out/probe.rs"
+  cd ${staticRustLibSrc}/std/src
+  for field in dev ino uid mode nlink; do
+    grep -Fqx "        self.st_$field()" os/unix/fs.rs
+    grep -Fq "self.as_inner().as_inner().st_$field as " os/linux/fs.rs
+  done
+  test "$(sed -n '1134p' fs.rs)" = '        self.inner.file_attr().map(Metadata)'
+  test "$(sed -n '519p' sys/fs/unix.rs)" = '        self.stat.st_size as u64'
+  test "$(sed -n '2117p' fs.rs)" = '        self.0.size()'
+  test "$(sed -n '150p' sys/io/error/unix.rs)" = '        libc::EEXIST => AlreadyExists,'
+  test "$(sed -n '157p' sys/io/error/unix.rs)" = '        libc::ENOENT => NotFound,'
+  test "$(sed -n '752p' sys/fs/unix.rs)" = '        self.is(libc::S_IFDIR)'
+  test "$(sed -n '755p' sys/fs/unix.rs)" = '        self.is(libc::S_IFREG)'
+  test "$(sed -n '766p' sys/fs/unix.rs)" = '        self.mode & libc::S_IFMT'
+  # Acquisition preserves mkdir/open ordering and the two independent status
+  # samples around flock. Bind public Rust paths and metadata to Linux replies.
+  {
+    echo '{'
+    body '^    fn open[(]' '^    }$' | sed \
+      -e 's/DirBuilder::new().mode(\([^)]*\)).create(\&self.0)/maker.mkdir(path,\1)/' \
+      -e 's/open_directory(CWD, \&self.0)/open_directory(kernel, At::Cwd, path)/' \
+      -e 's/e.kind() == io::ErrorKind::AlreadyExists/e == EEXIST/;s/e.kind() == io::ErrorKind::NotFound/e == ENOENT/'
+    echo '}'
+  } > "$out/acquire_open.rs"
+  {
+    echo '{'
+    body '^    fn metadata[(]' '^    }$' | sed 's/dir.metadata()/io.fstat(dir)/;s/info.uid()/info.uid/;s/info.mode()/info.mode/'
+    echo '}'
+  } > "$out/metadata.rs"
+  awk '/^pub[(]crate[)] fn file_identity[(]/{getline;print;exit}' ${../src/files.rs} | sed 's/info.dev()/info.dev/;s/info.ino()/info.ino/' > "$out/identity.rs"
+  {
+    echo '{'
+    body '^fn path_identity[(]' '^}$' | sed 's/fs::symlink_metadata(path)/io.lstat(path)/;s/e.kind() == io::ErrorKind::NotFound/e == ENOENT/'
+    echo '}'
+  } > "$out/binding.rs"
+  body '^    fn lock[(]' '^    }$' | sed 's/dir.lock()/blocking(dir)/' > "$out/acquire_lock.rs"
+  {
+    echo '{'
+    sed -n '1336,1337p' ${staticRustLibSrc}/std/src/sys/fs/unix.rs | sed \
+      's/cvt(unsafe { libc::flock(self.as_raw_fd(), libc::\([^)]*\)) })/let raw = file.flock(\1); let kernel = \&*file; include!(concat!(env!("RUST_UNIX_FILE_EXT"),"\/cvt.rs"))/'
+    echo '}'
+  } > "$out/blocking.rs"
+  {
+    echo '{'
+    body '^fn marker_file[(]' '^}$' | sed 's/info.is_file()/info.mode \& 0o170000 == 0o100000/g; s/info.uid()/info.uid/g; s/info.nlink()/info.links/g; s/info.len()/info.size/g'
+    echo '}'
+  } > "$out/marker_file.rs"
+  {
+    echo '{'
+    body '^    fn inspect[(]' '^    }$' | sed \
+      -e ':a;N;$!ba;s/self\n *\.directory\n *\.join(OsStr::from_bytes(marker))\n *\.symlink_metadata()/io.lstat_entry(root,name)/' \
+      -e 's/info.is_file()/info.mode \& 0o170000 == 0o100000/g; s/info.uid()/info.uid/g; s/info.nlink()/info.links/g; s/info.len()/info.size/g' \
+      -e 's/e.kind() == io::ErrorKind::NotFound/e == ENOENT/g'
+    echo '}'
+  } > "$out/inspect.rs"
+  {
+    echo '{'
+    body '^    fn entries[(]' '^    }$' | sed \
+      's/PathBuf::from(descriptor_path(dir))/crate::staged::slot_path(unsigned(dir.raw()))/;s/fs::read_dir/io.read_dir/'
+    echo '}'
+  } > "$out/entries.rs"
+  {
+    echo '{ let signed ='
+    sed -n '2486,2490p' ${staticRustLibSrc}/core/src/num/int_macros.rs | sed 's/self.is_negative()/raw < 0/;s/self.wrapping_neg()/unreachable!()/;s/self/raw/g'
+    echo ';'
+    sed -n '2510s/self.wrapping_abs() as .UnsignedT/signed as u32/p' ${staticRustLibSrc}/core/src/num/int_macros.rs
+    echo '}'
+  } > "$out/unsigned.rs"
+  # The owned descriptor supplies the nonnegative slot used by the procfs
+  # spelling. ReadDir owns this same root and DirEntry's raw component.
+  grep -Fq 'String::from_utf8(staged::slot_path(file.as_raw_fd().unsigned_abs()))' ${../src/files.rs}
+  cd ${staticRustLibSrc}/std/src
+  test "$(sed -n '1010p' sys/fs/unix.rs)" = '        self.dir.root.join(self.file_name_os_str())'
+  test "$(sed -n '1014p' sys/fs/unix.rs)" = '        self.file_name_os_str().to_os_string()'
+  test "$(sed -n '1060p' sys/fs/unix.rs)" = '        run_path_with_cstr(&self.path(), &lstat)'
+  test "$(sed -n '1044p' sys/fs/unix.rs)" = '        cvt(unsafe { fstatat64(fd, name, &mut stat, libc::AT_SYMLINK_NOFOLLOW) })?;'
+  sed -n '2235,2239p' ../../core/src/option.rs | sed 's/match self/match sample/' > "$out/transpose.rs"
+  body '^    fn next[(]' '^    }$' > "$TMPDIR/next_body"
+  {
+    echo '{'
+    sed -n '2,3p' "$TMPDIR/next_body" | sed 's/entry.file_name().into_vec()/entry.bytes()/'
+    echo '}'
+  } > "$out/name_pair.rs"
+  sed -n '1s/self.entries.next().transpose()?.map(|entry| {/transpose(self.entries.next())?.map(name_pair))/p' "$TMPDIR/next_body" > "$out/next.rs"
+  test "$(sed -n '4p' "$TMPDIR/next_body")" = '        }))'
+  {
+    sed -n '1090,1099p' sys/fs/unix.rs | sed -e 's/self.entry.d_type/entry.dtype/' \
+      -e 's/Ok(FileType { mode: libc::S_IF\([A-Z]*\) })/Ok(S_IF\1)/' -e 's/libc::DT_/DT_/g' \
+      -e 's/self.metadata().map(|m| m.file_type())/io.lstat_entry(\&entry.root,\&entry.name).map(stat_mode)/'
+  } > "$out/file_type.rs"
+  for kind in FIFO CHR DIR BLK REG LNK SOCK; do
+    sed -n "s/^pub const DT_$kind: u32 = \([0-9]*\);$/\1/p" "$abi/general.rs" > "$out/DT_$kind.rs"
+    test -s "$out/DT_$kind.rs"
+    mode_flag=S_IF$kind
+    if [ "$kind" = FIFO ]; then mode_flag=S_IFIFO; fi
+    sed -n "s/^pub const $mode_flag: u32 = \([0-9]*\);$/\1/p" "$abi/general.rs" > "$out/$mode_flag.rs"
+    test -s "$out/$mode_flag.rs"
+  done
+  body '^    fn is_directory[(]' '^    }$' | sed 's/entry.file_type()?.is_dir()/file_type(io,entry)? \& 0o170000 == S_IFDIR/' > "$out/is_directory.rs"
+  {
+    echo '{'
+    body '^    fn remove[(]' '^    }$' | sed 's/fs::remove_dir_all(entry.path())/io.remove_tree(\&entry.root,\&entry.name)/;s/fs::remove_file(entry.path())/io.unlink(\&entry.root,\&entry.name)/'
+    echo '}'
+  } > "$out/remove.rs"
+  {
+    echo '{'
+    body '^    fn create[(]' '^    }$' | sed -e ':a;N;$!ba;s/OpenOptions::new()\n *\.write(\([^)]*\))\n *\.mode(\([^)]*\))\n *\.create_new(\([^)]*\))\n *\.open(self.directory.join(OsStr::from_bytes(marker)))/io.create(root,marker,\1,\2,\3)/;s/file.metadata()/stat.fstat(\&file)/'
+    echo '}'
+  } > "$out/create.rs"
 ''

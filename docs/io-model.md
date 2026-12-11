@@ -26,6 +26,20 @@ Content stability during the read depends on the input and its writers.
 [Linux seek](https://man7.org/linux/man-pages/man2/lseek.2.html)
 [Rust `Read`](https://doc.rust-lang.org/std/io/trait.Read.html)
 
+Response admission first checks the pathname and then opens it read-only
+with `O_NOCTTY`, `O_NONBLOCK`, and `O_CLOEXEC`. Each interrupted open
+repeats the same request. The pathname can change after the first check.
+The second check classifies the mode observed on the opened descriptor.
+It authorizes reading only a regular file. Failure or rejection at the
+second check releases that descriptor and preserves the original error.
+The refinement uses the production call sites, Rustix’s interrupted-open
+loop and the pinned standard-library file-mode predicate. Its premises are
+truthful path and descriptor metadata, Rustix’s open and ownership
+contracts, and owned-file release.
+[Source-linked admission](../proof/response_open.rs)
+[Linux open](https://man7.org/linux/man-pages/man2/open.2.html)
+[Linux stat](https://man7.org/linux/man-pages/man2/stat.2.html)
+
 The native response adapter measures with one `lseek64(fd, 0, SEEK_END)`
 and rewinds the same open descriptor with one `lseek64(fd, 0, SEEK_SET)`.
 Successful measurement returns the unsigned form of the offset the kernel
@@ -39,10 +53,14 @@ borrowed-buffer read. Each call lowers the remaining allowance by exactly
 the bytes it receives. Exhausting the allowance prevents another underlying
 read. The pinned collector appends those bytes in their observed order,
 including bytes already received when an error stops collection. A terminal
-read error returns its original cause after that commit. On success the count is exactly the appended prefix length. The
-production response wrapper returns that prefix or forwards the error.
-This proof uses truthful per-call reads and the borrowed-buffer and Vec
-memory contracts. Linux fixtures distinguish retry of an interrupted
+read error returns its original cause after that commit. On success the count is exactly the appended prefix length. The production response wrapper returns that prefix or forwards the error.
+The pinned Unix `FileDesc` branches each issue one same-descriptor `read`
+with the available length capped at `ssize_t::MAX`. A successful stack
+read exposes exactly the reported prefix. A successful buffered read
+advances by exactly the bytes written into its unfilled region. An error
+queries the errno from that attempt and leaves the buffered cursor
+unadvanced. The proof uses Linux's raw-read and buffer-initialization
+contracts and the borrowed-buffer and Vec memory contracts. Linux fixtures distinguish retry of an interrupted
 buffered read and a terminal error after a successfully read prefix.
 [Source-linked capped collector](../proof/response_take.rs)
 [Pinned standard-library branches](../nix/response-stream.nix)
@@ -79,6 +97,19 @@ those owners live. The last owner releases the slot. This relies on Rust
 I/O safety, including the obligation of unsafe code to respect owned slots.
 [Registration](../src/files/staged.rs) [Rust I/O safety](https://doc.rust-lang.org/std/io/index.html#io-safety)
 [Rust Arc](https://doc.rust-lang.org/std/sync/struct.Arc.html)
+
+Response staging writes to an empty close-on-exec memfd at offset zero.
+The same positioned-write law covers overwriting a known artifact extent
+and growing a buffered anonymous file. Each positive write commits the
+reported prefix of the remaining encoded bytes. An interrupted write
+retries that suffix and offset. Zero progress yields `WriteZero` and a
+terminal OS error retains its errno. Both failures close the unpublished
+candidate and preserve earlier owners. If the candidate is below slot
+three, duplication keeps its open file description, bytes and offset.
+The original slot is released after registering the duplicate. A failed
+duplication releases the original slot and leaves the owner sequence intact.
+[Native staging](../proof/response_stage.rs) [Positioned write](../proof/artifact_exact_write.rs)
+[Linux response fixture](../nix/tests/response.py)
 
 The response owner checks distinguish returning a path from transferring
 the allocation that keeps that path usable. At the public rewrite boundary
@@ -226,7 +257,7 @@ callbacks. A later invalid name can follow earlier callbacks.
 
 Directory preparation assumes the locked directory remains private, other
 writers respect its lease, and enumeration presents each remaining entry.
-It creates a marker only in an empty unmarked directory. An invalid marker
+Acquisition samples owner and permission bits both before and after waiting for the exclusive lock. A change while it waits can prevent preparation. It creates a marker only in an empty unmarked directory and checks the regular-file type, UID, one link and zero size on the descriptor returned by exclusive creation. If that status read or validation fails, the newly created entry can remain. An invalid marker
 stops the operation. A valid marker permits removal of each other entry
 returned by enumeration. The preparation step acts on that selected entry.
 Preparation and release use the same subtree law. Successful removal
@@ -464,6 +495,13 @@ of the target bytes. A full reply requires a second lookup of the same link
 with strictly greater capacity. The first shorter reply is the whole target.
 An error ends the sequence with its errno. Progress assumes stable target
 bytes, returning lookups, and each required buffer allocation succeeding.
+The resolved installed path is absolute. Its final name is an ordinary
+nonempty component, and any preceding component is also ordinary. For that
+path the vendor address uses the parent obtained by splitting at the last
+separator, followed by a dot, the original basename bytes and `-wrapped`.
+This includes a wrapper installed directly under `/` and preserves arbitrary
+bytes earlier in the pathname. The supported stable-installation case keeps
+the executable linked at its reported name during lookup and invocation.
 [Resolution proof](../proof/startup_path.rs) · [Linux readlink](https://man7.org/linux/man-pages/man2/readlink.2.html)
 
 The packaged image enters the checked musl `_start`. On aarch64 it uses
@@ -485,12 +523,37 @@ the unique binding of the registered slot to the capture function. The
 initializer targets come from the aarch64 mapped words or the x86-64
 ELF relative relocation addends. This bridge relies on Linux providing
 the specified mappings, stack and auxiliary vector, the LP64 calling
-conventions, and valid machine loads, stores and calls. It also relies
-on compiler conformance for source-to-machine translations outside the
-checked instruction fragments, including reading the auxiliary vector
-and dynamic tags, and semantic preservation when the startup runtime
-initializes TLS and stack protection. The load bias keeps each image
-address representable.
+conventions, valid machine loads, stores and calls, and compiler
+conformance outside the checked instruction fragments. The load bias
+keeps each image address representable.
+
+Libc setup records the original `envp` and locates the auxiliary vector
+immediately after its terminating null. The pinned scanner derives each
+of its 38 auxiliary slots from the last matching pair before `AT_NULL`,
+with zero for an absent tag. The recorded page size is `AT_PAGESZ`. The
+ordinary branch uses the copied UID, GID and `AT_SECURE` entries. Its
+return bypasses the descriptor probe and repair. The setup keeps the
+standard descriptor table, SIGPIPE disposition and linked dispatch words
+unchanged under the stated loader, machine and primitive contracts.
+
+The packaged ELF on each architecture has one TLS segment with zero
+template bytes, 24 memory bytes and eight-byte alignment. The layout
+proof derives disjoint thread control, TLS and vector storage inside
+the zero-filled 336-byte runtime object. The 264-byte aarch64 layout
+and 248-byte x86-64 layout both take the checked built-in storage branch.
+Libc uses the initial stack and private globals for startup bookkeeping
+and sets the global and per-thread stack guards. The aarch64 thread
+setup writes `TPIDR_EL0` and can only modify the HWCAP entries in the
+original auxiliary vector. The x86-64 setup issues `arch_prctl` with
+`ARCH_SET_FS` and the thread control address. Both then register the
+private `__thread_list_lock` address with `set_tid_address`. Those are
+the only Linux calls on the ordinary libc setup path in these artifacts.
+A negative FS setup result stops the startup before thread registration
+or capture. These results assume normal Linux TLS and thread registration,
+valid ELF program headers and auxiliary values, separate writable stack
+and TLS storage, terminated program-name bytes, bounded `memset` and
+`memcpy`, and compiler preservation of the unchecked local C blocks.
+[Libc setup proof](../proof/musl_libc_setup.rs) · [Source selection](../nix/musl-startup.nix) · [Linked-image check](../nix/tests/linked-startup.rs) · [Linux thread pointer](https://man7.org/linux/man-pages/man2/arch_prctl.2.html) · [Linux thread registration](https://man7.org/linux/man-pages/man2/set_tid_address.2.html)
 
 From libc setup returning to entry into the capture, the legacy and
 array initializers preserve the three standard slots, the SIGPIPE
@@ -503,14 +566,13 @@ target is zero and no PIE relocation writes that word. On aarch64,
 writes the private LSE flag. The checked lookup can write TLS `errno`
 when a key is absent. These instruction paths contain no Linux calls.
 They rely on valid separate stack and TLS storage, a valid terminated
-auxiliary vector, and prior libc setup preserving the initializer and
-optional-target words. Later constructors still require the array to
-remain live and unchanged for the trace through Rust dispatch.
+auxiliary vector, and the checked libc setup frame. Later constructors
+still require the array to remain live and unchanged for the trace
+through Rust dispatch.
 
 With equal real and effective user and group IDs and zero `AT_SECURE`,
-the capture sees inherited standard slots and SIGPIPE when libc setup
-preserves those observations. Other startup profiles can repair standard
-slots before capture. The Linux fixture checks all sixteen
+the capture sees the inherited standard slots and SIGPIPE. Other startup
+profiles can repair standard slots before capture. The Linux fixture checks all sixteen
 combinations of these inherited slots and SIGPIPE for ordinary startup.
 [Static startup proof](../proof/musl_startup.rs) · [Pinned source](../nix/musl-startup.nix) · [Linked-image check](../nix/tests/linked-startup.rs) · [Native startup fixture](../nix/tests/startup_hooks.py) · [Linux auxiliary values](https://man7.org/linux/man-pages/man3/getauxval.3.html)
 
@@ -612,6 +674,29 @@ signal and origin. Notification timing, coalescing and delivery remain kernel
 assumptions exercised by the native process fixtures.
 [Receipt harness](../proof/sigwaitinfo.rs) [C ABI model](../proof/sigwaitinfo.c)
 
+Verus interprets the four production `LinuxSignalIo` methods using the
+successful and failed libc calls. The observed call sequence determines the
+phase consumed by the existing setup and restoration drivers. A successful
+block submits the watched set and saves the preceding mask. Installation
+submits `SIGCHLD`, `SIG_DFL`, an empty action mask and zero flags and saves
+the previous disposition. Returning restoration uses the exact saved
+disposition fields, followed by `SIG_SETMASK` with the same saved mask.
+Each failed call carries the same errno sampled from thread-local storage.
+Successful calls may leave stale errno, which the adapter never samples.
+[Native signal refinement](../proof/native_signals.rs) · [Source connection](../nix/native-signals.nix)
+
+The mask law applies at each kernel observation. glibc strips its reserved
+signals from the input on restore, and musl strips its reserved signals
+when returning the saved mask. A raw-syscall caller can put such a bit in
+the original kernel mask and lose it through this libc round trip. Linux
+also excludes unmaskable signals. The contract assumes valid, initialized
+libc storage, the documented Linux and libc operations, no intervening
+change to the caller's disposition, and that any intervening handler
+preserves the failed call's errno. Installed kernel representation follows
+libc normalization. Signal arrivals, delivery, handler effects and reaping
+between samples are Linux and caller behavior.
+[Linux mask semantics](https://man7.org/linux/man-pages/man2/sigprocmask.2.html) · [glibc mask adapter](https://codebrowser.dev/glibc/glibc/nptl/pthread_sigmask.c.html) · [musl mask adapter](https://github.com/ifduyue/musl/blob/v1.2.6/src/thread/pthread_sigmask.c)
+
 The setup and restoration ABI harness runs the production signal driver and
 `LinuxSignalIo` on a supplied watched set. Each of the four operations can
 succeed or fail with its own Linux errno. An arbitrary byte position in
@@ -621,6 +706,20 @@ restoration. If installation fails, the report retains the mask rollback result.
 During ordinary restoration both independent results survive to the caller.
 The CLI projection selects the first errno after an exact zero child status. The kernel supplies the actual masks and delivery effects.
 [Signal ABI harness](../proof/signal_restore.rs) [C model](../proof/signal_restore.c)
+
+Verus checks the source of the returning Linux stop adapter. It derives a
+singleton set for the selected job-control signal, checks its use with
+`SIG_UNBLOCK` and `SIG_BLOCK`, and follows the same saved action from
+installation to restoration. From the shared suspension protocol it derives
+the public result: the earliest errno is primary, and a failed restoration
+separately records the signal and restore errno. A successful restoration
+preserves any prior report. These laws assume the caller owns the
+application-visible signal state during the operation, with libc returning
+`0` or `-1` plus thread-local errno. Effective stop and continuation are
+properties of Linux delivery and scheduling.
+[Native stop refinement](../proof/native_stop.rs) ·
+[Linux sigaction](https://man7.org/linux/man-pages/man2/sigaction.2.html) ·
+[Linux sigprocmask](https://man7.org/linux/man-pages/man2/sigprocmask.2.html)
 
 The job-control ABI harness runs the production stop adapter and its report
 conversion for `SIGTSTP`, `SIGTTIN` and `SIGTTOU`. It checks how the adapter
@@ -701,6 +800,26 @@ completed nonterminal iteration advances the rank, even if other signals
 or interruptions keep winning. [Verified wake model](../src/process/wake.rs)
 · [Linux synchronous signal wait](https://man7.org/linux/man-pages/man2/sigwaitinfo.2.html)
 · [Linux notification implementation](https://codebrowser.dev/linux/linux/kernel/signal.c.html#3743)
+
+Verus follows the native watched-set constructor and the returning
+`sigwaitinfo` path into that model. A positive result supplies a member
+of the watched set and an initialized `si_code`. Rust reads errno once
+only after a libc error. `EINTR` admits retry while every other errno is
+returned unchanged. The packaged musl route retries kernel EINTR inside
+libc before Rust sees a result. The receiver treats any observed `SIGCHLD` as a wake,
+including a notification for a sibling. Each other delivery carries the
+exact native number and the test `si_code == SI_KERNEL`. The code is an
+origin indicator and does not identify the terminal, sender, or target
+group. The shared-group routing law separately assumes that the
+designated kernel terminal signals were sent to that group.
+For a terminating signal on the CLI path, the native exit proof follows
+the default-disposition attempt, empty-set initialization, singleton
+addition, unblock and re-raise. The unblock uses the set left by
+`sigaddset`, including an empty set when libc rejected the addition.
+If control returns, the result is exactly the fallback byte. Normal exit
+and an unrecognized status take no signal path.
+[Native delivery and exit proof](../proof/native_delivery.rs)
+· [Linux synchronous signal wait](https://man7.org/linux/man-pages/man2/sigwaitinfo.2.html)
 
 The environmental premises are exclusive reaping and `SIGCHLD` consumption,
 an eventually waitable child and notification, the supervision signal mask

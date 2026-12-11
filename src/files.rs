@@ -72,7 +72,7 @@ impl InputFiles {
     /// # Errors
     /// Returns an error if creating the file or writing its contents fails.
     pub fn stage(&mut self, name: &CStr, contents: &[u8]) -> io::Result<Vec<u8>> {
-        staged::store(&LinuxDescriptors, &mut self.0, name, contents)
+        staged::store(&mut LinuxDescriptors, &mut self.0, name, contents)
     }
 
     pub(crate) fn stage_encoded(
@@ -82,7 +82,7 @@ impl InputFiles {
         accepts: impl Fn(&Vec<u8>) -> bool,
         encode: impl FnOnce(&[Vec<u8>]) -> Vec<u8>,
     ) -> io::Result<Option<Vec<u8>>> {
-        staged::encode_store(&LinuxDescriptors, self, name, words, accepts, encode)
+        staged::encode_store(&mut LinuxDescriptors, self, name, words, accepts, encode)
     }
 
     /// Reserve a path now and fill it through the returned handle before launch.
@@ -91,7 +91,7 @@ impl InputFiles {
     /// # Errors
     /// Returns an error if creating the file or duplicating its descriptor fails.
     pub fn reserve(&mut self, name: &CStr) -> io::Result<(Vec<u8>, File)> {
-        inputs::reserve(&LinuxDescriptors, &mut self.0, name)
+        inputs::reserve(&mut LinuxDescriptors, &mut self.0, name)
     }
 
     /// Read a regular input and stage the replacement returned by the editor.
@@ -107,7 +107,7 @@ impl InputFiles {
     ) -> io::Result<Option<Vec<u8>>> {
         inputs::rewrite(
             &mut RegularInput,
-            &LinuxDescriptors,
+            &mut LinuxDescriptors,
             &mut self.0,
             name,
             path.as_bytes(),
@@ -174,6 +174,10 @@ impl staged::Storage<&CStr> for LinuxDescriptors {
 
     fn write_at_zero(&self, file: &mut File, contents: &[u8]) -> io::Result<()> {
         file.write_all_at(contents, 0)
+    }
+
+    fn release(&mut self, file: File) {
+        drop(file);
     }
 }
 

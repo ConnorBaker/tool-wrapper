@@ -20,6 +20,20 @@ verus! {
     const EWOULDBLOCK:i32 = include!(concat!(env!("RUST_SCRATCH"),"/EWOULDBLOCK.rs"));
 
     struct Owner { slot:u32, description:i64, inode:FileIdentity }
+    #[derive(Clone,Copy)]
+    enum At<'a> { Cwd, Held(&'a Owner) }
+    spec fn valid(table:DescriptorTable, at:At) -> bool {
+        match at { At::Cwd=>true, At::Held(owner)=>live(table,*owner) }
+    }
+    spec fn base(at:At)->Option<u32> {match at {At::Cwd=>None,At::Held(owner)=>Some(owner.slot)}}
+    struct Open {base:Option<u32>, path:Seq<u8>, flags:u32, mode:u32, answer:Result<(u32,int,FileIdentity),i32>}
+    spec fn attempted<F:File>(at:At,path:Seq<u8>,flags:u32,mode:u32,r:Result<F,i32>) -> Open {
+        Open {base:base(at),path,flags,mode,answer:match r {Ok(f)=>Ok((f.slot(),f.description(),f.identity())),Err(e)=>Err(e)}}
+    }
+    spec fn fresh<F:File>(table:DescriptorTable, f:F)->bool {
+        &&& !table.contains_key(f.slot())
+        &&& forall|slot:u32| #[trigger] table.contains_key(slot) ==> table[slot].description!=f.description()
+    }
     spec fn live(table:DescriptorTable, owner:Owner) -> bool {
         table.contains_key(owner.slot) && table[owner.slot].description == owner.description
     }
@@ -48,6 +62,7 @@ verus! {
         fn flock(&mut self, flags:u32) -> (raw:i32)
             requires old(self).observation() is Ready, !old(self).locked(),
             ensures raw == -1 || raw == 0, final(self).identity()==old(self).identity(), final(self).description()==old(self).description(),
+                flags == LOCK_EX ==> final(self).locked() == (raw == 0),
                 flags == (LOCK_EX | LOCK_NB) ==> {
                     let r = if raw == -1 {Err(final(self).errno())} else {Ok(())};
                     &&& final(self).observation() == Observation::Lock(lock_reply(r))
@@ -61,21 +76,21 @@ verus! {
         spec fn table(&self) -> DescriptorTable;
         spec fn closes(&self) -> Seq<u32>;
         spec fn interrupts(&self) -> nat;
-        fn openat(&mut self, at:&Owner, path:&[u8], flags:u32, mode:u32) -> (r:Result<Self::File,i32>)
-            requires live(old(self).table(),*at),
-            ensures final(self).closes() == old(self).closes(),
+        spec fn last_open(&self) -> Open;
+        fn openat(&mut self, at:At, path:&[u8], flags:u32, mode:u32) -> (r:Result<Self::File,i32>)
+            requires valid(old(self).table(),at),
+            ensures final(self).last_open() == attempted(at,path@,flags,mode,r),
+                final(self).closes() == old(self).closes(),
                 match r {
                     Err(e) => final(self).table() == old(self).table() &&
                         (e == EINTR ==> final(self).interrupts() < old(self).interrupts()),
                     Ok(f) => {
-                        &&& !old(self).table().contains_key(f.slot())
-                        &&& forall|slot:u32| #[trigger] old(self).table().contains_key(slot) ==>
-                            old(self).table()[slot].description != f.description()
+                        &&& fresh(old(self).table(),f)
                         &&& final(self).table() == old(self).table().insert(f.slot(),Descriptor {
                             description:f.description(),close_on_exec: flags & OFlags::CLOEXEC != 0,
                         })
-                        &&& (path@ == b"."@ && flags == (OFlags::RDONLY | OFlags::DIRECTORY |
-                             OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::LARGEFILE) && mode == 0) ==> f.identity() == at.inode
+                        &&& ((at matches At::Held(_)) && path@ == b"."@ && flags == (OFlags::RDONLY | OFlags::DIRECTORY |
+                             OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::LARGEFILE) && mode == 0) ==> f.identity() == at->Held_0.inode
                         &&& f.observation() is Ready && !f.locked()
                     }
                 };
@@ -87,27 +102,28 @@ verus! {
 }
 
 #[verus_spec(r =>
-    requires live(old(io).table(),*at),
-    ensures final(io).closes() == old(io).closes(), match r {
+    requires valid(old(io).table(),at),
+    ensures final(io).last_open()==attempted(at,path@,flags | OFlags::LARGEFILE,mode,r),
+        final(io).closes() == old(io).closes(), match r {
         Err(e) => e != EINTR && final(io).table() == old(io).table(),
         Ok(f) => {
-            &&& live(final(io).table(),*at) && f.description() != at.description
+            &&& valid(final(io).table(),at) && fresh(old(io).table(),f)
             &&& final(io).table() == old(io).table().insert(f.slot(),Descriptor {description:f.description(),close_on_exec:flags & OFlags::CLOEXEC != 0})
             &&& !old(io).table().contains_key(f.slot())
-            &&& path@ == b"."@ && flags == (OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC) && mode == 0 ==> f.identity() == at.inode
+            &&& (at is Held) && path@ == b"."@ && flags == (OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC) && mode == 0 ==> f.identity() == at->Held_0.inode
             &&& f.observation() is Ready && !f.locked()
         }
     },
 )]
 fn retry_open<K: Linux>(
     io: &mut K,
-    at: &Owner,
+    at: At,
     path: &[u8],
     flags: u32,
     mode: u32,
 ) -> Result<K::File, i32> {
     #[verus_spec(
-        invariant io.table() == old(io).table(), io.closes() == old(io).closes(), live(io.table(),*at),
+        invariant io.table() == old(io).table(), io.closes() == old(io).closes(), valid(io.table(),at),
         decreases io.interrupts(),
     )]
     loop {
@@ -122,15 +138,16 @@ fn retry_open<K: Linux>(
 }
 
 #[verus_spec(r =>
-    requires live(old(io).table(),*at),
-    ensures final(io).closes()==old(io).closes(), live(final(io).table(),*at), match r {
+    requires valid(old(io).table(),at),
+    ensures final(io).last_open()==attempted(at,path@,OFlags::RDONLY|OFlags::DIRECTORY|OFlags::NOFOLLOW|OFlags::CLOEXEC|OFlags::LARGEFILE,0,r),
+        final(io).closes()==old(io).closes(), valid(final(io).table(),at), match r {
         Err(e) => e != EINTR && final(io).table()==old(io).table(),
-        Ok(f) => f.description()!=at.description && !old(io).table().contains_key(f.slot()) &&
+        Ok(f) => fresh(old(io).table(),f) &&
             final(io).table()==old(io).table().insert(f.slot(),Descriptor {description:f.description(),close_on_exec:true}) &&
-            (path@==b"."@ ==> f.identity()==at.inode) && f.observation() is Ready && !f.locked(),
+            ((at is Held) && path@==b"."@ ==> f.identity()==at->Held_0.inode) && f.observation() is Ready && !f.locked(),
     },
 )]
-fn open_directory<K: Linux>(io: &mut K, at: &Owner, path: &[u8]) -> Result<K::File, i32> {
+fn open_directory<K: Linux>(io: &mut K, at: At, path: &[u8]) -> Result<K::File, i32> {
     proof! {
         assert(((OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC) & OFlags::CLOEXEC) != 0) by(compute);
     }
@@ -232,3 +249,6 @@ verus! {
 fn close_owned<K: Linux>(io: &mut K, owner: Owner) {
     include!(concat!(env!("RUST_SCRATCH"), "/close.rs"));
 }
+
+#[path = "scratch_acquire.rs"]
+mod acquisition;

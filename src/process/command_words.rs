@@ -17,7 +17,11 @@ pub(super) struct Names<'a> {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(super) const WRAPPED: [u8; 8] = *b"-wrapped";
+#[allow(
+    clippy::byte_char_slices,
+    reason = "Verus uses the individual elements of this array."
+)]
+pub(super) const WRAPPED: [u8; 8] = [b'-', b'w', b'r', b'a', b'p', b'p', b'e', b'd'];
 
 verus! {
     pub(super) open spec fn installed(dir: Seq<u8>, name: Seq<u8>) -> Seq<u8> {
@@ -242,7 +246,7 @@ proof_trait! {
             &&& match explicit { Some(x) => n.name == x, None => location.name() == Some(n.name@) }
             &&& n.argv0@ == match caller { Some(x) => x@, None => n.name@ }
             &&& n.installed@ == installed(location.base(), n.name@)
-            &&& n.vendor@ == prefix(location.base()).push(b'.') + n.name@ + (b"-wrapped")@
+            &&& n.vendor@ == vendor_path(location.base(),n.name@)
         },
     },
 ))]
@@ -320,7 +324,7 @@ proof_trait! {
 
 verus! {
     pub(super) open spec fn vendor_path(directory: Seq<u8>, name: Seq<u8>) -> Seq<u8> {
-        prefix(directory).push(b'.') + name + (b"-wrapped")@
+        prefix(directory).push(b'.') + name + WRAPPED@
     }
 
     // Interpreted before exec, including on runs where exec never returns.

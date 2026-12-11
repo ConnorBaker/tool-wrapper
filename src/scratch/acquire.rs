@@ -81,6 +81,8 @@ proof_trait! {
             spec fn anchor_reply(&self) -> Result<(),ScratchFailure<Self::Error>>;
             spec fn anchored(&self) -> bool;
             spec fn observed(&self, handle: Self::Handle) -> Directory;
+            spec fn status(&self, handle:Self::Handle) -> Result<Directory,Self::Error>;
+            spec fn lock_reply(&self, handle:Self::Handle) -> Result<(),Self::Error>;
             spec fn locked(&self) -> Option<Self::Handle>;
             spec fn binding(&self) -> Option<FileIdentity>;
             spec fn initial_contents(&self, h: Self::Handle) -> prepare::Contents;
@@ -103,12 +105,12 @@ proof_trait! {
         }
 
         fn metadata(&self, h: &Self::Handle) -> (result: Result<Directory, Self::Error>) {
-            ensures result matches Ok(d) ==> d == self.observed(*h),
+            ensures result == self.status(*h), result matches Ok(d) ==> d == self.observed(*h),
         }
 
         fn lock(&mut self, h: &Self::Handle) -> (result: Result<(), Self::Error>) {
             requires old(self).locked() is None,
-            ensures final(self).anchored() == old(self).anchored(), final(self).observed(*h) == old(self).observed(*h),
+            ensures result == old(self).lock_reply(*h), final(self).anchored() == old(self).anchored(),
                 result is Ok ==> final(self).locked() == Some(*h),
                 final(self).attempts() <= old(self).attempts(),
         }
@@ -122,11 +124,58 @@ proof_trait! {
             requires self.locked() == Some(*h),
                 self.binding() == Some(self.observed(*h).identity), self.observed(*h).uid == owner,
                 self.observed(*h).mode & 0o777 == 0o700, prepare::component(marker@),
-            ensures result matches Ok(list) ==> list@.context.directory == self.observed(*h).identity &&
+            ensures result matches Ok(list) ==> list.failed() is None && list@.context.directory == self.observed(*h).identity &&
                 list@.context.marker_name == marker@ && list@.context.owner == owner && list@.selected is None &&
                 list@.contents == self.initial_contents(*h) && list@.removals.len() == 0,
         }
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(permitted), open))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (directory.uid == owner && directory.mode & 0o777 == 0o700),
+))]
+pub(super) fn private(directory: &Directory, owner: u32) -> bool {
+    directory.uid == owner && directory.mode & 0o777 == 0o700
+}
+
+// An unsafe observation refuses the directory immediately. The blocking
+// call separates two independent status samples of the same handle.
+verus! {
+    spec fn admission<E>(before:Result<Directory,E>, lock:Result<(),E>, after:Result<Directory,E>, owner:u32)
+        -> Result<Directory,ScratchFailure<E>> {
+        match (before,lock,after) {
+            (Err(e),_,_) => Err(ScratchFailure::Io(e)),
+            (Ok(d),_,_) if !permitted(&d,owner) => Err(ScratchFailure::UnsafeDirectory),
+            (_,Err(e),_) | (_,Ok(()),Err(e)) => Err(ScratchFailure::Io(e)),
+            (_,_,Ok(d)) if !permitted(&d,owner) => Err(ScratchFailure::UnsafeDirectory),
+            (_,_,Ok(d)) => Ok(d),
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(io).anchored(), old(io).locked() is None,
+    ensures r == admission(old(io).status(*dir),old(io).lock_reply(*dir),final(io).status(*dir),owner),
+        final(io).anchored(), final(io).attempts() <= old(io).attempts(),
+        r matches Ok(d) ==> final(io).locked() == Some(*dir) && d == final(io).observed(*dir) && permitted(&d,owner),
+        r == Err(ScratchFailure::UnsafeDirectory) ==> !permitted(&final(io).observed(*dir),owner),
+        !(old(io).status(*dir) matches Ok(d) && permitted(&d,owner)) ==> *final(io) == *old(io),
+))]
+fn lock_private<A: Acquire>(
+    io: &mut A,
+    dir: &A::Handle,
+    owner: u32,
+) -> Result<Directory, ScratchFailure<A::Error>> {
+    if !private(&io.metadata(dir)?, owner) {
+        return Err(ScratchFailure::UnsafeDirectory);
+    }
+    io.lock(dir)?;
+    let metadata = io.metadata(dir)?;
+    if !private(&metadata, owner) {
+        return Err(ScratchFailure::UnsafeDirectory);
+    }
+    Ok(metadata)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
@@ -166,11 +215,7 @@ pub(super) fn acquire<A: Acquire>(
         let Some(dir) = io.open()? else {
             continue;
         };
-        let metadata = io.metadata(&dir)?;
-        if metadata.uid != owner || metadata.mode & 0o777 != 0o700 {
-            return Err(ScratchFailure::UnsafeDirectory);
-        }
-        io.lock(&dir)?;
+        let metadata = lock_private(io, &dir, owner)?;
         let Some(binding) = io.path_identity()? else {
             continue;
         };

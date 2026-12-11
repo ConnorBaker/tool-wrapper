@@ -328,6 +328,13 @@ supervision error. A launcher can report an error while an executed program
 can exit with status 127.
 
 The report carries caller signal restoration alongside the command outcome.
+Signal setup saves the ABI mask and child disposition before changing them.
+Restoration submits those same values and reports the results independently.
+Installing a disposition that ignores `SIGCHLD` can discard a pending
+notification. A successful mask restore changes which still-pending signals
+are eligible at that instant. Caller-visible mask membership follows the
+target libc's conventions for reserved bits.
+[Linux signal effects](./io-model.md#process-effects)
 After signal setup both restorations must be attempted, so each may carry
 its own error. One decision governs command completion, direct edit, and
 staged publication. An exact zero wait word with successful restoration
@@ -347,6 +354,13 @@ While that authority is open, the Linux reservation premise binds the
 handle's PID to the original child. The group decision selects either that
 PID or the group with that number. Group sends act on membership at send time.
 A shared-group continue must also see a nonterminal poll after receipt.
+The receiver requests precisely the blocked set used for supervision.
+An interrupted receipt consumes no modeled child notification and admits
+another iteration. Other receipt errors preserve their errno. A received
+`SIGCHLD` consumes a notification without identifying which child changed.
+A received cancellation signal retains its number and the distinction
+given by Linux's `si_code`. Only the known tty-group cases use that
+distinction to avoid duplicate forwarding to the shared group.
 An error during supervision retains its original cause. Given that cause,
 the latest cleanup observation determines both what can happen next and
 what the caller learns. A successful command or a primary `ECHILD` issues

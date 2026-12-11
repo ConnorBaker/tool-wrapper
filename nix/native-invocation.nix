@@ -16,11 +16,11 @@ runCommand "tool-wrapper-native-invocation" { } ''
   HASHES
   echo 'vstd::prelude::verus! {' > "$out/constants.rs"
   sed -n \
-    -e 's/^ *pub const \(SIG_IGN\|SIG_ERR\): sighandler_t = \(.*\) as sighandler_t;/pub const \1: usize = \2;/p' \
+    -e 's/^ *pub const \(SIG_DFL\|SIG_IGN\|SIG_ERR\): sighandler_t = \(.*\) as sighandler_t;/pub const \1: usize = \2;/p' \
     -e 's/^ *pub const \(F_GETFD\|F_SETFD\|FD_CLOEXEC\|SIGPIPE\|EINTR\|EBADF\): c_int = \(.*\);/pub const \1: i32 = \2;/p' \
     src/unix/mod.rs src/unix/linux_like/mod.rs src/unix/linux_like/linux_l4re_shared.rs >> "$out/constants.rs"
   echo '}' >> "$out/constants.rs"
-  test "$(wc -l < "$out/constants.rs")" -eq 10
+  test "$(wc -l < "$out/constants.rs")" -eq 11
 
   # Linux's std error reads the same thread-local slot as the explicit capture code.
   for platform in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do

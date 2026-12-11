@@ -143,7 +143,7 @@ proof_trait! {
             ensures final(self).events() == old(self).events().push(FileEvent::Stat(file.handle(), r)),
         }
         fn close(&mut self, file: Self::File) -> (r: ()) {
-            requires old(self).events().last() matches FileEvent::Stat(h, Ok((_, true))) && h == file.handle(),
+            requires old(self).events().last() matches FileEvent::Stat(h, _) && h == file.handle(),
             ensures final(self).events() == old(self).events().push(FileEvent::Closed(file.handle(),file.state())),
         }
         fn not_regular(path: &[u8]) -> (e: Self::Error) { ensures e == Self::not_regular_error(path@), }
@@ -163,9 +163,15 @@ verus! {
         event(t) matches FileEvent::Path(p,reply) && p == path && then(t, match reply {
             Err(e) => Err(e), Ok(false) => Err(rejected), Ok(true) => Ok(()),
         }, |t,_| event(t) matches FileEvent::Open(p,reply) && p == path && then(t,reply,|t,h|
-            event(t) matches FileEvent::Stat(target,meta) && target == h && then(t, match meta {
-                Err(e) => Err(e), Ok((_,false)) => Err(rejected), Ok((m,true)) => Ok(m),
-            }, |t,m| ready(t,h,m))))
+            event(t) matches FileEvent::Stat(target,meta) && target == h && consume(t, |t|
+                match meta {
+                    Ok((m,true)) => ready(t,h,m),
+                    outcome => {
+                        let cause = match outcome { Err(e) => e, _ => rejected };
+                        event(t) == FileEvent::Closed(h,ReadState::Open)
+                            && consume(t, |t| end(t,Err(cause)))
+                    },
+                })))
     }
 
     pub(super) open spec fn opened<I: RegularFiles>(log: Seq<FileEvent<I::Metadata,I::Error>>, path: Seq<u8>,
@@ -196,11 +202,13 @@ pub(super) fn open<I: RegularFiles>(io: &mut I, path: &[u8]) -> OpenResult<I> {
         return Err(I::not_regular(path));
     }
     let file = io.open(path)?;
-    let (metadata, regular) = io.stat(&file)?;
-    if !regular {
-        return Err(I::not_regular(path));
-    }
-    Ok((file, metadata))
+    let error = match io.stat(&file) {
+        Ok((metadata, true)) => return Ok((file, metadata)),
+        Ok((_, false)) => I::not_regular(path),
+        Err(error) => error,
+    };
+    io.close(file);
+    Err(error)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>

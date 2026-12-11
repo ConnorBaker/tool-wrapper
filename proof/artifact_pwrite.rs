@@ -1,52 +1,60 @@
 //! Project the signed raw positioned write into the exact writer's effects.
 
-use super::{Call, Error, Write, Writer, all, written};
+use super::{Call, Error, Write, Writer, all, fill, written};
+use crate::staged::{OpenFile, same_descriptor};
 use crate::transfers::{READ_LIMIT, Raw, narrow, unsigned};
 use vstd::prelude::*;
 
 verus! {
 
-type RawCall = Raw<Seq<u8>>;
+pub(crate) type RawCall = Raw<Seq<u8>>;
 
 spec fn call(c:RawCall) -> Call {
     c.receipt(Write { bytes:c.buf, attempted:c.count }, |errno| Error::Os(errno))
 }
 
-trait Kernel {
-    spec fn fd(&self) -> i32;
-    spec fn image(&self) -> Seq<u8>;
+pub(crate) trait Kernel: OpenFile {
     spec fn buffered(&self) -> bool;
     spec fn calls(&self) -> Seq<RawCall>;
     spec fn errno_reads(&self) -> nat;
 
-    fn descriptor(&self) -> (fd:i32) ensures fd == self.fd();
+    fn descriptor(&self) -> (fd:i32) ensures fd as int == self.slot();
 
     fn pwrite64(&mut self, fd:i32, buf:&[u8], count:usize, offset:i64) -> (raw:i64)
-        requires fd == old(self).fd(), count <= buf.len(), unsigned(offset) + buf.len() <= old(self).image().len(),
-        ensures final(self).fd() == old(self).fd(), final(self).buffered() == old(self).buffered(),
+        requires fd as int == old(self).slot(), count <= buf.len(), unsigned(offset) <= old(self).bytes().len(),
+            !old(self).buffered() ==> unsigned(offset) + buf.len() <= old(self).bytes().len(),
+        ensures same_descriptor(old(self), final(self)), final(self).buffered() == old(self).buffered(),
             final(self).calls() == old(self).calls().push(RawCall { fd, offset, count, buf:buf@,
                 raw, errno:final(self).calls().last().errno }),
             final(self).errno_reads() == old(self).errno_reads(),
             if raw == -1 {
                 let errno = final(self).calls().last().errno;
-                written(old(self).image(),final(self).image(),unsigned(offset),buf@,0,
+                written(old(self).bytes(),final(self).bytes(),unsigned(offset),buf@,0,
                     if old(self).buffered() || errno == super::libc::EINTR || offset < 0 { 0 } else { count as nat })
             } else {
                 0 <= raw <= count && offset >= 0 &&
-                    written(old(self).image(),final(self).image(),unsigned(offset),buf@,raw as int,0)
+                    written(old(self).bytes(),final(self).bytes(),unsigned(offset),buf@,raw as int,0)
             };
 
     fn last_os_error(&mut self) -> (errno:i32)
         requires old(self).calls().len() > 0, old(self).calls().last().raw == -1,
-        ensures final(self).fd() == old(self).fd(), final(self).image() == old(self).image(),
+        ensures same_descriptor(old(self), final(self)), final(self).bytes() == old(self).bytes(),
             final(self).buffered() == old(self).buffered(), final(self).calls() == old(self).calls(),
             errno == old(self).calls().last().errno, final(self).errno_reads() == old(self).errno_reads()+1;
 }
 
-struct Scoped<K:Kernel>(K);
+pub(crate) struct Scoped<K:Kernel>(pub(crate) K);
+
+impl<K: Kernel> OpenFile for Scoped<K> {
+    closed spec fn slot(&self) -> u32 { self.0.slot() }
+    closed spec fn description(&self) -> int { self.0.description() }
+    closed spec fn bytes(&self) -> Seq<u8> { self.0.bytes() }
+    closed spec fn offset(&self) -> int { self.0.offset() }
+    closed spec fn close_on_exec(&self) -> bool { self.0.close_on_exec() }
+    fn raw_slot(&self) -> u32 { self.0.raw_slot() }
+}
 
 impl<K:Kernel> Writer for Scoped<K> {
-    closed spec fn image(&self) -> Seq<u8> { self.0.image() }
     closed spec fn calls(&self) -> Seq<Call> { self.0.calls().map_values(|c:RawCall| call(c)) }
     closed spec fn buffered(&self) -> bool { self.0.buffered() }
 
@@ -68,8 +76,8 @@ impl<K:Kernel> Writer for Scoped<K> {
             assert(call(last) == Call {at:off, buf:Write {bytes:buf@, attempted:count}, reply:result});
             assert(self.calls() =~= before.calls().map_values(|c:RawCall| call(c)).push(call(last)));
             if last.raw == -1 && signed < 0 {
-                assert forall|i:int| 0 <= i < before.image().len()
-                    implies #[trigger] self.0.image()[i] == before.image()[i] by {}
+                assert forall|i:int| 0 <= i < before.bytes().len()
+                    implies #[trigger] self.0.bytes()[i] == before.bytes()[i] by {}
             }
         }
         result
@@ -77,13 +85,29 @@ impl<K:Kernel> Writer for Scoped<K> {
 }
 
 fn write_file<K:Kernel>(k:K, bytes:&[u8], offset:u64) -> (r: (Result<(),Error>, Scoped<K>))
-    requires offset + bytes.len() <= u64::MAX, offset + bytes.len() <= k.image().len(),
+    requires offset + bytes.len() <= u64::MAX, offset + bytes.len() <= k.bytes().len(),
     ensures super::completed(&Scoped(k),&r.1,offset,bytes@,r.0),
-        crate::file_bytes::positioned_write(k.image(),offset,bytes@,r.1.0.image(),k.buffered(),r.0),
+        crate::file_bytes::positioned_write(k.bytes(),offset,bytes@,r.1.0.bytes(),k.buffered(),r.0),
 {
     let mut writer = Scoped(k);
     let result = all(&mut writer,bytes,offset);
     (result,writer)
+}
+
+
+pub(crate) closed spec fn filling<K:Kernel>(before:&Scoped<K>, after:&Scoped<K>, bytes:Seq<u8>, r:Result<(),Error>) -> bool {
+    super::completed(before,after,0,bytes,r)
+}
+
+pub(crate) fn fill_file<K:Kernel>(file:&mut Scoped<K>, bytes:&[u8], start:u64) -> (r:Result<(),Error>)
+    requires old(file).bytes().len() == 0, old(file).0.buffered(), start == 0,
+    ensures same_descriptor(old(file), final(file)), final(file).0.buffered(),
+        filling(old(file),final(file),bytes@,r),
+        r is Ok ==> final(file).bytes() == bytes@,
+        r is Err ==> final(file).bytes().len() <= bytes.len() &&
+            final(file).bytes() == bytes@.take(final(file).bytes().len() as int),
+{
+    fill(file,bytes)
 }
 
 }

@@ -31,6 +31,13 @@ proof_trait! {
     }
 }
 
+verus! {
+    pub(crate) open spec fn same_descriptor<F: OpenFile + ?Sized>(before: &F, after: &F) -> bool {
+        &&& after.slot() == before.slot() && after.description() == before.description()
+        &&& after.offset() == before.offset() && after.close_on_exec() == before.close_on_exec()
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const PROC_SELF_FD: &[u8; 14] = b"/proc/self/fd/";
 
@@ -86,6 +93,7 @@ proof_trait! {
             spec fn creates(&self, name:N, result:Result<Self::File,Self::Error>) -> bool;
             spec fn writes(&self, prior:Self::File, bytes:Seq<u8>,
                 result:Result<Self::File,Self::Error>) -> bool;
+            spec fn releases(&self) -> Seq<(u32,int)>;
         }
         fn create(&self, name: N) -> (r: Result<Self::File, Self::Error>) {
             ensures self.creates(name,r), r matches Ok(file) ==> file.bytes().len() == 0 && file.offset() == 0
@@ -94,21 +102,27 @@ proof_trait! {
         fn write_at_zero(&self, file: &mut Self::File, contents: &[u8]) -> (r: Result<(), Self::Error>) {
             requires old(file).bytes().len() == 0,
             ensures self.writes(*old(file),contents@,match r {Ok(_) => Ok(*final(file)), Err(e) => Err(e)}),
-                r is Ok ==> final(file).bytes() == contents@
-                && final(file).description() == old(file).description() && final(file).slot() == old(file).slot()
-                && final(file).offset() == old(file).offset()
-                && final(file).close_on_exec() == old(file).close_on_exec(),
+                same_descriptor(old(file), final(file)), r is Ok ==> final(file).bytes() == contents@,
+        }
+        fn release(&mut self, file: Self::File) -> (r: ()) {
+            ensures final(self).releases() == old(self).releases().push((file.slot(), file.description())),
         }
     }
 }
 
 verus! {
-    pub(super) open spec fn store_error<N,D:Storage<N>>(storage:&D, name:N, bytes:Seq<u8>, error:D::Error) -> bool {
-        storage.creates(name,Err(error)) || exists|empty:D::File|
-            #[trigger] storage.creates(name,Ok(empty)) && (
+    pub(super) open spec fn released<F: OpenFile>(file: F) -> Seq<(u32,int)> {
+        seq![(file.slot(), file.description())]
+    }
+
+    pub(super) open spec fn store_error<N,D:Storage<N>>(
+        storage:&D, name:N, bytes:Seq<u8>, error:D::Error, releases:Seq<(u32,int)>,
+    ) -> bool {
+        (storage.creates(name,Err(error)) && releases.len() == 0) || exists|empty:D::File|
+            #[trigger] storage.creates(name,Ok(empty)) && releases == released(empty) && (
                 storage.writes(empty,bytes,Err(error)) || exists|filled:D::File|
                     #[trigger] storage.writes(empty,bytes,Ok(filled)) && filled.slot() < 3 &&
-                        storage.duplicates(filled,Err(error)))
+                        storage.duplicates(filled,Err(error)) && released(filled) == released(empty))
     }
 
     pub(super) open spec fn stored<F: OpenFile,E>(
@@ -128,37 +142,70 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures stored(old(files)@, final(files)@, contents@, r),
-        r matches Err(e) ==> store_error(storage,name,contents@,e),
+        old(storage).releases().is_prefix_of(final(storage).releases()),
+        r matches Err(e) ==> store_error(old(storage),name,contents@,e,
+            final(storage).releases().skip(old(storage).releases().len() as int)),
         r is Ok ==> exists|empty:D::File, filled:D::File|
-            #[trigger] storage.creates(name, Ok(empty)) &&
-            #[trigger] storage.writes(empty, contents@, Ok(filled)) && {
+            #[trigger] old(storage).creates(name, Ok(empty)) &&
+            #[trigger] old(storage).writes(empty, contents@, Ok(filled)) && {
                 let retained = *final(files)@.last();
-                if filled.slot() < 3 { storage.duplicates(filled, Ok(retained)) } else { retained == filled }
+                if filled.slot() < 3 {
+                    old(storage).duplicates(filled, Ok(retained)) &&
+                        final(storage).releases() == old(storage).releases() + released(filled)
+                } else { retained == filled && final(storage).releases() == old(storage).releases() }
             },
 ))]
 pub(super) fn store<N, D: Storage<N>>(
-    storage: &D,
+    storage: &mut D,
     files: &mut Vec<Arc<D::File>>,
     name: N,
     contents: &[u8],
 ) -> Result<Vec<u8>, D::Error> {
+    proof_decl! { let ghost prior = *storage; }
     let mut file = storage.create(name)?;
-    storage.write_at_zero(&mut file, contents)?;
-    let file = if file.raw_slot() < 3 {
-        storage.above_stdio(&file)?
+    proof_decl! { let ghost empty = file; }
+    if let Err(error) = storage.write_at_zero(&mut file, contents) {
+        proof_decl! { let ghost discarded = file; }
+        storage.release(file);
+        proof! {
+            let before = prior.releases();
+            assert(storage.releases().skip(before.len() as int) =~= released(discarded));
+        }
+        return Err(error);
+    }
+    proof_decl! { let ghost filled = file; }
+    let (retained, replaced) = if file.raw_slot() < 3 {
+        match storage.above_stdio(&file) {
+            Ok(retained) => (retained, Some(file)),
+            Err(error) => {
+                storage.release(file);
+                proof! {
+                    let before = prior.releases();
+                    assert(storage.releases().skip(before.len() as int) =~= released(filled));
+                }
+                return Err(error);
+            }
+        }
     } else {
-        file
+        (file, None)
     };
-    Ok(register(files, Arc::new(file)))
+    let path = register(files, Arc::new(retained));
+    if let Some(file) = replaced {
+        storage.release(file);
+        proof! { assert(storage.releases() =~= prior.releases() + released(filled)); }
+    }
+    Ok(path)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires encode.requires((words,)),
         forall|i: int| 0 <= i < words.len() ==> accepts.requires((&(#[trigger] words@[i]),)),
     ensures match r {
-        Ok(None) => final(files).0@ == old(files).0@ &&
+        Ok(None) => final(files).0@ == old(files).0@ && final(storage).releases() == old(storage).releases() &&
             exists|i: int| 0 <= i < words.len() && accepts.ensures((&(#[trigger] words@[i]),), false),
-        Err(_) => final(files).0@ == old(files).0@,
+        Err(e) => final(files).0@ == old(files).0@ && exists|bytes:Vec<u8>|
+            #[trigger] encode.ensures((words,), bytes) && store_error(old(storage),name,bytes@,e,
+                final(storage).releases().skip(old(storage).releases().len() as int)),
         Ok(Some(path)) => {
             &&& forall|i: int| 0 <= i < words.len() ==> accepts.ensures((&(#[trigger] words@[i]),), true)
             &&& exists|bytes: Vec<u8>| #[trigger] encode.ensures((words,), bytes) &&
@@ -167,7 +214,7 @@ pub(super) fn store<N, D: Storage<N>>(
     },
 ))]
 pub(super) fn encode_store<N, D: Storage<N>>(
-    storage: &D,
+    storage: &mut D,
     files: &mut Owners<Arc<D::File>>,
     name: N,
     words: &[Vec<u8>],
@@ -178,7 +225,7 @@ pub(super) fn encode_store<N, D: Storage<N>>(
         return Ok(None);
     }
     let bytes = encode(words);
-    let path = store(storage, &mut files.0, name, &bytes)?;
     proof! { assert(encode.ensures((words,), bytes)); }
+    let path = store(storage, &mut files.0, name, &bytes)?;
     Ok(Some(path))
 }
