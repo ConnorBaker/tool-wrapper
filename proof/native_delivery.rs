@@ -5,7 +5,7 @@ use crate::native_fcntl::Target;
 use crate::native_pipes::gnu_return;
 use crate::native_task::Current;
 pub(super) use crate::signals::Mask;
-use crate::supervision::{Delivery, SignalKind, WatchedSignals};
+use crate::supervision::{Delivery, SignalKind, Slot, WatchedSignals, current};
 use crate::wake::{self, Notice, Observation as ChildObservation, Schedule, Scheduled, Timeline};
 use vstd::prelude::*;
 
@@ -398,6 +398,12 @@ fn check_errno<I: Receiver>(io: &mut I, result: i32) -> Result<(), i32> {
     requires watched_set.members() == watched(), wake::offered(old(io).schedule()),
     ensures final(io).owner() == old(io).owner(), wake::same_configuration(old(io),final(io)),
         wake::prefix(old(io).chronology(),final(io).chronology()),
+        crate::supervision::outside_stop(old(io).chronology(),final(io).chronology()),
+        current(final(io).chronology(),old(io).chronology().len()-1,Slot::Stop),
+        !(r matches Ok(Notice::Signal(d)) && (d.kind is Stop || d.kind is Continue))
+            ==> current(final(io).chronology(),old(io).chronology().len()-1,Slot::Request),
+        old(io).chronology().len() < final(io).chronology().len(),
+        final(io).chronology()[old(io).chronology().len() as int] is Receive,
         ({
             let received = signal_calls(final(io).chronology());
             let observed = received.last()->Receive_0;

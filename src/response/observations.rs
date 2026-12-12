@@ -61,6 +61,14 @@ pub(super) open spec fn edited(log:History) -> bool {
     exists|i:int| 0 <= i < log.len() && replacement(#[trigger] log[i])
 }
 
+pub(super) proof fn edited_suffix(log:History,start:int)
+    requires 0 <= start <= log.len(), edited(log.skip(start)),
+    ensures edited(log),
+{
+    edited_join(log.take(start),log.skip(start));
+    assert(log.take(start)+log.skip(start) =~= log);
+}
+
 pub(super) proof fn edited_join(left:History,right:History)
     ensures edited(left+right) == (edited(left) || edited(right)),
 {
@@ -91,19 +99,13 @@ pub(super) open spec fn registrations(log: History) -> Registrations {
     log.filter(|r:Reply| r is Stage).map_values(|r:Reply| r->Stage_0).to_set()
 }
 
-pub(super) open spec fn reads(log:History) -> History {
-    log.filter(|r:Reply| r is Read)
-}
-
 pub(super) proof fn append(log:History,reply:Reply)
-    ensures reads(log.push(reply)) == if reply is Read { reads(log).push(reply) } else { reads(log) },
-    effects(log.push(reply)) == match reply.effect() {
+    ensures effects(log.push(reply)) == match reply.effect() {
         Some(e) => effects(log).push(e), None => effects(log),
     }, registrations(log.push(reply)) == match reply {
         Reply::Stage(r) => registrations(log).insert(r), _ => registrations(log),
     },
 {
-    log.lemma_filter_push(reply,|r:Reply| r is Read);
     log.lemma_filter_push(reply,|r:Reply| r.effect() is Some);
     assert(effects(log.push(reply)) =~= match reply.effect() {
         Some(e) => effects(log).push(e), None => effects(log),

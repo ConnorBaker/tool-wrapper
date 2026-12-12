@@ -30,30 +30,33 @@ verus! {
         after matches Some(tree) ==> reply is Err && tree.subset_of(before)
     }
 
+    pub(super) struct Sample<K,T> { pub before:K, pub after:K, pub target:T }
+
     // The most recent observation determines the authorized next step.
     // A later observation is reachable only through the preceding successes.
-    pub(super) enum Observation<E> {
+    // Keep the one descriptor sample when later work advances the phase.
+    pub(super) enum Observation<E,S> {
         Ready,
         Lock(Result<bool,E>),
-        Open(Result<FileIdentity,E>),
-        Path(Result<Option<FileIdentity>,E>, Option<Tree>),
-        Remove(FileIdentity, Result<(),E>, Tree, Option<Tree>),
+        Open(Result<FileIdentity,E>, S),
+        Path(Result<Option<FileIdentity>,E>, Option<Tree>, S),
+        Remove(FileIdentity, Result<(),E>, Tree, Option<Tree>, S),
     }
 
-    pub(super) enum LeasePhase<H,E> {
+    pub(super) enum LeasePhase<H,E,S> {
         Held,
         Reopened(H, Result<H,E>),
-        Cleaning(H, H, Observation<E>),
-        Finished(H, Result<(H, Observation<E>),E>),
+        Cleaning(H, H, Observation<E,S>),
+        Finished(H, Result<(H, Observation<E,S>),E>),
     }
 
-    pub(super) open spec fn outcome<E>(identity: FileIdentity, observed: Observation<E>, report: ScratchRelease<E>) -> bool {
+    pub(super) open spec fn outcome<E,S>(identity: FileIdentity, observed: Observation<E,S>, report: ScratchRelease<E>) -> bool {
         match observed {
-            Observation::Lock(Err(e)) | Observation::Open(Err(e)) | Observation::Path(Err(e),_) =>
+            Observation::Lock(Err(e)) | Observation::Open(Err(e),_) | Observation::Path(Err(e),_,_) =>
                 report == ScratchRelease::Unexamined(e),
             Observation::Lock(Ok(false)) => report == ScratchRelease::InUse,
-            Observation::Path(Ok(binding),_) => binding != Some(identity) && report == ScratchRelease::Detached,
-            Observation::Remove(target,reply,before,after) =>
+            Observation::Path(Ok(binding),_,_) => binding != Some(identity) && report == ScratchRelease::Detached,
+            Observation::Remove(target,reply,before,after,_) =>
                 target == identity && pruned(before,after,reply) && match reply {
                     Ok(()) => report == ScratchRelease::Removed,
                     Err(e) => report == ScratchRelease::RemovalFailed(e),
@@ -68,13 +71,16 @@ proof_trait! {
         spec {
             type Native: native_commit::Observations;
             spec fn native(&self) -> Self::Native;
+            type Target;
+            spec fn target(&self) -> Self::Target;
+            spec fn inspected(sample:Sample<Self::Native,Self::Target>, file:Self::Handle, reply:Result<FileIdentity,Self::Error>) -> bool;
             spec fn identity(lease: Self::Handle) -> FileIdentity;
             spec fn slot(lease: Self::Handle) -> u32;
             spec fn description(lease: Self::Handle) -> int;
             spec fn slots(&self) -> crate::inheritance::DescriptorTable;
             spec fn coordinate(&self) -> Seq<u8>;
             spec fn ready(&self) -> bool;
-            spec fn phase(&self) -> LeasePhase<Self::Handle,Self::Error>;
+            spec fn phase(&self) -> LeasePhase<Self::Handle,Self::Error,Sample<Self::Native,Self::Target>>;
             spec fn locked(&self, lease:Self::Handle) -> bool;
 
             open spec fn owns(&self, lease:Self::Handle) -> bool {
@@ -94,7 +100,7 @@ proof_trait! {
         fn independent(&mut self, lease: &Self::Handle) -> (r: Result<Self::Handle,Self::Error>) {
             requires old(self).ready(), old(self).phase() is Held, old(self).owns(*lease),
             ensures native_commit::retains(&old(self).native(),&final(self).native()),
-                final(self).coordinate() == old(self).coordinate(), final(self).ready(),
+                final(self).coordinate() == old(self).coordinate(), final(self).target()==old(self).target(), final(self).ready(),
                 final(self).owns(*lease), final(self).phase() == LeasePhase::Reopened(*lease,r),
                 match r {
                     Ok(file) => final(self).owns(file) && Self::slot(file) != Self::slot(*lease) &&
@@ -114,7 +120,7 @@ proof_trait! {
                     Err(_) => true,
                 },
             ensures native_commit::retains(&old(self).native(),&final(self).native()),
-                final(self).coordinate() == old(self).coordinate(),
+                final(self).coordinate() == old(self).coordinate(), final(self).target()==old(self).target(),
                 final(self).slots() == old(self).slots().remove(Self::slot(lease)), !final(self).owns(lease),
                 match old(self).phase()->Reopened_1 {
                     Ok(file) => final(self).cleaning(file) && !final(self).locked(file) &&
@@ -125,7 +131,7 @@ proof_trait! {
         fn try_lock(&mut self, file: &Self::Handle) -> (r: Result<bool,Self::Error>) {
             requires old(self).cleaning(*file), old(self).phase()->Cleaning_2 is Ready, !old(self).locked(*file),
             ensures native_commit::retains(&old(self).native(),&final(self).native()),
-                final(self).coordinate() == old(self).coordinate(), final(self).slots() == old(self).slots(),
+                final(self).coordinate() == old(self).coordinate(), final(self).target()==old(self).target(), final(self).slots() == old(self).slots(),
                 final(self).cleaning(*file), final(self).locked(*file) == (r == Ok(true)),
                 final(self).phase() == LeasePhase::Cleaning(old(self).phase()->Cleaning_0,*file,Observation::Lock(r)),
         }
@@ -134,25 +140,31 @@ proof_trait! {
             ensures native_commit::retains(&old(self).native(),&final(self).native()),
                 final(self).coordinate() == old(self).coordinate(), final(self).slots() == old(self).slots(),
                 final(self).cleaning(*file), final(self).locked(*file), r is Ok ==> r == Ok(Self::identity(*file)),
-                final(self).phase() == LeasePhase::Cleaning(old(self).phase()->Cleaning_0,*file,Observation::Open(r)),
+                {
+                    let sample=Sample{before:old(self).native(),after:final(self).native(),target:old(self).target()};
+                    Self::inspected(sample,*file,r) &&
+                    final(self).phase()==LeasePhase::Cleaning(old(self).phase()->Cleaning_0,*file,Observation::Open(r,sample))
+                },
         }
         fn path_identity(&mut self, file: &Self::Handle) -> (r: Result<Option<FileIdentity>,Self::Error>) {
             requires old(self).cleaning(*file), old(self).locked(*file),
-                old(self).phase()->Cleaning_2 == Observation::Open(Ok(Self::identity(*file))),
+                old(self).phase()->Cleaning_2 matches Observation::Open(Ok(id),_) && id==Self::identity(*file),
             ensures native_commit::retains(&old(self).native(),&final(self).native()),
                 final(self).coordinate() == old(self).coordinate(), final(self).slots() == old(self).slots(),
                 final(self).cleaning(*file), final(self).locked(*file),
-                final(self).phase() matches LeasePhase::Cleaning(owner,reopened,Observation::Path(answer,tree)) &&
+                final(self).phase() matches LeasePhase::Cleaning(owner,reopened,Observation::Path(answer,tree,sample)) &&
+                    sample == old(self).phase()->Cleaning_2->Open_1 &&
                     owner == old(self).phase()->Cleaning_0 && reopened == *file && answer == r &&
                     (r == Ok(Some(Self::identity(*file))) ==> tree is Some),
         }
         fn remove(self, file: &Self::Handle) -> (r: (Self,Result<(),Self::Error>)) {
             requires self.cleaning(*file), self.locked(*file),
-                self.phase()->Cleaning_2 matches Observation::Path(Ok(Some(id)),Some(_)) && id == Self::identity(*file),
+                self.phase()->Cleaning_2 matches Observation::Path(Ok(Some(id)),Some(_),_) && id == Self::identity(*file),
             ensures native_commit::retains(&self.native(),&r.0.native()),
                 r.0.coordinate() == self.coordinate(), r.0.slots() == self.slots(),
                 r.0.cleaning(*file), r.0.locked(*file),
-                r.0.phase() matches LeasePhase::Cleaning(owner,reopened,Observation::Remove(id,reply,before,after)) &&
+                r.0.phase() matches LeasePhase::Cleaning(owner,reopened,Observation::Remove(id,reply,before,after,sample)) &&
+                    sample == self.phase()->Cleaning_2->Path_2 &&
                     owner == self.phase()->Cleaning_0 && reopened == *file && id == Self::identity(*file) &&
                     reply == r.1 && before == self.phase()->Cleaning_2->Path_1->Some_0 && pruned(before,after,reply),
         }
@@ -172,8 +184,21 @@ verus! {
         slots.contains_key(slot) && slots[slot].description == description
     }
 
+    pub(super) open spec fn sampled<R:Release>(
+        start:R::Native,end:R::Native,target:R::Target,file:R::Handle,observed:Observation<R::Error,Sample<R::Native,R::Target>>,
+    )->bool {
+        let sample=match observed {
+            Observation::Open(r,s) => Some((s,r)),
+            Observation::Path(_,_,s) | Observation::Remove(_,_,_,_,s) => Some((s,Ok(R::identity(file)))),
+            _ => None,
+        };
+        sample matches Some((s,reply)) ==> s.target==target && R::inspected(s,file,reply) &&
+            native_commit::retains(&start,&s.before) && native_commit::retains(&s.after,&end)
+    }
+
     pub(super) open spec fn finished<R:Release>(
-        slots:crate::inheritance::DescriptorTable, phase:LeasePhase<R::Handle,R::Error>,
+        start:R::Native,end:R::Native,target:R::Target,slots:crate::inheritance::DescriptorTable,
+        phase:LeasePhase<R::Handle,R::Error,Sample<R::Native,R::Target>>,
         lease:R::Handle, report:ScratchRelease<R::Error>,
     ) -> bool {
         &&& !owns_lease(slots,R::slot(lease),R::description(lease))
@@ -181,13 +206,14 @@ verus! {
             LeasePhase::Finished(owner,Err(e)) => owner == lease && report == ScratchRelease::Unexamined(e),
             LeasePhase::Finished(owner,Ok((file,observed))) => owner == lease &&
                 !owns_lease(slots,R::slot(file),R::description(file)) && R::description(file) != R::description(lease) &&
-                R::identity(file) == R::identity(lease) && outcome(R::identity(file),observed,report),
+                R::identity(file) == R::identity(lease) &&
+                sampled::<R>(start,end,target,file,observed) && outcome(R::identity(file),observed,report),
             _ => false,
         }
     }
 
-    pub(super) open spec fn consumed<R:Release>(state:R, lease:R::Handle, report:ScratchRelease<R::Error>) -> bool {
-        finished::<R>(state.slots(),state.phase(),lease,report)
+    pub(super) open spec fn consumed<R:Release>(start:R,state:R, lease:R::Handle, report:ScratchRelease<R::Error>) -> bool {
+        finished::<R>(start.native(),state.native(),start.target(),state.slots(),state.phase(),lease,report)
     }
 }
 
@@ -196,6 +222,7 @@ verus! {
     ensures native_commit::retains(&io.native(),&r.0.native()),
         r.0.coordinate() == io.coordinate(), r.0.slots() == io.slots(),
         r.0.cleaning(*file), r.0.phase()->Cleaning_0 == io.phase()->Cleaning_0,
+        sampled::<R>(io.native(),r.0.native(),io.target(),*file,r.0.phase()->Cleaning_2),
         outcome(R::identity(*file),r.0.phase()->Cleaning_2,r.1),
 ))]
 fn cleanup<R: Release>(mut io: R, file: &R::Handle) -> (R, ScratchRelease<R::Error>) {
@@ -234,7 +261,7 @@ fn cleanup<R: Release>(mut io: R, file: &R::Handle) -> (R, ScratchRelease<R::Err
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires io.ready(), io.phase() is Held, io.owns(lease),
     ensures native_commit::retains(&io.native(),&r.0.native()),
-        r.0.coordinate() == io.coordinate(), consumed(r.0,lease,r.1),
+        r.0.coordinate() == io.coordinate(), consumed(io,r.0,lease,r.1),
         r.0.slots() == io.slots().remove(R::slot(lease)),
 ))]
 fn release<R: Release>(mut io: R, lease: R::Handle) -> (R, ScratchRelease<R::Error>) {
@@ -261,7 +288,7 @@ fn release<R: Release>(mut io: R, lease: R::Handle) -> (R, ScratchRelease<R::Err
     requires *old(slot) matches Some(lease) ==> io.ready() && io.phase() is Held && io.owns(lease),
     ensures *final(slot) is None, native_commit::retains(&io.native(),&r.0.native()),
         r.0.coordinate() == io.coordinate(), match *old(slot) {
-        Some(lease) => r.1 matches Some(report) && consumed(r.0,lease,report) &&
+        Some(lease) => r.1 matches Some(report) && consumed(io,r.0,lease,report) &&
             r.0.slots() == io.slots().remove(R::slot(lease)),
         None => r.1 is None && r.0 == io,
     },

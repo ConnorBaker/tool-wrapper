@@ -319,21 +319,38 @@ verus! {
         include!(concat!(env!("RUST_SCRATCH"),"/flock.rs"))
     }
 
-    fn descriptor_status<K:ReleaseKernel>(kernel:&mut K,target:Target,file:&Owner)->(r:Result<Stat,i32>)
-        requires live(descriptor_view(old(kernel)),*file), file.slot()<=i32::MAX,
-        ensures status::preserved(old(kernel),final(kernel)),
-            exists|receipt:native_fd_status::Receipt|
-                #[trigger] native_fd_status::recorded(old(kernel),final(kernel),receipt) &&
-                native_fd_status::observed(target,old(kernel).linked(),file.slot() as i32,receipt,r),
-            r matches Ok(info) ==> (info.dev,info.ino)==K::inode(file.description()),
+    // Both admission and release use the live file description at these
+    // cuts. The raw operations are the two exact deltas of the same actor.
+    spec fn descriptor_sample<K:native_fd_status::Kernel>(
+        before:&K,after:&K,target:Target,file:Owner,r:Result<Stat,i32>,
+    )->bool {
+        &&& live(descriptor_view(before),file) && status::unchanged(before,after)
+        &&& r matches Ok(info) ==> (info.dev,info.ino)==K::inode(file.description())
+        &&& exists|receipt:native_fd_status::Receipt|
+            #[trigger] native_fd_status::recorded(before,after,receipt) &&
+            native_fd_status::observed(target,before.linked(),file.slot() as i32,receipt,r)
+    }
+
+    fn descriptor_status<K:native_fd_status::Kernel>(kernel:&mut K,target:Target,file:&Owner)->(r:Result<Stat,i32>)
+        requires live(descriptor_view(old(kernel)),*file),
+        ensures descriptor_sample(old(kernel),final(kernel),target,*file,r),
     {
         let (answer,_receipt)=native_fd_status::fstat(kernel,target,file.raw());
         answer
     }
 
+    type Sample<K>=crate::cleanup::Sample<K,Target>;
+    type Phase<K>=LeasePhase<Owner,i32,Sample<K>>;
+
+    spec fn inspected<K:native_fd_status::Kernel>(before:&K,after:&K,target:Target,file:Owner,r:Result<FileIdentity,i32>)->bool {
+        exists|raw:Result<Stat,i32>| #[trigger] descriptor_sample(before,after,target,file,raw) &&
+            r==match raw { Ok(info)=>Ok((info.dev,info.ino)),Err(e)=>Err(e) }
+    }
+
     fn descriptor_identity<K:ReleaseKernel>(kernel:&mut K,target:Target,file:&Owner)->(r:Result<FileIdentity,i32>)
         requires live(descriptor_view(old(kernel)),*file), file.slot()<=i32::MAX,
         ensures status::preserved(old(kernel),final(kernel)),
+            inspected(old(kernel),final(kernel),target,*file,r),
             r matches Ok(id) ==> id==K::inode(file.description()),
     {
         include!(concat!(env!("RUST_SCRATCH"),"/release_fstat.rs"))
@@ -360,13 +377,18 @@ verus! {
         kernel:K,
         path:&'a [u8],
         target:Target,
-        stage:Ghost<LeasePhase<Owner,i32>>,
+        stage:Ghost<Phase<K>>,
     }
 
     impl<K:ReleaseKernel> Release for ScratchLease<'_,K> {
         type Error=i32;
         type Handle=Owner;
         type Native=K;
+        type Target=Target;
+        closed spec fn target(&self)->Target {self.target}
+        closed spec fn inspected(s:Sample<K>,file:Owner,r:Result<FileIdentity,i32>)->bool {
+            inspected(&s.before,&s.after,s.target,file,r)
+        }
         closed spec fn native(&self)->K {self.kernel}
 
         closed spec fn identity(file:Owner)->FileIdentity {K::inode(file.description())}
@@ -381,12 +403,12 @@ verus! {
                     _=>true,
                 } &&
                 match self.stage@ {
-                    LeasePhase::Cleaning(_,file,Observation::Path(Ok(Some(id)),Some(tree))) if id==K::inode(file.description()) =>
+                    LeasePhase::Cleaning(_,file,Observation::Path(Ok(Some(id)),Some(tree),_)) if id==K::inode(file.description()) =>
                         named_admitted(&self.kernel,self.path@) && named_tree(&self.kernel)==Some(tree),
                     _=>true,
                 }
         }
-        closed spec fn phase(&self)->LeasePhase<Owner,i32> {self.stage@}
+        closed spec fn phase(&self)->Phase<K> {self.stage@}
         closed spec fn locked(&self,file:Owner)->bool {
             self.stage@ matches LeasePhase::Cleaning(_,f,observation) && f==file &&
                 !(observation is Ready || observation is Lock && observation!=Observation::Lock(Ok(true)))
@@ -418,7 +440,10 @@ verus! {
         fn opened_identity(&mut self,file:&Owner)->(r:Result<FileIdentity,i32>) {
             proof { assert(old(self).cleaning(*file)); }
             let r=descriptor_identity(&mut self.kernel,self.target,file);
-            proof {self.stage=Ghost(LeasePhase::Cleaning(old(self).stage@->Cleaning_0,*file,Observation::Open(r)));}
+            proof {
+                let sample=Sample{before:old(self).kernel,after:self.kernel,target:self.target};
+                self.stage=Ghost(LeasePhase::Cleaning(old(self).stage@->Cleaning_0,*file,Observation::Open(r,sample)));
+            }
             r
         }
         fn path_identity(&mut self,file:&Owner)->(r:Result<Option<FileIdentity>,i32>) {
@@ -435,7 +460,7 @@ verus! {
                     traversal::same_named_scope(&self.kernel,&self.kernel,self.path@);
                 }
                 self.stage=Ghost(LeasePhase::Cleaning(old(self).stage@->Cleaning_0,*file,
-                    Observation::Path(r,named_tree(&self.kernel))));
+                    Observation::Path(r,named_tree(&self.kernel),old(self).stage@->Cleaning_2->Open_1)));
             }
             r
         }
@@ -447,7 +472,7 @@ verus! {
             proof {traversal::same_named_scope(&self.kernel,&kernel,path@);}
             let (kernel,reply)=include!(concat!(env!("RUST_SCRATCH"),"/release_remove.rs"));
             let ghost after=named_tree(&kernel);
-            let stage=Ghost(LeasePhase::Cleaning(stage@->Cleaning_0,*file,Observation::Remove(K::inode(file.description()),reply,before,after)));
+            let stage=Ghost(LeasePhase::Cleaning(stage@->Cleaning_0,*file,Observation::Remove(K::inode(file.description()),reply,before,after,stage@->Cleaning_2->Path_2)));
             (ScratchLease{kernel,path,target,stage},reply)
         }
         fn retire(&mut self,file:Owner) {

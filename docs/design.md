@@ -27,12 +27,18 @@ splice applied to the result of the first, with positions taken in the
 original input. This equation lets callers reason about the result without
 knowing which bytes the builder has buffered. [Byte-edit law](../src/byte_edits.rs) · [Elliott, *Denotational design with type class morphisms*](https://conal.net/papers/type-class-morphisms/)
 
+The previous end is zero before the first edit. A converted range
+`start..end` selects a splice exactly when
+`previous_end <= start <= end <= original_length`. Otherwise it selects a
+panic and leaves the entire builder unchanged. A caller that catches the
+panic can still finish the preceding edits. [Byte-edit decision](../src/byte_edits.rs)
+
 ### Domain laws
 
 | Domain | Observable meaning | Refinement boundary |
 | --- | --- | --- |
 | Invocation and supervision | The command denotes a program, an ordered sequence of argument bytes including argv[0], and inherited resources. A supervised run has a child or launch outcome and a parent signal-state outcome. A returning supervision result is the owned child's exact terminal wait word or the first fatal supervision error. If the child becomes waitable and the environment services the wrapper's enabled calls, supervision reaches one of those outcomes. Only a reaped exit zero with successful restoration authorizes completion. A CLI chooses how to project a run to a diagnostic, signal or exit byte. | [Command](../src/process/command_words.rs), [launch](../src/process/launch.rs), [completion](../src/process/completion.rs), [CLI entry](../src/process/entry.rs). Linux supplies fork, exec, waits and signal delivery. |
-| Response files and argument transforms | A list requests each field lazily, opens its decoded filename, and traverses the child before requesting the next field. Read attempts carry their occurrence address and resolved path. A break, error or unchanged result drops the walker's accumulated files after the editor destructor returns. Each last strong occurrence causes one close attempt, in vector order. A temporary input descriptor occupies a free slot. Every previously staged file keeps its slot, open file and flags during the read. The temporary slot is released before returning, including on failure. A visitor can consume a prefix of the resulting reads and words. Rewriting changes the requested original spans and retains owners of the staged inputs named by the resulting argv. Quoting has a round trip on its supported language. Joining two encoded path maps gives the later map priority wherever it matches. | [Traversal](../src/response/replay.rs), [GNU correspondence](../proof/gnu_expansion.rs), [byte edits](../src/byte_edits.rs), [path mapping](../src/path_prefix_map/remap.rs). Custom grammars and the identity and contents of files opened by the vendor must agree with the consumer. |
+| Response files and argument transforms | A list requests each field lazily, opens its decoded filename, and traverses the child before requesting the next field. Read attempts carry their occurrence address and resolved path. Each word starts with an empty staging collection. A replacement transfers its remaining owners to the walker before validation. No replacement, a break or an error releases that collection before the next operation or destruction of the editor. Handles removed by the editor belong to the caller. A break, error or unchanged result drops the walker's accumulated files after the editor destructor returns. Each last strong occurrence causes one close attempt, in vector order. A temporary input descriptor occupies a free slot. Every previously staged file keeps its slot, open file and flags during the read. The temporary slot is released before returning, including on failure. A visit observes words without replacing them or requesting a stage. Only the two until variants can ask to stop. A stopped visit reports the break. A stopped rewrite and an unchanged rewrite both report no replacement, with different observable prefixes. Rewriting changes the requested original spans and retains owners of the staged inputs named by the resulting argv. Quoting has a round trip on its supported language. Joining two encoded path maps gives the later map priority wherever it matches. | [Traversal](../src/response/replay.rs), [GNU correspondence](../proof/gnu_expansion.rs), [byte edits](../src/byte_edits.rs), [path mapping](../src/path_prefix_map/remap.rs). Custom grammars and the identity and contents of files opened by the vendor must agree with the consumer. |
 | File descriptors, leases and scratch | An argument naming a staged descriptor designates the same open file across launch. Flag changes preserve the other slots and the open files they designate. Cleanup is authorized by ownership of the lock and identity of the directory. | [Staging](../src/files/staged.rs), [descriptor inheritance](../src/files/inheritance.rs), [scratch cleanup](../src/scratch/cleanup.rs). Linux supplies descriptor lifetime, lock exclusion and namespace observations. |
 | Artifact editing and archives | The input is a byte image. Each visit calls the supplied editor once on the original payload and passes its resulting state to the next visit. Declining a change suppresses the write. Successful writes preserve bytes outside their selected extents. A failed write can have modified part of the attempted range. A normalized regular or thin archive reparses with no pending metadata edits. A thin-member visit identifies original name bytes at a file offset. | [ELF editing](../src/artifact/sections.rs), [archive normalization](../src/artifact/metadata.rs), [thin archives](../src/archive/thin.rs). Positioned I/O, a stable file and the pinned reader's interpretation delimit the guarantees. |
 | Store references | The detection predicate asks whether the original bytes contain a 32-byte base32 window. Blanking denotes the greedy fixed-width replacement in those original bytes and leaves no candidate. The caller decides where a potential reference is incidental. | [Window predicate](../src/nix_store/scan.rs), [rendered value](../src/nix_store/blank.rs). A file-backed scan requests consecutive blocks from the recorded image on the borrowed descriptor. A complete block may span several positioned calls. A short positive call advances its destination and offset, and an interrupted call retries the same request. EOF or a terminal error stops the current block. A completed match ends the scan before any later block is requested. [Positioned scan](../proof/store_scan.rs). |
@@ -64,7 +70,8 @@ and signal mask agree with those at the shim's entry. Each standard slot
 whose flag query succeeded carries its original open description. Each
 terminal query error leaves that slot absent, even if the error concerned
 a live descriptor. A successful SIGPIPE query preserves the original
-disposition. A failed query selects the default. Interruptions retry.
+disposition. A failed query selects the default. Capture retries interrupted
+queries.
 
 Consequently successful queries and EBADF for missing slots preserve
 the inherited standard streams and ignored or default SIGPIPE setting.
@@ -88,11 +95,17 @@ on any lookup is the startup error and prevents exec. This law assumes the
 entry is stable during resolution. Each returning successful lookup supplies
 the prefix that fit in its buffer.
 
-When all three inherited stream queries succeed, the caller hook has no
-descriptor flags to change. After thread setup, if no runtime check,
-SIGPIPE assignment or executable path lookup fails before dispatch, the
-shim must issue exactly one vendor request. The reply determines whether
-the vendor takes over or the shim reports the launch error.
+After a successful SIGPIPE reset, the caller hook requests
+`F_SETFD(FD_CLOEXEC)` once for each stream whose terminal flag query
+failed, in slot order. Zero marks a live descriptor. `EBADF` confirms the
+slot is already absent. Any other error, including `EINTR`, ends setup at
+that slot. Once every slot is ready, the hook restores ignored SIGPIPE
+if caller capture observed that disposition.
+
+After thread setup, when runtime checks, path lookup, signal assignments
+and these descriptor requests have no terminal failure, the shim must
+issue exactly one vendor request. A failed setup keeps its first errno
+even if reporting changes errno.
 
 The first failing stage determines the outcome. A fatal Rust initialization
 prevents lookup and dispatch. A failed lookup leaves no overlay attempt and
@@ -456,6 +469,10 @@ receives every resolvable path in order up to the first unusable name.
 That name ends delivery with `InvalidData` even if earlier calls took effect.
 A path borrows the selected bytes of the live header or GNU name table.
 Two equal names at different table offsets remain distinct slices.
+Within one visit a table reference at offset `k` starts `k` bytes from the
+destination of the corresponding table read. The wrapper keeps that exact
+buffer through dispatch. This gives no right to reuse a pointer after the
+borrow ends.
 A visit with no selected members needs no parser and succeeds after the scan.
 [Thin path law](../src/archive/thin.rs)
 
@@ -877,8 +894,10 @@ forwarding target. Lease installation must succeed before the hook is armed
 with the original signal state and parent identity. A successful spawn
 introduces a session owning the handle. The admission consists of that
 handle's PID, the requested process-group configuration, the blocked mask,
-and which output pipes the parent holds. The parent closes any stdin pipe
-after spawn.
+the output pipes the parent holds and the end of this run's signal setup
+history. That position excludes old stop and signal observations even
+when their numeric values recur. The parent closes any stdin pipe after
+spawn.
 An output pipe admits cleanup with the pipe diagnostic. With neither output
 pipe, the same child and group enter supervision. Actual membership when a
 signal is sent depends on Linux and any intervening caller or vendor changes.
@@ -901,6 +920,13 @@ Rust's `ExitStatus` is available when a caller needs its platform API.
 
 ### Deriving a normalizer
 
+A file scan starts at byte zero of the current artifact, including after
+a failed edit. It preserves the resulting image and rewrite records. Its
+blocks extend the descriptor's existing read history. Only the block
+schedule starts afresh. A failed block retains any short transfers and
+ends the scan with their terminal cause. No match is reported from an
+incomplete block. [Positioned scan](../proof/store_scan.rs)
+
 The store-reference scanner supplies a predicate on bytes. A normalizer
 must preserve length, remove every candidate, leave an already-normal
 input byte-for-byte intact, and report exactly whether it changed the input.
@@ -915,6 +941,12 @@ the candidate predicate is false. On the second call the return value must
 therefore be false and the bytes must be identical. Choosing a replacement
 from inside the alphabet breaks this argument even if the renderer and the
 implementation both change together. [Scanner predicate](../src/nix_store/scan.rs) · [Normalizer](../src/nix_store/blank.rs) · [Client laws](../proof/lib.rs)
+
+For a known hash the same rule selects only windows equal to that hash.
+Both constructors establish that all its bytes are Nix base32 digits.
+An edit removes every occurrence of the selected hash and reports whether
+the bytes changed. Repeating the same edit preserves all bytes and returns
+false. Other candidates can remain. [Known hash](../proof/public_values.rs)
 
 ## Dependency evaluation
 

@@ -65,7 +65,7 @@ runCommand "native-response-walker-branches" { } ''
   49c1b4043bc5ffe8cc9540abce2be453c4c643f8abf05847b5155204a35d7ff4  group
   87fe9374d548fa4ccf5cd9d9c058f16a6e075024b4e66f806604db9745151cbb  validate
   af14897d3c98ac3078c885ca6be27379cfdc79d4335374ac41b668140d01b90a  frame_error
-  1fe8bd7f882a68049238658763961eb9b335a1617ad950656eba235b6e9ac30c  apply
+  54721ed0d021b6f149adb7e3aa340a676b7f414f75675dd11b63c1837bb906c8  apply
   365569f35c13f964e64b1d8e16db1ff553026e542f749d4e8b9c16f429ff79c3  next_file
   b6cdf59ec79fccb778ba11466e3339258946e10543c7248fa690103209df2392  encode_file
   34ccbbee389a47701293556c3b26ca497d4ae313ead81f0ad5730fb0ff85a27b  reject
@@ -109,10 +109,19 @@ runCommand "native-response-walker-branches" { } ''
       -e 's/None => error/None => (None,error)/'
     echo '}'
   } > "$out/frame_error.rs"
-  # The editor is used only at the measured word callback. Include its
-  # actual borrow in the projection that records that invocation.
-  test "$(sed -n '/^impl.*replay::\(Traversal\|Session\)/,/^}/p' "$local" | grep -w edit)" = "$(sed -n '7p' apply)"
-  sed -n '7p' apply | sed 's/\&mut self.files/files/;s/self.edit/calls.edit/' > "$out/apply.rs"
+  # Each word calls exactly this editor on a fresh scope. The native
+  # adapter observes its return before projecting drop(staged).
+  test "$(sed -n '/^impl.*replay::\(Traversal\|Session\)/,/^}/p' "$local" | grep -w edit)" = "$(sed -n '8p' apply)"
+  test "$(sed -n '10,11p' apply)" = '        drop(staged);
+          result'
+  test "$(sed -n '17p' ${../src/files/staged.rs})" = '        Self(Vec::new())'
+  {
+    echo '{'
+    sed -n '7,9p' apply | sed -e 's/InputFiles::default()/Owners(Vec::new())/' \
+      -e 's/(self.edit)/calls.edit.invoke/' -e 's/\&mut self.files/files/'
+    echo '        (result,staged)'
+    echo '}'
+  } > "$out/apply.rs"
   {
     echo '{'
     sed -n '9,11p' next_file | sed -e '/self.syntax/d' \
@@ -211,6 +220,14 @@ runCommand "native-response-walker-branches" { } ''
   sed -n '7s/walk(args, syntax, limits, \(false\), .*/walk(args, walker, frame, depth, bytes, \1, actual)) /p' visit > "$out/visit.rs"
   sed -n '7p' rewrite | sed 's/walk(args, syntax, limits, \(true\), edit)/walk(args, walker, frame, depth, bytes, \1, actual)/' > "$out/rewrite.rs"
 
+  # The visitor contributes neither a replacement nor a new owner.
+  # Project the exact core combinator used by the closure in visit_until.
+  control=${rustPlatform.rustLibSrc}/core/src/ops/control_flow.rs
+  test "$(sed -n '392p' "$control")" = '    pub const fn map_continue<T, F>(self, f: F) -> ControlFlow<B, T>'
+  sed -n '395,400p' "$control" | sed 's/match self/match flow/' > "$out/map_continue.rs"
+  test "$(sed -n '8p' visit)" = '        Ok(visit(word).map_continue(|()| None))'
+  sed -n '8s/^ *Ok(visit(word).map_continue(|()| \(.*\)))$/\1/p' visit > "$out/no_edit.rs"
+  sed -n '8s/^ *Ok(\(visit(word)\).map_continue.*$/\1/p' visit > "$out/visit_call.rs"
   # The generic walker executes the lifted callback through the same
   # FnMut contract as the early-stop API. Check each adapter body and
   # retain the outer argument/effect projection from the live methods.

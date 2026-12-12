@@ -478,7 +478,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         projected
     }
 
-    fn read_into(&mut self, into: &mut [u8], offset: u64) -> (r: Result<(),Error>)
+    pub(crate) fn read_into(&mut self, into: &mut [u8], offset: u64) -> (r: Result<(),Error>)
         requires offset + old(into).len() <= old(self).kernel.bytes().len(),
             offset + old(into).len() <= u64::MAX,
         ensures final(self).ready() == old(self).ready(), final(self).operations == old(self).operations,
@@ -487,6 +487,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
             same_descriptor(&old(self).kernel,&final(self).kernel),
             final(self).kernel.buffered() == old(self).kernel.buffered(),
             final(into).len() == old(into).len(), final(self).allocator == old(self).allocator,
+            old(self).kernel.read_frame() == final(self).kernel.read_frame(),
             read_attempt(old(self).kernel,final(self).kernel,offset,final(into)@,r),
             r is Ok ==> final(into)@ == old(self).kernel.bytes().subrange(offset as int,offset+old(into).len()),
             r matches Err(e) ==> e is Os || e == Error::UnexpectedEof,

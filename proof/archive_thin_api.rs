@@ -30,7 +30,7 @@ fn key_reserve_error<E,F,L>(error:keys::Failure<L>) -> (r:Error<E,F,L>)
 { Error::KeyReserve(error) }
 
 // Vector allocation preserves initialized values and admits the following resize or push.
-trait Allocation: Buckets {
+trait Allocation: Buckets + crate::metadata_cache::Placement {
     type Failure;
     spec fn vector_room<T>(&self, data:&Vec<T>) -> nat;
     spec fn vector_limit<T>(&self) -> nat;
@@ -41,6 +41,12 @@ trait Allocation: Buckets {
     fn resize(&self, data:&mut Vec<u8>, count:usize, byte:u8)
         requires old(data).len() == 0, count <= self.vector_room(old(data)),
         ensures final(data)@ == Seq::new(count as nat, |_| byte);
+
+    // The second component observes the returned slice's data address.
+    // DerefMut lends the initialized elements and leaves the Vec in place.
+    fn destination(data:&mut Vec<u8>) -> (loan:(&mut [u8],Ghost<int>))
+        ensures loan.0@ == old(data)@, final(loan.0)@ == final(data)@,
+            loan.1@ == Self::allocation(old(data)), loan.1@ == Self::allocation(final(data));
 }
 
 #[verifier::prophetic]
@@ -77,7 +83,8 @@ spec fn step<R:FnMut(u64,&mut [u8])->Result<(),E>,E,F,L>(
 ) -> bool {
     match event {
         index::Read::Header(at,r) => call(before,after,image,at,header::LENGTH as nat,r),
-        index::Read::Table(at,len,r) => call(before,after,image,at,len as nat,r),
+        index::Read::Table(at,len,r) => call(before,after,image,at,len as nat,index::report(r)) &&
+            (r matches Ok(bytes) ==> bytes.len() == len && index::located(image,at as int,bytes@)),
         index::Read::Unissued(site,error) => before == after && match (site,error) {
             (Request::Key,Error::KeyReserve(_)) | (Request::Header | Request::Table,Error::Reserve(_)) => true,
             (Request::Bounds(at,len),Error::Malformed) => len > usize::MAX || at as int + len > image.len(),
@@ -169,21 +176,23 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
     }
 
     // Witness the table invocation by the actual closure's pre/post state.
-    fn table_bytes(&mut self, at:u64, buf:&mut [u8]) -> (r:Result<(),E>)
+    fn table_bytes(&mut self, at:u64, buf:&mut Vec<u8>) -> (r:Result<(),E>)
         requires old(self).ready(), 8 <= at, 0 < old(buf)@.len(), at as int + old(buf)@.len() <= old(self).image().len(),
             old(buf)@ == Seq::new(old(buf)@.len(), |_| 0u8),
         ensures index::retained(old(self),final(self)),
             final(self).archive.size == old(self).archive.size, final(self).archive.thin == old(self).archive.thin,
             final(self).resources_available() == old(self).resources_available(),
             final(self).states == old(self).states, final(self).reliable == old(self).reliable,
+            A::allocation(old(buf)) == A::allocation(final(buf)),
             final(self).history() == old(self).history().push(index::Read::Table(at,old(buf).len() as u64,
-                match r {Ok(()) => Ok(()),Err(e) => Err(Error::Read(e))})) ,
+                match r {Ok(()) => Ok(*final(buf)),Err(e) => Err(Error::Read(e))})),
             old(self).reliable@ ==> r is Ok,
             r is Ok ==> index::located(old(self).image(),at as int,final(buf)@) && final(buf)@.len() == old(buf)@.len(),
     {
         let ghost before = self.archive.read;
         let actual = &mut self.archive.read;
-        let result = layout::fill_buffer(actual,at,buf);
+        let (destination,base) = A::destination(buf);
+        let result = layout::fill_buffer(actual,at,destination);
         proof {
             let (cb,slot) = choose|cb:&mut R,slot:&mut[u8]| #[trigger] cb.ensures((at,slot),result)
                 && *cb == before && *final(cb) == self.archive.read
@@ -192,10 +201,11 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
             assert(self.states@.contains(*cb));
             assert(at as int + slot@.len() <= self.image().len());
             assert(self.states@.contains(*final(cb)));
-            let reply = match &result { Ok(()) => Ok(()), Err(e) => Err(Error::Read(*e)) };
+            assert(base@ == A::allocation(buf));
+            let reply = match &result { Ok(()) => Ok(*buf), Err(e) => Err(Error::Read(*e)) };
             let event = index::Read::Table(at,old(buf).len() as u64,reply);
             self.observed = Ghost(self.observed@.push(event));
-            assert(call(before,self.archive.read,self.image(),at,old(buf).len() as nat,reply));
+            assert(call(before,self.archive.read,self.image(),at,old(buf).len() as nat,index::report(reply)));
             assert(step(before,self.archive.read,self.image(),event));
             self.extend(old(self),event);
         }
@@ -206,7 +216,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
         requires old(self).ready(), 8 <= start,
         ensures index::retained(old(self),final(self)),
             match r {
-                Ok(_) if size > 0 => final(self).history() == old(self).history().push(index::Read::Table(start,size,Ok(()))),
+                Ok(bytes) if size > 0 => final(self).history() == old(self).history().push(index::Read::Table(start,size,Ok(bytes))),
                 Err(Error::Read(e)) => size > 0 && final(self).history() == old(self).history().push(index::Read::Table(start,size,Err(Error::Read(e)))),
                 Err(Error::Reserve(e)) => final(self).history() == old(self).history().push(index::Read::Unissued(Request::Table,Error::Reserve(e))),
                 Err(Error::KeyReserve(_)) => false,
@@ -253,6 +263,8 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> index::Reader for Thin
 }
 
 impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> index::TableIo for Thin<R,A,E> {
+    type Placement = A;
+
     fn read(&mut self, start:u64, len:u64) -> (r:Result<Vec<u8>,Self::Error>) {
         let result = self.read_table(start,len);
         proof {

@@ -493,15 +493,6 @@ verus! {
         event matches Observation::Action(call,_,_) && call.signal == signal && call.collect == save
     }
 
-    pub(super) open spec fn stop_queue(prior: Seq<Observation>, log: Seq<Observation>, result: Result<(),i32>) -> bool {
-        let sent = result is Ok;
-        let size = log.len() - prior.len();
-        let calls = if sent { size } else { size - 1 };
-        &&& wake::prefix(prior,log)
-        &&& if sent { size == 3 } else { 2 <= size <= 4 && log.last() == Observation::ReadErrno(result->Err_0) }
-        &&& forall|i:int| prior.len() <= i < prior.len() + calls ==> #[trigger] log[i] is StopSyscall
-    }
-
     pub(super) open spec fn stop_mask_call(prior: Seq<Observation>, log: Seq<Observation>, how: i32, signal: i32) -> bool {
         &&& log == prior.push(log.last())
         &&& log.last() matches Observation::Mask(call,_,_) && call.how == how
@@ -523,9 +514,9 @@ verus! {
         reblocked: Seq<Observation>, log: Seq<Observation>, signal: i32, phase: StopPhase<A,i32>) -> bool {
         let stopped = phase->Restored_0;
         &&& phase is Restored
-        &&& ((stop_queue(installed,queued,Ok(())) && stop_mask_call(queued,eligible,1,signal)
+        &&& ((crate::native_stop::stop_queue(installed,queued,signal,Ok(())) && stop_mask_call(queued,eligible,1,signal)
                 && stopped == crate::native_stop::unit(eligible.last()->Mask_1))
-            || (stopped is Err && stop_queue(installed,queued,stopped) && eligible == queued))
+            || (stopped is Err && crate::native_stop::stop_queue(installed,queued,signal,stopped) && eligible == queued))
         &&& stop_mask_call(eligible,reblocked,0,signal)
         &&& phase->Restored_1 == crate::native_stop::unit(reblocked.last()->Mask_1)
         &&& stop_restore(reblocked,log,signal)
@@ -584,7 +575,8 @@ proof_trait! {
             requires old(self).connected(), old(self).phase() is Installed,
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
-                stop_queue(old(self).chronology(),final(self).chronology(),result),
+                wake::prefix(old(self).chronology(),final(self).chronology()),
+                crate::native_stop::stop_queue(old(self).chronology(),final(self).chronology(),old(self).stop_signal(),result),
                 final(self).stop_signal() == old(self).stop_signal(),
                 final(self).mask() == old(self).mask(),
                 final(self).phase() == StopPhase::Raised(old(self).phase()->Installed_0, result),

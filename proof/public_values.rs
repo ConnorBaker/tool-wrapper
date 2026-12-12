@@ -139,7 +139,13 @@ spec fn hash_view(r: Option<StoreHash>) -> Option<Bytes> {
 }
 
 impl StoreHash {
-    fn wrap(bytes: [u8; HASH_LEN]) -> (hash: Self) ensures hash == Self(bytes) { Self(bytes) }
+    #[verifier::type_invariant]
+    spec fn valid(self) -> bool { lexical::valid(self.0@) }
+
+    fn wrap(bytes: [u8; HASH_LEN]) -> (hash: Self)
+        requires lexical::valid(bytes@),
+        ensures hash == Self(bytes),
+    { Self(bytes) }
 
     fn from_bytes(bytes: &[u8]) -> (hash: Option<Self>)
         ensures hash_view(hash) == if lexical::valid(bytes@) { Some(bytes@) } else { None },
@@ -155,7 +161,17 @@ impl StoreHash {
     fn blank_in(&self, bytes: &mut [u8]) -> (changed: bool)
         ensures (final(bytes)@, changed) == blank::render(old(bytes)@, 0, Some(&self.0)),
             final(bytes)@.len() == old(bytes)@.len(),
-    { include!(concat!(env!("PUBLIC_VALUES"), "/blank_hash.rs")) }
+            changed == (final(bytes)@ != old(bytes)@),
+            changed == (exists|i:int| #[trigger] blank::matches_at(old(bytes)@,i,Some(&self.0))),
+            forall|i:int| !#[trigger] blank::matches_at(final(bytes)@,i,Some(&self.0)),
+    {
+        proof {
+            use_type_invariant(self);
+            blank::normal_form(bytes@,0,Some(&self.0));
+            assert(bytes@.skip(0) =~= bytes@);
+        }
+        include!(concat!(env!("PUBLIC_VALUES"), "/blank_hash.rs"))
+    }
 }
 
 }

@@ -183,4 +183,35 @@ pub(super) proof fn occurrences<F: OpenFile>(left: Seq<Arc<F>>, right: Seq<Arc<F
     }
 }
 
+// At each earlier occurrence at least one more local owner remains.
+pub(super) proof fn last_owner<F:OpenFile>(batch:Seq<Arc<F>>,from:int) -> (last:int)
+    requires 0<=from<batch.len(),
+    ensures from<=last<batch.len(), batch[last].slot()==batch[from].slot(),
+        strong(batch,batch[from].slot())>0,
+        forall|i:int| last<i<batch.len() ==> (#[trigger] batch[i]).slot()!=batch[from].slot(),
+        forall|i:int| 0<=i<last && (#[trigger] batch[i]).slot()==batch[from].slot()
+            ==> strong(batch.skip(i),batch[from].slot())>=2,
+    decreases batch.len()-from,
+{
+    let slot=batch[from].slot();
+    if exists|i:int| from<i<batch.len() && (#[trigger] batch[i]).slot()==slot {
+        let i=choose|i:int| from<i<batch.len() && (#[trigger] batch[i]).slot()==slot;
+        last_owner(batch,i)
+    } else {
+        batch.lemma_filter_contains(at(slot),from);
+        let tail=batch.skip(from);
+        assert(tail[0]==batch[from]);
+        tail.lemma_filter_contains(at(slot),0);
+        assert forall|i:int| 0<=i<from && (#[trigger] batch[i]).slot()==slot implies
+            strong(batch.skip(i),slot)>=2 by {
+            let earlier=batch.subrange(i,from);
+            assert(earlier[0]==batch[i]);
+            earlier.lemma_filter_contains(at(slot),0);
+            assert(batch.skip(i) =~= earlier + tail);
+            occurrences(earlier,tail,slot);
+        }
+        from
+    }
+}
+
 } // verus!

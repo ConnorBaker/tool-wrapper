@@ -43,6 +43,8 @@ pub(super) enum Call {
     StatAt(u32, i32, Seq<u8>, u32),
     Unlink(u32, i32, Seq<u8>, u32),
     UnlinkPath(u32, Seq<u8>),
+    // Rust Arc::drop's fetch_sub(1, Release) and the returned strong count.
+    ArcReleased(u32, int, usize),
     Close(u32, i32),
     ForegroundGroup(u32,i32,i32),
     Pipe(u32),
@@ -55,6 +57,7 @@ pub(super) enum Call {
     UnusedBuilderDropped,
     CallerDropped(int, bool),
     EditorReturned(nat),
+    EditorDropped(nat),
 }
 
 pub(super) enum Reply { Opened(i32), PipeEnds(i32,i32), SocketPair(i32,i32), ProcessGroup(i32), Done, Error(i32), Metadata(Stat), Flags(u32) }
@@ -139,7 +142,7 @@ pub(super) open spec fn carries_slots<I:Observations + ?Sized>(before:&I, after:
         #[trigger] after.slots_at(i) == before.slots_at(i)
 }
 
-pub(super) open spec fn unchanged_slots<I:Observations>(before:&I, after:&I) -> bool {
+pub(super) open spec fn unchanged_slots<I:Observations + ?Sized>(before:&I, after:&I) -> bool {
     &&& carries_slots(before,after)
     &&& forall|i:int| before.history().len() <= i <= after.history().len() ==>
         #[trigger] after.slots_at(i) == current_slots(before)

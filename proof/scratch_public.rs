@@ -79,7 +79,7 @@ verus! {
     fn explicit<H,R:Release<Handle=H,Error=i32>>(lease:&mut Option<H>,io:R)->(r:(R,Report<i32>))
         requires *old(lease) matches Some(h) && io.ready() && io.owns(h) && io.phase() is Held,
         ensures *final(lease) is None, native_commit::retains(&io.native(),&r.0.native()),
-            r.0.coordinate()==io.coordinate(), cleanup::consumed(r.0,old(lease).unwrap(),r.1),
+            r.0.coordinate()==io.coordinate(), cleanup::consumed(io,r.0,old(lease).unwrap(),r.1),
             r.0.slots()==io.slots().remove(R::slot(old(lease).unwrap())),
     {include!(concat!(env!("RUST_SCRATCH"),"/public_release.rs"))}
 }
@@ -89,10 +89,10 @@ verus! {
     // consumed directory afterwards has no lease and emits no diagnostic.
     #[cfg(pinned_response)]
     fn release_owner<K:ReleaseKernel+Actor>(directory:ScratchDirectory<Owner>,kernel:K,target:Target)
-        ->(r:(K,Report<i32>,Ghost<LeasePhase<Owner,i32>>))
+        ->(r:(K,Report<i32>,Ghost<Phase<K>>))
         where K::Stderr: scratch_diagnostic::Formatter,
         requires directory.lease matches Some(h) && live(descriptor_view(&kernel),h), native_ready(&kernel,directory.path@),
-        ensures before_warning(&kernel,&r.0,directory.lease,r.2@,Some(r.1)),
+        ensures before_warning(&kernel,&r.0,target,directory.lease,r.2@,Some(r.1)),
             !live(descriptor_view(&r.0),directory.lease.unwrap()),
     {
         let ScratchDirectory{path,mut lease}=directory;
@@ -153,20 +153,21 @@ verus! {
         pub(crate) before:K,
         pub(crate) namespace:K,
         pub(crate) after:K,
-        pub(crate) phase:LeasePhase<Owner,i32>,
+        pub(crate) target:Target,
+        pub(crate) phase:Phase<K>,
         pub(crate) report:Option<Report<i32>>,
         pub(crate) warning:Option<(K,WriteResult)>,
     }
 
     #[cfg(pinned_response)]
-    spec fn before_warning<K:ReleaseKernel>(before:&K,cleaned:&K,lease:Option<Owner>,
-        phase:LeasePhase<Owner,i32>,report:Option<Report<i32>>) -> bool
+    spec fn before_warning<K:ReleaseKernel>(before:&K,cleaned:&K,target:Target,lease:Option<Owner>,
+        phase:Phase<K>,report:Option<Report<i32>>) -> bool
     {
         &&& native_commit::retains(before,cleaned)
         &&& match (lease,report) {
             (Some(owner),Some(report)) => {
                 &&& descriptor_view(cleaned)==descriptor_view(before).remove(owner.slot())
-                &&& cleanup::finished::<ScratchLease<K>>(descriptor_view(cleaned),phase,owner,report)
+                &&& cleanup::finished::<ScratchLease<K>>(*before,*cleaned,target,descriptor_view(cleaned),phase,owner,report)
             },
             (None,None) => *before==*cleaned && phase is Held,
             _ => false,
@@ -186,7 +187,7 @@ verus! {
                 &&& if directory.held_lease() is Some {
                     native_ready(&cut.namespace,directory.path@) && holds_owner(&cut.namespace,scratch)
                 } else { cut.namespace == cut.before }
-                &&& before_warning(&cut.namespace,&cleaned,directory.held_lease(),cut.phase,cut.report)
+                &&& before_warning(&cut.namespace,&cleaned,cut.target,directory.held_lease(),cut.phase,cut.report)
                 &&& scratch_diagnostic::warned(&cleaned,&cut.after,directory.path@,cut.report,warning)
                 &&& descriptor_view(&cut.after)==descriptor_view(&cleaned)
             },
@@ -213,7 +214,7 @@ verus! {
         ->(r:(K,Ghost<ReleaseCut<K>>))
         where K::Stderr: scratch_diagnostic::Formatter,
         requires release_ready(&kernel,scratch),
-        ensures used_owner(scratch,r.1@), r.1@.before==kernel, r.1@.after==r.0,
+        ensures used_owner(scratch,r.1@), r.1@.target==target, r.1@.before==kernel, r.1@.after==r.0,
             native_commit::retains(&kernel,&r.0),
     {
         let ghost before=kernel;
@@ -232,7 +233,7 @@ verus! {
                 let ghost owner=lease;
                 let (mut io,report)=cleanup::release_owned(io,&mut lease);
                 let ghost cleaned=io.kernel;
-                assert(before_warning(&namespace,&cleaned,owner,io.stage@,report));
+                assert(before_warning(&namespace,&cleaned,target,owner,io.stage@,report));
                 proof { native_commit::retain(&before,&namespace,&cleaned); }
                 let reply=scratch_diagnostic::after_cleanup(&mut io.kernel,path.as_slice(),&report);
                 let ghost warning=match reply {Some(written)=>Some((cleaned,written)),None=>None};
@@ -244,10 +245,10 @@ verus! {
                     io.kernel.slots_at_current_cut();
                     assert(io.kernel.slots_at(cleaned.history().len() as int)==native_commit::current_slots(&cleaned));
                 }
-                (io.kernel,Ghost(ReleaseCut {before,namespace,after:io.kernel,phase:io.stage@,report,warning}))
+                (io.kernel,Ghost(ReleaseCut {target,before,namespace,after:io.kernel,phase:io.stage@,report,warning}))
             },
             None=>{
-                let cut=Ghost(ReleaseCut {before,namespace:before,after:kernel,phase:LeasePhase::Held,report:None,warning:None});
+                let cut=Ghost(ReleaseCut {target,before,namespace:before,after:kernel,phase:LeasePhase::Held,report:None,warning:None});
                 (kernel,cut)
             },
         }

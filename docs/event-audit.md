@@ -34,6 +34,16 @@ Using a disconnected reader, losing its final state or relaxing the fresh
 slot or release requirement fails verification. This covers the walk up to
 the point where the caller keeps or drops its owners.
 
+**An initial witness can describe the wrong call.** The former GNU
+postcondition allowed a caller to pass a different editor or a zero
+budget and substitute just the promised field in its initial witness.
+Both variants passed. The [native history](../proof/response_walker.rs)
+now begins with the supplied values. Each step consumes the preceding
+editor, owner collection, budget and actor. Even a grammar-only step
+has to preserve them. A missing release, stale end state or missing
+editor destruction fails. Changing [the actual drop](../src/response.rs)
+to forget the collection also fails the [source check](../nix/response-walker.nix).
+
 **The caller must keep the observed end of cleanup.** An existential
 statement about possible counts could always invent a sibling for every
 file. The [session](../src/response/replay.rs) now binds its postcondition
@@ -42,6 +52,22 @@ the decrement results and the final table. Substituting an empty batch,
 discarding the counts or moving the observation past the releases fails
 the [adapter proof](../proof/response_walker.rs). Dropping the wrong
 occurrence or closing twice fails [ordered release](../proof/command_drop.rs).
+
+**Equal tables can hide different releases.** An earlier receipt allowed
+the same table and a vector of twos to stand for any collection. The
+[atomic samples](../proof/command_drop.rs) now distinguish skipping a
+decrement and substituting three for two, even without a close.
+
+**The callback route constrains the walk.** The [GNU proof](../proof/response_walker.rs)
+rejects a visitor that skips the supplied callback, proposes a
+replacement, invents a break or ignores a requested stop. A visit
+cannot justify even a failed staging request.
+
+**Descriptor numbers can recur.** Adding an unreported status read at
+[scratch admission](../proof/scratch_acquire.rs) or [release](../proof/scratch_lease.rs)
+once passed. The exact per-operation observations now reject both changes.
+Discarding earlier checks at retry or losing the successful descriptor
+sample at lookup fails the downstream proof.
 
 **Waitability is checked at the consuming sample.** Moving waitability
 past a positive sample but before return, or moving a failed cleanup sample
@@ -272,6 +298,14 @@ or the terminal error, for that opening.
 value proof. A callback can compare the address with the table range.
 The [borrow proof](../proof/archive_api.rs) rejects both that change and
 using equal bytes from the date field in place of an inline name.
+Copies just after reading the table, while retaining the result, or
+before resolving a selected name originally passed all 45 focused
+checks. All three now fail. A numeric address can be reused after a
+copy. The [read observation](../proof/archive_thin_api.rs) therefore
+keeps the actual vector and [dispatch](../src/archive/thin.rs)
+checks its identity. The address law is conditional on the live
+vector's mutable and shared views lending its initialized buffer.
+It does not equate the access permissions of those borrows.
 
 **A later read distinguishes failed writes.** A resize or a write prefix
 can survive failure. [Public artifact operations](../proof/native_artifact.rs)
@@ -441,6 +475,7 @@ Kani complements those proofs where an actual dependency, destructor or ABI call
 - **Returning launch diagnostics.** Replacing the pinned CLI prefix fails the writer precondition. Claiming a suppressed fragment without a failed descriptor write fails the shared history proof. Returning success immediately after a real EBADF passes that witness check but fails reconstruction of the remaining text. [Report](../proof/report_cli.rs) · [Write evidence](../proof/native_diagnostic.rs)
 - **Entry adapter projection.** Inserting an extra argument before the expected argument and an extra stderr write before the startup diagnostic both survived the original line searches. The [command adapter](../nix/process-runtime.nix) and [startup reporter](../nix/native-diagnostic.nix) now reject those edited bodies.
 - **Packaged startup and exec diagnostics.** Native tracing observed the original startup or exec errno, fd 2, the acknowledged prefix after injected `EIO`, a complete retry after `EINTR`, and a missing fragment after transient `EBADF`. A disconnected stderr returned `EPIPE` while the process retained exit 127. A native pipe check also observed that Linux can acknowledge a partial write when readers disappear and retain a blocked SIGPIPE even with the ignored disposition. The Verus refinement retains the pinned stderr write and formatting selections and checks the current descriptor identity, actual guard and returned status. Accepting a failed guard, returning 126 on exec failure or routing to descriptor 1 each failed its corresponding postcondition. [Diagnostic proof](../proof/native_diagnostic.rs) · [Diagnostic exit proof](../proof/diagnostic_exit.rs) · [Source connection](../nix/native-diagnostic.nix)
+- **Caller restoration.** [Recording a duplicate set request](../proof/native_invocation.rs) or placing it after a later SIGPIPE assignment fails even with the same final descriptor table. Treating `EBADF` as a hook failure or accepting `EINTR` for progress fails verification. Sampling errno after the diagnostic guard for a failed SIGPIPE assignment breaks the [entry proof](../proof/exec_runtime.rs).
 - **Packaged request and reply.** [Caller proof](../proof/exec_runtime.rs) distinguishes the argument array from the environment even when exec fails. Predicting byte 1 for a returned exec error or skipping shutdown on that branch fails verification. Dropping the failed stack, SIGPIPE or lookup checks admits observations that cannot guarantee an exec request. Ignoring an interrupted cleanup fails the [exit proof](../proof/static_exit.rs).
 - **Packaged normal exit.** The linked release uses the returned Rust byte as the musl exit argument and sends it to the Linux group syscall after cleanup. The static fixture traces `exit_group(1)` for a failed executable lookup and `exit_group(127)` for a failed vendor exec. A fatal startup poll instead causes an observed SIGABRT before either exec or normal exit. [Proof](../proof/static_exit.rs) · [Linked operands](../nix/tests/linked-startup.rs) · [Static fixture](../nix/tests/startup_hooks.py)
 

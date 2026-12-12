@@ -408,9 +408,12 @@ proof fn compare_returning<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,vendor
     same_visits(log);
 }
 
+spec fn backing_index<F:OpenFile>(owners:Seq<Arc<F>>, image:Image) -> int {
+    choose|i:int| 0 <= i < owners.len() && #[trigger] backs(owners[i],image)
+}
+
 // Compose the actual public output and descriptor identity with the independent C lexer.
 proof fn staged_arguments<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,initial:I,observed:I,output:replay::ReplayResult<I::File,E>,index:int)
-    -> (i:int)
     requires
         replay::returned(frame,depth,initial,observed,output),
         output matches Ok(core::ops::ControlFlow::Continue(Some(_))),
@@ -426,6 +429,7 @@ proof fn staged_arguments<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,initial
             Ok(core::ops::ControlFlow::Continue(Some((_,files)))) => files.0@,
             _ => Seq::empty(),
         };
+        let i = backing_index(owners,tag.image);
         0 <= i < owners.len() && backs(owners[i],tag.image)
             && crate::staged::names_slot(tag.image.path,owners[i].slot())
             && lexer::tokens(owners[i].bytes()) == render::arguments(log.take(index),tag.address,child.prepared).words
@@ -448,12 +452,11 @@ proof fn staged_arguments<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,initial
             Ok(core::ops::ControlFlow::Continue(Some((_,files)))) => files.0@,
             _ => Seq::empty(),
         };
-    let i = choose|i:int| 0 <= i < owners.len() && #[trigger] backs(owners[i],tag.image);
+    let i = backing_index(owners,tag.image);
     let source = obs::child_input(log.take(index),tag.address)->Some_0;
     assert(render::arguments(log.take(index),tag.address,source.prepared).words == tag.image.words);
     assert(crate::staged::names_slot(tag.image.path,owners[i].slot()));
     lexer::encoded_tokens(owners[i].bytes(),tag.image.words);
-    i
 }
 
 proof fn installed_stage<F:OpenFile>(stage:Image,owner:Arc<F>,ready:DescriptorTable,
@@ -620,7 +623,8 @@ pub(crate) proof fn installed_rewrite<I:replay::Session<F,E>,F,E>(
                 let i = obs::keys(log).index_of_first((at,Site::Stage))->Some_0;
                 obs::keys(log).index_of_first_ensures((at,Site::Stage));
                 assert(log[i] == Reply::Stage(reg) && log[i].key() == (at,Site::Stage));
-                let k = staged_arguments(frame,depth,initial,observed,output,i);
+                staged_arguments(frame,depth,initial,observed,output,i);
+                let k = backing_index(owners.0@,reg.image);
                 let owner = owners.0@[k];
                 installed_stage(reg.image,owner,ready,installed);
                 assert(actual(at,path) == Some(reg.image.bytes));
@@ -934,8 +938,8 @@ proof fn edited_include(log:History,start:int,end:int,root:Address,original:Word
     let child = at.push((index,0));
     assert(order::field_body(portion,at,depth,true,true,index,field,operand,true));
     assert(portion.len() > 0);
-    let encoded = portion.last() matches Reply::Encode(a,q,r,_,_) && a == at && q == index && r == 0 && portion.len() > 0;
-    let body = if encoded { portion.drop_last() } else { portion };
+    let stage = portion.last() matches Reply::Encode(a,q,r,_,_) && a == at && q == index && r == 0;
+    let body = if stage { portion.drop_last() } else { portion };
     assert(order::child(body,child,depth,true,true,operand,true));
     assert(body.len() > 0 && depth > 0);
     let read = body[0];
@@ -944,8 +948,12 @@ proof fn edited_include(log:History,start:int,end:int,root:Address,original:Word
     let rest = body.skip(1);
     assert(body =~= seq![read]+rest);
     obs::edited_join(seq![read],rest);
-    let stage = rest.len() > 0 && order::end_stage(rest.last(),child);
-    assert(stage == encoded);
+    assert(stage == (rest.len() > 0 && order::end_stage(rest.last(),child)));
+    // A staged child contains an edit in the surrounding group.
+    if stage && !rendered {
+        let i = choose|i:int| 0 <= i < body.len() && obs::replacement(#[trigger] body[i]);
+        assert(body[i] == group[i+1]);
+    }
     let arms = if stage { rest.drop_last() } else { rest };
     let child_start = start+2;
     let child_end = child_start+arms.len() as int;
@@ -1008,14 +1016,6 @@ proof fn edited_include(log:History,start:int,end:int,root:Address,original:Word
         render::selected_word(log,at,argv,entry);
         assert(selected_args(log,at,argv,rendered)[index] =~= seq![b'@']+out_path);
     } else {
-        assert(!stage) by {
-            if stage {
-                assert(obs::edited(body));
-                assert(group =~= seq![scan]+(body+seq![portion.last(),stop]));
-                obs::edited_join(body,seq![portion.last(),stop]);
-                obs::edited_join(seq![scan],body+seq![portion.last(),stop]);
-            }
-        }
         assert(argv[index] =~= seq![b'@']+out_path);
     }
     assert(out_path.len() > 0);

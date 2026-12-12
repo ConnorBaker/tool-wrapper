@@ -75,19 +75,20 @@ impl<'a> ByteEdits<'a> {
         ensures Self::applied(old(self), final(self), range.into_spec(), replacement@),
     ))]
     pub fn replace<R: Into<Range<usize>>>(&mut self, range: R, replacement: &[u8]) {
-        let applied = self.replace_checked(range.into(), replacement);
-        assert!(
-            applied,
+        ::core::assert!(
+            self.replace_checked(range, replacement),
             "byte edit range must be ordered and within the original input"
         );
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(applied =>
-        ensures applied == old(self).ordered(range),
-            if applied { Self::applied(old(self), final(self), range, replacement@) }
+        requires R::obeys_into_spec(),
+        ensures applied == old(self).ordered(range.into_spec()),
+            if applied { Self::applied(old(self), final(self), range.into_spec(), replacement@) }
             else { *final(self) == *old(self) },
     ))]
-    fn replace_checked(&mut self, range: Range<usize>, replacement: &[u8]) -> bool {
+    fn replace_checked<R: Into<Range<usize>>>(&mut self, range: R, replacement: &[u8]) -> bool {
+        let range = range.into();
         let start = self.copied_until.unwrap_or(0);
         if !(start <= range.start && range.start <= range.end && range.end <= self.input.len()) {
             return false;

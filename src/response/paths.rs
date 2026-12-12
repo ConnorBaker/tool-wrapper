@@ -80,7 +80,7 @@ verus! {
         &&& result matches Ok((value, invalid_rebase)) ==> {
             &&& (I::gnu() ==> !invalid_rebase)
             &&& (I::gnu() ==> obs::admissible(final(io).progress().history,old(io).progress().history.len() as int,|word:Seq<u8>| I::ordinary(word)))
-            &&& (I::replay_mode(frame) ==> (value is Stage) == obs::edited(final(io).progress().history.skip(old(io).progress().history.len() as int)))
+            &&& ((value is Stage) == obs::edited(final(io).progress().history.skip(old(io).progress().history.len() as int)))
             &&& meaning(value) == render::fields(final(io).progress().history,I::address(frame),group as int,input@).edit()
             &&& invalid_rebase == render::fields(final(io).progress().history,I::address(frame),group as int,input@).missed
             &&& render::fields(final(io).progress().history,I::address(frame),group as int,input@).complete
@@ -132,7 +132,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
             cursor <= input.len(), edits.original() == input@, edits.cursor().unwrap_or(0) <= cursor,
             changed ==> edits.cursor() is Some,
             I::gnu() ==> !invalid_rebase,
-            I::replay_mode(frame) ==> changed == obs::edited(io.progress().history.skip(base)),
+            changed == obs::edited(io.progress().history.skip(base)),
             render::fields(io.progress().history,at,group as int,input@).cursor == cursor,
             !render::fields(io.progress().history,at,group as int,input@).complete,
             render::fields(io.progress().history,at,group as int,input@).lawful,

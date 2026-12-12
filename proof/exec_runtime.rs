@@ -15,7 +15,9 @@ use crate::native_arguments::{self as raw, Memory, Saved, byte_words};
 use crate::native_commit::{self, Abi};
 use crate::native_diagnostic::{self as diag, Formatter};
 use crate::native_fcntl::Target;
-use crate::native_invocation::{self, Errno, Image, Linux, PipeCalls, ProcessContext, libc};
+use crate::native_invocation::{
+    self, Controls, Errno, Image, Linux, PipeCalls, ProcessContext, controls, libc,
+};
 use crate::native_task;
 use crate::startup_path::{self, Link, Lookup};
 use crate::static_exit;
@@ -315,7 +317,7 @@ verus! {
                 old(self).image().1 == libc::SIG_DFL || old(self).image().1 == libc::SIG_IGN,
             ensures final(self).image() == old(self).image(), final(self).frame() == old(self).frame(),
                 final(self).errno_state() == Errno::Clear, final(self).self_links() == old(self).self_links(), final(self).shutdown()==old(self).shutdown(),
-                final(self).pipe_calls() == old(self).pipe_calls(),
+                controls(final(self)) == controls(old(self)),
                 final(self).native_calls() == old(self).native_calls().push(transfer(final(self),path@,argv@,envp,
                     raw::environment(&Self::entry_memory(old(self).frame()),envp),
                     match r { None => Ok(()), Some(raw) => Err((-(raw as int)) as i32) })),
@@ -328,7 +330,7 @@ verus! {
         fn write_exec_error(&mut self, error:i32)
             requires old(self).errno_state() == Errno::Clear,
             ensures final(self).errno_state() == Errno::Pending(error), final(self).self_links() == old(self).self_links(), final(self).shutdown()==old(self).shutdown(),
-                final(self).pipe_calls() == old(self).pipe_calls(),
+                controls(final(self)) == controls(old(self)),
                 final(self).native_calls() == old(self).native_calls(),
                 final(self).frame() == old(self).frame(), final(self).image() == old(self).image(),
                 final(self).installed() == old(self).installed();
@@ -371,7 +373,7 @@ verus! {
             envp != 0, envp % WORD == 0,
             old(kernel).image().1 == libc::SIG_DFL || old(kernel).image().1 == libc::SIG_IGN,
         ensures final(kernel).image() == old(kernel).image(), final(kernel).frame() == old(kernel).frame(),
-            final(kernel).self_links() == old(kernel).self_links(), final(kernel).shutdown()==old(kernel).shutdown(), final(kernel).pipe_calls() == old(kernel).pipe_calls(),
+            final(kernel).self_links() == old(kernel).self_links(), final(kernel).shutdown()==old(kernel).shutdown(), controls(final(kernel)) == controls(old(kernel)),
             final(kernel).native_calls() == old(kernel).native_calls().push(transfer(final(kernel),path@,argv@,envp,
                 raw::environment(&K::entry_memory(old(kernel).frame()),envp),r)),
             !(final(kernel).errno_state() is Pending),
@@ -456,12 +458,13 @@ verus! {
         }
     }
 
-    spec fn setup_calls(log:Seq<Attempt<i32>>,state:CallerState,start:Image,current:Image,
-        prior:PipeCalls,calls:PipeCalls) -> bool {
+    spec fn setup_calls(target:Target,log:Seq<Attempt<i32>>,state:CallerState,start:Image,current:Image,
+        prior:Controls,calls:Controls) -> bool {
         if log.len()==0 { calls==prior } else {
-            let reset=prior.push((libc::SIG_DFL,if log[0] matches Attempt::DefaultPipe(Ok(_)) {start.1} else {libc::SIG_ERR}));
+            let raw = if log[0] matches Attempt::DefaultPipe(Ok(_)) {start.1} else {libc::SIG_ERR};
+            let reset=(prior.0.push((libc::SIG_DFL,raw)),prior.1);
             if log.len()>1 && log[1] is Hook {
-                native_invocation::restore_calls(reset,calls,(start.0,libc::SIG_DFL),current,state,log[1]->Hook_1)
+                native_invocation::restore_calls(target,reset,calls,(start.0,libc::SIG_DFL),current,state,log[1]->Hook_1)
             } else { calls==reset }
         }
     }
@@ -470,14 +473,14 @@ verus! {
         kernel: Option<K>,
         trace: Ghost<Seq<Attempt<i32>>>,
         initial: Ghost<Image>,
-        prior: Ghost<PipeCalls>,
+        prior: Ghost<Controls>,
         frame: Ghost<native_invocation::ExecFrame<K::Auxiliary>>,
         state: CallerState,
     }
 
     impl<K:KernelExec> Runtime for NativeExec<K> {
         type Error = i32;
-        type Frame = (native_invocation::ExecFrame<K::Auxiliary>, PipeCalls);
+        type Frame = (native_invocation::ExecFrame<K::Auxiliary>, Controls);
 
         closed spec fn hooks(&self) -> Seq<CallerState> { caller_hooks(self.state) }
         closed spec fn log(&self) -> Seq<Attempt<i32>> { self.trace@ }
@@ -489,7 +492,7 @@ verus! {
                 && kernel.image().1 != libc::SIG_ERR
                 && kernel.frame() == self.frame@.0 && kernel.self_links() == self.frame@.2 && kernel.shutdown()==self.frame@.3
                 && attempted_transfer(self.frame@.1,&kernel,self.trace@)
-                && setup_calls(self.trace@,self.state,self.initial@,kernel.image(),self.prior@,kernel.pipe_calls())
+                && setup_calls(K::fcntl_target(),self.trace@,self.state,self.initial@,kernel.image(),self.prior@,controls(&kernel))
                 && frame(self.trace@,self.state,self.initial@,kernel.image())
                 && reported_errno(self.trace@,kernel.errno_state())
         }
@@ -503,9 +506,9 @@ verus! {
             self.trace = Ghost(self.trace@.push(Attempt::DefaultPipe(r)));
             proof {
                 assert(self.trace@[0]==Attempt::DefaultPipe(r));
-                assert(self.kernel.unwrap().pipe_calls() == self.prior@.push((libc::SIG_DFL,
+                assert(self.kernel.unwrap().pipe_calls() == self.prior@.0.push((libc::SIG_DFL,
                     if r is Ok {self.initial@.1} else {libc::SIG_ERR})));
-                assert(setup_calls(self.trace@,self.state,self.initial@,self.kernel.unwrap().image(),self.prior@,self.kernel.unwrap().pipe_calls()));
+                assert(setup_calls(K::fcntl_target(),self.trace@,self.state,self.initial@,self.kernel.unwrap().image(),self.prior@,controls(&self.kernel.unwrap())));
                 assert(self.ready());
             }
             r
@@ -610,7 +613,7 @@ verus! {
             outcome.1 matches Err(e) ==> outcome.0.errno_state() == Errno::Read(e),
             frame(outcome.2@.attempts,plan.caller,kernel.image(),outcome.0.image()),
             attempted_transfer(kernel.native_calls(),&outcome.0,outcome.2@.attempts),
-            setup_calls(outcome.2@.attempts,plan.caller,kernel.image(),outcome.0.image(),kernel.pipe_calls(),outcome.0.pipe_calls()),
+            setup_calls(K::fcntl_target(),outcome.2@.attempts,plan.caller,kernel.image(),outcome.0.image(),controls(&kernel),controls(&outcome.0)),
             overlay_reply(outcome.2@.attempts) == outcome.1,
             exec_prefix(outcome.2@.attempts,caller_hooks(plan.caller),
                 plan.vendor@,outcome.2@.words,environment@,outcome.1),
@@ -621,7 +624,7 @@ verus! {
         let state = plan.caller;
         let ghost initial = kernel.image();
         let ghost initial_frame = native_invocation::exec_frame(&kernel);
-        let mut session = NativeExec { prior:Ghost(kernel.pipe_calls()),kernel:Some(kernel), initial:Ghost(initial),
+        let mut session = NativeExec { prior:Ghost(controls(&kernel)),kernel:Some(kernel), initial:Ghost(initial),
             frame:Ghost(initial_frame), state, trace:Ghost(Seq::empty()) };
         let (reply,Ghost(argv)) = execute_packaged(&mut session,&plan.vendor,&plan.argv0,state,&plan.arguments,envp,environment);
         let ghost log = session.trace@;
@@ -667,7 +670,7 @@ verus! {
                 final(self).native_calls() == old(self).native_calls(),
                 final(self).installed() == old(self).installed(),
                 reply.0 == -1 || 0 <= reply.0 <= capacity,
-                final(self).pipe_calls() == old(self).pipe_calls(),
+                controls(final(self)) == controls(old(self)),
                 final(self).shutdown()==old(self).shutdown(), final(self).self_links() == old(self).self_links().push((path@,capacity,if reply.0 == -1 {
                     Err(final(self).errno_state()->Pending_0)
                 } else { Ok(reply.1) })),
@@ -701,7 +704,7 @@ verus! {
 
     impl<K:ReadLink> Link for LookupSession<K> {
         type Error = i32;
-        type Frame = StartupView<K::Auxiliary>;
+        type Frame = (StartupView<K::Auxiliary>,native_invocation::Marks);
 
         closed spec fn log(&self) -> Seq<Lookup<i32>> {
             self.kernel.self_links().skip(self.prior@.len() as int)
@@ -713,7 +716,7 @@ verus! {
         }
         closed spec fn observed_error(&self, error:i32) -> bool { self.kernel.errno_state() == Errno::Read(error) }
         closed spec fn frame(&self) -> Self::Frame {
-            startup_view(&self.kernel,self.prior@)
+            (startup_view(&self.kernel,self.prior@),self.kernel.marks())
         }
 
         fn capacity(&self, min:usize) -> usize { self.kernel.allocate(min) }
@@ -803,8 +806,8 @@ verus! {
             let reply = overlay_reply(trace.attempts);
             &&& frame(trace.attempts,seen.caller,seen.runtime.image(),seen.before.image())
             &&& attempted_transfer(entry.native_calls(),&seen.before,trace.attempts)
-            &&& setup_calls(trace.attempts,seen.caller,seen.runtime.image(),seen.before.image(),
-                seen.runtime.pipe_calls(),seen.before.pipe_calls())
+            &&& setup_calls(K::fcntl_target(),trace.attempts,seen.caller,seen.runtime.image(),seen.before.image(),
+                controls(&seen.runtime),controls(&seen.before))
             &&& exec_prefix(trace.attempts,caller_hooks(seen.caller),program,trace.words,
                 original_environment::<K>(entry.frame()).1,reply)
             &&& error == match reply { Err(e) => Some(e), Ok(_) => None }
@@ -822,7 +825,7 @@ verus! {
         &&& before.frame() == entry.frame() && after.frame().0 == entry.frame().0
         &&& before.self_links() == entry.self_links() + seen.lookup && before.shutdown()==entry.shutdown()
         &&& before.installed() == after.installed() && native_invocation::same_activity(&before,&after)
-        &&& seen.overlay is None ==> before.native_calls() == entry.native_calls() && before.pipe_calls() == seen.runtime.pipe_calls()
+        &&& seen.overlay is None ==> before.native_calls() == entry.native_calls() && controls(&before) == controls(&seen.runtime)
         &&& after.installed() is Some <==> result is Transferred
         &&& startup_stdio(entry.image().0,seen.runtime.image().0)
         &&& rust_startup::repairs(entry.image().0,seen.runtime.image().0)
@@ -1207,18 +1210,28 @@ verus! {
     }
 
     // These observations do not assume a completed lookup or an execve.
-    // With three open streams the hook has no descriptor operation to fail.
+    // EBADF already satisfies a request to keep that slot out of the image.
     spec fn ordinary<K:PackagedProcess>(initial:K,seen:Observations<K>) -> bool {
         let checks = seen.runtime.last_check();
         let calls = seen.before.pipe_calls();
         let reads = seen.before.self_links();
-        let answers = caller::answers(seen.capture.1.0);
+        let marks = seen.before.marks();
         &&& !(checks matches Some(rust_startup::Check::Poll(Err(_))))
         &&& !(checks matches Some(rust_startup::Check::Open(Err(_))))
         &&& !(checks matches Some(rust_startup::Check::Stack(false)))
         &&& forall|i:int| initial.pipe_calls().len() <= i < calls.len() ==> (#[trigger] calls[i]).1 != libc::SIG_ERR
         &&& forall|i:int| initial.self_links().len() <= i < reads.len() ==> (#[trigger] reads[i]).2 is Ok
-        &&& forall|i:int| 0 <= i < 3 ==> (#[trigger] answers[i]).1.result >= 0
+        &&& forall|i:int| seen.runtime.marks().len() <= i < marks.len() ==> native_invocation::accepted((#[trigger] marks[i]).1)
+    }
+
+    // A descriptor failure supplies a signed Linux reply. SIG_ERR instead
+    // takes its errno from the read at this cut, before any diagnostic guard.
+    spec fn setup_errno<K:Linux>(start:&K,cut:&K) -> Option<i32> {
+        let marks = cut.marks().skip(start.marks().len() as int);
+        if let Some((_,error)) = native_invocation::rejected(marks) { Some(error) }
+        else { match native_invocation::pipe_reply(start.pipe_calls(),cut) {
+            Some(Err(e)) => Some(e), _ => None,
+        } }
     }
 
     // Read the disposition from the new Linux request, independently of
@@ -1233,6 +1246,7 @@ verus! {
             let seen = snapshot@.1;
             let calls = after.native_calls();
             let request = calls.last();
+            let failure = setup_errno(&seen.runtime,&seen.before);
             let links = after.self_links();
             let status = |code:int| static_exit::uninterrupted(initial.shutdown().len(),after.shutdown())
                 ==> (terminal matches Some(Ok(t)) && t.pid == initial.frame().0.0 && t.wait_word == code * 256);
@@ -1242,9 +1256,10 @@ verus! {
                 else { match links.last().2 {
                     Err(error) => status(1) && (report matches RunOutcome::StartupFailed(1,e,_) && e == error),
                     Ok(_) => status(127) && (report matches RunOutcome::ExecFailed(127,e,_)
-                        && seen.before.errno_state() == Errno::Read(e)),
+                        && failure == Some(e) && seen.before.errno_state() == Errno::Read(e)),
                 } }
             } else {
+                &&& failure is None
                 &&& initial.self_links().len() < links.len() && links.last().2 is Ok
                 &&& calls == initial.native_calls().push(request)
                 &&& request.origin is Command && request.path == vendor_at(K::installed_path(initial.frame()),name)
@@ -1270,13 +1285,22 @@ verus! {
         entry.0@.preserved(initial,loader,original_environment::<K>(initial.frame()).0,arch is Aarch64);
         if let Some((_,_,snapshot,_)) = entry.1 {
             let seen = snapshot@.1;
+            let log = seen.before.marks().skip(seen.runtime.marks().len() as int);
+            if let Some(trace) = seen.overlay {
+                if trace.attempts.last() is Transfer {
+                    if trace.attempts.len() > 2 { assert(trace.attempts.drop_last()[1] == trace.attempts[1]); }
+                    assert(libc::SIG_ERR != libc::SIG_IGN && libc::SIG_ERR != libc::SIG_DFL) by (bit_vector);
+                    assert(setup_errno(&seen.runtime,&seen.before) is None);
+                } else {
+                    assert(setup_errno(&seen.runtime,&seen.before) == Some(seen.before.errno_state()->Read_0));
+                }
+            }
             if ordinary(initial,seen) {
-                assert forall|i:int| 0 <= i < 3 implies !(#[trigger] seen.caller.closed_stdio@[i]) by {
-                    assert(i == 0 || i == 1 || i == 2);
+                if log.len() > 0 {
+                    assert(log.last() == seen.before.marks().last());
+                    assert(native_invocation::accepted(log.last().1));
                 }
-                if let Some(trace) = seen.overlay {
-                    if !(trace.attempts.last() is Transfer) { assert(seen.before.pipe_calls().last().1 == libc::SIG_ERR); }
-                }
+                assert(setup_errno(&seen.runtime,&seen.before) is None);
             }
         }
     }

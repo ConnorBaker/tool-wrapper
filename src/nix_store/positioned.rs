@@ -16,6 +16,10 @@ verus! {
         pub reply: Result<Seq<u8>, E>,
     }
 
+    pub(super) open spec fn receipt<E>(offset:u64, bytes:Seq<u8>, r:Result<(),E>) -> Read<E> {
+        Read { offset, length:bytes.len() as usize, reply:match r { Ok(()) => Ok(bytes), Err(e) => Err(e) } }
+    }
+
     pub(super) open spec fn observed<E>(reads: Seq<Read<E>>) -> Seq<u8> {
         reads.fold_left(Seq::empty(), |bytes: Seq<u8>, call: Read<E>| match call.reply {
             Ok(block) => bytes + block, Err(_) => bytes,
@@ -110,30 +114,23 @@ verus! {
 proof_trait! {
     trait Reader {
         spec {
-            spec fn reads(&self) -> Seq<Read<Self::Error>>;
-            spec fn source(&self) -> (i32, Seq<u8>);
-            spec fn admissible(&self) -> bool;
+            spec fn image(&self) -> Seq<u8>;
+            spec fn carries(&self, end:&Self, reads:Seq<Read<Self::Error>>) -> bool;
         }
         type Error;
-        fn read(&mut self, offset: u64, block: &mut [u8]) -> (r: Result<(), Self::Error>) {
-            requires old(self).admissible(), old(block).len() > 0,
-                offset + old(block).len() <= old(self).source().1.len(),
+        fn read(&mut self, offset:u64, block:&mut [u8]) -> (r:Result<(),Self::Error>) {
+            requires old(block).len() > 0, offset + old(block).len() <= old(self).image().len(),
                 offset + old(block).len() <= u64::MAX,
-            ensures final(self).admissible(),
-                final(self).source() == old(self).source(),
-                final(block)@.len() == old(block)@.len(),
-                final(self).reads() == old(self).reads().push(Read {
-                    offset, length: old(block).len(),
-                    reply: match r { Ok(()) => Ok(final(block)@), Err(error) => Err(error) },
-                }),
+            ensures final(self).image() == old(self).image(), final(block)@.len() == old(block)@.len(),
+                forall|start:&Self,reads:Seq<Read<Self::Error>>| #[trigger] start.carries(old(self),reads) ==>
+                    start.carries(final(self),reads.push(receipt(offset,final(block)@,r))),
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(file).admissible(), old(file).reads().len() == 0, size <= old(file).source().1.len(),
-    ensures finished(final(file).reads(),size,r), final(file).admissible(),
-        final(file).source() == old(file).source(),
+    requires old(file).carries(old(file),Seq::empty()), size <= old(file).image().len(),
+    ensures exists|reads:Seq<Read<F::Error>>| #[trigger] old(file).carries(final(file),reads) && finished(reads,size,r),
 ))]
 pub(super) fn scan_file<F: Reader>(file: &mut F, size: u64) -> Result<bool, F::Error> {
     if size < HASH_LEN as u64 {
@@ -143,31 +140,36 @@ pub(super) fn scan_file<F: Reader>(file: &mut F, size: u64) -> Result<bool, F::E
     let mut buffer = vec![0; capacity];
     let mut run = 0;
     let mut offset = 0u64;
-    proof! { scan_from_zero(observed(file.reads())); }
+    proof_decl! { let ghost mut reads = Seq::<Read<F::Error>>::empty(); }
+    proof! { scan_from_zero(observed(reads)); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant size >= HASH_LEN, offset <= size <= file.source().1.len(),
-            file.admissible(), file.source() == old(file).source(),
+        invariant size >= HASH_LEN, offset <= size <= file.image().len(),
+            old(file).carries(file,reads), file.image() == old(file).image(),
             buffer.len() == capacity,
             capacity == if size < BLOCK_SIZE { size as int } else { BLOCK_SIZE as int },
-            scheduled(file.reads(),size),
-            file.reads().len() == 0 || file.reads().last().reply is Ok,
-            observed(file.reads()).len() == offset,
-            run < HASH_LEN, !has_candidate(observed(file.reads())),
-            run == scan(0,observed(file.reads())),
-            offset > 0 ==> file.reads().len() > 0,
+            scheduled(reads,size),
+            reads.len() == 0 || reads.last().reply is Ok,
+            observed(reads).len() == offset,
+            run < HASH_LEN, !has_candidate(observed(reads)),
+            run == scan(0,observed(reads)),
+            offset > 0 ==> reads.len() > 0,
         decreases size - offset,
     ))]
     while offset < size {
         let length = (size - offset).min(BLOCK_SIZE) as usize;
         let block = &mut buffer.as_mut_slice()[..length];
-        proof_decl! { let ghost prior = file.reads(); }
+        proof_decl! { let ghost prior = reads; }
         let read = file.read(offset, block);
-        proof! { assert(file.reads().drop_last() =~= prior); }
+        proof! {
+            reads = prior.push(receipt(offset,block@,read));
+            assert(reads.drop_last() =~= prior);
+            assert(old(file).carries(file,reads));
+        }
         read?;
         let found = scan_candidates(block, &mut run);
         proof! {
             scan_join(0,observed(prior),block@);
-            scan_from_zero(observed(file.reads()));
+            scan_from_zero(observed(reads));
         }
         if found {
             return Ok(true);

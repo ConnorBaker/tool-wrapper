@@ -100,6 +100,15 @@ runCommand "public-byte-path-branches" { } ''
     awk -v start="$2" 'index($0,start)==1 {found=1} found && !inside && /[{]$/ {inside=1;next}
       inside && /^    }$/ {exit} inside {print}' "$1"
   }
+  # Verus checks the decision and builder state for every converted range.
+  # The only public step left is Rust's unconditional assertion of that decision.
+  method ${../src/byte_edits.rs} '    pub fn replace<' > replace
+  diff -u replace - <<'RUST'
+          ::core::assert!(
+              self.replace_checked(range, replacement),
+              "byte edit range must be ordered and within the original input"
+          );
+  RUST
   method "$direct" '    pub fn rewrite_text(' | sed 's/self.edit(/generated_edit(actor,target,self, /;s/|output| output.rewrite(rewrite)/Text(rewrite)/' > "$out/generated_rewrite.rs"
   {
     echo 'verus_exec_expr!({'

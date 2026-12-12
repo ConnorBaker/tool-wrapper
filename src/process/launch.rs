@@ -420,7 +420,7 @@ proof_trait! {
                     && parent_without_peers(final(self).table(),child.state().admission.peers) == old(self).table()
                     && (final(self).inherited() matches Some((owner,table))
                         && owner == (child.state().admission.handle,child.state().admission.pid) && inheritance::retains(old(self).table(),table))
-                    && child.consistent() && supervision::ready(child.state())
+                    && child.consistent() && supervision::ready(child.state(),child.chronology())
                     && child.chronology() == old(signals).chronology()
                     && final(signals).phase() is Supervising
                     && signals::extended(old(signals),final(signals),0)
@@ -560,7 +560,7 @@ verus! {
             let end = match stage { Stage::Spawned(_,_,Some(done)) => done.chronology, _ => ready };
             &&& #[trigger] signals::pair::<S>(calls[i],calls[i+1],before.chronology(),ready)
             &&& crate::wake::prefix(ready,end)
-            &&& stage is Spawned ==> ready.len() < end.len()
+            &&& stage matches Stage::Spawned(child,_,_) ==> child.first == ready.len() && ready.len() < end.len()
             &&& signals::pair::<S>(calls[i+2],calls[i+3],end,after.chronology())
         }}
     }
@@ -572,7 +572,8 @@ verus! {
             signals::extended(before_restore,restored,2),
             signals::contiguous(prior,blocked), signals::contiguous(before_restore,restored),
             !(stage is Initial), crate::wake::prefix(blocked.chronology(),before_restore.chronology()),
-            stage is Spawned ==> blocked.chronology().len() < before_restore.chronology().len(),
+            stage matches Stage::Spawned(child,_,_) ==> child.first == blocked.chronology().len()
+                && blocked.chronology().len() < before_restore.chronology().len(),
             before_restore.chronology() == match stage {
                 Stage::Spawned(_,_,Some(done)) => done.chronology, _ => blocked.chronology() },
             signals::saved_from(blocked,mask,watched,2),

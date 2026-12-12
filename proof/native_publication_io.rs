@@ -1387,6 +1387,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Publication<P,File,C,Error> for Nat
         }
     }
 
+    #[verifier::spinoff_prover]
     fn open(&mut self, path:&P) -> (r:Result<File,Error>) {
         let bytes = path.as_bytes();
         let valid = safe_string(bytes);

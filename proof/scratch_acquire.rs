@@ -108,20 +108,6 @@ verus! {
         include!(concat!(env!("RUST_SCRATCH"),"/metadata.rs"))
     }
 
-    fn metadata<K:CandidateStatus>(io:&mut K,target:Target,dir:&Owner)
-        ->(r:(Result<acquire::Directory,i32>,Ghost<(Result<Stat,i32>,native_fd_status::Receipt)>))
-        requires owns_candidate(old(io),*dir),
-        ensures native_path_status::preserved(old(io),final(io)),
-            native_fd_status::recorded(old(io),final(io),r.1@.1),
-            native_fd_status::observed(target,old(io).linked(),dir.slot() as i32,r.1@.1,r.1@.0),
-            r.0==sampled_directory(r.1@.0),
-            r.0 matches Ok(d) ==> d.identity==K::inode(dir.description()),
-    {
-        let slot=dir.raw();
-        let (info,receipt)=native_fd_status::fstat(io,target,slot);
-        (directory_metadata(info),Ghost((info,receipt@)))
-    }
-
     spec fn binding_observed<K:native_path_status::Kernel>(
         before:&K,after:&K,target:Target,path:Seq<u8>,r:Result<Option<FileIdentity>,i32>,
     )->bool {
@@ -1595,7 +1581,7 @@ verus! {
         requires owns_candidate(old(kernel),*dir),
         ensures same_status(old(kernel),final(kernel)),
             final(kernel).flock_request().0==flock_number(target) && final(kernel).flock_request().1==dir.slot() &&
-            final(kernel).flock_request().2==LOCK_EX,
+            final(kernel).flock_request().2==LOCK_EX, -4095<=final(kernel).flock_request().3<=0,
             r is Ok ==> !(final(kernel).blocker() matches Some(other) && other!=dir.description()),
             r==if final(kernel).flock_request().3<0 {Err((-(final(kernel).flock_request().3 as int)) as i32)} else {Ok(())},
     {
@@ -1603,18 +1589,25 @@ verus! {
     }
 
 
-    struct Candidate {
-        owner:Option<Owner>, held:bool,
-        binding:Option<FileIdentity>,
-        checks:Seq<acquire::Check<Owner,Error>>,
+    spec fn status_for<K:CandidateStatus>(
+        before:&K,after:&K,target:Target,h:Owner,result:Result<acquire::Directory,Error>,
+    )->bool {
+        exists|raw:Result<Stat,i32>| #[trigger] descriptor_sample(before,after,target,h,raw) &&
+            result==match sampled_directory(raw) {Ok(d)=>Ok(d),Err(e)=>Err(Error::Os(e))}
     }
 
-    spec fn latest<K:Linux>(checks:Seq<acquire::Check<Owner,Error>>,dir:Owner)->acquire::Directory
+    struct Candidate<K> {
+        owner:Option<Owner>, held:bool,
+        binding:Option<FileIdentity>,
+        checks:Seq<acquire::Check<Owner,Error,K>>,
+    }
+
+    spec fn latest<K:Linux>(checks:Seq<acquire::Check<Owner,Error,K>>,dir:Owner)->acquire::Directory
         decreases checks.len(),
     {
         if checks.len()==0 {acquire::Directory{identity:K::inode(dir.description()),uid:0,mode:0}} else {
             match checks.last() {
-                acquire::Check::Status(h,Ok(status)) if h==dir => status,
+                acquire::Check::Status(h,Ok(status),_,_) if h==dir => status,
                 _ => latest::<K>(checks.drop_last(),dir),
             }
         }
@@ -1626,7 +1619,7 @@ verus! {
         path:ScratchPath<Option<K>>, cwd:Cwd<C>, target:Target,
         cursor:Ghost<Option<ListingKey<K>>>,
         anchor:Ghost<Option<(Seq<u8>,Result<(),Reason<i32>>)>>,
-        candidate:Ghost<Candidate>, failed:Ghost<Option<Error>>,
+        candidate:Ghost<Candidate<K>>, failed:Ghost<Option<Error>>,
     }
 
     impl<K:Rebindings+ReadDirectory,C:CwdKernel> acquire::Acquire
@@ -1672,7 +1665,20 @@ verus! {
         closed spec fn observed(&self,dir:Owner)->acquire::Directory {
             acquire::Directory{identity:K::inode(dir.description()),..latest::<K>(self.candidate@.checks,dir)}
         }
-        closed spec fn admission(&self)->Seq<acquire::Check<Owner,Error>> {self.candidate@.checks}
+        closed spec fn admission(&self)->Seq<acquire::Check<Owner,Error,K>> {self.candidate@.checks}
+        closed spec fn recorded(check:acquire::Check<Owner,Error,K>)->bool {
+            match check {
+                acquire::Check::Status(h,result,before,after)=>status_for(&before,&after,C::libc(),h,result),
+                acquire::Check::Lock(h,result,before,after)=>{
+                    let request=after.flock_request();
+                    &&& owns_candidate(&before,h) && same_status(&before,&after)
+                    &&& request.0==flock_number(C::libc()) && request.1==h.slot() && request.2==LOCK_EX
+                    &&& -4095<=request.3<=0
+                    &&& result is Ok ==> !(after.blocker() matches Some(other) && other!=h.description())
+                    &&& result==if request.3<0 {Err(Error::Os((-(request.3 as int)) as i32))} else {Ok(())}
+                },
+            }
+        }
         closed spec fn locked(&self)->Option<Owner> {
             if self.candidate@.held {self.candidate@.owner} else {None}
         }
@@ -1730,16 +1736,11 @@ verus! {
         }
 
         fn metadata(&mut self,dir:&Owner)->Result<acquire::Directory,Error> {
-            let (sample,receipt)=metadata(self.path.1.as_mut().unwrap(),self.target,dir);
+            let sample=directory_metadata(descriptor_status(self.path.1.as_mut().unwrap(),self.target,dir));
             let result=report(sample,&mut self.failed);
             proof {
-                assert(native_fd_status::observed(self.target,old(self).path.1.unwrap().linked(),dir.slot() as i32,receipt@.1,receipt@.0));
-                assert(match (sampled_directory(receipt@.0),result) {
-                    (Ok(expected),Ok(actual))=>expected==actual,
-                    (Err(expected),Err(Error::Os(actual)))=>expected==actual,
-                    _=>false,
-                });
-                self.candidate=Ghost(Candidate{checks:self.admission().push(acquire::Check::Status(*dir,result)),..self.candidate@});
+                let event=acquire::Check::Status(*dir,result,old(self).physical(),self.physical());
+                self.candidate=Ghost(Candidate{checks:self.admission().push(event),..self.candidate@});
             }
             result
         }
@@ -1748,11 +1749,8 @@ verus! {
             let raw=include!(concat!(env!("RUST_SCRATCH"),"/acquire_lock.rs"));
             let result=report(raw,&mut self.failed);
             proof {
-                let request=self.path.1.unwrap().flock_request();
-                assert(request.0==flock_number(self.target) && request.1==dir.slot() && request.2==LOCK_EX);
-                assert(result==if request.3<0 {Err(Error::Os((-(request.3 as int)) as i32))} else {Ok(())});
-                self.candidate=Ghost(Candidate{held:result is Ok,
-                    checks:self.admission().push(acquire::Check::Lock(*dir,result)),..self.candidate@});
+                let event=acquire::Check::Lock(*dir,result,old(self).physical(),self.physical());
+                self.candidate=Ghost(Candidate{held:result is Ok,checks:self.admission().push(event),..self.candidate@});
             }
             result
         }

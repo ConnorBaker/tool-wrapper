@@ -332,13 +332,20 @@ pub(super) open spec fn respected<K:Runtime>(trace:Seq<Receipt>) -> bool {
 }
 
 pub(super) trait ArcDrop: SetFd<Lease,FlagFrame=Seq<u32>> + crate::native_stdio_guard::Bounds {
-    // The actual atomic decrement's prior in the modification order.
-    fn fetch_release<F:OpenFile>(&mut self, owner:&Arc<F>, amount:usize) -> (prior:usize)
-        requires amount == 1,
-        ensures prior > 0, final(self).table() == old(self).table(),
-            final(self).pid() == old(self).pid(),
+    // The current Arc is the first in the initialized suffix. Its actual
+    // prior includes each pending occurrence and any distinct live owners.
+    fn fetch_release<F:OpenFile>(&mut self, files:&[Arc<F>], index:usize, live:&mut Vec<Arc<F>>, amount:usize) -> (prior:usize)
+        requires index < files.len(), amount == 1,
+        ensures {
+            let owner = files@[index as int];
+            &&& prior > 0 && strong(files@.skip(index as int),owner.slot()) <= prior && *final(live) == *old(live)
+            &&& prior == 1 ==> forall|i:int| 0<=i<old(live).len() ==> (#[trigger] old(live)@[i]).slot() != owner.slot()
+            &&& final(self).history() == old(self).history().push((
+                Call::ArcReleased(owner.slot(),owner.description(),prior),Reply::Done))
+        },
+            final(self).table() == old(self).table(), final(self).pid() == old(self).pid(),
             final(self).flag_frame() == old(self).flag_frame(),
-            native_commit::unchanged_history(old(self),final(self)),
+            native_commit::unchanged_slots(old(self),final(self)),
         no_unwind;
 
     fn acquire_last<F:OpenFile>(&mut self, owner:&Arc<F>, prior:usize)
@@ -394,20 +401,19 @@ pub(super) trait Runtime: ArcDrop {
         no_unwind;
 }
 
-fn release_one<K:ArcDrop,F:OpenFile>(io:&mut K,owner:&Arc<F>) -> (prior:usize)
-    ensures prior > 0,
-        if prior == 1 {
-            &&& close_attempt(old(io),final(io),owner.slot())
-            &&& owner.slot() <= i32::MAX && native_commit::borrowed(current_slots(old(io)),owner.slot() as i32,owner.description())
-                ==> closed_owner(old(io),final(io),owner.slot(),owner.description())
-        }
-        else { native_commit::unchanged_history(old(io),final(io)) },
+fn release_one<K:ArcDrop,F:OpenFile>(io:&mut K,files:&[Arc<F>], index:usize,live:&mut Vec<Arc<F>>) -> (prior:usize)
+    requires index < files.len(),
+    ensures prior > 0, strong(files@.skip(index as int),files@[index as int].slot()) <= prior, *final(live) == *old(live),
+        prior == 1 ==> forall|i:int| 0<=i<old(live).len() ==> (#[trigger] old(live)@[i]).slot() != files@[index as int].slot(),
+        final(io).history().len()==old(io).history().len()+if prior==1 {2int} else {1int},
+        sampled(final(io),old(io).history().len() as int,files@[index as int],prior),
         retains(old(io),final(io)),
-        final(io).table() == if prior == 1 { old(io).table().remove(owner.slot()) } else { old(io).table() },
+        final(io).table() == if prior == 1 { old(io).table().remove(files@[index as int].slot()) } else { old(io).table() },
         final(io).pid() == old(io).pid(),
         final(io).flag_frame() == old(io).flag_frame(),
     no_unwind
 {
+    let owner=&files[index];
     include!(concat!(env!("NATIVE_ARC"), "/drop-occurrence.rs"))
 }
 
@@ -438,46 +444,76 @@ proof fn summarize<F:OpenFile>(owners:Seq<Arc<F>>,log:Seq<usize>,owner:Arc<F>,pr
     }
 }
 
-// In drop order, only the last strong occurrences have Linux effects.
-pub(super) open spec fn last_slots<F:OpenFile>(owners:Seq<Arc<F>>,priors:Seq<usize>) -> Seq<u32>
-    decreases owners.len(),
-{
-    if owners.len() == 0 || priors.len() != owners.len() { Seq::empty() }
-    else {
-        let slots = last_slots(owners.drop_last(),priors.drop_last());
-        if priors.last() == 1 { slots.push(owners.last().slot()) } else { slots }
-    }
+// Every occurrence observes a positive prior at its own decrement.
+// A last owner alone adds the immediate Linux close, including its reply.
+pub(super) open spec fn sampled<K:Observations,F:OpenFile>(io:&K,i:int,owner:Arc<F>,prior:usize) -> bool {
+    let h=io.history();
+    &&& 0<=i<h.len() && prior>0
+    &&& h[i]==(Call::ArcReleased(owner.slot(),owner.description(),prior),Reply::Done)
+    &&& io.slots_at(i)==io.slots_at(i+1)
+    &&& prior==1 ==> i+1<h.len() && attempted(io,(i+1) as nat,(h.len()-i-2) as nat,owner.slot())
 }
 
-pub(super) open spec fn closes<K:Observations>(before:&K,after:&K,slots:Seq<u32>) -> bool {
-    &&& retains(before,after)
-    &&& after.history().len() == before.history().len()+slots.len()
-    &&& forall|i:int| 0 <= i < slots.len() ==>
-        attempted(after,before.history().len(),(slots.len()-i-1) as nat,#[trigger] slots[i])
+// Each earlier last release contributes one more event to the prefix.
+pub(super) open spec fn extent(priors:Seq<usize>) -> int {
+    priors.len() as int+priors.filter(|p:usize| p==1).len()
 }
 
-proof fn append_close<K:Observations>(start:&K,before:&K,after:&K,slots:Seq<u32>,fd:u32,last:bool)
-    requires closes(start,before,slots), retains(before,after),
-        if last { close_attempt(before,after,fd) } else { native_commit::unchanged_history(before,after) },
-    ensures closes(start,after,if last { slots.push(fd) } else { slots }),
+pub(super) open spec fn decrements<K:Observations,F:OpenFile>(
+    before:&K,after:&K,owners:Seq<Arc<F>>,priors:Seq<usize>,
+) -> bool {
+    &&& retains(before,after) && priors.len()==owners.len()
+    &&& after.history().len()==before.history().len()+extent(priors)
+    &&& forall|i:int| 0<=i<owners.len() ==>
+        sampled(after,before.history().len()+extent(priors.take(i)),#[trigger] owners[i],priors[i])
+}
+
+proof fn append_decrement<K:Observations,F:OpenFile>(
+    start:&K,before:&K,after:&K,owners:Seq<Arc<F>>,priors:Seq<usize>,owner:Arc<F>,prior:usize,
+)
+    requires decrements(start,before,owners,priors), retains(before,after),
+        after.history().len()==before.history().len()+if prior==1 {2int} else {1int},
+        sampled(after,before.history().len() as int,owner,prior),
+    ensures decrements(start,after,owners.push(owner),priors.push(prior)),
 {
     retain(start,before,after);
-    let out = if last { slots.push(fd) } else { slots };
-    assert forall|i:int| 0 <= i < out.len() implies
-        attempted(after,start.history().len(),(out.len()-i-1) as nat,#[trigger] out[i]) by {
-        if i < slots.len() {
-            let j = start.history().len()+i;
-            assert(out[i] == slots[i]);
-            assert(after.history()[j] == before.history()[j]);
-            assert(after.slots_at(j) == before.slots_at(j));
-            assert(after.slots_at(j+1) == before.slots_at(j+1));
-        }
+    priors.lemma_filter_push(prior,|p:usize| p==1);
+    let files=owners.push(owner);
+    let counts=priors.push(prior);
+    assert forall|i:int| 0<=i<files.len() implies
+        sampled(after,start.history().len()+extent(counts.take(i)),#[trigger] files[i],counts[i]) by {
+        if i<owners.len() {
+            let j=start.history().len()+extent(priors.take(i));
+            assert(files[i]==owners[i] && counts[i]==priors[i]);
+            assert(counts.take(i) =~= priors.take(i));
+            assert(after.history()[j]==before.history()[j]);
+            assert(after.slots_at(j)==before.slots_at(j));
+            assert(after.slots_at(j+1)==before.slots_at(j+1));
+            if priors[i]==1 {
+                assert(after.history()[j+1]==before.history()[j+1]);
+                assert(after.slots_at(j+2)==before.slots_at(j+2));
+            }
+        } else { assert(counts.take(i) =~= priors); }
     }
 }
 
-pub(super) fn release_arcs<K:ArcDrop,F:OpenFile>(io:&mut K, owners:&[Arc<F>]) -> (r:Ghost<Seq<usize>>)
-    ensures retired(owners@,r@,old(io).table(),final(io).table()),
-        closes(old(io),final(io),last_slots(owners@,r@)),
+pub(super) open spec fn kept<F:OpenFile>(live:Seq<Arc<F>>,start:DescriptorTable,after:DescriptorTable) -> bool {
+    forall|j:int| 0<=j<live.len() ==> {
+        let fd=(#[trigger] live[j]).slot();
+        start.contains_key(fd) ==> after.contains_key(fd) && after[fd]==start[fd]
+    }
+}
+
+// The raw prior can include external siblings. It cannot exclude any
+// occurrence whose turn in this slice has not yet arrived.
+pub(super) open spec fn includes_pending<F:OpenFile>(owners:Seq<Arc<F>>,priors:Seq<usize>) -> bool {
+    forall|i:int| 0<=i<priors.len() ==> strong(owners.skip(i),owners[i].slot()) <= #[trigger] priors[i]
+}
+
+pub(super) fn release_arcs<K:ArcDrop,F:OpenFile>(io:&mut K, owners:&[Arc<F>],live:&mut Vec<Arc<F>>) -> (r:Ghost<Seq<usize>>)
+    ensures *final(live)==*old(live), kept(old(live)@,old(io).table(),final(io).table()),
+        retired(owners@,r@,old(io).table(),final(io).table()),
+        decrements(old(io),final(io),owners@,r@), includes_pending(owners@,r@),
         final(io).pid() == old(io).pid(),
         final(io).flag_frame() == old(io).flag_frame(),
     no_unwind
@@ -486,24 +522,18 @@ pub(super) fn release_arcs<K:ArcDrop,F:OpenFile>(io:&mut K, owners:&[Arc<F>]) ->
     let ghost status = Seq::<usize>::empty();
     let mut i = 0;
     while i < owners.len()
-        invariant i <= owners.len(), retired(owners@.take(i as int),status,initial,io.table()),
-            closes(old(io),io,last_slots(owners@.take(i as int),status)),
+        invariant i <= owners.len(), *live==*old(live), kept(old(live)@,initial,io.table()),
+            retired(owners@.take(i as int),status,initial,io.table()),
+            decrements(old(io),io,owners@.take(i as int),status), includes_pending(owners@,status),
             io.pid() == old(io).pid(),
             io.flag_frame() == old(io).flag_frame(),
         decreases owners.len() - i,
     {
         let ghost before = io.table();
         let ghost prefix = *io;
-        let prior = release_one(io,&owners[i]);
+        let prior = release_one(io,owners,i,live);
         proof {
-            append_close(old(io),&prefix,io,last_slots(owners@.take(i as int),status),owners@[i as int].slot(),prior == 1);
-            let batch = owners@.take(i as int);
-            let next = batch.push(owners@[i as int]);
-            assert(next.drop_last() =~= batch);
-            assert(status.push(prior).drop_last() =~= status);
-            assert(last_slots(next,status.push(prior)) == if prior == 1 {
-                last_slots(batch,status).push(owners@[i as int].slot())
-            } else { last_slots(batch,status) }) by { reveal_with_fuel(last_slots,2); }
+            append_decrement(old(io),&prefix,io,owners@.take(i as int),status,owners@[i as int],prior);
             summarize(owners@.take(i as int),status,owners@[i as int],prior,initial,before,io.table());
             assert(owners@.take(i as int).push(owners@[i as int]) =~= owners@.take(i as int + 1));
             status = status.push(prior);
@@ -542,7 +572,7 @@ fn drop_box<K:Runtime>(flags:&mut LinuxFlags<K,Lease>, entry:&mut CommandHook)
             let ghost before_close = flags.0;
             proof { use_type_invariant(&*flags); flags.0.descriptor_cut(); }
             let prior = match hook.retained() {
-                HookFiles::Shared(files) => release_arcs(&mut flags.0,files),
+                HookFiles::Shared(files) => release_arcs(&mut flags.0,files,&mut Vec::new()),
                 HookFiles::Owned(file) => {
                     flags.0.drop_file(file);
                     let ghost count=seq![1usize];

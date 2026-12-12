@@ -1,140 +1,109 @@
-//! Interpret the public scanner on its borrowed bytes or the pinned Unix exact-read loop.
+//! Each scan extends the admitted artifact's actual positioned-read history.
 
-use crate::elf_exact_read::pread::{Kernel, Scoped};
-use crate::elf_exact_read::{self as exact, Error, Reader as _};
+use crate::elf_exact_read::Allocator;
+use crate::native_artifact::{self as artifact, Artifact, Backing, Error, FileArtifact, Kernel};
 use crate::positioned::{self, Read, Reader as _};
 use crate::scan::{has_candidate, scan_candidates};
+use crate::staged::{OpenFile, same_descriptor};
 use vstd::prelude::*;
 
 verus! {
 
-spec fn block_refines(
-    image: Seq<u8>, calls: Seq<exact::Call>, start: nat, end: nat, block: Read<Error>,
-) -> bool {
-    &&& start < end <= calls.len()
-    &&& exact::ended(block.offset as int, block.offset + block.length, start, calls.take(end as int),
-        match block.reply { Ok(_) => Ok(()), Err(e) => Err(e) })
-    &&& block.reply is Ok ==> positioned::from_image(image,block)
+// Successful blocks deliver the current image. A failed block still has
+// an exact native read attempt, including earlier short transfers.
+spec fn block_refines<K:Kernel>(before:K, after:K, read:Read<Error>) -> bool {
+    let status = match read.reply { Ok(_) => Ok(()), Err(e) => Err(e) };
+    &&& read.reply is Ok ==> positioned::from_image(before.bytes(),read)
+    &&& read.reply matches Err(e) ==> e is Os || e == Error::UnexpectedEof
+    &&& exists|bytes:Seq<u8>| #[trigger] bytes.len() == read.length &&
+        (read.reply is Ok ==> read.reply == Ok(bytes)) &&
+        artifact::read_attempt(before,after,read.offset,bytes,status)
 }
 
-// Every completed block consumes a contiguous segment of the positioned calls.
-spec fn block_history(
-    image: Seq<u8>, calls: Seq<exact::Call>, cuts: Seq<nat>, blocks: Seq<Read<Error>>,
-) -> bool {
-    &&& cuts.len() == blocks.len() + 1
-    &&& cuts[0] == 0
-    &&& cuts.last() == calls.len()
-    &&& forall|i:int| 0 <= i < blocks.len() ==> block_refines(
-        image,calls,cuts[i],cuts[i+1],#[trigger] blocks[i])
+// The schedule is local to this invocation. Its first block starts at
+// the state left by the preceding artifact operation.
+spec fn history<K:Kernel>(start:K, end:K, reads:Seq<Read<Error>>) -> bool
+    decreases reads.len(),
+{
+    &&& same_descriptor(&start,&end) && start.bytes() == end.bytes()
+    &&& start.buffered() == end.buffered() && artifact::retains(&start,&end)
+    &&& start.read_frame() == end.read_frame()
+    &&& if reads.len() == 0 { start == end } else {
+        exists|prior:K| #[trigger] block_refines(prior,end,reads.last()) && history(start,prior,reads.drop_last())
+    }
 }
 
-struct PositionedFile<K: Kernel>(Scoped<K>, Ghost<Seq<Read<Error>>>, Ghost<Seq<nat>>);
-
-impl<K: Kernel> positioned::Reader for PositionedFile<K> {
-    closed spec fn reads(&self) -> Seq<Read<Error>> { self.1@ }
-    closed spec fn source(&self) -> (i32, Seq<u8>) { (self.0.descriptor(),self.0.image()) }
-    closed spec fn admissible(&self) -> bool {
-        &&& self.0.permitted_calls().contains(self.0.calls())
-        &&& block_history(self.0.image(), self.0.calls(), self.2@, self.1@)
+impl<K:Kernel,A:Allocator> positioned::Reader for Backing<K,A> {
+    closed spec fn image(&self) -> Seq<u8> { self.kernel.bytes() }
+    closed spec fn carries(&self, end:&Self, reads:Seq<Read<Error>>) -> bool {
+        &&& self.operations == end.operations && self.allocator == end.allocator
+        &&& history(self.kernel,end.kernel,reads)
     }
     type Error = Error;
 
-    fn read(&mut self, offset: u64, block: &mut [u8]) -> Result<(), Error> {
-        let ghost prior = self.0.calls();
-        let ghost cuts = self.2@;
-        let ghost blocks = self.1@;
-        let ghost length = block.len();
+    fn read(&mut self, offset:u64, block:&mut [u8]) -> (r:Result<(),Error>) {
         let result = include!(concat!(env!("NATIVE_STORE_SCAN"), "/read.rs"));
-        let ghost receipt = Read { offset, length, reply: match result {
-            Ok(()) => Ok(block@), Err(error) => Err(error),
-        }};
-        let ghost next = self.0.calls();
+        let ghost q = positioned::receipt(offset,block@,result);
         proof {
-            assert(prior.is_prefix_of(next));
-            assert(next.len() > prior.len()) by {
-                if next.len() <= prior.len() {
-                    if result is Ok { assert(exact::read_cursor(offset as int,offset+length,prior.len(),next,result) == Some(offset as int)); }
-                    else { assert(exact::read_cursor(offset as int,offset+length,prior.len(),next,result) is None); }
-                }
-            }
-            let extended = blocks.push(receipt);
-            let bounds = cuts.push(next.len());
-            let image = self.0.image();
-            assert forall|i:int| 0 <= i < extended.len() implies block_refines(
-                image,next,bounds[i],bounds[i+1],#[trigger] extended[i]) by {
-                if i < blocks.len() {
-                    assert(block_refines(image,prior,cuts[i],cuts[i+1],blocks[i]));
-                    assert(next.take(cuts[i+1] as int) =~= prior.take(cuts[i+1] as int));
-                } else {
-                    assert(next.take(next.len() as int) =~= next);
-                }
+            if let Ok(unit) = result { assert(unit == ()); }
+            assert(block_refines(old(self).kernel,self.kernel,q));
+            assert forall|start:&Self,reads:Seq<Read<Error>>| #[trigger] start.carries(old(self),reads)
+                implies start.carries(self,reads.push(q)) by {
+                assert(reads.push(q).drop_last() =~= reads);
+                assert(block_refines(old(self).kernel,self.kernel,reads.push(q).last()));
             }
         }
-        self.1 = Ghost(blocks.push(receipt));
-        self.2 = Ghost(cuts.push(next.len()));
         result
     }
 }
 
-struct FileArtifact<K: Kernel> { file: PositionedFile<K>, size: u64 }
-
-impl<K: Kernel> FileArtifact<K> {
-    fn handle(&mut self) -> (file: &mut PositionedFile<K>)
+impl<K:Kernel,A:Allocator> FileArtifact<K,A> {
+    fn handle(&mut self) -> (file:&mut Backing<K,A>)
         ensures *file == old(self).file, final(self).file == *final(file),
             final(self).size == old(self).size,
     { include!(concat!(env!("NATIVE_STORE_SCAN"), "/handle.rs")) }
 }
 
-enum Artifact<'a, K: Kernel> { Bytes(&'a [u8]), File(FileArtifact<K>) }
-
-impl<K: Kernel> Artifact<'_, K> {
-    fn size(&self) -> (size: u64)
-        ensures size == match self { Artifact::Bytes(bytes) => bytes.len() as u64, Artifact::File(open) => open.size },
-    { include!(concat!(env!("NATIVE_STORE_SCAN"), "/size.rs")) }
-}
-
-proof fn successful_blocks(reads: Seq<Read<Error>>, size: u64)
-    requires positioned::scheduled(reads,size), reads.len() == 0 || reads.last().reply is Ok,
-    ensures reads.all(|read: Read<Error>| read.reply is Ok),
+proof fn successful_blocks<K:Kernel>(start:K, end:K, reads:Seq<Read<Error>>, size:u64)
+    requires history(start,end,reads), positioned::scheduled(reads,size),
+        reads.len() == 0 || reads.last().reply is Ok,
+    ensures reads.all(|read:Read<Error>| positioned::from_image(start.bytes(),read)),
     decreases reads.len(),
 {
     if reads.len() > 0 {
-        let prior = reads.drop_last();
-        successful_blocks(prior,size);
+        let prior = choose|prior:K| #[trigger] block_refines(prior,end,reads.last()) && history(start,prior,reads.drop_last());
+        successful_blocks(start,prior,reads.drop_last(),size);
         broadcast use Seq::lemma_all_push;
-        assert(reads =~= prior.push(reads.last()));
+        assert(reads =~= reads.drop_last().push(reads.last()));
     }
 }
 
-fn contains_store_hash_candidate<K: Kernel>(output: &mut Artifact<'_, K>) -> (r: Result<bool, Error>)
-    requires *old(output) matches Artifact::File(open) ==> open.file.1@.len() == 0
-        && open.size <= open.file.0.image().len() && open.file.admissible(),
-    ensures
+spec fn scanned<K:Kernel,A:Allocator>(before:&Backing<K,A>, after:&Backing<K,A>, size:u64, r:Result<bool,Error>) -> bool {
+    exists|reads:Seq<Read<Error>>| #[trigger] before.carries(after,reads) && positioned::finished(reads,size,r)
+}
+
+fn contains_store_hash_candidate<K:Kernel,A:Allocator>(output:&mut Artifact<'_,K,A>) -> (r:Result<bool,Error>)
+    requires old(output).ready(),
+    ensures final(output).ready(), final(output).image() == old(output).image(),
+        final(output).descriptor() == old(output).descriptor(), final(output).buffered() == old(output).buffered(),
+        r is Ok ==> r == Ok(has_candidate(old(output).image())),
+        r matches Err(e) ==> e is Os || e == Error::UnexpectedEof,
+        old(output).image().len() < crate::scan::HASH_LEN ==> r == Ok(false) && *final(output) == *old(output),
         match (*old(output), *final(output)) {
-            (Artifact::Bytes(before), Artifact::Bytes(after)) => before == after && r == Ok(has_candidate(before@)),
-            (Artifact::File(before), Artifact::File(after)) => {
-                &&& before.size == after.size
-                &&& before.file.0.descriptor() == after.file.0.descriptor()
-                &&& before.file.0.image() == after.file.0.image()
-                &&& positioned::finished(after.file.1@, before.size, r)
-                &&& block_history(after.file.0.image(), after.file.0.calls(), after.file.2@, after.file.1@)
-                &&& r is Ok && before.size == before.file.0.image().len() ==>
-                    r == Ok(has_candidate(before.file.0.image()))
-            },
+            (Artifact::Bytes(before), Artifact::Bytes(after)) => before == after && r is Ok,
+            (Artifact::File(before), Artifact::File(after)) =>
+                before.size == after.size && scanned(&before.file,&after.file,before.size,r),
             _ => false,
         },
-
 {
     let result = include!(concat!(env!("NATIVE_STORE_SCAN"), "/dispatch.rs"));
     proof {
-        if let Artifact::File(open) = &*output {
-            let image = open.file.0.image();
-            if result is Ok && open.size == image.len() {
-                let reads = open.file.1@;
-                successful_blocks(reads,open.size);
-                assert forall|i:int| 0 <= i < reads.len() implies
-                    positioned::from_image(image,#[trigger] reads[i]) by {}
-                positioned::successful_image(image,reads,open.size,result);
+        if let (Artifact::File(before),Artifact::File(after)) = (&*old(output),&*output) {
+            let reads = choose|reads:Seq<Read<Error>>| #[trigger] before.file.carries(&after.file,reads)
+                && positioned::finished(reads,before.size,result);
+            if result is Ok {
+                successful_blocks(before.file.kernel,after.file.kernel,reads,before.size);
+                positioned::successful_image(before.file.image(),reads,before.size,result);
             }
         }
     }

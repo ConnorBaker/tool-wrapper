@@ -32,13 +32,15 @@ verus! {
     pub(super) enum Request { Key, Header, Table, Bounds(u64,u64) }
     pub(super) enum Read<E> {
         Header(u64, Result<(),E>),
-        Table(u64, u64, Result<(),E>),
+        // Record the owner after the caller fills it. Equal bytes or a
+        // recycled numeric address alone do not identify that destination.
+        Table(u64, u64, Result<Vec<u8>,E>),
         Unissued(Request,E),
     }
     pub(super) open spec fn fault<E>(event:Read<E>) -> Option<E> {
         match event {
-            Read::Header(_,reply) | Read::Table(_,_,reply) => match reply {Ok(()) => None,Err(e) => Some(e)},
-            Read::Unissued(_,error) => Some(error),
+            Read::Header(_,Err(e)) | Read::Table(_,_,Err(e)) | Read::Unissued(_,e) => Some(e),
+            _ => None,
         }
     }
     pub(super) open spec fn errors<E>(events:Seq<Read<E>>) -> Seq<E> {
@@ -54,12 +56,12 @@ verus! {
     pub(super) open spec fn report<E,T>(reply:Result<T,E>) -> Result<(),E> {
         match reply {Ok(_) => Ok(()),Err(e) => Err(e)}
     }
-    pub(super) open spec fn table_history<E,T>(before:Seq<Read<E>>, after:Seq<Read<E>>,
-        start:u64, size:u64, reply:Result<T,E>) -> bool {
+    pub(super) open spec fn table_history<E>(before:Seq<Read<E>>, after:Seq<Read<E>>,
+        start:u64, size:u64, reply:Result<Vec<u8>,E>) -> bool {
         if reply is Ok && size == 0 {
             after == before
         } else {
-            (size > 0 && after == before.push(Read::Table(start,size,report(reply)))) ||
+            (size > 0 && after == before.push(Read::Table(start,size,reply))) ||
                 (reply matches Err(e) && (after == before.push(Read::Unissued(Request::Table,e))
                     || after == before.push(Read::Unissued(Request::Bounds(start,size),e))))
         }
@@ -96,7 +98,7 @@ proof_trait! {
 
 proof_trait! {
     trait TableIo: Reader {
-        spec {}
+        spec { type Placement: crate::metadata_cache::Placement; }
         fn read(&mut self, start:u64, len:u64) -> (r:Result<Vec<u8>,Self::Error>) {
             requires old(self).ready(), start >= 8,
             ensures table_history(old(self).history(),final(self).history(),start,len,r),
@@ -131,12 +133,13 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).ready(), range matches Some(region) ==> region.start >= 8,
     ensures match range {
-            Some(region) => table_history(old(io).history(),final(io).history(),region.start,region.size,r),
+            Some(region) => table_history(old(io).history(),final(io).history(),region.start,region.size,
+                match r {Ok(table) => Ok(table.bytes), Err(e) => Err(e)}),
             None => final(io).history() == old(io).history(),
         },
         retained(old(io),final(io)),
         measured(old(io).faults(),final(io).faults(),r),
-        r matches Ok(table) ==> from_range(old(io).image(), range, &table),
+        r matches Ok(table) ==> from_range(old(io).image(), range, &table) && received(final(io).history(),&table),
         old(io).resources_available() &&
             (range matches Some(region) ==> region.size <= usize::MAX && region.start as int + region.size <= old(io).image().len()) ==> r is Ok,
 ))]
@@ -160,6 +163,11 @@ pub(super) fn load_table<I: TableIo>(
 }
 
 verus! {
+    pub(super) open spec fn received<E>(history:Seq<Read<E>>, table:&Table) -> bool {
+        table.bytes.len() == 0 || (history.len() > 0 &&
+            history.last() == Read::Table(table.start,table.bytes.len() as u64,Ok(table.bytes)))
+    }
+
     pub(super) open spec fn from_range(image: Seq<u8>, range: Option<TableRange>, table: &Table) -> bool {
         &&& located(image,table.start as int,table.bytes@)
         &&& match range {

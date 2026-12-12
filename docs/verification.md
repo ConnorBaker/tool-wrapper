@@ -95,12 +95,14 @@ obligations found while joining the proofs.
 | Public completion preserves the child's wait word through propagation. | [Producer completion](../proof/public_producer.rs) and [report projection](../proof/report_cli.rs) use the [same live caller](../proof/native_exit_signal.rs) after retirement. Replacing a terminal delivery with a fallback byte or resuming the caller fails Verus. | Intervening effects return on that thread. Linux supplies arrival and delivery at the observed operations. |
 | Each returning library failure reports on the process at the reporting lock. | [Library entry](../proof/library_entry.rs) acquires one [stderr observer](../proof/native_diagnostic.rs) on failure and none on success. Caching one before the callback or taking two fails. | The lock samples the current PID, descriptor table and write history. The callback may have changed them. Each write uses the stated stability contract. |
 | The static shim stops at the failing startup or transfer operation. | [Initialization](../proof/rust_startup.rs) identifies the final runtime check. [Invocation](../proof/exec_runtime.rs) binds the self-link lookups and [SIGPIPE requests](../proof/native_invocation.rs) to the attempt. The [shutdown history](../proof/static_exit.rs) starts at entry. Inventing a stack failure, skipping lookup, changing the initial hook word, adding a signal request or beginning shutdown early fails. | Returning runtime calls, stable executable identity, kernel observations and successful replacement semantics. Fatal initialization has no normal exit receipt. |
-| The static shim reaches the vendor request under ordinary successful observations. | [Both entry points](../proof/exec_runtime.rs) derive the request from startup observations and the result from the new request's reply. Substituting environment rows for arguments or predicting byte 1 for a failed exec breaks the caller proof. | All three standard stream queries succeed. Thread installation, runtime checks, SIGPIPE setup and path lookup have no terminal failure. Cleanup progress is separate. |
+| The static shim reaches the vendor request under ordinary successful observations for any initial standard streams. | [Both entry points](../proof/exec_runtime.rs) derive issuance from startup, lookup and [Linux setup observations](../proof/native_invocation.rs). A duplicate descriptor request, admitting `EINTR` as success or using errno after the diagnostic guard breaks verification. | Thread installation succeeds. Runtime checks, SIGPIPE assignments and lookup have no terminal failure. Each requested `F_SETFD` returns zero or `-EBADF`. Cleanup progress is separate. |
 | Installed standard streams follow the terminal constructor replies. | [Packaged entry](../proof/exec_runtime.rs) derives the installed descriptions and SIGPIPE disposition from the four [terminal replies](../src/process/caller.rs). Keeping a live descriptor despite a failed query, losing stderr or restoring ignored SIGPIPE without a successful query fails. | Linux and startup primitives supply the [stated image and query effects](./io-model.md#process-effects). |
 | A configured environment survives launch. | [Command image](../proof/native_pipes.rs), [raw snapshot](../proof/supervised_command.rs) and [lookup](../proof/launch_channel.rs) distinguish an explicit clear, inherited rows and edits. Dropping a clear or decoding an empty snapshot fails. | Caller hooks may change cwd and environment. Live pointer storage and the pinned Rust locks are required. |
 | Each GNU word callback contributes exactly its observed occurrence. | The [private editor](../proof/response_walker.rs) records a decision on invocation. An extra call during validation fails. The [stage law](../src/files/staged.rs) and [traversal](../src/response/replay.rs) retain earlier slots through the returned staging table. Replacing the table with its initial value fails. | External callbacks preserve the internal stage slots and flags. Later consumer reads assume stable objects. |
+| All four GNU operations use the supplied callback and retain the reached prefix. | The [public projection and callback](../proof/response_walker.rs) check the decision at each word. [Replay](../src/response/replay.rs) admits a stage only after a replacement. The proof rejects an invented edit, a skipped visit, an invented break and an ignored stop. | A returning visitor can observe words and perform its own effects. It cannot ask the walker to replace one. A caller may stop only through an until variant. |
 | The GNU walk stops at the actual word, read, validation, depth check or stage. | [Failure propagation](../src/response/replay.rs) and the [GNU session](../proof/response_walker.rs) keep the stopping occurrence, requested spelling and original cause. Converting a file failure into a break, changing its source or selecting a different request fails. | Only the callback can request a break. Custom grammars and user callbacks supply their own results. |
-| Disposal of the walker's files preserves the actual release observations. | The [session](../src/response/replay.rs) passes the [observed end](../proof/response_walker.rs) through each public projection. Only a replacement carries the owners out. On every other returning path the [pinned vector and Arc drops](../nix/native-arc.nix) use the [same release proof](../proof/command_drop.rs) as command cleanup. Using the pre-drop table, losing the returned counts or closing an extra descriptor fails. | The editor destructor returns and respects private stages. Each atomic decrement observes the live strong count. Interrupted or aborted destructors are outside this returning claim. |
+| The editor, byte budget and file owners advance together. | Each [native step](../proof/response_walker.rs) starts with the actor, remaining bytes, callback and retained owners left by the preceding reply. The [word decision](../src/response/replay.rs) separates the retained vector and the uncommitted remainder. [Walker](../src/response.rs) drops the latter at the call site. Using another editor or starting with a zero budget used to pass. Both now fail, as do losing the release or the editor destructor. | The callback controls any handles it removes or keeps separately. Each decrement counts all other live occurrences for that file. Private registered slots remain stable across caller effects. |
+| Disposal of the walker's files preserves the actual release observations. | The [session](../src/response/replay.rs) passes the [observed end](../proof/response_walker.rs) through each public projection. Only a replacement carries the owners out. On every other returning path the [pinned vector and Arc drops](../nix/native-arc.nix) use the [same release proof](../proof/command_drop.rs) as command cleanup. Reporting a different count even with identical close behavior, using the pre-drop table or closing twice fails. | The editor destructor returns and respects private stages. Each atomic decrement observes the live strong count. Interrupted or aborted destructors are outside this returning claim. |
 | GNU reads and stages use one descriptor table. | [Regular input](../proof/response_open.rs) and the [GNU session](../proof/response_walker.rs) preserve the exact path, owner, requests, bytes and cause in order. Duplicating a lookup, swapping measure and rewind, skipping a release, losing the history or returning empty bytes instead fails. Every temporary open uses a free slot. Each read preserves earlier [stages](../src/files/staged.rs) at every descriptor observation and restores the table on return. A reader starting from a separate table fails the session proof. | Linux supplies the observations. Allocation, user callbacks and repeated interruptions have the [file read premises](./io-model.md#file-reads). |
 | Each exact positioned transfer retains its physical calls. | [Transfer law](../proof/transfers.rs), [read](../proof/elf_exact_read.rs) and [write](../proof/artifact_exact_write.rs) keep the original descriptor, offset, capped length, reply and errno consumption. Reducing a request or sampling errno twice fails even with the same result. | Stable descriptor and initialized buffers. Libc supplies the signed return and thread-local errno. |
 | Each planned ELF payload visit advances this editor once. | [Visit semantics](../src/artifact/sections.rs) use the caller’s state before and after the actual reborrow. [Adapter](../proof/elf_wire_admission.rs) starts at the metadata endpoint. [Transfer frames](../proof/native_artifact.rs) preserve control and opposing histories. Omitting, doubling or inverting the call, issuing an extra read, reporting allocation failure on a read or write error, and fabricating a read errno each fail. | The editor can be called again after its own returning prefixes and retains the slice extent. Other caller effects and unwinding remain external. |
@@ -110,9 +112,10 @@ obligations found while joining the proofs.
 | A new marker is checked through the file that created it. | [Open options](../proof/native_pipes.rs) and [creation](../proof/scratch_acquire.rs) preserve every retry and the status receipt through close. Dropping exclusivity, skipping descriptor zero, retrying another error, changing errno or propagating it before close fails. | [Local open and metadata assumptions](./io-model.md#scratch-directory-contents). Each retry sequence returns. |
 | Staging reservation leaves the caller's descriptors alone. | [Reservation](../proof/native_reservation.rs) preserves the history and every prior table into the [builder handoff](../proof/native_parent.rs). Erasing a table at seed generation, after mkdir or on builder rejection fails. [Publication](../proof/native_publication_io.rs) rejects changed rename exclusivity and a missing parent owner. | Seed acquisition can use time, thread state and TLS. It returns without effects on the modeled descriptors. |
 | A staged command retires before publishing or removing its owner. | [Command return](../proof/native_parent.rs) and [staged completion](../proof/public_publication.rs) share the builder’s real launch image, captured descriptors and silent diagnostics. Only the actual retained pathname selects the cleanup namespace. Changing it, losing earlier samples or omitting the owner after publication fails. | Returning builder and editor, descriptor correspondence at handoff and a stable local namespace during removal. A callback can change the binding before removal. |
+| Each scratch admission retains its own samples across retries. | [Acquisition](../src/scratch/acquire.rs) preserves completed checks even on descriptor reuse. [Release](../src/scratch/cleanup.rs) keeps the independently locked sample through later lookup and removal. [Public proofs](../proof/scratch_public.rs) reject extra reads at either boundary, a missing earlier candidate or losing the sampled identity. | Linux and libc supply the raw status operations at each cut. Intervening code retains the descriptor history. No global log of raw status calls is assumed across external callbacks. |
 | Scratch descriptor metadata identifies this open file. | The [raw legacy](../proof/native_directory_stat.rs) and [extended](../proof/native_path_status.rs) replies identify the [open description](../proof/native_metadata.rs). [Acquisition](../proof/scratch_acquire.rs) and [release](../proof/scratch_lease.rs) use the actual [sample](../proof/native_fd_status.rs). Extra unreported GNU or musl reads fail the receipt law. A substituted [release report](../proof/scratch_public.rs) fails even with correct cleanup. | The description identifies one lifetime. Reopening the directory samples the same inode. The musl procfs fallback needs stable procfs resolution. |
 | A thin archive stops at the first malformed header, read failure or reservation refusal. | [Selection](../src/archive/thin.rs) constrains the physical cursor. The [public visitor](../proof/archive_thin_api.rs) connects reader states to requests and error payloads through [key growth](../proof/archive_hash.rs). A hidden read, a later read past invalid syntax, turning refusal into malformed input or changing allocation failure into capacity overflow fails. | Successful reads describe the stable image. Callbacks return. The allocation primitive reports its result and boxing an error succeeds. |
-| The callback receives the selected range of the retained header or name table. | The [resolver and callback](../proof/archive_api.rs) use the [same slice indexing proof](../proof/elf_wire_admission.rs) as ELF. Substituting equal bytes at another displacement fails. | Rust supplies slice pointers, provenance and live storage. The [native test](../src/archive.rs) checks table allocation continuity from read to callback on concrete inputs. |
+| The callback receives the selected range of the retained header or name table. | The [reader](../proof/archive_thin_api.rs) records the filled vector. [Retention](../src/archive/index.rs) and [dispatch](../src/archive/thin.rs) keep that owner. The [callback](../proof/archive_api.rs) uses the [ELF slice proof](../proof/elf_wire_admission.rs) to derive the selected displacement. Copies at the read, retention or dispatch site fail, as does a different offset with equal bytes. | Rust supplies initialized bytes and the live vector's data address for each borrow. Moving the vector preserves its allocation. The [native test](../src/archive.rs) compares the reader destination and callback addresses during a visit. |
 | Conditional archive success requires finite storage. | [Header bounds](../src/archive/thin.rs) limit the number of retained indices and keys. The [collector](../proof/archive_thin_api.rs) and [hash table](../proof/archive_hash_transfer.rs) need the corresponding typed capacities. Positive key capacity no longer implies a successful maximum-size reservation. | Runtime layouts and allocations up to the specified per-type limits are available for this invocation. Larger requests may fail. |
 | A generated file uses the observed path, mode and file owner. | [Native edits](../proof/public_producer_direct.rs) keep the returning cleanup cut and [generated rewrites](../proof/generated_file.rs) read from the actor that observed the flags. The [shared rewrite](../src/artifact/rewrite.rs) retains the actual callback input and reply and the prior I/O prefix. A substituted path, omitted close or mode probe on a discarded copy fails. | Linux supplies the status and file operations. Callers retain a stable binding and own editor effects. |
 | One launch uses the same calling thread and Linux ABI. | [Invocation](../proof/native_task.rs) indexes the descriptor, signal and process ID actors. [Delivery](../proof/native_delivery.rs) and [parent session](../proof/native_parent.rs) reject a swapped PID and TID, a different libc family or a different architecture. | The observed PID and TID refer to this invocation. The two architectures are checked in their respective native builds. |
@@ -812,17 +815,23 @@ as command supervision. Swapping the two target selections fails verification.
 The `caller_result` postcondition starts with the new observations.
 An early CRT trap requires a failed
 [thread pointer installation](../proof/musl_libc_setup.rs).
-After thread setup, three successful standard stream queries leave no
-descriptor operation for the caller hook. In this case, excluding terminal
-runtime failures and failed path reads or SIGPIPE assignments before
-reporting suffices to prove exactly one vendor request. This premise allows
-empty path lookup and exec histories. The proof establishes that both grow.
-A missing stream may require a fallible descriptor operation. In that case
-the result still follows from the observed requests and the errno before
-reporting. Every exec request carries the inherited environment and the
-original argument bytes, using the installed basename when no argument
-was supplied. Successful transfer installs that request's image without
-shutdown.
+After thread setup the progress premise permits empty lookup and exec
+histories and any initial standard streams. The proof establishes that
+both histories grow. For each stream whose flag query ended in error, the
+[restoration adapter](../proof/native_invocation.rs) records the ABI request
+and signed Linux reply in slot order through the first failure. Each request
+records how many SIGPIPE assignments preceded it, placing the hook after
+reset and before any restoration of the ignored disposition. Zero marks
+a live descriptor and `-EBADF` confirms an absent one. Either permits the
+next request. A different negative reply ends setup with that errno.
+A failed launch assignment of SIGPIPE supplies `SIG_ERR` and the error
+read before reporting. Neither setup failure permits exec. A later
+diagnostic guard may overwrite errno. Rust startup's own failed assignment
+aborts without reading errno.
+
+Every exec request carries the inherited environment and original argument
+bytes, using the installed basename when no argument was supplied. Successful
+transfer installs that request's image without shutdown.
 
 The fixed and relocated CRT models supply both vector addresses from the same
 initial stack. The checked constructor invokes caller capture at its exact
@@ -1092,11 +1101,16 @@ alone consumes the slot. This also covers repeated captures of one slot.
 The [walker](../proof/response_walker.rs) samples the table after the
 editor destructor on both outcomes. An unchanged walk, break or error
 releases the actual accumulated vector there. The public proof keeps that
-sample, the final table and every observed prior count. Exactly the
+sample, the final table and every observed prior count. Both this batch
+and uncommitted files dropped at a callback record each atomic result
+against the actual slot and open description. This distinguishes counts
+of two and three even when both leave the table unchanged. Exactly the
 decrements that return one issue close requests, in vector order. The
 [batch lifetime proof](../proof/command_drop.rs) derives the surviving
-binding when the observed counts include all pending occurrences and
-reflect whether another owner remains at the last local decrement.
+binding from the last local decrement. The Rust atomic contract counts
+all pending occurrences and any independent retained collection. The
+proof leaves undisclosed sibling counts to the observed modification
+order.
 The caller supplies the effects of its callback, including any handles
 it takes out of the proposed collection.
 
@@ -2770,13 +2784,16 @@ its corresponding assertion. [Retry and errno harness](../proof/rustix_retry.rs)
 | Arguments and edits | A zero, overflowing or overlong group fails before the affected visitor call. On a successful split of N input bytes, at most ⌈N/2⌉ words and at most N payload bytes are produced. GNU line encoding uses the payload plus one byte per escaped quote or backslash and three bytes per word. Each ordered byte edit yields its mathematical splice of the preceding value at adjusted original coordinates. This determines every byte and the exact size, including multiple insertions at one position. [Group bounds](../src/response/replay.rs) [Quoting](../src/quoting.rs) [Byte edits](../src/byte_edits.rs) |
 | Scans, budgets and status | Store scanning advances through blocks bounded by the remaining file size. A successful response read charges exactly its measured length. Wait-status narrowing is intentional and Kani compares all 32-bit wait words to Unix `ExitStatus`. [Positioned scanner](../src/nix_store/positioned.rs) [Read budget](../src/files/read_budget.rs) [Wait decoder](../src/process/child.rs) |
 
-The public `ByteEdits::replace` validates the converted range before
-mutating the builder. Any reversed, overlapping or out-of-bounds range
-is rejected with the original state intact. The public method projects
-that rejection to a panic. The checked splice law applies to ranges from
-a terminating conversion that obeys its `Into` contract. The native
-unwind fixture checks all three rejected range categories and finishes
-the unchanged builder after catching each panic. [Byte edits](../src/byte_edits.rs)
+For a returning conversion satisfying its `Into` contract, Verus checks
+[`replace_checked`](../src/byte_edits.rs) on all converted ranges. Success
+means an ordered splice. A range starting before the previous end, running
+backwards or exceeding the original length returns false with the builder
+unchanged. The public `ByteEdits::replace` return proof assumes an ordered
+range. Its [source check](../nix/public-values.nix)
+requires the entire body to assert the checked decision unconditionally.
+Removing, negating or making the assertion debug-only fails that check.
+Rust supplies panic delivery, unwinding or abort. The native fixture catches
+a panic for each rejection category and finishes the unchanged builder.
 
 Direct calls to `option_group` require
 nonempty input. The walker establishes this precondition. The size theorems
@@ -2845,7 +2862,16 @@ minimum stack size.
    input and storage. Redirecting the callback to a discarded collection
    or turning an error into a requested stop fails the proof. The prior
    owners remain an ordered prefix through recursive visits.
-   Rust supplies destruction of owners absent from the retained collection.
+   The [step relation](../proof/response_walker.rs) also checks the state
+   handed from one reply to the next. The first step takes the supplied
+   editor and byte budget. A read charges its actual incoming balance.
+   A word consumes the current editor state, records the returned state
+   and releases uncommitted owners before any later reply. A stage takes
+   the current file collection and actor. Internal grammar steps leave
+   these observations alone. All returning paths consume the editor
+   before the walker transfers or releases the accumulated collection.
+   The public convenience functions use the shared session law. The
+   concrete GNU rewrite theorem instantiates it with the native steps.
    A native regression exercises descriptor reuse when a later callback
    replaces that collection. Kani runs the production response storage entry
    with one symbolic label byte, one argument, one prior owner, and a two-byte
@@ -2979,13 +3005,25 @@ minimum stack size.
    [Signal setup](../src/process/signals.rs)
 10. **Stop and continue.** A suspension requires an initialized raw stop
    word for the admitted child's handle and an actual receipt of that
-   stop signal after a poll of the same handle. The stop observation and
-   the receipt can arrive in either order. A matching request causes one
-   suspension. A continued wait clears both remembered values, and a
-   received continue clears the request. Shared-group `SIGCONT` requires
+   stop signal after a poll of the same handle. All three observations
+   must occur after this run's signal setup. An earlier log with the
+   same PID, handle and signal cannot fill the new child's slots. The
+   stop observation and the receipt can arrive in either order. The
+   suspension uses the latest stop word and stop request still valid
+   across subsequent wait and receipt events. A matched request cannot
+   authorize another suspension. A continued wait clears both remembered
+   values, and a received continue clears the request. Shared-group `SIGCONT` requires
    a fresh wait before deciding whether to forward. Substituting a different
    catchable stop in either source update fails the native receipt proof.
-   [Supervision](../src/process/supervision.rs) · [Owned receipts](../proof/native_child.rs)
+   In the report's supervision prefix every action, mask change and stop
+   syscall belongs to an ordered stop protocol between an owned nonterminal
+   poll and the next receive, or to the failed suspension immediately before
+   cleanup. A successful unblock records a return to the wrapper. Whether
+   the process stopped, who continued it and when it ran are external.
+   Reusing a request across a continued wait or an attempted disposition
+   change violates the witness law. A send to a different signal violates
+   the native queue law. [Supervision](../src/process/supervision.rs) ·
+   [Owned receipts](../proof/native_child.rs) · [Queue](../proof/native_stop.rs)
 11. **Forwarding and exit.** The loop attempts to forward only a received
    signal and attempts it at most once. Before the next iteration, it must
    dispatch the signal except for the shared-group cases. There, kernel-origin
@@ -3275,6 +3313,17 @@ minimum stack size.
     possible errors have no `InvalidData` kind. Every outcome preserves the
     descriptor slot, open file description, seek position and close-on-exec
     flag. Each attempted file write checks flags on that same description.
+    The proof links the descriptor and allocator states at consecutive calls.
+    The magic selects the physical walk. Each admitted header determines
+    the next offset and whether to reserve one slot. EOF and a short tail
+    require no read. A native failure requires a file, a reservation error
+    identifies the final allocation reply and a malformed report requires an
+    invalid plan. A valid plan bounds the number of allocation attempts even
+    on failure. An empty plan in borrowed memory always succeeds. The next
+    read uses the resulting image and retains the earlier rewrite history,
+    including after a partial write. Duplicating a magic or header read,
+    substituting a native error and restoring an earlier read or rewrite
+    history all fail Verus.
     The proof depends on the Rust `Vec` reservation and spare-capacity push
     guarantees and the native Artifact assumptions for stable storage and syscall
     outcomes. Removing the initial check, shifting reads or writes, changing
@@ -3305,7 +3354,12 @@ minimum stack size.
     original bytes, replace exactly 32 bytes per match, and preserve all gaps
     and length. The general blanker changes the bytes exactly when scanning the original image
     finds a candidate. It leaves no candidate, so a second call preserves every byte and returns
-    false. The exact-target blanker has a narrower contract. [Client proof](../proof/lib.rs)
+    false. [Client proof](../proof/lib.rs)
+    For the [known-hash editor](../proof/public_values.rs) both constructors
+    establish the Nix alphabet invariant. The same normalization proof
+    excludes the chosen hash from the edited output and relates the return
+    value to both a previous match and an actual byte change. Other hashes
+    may remain. A second call for that hash must return false.
     Positioned scanning reads consecutive blocks of at most 64 KiB,
     stops at the first block containing a completed match, and propagates
     the first read error. Given successful reads of a stable image it returns
@@ -3316,6 +3370,12 @@ minimum stack size.
     retry, short progress, EOF and the terminal errno. The borrowed buffer
     branch uses the same window predicate and requests no reads. Decrementing
     the native offset or the recorded scan length fails the composition.
+    The public scan uses the [same artifact](../proof/native_artifact.rs)
+    as reads, writes and rewrites. The [block schedule](../src/nix_store/positioned.rs)
+    starts at byte zero even after an earlier read or failed edit. Its exact
+    read attempts extend the incoming history. Verus rejects a repeated
+    block read, a restored stale file state, lost rewrite records on error,
+    or substituting EOF for every failed block.
     The proof assumes the kernel's positioned-read and errno observations,
     stable bytes for positive reads, sufficient scratch allocation, and
     returning calls. [Native scanner](../proof/store_scan.rs)

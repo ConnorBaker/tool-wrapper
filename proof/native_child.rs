@@ -35,6 +35,7 @@ pub(super) struct LinuxChild<K: Kernel> {
     // The local stop adapter briefly takes ownership during its five calls.
     native: Option<K>,
     group: Ghost<Group>,
+    first: Ghost<nat>,
     phase: Ghost<Phase<Error>>,
     pending: Ghost<Option<(Delivery<i32>,bool)>>,
     job: Ghost<JobControl>,
@@ -42,12 +43,16 @@ pub(super) struct LinuxChild<K: Kernel> {
 }
 
 impl<K: Kernel> LinuxChild<K> {
-    spec fn admitted(&self) -> bool {
+    spec fn connected(&self) -> bool {
         &&& self.native is Some
         &&& self.child.closed_input() && self.child.pid() > 0
         &&& (self.child.identity(),self.child.pid()) == self.native->Some_0.owner()
         &&& wake::guarded(&self.native->Some_0)
         &&& self.child.watched.members() == delivery::watched()
+    }
+
+    spec fn admitted(&self) -> bool {
+        &&& self.connected()
         &&& supervision::job_receipts(self.state(),self.chronology())
         &&& (self.job@.requested matches Some(signal) ==> catchable_stop(signal))
         &&& self.child.unrestored_stop is Some ==> self.phase@ is Failed || self.phase@ is Terminate
@@ -74,8 +79,10 @@ impl<K: Kernel> LinuxChild<K> {
         observed_stop(self.child.unrestored_stop)
     }
 
+    // The latest native receipt can invalidate the old slots. Validate
+    // the next job against that receipt before committing its observation.
     fn observe(&mut self, Ghost(next): Ghost<Observations<i32,Error>>)
-        requires old(self).consistent(), next.admission == old(self).state().admission,
+        requires old(self).connected(), next.admission == old(self).state().admission,
             next.unrestored_stop == old(self).state().unrestored_stop,
             supervision::job_receipts(next,old(self).chronology()),
             next.job.requested matches Some(signal) ==> catchable_stop(signal),
@@ -123,7 +130,8 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     closed spec fn state(&self) -> Observations<i32,Error> {
         Observations {
             admission: Admission {
-                handle: self.child.identity(), pid: self.child.pid(), group: self.group@, peers: self.child.peers(),
+                handle: self.child.identity(), first: self.first@, pid: self.child.pid(),
+                group: self.group@, peers: self.child.peers(),
                 sigchld: self.native->Some_0.disposition(17),
             },
             phase: self.phase@, pending: self.pending@, job: self.job@, suspended: self.suspended@,
@@ -152,7 +160,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         let ghost next = supervision::after_poll(start,child::interpreted(pid,result));
         proof {
             let log = self.chronology();
-            let owner = (start.admission.handle,start.admission.pid);
+            let owner = start.admission;
             supervision::retain_job_receipts(start,prior,log);
             let at = log.len() - 1;
             assert(log[at] == log.last());
@@ -183,6 +191,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         let result = os_result(result);
         self.phase = Ghost(match result { Err(error) => Phase::Failed(error), _ => Phase::Polled });
         self.suspended = Ghost(Some(signal));
+        self.job = Ghost(self.job@.matched().0);
         proof {
             supervision::retain_job_receipts(old(self).state(),old(self).chronology(),self.chronology());
         }
@@ -199,7 +208,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         let ghost next = supervision::after_receive(start,returned);
         proof {
             let log = self.chronology();
-            let owner = (start.admission.handle,start.admission.pid);
+            let owner = start.admission;
             supervision::retain_job_receipts(start,prior,log);
             if let Some(signal) = next.job.requested {
                 match returned {
@@ -294,13 +303,16 @@ pub(super) fn admit<K: Kernel>(child: native_pipes::LinuxChild<Mask>, native: K,
     -> (r: LinuxChild<K>)
     requires child.closed_input(), child.pid() > 0, (child.identity(),child.pid()) == native.owner(), wake::guarded(&native),
         child.watched.members() == delivery::watched(), child.unrestored_stop is None,
-    ensures r.consistent(), supervision::ready(r.state()), r.handle() == child.process(),
-        r.state().admission == (Admission { handle: child.identity(), pid: child.pid(), group, peers: child.peers(), sigchld: native.disposition(17) }),
+    ensures r.consistent(), supervision::ready(r.state(),r.chronology()), r.handle() == child.process(),
+        r.state().admission == (Admission { handle: child.identity(), first: native.chronology().len(),
+            pid: child.pid(), group, peers: child.peers(), sigchld: native.disposition(17) }),
         r.watched() == child.watched, r.schedule() == native.schedule(), r.calling_mask() == native.blocked().members(),
         r.chronology() == native.chronology(),
+        forall|signal:i32| !(#[trigger] supervision::witnessed_suspension(r.chronology(),r.state().admission,signal)),
 {
     LinuxChild {
         child,
+        first: Ghost(native.chronology().len()),
         native: Some(native),
         group: Ghost(group),
         phase: Ghost(Phase::Initial),
@@ -319,7 +331,8 @@ fn pipe_error() -> (r: Error)
 { adapter!("pipe-error") }
 
 pub(super) fn account<K: Kernel>(child: &mut LinuxChild<K>, shared: bool) -> (r: Completed<Error>)
-    requires old(child).consistent(), supervision::ready(old(child).state()), (old(child).state().admission.group is Shared) == shared,
+    requires old(child).consistent(), supervision::ready(old(child).state(),old(child).chronology()),
+        (old(child).state().admission.group is Shared) == shared,
     ensures final(child).consistent(), reap::completed::<LinuxChild<K>>(final(child).state().phase) == Some(r),
         final(child).state().admission == old(child).state().admission,
         supervision::accounted(final(child).state().admission,r,final(child).chronology(),
@@ -346,7 +359,8 @@ pub(super) fn account_spawned<K: Kernel>(
         supervision::accounted(r.0.state().admission,r.1,r.0.chronology(),r.0.schedule(),r.0.state().unrestored_stop),
         wake::prefix(native.chronology(),r.0.chronology()), native.chronology().len() < r.0.chronology().len(),
         r.0.state().admission ==
-            (Admission { handle: child.identity(), pid: child.pid(), group, peers: child.peers(), sigchld: native.disposition(17) }),
+            (Admission { handle: child.identity(), first: native.chronology().len(),
+            pid: child.pid(), group, peers: child.peers(), sigchld: native.disposition(17) }),
         r.1 matches Ok(status) ==> status == native.schedule().terminal && child.pipes() == (false,false),
         r.1 matches Err((_,ChildCleanup::Reaped(status))) ==> status == native.schedule().terminal,
 {

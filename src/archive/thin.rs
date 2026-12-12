@@ -571,16 +571,17 @@ fn resolve<'a, O: Members>(obj: &O, entry: &'a Indexed, table: &'a Table) -> Opt
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires accepts_paths::<V>(),
+    requires accepts_paths::<V>(), index::received(source@.history(),table),
     ensures exists|paths:Seq<Seq<u8>>| #[trigger] path_calls(*old(visitor),paths,*final(visitor)) &&
             delivery(headers@,table,obj.candidates(),paths,r),
         r == paths_valid(headers@,table.bytes@,obj.candidates()),
 ))]
-fn dispatch<O: Members, V: FnMut(&[u8])>(
+fn dispatch<O: Members, V: FnMut(&[u8]), #[cfg(verus_keep_ghost)] S: index::TableIo>(
     obj: &O,
     headers: &[Indexed],
     table: &Table,
     visitor: &mut V,
+    #[cfg(verus_keep_ghost)] source: Ghost<&S>,
 ) -> bool {
     let mut i = 0;
     proof_decl! { let ghost mut paths = Seq::<Seq<u8>>::empty(); }
@@ -591,13 +592,16 @@ fn dispatch<O: Members, V: FnMut(&[u8])>(
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= headers.len(), delivered(headers@,i as int,table,obj.candidates(),paths),
             path_calls(*old(visitor),paths,*visitor),
-            accepts_paths::<V>(),
+            accepts_paths::<V>(), index::received(source@.history(),table),
         decreases headers.len()-i,
     ))]
     while i < headers.len() {
         let header = &headers[i];
         proof! { headers@.lemma_filter_map_take_succ(selected_name(table.bytes@,obj.candidates()),i as int); }
         if header.visit {
+            proof! {
+                assert(index::received(source@.history(),table));
+            }
             let Some(name) = resolve(obj, header, table) else {
                 return false;
             };
@@ -672,7 +676,8 @@ verus! {
             &&& complete && reply is Err ==> reply == Err(S::malformed_error())
             &&& complete && wire(modeled(image,first,size),image,first,size)
                 ==> (required_table(image,first,size) matches Some(region) ==>
-                    after.history().last() == index::Read::Table(region.start,region.size,Ok(())))
+                    (after.history().last() matches index::Read::Table(at,n,Ok(bytes)) &&
+                        at == region.start && n == region.size && bytes.len() == n && index::located(image,at as int,bytes@)))
             &&& index::propagated(before.faults(),after.faults(),reply)
             &&& exists|paths:Seq<Seq<u8>>| #[trigger] path_calls(initial,paths,last) &&
                 finished::<S>(image,first,size,paths,reply is Ok,complete)
@@ -717,17 +722,23 @@ pub(super) fn visit<S: Source, V: FnMut(&[u8])>(
         }
     }
     proof! {
-        if let (Ok(_),Some(region)) = (&loaded,required_table(image,first,size)) {
+        if let (Ok(table),Some(region)) = (&loaded,required_table(image,first,size)) {
             assert(range == Some(region));
-            assert(index::table_history(before_table,io.history(),region.start,region.size,loaded));
-            assert(io.history().last() == index::Read::Table(region.start,region.size,Ok(())));
+            assert(io.history().last() == index::Read::Table(region.start,region.size,Ok(table.bytes)));
         }
     }
     let table = loaded?;
     let Some(archive) = io.parse(size, &headers, &table) else {
         return Err(io.malformed());
     };
-    let ok = dispatch(&archive, &headers, &table, visitor);
+    let ok = dispatch(
+        &archive,
+        &headers,
+        &table,
+        visitor,
+        #[cfg(verus_keep_ghost)]
+        verus_exec_expr!(Ghost::<&S>(&*io)),
+    );
     proof! {
         let paths = choose|paths:Seq<Seq<u8>>| #[trigger] path_calls(*old(visitor),paths,*visitor) &&
             delivery(headers@,&table,archive.candidates(),paths,ok);

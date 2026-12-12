@@ -3,7 +3,7 @@
 use crate::child::{self, Child, InvalidWait, WaitError, WaitStatus};
 use crate::native_forward::{errno, error_bits, pid_from_child};
 use crate::reap;
-use crate::supervision::wait_timing;
+use crate::supervision::{Slot, current, wait_timing};
 use crate::wake::{self, Observation, Schedule, Scheduled, Timeline};
 use vstd::prelude::*;
 
@@ -291,6 +291,13 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
     requires 0 < child_id <= i32::MAX, child_id as i32 == old(io).owner().1,
     ensures final(io).owner() == old(io).owner(), wake::same_configuration(old(io),final(io)),
         complete(old(io).chronology(), final(io).chronology(), old(io).owner(), FLAGS),
+        crate::supervision::outside_stop(old(io).chronology(),final(io).chronology()),
+        match child::interpreted(old(io).owner().1,r) {
+            Ok(Child::Continued) => true,
+            Ok(Child::Stopped(_)) => current(final(io).chronology(),old(io).chronology().len()-1,Slot::Request),
+            _ => current(final(io).chronology(),old(io).chronology().len()-1,Slot::Request)
+                && current(final(io).chronology(),old(io).chronology().len()-1,Slot::Stop),
+        },
         wake::prefix(old(io).chronology(), final(io).chronology()),
         final(io).chronology().last() is Wait,
         final(io).chronology().len() > old(io).chronology().len(),
@@ -320,6 +327,7 @@ pub(super) fn native_wait<I: Kernel>(io: &mut I, child_id: u32) -> Reply<Error> 
         final(io).chronology() == old(io).chronology().push(Observation::Wait(last_wait(final(io).chronology()))),
         last_wait(final(io).chronology()).owner == old(io).owner(),
         last_wait(final(io).chronology()).flags == 1,
+        forall|slot:Slot| #[trigger] current(final(io).chronology(),old(io).chronology().len()-1,slot),
         r matches Err(error) ==> failed_at(final(io).chronology(),final(io).schedule(),error),
         r matches Ok(Some(status)) ==> reaped_at(final(io).chronology(),final(io).schedule(),status)
             && consumed(last_wait(final(io).chronology()),old(io).owner(),1,status),
@@ -334,6 +342,7 @@ pub(super) fn cleanup_probe<I: Kernel>(
     io: &mut I,
     child_id: u32,
 ) -> Result<Option<child::WaitStatus>, Error> {
+    proof! { assert(FLAGS != 1) by(compute); }
     include!(concat!(env!("RUSTIX_WAIT"), "/cleanup-probe.rs"))
 }
 
@@ -345,6 +354,7 @@ pub(super) fn cleanup_probe<I: Kernel>(
         final(io).chronology().last() is Wait,
         last_wait(final(io).chronology()).owner == old(io).owner(),
         last_wait(final(io).chronology()).flags == 0,
+        forall|slot:Slot| #[trigger] current(final(io).chronology(),old(io).chronology().len()-1,slot),
         reaping(old(io).chronology(),final(io).chronology(),old(io).owner()),
         r matches Ok(status) ==> reaped_at(final(io).chronology(),final(io).schedule(),status)
             && consumed(last_wait(final(io).chronology()),old(io).owner(),0,status),
@@ -354,10 +364,11 @@ pub(super) fn cleanup_reap<I: Kernel>(
     io: &mut I,
     child_id: u32,
 ) -> Result<child::WaitStatus, Error> {
+    proof! { assert(FLAGS != 0) by(compute); }
     let pid = pid_from_child(child_id);
     proof_decl! { let ghost boot = io.schedule(); let ghost start = io.chronology(); }
     #[verus_spec(
-        invariant io.owner().1 > 0, io.owner() == old(io).owner(), pid == io.owner().1,
+        invariant io.owner().1 > 0, io.owner() == old(io).owner(), pid == io.owner().1, FLAGS != 0,
             boot == old(io).schedule(), start == old(io).chronology(),
             retiring(start,io.chronology(),io.owner(),io.chronology().len() as int),
             wake::undrained(boot,io.schedule()), wake::prefix(start,io.chronology()), wake::same_configuration(old(io),io),

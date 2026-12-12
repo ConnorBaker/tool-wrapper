@@ -79,6 +79,10 @@ verus! {
 proof_trait! {
     trait ArchiveWrites {
         spec {
+            spec fn frame(&self, end:&Self) -> bool;
+            spec fn write_step(&self, end:&Self, at:u64, bytes:Seq<u8>, r:Result<(),Self::Error>) -> bool;
+            spec fn read_step(&self, end:&Self, at:u64, len:nat, r:Result<(),Self::Error>) -> bool;
+            spec fn reserve_step(&self, end:&Self, r:Result<(),Self::Error>) -> bool;
             spec fn ready(&self) -> bool;
             spec fn descriptor(&self) -> Option<(u32,int,int,bool)>;
             spec fn bytes(&self) -> Seq<u8>;
@@ -87,16 +91,17 @@ proof_trait! {
             spec fn buffered(&self) -> bool;
             spec fn memory(&self) -> bool;
             spec fn fault(&self) -> Option<Self::Error>;
-            spec fn mode(&self) -> Option<Result<(),Self::Error>>;
             spec fn invalid() -> Self::Error;
         }
         type Error;
         fn write(&mut self, offset:u64, value:&[u8]) -> (r:Result<(),Self::Error>) {
             requires old(self).ready(), offset as int + value.len() <= old(self).bytes().len(),
-            ensures final(self).ready(), final(self).descriptor() == old(self).descriptor(), final(self).writes() == old(self).writes().push((offset,value@,r)),
+            ensures old(self).write_step(final(self),offset,value@,r),
+                forall|begin:&Self| begin.frame(old(self)) ==> #[trigger] begin.frame(final(self)),
+                final(self).ready(), final(self).descriptor() == old(self).descriptor(), final(self).writes() == old(self).writes().push((offset,value@,r)),
                 final(self).buffered() == old(self).buffered(), final(self).memory() == old(self).memory(),
                 final(self).reserves() == old(self).reserves(),
-                final(self).fault() == old(self).fault(), final(self).mode() == old(self).mode(), old(self).memory() ==> r is Ok,
+                final(self).fault() == old(self).fault(), old(self).memory() ==> r is Ok,
                 positioned_write(old(self).bytes(),offset,value@,final(self).bytes(),old(self).buffered(),r),
         }
         fn malformed(&self) -> (error:Self::Error) { ensures error == Self::invalid(), }
@@ -133,9 +138,77 @@ verus! {
         }
     }
 
+    // Extend the descriptor history of every earlier operation on this artifact.
+    pub(super) open spec fn keeps<A:ArchiveWrites + ?Sized>(start:&A, end:&A) -> bool {
+        forall|entry:&A| entry.frame(start) ==> #[trigger] entry.frame(end)
+    }
+
+    pub(super) open spec fn status<A:ArchiveWrites + ?Sized>(end:&A) -> Result<(),A::Error> {
+        match end.fault() {Some(e) => Err(e), None => Ok(())}
+    }
+
+    // A complete member consumes one header and reserves one slot iff edited.
+    // None is a terminal observation, including EOF or a malformed short tail.
+    pub(super) open spec fn member<A:ArchiveWrites>(begin:&A, end:&A, at:u64, next:Option<u64>, thin:bool, value:Seq<u8>) -> bool {
+        let limit = begin.bytes().len() as u64;
+        let n = header::LENGTH as nat;
+        let r = status(end);
+        if !layout::wants_header(at,limit) { next is None && begin == end }
+        else {
+            let raw = begin.bytes().subrange(at as int,at + n);
+            ||| next is None && r is Err && begin.read_step(end,at,n,r)
+            ||| match layout::decoded_at(raw,at,limit,thin) {
+                None => next is None && r is Ok && begin.read_step(end,at,n,Ok(())),
+                Some((_,pos)) if edit(raw,value) =>
+                    next == (if r is Ok {Some(pos)} else {None}) && exists|mid:&A|
+                        #[trigger] begin.read_step(mid,at,n,Ok(())) && mid.fault() is None && mid.reserve_step(end,r),
+                Some((_,pos)) => next == Some(pos) && r is Ok && begin.read_step(end,at,n,Ok(())),
+            }
+        }
+    }
+
+    pub(super) open spec fn through<A:ArchiveWrites>(begin:&A, end:&A, at:u64, thin:bool, value:Seq<u8>) -> bool
+        decreases at,
+    {
+        &&& end.fault() is None
+        &&& if at == 8 { begin.read_step(end,0,8,Ok(())) }
+        else { exists|prev:&A,pos:u64| pos < at && #[trigger] member(prev,end,pos,Some(at),thin,value)
+            && through(begin,prev,pos,thin,value) }
+    }
+
+    pub(super) open spec fn scanned<A:ArchiveWrites>(begin:&A, end:&A, regular:Seq<u8>, thin:Seq<u8>, value:Seq<u8>) -> bool {
+        let magic = begin.bytes().take(8);
+        if begin.bytes().len() < 8 { begin == end }
+        else {
+            ||| (status(end) is Err || (magic != regular && magic != thin)) && begin.read_step(end,0,8,status(end))
+            ||| (magic == regular || magic == thin) && exists|prev:&A,at:u64,external:bool|
+                #[trigger] through(begin,prev,at,external,value) && external == (magic != regular)
+                && member(prev,end,at,None,external,value)
+        }
+    }
+
+    pub(super) open spec fn edits<A:ArchiveWrites>(begin:&A, end:&A) -> bool
+        decreases end.writes().len(),
+    {
+        if end.writes().len() == 0 { begin == end }
+        else {
+            let op = end.writes().last();
+            exists|prev:&A| #[trigger] prev.write_step(end,op.0,op.1,op.2)
+                && end.writes() == prev.writes().push(op)
+                && positioned_write(prev.bytes(),op.0,op.1,end.bytes(),prev.buffered(),op.2)
+                && edits(begin,prev)
+        }
+    }
+
+    // The actual descriptor and allocator endpoints of adjacent calls coincide.
+    // One scan ends before the first edit. Either phase can end on a failure.
+    pub(super) open spec fn effects<A:ArchiveWrites>(begin:&A, end:&A, regular:Seq<u8>, thin:Seq<u8>, value:Seq<u8>) -> bool {
+        exists|scan:&A| #[trigger] scanned(begin,scan,regular,thin,value) && edits(scan,end)
+    }
+
     pub(super) open spec fn unchanged<A:ArchiveWrites + ?Sized>(a:&A, b:&A) -> bool {
         a.bytes() == b.bytes() && a.writes() == b.writes() && a.buffered() == b.buffered() && a.memory() == b.memory()
-            && a.mode() == b.mode() && a.ready() == b.ready() && a.descriptor() == b.descriptor()
+            && a.ready() == b.ready() && a.descriptor() == b.descriptor()
     }
 }
 
@@ -144,19 +217,22 @@ proof_trait! {
         spec { spec fn capacity(offsets:&Vec<u64>) -> usize; }
         fn magic(&mut self) -> (r:Result<[u8;8],Self::Error>) {
             requires old(self).ready(), old(self).fault() is None, old(self).bytes().len() >= 8,
-            ensures unchanged(old(self),final(self)), final(self).fault() == match r {Err(e) => Some(e), Ok(_) => None},
+            ensures old(self).read_step(final(self),0,8,status(final(self))), keeps(old(self),final(self)),
+                unchanged(old(self),final(self)), final(self).fault() == match r {Err(e) => Some(e), Ok(_) => None},
                 final(self).reserves() == old(self).reserves(),
                 r matches Ok(raw) ==> raw@ == old(self).bytes().take(8),
         }
         fn read_header(&mut self, offset:u64) -> (r:Result<header::Raw,Self::Error>) {
             requires old(self).ready(), old(self).fault() is None, offset as int + header::LENGTH <= old(self).bytes().len(),
-            ensures unchanged(old(self),final(self)), final(self).fault() == match r {Err(e) => Some(e), Ok(_) => None},
+            ensures old(self).read_step(final(self),offset,header::LENGTH as nat,status(final(self))), keeps(old(self),final(self)),
+                unchanged(old(self),final(self)), final(self).fault() == match r {Err(e) => Some(e), Ok(_) => None},
                 final(self).reserves() == old(self).reserves(),
                 r matches Ok(raw) ==> raw@ == old(self).bytes().subrange(offset as int,offset+header::LENGTH),
         }
         fn reserve(&mut self, offsets:&mut Vec<u64>) -> (r:Result<(),Self::Error>) {
-            requires old(self).fault() is None,
-            ensures unchanged(old(self),final(self)), final(self).fault() == match r {Err(e) => Some(e), Ok(_) => None},
+            requires old(self).fault() is None, old(self).reserves().len() == old(offsets).len(),
+            ensures old(self).reserve_step(final(self),r), keeps(old(self),final(self)),
+                unchanged(old(self),final(self)), final(self).fault() == match r {Err(e) => Some(e), Ok(_) => None},
                 final(offsets)@ == old(offsets)@,
                 final(self).reserves() == old(self).reserves().push((old(offsets).len() as nat,r)),
                 r is Ok ==> final(offsets).len() < Self::capacity(final(offsets)),
@@ -166,8 +242,12 @@ proof_trait! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).ready(), old(io).fault() is None, old(io).bytes().len() == limit, old(io).reserves().len() == 0,
-    ensures unchanged(old(io),final(io)), allocation_phase(final(io).reserves(),match r { Ok(_) => Ok(()), Err(e) => Err(e) }),
+    ensures scanned(old(io),final(io),regular@,thin_magic@,value@),
+        keeps(old(io),final(io)),
+        unchanged(old(io),final(io)), allocation_phase(final(io).reserves(),match r { Ok(_) => Ok(()), Err(e) => Err(e) }),
         planned(plan(old(io).bytes(),limit,regular@,thin_magic@,value@),final(io).fault(),A::invalid(),r),
+        plan(old(io).bytes(),limit,regular@,thin_magic@,value@) matches Some(edits)
+            ==> final(io).reserves().len() <= edits.len(),
         r matches Ok(fields) ==> valid(fields@,limit) && separated(fields@) && reserved(final(io).reserves(),fields@.len()),
 ))]
 fn collect<A: ArchiveInput>(
@@ -194,6 +274,8 @@ fn collect<A: ArchiveInput>(
     proof! { assert(wanted == members(io.bytes(),at,limit,thin,value@)); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant 8 <= at <= limit, io.ready(), io.bytes().len() == limit, io.fault() is None, unchanged(io,old(io)),
+            thin == (old(io).bytes().take(8) != regular@), thin ==> old(io).bytes().take(8) == thin_magic@,
+            through(old(io),io,at,thin,value@), keeps(old(io),io),
             wanted == plan(old(io).bytes(),limit,regular@,thin_magic@,value@),
             wanted == layout::prepend(offsets@,members(io.bytes(),at,limit,thin,value@)),
             separated(offsets@), reserved(io.reserves(),offsets@.len()),
@@ -201,6 +283,7 @@ fn collect<A: ArchiveInput>(
         decreases limit-at,
     ))]
     while at < limit {
+        proof_decl! { let ghost start = *io; }
         let (raw, _physical, next) = layout::read_member!(io.read_header, at, limit, thin)?;
         let prior_bytes = header::metadata(&raw);
         let blank = [b' '; 24];
@@ -210,6 +293,12 @@ fn collect<A: ArchiveInput>(
                 && crate::bytes::equal(prior_bytes, &blank));
         proof_decl! { let ghost prior = offsets@; let ghost rest = members(io.bytes(),next,limit,thin,value@); }
         let position = at + header::DATE as u64;
+        proof! {
+            if forall|i:int| 0 <= i < 24 ==> #[trigger] prior_bytes@[i] == b' ' {
+                assert(prior_bytes@ =~= blank@);
+            }
+            assert(change == edit(raw@,value@));
+        }
         if change {
             proof_decl! { let ghost earlier = io.reserves(); }
             let reservation = io.reserve(&mut offsets);
@@ -233,10 +322,7 @@ fn collect<A: ArchiveInput>(
             offsets.push(position);
         }
         proof! {
-            if forall|i:int| 0 <= i < 24 ==> #[trigger] prior_bytes@[i] == b' ' {
-                assert(prior_bytes@ =~= blank@);
-            }
-            assert(change == edit(raw@,value@));
+            assert(member(&start,io,at,Some(next),thin,value@));
             if let Some(tail) = rest {
                 if change {assert(prior+(seq![position]+tail) =~= offsets@+tail);}
             }
@@ -273,10 +359,13 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).ready(), old(io).fault() is None, old(io).writes().len() == 0, old(io).bytes().len() == limit,
         old(io).reserves().len() == 0,
-    ensures final(io).ready(), final(io).descriptor() == old(io).descriptor(),
-        final(io).mode() == old(io).mode(), allocation_phase(final(io).reserves(),r),
+    ensures effects(old(io),final(io),regular@,thin@,value@),
+        keeps(old(io),final(io)),
+        final(io).ready(), final(io).descriptor() == old(io).descriptor(),
+        allocation_phase(final(io).reserves(),r),
         match plan(old(io).bytes(),limit,regular@,thin@,value@) {
-            Some(edits) => final(io).fault() is None ==> reserved(final(io).reserves(),edits.len()),
+            Some(edits) => final(io).reserves().len() <= edits.len()
+                && (final(io).fault() is None ==> reserved(final(io).reserves(),edits.len())),
             None => true,
         },
         applied(old(io).bytes(),limit,regular@,thin@,value@,final(io).fault(),final(io).writes(),final(io).bytes(),
@@ -291,8 +380,10 @@ pub(super) fn normalize<A: ArchiveInput>(
     value: &[u8; 24],
 ) -> Result<(), A::Error> {
     let offsets = collect(io, limit, regular, thin, value)?;
+    proof_decl! { let ghost scan = *io; }
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-        invariant io.ready(), io.descriptor() == old(io).descriptor(), io.fault() is None, io.mode() == old(io).mode(), separated(offsets@),
+        invariant io.ready(), io.descriptor() == old(io).descriptor(), io.fault() is None, separated(offsets@),
+            scanned(old(io),&scan,regular@,thin@,value@), edits(&scan,io), keeps(old(io),io),
             plan(old(io).bytes(),limit,regular@,thin@,value@) == Some(offsets@), io.bytes().len() == limit,
             io.buffered() == old(io).buffered(), io.memory() == old(io).memory(),
             valid(offsets@,limit), old(io).bytes().len() == limit, reserved(io.reserves(),offsets@.len()),
@@ -303,7 +394,7 @@ pub(super) fn normalize<A: ArchiveInput>(
                 ==> #[trigger] io.bytes()[p] == old(io).bytes()[p],
     ))]
     for &pos in &offsets {
-        proof_decl! { let ghost earlier = io.writes(); }
+        proof_decl! { let ghost prior = *io; let ghost earlier = io.writes(); }
         proof_decl! { let ghost input = io.bytes(); }
         let result = io.write(pos, value);
         proof! {
@@ -314,6 +405,8 @@ pub(super) fn normalize<A: ArchiveInput>(
                 assert(pending.drop_first() =~= offsets@.skip(iter.index()+1));
             }
             assert(io.writes().drop_last() =~= earlier);
+            let op = io.writes().last();
+            assert(prior.write_step(io,op.0,op.1,op.2));
             assert(offsets@.take(iter.index()+1).drop_last() =~= offsets@.take(iter.index()));
             assert forall|p:int| 0 <= p < limit && outside(p,offsets@,iter.index()+1)
                 implies #[trigger] io.bytes()[p] == old(io).bytes()[p] by {

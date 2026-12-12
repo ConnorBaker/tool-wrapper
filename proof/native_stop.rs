@@ -4,10 +4,11 @@ use crate::native_commit::{Abi, musl_return};
 use crate::native_delivery::{Libc, Mask, sigaddset, sigemptyset};
 use crate::native_fcntl::Target;
 use crate::native_pipes::gnu_return;
-use crate::native_task::Current;
+use crate::native_task::{Current, Execution};
 pub(super) use crate::raw_sigaction::Action;
 use crate::raw_sigaction::{self, Restorer, observed_action};
 use crate::raw_signals::{self, effective};
+use crate::supervision::{Slot, current};
 include!(concat!(env!("NATIVE_DELIVERY"), "/mask-operations.rs"));
 use crate::signals::{self, StopFailure, StopIo, StopPhase, UnrestoredStop};
 use crate::wake::{self, Observation, Schedule, Scheduled};
@@ -62,9 +63,9 @@ pub(super) trait Kernel: raw_sigaction::Kernel + crate::native_task::Participant
 }
 
 #[derive(Clone,Copy)]
-pub(super) struct Numbers { pid:i64, tid:i64, send:i64 }
+pub(super) struct Numbers { pub(super) pid:i64, pub(super) tid:i64, pub(super) send:i64 }
 
-pub(super) closed spec fn opcodes(abi:Abi) -> Numbers {
+pub(super) open spec fn opcodes(abi:Abi) -> Numbers {
     match abi {
         Abi::Arm => Numbers { pid:172,tid:178,send:131 },
         Abi::X86 => Numbers { pid:39,tid:186,send:234 },
@@ -100,7 +101,7 @@ pub(super) closed spec fn success_value(abi:Abi,pid:i64,tid:i64,number:i64) -> i
 }
 pub(super) open spec fn unit(raw:i64) -> Outcome { if raw < 0 { Err(-raw as i32) } else { Ok(()) } }
 
-spec fn syscall_trace(number:i64,args:[i64;6],raw:i64) -> Seq<Observation> {
+pub(super) open spec fn syscall_trace(number:i64,args:[i64;6],raw:i64) -> Seq<Observation> {
     let call = Observation::StopSyscall(Syscall { number,args,raw });
     if raw < 0 { seq![call,Observation::ReadErrno(-raw as i32)] } else { seq![call] }
 }
@@ -187,7 +188,7 @@ fn check_errno<K: Kernel>(io: &mut K, raw: i32) -> Outcome {
             let prior = old(native).chronology();
             let log = final(native).chronology();
             let first = log[prior.len() as int];
-            &&& first is StopSyscall
+            &&& first is StopSyscall && -4095 <= first->StopSyscall_0.raw <= i32::MAX
             &&& r == syscall_result(first->StopSyscall_0.raw)
             &&& log == prior + syscall_trace(number,[args[0],args[1],args[2],0,0,0],first->StopSyscall_0.raw)
         }),
@@ -397,30 +398,37 @@ impl<K: Kernel> StopIo for Stop<K> {
     }
 }
 
-spec fn queued<K:Kernel>(a:&K,b:&K,signal:i32,result:Outcome) -> bool {
-    let n = opcodes(a.target().abi());
-    let prior = a.chronology();
-    let log = b.chronology();
+// The same raw syscall prefix is visible in the final stop receipt.
+pub(super) open spec fn stop_queue(prior:Seq<Observation>,log:Seq<Observation>,signal:i32,result:Outcome) -> bool {
+    let n = opcodes(crate::native_task::HOST);
     let at = prior.len() as int;
     let pid = log[at]->StopSyscall_0.raw;
     let tid = log[at + 1]->StopSyscall_0.raw;
     let sent = log[at + 2]->StopSyscall_0.raw;
     let first = prior + syscall_trace(n.pid,[0i64,0,0,0,0,0],pid);
     let second = first + syscall_trace(n.tid,[0i64,0,0,0,0,0],tid);
-    &&& log[at] is StopSyscall
+    &&& log[at] is StopSyscall && -4095 <= pid <= i32::MAX && pid != 0
     &&& if pid < 0 { log == first && result == unit(pid) } else {
-        &&& pid == a.caller() as i64 && log[at + 1] is StopSyscall
+        &&& log[at + 1] is StopSyscall && -4095 <= tid <= i32::MAX && tid != 0
         &&& if tid < 0 { log == second && result == unit(tid) } else {
-            &&& tid == a.caller_tid() as i64 && log[at + 2] is StopSyscall
+            &&& log[at + 2] is StopSyscall && -4095 <= sent <= 0
             &&& log == second + syscall_trace(n.send,[pid,tid,signal as i64,0,0,0],sent)
             &&& result == unit(sent)
         }
     }
 }
 
+spec fn queued<K:Kernel>(a:&K,b:&K,signal:i32,result:Outcome) -> bool {
+    let at = a.chronology().len() as int;
+    let pid = b.chronology()[at]->StopSyscall_0.raw;
+    let tid = b.chronology()[at+1]->StopSyscall_0.raw;
+    &&& stop_queue(a.chronology(),b.chronology(),signal,result)
+    &&& pid >= 0 ==> pid == a.caller() && (tid >= 0 ==> tid == a.caller_tid())
+}
+
 fn queue<K:Kernel>(native:&mut K,signal:i32) -> (r:Outcome)
     ensures wake::undisturbed(old(native),final(native)), queued(old(native),final(native),signal,r),
-        signals::stop_queue(old(native).chronology(),final(native).chronology(),r),
+        wake::prefix(old(native).chronology(),final(native).chronology()),
         final(native).blocked() == old(native).blocked(),
 {
     let numbers = machine_numbers(native.linux_target().architecture());
@@ -429,15 +437,6 @@ fn queue<K:Kernel>(native:&mut K,signal:i32) -> (r:Outcome)
         let prior = old(native).chronology();
         let log = native.chronology();
         assert forall|i:int| 0 <= i < prior.len() implies #[trigger] log[i] == prior[i] by { }
-        let at = prior.len() as int;
-        let calls = if r is Ok { log.len() - at } else { log.len() - at - 1 };
-        assert(1 <= calls <= 3);
-        assert forall|i:int| at <= i < at + calls implies #[trigger] log[i] is StopSyscall by {
-            let pid = log[at]->StopSyscall_0.raw;
-            let tid = log[at + 1]->StopSyscall_0.raw;
-            if i == at + 1 { assert(pid >= 0); }
-            if i == at + 2 { assert(pid >= 0 && tid >= 0); }
-        }
     }
     r
 }
@@ -447,6 +446,7 @@ fn queue_source<K:Kernel>(native:&mut K,signal:i32,numbers:Numbers) -> (r:Outcom
     ensures wake::undisturbed(old(native),final(native)), queued(old(native),final(native),signal,r),
         final(native).blocked() == old(native).blocked(),
 {
+    proof { K::Task::live(); }
     include!(concat!(env!("NATIVE_STOP"), "/raise.rs"))
 }
 
@@ -552,6 +552,7 @@ fn new_stop<K: Kernel>(native: K, signal: i32) -> Stop<K> {
     ensures reports(r.1.phase(),signal,*old(unrestored_stop),*final(unrestored_stop),r.0),
         wake::undisturbed(&native,&r.1.native),
         signals::stop_history(native.chronology(),r.1.native.chronology(),signal,r.1.phase()),
+        current(r.1.native.chronology(),native.chronology().len()-1,Slot::Stop),
         r.1.signal == signal,
         signals::stop_mask(r.1.phase(),signal,native.blocked(),r.1.native.blocked()),
         (*old(unrestored_stop)) is None ==> ((*final(unrestored_stop)) matches Some(stop)

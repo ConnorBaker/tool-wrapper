@@ -51,50 +51,38 @@ pub(super) enum Rejection<'a, F> {
 }
 
 verus! {
-    // The caller's prior owners are retained in order. Only a replacement
-    // appends the entire collection proposed by this callback.
-    #[verifier::prophetic]
-    pub(super) open spec fn committed<T,W,R,E,A,F:FnMut(W,&mut Owners<T>)->Result<ControlFlow<(),Option<R>>,E>>(
-        before:F, after:F, word:W, prior:Seq<T>, retained:Seq<T>, lift:spec_fn(E)->A, r:Result<Option<R>,Failure<A>>,
+    // A replacement transfers the entire proposal. Every other reply
+    // leaves it in this invocation's scope for immediate destruction.
+    pub(super) open spec fn commit<T,R,E,A>(
+        prior:Seq<T>, offered:Seq<T>, kept:Seq<T>, unused:Seq<T>,
+        decision:Result<ControlFlow<(),Option<R>>,E>, lift:spec_fn(E)->A, r:Result<Option<R>,Failure<A>>,
     ) -> bool {
-        exists|call:&mut F, scope:&mut Owners<T>, decision:Result<ControlFlow<(),Option<R>>,E>|
-            *call == before && *final(call) == after && scope.0@.len() == 0 &&
-            #[trigger] call.ensures((word,scope),decision) &&
-            r == match decision {
-                Ok(ControlFlow::Continue(word)) => Ok(word),
-                Ok(ControlFlow::Break(())) => Err(Failure::Stopped),
-                Err(e) => Err(Failure::Io(lift(e))),
-            } &&
-            retained == if r matches Ok(Some(_)) { prior + final(scope).0@ } else { prior }
+        &&& r == match decision {
+            Ok(ControlFlow::Continue(word)) => Ok(word),
+            Ok(ControlFlow::Break(())) => Err(Failure::Stopped),
+            Err(e) => Err(Failure::Io(lift(e))),
+        }
+        &&& if r matches Ok(Some(_)) { kept == prior + offered && unused.len()==0 }
+            else { kept == prior && unused == offered }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires forall|call:&mut F, scope:&mut Owners<T>| *call == *old(edit) && scope.0@.len() == 0 ==>
-        #[trigger] call.requires((word,scope)),
-    ensures committed(*old(edit),*final(edit),word,old(retained).0@,final(retained).0@,|e| e,r),
+    ensures commit(old(retained).0@,old(staged).0@,final(retained).0@,final(staged).0@,decision,|e|e,r),
 ))]
-pub(super) fn apply<
-    T,
-    W,
-    R,
-    E,
-    F: FnMut(W, &mut Owners<T>) -> Result<ControlFlow<(), Option<R>>, E>,
->(
+pub(super) fn apply<T, R, E>(
     retained: &mut Owners<T>,
-    word: W,
-    edit: &mut F,
+    staged: &mut Owners<T>,
+    decision: Result<ControlFlow<(), Option<R>>, E>,
 ) -> Result<Option<R>, Failure<E>> {
-    let mut staged = Owners(Vec::new());
-    let decision = (*edit)(word, &mut staged);
-    match decision {
-        Ok(ControlFlow::Continue(Some(word))) => {
-            retained.0.append(&mut staged.0);
-            Ok(Some(word))
+    match decision? {
+        ControlFlow::Continue(replacement) => {
+            if replacement.is_some() {
+                retained.0.append(&mut staged.0);
+            }
+            Ok(replacement)
         }
-        Ok(ControlFlow::Continue(None)) => Ok(None),
-        Ok(ControlFlow::Break(())) => Err(Failure::Stopped),
-        Err(error) => Err(error.into()),
+        ControlFlow::Break(()) => Err(Failure::Stopped),
     }
 }
 
@@ -166,19 +154,19 @@ verus! {
     }
 
     #[verifier::reject_recursive_types(E)]
-    pub(super) struct Progress<E,F,K:Observations> {
+    pub(super) struct Progress<E,F,K:Observations,O> {
         pub history: History,
         pub root_words: Words,
         pub bytes_left: usize,
         pub owners: Seq<Arc<F>>,
         pub storage: K,
-        // A certified prefix identifies the native actor at the start of the walk.
-        pub input_origin: Option<K>,
+        // A certified prefix identifies its initial actor, limit and callback.
+        pub input_origin: Option<O>,
         pub fault: Option<E>,
         pub fault_at: spec_fn(History,Words,E) -> bool,
     }
 
-    impl<E,F,K:Observations> Progress<E,F,K> {
+    impl<E,F:OpenFile,K:Observations,O> Progress<E,F,K,O> {
         pub(super) open spec fn reports<T>(self,result:Result<T,E>) -> bool {
             match result {
                 Ok(_) => self.fault is None,
@@ -188,7 +176,8 @@ verus! {
         pub(super) open spec fn visits(self) -> Trace { obs::effects(self.history) }
         pub(super) open spec fn registrations(self) -> model::Registrations { obs::registrations(self.history) }
         pub(super) open spec fn holds_stages(self) -> bool {
-            registered(self.registrations(),descriptors(current_slots(&self.storage)))
+            &&& model::backed(self.registrations(),self.owners)
+            &&& registered(self.registrations(),descriptors(current_slots(&self.storage)))
         }
     }
 
@@ -204,7 +193,7 @@ verus! {
 
     // Each reply ends at one point in the same history. The first failure is
     // meaningful together with that history and carries no second copy of it.
-    pub(super) open spec fn observed<T,E,F,K:Observations>(before: Progress<E,F,K>, after: Progress<E,F,K>, events: Trace, reply: Result<T,E>) -> bool {
+    pub(super) open spec fn observed<T,E,F:OpenFile,K:Observations,O>(before: Progress<E,F,K,O>, after: Progress<E,F,K,O>, events: Trace, reply: Result<T,E>) -> bool {
         &&& after.root_words == before.root_words
         &&& after.visits() == before.visits() + events
         &&& before.holds_stages() ==> after.holds_stages()
@@ -213,7 +202,7 @@ verus! {
         &&& after.reports(reply)
     }
 
-    pub(super) open spec fn local<T,E,F,K:Observations>(gnu:bool, before: Progress<E,F,K>, after: Progress<E,F,K>, events: Trace, reply: Result<T,E>) -> bool {
+    pub(super) open spec fn local<T,E,F:OpenFile,K:Observations,O>(gnu:bool, before: Progress<E,F,K,O>, after: Progress<E,F,K,O>, events: Trace, reply: Result<T,E>) -> bool {
         &&& observed(before, after, events, reply)
         &&& gnu ==> after.storage == before.storage
         &&& after.bytes_left == before.bytes_left
@@ -237,7 +226,7 @@ verus! {
         })
     }
 
-    pub(super) open spec fn keeps_owners<E,F:OpenFile,K:Observations>(before: Progress<E,F,K>, after: Progress<E,F,K>) -> bool {
+    pub(super) open spec fn keeps_owners<E,F:OpenFile,K:Observations,O>(before: Progress<E,F,K,O>, after: Progress<E,F,K,O>) -> bool {
         &&& prefix(before.owners,after.owners)
         &&& retains(&before.storage,&after.storage)
         &&& before.input_origin is Some ==> after.input_origin == before.input_origin
@@ -253,7 +242,9 @@ proof_trait! {
             spec fn delivered(&self, word: Self::Word<'_>, after: &Self, r: Result<Option<Vec<u8>>, Self::Error>) -> bool;
             spec fn staged(&self, child:&F, after:&Self, r:Result<Vec<u8>,Self::Error>) -> bool;
             type Native: Observations;
-            spec fn progress(&self) -> Progress<Self::Error,Self::File,Self::Native>;
+            type Origin;
+            #[verifier::prophetic]
+            spec fn progress(&self) -> Progress<Self::Error,Self::File,Self::Native,Self::Origin>;
             spec fn file_relative() -> bool;
             spec fn gnu() -> bool;
             spec fn source_path(frame: &F) -> Option<Seq<u8>>;
@@ -343,6 +334,7 @@ proof_trait! {
         }
         fn stage(&mut self, child: F, depth: u8) -> (r: Result<Vec<u8>, Self::Error>) {
             requires old(self).progress().fault is None && Self::source_path(&child) is Some,
+                obs::edited(old(self).progress().history),
                 Self::gnu() ==> (obs::child_input(old(self).progress().history,Self::address(&child))
                     matches Some(input) && Self::source_path(&child) == Some(input.source)),
             ensures observed(old(self).progress(), final(self).progress(), Seq::empty(), r),
@@ -375,7 +367,7 @@ proof_trait! {
         fn encode_file(&mut self, frame:&F, group:usize, start:usize, path:Vec<u8>, separator:Option<u8>) -> (r:Option<Vec<u8>>) {
             requires old(self).progress().fault is None,
                 Self::gnu() ==> separator is None && path.len() > 0,
-            ensures local::<(),_,_,_>(Self::gnu(), old(self).progress(), final(self).progress(), Seq::empty(), Ok(())),
+            ensures local::<(),_,_,_,_>(Self::gnu(), old(self).progress(), final(self).progress(), Seq::empty(), Ok(())),
                 Self::gnu() ==> r == Some(path),
                 final(self).progress().history == old(self).progress().history.push(Reply::Encode(
                     Self::address(frame),group as int,start as int,path@,match r { Some(b) => Some(b@), None => None })),
@@ -384,7 +376,7 @@ proof_trait! {
             requires old(self).progress().fault is None,
                 Self::gnu() ==> (reason matches Rejection::Depth(path) &&
                     obs::pending_include(old(self).progress().history,old(self).progress().root_words,path@)),
-            ensures local::<(),_,_,_>(Self::gnu(), old(self).progress(), final(self).progress(), Seq::empty(), Err(e)),
+            ensures local::<(),_,_,_,_>(Self::gnu(), old(self).progress(), final(self).progress(), Seq::empty(), Err(e)),
                 final(self).progress().history == old(self).progress().history,
         }
     }
@@ -394,7 +386,7 @@ verus! {
     // The fixed initial state and each recorded primitive reply determine the
     // observed prefix. The budget and registrations remain monotone even if the
     // last observation returns an error.
-    pub(super) open spec fn traversal_result<T,E,F:OpenFile,K:Observations>(before: Progress<E,F,K>, after: Progress<E,F,K>, result: Result<T,E>) -> bool {
+    pub(super) open spec fn traversal_result<T,E,F:OpenFile,K:Observations,O>(before: Progress<E,F,K,O>, after: Progress<E,F,K,O>, result: Result<T,E>) -> bool {
         &&& after.root_words == before.root_words
         &&& after.bytes_left <= before.bytes_left
         &&& before.registrations().subset_of(after.registrations())
@@ -431,6 +423,7 @@ type SessionResult<T, K, E> = Result<ControlFlow<(), Option<(T, K)>>, E>;
 pub(super) type ReplayResult<F, E> = SessionResult<Vec<Vec<u8>>, Owners<Arc<F>>, E>;
 
 verus! {
+    #[verifier::prophetic]
     pub(super) open spec fn returned<I: Session<F,E>,F,E>(root: &F, depth:nat, before: I, after: I,
         output: ReplayResult<I::File,E>) -> bool {
         let progress = after.progress();
@@ -444,7 +437,7 @@ verus! {
         &&& traversal_result(before.progress(),progress,match progress.fault { None => Ok(()), Some(e) => Err(e) })
         &&& (I::gnu() && progress.fault is None ==> obs::admissible(progress.history,before.progress().history.len() as int,|word:Seq<u8>| I::ordinary(word)))
         &&& (progress.fault is None ==> argv.lawful && argv.next == I::argv(root).len()
-            && (I::replay_mode(root) ==> argv.changed == obs::edited(progress.history.skip(before.progress().history.len() as int))))
+            && (argv.changed == obs::edited(progress.history.skip(before.progress().history.len() as int))))
         &&& match progress.fault {
             Some(Failure::Io(e)) => output == Err(e),
             Some(Failure::Stopped) => output == Ok(ControlFlow::Break(())),
@@ -455,6 +448,7 @@ verus! {
         }
     }
 
+    #[verifier::prophetic]
     pub(super) open spec fn concluded<I:Session<F,E>,F,E>(root:&F,depth:nat,before:I,
         actual:(I,I::End), output:ReplayResult<I::File,E>) -> bool {
         returned(root,depth,before,actual.0,output)
@@ -526,7 +520,7 @@ pub(super) fn session<F, E, I: Session<F, E>>(
             (I::gnu() ==> obs::admissible(final(io).progress().history,old(io).progress().history.len() as int,|word:Seq<u8>| I::ordinary(word)))
                 && observed.lawful && observed.next == I::argv(old(frame)).len()
                 && I::argv(final(frame)) == observed.words && edited == observed.changed && (!edited || !observed.missed)
-                && (I::replay_mode(old(frame)) ==> edited == obs::edited(final(io).progress().history.skip(old(io).progress().history.len() as int)))
+                && (edited == obs::edited(final(io).progress().history.skip(old(io).progress().history.len() as int)))
         }
     },
     decreases depth, 2int,
@@ -561,7 +555,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
             I::source_path(frame) == I::source_path(old(frame)),
             I::replay_mode(frame) == I::replay_mode(old(frame)),
             I::gnu() ==> !invalid_rebase,
-            I::replay_mode(frame) ==> did_edit == obs::edited(io.progress().history.skip(base)),
+            did_edit == obs::edited(io.progress().history.skip(base)),
             obs::keys(io.progress().history).no_duplicates(),
             render::staged_since(old(io).progress().history,io.progress().history,I::encoding()),
             region == obs::group_suffix(at,0), base == old(io).progress().history.len(),

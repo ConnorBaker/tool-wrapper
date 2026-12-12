@@ -423,6 +423,23 @@ same child, then their drops consume exactly those two owners that exist.
 
 ### Strong owner occurrences
 
+Each response edit starts with an empty collection. The callback can
+remove handles or keep its own references. The word result accounts
+only for the collection it leaves behind. A replacement moves all those
+owners to the retained vector before validation. Otherwise the walker
+drops them in order immediately. A retained occurrence for the same file
+rules out a last decrement in that drop. Every earlier registered
+descriptor therefore survives with its flags unchanged.
+
+The native response history records the return from the editor at the
+word's ordinal. A separate event records destruction of the editor after
+the final reply, even for an empty walk. These are observations of Rust
+scope boundaries. A callback or destructor may affect unrelated slots.
+The process presented to the next step includes these effects and the
+closes from the preceding release. On successful transfer the caller
+receives the owner vector. On every other returning path the walker
+releases it after the destructor returns.
+
 For a live staged slot, each entry in an owning vector contributes one
 strong occurrence. Moving a prepared argument collection into a tool moves
 those occurrences. Each command adds one occurrence per captured entry,
@@ -646,6 +663,12 @@ conflicting holder at the start can make the operation wait. The identity
 comparison refers to the samples. The retained descriptor continues to
 name its directory if the pathname later changes.
 
+Each admission preserves the two sample positions around its lock, or
+the shorter prefix ending at a refusal or error. Retiring the candidate
+leaves this evidence intact even if Linux reuses the slot. Each sample
+covers exactly the legacy and extended status requests issued there.
+[Admission history](../proof/scratch_acquire.rs) · [Status evidence](../proof/scratch_lease.rs)
+
 Scratch release opens `.` relative to the original live slot. Each
 interrupted open leaves that slot and every other binding intact. A success
 creates one fresh close-on-exec description of the same directory, and a
@@ -659,6 +682,13 @@ I/O-safety precheck. Every returning release retains the earlier native
 history and the physical descriptor table at each recorded prefix,
 including after an admission error or partial removal. Dropping an already
 empty lease returns the same history and issues no new operation.
+
+Reopen or independent lock failure ends release before sampling the
+new descriptor. After that lock, a sample error reports `Unexamined`
+with its original errno. A successful observation fixes the identity for
+the subsequent lookup. A later removal, close or warning retains that
+sample. The proof uses the same [release evidence](../proof/scratch_public.rs)
+for explicit release and Drop. The sample positions are erased at runtime.
 
 The descriptor-relative listing borrows the acquisition's Linux state
 for the lifetime of the stream. Opening the retained candidate's procfs
@@ -2236,8 +2266,23 @@ projection for the same native state as the supervisor. The selected
 singleton input and any initial musl unmask keep SIGCHLD blocked, and
 the disposition calls affect the selected job-control signal. The proof
 uses exclusive ownership of the signal state and of blocked SIGCHLD
-consumption. Effective stop and continuation are properties of Linux
-delivery and scheduling.
+consumption.
+
+The report's supervision history starts at the end of this run's setup.
+A suspension needs both a stop status from this child and receipt of the
+same signal after a poll in this history. A continued wait invalidates
+both witnesses. A new stop status replaces the child observation. A new
+stop or continue signal replaces or clears the request. By the first
+disposition attempt the request is consumed, even if installation fails.
+A successful suspension protocol runs between a nonterminal poll and
+the next synchronous receive. A failed suspension ends the supervision
+prefix before cleanup. The queue prefix identifies the returning
+`getpid`, `gettid` and `tgkill` calls up to the first error. The send uses those exact identifiers and the selected
+signal. On a returning unblock the wrapper proceeds to reblock even
+after an error. Actual stop and continuation depend on Linux delivery
+and scheduling. If the process stops, progress requires its resumption.
+A successful unblock alone establishes no interval spent stopped and
+identifies no sender of a continue signal.
 [Native stop refinement](../proof/native_stop.rs) ·
 [Linux sigaction](https://man7.org/linux/man-pages/man2/sigaction.2.html) ·
 [Linux sigprocmask](https://man7.org/linux/man-pages/man2/sigprocmask.2.html)

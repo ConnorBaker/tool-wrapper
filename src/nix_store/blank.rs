@@ -32,48 +32,51 @@ verus! {
 
     // An output digit is an original digit at the same position. This rules
     // out matches straddling a literal byte and the rewritten suffix.
-    proof fn normal_form(b: Seq<u8>, i: int)
-        requires 0 <= i <= b.len(),
+    pub(super) proof fn normal_form(b: Seq<u8>, i: int, h: Option<&[u8; HASH_LEN]>)
+        requires 0 <= i <= b.len(), h matches Some(hash) ==> super::lexical::valid(hash@),
         ensures {
-            let (out, changed) = render(b, i, None);
+            let (out, changed) = render(b, i, h);
             &&& out.len() == b.len() - i
             &&& forall|j:int| 0 <= j < out.len() && digit(#[trigger] out[j]) ==> out[j] == b[i+j]
-            &&& !has_candidate(out)
-            &&& changed == (exists|j:int| i <= j && #[trigger] candidate_at(b,j))
+            &&& forall|j:int| !#[trigger] matches_at(out,j,h)
+            &&& changed == (exists|j:int| i <= j && #[trigger] matches_at(b,j,h))
             &&& changed == (out != b.skip(i))
         },
         decreases b.len() - i,
     {
         if i + HASH_LEN > b.len() { return; }
-        let matched = candidate_at(b,i);
+        let matched = matches_at(b,i,h);
         let n = if matched { HASH_LEN as int } else { 1int };
-        normal_form(b, i+n);
-        let (tail, _) = render(b, i+n, None);
-        let (out, changed) = render(b, i, None);
+        normal_form(b, i+n, h);
+        let (tail, _) = render(b, i+n, h);
+        let (out, changed) = render(b, i, h);
+        if matched {
+            assert(digit(b.subrange(i,i+HASH_LEN)[0]));
+            assert(out[0] != b.skip(i)[0]);
+        }
         assert forall|j:int| 0 <= j < out.len() && digit(#[trigger] out[j]) implies out[j] == b[i+j] by {
             if j >= n { assert(out[j] == tail[j-n]); }
         }
-        assert forall|j:int| !#[trigger] candidate_at(out,j) by {
-            if candidate_at(out,j) {
+        assert forall|j:int| !#[trigger] matches_at(out,j,h) by {
+            if matches_at(out,j,h) {
                 let window = out.subrange(j,j+HASH_LEN);
+                assert(window.all(|b| digit(b)));
                 if j >= n {
                     assert(window =~= tail.subrange(j-n,j-n+HASH_LEN));
-                    assert(candidate_at(tail,j-n));
+                    assert(matches_at(tail,j-n,h));
                 } else if matched {
                     assert(digit(window[0]));
                 } else {
                     let original = b.subrange(i,i+HASH_LEN);
-                    assert forall|k:int| 0 <= k < HASH_LEN implies digit(#[trigger] original[k]) by {
+                    assert forall|k:int| 0 <= k < HASH_LEN implies #[trigger] original[k] == window[k] by {
                         assert(digit(window[k]));
                         assert(window[k] == out[k]);
                     }
+                    assert(original =~= window);
                 }
             }
         }
-        if matched {
-            assert(digit(b.subrange(i,i+HASH_LEN)[0]));
-            assert(out[0] != b.skip(i)[0]);
-        } else {
+        if !matched {
             assert(b.skip(i) =~= seq![b[i]] + b.skip(i+1));
             assert(out.skip(1) =~= tail);
             assert(b.skip(i).skip(1) =~= b.skip(i+1));
@@ -166,7 +169,8 @@ pub(super) fn blank(bytes: &mut [u8], hash: Option<&[u8; HASH_LEN]>) -> bool {
 ))]
 pub fn blank_store_hashes(bytes: &mut [u8]) -> bool {
     proof! {
-        normal_form(bytes@, 0);
+        normal_form(bytes@, 0, None);
+        assert forall|s:Seq<u8>,i:int| #[trigger] candidate_at(s,i) == matches_at(s,i,None) by {};
         assert(bytes@.skip(0) =~= bytes@);
     }
     blank(bytes, None)

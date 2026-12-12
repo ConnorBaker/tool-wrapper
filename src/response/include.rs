@@ -44,7 +44,7 @@ use {
             let child_trace = log.skip(old(io).progress().history.len() as int);
             &&& (I::gnu() ==> obs::admissible(log,old(io).progress().history.len() as int,|word:Seq<u8>| I::ordinary(word)))
             &&& (!I::file_relative() ==> !(decision is Rebase))
-            &&& (I::replay_mode(parent) ==> (decision is Stage) == obs::edited(child_trace))
+            &&& ((decision is Stage) == obs::edited(child_trace))
             &&& decision matches PathEdit::Stage(path) ==> child_trace.last() matches Reply::Stage(reg) && reg.image.path == path@
                 && path.len() > 0
             &&& render::fields(log,at,group as int,input@) == render::Fields {
@@ -68,6 +68,7 @@ use {
     decreases depth, 0int,
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::rlimit(40))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 pub(super) fn visit<F, I: Traversal<F>>(
     io: &mut I,
     parent: &F,
@@ -164,6 +165,7 @@ pub(super) fn visit<F, I: Traversal<F>>(
     match child_use(changed, io.replaying(parent), rebased) {
         PathEdit::Stage(()) => {
             proof_decl! { let ghost before = io.progress(); }
+            proof! { obs::edited_suffix(before.history,entered.len() as int); }
             let staged = io.stage(child, child_depth);
             proof! {
                 let groups = obs::group_suffix(at,0);
