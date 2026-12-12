@@ -132,6 +132,7 @@ verus! {
                 &&& receipt matches Some((before,after))
                 &&& native_exit_signal::returning_cut(&prior,&before.thread(),status)
                 &&& before.phase() is Ready && completion::exit_path(status,&before,&after)
+                &&& native_exit_signal::fatal_fallback(status,&before,&after)
                 &&& live == Some(after.thread())
             },
             _ => receipt is None,

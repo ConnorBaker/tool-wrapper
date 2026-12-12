@@ -109,8 +109,13 @@ pub(super) trait Kernel: StateView {
     proof fn mask_return(&self, before: &Self, n: i32, sample: PendingSample)
         requires abi::admitted(before.libc(),n), self.owner() == before.owner(),
             self.chronology() == before.chronology().push(self.chronology().last()),
-            self.chronology().last() matches NativeEvent::Mask(call,_,at)
-                && call.how == 1 && at == sample && call.input.members() == ISet::empty().insert(n),
+            match self.chronology().last() {
+                NativeEvent::Mask(call,_,at) => call.how == 1 && at == sample
+                    && call.input.members() == ISet::empty().insert(n),
+                NativeEvent::PrivateMask(call,at,signal) => at == sample && signal == n
+                    && (call.how == 0 || call.how == 2),
+                _ => false,
+            },
         ensures fixed(before,self), before.blocked().members() == blockable(before.blocked().members()),
             delivery_at_mask(before,self,n,sample);
 
@@ -121,15 +126,6 @@ pub(super) trait Kernel: StateView {
                 NativeEvent::ExitSend(native_stop::Syscall { number:opcode,args,raw })),
             final(self).state(n) == send(old(self).state(n),n,old(self).job_control(),raw == 0).0,
             can_return(send(old(self).state(n),n,old(self).job_control(),raw == 0).1,final(self).resumed());
-
-    // The caller owns the selected pending occurrence across these short
-    // private sections. A restore may observe an intervening arrival.
-    proof fn private_return(&self, prior:&Self, n:i32, call:raw_signals::MaskCall, at:PendingSample)
-        requires self.chronology() == prior.chronology().push(NativeEvent::PrivateMask(call,at,n)),
-            self.owner() == prior.owner(), call.how == 0 || call.how == 2,
-        ensures fixed(prior,self), prior.blocked().members() == blockable(prior.blocked().members()),
-            call.how == 0 ==> prior.state(n).pending ==> self.state(n).pending,
-            call.how == 2 ==> delivery_at_mask(prior,self,n,at);
 }
 
 pub(super) open spec fn same_caller<K: StateView + ?Sized>(before: &K, after: &K) -> bool {
@@ -170,15 +166,14 @@ pub(super) open spec fn protected<K:StateView>(before:&K, after:&K, n:i32, word:
 }
 
 fn private_mask<K:Kernel>(io:&mut K, how:i32, input:Mask, save:bool, Ghost(n):Ghost<i32>) -> (saved:Mask)
-    requires how == 0 && save || how == 2 && !save,
+    requires abi::admitted(old(io).libc(),n), how == 0 && save || how == 2 && !save,
     ensures fixed(old(io),final(io)), final(io).disposition(n) == old(io).disposition(n),
         final(io).chronology() == old(io).chronology().push(final(io).chronology().last()),
         private_event(old(io),n,how,input,final(io).chronology().last()),
         how == 0 ==> saved == old(io).blocked()
-            && (old(io).state(n).pending ==> final(io).state(n).pending)
             && final(io).state(n).blocked == blockable(saved.members().union(input.members())),
-        how == 2 ==> final(io).state(n).blocked == blockable(input.members())
-            && delivery_at_mask(old(io),final(io),n,final(io).chronology().last()->PrivateMask_1),
+        how == 2 ==> final(io).state(n).blocked == blockable(input.members()),
+        delivery_at_mask(old(io),final(io),n,final(io).chronology().last()->PrivateMask_1),
         old(io).blocked().members() == blockable(old(io).blocked().members()),
 {
     let ghost before = *io;
@@ -186,7 +181,7 @@ fn private_mask<K:Kernel>(io:&mut K, how:i32, input:Mask, save:bool, Ghost(n):Gh
     let opcode = raw_signals::mask_number(target);
     let (raw,Ghost(at)) = io.rt_sigprocmask(opcode,how,input,save,8,Ghost(Some(n)));
     proof {
-        io.private_return(&before,n,raw_signals::raw_call(target,how,input,save),at);
+        io.mask_return(&before,n,at);
         raw_signals::raw_members(before.blocked(),how,input);
     }
     match raw.previous { Some(mask) => mask, None => Mask { word:0 } }
@@ -447,9 +442,12 @@ fn gnu_raise<K: Kernel>(io: &mut K, number: i32) -> (r: Result<(), i32>)
 
 pub(super) open spec fn musl_sends<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
     let initial = before.state(n);
-    let start = State { blocked: blockable(initial.blocked.union((Mask { word: APP_MASK }).members())), ..initial };
+    let entry = after.chronology()[before.chronology().len() as int]->PrivateMask_1;
+    let start = State { blocked: blockable(initial.blocked.union((Mask { word: APP_MASK }).members())),
+        pending:entry.signals.contains(n), ..initial };
     let (pending, sent) = send(start,n,before.job_control(),succeeded);
     let request = after.chronology()[before.chronology().len()+1int];
+    &&& initial.pending && initial.blocked.contains(n) ==> start.pending
     &&& protected(before,after,n,APP_MASK,request)
     &&& after.state(n).disposition == pending.disposition
     &&& sent_to_caller(before,n,request,succeeded)
@@ -560,14 +558,76 @@ fn raise<K: Kernel>(io: &mut K, signal: i32) -> (r: Result<(),i32>)
     }
 }
 
+// A numeric fallback for an admitted fatal signal needs an effective
+// failure in this attempt. Earlier errors do not explain a return.
+pub(super) open spec fn explains_return(state:State, n:i32, event:NativeEvent) -> bool {
+    match event {
+        NativeEvent::Action(_,raw,_) => raw < 0 && state.disposition != 0,
+        NativeEvent::Mask(_,raw,_) => raw < 0 && state.blocked.contains(n),
+        NativeEvent::ExitSend(call) => call.raw < 0,
+        _ => false,
+    }
+}
+
+pub(super) open spec fn fatal_fallback<K:Kernel>(status:WaitStatus, before:&Exit<K>, after:&Exit<K>) -> bool {
+    let a = before.thread();
+    let log = after.thread().chronology();
+    match status.cause() {
+        Termination::Signal(n) => {
+            let state = a.state(n);
+            abi::admitted(a.libc(),n) && action(State { disposition:0,..state },n,a.job_control()) is Terminated
+                ==> exists|i:int| a.chronology().len() <= i < log.len() && explains_return(state,n,#[trigger] log[i])
+        },
+        _ => true,
+    }
+}
+
+proof fn surviving_send<K:Kernel>(a:&K, b:&K, n:i32)
+    requires raise_effect(a,b,n,true), !a.state(n).blocked.contains(n),
+    ensures !(action(a.state(n),n,a.job_control()) is Terminated),
+{}
+
+pub(super) proof fn explain_fallback<K:Kernel>(status:WaitStatus, before:&Exit<K>, after:&Exit<K>)
+    requires completion::exit_path(status,before,after),
+    ensures fatal_fallback(status,before,after),
+{
+    if let Termination::Signal(n) = status.cause() {
+        let a = before.thread();
+        let z = after.thread();
+        let state = a.state(n);
+        if abi::admitted(a.libc(),n) && action(State { disposition:0,..state },n,a.job_control()) is Terminated {
+            let (reset,mask) = choose|r:Exit<K>,m:Exit<K>| completion::signal_path(before,&r,&m,after,n);
+            let b = reset.thread();
+            let c = mask.thread();
+            let i = a.chronology().len() + if n == SIGABRT { 1int } else { 0int };
+            let j = b.chronology().len() as int;
+            let k = c.chronology().len() + if c.libc() is Musl { 1int } else { 0int };
+            let log = z.chronology();
+            assert(mask.phase() == ExitPhase::Unblocked(n));
+            assert(log[i] == b.chronology()[i]);
+            assert(log[j] == c.chronology().last());
+            if raise_effect(&c,&z,n,false) {
+                assert(explains_return(state,n,log[k]));
+            } else if c.state(n).blocked.contains(n) {
+                assert(explains_return(state,n,log[j]));
+            } else {
+                surviving_send(&c,&z,n);
+                assert(explains_return(state,n,log[i]));
+            }
+        }
+    }
+}
+
 pub(super) fn exit_status<K: Kernel>(io: &mut Exit<K>, status: WaitStatus) -> (r: i32)
     requires old(io).phase() is Ready,
     ensures completion::exit_phase(status, final(io).phase()), completion::exit_path(status,old(io),final(io)),
-        r == completion::returning_code(status), 0 <= r <= 255,
+        fatal_fallback(status,old(io),final(io)), r == completion::returning_code(status), 0 <= r <= 255,
 {
     let low = status.0 as u8;
     assert((low & 127u8) <= 127u8) by (bit_vector);
-    include!(concat!(env!("NATIVE_DELIVERY"), "/exit.rs"))
+    let result = include!(concat!(env!("NATIVE_DELIVERY"), "/exit.rs"));
+    proof { explain_fallback(status,old(io),io); }
+    result
 }
 
 } // verus!

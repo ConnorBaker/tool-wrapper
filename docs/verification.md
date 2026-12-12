@@ -3526,6 +3526,16 @@ The returning send checks errno
 conversion and distinguishes failed requests from successful delivery.
 Replacing the selected musl signal with zero in the extracted call fails
 the operand check.
+The `fatal_fallback` law applies to the retained native exit history,
+including the public producer receipt. For a libc-admitted signal with
+fatal default action, returning requires a negative raw reply in this
+attempt. A reset failure can explain the return only with a prior
+nondefault disposition, and an unblock failure only with a prior block.
+Otherwise the self-send must have failed. Removing the return restriction
+on fatal sends fails `surviving_send`. The same delivery contract applies
+at the public unblock and at each private mask effect. Musl uses the
+pending set sampled at entry to its temporary block, so an intervening
+arrival can matter even if the send fails.
 The identity queries and live thread record must identify the caller.
 The returning completion path retains the exact transition
 relation from the live selected-signal state at propagation. Linux provides the

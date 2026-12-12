@@ -694,6 +694,13 @@ without unblocking or raising it. GNU libc reserves 32 and 33. Musl reserves
 SIGKILL and SIGSTOP are admitted despite their immutable dispositions and
 unblockable state. Every returning signal case yields `128 + signal`, while
 an earlier termination leaves only the effects that were reached.
+
+For an admitted signal whose default action terminates the caller, a
+returning fallback requires a failed operation in this propagation attempt.
+Either the self-send failed, the unblock failed while the signal was blocked,
+or the reset failed while a nondefault disposition was installed. An error
+from an earlier phase cannot explain this return. In particular, a failed
+reset alone cannot account for survival with an already fatal default.
 [Linux effects](./io-model.md#process-effects)
 
 
