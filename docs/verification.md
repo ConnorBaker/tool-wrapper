@@ -2357,10 +2357,21 @@ The pinned duplicate search examines every matching-tag lane in the current
 group before using an EMPTY lane to end the search. A matching tag still
 requires equality of all sixteen bytes. If the sought key is present and
 reachable, the search checks its actual bucket before it can return a
-vacancy. This proof assumes an initialized table with no deleted slots,
-consistent hash tags, and a vacant bucket. Allocation, native group loads and
-mask observations, typed byte equality and transfer, and the owner swap are
-primitive contracts. [Duplicate probe](../proof/archive_hash_duplicate.rs)
+vacancy. This proof starts from the initialized control projection of the
+same table, with no deleted slots and at least one vacancy.
+
+The pinned `match_tag` code observes the bytes starting at the actual probe
+coordinate. For little-endian AArch64 with NEON the iterator keeps bit seven
+of each byte. For x86-64 with SSE2 it keeps the sixteen packed comparison
+bits. The extracted iterator returns the lowest matching lane and clears
+exactly that lane. Mirrored lanes map to their physical buckets, and EMPTY
+padding cannot match a full tag. Changing either architecture's iteration
+mask, or changing the pinned lowest-bit removal to set bits, fails the
+corresponding proof. Native loads, comparison and packing instructions,
+typed key equality and transfer, allocation and ownership exchange retain
+primitive contracts. Empty and vacant group observations and the aligned
+occupied-group cursor retain their narrower observation contracts.
+[Matching and mask iterator](../proof/archive_hash_lanes.rs) · [Duplicate probe](../proof/archive_hash_duplicate.rs)
 
 The public collector starts with the pinned Rust raw singleton. Its
 physical key map has no keys or deleted controls, its raw counters are
@@ -2404,7 +2415,7 @@ from that same projection and derives EMPTY for the selected vacant slot.
 Replacing the mirrored write with a second primary write fails the
 byte-sequence postcondition. Flipping a hash bit in the tag window during growth fails
 the same-key control tag law. Raw memory borrows, allocation, single-byte
-loads and stores, typed key operations, and SIMD lane reports retain
+loads and stores, typed key operations, and SIMD instructions retain
 primitive contracts.
 [Control projection and stores](../proof/archive_hash_control.rs)
 [Hash input](../proof/archive_hash_provider.rs) · [Pinned source](../nix/archive-hash.sh)

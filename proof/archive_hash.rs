@@ -4,6 +4,8 @@ use provider::Seed;
 use std::collections::HashSet;
 #[path = "archive_hash_control.rs"]
 mod control;
+#[path = "archive_hash_lanes.rs"]
+mod lanes;
 #[path = "archive_hash_live.rs"]
 mod live;
 #[path = "archive_hash_provider.rs"]

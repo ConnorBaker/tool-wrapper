@@ -1,5 +1,6 @@
 //! Vacant coordinate chosen by the pinned allocated hashbrown probe.
 
+use super::super::lanes as simd;
 use super::super::provider::{Provider, Seed, field_hash};
 use super::{Control, Key};
 use vstd::{arithmetic::power2::pow2, bits::lemma_usize_low_bits_mask_is_mod, prelude::*};
@@ -42,13 +43,28 @@ pub(in crate::archive_api::thin_api) trait Table: Control + Provider {
             None => forall|i:usize| i < width ==> !(#[trigger] empty_lane(count,width,at,i,self.new_slots(block).dom())),
         };
 
-    // The selected ABI's initialized control load and equal-tag lanes.
-    fn matching_tags(&self, block:&Self::Block, at:usize, count:usize, width:usize, tag:u8) -> (r:Self::Mask)
-        requires count == self.block_mask(block)+1, width == self.block_width(block),
-            at < count, width == 8 || width == 16, self.pending(block) is None, tag < 128,
-        ensures forall|i:usize| #[trigger] self.bits(&r).contains(i) == (i < width &&
-            (walk::control_lane(count,width,at,i) matches Some(j) && self.new_slots(block).dom().contains(j)
-                && tag == tag_of(field_hash(self,self.block_seed(block),self.new_slots(block)[j]))));
+    type Group;
+    spec fn group_bytes(&self, group:&Self::Group) -> Seq<u8>;
+
+    fn load_group(&self, block:&Self::Block, at:usize, width:usize) -> (r:Self::Group)
+        requires width == self.block_width(block), width == 8 || width == 16,
+            at as int + width <= self.control_bytes(block).len(),
+        ensures self.group_bytes(&r) == self.control_bytes(block).subrange(at as int,at+width);
+
+    fn compare_bytes(&self, group:Self::Group, tag:u8) -> (r:Self::Group)
+        ensures self.group_bytes(&r).len() == self.group_bytes(&group).len(),
+            forall|i:int| 0 <= i < self.group_bytes(&group).len() ==>
+                #[trigger] self.group_bytes(&r)[i] == (if self.group_bytes(&group)[i] == tag {255u8} else {0u8});
+
+    fn neon_pack(&self, compared:Self::Group, at:usize) -> (r:u64)
+        requires self.group_bytes(&compared).len() == 8, at == 0,
+        ensures forall|i:usize| i < 8 ==> #[trigger] simd::marked(r,8,i) == simd::high(self.group_bytes(&compared)[i as int]);
+
+    fn sse_pack(&self, compared:Self::Group) -> (r:i32)
+        requires self.group_bytes(&compared).len() == 16,
+        ensures 0 <= r <= u16::MAX,
+            forall|i:usize| i < 16 ==> #[trigger] simd::marked(r as u16 as u64,16,i)
+                == simd::high(self.group_bytes(&compared)[i as int]);
 
     // On the insert-only table, every non-full primary control byte is EMPTY.
     fn has_empty(&self, block:&Self::Block, at:usize, count:usize, width:usize) -> (r:bool)
@@ -66,6 +82,36 @@ pub(in crate::archive_api::thin_api) trait Table: Control + Provider {
     fn full(&self, block:&Self::Block, at:usize) -> (r:bool)
         requires at <= self.block_mask(block), self.pending(block) is None,
         ensures r == self.new_slots(block).dom().contains(at);
+}
+
+pub(super) fn matching_tags<T:Table>(io:&T, block:&T::Block, at:usize, count:usize, width:usize, tag:u8) -> (r:u64)
+    requires count == io.block_mask(block)+1, width == io.block_width(block),
+        at < count, width == 8 || width == 16, io.pending(block) is None, tag < 128,
+        io.control_bytes(block) == super::block_controls(io,block),
+    ensures simd::normalized(r,width),
+        forall|i:usize| #[trigger] simd::lane(r,width,i) == (i < width &&
+            (walk::control_lane(count,width,at,i) matches Some(j) && io.new_slots(block).dom().contains(j)
+                && tag == tag_of(field_hash(io,io.block_seed(block),io.new_slots(block)[j])))),
+{
+    let raw = simd::matching(io,block,at,width,tag);
+    assert forall|i:usize| #[trigger] simd::lane(raw,width,i) == (i < width &&
+        (walk::control_lane(count,width,at,i) matches Some(j) && io.new_slots(block).dom().contains(j)
+            && tag == tag_of(field_hash(io,io.block_seed(block),io.new_slots(block)[j])))) by {
+        if i < width {
+            let pos = at as int + i;
+            if count >= width {
+                if pos < count {
+                    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(pos,count as int,0,pos);
+                } else {
+                    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(pos,count as int,1,pos-count);
+                }
+            }
+            let physical = crate::archive_api::thin_api::keys::control::physical_bucket(count as int,width as int,pos);
+            let coordinate = match physical { Some(j) => Some(j as usize), None => None };
+            assert(coordinate == walk::control_lane(count,width,at,i));
+        }
+    }
+    raw
 }
 
 pub open spec fn tag_of(hash:u64) -> u8 { (hash >> 57) as u8 }

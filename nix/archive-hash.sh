@@ -287,24 +287,23 @@ body '1824p' "$brown/raw.rs" |
 {
   printf 'verus_exec_expr!({\n'
   sed -n '1823p' "$brown/raw.rs" |
-    sed 's/for bit in group.match_tag(tag_hash) {/let mut lanes = io.matching_tags(block,at,bucket_mask+1,width,tag_hash);/'
+    sed 's/for bit in group.match_tag(tag_hash) {/let mut lanes = lookup::matching_tags(io,block,at,bucket_mask+1,width,tag_hash);/'
   cat <<'LAW'
     let ghost count = (bucket_mask+1) as usize;
     loop
         invariant
-            io.pending(block) is None, at == probe.pos <= bucket_mask, width == 8 || width == 16,
+            io.pending(block) is None, simd::normalized(lanes,width), at == probe.pos <= bucket_mask, width == 8 || width == 16,
             bucket_mask == io.block_mask(block), width == io.block_width(block),
             2 * bucket_mask + width <= usize::MAX,
             bucket_mask + 1 == pow2(level), level < usize::BITS,
             count == bucket_mask + 1, (count < width ==> width % count == 0),
-            forall|i:usize| #[trigger] io.bits(&lanes).contains(i) ==>
+            forall|i:usize| #[trigger] simd::lane(lanes,width,i) ==>
                 i < width && (control_lane(count,width,at,i) matches Some(j) && io.new_slots(block).dom().contains(j)),
-            want matches Some((bit,index)) ==> io.bits(&lanes).contains(bit) &&
+            want matches Some((bit,index)) ==> simd::lane(lanes,width,bit) &&
                 control_lane(count,width,at,bit) == Some(index) && io.new_slots(block)[index] == *key,
-        decreases io.bits(&lanes).len(),
+        decreases lanes,
     {
-        let ghost before = io.bits(&lanes);
-        let Some(bit) = io.next_bit(&mut lanes) else {
+        let Some(bit) = simd::next(&mut lanes,width) else {
             assert(want is None);
             return None;
         };
@@ -316,7 +315,6 @@ LAW
          s/return Ok(index)/return Some(index)/'
   cat <<'LAW'
         proof {
-            vstd::set::lemma_set_remove_len(before,bit);
             if let Some((wanted_bit,wanted_index)) = want {
                 assert(bit == wanted_bit ==> physical == wanted_index);
                 assert(bit != wanted_bit);
@@ -351,7 +349,7 @@ LAW
             stop.0 < (if count < width { 1int } else { pow2(groups) as int }),
             count >= width ==> count == pow2(groups)*width,
             control_lane(count,width,group(count,width,hash,stop.0),stop.1) == Some(free),
-            io.deleted(block).is_empty(), insert_index is None, lookup::full_prefix(count,width,used,hash,step),
+            io.deleted(block).is_empty(), io.control_bytes(block) == super::block_controls(io,block), insert_index is None, lookup::full_prefix(count,width,used,hash,step),
             target matches Some((through,bit,index)) ==> step <= through && bit < width &&
                 control_lane(count,width,group(count,width,hash,through),bit) == Some(index) &&
                 lookup::full_prefix(count,width,used,hash,through) && used.contains(index) && io.new_slots(block)[index] == key,
@@ -512,3 +510,53 @@ body '2593,2594p' "$brown/raw.rs" |
   sed 's/\*self.ctrl(\([^)]*\)) = \(.*\);/bytes[\1] = \2;/' > "$out/control_stores.rs"
 body '2502p' "$brown/raw.rs" |
   sed 's/self.set_ctrl(\([^,]*\), Tag::full(\([^)]*\)))/control::set(bytes,\1,duplicate::tag(\2),mask,width,level)/' > "$out/control_block_hash.rs"
+
+# Select NEON for little-endian AArch64+neon and SSE2 for x86-64+sse2,
+# exactly as pinned hashbrown does for the maintained Linux targets.
+sha256sum --check <<'HASHES'
+5aaa52db03d2d17fe85fed67aa2bdc4ea376a0bf0e18010576e794b502d44689  vendor/hashbrown-0.17.1/src/control/bitmask.rs
+32150c3ac5bd4197ce122fea5b45ec1047c1e5227a4ba940aef6ceab2c00f54b  vendor/hashbrown-0.17.1/src/control/group/mod.rs
+HASHES
+neon="$brown/control/group/neon.rs"
+sse="$brown/control/group/sse2.rs"
+mask="$brown/control/bitmask.rs"
+grep -Fxq 'pub(crate) struct Group(neon::uint8x8_t);' "$neon"
+grep -Fxq 'pub(crate) struct Group(x86::__m128i);' "$sse"
+for group in "$neon" "$sse"; do
+  grep -Fxq '    pub(crate) const WIDTH: usize = mem::size_of::<Self>();' "$group"
+done
+body '44p' "$neon" |
+  sed 's/unsafe { Group(neon::vld1_u8(ptr.cast())) }/io.load_group(block,at,width)/' > "$out/simd_neon_load.rs"
+body '49p' "$sse" |
+  sed 's/unsafe { Group(x86::_mm_loadu_si128(ptr.cast())) }/io.load_group(block,at,width)/' > "$out/simd_sse_load.rs"
+body '70,71p' "$neon" |
+  sed 's/neon::vceq_u8(self.0, neon::vdup_n_u8(tag.0))/io.compare_bytes(group,tag)/;
+       s/BitMask(neon::vget_lane_u64(neon::vreinterpret_u64_u8(cmp), \([^)]*\)))/io.neon_pack(cmp,\1)/' > "$out/simd_neon_match.rs"
+body '83,84p' "$sse" |
+  sed 's/x86::_mm_cmpeq_epi8(self.0, x86::_mm_set1_epi8(tag.0 as i8))/io.compare_bytes(group,tag)/;
+       s/BitMask(x86::_mm_movemask_epi8(cmp) as u16)/io.sse_pack(cmp) as u16 as u64/' > "$out/simd_sse_match.rs"
+for arch in neon sse2; do
+  if [ "$arch" = neon ]; then file="$neon"; stride=8; bits=u64; outarch=neon
+  else file="$sse"; stride=12; bits=u16; outarch=sse; fi
+  {
+    printf '{\n'
+    sed -n "$((stride+1))s/.*= \(.*\);/let mask:$bits = \1;/p" "$file"
+    sed -n "${stride}s/.*= \(.*\);/(\1usize, mask as u64)/p" "$file"
+    printf '}\n'
+  } > "$out/simd_${outarch}_iter.rs"
+done
+body '89p' "$mask" |
+  sed 's/BitMaskIter(BitMask(self.0 \& BITMASK_ITER_MASK))/word \& mask/' > "$out/simd_into_iter.rs"
+body '70p' "$mask" |
+  sed 's/nonzero.trailing_zeros()/word.trailing_zeros()/; s/BITMASK_STRIDE/stride/' > "$out/simd_nonzero_lane.rs"
+body '40,44p' "$mask" |
+  sed 's/NonZeroBitMaskWord::new(self.0)/nonzero(word)/;
+       s/Self::nonzero_trailing_zeros(nonzero)/nonzero_lane(nonzero,width)/' > "$out/simd_first.rs"
+body '28p' "$mask" |
+  sed 's/BitMask(\(.*\))/\1/;s/self.0/word/g' > "$out/simd_remove.rs"
+{
+  printf 'verus_exec_expr!({\n'
+  sed -n '103,105p' "$mask" |
+    sed 's/self.0.lowest_set_bit()/first(*word,width)/;s/self.0 = self.0.remove_lowest_bit()/*word = remove(*word,width,Ghost(bit))/'
+  printf '})\n'
+} > "$out/simd_next.rs"

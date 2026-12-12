@@ -225,6 +225,7 @@ fn find_raw<B:Buckets>(io:&B, data:&HashSet<Key>, key:Key, hash:u64) -> (r:Resul
         },
 {
     proof { io.observe_slots(data); }
+    assert(io.room(data) > 0 ==> io.mask(data) > 0);
     native!("live_find_raw")
 }
 

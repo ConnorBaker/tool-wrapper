@@ -1,5 +1,6 @@
 //! Distinguish full physical keys in the pinned hashbrown probe.
 
+use super::super::lanes as simd;
 use super::super::provider::field_hash;
 use super::lookup::{self, group, origin, walk};
 use super::{Key, Table, placed};
@@ -63,7 +64,8 @@ fn bucket_index(probe:&Probe, bit:usize, bucket_mask:usize, width:usize,
 fn in_group<T:Table>(io:&T, block:&T::Block, key:&Key, tag_hash:u8, at:usize, probe:&Probe,
     bucket_mask:usize, width:usize, Ghost(level):Ghost<nat>, Ghost(want):Ghost<Option<(usize,usize)>>)
     -> (r:Option<usize>)
-    requires io.pending(block) is None, bucket_mask == io.block_mask(block), width == io.block_width(block),
+    requires io.pending(block) is None, io.control_bytes(block) == super::block_controls(io,block),
+        bucket_mask == io.block_mask(block), width == io.block_width(block),
         at == probe.pos <= bucket_mask, width == 8 || width == 16, 2 * bucket_mask + width <= usize::MAX,
         tag_hash == lookup::tag_of(field_hash(io,io.block_seed(block),*key)), tag_hash < 128,
         bucket_mask + 1 == pow2(level), level < usize::BITS,
@@ -101,7 +103,8 @@ proof fn actual_key<T:Table>(io:&T, block:&T::Block, count:usize, width:usize, k
 
 pub(in crate::archive_api::thin_api::keys) fn find<T:Table>(io:&T, block:&T::Block, key:Key, hash:u64)
     -> (r:Result<usize,usize>)
-    requires io.pending(block) is None, io.deleted(block).is_empty(), io.new_slots(block).dom().len() < io.empty_room(block),
+    requires io.pending(block) is None, io.control_bytes(block) == super::block_controls(io,block),
+        io.deleted(block).is_empty(), io.new_slots(block).dom().len() < io.empty_room(block),
         hash == field_hash(io,io.block_seed(block),key),
         placed((io.block_mask(block)+1) as usize,io.block_width(block),io.new_slots(block),|k:Key| field_hash(io,io.block_seed(block),k)),
     ensures usize::BITS == 64, match r {
