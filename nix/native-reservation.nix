@@ -188,11 +188,26 @@ runCommand "native-publication-reservation" { } ''
     -e '/comp.len() + extra/i\        proof! { assert(comp@ =~= path@.skip(at)); }' \
     -e 's/unsafe { self.parse_single_component(comp) }/component_bytes(comp)/' > "$out/back-component.rs"
   sed -n '981s/self.path = \&self.path\[\.\.self.path.len() - size\];/\&path[..path.len() - size]/p' std/src/path.rs > "$out/back-consume.rs"
-  # Rooted Unix paths have a one-byte StartDir and no prefix. The back
-  # cursor starts in Body, so as_path trims only the right end.
+  # The fresh Unix cursor has no drive prefix. Preserve the initial
+  # slash or leading dot while trimming the remaining components.
+  take '697,699p' std/src/path.rs | sed \
+    -e 's/self.front <= State::StartDir && //g; s/self.prefix_remaining() + //' \
+    -e 's/self.has_physical_root/is_absolute(path)/; s/self.include_cur_dir()/include_cur_dir(path)/' > "$out/start-dir.rs"
+  take '754,762p' std/src/path.rs | sed \
+    -e 's/self.has_root()/is_absolute(path)/; s/&self.path\[self.prefix_remaining()..\]/path/' \
+    -e 's/match slice {/match slice.len() {/' \
+    -e 's/\[b\x27\.\x27\]/1 if slice[0] == b\x27.\x27/' \
+    -e 's/\[b\x27\.\x27, b, \.\.\]/n if n >= 2 \&\& slice[0] == b\x27.\x27/' \
+    -e 's/self.is_sep_byte(\*b)/slice[1] == b\x27\/\x27/' > "$out/leading-dot.rs"
   test "$(sed -n '2637p' std/src/path.rs)" = '        let comp = comps.next_back();'
   test "$(sed -n '3253p' std/src/path.rs)" = '            back: State::Body,'
+  test "$(sed -n '733p' std/src/path.rs)" = '        if comps.back == State::Body {'
   test "$(sed -n '734p' std/src/path.rs)" = '            comps.trim_right();'
+  # The same loop guard and parser feed both ways of consuming the body.
+  sed -n '818s/^ *while \(.*\) {$/\1/p;819s/^ *//p' std/src/path.rs > "$TMPDIR/trim"
+  sed -n '979s/^ *State::Body if \(.*\) => {$/\1/p;980s/^ *//p' std/src/path.rs | cmp - "$TMPDIR/trim"
+  grep -Fxq 'let (size, comp) = self.parse_next_component_back();' "$TMPDIR/trim"
+  sed -n '1s/self.path/path/;1s/self.len_before_body()/start/p' "$TMPDIR/trim" > "$out/body-left.rs"
   test "$(sed -n '993p' std/src/path.rs)" = '                        return Some(Component::RootDir);'
   take '981,984p' std/src/path.rs | sed -e 's/self\.path/path/g' -e 's/return comp;/return (path,comp);/' > "$out/next-back.rs"
   take '820,824p' std/src/path.rs | sed -e 's/self\.path/path/g' -e 's/return;/return (path,comp);/' > "$out/trim-right.rs"

@@ -6,7 +6,7 @@ use crate::direct::{self, DirectEditCause, DirectEditOutcome, Event, Output, obs
 use crate::file_identity::{Entry, Version};
 use crate::generated_file::{DirectEditError, GeneratedFile, inner, public_result};
 use crate::inheritance::{HookTarget as _, captured_bindings};
-use crate::native_artifact::Error as FileError;
+use crate::native_artifact::{Artifact, Error as FileError, FileArtifact};
 use crate::native_commit::{
     self, Abi, File, borrowed, carrying_close, current_slots, retain, retains, unchanged_slots,
 };
@@ -17,8 +17,8 @@ use crate::native_fcntl::Target;
 use crate::native_pipes::Command as NativeCommand;
 use crate::native_pipes::native_parent::{self, ParentRelease, StderrActor};
 use crate::native_publication_io::{
-    self, Editor, Inspect, NativeIo, admit_native, checked_on_actor, edit_observed, os, os_result,
-    preparation,
+    self, Editor, Inspect, NativeIo, admit_native, admitted, checked_on_actor, edit_observed, os,
+    os_result,
 };
 use crate::native_wait::Error as WaitError;
 use crate::producer::{self, GateResult, RunResult};
@@ -116,11 +116,6 @@ trait ByteIo:NativeIo {
             final(self).image(file.descriptor) == output.image();
 }
 
-spec fn admitted<K:NativeIo>(before:&K,after:&K,abi:Abi,file:File,size:u64,r:Result<u64,admission::Rejection<FileError>>) -> bool {
-    &&& retains(before,after) && unchanged_slots(before,after)
-    &&& admission::admitted(preparation(abi,before.history(),after.history()),file,Some(size),r)
-}
-
 type Buffer<K> = native_artifact::Backing<<K as ByteIo>::Kernel,<K as ByteIo>::Allocator>;
 
 spec fn binding<K:NativeIo>(io:&K,file:File,descriptor:Option<(u32,int,int,bool)>) -> bool {
@@ -132,9 +127,98 @@ spec fn binding<K:NativeIo>(io:&K,file:File,descriptor:Option<(u32,int,int,bool)
 
 spec fn view<K:NativeIo,B:crate::rewrite::Backing>(io:&K,file:File,size:u64,fd:u32,b:&B,image:Seq<u8>) -> bool {
     &&& b.ready() && b.image().len() == size && b.image() == image
-    &&& b.descriptor() matches Some((slot,_,_,_)) && slot == fd
+    &&& b.descriptor() matches Some((slot,_,_,_)) && slot == fd && fd == file.descriptor as u32
     &&& binding(io,file,b.descriptor())
 }
+
+// An editor can replace the Artifact through its mutable borrow. Rejoin the
+// process after that borrow ends without requiring anything of its final value.
+trait EditIo:ByteIo {
+    fn after_edit(&mut self,file:&File,reply:&Result<(),FileError>)
+        ensures retains(old(self),final(self)),
+            native_publication_io::retains(old(self),final(self),file.descriptor);
+    fn after_discard(&mut self)
+        ensures retains(old(self),final(self));
+}
+
+type Input<'a,K> = native_artifact::Artifact<'a,<K as ByteIo>::Kernel,<K as ByteIo>::Allocator>;
+type Claim<K> = spec_fn(Buffer<K>,Option<Buffer<K>>,Result<(),FileError>)->bool;
+
+spec fn backing<K:ByteIo>(arg:Input<'_,K>)->Option<Buffer<K>> {
+    match arg { Artifact::File(open) => Some(open.file), Artifact::Bytes(_) => None }
+}
+
+spec fn delivered<K:ByteIo>(q:Claim<K>,file:File,size:u64,r:Result<(),FileError>) -> bool {
+    exists|actor:K,b:Buffer<K>,last:Option<Buffer<K>>|
+        #[trigger] view(&actor,file,size,file.descriptor as u32,&b,actor.image(file.descriptor)) &&
+        #[trigger] q(b,last,r)
+}
+
+// Any observable consequence of the user's FnOnce postcondition can be
+// transported through the existing editor receipt.
+#[verifier::prophetic]
+spec fn accepts<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(f:F,q:Claim<K>) -> bool {
+    &&& forall|arg:&mut Input<'_,K>| arg.ready() && (*arg) is File ==> #[trigger] f.requires((arg,))
+    &&& forall|arg:&mut Input<'_,K>,r:Result<(),FileError>|
+        arg.ready() && (*arg) is File
+        && #[trigger] f.ensures((arg,),r) ==> q((*arg)->File_0.file,backing::<K>(*final(arg)),r)
+}
+
+struct User<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(F,Ghost<Claim<K>>);
+
+impl<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>> User<K,F> {
+    #[verifier::prophetic]
+    #[verifier::type_invariant]
+    spec fn ready(self) -> bool { accepts::<K,F>(self.0,self.1@) }
+
+    fn new(f:F,claim:Ghost<Claim<K>>) -> (r:Self)
+        requires accepts::<K,F>(f,claim@),
+        ensures r.0==f, r.1==claim,
+    { User(f,claim) }
+}
+
+impl<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>> Editor for User<K,F> {
+    type Io = K;
+    closed spec fn performed(self,before:native_publication_io::History,after:native_publication_io::History,
+        file:File,size:u64,r:Result<(),FileError>) -> bool {
+        delivered::<K>(self.1@,file,size,r)
+    }
+
+    fn invoke(self,io:&mut K,file:&File,size:u64,checked:Ghost<(Abi,K)>) -> Result<(),FileError> {
+        proof { use_type_invariant(&self); }
+        let (_,buffer) = io.borrow(file,size,checked);
+        let ghost input = buffer;
+        let reply = {
+            let editor = self.0;
+            let file = buffer;
+            include!(concat!(env!("PUBLIC_VALUES"),"/generated_editor.rs"))
+        };
+        assert(exists|out:Option<Buffer<K>>| #[trigger] (self.1@)(input,out,reply));
+        assert(delivered::<K>(self.1@,*file,size,reply));
+        io.after_edit(file,&reply);
+        reply
+    }
+}
+
+impl<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>> DiscardEditor for User<K,F> {
+    closed spec fn discarded(self,before:&K,after:&K) -> bool { retains(before,after) }
+    fn drop_unused(self,mut io:K) -> K {
+        { let _unused = self; }
+        io.after_discard();
+        io
+    }
+}
+
+// Both PendingOutput and the command route establish edited on their
+// actual history. The same user adapter gives the staged callback law.
+proof fn staged_editor<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>,P:native_publication_io::NativePath>(
+    log:Seq<crate::publication::Event<P,File,User<K,F>,FileError>>,editor:User<K,F>,reply:Option<Result<(),FileError>>,
+)
+    requires crate::public_publication::edited(log,editor,reply),
+    ensures reply matches Some(r) ==> log.len()>2 &&
+        (log[2] matches crate::publication::Event::Edit(file,size,c,Ok(actual)) && c==editor && actual==r &&
+            delivered::<K>(editor.1@,file,size,r)),
+{}
 
 type Decision = rewrite::Decision<FileError>;
 struct Text<C:FnOnce(&[u8])->Decision>(C);
@@ -710,6 +794,74 @@ fn generated_edit<K:NativeIo,C:DirectEditor<K>>(
     (result,after,Ghost((cut,events)))
 }
 
+proof fn editor_reply<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(
+    scope:(K,Target,nat),end:&K,log:Seq<Observation<User<K,F>>>,i:int,
+)
+    requires recorded(scope,end,log), scope.2<=i<log.len(),
+    ensures log[i] matches Event::Edit(file,size,user,Ok(reply)) ==>
+        delivered::<K>(user.1@,file,size,reply),
+    decreases log.len(),
+{
+    if i+1<log.len() {
+        let prior=choose|prior:K| #[trigger] observed_step(scope.1,&prior,end,log.last())
+            && continuing(&prior,end,log) && recorded(scope,&prior,log.drop_last());
+        editor_reply(scope,&prior,log.drop_last(),i);
+    }
+}
+
+// Only an acknowledged edit can reach close. Cleanup cannot replace a
+// callback failure and no earlier rejection supplies an editor response.
+spec fn returned<E>(result:Result<(),DirectEditCause<E>>)->Option<Result<(),E>> {
+    match result {
+        Ok(()) | Err(DirectEditCause::CloseFailed(_)) => Some(Ok(())),
+        Err(DirectEditCause::EditFailed{error,..}) => Some(Err(error)),
+        _ => None,
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn edit_result<P,H,C,E>(events:Seq<Event<P,H,C,E>>,path:P,before:Option<Version>,editor:C,
+    result:Result<(),DirectEditCause<E>>)
+    requires direct::finished(events,path,before,editor,result),
+    ensures returned(result) matches Some(reply) ==> events.len()>2 &&
+        (events[2] matches Event::Edit(file,size,c,Ok(r)) && c==editor && r==reply &&
+            (events[1] matches Event::Open(_,Ok((held,entry))) && held==file && entry.version.size==size)),
+        forall|i:int| 0<=i<events.len() ==> (#[trigger] events[i] matches Event::Edit(_,_,c,Ok(r)) ==>
+            i==2 && c==editor && returned(result)==Some(r)),
+{
+    if events.len()>2 {
+        if let Event::Edit(_,_,_,Ok(Ok(value)))=events[2] { assert(value==()); }
+    }
+}
+
+spec fn promised<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(
+    events:Seq<Observation<User<K,F>>>,editor:User<K,F>,reply:Option<Result<(),FileError>>,
+) -> bool {
+    &&& reply matches Some(value) ==> events.len()>2 &&
+        (events[2] matches Event::Edit(file,size,user,Ok(r)) && user==editor && r==value &&
+            delivered::<K>(editor.1@,file,size,r))
+    &&& forall|i:int| 0<=i<events.len() ==> (#[trigger] events[i] matches Event::Edit(_,_,c,Ok(r))
+        ==> i==2 && c==editor && reply==Some(r))
+}
+
+impl GeneratedFile<Vec<u8>> {
+    fn edit_artifact<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(
+        self,actor:K,target:Target,f:F,claim:Ghost<Claim<K>>,
+    ) -> (r:Edited<K,User<K,F>>)
+        requires accepts::<K,F>(f,claim@),
+        ensures generated_result(actor,target,self,User(f,claim),r),
+            promised(r.2@.1,User(f,claim),returned(inner(r.0))),
+    {
+        let result=generated_edit(actor,target,self,User::<K,F>::new(f,claim));
+        proof {
+            let (end,log)=result.2@;
+            edit_result(log,self.path,self.before,User(f,claim),inner(result.0));
+            if log.len()>2 { editor_reply((actor,target,0nat),&end,log,2); }
+        }
+        result
+    }
+}
+
 type Receipts<K,S,C> = (K,Retained<K,S,C>);
 type Retained<K,S,C> = Ghost<(Option<K>,Run<K,S>,K,K,Seq<Observation<C>>)>;
 
@@ -772,15 +924,58 @@ fn edit_after_native<K,S,P,C,const MUSL:bool>(
     (result,(after,witness))
 }
 
-fn edit_output_native<K,S,P,C,const MUSL:bool>(
-    actor:K,signals:&mut Signals<S,MUSL>,process:&mut P,target:Target,command:NativeCommand,output:Vec<u8>,edit:C,
-) -> (r:(Public,Receipts<K,Signals<S,MUSL>,C>))
-    where K:NativeIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId<Task=K::Task>,C:DiscardEditor<Io=K>,
+// A declined command and an early file error both preclude an editor call.
+spec fn produced_reply(result:Public)->Option<Result<(),FileError>> {
+    match inner(result) {
+        Ok(DirectEditOutcome::Edited) => Some(Ok(())),
+        Ok(DirectEditOutcome::ProducerReturned(_)) => None,
+        Err(e) => returned(Err(e)),
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn producer_edit<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(
+    log:Seq<Observation<User<K,F>>>,path:Vec<u8>,command:NativeCommand,edit:User<K,F>,
+    run:Option<(NativeCommand,(),Report)>,result:Public,scope:(K,Target,nat),end:&K,
+)
+    requires direct::produced(log,path,command,(),edit,run,inner(result)),
+        recorded(scope,end,log), scope.2==1,
+    ensures promised(log.skip(1),edit,produced_reply(result)),
+{
+    let body=log.skip(1);
+    if let Ok(before)=direct::initial(log[0]->Lookup_1) {
+        if let Some((_,_,report))=run {
+            if clean_zero(report) {
+                let reply=match inner(result) { Err(e)=>Err(e), Ok(_)=>Ok(()) };
+                edit_result(body,path,before,edit,reply);
+                if body.len()>2 {
+                    editor_reply(scope,end,log,3);
+                    assert(body[2]==log[3]);
+                }
+            }
+        }
+    }
+}
+
+fn edit_output_native<K,S,P,F,const MUSL:bool>(
+    actor:K,signals:&mut Signals<S,MUSL>,process:&mut P,target:Target,command:NativeCommand,
+    output:Vec<u8>,f:F,claim:Ghost<Claim<K>>,
+) -> (r:(Public,Receipts<K,Signals<S,MUSL>,User<K,F>>))
+    where K:EditIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId<Task=K::Task>,
+        F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         crate::native_task::matches_target::<K>(target,MUSL),captured_bindings(command.captures(),actor.table()),
-    ensures observed(&actor,command,edit,coordinate(command.cwd_bytes(),output@),old(signals),final(signals),target,r.0,r.1),
+        accepts::<K,F>(f,claim@),
+    ensures observed(&actor,command,User(f,claim),coordinate(command.cwd_bytes(),output@),old(signals),final(signals),target,r.0,r.1),
+        promised(r.1.1@.4.skip(1),User(f,claim),produced_reply(r.0)),
 {
-    include!(concat!(env!("PUBLIC_PRODUCER"),"/native-edit-output.rs"))
+    let edit=User::<K,F>::new(f,claim);
+    let result=include!(concat!(env!("PUBLIC_PRODUCER"),"/native-edit-output.rs"));
+    proof {
+        let (_,run,scope,cut,log)=result.1.1@;
+        producer_edit(log,log[0]->Lookup_0,command,edit,run_report(command,run),result.0,(scope,target,1nat),&cut);
+    }
+    result
 }
 
 }

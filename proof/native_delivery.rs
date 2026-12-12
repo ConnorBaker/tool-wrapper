@@ -136,8 +136,8 @@ verus! {
                 sample(old(self).schedule(),final(self).schedule(),final(self).chronology().last()->Receive_0),
                 final(self).owner() == old(self).owner(),
                 wake::same_configuration(old(self),final(self)),
-                old(self).target() is Musl && raw == -4 ==>
-                    final(self).receive_interrupts() < old(self).receive_interrupts();
+                old(self).target() is Musl ==>
+                    crate::native_wait::retry_step(raw,old(self).receive_interrupts(),final(self).receive_interrupts());
 
         // The pinned wrapper reads thread-local errno after the failed libc receipt.
         fn receive_errno(&mut self) -> (error: i32)

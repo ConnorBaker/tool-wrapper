@@ -154,4 +154,7 @@ runCommand "public-byte-path-branches" { } ''
         })
         .map_err(admission_error)
   RUST
+  # Preserve the actual mutable reborrow and File construction. invoke::one
+  # lets Verus refer to the initial argument after the callback returns.
+  sed -n '2s/editor(\(.*\))/crate::invoke::one(editor,\1)/p' actual > "$out/generated_editor.rs"
 ''

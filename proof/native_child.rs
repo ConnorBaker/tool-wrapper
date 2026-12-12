@@ -10,7 +10,7 @@ use crate::native_stop::{self as stop, catchable_stop, run_stop};
 use crate::native_task::Current;
 use crate::native_wait::{self as wait, Error};
 use crate::reap::{self, ChildCleanup, Completed};
-use crate::signals::{SignalState, UnrestoredStop};
+use crate::signals::{SignalState, StopIo, UnrestoredStop};
 use crate::supervision::{
     self, Admission, Delivery, DirectChild, JobControl, Observations, Phase, SignalKind, Target,
 };
@@ -37,6 +37,7 @@ pub(super) struct LinuxChild<K: Kernel> {
     native: Option<K>,
     group: Ghost<Group>,
     first: Ghost<nat>,
+    start: Ghost<Schedule>,
     phase: Ghost<Phase<Error>>,
     pending: Ghost<Option<(Delivery<i32>,bool)>>,
     job: Ghost<JobControl>,
@@ -46,6 +47,7 @@ pub(super) struct LinuxChild<K: Kernel> {
 impl<K: Kernel> LinuxChild<K> {
     spec fn connected(&self) -> bool {
         &&& self.native is Some
+        &&& wait::timed(self.first@,self.chronology(),self.start@,self.schedule())
         &&& self.child.closed_input() && self.child.pid() > 0
         &&& (self.child.identity(),self.child.pid()) == self.native->Some_0.owner()
         &&& wake::guarded(&self.native->Some_0)
@@ -131,7 +133,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     closed spec fn state(&self) -> Observations<i32,Error> {
         Observations {
             admission: Admission {
-                handle: self.child.identity(), first: self.first@, pid: self.child.pid(),
+                handle: self.child.identity(), first: self.first@, start: self.start@, pid: self.child.pid(),
                 group: self.group@, target: self.native->Some_0.target(), peers: self.child.peers(),
                 sigchld: self.native->Some_0.disposition(17),
             },
@@ -187,6 +189,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     fn suspend(&mut self, signal: i32) -> Result<(),Error> {
         let native = self.native.take().unwrap();
         let (result, stopped) = adapter!("suspend");
+        proof { crate::signals::stop_events(old(self).chronology(),stopped.native.chronology(),signal,stopped.phase()); }
         self.native = Some(stopped.native);
         proof { self.child.same_handle(&old(self).child); }
         let result = os_result(result);
@@ -253,6 +256,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         self.pending = Ghost(None);
         self.phase = Ghost(Phase::Forwarded);
         proof {
+            wait::extend(self.first@,prior,self.chronology(),self.start@,old(self).schedule(),self.schedule());
             supervision::retain_job_receipts(old(self).state(),old(self).chronology(),self.chronology());
         }
     }
@@ -286,6 +290,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
             _ => Phase::FinalWait(primary),
         });
         proof {
+            wait::extend(self.first@,prior,self.chronology(),self.start@,old(self).schedule(),self.schedule());
             supervision::retain_job_receipts(old(self).state(),old(self).chronology(),self.chronology());
         }
         result
@@ -307,7 +312,7 @@ pub(super) fn admit<K: Kernel>(child: native_pipes::LinuxChild<Mask>, native: K,
     requires child.closed_input(), child.pid() > 0, (child.identity(),child.pid()) == native.owner(), wake::guarded(&native),
         child.watched.members() == delivery::watched(), child.unrestored_stop is None,
     ensures r.consistent(), supervision::ready(r.state(),r.chronology()), r.handle() == child.process(),
-        r.state().admission == (Admission { handle: child.identity(), first: native.chronology().len(),
+        r.state().admission == (Admission { handle: child.identity(), first: native.chronology().len(), start: native.schedule(),
             pid: child.pid(), group, target: native.target(), peers: child.peers(), sigchld: native.disposition(17) }),
         r.watched() == child.watched, r.schedule() == native.schedule(), r.calling_mask() == native.blocked().members(),
         r.chronology() == native.chronology(),
@@ -316,6 +321,7 @@ pub(super) fn admit<K: Kernel>(child: native_pipes::LinuxChild<Mask>, native: K,
     LinuxChild {
         child,
         first: Ghost(native.chronology().len()),
+        start: Ghost(native.schedule()),
         native: Some(native),
         group: Ghost(group),
         phase: Ghost(Phase::Initial),
@@ -362,7 +368,7 @@ pub(super) fn account_spawned<K: Kernel>(
         supervision::accounted(r.0.state().admission,r.1,r.0.chronology(),r.0.schedule(),r.0.state().unrestored_stop),
         wake::prefix(native.chronology(),r.0.chronology()), native.chronology().len() < r.0.chronology().len(),
         r.0.state().admission ==
-            (Admission { handle: child.identity(), first: native.chronology().len(),
+            (Admission { handle: child.identity(), first: native.chronology().len(), start: native.schedule(),
             pid: child.pid(), group, target: native.target(), peers: child.peers(), sigchld: native.disposition(17) }),
         r.1 matches Ok(status) ==> status == native.schedule().terminal && child.pipes() == (false,false),
         r.1 matches Err((_,ChildCleanup::Reaped(status))) ==> status == native.schedule().terminal,

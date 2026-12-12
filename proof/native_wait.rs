@@ -77,6 +77,11 @@ verus! {
 
     pub(super) closed spec fn sample(before: Schedule, after: Schedule, a: Attempt) -> bool {
         &&& before.now <= a.at < after.now
+        &&& eligible(before,a)
+    }
+
+    // Only a successful wait constrains which side of waitability it saw.
+    pub(super) open spec fn eligible(before: Schedule, a: Attempt) -> bool {
         &&& -4095 <= a.raw <= i32::MAX
         &&& if a.raw < 0 { true }
         else if a.raw == 0 { a.flags != 0 && a.at < before.waitable_at }
@@ -91,6 +96,24 @@ verus! {
         }
     }
 
+    // Every wait, including a retried interruption, samples its own instant
+    // in the returned interval. Other operations can occupy the gaps.
+    pub(super) open spec fn timed(first:nat, log:Seq<Observation>, since:Schedule, end:Schedule) -> bool {
+        &&& first <= log.len() && wake::advances(since,end)
+        &&& forall|i:int| first <= i < log.len() ==> (#[trigger] log[i] matches Observation::Wait(a)
+            ==> since.now <= a.at < end.now && eligible(end,a))
+        &&& forall|i:int,j:int| first <= i < j < log.len()
+            && (#[trigger] log[i] is Wait) && (#[trigger] log[j] is Wait)
+            ==> log[i]->Wait_0.at < log[j]->Wait_0.at
+    }
+
+    pub(super) proof fn extend(first:nat, prior:Seq<Observation>, log:Seq<Observation>,
+        since:Schedule, middle:Schedule, end:Schedule)
+        requires wake::prefix(prior,log),
+            timed(first,prior,since,middle), timed(prior.len(),log,middle,end),
+        ensures timed(first,log,since,end),
+    {}
+
     // A waitable clock admits a non-error sample exactly for terminal words.
     // An invalid clock can still admit returning errors.
     pub(super) proof fn waitable_reply(start: Schedule, owner: (int,i32), flags: u32, at: nat)
@@ -103,6 +126,38 @@ verus! {
         let a = Attempt { owner, flags, at, raw: owner.1 as i64, status: Some(start.terminal.0) };
         if child::decoded(start.terminal.0) == Some(Child::Exited(start.terminal)) {
             assert(sample(start,end,a));
+        }
+    }
+
+    // For each fixed stream of replies only the prefix through the
+    // first non-interruption belongs to this invocation.
+    pub(super) open spec fn retry_step(raw:i64,before:nat,after:nat)->bool {
+        raw == -4 ==> after<before
+    }
+
+    pub(super) open spec fn ranked(raw:spec_fn(nat)->i64, rank:spec_fn(nat)->nat)->bool {
+        forall|i:nat| (forall|j:nat| j<i ==> #[trigger] raw(j)==-4) ==>
+            retry_step(raw(i),#[trigger] rank(i),rank(i+1))
+    }
+
+    proof fn decisive(raw:spec_fn(nat)->i64, rank:spec_fn(nat)->nat, i:nat)
+        requires ranked(raw,rank), forall|j:nat| j<i ==> #[trigger] raw(j)==-4,
+        ensures exists|j:nat| i<=j && #[trigger] raw(j) != -4,
+        decreases rank(i),
+    {
+        if raw(i)==-4 { decisive(raw,rank,i+1); }
+    }
+
+    pub(super) proof fn finite_retries(raw:spec_fn(nat)->i64)
+        ensures (exists|rank:spec_fn(nat)->nat| #[trigger] ranked(raw,rank))
+            <==> (exists|i:nat| #[trigger] raw(i) != -4),
+    {
+        if exists|i:nat| #[trigger] raw(i) != -4 {
+            let stop=choose|i:nat| #[trigger] raw(i) != -4;
+            let rank=|i:nat| if i<stop { (stop-i) as nat } else { 0nat };
+            assert(ranked(raw,rank));
+        } else if exists|rank:spec_fn(nat)->nat| #[trigger] ranked(raw,rank) {
+            decisive(raw,choose|rank:spec_fn(nat)->nat| ranked(raw,rank),0);
         }
     }
 
@@ -122,8 +177,8 @@ verus! {
                     at: final(self).chronology().last()->Wait_0.at,
                 })),
                 sample(old(self).schedule(), final(self).schedule(), final(self).chronology().last()->Wait_0),
-                raw == -(EINTR as i64) && needs_interrupt_bound(flags,old(self).schedule())
-                    ==> final(self).interrupts() < old(self).interrupts();
+                needs_interrupt_bound(flags,old(self).schedule())
+                    ==> retry_step(raw,old(self).interrupts(),final(self).interrupts());
     }
 
     pub(super) open spec fn last_wait(events: Seq<Observation>) -> Attempt {
@@ -284,6 +339,7 @@ verus! {
         sample(old(io).schedule(),final(io).schedule(),last_wait(final(io).chronology())),
         last_wait(final(io).chronology()).owner == old(io).owner(), last_wait(final(io).chronology()).flags == flags,
         wait_timing(old(io).schedule(), final(io).schedule(), child::interpreted(old(io).owner().1, as_error(r))),
+        timed(old(io).chronology().len(),final(io).chronology(),old(io).schedule(),final(io).schedule()),
 )]
 fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i32> {
     proof_decl! { let ghost initial = io.chronology(); let ghost boot = io.schedule(); }
@@ -291,6 +347,7 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
         invariant initial == old(io).chronology(), boot == old(io).schedule(),
             io.owner() == old(io).owner(), io.owner().1 > 0, pid == Some(io.owner().1), retrying(flags),
             wake::undrained(boot, io.schedule()), wake::prefix(initial, io.chronology()), wake::same_configuration(old(io),io),
+            timed(initial.len(),io.chronology(),boot,io.schedule()),
             interrupted(io.chronology(), initial.len() as int, io.chronology().len() as int),
             forall|i: int| initial.len() <= i < io.chronology().len()
                 ==> (#[trigger] io.chronology()[i] matches Observation::Wait(a)
@@ -307,6 +364,7 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
             assert(log.len() == prior.len() + 1);
             assert(log.drop_last() =~= prior);
             assert forall|i: int| 0 <= i < prior.len() implies #[trigger] log[i] == prior[i] by {}
+            extend(initial.len(),prior,log,boot,start,io.schedule());
             assert forall|i: int| 0 <= i < initial.len() implies #[trigger] log[i] == initial[i] by {
                 assert(log[i] == prior[i]);
             }
@@ -358,6 +416,7 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
             consumed(last_wait(final(io).chronology()),old(io).owner(),FLAGS,status)
             && reaped_at(final(io).chronology(),final(io).schedule(),status),
         wait_timing(old(io).schedule(), final(io).schedule(), child::interpreted(old(io).owner().1, r)),
+        timed(old(io).chronology().len(),final(io).chronology(),old(io).schedule(),final(io).schedule()),
 )]
 pub(super) fn native_wait<I: Kernel>(io: &mut I, child_id: u32) -> Reply<Error> {
     include!(concat!(env!("RUSTIX_WAIT"), "/native.rs"))
@@ -379,6 +438,7 @@ pub(super) fn native_wait<I: Kernel>(io: &mut I, child_id: u32) -> Reply<Error> 
             Ok(_) => Ok(None),
             Err(error) => Err(error),
         },
+        timed(old(io).chronology().len(),final(io).chronology(),old(io).schedule(),final(io).schedule()),
 )]
 pub(super) fn cleanup_probe<I: Kernel>(
     io: &mut I,
@@ -401,6 +461,7 @@ pub(super) fn cleanup_probe<I: Kernel>(
         r matches Ok(status) ==> reaped_at(final(io).chronology(),final(io).schedule(),status)
             && consumed(last_wait(final(io).chronology()),old(io).owner(),0,status),
         r matches Err(error) ==> failed_at(final(io).chronology(),final(io).schedule(),error),
+        timed(old(io).chronology().len(),final(io).chronology(),old(io).schedule(),final(io).schedule()),
 )]
 pub(super) fn cleanup_reap<I: Kernel>(
     io: &mut I,
@@ -412,6 +473,7 @@ pub(super) fn cleanup_reap<I: Kernel>(
     #[verus_spec(
         invariant io.owner().1 > 0, io.owner() == old(io).owner(), pid == io.owner().1, FLAGS != 0,
             boot == old(io).schedule(), start == old(io).chronology(),
+            timed(start.len(),io.chronology(),boot,io.schedule()),
             retiring(start,io.chronology(),io.owner(),io.chronology().len() as int),
             wake::undrained(boot,io.schedule()), wake::prefix(start,io.chronology()), wake::same_configuration(old(io),io),
         decreases io.schedule().to_exit(),

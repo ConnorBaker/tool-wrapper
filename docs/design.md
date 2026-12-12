@@ -54,6 +54,14 @@ contains no first word, the selected name becomes the callback tool's
 `argv[0]`. The tool retains the installed and vendor paths selected by the
 command naming law and starts with no staged input owners.
 
+The Unix file name is the last normal component after dropping trailing
+separators and single dots. A final `..` has no name. For a named path the
+directory ends at the previous significant component in the original bytes.
+That prefix preserves a leading slash or initial `.` and can be empty for a
+relative name. With no file name, an explicit override uses the whole
+executable path as its directory. The same [component law](../proof/path_coordinates.rs)
+determines admission, the inferred name, vendor directory and error label.
+
 A startup error prevents the callback. A successfully constructed tool reaches
 the supplied callback exactly once. A callback that returns successfully
 supplies the low eight bits of its integer as the exit byte. Any returning
@@ -413,6 +421,14 @@ Construction observes the opened descriptor's mode and size, then reads
 its status flags. A metadata error, nonregular type, flag error or append
 mode ends the sequence at the first rejecting observation. Recorded size and
 subsequent operations belong to the same live descriptor.
+
+For direct or staged output, admission must also confirm the previously
+observed length. A rejection skips the editor. Success calls it once with
+a mutable file artifact backed by that descriptor. The reply belongs to
+this callback even if it changes the artifact or replaces the argument.
+A later close, cleanup, rename or sync cannot change which reply the editor
+gave. A failed edit may have changed the file.
+[Editor law](../proof/public_producer_direct.rs) · [Publication report](../proof/public_publication.rs)
 
 Each returning call leaves the starting state for the next call on this
 artifact. Admission performs no positioned transfer or buffer reservation.
@@ -953,6 +969,14 @@ must attempt suspension before receiving another signal. The first such
 comparison consumes the request even on a mismatch. Either witness may
 arrive first. A newer stop request replaces its predecessor and a continue
 receipt or continued wait clears the request. [Decision law](../proof/job.rs)
+
+Every wait, including an interruption, samples a distinct position
+between admission and completion. If the child was already waitable at
+admission, or a wait has sampled it at or beyond waitability, the remaining
+child history contains waits alone. An interrupted retry keeps its flags.
+A failed primary poll other than `ECHILD` or `EINTR` then leaves one
+ownership probe. That probe never retries. No further signal service
+is needed. [Returned interval](../proof/primary.rs)
 
 A terminal poll ends polling and forwarding. Failed supervision opens
 cleanup only for the same child. A final cleanup wait closes access even

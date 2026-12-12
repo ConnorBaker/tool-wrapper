@@ -377,6 +377,58 @@ pub(super) open spec fn reports<E>(outcome:CommandResult<E>,word:WaitStatus)->bo
         cleanup:ChildCleanup::Reaped(w), .. } && w==word)
 }
 
+// A wait on an already waitable child leaves no reason to enter
+// signal service again, even after an interruption or during cleanup.
+pub(super) open spec fn reached_waitability(a:Admission,log:Log,i:int)->bool {
+    a.start.waitable_at<=a.start.now || exists|j:int| a.first<=j<=i &&
+        (#[trigger] log[j] matches Observation::Wait(w) && a.start.waitable_at<=w.at)
+}
+
+pub(super) open spec fn wait_only(a:Admission,log:Log,i:int)->bool {
+    log[i] matches Observation::Wait(w) && a.start.waitable_at<=w.at && w.owner==(a.handle,a.pid)
+        && (w.raw<0 || terminal(log[i],a.start.terminal)) && {
+            if w.raw == -4 && w.flags!=1 {
+                i+1<log.len() && (log[i+1] matches Observation::Wait(next) && next.flags==w.flags)
+            } else if w.raw<0 && w.raw != -10 && w.flags==11 {
+                i+2==log.len() && (log[i+1] matches Observation::Wait(next) && next.flags==1)
+            } else { i+1==log.len() }
+        }
+}
+
+proof fn only_waits(a:Admission,r:reap::Completed<wait::Error>,log:Log,end:wake::Schedule,
+    stop:Option<UnrestoredStop<wait::Error>>,i:int)
+    requires a.pid>0, supervision::accounted(a,r,log,end,stop), a.first<=i<log.len(), reached_waitability(a,log,i),
+    ensures wait_only(a,log,i),
+    decreases i,
+{
+    wait::poll_abi();
+    reveal(sequence);
+    if i>a.first && reached_waitability(a,log,i-1) {
+        only_waits(a,r,log,end,stop,i-1);
+        assert(log[i-1]->Wait_0.at<log[i]->Wait_0.at);
+    }
+    at(a,r,log,end,stop,i,a.start.terminal);
+    if let Err((e,cleanup))=r {
+        let cut=before_cleanup(a,log,e,cleanup,stop);
+        let j=cut.len() as int;
+        if i<j {
+            assert(allowed(a,cut,i));
+            assert(log[i]==cut[i]);
+        }
+        if j<log.len() {
+            let probe=cut.push(log[j]);
+            if j<i {
+                wait::reap_events(probe.push(log[j+1]),log,(a.handle,a.pid));
+            } else if j<=i+1 {
+                assert(probe.last()==log[j]);
+                assert(a.start.waitable_at<=log[j]->Wait_0.at);
+                assert(log==probe);
+            }
+        }
+    } else { assert(allowed(a,log,i)); }
+    assert(log[i] is Wait && a.start.waitable_at<=log[i]->Wait_0.at);
+}
+
 // At the public boundary there is a unique position for each reported
 // terminal word. It precedes restoration, including on cleanup.
 #[cfg(pinned_response)]
@@ -389,13 +441,15 @@ pub(super) proof fn caller<S:Linux,K:crate::native_pipes::native_parent::ForkTim
         let log=release.restored.chronology();
         let start=prior.chronology().len();
         &&& release.stage matches Stage::Spawned(a,_,Some(done)) ==>
-            (report.outcome==CommandResult::Exited(done.schedule.terminal) <==>
+            wait::timed(a.first,log.take(done.chronology.len() as int),a.start,done.schedule)
+            && (report.outcome==CommandResult::Exited(done.schedule.terminal) <==>
                 a.pipes()==(false,false) && no_fault(a.first,done.chronology))
         &&& reports(report.outcome,word) ==> (release.stage matches Stage::Spawned(a,_,Some(done))
             && start<=a.first<done.chronology.len()<=log.len() && terminal(log[done.chronology.len()-1],word)
             && (log[done.chronology.len()-1]->Wait_0.flags==11)==(report.outcome==CommandResult::Exited(word)))
         &&& release.stage matches Stage::Spawned(a,_,Some(done)) ==>
             a.first<=j<done.chronology.len() ==> explained(a,log,j,report.outcome)
+                && (reached_waitability(a,done.chronology,j) ==> wait_only(a,done.chronology,j))
         &&& start<=j<log.len() && !(log[j] is Action || log[j] is Mask) ==> (release.stage matches Stage::Spawned(a,_,Some(done))
             && start<=a.first<=j<done.chronology.len() && explained(a,log,j,report.outcome)
             && (terminal(log[j],word)==(j+1==done.chronology.len() && reports(report.outcome,word)))
@@ -406,6 +460,7 @@ pub(super) proof fn caller<S:Linux,K:crate::native_pipes::native_parent::ForkTim
     let log=release.restored.chronology();
     if let Stage::Spawned(a,_,Some(done))=release.stage {
         let cut=done.chronology;
+        assert(log.take(cut.len() as int) =~= cut);
         if a.pipes()==(false,false) { exit_criterion(a,done.completed,cut,done.schedule,done.stop); }
         if reports(report.outcome,word) {
             let i=cut.len()-1;
@@ -414,6 +469,7 @@ pub(super) proof fn caller<S:Linux,K:crate::native_pipes::native_parent::ForkTim
         }
         if a.first<=j<cut.len() {
             at(a,done.completed,cut,done.schedule,done.stop,j,word);
+            if reached_waitability(a,cut,j) { only_waits(a,done.completed,cut,done.schedule,done.stop,j); }
             assert(cut[j]==log[j]);
             assert(cut.take(j) =~= log.take(j));
             if a.first<j { assert(cut[j-1]==log[j-1]); }

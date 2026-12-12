@@ -32,15 +32,15 @@ runCommand "library-wrapper-entry" { } ''
   emit_line '    fn has_name(path:' has-name
   emit_line '    fn directory(&self)' directory
   emit_line '    fn basename(&self)' basename
-  sed -i 's/Path::new(OsStr::from_bytes(path)).file_name()/P::file_name(path)/' "$out/has-name.rs"
-  sed -i 's/self.as_ref().file_name().map(OsStrExt::as_bytes)/P::file_name(self.raw())/' "$out/basename.rs"
+  sed -i 's/Path::new(OsStr::from_bytes(path)).file_name()/file_name(path)/' "$out/has-name.rs"
+  sed -i 's/self.as_ref().file_name().map(OsStrExt::as_bytes)/file_name(self.as_slice())/' "$out/basename.rs"
   # Inline the pinned Option cases, retaining the executable fallback.
   option=${rustLibSrc}/core/src/option.rs
   sed -n '1541,1544p' "$option" | sed 's/match self/let parent = match name/;
-    s/Some(x) => f(x)/Some(_) => P::parent(executable)/; $s/}/};/' > and_then
+    s/Some(x) => f(x)/Some(_) => parent(executable)/; $s/}/};/' > and_then
   sed -n '1040,1043p' "$option" | sed 's/match self/match parent/' > unwrap_or
-  sed -i 's/self.as_ref()/self.raw()/; /^        executable$/d;
-    s/^            \.file_name()$/        let name = P::file_name(executable);/;
+  sed -i 's/self.as_ref()/self.as_slice()/; /^        executable$/d;
+    s/^            \.file_name()$/        let name = file_name(executable);/;
     /^            \.and_then(|_| executable.parent())$/ {
       r and_then
       d
@@ -72,14 +72,14 @@ runCommand "library-wrapper-entry" { } ''
     s/PathBuf::from(OsString::from_vec(names.installed))/names.installed/;
     s/PathBuf::from(OsString::from_vec(names.vendor))/names.vendor/;
     s/inputs: InputFiles::default()/inputs: crate::staged::Owners(Vec::new())/' "$out/tool.rs"
-  sed -i 's/original_arguments()/original.into_iter()/; s/executable()/executable::<P,_,E>(self.io.reader(),log)/;
+  sed -i 's/original_arguments()/original.into_iter()/; s/executable()/executable::<_,E>(self.io.reader(),log)/;
     /let (argv0, args) =/a\
     proof {\
         let words = original@;\
         assert(args@ =~= if words.len() == 0 { words } else { words.skip(1) });\
     }' "$out/resolve.rs"
-  sed -i 's/command_words::launcher::<PathBuf>/command_words::launcher::<P>/;
-    s/PathBuf::from(OsString::from_vec(parts.path))/P::from_word(parts.path)/;
+  sed -i 's/command_words::launcher::<PathBuf>/command_words::launcher::<Vec<u8>>/;
+    s/PathBuf::from(OsString::from_vec(parts.path))/parts.path/;
     s/||io::Error::other("expected an absolute launcher path")/bad_launcher/;
     s/|| io::Error::other("expected an absolute launcher path")/bad_launcher/' "$out/launcher.rs"
   sed -i 's/path.file_name()/path.basename()/;

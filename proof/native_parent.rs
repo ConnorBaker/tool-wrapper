@@ -1311,6 +1311,7 @@ spec fn completed_release<K,V,C,S>(before:&K,prior:&S,signals:&S,built:(Reserved
     let (report,release,entry,finished) = receipt;
     &&& publication_entry(before,prior,built,editor,target,&entry,report,release) && *signals == release.restored
     &&& public_publication::staged_completion(report,&entry,result,after,finished)
+    &&& public_publication::edited(finished.0.events(),editor,public_publication::reported_edit(result))
     &&& crate::native_commit::retains(&release.retiring,after)
 }
 
@@ -1396,6 +1397,9 @@ fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
         public_publication::builder_domain::<D,F,K,B>(input@,target,build),
     ensures ({
         let (prepared_at,prepared,ran) = r.2@;
+        &&& public_publication::edited(match ran {
+            Some(receipt) => receipt.3.0.events(), None => Seq::empty(),
+        },editor,public_publication::reported_edit(r.0))
         &&& public_publication::preparation_returned(input@,target,final(cwd),final(stat),build,&actor,&prepared_at,prepared)
         &&& crate::native_commit::retains(&actor,&prepared_at)
         &&& crate::native_commit::retains(&actor,&r.1)

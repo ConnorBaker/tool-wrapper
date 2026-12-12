@@ -422,6 +422,7 @@ proof_trait! {
                     && (final(self).inherited() matches Some((owner,table))
                         && owner == (child.state().admission.handle,child.state().admission.pid) && inheritance::retains(old(self).table(),table))
                     && child.consistent() && supervision::ready(child.state(),child.chronology())
+                    && child.state().admission.start == child.schedule()
                     && child.chronology() == old(signals).chronology()
                     && final(signals).phase() is Supervising
                     && signals::extended(old(signals),final(signals),0)

@@ -28,7 +28,7 @@ macro_rules! pinned {
 }
 
 verus! {
-type History = Seq<(Call,Reply)>;
+pub(super) type History = Seq<(Call,Reply)>;
 
 spec fn looked_up<T>(result:Result<T,i32>) -> Lookup<T,i32> {
     match result {
@@ -243,15 +243,28 @@ pub(super) proof fn retained_after_preparation<I:Observations>(before:&I, during
     }
 }
 
+pub(super) open spec fn admitted<K:NativeIo>(before:&K,after:&K,abi:Abi,file:File,size:u64,r:Result<u64,admission::Rejection<Error>>) -> bool {
+    &&& crate::native_commit::retains(before,after) && unchanged_slots(before,after)
+    &&& admission::admitted(preparation(abi,before.history(),after.history()),file,Some(size),r)
+}
+
 pub(super) trait Editor: Sized {
     type Io: NativeIo;
 
     spec fn performed(self, before:History, after:History, file:File, size:u64, reply:Result<(),Error>) -> bool;
 
-    fn invoke(self, io:&mut Self::Io, file:&File, size:u64) -> (r:Result<(),Error>)
+    fn invoke(self, io:&mut Self::Io, file:&File, size:u64, checked:Ghost<(Abi,Self::Io)>) -> (r:Result<(),Error>)
+        requires admitted(&checked@.1,old(io),checked@.0,*file,size,Ok(size)),
         ensures old(io).history().is_prefix_of(final(io).history()),
             self.performed(old(io).history(),final(io).history(),*file,size,r),
             retains(old(io),final(io),file.descriptor);
+}
+
+// An invoked editor has a real admission cut. Only the wrapper's
+// projection loses the positional information for the callback.
+pub(super) open spec fn invocation<C:Editor>(editor:C,file:File,size:u64,r:Result<(),Error>)->bool {
+    exists|abi:Abi,start:History,end:History,cut:int|
+        #[trigger] edit_observed(abi,start,end,file,size,editor,Some(cut),Ok(r))
 }
 
 pub(super) open spec fn flags_word(raw:i64) -> Reply {
@@ -430,7 +443,7 @@ pub(super) fn admit_native<I:NativeIo>(io:&mut Inspect<I>, abi:Abi, file:&File, 
     reply
 }
 
-pub(super) closed spec fn edit_observed<C:Editor>(
+pub(super) open spec fn edit_observed<C:Editor>(
     abi:Abi,before:History,after:History,file:File,size:u64,editor:C,called:Option<int>,r:EditResult,
 ) -> bool {
     match r {
@@ -452,6 +465,7 @@ fn checked_edit<I:NativeIo,C:Editor<Io=I>>(
         retains(&old(io).kernel,&final(io).kernel,file.descriptor),
 {
     let ghost baseline = io.kernel;
+    let verified = Ghost((abi,baseline));
     pinned!("publication-checked-edit.rs")
 }
 
@@ -986,6 +1000,19 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         assert(protocol.take(from) =~= raw.take(from));
         let projected=chronology(self.io.kernel.history(),self.cuts@);
         assert(projected[i]==project(cut.1,self.prefix(i+1).last()));
+    }
+
+    pub(super) proof fn editor_at(&self,i:int)
+        requires self.native_receipts(), 0<=i<self.events().len(),
+        ensures self.events()[i] matches Event::Edit(file,size,editor,Ok(r)) ==>
+            invocation(editor,file,size,r),
+    {
+        self.lifted_at(i);
+        if let Event::Edit(file,size,editor,Ok(r))=self.events()[i] {
+            assert(self.cuts@[i].1 is Edit);
+            let called=self.cuts@[i].1->Edit_3;
+            assert(edit_observed(self.io.abi,self.prefix(i),self.prefix(i+1),file,size,editor,Some(called->Some_0),Ok(r)));
+        }
     }
 
     pub(super) proof fn prove_native_commit(&self, staged:P, dest:P, mode:RenameMode)

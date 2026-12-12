@@ -1,4 +1,4 @@
-//! Byte coordinates used by the Unix output adapters.
+//! Unix component coordinates for commands, response files and output adapters.
 
 use crate::{
     native_reservation::{copy_path, join},
@@ -17,7 +17,7 @@ verus! {
     const ROOT: [u8;1] = [b'/'];
     const DOUBLE_ROOT: [u8;2] = [b'/', b'/'];
 
-    spec fn rooted(path: Seq<u8>) -> bool {
+    pub(super) open spec fn rooted(path: Seq<u8>) -> bool {
         path.len() > 0 && path[0] == b'/'
     }
 
@@ -529,18 +529,34 @@ verus! {
         if j < i { assert(path[i-1] != b'/'); }
     }
 
-    fn reverse_separator(path: &[u8], Ghost(at): Ghost<int>) -> (r: Option<usize>)
-        requires rooted(path@), terminal(path@,at),
-        ensures match r { Some(i) => i as int + 2 == at, None => at == 1 },
+    // Unix keeps an initial slash or a leading "." as a separate
+    // component until the body has been exhausted.
+    spec fn anchor(path:Seq<u8>)->int {
+        if rooted(path) || (path.len()>0 && path[0]==b'.' && (path.len()==1 || path[1]==b'/')) { 1 } else { 0 }
+    }
+
+    fn include_cur_dir(path:&[u8])->(r:bool)
+        ensures r==(!rooted(path@) && anchor(path@)==1),
+    { pinned!("leading-dot.rs") }
+
+    fn start_dir(path:&[u8])->(r:usize)
+        ensures r==anchor(path@), r<=path.len(),
+    { pinned!("start-dir.rs") }
+
+    spec fn rest_end(at:int)->int { if at==0 { 0 } else { parent_end(at) } }
+
+    fn reverse_separator(path: &[u8], start:usize, Ghost(at): Ghost<int>) -> (r: Option<usize>)
+        requires start==anchor(path@), path.len()>start, terminal(path@,at),
+        ensures match r { Some(i) => start + i + 1 == at, None => at == start },
     {
-        let rest = &path[1..];
+        let rest = &path[start..];
         let result = last_slash(rest);
         proof {
-            assert(rest@ =~= path@.skip(1));
-            let i = if result is Some { result.unwrap() as int + 2 } else { 1 };
+            assert(rest@ =~= path@.skip(start as int));
+            let i = if result is Some { start as int + result.unwrap() as int + 1 } else { start as int };
             assert(terminal(path@,i)) by {
                 assert forall|j:int| i <= j < path.len() implies #[trigger] path@[j] != b'/' by {
-                    assert(path@[j] == rest@[j-1]);
+                    assert(path@[j] == rest@[j-start]);
                 }
             }
             terminal_unique(path@,i,at);
@@ -551,16 +567,16 @@ verus! {
 
 verus! {
 fn parse_back(path: &[u8], Ghost(at): Ghost<int>) -> (r: (usize,Option<Component<'_>>))
-    requires rooted(path@), path.len()>1, terminal(path@,at),
-    ensures r.0 as int == path.len() - parent_end(at),
+    requires path.len()>anchor(path@), terminal(path@,at),
+    ensures r.0 as int == path.len() - rest_end(at),
         match r.1 {
             Some(Component::Normal(bytes)) => bytes@ == path@.skip(at) && component(bytes@) && !dotdot(bytes@),
             Some(Component::ParentDir) => dotdot(path@.skip(at)) && component(path@.skip(at)),
             None => !component(path@.skip(at)),
         },
 {
-    let start = 1;
-    let slash = reverse_separator(path,Ghost(at));
+    let start = start_dir(path);
+    let slash = reverse_separator(path,start,Ghost(at));
     proof {
         if let Some(i) = slash {
             assert(start as int + i as int + 1 <= path.len());
@@ -569,11 +585,15 @@ fn parse_back(path: &[u8], Ghost(at): Ghost<int>) -> (r: (usize,Option<Component
     pinned!("back-component.rs")
 }
 
-// A lexical parent is the original prefix through the penultimate
-// component. Count the root, skip empty and "." names, and keep "..".
+// Significant ends of components in the original spelling. Keep
+// the initial directory (possibly empty) and every ".." or normal word.
+spec fn settled(path:Seq<u8>)->bool {
+    path.len()==anchor(path) || exists|i:int| #[trigger] terminal(path,i) && component(path.skip(i))
+}
+
 spec fn ends(path:Seq<u8>)->ISet<int> {
-    ISet::new(|i:int| 1<=i<=path.len() && (i==1 || i==path.len() || path[i]==b'/')
-        && clean_parent(path.take(i)))
+    ISet::new(|i:int| anchor(path)<=i<=path.len() && (i==anchor(path) || i==path.len() || path[i]==b'/')
+        && settled(path.take(i)))
 }
 
 spec fn highest(cuts:ISet<int>)->int {
@@ -583,11 +603,21 @@ spec fn highest(cuts:ISet<int>)->int {
 pub(super) closed spec fn parent_bytes(path:Seq<u8>)->Option<Seq<u8>> {
     let cuts=ends(path);
     let last=highest(cuts);
-    if last==1 {None} else {Some(path.take(highest(cuts.remove(last))))}
+    if last==anchor(path) {None} else {Some(path.take(highest(cuts.remove(last))))}
+}
+
+pub(super) closed spec fn name_bytes(path:Seq<u8>)->Option<Seq<u8>> {
+    let last=path.take(highest(ends(path)));
+    let word=last.skip(choose|i:int| terminal(last,i));
+    if bare_name(word) {Some(word)} else {None}
+}
+
+spec fn view(c:Option<Component>)->Option<Seq<u8>> {
+    match c { Some(Component::Normal(bytes))=>Some(bytes@), _=>None }
 }
 
 proof fn highest_end(path:Seq<u8>)
-    requires clean_parent(path),
+    requires settled(path),
     ensures highest(ends(path))==path.len(),
 {
     let cuts=ends(path);
@@ -596,20 +626,29 @@ proof fn highest_end(path:Seq<u8>)
     assert(cuts.contains(n) && forall|i:int| #[trigger] cuts.contains(i) ==> i<=n);
 }
 
+proof fn last_name(path:Seq<u8>,last:Seq<u8>,i:int)
+    requires settled(last), terminal(last,i), ends(path)==ends(last), last==path.take(last.len() as int),
+    ensures name_bytes(path)==(if bare_name(last.skip(i)) {Some(last.skip(i))} else {None}),
+{
+    highest_end(last);
+    terminal_unique(last,i,choose|j:int| terminal(last,j));
+}
+
 proof fn prior_ends(path:Seq<u8>,at:int)
-    requires rooted(path), path.len()>1, terminal(path,at),
+    requires path.len()>anchor(path), terminal(path,at),
     ensures ({
-        let rest=path.take(parent_end(at));
+        let rest=path.take(rest_end(at));
         let cuts=ends(path);
-        &&& rooted(rest)
+        &&& rooted(rest)==rooted(path) && anchor(rest)==anchor(path)
         &&& if component(path.skip(at)) {
-            clean_parent(path) && highest(cuts)==path.len() && ends(rest)==cuts.remove(path.len() as int)
+            settled(path) && highest(cuts)==path.len() && ends(rest)==cuts.remove(path.len() as int)
         } else {ends(rest)==cuts}
     }),
 {
-    let rest=path.take(parent_end(at));
+    let rest=path.take(rest_end(at));
     let n=path.len() as int;
-    if clean_parent(path) {
+    assert(rooted(rest)==rooted(path) && anchor(rest)==anchor(path));
+    if settled(path) {
         let other=choose|i:int| #[trigger] terminal(path,i) && component(path.skip(i));
         terminal_unique(path,at,other);
     }
@@ -617,7 +656,7 @@ proof fn prior_ends(path:Seq<u8>,at:int)
     assert(path.take(n) =~= path);
     assert(ends(rest) =~= ends(path).remove(n)) by {
         assert forall|i:int| ends(rest).contains(i) == #[trigger] ends(path).remove(n).contains(i) by {
-            if 1<=i<=rest.len() {
+            if anchor(path)<=i<=rest.len() {
                 assert(rest.take(i) =~= path.take(i));
             } else if rest.len()<i<n {assert(path[i]!=b'/');}
         }
@@ -625,19 +664,51 @@ proof fn prior_ends(path:Seq<u8>,at:int)
     if !component(path.skip(at)) { assert(ends(path).remove(n) =~= ends(path)); }
 }
 
+// The installed shim has an absolute name with ordinary final and
+// penultimate components. Earlier bytes remain exactly as read.
+spec fn ordinary_end(path:Seq<u8>,at:int)->bool {
+    rooted(path) && 1<=at<path.len() && terminal(path,at)
+        && !dot(path.skip(at)) && !dotdot(path.skip(at))
+}
+
+pub(super) closed spec fn installed_name(path:Seq<u8>,at:int,prior:int)->bool {
+    ordinary_end(path,at) && (at!=1 ==> ordinary_end(path.take(parent_end(at)),prior))
+}
+
+pub(super) proof fn installed(path:Seq<u8>,at:int,prior:int)
+    requires installed_name(path,at,prior),
+    ensures 1<=at<path.len(), path[0]==b'/', name_bytes(path)==Some(path.skip(at)),
+        parent_bytes(path) matches Some(dir) && rooted(dir) && prefix(dir)==path.take(at)
+            && dir.len()<=at && dir==path.take(dir.len() as int),
+{
+    let dir=path.take(parent_end(at));
+    assert(!path.skip(at).contains(b'/'));
+    if at!=1 {
+        assert(!dir.skip(prior).contains(b'/'));
+        assert(settled(dir));
+    }
+    prior_ends(path,at);
+    highest_end(dir);
+    assert(path.take(path.len() as int) =~= path);
+    last_name(path,path,at);
+    assert(prefix(dir) =~= path.take(at));
+}
+
 // next_back and trim_right use the same body parser. The former consumes
 // the first returned component. The latter leaves that component in place.
 #[verifier::loop_isolation(false)]
 fn reverse(mut path:&[u8], trim:bool)->(r:(&[u8],Option<Component<'_>>))
-    requires rooted(path@),
-    ensures rooted(r.0@), r.0.len()<=path.len(), r.0@==path@.take(r.0.len() as int),
-        if trim {clean_parent(r.0@) && ends(r.0@)==ends(path@)}
-        else { (r.1 is None)==(highest(ends(path@))==1) &&
+    ensures view(r.1)==name_bytes(path@),
+        rooted(r.0@)==rooted(path@), r.0.len()<=path.len(), r.0@==path@.take(r.0.len() as int),
+        if trim {settled(r.0@) && ends(r.0@)==ends(path@)}
+        else { (r.1 is None)==(highest(ends(path@))==anchor(path@)) &&
             (r.1 is Some ==> r.0.len()<path.len() && ends(r.0@)==ends(path@).remove(highest(ends(path@)))) },
 {
     let ghost original=path@;
-    while path.len()>1
-        invariant rooted(path@), path.len()<=original.len(), path@==original.take(path.len() as int), ends(path@)==ends(original),
+    let start=start_dir(path);
+    while pinned!("body-left.rs")
+        invariant rooted(path@)==rooted(original), start==anchor(path@), start==anchor(original), path.len()>=start,
+            path.len()<=original.len(), path@==original.take(path.len() as int), ends(path@)==ends(original),
         decreases path.len(),
     {
         proof {terminal_exists(path@);}
@@ -645,19 +716,24 @@ fn reverse(mut path:&[u8], trim:bool)->(r:(&[u8],Option<Component<'_>>))
         let (size,comp)=parse_back(path,Ghost(at));
         proof {
             prior_ends(path@,at);
-            let rest=path@.take(parent_end(at));
-            assert(rest =~= original.take(parent_end(at)));
+            if comp is Some { last_name(original,path@,at); }
+            let rest=path@.take(rest_end(at));
+            assert(rest =~= original.take(rest_end(at)));
         }
         if trim { pinned!("trim-right.rs"); }
         else { pinned!("next-back.rs"); }
     }
-    proof { highest_end(path@); }
+    proof {
+        let i=if rooted(path@) { 1int } else { 0 };
+        highest_end(path@);
+        last_name(original,path@,i);
+        assert(!bare_name(path@.skip(i)));
+    }
     (path,None)
 }
 
 fn trim_parent(rest: &[u8]) -> (r: &[u8])
-    requires rooted(rest@),
-    ensures rooted(r@), r.len()==highest(ends(rest@)), r.len()<=rest.len(),
+    ensures rooted(r@)==rooted(rest@), r.len()==highest(ends(rest@)), r.len()<=rest.len(),
         r@==rest@.take(highest(ends(rest@))), clean_parent(rest@) ==> r@==rest@,
 {
     let (trimmed,_)=reverse(rest,true);
@@ -671,10 +747,17 @@ fn trim_parent(rest: &[u8]) -> (r: &[u8])
     trimmed
 }
 
+pub(super) fn file_name(path:&[u8])->(r:Option<&[u8]>)
+    ensures match r { Some(p)=>Some(p@), None=>None }==name_bytes(path@),
+{
+    let (_,component)=reverse(path,false);
+    pinned!("path-name.rs")
+}
+
 pub(super) fn parent(path:&[u8])->(r:Option<&[u8]>)
-    requires path.len()>0, path@[0]==b'/',
+    requires rooted(path@) || name_bytes(path@) is Some,
     ensures match r {Some(p)=>Some(p@),None=>None} == parent_bytes(path@),
-        r matches Some(p) ==> 0<p.len()<path.len() && p@[0]==b'/' && p@==path@.take(p.len() as int),
+        r matches Some(p) ==> p.len()<path.len() && rooted(p@)==rooted(path@) && p@==path@.take(p.len() as int),
 {
     let (rest,component)=reverse(path,false);
     let result=pinned!("path-parent.rs");

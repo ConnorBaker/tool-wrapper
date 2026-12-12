@@ -162,6 +162,14 @@ in a disposable copy. The [reviewed move check](../nix/native-arc.nix)
 rejects that edit. A prior of one gives a close attempt even if close
 reports an error. A larger prior leaves the same binding live.
 
+**A valid launcher cannot lose its name.** An unconstrained path
+decomposition used to admit a proof rejecting `/bin/tool`. A shared
+[Unix component law](../proof/path_coordinates.rs) now ties the answer
+to the bytes. Rejecting that operand, using the executable as its own
+directory, losing a leading dot or returning a different diagnostic label
+fails the [entry refinement](../proof/library_entry.rs). The [static proof](../proof/startup_path.rs)
+also rejects a vendor prefix with the parent omitted.
+
 **The callback route constrains the walk.** The [GNU proof](../proof/response_walker.rs)
 rejects a visitor that skips the supplied callback, proposes a
 replacement, invents a break or ignores a requested stop. A visit
@@ -172,6 +180,30 @@ cannot justify even a failed staging request.
 once passed. The exact per-operation observations now reject both changes.
 Discarding earlier checks at retry or losing the successful descriptor
 sample at lookup fails the downstream proof.
+
+**Wait attempts have distinct positions.** Two waits on the same PID
+can report an interruption followed by the terminal word. Giving both
+the same instant used to preserve the earlier completion and reaping
+predicates. The [interval law](../proof/native_wait.rs) rejects that pair.
+Allowing the first wait to sample at its return boundary, resetting
+the admission clock, or losing the entry bound of the cleanup probe
+fails [the child invariant](../proof/native_child.rs).
+
+**A waitable sample ends signal service.** A child can already be
+waitable with no notification pending. A primary interruption, an I/O
+error and one interrupted probe still satisfy the [caller law](../proof/primary.rs).
+Permitting a live poll at waitability breaks it. Allowing a retry rank
+to stay unchanged breaks the [finite interruption proof](../proof/native_wait.rs)
+and both adapter loops.
+
+**The editor decides its own reply.** An abstract editor could contain
+a closure that always returned a particular error, ignore it and report
+success. The [actual closure projection](../nix/public-values.nix) and
+[callback contract](../proof/public_producer_direct.rs) now rule out both
+success and close failure for that caller. Skipping the callback,
+substituting size zero or replacing its error fails. So does treating a
+failed file sync as an editor error or erasing a successful edit on
+cleanup failure in the [publication report](../proof/public_publication.rs).
 
 **Waitability is checked at the consuming sample.** Moving waitability
 past a positive sample but before return, or moving a failed cleanup sample

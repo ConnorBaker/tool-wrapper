@@ -148,6 +148,59 @@ impl<P> Pending<P> {
     }
 }
 
+// Once publication starts, the caller can recover whether the editor
+// returned, including when a later rename or sync was not acknowledged.
+pub(super) open spec fn editor_result<E>(outcome:Result<(),PublicationError<E>>)
+    -> Option<Result<(),E>> {
+    match outcome {
+        Err(PublicationError::NotPublished(UnpublishedCause::InvalidStaged)) => None,
+        Err(PublicationError::NotPublished(UnpublishedCause::Io(stage,e))) => match stage {
+            PublicationOperation::ResolveDestination | PublicationOperation::InspectDestination
+                | PublicationOperation::CreateStagingDirectory | PublicationOperation::BuildProducerCommand
+                | PublicationOperation::OpenStagedFile | PublicationOperation::InspectStagedFile
+                | PublicationOperation::PrepareArtifact => None,
+            PublicationOperation::EditArtifact => Some(Err(e)),
+            _ => Some(Ok(())),
+        },
+        _ => Some(Ok(())),
+    }
+}
+
+// NoOwner distinguishes a preflight rejection from a similar recheck
+// failure after editing. The success of cleanup is immaterial.
+pub(super) open spec fn reported_edit<E,W>(report:RunResult<E,W>)->Option<Result<(),E>> {
+    if report.cleanup is NoOwner { None } else { match report.outcome {
+        Ok(PublishOutcome::ProducerReturned(_)) => None,
+        Ok(PublishOutcome::PublishedDurably) => Some(Ok(())),
+        Err(e) => editor_result(Err(e)),
+    }}
+}
+
+pub(super) open spec fn edited<P:NativePath,C:Editor>(
+    log:Seq<publication::Event<P,native_commit::File,C,Error>>,editor:C,answer:Option<Result<(),Error>>,
+)->bool {
+    &&& answer matches Some(value) ==> log.len()>2 &&
+        (log[2] matches publication::Event::Edit(file,size,c,Ok(r)) && c==editor && r==value &&
+            crate::native_publication_io::invocation(c,file,size,r))
+    &&& forall|i:int| 0<=i<log.len() ==>
+        (#[trigger] log[i] matches publication::Event::Edit(_,_,c,Ok(r)) ==> i==2 && c==editor && answer==Some(r))
+}
+
+#[verifier::spinoff_prover]
+proof fn stage_edit<I:NativeIo,P:NativePath,C:Editor<Io=I>>(
+    fs:&Native<I,P,C>,pending:Pending<P>,editor:C,result:Result<(),PublicationError<Error>>,
+)
+    requires fs.native_receipts(),
+        publication::finished(fs.events(),pending.0.staged,pending.0.destination,pending.0.mode,editor,result),
+    ensures edited(fs.events(),editor,editor_result(result)),
+{
+    let log=fs.events();
+    if log.len()>2 {
+        fs.editor_at(2);
+        if let publication::Event::Edit(_,_,_,Ok(Ok(value)))=log[2] { assert(value==()); }
+    }
+}
+
 impl<P:NativePath> Pending<P> {
     fn publish_native<I:NativeIo+CleanupView,C:Editor<Io=I>>(
         self, mut native:Native<I,P,C>, edit:C,
@@ -158,6 +211,7 @@ impl<P:NativePath> Pending<P> {
         ensures ({
             let (closed, cleanup) = r.2@;
             &&& publication::finished(closed.events(),self.0.staged,self.0.destination,self.0.mode,edit,r.0.outcome)
+            &&& edited(closed.events(),edit,editor_result(r.0.outcome))
             &&& publication::commit_operands(closed.events(),self.0.staged,self.0.destination,self.0.mode)
             &&& publication::owner_operands(closed.events()) && closed.retired()
             &&& closed.publication_descriptors() && closed.native_receipts()
@@ -175,6 +229,7 @@ impl<P:NativePath> Pending<P> {
         let outcome = pinned!("publish.rs");
         proof {
             fs.prove_native_receipts();
+            stage_edit(fs,self,edit,outcome);
             fs.prove_native_commit(self.0.staged,self.0.destination,self.0.mode);
             fs.prove_publication_descriptors();
             fs.retirement_slots();
@@ -360,6 +415,7 @@ pub(super) fn finish_observed_stage<I:NativeIo+CleanupView,P:NativePath,C:Discar
         stage.2.scope() == Native::<I,P,C>::start_scope(&stage.2.actor(),stage.2.libc_target()),
         !stage.0._directory.disable_cleanup, !stage.0._directory.path@.contains(0u8),
     ensures staged_completion(report,&stage,r.0,&r.1,r.2@),
+        edited(r.2@.0.events(),stage.1,reported_edit(r.0)),
         native_commit::retains(&stage.2.actor(),&r.1),
 {
     let (reserved,edit,native) = stage;
@@ -538,6 +594,7 @@ pub(super) fn reserve_and_build<K,S,M,B,W>(
         target == K::libc(), target == actor.native_target(),
         builder_domain::<K,S,M,B>(input@,target,command),
     ensures preparation_returned(input@,target,final(cwd),final(stat),command,&actor,&r.0,r.1),
+        r.1 matches Err((report,_)) ==> reported_edit(report) is None,
         native_commit::retains(&actor,&r.0),
         r.1 matches Ok((view,built)) ==> command_bindings(&r.0,&built)
             && !view._directory.disable_cleanup && !view._directory.path@.contains(0u8)

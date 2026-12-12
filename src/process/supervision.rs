@@ -135,6 +135,7 @@ verus! {
         pub handle: int,
         // Index immediately after signal setup, before this child is polled.
         pub first: nat,
+        pub start: wake::Schedule,
         pub pid: i32,
         pub group: super::group::Group,
         pub target: crate::native_fcntl::Target,
@@ -291,7 +292,8 @@ verus! {
     pub(super) open spec fn accounted<E: WaitError>(admission: Admission, completed: reap::Completed<E>,
         log: Seq<Observation>, end: wake::Schedule, stop: Option<UnrestoredStop<E>>,
     ) -> bool {
-        match completed {
+        &&& crate::native_wait::timed(admission.first,log,admission.start,end)
+        &&& match completed {
             Ok(status) => observed_wait::<E>(admission,log,crate::native_wait::FLAGS,Ok(Child::Exited(status)))
                 && crate::native_wait::reaped_at(log,end,status) && returned_stops::<E>(admission,log)
                 && primary::history(admission,log),
@@ -473,7 +475,8 @@ proof_trait! {
             spec fn signal_number(signal: Self::Signal) -> i32;
             proof fn observed_job(&self)
                 requires self.consistent(),
-                ensures job_receipts(self.state(),self.chronology());
+                ensures job_receipts(self.state(),self.chronology()),
+                    crate::native_wait::timed(self.state().admission.first,self.chronology(),self.state().admission.start,self.schedule());
             spec fn lost(error: Self::Error) -> bool;
             spec fn gone(error: Self::Error) -> bool;
         }
@@ -956,12 +959,14 @@ pub(super) fn account<S: DirectChild>(
     } else {
         supervise(child, shared)
     };
+    proof! { child.observed_job(); }
     match result {
         Ok(status) => Ok(status),
         Err(error) => {
             proof_decl! { let ghost before_cleanup = child.chronology(); }
             let cleanup = reap::finish(child, &error);
             proof! {
+                child.observed_job();
                 wake::prefix_transitive(old(child).chronology(),before_cleanup,child.chronology());
                 reveal(failure);
             }

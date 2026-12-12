@@ -2,6 +2,7 @@
 
 use crate::command_runtime::nul_free;
 use crate::command_words::{self, Location};
+pub(super) use crate::path_coordinates::installed_name;
 use vstd::prelude::*;
 
 verus! {
@@ -121,153 +122,30 @@ pub(super) fn installed_executable<I: Link>(io: &mut I) -> Result<Vec<u8>, I::Er
 }
 
 verus! {
-    enum Component<'a> { Normal(&'a [u8]), ParentDir }
-
-    spec fn ordinary(name: Seq<u8>) -> bool {
-        name.len() > 0 && !(name.len() == 1 && name[0] == b'.')
-            && !(name.len() == 2 && name[0] == b'.' && name[1] == b'.')
-    }
-
-    spec fn final_component(path: Seq<u8>, name: int) -> bool {
-        &&& 1 <= name < path.len() && path[0] == b'/' && path[name - 1] == b'/'
-        &&& forall|i:int| name <= i < path.len() ==> #[trigger] path[i] != b'/'
-        &&& ordinary(path.skip(name))
-    }
-
-    spec fn directory_end(name: int) -> int {
-        if name == 1 { 1 } else { name - 1 }
-    }
-
-    // The kernel supplied an absolute pathname with ordinary last and
-    // penultimate components. Earlier bytes are kept by both Rust slices.
-    pub(super) closed spec fn installed_name(path: Seq<u8>, name: int, parent: int) -> bool {
-        &&& final_component(path,name)
-        &&& name != 1 ==> final_component(path.take(directory_end(name)),parent)
-    }
-
-    fn last_separator(path: &[u8]) -> (last: Option<usize>)
-        ensures match last {
-            Some(i) => i < path.len() && path@[i as int] == b'/' &&
-                forall|j: int| i < j < path.len() ==> #[trigger] path@[j] != b'/',
-            None => !path@.contains(b'/'),
-        },
-    {
-        let mut n = path.len();
-        while n > 0
-            invariant n <= path.len(), forall|j: int| n <= j < path.len() ==> #[trigger] path@[j] != b'/',
-            decreases n,
-        {
-            n -= 1;
-            if path[n] == b'/' { return Some(n); }
-        }
-        None
-    }
-
-    fn parse_component(comp: &[u8]) -> (result: Option<Component<'_>>)
-        ensures ordinary(comp@) ==> result == Some(Component::Normal(comp)),
-    {
-        include!(concat!(env!("RUST_EXEC_TAIL"), "/path_component.rs"))
-    }
-
-    fn right_separator(path: &[u8], Ghost(split): Ghost<int>) -> (result: Option<usize>)
-        requires final_component(path@,split),
-        ensures match result {Some(i) => split > 1 && i as int + 2 == split && split < path.len(), None => split == 1},
-    {
-        let relative = &path[1..];
-        let result = last_separator(relative);
-        proof {
-            assert(relative@ =~= path@.skip(1));
-            if let Some(i) = result {
-                assert(path@[i + 1] == b'/');
-                if i + 2 < split {
-                    assert(relative@[split - 2] == b'/');
-                }
-            } else if split > 1 {
-                assert(relative@[split - 2] == b'/');
-            }
-        }
-        result
-    }
-
-    fn parse_back(path: &[u8], Ghost(split): Ghost<int>) -> (read: (usize,Option<Component<'_>>))
-        requires final_component(path@,split),
-        ensures read.0 == path.len() - directory_end(split),
-            read.1 matches Some(Component::Normal(bytes)) && bytes@ == path@.skip(split),
-    {
-        // The leading root is still present in the pinned Components cursor.
-        let start: usize = 1;
-        let result = include!(concat!(env!("RUST_EXEC_TAIL"), "/path_back.rs"));
-        result
-    }
-
-    fn location(path: &[u8], Ghost(name): Ghost<int>, Ghost(parent): Ghost<int>)
-        -> (r:(Option<&[u8]>,Option<&[u8]>))
+    proof fn resolved(path:Vec<u8>, name:int, parent:int)
         requires installed_name(path@,name,parent),
-        ensures r.0 matches Some(directory) && directory@ == path@.take(directory_end(name)),
-            r.1 matches Some(base) && base@ == path@.skip(name),
-    {
-        let (size,component) = parse_back(path,Ghost(name));
-        let rest = include!(concat!(env!("RUST_EXEC_TAIL"), "/path_pop.rs"));
-        proof { assert(rest@ =~= path@.take(directory_end(name))); }
-        // as_path's trim_right stops at the first ordinary component or
-        // at the preserved leading root.
-        if rest.len() > 1 {
-            let (_,last) = parse_back(rest,Ghost(parent));
-            assert(last is Some);
-        }
-        (
-            include!(concat!(env!("RUST_EXEC_TAIL"), "/path_parent.rs")),
-            include!(concat!(env!("RUST_EXEC_TAIL"), "/path_name.rs")),
-        )
-    }
-
-    struct Resolved<'a> {
-        directory: &'a [u8],
-        basename: &'a [u8],
-    }
-
-    impl Location for Resolved<'_> {
-        closed spec fn base(&self) -> Seq<u8> { self.directory@ }
-        closed spec fn name(&self) -> Option<Seq<u8>> { Some(self.basename@) }
-
-        fn directory(&self) -> &[u8] { self.directory }
-        fn basename(&self) -> Option<&[u8]> { Some(self.basename) }
-    }
-
-    fn resolved(path: &[u8], Ghost(name): Ghost<int>, Ghost(parent): Ghost<int>) -> (value:Resolved<'_>)
-        requires installed_name(path@,name,parent),
-        ensures value.name() == Some(path@.skip(name)),
-            command_words::vendor_path(value.base(),path@.skip(name)) ==
+        ensures path.name() == Some(path@.skip(name)),
+            command_words::vendor_path(path.base(),path@.skip(name)) ==
                 path@.take(name).push(b'.') + path@.skip(name) + command_words::WRAPPED@,
-            nul_free(path@) ==> nul_free(value.base()) && nul_free(path@.skip(name))
-                && nul_free(command_words::vendor_path(value.base(),path@.skip(name))),
-            value.base().len() > 0 && value.base()[0] == b'/',
+            nul_free(path@) ==> nul_free(path.base()) && nul_free(path@.skip(name))
+                && nul_free(command_words::vendor_path(path.base(),path@.skip(name))),
+            path.base().len() > 0 && path.base()[0] == b'/',
     {
-        let (directory, basename) = location(path,Ghost(name),Ghost(parent));
-        let result = Resolved { directory:directory.unwrap(), basename:basename.unwrap() };
-        proof {
-            assert(crate::unix_path::prefix(result.base()) =~= path@.take(name)) by {
-                if name > 1 {
-                    assert(path@[name - 1] == b'/');
-                    assert(result.base()[name - 2] != b'/');
-                }
-            }
-            if nul_free(path@) {
-                assert(!result.base().contains(0u8) && !path@.skip(name).contains(0u8));
-                let program = command_words::vendor_path(result.base(),path@.skip(name));
-                assert forall|i:int| 0 <= i < program.len() implies #[trigger] program[i] != 0u8 by {
-                    if i < name { assert(program[i] == path@[i]); }
-                    else if i == name { assert(program[i] == b'.'); }
-                    else if i < path.len() + 1 { assert(program[i] == path@[i - 1]); }
-                    else {
-                        let suffix = command_words::WRAPPED@;
-                        assert(suffix =~= seq![b'-', b'w', b'r', b'a', b'p', b'p', b'e', b'd']);
-                        assert(program[i] == suffix[i - path.len() - 1]);
-                    }
+        crate::path_coordinates::installed(path@,name,parent);
+        if nul_free(path@) {
+            assert(!path.base().contains(0u8) && !path@.skip(name).contains(0u8));
+            let program = command_words::vendor_path(path.base(),path@.skip(name));
+            assert forall|i:int| 0 <= i < program.len() implies #[trigger] program[i] != 0u8 by {
+                if i < name { assert(program[i] == path@[i]); }
+                else if i == name { assert(program[i] == b'.'); }
+                else if i < path.len() + 1 { assert(program[i] == path@[i - 1]); }
+                else {
+                    let suffix = command_words::WRAPPED@;
+                    assert(suffix =~= seq![b'-', b'w', b'r', b'a', b'p', b'p', b'e', b'd']);
+                    assert(program[i] == suffix[i - path.len() - 1]);
                 }
             }
         }
-        result
     }
 
     pub(super) fn adjacent<I: Link>(io: &mut I, original: Option<Vec<u8>>,
@@ -293,8 +171,8 @@ verus! {
         },
     {
         let path = installed_executable(io)?;
-        let parts = resolved(&path,Ghost(name),Ghost(parent));
-        let selected = command_words::tool_names(&parts,None,original).unwrap();
+        proof { resolved(path,name,parent); }
+        let selected = command_words::tool_names(&path,None,original).unwrap();
         proof { assert(selected.vendor@[0] == b'/'); }
         Ok((crate::exec_runtime::copy_word(selected.name),selected.vendor,selected.argv0))
     }

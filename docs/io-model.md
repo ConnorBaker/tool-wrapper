@@ -19,6 +19,17 @@ write checks status anew and uses the same descriptor with positioned I/O.
 The descriptor slot, open file description, seek position and close-on-exec
 bit survive these operations.
 
+For an output editor, [the actual closure](../nix/public-values.nix)
+receives a mutable file artifact after a successful status and length
+check. The proof accepts any caller postcondition relating its initial
+backing, the final file backing if present and the exact result. It needs
+the closure to accept every admitted file argument. The caller can replace
+the artifact with bytes. The [adapter](../proof/public_producer_direct.rs)
+requires the original descriptor to remain borrowed through the call.
+Caller effects on file contents and unrelated slots, including effects
+of destroying an unused closure, require their own contracts. Returning
+an error carries no rollback guarantee.
+
 A rewrite reads at offset zero after its initial edit-mode check. Each
 reported operation must follow from the state left by its predecessor.
 The snapshot records its reservation and exact positioned reads, including
@@ -2211,7 +2222,11 @@ For library invocations, launcher admission, inferred tool names and
 diagnostic labels must use the same Unix file name for the same original
 bytes. A named executable uses its parent directory. If the name or parent
 is absent, the original path is the directory for any explicit tool name.
-This selection uses Rust's Unix path views without resolving a symlink.
+The [shared Unix cursor](../proof/path_coordinates.rs) keeps a leading
+slash or initial dot and every normal or parent component. Its two
+rightmost significant boundaries determine the name and directory.
+For `/bin/./tool/.` they give `tool` and `/bin`. For `./tool` the directory
+is `.`. A final `..` has no name. No symlink lookup occurs in this selection.
 
 A returning `wrapper_main` failure attempts one line on the stderr
 description live when it acquires the lock. The requested text is the
@@ -2326,9 +2341,18 @@ word. A nonterminal sample precedes that point. In both supervision and
 cleanup, a consuming sample belongs to this run, at or after waitability
 and strictly before control returns to the caller. Linux supplies the
 sample and status initialization. Every returning wait attempt advances
-the schedule, including an interruption. Until waitability that advance
+the schedule, including an interruption. The [caller law](../proof/primary.rs)
+orders all wait samples strictly within the half-open interval from
+child admission to the end of supervision. That includes a cleanup
+probe and every retry. The schedule orders observations without
+assigning elapsed time to them. Until waitability that advance
 alone bounds retries. From waitability each run of retried interruptions
-must be finite. The one-shot cleanup probe reports its
+must be finite. For a fixed sequence of replies, the [decreasing rank](../proof/native_wait.rs)
+exists exactly when some reply differs from `EINTR`. A decisive error
+suffices. This gives no fixed retry limit. The same argument covers
+[internal musl receives](../proof/native_delivery.rs). Once a wait has
+sampled a waitable child, no subsequent receive, stop protocol or send
+can occur before child release. The one-shot cleanup probe reports its
 first interruption and requires no retry assumption. A failed probe or
 final wait carries the errno from the returning attempt. Neither failure
 requires that the child was already waitable.

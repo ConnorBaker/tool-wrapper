@@ -2219,6 +2219,7 @@ proof fn from_field(log:History,r:Reply)
     ensures field_path(log,r->Read_1),
 { reveal(field_path); }
 
+#[verifier::spinoff_prover]
 proof fn resolution<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     S:Syntax<K>+Vocabulary<Issue=Os<K>>,F:callback::Editor<Arc<StageFile<K>>,Os<K>,S>>(
     frame:&Frame<'a>,depth:nat,before:Walker<D,K,F,Os<K>,S>,after:Walker<D,K,F,Os<K>,S>,

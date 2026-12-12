@@ -26,35 +26,23 @@ pub enum Error<E> {
 // their actual shared file owners on this same Tool representation.
 use crate::public_exec::CommandTool as Tool;
 
-// Rust supplies the Unix path views. The wrapper decides which view is
-// observable, including the directory fallback when a name is absent.
-pub(crate) trait Path: Sized {
-    spec fn bytes(&self) -> Seq<u8>;
-    spec fn parts(bytes:Seq<u8>) -> (Option<Seq<u8>>,Option<Seq<u8>>);
-    fn from_word(word: Vec<u8>) -> (path: Self)
-        ensures path.bytes() == word@;
-    fn raw(&self) -> (s:&[u8]) ensures s@ == self.bytes();
-    fn file_name(path:&[u8]) -> (name:Option<&[u8]>)
-        ensures view_name(name) == Self::parts(path@).1;
-    fn parent(path:&[u8]) -> (base:Option<&[u8]>)
-        ensures view_name(base) == Self::parts(path@).0;
-}
+use crate::path_coordinates::{name_bytes,parent_bytes,file_name,parent};
 
-impl<P:Path> UnixName for P {
-    closed spec fn named(path:Seq<u8>) -> bool { P::parts(path).1 is Some }
+impl UnixName for Vec<u8> {
+    closed spec fn named(path:Seq<u8>) -> bool { name_bytes(path) is Some }
     fn has_name(path:&[u8]) -> bool {
         include!(concat!(env!("LIBRARY_ENTRY"), "/has-name.rs"))
     }
 }
 
-impl<P:Path> Location for P {
-    closed spec fn base(&self) -> Seq<u8> {
-        match P::parts(self.bytes()) {
+impl Location for Vec<u8> {
+    open spec fn base(&self) -> Seq<u8> {
+        match (parent_bytes(self@),name_bytes(self@)) {
             (Some(parent),Some(_)) => parent,
-            _ => self.bytes(),
+            _ => self@,
         }
     }
-    closed spec fn name(&self) -> Option<Seq<u8>> { P::parts(self.bytes()).1 }
+    open spec fn name(&self) -> Option<Seq<u8>> { name_bytes(self@) }
     fn directory(&self) -> &[u8] {
         include!(concat!(env!("LIBRARY_ENTRY"), "/directory.rs"))
     }
@@ -85,7 +73,7 @@ impl Invocation {
     }
 }
 
-type Launch<P> = (Option<Vec<u8>>, LauncherArgs<P>);
+type Launch = (Option<Vec<u8>>, LauncherArgs<Vec<u8>>);
 
 pub open spec fn split(words: Seq<Vec<u8>>, argv0: Option<Vec<u8>>, args: Seq<Vec<u8>>) -> bool {
     match argv0 { Some(first) => words == seq![first] + args, None => words.len() == 0 && args.len() == 0 }
@@ -96,36 +84,36 @@ spec fn observed(log:Seq<Lookup<i32>>, target:Seq<u8>) -> bool {
     &&& startup_path::resolution(log,b"/proc/self/exe"@,target,log.last().2)
 }
 
-fn executable<P:Path,R:ReadLink,E>(kernel:R, log:&mut Ghost<Seq<Lookup<i32>>>)
-    -> (r:Result<P,Error<E>>)
+fn executable<R:ReadLink,E>(kernel:R, log:&mut Ghost<Seq<Lookup<i32>>>)
+    -> (r:Result<Vec<u8>,Error<E>>)
     requires old(log)@.len() == 0, !(kernel.errno_state() is Pending), R::installed_path(kernel.frame()).len() < isize::MAX,
     ensures observed(final(log)@,R::installed_path(kernel.frame())), match final(log)@.last().2 {
         Err(e) => r == Err(Error::Executable(e)),
-        Ok(bytes) => r matches Ok(path) && path.bytes() == bytes@,
+        Ok(bytes) => r matches Ok(path) && path@ == bytes@,
     },
 {
     let mut io = begin_lookup(kernel);
     let result = startup_path::installed_executable(&mut io);
     *log = Ghost(io.log());
     match result {
-        Ok(bytes) => Ok(P::from_word(bytes)),
+        Ok(bytes) => Ok(bytes),
         Err(e) => Err(Error::Executable(e)),
     }
 }
 
-spec fn resolved<P: Path,E>(
-    mode: Invocation, words: Seq<Vec<u8>>, target:Seq<u8>, log:Seq<Lookup<i32>>, result: Result<Launch<P>,Error<E>>,
+spec fn resolved<E>(
+    mode: Invocation, words: Seq<Vec<u8>>, target:Seq<u8>, log:Seq<Lookup<i32>>, result: Result<Launch,Error<E>>,
 ) -> bool {
     match mode {
         Invocation::Standalone(_) => observed(log,target) && match log.last().2 {
             Err(e) => result == Err(Error::Executable(e)),
-            Ok(bytes) => result matches Ok((argv0, launch)) && launch.path.bytes() == bytes@
+            Ok(bytes) => result matches Ok((argv0, launch)) && launch.path@ == bytes@
                 && launch.options.len() == 0 && split(words, argv0, launch.arguments@),
         },
         Invocation::Launcher => log.len() == 0 && match result {
             Ok((argv0, launch)) => {
-                let path = launch.path.bytes();
-                    &&& path.len() > 0 && path[0] == b'/' && P::named(path)
+                let path = launch.path@;
+                    &&& path.len() > 0 && path[0] == b'/' && Vec::<u8>::named(path)
                 &&& exists|word:Vec<u8>| #[trigger] word@ == path && split(words, argv0, launch.options@ + seq![word] + launch.arguments@)
                 &&& forall|i:int| 0 <= i < launch.options.len()
                     ==> command_words::launcher_option(#[trigger] launch.options@[i]@)
@@ -133,14 +121,14 @@ spec fn resolved<P: Path,E>(
             Err(error) => error == Error::LauncherOperand && {
                 let args = if words.len() == 0 { words } else { words.skip(1) };
                 forall|i:int| #[trigger] command_words::first_operand(args,i)
-                    ==> args[i].len() == 0 || args[i]@[0] != b'/' || !P::named(args[i]@)
+                    ==> args[i].len() == 0 || args[i]@[0] != b'/' || !Vec::<u8>::named(args[i]@)
             },
         },
     }
 }
 
-spec fn named_tool<P: Path,E>(
-    location: &P, explicit: Option<Seq<u8>>, argv0: Option<Vec<u8>>, options: Seq<Vec<u8>>, args: Seq<Vec<u8>>,
+spec fn named_tool<E>(
+    location: &Vec<u8>, explicit: Option<Seq<u8>>, argv0: Option<Vec<u8>>, options: Seq<Vec<u8>>, args: Seq<Vec<u8>>,
     result: Result<Tool, Error<E>>,
 ) -> bool {
     let name = if explicit is Some { explicit } else { location.name() };
@@ -160,8 +148,8 @@ fn invalid_name<E>() -> (error: Error<E>) ensures error == Error::InvalidName { 
 fn bad_launcher<E>() -> (error: Error<E>) ensures error == Error::LauncherOperand { Error::LauncherOperand }
 
 impl Tool {
-    fn new<P: Path,E>(
-        executable: &P, name: Option<&'static [u8]>, argv0: Option<Vec<u8>>,
+    fn new<E>(
+        executable: &Vec<u8>, name: Option<&'static [u8]>, argv0: Option<Vec<u8>>,
         launcher_options: Vec<Vec<u8>>, args: Vec<Vec<u8>>,
     ) -> (result: Result<Self,Error<E>>)
         ensures named_tool(executable, view_name(name), argv0, launcher_options@, args@, result),
@@ -170,24 +158,24 @@ impl Tool {
     }
 }
 
-fn read_launcher<P: Path,E>(args: Vec<Vec<u8>>) -> (result: Result<LauncherArgs<P>,Error<E>>)
+fn read_launcher<E>(args: Vec<Vec<u8>>) -> (result: Result<LauncherArgs<Vec<u8>>,Error<E>>)
     ensures match result {
         Ok(launch) => {
-            let path = launch.path.bytes();
+            let path = launch.path@;
             &&& exists|word:Vec<u8>| #[trigger] word@ == path && args@ == launch.options@ + seq![word] + launch.arguments@
-            &&& path.len() > 0 && path[0] == b'/' && P::named(path)
+            &&& path.len() > 0 && path[0] == b'/' && Vec::<u8>::named(path)
             &&& forall|i:int| 0 <= i < launch.options.len()
                 ==> command_words::launcher_option(#[trigger] launch.options@[i]@)
         },
         Err(error) => error == Error::LauncherOperand &&
             forall|i:int| #[trigger] command_words::first_operand(args@,i)
-                ==> args@[i].len() == 0 || args@[i]@[0] != b'/' || !P::named(args@[i]@),
+                ==> args@[i].len() == 0 || args@[i]@[0] != b'/' || !Vec::<u8>::named(args@[i]@),
     },
 {
     include!(concat!(env!("LIBRARY_ENTRY"), "/launcher.rs"))
 }
 
-pub(crate) trait Runtime<P: Path,E>: Sized {
+pub(crate) trait Runtime<E>: Sized {
     spec fn target(&self) -> Seq<u8>;
     type Reader: ReadLink;
     fn reader(&self) -> (io:Self::Reader)
@@ -224,7 +212,7 @@ fn report_line<K:diag::Actor,E>(mut actor:K,label:&[u8],error:Error<E>) -> (line
     Ghost((label@,error,actor,reply))
 }
 
-spec fn diagnostic_label<P: Path>(invocation: Invocation, launcher: Option<P>) -> Seq<u8> {
+spec fn diagnostic_label(invocation: Invocation, launcher: Option<Vec<u8>>) -> Seq<u8> {
     let basename = match launcher { Some(path) => path.name(), None => None };
     match basename {
         Some(name) => name,
@@ -232,23 +220,22 @@ spec fn diagnostic_label<P: Path>(invocation: Invocation, launcher: Option<P>) -
     }
 }
 
-struct Startup<I,P> {
+struct Startup<I> {
     invocation: Invocation,
-    launcher: Option<P>,
+    launcher: Option<Vec<u8>>,
     io: I,
 }
 
-impl<I,P> Startup<I,P> {
-    fn resolve_startup<E>(&self, original: Vec<Vec<u8>>,log:&mut Ghost<Seq<Lookup<i32>>>) -> (result: Result<Launch<P>,Error<E>>)
-        where I: Runtime<P,E>, P: Path,
+impl<I> Startup<I> {
+    fn resolve_startup<E>(&self, original: Vec<Vec<u8>>,log:&mut Ghost<Seq<Lookup<i32>>>) -> (result: Result<Launch,Error<E>>)
+        where I: Runtime<E>,
         requires old(log)@.len() == 0,
         ensures resolved(self.invocation,original@,self.io.target(),final(log)@,result),
     {
         include!(concat!(env!("LIBRARY_ENTRY"), "/resolve.rs"))
     }
 
-    fn prepare_tool<E>(&mut self, (argv0, launch): Launch<P>) -> (result: Result<Tool,Error<E>>)
-        where P: Path,
+    fn prepare_tool<E>(&mut self, (argv0, launch): Launch) -> (result: Result<Tool,Error<E>>)
         ensures named_tool(&launch.path, old(self).invocation.explicit(), argv0, launch.options@, launch.arguments@, result),
             final(self).launcher == if old(self).invocation is Launcher { Some(launch.path) } else { old(self).launcher },
             final(self).invocation == old(self).invocation,
@@ -266,7 +253,7 @@ impl<I,P> Startup<I,P> {
     }
 
     fn report_startup<E>(&mut self, error: Error<E>) -> (line:Ghost<Line<I::Actor,E>>)
-        where I: Runtime<P,E>, P: Path,
+        where I: Runtime<E>,
         ensures final(self).invocation==old(self).invocation, final(self).launcher==old(self).launcher,
             final(self).io.target()==old(self).io.target(),
             final(self).io.locks()==old(self).io.locks().push(final(self).io.locks().last()),
@@ -277,24 +264,24 @@ impl<I,P> Startup<I,P> {
 }
 
 
-type Events<P,C,E> = Seq<entry::Event<Launch<P>,Tool,C,Error<E>>>;
+type Events<C,E> = Seq<entry::Event<Launch,Tool,C,Error<E>>>;
 type Frame<K> = (Invocation, Seq<Vec<u8>>, Seq<u8>, Seq<K>);
 
-spec fn launcher_path<P,E>(mode: Invocation, launch: Option<Launch<P>>) -> Option<P> {
+spec fn launcher_path<E>(mode: Invocation, launch: Option<Launch>) -> Option<Vec<u8>> {
     match (mode, launch) { (Invocation::Launcher, Some((_,launch))) => Some(launch.path), _ => None }
 }
 
-spec fn trace_launcher<P, C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(mode: Invocation, events: Events<P,C,E>) -> Option<P> {
+spec fn trace_launcher<C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(mode: Invocation, events: Events<C,E>) -> Option<Vec<u8>> {
     if events.len() < 2 { None } else {
         match events[1] {
-            entry::Event::Prepared(launch, _) => launcher_path::<P,E>(mode, Some(launch)),
+            entry::Event::Prepared(launch, _) => launcher_path::<E>(mode, Some(launch)),
             _ => None,
         }
     }
 }
 
-spec fn valid_event<K,P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(
-    frame: Frame<K>, log:Seq<Lookup<i32>>, event: entry::Event<Launch<P>,Tool,C,Error<E>>,
+spec fn valid_event<K,C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(
+    frame: Frame<K>, log:Seq<Lookup<i32>>, event: entry::Event<Launch,Tool,C,Error<E>>,
 ) -> bool {
     let (invocation, words, target, _) = frame;
     match event {
@@ -306,8 +293,8 @@ spec fn valid_event<K,P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(
     }
 }
 
-spec fn diagnostic<P:Path,C:FnOnce(Tool) -> Result<i32,Error<E>>,E,K:diag::Actor>(
-    frame:Frame<K>, events:Events<P,C,E>, locks:Seq<K>, line:Option<Line<K,E>>,
+spec fn diagnostic<C:FnOnce(Tool) -> Result<i32,Error<E>>,E,K:diag::Actor>(
+    frame:Frame<K>, events:Events<C,E>, locks:Seq<K>, line:Option<Line<K,E>>,
 ) -> bool
     where K::Stderr: ErrorLine<Error<E>>,
 {
@@ -319,18 +306,18 @@ spec fn diagnostic<P:Path,C:FnOnce(Tool) -> Result<i32,Error<E>>,E,K:diag::Actor
 }
 
 #[verifier::reject_recursive_types(E)]
-struct Checked<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> {
-    startup: Startup<I,P>,
+struct Checked<I: Runtime<E>, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> {
+    startup: Startup<I>,
     initial_locks: Ghost<Seq<I::Actor>>,
     initial_words: Ghost<Seq<Vec<u8>>>,
     original: Option<Vec<Vec<u8>>>,
     log: Ghost<Seq<Lookup<i32>>>,
     line: Ghost<Option<Line<I::Actor,E>>>,
-    events: Ghost<Events<P,C,E>>,
+    events: Ghost<Events<C,E>>,
 }
 
-impl<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> entry::Startup<C> for Checked<I,P,C,E> {
-    type Launch = Launch<P>;
+impl<I: Runtime<E>, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> entry::Startup<C> for Checked<I,C,E> {
+    type Launch = crate::library_entry::Launch;
     type Tool = Tool;
     type Error = Error<E>;
     type Frame = Frame<I::Actor>;
@@ -355,26 +342,26 @@ impl<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> entry
         wrapper.ensures((tool,), result)
     }
 
-    closed spec fn events(&self) -> Events<P,C,E> { self.events@ }
+    closed spec fn events(&self) -> Events<C,E> { self.events@ }
 
     closed spec fn frame(&self) -> Frame<I::Actor> {
         (self.startup.invocation,self.initial_words@,self.startup.io.target(),self.initial_locks@)
     }
 
-    fn resolve(&mut self) -> (result: Result<Launch<P>,Error<E>>) {
+    fn resolve(&mut self) -> (result: Result<Launch,Error<E>>) {
         let result = self.startup.resolve_startup(self.original.take().unwrap(),&mut self.log);
         self.events = Ghost(self.events@.push(entry::Event::Resolved(result)));
         result
     }
 
-    fn prepare(&mut self, launch: Launch<P>) -> (result: Result<Tool,Error<E>>) {
+    fn prepare(&mut self, launch: Launch) -> (result: Result<Tool,Error<E>>) {
         let result = self.startup.prepare_tool(launch);
         self.events = Ghost(self.events@.push(entry::Event::Prepared(launch,result)));
         result
     }
 
     fn invoke(&mut self, wrapper: C, tool: Tool) -> (result: Result<i32,Error<E>>) {
-        let result = Startup::<I,P>::invoke_wrapper(wrapper,tool);
+        let result = Startup::<I>::invoke_wrapper(wrapper,tool);
         self.events = Ghost(self.events@.push(entry::Event::Called(tool,wrapper,result)));
         result
     }
@@ -386,11 +373,11 @@ impl<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> entry
     }
 }
 
-type Outcome<P,C,E,K> = (u8,Ghost<(Events<P,C,E>,Seq<Lookup<i32>>,Seq<K>,Option<Line<K,E>>)>);
+type Outcome<C,E,K> = (u8,Ghost<(Events<C,E>,Seq<Lookup<i32>>,Seq<K>,Option<Line<K,E>>)>);
 
 #[verifier::prophetic]
-spec fn returned<P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E,K:diag::Actor>(
-    frame: Frame<K>, callback: C, output: Outcome<P,C,E,K>,
+spec fn returned<C: FnOnce(Tool) -> Result<i32,Error<E>>,E,K:diag::Actor>(
+    frame: Frame<K>, callback: C, output: Outcome<C,E,K>,
 ) -> bool
     where K::Stderr: ErrorLine<Error<E>>,
 {
@@ -404,9 +391,9 @@ spec fn returned<P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E,K:diag::Actor
     &&& diagnostic(frame,events,locks,line)
 }
 
-fn checked_run<I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
-    startup: Startup<I,P>, wrapper: C, original: Vec<Vec<u8>>,
-) -> (output: Outcome<P,C,E,I::Actor>)
+fn checked_run<I: Runtime<E>,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
+    startup: Startup<I>, wrapper: C, original: Vec<Vec<u8>>,
+) -> (output: Outcome<C,E,I::Actor>)
     requires startup.launcher is None, forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
     ensures returned((startup.invocation,original@,startup.io.target(),startup.io.locks()),wrapper,output),
 {
@@ -416,9 +403,9 @@ fn checked_run<I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E
     (byte,Ghost((checked.events@,checked.log@,checked.startup.io.locks(),checked.line@)))
 }
 
-fn wrapper_main<M: Memory,I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
+fn wrapper_main<M: Memory,I: Runtime<E>,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
     invocation: Invocation, wrapper: C, io: I, saved: &Saved, memory: &M,
-) -> (output: Outcome<P,C,E,I::Actor>)
+) -> (output: Outcome<C,E,I::Actor>)
     requires native_arguments::admitted(*saved,memory), forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
     ensures exists|words: Seq<Vec<u8>>| #[trigger] native_arguments::original(*saved,memory,words) &&
         returned((invocation,words,io.target(),io.locks()),wrapper,output),
@@ -429,9 +416,9 @@ fn wrapper_main<M: Memory,I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,
 // Once Rust's main startup reached its argument initializer, both ABI
 // variants use the process-supplied coordinates, irrespective of an earlier
 // GNU constructor store. The callback can itself change external state.
-fn main_after_arguments<M: Memory,I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
+fn main_after_arguments<M: Memory,I: Runtime<E>,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
     invocation: Invocation, wrapper: C, io: I, memory: &M, mut prior: Saved, argc: isize, argv: usize,
-) -> (output: Outcome<P,C,E,I::Actor>)
+) -> (output: Outcome<C,E,I::Actor>)
     requires native_arguments::admitted(Saved { argc, argv },memory),
         forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
     ensures exists|words: Seq<Vec<u8>>| #[trigger] native_arguments::original(Saved { argc, argv },memory,words) &&
