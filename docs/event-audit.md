@@ -58,6 +58,22 @@ the same table and a vector of twos to stand for any collection. The
 [atomic samples](../proof/command_drop.rs) now distinguish skipping a
 decrement and substituting three for two, even without a close.
 
+**The selected group can hide a different query.** An adapter that
+shortened lookahead, changed the source, invoked the classifier twice or
+lost its error passed the earlier projection. The [single classifier
+call](../proof/response_walker.rs) now fixes all four. The [frame
+law](../src/response/replay.rs) supplies the unedited suffix. The
+[encoder](../src/files/staged.rs) likewise needs full acceptance before
+it is callable. A duplicate predicate call with the same answer remains
+invisible to a pure predicate contract.
+
+**One local owner does not determine the atomic prior.** The [registration
+proof](../proof/response_walker.rs) counts retained occurrences for the
+actual staged slot. A hidden clone outside the vector survived this check
+in a disposable copy. The [reviewed move check](../nix/native-arc.nix)
+rejects that edit. A prior of one gives a close attempt even if close
+reports an error. A larger prior leaves the same binding live.
+
 **The callback route constrains the walk.** The [GNU proof](../proof/response_walker.rs)
 rejects a visitor that skips the supplied callback, proposes a
 replacement, invents a break or ignores a requested stop. A visit

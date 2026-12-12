@@ -146,7 +146,7 @@ pub(super) fn copy_path(bytes: &[u8]) -> Vec<u8> {
     path
 }
 
-#[verus_spec(r => requires component(name@), ensures r@ == prefix(base@) + name@,)]
+#[verus_spec(r => requires !name@.contains(b'/'), ensures r@ == prefix(base@) + name@,)]
 pub(super) fn join(base: &[u8], name: &[u8]) -> Vec<u8> {
     pinned!("join.rs")
 }

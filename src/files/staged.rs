@@ -265,21 +265,42 @@ pub(super) fn store<N, D: Storage<N>>(
     Ok(path)
 }
 
+verus! {
+    #[verifier::prophetic]
+    pub(super) open spec fn accepted_prefix(words:&[Vec<u8>], test:impl Fn(&Vec<u8>)->bool, n:int) -> bool {
+        forall|i:int| 0 <= i < n ==> test.ensures((&(#[trigger] words@[i]),), true)
+    }
+
+    #[verifier::prophetic]
+    pub(super) open spec fn can_stage(words:&[Vec<u8>], test:impl Fn(&Vec<u8>)->bool,
+        encode:impl FnOnce(&[Vec<u8>])->Vec<u8>) -> bool {
+        &&& forall|i:int| 0 <= i < words.len() ==> test.requires((&(#[trigger] words@[i]),))
+        &&& accepted_prefix(words,test,words.len() as int) ==> encode.requires((words,))
+    }
+
+    #[verifier::prophetic]
+    pub(super) open spec fn encoded_stage<N,D:Storage<N>>(
+        before:&D, after:&D, owners:Seq<Arc<D::File>>, kept:Seq<Arc<D::File>>,
+        name:N, words:&[Vec<u8>], test:impl Fn(&Vec<u8>)->bool,
+        encode:impl FnOnce(&[Vec<u8>])->Vec<u8>, r:Result<Option<Vec<u8>>,D::Error>,
+    ) -> bool {
+        match r {
+            Ok(None) => kept == owners && *before == *after &&
+                exists|i:int| 0 <= i < words.len() && accepted_prefix(words,test,i)
+                    && test.ensures((&(#[trigger] words@[i]),), false),
+            Err(e) => kept == owners && accepted_prefix(words,test,words.len() as int) && exists|bytes:Vec<u8>|
+                #[trigger] encode.ensures((words,),bytes) && store_error(before,after,name,bytes@,e),
+            Ok(Some(path)) => accepted_prefix(words,test,words.len() as int) && exists|bytes:Vec<u8>|
+                #[trigger] encode.ensures((words,),bytes) &&
+                stored(owners,kept,bytes@,Result::<_,D::Error>::Ok(path)) &&
+                store_success(before,after,name,bytes@,*kept.last()),
+        }
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires encode.requires((words,)),
-        forall|i: int| 0 <= i < words.len() ==> accepts.requires((&(#[trigger] words@[i]),)),
-    ensures match r {
-        Ok(None) => final(files).0@ == old(files).0@ && *final(storage) == *old(storage) &&
-            exists|i: int| 0 <= i < words.len() && accepts.ensures((&(#[trigger] words@[i]),), false),
-        Err(e) => final(files).0@ == old(files).0@ && exists|bytes:Vec<u8>|
-            #[trigger] encode.ensures((words,), bytes) && store_error(old(storage),final(storage),name,bytes@,e),
-        Ok(Some(path)) => {
-            &&& forall|i: int| 0 <= i < words.len() ==> accepts.ensures((&(#[trigger] words@[i]),), true)
-            &&& exists|bytes: Vec<u8>| #[trigger] encode.ensures((words,), bytes) &&
-                stored(old(files).0@, final(files).0@, bytes@, Result::<_, D::Error>::Ok(path))
-                && store_success(old(storage),final(storage),name,bytes@,*final(files).0@.last())
-        },
-    },
+    requires can_stage(words,accepts,encode),
+    ensures encoded_stage(old(storage),final(storage),old(files).0@,final(files).0@,name,words,accepts,encode,r),
 ))]
 pub(super) fn encode_store<N, D: Storage<N>>(
     storage: &mut D,
@@ -289,7 +310,14 @@ pub(super) fn encode_store<N, D: Storage<N>>(
     accepts: impl Fn(&Vec<u8>) -> bool,
     encode: impl FnOnce(&[Vec<u8>]) -> Vec<u8>,
 ) -> Result<Option<Vec<u8>>, D::Error> {
-    if !words.iter().all(accepts) {
+    if let Some(_i) = words.iter().position({
+        #[cfg_attr(verus_keep_ghost, verus_spec(no: bool =>
+            requires accepts.requires((word,)),
+            ensures accepts.ensures((word,), !no),
+        ))]
+        |word: &Vec<u8>| !accepts(word)
+    }) {
+        proof! { assert(accepted_prefix(words,accepts,_i as int)); }
         return Ok(None);
     }
     let bytes = encode(words);

@@ -21,8 +21,10 @@ pub(super) type Loaded<E> = Result<(Vec<u8>, Words), FileError<E>>;
 
 verus! {
     pub(super) type Argv = Seq<Seq<u8>>;
+    pub(super) type DirectorySamples = Seq<Result<Seq<u8>,i32>>;
+
     pub(super) enum Event<E> {
-        Absolute(Seq<u8>, Result<Seq<u8>,E>),
+        Absolute(Seq<u8>, Result<Seq<u8>,E>, DirectorySamples),
         Decode(Seq<u8>, Result<Argv,E>),
         Prepare(Seq<u8>, Argv, Argv, Result<(),E>),
     }
@@ -41,20 +43,24 @@ verus! {
 proof_trait! {
     trait Grammar {
         spec {
+            type Syntax;
+            spec fn syntax(&self) -> Self::Syntax;
             spec fn events(&self) -> Seq<Event<Self::Error>>;
         }
         type Error;
         fn absolute(&mut self, spelling: &[u8]) -> (r: Result<Vec<u8>,Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Absolute(spelling@,
-                match r { Ok(path) => Ok(path@), Err(e) => Err(e) })),
+            ensures final(self).syntax()==old(self).syntax(),
+                final(self).events() == old(self).events().push(Event::Absolute(spelling@,
+                match r { Ok(path) => Ok(path@), Err(e) => Err(e) },final(self).events().last()->Absolute_2)),
                 r matches Ok(path) ==> absolute_path(path@),
         }
         fn decode(&mut self, bytes: &[u8]) -> (r: Result<Words,Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Decode(bytes@,
+            ensures final(self).syntax()==old(self).syntax(),
+                final(self).events() == old(self).events().push(Event::Decode(bytes@,
                 match r { Ok(words) => Ok(argv(words@)), Err(e) => Err(e) })),
         }
         fn prepare(&mut self, path: &[u8], words: &mut [Vec<u8>]) -> (r: Result<(),Self::Error>) {
-            ensures final(words).len() == old(words).len(),
+            ensures final(self).syntax()==old(self).syntax(), final(words).len() == old(words).len(),
                 final(self).events() == old(self).events().push(Event::Prepare(path@, argv(old(words)@), argv(final(words)@), r)),
         }
     }
@@ -86,7 +92,7 @@ verus! {
         before: usize, after: usize, result: Report<I::Error>) -> bool {
         let t = start(log,result);
         if relative && !absolute_path(spelling) {
-            event(t) matches Event::Absolute(s,r) && s == spelling && consume(t, |t| match r {
+            event(t) matches Event::Absolute(s,r,_) && s == spelling && consume(t, |t| match r {
                 Err(e) => reads.len() == 0 && before == after && end(t,Err((spelling,e))),
                 Ok(path) => absolute_path(path) && parsed::<I>(path,reads,t,before,after),
             })
@@ -125,7 +131,7 @@ verus! {
 }
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(files).events().len() == 0, old(grammar).events().len() == 0,
-    ensures final(files).origin()==old(files).origin(),
+    ensures final(files).origin()==old(files).origin(), final(grammar).syntax()==old(grammar).syntax(),
         if relative && final(files).events().len()==0 { *final(files)==*old(files) } else { final(files).recorded() },
         *final(remaining) <= *old(remaining), loaded::<I>(relative,spelling@,final(files).events(),final(grammar).events(),
         *old(remaining),*final(remaining),projected(r)),

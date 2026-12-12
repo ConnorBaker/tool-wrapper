@@ -72,6 +72,11 @@ verus! {
         }
     }
 
+    spec fn absolute_spelling(base: Seq<u8>, input: Seq<u8>) -> Seq<u8> {
+        let out = normalized(base,input);
+        if input.len() > 0 && input.last() == b'/' { prefix(out) } else { out }
+    }
+
     pub(crate) enum ResolveError<E> { EmptyPath, CurrentDirectory(E) }
 
     pub(crate) trait WorkingDirectory: Sized {
@@ -85,7 +90,9 @@ verus! {
     }
 
     pub(crate) open spec fn cwd_effect<I:WorkingDirectory>(before:I,after:I) -> bool {
-        if after.observations().len() == 0 { after == before } else { I::sampled(before,after) }
+        let reports = after.observations();
+        after == before || (reports.len() > 0 &&
+            reports == before.observations().push(reports.last()) && I::sampled(before,after))
     }
 
     pub(crate) closed spec fn resolution<E>(input: Seq<u8>, observations: Seq<Result<Seq<u8>,E>>,
@@ -103,10 +110,10 @@ verus! {
             if observations.len() == 0 { Some(Err(ResolveError::EmptyPath)) } else { None }
         } else if rooted(input) {
             let base = if double_root(input) { DOUBLE_ROOT@ } else { ROOT@ };
-            if observations.len() == 0 { Some(Ok(normalized(base,input))) } else { None }
+            if observations.len() == 0 { Some(Ok(absolute_spelling(base,input))) } else { None }
         } else if observations.len() == 1 {
             Some(match observations[0] {
-                Ok(cwd) => Ok(normalized(cwd,input)),
+                Ok(cwd) => Ok(absolute_spelling(cwd,input)),
                 Err(e) => Err(ResolveError::CurrentDirectory(e)),
             })
         } else { None }
@@ -244,8 +251,9 @@ fn has_leading_dot(path: &[u8]) -> bool {
 }
 
 #[verus_spec(r => requires clean_root(base@), path.len() > 0,
-    terminal(path@,at_arg@), bare_name(path@.skip(at_arg@)),
-    ensures r@ == normalized(base@,path@), rooted(r@), final_name(r@,path@.skip(at_arg@)),)]
+    terminal(path@,at_arg@),
+    ensures r@ == normalized(base@,path@), rooted(r@),
+        bare_name(path@.skip(at_arg@)) ==> final_name(r@,path@.skip(at_arg@)),)]
 fn extend(mut base: Vec<u8>, mut path: &[u8], at_arg: Ghost<int>) -> Vec<u8> {
     proof_decl! {
         let ghost target = normalized(base@,path@);
@@ -253,9 +261,9 @@ fn extend(mut base: Vec<u8>, mut path: &[u8], at_arg: Ghost<int>) -> Vec<u8> {
         let ghost mut at = at_arg@;
     }
     #[verus_spec(invariant normalized(base@,path@) == target, clean_root(base@),
-        if path.len() == 0 { final_name(base@,name) } else {
-            terminal(path@,at) && path@.skip(at) == name && bare_name(name)
-        }, decreases path.len(),)]
+        bare_name(name) ==> (if path.len() == 0 { final_name(base@,name) } else {
+            terminal(path@,at) && path@.skip(at) == name
+        }), decreases path.len(),)]
     while !path.is_empty() {
         let (size, component) = parse_next(path);
         proof_decl! { let ghost previous_base = base@; let ghost previous_path = path@; }
@@ -266,12 +274,14 @@ fn extend(mut base: Vec<u8>, mut path: &[u8], at_arg: Ghost<int>) -> Vec<u8> {
         }
         proof! {
             assert(path@ =~= previous_path.skip(size as int));
-            consumed_name(previous_path,size as int,at);
-            if path.len() == 0 {
-                assert(previous_path.take(first(previous_path)) =~= name);
-                assert(component matches Some(piece) && piece@ == name);
-            } else {
-                at = at - size as int;
+            if bare_name(name) {
+                consumed_name(previous_path,size as int,at);
+                if path.len() == 0 {
+                    assert(previous_path.take(first(previous_path)) =~= name);
+                    assert(component matches Some(piece) && piece@ == name);
+                } else {
+                    at = at - size as int;
+                }
             }
             reveal_with_fuel(normalized,2);
         }
@@ -289,10 +299,11 @@ fn has_double_root(path: &[u8]) -> bool {
     path.len() >= 2 && path[0] == b'/' && path[1] == b'/' && (path.len() == 2 || path[2] != b'/')
 }
 
-#[verus_spec(r => requires old(io).observations().len() == 0,
-    path.len() == 0 || (terminal(path@,at_arg@) && bare_name(path@.skip(at_arg@))),
-    ensures resolution(path@,final(io).observations(),r), cwd_effect(*old(io),*final(io)),
-        r matches Ok(p) ==> final_name(p@,path@.skip(at_arg@)),)]
+#[verus_spec(r => requires
+    terminal(path@,at_arg@),
+    ensures resolution(path@,final(io).observations().skip(old(io).observations().len() as int),r), cwd_effect(*old(io),*final(io)),
+        r matches Ok(p) ==> (rooted(p@) &&
+            (bare_name(path@.skip(at_arg@)) ==> final_name(p@,path@.skip(at_arg@)))),)]
 fn absolute<I: WorkingDirectory>(
     io: &mut I,
     path: &[u8],
@@ -301,21 +312,28 @@ fn absolute<I: WorkingDirectory>(
     pinned!("absolute-wrapper.rs")
 }
 
-#[verus_spec(r => requires old(io).observations().len() == 0, path.len() > 0,
-    terminal(path@,at_arg@), bare_name(path@.skip(at_arg@)),
-    ensures resolution(path@,final(io).observations(),r), cwd_effect(*old(io),*final(io)),
-        r matches Ok(p) ==> final_name(p@,path@.skip(at_arg@)),)]
+#[verus_spec(r => requires path.len() > 0,
+    terminal(path@,at_arg@),
+    ensures resolution(path@,final(io).observations().skip(old(io).observations().len() as int),r), cwd_effect(*old(io),*final(io)),
+        r matches Ok(p) ==> (rooted(p@) &&
+            (bare_name(path@.skip(at_arg@)) ==> final_name(p@,path@.skip(at_arg@)))),)]
 fn absolute_unix<I: WorkingDirectory>(
     io: &mut I,
     path: &[u8],
     at_arg: Ghost<int>,
 ) -> Result<Vec<u8>, ResolveError<I::Error>> {
-    proof! { root_bytes(); }
+    proof! {
+        root_bytes();
+        if bare_name(path@.skip(at_arg@)) {
+            assert(at_arg@ < path.len());
+            assert(path@[path.len()-1] != b'/');
+        }
+    }
     pinned!("absolute-unix.rs")
 }
 
 #[verus_spec(r => requires old(io).observations().len() == 0,
-    input.len() == 0 || (terminal(input@,at_arg@) && bare_name(input@.skip(at_arg@))),
+    terminal(input@,at_arg@), input.len() == 0 || bare_name(input@.skip(at_arg@)),
     ensures resolution(input@,final(io).observations(),r), cwd_effect(*old(io),*final(io)),
         r matches Ok(p) ==> final_name(p@,input@.skip(at_arg@)),)]
 fn resolve<I: WorkingDirectory>(
@@ -533,12 +551,12 @@ verus! {
 
 verus! {
 fn parse_back(path: &[u8], Ghost(at): Ghost<int>) -> (r: (usize,Option<Component<'_>>))
-    requires rooted(path@), terminal(path@,at), component(path@.skip(at)),
+    requires rooted(path@), path.len()>1, terminal(path@,at),
     ensures r.0 as int == path.len() - parent_end(at),
         match r.1 {
-            Some(Component::Normal(bytes)) => bytes@ == path@.skip(at) && !dotdot(bytes@),
-            Some(Component::ParentDir) => dotdot(path@.skip(at)),
-            None => false,
+            Some(Component::Normal(bytes)) => bytes@ == path@.skip(at) && component(bytes@) && !dotdot(bytes@),
+            Some(Component::ParentDir) => dotdot(path@.skip(at)) && component(path@.skip(at)),
+            None => !component(path@.skip(at)),
         },
 {
     let start = 1;
@@ -551,16 +569,121 @@ fn parse_back(path: &[u8], Ghost(at): Ghost<int>) -> (r: (usize,Option<Component
     pinned!("back-component.rs")
 }
 
-fn trim_parent(rest: &[u8]) -> (r: &[u8])
-    requires clean_parent(rest@),
-    ensures r@ == rest@,
+// A lexical parent is the original prefix through the penultimate
+// component. Count the root, skip empty and "." names, and keep "..".
+spec fn ends(path:Seq<u8>)->ISet<int> {
+    ISet::new(|i:int| 1<=i<=path.len() && (i==1 || i==path.len() || path[i]==b'/')
+        && clean_parent(path.take(i)))
+}
+
+spec fn highest(cuts:ISet<int>)->int {
+    choose|i:int| cuts.contains(i) && forall|j:int| #[trigger] cuts.contains(j) ==> j<=i
+}
+
+pub(super) closed spec fn parent_bytes(path:Seq<u8>)->Option<Seq<u8>> {
+    let cuts=ends(path);
+    let last=highest(cuts);
+    if last==1 {None} else {Some(path.take(highest(cuts.remove(last))))}
+}
+
+proof fn highest_end(path:Seq<u8>)
+    requires clean_parent(path),
+    ensures highest(ends(path))==path.len(),
 {
-    if rest.len() > 1 {
-        let ghost at = choose|i:int| #[trigger] terminal(rest@,i) && component(rest@.skip(i));
-        let (_, component) = parse_back(rest,Ghost(at));
-        assert(component is Some);
+    let cuts=ends(path);
+    let n=path.len() as int;
+    assert(path.take(n) =~= path);
+    assert(cuts.contains(n) && forall|i:int| #[trigger] cuts.contains(i) ==> i<=n);
+}
+
+proof fn prior_ends(path:Seq<u8>,at:int)
+    requires rooted(path), path.len()>1, terminal(path,at),
+    ensures ({
+        let rest=path.take(parent_end(at));
+        let cuts=ends(path);
+        &&& rooted(rest)
+        &&& if component(path.skip(at)) {
+            clean_parent(path) && highest(cuts)==path.len() && ends(rest)==cuts.remove(path.len() as int)
+        } else {ends(rest)==cuts}
+    }),
+{
+    let rest=path.take(parent_end(at));
+    let n=path.len() as int;
+    if clean_parent(path) {
+        let other=choose|i:int| #[trigger] terminal(path,i) && component(path.skip(i));
+        terminal_unique(path,at,other);
     }
-    rest
+    if component(path.skip(at)) { highest_end(path); }
+    assert(path.take(n) =~= path);
+    assert(ends(rest) =~= ends(path).remove(n)) by {
+        assert forall|i:int| ends(rest).contains(i) == #[trigger] ends(path).remove(n).contains(i) by {
+            if 1<=i<=rest.len() {
+                assert(rest.take(i) =~= path.take(i));
+            } else if rest.len()<i<n {assert(path[i]!=b'/');}
+        }
+    }
+    if !component(path.skip(at)) { assert(ends(path).remove(n) =~= ends(path)); }
+}
+
+// next_back and trim_right use the same body parser. The former consumes
+// the first returned component. The latter leaves that component in place.
+#[verifier::loop_isolation(false)]
+fn reverse(mut path:&[u8], trim:bool)->(r:(&[u8],Option<Component<'_>>))
+    requires rooted(path@),
+    ensures rooted(r.0@), r.0.len()<=path.len(), r.0@==path@.take(r.0.len() as int),
+        if trim {clean_parent(r.0@) && ends(r.0@)==ends(path@)}
+        else { (r.1 is None)==(highest(ends(path@))==1) &&
+            (r.1 is Some ==> r.0.len()<path.len() && ends(r.0@)==ends(path@).remove(highest(ends(path@)))) },
+{
+    let ghost original=path@;
+    while path.len()>1
+        invariant rooted(path@), path.len()<=original.len(), path@==original.take(path.len() as int), ends(path@)==ends(original),
+        decreases path.len(),
+    {
+        proof {terminal_exists(path@);}
+        let ghost at=choose|i:int| #[trigger] terminal(path@,i);
+        let (size,comp)=parse_back(path,Ghost(at));
+        proof {
+            prior_ends(path@,at);
+            let rest=path@.take(parent_end(at));
+            assert(rest =~= original.take(parent_end(at)));
+        }
+        if trim { pinned!("trim-right.rs"); }
+        else { pinned!("next-back.rs"); }
+    }
+    proof { highest_end(path@); }
+    (path,None)
+}
+
+fn trim_parent(rest: &[u8]) -> (r: &[u8])
+    requires rooted(rest@),
+    ensures rooted(r@), r.len()==highest(ends(rest@)), r.len()<=rest.len(),
+        r@==rest@.take(highest(ends(rest@))), clean_parent(rest@) ==> r@==rest@,
+{
+    let (trimmed,_)=reverse(rest,true);
+    proof {
+        highest_end(trimmed@);
+        if clean_parent(rest@) {
+            highest_end(rest@);
+            assert(rest@.take(rest@.len() as int) =~= rest@);
+        }
+    }
+    trimmed
+}
+
+pub(super) fn parent(path:&[u8])->(r:Option<&[u8]>)
+    requires path.len()>0, path@[0]==b'/',
+    ensures match r {Some(p)=>Some(p@),None=>None} == parent_bytes(path@),
+        r matches Some(p) ==> 0<p.len()<path.len() && p@[0]==b'/' && p@==path@.take(p.len() as int),
+{
+    let (rest,component)=reverse(path,false);
+    let result=pinned!("path-parent.rs");
+    proof {
+        if let Some(p)=result {
+            assert(p@ =~= path@.take(highest(ends(rest@))));
+        }
+    }
+    result
 }
 
 fn split(path: &[u8], Ghost(at): Ghost<int>) -> (r: Option<(&[u8],&[u8])>)
@@ -620,6 +743,37 @@ pub(super) proof fn staged_coordinates(input:Seq<u8>,destination:Seq<u8>,directo
     assert(directory.len() > 1 && directory.last() == child.last() && child.last() != b'/');
     assert(j == directory.len() + 1);
     assert(staged.take(parent_end(j)) =~= directory);
+}
+
+// Response file spellings are arbitrary bytes. Each call owns only its
+// suffix of the cwd history, even when the walker has previously loaded files.
+#[cfg(pinned_response)]
+pub(super) fn absolute_response<I:WorkingDirectory<Error=i32>>(io:&mut I,spelling:&[u8])
+    -> (r:Result<Vec<u8>,ResolveError<i32>>)
+    ensures cwd_effect(*old(io),*final(io)),
+        ({
+            let delta=final(io).observations().skip(old(io).observations().len() as int);
+            &&& resolution(spelling@,delta,r)
+            &&& resolved_bytes(spelling@,delta) == Some(match r {
+                Ok(p) => Ok(p@), Err(e) => Err(e),
+            })
+            &&& if spelling.len()==0 {
+                *final(io)==*old(io) && r==Err(ResolveError::EmptyPath)
+            } else if spelling@[0]==b'/' {
+                *final(io)==*old(io) && r is Ok
+            } else {
+                delta.len()==1 && match delta[0] {
+                    Ok(_) => r is Ok,
+                    Err(e) => r==Err(ResolveError::CurrentDirectory(e)),
+                }
+            }
+        }),
+        r matches Ok(p) ==> p.len()>0 && p@[0]==b'/',
+{
+    proof { terminal_exists(spelling@); }
+    let ghost at=choose|i:int| #[trigger] terminal(spelling@,i);
+    let at_arg=Ghost(at);
+    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/absolute_dispatch.rs"))
 }
 
 pub(super) fn resolve_output<I:WorkingDirectory>(io:&mut I,input:&[u8])

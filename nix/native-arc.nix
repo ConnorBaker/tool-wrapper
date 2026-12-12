@@ -69,6 +69,10 @@ runCommand "rust-linux-strong-owners" { } ''
   # The active application payload is File and the callback is a moved
   # Installed, with a Drop body already checked by public_exec.
   wrapper=${src}/src
+  # The Arc value view cannot see a leaked sibling of a moved owner.
+  # Review creation and every use of the private vector in this bridge.
+  awk '/^pub\(super\) fn (register|store|encode_store)</,/^}/' "$wrapper/files/staged.rs" |
+    sha256sum | grep -Fxq "4626424cd284bd540b086874cb13592011806a1bd765e1ca21ace706c64a3e78  -"
   grep -Fxq 'pub type InputFiles = staged::Owners<Arc<File>>;' "$wrapper/files.rs"
   grep -Fxq '        owned.extend_from_slice(files);' "$wrapper/files/inheritance.rs"
   grep -Fxq '        files: HookFiles::Owned(duplicate.above_stdio(lease)?),' "$wrapper/files/inheritance.rs"

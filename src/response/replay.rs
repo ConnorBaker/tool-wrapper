@@ -210,6 +210,13 @@ verus! {
         &&& after.owners == before.owners
     }
 
+    // next_in may inspect every word remaining in this occurrence, even on
+    // rejection. Earlier replacements cannot change the request.
+    pub(super) open spec fn group_input(log:History,root:Words,at:Address,index:int,tail:Words,path:Option<Seq<u8>>) -> bool {
+        &&& path == obs::origin(log,at)
+        &&& obs::source(log,root,at) matches Some(args) && 0 <= index < args.len() && tail == args.skip(index)
+    }
+
     pub(super) open spec fn group_reply<W,E>(address:Address,index:int,result:Result<(usize,Group<'_,W>),E>) -> Reply {
         Reply::Group(address,index,match result {
             Ok((next,group)) => Some((next as int,group.prefix@,match group.kind {
@@ -264,8 +271,8 @@ proof_trait! {
 
         fn group<'a>(&mut self, frame: &'a F, index: usize) -> (r: Result<(usize, Group<'a, Self::Word<'a>>), Self::Error>) {
             requires old(self).progress().fault is None, index < Self::argv(frame).len(),
-                Self::gnu() ==> obs::original(old(self).progress().history,old(self).progress().root_words,Self::address(frame),index as int)
-                    == Some(Self::argv(frame)[index as int]),
+                group_input(old(self).progress().history,old(self).progress().root_words,Self::address(frame),
+                    index as int,Self::argv(frame).skip(index as int),Self::source_path(frame)),
             ensures local(Self::gnu(), old(self).progress(), final(self).progress(), Seq::empty(), r),
                 final(self).progress().history == old(self).progress().history.push(group_reply(Self::address(frame),index as int,r)),
                 r matches Ok((next, group)) ==> index < next <= Self::argv(frame).len() && next == index + group.words,
@@ -461,8 +468,8 @@ verus! {
         model::backed(io.progress().registrations(),io.progress().owners),
         obs::keys(io.progress().history).no_duplicates(),
         obs::fresh(io.progress().history,obs::group_suffix(I::address(&frame),0)),
-        I::gnu() ==> obs::source(io.progress().history,io.progress().root_words,I::address(&frame)) == Some(I::argv(&frame)),
-        I::gnu() ==> I::source_path(&frame) == obs::origin(io.progress().history,I::address(&frame)),
+        obs::source(io.progress().history,io.progress().root_words,I::address(&frame)) == Some(I::argv(&frame)),
+        I::source_path(&frame) == obs::origin(io.progress().history,I::address(&frame)),
     ensures concluded(&frame,depth as nat,io,final(actual)@,output),
 ))]
 pub(super) fn session<F, E, I: Session<F, E>>(
@@ -503,8 +510,8 @@ pub(super) fn session<F, E, I: Session<F, E>>(
     requires old(io).progress().fault is None,
         obs::keys(old(io).progress().history).no_duplicates(),
         obs::fresh(old(io).progress().history,obs::group_suffix(I::address(old(frame)),0)),
-        I::gnu() ==> obs::source(old(io).progress().history,old(io).progress().root_words,I::address(old(frame))) == Some(I::argv(old(frame))),
-        I::gnu() ==> I::source_path(old(frame)) == obs::origin(old(io).progress().history,I::address(old(frame))),
+        obs::source(old(io).progress().history,old(io).progress().root_words,I::address(old(frame))) == Some(I::argv(old(frame))),
+        I::source_path(old(frame)) == obs::origin(old(io).progress().history,I::address(old(frame))),
     ensures {
         let at = I::address(old(frame));
         &&& traversal_result(old(io).progress(), final(io).progress(), r)
@@ -569,8 +576,8 @@ pub(super) fn walk<F, I: Traversal<F>>(
             render::arguments(io.progress().history,at,original).missed == invalid_rebase,
             original == I::argv(old(frame)),
             io.progress().root_words == old(io).progress().root_words,
-            I::gnu() ==> obs::source(io.progress().history,io.progress().root_words,at) == Some(original),
-            I::gnu() ==> I::source_path(frame) == obs::origin(io.progress().history,at),
+            obs::source(io.progress().history,io.progress().root_words,at) == Some(original),
+            I::source_path(frame) == obs::origin(io.progress().history,at),
             I::gnu() ==> obs::admissible(io.progress().history,base,|word:Seq<u8>| I::ordinary(word)),
             prefix(old(io).progress().visits(), io.progress().visits()),
         decreases len-index,
@@ -585,7 +592,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
             let ghost fields = obs::field_suffix(at,start,0);
             let ghost root_words = io.progress().root_words;
         }
-        proof! { render::unchanged_slot(prior,at,original,start); }
+        proof! { render::unchanged_tail(prior,at,original,start); }
         let (next, replacement) = {
             let grouped = io.group(frame, index);
             proof_decl! { let ghost begun = io.progress().history; let ghost beginning = |k:obs::Key| k == group_key; }
@@ -596,7 +603,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
                 render::no_stage(prior,begun,I::encoding());
                 render::join_stages(old(io).progress().history,prior,begun,I::encoding());
                 render::append_group(prior,begun.last(),at);
-                if I::gnu() { obs::preserve_source(prior,begun,root_words,at); }
+                obs::preserve_source(prior,begun,root_words,at);
                 obs::widen(prior,begun,beginning,region);
                 obs::combine(old(io).progress().history,prior,begun,region);
                 obs::fresh_subset(prior,untouched,fields);
@@ -626,7 +633,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
                         let progress = io.progress().history;
                         let word = |k:obs::Key| k == word_key;
                         obs::recorded(begun,progress,word_key,word);
-                        if I::gnu() { obs::preserve_source(begun,progress,root_words,at); }
+                        obs::preserve_source(begun,progress,root_words,at);
                         render::no_stage(begun,progress,I::encoding());
                         render::join_stages(old(io).progress().history,begun,progress,I::encoding());
                         render::other_groups(begun,progress,at,word);
@@ -701,7 +708,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
             };
             (next, replacement)
         };
-        proof! { if I::gnu() { obs::preserve_source(prior,io.progress().history,root_words,at); } }
+        proof! { obs::preserve_source(prior,io.progress().history,root_words,at); }
         index = next;
         if let Some((word, edited)) = replacement {
             io.replace(frame, index - 1, word);

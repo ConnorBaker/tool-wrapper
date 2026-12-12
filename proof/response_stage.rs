@@ -420,20 +420,8 @@ pub(super) fn stage_encoded<K:Kernel>(
     name:&[u8], words:&[Vec<u8>], accepts:impl Fn(&Vec<u8>)->bool,
     encode:impl FnOnce(&[Vec<u8>])->Vec<u8>,
 ) -> (r:Result<Option<Vec<u8>>,Error>)
-    requires encode.requires((words,)),
-        forall|i:int| 0 <= i < words.len() ==> accepts.requires((&(#[trigger] words@[i]),)),
-    ensures match r {
-        Ok(Some(path)) => {
-            &&& forall|i:int| 0 <= i < words.len() ==> accepts.ensures((&(#[trigger] words@[i]),),true)
-            &&& exists|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes) &&
-                staged::stored(old(files).0@,final(files).0@,bytes@,Ok::<_,Error>(path))
-                && staged::store_success(old(io),final(io),name,bytes@,*final(files).0@.last())
-        },
-        Ok(None) => final(files).0@ == old(files).0@ && *final(io) == *old(io) &&
-            exists|i:int| 0 <= i < words.len() && accepts.ensures((&(#[trigger] words@[i]),),false),
-        Err(e) => final(files).0@ == old(files).0@ && exists|bytes:Vec<u8>|
-            #[trigger] encode.ensures((words,),bytes) && staged::store_error(old(io),final(io),name,bytes@,e),
-    },
+    requires staged::can_stage(words,accepts,encode),
+    ensures staged::encoded_stage(old(io),final(io),old(files).0@,final(files).0@,name,words,accepts,encode,r),
 {
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/entry.rs"))
 }

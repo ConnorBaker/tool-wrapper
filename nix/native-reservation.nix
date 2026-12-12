@@ -143,14 +143,16 @@ runCommand "native-publication-reservation" { } ''
   # Start with the root component that std either emits or preinstalls.
   {
     echo '{'
-    sed -n '30p;36,45p;57p' std/src/sys/path/unix.rs | sed \
+    sed -n '30p;36,45p;53,55p;57p' std/src/sys/path/unix.rs | sed \
       -e 's/let mut normalized = if path.is_absolute()/let normalized = if is_absolute(path)/' \
       -e 's/path_os.starts_with(b"\/\/") \&\& !path_os.starts_with(b"\/\/\/")/has_double_root(path)/' \
       -e '/components.next();/d' \
       -e 's/PathBuf::from("\/\/")/copy_path(\&DOUBLE_ROOT)/' \
       -e 's/PathBuf::new()/copy_path(\&ROOT)/' \
       -e 's/env::current_dir()?/match io.current_dir() { Ok(cwd) => cwd, Err(error) => return Err(ResolveError::CurrentDirectory(error)), }/' \
-      -e 's/normalized.extend(components);/let normalized = extend(normalized, path, at_arg);/'
+      -e 's/normalized.extend(components);/let mut normalized = extend(normalized, path, at_arg);/' \
+      -e 's/path_os.ends_with(b"\/")/path.last() == Some(\&b\x27\/\x27)/' \
+      -e 's/normalized.push("");/normalized = join(normalized.as_slice(), \&[]);/'
     echo '}'
   } > "$out/absolute-unix.rs"
   take '783,788p' std/src/path.rs | sed \
@@ -190,6 +192,14 @@ runCommand "native-publication-reservation" { } ''
     -e '/comp.len() + extra/i\        proof! { assert(comp@ =~= path@.skip(at)); }' \
     -e 's/unsafe { self.parse_single_component(comp) }/component_bytes(comp)/' > "$out/back-component.rs"
   sed -n '981s/self.path = \&self.path\[\.\.self.path.len() - size\];/\&path[..path.len() - size]/p' std/src/path.rs > "$out/back-consume.rs"
+  # Rooted Unix paths have a one-byte StartDir and no prefix. The back
+  # cursor starts in Body, so as_path trims only the right end.
+  test "$(sed -n '2637p' std/src/path.rs)" = '        let comp = comps.next_back();'
+  test "$(sed -n '3253p' std/src/path.rs)" = '            back: State::Body,'
+  test "$(sed -n '734p' std/src/path.rs)" = '            comps.trim_right();'
+  test "$(sed -n '993p' std/src/path.rs)" = '                        return Some(Component::RootDir);'
+  take '981,984p' std/src/path.rs | sed -e 's/self\.path/path/g' -e 's/return comp;/return (path,comp);/' > "$out/next-back.rs"
+  take '820,824p' std/src/path.rs | sed -e 's/self\.path/path/g' -e 's/return;/return (path,comp);/' > "$out/trim-right.rs"
   take '2638,2643p' std/src/path.rs | sed \
     -e 's/comp.and_then(|p| match p {/match component {/' \
     -e 's/Component::Normal(_) | Component::CurDir | Component::ParentDir/Some(Component::Normal(_) | Component::ParentDir)/' \

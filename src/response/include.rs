@@ -134,10 +134,8 @@ pub(super) fn visit<F, I: Traversal<F>>(
     proof_decl! { let ghost entered = io.progress().history; let ghost original_args = I::argv(&child);
     let ghost data = I::input(&child)->Some_0; }
     proof! {
-        if I::gnu() {
-            assert(at.len() > 0);
-            assert(obs::source(entered,io.progress().root_words,at) == Some(original_args));
-        }
+        assert(at.len() > 0);
+        assert(obs::source(entered,io.progress().root_words,at) == Some(original_args));
     }
     let result = replay::walk(io, &mut child, child_depth);
     proof! {

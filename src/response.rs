@@ -132,6 +132,11 @@ pub trait Syntax {
     }
 
     /// Whether a word can round-trip through a response file.
+    ///
+    /// Staging checks each final word once in order, including duplicate and
+    /// empty words. The first rejection ends the checks and prevents encoding.
+    /// Otherwise the walker calls [`Self::encode`] once on the entire list
+    /// before attempting storage, even when the list is empty.
     fn can_encode(&self, value: &[u8]) -> bool {
         bounds::nul_free(value)
     }

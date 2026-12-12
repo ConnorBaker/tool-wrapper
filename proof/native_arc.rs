@@ -8,7 +8,7 @@ use vstd::prelude::*;
 verus! {
 
 const MAX_REFCOUNT: usize = include!(concat!(env!("NATIVE_ARC"), "/max.rs"));
-const FIRST: usize = include!(concat!(env!("NATIVE_ARC"), "/strong.rs"));
+pub(super) const FIRST: usize = include!(concat!(env!("NATIVE_ARC"), "/strong.rs"));
 
 enum Order { Relaxed, Release, Acquire }
 use Order::*;
@@ -211,6 +211,21 @@ pub(super) proof fn last_owner<F:OpenFile>(batch:Seq<Arc<F>>,from:int) -> (last:
             occurrences(earlier,tail,slot);
         }
         from
+    }
+}
+
+pub(super) proof fn absent<F:OpenFile>(files:Seq<Arc<F>>,slot:u32)
+    requires !crate::inheritance::captured(files,slot),
+    ensures strong(files,slot)==0,
+{
+    let keep=at::<F>(slot);
+    let found=files.filter(keep);
+    if found.len()>0 {
+        files.lemma_filter_pred(keep,0);
+        assert(found.contains(found[0]));
+        files.lemma_filter_contains_rev(keep,found[0]);
+        let i=choose|i:int| 0<=i<files.len() && files[i]==found[0];
+        assert(files[i].slot()==slot);
     }
 }
 

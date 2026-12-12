@@ -238,6 +238,9 @@ runCommand "native-response-walker-branches" { } ''
   sed -n '7s/rewrite_until(args, syntax, limits, |word, files| {/rewrite_until(args, walker, frame, depth, bytes, actual)/p' rewrite_all > "$out/rewrite_all.rs"
   sed -n '2,7p' limits | sed -e '1c\{' -e 's/Self {/Limits {/' > "$out/limits.rs"
 
+  # OsStr and OsString preserve Unix bytes. Keep the checked absolute call
+  # and its error, with the shared cwd and terminal-coordinate proof.
+  sed -n '2s/Ok(absolute(OsStr::from_bytes(spelling))?/absolute(io,spelling,at_arg)/p' absolute_dispatch > "$out/absolute_dispatch.rs"
   {
     echo '{'
     sed -n '8,15p' load | sed \

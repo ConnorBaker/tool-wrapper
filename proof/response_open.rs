@@ -123,7 +123,7 @@ impl<N: Namespace> RegularInput<N> {
     // Move the actual session actor through this adapter twice, once on
     // entry and once after saving the completed read as a ghost value.
     pub(crate) fn swap_actor(&mut self,io:&mut N)
-        ensures final(self).origin().0 == crate::native_task::HOST, final(self).events().len() == 0,
+        ensures final(self).origin().0 == crate::native_task::HOST, final(self).events().len() == 0, final(self).stream_bound(),
             final(self).origin().1 == *old(io), *final(io) == old(self).actor(),
     {
         core::mem::swap(&mut self.native,io);
@@ -163,6 +163,11 @@ impl<N: Namespace> RegularInput<N> {
             (#[trigger] self.events()[i] matches FileEvent::Open(_,Ok(fd)) ==>
                 0 <= fd <= i32::MAX && !slots.contains_key(fd as u32))
     }
+
+    pub(crate) proof fn no_read(&self)
+        requires self.events().len()==0,
+        ensures self.restored(), self.actor()==self.origin().1,
+    {}
 
     pub(crate) proof fn finish(&self,path:Seq<u8>,before:usize,after:usize,result:Result<Seq<u8>,Os<N>>)
         requires self.recorded(), read_budget::read_result::<Self>(self.events(),path,before,after,result),

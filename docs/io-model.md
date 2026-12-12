@@ -120,6 +120,22 @@ and requires no stable file contents.
 [Source-linked read observations](../proof/response_input.rs)
 [Native trace](../nix/tests/response.py)
 
+A file-relative grammar uses the including file's lexical parent. On
+rooted Unix bytes this is the prefix ending at the penultimate significant
+component, counting the root first. Empty components and dots do not count.
+A parent-directory component counts and stays in the prefix. For example,
+the parent of `/a//./b//c/.` is `/a//./b`. The root alone has no parent.
+
+In this mode the [loader](../src/response/load.rs) leaves a rooted spelling
+intact. For an empty spelling it reports an error before requesting the
+working directory. For any other relative spelling it consumes one fresh
+directory result. A failed result preserves its errno. Success anchors the
+components and preserves a terminal slash. This is a lexical operation.
+[The pinned path proof](../proof/path_coordinates.rs) assumes Unix byte
+conversions and component iterator initialization. Linux determines which
+object the name denotes, including what happens at symlinks. On a resolution
+failure the loader leaves the budget untouched and performs no read.
+
 Each included response file has its own read observation, including repeated
 opens of the same spelling. A successful read consumes the measured bytes
 even if the grammar later rejects the file during decoding or preparation.

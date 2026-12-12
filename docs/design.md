@@ -1162,6 +1162,14 @@ When a file-relative response is relocated, its unchanged nested references
 become absolute. Grammar hooks materialize additional file-local syntax such
 as Clang's `<CFGDIR>`. [Libiberty parser](https://github.com/gcc-mirror/gcc/blob/master/libiberty/argv.c) · [Clang configuration files](https://clang.llvm.org/docs/UsersManual.html#configuration-files)
 
+Grouping sees the complete remaining suffix of this occurrence's input
+and its source path. At the root these are the caller's original arguments
+and no path. In a child they are the prepared words and the load's path.
+Earlier edits never feed back into lookahead. An ordinary group supplies
+its own typed word to the next callback, which sees the state left by the
+preceding call. A visitor has no replacement channel. A rewrite transfers
+its proposed owners only with an accepted replacement.
+
 Each group supplies its original extent, prefix, and either an ordinary
 callback or an include list with its scanner and encoder. The denotation
 of a run gives its ordered effects, emitted values, required owner
@@ -1174,8 +1182,17 @@ these emissions, and the caller retains every staged occurrence it names.
 The same run determines whether any callback selected a change, including
 a replacement equal to the original bytes.
 
-A changed child is staged. An unchanged relative child is rebased during
-replay, and other unchanged fields retain their original bytes. A failed
+A changed child is staged. Its final words determine the possible calls.
+The walker asks `Syntax::can_encode` once per occurrence in order. A first
+refusal ends that prefix, reports `InvalidData` at the child's path and
+skips both encoding and storage. Otherwise it calls `Syntax::encode` once
+on the whole list, even for zero words. Storage uses that reply. On failure
+the staging call preserves earlier owners and reports the storage cause at
+the same path. The enclosing walk releases pending owners on error. These
+rules govern returning callbacks. The adapter owns their side effects.
+
+An unchanged relative child is rebased during replay, and other unchanged
+fields retain their original bytes. A failed
 rebase is consequential only if replay would relocate the containing frame.
 The driver reads each field before advancing to the next, so an error or
 break exposes only the effects reached at that point. The shared driver
