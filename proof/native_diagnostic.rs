@@ -110,10 +110,28 @@ pub(super) open spec fn actor_message<K:Actor>(before:&K,after:&K,text:Seq<u8>,r
     &&& printed(&start,&end,text,reply)
 }
 
-spec fn delivered(trace: Seq<Call>) -> Seq<u8>
+spec fn stream(trace: Seq<Call>, restore: bool) -> Seq<u8>
     decreases trace.len(),
 {
-    if trace.len() == 0 { Seq::empty() } else { delivered(trace.drop_last()) + accepted(trace.last()) }
+    if trace.len() == 0 { Seq::empty() } else {
+        let c = trace.last();
+        stream(trace.drop_last(),restore) + if restore && c.raw == -1 && c.errno == EBADF {
+            c.offered
+        } else { accepted(c) }
+    }
+}
+
+#[verifier::inline]
+spec fn delivered(trace: Seq<Call>) -> Seq<u8> { stream(trace,false) }
+
+spec fn restored<K: Linux>(io:&K) -> Seq<u8> { stream(io.frame().1,true) }
+
+// Reinsert only the unconsumed fragment tails at their actual EBADF cuts.
+spec fn accounted<K: Linux>(a:&K,b:&K,text:Seq<u8>,complete:bool) -> bool {
+    let n = restored(b).len() - restored(a).len();
+    &&& 0 <= n <= text.len()
+    &&& restored(b) == restored(a) + text.take(n)
+    &&& complete ==> n == text.len()
 }
 
 spec fn reply(call: Call) -> Result<usize, Error> {
@@ -217,6 +235,7 @@ proof fn followed<K: Linux>(before: &K, middle: &K, after: &K)
 fn write_all<K: Linux>(io: &mut K, data: &[u8]) -> (r: Result<(), Error>)
     requires returning_ready(old(io)),
     ensures stderr_returned(old(io),final(io)), prefix(old(io),final(io),data@,written(old(io),final(io))),
+        accounted(old(io),final(io),data@,r is Ok || r == Err(Error::Os(EBADF))),
         (r is Ok) <==> written(old(io),final(io)) == data@.len(),
         r is Err ==> final(io).frame().1.len() > old(io).frame().1.len() &&
             match r {
@@ -230,6 +249,7 @@ fn write_all<K: Linux>(io: &mut K, data: &[u8]) -> (r: Result<(), Error>)
     assert(stderr_returned(&start,&start));
     while !buf.is_empty()
         invariant buf.len() <= data.len(), buf@ == data@.skip((data.len()-buf.len()) as int),
+            restored(io) == restored(&start) + data@.take((data.len()-buf.len()) as int),
             prefix(&start,io,data@,(data.len()-buf.len()) as int),
             stderr_returned(&start,io),
         decreases buf.len(), io.interrupts(),
@@ -246,6 +266,13 @@ fn write_all<K: Linux>(io: &mut K, data: &[u8]) -> (r: Result<(), Error>)
             assert(delivered(io.frame().1) =~= delivered(before_write.frame().1) + before.take(used));
             assert(data@.take(at) + before.take(used) =~= data@.take(at + used));
             assert(delivered(io.frame().1) =~= delivered(start.frame().1) + data@.take(at + used));
+            if outcome == Err(Error::Os(EBADF)) {
+                assert(restored(io) =~= restored(&start) + data@);
+                assert(data@.take(data.len() as int) =~= data@);
+                assert(accounted(&start,io,data@,true));
+            } else {
+                assert(restored(io) =~= restored(&start) + data@.take(at + used));
+            }
         }
         include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/advance.rs"));
         proof {
@@ -279,6 +306,7 @@ fn fragment<K: Linux>(io: &mut K, data: &[u8]) -> (r: (Result<(), Error>, Ghost<
     ensures stderr_returned(old(io),final(io)), r.1@ ==> r.0 is Ok,
         write_evidence(final(io).frame().1,old(io).frame().1.len(),r),
         prefix(old(io),final(io),data@,written(old(io),final(io))),
+        accounted(old(io),final(io),data@,r.0 is Ok),
         (r.0 is Ok && !r.1@) <==> written(old(io),final(io)) == data@.len(),
 {
     let r = write_all(io, data);
@@ -387,6 +415,7 @@ fn formatted<K: Linux>(io: &mut K, parts: &[Vec<u8>], at: usize)
     -> (r: (Result<(), Error>, Ghost<bool>))
     requires returning_ready(old(io)), at <= parts.len(),
     ensures stderr_returned(old(io),final(io)),
+        accounted(old(io),final(io),joined(parts@.skip(at as int)),r.0 is Ok),
         write_evidence(final(io).frame().1,old(io).frame().1.len(),r), !r.1@ ==> {
         let text = joined(parts@.skip(at as int));
         &&& prefix(old(io),final(io),text,written(old(io),final(io)))
@@ -411,6 +440,8 @@ fn formatted<K: Linux>(io: &mut K, parts: &[Vec<u8>], at: usize)
     let ghost mid = *io;
     if result.is_err() {
         proof {
+            let m = restored(io).len() - restored(&prior).len();
+            assert(joined(remaining).take(m) =~= piece@.take(m));
             let n = written(&prior,io);
             assert(n <= piece.len());
             assert(joined(remaining).take(n) =~= piece@.take(n));
@@ -421,6 +452,10 @@ fn formatted<K: Linux>(io: &mut K, parts: &[Vec<u8>], at: usize)
     let ghost lost_any = lost@ || next_lost@;
     proof {
         followed(&prior,&mid,io);
+        let m = restored(io).len() - restored(&mid).len();
+        assert(restored(&mid) == restored(&prior) + piece@);
+        assert(joined(remaining).take(piece.len() + m) =~= piece@ + joined(suffix).take(m));
+        assert(restored(io) =~= restored(&prior) + joined(remaining).take(piece.len() + m));
         if lost@ {
             let log = mid.frame().1;
             let i = choose|i:int| prior.frame().1.len() <= i < log.len()
@@ -460,6 +495,7 @@ pub(super) closed spec fn message(spell: Spelling, name: Seq<u8>, program: Optio
 pub(super) closed spec fn printed<K: Linux>(before: &K, after: &K, text: Seq<u8>,
     outcome: (Result<(), Error>, Ghost<bool>)) -> bool
 {
+    &&& accounted(before,after,text,outcome.0 is Ok)
     &&& write_evidence(after.frame().1,before.frame().1.len(),outcome)
     &&& !outcome.1@ ==> {
         &&& prefix(before,after,text,written(before,after))

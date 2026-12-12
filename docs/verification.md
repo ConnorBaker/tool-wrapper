@@ -668,7 +668,10 @@ terminal result uses the same wait word for its status or signal protocol.
 Replacing it with zero fails Verus. The native exit adapter also proves
 the fatal fallback rule for that word. Launch failure retains the original
 error and passes the formatter's fragments to the shared stderr proof.
-A suppressed fragment requires a raw EBADF in that attempt. A terminal
+A suppressed fragment requires a raw EBADF in that attempt. Reinserting
+each failed write's unconsumed buffer at its EBADF reconstructs exactly
+the requested diagnostic on success and a prefix on failure. Returning
+success at the first suppressed error fails this law. A terminal
 writer error requires a matching last errno or zero progress. Rust supplies
 the Display bytes and fragment boundaries. The law assumes a returning
 stderr lock and formatter and the Linux write contract. Changing the

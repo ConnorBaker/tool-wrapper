@@ -1847,7 +1847,12 @@ retains the accepted bytes of each returning write on that description.
 Without a suppressed `EBADF`, accepted bytes form a prefix of the diagnostic
 and success delivers the entire line. Rust may suppress `EBADF` for a
 formatter fragment and continue with the next one, so accepted bytes can
-then omit a lost fragment.
+then omit the unwritten suffix of that fragment. For every such failure,
+insert the remaining formatter buffer at that point in the accepted byte
+stream. The result must be a prefix of the requested diagnostic, and the
+entire diagnostic on reported write success. This law also applies when
+several fragments fail or a later ordinary error ends the attempt. The
+buffer here is the Rust slice before the syscall count limit applies.
 
 The diagnostics leave the caller's `SIGPIPE` policy in place. In the
 ordinary untraced Linux scope, a nonempty pipe write that reaches a
