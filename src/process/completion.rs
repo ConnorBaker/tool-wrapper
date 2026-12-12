@@ -64,10 +64,14 @@ proof_trait! {
 
 proof_trait! {
     pub(crate) trait LaunchDiagnostic {
-        spec { spec fn reports(&self) -> Seq<Self::Error>; }
+        spec {
+            spec fn ready(&self) -> bool;
+            spec fn reported(&self, before:&Self, error:Self::Error) -> bool;
+        }
         type Error;
         fn report(&mut self, error: &Self::Error) -> (_result: ()) {
-            ensures final(self).reports() == old(self).reports().push(*error),
+            requires old(self).ready(),
+            ensures final(self).reported(old(self),*error),
         }
     }
 }
@@ -165,12 +169,12 @@ pub(super) fn propagate<I: ExitIo>(io: &mut I, status: WaitStatus) -> i32 {
 }
 
 verus! {
-    pub(super) open spec fn cli_projection<E,I: ExitIo>(primary: Result<Outcome<E>,E>, initial: &I, exit: &I,
-        before: Seq<E>, after: Seq<E>, result: Result<i32,E>) -> bool {
+    pub(super) open spec fn cli_projection<E,I: ExitIo,D:LaunchDiagnostic<Error=E>>(primary: Result<Outcome<E>,E>, initial: &I, exit: &I,
+        before:&D, after:&D, result: Result<i32,E>) -> bool {
         match primary {
             Err(error) => result == Err(error) && *exit == *initial && after == before,
             Ok(Outcome::LaunchFailed(error)) => result == Ok(LAUNCH_FAILED)
-                && *exit == *initial && after == before.push(error),
+                && *exit == *initial && after.reported(before,error),
             Ok(Outcome::Exited(status)) => result == Ok(returning_code(status))
                 && exit_path(status,initial,exit) && after == before,
         }
@@ -178,8 +182,8 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(io).phase() is Ready,
-    ensures cli_projection(report.result(), old(io), final(io), old(diagnostic).reports(), final(diagnostic).reports(), result),
+    requires old(io).phase() is Ready, old(diagnostic).ready(),
+    ensures cli_projection(report.result(), old(io), final(io), old(diagnostic), final(diagnostic), result),
 ))]
 pub(super) fn cli_status<I: ExitIo, D: LaunchDiagnostic>(
     report: Report<D::Error>,

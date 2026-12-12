@@ -1797,7 +1797,12 @@ The report's CLI projection keeps an original setup or supervision error. A
 restoration error becomes the returned error only if the child returned the
 zero wait word. A reported launch failure attempts one stderr diagnostic with
 the original launch error and returns 127 when the write attempt returns.
-Writer failure can leave a diagnostic prefix. Any other child result uses
+The requested bytes are the launch prefix, the original error's Display
+bytes and a newline. Ordinary writer failure can leave a prefix. A missing
+fragment followed by later text requires a suppressed EBADF on a write in
+this very attempt. An ordinary returning failure requires a last failed
+write or a zero-progress reply. The CLI ignores the write result.
+Any other child result uses
 the exact wait word for the separate exit protocol. This projection is used
 after the caller obtains the complete report and releases its resources.
 

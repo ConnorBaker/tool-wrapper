@@ -646,8 +646,15 @@ a resolved diagnostic label, and altering the successful status byte.
 original setup and supervisor errors, the restoration error after exact zero,
 and the one launch diagnostic with the original failure and byte 127. A
 terminal result uses the same wait word for its status or signal protocol.
-Replacing it with zero fails Verus. The output primitive supplies Rust error
-formatting and the returned stderr write outcome.
+Replacing it with zero fails Verus. The native exit adapter also proves
+the fatal fallback rule for that word. Launch failure retains the original
+error and passes the formatter's fragments to the shared stderr proof.
+A suppressed fragment requires a raw EBADF in that attempt. A terminal
+writer error requires a matching last errno or zero progress. Rust supplies
+the Display bytes and fragment boundaries. The law assumes a returning
+stderr lock and formatter and the Linux write contract. Changing the
+literal prefix or inventing a suppressed fragment fails Verus.
+[Native writes](../proof/native_diagnostic.rs) ·
 [CLI projection](../proof/report_cli.rs) · [Source binding](../nix/report-cli.nix)
 
 The standalone entry derives a single invocation plan before command

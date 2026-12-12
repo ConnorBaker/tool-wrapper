@@ -261,22 +261,35 @@ fn is_ebadf(err: Error) -> (r: bool)
     ensures r == (err == Error::Os(EBADF)),
 { include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/ebadf.rs")) }
 
+// Account for failures only in the writes made by this diagnostic.
+spec fn write_evidence(trace:Seq<Call>, start:nat, outcome:WriteResult) -> bool {
+    let last = trace.last();
+    &&& outcome.1@ ==> exists|i:int| start <= i < trace.len()
+        && (#[trigger] trace[i]).raw == -1 && trace[i].errno == EBADF
+    &&& match outcome.0 {
+        Ok(()) => true,
+        Err(Error::NoProgress) => start < trace.len() && last.raw == 0,
+        Err(Error::Os(e)) => start < trace.len() && last.raw == -1 && last.errno == e
+            && e != EBADF && e != EINTR,
+    }
+}
+
 fn fragment<K: Linux>(io: &mut K, data: &[u8]) -> (r: (Result<(), Error>, Ghost<bool>))
     requires returning_ready(old(io)),
-    ensures stderr_returned(old(io),final(io)), r.1@ ==> r.0 is Ok && final(io).frame().1.last().errno == EBADF,
+    ensures stderr_returned(old(io),final(io)), r.1@ ==> r.0 is Ok,
+        write_evidence(final(io).frame().1,old(io).frame().1.len(),r),
         prefix(old(io),final(io),data@,written(old(io),final(io))),
         (r.0 is Ok && !r.1@) <==> written(old(io),final(io)) == data@.len(),
-        r.0 is Err ==> final(io).frame().1.len() > old(io).frame().1.len() &&
-            match r.0 {
-                Err(Error::NoProgress) => final(io).frame().1.last().raw == 0,
-                Err(Error::Os(e)) => final(io).frame().1.last().raw == -1 &&
-                    final(io).frame().1.last().errno == e && e != EBADF && e != EINTR,
-                _ => false,
-            },
 {
     let r = write_all(io, data);
     let ghost hidden = r == Err(Error::Os(EBADF));
     let shown = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/handle_ebadf.rs"));
+    proof {
+        if hidden {
+            let log = io.frame().1;
+            assert(log[log.len()-1].errno == EBADF);
+        }
+    }
     (shown, Ghost(hidden))
 }
 
@@ -364,7 +377,8 @@ pub(super) trait Formatter {
 fn formatted<K: Linux>(io: &mut K, parts: &[Vec<u8>], at: usize)
     -> (r: (Result<(), Error>, Ghost<bool>))
     requires returning_ready(old(io)), at <= parts.len(),
-    ensures stderr_returned(old(io),final(io)), !r.1@ ==> {
+    ensures stderr_returned(old(io),final(io)),
+        write_evidence(final(io).frame().1,old(io).frame().1.len(),r), !r.1@ ==> {
         let text = joined(parts@.skip(at as int));
         &&& prefix(old(io),final(io),text,written(old(io),final(io)))
         &&& r.0 is Ok ==> written(old(io),final(io)) == text.len()
@@ -398,6 +412,12 @@ fn formatted<K: Linux>(io: &mut K, parts: &[Vec<u8>], at: usize)
     let ghost lost_any = lost@ || next_lost@;
     proof {
         followed(&prior,&mid,io);
+        if lost@ {
+            let log = mid.frame().1;
+            let i = choose|i:int| prior.frame().1.len() <= i < log.len()
+                && (#[trigger] log[i]).raw == -1 && log[i].errno == EBADF;
+            assert(io.frame().1[i] == log[i]);
+        }
         if !lost_any {
             let n = written(&mid,io);
             assert(delivered(mid.frame().1) == delivered(prior.frame().1) + piece@);
@@ -431,7 +451,8 @@ pub(super) closed spec fn message(spell: Spelling, name: Seq<u8>, program: Optio
 pub(super) closed spec fn printed<K: Linux>(before: &K, after: &K, text: Seq<u8>,
     outcome: (Result<(), Error>, Ghost<bool>)) -> bool
 {
-    !outcome.1@ ==> {
+    &&& write_evidence(after.frame().1,before.frame().1.len(),outcome)
+    &&& !outcome.1@ ==> {
         &&& prefix(before,after,text,written(before,after))
         &&& outcome.0 is Ok ==> written(before,after) == text.len()
     }

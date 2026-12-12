@@ -17,7 +17,7 @@ runCommand "linux-report-cli" { } ''
     sed -e '1c\{' -e '$c\}' \
       -e '/^        let _ = writeln!($/d' \
       -e '/^            io::stderr().lock(),$/d' \
-      -e 's/^            "\(.*\){error}"$/        self.writer.stderr(b"\1", error);/' \
+      -e 's/^            "\(.*\){error}"$/        self.stderr(b"\1", error);/' \
       -e '/^        );$/d' > "$out/writer.rs"
   test -s "$out/entry.rs"
   test -s "$out/writer.rs"
