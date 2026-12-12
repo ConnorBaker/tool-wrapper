@@ -5,6 +5,8 @@ by default. The `wrapper` feature adds Linux process, file and response
 operations. The `publish` feature implies `wrapper`. Aliases, report methods and state observations
 are grouped with the entry point that produces them. Test-only Kani exports
 are outside the shipped API. Paths below are repository-relative.
+The [launch and response review](verification-review.md) records gaps between
+local helper proofs and caller-visible results in the grouped entries below.
 
 | Feature and public entry points | Law and checked path | Remaining composition or premise |
 | --- | --- | --- |

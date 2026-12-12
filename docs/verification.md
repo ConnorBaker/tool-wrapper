@@ -84,6 +84,8 @@ and their proofs still have to justify the extracted behavior.
 
 The [public API inventory](./public-coverage.md) maps the exported entry points
 for each feature to their laws, evidence and unresolved production connections.
+See the [adversarial review](verification-review.md) for open obligations on mask
+receipt reuse, fork source identity, launch errors and public callback forwarding.
 
 Use this section to track changes in proof scope. For each boundary, record
 the public behavior, the evidence that checks it, and what remains open.

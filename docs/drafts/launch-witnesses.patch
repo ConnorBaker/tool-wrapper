@@ -1,0 +1,31 @@
+--- a/proof/native_parent.rs
++++ b/proof/native_parent.rs
+@@ -1148,0 +1149,9 @@
++#[cfg(pinned_response)]
++fn repeat_rejection<K: ForkTimeline>(k:&K, prior:K::Child, start:Ghost<K>)
++    requires crate::native_commit::retains(&start@,k),
++        parent_mask_receipts(&start@,k).len() > 0,
++    ensures parent_mask_receipts(&start@,k).last().entry == parent_mask_receipts(&start@,k).last().returned,
++{
++    let n = k.rejected(prior,start);
++    k.rejected(n,start);
++}
+--- a/proof/native_pipes.rs
++++ b/proof/native_pipes.rs
+@@ -2595,0 +2596,16 @@
++verus! {
++proof fn two_writers(command:&Command)
++    requires command.stdout is Some, command.stdout->Some_0 is Null,
++        command.stdin is None, command.stderr is None,
++    ensures exists|a:ChildPipes,b:ChildPipes,ours:StdioPipes|
++        #[trigger] prepared_fork(command,ours,a) && #[trigger] prepared_fork(command,ours,b)
++        && a.sources()[1] == Some(7i32) && b.sources()[1] == Some(8i32),
++{
++    let ours = StdioPipes { stdin:None, stdout:None, stderr:None };
++    let a = ChildPipes { stdin:ChildStdio::Inherit, stdout:ChildStdio::Owned(FileDesc{slot:7,object:Ghost(7int),description:Ghost(7int),writer:true}),stderr:ChildStdio::Inherit };
++    let b = ChildPipes { stdin:ChildStdio::Inherit, stdout:ChildStdio::Owned(FileDesc{slot:8,object:Ghost(8int),description:Ghost(8int),writer:true}),stderr:ChildStdio::Inherit };
++    assert(prepared_fork(command,ours,a));
++    assert(prepared_fork(command,ours,b));
++    assert(a.sources()[1] == Some(7i32) && b.sources()[1] == Some(8i32));
++}
++}
