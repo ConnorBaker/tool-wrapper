@@ -67,11 +67,6 @@ cargo test --locked --lib
 cargo test --locked --all-features --all-targets
 ```
 
-The proof checks exercise production Rust and run on both Linux systems
-supported by the flake. The inventory covers the shipped pass-through binary,
-supervised commands, response files, descriptor ownership and file edits.
-It links each guarantee to its proof or native fixture and names the remaining
-runtime and vendor assumptions.
-[Work status and next steps](./docs/verification.md#work-status-and-next-steps)
-[Process lifecycle coverage](./docs/verification.md#process-lifecycle)
-[Proof scope and commands](./docs/verification.md)
+Find an entry point in the [public API index](docs/public-coverage.md).
+The [verification guide](docs/verification.md) explains how to run the
+proofs and which guarantees depend on [Linux and caller behavior](docs/io-model.md).
