@@ -804,7 +804,13 @@ fn send_error<K: Linux>(io: &mut K, output: i32, raw: Option<i32>) -> (end: Chil
     pinned!("send")
 }
 
-enum HookDisposition { Continue, Terminal(ChildEnd) }
+type Failure = (ChildEnd,Ghost<Option<i32>>);
+enum HookDisposition { Continue, Terminal(Failure) }
+
+// Record the operation's result independently of the wire representation.
+macro_rules! failed {
+    ($errno:expr, $send:expr) => { ($send, verus_exec_expr!(Ghost(Some($errno)))) };
+}
 
 fn supervisor_terminal<
     K: Linux,
@@ -828,31 +834,31 @@ fn supervisor_terminal<
             Some(Ok(crate::launch::ChildStep::Exec)) => decision is Continue
                 && final(io).trace() == old(io).trace(),
             Some(Ok(crate::launch::ChildStep::Exit(code))) =>
-                decision == HookDisposition::Terminal(ChildEnd::Exit(code))
+                decision == HookDisposition::Terminal((ChildEnd::Exit(code),Ghost(None)))
                 && final(io).trace() == old(io).trace(),
             Some(Err(errno)) => final(io).trace().drop_last() == old(io).trace()
                 && final(io).trace().len() == old(io).trace().len() + 1
                 && (final(io).trace().last() matches Event::Send(fd, bytes, reply)
                     && fd == output && packet(bytes,errno)
-                    && decision == HookDisposition::Terminal(
-                        if reply == Ok(8usize) { ChildEnd::Exit(1) } else { ChildEnd::Abort })),
+                    && decision == HookDisposition::Terminal((
+                        if reply == Ok(8usize) { ChildEnd::Exit(1) } else { ChildEnd::Abort },Ghost(Some(errno))))),
             None => false,
         },
 {
     match crate::pre_exec::retained_callback(fork,command,setup,death,signals) {
-        Err(errno) => HookDisposition::Terminal(send_error(io,output,Some(errno))),
-        Ok(crate::launch::ChildStep::Exit(code)) => HookDisposition::Terminal(ChildEnd::Exit(code)),
+        Err(errno) => HookDisposition::Terminal(failed!(errno,send_error(io,output,Some(errno)))),
+        Ok(crate::launch::ChildStep::Exit(code)) => HookDisposition::Terminal((ChildEnd::Exit(code),Ghost(None))),
         Ok(crate::launch::ChildStep::Exec) => HookDisposition::Continue,
     }
 }
 
 spec fn terminal_writer(trace: Seq<Event>, before: Seq<Event>, output: i32,
-    end: Option<ChildEnd>, step: Option<Result<crate::launch::ChildStep,i32>>) -> bool {
+    end: Option<Failure>, step: Option<Result<crate::launch::ChildStep,i32>>) -> bool {
     if trace == before {
         match end {
             None => step == Some(Ok(crate::launch::ChildStep::Exec)),
-            Some(ChildEnd::Exit(code)) => step == Some(Ok(crate::launch::ChildStep::Exit(code))),
-            Some(ChildEnd::Abort) => false,
+            Some((ChildEnd::Exit(code),cause)) => cause@ is None && step == Some(Ok(crate::launch::ChildStep::Exit(code))),
+            Some((ChildEnd::Abort,_)) => false,
         }
     } else {
         &&& trace.drop_last() == before
@@ -860,12 +866,13 @@ spec fn terminal_writer(trace: Seq<Event>, before: Seq<Event>, output: i32,
         &&& trace.last() matches Event::Send(fd,bytes,reply)
             && fd == output
             && (step matches Some(Err(errno)) ==> packet(bytes,errno))
-            && end == Some(if reply == Ok(8usize) { ChildEnd::Exit(1) } else { ChildEnd::Abort })
+            && (end matches Some((stop,cause)) && cause@ is Some && packet(bytes,cause@->Some_0)
+                && stop == if reply == Ok(8usize) { ChildEnd::Exit(1) } else { ChildEnd::Abort })
     }
 }
 
 #[cfg(pinned_response)]
-type ChildTransfer<C> = Result<Ghost<(C,native_pipes::Command,Seq<supervised_command::Effect>)>,ChildEnd>;
+type ChildTransfer<C> = Result<Ghost<(C,native_pipes::Command,Seq<supervised_command::Effect>)>,Failure>;
 
 // Split the pinned Rust closure loop at its registered last slot. The
 // invocation receipt ties its group, all preceding slots, and the supervisor
@@ -1129,7 +1136,8 @@ proof fn ordinary_receive(message: Option<Seq<u8>>, closed: bool,
 spec fn resolved(start: Seq<Event>, trace: Seq<Event>,
     pid: i32, r: Result<usize,i32>, bytes: Seq<u8>, outcome: Outcome) -> bool
 {
-    if needs_wait(r,bytes) {
+    &&& bytes.len() == 8
+    &&& if needs_wait(r,bytes) {
         exists|w: Result<i32,i32>| #[trigger] reaped(trace,start,pid,w)
             && outcome == observed(r,bytes,pid,Some(w))
     } else {
@@ -1151,8 +1159,16 @@ spec fn report(start: Seq<Event>, trace: Seq<Event>,
 
 proof fn prove_report_prefix(start: Seq<Event>, trace: Seq<Event>,
     input: i32,output: i32,pid: i32,result: Outcome)
+    -> (cuts:(Seq<Event>,Seq<Event>,Result<usize,i32>,Seq<u8>))
     requires report(start,trace,input,output,pid,result),
     ensures start.is_prefix_of(trace),
+        ({
+            let (read,settled,reply,body) = cuts;
+            resolved(read,settled,pid,reply,body,result) &&
+            start.len() < read.len() && read.is_prefix_of(trace) && reply != Err(EINTR)
+            && read.last() == Event::Receive(input,0,reply,payload(reply,body))
+            && (if result is Panic { trace == settled } else { trace == settled.push(Event::Close(input)) })
+        }),
 {
     let (read,settled,reply,body) = choose|read: Seq<Event>, settled: Seq<Event>,
         reply: Result<usize,i32>, body: Seq<u8>|
@@ -1181,6 +1197,8 @@ proof fn prove_report_prefix(start: Seq<Event>, trace: Seq<Event>,
     }
     assert(start.is_prefix_of(settled));
     assert(settled.is_prefix_of(trace));
+    assert(read.is_prefix_of(trace));
+    (read,settled,reply,body)
 }
 
 fn parent_close<K: Linux>(io: &mut K, output: i32)
@@ -1298,7 +1316,7 @@ pub(super) closed spec fn launch_trace(start: Seq<Event>, trace: Seq<Event>, sid
                     && origin.3 == environment
                     && trace == guarded.push(Event::Fork(Ok(0),Some(origin),None)).push(Event::AlwaysAbort)
                         .push(Event::ForgetLock(environment)).push(Event::Close(input)),
-                Event::Fork(Ok(pid),Some(origin),Some(mask)) => pid > 0 && origin.3 == environment
+                Event::Fork(Ok(pid),Some(origin),Some(mask)) => pid > 0 && origin.0.1 == pid && origin.3 == environment
                     && reports_fork(mask,Ok(pid))
                     && (side matches LaunchSide::Parent(reply)
                         && report(guarded.push(Event::Fork(Ok(pid),Some(origin),Some(mask))).push(Event::Unlock(environment)),
@@ -1338,6 +1356,47 @@ pub(super) open spec fn channel_endpoints(start: Seq<Event>, trace: Seq<Event>) 
     if trace.len() > start.len() {
         match trace[start.len() as int] { Event::SocketPair(_,_,_,Ok(pair)) => Some(pair), _ => None }
     } else { None }
+}
+
+// Pair the two production projections by fork identity and private endpoints.
+// Linux supplies the record on the first non-interrupted receive. No premise
+// selects a wait result, a decoded errno, or a parent outcome.
+proof fn paired_failure(start:Seq<Event>, cut:Seq<Event>, child:Seq<Event>, parent:Seq<Event>,
+    origin:ForkOrigin, input:i32, output:i32, stop:ChildEnd, errno:i32,
+    step:Option<Result<crate::launch::ChildStep,i32>>, record:Seq<u8>, result:Outcome)
+    requires
+        launch_trace(start,cut,LaunchSide::Child { output }),
+        launch_trace(start,parent,LaunchSide::Parent(result)),
+        channel_origin(start,cut) == Some(origin), channel_origin(start,parent) == Some(origin),
+        channel_endpoints(start,cut) == Some((input,output)),
+        channel_endpoints(start,parent) == Some((input,output)),
+        terminal_writer(child,cut,output,Some((stop,Ghost(Some(errno)))),step),
+        child.len() > cut.len(), child.last() == Event::Send(output,record,Ok(8)),
+        forall|i:int| start.len() <= i < parent.len() ==> match #[trigger] parent[i] {
+            Event::Receive(fd,_,reply,data) if fd == input && reply != Err(EINTR) =>
+                reply == Ok(record.len() as usize) && data == Some(record),
+            _ => true,
+        },
+    ensures
+        stop == ChildEnd::Exit(1),
+        match result {
+            Outcome::Error(e) => e == errno && (parent.drop_last().last() matches
+                Event::Wait(pid,0,Ok(reaped_pid),Some(_)) && pid == origin.0.1 && reaped_pid == pid),
+            Outcome::Panic(Fault::Wait(e)) => parent.last() == Event::Wait(origin.0.1,0,Err(e),None),
+            _ => false,
+        },
+{
+    let k = start.len() as int;
+    let unlocked = start.push(parent[k]).push(parent[k+1]).push(parent[k+2]).push(Event::Unlock(origin.3));
+    let pid = origin.0.1;
+    assert(packet(record,errno));
+    assert(report(unlocked,parent,input,output,pid,result));
+    let (read,settled,reply,body) = prove_report_prefix(unlocked,parent,input,output,pid,result);
+    assert(parent[read.len()-1] == read.last());
+    assert(from_peer(Some(record),false,reply,body));
+    ordinary_receive(Some(record),false,Some(errno),reply,body);
+    let w = choose|w:Result<i32,i32>| #[trigger] reaped(settled,read,pid,w) &&
+        result == observed(reply,body,pid,Some(w));
 }
 
 pub(super) open spec fn fork_cut<I:Observations>(before:&I, after:&I) -> int {

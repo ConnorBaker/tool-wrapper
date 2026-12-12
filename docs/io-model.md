@@ -2220,9 +2220,14 @@ parent death. [Linux seccomp filter replies](https://man7.org/linux/man-pages/ma
 
 The pinned Rust registration appends the closure with its owned setup and
 selects the fork path. An earlier successful callback permits the next
-callback. When this hook returns an OS error, Rust's eight-byte packet carries
-the exact errno, and its parent waits for the failed child before returning
-a launch error. A hook that calls `_exit(127)` closes the child's channel
+callback. A returning OS failure during setup, SIGPIPE reset, any hook
+or exec selects the failing operation's errno. The private eight-byte
+packet must carry that errno even when the send fails. If this fork's
+parent successfully receives the sent record intact, it waits for that
+same child. A successful reap reports the selected errno as a launch
+error. A wait failure takes the runtime panic path. Receipt of EOF
+alone does not establish that exec succeeded. A hook that calls
+`_exit(127)` closes the child's channel
 endpoint without sending an error packet. The parent receives EOF and the
 wrapper can reap a child status of 127. The refinement assumes fork preserves
 the closure captures, the native signal and parent-death calls satisfy their

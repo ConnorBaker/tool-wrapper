@@ -35,10 +35,10 @@ test "$(sed -n '104p;105p;120p;121p' "$reader")" = '            let Err(err) = u
 {
     echo '{'
     sed -n \
-      -e '290,352c\    let inputs = child_setup::Inputs { command: &command, config };\n    let prepared = child_setup::prepare(inputs,&mut directory,ids,group);\n    observe_slot!();\n    if let Err(errno) = prepared {\n        return Err(send_error(io,output,Some(errno)));\n    }' \
-      -e '354,386c\    directory.observe_restore_frame();\n    if let Err(errno) = native_invocation::default_pipe(&mut directory) {\n        return Err(send_error(io,output,Some(errno)));\n    }\n    directory.observe_restore_frame();' \
-      -e '388,390c\    let (early, command, mut directory, hook_log) = native_parent::run_ordered_hooks(command,directory,verus_exec_expr!(Ghost(output as u32)));\n    if let Err(errno) = early {\n        return Err(send_error(io,output,Some(errno)));\n    }\n    match supervisor_terminal(io,output,fork,&command,setup,death,signals) {\n        HookDisposition::Terminal(end) => return Err(end),\n        HookDisposition::Continue => {}\n    }' \
-      -e '397,414c\    let program = command.line.get_program_cstr();\n    let argv = command.line.read_argv();\n    match supervised_command::child_exec(&mut directory,program,&argv,env) {\n        Ok(()) => observe_transfer!(directory,command,argv,hook_log,early),\n        Err(errno) => Err(send_error(io,output,Some(errno))),\n    }' \
+      -e '290,352c\    let inputs = child_setup::Inputs { command: &command, config };\n    let prepared = child_setup::prepare(inputs,&mut directory,ids,group);\n    observe_slot!();\n    if let Err(errno) = prepared {\n        return Err(failed!(errno,send_error(io,output,Some(errno))));\n    }' \
+      -e '354,386c\    directory.observe_restore_frame();\n    if let Err(errno) = native_invocation::default_pipe(&mut directory) {\n        return Err(failed!(errno,send_error(io,output,Some(errno))));\n    }\n    directory.observe_restore_frame();' \
+      -e '388,390c\    let (early, command, mut directory, hook_log) = native_parent::run_ordered_hooks(command,directory,verus_exec_expr!(Ghost(output as u32)));\n    if let Err(errno) = early {\n        return Err(failed!(errno,send_error(io,output,Some(errno))));\n    }\n    match supervisor_terminal(io,output,fork,&command,setup,death,signals) {\n        HookDisposition::Terminal(end) => return Err(end),\n        HookDisposition::Continue => {}\n    }' \
+      -e '397,414c\    let program = command.line.get_program_cstr();\n    let argv = command.line.read_argv();\n    match supervised_command::child_exec(&mut directory,program,&argv,env) {\n        Ok(()) => observe_transfer!(directory,command,argv,hook_log,early),\n        Err(errno) => Err(failed!(errno,send_error(io,output,Some(errno)))),\n    }' \
       "$reader"
     echo '}'
 } > "$out/supervised-fork-command.rs"

@@ -1560,9 +1560,17 @@ projection. Each failure returns before signal initialization, the hooks
 and exec. The standard-descriptor moves preserve all higher descriptors,
 including the private close-on-exec error socket. The pinned default
 SIGPIPE reset, returning hooks and exec tail compose with that prefix.
-A returning failure supplies the one error packet and the native exit or
-abort decision. Exec replacement sends no packet and closes the private
-writer. The process-group failure mutant bypasses its native error and
+A returning OS failure retains the failing operation's errno separately
+from the attempted packet and the native exit or abort decision. In
+`launch_channel::paired_failure` the two production traces have the same
+fork origin and endpoint pair. Given one successful send and intact
+receipt after any interrupts, the theorem derives the consuming wait for
+the newborn PID and the exact parent error or wait panic. It assumes
+neither a decoded errno nor a successful reap. Substituting the missing
+errno fallback for an earlier hook error fails the writer contract.
+Caller callbacks here supply the OS errno projection. The packet encoder
+separately maps an absent raw errno to EINVAL. Exec replacement sends
+no packet and closes only a marked private writer. The process-group failure mutant bypasses its native error and
 violates the prefix law. [Pinned prefix](../nix/child-setup.sh) ·
 [Composition](../proof/child_setup.rs) · [Private error writer](../proof/launch_channel.rs)
 
