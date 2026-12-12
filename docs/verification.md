@@ -1765,10 +1765,18 @@ derive from that sequence. The source-linked supervisor retains those
 events across forwarding, wait, and cleanup, including a consuming wait
 after a CONT delivery. Verus rejects a 16-byte GNU kernel set, returning
 the interrupted musl attempt, and treating GNU `SI_TKILL` as `SI_KERNEL`.
-The native exit source refinement checks the
-selected signal and call order and rejects an ignored disposition in
-place of the default. [Native delivery and exit proof](../proof/native_delivery.rs)
-· [Pinned libc sources](../nix/native-delivery.nix)
+The native exit refinement checks the selected signal and call order and
+rejects an ignored disposition in place of the default. The production
+reset crosses the same raw action boundary as setup, with the libc's
+exact handler mask and restart flag. Its event retains the old-action
+request, raw word and pending sample. A blocked occurrence that survives
+installation remains available across a continuously blocked interval
+with exclusive receipt. For `SIGABRT` the returning restoration settles
+the selected occurrence using the saved mask. The GNU `siginterrupt`
+state read, abort lock, internal mask operations and kernel delivery
+remain environmental contracts.
+[Native exit proof](../proof/native_exit_signal.rs) ·
+[Pinned libc sources](../nix/native-delivery.nix)
 
 This receipt proof assumes appropriately initialized Linux siginfo,
 ordinary return through the libc cancellation point without cancellation

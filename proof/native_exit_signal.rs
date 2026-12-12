@@ -4,11 +4,12 @@ use crate::child::{Termination, WaitStatus};
 use crate::completion::{self, ExitIo, ExitPhase};
 use crate::native_delivery::{self as abi, Libc, Mask};
 use crate::native_stop;
-use crate::raw_sigaction::{default_ignores, immutable};
-use crate::wake::{self, Observation as NativeEvent};
+use crate::raw_sigaction::{self, Action, Restorer, default_ignores, immutable};
+use crate::wake::{self, Observation as NativeEvent, PendingSample};
 use vstd::prelude::*;
 
 include!(concat!(env!("NATIVE_DELIVERY"), "/mask-operations.rs"));
+include!(concat!(env!("NATIVE_DELIVERY"), "/aarch64-restart.rs"));
 
 pub(super) const APP_MASK: u64 = include!(concat!(env!("NATIVE_DELIVERY"), "/musl-app-mask.rs"));
 
@@ -44,11 +45,6 @@ pub(super) open spec fn settled(state: State, n: i32, job_control: bool) -> (Sta
     else { (State { pending: false, ..state },action(state,n,job_control)) }
 }
 
-pub(super) open spec fn reset_state(state: State, n: i32, succeeded: bool) -> State {
-    if succeeded { State { disposition: 0, pending: state.pending && !default_ignores(n), ..state } }
-    else { state }
-}
-
 pub(super) open spec fn remove(set: ISet<i32>, one: ISet<i32>) -> ISet<i32> { set.difference(one) }
 pub(super) open spec fn blockable(set: ISet<i32>) -> ISet<i32> { set.remove(9).remove(19) }
 
@@ -58,6 +54,7 @@ pub(super) open spec fn blockable(set: ISet<i32>) -> ISet<i32> { set.remove(9).r
 pub(super) trait StateView: native_stop::Kernel {
     spec fn job_control(&self) -> bool;
     spec fn resumed(&self) -> bool;
+    spec fn siginterrupt(&self, number: i32) -> bool;
 }
 
 pub(super) trait Selected {
@@ -89,11 +86,21 @@ pub(super) trait Kernel: StateView {
     fn gettid(&self) -> (r: i32) ensures r as i64 == self.tid();
     fn thread_tid(&self) -> (r: i32) ensures r as i64 == self.tid();
 
-    fn exit_sigaction(&mut self, number: i32, handler: usize, with_old: bool) -> (r: bool)
-        requires handler == 0, with_old, abi::admitted(old(self).libc(),number),
-        ensures fixed(old(self),final(self)), final(self).chronology() == old(self).chronology(),
-            r ==> !immutable(number),
-            final(self).state(number) == reset_state(old(self).state(number),number,r);
+    fn interrupted(&self, number: i32) -> (r: bool)
+        requires self.libc() is Gnu, abi::admitted(self.libc(),number),
+        ensures r == self.siginterrupt(number);
+
+    // The raw disposition syscall does not move its caller between processes,
+    // threads, or job-control contexts. While the selected signal stays blocked
+    // and the caller owns its receipt, no other consumer drains the sample.
+    proof fn action_cut(&self, before: &Self, number: i32, sample: PendingSample, word: i64)
+        requires self.owner() == before.owner(), self.blocked() == before.blocked(),
+            self.chronology() == before.chronology().push(self.chronology().last()),
+            self.chronology().last() matches NativeEvent::Action(call,raw,at)
+                && call.signal == number && call.input.handler == 0 && raw == word && at == sample,
+        ensures fixed(before,self),
+            self.blocked().members().contains(number) && sampled_pending(number,sample,word == 0)
+                ==> self.pending().contains(number);
 
     fn abort_lock(&mut self) ensures unchanged(old(self),final(self),SIGABRT);
     fn abort_unlock(&mut self) ensures unchanged(old(self),final(self),SIGABRT);
@@ -172,27 +179,131 @@ pub(super) open spec fn returning_unblock<K: StateView>(before: &K, after: &K, n
     changes_mask(before,after,n,blocked.remove(n)) || changes_mask(before,after,n,blocked)
 }
 
-pub(super) open spec fn reset_effect<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
-    let state = before.state(n);
-    let updated = reset_state(state,n,succeeded);
-    &&& fixed(before,after)
-    &&& (succeeded ==> abi::admitted(before.libc(),n) && !immutable(n))
-    &&& if n == SIGABRT {
-        let (value,event) = settled(updated,n,before.job_control());
-        after.state(n) == value && after.chronology() == before.chronology().push(NativeEvent::ExitDelivery(event))
-            && can_return(event,after.resumed())
-    } else {
-        after.state(n) == updated && before.chronology() == after.chronology()
+pub(super) open spec fn sampled_pending(n: i32, at: PendingSample, succeeded: bool) -> bool {
+    if succeeded { raw_sigaction::purged(n,0,at.signals).contains(n) } else { at.signals.contains(n) }
+}
+
+pub(super) open spec fn default_request(libc: Libc, n: i32, interrupted: bool) -> Action {
+    Action { sa_sigaction: 0, sa_restorer: Restorer::Absent,
+        sa_flags: if libc is Gnu && interrupted { 0 } else { 0x10000000 },
+        sa_mask: Mask { word: if libc is Gnu { 1u64 << ((n - 1) as u32) } else { 0 } },
     }
 }
 
-fn protected_sigaction<K: Kernel>(io: &mut K, number: i32, selected: usize, with_old: bool) -> (r: bool)
-    requires abi::admitted(old(io).libc(),number), selected == 0, with_old,
-    ensures reset_effect(old(io),final(io),number,r),
-{ include!(concat!(env!("NATIVE_DELIVERY"), "/protected-sigaction.rs")) }
+pub(super) open spec fn reset_event<K: StateView>(before: &K, n: i32, input: Action, succeeded: bool, event: NativeEvent) -> bool {
+    &&& event matches NativeEvent::Action(call,word,_)
+    &&& call == raw_sigaction::action_call(before.target(),n,input,true)
+    &&& -4095 <= word <= 0
+    &&& succeeded == (word == 0)
+    &&& immutable(n) ==> word == -22
+}
 
-fn musl_sigaction<K: Kernel>(io: &mut K, number: i32, selected: usize, with_old: bool) -> (r: bool)
-    requires old(io).libc() is Musl, 1 <= number < 127, selected == 0, with_old,
+pub(super) open spec fn reset_disposition(before: State, succeeded: bool) -> usize {
+    if succeeded { 0 } else { before.disposition }
+}
+
+pub(super) open spec fn abort_settled<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool,
+    native: NativeEvent, pending: bool) -> bool
+{
+    let prior = before.state(n);
+    let updated = State { disposition: reset_disposition(prior,succeeded), pending, ..prior };
+    let (value,event) = settled(updated,n,before.job_control());
+    &&& sampled_pending(n,native->Action_2,succeeded) ==> pending
+    &&& after.state(n) == value
+    &&& after.chronology() == before.chronology().push(native).push(NativeEvent::ExitDelivery(event))
+    &&& can_return(event,after.resumed())
+}
+
+pub(super) open spec fn reset_effect<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
+    &&& fixed(before,after)
+    &&& if !abi::admitted(before.libc(),n) {
+        !succeeded && unchanged(before,after,n)
+    } else {
+        let native = after.chronology()[before.chronology().len() as int];
+        &&& reset_event(before,n,default_request(before.libc(),n,before.siginterrupt(n)),succeeded,native)
+        &&& if n == SIGABRT {
+            exists|queued: bool| #[trigger] abort_settled(before,after,n,succeeded,native,queued)
+        } else {
+            let state = before.state(n);
+            &&& after.chronology() == before.chronology().push(native)
+            &&& after.state(n).blocked == state.blocked
+            &&& after.state(n).disposition == reset_disposition(state,succeeded)
+            &&& state.blocked.contains(n) && sampled_pending(n,native->Action_2,succeeded)
+                ==> after.state(n).pending
+        }
+    }
+}
+
+fn empty_action() -> (r: Action)
+    ensures r == (Action { sa_sigaction: 0, sa_flags: 0, sa_restorer: Restorer::Absent, sa_mask: Mask { word: 0 } }),
+{
+    Action { sa_sigaction: 0, sa_flags: 0, sa_restorer: Restorer::Absent, sa_mask: Mask { word: 0 } }
+}
+
+fn add_to_empty(mask: &mut Mask, number: i32)
+    requires old(mask).word == 0, abi::admitted(Libc::Gnu,number),
+    ensures final(mask).word == (1u64 << ((number - 1) as u32)),
+{
+    abi::sigaddset(Libc::Gnu,mask,number);
+    let ghost bit = (number - 1) as u32;
+    assert((0u64 | (1u64 << bit)) == (1u64 << bit)) by(bit_vector);
+}
+
+pub(super) open spec fn installed_default<K: StateView>(before: &K, after: &K, n: i32, input: Action, succeeded: bool) -> bool {
+    let event = after.chronology().last();
+    &&& fixed(before,after)
+    &&& after.blocked() == before.blocked()
+    &&& after.chronology() == before.chronology().push(event)
+    &&& reset_event(before,n,input,succeeded,event)
+    &&& after.state(n).disposition == reset_disposition(before.state(n),succeeded)
+    &&& after.state(n).blocked.contains(n) && sampled_pending(n,event->Action_2,succeeded) ==> after.state(n).pending
+}
+
+fn install_default<K: Kernel>(io: &mut K, number: i32, input: Action) -> (r: bool)
+    requires raw_sigaction::admitted(number), input.sa_sigaction == 0,
+    ensures installed_default(old(io),final(io),number,input,r),
+{
+    let ghost before = *io;
+    let target = io.linux_target();
+    let (result, Ghost(at)) = raw_sigaction::change_action(io,target,number,input,Some(empty_action()));
+    proof {
+        let word = io.chronology().last()->Action_1;
+        io.action_cut(&before,number,at,word);
+    }
+    result.is_ok()
+}
+
+proof fn finish_reset<K: StateView>(start: &K, pre_action: &K, post_action: &K, end: &K, n: i32, succeeded: bool, input: Action)
+    requires abi::admitted(start.libc(),n), input == default_request(start.libc(),n,start.siginterrupt(n)),
+        installed_default(pre_action,post_action,n,input,succeeded),
+        fixed(start,pre_action), fixed(post_action,end), start.chronology() == pre_action.chronology(),
+        start.state(n).disposition == pre_action.state(n).disposition,
+        if n == SIGABRT {
+            pre_action.state(n).blocked.contains(n) && changes_mask(post_action,end,n,start.state(n).blocked)
+        } else { start == pre_action && post_action == end },
+    ensures reset_effect(start,end,n,succeeded),
+{
+    let native = post_action.chronology().last();
+    assert(native == end.chronology()[start.chronology().len() as int]);
+    if n == SIGABRT {
+        assert(abort_settled(start,end,n,succeeded,native,post_action.state(n).pending));
+    }
+}
+
+fn protected_sigaction<K: Kernel>(io: &mut K, number: i32, input: Action) -> (r: bool)
+    requires abi::admitted(old(io).libc(),number),
+        input == default_request(old(io).libc(),number,old(io).siginterrupt(number)),
+    ensures reset_effect(old(io),final(io),number,r),
+{
+    let ghost start = *io;
+    assert((u64::MAX & (1u64 << 5u32)) != 0) by(bit_vector);
+    assert((Mask { word: u64::MAX }).members().contains(SIGABRT));
+    include!(concat!(env!("NATIVE_DELIVERY"), "/protected-sigaction.rs"))
+}
+
+fn musl_sigaction<K: Kernel>(io: &mut K, number: i32, input: Action) -> (r: bool)
+    requires old(io).libc() is Musl, 1 <= number < 127,
+        input == default_request(Libc::Musl,number,false),
     ensures reset_effect(old(io),final(io),number,r),
 { include!(concat!(env!("NATIVE_DELIVERY"), "/musl-sigaction.rs")) }
 

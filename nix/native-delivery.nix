@@ -151,11 +151,14 @@ runCommand "linux-native-delivery" { } ''
   block() { echo 'verus_exec_expr!({'; cat; echo '})'; }
   grep -Fxq 'weak_alias (__bsd_signal, signal)' sysdeps/posix/signal.c
   grep -Fq 'kact.k_sa_handler = act->sa_handler;' sysdeps/unix/sysv/linux/libc_sigaction.c
-  sed -n '34,35p;41p;45p' sysdeps/posix/signal.c | sed \
+  sed -n '34,35p;41,45p' sysdeps/posix/signal.c | sed \
     -e 's/if (handler == SIG_ERR || sig < 1 || sig >= NSIG/if handler == usize::MAX || number < 1 || number >= 65/' \
     -e 's/|| is_internal_signal (sig))/|| matches!(number, 32 | 33) { return false; }/' \
-    -e 's/act.sa_handler = handler;/let selected = handler;/' \
-    -e 's/if (__sigaction (sig, \&act, \&oact) < 0)/protected_sigaction(io, number, selected, true)/' | block > "$out/gnu-reset.rs"
+    -e 's/act.sa_handler = handler;/let mut act = empty_action(); act.sa_sigaction = handler;/' \
+    -e 's/__sigemptyset (\&act.sa_mask)/abi::sigemptyset(Libc::Gnu, \&mut act.sa_mask)/' \
+    -e 's/__sigaddset (\&act.sa_mask, sig);/add_to_empty(\&mut act.sa_mask, number);/' \
+    -e 's/__sigismember (\&_sigintr, sig) ? 0 : SA_RESTART/if io.interrupted(number) { 0 } else { SA_RESTART }/' \
+    -e 's/if (__sigaction (sig, \&act, \&oact) < 0)/protected_sigaction(io, number, act)/' | block > "$out/gnu-reset.rs"
   grep -Fq 'if (sig <= 0 || sig >= NSIG || is_internal_signal (sig))' signal/sigaction.c
   grep -Fq 'INTERNAL_SYSCALL_CALL (rt_sigprocmask, SIG_BLOCK, &sigall_set, oset,' sysdeps/unix/sysv/linux/internal-signals.h
   grep -Fq 'INTERNAL_SYSCALL_CALL (rt_sigprocmask, SIG_SETMASK, set, NULL,' sysdeps/unix/sysv/linux/internal-signals.h
@@ -166,9 +169,10 @@ runCommand "linux-native-delivery" { } ''
       -e 's/__block_all_sigs(\&set);/set = io.block_signals(SIG_BLOCK, u64::MAX, Ghost(number));/' \
       -e 's/UNLOCK(__abort_lock);/io.abort_unlock();/' \
       -e 's/LOCK(__abort_lock);/io.abort_lock();/' \
-      -e 's/int r = __libc_sigaction *(sig, \(act, oact\|sa, old\));/let r = io.exit_sigaction(number, selected, with_old);/' \
+      -e 's/int r = __libc_sigaction *(sig, \(act, oact\|sa, old\));/let ghost pre_action = *io; let r = install_default(io, number, input); let ghost post_action = *io;/' \
       -e 's/__restore_sigs(\&set);/io.restore_mask(SIG_SETMASK, set, Ghost(number));/' \
-      -e 's/return r;/r/' -e '/^$/d' | block
+      -e 's/return r;/proof { finish_reset(\&start, \&pre_action, \&post_action, io, number, r, input); } r/' \
+      -e '/^$/d' | block
   }
   sed -n '36,44p' signal/sigaction.c | sed \
     -e 's/if (sig == SIGABRT)$/if (sig == SIGABRT) {/' \
@@ -249,11 +253,11 @@ runCommand "linux-native-delivery" { } ''
     grep -Fq 'ksa.handler = sa->sa_handler;' src/signal/sigaction.c
     grep -Fq 'if ((uintptr_t)sa->sa_handler > 1UL)' src/signal/sigaction.c
     sed -n '6,7p' src/signal/signal.c | sed \
-      -e 's/struct sigaction sa_old, sa = { .sa_handler = func, .sa_flags = SA_RESTART };/let selected = handler;/' \
-      -e 's/if (__sigaction(sig, \&sa, \&sa_old) < 0)/musl_sigaction(io, number, selected, true)/' | block > "$out/musl-reset.rs"
+      -e 's/struct sigaction sa_old, sa = { .sa_handler = func, .sa_flags = SA_RESTART };/let sa = Action { sa_sigaction: handler, sa_flags: SA_RESTART, ..empty_action() };/' \
+      -e 's/if (__sigaction(sig, \&sa, \&sa_old) < 0)/musl_sigaction(io, number, sa)/' | block > "$out/musl-reset.rs"
     sed -n '67p' src/signal/sigaction.c | sed \
       -e 's/if (sig-32U < 3 || sig-1U >= _NSIG-1) {/if abi::musl_reserved(number) || (number - 1) as u32 >= 64 { return false; }/' \
-      -e '$a protected_sigaction(io, number, selected, with_old)' | block > "$out/musl-sigaction.rs"
+      -e '$a protected_sigaction(io, number, input)' | block > "$out/musl-sigaction.rs"
     sed -n '75,84p' src/signal/sigaction.c | protected_action > "$TMPDIR/musl-action"
     diff -w "$out/protected-sigaction.rs" "$TMPDIR/musl-action"
     sed -n -e '/0xfffffffc7fffffff$/s/^[[:blank:]]*\(.*\)$/\1/p' src/signal/block.c > "$out/musl-app-mask.rs"
@@ -355,6 +359,11 @@ runCommand "linux-native-delivery" { } ''
   done > "$out/constants.rs"
   sed -n 's/^pub const SIG_\(BLOCK\|UNBLOCK\|SETMASK\): u32 = \(.*\);/pub(super) const SIG_\1: i32 = \2;/p' "$abi/general.rs" > "$out/mask-operations.rs"
   sed -n 's/^pub const SIGABRT: u32 = \(.*\);/pub(super) const SIGABRT: i32 = \1;/p' "$abi/general.rs" >> "$out/mask-operations.rs"
+  for cpu in aarch64 x86_64; do
+    sed -n 's/^pub const SA_RESTART: u32 = \(.*\);/const SA_RESTART: u32 = \1;/p' "src/$cpu/general.rs" > "$out/$cpu-restart.rs"
+  done
+  cmp "$out/aarch64-restart.rs" "$out/x86_64-restart.rs"
+  test -s "$out/aarch64-restart.rs"
   cat "$out/mask-operations.rs" >> "$out/constants.rs"
   sed -n 's/^pub const SI_KERNEL: u32 = \(.*\);/const SI_KERNEL: i32 = \1;/p' "$abi/general.rs" >> "$out/constants.rs"
   sed -n 's/^pub const EINTR: u32 = \(.*\);/const EINTR: i32 = \1;/p' "$abi/errno.rs" >> "$out/constants.rs"

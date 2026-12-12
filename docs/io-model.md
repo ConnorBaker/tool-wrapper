@@ -1717,16 +1717,22 @@ identifies the affected signal and preserves the first earlier error, if
 any. Otherwise the first operation error propagates.
 
 A terminal wait status has a separate protocol. An exit code returns directly. For a signal death the wrapper
-attempts to reset that signal to its default disposition. The pinned libcs
-both request an all-signal block, acquire their abort lock, change the
-`SIGABRT` disposition, release the lock and restore the saved mask. This
+attempts to reset that signal to its default disposition. GNU uses a
+singleton handler mask and reads the selected `siginterrupt` bit to choose
+`SA_RESTART`. Musl uses an empty mask with `SA_RESTART`. Both request the
+old action and pass the architecture-specific kernel action across the
+same native boundary as supervision. A returning rejection preserves the
+disposition. Both libcs request an all-signal block, acquire their abort
+lock, change the `SIGABRT` disposition, release the lock and restore the saved mask. This
 path runs only for `SIGABRT`. Its mask restoration can settle an eligible
 pending occurrence before the wrapper reaches singleton admission.
 At an admitted raw disposition change, Linux removes a pending occurrence
 of a newly ignored signal. Its default-ignore class is `SIGCHLD`,
 `SIGCONT`, `SIGURG` and `SIGWINCH` for both target architectures. `SIGKILL`
 and `SIGSTOP` reject a request to install a disposition. The syscall-time
-pending sample is distinct from the pending set observed after return.
+pending sample is distinct from the pending set observed after return. A
+sampled occurrence that survives the reset remains pending across a
+continuously blocked interval when nobody else consumes it.
 Returning internal mask and lock operations are assumed to complete under
 stable ownership. The observation summarizes delivery of the selected
 signal at each reached mask or send boundary. Its libc must admit the number
