@@ -68,6 +68,9 @@ proof fn extend<F>(p:Seq<u8>, prior:Settings<F>, s:Setting<Owners<Arc<F>>>)
 
 struct Captures<F:OpenFile>(Vec<Hook<F>>);
 impl<F:OpenFile> HookTarget for Captures<F> {
+    type Image = Seq<Seq<Arc<F>>>;
+    closed spec fn image(&self) -> Self::Image { self.captures() }
+    closed spec fn with_lease(image:Self::Image,owners:Seq<Arc<F>>) -> Self::Image { image.push(owners) }
     type File=F;
     closed spec fn invocation(&self) -> (int,Option<i32>) { (0,None) }
     closed spec fn captures(&self)->Seq<Seq<Arc<F>>> {

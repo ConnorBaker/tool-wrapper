@@ -654,7 +654,11 @@ invalidates this guarantee.
 the tool's stored arguments in their original order. It carries any staged
 input owners and the caller-state restoration hook from command construction
 into launch. An invalid argument is still an error in command construction
-or launch according to the native command protocol. Supervision uses no
+or launch according to the native command protocol. At an admitted fork,
+the child sees the original program, argument vector, credential requests,
+working directory and ordered caller hooks. A borrowed scratch lease adds
+one hook with its actual duplicated owner before the supervisor's final
+registration. Without that lease only the supervisor hook is added. Supervision uses no
 scratch owner. Its completion performs no effects and succeeds, so a
 returning call preserves a supervision error, projects launch failure to 127
 or returns the code projected from the observed wait status.

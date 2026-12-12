@@ -2,7 +2,8 @@
 
 use super::super::lanes as simd;
 use super::super::provider::{Provider, Seed, field_hash};
-use super::{Control, Key};
+use super::Key;
+use std::collections::HashSet;
 use vstd::{arithmetic::power2::pow2, bits::lemma_usize_low_bits_mask_is_mod, prelude::*};
 
 #[path = "archive_hash_probe_math.rs"]
@@ -11,7 +12,14 @@ use walk::{Probe, empty_lane, probe_pos};
 
 verus! {
 
-pub(in crate::archive_api::thin_api) trait Table: Control + Provider {
+pub(in crate::archive_api::thin_api) trait Table: Provider {
+    spec fn slots(&self, set:&HashSet<Key>) -> Map<usize,Key>;
+    spec fn mask(&self, set:&HashSet<Key>) -> usize;
+    spec fn lane_width(&self) -> usize;
+
+    fn width(&self) -> (r:usize)
+        ensures r == self.lane_width(), r == 8 || r == 16;
+
     type Block;
     spec fn new_slots(&self, block:&Self::Block) -> Map<usize,Key>;
     spec fn block_mask(&self, block:&Self::Block) -> usize;
@@ -32,18 +40,7 @@ pub(in crate::archive_api::thin_api) trait Table: Control + Provider {
             self.empty_room(block) <= r.0 + 1,
             forall|i:usize| #[trigger] self.new_slots(block).dom().contains(i) ==> i <= r.0;
 
-    // These observations select a lane in one initialized group. The group
-    // shares the allocated block's occupied positions and mirrored controls.
-    fn first_vacant_lane(&self, block:&Self::Block, at:usize, count:usize, width:usize) -> (r:Option<usize>)
-        requires count == self.block_mask(block) + 1, width == self.block_width(block),
-            self.pending(block) is None, at < count, width == 8 || width == 16,
-        ensures match r {
-            Some(i) => i < width && empty_lane(count,width,at,i,self.new_slots(block).dom())
-                && forall|j:usize| j < i ==> !(#[trigger] empty_lane(count,width,at,j,self.new_slots(block).dom())),
-            None => forall|i:usize| i < width ==> !(#[trigger] empty_lane(count,width,at,i,self.new_slots(block).dom())),
-        };
-
-    type Group;
+    type Group: Copy;
     spec fn group_bytes(&self, group:&Self::Group) -> Seq<u8>;
 
     fn load_group(&self, block:&Self::Block, at:usize, width:usize) -> (r:Self::Group)
@@ -56,21 +53,22 @@ pub(in crate::archive_api::thin_api) trait Table: Control + Provider {
             forall|i:int| 0 <= i < self.group_bytes(&group).len() ==>
                 #[trigger] self.group_bytes(&r)[i] == (if self.group_bytes(&group)[i] == tag {255u8} else {0u8});
 
+    fn neon_sign(&self, group:Self::Group, negative:bool) -> (r:Self::Group)
+        requires self.group_bytes(&group).len() == 8,
+        ensures self.group_bytes(&r).len() == 8,
+            forall|i:int| 0 <= i < 8 ==> #[trigger] self.group_bytes(&r)[i] ==
+                (if simd::high(self.group_bytes(&group)[i]) == negative {255u8} else {0u8});
+
     fn neon_pack(&self, compared:Self::Group, at:usize) -> (r:u64)
         requires self.group_bytes(&compared).len() == 8, at == 0,
-        ensures forall|i:usize| i < 8 ==> #[trigger] simd::marked(r,8,i) == simd::high(self.group_bytes(&compared)[i as int]);
+        ensures forall|b:u64| b < 64 ==> #[trigger] simd::selected(r,b) ==
+            simd::selected(self.group_bytes(&compared)[b as int / 8] as u64,b % 8);
 
     fn sse_pack(&self, compared:Self::Group) -> (r:i32)
         requires self.group_bytes(&compared).len() == 16,
         ensures 0 <= r <= u16::MAX,
             forall|i:usize| i < 16 ==> #[trigger] simd::marked(r as u16 as u64,16,i)
                 == simd::high(self.group_bytes(&compared)[i as int]);
-
-    // On the insert-only table, every non-full primary control byte is EMPTY.
-    fn has_empty(&self, block:&Self::Block, at:usize, count:usize, width:usize) -> (r:bool)
-        requires self.deleted(block).is_empty(), count == self.block_mask(block)+1, width == self.block_width(block),
-            at < count, width == 8 || width == 16, self.pending(block) is None,
-        ensures r <==> (exists|i:usize| i < width && #[trigger] empty_lane(count,width,at,i,self.new_slots(block).dom()));
 
     fn read_key(&self, block:&Self::Block, index:usize) -> (r:Key)
         requires self.pending(block) is None, self.new_slots(block).dom().contains(index),
@@ -79,39 +77,123 @@ pub(in crate::archive_api::thin_api) trait Table: Control + Provider {
     fn raw_eq(&self, left:&Key, right:&Key) -> (r:bool)
         ensures r == (left@ == right@);
 
-    fn full(&self, block:&Self::Block, at:usize) -> (r:bool)
-        requires at <= self.block_mask(block), self.pending(block) is None,
-        ensures r == self.new_slots(block).dom().contains(at);
+    fn byte(&self, block:&Self::Block, at:usize) -> (r:u8)
+        requires at < self.control_bytes(block).len(),
+        ensures r == self.control_bytes(block)[at as int];
 }
 
-pub(super) fn matching_tags<T:Table>(io:&T, block:&T::Block, at:usize, count:usize, width:usize, tag:u8) -> (r:u64)
-    requires count == io.block_mask(block)+1, width == io.block_width(block),
-        at < count, width == 8 || width == 16, io.pending(block) is None, tag < 128,
-        io.control_bytes(block) == super::block_controls(io,block),
+pub(super) proof fn control_byte<T:Table>(io:&T, block:&T::Block, count:usize, width:usize, at:usize, i:usize)
+    requires io.control_bytes(block) == super::block_controls(io,block),
+        count == io.block_mask(block)+1, width == io.block_width(block), at < count, i < width,
+    ensures ({
+        let ctrl = io.control_bytes(block)[at+i];
+        let empty = empty_lane(count,width,at,i,io.new_slots(block).dom());
+        &&& simd::high(ctrl) == empty
+        &&& (ctrl == 255) == empty
+        &&& if let Some(j) = walk::control_lane(count,width,at,i) {
+            io.new_slots(block).dom().contains(j) ==>
+                ctrl == tag_of(field_hash(io,io.block_seed(block),io.new_slots(block)[j]))
+        } else { true }
+    }),
+{
+    let pos = at as int + i;
+    if count >= width {
+        if pos < count {
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(pos,count as int,0,pos);
+        } else {
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(pos,count as int,1,pos-count);
+        }
+    }
+    let physical = super::control::physical_bucket(count as int,width as int,pos);
+    let coordinate = match physical { Some(j) => Some(j as usize), None => None };
+    assert(coordinate == walk::control_lane(count,width,at,i));
+    if let Some(j) = coordinate {
+        if io.new_slots(block).dom().contains(j) {
+            let hash = field_hash(io,io.block_seed(block),io.new_slots(block)[j]);
+            assert(((hash >> 57) as u8) < 128 && !simd::high((hash >> 57) as u8)) by(bit_vector);
+        }
+    }
+    assert(simd::high(255u8)) by(bit_vector);
+}
+
+pub(super) fn matching_tags<T:Table>(io:&T, block:&T::Block, group:T::Group, at:usize, count:usize, width:usize, tag:u8) -> (r:u64)
+    requires loaded(io,block,group,at,count,width), tag < 128,
     ensures simd::normalized(r,width),
         forall|i:usize| #[trigger] simd::lane(r,width,i) == (i < width &&
             (walk::control_lane(count,width,at,i) matches Some(j) && io.new_slots(block).dom().contains(j)
                 && tag == tag_of(field_hash(io,io.block_seed(block),io.new_slots(block)[j])))),
 {
-    let raw = simd::matching(io,block,at,width,tag);
+    let raw = simd::into_iter(simd::match_tag(io,group,width,tag),width);
     assert forall|i:usize| #[trigger] simd::lane(raw,width,i) == (i < width &&
         (walk::control_lane(count,width,at,i) matches Some(j) && io.new_slots(block).dom().contains(j)
             && tag == tag_of(field_hash(io,io.block_seed(block),io.new_slots(block)[j])))) by {
         if i < width {
-            let pos = at as int + i;
-            if count >= width {
-                if pos < count {
-                    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(pos,count as int,0,pos);
-                } else {
-                    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(pos,count as int,1,pos-count);
-                }
-            }
-            let physical = crate::archive_api::thin_api::keys::control::physical_bucket(count as int,width as int,pos);
-            let coordinate = match physical { Some(j) => Some(j as usize), None => None };
-            assert(coordinate == walk::control_lane(count,width,at,i));
+            assert(io.group_bytes(&group)[i as int] == io.control_bytes(block)[at+i]);
+            control_byte(io,block,count,width,at,i);
         }
     }
     raw
+}
+
+pub(super) open spec fn loaded<T:Table>(io:&T, block:&T::Block, group:T::Group, at:usize, count:usize, width:usize) -> bool {
+    &&& count == io.block_mask(block)+1 && width == io.block_width(block)
+    &&& at < count && (width == 8 || width == 16)
+    &&& io.control_bytes(block) == super::block_controls(io,block)
+    &&& io.group_bytes(&group) == io.control_bytes(block).subrange(at as int,at+width)
+}
+
+// No deleted controls can occur on the insert-only path. The pinned EMPTY
+// equality and sign test therefore select the same positions in this load.
+fn vacancies<T:Table>(io:&T, block:&T::Block, group:T::Group, at:usize, count:usize, width:usize, exact:bool) -> (word:u64)
+    requires loaded(io,block,group,at,count,width),
+    ensures simd::packed(word,width), forall|i:usize| i < width ==>
+        #[trigger] empty_lane(count,width,at,i,io.new_slots(block).dom()) == simd::lane(word,width,i),
+{
+    let word = if exact { native!("simd_empty") } else { simd::special(io,group,width) };
+    assert forall|i:usize| i < width implies
+        #[trigger] empty_lane(count,width,at,i,io.new_slots(block).dom()) == simd::lane(word,width,i) by {
+        assert(io.group_bytes(&group)[i as int] == io.control_bytes(block)[at+i]);
+        control_byte(io,block,count,width,at,i);
+    }
+    word
+}
+
+fn first_vacant_lane<T:Table>(io:&T, block:&T::Block, group:T::Group, at:usize, count:usize, width:usize) -> (r:Option<usize>)
+    requires loaded(io,block,group,at,count,width),
+    ensures match r {
+        Some(i) => i < width && empty_lane(count,width,at,i,io.new_slots(block).dom())
+            && forall|j:usize| j < i ==> !(#[trigger] empty_lane(count,width,at,j,io.new_slots(block).dom())),
+        None => forall|i:usize| i < width ==> !(#[trigger] empty_lane(count,width,at,i,io.new_slots(block).dom())),
+    },
+{
+    simd::first(vacancies(io,block,group,at,count,width,false),width)
+}
+
+pub(super) fn has_empty<T:Table>(io:&T, block:&T::Block, group:T::Group, at:usize, count:usize, width:usize) -> (r:bool)
+    requires loaded(io,block,group,at,count,width),
+    ensures r <==> (exists|i:usize| i < width && #[trigger] empty_lane(count,width,at,i,io.new_slots(block).dom())),
+{
+    let word = vacancies(io,block,group,at,count,width,true);
+    let any = simd::any(word,width);
+    proof {
+        if any {
+            let lane = choose|i:usize| #[trigger] simd::lane(word,width,i);
+            assert(empty_lane(count,width,at,lane,io.new_slots(block).dom()));
+        }
+    }
+    any
+}
+
+fn full<T:Table>(io:&T, block:&T::Block, index:usize, count:usize, width:usize) -> (r:bool)
+    requires count == io.block_mask(block)+1, width == io.block_width(block),
+        index < count, 0 < width, io.control_bytes(block) == super::block_controls(io,block),
+    ensures r == io.new_slots(block).dom().contains(index),
+{
+    proof {
+        control_byte(io,block,count,width,index,0);
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(index as int,count as int,0,index as int);
+    }
+    native!("simd_full_byte")
 }
 
 pub open spec fn tag_of(hash:u64) -> u8 { (hash >> 57) as u8 }
@@ -178,9 +260,10 @@ pub(super) proof fn free_bucket(used:Set<usize>, count:usize) -> (i:usize)
     } else { top }
 }
 
-pub(super) fn index_in_group<T:Table>(io:&T, block:&T::Block, at:usize, probe:&Probe, bucket_mask:usize,
+pub(super) fn index_in_group<T:Table>(io:&T, block:&T::Block, group:T::Group, at:usize, probe:&Probe, bucket_mask:usize,
     width:usize, Ghost(level):Ghost<nat>, witness:Ghost<Option<usize>>) -> (r:Option<usize>)
     requires level < usize::BITS, bucket_mask + 1 == pow2(level),
+        loaded(io,block,group,at,(bucket_mask+1) as usize,width),
         bucket_mask == io.block_mask(block), width == io.block_width(block), io.pending(block) is None,
         width == 8 || width == 16, 2 * bucket_mask + width <= usize::MAX,
         at == probe.pos, probe.pos <= bucket_mask, witness@ matches Some(i) ==> i < width &&
@@ -198,6 +281,7 @@ pub(super) fn index_in_group<T:Table>(io:&T, block:&T::Block, at:usize, probe:&P
 pub(super) fn fix_insert_index<T:Table>(io:&T, block:&T::Block, mut index:usize, count:usize,
     width:usize, Ghost(free):Ghost<usize>) -> (r:usize)
     requires index < count, width == 8 || width == 16, free < count,
+        io.control_bytes(block) == super::block_controls(io,block),
         count == io.block_mask(block) + 1, width == io.block_width(block), io.pending(block) is None,
         !io.new_slots(block).dom().contains(free),
         count >= width ==> !io.new_slots(block).dom().contains(index),
@@ -221,6 +305,7 @@ pub(super) proof fn placed_index(count:usize, width:usize, used:Set<usize>, hash
 
 pub(super) fn find_insert_index<T:Table>(io:&T, block:&T::Block, hash:u64) -> (r:usize)
     requires io.pending(block) is None, io.new_slots(block).dom().len() < io.empty_room(block),
+        io.control_bytes(block) == super::block_controls(io,block),
     ensures r <= io.block_mask(block), !io.new_slots(block).dom().contains(r),
         reaches((io.block_mask(block)+1) as usize,io.block_width(block),io.new_slots(block).dom(),hash,r),
 {

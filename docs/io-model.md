@@ -1755,7 +1755,12 @@ arrive after the sample. If delivery terminates the process before the
 unblock returns, raise is never reached. GNU libc uses `tgkill` with the
 calling process and thread IDs. Musl temporarily blocks application
 signals, uses `tkill` with the calling thread ID, and restores the saved
-mask. On either path a stopped process can return only after resumption.
+mask. Each returning send leaves one raw reply. Zero acknowledges a
+send to that thread. A negative errno leaves the selected delivery
+unrequested, even though the wrapper can return the same fallback byte.
+The GNU identity queries must report the calling thread and process,
+and the musl thread record must hold the current TID. On either path a
+stopped process can return only after resumption.
 SIGKILL and SIGSTOP ignore disposition changes and cannot be blocked.
 The selected-signal law assumes an ordinary untraced process and stable
 ownership of its disposition and calling-thread mask. It accounts for

@@ -87,6 +87,8 @@ verus! {
         &&& release.stage matches Stage::Spawned(admission,_,_) ==> (
             release.inherited() matches Some((owner,table)) && owner == (admission.handle,admission.pid)
             && files::captured_bindings(release.command.captures(),table)
+            && native_parent::original_image(&release.retiring,
+                files::supplied_image(&command,&release.command,selected_lease(scratch) is Some))
             && match selected_lease(scratch) {
                 Some(lease) => files::lease_capture(lease,command.captures(),release.command.captures()),
                 None => release.command.captures() == command.captures(),
@@ -311,6 +313,7 @@ verus! {
                 tool_image(self,self.args@.map_values(|w:Vec<u8>| w@),old(permission)@.value(),identity@,&r.1@),
                 exists|name:&[u8]| name@ == self.name@
                     && #[trigger] settled(&pipes,r.1@,None,name,EmptyCompletion,final(signals),final(exit)@,r.0),
+                r.0.2@.1.stage is Spawned ==> native_parent::original_image(&r.0.2@.1.retiring,r.1@.image()),
                 r.0.1 == r.0.2@.2.command_retired,
                 r.0.0 == match r.0.2@.0.result() {
                     Err(error) => Err(error),

@@ -2,6 +2,7 @@
 
 use crate::child::{Termination, WaitStatus};
 use crate::completion::{self, ExitIo, ExitPhase};
+use crate::native_commit::{Abi, musl_return};
 use crate::native_delivery::{self as abi, Libc, Mask};
 use crate::raw_sigaction::{self, Action, Restorer, default_ignores, immutable};
 use crate::wake::{self, Observation as NativeEvent, PendingSample};
@@ -113,13 +114,13 @@ pub(super) trait Kernel: StateView {
         ensures fixed(before,self), before.blocked().members() == blockable(before.blocked().members()),
             delivery_at_mask(before,self,n,sample);
 
-    fn tgkill(&mut self, pid: i32, tid: i32, number: i32) -> (r: Result<(), i32>)
-        requires pid as i64 == old(self).pid(), tid as i64 == old(self).tid(), abi::admitted(old(self).libc(),number),
-        ensures fixed(old(self),final(self)), sends(old(self),final(self),number,r is Ok);
-
-    fn tkill(&mut self, tid: i32, number: i32) -> (r: Result<(), i32>)
-        requires tid as i64 == old(self).tid(), abi::admitted(old(self).libc(),number),
-        ensures fixed(old(self),final(self)), sends(old(self),final(self),number,r is Ok);
+    fn raw_send(&mut self, opcode: i64, args: [i64;6], Ghost(n): Ghost<i32>) -> (raw: i64)
+        requires abi::admitted(old(self).libc(),n), (opcode,args) == thread_request(old(self),n),
+        ensures fixed(old(self),final(self)), -4095 <= raw <= 0,
+            final(self).chronology() == old(self).chronology().push(
+                NativeEvent::ExitSend(native_stop::Syscall { number:opcode,args,raw })),
+            final(self).state(n) == send(old(self).state(n),n,old(self).job_control(),raw == 0).0,
+            can_return(send(old(self).state(n),n,old(self).job_control(),raw == 0).1,final(self).resumed());
 
     fn block_signals(&mut self, how: i32, set: u64, Ghost(number): Ghost<i32>) -> (saved: Mask)
         requires how == SIG_BLOCK, set == APP_MASK || set == u64::MAX,
@@ -165,10 +166,29 @@ pub(super) open spec fn changes_mask<K: StateView + ?Sized>(before: &K, after: &
     &&& can_return(event.1, after.resumed())
 }
 
+// Unused argument positions are canonical padding in the receipt.
+pub(super) open spec fn thread_request<K: StateView + ?Sized>(io: &K, n: i32) -> (i64,[i64;6]) {
+    let arm = io.target().abi() is Arm;
+    if io.libc() is Gnu {
+        (if arm { 131 } else { 234 }, [io.pid(),io.tid(),n as i64,0,0,0])
+    } else {
+        (if arm { 130 } else { 200 }, [io.tid(),n as i64,0,0,0,0])
+    }
+}
+
+pub(super) open spec fn sent_to_caller<K: StateView + ?Sized>(before: &K, n: i32, event: NativeEvent, succeeded: bool) -> bool {
+    &&& event matches NativeEvent::ExitSend(call)
+    &&& (call.number,call.args) == thread_request(before,n)
+    &&& -4095 <= call.raw <= 0
+    &&& succeeded == (call.raw == 0)
+}
+
 pub(super) open spec fn sends<K: StateView + ?Sized>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
     let step = send(before.state(n),n,before.job_control(),succeeded);
+    let event = after.chronology().last();
     &&& after.state(n) == step.0
-    &&& after.chronology() == before.chronology().push(NativeEvent::ExitDelivery(step.1))
+    &&& after.chronology() == before.chronology().push(event)
+    &&& sent_to_caller(before,n,event,succeeded)
     &&& can_return(step.1, after.resumed())
 }
 
@@ -367,18 +387,43 @@ pub(super) proof fn terminal_at_unblock<K: StateView>(before: &K, after: &K, n: 
     ensures after.chronology().last()->Mask_1 != 0,
 {}
 
+fn thread_send<K: Kernel>(io: &mut K, opcode: i64, args: [i64;6], Ghost(n): Ghost<i32>) -> (r: Result<(),i32>)
+    requires abi::admitted(old(io).libc(),n), (opcode,args) == thread_request(old(io),n),
+    ensures fixed(old(io),final(io)), sends(old(io),final(io),n,r is Ok),
+        r == native_stop::unit(final(io).chronology().last()->ExitSend_0.raw),
+{
+    let raw = io.raw_send(opcode,args,Ghost(n));
+    match io.exit_libc() {
+        Libc::Gnu => if raw < 0 { Err((-raw) as i32) } else { Ok(()) },
+        Libc::Musl => {
+            let (value,errno) = musl_return(raw);
+            if value < 0 { Err(errno) } else { Ok(()) }
+        },
+    }
+}
+
 fn gnu_raise<K: Kernel>(io: &mut K, number: i32) -> (r: Result<(), i32>)
     requires old(io).libc() is Gnu, abi::admitted(old(io).libc(),number),
     ensures fixed(old(io),final(io)), sends(old(io),final(io),number,r is Ok),
-{ include!(concat!(env!("NATIVE_DELIVERY"), "/gnu-raise.rs")) }
+{
+    let opcode = match io.linux_target().architecture() {
+        Abi::Arm => include!(concat!(env!("NATIVE_DELIVERY"), "/aarch64-tgkill.rs")),
+        Abi::X86 => include!(concat!(env!("NATIVE_DELIVERY"), "/x86_64-tgkill.rs")),
+    };
+    include!(concat!(env!("NATIVE_DELIVERY"), "/gnu-raise.rs"))
+}
 
 pub(super) open spec fn musl_sends<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
     let initial = before.state(n);
     let start = State { blocked: blockable(initial.blocked.union((Mask { word: APP_MASK }).members())), ..initial };
     let (pending, sent) = send(start,n,before.job_control(),succeeded);
+    let request = after.chronology()[before.chronology().len() as int];
     let (settled, restored) = settled(State { blocked: initial.blocked, ..pending },n,before.job_control());
     &&& after.state(n) == settled
-    &&& after.chronology() == before.chronology().push(NativeEvent::ExitDelivery(sent)).push(NativeEvent::ExitDelivery(restored))
+    &&& sent_to_caller(before,n,request,succeeded)
+    &&& !(sent is Terminated)
+    &&& can_return(restored,after.resumed())
+    &&& after.chronology() == before.chronology().push(request).push(NativeEvent::ExitDelivery(restored))
 }
 
 fn musl_raise<K: Kernel>(io: &mut K, number: i32) -> (r: Result<(), i32>)
@@ -390,7 +435,13 @@ fn musl_raise<K: Kernel>(io: &mut K, number: i32) -> (r: Result<(), i32>)
         !old(io).state(number).blocked.contains(number) ==> !final(io).state(number).pending,
         r is Ok && !old(io).state(number).blocked.contains(number) ==>
             !(action(old(io).state(number),number,old(io).job_control()) is Terminated),
-{ include!(concat!(env!("NATIVE_DELIVERY"), "/musl-raise.rs")) }
+{
+    let opcode = match io.linux_target().architecture() {
+        Abi::Arm => include!(concat!(env!("NATIVE_DELIVERY"), "/aarch64-tkill.rs")),
+        Abi::X86 => include!(concat!(env!("NATIVE_DELIVERY"), "/x86_64-tkill.rs")),
+    };
+    include!(concat!(env!("NATIVE_DELIVERY"), "/musl-raise.rs"))
+}
 
 pub(super) struct Exit<K: Kernel> {
     native: K,

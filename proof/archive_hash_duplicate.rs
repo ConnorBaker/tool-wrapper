@@ -53,7 +53,11 @@ fn bucket_index(probe:&Probe, bit:usize, bucket_mask:usize, width:usize,
             } else {
                 vstd::arithmetic::div_mod::lemma_fundamental_div_mod(width as int,count);
                 let quotient = (width as int)/count;
-                assert(at-width < count);
+                assert(0 <= at-width < count);
+                assert((width as int) % count == 0);
+                assert(width as int == count * quotient);
+                assert(count * quotient == quotient * count) by(nonlinear_arith);
+                assert(at == quotient * count + (at-width));
                 vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(at,count,quotient,at-width);
             }
         }
@@ -61,10 +65,10 @@ fn bucket_index(probe:&Probe, bit:usize, bucket_mask:usize, width:usize,
     index
 }
 
-fn in_group<T:Table>(io:&T, block:&T::Block, key:&Key, tag_hash:u8, at:usize, probe:&Probe,
+fn in_group<T:Table>(io:&T, block:&T::Block, key:&Key, tag_hash:u8, group:T::Group, at:usize, probe:&Probe,
     bucket_mask:usize, width:usize, Ghost(level):Ghost<nat>, Ghost(want):Ghost<Option<(usize,usize)>>)
     -> (r:Option<usize>)
-    requires io.pending(block) is None, io.control_bytes(block) == super::block_controls(io,block),
+    requires io.pending(block) is None, lookup::loaded(io,block,group,at,(bucket_mask+1) as usize,width),
         bucket_mask == io.block_mask(block), width == io.block_width(block),
         at == probe.pos <= bucket_mask, width == 8 || width == 16, 2 * bucket_mask + width <= usize::MAX,
         tag_hash == lookup::tag_of(field_hash(io,io.block_seed(block),*key)), tag_hash < 128,

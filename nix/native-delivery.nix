@@ -182,7 +182,7 @@ runCommand "linux-native-delivery" { } ''
     'internal_signal_block_all (set); __libc_rwlock_wrlock (lock); __libc_rwlock_unlock (lock); internal_signal_restore_set (set);'
   sed -n '42,44p' nptl/pthread_kill.c | sed \
     -e 's/pid_t tid = INTERNAL_SYSCALL_CALL (gettid);/let tid = io.gettid();/' \
-    -e 's/int ret = INTERNAL_SYSCALL_CALL (tgkill, __getpid (), tid, signo);/let pid = io.getpid(); let ret = io.tgkill(pid, tid, number);/' \
+    -e 's/int ret = INTERNAL_SYSCALL_CALL (tgkill, __getpid (), tid, signo);/let pid = io.getpid(); let ret = thread_send(io, opcode, [pid as i64,tid as i64,number as i64,0,0,0], Ghost(number));/' \
     -e 's/return INTERNAL_SYSCALL_ERROR_P (ret) ? INTERNAL_SYSCALL_ERRNO (ret) : 0;/ret/' | block > "$out/gnu-raise.rs"
   grep -Eq '^#define __SIGRTMIN[[:space:]]+32$' sysdeps/unix/sysv/linux/bits/signum-arch.h
   grep -Eq '^#define __SIGRTMAX[[:space:]]+64$' sysdeps/unix/sysv/linux/bits/signum-arch.h
@@ -209,6 +209,8 @@ runCommand "linux-native-delivery" { } ''
   grep -Fq 'define __NR_rt_sigtimedwait_time64 __NR_rt_sigtimedwait' "$gnu_linux/sigtimedwait.c"
   grep -Fxq '#define __NR_rt_sigtimedwait 137' "$gnu_linux/aarch64/arch-syscall.h"
   grep -Fxq '#define __NR_rt_sigtimedwait 128' "$gnu_linux/x86_64/64/arch-syscall.h"
+  sed -n 's/^#define __NR_tgkill \([0-9]*\)$/\1i64/p' "$gnu_linux/aarch64/arch-syscall.h" > "$out/aarch64-tgkill.rs"
+  sed -n 's/^#define __NR_tgkill \([0-9]*\)$/\1i64/p' "$gnu_linux/x86_64/64/arch-syscall.h" > "$out/x86_64-tgkill.rs"
   for header in "$gnu_linux/aarch64/arch-syscall.h" "$gnu_linux/x86_64/64/arch-syscall.h"; do
     if grep -q 'rt_sigtimedwait_time64' "$header"; then exit 1; fi
   done
@@ -263,12 +265,13 @@ runCommand "linux-native-delivery" { } ''
     sed -n -e '/0xfffffffc7fffffff$/s/^[[:blank:]]*\(.*\)$/\1/p' src/signal/block.c > "$out/musl-app-mask.rs"
     sed -n '9,12p' src/signal/raise.c | sed \
       -e 's/__block_app_sigs(\&set);/let set = io.block_signals(SIG_BLOCK, APP_MASK, Ghost(number));/' \
-      -e 's/int ret = syscall(SYS_tkill, __pthread_self()->tid, sig);/let tid = io.thread_tid(); let ret = io.tkill(tid, number);/' \
+      -e 's/int ret = syscall(SYS_tkill, __pthread_self()->tid, sig);/let tid = io.thread_tid(); let ret = thread_send(io, opcode, [tid as i64,number as i64,0,0,0,0], Ghost(number));/' \
       -e 's/__restore_sigs(\&set);/io.restore_mask(SIG_SETMASK, set, Ghost(number));/' \
       -e 's/return ret;/ret/' | block > "$out/musl-raise.rs"
     grep -Eq '^#define __NR_rt_sigtimedwait[[:space:]]+137$' arch/aarch64/bits/syscall.h.in
     grep -Eq '^#define __NR_rt_sigtimedwait[[:space:]]+128$' arch/x86_64/bits/syscall.h.in
     for arch in aarch64 x86_64; do
+      awk '$2 == "__NR_tkill" { print $3 "i64" }' "arch/$arch/bits/syscall.h.in" > "$out/$arch-tkill.rs"
       grep -Fxq '#define _NSIG 65' "arch/$arch/bits/signal.h"
     done
     sed -n '7p' src/signal/sigaddset.c |

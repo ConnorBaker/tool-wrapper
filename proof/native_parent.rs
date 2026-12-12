@@ -148,6 +148,29 @@ spec fn inherited_from<K: ForkTimeline>(kernel:&K) -> Option<((int,i32),Descript
 }
 
 #[cfg(pinned_response)]
+spec fn before_supervisor(fields:ForkFields) -> LaunchImage {
+    (fields.1.drop_last(),fields.2,fields.3)
+}
+
+#[cfg(pinned_response)]
+spec fn forked_image<K:ForkTimeline>(actor:&K) -> Option<LaunchImage> {
+    match last_fork(actor) {
+        Some(child) => {
+            let fields = child.fork_fields();
+            if fields.1.len() > 0 && fields.1.last() is Supervisor {
+                Some(before_supervisor(fields))
+            } else { None }
+        },
+        None => None,
+    }
+}
+
+#[cfg(pinned_response)]
+pub(crate) closed spec fn original_image<K:ForkTimeline>(actor:&K,expected:LaunchImage) -> bool {
+    forked_image(actor) == Some(expected)
+}
+
+#[cfg(pinned_response)]
 struct LinuxLaunch<K: ForkTimeline, const MUSL:bool> {
     pipes: Guarded<K>,
     saved: Option<ChildSetup<Mask,Action>>,
@@ -165,6 +188,9 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
     type Signals = Restored<K::Child,MUSL>;
 
     closed spec fn actor(&self) -> K { self.pipes.kernel }
+
+    closed spec fn before_supervisor(command:&Command) -> LaunchImage { before_supervisor(command.fork_fields()) }
+    closed spec fn forked_image(&self) -> Option<LaunchImage> { forked_image(&self.pipes.kernel) }
 
     closed spec fn state(&self) -> State<Mask,Action,Error> { State { saved: self.saved, stage: self.stage@ } }
 
@@ -220,6 +246,8 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
         proof {
             command.preserves_captures(old(command),CommandHook::Supervisor(setup));
             command.preserves_lease_hook(old(command),CommandHook::Supervisor(setup));
+            broadcast use Seq::lemma_push_map_commute;
+            assert(command.fork_fields().1.drop_last() =~= old(command).fork_fields().1);
         }
         self.stage = Ghost(Stage::Armed(self.stage@->Configured_0));
     }
@@ -246,6 +274,11 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
             Ok(child) => {
                 let process = child.receipt();
                 process.observed_fork();
+                proof {
+                    let hooks = old(command).hooks@;
+                    assert(hooks[hooks.len()-1] is Supervisor);
+                    assert(process.fork_fields().1.last() is Supervisor);
+                }
                 let ghost spawned = self.pipes.kernel;
                 let prior = signals.lend();
                 let ghost before = old(signals).signal_schedule()->Some_0;
@@ -773,6 +806,7 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
         launch::group_report(&pipes,&r.1@.retiring,r.1@.stage,r.1@.command.invocation().1),
         final(process).queries() == old(process).queries().push(delivery::getpid_opcode(arch)),
         r.1@.command.identity@ == command.identity@,
+        r.1@.stage is Spawned ==> original_image(&r.1@.retiring,files::supplied_image(&command,&r.1@.command,lease is Some)),
         r.1@.stage matches Stage::Spawned(admission,_,_) ==> (r.1@.inherited() matches Some((owner,table))
             && owner == (admission.handle,admission.pid) && files::captured_bindings(r.1@.command.captures(),table)
             && match lease {
@@ -797,7 +831,9 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
         saved: None,
         stage: Ghost(Stage::Initial),
     };
+    let ghost supplied = command;
     let (report,command) = delivery::run_command(&mut parent,command,lease,signals,process,arch,libc);
+    assert(parent.stage@ is Spawned ==> original_image(&parent.pipes.kernel,files::supplied_image(&supplied,&command,lease is Some)));
     let ghost restored = *signals;
     let ghost stage = parent.stage@;
     let ghost owned = command;
@@ -832,6 +868,7 @@ pub(crate) fn run_public<K,S,P,const MUSL:bool>(
     ensures launch::reported(r.1@.stage,delivery::watched_mask(),Error::ImplicitPipes,r.0),
         launch::signal_reported(r.1@.stage,&r.1@.restored,r.0), *final(signals) == r.1@.restored,
         r.0.outcome matches launch::CommandResult::Exited(status) ==> crate::owned_wait_status(r.1@.stage,status),
+        r.1@.stage is Spawned ==> original_image(&r.1@.retiring,files::supplied_image(&command,&r.1@.command,lease is Some)),
         r.1@.diagnostic is None, r.1@.supervised == r.1@.retiring,
         r.1@.command.identity@ == command.identity@,
         r.1@.stage is Spawned ==> match lease {

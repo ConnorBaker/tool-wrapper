@@ -29,9 +29,10 @@ pub(in crate::archive_api::thin_api) open spec fn image<T:Storage>(io:&T, data:&
 }
 
 pub(in crate::archive_api::thin_api) open spec fn controls_ready<T:Storage>(io:&T, data:&HashSet<Key>) -> bool {
-    io.mask(data) > 0 ==> io.live_control_bytes(data) ==
+    if io.mask(data) == 0 { io.live_control_bytes(data) == Seq::new(io.lane_width() as nat,|_:int| 255u8) }
+    else { io.live_control_bytes(data) ==
         control::controls((io.mask(data)+1) as usize,io.lane_width(),io.slots(data),
-            |key:Key| field_hash(io,io.seed(data),key))
+            |key:Key| field_hash(io,io.seed(data),key)) }
 }
 
 pub(in crate::archive_api::thin_api) open spec fn ready<T:Storage>(io:&T, data:&HashSet<Key>) -> bool {
@@ -63,6 +64,7 @@ pub(in crate::archive_api::thin_api) trait Live: Storage + Sized {
         ensures self.seed(&r) == builder, self.raw_items(&r) == initial.items, self.room(&r) == initial.growth_left,
             self.mask(&r) == initial.bucket_mask, self.tombstones(&r).is_empty(),
             self.pending_slot(&r) is None, self.slots(&r) == Map::<usize,Key>::empty(),
+            self.live_control_bytes(&r) == Seq::new(self.lane_width() as nat,|_:int| initial.ctrl),
             r@ == Set::<Key>::empty(), hash::hash_set_wf(&r);
 
     fn table<'a>(&self, data:&'a HashSet<Key>) -> (r:&'a Self::Block)
@@ -110,7 +112,7 @@ pub(in crate::archive_api::thin_api) trait Live: Storage + Sized {
 }
 
 
-fn empty_tag() -> (tag:u8)
+pub(super) fn empty_tag() -> (tag:u8)
     ensures tag == 255,
 { native!("live_empty_tag") }
 

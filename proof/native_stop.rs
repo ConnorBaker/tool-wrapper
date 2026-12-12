@@ -103,7 +103,7 @@ pub(super) closed spec fn success_value(abi:Abi,pid:i64,tid:i64,number:i64) -> i
     let call = opcodes(abi);
     if number == call.pid { pid } else if number == call.tid { tid } else { 0 }
 }
-pub(super) closed spec fn unit(raw:i64) -> Outcome { if raw < 0 { Err(-raw as i32) } else { Ok(()) } }
+pub(super) open spec fn unit(raw:i64) -> Outcome { if raw < 0 { Err(-raw as i32) } else { Ok(()) } }
 
 spec fn syscall_trace(number:i64,args:[i64;6],raw:i64) -> Seq<Observation> {
     let call = Observation::StopSyscall(Syscall { number,args,raw });

@@ -2378,8 +2378,20 @@ padding cannot match a full tag. Changing either architecture's iteration
 mask, or changing the pinned lowest-bit removal to set bits, fails the
 corresponding proof. Native loads, comparison and packing instructions,
 typed key equality and transfer, allocation and ownership exchange retain
-primitive contracts. Empty and vacant group observations and the aligned
-occupied-group cursor retain their narrower observation contracts.
+primitive contracts.
+
+A group with a vacant lane ends the insert-only probe. Its first vacancy
+is the lowest lane with the top bit set, including a padding lane that
+requires repair. The duplicate search can stop exactly when a byte equals
+EMPTY. The aligned growth cursor visits precisely the initialized keys,
+skipping padding and never visiting the mirrored copy. All three decisions
+derive from the same initialized controls as tag matching. On NEON the raw
+comparison fills each matching byte. Counting trailing zeros before
+normalization selects the same lane as counting after normalization.
+SSE2 has one bit per lane from the outset. Reversing the NEON vacancy
+comparison, omitting SSE2's occupied-mask complement, inverting the
+EMPTY stopping test or reversing the scalar repair test each fails the
+corresponding proof. The allocator supplies the aligned control base.
 [Matching and mask iterator](../proof/archive_hash_lanes.rs) · [Duplicate probe](../proof/archive_hash_duplicate.rs)
 
 The public collector starts with the pinned Rust raw singleton. Its
@@ -3349,12 +3361,23 @@ The extracted empty completion and its discard
 leave the actor at the command-retirement cut. Returning status projection
 keeps the original supervision error, uses 127 for launch failure, or
 projects the exact terminal wait word while retaining the descriptor and
-signal observations. The shared launch contract relates commands by
-identity and staged captures. Carrying the entire image and caller key
-through that contract and deriving the child callback's effects remain
-open. The native Linux assumptions of the shared supervision proof apply.
+signal observations.
+
+For every admitted child, the pinned fork fields preserve the original
+program, argv, credentials, cwd and supplied hooks in order, including the
+caller-state key. The shared `HookTarget` law appends the captured owner of
+the actual duplicate on a borrowed-lease launch. Removing the final
+supervisor registration from the observed fork fields must recover
+exactly that image. The native `run_command` proof retains this evidence
+through child release and any returned diagnostic. Changing cwd in the
+group-configuration adapter fails the image-preservation postcondition.
+Inserting an extra caller hook before lease registration preserves the
+lease-capture list and fails the exact hook-append law.
+The child callback's effects remain a separate contract.
 [Public entry](../proof/public_producer.rs) ·
 [Owned command](../proof/command_materialization.rs) ·
+[Fork image](../proof/native_parent.rs) · [Launch contract](../src/process/launch.rs) ·
+[Lease registration](../src/files/inheritance.rs) ·
 [Source binding](../nix/public-producer.nix)
 
 The native direct producer links the source of `Tool::edit_output`,
@@ -3446,8 +3469,13 @@ and default termination at unblocking versus at the subsequent raise.
 The extracted GNU and musl disposition wrappers share a checked reset path.
 For `SIGABRT`, both temporarily block signals, acquire the libc abort lock,
 install the disposition, release the lock and restore the original mask.
-The source-linked raise checks the calling thread identity and musl's
-save/restore mask. The returning completion path retains the exact transition
+The source-linked raise retains the raw Linux send, its actual syscall
+number, operands and signed reply. GNU calls `tgkill` with the process,
+thread and selected signal. Musl calls `tkill` with the thread and signal
+between its private mask changes. The returning send checks errno
+conversion and distinguishes failed requests from successful delivery.
+The identity queries and live thread record must identify the caller.
+The returning completion path retains the exact transition
 relation from the live selected-signal state at propagation. Linux provides the
 effects of the selected signal and job-control eligibility on each reached
 syscall. The native check observes the extra `SIGABRT` block and restore on

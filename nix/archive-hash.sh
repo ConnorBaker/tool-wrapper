@@ -137,11 +137,11 @@ LAW
 } > "$out/resize_buckets.rs"
 
 # The occupied iterator's two coordinates track the aligned control load and
-# its bucket index. Full control lanes and bit scanning are primitive inputs.
+# its bucket index. Its full lanes use the shared native mask iterator.
 {
   printf '{\n'
   sed -n '2829p;2831p;2834,2840p' "$brown/raw.rs" |
-    sed 's/NonNull::new_unchecked(self.ctrl(\([0-9]*\)).cast::<u8>())/\1/;s/FullBucketsIndices {/Cursor {/;s/current_group: Group::load_aligned(ctrl.as_ptr().cast())/current_group: io.aligned(set,ctrl,width),/
+    sed 's/NonNull::new_unchecked(self.ctrl(\([0-9]*\)).cast::<u8>())/\1/;s/FullBucketsIndices {/Cursor {/;s/current_group: Group::load_aligned(ctrl.as_ptr().cast())/current_group: aligned(io,set,ctrl,width),/
          /\.match_full()/d; /\.into_iter()/d; s/^ *ctrl,$/                ctrl, width,/;s/items: self.items,/items,/'
   printf '}\n'
 } > "$out/full_cursor_init.rs"
@@ -159,10 +159,10 @@ LAW
     {
         let ghost before = *c;
 LAW
-  sed -n '3941p' "$brown/raw.rs" | sed 's/self.current_group.next()/io.next_bit(\&mut c.current_group)/'
+  sed -n '3941p' "$brown/raw.rs" | sed 's/self.current_group.next()/simd::next(\&mut c.current_group,c.width)/'
   cat <<'LAW'
             proof {
-                assert(io.bits(&before.current_group).contains(index));
+                assert(simd::lane(before.current_group,c.width,index));
                 assert(left(io,set,&before).contains((before.group_first_index+index) as usize));
                 assert(left(io,set,c) =~= left(io,set,&before).remove((before.group_first_index+index) as usize));
             }
@@ -180,18 +180,28 @@ LAW
             let i = choose|i:usize| #[trigger] remaining.contains(i);
             assert(io.slots(set).dom().contains(i));
             assert(i >= before.group_first_index);
-            assert(io.bits(&before.current_group).is_empty());
-            assert(!io.bits(&before.current_group).contains((i-before.group_first_index) as usize));
+            assert(!simd::lane(before.current_group,before.width,(i-before.group_first_index) as usize));
             assert(before.group_first_index + before.width <= i <= io.mask(set));
             vstd::arithmetic::div_mod::lemma_mod_multiples_vanish(1, before.group_first_index as int, before.width as int);
         }
 LAW
   sed -n '3969p;3974,3977p' "$brown/raw.rs" |
     sed 's/self.ctrl = NonNull::new_unchecked(self.ctrl.as_ptr().add(Group::WIDTH));/c.ctrl += c.width;/
-         s/self.current_group = Group::load_aligned(self.ctrl.as_ptr().cast())/c.current_group = io.aligned(set,c.ctrl,c.width);/
+         s/self.current_group = Group::load_aligned(self.ctrl.as_ptr().cast())/c.current_group = aligned(io,set,c.ctrl,c.width);/
          /\.match_full()/d; /\.into_iter()/d;
          s/self.group_first_index += Group::WIDTH/c.group_first_index += c.width/'
-  printf '    }\n})\n'
+  cat <<'LAW'
+        assert(left(io,set,c) =~= left(io,set,&before)) by {
+            assert forall|at:usize| #[trigger] left(io,set,c).contains(at) <==>
+                left(io,set,&before).contains(at) by {
+                if io.slots(set).dom().contains(at) && c.group_first_index <= at < c.group_first_index + c.width {
+                    assert(simd::lane(c.current_group,c.width,(at-c.group_first_index) as usize));
+                }
+            }
+        }
+    }
+})
+LAW
 } > "$out/full_cursor_nonempty.rs"
 
 body '3992,3994p;3999,4004p' "$brown/raw.rs" |
@@ -206,7 +216,7 @@ body '2449,2454p' "$brown/raw.rs" |
 {
   printf 'verus_exec_expr!({\n'
   sed -n '1749p;1751p' "$brown/raw.rs" |
-    sed 's/group.match_empty_or_deleted().lowest_set_bit()/io.first_vacant_lane(block,at,bucket_mask+1,width)/;
+    sed 's/group.match_empty_or_deleted().lowest_set_bit()/first_vacant_lane(io,block,group,at,bucket_mask+1,width)/;
          s/likely(\(.*\))/\1/'
   cat <<'LAW'
         let lane = bit.unwrap();
@@ -223,9 +233,9 @@ LAW
 {
   printf 'verus_exec_expr!({\n'
   sed -n '1711p;1730,1737p' "$brown/raw.rs" |
-    sed 's/unlikely(unsafe { self.is_bucket_full(index) })/io.full(block,index)/;
+    sed 's/unlikely(unsafe { self.is_bucket_full(index) })/full(io,block,index,count,width)/;
          s/index = unsafe {/index = {/;
-         s/Group::load_aligned(self.ctrl(\([0-9]*\)))/let first = io.first_vacant_lane(block,\1,count,width);/
+         s/Group::load_aligned(self.ctrl(\([0-9]*\)))/let group = simd::load(io,block,\1,width,true);\n                    let first = first_vacant_lane(io,block,group,\1,count,width);/
          /\.match_empty_or_deleted()/d; /\.lowest_set_bit()/d;
          s/\.unwrap_unchecked()/assert(empty_lane(count,width,0,free,io.new_slots(block).dom()));\n                    let lane = first.unwrap();\n                    proof { walk::short_aligned_first_empty(width,count,io.new_slots(block).dom(),free,lane); }\n                    lane/'
   printf '})\n'
@@ -252,6 +262,7 @@ LAW
             width == 8 || width == 16, 2 * bucket_mask + width <= usize::MAX,
             stop.0 < (if count < width { 1int } else { pow2(groups) as int }),
             count >= width ==> count == pow2(groups) * width,
+            io.control_bytes(block) == super::block_controls(io,block),
             full_prefix(count,width,io.new_slots(block).dom(),hash,step),
             walk::control_lane(count,width,probe_pos(home as int,stop.0,width as int,count as int) as usize,stop.1)
                 == Some(free),
@@ -260,8 +271,8 @@ LAW
         let ghost witness = if step == stop.0 { Some(stop.1) } else { None };
 LAW
   sed -n '1969p;1971,1972p;1978p;1980,1982p' "$brown/raw.rs" |
-    sed 's/unsafe { Group::load(self.ctrl(\(.*\))) }/\1/;
-         s/self.find_insert_index_in_group(\&group, \&probe_seq)/index_in_group(io,block,group,\&probe_seq,bucket_mask,width,Ghost(level),Ghost(witness))/;
+    sed 's/unsafe { Group::load(self.ctrl(\(.*\))) }/simd::load(io,block,\1,width,false)/;
+         s/self.find_insert_index_in_group(\&group, \&probe_seq)/index_in_group(io,block,group,probe_seq.pos,\&probe_seq,bucket_mask,width,Ghost(level),Ghost(witness))/;
          s/likely(\(.*\))/\1/;
          s/return self.fix_insert_index(index.unwrap_unchecked());/let chosen = fix_insert_index(io,block,index.unwrap(),count,width,Ghost(free));\n                    proof { placed_index(count,width,io.new_slots(block).dom(),hash,step,groups,index.unwrap(),chosen); }\n                    return chosen;/;
          s/probe_seq.move_next(self.bucket_mask);/assert(step < stop.0);\n            walk::move_next(\&mut probe_seq,bucket_mask,width,Ghost(level),Ghost(home as int),Ghost(step));\n            proof { step = step + 1; }/'
@@ -287,7 +298,7 @@ body '1824p' "$brown/raw.rs" |
 {
   printf 'verus_exec_expr!({\n'
   sed -n '1823p' "$brown/raw.rs" |
-    sed 's/for bit in group.match_tag(tag_hash) {/let mut lanes = lookup::matching_tags(io,block,at,bucket_mask+1,width,tag_hash);/'
+    sed 's/for bit in group.match_tag(tag_hash) {/let mut lanes = lookup::matching_tags(io,block,group,at,bucket_mask+1,width,tag_hash);/'
   cat <<'LAW'
     let ghost count = (bucket_mask+1) as usize;
     loop
@@ -362,16 +373,16 @@ LAW
         };
 LAW
   sed -n '1821p;1827p' "$brown/raw.rs" |
-    sed 's/unsafe { Group::load(self.ctrl(\(.*\))) }/\1/;
-         /return Ok(index);/i\        if let Some(index) = in_group(io,block,\&key,tag_hash,group,\&probe_seq,bucket_mask,width,Ghost(level),Ghost(want)) {'
+    sed 's/unsafe { Group::load(self.ctrl(\(.*\))) }/simd::load(io,block,\1,width,false)/;
+         /return Ok(index);/i\        if let Some(index) = in_group(io,block,\&key,tag_hash,group,probe_seq.pos,\&probe_seq,bucket_mask,width,Ghost(level),Ghost(want)) {'
   printf '        }\n'
   cat <<'LAW'
         let ghost witness = if step == stop.0 { Some(stop.1) } else { None };
 LAW
   sed -n '1833,1837p;1840p;1849p;1851,1855p' "$brown/raw.rs" |
     sed 's/likely(\(.*\))/\1/;
-         s/self.find_insert_index_in_group(\&group, \&probe_seq)/lookup::index_in_group(io,block,group,\&probe_seq,bucket_mask,width,Ghost(level),Ghost(witness))/;
-         s/group.match_empty().any_bit_set()/io.has_empty(block,group,count,width)/;
+         s/self.find_insert_index_in_group(\&group, \&probe_seq)/lookup::index_in_group(io,block,group,probe_seq.pos,\&probe_seq,bucket_mask,width,Ghost(level),Ghost(witness))/;
+         s/group.match_empty().any_bit_set()/lookup::has_empty(io,block,group,probe_seq.pos,count,width)/;
          s/return Err(self.fix_insert_index(insert_index));/let choice = lookup::fix_insert_index(io,block,insert_index,count,width,Ghost(free));\n                    proof { lookup::placed_index(count,width,used,hash,step,groups,insert_index,choice); }\n                    return Err(choice);/;
          s/probe_seq.move_next(self.bucket_mask);/assert(step < stop.0);\n            walk::move_next(\&mut probe_seq,bucket_mask,width,Ghost(level),Ghost(home as int),Ghost(step));\n            proof { step = step + 1; }/'
   printf '})\n'
@@ -531,10 +542,35 @@ body '49p' "$sse" |
   sed 's/unsafe { Group(x86::_mm_loadu_si128(ptr.cast())) }/io.load_group(block,at,width)/' > "$out/simd_sse_load.rs"
 body '70,71p' "$neon" |
   sed 's/neon::vceq_u8(self.0, neon::vdup_n_u8(tag.0))/io.compare_bytes(group,tag)/;
-       s/BitMask(neon::vget_lane_u64(neon::vreinterpret_u64_u8(cmp), \([^)]*\)))/io.neon_pack(cmp,\1)/' > "$out/simd_neon_match.rs"
+       s/BitMask(neon::vget_lane_u64(neon::vreinterpret_u64_u8(cmp), \([^)]*\)))/neon_compare(io,cmp,\1)/' > "$out/simd_neon_match.rs"
 body '83,84p' "$sse" |
   sed 's/x86::_mm_cmpeq_epi8(self.0, x86::_mm_set1_epi8(tag.0 as i8))/io.compare_bytes(group,tag)/;
-       s/BitMask(x86::_mm_movemask_epi8(cmp) as u16)/io.sse_pack(cmp) as u16 as u64/' > "$out/simd_sse_match.rs"
+       s/BitMask(x86::_mm_movemask_epi8(cmp) as u16)/sse_sign(io,cmp)/' > "$out/simd_sse_match.rs"
+body '52p' "$neon" |
+  sed 's/unsafe { Group(neon::vld1_u8(ptr.cast())) }/io.load_group(block,at,width)/' > "$out/simd_neon_aligned.rs"
+body '57p' "$sse" |
+  sed 's/unsafe { Group(x86::_mm_load_si128(ptr.cast())) }/io.load_group(block,at,width)/' > "$out/simd_sse_aligned.rs"
+body '79p' "$neon" > "$out/simd_empty.rs"
+body '92p' "$sse" | diff -u "$out/simd_empty.rs" -
+sed -i 's/self.match_tag(Tag::EMPTY)/simd::match_tag(io,group,width,super::super::live::empty_tag())/' "$out/simd_empty.rs"
+for predicate in special full; do
+  if [ "$predicate" = special ]; then lines='87,88p'; else lines='96,97p'; fi
+  body "$lines" "$neon" |
+    sed 's/neon::vcltz_s8(neon::vreinterpret_s8_u8(self.0))/io.neon_sign(group,true)/;
+         s/neon::vcgez_s8(neon::vreinterpret_s8_u8(self.0))/io.neon_sign(group,false)/;
+         s/BitMask(neon::vget_lane_u64(neon::vreinterpret_u64_u8(cmp), \([^)]*\)))/neon_compare(io,cmp,\1)/' > "$out/simd_neon_$predicate.rs"
+done
+body '108p' "$sse" |
+  sed 's/BitMask(x86::_mm_movemask_epi8(self.0) as u16)/io.sse_pack(group) as u16 as u64/' > "$out/simd_sse_special.rs"
+body '115p' "$sse" |
+  sed 's/BitMask(\(.*\))/(\1) as u64/;s/self.match_empty_or_deleted().0/(special as u16)/' > "$out/simd_sse_full.rs"
+body '34p' "$mask" | sed 's/self.0/word/' > "$out/simd_any.rs"
+{
+  printf '{\n'
+  sed -n '2646p' "$brown/raw.rs" | sed 's/unsafe { (\*self.ctrl(index)).is_full() }/let ctrl = io.byte(block,index);/'
+  sed -n '17p' "$brown/control/tag.rs" | sed 's/self.0/ctrl/'
+  printf '}\n'
+} > "$out/simd_full_byte.rs"
 for arch in neon sse2; do
   if [ "$arch" = neon ]; then file="$neon"; stride=8; bits=u64; outarch=neon
   else file="$sse"; stride=12; bits=u16; outarch=sse; fi

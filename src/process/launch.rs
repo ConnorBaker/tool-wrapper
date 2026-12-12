@@ -271,6 +271,8 @@ proof_trait! {
         spec {
             type Actor: crate::native_group::Observed;
             spec fn actor(&self) -> Self::Actor;
+            spec fn before_supervisor(command:&Self::Command) -> <Self::Command as HookTarget>::Image;
+            spec fn forked_image(&self) -> Option<<Self::Command as HookTarget>::Image>;
             spec fn state(&self) -> State<Self::Mask,Self::Action,Self::Error>;
             spec fn pipe_diagnostic() -> Self::Error;
             spec fn watches(mask: Self::Mask) -> bool;
@@ -305,6 +307,7 @@ proof_trait! {
             requires old(self).state().saved is Some, old(self).state().stage is Initial,
             ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
                 final(command).invocation() == (old(command).invocation().0,Some(group.configured())),
+                final(command).image() == old(command).image(),
                 final(command).captures() == old(command).captures(),
                 final(self).state() == (State { stage: Stage::Configured(group), ..old(self).state() }),
                 final(self).table() == old(self).table(), final(self).inherited() == old(self).inherited(),
@@ -317,6 +320,7 @@ proof_trait! {
                 final(command).invocation() == old(command).invocation(),
                 match r {
                     Ok(()) => inheritance::lease_capture(*file,old(command).captures(),final(command).captures())
+                        && final(command).image() == inheritance::supplied_image(old(command),final(command),true)
                         && final(command).lease_hook(0) == Some(final(command).captures().last())
                         && inheritance::duplicated_table::<<Self::Command as HookTarget>::File,Self::Error>(
                             old(self).table(),final(self).table(),file,Ok(*final(command).captures().last()[0])),
@@ -331,6 +335,7 @@ proof_trait! {
                 final(command).invocation() == old(command).invocation(),
                 final(command).captures() == old(command).captures(),
                 Self::registered(final(command),setup), final(self).table() == old(self).table(),
+                Self::before_supervisor(final(command)) == old(command).image(),
                 final(command).lease_hook(1) == old(command).lease_hook(0),
                 final(self).state() == (State { stage: Stage::Armed(old(self).state().stage->Configured_0), ..old(self).state() }),
         }
@@ -353,6 +358,7 @@ proof_trait! {
                 r matches Ok(child) ==> child.state().admission.pid > 0
                     && child.state().admission.group == old(self).state().stage->Armed_0
                     && final(self).invoked() == Some(old(command).invocation())
+                    && final(self).forked_image() == Some(Self::before_supervisor(old(command)))
                     && final(self).holds(child.state().admission)
                     && final(self).forked_mask() == Some(old(signals).child_observation().0.members())
                     && parent_without_peers(final(self).table(),child.state().admission.peers) == old(self).table()
@@ -383,6 +389,7 @@ proof_trait! {
                         child.chronology())),
             ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
                 r == child.state().unrestored_stop, final(self).invoked() == old(self).invoked(),
+                final(self).forked_image() == old(self).forked_image(),
                 signals::extended(old(signals),final(signals),0),
                 final(signals).phase() == signals::phase_at(old(signals),old(signals).observations().len() as int),
                 final(signals).child_observation().0.members() == child.calling_mask(),
@@ -401,6 +408,7 @@ proof_trait! {
                 signals::restoration(signals.phase(), setup.saved().1, setup.saved().2) is Some,
             ensures final(self).actor() == old(self).actor(),
                 final(self).invoked() == old(self).invoked(),
+                final(self).forked_image() == old(self).forked_image(),
                 final(self).inherited() == old(self).inherited(), final(self).table() == old(self).table(),
                 final(self).forked_mask() == old(self).forked_mask(),
                 final(self).state() == (State { saved: None, ..old(self).state() }),
@@ -440,6 +448,7 @@ verus! {
         }
         &&& stage matches Stage::Spawned(admission,_,_) ==> {
             let table = after.inherited()->Some_0.1;
+            &&& after.forked_image() == Some(inheritance::supplied_image(original,command,lease is Some))
             &&& after.inherited() matches Some((owner,_)) && owner == (admission.handle,admission.pid)
             &&& inheritance::captured_bindings(command.captures(),table)
             &&& match lease {

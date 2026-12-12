@@ -366,6 +366,9 @@ impl<F: OpenFile> Hook<F> {
 proof_trait! {
     pub(crate) trait HookTarget {
         spec {
+            type Image;
+            spec fn image(&self) -> Self::Image;
+            spec fn with_lease(image:Self::Image,owners:Seq<Arc<Self::File>>) -> Self::Image;
             spec fn captures(&self) -> Seq<Seq<Arc<Self::File>>>;
             spec fn invocation(&self) -> (int,Option<i32>);
             spec fn lease_hook(&self, trailing: int) -> Option<Seq<Arc<Self::File>>>;
@@ -374,6 +377,7 @@ proof_trait! {
         fn install(&mut self, hook: Hook<Self::File>) -> (r: ()) {
             requires !hook.armed(),
             ensures final(self).invocation() == old(self).invocation(),
+                final(self).image() == Self::with_lease(old(self).image(),hook.owners()),
                 final(self).captures() == old(self).captures().push(hook.owners()),
                 final(self).lease_hook(0) == Some(hook.owners()),
         }
@@ -392,6 +396,10 @@ pub(super) fn attach<C: HookTarget>(command: &mut C, files: &[Arc<C::File>]) {
 }
 
 verus! {
+    pub(crate) open spec fn supplied_image<C:HookTarget>(before:&C,after:&C,borrowed:bool) -> C::Image {
+        if borrowed { C::with_lease(before.image(),after.captures().last()) } else { before.image() }
+    }
+
     pub(crate) open spec fn lease_capture<F: OpenFile>(
         lease: F, before: Seq<Seq<Arc<F>>>, after: Seq<Seq<Arc<F>>>,
     ) -> bool {
@@ -411,6 +419,7 @@ verus! {
                 && old(duplicate).duplicates(*lease, Err(error))
                 && final(duplicate).table() == old(duplicate).table(),
             Ok(()) => lease_capture(*lease, old(command).captures(), final(command).captures())
+                && final(command).image() == supplied_image(old(command),final(command),true)
                 && final(command).lease_hook(0) == Some(final(command).captures().last())
                 && old(duplicate).duplicates(*lease, Ok(*final(command).captures().last()[0]))
                 && duplicated_table::<D::File,D::Error>(old(duplicate).table(),final(duplicate).table(),

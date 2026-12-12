@@ -141,6 +141,9 @@ impl CommandHook {
 pub(super) type ForkFields = ((int,Option<i32>),Seq<Capture>,(Seq<u8>,crate::execvp::Words),
     (crate::command_setup::Credentials,Option<Seq<u8>>));
 
+pub(super) type LaunchImage = (Seq<Capture>,(Seq<u8>,crate::execvp::Words),
+    (crate::command_setup::Credentials,Option<Seq<u8>>));
+
 pub(super) struct Command {
     pub(super) line: crate::command_runtime::CommandLine,
     pub(super) env: supervised_command::Environment,
@@ -157,6 +160,16 @@ pub(super) struct Command {
 
 impl HookTarget for Command {
     type File = Lease;
+    type Image = LaunchImage;
+
+    open spec fn image(&self) -> LaunchImage {
+        let fields = self.fork_fields();
+        (fields.1,fields.2,fields.3)
+    }
+
+    open spec fn with_lease(image:LaunchImage,owners:Seq<Arc<Lease>>) -> LaunchImage {
+        (image.0.push(Capture::Lease(owners)),image.1,image.2)
+    }
 
     closed spec fn invocation(&self) -> (int,Option<i32>) { (self.identity@,self.pgroup) }
 

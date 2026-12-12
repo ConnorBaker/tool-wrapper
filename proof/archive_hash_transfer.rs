@@ -10,7 +10,6 @@ mod cursor;
 pub(super) mod duplicate;
 #[path = "archive_hash_lookup.rs"]
 pub(super) mod lookup;
-pub(in crate::archive_api::thin_api) use cursor::Control;
 pub(in crate::archive_api::thin_api) use lookup::Table;
 use vstd::{prelude::*, std_specs::hash};
 
@@ -235,7 +234,7 @@ fn rehash_key<B:Buckets>(buckets:&B, data:&HashSet<Key>, index:usize, builder:Se
 
 pub(super) fn resize<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, capacity:usize, builder:Seed)
     -> (r:Result<(),Failure<B::Layout>>)
-    requires 0 < capacity, old(data)@.len() <= capacity, builder == buckets.seed(old(data)),
+    requires 0 < capacity, old(data)@.len() <= capacity, builder == buckets.seed(old(data)), super::ready(buckets,old(data)),
     ensures final(data)@ == old(data)@, buckets.seed(final(data)) == buckets.seed(old(data)),
         hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data)),
         buckets.layouts_and_memory_available() ==> r is Ok,
