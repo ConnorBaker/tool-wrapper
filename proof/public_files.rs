@@ -1,12 +1,8 @@
 //! Dispatch the public file helpers through the shared native file laws.
 
-use crate::artifact_exact_write::{
-    Error,
-    pwrite::{self, Scoped},
-};
+use crate::artifact_exact_write::pwrite::{self, Scoped};
 use crate::inputs::RewriteError;
 use crate::read_budget::{ReadSource, RegularFiles};
-use crate::response_diagnostic::{Category, IoDiagnostic, Literal};
 use crate::response_input::{
     self,
     response_open::{Namespace, Os, RegularInput, read_regular},
@@ -22,7 +18,7 @@ use crate::{
 };
 use crate::{
     inputs, read_budget,
-    staged::{self, Duplicate, OpenFile, Owners, Storage},
+    staged::{self, Duplicate, OpenFile, Owners, Storage, StoreError},
 };
 
 use std::sync::Arc;
@@ -38,7 +34,7 @@ verus! {
 
 type Stage<K> = LinuxDescriptors<K>;
 type Files<K> = Owners<Arc<Scoped<<K as Kernel>::File>>>;
-type Reserved<K> = Result<(Vec<u8>, Scoped<<K as Kernel>::File>), Error>;
+type Reserved<K> = inputs::ReservedInput<Scoped<<K as Kernel>::File>, Os<K>>;
 
 fn open_regular<N:Namespace>(io:&mut RegularInput<N>, path:&[u8]) -> (r:read_budget::OpenResult<RegularInput<N>>)
     requires old(io).events().len() == 0,
@@ -59,7 +55,7 @@ fn open_regular<N:Namespace>(io:&mut RegularInput<N>, path:&[u8]) -> (r:read_bud
     result
 }
 
-fn anonymous_file<K:Kernel>(storage:&mut Stage<K>, name:&[u8]) -> (r:Result<Scoped<K::File>,Error>)
+fn anonymous_file<K:Kernel>(storage:&mut Stage<K>, name:&[u8]) -> (r:Result<Scoped<K::File>,Os<K>>)
     ensures staged::created(old(storage),final(storage),name,r),
 {
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/public_anonymous.rs"))
@@ -88,7 +84,7 @@ spec fn returned<K:Kernel>(before:&K,after:&K,live:Files<K>,input:Option<Seq<u8>
 
 // Destruction and a returning callback can both run user code. Protect
 // the live owners, but take a new observation of the rest of the table.
-trait Rewrite: InputKernel+Kernel {
+trait Rewrite: Kernel {
     fn discard<C>(&mut self,files:&Files<Self>,unused:C)
         ensures returned(old(self),final(self),*files,None);
 
@@ -125,9 +121,9 @@ spec fn rewritten<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
                         Err(e) => r==Err(RewriteError::Edit(e)) && out==files && end==ready,
                         Ok(None) => r==Ok(None) && out==files && end==ready,
                         Ok(Some(image)) => match r {
-                            Ok(Some(p)) => staged::stored(files.0@,out.0@,image@,Result::<_,Os<K>>::Ok(p))
+                            Ok(Some(p)) => staged::stored(files.0@,out.0@,image@,Result::<_,StoreError<Os<K>>>::Ok(p))
                                 && staged::store_success(&ready,&end,name,image@,*out.0@.last()),
-                            Err(RewriteError::Store(e)) => out.0@==files.0@ && store_error(&ready,&end,name,image@,e),
+                            Err(RewriteError::Store(e)) => out.0@==files.0@ && staged::store_error(&ready,&end,name,Some(image@),e),
                             _ => false,
                         },
                     },
@@ -197,48 +193,10 @@ fn stage_rewrite<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
     (result,seen,ready)
 }
 
-pub(crate) trait InputKernel: Namespace<Handle=Self::Reader> + Sized {
-    type Reader: crate::response_input::Kernel<Error=Self::Source>;
-    type Source: Literal;
-
-    // Only the pinned core::io::Error::WRITE_ALL_EOF constant is needed.
-    fn write_all_eof() -> (e:Os<Self>)
-        ensures (e.category(),e.message())==include!(concat!(env!("RUST_RESPONSE_STAGE"),"/write-zero.rs")),
-            e.payload() is None, <Self::Reader as crate::response_input::Kernel>::raw_errno(e) is None;
-}
-
-// The positioned writer keeps just the standard error discriminant. Its
-// native store has no editor, so both possible cases have a standard source.
-pub(crate) open spec fn store_error<K:InputKernel+Kernel>(before:&LinuxDescriptors<K>,after:&LinuxDescriptors<K>,
-    name:&[u8],bytes:Seq<u8>,source:Os<K>) -> bool {
-    let code=<K::Reader as crate::response_input::Kernel>::raw_errno(source);
-    exists|e:Error| #[trigger] staged::store_error(before,after,name,bytes,e) && match e {
-        Error::Os(n) => source==K::os_error(n) && code==Some(n),
-        Error::WriteZero => code is None && source.payload() is None
-            && source.category() is WriteZero && source.message()==b"failed to write whole buffer"@,
-        Error::Other(_) => false,
-    }
-}
-
-pub(crate) fn stage<K:InputKernel+Kernel>(files:&mut Files<K>,storage:&mut LinuxDescriptors<K>,
-    name:&[u8],bytes:&[u8]) -> (r:Result<Vec<u8>,Os<K>>)
-    ensures staged::stored(old(files).0@,final(files).0@,bytes@,r),
-        r matches Err(e) ==> store_error(old(storage),final(storage),name,bytes@,e),
-        r is Ok ==> staged::store_success(old(storage),final(storage),name,bytes@,*final(files).0@.last()),
-{
-    match stage_raw(files,storage,name,bytes) {
-        Ok(path) => Ok(path),
-        Err(raw) => {
-            proof { crate::response_stage::storage_failure(old(storage),storage,name,bytes@,raw); }
-            Err(if let Error::Os(n)=raw { K::from_raw_os_error(n) } else { K::write_all_eof() })
-        }
-    }
-}
-
-fn stage_raw<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8], contents:&[u8]) -> (r:Result<Vec<u8>,Error>)
+pub(crate) fn stage<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8], contents:&[u8]) -> (r:Result<Vec<u8>,StoreError<Os<K>>>)
     ensures staged::stored(old(files).0@,final(files).0@,contents@,r),
         old(storage).releases().is_prefix_of(final(storage).releases()),
-        r matches Err(e) ==> staged::store_error(old(storage),final(storage),name,contents@,e),
+        r matches Err(e) ==> staged::store_error(old(storage),final(storage),name,Some(contents@),e),
         r is Ok ==> staged::store_success(old(storage),final(storage),name,contents@,*final(files).0@.last()),
 {
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/public_stage.rs"))

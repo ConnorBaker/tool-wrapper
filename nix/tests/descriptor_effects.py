@@ -50,11 +50,13 @@ def check(probe, directory):
     assert [event[:4] for event in events[6:]] == expected, events
 
     # A failed reserve stops before another owner or hook can be registered.
+    # The same errno can arise on either operation.
     # Enable stops on its first failure. Drop attempts every restoration even
     # after an error; the failed slot's flag stays clear.
     for index, error, kept, reply in [
-        (2, "ENOMEM", range(3), f"reserve {errno.ENOMEM}"),
-        (3, "EMFILE", range(4), f"reserve {errno.EMFILE}"),
+        (2, "ENOMEM", range(3), f"reserve Create {errno.ENOMEM}"),
+        (2, "EMFILE", range(3), f"reserve Create {errno.EMFILE}"),
+        (3, "EMFILE", range(4), f"reserve Duplicate {errno.EMFILE}"),
         (7, "EACCES", [*range(8), 9, 10, 11], f"exec {errno.EACCES} 1 1 1"),
         (10, "EIO", range(12), f"exec {errno.ENOENT} 1 0 1"),
     ]:

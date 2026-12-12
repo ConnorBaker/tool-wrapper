@@ -22,6 +22,7 @@ mod response_storage;
 use crate::read_budget;
 pub use crate::read_budget::{ReadError, ReadOperation};
 use crate::staged;
+pub use crate::staged::{StoreError, StoreOperation};
 
 use crate::artifact::Artifact;
 pub use crate::file_identity::Version as FileVersion;
@@ -73,8 +74,8 @@ impl InputFiles {
     /// Store the contents and return the inherited file's path as argument bytes.
     ///
     /// # Errors
-    /// Returns an error if creating the file or writing its contents fails.
-    pub fn stage(&mut self, name: &CStr, contents: &[u8]) -> io::Result<Vec<u8>> {
+    /// Identifies the failed create, write or duplicate operation and its original error.
+    pub fn stage(&mut self, name: &CStr, contents: &[u8]) -> Result<Vec<u8>, StoreError> {
         staged::store(&mut LinuxDescriptors, &mut self.0, name, contents)
     }
 
@@ -96,8 +97,8 @@ impl InputFiles {
     /// Positioned writes leave the command's file offset at the beginning.
     ///
     /// # Errors
-    /// Returns an error if creating the file or duplicating its descriptor fails.
-    pub fn reserve(&mut self, name: &CStr) -> io::Result<(Vec<u8>, File)> {
+    /// Identifies a failed create or duplicate operation. This method never writes.
+    pub fn reserve(&mut self, name: &CStr) -> Result<(Vec<u8>, File), StoreError> {
         inputs::reserve(&mut LinuxDescriptors, &mut self.0, name)
     }
 
@@ -579,7 +580,7 @@ mod tests {
     fn reserved_input_shares_its_offset_and_keeps_both_descriptors_close_on_exec() -> io::Result<()>
     {
         let mut inputs = InputFiles::default();
-        let (path, mut writer) = inputs.reserve(c"reserved")?;
+        let (path, mut writer) = inputs.reserve(c"reserved").map_err(|e| e.source)?;
         let mut retained = inputs.0[0].as_ref();
         assert_eq!(path, descriptor_path(retained).as_bytes());
         assert_eq!(

@@ -72,7 +72,9 @@ runCommand "rust-linux-strong-owners" { } ''
   # The Arc value view cannot see a leaked sibling of a moved owner.
   # Review creation and every use of the private vector in this bridge.
   awk '/^pub\(super\) fn (register|store)</,/^}/' "$wrapper/files/staged.rs" |
-    sha256sum | grep -Fxq "7a06f01cf59e43d72faf2292db64f91522dadce22ef8e6c49262d547bd81aecd  -"
+    sha256sum | grep -Fxq "2dacaadff3f51a75a10f87d0bdeb284f459efeb5ba8a41a89e59c6b204781e59  -"
+  awk '/^pub\(super\) fn reserve</,/^}/' "$wrapper/files/inputs.rs" |
+    sha256sum | grep -Fxq "5554dfd48e618881a29d7bcd713d711d2b3ec108c0725a659a57bb6621fd0411  -"
   grep -Fxq 'pub type InputFiles = staged::Owners<Arc<File>>;' "$wrapper/files.rs"
   grep -Fxq '        owned.extend_from_slice(files);' "$wrapper/files/inheritance.rs"
   grep -Fxq '        files: HookFiles::Owned(duplicate.above_stdio(lease)?),' "$wrapper/files/inheritance.rs"

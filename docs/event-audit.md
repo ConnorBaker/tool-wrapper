@@ -345,6 +345,23 @@ own lookup is outside the shim trace.
 
 ## Files and byte processing
 
+**A discarded vector still has a history.** Five of six client obligations
+failed against the earlier collector contract. For example, after a
+one-byte transfer followed by Linux `ENOMEM`, a client could not recover
+the byte and terminal cause together. The [collection law](../proof/response_input.rs)
+keeps every bounded request and its reply, even on failure. The [buffer
+reservation](../proof/response_take.rs) has a separate diagnosis without an
+OS code. Keeping only the errno or changing a received byte breaks
+the proof.
+
+**One errno can describe different storage failures.** The [hook
+trace](../nix/tests/descriptor_effects.py) injects `EMFILE` at creation
+and at duplication. Only the second case has a new writer to release.
+Swapping the tags or skipping either release on [stage](../src/files/staged.rs)
+or [reserve](../src/files/inputs.rs) breaks verification. Requiring a low
+writer on every failed duplication or a successful close reply also
+fails. [Failure histories](../proof/response_stage.rs)
+
 **The stream uses the opened file.** Removing the separate descriptor
 promises on the input and stream adapters exposed six proof failures.
 The [stream](../proof/response_input.rs) now projects the fd from the

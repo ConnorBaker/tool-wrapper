@@ -8,6 +8,41 @@ use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+/// The failed step of retaining an anonymous input.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(verus_keep_ghost), derive(Eq, PartialEq))]
+pub enum StoreOperation {
+    /// The kernel did not create the file.
+    Create,
+    /// Writing the contents stopped before completion.
+    Write,
+    /// No retained descriptor could be obtained for the completed file or writer.
+    Duplicate,
+}
+
+/// The first failure while storing or reserving an input.
+#[derive(Debug)]
+pub struct StoreError<E = std::io::Error> {
+    /// Which operation failed, independent of its error code.
+    pub operation: StoreOperation,
+    /// The original error from that operation.
+    pub source: E,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<E: std::fmt::Display> std::fmt::Display for StoreError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<E: std::error::Error + 'static> std::error::Error for StoreError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// Owns the descriptors named by prepared arguments.
 pub struct Owners<T>(pub(crate) Vec<T>);
 
@@ -113,9 +148,8 @@ proof_trait! {
         spec {
             // The actual outcomes of the creation and write operations used by the driver.
             spec fn creates(&self, after:&Self, name:N, result:Result<Self::File,Self::Error>) -> bool;
-            spec fn closes(&self, after:&Self, slot:u32, description:int) -> bool;
-            spec fn writes(&self, prior:Self::File, bytes:Seq<u8>,
-                result:Result<Self::File,Self::Error>) -> bool;
+            spec fn closes(&self, after:&Self, file:Self::File) -> bool;
+            spec fn writes(&self, prior:Self::File, file:Self::File, bytes:Seq<u8>, result:Result<(),Self::Error>) -> bool;
         }
         fn create(&mut self, name: N) -> (r: Result<Self::File, Self::Error>) {
             ensures retains(&old(self).descriptor_actor(),&final(self).descriptor_actor()),
@@ -124,14 +158,15 @@ proof_trait! {
         }
         fn write_at_zero(&self, file: &mut Self::File, contents: &[u8]) -> (r: Result<(), Self::Error>) {
             requires old(file).bytes().len() == 0,
-            ensures self.writes(*old(file),contents@,match r {Ok(_) => Ok(*final(file)), Err(e) => Err(e)}),
+            ensures self.writes(*old(file),*final(file),contents@,match r { Ok(()) => Ok(()), Err(e) => Err(e) }),
                 same_descriptor(old(file), final(file)), r is Ok ==> final(file).bytes() == contents@,
+                r is Err ==> final(file).bytes().is_prefix_of(contents@) && final(file).bytes().len() < contents.len(),
         }
         fn release(&mut self, file: Self::File) -> (r: ()) {
             requires file.slot() <= i32::MAX, old(self).table().contains_key(file.slot()),
                 old(self).table()[file.slot()].description == file.description(),
             ensures retains(&old(self).descriptor_actor(),&final(self).descriptor_actor()),
-                old(self).closes(final(self),file.slot(),file.description()),
+                old(self).closes(final(self),file),
                 final(self).table() == old(self).table().remove(file.slot()),
                 final(self).releases() == old(self).releases().push((file.slot(),file.description())),
         }
@@ -173,21 +208,34 @@ verus! {
         storage:&D, end:&D, file:D::File, result:Result<D::File,D::Error>,
     ) -> bool {
         &&& exists|copy:D| #[trigger] copied(storage,&copy,&file,result)
-            && copy.closes(end,file.slot(),file.description()) && end.table() == copy.table().remove(file.slot())
+            && copy.closes(end,file) && end.table() == copy.table().remove(file.slot())
         &&& end.releases() == storage.releases().push((file.slot(),file.description()))
     }
 
+    // None requests a separate writer. Some(empty) requests a finished, empty input.
     pub(super) open spec fn store_error<N,D:Storage<N>>(
-        storage:&D, end:&D, name:N, bytes:Seq<u8>, error:D::Error,
+        storage:&D, end:&D, name:N, image:Option<Seq<u8>>, failure:StoreError<D::Error>,
     ) -> bool {
         &&& retains(&storage.descriptor_actor(),&end.descriptor_actor())
         &&& end.table() == storage.table()
-        &&& created(storage,end,name,Err(error)) || exists|made:D,empty:D::File|
-            #[trigger] created(storage,&made,name,Ok(empty)) && (
-                (made.writes(empty,bytes,Err(error)) && made.closes(end,empty.slot(),empty.description())
-                    && end.releases() == storage.releases().push((empty.slot(),empty.description())))
-                || exists|filled:D::File| #[trigger] made.writes(empty,bytes,Ok(filled))
-                    && filled.slot() < 3 && copy_then_release::<N,D>(&made,end,filled,Err(error)))
+        &&& match failure.operation {
+            StoreOperation::Create => created(storage,end,name,Err(failure.source)),
+            StoreOperation::Write => image matches Some(bytes) && exists|made:D,empty:D::File,partial:D::File|
+                #[trigger] created(storage,&made,name,Ok(empty))
+                && made.writes(empty,partial,bytes,Err(failure.source)) && same_descriptor(&empty,&partial)
+                && partial.bytes().is_prefix_of(bytes) && partial.bytes().len() < bytes.len()
+                && #[trigger] made.closes(end,partial)
+                && end.releases() == storage.releases().push((partial.slot(),partial.description())),
+            StoreOperation::Duplicate => match image {
+                None => exists|made:D,writer:D::File| #[trigger] created(storage,&made,name,Ok(writer))
+                    && copy_then_release::<N,D>(&made,end,writer,Err(failure.source)),
+                Some(bytes) => exists|made:D,empty:D::File,filled:D::File|
+                    #[trigger] created(storage,&made,name,Ok(empty))
+                    && made.writes(empty,filled,bytes,Ok(())) && #[trigger] same_descriptor(&empty,&filled)
+                    && filled.bytes()==bytes && filled.slot()<3
+                    && copy_then_release::<N,D>(&made,end,filled,Err(failure.source)),
+            },
+        }
     }
 
     pub(super) open spec fn store_success<N,D:Storage<N>>(
@@ -199,7 +247,7 @@ verus! {
             Descriptor { description:retained.description(), close_on_exec:true })
         &&& exists|made:D, empty:D::File, filled:D::File|
             #[trigger] created(storage,&made,name,Ok(empty)) &&
-            #[trigger] made.writes(empty,bytes,Ok(filled)) && same_descriptor(&empty,&filled) &&
+            #[trigger] made.writes(empty,filled,bytes,Ok(())) && same_descriptor(&empty,&filled) && filled.bytes()==bytes &&
             if filled.slot() < 3 { copy_then_release::<N,D>(&made,end,filled,Ok(retained)) }
             else { retained == filled && *end == made }
     }
@@ -222,7 +270,7 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures stored(old(files)@, final(files)@, contents@, r),
         old(storage).releases().is_prefix_of(final(storage).releases()),
-        r matches Err(e) ==> store_error(old(storage),final(storage),name,contents@,e),
+        r matches Err(e) ==> store_error(old(storage),final(storage),name,Some(contents@),e),
         r is Ok ==> store_success(old(storage),final(storage),name,contents@,*final(files)@.last()),
 ))]
 pub(super) fn store<N, D: Storage<N>>(
@@ -230,14 +278,25 @@ pub(super) fn store<N, D: Storage<N>>(
     files: &mut Vec<Arc<D::File>>,
     name: N,
     contents: &[u8],
-) -> Result<Vec<u8>, D::Error> {
-    let mut file = storage.create(name)?;
+) -> Result<Vec<u8>, StoreError<D::Error>> {
+    let mut file = match storage.create(name) {
+        Ok(file) => file,
+        Err(source) => {
+            return Err(StoreError {
+                operation: StoreOperation::Create,
+                source,
+            });
+        }
+    };
     proof_decl! { let ghost made = *storage; }
     proof! { assert(created(old(storage),storage,name,Ok(file))); }
-    if let Err(error) = storage.write_at_zero(&mut file, contents) {
+    if let Err(source) = storage.write_at_zero(&mut file, contents) {
         storage.release(file);
         proof! { assert(storage.table() =~= old(storage).table()); }
-        return Err(error);
+        return Err(StoreError {
+            operation: StoreOperation::Write,
+            source,
+        });
     }
     proof_decl! { let ghost filled = file; }
     let (retained, replaced) = if file.raw_slot() < 3 {
@@ -250,7 +309,10 @@ pub(super) fn store<N, D: Storage<N>>(
                     assert(storage.table() =~= old(storage).table());
                     assert(copy_then_release::<N,D>(&made,storage,filled,Err(error)));
                 }
-                return Err(error);
+                return Err(StoreError {
+                    operation: StoreOperation::Duplicate,
+                    source: error,
+                });
             }
         }
     } else {
@@ -285,7 +347,7 @@ pub enum StageError<E> {
     /// The syntax refused this zero-based argument index before encoding.
     Word(usize),
     /// Creating, writing or retaining the encoded file failed.
-    Store(E),
+    Store(StoreError<E>),
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>

@@ -534,7 +534,7 @@ mod tests {
         let mut paths = Vec::new();
         for contents in [b"first".as_slice(), b"second"] {
             let mut inputs = InputFiles::default();
-            let word = inputs.stage(c"prepared", contents)?;
+            let word = inputs.stage(c"prepared", contents).map_err(|e| e.source)?;
             paths.push(PathBuf::from(OsStr::from_bytes(&word)));
             tool = tool.with_prepared_args(Some(PreparedArgs::new(vec![word.clone()], inputs)));
             tool = tool.with_prepared_args(None);

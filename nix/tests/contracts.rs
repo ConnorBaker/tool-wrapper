@@ -792,7 +792,9 @@ fn spawn_closed_stdio(
     hook: Option<&[u8]>,
 ) -> io::Result<i32> {
     let mut files = InputFiles::default();
-    let input = files.stage(c"stdio-spawn", b"staged contents")?;
+    let input = files
+        .stage(c"stdio-spawn", b"staged contents")
+        .map_err(|e| e.source)?;
     let mut tool = tool.with_prepared_args(Some(PreparedArgs::new(
         vec![b"read-staged-stdio".to_vec(), input],
         files,
@@ -863,7 +865,9 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
     // SAFETY: This isolated single-threaded fixture owns its standard streams.
     assert_eq!(unsafe { libc::close(2) }, 0);
     let mut files = InputFiles::default();
-    let path = files.stage(c"failed-exec-test", b"staged contents")?;
+    let path = files
+        .stage(c"failed-exec-test", b"staged contents")
+        .map_err(|e| e.source)?;
     let fd = std::path::Path::new(std::ffi::OsStr::from_bytes(&path))
         .file_name()
         .unwrap()

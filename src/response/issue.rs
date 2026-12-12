@@ -2,7 +2,7 @@
 
 use super::load::{FileError, LoadError};
 use super::replay::Failure;
-use crate::staged::StageError;
+use crate::staged::{StageError, StoreError};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -83,7 +83,7 @@ impl<E> Cause<E,E,E,E> {
             Self::Callback(e)
             | Self::Load(FileError { source: LoadError::Resolve(e)
                 | LoadError::Decode(e) | LoadError::Prepare(e), .. })
-            | Self::Stage(FileError { source: StageError::Store(e), .. })
+            | Self::Stage(FileError { source: StageError::Store(StoreError { source:e, .. }), .. })
             | Self::Grammar((_, GrammarError::Group(e) | GrammarError::Field(e)
                 | GrammarError::Replacement(e))) => Some(e),
             Self::Load(FileError {source: LoadError::Read(read),..}) => read.original(),
@@ -113,7 +113,7 @@ impl<E> Cause<E, E, E, E> {
                 LoadError::Read(read) => read.io_error(),
             },
             Self::Stage(file) => match &file.source {
-                StageError::Store(e) => Some(e),
+                StageError::Store(StoreError { source: e, .. }) => Some(e),
                 StageError::Word(_) => None,
             },
             Self::Grammar((
@@ -139,7 +139,7 @@ impl<E> Cause<E, E, E, E> {
 
 #[cfg(not(verus_keep_ghost))]
 mod diagnostic {
-    use super::{FileError, GrammarError, LoadError, StageError};
+    use super::{FileError, GrammarError, LoadError, StageError, StoreError};
     use crate::files::quoted_path;
     use crate::response::Error;
     use std::ffi::OsStr;
@@ -217,7 +217,7 @@ mod diagnostic {
                     ..
                 })
                 | Self::Stage(FileError {
-                    source: StageError::Store(e),
+                    source: StageError::Store(StoreError { source: e, .. }),
                     ..
                 })
                 | Self::Grammar((

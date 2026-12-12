@@ -598,6 +598,23 @@ runs or drops unused. Both the call and the destructor may change the
 table. A replacement must use a slot free after the call. A failed store
 preserves every binding at that point. [Rewrite law](../proof/public_files.rs)
 
+### Retaining an input
+
+The caller asks for either a writer or a finished byte image. An empty
+image is already finished. Success adds one owner of the named slot
+above stderr. A writer also gives the caller a separate descriptor for
+the same open file description. Both descriptors start at offset zero.
+
+Failure identifies the first failed operation and its original I/O cause.
+The operation fixes what has already happened, even when the errno is
+identical. Creation failed before the caller acquired a file. A failed
+fill left a strict prefix of a requested image. A failed duplicate
+followed either an empty writer or a completed image in a standard slot.
+The latter two failures release the candidate once. None appends an owner
+or changes a preexisting binding. These guarantees start after any editor
+or encoder effects. [Retention law](../src/files/staged.rs) ·
+[Descriptor and write observations](./io-model.md#anonymous-input-failures)
+
 ### Deriving store path recognition
 
 Store path recognition compares whole Unix path components in order.
@@ -1225,8 +1242,8 @@ The walker asks `Syntax::can_encode` once per occurrence in order. A first
 refusal ends that prefix, reports the zero-based position at the child's
 path and skips both encoding and storage. Otherwise it calls `Syntax::encode` once
 on the whole list, even for zero words. Storage uses that reply. On failure
-the staging call preserves earlier owners and reports the storage cause at
-the same path. The enclosing walk releases pending owners on error. These
+the staging call preserves earlier owners and reports the failed
+[operation and cause](#retaining-an-input) at the same path. The enclosing walk releases pending owners on error. These
 rules govern returning callbacks. The adapter owns their side effects.
 
 The built-in GNU grammar reports unsupported quoting at decode. It rejects

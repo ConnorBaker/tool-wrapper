@@ -4,7 +4,7 @@ use crate::issue::GrammarError;
 use crate::load::{FileError, LoadError};
 use crate::quoted_path::{self as quote, observed};
 use crate::read_budget::ReadError;
-use crate::staged::StageError;
+use crate::staged::{StageError, StoreError};
 use vstd::prelude::*;
 
 verus! {
@@ -15,17 +15,21 @@ broadcast use vstd::seq_lib::group_seq_properties;
 fn borrowed<T:?Sized>(v:&T) -> (r:&T) ensures r==v, { v }
 
 // Keep all undeclared standard kinds distinct through the opaque K.
-pub(crate) enum Category<K> { Other, InvalidData, InvalidInput, FileTooLarge, WriteZero, Remaining(K) }
+pub(crate) enum Category<K> {
+    Other, InvalidData, InvalidInput, FileTooLarge, WriteZero, OutOfMemory, Interrupted, Remaining(K),
+}
 pub(crate) type Diagnostic<E> = crate::issue::Cause<E,E,E,E>;
 
 pub(crate) trait IoDiagnostic: Sized {
     type Rest;
+    spec fn raw_errno(&self) -> Option<i32>;
     spec fn category(&self) -> Category<Self::Rest>;
     spec fn payload(&self) -> Option<Diagnostic<Self>>;
 
+    fn raw_os_error(&self) -> (code:Option<i32>) ensures code==self.raw_errno();
     fn kind(&self) -> (k:Category<Self::Rest>) ensures k==self.category();
     fn new(k:Category<Self::Rest>,error:Diagnostic<Self>) -> (r:Self)
-        ensures r.category()==k, r.payload()==Some(error);
+        ensures r.category()==k, r.payload()==Some(error), r.raw_errno() is None;
 }
 
 // Both built-in rejections preserve their original io::Error, including
@@ -58,7 +62,7 @@ impl<E> Diagnostic<E> {
     { include!(concat!(env!("RUST_RESPONSE_WALKER"),"/issue-kind.rs")) }
 
     pub(crate) fn into_io_error(self) -> (r:E) where E:IoDiagnostic,
-        ensures r.category()==self.classification(), r.payload()==Some(self),
+        ensures r.category()==self.classification(), r.payload()==Some(self), r.raw_errno() is None,
     { include!(concat!(env!("RUST_RESPONSE_WALKER"),"/issue-into_io_error.rs")) }
 }
 
@@ -146,7 +150,7 @@ impl<E> Diagnostic<E> {
 pub(crate) trait ReadDiagnostic: IoDiagnostic {
     spec fn read_payload(&self) -> Option<ReadError<Self>>;
     fn new_read(k:Category<Self::Rest>, e:ReadError<Self>) -> (r:Self)
-        ensures r.category()==k, r.read_payload()==Some(e);
+        ensures r.category()==k, r.read_payload()==Some(e), r.raw_errno() is None;
 }
 
 impl<E> ReadError<E> {
@@ -189,8 +193,21 @@ impl<E> ReadError<E> {
 
     pub(crate) fn into_io_error(self) -> (r:E) where E:ReadDiagnostic,
         ensures r.category()==self.classification(),
-            match self { Self::Io(_,e) => r==e, _ => r.read_payload()==Some(self) },
+            match self { Self::Io(_,e) => r==e, _ => r.read_payload()==Some(self) && r.raw_errno() is None },
     { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/read-into_io_error.rs")) }
+}
+
+impl<E> StoreError<E> {
+    fn source(&self) -> (e:Option<&E>)
+        ensures e==Some(&self.source),
+    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/store-source.rs")) }
+
+    fn fmt<U:quote::Unicode,W:Formatter<E,U>>(&self, f:&mut W, call:&mut Ghost<Call<E,W::Error>>)
+        -> (r:Result<(),W::Error>)
+        requires old(f).failure() is None, old(call)@ is None,
+        ensures final(call)@==Some((self.source,old(f).accepted(),r))
+            && old(f).accepted().is_prefix_of(final(f).accepted()) && final(f).failure()==r.err(),
+    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/store-fmt.rs")) }
 }
 
 impl<E> RewriteError<E> {
@@ -202,7 +219,7 @@ impl<E> RewriteError<E> {
         ensures match self.original() {
             Some(e) => r==*e,
             None => self matches Self::Read(read)
-                && r.read_payload()==Some(read) && r.category()==read.classification(),
+                && r.read_payload()==Some(read) && r.category()==read.classification() && r.raw_errno() is None,
         },
     { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/rewrite-into_io_error.rs")) }
 

@@ -1,5 +1,6 @@
 //! Cap conservation in the pinned std Read implementations for Take.
 
+use crate::response_diagnostic::IoDiagnostic;
 use vstd::prelude::*;
 
 verus! {
@@ -18,8 +19,11 @@ impl<E> Transfer<E> {
         match self.reply { Ok(bytes)=>bytes,Err(_)=>Seq::empty() }
     }
 
-    pub(super) open spec fn fits(self, fd:i32)->bool {
-        self.fd==fd && self.count==requested(self.available) && self.bytes().len()<=self.count
+    pub(super) open spec fn fits<R:Reader<Error=E>>(self, source:&R, prior:Seq<Self>)->bool where E:IoDiagnostic {
+        &&& self.fd==source.fd() && self.count==requested(self.available) && self.count>0
+        &&& collected(prior).len()+self.available<=R::ceiling(source.scope())
+        &&& self.bytes().len()<=self.count
+        &&& self.reply matches Err(e) ==> e.raw_errno() is Some
     }
 
     pub(super) open spec fn returned(self, raw:i64)->bool {
@@ -113,7 +117,9 @@ broadcast use vstd::seq_lib::group_seq_properties;
 pub(super) trait Reader {
     type Scope;
     spec fn scope(&self) -> Self::Scope;
-    type Error;
+    // Maximum cumulative byte count, including any earlier history.
+    spec fn ceiling(scope:Self::Scope)->int;
+    type Error: IoDiagnostic;
     spec fn fd(&self)->i32;
     spec fn reads(&self) -> Seq<Transfer<Self::Error>>;
     spec fn interruptions_left(&self) -> nat;
@@ -130,6 +136,7 @@ pub(super) trait Reader {
                 reply: match r { Ok(n) => Ok(final(buf)@.take(n as int)), Err(e) => Err(e) },
             }),
             r matches Ok(n) ==> n <= requested(max),
+            r matches Err(e) ==> e.raw_errno() is Some,
             r matches Err(e) && Self::retryable(e) ==>
                 final(self).interruptions_left() < old(self).interruptions_left();
 
@@ -146,6 +153,7 @@ pub(super) trait Reader {
                 reply: match r {Ok(())=>Ok(final(buf).bytes@.skip(old(buf).used as int)),Err(e)=>Err(e)},
             }),
             r is Err ==> final(buf).used==old(buf).used,
+            r matches Err(e) ==> e.raw_errno() is Some,
             r matches Err(e) && Self::retryable(e) ==>
                 final(self).interruptions_left() < old(self).interruptions_left();
 }
@@ -176,9 +184,9 @@ pub(super) open spec fn receipts<R:Reader>(initial:Seq<Transfer<R::Error>>,sourc
     &&& initial.is_prefix_of(log)
     &&& forall|i:int| initial.len()<=i<log.len() ==> {
         let row=#[trigger] log[i];
-        &&& row.fits(source.fd())
+        &&& row.fits(source,log.take(i))
         &&& i+1<log.len() ==> match row.reply {
-            Ok(bytes)=>row.count==0 || bytes.len()>0,
+            Ok(bytes)=>bytes.len()>0,
             Err(e)=>R::retryable(e),
         }
     }
@@ -192,11 +200,11 @@ pub(super) open spec fn pending<R:Reader>(initial:Seq<Transfer<R::Error>>,source
 }
 
 proof fn advance<R:Reader>(initial:Seq<Transfer<R::Error>>,start:&R,end:&R)
-    requires pending(initial,start), start.fd()==end.fd(),
+    requires pending(initial,start), start.fd()==end.fd(), start.scope()==end.scope(),
         start.reads()!=end.reads() ==> {
             let row=end.reads().last();
             &&& end.reads()==start.reads().push(row)
-            &&& row.fits(start.fd())
+            &&& row.fits(start,start.reads())
         },
     ensures receipts(initial,end), initial.len()<=end.reads().len(),
 {
@@ -207,16 +215,17 @@ proof fn advance<R:Reader>(initial:Seq<Transfer<R::Error>>,start:&R,end:&R)
         assert(b.take(initial.len() as int) =~= initial);
         assert forall|i:int| initial.len()<=i<b.len() implies ({
             let row=#[trigger] b[i];
-            &&& row.fits(end.fd())
+            &&& row.fits(end,b.take(i))
             &&& i+1<b.len() ==> match row.reply {
-                Ok(bytes)=>row.count==0 || bytes.len()>0,
+                Ok(bytes)=>bytes.len()>0,
                 Err(e)=>R::retryable(e),
             }
         }) by {
             if i<a.len() {
                 assert(b[i]==a[i]);
+                assert(b.take(i) =~= a.take(i));
                 if i+1==a.len() {assert(a[i]==a.last());}
-            } else { assert(b[i]==b.last()); }
+            } else { assert(b[i]==b.last()); assert(b.take(i) =~= a); }
         }
     }
 }
@@ -239,7 +248,7 @@ impl Take {
         }
         &&& end.scope() == start.scope() && end.fd()==start.fd()
         &&& (r matches Err(e) && R::retryable(e) ==> end.interruptions_left() < start.interruptions_left())
-        &&& r is Err ==> bytes.len()==0
+        &&& r matches Err(e) ==> bytes.len()==0 && e.raw_errno() is Some
         &&& after.limit + bytes.len() == before.limit
         &&& collected(end.reads()) == collected(start.reads()) + bytes
     }
@@ -269,8 +278,13 @@ impl Take {
 }
 
 
+// The pinned conversion produces a simple OutOfMemory error on a
+// returning Vec reservation failure. Linux ENOMEM carries an OS code.
+pub(super) open spec fn reservation<T,E:IoDiagnostic>(r:Result<T,E>,e:E)->bool {
+    r==Err(e) && e.category() is OutOfMemory && e.raw_errno() is None && e.payload() is None
+}
+
 pub(super) trait Buffer<E> {
-    // The pinned TryReserveError conversion constructs ErrorKind::OutOfMemory.
     spec fn out_of_memory() -> E;
     spec fn reservation_failed(&self) -> bool;
     fn fresh() -> (r: Self) where Self:Sized ensures r.bytes() == Seq::<u8>::empty(), r.room() == 0, !r.reservation_failed();
@@ -282,12 +296,12 @@ pub(super) trait Buffer<E> {
     fn len(&self) -> (n: usize) ensures n == self.bytes().len();
     fn capacity(&self) -> (n: usize) ensures n == self.room();
 
-    fn try_reserve(&mut self, additional: usize) -> (r: Result<(), E>)
+    fn try_reserve(&mut self, additional: usize) -> (r: Result<(), E>) where E:IoDiagnostic,
         requires valid_contents(old(self).bytes().len(), old(self).room()),
         ensures valid_contents(final(self).bytes().len(), final(self).room()), final(self).bytes() == old(self).bytes(),
             final(self).room() >= old(self).room(),
             final(self).reservation_failed()==(r is Err),
-            r is Err ==> r==Err(Self::out_of_memory()),
+            r is Err ==> reservation(r,Self::out_of_memory()),
             r is Ok ==> final(self).room() >= final(self).bytes().len() + additional;
 
     fn extend(&mut self, probe: &[u8], count: usize)
@@ -325,6 +339,7 @@ fn small_probe_read<R:Reader,B:Buffer<R::Error>>(r: &mut Take, source: &mut R, b
     Ghost(history): Ghost<Seq<Transfer<R::Error>>>, Ghost(limit): Ghost<u64>) -> (result: Result<usize, R::Error>)
     requires valid(old(buf)), !old(buf).reservation_failed(), pending(history,old(source)),
         accounts(old(r),old(source),old(buf),collected(history),limit),
+        collected(old(source).reads()).len()+old(r).limit<=R::ceiling(old(source).scope()),
     ensures valid(final(buf)), final(buf).room() >= old(buf).room(),
         receipts(history,final(source)), final(source).fd()==old(source).fd(), !final(buf).reservation_failed(),
         result matches Ok(n) && n>0 ==> pending(history,final(source)),
@@ -352,6 +367,7 @@ fn small_probe_read<R:Reader,B:Buffer<R::Error>>(r: &mut Take, source: &mut R, b
 fn retry<R:Reader>(r:&mut Take,source:&mut R,cursor:&mut Cursor,
     Ghost(history):Ghost<Seq<Transfer<R::Error>>>) -> (result:Result<(),R::Error>)
     requires pending(history,old(source)),old(cursor).valid(),old(cursor).used==0,old(cursor).available>0,
+        collected(old(source).reads()).len()+old(r).limit<=R::ceiling(old(source).scope()),
     ensures final(source).scope()==old(source).scope(), final(source).fd()==old(source).fd(),
         receipts(history,final(source)), terminal_read_error(history.len(),final(source))==result.err(),
         final(cursor).valid(), final(cursor).used<=old(cursor).available,
@@ -368,11 +384,12 @@ fn retry<R:Reader>(r:&mut Take,source:&mut R,cursor:&mut Cursor,
 fn default_read_to_end<R: Reader, B: Buffer<R::Error>>(r: &mut Take, source: &mut R, buf: &mut B)
     -> (result: Result<usize, R::Error>)
     requires valid(old(buf)), !old(buf).reservation_failed(), old(buf).bytes().len()==0,
+        collected(old(source).reads()).len()+old(r).limit<=R::ceiling(old(source).scope()),
     ensures valid(final(buf)), final(source).scope() == old(source).scope(),
         result is Ok && final(r).limit > 0 ==> reached_eof(old(source).reads().len(),final(source)),
         receipts(old(source).reads(),final(source)), final(source).fd()==old(source).fd(),
         if final(buf).reservation_failed() {
-            result==Err(B::out_of_memory()) && pending(old(source).reads(),final(source))
+            reservation(result,B::out_of_memory()) && pending(old(source).reads(),final(source))
         } else { terminal_read_error(old(source).reads().len(),final(source))==result.err() },
         accounts(final(r), final(source), final(buf), collected(old(source).reads()),
             old(r).limit),
@@ -391,12 +408,13 @@ fn default_read_to_end<R: Reader, B: Buffer<R::Error>>(r: &mut Take, source: &mu
 pub(super) fn read_to_end_capped<R:Reader,B:Buffer<R::Error>>(source: &mut R, limit: u64, buf: &mut B)
     -> (r: Result<usize, R::Error>)
     requires old(buf).bytes().len() == 0, old(buf).room() == 0, !old(buf).reservation_failed(),
+        collected(old(source).reads()).len()+limit<=R::ceiling(old(source).scope()),
     ensures final(source).scope() == old(source).scope(),
         final(buf).bytes().len() <= limit,
         r is Ok && final(buf).bytes().len() < limit ==> reached_eof(old(source).reads().len(),final(source)),
         receipts(old(source).reads(),final(source)), final(source).fd()==old(source).fd(),
         if final(buf).reservation_failed() {
-            r==Err(B::out_of_memory()) && pending(old(source).reads(),final(source))
+            reservation(r,B::out_of_memory()) && pending(old(source).reads(),final(source))
         } else { terminal_read_error(old(source).reads().len(),final(source))==r.err() },
         collected(final(source).reads()) == collected(old(source).reads()) + final(buf).bytes(),
         r matches Ok(n) ==> final(buf).bytes().len() == n,

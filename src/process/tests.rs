@@ -28,7 +28,11 @@ fn probe_staged_input() -> io::Result<()> {
 #[test]
 fn the_relocated_vendor_inherits_the_installed_name_and_staged_input() -> io::Result<()> {
     let mut inputs = InputFiles::default();
-    let path = OsString::from_vec(inputs.stage(c"descriptor-isolation", b"staged input")?);
+    let path = OsString::from_vec(
+        inputs
+            .stage(c"descriptor-isolation", b"staged input")
+            .map_err(|e| e.source)?,
+    );
     let executable = env::current_exe()?;
     let mut tool = Tool {
         name: OsString::from("probe"),

@@ -13,6 +13,7 @@ use crate::native_direct_output::{
 use crate::read_budget::{
     self, FileEvent, ReadError, ReadOperation, ReadSource, ReadState, RegularFiles,
 };
+use crate::response_diagnostic::IoDiagnostic;
 use vstd::prelude::*;
 
 verus! {
@@ -30,14 +31,14 @@ pub(crate) trait Namespace: PathIo {
 
     spec fn os_error(errno: i32) -> <Self::Handle as Kernel>::Error;
     fn from_raw_os_error(errno: i32) -> (e: <Self::Handle as Kernel>::Error)
-        ensures e == Self::os_error(errno), Self::Handle::raw_errno(e) == Some(errno);
+        ensures e == Self::os_error(errno), e.raw_errno() == Some(errno);
 
 }
 
 pub(crate) type Os<N> = <<N as Namespace>::Handle as Kernel>::Error;
 
 spec fn refused<N:Namespace,T>(r:Result<T,Os<N>>,errno:i32) -> bool {
-    r == Err(N::os_error(errno)) && N::Handle::raw_errno(r->Err_0) == Some(errno)
+    r == Err(N::os_error(errno)) && r->Err_0.raw_errno() == Some(errno)
 }
 
 fn io_result<N:Namespace,T>(raw:Result<T,i32>) -> (r:Result<T,Os<N>>)
@@ -177,11 +178,11 @@ impl<N: Namespace> RegularInput<N> {
                 #[trigger] followed_entry(abi,path,seen.skip(from),Ok(info)),
             ReadError::OpenedNotRegular => n>=from+2 &&
                 (seen[n-2].1 matches Reply::Metadata(s) && !entry_value(s).regular),
-            ReadError::Io(ReadOperation::Lookup,e) => N::Handle::raw_errno(e) matches Some(code)
+            ReadError::Io(ReadOperation::Lookup,e) => e.raw_errno() matches Some(code)
                 && followed_entry(abi,path,seen.skip(from),Err(code)),
-            ReadError::Io(ReadOperation::Open,e) => N::Handle::raw_errno(e) matches Some(code)
+            ReadError::Io(ReadOperation::Open,e) => e.raw_errno() matches Some(code)
                 && code!=4 && n>from && seen.last()==(input_call(abi,path),Reply::Error(code)),
-            ReadError::Io(ReadOperation::Metadata,e) => N::Handle::raw_errno(e) matches Some(code)
+            ReadError::Io(ReadOperation::Metadata,e) => e.raw_errno() matches Some(code)
                 && n>=from+2 && seen[n-2].1==Reply::Error(code),
             ReadError::Io(op,e) => self.retired() matches Some(f) && f.state()==ReadState::Failed(op,e),
             ReadError::TooLarge{measured,..} => self.retired() matches Some(f) && f.state()==ReadState::AtEnd(measured),

@@ -430,7 +430,11 @@ fn replacements_keep_their_word_role_in_argv_and_response_files() {
         ] {
             let mut staged = None;
             let error = rewrite(&args, Gnu, Limits::default(), |_, files| {
-                staged = Some(files.stage(c"invalid-replacement-test", word)?);
+                staged = Some(
+                    files
+                        .stage(c"invalid-replacement-test", word)
+                        .map_err(|e| e.source)?,
+                );
                 Ok(Some(word.to_vec()))
             })
             .err()
@@ -466,7 +470,7 @@ fn replacements_keep_their_word_role_in_argv_and_response_files() {
 fn discards_inputs_staged_by_rejected_edits() {
     let args = [b"drop".to_vec(), b"keep".to_vec()];
     let prepared = rewrite(&args, Gnu, Limits::default(), |word, files| {
-        let path = files.stage(c"tentative-edit", word)?;
+        let path = files.stage(c"tentative-edit", word).map_err(|e| e.source)?;
         Ok((word == b"keep").then_some(path))
     })
     .unwrap()
@@ -486,7 +490,10 @@ fn later_edits_cannot_clear_earlier_staged_inputs() -> Result<(), Box<dyn std::e
         if word == b"second" {
             *files = InputFiles::default();
         }
-        files.stage(c"retained-edit", word).map(Some)
+        files
+            .stage(c"retained-edit", word)
+            .map_err(|e| e.source)
+            .map(Some)
     })?
     .unwrap();
 
@@ -512,7 +519,9 @@ fn break_in_nested_file_discards_edits_and_stops_traversal() {
     let mut staged = Vec::new();
     let prepared = rewrite_until(&args, Gnu, Limits::default(), |word, files| match word {
         b"edit" => {
-            let path = files.stage(c"discard-on-break", b"replacement")?;
+            let path = files
+                .stage(c"discard-on-break", b"replacement")
+                .map_err(|e| e.source)?;
             staged.push(path.clone());
             Ok(ControlFlow::Continue(Some(path)))
         }
@@ -1020,7 +1029,7 @@ fn rewrite_drops_the_editor_before_discarding_retained_inputs() {
             assert_eq!(editor.retained.strong_count(), 1);
             return Err(io::Error::other("later failure"));
         }
-        let path = files.stage(c"editor-drop", word)?;
+        let path = files.stage(c"editor-drop", word).map_err(|e| e.source)?;
         editor.retained = Arc::downgrade(&files.0[0]);
         Ok(Some(path))
     });

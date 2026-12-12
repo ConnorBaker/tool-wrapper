@@ -132,7 +132,7 @@ fn staged<const FAILS: bool>() -> bool {
     assert!(CLOSES.load(Relaxed) == 1);
     let covered = if FAILS {
         assert!(
-            matches!(result, Err(crate::staged::StageError::Store(e)) if e.raw_os_error() == Some(errno))
+            matches!(result, Err(crate::staged::StageError::Store(e)) if e.operation == crate::staged::StoreOperation::Write && e.source.raw_os_error() == Some(errno))
         );
         assert!(inputs.0.len() == 1 && STEP.load(Relaxed) == WROTE_TAIL);
         errno == libc::EIO

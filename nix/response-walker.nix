@@ -46,7 +46,7 @@ runCommand "native-response-walker-branches" { } ''
   } > response_error
   awk '/^    impl fmt::Display for Error [{]$/,/^    }$/' ${../src/response/issue.rs} > response_display
   sha256sum --check --strict <<'HASHES'
-  9b242503008c039080540ed301dcb2e44dabb151bb238a1be054b7646dab97c4  response_display
+  0ff293f0d9d077456dba0ec669ee5e5b43e1cffe51bc54b8835e8e7b295b6efb  response_display
   6d7b90d87b6364923855e02cde89fbc61be8617d5fb8989ec4fc957d7ba728b8  response_error
   383446cccaad6f3192dfd0a8b266d36c614e60269eb793564d02375626d7a83e  rewrite_all
   6d1c59266a0a51f9e3c317c51012f99fbefc53de38febacff28d5bc16de6274c  visit_all
@@ -125,7 +125,11 @@ runCommand "native-response-walker-branches" { } ''
   test "$(sed -n '/^impl.*replay::\(Traversal\|Session\)/,/^}/p' "$local" | grep -w edit)" = "$(sed -n '8p' apply)"
   test "$(sed -n '10,11p' apply)" = '        drop(staged);
           result'
-  test "$(sed -n '17p' ${../src/files/staged.rs})" = '        Self(Vec::new())'
+  test "$(sed -n '/^impl<T> Default for Owners<T> {$/,/^}$/p' ${../src/files/staged.rs})" = 'impl<T> Default for Owners<T> {
+      fn default() -> Self {
+          Self(Vec::new())
+      }
+  }'
   {
     echo '{'
     sed -n '7,9p' apply | sed -e 's/InputFiles::default()/Owners(Vec::new())/' \

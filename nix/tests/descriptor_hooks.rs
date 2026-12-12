@@ -14,7 +14,11 @@ pub(super) fn probe(mut tool: Tool, missing: &Path) -> io::Result<i32> {
         let (path, mut writer) = match files.reserve(name) {
             Ok(pair) => pair,
             Err(error) => {
-                println!("reserve {}", error.raw_os_error().unwrap());
+                println!(
+                    "reserve {:?} {}",
+                    error.operation,
+                    error.source.raw_os_error().unwrap()
+                );
                 return Ok(0);
             }
         };

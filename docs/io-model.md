@@ -103,7 +103,8 @@ same open file description and the Linux seek and errno contracts hold.
 The pinned standard-library `Take` limits both the stack probe and the
 borrowed-buffer read. Each call lowers the remaining allowance by exactly
 the bytes it receives. Exhausting the allowance prevents another underlying
-read. The pinned collector appends those bytes in their observed order,
+read. Every underlying request has a positive count within the unspent cap.
+The pinned collector appends those bytes in their observed order,
 including bytes already received when an error stops collection. A terminal
 read error returns its original cause after that commit. On success the
 count is exactly the appended prefix length. A success short of the cap
@@ -119,6 +120,14 @@ queries the errno from that attempt and leaves the buffered cursor
 unadvanced. The proof uses Linux's raw-read and buffer-initialization
 contracts and the borrowed-buffer and Vec memory contracts. Linux fixtures distinguish retry of an interrupted
 buffered read and a terminal error after a successfully read prefix.
+
+A failed collection can have a nonempty transfer history. It returns no
+partial vector and leaves the caller’s inspection allowance unchanged.
+An OS read failure keeps its raw errno, including `ENOMEM`. A returning
+`Vec::try_reserve` refusal uses the standard `OutOfMemory` conversion,
+which has no raw errno and cannot be retried as an interruption. The
+proof relies on that representation contract at the failed reservation.
+Infallible growth may abort. Earlier successful includes retain their debit.
 
 Response admission and collection return if each underlying syscall and
 runtime operation returns and each repeated request receives finitely
@@ -344,18 +353,36 @@ I/O safety, including the obligation of unsafe code to respect owned slots.
 [Registration](../src/files/staged.rs) [Rust I/O safety](https://doc.rust-lang.org/std/io/index.html#io-safety)
 [Rust Arc](https://doc.rust-lang.org/std/sync/struct.Arc.html)
 
+### Anonymous input failures
+
+A `StoreError` reports an operation and its original error. The descriptor
+history starts at the storage request, after any callbacks. The file’s
+positioned writes belong to the new open file description.
+
+| Operation | Descriptor history through return | Writes before release |
+| --- | --- | --- |
+| `Create` | Failed `memfd_create` | None |
+| `Write` | Create, then close the new slot | The last request starts at the first missing byte. It returned zero or failed with a non-interruption error. |
+| `Duplicate` | Create, failed `F_DUPFD_CLOEXEC` with minimum 3, then close the new slot | A staged image is complete. A reserved writer is still empty. |
+
+A close attempt releases the slot under the Linux contract. Its own error
+cannot replace the storage failure. The earlier owners survive and the
+descriptor table returns to its state at this request. No such restoration
+is promised for an editor or encoder’s own changes.
+
 Response staging writes to an empty close-on-exec memfd at offset zero.
 The same positioned-write law covers overwriting a known artifact extent
 and growing a buffered anonymous file. Each positive write commits the
 reported prefix of the remaining encoded bytes. An interrupted write
 retries that suffix and offset. Zero progress yields `WriteZero` and a
-terminal OS error retains its errno. Both failures close the unpublished
-candidate and preserve earlier owners. If the candidate is below slot
+terminal OS error retains its errno. If the candidate is below slot
 three, duplication keeps its open file description, bytes and offset.
 The original slot is released after registering the duplicate. A failed
 duplication releases the original slot and leaves the owner sequence intact.
 [Native staging](../proof/response_stage.rs) [Positioned write](../proof/artifact_exact_write.rs)
 [Linux response fixture](../nix/tests/response.py)
+
+### Retained owners and command hooks
 
 The response owner checks distinguish returning a path from transferring
 the allocation that keeps that path usable. At the public rewrite boundary
@@ -413,8 +440,8 @@ original new writer and appends a distinct slot above stderr for the same
 description. Both slots start close-on-exec with offset zero. The path names
 the appended slot, and a positioned write through the writer leaves the
 shared cursor unchanged. A failed duplicate releases that writer, restores
-the initial table and retains no new owner. Creation or duplication returns
-the original error.
+the initial table and retains no new owner. The operation tag distinguishes
+this failure from a failed create even when both return the same errno.
 
 A staged rewrite starts with one descriptor table. The read restores it
 before the wrapper calls the editor with the complete input or drops the

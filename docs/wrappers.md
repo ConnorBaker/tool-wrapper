@@ -119,7 +119,7 @@ Match the operation before choosing how to report it.
 - `Grammar` distinguishes grouping, field selection, replacement validation
   and traversal errors, including failure to rebase an earlier include.
 - `Stage` identifies a rejected word by its zero-based position in the
-  changed file, or carries the storage error.
+  changed file, or carries the same storage failure as `InputFiles::stage`.
 
 Use `path()` for the filename when known and `io_error()` for the original
 I/O cause. A CLI returning `io::Result` can use
@@ -134,6 +134,15 @@ match `files::RewriteError::{Read, Edit, Store}` first. An editor can return
 the same errno as a missing file. Both error types expose `io_error()`.
 Their `into_io_error()` methods return the original I/O error if present
 and wrap a structural read rejection as a typed payload.
+
+When `InputFiles::stage` or `reserve` fails, match the `operation`
+field of `files::StoreError` against `files::StoreOperation` variants
+`Create`, `Write` or `Duplicate`.
+A reservation never writes. The `Store` cases of `RewriteError` and
+`response::StageError` carry this same pair of operation and cause.
+A command that needs only the original I/O error can use
+`.map_err(|failure| failure.source)`. That discards the operation.
+[Anonymous input failures](./io-model.md#anonymous-input-failures)
 
 Use `response::visit_until` or `response::rewrite_until` when a tool option
 bypasses the adapter's work. The callback can return `ControlFlow::Break(())`

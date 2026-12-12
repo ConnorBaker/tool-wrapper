@@ -18,26 +18,29 @@ runCommand "native-response-stage-branches" { } ''
   awk '/^pub fn descriptor_path\(/,/^}/' "$local" > descriptor_path
   awk '/^impl.*ReadError/,/^}/' ${../src/files/read_error.rs} > read_error
   awk '/^impl.*RewriteError/,/^}/' ${../src/files/inputs.rs} > rewrite_error
+  awk '/^impl.*StoreError/,/^}/' ${../src/files/staged.rs} > store_error
   sha256sum --check --strict <<'HASHES'
   6fa0fa9a2cf3ee23205d576079094aea9466d27aaeac66d77d3f121e42d77f4c  dup
   423c0d14cc2b9d140618ab5ed4d24e7db9683be6442ca52821c35abe7ae4d9a6  storage
   465f5097d601742e0c89b8035e885c4ceff8eec775b4b29fab2c8f04dc2e06c2  entry
   c01440ad7bab4b57c3d0ae35c0a0eb1e027693ed737b17dbd5aba57b220fa89b  acceptance
   36247be208eccfaa0b34b5983aa1026d5c8f467a845004acc5a841dd0f678d63  anonymous_file
-  759778661cb3a07e6b88fc77f2427e016c25bbb2730f7b0cfd33bd6c13bb2a97  reserve
+  39f5682619ab8ea0f97ae0c45e4b9a001d931bacef605e2db7d3c57a031ce283  reserve
   c5274979667b674f836a051b7deeef6611bde377824a3e8b3891ab7f76843521  stage_rewrite
-  2ec64c4271d33cff67bec0fc1096f11e143146e138b901cbe2503af7df826739  stage
+  57f2bce615f1ff3c660f20a9dc75766918262afe0eebaa61518e72ede7c28ba2  stage
   3b25af303656f09b6dcc4cacde1e2aa5f01fb83fc5e58ba3d9ad73df3023efb7  descriptor_path
-  7102c9abf80bfc2b5afc8df3da0836d220d88a039e5593408777abc946b131c1  rewrite_error
+  68e426558007aff11d3cbfd180d0a2ce3c9e0756978e2c98465ccc577f5634ab  rewrite_error
+  9285323afda0b0fd87b5771e8550c4110dfd079b52830d2fa7e65a97e279558d  store_error
   7d625680f3bd77a17f35af14d067b919297ac46066c3e4d4c15f2f43512c4a97  read_error
   HASHES
   mkdir -p "$out"
   # Project the native error boundaries, preserving each kind, message and cause.
-  for pair in read-kind {read,rewrite}-{source,fmt,into_io_error}; do
+  for pair in read-kind store-{source,fmt} {read,rewrite}-{source,fmt,into_io_error}; do
     sed -nE "/^    (pub )?fn ''${pair#*-}[(]/,/^    }$/p" "''${pair%-*}_error" |
       sed -e '1c\{' -e 's/|e| e as _/borrowed/' -e 's/read\.fmt(f)/read.fmt::<U,W>(f,call)/' \
         -e 's/std::io::ErrorKind::/Category::/g' -e 's/std::io::Error::new/E::new_read/' \
-        -e 's/f.write_str("/f.bytes(b"/' -e 's/e\.fmt(f)/f.error(e, call)/' > "$out/$pair.rs"
+        -e 's/f.write_str("/f.bytes(b"/' -e 's/self\.source\.fmt(f)/f.error(\&self.source, call)/' \
+        -e 's/e\.fmt(f)/f.error(e, call)/' > "$out/$pair.rs"
     test -s "$out/$pair.rs"
   done
   {
@@ -60,14 +63,14 @@ runCommand "native-response-stage-branches" { } ''
     echo 'inputs.after_image(storage,syntax,files,prior,Ghost(calls@.len()),&image);'
     echo '*ready = Ghost(storage.0);'
     sed -n '9,12p' entry | sed -e 's/self.stage(/stage(files,storage,/' \
-      -e 's/map_err(staged::StageError::Store)/map_err(|e: Os<K>| -> (r: StageError<Os<K>>) ensures r == StageError::Store(e), { staged::StageError::Store(e) })/'
+      -e 's/map_err(staged::StageError::Store)/map_err(|e: staged::StoreError<Os<K>>| -> (r: StageError<Os<K>>) ensures r == StageError::Store(e), { staged::StageError::Store(e) })/'
     echo '})'
   } > "$out/entry.rs"
 
   # Bind the public methods to the same descriptor and ownership protocols.
   # CStr and Unix paths are interpreted by their byte views.
   sed -n '2s/\&mut LinuxDescriptors/storage/p' anonymous_file > "$out/public_anonymous.rs"
-  sed -n '2s/\&mut LinuxDescriptors, \&mut self.0/storage, \&mut files.0/p' reserve > "$out/public_reserve.rs"
+  sed -n 's/\&mut LinuxDescriptors, \&mut self.0/storage, \&mut files.0/p' reserve > "$out/public_reserve.rs"
   # Use the same public read and store projections as direct callers. The
   # returned state of the reader owns the descriptor history at callback entry.
   {
@@ -80,7 +83,7 @@ runCommand "native-response-stage-branches" { } ''
       -e 's/self.stage(name/stage(files, storage, name/'
     echo '})'
   } > "$out/public_rewrite.rs"
-  sed -n '2s/\&mut LinuxDescriptors, \&mut self.0/storage, \&mut files.0/p' stage > "$out/public_stage.rs"
+  sed -n 's/\&mut LinuxDescriptors, \&mut self.0/storage, \&mut files.0/p' stage > "$out/public_stage.rs"
   sed -n '2p' descriptor_path |
     sed -e 's/String::from_utf8(/ascii_string::<U>(/' -e 's/staged::slot_path(/ascii_slot_path(/' \
       -e 's/file.as_raw_fd().unsigned_abs()/unsigned_abs(raw)/' > "$out/public_descriptor.rs"

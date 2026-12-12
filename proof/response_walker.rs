@@ -23,7 +23,7 @@ use crate::observations::{self, History, Reply};
 use crate::option::Group;
 use crate::path_coordinates::{self, ResolveError, WorkingDirectory};
 use crate::public_exec::Tool;
-use crate::public_files::{Cwd, CwdKernel, InputKernel, stage, store_error};
+use crate::public_files::{Cwd, CwdKernel, stage};
 use crate::public_producer::submitted;
 use crate::quoting::{
     double_quoted_lines, encoded_lines, gnu_represents, split_gnu, tujob_gnu as lexer, word_bytes,
@@ -32,7 +32,7 @@ use crate::read_budget::{self, FileEvent, ReadState, RegularFiles};
 use crate::replay::{self, Session, Traversal};
 use crate::response_diagnostic::{Category, Diagnostic, IoDiagnostic, Literal};
 use crate::response_input::response_open::{Namespace, Os, RegularInput};
-use crate::response_stage::{Kernel, LinuxDescriptors, descriptor_table};
+use crate::response_stage::{InputKernel, Kernel, LinuxDescriptors, descriptor_table};
 use crate::staged::StageError;
 use crate::staged::{self, Duplicate, OpenFile, Owners};
 use crate::supervised_command::{self as child_exec, Child};
@@ -85,10 +85,10 @@ fn stage_encoded<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
                     && accepts.ensures((&words@[i as int],), false) && reported(i as nat+1,None),
             Err(StageError::Store(e)) => final(files).0@ == old(files).0@ && staged::accepted_prefix(words,accepts,words.len() as int)
                 && exists|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes) && reported(words@.len(),Some(bytes@))
-                    && store_error(&LinuxDescriptors(final(ready)@),final(storage),name,bytes@,e),
+                    && staged::store_error(&LinuxDescriptors(final(ready)@),final(storage),name,Some(bytes@),e),
             Ok(path) => staged::accepted_prefix(words,accepts,words.len() as int)
                 && exists|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes) && reported(words@.len(),Some(bytes@))
-                    && staged::stored(old(files).0@,final(files).0@,bytes@,Result::<_,Os<K>>::Ok(path))
+                    && staged::stored(old(files).0@,final(files).0@,bytes@,Result::<_,staged::StoreError<Os<K>>>::Ok(path))
                     && staged::store_success(&LinuxDescriptors(final(ready)@),final(storage),name,bytes@,*final(files).0@.last()),
         }
     },
@@ -774,7 +774,7 @@ trait Environment: InputKernel {
     type Directory: CwdKernel;
     fn empty_path() -> (e:Os<Self>)
         ensures (e.category(),e.message())==include!(concat!(env!("NATIVE_RESERVATION"),"/empty-path.rs")),
-            e.payload() is None, <Self::Reader as crate::response_input::Kernel>::raw_errno(e) is None;
+            e.payload() is None, e.raw_errno() is None;
 }
 
 // Bind the native directory adapter to the live slots at this load. A
@@ -787,7 +787,7 @@ spec fn directory_frame<N:Environment>(cwd:&Cwd<N::Directory>,io:&N) -> bool {
 
 spec fn empty_source<N:Environment>(e:Os<N>) -> bool {
     &&& e.category() is InvalidInput && e.message()==b"cannot make an empty path absolute"@
-    &&& e.payload() is None && <N::Reader as crate::response_input::Kernel>::raw_errno(e) is None
+    &&& e.payload() is None && e.raw_errno() is None
 }
 
 spec fn resolved<N:Environment>(path:Seq<u8>,r:Result<Seq<u8>,Os<N>>,samples:load::DirectorySamples) -> bool {
@@ -802,7 +802,7 @@ spec fn resolved<N:Environment>(path:Seq<u8>,r:Result<Seq<u8>,Os<N>>,samples:loa
         samples.len()==1 && match samples[0] {
             Ok(_) => success,
             Err(n) => result==Some(Err(ResolveError::CurrentDirectory(n))) && r==Err(N::os_error(n))
-                && <N::Reader as crate::response_input::Kernel>::raw_errno(N::os_error(n))==Some(n),
+                && N::os_error(n).raw_errno()==Some(n),
         }
     }
 }
@@ -1136,14 +1136,14 @@ spec fn stored_file<K:Environment+Kernel,S:Codec>(
         Ok(name) => {
             let bytes = retained.last().bytes();
             &&& accepted_words(syntax,words,words.len() as int) && encoded(bytes)
-            &&& staged::stored(prior,retained,bytes,Ok::<_,Os<K>>(name))
+            &&& staged::stored(prior,retained,bytes,Ok::<_,staged::StoreError<Os<K>>>(name))
             &&& exists|label:&[u8]| staged::store_success(before,after,label,bytes,*retained.last()) && label@ == S::label()
         },
         Err(error) => error.path@ == path && retained == prior && match error.source {
             StageError::Word(i) => *after == *before && i < words.len() && accepted_words(syntax,words,i as int)
                 && syntax.accepts(words[i as int]@,false) && reported(i as nat+1,None),
             StageError::Store(e) => accepted_words(syntax,words,words.len() as int) && exists|label:&[u8],bytes:Seq<u8>|
-                #[trigger] store_error(before,after,label,bytes,e) && label@ == S::label() && encoded(bytes),
+                #[trigger] staged::store_error(before,after,label,Some(bytes),e) && label@ == S::label() && encoded(bytes),
         },
     }
 }
@@ -2256,7 +2256,7 @@ proof fn resolution<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
                         receipt.before==receipt.after && samples.len()==0 && empty_source::<K>(e)
                     } else {
                         samples.len()==1 && (samples[0] matches Err(n) && e==K::os_error(n)
-                            && <K::Reader as crate::response_input::Kernel>::raw_errno(e)==Some(n))
+                            && e.raw_errno()==Some(n))
                     })
         })
     }),
@@ -2277,9 +2277,9 @@ proof fn resolution<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     }
 }
 
-// Recover the Linux read from the public Err, including a resolved
-// relative filename. Earlier includes may already have spent some bytes.
-proof fn read_refusal<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
+// A returned file error identifies the last attempt. Earlier includes
+// can spend bytes and the encoder can change the descriptor table.
+proof fn file_refusal<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
     frame:&Frame<'a>,depth:nat,before:Walker<D,K,F,E,S>,after:Walker<D,K,F,E,S>,
     output:Outcome<StageFile<K>,Cause<E,Os<K>,S::Issue>>,route:callback::Route,
@@ -2287,25 +2287,39 @@ proof fn read_refusal<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
 )
     requires replay::returned(frame,depth,before,after,output), reported(route,output,report),
         report==Report::Visit(Err(cause)) || report==Report::Until(Err(cause)) || report==Report::Edit(Err(cause)),
-    ensures cause matches Cause::Load(FileError {path,source:load::LoadError::Read(e)}) ==> {
+    ensures ({
         let steps=after.steps@;
         let prior=at(steps,after.origin(),steps.len()-1);
-        &&& steps.len()>0 && after.remaining==prior.left
-        &&& after.point().owners==prior.owners && after.point().editor==prior.editor
-        &&& steps.last().0 matches Action::Read(files,receipt,Err(failed))
-            && !receipt.decoded() && failed.path==path && failed.source==load::LoadError::Read(e)
-            && files.origin()==(crate::native_task::HOST,prior.io)
-            && files.restored() && files.stream_bound() && files.failure(path@,e)
-    },
+        let unspent=steps.len()>0 && after.remaining==prior.left
+            && after.point().owners==prior.owners && after.point().editor==prior.editor;
+        match cause {
+            Cause::Load(FileError {path,source:load::LoadError::Read(e)}) => steps.last().0 matches Action::Read(files,receipt,Err(failed))
+                && unspent && !receipt.decoded() && failed.path==path && failed.source==load::LoadError::Read(e)
+                && files.origin()==(crate::native_task::HOST,prior.io)
+                && files.restored() && files.stream_bound() && files.failure(path@,e),
+            Cause::Stage(issue) => steps.last().0 matches Action::Stage(ready,path,words,Err(failed))
+                && unspent && failed==issue && path==issue.path@ && descriptor_table(&ready)==descriptor_table(&after.point().io)
+                && match issue.source {
+                    StageError::Word(i) => ready==after.point().io && i<words.len()
+                        && accepted_words(&after.syntax,words,i as int) && after.syntax.accepts(words[i as int]@,false),
+                    StageError::Store(e) => exists|name:&[u8],bytes:Seq<u8>|
+                        #[trigger] staged::store_error(&LinuxDescriptors(ready),&LinuxDescriptors(after.point().io),name,Some(bytes),e)
+                        && name@==S::label() && (S::encoding())(word_bytes(words),bytes)
+                        && image_returned(&prior.io,&ready,prior.owners,after.history@.drop_last(),S::gnu(),words.len(),Some(bytes)),
+                },
+            _ => true,
+        }
+    }),
 {
-    if let Cause::Load(FileError {path,source:load::LoadError::Read(e)}) = cause {
+    if cause is Stage || (cause matches Cause::Load(FileError {source:load::LoadError::Read(_),..})) {
         let steps=after.steps@;
         let log=after.history@;
         let i=steps.len()-1;
         let prior=at(steps,after.origin(),i);
         assert(transition::<K,F,E,S>(&after.syntax,after.history.root(),log.take(i),log[i],
             prior,steps[i].0,steps[i].1));
-        if let Action::Read(files,receipt,Err(failed)) = steps[i].0 {
+        if let Cause::Load(FileError {path,source:load::LoadError::Read(e)})=cause {
+            let files=steps[i].0->Read_0;
             assert(read_budget::read_result::<RegularInput<K>>(files.events(),path@,prior.left,after.remaining,Err(e)));
             files.finish(path@,prior.left,after.remaining,Err(e));
         }
@@ -2327,7 +2341,7 @@ fn diagnose<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             let fault=replay::Failure::Error(cause);
             &&& after.fault()==Some(fault) && failure(after.steps@,fault)
             &&& stopped_at(after.history@,after.history.root(),fault,&after.syntax)
-            &&& r matches Some(io) && io.payload()==Some(cause) && io.category()==cause.classification()
+            &&& r matches Some(io) && io.payload()==Some(cause) && io.category()==cause.classification() && io.raw_errno() is None
         },
         Ok(_) => r is None,
     },

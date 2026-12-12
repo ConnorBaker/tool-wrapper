@@ -9,7 +9,9 @@ use crate::native_commit::{self, Call, Observations, carries_slots, current_slot
 use crate::native_forward::{errno, error_bits};
 use crate::native_invocation::Running;
 use crate::native_wait::Error as ProcessError;
-use crate::staged::{self, Duplicate, OpenFile, Storage};
+use crate::response_diagnostic::{Category, IoDiagnostic, Literal};
+use crate::response_input::response_open::{Namespace, Os};
+use crate::staged::{self, Duplicate, OpenFile, Storage, StoreError, StoreOperation};
 use crate::{native_directory, native_forward};
 use vstd::prelude::*;
 
@@ -94,7 +96,93 @@ pub(super) trait Fcntl<F: OpenFile>: Observations {
                 fd.slot() as i32,min,true,raw.returned());
 }
 
-pub(super) trait Kernel: Fcntl<Scoped<Self::File>, DuplicateFrame=Seq<(u32,int)>> {
+pub(crate) trait InputKernel: Namespace<Handle=Self::Reader> + Sized {
+    type Reader: crate::response_input::Kernel<Error=Self::Source>;
+    type Source: Literal;
+
+    // Only the pinned core::io::Error::WRITE_ALL_EOF constant is needed.
+    fn write_all_eof() -> (e:Os<Self>)
+        ensures (e.category(),e.message())==include!(concat!(env!("RUST_RESPONSE_STAGE"),"/write-zero.rs")),
+            e.payload() is None, e.raw_errno() is None;
+}
+
+// Format-independent descriptor requests have two result forms. On
+// failure Rustix preserves the kernel's errno in the standard I/O value.
+pub(super) open spec fn os<N:InputKernel>(e:Os<N>,n:i32) -> bool {
+    e==N::os_error(n) && e.raw_errno()==Some(n)
+}
+
+pub(super) open spec fn fd_error<N:InputKernel>(e:Os<N>) -> bool {
+    let code=e.raw_errno();
+    code matches Some(n) && 1<=n<=4095 && e==N::os_error(n)
+}
+
+pub(super) open spec fn raw<N:InputKernel,T>(r:Result<T,Os<N>>)->Result<T,Error> {
+    match r {
+        Ok(file) => Ok(file),
+        Err(e) => Err(Error::Os(e.raw_errno()->Some_0)),
+    }
+}
+
+fn descriptor<N:InputKernel,T>(reply:Result<T,Error>) -> (r:Result<T,Os<N>>)
+    requires reply matches Err(error) ==> (error matches Error::Os(e) && 1<=e<=4095),
+    ensures raw::<N,_>(r)==reply, r matches Err(e) ==> fd_error::<N>(e),
+{
+    match reply {
+        Ok(file) => Ok(file),
+        Err(Error::Os(errno)) => Err(include!(concat!(env!("RUST_RESPONSE_OPEN"), "/io_error.rs"))),
+        _ => { proof { assert(false); } verus_exec_expr! { unreachable!() } },
+    }
+}
+
+pub(super) open spec fn write_error<K:InputKernel>(e:Error,source:Os<K>) -> bool {
+    match e {
+        Error::Os(n) => n!=crate::transfers::libc::EINTR && os::<K>(source,n),
+        Error::WriteZero => source.raw_errno() is None
+            && source.payload() is None && source.category() is WriteZero
+            && source.message()==b"failed to write whole buffer"@,
+        Error::Other(_) => false,
+    }
+}
+
+// The descriptor calls made after the last callback are fixed by the
+// reported operation. Positioned writes have their own per-file history.
+pub(super) proof fn failed<K:Kernel>(start:&LinuxDescriptors<K>, end:&LinuxDescriptors<K>,
+    name:&[u8], image:Option<Seq<u8>>, failure:StoreError<Os<K>>)
+    requires staged::store_error(start,end,name,image,failure),
+    ensures end.table()==start.table(), ({
+        let log=end.0.history();
+        let i=start.0.history().len() as int;
+        let e=failure.source;
+        let rejected=native_commit::Reply::Error(e.raw_errno()->Some_0);
+        &&& start.0.history().is_prefix_of(log) && log.len()>i
+        &&& log[i].0==Call::Memfd(LINUX_MEMFD,name@,1)
+        &&& if failure.operation is Create {
+            fd_error::<K>(e) && log.len()==i+1 && log[i].1==rejected
+        } else {
+            log[i].1 matches native_commit::Reply::Opened(fd) && fd>=0
+            && crate::command_drop::attempted(&end.0,i as nat,0,fd as u32)
+            && if failure.operation is Duplicate {
+                &&& fd_error::<K>(e) && (image is Some ==> fd<3)
+                &&& log.len()==i+3 && log[i+1]==(copy_call(fd as u32),rejected)
+            } else {
+                &&& image matches Some(bytes) && bytes.len()>0 && log.len()==i+2
+                &&& match e.raw_errno() {
+                    Some(n)=> n!=crate::transfers::libc::EINTR && e==K::os_error(n),
+                    None=> write_error::<K>(Error::WriteZero,e),
+                }
+            }
+        }
+    }),
+{
+    assert forall|io:K,fd:u32,d:int| #[trigger] crate::command_drop::closed_owner(&io,&end.0,fd,d)
+        implies end.0.history()==io.history().push(end.0.history().last())
+            && crate::command_drop::attempted(&end.0,io.history().len(),0,fd) by {
+        crate::command_drop::kept_on_close(&io,&end.0,fd,d);
+    }
+}
+
+pub(super) trait Kernel: InputKernel + Fcntl<Scoped<Self::File>, DuplicateFrame=Seq<(u32,int)>> {
     type File: Memfd;
     fn memfd(&mut self, nr:u32, name:&[u8], flags:u32) -> (raw:Raw<Scoped<Self::File>>)
         requires nr == LINUX_MEMFD, flags == 1,
@@ -116,12 +204,12 @@ pub(super) trait Kernel: Fcntl<Scoped<Self::File>, DuplicateFrame=Seq<(u32,int)>
 pub(super) struct LinuxDescriptors<K>(pub(super) K);
 
 impl<K: Kernel> LinuxDescriptors<K> {
-    fn make(&mut self, name:&[u8], flags:u32) -> (r:Result<Scoped<K::File>,Error>)
+    fn make(&mut self, name:&[u8], flags:u32) -> (r:Result<Scoped<K::File>,Os<K>>)
         requires flags == 1,
         ensures old(self).creates(final(self),name,r), final(self).releases() == old(self).releases(),
             staged::created_table(old(self).table(),final(self).table(),r),
     {
-        let r = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/memfd.rs"));
+        let r = descriptor::<K,_>(include!(concat!(env!("RUST_RESPONSE_STAGE"), "/memfd.rs")));
         proof {
             let ghost result = r;
             if let Ok(file) = result {
@@ -349,73 +437,61 @@ impl<K: Kernel> Duplicate for LinuxDescriptors<K> {
     type Native = K;
     open spec fn descriptor_actor(&self) -> Self::Native { self.0 }
     type File = Scoped<K::File>;
-    type Error = Error;
+    type Error = Os<K>;
 
-    closed spec fn duplicates(&self, file:Self::File, r:Result<Self::File,Error>) -> bool {
-        copied(&self.0,file,r)
+    closed spec fn duplicates(&self, file:Self::File, r:Result<Self::File,Os<K>>) -> bool {
+        copied(&self.0,file,raw::<K,_>(r))
     }
 
     open spec fn table(&self) -> DescriptorTable { descriptor_table(&self.0) }
-    open spec fn duplicate_scope(&self, after: &Self, file:&Self::File, result:Result<Self::File,Error>) -> bool {
+    open spec fn duplicate_scope(&self, after: &Self, file:&Self::File, result:Result<Self::File,Os<K>>) -> bool {
         &&& native_commit::retains(&self.0,&after.0)
         &&& self.0.duplicate_frame() == after.0.duplicate_frame()
-        &&& result matches Err(error) ==> (error matches Error::Os(e) && 1 <= e <= 4095)
+        &&& result matches Err(error) ==> fd_error::<K>(error)
         &&& after.0.history() == self.0.history().push((
-            copy_call(file.slot()),copy_reply(result)))
+            copy_call(file.slot()),copy_reply(raw::<K,_>(result))))
     }
     closed spec fn releases(&self) -> Seq<(u32,int)> { self.0.duplicate_frame() }
 
-    fn above_stdio(&mut self, file:&Self::File) -> Result<Self::File,Error> {
-        above_stdio(&mut self.0,file)
+    fn above_stdio(&mut self, file:&Self::File) -> Result<Self::File,Os<K>> {
+        descriptor::<K,_>(above_stdio(&mut self.0,file))
     }
 }
 
-// Only the public editor can supply an opaque error. Native staging
-// obtains an errno or the standard write-zero error.
-pub(super) proof fn storage_failure<K:Kernel>(
-    before:&LinuxDescriptors<K>,after:&LinuxDescriptors<K>,name:&[u8],bytes:Seq<u8>,e:Error,
-)
-    requires staged::store_error(before,after,name,bytes,e),
-    ensures !(e is Other),
-{}
-
 impl<'a,K: Kernel> Storage<&'a [u8]> for LinuxDescriptors<K> {
-    open spec fn creates(&self, after:&Self, name:&'a [u8], r:Result<Self::File,Error>) -> bool {
-        &&& r matches Err(error) ==> (error matches Error::Os(e) && 1 <= e <= 4095)
-        &&& after.0.history() == self.0.history().push((Call::Memfd(LINUX_MEMFD,name@,1),copy_reply(r)))
-        &&& native_commit::opening(&self.0,&after.0,Call::Memfd(LINUX_MEMFD,name@,1),copy_reply(r))
+    open spec fn creates(&self, after:&Self, name:&'a [u8], r:Result<Self::File,Os<K>>) -> bool {
+        &&& r matches Err(error) ==> fd_error::<K>(error)
+        &&& after.0.history() == self.0.history().push((Call::Memfd(LINUX_MEMFD,name@,1),copy_reply(raw::<K,_>(r))))
+        &&& native_commit::opening(&self.0,&after.0,Call::Memfd(LINUX_MEMFD,name@,1),copy_reply(raw::<K,_>(r)))
     }
 
-    open spec fn closes(&self, after:&Self,slot:u32,description:int) -> bool {
-        crate::command_drop::closed_owner(&self.0,&after.0,slot,description)
+    open spec fn closes(&self, after:&Self,file:Self::File) -> bool {
+        crate::command_drop::closed_owner(&self.0,&after.0,file.slot(),file.description())
     }
 
-    closed spec fn writes(&self, prior:Self::File, contents:Seq<u8>, r:Result<Self::File,Error>) -> bool {
+    open spec fn writes(&self, prior:Self::File, file:Self::File, contents:Seq<u8>, r:Result<(),Os<K>>) -> bool {
         match r {
-            Ok(filled) => pwrite::filling(&prior,&filled,contents,Ok(())),
-            Err(e) => !(e is Other) && exists|partial:Self::File| #[trigger] pwrite::filling(&prior,&partial,contents,Err(e)),
+            Ok(()) => pwrite::filling(&prior,&file,contents,Ok(())),
+            Err(e) => exists|raw:Error| #[trigger] pwrite::filling(&prior,&file,contents,Err(raw)) && write_error::<K>(raw,e),
         }
     }
 
-    fn create(&mut self, name:&'a [u8]) -> Result<Self::File,Error> {
+    fn create(&mut self, name:&'a [u8]) -> Result<Self::File,Os<K>> {
         include!(concat!(env!("RUST_RESPONSE_STAGE"), "/create.rs"))
     }
 
-    fn write_at_zero(&self, file:&mut Self::File, contents:&[u8]) -> Result<(),Error> {
+    fn write_at_zero(&self, file:&mut Self::File, contents:&[u8]) -> Result<(),Os<K>> {
         let ghost before = *file;
         proof { file.0.buffered_memfd(); }
-        let r = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/write.rs"));
-        proof {
-            let after = *file;
-            assert(pwrite::filling(&before,&after,contents@,r));
-            assert(self.writes(before,contents@,match r { Ok(_) => Ok(after), Err(e) => Err(e) })) by {
-                if let Err(e) = r {
-                    let partial = after;
-                    assert(pwrite::filling(&before,&partial,contents@,Err(e)));
-                } else if let Ok(unit) = r { assert(unit == ()); }
-            }
+        let reply = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/write.rs"));
+        match reply {
+            Ok(unit) => { assert(unit==()); Ok(()) },
+            Err(e) => {
+                let err=if let Error::Os(n)=e { K::from_raw_os_error(n) } else { K::write_all_eof() };
+                proof { pwrite::failed_fill(&before,file,contents@,e); }
+                Err(err)
+            },
         }
-        r
     }
 
     fn release(&mut self, file:Self::File) {

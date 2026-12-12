@@ -2,22 +2,21 @@
 
 #[cfg(verus_keep_ghost)]
 use super::staged::OpenFile;
-use super::staged::{self, Storage};
+use super::staged::{self, Storage, StoreError, StoreOperation};
 use crate::read_budget::ReadError;
 use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+pub(super) type ReservedInput<F, E> = Result<(Vec<u8>, F), StoreError<E>>;
+
 verus! {
     pub(super) open spec fn reserved<N,D:Storage<N>>(
         storage:&D, end:&D, name:N, before:Seq<Arc<D::File>>, after:Seq<Arc<D::File>>,
-        r:Result<(Vec<u8>,D::File),D::Error>,
+        r:ReservedInput<D::File,D::Error>,
     ) -> bool {
         match r {
-            Err(e) => after == before && end.table() == storage.table() &&
-                (staged::created(storage,end,name,Err(e)) || exists|writer:D::File, made:D|
-                    #[trigger] staged::created(storage,&made,name,Ok(writer)) &&
-                        staged::copy_then_release::<N,D>(&made,end,writer,Err(e))),
+            Err(e) => after == before && staged::store_error(storage,end,name,None,e),
             Ok((path, writer)) => {
                 let retained = after.last();
                 &&& after == before.push(retained)
@@ -41,8 +40,16 @@ pub(super) fn reserve<N, D: Storage<N>>(
     storage: &mut D,
     files: &mut Vec<Arc<D::File>>,
     name: N,
-) -> Result<(Vec<u8>, D::File), D::Error> {
-    let file = storage.create(name)?;
+) -> ReservedInput<D::File, D::Error> {
+    let file = match storage.create(name) {
+        Ok(file) => file,
+        Err(source) => {
+            return Err(StoreError {
+                operation: StoreOperation::Create,
+                source,
+            });
+        }
+    };
     proof_decl! { let ghost made = *storage; }
     proof! { assert(staged::created(old(storage),storage,name,Ok(file))); }
     let retained = match storage.above_stdio(&file) {
@@ -55,7 +62,10 @@ pub(super) fn reserve<N, D: Storage<N>>(
                 assert(storage.table() =~= old(storage).table());
                 assert(staged::copy_then_release::<N,D>(&made,storage,discarded,Err(error)));
             }
-            return Err(error);
+            return Err(StoreError {
+                operation: StoreOperation::Duplicate,
+                source: error,
+            });
         }
     };
     let path = staged::register(files, Arc::new(retained));
@@ -70,7 +80,7 @@ pub enum RewriteError<E = std::io::Error> {
     /// The editor failed on the complete input.
     Edit(E),
     /// Storing the requested replacement failed.
-    Store(E),
+    Store(StoreError<E>),
 }
 
 impl<E> RewriteError<E> {
@@ -79,7 +89,7 @@ impl<E> RewriteError<E> {
     pub fn io_error(&self) -> Option<&E> {
         match self {
             Self::Read(read) => read.io_error(),
-            Self::Edit(e) | Self::Store(e) => Some(e),
+            Self::Edit(e) | Self::Store(StoreError { source: e, .. }) => Some(e),
         }
     }
 }
@@ -90,7 +100,7 @@ impl RewriteError {
     pub fn into_io_error(self) -> std::io::Error {
         match self {
             Self::Read(read) => read.into_io_error(),
-            Self::Edit(e) | Self::Store(e) => e,
+            Self::Edit(e) | Self::Store(StoreError { source: e, .. }) => e,
         }
     }
 }
@@ -100,7 +110,7 @@ impl<E: std::fmt::Display> std::fmt::Display for RewriteError<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Read(read) => read.fmt(f),
-            Self::Edit(e) | Self::Store(e) => e.fmt(f),
+            Self::Edit(e) | Self::Store(StoreError { source: e, .. }) => e.fmt(f),
         }
     }
 }
@@ -117,7 +127,7 @@ verus! {
         pub open spec fn original(&self) -> Option<&E> {
             match self {
                 Self::Read(e) => e.original(),
-                Self::Edit(e) | Self::Store(e) => Some(e),
+                Self::Edit(e) | Self::Store(StoreError { source: e, .. }) => Some(e),
             }
         }
     }

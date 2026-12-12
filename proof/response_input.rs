@@ -6,9 +6,10 @@ pub(super) mod response_open;
 
 use crate::native_commit::File as NativeFile;
 use crate::read_budget::{ReadOperation, ReadSource, ReadState};
+use crate::response_diagnostic::{Category, IoDiagnostic};
 use crate::response_take::{
     Buffer, Cursor, Reader, Transfer, collected, pending, reached_eof, read_to_end_capped,
-    receipts, terminal_read_error,
+    receipts, reservation, terminal_read_error,
 };
 use crate::transfers::{READ_LIMIT, libc::EINTR};
 use vstd::prelude::*;
@@ -44,7 +45,7 @@ pub(super) struct Call<E> { pub(super) fd: i32, pub(super) offset: i64, pub(supe
 // The stream context supplies only the outcomes of calls made on the
 // descriptor argument. The File owns the descriptor throughout the read.
 pub(super) trait Kernel {
-    type Error;
+    type Error: IoDiagnostic;
     type Storage: Buffer<Self::Error>;
 
     spec fn seek_calls(&self) -> Seq<Call<Self::Error>>;
@@ -53,11 +54,6 @@ pub(super) trait Kernel {
     // Finite consecutive EINTR replies at this read position.
     spec fn interruptions_left(&self) -> nat;
     spec fn pending_errno(&self) -> Option<Self::Error>;
-    spec fn raw_errno(e: Self::Error) -> Option<i32>;
-    spec fn interrupted_kind(e: Self::Error) -> bool;
-
-    fn error_code(e: &Self::Error) -> (code: Option<i32>) ensures code == Self::raw_errno(*e);
-    fn other_interrupted(e: &Self::Error) -> (r: bool) ensures r == Self::interrupted_kind(*e);
 
     fn lseek64(&mut self, fd: i32, offset: i64, whence: i32) -> (raw: i64)
         ensures
@@ -68,7 +64,7 @@ pub(super) trait Kernel {
             }),
             match final(self).seek_calls().last().reply {
                 Ok(at) => raw == at && at >= 0 && (whence == 0 && offset == 0 ==> at == 0),
-                Err(e) => raw == -1 && final(self).pending_errno() == Some(e) && Self::raw_errno(e) is Some,
+                Err(e) => raw == -1 && final(self).pending_errno() == Some(e) && e.raw_errno() is Some,
             };
 
     // A syscall can fill only the requested part of the initialized slice.
@@ -82,11 +78,11 @@ pub(super) trait Kernel {
                 fd, available, count, reply: final(self).read_calls().last().reply,
             }),
             final(self).read_calls().last().returned(raw),
-            final(self).read_calls().last().reply matches Err(e) && Self::raw_errno(e) == Some(EINTR) ==>
+            final(self).read_calls().last().reply matches Err(e) && e.raw_errno() == Some(EINTR) ==>
                 final(self).interruptions_left() < old(self).interruptions_left(),
             match final(self).read_calls().last().reply {
                 Ok(bytes) => final(buf)@.take(raw as int) == bytes,
-                Err(e) => final(self).pending_errno() == Some(e) && Self::raw_errno(e) is Some,
+                Err(e) => final(self).pending_errno() == Some(e) && e.raw_errno() is Some,
             };
 
     // The physical write is into the unfilled extent. Its return makes those
@@ -100,10 +96,10 @@ pub(super) trait Kernel {
                 fd, available: cursor.available, count, reply: final(self).read_calls().last().reply,
             }),
             final(self).read_calls().last().returned(raw),
-            final(self).read_calls().last().reply matches Err(e) && Self::raw_errno(e) == Some(EINTR) ==>
+            final(self).read_calls().last().reply matches Err(e) && e.raw_errno() == Some(EINTR) ==>
                 final(self).interruptions_left() < old(self).interruptions_left(),
             final(self).read_calls().last().reply matches Err(e) ==>
-                final(self).pending_errno() == Some(e) && Self::raw_errno(e) is Some;
+                final(self).pending_errno() == Some(e) && e.raw_errno() is Some;
 
     fn last_os_error(&mut self) -> (e: Self::Error)
         requires old(self).pending_errno() is Some,
@@ -123,7 +119,7 @@ spec fn sought<K: Kernel>(before: &K, after: &K, fd:i32, pos: SeekFrom, r: Resul
     &&& match reply {
         Ok(at) => at >= 0 && r == Ok(at as u64) && after.errno_reads() == before.errno_reads()
             && (pos == SeekFrom::Start(0) ==> at == 0),
-        Err(e) => r == Err(e) && K::raw_errno(e) is Some && after.errno_reads() == before.errno_reads() + 1,
+        Err(e) => r == Err(e) && e.raw_errno() is Some && after.errno_reads() == before.errno_reads() + 1,
     }
 }
 
@@ -181,20 +177,26 @@ impl<K: Kernel> File<K> {
     }
 
     spec fn received(&self, after:&Self, limit:int, answer:Result<Seq<u8>,K::Error>) -> bool {
-        &&& after.inner.seek_calls()==self.inner.seek_calls() && after.owner==self.owner
-        &&& after.initial==self.initial
-        &&& receipts(self.reads(),after)
-        &&& collected(self.reads()).is_prefix_of(collected(after.reads()))
-        &&& collected(after.reads()).len()<=collected(self.reads()).len()+limit
-        &&& if after.reservation_failed@ {
-            answer==Err(K::Storage::out_of_memory()) && pending(self.reads(),after)
-        } else { terminal_read_error(self.reads().len(),after)==answer.err() }
-        &&& answer matches Ok(bytes) ==> bytes.len()<=limit &&
-            (bytes.len()<limit ==> reached_eof(self.reads().len(),after)) &&
-            collected(after.reads())==collected(self.reads())+bytes
+        self.scope()==after.scope() && after.collection(self.reads(),limit,answer)
+    }
+
+    // Failed reads discard the vector, never the receipts for its prefix.
+    pub(crate) open spec fn collection(&self,prior:Seq<Transfer<K::Error>>,limit:int,
+        answer:Result<Seq<u8>,K::Error>)->bool {
+        let bytes=collected(self.reads());
+        &&& receipts(prior,self) && Self::ceiling(self.scope())==collected(prior).len()+limit
+        &&& collected(prior).is_prefix_of(bytes) && bytes.len()<=collected(prior).len()+limit
+        &&& if self.allocation_failed() {
+            reservation(answer,K::Storage::out_of_memory()) && pending(prior,self)
+        } else { terminal_read_error(prior.len(),self)==answer.err() }
+        &&& answer matches Err(e) ==> self.allocation_failed()==(e.raw_errno() is None)
+        &&& answer matches Ok(data) ==> bytes==collected(prior)+data && data.len()<=limit &&
+            (data.len()<limit ==> reached_eof(prior.len(),self))
     }
 
     fn capped(&mut self, limit: u64) -> (r: Result<Vec<u8>, K::Error>)
+        requires old(self).witnessed(),
+            old(self).state() matches ReadState::Rewound(n) && limit==crate::read_budget::read_cap(n),
         ensures old(self).received(final(self),limit as int,match r {Ok(bytes)=>Ok(bytes@),Err(e)=>Err(e)}),
     {
         reveal(receipts);
@@ -214,17 +216,25 @@ impl<K: Kernel> Reader for File<K> {
     type Error = K::Error;
 
     closed spec fn scope(&self) -> Self::Scope { (self.owner,self.initial@,self.inner.seek_calls()) }
+    closed spec fn ceiling(scope:Self::Scope)->int {
+        let (_,initial,seeks)=scope;
+        let first=initial.seek_calls().len() as int;
+        let limit=if first<seeks.len() && seeks[first].reply is Ok {
+            crate::read_budget::read_cap(seeks[first].reply->Ok_0 as u64)
+        } else { 0int };
+        collected(initial.read_calls()).len()+limit
+    }
     closed spec fn fd(&self)->i32 { self.owner.descriptor }
     open spec fn reads(&self) -> Seq<Transfer<Self::Error>> { self.endpoint().read_calls() }
     closed spec fn interruptions_left(&self) -> nat { self.inner.interruptions_left() }
-    closed spec fn retryable(error: Self::Error) -> bool {
-        match K::raw_errno(error) { Some(errno) => errno == EINTR, None => K::interrupted_kind(error) }
+    open spec fn retryable(error: Self::Error) -> bool {
+        match error.raw_errno() { Some(errno) => errno == EINTR, None => error.category() is Interrupted }
     }
 
     fn interrupted(error: &Self::Error) -> bool {
-        match K::error_code(error) {
+        match error.raw_os_error() {
             Some(errno) => include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/interrupted.rs")),
-            None => K::other_interrupted(error),
+            None => matches!(error.kind(), Category::Interrupted),
         }
     }
 
@@ -252,6 +262,8 @@ impl<K: Kernel> File<K> {
         let reads=self.endpoint().read_calls();
         let cut=self.initial().seek_calls().len();
         let prior=self.initial().read_calls();
+        let measured=|n:u64| cut<seeks.len() && n<=i64::MAX && seeks[cut as int].reply==Ok(n as i64);
+        let ready=|n:u64| measured(n) && seeks.len()==cut+2 && seeks.last().reply==Ok(0i64);
         &&& self.handle()==fd && self.witnessed()
         &&& self.initial().seek_calls().is_prefix_of(seeks) && receipts(prior,self)
         &&& forall|i:int| cut<=i<seeks.len() ==> {
@@ -261,19 +273,16 @@ impl<K: Kernel> File<K> {
         &&& cut<=seeks.len()<=cut+2
         &&& self.state() is Open <==> seeks.len()==cut
         &&& reads!=prior ==> seeks.len()==cut+2 && seeks.last().reply==Ok(0i64)
-        &&& self.state() matches ReadState::AtEnd(n) ==> seeks.len()==cut+1 &&
-            seeks.last().reply==Ok(n as i64) && reads==prior
-        &&& self.state() matches ReadState::Observed(n,bytes) ==> seeks.len()==cut+2 &&
-            seeks[cut as int].reply==Ok(n as i64) && collected(reads)==collected(prior)+bytes &&
-            bytes.len()<=crate::read_budget::read_cap(n) &&
-            (bytes.len()<crate::read_budget::read_cap(n) ==> reached_eof(prior.len(),self))
+        &&& self.state() matches ReadState::AtEnd(n) ==> measured(n) && seeks.len()==cut+1 && reads==prior
+        &&& self.state() matches ReadState::Rewound(n) ==> ready(n) && reads==prior
+        &&& self.state() matches ReadState::Observed(n,bytes) ==> ready(n)
+            && self.collection(prior,crate::read_budget::read_cap(n),Ok(bytes))
         &&& self.state() matches ReadState::Failed(op,e) ==> match op {
-            ReadOperation::Measure => seeks.len()==cut+1 && seeks.last().reply==Err(e) && reads==prior,
-            ReadOperation::Rewind(n) => seeks.len()==cut+2 && seeks[cut as int].reply==Ok(n as i64)
-                && seeks.last().reply==Err(e) && reads==prior,
-            ReadOperation::Read(n) => seeks.len()==cut+2 && seeks[cut as int].reply==Ok(n as i64)
-                && seeks.last().reply==Ok(0i64) && if self.allocation_failed() { e==K::Storage::out_of_memory() }
-                else { terminal_read_error(prior.len(),self)==Some(e) },
+            ReadOperation::Measure => seeks.len()==cut+1 && seeks.last().reply==Err(e) &&
+                reads==prior && e.raw_errno() is Some,
+            ReadOperation::Rewind(n) => measured(n) && seeks.len()==cut+2
+                && seeks.last().reply==Err(e) && reads==prior && e.raw_errno() is Some,
+            ReadOperation::Read(n) => ready(n) && self.collection(prior,crate::read_budget::read_cap(n),Err(e)),
             _ => false,
         }
     }

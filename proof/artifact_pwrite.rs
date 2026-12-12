@@ -129,6 +129,32 @@ pub(crate) closed spec fn filling<K:Kernel>(before:&Scoped<K>, after:&Scoped<K>,
     super::completed(before,after,0,bytes,r)
 }
 
+// On a fresh buffered file the native failed request starts exactly
+// where the visible prefix ends. Its physical reply determines the error.
+pub(crate) proof fn failed_fill<K:Kernel>(before:&Scoped<K>, after:&Scoped<K>, bytes:Seq<u8>, error:Error)
+    requires before.bytes().len()==0, before.0.buffered(), filling(before,after,bytes,Err(error)),
+    ensures same_descriptor(before,after), after.follows(before),
+        after.0.calls().len()>before.0.calls().len(),
+        after.bytes().len()<bytes.len(), after.bytes()==bytes.take(after.bytes().len() as int),
+        ({
+            let last=after.0.calls().last();
+            &&& last.fd==before.slot() && unsigned(last.offset)==after.bytes().len()
+            &&& last.buf==bytes.skip(after.bytes().len() as int) && 0<last.count<=last.buf.len()
+            &&& if last.raw == -1 { !last.interrupted() && error==Error::Os(last.errno) }
+                else { last.raw==0 && error==Error::WriteZero }
+        }),
+{
+    let i=after.0.calls().len()-1;
+    let last=after.0.calls()[i];
+    let done=super::stop(before,after,0,bytes,Err(error))->Some_0;
+    reveal_with_fuel(transfers::cursor,2);
+    assert(i>=before.0.calls().len());
+    assert(after.calls().last()==call(last));
+    assert(transfers::admitted(last,before.slot() as int,|s:Seq<u8>| s.len()));
+    assert(after.bytes() =~= bytes.take(done));
+    assert((i64::MAX as usize)>0usize) by (bit_vector);
+}
+
 pub(crate) fn fill_file<K:Kernel>(file:&mut Scoped<K>, bytes:&[u8], start:u64) -> (r:Result<(),Error>)
     requires old(file).bytes().len() == 0, old(file).0.buffered(), start == 0,
     ensures same_descriptor(old(file), final(file)), final(file).0.buffered(),
