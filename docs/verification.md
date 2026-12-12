@@ -688,6 +688,14 @@ literal prefix or inventing a suppressed fragment fails Verus.
 [Native writes](../proof/native_diagnostic.rs) ·
 [CLI projection](../proof/report_cli.rs) · [Source binding](../nix/report-cli.nix)
 
+The [entry adapters](../nix/process-runtime.nix) projected as a single
+call check the complete delimited body for original arguments, lookup,
+caller state, labels, hooks and command construction. The [diagnostic
+adapter](../nix/native-diagnostic.nix) checks the startup and exec write
+sites around their extracted formatting operands. An extra argument or
+a second startup write fails those checks. They assume the current Rust
+source layout and name resolution.
+
 The standalone entry derives a single invocation plan before command
 construction. The pinned command and exec proofs consume that plan directly.
 They check the same absolute vendor path, argument bytes, environment and

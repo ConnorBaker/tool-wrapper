@@ -114,11 +114,28 @@ runCommand "rust-linux-exec-tail" { } ''
   # Bind the real shim entry and the public argument iterator to the original
   # argument storage used by the pinned copy loop below.
   entry_src=${src}/src/process/invocation.rs
-  test "$(sed -n '/^fn main() -> ExitCode {$/ {n;p;}' ${src}/src/bin/tool-wrapper.rs)" = '    wrap_tool!(@forward)'
-  grep -Fxq '        $crate::wrap_tool!(@initialize $crate::process::forward_main())' ${src}/src/lib.rs
-  grep -Fxq '    ExitCode::from(command_words::standalone(&mut LinuxExec(Cow::Borrowed(' "$entry_src"
-  grep -Fxq '    Original(env::args_os())' "$entry_src"
-  grep -Fxq '        self.0.next().map(OsString::into_vec)' "$entry_src"
+  # These adapters are projected as a single effect. Check the entire body.
+  single_call() {
+    test "$(sed -n "/^    fn $1/,/^    }$/p" "$reader" | sed '1d;$d')" = "        $2" ||
+      { echo "unexpected adapter body: $1 in $reader" >&2; exit 1; }
+  }
+  test "$(sed -n '/^fn main() -> ExitCode {$/,/^}$/p' ${src}/src/bin/tool-wrapper.rs)" = 'fn main() -> ExitCode {
+      wrap_tool!(@forward)
+  }'
+  test "$(sed -n '/^    (@forward) => {$/,/^    };$/p' ${src}/src/lib.rs)" = '    (@forward) => {
+          $crate::wrap_tool!(@initialize $crate::process::forward_main())
+      };'
+  reader=$entry_src
+  test "$(sed -n '/^fn original_arguments()/,/^}$/p' "$reader")" = 'fn original_arguments() -> Original {
+      Original(env::args_os())
+  }'
+  single_call 'next(' 'self.0.next().map(OsString::into_vec)'
+  single_call 'arguments(' 'original_arguments()'
+  single_call 'installed_executable(' 'executable()'
+  single_call 'caller_state(' 'caller_state()'
+  single_call 'unprepared(' 'InputFiles::default()'
+  single_call 'label(' 'self.0 = Cow::Owned(OsStr::from_bytes(name).to_owned());'
+  single_call 'restore_hook(' 'caller::needs_restore(self).then_some(move || caller::restore(&mut Restore, self))'
   grep -Fxq '    ArgsOs { inner: sys::args::args() }' env.rs
   grep -Fxq '    let (argc, argv) = imp::argc_argv();' sys/args/unix.rs
   grep -Fxq '        ARGC.store(argc, Ordering::Relaxed);' sys/args/unix.rs
@@ -142,13 +159,13 @@ runCommand "rust-linux-exec-tail" { } ''
     echo '}'
   } > "$out/build_command.rs"
   sed -n '/^    for word in words {$/,+1p' "$reader" | sed -n '2s/command.argument(word)/command.arg(\&tail[index])/; 2s/;$//p' > "$out/append_word.rs"
-  grep -Fxq '        Command::new(OsStr::from_bytes(program))' ${src}/src/process.rs
-  grep -Fxq '        CommandExt::arg0(self, OsStr::from_bytes(word));' ${src}/src/process.rs
-  grep -Fxq '        state.restore(self);' ${src}/src/process.rs
-  grep -Fxq '        inputs.attach(self);' ${src}/src/process.rs
-  grep -Fxq '        self.arg(OsStr::from_bytes(word));' ${src}/src/process.rs
-  grep -Fxq '        InputFiles::default()' ${src}/src/process/invocation.rs
-  grep -Fxq '        caller::needs_restore(self).then_some(move || caller::restore(&mut Restore, self))' ${src}/src/process/invocation.rs
+  reader=${src}/src/process.rs
+  single_call 'create(' 'Command::new(OsStr::from_bytes(program))'
+  single_call 'arg0(' 'CommandExt::arg0(self, OsStr::from_bytes(word));'
+  single_call 'restore(&mut self, state:' 'state.restore(self);'
+  single_call 'inherit(' 'inputs.attach(self);'
+  single_call 'argument(' 'self.arg(OsStr::from_bytes(word));'
+  single_call 'exec(' 'command.exec()'
   grep -Fxq '    if !files.is_empty() {' ${src}/src/files/inheritance.rs
   reader=${src}/src/process/invocation.rs
   {
@@ -161,7 +178,9 @@ runCommand "rust-linux-exec-tail" { } ''
 
   # Interpret readlink's raw output pointer as the bytes initialized in the
   # supplied capacity. PathBuf and OsString preserve their Unix byte view.
-  grep -Fxq '    fs::read_link("/proc/self/exe")' "$reader"
+  test "$(sed -n '/^fn executable()/,/^}$/p' "$reader")" = 'fn executable() -> io::Result<PathBuf> {
+      fs::read_link("/proc/self/exe")
+  }'
   sed -n 's/    fs::read_link(\("\/proc\/self\/exe"\))/b\1/p' "$reader" > "$out/self_exe.rs"
   grep -Fxq '    fs_imp::read_link(path.as_ref())' fs.rs
   grep -Fxq '    with_native_path(path, &imp::readlink)' sys/fs/mod.rs

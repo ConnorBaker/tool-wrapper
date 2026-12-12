@@ -73,12 +73,18 @@ runCommand "tool-wrapper-native-diagnostic" { } ''
     core/src/io/error.rs > "$out/os_text.rs"
 
   reader=${src}/src/process/invocation.rs
-  grep -Fxq '    let _ = writeln!(' "$reader"
-  grep -Fxq '        io::stderr().lock(),' "$reader"
-  grep -Fxq '        label.to_string_lossy()' "$reader"
-  sed -n 's/^        "{}\(.*\){error}",$/b"\1"/p' "$reader" > "$out/startup_text.rs"
-  sed -n 's/^    io::Error::other("\(.*\)")$/b"\1"/p' "$reader" | head -1 > "$out/invalid_name.rs"
-  sed -n 's/^        report_startup(\&self.0, \&\(.*\));$/\1/p' "$reader" > "$out/startup_error.rs"
+  sed -n '/^fn report_startup(/,/^}$/p' "$reader" > "$TMPDIR/startup.rs"
+  test "$(sed '4d' "$TMPDIR/startup.rs")" = 'fn report_startup(label: &OsStr, error: &io::Error) {
+      let _ = writeln!(
+          io::stderr().lock(),
+          label.to_string_lossy()
+      );
+  }'
+  sed -n '4s/^        "{}\(.*\){error}",$/b"\1"/p' "$TMPDIR/startup.rs" > "$out/startup_text.rs"
+  sed -n '/^fn invalid_name()/,/^}$/p' "$reader" |
+    sed '1d;$d;s/^    io::Error::other("\(.*\)")$/b"\1"/' > "$out/invalid_name.rs"
+  sed -n '/^    fn startup_failed(/,/^    }$/p' "$reader" |
+    sed '1d;$d;s/^        report_startup(\&self.0, \&\(.*\));$/\1/' > "$out/startup_error.rs"
 
   process=${src}/src/process.rs
   sed -n '/^fn launch_failed(/,/^}$/p' "$process" > "$TMPDIR/diagnostic.rs"
@@ -94,10 +100,16 @@ runCommand "tool-wrapper-native-diagnostic" { } ''
   test -s "$out/exec_text.rs"
   sed -n '/^impl entry::Exec for LinuxExec/,/^}$/p' "$process" > "$TMPDIR/exec-adapter.rs"
   reader="$TMPDIR/exec-adapter.rs"
-  grep -Fxq '        launch_failed(&self.0, OsStr::from_bytes(&program), &error);' "$reader"
+  test "$(sed -n '/^    fn report(/,/^    }$/p' "$reader")" = '    fn report(&mut self, program: Vec<u8>, error: io::Error) {
+          launch_failed(&self.0, OsStr::from_bytes(&program), &error);
+      }'
   sed -n '/^    fn protect_diagnostic(/,/^    }$/p' "$reader" | sed '1d;$d' |
     sed 's/invocation::ignore_sigpipe()/ignore_sigpipe(io)/' > "$out/protect.rs"
   reader=${src}/src/process/invocation.rs
+  test "$(sed -n '/^pub fn forward_main()/,/^}$/p' "$reader" | sed '3d')" = 'pub fn forward_main() -> ExitCode {
+      ExitCode::from(command_words::standalone(&mut LinuxExec(Cow::Borrowed(
+      ))))
+  }'
   sed -n '/^pub fn forward_main()/,/^}$/p' "$reader" |
     sed -n 's/^ *OsStr::new("\(.*\)"),$/b"\1"/p' > "$out/startup_name.rs"
   reader=${src}/src/process/command_words.rs
