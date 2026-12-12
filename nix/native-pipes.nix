@@ -1,7 +1,6 @@
 {
   runCommand,
-  rustPlatform,
-  staticRustLibSrc,
+  rustLibSrc,
   vendor,
   muslSrc,
   gnuSrc,
@@ -9,26 +8,7 @@
 }:
 runCommand "rust-spawn-pipe-ownership" { } ''
   mkdir -p "$out"
-  cat > "$TMPDIR/rust" <<'HASHES'
-  58768a98842b356a37aaf8b0d61b52ffdf66d325f090f70f8eb60b8a4ca919d7  std/src/sys/pipe/unix.rs
-  60b9f8098002b5388531f67e305637ce22b05b8b7e9388c2a93ddca542645f3b  std/src/process.rs
-  1c0f874f1835e5befa6e8bdd65450903f475248b525d3b7b5e1ce861311a21d0  std/src/sys/process/unix/unix.rs
-  44b7650a8fba666cd49bcf6af7e34c28a53bb0a49c2c6730f9516989db703bbd  std/src/sys/process/unix/common.rs
-  baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  std/src/os/fd/owned.rs
-  2dab92cdbec51b006307496b24cc757d7b2bc4056eff156d0fff445f66c1d2f5  core/src/option.rs
-  6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  std/src/sys/pal/unix/mod.rs
-  7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  std/src/sys/fd/unix.rs
-  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  std/src/sys/fs/unix.rs
-  9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  std/src/fs.rs
-  038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  std/src/os/unix/fs.rs
-  78710ae8be5b0d60e00bc265e13e99ce3bbe7e43b597d4e415f84f8be827ee75  std/src/io/error.rs
-  4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  std/src/sys/io/error/unix.rs
-  f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  core/src/io/error.rs
-  HASHES
-  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source" && sha256sum --check --strict) < "$TMPDIR/rust"
-  done
-  cd ${staticRustLibSrc}/std/src
+  cd ${rustLibSrc}/std/src
 
   # Lower only pipe allocation's initialized descriptor output. Keep which
   # returned endpoint is moved into each parent and child field.

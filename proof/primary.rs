@@ -2,6 +2,7 @@
 //! Only a live observation can justify further child supervision.
 
 use crate::child::{self, Child, WaitError, WaitStatus};
+use crate::job;
 use crate::launch::{CommandResult, Report, Stage};
 use crate::native_delivery as receive;
 use crate::native_signals::{Linux, LinuxSignalIo};
@@ -15,6 +16,19 @@ use vstd::prelude::*;
 
 verus! {
 type Log = Seq<Observation>;
+
+// A second poll without an intervening receipt is justified only by
+// EINTR or a completed shared CONT repoll which needed no send.
+pub(super) open spec fn poll_due(a:Admission,p:Log)->bool {
+    a.first==p.len() || (a.first<p.len() && match p.last() {
+        Observation::Receive(r) => r.raw>0,
+        Observation::ReadErrno(e) => e==4 && p[p.len()-2] is Receive,
+        Observation::Kill(_) => true,
+        Observation::Wait(w) => w.raw == -4 || exists|got:Log| got.len()<p.len()
+            && #[trigger] crate::routing::interval(a,got,p,p),
+        _ => false,
+    })
+}
 
 pub(super) open spec fn allowed(a:Admission,log:Log,i:int)->bool {
     let event=log[i];
@@ -30,6 +44,15 @@ pub(super) open spec fn allowed(a:Admission,log:Log,i:int)->bool {
 
 pub(super) open spec fn origin(a:Admission,log:Log,i:int)->bool {
     let event=log[i];
+    &&& !(event matches Observation::Wait(w) && w.flags!=11) ==>
+        forall|s:i32| #[trigger] job::due(a,log.take(i),s)==crate::signals::stop_action(event,s,true)
+    &&& event is Receive ==> a.first<i && match log[i-1] {
+        Observation::Wait(_) => owned_poll(log,i-1,a),
+        Observation::Action(..) => true,
+        Observation::Receive(r) => a.target is Musl && r.raw == -4,
+        _ => false,
+    }
+    &&& event matches Observation::Wait(w) ==> w.flags==11 ==> poll_due(a,log.take(i))
     &&& event matches Observation::Receive(r) ==> {
         &&& r.request==receive::request(crate::native_task::HOST,r.request.mask)
         &&& r.request.mask.members()==receive::watched() && receive::answer(r)
@@ -81,7 +104,7 @@ pub(super) open spec fn live(a:Admission,log:Log)->bool {
 
 pub(super) proof fn begin(a:Admission,log:Log)
     requires a.first==log.len(),
-    ensures live(a,log),
+    ensures live(a,log), poll_due(a,log),
 { reveal(sequence); }
 
 proof fn append(a:Admission,prior:Log,log:Log)
@@ -94,6 +117,7 @@ proof fn append(a:Admission,prior:Log,log:Log)
         if i<prior.len() {
             assert(allowed(a,prior,i));
             assert(log[i]==prior[i]);
+            assert(log.take(i) =~= prior.take(i));
             if i>a.first { assert(log[i-1]==prior[i-1]); }
             if i+1<prior.len() { assert(log[i+1]==prior[i+1]); }
             else { assert(log[i]==prior.last()); }
@@ -102,11 +126,18 @@ proof fn append(a:Admission,prior:Log,log:Log)
 }
 
 pub(super) proof fn polled(a:Admission,prior:Log,log:Log)
-    requires live(a,prior), wait::complete(prior,log,(a.handle,a.pid),wait::FLAGS),
+    requires a.pid>0, live(a,prior), poll_due(a,prior), wait::complete(prior,log,(a.handle,a.pid),wait::FLAGS),
     ensures sequence(a,log),
 {
     wait::poll_events(prior,log,(a.handle,a.pid));
+    if a.first<prior.len() { assert(prior[prior.len()-1]==prior.last()); }
+    if a.first<prior.len() && (prior.last() matches Observation::Wait(w) && w.raw != -4) {
+        let got=choose|p:Log| p.len()<prior.len() && #[trigger] crate::routing::interval(a,p,prior,prior);
+        job::repoll(a,got,prior);
+    }
     assert forall|i:int| prior.len()<=i<log.len() implies #[trigger] allowed(a,log,i) by {
+        if i==prior.len() { assert(log.take(i) =~= prior); }
+        else { assert(log.take(i)[i-1]==log[i-1] && log.take(i).last()==log[i-1]); }
         if i+1<log.len() { assert(log[i+1] is Wait); }
         else { assert(log[i]==log.last()); }
     }
@@ -115,14 +146,21 @@ pub(super) proof fn polled(a:Admission,prior:Log,log:Log)
 
 pub(super) proof fn between(a:Admission,prior:Log,log:Log)
     requires a.first<prior.len(), live(a,prior), wake::prefix(prior,log),
+        prior.len()<log.len() ==> forall|s:i32| #[trigger] job::due(a,prior,s)
+            ==crate::signals::stop_action(log[prior.len() as int],s,true),
         forall|i:int| prior.len()<=i<log.len() ==> {
             let event=#[trigger] log[i];
             &&& !(event is Wait || event is Receive)
+            &&& event matches Observation::Action(c,_,_) ==> c.collect ==> i==prior.len()
             &&& event matches Observation::ReadErrno(e) ==> prior.len()<i && 0<e<=4095
                 && (log[i-1] matches Observation::StopSyscall(c) && c.raw == -e)
         },
     ensures live(a,log),
 {
+    assert forall|i:int| prior.len()<=i<log.len() implies #[trigger] allowed(a,log,i) by {
+        if i==prior.len() { assert(log.take(i) =~= prior); }
+        else { assert(log.take(i)[i-1]==log[i-1]); }
+    }
     append(a,prior,log);
     if log.len()>prior.len() { assert(log[log.len()-1]==log.last()); }
     else { assert(log =~= prior); }
@@ -130,12 +168,17 @@ pub(super) proof fn between(a:Admission,prior:Log,log:Log)
 
 pub(super) proof fn received(a:Admission,prior:Log,log:Log)
     requires a.first<prior.len(), live(a,prior),
+        prior.last() is Wait || prior.last() is Action,
+        forall|s:i32| !#[trigger] job::due(a,prior,s),
         receive::receive_events(prior,log,log[prior.len() as int]->Receive_0.request,a.target),
-    ensures sequence(a,log), receive::notice(receive::signal_calls(log).last()->Receive_0) is Ok ==> live(a,log),
+    ensures sequence(a,log), receive::notice(receive::signal_calls(log).last()->Receive_0) is Ok ==>
+        live(a,log) && poll_due(a,log),
 {
     let calls=receive::signal_calls(log);
     assert(log[prior.len() as int] is Receive);
     assert forall|i:int| prior.len()<=i<log.len() implies #[trigger] allowed(a,log,i) by {
+        if i==prior.len() { assert(log[i-1]==prior.last() && log.take(i) =~= prior); }
+        else { assert(log.take(i)[i-1]==log[i-1]); }
         if i+1<calls.len() { assert(log[i+1] is Receive); }
         if i+1==calls.len() { assert(log[i]==calls.last()); }
         if i==calls.len() { assert(log[i-1]==calls.last()); }
@@ -184,18 +227,22 @@ pub(super) open spec fn explained<E:WaitError>(a:Admission,log:Log,i:int,outcome
 }
 
 proof fn last_error<E:WaitError>(a:Admission,log:Log,error:E,stop:Option<UnrestoredStop<E>>)
-    requires supervision::primary(a,log,error,stop),
-    ensures log.last() is Wait ==> supervision::observed_wait(a,log,wait::FLAGS,Err(error)),
+    requires a.pid>0, history(a,log), supervision::primary(a,log,error,stop),
+    ensures !no_fault(a.first,log), log.last() is Wait ==> supervision::observed_wait(a,log,wait::FLAGS,Err(error)),
         log.last() matches Observation::ReadErrno(e) ==> error==E::os(e),
 {
+    reveal(sequence);
+    let i=log.len()-1;
+    assert(allowed(a,log,i));
+    assert(log[i]==log.last());
     if supervision::received(log,Err(error)) {
+        let calls=receive::signal_calls(log);
+        receive::interruption(calls.last()->Receive_0);
+        assert(log[i-1]==calls.last());
         if let Observation::ReadErrno(e)=log.last() { receive::last_error(log,e); }
     } else if !supervision::observed_wait(a,log,wait::FLAGS,Err(error)) {
         let (p,s)=choose|p:Log,s:i32| #[trigger] supervision::observed_suspend(a,p,log,s,Err(error),stop);
-        let phase=choose|phase:crate::signals::StopPhase<crate::native_stop::Action,i32>|
-            crate::signals::stop_history(p,log,s,phase);
-        crate::signals::stop_events(p,log,s,phase);
-        assert(log.last() is Action);
+        stop_result(a,p,log,s,Err(error),stop);
     }
 }
 
@@ -232,6 +279,7 @@ pub(super) proof fn at<E:WaitError>(a:Admission,r:reap::Completed<E>,log:Log,end
         if i<cut.len() {
             assert(allowed(a,cut,i));
             assert(log[i]==cut[i]);
+            assert(log.take(i) =~= cut.take(i));
             if a.first<i { assert(log[i-1]==cut[i-1]); }
             if i+1<cut.len() {
                 assert(allowed(a,cut,i+1));
@@ -246,6 +294,80 @@ pub(super) proof fn at<E:WaitError>(a:Admission,r:reap::Completed<E>,log:Log,end
         else {
             assert(allowed(a,log,i+1));
             if i+2==log.len() { assert(log[i+1]==log.last()); }
+        }
+    }
+}
+
+// Wait and receive interruptions remain retryable. Forwarding errors and
+// musl's internal unmask before sigaction do not abort supervision.
+pub(super) open spec fn fatal(event:Observation)->bool {
+    match event {
+        Observation::Wait(w) => w.flags==wait::FLAGS && w.raw<0 && w.raw != -4,
+        Observation::Receive(r) => r.raw<0 && r.raw != -4,
+        Observation::StopSyscall(c) => c.raw<0,
+        Observation::Action(_,raw,_) => raw<0,
+        Observation::Mask(m,raw,_) => raw<0 && m.input!=crate::signals::private_unmask(),
+        _ => false,
+    }
+}
+
+pub(super) open spec fn no_fault(first:nat,log:Log)->bool {
+    forall|i:int| first<=i<log.len() ==> !fatal(#[trigger] log[i])
+}
+
+proof fn tail_fault(installed:Log,queued:Log,eligible:Log,blocked:Log,log:Log,s:i32,
+    phase:crate::signals::StopPhase<crate::native_stop::Action,i32>)
+    requires crate::signals::stop_tail(installed,queued,eligible,blocked,log,s,phase),
+    ensures log.last() is Action, phase is Restored,
+        no_fault(installed.len(),log) <==> phase->Restored_0 is Ok && phase->Restored_1 is Ok && phase->Restored_2 is Ok,
+{
+    let reserved = crate::signals::private_unmask();
+    assert((crate::signals::private_unmask().word & (1u64 << 32u32)) != 0 && (crate::signals::private_unmask().word & (1u64 << 33u32)) != 0) by (compute);
+    assert(reserved.members().contains(33) && reserved.members().contains(34));
+    assert(reserved.members()!=ISet::<i32>::empty().insert(s));
+    assert(log[log.len()-1]==log.last());
+    assert(log[blocked.len()-1]==blocked.last());
+    assert(log[eligible.len()-1]==eligible.last());
+    // A failed identity query or tgkill ends with the syscall and one errno read.
+    assert(log[queued.len()-2]==queued[queued.len()-2]);
+}
+
+proof fn stop_result<E:WaitError>(a:Admission,prior:Log,log:Log,s:i32,
+    r:Result<(),E>,stop:Option<UnrestoredStop<E>>)
+    requires supervision::observed_suspend(a,prior,log,s,r,stop),
+    ensures log.last() is Action, r is Ok <==> no_fault(prior.len(),log),
+{
+    hide(crate::signals::stop_tail);
+    let (phase,raw,restore)=choose|phase:crate::signals::StopPhase<crate::native_stop::Action,i32>,
+        raw:Result<(),i32>,restore:Option<UnrestoredStop<i32>>|
+        crate::signals::stop_history(prior,log,s,phase)
+        && #[trigger] crate::native_stop::reports(phase,s,None,restore,raw)
+        && r==supervision::from_os(raw) && stop==supervision::stop_error(restore);
+    if log[prior.len() as int]->Action_1 >= 0 {
+        let installed=prior.push(log[prior.len() as int]);
+        let (q,u,b)=choose|q:Log,u:Log,b:Log| #[trigger] crate::signals::stop_tail(installed,q,u,b,log,s,phase);
+        tail_fault(installed,q,u,b,log,s,phase);
+    }
+}
+
+proof fn exit_criterion<E:WaitError>(a:Admission,r:reap::Completed<E>,log:Log,end:wake::Schedule,
+    stop:Option<UnrestoredStop<E>>)
+    requires a.pid>0, a.pipes()==(false,false), supervision::accounted(a,r,log,end,stop),
+    ensures r==Ok(end.terminal) <==> no_fault(a.first,log),
+{
+    if let Err((e,cleanup))=r {
+        let cut=before_cleanup(a,log,e,cleanup,stop);
+        last_error(a,cut,e,stop);
+        assert forall|j:int| a.first<=j<cut.len() implies #[trigger] cut[j]==log[j] by {}
+    } else {
+        reveal(supervision::returned_stops);
+        assert forall|i:int| a.first<=i<log.len() implies !fatal(#[trigger] log[i]) by {
+            if supervision::ordinary(log[i]) { at(a,r,log,end,stop,i,end.terminal); }
+            else {
+                let (p,q,s)=choose|p:Log,q:Log,s:i32| #[trigger] supervision::returned_at::<E>(a,log,i,p,q,s);
+                stop_result::<E>(a,p,q,s,Ok(()),None);
+                assert(log[i]==q[i]);
+            }
         }
     }
 }
@@ -266,9 +388,14 @@ pub(super) proof fn caller<S:Linux,K:crate::native_pipes::native_parent::ForkTim
     ensures ({
         let log=release.restored.chronology();
         let start=prior.chronology().len();
+        &&& release.stage matches Stage::Spawned(a,_,Some(done)) ==>
+            (report.outcome==CommandResult::Exited(done.schedule.terminal) <==>
+                a.pipes()==(false,false) && no_fault(a.first,done.chronology))
         &&& reports(report.outcome,word) ==> (release.stage matches Stage::Spawned(a,_,Some(done))
             && start<=a.first<done.chronology.len()<=log.len() && terminal(log[done.chronology.len()-1],word)
             && (log[done.chronology.len()-1]->Wait_0.flags==11)==(report.outcome==CommandResult::Exited(word)))
+        &&& release.stage matches Stage::Spawned(a,_,Some(done)) ==>
+            a.first<=j<done.chronology.len() ==> explained(a,log,j,report.outcome)
         &&& start<=j<log.len() && !(log[j] is Action || log[j] is Mask) ==> (release.stage matches Stage::Spawned(a,_,Some(done))
             && start<=a.first<=j<done.chronology.len() && explained(a,log,j,report.outcome)
             && (terminal(log[j],word)==(j+1==done.chronology.len() && reports(report.outcome,word)))
@@ -279,14 +406,16 @@ pub(super) proof fn caller<S:Linux,K:crate::native_pipes::native_parent::ForkTim
     let log=release.restored.chronology();
     if let Stage::Spawned(a,_,Some(done))=release.stage {
         let cut=done.chronology;
+        if a.pipes()==(false,false) { exit_criterion(a,done.completed,cut,done.schedule,done.stop); }
         if reports(report.outcome,word) {
             let i=cut.len()-1;
             at(a,done.completed,cut,done.schedule,done.stop,i,word);
             assert(cut[i]==log[i]);
         }
-        if prior.chronology().len()<=j<log.len() && !(log[j] is Action || log[j] is Mask) {
+        if a.first<=j<cut.len() {
             at(a,done.completed,cut,done.schedule,done.stop,j,word);
             assert(cut[j]==log[j]);
+            assert(cut.take(j) =~= log.take(j));
             if a.first<j { assert(cut[j-1]==log[j-1]); }
             if j+1<cut.len() { assert(cut[j+1]==log[j+1]); }
         }

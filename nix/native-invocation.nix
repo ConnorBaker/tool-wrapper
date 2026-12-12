@@ -3,9 +3,8 @@
   gnuSrc,
   muslSrc,
   xz,
-  rustPlatform,
+  rustLibSrc,
   src,
-  staticRustLibSrc,
   vendor,
 }:
 runCommand "tool-wrapper-native-invocation" { } ''
@@ -79,15 +78,8 @@ runCommand "tool-wrapper-native-invocation" { } ''
   )
 
   # Linux's std error reads the same thread-local slot as the explicit capture code.
-  for platform in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$platform/std/src" && sha256sum --check --strict) <<'HASHES'
-  78710ae8be5b0d60e00bc265e13e99ce3bbe7e43b597d4e415f84f8be827ee75  io/error.rs
-  f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  ../../core/src/io/error.rs
-  4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  sys/io/error/unix.rs
-  HASHES
-  done
   sed -n '44s/Error::from_raw_os_error(errno())/kernel.errno()/p' \
-    ${staticRustLibSrc}/std/src/io/error.rs > "$out/last_error.rs"
+    ${rustLibSrc}/std/src/io/error.rs > "$out/last_error.rs"
 
   reader=${src}/src/process/invocation.rs
   grep -Fxq 'use libc::SIGPIPE;' "$reader"

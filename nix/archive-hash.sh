@@ -1,14 +1,6 @@
 set -eu
 cd "$1"
 out=$2
-sha256sum --check --strict <<'HASHES'
-16ed8c7dc84c338b71350e0c5b9b01948aad0c0a44a5d4969a3822756893c1f2  std/src/collections/hash/set.rs
-1c4722af99116914c3b164e253668e951515cbf4ef38e3c6fb77d1edc8f0ec63  std/src/collections/hash/map.rs
-71485eb08e622a7aeb1978817233f0e9c75f4daec87d2d6fa6eba6e0aaf80f2f  vendor/hashbrown-0.17.1/src/set.rs
-b79497ce537ffc5ed4f8f3399434b9216c01e7927fdc434fee190e9e9ce2abb0  vendor/hashbrown-0.17.1/src/map.rs
-0c8ad353ba95817e72b0a8fea48fa2599099ea3def374f254ab6402a9c468d22  vendor/hashbrown-0.17.1/src/raw.rs
-41822cb262712d9657e6d600b1eda8b6203fabf051e9a468440c34312a6f6ccc  alloc/src/io/error.rs
-HASHES
 grep -Fxq '        Self::new(ErrorKind::Other, error)' alloc/src/io/error.rs
 
 brown=vendor/hashbrown-0.17.1/src
@@ -283,10 +275,6 @@ body '1910p;1918p' "$brown/raw.rs" |
   sed 's/self.find_insert_index(hash)/lookup::find_insert_index(buckets,block,hash)/;
        s/self.set_ctrl_hash(index, hash);/write_block_ctrl(buckets,data,block,index,hash);\n            index/' > "$out/prepare_slot.rs"
 
-sha256sum --check --strict <<'HASHES'
-691dc7aa8d720e6df59a82ac11d66c72802ffffc684620c8ff29523352aefd13  vendor/hashbrown-0.17.1/src/control/tag.rs
-8765b16c3149dcfcf531e2f5724bfc1d2e518a05742d1333d53ed7eee4f0ae78  core/src/array/equality.rs
-HASHES
 body '37,41p;47,48p' "$brown/control/tag.rs" |
   sed 's/mem::size_of::<usize>()/((usize::BITS \/ 8) as usize)/g;s/mem::size_of::<u64>()/8/g;
        s/const MIN_HASH_LEN: usize/let min_hash_len: usize/;s/MIN_HASH_LEN/min_hash_len/' > "$out/duplicate_tag.rs"
@@ -444,10 +432,6 @@ body '1035p' std/src/collections/hash/set.rs |
   sed 's/self.base.insert(\(.*\))/live::insert(buckets,data,\1)/;s/\bvalue\b/key/' > "$out/live_std_set_insert.rs"
 
 # The standard constructor wraps the pinned raw singleton without insertion.
-sha256sum --check --strict <<'HASHES'
-bd8366684d86f456b9880940bbc72d7aabfb642d88a7bdd90de66ef7f643fae5  vendor/hashbrown-0.17.1/src/control/group/neon.rs
-53d7d09c72332232b4562aa7dfabf18e5f57c5009a672b2cfac7193ef468b349  vendor/hashbrown-0.17.1/src/control/group/sse2.rs
-HASHES
 sed -n '150p' std/src/collections/hash/set.rs | grep -Fxq '        Default::default()'
 grep -Fxq '                NonNull::new_unchecked(Group::static_empty().as_ptr().cast_mut().cast())' "$brown/raw.rs"
 for group in neon sse2; do
@@ -465,13 +449,6 @@ body '1495p;1497,1503p' "$brown/raw.rs" |
 
 # Keep the owning BuildHasher and the exact length-prefixed [u8; 16]
 # stream. The initialized Sip state and its byte-wise digest are primitives.
-sha256sum --check --strict <<'HASHES'
-3670a47bcf646bbcc69e1f70131df6c0093f12b0602be614ac828266f19e2a1f  core/src/hash/mod.rs
-96b713988c0a1659d698ff89f0c76f0ebb7f7a3e9a4bdfc5da0a3573e6c5353c  core/src/array/mod.rs
-7e4715f54722ae0a1c79d18acfed402ca1aef88e0e911614a1093bf1d33eff23  std/src/hash/random.rs
-a1377fda813201a196cab7a056292781201042421bc460e8004cc3d23a8916b3  core/src/hash/sip.rs
-39968a5edee5ecbe8bf38d38a87b6794e351076087c95483e1da083c8da0a19c  core/src/num/uint_macros.rs
-HASHES
 random=std/src/hash/random.rs
 hash=core/src/hash/mod.rs
 sed -n '131p' "$random" | grep -Fxq '        self.0.write(msg)'
@@ -524,10 +501,6 @@ body '2502p' "$brown/raw.rs" |
 
 # Select NEON for little-endian AArch64+neon and SSE2 for x86-64+sse2,
 # exactly as pinned hashbrown does for the maintained Linux targets.
-sha256sum --check --strict <<'HASHES'
-5aaa52db03d2d17fe85fed67aa2bdc4ea376a0bf0e18010576e794b502d44689  vendor/hashbrown-0.17.1/src/control/bitmask.rs
-32150c3ac5bd4197ce122fea5b45ec1047c1e5227a4ba940aef6ceab2c00f54b  vendor/hashbrown-0.17.1/src/control/group/mod.rs
-HASHES
 neon="$brown/control/group/neon.rs"
 sse="$brown/control/group/sse2.rs"
 mask="$brown/control/bitmask.rs"

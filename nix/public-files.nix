@@ -1,11 +1,10 @@
 {
   runCommand,
-  rustPlatform,
+  rustLibSrc,
   gnuSrc,
   muslSrc,
   vendor,
   xz,
-  staticRustLibSrc,
 }:
 runCommand "public-file-helpers" { } ''
   mkdir -p "$out"
@@ -31,11 +30,8 @@ runCommand "public-file-helpers" { } ''
   sed -i 's/Entry::follow(path.as_os_str().as_bytes())/status.stat(path)/;
     s/|info| \(.*\)info.regular/|info: Entry| -> (r: bool) ensures r == !info.regular, { \1info.regular }/' "$out/special.rs"
 
-  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    cd "$source/std/src"
-    grep -Fxq '    paths_imp::getcwd()' env.rs
-    printf '%s\n' 'dbdc98f62b05aa10fe4a4247f9488495368384ffabcc2ab815c1bd8641b4ea08  sys/paths/unix.rs' | sha256sum --check --strict
-  done
+  cd "${rustLibSrc}/std/src"
+  grep -Fxq '    paths_imp::getcwd()' env.rs
 
   # Use the initialized C-string prefix as the returning libc observation.
   sed -n '/^#\[cfg(not(target_os = "espidf"))\]$/,+28p' sys/paths/unix.rs | \

@@ -21,34 +21,63 @@ pub(crate) trait CallbackEffects<C>: ReleaseKernel + native_diagnostic::Actor<St
 
     // The callback's destructor can change the namespace before release.
     // Only the still-borrowed descriptor must survive that opaque effect.
-    fn discard_callback(&mut self,callback:C,protected:Ghost<ProducerScratch>)
-        ensures final(self).discarded(old(self),callback), native_commit::retains(old(self),final(self)),
+    fn observe_discard(&mut self,callback:Ghost<C>,protected:Ghost<ProducerScratch>)
+        ensures final(self).discarded(old(self),callback@), native_commit::retains(old(self),final(self)),
             holds_owner(old(self),protected@) ==> holds_owner(final(self),protected@);
 
-    fn complete_callback(&mut self,callback:C) -> (reply:Result<(),Error>)
-        ensures final(self).completed(old(self),callback,reply), native_commit::retains(old(self),final(self));
+    // Only sample the caller's effects. The observer never receives the
+    // executable callback or chooses the result of its invocation.
+    fn observe_return(&mut self,callback:Ghost<C>,reply:&Result<(),Error>)
+        ensures final(self).completed(old(self),callback@,*reply), native_commit::retains(old(self),final(self));
+}
+
+pub(crate) trait Invoke: Sized {
+    #[verifier::prophetic]
+    spec fn callable(self) -> bool;
+    #[verifier::prophetic]
+    spec fn called(self,reply:Result<(),Error>) -> bool;
+    fn invoke(self) -> (reply:Result<(),Error>)
+        requires self.callable(),
+        ensures self.called(reply);
+}
+
+impl<C:FnOnce()->Result<(),Error>> Invoke for C {
+    #[verifier::prophetic]
+    open spec fn callable(self) -> bool { self.requires(()) }
+    #[verifier::prophetic]
+    open spec fn called(self,reply:Result<(),Error>) -> bool { self.ensures((),reply) }
+    fn invoke(self) -> Result<(),Error> { crate::public_producer::complete(self) }
 }
 
 pub(crate) struct EmptyCompletion;
+
+impl Invoke for EmptyCompletion {
+    #[verifier::prophetic]
+    open spec fn callable(self) -> bool { true }
+    #[verifier::prophetic]
+    open spec fn called(self,reply:Result<(),Error>) -> bool { reply == Ok(()) }
+    fn invoke(self) -> Result<(),Error> {
+        let callback = include!(concat!(env!("PUBLIC_PRODUCER"),"/supervise-callback.rs"));
+        crate::public_producer::complete(callback)
+    }
+}
 
 impl<K:ReleaseKernel+native_diagnostic::Actor> CallbackEffects<EmptyCompletion> for K
     where K::Stderr:Formatter,
 {
     type Diagnostic = K::Stderr;
     open spec fn discarded(&self,before:&Self,_:EmptyCompletion) -> bool { *self == *before }
-    open spec fn completed(&self,before:&Self,_:EmptyCompletion,result:Result<(),Error>) -> bool {
-        *self == *before && result == Ok(())
+    open spec fn completed(&self,before:&Self,_:EmptyCompletion,_:Result<(),Error>) -> bool {
+        *self == *before
     }
 
-    fn discard_callback(&mut self,_:EmptyCompletion,_protected:Ghost<ProducerScratch>) {}
+    fn observe_discard(&mut self,_:Ghost<EmptyCompletion>,_protected:Ghost<ProducerScratch>) {}
 
-    fn complete_callback(&mut self,_:EmptyCompletion) -> Result<(),Error> {
-        let callback = include!(concat!(env!("PUBLIC_PRODUCER"),"/supervise-callback.rs"));
-        crate::public_producer::complete(callback)
-    }
+    fn observe_return(&mut self,_:Ghost<EmptyCompletion>,_:&Result<(),Error>) {}
 }
 
-pub(crate) open spec fn ordered<K:CallbackEffects<C>,C>(before:K,scratch:ProducerScratch,
+#[verifier::prophetic]
+pub(crate) open spec fn ordered<K:CallbackEffects<C>,C:Invoke>(before:K,scratch:ProducerScratch,
     after:K,state:State<C,Error>,cut:Option<ReleaseCut<K>>) -> bool {
     match state {
         State::Unavailable => false,
@@ -59,7 +88,8 @@ pub(crate) open spec fn ordered<K:CallbackEffects<C>,C>(before:K,scratch:Produce
             State::ScratchReleased => release.before == before && after == release.after,
             State::Discarded(callback) => release.before == before && after.discarded(&release.after,callback)
                 && native_commit::retains(&release.after,&after),
-            State::Completed(callback,reply) => release.before == before && after.completed(&release.after,callback,reply)
+            State::Completed(callback,reply) => release.before == before && callback.called(reply)
+                && after.completed(&release.after,callback,reply)
                 && native_commit::retains(&release.after,&after),
             State::ReleasedOnError(callback) => release.before.discarded(&before,callback) && after == release.after
                 && native_commit::retains(&before,&release.before),
@@ -70,7 +100,7 @@ pub(crate) open spec fn ordered<K:CallbackEffects<C>,C>(before:K,scratch:Produce
 
 #[verifier::reject_recursive_types(K)]
 #[verifier::reject_recursive_types(C)]
-pub(crate) struct Native<K:CallbackEffects<C>,C> {
+pub(crate) struct Native<K:CallbackEffects<C>,C:Invoke> {
     // The modeled native scratch owner moves with its actor into the
     // completion scope. The shared gate transfers that owner exactly once.
     current: Option<K>,
@@ -81,7 +111,8 @@ pub(crate) struct Native<K:CallbackEffects<C>,C> {
     target: Target,
 }
 
-impl<K:CallbackEffects<C>,C> Native<K,C> {
+impl<K:CallbackEffects<C>,C:Invoke> Native<K,C> {
+    #[verifier::prophetic]
     #[verifier::type_invariant]
     spec fn consistent(self) -> bool {
         self.current matches Some(actor) ==> {
@@ -93,7 +124,7 @@ impl<K:CallbackEffects<C>,C> Native<K,C> {
     }
 }
 
-impl<K:CallbackEffects<C>,C> Resources<C> for Native<K,C> {
+impl<K:CallbackEffects<C>,C:Invoke> Resources<C> for Native<K,C> {
     type Origin = (K,ProducerScratch);
     type Scratch = ();
     type Error = Error;
@@ -123,7 +154,10 @@ impl<K:CallbackEffects<C>,C> Resources<C> for Native<K,C> {
         let ghost key = callback;
         let protected = Ghost(self.scratch);
         let mut actor = self.current.take().unwrap();
-        actor.discard_callback(callback,protected);
+        // The source pin fixes drop(callback) here. End its ownership
+        // before the observer samples the returning destructor.
+        { let _unused = callback; }
+        actor.observe_discard(Ghost(key),protected);
         self.stage = Ghost(if self.stage@ is Pending {
             State::CallbackDroppedOnError(key)
         } else { State::Discarded(key) });
@@ -131,12 +165,16 @@ impl<K:CallbackEffects<C>,C> Resources<C> for Native<K,C> {
     }
 }
 
-impl<K:CallbackEffects<C>,C> Completion<C> for Native<K,C> {
+impl<K:CallbackEffects<C>,C:Invoke> Completion<C> for Native<K,C> {
+    #[verifier::prophetic]
+    open spec fn callable(callback:C) -> bool { callback.callable() }
+
     fn complete(&mut self,callback:C) -> (reply:Result<(),Error>) {
         proof { use_type_invariant(&*self); }
         let ghost key = callback;
         let mut actor = self.current.take().unwrap();
-        let reply = actor.complete_callback(callback);
+        let reply = callback.invoke();
+        actor.observe_return(Ghost(key),&reply);
         self.stage = Ghost(State::Completed(key,reply));
         self.current = Some(actor);
         reply
@@ -149,7 +187,7 @@ pub(crate) struct ResourceCut<K,C> {
     pub(crate) scratch:ReleaseCut<K>,
 }
 
-impl<K:CallbackEffects<C>,C> Native<K,C> {
+impl<K:CallbackEffects<C>,C:Invoke> Native<K,C> {
     pub(crate) fn from_retired(actor:K,target:Target,scratch:ProducerScratch) -> (r:Self)
         requires release_ready(&actor,scratch),
         ensures r.origin() == (actor,scratch), r.state() is Pending,

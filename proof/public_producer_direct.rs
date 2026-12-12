@@ -14,8 +14,8 @@ use crate::native_delivery::{self as delivery, ProcessId};
 use crate::native_direct_output::{self as files, direct_lookup};
 use crate::native_directory::has_slot;
 use crate::native_fcntl::Target;
+use crate::native_pipes::Command as NativeCommand;
 use crate::native_pipes::native_parent::{self, ParentRelease, StderrActor};
-use crate::native_pipes::{Command as NativeCommand, Lease};
 use crate::native_publication_io::{
     self, Editor, Inspect, NativeIo, admit_native, checked_on_actor, edit_observed, os, os_result,
     preparation,
@@ -491,7 +491,7 @@ type Run<K,S> = Option<Returned<K,S>>;
 fn gate_native<'a,K,S,P,C,const MUSL:bool>(
     fs:&mut Native<K,C>, command:NativeCommand, signals:&mut Signals<S,MUSL>, process:&mut P,
     target:Target, returned:&mut Ghost<Run<K,Signals<S,MUSL>>>,
-    scratch:Option<Lease>, callback:Callback<'a,C>, diagnose:bool,
+    scratch:super::Scratch, callback:Callback<'a,C>, diagnose:bool,
 ) -> (r:GateResult<Callback<'a,C>,WaitError,()>)
     where K:NativeIo+StderrActor<Child=S>, S:native_child::Kernel, P:ProcessId<Task=K::Task>, C:DiscardEditor<Io=K>,
     requires old(fs).active(), old(returned)@ is None, scratch is None, !diagnose,
@@ -512,7 +512,8 @@ fn gate_native<'a,K,S,P,C,const MUSL:bool>(
     proof { reveal_with_fuel(owner,2); assert(owner(fs.events()) == Ok(None)); }
     let actor = fs.actor.take().unwrap();
     let ghost admitted = actor;
-    let (report,release,actor) = native_parent::run_public(actor,command,None,signals,process,target);
+    let (command,lease) = super::output_gate(command,&scratch,diagnose);
+    let (report,release,actor) = native_parent::run_public(actor,command,lease,signals,process,target);
     let ghost retired = actor;
     let mut resources = Gate { actor:Some(actor), initial:Ghost(retired), state:Ghost(State::Pending) };
     let (path,before,editor) = callback;

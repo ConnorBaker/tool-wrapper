@@ -1,36 +1,11 @@
 {
   runCommand,
-  rustPlatform,
-  staticRustLibSrc,
+  rustLibSrc,
   muslSrc,
   src,
 }:
 runCommand "rust-linux-exec-tail" { } ''
-  cat > expected <<'HASHES'
-  1c0f874f1835e5befa6e8bdd65450903f475248b525d3b7b5e1ce861311a21d0  sys/process/unix/unix.rs
-  44b7650a8fba666cd49bcf6af7e34c28a53bb0a49c2c6730f9516989db703bbd  sys/process/unix/common.rs
-  da58be83d8e01123bcac5016a9764db12f578d02ce6c49879cc148ab1216ef7a  sys/process/unix/common/cstring_array.rs
-  7f3844cdb47f284e399161b65d05ae314a6764a566e9ef46733762704418ae69  sys/process/env.rs
-  60b9f8098002b5388531f67e305637ce22b05b8b7e9388c2a93ddca542645f3b  process.rs
-  9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
-  a41beffcf2ecd2b331c71cc7d6d2e7ca18f85e613106abee770821dd0e53be14  path.rs
-  beea876a1583b502268458d5ed9f967d6380f38845c4b316f38cbd07c53bfe0d  sys/fs/mod.rs
-  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
-  bdb7c2b35e531e63075cf71948872388a90589aa3b40fbe2788a13c0e5c8d9d1  os/unix/process.rs
-  6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
-  ff3d8dab421d35123cce1a8fc54e579ed9f5a13b55f34c39d92be9371394e426  rt.rs
-  68a9ad768fb1e8a6c33db1581e84e5c89ba994077119ef6dbde04fbf130046d2  sys/args/unix.rs
-  dc756711ec75fcd0e1ae97169d2481d2cf617f39262784411f450c482f90502a  sys/args/common.rs
-  5db4bdbca5facd9f5df12a17709ca0e7df82acd462bf6e117106752f559f84b3  os/unix/ffi/os_str.rs
-  918a4e12fdb6786d3ec600dd4b699230b640889f4e5ef4b56671772107f42a40  ../../core/src/ffi/c_str.rs
-  4707bb7cb940f1978e7dd535f6dc862baabade4e67dc4440435b8517c3ca91e3  env.rs
-  93d0ca8a08d7b5ea9abb86c6bd88068ee878b4e2ba4dd59e0a400756d5e2065d  sys/env/unix.rs
-  8d536b8de3d2c94ec256208eec6a70f8e3cda0da98a64c797a57c9eaab43080b  sys/process/unix/mod.rs
-  HASHES
-  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source/std/src" && sha256sum --check --strict) < expected
-  done
-  cd ${staticRustLibSrc}/std/src
+  cd ${rustLibSrc}/std/src
   mkdir -p "$out"
   block() { echo '{'; sed -n "$1" "$reader"; echo '}'; }
   reader=sys/process/unix/unix.rs

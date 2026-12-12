@@ -21,13 +21,6 @@ HASHES
 0b8cee9833681811c2be980624f2a9e5bd8be6ee7884853acf36771b63ca6927  src/unistd/unlink.c
 51b70eebf9a719208ad9a45523bf02969df9dafdecf49fbe2f7987a337821464  src/unistd/unlinkat.c
 HASHES
-(cd "$rust" && sha256sum --check --strict) <<'HASHES'
-9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
-beea876a1583b502268458d5ed9f967d6380f38845c4b316f38cbd07c53bfe0d  sys/fs/mod.rs
-61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
-6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
-6f8b59e7841fcd20e24809e2f182b7120e4c2edff2917877e6de2a5cf5436a73  sys/helpers/small_c_string.rs
-HASHES
 
 abi="$vendor/linux-raw-sys-0.12.1/src"
 number() {

@@ -27,28 +27,33 @@ pub(crate) open spec fn simple_round_trip(kind:u32)->bool {
     include!(concat!(env!("RUST_RESPONSE_STREAM"),"/simple_bits.rs"))
 }
 
-// Data records exactly the inputs to the two projected ErrorData arms.
-// Other leaves the code and category opaque for unrelated errors. We
-// observe only two direct downcasts of get_ref(), never the nested source.
-pub(crate) enum Payload<E> { Response(Diagnostic<E>), Read(ReadError<E>) }
+// The direct get_ref observer stops at the outer payload. StringError
+// records the literal bytes copied by String::from.
+// Other leaves the code and category opaque for unrelated errors.
+pub(crate) enum Payload<E> { Response(Diagnostic<E>), Read(ReadError<E>), StringError(&'static [u8]) }
 pub(crate) enum Data<E,K> {
-    Simple(Category<K>), Custom((Category<K>,Payload<E>)), Other(Option<i32>,Category<K>),
+    Simple(Category<K>), Custom((Category<K>,Payload<E>)),
+    SimpleMessage((Category<K>,Seq<u8>)), Other(Option<i32>,Category<K>),
 }
-pub(crate) open spec fn observations<E,K>(data:Data<E,K>)->(Option<i32>,Option<Payload<E>>,Category<K>) {
+pub(crate) open spec fn string_bytes<E>(p:Payload<E>) -> Option<Seq<u8>> {
+    if let Payload::StringError(text)=p { Some(text@) } else { None }
+}
+pub(crate) open spec fn observations<E,K>(data:Data<E,K>)->(Option<i32>,Option<Payload<E>>,Category<K>,Option<Seq<u8>>) {
     match data {
-        Data::Other(code,k) => (code,None,k),
+        Data::Other(code,k) => (code,None,k,None),
+        Data::SimpleMessage(msg) => include!(concat!(env!("RUST_RESPONSE_STREAM"),"/simplemessage.rs")),
         Data::Simple(kind) => include!(concat!(env!("RUST_RESPONSE_STREAM"),"/simple.rs")),
         Data::Custom(custom) => include!(concat!(env!("RUST_RESPONSE_STREAM"),"/custom.rs")),
     }
 }
 
-pub(crate) open spec fn custom_round_trip(p:u64)->bool {
-    include!(concat!(env!("RUST_RESPONSE_STREAM"),"/custom_bits.rs"))
+pub(crate) open spec fn pointer_round_trip(p:u64,boxed:bool)->bool {
+    include!(concat!(env!("RUST_RESPONSE_STREAM"),"/pointer_bits.rs"))
 }
 
-// On return, Box and NonNull preserve the live object, provenance and
-// dynamic type. The data arm is available only after the packed address
-// and tag have been checked for every permitted allocation.
+// On return, ownership transfers and static references preserve live
+// aligned objects, provenance and dynamic type. The selected arm requires
+// the packed address and tag proof for every permitted pointer.
 pub(crate) trait NativeError: Sized {
     type Rest;
     spec fn data(&self)->Data<Self,Self::Rest>;
@@ -58,8 +63,12 @@ pub(crate) trait NativeError: Sized {
         requires simple_round_trip(Self::discriminant(kind)),
         ensures e==Self::simple(kind), e.data()==Data::Simple(kind);
 
+    fn new_simple_message(msg:Ghost<(Category<Self::Rest>,Seq<u8>)>) -> (e:Self)
+        requires forall|p:u64| #[trigger] pointer_round_trip(p,false),
+        ensures e.data()==Data::SimpleMessage(msg@);
+
     fn new_custom(custom:(Category<Self::Rest>,Payload<Self>)) -> (e:Self)
-        requires forall|p:u64| #[trigger] custom_round_trip(p),
+        requires forall|p:u64| #[trigger] pointer_round_trip(p,true),
         ensures e.data()==Data::Custom(custom);
 
     fn read_code(&self) -> (code:Option<i32>) ensures code==observations(self.data()).0;
@@ -73,9 +82,14 @@ pub(crate) trait IoDiagnostic: NativeError {
     spec fn category(&self) -> Category<Self::Rest>;
     spec fn payload(&self) -> Option<Diagnostic<Self>>;
     spec fn read_payload(&self) -> Option<ReadError<Self>>;
+    // Standard literal Display bytes. Unrelated, opaque errors leave
+    // get_ref().is_some() unknown. An OS code identifies the Os arm.
+    spec fn message(&self) -> Option<Seq<u8>>;
+    spec fn has_ref(&self) -> Option<bool>;
     fn new_simple(kind:Category<Self::Rest>) -> (e:Self)
         requires simple_round_trip(Self::discriminant(kind)),
         ensures e==Self::simple(kind), e.category()==kind, e.raw_errno() is None,
+            e.has_ref()==Some(false), e.message() is None,
             e.payload() is None, e.read_payload() is None;
     fn new(k:Category<Self::Rest>,error:Diagnostic<Self>) -> (r:Self)
         ensures r.category()==k, r.payload()==Some(error), r.read_payload() is None, r.raw_errno() is None;
@@ -83,6 +97,10 @@ pub(crate) trait IoDiagnostic: NativeError {
         ensures r.category()==k, r.read_payload()==Some(error), r.payload() is None, r.raw_errno() is None;
 }
 impl<E:NativeError> IoDiagnostic for E {
+    open spec fn message(&self) -> Option<Seq<u8>> { observations(self.data()).3 }
+    open spec fn has_ref(&self) -> Option<bool> {
+        if self.data() matches Data::Other(None,_) { None } else { Some(observations(self.data()).1 is Some) }
+    }
     fn new_simple(kind:Category<Self::Rest>) -> Self { Self::pack_simple(kind) }
     fn new(k:Category<Self::Rest>,error:Diagnostic<Self>) -> Self { boxed(k,Payload::Response(error)) }
     fn new_read(k:Category<Self::Rest>,error:ReadError<Self>) -> Self { boxed(k,Payload::Read(error)) }
@@ -101,19 +119,46 @@ impl<E:NativeError> IoDiagnostic for E {
 fn boxed<E:NativeError>(kind:Category<E::Rest>,error:Payload<E>) -> (r:E)
     ensures r.data()==Data::Custom((kind,error)),
 {
-    assert forall|p:u64| #[trigger] custom_round_trip(p) by {
-        assert(custom_round_trip(p)) by (bit_vector);
-    }
+    proof { pointer_tags(true); }
     include!(concat!(env!("RUST_RESPONSE_STREAM"),"/new_custom.rs"))
 }
 
-// Both built-in rejections preserve their original io::Error, including
-// its unadorned Display bytes for a static string passed to the constructor.
-pub(crate) trait Literal: IoDiagnostic {
-    spec fn message(&self) -> Seq<u8>;
-    fn from_static(kind:Category<Self::Rest>,text:&'static [u8]) -> (e:Self)
-        ensures e.category()==kind, e.message()==text@;
+proof fn pointer_tags(boxed:bool)
+    ensures forall|p:u64| #[trigger] pointer_round_trip(p,boxed),
+{
+    assert forall|p:u64| #[trigger] pointer_round_trip(p,boxed) by {
+        assert(pointer_round_trip(p,boxed)) by (bit_vector);
+    }
 }
+
+pub(crate) open spec fn literal<E:IoDiagnostic>(e:E,kind:Category<E::Rest>,boxed:bool,text:Seq<u8>) -> bool {
+    &&& e.category()==kind && e.has_ref()==Some(boxed) && e.message()==Some(text)
+    &&& e.raw_errno() is None && e.payload() is None && e.read_payload() is None
+}
+
+pub(crate) trait Literal: IoDiagnostic {
+    fn from_static(kind:Category<Self::Rest>,text:&'static [u8]) -> (e:Self)
+        ensures literal(e,kind,true,text@);
+    fn constant(msg:Ghost<(Category<Self::Rest>,Seq<u8>)>) -> (e:Self)
+        ensures literal(e,msg@.0,false,msg@.1);
+}
+impl<E:NativeError> Literal for E {
+    fn from_static(kind:Category<Self::Rest>,text:&'static [u8]) -> Self {
+        boxed(kind,include!(concat!(env!("RUST_RESPONSE_STREAM"),"/string.rs")))
+    }
+    fn constant(msg:Ghost<(Category<Self::Rest>,Seq<u8>)>) -> Self {
+        proof { pointer_tags(false); }
+        include!(concat!(env!("RUST_RESPONSE_STREAM"),"/constant.rs"))
+    }
+}
+
+// Kernel errors and literal rejections cannot impersonate a typed wrapper.
+pub(crate) proof fn disjoint_payloads<E:NativeError>(e:E)
+    ensures e.raw_errno() is Some ==> e.has_ref()==Some(false) && e.message() is None,
+            e.payload() is Some || e.read_payload() is Some ==> e.has_ref()==Some(true),
+            e.raw_errno() is Some || e.message() is Some ==> e.payload() is None && e.read_payload() is None,
+            e.payload() is Some ==> e.read_payload() is None,
+{}
 
 impl<E> Diagnostic<E> {
     pub(crate) open spec fn classification(&self) -> Category<E::Rest> where E:IoDiagnostic {

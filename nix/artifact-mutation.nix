@@ -1,12 +1,12 @@
 {
   runCommand,
-  rustPlatform,
+  rustLibSrc,
   vendor,
 }:
 runCommand "native-artifact-mutation" { } ''
     mkdir -p "$out"
     source=${../src/artifact.rs}
-    std=${rustPlatform.rustLibSrc}/std/src
+    std=${rustLibSrc}/std/src
     rustix=${vendor}/rustix-1.1.6/src
 
     # The two supported Linux targets take the LP64 status and flag paths.
@@ -72,10 +72,6 @@ runCommand "native-artifact-mutation" { } ''
     # Keep the libc off64_t conversion before the EINTR loop. The leaf
     # function models the ftruncate return and its errno at this descriptor.
     grep -Fxq '        self.inner.truncate(size)' "$std/fs.rs"
-    sha256sum --check --strict <<SUMS
-    61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  $std/sys/fs/unix.rs
-    6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  $std/sys/pal/unix/mod.rs
-  SUMS
     sed -n '1465p' "$std/sys/fs/unix.rs" | sed \
       -e 's/|e| io::Error::new(io::ErrorKind::InvalidInput, e)/size_error/' -e 's/;$//' > "$out/size.rs"
     {

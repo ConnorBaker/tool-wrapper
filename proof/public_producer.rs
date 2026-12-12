@@ -37,7 +37,9 @@ use crate::{
     producer::finish_gate,
     public_exec::Tool,
     scratch_lease::{
-        completion::{self as physical, CallbackEffects, EmptyCompletion, Native, ResourceCut},
+        completion::{
+            self as physical, CallbackEffects, EmptyCompletion, Invoke, Native, ResourceCut,
+        },
         public::{
             ProducerScratch, holds_owner, no_scratch, no_scratch_cut, owner_retained, owner_slot,
             release_spelling,
@@ -60,7 +62,7 @@ verus! {
     fn run_then<R: Runner, G: Completion<C, Scratch=R::Scratch, Error=R::Error>, I: ExitIo, C>(
         runner: &mut R, resources: &mut G, exit: &mut I, command: R::Command, scratch: R::Scratch, complete: C,
     ) -> (result: Result<i32,R::Error>)
-        requires old(runner).run() is None, old(resources).state() is Pending, old(exit).phase() is Ready,
+        requires old(runner).run() is None, old(resources).state() is Pending, old(exit).phase() is Ready, G::callable(complete),
         ensures final(runner).run() matches Some((cmd,lease,report)) && cmd == command && lease == scratch
             && completion::completed(report.result(),final(resources).state(),complete,final(exit).phase(),result),
     {
@@ -87,6 +89,22 @@ verus! {
     ) -> bool {
         &&& release.returned(before,&command,selected_lease(scratch),prior,report,after)
         &&& release.diagnosed::<StderrWriter>(native_parent::launch_message(name,release.command.line.program(),report))
+    }
+
+    // Both output helpers must return launch errors without writing a diagnostic.
+    // Compose the actual gate and runner arguments before entering the silent path.
+    #[cfg(pinned_response)]
+    pub(crate) fn output_gate<'a>(command:NativeCommand,scratch:&'a Scratch,diagnose_launch:bool)
+        -> (r:(NativeCommand,Option<&'a Lease>))
+        requires scratch is None, !diagnose_launch,
+        ensures r==(command,None),
+    {
+        let (command,scratch,diagnose_launch) = include!(concat!(env!("PUBLIC_PRODUCER"),"/gate-inputs.rs"));
+        let scratch = *scratch;
+        let name = ();
+        let (command,lease,diagnostic) = include!(concat!(env!("PUBLIC_PRODUCER"),"/supervisor-inputs.rs"));
+        assert(diagnostic is None);
+        (command,lease)
     }
 
     #[cfg(pinned_response)]
@@ -128,7 +146,7 @@ verus! {
         effects:&mut G, signals:&mut Signals<S,MUSL>, exit:&mut Ghost<ExitReceipt<S>>,
         report:RunResult<Error>, scratch:G::Scratch, callback:C,
     ) -> (r:CliResult<Error>)
-        requires old(effects).state() is Pending, !(old(signals).phase() is Supervising), old(exit)@ is None,
+        requires old(effects).state() is Pending, G::callable(callback), !(old(signals).phase() is Supervising), old(exit)@ is None,
         ensures completed(report.result(),final(effects).state(),callback,old(signals),final(signals),final(exit)@,r),
             final(effects).origin() == old(effects).origin(),
     {
@@ -142,7 +160,8 @@ verus! {
     }
 
     #[cfg(pinned_response)]
-    pub(crate) closed spec fn settled<K:StderrActor<Child=S>+CallbackEffects<C>,S:native_child::Kernel+Boundary,C,const MUSL:bool>(
+    #[verifier::prophetic]
+    pub(crate) closed spec fn settled<K:StderrActor<Child=S>+CallbackEffects<C>,S:native_child::Kernel+Boundary,C:Invoke,const MUSL:bool>(
         before:&K, prior:&Signals<S,MUSL>, command:NativeCommand, scratch:Scratch, name:&[u8], callback:C,
         signals:&Signals<S,MUSL>, exit:ExitReceipt<S>, r:NativeRun<K,Signals<S,MUSL>,C>,
     ) -> bool {
@@ -169,7 +188,7 @@ verus! {
     }
 
     #[cfg(pinned_response)]
-    pub(crate) proof fn settled_report<K:StderrActor<Child=S>+CallbackEffects<C>,S:native_child::Kernel+Boundary,C,const MUSL:bool>(
+    pub(crate) proof fn settled_report<K:StderrActor<Child=S>+CallbackEffects<C>,S:native_child::Kernel+Boundary,C:Invoke,const MUSL:bool>(
         before:&K, prior:&Signals<S,MUSL>, command:NativeCommand, scratch:Scratch, name:&[u8], callback:C,
         signals:&Signals<S,MUSL>, exit:ExitReceipt<S>, r:NativeRun<K,Signals<S,MUSL>,C>,
     )
@@ -182,7 +201,9 @@ verus! {
             &&& (resources.state is Completed) == (report.restoration.first() is Ok
                 && exists|i:int| #[trigger] primary_zero(start,log,i))
             &&& resources.state matches completion::CompletionState::Completed(c,reply)
-                ==> c==callback && r.0==match reply { Ok(()) => Ok(Some(0)), Err(e) => Err(e) }
+                ==> c==callback && callback.called(reply)
+                    && r.1@.completed(&resources.scratch.after,callback,reply)
+                    && r.0==match reply { Ok(()) => Ok(Some(0)), Err(e) => Err(e) }
             &&& report.outcome matches launch::CommandResult::SupervisionFailed{error,..}
                 ==> r.0==Err(error) && resources.state==completion::CompletionState::ReleasedOnError(callback)
                     && *signals==release.restored && exit is None
@@ -210,13 +231,13 @@ verus! {
     }
 
     #[cfg(pinned_response)]
-    fn finish_retired<K,S,C,const MUSL:bool>(
+    fn finish_retired<K,S,C:Invoke,const MUSL:bool>(
         actor:K, original:Ghost<(K,NativeCommand,Signals<S,MUSL>)>, release:Ghost<ParentRelease<Signals<S,MUSL>,K>>,
         name:&[u8], target:Target, signals:&mut Signals<S,MUSL>, exit:&mut Ghost<ExitReceipt<S>>,
         report:RunResult<Error>, scratch:Scratch, callback:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
         where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+Boundary,
-        requires holds_owner(&original@.0,scratch), separate::<K>(&original@.1,scratch), release_spelling(scratch),
+        requires callback.callable(), holds_owner(&original@.0,scratch), separate::<K>(&original@.1,scratch), release_spelling(scratch),
             supervised(&original@.0,&original@.2,original@.1,scratch,Some(name),report,release@,&actor),
             *old(signals)==release@.restored, !(old(signals).phase() is Supervising), old(exit)@ is None,
         ensures settled(&original@.0,&original@.2,original@.1,scratch,name,callback,final(signals),final(exit)@,r),
@@ -238,7 +259,7 @@ verus! {
     }
 
     #[cfg(pinned_response)]
-    fn native_run<K,S,P,C,const MUSL:bool>(
+    fn native_run<K,S,P,C:Invoke,const MUSL:bool>(
         pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
         name:&[u8], exit:&mut Ghost<ExitReceipt<S>>, command:NativeCommand, scratch:Scratch, callback:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
@@ -246,7 +267,7 @@ verus! {
         requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
             crate::native_task::matches_target::<K>(target,MUSL),
             files::captured_bindings(command.captures(),pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
-            separate::<K>(&command,scratch), release_spelling(scratch),
+            separate::<K>(&command,scratch), release_spelling(scratch), callback.callable(),
         ensures settled(&pipes,old(signals),command,scratch,name,callback,final(signals),final(exit)@,r),
     {
         let original = Ghost((pipes,command,*signals));
@@ -254,7 +275,7 @@ verus! {
     }
 
     #[cfg(pinned_response)]
-    pub(crate) fn native_run_then<K,S,P,C,const MUSL:bool>(
+    pub(crate) fn native_run_then<K,S,P,C:Invoke,const MUSL:bool>(
         pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
         name:&[u8], exit:&mut Ghost<ExitReceipt<S>>, command:NativeCommand, scratch:Scratch, complete:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
@@ -262,7 +283,7 @@ verus! {
         requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
             crate::native_task::matches_target::<K>(target,MUSL),
             files::captured_bindings(command.captures(),pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
-            separate::<K>(&command,scratch), release_spelling(scratch),
+            separate::<K>(&command,scratch), release_spelling(scratch), complete.callable(),
         ensures settled(&pipes,old(signals),command,scratch,name,complete,final(signals),final(exit)@,r),
             r.2@.1.stage matches Stage::Spawned(admission,_,_) ==>
                 native_parent::launched(&pipes,&command,selected_lease(scratch),&r.2@.1,admission),

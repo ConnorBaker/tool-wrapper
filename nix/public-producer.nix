@@ -1,7 +1,6 @@
 {
   runCommand,
-  rustPlatform,
-  staticRustLibSrc,
+  rustLibSrc,
 }:
 runCommand "linux-public-producer" { } ''
   mkdir -p "$out"
@@ -34,6 +33,13 @@ runCommand "linux-public-producer" { } ''
   } > "$out/supervisor-inputs.rs"
   {
     echo '{'
+    method '^pub[(]crate[)] fn gate<' '^}' "$producer" |
+      sed -e 's/let report = io.supervise(/let supplied = (/' \
+        -e 's/finish_gate(effects, report, scratch, callback)$/supplied/'
+    echo '}'
+  } > "$out/gate-inputs.rs"
+  {
+    echo '{'
     method '^pub[(]super[)] fn run<' '^}' "$producer" |
       sed -e 's/let report = io.supervise(command, \&scratch, true);/let (report,release,after) = native_supervise(pipes, name, command, \&scratch, true, signals, process, target);/' \
         -e 's/^    finish(effects, exit, report, scratch, callback)$/    finish_retired(after, original, release, name, target, signals, exit, report, scratch, callback)/'
@@ -51,7 +57,7 @@ runCommand "linux-public-producer" { } ''
     echo '}'
   } > "$out/native-finish.rs"
   grep -Fq 'Ok(propagate_restored(signals, exit, status))' "$out/native-finish.rs"
-  for fragment in supervisor-inputs native-run native-run-then native-finish; do
+  for fragment in supervisor-inputs gate-inputs native-run native-run-then native-finish; do
     test "$(wc -l < "$out/$fragment.rs")" -gt 3
   done
 
@@ -131,18 +137,12 @@ runCommand "linux-public-producer" { } ''
     echo '}'
   } > "$out/complete.rs"
 
-  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (
-      cd "$source/std/src"
-      printf '%s\n' \
-        '60b9f8098002b5388531f67e305637ce22b05b8b7e9388c2a93ddca542645f3b  process.rs' \
-        '44b7650a8fba666cd49bcf6af7e34c28a53bb0a49c2c6730f9516989db703bbd  sys/process/unix/common.rs' |
-        sha256sum --check --strict
-      test "$(sed -n '1312p' process.rs)" = '        self.inner.get_current_dir()'
-      test "$(sed -n '278p' sys/process/unix/common.rs)" = \
-        '        self.cwd.as_ref().map(|cs| Path::new(OsStr::from_bytes(cs.as_bytes())))'
-    )
-  done
+  (
+    cd "${rustLibSrc}/std/src"
+    test "$(sed -n '1312p' process.rs)" = '        self.inner.get_current_dir()'
+    test "$(sed -n '278p' sys/process/unix/common.rs)" = \
+      '        self.cwd.as_ref().map(|cs| Path::new(OsStr::from_bytes(cs.as_bytes())))'
+  )
 
   for fragment in run-then edit-output edit-after complete; do
     test "$(wc -l < "$out/$fragment.rs")" -gt 2

@@ -1,8 +1,7 @@
 {
   runCommand,
   fetchurl,
-  rustPlatform,
-  staticRustLibSrc,
+  rustLibSrc,
   gnuSrc,
   muslSrc,
   xz,
@@ -14,22 +13,10 @@ let
   };
 in
 runCommand "linux-recursive-directory-stream" { } ''
-  cat > rust-hashes <<'HASHES'
-  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  std/src/sys/fs/unix.rs
-  baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  std/src/os/fd/owned.rs
-  4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  std/src/sys/io/error/unix.rs
-  6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  std/src/sys/pal/unix/mod.rs
-  59c4767c527acfe425121a0826ba2e7b4329d2dce00e976ae56df0e0babaf2a0  alloc/src/ffi/c_str.rs
-  HASHES
-  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source" && sha256sum --check --strict) < rust-hashes
-  done
 
   # Bind the four Linux Rust-libc layouts selected by the pinned std lock.
-  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    grep -A3 -Fx 'name = "libc"' "$source/Cargo.lock" |
-      grep -Fxq 'checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"'
-  done
+  grep -A3 -Fx 'name = "libc"' "${rustLibSrc}/Cargo.lock" |
+    grep -Fxq 'checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"'
   tar -xf ${rustLibc}
   libc=libc-0.2.189/src/unix/linux_like
   grep -Fxq 'pub const O_RDONLY: c_int = 0;' "$libc/mod.rs"
@@ -197,9 +184,9 @@ runCommand "linux-recursive-directory-stream" { } ''
     echo 'next }'
   } > "$out/readdir-musl-advance.rs"
 
-  bash ${./native-dirstream-close.sh} "$PWD/gnu" ${staticRustLibSrc} ${muslSrc} "$out"
+  bash ${./native-dirstream-close.sh} "$PWD/gnu" ${rustLibSrc} ${muslSrc} "$out"
 
-  cd ${staticRustLibSrc}
+  cd ${rustLibSrc}
   rust=std/src/sys/fs/unix.rs
   # The loop's iterator consumes ReadDir. Each loop-local child holds a new
   # strong occurrence and a CString, and the parent borrow is used in-place.

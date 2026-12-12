@@ -280,7 +280,9 @@ impl Take {
 // The public observation of the implicit TryReserveError conversion.
 pub(super) open spec fn reservation<T,E:IoDiagnostic>(r:Result<T,E>)->bool {
     r matches Err(e) && e==E::simple(Category::OutOfMemory)
-        && e.category() is OutOfMemory && e.raw_errno() is None && e.payload() is None
+        && e.category() is OutOfMemory && e.raw_errno() is None
+        && e.has_ref()==Some(false) && e.message() is None
+        && e.payload() is None && e.read_payload() is None
 }
 
 fn reserve_error<E:IoDiagnostic,F>(_:F) -> (e:E)

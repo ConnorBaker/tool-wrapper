@@ -7,6 +7,21 @@
 let
   inherit (pkgs.stdenv.hostPlatform) system;
   vendor = pkgs.rustPlatform.importCargoLock { lockFile = ../Cargo.lock; };
+  # A shared projection requires identical inputs in the library and static builds.
+  # Give the extractors only the checked files, including Rust's vendored crates.
+  rustLibSrc = pkgs.runCommand "tool-wrapper-rust-sources" { } ''
+    mkdir "$out"
+    cd ${pkgs.rustPlatform.rustLibSrc}
+    manifest=${./rust-sources.sha256}
+    while read -r _ file; do
+      [[ $file != /* && /$file/ != */../* ]]
+      cmp -- "$file" ${pkgs.pkgsStatic.rustPlatform.rustLibSrc}/"$file"
+      install -Dm444 -- "$file" "$out/$file"
+      sha256sum -- "$file"
+    done < "$manifest" > "$TMPDIR/checked"
+    cmp "$manifest" "$TMPDIR/checked"
+  '';
+  project = path: args: pkgs.callPackage path (args // { inherit rustLibSrc; });
   # Verify verbatim blocks from the locked archive reader. Changed offsets or
   # surrounding control flow require reviewing the entire source hash.
   archiveBranches = pkgs.runCommand "object-0.41.0-archive-branches" { } ''
@@ -261,77 +276,60 @@ let
       echo '} }'
     } > "$out/scalars.rs"
   '';
-  memchrSearch = pkgs.callPackage ./memchr-search.nix { inherit vendor; };
-  nativeArtifactMutation = pkgs.callPackage ./artifact-mutation.nix { inherit vendor; };
-  archiveApi = pkgs.callPackage ./archive-api.nix {
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
-  };
-  archiveMetadata = pkgs.callPackage ./archive-metadata.nix { inherit vendor; };
-  nativeElfEditor = pkgs.callPackage ./elf-editor.nix {
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
-  };
+  memchrSearch = project ./memchr-search.nix { inherit vendor; };
+  nativeArtifactMutation = project ./artifact-mutation.nix { inherit vendor; };
+  archiveApi = project ./archive-api.nix { };
+  archiveMetadata = project ./archive-metadata.nix { inherit vendor; };
+  nativeElfEditor = project ./elf-editor.nix { };
   nativeArtifactRead = pkgs.callPackage ./artifact-read.nix { inherit vendor; };
-  unixFileExt = pkgs.callPackage ./exact-read.nix { };
-  responseStream = pkgs.callPackage ./response-stream.nix { };
-  responseOpen = pkgs.callPackage ./response-open.nix { inherit vendor; };
-  responseStage = pkgs.callPackage ./response-stage.nix {
+  unixFileExt = project ./exact-read.nix { };
+  responseStream = project ./response-stream.nix { };
+  responseOpen = project ./response-open.nix { inherit vendor; };
+  responseStage = project ./response-stage.nix {
     inherit vendor;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
-  responseWalker = pkgs.callPackage ./response-walker.nix { };
-  publicValues = pkgs.callPackage ./public-values.nix {
+  responseWalker = project ./response-walker.nix { };
+  publicValues = project ./public-values.nix {
     inherit muslSrc;
     gnuSrc = pkgs.glibc.src;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
-  publicFiles = pkgs.callPackage ./public-files.nix {
+  publicFiles = project ./public-files.nix {
     inherit muslSrc vendor;
     gnuSrc = pkgs.glibc.src;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
-  libraryEntry = pkgs.callPackage ./library-entry.nix { };
-  reportCli = pkgs.callPackage ./report-cli.nix {
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
-  };
-  publicProducer = pkgs.callPackage ./public-producer.nix {
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
-  };
+  libraryEntry = project ./library-entry.nix { };
+  reportCli = project ./report-cli.nix { };
+  publicProducer = project ./public-producer.nix { };
   execvp = pkgs.callPackage ./execvp.nix {
     inherit muslSrc;
     gnuSrc = pkgs.applyPatches { inherit (pkgs.glibc) src patches; };
   };
-  nativeInvocation = pkgs.callPackage ./native-invocation.nix {
+  nativeInvocation = project ./native-invocation.nix {
     inherit src vendor muslSrc;
     gnuSrc = pkgs.glibc.src;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   publicPublication = pkgs.callPackage ./public-publication.nix { inherit src; };
-  nativeReservation = pkgs.callPackage ./native-reservation.nix {
+  nativeReservation = project ./native-reservation.nix {
     inherit muslSrc vendor src;
     gnuSrc = pkgs.glibc.src;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
-  nativeCommit = pkgs.callPackage ./native-commit.nix {
+  nativeCommit = project ./native-commit.nix {
     inherit muslSrc src vendor;
     gnuSrc = pkgs.glibc.src;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
-  nativePathStatus = pkgs.callPackage ./native-path-status.nix {
+  nativePathStatus = project ./native-path-status.nix {
     inherit muslSrc;
     gnuConfigureFlags = pkgs.glibc.configureFlags;
     gnuSrc = pkgs.glibc.src;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
-  nativeUnlink = pkgs.callPackage ./native-unlink.nix {
+  nativeUnlink = project ./native-unlink.nix {
     inherit muslSrc vendor;
     gnuSrc = pkgs.glibc.src;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
-  nativeForward = pkgs.callPackage ./native-forward.nix { inherit vendor; };
-  scratchLease = pkgs.callPackage ./scratch-lease.nix {
+  nativeForward = project ./native-forward.nix { inherit vendor; };
+  scratchLease = project ./scratch-lease.nix {
     inherit vendor muslSrc;
     gnuSrc = pkgs.glibc.src;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   rawSignals = pkgs.callPackage ./raw-signals.nix {
     inherit muslSrc vendor;
@@ -346,26 +344,23 @@ let
     gnuSrc = pkgs.glibc.src;
   };
   nativeSignals = pkgs.callPackage ./native-signals.nix { inherit src vendor; };
-  nativeDiagnostic = pkgs.callPackage ./native-diagnostic.nix {
+  nativeDiagnostic = project ./native-diagnostic.nix {
     inherit src vendor;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   publicExec = pkgs.callPackage ./public-exec.nix { inherit src; };
   nativeParent = pkgs.callPackage ./native-parent.nix { };
   nativeChild = pkgs.callPackage ./native-child.nix { inherit vendor; };
   nativeWait = pkgs.callPackage ./native-wait.nix { inherit vendor; };
-  nativePipes = pkgs.callPackage ./native-pipes.nix {
+  nativePipes = project ./native-pipes.nix {
     inherit vendor muslSrc;
     gnuSrc = pkgs.glibc.src;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   nativeGetpgrp = pkgs.callPackage ./native-getpgrp.nix {
     inherit muslSrc;
     gnuSrc = pkgs.glibc.src;
   };
-  nativeGroup = pkgs.callPackage ./native-group.nix {
+  nativeGroup = project ./native-group.nix {
     inherit vendor;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   nativeStop = pkgs.callPackage ./native-stop.nix {
     inherit muslSrc vendor;
@@ -376,29 +371,23 @@ let
     gnuSrc = pkgs.glibc.src;
   };
   muslSrc = pkgs.applyPatches { inherit (pkgs.pkgsStatic.musl) src patches; };
-  muslStartup = pkgs.callPackage ./musl-startup.nix {
+  muslStartup = project ./musl-startup.nix {
     inherit src muslSrc;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
-  preExec = pkgs.callPackage ./pre-exec.nix {
+  preExec = project ./pre-exec.nix {
     inherit muslSrc vendor;
     gnuSrc = pkgs.glibc.src;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
-  staticExit = pkgs.callPackage ./static-exit.nix {
+  staticExit = project ./static-exit.nix {
     inherit muslSrc;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
-  execTail = pkgs.callPackage ./process-runtime.nix {
+  execTail = project ./process-runtime.nix {
     inherit muslSrc src;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   # The model changes only UnsafeCell access and passes tracked permissions.
   onceCell = pkgs.runCommand "rust-once-cell-branches" { } ''
-    once=${pkgs.rustPlatform.rustLibSrc}/core/src/cell/once.rs
-    array=${pkgs.rustPlatform.rustLibSrc}/core/src/array/mod.rs
-    echo "f094be8a858704da4cffbe5ca7ab40046caeceb685eba156964ecab60a70a38b  $once" | sha256sum --check --strict
-    echo "96b713988c0a1659d698ff89f0c76f0ebb7f7a3e9a4bdfc5da0a3573e6c5353c  $array" | sha256sum --check --strict
+    once=${rustLibSrc}/core/src/cell/once.rs
+    array=${rustLibSrc}/core/src/array/mod.rs
     mkdir -p "$out"
     block() { echo '{'; sed -n "$1" "$once"; echo '}'; }
     block '47p' | sed 's/OnceCell { inner: UnsafeCell::new(None) }/PCell::new(None)/' > "$out/fresh.inc"
@@ -421,14 +410,12 @@ let
     } > "$out/fresh_array.inc"
   '';
   nativeStoreScan = pkgs.callPackage ./store-scan.nix { };
-  nativeArc = pkgs.callPackage ./native-arc.nix {
+  nativeArc = project ./native-arc.nix {
     inherit src;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
-  nativeDirstream = pkgs.callPackage ./native-dirstream.nix {
+  nativeDirstream = project ./native-dirstream.nix {
     inherit muslSrc;
     gnuSrc = pkgs.glibc.src;
-    staticRustLibSrc = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
   };
   nativeFdopendir = pkgs.callPackage ./native-fdopendir.nix {
     inherit muslSrc;

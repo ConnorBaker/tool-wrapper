@@ -53,9 +53,12 @@ proof_trait! {
 
 proof_trait! {
     trait Completion<Callback>: Resources<Callback> {
-        spec {}
+        spec {
+            #[verifier::prophetic]
+            spec fn callable(callback:Callback) -> bool;
+        }
         fn complete(&mut self, callback: Callback) -> (result: Result<(), Self::Error>) {
-            requires old(self).state() is ScratchReleased,
+            requires old(self).state() is ScratchReleased, Self::callable(callback),
             ensures final(self).state() == CompletionState::Completed(callback,result),
                 final(self).origin() == old(self).origin(),
         }

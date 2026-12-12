@@ -1,16 +1,6 @@
 # Interpret the Linux-musl branches of the pinned Rust entry and exec runtime.
 rust_src=$1/std/src
 musl_src=$2
-(cd "$rust_src" && sha256sum --check --strict) <<'HASHES'
-1084535565799fa30c42320309fa2cf4d95aacdfb022ce301b17b0a299e52109  thread/current.rs
-d90dd05673d052597802f3f3f16a88aa0ed0647b59ef72253ec7c1c66c1f8bfa  thread/id.rs
-b23163675b29d668da2a8fab0044202224f3e00a4f8fdf0afcec08fb86033d14  thread/main_thread.rs
-8b5b1ed19a72016ef6e1df23872fecd67fe8b7687284d1ac91945b3b31f58df6  sys/pal/unix/stack_overflow.rs
-fee6c675d1c0647dddf4aa124934f80880f2d144c3ec80ded8b857c3c724bcf6  sys/pal/unix/conf.rs
-68a9ad768fb1e8a6c33db1581e84e5c89ba994077119ef6dbde04fbf130046d2  sys/args/unix.rs
-93d0ca8a08d7b5ea9abb86c6bd88068ee878b4e2ba4dd59e0a400756d5e2065d  sys/env/unix.rs
-1c0f874f1835e5befa6e8bdd65450903f475248b525d3b7b5e1ce861311a21d0  sys/process/unix/unix.rs
-HASHES
 (cd "$musl_src" && sha256sum --check --strict) <<'HASHES'
 8b4c59369bc0ff1ceea35451349728052000977fa67bb0d94c6bc8d6a228d4b1  src/env/__environ.c
 7598e894f65360b1a01e00c12d630e2b6c85147f923027fc032ab55cb9c34d78  src/process/execvp.c

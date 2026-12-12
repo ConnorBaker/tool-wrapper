@@ -1,6 +1,6 @@
 {
   runCommand,
-  rustPlatform,
+  rustLibSrc,
   stdenv,
   vendor,
 }:
@@ -37,8 +37,7 @@ runCommand "rustix-1.1.6-native-forward" { } ''
 
   # Replace register wrappers with their bits and NonZeroI32 with the raw
   # nonzero value. The verifier lowers Rust's pinned wrapping_neg intrinsic.
-  int_macros=${rustPlatform.rustLibSrc}/core/src/num/int_macros.rs
-  echo "9897722bd21cac0492f63968a0cd7e453403f7e625e668149b88a6abcc135062  $int_macros" | sha256sum --check --strict
+  int_macros=${rustLibSrc}/core/src/num/int_macros.rs
   test "$(sed -n '2387p' "$int_macros")" = '            (0 as $SelfT).wrapping_sub(self)'
   test "$(sed -n '2225p' "$int_macros")" = '            intrinsics::wrapping_sub(self, rhs)'
   sed -n '23s/.*NonZeroI32::new(\([0-9]*\)).*/\1/p' src/pid.rs > "$out/init.rs"

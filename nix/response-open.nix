@@ -1,10 +1,10 @@
 {
   runCommand,
-  rustPlatform,
+  rustLibSrc,
   vendor,
 }:
 runCommand "native-regular-input-branches" { } ''
-  unix=${rustPlatform.rustLibSrc}/std/src/sys/fs/unix.rs
+  unix=${rustLibSrc}/std/src/sys/fs/unix.rs
   retry=${vendor}/rustix-1.1.6/src/io/errno.rs
   awk '/^impl read_budget::RegularFiles for RegularInput \{/,/^}/' ${../src/files.rs} > regular
   awk '/^pub\(crate\) fn open_nonblocking\(/,/^}/' ${../src/files.rs} > nonblocking
@@ -15,7 +15,6 @@ runCommand "native-regular-input-branches" { } ''
   5ded3dd9f6bebc3556b7f441c78845c42d7b8f0c66e6a8331ad2605dbfa331c5  public_open
   80433cca4032a8c3f4919627be87e47134e001bccd78b2e2a5c560ca56922dfb  nonblocking
   7fefd6643366ccaac8089a39b42a19edc0240c0bf50902d4ea7db9c50b0f6af6  entry
-  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  $unix
   d014b6a4a4d92cda1e75873a074226101b58bccb4b787985ab00517a3dd9b926  $retry
   EOF_SUMS
   mkdir -p "$out"

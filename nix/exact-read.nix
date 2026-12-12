@@ -1,23 +1,7 @@
-{ runCommand, rustPlatform }:
+{ runCommand, rustLibSrc }:
 runCommand "rust-unix-exact-read" { } ''
-  std=${rustPlatform.rustLibSrc}/std/src
+  std=${rustLibSrc}/std/src
   cd "$std"
-  sha256sum --check --strict <<'EOF'
-  038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
-  4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  sys/io/error/unix.rs
-  9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
-  baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  os/fd/owned.rs
-  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
-  ec6ce2e6327e05c7d9f202ad5a333cabec2d7b3afc37611ecdb988869d0955a0  ../../core/src/io/seek.rs
-  32d505184d6d5bb1475d327c10dbda2d810c0aba626c3edf9110d2783a290206  ../../core/src/io/borrowed_buf.rs
-  f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  ../../core/src/io/error.rs
-  6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
-  7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  sys/fd/unix.rs
-  e0c798ff16cf1770ef3266d28440d93dd65402b3afe1df4e184f15af17fb1e3e  ../../alloc/src/vec/mod.rs
-  cda0e96514e65a55b8ed559b02b7bc5f2dcb7854695a501ac0b03b0eeab0361c  ../../alloc/src/raw_vec/mod.rs
-  907299e0830aa6b5912100ae82c02bb9deaa9dea39f6121a73342fd4b2dbd597  ../../alloc/src/vec/set_len_on_drop.rs
-  f6011e23c99a46ebf8bfed5142b1d2185284889e13ac5188b9772319b8c02c3c  ../../core/src/alloc/layout.rs
-  EOF
   mkdir -p "$out"
   vec=../../alloc/src/vec/mod.rs
   raw=../../alloc/src/raw_vec/mod.rs

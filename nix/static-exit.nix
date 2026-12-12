@@ -1,19 +1,11 @@
 {
   runCommand,
-  staticRustLibSrc,
+  rustLibSrc,
   muslSrc,
 }:
 runCommand "tool-wrapper-static-exit" { } ''
   mkdir -p "$out"
-  cd ${staticRustLibSrc}/std/src
-  sha256sum --check --strict <<'HASHES'
-  60b9f8098002b5388531f67e305637ce22b05b8b7e9388c2a93ddca542645f3b  process.rs
-  44b7650a8fba666cd49bcf6af7e34c28a53bb0a49c2c6730f9516989db703bbd  sys/process/unix/common.rs
-  ff3d8dab421d35123cce1a8fc54e579ed9f5a13b55f34c39d92be9371394e426  rt.rs
-  86fb31659a64ab6b5830e57b6ae506d9c3c5f424b585f4f90bb1f364cb64de04  sys/exit.rs
-  1f153042bcb99252db274392242ff825bc51e39c6ccf2dbe080776fb4d894737  io/stdio.rs
-  6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
-  HASHES
+  cd ${rustLibSrc}/std/src
   grep -Fxq 'pub struct ExitCode(imp::ExitCode);' process.rs
   grep -Fxq 'pub struct ExitCode(u8);' sys/process/unix/common.rs
   grep -Fxq '        ExitCode(imp::ExitCode::from(code))' process.rs

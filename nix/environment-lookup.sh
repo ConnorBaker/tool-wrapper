@@ -7,15 +7,6 @@ xz=$4
 out=$5
 cd "$rust/std/src"
 
-sha256sum --check --strict <<'HASHES'
-4707bb7cb940f1978e7dd535f6dc862baabade4e67dc4440435b8517c3ca91e3  env.rs
-93d0ca8a08d7b5ea9abb86c6bd88068ee878b4e2ba4dd59e0a400756d5e2065d  sys/env/unix.rs
-6f8b59e7841fcd20e24809e2f182b7120e4c2edff2917877e6de2a5cf5436a73  sys/helpers/small_c_string.rs
-918a4e12fdb6786d3ec600dd4b699230b640889f4e5ef4b56671772107f42a40  ../../core/src/ffi/c_str.rs
-5db4bdbca5facd9f5df12a17709ca0e7df82acd462bf6e117106752f559f84b3  os/unix/ffi/os_str.rs
-67228d05babee451c4f29b12fb6e922d1b7be19cf8bdc7efb21edd02c8a69a3e  ../../alloc/src/slice.rs
-4cde4977ec1f6fb758d745e156451328dbf2431c252c6dd4f5abf1fbf317cf36  ../../core/src/clone.rs
-HASHES
 
 {
   echo '{'

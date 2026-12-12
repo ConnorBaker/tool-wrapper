@@ -109,7 +109,7 @@ pub(super) open spec fn observed(target:Target, call:Call, prior:Seq<Observation
             let first = log[prior.len() as int];
             &&& log == prior.push(step) || (target is Musl && input.sa_sigaction > 1
                 && (first matches Observation::Mask(request,_,_)
-                    && request == raw_signals::mask_call(target,1,Mask { word:0x300000000 },false))
+                    && request == raw_signals::mask_call(target,1,crate::signals::private_unmask(),false))
                 && log == prior.push(first).push(step))
             &&& step matches Observation::Action(request,raw,sample)
                 && request == raw_sigaction::action_call(target,sig,input,save) && raw == word

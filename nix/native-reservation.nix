@@ -2,8 +2,7 @@
   runCommand,
   gnuSrc,
   muslSrc,
-  rustPlatform,
-  staticRustLibSrc,
+  rustLibSrc,
   xz,
   vendor,
   src,
@@ -113,10 +112,7 @@ runCommand "native-publication-reservation" { } ''
   grep -Fxq '        self.err.source()' src/error.rs
 
   # The normal relative-component branch of the pinned Unix PathBuf push.
-  cd ${rustPlatform.rustLibSrc}
-  sha256sum --check --strict <<'HASHES'
-  a41beffcf2ecd2b331c71cc7d6d2e7ca18f85e613106abee770821dd0e53be14  std/src/path.rs
-  HASHES
+  cd ${rustLibSrc}
   {
     echo '{'
     echo 'let mut path = copy_path(base);'
@@ -132,7 +128,6 @@ runCommand "native-publication-reservation" { } ''
   # operate on the same borrowed byte spelling. Linux has no path prefixes.
   awk '/^    fn resolve\(&mut self, input: &\[u8\]/,/^    }/' "$output" |
     sed '1d;$d;s/absolute(OsStr::from_bytes(input))/absolute(io, input, at_arg)/' > "$out/resolve.rs"
-  cmp std/src/path.rs ${staticRustLibSrc}/std/src/path.rs
   # Keep the fixed standard source of the EmptyPath arm.
   sed -n '4147s/.*const_error!(io::ErrorKind::\(.*\), "\(.*\)"))/(Category::\1,b"\2".view())/p' \
     std/src/path.rs > "$out/empty-path.rs"
@@ -140,9 +135,6 @@ runCommand "native-publication-reservation" { } ''
     -e 's/path.as_os_str().is_empty()/path.is_empty()/' \
     -e 's/io::const_error!(io::ErrorKind::InvalidInput, "cannot make an empty path absolute")/ResolveError::EmptyPath/' \
     -e 's/sys::path::absolute(path)/absolute_unix(io, path, at_arg)/' > "$out/absolute-wrapper.rs"
-  sha256sum --check --strict <<'HASHES'
-  c71b6a705164319a85b8dd572d899dfbaf7ee39059025ae7ca49116c3690072e  std/src/sys/path/unix.rs
-  HASHES
   # Leading '.' and repeated slash components disappear in the byte fold.
   # Start with the root component that std either emits or preinstalls.
   {
@@ -216,33 +208,20 @@ runCommand "native-publication-reservation" { } ''
     -e 's/self.file_name()?.as_bytes()/name?/' > "$out/split.rs"
   # DirBuilder defaults to nonrecursive creation. The Unix mode projection
   # preserves the u32 mode on both Linux ABIs.
-  for rust in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    cd "$rust/std/src"
-    sha256sum --check --strict <<'HASHES'
-  9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
-  038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
-  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
-  6f8b59e7841fcd20e24809e2f182b7120e4c2edff2917877e6de2a5cf5436a73  sys/helpers/small_c_string.rs
-  6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
-  4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  sys/io/error/unix.rs
-  f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  ../../core/src/io/error.rs
-  41822cb262712d9657e6d600b1eda8b6203fabf051e9a468440c34312a6f6ccc  ../../alloc/src/io/error.rs
-  39968a5edee5ecbe8bf38d38a87b6794e351076087c95483e1da083c8da0a19c  ../../core/src/num/uint_macros.rs
-  HASHES
-    grep -Fxq '        DirBuilder { inner: fs_imp::DirBuilder::new(), recursive: false }' fs.rs
-    grep -Fxq '        if self.recursive { self.create_dir_all(path) } else { self.inner.mkdir(path) }' fs.rs
-    grep -Fxq '        self.as_inner_mut().set_mode(mode);' os/unix/fs.rs
-    grep -Fxq '        self.mode = mode as mode_t;' sys/fs/unix.rs
-    grep -Fxq '        run_path_with_cstr(p, &|p| cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ()))' sys/fs/unix.rs
-    grep -Fxq '    io::const_error!(io::ErrorKind::InvalidInput, "file name contained an unexpected NUL byte");' sys/helpers/small_c_string.rs
-    grep -Fxq '        libc::EADDRINUSE => AddrInUse,' sys/io/error/unix.rs
-    grep -Fxq '        libc::EEXIST => AlreadyExists,' sys/io/error/unix.rs
-    grep -Fxq '        let custom = custom_owner_from_box(kind, error.into());' ../../alloc/src/io/error.rs
-    grep -Fxq '        Error { repr: Repr::new_custom(custom) }' ../../core/src/io/error.rs
-    grep -Fxq '            ErrorData::Custom(c) => c.error_ref().source(),' ../../core/src/io/error.rs
-    grep -Fxq '            ErrorData::Custom(..) => None,' ../../core/src/io/error.rs
-    grep -Fxq '            (0 as $SelfT).wrapping_sub(self)' ../../core/src/num/uint_macros.rs
-  done
+  cd "${rustLibSrc}/std/src"
+  grep -Fxq '        DirBuilder { inner: fs_imp::DirBuilder::new(), recursive: false }' fs.rs
+  grep -Fxq '        if self.recursive { self.create_dir_all(path) } else { self.inner.mkdir(path) }' fs.rs
+  grep -Fxq '        self.as_inner_mut().set_mode(mode);' os/unix/fs.rs
+  grep -Fxq '        self.mode = mode as mode_t;' sys/fs/unix.rs
+  grep -Fxq '        run_path_with_cstr(p, &|p| cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ()))' sys/fs/unix.rs
+  grep -Fxq '    io::const_error!(io::ErrorKind::InvalidInput, "file name contained an unexpected NUL byte");' sys/helpers/small_c_string.rs
+  grep -Fxq '        libc::EADDRINUSE => AddrInUse,' sys/io/error/unix.rs
+  grep -Fxq '        libc::EEXIST => AlreadyExists,' sys/io/error/unix.rs
+  grep -Fxq '        let custom = custom_owner_from_box(kind, error.into());' ../../alloc/src/io/error.rs
+  grep -Fxq '        Error { repr: Repr::new_custom(custom) }' ../../core/src/io/error.rs
+  grep -Fxq '            ErrorData::Custom(c) => c.error_ref().source(),' ../../core/src/io/error.rs
+  grep -Fxq '            ErrorData::Custom(..) => None,' ../../core/src/io/error.rs
+  grep -Fxq '            (0 as $SelfT).wrapping_sub(self)' ../../core/src/num/uint_macros.rs
   sed -n '240s/if t.is_minus_one() { Err(io::Error::last_os_error()) } else { Ok(t) }/if word == -1 { Err(Error::Os(errno.unwrap())) } else { Ok(()) }/p' sys/pal/unix/mod.rs     > "$out/mkdir-cvt.rs"
 
   # Each libc selects mkdir on x86-64 and mkdirat with AT_FDCWD on aarch64.

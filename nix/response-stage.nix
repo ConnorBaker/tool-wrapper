@@ -1,7 +1,6 @@
 {
   runCommand,
-  rustPlatform,
-  staticRustLibSrc,
+  rustLibSrc,
   stdenv,
   vendor,
 }:
@@ -156,21 +155,7 @@ runCommand "native-response-stage-branches" { } ''
     test -s "$out/$flag.rs"
   done
 
-  cat > "$TMPDIR/descriptor_std" <<'HASHES'
-  3e9e19850a540af6378741210bdf62ef06946b1d0ba6ab34b1bb68330505bb72  alloc/src/string.rs
-  f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  core/src/io/error.rs
-  8f169b9da7f4226497e894409a0535a907a0f0f9660c916fb6b7732cd450345f  core/src/slice/iter.rs
-  8db181ab6087b436dcc4c350efc7283ecc4912e34ca20d8bf7460fca5084c26c  core/src/slice/iter/macros.rs
-  9897722bd21cac0492f63968a0cd7e453403f7e625e668149b88a6abcc135062  core/src/num/int_macros.rs
-  9e9ec27df0d0a27257d09c7590a523a87c013d735708b81914fc5ca026064baf  std/src/os/fd/raw.rs
-  7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  std/src/sys/fd/unix.rs
-  5db4bdbca5facd9f5df12a17709ca0e7df82acd462bf6e117106752f559f84b3  std/src/os/unix/ffi/os_str.rs
-  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  std/src/sys/fs/unix.rs
-  HASHES
-  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source" && sha256sum --check --strict) < "$TMPDIR/descriptor_std"
-  done
-  cd ${rustPlatform.rustLibSrc}
+  cd ${rustLibSrc}
   # FileExt::write_all_at returns this standard constant on a zero write.
   sed -n '126s/.*const_error!(ErrorKind::\(.*\), "\(.*\)");/(Category::\1,b"\2".view())/p' \
     core/src/io/error.rs > "$out/write-zero.rs"
@@ -196,11 +181,6 @@ runCommand "native-response-stage-branches" { } ''
   sed -n '2486,2490p' core/src/num/int_macros.rs | sed -e 's/self.is_negative()/raw < 0/' -e 's/self.wrapping_neg()/unreachable!()/' -e 's/self/raw/g' > "$out/wrapping_abs.rs"
   sed -n '2510s/self.wrapping_abs() as \$UnsignedT/wrapping_abs(raw) as u32/p' core/src/num/int_macros.rs > "$out/unsigned_abs.rs"
   cd std/src
-  sha256sum --check --strict <<'HASHES'
-  baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  os/fd/owned.rs
-  038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
-  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
-  HASHES
   test "$(sed -n '372p' os/unix/fs.rs)" = '        self.as_inner().write_at(buf, offset)'
   test "$(sed -n '1512p' sys/fs/unix.rs)" = '        self.0.write_at(buf, offset)'
   sed -n '220s/let _ = libc::close(self.fd.as_inner());/{ self.0.close(file); }/p' os/fd/owned.rs > "$out/close.rs"

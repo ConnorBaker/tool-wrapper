@@ -2066,6 +2066,19 @@ including `EINTR`. A different errno from an ordinary poll becomes
 the primary cause. At the final wait it becomes `WaitFailed`.
 No primary poll can skip a terminal
 reply or continue past a non-interruption error.
+Two adjacent ordinary polls require an interrupted wait or a shared-group
+continue repoll that needed no send. Two adjacent raw signal waits require
+a musl interruption. A completed, non-interrupted poll of a live child
+usually leads to a synchronous receive, possibly after a stop protocol.
+A shared continue repoll can instead lead to a send or the next poll.
+
+For a returning spawned session, the absence of both implicit output
+pipes and [fatal observations](../proof/primary.rs) is necessary and
+sufficient for an ordinary terminal result. The fatal observations are
+non-interruption errors in primary waits and receives, and errors in the
+stop queue, disposition and single-signal mask operations. A failed
+forward or musl's private unmask is outside this set. Setup, cleanup and
+final restoration keep their own results.
 
 Each [signal receipt](../proof/native_delivery.rs) uses the same libc
 as the admitted child’s parent. Musl repeats the exact raw request
@@ -2229,7 +2242,8 @@ logical tool name, the program from that still-owned command and the original
 launch error. The diagnostic precedes command destruction, even when parent
 signal restoration also fails. Other outcomes make no launch diagnostic.
 `run_command` shares the supervision and destruction path with diagnostics
-disabled. The diagnostic uses the calling parent's current descriptor 2, even
+disabled. Both public output helpers pass the silent choice through the
+[common gate](../nix/public-producer.nix). The diagnostic uses the calling parent's current descriptor 2, even
 when the command configures a different child stderr. The pinned writer
 retains the accepted bytes of each returning write on that description.
 Without a suppressed `EBADF`, accepted bytes form a prefix of the diagnostic
@@ -2452,8 +2466,12 @@ The report's supervision history starts at the end of this run's setup.
 A suspension needs both a stop status from this child and receipt of the
 same signal after a poll in this history. A continued wait invalidates
 both witnesses. A new stop status replaces the child observation. A new
-stop or continue signal replaces or clears the request. By the first
-disposition attempt the request is consumed, even if installation fails.
+stop or continue signal replaces or clears the request. The first live
+poll with a known stop consumes the outstanding request, even for a
+different signal or a failed disposition change. A match requires an
+attempt to install the stop disposition. An intervening unrelated
+receipt or interrupted poll cannot erase the obligation.
+[Request history](../proof/job.rs) · [Caller](../proof/primary.rs)
 A successful suspension protocol runs between a nonterminal poll and
 the next synchronous receive. A failed suspension ends the supervision
 prefix before cleanup. The queue prefix identifies the returning
@@ -2536,11 +2554,19 @@ position at which it becomes waitable by this parent, and a finite lag until
 Linux makes its notification available. Every successful poll started after
 that position reaps the terminal word. Verus links the same word to both the
 ordinary and continue-repoll return paths. A returning fatal error remains
-an alternate outcome. These positions order execution events and give no
+an alternate outcome. [The wait adapter](../proof/native_wait.rs) proves
+that a non-error sample at or beyond waitability exists exactly when
+the scheduled word decodes as terminal. For example, `0xffff` describes
+a continued child. Even a serviced receive cannot make that word terminal.
+These positions order execution events and give no
 wall-clock bound. [Verified poll and supervisor](../src/process/supervision.rs)
 
 The loop establishes a finite position at every receive by which `SIGCHLD`
-is pending as long as no receipt has consumed it. A sibling notification
+is pending as long as no receipt has consumed it. Under weak fairness,
+this service guarantee holds exactly when a notification is pending
+or the scheduled notification lies strictly in the future. Otherwise
+an execution with no further notifications can leave the caller asleep.
+A sibling notification
 consumed before the terminal notification permits a fresh pending bit.
 A later receipt can consume the coalesced bit and leave none pending, but
 the child's terminal word is already waitable at the next poll. The

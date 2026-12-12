@@ -1,7 +1,6 @@
 {
   runCommand,
-  rustPlatform,
-  staticRustLibSrc,
+  rustLibSrc,
   muslSrc,
   gnuSrc,
   xz,
@@ -26,21 +25,7 @@ runCommand "native-publication-commit" { } ''
     } > "$out/$arch.rs"
   done
 
-  for platform in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$platform/std/src" && sha256sum --check --strict) <<'HASHES'
-  918a4e12fdb6786d3ec600dd4b699230b640889f4e5ef4b56671772107f42a40  ../../core/src/ffi/c_str.rs
-  59c4767c527acfe425121a0826ba2e7b4329d2dce00e976ae56df0e0babaf2a0  ../../alloc/src/ffi/c_str.rs
-  9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
-  baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  os/fd/owned.rs
-  9e9ec27df0d0a27257d09c7590a523a87c013d735708b81914fc5ca026064baf  os/fd/raw.rs
-  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
-  7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  sys/fd/unix.rs
-  4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  sys/io/error/unix.rs
-  f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  ../../core/src/io/error.rs
-  6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
-  HASHES
-  done
-  cd ${staticRustLibSrc}/std/src
+  cd ${rustLibSrc}/std/src
   block() { { echo '{'; sed -n "$1" "$2"; echo '}'; }; }
   # The verified scalar is the same OwnedFd held by the three move-only wrappers.
   sed -n '343p' os/fd/owned.rs | sed 's/Self::from_inner(FromInner::from_inner(FromInner::from_inner(owned_fd)))/File { descriptor: fd }/' > "$out/owned-file.rs"

@@ -1,7 +1,6 @@
 {
   runCommand,
-  rustPlatform,
-  staticRustLibSrc,
+  rustLibSrc,
 }:
 runCommand "tool-wrapper-archive-api-source" { } ''
     src=${../src/archive.rs}
@@ -63,16 +62,9 @@ runCommand "tool-wrapper-archive-api-source" { } ''
 
     body '^    pub const fn date[(]' |
       sed 's/header::date(self.fields).trim_ascii()/trim_ascii(header::date(self.fields))/' > "$out/date.rs"
-    bash ${./archive-hash.sh} ${rustPlatform.rustLibSrc} "$out"
-    mkdir -p static
-    bash ${./archive-hash.sh} ${staticRustLibSrc} "$PWD/static"
-    for fragment in static/*.rs; do cmp "$fragment" "$out/$(basename "$fragment")"; done
+    bash ${./archive-hash.sh} ${rustLibSrc} "$out"
 
-    core=${rustPlatform.rustLibSrc}/core/src
-    sha256sum --check --strict <<EOF
-  f34e8785b3bcfee8f9e8bc2139f7ab32f708ce0b02c72ded773b13f095212875  $core/slice/ascii.rs
-  eb06b0b1ad4d9de07a6246957c4407c2f6f1e0db9460a85ad5833dfbf03c253b  $core/num/mod.rs
-  EOF
+    core=${rustLibSrc}/core/src
     {
       echo '{'
       sed -n '1162p' "$core/num/mod.rs" | sed 's/\*self/byte/'

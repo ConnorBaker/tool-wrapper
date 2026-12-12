@@ -1,16 +1,6 @@
-{ runCommand, rustPlatform }:
+{ runCommand, rustLibSrc }:
 runCommand "rust-response-stream" { } ''
-  cd ${rustPlatform.rustLibSrc}
-  sha256sum --check --strict <<'EOF'
-  de370be8a44d929d51a2634797a529f336376c461a4fa826051e8ce6093ff940  alloc/src/boxed/convert.rs
-  41822cb262712d9657e6d600b1eda8b6203fabf051e9a468440c34312a6f6ccc  alloc/src/io/error.rs
-  84931b2d0951b296805b6eb26c7c8d414796aacff32018fae8062c4c85dbfef2  alloc/src/io/read.rs
-  f5a6965c6de65d94de0aed8848d3e02e5d6f05d8b1245f31d1c8c19ec24a82c0  alloc/src/io/util.rs
-  9b645a64c42cf560e8ce58e7861c46424264a72cd9f441e080850757631ca93d  core/src/io/util.rs
-  f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  core/src/io/error.rs
-  b7a1da21e96c0fbb74af31dfcf4904c8f74a974733aa62a69b0ae41c2107a196  core/src/result.rs
-  63a2d7f7cac44f9caa1e294562c976514f0839980b8153624a986a7010c09556  core/src/io/error/repr_bitpacked.rs
-  EOF
+  cd ${rustLibSrc}
   mkdir -p "$out"
 
   # The Result residual applies From. The conversion ignores the allocation
@@ -42,27 +32,49 @@ runCommand "rust-response-stream" { } ''
     echo '}'
   } > "$out/new_custom.rs"
 
-  # Wrapping byte offsets act modulo 2^64. Use Custom's declared alignment.
+  # Error::new(kind, &str) owns a StringError. Its Display delegates to str, as
+  # does const_error!'s SimpleMessage. With no width or precision the only
+  # formatting call writes the unchanged string.
+  sed -n '639p' alloc/src/boxed/convert.rs | grep -Fq 'From::from(String::from(err))'
+  sed -n '3151p' alloc/src/string.rs | grep -Fq 's.to_owned()'
+  sed -n '251p' alloc/src/str.rs | grep -Fq 'String::from_utf8_unchecked(self.as_bytes().to_owned())'
+  sed -n '595s/Box::new(\(.*\)(err))/Payload::\1(text)/p' alloc/src/boxed/convert.rs > "$out/string.rs"
+  sed -n '584p' alloc/src/boxed/convert.rs | grep -Fq 'fmt::Display::fmt(&self.0, f)'
+  sed -n '2749p' alloc/src/string.rs | grep -Fq 'fmt::Display::fmt(&**self, f)'
+  sed -n '2967p' core/src/fmt/mod.rs | grep -Fq 'f.pad(self)'
+  sed -n '1912p' core/src/fmt/mod.rs | grep -Fq '(flags::WIDTH_FLAG | flags::PRECISION_FLAG) == 0'
+  sed -n '1913p' core/src/fmt/mod.rs | grep -Fq 'return self.buf.write_str(s);'
+  sed -n '195p' core/src/io/error.rs | grep -Fq 'Error::from_static_message('
+  sed -n '196p' core/src/io/error.rs | grep -Fq 'SimpleMessage { kind: $kind, message: $message }'
+  sed -n '265s/Self { repr: Repr::\(.*\) }/Self::\1/p' core/src/io/error.rs > "$out/constant.rs"
+
+  # Wrapping byte offsets act modulo 2^64. The static message pointer is
+  # untagged. Retain both declared alignments and the shared decoder.
   {
     echo 'verus_proof_expr!({'
-    sed -n '584s/.*align(\([0-9]*\)).*/let align = \1u64;/p' core/src/io/error.rs
+    sed -n '165s/.*align(\([0-9]*\)).*/let static_align = \1u64;/p;584s/.*align(\([0-9]*\)).*/let align = \1u64;/p' core/src/io/error.rs
     sed -n -e '112,116p' -e '148s/p\.wrapping_add(\(.*\))\.cast::<()>()/(p + \1) as u64/p' \
-      -e '251s/ptr.as_ptr().addr()/tagged/p;252s/match \(.*\) {/let tag = \1;/p' \
-      -e '279s/ptr.as_ptr().wrapping_byte_sub(\(.*\)).cast::<Custom>()/(tagged - \1) as u64/p' \
+      -e '202s/unsafe { NonNull::new_unchecked(m as \*const _ as \*mut ()) }/p/p' \
+      -e '251s/ptr.as_ptr().addr()/if boxed { tagged } else { ptr }/p;252s/match \(.*\) {/let tag = \1;/p' \
+      -e '279s/ptr.as_ptr().wrapping_byte_sub(\(.*\)).cast::<Custom>()/(bits - \1) as u64/p' \
       core/src/io/error/repr_bitpacked.rs | sed 's/const /let /;s/usize/u64/g'
-    echo 'p % align == 0 ==> tagged!=0 && tag!=TAG_OS && tag!=TAG_SIMPLE && tag!=TAG_SIMPLE_MESSAGE && tag==TAG_CUSTOM && custom==p'
+    echo 'if boxed { p % align == 0 ==> bits!=0 && tag!=TAG_OS && tag!=TAG_SIMPLE && tag!=TAG_SIMPLE_MESSAGE && tag==TAG_CUSTOM && custom==p }'
+    echo 'else { p!=0 && p % static_align == 0 ==> tag!=TAG_OS && tag!=TAG_SIMPLE && tag==TAG_SIMPLE_MESSAGE && bits==p }'
     echo '})'
-  } > "$out/custom_bits.rs"
+  } > "$out/pointer_bits.rs"
 
-  # Select raw_os_error, get_ref and kind. The exhaustive from_prim macro
-  # matches each Simple variant's discriminant.
+  # Project raw_os_error, get_ref, kind and the literal Display observations.
+  sed -n '322p' core/src/io/error.rs | grep -Fq 'ErrorData::Os(i) => Some(i),'
+  sed -n '361p' core/src/io/error.rs | grep -Fq 'ErrorData::Os(..) => None,'
   sed -n '1074p' core/src/io/error.rs | grep -Fq 'v == ($Enum::$Variant as _) => Some($Enum::$Variant)'
-  for arm in Simple Custom; do
+  for arm in Simple Custom SimpleMessage; do
     {
       echo '('
-      sed -n '323,324p;362p;364p;476,477p' core/src/io/error.rs | \
+      sed -n '323,325p;362,364p;476,478p;528p;530p' core/src/io/error.rs | \
         sed -n "s/^ *ErrorData::$arm(.*) => //p" | \
-        sed 's/c\.error_ref()/custom.1/;s/c\.kind/custom.0/'
+        sed -e 's/c\.error_ref()/custom.1/;s/c\.kind/custom.0/;s/m\.kind/msg.0/' \
+          -e 's/fmt::Display::fmt(custom\.1, fmt)/string_bytes(custom.1)/;s/msg\.message\.fmt(fmt)/Some(msg.1)/'
+      if test "$arm" = Simple; then echo None; fi
       echo ')'
     } > "$out/$(echo "$arm" | tr A-Z a-z).rs"
   done

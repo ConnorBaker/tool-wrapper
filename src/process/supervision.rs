@@ -13,7 +13,7 @@ use super::wake::Notice;
 #[cfg(verus_keep_ghost)]
 use super::wake::{self, Observation};
 #[cfg(verus_keep_ghost)]
-use crate::{primary, routing};
+use crate::{job, primary, routing};
 
 pub(super) enum SignalKind {
     Stop(i32),
@@ -729,6 +729,7 @@ fn poll_child<S: DirectChild>(io: &mut S) -> Result<Child, S::Error> {
         (old(effects).state().admission.group is Shared)==shared_group,
         old(effects).state().admission.first<old(effects).chronology().len(),
         old(effects).state().job==*old(job),
+        delivery.kind is Continue ==> old(job).requested is None,
         old(job).stopped_by is None ==> !routing::resting(old(effects).state().admission,old(effects).chronology()),
         routing::seen(old(effects).chronology().last(),Delivery {
             signal:S::signal_number(delivery.signal),kind:delivery.kind,from_kernel:delivery.from_kernel,
@@ -739,7 +740,8 @@ fn poll_child<S: DirectChild>(io: &mut S) -> Result<Child, S::Error> {
         wake::prefix(old(effects).chronology(),final(effects).chronology()),
         outside_stop(old(effects).chronology(),final(effects).chronology()),
         primary::sequence(old(effects).state().admission,final(effects).chronology()),
-        r==Ok(None) ==> primary::live(old(effects).state().admission,final(effects).chronology()),
+        r==Ok(None) ==> primary::live(old(effects).state().admission,final(effects).chronology())
+            && final(job).requested==old(job).requested,
         routing::exchange(old(effects).state().admission,old(effects).chronology(),final(effects).chronology()),
         ({
             let state=final(effects).state();
@@ -797,6 +799,7 @@ fn relay<S: DirectChild>(
         proof! {
             wake::prefix_transitive(received,checked,effects.chronology());
             routing::unchanged(owner,checked,effects.chronology());
+            if received!=checked { job::repoll(owner,received,checked); }
             primary::between(owner,checked,effects.chronology());
         }
     }
@@ -835,12 +838,15 @@ pub(super) fn supervise<S: DirectChild>(
     proof! {
         routing::empty(owner,effects.chronology());
         primary::begin(owner,effects.chronology());
+        job::initial(owner,effects.chronology());
         reveal(returned_stops);
         assert(returned_stops::<S::Error>(effects.state().admission,effects.chronology()));
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant effects.consistent(), owner==effects.state().admission, owner.pid>0,
             routing::routed(owner,effects.chronology()), primary::live(owner,effects.chronology()),
+            primary::poll_due(owner,effects.chronology()),
+            job::reflects(owner,effects.chronology(),job.requested),
             job.stopped_by is None ==> !routing::resting(owner,effects.chronology()),
             returned_stops::<S::Error>(effects.state().admission,effects.chronology()),
             effects.state().admission == old(effects).state().admission,
@@ -858,13 +864,17 @@ pub(super) fn supervise<S: DirectChild>(
             wake::prefix_transitive(old(effects).chronology(),before_wait,effects.chronology());
             extend_stops::<S::Error>(effects.state().admission,before_wait,before_wait,effects.chronology(),None);
         }
+        proof_decl! { let ghost at_poll = job; }
         let (observed, exited) = job.observe(polled?);
         job = observed;
         if let Some(status) = exited {
             return Ok(status);
         }
         proof_decl! { let ghost after_poll = effects.schedule(); let ghost active = effects.state(); }
-        proof! { effects.observed_job(); }
+        proof! {
+            effects.observed_job();
+            job::decision::<S::Error>(owner,before_wait,effects.chronology(),at_poll,polled->Ok_0);
+        }
         // A stop signal and the child's wait status can arrive in either order.
         let (matched, stop) = job.matching_stop();
         job = matched;
@@ -884,7 +894,10 @@ pub(super) fn supervise<S: DirectChild>(
         proof! {
             routing::unchanged(owner,before_receive,effects.chronology());
             primary::received(owner,before_receive,effects.chronology());
-            if !(receipt matches Ok(Notice::Signal(_))) { routing::silent(owner,before_receive,effects.chronology()); }
+            if !(receipt matches Ok(Notice::Signal(_))) {
+                routing::silent(owner,before_receive,effects.chronology());
+                job::notified(owner,before_stop,before_receive,effects.chronology(),effects.chronology(),job,None);
+            }
             retain_job_receipts(waiting,before_receive,effects.chronology());
             extend_stops::<S::Error>(active.admission,before_stop,before_receive,effects.chronology(),stop);
             wake::prefix_transitive(old(effects).chronology(),before_receive,effects.chronology());
@@ -892,13 +905,19 @@ pub(super) fn supervise<S: DirectChild>(
         let Notice::Signal(delivery) = receipt? else {
             continue;
         };
-        proof_decl! { let ghost received = effects.chronology(); }
+        proof_decl! {
+            let ghost received = effects.chronology();
+            let ghost prior_job = job;
+            let ghost message = Delivery { signal:S::signal_number(delivery.signal),
+                kind:delivery.kind, from_kernel:delivery.from_kernel };
+        }
         job = job.request(&delivery.kind);
         let dispatched = relay(effects, shared_group, delivery, &mut job);
         proof! {
             wake::prefix_transitive(old(effects).chronology(),received,effects.chronology());
             extend_stops::<S::Error>(owner,received,received,effects.chronology(),None);
             routing::dispatch(owner,before_receive,received,effects.chronology());
+            job::notified(owner,before_stop,before_receive,received,effects.chronology(),prior_job,Some(message));
         }
         if let Some(status) = dispatched? {
             return Ok(status);

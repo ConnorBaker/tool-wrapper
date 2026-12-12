@@ -1,7 +1,6 @@
 {
   runCommand,
-  rustPlatform,
-  staticRustLibSrc,
+  rustLibSrc,
 }:
 runCommand "native-elf-editor" { } ''
   mkdir -p "$out"
@@ -20,11 +19,7 @@ runCommand "native-elf-editor" { } ''
     ' "$1"
   }
   wrap() { { echo '{'; cat; echo '}'; } > "$out/$1.rs"; }
-  slice_index=${rustPlatform.rustLibSrc}/core/src/slice/index.rs
-  sha256sum --check --strict <<EOF
-  8c2d4f2dd29808136d4a45878010f2edb7c64c3c197d564f86d034b33df4e8ec  $slice_index
-  EOF
-  cmp "$slice_index" ${staticRustLibSrc}/core/src/slice/index.rs
+  slice_index=${rustLibSrc}/core/src/slice/index.rs
   test "$(body "$slice_index" '    fn index(&self, index: I)' '    ' | sed '1d')" = \
     '        index.index(self)'
   body "$slice_index" 'const unsafe fn get_offset_len_noubcheck<T>(' "" |

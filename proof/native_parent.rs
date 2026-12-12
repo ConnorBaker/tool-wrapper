@@ -1331,9 +1331,9 @@ fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
 {
     use crate::native_publication_io::Native;
     let (reserved,command) = built;
-    let scratch: Option<&Lease> = include!(concat!(env!("PUBLIC_PUBLICATION"),"/producer-scratch.rs"));
-    let (command,lease,(reserved,editor),diagnose) = include!(concat!(env!("PUBLIC_PUBLICATION"),"/producer-gate.rs"));
-    assert(lease is None && !diagnose);
+    let scratch = include!(concat!(env!("PUBLIC_PUBLICATION"),"/producer-scratch.rs"));
+    let (command,scratch,(reserved,editor),diagnose) = include!(concat!(env!("PUBLIC_PUBLICATION"),"/producer-gate.rs"));
+    let (command,lease) = crate::public_producer::output_gate(command,&scratch,diagnose);
     let ghost before = actor;
     let (report,receipt,actor) = run_command(actor,command,lease,signals,process,target,&mut Silent,None);
     proof {

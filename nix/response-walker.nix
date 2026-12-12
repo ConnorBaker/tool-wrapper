@@ -1,4 +1,4 @@
-{ runCommand, rustPlatform }:
+{ runCommand, rustLibSrc }:
 runCommand "native-response-walker-branches" { } ''
   local=${../src/response.rs}
   # With files moved out, syntax is destroyed before edit.
@@ -191,7 +191,7 @@ runCommand "native-response-walker-branches" { } ''
   # The checked argv projection follows the borrowed and owned Cow branches.
   # A returning slice clone initializes one slot per source element before
   # publishing the length. Cloning each Vec<u8> copies its byte slice.
-  alloc=${rustPlatform.rustLibSrc}/alloc/src
+  alloc=${rustLibSrc}/alloc/src
   sed -n '/^    pub fn to_mut(/,/^    }/p' "$alloc/borrow.rs" > cow_mut
   sed -n '/^    pub fn into_owned(/,/^    }/p' "$alloc/borrow.rs" > cow_into
   sed -n '/^    fn deref(/,/^    }/p' "$alloc/borrow.rs" > cow_borrow
@@ -214,7 +214,7 @@ runCommand "native-response-walker-branches" { } ''
   test "$(sed -n '12p' walk)" = '        files: InputFiles::default(),'
   test "$(sed -n '17p' walk)" = '        args: Cow::Borrowed(args),'
   test "$(sed -n '18p' walk)" = '        source: None,'
-  std=${rustPlatform.rustLibSrc}/std/src
+  std=${rustLibSrc}/std/src
   # These conversions place the same owned byte vector inside OsString and PathBuf.
   test "$(sed -n '29p' "$std/os/unix/ffi/os_str.rs")" = '        FromInner::from_inner(Buf { inner: vec })'
   test "$(sed -n '2000p' "$std/path.rs")" = '        PathBuf { inner: s }'
@@ -231,7 +231,7 @@ runCommand "native-response-walker-branches" { } ''
 
   # The visitor contributes neither a replacement nor a new owner.
   # Project the exact core combinator used by the closure in visit_until.
-  control=${rustPlatform.rustLibSrc}/core/src/ops/control_flow.rs
+  control=${rustLibSrc}/core/src/ops/control_flow.rs
   test "$(sed -n '392p' "$control")" = '    pub const fn map_continue<T, F>(self, f: F) -> ControlFlow<B, T>'
   sed -n '395,400p' "$control" | sed 's/match self/match flow/' > "$out/map_continue.rs"
   test "$(sed -n '8p' visit)" = '        Ok(crate::invoke::one(&mut visit, word).map_continue(|()| None))'

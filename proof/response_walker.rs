@@ -30,9 +30,9 @@ use crate::quoting::{
 };
 use crate::read_budget::{self, FileEvent, ReadState, RegularFiles};
 use crate::replay::{self, Session, Traversal};
-use crate::response_diagnostic::{Category, Diagnostic, IoDiagnostic, Literal};
+use crate::response_diagnostic::{Category, Diagnostic, IoDiagnostic, Literal, literal};
 use crate::response_input::response_open::{Namespace, Os, RegularInput};
-use crate::response_stage::{InputKernel, Kernel, LinuxDescriptors, descriptor_table};
+use crate::response_stage::{Kernel, LinuxDescriptors, descriptor_table};
 use crate::staged::StageError;
 use crate::staged::{self, Duplicate, OpenFile, Owners};
 use crate::supervised_command::{self as child_exec, Child};
@@ -253,11 +253,11 @@ pub(super) trait Vocabulary {
 }
 
 enum Rejection { Quoting, Replacement }
-spec fn invalid<E:Literal>(e:E,reason:Rejection) -> bool {
-    e.category() is InvalidData && e.message()==match reason {
+spec fn invalid<E:IoDiagnostic>(e:E,reason:Rejection) -> bool {
+    literal(e,Category::InvalidData,true,match reason {
         Rejection::Quoting => b"unsupported GNU response-file quoting"@,
         Rejection::Replacement => b"GNU replacement would be expanded as a response file"@,
-    }
+    })
 }
 
 struct Gnu<P:Environment>(core::marker::PhantomData<P>);
@@ -768,13 +768,8 @@ fn rewrite_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,byt
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/rewrite_all.rs"))
 }
 
-// The equalities bind the constructor to the reader’s existing error type.
-// Relative lookup uses the same platform as input I/O.
-trait Environment: InputKernel {
+trait Environment: Namespace + Sized {
     type Directory: CwdKernel;
-    fn empty_path() -> (e:Os<Self>)
-        ensures (e.category(),e.message())==include!(concat!(env!("NATIVE_RESERVATION"),"/empty-path.rs")),
-            e.payload() is None, e.raw_errno() is None;
 }
 
 // Bind the native directory adapter to the live slots at this load. A
@@ -786,8 +781,7 @@ spec fn directory_frame<N:Environment>(cwd:&Cwd<N::Directory>,io:&N) -> bool {
 }
 
 spec fn empty_source<N:Environment>(e:Os<N>) -> bool {
-    &&& e.category() is InvalidInput && e.message()==b"cannot make an empty path absolute"@
-    &&& e.payload() is None && e.raw_errno() is None
+    literal(e,Category::InvalidInput,false,b"cannot make an empty path absolute"@)
 }
 
 spec fn resolved<N:Environment>(path:Seq<u8>,r:Result<Seq<u8>,Os<N>>,samples:load::DirectorySamples) -> bool {
@@ -904,7 +898,10 @@ impl<'a,P:Environment,S:Decoder<P>> Grammar for Decoding<'a,P,S> {
         let ghost start = self.os.observations().len();
         let r = match path_coordinates::absolute_response(&mut self.os,spelling) {
             Ok(path) => Ok(path),
-            Err(ResolveError::EmptyPath) => Err(P::empty_path()),
+            Err(ResolveError::EmptyPath) => {
+                let ghost msg=include!(concat!(env!("NATIVE_RESERVATION"),"/empty-path.rs"));
+                Err(Os::<P>::constant(Ghost(msg)))
+            },
             Err(ResolveError::CurrentDirectory(errno)) => Err(P::from_raw_os_error(errno)),
         };
         proof { Cwd::<P::Directory>::preserved(old(self).os,self.os); }
@@ -2261,6 +2258,10 @@ proof fn resolution<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         })
     }),
 {
+    // A resolution failure precedes file reads and GNU decoding.
+    hide(read_budget::read_result);
+    hide(gnu_event);
+    hide(literal);
     let steps=after.steps@;
     let log=after.history@;
     if S::relative() && 0<=i<log.len() && log[i] is Read {
@@ -2341,7 +2342,8 @@ fn diagnose<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             let fault=replay::Failure::Error(cause);
             &&& after.fault()==Some(fault) && failure(after.steps@,fault)
             &&& stopped_at(after.history@,after.history.root(),fault,&after.syntax)
-            &&& r matches Some(io) && io.payload()==Some(cause) && io.category()==cause.classification() && io.raw_errno() is None
+            &&& r matches Some(io) && io.payload()==Some(cause) && io.read_payload() is None
+                && io.category()==cause.classification() && io.raw_errno() is None
         },
         Ok(_) => r is None,
     },

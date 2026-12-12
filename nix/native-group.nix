@@ -1,7 +1,6 @@
 {
   runCommand,
-  rustPlatform,
-  staticRustLibSrc,
+  rustLibSrc,
   stdenv,
   vendor,
 }:
@@ -59,19 +58,7 @@ runCommand "linux-launch-group" { } ''
   } > "$out/configure.rs"
   grep -Fxq '        group::choose(self)' "$app"
 
-  cat > "$TMPDIR/rust" <<'HASHES'
-  1c0f874f1835e5befa6e8bdd65450903f475248b525d3b7b5e1ce861311a21d0  sys/process/unix/unix.rs
-  44b7650a8fba666cd49bcf6af7e34c28a53bb0a49c2c6730f9516989db703bbd  sys/process/unix/common.rs
-  bdb7c2b35e531e63075cf71948872388a90589aa3b40fbe2788a13c0e5c8d9d1  os/unix/process.rs
-  baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  os/fd/owned.rs
-  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
-  9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
-  038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
-  HASHES
-  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source/std/src" && sha256sum --check --strict) < "$TMPDIR/rust"
-  done
-  cd ${staticRustLibSrc}/std/src
+  cd ${rustLibSrc}/std/src
   test "$(sed -n '263p' os/unix/process.rs)" = '        self.as_inner_mut().pgroup(pgroup);'
   test "$(sed -n '307p' sys/process/unix/common.rs)" = '        self.pgroup'
   { echo '{'; sed -n '216s/self.pgroup/command.pgroup/p' sys/process/unix/common.rs; echo '}'; } > "$out/set-group.rs"

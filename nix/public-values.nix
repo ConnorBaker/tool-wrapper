@@ -1,6 +1,6 @@
 {
   runCommand,
-  staticRustLibSrc,
+  rustLibSrc,
   muslSrc,
   gnuSrc,
   xz,
@@ -20,7 +20,7 @@ runCommand "public-byte-path-branches" { } ''
   emit "$paths" '    pub fn from_environment(' environment
   # The fixed UTF-8 ASCII literal has these identical Unix bytes.
   sed -i -e 's/env::var_os("/var_os(environment, b"/; s/value.as_deref()/value/; s/as_bytes()/as_slice()/' "$out/environment.rs"
-  bash ${./environment-lookup.sh} ${staticRustLibSrc} ${muslSrc} ${gnuSrc} ${xz.bin}/bin/xz "$out"
+  bash ${./environment-lookup.sh} ${rustLibSrc} ${muslSrc} ${gnuSrc} ${xz.bin}/bin/xz "$out"
   emit "$paths" '    pub fn parse(' parse
   emit "$paths" '    pub const fn is_empty(' empty
   emit "$paths" '    pub fn remap(' remap

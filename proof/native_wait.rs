@@ -25,6 +25,8 @@ verus! {
         Invalid(InvalidWait),
         ImplicitPipes,
         EmbeddedNul,
+        // Arbitrary errors returned by user code have identity without an errno.
+        Caller(Ghost<int>),
     }
 
     impl WaitError for Error {
@@ -86,6 +88,21 @@ verus! {
                 Some(_) => a.at < before.waitable_at,
                 None => false,
             }
+        }
+    }
+
+    // A waitable clock admits a non-error sample exactly for terminal words.
+    // An invalid clock can still admit returning errors.
+    pub(super) proof fn waitable_reply(start: Schedule, owner: (int,i32), flags: u32, at: nat)
+        requires owner.1 > 0, valid_flags(flags), start.now <= at, start.waitable_at <= at,
+        ensures (child::decoded(start.terminal.0) == Some(Child::Exited(start.terminal))) <==>
+            exists|end: Schedule, a: Attempt| #[trigger] sample(start,end,a)
+                && wake::undrained(start,end) && a.at == at && a.owner == owner && a.flags == flags && a.raw >= 0,
+    {
+        let end = Schedule { now: at+1, pending: start.pending || start.now < start.notify_at() <= at+1, ..start };
+        let a = Attempt { owner, flags, at, raw: owner.1 as i64, status: Some(start.terminal.0) };
+        if child::decoded(start.terminal.0) == Some(Child::Exited(start.terminal)) {
+            assert(sample(start,end,a));
         }
     }
 

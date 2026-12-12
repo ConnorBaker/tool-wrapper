@@ -113,7 +113,7 @@ pub(super) open spec fn exchange(a:Admission,got:Log,end:Log) -> bool {
 pub(super) proof fn dispatch(a:Admission,prior:Log,got:Log,end:Log)
     requires routed(a,prior), wake::prefix(prior,got), exchange(a,got,end),
         forall|i:int| prior.len()<=i<got.len()-1 ==> !(message(#[trigger] got[i]) || got[i] is Kill),
-    ensures routed(a,end),
+    ensures routed(a,end), primary::poll_due(a,end),
 {
     reveal(routed);
     let checked=choose|p:Log| interval(a,got,p,end);
@@ -121,6 +121,7 @@ pub(super) proof fn dispatch(a:Admission,prior:Log,got:Log,end:Log)
     assert(wake::prefix(checked,end));
     wake::prefix_transitive(got,checked,end);
     wake::prefix_transitive(prior,got,end);
+    if got!=checked && checked==end { assert(interval(a,got,end,end)); }
     assert forall|i:int| a.first<=i<end.len() && (message(#[trigger] end[i]) || end[i] is Kill) implies
         exists|p:Log,q:Log,r:Log| #[trigger] covers(a,end,i,p,q,r) by {
         if i<prior.len() { keep(a,prior,end,i); }
@@ -159,7 +160,7 @@ pub(super) proof fn unchanged(a:Admission,prior:Log,log:Log)
 // Interruptions cannot add or supersede a stopped wait. A continued
 // status invalidates every earlier stopped observation of this child.
 pub(super) proof fn polled<E:WaitError>(a:Admission,prior:Log,log:Log,result:Result<Child,E>)
-    requires a.pid>0, primary::live(a,prior), wait::complete(prior,log,(a.handle,a.pid),wait::FLAGS),
+    requires a.pid>0, primary::live(a,prior), primary::poll_due(a,prior), wait::complete(prior,log,(a.handle,a.pid),wait::FLAGS),
         child_io::observed_wait(a,log,wait::FLAGS,result),
     ensures primary::sequence(a,log), routed(a,prior) ==> routed(a,log),
         child_io::owned_poll(log,log.len()-1,a) ==> (result matches Ok(c) && !(c is Exited)),
@@ -184,7 +185,9 @@ pub(super) proof fn polled<E:WaitError>(a:Admission,prior:Log,log:Log,result:Res
 pub(super) proof fn suspension<E:WaitError>(a:Admission,prior:Log,log:Log,signal:i32,
     result:Result<(),E>, stop:Option<crate::signals::UnrestoredStop<E>>)
     requires routed(a,prior), primary::live(a,prior), child_io::observed_suspend(a,prior,log,signal,result,stop),
-    ensures routed(a,log), primary::live(a,log),
+        forall|s:i32| #[trigger] crate::job::due(a,prior,s)==(signal==s),
+    ensures routed(a,log), primary::live(a,log), log.last() is Action,
+        forall|i:int| prior.len()<=i<log.len() ==> !(#[trigger] log[i] is Wait || log[i] is Receive),
 {
     let phase=choose|phase:crate::signals::StopPhase<crate::native_stop::Action,i32>|
         crate::signals::stop_history(prior,log,signal,phase);

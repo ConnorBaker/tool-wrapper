@@ -1,6 +1,6 @@
 {
   runCommand,
-  rustPlatform,
+  rustLibSrc,
   vendor,
 }:
 runCommand "memchr-2.8.3-search" { } ''
@@ -260,18 +260,7 @@ runCommand "memchr-2.8.3-search" { } ''
   sed -n '178p' "$vector" > "$out/x86_mask_first.rs"
 
   # The build's Rust standard library selects this detector for native x86_64.
-  cd ${rustPlatform.rustLibSrc}
-  sha256sum --check --strict <<'EOF'
-  2dbf2cd3b78c1b72e5e3ae211f886dd791c3a10cb9ded9fc722552deeef40ae0  std/Cargo.toml
-  7b423313a62c47d7de24f18017bf2e9e5e999ca3f9c8baf8ea25689acf5070d3  std/src/lib.rs
-  7e42961094ca6980d4852bb5b38350ac505542df04d71a66d86b4f3ff72dd72f  std_detect/Cargo.toml
-  da6089bd029529acef6e6db3335092a475aa92a845b2a979b02ee63e9b1f889f  std_detect/src/detect/os/x86.rs
-  3a453f3cef5b97a92cf9eb06315f277b6e3d30c3e16723f1e462b92697011a26  std_detect/src/detect/arch/x86.rs
-  3773a5030c09f33b3215d0f88562a58ae3e204d7fed716b94ad4d7223946b0f9  std_detect/src/detect/cache.rs
-  41624a9ec6b6af7a5ffd058a5a18d716fecc1b79175d520caa1fe892e1b32ae8  std_detect/src/detect/mod.rs
-  47c40e1f63e6afb5349a0092628115a18b08d7512d29258cb84ee82e30ffb888  std_detect/src/detect/macros.rs
-  b6f801234a4653952d9b53ba82c9edfd9c8d0e15fba4ed8791800d70d2d81a61  std_detect/src/detect/bit.rs
-  EOF
+  cd ${rustLibSrc}
   expect_source std/src/lib.rs 732 'pub use std_detect::is_x86_feature_detected;'
   cd std_detect/src/detect
   expect_source os/x86.rs 28 'let mut value = cache::Initializer::default();'

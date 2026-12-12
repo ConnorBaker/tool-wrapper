@@ -930,7 +930,29 @@ the caller's signal state successfully. A zero reaped during cleanup
 leaves the supervision error in force. On primary failure the unused
 callback is dropped without propagating a cleanup status. A nonzero
 primary status reaches propagation even if restoration fails.
+On the authorized path `run_then` releases its scratch owner and
+calls the supplied closure once. The caller receives that closure's
+result, including an error with an arbitrary user payload. A failed launch
+can produce a diagnostic here. The two output-editing helpers instead
+leave launch diagnostics to the caller. [Completion](../proof/native_completion.rs) ·
 [Return law](../proof/primary.rs)
+
+The caller can also characterize successful supervision by the observations
+alone. Given a returned spawn and a completed session, ordinary supervision
+reports the scheduled terminal word exactly when there are no implicit
+output pipes and no fatal observation. These include a wait or receive
+error other than interruption, a failed attempt to queue the stop, or
+failure to change its disposition or the mask of that signal. A best-effort
+forward, musl's internal unmask before changing a disposition and the
+parent's final restoration have separate effects. Their failure leaves
+a successful wait in the report.
+
+At a live poll the latest outstanding job-control request and the child's
+current stop determine the next effect. If the signals match, the wrapper
+must attempt suspension before receiving another signal. The first such
+comparison consumes the request even on a mismatch. Either witness may
+arrive first. A newer stop request replaces its predecessor and a continue
+receipt or continued wait clears the request. [Decision law](../proof/job.rs)
 
 A terminal poll ends polling and forwarding. Failed supervision opens
 cleanup only for the same child. A final cleanup wait closes access even
@@ -1285,8 +1307,13 @@ rules govern returning callbacks. The adapter owns their side effects.
 
 The built-in GNU grammar reports unsupported quoting at decode. It rejects
 a replacement that would introduce another include at validation. Both
-supply `InvalidData` with distinct source messages. The structural NUL
-check precedes validation. It cannot receive the validator's message.
+supply `InvalidData` with distinct source messages. Each exposes a
+string payload through `io::Error::get_ref`. Empty-path and zero-write
+errors also have fixed messages, but `get_ref` returns `None`. None
+of these errors has a raw errno or directly downcasts to a typed
+wrapper error. [I/O observations](../proof/response_diagnostic.rs)
+
+The structural NUL check precedes validation. It cannot receive the validator's message.
 
 For the GNU grammar, successful decoding of any input yields words the
 encoder accepts. Re-encoding and decoding them preserves the argv and the

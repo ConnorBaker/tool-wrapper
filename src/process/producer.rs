@@ -115,7 +115,7 @@ pub(crate) fn finish_gate<G: Resources<C, Error = E>, C, E>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).run() is None, old(effects).state() is Pending, old(exit).phase() is Ready,
+    requires old(io).run() is None, old(effects).state() is Pending, old(exit).phase() is Ready, G::callable(callback),
     ensures final(io).run() matches Some((cmd,lease,outcome)) && cmd == command && lease == scratch && {
         completion::completed(outcome.result(),final(effects).state(),callback,final(exit).phase(),r)
     },
@@ -138,7 +138,7 @@ pub(super) fn run<
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(effects).state() is Pending, old(exit).phase() is Ready,
+    requires old(effects).state() is Pending, old(exit).phase() is Ready, G::callable(callback),
     ensures completion::completed(report.result(),final(effects).state(),callback,final(exit).phase(),r),
         completion::completed_exit(report.result(),old(exit),final(exit)),
         final(effects).origin() == old(effects).origin(),

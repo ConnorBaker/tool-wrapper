@@ -2,8 +2,7 @@
   runCommand,
   gnuSrc,
   muslSrc,
-  rustPlatform,
-  staticRustLibSrc,
+  rustLibSrc,
   stdenv,
   vendor,
   xz,
@@ -14,20 +13,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   body() {
     awk -v start="$1" -v end="$2" '$0 ~ start { active=1; next } active && $0 ~ end { exit } active { print }' "$local_source"
   }
-  cat > expected <<'HASHES'
-  60535718ad740747074fb60a9c508156508d3e8129355ac21e8eadf6731e24bf  os/linux/fs.rs
-  2dab92cdbec51b006307496b24cc757d7b2bc4056eff156d0fff445f66c1d2f5  ../../core/src/option.rs
-  038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
-  9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
-  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
-  7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  sys/fd/unix.rs
-  4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  sys/io/error/unix.rs
-  baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  os/fd/owned.rs
-  HASHES
-  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source/std/src" && sha256sum --check --strict) < expected
-  done
-  cd ${staticRustLibSrc}/std/src
+  cd ${rustLibSrc}/std/src
   test "$(sed -n '136p' fs.rs)" = '    inner: fs_imp::File,'
   test "$(sed -n '92p' sys/fs/unix.rs)" = 'pub struct File(FileDesc);'
   test "$(sed -n '72p' sys/fd/unix.rs)" = 'pub struct FileDesc(OwnedFd);'
@@ -101,7 +87,7 @@ runCommand "rust-linux-scratch-lease" { } ''
     body '^    fn try_lock[(]' '^    }$' | sed 's/file.try_lock()/std_try_lock(\&mut self.kernel,self.target,file)/;s/fs::TryLockError/TryLockError/g'
     echo '}'
   } > "$out/probe.rs"
-  cd ${staticRustLibSrc}/std/src
+  cd ${rustLibSrc}/std/src
   for field in dev ino uid mode nlink; do
     grep -Fqx "        self.st_$field()" os/unix/fs.rs
     grep -Fq "self.as_inner().as_inner().st_$field as " os/linux/fs.rs
@@ -134,7 +120,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   body '^    fn lock[(]' '^    }$' | sed 's/dir.lock()/lock_slot(self.path.1.as_mut().unwrap(),self.target,dir)/' > "$out/acquire_lock.rs"
   {
     echo '{'
-    sed -n '1336,1337p' ${staticRustLibSrc}/std/src/sys/fs/unix.rs | sed \
+    sed -n '1336,1337p' ${rustLibSrc}/std/src/sys/fs/unix.rs | sed \
       's/cvt(unsafe { libc::flock(self.as_raw_fd(), libc::\([^)]*\)) })/let raw = file.flock(\1); let kernel = \&*file; include!(concat!(env!("RUST_UNIX_FILE_EXT"),"\/cvt.rs"))/'
     echo '}'
   } > "$out/blocking.rs"
@@ -251,7 +237,7 @@ runCommand "rust-linux-scratch-lease" { } ''
     echo '}'
   } > "$out/std_read_dir.rs"
   body '^    fn finish_entries[(]' '^    }$' | sed 's/drop(list);/self.path.1=Some(finish_entries(list))/' > "$out/finish_entries.rs"
-  cd ${staticRustLibSrc}/std/src
+  cd ${rustLibSrc}/std/src
   sed -n '1010s/self.dir.root.join(self.file_name_os_str())/crate::native_reservation::join(\&entry.root,\&entry.name)/p' sys/fs/unix.rs > "$out/entry_path.rs"
   test -s "$out/entry_path.rs"
   test "$(sed -n '1014p' sys/fs/unix.rs)" = '        self.file_name_os_str().to_os_string()'
@@ -309,7 +295,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   } > "$out/create.rs"
   # Linux remove_dir_all. Keep the child try block local to its action;
   # a failed readdir is returned by the immediately preceding question mark.
-  cd ${staticRustLibSrc}/std/src
+  cd ${rustLibSrc}/std/src
   sed -n 's/^pub const AT_FDCWD: i32 = \(-[0-9]*\);$/\1/p' "$abi/general.rs" > "$out/AT_FDCWD.rs"
   for flag in AT_REMOVEDIR DT_UNKNOWN; do
     sed -n "s/^pub const $flag: u32 = \([0-9]*\);$/\1/p" "$abi/general.rs" > "$out/$flag.rs"
@@ -452,7 +438,7 @@ runCommand "rust-linux-scratch-lease" { } ''
     body '^    fn fmt[(]' '^    }$' | sed -e 's/write!(f, /f.prefix(/;s/quoted_path(\&self.path)/\&self.path/;s/std::fmt::Display::fmt(error, f)/f.os(error)/'
     echo '}'
   } > "$out/public_fmt.rs"
-  test "$(sed -n '516p' ${staticRustLibSrc}/core/src/str/mod.rs)" = '        unsafe { mem::transmute(self) }'
+  test "$(sed -n '516p' ${rustLibSrc}/core/src/str/mod.rs)" = '        unsafe { mem::transmute(self) }'
   cd ${vendor}/rustix-1.1.6
   grep -Fqx '    backend::ugid::syscalls::geteuid()' src/process/id.rs
   grep -Fqx '        let uid = ret_usize_infallible(syscall_readonly!(__NR_geteuid)) as c::uid_t;' src/backend/linux_raw/ugid/syscalls.rs

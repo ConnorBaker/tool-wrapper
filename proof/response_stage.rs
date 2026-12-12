@@ -9,7 +9,7 @@ use crate::native_commit::{self, Call, Observations, carries_slots, current_slot
 use crate::native_forward::{errno, error_bits};
 use crate::native_invocation::Running;
 use crate::native_wait::Error as ProcessError;
-use crate::response_diagnostic::{Category, IoDiagnostic, Literal};
+use crate::response_diagnostic::{Category, IoDiagnostic, Literal, literal};
 use crate::response_input::response_open::{Namespace, Os};
 use crate::staged::{self, Duplicate, OpenFile, Storage, StoreError, StoreOperation};
 use crate::{native_directory, native_forward};
@@ -96,35 +96,25 @@ pub(super) trait Fcntl<F: OpenFile>: Observations {
                 fd.slot() as i32,min,true,raw.returned());
 }
 
-pub(crate) trait InputKernel: Namespace<Handle=Self::Reader> + Sized {
-    type Reader: crate::response_input::Kernel<Error=Self::Source>;
-    type Source: Literal;
-
-    // Only the pinned core::io::Error::WRITE_ALL_EOF constant is needed.
-    fn write_all_eof() -> (e:Os<Self>)
-        ensures (e.category(),e.message())==include!(concat!(env!("RUST_RESPONSE_STAGE"),"/write-zero.rs")),
-            e.payload() is None, e.raw_errno() is None;
-}
-
 // Format-independent descriptor requests have two result forms. On
 // failure Rustix preserves the kernel's errno in the standard I/O value.
-pub(super) open spec fn os<N:InputKernel>(e:Os<N>,n:i32) -> bool {
+pub(super) open spec fn os<N:Namespace>(e:Os<N>,n:i32) -> bool {
     e==N::os_error(n) && e.raw_errno()==Some(n)
 }
 
-pub(super) open spec fn fd_error<N:InputKernel>(e:Os<N>) -> bool {
+pub(super) open spec fn fd_error<N:Namespace>(e:Os<N>) -> bool {
     let code=e.raw_errno();
     code matches Some(n) && 1<=n<=4095 && e==N::os_error(n)
 }
 
-pub(super) open spec fn raw<N:InputKernel,T>(r:Result<T,Os<N>>)->Result<T,Error> {
+pub(super) open spec fn raw<N:Namespace,T>(r:Result<T,Os<N>>)->Result<T,Error> {
     match r {
         Ok(file) => Ok(file),
         Err(e) => Err(Error::Os(e.raw_errno()->Some_0)),
     }
 }
 
-fn descriptor<N:InputKernel,T>(reply:Result<T,Error>) -> (r:Result<T,Os<N>>)
+fn descriptor<N:Namespace,T>(reply:Result<T,Error>) -> (r:Result<T,Os<N>>)
     requires reply matches Err(error) ==> (error matches Error::Os(e) && 1<=e<=4095),
     ensures raw::<N,_>(r)==reply, r matches Err(e) ==> fd_error::<N>(e),
 {
@@ -135,12 +125,10 @@ fn descriptor<N:InputKernel,T>(reply:Result<T,Error>) -> (r:Result<T,Os<N>>)
     }
 }
 
-pub(super) open spec fn write_error<K:InputKernel>(e:Error,source:Os<K>) -> bool {
+pub(super) open spec fn write_error<K:Namespace>(e:Error,source:Os<K>) -> bool {
     match e {
         Error::Os(n) => n!=crate::transfers::libc::EINTR && os::<K>(source,n),
-        Error::WriteZero => source.raw_errno() is None
-            && source.payload() is None && source.category() is WriteZero
-            && source.message()==b"failed to write whole buffer"@,
+        Error::WriteZero => literal(source,Category::WriteZero,false,b"failed to write whole buffer"@),
         Error::Other(_) => false,
     }
 }
@@ -182,7 +170,7 @@ pub(super) proof fn failed<K:Kernel>(start:&LinuxDescriptors<K>, end:&LinuxDescr
     }
 }
 
-pub(super) trait Kernel: InputKernel + Fcntl<Scoped<Self::File>, DuplicateFrame=Seq<(u32,int)>> {
+pub(super) trait Kernel: Namespace + Sized + Fcntl<Scoped<Self::File>, DuplicateFrame=Seq<(u32,int)>> {
     type File: Memfd;
     fn memfd(&mut self, nr:u32, name:&[u8], flags:u32) -> (raw:Raw<Scoped<Self::File>>)
         requires nr == LINUX_MEMFD, flags == 1,
@@ -487,7 +475,10 @@ impl<'a,K: Kernel> Storage<&'a [u8]> for LinuxDescriptors<K> {
         match reply {
             Ok(unit) => { assert(unit==()); Ok(()) },
             Err(e) => {
-                let err=if let Error::Os(n)=e { K::from_raw_os_error(n) } else { K::write_all_eof() };
+                let err=if let Error::Os(n)=e { K::from_raw_os_error(n) } else {
+                    let ghost msg=include!(concat!(env!("RUST_RESPONSE_STAGE"),"/write-zero.rs"));
+                    Os::<K>::constant(Ghost(msg))
+                };
                 proof { pwrite::failed_fill(&before,file,contents@,e); }
                 Err(err)
             },

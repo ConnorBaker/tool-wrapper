@@ -89,6 +89,8 @@ mod native_direct_output;
 mod native_publication_io;
 
 #[verus_verify]
+mod job;
+#[verus_verify]
 mod native_forward;
 #[verus_verify]
 mod primary;

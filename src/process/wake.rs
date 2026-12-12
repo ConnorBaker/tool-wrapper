@@ -200,11 +200,10 @@ verus! {
         ensures undrained(a,c),
     {}
 
-    /// A finite position by which SIGCHLD stays available until consumed.
-    pub(super) closed spec fn offered(s: Schedule) -> bool {
-        &&& s.now <= s.wake_at()
-        &&& forall|later: Schedule| #[trigger] undrained(s, later) && s.wake_at() <= later.now
-            ==> later.pending
+    /// A pending SIGCHLD, or a notification still to come. A drained
+    /// notification at this exact position cannot justify sleeping again.
+    pub(super) open spec fn offered(s: Schedule) -> bool {
+        s.pending || s.now < s.notify_at()
     }
 
     /// The kernel can make the child waitable during or after a poll that
@@ -223,18 +222,7 @@ verus! {
     pub(super) proof fn offered_later(before: Schedule, after: Schedule)
         requires offered(before), undrained(before,after),
         ensures offered(after),
-    {
-        if !after.pending && after.notify_at() <= after.now {
-            assert(undrained(before,after));
-            assert(before.wake_at() <= after.now);
-            assert(after.pending);
-        }
-        assert forall|later: Schedule| #[trigger] undrained(after,later) && after.wake_at() <= later.now
-            implies later.pending by {
-            undrained_chain(before,after,later);
-            if before.wake_at() <= later.now { assert(later.pending); }
-        }
-    }
+    {}
 
     /// Weak scheduling fairness for a blocked receiver: a continuously
     /// available signal permits at least one service of that receiver.
@@ -255,9 +243,9 @@ verus! {
     }
 
     pub(super) proof fn waiting_gets_serviced(s: Schedule)
-        requires offered(s),
-        ensures serviceable(s),
+        ensures serviceable(s) == offered(s),
     {
+        if !offered(s) { drained_needs_poll(s); return; }
         assert forall|run: spec_fn(nat) -> Schedule, serviced: spec_fn(nat) -> bool|
             still_waiting(s,run) && #[trigger] weak_fairness(s.wake_at(), run, serviced)
             implies exists|at: nat| s.wake_at() <= at && #[trigger] serviced(at) && run(at).pending by {

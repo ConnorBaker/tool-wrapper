@@ -1,7 +1,6 @@
 {
   runCommand,
-  rustPlatform,
-  staticRustLibSrc,
+  rustLibSrc,
   muslSrc,
   gnuSrc,
   gnuConfigureFlags,
@@ -31,23 +30,6 @@ runCommand "native-path-status" { } ''
   735486ee5c43ee405bc1d0b713d676ac66ef681572e2d93440c8125534df8fc3  src/stat/fstatat.c
   HASHES
   )
-  for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (
-      cd "$source"
-      sha256sum --check --strict <<'HASHES'
-  61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  std/src/sys/fs/unix.rs
-  9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  std/src/fs.rs
-  038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  std/src/os/unix/fs.rs
-  60535718ad740747074fb60a9c508156508d3e8129355ac21e8eadf6731e24bf  std/src/os/linux/fs.rs
-  7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  std/src/sys/fd/unix.rs
-  298ca2a15df5313c893184334caef990df5dbe6f71afcf332d4322dde80e1c3d  vendor/libc-0.2.189/src/unix/linux_like/mod.rs
-  beea876a1583b502268458d5ed9f967d6380f38845c4b316f38cbd07c53bfe0d  std/src/sys/fs/mod.rs
-  6f8b59e7841fcd20e24809e2f182b7120e4c2edff2917877e6de2a5cf5436a73  std/src/sys/helpers/small_c_string.rs
-  0f9c4e63d9f15b2486e8c0a9af89c4c2ad88fcad7c1a5127a95d8031e13ec2d3  std/src/sys/pal/unix/weak/syscall.rs
-  ee47eb40a299f4897e0cc1f8d5a6d554e4fb6302f11b752d921cfcfb09c0afab  vendor/libc-0.2.189/src/unix/linux_like/linux_l4re_shared.rs
-  HASHES
-    )
-  done
 
   # These LP64 builds use the normal newfstatat layout in the GNU fallback.
   grep -Fq '# define FSTATAT_USE_STATX 0' gnu/sysdeps/unix/sysv/linux/internal-stat.h
@@ -65,8 +47,8 @@ runCommand "native-path-status" { } ''
     test -s "$out/$arch-statx.rs"
   done
   sed -En 's/^#define __NR_lstat[[:space:]]+([0-9]+)$/\1/p'     ${muslSrc}/arch/x86_64/bits/syscall.h.in > "$out/x86_64-lstat.rs"
-  rust=${staticRustLibSrc}/std/src/sys/fs/unix.rs
-  weak=${staticRustLibSrc}/std/src/sys/pal/unix/weak/syscall.rs
+  rust=${rustLibSrc}/std/src/sys/fs/unix.rs
+  weak=${rustLibSrc}/std/src/sys/pal/unix/weak/syscall.rs
   grep -Fq 'if let Some(fun) = $name.get() {' "$weak"
   grep -Fq 'unsafe { libc::syscall(libc::' "$weak"
   grep -Fq 'int ret = INLINE_SYSCALL_CALL (statx, fd, path, flags, mask, buf);' gnu/sysdeps/unix/sysv/linux/statx.c
@@ -87,7 +69,7 @@ runCommand "native-path-status" { } ''
   } > "$out/gnu-statx-result.rs"
   {
     echo '{'
-    sed -n '/pub const safe fn makedev(major:/,/^    }/p' ${staticRustLibSrc}/vendor/libc-0.2.189/src/unix/linux_like/linux_l4re_shared.rs |
+    sed -n '/pub const safe fn makedev(major:/,/^    }/p' ${rustLibSrc}/vendor/libc-0.2.189/src/unix/linux_like/linux_l4re_shared.rs |
       sed -e '1d;$d' -e 's/crate::dev_t/u64/g'
     echo '}'
   } > "$out/makedev.rs"
@@ -161,7 +143,7 @@ runCommand "native-path-status" { } ''
     echo '}'
   } > "$out/rust-try-statx.rs"
 
-  core=${staticRustLibSrc}
+  core=${rustLibSrc}
   grep -Fq 'self.inner.file_attr().map(Metadata)' "$core/std/src/fs.rs"
   grep -Fq 'self.0.as_raw_fd()' "$core/std/src/sys/fd/unix.rs"
   grep -A4 -F 'impl AsRawFd for File {' "$rust" | grep -Fq 'self.0.as_raw_fd()'

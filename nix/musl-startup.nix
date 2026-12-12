@@ -1,7 +1,7 @@
 {
   runCommand,
   muslSrc,
-  staticRustLibSrc,
+  rustLibSrc,
   src,
 }:
 runCommand "musl-1.2.6-static-startup" { } ''
@@ -24,12 +24,8 @@ runCommand "musl-1.2.6-static-startup" { } ''
   384a465d0f677301e3faed0f3d0e38aa991e65132d360da9eb0ce1d3494d48bf  arch/aarch64/bits/syscall.h.in
   9a1f95e86f647cb81c94b70cbddba8989df6dae2dc51f86ac198399fc9e1f0ad  arch/x86_64/bits/syscall.h.in
   HASHES
-  (cd ${staticRustLibSrc}/std/src && sha256sum --check --strict) <<'HASHES'
-  ff3d8dab421d35123cce1a8fc54e579ed9f5a13b55f34c39d92be9371394e426  rt.rs
-  6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
-  HASHES
   mkdir -p "$out"
-  bash ${./rust-startup.sh} ${staticRustLibSrc} ${muslSrc}
+  bash ${./rust-startup.sh} ${rustLibSrc} ${muslSrc}
   # Tie the linked initializer contract to the shipped macro and binary.
   cp ${src}/src/bin/tool-wrapper.rs "$out/entrypoint.rs"
   sed -n '/^macro_rules! wrap_tool {$/,/^}$/p' ${src}/src/lib.rs > "$out/macro.rs"

@@ -6,6 +6,27 @@ For this audit we compared executions that agree on a proposed summary. Can the 
 
 ## Process and descriptor lifetime
 
+**Can the parent silently ignore a matching stop?** One earlier
+contract allowed a live poll, a kernel `SIGTSTP` receipt in a shared
+group, a matching stopped status, another receipt and a normal exit.
+It justified every suspension that occurred. This example had none.
+[Job control](../proof/job.rs) now decides from the raw prefix whether
+an attempt is required. [The caller](../proof/primary.rs) also rejects
+inserting two ordinary live polls with no intervening receipt or retry.
+
+**Which failures defeat the primary wait?** After spawn, suppressing
+an output pipe or a disposition error breaks the [exit criterion](../proof/primary.rs).
+So does counting an interrupted poll, a failed forward or musl's
+internal unmask as fatal. A match requires attempting the stop even
+when Linux will reject that attempt.
+
+**Does the callback really supply its result?** A caller requiring an
+arbitrary specific error could not recover it from the earlier completion
+contract. [The new adapter](../proof/native_completion.rs) calls the
+closure and observes its effects separately. That caller proof now passes.
+Substituting success or skipping the call fails. A second use of the
+consumed closure fails Rust ownership checking.
+
 **Could another wait have consumed the child?** An earlier return
 contract admitted inserting an arbitrary observation before the final
 terminal poll, even an earlier successful reap. The [caller proof](../proof/primary.rs)
@@ -376,6 +397,13 @@ own lookup is outside the shim trace.
 | Descriptor slots, open-file descriptions, per-call outcomes and order | We proved a collision with Verus for two distinct correctly owned slots that already have close-on-exec set. Two successful restoration calls in either order yield the original table. Only the original owner order satisfies the contract. With two failures, reversing their order can also change the first returned errno. The flag-pass proof retains operand order. A standard iterator now accumulates the first error with `Result::and`. A comparison proof established the old and new flag-pass contracts agree for arbitrary lengths, tables and outcomes. [Descriptor inheritance](../src/files/inheritance.rs) |
 
 ## Files and byte processing
+
+**Can callers distinguish equal error kinds?** The [response adapter](../proof/response_diagnostic.rs)
+tracks a string payload separately from fixed unboxed text. A caller
+can use `get_ref`, inspect the message, check the raw errno or attempt a
+typed downcast. Replacing a string by a structural read error, changing
+a tag bit, reporting an errno for static text or changing one message
+byte loses one of these observations.
 
 **A discarded vector still has a history.** Five of six client obligations
 failed against the earlier collector contract. For example, after a

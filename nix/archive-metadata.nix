@@ -1,15 +1,14 @@
 {
   runCommand,
-  rustPlatform,
+  rustLibSrc,
   vendor,
 }:
 runCommand "tool-wrapper-archive-metadata-source" { } ''
   src=${../src/artifact.rs}
   object=${vendor}/object-0.41.0/src/archive.rs
-  rust=${rustPlatform.rustLibSrc}
+  rust=${rustLibSrc}
   # The Unix errno decoder has no InvalidData case. The artifact read
   # extractor checks the local range error, which uses ErrorKind::Other.
-  echo "4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  $rust/std/src/sys/io/error/unix.rs" | sha256sum --check --strict
   grep -Fxq '            ErrorData::Os(code) => decode_error_kind(code),' "$rust/core/src/io/error.rs"
   echo "3b54fde7851f3bc39a17866d3ef7230bb7591d465cdf1c2d63019ece8e8ca983  $object" | sha256sum --check --strict
   mkdir -p "$out"

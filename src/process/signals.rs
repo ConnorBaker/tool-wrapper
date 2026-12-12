@@ -499,13 +499,17 @@ verus! {
             && !call.copy_previous && call.bytes == 8 && call.input.members() == ISet::<i32>::empty().insert(signal)
     }
 
+    // musl may request this additional unblock before a disposition
+    // change. The disposition has its own result.
+    pub(super) open spec fn private_unmask() -> Mask { Mask { word:0x300000000u64 } }
+
     pub(super) open spec fn stop_restore(prior: Seq<Observation>, log: Seq<Observation>, signal: i32) -> bool {
         let action = log.last();
         let unmask = log[prior.len() as int];
         &&& stop_action(action,signal,false)
         &&& (log == prior.push(action) || {
             &&& unmask matches Observation::Mask(call,_,_)
-            &&& call.how == 1 && call.input.word == 0x300000000u64
+            &&& call.how == 1 && call.input == private_unmask()
             &&& log == prior.push(unmask).push(action)
         })
     }
@@ -542,6 +546,7 @@ verus! {
         requires stop_history(prior,log,signal,phase),
         ensures forall|i:int| prior.len() <= i < log.len() ==>
             !(#[trigger] log[i] is Wait || log[i] is Receive || log[i] is Kill),
+            forall|i:int| prior.len()<i<log.len() ==> (#[trigger] log[i] matches Observation::Action(c,_,_) ==> !c.collect),
             forall|i:int| prior.len() <= i < log.len() ==> (#[trigger] log[i] matches Observation::ReadErrno(e)
                 ==> prior.len()<i && 0<e<=4095 && (log[i-1] matches Observation::StopSyscall(c) && c.raw == -e)),
     {}
