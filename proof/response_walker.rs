@@ -6,6 +6,7 @@ use crate::bounds::IncludeField;
 use crate::command_drop::{self, ArcDrop, release_arcs};
 use crate::file_identity::FileIdentity;
 use crate::inheritance::{self, HookTarget, Table};
+use crate::issue::{Contextual, GrammarError, contextual};
 use crate::launch_channel::{self, ForkOrigin};
 use crate::load::{self, FileError, Grammar, Loaded};
 use crate::model::gnu_expansion::{
@@ -31,6 +32,7 @@ use crate::read_budget::{self, FileEvent, ReadState, RegularFiles};
 use crate::replay::{self, Session, Traversal};
 use crate::response_input::response_open::{Namespace, Os, RegularInput};
 use crate::response_stage::{Kernel, LinuxDescriptors, descriptor_table};
+use crate::staged::StageError;
 use crate::staged::{self, Duplicate, OpenFile, Owners};
 use crate::supervised_command::{self as child_exec, Child};
 use crate::supervision::Admission;
@@ -42,7 +44,6 @@ use vstd::prelude::*;
 verus! {
 
 // Cow::Owned and the Unix PathBuf retain the exact two owned components.
-// The qualified io::Error retains the FileError payload at this boundary.
 fn load<N:Namespace,G:Grammar<Error=Os<N>>>(
     files:&mut RegularInput<N>, grammar:&mut G, spelling:&[u8], relative:bool, remaining:&mut usize,
 ) -> (r:Loaded<Os<N>>)
@@ -66,21 +67,6 @@ fn copy(path:&[u8]) -> (r:Vec<u8>)
     r
 }
 
-fn context<E>(path:&[u8], source:E) -> (r:FileError<E>)
-    ensures r.path@ == path@, r.source == source,
-{
-    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/context.rs"))
-}
-
-// Error::source must expose the exact cause packaged by load or context.
-impl<E> FileError<E> {
-    fn source(&self) -> (r:Option<&E>)
-        ensures r == Some(&self.source),
-    {
-        include!(concat!(env!("RUST_RESPONSE_WALKER"), "/file_cause.rs"))
-    }
-}
-
 // The grammar interval ends before either a refusal or the first storage
 // operation. Only the latter uses the public stage operation.
 fn stage_encoded<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
@@ -88,18 +74,18 @@ fn stage_encoded<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
     inputs:&mut D, syntax:&S, prior:Ghost<History>, ready:&mut Ghost<K>,
     name:&[u8], words:&[Vec<u8>], accepts:impl Fn(&Vec<u8>)->bool,
     encode:impl FnOnce(&[Vec<u8>])->Vec<u8>,
-) -> (r:Result<Option<Vec<u8>>,WriteError>)
+) -> (r:Result<Vec<u8>,StageError<WriteError>>)
     requires staged::can_stage(words,accepts,encode),
     ensures {
         let reported = |n,image| image_returned(&old(storage).0,&final(ready)@,old(files).0@,prior@,S::gnu(),n,image);
         match r {
-            Ok(None) => final(files).0@ == old(files).0@ && final(storage).0 == final(ready)@ &&
-                exists|i:int| 0 <= i < words.len() && staged::accepted_prefix(words,accepts,i)
-                    && accepts.ensures((&(#[trigger] words@[i]),), false) && reported((i+1) as nat,None),
-            Err(e) => final(files).0@ == old(files).0@ && staged::accepted_prefix(words,accepts,words.len() as int)
+            Err(StageError::Word(i)) => final(files).0@ == old(files).0@ && final(storage).0 == final(ready)@ &&
+                i < words.len() && staged::accepted_prefix(words,accepts,i as int)
+                    && accepts.ensures((&words@[i as int],), false) && reported(i as nat+1,None),
+            Err(StageError::Store(e)) => final(files).0@ == old(files).0@ && staged::accepted_prefix(words,accepts,words.len() as int)
                 && exists|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes) && reported(words@.len(),Some(bytes@))
                     && staged::store_error(&LinuxDescriptors(final(ready)@),final(storage),name,bytes@,e),
-            Ok(Some(path)) => staged::accepted_prefix(words,accepts,words.len() as int)
+            Ok(path) => staged::accepted_prefix(words,accepts,words.len() as int)
                 && exists|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes) && reported(words@.len(),Some(bytes@))
                     && staged::stored(old(files).0@,final(files).0@,bytes@,Result::<_,WriteError>::Ok(path))
                     && staged::store_success(&LinuxDescriptors(final(ready)@),final(storage),name,bytes@,*final(files).0@.last()),
@@ -118,8 +104,9 @@ proof fn finish_read<N:Namespace>(files:RegularInput<N>,path:Seq<u8>,
         files.events().len()>0 ==> files.recorded(),
     ensures files.restored(), files.stream_bound(), files.events().len()>0,
 {
-    if t.events.len()==0 { files.finish(path,before,after,Err(t.result->Err_0.1)); }
-    else { files.finish(path,before,after,Ok(event(t)->Decode_0)); }
+    if t.events.len()==0 {
+        if let Err((_,load::LoadError::Read(e))) = t.result { files.finish(path,before,after,Err(e)); }
+    } else { files.finish(path,before,after,Ok(event(t)->Decode_0)); }
 }
 
 fn observe_load<N:Namespace,G:Grammar<Error=Os<N>>>(
@@ -159,10 +146,6 @@ fn observe_load<N:Namespace,G:Grammar<Error=Os<N>>>(
     r
 }
 
-enum GrammarError<E> { Syntax(E), InvalidGroup, Nul, Depth, InvalidSpan, InvalidPath }
-
-type Contextual<E> = (Option<Vec<u8>>,GrammarError<E>);
-
 spec fn spelling(source:Option<&[u8]>) -> Option<Seq<u8>> {
     match source { Some(path) => Some(path@), None => None }
 }
@@ -171,22 +154,16 @@ spec fn location(source:Option<Vec<u8>>) -> Option<Seq<u8>> {
     match source { Some(path) => Some(path@), None => None }
 }
 
-fn contextual<E>(source:Option<&[u8]>, error:GrammarError<E>) -> (r:Contextual<E>)
-    ensures location(r.0) == spelling(source), r.1 == error,
-{
-    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/frame_error.rs"))
-}
-
 type Answer<'a,W,E> = Result<Group<'a,W>,E>;
 type Query<'a,W,E> = (&'a [Vec<u8>],Option<&'a [u8]>,Answer<'a,W,E>);
 type Classified<'a,W,E> = Result<(usize,Group<'a,W>),Contextual<E>>;
 
 spec fn admitted<'w,W,E>(index:int,len:nat,source:Option<Seq<u8>>,answer:Answer<'w,W,E>,r:Classified<'w,W,E>) -> bool {
     match answer {
-        Err(e) => r matches Err((p,GrammarError::Syntax(cause))) && location(p) == source && cause == e,
+        Err(e) => r matches Err((p,GrammarError::Group(cause))) && location(p) == source && cause == e,
         Ok(group) if 0 < group.words && index + group.words <= len =>
             r matches Ok((next,actual)) && actual == group && next == index + group.words,
-        Ok(_) => r == Err((None,GrammarError::InvalidGroup)),
+        Ok(_) => r matches Err((p,GrammarError::InvalidGroup)) && location(p) == source,
     }
 }
 
@@ -233,10 +210,10 @@ fn group<'s,'a,S,W,E,C:FnOnce(&'s S,&'a [Vec<u8>],Option<&'a [u8]>)->Answer<'a,W
     requires old(scanner).ready(words@,spelling(source),index as int),
     ensures old(scanner).classified(final(scanner),words@,spelling(source),index as int,r),
 {
-    let with_context = |e:E| -> (r:Contextual<E>) ensures location(r.0) == spelling(source), r.1 == GrammarError::Syntax(e),
-    { contextual(source,GrammarError::Syntax(e)) };
-    let invalid_group = || -> (r:Contextual<E>) ensures r == (None,GrammarError::InvalidGroup), {
-        (None,GrammarError::InvalidGroup)
+    let with_context = |e:E| -> (r:Contextual<E>) ensures location(r.0) == spelling(source), r.1 == GrammarError::Group(e),
+    { contextual(source,GrammarError::Group(e)) };
+    let invalid_group = || -> (r:Contextual<E>) ensures location(r.0)==spelling(source), r.1==GrammarError::InvalidGroup, {
+        contextual(source,GrammarError::InvalidGroup)
     };
     let tail = &words[index..];
     proof { assert(tail@ =~= words@.skip(index as int)); }
@@ -410,15 +387,15 @@ mod callback {
     }
 
     #[verifier::prophetic]
-    pub(super) open spec fn committed<T,E,A,S:Vocabulary,F:Editor<T,E,S>>(
-        before:F,after:F,word:S::Word<'_>,prior:Seq<T>,kept:Seq<T>,unused:Seq<T>,lift:spec_fn(E)->A,
-        r:Result<Option<Vec<u8>>,replay::Failure<A>>,
+    pub(super) open spec fn committed<T,E,O,I,S:Vocabulary,F:Editor<T,E,S>>(
+        before:F,after:F,word:S::Word<'_>,prior:Seq<T>,kept:Seq<T>,unused:Seq<T>,
+        r:Result<Option<Vec<u8>>,replay::Failure<Cause<E,O,I>>>,
     ) -> bool {
         &&& !F::route().rewrites() ==> kept==prior && unused.len()==0 && (r==Ok(None) || r==Err(replay::Failure::Stopped))
         &&& !F::route().stops() ==> r!=Err(replay::Failure::Stopped)
         &&& exists|offered:Seq<T>,decision:EditResult<E>|
             #[trigger] before.called(&after,word,offered,decision) &&
-            replay::commit(prior,offered,kept,unused,decision,lift,r)
+            replay::commit(prior,offered,kept,unused,decision,r)
     }
 
     // The actual editor stays callable on ordinary typed inputs. Only a
@@ -476,16 +453,16 @@ mod callback {
         }
     }
 
-    pub(super) fn apply<T,E,S:Vocabulary,F:Editor<T,E,S>>(
+    pub(super) fn apply<T,E,O,I,S:Vocabulary,F:Editor<T,E,S>>(
         files:&mut Owners<T>, word:S::Word<'_>, calls:&mut Calls<T,E,F,S>, Ghost(at):Ghost<Address>, index:usize,
-    ) -> (r:(Result<Option<Vec<u8>>,replay::Failure<E>>,Owners<T>))
+    ) -> (r:(Result<Option<Vec<u8>>,replay::Failure<Cause<E,O,I>>>,Owners<T>))
         requires admitted::<T,E,S,F>(old(calls).editor()),
             S::gnu() ==> (observations::original(old(calls)@,old(calls).root(),at,index as int)
             matches Some(raw) && !observations::gnu_include(raw) && S::observed(&word) == seq![raw]),
         ensures r.0 is Ok ==> admitted::<T,E,S,F>(final(calls).editor()),
             final(calls)@ == old(calls)@.push(replay::word_reply(at,index as int,S::observed(&word),r.0)),
             final(calls).root() == old(calls).root(),
-            callback::committed(old(calls).editor(),final(calls).editor(),word,old(files).0@,final(files).0@,r.1.0@,|e| e,r.0),
+            callback::committed(old(calls).editor(),final(calls).editor(),word,old(files).0@,final(files).0@,r.1.0@,r.0),
     {
         proof {
             use_type_invariant(&*calls);
@@ -497,7 +474,7 @@ mod callback {
             assert(!F::route().rewrites() ==> r.1.0@.len()==0 && files.0@ == old(files).0@);
             assert(!F::route().rewrites() ==> (r.0==Ok(None) || r.0==Err(replay::Failure::Stopped)));
             assert(!F::route().stops() ==> r.0!=Err(replay::Failure::Stopped));
-            assert(callback::committed(old(calls).editor(),calls.editor(),word,old(files).0@,files.0@,r.1.0@,|e|e,r.0));
+            assert(callback::committed(old(calls).editor(),calls.editor(),word,old(files).0@,files.0@,r.1.0@,r.0));
         }
         let ghost reply = replay::word_reply(at,index as int,S::observed(&word),r.0);
         proof {
@@ -615,7 +592,7 @@ spec fn verdict<S:Fields>(syntax:&S,origin:Option<Seq<u8>>,word:Seq<u8>,checked:
     } else {
         match checked {
             Ok(()) => S::ordinary(word) && syntax.permits(FieldCall::Check(word,Ok(()))),
-            Err((path,GrammarError::Syntax(e))) => location(path)==origin && syntax.permits(FieldCall::Check(word,Err(e))),
+            Err((path,GrammarError::Replacement(e))) => location(path)==origin && syntax.permits(FieldCall::Check(word,Err(e))),
             _ => false,
         }
     }
@@ -632,12 +609,12 @@ fn validate<S:Fields>(validator:&mut Request<S>,source:Option<&[u8]>,word:&[u8])
             &&& S::gnu() ==> (answer is Ok) == !observations::gnu_include(word@)
             &&& match answer {
                 Ok(()) => r == Ok(()),
-                Err(e) => r matches Err((p,GrammarError::Syntax(error))) && error == e && location(p) == spelling(source),
+                Err(e) => r matches Err((p,GrammarError::Replacement(error))) && error == e && location(p) == spelling(source),
             }
         },
 {
-    let with_context = |e:S::Issue| -> (r:Contextual<S::Issue>) ensures location(r.0)==spelling(source), r.1==GrammarError::Syntax(e),
-    { contextual(source,GrammarError::Syntax(e)) };
+    let with_context = |e:S::Issue| -> (r:Contextual<S::Issue>) ensures location(r.0)==spelling(source), r.1==GrammarError::Replacement(e),
+    { contextual(source,GrammarError::Replacement(e)) };
     let result = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/validate.rs"));
     proof { if let Some(FieldCall::Check(_,Ok(unit))) = validator.call@ { assert(unit == ()); } }
     result
@@ -654,12 +631,12 @@ fn next_file<S:Fields>(scanner:&mut Request<S>,source:Option<&[u8]>,input:&[u8],
             match answer { Ok(f) => Ok(f), Err(_) => Err(()) }))
         &&& match answer {
             Ok(field) => r == Ok(field),
-            Err(e) => r matches Err((path,GrammarError::Syntax(cause))) && location(path)==spelling(source) && cause==e,
+            Err(e) => r matches Err((path,GrammarError::Field(cause))) && location(path)==spelling(source) && cause==e,
         }
     },
 {
-    let with_context = |e:S::Issue| -> (r:Contextual<S::Issue>) ensures location(r.0)==spelling(source), r.1==GrammarError::Syntax(e),
-    { contextual(source,GrammarError::Syntax(e)) };
+    let with_context = |e:S::Issue| -> (r:Contextual<S::Issue>) ensures location(r.0)==spelling(source), r.1==GrammarError::Field(e),
+    { contextual(source,GrammarError::Field(e)) };
     let r = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/next_file.rs"));
     let ghost returned = r;
     let ghost answer = match returned { Ok(field) => Ok(field), Err(_) => Err(()) };
@@ -700,7 +677,7 @@ fn reject<E>(reason: replay::Rejection<'_, Option<&[u8]>>) -> (r:Contextual<E>)
         replay::Rejection::Depth(path) => location(r.0) == Some(path@) && r.1 == GrammarError::Depth,
         replay::Rejection::InvalidPath => r == (None,GrammarError::InvalidPath),
         replay::Rejection::InvalidSpan(source) => location(r.0) == spelling(*source) && r.1 == GrammarError::InvalidSpan,
-        replay::Rejection::InvalidFrame(source) => location(r.0) == spelling(*source) && r.1 == GrammarError::InvalidPath,
+        replay::Rejection::InvalidFrame(source) => location(r.0) == spelling(*source) && r.1 == GrammarError::InvalidRebase,
     },
 {
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/reject.rs"))
@@ -817,8 +794,7 @@ spec fn gnu_event<P:Environment>(event:load::Event<Os<P>>) -> bool {
     match event {
         load::Event::Absolute(_,_,_) => true,
         load::Event::Decode(bytes,Ok(words)) => lexer::decoded(bytes,words),
-        load::Event::Decode(bytes,Err(e)) => e == P::invalid() &&
-            forall|words:load::Argv| !#[trigger] lexer::decoded(bytes,words),
+        load::Event::Decode(bytes,Err(e)) => e == P::invalid() && crate::quoting::gnu_decode(bytes) is None,
         load::Event::Prepare(_,before,after,result) => before == after && result == Ok(()),
     }
 }
@@ -1099,6 +1075,30 @@ impl Codec for Gnu {
     fn encode(&self,words:&[Vec<u8>]) -> Vec<u8> { include!(concat!(env!("RUST_RESPONSE_WALKER"), "/encode_gnu.rs")) }
 }
 
+// Every successful GNU read can be rendered. Decoding this spelling
+// preserves the words and rendering them again gives the identical bytes.
+proof fn gnu_normal_form<P:Environment>(
+    input:&[u8], first:load::Words, words:&[Vec<u8>],
+    bytes:Vec<u8>, text:&[u8], reply:Result<load::Words,Os<P>>,
+)
+    requires <Gnu as Decoder<P>>::decode.ensures((&Gnu,input),Ok(first)), first@ == words@,
+    ensures
+        <Gnu as Codec>::encode.requires((&Gnu,words)),
+        <Gnu as Codec>::encode.ensures((&Gnu,words),bytes) && text@ == bytes@ &&
+            <Gnu as Decoder<P>>::decode.ensures((&Gnu,text),reply) ==>
+            (reply matches Ok(again) && word_bytes(again@) == word_bytes(words@)
+                && encoded_lines(word_bytes(again@)) == bytes@ && lexer::tokens(bytes@) == lexer::tokens(input@)),
+{
+    let argv = word_bytes(words@);
+    lexer::decoded_tokens(input@,argv);
+    assert forall|i:int| 0 <= i < words.len() implies Gnu.accepts(#[trigger] words@[i]@,true) by {
+        assert(argv[i] == words@[i]@);
+    }
+    if <Gnu as Codec>::encode.ensures((&Gnu,words),bytes) {
+        lexer::encoded_tokens(bytes@,argv);
+    }
+}
+
 spec fn accepted_words<S:Codec>(syntax:&S,words:Seq<Vec<u8>>,end:int) -> bool {
     forall|i:int| 0 <= i < end ==> syntax.accepts(#[trigger] words[i]@,true)
 }
@@ -1107,7 +1107,7 @@ spec fn accepted_words<S:Codec>(syntax:&S,words:Seq<Vec<u8>>,end:int) -> bool {
 spec fn stored_file<K:Kernel,S:Codec>(
     syntax:&S,start:&K,log:History,before:&LinuxDescriptors<K>,after:&LinuxDescriptors<K>,
     prior:Seq<Arc<StageFile<K>>>, retained:Seq<Arc<StageFile<K>>>,
-    path:Seq<u8>, words:Seq<Vec<u8>>, r:Result<Vec<u8>,FileError<Option<WriteError>>>,
+    path:Seq<u8>, words:Seq<Vec<u8>>, r:Result<Vec<u8>,FileError<StageError<WriteError>>>,
 ) -> bool {
     let argv = word_bytes(words);
     let reported = |n,image| image_returned(start,&before.0,prior,log,S::gnu(),n,image);
@@ -1120,19 +1120,20 @@ spec fn stored_file<K:Kernel,S:Codec>(
             &&& exists|label:&[u8]| staged::store_success(before,after,label,bytes,*retained.last()) && label@ == S::label()
         },
         Err(error) => error.path@ == path && retained == prior && match error.source {
-            None => *after == *before && exists|i:int| 0 <= i < words.len() && accepted_words(syntax,words,i)
-                && syntax.accepts(#[trigger] words[i]@,false) && reported((i+1) as nat,None),
-            Some(e) => accepted_words(syntax,words,words.len() as int) && exists|label:&[u8],bytes:Seq<u8>|
+            StageError::Word(i) => *after == *before && i < words.len() && accepted_words(syntax,words,i as int)
+                && syntax.accepts(words[i as int]@,false) && reported(i as nat+1,None),
+            StageError::Store(e) => accepted_words(syntax,words,words.len() as int) && exists|label:&[u8],bytes:Seq<u8>|
                 #[trigger] staged::store_error(before,after,label,bytes,e) && label@ == S::label() && encoded(bytes),
         },
     }
 }
 
 fn stage_file<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
-    syntax:&S,storage:&mut LinuxDescriptors<K>,files:&mut Owners<Arc<StageFile<K>>>,path:&[u8],words:&[Vec<u8>],
+    syntax:&S,storage:&mut LinuxDescriptors<K>,files:&mut Owners<Arc<StageFile<K>>>,child:Option<Vec<u8>>,words:&[Vec<u8>],
     inputs:&mut D,prior:Ghost<History>,ready:&mut Ghost<K>,
-) -> (r:Result<Vec<u8>,FileError<Option<WriteError>>>)
-    ensures stored_file(syntax,&old(storage).0,prior@,&LinuxDescriptors(final(ready)@),final(storage),old(files).0@,final(files).0@,path@,words@,r),
+) -> (r:Result<Vec<u8>,FileError<StageError<WriteError>>>)
+    requires child is Some,
+    ensures stored_file(syntax,&old(storage).0,prior@,&LinuxDescriptors(final(ready)@),final(storage),old(files).0@,final(files).0@,child->Some_0@,words@,r),
 {
     let name = S::staged_name();
     let accepts = |word:&Vec<u8>| -> (r:bool) ensures syntax.accepts(word@,r),
@@ -1146,17 +1147,12 @@ fn stage_file<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
 
 // The executable traversal is the production shared kernel. These are its
 // argument, diagnostic and returning OS projections.
-enum Cause<E,O,I> {
-    Callback(E),
-    File(FileError<O>),
-    Stage(FileError<Option<WriteError>>),
-    Grammar(Contextual<I>),
-}
+type Cause<E,O,I> = crate::issue::Cause<E,O,I,WriteError>;
 
 // Capture the cause at the operation that can fail. Only an editor can
-// stop the walk. A file or syntax failure must surface as an I/O error.
-spec fn io_fault<T,C,E>(reply:Result<T,C>,tag:spec_fn(C)->E) -> Option<replay::Failure<E>> {
-    match reply { Ok(_) => None, Err(e) => Some(replay::Failure::Io(tag(e))) }
+// stop the walk. Other failures reach the caller with their original cause.
+spec fn observed_failure<T,C,E>(reply:Result<T,C>,tag:spec_fn(C)->E) -> Option<replay::Failure<E>> {
+    match reply { Ok(_) => None, Err(e) => Some(replay::Failure::Error(tag(e))) }
 }
 
 fn source_bytes(source:&Option<Vec<u8>>) -> (r:Option<&[u8]>)
@@ -1370,8 +1366,8 @@ trait Inputs<K:Environment+Kernel> {
         ensures grammar_returned(&old(storage).0,&final(storage).0,live.0@,log@.drop_last(),log@.last(),S::gnu() || !called@);
 
     fn after_image<S:Codec>(&mut self,storage:&mut LinuxDescriptors<K>,syntax:&S,
-        live:&Owners<Arc<StageFile<K>>>,prior:Ghost<History>,n:Ghost<nat>,image:&Option<Vec<u8>>)
-        ensures image_returned(&old(storage).0,&final(storage).0,live.0@,prior@,S::gnu(),n@,spelling_vec(*image));
+        live:&Owners<Arc<StageFile<K>>>,prior:Ghost<History>,n:Ghost<nat>,image:&Result<Vec<u8>,usize>)
+        ensures image_returned(&old(storage).0,&final(storage).0,live.0@,prior@,S::gnu(),n@,match *image { Ok(b) => Some(b@), Err(_) => None });
 
     fn after_validation<S:Fields>(&mut self,storage:&mut LinuxDescriptors<K>,syntax:&S,
         live:&Owners<Arc<StageFile<K>>>,log:Ghost<History>,word:&[u8],result:&Result<(),Contextual<S::Issue>>)
@@ -1402,7 +1398,7 @@ struct Walker<D:Inputs<K>,K:Environment+Kernel,
     files: Owners<Arc<StageFile<K>>>,
     history: callback::Calls<Arc<StageFile<K>>,E,F,S>,
     remaining: usize,
-    fault: Ghost<Option<replay::Failure<Cause<E,Os<K>,S::Issue>>>>,
+    rejection: Ghost<Option<Contextual<S::Issue>>>,
 }
 
 // The native step for each reply starts where its predecessor ended.
@@ -1420,8 +1416,8 @@ struct Point<K:Kernel,F> {
 enum Action<K:Environment+Kernel,E,I> {
     Grammar(Result<(),Contextual<I>>),
     Read(RegularInput<K>,ReadLog<K>,Loaded<Os<K>>),
-    Edit(Seq<Arc<StageFile<K>>>,K,Seq<usize>,Result<Option<Vec<u8>>,replay::Failure<E>>,Option<(K,Result<(),Contextual<I>>)>),
-    Stage(K,Seq<u8>,Seq<Vec<u8>>,Result<Vec<u8>,FileError<Option<WriteError>>>),
+    Edit(Seq<Arc<StageFile<K>>>,K,Seq<usize>,Result<Option<Vec<u8>>,replay::Failure<Cause<E,Os<K>,I>>>,Option<(K,Result<(),Contextual<I>>)>),
+    Stage(K,Seq<u8>,Seq<Vec<u8>>,Result<Vec<u8>,FileError<StageError<WriteError>>>),
 }
 
 type Steps<K,F,E,I> = Seq<(Action<K,E,I>,Point<K,F>)>;
@@ -1442,14 +1438,13 @@ spec fn status<T,I>(r:Result<T,I>) -> Result<(),I> {
 // occurrence's own diagnostic. An unrepresentable rebase can be deferred.
 spec fn halt<K:Environment+Kernel,E,I>(action:Action<K,E,I>) -> Option<replay::Failure<Cause<E,Os<K>,I>>> {
     match action {
-        Action::Grammar(r) => io_fault(r,|e| Cause::Grammar(e)),
-        Action::Read(_,_,r) => io_fault(r,|e| Cause::File(e)),
-        Action::Stage(_,_,_,r) => io_fault(r,|e| Cause::Stage(e)),
+        Action::Grammar(r) => observed_failure(r,|e| Cause::Grammar(e)),
+        Action::Read(_,_,r) => observed_failure(r,|e| Cause::Load(e)),
+        Action::Stage(_,_,_,r) => observed_failure(r,|e| Cause::Stage(e)),
         Action::Edit(_,_,_,r,review) => match r {
-            Err(replay::Failure::Stopped) => Some(replay::Failure::Stopped),
-            Err(replay::Failure::Io(e)) => Some(replay::Failure::Io(Cause::Callback(e))),
+            Err(stop) => Some(stop),
             Ok(_) => match review {
-                Some((_,checked)) => io_fault(checked,|e| Cause::Grammar(e)),
+                Some((_,checked)) => observed_failure(checked,|e| Cause::Grammar(e)),
                 None => None,
             },
         },
@@ -1490,7 +1485,7 @@ spec fn grammar_reply<S:Classify+Fields>(syntax:&S,root:Words,log:History,reply:
         Reply::Group(at,i,_) => exists|r:Classified<'_,S::Word<'_>,S::Issue>|
             #[trigger] grouped(syntax,root,log,at,i,r) && replay::group_reply(at,i,r)==reply && status(r)==out,
         Reply::Field(at,i,cursor,Ok(r)) => out is Ok && scanned(syntax,log,at,i,cursor,Ok(r)),
-        Reply::Field(at,i,cursor,Err(_)) => out matches Err((p,GrammarError::Syntax(e))) &&
+        Reply::Field(at,i,cursor,Err(_)) => out matches Err((p,GrammarError::Field(e))) &&
             location(p)==observations::origin(log,at) && scanned(syntax,log,at,i,cursor,Err(e)),
         Reply::Encode(at,i,_,path,value) => crate::paths::operand(log,at,i) matches Some((_,sep)) && out is Ok
             && syntax.permits(FieldCall::Spell(path,sep,value)),
@@ -1539,7 +1534,7 @@ spec fn transition<K:Environment+Kernel,
             let released_at = match review { Some((io,_)) => io, None => after.io };
             &&& reply == replay::word_reply(addr,i,word.word,r)
             &&& exists|raw:S::Word<'_>| word.word==#[trigger] S::observed(&raw) && selected(syntax,root,log,addr,i,raw) &&
-                callback::committed(before.editor,after.editor,raw,before.owners,after.owners,unused,|e:E| e,r)
+                callback::committed(before.editor,after.editor,raw,before.owners,after.owners,unused,r)
             &&& editor_returned(&LinuxDescriptors(before.io),&LinuxDescriptors(mid),log.len()+1)
             &&& held(log,&mid) && held(log,&after.io)
             &&& released(unused,(mid,released_at,counts))
@@ -1671,8 +1666,8 @@ proof fn private_prefix<K:Environment+Kernel,
 spec fn failure<K:Environment+Kernel,F,E,I>(steps:Steps<K,F,E,I>,fault:replay::Failure<Cause<E,Os<K>,I>>) -> bool {
     match if steps.len()>0 { halt(steps.last().0) } else { None } {
         Some(observed) => fault == observed,
-        None => fault matches replay::Failure::Io(Cause::Grammar((_,reason))) &&
-            (reason is Depth || reason is InvalidPath || reason is InvalidSpan),
+        None => fault matches replay::Failure::Error(Cause::Grammar((_,reason))) &&
+            (reason is Depth || reason is InvalidPath || reason is InvalidRebase || reason is InvalidSpan),
     }
 }
 
@@ -1682,35 +1677,35 @@ spec fn stopped_at<E,O,S:Classify+Fields>(log:History,root:Words,fault:replay::F
     let gnu = S::gnu();
     let relative = S::relative();
     match fault {
-        replay::Failure::Stopped | replay::Failure::Io(Cause::Callback(_)) =>
+        replay::Failure::Stopped | replay::Failure::Error(Cause::Callback(_)) =>
             log.len() > 0 && (log.last() matches Reply::Word(_,_,word) && word.replacement is None),
-        replay::Failure::Io(Cause::File(e)) =>
+        replay::Failure::Error(Cause::Load(e)) =>
             log.len() > 0 && (log.last() matches Reply::Read(_,path,None) && ((!relative || load::absolute_path(path)) ==> e.path@ == path)),
-        replay::Failure::Io(Cause::Stage(e)) =>
+        replay::Failure::Error(Cause::Stage(e)) =>
             log.len() > 0 && (log.last() matches Reply::FailedStage(at) &&
                 (observations::child_input(log,at) matches Some(input) && input.source == e.path@)),
-        replay::Failure::Io(Cause::Grammar((path,GrammarError::Depth))) =>
+        replay::Failure::Error(Cause::Grammar((path,GrammarError::Depth))) =>
             path matches Some(p) && (gnu ==> observations::pending_include(log,root,p@)) &&
                 (crate::paths::request(log,relative) matches Some((_,target)) && target==p@),
-        replay::Failure::Io(Cause::Grammar((path,reason))) if !gnu => match reason {
-            GrammarError::InvalidGroup => path is None && log.len()>0 && (log.last() matches Reply::Group(at,i,None)
+        replay::Failure::Error(Cause::Grammar((path,reason))) if !gnu => match reason {
+            GrammarError::InvalidGroup => log.len()>0 && (log.last() matches Reply::Group(at,i,None)
+                && location(path)==observations::origin(log,at)
                 && grouped(syntax,root,log.drop_last(),at,i,Err((path,reason)))),
-            GrammarError::Syntax(e) => log.len()>0 && (
-                (log.last() matches Reply::Group(at,i,None) && location(path)==observations::origin(log,at)
-                    && grouped(syntax,root,log.drop_last(),at,i,Err((path,reason)))) ||
-                (log.last() matches Reply::Field(at,i,cursor,Err(_)) && location(path)==observations::origin(log,at)
-                    && scanned(syntax,log.drop_last(),at,i,cursor,Err(e))) ||
-                (replay::replacement(log) matches Some((at,word)) && location(path)==at && !word.contains(0)
-                    && syntax.permits(FieldCall::Check(word,Err(e))))),
+            GrammarError::Group(_) => log.len()>0 && (log.last() matches Reply::Group(at,i,None) &&
+                location(path)==observations::origin(log,at) && grouped(syntax,root,log.drop_last(),at,i,Err((path,reason)))),
+            GrammarError::Field(e) => log.len()>0 && (log.last() matches Reply::Field(at,i,cursor,Err(_)) &&
+                location(path)==observations::origin(log,at) && scanned(syntax,log.drop_last(),at,i,cursor,Err(e))),
+            GrammarError::Replacement(e) => replay::replacement(log) matches Some((at,word)) && location(path)==at &&
+                !word.contains(0) && syntax.permits(FieldCall::Check(word,Err(e))),
             GrammarError::Nul => replay::replacement(log) matches Some((at,word)) && location(path)==at && word.contains(0),
             GrammarError::InvalidSpan => replay::invalid_span(log,location(path)),
-            GrammarError::InvalidPath => (path is None && replay::invalid_stage_path(log))
-                || exists|at:Address| #[trigger] replay::invalid_frame(log,root,at) && observations::origin(log,at)==location(path),
+            GrammarError::InvalidPath => path is None && replay::invalid_stage_path(log),
+            GrammarError::InvalidRebase => exists|at:Address| #[trigger] replay::invalid_frame(log,root,at) && observations::origin(log,at)==location(path),
             GrammarError::Depth => false,
         },
-        replay::Failure::Io(Cause::Grammar((path,reason))) =>
+        replay::Failure::Error(Cause::Grammar((path,reason))) =>
             replay::replacement(log) matches Some((at,raw)) && location(path)==at &&
-                if raw.contains(0) { reason is Nul } else { observations::gnu_include(raw) && reason is Syntax },
+                if raw.contains(0) { reason is Nul } else { observations::gnu_include(raw) && reason is Replacement },
     }
 }
 
@@ -1740,12 +1735,19 @@ impl<D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         Point { editor:self.history.editor(), io:self.storage.0, owners:self.files.0@, left:self.remaining }
     }
 
+    // Only a structural rejection has no operation of its own in the log.
+    spec fn fault(&self) -> Option<replay::Failure<Cause<E,Os<K>,S::Issue>>> {
+        if let Some(reason) = self.rejection@ {
+            Some(replay::Failure::Error(Cause::Grammar(reason)))
+        } else if self.steps@.len()>0 { halt(self.steps@.last().0) } else { None }
+    }
+
     spec fn settled(&self) -> bool {
         let log = self.history@;
         forall|i:int| 0<=i<log.len() ==> {
             let action = (#[trigger] self.steps@[i]).0;
             &&& !pending(action)
-            &&& i+1<log.len() || self.fault@ is None ==> advances(action)
+            &&& i+1<log.len() || self.fault() is None ==> advances(action)
         }
     }
 
@@ -1758,7 +1760,7 @@ impl<D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         assert forall|i:int| 0<=i<log.len() implies {
             let action = (#[trigger] self.steps@[i]).0;
             &&& !pending(action)
-            &&& i+1<log.len() || self.fault@ is None ==> advances(action)
+            &&& i+1<log.len() || self.fault() is None ==> advances(action)
         } by {
             if i+1<log.len() {
                 assert(transition::<K,F,E,S>(&self.syntax,self.history.root(),log.take(i),log[i],
@@ -1867,7 +1869,7 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     closed spec fn delivered(&self,word:S::Word<'_>,after:&Self,r:Result<Option<Vec<u8>>,Self::Error>) -> bool {
         &&& after.steps@ == self.steps@.push((after.steps@.last().0,after.point()))
         &&& after.steps@.last().0 matches Action::Edit(unused,mid,counts,_,None) && {
-            &&& callback::committed(self.history.editor(),after.history.editor(),word,self.files.0@,after.files.0@,unused,|e| Cause::Callback(e),r)
+            &&& callback::committed(self.history.editor(),after.history.editor(),word,self.files.0@,after.files.0@,unused,r)
             &&& editor_returned(&self.storage,&LinuxDescriptors(mid),after.history@.len())
             &&& released(unused,(mid,after.storage.0,counts))
         }
@@ -1878,7 +1880,7 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
                 spelling_vec(child.source)->Some_0,child.args.words(),reply);
         match r {
             Ok(path) => stored(Ok(path)),
-            Err(replay::Failure::Io(Cause::Stage(e))) => stored(Err(e)),
+            Err(replay::Failure::Error(Cause::Stage(e))) => stored(Err(e)),
             _ => false,
         }
     }
@@ -1887,12 +1889,10 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         replay::Progress { history: self.history@, root_words: self.history.root(), bytes_left: self.remaining, owners: self.files.0@,
             pending:self.steps@.len()>0 && pending(self.steps@.last().0),
             storage: self.storage.0, input_origin: if held(self.history@,&self.storage.0)
-                && (self.fault@ is None && self.steps@.len()>0 && !pending(self.steps@.last().0)
-                    ==> advances(self.steps@.last().0))
-                && (self.fault@ is None ==> callback::admitted::<Arc<StageFile<K>>,E,S,F>(self.history.editor()))
+                && (self.fault() is None ==> callback::admitted::<Arc<StageFile<K>>,E,S,F>(self.history.editor()))
                 && model::backed(observations::registrations(self.history@),self.files.0@)
                 && trace::<K,F,E,S>(self.steps@,self.history@,self.origin(),self.point()) { Some(self.origin()) } else { None },
-            fault: self.fault@, fault_at: |log,root,fault| stopped_at(log,root,fault,&self.syntax) && failure(self.steps@,fault) }
+            fault: self.fault(), fault_at: |log,root,fault| stopped_at(log,root,fault,&self.syntax) && failure(self.steps@,fault) }
     }
     closed spec fn file_relative() -> bool { S::relative() }
     closed spec fn gnu() -> bool { S::gnu() }
@@ -1920,10 +1920,9 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             assert(grouped(&self.syntax,self.history.root(),self.history@,frame.at@,index as int,classified));
             assert(history@.drop_last() =~= self.history@);
         }
-        self.fault = Ghost(io_fault(classified,|e| Cause::Grammar(e)));
         let r = match classified {
             Ok(value) => Ok(value),
-            Err(e) => Err(replay::Failure::Io(Cause::Grammar(e))),
+            Err(e) => Err(e.into()),
         };
         let ghost reply = history@.last();
         self.inputs.after_grammar(&mut self.storage,&self.syntax,&self.files,history,Ghost(true));
@@ -1957,17 +1956,6 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         let priors = drop_inputs(&mut self.storage.0,unused,&mut self.files.0);
         self.steps = Ghost(self.steps@.push((Action::Edit(rest,mid.0,priors@,r,None),self.point())));
         let ghost history = self.history@;
-        let ghost raw = r;
-        self.fault = Ghost(match raw {
-            Ok(_) => None,
-            Err(replay::Failure::Io(e)) => Some(replay::Failure::Io(Cause::Callback(e))),
-            Err(replay::Failure::Stopped) => Some(replay::Failure::Stopped),
-        });
-        let r = match r {
-            Ok(replacement) => Ok(replacement),
-            Err(replay::Failure::Io(error)) => Err(replay::Failure::Io(Cause::Callback(error))),
-            Err(replay::Failure::Stopped) => Err(replay::Failure::Stopped),
-        };
         let ghost reply: Reply = replay::word_reply(frame.at@,index as int,S::observed(&word),r);
         proof {
             native_commit::retain(&old(self).storage.0,&mid.0,&self.storage.0);
@@ -1987,7 +1975,7 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
                 }
             }
             assert(callback::committed(old(self).history.editor(),self.history.editor(),word,
-                old(self).files.0@,self.files.0@,rest,|e:E| e,raw));
+                old(self).files.0@,self.files.0@,rest,r));
             self.align(old(self),reply);
         }
         r
@@ -2004,8 +1992,7 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             self.steps = Ghost(self.steps@.update(i,(action,self.point())));
             self.complete_word(old(self),word@,checked);
         }
-        self.fault = Ghost(io_fault(checked,|e| Cause::Grammar(e)));
-        match checked { Ok(()) => Ok(()), Err(e) => Err(replay::Failure::Io(Cause::Grammar(e))) }
+        match checked { Ok(()) => Ok(()), Err(e) => Err(e.into()) }
     }
 
     fn replace(&self,frame:&mut Frame<'a>,index:usize,word:Vec<u8>) {
@@ -2042,19 +2029,18 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             self.align(old(self),reply);
         }
         self.history.record(Ghost(reply));
-        self.fault = Ghost(io_fault(loaded,|e| Cause::File(e)));
         match loaded {
             Ok((source,args)) => {
                 let ghost input = reply->Read_2;
                 Ok(Frame { args:Args::Owned(args), source:Some(source), at, input:Ghost(input), replay:parent.replay })
             },
-            Err(e) => Err(replay::Failure::Io(Cause::File(e))),
+            Err(e) => Err(e.into()),
         }
     }
 
     fn stage(&mut self,child:Frame<'a>,depth:u8) -> (r:Result<Vec<u8>,Self::Error>) {
         let mut ready = Ghost(self.storage.0);
-        let staged = stage_file(&self.syntax,&mut self.storage,&mut self.files,source_bytes(&child.source).unwrap(),child.args.as_slice(),
+        let staged = stage_file(&self.syntax,&mut self.storage,&mut self.files,child.source,child.args.as_slice(),
             &mut self.inputs,Ghost(self.history@),&mut ready);
         proof { native_commit::retain(&old(self).storage.0,&ready@,&self.storage.0); }
         let ghost raw = staged;
@@ -2076,8 +2062,7 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             observations::lookup_prefix(self.history@,self.history@.push(reply),(child.at@,observations::Site::Read));
         }
         self.history.record(Ghost(reply));
-        self.fault = Ghost(io_fault(staged,|e| Cause::Stage(e)));
-        match staged { Ok(path) => Ok(path), Err(e) => Err(replay::Failure::Io(Cause::Stage(e))) }
+        match staged { Ok(path) => Ok(path), Err(e) => Err(e.into()) }
     }
 
     fn next_file(&mut self,frame:&Frame<'a>,group:usize,input:&[u8],separator:Option<u8>,cursor:usize) -> (r:Result<Option<IncludeField>,Self::Error>) {
@@ -2102,8 +2087,7 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             assert(reply.effect() == Some(crate::model::Event::NextField(frame.at@,group as int,cursor as int)));
             assert(observations::effects(self.history@) == observations::effects(old(self).history@) + seq![reply.effect()->Some_0]);
         }
-        self.fault = Ghost(io_fault(field,|e| Cause::Grammar(e)));
-        match field { Ok(f) => Ok(f), Err(e) => Err(replay::Failure::Io(Cause::Grammar(e))) }
+        match field { Ok(f) => Ok(f), Err(e) => Err(e.into()) }
     }
 
     fn encode_file(&mut self,frame:&Frame<'a>,group:usize,start:usize,path:Vec<u8>,separator:Option<u8>) -> (r:Option<Vec<u8>>) {
@@ -2134,8 +2118,8 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
                 assert(replay::invalid_frame(self.history@,self.history.root(),frame.at@));
             }
         }
-        self.fault = Ghost(Some(replay::Failure::Io(Cause::Grammar(source))));
-        replay::Failure::Io(Cause::Grammar(source))
+        self.rejection = Ghost(Some(source));
+        source.into()
     }
 }
 
@@ -2318,7 +2302,7 @@ fn entry<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         &&& native_commit::retains(&storage,&after.storage.0)
         &&& trace::<K,F,E,S>(after.steps@,after.history@,Start {io:storage,left:bytes,editor:edit,syntax,root:word_bytes(args@)},after.point())
         &&& after.settled()
-        &&& after.fault@ matches Some(fault) ==> stopped_at(after.history@,after.history.root(),fault,&syntax) && failure(after.steps@,fault)
+        &&& after.fault() matches Some(fault) ==> stopped_at(after.history@,after.history.root(),fault,&syntax) && failure(after.steps@,fault)
         &&& !route.rewrites() ==> !observations::edited(after.history@) && after.files.0@.len()==0 &&
             !(output matches Ok(ControlFlow::Continue(Some(_)))) &&
             forall|i:int| 0<=i<after.history@.len() ==> !(#[trigger] after.history@[i] is Stage) && !(after.history@[i] is FailedStage)
@@ -2333,7 +2317,7 @@ fn entry<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     let walker = Walker {
         syntax, inputs: input, start:Ghost((storage,bytes,edit)), storage:LinuxDescriptors(storage), steps:Ghost(Seq::empty()),
         files:Owners(Vec::new()), remaining:bytes,
-        history:callback::Calls::new(edit,root_words), fault:Ghost(None),
+        history:callback::Calls::new(edit,root_words), rejection:Ghost(None),
     };
     let replay = matches!(route,callback::Route::Rewrite | callback::Route::RewriteUntil);
     let frame = Frame { args:Args::Borrowed(args),source:None,at:Ghost(Seq::empty()),input:Ghost(None),replay };

@@ -279,13 +279,22 @@ verus! {
     }
 }
 
+/// Why a completed child argument list could not be staged.
+#[derive(Debug)]
+pub enum StageError<E> {
+    /// The syntax refused this zero-based argument index before encoding.
+    Word(usize),
+    /// Creating, writing or retaining the encoded file failed.
+    Store(E),
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires can_stage(words,accepts,encode), old(calls)@.len() == 0,
     ensures match r {
-        None => exists|i:int| 0 <= i < words.len() && accepted_prefix(words,accepts,i)
-            && accepts.ensures((&(#[trigger] words@[i]),), false)
-            && crate::response_position::searched(words.len() as int, Some(i as usize), final(calls)@),
-        Some(bytes) => accepted_prefix(words,accepts,words.len() as int) && encode.ensures((words,),bytes)
+        Err(i) => i < words.len() && accepted_prefix(words,accepts,i as int)
+            && accepts.ensures((&words@[i as int],), false)
+            && crate::response_position::searched(words.len() as int, Some(i), final(calls)@),
+        Ok(bytes) => accepted_prefix(words,accepts,words.len() as int) && encode.ensures((words,),bytes)
             && crate::response_position::searched(words.len() as int, None, final(calls)@),
     },
 ))]
@@ -294,7 +303,7 @@ pub(super) fn accepted_image(
     accepts: impl Fn(&Vec<u8>) -> bool,
     encode: impl FnOnce(&[Vec<u8>]) -> Vec<u8>,
     #[cfg(verus_keep_ghost)] calls: &mut Ghost<Seq<(int, bool)>>,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, usize> {
     let rejects = {
         #[cfg_attr(verus_keep_ghost, verus_spec(no: bool =>
             requires (&accepts).requires((word,)),
@@ -306,11 +315,11 @@ pub(super) fn accepted_image(
     let first = words.iter().position(rejects);
     #[cfg(verus_keep_ghost)]
     let first = crate::response_position::position(words, rejects, calls);
-    if let Some(_i) = first {
-        proof! { assert(accepted_prefix(words,accepts,_i as int)); }
-        return None;
+    if let Some(i) = first {
+        proof! { assert(accepted_prefix(words,accepts,i as int)); }
+        return Err(i);
     }
     let bytes = encode(words);
     proof! { assert(encode.ensures((words,), bytes)); }
-    Some(bytes)
+    Ok(bytes)
 }

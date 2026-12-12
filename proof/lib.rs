@@ -111,6 +111,10 @@ mod quoted_path;
 
 #[cfg(pinned_response)]
 #[verus_verify]
+mod response_diagnostic;
+
+#[cfg(pinned_response)]
+#[verus_verify]
 mod scratch_diagnostic;
 
 #[verus_verify]
@@ -247,6 +251,7 @@ verified_modules! {
     header => "../src/archive/header.rs",
     invoke => "../src/invoke.rs",
     include => "../src/response/include.rs",
+    issue => "../src/response/issue.rs",
     index => "../src/archive/index.rs",
     inheritance => "../src/files/inheritance.rs",
     inputs => "../src/files/inputs.rs",
@@ -442,14 +447,13 @@ verus! {
         }),
     {}
 
-    /// Exercise the contracts together with an arbitrary number of Unix words.
-    fn gnu_round_trip(words: &[Vec<u8>])
-        requires forall|i: int| 0 <= i < words.len() ==> !(#[trigger] words@[i]@.contains(0)),
-    {
+    /// Rendering accepts arbitrary bytes. The GNU decoder rejects them
+    /// exactly when at least one word contains a NUL.
+    fn gnu_round_trip(words: &[Vec<u8>]) {
         let encoded = quoting::double_quoted_lines(words);
         let decoded = quoting::split_gnu(&encoded);
-        assert(decoded matches Some(values) &&
-            values@.map_values(|w: Vec<u8>| w@) == words@.map_values(|w: Vec<u8>| w@));
+        assert(quoting::split_bytes(decoded) == if exists|i:int| 0 <= i < words.len()
+            && #[trigger] words@[i]@.contains(0) { None } else { Some(quoting::word_bytes(words@)) });
     }
 
     /// A client may run the public normalizer again on an already edited buffer.

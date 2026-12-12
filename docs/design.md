@@ -1153,8 +1153,26 @@ even for an empty inline operand. Otherwise the classifier sees the second
 word if present, including a zero-length word. Plain options consume one
 word unchanged. An operand consumes the suffix after the equals sign or
 the next word. A missing required operand names the option, and a
-classifier error passes through unchanged. A file failure exposes the
-stored cause through `Error::source`, independently of the display text.
+classifier error passes through unchanged.
+
+For the four response operations the first terminal observation determines
+the public result. A break is successful. A failure identifies the operation
+even if two hooks returned identical I/O errors at the same path. A load
+distinguishes resolution, reading, decoding and preparation. Resolution
+failure names the requested spelling. Subsequent failures name the path
+used for the read. A decoder or preparation failure leaves the bytes charged.
+A grammar error identifies the rejected group, field, replacement or
+structural check. An editor error retains the original callback error.
+Storage failure and a refusal to encode a word have separate cases.
+[Public error](../src/response/issue.rs) · [Failure law](../proof/response_walker.rs)
+
+The optional filename and original I/O cause are recoverable independently
+of the displayed text. A diagnostic writes the quoted filename first when
+present. If that succeeds, it delegates once to the underlying error or
+prints the structural reason. A failed write can leave a prefix. A failing
+filename write suppresses the delegated call. The wrapped formatter can
+run user code, so its own output and reply belong to this invocation.
+[Diagnostic law](../proof/response_diagnostic.rs)
 
 Inspection-only adapters can reuse the traversal and launch with the original
 arguments. Replay supports working-directory and including-file lookup bases.
@@ -1184,12 +1202,19 @@ a replacement equal to the original bytes.
 
 A changed child is staged. Its final words determine the possible calls.
 The walker asks `Syntax::can_encode` once per occurrence in order. A first
-refusal ends that prefix, reports `InvalidData` at the child's path and
-skips both encoding and storage. Otherwise it calls `Syntax::encode` once
+refusal ends that prefix, reports the zero-based position at the child's
+path and skips both encoding and storage. Otherwise it calls `Syntax::encode` once
 on the whole list, even for zero words. Storage uses that reply. On failure
 the staging call preserves earlier owners and reports the storage cause at
 the same path. The enclosing walk releases pending owners on error. These
 rules govern returning callbacks. The adapter owns their side effects.
+
+For the GNU grammar, successful decoding of any input yields words the
+encoder accepts. Re-encoding and decoding them preserves the argv and the
+pinned C-locale tokens. The second rendering is byte-for-byte equal to the
+first rendering. Quoting and whitespace in the original input may differ.
+For arbitrary words the GNU decoder rejects their rendered image exactly
+when a word contains NUL. [GNU word law](../src/quoting.rs) · [Canonical rendering](../proof/response_walker.rs)
 
 An unchanged relative child is rebased during replay, and other unchanged
 fields retain their original bytes. A failed

@@ -73,9 +73,12 @@ verus! {
 
     proof fn prefixes(input: Seq<u8>)
         ensures words::parse(words::initial(Seq::empty()), input) matches Some(s) ==> agrees(scan(input), s),
+            !input.contains(0) ==> !scan(input).token.contains(0) &&
+                forall|i:int| 0 <= i < scan(input).tokens.len() ==> !(#[trigger] scan(input).tokens[i]).contains(0),
         decreases input.len(),
     {
         if input.len() > 0 {
+            broadcast use vstd::seq_lib::lemma_seq_contains_after_push;
             let before = input.drop_last();
             let b = input.last();
             prefixes(before);
@@ -89,14 +92,13 @@ verus! {
     }
 
     pub(crate) open spec fn decoded(input: Seq<u8>, argv: Seq<Seq<u8>>) -> bool {
-        &&& !input.contains(0)
-        &&& words::parse(words::initial(Seq::empty()), input) matches Some(s)
-            && s.quote is None && !s.escaped && words::finish(s) == argv
+        super::gnu_decode(input) == Some(argv)
     }
 
     pub(crate) proof fn decoded_tokens(input: Seq<u8>, argv: Seq<Seq<u8>>)
         requires decoded(input, argv),
         ensures tokens(input) == argv,
+            forall|i:int| 0 <= i < argv.len() ==> !(#[trigger] argv[i]).contains(0),
     {
         prefixes(input);
     }

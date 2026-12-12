@@ -154,6 +154,18 @@ change a writable file. [Response load and staging](../src/response.rs)
 
 The `Walker` load and stage branches preserve the returned path and words,
 the shared byte debit, and the file context and original cause on failure.
+The [typed error](../src/response/issue.rs) distinguishes the operation
+and the first refused word position. The [reporting proof](../proof/response_diagnostic.rs)
+preserves filename bytes through the Unix path view and the original
+error through the borrowed trait-object view. The I/O projection uses
+the original category when present, `Other` for a depth limit or invalid
+group size, and `InvalidData` for other structural failures. A returning
+`io::Error::new` stores the supplied category and typed payload. Rust
+supplies those view and storage contracts, the standard decimal spelling
+of an index and the formatting primitives. The outer error can lack a raw
+errno even when its stored cause has one. The [path escape proof](../proof/quoted_path.rs)
+covers the optional filename, including malformed UTF-8. A delegated
+formatter supplies its actual bytes and reply.
 For GNU, the exact production decoder runs on the read's observed bytes.
 The successful result uses the tokens of the pinned C-locale lexer model.
 Malformed quoting produces the existing `InvalidData` diagnostic. GNU's

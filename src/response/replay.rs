@@ -8,6 +8,7 @@ use super::{
     render,
 };
 use super::{
+    issue::Cause,
     option::{Group, Kind},
     paths,
 };
@@ -23,25 +24,12 @@ use std::sync::Arc;
 use vstd::prelude::*;
 
 #[derive(Debug)]
-pub(super) enum Failure<E> {
-    Io(E),
+pub enum Failure<E> {
+    Error(E),
     Stopped,
 }
 
-// Only a callback break can stop traversal. An I/O failure keeps its cause.
-verus! {
-    impl<E> vstd::std_specs::convert::FromSpecImpl<E> for Failure<E> {
-        open spec fn obeys_from_spec() -> bool { true }
-        closed spec fn from_spec(error: E) -> Self { Self::Io(error) }
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<E> From<E> for Failure<E> {
-    fn from(error: E) -> Self {
-        Self::Io(error)
-    }
-}
+pub(super) type Halt<C, L, I, W> = Failure<Cause<C, L, I, W>>;
 
 pub(super) enum Rejection<'a, F> {
     Depth(&'a [u8]),
@@ -53,14 +41,14 @@ pub(super) enum Rejection<'a, F> {
 verus! {
     // A replacement transfers the entire proposal. Every other reply
     // leaves it in this invocation's scope for immediate destruction.
-    pub(super) open spec fn commit<T,R,E,A>(
+    pub(super) open spec fn commit<T,R,E,O,I,W>(
         prior:Seq<T>, offered:Seq<T>, kept:Seq<T>, unused:Seq<T>,
-        decision:Result<ControlFlow<(),Option<R>>,E>, lift:spec_fn(E)->A, r:Result<Option<R>,Failure<A>>,
+        decision:Result<ControlFlow<(),Option<R>>,E>, r:Result<Option<R>,Halt<E,O,I,W>>,
     ) -> bool {
         &&& r == match decision {
             Ok(ControlFlow::Continue(word)) => Ok(word),
             Ok(ControlFlow::Break(())) => Err(Failure::Stopped),
-            Err(e) => Err(Failure::Io(lift(e))),
+            Err(e) => Err(Failure::Error(Cause::Callback(e))),
         }
         &&& if r matches Ok(Some(_)) { kept == prior + offered && unused.len()==0 }
             else { kept == prior && unused == offered }
@@ -68,21 +56,22 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures commit(old(retained).0@,old(staged).0@,final(retained).0@,final(staged).0@,decision,|e|e,r),
+    ensures commit(old(retained).0@,old(staged).0@,final(retained).0@,final(staged).0@,decision,r),
 ))]
-pub(super) fn apply<T, R, E>(
+pub(super) fn apply<T, R, E, O, I, W>(
     retained: &mut Owners<T>,
     staged: &mut Owners<T>,
     decision: Result<ControlFlow<(), Option<R>>, E>,
-) -> Result<Option<R>, Failure<E>> {
-    match decision? {
-        ControlFlow::Continue(replacement) => {
+) -> Result<Option<R>, Halt<E, O, I, W>> {
+    match decision {
+        Err(error) => Err(Failure::Error(Cause::Callback(error))),
+        Ok(ControlFlow::Continue(replacement)) => {
             if replacement.is_some() {
                 retained.0.append(&mut staged.0);
             }
             Ok(replacement)
         }
-        ControlFlow::Break(()) => Err(Failure::Stopped),
+        Ok(ControlFlow::Break(())) => Err(Failure::Stopped),
     }
 }
 
@@ -502,7 +491,7 @@ verus! {
         &&& (progress.fault is None ==> argv.lawful && argv.next == I::argv(root).len()
             && (argv.changed == obs::edited(progress.history.skip(before.progress().history.len() as int))))
         &&& match progress.fault {
-            Some(Failure::Io(e)) => output == Err(e),
+            Some(Failure::Error(e)) => output == Err(e),
             Some(Failure::Stopped) => output == Ok(ControlFlow::Break(())),
             None if argv.changed => output matches Ok(ControlFlow::Continue(Some((args,files))))
                 && crate::quoting::word_bytes(args@) == argv.words && !argv.missed
@@ -553,7 +542,7 @@ pub(super) fn session<F, E, I: Session<F, E>>(
         }
         Ok(false) => Ok(ControlFlow::Continue(None)),
         Err(Failure::Stopped) => Ok(ControlFlow::Break(())),
-        Err(Failure::Io(error)) => Err(error),
+        Err(Failure::Error(error)) => Err(error),
     };
     io.discard(
         #[cfg(verus_keep_ghost)]

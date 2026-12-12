@@ -48,6 +48,14 @@ verus! {
         }
     }
 
+    pub open spec fn split_bytes(result: Option<Vec<Vec<u8>>>) -> Option<Seq<Seq<u8>>> {
+        match result { Some(ws) => Some(word_bytes(ws@)), None => None }
+    }
+
+    pub open spec fn gnu_decode(bytes: Seq<u8>) -> Option<Seq<Seq<u8>>> {
+        if bytes.contains(0) { None } else { words::finished(parse(initial(Seq::empty()),bytes)) }
+    }
+
     pub open spec fn gnu_represents(bytes: Seq<u8>, argv: Seq<Seq<u8>>) -> bool {
         !bytes.contains(0) && parse(initial(Seq::empty()), bytes) == Some(initial(argv))
     }
@@ -55,8 +63,7 @@ verus! {
 
 #[cfg(any(feature = "wrapper", verus_keep_ghost))]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures split_size(input@,result), if input@.contains(0) { result is None }
-        else { words::finished(parse(initial(Seq::empty()),input@),result) },
+    ensures split_size(input@,result), split_bytes(result) == gnu_decode(input@),
 ))]
 pub(crate) fn split_gnu(input: &[u8]) -> Option<Vec<Vec<u8>>> {
     if input.contains(&0) {

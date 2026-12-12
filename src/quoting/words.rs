@@ -85,11 +85,10 @@ verus! {
         }
     }
 
-    pub open spec fn finished(parsed:Option<State>, result:Option<Vec<Vec<u8>>>) -> bool {
+    pub open spec fn finished(parsed:Option<State>) -> Option<Seq<Seq<u8>>> {
         match parsed {
-            Some(s) if !s.escaped && s.quote is None =>
-                result matches Some(ws) && super::word_bytes(ws@) == finish(s),
-            _ => result is None,
+            Some(s) if !s.escaped && s.quote is None => Some(finish(s)),
+            _ => None,
         }
     }
 
@@ -103,7 +102,7 @@ verus! {
             decisions.len() > 0 && fold(initial(Seq::empty()),bytes.take(decisions.len() - 1),
                 separators,quotes,Some(decisions.drop_last())).0 is Some
         }
-        &&& finished(state,result)
+        &&& finished(state) == super::split_bytes(result)
     }
 
     pub open spec fn parse(s: State, bytes: Seq<u8>) -> Option<State>
@@ -157,7 +156,7 @@ verus! {
         #[trigger] observation(input@,separators@,quotes@,d,calls,result)
         && (forall|logged:spec_fn(Seq<Call>,S)->bool| #[trigger] records(decide,*old(state),logged)
             ==> logged(calls,*final(state))),
-        gnu_policy(decide,separators@,quotes@) ==> finished(parse(initial(Seq::empty()),input@),result),
+        gnu_policy(decide,separators@,quotes@) ==> finished(parse(initial(Seq::empty()),input@)) == super::split_bytes(result),
 ))]
 pub(super) fn split<S, D: Fn(&mut S, Option<u8>, u8) -> Escape>(
     input: &[u8],

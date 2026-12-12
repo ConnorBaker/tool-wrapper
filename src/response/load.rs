@@ -11,13 +11,30 @@ use {
 };
 
 pub(super) type Words = Vec<Vec<u8>>;
-/// An unsuccessful load identifies the supplied or resolved path and its cause.
-pub(super) struct FileError<E> {
+
+/// The path used by a response-file operation and the cause of its failure.
+#[derive(Debug)]
+pub struct FileError<E> {
+    /// Original path bytes, or the resolved bytes if resolution succeeded.
     pub path: Vec<u8>,
+    /// The error returned by this operation.
     pub source: E,
 }
 
-pub(super) type Loaded<E> = Result<(Vec<u8>, Words), FileError<E>>;
+/// A failed load retains the operation that returned the error.
+#[derive(Debug)]
+pub enum LoadError<E> {
+    /// Resolving the supplied spelling failed before opening the file.
+    Resolve(E),
+    /// Checking, opening, or reading failed before any byte charge.
+    Read(E),
+    /// Decoding failed after charging the completed read.
+    Decode(E),
+    /// Preparing the decoded words failed after charging the read.
+    Prepare(E),
+}
+
+pub(super) type Loaded<E> = Result<(Vec<u8>, Words), FileError<LoadError<E>>>;
 
 verus! {
     pub(super) type Argv = Seq<Seq<u8>>;
@@ -29,7 +46,7 @@ verus! {
         Prepare(Seq<u8>, Argv, Argv, Result<(),E>),
     }
 
-    pub(super) type Report<E> = Result<(Seq<u8>,Argv),(Seq<u8>,E)>;
+    pub(super) type Report<E> = Result<(Seq<u8>,Argv),(Seq<u8>,LoadError<E>)>;
 
     pub(super) open spec fn projected<E>(r: Loaded<E>) -> Report<E> {
         match r { Ok((path,words)) => Ok((path@,argv(words@))), Err(error) => Err((error.path@,error.source)) }
@@ -71,21 +88,23 @@ proof_trait! {
 }
 
 verus! {
-    pub(super) type LoadTrace<E> = Trace<Event<E>,(Seq<u8>,E),(Seq<u8>,Argv)>;
+    pub(super) type LoadTrace<E> = Trace<Event<E>,(Seq<u8>,LoadError<E>),(Seq<u8>,Argv)>;
 
     pub(super) open spec fn parsed<I: RegularFiles>(path: Seq<u8>,
         reads: Seq<read_budget::FileEvent<I::Metadata,I::Error>>, t: LoadTrace<I::Error>, before: usize, after: usize) -> bool {
         if t.events.len() == 0 {
-            t.result matches Err((source,e)) && source == path && read_budget::read_result::<I>(reads,path,before,after,Err(e))
+            t.result matches Err((source,LoadError::Read(e))) && source == path
+                && read_budget::read_result::<I>(reads,path,before,after,Err(e))
         } else {
             event(t) matches Event::Decode(input, decision) &&
                 read_budget::read_result::<I>(reads,path,before,after,Ok(input)) &&
                 consume(t, |t| match decision {
-                    Err(e) => end(t,Err((path,e))),
+                    Err(e) => end(t,Err((path,LoadError::Decode(e)))),
                     Ok(words) => event(t) matches Event::Prepare(source,original,prepared,outcome) &&
                         source == path && original == words && prepared.len() == original.len() &&
                         consume(t, |t| match outcome {
-                            Err(e) => end(t,Err((path,e))), Ok(()) => end(t,Ok((source,prepared))),
+                            Err(e) => end(t,Err((path,LoadError::Prepare(e)))),
+                            Ok(()) => end(t,Ok((source,prepared))),
                         }),
                 })
         }
@@ -97,7 +116,7 @@ verus! {
         let t = start(log,result);
         if relative && !absolute_path(spelling) {
             event(t) matches Event::Absolute(s,r,_) && s == spelling && consume(t, |t| match r {
-                Err(e) => reads.len() == 0 && before == after && end(t,Err((spelling,e))),
+                Err(e) => reads.len() == 0 && before == after && end(t,Err((spelling,LoadError::Resolve(e)))),
                 Ok(path) => absolute_path(path) && parsed::<I>(path,reads,t,before,after),
             })
         } else { parsed::<I>(spelling,reads,t,before,after) }
@@ -156,12 +175,7 @@ pub(super) fn run<I: RegularFiles, G: Grammar<Error = I::Error>>(
     let path = if relative && spelling.first() != Some(&b'/') {
         match grammar.absolute(spelling) {
             Ok(path) => path,
-            Err(e) => {
-                return Err(FileError {
-                    path: path_bytes(spelling),
-                    source: e,
-                });
-            }
+            Err(e) => return Err(at(path_bytes(spelling), LoadError::Resolve(e))),
         }
     } else {
         path_bytes(spelling)
@@ -169,20 +183,25 @@ pub(super) fn run<I: RegularFiles, G: Grammar<Error = I::Error>>(
     // regular closes the file before decode. The input buffer drops before prepare.
     let decoded = match read_budget::regular(files, &path, remaining) {
         Ok(bytes) => grammar.decode(&bytes),
-        Err(e) => Err(e),
+        Err(e) => return Err(at(path, LoadError::Read(e))),
     };
     let mut words = match decoded {
         Ok(words) => words,
-        Err(e) => return Err(FileError { path, source: e }),
+        Err(e) => return Err(at(path, LoadError::Decode(e))),
     };
     if let Err(e) = grammar.prepare(&path, &mut words) {
-        return Err(FileError { path, source: e });
+        return Err(at(path, LoadError::Prepare(e)));
     }
     Ok((path, words))
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r.path == path, r.source == source,))]
+pub(super) fn at<E>(path: Vec<u8>, source: E) -> FileError<E> {
+    FileError { path, source }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(path => ensures path@ == spelling@,))]
-fn path_bytes(spelling: &[u8]) -> Vec<u8> {
+pub(super) fn path_bytes(spelling: &[u8]) -> Vec<u8> {
     let mut path = Vec::new();
     path.extend_from_slice(spelling);
     proof! { assert(path@ =~= spelling@); }

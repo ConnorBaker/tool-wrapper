@@ -5,10 +5,7 @@ runCommand "native-response-walker-branches" { } ''
   awk '/^struct Walker</,/^}/' "$local" > walker
   awk '/^    fn load\(/,/^    }/' "$local" > load
   awk '/^    fn stage\(/,/^    }/' "$local" > stage
-  awk '/^impl From<FileError> for io::Error \{/,/^}/' "$local" > load_error
-  awk '/^impl std::error::Error for FileError \{/,/^}/' "$local" > file_cause
   awk '/^fn missing\(/,/^}/' ${../src/response/option.rs} > missing
-  awk '/^fn file_error\(/,/^}/' "$local" > context
   awk '/^fn walk<S: Syntax>/,/^}/' "$local" > walk
   awk '/^pub fn visit_until<S: Syntax>/,/^}/' "$local" > visit
   awk '/^pub fn rewrite_until<S: Syntax>/,/^}/' "$local" > rewrite
@@ -44,18 +41,23 @@ runCommand "native-response-walker-branches" { } ''
   sed -n '1,/^impl.*replay::Traversal/p' "$local" | awk '/^    fn next_file\(/,/^    }/' > field_default
   awk '/^    fn validate_replacement\(/,/^    }/' ${../src/response/gnu.rs} > validate_gnu
   awk '/^    fn encode_file\(&self/,/^    }/' "$local" > encode_field_default
+  {
+    grep '^pub type Error = ' "$local"
+    awk '/^    impl (Error|std::error::Error for Error) [{]$/,/^    }$/' ${../src/response/issue.rs}
+  } > response_error
+  awk '/^    impl fmt::Display for Error [{]$/,/^    }$/' ${../src/response/issue.rs} > response_display
   sha256sum --check --strict <<'HASHES'
-  dd9d488b0ce05a8033af1877b292b162005849f56a5bb1e2937d2bb5a5e1519a  rewrite_all
-  2be841649a5a9ec041983955b2ec8f3dc0a60f0e249d7435650911417c8f1b03  visit_all
+  030eba7474f1e3ae172f074417b375c7cad32df61b5575a950ead27083fa9b40  response_display
+  84d085166a33f59d941b6bd615e5655dfa430dc85f5d7a08e0db58f7de6dba70  response_error
+  383446cccaad6f3192dfd0a8b266d36c614e60269eb793564d02375626d7a83e  rewrite_all
+  6d1c59266a0a51f9e3c317c51012f99fbefc53de38febacff28d5bc16de6274c  visit_all
   3f3cac682765b43ba9ef32db4f196fb495e9fb2afce12abbe358103b2113487b  walker
-  fc77d5b30a14022f0869fa82751a7d88fcd57af46a3fa77cfc6d1e95baf887a6  load
-  0a744c288ad8d8d8be5c906565417a1f899eeb60b3fb3eadac335a7ec3a9c2f3  stage
-  2f56fc6931124dc8ff79237588e8991f53f5abc61e9436ed9532bce9e1302474  load_error
+  de6a1ce122b05b4517960a45669cabdc8ba6e9f7da158391aa63b0e03281add8  load
+  12e2ba5725b6e90f844058bdda58afeed28b53fc4b59a2f17291cb99b25a17fc  stage
   5e4640c9ad024ff720728aff0253248105625374eb537266845c8b205d7b371f  missing
-  1c95c900f1e013b2f77cf10d9647d42742dccb7f493dc230abda44adcd4d4b1d  context
-  5fb1fc12643a4fc3af7fa04cda2d5621b6548db853d5ee966b84d10bfcf21005  walk
-  4e764d85761495916424c7a5b89a9d6b14a4d2ed7b1361475d2cc9e72172cb6b  visit
-  6dbf0613f35379614c29360afa735d9e005e5a3e31e45f375af6f862450e494e  rewrite
+  99feba601520233b838abf133214a2cab2d1603bfcc30536f6005f352342be01  walk
+  1627350defeb1cd169c327b0ee815ecb1a4d2ff7da6c6d841c9188504579dac1  visit
+  2b53242eb320ce42a98e69dee3630efa4aa884a7b8ccc60eeed62bab851dfb8e  rewrite
   013df4b2deb1ce5ebeb6ab9e09fdb535ab06b001232db45e1e75032b78a93c66  prepared
   7b8f4db9c6d8fed56ed38c10c06c539f5b1e8db7fcc4965de1c215015e2d754a  decode_gnu
   bba0efe1d099e57e75620bd5cd2e19a80e4c2ef6efe4aa31d0a57c5e7d3a8d13  invalid_gnu
@@ -67,13 +69,13 @@ runCommand "native-response-walker-branches" { } ''
   c40ddf18be42f7b7ef6ecebbf23d7bf8419b4665195a8a2337c359f3399af594  encode_gnu
   4fe72cbb3ca0b0b918447249bd9d1380ee7721b5e789eb6d203aeee8c5c6d3c0  name_gnu
   5c576d7a2c7e7cf62993b114633cbafa46b45c0268ac062446dd113883f86a65  accepts_default
-  49c1b4043bc5ffe8cc9540abce2be453c4c643f8abf05847b5155204a35d7ff4  group
-  87fe9374d548fa4ccf5cd9d9c058f16a6e075024b4e66f806604db9745151cbb  validate
-  af14897d3c98ac3078c885ca6be27379cfdc79d4335374ac41b668140d01b90a  frame_error
-  110a2dd1d34cff28074e78f3d36f627280b8a9202f3387d33f8134c56f2fc521  apply
-  365569f35c13f964e64b1d8e16db1ff553026e542f749d4e8b9c16f429ff79c3  next_file
+  73e7b716f664bfa293f3b3513151b0af9c892d2e234bd8c98ba070346af6c631  group
+  a617c2e8b4b4326a4b2ab5d3617b5a5f7719ee1c2622c1d3536c56fc6caee469  validate
+  1ebe1507c9f40a632406162ba27c1ca95999b3447f1d0dec3b084ec4f35309f7  frame_error
+  daa6a24c0771bc54d42aefbf3b3c91eec4accd2e6f3c08a94ad92fd0546116e9  apply
+  ad3b0f8d522e3d45799b1cbee4636ec71a9b9409dc4e71c61aa4a3f5a0a2f519  next_file
   b6cdf59ec79fccb778ba11466e3339258946e10543c7248fa690103209df2392  encode_file
-  34ccbbee389a47701293556c3b26ca497d4ae313ead81f0ad5730fb0ff85a27b  reject
+  39cdbf203f221c985aff37077599257ae7acc7d0b87740833086e4d6243145e1  reject
   ebbfa375c19a9bd60b50a675c31ba1f141a9662cc94d2e196fa12ef8e8d2767c  base
   cfe17e17ecad58fbab6280de145d15a71c6378dd1c1db2c64d6762f402f5ace3  replaying
   8db1d6a5853b8c43757624d0be8391bcabca83bc0d51e660cfe1917792a6fce6  replace
@@ -87,6 +89,19 @@ runCommand "native-response-walker-branches" { } ''
   a2ca7e28f89e3b7cd74f0e48cfc04939aa1293b0db2471278db9365a2be0accf  encode_field_default
   HASHES
   mkdir -p "$out"
+  # The two write! calls use default formatting. Keep the literal bytes,
+  # checked path formatter, integer operand and delegated error intact.
+  sed '1,2d;$d' response_display | sed \
+    -e '1i\{' \
+    -e 's/write!(f, "\(.*\){}\(.*\)", quoted_path(path))/header(f, codec, b"\1", path, b"\2")/' \
+    -e 's/write!(f, "\(.*\){i}")/{ f.bytes(b"\1")?; f.index(*i) }/' \
+    -e 's/f.write_str("/f.bytes(b"/' -e 's/e\.fmt(f)/f.error(e, call)/g' > "$out/issue-fmt.rs"
+  # Unix path views and the Error reference upcast keep the borrowed value.
+  for method in path source kind into_io_error; do
+    sed -nE "/^        (pub )?fn $method[(]/,/^        }$/p" response_error |
+      sed -e '1c\{' -e 's/|bytes| Path::new(OsStr::from_bytes(bytes))/borrowed/' -e 's/|e| e as _/borrowed/' \
+          -e 's/io::ErrorKind::/Category::/g' -e 's/io::Error::/E::/g' > "$out/issue-$method.rs"
+  done
   {
     echo '{'
     sed -n '6,11p' group | sed \
@@ -94,26 +109,18 @@ runCommand "native-response-walker-branches" { } ''
       -e 's/self\n            .syntax\n            .next_in/scanner.next/' \
       -e 's/\&frame.args\[index\.\.\]/tail/g' -e 's/frame.args.len()/words.len()/g' \
       -e 's/frame.source.as_deref()/source/' \
-      -e 's/|e| frame.context(e)/with_context/' \
-      -e 's/|| io::Error::other("invalid response-file argument group").into()/invalid_group/'
+      -e 's/|e| frame.context(GrammarError::Group(e))/with_context/' \
+      -e 's/|| frame.context(GrammarError::InvalidGroup).into()/invalid_group/'
     echo '}'
   } > "$out/group.rs"
   {
     echo '{'
-    sed -n '2p' validate
-    echo '        return Err(contextual(source,GrammarError::Nul));'
-    sed -n '9,12p' validate | sed -e '/self.syntax/d' \
-      -e 's/\.validate_replacement(word)/validator.check(word)/' -e 's/|e| frame.context(e).into()/with_context/'
+    sed -n '2,7p' validate | sed -e '/self.syntax/d' \
+      -e 's/\.validate_replacement(word)/validator.check(word)/' \
+      -e 's/|e| frame.context(GrammarError::Replacement(e)).into()/with_context/' \
+      -e 's/frame.context(GrammarError::Nul).into()/contextual(source,GrammarError::Nul)/'
     echo '}'
   } > "$out/validate.rs"
-  {
-    echo '{'
-    sed -n '2,5p' frame_error | sed \
-      -e 's/match \&self.source/match source/' \
-      -e 's/file_error(path, error)/(Some(copy(path)),error)/' \
-      -e 's/None => error/None => (None,error)/'
-    echo '}'
-  } > "$out/frame_error.rs"
   # Each word calls exactly this editor on a fresh scope. The native
   # adapter observes its return before projecting drop(staged).
   test "$(sed -n '/^impl.*replay::\(Traversal\|Session\)/,/^}/p' "$local" | grep -w edit)" = "$(sed -n '8p' apply)"
@@ -131,7 +138,7 @@ runCommand "native-response-walker-branches" { } ''
     echo '{'
     sed -n '9,11p' next_file | sed -e '/self.syntax/d' \
       -e 's/\.next_file(input, separator, cursor)/scanner.next(input, separator, cursor)/' \
-      -e 's/|e| frame.context(e).into()/with_context/'
+      -e 's/|e| frame.context(GrammarError::Field(e)).into()/with_context/'
     echo '}'
   } > "$out/next_file.rs"
   sed -n '9p' encode_file | sed 's/self.syntax.encode_file/encoder.encode/' > "$out/encode_file.rs"
@@ -144,11 +151,8 @@ runCommand "native-response-walker-branches" { } ''
   } > "$out/base.rs"
   {
     echo '{'
-    sed -n '2p;7,8p;12,13p' reject | sed \
-      -e 's/=> unrepresentable_include()/=> contextual(None,GrammarError::InvalidPath)/' \
-      -e 's/=> frame.context(io::Error::new(/=> contextual(*frame,GrammarError::InvalidSpan),/' \
-      -e 's/=> frame.context(unrepresentable_include())/=> contextual(*frame,GrammarError::InvalidPath)/' \
-      -e '/match reason {/a\        replay::Rejection::Depth(path) => contextual(Some(path),GrammarError::Depth),'
+    sed -n '2,7p' reject | sed -e 's/issue::contextual/contextual/' \
+      -e 's/frame.context(/contextual(*frame, /'
     echo '}'
   } > "$out/reject.rs"
   test "$(sed -n '2p' len)" = '        frame.args.len()'
@@ -210,12 +214,8 @@ runCommand "native-response-walker-branches" { } ''
   # These conversions place the same owned byte vector inside OsString and PathBuf.
   test "$(sed -n '29p' "$std/os/unix/ffi/os_str.rs")" = '        FromInner::from_inner(Buf { inner: vec })'
   test "$(sed -n '2000p' "$std/path.rs")" = '        PathBuf { inner: s }'
-  test "$(sed -n '17p' load)" = '            args: Cow::Owned(words),'
-  test "$(sed -n '18p' load)" = '            source: Some(OsString::from_vec(path).into()),'
-  test "$(sed -n '3p' load_error)" = '        Self::new(error.source.kind(), error)'
-  # Project the entire source body before coercing the concrete cause to dyn Error.
-  test "$(sed -n '2p' file_cause)" = "    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {"
-  sed '1d;$d;2c\{' file_cause > "$out/file_cause.rs"
+  test "$(sed -n '16p' load)" = '            args: Cow::Owned(words),'
+  test "$(sed -n '17p' load)" = '            source: Some(OsString::from_vec(path).into()),'
   test "$(sed -n '2p' prepared)" = '        Self { args, inputs }'
   {
     echo '{'
@@ -248,29 +248,20 @@ runCommand "native-response-walker-branches" { } ''
   sed -n '2s/Ok(absolute(OsStr::from_bytes(spelling))?/absolute(io,spelling,at_arg)/p' absolute_dispatch > "$out/absolute_dispatch.rs"
   {
     echo '{'
-    sed -n '8,15p' load | sed \
+    sed -n '8,14p' load | sed \
       -e 's/\&mut RegularInput/files/' -e 's/\&mut LoadGrammar(\&self.syntax)/grammar/' \
-      -e 's/S::FILE_RELATIVE/relative/' -e 's/\&mut self.limits.bytes/remaining/' \
-      -e 's/\.map_err(io::Error::from)//'
+      -e 's/S::FILE_RELATIVE/relative/' -e 's/\&mut self.limits.bytes/remaining/'
     echo 'Ok((path, words))'
     echo '}'
   } > "$out/load.rs"
   {
     echo 'verus_exec_expr!({'
-    sed -n '2,9p' stage | sed \
+    sed -n '2,10p' stage | sed \
+      -e 's/frame.source.expect("only a loaded child is staged")/child.unwrap()/' \
       -e 's/self.files//' -e 's/\.stage_encoded(/stage_encoded(storage, files, inputs, syntax, prior, ready,/' \
       -e 's/S::STAGED_NAME/name/' -e 's/\&frame.args/words/' \
       -e 's/|word| self.syntax.can_encode(word)/accepts/' -e 's/|words| self.syntax.encode(words)/encode/' \
-      -e 's/|e| frame.context(e)/|e: WriteError| -> (r: FileError<Option<WriteError>>) ensures r.path@ == path@, r.source == Some(e), { context(path,Some(e)) }/'
-    sed -n '10p;17p' stage | sed \
-      -e 's/|| {/|| -> (r: FileError<Option<WriteError>>) ensures r.path@ == path@, r.source is None, {/' \
-      -e '1a\        context(path,None)'
+      -e 's/|e| load::at(path.into_os_string().into_vec(), e).into()/|e:StageError<WriteError>| -> (r:FileError<StageError<WriteError>>) ensures r.path==path, r.source==e, { load::at(path,e) }/'
     echo '})'
   } > "$out/stage.rs"
-
-  {
-    echo '{'
-    sed -n '2,5p' context | sed 's/path.as_os_str().as_bytes().to_vec()/copy(path)/'
-    echo '}'
-  } > "$out/context.rs"
 ''

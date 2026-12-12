@@ -145,7 +145,7 @@ fn staging_during_visit<A, E>(
     _: &[Vec<u8>],
     _: A,
     _: E,
-) -> io::Result<Option<Vec<u8>>> {
+) -> Result<Vec<u8>, crate::staged::StageError<io::Error>> {
     unreachable!("inspection cannot stage a response file")
 }
 

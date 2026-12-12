@@ -19,8 +19,8 @@ runCommand "native-response-stage-branches" { } ''
   sha256sum --check --strict <<'HASHES'
   6fa0fa9a2cf3ee23205d576079094aea9466d27aaeac66d77d3f121e42d77f4c  dup
   423c0d14cc2b9d140618ab5ed4d24e7db9683be6442ca52821c35abe7ae4d9a6  storage
-  681bff5cfc51ef568c82f6bffe624ede80d286f7137e88323d5b1ee9a48c7b42  entry
-  8925ea4ce361592d6580c7a3fcf1687d3d48d6d9c277d8ac30e77df6f3cd5470  acceptance
+  465f5097d601742e0c89b8035e885c4ceff8eec775b4b29fab2c8f04dc2e06c2  entry
+  c01440ad7bab4b57c3d0ae35c0a0eb1e027693ed737b17dbd5aba57b220fa89b  acceptance
   36247be208eccfaa0b34b5983aa1026d5c8f467a845004acc5a841dd0f678d63  anonymous_file
   759778661cb3a07e6b88fc77f2427e016c25bbb2730f7b0cfd33bd6c13bb2a97  reserve
   2f0661054445b0f92add21119fba76f3c38a7c6e08e840c1435c204e21cf0326  stage_rewrite
@@ -47,7 +47,8 @@ runCommand "native-response-stage-branches" { } ''
     sed -n '8s/words, accepts, encode)/words, accepts, encode, \&mut calls)/p' entry
     echo 'inputs.after_image(storage,syntax,files,prior,Ghost(calls@.len()),&image);'
     echo '*ready = Ghost(storage.0);'
-    sed -n '9,12p' entry | sed 's/self.stage(/crate::public_files::stage(files,storage,/'
+    sed -n '9,12p' entry | sed -e 's/self.stage(/crate::public_files::stage(files,storage,/' \
+      -e 's/map_err(staged::StageError::Store)/map_err(|e: WriteError| -> (r: StageError<WriteError>) ensures r == StageError::Store(e), { staged::StageError::Store(e) })/'
     echo '})'
   } > "$out/entry.rs"
 

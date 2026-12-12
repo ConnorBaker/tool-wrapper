@@ -10,6 +10,7 @@ mod bounds;
 mod chronology;
 mod gnu;
 mod include;
+mod issue;
 mod load;
 #[cfg(verus_keep_ghost)]
 mod model;
@@ -23,11 +24,14 @@ mod replay;
 #[cfg(kani)]
 #[path = "../proof/response_loader.rs"]
 mod response_loader;
+pub use crate::staged::StageError;
 pub use bounds::IncludeField;
 pub use gnu::Gnu;
+pub use issue::GrammarError;
+pub use load::{FileError, LoadError};
 pub use option::{Group, Kind, OptionArg, OptionKind, option_group};
 
-use crate::files::{InputFiles, RegularInput, quoted_path};
+use crate::files::{InputFiles, RegularInput};
 use crate::process::{Argument, Arguments, PreparedArgs};
 use std::borrow::Cow;
 use std::ffi::{CStr, OsStr, OsString};
@@ -181,7 +185,7 @@ pub fn visit<S: Syntax>(
     syntax: S,
     limits: Limits,
     mut visit: impl FnMut(S::Word<'_>),
-) -> io::Result<()> {
+) -> Result<(), Error> {
     visit_until(args, syntax, limits, move |word| {
         crate::invoke::one(&mut visit, word);
         ControlFlow::Continue(())
@@ -201,7 +205,7 @@ pub fn visit_until<S: Syntax>(
     syntax: S,
     limits: Limits,
     mut visit: impl FnMut(S::Word<'_>) -> ControlFlow<()>,
-) -> io::Result<ControlFlow<()>> {
+) -> Result<ControlFlow<()>, Error> {
     replay::visited(walk(args, syntax, limits, false, move |word, _| {
         Ok(crate::invoke::one(&mut visit, word).map_continue(|()| None))
     }))
@@ -223,7 +227,7 @@ pub fn rewrite<S: Syntax>(
     syntax: S,
     limits: Limits,
     mut edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<Option<Argument>>,
-) -> io::Result<Option<PreparedArgs>> {
+) -> Result<Option<PreparedArgs>, Error> {
     rewrite_until(args, syntax, limits, move |word, files| {
         crate::invoke::two(&mut edit, word, files).map(ControlFlow::Continue)
     })
@@ -242,7 +246,7 @@ pub fn rewrite_until<S: Syntax>(
     syntax: S,
     limits: Limits,
     edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
-) -> io::Result<Option<PreparedArgs>> {
+) -> Result<Option<PreparedArgs>, Error> {
     replay::rewritten(walk(args, syntax, limits, true, edit))
 }
 
@@ -252,7 +256,7 @@ fn walk<S: Syntax>(
     limits: Limits,
     replay: bool,
     edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
-) -> io::Result<ControlFlow<(), Option<PreparedArgs>>> {
+) -> Result<ControlFlow<(), Option<PreparedArgs>>, Error> {
     let depth = limits.depth;
     let walker = Walker {
         syntax,
@@ -269,7 +273,12 @@ fn walk<S: Syntax>(
     Ok(output.map_continue(|change| change.map(|(args, files)| PreparedArgs::new(args, files))))
 }
 
-type Error = replay::Failure<io::Error>;
+/// The operation and cause of a failed visit or rewrite.
+///
+/// The same path and OS error can originate from different operations.
+/// Match this value before projecting it to a consumer's diagnostic.
+pub type Error = issue::Cause<io::Error, io::Error, io::Error, io::Error>;
+type Halt = replay::Failure<Error>;
 
 struct Walker<S, F> {
     syntax: S,
@@ -285,11 +294,12 @@ struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    fn context(&self, error: io::Error) -> io::Error {
-        match &self.source {
-            Some(path) => file_error(path, error),
-            None => error,
-        }
+    fn context(&self, error: GrammarError<io::Error>) -> issue::Contextual<io::Error> {
+        let source = self
+            .source
+            .as_deref()
+            .map(|path| path.as_os_str().as_bytes());
+        issue::contextual(source, error)
     }
 }
 
@@ -298,7 +308,7 @@ where
     S: Syntax,
     F: FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
 {
-    type Error = Error;
+    type Error = Halt;
     type File = std::fs::File;
     type Word<'w> = S::Word<'w>;
 
@@ -310,13 +320,13 @@ where
         &mut self,
         frame: &'w Frame<'a>,
         index: usize,
-    ) -> Result<(usize, Group<'w, S::Word<'w>>), Error> {
+    ) -> Result<(usize, Group<'w, S::Word<'w>>), Halt> {
         let group = self
             .syntax
             .next_in(&frame.args[index..], frame.source.as_deref())
-            .map_err(|e| frame.context(e))?;
+            .map_err(|e| frame.context(GrammarError::Group(e)))?;
         replay::group_step(index, frame.args.len(), group)
-            .ok_or_else(|| io::Error::other("invalid response-file argument group").into())
+            .ok_or_else(|| frame.context(GrammarError::InvalidGroup).into())
     }
 
     fn apply(
@@ -324,7 +334,7 @@ where
         _frame: &Frame<'a>,
         _index: usize,
         word: S::Word<'_>,
-    ) -> Result<Option<Argument>, Error> {
+    ) -> Result<Option<Argument>, Halt> {
         let mut staged = InputFiles::default();
         let decision = crate::invoke::two(&mut self.edit, word, &mut staged);
         let result = replay::apply(&mut self.files, &mut staged, decision);
@@ -332,18 +342,13 @@ where
         result
     }
 
-    fn validate(&mut self, frame: &Frame<'a>, word: &[u8]) -> Result<(), Error> {
+    fn validate(&mut self, frame: &Frame<'a>, word: &[u8]) -> Result<(), Halt> {
         if !bounds::nul_free(word) {
-            return Err(frame
-                .context(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "replacement argument contains a NUL byte",
-                ))
-                .into());
+            return Err(frame.context(GrammarError::Nul).into());
         }
         self.syntax
             .validate_replacement(word)
-            .map_err(|e| frame.context(e).into())
+            .map_err(|e| frame.context(GrammarError::Replacement(e)).into())
     }
 
     fn replace(&self, frame: &mut Frame<'a>, index: usize, word: Argument) {
@@ -370,10 +375,10 @@ where
         input: &[u8],
         separator: Option<u8>,
         cursor: usize,
-    ) -> Result<Option<IncludeField>, Error> {
+    ) -> Result<Option<IncludeField>, Halt> {
         self.syntax
             .next_file(input, separator, cursor)
-            .map_err(|e| frame.context(e).into())
+            .map_err(|e| frame.context(GrammarError::Field(e)).into())
     }
 
     fn encode_file(
@@ -393,22 +398,22 @@ where
         _group: usize,
         _start: usize,
         spelling: &[u8],
-    ) -> Result<Frame<'a>, Error> {
+    ) -> Result<Frame<'a>, Halt> {
         let (path, words) = load::run(
             &mut RegularInput,
             &mut LoadGrammar(&self.syntax),
             spelling,
             S::FILE_RELATIVE,
             &mut self.limits.bytes,
-        )
-        .map_err(io::Error::from)?;
+        )?;
         Ok(Frame {
             args: Cow::Owned(words),
             source: Some(OsString::from_vec(path).into()),
         })
     }
 
-    fn stage(&mut self, frame: Frame<'a>, _depth: u8) -> Result<Argument, Error> {
+    fn stage(&mut self, frame: Frame<'a>, _depth: u8) -> Result<Argument, Halt> {
+        let path = frame.source.expect("only a loaded child is staged");
         self.files
             .stage_encoded(
                 S::STAGED_NAME,
@@ -416,35 +421,21 @@ where
                 |word| self.syntax.can_encode(word),
                 |words| self.syntax.encode(words),
             )
-            .map_err(|e| frame.context(e))?
-            .ok_or_else(|| {
-                frame
-                    .context(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "cannot represent a rewritten argument in the response file",
-                    ))
-                    .into()
-            })
+            .map_err(|e| load::at(path.into_os_string().into_vec(), e).into())
     }
 
-    fn reject(&mut self, reason: replay::Rejection<'_, Frame<'a>>) -> Error {
+    fn reject(&mut self, reason: replay::Rejection<'_, Frame<'a>>) -> Halt {
         match reason {
-            replay::Rejection::Depth(path) => file_error(
-                Path::new(OsStr::from_bytes(path)),
-                io::Error::other("options files are nested too deeply"),
-            ),
-            replay::Rejection::InvalidPath => unrepresentable_include(),
-            replay::Rejection::InvalidSpan(frame) => frame.context(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid response-file field span",
-            )),
-            replay::Rejection::InvalidFrame(frame) => frame.context(unrepresentable_include()),
+            replay::Rejection::Depth(path) => issue::contextual(Some(path), GrammarError::Depth),
+            replay::Rejection::InvalidPath => (None, GrammarError::InvalidPath),
+            replay::Rejection::InvalidSpan(frame) => frame.context(GrammarError::InvalidSpan),
+            replay::Rejection::InvalidFrame(frame) => frame.context(GrammarError::InvalidRebase),
         }
         .into()
     }
 }
 
-impl<'a, S, F> replay::Session<Frame<'a>, io::Error> for Walker<S, F>
+impl<'a, S, F> replay::Session<Frame<'a>, Error> for Walker<S, F>
 where
     S: Syntax,
     F: FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
@@ -481,61 +472,6 @@ impl<S: Syntax> load::Grammar for LoadGrammar<'_, S> {
         self.0
             .prepare_file(Path::new(OsStr::from_bytes(path)), words)
     }
-}
-
-type FileError = load::FileError<io::Error>;
-
-impl FileError {
-    fn path(&self) -> &Path {
-        Path::new(OsStr::from_bytes(&self.path))
-    }
-}
-
-impl std::fmt::Debug for FileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FileError")
-            .field("path", &self.path())
-            .field("source", &self.source)
-            .finish()
-    }
-}
-
-impl std::fmt::Display for FileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "response file {}: {}",
-            quoted_path(self.path()),
-            self.source
-        )
-    }
-}
-
-impl std::error::Error for FileError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
-    }
-}
-
-impl From<FileError> for io::Error {
-    fn from(error: FileError) -> Self {
-        Self::new(error.source.kind(), error)
-    }
-}
-
-fn file_error(path: &Path, source: io::Error) -> io::Error {
-    FileError {
-        path: path.as_os_str().as_bytes().to_vec(),
-        source,
-    }
-    .into()
-}
-
-fn unrepresentable_include() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "cannot preserve the path of a response file",
-    )
 }
 
 #[cfg(test)]

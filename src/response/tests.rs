@@ -1,5 +1,5 @@
 use super::*;
-use crate::files::{anonymous_file, descriptor_path, read_regular};
+use crate::files::{anonymous_file, descriptor_path, quoted_path, read_regular};
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 
@@ -26,7 +26,7 @@ fn included_args(reference: &[u8]) -> Arguments {
 fn visited_words(
     args: &[Argument],
     syntax: impl for<'a> Syntax<Word<'a> = &'a [u8]>,
-) -> io::Result<Arguments> {
+) -> Result<Arguments, Error> {
     let mut words = Arguments::new();
     visit(args, syntax, Limits::default(), |word| {
         words.push(word.to_vec())
@@ -38,7 +38,7 @@ fn replace_test_word(
     args: &[Argument],
     syntax: impl for<'a> Syntax<Word<'a> = &'a [u8]>,
     limits: Limits,
-) -> io::Result<Option<PreparedArgs>> {
+) -> Result<Option<PreparedArgs>, Error> {
     rewrite_until(args, syntax, limits, |word, _| {
         Ok(ControlFlow::Continue(
             (word == b"replace").then(|| b"new \"value\"".to_vec()),
@@ -107,6 +107,56 @@ fn repeated_includes_spend_bytes_but_start_at_the_same_depth() {
     })
     .unwrap_err();
     assert!(error.to_string().contains("nested too deeply"));
+}
+
+#[test]
+fn refusal_names_the_first_unencodable_child_occurrence() {
+    struct RejectSecond(std::cell::Cell<usize>);
+
+    impl Syntax for RejectSecond {
+        type Word<'a> = &'a [u8];
+        const STAGED_NAME: &'static CStr = Gnu::STAGED_NAME;
+
+        fn next<'a>(&self, words: &'a [Argument]) -> io::Result<Group<'a, Self::Word<'a>>> {
+            Gnu.next(words)
+        }
+
+        fn decode(&self, input: &[u8]) -> io::Result<Arguments> {
+            Gnu.decode(input)
+        }
+
+        fn can_encode(&self, word: &[u8]) -> bool {
+            assert_eq!(word, b"same");
+            let i = self.0.get();
+            self.0.set(i + 1);
+            assert!(i < 2);
+            i == 0
+        }
+
+        fn encode(&self, _: &[Argument]) -> Vec<u8> {
+            unreachable!("one refusal precludes encoding")
+        }
+    }
+
+    let input = response(b"replace same same");
+    let error = rewrite(
+        &[reference(&input)],
+        RejectSecond(std::cell::Cell::new(0)),
+        Limits::default(),
+        |w, _| Ok((w == b"replace").then(|| b"same".to_vec())),
+    );
+    let error = error.err().unwrap();
+    assert_eq!(
+        error.path().unwrap().as_os_str().as_bytes(),
+        descriptor_path(&input).as_bytes()
+    );
+    assert!(matches!(
+        error,
+        Error::Stage(FileError {
+            source: StageError::Word(1),
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -216,7 +266,7 @@ fn groups_inline_and_separate_option_operands() {
 }
 
 #[test]
-fn replays_changed_ancestors_and_keeps_sibling_files() -> io::Result<()> {
+fn replays_changed_ancestors_and_keeps_sibling_files() -> Result<(), Box<dyn std::error::Error>> {
     let inner = response(b"replace 'opaque # value' raw-\xff");
     let sibling = response(b"unchanged");
     let inner_arg = reference(&inner);
@@ -251,7 +301,7 @@ fn replays_changed_ancestors_and_keeps_sibling_files() -> io::Result<()> {
 }
 
 #[test]
-fn repeated_gnu_includes_keep_each_rewritten_image() -> io::Result<()> {
+fn repeated_gnu_includes_keep_each_rewritten_image() -> Result<(), Box<dyn std::error::Error>> {
     let input = response(b"edit '' unchanged");
     let include = reference(&input);
     let expected = [b"first \"argument".as_slice(), b"second-\xff"];
@@ -407,7 +457,7 @@ fn discards_inputs_staged_by_rejected_edits() {
 }
 
 #[test]
-fn later_edits_cannot_clear_earlier_staged_inputs() -> io::Result<()> {
+fn later_edits_cannot_clear_earlier_staged_inputs() -> Result<(), Box<dyn std::error::Error>> {
     let args = [b"first".to_vec(), b"second".to_vec()];
     let prepared = rewrite(&args, Gnu, Limits::default(), |word, files| {
         if word == b"second" {
@@ -534,7 +584,7 @@ fn rebases_unchanged_relative_includes_only_when_replaying_an_edit() {
 }
 
 #[test]
-fn validates_relative_list_rebases_only_when_replaying() -> io::Result<()> {
+fn validates_relative_list_rebases_only_when_replaying() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::Builder::new().prefix("response,").tempdir()?;
     let path = directory.path().join("root");
     fs::write(&path, b"@leaf replace stop")?;
@@ -567,7 +617,8 @@ fn validates_relative_list_rebases_only_when_replaying() -> io::Result<()> {
 }
 
 #[test]
-fn nested_gnu_walks_match_the_depth_first_prefix_at_every_stop() -> io::Result<()> {
+fn nested_gnu_walks_match_the_depth_first_prefix_at_every_stop()
+-> Result<(), Box<dyn std::error::Error>> {
     // The oracle lists effective words directly. The walker sees only byte argv
     // and real files, including repeated reads of one shared descendant.
     let leaf = response(b"\"\" \"\xff\"");
@@ -641,7 +692,8 @@ fn nested_gnu_walks_match_the_depth_first_prefix_at_every_stop() -> io::Result<(
 }
 
 #[test]
-fn relocated_include_preserves_symlink_then_parent_resolution() -> io::Result<()> {
+fn relocated_include_preserves_symlink_then_parent_resolution()
+-> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
     fs::create_dir_all(dir.join("target/sub"))?;
@@ -661,8 +713,9 @@ fn relocated_include_preserves_symlink_then_parent_resolution() -> io::Result<()
 }
 
 #[test]
-fn include_closes_before_decode_and_charges_before_prepare_errors() -> io::Result<()> {
-    struct Reject<'a>(&'a Path);
+fn include_closes_before_decode_and_charges_before_prepare_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct Reject<'a>(&'a Path, bool);
 
     impl Syntax for Reject<'_> {
         type Word<'a> = &'a [u8];
@@ -676,6 +729,9 @@ fn include_closes_before_decode_and_charges_before_prepare_errors() -> io::Resul
             assert_eq!(bytes, b"'word with spaces'");
             for entry in fs::read_dir("/proc/self/fd")? {
                 assert!(!fs::read_link(entry?.path()).is_ok_and(|path| path == self.0));
+            }
+            if self.1 {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
             }
             Gnu.decode(bytes)
         }
@@ -705,23 +761,31 @@ fn include_closes_before_decode_and_charges_before_prepare_errors() -> io::Resul
     let mut remaining = input.len() + 7;
     let result = load::run(
         &mut RegularInput,
-        &mut LoadGrammar(&Reject(&path)),
+        &mut LoadGrammar(&Reject(&path, false)),
         path.as_os_str().as_bytes(),
         true,
         &mut remaining,
     );
     let failure = result.unwrap_err();
     assert_eq!(failure.path, path.as_os_str().as_bytes());
-    assert_eq!(failure.source.raw_os_error(), Some(libc::EIO));
+    assert!(matches!(failure.source, LoadError::Prepare(e) if e.raw_os_error() == Some(libc::EIO)));
     assert_eq!(remaining, 7);
 
     let error = visit_until(
         &[[b"@", path.as_os_str().as_bytes()].concat()],
-        Reject(&path),
+        Reject(&path, false),
         Limits::default(),
         |_| unreachable!("preparation failure prevents visiting the file"),
     )
     .unwrap_err();
+    assert_eq!(error.path(), Some(path.as_path()));
+    assert!(matches!(
+        &error,
+        Error::Load(FileError {
+            source: LoadError::Prepare(_),
+            ..
+        })
+    ));
     let cause = std::error::Error::source(&error)
         .and_then(|source| source.downcast_ref::<io::Error>())
         .expect("the response diagnostic retains the original I/O cause");
@@ -731,7 +795,58 @@ fn include_closes_before_decode_and_charges_before_prepare_errors() -> io::Resul
         error.to_string(),
         format!("response file {}: {cause}", quoted_path(&path))
     );
+    let decode = visit(
+        &[[b"@", path.as_os_str().as_bytes()].concat()],
+        Reject(&path, true),
+        Limits::default(),
+        |_| unreachable!(),
+    )
+    .unwrap_err();
+    assert_eq!(decode.path(), error.path());
+    assert_eq!(decode.io_error().unwrap().raw_os_error(), Some(libc::EIO));
+    let projected = decode.into_io_error();
+    assert_eq!(projected.kind(), error.kind());
+    assert!(matches!(
+        projected.get_ref().unwrap().downcast_ref::<Error>(),
+        Some(Error::Load(FileError {
+            source: LoadError::Decode(_),
+            ..
+        }))
+    ));
+
     Ok(())
+}
+
+#[test]
+fn failed_response_prefix_suppresses_source_display() {
+    use std::fmt;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Debug)]
+    struct Reason;
+    impl std::error::Error for Reason {}
+    impl fmt::Display for Reason {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            CALLS.fetch_add(1, Relaxed);
+            f.write_str("cause")
+        }
+    }
+
+    let error = Error::Load(FileError {
+        path: b"a\xff".to_vec(),
+        source: LoadError::Decode(io::Error::other(Reason)),
+    });
+    let prefix = br#"response file "a\xFF": "#;
+    let expected = [prefix.as_slice(), b"cause"].concat();
+    for n in 0..=expected.len() {
+        let mut buffer = vec![0; n];
+        let result = write!(&mut buffer[..], "{error}");
+        assert_eq!(result.is_ok(), n == expected.len());
+        assert_eq!(buffer, expected[..n]);
+        assert_eq!(CALLS.swap(0, Relaxed), usize::from(n >= prefix.len()));
+    }
 }
 
 struct FieldSyntax<F>(F);
@@ -785,7 +900,8 @@ fn bracketed(input: &[u8], cursor: usize) -> io::Result<Option<IncludeField>> {
 }
 
 #[test]
-fn opens_decoded_fields_and_splices_only_the_changed_raw_spelling() -> io::Result<()> {
+fn opens_decoded_fields_and_splices_only_the_changed_raw_spelling()
+-> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let changed = dir.path().join("a,b");
     fs::write(&changed, b"replace")?;
@@ -809,7 +925,7 @@ fn opens_decoded_fields_and_splices_only_the_changed_raw_spelling() -> io::Resul
 }
 
 #[test]
-fn field_parser_stops_at_the_first_reached_error() -> io::Result<()> {
+fn field_parser_stops_at_the_first_reached_error() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("first");
     let words = [format!("@[{}];[unterminated", file.display()).into_bytes()];

@@ -147,6 +147,15 @@ successful receive's byte equality, forgetting the native trace at
 admission, substituting a fixed errno or misclassifying a silent exit
 of 1 each failed its own obligation.
 
+**Identical diagnostics can hide different failures.** The same file
+and `EIO` can describe a failed decode or a failed preparation after a
+successful decode. The [public result](../src/response/issue.rs) keeps the
+phase and the [walk](../proof/response_walker.rs) derives failure from the
+last operation or a structural rejection. Changing both the conversion
+and its local specification to report a break still failed the independent
+[traversal law](../src/response/replay.rs). The [formatter](../proof/response_diagnostic.rs)
+also rejects a second call to user-supplied display code.
+
 **A returned call is an occurrence.** Calling the editor and discarding
 its result during validation could pass a check of the closure value
 alone. The [editor and history](../proof/response_walker.rs) now travel

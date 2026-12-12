@@ -92,7 +92,7 @@ fn response_admission_visits_each_occurrence_once() {
             Vec::new()
         },
     );
-    assert!(result.is_some() == (accepted == len));
+    assert!(result.err() == (accepted < len).then_some(accepted));
     assert!(count.get() == accepted + usize::from(accepted < len));
     kani::cover!(len == 0, "an empty response still reaches its encoder");
     kani::cover!(
@@ -131,11 +131,13 @@ fn staged<const FAILS: bool>() -> bool {
     assert!(Arc::ptr_eq(&inputs.0[0], &prior));
     assert!(CLOSES.load(Relaxed) == 1);
     let covered = if FAILS {
-        assert!(result.unwrap_err().raw_os_error() == Some(errno));
+        assert!(
+            matches!(result, Err(crate::staged::StageError::Store(e)) if e.raw_os_error() == Some(errno))
+        );
         assert!(inputs.0.len() == 1 && STEP.load(Relaxed) == WROTE_TAIL);
         errno == libc::EIO
     } else {
-        let path = result.unwrap().unwrap();
+        let path = result.unwrap();
         assert!(path.len() == 15 && &path[..8] == b"/proc/se" && &path[8..] == b"lf/fd/5");
         assert!(inputs.0.len() == 2 && STEP.load(Relaxed) == DUPLICATED);
         let owner = Arc::into_inner(inputs.0.pop().unwrap()).unwrap();

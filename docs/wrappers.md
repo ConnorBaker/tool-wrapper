@@ -99,8 +99,7 @@ Call `response::visit` to inspect the effective arguments in order. Call
 `Some(PreparedArgs)` when a rewrite is needed. Apply the returned option with
 `Tool::with_prepared_args`. A successful rewrite with no edits leaves the
 original arguments in place.
-Inspection, encoding and staging failures return errors. The default limits
-are 15 nested levels and 64 MiB across all response reads.
+The default limits are 15 nested levels and 64 MiB across all response reads.
 Inspection requires a regular file whose seekable length agrees with a read
 to EOF. Some generated files give different arguments to length-based and
 streaming response readers.
@@ -109,6 +108,23 @@ their staged inputs even after the originating `Tool` is dropped. They can
 be launched repeatedly and pass those descriptors to the tool and its descendants.
 Other commands close the staged descriptors on exec. Staging reserves a
 descriptor above stderr, even when a standard stream is closed.
+
+All four operations return [`response::Error`](../src/response/issue.rs).
+Match the operation before choosing how to report it.
+
+- `Load` distinguishes a failed resolution, read, decode or preparation.
+- `Callback` carries the editor's own I/O error.
+- `Grammar` distinguishes grouping, field selection, replacement validation
+  and traversal errors, including failure to rebase an earlier include.
+- `Stage` identifies a rejected word by its zero-based position in the
+  changed file, or carries the storage error.
+
+Use `path()` for the filename when known and `io_error()` for the original
+I/O cause. A CLI returning `io::Result` can use
+`.map_err(response::Error::into_io_error)`. The outer error carries the
+same category and the complete typed error as its payload. Read a native
+errno from the original cause. Two different phases may print the same
+diagnostic. [Example](../examples/rewrite-ar.rs)
 
 Use `response::visit_until` or `response::rewrite_until` when a tool option
 bypasses the adapter's work. The callback can return `ControlFlow::Break(())`

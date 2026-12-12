@@ -130,7 +130,8 @@ fn main() -> ExitCode {
         }
         let rewritten = rewrite(&tool.args, ClangConfig, Limits::default(), |word, _| {
             Ok((word == Some(b"-DWRAPPER_DEMO=0")).then(|| b"-DWRAPPER_DEMO=1".to_vec()))
-        })?;
+        })
+        .map_err(tool_wrapper::response::Error::into_io_error)?;
         Ok(tool.with_prepared_args(rewritten).forward())
     })
 }

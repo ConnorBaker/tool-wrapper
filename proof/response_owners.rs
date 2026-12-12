@@ -98,9 +98,14 @@ fn case<const KEEP_FIRST: bool, const DECISION: u8>() -> usize {
             let e = std::mem::ManuallyDrop::new(error);
             assert!(matches!(decision, ERROR | INVALID));
             if decision == ERROR {
-                assert_eq!(e.raw_os_error(), Some(5));
+                assert!(
+                    matches!(&*e, crate::response::Error::Callback(err) if err.raw_os_error() == Some(5))
+                );
             } else {
-                assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                assert!(matches!(
+                    &*e,
+                    crate::response::Error::Grammar((None, crate::response::GrammarError::Nul))
+                ));
             }
             0
         }

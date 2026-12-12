@@ -82,11 +82,11 @@ impl InputFiles {
         words: &[Vec<u8>],
         accepts: impl Fn(&Vec<u8>) -> bool,
         encode: impl FnOnce(&[Vec<u8>]) -> Vec<u8>,
-    ) -> io::Result<Option<Vec<u8>>> {
+    ) -> Result<Vec<u8>, staged::StageError<io::Error>> {
         let image = staged::accepted_image(words, accepts, encode);
         match image {
-            Some(bytes) => Ok(Some(self.stage(name, &bytes)?)),
-            None => Ok(None),
+            Ok(bytes) => self.stage(name, &bytes).map_err(staged::StageError::Store),
+            Err(i) => Err(staged::StageError::Word(i)),
         }
     }
 
