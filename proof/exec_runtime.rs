@@ -1106,8 +1106,6 @@ verus! {
         proof fn thread_view(&self)
             ensures self.observed() == ((self.frame(),self.installed(),self.faithful_capture(),self.native_calls(),self.shutdown()),
                 self.image(),!(self.errno_state() is Pending),self.self_links(),self.pipe_calls());
-        proof fn exit_identity(&self)
-            ensures self.pid() == self.frame().0.0;
     }
 
     type Termination = Result<static_exit::Terminated,(static_exit::Phase,static_exit::Stop)>;
@@ -1120,7 +1118,8 @@ verus! {
             RunOutcome::ExecFailed(code,_,_) => Some(code as u8),
             _ => None,
         };
-        match code {
+        &&& static_exit::application(&final_state) == static_exit::application(&app.0)
+        &&& match code {
             Some(byte) => terminal matches Some(observation) &&
                 static_exit::observed(pid,initial.shutdown(),final_state.shutdown(),arch,byte,observation),
             None => terminal is None && final_state == app.0,
@@ -1217,7 +1216,6 @@ verus! {
         let (caller,record) = boot.caller.unwrap();
         let (mut kernel,app,seen) = run_packaged(boot.kernel.unwrap(),caller,record,argc as usize,address,envp,
             Ghost(name),Ghost(parent));
-        proof { kernel.exit_identity(); }
         let snapshot = Ghost((kernel,seen@));
         let terminal = match &app {
             RunOutcome::StartupFailed(code,_,_) => Some(static_exit::finish(&mut kernel,arch,*code)),

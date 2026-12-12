@@ -82,7 +82,8 @@ fn observe<R:FnMut(u64,&mut [u8])->Result<(),E>,E>(
     read: &mut R, at:u64, buf:&mut [u8], observed: &mut Ghost<Option<MagicCall<R,E>>>,
 ) -> (r: Result<(),E>)
     requires at == 0, old(observed)@ is None, old(buf)@ == Seq::new(8,|_| 0u8),
-        forall|cb:&mut R, slot:&mut [u8]| #[trigger] cb.requires((at,slot)),
+        forall|cb:&mut R, slot:&mut [u8]| *cb == *old(read)
+            && slot@ == old(buf)@ ==> #[trigger] cb.requires((at,slot)),
     ensures
         final(observed)@ == Some((*old(read),*final(read),final(buf)@,r)),
         called((*old(read),*final(read),final(buf)@,r)),
@@ -101,7 +102,8 @@ fn open<R:FnMut(u64,&mut [u8])->Result<(),E>,E>(
     size:u64, mut read:R, observed:&mut Ghost<Option<MagicCall<R,E>>>,
 ) -> (result: Result<Option<Archive<R>>,E>)
     requires old(observed)@ is None,
-        forall|cb:&mut R, buf:&mut [u8]| #[trigger] cb.requires((0,buf)),
+        size >= 8 ==> forall|cb:&mut R, buf:&mut [u8]| *cb == read
+            && buf@ == Seq::new(8,|_| 0u8) ==> #[trigger] cb.requires((0,buf)),
     ensures
         if size < 8 { final(observed)@ is None && result == Ok(None) }
         else {
@@ -122,8 +124,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,E> Archive<R> {
         &mut self, visit:&mut F, malformed:M,
     ) -> (result: Result<ControlFlow<()>,E>)
         requires old(self).size >= 8, malformed.requires(()),
-            forall|cb:&mut R, at:u64, buf:&mut [u8]| #[trigger] cb.requires((at,buf)),
-            forall|cb:&mut F, arg:&MemberHeader| #[trigger] cb.requires((arg,)),
+            layout::accepts_headers::<E,R,F>(8,old(self).size),
         ensures final(self).size == old(self).size, final(self).thin == old(self).thin,
             exists|events:Seq<layout::HeaderEvent<E>>|
                 #[trigger] layout::calls(old(self).read,*old(visit),final(self).read,*final(visit),events)

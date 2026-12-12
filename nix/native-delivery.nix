@@ -40,7 +40,12 @@ runCommand "linux-native-delivery" { } ''
   } > "$out/mask.rs"
   sed -i '/^        watched$/i\        proof! { complete_mask(members@); }' "$out/mask.rs"
 
-  sed -n 's/completion::propagate(\&mut LinuxExit, status)/completion::propagate(io, status)/p' "$app" > "$out/exit.rs"
+  {
+    echo 'verus_exec_expr!({'
+    sed -n '/^pub fn exit_status(status: WaitStatus) -> i32 {$/,/^}$/p' "$app" |
+      sed '1d;$d;s/completion::propagate(\&mut LinuxExit, status)/completion::propagate(io, status)/'
+    echo '})'
+  } > "$out/exit.rs"
   sed -n '/^impl completion::ExitIo for LinuxExit/,/^}/p' "$app" > "$TMPDIR/exit"
   exit_body() {
     {
@@ -377,7 +382,31 @@ runCommand "linux-native-delivery" { } ''
     test -s "$out/$f.rs"
   done
 
-  for fragment in watched receive errno mask gnu-empty gnu-add musl-empty musl-add named rustix constants exit exit-reset exit-unblock exit-raise new-pid getpid pid-word raw-pid pid-opcodes supervise-command run-command protect-guard release-guard drop-guard; do
+  # Interpret a Linux delivery that never resumes userspace as None. Lift
+  # only effect calls. The production match and admission test decide which
+  # calls are reached, and all returned values keep their original meaning.
+  sed 's/completion::propagate/propagate/' "$out/exit.rs" > "$out/observed-exit.rs"
+  {
+    echo 'verus_exec_expr!({ Some('
+    sed -n '/^pub(super) fn propagate</,/^}$/p' ${../src/process/completion.rs} |
+      sed '1d;$d;
+        s/proof_decl! { let ghost \(.*\) = \*io; }/let ghost \1 = io.native;/;
+        s/io.reset(signal);/advance::<K,_>(io.attempt_reset(signal),signal,Ghost((beginning,io.native,io.native,io.native)))?;/;
+        s/io.unblock(signal);/advance::<K,_>(io.native_unblock(signal),signal,Ghost((beginning,reset,io.native,io.native)))?;/;
+        s/io.raise(signal);/let _ = advance::<K,_>(io.attempt_raise(signal),signal,Ghost((beginning,reset,mask,io.native)))?;/;
+        s/proof! { assert(signal_path(.*)); }/proof { record(\&beginning,\&reset,\&mask,\&io.native,signal,status); }/'
+    echo ') })'
+  } > "$out/propagation.rs"
+  sed -i 's/return false;/return Some(false);/; s/Ghost(signal));/Ghost(signal))?;/; s/^        true$/        Some(true)/' "$out/exit-unblock.rs"
+  sed -i 's/return false;/return Some(false);/' "$out/gnu-reset.rs" "$out/musl-sigaction.rs"
+  sed -i '
+    /let mut set =/i let mut resumed = true;
+    s/true,Ghost(number));/true,Ghost(number))?;/
+    s/^private_mask(\(.*\));$/resumed = private_mask(\1).is_some();/
+    s/r, input); } r$/r, input, resumed); } if resumed { Some(r) } else { None }/
+  ' "$out/protected-sigaction.rs"
+  sed -i 's/Ghost(number));/Ghost(number))?;/; s/^[[:space:]]*ret$/Some(ret)/' "$out/musl-raise.rs"
+  for fragment in watched receive errno mask gnu-empty gnu-add musl-empty musl-add named rustix constants exit observed-exit propagation exit-reset exit-unblock exit-raise new-pid getpid pid-word raw-pid pid-opcodes supervise-command run-command protect-guard release-guard drop-guard; do
     test -s "$out/$fragment.rs"
   done
 ''

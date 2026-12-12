@@ -7,6 +7,7 @@ use crate::elf_exact_read::{self as read, Reader as _};
 use crate::file_bytes::{positioned_write, range_end, within, write_at};
 use crate::rewrite;
 use crate::staged::{OpenFile, same_descriptor};
+use crate::transfers::History as _;
 use crate::transfers::libc::EINTR;
 use vstd::prelude::*;
 
@@ -213,6 +214,16 @@ pub(crate) trait Kernel: pread::Kernel<ReadFrame=ReadFrame> + pwrite::Kernel<Wri
             r matches Err(e) ==> e is Os;
 }
 
+// Earlier control, pread and pwrite observations survive each returning operation.
+pub(crate) open spec fn retains<K:Kernel>(before:&K, after:&K) -> bool {
+    &&& before.flags() == after.flags()
+    &&& before.control().is_prefix_of(after.control())
+    &&& pread::Kernel::calls(before).is_prefix_of(pread::Kernel::calls(after))
+    &&& pwrite::Kernel::calls(before).is_prefix_of(pwrite::Kernel::calls(after))
+    &&& pread::Kernel::errno_reads(before) <= pread::Kernel::errno_reads(after)
+    &&& pwrite::Kernel::errno_reads(before) <= pwrite::Kernel::errno_reads(after)
+}
+
 pub(crate) closed spec fn flag_event<K: Kernel>(before: K, after: K, r: Result<(),Error>) -> bool {
     &&& transfers_unchanged(&before,&after)
     &&& same_descriptor(&before, &after)
@@ -397,6 +408,7 @@ pub(crate) closed spec fn read_attempt<K:Kernel>(before:K, after:K, offset:u64, 
         Ok(()) => Ok(()), Err(Error::Os(e)) => Err(read::Error::Os(e)),
         _ => Err(read::Error::UnexpectedEof),
     };
+    &&& pread::Scoped(after).follows(&pread::Scoped(before))
     &&& before.read_frame() == after.read_frame()
     &&& prior.is_prefix_of(calls)
     &&& result matches Err(e) ==> e is Os || e == Error::UnexpectedEof
@@ -409,7 +421,8 @@ pub(crate) closed spec fn write_attempt<K:Kernel>(before:K, after:K, offset:u64,
     ||| result is Err && flag_event(before,after,result)
     ||| exists|checked:K, raw:Result<(),write::Error>|
         #[trigger] pwrite::writing(&pwrite::Scoped(checked),&pwrite::Scoped(after),offset,bytes,raw) &&
-            flag_event(before,checked,Ok(())) && checked.control() == after.control()
+            flag_event(before,checked,Ok(())) && pwrite::Scoped(after).follows(&pwrite::Scoped(checked))
+            && checked.control() == after.control()
             && checked.flags() == after.flags() && pread::Kernel::calls(&checked) == pread::Kernel::calls(&after)
             && pread::Kernel::errno_reads(&checked) == pread::Kernel::errno_reads(&after) && result == write_result(raw)
 }
@@ -630,7 +643,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
     spec fn history(&self, end:&Self) -> bool
         decreases end.operations@.len(),
     {
-        &&& self.kernel.flags() == end.kernel.flags()
+        &&& retains(&self.kernel,&end.kernel)
         &&& exists|prev: Self| #[trigger] prev.observes(end,end.operations@.last()) &&
             end.operations@ == prev.operations@.push(end.operations@.last()) &&
             (prev == *self || self.history(&prev))
@@ -643,7 +656,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
     {
         self.kernel.live();
         end.kernel.live();
-        assert(self.kernel.flags() == end.kernel.flags());
+        assert(retains(&self.kernel,&end.kernel));
         assert forall|start:&Self| start == self || rewrite::Backing::witnessed(start,self)
             implies #[trigger] rewrite::Backing::witnessed(start,end) by {
             assert(self.observes(end,end.operations@.last()));
@@ -663,7 +676,7 @@ pub(crate) closed spec fn rewritten<K:Kernel,A:read::Allocator,C:FnOnce(&[u8])->
     before:&Backing<K,A>, after:&Backing<K,A>, initial:u64, size:u64, edit:C,
     actual:rewrite::Actual<Error>, r:Result<(),Error>,
 ) -> bool {
-    &&& before.kernel.flags() == after.kernel.flags()
+    &&& retains(&before.kernel,&after.kernel)
     &&& exists|checked:Backing<K,A>,gate:Result<(),Error>|
         #[trigger] flag_event(before.kernel,checked.kernel,gate) &&
         checked.operations == before.operations && checked.allocator == before.allocator &&
@@ -781,7 +794,7 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
                 &&& match (&*old(self),&*final(self)) {
                     (Self::File(before),Self::File(after)) => before.file.allocator == after.file.allocator &&
                         before.file.operations == after.file.operations &&
-                        before.file.kernel.flags() == after.file.kernel.flags() &&
+                        retains(&before.file.kernel,&after.file.kernel) &&
                         write_attempt(before.file.kernel,after.file.kernel,offset,bytes@,r),
                     _ => true,
                 }

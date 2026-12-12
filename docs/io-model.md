@@ -170,6 +170,13 @@ failure from EOF. The comparison concerns callback word order. Staged bytes,
 retained owners, errors and syscall ordering have their own laws.
 [Pinned vendor C](https://raw.githubusercontent.com/NixOS/nixpkgs/885ba4d038f1/pkgs/by-name/ex/expand-response-params/expand-response-params.c) · [Lexer correspondence](../proof/tujob_gnu.rs) · [Linux empty pathname](https://man7.org/linux/man-pages/man7/path_resolution.7.html)
 
+Each reached GNU read has exactly one [regular input history](../proof/response_open.rs)
+in read order. The next occurrence starts with its own path observation.
+The history includes the original failure even when the opened descriptor
+has since been released. A break or failure after staging leaves earlier
+registered slots live up to owner destruction.
+[Session](../proof/response_walker.rs) · [Staging](../src/files/staged.rs)
+
 Only a callback can break the GNU walk. The first failed read names
 its requested spelling. A failed stage names the source of that child.
 A rejected replacement uses its enclosing file, if any. Depth exhaustion
@@ -770,8 +777,16 @@ can follow earlier successful removals. A directory opened during acquisition
 remains live through both status samples, the lock, the path identity check,
 and preparation if reached. A rejected or superseded candidate closes before
 the next attempt or the returning error. Success transfers that same live
-candidate to the returned lease. This assumes returning descriptor
-operations, finite rebinding retries, and an enumeration that reports every
+candidate to the returned lease. Creation and opening observe the same
+namespace. The `0700` request either succeeds, finds an existing entry or
+ends the attempt at the creation error. Only the first two reach open.
+A lost binding counts toward the finite retry assumption when that open
+finds the name missing, or when the lookup after locking no longer
+identifies the candidate and the candidate has been closed. Successful
+acquisition requires no decrease. An ordinary error ends the operation.
+[Attempt and progress](../proof/scratch_acquire.rs)
+
+This assumes returning descriptor operations and an enumeration that reports every
 remaining entry despite removal of already visited entries. Exclusive flock
 coordinates cooperating users of the scratch directory. The traversal also
 requires directory entries to remain stable against other mutation.
@@ -1526,7 +1541,9 @@ reported hole. The fallback checks `F_GETFD` in slot order and repairs
 `EBADF` replies. Other fallback query failures can leave an absent slot.
 A fatal poll, a failed repair open or failed SIGPIPE installation prevents
 application dispatch, with completed descriptor repairs still reflected in
-the preceding trace. On the returning default path, Rust ignores SIGPIPE,
+the preceding trace. Rust's handler installation checks the actual
+`SIG_ERR` reply. Capture, runtime setup and any overlay use the same
+[signal history](../proof/native_invocation.rs). On the returning default path, Rust ignores SIGPIPE,
 sets up stack overflow handling, then publishes the argument coordinates.
 These steps preserve the inherited environment. Conditional progress requires
 finitely many interrupted poll replies and returning kernel operations.
@@ -1577,7 +1594,11 @@ reverse before calling `_fini`, and runs its C stream cleanup. The linked shim
 binds its exit-handler call to an empty stub. C stream cleanup can flush
 buffered writes and seek back before unread bytes. The model assumes the
 locks, finalizers and streams return for normal exit. A failed or pending
-stage preserves the observed prefix. [Source-linked shutdown](../nix/static-exit.nix) · [Linked operands](../nix/tests/linked-startup.rs)
+stage preserves the observed prefix. The shutdown history starts at
+the linked entry. Fatal initialization and successful replacement add
+no normal shutdown operations. Only a returning application appends the
+cleanup sequence for its actual exit byte.
+[Entry through exit](../proof/exec_runtime.rs) · [Source-linked shutdown](../nix/static-exit.nix) · [Linked operands](../nix/tests/linked-startup.rs)
 
 Musl forwards the same C integer to `exit_group`. For an ordinary accepting
 Linux kernel, with no competing group exit or exec, this terminates the
@@ -1963,7 +1984,9 @@ lossy label, ` wrapper: error: `, the original error's Display bytes and
 one newline. The write follows the same fragment and failure law as
 the report projection below. A callback can replace or close stderr
 before returning. The lock observation supplies the current writer,
-including its prior write history. Success makes no such attempt.
+including its prior write history. Success adds no acquisition to this
+invocation's reporting history. A returning failure adds exactly one.
+[Library return law](../proof/library_entry.rs)
 
 The report's CLI projection keeps an original setup or supervision error. A
 restoration error becomes the returned error only if the child returned the

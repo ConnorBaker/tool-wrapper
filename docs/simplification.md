@@ -513,7 +513,7 @@ API would remove an estimated 90–110 library and proof lines and 38 test
 lines. The broad Nix store hash scanner is in use. [Response policy](../src/response.rs)
 · [Clang example](../examples/rewrite-clang-config.rs) · [Hash API](../src/nix_store.rs)
 [Launch model](../src/process/launch.rs) · [Native handoff](../src/process.rs)
-· [Open proof obligations](./verification.md#open-work-by-owner)
+· [Obligations by owner](./verification.md#obligations-by-owner)
 
 ### Measured changes after `5039221`
 

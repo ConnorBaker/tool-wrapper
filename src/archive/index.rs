@@ -28,15 +28,17 @@ pub(super) struct Table {
 }
 
 verus! {
+    // No reader call is made for a failed reservation or an invalid table extent.
+    pub(super) enum Request { Key, Header, Table, Bounds(u64,u64) }
     pub(super) enum Read<E> {
         Header(u64, Result<(),E>),
         Table(u64, u64, Result<(),E>),
-        Unissued(E),
+        Unissued(Request,E),
     }
     pub(super) open spec fn fault<E>(event:Read<E>) -> Option<E> {
         match event {
             Read::Header(_,reply) | Read::Table(_,_,reply) => match reply {Ok(()) => None,Err(e) => Some(e)},
-            Read::Unissued(error) => Some(error),
+            Read::Unissued(_,error) => Some(error),
         }
     }
     pub(super) open spec fn errors<E>(events:Seq<Read<E>>) -> Seq<E> {
@@ -58,35 +60,71 @@ verus! {
             after == before
         } else {
             (size > 0 && after == before.push(Read::Table(start,size,report(reply)))) ||
-                (reply matches Err(e) && after == before.push(Read::Unissued(e)))
+                (reply matches Err(e) && (after == before.push(Read::Unissued(Request::Table,e))
+                    || after == before.push(Read::Unissued(Request::Bounds(start,size),e))))
         }
     }
 
-    /// An error from this visit's positioned reader survives to the caller.
+    pub(super) open spec fn measured<E,T>(prior: Seq<E>, errors: Seq<E>, r: Result<T,E>) -> bool {
+        match r {
+            Ok(_) => errors == prior,
+            Err(e) => errors == prior.push(e) && errors.len() > prior.len(),
+        }
+    }
+
+    /// The first failed read or reservation ends this visit with its original cause.
     pub(super) open spec fn propagated<E,T>(prior: Seq<E>, errors: Seq<E>, r: Result<T,E>) -> bool {
-        errors == prior || (r matches Err(e) && errors == prior.push(e))
+        errors == prior || measured(prior,errors,r)
     }
 }
 
 proof_trait! {
-    trait TableIo {
+    trait Reader {
         spec {
             spec fn image(&self) -> Seq<u8>;
             spec fn history(&self) -> Seq<Read<Self::Error>>;
-            open spec fn read_errors(&self) -> Seq<Self::Error> { errors(self.history()) }
+            open spec fn faults(&self) -> Seq<Self::Error> { errors(self.history()) }
             spec fn resources_available(&self) -> bool;
             #[verifier::prophetic]
-            open spec fn ready(&self) -> bool { true }
+            spec fn follows(&self, prior:&Self) -> bool;
+            #[verifier::prophetic]
+            spec fn ready(&self) -> bool;
         }
         type Error;
+    }
+}
+
+proof_trait! {
+    trait TableIo: Reader {
+        spec {}
         fn read(&mut self, start:u64, len:u64) -> (r:Result<Vec<u8>,Self::Error>) {
             requires old(self).ready(), start >= 8,
             ensures table_history(old(self).history(),final(self).history(),start,len,r),
-                final(self).ready(), final(self).image() == old(self).image(),
-                final(self).read_errors() == match r { Ok(_) => old(self).read_errors(), Err(e) => old(self).read_errors().push(e) },
+                retained(old(self),final(self)),
+                measured(old(self).faults(),final(self).faults(),r),
                 r matches Ok(bytes) ==> bytes.len() == len && located(old(self).image(), start as int, bytes@),
                 old(self).resources_available() && len <= usize::MAX && start as int + len <= old(self).image().len() ==> r is Ok,
         }
+    }
+}
+
+verus! {
+    #[verifier::prophetic]
+    pub(super) open spec fn reservation<I:Reader+?Sized,T>(before:&I, after:&I, kind:Request, r:Result<T,I::Error>) -> bool {
+        match r {
+            Ok(_) => after == before,
+            Err(e) => retained(before,after) &&
+                after.history() == before.history().push(Read::Unissued(kind,e)) &&
+                measured(before.faults(),after.faults(),r),
+        }
+    }
+
+    // Carry every established reader prefix through the next effect.
+    #[verifier::prophetic]
+    pub(super) open spec fn retained<I:Reader+?Sized>(before:&I, after:&I) -> bool {
+        &&& after.ready() && after.image() == before.image()
+        &&& before.history().len() <= after.history().len()
+        &&& forall|p:&I| #[trigger] before.follows(p) ==> after.follows(p)
     }
 }
 
@@ -96,8 +134,8 @@ proof_trait! {
             Some(region) => table_history(old(io).history(),final(io).history(),region.start,region.size,r),
             None => final(io).history() == old(io).history(),
         },
-        final(io).ready(), final(io).image() == old(io).image(),
-        propagated(old(io).read_errors(),final(io).read_errors(),r),
+        retained(old(io),final(io)),
+        measured(old(io).faults(),final(io).faults(),r),
         r matches Ok(table) ==> from_range(old(io).image(), range, &table),
         old(io).resources_available() &&
             (range matches Some(region) ==> region.size <= usize::MAX && region.start as int + region.size <= old(io).image().len()) ==> r is Ok,

@@ -53,7 +53,7 @@ pub(super) open spec fn error_prefix(
 
 // One logical positioned read. The pinned Unix adapter implements this contract
 // over a stable descriptor image and raw syscall outcomes in the pread module.
-pub(super) trait Reader {
+pub(super) trait Reader: transfers::History {
     spec fn image(&self) -> Seq<u8>;
     open spec fn descriptor(&self) -> i32 { 0 }
     type Frame;
@@ -62,7 +62,8 @@ pub(super) trait Reader {
     spec fn read_interruptions(&self) -> nat;
     open spec fn permitted_calls(&self) -> ISet<Seq<Call>> { ISet::full() }
     fn read_at(&mut self, buf: &mut [u8], off: u64) -> (r: Result<usize, Error>)
-        ensures final(self).descriptor() == old(self).descriptor(),
+        ensures forall|start:&Self| old(self).follows(start) ==> #[trigger] final(self).follows(start),
+            final(self).descriptor() == old(self).descriptor(),
             final(self).descriptor_frame() == old(self).descriptor_frame(),
             final(self).permitted_calls() == old(self).permitted_calls(),
             final(self).permitted_calls().contains(final(self).calls()), final(self).image() == old(self).image(),
@@ -81,7 +82,7 @@ pub(super) trait Reader {
 pub(super) fn exact<R: Reader>(reader: &mut R, out: &mut [u8], start: u64) -> (r: Result<(), Error>)
     requires old(reader).permitted_calls().contains(old(reader).calls()), start + old(out).len() <= u64::MAX, start + old(out).len() <= old(reader).image().len(),
     ensures final(out)@.len() == old(out)@.len(),
-        final(reader).descriptor() == old(reader).descriptor(),
+        final(reader).follows(old(reader)), final(reader).descriptor() == old(reader).descriptor(),
         final(reader).descriptor_frame() == old(reader).descriptor_frame(),
         final(reader).permitted_calls() == old(reader).permitted_calls(),
         final(reader).permitted_calls().contains(final(reader).calls()),
@@ -91,6 +92,7 @@ pub(super) fn exact<R: Reader>(reader: &mut R, out: &mut [u8], start: u64) -> (r
         ended(start as int, start + old(out).len(), old(reader).calls().len(), final(reader).calls(), r),
         r is Ok ==> final(out)@ == old(reader).image().subrange(start as int, start + old(out).len()),
 {
+    proof { reader.initial(); }
     let size = out.len();
     let ghost image = reader.image();
     let ghost before = reader.calls();
@@ -100,7 +102,7 @@ pub(super) fn exact<R: Reader>(reader: &mut R, out: &mut [u8], start: u64) -> (r
     #[verifier::allow_complex_invariants]
     while include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/remaining.rs"))
         invariant_except_break read_cursor(start as int, start + size, before.len(), reader.calls(), Ok(())) == Some(offset as int),
-        invariant reader.permitted_calls() == permitted, permitted.contains(reader.calls()),
+        invariant reader.follows(old(reader)), reader.permitted_calls() == permitted, permitted.contains(reader.calls()),
             reader.image() == image, reader.descriptor() == old(reader).descriptor(),
             reader.descriptor_frame() == old(reader).descriptor_frame(),
             before.is_prefix_of(reader.calls()),
@@ -185,6 +187,7 @@ pub(super) open spec fn exact_effect<R:Reader,A:Allocator>(
     let (at,n) = request;
     let error = match result { Ok(_) => None, Err(e) => Some(e) };
     &&& after.image() == before.image()
+    &&& after.follows(&before)
     &&& after.descriptor() == before.descriptor()
     &&& after.descriptor_frame() == before.descriptor_frame()
     &&& after.permitted_calls() == before.permitted_calls()
@@ -214,7 +217,7 @@ pub(super) fn read_file<R: Reader, A: Allocator>(file: &mut R, allocator: &mut A
     -> (r: Result<Vec<u8>, Error>)
     requires compatible(*old(file),*old(allocator)), offset + count <= u64::MAX, offset + count <= old(file).image().len(),
     ensures exact_effect((*old(file),*old(allocator)),(*final(file),*final(allocator)),(offset,count),r),
-{ include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/read_file.rs")) }
+{ proof { file.initial(); } include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/read_file.rs")) }
 
 // An inhabited environment admits only successful preads (zero denotes EOF)
 // and successful reservations. A nonempty in-bounds exact read must succeed.
@@ -232,6 +235,11 @@ spec fn clean_allocations(s:Seq<Reservation>) -> bool {
 impl OneByte {
     #[verifier::type_invariant]
     spec fn clean(&self) -> bool { clean_reads(self.reads@) && clean_allocations(self.allocations@) }
+}
+
+impl transfers::History for OneByte {
+    closed spec fn follows(&self, earlier:&Self) -> bool { earlier.reads@.is_prefix_of(self.reads@) }
+    proof fn initial(&self) {}
 }
 
 impl Reader for OneByte {

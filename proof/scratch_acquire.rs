@@ -27,10 +27,6 @@ verus! {
     pub(in crate::scratch_lease) const EEXIST:i32 = include!(concat!(env!("RUST_SCRATCH"),"/EEXIST.rs"));
     use super::public::ScratchPath;
 
-    spec fn created<M:native_mkdir::Kernel>(after:M,path:Seq<u8>)->Result<(),Error> {
-        if path.contains(0) {Err(Error::InvalidPath)} else {native_mkdir::result(after.mkdirs().last().raw)}
-    }
-
     // Lifting a native error keeps the very same cause for the outer owner.
     fn report<T>(reply:Result<T,i32>,failed:&mut Ghost<Option<Error>>)->(r:Result<T,Error>)
         requires old(failed)@ is None,
@@ -47,28 +43,34 @@ verus! {
         }
     }
 
-    // Both requests observe the one stored path. The mkdir port records
-    // pathname effects and open owns the descriptor table transition.
+    // The same actor supplies the pathname creation, then any open. The
+    // intermediate cut includes the observed namespace effect of mkdir.
+    spec fn attempted<K:Linux+native_mkdir::History>(
+        before:&K,after:&K,target:Target,path:Seq<u8>,r:Result<Option<Owner>,Error>,
+    )->bool {
+        if path.contains(0u8) {before==after && r==Err(Error::InvalidPath)} else {
+            exists|made:K| #[trigger] native_mkdir::returned(before,&made,native_mkdir::arguments(target.abi(),0o700),
+                path,made.mkdirs().last().raw) && match native_mkdir::result(made.mkdirs().last().raw) {
+                Err(e) if e!=Error::Os(EEXIST) => r==Err(e) && *after==made,
+                _ => descriptor_frame(&made,after) && match r {
+                    Ok(Some(h))=>directory_opened(&made,after,target,None,path,Ok(h)),
+                    Ok(None)=>directory_opened(&made,after,target,None,path,Err(ENOENT)),
+                    Err(Error::Os(e))=>e!=ENOENT && directory_opened(&made,after,target,None,path,Err(e)),
+                    _=>false,
+                },
+            }
+        }
+    }
+
     impl<K:Linux> ScratchPath<Option<K>> {
-        fn open<M:native_mkdir::Kernel>(&mut self,maker:&mut M,target:Target)->(r:Result<Option<Owner>,Error>)
+        fn open(&mut self,target:Target)->(r:Result<Option<Owner>,Error>)
+            where K:native_mkdir::Kernel,
             requires old(self).1 is Some,
             ensures final(self).1 is Some, final(self).0==old(self).0,
-                descriptor_frame(&old(self).1.unwrap(),&final(self).1.unwrap()),
                 native_commit::retains(&old(self).1.unwrap(),&final(self).1.unwrap()),
-                if old(self).0@.contains(0) { *final(maker)==*old(maker) } else {
-                    native_mkdir::returned(old(maker),final(maker),native_mkdir::arguments(target.abi(),0o700),old(self).0@,final(maker).mkdirs().last().raw)
-                },
-                match created(*final(maker),old(self).0@) {
-                    Err(e) if e!=Error::Os(EEXIST) => r==Err(e) && final(self).1==old(self).1,
-                    _ => exists|opened:Result<Owner,i32>|
-                        #[trigger] directory_opened(&old(self).1.unwrap(),&final(self).1.unwrap(),target,None,old(self).0@,opened) &&
-                        r==match opened {
-                            Ok(file)=>Ok(Some(file)),
-                            Err(e) if e==ENOENT=>Ok(None),
-                            Err(e)=>Err(Error::Os(e)),
-                        }
-                },
+                attempted(&old(self).1.unwrap(),&final(self).1.unwrap(),target,old(self).0@,r),
         {
+            let maker=self.1.as_mut().unwrap();
             include!(concat!(env!("RUST_SCRATCH"),"/acquire_open.rs"))
         }
 
@@ -130,34 +132,26 @@ verus! {
             }
     }
 
-    spec fn issued<M:native_mkdir::Kernel>(before:&M,after:&M,target:Target,path:Seq<u8>)->bool {
-        &&& !path.contains(0u8)
-        &&& native_mkdir::returned(before,after,native_mkdir::arguments(target.abi(),0o700),path,after.mkdirs().last().raw)
-        &&& created(*after,path) is Ok || created(*after,path)==Err(Error::Os(EEXIST))
-    }
-
-    spec fn displaced<K:CandidateStatus>(before:&K,sampled:&K,target:Target,path:Seq<u8>,h:Owner)->bool {
+    spec fn displaced<K:CandidateStatus+native_mkdir::History>(before:&K,sampled:&K,target:Target,path:Seq<u8>,h:Owner)->bool {
         exists|locked:K,binding:Option<FileIdentity>|
-            directory_opened(before,&locked,target,None,path,Ok(h)) &&
+            attempted(before,&locked,target,path,Ok(Some(h))) &&
             #[trigger] binding_observed(&locked,sampled,target,path,Ok(binding)) &&
             binding!=Some(K::inode(h.description()))
     }
 
     // Only consecutive retries of this anchored path need be finite.
     // A successful mkdir or EEXIST alone never requires a decrease.
-    trait Rebindings<K:CandidateStatus>:native_mkdir::Kernel+Sized {
-        spec fn left(&self,io:K,target:Target,path:Seq<u8>)->nat;
+    trait Rebindings:CandidateStatus+native_mkdir::Kernel<MkdirScope=CoordinateScope> {
+        spec fn left(&self,target:Target,path:Seq<u8>)->nat;
 
-        proof fn missed(&self,prior:&Self,before:&K,after:&K,target:Target,path:Seq<u8>)
-            requires issued(prior,self,target,path), descriptor_frame(before,after),
-                directory_opened(before,after,target,None,path,Err(ENOENT)),
-            ensures self.left(*after,target,path)<prior.left(*before,target,path);
+        proof fn missed(&self,before:&Self,target:Target,path:Seq<u8>)
+            requires attempted(before,self,target,path,Ok(None)),
+            ensures self.left(target,path)<before.left(target,path);
 
-        proof fn retired(&self,prior:&Self,before:&K,sampled:&K,after:&K,target:Target,path:Seq<u8>,h:Owner)
-            requires issued(prior,self,target,path), descriptor_frame(before,after),
-                displaced(before,sampled,target,path,h),
-                exists|raw:i64| -4095<=raw<=0 && #[trigger] observed_close(sampled,after,close_call(target.abi(),h.slot() as i32),raw),
-            ensures self.left(*after,target,path)<prior.left(*before,target,path);
+        proof fn retired(&self,before:&Self,sampled:&Self,target:Target,path:Seq<u8>,h:Owner)
+            requires displaced(before,sampled,target,path,h), descriptor_frame(sampled,self),
+                exists|raw:i64| -4095<=raw<=0 && #[trigger] observed_close(sampled,self,close_call(target.abi(),h.slot() as i32),raw),
+            ensures self.left(target,path)<before.left(target,path);
     }
 
     fn binding<K:native_path_status::Kernel>(
@@ -1628,15 +1622,15 @@ verus! {
 
     // One Linux actor moves into the active ReadDir. The cursor retains
     // the candidate table without the transient stream until its destructor.
-    struct NativeScratch<K:Linux,M,C> {
-        path:ScratchPath<Option<K>>, mkdir:M, cwd:Cwd<C>, target:Target,
+    struct NativeScratch<K:Linux,C> {
+        path:ScratchPath<Option<K>>, cwd:Cwd<C>, target:Target,
         cursor:Ghost<Option<ListingKey<K>>>,
         anchor:Ghost<Option<(Seq<u8>,Result<(),Reason<i32>>)>>,
         candidate:Ghost<Candidate>, failed:Ghost<Option<Error>>,
     }
 
-    impl<K:CandidateStatus+ReadDirectory,M:Rebindings<K>,C:CwdKernel> acquire::Acquire
-        for NativeScratch<K,M,C> {
+    impl<K:Rebindings+ReadDirectory,C:CwdKernel> acquire::Acquire
+        for NativeScratch<K,C> {
         type Error=Error;
         type Handle=Owner;
         type Listing=DirectoryEntries<K>;
@@ -1685,17 +1679,13 @@ verus! {
         closed spec fn candidate(&self)->Option<Owner> {self.candidate@.owner}
         closed spec fn listing_cursor(&self)->Option<ListingKey<K>> {self.cursor@}
         closed spec fn binding(&self)->Option<FileIdentity> {self.candidate@.binding}
-        closed spec fn rebindings(&self)->nat {self.mkdir.left(self.physical(),self.target,self.spelling())}
-        closed spec fn opened(&self,start:Self,h:Owner)->bool {
+        closed spec fn rebindings(&self)->nat {self.physical().left(self.target,self.spelling())}
+        closed spec fn opening(&self,start:Self,r:Result<Option<Owner>,Error>)->bool {
             &&& start.target==self.target && start.spelling()==self.spelling()
-            &&& issued(&start.mkdir,&self.mkdir,self.target,self.spelling())
-            &&& descriptor_frame(&start.physical(),&self.physical())
-            &&& directory_opened(&start.physical(),&self.physical(),self.target,None,self.spelling(),Ok(h))
+            &&& attempted(&start.physical(),&self.physical(),self.target,self.spelling(),r)
         }
         closed spec fn superseded(&self,start:Self,h:Owner)->bool {
             &&& start.target==self.target && start.spelling()==self.spelling()
-            &&& issued(&start.mkdir,&self.mkdir,self.target,self.spelling())
-            &&& descriptor_frame(&start.physical(),&self.physical())
             &&& displaced(&start.physical(),&self.physical(),self.target,self.spelling(),h)
         }
 
@@ -1717,10 +1707,10 @@ verus! {
         }
 
         fn open(&mut self)->Result<Option<Owner>,Error> {
-            let result=ScratchPath::open(&mut self.path,&mut self.mkdir,self.target);
+            let result=ScratchPath::open(&mut self.path,self.target);
             proof {
                 if result==Ok(None) {
-                    self.mkdir.missed(&old(self).mkdir,&old(self).physical(),&self.physical(),self.target,self.spelling());
+                    self.physical().missed(&old(self).physical(),self.target,self.spelling());
                 }
                 self.failed=Ghost(result.err());
                 self.candidate=Ghost(Candidate{owner:match &result {Ok(h)=>*h,Err(_)=>None},
@@ -1733,7 +1723,7 @@ verus! {
             ScratchPath::discard(&mut self.path,self.target,dir);
             proof {
                 assert forall|start:Self| #[trigger] old(self).superseded(start,dir) implies self.rebindings()<start.rebindings() by {
-                    self.mkdir.retired(&start.mkdir,&start.physical(),&old(self).physical(),&self.physical(),self.target,self.spelling(),dir);
+                    self.physical().retired(&start.physical(),&old(self).physical(),self.target,self.spelling(),dir);
                 }
                 self.candidate=Ghost(Candidate{owner:None,held:false,..self.candidate@});
             }
@@ -1808,13 +1798,13 @@ verus! {
 
     }
 
-    impl<K:CandidateStatus+ReadDirectory,M:Rebindings<K>,C:CwdKernel> super::public::Location
-        for NativeScratch<K,M,C> {
+    impl<K:Rebindings+ReadDirectory,C:CwdKernel> super::public::Location
+        for NativeScratch<K,C> {
         fn export(&self)->(r:Vec<u8>) { self.path.0.clone() }
     }
 
-    impl<K:CandidateStatus+ReadDirectory,M:Rebindings<K>,C:CwdKernel>
-        NativeScratch<K,M,C> {
+    impl<K:Rebindings+ReadDirectory,C:CwdKernel>
+        NativeScratch<K,C> {
         fn acquire_with_marker<U:Credentials>(&mut self,uid:&U,
             receipt:&mut Ghost<Option<acquire::Preparation<Error>>>,observed:&mut Ghost<Option<public::Record<Owner,Error>>>,marker:&[u8])
             ->(r:Result<ScratchDirectory<Owner>,ScratchAcquireError<Error>>)

@@ -206,6 +206,14 @@ verus! {
         exists|cb:&mut F,h:&MemberHeader<'_>| #[trigger] cb.ensures((h,),result)
             && *cb == before && *final(cb) == after && *h.fields == raw
     }
+    #[verifier::prophetic]
+    pub(super) open spec fn accepts_headers<E,R:FnMut(u64,&mut [u8])->Result<(),E>,
+        F:FnMut(&MemberHeader<'_>)->Result<ControlFlow<()>,E>>(first:u64,limit:u64) -> bool {
+        &&& forall|cb:&mut R, at:u64, buf:&mut [u8]| first <= at && wants_header(at,limit)
+            && buf@ == Seq::<u8>::new(header::LENGTH as nat,|_| 0u8) ==> #[trigger] cb.requires((at,buf))
+        &&& wants_header(first,limit) ==> forall|cb:&mut F, arg:&MemberHeader| header::decoded(arg.fields@) is Some ==> #[trigger] cb.requires((arg,))
+    }
+
     // Each event is witnessed by a call of the matching closure. The other
     // closure keeps its state across that call, including the final one.
     #[verifier::prophetic]
@@ -228,7 +236,7 @@ verus! {
 
 // Each invocation consumes one reborrow of the caller’s stateful closure.
 #[cfg_attr(verus_keep_ghost, verus_spec(reply =>
-    requires forall|buf:&mut [u8]| #[trigger] read.requires((at,buf)),
+    requires forall|buf:&mut [u8]| buf@ == old(buffer)@ ==> #[trigger] read.requires((at,buf)),
     ensures exists|buf:&mut [u8]| #[trigger] read.ensures((at,buf),reply)
         && buf@ == old(buffer)@ && final(buf)@ == final(buffer)@,
 ))]
@@ -252,7 +260,8 @@ fn visit_header<E, F: FnOnce(&MemberHeader<'_>) -> Result<ControlFlow<()>, E>>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires forall|cb:&mut R, buf:&mut [u8]| #[trigger] cb.requires((offset,buf)),
+    requires forall|cb:&mut R, buf:&mut [u8]| *cb == *old(read)
+        && buf@ == Seq::<u8>::new(header::LENGTH as nat,|_| 0u8) ==> #[trigger] cb.requires((offset,buf)),
     ensures read_call(*old(read),*final(read),offset,result),
 ))]
 pub(super) fn read_header<E, R: FnMut(u64, &mut [u8]) -> Result<(), E>>(
@@ -281,8 +290,7 @@ pub(super) fn read_header<E, R: FnMut(u64, &mut [u8]) -> Result<(), E>>(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires first <= limit, malformed.requires(()),
-        forall|cb:&mut R, at:u64, buf:&mut [u8]| #[trigger] cb.requires((at,buf)),
-        forall|cb:&mut F, arg:&MemberHeader| #[trigger] cb.requires((arg,)),
+        accepts_headers::<E,R,F>(first,limit),
     ensures exists|events:Seq<HeaderEvent<E>>| #[trigger] calls(*old(read),*old(visit),*final(read),*final(visit),events)
         && match cursor(events,first,limit,thin) {
             Some(Cursor::End(reply)) => result == reply,
@@ -306,10 +314,9 @@ where
     let mut offset = first;
     proof_decl! { let ghost mut events=Seq::<HeaderEvent<E>>::empty(); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant offset <= limit, calls(*old(read),*old(visit),*read,*visit,events),
+        invariant first <= offset <= limit, calls(*old(read),*old(visit),*read,*visit,events),
             cursor(events,first,limit,thin) == Some(at(offset,limit)),
-            forall|cb:&mut R, at:u64, buf:&mut [u8]| #[trigger] cb.requires((at,buf)),
-            forall|cb:&mut F, arg:&MemberHeader| #[trigger] cb.requires((arg,)), malformed.requires(()),
+            accepts_headers::<E,R,F>(first,limit), malformed.requires(()),
         decreases limit-offset,
     ))]
     while offset < limit {

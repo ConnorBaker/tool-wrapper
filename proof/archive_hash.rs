@@ -22,6 +22,7 @@ pub(super) type Key = [u8; 16];
 
 // The allocation payload is the requested layout. Both libraries preserve it.
 pub(super) enum Failure<L> { CapacityOverflow, AllocError { layout:L } }
+type Refusal<L> = Ghost<Option<Failure<L>>>;
 
 pub(super) open spec fn max_keys(mask:usize) -> nat {
     if mask < 8 { mask as nat } else { ((mask as nat + 1) / 8) * 7 }
@@ -44,13 +45,13 @@ fn insert_only_rehash<B:Buckets>(buckets:&B, data:&mut HashSet<Key>)
     requires false,
 {}
 
-fn reserve_rehash<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize,
+fn reserve_rehash<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, refusal:&mut Refusal<B::Layout>, additional:usize,
     items:usize, room:usize, bucket_mask:usize, builder:Seed)
     -> (r:Result<(),Failure<B::Layout>>)
-    requires additional <= 1, additional > room, items == old(data)@.len(),
+    requires old(refusal)@ is None, additional <= 1, additional > room, items == old(data)@.len(),
         room == buckets.room(old(data)), bucket_mask == buckets.mask(old(data)), bucket_mask < usize::MAX,
         items + room == max_keys(bucket_mask), ready(buckets,old(data)), builder == buckets.seed(old(data)),
-    ensures final(data)@ == old(data)@, buckets.seed(final(data)) == buckets.seed(old(data)),
+    ensures final(refusal)@ == r.err(), final(data)@ == old(data)@, buckets.seed(final(data)) == buckets.seed(old(data)),
         ready(buckets,final(data)),
         r is Ok ==> buckets.room(final(data)) >= additional,
         r is Err ==> *final(data) == *old(data),
@@ -73,35 +74,35 @@ pub(super) open spec fn reserved<B:Buckets>(buckets:&B, before:&HashSet<Key>, af
     &&& before@.len() + additional <= buckets.key_limit() ==> r is Ok
 }
 
-fn raw_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize, builder:Seed)
+fn raw_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, refusal:&mut Refusal<B::Layout>, additional:usize, builder:Seed)
     -> (r:Result<(),Failure<B::Layout>>)
-    requires additional <= 1, ready(buckets,old(data)), builder == buckets.seed(old(data)),
-    ensures reserved(buckets,old(data),final(data),additional,r),
+    requires old(refusal)@ is None, additional <= 1, ready(buckets,old(data)), builder == buckets.seed(old(data)),
+    ensures final(refusal)@ == r.err(), reserved(buckets,old(data),final(data),additional,r),
 {
     let (items, room, bucket_mask) = buckets.counters(data);
     native!("raw_reserve")
 }
 
-fn map_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize)
+fn map_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, refusal:&mut Refusal<B::Layout>, additional:usize)
     -> (r:Result<(),Failure<B::Layout>>)
-    requires additional <= 1, ready(buckets,old(data)),
-    ensures reserved(buckets,old(data),final(data),additional,r),
+    requires old(refusal)@ is None, additional <= 1, ready(buckets,old(data)),
+    ensures final(refusal)@ == r.err(), reserved(buckets,old(data),final(data),additional,r),
 { native!("brown_map_reserve") }
 
-fn set_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize)
+fn set_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, refusal:&mut Refusal<B::Layout>, additional:usize)
     -> (r:Result<(),Failure<B::Layout>>)
-    requires additional <= 1, ready(buckets,old(data)),
-    ensures reserved(buckets,old(data),final(data),additional,r),
+    requires old(refusal)@ is None, additional <= 1, ready(buckets,old(data)),
+    ensures final(refusal)@ == r.err(), reserved(buckets,old(data),final(data),additional,r),
 { native!("brown_set_reserve") }
 
 fn map_try_reserve_error<L>(err:Failure<L>) -> (r:Failure<L>)
     ensures r == err,
 { native!("std_reserve_error") }
 
-pub(super) fn try_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize)
+pub(super) fn try_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, refusal:&mut Refusal<B::Layout>, additional:usize)
     -> (r:Result<(),Failure<B::Layout>>)
-    requires additional <= 1, ready(buckets,old(data)),
-    ensures reserved(buckets,old(data),final(data),additional,r),
+    requires old(refusal)@ is None, additional <= 1, ready(buckets,old(data)),
+    ensures final(refusal)@ == r.err(), reserved(buckets,old(data),final(data),additional,r),
 { native!("std_set_reserve") }
 
 // This is the reserve request made by the actual insert's lookup, on the

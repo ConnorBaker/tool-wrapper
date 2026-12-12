@@ -234,10 +234,11 @@ fn rehash_key<B:Buckets>(buckets:&B, data:&HashSet<Key>, index:usize, builder:Se
     ensures r == field_hash(buckets,builder,buckets.slots(data)[index]),
 { native!("hash_rehash_key") }
 
-pub(super) fn resize<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, capacity:usize, builder:Seed)
+pub(super) fn resize<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, refusal:&mut super::Refusal<B::Layout>,
+    capacity:usize, builder:Seed)
     -> (r:Result<(),Failure<B::Layout>>)
     requires 0 < capacity, old(data)@.len() <= capacity, builder == buckets.seed(old(data)), super::ready(buckets,old(data)),
-    ensures final(data)@ == old(data)@, buckets.seed(final(data)) == buckets.seed(old(data)),
+    ensures final(refusal)@ == r.err(), final(data)@ == old(data)@, buckets.seed(final(data)) == buckets.seed(old(data)),
         hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data)),
         capacity <= buckets.key_limit() ==> r is Ok,
         r is Ok ==> buckets.room(final(data)) + old(data)@.len() >= capacity,

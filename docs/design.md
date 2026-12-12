@@ -91,8 +91,12 @@ the overlay diagnostic and byte 127. A later error in reporting leaves that
 byte unchanged. Once shutdown completes and Linux accepts the exit
 request, an eligible reaper sees normal termination with exactly that byte.
 The wait word is the byte multiplied by 256. Shutdown includes Rust runtime
-cleanup and musl's ordered finalization. An abort or pending cleanup retains
-the observed prefix without a normal exit receipt. A successful exec goes
+cleanup and musl's ordered finalization. Every shutdown prefix preserves
+the reporting PID and the application's completed lookup, SIGPIPE,
+exec and diagnostic observations. Cleanup may have its own stream
+effects. An abort or pending cleanup leaves its observed prefix without
+a normal exit receipt. The linked exit-handler stub returns immediately
+on this path under ordinary scheduling without external termination. A successful exec goes
 directly to the vendor image. Its later termination belongs to that image.
 [Normal termination proof](../proof/static_exit.rs) · [Linux exit group](https://man7.org/linux/man-pages/man2/exit_group.2.html)
 
@@ -743,7 +747,10 @@ without unblocking or raising it. GNU libc reserves 32 and 33. Musl reserves
 32 through 34. The Linux signal range ends at 64 on both supported targets.
 SIGKILL and SIGSTOP are admitted despite their immutable dispositions and
 unblockable state. Every returning signal case yields `128 + signal`, while
-an earlier termination leaves only the effects that were reached.
+a terminating delivery ends the observation at the mask change or self-send
+that delivered the selected signal. The triggering request and kernel effect
+remain visible. The caller gets no status byte and makes no later request,
+even if the delivery preceded the public unblock or the send.
 
 For an admitted signal whose default action terminates the caller, a
 returning fallback requires a failed operation in this propagation attempt.

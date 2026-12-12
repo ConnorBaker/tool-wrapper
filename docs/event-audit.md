@@ -20,6 +20,17 @@ signal and stack failures. The [packaged entry](../proof/exec_runtime.rs)
 also rejects skipping the observed self lookup or repeating the default
 SIGPIPE request.
 
+**Observation time matters.** Caching stderr before the user callback
+once passed. The [returning library proof](../proof/library_entry.rs)
+rejects that change and a second acquisition. The callback can close
+or replace fd 2. For the [static executable](../proof/exec_runtime.rs)
+the distinguishing controls alter the initial hook word, install an
+extra handler or start shutdown before the application returns. The
+signal and shutdown observations now extend the original entry state.
+A caller of the loaded-image theorem also recovers the same PID and
+application histories after cleanup. Previously these facts stopped at
+the snapshot before cleanup. A second shutdown fails the final law.
+
 **Admission depends on the record, even for an exit of 1.** Focused
 [paired-channel](../proof/launch_channel.rs) witnesses admitted an explicit
 exit with no packet, acknowledged and failed sends, hard read errors and
@@ -218,6 +229,29 @@ own lookup is outside the shim trace.
 
 ## Files and byte processing
 
+**A completed attempt needs no retry budget.** Requiring a decrease
+on successful creation could rule out success with no retries left.
+In a separate model, creating a local entry updated only one of two
+copies of the namespace. [Acquisition](../proof/scratch_acquire.rs)
+now opens in the state left by mkdir. The progress assumption applies
+only to two observed losses. Repeating mkdir, changing a creation error
+and retrying a stable binding fail.
+
+**A correct result can hide an extra request.** [GNU reads](../proof/response_walker.rs)
+reject a repeated lookup, wrong descriptor, out-of-order seek or missing
+release. [Positioned transfers](../proof/transfers.rs) reject a shorter
+request and double errno observation. [Archive reads](../proof/archive_thin_api.rs)
+reject an extra header read, including one after invalid syntax. The
+reservation controls also change the key, header or table refusal to
+malformed input or substitute capacity overflow for allocation failure.
+These changes test the wrapper and its pinned projections. No such
+dependency defect was observed.
+
+**An editor cannot run before the snapshot.** The [rewrite law](../src/artifact/rewrite.rs)
+rejects an editor call after a failed mode check or snapshot, erasing
+the prior operations and adding a reservation to a rejected write. The
+editor need accept only the actual image.
+
 **An error can change before the conversion.** At marker inspection,
 child classification, marker creation, candidate binding and listing
 open, a constant errno 5 passed an earlier refinement. Recording the
@@ -327,7 +361,7 @@ Kani complements those proofs where an actual dependency, destructor or ABI call
 ## Native adapter checks and consumer behavior
 
 - **Admission of failure and absence.** A nested pattern guard silently excluded lookup errors in the prepared invocation proof and absent scratch in the ownership proof. The admission lemmas now check lookup failure, missing basename and absent scratch directly. Restoring either earlier guard fails the corresponding lemma. [Invocation](../proof/exec_runtime.rs) · [Scratch](../proof/scratch_public.rs)
-- **Raw exit observations.** Omitting the GNU handler mask singleton fails the default request check. Asking Linux to copy out the old mask when unblocking fails the public mask receipt. [Exit effects](../proof/native_exit_signal.rs)
+- **Raw exit observations.** Omitting the GNU handler mask singleton fails the default request check. Asking Linux to copy out the old mask when unblocking fails the public mask receipt. Continuing to raise after a fatal unblock or producing a byte after a fatal send fails the propagation prefix. Ignoring termination at musl’s final mask restore fails the raise refinement. [Exit effects](../proof/native_exit_signal.rs)
 - **Launch errors and exit 127.** The CUDA operand probe previously inspected an empty diagnostic after launch failed. It now propagates the original OS error from `Tool::run_command`. A vendor that actually exits 127 still follows the diagnostic path. At the CLI boundary `run_then` prints one launch diagnostic and returns 127. Kani checks that real exit 127 has a separate reachable execution, and checks the order of command, scratch and callback destruction. [Completion](../src/process/completion.rs) · [Lifecycle harness](../proof/kani.rs)
 - **Synchronous signal receipt.** Kani runs the real Rust receipt adapter against a single-call C model, including the watched mask and the errno read. Dropping `SIGUSR2`, inspecting a stale signal number after failure, or reading `si_errno` for the origin all failed the check. Seven required outcomes distinguish interrupts, child notifications, signal origins and propagated errors. [Native adapter](../src/process.rs) · [ABI assertions](../proof/sigwaitinfo.rs)
 - **Native signal forwarding.** Removing the broadcast guard or addressing the child instead of its group violated the production forwarding law. Changing the extracted raw errno by one violated the pinned rustix decoder law. Native process tests exercise both group choices with real signals. [Forwarding refinement](../proof/native_forward.rs) · [Native process fixture](../nix/tests/process_lifecycle.py)

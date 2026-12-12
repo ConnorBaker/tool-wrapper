@@ -58,7 +58,7 @@ pub(crate) open spec fn written(before: Seq<u8>, after: Seq<u8>, at: u64, bytes:
 // Linux regular-file effect contract on the same non-append descriptor.
 // The current offset and suffix describe the logical call. The adapter supplies
 // the length of the actual attempted interval.
-trait Writer: OpenFile {
+trait Writer: OpenFile + transfers::History {
     type Frame;
     spec fn write_frame(&self) -> Self::Frame;
     spec fn calls(&self) -> Seq<Call>;
@@ -68,7 +68,8 @@ trait Writer: OpenFile {
     fn write_at(&mut self, buf: &[u8], off: u64) -> (r: Result<usize, Error>)
         requires off <= old(self).bytes().len(),
             !old(self).buffered() ==> off + buf.len() <= old(self).bytes().len(),
-        ensures final(self).write_frame() == old(self).write_frame(),
+        ensures forall|start:&Self| old(self).follows(start) ==> #[trigger] final(self).follows(start),
+            final(self).write_frame() == old(self).write_frame(),
             final(self).buffered() == old(self).buffered(), same_descriptor(old(self), final(self)),
             final(self).calls().last().buf.attempted <= buf.len(),
             final(self).calls() == old(self).calls().push(Call {
@@ -98,6 +99,7 @@ spec fn uncertain<W: Writer>(writer: &W, r: Result<(), Error>) -> nat {
 
 spec fn completed<W: Writer>(before: &W, after: &W, start: u64, bytes: Seq<u8>, r: Result<(), Error>) -> bool {
     &&& before.calls().is_prefix_of(after.calls())
+    &&& after.follows(before)
     &&& before.write_frame() == after.write_frame()
     &&& after.buffered() == before.buffered() && same_descriptor(before, after)
     &&& r == Err(Error::WriteZero) ==> after.calls().last().reply == Ok(0)
@@ -113,13 +115,14 @@ fn write_loop<W: Writer>(writer: &mut W, bytes: &[u8], start: u64) -> (r: Result
     ensures completed(old(writer), final(writer), start, bytes@, r),
 {
     let ghost before = *writer;
+    proof { writer.initial(); }
     let mut buf = bytes;
     let mut offset = start;
     while include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/write_remaining.rs"))
         invariant start <= offset, offset + buf.len() == start + bytes.len() <= u64::MAX,
             !before.buffered() ==> start + bytes.len() <= before.bytes().len(),
             buf@ == bytes@.skip(offset - start),
-            before.calls().is_prefix_of(writer.calls()), before.buffered() == writer.buffered(),
+            writer.follows(&before), before.calls().is_prefix_of(writer.calls()), before.buffered() == writer.buffered(),
             same_descriptor(&before, writer), before.write_frame() == writer.write_frame(),
             stop(&before, writer, start, bytes@, Ok(())) == Some(offset - start),
             written(before.bytes(), writer.bytes(), start, bytes@, offset - start, 0),

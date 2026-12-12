@@ -74,7 +74,15 @@ impl<K: StateView + ?Sized> Selected for K {
     }
 }
 
-pub(super) trait Kernel: StateView {
+// Ordinary call receipts specialize the same effect interpreter to runs
+// that reached the next instruction. Prefix receipts need no such premise.
+pub(super) trait Kernel: Boundary {
+    proof fn returns(&self) ensures Self::returning();
+}
+
+pub(super) trait Boundary: StateView + Sized {
+    spec fn returning() -> bool;
+
     // Retirements and returning caller code can change this thread's live
     // mask, dispositions and pending signals. Earlier kernel observations
     // on the participating thread remain valid. The exit path samples the
@@ -109,8 +117,9 @@ pub(super) trait Kernel: StateView {
     fn abort_unlock(&mut self) ensures unchanged(old(self),final(self),SIGABRT);
 
     // Linux owns delivery between the mask effect and return.
-    proof fn mask_return(&self, before: &Self, n: i32, sample: PendingSample)
+    fn resume(&self, Ghost(before):Ghost<Self>, Ghost(n):Ghost<i32>, Ghost(sample):Ghost<PendingSample>) -> (returned:bool)
         requires abi::admitted(before.libc(),n), self.owner() == before.owner(),
+            self.disposition(n) == before.disposition(n),
             self.chronology() == before.chronology().push(self.chronology().last()),
             match self.chronology().last() {
                 NativeEvent::Mask(call,_,at) => call.how == 1 && at == sample
@@ -119,16 +128,16 @@ pub(super) trait Kernel: StateView {
                     && (call.how == 0 || call.how == 2),
                 _ => false,
             },
-        ensures fixed(before,self), before.blocked().members() == blockable(before.blocked().members()),
-            delivery_at_mask(before,self,n,sample);
+        ensures fixed(&before,self), before.blocked().members() == blockable(before.blocked().members()),
+            delivery_at_mask(&before,self,n,sample,returned), Self::returning() ==> returned;
 
-    fn raw_send(&mut self, opcode: i64, args: [i64;6], Ghost(n): Ghost<i32>) -> (raw: i64)
+    fn raw_send(&mut self, opcode: i64, args: [i64;6], Ghost(n): Ghost<i32>) -> (r: (i64,bool))
         requires abi::admitted(old(self).libc(),n), (opcode,args) == thread_request(old(self),n),
-        ensures fixed(old(self),final(self)), -4095 <= raw <= 0,
+        ensures fixed(old(self),final(self)), -4095 <= r.0 <= 0, Self::returning() ==> r.1,
             final(self).chronology() == old(self).chronology().push(
-                NativeEvent::ExitSend(native_stop::Syscall { number:opcode,args,raw })),
-            final(self).state(n) == send(old(self).state(n),n,old(self).job_control(),raw == 0).0,
-            can_return(send(old(self).state(n),n,old(self).job_control(),raw == 0).1,final(self).resumed());
+                NativeEvent::ExitSend(native_stop::Syscall { number:opcode,args,raw:r.0 })),
+            final(self).state(n) == send(old(self).state(n),n,old(self).job_control(),r.0 == 0).0,
+            observed(send(old(self).state(n),n,old(self).job_control(),r.0 == 0).1,final(self).resumed(),r.1);
 }
 
 pub(super) open spec fn fixed<K: StateView + ?Sized>(before: &K, after: &K) -> bool {
@@ -149,6 +158,10 @@ pub(super) open spec fn can_return(observation: Observation, resumed: bool) -> b
     !(observation is Terminated) && (observation is Stopped ==> resumed)
 }
 
+pub(super) open spec fn observed(effect:Observation, resumed:bool, returned:bool) -> bool {
+    if returned { can_return(effect,resumed) } else { effect is Terminated }
+}
+
 pub(super) open spec fn private_event<K: StateView + ?Sized>(actor:&K, n:i32, how:i32, set:Mask, event:NativeEvent) -> bool {
     &&& event matches NativeEvent::PrivateMask(call,_,signal,raw)
     &&& call == raw_signals::raw_call(actor.target(),how,set,how == 0)
@@ -166,28 +179,27 @@ pub(super) open spec fn protected<K:StateView>(before:&K, after:&K, n:i32, word:
         else { blockable(before.blocked().members().union((Mask { word }).members())) }
 }
 
-fn private_mask<K:Kernel>(io:&mut K, how:i32, input:Mask, save:bool, Ghost(n):Ghost<i32>) -> (saved:Mask)
+fn private_mask<K:Boundary>(io:&mut K, how:i32, input:Mask, save:bool, Ghost(n):Ghost<i32>) -> (saved:Option<Mask>)
     requires abi::admitted(old(io).libc(),n), how == 0 && save || how == 2 && !save,
     ensures fixed(old(io),final(io)), final(io).disposition(n) == old(io).disposition(n),
         final(io).chronology() == old(io).chronology().push(final(io).chronology().last()),
         private_event(old(io),n,how,input,final(io).chronology().last()),
-        how == 0 ==> saved == old(io).blocked()
-            && final(io).state(n).blocked == blockable(saved.members().union(input.members())),
+        K::returning() ==> saved is Some,
+        how == 0 ==> (saved is Some ==> saved == Some(old(io).blocked()))
+            && final(io).state(n).blocked == blockable(old(io).blocked().members().union(input.members())),
         how == 2 ==> final(io).state(n).blocked == if final(io).chronology().last()->PrivateMask_3 == 0 {
             blockable(input.members())
         } else { old(io).state(n).blocked },
-        delivery_at_mask(old(io),final(io),n,final(io).chronology().last()->PrivateMask_1),
+        delivery_at_mask(old(io),final(io),n,final(io).chronology().last()->PrivateMask_1,saved is Some),
         old(io).blocked().members() == blockable(old(io).blocked().members()),
 {
     let ghost before = *io;
     let target = io.linux_target();
     let opcode = raw_signals::mask_number(target);
     let (raw,Ghost(at)) = io.rt_sigprocmask(opcode,how,input,save,8,Ghost(Some(n)));
-    proof {
-        io.mask_return(&before,n,at);
-        raw_signals::raw_members(before.blocked(),how,input);
-    }
-    match raw.previous { Some(mask) => mask, None => Mask { word:0 } }
+    proof { raw_signals::raw_members(before.blocked(),how,input); }
+    if !io.resume(Ghost(before),Ghost(n),Ghost(at)) { return None; }
+    Some(match raw.previous { Some(mask) => mask, None => Mask { word:0 } })
 }
 
 // Unused argument positions are canonical padding in the receipt.
@@ -207,13 +219,13 @@ pub(super) open spec fn sent_to_caller<K: StateView + ?Sized>(before: &K, n: i32
     &&& succeeded == (call.raw == 0)
 }
 
-pub(super) open spec fn sends<K: StateView + ?Sized>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
+pub(super) open spec fn sends<K: StateView + ?Sized>(before: &K, after: &K, n: i32, succeeded: bool, returned:bool) -> bool {
     let step = send(before.state(n),n,before.job_control(),succeeded);
     let event = after.chronology().last();
     &&& after.state(n) == step.0
     &&& after.chronology() == before.chronology().push(event)
     &&& sent_to_caller(before,n,event,succeeded)
-    &&& can_return(step.1, after.resumed())
+    &&& observed(step.1, after.resumed(),returned)
 }
 
 pub(super) open spec fn send(state: State, n: i32, job_control: bool, succeeded: bool) -> (State, Observation) {
@@ -221,20 +233,20 @@ pub(super) open spec fn send(state: State, n: i32, job_control: bool, succeeded:
     else { (state,Observation::None) }
 }
 
-pub(super) open spec fn delivery_at_mask<K: StateView + ?Sized>(before: &K, after: &K, n: i32, sample: PendingSample) -> bool {
-    delivery(before.state(n),after,n,sample,before.job_control())
+pub(super) open spec fn delivery_at_mask<K: StateView + ?Sized>(before: &K, after: &K, n: i32, sample: PendingSample, returned:bool) -> bool {
+    delivery(before.state(n),after,n,sample,before.job_control(),returned)
 }
 
-pub(super) open spec fn delivery<K: StateView + ?Sized>(prior: State, after: &K, n: i32, sample: PendingSample, job_control:bool) -> bool {
+pub(super) open spec fn delivery<K: StateView + ?Sized>(prior: State, after: &K, n: i32, sample: PendingSample, job_control:bool, returned:bool) -> bool {
     let at = State { pending:sample.signals.contains(n), blocked:after.blocked().members(), ..prior };
     let (value,event) = settled(at,n,job_control);
     &&& prior.pending && prior.blocked.contains(n) ==> at.pending
     &&& value.pending ==> after.state(n).pending
     &&& after.state(n).pending ==> at.blocked.contains(n)
-    &&& can_return(event,after.resumed())
+    &&& observed(event,after.resumed(),returned)
 }
 
-pub(super) open spec fn returning_unblock<K: StateView>(before: &K, after: &K, n: i32) -> bool {
+pub(super) open spec fn unblock_effect<K: StateView>(before: &K, after: &K, n: i32, returned:bool) -> bool {
     let step = after.chronology().last();
     let blocked = before.blocked().members();
     &&& after.chronology() == before.chronology().push(step)
@@ -245,13 +257,13 @@ pub(super) open spec fn returning_unblock<K: StateView>(before: &K, after: &K, n
     &&& -4095 <= word <= 0
     &&& after.blocked().members() == if word == 0 { blocked.remove(n) } else { blocked }
     &&& after.disposition(n) == before.disposition(n)
-    &&& delivery_at_mask(before,after,n,sample)
+    &&& delivery_at_mask(before,after,n,sample,returned)
 }
 
-fn unblock_one<K: Kernel>(io: &mut K, how: i32, only: Mask, copy_previous: bool, Ghost(n): Ghost<i32>)
+fn unblock_one<K: Boundary>(io: &mut K, how: i32, only: Mask, copy_previous: bool, Ghost(n): Ghost<i32>) -> (r:Option<()>)
     requires how == 1, !copy_previous, abi::admitted(old(io).libc(),n),
         only.members() == ISet::empty().insert(n),
-    ensures fixed(old(io),final(io)), returning_unblock(old(io),final(io),n),
+    ensures fixed(old(io),final(io)), unblock_effect(old(io),final(io),n,r is Some), K::returning() ==> r is Some,
 {
     let ghost before = *io;
     let target = io.linux_target();
@@ -260,10 +272,13 @@ fn unblock_one<K: Kernel>(io: &mut K, how: i32, only: Mask, copy_previous: bool,
         raw_signals::mask_members(target,before.blocked(),how,only,copy_previous);
         let call = raw_signals::mask_call(target,how,only,copy_previous);
         assert(call.input.members() =~= only.members());
-        io.mask_return(&before,n,sample);
+    }
+    let resumed = io.resume(Ghost(before),Ghost(n),Ghost(sample));
+    proof {
         let prior = before.blocked().members();
         assert(prior.difference(raw_signals::effective(only.members(),target is Musl)) =~= prior.remove(n));
     }
+    if resumed { Some(()) } else { None }
 }
 
 pub(super) open spec fn sampled_pending(n: i32, at: PendingSample, succeeded: bool) -> bool {
@@ -289,8 +304,9 @@ pub(super) open spec fn reset_disposition(before: State, succeeded: bool) -> usi
     if succeeded { 0 } else { before.disposition }
 }
 
-pub(super) open spec fn reset_effect<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
+pub(super) open spec fn reset_effect<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool, returned:bool) -> bool {
     &&& fixed(before,after)
+    &&& !returned ==> n == SIGABRT
     &&& if !abi::admitted(before.libc(),n) {
         !succeeded && unchanged(before,after,n)
     } else {
@@ -305,7 +321,7 @@ pub(super) open spec fn reset_effect<K: StateView>(before: &K, after: &K, n: i32
             let state = State { disposition, pending, blocked:blockable(before.state(n).blocked.union((Mask{word:u64::MAX}).members())) };
             &&& protected(before,after,n,u64::MAX,native)
             &&& after.state(n).disposition == disposition
-            &&& delivery(state,after,n,restored,before.job_control())
+            &&& delivery(state,after,n,restored,before.job_control(),returned)
         } else {
             let state = before.state(n);
             &&& after.chronology() == before.chronology().push(native)
@@ -344,7 +360,7 @@ pub(super) open spec fn installed_default<K: StateView>(before: &K, after: &K, n
     &&& after.state(n).blocked.contains(n) && sampled_pending(n,event->Action_2,succeeded) ==> after.state(n).pending
 }
 
-fn install_default<K: Kernel>(io: &mut K, number: i32, input: Action) -> (r: bool)
+fn install_default<K: Boundary>(io: &mut K, number: i32, input: Action) -> (r: bool)
     requires raw_sigaction::admitted(number), input.sa_sigaction == 0,
     ensures installed_default(old(io),final(io),number,input,r),
 {
@@ -358,15 +374,15 @@ fn install_default<K: Kernel>(io: &mut K, number: i32, input: Action) -> (r: boo
     result.is_ok()
 }
 
-proof fn finish_reset<K: StateView>(start: &K, pre_action: &K, post_action: &K, end: &K, n: i32, succeeded: bool, input: Action)
-    requires abi::admitted(start.libc(),n), input == default_request(start.libc(),n,start.siginterrupt(n)),
+proof fn finish_reset<K: StateView>(start: &K, pre_action: &K, post_action: &K, end: &K, n: i32, succeeded: bool, input: Action, returned:bool)
+    requires !returned ==> n == SIGABRT, abi::admitted(start.libc(),n), input == default_request(start.libc(),n,start.siginterrupt(n)),
         installed_default(pre_action,post_action,n,input,succeeded),
         fixed(start,pre_action), fixed(post_action,end),
         start.state(n).disposition == pre_action.state(n).disposition,
         if n == SIGABRT {
             &&& pre_action.state(n).blocked == blockable(start.state(n).blocked.union((Mask {word:u64::MAX}).members()))
             &&& pre_action.state(n).blocked.contains(n)
-            &&& delivery_at_mask(start,pre_action,n,pre_action.chronology().last()->PrivateMask_1)
+            &&& delivery_at_mask(start,pre_action,n,pre_action.chronology().last()->PrivateMask_1,true)
             &&& pre_action.chronology() == start.chronology().push(pre_action.chronology().last())
             &&& private_event(start,n,0,Mask {word:u64::MAX},pre_action.chronology().last())
             &&& end.chronology() == post_action.chronology().push(end.chronology().last())
@@ -375,9 +391,9 @@ proof fn finish_reset<K: StateView>(start: &K, pre_action: &K, post_action: &K, 
                 start.state(n).blocked
             } else { post_action.state(n).blocked }
             &&& end.state(n).disposition == post_action.state(n).disposition
-            &&& delivery_at_mask(post_action,end,n,end.chronology().last()->PrivateMask_1)
+            &&& delivery_at_mask(post_action,end,n,end.chronology().last()->PrivateMask_1,returned)
         } else { start == pre_action && post_action == end },
-    ensures reset_effect(start,end,n,succeeded),
+    ensures reset_effect(start,end,n,succeeded,returned),
 {
     let native = post_action.chronology().last();
     if n == SIGABRT {
@@ -388,10 +404,17 @@ proof fn finish_reset<K: StateView>(start: &K, pre_action: &K, post_action: &K, 
     }
 }
 
-fn protected_sigaction<K: Kernel>(io: &mut K, number: i32, input: Action) -> (r: bool)
+pub(super) open spec fn reset_reply<K:StateView>(before:&K,after:&K,n:i32,r:Option<bool>) -> bool {
+    match r {
+        Some(ok) => reset_effect(before,after,n,ok,true),
+        None => reset_effect(before,after,n,false,false) || reset_effect(before,after,n,true,false),
+    }
+}
+
+fn protected_sigaction<K: Boundary>(io: &mut K, number: i32, input: Action) -> (r: Option<bool>)
     requires abi::admitted(old(io).libc(),number),
         input == default_request(old(io).libc(),number,old(io).siginterrupt(number)),
-    ensures reset_effect(old(io),final(io),number,r),
+    ensures K::returning() ==> r is Some, reset_reply(old(io),final(io),number,r),
 {
     let ghost start = *io;
     assert((u64::MAX & (1u64 << 5u32)) != 0) by(bit_vector);
@@ -399,15 +422,15 @@ fn protected_sigaction<K: Kernel>(io: &mut K, number: i32, input: Action) -> (r:
     include!(concat!(env!("NATIVE_DELIVERY"), "/protected-sigaction.rs"))
 }
 
-fn musl_sigaction<K: Kernel>(io: &mut K, number: i32, input: Action) -> (r: bool)
+fn musl_sigaction<K: Boundary>(io: &mut K, number: i32, input: Action) -> (r: Option<bool>)
     requires old(io).libc() is Musl, 1 <= number < 127,
         input == default_request(Libc::Musl,number,false),
-    ensures reset_effect(old(io),final(io),number,r),
+    ensures K::returning() ==> r is Some, reset_reply(old(io),final(io),number,r),
 { include!(concat!(env!("NATIVE_DELIVERY"), "/musl-sigaction.rs")) }
 
-fn reset<K: Kernel>(io: &mut K, number: i32, handler: usize) -> (r: bool)
+fn reset<K: Boundary>(io: &mut K, number: i32, handler: usize) -> (r: Option<bool>)
     requires handler == 0, 1 <= number < 127,
-    ensures reset_effect(old(io),final(io),number,r),
+    ensures K::returning() ==> r is Some, reset_reply(old(io),final(io),number,r),
 {
     match io.exit_libc() {
         Libc::Gnu => { include!(concat!(env!("NATIVE_DELIVERY"), "/gnu-reset.rs")) },
@@ -418,31 +441,34 @@ fn reset<K: Kernel>(io: &mut K, number: i32, handler: usize) -> (r: bool)
 // On success the selected pending signal has to be considered at the
 // unmask boundary. A terminating action leaves no returning mask receipt.
 pub(super) proof fn terminal_at_unblock<K: StateView>(before: &K, after: &K, n: i32)
-    requires returning_unblock(before,after,n),
+    requires unblock_effect(before,after,n,true),
         before.state(n).pending && before.state(n).blocked.contains(n)
             || after.chronology().last()->Mask_2.signals.contains(n),
         action(before.state(n),n,before.job_control()) is Terminated,
     ensures after.chronology().last()->Mask_1 != 0,
 {}
 
-fn thread_send<K: Kernel>(io: &mut K, opcode: i64, args: [i64;6], Ghost(n): Ghost<i32>) -> (r: Result<(),i32>)
+fn thread_send<K: Boundary>(io: &mut K, opcode: i64, args: [i64;6], Ghost(n): Ghost<i32>) -> (r: Option<Result<(),i32>>)
     requires abi::admitted(old(io).libc(),n), (opcode,args) == thread_request(old(io),n),
-    ensures fixed(old(io),final(io)), sends(old(io),final(io),n,r is Ok),
-        r == native_stop::unit(final(io).chronology().last()->ExitSend_0.raw),
+    ensures fixed(old(io),final(io)), K::returning() ==> r is Some,
+        sends(old(io),final(io),n,r is None || r.unwrap() is Ok,r is Some),
+        r is Some ==> r.unwrap() == native_stop::unit(final(io).chronology().last()->ExitSend_0.raw),
 {
-    let raw = io.raw_send(opcode,args,Ghost(n));
-    match io.exit_libc() {
+    let (raw,returned) = io.raw_send(opcode,args,Ghost(n));
+    if !returned { return None; }
+    Some(match io.exit_libc() {
         Libc::Gnu => if raw < 0 { Err((-raw) as i32) } else { Ok(()) },
         Libc::Musl => {
             let (value,errno) = musl_return(raw);
             if value < 0 { Err(errno) } else { Ok(()) }
         },
-    }
+    })
 }
 
-fn gnu_raise<K: Kernel>(io: &mut K, number: i32) -> (r: Result<(), i32>)
+fn gnu_raise<K: Boundary>(io: &mut K, number: i32) -> (r: Option<Result<(), i32>>)
     requires old(io).libc() is Gnu, abi::admitted(old(io).libc(),number),
-    ensures fixed(old(io),final(io)), sends(old(io),final(io),number,r is Ok),
+    ensures fixed(old(io),final(io)), K::returning() ==> r is Some,
+        sends(old(io),final(io),number,r is None || r.unwrap() is Ok,r is Some),
 {
     let opcode = match io.linux_target().architecture() {
         Abi::Arm => include!(concat!(env!("NATIVE_DELIVERY"), "/aarch64-tgkill.rs")),
@@ -451,31 +477,40 @@ fn gnu_raise<K: Kernel>(io: &mut K, number: i32) -> (r: Result<(), i32>)
     include!(concat!(env!("NATIVE_DELIVERY"), "/gnu-raise.rs"))
 }
 
-pub(super) open spec fn musl_sends<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
+pub(super) open spec fn musl_sends<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool, returned:bool) -> bool {
     let initial = before.state(n);
     let entry = after.chronology()[before.chronology().len() as int]->PrivateMask_1;
     let start = State { blocked: blockable(initial.blocked.union((Mask { word: APP_MASK }).members())),
         pending:entry.signals.contains(n), ..initial };
     let (pending, sent) = send(start,n,before.job_control(),succeeded);
     let request = after.chronology()[before.chronology().len()+1int];
+    let prior = before.chronology();
+    let log = after.chronology();
+    let block = log[prior.len() as int];
     &&& initial.pending && initial.blocked.contains(n) ==> start.pending
-    &&& protected(before,after,n,APP_MASK,request)
-    &&& after.state(n).disposition == pending.disposition
-    &&& sent_to_caller(before,n,request,succeeded)
-    &&& !(sent is Terminated)
-    &&& delivery(pending,after,n,after.chronology().last()->PrivateMask_1,before.job_control())
+    &&& (settled(start,n,before.job_control()).1 is Terminated) == (!returned && log.len() == prior.len()+1)
+    &&& after.state(n).disposition == initial.disposition
+    &&& if !returned && log.len() <= prior.len()+2 {
+        &&& private_event(before,n,0,Mask {word:APP_MASK},block)
+        &&& after.state(n).blocked == start.blocked
+        &&& log == prior.push(block)
+            || log == prior.push(block).push(request) && succeeded && sent_to_caller(before,n,request,true)
+                && send(start,n,before.job_control(),true).1 is Terminated
+    } else {
+        &&& protected(before,after,n,APP_MASK,request)
+        &&& sent_to_caller(before,n,request,succeeded)
+        &&& !(sent is Terminated)
+        &&& delivery(pending,after,n,after.chronology().last()->PrivateMask_1,before.job_control(),returned)
+    }
 }
 
-fn musl_raise<K: Kernel>(io: &mut K, number: i32) -> (r: Result<(), i32>)
+fn musl_raise<K: Boundary>(io: &mut K, number: i32) -> (r: Option<Result<(), i32>>)
     requires old(io).libc() is Musl, abi::admitted(old(io).libc(),number),
-    ensures fixed(old(io),final(io)),
-        final(io).state(number).disposition == old(io).state(number).disposition,
-        final(io).chronology().len() == old(io).chronology().len() + 3,
-        musl_sends(old(io),final(io),number,r is Ok),
-        r is Ok ==> final(io).state(number).pending == final(io).state(number).blocked.contains(number),
-        !final(io).state(number).blocked.contains(number) ==> !final(io).state(number).pending,
-        r is Ok && !final(io).state(number).blocked.contains(number) ==>
-            !(action(old(io).state(number),number,old(io).job_control()) is Terminated),
+    ensures fixed(old(io),final(io)), K::returning() ==> r is Some,
+        match r {
+            Some(reply) => musl_sends(old(io),final(io),number,reply is Ok,true),
+            None => musl_sends(old(io),final(io),number,true,false) || musl_sends(old(io),final(io),number,false,false),
+        },
 {
     let opcode = match io.linux_target().architecture() {
         Abi::Arm => include!(concat!(env!("NATIVE_DELIVERY"), "/aarch64-tkill.rs")),
@@ -484,15 +519,15 @@ fn musl_raise<K: Kernel>(io: &mut K, number: i32) -> (r: Result<(), i32>)
     include!(concat!(env!("NATIVE_DELIVERY"), "/musl-raise.rs"))
 }
 
-pub(super) struct Exit<K: Kernel> {
+pub(super) struct Exit<K: Boundary> {
     native: K,
     stage: Ghost<ExitPhase>,
 }
 
-impl<K: Kernel> Exit<K> {
+impl<K: Boundary> Exit<K> {
     pub(super) closed spec fn thread(&self) -> K { self.native }
 
-    pub(super) fn from_return(mut native: K, status: WaitStatus) -> (exit: Self)
+    pub(super) fn from_return(mut native: K, status: WaitStatus) -> (exit: Self) where K:Kernel
         ensures exit.phase() is Ready, returning_cut(&native,&exit.thread(),status),
     {
         native.observe_return(status);
@@ -503,15 +538,26 @@ impl<K: Kernel> Exit<K> {
         ensures native == self.thread(),
     { self.native }
 
-    fn native_unblock(&mut self, signal: i32) -> (admitted: bool)
+    fn native_unblock(&mut self, signal: i32) -> (admitted: Option<bool>)
         requires 1 <= signal < 127,
         ensures final(self).stage@ == old(self).stage@, fixed(&old(self).native,&final(self).native),
-            admitted == abi::admitted(old(self).native.libc(),signal),
-            !admitted ==> final(self).native == old(self).native,
-            admitted ==> returning_unblock(&old(self).native,&final(self).native,signal),
+            K::returning() ==> admitted is Some,
+            (admitted == Some(false)) == !abi::admitted(old(self).native.libc(),signal),
+            admitted == Some(false) ==> final(self).native == old(self).native,
+            admitted != Some(false) ==> unblock_effect(&old(self).native,&final(self).native,signal,admitted is Some),
     {
         include!(concat!(env!("NATIVE_DELIVERY"), "/exit-unblock.rs"))
     }
+
+    fn attempt_reset(&mut self,signal:i32) -> (r:Option<bool>)
+        requires 1 <= signal < 127,
+        ensures K::returning() ==> r is Some, reset_reply(&old(self).native,&final(self).native,signal,r),
+    { include!(concat!(env!("NATIVE_DELIVERY"), "/exit-reset.rs")) }
+
+    fn attempt_raise(&mut self,signal:i32) -> (r:Option<Result<(),i32>>)
+        requires abi::admitted(old(self).native.libc(),signal),
+        ensures K::returning() ==> r is Some, raise_reply(&old(self).native,&final(self).native,signal,r),
+    { include!(concat!(env!("NATIVE_DELIVERY"), "/exit-raise.rs")) }
 }
 
 impl<K: Kernel> ExitIo for Exit<K> {
@@ -527,42 +573,52 @@ impl<K: Kernel> ExitIo for Exit<K> {
         let b = &self.native;
         match self.phase() {
             ExitPhase::Ready => false,
-            ExitPhase::Reset(n) => reset_effect(a,b,n,false) || reset_effect(a,b,n,true),
+            ExitPhase::Reset(n) => reset_effect(a,b,n,false,true) || reset_effect(a,b,n,true,true),
             ExitPhase::Refused(n) => !abi::admitted(a.libc(),n) && unchanged(a,b,n),
-            ExitPhase::Unblocked(n) => abi::admitted(a.libc(),n) && fixed(a,b) && returning_unblock(a,b,n),
-            ExitPhase::Raised(n) => raise_effect(a,b,n,false) || raise_effect(a,b,n,true),
+            ExitPhase::Unblocked(n) => abi::admitted(a.libc(),n) && fixed(a,b) && unblock_effect(a,b,n,true),
+            ExitPhase::Raised(n) => raise_effect(a,b,n,false,true) || raise_effect(a,b,n,true,true),
         }
     }
 
     fn reset(&mut self, signal: i32) {
-        let r = include!(concat!(env!("NATIVE_DELIVERY"), "/exit-reset.rs"));
+        proof { self.native.returns(); }
+        let r = self.attempt_reset(signal).unwrap();
         self.stage = Ghost(ExitPhase::Reset(signal));
-        assert(reset_effect(&old(self).native,&self.native,signal,r));
+        assert(reset_effect(&old(self).native,&self.native,signal,r,true));
         assert(self.step(old(self)));
     }
 
     fn unblock(&mut self, signal: i32) -> (admitted: bool) {
-        let admitted = self.native_unblock(signal);
+        proof { self.native.returns(); }
+        let admitted = self.native_unblock(signal).unwrap();
         self.stage = Ghost(if admitted { ExitPhase::Unblocked(signal) } else { ExitPhase::Refused(signal) });
         admitted
     }
 
     fn raise(&mut self, signal: i32) {
-        let r = include!(concat!(env!("NATIVE_DELIVERY"), "/exit-raise.rs"));
+        proof { self.native.returns(); }
+        let r = self.attempt_raise(signal).unwrap();
         self.stage = Ghost(ExitPhase::Raised(signal));
-        assert(raise_effect(&old(self).native,&self.native,signal,r is Ok));
+        assert(raise_effect(&old(self).native,&self.native,signal,r is Ok,true));
         assert(self.step(old(self)));
     }
 }
 
-pub(super) open spec fn raise_effect<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
+pub(super) open spec fn raise_effect<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool, returned:bool) -> bool {
     &&& fixed(before,after)
-    &&& if before.libc() is Gnu { sends(before,after,n,succeeded) } else { musl_sends(before,after,n,succeeded) }
+    &&& if before.libc() is Gnu { sends(before,after,n,succeeded,returned) } else { musl_sends(before,after,n,succeeded,returned) }
 }
 
-fn raise<K: Kernel>(io: &mut K, signal: i32) -> (r: Result<(),i32>)
+spec fn raise_reply<K:StateView>(before:&K,after:&K,n:i32,r:Option<Result<(),i32>>) -> bool {
+    match r {
+        Some(reply) => raise_effect(before,after,n,reply is Ok,true),
+        None => raise_effect(before,after,n,false,false) || raise_effect(before,after,n,true,false),
+    }
+}
+
+fn raise<K: Boundary>(io: &mut K, signal: i32) -> (r: Option<Result<(),i32>>)
     requires abi::admitted(old(io).libc(),signal),
-    ensures raise_effect(old(io),final(io),signal,r is Ok),
+    ensures K::returning() ==> r is Some, raise_reply(old(io),final(io),signal,r),
 {
     match io.exit_libc() {
         Libc::Gnu => gnu_raise(io,signal),
@@ -613,7 +669,7 @@ pub(super) open spec fn fatal_fallback<K:Kernel>(status:WaitStatus, before:&Exit
 }
 
 proof fn surviving_send<K:Kernel>(a:&K, b:&K, n:i32)
-    requires raise_effect(a,b,n,true), !a.state(n).blocked.contains(n), !b.state(n).blocked.contains(n),
+    requires raise_effect(a,b,n,true,true), !a.state(n).blocked.contains(n), !b.state(n).blocked.contains(n),
     ensures !(action(a.state(n),n,a.job_control()) is Terminated),
 {}
 
@@ -661,7 +717,7 @@ pub(super) proof fn explain_fallback<K:Kernel>(status:WaitStatus, before:&Exit<K
                 } else if z.state(n).blocked.contains(n) {
                     assert(explains_return(state,n,log,log.len()-1));
                     return;
-                } else if raise_effect(&c,&z,n,true) {
+                } else if raise_effect(&c,&z,n,true,true) {
                     surviving_send(&c,&z,n);
                 } else {
                     assert(explains_return(state,n,log,k));
@@ -671,6 +727,139 @@ pub(super) proof fn explain_fallback<K:Kernel>(status:WaitStatus, before:&Exit<K
             }
         }
     }
+}
+
+// The suffix at each observation ends exactly at the effect which did
+// not resume the thread. A rejected signal takes no mask or send step.
+pub(super) open spec fn propagation<K:Boundary>(a:&K,b:&K,c:&K,z:&K,n:i32,returned:bool) -> bool {
+    if !abi::admitted(a.libc(),n) {
+        returned && unchanged(a,z,n)
+    } else if !returned && reset_reply(a,z,n,None) {
+        true
+    } else {
+        &&& reset_effect(a,b,n,true,true) || reset_effect(a,b,n,false,true)
+        &&& fixed(b,c)
+        &&& if !returned && *c == *z {
+            unblock_effect(b,z,n,false)
+        } else {
+            &&& unblock_effect(b,c,n,true)
+            &&& raise_effect(c,z,n,true,returned) || raise_effect(c,z,n,false,returned)
+        }
+    }
+}
+
+pub(super) open spec fn witnessed<K:Boundary>(a:&K,z:&K,n:i32,returned:bool) -> bool {
+    exists|b:K,c:K| #[trigger] propagation(a,&b,&c,z,n,returned)
+}
+
+pub(super) open spec fn reached<K:Boundary>(a:&K,z:&K,status:WaitStatus,result:Option<i32>) -> bool {
+    &&& result is Some ==> result == Some(completion::returning_code(status))
+    &&& match status.cause() {
+        Termination::Signal(n) => witnessed(a,z,n,result is Some),
+        _ => *a == *z && result is Some,
+    }
+}
+
+proof fn record<K:Boundary>(a:&K,b:&K,c:&K,z:&K,n:i32,status:WaitStatus)
+    requires status.cause() == Termination::Signal(n), propagation(a,b,c,z,n,true),
+    ensures reached(a,z,status,Some(completion::returning_code(status))),
+{
+    assert(witnessed(a,z,n,true));
+}
+
+pub(super) open spec fn fatal_prefix<K:Boundary>(a:&K,z:&K,n:i32) -> bool {
+    let log = z.chronology();
+    let prior = a.chronology().len();
+    &&& wake::prefix(a.chronology(),log) && prior < log.len()
+    &&& action(z.state(n),n,z.job_control()) == Observation::Terminated(n)
+    &&& !z.state(n).blocked.contains(n) || immutable(n)
+    &&& match log.last() {
+        NativeEvent::Mask(call,_,sample) => call.how == 1 && call.input.members() == ISet::empty().insert(n)
+            && sample.signals.contains(n),
+        NativeEvent::PrivateMask(call,sample,signal,_) => signal == n && sample.signals.contains(n)
+            && (call.how == 2 || call.how == 0 && immutable(n)),
+        NativeEvent::ExitSend(_) => (a.libc() is Gnu || immutable(n)) && sent_to_caller(a,n,log.last(),true),
+        _ => false,
+    }
+    &&& forall|at:int| prior <= at < log.len()-1 ==> {
+        &&& !exposes(n,#[trigger] log[at])
+        &&& log[at] is ExitSend ==> a.libc() is Musl && at+2 == log.len() && log.last() is PrivateMask
+    }
+}
+
+proof fn first_delivery<K:Boundary>(a:&K,b:&K,c:&K,z:&K,n:i32)
+    requires propagation(a,b,c,z,n,false),
+    ensures fatal_prefix(a,z,n),
+{
+    let log = z.chronology();
+    let prior = a.chronology().len();
+    if a.libc() is Musl {
+        assert((APP_MASK & (1u64 << ((n-1) as u32))) != 0) by(bit_vector)
+            requires 1 <= n <= 64, n != 32, n != 33, n != 34;
+        assert((Mask {word:APP_MASK}).members().contains(n));
+    }
+    assert forall|at:int| prior <= at < log.len()-1 implies {
+        &&& !exposes(n,#[trigger] log[at])
+        &&& log[at] is ExitSend ==> a.libc() is Musl && at+2 == log.len() && log.last() is PrivateMask
+    } by {
+        if reset_reply(a,z,n,None) {
+            assert(at == prior || at == prior + 1);
+        } else if at < b.chronology().len() {
+            assert(log[at] == b.chronology()[at]);
+            if at != prior { assert(n == SIGABRT); }
+        } else if at == b.chronology().len() {
+            assert(log[at] == c.chronology().last());
+        }
+    }
+}
+
+// The source lift supplies snapshots only at the operation just reached.
+// The result is forwarded intact. None short-circuits the subsequent call.
+fn advance<K:Boundary,T>(reply:Option<T>, n:i32, Ghost(cuts):Ghost<(K,K,K,K)>) -> (r:Option<T>)
+    requires reply is None ==> propagation(&cuts.0,&cuts.1,&cuts.2,&cuts.3,n,false),
+    ensures r == reply, r is None ==> witnessed(&cuts.0,&cuts.3,n,false) && fatal_prefix(&cuts.0,&cuts.3,n),
+{
+    proof { if reply is None { first_delivery(&cuts.0,&cuts.1,&cuts.2,&cuts.3,n); } }
+    reply
+}
+
+fn propagate<K:Boundary>(io:&mut Exit<K>, status:WaitStatus) -> (r:Option<i32>)
+    requires old(io).stage@ is Ready,
+    ensures reached(&old(io).native,&final(io).native,status,r),
+        r is None ==> (status.cause() matches Termination::Signal(n)
+            && fatal_prefix(&old(io).native,&final(io).native,n)),
+{ include!(concat!(env!("NATIVE_DELIVERY"), "/propagation.rs")) }
+
+// The observation keeps a snapshot. A terminal receipt carries no
+// executable thread that could issue another request.
+pub(super) fn observed_status<K:Boundary>(native:K,status:WaitStatus) -> (r:(Option<i32>,Ghost<K>))
+    ensures reached(&native,&r.1@,status,r.0),
+        r.0 is None ==> (status.cause() matches Termination::Signal(n) && fatal_prefix(&native,&r.1@,n)),
+{
+    let mut exit = Exit { native, stage:Ghost(ExitPhase::Ready) };
+    let io = &mut exit;
+    let result = include!(concat!(env!("NATIVE_DELIVERY"), "/observed-exit.rs"));
+    (result,Ghost(exit.native))
+}
+
+// A blocked SIGUSR1 was pending at a successful public unblock. Both
+// linked mask encodings supply this cut, with no subsequent raise.
+proof fn pending_usr1(target:crate::native_fcntl::Target) {
+    let only = Mask { word:512 };
+    let signal = 10i32;
+    let call = raw_signals::mask_call(target,1,only,false);
+    let sample = PendingSample { at:1, signals:ISet::empty().insert(signal) };
+    let event = NativeEvent::Mask(call,0,sample);
+    let blocked = raw_signals::changed(only,1,call.input);
+    let at = State { disposition:0,blocked:blocked.members(),pending:sample.signals.contains(signal) };
+    assert((512u64 & (1u64 << 9u32)) != 0 && (512u64 & !0x180000000u64) == 512u64
+        && (512u64 & !(512u64 & !0x40100u64)) == 0u64) by(bit_vector);
+    assert(only.members().contains(signal));
+    assert(call.input.word == only.word);
+    blocked.empty();
+    assert(exposes(signal,event));
+    assert(observed(settled(at,signal,false).1,false,false));
+    assert(!observed(settled(at,signal,false).1,true,true));
 }
 
 pub(super) fn exit_status<K: Kernel>(io: &mut Exit<K>, status: WaitStatus) -> (r: i32)

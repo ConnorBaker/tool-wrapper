@@ -2,7 +2,7 @@
 
 use super::{Call, Error, Write, Writer, all, fill, written};
 use crate::staged::{OpenFile, same_descriptor};
-use crate::transfers::{READ_LIMIT, Raw, narrow, unsigned};
+use crate::transfers::{self, History, READ_LIMIT, Raw, narrow, unsigned};
 use vstd::prelude::*;
 
 verus! {
@@ -61,6 +61,17 @@ impl<K: Kernel> OpenFile for Scoped<K> {
     fn raw_slot(&self) -> u32 { self.0.raw_slot() }
 }
 
+impl<K:Kernel> History for Scoped<K> {
+    open spec fn follows(&self, earlier:&Self) -> bool {
+        &&& earlier.0.slot() == self.0.slot()
+        &&& transfers::recorded((earlier.0.calls(),earlier.0.errno_reads()),(self.0.calls(),self.0.errno_reads()),
+            self.0.slot() as int,|s:Seq<u8>| s.len())
+    }
+    proof fn initial(&self) {
+        transfers::unchanged((self.0.calls(),self.0.errno_reads()),self.0.slot() as int,|s:Seq<u8>| s.len());
+    }
+}
+
 impl<K:Kernel> Writer for Scoped<K> {
     type Frame = K::WriteFrame;
     closed spec fn write_frame(&self) -> Self::Frame { self.0.write_frame() }
@@ -81,10 +92,12 @@ impl<K:Kernel> Writer for Scoped<K> {
         proof {
             let events = self.0.calls();
             let last = events.last();
-            assert(last.fd == fd && last.count == if buf.len() < READ_LIMIT {buf.len()} else {READ_LIMIT});
-            assert(self.0.errno_reads() == before.errno_reads() + if last.raw == -1 { 1int } else { 0int });
             assert(call(last) == Call {at:off, buf:Write {bytes:buf@, attempted:count}, reply:result});
             assert(self.calls() =~= before.calls().map_values(|c:RawCall| call(c)).push(call(last)));
+            assert forall|start:&Self| old(self).follows(start) implies #[trigger] self.follows(start) by {
+                transfers::append((start.0.calls(),start.0.errno_reads()),(old(self).0.calls(),old(self).0.errno_reads()),
+                    (events,self.0.errno_reads()),fd as int,|s:Seq<u8>| s.len());
+            }
             if last.raw == -1 && signed < 0 {
                 assert forall|i:int| 0 <= i < before.bytes().len()
                     implies #[trigger] self.0.bytes()[i] == before.bytes()[i] by {}
@@ -101,7 +114,7 @@ pub(crate) closed spec fn writing<K:Kernel>(before:&Scoped<K>, after:&Scoped<K>,
 
 pub(crate) fn write_file<K:Kernel>(k:K, bytes:&[u8], offset:u64) -> (r: (Result<(),Error>, Scoped<K>))
     requires offset + bytes.len() <= u64::MAX, offset + bytes.len() <= k.bytes().len(),
-    ensures writing(&Scoped(k),&r.1,offset,bytes@,r.0),
+    ensures writing(&Scoped(k),&r.1,offset,bytes@,r.0), r.1.follows(&Scoped(k)),
         r.1.0.write_frame() == k.write_frame(),
         same_descriptor(&k,&r.1.0), r.1.0.buffered() == k.buffered(),
         crate::file_bytes::positioned_write(k.bytes(),offset,bytes@,r.1.0.bytes(),k.buffered(),r.0),

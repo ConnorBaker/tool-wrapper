@@ -116,7 +116,7 @@ proof_trait! {
             // Count lost bindings, never successful acquisitions. An open can
             // race immediately. A later mismatch retries only after close.
             spec fn rebindings(&self) -> nat;
-            spec fn opened(&self, start: Self, h: Self::Handle) -> bool;
+            spec fn opening(&self, start: Self, r: Result<Option<Self::Handle>,Self::Error>) -> bool;
             spec fn superseded(&self, start: Self, h: Self::Handle) -> bool;
         }
         type Handle;
@@ -146,7 +146,7 @@ proof_trait! {
                             Descriptor{description:Self::description(h),close_on_exec:true}),
                 },
                 result == Ok(None) ==> final(self).rebindings() < old(self).rebindings(),
-                result matches Ok(Some(h)) ==> final(self).opened(*old(self),h),
+                final(self).opening(*old(self),result),
         }
 
         fn discard(&mut self, h: Self::Handle) -> (r: ()) {
@@ -169,7 +169,7 @@ proof_trait! {
                 result matches Ok(d) ==> d == final(self).observed(*h),
                 final(self).candidate() == old(self).candidate(), final(self).locked() == old(self).locked(),
                 final(self).anchored() == old(self).anchored(), final(self).spelling() == old(self).spelling(),
-                forall|start:Self| #[trigger] old(self).opened(start,*h) ==> final(self).opened(start,*h),
+                forall|start:Self| #[trigger] old(self).opening(start,Ok(Some(*h))) ==> final(self).opening(start,Ok(Some(*h))),
         }
 
         fn lock(&mut self, h: &Self::Handle) -> (result: Result<(), Self::Error>) {
@@ -181,7 +181,7 @@ proof_trait! {
                 final(self).candidate() == old(self).candidate(),
                 final(self).spelling()==old(self).spelling(),
                 result is Ok ==> final(self).locked() == Some(*h),
-                forall|start:Self| #[trigger] old(self).opened(start,*h) ==> final(self).opened(start,*h),
+                forall|start:Self| #[trigger] old(self).opening(start,Ok(Some(*h))) ==> final(self).opening(start,Ok(Some(*h))),
         }
 
         fn path_identity(&mut self) -> (result: Result<Option<FileIdentity>, Self::Error>) {
@@ -196,7 +196,7 @@ proof_trait! {
                 result matches Ok(binding) ==> {
                     let h=old(self).locked().unwrap();
                     binding != Some(old(self).observed(h).identity) ==>
-                        forall|start:Self| #[trigger] old(self).opened(start,h) ==> final(self).superseded(start,h)
+                        forall|start:Self| #[trigger] old(self).opening(start,Ok(Some(h))) ==> final(self).superseded(start,h)
                 },
         }
 
@@ -276,7 +276,7 @@ verus! {
     ensures native_commit::retains(&old(io).physical(),&final(io).physical()),
         final(io).failed()==failure(r), final(io).consistent(), final(io).original()==old(io).original(), admitted(final(io).admission().skip(old(io).admission().len() as int),*dir,owner,r),
         final(io).anchored(), final(io).spelling()==old(io).spelling(),
-        forall|start:A| #[trigger] old(io).opened(start,*dir) ==> final(io).opened(start,*dir),
+        forall|start:A| #[trigger] old(io).opening(start,Ok(Some(*dir))) ==> final(io).opening(start,Ok(Some(*dir))),
         final(io).candidate() == old(io).candidate(), final(io).descriptors()==old(io).descriptors(),
         final(io).listing_cursor()==old(io).listing_cursor(),
         r matches Ok(d) ==> final(io).locked() == Some(*dir) && d == final(io).observed(*dir) && permitted(&d,owner),
@@ -385,7 +385,7 @@ pub(super) fn acquire<A: Acquire>(
     ensures native_commit::retains(&old(io).physical(),&final(io).physical()),
         final(io).failed()==failure(r), final(io).consistent(), final(io).original()==old(io).original(), final(io).anchored(), final(io).spelling() == old(io).spelling(),
         final(io).candidate() == Some(*dir),
-        r==Ok(false) ==> forall|start:A| #[trigger] old(io).opened(start,*dir) ==> final(io).superseded(start,*dir),
+        r==Ok(false) ==> forall|start:A| #[trigger] old(io).opening(start,Ok(Some(*dir))) ==> final(io).superseded(start,*dir),
         final(io).descriptors()==old(io).descriptors(), final(io).listing_cursor() is None,
         r == Ok(false) ==> final(receipt)@ is None,
         r == Ok(true) ==> final(io).locked() == Some(*dir)

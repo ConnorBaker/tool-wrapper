@@ -2,7 +2,7 @@
 
 use crate::elf_exact_read::{self as exact, Reader};
 use crate::staged::{OpenFile, same_descriptor};
-use crate::transfers::{READ_LIMIT, Raw, narrow, unsigned};
+use crate::transfers::{self, History, READ_LIMIT, Raw, narrow, unsigned};
 use vstd::iset::ISet;
 use vstd::prelude::*;
 
@@ -53,6 +53,20 @@ pub(crate) open spec fn project(fd: i32, trace: Seq<Call>) -> Seq<exact::Call> {
     trace.filter(|c: Call| c.fd == fd).map_values(|c: Call| lift(c))
 }
 pub(crate) struct Scoped<K: Kernel>(pub(crate) K);
+
+impl<K:Kernel> History for Scoped<K> {
+    open spec fn follows(&self, earlier:&Self) -> bool {
+        &&& earlier.0.fd() == self.0.fd()
+        &&& project(self.0.fd(),self.0.calls()).len() - project(earlier.0.fd(),earlier.0.calls()).len()
+            == self.0.calls().len() - earlier.0.calls().len()
+        &&& transfers::recorded((earlier.0.calls(),earlier.0.errno_reads()),(self.0.calls(),self.0.errno_reads()),
+            self.0.fd() as int,|n:usize| n as nat)
+    }
+    proof fn initial(&self) {
+        transfers::unchanged((self.0.calls(),self.0.errno_reads()),self.0.fd() as int,|n:usize| n as nat);
+    }
+}
+
 impl<K: Kernel> exact::Reader for Scoped<K> {
     open spec fn image(&self) -> Seq<u8> { self.0.bytes() }
     closed spec fn descriptor(&self) -> i32 { self.0.fd() }
@@ -70,7 +84,6 @@ impl<K: Kernel> exact::Reader for Scoped<K> {
     fn read_at(&mut self, buf: &mut [u8], off: u64) -> Result<usize, exact::Error> {
         let fd = self.0.descriptor();
         let ghost old_events = self.0.calls();
-        let ghost old_errno = self.0.errno_reads();
         let count = include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/read_count.rs"));
         assert(READ_LIMIT == i64::MAX as usize);
         let signed = #[verifier::truncate] (off as i64);
@@ -81,8 +94,6 @@ impl<K: Kernel> exact::Reader for Scoped<K> {
         proof {
             let events = self.0.calls();
             let c = events.last();
-            assert(c.fd == fd && c.count == if buf.len() < READ_LIMIT { buf.len() } else { READ_LIMIT });
-            assert(self.0.errno_reads() == old_errno + if c.raw == -1 { 1int } else { 0int });
             let logical = exact::Call { at: off, buf: buf.len(), reply: result };
             assert(((off as i64) as u64) == off) by (bit_vector);
             assert(unsigned(signed) == off);
@@ -91,6 +102,10 @@ impl<K: Kernel> exact::Reader for Scoped<K> {
             old_events.lemma_filter_push(c, |x: Call| x.fd == fd);
             assert(project(fd, events) =~= project(fd, old_events).push(logical));
             assert(self.0.allowed().contains(events));
+            assert forall|start:&Self| old(self).follows(start) implies #[trigger] self.follows(start) by {
+                transfers::append((start.0.calls(),start.0.errno_reads()),(old(self).0.calls(),old(self).0.errno_reads()),
+                    (events,self.0.errno_reads()),fd as int,|n:usize| n as nat);
+            }
         }
         result
     }

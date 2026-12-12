@@ -110,9 +110,11 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
     }
 }
 
-impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> index::TableIo for Archive<R> {
+impl<R> index::Reader for Archive<R> {
     type Error = io::Error;
+}
 
+impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> index::TableIo for Archive<R> {
     fn read(&mut self, start: u64, size: u64) -> io::Result<Vec<u8>> {
         if !matches!(start.checked_add(size), Some(end) if end <= self.size) {
             return Err(malformed());
@@ -149,7 +151,7 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
         HashSet::new()
     }
 
-    fn remember(&self, seen: &mut HashSet<[u8; 16]>, key: [u8; 16]) -> io::Result<bool> {
+    fn remember(&mut self, seen: &mut HashSet<[u8; 16]>, key: [u8; 16]) -> io::Result<bool> {
         seen.try_reserve(1).map_err(io::Error::other)?;
         Ok(seen.insert(key))
     }
@@ -158,7 +160,7 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
         layout::read_header(&mut self.read, offset)
     }
 
-    fn reserve(&self, headers: &mut Vec<index::Indexed>) -> io::Result<()> {
+    fn reserve(&mut self, headers: &mut Vec<index::Indexed>) -> io::Result<()> {
         headers.try_reserve(1).map_err(io::Error::other)
     }
 

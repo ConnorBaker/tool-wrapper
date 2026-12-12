@@ -24,16 +24,16 @@ runCommand "tool-wrapper-archive-api-source" { } ''
       sed 's/self.size/self.archive.size/g;s/self.thin/self.archive.thin/g;s/\&mut visit)/visit)/' > "$out/thin.rs"
     body '^    fn read[(]&mut self, start:' |
       sed 's/self.size/self.archive.size/g;s/malformed()/Error::Malformed/g;s/map_err(|_| Error::Malformed)/map_err(size_error)/;
-          s/bytes.try_reserve_exact(\(.*\)).map_err(io::Error::other)/self.alloc.vector(\&mut bytes, \1, true).map_err(reserve_error)/;
+          s/bytes.try_reserve_exact(\(.*\)).map_err(io::Error::other)/self.vector(\&mut bytes, \1, true).map_err(reserve_error)/;
           s/bytes.resize(\(.*\), \(.*\))/self.alloc.resize(\&mut bytes, \1, \2)/;
           s/(self.read)(\(.*\), \&mut bytes)/self.table_bytes(\1, \&mut bytes).map_err(read_error)/;
           /Ok(bytes)/i\        proof! { if size == 0 { assert(self.image().subrange(start as int,start as int) =~= bytes@); } }' > "$out/table.rs"
     body '^    fn new_seen[(]' |
       sed 's/HashSet::new()/keys::new_set(\&self.alloc)/' > "$out/new_seen.rs"
     body '^    fn remember[(]' |
-      sed 's/seen.try_reserve(\(.*\)).map_err(io::Error::other)/keys::try_reserve(\&self.alloc, seen, \1).map_err(key_reserve_error)/;s/seen.insert(\(.*\))/keys::insert_reserved(\&self.alloc, seen, \1)/' > "$out/remember.rs"
+      sed 's/seen.try_reserve(\(.*\)).map_err(io::Error::other)/self.reserve_key(seen, \1).map_err(key_reserve_error)/;s/seen.insert(\(.*\))/keys::insert_reserved(\&self.alloc, seen, \1)/' > "$out/remember.rs"
     body '^    fn reserve[(]' |
-      sed 's/headers.try_reserve(\(.*\)).map_err(io::Error::other)/self.alloc.vector(headers, \1, false).map_err(reserve_error)/' > "$out/reserve.rs"
+      sed 's/headers.try_reserve(\(.*\)).map_err(io::Error::other)/self.vector(headers, \1, false).map_err(reserve_error)/' > "$out/reserve.rs"
     body '^    fn malformed[(]&self' |
       sed 's/^        malformed()$/        Error::Malformed/' > "$out/malformed.rs"
     body '^    fn read_header[(]' |

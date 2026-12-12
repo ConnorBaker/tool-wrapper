@@ -19,20 +19,20 @@ body() {
 }
 
 body '614p' std/src/collections/hash/set.rs |
-  sed 's/self.base.try_reserve(/set_reserve(buckets, data, /' > "$out/std_set_reserve.rs"
+  sed 's/self.base.try_reserve(/set_reserve(buckets, data, refusal, /' > "$out/std_set_reserve.rs"
 body '3081,3088p' std/src/collections/hash/map.rs |
   sed 's/hashbrown::TryReserveError::/Failure::/g;s/TryReserveErrorKind::/Failure::/g;s/, non_exhaustive: ()//;s/\.into()//' > "$out/std_reserve_error.rs"
 body '661p' "$brown/set.rs" |
-  sed 's/self.map.try_reserve(/map_reserve(buckets, data, /' > "$out/brown_set_reserve.rs"
+  sed 's/self.map.try_reserve(/map_reserve(buckets, data, refusal, /' > "$out/brown_set_reserve.rs"
 body '1132,1133p' "$brown/map.rs" |
-  sed 'N;s/self.table\n.*\.try_reserve(additional, make_hasher::<_, V, S>(\&self.hash_builder))/raw_reserve(buckets, data, additional, buckets.builder(data))/;P;D' > "$out/brown_map_reserve.rs"
+  sed 'N;s/self.table\n.*\.try_reserve(additional, make_hasher::<_, V, S>(\&self.hash_builder))/raw_reserve(buckets, data, refusal, additional, buckets.builder(data))/;P;D' > "$out/brown_map_reserve.rs"
 body '929,935p' "$brown/raw.rs" |
-  sed 's/self.table.growth_left/room/;s/unsafe { self.reserve_rehash(additional, hasher, Fallibility::Fallible) }/reserve_rehash(buckets, data, additional, items, room, bucket_mask, builder)/' > "$out/raw_reserve.rs"
+  sed 's/self.table.growth_left/room/;s/unsafe { self.reserve_rehash(additional, hasher, Fallibility::Fallible) }/reserve_rehash(buckets, data, refusal, additional, items, room, bucket_mask, builder)/' > "$out/raw_reserve.rs"
 body '183,190p' "$brown/raw.rs" > "$out/bucket_capacity.rs"
 body '2752,2792p' "$brown/raw.rs" |
   sed 's/self.items/items/;s/fallibility.capacity_overflow()/Failure::CapacityOverflow/;s/self.bucket_mask/bucket_mask/;
     s/unsafe {/\{/;s/self.rehash_in_place(hasher, layout.size, drop)/insert_only_rehash(buckets,data)/;
-    s/self.resize_inner(/transfer::resize(buckets, data,/;
+    s/self.resize_inner(/transfer::resize(buckets, data, refusal,/;
     /^[[:space:]]*alloc,$/d; s/^\([[:space:]]*usize::max.*\),$/\1, builder/;
     /^[[:space:]]*hasher,$/d; /^[[:space:]]*fallibility,$/d; /^[[:space:]]*layout,$/d' > "$out/raw_rehash.rs"
 
@@ -52,7 +52,7 @@ grep -Fxq '            .find_or_find_insert_index(hash, equivalent, hasher)' "$b
 {
   printf 'verus_exec_expr!({\n'
   sed -n '2898p' "$brown/raw.rs" |
-    sed 's/self.prepare_resize(alloc, layout, \(.*\), fallibility)/buckets.allocate(data, \1)/'
+    sed 's/let mut new_table = self.prepare_resize(alloc, layout, \(.*\), fallibility)/let allocation = buckets.allocate(data, \1);\n        proof { *refusal = Ghost(allocation.err()); }\n        let mut new_table = allocation/'
   sed -n '2904p' "$brown/raw.rs" |
     sed 's/for full_byte_index in self.full_buckets_indices() {/let mut walk = cursor::start(buckets, data, items);/'
   cat <<'LAW'

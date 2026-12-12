@@ -193,31 +193,35 @@ pub(crate) trait Runtime<P: Path,E>: Sized {
     fn reader(&self) -> (io:Self::Reader)
         ensures !(io.errno_state() is Pending), Self::Reader::installed_path(io.frame()) == self.target(),
             self.target().len() < isize::MAX;
-    type Stderr: ErrorLine<Error<E>>;
-    fn stderr(&self) -> (io:Self::Stderr)
-        ensures diag::returning_ready(&io);
+    // Each lock samples the current process. The callback is free to
+    // replace or close the earlier stderr and to change signal policy.
+    type Actor: diag::Actor<Stderr: ErrorLine<Error<E>>>;
+    spec fn locks(&self) -> Seq<Self::Actor>;
+    fn at_lock(&mut self) -> (actor:Self::Actor)
+        ensures final(self).target() == old(self).target(),
+            final(self).locks() == old(self).locks().push(actor);
 }
 
-// Acquire the live writer only when an error is reported. The callback
-// may have changed both the descriptor table and the signal state.
-type Line<W,E> = (Seq<u8>,Error<E>,W,W,WriteResult);
+type Line<K,E> = (Seq<u8>,Error<E>,K,WriteResult);
 
-spec fn reported<W:ErrorLine<Error<E>>,E>(line:Line<W,E>,label:Seq<u8>,error:Error<E>) -> bool {
-    let text = W::lossy_label(label) + b" wrapper: error: "@ + W::display(error) + b"\n"@;
-    &&& line.0 == label && line.1 == error
-    &&& diag::stderr_returned(&line.2,&line.3)
-    &&& diag::printed(&line.2,&line.3,text,line.4)
-}
-
-fn report_line<W:ErrorLine<Error<E>>,E>(mut io:W,label:&[u8],error:Error<E>) -> (line:Ghost<Line<W,E>>)
-    requires diag::returning_ready(&io),
-    ensures reported(line@,label@,error),
+spec fn reported<K:diag::Actor,E>(before:&K,line:Line<K,E>,label:Seq<u8>,error:Error<E>) -> bool
+    where K::Stderr: ErrorLine<Error<E>>,
 {
-    let ghost before = io;
+    let text = K::Stderr::lossy_label(label) + b" wrapper: error: "@ + K::Stderr::display(error) + b"\n"@;
+    &&& line.0 == label && line.1 == error
+    &&& diag::actor_frame(before,&line.2)
+    &&& diag::actor_message(before,&line.2,text,line.3)
+}
+
+fn report_line<K:diag::Actor,E>(mut actor:K,label:&[u8],error:Error<E>) -> (line:Ghost<Line<K,E>>)
+    where K::Stderr: ErrorLine<Error<E>>,
+    ensures reported(&actor,line@,label@,error),
+{
+    let io = actor.stderr_mut();
     let prefix:&[u8] = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/startup_text.rs"));
     let parts = io.line_fragments(Some(label),prefix,&error);
-    let reply = diag::write_fragments(&mut io,parts.as_slice());
-    Ghost((label@,error,before,io,reply))
+    let reply = diag::write_fragments(io,parts.as_slice());
+    Ghost((label@,error,actor,reply))
 }
 
 spec fn diagnostic_label<P: Path>(invocation: Invocation, launcher: Option<P>) -> Seq<u8> {
@@ -261,9 +265,12 @@ impl<I,P> Startup<I,P> {
         include!(concat!(env!("LIBRARY_ENTRY"), "/invoke.rs"))
     }
 
-    fn report_startup<E>(&self, error: Error<E>) -> (line:Ghost<Line<I::Stderr,E>>)
+    fn report_startup<E>(&mut self, error: Error<E>) -> (line:Ghost<Line<I::Actor,E>>)
         where I: Runtime<P,E>, P: Path,
-        ensures reported(line@,diagnostic_label(self.invocation,self.launcher),error),
+        ensures final(self).invocation==old(self).invocation, final(self).launcher==old(self).launcher,
+            final(self).io.target()==old(self).io.target(),
+            final(self).io.locks()==old(self).io.locks().push(final(self).io.locks().last()),
+            reported(&final(self).io.locks().last(),line@,diagnostic_label(old(self).invocation,old(self).launcher),error),
     {
         include!(concat!(env!("LIBRARY_ENTRY"), "/report.rs"))
     }
@@ -271,7 +278,7 @@ impl<I,P> Startup<I,P> {
 
 
 type Events<P,C,E> = Seq<entry::Event<Launch<P>,Tool,C,Error<E>>>;
-type Frame = (Invocation, Seq<Vec<u8>>, Seq<u8>);
+type Frame<K> = (Invocation, Seq<Vec<u8>>, Seq<u8>, Seq<K>);
 
 spec fn launcher_path<P,E>(mode: Invocation, launch: Option<Launch<P>>) -> Option<P> {
     match (mode, launch) { (Invocation::Launcher, Some((_,launch))) => Some(launch.path), _ => None }
@@ -286,10 +293,10 @@ spec fn trace_launcher<P, C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(mode: Invo
     }
 }
 
-spec fn valid_event<P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(
-    frame: Frame, log:Seq<Lookup<i32>>, event: entry::Event<Launch<P>,Tool,C,Error<E>>,
+spec fn valid_event<K,P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(
+    frame: Frame<K>, log:Seq<Lookup<i32>>, event: entry::Event<Launch<P>,Tool,C,Error<E>>,
 ) -> bool {
-    let (invocation, words, target) = frame;
+    let (invocation, words, target, _) = frame;
     match event {
         entry::Event::Resolved(result) => resolved(invocation,words,target,log,result),
         entry::Event::Prepared((argv0, launch), result) =>
@@ -299,21 +306,26 @@ spec fn valid_event<P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(
     }
 }
 
-spec fn diagnostic<P:Path,C:FnOnce(Tool) -> Result<i32,Error<E>>,E,W:ErrorLine<Error<E>>>(
-    frame:Frame, events:Events<P,C,E>, line:Option<Line<W,E>>,
-) -> bool {
+spec fn diagnostic<P:Path,C:FnOnce(Tool) -> Result<i32,Error<E>>,E,K:diag::Actor>(
+    frame:Frame<K>, events:Events<P,C,E>, locks:Seq<K>, line:Option<Line<K,E>>,
+) -> bool
+    where K::Stderr: ErrorLine<Error<E>>,
+{
     if events.len() > 0 && events.last() is Reported {
-        line matches Some(attempt) && reported(attempt,diagnostic_label(frame.0,trace_launcher(frame.0,events)),events.last()->Reported_0)
-    } else { line is None }
+        &&& locks == frame.3.push(locks.last())
+        &&& line matches Some(attempt) &&
+            reported(&locks.last(),attempt,diagnostic_label(frame.0,trace_launcher(frame.0,events)),events.last()->Reported_0)
+    } else { line is None && locks == frame.3 }
 }
 
 #[verifier::reject_recursive_types(E)]
 struct Checked<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> {
     startup: Startup<I,P>,
+    initial_locks: Ghost<Seq<I::Actor>>,
     initial_words: Ghost<Seq<Vec<u8>>>,
     original: Option<Vec<Vec<u8>>>,
     log: Ghost<Seq<Lookup<i32>>>,
-    line: Ghost<Option<Line<I::Stderr,E>>>,
+    line: Ghost<Option<Line<I::Actor,E>>>,
     events: Ghost<Events<P,C,E>>,
 }
 
@@ -321,13 +333,13 @@ impl<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> entry
     type Launch = Launch<P>;
     type Tool = Tool;
     type Error = Error<E>;
-    type Frame = Frame;
+    type Frame = Frame<I::Actor>;
 
     closed spec fn ready(&self) -> bool {
         &&& forall|i:int| 0 <= i < self.events@.len() ==> valid_event(self.frame(),self.log@, #[trigger] self.events@[i])
         &&& self.events@.len() == 0 ==> self.log@.len() == 0
         &&& self.events@.len() == 0 ==> (self.original matches Some(words) && words@ == self.initial_words@)
-        &&& diagnostic(self.frame(),self.events@,self.line@)
+        &&& diagnostic(self.frame(),self.events@,self.startup.io.locks(),self.line@)
         &&& self.startup.launcher == trace_launcher(self.startup.invocation,self.events@)
         &&& self.events@.len() <= 4
         &&& self.events@.len() > 0 ==> self.events@[0] is Resolved
@@ -345,8 +357,8 @@ impl<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> entry
 
     closed spec fn events(&self) -> Events<P,C,E> { self.events@ }
 
-    closed spec fn frame(&self) -> Frame {
-        (self.startup.invocation,self.initial_words@,self.startup.io.target())
+    closed spec fn frame(&self) -> Frame<I::Actor> {
+        (self.startup.invocation,self.initial_words@,self.startup.io.target(),self.initial_locks@)
     }
 
     fn resolve(&mut self) -> (result: Result<Launch<P>,Error<E>>) {
@@ -374,37 +386,42 @@ impl<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> entry
     }
 }
 
+type Outcome<P,C,E,K> = (u8,Ghost<(Events<P,C,E>,Seq<Lookup<i32>>,Seq<K>,Option<Line<K,E>>)>);
+
 #[verifier::prophetic]
-spec fn returned<P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E,W:ErrorLine<Error<E>>>(
-    frame: Frame, callback: C, status: u8, events: Events<P,C,E>, log:Seq<Lookup<i32>>, line:Option<Line<W,E>>,
-) -> bool {
-    &&& entry::returned(events,callback,status)
+spec fn returned<P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E,K:diag::Actor>(
+    frame: Frame<K>, callback: C, output: Outcome<P,C,E,K>,
+) -> bool
+    where K::Stderr: ErrorLine<Error<E>>,
+{
+    let (events,log,locks,line) = output.1@;
+    &&& entry::returned(events,callback,output.0)
     &&& forall|i:int| 0 <= i < events.len() ==> valid_event(frame,log,#[trigger] events[i])
     &&& events.len() > 2 ==> match events[2] {
         entry::Event::Called(tool,used,result) => used.ensures((tool,),result),
         _ => true,
     }
-    &&& diagnostic(frame,events,line)
+    &&& diagnostic(frame,events,locks,line)
 }
 
 fn checked_run<I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
     startup: Startup<I,P>, wrapper: C, original: Vec<Vec<u8>>,
-) -> (output: (u8,Ghost<(Events<P,C,E>,Seq<Lookup<i32>>,Option<Line<I::Stderr,E>>)>))
+) -> (output: Outcome<P,C,E,I::Actor>)
     requires startup.launcher is None, forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
-    ensures returned((startup.invocation,original@,startup.io.target()),
-        wrapper,output.0,output.1@.0,output.1@.1,output.1@.2),
+    ensures returned((startup.invocation,original@,startup.io.target(),startup.io.locks()),wrapper,output),
 {
-    let mut checked = Checked { initial_words: Ghost(original@), original: Some(original), log:Ghost(Seq::empty()), line: Ghost(None), startup, events: Ghost(Seq::empty()) };
+    let mut checked = Checked { initial_locks: Ghost(startup.io.locks()), initial_words: Ghost(original@),
+        original: Some(original), log:Ghost(Seq::empty()), line: Ghost(None), startup, events: Ghost(Seq::empty()) };
     let byte = entry::run(&mut checked,wrapper);
-    (byte,Ghost((checked.events@,checked.log@,checked.line@)))
+    (byte,Ghost((checked.events@,checked.log@,checked.startup.io.locks(),checked.line@)))
 }
 
 fn wrapper_main<M: Memory,I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
     invocation: Invocation, wrapper: C, io: I, saved: &Saved, memory: &M,
-) -> (output: (u8,Ghost<(Events<P,C,E>,Seq<Lookup<i32>>,Option<Line<I::Stderr,E>>)>))
+) -> (output: Outcome<P,C,E,I::Actor>)
     requires native_arguments::admitted(*saved,memory), forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
     ensures exists|words: Seq<Vec<u8>>| #[trigger] native_arguments::original(*saved,memory,words) &&
-        returned((invocation,words,io.target()),wrapper,output.0,output.1@.0,output.1@.1,output.1@.2),
+        returned((invocation,words,io.target(),io.locks()),wrapper,output),
 {
     include!(concat!(env!("LIBRARY_ENTRY"), "/wrapper.rs"))
 }
@@ -414,11 +431,11 @@ fn wrapper_main<M: Memory,I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,
 // GNU constructor store. The callback can itself change external state.
 fn main_after_arguments<M: Memory,I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
     invocation: Invocation, wrapper: C, io: I, memory: &M, mut prior: Saved, argc: isize, argv: usize,
-) -> (output: (u8,Ghost<(Events<P,C,E>,Seq<Lookup<i32>>,Option<Line<I::Stderr,E>>)>))
+) -> (output: Outcome<P,C,E,I::Actor>)
     requires native_arguments::admitted(Saved { argc, argv },memory),
         forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
     ensures exists|words: Seq<Vec<u8>>| #[trigger] native_arguments::original(Saved { argc, argv },memory,words) &&
-        returned((invocation,words,io.target()),wrapper,output.0,output.1@.0,output.1@.1,output.1@.2),
+        returned((invocation,words,io.target(),io.locks()),wrapper,output),
 {
     prior.rust_init(argc,argv);
     wrapper_main(invocation,wrapper,io,&prior,memory)
