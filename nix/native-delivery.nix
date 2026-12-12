@@ -52,7 +52,7 @@ runCommand "linux-native-delivery" { } ''
         -e 's/std::mem::zeroed()/Mask { word: 0 }/' \
         -e 's/libc::sigemptyset(\&raw mut only)/abi::sigemptyset(self.native.exit_libc(), \&mut only)/' \
         -e 's/if libc::sigaddset(\&raw mut only, signal) != 0/if !abi::add_if_admitted(self.native.exit_libc(), \&mut only, signal)/' \
-        -e 's/libc::sigprocmask(libc::SIG_UNBLOCK, \&raw const only, std::ptr::null_mut())/self.native.unblock(SIG_UNBLOCK, \&only, true, Ghost(signal))/'
+        -e 's/libc::sigprocmask(libc::SIG_UNBLOCK, \&raw const only, std::ptr::null_mut())/unblock_one(\&mut self.native, SIG_UNBLOCK, only, false, Ghost(signal))/'
       echo '})'
     } > "$out/exit-$1.rs"
   }

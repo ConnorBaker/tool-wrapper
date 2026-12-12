@@ -116,10 +116,10 @@ impl<F> Tool<F> {
             },
     { source!("tool_command_from") }
 
-    fn command<C: Image<Inputs=F>>(&self, word: &PAtomicU8, permission: &mut Tracked<PermissionU8>,
+    pub(crate) fn command<C: Image<Inputs=F>>(&self, word: &PAtomicU8, permission: &mut Tracked<PermissionU8>,
         args: &[Vec<u8>]) -> (cmd: C)
         requires word.id() == old(permission)@.id(),
-        ensures cmd.materialized(), cmd.program() == self.vendor@,
+        ensures cmd.materialized(), cmd.program() == self.vendor@, word.id() == final(permission)@.id(),
             exists|state:caller::CallerState| caller::decodes(old(permission)@.value(),state)
                 && cmd.settings() == command_words::settings(self.argv0@,state,self.inputs,args@.map_values(|w:Vec<u8>| w@)),
     {

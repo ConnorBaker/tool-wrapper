@@ -101,9 +101,19 @@ runCommand "linux-public-producer" { } ''
   grep -Fq 'preflight_result(fs, seen, command, editor, preflight)?' "$out/native-direct-produce.rs"
   grep -Fq 'match gate_native(' "$out/native-direct-produce.rs"
 
-  awk '/^    pub fn supervise[(]/,/^    }/' "$process" |
-    sed '1d;$d' > "$TMPDIR/supervise"
-  test "$(cat "$TMPDIR/supervise")" = '        self.run_then(self.command(&self.args), None, || Ok(()))'
+  awk '/^    pub fn supervise[(]/,/^    }/' "$process" | sed '1d;$d' > "$TMPDIR/supervise"
+  {
+    echo 'verus_exec_expr!({'
+    sed -E 's/^ *self.run_then\(self.command\(([^)]*)\), (.*), \|\| (.*)\)$/let command = self.build_for_supervise(word,permission,\1,identity); let ghost built = command; (native_run_then(pipes,signals,process,target,name,exit,command,\2,EmptyCompletion),Ghost(built))/' "$TMPDIR/supervise"
+    echo '})'
+  } > "$out/supervise.rs"
+  {
+    echo 'verus_exec_expr!({ || -> (r:Result<(),Error>) ensures r == Ok(()) {'
+    sed -nE 's/^ .*self.run_then\(self.command\(([^)]*)\), (.*), \|\| (.*)\)$/\3/p' "$TMPDIR/supervise"
+    echo '} })'
+  } > "$out/supervise-callback.rs"
+  grep -Fq 'self.build_for_supervise' "$out/supervise.rs"
+  test "$(wc -l < "$out/supervise-callback.rs")" -eq 3
 
   sed -n '/^pub(crate) struct RunCompletion;/,/^const WATCHED:/p' "$process" > "$TMPDIR/resources"
   for operation in release_scratch discard; do

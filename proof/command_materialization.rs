@@ -222,6 +222,48 @@ pub(crate) struct Observed<'a> {
     pub(crate) spawn_error: Option<&'static str>,
 }
 
+#[cfg(pinned_response)]
+impl Physical<crate::native_pipes::Lease> {
+    pub(crate) fn into_supervised(self, identity:Ghost<int>) -> (r:crate::native_pipes::Command)
+        requires self.materialized(), self.restoration().len() <= 1, self.captured().len() <= 1,
+        ensures r.identity@ == identity@, r.captures() == self.captured(),
+            r.line.readable(), r.line.program() == self.output().program,
+            r.line.argv() == seq![self.output().argv0] + self.output().arguments,
+            r.saw_nul == (self.output().error is Some),
+            r.tool_caller(if self.restoration().len() == 1 {Some(self.restoration()[0])} else {None}),
+            crate::supervised_command::environment(&r.env,None), r.pgroup is None && r.cwd is None,
+            r.credentials.uid is None && r.credentials.gid is None,
+            r.stdin is None && r.stdout is None && r.stderr is None,
+    {
+        let Physical { unix,owners,.. } = self;
+        let Command { line,saw_nul,mut closures,.. } = unix;
+        let Captures(mut staged) = owners;
+        let ghost output = self.output();
+        let ghost old_hooks = staged@;
+        proof {
+            assert(staged.len() == self.captured().len());
+            let all = line.argv();
+            assert(all =~= seq![output.argv0] + output.arguments) by {
+                assert(all.len() == output.arguments.len()+1);
+                assert(all[0] == output.argv0);
+                assert forall|i:int| 0 <= i < output.arguments.len() implies
+                    #[trigger] all[i+1] == output.arguments[i] by {}
+            };
+        }
+        let restore = if closures.is_empty() { None } else { closures.pop() };
+        let hook = if staged.is_empty() { None } else { staged.pop() };
+        assert(self.captured() =~= match hook {
+            Some(hook) => seq![hook.owners()],
+            None => Seq::empty(),
+        }) by {
+            if hook is Some {
+                assert(old_hooks.len() == 1 && old_hooks[0] == hook->Some_0);
+            }
+        };
+        crate::native_pipes::Command::from_tool(line,saw_nul,restore,hook,identity)
+    }
+}
+
 pub(crate) struct Receipt {
     pub(crate) program:Seq<u8>,
     pub(crate) argv0:Seq<u8>,

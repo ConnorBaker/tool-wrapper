@@ -8,9 +8,17 @@ use crate::unix_path;
 use vstd::prelude::*;
 
 #[cfg(pinned_response)]
+use std::sync::Arc;
+#[cfg(pinned_response)]
+use vstd::atomic::{PAtomicU8, PermissionU8};
+
+#[cfg(pinned_response)]
 use crate::{
+    caller,
     child::{Outcome, WaitStatus},
     command_drop,
+    command_runtime::materialization::{self, Physical},
+    command_words,
     entry::LAUNCH_FAILED,
     inheritance::{self as files, HookTarget},
     launch::{self, Stage},
@@ -23,16 +31,18 @@ use crate::{
     native_signals,
     native_wait::Error,
     producer::finish_gate,
+    public_exec::Tool,
     scratch_lease::{
-        completion::{self as physical, CallbackEffects, Native, ResourceCut},
-        public::{ProducerScratch, holds_owner, release_ready},
+        completion::{self as physical, CallbackEffects, EmptyCompletion, Native, ResourceCut},
+        public::{ProducerScratch, holds_owner, no_scratch, no_scratch_cut, release_ready},
     },
     signals::{self, SignalIo},
+    staged::Owners,
 };
 
 verus! {
 
-    fn complete<E,C: FnOnce() -> Result<(),E>>(callback: C) -> (result: Result<(),E>)
+    pub(crate) fn complete<E,C: FnOnce() -> Result<(),E>>(callback: C) -> (result: Result<(),E>)
         requires callback.requires(()),
         ensures callback.ensures((),result),
     {
@@ -238,6 +248,88 @@ verus! {
         ensures settled(&pipes,command,scratch,name,complete,final(signals),final(exit)@,r),
     {
         include!(concat!(env!("PUBLIC_PRODUCER"),"/native-run-then.rs"))
+    }
+
+    #[cfg(pinned_response)]
+    type SupervisedTool = Tool<Owners<Arc<Lease>>>;
+
+    #[cfg(pinned_response)]
+    pub(crate) open spec fn tool_captures(tool:&SupervisedTool) -> Seq<Seq<Arc<Lease>>> {
+        if tool.inputs.0.len()==0 { Seq::empty() } else { seq![tool.inputs.0@] }
+    }
+
+    #[cfg(pinned_response)]
+    pub(crate) closed spec fn tool_image(
+        tool:&SupervisedTool, args:Seq<Seq<u8>>, capture:u8, identity:int, command:&NativeCommand,
+    ) -> bool {
+        let image = materialization::expected(tool.vendor@,tool.argv0@,args);
+        &&& command.line.readable() && command.line.program()==image.program
+        &&& command.line.argv()==seq![image.argv0]+image.arguments
+        &&& command.saw_nul==(image.error is Some)
+        &&& command.identity@==identity && command.captures()==tool_captures(tool)
+        &&& crate::supervised_command::environment(&command.env,None)
+        &&& command.pgroup is None && command.cwd is None
+        &&& command.credentials.uid is None && command.credentials.gid is None
+        &&& command.stdin is None && command.stdout is None && command.stderr is None
+        &&& exists|state:caller::CallerState| #[trigger] caller::decodes(capture,state)
+            && command.tool_caller(if caller::restore_needed(state) {Some(state)} else {None})
+    }
+
+    #[cfg(pinned_response)]
+    impl Tool<Owners<Arc<Lease>>> {
+        fn build_for_supervise(&self,word:&PAtomicU8,permission:&mut Tracked<PermissionU8>,
+            args:&[Vec<u8>],identity:Ghost<int>,
+        ) -> (command:NativeCommand)
+            requires word.id() == old(permission)@.id(),
+            ensures word.id() == final(permission)@.id(),
+                tool_image(self,args@.map_values(|w:Vec<u8>| w@),old(permission)@.value(),identity@,&command),
+        {
+            use crate::command_words::Image;
+            let image:Physical<Lease> = self.command(word,permission,args);
+            let ghost words = args@.map_values(|w:Vec<u8>| w@);
+            let ghost state = choose|state:caller::CallerState| #[trigger] caller::decodes(old(permission)@.value(),state)
+                && image.settings()==command_words::settings(self.argv0@,state,self.inputs,words);
+            proof {
+                image.identifies(self.argv0@,state,self.inputs,words);
+                assert(image.restoration() =~= if caller::restore_needed(state) {seq![state]} else {Seq::empty()});
+            }
+            image.into_supervised(identity)
+        }
+
+        pub(crate) fn supervise_entry<K,S,P,const MUSL:bool>(
+            &self, pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
+            exit:&mut Ghost<ExitReceipt<S>>, word:&PAtomicU8,permission:&mut Tracked<PermissionU8>,
+            identity:Ghost<int>,
+        ) -> (r:(NativeRun<K,Signals<S,MUSL>,EmptyCompletion>,Ghost<NativeCommand>))
+            where K:RunContext<S,EmptyCompletion>, S:native_child::Kernel+native_exit_signal::Kernel,
+                P:ProcessId,
+            requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+                old(signals).signal_target() == target, old(exit)@ is None,
+                word.id() == old(permission)@.id(),
+                files::captured_bindings(tool_captures(self),pipes.table()),
+            ensures word.id() == final(permission)@.id(),
+                tool_image(self,self.args@.map_values(|w:Vec<u8>| w@),old(permission)@.value(),identity@,&r.1@),
+                exists|name:&[u8]| name@ == self.name@
+                    && #[trigger] settled(&pipes,r.1@,None,name,EmptyCompletion,final(signals),final(exit)@,r.0),
+                r.0.1 == r.0.2@.2.command_retired,
+                r.0.0 == match r.0.2@.0.result() {
+                    Err(error) => Err(error),
+                    Ok(Outcome::LaunchFailed(_)) => Ok(LAUNCH_FAILED),
+                    Ok(Outcome::Exited(status)) => Ok(completion::returning_code(status)),
+                },
+        {
+            proof { no_scratch(&pipes); }
+            let name = self.name.as_slice();
+            let result = include!(concat!(env!("PUBLIC_PRODUCER"),"/supervise.rs"));
+            proof {
+                assert(settled(&pipes,result.1@,None,name,EmptyCompletion,signals,exit@,result.0));
+                let (report,_,cut) = result.0.2@;
+                no_scratch_cut(cut.scratch);
+                assert(physical::ordered(cut.command_retired,None,result.0.1,cut.state,Some(cut.scratch)));
+                assert(completion::completed(report.result(),cut.state,EmptyCompletion,exit_phase(exit@),result.0.0));
+            }
+            result
+        }
     }
 
     trait Command {

@@ -215,12 +215,24 @@ verus! {
         &&& program.len() > 0 && program[0] == b'/'
         &&& nul_free(program) && nul_free(name)
     }
+
+    spec fn executable_input<L: Location,E>(executable: Result<L,E>) -> bool {
+        match executable {
+            Err(_) => true,
+            Ok(path) => path.name() matches Some(name) ==> viable(path,name),
+        }
+    }
+
+    proof fn startup_failures_admitted<L: Location,E>(path: L, error: E)
+        ensures executable_input::<L,E>(Err(error)),
+            path.name() is None ==> executable_input::<L,E>(Ok(path)),
+    {}
 }
 
 #[verus_spec(result =>
     requires old(startup).events().len() == 0, old(io).ready(), old(io).log().len() == 0,
         old(io).hooks() == caller_hooks(old(startup).caller()), old(io).exec_environment() == (inherited,environment@),
-        old(startup).executable() matches Ok(path) && path.name() matches Some(name) ==> viable(path,name),
+        executable_input(old(startup).executable()),
         forall|i: int| 0 <= i < old(startup).original().len() ==> nul_free((#[trigger] old(startup).original()[i])@),
     ensures final(io).ready(), final(io).context() == old(io).context(), match old(startup).executable() {
         Err(error) => result is None && final(io).log().len() == 0 && final(startup).startup_error() == Some(Some(error)),

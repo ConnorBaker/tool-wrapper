@@ -1744,9 +1744,15 @@ musl `raise` can otherwise send one of its reserved signals even when
 without a mask application or a raise. An admitted request still reaches
 raise after a returning mask error.
 
-The explicit singleton unblock removes only the selected number. A blocked occurrence
-becomes eligible at that step. If it terminates the process before that
-step returns, raise is never reached. GNU libc uses `tgkill` with the
+The explicit singleton unblock requests no saved mask. Its eight-byte
+kernel argument names just the admitted number. Success removes only
+that number from the calling thread's mask. A raw error preserves the
+mask. Delivery uses the pending set sampled at the kernel effect, including
+an occurrence arriving since reset. A blocked occurrence survives to
+that sample under exclusive receipt without an intervening purge. A failed
+unblock can leave the number blocked and allow another occurrence to
+arrive after the sample. If delivery terminates the process before the
+unblock returns, raise is never reached. GNU libc uses `tgkill` with the
 calling process and thread IDs. Musl temporarily blocks application
 signals, uses `tkill` with the calling thread ID, and restores the saved
 mask. On either path a stopped process can return only after resumption.

@@ -3,9 +3,9 @@
 use crate::child::{Termination, WaitStatus};
 use crate::completion::{self, ExitIo, ExitPhase};
 use crate::native_delivery::{self as abi, Libc, Mask};
-use crate::native_stop;
 use crate::raw_sigaction::{self, Action, Restorer, default_ignores, immutable};
 use crate::wake::{self, Observation as NativeEvent, PendingSample};
+use crate::{native_stop, raw_signals};
 use vstd::prelude::*;
 
 include!(concat!(env!("NATIVE_DELIVERY"), "/mask-operations.rs"));
@@ -45,7 +45,6 @@ pub(super) open spec fn settled(state: State, n: i32, job_control: bool) -> (Sta
     else { (State { pending: false, ..state },action(state,n,job_control)) }
 }
 
-pub(super) open spec fn remove(set: ISet<i32>, one: ISet<i32>) -> ISet<i32> { set.difference(one) }
 pub(super) open spec fn blockable(set: ISet<i32>) -> ISet<i32> { set.remove(9).remove(19) }
 
 // The raw operations below are scoped to a valid calling thread, a stable
@@ -105,10 +104,14 @@ pub(super) trait Kernel: StateView {
     fn abort_lock(&mut self) ensures unchanged(old(self),final(self),SIGABRT);
     fn abort_unlock(&mut self) ensures unchanged(old(self),final(self),SIGABRT);
 
-    fn unblock(&mut self, how: i32, only: &Mask, no_output: bool, Ghost(number): Ghost<i32>) -> (r: bool)
-        requires how == 1, no_output, only.members() == ISet::<i32>::empty().insert(number),
-        ensures fixed(old(self),final(self)), changes_mask(old(self),final(self),number,
-            if r { remove(old(self).state(number).blocked,only.members()) } else { old(self).state(number).blocked });
+    // Linux owns delivery between the mask effect and return.
+    proof fn mask_return(&self, before: &Self, n: i32, sample: PendingSample)
+        requires abi::admitted(before.libc(),n), self.owner() == before.owner(),
+            self.chronology() == before.chronology().push(self.chronology().last()),
+            self.chronology().last() matches NativeEvent::Mask(call,_,at)
+                && call.how == 1 && at == sample && call.input.members() == ISet::empty().insert(n),
+        ensures fixed(before,self), before.blocked().members() == blockable(before.blocked().members()),
+            delivery_at_mask(before,self,n,sample);
 
     fn tgkill(&mut self, pid: i32, tid: i32, number: i32) -> (r: Result<(), i32>)
         requires pid as i64 == old(self).pid(), tid as i64 == old(self).tid(), abi::admitted(old(self).libc(),number),
@@ -174,9 +177,46 @@ pub(super) open spec fn send(state: State, n: i32, job_control: bool, succeeded:
     else { (state,Observation::None) }
 }
 
+pub(super) open spec fn delivery_at_mask<K: StateView + ?Sized>(before: &K, after: &K, n: i32, sample: PendingSample) -> bool {
+    let prior = before.state(n);
+    let at = State { pending:sample.signals.contains(n), blocked:after.blocked().members(), ..prior };
+    let (value,event) = settled(at,n,before.job_control());
+    &&& prior.pending && prior.blocked.contains(n) ==> at.pending
+    &&& value.pending ==> after.state(n).pending
+    &&& after.state(n).pending ==> at.blocked.contains(n)
+    &&& can_return(event,after.resumed())
+}
+
 pub(super) open spec fn returning_unblock<K: StateView>(before: &K, after: &K, n: i32) -> bool {
-    let blocked = before.state(n).blocked;
-    changes_mask(before,after,n,blocked.remove(n)) || changes_mask(before,after,n,blocked)
+    let step = after.chronology().last();
+    let blocked = before.blocked().members();
+    &&& after.chronology() == before.chronology().push(step)
+    &&& step matches NativeEvent::Mask(call,word,sample)
+    &&& exists|only:Mask| call == #[trigger] raw_signals::mask_call(before.target(),1,only,false)
+        && only.members() == ISet::empty().insert(n)
+    &&& call.input.members() == ISet::empty().insert(n)
+    &&& -4095 <= word <= 0
+    &&& after.blocked().members() == if word == 0 { blocked.remove(n) } else { blocked }
+    &&& after.disposition(n) == before.disposition(n)
+    &&& delivery_at_mask(before,after,n,sample)
+}
+
+fn unblock_one<K: Kernel>(io: &mut K, how: i32, only: Mask, copy_previous: bool, Ghost(n): Ghost<i32>)
+    requires how == 1, !copy_previous, abi::admitted(old(io).libc(),n),
+        only.members() == ISet::empty().insert(n),
+    ensures fixed(old(io),final(io)), returning_unblock(old(io),final(io),n),
+{
+    let ghost before = *io;
+    let target = io.linux_target();
+    let (_,Ghost(sample)) = raw_signals::change_mask(io,target,how,only,copy_previous);
+    proof {
+        raw_signals::mask_members(target,before.blocked(),how,only,copy_previous);
+        let call = raw_signals::mask_call(target,how,only,copy_previous);
+        assert(call.input.members() =~= only.members());
+        io.mask_return(&before,n,sample);
+        let prior = before.blocked().members();
+        assert(prior.difference(raw_signals::effective(only.members(),target is Musl)) =~= prior.remove(n));
+    }
 }
 
 pub(super) open spec fn sampled_pending(n: i32, at: PendingSample, succeeded: bool) -> bool {
@@ -320,8 +360,11 @@ fn reset<K: Kernel>(io: &mut K, number: i32, handler: usize) -> (r: bool)
 // On success the selected pending signal has to be considered at the
 // unmask boundary. A terminating action leaves no returning mask receipt.
 pub(super) proof fn terminal_at_unblock<K: StateView>(before: &K, after: &K, n: i32)
-    requires before.state(n).pending, action(before.state(n),n,before.job_control()) is Terminated,
-    ensures !changes_mask(before,after,n,before.state(n).blocked.remove(n)),
+    requires returning_unblock(before,after,n),
+        before.state(n).pending && before.state(n).blocked.contains(n)
+            || after.chronology().last()->Mask_2.signals.contains(n),
+        action(before.state(n),n,before.job_control()) is Terminated,
+    ensures after.chronology().last()->Mask_1 != 0,
 {}
 
 fn gnu_raise<K: Kernel>(io: &mut K, number: i32) -> (r: Result<(), i32>)
@@ -375,10 +418,6 @@ impl<K: Kernel> Exit<K> {
             !admitted ==> final(self).native == old(self).native,
             admitted ==> returning_unblock(&old(self).native,&final(self).native,signal),
     {
-        proof {
-            let blocked = self.native.state(signal).blocked;
-            assert(remove(blocked,ISet::<i32>::empty().insert(signal)) =~= blocked.remove(signal));
-        }
         include!(concat!(env!("NATIVE_DELIVERY"), "/exit-unblock.rs"))
     }
 }

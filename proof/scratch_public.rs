@@ -113,9 +113,15 @@ verus! {
     pub(crate) type ProducerScratch = Option<ScratchDirectory<Owner>>;
 
     pub(crate) closed spec fn holds_owner<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
-        scratch matches Some(directory) && directory.held_lease() matches Some(owner) ==>
-            live(descriptor_view(kernel),owner)
+        match scratch {
+            Some(directory) => directory.held_lease() matches Some(owner) ==> live(descriptor_view(kernel),owner),
+            None => true,
+        }
     }
+
+    pub(crate) proof fn no_scratch<K:ReleaseKernel>(kernel:&K)
+        ensures holds_owner(kernel,None),
+    {}
 
     pub(crate) closed spec fn release_ready<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
         &&& holds_owner(kernel,scratch)
@@ -165,6 +171,13 @@ verus! {
             None=>cut.before==cut.after && cut.report is None && cut.phase is Held && cut.warning is None,
         }
     }
+
+    #[cfg(pinned_response)]
+    pub(crate) proof fn no_scratch_cut<K:ReleaseKernel+Actor>(cut:ReleaseCut<K>)
+        where K::Stderr: scratch_diagnostic::Formatter,
+        requires used_owner(None,cut),
+        ensures cut.before == cut.after,
+    {}
 
     #[cfg(pinned_response)]
     pub(crate) proof fn owner_history<K:ReleaseKernel+Actor>(scratch:ProducerScratch, cut:ReleaseCut<K>)

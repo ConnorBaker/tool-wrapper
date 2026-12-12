@@ -181,6 +181,52 @@ impl HookTarget for Command {
 }
 
 impl Command {
+    pub(super) open spec fn tool_caller(&self,restore:Option<crate::caller::CallerState>) -> bool {
+        &&& self.hooks@.len() == self.captures().len() + (if restore is Some { 1int } else { 0int })
+        &&& match restore {
+            Some(state) => self.hooks@.len() > 0 && (self.hooks@[0] matches CommandHook::Caller(key)
+                && 0 <= key@ < 16 && crate::caller::decodes(key@ as u8,state)),
+            None => self.hooks@.len() == 0 || self.hooks@[0] is Lease,
+        }
+    }
+
+    pub(super) fn from_tool(
+        line:crate::command_runtime::CommandLine, saw_nul:bool,
+        restore:Option<crate::caller::CallerState>, staged:Option<Hook<Lease>>, identity:Ghost<int>,
+    ) -> (r:Self)
+        ensures r.line == line, r.saw_nul == saw_nul, r.identity@ == identity@,
+            supervised_command::environment(&r.env,None), r.pgroup is None && r.cwd is None,
+            r.credentials.uid is None && r.credentials.gid is None,
+            r.stdin is None && r.stdout is None && r.stderr is None,
+            r.tool_caller(restore),
+            r.hooks@.len() == (if restore is Some {1nat} else {0nat}) + (if staged is Some {1nat} else {0nat}),
+            r.captures() == match staged { Some(hook) => seq![hook.owners()], None => Seq::empty() },
+    {
+        let mut hooks = Vec::new();
+        if let Some(state) = restore {
+            let key = crate::caller::pack(state);
+            let ghost prior = hooks@;
+            hooks.push(CommandHook::Caller(Ghost(key as int)));
+            proof { prior.lemma_filter_push(CommandHook::Caller(Ghost(key as int)),|h:CommandHook| h is Lease); }
+        }
+        let ghost caller = hooks@;
+        proof {
+            assert(caller.filter(|h:CommandHook| h is Lease) =~= Seq::<CommandHook>::empty());
+        }
+        if let Some(hook) = staged {
+            let ghost entry = CommandHook::Lease(hook);
+            hooks.push(CommandHook::Lease(hook));
+            proof {
+                caller.lemma_filter_push(entry,|h:CommandHook| h is Lease);
+                broadcast use Seq::lemma_push_map_commute;
+                assert(hooks@.filter(|h:CommandHook| h is Lease) =~= seq![entry]);
+            }
+        }
+        Self { line, env:supervised_command::Environment::inherited(), saw_nul,
+            credentials:crate::command_setup::Credentials { uid:None,gid:None },
+            cwd:None,stdin:None,stdout:None,stderr:None,pgroup:None,hooks,identity }
+    }
+
     pub(super) proof fn preserves_lease_hook(&self, prior: &Self, entry: CommandHook)
         requires self.hooks@ == prior.hooks@.push(entry),
         ensures self.lease_hook(1) == prior.lease_hook(0),

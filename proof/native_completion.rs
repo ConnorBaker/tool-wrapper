@@ -30,6 +30,25 @@ pub(crate) trait CallbackEffects<C>: ReleaseKernel + native_diagnostic::Actor<St
         ensures final(self).completed(old(self),callback,reply), native_commit::retains(old(self),final(self));
 }
 
+pub(crate) struct EmptyCompletion;
+
+impl<K:ReleaseKernel+native_diagnostic::Actor> CallbackEffects<EmptyCompletion> for K
+    where K::Stderr:Formatter,
+{
+    type Diagnostic = K::Stderr;
+    open spec fn discarded(&self,before:&Self,_:EmptyCompletion) -> bool { *self == *before }
+    open spec fn completed(&self,before:&Self,_:EmptyCompletion,result:Result<(),Error>) -> bool {
+        *self == *before && result == Ok(())
+    }
+
+    fn discard_callback(&mut self,_:EmptyCompletion,_protected:Ghost<ProducerScratch>) {}
+
+    fn complete_callback(&mut self,_:EmptyCompletion) -> Result<(),Error> {
+        let callback = include!(concat!(env!("PUBLIC_PRODUCER"),"/supervise-callback.rs"));
+        crate::public_producer::complete(callback)
+    }
+}
+
 pub(crate) open spec fn ordered<K:CallbackEffects<C>,C>(before:K,scratch:ProducerScratch,
     after:K,state:State<C,Error>,cut:Option<ReleaseCut<K>>) -> bool {
     match state {

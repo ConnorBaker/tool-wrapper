@@ -1776,6 +1776,14 @@ the selected occurrence using the saved mask. The GNU `siginterrupt`
 state read, abort lock, internal mask operations and kernel delivery
 remain environmental contracts. Omitting GNU's singleton handler mask
 from the extracted action fails the exact request check.
+The public unblock uses the shared raw mask adapter and records the
+singleton kernel set, null output, raw reply and pending sample. The
+returning law derives the selected bit from the kernel reply. Under
+exclusive receipt and stable dispositions, a pending fatal occurrence
+at that sample rules out returning from a successful unblock, including
+when it arrived after reset. Kernel scheduling supplies delivery and
+possible resumption. Requesting the previous mask at this call fails
+the raw request law.
 [Native exit proof](../proof/native_exit_signal.rs) ·
 [Pinned libc sources](../nix/native-delivery.nix)
 
@@ -3119,7 +3127,11 @@ minimum stack size.
 25. **Command passed to exec.** The shipped binary calls a verified
     standalone driver. It reads argv, resolves the executable name, builds
     its adjacent vendor command and passes it to the overlay operation.
-    A startup failure reports status 1 before attempting exec. A returning
+    A startup failure reports status 1 before attempting exec. The
+    [prepared invocation proof](../proof/exec_runtime.rs) separately
+    checks that an executable lookup error and an absent basename
+    satisfy its input condition. Reinstating the nested pattern guard
+    excludes the lookup error and fails this check. A returning
     exec failure releases that command, attempts to protect the diagnostic
     and returns 127. The proof relates the attempted program, caller argv[0],
     argument bytes and saved caller state to the initial observations.
@@ -3321,11 +3333,29 @@ its stronger guarded write precondition.
 
 `edit_output` observes the pinned Rust command's configured cwd and preserves
 the exact joined bytes at preflight and error projection. A failed preflight
-prevents launch. `supervise` uses the same protocol with the tool's arguments,
-no scratch owner and a successful empty completion. The adapter checks the
-returning `FnOnce` call and explicit Rust drop sites. It relies on stability
-of cwd and path bindings. Ignoring the configured cwd fails the public
-postcondition. [Producer composition](../proof/public_producer.rs)
+prevents launch. The adapter relies on stability of cwd and path bindings.
+Ignoring the configured cwd fails the public postcondition.
+[Producer composition](../proof/public_producer.rs)
+
+The extracted `Tool::supervise` body passes the tool's stored arguments to
+the pinned command builder and moves its native command line and staged
+hook owners into native supervision. The command retains its argument
+order, embedded-NUL indication and selected caller-hook key at the call to
+`run_then`. Substituting an empty argument slice in the public method
+fails the image postcondition. Supervision uses no scratch owner. A
+separate lemma admits that case for any descriptor table. It rejected
+the earlier ownership predicate, which excluded the absent owner.
+The extracted empty completion and its discard
+leave the actor at the command-retirement cut. Returning status projection
+keeps the original supervision error, uses 127 for launch failure, or
+projects the exact terminal wait word while retaining the descriptor and
+signal observations. The shared launch contract relates commands by
+identity and staged captures. Carrying the entire image and caller key
+through that contract and deriving the child callback's effects remain
+open. The native Linux assumptions of the shared supervision proof apply.
+[Public entry](../proof/public_producer.rs) ·
+[Owned command](../proof/command_materialization.rs) ·
+[Source binding](../nix/public-producer.nix)
 
 The native direct producer links the source of `Tool::edit_output`,
 `edit_after` and `direct::produce` to one returning parent history. The

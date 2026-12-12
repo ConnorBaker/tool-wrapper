@@ -370,6 +370,10 @@ spec fn captured(env: &Environment, rows: Seq<Entry>) -> bool {
 }
 
 impl Environment {
+    pub(super) fn inherited() -> (r:Self)
+        ensures environment(&r,None),
+    { Self { clear:false, edits:Vec::new(), inherited:Vec::new() } }
+
     spec fn overrides(&self) -> bool { self.clear || self.edits@.len() > 0 }
 
     fn is_unchanged(&self) -> (unchanged: bool)

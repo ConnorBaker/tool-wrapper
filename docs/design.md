@@ -650,6 +650,15 @@ invalidates this guarantee.
 
 ### Deriving process completion
 
+`Tool::supervise` uses the vendor program, configured argument zero and
+the tool's stored arguments in their original order. It carries any staged
+input owners and the caller-state restoration hook from command construction
+into launch. An invalid argument is still an error in command construction
+or launch according to the native command protocol. Supervision uses no
+scratch owner. Its completion performs no effects and succeeds, so a
+returning call preserves a supervision error, projects launch failure to 127
+or returns the code projected from the observed wait status.
+
 An exact zero wait word with successful restoration allows the completion
 callback after scratch release. A nonzero wait word reaches status
 propagation only after command retirement, scratch release and destruction
