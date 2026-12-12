@@ -202,23 +202,26 @@ pub(super) proof fn checked_append(log:History,root:Words,reply:Reply)
     }
 }
 
-pub(super) open spec fn admitted_word(reply:Reply,ordinary:spec_fn(Seq<u8>)->bool) -> bool {
-    match reply {
-        Reply::Word(_,_,word) => word.replacement matches Some(value) ==> !value.contains(0) && ordinary(value),
-        _ => true,
-    }
+// The committed spelling is the group's prefix plus the callback reply.
+// Require the matching Group even when the replacement itself is empty.
+pub(super) open spec fn admitted_word(log:History,i:int,ordinary:spec_fn(Seq<u8>)->bool) -> bool {
+    replacement(log[i]) ==> (super::replay::replacement(log.take(i+1)) matches Some((_,word))
+        && !word.contains(0) && ordinary(word))
 }
 
 pub(super) open spec fn admissible(log:History,base:int,ordinary:spec_fn(Seq<u8>)->bool) -> bool {
-    forall|i:int| 0 <= i && base <= i < log.len() ==> admitted_word(#[trigger] log[i],ordinary)
+    forall|i:int| 0 <= i && base <= i < log.len() ==> #[trigger] admitted_word(log,i,ordinary)
 }
 
 pub(super) proof fn join_admissible(before:History,after:History,base:int,ordinary:spec_fn(Seq<u8>)->bool)
     requires super::replay::prefix(before,after), admissible(before,base,ordinary), admissible(after,before.len() as int,ordinary),
     ensures admissible(after,base,ordinary),
 {
-    assert forall|i:int| 0 <= i && base <= i < after.len() implies admitted_word(#[trigger] after[i],ordinary) by {
-        if i < before.len() { assert(before[i] == after[i]); }
+    assert forall|i:int| 0 <= i && base <= i < after.len() implies #[trigger] admitted_word(after,i,ordinary) by {
+        if i < before.len() {
+            assert(admitted_word(before,i,ordinary));
+            assert(before.take(i+1) =~= after.take(i+1));
+        }
     }
 }
 

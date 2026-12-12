@@ -17,6 +17,7 @@ mod file_bytes;
 mod file_identity;
 #[cfg(feature = "wrapper")]
 pub mod files;
+mod invoke;
 pub mod nix_store;
 #[cfg(feature = "publish")]
 pub mod output;

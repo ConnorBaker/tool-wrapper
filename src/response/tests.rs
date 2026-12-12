@@ -854,3 +854,37 @@ fn rejects_invalid_field_spans_before_opening_the_file() {
         assert_eq!(error.to_string(), "invalid response-file field span");
     }
 }
+
+#[test]
+fn rewrite_drops_the_editor_before_discarding_retained_inputs() {
+    use std::cell::Cell;
+    use std::sync::{Arc, Weak};
+
+    struct Editor<'a> {
+        retained: Weak<File>,
+        alive_at_drop: &'a Cell<bool>,
+    }
+    impl Drop for Editor<'_> {
+        fn drop(&mut self) {
+            self.alive_at_drop.set(self.retained.strong_count() > 0);
+        }
+    }
+
+    let observed = Cell::new(false);
+    let mut editor = Editor {
+        retained: Weak::new(),
+        alive_at_drop: &observed,
+    };
+    let args = [b"stage".to_vec(), b"fail".to_vec()];
+    let result = rewrite(&args, Gnu, Limits::default(), move |word, files| {
+        if word == b"fail" {
+            assert_eq!(editor.retained.strong_count(), 1);
+            return Err(io::Error::other("later failure"));
+        }
+        let path = files.stage(c"editor-drop", word)?;
+        editor.retained = Arc::downgrade(&files.0[0]);
+        Ok(Some(path))
+    });
+    assert!(result.is_err());
+    assert!(observed.get());
+}

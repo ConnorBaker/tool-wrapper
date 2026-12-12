@@ -249,10 +249,11 @@ type CwdSample = (usize, Result<Seq<u8>,i32>, Seq<Observation>);
 spec fn cwd_capture(libc: Libc, before: Seq<CwdSample>, after: Seq<CwdSample>, report: Result<Seq<u8>,i32>) -> bool {
     &&& before.is_prefix_of(after)
     &&& after.len() > before.len()
-    &&& after.last().1 == report
+    &&& after.last().1 == report && report != Err(ERANGE)
     &&& cwd_reports(after) == cwd_reports(before).push(report)
     &&& forall|i:int| before.len() <= i < after.len() ==>
-        resolved(libc, (#[trigger] after[i]).0, after[i].2, after[i].1)
+        512 <= (#[trigger] after[i]).0 <= isize::MAX &&
+            resolved(libc, after[i].0, after[i].2, after[i].1)
     &&& forall|i:int| before.len() <= i < after.len() - 1 ==>
         #[trigger] after[i].1 == Err(ERANGE) && after[i].0 < after[i+1].0
 }
@@ -272,6 +273,13 @@ spec fn cwd_reply(r: Result<Vec<u8>,i32>) -> Result<Seq<u8>,i32> {
 pub(crate) struct Cwd<K> { kernel: K, calls: Ghost<Seq<CwdSample>> }
 
 impl<K:CwdKernel> Cwd<K> {
+    pub(crate) closed spec fn live(&self) -> Set<i32> { self.kernel.live() }
+
+    pub(crate) proof fn preserved(before:Self,after:Self)
+        requires cwd_effect(before,after),
+        ensures before.live()==after.live(),
+    {}
+
     pub(crate) closed spec fn unused(&self) -> bool { self.calls@.len() == 0 }
 
     pub(crate) closed spec fn first_capture(&self) -> bool {
@@ -288,7 +296,8 @@ impl<K:CwdKernel> Cwd<K> {
     }
 
     fn current_dir(&mut self) -> (result: Result<Vec<u8>,i32>)
-        ensures cwd_capture(K::libc(),old(self).calls@,final(self).calls@,cwd_reply(result)),
+        ensures final(self).kernel.live()==old(self).kernel.live(),
+            cwd_capture(K::libc(),old(self).calls@,final(self).calls@,cwd_reply(result)),
             result matches Ok(path) ==> crate::path_coordinates::clean_root(path@),
     {
         let mut capacity = include!(concat!(env!("PUBLIC_FILES"), "/cwd-initial.rs"));
@@ -297,11 +306,12 @@ impl<K:CwdKernel> Cwd<K> {
         let ghost libc = K::libc();
         loop
             invariant 512 <= capacity <= isize::MAX as usize, prior == old(self).calls@, start == prior.len(),
-                prior.is_prefix_of(self.calls@),
+                prior.is_prefix_of(self.calls@), self.kernel.live()==old(self).kernel.live(),
                 cwd_reports(self.calls@) == cwd_reports(prior),
                 libc == K::libc(),
                 forall|i:int| start <= i < self.calls@.len() ==>
-                    resolved(libc, (#[trigger] self.calls@[i]).0, self.calls@[i].2, self.calls@[i].1),
+                    512 <= (#[trigger] self.calls@[i]).0 <= isize::MAX &&
+                        resolved(libc, self.calls@[i].0, self.calls@[i].2, self.calls@[i].1),
                 self.calls@.len() > start ==> self.calls@.last().0 < capacity,
                 forall|i:int| start <= i < self.calls@.len() ==>
                     #[trigger] self.calls@[i].1 == Err(ERANGE) &&
@@ -344,7 +354,8 @@ impl<K:CwdKernel> WorkingDirectory for Cwd<K> {
     }
 
     closed spec fn sampled(before:Self, after:Self) -> bool {
-        cwd_capture(K::libc(),before.calls@,after.calls@,after.calls@.last().1)
+        before.kernel.live()==after.kernel.live() &&
+            cwd_capture(K::libc(),before.calls@,after.calls@,after.calls@.last().1)
     }
 
     fn current_dir(&mut self) -> Result<Vec<u8>,i32> { Cwd::current_dir(self) }

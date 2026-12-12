@@ -115,7 +115,7 @@ pub fn split_words<F: FnMut(Option<u8>, u8) -> Escape>(
             requires cb.requires((q,b)), ensures exists|observed:&mut F| #[trigger] observed.ensures((q,b),a)
                 && *observed == *old(cb) && *final(observed) == *final(cb),
         ))]
-        |cb: &mut F, q: Option<u8>, b: u8| (*cb)(q, b)
+        |cb: &mut F, q: Option<u8>, b: u8| crate::invoke::two(cb, q, b)
     };
     proof_decl! { let ghost start = escape; }
     let result = words::split(input, separators, quotes, &mut escape, decide);

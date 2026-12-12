@@ -360,7 +360,7 @@ impl<F: FnMut(&mut [u8]) -> bool> sections::Edits for SectionEditor<'_, '_, F> {
     }
 
     fn update(&mut self, bytes: &mut [u8]) -> bool {
-        (self.update)(bytes)
+        crate::invoke::one(&mut self.update, bytes)
     }
 
     fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {

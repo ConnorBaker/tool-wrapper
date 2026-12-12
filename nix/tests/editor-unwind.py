@@ -534,8 +534,50 @@ def terminal_retirement(mir, abort):
     assert list(foreground.at(option, ("tcgetpgrp::<std::fs::File>",)))
 
 
+def response_retirement(mir, abort):
+    # A borrowed capture drops the actual callback in the outer function,
+    # after discard. Each lifting adapter must give its callee ownership.
+    for route, captured, callee in (
+        ("response::visit", "visit", "visit_until"),
+        ("visit_until", "visit", "response::walk"),
+        ("response::rewrite", "edit", "rewrite_until"),
+    ):
+        body = Body(mir, rf"^{route}\(")
+        assignment, call = body.blocks["bb0"][1]
+        owner = re.fullmatch(rf"(_\d+) = \{{closure@.*\}} \{{ {captured}: move _4 \}};", assignment)
+        assert owner and f"= {callee}::<" in call and f", move {owner[1]}) ->" in call, route
+
+    # Follow the actual normal edges of the partial move and discard.
+    def returning(method, *patterns):
+        body = Body(mir, rf"^response::<impl .*>::{method}\(_1: Walker<S, F>\)")
+        block = "bb0"
+        for pattern in patterns:
+            cleanup, lines = body.blocks[block]
+            assert not cleanup and re.fullmatch(pattern + r" -> \[.*\];", " ".join(lines)), (method, lines)
+            block = re.search(RETURN, lines[-1])[1]
+        assert body.blocks[block] == (False, ["return;"]), method
+        return body
+
+    take = returning(
+        "into_files",
+        r"_0 = move \(_1\.2: staged::Owners<.*>\); drop\(\(_1\.0: S\)\)",
+        r"drop\(\(_1\.4: F\)\)",
+    )
+    take.check_unwind_edge(take.blocks["bb0"][1][-1], {}, abort, ("(_1.4: F)",))
+    returning(
+        "discard",
+        r"_3 = <Walker<S, F> as Session<.*>>::into_files\(copy _1\)",
+        r"_2 = std::mem::drop::<Owners<.*>>\(move _3\)",
+    )
+
+
 def check(path, abort):
     mir = re.findall(r"^fn ([^\n]+) \{\n(.*?)^}", path.read_text(), re.M | re.S)
+    # A direct FnMut call can hide a receiver change from the verifier.
+    # Each invocation consumes one reborrow through FnOnce instead.
+    for name, body in mir:
+        assert "::call_mut(" not in body, name
+    response_retirement(mir, abort)
     reservation = Body(mir, r"^reservation::produce\(")
     reserve_block = reservation.call(r"= reservation::reserve::<A>\(")
     returned = unique(

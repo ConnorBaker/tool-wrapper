@@ -39,10 +39,28 @@ postcondition allowed a caller to pass a different editor or a zero
 budget and substitute just the promised field in its initial witness.
 Both variants passed. The [native history](../proof/response_walker.rs)
 now begins with the supplied values. Each step consumes the preceding
-editor, owner collection, budget and actor. Even a grammar-only step
-has to preserve them. A missing release, stale end state or missing
+editor, owner collection, budget and actor. A custom classifier can
+run a tool. The next step uses the table observed on its return while
+keeping private registrations intact. A missing release, stale end state or missing
 editor destruction fails. Changing [the actual drop](../src/response.rs)
 to forget the collection also fails the [source check](../nix/response-walker.nix).
+
+**Capturing a borrow changes the order of destruction.** On a later
+error, `rewrite` once discarded an earlier replacement's files before
+destroying the supplied editor. A [weak reference in the editor](../src/response/tests.rs)
+observed the missing owner. The lifting closures now take ownership.
+The [compiler output check](../nix/tests/editor-unwind.py) follows their
+captures, the move of the retained vector and the two field drops on
+return. The [scope law](../proof/response_walker.rs) keeps the table
+between syntax and editor destruction as well as the final table.
+
+**A returned value can conceal a changed receiver.** With a direct
+`FnMut` call the pinned verifier accepted an assertion that the receiver
+never changed, even for a stateful callback. Each [invocation](../src/invoke.rs)
+now consumes one reborrow through `FnOnce`. The response and quoting
+proofs reject substituting the incoming receiver for its final state.
+The [MIR check](../nix/tests/editor-unwind.py) also detects direct
+`call_mut` calls in the library. This check depends on the pinned compiler.
 
 **The caller must keep the observed end of cleanup.** An existential
 statement about possible counts could always invent a sibling for every
@@ -377,7 +395,7 @@ a matching device and inode cannot establish the same mount view.
 
 **A break has to come from the callback.** Switching a failed read or
 stage to a break, changing its source error and substituting a different
-request once passed. [The GNU session](../proof/response_walker.rs)
+request once passed. [The response session](../proof/response_walker.rs)
 uses the terminal occurrence and [replay](../src/response/replay.rs)
 carries its cause. These controls now fail.
 

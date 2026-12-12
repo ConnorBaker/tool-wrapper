@@ -56,7 +56,9 @@ pub(super) enum Call {
     BuilderReturned(Seq<u8>, bool),
     UnusedBuilderDropped,
     CallerDropped(int, bool),
+    GrammarReturned(nat),
     EditorReturned(nat),
+    GrammarDropped(nat),
     EditorDropped(nat),
 }
 

@@ -135,6 +135,12 @@ components and preserves a terminal slash. This is a lexical operation.
 conversions and component iterator initialization. Linux determines which
 object the name denotes, including what happens at symlinks. On a resolution
 failure the loader leaves the budget untouched and performs no read.
+The [response adapter](../proof/response_walker.rs) takes the new directory
+samples from that call's [working directory history](../proof/public_files.rs).
+An earlier sample cannot supply the reply. A retry after `ERANGE` needs a
+larger buffer. The directory adapter must cover the live descriptors of the
+reading process and use the host ABI. Separate calls can see different
+directories.
 
 Each included response file has its own read observation, including repeated
 opens of the same spelling. A successful read consumes the measured bytes
@@ -167,9 +173,10 @@ uses this order to prove that the observed callback words are a prefix of a
 matching finite C-locale expansion. A traversal without a stop or fault visits
 exactly that expansion. Each reached group and field must obey the GNU grammar,
 and each successful load must match the vendor bytes at that occurrence.
-For grammars that resolve names from the invocation directory, the chronological
-law derives the exact requested pathname from each scanner field, including
-requests that fail. Unread future inputs have no matching obligation. Repeated opens can return
+For either resolution mode, the [path law](../src/response/paths.rs)
+derives the requested spelling from the preceding field, its operand and
+the actual parent source, including on failure. Unread future inputs have
+no matching obligation. Repeated opens can return
 different bytes, and the two programs can observe them at different times.
 [Observation history](../src/response/observations.rs) · [Chronological law](../src/response/chronology.rs) · [Arguments and staged images](../src/response/render.rs)
 [Source-linked Walker and GNU adapter](../proof/response_walker.rs) · [GNU expansion correspondence](../proof/gnu_expansion.rs)
@@ -218,6 +225,13 @@ expanding the actual edited argv yields the accepted callback replacements and
 preserved words in callback order. This includes when there were no edits. At
 each unchanged include occurrence, replay reopens the original bytes. At a
 staged occurrence, replay resolves the exact procfs name to its retained image.
+All four operations use the same session for a supplied syntax. After external
+grouping, field scanning or field encoding the next operation uses the observed
+descriptor table. Retained slots remain occupied and private registrations keep
+their bindings and flags. The same conditions apply after destruction of the
+syntax and again after destruction of the callback. A custom grammar supplies
+the meaning of its words, decoding, preparation, validation and encoding.
+
 The concrete GNU session certifies the grouping, field bounds, decoding,
 preparation and encoding of the occurrence history it produced. The replay
 proof derives replacement admission from the actual validation call. It

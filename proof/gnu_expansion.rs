@@ -1152,7 +1152,9 @@ pub(crate) proof fn native_rewrite<I:replay::Session<F,E>,F,E>(frame:&F,depth:na
                 }
                 if let Reply::Word(_,_,word) = reply {
                     if let Some(value) = word.replacement {
-                        assert(obs::admitted_word(log[i],|word:Bytes| I::ordinary(word)));
+                        assert(obs::admitted_word(log,i,|word:Bytes| I::ordinary(word)));
+                        assert(obs::gnu_reply(log,original,log[i-1]));
+                        assert(log[i-1]->Group_2->Some_0.1 + value =~= value);
                         assert(!value.contains(0) && I::ordinary(value));
                         assert(!include_word(value));
                     }

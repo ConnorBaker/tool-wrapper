@@ -43,24 +43,28 @@ verus! {
 proof_trait! {
     trait Grammar {
         spec {
-            type Syntax;
-            spec fn syntax(&self) -> Self::Syntax;
+            type Origin;
+            spec fn origin(&self) -> Self::Origin;
+            spec fn linked(&self) -> bool;
             spec fn events(&self) -> Seq<Event<Self::Error>>;
         }
         type Error;
         fn absolute(&mut self, spelling: &[u8]) -> (r: Result<Vec<u8>,Self::Error>) {
-            ensures final(self).syntax()==old(self).syntax(),
+            requires old(self).linked(), old(self).events().len()==0,
+            ensures final(self).linked(), final(self).origin()==old(self).origin(),
                 final(self).events() == old(self).events().push(Event::Absolute(spelling@,
                 match r { Ok(path) => Ok(path@), Err(e) => Err(e) },final(self).events().last()->Absolute_2)),
                 r matches Ok(path) ==> absolute_path(path@),
         }
         fn decode(&mut self, bytes: &[u8]) -> (r: Result<Words,Self::Error>) {
-            ensures final(self).syntax()==old(self).syntax(),
+            requires old(self).linked(),
+            ensures final(self).linked(), final(self).origin()==old(self).origin(),
                 final(self).events() == old(self).events().push(Event::Decode(bytes@,
                 match r { Ok(words) => Ok(argv(words@)), Err(e) => Err(e) })),
         }
         fn prepare(&mut self, path: &[u8], words: &mut [Vec<u8>]) -> (r: Result<(),Self::Error>) {
-            ensures final(self).syntax()==old(self).syntax(), final(words).len() == old(words).len(),
+            requires old(self).linked(),
+            ensures final(self).linked(), final(self).origin()==old(self).origin(), final(words).len() == old(words).len(),
                 final(self).events() == old(self).events().push(Event::Prepare(path@, argv(old(words)@), argv(final(words)@), r)),
         }
     }
@@ -120,18 +124,22 @@ verus! {
         }
     }
 
+    pub(super) open spec fn opened(data: Input, relative: bool, spelling: Seq<u8>) -> bool {
+        &&& data.resolved == (relative && !absolute_path(spelling))
+        &&& if data.resolved { absolute_path(data.source) } else { data.source == spelling }
+    }
+
     pub(super) open spec fn child_input(data: Input, relative: bool, spelling: Seq<u8>, path: Seq<u8>,
         words: Argv, before: usize, after: usize) -> bool {
-        &&& data.resolved == (relative && !absolute_path(spelling))
-        &&& data.source == path && if data.resolved { absolute_path(path) } else { path == spelling }
+        &&& opened(data,relative,spelling) && data.source == path
         &&& after as int + data.contents.len() == before
         &&& data.prepared == words && words.len() == data.decoded.len()
     }
 
 }
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(files).events().len() == 0, old(grammar).events().len() == 0,
-    ensures final(files).origin()==old(files).origin(), final(grammar).syntax()==old(grammar).syntax(),
+    requires old(files).events().len() == 0, old(grammar).events().len() == 0, old(grammar).linked(),
+    ensures final(files).origin()==old(files).origin(), final(grammar).origin()==old(grammar).origin(), final(grammar).linked(),
         if relative && final(files).events().len()==0 { *final(files)==*old(files) } else { final(files).recorded() },
         *final(remaining) <= *old(remaining), loaded::<I>(relative,spelling@,final(files).events(),final(grammar).events(),
         *old(remaining),*final(remaining),projected(r)),

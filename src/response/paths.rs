@@ -11,7 +11,8 @@ use crate::byte_edits::ByteEdits;
 use {
     super::{
         chronology::{self as order, ListEnd},
-        observations::{self as obs, Reply},
+        model::Address,
+        observations::{self as obs, History, Reply},
         render,
     },
     vstd::prelude::*,
@@ -60,12 +61,78 @@ verus! {
         }
     }
 
+    pub(super) open spec fn directory(relative:bool,source:Option<Seq<u8>>) -> Option<Seq<u8>> {
+        match source {
+            Some(path) if relative => crate::path_coordinates::parent_bytes(path),
+            _ => None,
+        }
+    }
 
+    pub(super) open spec fn operand(log:History,at:Address,group:int) -> Option<(Seq<u8>,Option<u8>)> {
+        match obs::lookup(log,(at,obs::Site::Group(group))) {
+            Some(Reply::Group(_,_,Some((_,_,obs::Shape::Fields(input,sep))))) => Some((input,sep)),
+            _ => None,
+        }
+    }
+
+    // Before opening, the last field selects a child of this occurrence.
+    // Use its decoded filename or the original operand slice. A relative
+    // grammar resolves it against the file actually read by the parent.
+    pub(super) open spec fn request(log:History,relative:bool) -> Option<(Address,Seq<u8>)> {
+        if log.len() == 0 { None }
+        else if let Reply::Field(at,group,cursor,Ok(Some(field))) = log.last() {
+            match operand(log,at,group) {
+                Some((input,_)) if field.valid(cursor,input.len()) => Some((
+                    at.push((group,field.span.start as int)),
+                    resolved(directory(relative,obs::origin(log,at)),field.filename(input)),
+                )),
+                _ => None,
+            }
+        } else { None }
+    }
+
+    pub(super) open spec fn follows(log:History,reply:Reply,relative:bool) -> bool {
+        match reply {
+            Reply::Read(at,path,data) => request(log,relative) == Some((at,path))
+                && (data matches Some(input) ==> super::load::opened(input,relative,path)),
+            _ => true,
+        }
+    }
+
+    pub(super) open spec fn requested(log:History,relative:bool) -> bool {
+        forall|i:int| 0 <= i < log.len() ==> #[trigger] follows(log.take(i),log[i],relative)
+    }
+
+    pub(super) proof fn append(before:History,after:History,relative:bool)
+        requires requested(before,relative), after == before.push(after.last()), follows(before,after.last(),relative),
+        ensures requested(after,relative),
+    {
+        assert forall|i:int| 0 <= i < after.len() implies #[trigger] follows(after.take(i),after[i],relative) by {
+            if i < before.len() { assert(before.take(i) =~= after.take(i)); }
+            else { assert(after.take(i) =~= before); }
+        }
+    }
+
+    pub(super) proof fn rooted(log:History,at:Address)
+        requires requested(log,true),
+        ensures obs::origin(log,at) matches Some(path) ==> super::load::absolute_path(path),
+    {
+        if obs::origin(log,at) is Some {
+            let key = (at,obs::Site::Read);
+            let i = obs::keys(log).index_of_first(key)->Some_0;
+            obs::keys(log).index_of_first_ensures(key);
+            assert(follows(log.take(i),log[i],true));
+        }
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(io).progress().fault is None,
+    requires old(io).progress().fault is None, old(io).progress().input_origin is Some,
         obs::keys(old(io).progress().history).no_duplicates(),
+        requested(old(io).progress().history,I::file_relative()),
+        operand(old(io).progress().history,I::address(frame),group as int) == Some((input@,sep)),
+        I::source_path(frame) == obs::origin(old(io).progress().history,I::address(frame)),
+        obs::source(old(io).progress().history,old(io).progress().root_words,I::address(frame)) is Some,
         obs::fresh(old(io).progress().history,obs::field_suffix(I::address(frame),group as int,0)),
         I::gnu() ==> (obs::original(old(io).progress().history,old(io).progress().root_words,I::address(frame),group as int)
             matches Some(raw) && obs::gnu_include(raw) && raw.skip(1) == input@ && sep is None),
@@ -75,11 +142,12 @@ verus! {
             I::address(frame),depth as nat,!I::file_relative(),I::replay_mode(frame),group as int,input@,0,if result is Ok { ListEnd::Done } else { ListEnd::Cut })
         &&& render::staged_since(old(io).progress().history,final(io).progress().history,I::encoding())
         &&& obs::keys(final(io).progress().history).no_duplicates()
+        &&& requested(final(io).progress().history,I::file_relative())
         &&& obs::grows(old(io).progress().history, final(io).progress().history,
             obs::field_suffix(I::address(frame),group as int,0))
         &&& result matches Ok((value, invalid_rebase)) ==> {
             &&& (I::gnu() ==> !invalid_rebase)
-            &&& (I::gnu() ==> obs::admissible(final(io).progress().history,old(io).progress().history.len() as int,|word:Seq<u8>| I::ordinary(word)))
+            &&& obs::admissible(final(io).progress().history,old(io).progress().history.len() as int,|word:Seq<u8>| I::ordinary(word))
             &&& ((value is Stage) == obs::edited(final(io).progress().history.skip(old(io).progress().history.len() as int)))
             &&& meaning(value) == render::fields(final(io).progress().history,I::address(frame),group as int,input@).edit()
             &&& invalid_rebase == render::fields(final(io).progress().history,I::address(frame),group as int,input@).missed
@@ -119,11 +187,15 @@ pub(super) fn walk<F, I: Traversal<F>>(
             io.progress().bytes_left <= old(io).progress().bytes_left, io.progress().fault is None,
             at == I::address(frame), base == old(io).progress().history.len(), initial == old(io).progress(),
             io.progress().root_words == initial.root_words,
+            operand(initial.history,at,group as int) == Some((input@,sep)),
+            I::source_path(frame) == obs::origin(initial.history,at),
+            obs::source(initial.history,initial.root_words,at) is Some,
             I::gnu() ==> (raw matches Some(word) && obs::gnu_include(word) && word.skip(1) == input@ && sep is None),
             I::gnu() ==> obs::original(io.progress().history,initial.root_words,at,group as int) == raw,
-            I::gnu() ==> obs::admissible(io.progress().history,base,|word:Seq<u8>| I::ordinary(word)),
+            obs::admissible(io.progress().history,base,|word:Seq<u8>| I::ordinary(word)),
             order::fields(io.progress().history.skip(base),at,depth as nat,!I::file_relative(),I::replay_mode(frame),group as int,input@,0,ListEnd::At(cursor as int)),
             obs::keys(io.progress().history).no_duplicates(),
+            requested(io.progress().history,I::file_relative()),
             render::staged_since(old(io).progress().history,io.progress().history,I::encoding()),
             lane == obs::field_suffix(at,group as int,0),
             obs::grows(old(io).progress().history,io.progress().history,lane),
@@ -144,6 +216,10 @@ pub(super) fn walk<F, I: Traversal<F>>(
     ))]
     loop {
         proof_decl! { let ghost prior = io.progress(); }
+        proof! {
+            obs::settles(initial.history,prior.history,lane,(at,obs::Site::Group(group as int)));
+            obs::preserve_source(initial.history,prior.history,initial.root_words,at);
+        }
         let next = io.next_file(frame, group, input, sep, cursor);
         proof! {
             let key = (at,obs::Site::Field(group as int,cursor as int));
@@ -151,15 +227,16 @@ pub(super) fn walk<F, I: Traversal<F>>(
             obs::fresh_subset(prior.history,untouched,|k:obs::Key| k == key);
             obs::recorded(prior.history,io.progress().history,key,|k:obs::Key| k == key);
             render::no_stage(prior.history,io.progress().history,I::encoding());
+            append(prior.history,io.progress().history,I::file_relative());
             render::join_stages(old(io).progress().history,prior.history,io.progress().history,I::encoding());
             render::append(prior.history,at,group as int,input@,io.progress().history.last());
             obs::widen(prior.history,io.progress().history,|k:obs::Key| k == key,lane);
             let log = io.progress().history;
-            if I::gnu() {
-                obs::preserve_source(prior.history,log,initial.root_words,at);
-                obs::join_admissible(prior.history,log,base,|word:Seq<u8>| I::ordinary(word));
-            }
+            if I::gnu() { obs::preserve_source(prior.history,log,initial.root_words,at); }
+            obs::join_admissible(prior.history,log,base,|word:Seq<u8>| I::ordinary(word));
             obs::combine(old(io).progress().history,prior.history,log,lane);
+            obs::settles(initial.history,log,lane,(at,obs::Site::Group(group as int)));
+            obs::settles(initial.history,log,lane,(at,obs::Site::Read));
             let single = log.skip(prior.history.len() as int);
             assert(single =~= seq![log.last()]);
             let returned = next;
@@ -202,8 +279,8 @@ pub(super) fn walk<F, I: Traversal<F>>(
         proof! {
             let current = io.progress().history;
             obs::widen(scanned,current,child_region,lane);
-            if I::gnu() && decision is Ok {
-                obs::preserve_source(scanned,current,initial.root_words,at);
+            if decision is Ok {
+                if I::gnu() { obs::preserve_source(scanned,current,initial.root_words,at); }
                 obs::join_admissible(scanned,current,base,|word:Seq<u8>| I::ordinary(word));
             }
             render::join_stages(old(io).progress().history,scanned,current,I::encoding());
@@ -237,19 +314,19 @@ pub(super) fn walk<F, I: Traversal<F>>(
             PathEdit::Rebase(v) | PathEdit::Stage(v) => v,
         };
         proof_decl! { let ghost before_encode = io.progress().history; }
+        proof! { obs::settles(initial.history,before_encode,lane,(at,obs::Site::Group(group as int))); }
         let encoded = io.encode_file(frame, group, start_byte, decoded, sep);
         proof! {
             let current = io.progress().history;
             let only = |k:obs::Key| k == encode_key;
             obs::recorded(before_encode,current,encode_key,only);
             render::no_stage(before_encode,current,I::encoding());
+            append(before_encode,current,I::file_relative());
             render::join_stages(old(io).progress().history,before_encode,current,I::encoding());
             render::append(before_encode,at,group as int,input@,current.last());
             obs::widen(before_encode,current,only,lane);
-            if I::gnu() {
-                obs::preserve_source(before_encode,current,initial.root_words,at);
-                obs::join_admissible(before_encode,current,base,|word:Seq<u8>| I::ordinary(word));
-            }
+            if I::gnu() { obs::preserve_source(before_encode,current,initial.root_words,at); }
+            obs::join_admissible(before_encode,current,base,|word:Seq<u8>| I::ordinary(word));
             obs::combine(old(io).progress().history,before_encode,current,lane);
             obs::preserve_fresh(before_encode,current,only,future);
             let body = current.skip(scanned.len() as int);

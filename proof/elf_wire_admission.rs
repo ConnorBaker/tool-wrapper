@@ -633,13 +633,6 @@ fn admit_image<'a,R:Image<'a>>(data:R, state:&mut R::State, visit:&mut Ghost<Opt
 }
 
 
-// The reborrow passed to the callback belongs to this invocation.
-fn invoke<F:FnOnce(&mut [u8])->bool>(f:F, bytes:&mut [u8]) -> (selected:bool)
-    requires forall|arg:&mut [u8]| #[trigger] f.requires((arg,)),
-    ensures exists|arg:&mut [u8]| #[trigger] f.ensures((arg,),selected)
-        && arg@ == old(bytes)@ && final(arg)@ == final(bytes)@,
-{ f(bytes) }
-
 trait Reservations {
     type Error;
     spec fn budget<T>(&self) -> nat;

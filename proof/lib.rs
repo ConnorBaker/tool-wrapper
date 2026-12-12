@@ -242,6 +242,7 @@ verified_modules! {
     file_identity => "../src/file_identity.rs",
     group => "../src/process/group.rs",
     header => "../src/archive/header.rs",
+    invoke => "../src/invoke.rs",
     include => "../src/response/include.rs",
     index => "../src/archive/index.rs",
     inheritance => "../src/files/inheritance.rs",

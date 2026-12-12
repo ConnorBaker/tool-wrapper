@@ -16,8 +16,13 @@ use {
 };
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).progress().fault is None,
+    requires old(io).progress().fault is None, old(io).progress().input_origin is Some,
         obs::keys(old(io).progress().history).no_duplicates(),
+        super::paths::requested(old(io).progress().history,I::file_relative()),
+        I::source_path(parent) == obs::origin(old(io).progress().history,I::address(parent)),
+        super::paths::request(old(io).progress().history,I::file_relative()) == Some((
+            I::address(parent).push((group as int,field.span.start as int)),
+            super::paths::resolved(super::paths::directory(I::file_relative(),I::source_path(parent)),field.filename(input@)))),
         render::fields(old(io).progress().history,I::address(parent),group as int,input@).field == Some(*field),
         render::fields(old(io).progress().history,I::address(parent),group as int,input@).stage is None,
         !render::fields(old(io).progress().history,I::address(parent),group as int,input@).opened,
@@ -30,6 +35,7 @@ use {
             I::address(parent).push((group as int,field.span.start as int)),depth as nat,!I::file_relative(),I::replay_mode(parent),field.filename(input@),r is Ok)
         &&& render::staged_since(old(io).progress().history,final(io).progress().history,I::encoding())
         &&& obs::keys(final(io).progress().history).no_duplicates()
+        &&& super::paths::requested(final(io).progress().history,I::file_relative())
         &&& obs::grows(old(io).progress().history,final(io).progress().history,
             obs::subtree(I::address(parent).push((group as int,field.span.start as int))))
         &&& I::gnu() ==> !I::file_relative()
@@ -42,7 +48,7 @@ use {
             let base = I::base_path(parent);
             let path = super::paths::resolved(base,spelling);
             let child_trace = log.skip(old(io).progress().history.len() as int);
-            &&& (I::gnu() ==> obs::admissible(log,old(io).progress().history.len() as int,|word:Seq<u8>| I::ordinary(word)))
+            &&& obs::admissible(log,old(io).progress().history.len() as int,|word:Seq<u8>| I::ordinary(word))
             &&& (!I::file_relative() ==> !(decision is Rebase))
             &&& ((decision is Stage) == obs::edited(child_trace))
             &&& decision matches PathEdit::Stage(path) ==> child_trace.last() matches Reply::Stage(reg) && reg.image.path == path@
@@ -88,6 +94,7 @@ pub(super) fn visit<F, I: Traversal<F>>(
         Some(path) => path.as_slice(),
         None => &input[start..field.span.end],
     };
+    proof! { if I::file_relative() { super::paths::rooted(io.progress().history,I::address(parent)); } }
     let rebased = crate::unix_path::rebase(I::base(parent), original);
     let path = match &rebased {
         Some(path) => path.as_slice(),
@@ -119,6 +126,7 @@ pub(super) fn visit<F, I: Traversal<F>>(
         obs::fresh_subset(prior_state.history,region,|k:obs::Key| k == key);
         obs::recorded(prior_state.history,io.progress().history,key,region);
         render::no_stage(prior_state.history,io.progress().history,I::encoding());
+        super::paths::append(prior_state.history,io.progress().history,I::file_relative());
         obs::lookup_observed(io.progress().history,io.progress().history.len()-1);
         let suffix = io.progress().history.skip(prior_state.history.len() as int);
         assert(suffix =~= seq![io.progress().history.last()]);
@@ -155,7 +163,7 @@ pub(super) fn visit<F, I: Traversal<F>>(
         order::step_suffix(prior_state.history,entered,append,prior_state.history.len() as int);
         assert(append.skip(prior_state.history.len() as int) =~= seq![entered.last()]+body);
         obs::edited_join(seq![entered.last()],body);
-        if I::gnu() && result is Ok {
+        if result is Ok {
             obs::join_admissible(entered,append,prior_state.history.len() as int,|word:Seq<u8>| I::ordinary(word));
         }
     }
@@ -173,13 +181,14 @@ pub(super) fn visit<F, I: Traversal<F>>(
                 obs::preserve_fresh(prior_state.history,entered,|k:obs::Key| k == (at,obs::Site::Read),only);
                 obs::preserve_fresh(entered,before.history,groups,only);
                 obs::recorded(before.history,io.progress().history,key,region);
+                super::paths::append(before.history,io.progress().history,I::file_relative());
                 obs::lookup_observed(io.progress().history,io.progress().history.len()-1);
                 obs::lookup_prefix(before.history,io.progress().history,(at,obs::Site::Read));
                 render::other_groups(before.history,io.progress().history,at,only);
                 render::stable_arguments(before.history,io.progress().history,at,original_args,only);
                 let reply = io.progress().history.last();
                 let body = before.history.skip(entered.len() as int);
-                if I::gnu() && staged is Ok {
+                if staged is Ok {
                     obs::join_admissible(before.history,io.progress().history,prior_state.history.len() as int,|word:Seq<u8>| I::ordinary(word));
                 }
                 if body.len() > 0 { assert(groups(before.history.last().key())); }

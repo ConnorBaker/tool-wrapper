@@ -1,6 +1,8 @@
 { runCommand, rustPlatform }:
 runCommand "native-response-walker-branches" { } ''
   local=${../src/response.rs}
+  # With files moved out, syntax is destroyed before edit.
+  awk '/^struct Walker</,/^}/' "$local" > walker
   awk '/^    fn load\(/,/^    }/' "$local" > load
   awk '/^    fn stage\(/,/^    }/' "$local" > stage
   awk '/^impl From<FileError> for io::Error \{/,/^}/' "$local" > load_error
@@ -43,13 +45,16 @@ runCommand "native-response-walker-branches" { } ''
   awk '/^    fn validate_replacement\(/,/^    }/' ${../src/response/gnu.rs} > validate_gnu
   awk '/^    fn encode_file\(&self/,/^    }/' "$local" > encode_field_default
   sha256sum --check --strict <<'HASHES'
+  dd9d488b0ce05a8033af1877b292b162005849f56a5bb1e2937d2bb5a5e1519a  rewrite_all
+  2be841649a5a9ec041983955b2ec8f3dc0a60f0e249d7435650911417c8f1b03  visit_all
+  3f3cac682765b43ba9ef32db4f196fb495e9fb2afce12abbe358103b2113487b  walker
   fc77d5b30a14022f0869fa82751a7d88fcd57af46a3fa77cfc6d1e95baf887a6  load
   0a744c288ad8d8d8be5c906565417a1f899eeb60b3fb3eadac335a7ec3a9c2f3  stage
   2f56fc6931124dc8ff79237588e8991f53f5abc61e9436ed9532bce9e1302474  load_error
   5e4640c9ad024ff720728aff0253248105625374eb537266845c8b205d7b371f  missing
   1c95c900f1e013b2f77cf10d9647d42742dccb7f493dc230abda44adcd4d4b1d  context
   5fb1fc12643a4fc3af7fa04cda2d5621b6548db853d5ee966b84d10bfcf21005  walk
-  59628c38df793bda3e7ecf5af13cbfc69c22592170de7e58009971de7157e41d  visit
+  4e764d85761495916424c7a5b89a9d6b14a4d2ed7b1361475d2cc9e72172cb6b  visit
   6dbf0613f35379614c29360afa735d9e005e5a3e31e45f375af6f862450e494e  rewrite
   013df4b2deb1ce5ebeb6ab9e09fdb535ab06b001232db45e1e75032b78a93c66  prepared
   7b8f4db9c6d8fed56ed38c10c06c539f5b1e8db7fcc4965de1c215015e2d754a  decode_gnu
@@ -65,7 +70,7 @@ runCommand "native-response-walker-branches" { } ''
   49c1b4043bc5ffe8cc9540abce2be453c4c643f8abf05847b5155204a35d7ff4  group
   87fe9374d548fa4ccf5cd9d9c058f16a6e075024b4e66f806604db9745151cbb  validate
   af14897d3c98ac3078c885ca6be27379cfdc79d4335374ac41b668140d01b90a  frame_error
-  54721ed0d021b6f149adb7e3aa340a676b7f414f75675dd11b63c1837bb906c8  apply
+  110a2dd1d34cff28074e78f3d36f627280b8a9202f3387d33f8134c56f2fc521  apply
   365569f35c13f964e64b1d8e16db1ff553026e542f749d4e8b9c16f429ff79c3  next_file
   b6cdf59ec79fccb778ba11466e3339258946e10543c7248fa690103209df2392  encode_file
   34ccbbee389a47701293556c3b26ca497d4ae313ead81f0ad5730fb0ff85a27b  reject
@@ -118,7 +123,7 @@ runCommand "native-response-walker-branches" { } ''
   {
     echo '{'
     sed -n '7,9p' apply | sed -e 's/InputFiles::default()/Owners(Vec::new())/' \
-      -e 's/(self.edit)/calls.edit.invoke/' -e 's/\&mut self.files/files/'
+      -e 's/crate::invoke::two(\&mut self.edit, /calls.edit.invoke(/' -e 's/\&mut self.files/files/'
     echo '        (result,staged)'
     echo '}'
   } > "$out/apply.rs"
@@ -225,17 +230,17 @@ runCommand "native-response-walker-branches" { } ''
   control=${rustPlatform.rustLibSrc}/core/src/ops/control_flow.rs
   test "$(sed -n '392p' "$control")" = '    pub const fn map_continue<T, F>(self, f: F) -> ControlFlow<B, T>'
   sed -n '395,400p' "$control" | sed 's/match self/match flow/' > "$out/map_continue.rs"
-  test "$(sed -n '8p' visit)" = '        Ok(visit(word).map_continue(|()| None))'
-  sed -n '8s/^ *Ok(visit(word).map_continue(|()| \(.*\)))$/\1/p' visit > "$out/no_edit.rs"
-  sed -n '8s/^ *Ok(\(visit(word)\).map_continue.*$/\1/p' visit > "$out/visit_call.rs"
+  test "$(sed -n '8p' visit)" = '        Ok(crate::invoke::one(&mut visit, word).map_continue(|()| None))'
+  sed -n '8s/^ *Ok(crate::invoke::one(&mut visit, word).map_continue(|()| \(.*\)))$/\1/p' visit > "$out/no_edit.rs"
+  sed -n '8s/^ *Ok(\(.*\)\.map_continue.*$/\1/p' visit | sed 's/\&mut visit/\&mut self.0/' > "$out/visit_call.rs"
   # The generic walker executes the lifted callback through the same
   # FnMut contract as the early-stop API. Check each adapter body and
   # retain the outer argument/effect projection from the live methods.
-  sed -n '7,10p' visit_all | sed '1s/^.*|word| {/ {/; $s/^    }).*/}/' > "$out/continue_visit.rs"
-  sed -n '8s/^ *\(.*\)\.map(\(ControlFlow::[A-Za-z]*\))$/\1/p' rewrite_all > "$out/rewrite_decision.rs"
+  sed -n '7,10p' visit_all | sed '1s/^.*|word| {/ {/;s/\&mut visit/\&mut self.0/;$s/^    }).*/}/' > "$out/continue_visit.rs"
+  sed -n '8s/^ *\(.*\)\.map(\(ControlFlow::[A-Za-z]*\))$/\1/p' rewrite_all | sed 's/\&mut edit/\&mut self.0/' > "$out/rewrite_decision.rs"
   sed -n '8s/^ *\(.*\)\.map(\(ControlFlow::[A-Za-z]*\))$/verus_exec_expr! { decision.map(|word: Option<Vec<u8>>| -> (r: ControlFlow<(),Option<Vec<u8>>>) ensures r == \2(word), { \2(word) }) }/p' rewrite_all > "$out/rewrite_lift.rs"
-  sed -n '7,11p' visit_all | sed '/^        /d; s/^    visit_until(args, syntax, limits, |word| {/visit_until(args, walker, frame, depth, bytes, actual)/; /^    })$/d' > "$out/visit_all.rs"
-  sed -n '7s/rewrite_until(args, syntax, limits, |word, files| {/rewrite_until(args, walker, frame, depth, bytes, actual)/p' rewrite_all > "$out/rewrite_all.rs"
+  sed -n '7,11p' visit_all | sed '/^        /d; s/^    visit_until(args, syntax, limits, move |word| {/visit_until(args, walker, frame, depth, bytes, actual)/; /^    })$/d' > "$out/visit_all.rs"
+  sed -n '7s/rewrite_until(args, syntax, limits, move |word, files| {/rewrite_until(args, walker, frame, depth, bytes, actual)/p' rewrite_all > "$out/rewrite_all.rs"
   sed -n '2,7p' limits | sed -e '1c\{' -e 's/Self {/Limits {/' > "$out/limits.rs"
 
   # OsStr and OsString preserve Unix bytes. Keep the checked absolute call

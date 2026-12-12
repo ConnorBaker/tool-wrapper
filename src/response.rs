@@ -1,4 +1,9 @@
 //! Inspect or replay nested response files without flattening them into argv.
+//!
+//! On a normal return, including an error or early stop, the walker drops the
+//! syntax and then the callback before releasing its retained inputs. Borrowed
+//! values still belong to the caller. A successful rewrite transfers the
+//! retained inputs to the caller.
 
 mod bounds;
 #[cfg(verus_keep_ghost)]
@@ -177,8 +182,8 @@ pub fn visit<S: Syntax>(
     limits: Limits,
     mut visit: impl FnMut(S::Word<'_>),
 ) -> io::Result<()> {
-    visit_until(args, syntax, limits, |word| {
-        visit(word);
+    visit_until(args, syntax, limits, move |word| {
+        crate::invoke::one(&mut visit, word);
         ControlFlow::Continue(())
     })
     .map(|_| ())
@@ -197,8 +202,8 @@ pub fn visit_until<S: Syntax>(
     limits: Limits,
     mut visit: impl FnMut(S::Word<'_>) -> ControlFlow<()>,
 ) -> io::Result<ControlFlow<()>> {
-    replay::visited(walk(args, syntax, limits, false, |word, _| {
-        Ok(visit(word).map_continue(|()| None))
+    replay::visited(walk(args, syntax, limits, false, move |word, _| {
+        Ok(crate::invoke::one(&mut visit, word).map_continue(|()| None))
     }))
 }
 
@@ -219,8 +224,8 @@ pub fn rewrite<S: Syntax>(
     limits: Limits,
     mut edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<Option<Argument>>,
 ) -> io::Result<Option<PreparedArgs>> {
-    rewrite_until(args, syntax, limits, |word, files| {
-        edit(word, files).map(ControlFlow::Continue)
+    rewrite_until(args, syntax, limits, move |word, files| {
+        crate::invoke::two(&mut edit, word, files).map(ControlFlow::Continue)
     })
 }
 
@@ -321,7 +326,7 @@ where
         word: S::Word<'_>,
     ) -> Result<Option<Argument>, Error> {
         let mut staged = InputFiles::default();
-        let decision = (self.edit)(word, &mut staged);
+        let decision = crate::invoke::two(&mut self.edit, word, &mut staged);
         let result = replay::apply(&mut self.files, &mut staged, decision);
         drop(staged);
         result
