@@ -11,27 +11,20 @@ use vstd::prelude::*;
 
 verus! {
 
-    trait Writer<E>: diag::Linux {
-        spec fn display(error:E) -> Seq<u8>;
-
-        fn launch_fragments(&self, prefix:&[u8], error:&E) -> (parts:Vec<Vec<u8>>)
-            ensures diag::joined(parts@) == prefix@ + Self::display(*error) + b"\n"@;
-    }
-
     struct ReportLaunchFailure<W,E> { writer: W, attempt: Ghost<Option<(E,WriteResult)>> }
 
-    impl<E,W: Writer<E>> ReportLaunchFailure<W,E> {
+    impl<E,W: diag::ErrorLine<E>> ReportLaunchFailure<W,E> {
         fn stderr(&mut self, prefix:&[u8], error:&E)
             requires old(self).ready(), prefix@ == b"wrapper: error launching producer: "@,
             ensures final(self).reported(old(self),*error),
         {
-            let parts = self.writer.launch_fragments(prefix,error);
+            let parts = self.writer.line_fragments(None,prefix,error);
             let reply = diag::write_fragments(&mut self.writer,parts.as_slice());
             self.attempt = Ghost(Some((*error,reply)));
         }
     }
 
-    impl<E,W: Writer<E>> LaunchDiagnostic for ReportLaunchFailure<W,E> {
+    impl<E,W: diag::ErrorLine<E>> LaunchDiagnostic for ReportLaunchFailure<W,E> {
         type Error = E;
 
         closed spec fn ready(&self) -> bool {
@@ -51,7 +44,7 @@ verus! {
         }
     }
 
-    fn into_cli_status<E,K:signal::Kernel,W: Writer<E>>(report: Report<E>, exit: &mut signal::Exit<K>,
+    fn into_cli_status<E,K:signal::Kernel,W: diag::ErrorLine<E>>(report: Report<E>, exit: &mut signal::Exit<K>,
         diagnostic: &mut ReportLaunchFailure<W,E>) -> (result: Result<i32,E>)
         requires old(exit).phase() is Ready, old(diagnostic).ready(),
         ensures completion::cli_projection(report.result(), old(exit), final(exit),

@@ -366,6 +366,15 @@ pub(super) proof fn joined_one(piece:Vec<u8>)
     assert(piece@+Seq::<u8>::empty() =~= piece@);
 }
 
+pub(super) trait ErrorLine<E>: Linux {
+    spec fn display(error:E) -> Seq<u8>;
+    spec fn lossy_label(label:Seq<u8>) -> Seq<u8>;
+
+    fn line_fragments(&self, label:Option<&[u8]>, prefix:&[u8], error:&E) -> (parts:Vec<Vec<u8>>)
+        ensures joined(parts@) == (match label { Some(name) => Self::lossy_label(name@), None => Seq::empty() })
+            + prefix@ + Self::display(*error) + b"\n"@;
+}
+
 pub(super) trait Formatter {
     spec fn spelling() -> Spelling;
 

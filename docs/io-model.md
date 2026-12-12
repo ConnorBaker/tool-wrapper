@@ -1794,6 +1794,14 @@ operands, returning failures and the post-rejection early return.
 [Native signal refinement](../proof/native_exit_signal.rs) · [Kani ABI](../proof/exit_status.rs) ·
 [Linux delivery](https://man7.org/linux/man-pages/man7/signal.7.html) · [Linux thread signal](https://man7.org/linux/man-pages/man2/tgkill.2.html)
 
+A returning `wrapper_main` failure attempts one line on the stderr
+description live when it acquires the lock. The requested text is the
+lossy label, ` wrapper: error: `, the original error's Display bytes and
+one newline. The write follows the same fragment and failure law as
+the report projection below. A callback can replace or close stderr
+before returning. The lock observation supplies the current writer,
+including its prior write history. Success makes no such attempt.
+
 The report's CLI projection keeps an original setup or supervision error. A
 restoration error becomes the returned error only if the child returned the
 zero wait word. A reported launch failure attempts one stderr diagnostic with

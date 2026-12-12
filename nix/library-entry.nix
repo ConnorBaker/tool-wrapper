@@ -63,8 +63,8 @@ runCommand "library-wrapper-entry" { } ''
     s/|| io::Error::other("expected an absolute launcher path")/bad_launcher/' "$out/launcher.rs"
   sed -i 's/path.file_name()/path.basename()/;
     s/OsStr::new(name)/name/; s/OsStr::new("tool")/b"tool"/;
-    s/report_startup(label, \&error)/self.io.report(label, error)/;
-    /self.io.report/i\
+    s/report_startup(label, \&error);/report_line(self.io.stderr(),label,error)/;
+    /report_line/i\
     proof { assert(label@ == diagnostic_label(self.invocation,self.launcher)); }' "$out/report.rs"
   sed -i 's/launcher: None,/launcher: None, io,/;
     s/ExitCode::from(super::entry::run(\&mut startup, wrapper))/checked_run(startup, wrapper, native_arguments::copy(saved,memory))/' "$out/wrapper.rs"

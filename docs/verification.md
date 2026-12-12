@@ -635,8 +635,14 @@ environment pointer for its argument pointer. The Linux Rust main initializer
 sets both argument coordinates on GNU and musl. GNU also provides the
 initializer through its constructor array. The proof assumes completed
 initialization visible to this reader, stable valid native memory, the C
-`strlen` contract and successful allocation. Returning executable lookup,
-path views and the diagnostic writer have separate contracts. Callback
+`strlen` contract and successful allocation. Returning executable lookup and path views have separate contracts.
+The entry obtains a live stderr view at report time, after any callback.
+Its single optional receipt identifies the label, original error, writer
+before and after the attempt, and reply. The same fragment proof as the
+CLI report checks the stderr prefix, suppressed writes and terminal
+errors. The runtime supplies the live lock view, lossy label conversion,
+Display and formatter fragments. Omitting the label from the formatter
+input fails the native line postcondition. Callback
 effects and nonreturning process prefixes remain environmental observations.
 Verus rejects swapping launcher options with callback arguments, discarding
 a resolved diagnostic label, and altering the successful status byte.
