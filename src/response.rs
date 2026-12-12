@@ -29,7 +29,7 @@ pub use bounds::IncludeField;
 pub use gnu::Gnu;
 pub use issue::GrammarError;
 pub use load::{FileError, LoadError};
-pub use option::{Group, Kind, OptionArg, OptionKind, option_group};
+pub use option::{Group, Kind, OptionArg, OptionError, OptionKind, option_group};
 
 use crate::files::{InputFiles, RegularInput};
 use crate::process::{Argument, Arguments, PreparedArgs};

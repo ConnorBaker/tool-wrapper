@@ -593,7 +593,10 @@ A standalone caller supplies the path. A response traversal also reports
 the spelling it resolved for that occurrence. A staged rewrite has three
 possible failure sites. The read must succeed to call the editor. Only
 a requested replacement permits a store. Two identical errors at different
-sites are different results. [Rewrite law](../src/files/inputs.rs)
+sites are different results. The read releases its slot before the editor
+runs or drops unused. Both the call and the destructor may change the
+table. A replacement must use a slot free after the call. A failed store
+preserves every binding at that point. [Rewrite law](../proof/public_files.rs)
 
 ### Deriving store path recognition
 
@@ -1162,13 +1165,15 @@ supplies option grouping, response-file spelling, and quoting. The GNU parser
 handles the common subset of libiberty's quoting rules and reports ambiguous
 backslash sequences as inspection errors.
 
-For a nonempty word list, `option_group` calls the classifier with the
+For an empty word list, `option_group` returns `Empty` without invoking
+the classifier. For a nonempty list it calls the classifier once with the
 name before the first equals sign. An equals sign suppresses lookahead,
 even for an empty inline operand. Otherwise the classifier sees the second
 word if present, including a zero-length word. Plain options consume one
 word unchanged. An operand consumes the suffix after the equals sign or
-the next word. A missing required operand names the option, and a
-classifier error passes through unchanged.
+the next word. A missing required operand carries the original name bytes.
+A classifier refusal preserves its cause, even if it describes a missing
+operand too. [Grouping law](../src/response/option.rs)
 
 For the four response operations the first terminal observation determines
 the public result. A break is successful. A failure identifies the operation

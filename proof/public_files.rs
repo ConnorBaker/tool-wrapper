@@ -4,15 +4,17 @@ use crate::artifact_exact_write::{
     Error,
     pwrite::{self, Scoped},
 };
+use crate::inputs::RewriteError;
 use crate::read_budget::{ReadSource, RegularFiles};
+use crate::response_diagnostic::{Category, IoDiagnostic, Literal};
 use crate::response_input::{
     self,
-    response_open::{Namespace, Os, RegularInput},
+    response_open::{Namespace, Os, RegularInput, read_regular},
 };
-use crate::response_stage::{Kernel, LinuxDescriptors};
+use crate::response_stage::{Kernel, LinuxDescriptors, descriptor_table};
 use crate::{
     file_identity::{Entry, FileIdentity, same_identity},
-    native_commit::{Abi, Call, Reply},
+    native_commit::{self, Abi, Call, Observations, Reply},
     native_direct_output::{PathIo, entry_follow, followed_entry},
     native_metadata::{Stat, file_identity},
     path_coordinates::{WorkingDirectory, cwd_effect},
@@ -70,33 +72,170 @@ fn reserve<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8]) -> 
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/public_reserve.rs"))
 }
 
-fn stage_rewrite<N:Namespace,K:Kernel,C:FnOnce(&[u8])->Result<Option<Vec<u8>>,Error>>(
-    files:&mut Files<K>, reader:&mut RegularInput<N>, storage:&mut Stage<K>,
-    name:&[u8], path:&[u8], rewrite:C,
-) -> (r:(Result<Option<Vec<u8>>,inputs::RewriteError<Error>>,Ghost<Option<C>>))
-    where N::Handle: response_input::Kernel<Error=Error>
-    requires old(reader).events().len() == 0, forall|input:&[u8]| #[trigger] rewrite.requires((input,)),
-    ensures final(reader).origin()==old(reader).origin(), final(reader).recorded(),
-        final(reader).restored(), final(reader).stream_bound(),
-        r.0 matches Err(inputs::RewriteError::Read(e)) ==> final(reader).failure(path@,e),
-        old(storage).releases().is_prefix_of(final(storage).releases()),
-        exists|remaining:usize, read:Result<Seq<u8>,read_budget::ReadError<Os<N>>>|
-            #[trigger] read_budget::read_result::<RegularInput<N>>(final(reader).events(),path@,usize::MAX,remaining,read)
-            && inputs::edited(old(storage),final(storage),name,
-                old(files).0@,final(files).0@,read,rewrite,r.1@,r.0),
-{
-    let mut pending = Some(rewrite);
-    let result = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/public_rewrite.rs"));
-    proof {
-        let (remaining,read)=choose|remaining:usize, read:Result<Seq<u8>,read_budget::ReadError<Os<N>>>|
-            #[trigger] read_budget::read_result::<RegularInput<N>>(reader.events(),path@,usize::MAX,remaining,read)
-            && inputs::edited(old(storage),storage,name,old(files).0@,files.0@,read,rewrite,pending,result);
-        reader.finish(path@,usize::MAX,remaining,read);
+type Edit<E> = Result<Option<Vec<u8>>,E>;
+type Rewritten<K> = Edit<RewriteError<Os<K>>>;
+
+spec fn returned<K:Kernel>(before:&K,after:&K,live:Files<K>,input:Option<Seq<u8>>)->bool {
+    let start=descriptor_table(before);
+    let end=descriptor_table(after);
+    &&& native_commit::retains(before,after)
+    &&& after.history()==before.history().push((Call::RewriteReturned(input),Reply::Done))
+    &&& forall|i:int| 0<=i<live.0@.len() ==> {
+        let slot=(#[trigger] live.0@[i]).slot();
+        start.contains_key(slot) ==> end.contains_key(slot) && end[slot].description==start[slot].description
     }
-    (result,Ghost(pending))
 }
 
-pub(super) fn stage<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8], contents:&[u8]) -> (r:Result<Vec<u8>,Error>)
+// Destruction and a returning callback can both run user code. Protect
+// the live owners, but take a new observation of the rest of the table.
+trait Rewrite: InputKernel+Kernel {
+    fn discard<C>(&mut self,files:&Files<Self>,unused:C)
+        ensures returned(old(self),final(self),*files,None);
+
+    fn after_call(&mut self,files:&Files<Self>,bytes:&[u8])
+        ensures returned(old(self),final(self),*files,Some(bytes@));
+}
+
+fn invoke<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
+    storage:&mut Stage<K>,files:&Files<K>,rewrite:C,bytes:&[u8],ready:&mut Ghost<Stage<K>>,
+) -> (r:Edit<Os<K>>)
+    requires rewrite.requires((bytes,)),
+    ensures final(ready)@==*final(storage), rewrite.ensures((bytes,),r), returned(&old(storage).0,&final(storage).0,*files,Some(bytes@)),
+{
+    let decision=rewrite(bytes);
+    storage.0.after_call(files,bytes);
+    *ready=Ghost(*storage);
+    decision
+}
+
+#[verifier::prophetic]
+spec fn rewritten<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
+    files:Files<K>,out:Files<K>,reader:RegularInput<K>,ready:Stage<K>,end:Stage<K>,
+    name:&[u8],path:&[u8],editor:C,r:Rewritten<K>,
+) -> bool {
+    &&& reader.recorded() && reader.restored() && reader.stream_bound()
+    &&& exists|remaining:usize,read:Result<Seq<u8>,read_budget::ReadError<Os<K>>>|
+        #[trigger] read_budget::read_result::<RegularInput<K>>(reader.events(),path@,usize::MAX,remaining,read)
+        && match read {
+            Err(e) => returned(&reader.actor(),&end.0,files,None) && reader.failure(path@,e)
+                && out==files && r==Err(RewriteError::Read(e)),
+            Ok(bytes) => returned(&reader.actor(),&ready.0,files,Some(bytes))
+                && exists|input:&[u8],decision:Edit<Os<K>>|
+                    input@==bytes && #[trigger] editor.ensures((input,),decision) && match decision {
+                        Err(e) => r==Err(RewriteError::Edit(e)) && out==files && end==ready,
+                        Ok(None) => r==Ok(None) && out==files && end==ready,
+                        Ok(Some(image)) => match r {
+                            Ok(Some(p)) => staged::stored(files.0@,out.0@,image@,Result::<_,Os<K>>::Ok(p))
+                                && staged::store_success(&ready,&end,name,image@,*out.0@.last()),
+                            Err(RewriteError::Store(e)) => out.0@==files.0@ && store_error(&ready,&end,name,image@,e),
+                            _ => false,
+                        },
+                    },
+        }
+    &&& r matches Err(RewriteError::Read(e)) ==> reader.failure(path@,e)
+}
+
+// A caller can recover the callback cut from the retained history. In
+// particular, a slot the callback occupied is unavailable to the store.
+proof fn rewrite_scope<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
+    files:Files<K>,out:Files<K>,reader:RegularInput<K>,ready:Stage<K>,end:Stage<K>,
+    name:&[u8],path:&[u8],editor:C,r:Rewritten<K>,
+)
+    requires rewritten(files,out,reader,ready,end,name,path,editor,r),
+    ensures ({
+        let start=reader.origin().1;
+        let i=reader.actor().history().len() as int;
+        let later=crate::native_directory::descriptors(end.0.slots_at(i+1));
+        &&& native_commit::retains(&start,&end.0) && native_commit::retains(&reader.actor(),&end.0)
+        &&& i<end.0.history().len() && end.0.slots_at(i)==native_commit::current_slots(&start)
+        &&& end.0.history()[i].0 matches Call::RewriteReturned(bytes)
+            && (bytes is None) == (r matches Err(RewriteError::Read(_)))
+        &&& match r {
+            Ok(Some(path)) => {
+                let fd=out.0@.last().slot();
+                &&& out.0@.len()==files.0@.len()+1 && staged::names_slot(path@,fd)
+                &&& !later.contains_key(fd) && end.table().contains_key(fd)
+                &&& later.submap_of(end.table())
+            },
+            _ => out.0@==files.0@ && end.table()==later,
+        }
+        &&& !(r matches Ok(Some(_))) && !(r matches Err(RewriteError::Store(_))) ==> end.0.history().len()==i+1
+    }),
+{
+    let done=reader.actor();
+    let cut=if r matches Err(RewriteError::Read(_)) { end.0 } else { ready.0 };
+    assert(native_commit::retains(&done,&cut));
+    assert(native_commit::retains(&cut,&end.0));
+    native_commit::retain(&done,&cut,&end.0);
+    native_commit::retain(&reader.origin().1,&done,&end.0);
+    let i=done.history().len() as int;
+    assert(cut.history().len()==i+1);
+    assert(end.0.history()[i]==cut.history()[i]);
+    assert(end.0.slots_at(i+1)==native_commit::current_slots(&cut));
+    if let Ok(Some(path))=r {
+        let fd=out.0@.last().slot();
+        assert forall|s:u32| ready.table().contains_key(s)
+            implies end.table().contains_key(s) && (#[trigger] end.table()[s])==ready.table()[s] by {
+            assert(s!=fd);
+        }
+    }
+}
+
+fn stage_rewrite<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
+    files:&mut Files<K>, reader:&mut RegularInput<K>, storage:&mut Stage<K>,
+    name:&[u8], path:&[u8], rewrite:C,
+) -> (r:(Rewritten<K>,Ghost<RegularInput<K>>,Ghost<Stage<K>>))
+    requires forall|input:&[u8]| #[trigger] rewrite.requires((input,)),
+    ensures r.1@.origin()==(crate::native_task::HOST,old(storage).0),
+        rewritten(*old(files),*final(files),r.1@,r.2@,*final(storage),name,path,rewrite,r.0),
+{
+    reader.swap_actor(&mut storage.0);
+    let mut seen=Ghost(*reader);
+    let mut ready=Ghost(*storage);
+    let result = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/public_rewrite.rs"));
+    assert(rewritten(*old(files),*files,seen@,ready@,*storage,name,path,rewrite,result));
+    (result,seen,ready)
+}
+
+pub(crate) trait InputKernel: Namespace<Handle=Self::Reader> + Sized {
+    type Reader: crate::response_input::Kernel<Error=Self::Source>;
+    type Source: Literal;
+
+    // Only the pinned core::io::Error::WRITE_ALL_EOF constant is needed.
+    fn write_all_eof() -> (e:Os<Self>)
+        ensures (e.category(),e.message())==include!(concat!(env!("RUST_RESPONSE_STAGE"),"/write-zero.rs")),
+            e.payload() is None, <Self::Reader as crate::response_input::Kernel>::raw_errno(e) is None;
+}
+
+// The positioned writer keeps just the standard error discriminant. Its
+// native store has no editor, so both possible cases have a standard source.
+pub(crate) open spec fn store_error<K:InputKernel+Kernel>(before:&LinuxDescriptors<K>,after:&LinuxDescriptors<K>,
+    name:&[u8],bytes:Seq<u8>,source:Os<K>) -> bool {
+    let code=<K::Reader as crate::response_input::Kernel>::raw_errno(source);
+    exists|e:Error| #[trigger] staged::store_error(before,after,name,bytes,e) && match e {
+        Error::Os(n) => source==K::os_error(n) && code==Some(n),
+        Error::WriteZero => code is None && source.payload() is None
+            && source.category() is WriteZero && source.message()==b"failed to write whole buffer"@,
+        Error::Other(_) => false,
+    }
+}
+
+pub(crate) fn stage<K:InputKernel+Kernel>(files:&mut Files<K>,storage:&mut LinuxDescriptors<K>,
+    name:&[u8],bytes:&[u8]) -> (r:Result<Vec<u8>,Os<K>>)
+    ensures staged::stored(old(files).0@,final(files).0@,bytes@,r),
+        r matches Err(e) ==> store_error(old(storage),final(storage),name,bytes@,e),
+        r is Ok ==> staged::store_success(old(storage),final(storage),name,bytes@,*final(files).0@.last()),
+{
+    match stage_raw(files,storage,name,bytes) {
+        Ok(path) => Ok(path),
+        Err(raw) => {
+            proof { crate::response_stage::storage_failure(old(storage),storage,name,bytes@,raw); }
+            Err(if let Error::Os(n)=raw { K::from_raw_os_error(n) } else { K::write_all_eof() })
+        }
+    }
+}
+
+fn stage_raw<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8], contents:&[u8]) -> (r:Result<Vec<u8>,Error>)
     ensures staged::stored(old(files).0@,final(files).0@,contents@,r),
         old(storage).releases().is_prefix_of(final(storage).releases()),
         r matches Err(e) ==> staged::store_error(old(storage),final(storage),name,contents@,e),

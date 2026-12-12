@@ -15,7 +15,7 @@ broadcast use vstd::seq_lib::group_seq_properties;
 fn borrowed<T:?Sized>(v:&T) -> (r:&T) ensures r==v, { v }
 
 // Keep all undeclared standard kinds distinct through the opaque K.
-pub(crate) enum Category<K> { Other, InvalidData, FileTooLarge, WriteZero, Remaining(K) }
+pub(crate) enum Category<K> { Other, InvalidData, InvalidInput, FileTooLarge, WriteZero, Remaining(K) }
 pub(crate) type Diagnostic<E> = crate::issue::Cause<E,E,E,E>;
 
 pub(crate) trait IoDiagnostic: Sized {
@@ -26,6 +26,14 @@ pub(crate) trait IoDiagnostic: Sized {
     fn kind(&self) -> (k:Category<Self::Rest>) ensures k==self.category();
     fn new(k:Category<Self::Rest>,error:Diagnostic<Self>) -> (r:Self)
         ensures r.category()==k, r.payload()==Some(error);
+}
+
+// Both built-in rejections preserve their original io::Error, including
+// its unadorned Display bytes for a static string passed to the constructor.
+pub(crate) trait Literal: IoDiagnostic {
+    spec fn message(&self) -> Seq<u8>;
+    fn from_static(kind:Category<Self::Rest>,text:&'static [u8]) -> (e:Self)
+        ensures e.category()==kind, e.message()==text@;
 }
 
 impl<E> Diagnostic<E> {

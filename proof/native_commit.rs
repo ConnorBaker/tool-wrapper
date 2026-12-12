@@ -59,6 +59,7 @@ pub(super) enum Call {
     GrammarReturned(nat,crate::observations::Reply),
     ImageReturned(nat, nat, Option<Seq<u8>>),
     EditorReturned(nat),
+    RewriteReturned(Option<Seq<u8>>),
     ValidationReturned(nat, Seq<u8>, bool),
     GrammarDropped(nat),
     EditorDropped(nat),

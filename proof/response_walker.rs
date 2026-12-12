@@ -1,6 +1,6 @@
 //! Bind the native response load and stage to the actual Walker methods.
 
-use crate::artifact_exact_write::{Error as WriteError, pwrite::Scoped};
+use crate::artifact_exact_write::pwrite::Scoped;
 use crate::bounds;
 use crate::bounds::IncludeField;
 use crate::command_drop::{self, ArcDrop, release_arcs};
@@ -23,14 +23,14 @@ use crate::observations::{self, History, Reply};
 use crate::option::Group;
 use crate::path_coordinates::{self, ResolveError, WorkingDirectory};
 use crate::public_exec::Tool;
-use crate::public_files::{Cwd, CwdKernel};
+use crate::public_files::{Cwd, CwdKernel, InputKernel, stage, store_error};
 use crate::public_producer::submitted;
 use crate::quoting::{
     double_quoted_lines, encoded_lines, gnu_represents, split_gnu, tujob_gnu as lexer, word_bytes,
 };
 use crate::read_budget::{self, FileEvent, ReadState, RegularFiles};
 use crate::replay::{self, Session, Traversal};
-use crate::response_diagnostic::{Category, Diagnostic, IoDiagnostic};
+use crate::response_diagnostic::{Category, Diagnostic, IoDiagnostic, Literal};
 use crate::response_input::response_open::{Namespace, Os, RegularInput};
 use crate::response_stage::{Kernel, LinuxDescriptors, descriptor_table};
 use crate::staged::StageError;
@@ -66,34 +66,6 @@ fn copy(path:&[u8]) -> (r:Vec<u8>)
     let mut r = Vec::new();
     r.extend_from_slice(path);
     r
-}
-
-// The positioned writer keeps just the standard error discriminant. Its
-// native store has no editor, so both possible cases have a standard source.
-spec fn store_error<K:Environment+Kernel>(before:&LinuxDescriptors<K>,after:&LinuxDescriptors<K>,
-    name:&[u8],bytes:Seq<u8>,source:Os<K>) -> bool {
-    let code=<K::Reader as crate::response_input::Kernel>::raw_errno(source);
-    exists|e:WriteError| #[trigger] staged::store_error(before,after,name,bytes,e) && match e {
-        WriteError::Os(n) => source==K::os_error(n) && code==Some(n),
-        WriteError::WriteZero => code is None && source.payload() is None
-            && source.category() is WriteZero && source.message()==b"failed to write whole buffer"@,
-        WriteError::Other(_) => false,
-    }
-}
-
-fn stage<K:Environment+Kernel>(files:&mut Owners<Arc<StageFile<K>>>,storage:&mut LinuxDescriptors<K>,
-    name:&[u8],bytes:&[u8]) -> (r:Result<Vec<u8>,Os<K>>)
-    ensures staged::stored(old(files).0@,final(files).0@,bytes@,r),
-        r matches Err(e) ==> store_error(old(storage),final(storage),name,bytes@,e),
-        r is Ok ==> staged::store_success(old(storage),final(storage),name,bytes@,*final(files).0@.last()),
-{
-    match crate::public_files::stage(files,storage,name,bytes) {
-        Ok(path) => Ok(path),
-        Err(raw) => {
-            proof { crate::response_stage::storage_failure(old(storage),storage,name,bytes@,raw); }
-            Err(if let WriteError::Os(n)=raw { K::from_raw_os_error(n) } else { K::write_all_eof() })
-        }
-    }
 }
 
 // The grammar interval ends before either a refusal or the first storage
@@ -278,14 +250,6 @@ pub(super) trait Vocabulary {
         ensures r==Self::relative(), Self::gnu() ==> !r;
     spec fn gnu() -> bool;
     spec fn observed(word:&Self::Word<'_>) -> Words;
-}
-
-// Both built-in rejections preserve their original io::Error, including
-// its unadorned Display bytes for a static string passed to the constructor.
-trait Literal: IoDiagnostic {
-    spec fn message(&self) -> Seq<u8>;
-    fn from_static(kind:Category<Self::Rest>,text:&'static [u8]) -> (e:Self)
-        ensures e.category()==kind, e.message()==text@;
 }
 
 enum Rejection { Quoting, Replacement }
@@ -806,17 +770,11 @@ fn rewrite_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,byt
 
 // The equalities bind the constructor to the reader’s existing error type.
 // Relative lookup uses the same platform as input I/O.
-trait Environment: Namespace<Handle=Self::Reader> + Sized {
-    type Reader: crate::response_input::Kernel<Error=Self::Source>;
-    type Source: Literal;
+trait Environment: InputKernel {
     type Directory: CwdKernel;
-
-    // Only the pinned core::io::Error::WRITE_ALL_EOF constant is needed.
-    fn write_all_eof() -> (e:Os<Self>)
-        ensures (e.category(),e.message())==include!(concat!(env!("RUST_RESPONSE_STAGE"),"/write-zero.rs")),
+    fn empty_path() -> (e:Os<Self>)
+        ensures (e.category(),e.message())==include!(concat!(env!("NATIVE_RESERVATION"),"/empty-path.rs")),
             e.payload() is None, <Self::Reader as crate::response_input::Kernel>::raw_errno(e) is None;
-    spec fn empty() -> Os<Self>;
-    fn empty_path() -> (e:Os<Self>) ensures e == Self::empty();
 }
 
 // Bind the native directory adapter to the live slots at this load. A
@@ -827,20 +785,26 @@ spec fn directory_frame<N:Environment>(cwd:&Cwd<N::Directory>,io:&N) -> bool {
         ==> #[trigger] cwd.live().contains(fd)
 }
 
+spec fn empty_source<N:Environment>(e:Os<N>) -> bool {
+    &&& e.category() is InvalidInput && e.message()==b"cannot make an empty path absolute"@
+    &&& e.payload() is None && <N::Reader as crate::response_input::Kernel>::raw_errno(e) is None
+}
+
 spec fn resolved<N:Environment>(path:Seq<u8>,r:Result<Seq<u8>,Os<N>>,samples:load::DirectorySamples) -> bool {
     let result = path_coordinates::resolved_bytes(path,samples);
-    &&& result is Some
-    &&& r == match result->Some_0 {
-        Ok(p) => Ok(p),
-        Err(ResolveError::EmptyPath) => Err(N::empty()),
-        Err(ResolveError::CurrentDirectory(e)) => Err(N::os_error(e)),
-    }
-    &&& if path.len()>0 && !load::absolute_path(path) {
+    let success = r matches Ok(p) && result==Some(Ok(p));
+    if path.len()==0 {
+        samples.len()==0 && result==Some(Err(ResolveError::EmptyPath))
+            && (r matches Err(e) && empty_source::<N>(e))
+    } else if load::absolute_path(path) {
+        samples.len()==0 && success
+    } else {
         samples.len()==1 && match samples[0] {
-            Ok(_) => r is Ok,
-            Err(e) => r matches Err(error) && <N::Handle as crate::response_input::Kernel>::raw_errno(error)==Some(e),
+            Ok(_) => success,
+            Err(n) => result==Some(Err(ResolveError::CurrentDirectory(n))) && r==Err(N::os_error(n))
+                && <N::Reader as crate::response_input::Kernel>::raw_errno(N::os_error(n))==Some(n),
         }
-    } else { samples.len()==0 }
+    }
 }
 
 spec fn gnu_event<P:Environment>(event:load::Event<Os<P>>) -> bool {
@@ -910,6 +874,7 @@ impl<P:Environment> ReadLog<P> {
         if self.events.len()>0 && self.events.first() is Absolute {
             &&& path_coordinates::cwd_effect(self.before,self.after)
             &&& self.before.live()==self.after.live()
+            &&& self.events.first()->Absolute_0.len()==0 ==> self.before==self.after
             &&& self.after.observations().skip(self.before.observations().len() as int)
                 == self.events.first()->Absolute_2
         } else { self.before==self.after }
@@ -2237,6 +2202,78 @@ spec fn reported<F,E>(route:callback::Route,output:Outcome<F,E>,r:Report<F,E>) -
             Err(e) => Err(e),
         }),
         _ => r matches Report::Edit(result) && replay::rewrite_report(output,result),
+    }
+}
+
+// A valid raw span is nonempty. A custom field may decode it to zero
+// bytes. A nonempty parent directory still supplies a nonempty request.
+#[verifier::opaque]
+spec fn field_path(log:History,path:Seq<u8>) -> bool {
+    log.len()>0 && (log.last() matches Reply::Field(parent,_,_,Ok(Some(field))) && {
+        let base=crate::paths::directory(true,observations::origin(log,parent));
+        &&& (path.len()==0)==((field.decoded matches Some(name) && name.len()==0)
+            && !(base matches Some(dir) && dir.len()>0))
+        &&& base matches Some(dir) ==> (load::absolute_path(dir) ==> load::absolute_path(path))
+    })
+}
+
+proof fn from_field(log:History,r:Reply)
+    requires crate::paths::follows(log,r,true), r is Read,
+    ensures field_path(log,r->Read_1),
+{ reveal(field_path); }
+
+proof fn resolution<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
+    S:Syntax<K>+Vocabulary<Issue=Os<K>>,F:callback::Editor<Arc<StageFile<K>>,Os<K>,S>>(
+    frame:&Frame<'a>,depth:nat,before:Walker<D,K,F,Os<K>,S>,after:Walker<D,K,F,Os<K>,S>,
+    output:Outcome<StageFile<K>,Diagnostic<Os<K>>>,route:callback::Route,
+    report:Report<StageFile<K>,Diagnostic<Os<K>>>,i:int,
+)
+    requires replay::returned(frame,depth,before,after,output), reported(route,output,report),
+    ensures ({
+        let steps=after.steps@;
+        let log=after.history@;
+        let failure=match report {
+            Report::Visit(Err(e)) | Report::Until(Err(e)) | Report::Edit(Err(e)) => Some(e),
+            _ => None,
+        };
+        &&& S::relative() && 0<=i<log.len() && log[i] is Read ==> {
+            let path=log[i]->Read_1;
+            &&& field_path(log.take(i),path)
+            &&& path.len()==0 ==> i+1==log.len() && (failure matches Some(Diagnostic::Load(f))
+                && f.path@==path && f.source is Resolve)
+        }
+        &&& failure matches Some(cause) ==> (cause matches
+            Diagnostic::Load(FileError {path,source:load::LoadError::Resolve(e)}) ==> {
+            let prior=at(steps,after.origin(),steps.len()-1);
+            &&& S::relative() && !load::absolute_path(path@)
+            &&& log.len()>0 && (log.last() matches Reply::Read(_,name,None) && name==path@)
+            &&& cause.original()==Some(&e) && cause.filename()==Some(path@) && cause.classification()==e.category()
+            &&& after.point()==prior
+            &&& steps.last().0 matches Action::Read(files,receipt,Err(failed)) && cause==Diagnostic::Load(failed) &&
+                files.events().len()==0 && files.actor()==prior.io && receipt.captured() && receipt.events.len()==1 &&
+                (receipt.events[0] matches load::Event::Absolute(name,Err(issue),samples) && name==path@ && issue==e &&
+                    if path.len()==0 {
+                        receipt.before==receipt.after && samples.len()==0 && empty_source::<K>(e)
+                    } else {
+                        samples.len()==1 && (samples[0] matches Err(n) && e==K::os_error(n)
+                            && <K::Reader as crate::response_input::Kernel>::raw_errno(e)==Some(n))
+                    })
+        })
+    }),
+{
+    let steps=after.steps@;
+    let log=after.history@;
+    if S::relative() && 0<=i<log.len() && log[i] is Read {
+        from_field(log.take(i),log[i]);
+        if log[i]->Read_1.len()==0 {
+            assert(!advances(steps[i].0));
+            assert(steps.last()==steps[i]);
+        }
+    }
+    if let Err(Diagnostic::Load(FileError {source:load::LoadError::Resolve(_),..}))=output {
+        let j=steps.len()-1;
+        assert(transition::<K,F,Os<K>,S>(&after.syntax,after.history.root(),log.take(j),log[j],
+            at(steps,after.origin(),j),steps[j].0,steps[j].1));
     }
 }
 

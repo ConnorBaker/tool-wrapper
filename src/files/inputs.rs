@@ -3,7 +3,7 @@
 #[cfg(verus_keep_ghost)]
 use super::staged::OpenFile;
 use super::staged::{self, Storage};
-use crate::read_budget::{self, ReadError, RegularFiles};
+use crate::read_budget::ReadError;
 use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -121,79 +121,4 @@ verus! {
             }
         }
     }
-}
-
-verus! {
-    #[verifier::prophetic]
-    pub(super) open spec fn edited<N,D:Storage<N>,C:FnOnce(&[u8])->Result<Option<Vec<u8>>,D::Error>>(
-        storage:&D, end:&D, name:N,
-        before:Seq<Arc<D::File>>, after:Seq<Arc<D::File>>, read:Result<Seq<u8>,ReadError<D::Error>>,
-        editor:C, pending:Option<C>, result:Result<Option<Vec<u8>>,RewriteError<D::Error>>,
-    ) -> bool {
-        match read {
-            Err(e) => pending == Some(editor) && result == Err(RewriteError::Read(e)) && after == before && *end == *storage,
-            Ok(bytes) => pending is None && exists|input:&[u8],decision:Result<Option<Vec<u8>>,D::Error>|
-                input@ == bytes && #[trigger] editor.ensures((input,),decision) &&
-                match decision {
-                    Err(e) => result == Err(RewriteError::Edit(e)) && after == before && *end == *storage,
-                    Ok(None) => result == Ok(None) && after == before && *end == *storage,
-                    Ok(Some(replacement)) => match result {
-                        Ok(None) => false,
-                        Ok(Some(path)) =>
-                            staged::stored(before,after,replacement@,Result::<_,D::Error>::Ok(path))
-                            && staged::store_success(storage,end,name,replacement@,*after.last()),
-                        Err(RewriteError::Store(e)) => after == before && staged::store_error(storage,end,name,replacement@,e),
-                        _ => false,
-                    }
-                },
-        }
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(reader).events().len() == 0, (*old(pending)) is Some,
-        forall|input:&[u8]| #[trigger] (*old(pending))->Some_0.requires((input,)),
-    ensures final(reader).origin()==old(reader).origin(), final(reader).recorded(),
-        old(storage).releases().is_prefix_of(final(storage).releases()),
-        exists|remaining:usize, read:Result<Seq<u8>,ReadError<I::Error>>|
-            #[trigger] read_budget::read_result::<I>(final(reader).events(),path@,usize::MAX,remaining,read)
-            && edited(old(storage),final(storage),name,
-                old(files)@,final(files)@,read,(*old(pending))->Some_0,*final(pending),r),
-))]
-pub(super) fn rewrite<
-    N,
-    I: RegularFiles,
-    D: Storage<N, Error = I::Error>,
-    C: FnOnce(&[u8]) -> Result<Option<Vec<u8>>, I::Error>,
->(
-    reader: &mut I,
-    storage: &mut D,
-    files: &mut Vec<Arc<D::File>>,
-    name: N,
-    path: &[u8],
-    pending: &mut Option<C>,
-) -> Result<Option<Vec<u8>>, RewriteError<I::Error>> {
-    let mut remaining = usize::MAX;
-    let bytes = match read_budget::regular(reader, path, &mut remaining) {
-        Ok(bytes) => bytes,
-        Err(error) => return Err(RewriteError::Read(error)),
-    };
-    let input = bytes.as_slice();
-    let editor = pending.take().unwrap();
-    let decision = editor(input);
-    proof_decl! { let ghost initial = *storage; }
-    let result = match decision {
-        Err(error) => Err(RewriteError::Edit(error)),
-        Ok(None) => Ok(None),
-        Ok(Some(replacement)) => match staged::store(storage, files, name, &replacement) {
-            Ok(path) => Ok(Some(path)),
-            Err(error) => Err(RewriteError::Store(error)),
-        },
-    };
-    proof! {
-        assert(editor.ensures((input,),decision));
-        assert(edited(&initial,storage,name,
-            old(files)@,files@,Ok(bytes@),editor,*pending,result));
-    }
-    result
 }

@@ -5,7 +5,6 @@ runCommand "native-response-walker-branches" { } ''
   awk '/^struct Walker</,/^}/' "$local" > walker
   awk '/^    fn load\(/,/^    }/' "$local" > load
   awk '/^    fn stage\(/,/^    }/' "$local" > stage
-  awk '/^fn missing\(/,/^}/' ${../src/response/option.rs} > missing
   awk '/^fn walk<S: Syntax>/,/^}/' "$local" > walk
   awk '/^pub fn visit_until<S: Syntax>/,/^}/' "$local" > visit
   awk '/^pub fn rewrite_until<S: Syntax>/,/^}/' "$local" > rewrite
@@ -54,7 +53,6 @@ runCommand "native-response-walker-branches" { } ''
   3f3cac682765b43ba9ef32db4f196fb495e9fb2afce12abbe358103b2113487b  walker
   de6a1ce122b05b4517960a45669cabdc8ba6e9f7da158391aa63b0e03281add8  load
   12e2ba5725b6e90f844058bdda58afeed28b53fc4b59a2f17291cb99b25a17fc  stage
-  5e4640c9ad024ff720728aff0253248105625374eb537266845c8b205d7b371f  missing
   99feba601520233b838abf133214a2cab2d1603bfcc30536f6005f352342be01  walk
   1627350defeb1cd169c327b0ee815ecb1a4d2ff7da6c6d841c9188504579dac1  visit
   2b53242eb320ce42a98e69dee3630efa4aa884a7b8ccc60eeed62bab851dfb8e  rewrite

@@ -534,13 +534,32 @@ def terminal_retirement(mir, abort):
     assert list(foreground.at(option, ("tcgetpgrp::<std::fs::File>",)))
 
 
+def staged_rewrite(mir, abort):
+    # A failed read consumes the unused editor. Once called, it is no longer
+    # available for cleanup. The input survives the callback and any store.
+    body = Body(mir, r"::stage_rewrite\(_1:")
+    original, replacement = (
+        unique(re.findall(rf"debug {name} => (_\d+);", body.body), name)
+        for name in ("bytes", "replacement")
+    )
+    read, discard, edit, store = ("read_regular(", "std::mem::drop::<", ">::call_once(", ">::stage(")
+    error = unique(re.findall(r"(_\d+) = move \(\(_\d+ as Err\).0: read_budget::ReadError\);", body.body), "read error")
+    for target, drops, earlier, excluded in (
+        (read, ("_4",), (), (discard, edit, store)),
+        (discard, (error,), (read,), (edit, store)),
+        (edit, (original,), (read,), (discard, store)),
+        (store, (replacement, original), (read, edit), (discard,)),
+    ):
+        body.check_unwind(body.call(re.escape(target)), abort, drops, before=earlier, forbidden=excluded)
+
+
 def response_retirement(mir, abort):
     # A borrowed capture drops the actual callback in the outer function,
     # after discard. Each lifting adapter must give its callee ownership.
     for route, captured, callee in (
         ("response::visit", "visit", "visit_until"),
         ("visit_until", "visit", "response::walk"),
-        ("response::rewrite", "edit", "rewrite_until"),
+        ("rewrite", "edit", "rewrite_until"),
     ):
         body = Body(mir, rf"^{route}\(")
         assignment, call = body.blocks["bb0"][1]
@@ -578,6 +597,7 @@ def check(path, abort):
     for name, body in mir:
         assert "::call_mut(" not in body, name
     response_retirement(mir, abort)
+    staged_rewrite(mir, abort)
     reservation = Body(mir, r"^reservation::produce\(")
     reserve_block = reservation.call(r"= reservation::reserve::<A>\(")
     returned = unique(

@@ -141,8 +141,15 @@ A parent-directory component counts and stays in the prefix. For example,
 the parent of `/a//./b//c/.` is `/a//./b`. The root alone has no parent.
 
 In this mode the [loader](../src/response/load.rs) leaves a rooted spelling
-intact. For an empty spelling it reports an error before requesting the
-working directory. For any other relative spelling it consumes one fresh
+intact. A valid raw span is nonempty. A custom field can decode that
+span to zero bytes. With no nonempty directory prefix the resulting empty
+request fails with `InvalidInput`, the standard message `cannot make an
+empty path absolute` and no raw errno. The resolver makes no directory
+observation, attempts no read and spends no bytes. An absolute parent
+directory supplies an absolute request even for an empty decoded name.
+[Resolution proof](../proof/response_walker.rs) · [Standard source](../nix/native-reservation.nix)
+
+For any other relative spelling the loader consumes one fresh
 directory result. A failed result preserves its errno. Success anchors the
 components and preserves a terminal slash. This is a lexical operation.
 [The pinned path proof](../proof/path_coordinates.rs) assumes Unix byte
@@ -409,16 +416,28 @@ shared cursor unchanged. A failed duplicate releases that writer, restores
 the initial table and retains no new owner. Creation or duplication returns
 the original error.
 
-A staged rewrite calls the editor once with the exact complete regular-read
-bytes and only after that read succeeds. A reader or editor error returns
-that same error. An editor decline returns no path. All three outcomes keep
-the previous owner sequence and perform no staging release. A replacement
-is written and registered by the same staging protocol as a direct stage.
-On staging failure its local descriptors are released and the previous owner
-sequence is retained. Any side effects of the supplied editor remain its
-own contract. The primitive Linux contracts supply fresh owned descriptors,
-shared descriptions for duplicates, and truthful file contents and errors.
-[Public file proof](../proof/public_files.rs) [Shared input law](../src/files/inputs.rs)
+A staged rewrite starts with one descriptor table. The read restores it
+before the wrapper calls the editor with the complete input or drops the
+unused editor on read failure. These are distinct events. The caller’s
+code, including captured destructors, may alter unrelated slots and flags.
+It must respect live file ownership. The proof records the resulting
+table. It requires no purity assumption.
+
+Read and editor failures retain the original cause. An editor decline
+returns no path. These outcomes keep all prior owners and skip storage.
+A replacement uses the same public store as a direct stage. Its new slot
+must be free in the table left by the editor. A store failure retires the
+temporary owner and restores that table, including any new descriptor
+left open by the editor. Linux supplies fresh slots, shared descriptions
+on duplication and truthful file replies.
+[Public file proof](../proof/public_files.rs) · [Storage law](../src/files/staged.rs)
+
+The [compiler check](../nix/tests/editor-unwind.py) follows the unwind
+edges of the read, unused editor drop, editor call and store. A panicking
+read still owns the unused editor. An editor panic releases the input.
+A store panic releases the replacement before the input. The abort build
+has no unwind continuation. Returning cleanup and Rust’s implementation
+of each destructor remain premises.
 
 The Linux descriptor fixture traces the public command path. It checks
 `memfd_create(MFD_CLOEXEC)`, the minimum argument to `F_DUPFD_CLOEXEC`,

@@ -171,7 +171,13 @@ and rejects unsupported syntax in files it inspects. Invocations containing
 Call `response::option_group` from `Syntax::next` to classify plain words,
 required operands, and named response-file options. For options requiring
 a value, it handles `--flag=value` and `--flag value` using the original
-argument bytes. The default list grammar skips empty runs and borrows each
+argument bytes. Match `response::OptionError` at the grammar boundary.
+`Classify(error)` carries the original refusal and `MissingValue(name)`
+borrows the exact name. For direct calls, `Empty` means the caller supplied
+no arguments. An empty word still counts as an argument. The walker calls
+`Syntax::next` only on nonempty lists.
+
+The default list grammar skips empty runs and borrows each
 filename up to its separator. When a vendor quotes, escapes or trims filenames,
 implement `Syntax::next_file` to return one decoded name, its replacement span
 in the original operand, and the byte offset where scanning resumes. The walker

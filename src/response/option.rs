@@ -2,12 +2,6 @@
 use crate::process::Argument;
 #[cfg(verus_keep_ghost)]
 type Argument = Vec<u8>;
-#[cfg(not(verus_keep_ghost))]
-use std::ffi::OsStr;
-#[cfg(not(verus_keep_ghost))]
-use std::io::Error;
-#[cfg(not(verus_keep_ghost))]
-use std::os::unix::ffi::OsStrExt;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -62,14 +56,15 @@ pub struct OptionArg<'a> {
     pub words: &'a [Argument],
 }
 
-// Verus checks the public body for any error type and missing-value constructor.
-// The native instantiation uses io::Error and this diagnostic.
-#[cfg(not(verus_keep_ghost))]
-fn missing(name: &[u8]) -> Error {
-    Error::other(format!(
-        "{} is missing its value",
-        OsStr::from_bytes(name).to_string_lossy()
-    ))
+/// Why the next named option could not be grouped.
+#[derive(Debug)]
+pub enum OptionError<'a, E> {
+    /// There was no argument to classify.
+    Empty,
+    /// The classifier rejected this option.
+    Classify(E),
+    /// This option requires an operand and neither form supplied one.
+    MissingValue(&'a [u8]),
 }
 
 verus! {
@@ -84,15 +79,14 @@ verus! {
         } else { None }
     }
 
-    #[verifier::prophetic]
-    pub closed spec fn classified<'a,E,M: FnOnce(&'a [u8])->E>(words: &'a [Argument],
-        callback: Result<OptionKind,E>, name:&'a [u8], missing:M, result: Result<Group<'a,OptionArg<'a>>,E>) -> bool {
+    pub closed spec fn classified<'a,E>(words: &'a [Argument],
+        callback: Result<OptionKind,E>, result: Result<Group<'a,OptionArg<'a>>,OptionError<'a,E>>) -> bool {
         let word = words@[0]@;
         let at = crate::bytes::position(word,b'=');
         match callback {
-            Err(error) => result == Err(error),
+            Err(error) => result == Err(OptionError::Classify(error)),
             Ok(kind) => if kind != OptionKind::Plain && at == word.len() && words.len() == 1 {
-                result matches Err(error) && missing.ensures((name,),error)
+                result matches Err(OptionError::MissingValue(name)) && name@ == word
             } else {
                 let inline = kind != OptionKind::Plain && at < word.len();
                 let count = if kind != OptionKind::Plain && !inline { 2int } else { 1int };
@@ -125,25 +119,26 @@ verus! {
 /// their paths and separator to the response-file walker.
 ///
 /// # Errors
-/// Returns the classifier's error or an error for a missing required operand.
-///
-/// # Panics
-/// Panics if `words` is empty, which violates the [`super::Syntax::next`] contract.
+/// Empty input returns [`OptionError::Empty`] without calling the classifier.
+/// Otherwise a refusal retains the original error or the exact option name
+/// whose required value was absent.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires words.len() > 0,
-        forall|name: &'a [u8]| name@ == name_of(words) ==> #[trigger] missing.requires((name,)),
-        forall|name: &'a [u8], next: Option<&'a [u8]>|
-            name@ == name_of(words) && (match next {Some(s)=>Some(s@),None=>None}) == lookahead(words) ==>
-                #[trigger] classify.requires((name,next)),
-    ensures exists|name: &'a [u8], next: Option<&'a [u8]>, response: Result<OptionKind,Error>|
-        name@ == name_of(words) && (match next {Some(s)=>Some(s@),None=>None}) == lookahead(words)
-        && #[trigger] classify.ensures((name,next),response) && classified(words,response,name,missing,result),
+    requires forall|name: &'a [u8], next: Option<&'a [u8]>|
+        words.len()>0 && name@ == name_of(words)
+        && (match next {Some(s)=>Some(s@),None=>None}) == lookahead(words) ==>
+            #[trigger] classify.requires((name,next)),
+    ensures if words.len()==0 { result==Err(OptionError::Empty) }
+        else { exists|name: &'a [u8], next: Option<&'a [u8]>, response: Result<OptionKind,E>|
+            name@ == name_of(words) && (match next {Some(s)=>Some(s@),None=>None}) == lookahead(words)
+            && #[trigger] classify.ensures((name,next),response) && classified(words,response,result) },
 ))]
-pub fn option_group<'a, #[cfg(verus_keep_ghost)] Error>(
+pub fn option_group<'a, E>(
     words: &'a [Argument],
-    classify: impl FnOnce(&[u8], Option<&[u8]>) -> Result<OptionKind, Error>,
-    #[cfg(verus_keep_ghost)] missing: impl FnOnce(&'a [u8]) -> Error,
-) -> Result<Group<'a, OptionArg<'a>>, Error> {
+    classify: impl FnOnce(&[u8], Option<&[u8]>) -> Result<OptionKind, E>,
+) -> Result<Group<'a, OptionArg<'a>>, OptionError<'a, E>> {
+    if words.is_empty() {
+        return Err(OptionError::Empty);
+    }
     let word = words[0].as_slice();
     let at = crate::bytes::first(word, b'=');
     let name = &word[..at];
@@ -157,7 +152,10 @@ pub fn option_group<'a, #[cfg(verus_keep_ghost)] Error>(
         assert((match next {Some(s)=>Some(s@),None=>None}) == lookahead(words));
     }
     let response = classify(name, next);
-    let kind = response?;
+    let kind = match response {
+        Ok(kind) => kind,
+        Err(error) => return Err(OptionError::Classify(error)),
+    };
     let (value, count, prefix) = if matches!(kind, OptionKind::Plain) {
         (word, 1, &word[..0])
     } else if at < word.len() {
@@ -165,12 +163,10 @@ pub fn option_group<'a, #[cfg(verus_keep_ghost)] Error>(
     } else if let Some(value) = next {
         (value, 2, &word[..0])
     } else {
-        let error = missing(name);
-        let result = Err(error);
+        let result = Err(OptionError::MissingValue(name));
         proof! {
             assert(name@ =~= word@);
-            assert(missing.ensures((name,),error));
-            assert(classified(words,response,name,missing,result));
+            assert(classified(words,response,result));
         }
         return result;
     };
@@ -195,7 +191,7 @@ pub fn option_group<'a, #[cfg(verus_keep_ghost)] Error>(
         assert(prefix@ =~= word@.take(if at < word.len() && response->Ok_0 != OptionKind::Plain { at + 1 } else { 0 }));
         if at < word.len() && response->Ok_0 != OptionKind::Plain { assert(value@ =~= word@.skip(at+1)); }
         assert(match kind { Kind::Word(arg) => arg.words@ =~= words@.take(count as int), _ => true });
-        assert(classified(words,response,name,missing,result));
+        assert(classified(words,response,result));
     }
     result
 }

@@ -25,7 +25,7 @@ runCommand "native-response-stage-branches" { } ''
   c01440ad7bab4b57c3d0ae35c0a0eb1e027693ed737b17dbd5aba57b220fa89b  acceptance
   36247be208eccfaa0b34b5983aa1026d5c8f467a845004acc5a841dd0f678d63  anonymous_file
   759778661cb3a07e6b88fc77f2427e016c25bbb2730f7b0cfd33bd6c13bb2a97  reserve
-  c7045709099322fe061ed38cae915d6d9ecbfa18d283e37cc8724fa399c375eb  stage_rewrite
+  c5274979667b674f836a051b7deeef6611bde377824a3e8b3891ab7f76843521  stage_rewrite
   2ec64c4271d33cff67bec0fc1096f11e143146e138b901cbe2503af7df826739  stage
   3b25af303656f09b6dcc4cacde1e2aa5f01fb83fc5e58ba3d9ad73df3023efb7  descriptor_path
   7102c9abf80bfc2b5afc8df3da0836d220d88a039e5593408777abc946b131c1  rewrite_error
@@ -68,9 +68,18 @@ runCommand "native-response-stage-branches" { } ''
   # CStr and Unix paths are interpreted by their byte views.
   sed -n '2s/\&mut LinuxDescriptors/storage/p' anonymous_file > "$out/public_anonymous.rs"
   sed -n '2s/\&mut LinuxDescriptors, \&mut self.0/storage, \&mut files.0/p' reserve > "$out/public_reserve.rs"
-  sed -n '/^        inputs::rewrite(/,/^        )/p' stage_rewrite |
-    sed -e 's/\&mut RegularInput/reader/' -e 's/\&mut LinuxDescriptors/storage/' \
-      -e 's/\&mut self.0/\&mut files.0/' -e 's/path.as_bytes()/path/' -e 's/\&mut Some(rewrite)/\&mut pending/' > "$out/public_rewrite.rs"
+  # Use the same public read and store projections as direct callers. The
+  # returned state of the reader owns the descriptor history at callback entry.
+  {
+    echo 'verus_exec_expr!({'
+    sed -n '/^        let mut remaining =/,$p' stage_rewrite | sed \
+      -e '$d' -e 's/read_regular(path/read_regular(reader, path/' \
+      -e '/let input = read_regular/a\        seen = Ghost(*reader); reader.swap_actor(\&mut storage.0);' \
+      -e 's/drop(rewrite);/storage.0.discard(files, rewrite);/' \
+      -e 's/rewrite(\&bytes)/invoke(storage, files, rewrite, \&bytes, \&mut ready)/' \
+      -e 's/self.stage(name/stage(files, storage, name/'
+    echo '})'
+  } > "$out/public_rewrite.rs"
   sed -n '2s/\&mut LinuxDescriptors, \&mut self.0/storage, \&mut files.0/p' stage > "$out/public_stage.rs"
   sed -n '2p' descriptor_path |
     sed -e 's/String::from_utf8(/ascii_string::<U>(/' -e 's/staged::slot_path(/ascii_slot_path(/' \

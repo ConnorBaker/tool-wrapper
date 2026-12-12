@@ -213,7 +213,7 @@ fn rejects_invalid_group_sizes_after_a_valid_word() {
 
 #[test]
 fn groups_inline_and_separate_option_operands() {
-    let classify = |name: &[u8], _: Option<&[u8]>| {
+    let classify = |name: &[u8], _: Option<&[u8]>| -> Result<_, ()> {
         Ok(match name {
             b"--output" => OptionKind::Operand,
             b"--files" => OptionKind::Files {
@@ -259,11 +259,17 @@ fn groups_inline_and_separate_option_operands() {
         }
     ));
     assert_eq!(group.prefix, b"--files=");
-    let missing = option_group(&[b"--output".to_vec()], classify)
-        .err()
-        .unwrap();
-    assert_eq!(missing.kind(), io::ErrorKind::Other);
-    assert_eq!(missing.to_string(), "--output is missing its value");
+    assert!(matches!(
+        option_group::<()>(&[], |_, _| panic!("no word")),
+        Err(OptionError::Empty)
+    ));
+    for name in [b"--output".as_slice(), b"bad-\xff", b""] {
+        let input = [name.to_vec()];
+        assert!(matches!(
+            option_group(&input, |_, _| Ok::<_, ()>(OptionKind::Operand)),
+            Err(OptionError::MissingValue(missing)) if missing == name
+        ));
+    }
 
     for (word, tail, expected) in [
         ("--probe", "next", Some("next")),
@@ -276,7 +282,9 @@ fn groups_inline_and_separate_option_operands() {
             assert_eq!(next, expected.map(str::as_bytes));
             Err(io::Error::other("classifier failed"))
         });
-        assert_eq!(result.err().unwrap().to_string(), "classifier failed");
+        assert!(
+            matches!(result, Err(OptionError::Classify(e)) if e.to_string() == "classifier failed")
+        );
     }
 }
 

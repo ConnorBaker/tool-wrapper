@@ -102,7 +102,8 @@ impl InputFiles {
     }
 
     /// Read a regular input and stage the replacement returned by the editor.
-    /// `Ok(None)` leaves the original argument in use.
+    /// `Ok(None)` leaves the original argument in use. The read releases
+    /// its input before calling the editor or dropping it unused on failure.
     ///
     /// # Errors
     /// Returns errors from reading the input, editing its bytes, or staging the replacement.
@@ -112,14 +113,22 @@ impl InputFiles {
         path: &OsStr,
         rewrite: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
     ) -> Result<Option<Vec<u8>>, RewriteError> {
-        inputs::rewrite(
-            &mut RegularInput,
-            &mut LinuxDescriptors,
-            &mut self.0,
-            name,
-            path.as_bytes(),
-            &mut Some(rewrite),
-        )
+        let mut remaining = usize::MAX;
+        let input = read_regular(path, &mut remaining);
+        match input {
+            Err(error) => {
+                drop(rewrite);
+                Err(RewriteError::Read(error))
+            }
+            Ok(bytes) => match rewrite(&bytes) {
+                Err(error) => Err(RewriteError::Edit(error)),
+                Ok(None) => Ok(None),
+                Ok(Some(replacement)) => match self.stage(name, &replacement) {
+                    Ok(path) => Ok(Some(path)),
+                    Err(error) => Err(RewriteError::Store(error)),
+                },
+            },
+        }
     }
 
     #[cfg(test)]

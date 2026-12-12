@@ -132,6 +132,10 @@ runCommand "native-publication-reservation" { } ''
   # operate on the same borrowed byte spelling. Linux has no path prefixes.
   awk '/^    fn resolve\(&mut self, input: &\[u8\]/,/^    }/' "$output" |
     sed '1d;$d;s/absolute(OsStr::from_bytes(input))/absolute(io, input, at_arg)/' > "$out/resolve.rs"
+  cmp std/src/path.rs ${staticRustLibSrc}/std/src/path.rs
+  # Keep the fixed standard source of the EmptyPath arm.
+  sed -n '4147s/.*const_error!(io::ErrorKind::\(.*\), "\(.*\)"))/(Category::\1,b"\2".view())/p' \
+    std/src/path.rs > "$out/empty-path.rs"
   take '4146,4150p' std/src/path.rs | sed \
     -e 's/path.as_os_str().is_empty()/path.is_empty()/' \
     -e 's/io::const_error!(io::ErrorKind::InvalidInput, "cannot make an empty path absolute")/ResolveError::EmptyPath/' \
