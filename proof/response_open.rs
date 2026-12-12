@@ -3,14 +3,16 @@
 use super::{File, Kernel};
 use crate::file_identity::{Entry, Version};
 use crate::native_commit::{
-    Abi, Call, Observations, Reply, carrying_close, current_slots, finished, open_call,
+    Abi, Call, Observations, Reply, allocated, carrying_close, current_slots, finished, open_call,
     open_nonblocking, opening, restored_slots, retain, retains, unchanged_slots,
 };
 use crate::native_direct_output::{
-    PathIo, close_call, drop_file, entry_follow, entry_from_file, entry_reply, followed_entry,
-    stat_fd,
+    PathIo, close_call, drop_file, entry_follow, entry_from_file, entry_reply, entry_value,
+    followed_entry, stat_fd,
 };
-use crate::read_budget::{self, FileEvent, ReadSource, ReadState, RegularFiles};
+use crate::read_budget::{
+    self, FileEvent, ReadError, ReadOperation, ReadSource, ReadState, RegularFiles,
+};
 use vstd::prelude::*;
 
 verus! {
@@ -23,10 +25,6 @@ mod flags {
 pub(crate) trait Namespace: PathIo {
     type Handle: Kernel;
 
-    spec fn rejected(path: Seq<u8>) -> <Self::Handle as Kernel>::Error;
-    spec fn too_large() -> <Self::Handle as Kernel>::Error;
-    spec fn mismatch() -> <Self::Handle as Kernel>::Error;
-
     // An unconstrained source of returning stream calls, without ownership.
     fn stream(&self) -> Self::Handle;
 
@@ -34,17 +32,18 @@ pub(crate) trait Namespace: PathIo {
     fn from_raw_os_error(errno: i32) -> (e: <Self::Handle as Kernel>::Error)
         ensures e == Self::os_error(errno), Self::Handle::raw_errno(e) == Some(errno);
 
-    fn rejected_error(path: &[u8]) -> (e: <Self::Handle as Kernel>::Error) ensures e == Self::rejected(path@);
-    fn large_error() -> (e: <Self::Handle as Kernel>::Error) ensures e == Self::too_large();
-    fn mismatched_error() -> (e: <Self::Handle as Kernel>::Error) ensures e == Self::mismatch();
 }
 
 pub(crate) type Os<N> = <<N as Namespace>::Handle as Kernel>::Error;
 
+spec fn refused<N:Namespace,T>(r:Result<T,Os<N>>,errno:i32) -> bool {
+    r == Err(N::os_error(errno)) && N::Handle::raw_errno(r->Err_0) == Some(errno)
+}
+
 fn io_result<N:Namespace,T>(raw:Result<T,i32>) -> (r:Result<T,Os<N>>)
     ensures match raw {
         Ok(value) => r == Ok(value),
-        Err(errno) => r == Err(N::os_error(errno)) && N::Handle::raw_errno(r->Err_0) == Some(errno),
+        Err(errno) => refused::<N,_>(r,errno),
     },
 {
     match raw {
@@ -52,6 +51,18 @@ fn io_result<N:Namespace,T>(raw:Result<T,i32>) -> (r:Result<T,Os<N>>)
         Err(errno) => Err(include!(concat!(env!("RUST_RESPONSE_OPEN"), "/io_error.rs"))),
     }
 }
+
+spec fn status<N:Namespace,T>(raw:Result<Entry,i32>,result:Result<T,Os<N>>,project:spec_fn(Entry)->T) -> bool {
+    match raw { Ok(info) => result==Ok(project(info)), Err(e) => refused::<N,_>(result,e) }
+}
+
+fn path_result<N:Namespace>(raw:Result<Entry,i32>) -> (r:Result<bool,Os<N>>)
+    ensures status::<N,_>(raw,r,|info:Entry|info.regular),
+{ include!(concat!(env!("RUST_RESPONSE_OPEN"), "/path_regular.rs")) }
+
+fn opened_result<N:Namespace>(raw:Result<Entry,i32>) -> (r:Result<(Version,bool),Os<N>>)
+    ensures status::<N,_>(raw,r,|info:Entry|(info.version,info.regular)),
+{ include!(concat!(env!("RUST_RESPONSE_OPEN"), "/regular_stat.rs")) }
 
 type Event<N> = FileEvent<Version,Os<N>>;
 
@@ -62,7 +73,7 @@ pub(crate) open spec fn input_call(abi:Abi,path:Seq<u8>)->Call {
 spec fn observed_path<N:Namespace>(before:&N,after:&N,abi:Abi,path:Seq<u8>,result:Result<bool,Os<N>>)->bool {
     let receipt=after.history().skip(before.history().len() as int);
     exists|raw:Result<Entry,i32>| #[trigger] followed_entry(abi,path,receipt,raw) &&
-        result==match raw {Ok(info)=>Ok(info.regular),Err(e)=>Err(N::os_error(e))}
+        status::<N,_>(raw,result,|info:Entry|info.regular)
 }
 
 // Each operation accounts for exactly the intervening native calls.
@@ -79,14 +90,14 @@ spec fn checked<N:Namespace>(before:&N,after:&N,abi:Abi,event:Event<N>) -> bool 
             &&& !path.contains(0u8) && finished(call,start,seen,reply) && opening(before,after,call,reply)
             &&& match reply {
                 Reply::Opened(fd) => result==Ok(fd as int),
-                Reply::Error(e) => result==Err(N::os_error(e)),
+                Reply::Error(e) => refused::<N,_>(result,e),
                 _ => false,
             }
         },
         FileEvent::Stat(fd,result) => unchanged_slots(before,after) && 0<=fd<=i32::MAX &&
             seen==start.push((stat_fd(abi,fd as i32),reply)) &&
             exists|raw:Result<Entry,i32>| #[trigger] entry_reply(raw,reply) &&
-                result==match raw {Ok(info)=>Ok((info.version,info.regular)),Err(e)=>Err(N::os_error(e))},
+                status::<N,_>(raw,result,|info:Entry|(info.version,info.regular)),
         FileEvent::Closed(fd,_) => 0<=fd<=i32::MAX && seen==start.push((close_call(abi,fd as i32),reply))
             && carrying_close(before,after,fd as i32,reply),
     }
@@ -154,6 +165,77 @@ impl<N: Namespace> RegularInput<N> {
         } else { self.events().len()<=2 && self.retired() is None }
     }
 
+    // An admission errno belongs to its original call. In particular, a
+    // close after a failed fstat cannot replace the fstat error.
+    pub(crate) open spec fn failure(&self,path:Seq<u8>,cause:ReadError<Os<N>>) -> bool {
+        let (abi,start)=self.origin();
+        let seen=self.actor().history();
+        let from=start.history().len() as int;
+        let n=seen.len();
+        match cause {
+            ReadError::PathNotRegular => exists|info:Entry| !info.regular &&
+                #[trigger] followed_entry(abi,path,seen.skip(from),Ok(info)),
+            ReadError::OpenedNotRegular => n>=from+2 &&
+                (seen[n-2].1 matches Reply::Metadata(s) && !entry_value(s).regular),
+            ReadError::Io(ReadOperation::Lookup,e) => N::Handle::raw_errno(e) matches Some(code)
+                && followed_entry(abi,path,seen.skip(from),Err(code)),
+            ReadError::Io(ReadOperation::Open,e) => N::Handle::raw_errno(e) matches Some(code)
+                && code!=4 && n>from && seen.last()==(input_call(abi,path),Reply::Error(code)),
+            ReadError::Io(ReadOperation::Metadata,e) => N::Handle::raw_errno(e) matches Some(code)
+                && n>=from+2 && seen[n-2].1==Reply::Error(code),
+            ReadError::Io(op,e) => self.retired() matches Some(f) && f.state()==ReadState::Failed(op,e),
+            ReadError::TooLarge{measured,..} => self.retired() matches Some(f) && f.state()==ReadState::AtEnd(measured),
+            ReadError::LengthMismatch{measured,collected} => self.retired() matches Some(f)
+                && (f.state() matches ReadState::Observed(n,bytes) && n==measured && bytes.len()==collected),
+        }
+    }
+
+    // A successful open moves one fresh owner to the caller. The second
+    // stat supplies its version, even if the path was rebound after lookup.
+    pub(crate) open spec fn handed_over(&self,path:Seq<u8>,fd:int,info:Version) -> bool {
+        let (abi,start)=self.origin();
+        let end=self.actor();
+        let n=end.history().len();
+        let call=input_call(abi,path);
+        let reply=Reply::Opened(fd as i32);
+        &&& 0<=fd<=i32::MAX && self.retired() is None
+        &&& retains(&start,&end) && n>=start.history().len()+2
+        &&& end.history()[n-2]==(call,reply)
+        &&& end.history()[n-1].0==stat_fd(abi,fd as i32)
+        &&& end.history()[n-1].1 matches Reply::Metadata(s)
+            && entry_value(s).regular && info==entry_value(s).version
+        &&& forall|i:int| start.history().len()<=i<n-1 ==>
+            #[trigger] end.slots_at(i)==current_slots(&start)
+        &&& end.slots_at(n-1)==current_slots(&end)
+        &&& allocated(current_slots(&start),current_slots(&end),call,reply)
+        &&& current_slots(&end)[fd as u32].descriptor.close_on_exec
+    }
+
+    pub(crate) proof fn finish_open(&self,path:Seq<u8>,result:Result<(int,Version),ReadError<Os<N>>>)
+        requires self.recorded(), read_budget::opened::<Self>(self.events(),path,result),
+        ensures match result {
+            Ok((fd,info)) => self.handed_over(path,fd,info),
+            Err(e) => self.restored() && self.stream_bound() && self.failure(path,e),
+        },
+    {
+        if let Err(e)=result {
+            self.finish(path,0,0,Err(e));
+        } else {
+            let log=self.log@;
+            let first=self.origin().1;
+            let last=self.native;
+            let abi=self.abi;
+            let acquired=predecessor(&first,&last,abi,log);
+            let inspected=predecessor(&first,&acquired,abi,log.drop_last());
+            predecessor(&first,&inspected,abi,log.drop_last().drop_last());
+            assert(last.history()[last.history().len()-2]==acquired.history().last());
+            assert(last.slots_at(last.history().len()-1)==current_slots(&acquired));
+            let extra=if abi is Arm {0o400000u32} else {0o100000u32};
+            assert(((0o2004400u32 | extra) & 0o2000000u32) != 0) by (bit_vector);
+            assert(input_call(abi,path)->Open_3 & 0o2000000u32 != 0);
+        }
+    }
+
     // A full regular read releases its temporary slot, even on failure.
     // Every preexisting binding survives every intermediate Linux cut.
     pub(crate) open spec fn restored(&self) -> bool {
@@ -169,9 +251,9 @@ impl<N: Namespace> RegularInput<N> {
         ensures self.restored(), self.actor()==self.origin().1,
     {}
 
-    pub(crate) proof fn finish(&self,path:Seq<u8>,before:usize,after:usize,result:Result<Seq<u8>,Os<N>>)
+    pub(crate) proof fn finish(&self,path:Seq<u8>,before:usize,after:usize,result:Result<Seq<u8>,ReadError<Os<N>>>)
         requires self.recorded(), read_budget::read_result::<Self>(self.events(),path,before,after,result),
-        ensures self.restored(), self.stream_bound(),
+        ensures self.restored(), self.stream_bound(), result matches Err(e) ==> self.failure(path,e),
     {
         let log = self.log@;
         let first = self.origin().1;
@@ -184,6 +266,7 @@ impl<N: Namespace> RegularInput<N> {
             let inspected = predecessor(&first,&acquired,abi,log.drop_last().drop_last());
             predecessor(&first,&inspected,abi,log.drop_last().drop_last().drop_last());
             assert(last.history()[last.history().len()-3]==acquired.history().last());
+            assert(last.history()[last.history().len()-2]==prior.history().last());
             assert(last.slots_at(last.history().len()-2)==current_slots(&acquired));
             assert(last.slots_at(last.history().len()-1)==current_slots(&prior));
             self.retired@->Some_0.bind();
@@ -239,19 +322,15 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
             (self.log@.len()>0 ==> self.closure(self.log@.last()))
     }
     closed spec fn events(&self) -> Seq<FileEvent<Self::Metadata, Self::Error>> { self.log@ }
-    closed spec fn not_regular_error(path: Seq<u8>) -> Self::Error { N::rejected(path) }
-    closed spec fn too_large_error() -> Self::Error { N::too_large() }
-    closed spec fn mismatch_error() -> Self::Error { N::mismatch() }
-
     fn path_regular(&mut self, path: &[u8]) -> Result<bool, Self::Error> {
         self.retired=Ghost(None);
         let raw=entry_follow(&mut self.native,self.abi,path);
         assert(followed_entry(self.abi,path@,self.native.history().skip(old(self).native.history().len() as int),raw));
-        let ghost result=match raw {Ok(info)=>Ok(info.regular),Err(e)=>Err(N::os_error(e))};
+        let result=path_result::<N>(raw);
         let ghost event=FileEvent::Path(path@,result);
         assert(observed_path(&old(self).native,&self.native,self.abi,path@,result));
         self.append(Ghost(*old(self)),Ghost(event));
-        include!(concat!(env!("RUST_RESPONSE_OPEN"), "/path_regular.rs"))
+        result
     }
 
     fn open(&mut self, path: &[u8]) -> Result<Self::File, Self::Error> {
@@ -261,9 +340,10 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
             assert((0o400u32 | 0o2004000u32) == 0o2004400u32) by (bit_vector);
         }
         let raw=include!(concat!(env!("RUST_RESPONSE_OPEN"), "/open_regular.rs"));
-        let ghost event=FileEvent::Open(path@,match &raw {Ok(f)=>Ok(f.descriptor as int),Err(e)=>Err(N::os_error(*e))});
+        let opened=io_result::<N,_>(raw);
+        let ghost event=FileEvent::Open(path@,match &opened {Ok(f)=>Ok(f.descriptor as int),Err(e)=>Err(*e)});
         self.append(Ghost(*old(self)),Ghost(event));
-        let owner=io_result::<N,_>(raw)?;
+        let owner=opened?;
         let inner=self.native.stream();
         Ok(File {owner,initial:Ghost(inner),reservation_failed:Ghost(false),inner,observation:Ghost(ReadState::Open)})
     }
@@ -271,10 +351,9 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
     fn stat(&mut self, file: &Self::File) -> Result<(Self::Metadata,bool),Self::Error> {
         let raw=entry_from_file(&mut self.native,self.abi,&file.owner);
         assert(entry_reply(raw,self.native.history().last().1));
-        self.append(Ghost(*old(self)),Ghost(FileEvent::Stat(file.handle(),match raw {
-            Ok(info)=>Ok((info.version,info.regular)),Err(e)=>Err(N::os_error(e)),
-        })));
-        include!(concat!(env!("RUST_RESPONSE_OPEN"), "/regular_stat.rs"))
+        let result=opened_result::<N>(raw);
+        self.append(Ghost(*old(self)),Ghost(FileEvent::Stat(file.handle(),result)));
+        result
     }
 
     fn close(&mut self,file:Self::File) {
@@ -284,16 +363,14 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
         self.append(Ghost(*old(self)),Ghost(event));
     }
 
-    fn not_regular(path: &[u8]) -> Self::Error { N::rejected_error(path) }
-    fn too_large() -> Self::Error { N::large_error() }
-    fn mismatch() -> Self::Error { N::mismatched_error() }
 }
 
 
 pub(crate) fn read_regular<N: Namespace>(io: &mut RegularInput<N>, path: &[u8], remaining: &mut usize)
-    -> (r: Result<Vec<u8>,Os<N>>)
+    -> (r: Result<Vec<u8>,ReadError<Os<N>>>)
     requires old(io).events().len() == 0,
     ensures final(io).origin()==old(io).origin(), final(io).recorded(), final(io).restored(), final(io).stream_bound(),
+        r matches Err(e) ==> final(io).failure(path@,e),
         crate::read_budget::read_result::<RegularInput<N>>(
         final(io).events(), path@, *old(remaining), *final(remaining),
         match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }),

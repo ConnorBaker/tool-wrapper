@@ -1,7 +1,9 @@
 //! Public observations of a response error, including a failed formatter.
+use crate::inputs::RewriteError;
 use crate::issue::GrammarError;
 use crate::load::{FileError, LoadError};
 use crate::quoted_path::{self as quote, observed};
+use crate::read_budget::ReadError;
 use crate::staged::StageError;
 use vstd::prelude::*;
 
@@ -13,10 +15,10 @@ broadcast use vstd::seq_lib::group_seq_properties;
 fn borrowed<T:?Sized>(v:&T) -> (r:&T) ensures r==v, { v }
 
 // Keep all undeclared standard kinds distinct through the opaque K.
-enum Category<K> { Other, InvalidData, Remaining(K) }
-type Diagnostic<E> = crate::issue::Cause<E,E,E,E>;
+pub(crate) enum Category<K> { Other, InvalidData, FileTooLarge, WriteZero, Remaining(K) }
+pub(crate) type Diagnostic<E> = crate::issue::Cause<E,E,E,E>;
 
-trait IoDiagnostic: Sized {
+pub(crate) trait IoDiagnostic: Sized {
     type Rest;
     spec fn category(&self) -> Category<Self::Rest>;
     spec fn payload(&self) -> Option<Diagnostic<Self>>;
@@ -27,36 +29,37 @@ trait IoDiagnostic: Sized {
 }
 
 impl<E> Diagnostic<E> {
-    spec fn classification(&self) -> Category<E::Rest> where E:IoDiagnostic {
+    pub(crate) open spec fn classification(&self) -> Category<E::Rest> where E:IoDiagnostic {
         if let Some(e)=self.original() { e.category() }
+        else if let Self::Load(FileError {source:LoadError::Read(read),..}) = self { read.classification() }
         else if self matches Self::Grammar((_,GrammarError::Depth | GrammarError::InvalidGroup)) {
             Category::Other
         } else { Category::InvalidData }
     }
 
-    fn path(&self) -> (p:Option<&[u8]>)
+    pub(crate) fn path(&self) -> (p:Option<&[u8]>)
         ensures self.filename()==match p { Some(path)=>Some(path@), None=>None },
     { include!(concat!(env!("RUST_RESPONSE_WALKER"),"/issue-path.rs")) }
 
-    fn source(&self) -> (e:Option<&E>)
+    pub(crate) fn source(&self) -> (e:Option<&E>)
         ensures e==self.original(),
     { include!(concat!(env!("RUST_RESPONSE_WALKER"),"/issue-source.rs")) }
 
-    fn kind(&self) -> (k:Category<E::Rest>) where E:IoDiagnostic,
+    pub(crate) fn kind(&self) -> (k:Category<E::Rest>) where E:IoDiagnostic,
         ensures k==self.classification(),
     { include!(concat!(env!("RUST_RESPONSE_WALKER"),"/issue-kind.rs")) }
 
-    fn into_io_error(self) -> (r:E) where E:IoDiagnostic,
+    pub(crate) fn into_io_error(self) -> (r:E) where E:IoDiagnostic,
         ensures r.category()==self.classification(), r.payload()==Some(self),
     { include!(concat!(env!("RUST_RESPONSE_WALKER"),"/issue-into_io_error.rs")) }
 }
 
 type Bytes = Seq<u8>;
-type Call<E,F> = Option<(E, Bytes, Result<(),F>)>;
+pub(crate) type Call<E,F> = Option<(E, Bytes, Result<(),F>)>;
 
 // The number uses standard unsigned Display. The underlying I/O error can
 // run arbitrary user code, so its actual entry point and reply matter.
-trait Formatter<E,U:quote::Unicode>: quote::Writer<U> {
+pub(crate) trait Formatter<E,U:quote::Unicode>: quote::Writer<U> {
     spec fn decimal(i:usize) -> Bytes;
     fn index(&mut self, i:usize) -> (r:Result<(),Self::Error>)
         requires old(self).failure() is None,
@@ -68,12 +71,20 @@ trait Formatter<E,U:quote::Unicode>: quote::Writer<U> {
             final(self).failure()==r.err();
 }
 
+broadcast proof fn append(a:Bytes,b:Bytes,c:Bytes)
+    ensures #[trigger] ((a+b)+c)==a+(b+c),
+{
+    assert((a+b)+c =~= a+(b+c));
+}
+
+
 fn header<U:quote::Unicode,W:quote::Writer<U>>(f:&mut W, codec:&U, left:&[u8], path:&[u8], right:&[u8])
     -> (r:Result<(),W::Error>)
     requires old(f).failure() is None,
     ensures observed(old(f).accepted(),final(f).accepted(),final(f).failure(),
         left@+quote::spelling::<U>(path@)+right@,r),
 {
+    broadcast use append;
     f.bytes(left)?;
     quote::quoted_path(f,codec,path)?;
     f.bytes(right)
@@ -97,6 +108,7 @@ impl<E> Diagnostic<E> {
                 b"cannot preserve the path of a response file"@,
             Self::Stage(FileError {source:StageError::Word(i),..}) =>
                 b"cannot represent the rewritten argument at index "@ + W::decimal(i),
+            Self::Load(FileError {source:LoadError::Read(read),..}) => read.reason(),
             _ => Seq::empty(),
         }
     }
@@ -118,12 +130,83 @@ impl<E> Diagnostic<E> {
             }
         }),
     {
-        proof {
-            assert forall|a:Bytes,b:Bytes,c:Bytes| #[trigger] ((a+b)+c) == a+(b+c) by {
-                assert((a+b)+c =~= a+(b+c));
-            }
-        }
+        broadcast use append;
         include!(concat!(env!("RUST_RESPONSE_WALKER"),"/issue-fmt.rs"))
     }
+}
+
+pub(crate) trait ReadDiagnostic: IoDiagnostic {
+    spec fn read_payload(&self) -> Option<ReadError<Self>>;
+    fn new_read(k:Category<Self::Rest>, e:ReadError<Self>) -> (r:Self)
+        ensures r.category()==k, r.read_payload()==Some(e);
+}
+
+impl<E> ReadError<E> {
+    pub(crate) open spec fn reason(&self) -> Bytes {
+        match self {
+            Self::Io(..) => Seq::empty(),
+            Self::PathNotRegular => b"input path is not a regular file"@,
+            Self::OpenedNotRegular => b"opened input is not a regular file"@,
+            Self::TooLarge {..} => b"input exceeds the inspection size limit"@,
+            Self::LengthMismatch {..} => b"input length differs from its contents"@,
+        }
+    }
+
+    pub(crate) fn source(&self) -> (r:Option<&E>)
+        ensures r==self.original(),
+    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/read-source.rs")) }
+
+    pub(crate) fn fmt<U:quote::Unicode,W:Formatter<E,U>>(
+        &self,f:&mut W,call:&mut Ghost<Call<E,W::Error>>,
+    ) -> (r:Result<(),W::Error>)
+        requires old(f).failure() is None, old(call)@ is None,
+        ensures match self.original() {
+            Some(e) => final(call)@==Some((*e,old(f).accepted(),r))
+                && old(f).accepted().is_prefix_of(final(f).accepted()) && final(f).failure()==r.err(),
+            None => final(call)@ is None && observed(
+                old(f).accepted(),final(f).accepted(),final(f).failure(),self.reason(),r),
+        },
+    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/read-fmt.rs")) }
+
+    pub(crate) open spec fn classification(&self) -> Category<E::Rest> where E:IoDiagnostic {
+        if let Some(e)=self.original() { e.category() }
+        else if self is TooLarge { Category::FileTooLarge }
+        else if self is LengthMismatch { Category::InvalidData }
+        else { Category::Other }
+    }
+
+    pub(crate) fn kind(&self) -> (k:Category<E::Rest>) where E:IoDiagnostic,
+        ensures k==self.classification(),
+    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/read-kind.rs")) }
+
+    pub(crate) fn into_io_error(self) -> (r:E) where E:ReadDiagnostic,
+        ensures r.category()==self.classification(),
+            match self { Self::Io(_,e) => r==e, _ => r.read_payload()==Some(self) },
+    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/read-into_io_error.rs")) }
+}
+
+impl<E> RewriteError<E> {
+    fn source(&self) -> (e:Option<&E>)
+        ensures e==self.original(),
+    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/rewrite-source.rs")) }
+
+    fn into_io_error(self) -> (r:E) where E:ReadDiagnostic,
+        ensures match self.original() {
+            Some(e) => r==*e,
+            None => self matches Self::Read(read)
+                && r.read_payload()==Some(read) && r.category()==read.classification(),
+        },
+    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/rewrite-into_io_error.rs")) }
+
+    fn fmt<U:quote::Unicode,W:Formatter<E,U>>(&self, f:&mut W, call:&mut Ghost<Call<E,W::Error>>)
+        -> (r:Result<(),W::Error>)
+        requires old(f).failure() is None, old(call)@ is None,
+        ensures match self.original() {
+            Some(e) => final(call)@==Some((*e,old(f).accepted(),r))
+                && old(f).accepted().is_prefix_of(final(f).accepted()) && final(f).failure()==r.err(),
+            None => final(call)@ is None && (self matches Self::Read(read)
+                && observed(old(f).accepted(),final(f).accepted(),final(f).failure(),read.reason(),r)),
+        },
+    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/rewrite-fmt.rs")) }
 }
 }

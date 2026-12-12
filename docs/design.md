@@ -580,6 +580,21 @@ their own sources. Agreement with a vendor's later read requires stable
 input contents. [Regular input](../src/files/read_budget.rs)
 · [File version](../src/file_identity.rs)
 
+A read error answers two questions. Which operation failed, and what did
+it observe? Preserve the first failed operation and its cause. Distinguish
+a path rejected before open from an opened descriptor that fails the mode
+check. A refused length carries the remaining budget. A mismatch carries
+the measured length and the count actually collected. If rewind or read
+fails, the earlier measurement still belongs to that operation. No failure
+spends bytes from this read. A successful read spends its bytes even if a
+later decoding or editing step fails.
+
+A standalone caller supplies the path. A response traversal also reports
+the spelling it resolved for that occurrence. A staged rewrite has three
+possible failure sites. The read must succeed to call the editor. Only
+a requested replacement permits a store. Two identical errors at different
+sites are different results. [Rewrite law](../src/files/inputs.rs)
+
 ### Deriving store path recognition
 
 Store path recognition compares whole Unix path components in order.
@@ -1208,6 +1223,11 @@ on the whole list, even for zero words. Storage uses that reply. On failure
 the staging call preserves earlier owners and reports the storage cause at
 the same path. The enclosing walk releases pending owners on error. These
 rules govern returning callbacks. The adapter owns their side effects.
+
+The built-in GNU grammar reports unsupported quoting at decode. It rejects
+a replacement that would introduce another include at validation. Both
+supply `InvalidData` with distinct source messages. The structural NUL
+check precedes validation. It cannot receive the validator's message.
 
 For the GNU grammar, successful decoding of any input yields words the
 encoder accepts. Re-encoding and decoding them preserves the argv and the

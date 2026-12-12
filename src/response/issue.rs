@@ -81,11 +81,12 @@ impl<E> Cause<E,E,E,E> {
     pub open spec fn original(&self) -> Option<&E> {
         match self {
             Self::Callback(e)
-            | Self::Load(FileError { source: LoadError::Resolve(e) | LoadError::Read(e)
+            | Self::Load(FileError { source: LoadError::Resolve(e)
                 | LoadError::Decode(e) | LoadError::Prepare(e), .. })
             | Self::Stage(FileError { source: StageError::Store(e), .. })
             | Self::Grammar((_, GrammarError::Group(e) | GrammarError::Field(e)
                 | GrammarError::Replacement(e))) => Some(e),
+            Self::Load(FileError {source: LoadError::Read(read),..}) => read.original(),
             _ => None,
         }
     }
@@ -108,10 +109,8 @@ impl<E> Cause<E, E, E, E> {
         match self {
             Self::Callback(e) => Some(e),
             Self::Load(file) => match &file.source {
-                LoadError::Resolve(e)
-                | LoadError::Read(e)
-                | LoadError::Decode(e)
-                | LoadError::Prepare(e) => Some(e),
+                LoadError::Resolve(e) | LoadError::Decode(e) | LoadError::Prepare(e) => Some(e),
+                LoadError::Read(read) => read.io_error(),
             },
             Self::Stage(file) => match &file.source {
                 StageError::Store(e) => Some(e),
@@ -162,6 +161,10 @@ mod diagnostic {
         /// Error category for consumers reporting an I/O diagnostic.
         pub fn kind(&self) -> io::ErrorKind {
             match self {
+                Self::Load(FileError {
+                    source: LoadError::Read(read),
+                    ..
+                }) => read.kind(),
                 Self::Grammar((_, GrammarError::Depth | GrammarError::InvalidGroup)) => {
                     io::ErrorKind::Other
                 }
@@ -204,13 +207,13 @@ mod diagnostic {
                     source: StageError::Word(i),
                     ..
                 }) => write!(f, "cannot represent the rewritten argument at index {i}"),
+                Self::Load(FileError {
+                    source: LoadError::Read(read),
+                    ..
+                }) => read.fmt(f),
                 Self::Callback(e)
                 | Self::Load(FileError {
-                    source:
-                        LoadError::Resolve(e)
-                        | LoadError::Read(e)
-                        | LoadError::Decode(e)
-                        | LoadError::Prepare(e),
+                    source: LoadError::Resolve(e) | LoadError::Decode(e) | LoadError::Prepare(e),
                     ..
                 })
                 | Self::Stage(FileError {

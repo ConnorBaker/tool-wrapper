@@ -18,7 +18,7 @@ fn regular<I: RegularFiles>(
     _files: &mut I,
     path: &[u8],
     remaining: &mut usize,
-) -> Result<Vec<u8>, I::Error> {
+) -> Result<Vec<u8>, crate::read_budget::ReadError<I::Error>> {
     let byte = match STEP.fetch_add(1, Relaxed) {
         2 => {
             assert!(path == PARENT && *remaining == 2);

@@ -30,6 +30,7 @@ use crate::quoting::{
 };
 use crate::read_budget::{self, FileEvent, ReadState, RegularFiles};
 use crate::replay::{self, Session, Traversal};
+use crate::response_diagnostic::{Category, Diagnostic, IoDiagnostic};
 use crate::response_input::response_open::{Namespace, Os, RegularInput};
 use crate::response_stage::{Kernel, LinuxDescriptors, descriptor_table};
 use crate::staged::StageError;
@@ -67,6 +68,34 @@ fn copy(path:&[u8]) -> (r:Vec<u8>)
     r
 }
 
+// The positioned writer keeps just the standard error discriminant. Its
+// native store has no editor, so both possible cases have a standard source.
+spec fn store_error<K:Environment+Kernel>(before:&LinuxDescriptors<K>,after:&LinuxDescriptors<K>,
+    name:&[u8],bytes:Seq<u8>,source:Os<K>) -> bool {
+    let code=<K::Reader as crate::response_input::Kernel>::raw_errno(source);
+    exists|e:WriteError| #[trigger] staged::store_error(before,after,name,bytes,e) && match e {
+        WriteError::Os(n) => source==K::os_error(n) && code==Some(n),
+        WriteError::WriteZero => code is None && source.payload() is None
+            && source.category() is WriteZero && source.message()==b"failed to write whole buffer"@,
+        WriteError::Other(_) => false,
+    }
+}
+
+fn stage<K:Environment+Kernel>(files:&mut Owners<Arc<StageFile<K>>>,storage:&mut LinuxDescriptors<K>,
+    name:&[u8],bytes:&[u8]) -> (r:Result<Vec<u8>,Os<K>>)
+    ensures staged::stored(old(files).0@,final(files).0@,bytes@,r),
+        r matches Err(e) ==> store_error(old(storage),final(storage),name,bytes@,e),
+        r is Ok ==> staged::store_success(old(storage),final(storage),name,bytes@,*final(files).0@.last()),
+{
+    match crate::public_files::stage(files,storage,name,bytes) {
+        Ok(path) => Ok(path),
+        Err(raw) => {
+            proof { crate::response_stage::storage_failure(old(storage),storage,name,bytes@,raw); }
+            Err(if let WriteError::Os(n)=raw { K::from_raw_os_error(n) } else { K::write_all_eof() })
+        }
+    }
+}
+
 // The grammar interval ends before either a refusal or the first storage
 // operation. Only the latter uses the public stage operation.
 fn stage_encoded<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
@@ -74,7 +103,7 @@ fn stage_encoded<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
     inputs:&mut D, syntax:&S, prior:Ghost<History>, ready:&mut Ghost<K>,
     name:&[u8], words:&[Vec<u8>], accepts:impl Fn(&Vec<u8>)->bool,
     encode:impl FnOnce(&[Vec<u8>])->Vec<u8>,
-) -> (r:Result<Vec<u8>,StageError<WriteError>>)
+) -> (r:Result<Vec<u8>,StageError<Os<K>>>)
     requires staged::can_stage(words,accepts,encode),
     ensures {
         let reported = |n,image| image_returned(&old(storage).0,&final(ready)@,old(files).0@,prior@,S::gnu(),n,image);
@@ -84,10 +113,10 @@ fn stage_encoded<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
                     && accepts.ensures((&words@[i as int],), false) && reported(i as nat+1,None),
             Err(StageError::Store(e)) => final(files).0@ == old(files).0@ && staged::accepted_prefix(words,accepts,words.len() as int)
                 && exists|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes) && reported(words@.len(),Some(bytes@))
-                    && staged::store_error(&LinuxDescriptors(final(ready)@),final(storage),name,bytes@,e),
+                    && store_error(&LinuxDescriptors(final(ready)@),final(storage),name,bytes@,e),
             Ok(path) => staged::accepted_prefix(words,accepts,words.len() as int)
                 && exists|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes) && reported(words@.len(),Some(bytes@))
-                    && staged::stored(old(files).0@,final(files).0@,bytes@,Result::<_,WriteError>::Ok(path))
+                    && staged::stored(old(files).0@,final(files).0@,bytes@,Result::<_,Os<K>>::Ok(path))
                     && staged::store_success(&LinuxDescriptors(final(ready)@),final(storage),name,bytes@,*final(files).0@.last()),
         }
     },
@@ -251,10 +280,26 @@ pub(super) trait Vocabulary {
     spec fn observed(word:&Self::Word<'_>) -> Words;
 }
 
-pub(super) struct Gnu;
-impl Vocabulary for Gnu {
+// Both built-in rejections preserve their original io::Error, including
+// its unadorned Display bytes for a static string passed to the constructor.
+trait Literal: IoDiagnostic {
+    spec fn message(&self) -> Seq<u8>;
+    fn from_static(kind:Category<Self::Rest>,text:&'static [u8]) -> (e:Self)
+        ensures e.category()==kind, e.message()==text@;
+}
+
+enum Rejection { Quoting, Replacement }
+spec fn invalid<E:Literal>(e:E,reason:Rejection) -> bool {
+    e.category() is InvalidData && e.message()==match reason {
+        Rejection::Quoting => b"unsupported GNU response-file quoting"@,
+        Rejection::Replacement => b"GNU replacement would be expanded as a response file"@,
+    }
+}
+
+struct Gnu<P:Environment>(core::marker::PhantomData<P>);
+impl<P:Environment> Vocabulary for Gnu<P> {
     type Word<'a> = &'a [u8];
-    type Issue = ();
+    type Issue = Os<P>;
     open spec fn relative() -> bool { false }
     fn file_relative() -> bool { include!(concat!(env!("RUST_RESPONSE_WALKER"), "/relative_gnu.rs")) }
     open spec fn gnu() -> bool { true }
@@ -277,7 +322,7 @@ mod callback {
 
     // Each public callback owns its captured state. Only the method of
     // calling it differs between the public routes.
-    pub(super) trait Editor<T,E,S:Vocabulary=Gnu>: Sized {
+    pub(super) trait Editor<T,E,S:Vocabulary>: Sized {
         spec fn route() -> Route;
         #[verifier::prophetic]
         spec fn ready(&self,word:S::Word<'_>) -> bool;
@@ -419,7 +464,7 @@ mod callback {
     }
 
     #[verifier::reject_recursive_types(E)]
-    pub(super) struct Calls<T,E,F:Editor<T,E,S>,S:Vocabulary=Gnu> {
+    pub(super) struct Calls<T,E,F:Editor<T,E,S>,S:Vocabulary> {
         edit:F, log:Ghost<History>, root:Ghost<Words>, types:core::marker::PhantomData<(T,E,S)>,
     }
 
@@ -522,19 +567,22 @@ spec fn plain_field<E>(input:Seq<u8>,sep:Option<u8>,cursor:usize,r:Result<Option
     &&& sep is None && cursor < input.len() ==> (r matches Ok(Some(f)) && f.span.start == cursor && f.next == input.len())
 }
 
-impl Fields for Gnu {
+impl<P:Environment> Fields for Gnu<P> {
     closed spec fn ordinary(word:Seq<u8>) -> bool { !observations::gnu_include(word) }
-    closed spec fn permits(&self,call:FieldCall<()>) -> bool {
+    closed spec fn permits(&self,call:FieldCall<Self::Issue>) -> bool {
         match call {
-            FieldCall::Check(word,r) => (r is Ok) == Self::ordinary(word),
+            FieldCall::Check(word,r) => match r {
+                Ok(()) => Self::ordinary(word),
+                Err(e) => !Self::ordinary(word) && invalid(e,Rejection::Replacement),
+            },
             FieldCall::Scan(input,sep,cursor,r) => plain_field(input,sep,cursor,r),
             FieldCall::Spell(path,sep,r) => r == if path.len()==0 || (sep matches Some(b) && path.contains(b)) { None } else { Some(path) },
         }
     }
-    fn validate_replacement(&self,word:&[u8]) -> Result<(),()> {
+    fn validate_replacement(&self,word:&[u8]) -> Result<(),Self::Issue> {
         include!(concat!(env!("RUST_RESPONSE_WALKER"), "/validate_gnu.rs"))
     }
-    fn next_file(&self,input:&[u8],separator:Option<u8>,cursor:usize) -> Result<Option<IncludeField>,()> {
+    fn next_file(&self,input:&[u8],separator:Option<u8>,cursor:usize) -> Result<Option<IncludeField>,Self::Issue> {
         include!(concat!(env!("RUST_RESPONSE_WALKER"), "/field_gnu.rs"))
     }
     fn encode_file(&self,path:Vec<u8>,separator:Option<u8>) -> Option<Vec<u8>> {
@@ -756,12 +804,17 @@ fn rewrite_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,byt
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/rewrite_all.rs"))
 }
 
-// The grammar-specific errors are constructors. Relative lookup uses
-// the current-directory operation of the same platform as input I/O.
-trait Environment: Namespace + Sized {
+// The equalities bind the constructor to the reader’s existing error type.
+// Relative lookup uses the same platform as input I/O.
+trait Environment: Namespace<Handle=Self::Reader> + Sized {
+    type Reader: crate::response_input::Kernel<Error=Self::Source>;
+    type Source: Literal;
     type Directory: CwdKernel;
-    spec fn invalid() -> Os<Self>;
-    fn invalid_input() -> (e:Os<Self>) ensures e == Self::invalid();
+
+    // Only the pinned core::io::Error::WRITE_ALL_EOF constant is needed.
+    fn write_all_eof() -> (e:Os<Self>)
+        ensures (e.category(),e.message())==include!(concat!(env!("RUST_RESPONSE_STAGE"),"/write-zero.rs")),
+            e.payload() is None, <Self::Reader as crate::response_input::Kernel>::raw_errno(e) is None;
     spec fn empty() -> Os<Self>;
     fn empty_path() -> (e:Os<Self>) ensures e == Self::empty();
 }
@@ -794,7 +847,8 @@ spec fn gnu_event<P:Environment>(event:load::Event<Os<P>>) -> bool {
     match event {
         load::Event::Absolute(_,_,_) => true,
         load::Event::Decode(bytes,Ok(words)) => lexer::decoded(bytes,words),
-        load::Event::Decode(bytes,Err(e)) => e == P::invalid() && crate::quoting::gnu_decode(bytes) is None,
+        load::Event::Decode(bytes,Err(e)) => crate::quoting::gnu_decode(bytes) is None
+            && invalid(e,Rejection::Quoting),
         load::Event::Prepare(_,before,after,result) => before == after && result == Ok(()),
     }
 }
@@ -822,13 +876,14 @@ trait Decoder<P:Environment>: DecodeLaw<P> + Sized {
             final(words).len()==old(words).len();
 }
 
-impl<P:Environment> DecodeLaw<P> for Gnu {
+impl<P:Environment> DecodeLaw<P> for Gnu<P> {
     closed spec fn valid(&self,event:load::Event<Os<P>>) -> bool { gnu_event::<P>(event) }
 }
 
-impl<P:Environment> Decoder<P> for Gnu {
+impl<P:Environment> Decoder<P> for Gnu<P> {
     fn decode(&self, contents:&[u8]) -> (r:Result<load::Words,Os<P>>) {
-        let invalid_input = || -> (e:Os<P>) ensures e == P::invalid(), { P::invalid_input() };
+        let invalid_input = || -> (e:Os<P>) ensures invalid(e,Rejection::Quoting),
+        { include!(concat!(env!("RUST_RESPONSE_WALKER"), "/invalid_gnu.rs")) };
         let r = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/decode_gnu.rs"));
         proof { let out = r; if let Ok(words) = out { lexer::accepted(contents,words); } }
         r
@@ -933,11 +988,11 @@ trait Classify: Vocabulary {
             Self::gnu() ==> (r matches Ok(group) && gnu_group::<Self>(words@[0]@,group));
 }
 
-impl Classify for Gnu {
-    closed spec fn grouping(&self,tail:Words,source:Option<Seq<u8>>,answer:Answer<'_,&[u8],()>) -> bool {
-        tail.len()>0 && (answer matches Ok(group) && gnu_group::<Gnu>(tail[0],group))
+impl<P:Environment> Classify for Gnu<P> {
+    closed spec fn grouping(&self,tail:Words,source:Option<Seq<u8>>,answer:Answer<'_,&[u8],Self::Issue>) -> bool {
+        tail.len()>0 && (answer matches Ok(group) && gnu_group::<Self>(tail[0],group))
     }
-    fn next_in<'w>(&self,words:&'w [Vec<u8>],_source:Option<&[u8]>) -> Answer<'w,&'w[u8],()> {
+    fn next_in<'w>(&self,words:&'w [Vec<u8>],_source:Option<&[u8]>) -> Answer<'w,&'w[u8],Self::Issue> {
         include!(concat!(env!("RUST_RESPONSE_WALKER"), "/classify_gnu.rs"))
     }
 }
@@ -1064,7 +1119,7 @@ trait Codec: Vocabulary {
 
 const GNU_NAME: &[u8;12] = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/name_gnu.rs"));
 
-impl Codec for Gnu {
+impl<P:Environment> Codec for Gnu<P> {
     closed spec fn label() -> Seq<u8> { GNU_NAME@ }
     closed spec fn accepts(&self,word:Seq<u8>,answer:bool) -> bool { answer == !word.contains(0) }
     closed spec fn produces(&self,words:Words,bytes:Seq<u8>) -> bool { bytes == encoded_lines(words) }
@@ -1078,23 +1133,23 @@ impl Codec for Gnu {
 // Every successful GNU read can be rendered. Decoding this spelling
 // preserves the words and rendering them again gives the identical bytes.
 proof fn gnu_normal_form<P:Environment>(
-    input:&[u8], first:load::Words, words:&[Vec<u8>],
+    gnu:&Gnu<P>,input:&[u8], first:load::Words, words:&[Vec<u8>],
     bytes:Vec<u8>, text:&[u8], reply:Result<load::Words,Os<P>>,
 )
-    requires <Gnu as Decoder<P>>::decode.ensures((&Gnu,input),Ok(first)), first@ == words@,
+    requires <Gnu<P> as Decoder<P>>::decode.ensures((gnu,input),Ok(first)), first@ == words@,
     ensures
-        <Gnu as Codec>::encode.requires((&Gnu,words)),
-        <Gnu as Codec>::encode.ensures((&Gnu,words),bytes) && text@ == bytes@ &&
-            <Gnu as Decoder<P>>::decode.ensures((&Gnu,text),reply) ==>
+        <Gnu<P> as Codec>::encode.requires((gnu,words)),
+        <Gnu<P> as Codec>::encode.ensures((gnu,words),bytes) && text@ == bytes@ &&
+            <Gnu<P> as Decoder<P>>::decode.ensures((gnu,text),reply) ==>
             (reply matches Ok(again) && word_bytes(again@) == word_bytes(words@)
                 && encoded_lines(word_bytes(again@)) == bytes@ && lexer::tokens(bytes@) == lexer::tokens(input@)),
 {
     let argv = word_bytes(words@);
     lexer::decoded_tokens(input@,argv);
-    assert forall|i:int| 0 <= i < words.len() implies Gnu.accepts(#[trigger] words@[i]@,true) by {
+    assert forall|i:int| 0 <= i < words.len() implies gnu.accepts(#[trigger] words@[i]@,true) by {
         assert(argv[i] == words@[i]@);
     }
-    if <Gnu as Codec>::encode.ensures((&Gnu,words),bytes) {
+    if <Gnu<P> as Codec>::encode.ensures((gnu,words),bytes) {
         lexer::encoded_tokens(bytes@,argv);
     }
 }
@@ -1104,10 +1159,10 @@ spec fn accepted_words<S:Codec>(syntax:&S,words:Seq<Vec<u8>>,end:int) -> bool {
 }
 
 // A storage attempt uses one permitted encoding of all the accepted words.
-spec fn stored_file<K:Kernel,S:Codec>(
+spec fn stored_file<K:Environment+Kernel,S:Codec>(
     syntax:&S,start:&K,log:History,before:&LinuxDescriptors<K>,after:&LinuxDescriptors<K>,
     prior:Seq<Arc<StageFile<K>>>, retained:Seq<Arc<StageFile<K>>>,
-    path:Seq<u8>, words:Seq<Vec<u8>>, r:Result<Vec<u8>,FileError<StageError<WriteError>>>,
+    path:Seq<u8>, words:Seq<Vec<u8>>, r:Result<Vec<u8>,FileError<StageError<Os<K>>>>,
 ) -> bool {
     let argv = word_bytes(words);
     let reported = |n,image| image_returned(start,&before.0,prior,log,S::gnu(),n,image);
@@ -1116,14 +1171,14 @@ spec fn stored_file<K:Kernel,S:Codec>(
         Ok(name) => {
             let bytes = retained.last().bytes();
             &&& accepted_words(syntax,words,words.len() as int) && encoded(bytes)
-            &&& staged::stored(prior,retained,bytes,Ok::<_,WriteError>(name))
+            &&& staged::stored(prior,retained,bytes,Ok::<_,Os<K>>(name))
             &&& exists|label:&[u8]| staged::store_success(before,after,label,bytes,*retained.last()) && label@ == S::label()
         },
         Err(error) => error.path@ == path && retained == prior && match error.source {
             StageError::Word(i) => *after == *before && i < words.len() && accepted_words(syntax,words,i as int)
                 && syntax.accepts(words[i as int]@,false) && reported(i as nat+1,None),
             StageError::Store(e) => accepted_words(syntax,words,words.len() as int) && exists|label:&[u8],bytes:Seq<u8>|
-                #[trigger] staged::store_error(before,after,label,bytes,e) && label@ == S::label() && encoded(bytes),
+                #[trigger] store_error(before,after,label,bytes,e) && label@ == S::label() && encoded(bytes),
         },
     }
 }
@@ -1131,7 +1186,7 @@ spec fn stored_file<K:Kernel,S:Codec>(
 fn stage_file<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
     syntax:&S,storage:&mut LinuxDescriptors<K>,files:&mut Owners<Arc<StageFile<K>>>,child:Option<Vec<u8>>,words:&[Vec<u8>],
     inputs:&mut D,prior:Ghost<History>,ready:&mut Ghost<K>,
-) -> (r:Result<Vec<u8>,FileError<StageError<WriteError>>>)
+) -> (r:Result<Vec<u8>,FileError<StageError<Os<K>>>>)
     requires child is Some,
     ensures stored_file(syntax,&old(storage).0,prior@,&LinuxDescriptors(final(ready)@),final(storage),old(files).0@,final(files).0@,child->Some_0@,words@,r),
 {
@@ -1147,7 +1202,7 @@ fn stage_file<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
 
 // The executable traversal is the production shared kernel. These are its
 // argument, diagnostic and returning OS projections.
-type Cause<E,O,I> = crate::issue::Cause<E,O,I,WriteError>;
+type Cause<E,O,I> = crate::issue::Cause<E,O,I,O>;
 
 // Capture the cause at the operation that can fail. Only an editor can
 // stop the walk. Other failures reach the caller with their original cause.
@@ -1417,7 +1472,7 @@ enum Action<K:Environment+Kernel,E,I> {
     Grammar(Result<(),Contextual<I>>),
     Read(RegularInput<K>,ReadLog<K>,Loaded<Os<K>>),
     Edit(Seq<Arc<StageFile<K>>>,K,Seq<usize>,Result<Option<Vec<u8>>,replay::Failure<Cause<E,Os<K>,I>>>,Option<(K,Result<(),Contextual<I>>)>),
-    Stage(K,Seq<u8>,Seq<Vec<u8>>,Result<Vec<u8>,FileError<StageError<WriteError>>>),
+    Stage(K,Seq<u8>,Seq<Vec<u8>>,Result<Vec<u8>,FileError<StageError<Os<K>>>>),
 }
 
 type Steps<K,F,E,I> = Seq<(Action<K,E,I>,Point<K,F>)>;
@@ -1705,7 +1760,9 @@ spec fn stopped_at<E,O,S:Classify+Fields>(log:History,root:Words,fault:replay::F
         },
         replay::Failure::Error(Cause::Grammar((path,reason))) =>
             replay::replacement(log) matches Some((at,raw)) && location(path)==at &&
-                if raw.contains(0) { reason is Nul } else { observations::gnu_include(raw) && reason is Replacement },
+                if raw.contains(0) { reason is Nul } else {
+                    observations::gnu_include(raw) && (reason matches GrammarError::Replacement(e) && syntax.permits(FieldCall::Check(raw,Err(e))))
+                },
     }
 }
 
@@ -2183,6 +2240,104 @@ spec fn reported<F,E>(route:callback::Route,output:Outcome<F,E>,r:Report<F,E>) -
     }
 }
 
+// Recover the Linux read from the public Err, including a resolved
+// relative filename. Earlier includes may already have spent some bytes.
+proof fn read_refusal<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
+    F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
+    frame:&Frame<'a>,depth:nat,before:Walker<D,K,F,E,S>,after:Walker<D,K,F,E,S>,
+    output:Outcome<StageFile<K>,Cause<E,Os<K>,S::Issue>>,route:callback::Route,
+    report:Report<StageFile<K>,Cause<E,Os<K>,S::Issue>>,cause:Cause<E,Os<K>,S::Issue>,
+)
+    requires replay::returned(frame,depth,before,after,output), reported(route,output,report),
+        report==Report::Visit(Err(cause)) || report==Report::Until(Err(cause)) || report==Report::Edit(Err(cause)),
+    ensures cause matches Cause::Load(FileError {path,source:load::LoadError::Read(e)}) ==> {
+        let steps=after.steps@;
+        let prior=at(steps,after.origin(),steps.len()-1);
+        &&& steps.len()>0 && after.remaining==prior.left
+        &&& after.point().owners==prior.owners && after.point().editor==prior.editor
+        &&& steps.last().0 matches Action::Read(files,receipt,Err(failed))
+            && !receipt.decoded() && failed.path==path && failed.source==load::LoadError::Read(e)
+            && files.origin()==(crate::native_task::HOST,prior.io)
+            && files.restored() && files.stream_bound() && files.failure(path@,e)
+    },
+{
+    if let Cause::Load(FileError {path,source:load::LoadError::Read(e)}) = cause {
+        let steps=after.steps@;
+        let log=after.history@;
+        let i=steps.len()-1;
+        let prior=at(steps,after.origin(),i);
+        assert(transition::<K,F,E,S>(&after.syntax,after.history.root(),log.take(i),log[i],
+            prior,steps[i].0,steps[i].1));
+        if let Action::Read(files,receipt,Err(failed)) = steps[i].0 {
+            assert(read_budget::read_result::<RegularInput<K>>(files.events(),path@,prior.left,after.remaining,Err(e)));
+            files.finish(path@,prior.left,after.remaining,Err(e));
+        }
+    }
+}
+
+// Public callback and syntax failures already carry io::Error. Exercise
+// all five public observations on the actual cause returned by the session.
+fn diagnose<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
+    S:Syntax<K>+Vocabulary<Issue=Os<K>>,F:callback::Editor<Arc<StageFile<K>>,Os<K>,S>>(
+    Ghost(frame):Ghost<&Frame<'a>>,Ghost(depth):Ghost<nat>,
+    Ghost(before):Ghost<Walker<D,K,F,Os<K>,S>>,Ghost(after):Ghost<Walker<D,K,F,Os<K>,S>>,
+    Ghost(output):Ghost<Outcome<StageFile<K>,Diagnostic<Os<K>>>>,Ghost(route):Ghost<callback::Route>,
+    report:Report<StageFile<K>,Diagnostic<Os<K>>>,
+) -> (r:Option<Os<K>>)
+    requires replay::returned(frame,depth,before,after,output), reported(route,output,report),
+    ensures match output {
+        Err(cause) => {
+            let fault=replay::Failure::Error(cause);
+            &&& after.fault()==Some(fault) && failure(after.steps@,fault)
+            &&& stopped_at(after.history@,after.history.root(),fault,&after.syntax)
+            &&& r matches Some(io) && io.payload()==Some(cause) && io.category()==cause.classification()
+        },
+        Ok(_) => r is None,
+    },
+{
+    let cause=match report {
+        Report::Visit(Err(e)) | Report::Until(Err(e)) | Report::Edit(Err(e)) => e,
+        _ => return None,
+    };
+    let original=cause.io_error();
+    let source=cause.source();
+    let path=cause.path();
+    let kind=cause.kind();
+    assert(output==Err(cause) && source==original && source==cause.original());
+    assert(spelling(path)==cause.filename());
+    let io=cause.into_io_error();
+    assert(io.category()==kind && io.payload()==Some(cause));
+    Some(io)
+}
+
+// All four entry routes expose the original reason. A NUL fails before
+// calling the validator and therefore cannot acquire its message.
+proof fn gnu_rejection<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
+    F:callback::Editor<Arc<StageFile<K>>,E,Gnu<K>>,E>(
+    frame:&Frame<'a>,depth:nat,before:Walker<D,K,F,E,Gnu<K>>,after:Walker<D,K,F,E,Gnu<K>>,
+    output:Outcome<StageFile<K>,Cause<E,Os<K>,Os<K>>>,route:callback::Route,
+    report:Report<StageFile<K>,Cause<E,Os<K>,Os<K>>>,cause:Cause<E,Os<K>,Os<K>>,
+)
+    requires replay::returned(frame,depth,before,after,output), reported(route,output,report),
+        report==Report::Visit(Err(cause)) || report==Report::Until(Err(cause)) || report==Report::Edit(Err(cause)),
+    ensures match cause {
+        Cause::Load(FileError { source:load::LoadError::Decode(e),.. }) => invalid(e,Rejection::Quoting),
+        Cause::Grammar((_,GrammarError::Replacement(e))) => invalid(e,Rejection::Replacement),
+        _ => true,
+    },
+{
+    if let Cause::Load(FileError { source:load::LoadError::Decode(e),.. }) = cause {
+        let steps=after.steps@;
+        let log=after.history@;
+        let i=steps.len()-1;
+        assert(transition::<K,F,E,Gnu<K>>(&after.syntax,after.history.root(),log.take(i),log[i],
+            at(steps,after.origin(),i),steps[i].0,steps[i].1));
+        if let Action::Read(_,receipt,_) = steps[i].0 {
+            assert(gnu_event::<K>(receipt.events[0]));
+        }
+    }
+}
+
 proof fn no_owners<K:Environment+Kernel,
     F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
     steps:Steps<K,F,E,S::Issue>,log:History,start:Start<K,F,S>,end:Point<K,F>,i:int,
@@ -2278,8 +2433,8 @@ spec fn built_in<S:Fields+Codec>() -> bool {
     &&& S::encoding() == |argv:Words,bytes:Seq<u8>| gnu_represents(bytes,argv)
 }
 
-proof fn gnu_profile()
-    ensures built_in::<Gnu>(),
+proof fn gnu_profile<P:Environment>()
+    ensures built_in::<Gnu<P>>(),
 {}
 
 // Fix the actual history before quantifying over later reads. A callback
@@ -2430,10 +2585,10 @@ pub(crate) proof fn prepared_install<F:OpenFile,C:CallerHooks>(
 // Derive expansion over the installed child's reads. Shell fallback
 // retains the descriptors but changes argv.
 proof fn child_rewrites<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
-    F:callback::Editor<Arc<StageFile<K>>,E>,E,C:CallerHooks>(
+    F:callback::Editor<Arc<StageFile<K>>,E,Gnu<K>>,E,C:CallerHooks>(
     original:Seq<Vec<u8>>,frame:&Frame<'a>,depth:nat,bytes:usize,
-    initial:Walker<D,K,F,E,Gnu>,observed:Walker<D,K,F,E,Gnu>,
-    output:Outcome<StageFile<K>,Cause<E,Os<K>,()>>,
+    initial:Walker<D,K,F,E,Gnu<K>>,observed:Walker<D,K,F,E,Gnu<K>>,
+    output:Outcome<StageFile<K>,Cause<E,Os<K>,Os<K>>>,
     args:Vec<Vec<u8>>,owners:Owners<Arc<StageFile<K>>>,
     prior:&PreparedTool,tool:&PreparedTool,capture:u8,identity:int,
     admission:Admission,origin:ForkOrigin,lease:Option<Lease>,state:Transfer<C>,writer:i32,

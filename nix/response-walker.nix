@@ -47,8 +47,8 @@ runCommand "native-response-walker-branches" { } ''
   } > response_error
   awk '/^    impl fmt::Display for Error [{]$/,/^    }$/' ${../src/response/issue.rs} > response_display
   sha256sum --check --strict <<'HASHES'
-  030eba7474f1e3ae172f074417b375c7cad32df61b5575a950ead27083fa9b40  response_display
-  84d085166a33f59d941b6bd615e5655dfa430dc85f5d7a08e0db58f7de6dba70  response_error
+  9b242503008c039080540ed301dcb2e44dabb151bb238a1be054b7646dab97c4  response_display
+  6d7b90d87b6364923855e02cde89fbc61be8617d5fb8989ec4fc957d7ba728b8  response_error
   383446cccaad6f3192dfd0a8b266d36c614e60269eb793564d02375626d7a83e  rewrite_all
   6d1c59266a0a51f9e3c317c51012f99fbefc53de38febacff28d5bc16de6274c  visit_all
   3f3cac682765b43ba9ef32db4f196fb495e9fb2afce12abbe358103b2113487b  walker
@@ -95,6 +95,7 @@ runCommand "native-response-walker-branches" { } ''
     -e '1i\{' \
     -e 's/write!(f, "\(.*\){}\(.*\)", quoted_path(path))/header(f, codec, b"\1", path, b"\2")/' \
     -e 's/write!(f, "\(.*\){i}")/{ f.bytes(b"\1")?; f.index(*i) }/' \
+    -e 's/read\.fmt(f)/read.fmt::<U,W>(f,call)/' \
     -e 's/f.write_str("/f.bytes(b"/' -e 's/e\.fmt(f)/f.error(e, call)/g' > "$out/issue-fmt.rs"
   # Unix path views and the Error reference upcast keep the borrowed value.
   for method in path source kind into_io_error; do
@@ -171,11 +172,12 @@ runCommand "native-response-walker-branches" { } ''
   sed -n '7p' field_default > "$out/field_gnu.rs"
   test -z "$(grep -E '^    fn encode_file' ${../src/response/gnu.rs} || true)"
   sed -n '2p' encode_field_default > "$out/encode_field_gnu.rs"
-  {
-    echo '{'
-    sed -n '2p;7,8p' validate_gnu | sed 's/gnu_include/bounds::gnu_include/;2i\            return Err(());'
-    echo '}'
-  } > "$out/validate_gnu.rs"
+  # Keep the kind and literal bytes of each native io::Error::new call.
+  for method in validate_gnu invalid_gnu; do
+    sed -e '1s/.*{/{/' -e 's/gnu_include/bounds::gnu_include/' \
+      -e 's/io::Error::new/Os::<P>::from_static/' -e 's/io::ErrorKind::/Category::/' \
+      -e 's/"\(.*\)"/b"\1"/' "$method" > "$out/$method.rs"
+  done
   sed -n '2p' decode_gnu > "$out/decode_gnu.rs"
   sed -n '2p' prepare_default > "$out/prepare_gnu.rs"
   sed -n 's/^    const FILE_RELATIVE: bool = \(.*\);$/\1/p' gnu_relative > "$out/relative_gnu.rs"
@@ -261,7 +263,7 @@ runCommand "native-response-walker-branches" { } ''
       -e 's/self.files//' -e 's/\.stage_encoded(/stage_encoded(storage, files, inputs, syntax, prior, ready,/' \
       -e 's/S::STAGED_NAME/name/' -e 's/\&frame.args/words/' \
       -e 's/|word| self.syntax.can_encode(word)/accepts/' -e 's/|words| self.syntax.encode(words)/encode/' \
-      -e 's/|e| load::at(path.into_os_string().into_vec(), e).into()/|e:StageError<WriteError>| -> (r:FileError<StageError<WriteError>>) ensures r.path==path, r.source==e, { load::at(path,e) }/'
+      -e 's/|e| load::at(path.into_os_string().into_vec(), e).into()/|e:StageError<Os<K>>| -> (r:FileError<StageError<Os<K>>>) ensures r.path==path, r.source==e, { load::at(path,e) }/'
     echo '})'
   } > "$out/stage.rs"
 ''

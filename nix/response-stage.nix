@@ -16,6 +16,8 @@ runCommand "native-response-stage-branches" { } ''
   awk '/^    pub fn stage_rewrite\(/,/^    }/' "$local" > stage_rewrite
   awk '/^    pub fn stage\(/,/^    }/' "$local" > stage
   awk '/^pub fn descriptor_path\(/,/^}/' "$local" > descriptor_path
+  awk '/^impl.*ReadError/,/^}/' ${../src/files/read_error.rs} > read_error
+  awk '/^impl.*RewriteError/,/^}/' ${../src/files/inputs.rs} > rewrite_error
   sha256sum --check --strict <<'HASHES'
   6fa0fa9a2cf3ee23205d576079094aea9466d27aaeac66d77d3f121e42d77f4c  dup
   423c0d14cc2b9d140618ab5ed4d24e7db9683be6442ca52821c35abe7ae4d9a6  storage
@@ -23,11 +25,21 @@ runCommand "native-response-stage-branches" { } ''
   c01440ad7bab4b57c3d0ae35c0a0eb1e027693ed737b17dbd5aba57b220fa89b  acceptance
   36247be208eccfaa0b34b5983aa1026d5c8f467a845004acc5a841dd0f678d63  anonymous_file
   759778661cb3a07e6b88fc77f2427e016c25bbb2730f7b0cfd33bd6c13bb2a97  reserve
-  2f0661054445b0f92add21119fba76f3c38a7c6e08e840c1435c204e21cf0326  stage_rewrite
+  c7045709099322fe061ed38cae915d6d9ecbfa18d283e37cc8724fa399c375eb  stage_rewrite
   2ec64c4271d33cff67bec0fc1096f11e143146e138b901cbe2503af7df826739  stage
   3b25af303656f09b6dcc4cacde1e2aa5f01fb83fc5e58ba3d9ad73df3023efb7  descriptor_path
+  7102c9abf80bfc2b5afc8df3da0836d220d88a039e5593408777abc946b131c1  rewrite_error
+  7d625680f3bd77a17f35af14d067b919297ac46066c3e4d4c15f2f43512c4a97  read_error
   HASHES
   mkdir -p "$out"
+  # Project the native error boundaries, preserving each kind, message and cause.
+  for pair in read-kind {read,rewrite}-{source,fmt,into_io_error}; do
+    sed -nE "/^    (pub )?fn ''${pair#*-}[(]/,/^    }$/p" "''${pair%-*}_error" |
+      sed -e '1c\{' -e 's/|e| e as _/borrowed/' -e 's/read\.fmt(f)/read.fmt::<U,W>(f,call)/' \
+        -e 's/std::io::ErrorKind::/Category::/g' -e 's/std::io::Error::new/E::new_read/' \
+        -e 's/f.write_str("/f.bytes(b"/' -e 's/e\.fmt(f)/f.error(e, call)/' > "$out/$pair.rs"
+    test -s "$out/$pair.rs"
+  done
   {
     echo '{'
     sed -n '3,6p' storage | sed \
@@ -47,8 +59,8 @@ runCommand "native-response-stage-branches" { } ''
     sed -n '8s/words, accepts, encode)/words, accepts, encode, \&mut calls)/p' entry
     echo 'inputs.after_image(storage,syntax,files,prior,Ghost(calls@.len()),&image);'
     echo '*ready = Ghost(storage.0);'
-    sed -n '9,12p' entry | sed -e 's/self.stage(/crate::public_files::stage(files,storage,/' \
-      -e 's/map_err(staged::StageError::Store)/map_err(|e: WriteError| -> (r: StageError<WriteError>) ensures r == StageError::Store(e), { staged::StageError::Store(e) })/'
+    sed -n '9,12p' entry | sed -e 's/self.stage(/stage(files,storage,/' \
+      -e 's/map_err(staged::StageError::Store)/map_err(|e: Os<K>| -> (r: StageError<Os<K>>) ensures r == StageError::Store(e), { staged::StageError::Store(e) })/'
     echo '})'
   } > "$out/entry.rs"
 
@@ -134,6 +146,7 @@ runCommand "native-response-stage-branches" { } ''
 
   cat > "$TMPDIR/descriptor_std" <<'HASHES'
   3e9e19850a540af6378741210bdf62ef06946b1d0ba6ab34b1bb68330505bb72  alloc/src/string.rs
+  f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  core/src/io/error.rs
   8f169b9da7f4226497e894409a0535a907a0f0f9660c916fb6b7732cd450345f  core/src/slice/iter.rs
   8db181ab6087b436dcc4c350efc7283ecc4912e34ca20d8bf7460fca5084c26c  core/src/slice/iter/macros.rs
   9897722bd21cac0492f63968a0cd7e453403f7e625e668149b88a6abcc135062  core/src/num/int_macros.rs
@@ -146,6 +159,9 @@ runCommand "native-response-stage-branches" { } ''
     (cd "$source" && sha256sum --check --strict) < "$TMPDIR/descriptor_std"
   done
   cd ${rustPlatform.rustLibSrc}
+  # FileExt::write_all_at returns this standard constant on a zero write.
+  sed -n '126s/.*const_error!(ErrorKind::\(.*\), "\(.*\)");/(Category::\1,b"\2".view())/p' \
+    core/src/io/error.rs > "$out/write-zero.rs"
   # Slice position on a fresh Iter (iter.rs:140). Its len() uses len!(self)
   # (macros.rs:142). Log each predicate call by the consumed prefix and
   # discharge core's unsafe optimizer hint as a proof obligation.

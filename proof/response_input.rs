@@ -5,7 +5,7 @@
 pub(super) mod response_open;
 
 use crate::native_commit::File as NativeFile;
-use crate::read_budget::{ReadSource, ReadState};
+use crate::read_budget::{ReadOperation, ReadSource, ReadState};
 use crate::response_take::{
     Buffer, Cursor, Reader, Transfer, collected, pending, reached_eof, read_to_end_capped,
     receipts, terminal_read_error,
@@ -261,18 +261,24 @@ impl<K: Kernel> File<K> {
         &&& cut<=seeks.len()<=cut+2
         &&& self.state() is Open <==> seeks.len()==cut
         &&& reads!=prior ==> seeks.len()==cut+2 && seeks.last().reply==Ok(0i64)
+        &&& self.state() matches ReadState::AtEnd(n) ==> seeks.len()==cut+1 &&
+            seeks.last().reply==Ok(n as i64) && reads==prior
         &&& self.state() matches ReadState::Observed(n,bytes) ==> seeks.len()==cut+2 &&
             seeks[cut as int].reply==Ok(n as i64) && collected(reads)==collected(prior)+bytes &&
             bytes.len()<=crate::read_budget::read_cap(n) &&
             (bytes.len()<crate::read_budget::read_cap(n) ==> reached_eof(prior.len(),self))
-        &&& self.state() matches ReadState::Failed(e) ==> match seeks.last().reply {
-            Err(cause) => e==cause && reads==prior,
-            Ok(_) => if self.allocation_failed() { e==K::Storage::out_of_memory() }
+        &&& self.state() matches ReadState::Failed(op,e) ==> match op {
+            ReadOperation::Measure => seeks.len()==cut+1 && seeks.last().reply==Err(e) && reads==prior,
+            ReadOperation::Rewind(n) => seeks.len()==cut+2 && seeks[cut as int].reply==Ok(n as i64)
+                && seeks.last().reply==Err(e) && reads==prior,
+            ReadOperation::Read(n) => seeks.len()==cut+2 && seeks[cut as int].reply==Ok(n as i64)
+                && seeks.last().reply==Ok(0i64) && if self.allocation_failed() { e==K::Storage::out_of_memory() }
                 else { terminal_read_error(prior.len(),self)==Some(e) },
+            _ => false,
         }
     }
 
-    proof fn bind(&self)
+    pub(crate) proof fn bind(&self)
         requires self.witnessed(),
         ensures self.on_owner(self.handle()),
     {
@@ -305,16 +311,18 @@ impl<K: Kernel> ReadSource for File<K> {
             ReadState::AtEnd(n) => sought(&self.initial@,&self.inner,self.owner.descriptor,SeekFrom::End(0),Ok(n)),
             ReadState::Rewound(n) => self.rewound(n,Ok(0)),
             ReadState::Observed(n,bytes) => self.streamed(n,Ok(bytes)),
-            ReadState::Failed(e) => sought(&self.initial@,&self.inner,self.owner.descriptor,SeekFrom::End(0),Err(e))
-                || (exists|n:u64| #[trigger] self.rewound(n,Err(e)))
-                || (exists|n:u64| #[trigger] self.streamed(n,Err(e))),
+            ReadState::Failed(ReadOperation::Measure,e) =>
+                sought(&self.initial@,&self.inner,self.owner.descriptor,SeekFrom::End(0),Err(e)),
+            ReadState::Failed(ReadOperation::Rewind(n),e) => self.rewound(n,Err(e)),
+            ReadState::Failed(ReadOperation::Read(n),e) => self.streamed(n,Err(e)),
+            _ => false,
         }
     }
 
     fn seek_end(&mut self) -> Result<u64, K::Error> {
         let result = self.measure();
         self.observation = Ghost(match &result {
-            Ok(length) => ReadState::AtEnd(*length), Err(e) => ReadState::Failed(*e),
+            Ok(length) => ReadState::AtEnd(*length), Err(e) => ReadState::Failed(ReadOperation::Measure,*e),
         });
         result
     }
@@ -323,7 +331,7 @@ impl<K: Kernel> ReadSource for File<K> {
         let ghost length = self.state()->AtEnd_0;
         let result = self.rewind_zero();
         self.observation = Ghost(match &result {
-            Ok(()) => ReadState::Rewound(length), Err(e) => ReadState::Failed(*e),
+            Ok(()) => ReadState::Rewound(length), Err(e) => ReadState::Failed(ReadOperation::Rewind(length),*e),
         });
         assert(sought(&self.initial@,&old(self).inner,self.owner.descriptor,SeekFrom::End(0),Ok(length)));
         assert(sought(&old(self).inner,&self.inner,self.owner.descriptor,SeekFrom::Start(0),match result {Ok(_)=>Ok(0),Err(e)=>Err(e)}));
@@ -336,7 +344,7 @@ impl<K: Kernel> ReadSource for File<K> {
         let result = self.capped(limit);
         let ghost reply = match &result {Ok(bytes)=>Ok(bytes@),Err(e)=>Err(*e)};
         self.observation = Ghost(match &result {
-            Ok(bytes) => ReadState::Observed(length, bytes@), Err(e) => ReadState::Failed(*e),
+            Ok(bytes) => ReadState::Observed(length, bytes@), Err(e) => ReadState::Failed(ReadOperation::Read(length),*e),
         });
         assert(self.inner.seek_calls()==old(self).inner.seek_calls());
         assert(self.initial==old(self).initial);

@@ -64,7 +64,7 @@ The second check classifies the mode observed on the opened descriptor.
 It authorizes reading only a regular file. Failure or rejection at the
 second check releases that descriptor and preserves the original error.
 A NUL-free input uses one `newfstatat(AT_FDCWD, spelling, …, 0)`, which
-follows symlinks, and one `fstat` on the returned descriptor. The wrapper
+follows symlinks. A successful open leads to one `fstat` on its descriptor. The wrapper
 uses the same pinned Rustix stat and file-entry projection as direct
 editing and publication. Rustix rejects an embedded NUL with `EINVAL`
 during path encoding before any lookup. The proof assumes the C-string,
@@ -74,9 +74,23 @@ Linux metadata, live descriptor and owned-file release contracts.
 
 The public regular open returns the owned descriptor and its observed file
 version. The size and device/inode accessors project that one stat result.
-A failed inspection releases the provisional descriptor and preserves its
-error. A successful nonregular classification at either check yields the
-pathname-qualified rejection.
+The returned slot is fresh and carries close-on-exec. The original slots
+survive every observation. A failed opening or a completed read restores
+the original table. A late close error cannot replace a failed `fstat`.
+
+| Observation | Public `files::ReadError` | Explicit I/O projection |
+| --- | --- | --- |
+| Path or descriptor is nonregular | `PathNotRegular` or `OpenedNotRegular` | `Other` |
+| Lookup, open, descriptor stat or measurement fails | `Io` with `Lookup`, `Open`, `Metadata` or `Measure` | Original error |
+| Rewind or collection fails | `Io` with `Rewind(n)` or `Read(n)` for an admitted measurement `n` | Original error |
+| Measurement exceeds allowance | `TooLarge { measured, remaining }` with no rewind or read | `FileTooLarge` |
+| Collected byte count disagrees | `LengthMismatch { measured, collected }` with the observed count up to the cap | `InvalidData` |
+
+A read or staged rewrite projected to an I/O result preserves the original
+I/O value, including any errno. A structural read error instead becomes
+the typed payload. The standalone caller retains its path. A failed include
+records that path on the surrounding `response::Error`.
+[Read result](../src/files/read_error.rs) · [Diagnostics](../proof/response_diagnostic.rs)
 
 The native response adapter measures with one `lseek64(fd, 0, SEEK_END)`
 and rewinds the same open descriptor with one `lseek64(fd, 0, SEEK_SET)`.
@@ -158,17 +172,27 @@ The [typed error](../src/response/issue.rs) distinguishes the operation
 and the first refused word position. The [reporting proof](../proof/response_diagnostic.rs)
 preserves filename bytes through the Unix path view and the original
 error through the borrowed trait-object view. The I/O projection uses
-the original category when present, `Other` for a depth limit or invalid
-group size, and `InvalidData` for other structural failures. A returning
+the read categories above, the original category for other I/O causes,
+`Other` for a depth limit or invalid group size, and `InvalidData` for
+other structural failures. A returning
 `io::Error::new` stores the supplied category and typed payload. Rust
 supplies those view and storage contracts, the standard decimal spelling
 of an index and the formatting primitives. The outer error can lack a raw
 errno even when its stored cause has one. The [path escape proof](../proof/quoted_path.rs)
 covers the optional filename, including malformed UTF-8. A delegated
 formatter supplies its actual bytes and reply.
+
+[All four entry points](../proof/response_walker.rs) retain the same cause
+that ended the traversal. A storage failure carries the captured errno or,
+for a positioned write that made zero progress, Rust’s `WriteZero` with
+the message `failed to write whole buffer` and no errno. The latter follows
+from the [pinned standard error](../nix/response-stage.nix). An editor may
+supply an arbitrary I/O error. A storage operation has no editor.
+
 For GNU, the exact production decoder runs on the read's observed bytes.
 The successful result uses the tokens of the pinned C-locale lexer model.
-Malformed quoting produces the existing `InvalidData` diagnostic. GNU's
+Malformed quoting and a rejected replacement each supply `InvalidData`
+with the original message for that operation. GNU's
 preparation leaves the decoded words intact and selects the invocation
 directory for relative names. Successful staging retains the file whose
 bytes encode those words. A NUL in a staged word fails before any descriptor

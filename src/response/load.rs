@@ -27,7 +27,7 @@ pub enum LoadError<E> {
     /// Resolving the supplied spelling failed before opening the file.
     Resolve(E),
     /// Checking, opening, or reading failed before any byte charge.
-    Read(E),
+    Read(read_budget::ReadError<E>),
     /// Decoding failed after charging the completed read.
     Decode(E),
     /// Preparing the decoded words failed after charging the read.

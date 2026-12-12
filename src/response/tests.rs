@@ -1,5 +1,5 @@
 use super::*;
-use crate::files::{anonymous_file, descriptor_path, quoted_path, read_regular};
+use crate::files::{ReadError, anonymous_file, descriptor_path, quoted_path, read_regular};
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 
@@ -52,18 +52,22 @@ fn inspection_requires_length_and_eof_readers_to_agree() {
     let contents = fs::read(generated).unwrap();
     assert_ne!(contents, []);
     let mut budget = contents.len();
-    assert!(read_regular(generated, &mut budget).is_err());
+    assert!(matches!(
+        read_regular(generated, &mut budget),
+        Err(ReadError::LengthMismatch {
+            measured: 0,
+            collected: 1
+        })
+    ));
     assert_eq!(budget, contents.len());
 
     let regular = response(&contents);
     let path = descriptor_path(&regular);
     let mut short = contents.len() - 1;
-    assert_eq!(
-        read_regular(OsStr::new(&path), &mut short)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::FileTooLarge
-    );
+    let error = read_regular(OsStr::new(&path), &mut short).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    assert!(matches!(error,ReadError::TooLarge {measured,remaining}
+        if measured == contents.len() as u64 && remaining == short));
     assert_eq!(short, contents.len() - 1);
     assert_eq!(
         read_regular(OsStr::new(&path), &mut budget).unwrap(),
@@ -100,6 +104,17 @@ fn repeated_includes_spend_bytes_but_start_at_the_same_depth() {
     )
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    assert!(matches!(
+        &error,
+        Error::Load(FileError {
+            source: LoadError::Read(ReadError::TooLarge {
+                measured: 4,
+                remaining: 3
+            }),
+            ..
+        })
+    ));
+    assert!(error.io_error().is_none());
     assert_eq!(seen, 1);
 
     let error = visit(&args, Gnu, Limits { depth: 1, bytes }, |_| {

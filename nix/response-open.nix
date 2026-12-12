@@ -11,10 +11,10 @@ runCommand "native-regular-input-branches" { } ''
   awk '/^pub fn read_regular\(/,/^}/' ${../src/files.rs} > entry
   awk '/^pub fn open_regular\(/,/^}/' ${../src/files.rs} > public_open
   sha256sum --check --strict <<EOF_SUMS
-  fbdaa1903324696b0b8b760b7a486f35f78dd666425b5e56a9429b3c8db34084  regular
-  dfa156d89130753af610054cafdc95d3a42d9111cab7fa8021684b11a8a3b199  public_open
+  df42edff58719075f0a75ff8a237a9b16d18842ee6e826f5887100fb52e63bb5  regular
+  5ded3dd9f6bebc3556b7f441c78845c42d7b8f0c66e6a8331ad2605dbfa331c5  public_open
   80433cca4032a8c3f4919627be87e47134e001bccd78b2e2a5c560ca56922dfb  nonblocking
-  daeaddafbb04ac5b9d43956e93df624a59d5891e64ff90bee41c4019991ba01a  entry
+  7fefd6643366ccaac8089a39b42a19edc0240c0bf50902d4ea7db9c50b0f6af6  entry
   61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  $unix
   d014b6a4a4d92cda1e75873a074226101b58bccb4b787985ab00517a3dd9b926  $retry
   EOF_SUMS

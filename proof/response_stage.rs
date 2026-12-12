@@ -370,6 +370,15 @@ impl<K: Kernel> Duplicate for LinuxDescriptors<K> {
     }
 }
 
+// Only the public editor can supply an opaque error. Native staging
+// obtains an errno or the standard write-zero error.
+pub(super) proof fn storage_failure<K:Kernel>(
+    before:&LinuxDescriptors<K>,after:&LinuxDescriptors<K>,name:&[u8],bytes:Seq<u8>,e:Error,
+)
+    requires staged::store_error(before,after,name,bytes,e),
+    ensures !(e is Other),
+{}
+
 impl<'a,K: Kernel> Storage<&'a [u8]> for LinuxDescriptors<K> {
     open spec fn creates(&self, after:&Self, name:&'a [u8], r:Result<Self::File,Error>) -> bool {
         &&& r matches Err(error) ==> (error matches Error::Os(e) && 1 <= e <= 4095)
@@ -384,7 +393,7 @@ impl<'a,K: Kernel> Storage<&'a [u8]> for LinuxDescriptors<K> {
     closed spec fn writes(&self, prior:Self::File, contents:Seq<u8>, r:Result<Self::File,Error>) -> bool {
         match r {
             Ok(filled) => pwrite::filling(&prior,&filled,contents,Ok(())),
-            Err(e) => exists|partial:Self::File| #[trigger] pwrite::filling(&prior,&partial,contents,Err(e)),
+            Err(e) => !(e is Other) && exists|partial:Self::File| #[trigger] pwrite::filling(&prior,&partial,contents,Err(e)),
         }
     }
 

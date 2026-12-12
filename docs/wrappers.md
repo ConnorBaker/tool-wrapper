@@ -113,6 +113,8 @@ All four operations return [`response::Error`](../src/response/issue.rs).
 Match the operation before choosing how to report it.
 
 - `Load` distinguishes a failed resolution, read, decode or preparation.
+  `LoadError::Read` carries the same [read error](./io-model.md#file-reads)
+  as `files::read_regular`.
 - `Callback` carries the editor's own I/O error.
 - `Grammar` distinguishes grouping, field selection, replacement validation
   and traversal errors, including failure to rebase an earlier include.
@@ -125,6 +127,13 @@ I/O cause. A CLI returning `io::Result` can use
 same category and the complete typed error as its payload. Read a native
 errno from the original cause. Two different phases may print the same
 diagnostic. [Example](../examples/rewrite-ar.rs)
+
+For standalone `files::open_regular` and `files::read_regular`, keep the
+path you passed and match `files::ReadError`. For `InputFiles::stage_rewrite`
+match `files::RewriteError::{Read, Edit, Store}` first. An editor can return
+the same errno as a missing file. Both error types expose `io_error()`.
+Their `into_io_error()` methods return the original I/O error if present
+and wrap a structural read rejection as a typed payload.
 
 Use `response::visit_until` or `response::rewrite_until` when a tool option
 bypasses the adapter's work. The callback can return `ControlFlow::Break(())`

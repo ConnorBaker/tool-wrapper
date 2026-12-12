@@ -43,9 +43,18 @@ fn open_regular<N:Namespace>(io:&mut RegularInput<N>, path:&[u8]) -> (r:read_bud
     ensures final(io).origin()==old(io).origin(), final(io).recorded(),
         read_budget::opened::<RegularInput<N>>(final(io).events(),path@,match r {
         Ok((file,info)) => Ok((file.handle(),info)), Err(e) => Err(e),
-    }), r matches Ok((file,_)) ==> file.state() is Open && file.witnessed(),
+    }), match r {
+        Ok((file,info)) => file.state() is Open && file.on_owner(file.handle())
+            && final(io).handed_over(path@,file.handle(),info),
+        Err(e) => final(io).restored() && final(io).stream_bound() && final(io).failure(path@,e),
+    },
 {
-    include!(concat!(env!("RUST_RESPONSE_OPEN"), "/public_open.rs"))
+    let result=include!(concat!(env!("RUST_RESPONSE_OPEN"), "/public_open.rs"));
+    proof {
+        if let Ok((file,_))=&result { file.bind(); }
+        io.finish_open(path@,match &result { Ok((h,m))=>Ok((h.handle(),*m)), Err(e)=>Err(*e) });
+    }
+    result
 }
 
 fn anonymous_file<K:Kernel>(storage:&mut Stage<K>, name:&[u8]) -> (r:Result<Scoped<K::File>,Error>)
@@ -64,18 +73,26 @@ fn reserve<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8]) -> 
 fn stage_rewrite<N:Namespace,K:Kernel,C:FnOnce(&[u8])->Result<Option<Vec<u8>>,Error>>(
     files:&mut Files<K>, reader:&mut RegularInput<N>, storage:&mut Stage<K>,
     name:&[u8], path:&[u8], rewrite:C,
-) -> (r:(Result<Option<Vec<u8>>,Error>,Ghost<Option<C>>))
+) -> (r:(Result<Option<Vec<u8>>,inputs::RewriteError<Error>>,Ghost<Option<C>>))
     where N::Handle: response_input::Kernel<Error=Error>
     requires old(reader).events().len() == 0, forall|input:&[u8]| #[trigger] rewrite.requires((input,)),
     ensures final(reader).origin()==old(reader).origin(), final(reader).recorded(),
+        final(reader).restored(), final(reader).stream_bound(),
+        r.0 matches Err(inputs::RewriteError::Read(e)) ==> final(reader).failure(path@,e),
         old(storage).releases().is_prefix_of(final(storage).releases()),
-        exists|remaining:usize, read:Result<Seq<u8>,Os<N>>|
+        exists|remaining:usize, read:Result<Seq<u8>,read_budget::ReadError<Os<N>>>|
             #[trigger] read_budget::read_result::<RegularInput<N>>(final(reader).events(),path@,usize::MAX,remaining,read)
             && inputs::edited(old(storage),final(storage),name,
                 old(files).0@,final(files).0@,read,rewrite,r.1@,r.0),
 {
     let mut pending = Some(rewrite);
     let result = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/public_rewrite.rs"));
+    proof {
+        let (remaining,read)=choose|remaining:usize, read:Result<Seq<u8>,read_budget::ReadError<Os<N>>>|
+            #[trigger] read_budget::read_result::<RegularInput<N>>(reader.events(),path@,usize::MAX,remaining,read)
+            && inputs::edited(old(storage),storage,name,old(files).0@,files.0@,read,rewrite,pending,result);
+        reader.finish(path@,usize::MAX,remaining,read);
+    }
     (result,Ghost(pending))
 }
 

@@ -12,6 +12,7 @@ pub use direct::{DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntr
 mod hook;
 pub(crate) mod inheritance;
 mod inputs;
+pub use inputs::RewriteError;
 #[cfg(kani)]
 #[path = "../proof/response_owners.rs"]
 mod response_owners;
@@ -19,6 +20,7 @@ mod response_owners;
 #[path = "../proof/response_storage.rs"]
 mod response_storage;
 use crate::read_budget;
+pub use crate::read_budget::{ReadError, ReadOperation};
 use crate::staged;
 
 use crate::artifact::Artifact;
@@ -109,7 +111,7 @@ impl InputFiles {
         name: &CStr,
         path: &OsStr,
         rewrite: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
-    ) -> io::Result<Option<Vec<u8>>> {
+    ) -> Result<Option<Vec<u8>>, RewriteError> {
         inputs::rewrite(
             &mut RegularInput,
             &mut LinuxDescriptors,
@@ -237,7 +239,7 @@ pub(crate) fn open_nonblocking(path: impl AsRef<Path>, flags: OFlags) -> io::Res
 /// # Errors
 /// Rejects nonregular inputs and preserves the errors from opening or inspecting the file.
 /// A pathname containing a NUL byte returns `EINVAL` before lookup.
-pub fn open_regular(path: impl AsRef<Path>) -> io::Result<(File, FileVersion)> {
+pub fn open_regular(path: impl AsRef<Path>) -> Result<(File, FileVersion), ReadError> {
     read_budget::open(&mut RegularInput, path.as_ref().as_os_str().as_bytes())
 }
 
@@ -264,28 +266,6 @@ impl read_budget::RegularFiles for RegularInput {
     fn close(&mut self, file: File) {
         drop(file);
     }
-
-    fn not_regular(path: &[u8]) -> io::Error {
-        let path = Path::new(OsStr::from_bytes(path));
-        io::Error::other(format!(
-            "input file {} is not a regular file",
-            path.display()
-        ))
-    }
-
-    fn too_large() -> io::Error {
-        io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            "input exceeds the inspection size limit",
-        )
-    }
-
-    fn mismatch() -> io::Error {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "input length differs from its contents",
-        )
-    }
 }
 
 /// Read a regular tool input whose seekable length agrees with its bytes at EOF.
@@ -294,7 +274,7 @@ impl read_budget::RegularFiles for RegularInput {
 /// # Errors
 /// Returns errors from opening, seeking, or reading. An input larger than the
 /// remaining budget or with a length inconsistent with its contents is rejected.
-pub fn read_regular(path: &OsStr, remaining: &mut usize) -> io::Result<Vec<u8>> {
+pub fn read_regular(path: &OsStr, remaining: &mut usize) -> Result<Vec<u8>, ReadError> {
     read_budget::regular(&mut RegularInput, path.as_bytes(), remaining)
 }
 
@@ -613,7 +593,8 @@ mod tests {
     }
 
     #[test]
-    fn regular_open_returns_the_opened_inode_and_preserves_lookup_errors() -> io::Result<()> {
+    fn regular_open_returns_the_opened_inode_and_preserves_lookup_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let target = directory.path().join("target");
         let alias = directory.path().join("alias-\n");
@@ -629,45 +610,63 @@ mod tests {
         assert!(!observed.is_empty());
         assert!(rustix::io::fcntl_getfd(&file)?.contains(FdFlags::CLOEXEC));
         assert!(rustix::fs::fcntl_getfl(&file)?.contains(OFlags::NONBLOCK));
-        assert_eq!(
-            open_regular(directory.path()).unwrap_err().kind(),
-            io::ErrorKind::Other
-        );
-        assert_eq!(
-            open_regular(directory.path().join("missing"))
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::ENOENT),
-        );
-        assert_eq!(
-            open_regular(OsStr::from_bytes(b"bad\0path"))
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::EINVAL)
-        );
-        let raw = directory.path().join(OsStr::from_bytes(b"missing-\xff"));
-        assert_eq!(
-            open_regular(&raw).unwrap_err().raw_os_error(),
-            fs::metadata(&raw).unwrap_err().raw_os_error(),
-        );
+        let error = open_regular(directory.path()).unwrap_err();
+        assert!(matches!(error, ReadError::PathNotRegular));
+        assert!(error.io_error().is_none());
+        let projected = error.into_io_error();
+        assert_eq!(projected.kind(), io::ErrorKind::Other);
+        assert!(matches!(
+            projected.downcast::<ReadError>(),
+            Ok(ReadError::PathNotRegular)
+        ));
+
+        for (name, code) in [
+            (directory.path().join("missing"), libc::ENOENT),
+            (
+                directory.path().join(OsStr::from_bytes(b"missing-\xff")),
+                libc::ENOENT,
+            ),
+            (
+                directory.path().join(OsStr::from_bytes(b"bad\0path")),
+                libc::EINVAL,
+            ),
+        ] {
+            let error = open_regular(&name).unwrap_err();
+            assert!(matches!(error, ReadError::Io(ReadOperation::Lookup, _)));
+            assert_eq!(error.io_error().unwrap().raw_os_error(), Some(code));
+            assert_eq!(error.into_io_error().raw_os_error(), Some(code));
+        }
         Ok(())
     }
 
     #[test]
-    fn staged_rewrite_preserves_no_edits_and_propagates_errors() -> io::Result<()> {
+    fn staged_rewrite_preserves_no_edits_and_propagates_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("input");
         let path = path.as_os_str();
         let mut inputs = InputFiles::default();
         let name = c"staged-rewrite";
 
-        let error = inputs.stage_rewrite(name, path, |_| panic!("edited missing input"));
-        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::NotFound);
+        let error = inputs
+            .stage_rewrite(name, path, |_| panic!("edited missing input"))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RewriteError::Read(ReadError::Io(ReadOperation::Lookup, _))
+        ));
+        assert_eq!(error.io_error().unwrap().raw_os_error(), Some(libc::ENOENT));
+        assert_eq!(error.into_io_error().raw_os_error(), Some(libc::ENOENT));
 
         fs::write(path, b"input")?;
         assert!(inputs.stage_rewrite(name, path, |_| Ok(None))?.is_none());
-        let error = inputs.stage_rewrite(name, path, |_| Err(io::ErrorKind::InvalidData.into()));
-        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let error = inputs
+            .stage_rewrite(name, path, |_| {
+                Err(io::Error::from_raw_os_error(libc::ENOENT))
+            })
+            .unwrap_err();
+        assert!(matches!(error, RewriteError::Edit(_)));
+        assert_eq!(error.into_io_error().raw_os_error(), Some(libc::ENOENT));
         assert_eq!(inputs.len(), 0);
 
         let staged = inputs

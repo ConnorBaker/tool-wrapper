@@ -133,6 +133,7 @@ pub(crate) fn fill_file<K:Kernel>(file:&mut Scoped<K>, bytes:&[u8], start:u64) -
     requires old(file).bytes().len() == 0, old(file).0.buffered(), start == 0,
     ensures same_descriptor(old(file), final(file)), final(file).0.buffered(),
         filling(old(file),final(file),bytes@,r),
+        r matches Err(e) ==> !(e is Other),
         r is Ok ==> final(file).bytes() == bytes@,
         r is Err ==> final(file).bytes().len() <= bytes.len() &&
             final(file).bytes() == bytes@.take(final(file).bytes().len() as int),

@@ -503,7 +503,7 @@ proof fn reopened_stage<I:RegularFiles<Metadata=Version>>(stage:Image,installed:
 fn read_staged<N:Namespace>(input:&mut RegularInput<N>,path:&[u8],remaining:&mut usize,
     Ghost(stage):Ghost<Image>,Ghost(installed):Ghost<InstalledImage>,
     Ghost(object):Ghost<spec_fn(int)->FileIdentity>,Ghost(contents):Ghost<spec_fn(FileIdentity)->Bytes>)
-    -> (r:Result<Vec<u8>,Os<N>>)
+    -> (r:Result<Vec<u8>,read::ReadError<Os<N>>>)
     requires old(input).events().len() == 0, path@ == stage.path,
         installed.3.contains_key(stage.slot), installed.3[stage.slot] == stage.description,
         contents(object(stage.description)) == stage.bytes,
