@@ -1,7 +1,7 @@
 { runCommand, rustPlatform }:
 runCommand "rust-response-stream" { } ''
   cd ${rustPlatform.rustLibSrc}
-  sha256sum --check <<'EOF'
+  sha256sum --check --strict <<'EOF'
   84931b2d0951b296805b6eb26c7c8d414796aacff32018fae8062c4c85dbfef2  alloc/src/io/read.rs
   f5a6965c6de65d94de0aed8848d3e02e5d6f05d8b1245f31d1c8c19ec24a82c0  alloc/src/io/util.rs
   9b645a64c42cf560e8ce58e7861c46424264a72cd9f441e080850757631ca93d  core/src/io/util.rs

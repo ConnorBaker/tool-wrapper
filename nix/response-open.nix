@@ -10,7 +10,7 @@ runCommand "native-regular-input-branches" { } ''
   awk '/^pub\(crate\) fn open_nonblocking\(/,/^}/' ${../src/files.rs} > nonblocking
   awk '/^pub fn read_regular\(/,/^}/' ${../src/files.rs} > entry
   awk '/^pub fn open_regular\(/,/^}/' ${../src/files.rs} > public_open
-  sha256sum --check <<EOF_SUMS
+  sha256sum --check --strict <<EOF_SUMS
   dfa156d89130753af610054cafdc95d3a42d9111cab7fa8021684b11a8a3b199  public_open
   80433cca4032a8c3f4919627be87e47134e001bccd78b2e2a5c560ca56922dfb  nonblocking
   daeaddafbb04ac5b9d43956e93df624a59d5891e64ff90bee41c4019991ba01a  entry

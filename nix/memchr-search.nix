@@ -5,7 +5,7 @@
 }:
 runCommand "memchr-2.8.3-search" { } ''
   reader=${vendor}/memchr-2.8.3/src/arch/generic/memchr.rs
-  echo "ee2a77afcbf506655e352eb3cd42451a70cc2c39e3da487b2985638bc09ced3e  $reader" | sha256sum --check
+  echo "ee2a77afcbf506655e352eb3cd42451a70cc2c39e3da487b2985638bc09ced3e  $reader" | sha256sum --check --strict
   mkdir -p "$out"
 
   # Check pinned lines whose semantics are specialized by the extraction.
@@ -72,7 +72,7 @@ runCommand "memchr-2.8.3-search" { } ''
   done
 
   neon=\${vendor}/memchr-2.8.3/src/arch/aarch64/neon/memchr.rs
-  echo "e8c00b8fb2c7e2711832ae3cedefe59f32ebedd7dfa4d0ec6de2a566c979daea  $neon" | sha256sum --check
+  echo "e8c00b8fb2c7e2711832ae3cedefe59f32ebedd7dfa4d0ec6de2a566c979daea  $neon" | sha256sum --check --strict
   expect_source "$neon" 167 'b == self.0.needle1()'
   expect_source "$neon" 515 'b == self.0.needle1() || b == self.0.needle2()'
   { echo '{'; sed -n '161,173p' "$neon" | sed \
@@ -83,7 +83,7 @@ runCommand "memchr-2.8.3-search" { } ''
   sed -n '274s/self.0.find_raw(start, end)/one_vectors::<V>(s, low, 16, needle)/p' "$neon" > "$out/neon_one_vectors.rs"
 
   portable=${vendor}/memchr-2.8.3/src/arch/all/memchr.rs
-  echo "b0b1214aa573ed5d02ae62a77c42c773065566b50274d4096e37817d65ab1594  $portable" | sha256sum --check
+  echo "b0b1214aa573ed5d02ae62a77c42c773065566b50274d4096e37817d65ab1594  $portable" | sha256sum --check --strict
   expect_source "$portable" 135 'let confirm = |b| self.confirm(b);'
   expect_source "$portable" 445 'let confirm = |b| self.confirm(b);'
   expect_source "$portable" 287 'self.s1 == haystack_byte'
@@ -138,7 +138,7 @@ runCommand "memchr-2.8.3-search" { } ''
     -e 's/self.find_raw_impl(start, end)/two_vectors::<V>(s, low, 16, n1, n2)/'; echo '}'; } > "$out/neon_two.rs"
 
   dispatch=${vendor}/memchr-2.8.3/src/arch/aarch64/memchr.rs
-  echo "5bb70f915084e629d940dbc322f5b9096b2e658cf63fea8a2f6e7550412e73a0  $dispatch" | sha256sum --check
+  echo "5bb70f915084e629d940dbc322f5b9096b2e658cf63fea8a2f6e7550412e73a0  $dispatch" | sha256sum --check --strict
   # The cfg predicate is an input to the proof so both builds are checked.
   aarch64_dispatch() {
     { echo '{'; sed -n '11p;20,22p;30,31p' "$dispatch" | sed \
@@ -150,9 +150,9 @@ runCommand "memchr-2.8.3-search" { } ''
   aarch64_dispatch neon_two portable 'n1, n2' aarch64_two
 
   x86=${vendor}/memchr-2.8.3/src/arch/x86_64
-  echo "4cf0611c926c3016d1b640880ef14e5654a8d1c1b480fe9a5965956be7eeeeef  $x86/memchr.rs" | sha256sum --check
-  echo "576ec0c30f49874f7fd9f6caeb490d56132c0fbbaa4d877b1aa532cafce19323  $x86/avx2/memchr.rs" | sha256sum --check
-  echo "0de0444e26d885eaf866220578752aac871e03bebee7b4f5de7fe8a35f5fa97f  $x86/sse2/memchr.rs" | sha256sum --check
+  echo "4cf0611c926c3016d1b640880ef14e5654a8d1c1b480fe9a5965956be7eeeeef  $x86/memchr.rs" | sha256sum --check --strict
+  echo "576ec0c30f49874f7fd9f6caeb490d56132c0fbbaa4d877b1aa532cafce19323  $x86/avx2/memchr.rs" | sha256sum --check --strict
+  echo "0de0444e26d885eaf866220578752aac871e03bebee7b4f5de7fe8a35f5fa97f  $x86/sse2/memchr.rs" | sha256sum --check --strict
   expect_source "$x86/sse2/memchr.rs" 167 'b == self.0.needle1()'
   expect_source "$x86/sse2/memchr.rs" 531 'b == self.0.needle1() || b == self.0.needle2()'
   expect_source "$x86/avx2/memchr.rs" 193 'b == self.sse2.needle1()'
@@ -201,7 +201,7 @@ runCommand "memchr-2.8.3-search" { } ''
       153s/core::mem::transmute::<Fn, RealFn>(\([a-z0-9_]*\))(/C::restore(\1)/p' "$cache"; echo '}'; } > "$out/x86_cache_load.rs"
 
   vector=${vendor}/memchr-2.8.3/src/vector.rs
-  echo "9b104d0bda9b8e18b10c41633513637af84346282bf113f3be3813725605fe31  $vector" | sha256sum --check
+  echo "9b104d0bda9b8e18b10c41633513637af84346282bf113f3be3813725605fe31  $vector" | sha256sum --check --strict
   expect_source "$vector" 299 'const BYTES: usize = 16;'
   expect_source "$vector" 300 'const ALIGN: usize = Self::BYTES - 1;'
   expect_source "$vector" 313 'Self::load_unaligned(data)'
@@ -261,7 +261,7 @@ runCommand "memchr-2.8.3-search" { } ''
 
   # The build's Rust standard library selects this detector for native x86_64.
   cd ${rustPlatform.rustLibSrc}
-  sha256sum --check <<'EOF'
+  sha256sum --check --strict <<'EOF'
   2dbf2cd3b78c1b72e5e3ae211f886dd791c3a10cb9ded9fc722552deeef40ae0  std/Cargo.toml
   7b423313a62c47d7de24f18017bf2e9e5e999ca3f9c8baf8ea25689acf5070d3  std/src/lib.rs
   7e42961094ca6980d4852bb5b38350ac505542df04d71a66d86b4f3ff72dd72f  std_detect/Cargo.toml

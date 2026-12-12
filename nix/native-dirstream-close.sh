@@ -26,7 +26,7 @@ sed -n '27s/return dirp->fd;/io.stored(dir)/p' "$gnu/dirfd.c" > "$out/gnu-stream
 
 (
   cd "$musl"
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
 c236260612a87f37a444fb91beac28ef742149e94dc657940b03187db226ff69  src/malloc/free.c
 c8c06d9847b3cfce57fd1067e8c886370bdfb81c0d198573871721b20a7e817b  src/malloc/mallocng/free.c
 56268d71ebb44e1b105850c57c7d47657b984a308df6575e6e6979f7c67363c6  src/malloc/mallocng/glue.h

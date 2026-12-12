@@ -11,7 +11,7 @@
 runCommand "tool-wrapper-native-invocation" { } ''
   mkdir -p "$out"
   cd ${vendor}/libc-0.2.191
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   5983e1f99a999167c43249a3961a6db10290f6fb15b65ef285796dd05a034c2d  src/unix/mod.rs
   39afa8f72bdb7f6afa0dc9bed7e35ae0e78015dcbe520809a6324b8e58f3ca3c  src/unix/linux_like/mod.rs
   14b34f908d2cbd0a482c874ed3ed7fb7de0d5a31ab02bda509b7ff6afe061243  src/unix/linux_like/linux_l4re_shared.rs
@@ -27,7 +27,7 @@ runCommand "tool-wrapper-native-invocation" { } ''
 
   (
     cd ${muslSrc}
-    sha256sum --check <<'HASHES'
+    sha256sum --check --strict <<'HASHES'
   6dbdeac47ffce25607ce4b1ea6dcb6205ba7e03489ffc10e3ba5946a9c655cf7  src/fcntl/fcntl.c
   HASHES
     grep -Fq 'arg = va_arg(ap, unsigned long);' src/fcntl/fcntl.c
@@ -51,7 +51,7 @@ runCommand "tool-wrapper-native-invocation" { } ''
       '*/sysdeps/unix/sysv/linux/sysdep.h' '*/sysdeps/unix/sysv/linux/bits/fcntl-linux.h' \
       '*/sysdeps/unix/sysv/linux/bits/typesizes.h' '*/sysdeps/unix/sysv/linux/x86/bits/typesizes.h'
     cd sysdeps/unix/sysv/linux
-    sha256sum --check <<'HASHES'
+    sha256sum --check --strict <<'HASHES'
   1a9e2c84a33536480b64ea3c4788ad458ae337bd11c937f8f892fa2b8e67678a  fcntl64.c
   039109d85b5bf40f746b48fd64ce406f07129728f3025d61362e2c02633b6d1a  fcntl_nocancel.c
   8f16f3485c532be1030c90a86770d19dcf74674d4480e2348b274b1ef3174c83  sysdep.h
@@ -80,7 +80,7 @@ runCommand "tool-wrapper-native-invocation" { } ''
 
   # Linux's std error reads the same thread-local slot as the explicit capture code.
   for platform in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$platform/std/src" && sha256sum --check) <<'HASHES'
+    (cd "$platform/std/src" && sha256sum --check --strict) <<'HASHES'
   78710ae8be5b0d60e00bc265e13e99ce3bbe7e43b597d4e415f84f8be827ee75  io/error.rs
   f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  ../../core/src/io/error.rs
   4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  sys/io/error/unix.rs

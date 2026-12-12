@@ -6,7 +6,7 @@
 }:
 runCommand "rustix-1.1.6-native-forward" { } ''
   cd ${vendor}/rustix-1.1.6
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   31b5cb3f0bb0674a07beb67026a23520d061217b034f40ccaa53c06ddff58336  src/pid.rs
   666c0678a2da8bb309fade625016982c7dbe4313da9d74dfed99eac5d8c50a7c  src/signal.rs
   7d6d2b15f00c2d0dd08042a1a4498a5080a3a159183ea630cd265283040a6f90  src/process/kill.rs
@@ -38,7 +38,7 @@ runCommand "rustix-1.1.6-native-forward" { } ''
   # Replace register wrappers with their bits and NonZeroI32 with the raw
   # nonzero value. The verifier lowers Rust's pinned wrapping_neg intrinsic.
   int_macros=${rustPlatform.rustLibSrc}/core/src/num/int_macros.rs
-  echo "9897722bd21cac0492f63968a0cd7e453403f7e625e668149b88a6abcc135062  $int_macros" | sha256sum --check
+  echo "9897722bd21cac0492f63968a0cd7e453403f7e625e668149b88a6abcc135062  $int_macros" | sha256sum --check --strict
   test "$(sed -n '2387p' "$int_macros")" = '            (0 as $SelfT).wrapping_sub(self)'
   test "$(sed -n '2225p' "$int_macros")" = '            intrinsics::wrapping_sub(self, rhs)'
   sed -n '23s/.*NonZeroI32::new(\([0-9]*\)).*/\1/p' src/pid.rs > "$out/init.rs"
@@ -61,7 +61,7 @@ runCommand "rustix-1.1.6-native-forward" { } ''
   } > "$out/reply.rs"
 
   cd ${vendor}/linux-raw-sys-0.12.1
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   11ce9980908523605e6ce4c3bb5f1844d1cdd9f0633c1415070e07c084a725ae  src/aarch64/general.rs
   254249277e24d0a78c4e0c0b6f16f1c6584df42630680532e2688c4f1607c96e  src/x86_64/general.rs
   HASHES

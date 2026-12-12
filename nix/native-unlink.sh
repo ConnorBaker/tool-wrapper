@@ -9,7 +9,7 @@ cd "$TMPDIR"
 tar -xf "$gnu" --strip-components=1 \
   glibc-2.44/sysdeps/unix/sysv/linux/{unlink.c,syscalls.list,x86_64/sysdep.h,aarch64/sysdep.h} \
   glibc-2.44/sysdeps/unix/{make-syscalls.sh,syscall-template.S}
-sha256sum --check <<'HASHES'
+sha256sum --check --strict <<'HASHES'
 3680932674a246664df9cdcba7ee5d814bcee441c0299f0cadf0c7b00a5929fb  sysdeps/unix/sysv/linux/unlink.c
 03f686b820b2bff6b4e19ca0463267148ab2e49386ea58abca6dc7fcd0725660  sysdeps/unix/sysv/linux/syscalls.list
 5bf8c9eb6fcccad5ffa16409b95689d613b954c3beecb271392bb62c6a3a9250  sysdeps/unix/make-syscalls.sh
@@ -17,11 +17,11 @@ sha256sum --check <<'HASHES'
 aaef8552a67a3ddec15707ec70cb74197c6b25bb34f319756b74e9a090d64d79  sysdeps/unix/sysv/linux/x86_64/sysdep.h
 707c3d64c74fd30c0d74c6c7e9109a683b46573241ccd3999cd0423b0f24577b  sysdeps/unix/sysv/linux/aarch64/sysdep.h
 HASHES
-(cd "$musl" && sha256sum --check) <<'HASHES'
+(cd "$musl" && sha256sum --check --strict) <<'HASHES'
 0b8cee9833681811c2be980624f2a9e5bd8be6ee7884853acf36771b63ca6927  src/unistd/unlink.c
 51b70eebf9a719208ad9a45523bf02969df9dafdecf49fbe2f7987a337821464  src/unistd/unlinkat.c
 HASHES
-(cd "$rust" && sha256sum --check) <<'HASHES'
+(cd "$rust" && sha256sum --check --strict) <<'HASHES'
 9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
 beea876a1583b502268458d5ed9f967d6380f38845c4b316f38cbd07c53bfe0d  sys/fs/mod.rs
 61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs

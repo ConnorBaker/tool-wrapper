@@ -5,7 +5,7 @@ musl=$2
 out=$3
 cd "$TMPDIR"
 tar -xf "$gnu" glibc-2.44/{posix/fork.c,sysdeps/nptl/_Fork.c,stdlib/abort.c,sysdeps/unix/sysv/linux/{arch-fork.h,internal-signals.h,sigsetops.h,kernel-features.h,aarch64/{arch-syscall.h,kernel-features.h},x86_64/{64/arch-syscall.h,kernel-features.h},bits/sched.h}}
-sha256sum --check <<'HASHES'
+sha256sum --check --strict <<'HASHES'
 ddb56992be4604198bc0e321a12a1a8e7700e80816db1614b02087352da2cb8a  glibc-2.44/posix/fork.c
 f0913adaa1007b2a0c01d730101d6690482a5e2c7fbabbd5bf53e01dbfa848b4  glibc-2.44/sysdeps/nptl/_Fork.c
 3211db61097ae3554efc786ece2b3880dee828e80cd076cd9e73034c5dbc6770  glibc-2.44/stdlib/abort.c
@@ -13,7 +13,7 @@ f0913adaa1007b2a0c01d730101d6690482a5e2c7fbabbd5bf53e01dbfa848b4  glibc-2.44/sys
 5e328843535217693bbe8b1e2fa3c393cb20cf637b49e0d3ace21b10ab7e261e  glibc-2.44/sysdeps/unix/sysv/linux/internal-signals.h
 f6a032b90f3ef436d337b0a1c3290fbea5ceccc142c989b2c4ba44f2f514896c  glibc-2.44/sysdeps/unix/sysv/linux/sigsetops.h
 HASHES
-(cd "$musl" && sha256sum --check) <<'HASHES'
+(cd "$musl" && sha256sum --check --strict) <<'HASHES'
 f8905c8b826131ef7cc89ba37ab18cc2e4f29ced4e26c55818f1deb2eb5fe65d  src/process/fork.c
 3821faa03c1718620f1f4804133aa7473065c2f34f9cb49708b7930787e0e9e5  src/process/_Fork.c
 c0288b630002171684c42830f219ac2bc94a108f52e18dcddbd7405b3d5477e7  src/signal/block.c

@@ -8,7 +8,7 @@
 runCommand "tool-wrapper-native-diagnostic" { } ''
   mkdir -p "$out"
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source" && sha256sum --check) <<'HASHES'
+    (cd "$source" && sha256sum --check --strict) <<'HASHES'
   5fac503588c2a5acab4b3cb06dcad0d66c2808aef2a2704349cb205155bacf7e  core/src/fmt/builders.rs
   a05acbc7ff16c933da7c09199f1a96fb010fd124414efc1918b9b99c57d9f332  core/src/fmt/mod.rs
   f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  core/src/io/error.rs
@@ -23,13 +23,13 @@ runCommand "tool-wrapper-native-diagnostic" { } ''
   a41beffcf2ecd2b331c71cc7d6d2e7ca18f85e613106abee770821dd0e53be14  std/src/path.rs
   b8db748fa98d57b9c5358dd0ad48c4950691defea188786b0d17c2c23533a721  std/src/sys/os_str/bytes.rs
   7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  std/src/sys/fd/unix.rs
-  4ac04298541758028422e9460960618d460d7e224809ed452d  std/src/sys/io/error/unix.rs
+  4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  std/src/sys/io/error/unix.rs
   6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  std/src/sys/pal/unix/mod.rs
   50e156984af5bc199c850cf3024e78a1624c020216d4c9ff931d80d5779134b4  std/src/sys/stdio/unix.rs
   HASHES
   done
   cd ${vendor}/libc-0.2.191
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   3f633a8c6776d1442f014717785fea3f068d1d3edbfad545d445f8076cb58447  src/new/common/posix/unistd.rs
   14b34f908d2cbd0a482c874ed3ed7fb7de0d5a31ab02bda509b7ff6afe061243  src/unix/linux_like/linux_l4re_shared.rs
   HASHES

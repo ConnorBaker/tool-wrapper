@@ -6,7 +6,7 @@
 runCommand "tool-wrapper-static-exit" { } ''
   mkdir -p "$out"
   cd ${staticRustLibSrc}/std/src
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   60b9f8098002b5388531f67e305637ce22b05b8b7e9388c2a93ddca542645f3b  process.rs
   44b7650a8fba666cd49bcf6af7e34c28a53bb0a49c2c6730f9516989db703bbd  sys/process/unix/common.rs
   ff3d8dab421d35123cce1a8fc54e579ed9f5a13b55f34c39d92be9371394e426  rt.rs
@@ -40,7 +40,7 @@ runCommand "tool-wrapper-static-exit" { } ''
   } > "$out/runtime_tail.rs"
 
   cd ${muslSrc}
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   5e5487e579a3c8f14fcb38bb54f2ede10a74f94130ebb9134dcba8d5f28c0cf4  src/env/__libc_start_main.c
   65942b44a804ddd3f669c156cf0736ec235febb4a8a3266e8c506b95b9bfa572  src/exit/exit.c
   624597e4f70b5dd19e4a1458e6e2e6314c07ed016ac93e065c1d3de70d06fc6e  src/exit/_Exit.c

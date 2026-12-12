@@ -69,7 +69,7 @@ runCommand "linux-launch-group" { } ''
   038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
   HASHES
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source/std/src" && sha256sum --check) < "$TMPDIR/rust"
+    (cd "$source/std/src" && sha256sum --check --strict) < "$TMPDIR/rust"
   done
   cd ${staticRustLibSrc}/std/src
   test "$(sed -n '263p' os/unix/process.rs)" = '        self.as_inner_mut().pgroup(pgroup);'
@@ -112,7 +112,7 @@ runCommand "linux-launch-group" { } ''
   grep -Fxq '        self.as_inner_mut().custom_flags(flags);' os/unix/fs.rs
 
   cd ${vendor}/rustix-1.1.6
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   b3a7d18ffad1fb1c8cecfd026b4582da8c3cdcd5d3f6048a7316836a2277f6a5  src/termios/tc.rs
   c1d42cfc87d65a737fb0c38c8e04bd7f25536bbaaf134050b5cd782985a3c4fd  src/backend/linux_raw/termios/syscalls.rs
   31b5cb3f0bb0674a07beb67026a23520d061217b034f40ccaa53c06ddff58336  src/pid.rs
@@ -133,7 +133,7 @@ runCommand "linux-launch-group" { } ''
     src/backend/linux_raw/termios/syscalls.rs > "$out/raw-ioctl.rs"
 
   cd ${vendor}/linux-raw-sys-0.12.1
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   11ce9980908523605e6ce4c3bb5f1844d1cdd9f0633c1415070e07c084a725ae  src/aarch64/general.rs
   254249277e24d0a78c4e0c0b6f16f1c6584df42630680532e2688c4f1607c96e  src/x86_64/general.rs
   d0ce6571f20a29597adc663d65ed563a329d4d705c02251ff249dcd818510482  src/aarch64/ioctl.rs

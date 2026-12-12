@@ -2,7 +2,7 @@
 runCommand "rust-unix-exact-read" { } ''
   std=${rustPlatform.rustLibSrc}/std/src
   cd "$std"
-  sha256sum --check <<'EOF'
+  sha256sum --check --strict <<'EOF'
   038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
   4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  sys/io/error/unix.rs
   9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
@@ -168,7 +168,7 @@ runCommand "rust-unix-exact-read" { } ''
   awk '/^impl read_budget::RegularFiles for RegularInput \{/{ getline; print; exit; }' \
     ${../src/files.rs} > "$TMPDIR/regular_file_type"
   cd "$TMPDIR"
-  sha256sum --check <<'EOF'
+  sha256sum --check --strict <<'EOF'
   192fcba60ccb563bbdceb23776f1e5f56a191353ab5825095a5eca02bc155197  read_source
   64f1ee067929781fc4ccc9d3a95a9a3243002545ab7724c7a8a2dcd45e61f4ce  regular_file_type
   EOF
@@ -188,7 +188,7 @@ runCommand "rust-unix-exact-read" { } ''
   awk '/^fn reserve_bytes\(/,/^}/' ${../src/artifact.rs} > "$TMPDIR/reserve"
   awk '/^fn read_file\(/,/^}/' ${../src/artifact.rs} > "$TMPDIR/read"
   cd "$TMPDIR"
-  sha256sum --check <<'EOF'
+  sha256sum --check --strict <<'EOF'
   ec4fc2d8834839c6d76e1c494f8cb6f0815805fe764bb0fa6f718e55bad633b2  reserve
   ca644295ab3cb58cf7c5f3811fdc4db3e114f06960a8662db8e0bd8510904b01  read
   EOF

@@ -24,7 +24,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  core/src/io/error.rs
   HASHES
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source" && sha256sum --check) < "$TMPDIR/rust"
+    (cd "$source" && sha256sum --check --strict) < "$TMPDIR/rust"
   done
   cd ${staticRustLibSrc}/std/src
 
@@ -200,7 +200,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   } | sed 's/pub const/pub(super) const/; s/c_int/i32/' > "$out/null-constants.rs"
   (
     cd ${muslSrc}
-    sha256sum --check <<'HASHES'
+    sha256sum --check --strict <<'HASHES'
   ada3215946a79da13834950cdacab667c0bffdbb6bd7fbbb348bd0bf82fe2c88  src/fcntl/open.c
   4f9158fa2a76d09d5e51c432c47f3ea67eb5ded62b3964cb277791a4997b79c8  src/internal/syscall.h
   4eed462d9419cbaedeea23869fc24cd764ea5cdca6a219ad111a0c35a9a5d919  src/unistd/pipe2.c
@@ -289,7 +289,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
       '*/sysdeps/unix/sysv/linux/syscalls.list' \
       '*/sysdeps/unix/sysv/linux/bits/fcntl-linux.h' \
       '*/sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h' '*/sysdeps/unix/sysv/linux/x86/bits/fcntl.h'
-    sha256sum --check <<'HASHES'
+    sha256sum --check --strict <<'HASHES'
   91c6a8ff5eee5863af4f6b15b325741ef28c61c9ba5fe6c4e0168d3ecdabd254  io/fcntl.h
   cd92028ed11c634751d7fca1f5114c4de0fd0dc3092cf5e435560af0b0965443  nptl/cancellation.c
   386a679967870ed6dbec6fff5b0120d1b865a6e422575792b6eee374e8b873da  sysdeps/unix/sysdep.h

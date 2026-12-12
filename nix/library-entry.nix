@@ -36,7 +36,7 @@ runCommand "library-wrapper-entry" { } ''
   sed -i 's/self.as_ref().file_name().map(OsStrExt::as_bytes)/P::file_name(self.raw())/' "$out/basename.rs"
   # Inline the pinned Option cases, retaining the executable fallback.
   option=${rustPlatform.rustLibSrc}/core/src/option.rs
-  echo "2dab92cdbec51b006307496b24cc757d7b2bc4056eff156d0fff445f66c1d2f5  $option" | sha256sum --check
+  echo "2dab92cdbec51b006307496b24cc757d7b2bc4056eff156d0fff445f66c1d2f5  $option" | sha256sum --check --strict
   sed -n '1541,1544p' "$option" | sed 's/match self/let parent = match name/;
     s/Some(x) => f(x)/Some(_) => P::parent(executable)/; $s/}/};/' > and_then
   sed -n '1040,1043p' "$option" | sed 's/match self/match parent/' > unwrap_or

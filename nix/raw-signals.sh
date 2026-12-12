@@ -8,7 +8,7 @@ out=$5
 cd "$TMPDIR"
 tar -xf "$gnu" glibc-2.44/{signal/sigaction.c,nptl/pthread_sigmask.c,sysdeps/unix/sysv/linux/{sigprocmask.c,internal-signals.h,sigsetops.h,libc_sigaction.c,kernel_sigaction.h,{aarch64,x86_64}/libc_sigaction.c}}
 tar -xf "$linux" linux-7.3/{kernel/signal.c,include/linux/{signal_types.h,signal.h},include/uapi/asm-generic/{signal.h,signal-defs.h},arch/{arm64,x86}/include/uapi/asm/signal.h}
-sha256sum --check <<'HASHES'
+sha256sum --check --strict <<'HASHES'
 7a3cf99d4ba2ee55f2283776e235b02f0d4ad5c8381df2842eca26de52b58932  glibc-2.44/signal/sigaction.c
 5628524ed3fde5451e1de751315908530ad32dcd98647edb417fae751285f28e  glibc-2.44/sysdeps/unix/sysv/linux/aarch64/libc_sigaction.c
 b1becb1b3524d700b0da620e3e1ed3eed2e80047b5cee72de2a663e5349867b4  glibc-2.44/sysdeps/unix/sysv/linux/kernel_sigaction.h
@@ -26,7 +26,7 @@ cb4773aeeaf5521855e63b4449bc41a09d00f59650cf678868ac96755c2f5dba  linux-7.3/incl
 6b3e6cb49936df8565f3adce214586d423cc9e5cba4af5ba29b90d3e1f9d9c31  linux-7.3/include/uapi/asm-generic/signal-defs.h
 936247c76acb82e5c82c58c2cddfe45fcb71230465f6c137966a8a285a3dc04c  linux-7.3/include/uapi/asm-generic/signal.h
 HASHES
-(cd "$musl" && sha256sum --check) <<'HASHES'
+(cd "$musl" && sha256sum --check --strict) <<'HASHES'
 42e3904f80c1a6b56b0df08a09428ebc30115e7b5916ee401d1cee08c0cacbbb  arch/x86_64/ksigaction.h
 e1b61f93586a56191b20ed80ad7430ed927c9a1185a8edece0e64119f06fc4d1  src/internal/ksigaction.h
 31d6608bb8325e2acd8311d54f6c9ba4217bb2fe9e468532f96a8aaf9273958b  src/internal/pthread_impl.h

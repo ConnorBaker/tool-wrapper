@@ -3,7 +3,7 @@
 set -eu
 tar -xJf "$1" coreutils-9.12/src/sync.c
 src=coreutils-9.12/src/sync.c
-echo "813102634559d632c66ddb9bc41b818e187783695b20274c2ce8db9e13ed4a5c  $src" | sha256sum -c
+echo "813102634559d632c66ddb9bc41b818e187783695b20274c2ce8db9e13ed4a5c  $src" | sha256sum --check --strict
 test "$(grep -Fo 'sync -- "$staged"' "$2" | wc -l)" -eq 1
 test "$(grep -Fo 'sync -- "${directory:-/}"' "$2" | wc -l)" -eq 2
 {

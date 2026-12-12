@@ -123,7 +123,7 @@ runCommand "linux-native-delivery" { } ''
     '*/sysdeps/unix/sysv/linux/aarch64/syscall_cancel.S' '*/sysdeps/unix/sysv/linux/x86_64/syscall_cancel.S' \
     '*/sysdeps/unix/sysv/linux/aarch64/arch-syscall.h' '*/sysdeps/unix/sysv/linux/x86_64/64/arch-syscall.h' \
     '*/sysdeps/unix/sysv/linux/bits/siginfo-consts.h'
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   446d1c74e9b04c359f3b6b6b875019d949052b967eb5c6480e7d2f7e469df6b9  sysdeps/unix/sysv/linux/sigwaitinfo.c
   6c2597a35e6a3e6bb86b905229994b69a72983e4e13a47aed93f35fc2d85a22e  sysdeps/unix/sysv/linux/sigtimedwait.c
   bbb8ab5aed26002dd50de8ce0f95acde802dc4f562779ececfa9198beaa0afaf  sysdeps/unix/sysv/linux/kernel-features.h
@@ -231,7 +231,7 @@ runCommand "linux-native-delivery" { } ''
   # The active 64-bit musl route has no timeout and retries raw EINTR.
   (
     cd ${muslSrc}
-    sha256sum --check <<'HASHES'
+    sha256sum --check --strict <<'HASHES'
   81bb0d0abe09554c24ee017b7330294a32eaaa9fa1554c5fc14f826336616a5f  src/signal/sigwaitinfo.c
   b4a019683d8993f48d6337acb3587fa522c45bc02e138d7c78008bf7918f702f  src/signal/sigtimedwait.c
   9bf39f2e3d932dcee04e145bc7fce93f2f6908d08f3a0512a20d642450c437c2  src/thread/__syscall_cp.c
@@ -304,19 +304,19 @@ runCommand "linux-native-delivery" { } ''
 
   (
     cd ${vendor}/libc-0.2.191
-    sha256sum --check <<'HASHES'
+    sha256sum --check --strict <<'HASHES'
   4b6ba534576035f3dd89d6d89c520d4c0a98f3a3e24ece70dff5970d2047d446  src/unix/linux_like/linux/gnu/b64/mod.rs
   1ce1eee49b1c7c5c02fe04b1539a0316becf0295763e3e18b1088895ed937373  src/unix/linux_like/linux/musl/b64/mod.rs
   HASHES
   )
 
   cd ${vendor}/rustix-1.1.6
-  echo '666c0678a2da8bb309fade625016982c7dbe4313da9d74dfed99eac5d8c50a7c  src/signal.rs' | sha256sum --check
+  echo '666c0678a2da8bb309fade625016982c7dbe4313da9d74dfed99eac5d8c50a7c  src/signal.rs' | sha256sum --check --strict
   test "$(sed -n '273p' src/signal.rs)" = '            Self::from_named_raw_nonzero(sig)'
   test "$(sed -n '204p' src/signal.rs)" = '        self.0.get()'
   (
     cd src
-    sha256sum --check <<'HASHES'
+    sha256sum --check --strict <<'HASHES'
   71d82dcce9d3cad4bf4cbfa343be688146829e8d111934e16b5766e066ead36a  process/id.rs
   d0b5a911940a07bb333ed709e2ecda31965a1aa979689d788af2a063272b0f43  backend/linux_raw/pid/syscalls.rs
   31b5cb3f0bb0674a07beb67026a23520d061217b034f40ccaa53c06ddff58336  pid.rs
@@ -346,7 +346,7 @@ runCommand "linux-native-delivery" { } ''
   done > "$out/rustix.rs"
 
   cd ${vendor}/linux-raw-sys-0.12.1
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   11ce9980908523605e6ce4c3bb5f1844d1cdd9f0633c1415070e07c084a725ae  src/aarch64/general.rs
   254249277e24d0a78c4e0c0b6f16f1c6584df42630680532e2688c4f1607c96e  src/x86_64/general.rs
   a2be41bad1ccce448bd6d344936fb959217d1ea9047c97a9f460de3695dbcb51  src/aarch64/errno.rs

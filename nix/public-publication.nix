@@ -17,7 +17,7 @@ runCommand "public-publication-branches" { } ''
   block '^fn close_stage[(]' '^}' "$output" > close
   block '^    fn retire[(]' '^    }' "$output" > retire
   block '^impl producer::Runner for &Tool [{]$' '^}' "$process" > runner
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   25912f1c1aba36dade91fe4627c18faf212b2795f5f26bc117bff69d156910a7  new
   2ac8462d557d5ad05112f4eeaf0fd5c6409b0d1de722d5bb507742c30e04445c  path
   9efd3f49f2876a770d57c3eab337acd4e272a0b707e3a277685f8eedebecc6d2  publish

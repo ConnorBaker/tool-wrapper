@@ -9,7 +9,7 @@ runCommand "native-process-group-number" { nativeBuildInputs = [ xz ]; } ''
   cd "$TMPDIR"
   tar -xf ${gnuSrc} glibc-2.44/{posix/getpgrp.c,sysdeps/unix/{make-syscalls.sh,syscall-template.S,sysv/linux/{syscalls.list,aarch64/{arch-syscall.h,sysdep.h},x86_64/{64/arch-syscall.h,sysdep.h}}}}
   cd glibc-2.44
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   ea89b73b1bec261985201e9474716c19ca424f2890edfe71d1a4e94fff78c10e  posix/getpgrp.c
   5bf8c9eb6fcccad5ffa16409b95689d613b954c3beecb271392bb62c6a3a9250  sysdeps/unix/make-syscalls.sh
   93d2c8438888861ecbf31a8038fc6ef475f91ceec505ec038a15702d15f9e85c  sysdeps/unix/syscall-template.S
@@ -42,7 +42,7 @@ runCommand "native-process-group-number" { nativeBuildInputs = [ xz ]; } ''
   sed -nE 's/^# define ret_NOERRNO ret$/raw as i32/p' "$linux/x86_64/sysdep.h" > "$out/gnu-x86-reply.rs"
 
   cd ${muslSrc}
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   3a8bf0f553b8be229bd5b7ceb182486c3400e54364322a1febfd9d66386db7c9  src/unistd/getpgrp.c
   4f9158fa2a76d09d5e51c432c47f3ea67eb5ded62b3964cb277791a4997b79c8  src/internal/syscall.h
   HASHES

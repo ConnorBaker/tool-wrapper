@@ -22,7 +22,7 @@ runCommand "linux-recursive-directory-stream" { } ''
   59c4767c527acfe425121a0826ba2e7b4329d2dce00e976ae56df0e0babaf2a0  alloc/src/ffi/c_str.rs
   HASHES
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source" && sha256sum --check) < rust-hashes
+    (cd "$source" && sha256sum --check --strict) < rust-hashes
   done
 
   # Bind the four Linux Rust-libc layouts selected by the pinned std lock.
@@ -53,7 +53,7 @@ runCommand "linux-recursive-directory-stream" { } ''
     '*/sysdeps/unix/sysv/linux/close.c' \
     '*/sysdeps/unix/sysv/linux/dirstream.h' '*/sysdeps/unix/sysv/linux/bits/dirent.h' '*/sysdeps/unix/sysv/linux/getdents64.c' '*/sysdeps/unix/sysv/linux/aarch64/arch-syscall.h' \
     '*/sysdeps/unix/sysv/linux/x86_64/64/arch-syscall.h'
-  (cd gnu && sha256sum --check) <<'HASHES'
+  (cd gnu && sha256sum --check --strict) <<'HASHES'
   9ea17b6bc45c770c3dc2ad8bc13c38e8e4cb8a631de87c2300765fa5875dcfcc  fdopendir.c
   0177f7f7c7f9bf084f3047fd100d3e396417994a08b16adf3c0b0dd7fb89f4b8  opendir.c
   bb42589fc309e38eb18d7cd608d1d72f3740f5d815199ebee34cee61b6de3fbb  readdir64.c
@@ -65,7 +65,7 @@ runCommand "linux-recursive-directory-stream" { } ''
   4fa363b7517129ddbae5c30e92b3a7bb81bd5a686c0646b65b36acd04d36717d  bits/dirent.h
   d8a235b2ab259cbb17ffe540d2bbb8c2eb787b6263c1900c3f9c87c4ec1344f7  dirstream.h
   HASHES
-  (cd ${muslSrc}/src && sha256sum --check) <<'HASHES'
+  (cd ${muslSrc}/src && sha256sum --check --strict) <<'HASHES'
   69ba74ce4ae269d0bb545a21be68328254b42e780f9563f138784cafb2d23201  dirent/fdopendir.c
   e3f239d10c9305f61949f8f70b0ff138f6d9eef19e43a89889380f3fcb6ed743  dirent/readdir.c
   66e394f7f0b6921e15af4f81b6a5f9fd21345b9810272012eed6821e1b1166b3  dirent/__dirent.h
@@ -82,7 +82,7 @@ runCommand "linux-recursive-directory-stream" { } ''
       '*/sysdeps/unix/sysv/linux/sysdep-cancel.h' '*/sysdeps/unix/sysdep.h' \
       '*/io/fcntl.h' '*/sysdeps/nptl/libc-lockP.h' '*/sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h' \
       '*/sysdeps/unix/sysv/linux/x86/bits/fcntl.h' '*/sysdeps/unix/sysv/linux/bits/fcntl-linux.h'
-    sha256sum --check <<'HASHES'
+    sha256sum --check --strict <<'HASHES'
   5ecf3aa54378b9e6febb92ddc79a415edcc414f9f5e137b38c309d890e0ef84a  sysdeps/unix/sysv/linux/openat64.c
   cd92028ed11c634751d7fca1f5114c4de0fd0dc3092cf5e435560af0b0965443  nptl/cancellation.c
   f0ecf5320282f50e2e3e750268061c404a499045f7ef0e487242b89977b0e8e2  sysdeps/unix/sysv/linux/aarch64/syscall_cancel.S
@@ -114,7 +114,7 @@ runCommand "linux-recursive-directory-stream" { } ''
   )
   (
     cd ${muslSrc}
-    sha256sum --check <<'HASHES'
+    sha256sum --check --strict <<'HASHES'
   95b55f682229c3f360d55179470944425d1527a127b7695cd10af17d34000568  src/fcntl/openat.c
   9bf39f2e3d932dcee04e145bc7fce93f2f6908d08f3a0512a20d642450c437c2  src/thread/__syscall_cp.c
   aedb26402bbafc18e00129040379d906f9e391302e41752584e3ac1ac3259fb1  src/thread/pthread_cancel.c

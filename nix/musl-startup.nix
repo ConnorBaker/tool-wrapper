@@ -6,7 +6,7 @@
 }:
 runCommand "musl-1.2.6-static-startup" { } ''
   cd ${muslSrc}
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   012269a9166c76a4812d5b2437a43589ad1759999bd369d571527ef345615999  crt/crt1.c
   7540730b9b5bb77a7a054ece8312c4316754460c01ebf2e9d3a238d501deee9b  crt/rcrt1.c
   004ef1460ba6e530b46485f1a5074e49a8a187bdae65e8664543171299aeb37e  ldso/dlstart.c
@@ -24,7 +24,7 @@ runCommand "musl-1.2.6-static-startup" { } ''
   384a465d0f677301e3faed0f3d0e38aa991e65132d360da9eb0ce1d3494d48bf  arch/aarch64/bits/syscall.h.in
   9a1f95e86f647cb81c94b70cbddba8989df6dae2dc51f86ac198399fc9e1f0ad  arch/x86_64/bits/syscall.h.in
   HASHES
-  (cd ${staticRustLibSrc}/std/src && sha256sum --check) <<'HASHES'
+  (cd ${staticRustLibSrc}/std/src && sha256sum --check --strict) <<'HASHES'
   ff3d8dab421d35123cce1a8fc54e579ed9f5a13b55f34c39d92be9371394e426  rt.rs
   6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  sys/pal/unix/mod.rs
   HASHES
@@ -34,7 +34,7 @@ runCommand "musl-1.2.6-static-startup" { } ''
   cp ${src}/src/bin/tool-wrapper.rs "$out/entrypoint.rs"
   sed -n '/^macro_rules! wrap_tool {$/,/^}$/p' ${src}/src/lib.rs > "$out/macro.rs"
   sed -n '/^pub extern "C" fn save_invocation() {$/,/^}$/p' ${src}/src/process/invocation.rs > "$out/capture.rs"
-  (cd "$out" && sha256sum --check) <<'HASHES'
+  (cd "$out" && sha256sum --check --strict) <<'HASHES'
   1f0c286b8535faa4d8b7965b36c3ac67a0f46f10d8fdc50a947ec702c3c0bae4  entrypoint.rs
   968a5d0e7dfd77d745a85c1a23e3cc4ffbc5be14401d003d90637798bd383af4  macro.rs
   a8e458b8a4a9416cde77fa11c7ec6b95fd4271392ed3aecf3a7107c56f8e35ec  capture.rs

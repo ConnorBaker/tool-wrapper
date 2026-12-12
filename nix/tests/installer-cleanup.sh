@@ -4,7 +4,7 @@ set -euo pipefail
 tar -xJf "$1" coreutils-9.12/src/{rm.c,remove.c,remove.h}
 (
   cd coreutils-9.12/src
-  sha256sum -c <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
 eee2565550d7e979bc731097df2586c50503a4054fca9a3041a88228ece35fc1  remove.c
 6457866b92f80c01929361938639b62228c528a06a6bfed1cc9d18661b1f8a29  remove.h
 5dfec16626dbb975fc5c8df0c75a73a3ebb2e7bcba8b9e2f44a4de45b7fe856a  rm.c
@@ -28,7 +28,7 @@ done
 ) > cleanup.inc
 (
   cd "$4"
-  sha256sum -c <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
 bf1f441b65be74d6fa63c552368c9f39c8b30a069d58431c64f7102d0eca3596  builtins/return.def
 979a0c3d1a77d4b33a9e27a68992f584d1b3ca6e6754c3d052ac30bec45e186d  builtins/common.c
 0e1ddd24cfe7e9eda3b37a0331ab6043e90d315a420051068a4f478d18b08d6e  builtins/colon.def

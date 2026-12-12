@@ -7,7 +7,7 @@ xz=$4
 out=$5
 cd "$rust/std/src"
 
-sha256sum --check <<'HASHES'
+sha256sum --check --strict <<'HASHES'
 4707bb7cb940f1978e7dd535f6dc862baabade4e67dc4440435b8517c3ca91e3  env.rs
 93d0ca8a08d7b5ea9abb86c6bd88068ee878b4e2ba4dd59e0a400756d5e2065d  sys/env/unix.rs
 6f8b59e7841fcd20e24809e2f182b7120e4c2edff2917877e6de2a5cf5436a73  sys/helpers/small_c_string.rs
@@ -52,7 +52,7 @@ sed -n '560s/unsafe { slice::from_raw_parts(bytes.as_ptr(), bytes.len() - 1) }/r
 # start at the first slot, advance in order, and stop at the null pointer.
 cd "$TMPDIR"
 tar --use-compress-program="$xz" -xOf "$gnu" glibc-2.44/stdlib/getenv.c > gnu-getenv.c
-printf '%s  %s\n' 101b2667c4ffef028ad3c72c7ee50107273b3d7c9ad09d1d4b6d1d66c59ee597 gnu-getenv.c | sha256sum --check
+printf '%s  %s\n' 101b2667c4ffef028ad3c72c7ee50107273b3d7c9ad09d1d4b6d1d66c59ee597 gnu-getenv.c | sha256sum --check --strict
 grep -Fq 'if (atomic_load_acquire (&__environ_counter) == start_counter)' gnu-getenv.c
 {
   echo '{'
@@ -63,7 +63,7 @@ grep -Fq 'if (atomic_load_acquire (&__environ_counter) == start_counter)' gnu-ge
   echo '}'
 } > "$out/gnu-env-row.rs"
 reader="$musl/src/env/getenv.c"
-printf '%s  %s\n' 40d803615b9ef1e1f59cfd0a8fc025ff50d5308b56d4b76ecaec7a596bc92ec9 "$reader" | sha256sum --check
+printf '%s  %s\n' 40d803615b9ef1e1f59cfd0a8fc025ff50d5308b56d4b76ecaec7a596bc92ec9 "$reader" | sha256sum --check --strict
 {
   echo '{'
   sed -n '10,11p' "$reader" | sed \

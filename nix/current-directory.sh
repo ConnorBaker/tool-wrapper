@@ -9,7 +9,7 @@ cd "$TMPDIR"
 tar --use-compress-program="$xz" -xf "$gnu" --strip-components=1 \
   glibc-2.44/sysdeps/unix/sysv/linux/getcwd.c glibc-2.44/sysdeps/posix/getcwd.c \
   glibc-2.44/sysdeps/unix/sysv/linux/sysdep.h
-sha256sum --check <<'HASHES'
+sha256sum --check --strict <<'HASHES'
 481edea69f34d3b4551ae42cb11a19a138d3184e45c56a5dfd9a53cfb7c4bb7e  sysdeps/posix/getcwd.c
 f9c80606cd9fabbec3ab29ebb872c5a0aa5717d4dcdd482aa64dbd1f067e075c  sysdeps/unix/sysv/linux/getcwd.c
 8f16f3485c532be1030c90a86770d19dcf74674d4480e2348b274b1ef3174c83  sysdeps/unix/sysv/linux/sysdep.h
@@ -37,7 +37,7 @@ sed -n '465s/memmove (dir, dirp, used);/buffer.extend_from_slice(slice_subrange(
   "$reader" > "$out/cwd-walk-move.rs"
 
 reader="$musl/src/unistd/getcwd.c"
-printf '%s  %s\n' 7101e9ce4e6f16a313deab6196ce8f04ca70a0a060d40a7c5b79733e03c2bf23 "$reader" | sha256sum --check
+printf '%s  %s\n' 7101e9ce4e6f16a313deab6196ce8f04ca70a0a060d40a7c5b79733e03c2bf23 "$reader" | sha256sum --check --strict
 grep -Fq 'long ret = syscall(SYS_getcwd, buf, size);' "$reader"
 {
   echo '{'

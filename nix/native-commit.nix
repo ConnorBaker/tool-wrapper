@@ -11,7 +11,7 @@
 runCommand "native-publication-commit" { } ''
   mkdir -p "$out"
   cd ${vendor}/linux-raw-sys-0.12.1/src
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   11ce9980908523605e6ce4c3bb5f1844d1cdd9f0633c1415070e07c084a725ae  aarch64/general.rs
   254249277e24d0a78c4e0c0b6f16f1c6584df42630680532e2688c4f1607c96e  x86_64/general.rs
   HASHES
@@ -27,7 +27,7 @@ runCommand "native-publication-commit" { } ''
   done
 
   for platform in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$platform/std/src" && sha256sum --check) <<'HASHES'
+    (cd "$platform/std/src" && sha256sum --check --strict) <<'HASHES'
   918a4e12fdb6786d3ec600dd4b699230b640889f4e5ef4b56671772107f42a40  ../../core/src/ffi/c_str.rs
   59c4767c527acfe425121a0826ba2e7b4329d2dce00e976ae56df0e0babaf2a0  ../../alloc/src/ffi/c_str.rs
   9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
@@ -80,12 +80,12 @@ runCommand "native-publication-commit" { } ''
     's/match cvt(f())/match reply/;s/Err(ref e) if e.is_interrupted()/Err(4)/' > "$out/std-retry.rs"
 
   tar --use-compress-program=${xz.bin}/bin/xz -xOf ${gnuSrc} glibc-2.44/sysdeps/unix/sysv/linux/fsync.c > "$TMPDIR/gnu-fsync.c"
-  echo "15c43f9e7625b1dc35da867ae62b2759838c0094d93085b5d983d118ff48d989  $TMPDIR/gnu-fsync.c" | sha256sum --check
+  echo "15c43f9e7625b1dc35da867ae62b2759838c0094d93085b5d983d118ff48d989  $TMPDIR/gnu-fsync.c" | sha256sum --check --strict
   grep -Fxq 'libc_hidden_def (fsync)' "$TMPDIR/gnu-fsync.c"
   sed -n 's/^  return SYSCALL_CANCEL (fsync, fd);$/io.fsync(opcode, fd)/p' "$TMPDIR/gnu-fsync.c" > "$out/gnu-fsync.rs"
 
   cd ${muslSrc}
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   260ca42e18a364b8fd0a2e8ce1a35b73ee1e7657bf2c1014d4de760f855b78fe  src/unistd/fsync.c
   d7d4192a8265f4d5ade02b9666b9cb4e164a734c49fec3f5eca965e91404dd98  src/internal/syscall_ret.c
   HASHES
@@ -100,7 +100,7 @@ runCommand "native-publication-commit" { } ''
     -e 's/return r;/(raw as i32,0)/' > "$out/decode-musl.rs"
 
   cd ${vendor}/rustix-1.1.6/src
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   393c537e13cd1436b88fdc8fe124f5cfa4f53d7914c9d291fb265fe2afbede02  fs/abs.rs
   1b1a17f596b2c53e5ea146b56cc845aaa8a605a27c2a9577db1a657c5d05ce6a  fs/at.rs
   41246b5cd4faaa19b38ec21613fc246c46e1d65e3960d8b5330c367e097e528a  fs/fd.rs

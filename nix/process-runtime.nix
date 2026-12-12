@@ -28,7 +28,7 @@ runCommand "rust-linux-exec-tail" { } ''
   8d536b8de3d2c94ec256208eec6a70f8e3cda0da98a64c797a57c9eaab43080b  sys/process/unix/mod.rs
   HASHES
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source/std/src" && sha256sum --check) < expected
+    (cd "$source/std/src" && sha256sum --check --strict) < expected
   done
   cd ${staticRustLibSrc}/std/src
   mkdir -p "$out"
@@ -226,7 +226,7 @@ runCommand "rust-linux-exec-tail" { } ''
   # the slash test and the execve operands in musl's direct-path branch.
   cd "$TMPDIR"
   reader=${muslSrc}/src/process/execvp.c
-  echo "7598e894f65360b1a01e00c12d630e2b6c85147f923027fc032ab55cb9c34d78  $reader" | sha256sum --check
+  echo "7598e894f65360b1a01e00c12d630e2b6c85147f923027fc032ab55cb9c34d78  $reader" | sha256sum --check --strict
   awk '/if \(strchr\(file,/{print;getline;print}' "$reader" > direct-path
   cmp direct-path <(printf "\tif (strchr(file, '\\057'))\n\t\treturn execve(file, argv, envp);\n")
   grep -Fx '	return __execvpe(file, argv, __environ);' "$reader" >/dev/null

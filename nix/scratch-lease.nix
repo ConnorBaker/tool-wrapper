@@ -25,7 +25,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  os/fd/owned.rs
   HASHES
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source/std/src" && sha256sum --check) < expected
+    (cd "$source/std/src" && sha256sum --check --strict) < expected
   done
   cd ${staticRustLibSrc}/std/src
   test "$(sed -n '136p' fs.rs)" = '    inner: fs_imp::File,'
@@ -55,7 +55,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   done
   cmp "$out/EAGAIN.rs" "$out/EWOULDBLOCK.rs"
   cd ${vendor}/rustix-1.1.6
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   1b1a17f596b2c53e5ea146b56cc845aaa8a605a27c2a9577db1a657c5d05ce6a  src/fs/at.rs
   d014b6a4a4d92cda1e75873a074226101b58bccb4b787985ab00517a3dd9b926  src/io/errno.rs
   0fc8f16a123444562f93659c30a61196483e2808f88efae86c90e7a7c8a27c93  src/backend/linux_raw/fs/syscalls.rs
@@ -159,11 +159,11 @@ runCommand "rust-linux-scratch-lease" { } ''
     cd "$gnu_libc"
     tar --use-compress-program=${xz.bin}/bin/xz -xf ${gnuSrc} --strip-components=1 --wildcards \
       '*/sysdeps/unix/sysv/linux/syscalls.list' '*/sysdeps/unix/sysv/linux/x86_64/syscalls.list'
-    printf '%s  %s\n' '03f686b820b2bff6b4e19ca0463267148ab2e49386ea58abca6dc7fcd0725660' sysdeps/unix/sysv/linux/syscalls.list | sha256sum --check
+    printf '%s  %s\n' '03f686b820b2bff6b4e19ca0463267148ab2e49386ea58abca6dc7fcd0725660' sysdeps/unix/sysv/linux/syscalls.list | sha256sum --check --strict
     test "$(awk '$1=="flock" {print $3,$4,$5,$6}' sysdeps/unix/sysv/linux/syscalls.list)" = 'flock i:ii __flock flock'
     test -z "$(awk '$1=="flock" {print}' sysdeps/unix/sysv/linux/x86_64/syscalls.list)"
   )
-  printf '%s  %s\n' '1b7f62ab3aaaa2e48063cc2cc7c295dac1fbb3054f4343b1e805b87ac0794a74' ${muslSrc}/src/linux/flock.c | sha256sum --check
+  printf '%s  %s\n' '1b7f62ab3aaaa2e48063cc2cc7c295dac1fbb3054f4343b1e805b87ac0794a74' ${muslSrc}/src/linux/flock.c | sha256sum --check --strict
   grep -Eq '^[[:blank:]]+return syscall[(]SYS_flock, fd, op[)];$' ${muslSrc}/src/linux/flock.c
   # The same pinned libc assemblies use different open requests for the
   # descriptor-relative directory cursor.
@@ -173,7 +173,7 @@ runCommand "rust-linux-scratch-lease" { } ''
       '*/sysdeps/unix/sysv/linux/opendir.c' '*/sysdeps/unix/sysv/linux/open64_nocancel.c' \
       '*/sysdeps/unix/sysv/linux/close_nocancel_nostatus.c' \
       '*/sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h' '*/sysdeps/unix/sysv/linux/x86/bits/fcntl.h'
-    (cd sysdeps/unix/sysv/linux && sha256sum --check) <<'HASHES'
+    (cd sysdeps/unix/sysv/linux && sha256sum --check --strict) <<'HASHES'
   0177f7f7c7f9bf084f3047fd100d3e396417994a08b16adf3c0b0dd7fb89f4b8  opendir.c
   daa78aaa81d7368b823821587ee0f0c04a120dd01f8732a44d0fbde88fc82978  open64_nocancel.c
   6ad05f2b3eae2446cf669cdbe7f555339081f3acaaebd13309026dbfce3af3b0  close_nocancel_nostatus.c
@@ -192,7 +192,7 @@ runCommand "rust-linux-scratch-lease" { } ''
       test "$(awk '$0 ~ /^#[[:blank:]]*define[[:blank:]]+__O_LARGEFILE[[:blank:]]+0$/ {print $NF}' "sysdeps/unix/sysv/linux/$arch/bits/fcntl.h")" = 0
     done
   )
-  (cd ${muslSrc}/src && sha256sum --check) <<'HASHES'
+  (cd ${muslSrc}/src && sha256sum --check --strict) <<'HASHES'
   da4ad78781da4d61461adf6b8915188842b234c7af586418cb460a1da8918a81  dirent/opendir.c
   ada3215946a79da13834950cdacab667c0bffdbb6bd7fbbb348bd0bf82fe2c88  fcntl/open.c
   4f9158fa2a76d09d5e51c432c47f3ea67eb5ded62b3964cb277791a4997b79c8  internal/syscall.h

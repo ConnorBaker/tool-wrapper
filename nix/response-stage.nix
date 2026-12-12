@@ -15,7 +15,7 @@ runCommand "native-response-stage-branches" { } ''
   awk '/^    pub fn stage_rewrite\(/,/^    }/' "$local" > stage_rewrite
   awk '/^    pub fn stage\(/,/^    }/' "$local" > stage
   awk '/^pub fn descriptor_path\(/,/^}/' "$local" > descriptor_path
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   6fa0fa9a2cf3ee23205d576079094aea9466d27aaeac66d77d3f121e42d77f4c  dup
   6b8ad3ec95e0ddf9622d62907036d43cc41da809a2da16dc570df927b30b3053  storage
   c56a29d855b150a2b4d1fa4a75f41db690767ead009e290c2dcde74fee37350b  entry
@@ -66,7 +66,7 @@ runCommand "native-response-stage-branches" { } ''
   } > "$out/set-fd.rs"
 
   cd ${vendor}/rustix-1.1.6/src
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   b83a5ce6476a226c2098774020481d0dc0ec5c52be09d9a58a877437592e8928  fs/memfd_create.rs
   99fa698c6a6c68ecece7e7d14e0a65e1b6e17d360f028e14f8800d42a355b22c  io/fcntl.rs
   0fc8f16a123444562f93659c30a61196483e2808f88efae86c90e7a7c8a27c93  backend/linux_raw/fs/syscalls.rs
@@ -128,7 +128,7 @@ runCommand "native-response-stage-branches" { } ''
   61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  std/src/sys/fs/unix.rs
   HASHES
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source" && sha256sum --check) < "$TMPDIR/descriptor_std"
+    (cd "$source" && sha256sum --check --strict) < "$TMPDIR/descriptor_std"
   done
   cd ${rustPlatform.rustLibSrc}
   grep -Fxq '        self.as_inner().as_raw_fd()' std/src/os/fd/raw.rs
@@ -141,7 +141,7 @@ runCommand "native-response-stage-branches" { } ''
   sed -n '2486,2490p' core/src/num/int_macros.rs | sed -e 's/self.is_negative()/raw < 0/' -e 's/self.wrapping_neg()/unreachable!()/' -e 's/self/raw/g' > "$out/wrapping_abs.rs"
   sed -n '2510s/self.wrapping_abs() as \$UnsignedT/wrapping_abs(raw) as u32/p' core/src/num/int_macros.rs > "$out/unsigned_abs.rs"
   cd std/src
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  os/fd/owned.rs
   038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
   61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs

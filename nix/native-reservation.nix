@@ -11,7 +11,7 @@
 runCommand "native-publication-reservation" { } ''
   mkdir -p "$out"
   cd ${vendor}/tempfile-3.27.0
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   d182721b62c126916b73bb4865ced5d3637bd1a4a77d27ea9e9708973e5f9493  src/lib.rs
   f70d9ecc5a778a01c783dd84baaa6ab81ab48a6faac0693cfec124ee42db421b  src/util.rs
   cc7d8eace0fff11cb342158d2885d5637bfb14b24ef30755e808554772039c5f  src/error.rs
@@ -114,7 +114,7 @@ runCommand "native-publication-reservation" { } ''
 
   # The normal relative-component branch of the pinned Unix PathBuf push.
   cd ${rustPlatform.rustLibSrc}
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   a41beffcf2ecd2b331c71cc7d6d2e7ca18f85e613106abee770821dd0e53be14  std/src/path.rs
   HASHES
   {
@@ -136,7 +136,7 @@ runCommand "native-publication-reservation" { } ''
     -e 's/path.as_os_str().is_empty()/path.is_empty()/' \
     -e 's/io::const_error!(io::ErrorKind::InvalidInput, "cannot make an empty path absolute")/ResolveError::EmptyPath/' \
     -e 's/sys::path::absolute(path)/absolute_unix(io, path, at_arg)/' > "$out/absolute-wrapper.rs"
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   c71b6a705164319a85b8dd572d899dfbaf7ee39059025ae7ca49116c3690072e  std/src/sys/path/unix.rs
   HASHES
   # Leading '.' and repeated slash components disappear in the byte fold.
@@ -204,7 +204,7 @@ runCommand "native-publication-reservation" { } ''
   # preserves the u32 mode on both Linux ABIs.
   for rust in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
     cd "$rust/std/src"
-    sha256sum --check <<'HASHES'
+    sha256sum --check --strict <<'HASHES'
   9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
   038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
   61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
@@ -253,16 +253,16 @@ runCommand "native-publication-reservation" { } ''
   cd "$TMPDIR"
   tar --use-compress-program=${xz.bin}/bin/xz -xf ${gnuSrc} --strip-components=1 --wildcards     '*/sysdeps/unix/sysv/linux/mkdir.c'
   hash='20ae2018b03a7b33b5e9cd9653d3fb01bbd5e77f8fb35194a10cc738996455d1'
-  printf '%s  %s\n' "$hash" sysdeps/unix/sysv/linux/mkdir.c | sha256sum --check
+  printf '%s  %s\n' "$hash" sysdeps/unix/sysv/linux/mkdir.c | sha256sum --check --strict
   hash='aa13e56b7ae22dd7f7987091189dd144d2c5569cd324a356d9c488fc366a09c6'
-  printf '%s  %s\n' "$hash" ${muslSrc}/src/stat/mkdir.c | sha256sum --check
+  printf '%s  %s\n' "$hash" ${muslSrc}/src/stat/mkdir.c | sha256sum --check --strict
   sed -n "30s/return INLINE_SYSCALL_CALL (mkdirat, AT_FDCWD, path, mode);/Request { opcode:$mkdir_at, base:Some($cwd), mode }/p"     sysdeps/unix/sysv/linux/mkdir.c > "$out/mkdir-gnu-aarch64.rs"
   sed -n "28s/return INLINE_SYSCALL_CALL (mkdir,  path, mode);/Request { opcode:$mkdir, base:None, mode }/p"     sysdeps/unix/sysv/linux/mkdir.c > "$out/mkdir-gnu-x86_64.rs"
   sed -n "10s/return syscall(SYS_mkdirat, AT_FDCWD, path, mode);/Request { opcode:$mkdir_at, base:Some($cwd), mode }/p"     ${muslSrc}/src/stat/mkdir.c > "$out/mkdir-musl-aarch64.rs"
   sed -n "8s/return syscall(SYS_mkdir, path, mode);/Request { opcode:$mkdir, base:None, mode }/p"     ${muslSrc}/src/stat/mkdir.c > "$out/mkdir-musl-x86_64.rs"
   # Refine the fastrand sampler under an arbitrary initial seed.
   cd ${vendor}/fastrand-2.5.0
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   858da6a3831589762ec2214df3f8e8b09a1262708fb08072f1cf13c1260d6ce1  src/lib.rs
   f14c504601f9273bf6fa49621cc9dad2329092fd87d35fe8963e55d99f597de2  src/global_rng.rs
   HASHES

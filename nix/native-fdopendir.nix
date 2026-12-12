@@ -9,12 +9,12 @@ runCommand "native-fdopendir" { } ''
   tar --use-compress-program=${xz.bin}/bin/xz -xf ${gnuSrc} -C gnu --strip-components=5 --wildcards \
     '*/sysdeps/unix/sysv/linux/fdopendir.c' '*/sysdeps/unix/sysv/linux/opendir.c' \
     '*/sysdeps/unix/sysv/linux/fcntl_nocancel.c' '*/sysdeps/unix/sysv/linux/fstat64.c'
-  (cd gnu && sha256sum --check) <<'HASHES'
+  (cd gnu && sha256sum --check --strict) <<'HASHES'
   9ea17b6bc45c770c3dc2ad8bc13c38e8e4cb8a631de87c2300765fa5875dcfcc  fdopendir.c
   0177f7f7c7f9bf084f3047fd100d3e396417994a08b16adf3c0b0dd7fb89f4b8  opendir.c
   d07cbc24e18293529f05730d14aa01383b6a06cbc547959675ee3ac01a577a12  fstat64.c
   HASHES
-  (cd ${muslSrc}/src && sha256sum --check) <<'HASHES'
+  (cd ${muslSrc}/src && sha256sum --check --strict) <<'HASHES'
   69ba74ce4ae269d0bb545a21be68328254b42e780f9563f138784cafb2d23201  dirent/fdopendir.c
   1cacf94233df48ff4cbddb4050704ed91f07f7148fa333ae062161a2784a76b6  stat/fstat.c
   735486ee5c43ee405bc1d0b713d676ac66ef681572e2d93440c8125534df8fc3  stat/fstatat.c
@@ -93,7 +93,7 @@ runCommand "native-fdopendir" { } ''
   grep -Fq 'for (; fd; fd/=10) buf[--i] = '"'"'0'"'"' + fd%10;' "$musl/internal/procfdname.c"
   (
     cd ${muslSrc}
-    sha256sum --check <<'HASHES'
+    sha256sum --check --strict <<'HASHES'
   be6e67c66f879ec8365f40305fe770c2e79bf5580b10981a4426715ae2aac9b4  arch/aarch64/kstat.h
   7c1fca63f2aeb85bfa2343d42e73a80c8ce42c84f4dbfacaed43864da5f2bb85  arch/x86_64/kstat.h
   HASHES

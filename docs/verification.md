@@ -76,6 +76,12 @@ The [event audit](./event-audit.md) records which observations distinguish calle
 
 ## Work status and next steps
 
+Each pinned source manifest must validate every listed digest and file.
+The Nix checks use strict checksum parsing so a valid neighbor cannot
+hide a malformed line. This checks source identity only. The adapters
+and their proofs still have to justify the extracted behavior.
+[Diagnostic source binding](../nix/native-diagnostic.nix) · [Event audit](./event-audit.md)
+
 The [public API inventory](./public-coverage.md) maps the exported entry points
 for each feature to their laws, evidence and unresolved production connections.
 

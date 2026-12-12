@@ -4,7 +4,7 @@ set -eu
 tar -xJf "$1" coreutils-9.12/src/{ln,force-link}.c
 ln_src=coreutils-9.12/src/ln.c
 force_src=coreutils-9.12/src/force-link.c
-sha256sum -c <<'HASHES'
+sha256sum --check --strict <<'HASHES'
 1da53343f9288242b233238c382831586652b22ffaa9da51f8c15302745bf91d  coreutils-9.12/src/ln.c
 513b5ac098aa7c1139eabecec508292ce6723bd504f3cfabc9cdbcc6e49dfd80  coreutils-9.12/src/force-link.c
 HASHES

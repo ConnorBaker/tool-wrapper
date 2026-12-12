@@ -8,7 +8,7 @@ runCommand "tool-wrapper-native-signals" { } ''
   cd ${vendor}/libc-0.2.191
   gnu=src/new/glibc/sysdeps/unix/linux/bits
   musl=src/unix/linux_like/linux/musl/b64
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   5983e1f99a999167c43249a3961a6db10290f6fb15b65ef285796dd05a034c2d  src/unix/mod.rs
   c6b0e26973a1a846f4fb56900319c931612fcf0c8c73099b057782f1238f44e2  src/new/glibc/sysdeps/unix/linux/bits/sigaction.rs
   bd0aab1a7482d63836612519a616ce8bb9e651f3c54072317e9028847f6c210a  src/new/glibc/sysdeps/unix/linux/bits/signum_arch.rs

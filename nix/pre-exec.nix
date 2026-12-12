@@ -18,7 +18,7 @@ runCommand "rust-linux-pre-exec" { nativeBuildInputs = [ xz ]; } ''
   ff3d8dab421d35123cce1a8fc54e579ed9f5a13b55f34c39d92be9371394e426  rt.rs
   HASHES
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source/std/src" && sha256sum --check) < expected
+    (cd "$source/std/src" && sha256sum --check --strict) < expected
   done
   cd ${staticRustLibSrc}/std/src
   mkdir -p "$out"
@@ -77,7 +77,7 @@ runCommand "rust-linux-pre-exec" { nativeBuildInputs = [ xz ]; } ''
   } > "$out/arm.rs"
   sed -n 's/rustix::process::getppid().map(Pid::as_raw_pid)/ppid(\&mut self.0)/p' "$source" > "$out/parent.rs"
   cd ${vendor}/rustix-1.1.6
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   493da650e869e098c34390c2e9b9be8dfd7cfdfdf0139bbdae1f86639c5d9e92  src/process/prctl.rs
   71d82dcce9d3cad4bf4cbfa343be688146829e8d111934e16b5766e066ead36a  src/process/id.rs
   f2d930577d97dc9962f6f850d9b5c6fa058b3f15237d94e94543dbc7b33748eb  src/backend/linux_raw/process/syscalls.rs

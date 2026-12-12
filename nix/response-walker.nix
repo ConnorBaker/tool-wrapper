@@ -40,7 +40,7 @@ runCommand "native-response-walker-branches" { } ''
   sed -n '1,/^impl.*replay::Traversal/p' "$local" | awk '/^    fn next_file\(/,/^    }/' > field_default
   awk '/^    fn validate_replacement\(/,/^    }/' ${../src/response/gnu.rs} > validate_gnu
   awk '/^    fn encode_file\(&self/,/^    }/' "$local" > encode_field_default
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   fc77d5b30a14022f0869fa82751a7d88fcd57af46a3fa77cfc6d1e95baf887a6  load
   0a744c288ad8d8d8be5c906565417a1f899eeb60b3fb3eadac335a7ec3a9c2f3  stage
   2f56fc6931124dc8ff79237588e8991f53f5abc61e9436ed9532bce9e1302474  load_error
@@ -171,7 +171,7 @@ runCommand "native-response-walker-branches" { } ''
   grep -Fq '    fn to_owned(&self) -> Vec<T> {' "$alloc/slice.rs"
   sed -n '/^    fn to_owned(&self) -> Vec<T> {$/,/^    }/p' "$alloc/slice.rs" > slice_owned
   grep -Fxq '        self.to_vec()' slice_owned
-  sha256sum --check <<'COW_HASHES'
+  sha256sum --check --strict <<'COW_HASHES'
   d7a21b2a1e641b3abf0f37d24eb4e1eb88f2dc293fc586dbd7c901963044d989  cow_mut
   8f7ebca449fd5348f9d83877290ee584062d6b9c3747e0f22ae8845f70adec5c  cow_into
   40c093bc6d8a834dc3bd6dd32bb50972b7db52a320ffdc88d734192f4abc5e00  cow_borrow

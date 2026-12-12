@@ -64,7 +64,7 @@ runCommand "linux-native-stop" { nativeBuildInputs = [ xz ]; } ''
 
   cd "$TMPDIR"
   tar -xf ${gnuSrc} glibc-2.44/sysdeps/unix/sysv/linux/{aarch64,x86_64}/syscall.S
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   7387ad43c196848f31680d689be5a47319c2796a59cd2bd267dba2614a04fef5  glibc-2.44/sysdeps/unix/sysv/linux/aarch64/syscall.S
   7bf7a92bd5124fedd61240629ed24fa189c855e565066295e22eef494abe8ccc  glibc-2.44/sysdeps/unix/sysv/linux/x86_64/syscall.S
   HASHES
@@ -89,7 +89,7 @@ runCommand "linux-native-stop" { nativeBuildInputs = [ xz ]; } ''
   done
 
   cd ${muslSrc}
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   f886b08872fdd682257573c1808826553a76d7da57a9df0446a41082a4dcd970  src/misc/syscall.c
   5970af348d822761bd89c19c13c9f3eac14126a5ad328afb3cd7fa55ef09bb42  arch/aarch64/syscall_arch.h
   11982f6196c27975d0ab0c55e0810eaf8ff7abcf4d4166fc06917b30d025f306  arch/x86_64/syscall_arch.h

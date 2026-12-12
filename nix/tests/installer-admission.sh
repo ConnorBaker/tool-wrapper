@@ -6,7 +6,7 @@ hook=$2
 harness=$3
 (
   cd "$bash_src"
-  sha256sum -c <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
 fa588387ffcf7347c95e9ea119f479cf3769a2fd7df84950eb605ee9cde645e1  test.c
 5b7da1b3c61225fdf726929ffbc4f89f7068cbe83d2060b6ad1509c2feb9a032  execute_cmd.c
 076a16d00c5b065137b3d2730d2b94a1f6c89a1bbb5d2f4bd72d31e00947e27f  parse.y

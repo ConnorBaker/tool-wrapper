@@ -34,7 +34,7 @@ runCommand "public-file-helpers" { } ''
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
     cd "$source/std/src"
     grep -Fxq '    paths_imp::getcwd()' env.rs
-    printf '%s\n' 'dbdc98f62b05aa10fe4a4247f9488495368384ffabcc2ab815c1bd8641b4ea08  sys/paths/unix.rs' | sha256sum --check
+    printf '%s\n' 'dbdc98f62b05aa10fe4a4247f9488495368384ffabcc2ab815c1bd8641b4ea08  sys/paths/unix.rs' | sha256sum --check --strict
   done
 
   # Use the initialized C-string prefix as the returning libc observation.

@@ -16,7 +16,7 @@ runCommand "rust-linux-strong-owners" { } ''
   44b7650a8fba666cd49bcf6af7e34c28a53bb0a49c2c6730f9516989db703bbd  std/src/sys/process/unix/common.rs
   HASHES
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
-    (cd "$source" && sha256sum --check) < expected
+    (cd "$source" && sha256sum --check --strict) < expected
   done
   cd ${staticRustLibSrc}
   mkdir -p "$out"

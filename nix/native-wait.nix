@@ -5,7 +5,7 @@
 }:
 runCommand "rustix-1.1.6-native-wait" { } ''
   cd ${vendor}/rustix-1.1.6
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   6e9763df5e56390c55aa8028851f20391b104e93016fa0acacaf6063063576f6  src/process/wait.rs
   d014b6a4a4d92cda1e75873a074226101b58bccb4b787985ab00517a3dd9b926  src/io/errno.rs
   f2d930577d97dc9962f6f850d9b5c6fa058b3f15237d94e94543dbc7b33748eb  src/backend/linux_raw/process/syscalls.rs
@@ -100,7 +100,7 @@ runCommand "rustix-1.1.6-native-wait" { } ''
   } > "$out/retry.rs"
 
   cd ${vendor}/linux-raw-sys-0.12.1
-  sha256sum --check <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
   11ce9980908523605e6ce4c3bb5f1844d1cdd9f0633c1415070e07c084a725ae  src/aarch64/general.rs
   254249277e24d0a78c4e0c0b6f16f1c6584df42630680532e2688c4f1607c96e  src/x86_64/general.rs
   a2be41bad1ccce448bd6d344936fb959217d1ea9047c97a9f460de3695dbcb51  src/aarch64/errno.rs

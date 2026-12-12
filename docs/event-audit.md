@@ -68,6 +68,13 @@ The prefix-map parser shows where program structure matters more than individual
 
 ## Tool choices
 
+The [stderr manifest](../nix/native-diagnostic.nix) once had a 50-digit
+digest for Rust's Unix error helper. On each Rust source tree the default
+checker reported 16 valid files, warned about the malformed entry and
+exited successfully. Strict checking rejected that same input. The
+corrected manifest checks all 17 files. The [pipe adapter](../nix/native-pipes.nix)
+also checked this file independently.
+
 Verus can relate an unbounded sequence to a smaller state by proving its initial value and what each operation does. This worked for a single producer supervision and for the startup error rule. A direct chain of Rust `Result::and_then` calls for startup was also tried. The pinned verifier rejected the closures because they mutably captured the I/O adapter. The current Rust code keeps the sequencing explicit. The state-machine macros are an option when several transitions must preserve the same invariant. [Verus transition systems](https://verus-lang.github.io/verus/state_machines/components.html) · [Entry implementation](../src/process/entry.rs)
 
 Kani complements those proofs where an actual dependency, destructor or ABI call can be executed on symbolic inputs. A Kani trial on the public exit-status adapter caught a change to the mask bytes between libc calls. The isolated C model supplies the observable ABI calls and their returns. It does not simulate delivery by Linux. The check now requires named reachability witnesses. Replacing the “wrong child” cover in a report with another satisfied “child stopped” cover passed the former count-based check and failed the named check. A Linux fixture can distinguish stopped and running processes even when both eventually return the same byte. Each method checks a different boundary. [Kani verification results](https://model-checking.github.io/kani/verification-results.html) · [Public exit-status harness](../proof/exit_status.rs) · [Linux process fixtures](../nix/tests/process_lifecycle.py)

@@ -4,9 +4,9 @@
 set -eu
 tar -xJf "$1" coreutils-9.12/{src/{mv,copy,unlink},lib/renameatu}.c
 tar -xf "$4" --strip-components=5 glibc-2.44/sysdeps/unix/sysv/linux/renameat2.c
-echo '2870bbc391be23a46a8668d313b39e0500ada5164a9004fc8ffd45cc91673a2c  renameat2.c' | sha256sum -c
+echo '2870bbc391be23a46a8668d313b39e0500ada5164a9004fc8ffd45cc91673a2c  renameat2.c' | sha256sum --check --strict
 cd coreutils-9.12
-sha256sum -c <<'HASHES'
+sha256sum --check --strict <<'HASHES'
 9ed17419dfab1f0f7863b4d8b3a245fd79eba5bc13fdd46d729d83fb27b5e501  src/copy.c
 b86fdc0941c4963c04c866904e14fa5793c453b4b7aa676c25844be55cd655da  src/mv.c
 588e9d508347e2fe3d408799dda44aa772dc4cb34e9284d549d00e25ad80f689  src/unlink.c

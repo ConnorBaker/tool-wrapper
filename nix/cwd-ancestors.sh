@@ -27,7 +27,7 @@ for file in fdopendir closedir opendir readdir64 rewinddir; do
   tar --use-compress-program="$xz" -xf "$gnu" --strip-components=1 \
     "glibc-2.44/sysdeps/unix/sysv/linux/$file.c"
 done
-(cd sysdeps/unix/sysv/linux && sha256sum --check) <<'HASHES'
+(cd sysdeps/unix/sysv/linux && sha256sum --check --strict) <<'HASHES'
 ffce60290826c3a9c37063c43bbad13867ed41fe316a63ba3ee544d9371f03dc  closedir.c
 9ea17b6bc45c770c3dc2ad8bc13c38e8e4cb8a631de87c2300765fa5875dcfcc  fdopendir.c
 0177f7f7c7f9bf084f3047fd100d3e396417994a08b16adf3c0b0dd7fb89f4b8  opendir.c

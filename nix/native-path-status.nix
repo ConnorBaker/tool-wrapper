@@ -14,7 +14,7 @@ runCommand "native-path-status" { } ''
     '*/sysdeps/unix/sysv/linux/statx.c' '*/io/statx_generic.c' 'glibc-*/bits/sysmacros.h'
   (
     cd gnu
-    sha256sum --check <<'HASHES'
+    sha256sum --check --strict <<'HASHES'
   007ed16c712fa218039d0eb5ac20c0987dde80512192140b19468cfa3cdf602f  sysdeps/unix/sysv/linux/lstat64.c
   69fbd971e9d8bf29bf5282997169d86d87794115679d35cb184b2dee18b85e8f  sysdeps/unix/sysv/linux/fstatat64.c
   2ce50bfa83d9a14bea643bbdd268794c547523bba0126ad76d0a65affe85583d  sysdeps/unix/sysv/linux/dirfd.c
@@ -26,7 +26,7 @@ runCommand "native-path-status" { } ''
   )
   (
     cd ${muslSrc}
-    sha256sum --check <<'HASHES'
+    sha256sum --check --strict <<'HASHES'
   908d60b942a0c17593702b71909e892c196f673a32d0d927cc0b965d2c073089  src/stat/lstat.c
   735486ee5c43ee405bc1d0b713d676ac66ef681572e2d93440c8125534df8fc3  src/stat/fstatat.c
   HASHES
@@ -34,7 +34,7 @@ runCommand "native-path-status" { } ''
   for source in ${rustPlatform.rustLibSrc} ${staticRustLibSrc}; do
     (
       cd "$source"
-      sha256sum --check <<'HASHES'
+      sha256sum --check --strict <<'HASHES'
   61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  std/src/sys/fs/unix.rs
   9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  std/src/fs.rs
   038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  std/src/os/unix/fs.rs

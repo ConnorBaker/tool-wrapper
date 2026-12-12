@@ -11,10 +11,10 @@ let
   # surrounding control flow require reviewing the entire source hash.
   archiveBranches = pkgs.runCommand "object-0.41.0-archive-branches" { } ''
     reader=${vendor}/object-0.41.0/src/read/archive.rs
-    echo "08d1a86570bc6a8a3c18b578ce39c096b6e5a2e1116911814aa4e4014aa9584a  $reader" | sha256sum --check
+    echo "08d1a86570bc6a8a3c18b578ce39c096b6e5a2e1116911814aa4e4014aa9584a  $reader" | sha256sum --check --strict
     mkdir -p "$out"
     block() { { echo '{'; sed -n "$1" "$reader"; echo '}'; } > "$out/$2.rs"; }
-    sha256sum --check <<'EOF'
+    sha256sum --check --strict <<'EOF'
     3b54fde7851f3bc39a17866d3ef7230bb7591d465cdf1c2d63019ece8e8ca983  ${vendor}/object-0.41.0/src/archive.rs
     051704ef1f34f6dd31616289053f936e454a2ca7a4322a0e82b870bafb8efcdf  ${vendor}/object-0.41.0/src/ebcdic.rs
     EOF
@@ -49,7 +49,7 @@ let
     block '1076,1083p' bsd_name
     sed -n '1051,1065p' "$reader" > "$out/extended_name.rs"
     reader=${vendor}/object-0.41.0/src/read/read_ref.rs
-    echo "a184ec6e27b724e4ad7f93ca8a174efce2057f6878c9f664f19882a2c458ed02  $reader" | sha256sum --check
+    echo "a184ec6e27b724e4ad7f93ca8a174efce2057f6878c9f664f19882a2c458ed02  $reader" | sha256sum --check --strict
     block '70,72p' advance
     {
       echo '{'
@@ -58,7 +58,7 @@ let
       echo '}'
     } > "$out/header_read_ref.rs"
     reader=${vendor}/object-0.41.0/src/pod.rs
-    echo "824c596f33ba4c19c2bba92d5de48a72748e32143e22e963a831541a7a4c6e42  $reader" | sha256sum --check
+    echo "824c596f33ba4c19c2bba92d5de48a72748e32143e22e963a831541a7a4c6e42  $reader" | sha256sum --check --strict
     {
       echo '{'
       sed -n '34,44p' "$reader" |
@@ -68,7 +68,7 @@ let
   '';
   elfFields = pkgs.runCommand "object-0.41.0-elf-fields" { } ''
     cd ${vendor}/object-0.41.0/src
-    sha256sum --check <<'EOF'
+    sha256sum --check --strict <<'EOF'
     824c596f33ba4c19c2bba92d5de48a72748e32143e22e963a831541a7a4c6e42  pod.rs
     b66d30772f2fc1959d99356e013bc334435bef91a6157f782244ca6e411975cd  read/elf/file.rs
     42eec2c733405b8e50fb48141591ad76c9667173581e6e67e2b0a5348d48ada5  read/elf/section.rs
@@ -397,8 +397,8 @@ let
   onceCell = pkgs.runCommand "rust-once-cell-branches" { } ''
     once=${pkgs.rustPlatform.rustLibSrc}/core/src/cell/once.rs
     array=${pkgs.rustPlatform.rustLibSrc}/core/src/array/mod.rs
-    echo "f094be8a858704da4cffbe5ca7ab40046caeceb685eba156964ecab60a70a38b  $once" | sha256sum --check
-    echo "96b713988c0a1659d698ff89f0c76f0ebb7f7a3e9a4bdfc5da0a3573e6c5353c  $array" | sha256sum --check
+    echo "f094be8a858704da4cffbe5ca7ab40046caeceb685eba156964ecab60a70a38b  $once" | sha256sum --check --strict
+    echo "96b713988c0a1659d698ff89f0c76f0ebb7f7a3e9a4bdfc5da0a3573e6c5353c  $array" | sha256sum --check --strict
     mkdir -p "$out"
     block() { echo '{'; sed -n "$1" "$once"; echo '}'; }
     block '47p' | sed 's/OnceCell { inner: UnsafeCell::new(None) }/PCell::new(None)/' > "$out/fresh.inc"

@@ -79,7 +79,7 @@ runCommand "native-artifact-mutation" { } ''
     # Keep the libc off64_t conversion before the EINTR loop. The leaf
     # function models the ftruncate return and its errno at this descriptor.
     grep -Fxq '        self.inner.truncate(size)' "$std/fs.rs"
-    sha256sum --check <<SUMS
+    sha256sum --check --strict <<SUMS
     61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  $std/sys/fs/unix.rs
     6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  $std/sys/pal/unix/mod.rs
   SUMS
@@ -99,7 +99,7 @@ runCommand "native-artifact-mutation" { } ''
     fragment 'fn admission_error(' > admission-error
     fragment '    fn edit(self, snapshot:' > editor-call
     fragment '    fn wrong_length()' > length-error
-    sha256sum --check <<'CHECKED'
+    sha256sum --check --strict <<'CHECKED'
   0f8646342276962d1e29e557a5f1bba0ce080bcf1c88e93811b25a03e09a0f27  admission-error
   ae74cb6504d3e8cc3a573d88aecc3f6025c93bcd1547c71fdf9627ec8956efce  editor-call
   7b6fd537a04551b1dcfc9dc312a0e8107d33724726182645f0f5f1b0358043a8  length-error

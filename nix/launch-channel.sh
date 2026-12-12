@@ -15,11 +15,11 @@ block '78p' "$spawn" | sed \
 
 # On both targets musl expands socketcall to the direct syscall, then
 # __syscall_ret. Neither architecture supplies the socketcall multiplexor.
-(cd "$muslSrc" && sha256sum --check) <<'HASHES'
+(cd "$muslSrc" && sha256sum --check --strict) <<'HASHES'
 3205c2934f631ad7b1ac79a9367db62d33eca767c5641eebfd7cb2c646c58f84  src/network/socketpair.c
 4f9158fa2a76d09d5e51c432c47f3ea67eb5ded62b3964cb277791a4997b79c8  src/internal/syscall.h
 HASHES
-(cd "$gnuSrc" && sha256sum --check) <<'HASHES'
+(cd "$gnuSrc" && sha256sum --check --strict) <<'HASHES'
 7ee150ce443b4c5670789dbd616049458023bdda8b078d8b3c4596acac539b22  sysdeps/unix/sysv/linux/socketpair.c
 HASHES
 grep -Eq '^#define __ASSUME_SOCKETPAIR_SYSCALL[[:blank:]]+1$' "$gnuSrc/sysdeps/unix/sysv/linux/kernel-features.h"

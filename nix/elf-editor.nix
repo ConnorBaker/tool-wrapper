@@ -21,7 +21,7 @@ runCommand "native-elf-editor" { } ''
   }
   wrap() { { echo '{'; cat; echo '}'; } > "$out/$1.rs"; }
   slice_index=${rustPlatform.rustLibSrc}/core/src/slice/index.rs
-  sha256sum --check <<EOF
+  sha256sum --check --strict <<EOF
   8c2d4f2dd29808136d4a45878010f2edb7c64c3c197d564f86d034b33df4e8ec  $slice_index
   EOF
   cmp "$slice_index" ${staticRustLibSrc}/core/src/slice/index.rs

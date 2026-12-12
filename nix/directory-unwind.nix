@@ -55,7 +55,7 @@ pkgs.runCommand "tool-wrapper-recursive-directory-unwind"
       echo 'pub use std::fs::remove_dir_all;' > src/lib.rs
 
       # Pin the owner and runtime premises used to interpret the MIR edges.
-      (cd "$rust_source"; sha256sum --check) <<'SOURCES'
+      (cd "$rust_source"; sha256sum --check --strict) <<'SOURCES'
     61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  std/src/sys/fs/unix.rs
     b2f806b0f696a181018072625dceed25304aa97dfef6a79bac9800d529afdd0e  alloc/src/sync.rs
     081682fb78841132b5d7a44ccaecbfe0f3c03869ac59226751d8d9d3de9457a5  core/src/panicking.rs

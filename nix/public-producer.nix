@@ -136,7 +136,7 @@ runCommand "linux-public-producer" { } ''
       printf '%s\n' \
         '60b9f8098002b5388531f67e305637ce22b05b8b7e9388c2a93ddca542645f3b  process.rs' \
         '44b7650a8fba666cd49bcf6af7e34c28a53bb0a49c2c6730f9516989db703bbd  sys/process/unix/common.rs' |
-        sha256sum --check
+        sha256sum --check --strict
       test "$(sed -n '1312p' process.rs)" = '        self.inner.get_current_dir()'
       test "$(sed -n '278p' sys/process/unix/common.rs)" = \
         '        self.cwd.as_ref().map(|cs| Path::new(OsStr::from_bytes(cs.as_bytes())))'

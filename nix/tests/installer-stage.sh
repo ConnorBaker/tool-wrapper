@@ -7,7 +7,7 @@ grep -Fqx '    staged=$(mktemp -- "$directory/.tool-wrapper.XXXXXXXX") || return
 grep -Fqx '    if ! install -T -- "$wrapper" "$staged" || ! cmp -s -- "$wrapper" "$staged" ||' "$2"
 (
   cd coreutils-9.12
-  sha256sum -c <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
 254e9d2a26aae1816b6d355ff5f17c4cdae69dffdfc14fd7a91baf4ac370549c  lib/close-stream.c
 780fb4e1fd131f204d31454b63d854af532a0f683c41d701ab641b3327d94f80  src/install.c
 fc2dbbc205803e4cc5af330de96c2904d8bfd13004ff82ccacd787a337af0874  src/mktemp.c
@@ -51,7 +51,7 @@ HASHES
 # only shortens that prefix. Derive the guard width from the installed pattern.
 (
   cd "$5"
-  sha256sum -c <<'HASHES'
+  sha256sum --check --strict <<'HASHES'
 501f0941105ce39281f3c60c8e5853d8e77f1558ca2383e1757b8c2cc0a3ba56  subst.c
 8301f756648053b310a7701930c8c6949a2eee4f70922218151db82ff3c182c5  stringlib.c
 HASHES
