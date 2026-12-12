@@ -26,13 +26,44 @@ pub enum Error<E> {
 // their actual shared file owners on this same Tool representation.
 type Tool = crate::public_exec::Tool<crate::staged::Owners<std::sync::Arc<i32>>>;
 
-pub(crate) trait Path: Location + UnixName + Sized {
+// Rust supplies the Unix path views. The wrapper decides which view is
+// observable, including the directory fallback when a name is absent.
+pub(crate) trait Path: Sized {
     spec fn bytes(&self) -> Seq<u8>;
+    spec fn parts(bytes:Seq<u8>) -> (Option<Seq<u8>>,Option<Seq<u8>>);
     fn from_word(word: Vec<u8>) -> (path: Self)
-        ensures path.bytes() == word@, Self::named(word@) == path.name().is_some();
+        ensures path.bytes() == word@;
+    fn raw(&self) -> (s:&[u8]) ensures s@ == self.bytes();
+    fn file_name(path:&[u8]) -> (name:Option<&[u8]>)
+        ensures view_name(name) == Self::parts(path@).1;
+    fn parent(path:&[u8]) -> (base:Option<&[u8]>)
+        ensures view_name(base) == Self::parts(path@).0;
 }
 
-spec fn view_name(name: Option<&[u8]>) -> Option<Seq<u8>> {
+impl<P:Path> UnixName for P {
+    closed spec fn named(path:Seq<u8>) -> bool { P::parts(path).1 is Some }
+    fn has_name(path:&[u8]) -> bool {
+        include!(concat!(env!("LIBRARY_ENTRY"), "/has-name.rs"))
+    }
+}
+
+impl<P:Path> Location for P {
+    closed spec fn base(&self) -> Seq<u8> {
+        match P::parts(self.bytes()) {
+            (Some(parent),Some(_)) => parent,
+            _ => self.bytes(),
+        }
+    }
+    closed spec fn name(&self) -> Option<Seq<u8>> { P::parts(self.bytes()).1 }
+    fn directory(&self) -> &[u8] {
+        include!(concat!(env!("LIBRARY_ENTRY"), "/directory.rs"))
+    }
+    fn basename(&self) -> Option<&[u8]> {
+        include!(concat!(env!("LIBRARY_ENTRY"), "/basename.rs"))
+    }
+}
+
+pub(crate) open spec fn view_name(name: Option<&[u8]>) -> Option<Seq<u8>> {
     match name { Some(bytes) => Some(bytes@), None => None }
 }
 

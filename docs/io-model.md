@@ -1803,6 +1803,12 @@ argument requires a stable finite link target below the allocation limit
 and successful growth. Launcher mode resolves its operand without this
 lookup, even when the operand is missing.
 
+For library invocations, launcher admission, inferred tool names and
+diagnostic labels must use the same Unix file name for the same original
+bytes. A named executable uses its parent directory. If the name or parent
+is absent, the original path is the directory for any explicit tool name.
+This selection uses Rust's Unix path views without resolving a symlink.
+
 A returning `wrapper_main` failure attempts one line on the stderr
 description live when it acquires the lock. The requested text is the
 lossy label, ` wrapper: error: `, the original error's Display bytes and

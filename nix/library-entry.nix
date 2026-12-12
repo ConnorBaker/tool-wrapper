@@ -1,4 +1,4 @@
-{ runCommand }:
+{ runCommand, rustPlatform }:
 runCommand "library-wrapper-entry" { } ''
   source=${../src/process/invocation.rs}
   mkdir -p "$out"
@@ -29,6 +29,28 @@ runCommand "library-wrapper-entry" { } ''
       echo '})'
     } > "$out/$2.rs"
   }
+  emit_line '    fn has_name(path:' has-name
+  emit_line '    fn directory(&self)' directory
+  emit_line '    fn basename(&self)' basename
+  sed -i 's/Path::new(OsStr::from_bytes(path)).file_name()/P::file_name(path)/' "$out/has-name.rs"
+  sed -i 's/self.as_ref().file_name().map(OsStrExt::as_bytes)/P::file_name(self.raw())/' "$out/basename.rs"
+  # Inline the pinned Option cases, retaining the executable fallback.
+  option=${rustPlatform.rustLibSrc}/core/src/option.rs
+  echo "2dab92cdbec51b006307496b24cc757d7b2bc4056eff156d0fff445f66c1d2f5  $option" | sha256sum --check
+  sed -n '1541,1544p' "$option" | sed 's/match self/let parent = match name/;
+    s/Some(x) => f(x)/Some(_) => P::parent(executable)/; $s/}/};/' > and_then
+  sed -n '1040,1043p' "$option" | sed 's/match self/match parent/' > unwrap_or
+  sed -i 's/self.as_ref()/self.raw()/; /^        executable$/d;
+    s/^            \.file_name()$/        let name = P::file_name(executable);/;
+    /^            \.and_then(|_| executable.parent())$/ {
+      r and_then
+      d
+    }
+    /\.unwrap_or(/ {
+      s/\.unwrap_or(\(.*\))/let default = \1;/
+      r unwrap_or
+    }
+    /^            \.as_os_str()$/d; /^            \.as_bytes()$/d' "$out/directory.rs"
   emit_line '    fn name(self)' name
   emit_line '    fn resolve(' resolve
   emit_line '    fn prepare(' prepare

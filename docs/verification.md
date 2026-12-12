@@ -643,8 +643,12 @@ current errno and reaches the entry as that exact lookup failure.
 A launcher reads no link. Inserting a lookup whose result is discarded
 breaks the launcher's history on success and invalid input. This depends
 on a stable link target below the allocation limit, returning libc
-readlink and errno, and successful allocation. Unix path views remain a
-separate contract. [Lookup](../proof/startup_path.rs) · [Libc adapter](../proof/exec_runtime.rs)
+readlink and errno, and successful allocation. For arbitrary Unix path bytes the library relies on Rust's
+`file_name` and `parent` views. The production path adapter now derives
+launcher admission, the tool basename and directory from those same
+views. The pinned Option combinators preserve the original path if
+the name or parent is missing. Substituting an empty directory for
+that fallback fails the location postcondition. [Lookup](../proof/startup_path.rs) · [Libc adapter](../proof/exec_runtime.rs)
 The entry obtains a live stderr view at report time, after any callback.
 Its single optional receipt identifies the label, original error, writer
 before and after the attempt, and reply. The same fragment proof as the
