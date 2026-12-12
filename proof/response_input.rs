@@ -4,6 +4,7 @@
 #[path = "response_open.rs"]
 pub(super) mod response_open;
 
+use crate::native_commit::File as NativeFile;
 use crate::read_budget::{ReadSource, ReadState};
 use crate::response_take::{
     Buffer, Cursor, Reader, Transfer, collected, pending, reached_eof, read_to_end_capped,
@@ -40,16 +41,13 @@ impl SeekFrom {
 
 pub(super) struct Call<E> { pub(super) fd: i32, pub(super) offset: i64, pub(super) whence: i32, pub(super) reply: Result<i64, E> }
 
-pub(super) struct SeekScope<E> {
-    pub(super) fd: i32,
-    pub(super) calls: Seq<Call<E>>,
-}
-
+// The stream context supplies only the outcomes of calls made on the
+// descriptor argument. The File owns the descriptor throughout the read.
 pub(super) trait Kernel {
     type Error;
     type Storage: Buffer<Self::Error>;
 
-    spec fn scope(&self) -> SeekScope<Self::Error>;
+    spec fn seek_calls(&self) -> Seq<Call<Self::Error>>;
     spec fn read_calls(&self) -> Seq<Transfer<Self::Error>>;
     spec fn errno_reads(&self) -> nat;
     // Finite consecutive EINTR replies at this read position.
@@ -58,28 +56,26 @@ pub(super) trait Kernel {
     spec fn raw_errno(e: Self::Error) -> Option<i32>;
     spec fn interrupted_kind(e: Self::Error) -> bool;
 
-    fn descriptor(&self) -> (fd: i32) ensures fd == self.scope().fd;
     fn error_code(e: &Self::Error) -> (code: Option<i32>) ensures code == Self::raw_errno(*e);
     fn other_interrupted(e: &Self::Error) -> (r: bool) ensures r == Self::interrupted_kind(*e);
 
     fn lseek64(&mut self, fd: i32, offset: i64, whence: i32) -> (raw: i64)
-        requires fd == old(self).scope().fd,
         ensures
-            final(self).scope().fd == fd, final(self).errno_reads() == old(self).errno_reads(),
+            final(self).errno_reads() == old(self).errno_reads(),
             final(self).read_calls() == old(self).read_calls(),
-            final(self).scope().calls == old(self).scope().calls.push(Call {
-                fd, offset, whence, reply: final(self).scope().calls.last().reply,
+            final(self).seek_calls() == old(self).seek_calls().push(Call {
+                fd, offset, whence, reply: final(self).seek_calls().last().reply,
             }),
-            match final(self).scope().calls.last().reply {
+            match final(self).seek_calls().last().reply {
                 Ok(at) => raw == at && at >= 0 && (whence == 0 && offset == 0 ==> at == 0),
                 Err(e) => raw == -1 && final(self).pending_errno() == Some(e) && Self::raw_errno(e) is Some,
             };
 
     // A syscall can fill only the requested part of the initialized slice.
     fn read_slice(&mut self, fd: i32, buf: &mut [u8], available: usize, count: usize) -> (raw: i64)
-        requires fd == old(self).scope().fd, count <= available <= old(buf).len(),
+        requires count <= available <= old(buf).len(),
         ensures
-            final(self).scope() == old(self).scope(),
+            final(self).seek_calls() == old(self).seek_calls(),
             final(self).errno_reads() == old(self).errno_reads(),
             final(buf).len() == old(buf).len(),
             final(self).read_calls() == old(self).read_calls().push(Transfer {
@@ -96,9 +92,9 @@ pub(super) trait Kernel {
     // The physical write is into the unfilled extent. Its return makes those
     // bytes available to advance the cursor, which still has its old extent.
     fn read_cursor(&mut self, fd: i32, cursor: &Cursor, count: usize) -> (raw: i64)
-        requires fd == old(self).scope().fd, cursor.valid(), count <= cursor.available,
+        requires cursor.valid(), count <= cursor.available,
         ensures
-            final(self).scope() == old(self).scope(),
+            final(self).seek_calls() == old(self).seek_calls(),
             final(self).errno_reads() == old(self).errno_reads(),
             final(self).read_calls() == old(self).read_calls().push(Transfer {
                 fd, available: cursor.available, count, reply: final(self).read_calls().last().reply,
@@ -111,19 +107,18 @@ pub(super) trait Kernel {
 
     fn last_os_error(&mut self) -> (e: Self::Error)
         requires old(self).pending_errno() is Some,
-        ensures final(self).scope() == old(self).scope(),
+        ensures final(self).seek_calls() == old(self).seek_calls(),
             final(self).read_calls() == old(self).read_calls(),
             final(self).errno_reads() == old(self).errno_reads() + 1,
             final(self).interruptions_left() == old(self).interruptions_left(),
             old(self).pending_errno() == Some(e);
 }
 
-spec fn sought<K: Kernel>(before: &K, after: &K, pos: SeekFrom, r: Result<u64, K::Error>) -> bool {
-    let reply = after.scope().calls.last().reply;
-    &&& after.scope().fd == before.scope().fd
+spec fn sought<K: Kernel>(before: &K, after: &K, fd:i32, pos: SeekFrom, r: Result<u64, K::Error>) -> bool {
+    let reply = after.seek_calls().last().reply;
     &&& after.read_calls() == before.read_calls()
-    &&& after.scope().calls == before.scope().calls.push(Call {
-        fd: before.scope().fd, offset: pos.offset(), whence: pos.whence(), reply,
+    &&& after.seek_calls() == before.seek_calls().push(Call {
+        fd, offset: pos.offset(), whence: pos.whence(), reply,
     })
     &&& match reply {
         Ok(at) => at >= 0 && r == Ok(at as u64) && after.errno_reads() == before.errno_reads()
@@ -133,6 +128,7 @@ spec fn sought<K: Kernel>(before: &K, after: &K, pos: SeekFrom, r: Result<u64, K
 }
 
 pub(super) struct File<K: Kernel> {
+    owner: NativeFile,
     inner: K,
     initial: Ghost<K>,
     reservation_failed: Ghost<bool>,
@@ -140,41 +136,52 @@ pub(super) struct File<K: Kernel> {
 }
 
 impl<K: Kernel> File<K> {
+    fn as_raw_fd(&self) -> (r:i32)
+        ensures r == self.owner.descriptor,
+    {
+        include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/response_fd.rs"))
+    }
+
+    spec fn seek_result(&self,after:&Self,pos:SeekFrom,result:Result<u64,K::Error>)->bool {
+        self.owner==after.owner && self.initial==after.initial &&
+            sought(&self.inner,&after.inner,self.owner.descriptor,pos,result)
+    }
+
     fn seek(&mut self, pos: SeekFrom) -> (r: Result<u64, K::Error>)
-        ensures final(self).initial==old(self).initial, sought(&old(self).inner, &final(self).inner, pos, r),
+        ensures old(self).seek_result(final(self),pos, r),
     {
         include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/file_seek.rs"))
     }
 
     fn borrowed_seek(&mut self, pos: SeekFrom) -> (r: Result<u64, K::Error>)
-        ensures final(self).initial==old(self).initial, sought(&old(self).inner, &final(self).inner, pos, r),
+        ensures old(self).seek_result(final(self),pos, r),
     {
         include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/borrowed_seek.rs"))
     }
 
     fn unix_seek(&mut self, pos: SeekFrom) -> (r: Result<u64, K::Error>)
-        ensures final(self).initial==old(self).initial, sought(&old(self).inner, &final(self).inner, pos, r),
+        ensures old(self).seek_result(final(self),pos, r),
     {
-        let fd = self.inner.descriptor();
+        let fd = self.as_raw_fd();
         let kernel = &mut self.inner;
         include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/unix_seek.rs"))
     }
 
     fn measure(&mut self) -> (r: Result<u64, K::Error>)
-        ensures final(self).initial==old(self).initial, sought(&old(self).inner, &final(self).inner, SeekFrom::End(0), r),
+        ensures old(self).seek_result(final(self),SeekFrom::End(0), r),
     {
         include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/response_seek_end.rs"))
     }
 
     fn rewind_zero(&mut self) -> (r: Result<(), K::Error>)
-        ensures final(self).initial==old(self).initial, sought(&old(self).inner, &final(self).inner, SeekFrom::Start(0),
+        ensures old(self).seek_result(final(self),SeekFrom::Start(0),
             match r { Ok(()) => Ok(0), Err(e) => Err(e) }),
     {
         include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/response_rewind.rs"))
     }
 
     spec fn received(&self, after:&Self, limit:int, answer:Result<Seq<u8>,K::Error>) -> bool {
-        &&& after.inner.scope()==self.inner.scope()
+        &&& after.inner.seek_calls()==self.inner.seek_calls() && after.owner==self.owner
         &&& after.initial==self.initial
         &&& receipts(self.reads(),after)
         &&& collected(self.reads()).is_prefix_of(collected(after.reads()))
@@ -195,7 +202,7 @@ impl<K: Kernel> File<K> {
     }
 
     fn default_rewind(&mut self) -> (r: Result<(), K::Error>)
-        ensures final(self).initial==old(self).initial, sought(&old(self).inner, &final(self).inner, SeekFrom::Start(0),
+        ensures old(self).seek_result(final(self),SeekFrom::Start(0),
             match r { Ok(()) => Ok(0), Err(e) => Err(e) }),
     {
         include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/seek_rewind.rs"))
@@ -203,12 +210,12 @@ impl<K: Kernel> File<K> {
 }
 
 impl<K: Kernel> Reader for File<K> {
-    type Scope = (K, SeekScope<K::Error>);
+    type Scope = (NativeFile, K, Seq<Call<K::Error>>);
     type Error = K::Error;
 
-    closed spec fn scope(&self) -> Self::Scope { (self.initial@,self.inner.scope()) }
-    closed spec fn fd(&self)->i32 { self.inner.scope().fd }
-    closed spec fn reads(&self) -> Seq<Transfer<Self::Error>> { self.inner.read_calls() }
+    closed spec fn scope(&self) -> Self::Scope { (self.owner,self.initial@,self.inner.seek_calls()) }
+    closed spec fn fd(&self)->i32 { self.owner.descriptor }
+    open spec fn reads(&self) -> Seq<Transfer<Self::Error>> { self.endpoint().read_calls() }
     closed spec fn interruptions_left(&self) -> nat { self.inner.interruptions_left() }
     closed spec fn retryable(error: Self::Error) -> bool {
         match K::raw_errno(error) { Some(errno) => errno == EINTR, None => K::interrupted_kind(error) }
@@ -222,22 +229,61 @@ impl<K: Kernel> Reader for File<K> {
     }
 
     fn read(&mut self, buf: &mut [u8], max: usize) -> Result<usize, K::Error> {
-        let fd = self.inner.descriptor();
+        let fd = self.as_raw_fd();
         let kernel = &mut self.inner;
         include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/response_read.rs"))
     }
 
     fn read_buf(&mut self, cursor: &mut Cursor) -> Result<(), K::Error> {
-        let fd = self.inner.descriptor();
+        let fd = self.as_raw_fd();
         let kernel = &mut self.inner;
         include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/response_read_buf.rs"))
     }
 }
 
 impl<K: Kernel> File<K> {
+    pub(crate) closed spec fn endpoint(&self) -> K { self.inner }
+
+    pub(crate) closed spec fn allocation_failed(&self) -> bool { self.reservation_failed@ }
+
+    // Only the suffix of the stream receipts belongs to this opening.
+    pub(crate) open spec fn on_owner(&self,fd:int) -> bool {
+        let seeks=self.endpoint().seek_calls();
+        let reads=self.endpoint().read_calls();
+        let cut=self.initial().seek_calls().len();
+        let prior=self.initial().read_calls();
+        &&& self.handle()==fd && self.witnessed()
+        &&& self.initial().seek_calls().is_prefix_of(seeks) && receipts(prior,self)
+        &&& forall|i:int| cut<=i<seeks.len() ==> {
+            let q=#[trigger] seeks[i];
+            &&& q.fd==fd && q.offset==0 && q.whence==if i==cut {2i32} else {0i32}
+        }
+        &&& cut<=seeks.len()<=cut+2
+        &&& self.state() is Open <==> seeks.len()==cut
+        &&& reads!=prior ==> seeks.len()==cut+2 && seeks.last().reply==Ok(0i64)
+        &&& self.state() matches ReadState::Observed(n,bytes) ==> seeks.len()==cut+2 &&
+            seeks[cut as int].reply==Ok(n as i64) && collected(reads)==collected(prior)+bytes &&
+            bytes.len()<=crate::read_budget::read_cap(n) &&
+            (bytes.len()<crate::read_budget::read_cap(n) ==> reached_eof(prior.len(),self))
+        &&& self.state() matches ReadState::Failed(e) ==> match seeks.last().reply {
+            Err(cause) => e==cause && reads==prior,
+            Ok(_) => if self.allocation_failed() { e==K::Storage::out_of_memory() }
+                else { terminal_read_error(prior.len(),self)==Some(e) },
+        }
+    }
+
+    proof fn bind(&self)
+        requires self.witnessed(),
+        ensures self.on_owner(self.handle()),
+    {
+        reveal(receipts);
+        let initial=self.initial@.seek_calls();
+        assert(self.inner.seek_calls().take(initial.len() as int) =~= initial);
+    }
+
     spec fn rewound(&self, length:u64, result:Result<u64,K::Error>)->bool {
-        exists|measured:K| #[trigger] sought(&self.initial@,&measured,SeekFrom::End(0),Ok(length))
-            && sought(&measured,&self.inner,SeekFrom::Start(0),result)
+        exists|measured:K| #[trigger] sought(&self.initial@,&measured,self.owner.descriptor,SeekFrom::End(0),Ok(length))
+            && sought(&measured,&self.inner,self.owner.descriptor,SeekFrom::Start(0),result)
     }
 
     spec fn streamed(&self, length:u64, result:Result<Seq<u8>,K::Error>)->bool {
@@ -250,16 +296,16 @@ impl<K: Kernel> ReadSource for File<K> {
     type Error = K::Error;
     type Initial=K;
     closed spec fn initial(&self)->K { self.initial@ }
-    closed spec fn handle(&self) -> int { self.inner.scope().fd as int }
+    open spec fn handle(&self) -> int { self.fd() as int }
     closed spec fn state(&self) -> ReadState<K::Error> { self.observation@ }
 
     closed spec fn witnessed(&self) -> bool {
         match self.state() {
             ReadState::Open => self.inner==self.initial@,
-            ReadState::AtEnd(n) => sought(&self.initial@,&self.inner,SeekFrom::End(0),Ok(n)),
+            ReadState::AtEnd(n) => sought(&self.initial@,&self.inner,self.owner.descriptor,SeekFrom::End(0),Ok(n)),
             ReadState::Rewound(n) => self.rewound(n,Ok(0)),
             ReadState::Observed(n,bytes) => self.streamed(n,Ok(bytes)),
-            ReadState::Failed(e) => sought(&self.initial@,&self.inner,SeekFrom::End(0),Err(e))
+            ReadState::Failed(e) => sought(&self.initial@,&self.inner,self.owner.descriptor,SeekFrom::End(0),Err(e))
                 || (exists|n:u64| #[trigger] self.rewound(n,Err(e)))
                 || (exists|n:u64| #[trigger] self.streamed(n,Err(e))),
         }
@@ -279,8 +325,8 @@ impl<K: Kernel> ReadSource for File<K> {
         self.observation = Ghost(match &result {
             Ok(()) => ReadState::Rewound(length), Err(e) => ReadState::Failed(*e),
         });
-        assert(sought(&self.initial@,&old(self).inner,SeekFrom::End(0),Ok(length)));
-        assert(sought(&old(self).inner,&self.inner,SeekFrom::Start(0),match result {Ok(_)=>Ok(0),Err(e)=>Err(e)}));
+        assert(sought(&self.initial@,&old(self).inner,self.owner.descriptor,SeekFrom::End(0),Ok(length)));
+        assert(sought(&old(self).inner,&self.inner,self.owner.descriptor,SeekFrom::Start(0),match result {Ok(_)=>Ok(0),Err(e)=>Err(e)}));
         assert(self.rewound(length,match result {Ok(_)=>Ok(0),Err(e)=>Err(e)}));
         result
     }
@@ -292,7 +338,7 @@ impl<K: Kernel> ReadSource for File<K> {
         self.observation = Ghost(match &result {
             Ok(bytes) => ReadState::Observed(length, bytes@), Err(e) => ReadState::Failed(*e),
         });
-        assert(self.inner.scope()==old(self).inner.scope());
+        assert(self.inner.seek_calls()==old(self).inner.seek_calls());
         assert(self.initial==old(self).initial);
         reveal(receipts);
         assert(old(self).received(self,limit as int,reply));

@@ -141,6 +141,9 @@ runCommand "native-response-walker-branches" { } ''
   test "$(sed -n '2p' replaying)" = '        self.replay'
   test "$(sed -n '2p' replace)" = '        replay::replace_word(frame.args.to_mut(), index, word);'
   test "$(sed -n '2p' into_argv)" = '        frame.args.into_owned()'
+  test "$(awk '/^    fn discard\(/,/^    }/' "$local")" = '    fn discard(self) {
+          drop(self.into_files());
+      }'
   test "$(sed -n '2p' into_files)" = '        self.files'
   # The GNU implementation uses Syntax's next_in and next_file defaults.
   test -z "$(grep -E '^    fn (next_in|next_file)' ${../src/response/gnu.rs} || true)"
@@ -202,11 +205,11 @@ runCommand "native-response-walker-branches" { } ''
   test "$(sed -n '2p' prepared)" = '        Self { args, inputs }'
   {
     echo '{'
-    sed -n '20,21p' walk | sed 's/output.map_continue(|change| change.map(|(args, files)| PreparedArgs::new(args, files)))/output/'
+    sed -n '20,21p' walk | sed 's/session(walker, frame, depth)/session(walker, frame, depth, actual)/;s/output.map_continue(|change| change.map(|(args, files)| PreparedArgs::new(args, files)))/output/'
     echo '}'
   } > "$out/walk.rs"
-  sed -n '7s/walk(args, syntax, limits, \(false\), .*/walk(args, walker, frame, depth, bytes, \1)) /p' visit > "$out/visit.rs"
-  sed -n '7p' rewrite | sed 's/walk(args, syntax, limits, \(true\), edit)/walk(args, walker, frame, depth, bytes, \1)/' > "$out/rewrite.rs"
+  sed -n '7s/walk(args, syntax, limits, \(false\), .*/walk(args, walker, frame, depth, bytes, \1, actual)) /p' visit > "$out/visit.rs"
+  sed -n '7p' rewrite | sed 's/walk(args, syntax, limits, \(true\), edit)/walk(args, walker, frame, depth, bytes, \1, actual)/' > "$out/rewrite.rs"
 
   # The generic walker executes the lifted callback through the same
   # FnMut contract as the early-stop API. Check each adapter body and
@@ -214,8 +217,8 @@ runCommand "native-response-walker-branches" { } ''
   sed -n '7,10p' visit_all | sed '1s/^.*|word| {/ {/; $s/^    }).*/}/' > "$out/continue_visit.rs"
   sed -n '8s/^ *\(.*\)\.map(\(ControlFlow::[A-Za-z]*\))$/\1/p' rewrite_all > "$out/rewrite_decision.rs"
   sed -n '8s/^ *\(.*\)\.map(\(ControlFlow::[A-Za-z]*\))$/verus_exec_expr! { decision.map(|word: Option<Vec<u8>>| -> (r: ControlFlow<(),Option<Vec<u8>>>) ensures r == \2(word), { \2(word) }) }/p' rewrite_all > "$out/rewrite_lift.rs"
-  sed -n '7,11p' visit_all | sed '/^        /d; s/^    visit_until(args, syntax, limits, |word| {/visit_until(args, walker, frame, depth, bytes)/; /^    })$/d' > "$out/visit_all.rs"
-  sed -n '7s/rewrite_until(args, syntax, limits, |word, files| {/rewrite_until(args, walker, frame, depth, bytes)/p' rewrite_all > "$out/rewrite_all.rs"
+  sed -n '7,11p' visit_all | sed '/^        /d; s/^    visit_until(args, syntax, limits, |word| {/visit_until(args, walker, frame, depth, bytes, actual)/; /^    })$/d' > "$out/visit_all.rs"
+  sed -n '7s/rewrite_until(args, syntax, limits, |word, files| {/rewrite_until(args, walker, frame, depth, bytes, actual)/p' rewrite_all > "$out/rewrite_all.rs"
   sed -n '2,7p' limits | sed -e '1c\{' -e 's/Self {/Limits {/' > "$out/limits.rs"
 
   {

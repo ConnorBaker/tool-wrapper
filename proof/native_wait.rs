@@ -48,6 +48,21 @@ verus! {
         &&& child::decoded(status.0) == Some(Child::Exited(status))
     }
 
+    // The consuming sample belongs to the interval from waitability to return.
+    pub(super) open spec fn reaped_at(log: Seq<Observation>, end: Schedule, status: WaitStatus) -> bool {
+        &&& log.len() > 0
+        &&& log.last() matches Observation::Wait(a)
+            && a.raw > 0 && a.status == Some(status.0) && end.waitable_at <= a.at < end.now
+        &&& status == end.terminal
+    }
+
+    // A failed wait reports the Linux error. It may have preceded waitability.
+    pub(super) open spec fn failed_at<E: WaitError>(log: Seq<Observation>, end: Schedule, error: E) -> bool {
+        &&& log.len() > 0
+        &&& log.last() matches Observation::Wait(a)
+            && -4095 <= a.raw < 0 && a.at < end.now && error == E::os((-a.raw) as i32)
+    }
+
     pub(super) open spec fn receipt(a: Attempt) -> Reply<i32> {
         if a.raw < 0 { Err((-a.raw) as i32) }
         else if a.raw == 0 { Ok(None) }
@@ -75,7 +90,8 @@ verus! {
     }
 
     pub(super) trait Kernel: Timeline {
-        // An arbitrary finite budget of returning EINTR for this poll.
+        // Before waitability the clock already bounds retries. The one-shot
+        // cleanup probe reports EINTR without retrying at any position.
         spec fn interrupts(&self) -> nat;
 
         fn wait4(&mut self, number: u32, pid: i32, status: &mut Option<i32>,
@@ -89,14 +105,19 @@ verus! {
                     at: final(self).chronology().last()->Wait_0.at,
                 })),
                 sample(old(self).schedule(), final(self).schedule(), final(self).chronology().last()->Wait_0),
-                raw == -(EINTR as i64) ==> final(self).interrupts() < old(self).interrupts();
+                raw == -(EINTR as i64) && needs_interrupt_bound(flags,old(self).schedule())
+                    ==> final(self).interrupts() < old(self).interrupts();
     }
 
     pub(super) open spec fn last_wait(events: Seq<Observation>) -> Attempt {
         events.last()->Wait_0
     }
 
-    pub(super) closed spec fn valid_flags(flags: u32) -> bool { flags == FLAGS || flags == 1 || flags == 0 }
+    pub(super) closed spec fn retrying(flags: u32) -> bool { flags == FLAGS || flags == 0 }
+    pub(super) closed spec fn valid_flags(flags: u32) -> bool { retrying(flags) || flags == 1 }
+    pub(super) closed spec fn needs_interrupt_bound(flags: u32, start: Schedule) -> bool {
+        retrying(flags) && start.waitable_at <= start.now
+    }
 
     spec fn interrupted(log: Seq<Observation>, lo: int, hi: int) -> bool {
         forall|i: int| lo <= i < hi ==> (#[trigger] log[i] matches Observation::Wait(a) && a.raw == -(EINTR as i64))
@@ -143,7 +164,8 @@ fn convert_error(observed: Reply<i32>) -> Reply<Error> {
         sample(old(io).schedule(), final(io).schedule(), last_wait(final(io).chronology())),
         last_wait(final(io).chronology()).owner == old(io).owner(), last_wait(final(io).chronology()).flags == waitopts,
         r == receipt(last_wait(final(io).chronology())),
-        r == Err(EINTR) ==> final(io).interrupts() < old(io).interrupts(),
+        r == Err(EINTR) && needs_interrupt_bound(waitopts,old(io).schedule())
+            ==> final(io).interrupts() < old(io).interrupts(),
 )]
 fn wait4<I: Kernel>(io: &mut I, pid: i32, waitopts: u32) -> Reply<i32> {
     include!(concat!(env!("RUSTIX_WAIT"), "/wait4.rs"))
@@ -156,7 +178,8 @@ fn wait4<I: Kernel>(io: &mut I, pid: i32, waitopts: u32) -> Reply<i32> {
         sample(old(io).schedule(), final(io).schedule(), last_wait(final(io).chronology())),
         last_wait(final(io).chronology()).owner == old(io).owner(), last_wait(final(io).chronology()).flags == waitopts,
         r == receipt(last_wait(final(io).chronology())),
-        r == Err(EINTR) ==> final(io).interrupts() < old(io).interrupts(),
+        r == Err(EINTR) && needs_interrupt_bound(waitopts,old(io).schedule())
+            ==> final(io).interrupts() < old(io).interrupts(),
 )]
 fn waitpid<I: Kernel>(io: &mut I, pid: Option<i32>, waitopts: u32) -> Reply<i32> {
     include!(concat!(env!("RUSTIX_WAIT"), "/waitpid.rs"))
@@ -210,7 +233,7 @@ verus! {
 }
 
 #[verus_spec(r =>
-    requires old(io).owner().1 > 0, pid == Some(old(io).owner().1), valid_flags(flags),
+    requires old(io).owner().1 > 0, pid == Some(old(io).owner().1), retrying(flags),
     ensures final(io).owner() == old(io).owner(), wake::same_configuration(old(io),final(io)),
         complete(old(io).chronology(), final(io).chronology(), old(io).owner(), flags),
         final(io).chronology().last() is Wait,
@@ -224,13 +247,13 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
     proof_decl! { let ghost initial = io.chronology(); let ghost boot = io.schedule(); }
     #[verus_spec(
         invariant initial == old(io).chronology(), boot == old(io).schedule(),
-            io.owner() == old(io).owner(), io.owner().1 > 0, pid == Some(io.owner().1), valid_flags(flags),
+            io.owner() == old(io).owner(), io.owner().1 > 0, pid == Some(io.owner().1), retrying(flags),
             wake::undrained(boot, io.schedule()), wake::prefix(initial, io.chronology()), wake::same_configuration(old(io),io),
             interrupted(io.chronology(), initial.len() as int, io.chronology().len() as int),
             forall|i: int| initial.len() <= i < io.chronology().len()
                 ==> (#[trigger] io.chronology()[i] matches Observation::Wait(a)
                     && a.owner == old(io).owner() && a.flags == flags),
-        decreases io.interrupts(),
+        decreases io.schedule().to_exit(), io.interrupts(),
     )]
     loop {
         proof_decl! { let ghost prior = io.chronology(); let ghost start = io.schedule(); }
@@ -283,7 +306,8 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
                     && child::decoded(word) == Some(Child::Stopped(signal)))
         }),
         child::interpreted(old(io).owner().1,r) matches Ok(Child::Exited(status)) ==>
-            consumed(last_wait(final(io).chronology()),old(io).owner(),FLAGS,status),
+            consumed(last_wait(final(io).chronology()),old(io).owner(),FLAGS,status)
+            && reaped_at(final(io).chronology(),final(io).schedule(),status),
         wait_timing(old(io).schedule(), final(io).schedule(), child::interpreted(old(io).owner().1, r)),
 )]
 pub(super) fn native_wait<I: Kernel>(io: &mut I, child_id: u32) -> Reply<Error> {
@@ -296,8 +320,8 @@ pub(super) fn native_wait<I: Kernel>(io: &mut I, child_id: u32) -> Reply<Error> 
         final(io).chronology() == old(io).chronology().push(Observation::Wait(last_wait(final(io).chronology()))),
         last_wait(final(io).chronology()).owner == old(io).owner(),
         last_wait(final(io).chronology()).flags == 1,
-        r matches Ok(Some(status)) ==> status == old(io).schedule().terminal
-            && final(io).schedule().now >= old(io).schedule().waitable_at
+        r matches Err(error) ==> failed_at(final(io).chronology(),final(io).schedule(),error),
+        r matches Ok(Some(status)) ==> reaped_at(final(io).chronology(),final(io).schedule(),status)
             && consumed(last_wait(final(io).chronology()),old(io).owner(),1,status),
         wake::undrained(old(io).schedule(), final(io).schedule()),
         r == match child::interpreted(old(io).owner().1, as_error(receipt(last_wait(final(io).chronology())))) {
@@ -322,10 +346,9 @@ pub(super) fn cleanup_probe<I: Kernel>(
         last_wait(final(io).chronology()).owner == old(io).owner(),
         last_wait(final(io).chronology()).flags == 0,
         reaping(old(io).chronology(),final(io).chronology(),old(io).owner()),
-        r matches Ok(status) ==> status == old(io).schedule().terminal
-            && final(io).schedule().now >= old(io).schedule().waitable_at
+        r matches Ok(status) ==> reaped_at(final(io).chronology(),final(io).schedule(),status)
             && consumed(last_wait(final(io).chronology()),old(io).owner(),0,status),
-        r matches Err(error) ==> child::interpreted(old(io).owner().1, as_error(receipt(last_wait(final(io).chronology())))) == Err(error),
+        r matches Err(error) ==> failed_at(final(io).chronology(),final(io).schedule(),error),
 )]
 pub(super) fn cleanup_reap<I: Kernel>(
     io: &mut I,

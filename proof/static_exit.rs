@@ -116,13 +116,19 @@ fn exit_syscall<K: Linux>(io: &mut K, arch: Arch, ec: i32) -> (r: Terminated)
         r.wait_word == (ec & 255) << 8,
 { include!(concat!(env!("STATIC_EXIT"), "/group.rs")) }
 
+pub(super) open spec fn uninterrupted(start:nat, log:Seq<Event>) -> bool {
+    forall|i:int| start <= i < log.len() ==> !(#[trigger] log[i] is Interrupted)
+}
+
 pub(super) open spec fn observed(pid:i32, before:Seq<Event>, after:Seq<Event>, arch:Arch, code:u8,
     result:Result<Terminated,(Phase,Stop)>) -> bool
 {
-    match result {
+    &&& uninterrupted(before.len(),after) == (result is Ok)
+    &&& match result {
         Ok(exit) => exit.pid == pid && exit.wait_word as int == code as int * 256
             && after =~= before + completed(cleanup_order().len() as int).push(Event::ExitGroup(arch.exit_group_number(),code as i32)),
-        Err((phase, reason)) => !(phase is AtExit) && after =~= before + stopped(phase,reason),
+        Err((phase, reason)) => !(phase is AtExit) && after.last() == Event::Interrupted(phase,reason)
+            && after =~= before + stopped(phase,reason),
     }
 }
 

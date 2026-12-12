@@ -179,6 +179,7 @@ verus! {
         pub(super) completed: reap::Completed<E>,
         pub(super) stop: Option<UnrestoredStop<E>>,
         pub(super) chronology: Seq<crate::wake::Observation>,
+        pub(super) schedule: crate::wake::Schedule,
         pub(super) blocked: ISet<i32>,
     }
 
@@ -208,11 +209,11 @@ verus! {
             Stage::Initial => report.outcome is SetupFailed,
             Stage::LeaseFailed(_,error) | Stage::Failed(error) =>
                 report.outcome == CommandResult::LaunchFailed(error) && report.restoration is Attempted,
-            Stage::Spawned(admission, mask, Some(Finished { completed, stop, chronology, .. })) => {
+            Stage::Spawned(admission, mask, Some(Finished { completed, stop, chronology, schedule, .. })) => {
                 &&& mask == watched && report.restoration is Attempted
                 &&& admission.pid > 0
                 &&& report.outcome == command_result(completed, stop)
-                &&& supervision::accounted(admission,completed,chronology,stop)
+                &&& supervision::accounted(admission,completed,chronology,schedule,stop)
                 &&& match completed {
                     Ok(status) => admission.pipes() == (false,false) && stop is None
                         && super::child::decoded(status.0) == Some(super::child::Child::Exited(status)),
@@ -460,7 +461,8 @@ proof_trait! {
                 final(self).state() == (State {
                 stage: Stage::Spawned(child.state().admission, old(self).state().stage->Spawned_1,
                     Some(Finished { completed: reap::completed::<Self::Child>(child.state().phase)->Some_0,
-                        stop: r, chronology: child.chronology(), blocked: child.calling_mask() })),
+                        stop: r, chronology: child.chronology(), schedule: child.schedule(),
+                        blocked: child.calling_mask() })),
                 ..old(self).state()
             }),
         }
@@ -558,6 +560,7 @@ verus! {
             let end = match stage { Stage::Spawned(_,_,Some(done)) => done.chronology, _ => ready };
             &&& #[trigger] signals::pair::<S>(calls[i],calls[i+1],before.chronology(),ready)
             &&& crate::wake::prefix(ready,end)
+            &&& stage is Spawned ==> ready.len() < end.len()
             &&& signals::pair::<S>(calls[i+2],calls[i+3],end,after.chronology())
         }}
     }
@@ -569,6 +572,7 @@ verus! {
             signals::extended(before_restore,restored,2),
             signals::contiguous(prior,blocked), signals::contiguous(before_restore,restored),
             !(stage is Initial), crate::wake::prefix(blocked.chronology(),before_restore.chronology()),
+            stage is Spawned ==> blocked.chronology().len() < before_restore.chronology().len(),
             before_restore.chronology() == match stage {
                 Stage::Spawned(_,_,Some(done)) => done.chronology, _ => blocked.chronology() },
             signals::saved_from(blocked,mask,watched,2),

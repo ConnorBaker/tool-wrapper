@@ -443,6 +443,8 @@ verus! {
         pub(crate) proof fn preserved(self,initial:I,loader:Loader,envp:usize,above:bool)
             requires self.from(initial,loader,envp,above),
             ensures self.kernel.observed()==initial.observed(),
+                self.tid_reply is None ==> initial.effects().len() < self.kernel.effects().len() &&
+                    (self.kernel.effects().last() matches ThreadEffect::SetFs(_,raw) && raw < 0),
         {}
 
 

@@ -99,26 +99,6 @@ pub(super) fn apply<
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == match result {
-        Ok(Some(args)) => Ok(ControlFlow::Continue(Some((args, files)))),
-        Ok(None) => Ok(ControlFlow::Continue(None)),
-        Err(Failure::Stopped) => Ok(ControlFlow::Break(())),
-        Err(Failure::Io(e)) => Err(e),
-    },
-))]
-pub(super) fn finish<T, K, E>(
-    result: Result<Option<T>, Failure<E>>,
-    files: K,
-) -> SessionResult<T, K, E> {
-    match result {
-        Ok(Some(args)) => Ok(ControlFlow::Continue(Some((args, files)))),
-        Ok(None) => Ok(ControlFlow::Continue(None)),
-        Err(Failure::Stopped) => Ok(ControlFlow::Break(())),
-        Err(Failure::Io(e)) => Err(e),
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures match result {
         Ok(ControlFlow::Break(())) => r == Ok(ControlFlow::Break(())),
         Ok(ControlFlow::Continue(_)) => r == Ok(ControlFlow::Continue(())),
@@ -427,14 +407,22 @@ verus! {
 
 proof_trait! {
     trait Session<F, E>: Traversal<F, Error = Failure<E>> {
-        spec { spec fn certified(&self) -> bool; }
+        spec {
+            spec fn certified(&self) -> bool;
+            type End;
+            spec fn finished(&self, keep:bool, end:Self::End) -> bool;
+        }
+
+        fn discard(self, #[cfg(verus_keep_ghost)] end:&mut Ghost<Self::End>) -> (r: ()) {
+            ensures self.certified(), self.finished(false,final(end)@),
+        }
 
         fn into_argv(frame: F) -> (args: Vec<Vec<u8>>) {
             ensures crate::quoting::word_bytes(args@) == Self::argv(&frame),
         }
 
-        fn into_files(self) -> (files: Owners<Arc<Self::File>>) {
-            ensures files.0@ == self.progress().owners, self.certified(),
+        fn into_files(self, #[cfg(verus_keep_ghost)] end:&mut Ghost<Self::End>) -> (files: Owners<Arc<Self::File>>) {
+            ensures files.0@ == self.progress().owners, self.certified(), self.finished(true,final(end)@),
         }
     }
 }
@@ -466,6 +454,12 @@ verus! {
             None => output == Ok(ControlFlow::Continue(None)),
         }
     }
+
+    pub(super) open spec fn concluded<I:Session<F,E>,F,E>(root:&F,depth:nat,before:I,
+        actual:(I,I::End), output:ReplayResult<I::File,E>) -> bool {
+        returned(root,depth,before,actual.0,output)
+            && actual.0.finished(output matches Ok(ControlFlow::Continue(Some(_))),actual.1)
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(output =>
@@ -475,23 +469,39 @@ verus! {
         obs::fresh(io.progress().history,obs::group_suffix(I::address(&frame),0)),
         I::gnu() ==> obs::source(io.progress().history,io.progress().root_words,I::address(&frame)) == Some(I::argv(&frame)),
         I::gnu() ==> I::source_path(&frame) == obs::origin(io.progress().history,I::address(&frame)),
-    ensures exists|after:I| #[trigger] returned(&frame,depth as nat,io,after,output),
+    ensures concluded(&frame,depth as nat,io,final(actual)@,output),
 ))]
 pub(super) fn session<F, E, I: Session<F, E>>(
     mut io: I,
     mut frame: F,
     depth: u8,
+    #[cfg(verus_keep_ghost)] actual: &mut Ghost<(I, I::End)>,
 ) -> ReplayResult<I::File, E> {
     proof_decl! { let ghost initial = io; let ghost root = frame; }
     let traversed = walk(&mut io, &mut frame, depth);
     proof_decl! { let ghost after = io; }
-    let words = match traversed {
-        Ok(true) => Ok(Some(I::into_argv(frame))),
-        Ok(false) => Ok(None),
-        Err(error) => Err(error),
+    #[cfg(verus_keep_ghost)]
+    let mut end = verus_exec_expr!(Ghost(actual@.1));
+    let output = match traversed {
+        Ok(true) => {
+            let args = I::into_argv(frame);
+            let files = io.into_files(
+                #[cfg(verus_keep_ghost)]
+                &mut end,
+            );
+            let output = Ok(ControlFlow::Continue(Some((args, files))));
+            proof! { *actual = Ghost((after,end@)); assert(concluded(&root,depth as nat,initial,actual@,output)); }
+            return output;
+        }
+        Ok(false) => Ok(ControlFlow::Continue(None)),
+        Err(Failure::Stopped) => Ok(ControlFlow::Break(())),
+        Err(Failure::Io(error)) => Err(error),
     };
-    let output = finish(words, io.into_files());
-    proof! { assert(returned(&root,depth as nat,initial,after,output)); }
+    io.discard(
+        #[cfg(verus_keep_ghost)]
+        &mut end,
+    );
+    proof! { *actual = Ghost((after,end@)); assert(concluded(&root,depth as nat,initial,actual@,output)); }
     output
 }
 

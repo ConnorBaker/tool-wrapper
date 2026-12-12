@@ -63,7 +63,7 @@ impl<K: Kernel> LinuxChild<K> {
         ensures r.0.peers() == self.state().admission.peers, r.0.closed_input(),
             (r.0.identity(),r.0.pid()) == (self.state().admission.handle,self.state().admission.pid),
             r.1.owner() == (r.0.identity(),r.0.pid()), r.1.chronology() == self.chronology(),
-            r.1.blocked().members() == self.calling_mask(),
+            r.1.blocked().members() == self.calling_mask(), r.1.schedule() == self.schedule(),
             r.1.disposition(17) == self.state().admission.sigchld,
             observed_stop(r.0.unrestored_stop) == self.state().unrestored_stop,
     {
@@ -322,8 +322,10 @@ pub(super) fn account<K: Kernel>(child: &mut LinuxChild<K>, shared: bool) -> (r:
     requires old(child).consistent(), supervision::ready(old(child).state()), (old(child).state().admission.group is Shared) == shared,
     ensures final(child).consistent(), reap::completed::<LinuxChild<K>>(final(child).state().phase) == Some(r),
         final(child).state().admission == old(child).state().admission,
-        supervision::accounted(final(child).state().admission,r,final(child).chronology(),final(child).state().unrestored_stop),
+        supervision::accounted(final(child).state().admission,r,final(child).chronology(),
+            final(child).schedule(),final(child).state().unrestored_stop),
         wake::prefix(old(child).chronology(), final(child).chronology()),
+        old(child).chronology().len() < final(child).chronology().len(),
         r matches Err((_,ChildCleanup::Reaped(status))) ==> status == old(child).schedule().terminal,
         r matches Ok(status) ==> status == old(child).schedule().terminal
             && old(child).state().admission.pipes() == (false,false)
@@ -341,8 +343,8 @@ pub(super) fn account_spawned<K: Kernel>(
     requires child.closed_input(), child.pid() > 0, (child.identity(),child.pid()) == native.owner(), wake::guarded(&native),
         child.watched.members() == delivery::watched(), child.unrestored_stop is None,
     ensures r.0.consistent(), reap::completed::<LinuxChild<K>>(r.0.state().phase) == Some(r.1),
-        supervision::accounted(r.0.state().admission,r.1,r.0.chronology(),r.0.state().unrestored_stop),
-        wake::prefix(native.chronology(),r.0.chronology()),
+        supervision::accounted(r.0.state().admission,r.1,r.0.chronology(),r.0.schedule(),r.0.state().unrestored_stop),
+        wake::prefix(native.chronology(),r.0.chronology()), native.chronology().len() < r.0.chronology().len(),
         r.0.state().admission ==
             (Admission { handle: child.identity(), pid: child.pid(), group, peers: child.peers(), sigchld: native.disposition(17) }),
         r.1 matches Ok(status) ==> status == native.schedule().terminal && child.pipes() == (false,false),

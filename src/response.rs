@@ -439,6 +439,10 @@ where
         frame.args.into_owned()
     }
 
+    fn discard(self) {
+        drop(self.into_files());
+    }
+
     fn into_files(self) -> InputFiles {
         self.files
     }

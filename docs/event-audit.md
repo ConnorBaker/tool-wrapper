@@ -34,6 +34,22 @@ Using a disconnected reader, losing its final state or relaxing the fresh
 slot or release requirement fails verification. This covers the walk up to
 the point where the caller keeps or drops its owners.
 
+**The caller must keep the observed end of cleanup.** An existential
+statement about possible counts could always invent a sibling for every
+file. The [session](../src/response/replay.rs) now binds its postcondition
+to the actual pre-disposal walk, the table after the editor destructor,
+the decrement results and the final table. Substituting an empty batch,
+discarding the counts or moving the observation past the releases fails
+the [adapter proof](../proof/response_walker.rs). Dropping the wrong
+occurrence or closing twice fails [ordered release](../proof/command_drop.rs).
+
+**Waitability is checked at the consuming sample.** Moving waitability
+past a positive sample but before return, or moving a failed cleanup sample
+to the return position, used to pass. Both now fail. So do reporting
+a stale wait, resetting the schedule at release and attributing a failed
+suspension to the wrong request. [Wait](../proof/native_wait.rs) ·
+[Supervision](../src/process/supervision.rs) · [Release](../proof/native_parent.rs)
+
 **Observation time matters.** Caching stderr before the user callback
 once passed. The [returning library proof](../proof/library_entry.rs)
 rejects that change and a second acquisition. The callback can close
@@ -243,6 +259,14 @@ own lookup is outside the shim trace.
 
 ## Files and byte processing
 
+**The stream uses the opened file.** Removing the separate descriptor
+promises on the input and stream adapters exposed six proof failures.
+The [stream](../proof/response_input.rs) now projects the fd from the
+[opened owner](../proof/response_open.rs). Sending a neighboring fd to
+the descriptor check, seek, either read branch or close fails.
+A caller can recover the exact bytes and the EOF probe below the cap,
+or the terminal error, for that opening.
+
 **An equal name can be the wrong borrow.** With a GNU name table
 `abc/\nabc/\n`, substituting offset zero for five once passed the
 value proof. A callback can compare the address with the table range.
@@ -417,6 +441,7 @@ Kani complements those proofs where an actual dependency, destructor or ABI call
 - **Returning launch diagnostics.** Replacing the pinned CLI prefix fails the writer precondition. Claiming a suppressed fragment without a failed descriptor write fails the shared history proof. Returning success immediately after a real EBADF passes that witness check but fails reconstruction of the remaining text. [Report](../proof/report_cli.rs) · [Write evidence](../proof/native_diagnostic.rs)
 - **Entry adapter projection.** Inserting an extra argument before the expected argument and an extra stderr write before the startup diagnostic both survived the original line searches. The [command adapter](../nix/process-runtime.nix) and [startup reporter](../nix/native-diagnostic.nix) now reject those edited bodies.
 - **Packaged startup and exec diagnostics.** Native tracing observed the original startup or exec errno, fd 2, the acknowledged prefix after injected `EIO`, a complete retry after `EINTR`, and a missing fragment after transient `EBADF`. A disconnected stderr returned `EPIPE` while the process retained exit 127. A native pipe check also observed that Linux can acknowledge a partial write when readers disappear and retain a blocked SIGPIPE even with the ignored disposition. The Verus refinement retains the pinned stderr write and formatting selections and checks the current descriptor identity, actual guard and returned status. Accepting a failed guard, returning 126 on exec failure or routing to descriptor 1 each failed its corresponding postcondition. [Diagnostic proof](../proof/native_diagnostic.rs) · [Diagnostic exit proof](../proof/diagnostic_exit.rs) · [Source connection](../nix/native-diagnostic.nix)
+- **Packaged request and reply.** [Caller proof](../proof/exec_runtime.rs) distinguishes the argument array from the environment even when exec fails. Predicting byte 1 for a returned exec error or skipping shutdown on that branch fails verification. Dropping the failed stack, SIGPIPE or lookup checks admits observations that cannot guarantee an exec request. Ignoring an interrupted cleanup fails the [exit proof](../proof/static_exit.rs).
 - **Packaged normal exit.** The linked release uses the returned Rust byte as the musl exit argument and sends it to the Linux group syscall after cleanup. The static fixture traces `exit_group(1)` for a failed executable lookup and `exit_group(127)` for a failed vendor exec. A fatal startup poll instead causes an observed SIGABRT before either exec or normal exit. [Proof](../proof/static_exit.rs) · [Linked operands](../nix/tests/linked-startup.rs) · [Static fixture](../nix/tests/startup_hooks.py)
 
 - **Pre-exec signal restoration failures.** A filter installed in the child faults `SIGCHLD` and mask restoration independently. The trace catches skipping the mask after a disposition error and returning the mask errno when both fail. Both changes passed the earlier three-case child hook trace. The actual spawn channel preserves the first failing errno, and the parent separately restores its own state. [Child signal driver](../src/process/launch.rs) · [Restoration fault trace](../nix/tests/process_lifecycle.py)

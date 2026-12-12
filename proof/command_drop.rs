@@ -35,12 +35,12 @@ pub(super) enum Stop {
 
 pub(super) type Receipt = (DescriptorTable, Effect, DescriptorTable);
 
-pub(super) open spec fn final_occurrence(owners:Seq<Arc<Lease>>, priors:Seq<usize>, slot:u32) -> bool {
+pub(super) open spec fn final_occurrence<F:OpenFile>(owners:Seq<Arc<F>>, priors:Seq<usize>, slot:u32) -> bool {
     exists|index:int| 0 <= index < owners.len()
         && (#[trigger] owners[index]).slot() == slot && priors[index] == 1
 }
 
-pub(super) open spec fn retired(owners:Seq<Arc<Lease>>, priors:Seq<usize>,
+pub(super) open spec fn retired<F:OpenFile>(owners:Seq<Arc<F>>, priors:Seq<usize>,
     before:DescriptorTable, after:DescriptorTable) -> bool {
     &&& priors.len() == owners.len()
     &&& forall|i:int| 0 <= i < priors.len() ==> #[trigger] priors[i] > 0
@@ -109,7 +109,7 @@ pub(super) open spec fn accounted(hooks:Seq<CommandHook>,trace:Seq<Receipt>,slot
     }
 }
 
-proof fn last_in_slice(batch:Seq<Arc<Lease>>,priors:Seq<usize>,slot:u32,shared:bool,later:nat,k:int)
+proof fn last_in_slice<F:OpenFile>(batch:Seq<Arc<F>>,priors:Seq<usize>,slot:u32,shared:bool,later:nat,k:int)
     requires 0 <= k <= batch.len(), priors.len()==batch.len(),
         forall|j:int| 0<=j<batch.len() && (#[trigger] batch[j]).slot()==slot
             ==> observed_count(strong(batch.skip(j),slot)+later,priors[j],shared),
@@ -139,6 +139,21 @@ proof fn last_in_slice(batch:Seq<Arc<Lease>>,priors:Seq<usize>,slot:u32,shared:b
     }
 }
 
+// With no later batch, precisely the slots whose last occurrence
+// lacks a sibling disappear. Other bindings keep their flags as well.
+pub(super) proof fn batch_lifetime<F:OpenFile>(batch:Seq<Arc<F>>,priors:Seq<usize>,
+    before:DescriptorTable,after:DescriptorTable,slot:u32,shared:bool)
+    requires retired(batch,priors,before,after),
+        forall|j:int| 0<=j<batch.len() && (#[trigger] batch[j]).slot()==slot
+            ==> observed_count(strong(batch.skip(j),slot),priors[j],shared),
+    ensures if shared || strong(batch,slot)==0 { after.contains_key(slot)==before.contains_key(slot) && (before.contains_key(slot) ==> after[slot]==before[slot]) }
+        else { !after.contains_key(slot) },
+{
+    last_in_slice(batch,priors,slot,shared,0,0);
+    assert(batch.skip(0) =~= batch);
+    assert(final_occurrence(batch,priors,slot) <==> !shared && strong(batch,slot)>0);
+}
+
 pub(super) open spec fn binding(table:DescriptorTable,slot:u32) -> Option<int> {
     if table.contains_key(slot) { Some(table[slot].description) } else { None }
 }
@@ -158,6 +173,7 @@ pub(super) open spec fn before_copy(trace:Seq<Receipt>,i:int,slot:u32,source:Opt
     &&& caller_preserves(trace,slot) ==> forall|j:int| 0<=j<=i ==> binding((#[trigger] trace[j]).0,slot)==source
 }
 
+#[verifier::spinoff_prover]
 pub(super) proof fn prior_drops(original:&Command,before:DescriptorTable,hooks:Seq<CommandHook>,
     trace:Seq<Receipt>,start:DescriptorTable,end:DescriptorTable,slot:u32,i:int)
     requires inheritance::captured_bindings(original.captures(),before), !before.contains_key(slot),
@@ -315,7 +331,34 @@ pub(super) open spec fn respected<K:Runtime>(trace:Seq<Receipt>) -> bool {
     forall|slot:u32| #[trigger] K::borrowed(slot) ==> caller_preserves(trace,slot)
 }
 
-pub(super) trait Runtime: SetFd<Lease,FlagFrame=Seq<u32>> + crate::native_stdio_guard::Bounds {
+pub(super) trait ArcDrop: SetFd<Lease,FlagFrame=Seq<u32>> + crate::native_stdio_guard::Bounds {
+    // The actual atomic decrement's prior in the modification order.
+    fn fetch_release<F:OpenFile>(&mut self, owner:&Arc<F>, amount:usize) -> (prior:usize)
+        requires amount == 1,
+        ensures prior > 0, final(self).table() == old(self).table(),
+            final(self).pid() == old(self).pid(),
+            final(self).flag_frame() == old(self).flag_frame(),
+            native_commit::unchanged_history(old(self),final(self)),
+        no_unwind;
+
+    fn acquire_last<F:OpenFile>(&mut self, owner:&Arc<F>, prior:usize)
+        requires prior == 1,
+        ensures final(self).table() == old(self).table(),
+            final(self).pid() == old(self).pid(),
+            final(self).flag_frame() == old(self).flag_frame(),
+            native_commit::unchanged_history(old(self),final(self)),
+        no_unwind;
+
+    // Linux supplies the actual close reply when the File is dropped.
+    fn drop_file<F:OpenFile>(&mut self, owner:&F)
+        ensures close_attempt(old(self),final(self),owner.slot()),
+            final(self).table() == old(self).table().remove(owner.slot()),
+            final(self).pid() == old(self).pid(),
+            final(self).flag_frame() == old(self).flag_frame(),
+        no_unwind;
+}
+
+pub(super) trait Runtime: ArcDrop {
     // Other owners live throughout this invocation. Only a caller-supplied
     // destructor needs an external non-interference contract.
     spec fn borrowed(slot:u32) -> bool;
@@ -343,31 +386,6 @@ pub(super) trait Runtime: SetFd<Lease,FlagFrame=Seq<u32>> + crate::native_stdio_
             current@.2 == self.table(),
         ensures false;
 
-    // The actual atomic decrement's prior in the modification order.
-    fn fetch_release(&mut self, owner:&Arc<Lease>, amount:usize) -> (prior:usize)
-        requires amount == 1,
-        ensures prior > 0, final(self).table() == old(self).table(),
-            final(self).pid() == old(self).pid(),
-            final(self).flag_frame() == old(self).flag_frame(),
-            native_commit::unchanged_history(old(self),final(self)),
-        no_unwind;
-
-    fn acquire_last(&mut self, owner:&Arc<Lease>, prior:usize)
-        requires prior == 1,
-        ensures final(self).table() == old(self).table(),
-            final(self).pid() == old(self).pid(),
-            final(self).flag_frame() == old(self).flag_frame(),
-            native_commit::unchanged_history(old(self),final(self)),
-        no_unwind;
-
-    // Linux supplies the actual close reply when the File is dropped.
-    fn drop_file(&mut self, owner:&Lease)
-        ensures close_attempt(old(self),final(self),owner.slot()),
-            final(self).table() == old(self).table().remove(owner.slot()),
-            final(self).pid() == old(self).pid(),
-            final(self).flag_frame() == old(self).flag_frame(),
-        no_unwind;
-
     fn drop_stdio(&mut self,file:FileDesc)
         ensures close_attempt(old(self),final(self),file.owned_slot()),
             final(self).table() == old(self).table().remove(file.owned_slot()),
@@ -376,7 +394,7 @@ pub(super) trait Runtime: SetFd<Lease,FlagFrame=Seq<u32>> + crate::native_stdio_
         no_unwind;
 }
 
-fn release_one<K:Runtime>(io:&mut K,owner:&Arc<Lease>) -> (prior:usize)
+fn release_one<K:ArcDrop,F:OpenFile>(io:&mut K,owner:&Arc<F>) -> (prior:usize)
     ensures prior > 0,
         if prior == 1 {
             &&& close_attempt(old(io),final(io),owner.slot())
@@ -393,7 +411,7 @@ fn release_one<K:Runtime>(io:&mut K,owner:&Arc<Lease>) -> (prior:usize)
     include!(concat!(env!("NATIVE_ARC"), "/drop-occurrence.rs"))
 }
 
-proof fn summarize(owners:Seq<Arc<Lease>>,log:Seq<usize>,owner:Arc<Lease>,prior:usize,
+proof fn summarize<F:OpenFile>(owners:Seq<Arc<F>>,log:Seq<usize>,owner:Arc<F>,prior:usize,
     before:DescriptorTable,mid:DescriptorTable,after:DescriptorTable)
     requires retired(owners,log,before,mid), prior > 0,
         after == if prior == 1 { mid.remove(owner.slot()) } else { mid },
@@ -420,9 +438,46 @@ proof fn summarize(owners:Seq<Arc<Lease>>,log:Seq<usize>,owner:Arc<Lease>,prior:
     }
 }
 
-fn release_arcs<K:Runtime>(io:&mut K, owners:&[Arc<Lease>]) -> (r:Ghost<Seq<usize>>)
+// In drop order, only the last strong occurrences have Linux effects.
+pub(super) open spec fn last_slots<F:OpenFile>(owners:Seq<Arc<F>>,priors:Seq<usize>) -> Seq<u32>
+    decreases owners.len(),
+{
+    if owners.len() == 0 || priors.len() != owners.len() { Seq::empty() }
+    else {
+        let slots = last_slots(owners.drop_last(),priors.drop_last());
+        if priors.last() == 1 { slots.push(owners.last().slot()) } else { slots }
+    }
+}
+
+pub(super) open spec fn closes<K:Observations>(before:&K,after:&K,slots:Seq<u32>) -> bool {
+    &&& retains(before,after)
+    &&& after.history().len() == before.history().len()+slots.len()
+    &&& forall|i:int| 0 <= i < slots.len() ==>
+        attempted(after,before.history().len(),(slots.len()-i-1) as nat,#[trigger] slots[i])
+}
+
+proof fn append_close<K:Observations>(start:&K,before:&K,after:&K,slots:Seq<u32>,fd:u32,last:bool)
+    requires closes(start,before,slots), retains(before,after),
+        if last { close_attempt(before,after,fd) } else { native_commit::unchanged_history(before,after) },
+    ensures closes(start,after,if last { slots.push(fd) } else { slots }),
+{
+    retain(start,before,after);
+    let out = if last { slots.push(fd) } else { slots };
+    assert forall|i:int| 0 <= i < out.len() implies
+        attempted(after,start.history().len(),(out.len()-i-1) as nat,#[trigger] out[i]) by {
+        if i < slots.len() {
+            let j = start.history().len()+i;
+            assert(out[i] == slots[i]);
+            assert(after.history()[j] == before.history()[j]);
+            assert(after.slots_at(j) == before.slots_at(j));
+            assert(after.slots_at(j+1) == before.slots_at(j+1));
+        }
+    }
+}
+
+pub(super) fn release_arcs<K:ArcDrop,F:OpenFile>(io:&mut K, owners:&[Arc<F>]) -> (r:Ghost<Seq<usize>>)
     ensures retired(owners@,r@,old(io).table(),final(io).table()),
-        retains(old(io),final(io)),
+        closes(old(io),final(io),last_slots(owners@,r@)),
         final(io).pid() == old(io).pid(),
         final(io).flag_frame() == old(io).flag_frame(),
     no_unwind
@@ -432,7 +487,7 @@ fn release_arcs<K:Runtime>(io:&mut K, owners:&[Arc<Lease>]) -> (r:Ghost<Seq<usiz
     let mut i = 0;
     while i < owners.len()
         invariant i <= owners.len(), retired(owners@.take(i as int),status,initial,io.table()),
-            retains(old(io),io),
+            closes(old(io),io,last_slots(owners@.take(i as int),status)),
             io.pid() == old(io).pid(),
             io.flag_frame() == old(io).flag_frame(),
         decreases owners.len() - i,
@@ -441,7 +496,14 @@ fn release_arcs<K:Runtime>(io:&mut K, owners:&[Arc<Lease>]) -> (r:Ghost<Seq<usiz
         let ghost prefix = *io;
         let prior = release_one(io,&owners[i]);
         proof {
-            retain(old(io),&prefix,io);
+            append_close(old(io),&prefix,io,last_slots(owners@.take(i as int),status),owners@[i as int].slot(),prior == 1);
+            let batch = owners@.take(i as int);
+            let next = batch.push(owners@[i as int]);
+            assert(next.drop_last() =~= batch);
+            assert(status.push(prior).drop_last() =~= status);
+            assert(last_slots(next,status.push(prior)) == if prior == 1 {
+                last_slots(batch,status).push(owners@[i as int].slot())
+            } else { last_slots(batch,status) }) by { reveal_with_fuel(last_slots,2); }
             summarize(owners@.take(i as int),status,owners@[i as int],prior,initial,before,io.table());
             assert(owners@.take(i as int).push(owners@[i as int]) =~= owners@.take(i as int + 1));
             status = status.push(prior);

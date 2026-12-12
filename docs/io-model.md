@@ -173,7 +173,11 @@ retained owners, errors and syscall ordering have their own laws.
 Each reached GNU read has exactly one [regular input history](../proof/response_open.rs)
 in read order. The next occurrence starts with its own path observation
 on the session's current descriptor table. Each successful open takes a
-free slot. Every binding and flag present at entry survives every
+free slot. The file returned by open supplies the descriptor for the
+mode check, both seeks, each read and the final close. The stream
+history counts only the suffix for this opening. A failed descriptor
+check reaches no seek or read. A failed seek, reservation or read
+keeps its cause through close. Every binding and flag present at entry survives every
 descriptor observation. The read releases its temporary slot on return,
 including on error.
 The history includes the original failure even when the opened descriptor
@@ -2094,10 +2098,16 @@ supplies the matching PID and exact status word. Each negative return
 supplies its original errno. Only `EINTR` retries, and every attempt keeps
 the same PID and flags. Under exclusive reaping, a successful kernel wait
 sample at or after the child's waitability point reports its exact terminal
-word. A nonterminal sample precedes that point. This gives the verified loop
-its timing premise through any finite interrupt sequence. Linux supplies
-the wait sample and status initialization. Scheduling supplies eventual
-return and the position advance.
+word. A nonterminal sample precedes that point. In both supervision and
+cleanup, a consuming sample belongs to this run, at or after waitability
+and strictly before control returns to the caller. Linux supplies the
+sample and status initialization. Every returning wait attempt advances
+the schedule, including an interruption. Until waitability that advance
+alone bounds retries. From waitability each run of retried interruptions
+must be finite. The one-shot cleanup probe reports its
+first interruption and requires no retry assumption. A failed probe or
+final wait carries the errno from the returning attempt. Neither failure
+requires that the child was already waitable.
 [Wait refinement](../proof/native_wait.rs) · [Pinned source](../nix/native-wait.nix) ·
 [Linux wait](https://man7.org/linux/man-pages/man2/waitpid.2.html) ·
 [Linux waitable child selection](https://codebrowser.dev/linux/linux/kernel/exit.c.html#1447)
@@ -2355,9 +2365,10 @@ and an unrecognized status take no signal path.
 The environmental premises are exclusive reaping and `SIGCHLD` consumption,
 an eventually waitable child and notification, the supervision signal mask
 and disposition, and scheduling for enabled work. The wrapper must also
-resume after any job-control stop and each native wait retry sequence must
-return. Cleanup after a fatal error and restoration at the caller boundary
-have their own returning-effect contracts.
+resume after any job-control stop. Each native wait attempt must return
+and retries require the finite interruption premises above. Cleanup after
+a fatal error and restoration at the caller boundary have their own
+returning-effect contracts.
 
 The session owns the spawned handle. Wait and cleanup get their PID from
 that handle. Forwarding gets the same PID and the target kind selected at

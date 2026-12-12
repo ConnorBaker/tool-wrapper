@@ -6,6 +6,7 @@ runCommand "rust-unix-exact-read" { } ''
   038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  os/unix/fs.rs
   4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  sys/io/error/unix.rs
   9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
+  baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  os/fd/owned.rs
   61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
   ec6ce2e6327e05c7d9f202ad5a333cabec2d7b3afc37611ecdb988869d0955a0  ../../core/src/io/seek.rs
   32d505184d6d5bb1475d327c10dbda2d810c0aba626c3edf9110d2783a290206  ../../core/src/io/borrowed_buf.rs
@@ -112,6 +113,11 @@ runCommand "rust-unix-exact-read" { } ''
   sed -n '487p' ../../core/src/io/error.rs | grep -Fq 'ErrorData::Os(code) => is_interrupted(code)'
 
   # The two stack/borrowed paths follow File, &File, Unix File, then FileDesc.
+  # Seek starts at Unix File and Read at FileDesc. Both forward to
+  # the same OwnedFd that is moved into std::fs::File and later dropped.
+  sed -n '1755p' sys/fs/unix.rs | grep -Fxq '        self.0.as_raw_fd()'
+  sed -n '706p' sys/fd/unix.rs | grep -Fxq '        self.0.as_raw_fd()'
+  sed -n '166s/self.fd.as_inner()/self.owner.descriptor/p' os/fd/owned.rs > "$out/response_fd.rs"
   sed -n '1490p' fs.rs | grep -Fxq '        (&*self).read(buf)'
   sed -n '1496p' fs.rs | grep -Fxq '        (&*self).read_buf(cursor)'
   sed -n '1330p' fs.rs | grep -Fxq '        self.inner.read(buf)'

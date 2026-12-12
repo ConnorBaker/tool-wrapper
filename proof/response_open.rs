@@ -3,7 +3,7 @@
 use super::{File, Kernel};
 use crate::file_identity::{Entry, Version};
 use crate::native_commit::{
-    Abi, File as NativeFile, Reply, carrying_close, current_slots, finished, open_call,
+    Abi, Call, Observations, Reply, carrying_close, current_slots, finished, open_call,
     open_nonblocking, opening, restored_slots, retain, retains, unchanged_slots,
 };
 use crate::native_direct_output::{
@@ -27,16 +27,12 @@ pub(crate) trait Namespace: PathIo {
     spec fn too_large() -> <Self::Handle as Kernel>::Error;
     spec fn mismatch() -> <Self::Handle as Kernel>::Error;
 
-    // Bind the seek/read context to the owner constructed by pinned std.
-    fn input(file: NativeFile) -> (handle: Self::Handle)
-        ensures handle.scope().fd == file.descriptor;
+    // An unconstrained source of returning stream calls, without ownership.
+    fn stream(&self) -> Self::Handle;
 
     spec fn os_error(errno: i32) -> <Self::Handle as Kernel>::Error;
     fn from_raw_os_error(errno: i32) -> (e: <Self::Handle as Kernel>::Error)
         ensures e == Self::os_error(errno), Self::Handle::raw_errno(e) == Some(errno);
-
-    fn owner(handle: Self::Handle) -> (file: NativeFile)
-        ensures file.descriptor == handle.scope().fd;
 
     fn rejected_error(path: &[u8]) -> (e: <Self::Handle as Kernel>::Error) ensures e == Self::rejected(path@);
     fn large_error() -> (e: <Self::Handle as Kernel>::Error) ensures e == Self::too_large();
@@ -59,6 +55,10 @@ fn io_result<N:Namespace,T>(raw:Result<T,i32>) -> (r:Result<T,Os<N>>)
 
 type Event<N> = FileEvent<Version,Os<N>>;
 
+pub(crate) open spec fn input_call(abi:Abi,path:Seq<u8>)->Call {
+    open_call(abi,path,0o2004400,0)
+}
+
 spec fn observed_path<N:Namespace>(before:&N,after:&N,abi:Abi,path:Seq<u8>,result:Result<bool,Os<N>>)->bool {
     let receipt=after.history().skip(before.history().len() as int);
     exists|raw:Result<Entry,i32>| #[trigger] followed_entry(abi,path,receipt,raw) &&
@@ -75,7 +75,7 @@ spec fn checked<N:Namespace>(before:&N,after:&N,abi:Abi,event:Event<N>) -> bool 
         FileEvent::Path(path,result) => unchanged_slots(before,after) && start.is_prefix_of(seen) &&
             observed_path(before,after,abi,path,result),
         FileEvent::Open(path,result) => {
-            let call=open_call(abi,path,0o2004400,0);
+            let call=input_call(abi,path);
             &&& !path.contains(0u8) && finished(call,start,seen,reply) && opening(before,after,call,reply)
             &&& match reply {
                 Reply::Opened(fd) => result==Ok(fd as int),
@@ -132,6 +132,28 @@ impl<N: Namespace> RegularInput<N> {
         self.retired = Ghost(None);
     }
 
+    pub(crate) closed spec fn retired(&self) -> Option<File<N::Handle>> { self.retired@ }
+
+    // The descriptor is live from the successful open through fstat and
+    // every seek/read. Closing consumes this same owner on either outcome.
+    pub(crate) open spec fn stream_bound(&self) -> bool {
+        let end=self.actor();
+        let n=end.history().len();
+        if self.events().len()>1 && self.events()[1] matches FileEvent::Open(_,Ok(_)) {
+            let fd=self.events()[1]->Open_1->Ok_0;
+            let slot=fd as u32;
+            &&& self.events().len()==4 && 0<=fd<=i32::MAX
+            &&& n>=self.origin().1.history().len()+3
+            &&& end.history()[n-3]==(input_call(self.origin().0,self.events()[1]->Open_0),Reply::Opened(fd as i32))
+            &&& end.history()[n-2].0==stat_fd(self.origin().0,fd as i32)
+            &&& end.history()[n-1].0==close_call(self.origin().0,fd as i32)
+            &&& end.slots_at(n-2).contains_key(slot) && end.slots_at(n-2)==end.slots_at(n-1)
+            &&& !current_slots(&end).contains_key(slot)
+            &&& self.retired() matches Some(file) && file.on_owner(fd) &&
+                self.events()[3]==FileEvent::Closed(fd,file.state())
+        } else { self.events().len()<=2 && self.retired() is None }
+    }
+
     // A full regular read releases its temporary slot, even on failure.
     // Every preexisting binding survives every intermediate Linux cut.
     pub(crate) open spec fn restored(&self) -> bool {
@@ -144,7 +166,7 @@ impl<N: Namespace> RegularInput<N> {
 
     pub(crate) proof fn finish(&self,path:Seq<u8>,before:usize,after:usize,result:Result<Seq<u8>,Os<N>>)
         requires self.recorded(), read_budget::read_result::<Self>(self.events(),path,before,after,result),
-        ensures self.restored(),
+        ensures self.restored(), self.stream_bound(),
     {
         let log = self.log@;
         let first = self.origin().1;
@@ -156,6 +178,10 @@ impl<N: Namespace> RegularInput<N> {
             let acquired = predecessor(&first,&prior,abi,log.drop_last());
             let inspected = predecessor(&first,&acquired,abi,log.drop_last().drop_last());
             predecessor(&first,&inspected,abi,log.drop_last().drop_last().drop_last());
+            assert(last.history()[last.history().len()-3]==acquired.history().last());
+            assert(last.slots_at(last.history().len()-2)==current_slots(&acquired));
+            assert(last.slots_at(last.history().len()-1)==current_slots(&prior));
+            self.retired@->Some_0.bind();
             assert(current_slots(&last) =~= slots);
             assert(slots.submap_of(current_slots(&acquired)));
         } else if log.len() == 2 {
@@ -169,8 +195,11 @@ impl<N: Namespace> RegularInput<N> {
     }
 
     spec fn closure(&self,event:Event<N>)->bool {
-        event matches FileEvent::Closed(fd,state) ==> self.retired@ matches Some(file) &&
-            file.witnessed() && file.handle()==fd && file.state()==state
+        match event {
+            FileEvent::Closed(fd,state) => self.retired@ matches Some(file) &&
+                file.witnessed() && file.handle()==fd && file.state()==state,
+            _ => self.retired@ is None,
+        }
     }
 
     fn append(&mut self,Ghost(before):Ghost<Self>,Ghost(event):Ghost<Event<N>>)
@@ -210,6 +239,7 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
     closed spec fn mismatch_error() -> Self::Error { N::mismatch() }
 
     fn path_regular(&mut self, path: &[u8]) -> Result<bool, Self::Error> {
+        self.retired=Ghost(None);
         let raw=entry_follow(&mut self.native,self.abi,path);
         assert(followed_entry(self.abi,path@,self.native.history().skip(old(self).native.history().len() as int),raw));
         let ghost result=match raw {Ok(info)=>Ok(info.regular),Err(e)=>Err(N::os_error(e))};
@@ -228,15 +258,15 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
         let raw=include!(concat!(env!("RUST_RESPONSE_OPEN"), "/open_regular.rs"));
         let ghost event=FileEvent::Open(path@,match &raw {Ok(f)=>Ok(f.descriptor as int),Err(e)=>Err(N::os_error(*e))});
         self.append(Ghost(*old(self)),Ghost(event));
-        let inner=N::input(io_result::<N,_>(raw)?);
-        Ok(File {initial:Ghost(inner),reservation_failed:Ghost(false),inner,observation:Ghost(ReadState::Open)})
+        let owner=io_result::<N,_>(raw)?;
+        let inner=self.native.stream();
+        Ok(File {owner,initial:Ghost(inner),reservation_failed:Ghost(false),inner,observation:Ghost(ReadState::Open)})
     }
 
     fn stat(&mut self, file: &Self::File) -> Result<(Self::Metadata,bool),Self::Error> {
-        let fd=file.inner.descriptor();
-        let raw=entry_from_file(&mut self.native,self.abi,&NativeFile { descriptor: fd });
+        let raw=entry_from_file(&mut self.native,self.abi,&file.owner);
         assert(entry_reply(raw,self.native.history().last().1));
-        self.append(Ghost(*old(self)),Ghost(FileEvent::Stat(fd as int,match raw {
+        self.append(Ghost(*old(self)),Ghost(FileEvent::Stat(file.handle(),match raw {
             Ok(info)=>Ok((info.version,info.regular)),Err(e)=>Err(N::os_error(e)),
         })));
         include!(concat!(env!("RUST_RESPONSE_OPEN"), "/regular_stat.rs"))
@@ -258,12 +288,16 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
 pub(crate) fn read_regular<N: Namespace>(io: &mut RegularInput<N>, path: &[u8], remaining: &mut usize)
     -> (r: Result<Vec<u8>,Os<N>>)
     requires old(io).events().len() == 0,
-    ensures final(io).origin()==old(io).origin(), final(io).recorded(),
+    ensures final(io).origin()==old(io).origin(), final(io).recorded(), final(io).restored(), final(io).stream_bound(),
         crate::read_budget::read_result::<RegularInput<N>>(
         final(io).events(), path@, *old(remaining), *final(remaining),
         match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }),
 {
-    include!(concat!(env!("RUST_RESPONSE_OPEN"), "/regular_entry.rs"))
+    let result=include!(concat!(env!("RUST_RESPONSE_OPEN"), "/regular_entry.rs"));
+    proof {
+        io.finish(path@,*old(remaining),*remaining,match &result { Ok(bytes)=>Ok(bytes@),Err(e)=>Err(*e) });
+    }
+    result
 }
 
 }

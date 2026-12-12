@@ -40,6 +40,16 @@ verus! {
         }
     }
 
+    pub(super) open spec fn reported_wait<E: WaitError>(
+        log: Seq<wake::Observation>, end: wake::Schedule, report: ChildCleanup<E>,
+    ) -> bool {
+        match report {
+            ChildCleanup::Reaped(status) => crate::native_wait::reaped_at(log,end,status),
+            ChildCleanup::ProbeFailed(e) | ChildCleanup::WaitFailed(e) => crate::native_wait::failed_at(log,end,e),
+            ChildCleanup::OwnershipLost | ChildCleanup::KillFailed(_) => true,
+        }
+    }
+
     pub(super) open spec fn cleanup<E: WaitError>(admission: Admission, prior: Seq<wake::Observation>,
         log: Seq<wake::Observation>, primary: E, report: ChildCleanup<E>,
     ) -> bool {
@@ -130,8 +140,8 @@ pub(super) fn after_wait<E>(observed: Result<WaitStatus, E>) -> ChildCleanup<E> 
     ensures final(child).consistent(), wake::undrained(old(child).schedule(),final(child).schedule()),
         wake::prefix(old(child).chronology(),final(child).chronology()),
         C::lost(*error) ==> final(child).chronology() == old(child).chronology(),
-        r matches ChildCleanup::Reaped(status) ==> status == old(child).schedule().terminal
-            && final(child).schedule().now >= old(child).schedule().waitable_at,
+        !C::lost(*error) ==> final(child).chronology().len() > old(child).chronology().len(),
+        reported_wait(final(child).chronology(),final(child).schedule(),r),
         cleanup(old(child).state().admission,old(child).chronology(),final(child).chronology(),*error,r),
         completed::<C>(final(child).state().phase) == Some(Err((*error,r))),
         final(child).state() == (Observations { phase: final(child).state().phase, ..old(child).state() }),

@@ -34,7 +34,7 @@ runCommand "native-regular-input-branches" { } ''
     fragment '^    fn stat[(]' | sed 's/Entry::from_file(file)/io_result::<N,_>(raw)/'
     echo '})'
   } > "$out/regular_stat.rs"
-  fragment '^    fn close[(]' | sed 's/drop(file);/verus_exec_expr!(drop_file(\&mut self.native,self.abi,N::owner(file.inner)))/' \
+  fragment '^    fn close[(]' | sed 's/drop(file);/verus_exec_expr!(drop_file(\&mut self.native,self.abi,file.owner))/' \
     > "$out/regular_close.rs"
   sed -n '2s/\&mut RegularInput, path.as_ref().as_os_str().as_bytes()/io, path/p' public_open > "$out/public_open.rs"
   sed -n '2p' entry | sed 's/\&mut RegularInput, path.as_bytes()/io, path/' > "$out/regular_entry.rs"

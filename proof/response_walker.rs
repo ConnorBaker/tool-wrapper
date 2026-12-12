@@ -3,6 +3,7 @@
 use crate::artifact_exact_write::{Error as WriteError, pwrite::Scoped};
 use crate::bounds;
 use crate::bounds::IncludeField;
+use crate::command_drop::{self, ArcDrop, release_arcs};
 use crate::file_identity::FileIdentity;
 use crate::inheritance::{self, HookTarget, Table};
 use crate::launch_channel::{self, ForkOrigin};
@@ -27,7 +28,7 @@ use crate::quoting::{
 use crate::read_budget::{self, FileEvent, ReadState, RegularFiles};
 use crate::replay::{self, Session, Traversal};
 use crate::response_input::response_open::{Namespace, Os, RegularInput};
-use crate::response_stage::{Kernel, LinuxDescriptors, stage_encoded};
+use crate::response_stage::{Kernel, LinuxDescriptors, descriptor_table, stage_encoded};
 use crate::staged::{self, Duplicate, OpenFile, Owners};
 use crate::supervised_command::{self as child_exec, Child};
 use crate::supervision::Admission;
@@ -394,19 +395,19 @@ spec fn root<I:Session<F,E>,F,E>(args:Seq<Vec<u8>>, walker:I, frame:&F, bytes:us
     &&& progress.root_words == I::argv(frame)
 }
 
-fn walk<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize, mode:bool)
+fn walk<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize, mode:bool, actual:&mut Ghost<(I,I::End)>)
     -> (r:Outcome<I::File,E>)
     requires root(args@,walker,&frame,bytes,mode),
-    ensures exists|after:I| #[trigger] replay::returned(&frame,depth as nat,walker,after,r),
+    ensures replay::concluded(&frame,depth as nat,walker,final(actual)@,r),
 {
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/walk.rs"))
 }
 
-fn visit_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize)
+fn visit_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize,actual:&mut Ghost<(I,I::End)>)
     -> (r:Result<ControlFlow<()>,E>)
     requires root(args@,walker,&frame,bytes,false),
-    ensures exists|after:I, output:Outcome<I::File,E>|
-        #[trigger] replay::returned(&frame,depth as nat,walker,after,output) && r == match output {
+    ensures exists|output:Outcome<I::File,E>|
+        #[trigger] replay::concluded(&frame,depth as nat,walker,final(actual)@,output) && r == match output {
             Ok(ControlFlow::Break(())) => Ok(ControlFlow::Break(())),
             Ok(ControlFlow::Continue(_)) => Ok(ControlFlow::Continue(())),
             Err(error) => Err(error),
@@ -415,11 +416,11 @@ fn visit_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8,
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/visit.rs"))
 }
 
-fn rewrite_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize)
+fn rewrite_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize,actual:&mut Ghost<(I,I::End)>)
     -> (r:Result<Option<Prepared<I::File>>,E>)
     requires root(args@,walker,&frame,bytes,true),
-    ensures exists|after:I, output:Outcome<I::File,E>|
-        #[trigger] replay::returned(&frame,depth as nat,walker,after,output) && replay::rewrite_report(output,r),
+    ensures exists|output:Outcome<I::File,E>|
+        #[trigger] replay::concluded(&frame,depth as nat,walker,final(actual)@,output) && replay::rewrite_report(output,r),
 {
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/rewrite.rs"))
 }
@@ -459,22 +460,22 @@ fn continue_rewrite<T,W,E,F:FnMut(W,&mut Owners<T>)->Result<Option<Vec<u8>>,E>>(
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/rewrite_lift.rs"))
 }
 
-fn visit_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,bytes:usize)
+fn visit_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,bytes:usize,actual:&mut Ghost<(I,I::End)>)
     -> (r:Result<(),E>)
     requires root(args@,walker,&frame,bytes,false),
-    ensures exists|after:I,output:Outcome<I::File,E>|
-        #[trigger] replay::returned(&frame,depth as nat,walker,after,output) && r == match output {
+    ensures exists|output:Outcome<I::File,E>|
+        #[trigger] replay::concluded(&frame,depth as nat,walker,final(actual)@,output) && r == match output {
             Ok(_) => Ok(()), Err(error) => Err(error),
         },
 {
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/visit_all.rs"))
 }
 
-fn rewrite_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,bytes:usize)
+fn rewrite_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,bytes:usize,actual:&mut Ghost<(I,I::End)>)
     -> (r:Result<Option<Prepared<I::File>>,E>)
     requires root(args@,walker,&frame,bytes,true),
-    ensures exists|after:I,output:Outcome<I::File,E>|
-        #[trigger] replay::returned(&frame,depth as nat,walker,after,output) && replay::rewrite_report(output,r),
+    ensures exists|output:Outcome<I::File,E>|
+        #[trigger] replay::concluded(&frame,depth as nat,walker,final(actual)@,output) && replay::rewrite_report(output,r),
 {
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/rewrite_all.rs"))
 }
@@ -596,7 +597,7 @@ fn load_gnu<N:Namespace,P:GnuOs<Error=Os<N>>>(
     Ghost(at):Ghost<Address>, history:&mut Ghost<History>,
 ) -> (r:Loaded<Os<N>>)
     requires old(files).events().len() == 0,
-    ensures final(files).origin() == old(files).origin(), final(files).restored(), {
+    ensures final(files).origin() == old(files).origin(), final(files).restored(), final(files).stream_bound(), {
         let data = final(history)@.last()->Read_2;
         &&& final(history)@ == old(history)@.push(Reply::Read(at,spelling@,data))
         &&& received::<N,P>(*final(files),spelling@,*old(remaining),*final(remaining),load::projected(r),data)
@@ -796,6 +797,12 @@ trait Inputs<K:Namespace+Kernel,P:GnuOs<Error=Os<K>>> {
     // supplied descriptor table, history, or outcome of the read.
     fn observe(&mut self) -> (&mut RegularInput<K>,P);
 
+    // into_files moves the owner vector out before the editor is
+    // destroyed. Observe the process again if its destructor returns.
+    fn after_scope(&mut self,storage:&mut LinuxDescriptors<K>,log:Ghost<History>)
+        ensures native_commit::retains(&old(storage).0,&final(storage).0),
+            held(log@,&old(storage).0) ==> held(log@,&final(storage).0);
+
     // The editor may open or release unrelated files. Keep each earlier
     // response slot and its flags, and sample the rest of the table anew.
     fn after_editor(&mut self,storage:&mut LinuxDescriptors<K>,log:Ghost<History>)
@@ -828,7 +835,7 @@ struct GnuSession<D:Inputs<K,P>,K:Namespace+Kernel,P:GnuOs<Error=Os<K>>,
 // supplied at its ordinal. A failed read is terminal, so its error and
 // remaining budget are determined by the final report.
 spec fn matched<N:Namespace,P:GnuOs<Error=Os<N>>>(files:RegularInput<N>, reply:Reply) -> bool {
-    files.origin().0 == crate::native_task::HOST && files.restored() && match reply {
+    files.origin().0 == crate::native_task::HOST && files.restored() && files.stream_bound() && match reply {
         Reply::Read(_,path,Some(data)) => exists|before:usize,after:usize|
             #[trigger] received::<N,P>(files,path,before,after,Ok((data.source,data.prepared)),Some(data)),
         Reply::Read(_,_,None) => files.recorded(),
@@ -1144,21 +1151,59 @@ impl<'a,D:Inputs<K,P>,K:Namespace+Kernel,P:GnuOs<Error=Os<K>>,
     }
 }
 
-impl<'a,D:Inputs<K,P>,K:Namespace+Kernel,P:GnuOs<Error=Os<K>>,
+// The terminal receipt starts after destruction of the caller's editor.
+fn drop_inputs<K:ArcDrop,F:OpenFile>(io:&mut K,files:Owners<Arc<F>>) -> (counts:Ghost<Seq<usize>>)
+    ensures command_drop::retired(files.0@,counts@,descriptor_table(old(io)),descriptor_table(final(io))),
+        command_drop::closes(old(io),final(io),command_drop::last_slots(files.0@,counts@)),
+    no_unwind
+{
+    proof { io.descriptor_cut(); }
+    let counts = include!(concat!(env!("NATIVE_ARC"), "/input-files.rs"));
+    proof { io.descriptor_cut(); }
+    counts
+}
+
+type WalkEnd<K> = (K,K,Seq<usize>);
+
+impl<'a,D:Inputs<K,P>,K:Namespace+Kernel+ArcDrop,P:GnuOs<Error=Os<K>>,
      F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E> replay::Session<GnuFrame<'a>,GnuError<E,Os<K>>> for GnuSession<D,K,P,F,E> {
     fn into_argv(frame:GnuFrame<'a>) -> Vec<Vec<u8>> { frame.args.into_owned() }
     closed spec fn certified(&self) -> bool { observations::gnu_profile(self.history@,self.history.root()) }
-    fn into_files(self) -> Owners<Arc<Self::File>> {
+    type End = WalkEnd<K>;
+
+    closed spec fn finished(&self,keep:bool,end:Self::End) -> bool {
+        let owners = self.files.0@;
+        &&& native_commit::retains(&self.storage.0,&end.0)
+        &&& held(self.history@,&self.storage.0) ==> held(self.history@,&end.0)
+        &&& if keep { end.0 == end.1 && end.2.len() == 0 } else {
+            &&& command_drop::retired(owners,end.2,descriptor_table(&end.0),descriptor_table(&end.1))
+            &&& command_drop::closes(&end.0,&end.1,command_drop::last_slots(owners,end.2))
+        }
+    }
+
+    fn discard(mut self,end:&mut Ghost<Self::End>) {
         self.history.certify();
+        self.inputs.after_scope(&mut self.storage,Ghost(self.history@));
+        let mut io = self.storage.0;
+        let ghost start = io;
+        let priors = drop_inputs(&mut io,self.files);
+        *end = Ghost((start,io,priors@));
+    }
+
+    fn into_files(mut self,end:&mut Ghost<Self::End>) -> Owners<Arc<Self::File>> {
+        self.history.certify();
+        self.inputs.after_scope(&mut self.storage,Ghost(self.history@));
+        *end = Ghost((self.storage.0,self.storage.0,Seq::empty()));
         self.files
     }
 }
 // Fix the actual history before quantifying over later reads. A callback
 // break shares the public None report with an unchanged traversal but
 // supplies only the prefix law in replay::returned.
-fn rewrite_gnu<'a,D:Inputs<K,P>,K:Namespace+Kernel,P:GnuOs<Error=Os<K>>,
+fn rewrite_gnu<'a,D:Inputs<K,P>,K:Namespace+Kernel+ArcDrop,P:GnuOs<Error=Os<K>>,
     F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E>(
     args:&'a [Vec<u8>], input:D, storage:K, edit:F, depth:u8, bytes:usize,
+    actual:&mut Ghost<(GnuSession<D,K,P,F,E>,WalkEnd<K>)>,
 ) -> (r:Result<Option<Prepared<StageFile<K>>>,GnuError<E,Os<K>>>)
     requires forall|call:&mut F, word:&[u8],scope:&mut Owners<Arc<StageFile<K>>>|
         scope.0@.len() == 0 ==> #[trigger] call.requires((word,scope)),
@@ -1166,6 +1211,7 @@ fn rewrite_gnu<'a,D:Inputs<K,P>,K:Namespace+Kernel,P:GnuOs<Error=Os<K>>,
         output:Outcome<StageFile<K>,GnuError<E,Os<K>>>| {
         &&& root(args@,initial,&frame,bytes,true)
         &&& initial.history.editor() == edit && initial.inputs == input && initial.storage.0 == storage
+        &&& final(actual)@.0 == after && after.finished(r matches Ok(Some(_)),final(actual)@.1)
         &&& #[trigger] replay::returned(&frame,depth as nat,initial,after,output)
         &&& replay::rewrite_report(output,r)
         &&& after.progress().holds_stages()
@@ -1188,10 +1234,11 @@ fn rewrite_gnu<'a,D:Inputs<K,P>,K:Namespace+Kernel,P:GnuOs<Error=Os<K>>,
     let frame = GnuFrame { args:GnuArgs::Borrowed(args),source:None,at:Ghost(Seq::empty()),input:Ghost(None),replay:true };
     let ghost initial = walker;
     let ghost original = frame;
-    let r = rewrite_until(args,walker,frame,depth,bytes);
+    let r = rewrite_until(args,walker,frame,depth,bytes,actual);
     proof {
-        let (after,output) = choose|after:GnuSession<D,K,P,F,E>,output:Outcome<StageFile<K>,GnuError<E,Os<K>>>|
-            #[trigger] replay::returned(&original,depth as nat,initial,after,output) && replay::rewrite_report(output,r);
+        let after = actual@.0;
+        let output = choose|output:Outcome<StageFile<K>,GnuError<E,Os<K>>>|
+            #[trigger] replay::concluded(&original,depth as nat,initial,actual@,output) && replay::rewrite_report(output,r);
         if let Ok(ControlFlow::Continue(value)) = output {
             let actual = match value { Some((words,_)) => word_bytes(words@), None => word_bytes(args@) };
             assert forall|files:Files| #[trigger] unchanged_files(after.history@,files)
@@ -1276,7 +1323,7 @@ pub(crate) proof fn prepared_install<F:OpenFile,C:CallerHooks>(
 // The public Some result fixes the words and owners of this launch.
 // Derive expansion over the installed child's reads. Shell fallback
 // retains the descriptors but changes argv.
-proof fn child_rewrites<'a,D:Inputs<K,P>,K:Namespace+Kernel,P:GnuOs<Error=Os<K>>,
+proof fn child_rewrites<'a,D:Inputs<K,P>,K:Namespace+Kernel+ArcDrop,P:GnuOs<Error=Os<K>>,
     F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E,C:CallerHooks>(
     original:Seq<Vec<u8>>,frame:&GnuFrame<'a>,depth:nat,bytes:usize,
     initial:GnuSession<D,K,P,F,E>,observed:GnuSession<D,K,P,F,E>,

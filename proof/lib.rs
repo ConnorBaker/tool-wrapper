@@ -288,10 +288,11 @@ use vstd::prelude::*;
 verus! {
     spec fn owned_wait_status<M,E>(stage: launch::Stage<M,E>, status:child::WaitStatus) -> bool {
         &&& stage matches launch::Stage::Spawned(admitted, _, Some(launch::Finished {
-            completed: Ok(reaped), stop: None, chronology, ..
+            completed: Ok(reaped), stop: None, chronology, schedule, ..
         }))
             && reaped == status && admitted.pid > 0 && admitted.pipes() == (false,false)
-            && chronology.len() > 0 && (chronology.last() matches wake::Observation::Wait(attempt)
+            && native_wait::reaped_at(chronology,schedule,status)
+            && (chronology.last() matches wake::Observation::Wait(attempt)
                 && native_wait::consumed(attempt,(admitted.handle,admitted.pid),native_wait::FLAGS,status))
         &&& child::decoded(status.0) == Some(child::Child::Exited(status))
     }
