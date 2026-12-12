@@ -1722,6 +1722,11 @@ both request an all-signal block, acquire their abort lock, change the
 `SIGABRT` disposition, release the lock and restore the saved mask. This
 path runs only for `SIGABRT`. Its mask restoration can settle an eligible
 pending occurrence before the wrapper reaches singleton admission.
+At an admitted raw disposition change, Linux removes a pending occurrence
+of a newly ignored signal. Its default-ignore class is `SIGCHLD`,
+`SIGCONT`, `SIGURG` and `SIGWINCH` for both target architectures. `SIGKILL`
+and `SIGSTOP` reject a request to install a disposition. The syscall-time
+pending sample is distinct from the pending set observed after return.
 Returning internal mask and lock operations are assumed to complete under
 stable ownership. The observation summarizes delivery of the selected
 signal at each reached mask or send boundary. Its libc must admit the number

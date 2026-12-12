@@ -1236,8 +1236,10 @@ signal projections derive the exact eight-byte syscall mask, input filtering
 on GNU and saved-mask filtering on musl. Each raw mask or action receipt
 carries the pending-set sample from its effect. The SIGCHLD action captures
 the supported fields and restores their kernel projection under the same
-libc. Installing a default or explicitly ignored disposition purges the
-SIGCHLD membership sampled at that effect. The current set may include
+libc. The pinned Linux action check rejects writes for `SIGKILL` and
+`SIGSTOP` with `EINVAL`. Installing an explicit ignore, or a default for a
+signal in Linux's default-ignore class, purges the signal's membership
+sampled at that effect. The current set may include
 later arrivals. The schedule's pending bit derives from SIGCHLD membership
 in the native set. The [guarded arrival proof](../src/process/wake.rs)
 admits arrival before or after an unrelated action's effect and rules out

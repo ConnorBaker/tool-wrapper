@@ -1,4 +1,4 @@
-//! Returning sigaction on the dispositions used by supervision and job control.
+//! Returning sigaction on the supported Linux signal numbers.
 use crate::native_commit::{Abi, musl_return};
 use crate::native_delivery::Mask;
 use crate::native_fcntl::Target;
@@ -144,18 +144,28 @@ fn receive(target:Target, raw:KernelAction, out:Action) -> (prior:Action)
     }
 }
 
-pub(crate) open spec fn admitted(sig:i32) -> bool { sig == 17 || sig == 20 || sig == 21 || sig == 22 }
+pub(crate) open spec fn admitted(sig:i32) -> bool { 1 <= sig <= 64 }
+pub(crate) open spec fn default_ignores(sig:i32) -> bool { matches!(sig, 17 | 18 | 23 | 28) }
+pub(crate) open spec fn immutable(sig:i32) -> bool { matches!(sig, 9 | 19) }
+
 pub(crate) open spec fn purged(sig:i32,handler:usize,pending:ISet<i32>) -> ISet<i32> {
-    if handler == 1 || (handler == 0 && sig == 17) { pending.remove(sig) } else { pending }
+    if handler == 1 || handler == 0 && default_ignores(sig) { pending.remove(sig) } else { pending }
 }
 
 fn purge_on_install(sig:i32,handler:usize) -> (purge:bool)
-    requires admitted(sig),
-    ensures purge == (handler == 1 || (handler == 0 && sig == 17)),
+    ensures purge == (handler == 1 || handler == 0 && default_ignores(sig)),
     no_unwind
 {
     let default_ignored = pinned!("kernel-default-ignored");
     pinned!("kernel-ignored-action")
+}
+
+fn action_installation_error(sig:i32) -> (error:Option<i32>)
+    ensures error == if !admitted(sig) || immutable(sig) { Some(-22i32) } else { None },
+    no_unwind
+{
+    let kernel_only = pinned!("kernel-only-action");
+    pinned!("kernel-invalid-action")
 }
 
 pub(crate) struct ActionCall {
@@ -204,7 +214,7 @@ pub(crate) trait Kernel: MaskKernel {
     fn rt_sigaction(&mut self,number:u32,signal:i32,input:KernelAction,collect:bool,bytes:usize)
         -> (r:RawReply)
         requires admitted(signal),
-        ensures -4095 <= r.word <= 0, bytes != 8 ==> r.word == -22,
+        ensures -4095 <= r.word <= 0, bytes != 8 || immutable(signal) ==> r.word == -22,
             final(self).first_unmask() == old(self).first_unmask(),
             final(self).blocked() == old(self).blocked(),
             final(self).chronology() == old(self).chronology().push(
@@ -254,6 +264,7 @@ pub(crate) fn change_action<K:Kernel>(io:&mut K,target:Target,sig:i32,input:Acti
         let installed = action_call(target,sig,input,out is Some);
         &&& step == Observation::Action(installed,word,r.1@)
         &&& -4095 <= word <= 0
+        &&& immutable(sig) ==> word == -22
         &&& r.0 == projected(target,word,old(io).disposition(sig),out)
         &&& final(io).disposition(sig) == if r.0 is Ok { accepted(installed.input) } else { old(io).disposition(sig) }
         &&& final(io).owner() == old(io).owner()

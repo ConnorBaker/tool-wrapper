@@ -4,6 +4,7 @@ use crate::child::{Termination, WaitStatus};
 use crate::completion::{self, ExitIo, ExitPhase};
 use crate::native_delivery::{self as abi, Libc, Mask};
 use crate::native_stop;
+use crate::raw_sigaction::{default_ignores, immutable};
 use crate::wake::{self, Observation as NativeEvent};
 use vstd::prelude::*;
 
@@ -25,9 +26,6 @@ pub(super) enum Observation {
     Terminated(i32),
     Stopped(i32),
 }
-
-pub(super) open spec fn default_ignores(n: i32) -> bool { matches!(n, 17 | 18 | 23 | 28) }
-pub(super) open spec fn immutable(n: i32) -> bool { n == 9 || n == 19 }
 
 pub(super) open spec fn action(state: State, n: i32, job_control: bool) -> Observation {
     if n == 9 { Observation::Terminated(n) }

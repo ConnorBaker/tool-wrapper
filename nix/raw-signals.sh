@@ -189,19 +189,25 @@ grep -Fq 'oact->sa.sa_flags &= UAPI_SA_FLAGS;' linux-7.3/kernel/signal.c
 grep -Fq 'if (sig_handler_ignored(sig_handler(p, sig), sig))' linux-7.3/kernel/signal.c
 grep -Fq 'flush_sigqueue_mask(p, &mask, &p->signal->shared_pending);' linux-7.3/kernel/signal.c
 grep -Fq 'flush_sigqueue_mask(p, &mask, &t->pending);' linux-7.3/kernel/signal.c
-{
+disposition_class() {
     echo '('
-    for name in $(sed -n '/^#define SIG_KERNEL_IGNORE_MASK/,+2p' linux-7.3/include/linux/signal.h |
+    for name in $(sed -n "/^#define SIG_KERNEL_${1}_MASK/,+2p" linux-7.3/include/linux/signal.h |
         grep -oE 'rt_sigmask\([A-Z]+\)' | cut -d '(' -f 2 | tr -d ')'); do
         number=$(awk -v name="$name" '$1 == "#define" && $2 == name {print $3}' linux-7.3/include/uapi/asm-generic/signal.h)
         test -n "$number"
         echo "sig == $number ||"
     done
     echo 'false)'
-} > "$out/kernel-default-ignored.rs"
+}
+disposition_class IGNORE > "$out/kernel-default-ignored.rs"
+disposition_class ONLY > "$out/kernel-only-action.rs"
 sed -n '80,81p' linux-7.3/kernel/signal.c | sed \
     -e 's/return handler == SIG_IGN/handler == 1/' \
     -e 's/handler == SIG_DFL \&\& sig_kernel_ignore(sig)/handler == 0 \&\& default_ignored/; s/;//' \
     > "$out/kernel-ignored-action.rs"
+sed -n '4377,4378p' linux-7.3/kernel/signal.c | sed \
+    -e 's/if (!valid_signal(sig) || sig < 1 || (act \&\& sig_kernel_only(sig)))/if sig > 64 || sig < 1 || kernel_only {/' \
+    -e 's/return -EINVAL;/Some(-22) } else { None }/' \
+    > "$out/kernel-invalid-action.rs"
 
 for file in "$out"/*.rs; do test -s "$file"; done
