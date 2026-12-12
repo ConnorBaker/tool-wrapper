@@ -48,7 +48,7 @@ verus! {
         ReadErrno(i32),
         Kill(crate::native_forward::Kill),
         ExitCut(WaitStatus),
-        PrivateMask(crate::raw_signals::MaskCall,PendingSample,i32),
+        PrivateMask(crate::raw_signals::MaskCall,PendingSample,i32,i64),
         ExitSend(crate::native_stop::Syscall),
         Mask(crate::raw_signals::MaskCall,i64,PendingSample),
         Action(crate::raw_sigaction::ActionCall,i64,PendingSample),

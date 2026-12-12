@@ -1784,8 +1784,10 @@ state read, abort lock and kernel delivery remain environmental contracts.
 The private mask calls use the same raw syscall model as public unblock.
 The proof checks the full unfiltered input, output request, syscall
 number, width, ordering and restoration of the saved word. Both libcs
-ignore the private replies. These calls require successful kernel
-operations with valid storage. Public unblock can still fail. Omitting GNU's singleton handler mask
+ignore the private replies. Only the initial save needs a successful
+kernel reply with valid storage. Failed private restoration keeps the full
+temporary mask. Treating the saved word as installed regardless of the
+reply fails the private mask postcondition. Public unblock can still fail. Omitting GNU's singleton handler mask
 from the extracted action fails the exact request check.
 The public unblock uses the shared raw mask adapter and records the
 singleton kernel set, null output, raw reply and pending sample. The
@@ -3533,7 +3535,7 @@ strace distinguishes default-ignored delivery, invalid or reserved fallback,
 and default termination at unblocking versus at the subsequent raise.
 The extracted GNU and musl disposition wrappers share a checked reset path.
 For `SIGABRT`, both temporarily block signals, acquire the libc abort lock,
-install the disposition, release the lock and restore the original mask.
+install the disposition, release the lock and request the original mask.
 The source-linked raise retains the raw Linux send, its actual syscall
 number, operands and signed reply. GNU calls `tgkill` with the process,
 thread and selected signal. Musl calls `tkill` with the thread and signal
@@ -3548,8 +3550,11 @@ including the public producer receipt. For a libc-admitted signal with
 fatal default action, returning requires a negative raw reply in this
 attempt. A reset failure can explain the return only with a prior
 nondefault disposition, and an unblock failure only with a prior block.
-Otherwise the self-send must have failed. That explanation also requires
-that the signal was not already blocked and pending on entry. With exclusive
+That prior block can come from a failed private restore during reset.
+Otherwise the self-send or musl's final mask restore must have failed.
+After a returning successful musl send, pending membership equals the
+final blocked bit. Neither failure during raise suffices if the signal
+was already blocked and pending on entry. With exclusive
 receipt and no competing cancellation, an existing blocked occurrence
 reaches the disposition sample. If still fatal, it prevents a successful
 unblock from returning even before a send can be tried. Omitting the

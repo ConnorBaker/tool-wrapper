@@ -23,11 +23,11 @@ PR_SET_CHILD_SUBREAPER = 36
 def reraising(probe):
     with TemporaryDirectory() as directory:
         trace = Path(directory) / "trace"
-        def run(mode, raw):
+        def run(mode, raw, *flags):
             result = subprocess.run(
                 ["strace", "-qq", "-e", "trace=rt_sigprocmask,tkill,tgkill", "-o", trace,
-                 probe, mode, str(raw)],
-                check=False, timeout=TIMEOUT,
+                 *flags, probe, mode, str(raw)],
+                check=False, timeout=TIMEOUT, cwd=directory,
             )
             return result.returncode, trace.read_text()
 
@@ -42,6 +42,20 @@ def reraising(probe):
             mask = log.index("SIG_UNBLOCK, [USR1]")
             sent = log.index("kill(")
             assert (mask < sent) == (mode == "exit-status-blocked"), (mode, log)
+
+        # The GNU probe first saves the mask around the SIGABRT reset.
+        # A failed private restore is recoverable by the public unblock.
+        for when, expected in [("2", -signal.SIGABRT), ("2+1", 128 + signal.SIGABRT)]:
+            code, log = run("exit-status", signal.SIGABRT, "-e",
+                            f"inject=rt_sigprocmask:error=EPERM:when={when}")
+            calls = [line for line in log.splitlines() if line.startswith("rt_sigprocmask(")]
+            save, restore, unblock = calls
+            assert "SIG_BLOCK, ~[]" in save and "= 0" in save, log
+            assert "SIG_SETMASK" in restore and "EPERM" in restore, log
+            assert "SIG_UNBLOCK, [ABRT]" in unblock, log
+            assert ("EPERM" in unblock) == (expected > 0), log
+            assert re.search(r"tgkill\(\d+, \d+, SIGABRT\)\s+= 0", log), log
+            assert code == expected, (code, log)
 
 
 def children(pid):

@@ -689,9 +689,9 @@ signal reproduction uses the live state at that point.
 
 A returned signal status requests reproduction in the calling process. The
 wrapper first attempts to set that signal's default disposition. Both pinned
-libcs temporarily block signals around changing `SIGABRT` and restore the
-calling thread's original mask before returning from that attempt. An eligible
-pending `SIGABRT` may already terminate at that point. If its libc admits the
+libcs temporarily block signals around changing `SIGABRT`. A successful
+restore reinstates the original mask and may deliver a pending fatal
+`SIGABRT` immediately. Failure leaves the temporary block in place. If its libc admits the
 number to a singleton signal set, the wrapper attempts to unblock
 that set in the calling thread and raise that signal in the same thread. A
 mask application failure is independent of admission and the raise is still
@@ -704,12 +704,13 @@ an earlier termination leaves only the effects that were reached.
 
 For an admitted signal whose default action terminates the caller, a
 returning fallback requires a failed operation in this propagation attempt.
-Either the self-send failed, the unblock failed while the signal was blocked,
-or the reset failed while a nondefault disposition was installed. An error
+The self-send or its final mask restore can fail. An unblock failure
+can leave a signal blocked from entry or from a failed private restore
+during reset. A failed reset can preserve a nondefault disposition. An error
 from an earlier phase cannot explain this return. In particular, a failed
 reset alone cannot account for survival with an already fatal default.
 If that signal was already pending and blocked when propagation began,
-a failed send cannot by itself explain survival either. Under exclusive
+a failure during raise cannot by itself explain survival either. Under exclusive
 receipt and continuous blocking up to the unblock, that occurrence must
 reach the unblock regardless of the outcome of any later send.
 [Linux effects](./io-model.md#process-effects)

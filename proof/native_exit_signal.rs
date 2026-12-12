@@ -114,7 +114,7 @@ pub(super) trait Kernel: StateView {
             match self.chronology().last() {
                 NativeEvent::Mask(call,_,at) => call.how == 1 && at == sample
                     && call.input.members() == ISet::empty().insert(n),
-                NativeEvent::PrivateMask(call,at,signal) => at == sample && signal == n
+                NativeEvent::PrivateMask(call,at,signal,_) => at == sample && signal == n
                     && (call.how == 0 || call.how == 2),
                 _ => false,
             },
@@ -154,7 +154,9 @@ pub(super) open spec fn can_return(observation: Observation, resumed: bool) -> b
 }
 
 pub(super) open spec fn private_event<K: StateView + ?Sized>(actor:&K, n:i32, how:i32, set:Mask, event:NativeEvent) -> bool {
-    event == NativeEvent::PrivateMask(raw_signals::raw_call(actor.target(),how,set,how == 0),event->PrivateMask_1,n)
+    &&& event matches NativeEvent::PrivateMask(call,_,signal,raw)
+    &&& call == raw_signals::raw_call(actor.target(),how,set,how == 0)
+    &&& signal == n && -4095 <= raw <= 0 && (how == 0 ==> raw == 0)
 }
 
 pub(super) open spec fn protected<K:StateView>(before:&K, after:&K, n:i32, word:u64, middle:NativeEvent) -> bool {
@@ -164,7 +166,8 @@ pub(super) open spec fn protected<K:StateView>(before:&K, after:&K, n:i32, word:
     &&& log == prior.push(entry).push(middle).push(log.last())
     &&& private_event(before,n,0,Mask { word },entry)
     &&& private_event(before,n,2,before.blocked(),log.last())
-    &&& after.blocked().members() == before.blocked().members()
+    &&& after.blocked().members() == if log.last()->PrivateMask_3 == 0 { before.blocked().members() }
+        else { blockable(before.blocked().members().union((Mask { word }).members())) }
 }
 
 fn private_mask<K:Kernel>(io:&mut K, how:i32, input:Mask, save:bool, Ghost(n):Ghost<i32>) -> (saved:Mask)
@@ -174,7 +177,9 @@ fn private_mask<K:Kernel>(io:&mut K, how:i32, input:Mask, save:bool, Ghost(n):Gh
         private_event(old(io),n,how,input,final(io).chronology().last()),
         how == 0 ==> saved == old(io).blocked()
             && final(io).state(n).blocked == blockable(saved.members().union(input.members())),
-        how == 2 ==> final(io).state(n).blocked == blockable(input.members()),
+        how == 2 ==> final(io).state(n).blocked == if final(io).chronology().last()->PrivateMask_3 == 0 {
+            blockable(input.members())
+        } else { old(io).state(n).blocked },
         delivery_at_mask(old(io),final(io),n,final(io).chronology().last()->PrivateMask_1),
         old(io).blocked().members() == blockable(old(io).blocked().members()),
 {
@@ -363,13 +368,16 @@ proof fn finish_reset<K: StateView>(start: &K, pre_action: &K, post_action: &K, 
         fixed(start,pre_action), fixed(post_action,end),
         start.state(n).disposition == pre_action.state(n).disposition,
         if n == SIGABRT {
+            &&& pre_action.state(n).blocked == blockable(start.state(n).blocked.union((Mask {word:u64::MAX}).members()))
             &&& pre_action.state(n).blocked.contains(n)
             &&& delivery_at_mask(start,pre_action,n,pre_action.chronology().last()->PrivateMask_1)
             &&& pre_action.chronology() == start.chronology().push(pre_action.chronology().last())
             &&& private_event(start,n,0,Mask {word:u64::MAX},pre_action.chronology().last())
             &&& end.chronology() == post_action.chronology().push(end.chronology().last())
             &&& private_event(post_action,n,2,start.blocked(),end.chronology().last())
-            &&& end.state(n).blocked == start.state(n).blocked
+            &&& end.state(n).blocked == if end.chronology().last()->PrivateMask_3 == 0 {
+                start.state(n).blocked
+            } else { post_action.state(n).blocked }
             &&& end.state(n).disposition == post_action.state(n).disposition
             &&& delivery_at_mask(post_action,end,n,end.chronology().last()->PrivateMask_1)
         } else { start == pre_action && post_action == end },
@@ -464,12 +472,13 @@ pub(super) open spec fn musl_sends<K: StateView>(before: &K, after: &K, n: i32, 
 
 fn musl_raise<K: Kernel>(io: &mut K, number: i32) -> (r: Result<(), i32>)
     requires old(io).libc() is Musl, abi::admitted(old(io).libc(),number),
-    ensures fixed(old(io),final(io)), final(io).state(number).blocked == old(io).state(number).blocked,
+    ensures fixed(old(io),final(io)),
         final(io).state(number).disposition == old(io).state(number).disposition,
         final(io).chronology().len() == old(io).chronology().len() + 3,
         musl_sends(old(io),final(io),number,r is Ok),
-        !old(io).state(number).blocked.contains(number) ==> !final(io).state(number).pending,
-        r is Ok && !old(io).state(number).blocked.contains(number) ==>
+        r is Ok ==> final(io).state(number).pending == final(io).state(number).blocked.contains(number),
+        !final(io).state(number).blocked.contains(number) ==> !final(io).state(number).pending,
+        r is Ok && !final(io).state(number).blocked.contains(number) ==>
             !(action(old(io).state(number),number,old(io).job_control()) is Terminated),
 {
     let opcode = match io.linux_target().architecture() {
@@ -567,11 +576,14 @@ fn raise<K: Kernel>(io: &mut K, signal: i32) -> (r: Result<(),i32>)
 
 // A numeric fallback for an admitted fatal signal needs an effective
 // failure in this attempt. Earlier errors do not explain a return.
-pub(super) open spec fn explains_return(state:State, n:i32, event:NativeEvent) -> bool {
-    match event {
+pub(super) open spec fn explains_return(state:State, n:i32, log:Seq<NativeEvent>, i:int) -> bool {
+    let raise_can_explain = !(state.pending && state.blocked.contains(n));
+    match log[i] {
         NativeEvent::Action(_,raw,_) => raw < 0 && state.disposition != 0,
-        NativeEvent::Mask(_,raw,_) => raw < 0 && state.blocked.contains(n),
-        NativeEvent::ExitSend(call) => call.raw < 0 && !(state.pending && state.blocked.contains(n)),
+        NativeEvent::Mask(_,raw,_) => raw < 0 && (state.blocked.contains(n)
+            || n == SIGABRT && i > 0 && log[i-1] is PrivateMask && log[i-1]->PrivateMask_3 < 0),
+        NativeEvent::PrivateMask(call,_,_,raw) => i+1 == log.len() && call.how == 2 && raw < 0 && raise_can_explain,
+        NativeEvent::ExitSend(call) => call.raw < 0 && raise_can_explain,
         _ => false,
     }
 }
@@ -583,14 +595,14 @@ pub(super) open spec fn fatal_fallback<K:Kernel>(status:WaitStatus, before:&Exit
         Termination::Signal(n) => {
             let state = a.state(n);
             abi::admitted(a.libc(),n) && action(State { disposition:0,..state },n,a.job_control()) is Terminated
-                ==> exists|i:int| a.chronology().len() <= i < log.len() && explains_return(state,n,#[trigger] log[i])
+                ==> exists|i:int| a.chronology().len() <= i < log.len() && #[trigger] explains_return(state,n,log,i)
         },
         _ => true,
     }
 }
 
 proof fn surviving_send<K:Kernel>(a:&K, b:&K, n:i32)
-    requires raise_effect(a,b,n,true), !a.state(n).blocked.contains(n),
+    requires raise_effect(a,b,n,true), !a.state(n).blocked.contains(n), !b.state(n).blocked.contains(n),
     ensures !(action(a.state(n),n,a.job_control()) is Terminated),
 {}
 
@@ -614,19 +626,23 @@ pub(super) proof fn explain_fallback<K:Kernel>(status:WaitStatus, before:&Exit<K
             assert(log[i] == b.chronology()[i]);
             assert(log[j] == c.chronology().last());
             if c.state(n).blocked.contains(n) {
-                assert(explains_return(state,n,log[j]));
+                assert(explains_return(state,n,log,j));
             } else {
-                if raise_effect(&c,&z,n,true) {
-                    surviving_send(&c,&z,n);
-                } else if !state.pending || !state.blocked.contains(n) {
-                    assert(explains_return(state,n,log[k]));
+                if state.pending && state.blocked.contains(n) {
+                    if action(b.state(n),n,b.job_control()) is Terminated {
+                        assert(b.state(n).pending);
+                        terminal_at_unblock(&b,&c,n);
+                    }
+                } else if z.state(n).blocked.contains(n) {
+                    assert(explains_return(state,n,log,log.len()-1));
                     return;
-                } else if action(b.state(n),n,b.job_control()) is Terminated {
-                    assert(b.state(n).pending);
-                    terminal_at_unblock(&b,&c,n);
-                    assert(false);
+                } else if raise_effect(&c,&z,n,true) {
+                    surviving_send(&c,&z,n);
+                } else {
+                    assert(explains_return(state,n,log,k));
+                    return;
                 }
-                assert(explains_return(state,n,log[i]));
+                assert(explains_return(state,n,log,i));
             }
         }
     }

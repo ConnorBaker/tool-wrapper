@@ -1751,9 +1751,10 @@ including replacement of a stop by a continue or vice versa.
 Each private block saves the unfiltered kernel mask and each private
 restore uses that exact word with no output buffer. The raw history must
 place both operations around the protected action or send. These libc
-helpers ignore errors. This law relies on valid storage and successful
-private mask calls, since a failed save need not initialize the word the
-helper restores. Returning lock operations require stable ownership.
+helpers ignore errors. A failed private restore retains the full temporary
+mask, including unrelated blocked signals. A successful send can then
+remain pending. Valid storage and a successful private save are required
+because a failed save need not initialize the word the helper restores. Returning lock operations require stable ownership.
 The observation summarizes delivery of the selected
 signal at each reached mask or send boundary. Its libc must admit the number
 to a singleton set before applying that set or raising the
@@ -1774,7 +1775,7 @@ unblock can leave the number blocked and allow another occurrence to
 arrive after the sample. If delivery terminates the process before the
 unblock returns, raise is never reached. GNU libc uses `tgkill` with the
 calling process and thread IDs. Musl temporarily blocks application
-signals, uses `tkill` with the calling thread ID, and restores the saved
+signals, uses `tkill` with the calling thread ID, and attempts to restore the saved
 mask. Each returning send leaves one raw reply. Zero acknowledges a
 send to that thread. A negative errno leaves the selected delivery
 unrequested, even though the wrapper can return the same fallback byte.
@@ -1784,9 +1785,7 @@ stopped process can return only after resumption.
 SIGKILL and SIGSTOP ignore disposition changes and cannot be blocked.
 The selected-signal law assumes an ordinary untraced process and stable
 ownership of its disposition and calling-thread mask. It accounts for
-expected job-control eligibility and returning operations. Musl's private
-mask save and restore use valid buffers and assume those kernel calls
-operate normally. Asynchronous activity, handler changes to the modeled
+expected job-control eligibility and returning operations. Asynchronous activity, handler changes to the modeled
 state, or interruption of the process can affect which prefix returns.
 The numeric return deliberately discards the libc errors. Its Kani ABI
 harness checks the singleton buffer through admission, required call

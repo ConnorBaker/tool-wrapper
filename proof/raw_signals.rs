@@ -193,10 +193,10 @@ pub(crate) trait MaskKernel: Timeline {
         -> (r:(RawMask,Ghost<PendingSample>))
         requires usable(how), private is Some ==> bytes == 8 && (how == 0 && copy_previous || how == 2 && !copy_previous),
         ensures -4095 <= r.0.word <= 0,
-            private is Some ==> r.0.word == 0,
+            private is Some && copy_previous ==> r.0.word == 0,
             final(self).chronology() == old(self).chronology().push({
                 let call = MaskCall { number,how,input,copy_previous,bytes };
-                if private is Some { Observation::PrivateMask(call,r.1@,private->Some_0) } else { Observation::Mask(call,r.0.word,r.1@) }
+                if private is Some { Observation::PrivateMask(call,r.1@,private->Some_0,r.0.word) } else { Observation::Mask(call,r.0.word,r.1@) }
             }),
             bytes != 8 ==> r.0.word == -22,
             final(self).blocked() == if r.0.word == 0 { changed(old(self).blocked(),how,input) } else { old(self).blocked() },
