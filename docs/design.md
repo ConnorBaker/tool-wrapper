@@ -330,7 +330,7 @@ When the report rules out editing, the output helpers preserve it in
 
 `into_cli_status` maps setup and supervision failures to their primary
 errors, launch failure to a diagnostic and 127, and a zero word with failed
-restoration to the restoration error. Other terminal words retain priority
+restoration to the first restoration error. Other terminal words retain priority
 over restoration. A normal exit supplies its code. A terminating signal
 requests reproduction in the wrapper after resource release. If it
 terminates the wrapper, there is no returning status. If propagation

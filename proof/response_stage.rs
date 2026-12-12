@@ -138,7 +138,7 @@ pub(super) open spec fn write_error<K:Namespace>(e:Error,source:Os<K>) -> bool {
 pub(super) proof fn failed<K:Kernel>(start:&LinuxDescriptors<K>, end:&LinuxDescriptors<K>,
     name:&[u8], image:Option<Seq<u8>>, failure:StoreError<Os<K>>)
     requires staged::store_error(start,end,name,image,failure),
-    ensures end.table()==start.table(), ({
+    ensures end.table()==start.table(), native_commit::restored_slots(&start.0,&end.0), ({
         let log=end.0.history();
         let i=start.0.history().len() as int;
         let e=failure.source;
@@ -163,11 +163,22 @@ pub(super) proof fn failed<K:Kernel>(start:&LinuxDescriptors<K>, end:&LinuxDescr
         }
     }),
 {
-    assert forall|io:K,fd:u32,d:int| #[trigger] crate::command_drop::closed_owner(&io,&end.0,fd,d)
-        implies end.0.history()==io.history().push(end.0.history().last())
-            && crate::command_drop::attempted(&end.0,io.history().len(),0,fd) by {
-        crate::command_drop::kept_on_close(&io,&end.0,fd,d);
-    }
+    assert(current_slots(&end.0) =~= current_slots(&start.0));
+}
+
+// A staged argument preserves each earlier slot at each observation.
+// A reserved writer adds a second binding to the same description.
+pub(super) open spec fn appended<K:Observations>(
+    before:&K,after:&K,owner:u32,writer:Option<u32>,
+) -> bool {
+    let prior=current_slots(before);
+    let end=current_slots(after);
+    let slot=end[owner];
+    let both=match writer { None=>prior, Some(fd)=>prior.insert(fd,slot) };
+    &&& native_commit::retains(before,after)
+    &&& end==both.insert(owner,slot) && slot.directory is None
+    &&& forall|i:int| before.history().len()<=i<=after.history().len() ==>
+        prior.submap_of(#[trigger] after.slots_at(i))
 }
 
 pub(super) trait Kernel: Namespace + Sized + Fcntl<Scoped<Self::File>, DuplicateFrame=Seq<(u32,int)>> {
@@ -217,8 +228,7 @@ impl<K: Kernel> LinuxDescriptors<K> {
         requires file.slot() <= i32::MAX, old(self).table().contains_key(file.slot()),
             old(self).table()[file.slot()].description == file.description(),
         ensures final(self).0.duplicate_frame() == old(self).0.duplicate_frame().push((file.slot(),file.description())),
-            crate::command_drop::closed_owner(&old(self).0,&final(self).0,file.slot(),file.description()),
-            native_commit::retains(&old(self).0,&final(self).0),
+            old(self).closes(final(self),file),
             final(self).table() == old(self).table().remove(file.slot()),
     {
         let ghost owner = file;
@@ -246,6 +256,18 @@ pub(super) open spec fn copy_reply<F:OpenFile>(reply:Result<F,Error>) -> native_
     }
 }
 
+// Keep the complete Linux slot, including any caller-owned directory
+// binding hidden by the public descriptor table.
+pub(super) open spec fn copy_slots<K:Observations,F:OpenFile,E>(
+    before:&K,after:&K,file:&F,r:Result<F,E>,
+) -> bool {
+    match r {
+        Err(_) => current_slots(after)==current_slots(before),
+        Ok(copy) => native_commit::duplicate_slots(current_slots(before),current_slots(after),
+            file.slot() as i32,3,true,copy.slot() as i64),
+    }
+}
+
 // Project the raw duplicate onto the public descriptor table.
 fn fcntl<F: OpenFile,K: Fcntl<F>>(io: &mut K, nr:u32, fd:&F, cmd:u32, min:i32) -> (raw:Raw<F>)
     requires nr == LINUX_FCNTL, cmd == 1030, min == 3,
@@ -255,6 +277,7 @@ fn fcntl<F: OpenFile,K: Fcntl<F>>(io: &mut K, nr:u32, fd:&F, cmd:u32, min:i32) -
         final(io).history() == old(io).history().push((
             Call::Duplicate(nr,fd.slot() as i32,cmd,min),native_commit::fd_word(raw.number))),
         native_commit::retains(old(io),final(io)),
+        copy_slots(old(io),final(io),fd,raw.result()),
         inheritance::duplicated_table(descriptor_table(old(io)),descriptor_table(final(io)),fd,raw.result()),
 {
     let raw = io.fcntl(nr,fd,cmd,min);
@@ -277,6 +300,7 @@ fn duplicate<F: OpenFile,K: Fcntl<F>>(io: &mut K, fd:&F, min:i32) -> (r:Result<F
         native_commit::retains(old(io),final(io)),
         final(io).history() == old(io).history().push((
             copy_call(fd.slot()),copy_reply(r))),
+        copy_slots(old(io),final(io),fd,r),
         inheritance::duplicated_table(descriptor_table(old(io)),descriptor_table(final(io)),fd,r),
 {
     let r = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/fcntl.rs"));
@@ -290,6 +314,7 @@ pub(super) fn above_stdio<F: OpenFile,K: Fcntl<F>>(io: &mut K, file:&F) -> (r: R
         native_commit::retains(old(io),final(io)),
         final(io).history() == old(io).history().push((
             copy_call(file.slot()),copy_reply(r))),
+        copy_slots(old(io),final(io),file,r),
         inheritance::duplicated_table(descriptor_table(old(io)),descriptor_table(final(io)),file,r),
 {
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/dup.rs"))
@@ -435,6 +460,7 @@ impl<K: Kernel> Duplicate for LinuxDescriptors<K> {
     open spec fn duplicate_scope(&self, after: &Self, file:&Self::File, result:Result<Self::File,Os<K>>) -> bool {
         &&& native_commit::retains(&self.0,&after.0)
         &&& self.0.duplicate_frame() == after.0.duplicate_frame()
+        &&& copy_slots(&self.0,&after.0,file,result)
         &&& result matches Err(error) ==> fd_error::<K>(error)
         &&& after.0.history() == self.0.history().push((
             copy_call(file.slot()),copy_reply(raw::<K,_>(result))))
@@ -449,12 +475,16 @@ impl<K: Kernel> Duplicate for LinuxDescriptors<K> {
 impl<'a,K: Kernel> Storage<&'a [u8]> for LinuxDescriptors<K> {
     open spec fn creates(&self, after:&Self, name:&'a [u8], r:Result<Self::File,Os<K>>) -> bool {
         &&& r matches Err(error) ==> fd_error::<K>(error)
+        &&& r matches Ok(file) ==> current_slots(&after.0)[file.slot()].directory is None
         &&& after.0.history() == self.0.history().push((Call::Memfd(LINUX_MEMFD,name@,1),copy_reply(raw::<K,_>(r))))
         &&& native_commit::opening(&self.0,&after.0,Call::Memfd(LINUX_MEMFD,name@,1),copy_reply(raw::<K,_>(r)))
     }
 
     open spec fn closes(&self, after:&Self,file:Self::File) -> bool {
-        crate::command_drop::closed_owner(&self.0,&after.0,file.slot(),file.description())
+        &&& crate::command_drop::closed_owner(&self.0,&after.0,file.slot(),file.description())
+        &&& native_commit::retains(&self.0,&after.0)
+        &&& after.0.history()==self.0.history().push(after.0.history().last())
+        &&& crate::command_drop::attempted(&after.0,self.0.history().len(),0,file.slot())
     }
 
     open spec fn writes(&self, prior:Self::File, file:Self::File, contents:Seq<u8>, r:Result<(),Os<K>>) -> bool {

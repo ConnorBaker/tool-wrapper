@@ -331,6 +331,10 @@ verus! {
             entry::returned(entry, callback, byte), entry.len() >= 3,
             entry[2] matches entry::Event::Called(_, _, r) && r == forwarded,
         ensures
+            forall|error:E| (#[trigger] report.cli_error(error)
+                || state == completion::CompletionState::Completed(completed_callback,Err(error)))
+                == (byte == 1 && entry.len() == 4 && entry[3] == entry::Event::Reported(error)),
+            report.outcome is LaunchFailed ==> byte == 127 && entry.len() == 3,
             byte == match outcome {
                 Ok(child::Outcome::LaunchFailed(_)) => entry::LAUNCH_FAILED as u8,
                 Ok(child::Outcome::Exited(status)) if !(state matches completion::CompletionState::Completed(_,Err(_))) =>

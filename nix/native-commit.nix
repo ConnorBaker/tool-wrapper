@@ -297,7 +297,7 @@ runCommand "native-publication-commit" { } ''
       sed '1,/^) -> Result<R, Rejection<E>> {/d;$d' |
       sed -e '/^    proof_decl!/d; /^    proof! {/,/^    }/d' \
         -e 's/admit(io, file, Some(expected))/admit_native(io, abi, file, expected).map_err(admission_error)/' \
-        -e '/^    let reply =/i\proof_decl! { let ghost prepared = io.kernel; } proof! { *called = Ghost(Some(io.kernel.history().len() as int)); }' \
+        -e '/^    let reply =/i\proof_decl! { let ghost prepared = io.kernel; } proof! { *called = Ghost(Some(prepared)); }' \
         -e 's/io.invoke(file, size, editor)/editor.invoke(\&mut io.kernel, file, size, verified)/' \
         -e '/^    let reply =/a\proof! { retained_after_preparation(\&baseline,\&prepared,\&io.kernel,file.descriptor); }'
     echo '}'

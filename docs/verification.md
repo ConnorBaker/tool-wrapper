@@ -81,8 +81,9 @@ rules out. The [assumptions](#obligations-by-owner) apply across entries.
 
 - **Completion.** [RunReport](../src/process/launch.rs) keeps the primary
   outcome and restoration results separate. [CLI conversion](../proof/report_cli.rs)
-  attempts a diagnostic for a launch error and returns 127. A child exit
-  of 127 needs no such diagnostic. [Exit handling](../src/process/completion.rs)
+  preserves the setup error even when rollback fails. Launch failure
+  calls for a diagnostic and 127. Child exit 127 skips that diagnostic.
+  [Exit handling](../src/process/completion.rs)
   attempts to re-raise a terminating signal. [Kani](../proof/exit_status.rs)
   checks the requests and the `128 + signal` fallback.
 
@@ -121,21 +122,21 @@ hooks must preserve any binding the application relies on.
 ### Inputs and response files
 
 - **Paths.** [Directory alias selection](../proof/public_files.rs) uses
-  the supplied rules on one working-directory observation. A candidate
-  must be absolute. Comparing metadata to itself instead of checking both
-  device and inode against `.` fails the proof.
-  [Environment lookup](../proof/public_values_environment.rs) checks the
-  selected bytes under one read guard.
+  one [environment snapshot](../proof/public_values_environment.rs)
+  for configured rules. Invalid configuration skips cwd and metadata lookup.
+  The device and inode of an absolute candidate must match `.`. Two
+  native lookups cannot count as one observation.
 
 - **Reads.** [Regular input](../proof/response_input.rs) uses one slot
   for measurement, rewind and read, then releases it. A failed read keeps
   the accepted byte prefix in the model and leaves the budget unchanged.
 
 - **Staging.** [Anonymous inputs](../proof/response_stage.rs) write the
-  requested bytes and retain the exact slot named by the procfs path.
-  [Storage checks](../proof/response_storage.rs) catch leaking a candidate
-  after a partial write. The [rewrite proof](../proof/public_files.rs)
-  resumes with the state left by the editor or its destructor.
+  requested bytes and bind the procfs path to its retained slot.
+  Reserve keeps a distinct writer. Losing an existing directory binding
+  or [leaking a candidate](../proof/response_storage.rs) on failure breaks
+  the proof. [Rewrite](../proof/public_files.rs) resumes with the state
+  left by the editor or its destructor.
 
 - **Traversal.** [Visit and rewrite](../proof/response_walker.rs) check
   the reached callbacks in order, including repeated words, relative
@@ -156,6 +157,11 @@ hooks must preserve any binding the application relies on.
   errno, changing a word index or formatting a cause twice fails.
 
 ### Outputs and scratch space
+
+- **Editor input.** [Admission](../proof/native_publication_io.rs)
+  links the regular file, size and flags to the [callback](../proof/public_producer_direct.rs).
+  Substituting a different open description with the same number and size
+  fails even if cleanup has already closed the slot.
 
 - **Direct edits.** [Generated files and producers](../proof/public_producer_direct.rs)
   require a new or changed, singly linked regular entry matching the open file.
@@ -252,14 +258,6 @@ exercises failed copy, sync and exchange.
 
 ### Open connections
 
-- Connect the environment read to the same map used during alias lookup.
-  Show that one recorded metadata observation cannot hide two native calls.
-- Derive CLI error priority from the original command report. A failing
-  rollback must leave the setup error primary.
-- Show that the file supplied to an editor came from the same admission
-  history. A matching descriptor number and size alone are insufficient.
-- Carry complete slot bindings through anonymous input creation,
-  duplication, write failure and cleanup.
 - Check the remaining correspondence between the pinned source projections,
   build configuration and actual instructions of the static executable.
   The [linked image check](../nix/tests/linked-startup.rs) inspects selected instructions.

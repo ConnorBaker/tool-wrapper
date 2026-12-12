@@ -53,7 +53,7 @@ pub(crate) trait Kernel: OpenFile {
 pub(crate) struct Scoped<K:Kernel>(pub(crate) K);
 
 impl<K: Kernel> OpenFile for Scoped<K> {
-    closed spec fn slot(&self) -> u32 { self.0.slot() }
+    open spec fn slot(&self) -> u32 { self.0.slot() }
     closed spec fn description(&self) -> int { self.0.description() }
     closed spec fn bytes(&self) -> Seq<u8> { self.0.bytes() }
     closed spec fn offset(&self) -> int { self.0.offset() }

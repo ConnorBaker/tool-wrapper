@@ -776,8 +776,7 @@ trait Environment: Namespace + Sized {
 // fallback directory walk must not borrow an already occupied descriptor.
 spec fn directory_frame<N:Environment>(cwd:&Cwd<N::Directory>,io:&N) -> bool {
     &&& N::Directory::libc().abi()==crate::native_task::HOST
-    &&& forall|fd:i32| fd>=0 && native_commit::current_slots(io).contains_key(fd as u32)
-        ==> #[trigger] cwd.live().contains(fd)
+    &&& cwd.covers(io)
 }
 
 spec fn empty_source<N:Environment>(e:Os<N>) -> bool {

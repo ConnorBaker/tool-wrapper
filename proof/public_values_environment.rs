@@ -15,12 +15,12 @@ pub(crate) type Rows = Option<Seq<Bytes>>;
 #[derive(Clone, Copy)]
 enum Libc { Gnu, Musl }
 
-pub(super) struct Guard<'a> {
+pub(crate) struct Guard<'a> {
     rows: Option<&'a [&'a [u8]]>,
     libc: Libc,
 }
 
-pub(super) closed spec fn raw_rows(guard: Guard<'_>) -> Rows {
+pub(crate) closed spec fn raw_rows(guard: Guard<'_>) -> Rows {
     match guard.rows { None => None, Some(rows) => Some(rows.deep_view()) }
 }
 
@@ -30,7 +30,7 @@ pub(crate) open spec fn c_row(row: Bytes) -> bool {
 
 // A cooperating writer can replace the environment between lock acquisitions.
 // Each acquisition supplies only the rows protected by that guard.
-pub(super) trait Environment {
+pub(crate) trait Environment {
     spec fn reads(&self) -> Seq<(Bytes, Rows)>;
     fn read_lock(&mut self, key: Ghost<Bytes>) -> (guard: Guard<'_>)
         ensures final(self).reads() == old(self).reads().push((key@,raw_rows(guard))),

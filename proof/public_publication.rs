@@ -177,26 +177,26 @@ pub(super) open spec fn reported_edit<E,W>(report:RunResult<E,W>)->Option<Result
 }
 
 pub(super) open spec fn edited<P:NativePath,C:Editor>(
-    log:Seq<publication::Event<P,native_commit::File,C,Error>>,editor:C,answer:Option<Result<(),Error>>,
+    archive:&C::Io,log:Seq<publication::Event<P,native_commit::File,C,Error>>,editor:C,answer:Option<Result<(),Error>>,
 )->bool {
     &&& answer matches Some(value) ==> log.len()>2 &&
         (log[2] matches publication::Event::Edit(file,size,c,Ok(r)) && c==editor && r==value &&
-            crate::native_publication_io::invocation(c,file,size,r))
+            crate::native_publication_io::invocation(archive,c,file,size,r))
     &&& forall|i:int| 0<=i<log.len() ==>
         (#[trigger] log[i] matches publication::Event::Edit(_,_,c,Ok(r)) ==> i==2 && c==editor && answer==Some(r))
 }
 
 #[verifier::spinoff_prover]
 proof fn stage_edit<I:NativeIo,P:NativePath,C:Editor<Io=I>>(
-    fs:&Native<I,P,C>,pending:Pending<P>,editor:C,result:Result<(),PublicationError<Error>>,
+    archive:&I,fs:&Native<I,P,C>,pending:Pending<P>,editor:C,result:Result<(),PublicationError<Error>>,
 )
-    requires fs.native_receipts(),
-        publication::finished(fs.events(),pending.0.staged,pending.0.destination,pending.0.mode,editor,result),
-    ensures edited(fs.events(),editor,editor_result(result)),
+    requires fs.native_receipts(), fs.publication_descriptors(), publication::owner_operands(fs.events()),
+        native_commit::retains(&fs.actor(),archive), publication::finished(fs.events(),pending.0.staged,pending.0.destination,pending.0.mode,editor,result),
+    ensures edited(archive,fs.events(),editor,editor_result(result)),
 {
     let log=fs.events();
     if log.len()>2 {
-        fs.editor_at(2);
+        fs.editor_at(archive);
         if let publication::Event::Edit(_,_,_,Ok(Ok(value)))=log[2] { assert(value==()); }
     }
 }
@@ -211,7 +211,7 @@ impl<P:NativePath> Pending<P> {
         ensures ({
             let (closed, cleanup) = r.2@;
             &&& publication::finished(closed.events(),self.0.staged,self.0.destination,self.0.mode,edit,r.0.outcome)
-            &&& edited(closed.events(),edit,editor_result(r.0.outcome))
+            &&& edited(&r.1,closed.events(),edit,editor_result(r.0.outcome))
             &&& publication::commit_operands(closed.events(),self.0.staged,self.0.destination,self.0.mode)
             &&& publication::owner_operands(closed.events()) && closed.retired()
             &&& closed.publication_descriptors() && closed.native_receipts()
@@ -229,7 +229,6 @@ impl<P:NativePath> Pending<P> {
         let outcome = pinned!("publish.rs");
         proof {
             fs.prove_native_receipts();
-            stage_edit(fs,self,edit,outcome);
             fs.prove_native_commit(self.0.staged,self.0.destination,self.0.mode);
             fs.prove_publication_descriptors();
             fs.retirement_slots();
@@ -239,6 +238,7 @@ impl<P:NativePath> Pending<P> {
         let r = pinned!("publish-close.rs");
         proof {
             cleanup_retains(&closed.actor(),&r.1,target,self.0._directory.path@,r.2@.1);
+            stage_edit(&r.1,&closed,self,edit,outcome);
             closed.archive(&r.1);
             closed.scope_target();
             started.scope_target();
@@ -415,7 +415,7 @@ pub(super) fn finish_observed_stage<I:NativeIo+CleanupView,P:NativePath,C:Discar
         stage.2.scope() == Native::<I,P,C>::start_scope(&stage.2.actor(),stage.2.libc_target()),
         !stage.0._directory.disable_cleanup, !stage.0._directory.path@.contains(0u8),
     ensures staged_completion(report,&stage,r.0,&r.1,r.2@),
-        edited(r.2@.0.events(),stage.1,reported_edit(r.0)),
+        edited(&r.1,r.2@.0.events(),stage.1,reported_edit(r.0)),
         native_commit::retains(&stage.2.actor(),&r.1),
 {
     let (reserved,edit,native) = stage;

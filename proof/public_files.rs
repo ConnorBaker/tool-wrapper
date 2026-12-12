@@ -7,14 +7,18 @@ use crate::response_input::{
     self,
     response_open::{Namespace, Os, RegularInput, read_regular},
 };
-use crate::response_stage::{Kernel, LinuxDescriptors, descriptor_table};
+use crate::response_stage::{self, Kernel, LinuxDescriptors, appended, descriptor_table};
 use crate::{
     file_identity::{Entry, FileIdentity, same_identity},
-    native_commit::{self, Abi, Call, Observations, Reply},
+    native_commit::{self, Abi, Call, Observations, Reply, current_slots, restored_slots},
     native_direct_output::{PathIo, entry_follow, followed_entry},
     native_metadata::{Stat, file_identity},
     path_coordinates::{WorkingDirectory, cwd_effect},
-    remap::{self, mapped, mapped_directory},
+    public_values::{
+        self, PathPrefixMap, Rules,
+        environment::{Environment, lookup},
+    },
+    remap::{self, Directories, mapped, mapped_directory},
 };
 use crate::{
     inputs, read_budget,
@@ -64,8 +68,23 @@ fn anonymous_file<K:Kernel>(storage:&mut Stage<K>, name:&[u8]) -> (r:Result<Scop
 fn reserve<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8]) -> (r:Reserved<K>)
     ensures old(storage).releases().is_prefix_of(final(storage).releases()),
         inputs::reserved(old(storage),final(storage),name,old(files).0@,final(files).0@,r),
+        match r {
+            Err(_) => restored_slots(&old(storage).0,&final(storage).0),
+            Ok((_,writer)) => appended(&old(storage).0,&final(storage).0,final(files).0@.last().slot(),Some(writer.slot())),
+        },
 {
-    include!(concat!(env!("RUST_RESPONSE_STAGE"), "/public_reserve.rs"))
+    let result=include!(concat!(env!("RUST_RESPONSE_STAGE"), "/public_reserve.rs"));
+    proof {
+        match &result {
+            Err(e) => response_stage::failed(old(storage),storage,name,None,*e),
+            Ok((_,writer)) => {
+                let made=choose|made:Stage<K>| #[trigger] staged::created(old(storage),&made,name,Ok(*writer))
+                    && staged::copied(&made,storage,writer,Ok(*files.0@.last()));
+                native_commit::retain(&old(storage).0,&made.0,&storage.0);
+            },
+        }
+    }
+    result
 }
 
 type Edit<E> = Result<Option<Vec<u8>>,E>;
@@ -122,8 +141,10 @@ spec fn rewritten<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
                         Ok(None) => r==Ok(None) && out==files && end==ready,
                         Ok(Some(image)) => match r {
                             Ok(Some(p)) => staged::stored(files.0@,out.0@,image@,Result::<_,StoreError<Os<K>>>::Ok(p))
-                                && staged::store_success(&ready,&end,name,image@,*out.0@.last()),
-                            Err(RewriteError::Store(e)) => out.0@==files.0@ && staged::store_error(&ready,&end,name,Some(image@),e),
+                                && staged::store_success(&ready,&end,name,image@,*out.0@.last())
+                                && appended(&ready.0,&end.0,out.0@.last().slot(),None),
+                            Err(RewriteError::Store(e)) => out.0@==files.0@ && staged::store_error(&ready,&end,name,Some(image@),e)
+                                && restored_slots(&ready.0,&end.0),
                             _ => false,
                         },
                     },
@@ -141,19 +162,19 @@ proof fn rewrite_scope<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
     ensures ({
         let start=reader.origin().1;
         let i=reader.actor().history().len() as int;
-        let later=crate::native_directory::descriptors(end.0.slots_at(i+1));
+        let later=end.0.slots_at(i+1);
         &&& native_commit::retains(&start,&end.0) && native_commit::retains(&reader.actor(),&end.0)
-        &&& i<end.0.history().len() && end.0.slots_at(i)==native_commit::current_slots(&start)
+        &&& i<end.0.history().len() && end.0.slots_at(i)==current_slots(&start)
         &&& end.0.history()[i].0 matches Call::RewriteReturned(bytes)
             && (bytes is None) == (r matches Err(RewriteError::Read(_)))
         &&& match r {
             Ok(Some(path)) => {
                 let fd=out.0@.last().slot();
                 &&& out.0@.len()==files.0@.len()+1 && staged::names_slot(path@,fd)
-                &&& !later.contains_key(fd) && end.table().contains_key(fd)
-                &&& later.submap_of(end.table())
+                &&& !later.contains_key(fd) && current_slots(&end.0).contains_key(fd)
+                &&& later.submap_of(current_slots(&end.0))
             },
-            _ => out.0@==files.0@ && end.table()==later,
+            _ => out.0@==files.0@ && current_slots(&end.0)==later,
         }
         &&& !(r matches Ok(Some(_))) && !(r matches Err(RewriteError::Store(_))) ==> end.0.history().len()==i+1
     }),
@@ -167,14 +188,8 @@ proof fn rewrite_scope<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
     let i=done.history().len() as int;
     assert(cut.history().len()==i+1);
     assert(end.0.history()[i]==cut.history()[i]);
-    assert(end.0.slots_at(i+1)==native_commit::current_slots(&cut));
-    if let Ok(Some(path))=r {
-        let fd=out.0@.last().slot();
-        assert forall|s:u32| ready.table().contains_key(s)
-            implies end.table().contains_key(s) && (#[trigger] end.table()[s])==ready.table()[s] by {
-            assert(s!=fd);
-        }
-    }
+    assert(end.0.slots_at(i+1)==current_slots(&cut));
+    assert(current_slots(&cut).submap_of(current_slots(&end.0)));
 }
 
 fn stage_rewrite<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
@@ -198,8 +213,21 @@ pub(crate) fn stage<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&
         old(storage).releases().is_prefix_of(final(storage).releases()),
         r matches Err(e) ==> staged::store_error(old(storage),final(storage),name,Some(contents@),e),
         r is Ok ==> staged::store_success(old(storage),final(storage),name,contents@,*final(files).0@.last()),
+        match r {
+            Err(_) => restored_slots(&old(storage).0,&final(storage).0),
+            Ok(_) => appended(&old(storage).0,&final(storage).0,final(files).0@.last().slot(),None),
+        },
 {
-    include!(concat!(env!("RUST_RESPONSE_STAGE"), "/public_stage.rs"))
+    let result=include!(concat!(env!("RUST_RESPONSE_STAGE"), "/public_stage.rs"));
+    proof {
+        if let Err(e)=&result { response_stage::failed(old(storage),storage,name,Some(contents@),*e); }
+        else {
+            let fd=files.0@.last().slot();
+            let end=current_slots(&storage.0);
+            assert(end =~= current_slots(&old(storage).0).insert(fd,end[fd]));
+        }
+    }
+    result
 }
 
 pub(super) open spec fn ascii(bytes:Seq<u8>) -> bool {
@@ -256,39 +284,61 @@ pub(super) fn descriptor_path<U:Utf8>(raw:i32) -> (path:Vec<u8>)
     path
 }
 
-fn descriptor_file<U:Utf8,K:pwrite::Kernel>(file:&K) -> (path:Vec<u8>)
+fn descriptor_file<U:Utf8,K:pwrite::Kernel>(file:&Scoped<K>) -> (path:Vec<u8>)
     ensures staged::names_slot(path@,file.slot()),
 {
-    descriptor_path::<U>(file.descriptor())
+    descriptor_path::<U>(file.0.descriptor())
 }
 
 type Bytes = Seq<u8>;
-type Rules = Seq<(Bytes,Bytes)>;
-type Sample<E> = (Bytes,Result<Entry,E>);
-type Receipt = (Sample<i32>, Seq<(Call,Reply)>);
-
-pub(crate) trait Follow {
-    type Error;
-    spec fn samples(&self) -> Seq<Sample<Self::Error>>;
-    spec fn connected(&self) -> bool;
-
-    fn stat(&mut self, path: &[u8]) -> (reply: Result<Entry,Self::Error>)
-        requires old(self).connected(),
-        ensures final(self).connected(), final(self).samples() == old(self).samples().push((path@,reply));
-}
+type Calls = Seq<(Call,Reply)>;
+type Receipt = (Bytes,(Result<Entry,i32>,Calls));
 
 spec fn bytes(path: Option<Vec<u8>>) -> Option<Bytes> {
     match path { Some(path) => Some(path@), None => None }
 }
 
-impl<S: Follow> remap::Directories for S {
-    type Status = Result<Entry,S::Error>;
+spec fn calls(receipts:Seq<Receipt>) -> Calls
+    decreases receipts.len(),
+{
+    if receipts.len() == 0 { Seq::empty() }
+    else { calls(receipts.drop_last()) + receipts.last().1.1 }
+}
 
-    closed spec fn samples(&self) -> Seq<Sample<S::Error>> { Follow::samples(self) }
-    closed spec fn connected(&self) -> bool { Follow::connected(self) }
+proof fn append(a:Seq<Receipt>,b:Seq<Receipt>)
+    ensures calls(a+b) == calls(a)+calls(b),
+    decreases b.len(),
+{
+    if b.len()==0 { assert(a+b =~= a); }
+    else {
+        assert((a+b).drop_last() =~= a+b.drop_last());
+        append(a,b.drop_last());
+        assert(calls(a+b) =~= calls(a)+calls(b));
+    }
+}
+
+struct NativeFollow<I:PathIo> {
+    io:I,
+    abi:Abi,
+    base:Ghost<I>,
+    receipts:Ghost<Seq<Receipt>>,
+}
+
+impl<I:PathIo> Directories for NativeFollow<I> {
+    type Status = (Result<Entry,i32>,Calls);
+    type Origin = (Abi,I);
+    closed spec fn samples(&self) -> Seq<Receipt> { self.receipts@ }
+    closed spec fn origin(&self) -> Self::Origin { (self.abi,self.base@) }
+
+    closed spec fn connected(&self) -> bool {
+        &&& self.io.history() == self.base@.history() + calls(self.receipts@)
+        &&& native_commit::unchanged_slots(&self.base@,&self.io)
+        &&& forall|i:int| 0 <= i < self.receipts@.len() ==>
+            #[trigger] followed_entry(self.abi,self.receipts@[i].0,self.receipts@[i].1.1,self.receipts@[i].1.0)
+    }
 
     closed spec fn identity_of(status: Self::Status) -> Option<FileIdentity> {
-        match status { Ok(s) => Some(s.version.sampled_identity()), Err(_) => None }
+        match status.0 { Ok(s) => Some(s.version.sampled_identity()), Err(_) => None }
     }
 
     fn identity(&mut self, path: &[u8]) -> (id: Option<FileIdentity>) {
@@ -296,66 +346,62 @@ impl<S: Follow> remap::Directories for S {
     }
 }
 
-spec fn calls(receipts:Seq<Receipt>) -> Seq<(Call,Reply)>
-    decreases receipts.len(),
-{
-    if receipts.len() == 0 { Seq::empty() }
-    else { calls(receipts.drop_last()) + receipts.last().1 }
-}
-
-struct NativeFollow<I:PathIo> {
-    io:I,
-    abi:Abi,
-    base:Ghost<Seq<(Call,Reply)>>,
-    receipts:Ghost<Seq<Receipt>>,
-}
-
 impl<I:PathIo> NativeFollow<I> {
-    spec fn observes(&self) -> bool {
-        self.io.history() == self.base@ + calls(self.receipts@)
-            && forall|i:int| 0 <= i < self.receipts@.len() ==>
-                #[trigger] followed_entry(self.abi,self.receipts@[i].0.0,self.receipts@[i].1,self.receipts@[i].0.1)
+    spec fn start(io:I,abi:Abi) -> Self {
+        NativeFollow { io, abi, base:Ghost(io), receipts:Ghost(Seq::empty()) }
     }
 
     fn new(io:I,abi:Abi) -> (view:Self)
-        ensures Follow::samples(&view).len() == 0, view.observes(), view.io == io, view.abi == abi,
+        ensures view.connected(), view==Self::start(io,abi),
     {
-        let ghost base = io.history();
-        NativeFollow { io, abi, base:Ghost(base), receipts:Ghost(Seq::empty()) }
-    }
-}
-
-impl<I:PathIo> Follow for NativeFollow<I> {
-    type Error = i32;
-
-    closed spec fn samples(&self) -> Seq<Sample<i32>> {
-        self.receipts@.map_values(|receipt:Receipt| receipt.0)
+        NativeFollow { io, abi, base:Ghost(io), receipts:Ghost(Seq::empty()) }
     }
 
-    closed spec fn connected(&self) -> bool { self.observes() }
-
-    fn stat(&mut self,path:&[u8]) -> (reply:Result<Entry,i32>) {
+    fn stat(&mut self,path:&[u8]) -> (reply:Result<Entry,i32>)
+        requires old(self).connected(),
+        ensures final(self).connected(), final(self).origin()==old(self).origin(),
+            final(self).samples() == old(self).samples().push((path@,(reply,final(self).samples().last().1.1))),
+    {
         let ghost before = self.io.history();
         let ghost receipts = self.receipts@;
         let reply = entry_follow(&mut self.io,self.abi,path);
         proof {
             let suffix = self.io.history().skip(before.len() as int);
-            let record:Receipt = ((path@,reply),suffix);
-            self.receipts = Ghost(receipts.push(record));
+            self.receipts = Ghost(receipts.push((path@,(reply,suffix))));
             assert(self.receipts@.drop_last() =~= receipts);
             assert(self.io.history() =~= before+suffix);
-            assert(self.io.history() =~= self.base@+calls(self.receipts@));
-            assert(Follow::samples(self) =~= receipts.map_values(|receipt:Receipt| receipt.0).push(record.0));
+            assert(self.io.history() =~= self.base@.history()+calls(self.receipts@));
+            native_commit::frame_slots(&self.base@,&old(self).io,&self.io);
             assert forall|i:int| 0 <= i < self.receipts@.len() implies
-                #[trigger] followed_entry(self.abi,self.receipts@[i].0.0,self.receipts@[i].1,self.receipts@[i].0.1) by {
+                #[trigger] followed_entry(self.abi,self.receipts@[i].0,self.receipts@[i].1.1,self.receipts@[i].1.0) by {
                     if i < receipts.len() { assert(self.receipts@[i] == receipts[i]); }
                 };
         }
         reply
     }
-}
 
-struct PathPrefixMap(Vec<(Vec<u8>,Vec<u8>)>);
+    spec fn extends(&self,after:&Self) -> bool {
+        &&& after.connected() && self.origin()==after.origin()
+        &&& self.samples().is_prefix_of(after.samples())
+        &&& after.io.history() == self.io.history()+calls(after.samples().skip(self.samples().len() as int))
+        &&& native_commit::unchanged_slots(&self.io,&after.io)
+    }
+
+    proof fn extend(&self,after:&Self)
+        requires self.connected(), after.connected(), self.origin()==after.origin(),
+            self.samples().is_prefix_of(after.samples()),
+        ensures self.extends(after),
+    {
+        let more = after.samples().skip(self.samples().len() as int);
+        assert(self.samples()+more =~= after.samples());
+        append(self.samples(),more);
+        assert(after.io.history() =~= self.io.history()+calls(more));
+        assert forall|i:int| 0<=i<=self.io.history().len()
+            implies #[trigger] after.io.slots_at(i) == self.io.slots_at(i) by {
+                if i<=self.base@.history().len() { assert(after.io.slots_at(i)==self.base@.slots_at(i)); }
+            }
+    }
+}
 
 const ERANGE: i32 = 34;
 type CwdSample = (usize, Result<Seq<u8>,i32>, Seq<Observation>);
@@ -388,6 +434,12 @@ pub(crate) struct Cwd<K> { kernel: K, calls: Ghost<Seq<CwdSample>> }
 
 impl<K:CwdKernel> Cwd<K> {
     pub(crate) closed spec fn live(&self) -> Set<i32> { self.kernel.live() }
+
+    // A fallback walk must treat every descriptor held by the caller as live.
+    pub(crate) open spec fn covers<I:Observations>(&self,io:&I) -> bool {
+        forall|fd:i32| fd>=0 && native_commit::current_slots(io).contains_key(fd as u32)
+            ==> #[trigger] self.live().contains(fd)
+    }
 
     pub(crate) proof fn preserved(before:Self,after:Self)
         requires cwd_effect(before,after),
@@ -476,10 +528,10 @@ impl<K:CwdKernel> WorkingDirectory for Cwd<K> {
 }
 
 
-fn working_directory<S: Follow>(paths: &PathPrefixMap, cwd: &[u8], status: &mut S)
+fn working_directory<S: Directories>(paths: &PathPrefixMap, cwd: &[u8], status: &mut S)
     -> (result: Option<Vec<u8>>)
     requires old(status).connected(),
-    ensures final(status).connected(),
+    ensures final(status).connected(), final(status).origin()==old(status).origin(),
         old(status).samples().is_prefix_of(final(status).samples()),
         mapped_directory(mapped(paths.0.deep_view(),cwd@),
             remap::identities::<S>(final(status).samples().skip(old(status).samples().len() as int)),bytes(result)),
@@ -487,40 +539,70 @@ fn working_directory<S: Follow>(paths: &PathPrefixMap, cwd: &[u8], status: &mut 
     include!(concat!(env!("PUBLIC_FILES"), "/directory.rs"))
 }
 
-fn mapped_working_directory<C: WorkingDirectory,S: Follow>(
+// The map decoded by the public API is also the map used for cwd aliases.
+spec fn alias<S:Directories,E>(rules:Rules,cwd:Result<Bytes,E>,before:&S,after:&S,answer:Option<Vec<u8>>) -> bool {
+    &&& after.connected() && before.origin()==after.origin() && before.samples().is_prefix_of(after.samples())
+    &&& match cwd {
+        Err(_) => after.samples() == before.samples() && answer is None,
+        Ok(path) => crate::path_coordinates::clean_root(path) &&
+            mapped_directory(mapped(rules,path),
+                remap::identities::<S>(after.samples().skip(before.samples().len() as int)),bytes(answer)),
+    }
+}
+
+fn mapped_working_directory<C: WorkingDirectory,S: Directories>(
     paths: &PathPrefixMap, cwd_source: &mut C, status: &mut S,
 ) -> (result: Option<Vec<u8>>)
     requires old(status).connected(),
-    ensures final(status).connected(),
+    ensures C::sampled(*old(cwd_source),*final(cwd_source)),
         final(cwd_source).observations().len() == old(cwd_source).observations().len() + 1,
         final(cwd_source).observations().drop_last() == old(cwd_source).observations(),
-        old(status).samples().is_prefix_of(final(status).samples()),
-        match final(cwd_source).observations().last() {
-            Err(_) => final(status).samples() == old(status).samples() && result is None,
-            Ok(cwd) => crate::path_coordinates::clean_root(cwd) &&
-                mapped_directory(mapped(paths.0.deep_view(),cwd),
-                    remap::identities::<S>(final(status).samples().skip(old(status).samples().len() as int)),bytes(result)),
-        },
+        alias(paths.0.deep_view(),final(cwd_source).observations().last(),old(status),final(status),result),
 {
     include!(concat!(env!("PUBLIC_FILES"), "/mapped.rs"))
 }
 
-fn mapped_native<K:CwdKernel,S:Follow>(
-    paths: &PathPrefixMap, cwd_source: &mut Cwd<K>, status: &mut S,
+spec fn native_alias<K:CwdKernel,I:PathIo>(rules:Rules,before:&Cwd<K>,after:&Cwd<K>,
+    prior:&NativeFollow<I>,status:&NativeFollow<I>,answer:Option<Vec<u8>>) -> bool {
+    &&& prior.extends(status)
+    &&& before.live() == after.live()
+    &&& cwd_capture(K::libc(),before.calls@,after.calls@,after.calls@.last().1)
+    &&& alias(rules,after.calls@.last().1,prior,status,answer)
+}
+
+fn mapped_native<K:CwdKernel,I:PathIo>(
+    paths: &PathPrefixMap, cwd_source: &mut Cwd<K>, status: &mut NativeFollow<I>,
 ) -> (result: Option<Vec<u8>>)
     requires old(status).connected(),
-    ensures final(status).connected(),
-        cwd_capture(K::libc(),old(cwd_source).calls@,final(cwd_source).calls@,
-            final(cwd_source).calls@.last().1),
-        old(status).samples().is_prefix_of(final(status).samples()),
-        match final(cwd_source).calls@.last().1 {
-            Err(_) => final(status).samples() == old(status).samples() && result is None,
-            Ok(path) => crate::path_coordinates::clean_root(path) &&
-                mapped_directory(mapped(paths.0.deep_view(),path),
-                    remap::identities::<S>(final(status).samples().skip(old(status).samples().len() as int)),bytes(result)),
+    ensures native_alias(paths.0.deep_view(),old(cwd_source),final(cwd_source),old(status),final(status),result),
+{
+    let result = mapped_working_directory(paths,cwd_source,status);
+    proof { old(status).extend(status); }
+    result
+}
+
+// A client may ask for the alias immediately after reading configuration.
+// Invalid configuration has no cwd or metadata observations.
+fn configured_alias<K:CwdKernel,I:PathIo>(
+    environment:&mut impl Environment, cwd:&mut Cwd<K>, io:I,
+) -> (r:(Result<Option<Vec<u8>>,public_values::Error>,NativeFollow<I>))
+    ensures final(environment).reads() == old(environment).reads().push(
+                (b"BUILD_PATH_PREFIX_MAP"@,final(environment).reads().last().1)),
+        r.1.origin()==(K::libc().abi(),io),
+        old(cwd).covers(&io) ==> final(cwd).covers(&r.1.io),
+        match public_values::decoded(lookup(final(environment).reads().last().1,
+            b"BUILD_PATH_PREFIX_MAP"@).unwrap_or(Seq::empty())) {
+            Err(e) => r.0==Err(e) && *old(cwd)==*final(cwd) && r.1.io==io && r.1.samples().len()==0,
+            Ok(rules) => r.0 matches Ok(path) && native_alias(rules,old(cwd),final(cwd),
+                &NativeFollow::start(io,K::libc().abi()),&r.1,path),
         },
 {
-    include!(concat!(env!("PUBLIC_FILES"), "/mapped.rs"))
+    let mut status = NativeFollow::new(io,cwd.kernel.target().architecture());
+    let result = match PathPrefixMap::from_environment(environment) {
+        Err(e) => Err(e),
+        Ok(paths) => Ok(mapped_native(&paths,cwd,&mut status)),
+    };
+    (result,status)
 }
 
 fn same_file(a: &Stat, b: &Stat) -> (same: bool)
@@ -530,13 +612,18 @@ fn same_file(a: &Stat, b: &Stat) -> (same: bool)
 }
 
 fn special_file<I:PathIo>(path: &[u8], status: &mut NativeFollow<I>) -> (special: bool)
-    requires Follow::connected(old(status)),
-    ensures Follow::connected(final(status)), final(status).samples().drop_last() == old(status).samples(),
+    requires old(status).connected(),
+    ensures old(status).extends(final(status)), final(status).samples().drop_last() == old(status).samples(),
         final(status).samples().len() == old(status).samples().len() + 1,
         final(status).samples().last().0 == path@,
-        special == match final(status).samples().last().1 { Ok(info) => !info.regular, Err(_) => false },
+        special == match final(status).samples().last().1.0 { Ok(info) => !info.regular, Err(_) => false },
 {
-    include!(concat!(env!("PUBLIC_FILES"), "/special.rs"))
+    let result = include!(concat!(env!("PUBLIC_FILES"), "/special.rs"));
+    proof {
+        assert(old(status).samples().is_prefix_of(status.samples()));
+        old(status).extend(status);
+    }
+    result
 }
 
 }

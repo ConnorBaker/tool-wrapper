@@ -204,9 +204,14 @@ verus! {
                 ==> c==callback && callback.called(reply)
                     && r.1@.completed(&resources.scratch.after,callback,reply)
                     && r.0==match reply { Ok(()) => Ok(Some(0)), Err(e) => Err(e) }
-            &&& report.outcome matches launch::CommandResult::SupervisionFailed{error,..}
-                ==> r.0==Err(error) && resources.state==completion::CompletionState::ReleasedOnError(callback)
-                    && *signals==release.restored && exit is None
+            &&& forall|error:Error| #[trigger] report.cli_error(error) ==
+                (r.0==Err(error) && resources.state==completion::CompletionState::ReleasedOnError(callback)
+                    && *signals==release.restored && exit is None)
+            &&& (release.diagnostic is Some) == (report.outcome is LaunchFailed)
+            &&& report.outcome matches launch::CommandResult::LaunchFailed(error) ==>
+                release.diagnosed::<StderrWriter>(Some((name@,command.line.program(),error)))
+                && r.0==Ok(Some(127)) && resources.state==completion::CompletionState::Discarded(callback)
+                && *signals==release.restored && exit is None
             &&& report.outcome matches launch::CommandResult::Exited(status) ==> status.0!=0 ==> {
                 &&& resources.state==completion::CompletionState::Discarded(callback)
                 &&& r.0 matches Ok(code) && native_exit_signal::propagated(status,&release.restored,signals,exit,code)

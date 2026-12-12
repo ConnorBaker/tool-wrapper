@@ -4,7 +4,7 @@ use crate::child::{Outcome, WaitStatus};
 use crate::completion::LaunchDiagnostic;
 use crate::diagnostic_exit::WriteResult;
 use crate::entry::LAUNCH_FAILED;
-use crate::launch::Report;
+use crate::launch::{CommandResult, Report};
 use crate::native_diagnostic::{self as diag, ErrorLine};
 use crate::native_exit_signal::{self as signal, Boundary, CliResult, Frame, Receipt};
 use crate::reap::ChildCleanup;
@@ -59,16 +59,27 @@ verus! {
         }
     }
 
+    impl<E> Report<E> {
+        pub(super) open spec fn cli_error(self,error:E) -> bool {
+            ||| self.outcome == CommandResult::SetupFailed(error)
+            ||| self.outcome matches CommandResult::SupervisionFailed { error: original, .. } && original == error
+            ||| self.outcome == CommandResult::Exited(WaitStatus(0)) && self.restored() == Err(error)
+        }
+    }
+
     spec fn projected<E,S:Boundary,D:LaunchDiagnostic<Error=E>,const MUSL:bool>(
         report:Report<E>, restored:&Frame<S,MUSL>, live:&Frame<S,MUSL>, exit:Receipt<S>,
         before:&D, after:&D, result:CliResult<E>,
     ) -> bool {
-        match report.result() {
-            Err(error) => result == Err(error) && exit is None && restored == live && before == after,
-            Ok(Outcome::LaunchFailed(error)) => result == Ok(Some(LAUNCH_FAILED))
-                && exit is None && restored == live && after.reported(before,error),
-            Ok(Outcome::Exited(status)) => result matches Ok(code)
-                && signal::propagated(status,restored,live,exit,code) && before == after,
+        // Invert what the caller observes. The unprojected report, including
+        // a possible restoration failure, is the only source of each result.
+        match result {
+            Err(error) => exit is None && restored == live && before == after && report.cli_error(error),
+            Ok(code) if exit is None => code == Some(127) && restored == live
+                && (report.outcome matches CommandResult::LaunchFailed(error) && after.reported(before,error)),
+            Ok(code) => before == after && (report.outcome matches CommandResult::Exited(status)
+                && (status.0 != 0 || report.restored() is Ok)
+                && signal::propagated(status,restored,live,exit,code)),
         }
     }
 
@@ -99,11 +110,12 @@ verus! {
             let (report,release,retired,diagnostic) = r.1@;
             &&& release.returned(&pipes,&command,native_parent::borrowed(lease),old(signals),report,&retired)
             &&& release.diagnostic is None
-            &&& report.outcome matches crate::launch::CommandResult::Exited(status) ==> crate::owned_wait_status(release.stage,status)
+            &&& report.outcome matches CommandResult::Exited(status) ==> crate::owned_wait_status(release.stage,status)
             &&& projected(report,&release.restored,final(signals),final(exit)@,
                 &ReportLaunchFailure { writer:retired, attempt:Ghost(None) },&diagnostic,r.0)
-            &&& report.result() matches Ok(Outcome::Exited(status)) ==> crate::reaped_status(release.stage,report,status)
-            &&& r.0 == Ok(None) ==> (report.result() matches Ok(Outcome::Exited(status))
+            &&& final(exit)@ is Some ==> (report.outcome matches CommandResult::Exited(status)
+                && crate::reaped_status(release.stage,report,status))
+            &&& r.0 == Ok(None) ==> (report.outcome matches CommandResult::Exited(status)
                 && status.cause() is Signal && final(signals).signal_actor() is None)
         }),
     {

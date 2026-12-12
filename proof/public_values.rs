@@ -18,7 +18,7 @@ mod io {
 
 verus! {
 
-enum Error { Other(&'static str) }
+pub(super) enum Error { Other(&'static str) }
 
 impl Error {
     fn other(message: &'static str) -> (error: Self)
@@ -27,24 +27,24 @@ impl Error {
 }
 
 type Bytes = Seq<u8>;
-type Rules = Seq<(Bytes, Bytes)>;
+pub(super) type Rules = Seq<(Bytes, Bytes)>;
 type Rule = (Vec<u8>, Vec<u8>);
 
-struct PathPrefixMap(Vec<Rule>);
+pub(super) struct PathPrefixMap(pub(super) Vec<Rule>);
 
-spec fn decoded(value: Bytes) -> Result<Rules, Error> {
+pub(super) closed spec fn decoded(value: Bytes) -> Result<Rules, Error> {
     match parse::decoded(value) {
         Some(rules) => Ok(rules),
         None => Err(Error::Other("invalid BUILD_PATH_PREFIX_MAP")),
     }
 }
 
-spec fn map_view(result: Result<PathPrefixMap,Error>) -> Result<Rules,Error> {
+pub(super) open spec fn map_view(result: Result<PathPrefixMap,Error>) -> Result<Rules,Error> {
     match result { Ok(map) => Ok(map.0.deep_view()), Err(error) => Err(error) }
 }
 
 impl PathPrefixMap {
-    fn from_environment(environment: &mut impl Environment) -> (r: Result<Self,Error>)
+    pub(super) fn from_environment(environment: &mut impl Environment) -> (r: Result<Self,Error>)
         ensures final(environment).reads() == old(environment).reads().push(
             (b"BUILD_PATH_PREFIX_MAP"@, final(environment).reads().last().1)),
             map_view(r) == decoded(lookup(final(environment).reads().last().1,

@@ -23,8 +23,8 @@ including through aliases. Rechecking flags before resize or write cannot
 exclude a concurrent change. The [native adapter](../proof/native_artifact.rs)
 keeps the open description, seek position and close-on-exec bit intact.
 
-An output editor receives a mutable file artifact only after the length check.
-Its [callback contract](../proof/public_producer_direct.rs) can relate the
+An output editor borrows the same open description and flags observed
+during admission. Its [callback contract](../proof/public_producer_direct.rs) can relate the
 input, the final file backing if any and the exact reply. The editor must
 accept any admitted file argument. It can replace the artifact with a byte
 slice. It must respect the original descriptor borrow. Its own effects can
@@ -83,8 +83,8 @@ need their own correspondence.
 map to one cwd result. An absolute candidate qualifies only if the followed
 lookups of `.` and then the candidate agree on device and inode. An error
 yields no alias. Relying on that identity later requires stable bindings. A
-caller using `PathPrefixMap::from_environment` needs cooperating environment
-writers during the guarded read.
+caller using `PathPrefixMap::from_environment` needs cooperating writers during
+the guarded read. If decoding fails, stopping there skips both cwd and lookup.
 
 ## File descriptors and ownership
 
@@ -101,7 +101,8 @@ nothing alive.
 close-on-exec memfd at offset zero. If it occupies a standard slot, the
 wrapper duplicates it above stderr and releases the low slot. `reserve`
 always retains a duplicate above stderr and returns the empty original writer.
-Positioned writes preserve the shared cursor.
+Positioned writes preserve the shared cursor. Every existing slot keeps
+its binding throughout storage, including on failure.
 
 [`StoreError`](../src/files/staged.rs) names `Create`, `Write` or `Duplicate`
 and keeps the original cause. [Failure](../proof/response_stage.rs) releases
