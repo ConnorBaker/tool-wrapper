@@ -34,6 +34,7 @@ impl<M, A> ChildSetup<M, A> {
             signals::restored_from(final(signals),old(signals).child_observation().0.members()),
             signals::restore_action::<S>(old(signals).child_observation().1,final(signals).child_observation().1,self.saved().2,r),
         signals::extended(old(signals),final(signals),2),
+        signals::contiguous(old(signals),final(signals)),
         signals::phase_at(final(signals),old(signals).observations().len() as int) == old(signals).phase(),
     ))]
     pub(super) fn restore<S: SignalIo<Mask = M, Child = A>>(
@@ -419,11 +420,13 @@ proof_trait! {
                     && (final(self).inherited() matches Some((owner,table))
                         && owner == (child.state().admission.handle,child.state().admission.pid) && inheritance::retains(old(self).table(),table))
                     && child.consistent() && supervision::ready(child.state())
+                    && child.chronology() == old(signals).chronology()
                     && final(signals).phase() is Supervising
                     && signals::extended(old(signals),final(signals),0)
                     && signals::phase_at(final(signals),final(signals).observations().len() as int) == old(signals).phase(),
                 r matches Err(error) ==> final(self).table() == old(self).table()
                     && final(signals).child_observation().1 == old(signals).child_observation().1
+                    && final(signals).chronology() == old(signals).chronology()
                     && crate::native_stdio_guard::setup_error(&old(self).actor(),&final(self).actor(),
                         error,old(command).rejects_input() && Self::has_nul(final(command)))
                     && crate::native_stdio_guard::handoff(&old(self).actor(),&final(self).actor(),Err(error),
@@ -449,6 +452,7 @@ proof_trait! {
                 signals::extended(old(signals),final(signals),0),
                 final(signals).phase() == signals::phase_at(old(signals),old(signals).observations().len() as int),
                 final(signals).child_observation().0.members() == child.calling_mask(),
+                final(signals).chronology() == child.chronology(),
                 final(signals).child_observation().1 == child.state().admission.sigchld,
                 final(self).inherited() == old(self).inherited(),
                 final(self).forked_mask() == old(self).forked_mask(),
@@ -541,22 +545,47 @@ verus! {
         }
     }
 
+    // The finished child's wait log includes the actual signal setup.
+    // Rejection leaves no supervision gap between setup and restoration.
+    #[verifier::opaque]
+    pub(super) open spec fn signal_history<S:SignalIo>(
+        before:&S,after:&S,stage:Stage<S::Mask,S::Error>,
+    ) -> bool {
+        let calls=after.observations();
+        let i=before.observations().len() as int;
+        if stage is Initial { signals::contiguous(before,after) }
+        else { exists|ready:Seq<crate::wake::Observation>| {
+            let end = match stage { Stage::Spawned(_,_,Some(done)) => done.chronology, _ => ready };
+            &&& #[trigger] signals::pair::<S>(calls[i],calls[i+1],before.chronology(),ready)
+            &&& crate::wake::prefix(ready,end)
+            &&& signals::pair::<S>(calls[i+2],calls[i+3],end,after.chronology())
+        }}
+    }
+
     // Spawn and supervision leave the signal setup trace unchanged.
-    proof fn setup_prefix<S:SignalIo>(prior:&S,blocked:&S,before_restore:&S,restored:&S,mask:S::Mask,watched:S::Mask)
+    proof fn setup_prefix<S:SignalIo>(prior:&S,blocked:&S,before_restore:&S,restored:&S,mask:S::Mask,watched:S::Mask,
+        stage:Stage<S::Mask,S::Error>)
         requires signals::extended(prior,blocked,2), signals::extended(blocked,before_restore,0),
             signals::extended(before_restore,restored,2),
+            signals::contiguous(prior,blocked), signals::contiguous(before_restore,restored),
+            !(stage is Initial), crate::wake::prefix(blocked.chronology(),before_restore.chronology()),
+            before_restore.chronology() == match stage {
+                Stage::Spawned(_,_,Some(done)) => done.chronology, _ => blocked.chronology() },
             signals::saved_from(blocked,mask,watched,2),
             signals::entry_mask(blocked,2) == prior.child_observation().0,
-        ensures signals::extended(prior,restored,4), signals::saved_from(restored,mask,watched,4),
+        ensures signal_history(prior,restored,stage), signals::extended(prior,restored,4), signals::saved_from(restored,mask,watched,4),
             signals::entry_mask(restored,4) == prior.child_observation().0,
             signals::ready_mask(restored,(restored.observations().len()-2) as int)
                 == signals::ready_mask(blocked,blocked.observations().len() as int),
     {
+        reveal(signal_history);
         signals::chain(blocked,before_restore,restored,0,2);
         signals::chain(prior,blocked,restored,2,2);
         let ready = blocked.observations().len() as int;
         assert(restored.observations()[ready-2] == blocked.observations()[ready-2]);
         assert(restored.observations()[ready-1] == blocked.observations()[ready-1]);
+        assert(signals::pair::<S>(restored.observations()[ready-2],restored.observations()[ready-1],
+            prior.chronology(),blocked.chronology()));
     }
 
     // The final hook must capture the process ID observed before launch
@@ -625,6 +654,7 @@ verus! {
         &&& lease_report(before,after,original,command,lease,report)
         &&& crate::native_commit::retains(&before.actor(),&after.actor())
         &&& signal_reported(stage,signals,report,watched)
+        &&& signal_history(prior,signals,stage)
         &&& signals::returned_child(prior,signals,report.restoration)
         &&& stage matches Stage::Failed(error) ==>
             crate::native_stdio_guard::setup_error(&before.actor(),&after.actor(),error,original.rejects_input() && P::has_nul(command))
@@ -662,6 +692,7 @@ pub(super) fn run<P: Parent>(
     let (mask, action) = match signals::block(signals, watched) {
         Ok(saved) => saved,
         Err((e, restoration)) => {
+            proof! { reveal(signal_history); }
             return Report {
                 outcome: CommandResult::SetupFailed(e),
                 restoration,
@@ -722,7 +753,7 @@ pub(super) fn run<P: Parent>(
     let restoration = setup.restore(signals);
     proof! {
         crate::native_commit::retain(&selected,&started_actor,&io.actor());
-        setup_prefix(old(signals),&blocked,&before_restoring,signals,mask,*watched);
+        setup_prefix(old(signals),&blocked,&before_restoring,signals,mask,*watched,io.state().stage);
     }
     io.release(signals);
     proof! {

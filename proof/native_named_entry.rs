@@ -33,7 +33,7 @@ pub(super) trait CurrentRoot: Kernel + Branch {
     spec fn represents_root(&self,path:Seq<u8>)->bool;
 
     proof fn read_root(&self,after:&Self,target:Target,path:Seq<u8>,index:int,info:Stat)
-        requires self.represents_root(path), status::unchanged(self,after),
+        requires self.represents_root(path), received(self,after,target,path,Ok(info)),
             self.status_history().len()<=index<after.status_history().len(),
             status::successful_named(target,path,after.status_history()[index],info),
         ensures current_binding(after,path,info), traversal_scope(after);

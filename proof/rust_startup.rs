@@ -63,6 +63,26 @@ verus! {
         Stack,
     }
 
+    // Only the last potentially fatal initialization operation matters.
+    // Poll retry and fallback are decisions of Rust, absent from this record.
+    pub(crate) enum Check {
+        Poll(Result<[i32; 3],i32>),
+        Open(Result<i32,i32>),
+        Signal(bool),
+        Stack(bool),
+    }
+
+    pub(crate) open spec fn initialized<R: RuntimeState>(io:&R, reply:Result<(),Fatal>) -> bool {
+        match reply {
+            Err(Fatal::Poll(e)) => io.last_check() == Some(Check::Poll(Err(e)))
+                && e != EINTR && e != EINVAL && e != EAGAIN && e != ENOMEM,
+            Err(Fatal::DevNull) => io.last_check() matches Some(Check::Open(Err(_))),
+            Err(Fatal::Sigpipe) => io.last_check() == Some(Check::Signal(false)),
+            Err(Fatal::Stack) => io.last_check() == Some(Check::Stack(false)),
+            Ok(()) => io.last_check() == Some(Check::Stack(true)),
+        }
+    }
+
     pub(crate) struct PollFd {
         pub(crate) fd: u32,
         pub(crate) events: i32,
@@ -72,6 +92,7 @@ verus! {
     pub(crate) trait RuntimeState: Sized {
         type Frame;
         spec fn runtime_frame(&self) -> Self::Frame;
+        spec fn last_check(&self) -> Option<Check>;
         spec fn table(&self) -> DescriptorTable;
         spec fn environment(&self) -> Environment;
         spec fn pipe(&self) -> usize;
@@ -90,6 +111,7 @@ verus! {
                 reply matches Err(errno) && errno == EINTR ==> final(self).interrupts() < old(self).interrupts(),
                 reply matches Ok(events) ==> forall|i: int| 0 <= i < 3 ==>
                     (((#[trigger] events[i]) & POLLNVAL) == 0) == old(self).table().contains_key(i as u32),
+                final(self).last_check() == Some(Check::Poll(reply)),
             no_unwind;
 
         fn getfd(&mut self, fd: u32, command: i32) -> (reply: Result<i32,i32>)
@@ -113,6 +135,7 @@ verus! {
                 reply is Err ==> final(self).table() == old(self).table(),
                 reply matches Ok(raw) ==> allocated(old(self).table(),final(self).table(),raw,
                     final(self).table()[raw as u32].description),
+                final(self).last_check() == Some(Check::Open(reply)),
             no_unwind;
 
         fn set_main_thread(&mut self)
@@ -134,11 +157,13 @@ verus! {
                 final(self).table() == old(self).table(), final(self).environment() == old(self).environment(),
                 final(self).broken_pipe_used() == old(self).broken_pipe_used(),
                 final(self).arguments() == old(self).arguments(), final(self).entered() == old(self).entered(),
+                final(self).last_check() == Some(Check::Signal(reply is Ok)),
             no_unwind;
 
         fn stack_overflow(&mut self) -> (reply: Result<(),Fatal>)
             ensures state_frame(old(self), final(self)), final(self).table() == old(self).table(),
                 reply is Err ==> reply == Err(Fatal::Stack),
+                final(self).last_check() == Some(Check::Stack(reply is Ok)),
             no_unwind;
 
         // The exclusive borrow identifies the two stable std argument cells
@@ -149,6 +174,7 @@ verus! {
                 final(self).table() == old(self).table(), final(self).environment() == old(self).environment(),
                 final(self).broken_pipe_used() == old(self).broken_pipe_used(),
                 final(self).pipe() == old(self).pipe(), final(self).entered() == old(self).entered(),
+                final(self).last_check() == old(self).last_check(),
             no_unwind;
 
         fn run_main(&mut self) -> (code: i32)
@@ -186,6 +212,7 @@ verus! {
             &&& *final(opened_devnull) >= 0
             &&& final(io).table().contains_key(*final(opened_devnull) as u32)
         },
+    reply matches Err(e) ==> initialized(final(io),Err(e)),
 )]
 fn repair<R: Runtime>(
     io: &mut R,
@@ -200,6 +227,7 @@ fn repair<R: Runtime>(
     ensures state_frame(old(io),final(io)), final(io).table() == old(io).table(),
         reply matches Ok(Some(events)) ==> forall|i: int| 0 <= i < 3 ==>
             (((#[trigger] events[i]) & POLLNVAL) == 0) == old(io).table().contains_key(i as u32),
+    reply matches Err(e) ==> initialized(final(io),Err(e)),
 )]
 fn poll_events<R: Runtime>(io: &mut R) -> Result<Option<[i32; 3]>, Fatal> {
     #[verus_spec(invariant io.table() == old(io).table(), state_frame(old(io), io), decreases io.interrupts(),)]
@@ -217,6 +245,7 @@ fn poll_events<R: Runtime>(io: &mut R) -> Result<Option<[i32; 3]>, Fatal> {
 
 #[verus_spec(reply =>
     ensures state_frame(old(io),final(io)), repairs(old(io).table(), final(io).table()),
+    reply matches Err(e) ==> initialized(final(io),Err(e)),
 )]
 pub(crate) fn sanitize<R: Runtime>(io: &mut R) -> Result<(), Fatal> {
     let mut opened_devnull = include!(concat!(env!("MUSL_STARTUP"), "/devnull_initial.rs"));
@@ -267,6 +296,7 @@ pub(crate) fn sanitize<R: Runtime>(io: &mut R) -> Result<(), Fatal> {
         final(io).environment() == old(io).environment(), final(io).table() == old(io).table(),
         final(io).broken_pipe_used() == old(io).broken_pipe_used(), final(io).entered() == old(io).entered(),
         final(io).arguments() == old(io).arguments(),
+    reply matches Err(e) ==> initialized(final(io),Err(e)),
 )]
 fn reset_pipe<R: Runtime>(io: &mut R, sigpipe: u8) -> Result<(), Fatal> {
     include!(concat!(env!("MUSL_STARTUP"), "/startup_sigpipe.rs"))
@@ -281,6 +311,7 @@ fn reset_pipe<R: Runtime>(io: &mut R, sigpipe: u8) -> Result<(), Fatal> {
         final(io).entered() == old(io).entered(), final(io).broken_pipe_used() == old(io).broken_pipe_used(),
         reply is Ok ==> final(io).pipe() == SIG_IGN && final(io).arguments() == Some((argc,argv)),
         reply is Err ==> final(io).arguments() == old(io).arguments(),
+    initialized(final(io),reply),
 )]
 pub(crate) fn initialize<R: Runtime>(
     io: &mut R,

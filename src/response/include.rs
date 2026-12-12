@@ -23,6 +23,7 @@ use {
         !render::fields(old(io).progress().history,I::address(parent),group as int,input@).opened,
         obs::fresh(old(io).progress().history,obs::subtree(I::address(parent).push((group as int,field.span.start as int)))),
         field.valid(0, input@.len()),
+        I::gnu() ==> obs::pending_include(old(io).progress().history,old(io).progress().root_words,field.filename(input@)),
     ensures {
         &&& replay::traversal_result(old(io).progress(), final(io).progress(), r)
         &&& order::child(final(io).progress().history.skip(old(io).progress().history.len() as int),

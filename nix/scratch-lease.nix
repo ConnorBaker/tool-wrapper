@@ -42,10 +42,8 @@ runCommand "rust-linux-scratch-lease" { } ''
       -e 's/err.kind() == io::ErrorKind::WouldBlock/err == EWOULDBLOCK/'
     echo '}'
   } > "$out/flock.rs"
-  sed -n '220s/let _ = libc::close(self.fd.as_inner());/{ let _ = io.close(slot); }/p' os/fd/owned.rs > "$out/close.rs"
-
   abi=${vendor}/linux-raw-sys-0.12.1/src/${stdenv.hostPlatform.parsed.cpu.name}
-  for flag in O_RDONLY O_DIRECTORY O_NOFOLLOW O_CLOEXEC O_LARGEFILE LOCK_EX LOCK_NB; do
+  for flag in LOCK_EX LOCK_NB; do
     sed -n "s/^pub const $flag: u32 = \([0-9]*\);$/\1/p" "$abi/general.rs" > "$out/$flag.rs"
     test -s "$out/$flag.rs"
   done
@@ -56,6 +54,8 @@ runCommand "rust-linux-scratch-lease" { } ''
   cmp "$out/EAGAIN.rs" "$out/EWOULDBLOCK.rs"
   cd ${vendor}/rustix-1.1.6
   sha256sum --check --strict <<'HASHES'
+  1352edd3a4289765b485035604408c416ec653dab47cf1846759035845599970  src/backend/linux_raw/c.rs
+  4fb09337169a48a2f1032487885f68acddf10d130ada2117e3027eb0846e1c12  src/fs/special.rs
   1b1a17f596b2c53e5ea146b56cc845aaa8a605a27c2a9577db1a657c5d05ce6a  src/fs/at.rs
   d014b6a4a4d92cda1e75873a074226101b58bccb4b787985ab00517a3dd9b926  src/io/errno.rs
   0fc8f16a123444562f93659c30a61196483e2808f88efae86c90e7a7c8a27c93  src/backend/linux_raw/fs/syscalls.rs
@@ -67,33 +67,27 @@ runCommand "rust-linux-scratch-lease" { } ''
   test "$(sed -n '91p' src/fs/at.rs)" = '        backend::fs::syscalls::openat(dirfd.as_fd(), path, oflags, create_mode)'
   test "$(sed -n '77p' src/backend/linux_raw/fs/syscalls.rs)" = '    let flags = flags | OFlags::LARGEFILE;'
   test "$(sed -n '79p' src/backend/linux_raw/fs/syscalls.rs)" = '    unsafe { ret_owned_fd(syscall_readonly!(__NR_openat, dirfd, path, flags, mode)) }'
-  sed -n '69,72p' src/io/errno.rs | sed -e 's/f()/io.openat(path,flags | OFlags::LARGEFILE,mode)/' \
-    -e 's/Errno::INTR/EINTR/' > "$out/retry.rs"
-
-  {
-    echo '{'
-    body '^fn open_directory[(]' '^}$' | sed \
-      's/Ok(retry_on_intr(|| openat(\&at, path, flags, Mode::empty()))?.into())/retry_open(io, path, flags, 0)/'
-    echo '}'
-  } > "$out/open.rs"
+  grep -Fq 'borrow_raw(c::AT_FDCWD as RawFd)' src/fs/special.rs
+  sed -n '61,62p' src/backend/linux_raw/c.rs | grep -Fq 'AT_FDCWD,'
+  # Creation and cleanup use the same Rustix openat and File::drop.
   {
     echo '{'
     sed -n '77,79p' src/backend/linux_raw/fs/syscalls.rs | sed \
       -e 's/OFlags::LARGEFILE/large/' \
-      -e 's/unsafe { ret_owned_fd(syscall_readonly!(__NR_openat, dirfd, path, flags, mode)) }/native_commit::owned_fd(io.reopen_at(target,OpenRequest{opcode,start:Some(dirfd),path,flags,mode},owner))/'
+      -e 's/unsafe { ret_owned_fd(syscall_readonly!(__NR_openat, dirfd, path, flags, mode)) }/native_commit::owned_fd(io.directory_word(target,OpenRequest{opcode,start:Some(dirfd),path,flags,mode},base))/'
     echo '}'
-  } > "$out/release_openat.rs"
-  sed -n '69,72p' src/io/errno.rs | sed -e 's/match f()/match next/' -e 's/Errno::INTR/EINTR/' > "$out/release_retry.rs"
+  } > "$out/openat.rs"
+  sed -n '69,72p' src/io/errno.rs | sed -e 's/match f()/match next/' -e 's/Errno::INTR/EINTR/' > "$out/retry.rs"
   {
     echo '{'
     body '^fn open_directory[(]' '^}$' | sed \
       -e 's/OFlags::RDONLY/rdonly/g;s/OFlags::DIRECTORY/directory/g;s/OFlags::NOFOLLOW/nofollow/g;s/OFlags::CLOEXEC/cloexec/g' \
-      -e 's/Ok(retry_on_intr(|| openat(\&at, path, flags, Mode::empty()))?.into())/reopen_retry(io,target,owner,path,flags,0)/'
+      -e 's/Ok(retry_on_intr(|| openat(\&at, path, flags, Mode::empty()))?.into())/retry_open(io,target,base,path,flags,0)/'
     echo '}'
-  } > "$out/release_open.rs"
+  } > "$out/open.rs"
   {
     echo '{'
-    body '^    fn independent[(]' '^    }$' | sed -e 's/open_directory(lease, /reopen_directory(\&mut self.kernel, self.target, lease, /' \
+    body '^    fn independent[(]' '^    }$' | sed -e 's/open_directory(lease, /open_directory(\&mut self.kernel, self.target, Some(lease), /' \
       -e 's/Path::new("\([^"]*\)")/b"\1"/' -e 's/self\.0/self.path/'
     echo '}'
   } > "$out/independent.rs"
@@ -126,11 +120,11 @@ runCommand "rust-linux-scratch-lease" { } ''
     echo '{'
     body '^    fn open[(]' '^    }$' | sed \
       -e 's/DirBuilder::new().mode(\([^)]*\)).create(\&self.0)/mkdir(maker,target,\&self.0,\1)/' \
-      -e 's/open_directory(CWD, \&self.0)/open_directory(self.1.as_mut().unwrap(), \&self.0)/' \
+      -e 's/open_directory(CWD, \&self.0)/open_directory(self.1.as_mut().unwrap(), target, None, \&self.0)/' \
       -e 's/e.kind() == io::ErrorKind::AlreadyExists/matches!(e,Error::Os(EEXIST))/;s/e.kind() == io::ErrorKind::NotFound/e == ENOENT/;s/Err(e) => Err(e),/Err(e) => Err(Error::Os(e)),/'
     echo '}'
   } > "$out/acquire_open.rs"
-  body '^    fn discard[(]' '^    }$' | sed 's/drop(dir);/close_candidate(self.1.as_mut().unwrap(), dir)/' > "$out/discard.rs"
+  body '^    fn discard[(]' '^    }$' | sed 's/drop(dir);/close_owned(self.1.as_mut().unwrap(), target, dir)/' > "$out/discard.rs"
   {
     echo '{'
     body '^    fn metadata[(]' '^    }$' | sed 's/dir.metadata()/info/;s/info.uid()/info.uid/;s/info.mode()/info.mode/'
@@ -210,14 +204,14 @@ runCommand "rust-linux-scratch-lease" { } ''
     openat_num=$(field __NR_openat u32)
     cwd=$(field AT_FDCWD i32)
     features=$(( $(field O_RDONLY u32) | $(field O_DIRECTORY u32) | $(field O_CLOEXEC u32) ))
-    printf 'DirectoryOpen { number:%s, base:Some(%s), flags:%s, mode:0 }\n' \
+    printf 'OpenRequest { path, opcode:%s, start:Some(%s), flags:%s, mode:0 }\n' \
       "$openat_num" "$cwd" "$(( features | $(field O_NONBLOCK u32) ))" > "$out/opendir-gnu-$arch.rs"
     musl_flags=$(( features | $(field O_LARGEFILE u32) ))
     if [ "$arch" = aarch64 ]; then
-      printf 'DirectoryOpen { number:%s, base:Some(%s), flags:%s, mode:0 }\n' \
+      printf 'OpenRequest { path, opcode:%s, start:Some(%s), flags:%s, mode:0 }\n' \
         "$openat_num" "$cwd" "$musl_flags" > "$out/opendir-musl-$arch.rs"
     else
-      printf 'DirectoryOpen { number:%s, base:None, flags:%s, mode:0 }\n' \
+      printf 'OpenRequest { path, opcode:%s, start:None, flags:%s, mode:0 }\n' \
         "$(field __NR_open u32)" "$musl_flags" > "$out/opendir-musl-$arch.rs"
     fi
   done

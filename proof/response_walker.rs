@@ -579,7 +579,8 @@ fn load_gnu<N:Namespace,P:GnuOs<Error=Os<N>>>(
     Ghost(at):Ghost<Address>, history:&mut Ghost<History>,
 ) -> (r:Loaded<Os<N>>)
     requires old(files).events().len() == 0,
-    ensures exists|log:Seq<load::Event<Os<N>>>| {
+    ensures r matches Err(e) ==> e.path@ == spelling@,
+        exists|log:Seq<load::Event<Os<N>>>| {
         let reads = final(files).events();
         &&& #[trigger] load::loaded::<RegularInput<N>>(false,spelling@,final(files).events(),log,
             *old(remaining),*final(remaining),load::projected(r))
@@ -604,10 +605,10 @@ fn load_gnu<N:Namespace,P:GnuOs<Error=Os<N>>>(
         let reads = files.events();
         let log = grammar.events();
         assert(forall|i:int| 0 <= i < log.len() ==> gnu_event::<P>(#[trigger] log[i]));
+        let t = start(log,load::projected(r));
+        assert(load::parsed::<RegularInput<N>>(spelling@,reads,t,*old(remaining),*remaining));
         if let Ok((path,words)) = returned {
             let data = load::input(reads,log);
-            let t = start(log,load::projected(r));
-            assert(load::parsed::<RegularInput<N>>(spelling@,reads,t,*old(remaining),*remaining));
             assert(event(t) == log[0]);
             let bytes = log[0]->Decode_0;
             assert(read_budget::read_result::<RegularInput<N>>(reads,spelling@,*old(remaining),*remaining,Ok(bytes)));
@@ -661,6 +662,12 @@ enum GnuError<E,O> {
     File(FileError<O>),
     Stage(FileError<Option<WriteError>>),
     Grammar(Contextual<()>),
+}
+
+// Capture the cause at the operation that can fail. Only an editor can
+// stop the walk. A file or syntax failure must surface as an I/O error.
+spec fn io_fault<T,C,E>(reply:Result<T,C>,tag:spec_fn(C)->E) -> Option<replay::Failure<E>> {
+    match reply { Ok(_) => None, Err(e) => Some(replay::Failure::Io(tag(e))) }
 }
 
 fn source_bytes(source:&Option<Vec<u8>>) -> (r:Option<&[u8]>)
@@ -786,6 +793,26 @@ struct GnuSession<D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     types: core::marker::PhantomData<(N,P)>,
 }
 
+// On a failed walk the final observation identifies which file or word
+// failed. No later callback, file lookup or stage can appear in this log.
+spec fn stopped_at<E,O>(log:History,root:Words,fault:replay::Failure<GnuError<E,O>>) -> bool {
+    match fault {
+        replay::Failure::Stopped | replay::Failure::Io(GnuError::Callback(_)) =>
+            log.len() > 0 && (log.last() matches Reply::Word(_,_,word) && word.replacement is None),
+        replay::Failure::Io(GnuError::File(e)) =>
+            log.len() > 0 && (log.last() matches Reply::Read(_,path,None) && e.path@ == path),
+        replay::Failure::Io(GnuError::Stage(e)) =>
+            log.len() > 0 && (log.last() matches Reply::FailedStage(at) &&
+                (observations::child_input(log,at) matches Some(input) && input.source == e.path@)),
+        replay::Failure::Io(GnuError::Grammar((path,GrammarError::Depth))) =>
+            path matches Some(p) && observations::pending_include(log,root,p@),
+        replay::Failure::Io(GnuError::Grammar((path,reason))) =>
+            log.len() > 0 && (log.last() matches Reply::Word(at,_,word) && location(path) == observations::origin(log,at)
+                && (word.replacement matches Some(raw) &&
+                    if raw.contains(0) { reason is Nul } else { observations::gnu_include(raw) && reason is Syntax })),
+    }
+}
+
 impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
      F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E> replay::Traversal<GnuFrame<'a>> for GnuSession<D,N,P,K,F,E> {
     type Error = replay::Failure<GnuError<E,Os<N>>>;
@@ -799,7 +826,7 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     }
     closed spec fn progress(&self) -> replay::Progress<Self::Error,Self::File> {
         replay::Progress { history: self.history@, root_words: self.history.root(), bytes_left: self.remaining, owners: self.files.0@,
-            stage_slots: self.storage.table(), fault: self.fault@ }
+            stage_slots: self.storage.table(), fault: self.fault@, fault_at: |log,root,fault| stopped_at(log,root,fault) }
     }
     closed spec fn file_relative() -> bool { false }
     closed spec fn gnu() -> bool { true }
@@ -837,6 +864,12 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
         let r = callback::apply(&mut self.files,word,&mut self.history,frame.at,index);
         self.inputs.after_editor(&mut self.storage,Ghost(self.history@));
         let ghost history = self.history@;
+        let ghost raw = r;
+        self.fault = Ghost(match raw {
+            Ok(_) => None,
+            Err(replay::Failure::Io(e)) => Some(replay::Failure::Io(GnuError::Callback(e))),
+            Err(replay::Failure::Stopped) => Some(replay::Failure::Stopped),
+        });
         let r = match r {
             Ok(replacement) => Ok(replacement),
             Err(replay::Failure::Io(error)) => Err(replay::Failure::Io(GnuError::Callback(error))),
@@ -853,8 +886,6 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
                 }
             }
         }
-        let ghost returned = r;
-        self.fault = Ghost(match returned { Ok(_) => None, Err(e) => Some(e) });
         r
     }
 
@@ -862,10 +893,8 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
         let source = source_bytes(&frame.source);
         let checked = if !bounds::nul_free(word) { Err(contextual(source,GrammarError::Nul)) }
             else { match validate_gnu(word) { Ok(()) => Ok(()), Err(()) => Err(contextual(source,GrammarError::Syntax(()))) } };
-        let r = match checked { Ok(()) => Ok(()), Err(e) => Err(replay::Failure::Io(GnuError::Grammar(e))) };
-        let ghost returned = r;
-        self.fault = Ghost(match returned { Ok(_) => None, Err(e) => Some(e) });
-        r
+        self.fault = Ghost(io_fault(checked,|e| GnuError::Grammar(e)));
+        match checked { Ok(()) => Ok(()), Err(e) => Err(replay::Failure::Io(GnuError::Grammar(e))) }
     }
 
     fn replace(&self,frame:&mut GnuFrame<'a>,index:usize,word:Vec<u8>) {
@@ -892,31 +921,30 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
             assert(observations::effects(history@) == observations::effects(old(self).history@)+seq![reply.effect()->Some_0]);
         }
         self.history.record(Ghost(reply));
-        let r = match loaded {
+        self.fault = Ghost(io_fault(loaded,|e| GnuError::File(e)));
+        match loaded {
             Ok((source,args)) => {
                 let ghost input = reply->Read_2;
                 Ok(GnuFrame { args:GnuArgs::Owned(args), source:Some(source), at, input:Ghost(input), replay:parent.replay })
             },
             Err(e) => Err(replay::Failure::Io(GnuError::File(e))),
-        };
-        let ghost returned = r;
-        self.fault = Ghost(match returned { Ok(_) => None, Err(e) => Some(e) });
-        r
+        }
     }
 
     fn stage(&mut self,child:GnuFrame<'a>,depth:u8) -> (r:Result<Vec<u8>,Self::Error>) {
         let staged = stage_gnu(&mut self.storage,&mut self.files,source_bytes(&child.source).unwrap(),child.args.as_slice());
-        let r = match staged { Ok(path) => Ok(path), Err(e) => Err(replay::Failure::Io(GnuError::Stage(e))) };
-        let ghost returned = r;
-        let ghost reply = match returned {
+        let ghost raw = staged;
+        let ghost reply = match raw {
             Ok(path) => Reply::Stage(observations::owned_stage(child.at@,depth as nat,path@,word_bytes(child.args.words()),self.files.0@.last())),
             Err(_) => Reply::FailedStage(child.at@),
         };
-        proof { observations::append(self.history@,reply); }
+        proof {
+            observations::append(self.history@,reply);
+            observations::lookup_prefix(self.history@,self.history@.push(reply),(child.at@,observations::Site::Read));
+        }
         self.history.record(Ghost(reply));
-        let ghost returned = r;
-        self.fault = Ghost(match returned { Ok(_) => None, Err(e) => Some(e) });
-        r
+        self.fault = Ghost(io_fault(staged,|e| GnuError::Stage(e)));
+        match staged { Ok(path) => Ok(path), Err(e) => Err(replay::Failure::Io(GnuError::Stage(e))) }
     }
 
     fn next_file(&mut self,frame:&GnuFrame<'a>,group:usize,input:&[u8],separator:Option<u8>,cursor:usize) -> (r:Result<Option<IncludeField>,Self::Error>) {
@@ -945,15 +973,13 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     }
 
     fn reject(&mut self,reason:replay::Rejection<'_,GnuFrame<'a>>) -> (r:Self::Error) {
+        use replay::Rejection::*;
         let source = match reason {
-            replay::Rejection::Depth(path) => contextual(Some(path),GrammarError::Depth),
-            replay::Rejection::InvalidPath => contextual(None,GrammarError::InvalidPath),
-            replay::Rejection::InvalidSpan(frame) => contextual(source_bytes(&frame.source),GrammarError::InvalidSpan),
-            replay::Rejection::InvalidFrame(frame) => contextual(source_bytes(&frame.source),GrammarError::InvalidPath),
+            Depth(path) => reject(Depth(path)),
+            _ => { proof { assert(false); } verus_exec_expr! { unreachable!() } },
         };
-        let r = replay::Failure::Io(GnuError::Grammar(source));
-        self.fault = Ghost(Some(r));
-        r
+        self.fault = Ghost(Some(replay::Failure::Io(GnuError::Grammar(source))));
+        replay::Failure::Io(GnuError::Grammar(source))
     }
 }
 
@@ -982,6 +1008,7 @@ fn rewrite_gnu<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
         &&& #[trigger] replay::returned(&frame,depth as nat,initial,after,output)
         &&& replay::rewrite_report(output,r)
         &&& after.progress().holds_stages()
+        &&& after.fault@ matches Some(fault) ==> stopped_at(after.history@,after.history.root(),fault)
         &&& output matches Ok(ControlFlow::Continue(value)) ==> forall|files:Files|
             #[trigger] unchanged_files(after.history@,files) ==>
                 rewritten_agrees(after.history@,depth as nat,

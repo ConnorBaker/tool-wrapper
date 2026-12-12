@@ -78,6 +78,7 @@ verus! {
         &&& obs::grows(old(io).progress().history, final(io).progress().history,
             obs::field_suffix(I::address(frame),group as int,0))
         &&& result matches Ok((value, invalid_rebase)) ==> {
+            &&& (I::gnu() ==> !invalid_rebase)
             &&& (I::gnu() ==> obs::admissible(final(io).progress().history,old(io).progress().history.len() as int,|word:Seq<u8>| I::ordinary(word)))
             &&& (I::replay_mode(frame) ==> (value is Stage) == obs::edited(final(io).progress().history.skip(old(io).progress().history.len() as int)))
             &&& meaning(value) == render::fields(final(io).progress().history,I::address(frame),group as int,input@).edit()
@@ -130,6 +131,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
             prefix(old(io).progress().visits(), io.progress().visits()),
             cursor <= input.len(), edits.original() == input@, edits.cursor().unwrap_or(0) <= cursor,
             changed ==> edits.cursor() is Some,
+            I::gnu() ==> !invalid_rebase,
             I::replay_mode(frame) ==> changed == obs::edited(io.progress().history.skip(base)),
             render::fields(io.progress().history,at,group as int,input@).cursor == cursor,
             !render::fields(io.progress().history,at,group as int,input@).complete,

@@ -130,14 +130,24 @@ pub(super) open spec fn original(log:History,root:Words,at:Address,index:int) ->
     }
 }
 
+pub(super) open spec fn origin(log:History,at:Address) -> Option<Seq<u8>> {
+    if at.len() == 0 { None } else { match child_input(log,at) { Some(input) => Some(input.source), None => None } }
+}
+
 pub(super) proof fn preserve_source(before:History,after:History,root:Words,at:Address)
     requires super::replay::prefix(before,after), source(before,root,at) is Some,
-    ensures source(after,root,at) == source(before,root,at),
+    ensures source(after,root,at) == source(before,root,at), origin(after,at) == origin(before,at),
 {
     if at.len() > 0 { lookup_prefix(before,after,(at,Site::Read)); }
 }
 
 pub(super) open spec fn gnu_include(word:Seq<u8>) -> bool { word.len() > 1 && word[0] == b'@' }
+
+// A depth rejection names the field just requested. There was no read.
+pub(super) open spec fn pending_include(log:History,root:Words,path:Seq<u8>) -> bool {
+    log.len() > 0 && (log.last() matches Reply::Field(at,group,_,Ok(Some(field))) &&
+        (original(log,root,at,group) matches Some(raw) && gnu_include(raw) && field.filename(raw.skip(1)) == path))
+}
 
 pub(super) open spec fn gnu_reply(log:History,root:Words,reply:Reply) -> bool {
     match reply {

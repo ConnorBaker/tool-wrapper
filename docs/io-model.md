@@ -403,9 +403,9 @@ same child, then their drops consume exactly those two owners that exist.
 For a live staged slot, each entry in an owning vector contributes one
 strong occurrence. Moving a prepared argument collection into a tool moves
 those occurrences. Each command adds one occurrence per captured entry,
-including repeated entries for the same slot. A scratch lease hook begins
-with one occurrence of its own duplicated slot. Its source descriptor
-continues to own a separate slot for the same open file description.
+including repeated entries for the same slot. A scratch lease hook owns
+its duplicated file directly. Both kinds of hook use the same ordered
+flag pass. Only the staged occurrences use an atomic strong count.
 
 A returning clone refers to exactly the old allocation and has no
 descriptor-table effect. Removing a nonlast occurrence preserves the slot
@@ -421,6 +421,14 @@ duplication append nothing. A spawn attempt appends the unarmed fresh
 lease if requested, then the supervisor. The parent drops that sequence
 in order and releases configured owned streams afterward, whether or not
 the kernel created a child. The child can arm its own copy.
+
+At the private callback the parent makes no restoration requests and
+attempts one close. Earlier built-in callbacks preserve its binding.
+Given that opaque destructors respect this live owner, the close is on
+the duplicated description. A late close error can still occur. The
+supervisor and the remaining stream drops cannot reuse the slot, so it
+is absent in the final table. By contrast, a later opaque callback can
+reuse the number of an already released staged file.
 
 For each decrement, let *local* count this occurrence and every later
 occurrence of its slot in the command. Count the unvisited suffix of the
@@ -580,6 +588,18 @@ succeeds. A failure while boxing a scan error can abort before any write.
 
 ## Scratch directory contents
 
+For either constructor the first terminal error determines the reason
+and path. An I/O failure retains that operation's error through stream
+destruction and candidate release. An invalid marker name has no effects.
+An unsafe directory, invalid marker or unexpected contents is a domain
+refusal and carries no invented I/O error. Losing the candidate name
+between creation, opening and the locked identity check can cause a
+retry. That attempt has to relinquish any candidate it acquired first.
+Each returning attempt extends the same descriptor history. It leaves
+the original descriptor table intact on failure and adds just the held
+candidate on success. This conditional progress claim assumes eventual
+completion of the Linux calls and finitely many binding retries.
+
 The final component must be an ordinary nonempty filename. If a preceding
 component contains an embedded NUL, anchoring can still determine the
 coordinate. The standard-library directory builder then reports invalid input
@@ -617,8 +637,13 @@ history and the physical descriptor table at each recorded prefix,
 including after an admission error or partial removal. Dropping an already
 empty lease returns the same history and issues no new operation.
 
-The descriptor-relative listing opens a stream on the retained candidate’s
-procfs spelling. A successful open through that scoped procfs mount refers
+The descriptor-relative listing borrows the acquisition's Linux state
+for the lifetime of the stream. Opening the retained candidate's procfs
+spelling requires the same descriptor table, live slot and inode seen by
+the preceding status and lock checks. A failed setup returns the table
+to acquisition. On success the cursor records that table without its
+temporary descriptor, and destruction returns the state after closing
+the temporary descriptor. A successful open through that procfs mount refers
 to the same inode through a new close-on-exec open description and a fresh
 slot. Stream allocation and iteration use that slot and its recorded inode. Failure at open adds no slot. A returning setup
 failure after open closes exactly the slot it obtained, once, and keeps the
@@ -652,11 +677,24 @@ query, or fall back to the legacy status request. The initial error
 survives when the cache or probe establishes availability. Each query
 preserves the namespace and the descriptor and allocation tables.
 
-A successful exclusive marker open gives the preparation a temporary
-descriptor. The status sample uses that descriptor. Its scope ends on
-both successful and failed status reads, so exactly that temporary
-descriptor is closed. The created name can remain after a failed status
-read. The caller keeps the original status error.
+The marker identity comes from the named entry of this locked listing.
+Inspection distinguishes absence from any other error. Creation requests
+write access, exclusive creation, close-on-exec and mode `0600`. Each
+interruption repeats the same open. A different error ends creation.
+Success gives the preparation one temporary descriptor, which can be
+zero. The musl flag request follows the pinned open even for zero.
+Status samples this descriptor. The wrapper drops it before returning
+either the observed metadata or the status error. The created name can
+remain after a failed status read or failed validation.
+
+This assumes local [exclusive open](https://man7.org/linux/man-pages/man2/open.2.html)
+semantics and [no creation on a failed open](https://man7.org/linux/man-pages/man3/open.3p.html).
+The new entry's metadata is stable while privately owned. For the GNU
+translation the [kernel link count](https://codebrowser.dev/linux/linux/include/linux/stat.h.html)
+fits an unsigned 32-bit field. The proof checks the conversion of that
+count and the file type. Owner and size still have to pass validation.
+[Marker and receipt refinement](../proof/scratch_acquire.rs) ·
+[Pinned open](../nix/native-pipes.nix)
 
 Directory preparation assumes the locked directory remains private, other
 writers respect its lease, and a complete scan presents each non-marker
@@ -2439,6 +2477,15 @@ environment edits, descriptors, process group, and ordered hooks.
 Returning hooks can change their captured mutable state while retaining
 their identities and retained owners. That state remains with the
 command and controls its cleanup.
+
+After successful preparation a failed execution leaves the descriptor
+changes already made by the ordered remaps and returning hooks. Cleanup
+retires the child's temporary stream owners, releases the read guard,
+then retires the parent's temporary owners. The updated command drops
+on that table. A returning diagnostic observes the resulting table and
+retains the attempted command and its native execution history. This
+covers the attempt and its teardown. Unrelated earlier syscalls need no
+common process-wide history.
 
 After all hooks return success, exactly one libc lookup uses the supplied
 program and argv. Its observations include the current directory, descriptor

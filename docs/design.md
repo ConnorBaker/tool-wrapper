@@ -576,7 +576,12 @@ above stderr and distinct from the borrowed slot. The launch driver passes
 the same mutable command through configuration, attachment, supervision
 hook installation and spawn. Failure to duplicate returns the original
 error and attempts both parent signal restorations without spawning a
-child. Dropping the command releases its duplicate. [Launch](../src/process/launch.rs)
+child. A successful attachment moves the duplicate into just one callback.
+On ordinary destruction this callback attempts its close, even when
+launch failed after attachment. Only the inert supervisor and the
+configured streams follow it. The wrapper's copy is then gone. The
+caller still owns the original and a forked child can keep the same
+lock alive. [Launch](../src/process/launch.rs)
 · [Lease capture](../src/files/inheritance.rs)
 
 A pre-exec hook also runs while spawn may still need its private error

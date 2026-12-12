@@ -31,6 +31,7 @@ pub(super) struct File { pub(super) descriptor: i32 }
 
 pub(super) enum Call {
     Open(u32, Option<i32>, Seq<u8>, u32, u32),
+    DirectoryBuffer(u32,crate::native_listing::DirectoryBuffer),
     Rename(u32, i32, Seq<u8>, i32, Seq<u8>, Option<u32>),
     Sync(u32, i32),
     StatFd(u32, i32),

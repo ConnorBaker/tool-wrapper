@@ -15,7 +15,7 @@ use crate::native_arguments::{self as raw, Memory, Saved, byte_words};
 use crate::native_commit::{self, Abi};
 use crate::native_diagnostic::{self as diag, Formatter};
 use crate::native_fcntl::Target;
-use crate::native_invocation::{self, Errno, Image, Linux, ProcessContext, libc};
+use crate::native_invocation::{self, Errno, Image, Linux, PipeCalls, ProcessContext, libc};
 use crate::native_task;
 use crate::startup_path::{self, Link, Lookup};
 use crate::static_exit;
@@ -286,7 +286,7 @@ fn execute_prepared_invocation<S: Standalone, I: Runtime>(
 verus! {
     type StartupFrame<A> = ((ProcessContext,A),Option<native_invocation::InstalledImage>,bool,Seq<execvp::Call>);
 
-    trait KernelExec: Linux + RustRuntime<Frame=StartupFrame<Self::Auxiliary>> {
+    trait KernelExec: Linux + RustRuntime<Frame=(StartupFrame<Self::Auxiliary>,native_invocation::Links)> {
         type EntryMemory: Memory;
         spec fn entry_memory(frame:(ProcessContext,Self::Auxiliary)) -> Self::EntryMemory;
         spec fn architecture(frame:(ProcessContext,Self::Auxiliary)) -> Abi;
@@ -295,7 +295,7 @@ verus! {
         spec fn stack_pointer(frame:(ProcessContext,Self::Auxiliary)) -> usize;
 
         proof fn runtime_view(&self)
-            ensures self.runtime_frame() == (self.frame(),self.installed(),!(self.errno_state() is Pending),self.native_calls()),
+            ensures self.runtime_frame() == ((self.frame(),self.installed(),!(self.errno_state() is Pending),self.native_calls()),self.self_links()),
                 self.table() == self.image().0, self.pipe() == self.image().1,
                 Self::fcntl_target() == Target::Musl(Self::architecture(self.frame()));
 
@@ -311,7 +311,8 @@ verus! {
                 envp != 0, envp % WORD == 0,
                 old(self).image().1 == libc::SIG_DFL || old(self).image().1 == libc::SIG_IGN,
             ensures final(self).image() == old(self).image(), final(self).frame() == old(self).frame(),
-                final(self).errno_state() == Errno::Clear,
+                final(self).errno_state() == Errno::Clear, final(self).self_links() == old(self).self_links(),
+                final(self).pipe_calls() == old(self).pipe_calls(),
                 final(self).native_calls() == old(self).native_calls().push(transfer(final(self),path@,argv@,envp,
                     raw::environment(&Self::entry_memory(old(self).frame()),envp),
                     match r { None => Ok(()), Some(raw) => Err((-(raw as int)) as i32) })),
@@ -323,7 +324,8 @@ verus! {
 
         fn write_exec_error(&mut self, error:i32)
             requires old(self).errno_state() == Errno::Clear,
-            ensures final(self).errno_state() == Errno::Pending(error),
+            ensures final(self).errno_state() == Errno::Pending(error), final(self).self_links() == old(self).self_links(),
+                final(self).pipe_calls() == old(self).pipe_calls(),
                 final(self).native_calls() == old(self).native_calls(),
                 final(self).frame() == old(self).frame(), final(self).image() == old(self).image(),
                 final(self).installed() == old(self).installed();
@@ -366,6 +368,7 @@ verus! {
             envp != 0, envp % WORD == 0,
             old(kernel).image().1 == libc::SIG_DFL || old(kernel).image().1 == libc::SIG_IGN,
         ensures final(kernel).image() == old(kernel).image(), final(kernel).frame() == old(kernel).frame(),
+            final(kernel).self_links() == old(kernel).self_links(), final(kernel).pipe_calls() == old(kernel).pipe_calls(),
             final(kernel).native_calls() == old(kernel).native_calls().push(transfer(final(kernel),path@,argv@,envp,
                 raw::environment(&K::entry_memory(old(kernel).frame()),envp),r)),
             !(final(kernel).errno_state() is Pending),
@@ -449,28 +452,40 @@ verus! {
         }
     }
 
+    spec fn setup_calls(log:Seq<Attempt<i32>>,state:CallerState,start:Image,current:Image,
+        prior:PipeCalls,calls:PipeCalls) -> bool {
+        if log.len()==0 { calls==prior } else {
+            let reset=prior.push((libc::SIG_DFL,if log[0] matches Attempt::DefaultPipe(Ok(_)) {start.1} else {libc::SIG_ERR}));
+            if log.len()>1 && log[1] is Hook {
+                native_invocation::restore_calls(reset,calls,(start.0,libc::SIG_DFL),current,state,log[1]->Hook_1)
+            } else { calls==reset }
+        }
+    }
+
     struct NativeExec<K:KernelExec> {
         kernel: Option<K>,
         trace: Ghost<Seq<Attempt<i32>>>,
         initial: Ghost<Image>,
+        prior: Ghost<PipeCalls>,
         frame: Ghost<native_invocation::ExecFrame<K::Auxiliary>>,
         state: CallerState,
     }
 
     impl<K:KernelExec> Runtime for NativeExec<K> {
         type Error = i32;
-        type Frame = native_invocation::ExecFrame<K::Auxiliary>;
+        type Frame = (native_invocation::ExecFrame<K::Auxiliary>, PipeCalls);
 
         closed spec fn hooks(&self) -> Seq<CallerState> { caller_hooks(self.state) }
         closed spec fn log(&self) -> Seq<Attempt<i32>> { self.trace@ }
-        closed spec fn context(&self) -> (CallerState,Image,Self::Frame) { (self.state,self.initial@,self.frame@) }
+        closed spec fn context(&self) -> (CallerState,Image,Self::Frame) { (self.state,self.initial@,(self.frame@,self.prior@)) }
         closed spec fn exec_environment(&self) -> (usize, Seq<Seq<u8>>) { original_environment::<K>(self.frame@.0) }
         closed spec fn ready(&self) -> bool {
             &&& self.exec_environment().0 != 0 && self.exec_environment().0 % WORD == 0
             &&& self.kernel matches Some(kernel) && !(kernel.errno_state() is Pending)
                 && kernel.image().1 != libc::SIG_ERR
-                && kernel.frame() == self.frame@.0
+                && kernel.frame() == self.frame@.0 && kernel.self_links() == self.frame@.2
                 && attempted_transfer(self.frame@.1,&kernel,self.trace@)
+                && setup_calls(self.trace@,self.state,self.initial@,kernel.image(),self.prior@,kernel.pipe_calls())
                 && frame(self.trace@,self.state,self.initial@,kernel.image())
                 && installed_from(self.trace@,kernel.image(),self.frame@.0.0,kernel.installed())
                 && reported_errno(self.trace@,kernel.errno_state())
@@ -483,6 +498,13 @@ verus! {
             let r = native_invocation::default_pipe(&mut kernel);
             self.kernel = Some(kernel);
             self.trace = Ghost(self.trace@.push(Attempt::DefaultPipe(r)));
+            proof {
+                assert(self.trace@[0]==Attempt::DefaultPipe(r));
+                assert(self.kernel.unwrap().pipe_calls() == self.prior@.push((libc::SIG_DFL,
+                    if r is Ok {self.initial@.1} else {libc::SIG_ERR})));
+                assert(setup_calls(self.trace@,self.state,self.initial@,self.kernel.unwrap().image(),self.prior@,self.kernel.unwrap().pipe_calls()));
+                assert(self.ready());
+            }
             r
         }
 
@@ -567,11 +589,12 @@ verus! {
             forall|i:int| 0 <= i < plan.arguments.len() ==> nul_free((#[trigger] plan.arguments@[i])@),
         ensures
             outcome.0.installed() is Some <==> outcome.1 is Ok,
-            outcome.0.frame() == kernel.frame(),
+            outcome.0.frame() == kernel.frame(), outcome.0.self_links() == kernel.self_links(),
             outcome.0.image().1 != libc::SIG_ERR,
             outcome.1 matches Err(e) ==> outcome.0.errno_state() == Errno::Read(e),
             frame(outcome.2@.attempts,plan.caller,kernel.image(),outcome.0.image()),
             attempted_transfer(kernel.native_calls(),&outcome.0,outcome.2@.attempts),
+            setup_calls(outcome.2@.attempts,plan.caller,kernel.image(),outcome.0.image(),kernel.pipe_calls(),outcome.0.pipe_calls()),
             overlay_reply(outcome.2@.attempts) == outcome.1,
             exec_prefix(outcome.2@.attempts,caller_hooks(plan.caller),
                 plan.vendor@,outcome.2@.words,environment@,outcome.1),
@@ -585,7 +608,7 @@ verus! {
         let state = plan.caller;
         let ghost initial = kernel.image();
         let ghost initial_frame = native_invocation::exec_frame(&kernel);
-        let mut session = NativeExec { kernel:Some(kernel), initial:Ghost(initial),
+        let mut session = NativeExec { prior:Ghost(kernel.pipe_calls()),kernel:Some(kernel), initial:Ghost(initial),
             frame:Ghost(initial_frame), state, trace:Ghost(Seq::empty()) };
         let (reply,Ghost(argv)) = execute_packaged(&mut session,&plan.vendor,&plan.argv0,state,&plan.arguments,envp,environment);
         let ghost log = session.trace@;
@@ -640,6 +663,10 @@ verus! {
                 final(self).native_calls() == old(self).native_calls(),
                 final(self).installed() == old(self).installed(),
                 reply.0 == -1 || 0 <= reply.0 <= capacity,
+                final(self).pipe_calls() == old(self).pipe_calls(),
+                final(self).self_links() == old(self).self_links().push((path@,capacity,if reply.0 == -1 {
+                    Err(final(self).errno_state()->Pending_0)
+                } else { Ok(reply.1) })),
                 if reply.0 == -1 { final(self).errno_state() is Pending } else {
                     let target = Self::installed_path(old(self).frame());
                     &&& final(self).errno_state() == Errno::Clear
@@ -651,7 +678,7 @@ verus! {
 
     pub(super) struct LookupSession<K:ReadLink> {
         kernel:K,
-        history:Ghost<Seq<Lookup<i32>>>,
+        prior:Ghost<native_invocation::Links>,
     }
 
     impl<K:ReadLink> LookupSession<K> {
@@ -663,20 +690,26 @@ verus! {
         ensures io.log().len() == 0, io.ready(), io.address() == b"/proc/self/exe"@,
             io.target() == K::installed_path(kernel.frame()), io.actor() == kernel,
     {
-        LookupSession { kernel, history:Ghost(Seq::empty()) }
+        let prior=Ghost(kernel.self_links());
+        proof { assert(kernel.self_links().skip(prior@.len() as int) =~= Seq::<Lookup<i32>>::empty()); }
+        LookupSession { kernel, prior }
     }
 
     impl<K:ReadLink> Link for LookupSession<K> {
         type Error = i32;
-        type Frame = (Image,StartupFrame<K::Auxiliary>);
+        type Frame = (Image,StartupFrame<K::Auxiliary>,native_invocation::Links,PipeCalls);
 
-        closed spec fn log(&self) -> Seq<Lookup<i32>> { self.history@ }
+        closed spec fn log(&self) -> Seq<Lookup<i32>> {
+            self.kernel.self_links().skip(self.prior@.len() as int)
+        }
         closed spec fn address(&self) -> Seq<u8> { (b"/proc/self/exe")@ }
         closed spec fn target(&self) -> Seq<u8> { K::installed_path(self.kernel.frame()) }
-        closed spec fn ready(&self) -> bool { !(self.kernel.errno_state() is Pending) }
+        closed spec fn ready(&self) -> bool {
+            !(self.kernel.errno_state() is Pending) && self.kernel.self_links() == self.prior@ + self.log()
+        }
         closed spec fn observed_error(&self, error:i32) -> bool { self.kernel.errno_state() == Errno::Read(error) }
         closed spec fn frame(&self) -> Self::Frame {
-            (self.kernel.image(), (self.kernel.frame(),self.kernel.installed(),!(self.kernel.errno_state() is Pending),self.kernel.native_calls()))
+            (self.kernel.image(), (self.kernel.frame(),self.kernel.installed(),!(self.kernel.errno_state() is Pending),self.kernel.native_calls()),self.prior@,self.kernel.pipe_calls())
         }
 
         fn capacity(&self, min:usize) -> usize { self.kernel.allocate(min) }
@@ -684,7 +717,10 @@ verus! {
         fn read_link(&mut self, path:&[u8], capacity:usize) -> Result<Vec<u8>,i32> {
             let (raw,bytes) = self.kernel.read_self_link(path,capacity);
             let reply = if raw == -1 { Err(native_invocation::last_error(&mut self.kernel)) } else { Ok(bytes) };
-            self.history = Ghost(self.history@.push((path@,capacity,reply)));
+            proof {
+                assert(self.log() =~= old(self).log().push((path@,capacity,reply)));
+                assert(self.kernel.self_links() =~= self.prior@ + self.log());
+            }
             reply
         }
     }
@@ -742,10 +778,9 @@ verus! {
     // The lookup and overlay histories come from the same sessions that
     // make the calls. 'before' is the process just before any diagnostic.
     struct Observations<K> {
-        initialization: Result<(),rust_startup::Fatal>,
         caller: CallerState,
         capture: (K,native_invocation::CaptureRecord),
-        runtime: Image,
+        runtime: K,
         lookup: Seq<Lookup<i32>>,
         overlay: Option<OverlayTrace>,
         before: K,
@@ -764,8 +799,10 @@ verus! {
         &&& seen.lookup.last().2 is Ok
         &&& seen.overlay matches Some(trace) && {
             let reply = overlay_reply(trace.attempts);
-            &&& frame(trace.attempts,seen.caller,seen.runtime,seen.before.image())
+            &&& frame(trace.attempts,seen.caller,seen.runtime.image(),seen.before.image())
             &&& attempted_transfer(entry.native_calls(),&seen.before,trace.attempts)
+            &&& setup_calls(trace.attempts,seen.caller,seen.runtime.image(),seen.before.image(),
+                seen.runtime.pipe_calls(),seen.before.pipe_calls())
             &&& exec_prefix(trace.attempts,caller_hooks(seen.caller),program,trace.words,
                 original_environment::<K>(entry.frame()).1,reply)
             &&& error == match reply { Err(e) => Some(e), Ok(_) => None }
@@ -779,23 +816,25 @@ verus! {
         let before = seen.before;
         let path = K::installed_path(entry.frame());
         &&& before.frame() == entry.frame() && after.frame().0 == entry.frame().0
+        &&& before.self_links() == entry.self_links() + seen.lookup
         &&& before.installed() == after.installed() && before.native_calls() == after.native_calls()
-        &&& seen.overlay is None ==> before.native_calls() == entry.native_calls()
+        &&& seen.overlay is None ==> before.native_calls() == entry.native_calls() && before.pipe_calls() == seen.runtime.pipe_calls()
         &&& after.installed() is Some <==> result is Transferred
-        &&& startup_stdio(entry.image().0,seen.runtime.0)
+        &&& startup_stdio(entry.image().0,seen.runtime.image().0)
+        &&& rust_startup::repairs(entry.image().0,seen.runtime.image().0)
         &&& entry.faithful_capture() ==> native_invocation::inherited(seen.caller,entry.image())
-        &&& seen.initialization is Err <==> result is RuntimeFailed
-        &&& seen.initialization is Ok ==> seen.runtime.1 == libc::SIG_IGN && seen.lookup.len() > 0
+        &&& rust_startup::initialized(&seen.runtime,match result {RunOutcome::RuntimeFailed(e)=>Err(e),_=>Ok(())})
+        &&& !(result is RuntimeFailed) ==> seen.runtime.image().1 == libc::SIG_IGN && seen.lookup.len() > 0
             && startup_path::resolution(seen.lookup,(b"/proc/self/exe")@,path,seen.lookup.last().2)
         &&& match result {
-            RunOutcome::RuntimeFailed(reason) => seen.initialization == Err(reason)
-                && seen.lookup.len() == 0 && seen.overlay is None && before.image() == seen.runtime && after == before,
+            RunOutcome::RuntimeFailed(_) => seen.lookup.len() == 0 && seen.overlay is None &&
+                before == seen.runtime && after == before,
             RunOutcome::Transferred => after == before && attempted(entry,seen,argc,argv,name,None)
                 && (after.installed() matches Some(image)
-                    && transferred(entry,image,argc,argv,name,(seen.caller,seen.runtime))),
+                    && transferred(entry,image,argc,argv,name,(seen.caller,seen.runtime.image()))),
             RunOutcome::StartupFailed(code,error,receipt) => {
                 &&& code == 1 && seen.lookup.last().2 == Err(error) && seen.overlay is None
-                &&& before.image() == seen.runtime && before.errno_state() == Errno::Read(error)
+                &&& before.image() == seen.runtime.image() && before.errno_state() == Errno::Read(error)
                 &&& after.pipe_calls() == before.pipe_calls() && diag::stderr_after(&before,&after)
                 &&& diag::printed(&before,&after,diag::message(K::spelling(),(b"tool")@,None,Some(error)),receipt)
             },
@@ -829,7 +868,7 @@ verus! {
         proof { kernel.runtime_view(); }
         let initialization = rust_startup::initialize(&mut kernel,argc as isize,argv_address,0);
         proof { kernel.runtime_view(); }
-        let ghost mut seen = Observations { initialization,caller,capture:(initial,record),runtime:kernel.image(),
+        let ghost mut seen = Observations { caller,capture:(initial,record),runtime:kernel,
             lookup:Seq::empty(),overlay:None,before:kernel };
         if let Err(reason) = initialization {
             return (kernel,RunOutcome::RuntimeFailed(reason),Ghost(seen));
@@ -844,8 +883,9 @@ verus! {
         let (first,arguments) = command_words::capture(original.into_iter());
         let mut lookup = begin_lookup(kernel);
         let result = startup_path::adjacent(&mut lookup,first,Ghost(name),Ghost(parent));
+        proof { seen.lookup = lookup.log(); }
         let mut kernel = lookup.kernel;
-        proof { seen.lookup = lookup.history@; seen.before = kernel; }
+        proof { seen.before = kernel; }
         let (basename,vendor,argv0) = match result {
             Ok(parts) => parts,
             Err(error) => {
@@ -1005,7 +1045,7 @@ verus! {
             &&& self.environ == installed_environ(self.events@)
             &&& self.kernel matches Some(kernel) && kernel.image() == initial.image()
                 && kernel.frame() == initial.frame() && kernel.installed() == initial.installed()
-                && kernel.native_calls() == initial.native_calls()
+                && kernel.native_calls() == initial.native_calls() && kernel.self_links() == initial.self_links()
                 && kernel.faithful_capture() == initial.faithful_capture() && !(kernel.errno_state() is Pending)
             &&& self.caller is Some <==> did_capture(self.events@,self.save)
             &&& self.caller matches Some((state,record)) ==> {
@@ -1064,10 +1104,10 @@ verus! {
     }
 
     trait PackagedProcess: KernelExec + ReadLink + diag::Linux + Formatter + static_exit::Linux
-        + ThreadSetup<Projection=(StartupFrame<Self::Auxiliary>,Image,bool)> {
+        + ThreadSetup<Projection=(StartupFrame<Self::Auxiliary>,Image,bool,native_invocation::Links)> {
         proof fn thread_view(&self)
             ensures self.observed() == ((self.frame(),self.installed(),self.faithful_capture(),self.native_calls()),
-                self.image(),!(self.errno_state() is Pending));
+                self.image(),!(self.errno_state() is Pending),self.self_links());
         proof fn exit_identity(&self)
             ensures self.pid() == self.frame().0.0;
     }

@@ -821,6 +821,22 @@ verus! {
         }
     }
 
+    pub(in crate::scratch_lease) proof fn child_coordinates<B:Branch>(before:&B,slot:u32,name:Seq<u8>)
+        requires bound_directory(before,before.frame().scope.root.0,slot), prepare::component(name),
+        ensures ({
+            let base=before.frame().scope;
+            &&& base.names.contains_pair(base.root.1,base.target)
+            &&& base.names.contains_pair((root_object(before),name),base.target.push(name))
+        }),
+    {
+        let base=before.frame().scope;
+        let entries=before.frame().entries;
+        assert(in_scope(base,base.root.1)) by { assert(base.target.take(base.target.len() as int) =~= base.target); }
+        assert(layout(base,entries));
+        assert(base.directories.contains(entries[base.root.1]) && entries.contains_key(base.root.1));
+        assert(base.names.contains_key((entries[base.root.1],name)));
+    }
+
     pub(in crate::scratch_lease) proof fn focus_child<B:Branch>(before:&B,after:&B,path:Seq<u8>,slot:u32,name:Seq<u8>)
         requires
             bound_directory(before,before.frame().scope.root.0,slot),
@@ -836,11 +852,7 @@ verus! {
         let child=(root_object(before),name);
         let scope=after.frame().scope;
         let p=base.target.push(name);
-        assert(in_scope(base,base.root.1)) by { assert(base.target.take(base.target.len() as int) =~= base.target); }
-        assert(layout(base,entries));
-        assert(base.directories.contains(entries[base.root.1]) && entries.contains_key(base.root.1));
-        assert(base.names.contains_key((entries[base.root.1],name)));
-        assert(base.names.contains_key(child) && base.names[child]==p);
+        child_coordinates(before,slot,name);
         let witness=choose|k:native_unlink::Name| #[trigger] entries.contains_key(k) &&
             base.names.contains_key(k) && base.names[k]==p;
         assert(witness==child);
@@ -947,14 +959,15 @@ verus! {
         // under the scoped stable-path assumption before this syscall.
         proof fn local_lookup(&self, before:&Self, call:native_unlink::Call, reply:Reply)
             requires native_unlink::observed(before,self,call,reply), before.frame().stable,
-                root(before)==Some(before.frame().scope.root),
+                native_selection(crate::native_unlink::bindings(before),root(before),call) is Some,
             ensures self.frame().scope==before.frame().scope, root(self)==root(before),
                 before.resolves(call)==native_selection(crate::native_unlink::bindings(before),root(before),call);
 
         // Reachability is the physical namespace in this stable scope.
         // In particular a successful rmdir cannot leave linked descendants.
         proof fn reachable(&self)
-            requires self.frame().stable,
+            requires self.frame().stable, self.frame().scope.paths.contains(self.frame().scope.target),
+                self.frame().scope.names.contains_pair(self.frame().scope.root.1,self.frame().scope.target),
             ensures reachable_children(namespace_at(self.frame().scope,self.frame().entries),self.frame().scope.target);
     }
 

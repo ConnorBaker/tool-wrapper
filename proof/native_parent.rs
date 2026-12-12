@@ -1177,6 +1177,7 @@ impl<S:SignalIo<Mask=Mask,Child=Action,Error=Error>,K:ForkTimeline> ParentReleas
         &&& signals::extended(prior,&self.restored,steps)
         &&& signals::entry_mask(&self.restored,steps) == prior.child_observation().0
         &&& launch::signal_reported(self.stage,&self.restored,report,watched)
+        &&& launch::signal_history(prior,&self.restored,self.stage)
         &&& signals::returned_child(prior,&self.restored,report.restoration)
         &&& self.stage is Spawned ==> forked_mask(&self.retiring)
             == signals::ready_mask(&self.restored,(self.restored.observations().len()-2) as int)

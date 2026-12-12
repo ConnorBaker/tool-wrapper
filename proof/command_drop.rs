@@ -450,7 +450,7 @@ fn drop_box<K:Runtime>(flags:&mut LinuxFlags<K,Lease>, entry:&mut CommandHook)
     ensures r.0@.0 == old(flags).table(), r.0@.2 == final(flags).table(),
         r.0@.1 is Caller ==> (forall|slot:u32| #[trigger] K::borrowed(slot)
             ==> binding(r.0@.0,slot)==binding(r.0@.2,slot)),
-        *old(entry) is Supervisor ==> final(flags).0.history()==old(flags).0.history(),
+        *old(entry) is Supervisor ==> final(flags).0 == old(flags).0,
         *old(entry) matches CommandHook::Lease(hook) ==> hook.owned() && !hook.armed() ==>
             closed_copy(&final(flags).0,old(flags).0.history().len(),0,hook.owners()[0].slot(),r.0@),
         callback(*old(entry),r.0@), final(flags).0.pid() == old(flags).0.pid(),
@@ -490,16 +490,21 @@ fn drop_box<K:Runtime>(flags:&mut LinuxFlags<K,Lease>, entry:&mut CommandHook)
     (Ghost((before,result@,flags.table())),stop)
 }
 
-proof fn append_receipt(hooks:Seq<CommandHook>, trace:Seq<Receipt>, receipt:Receipt,
+proof fn append_receipt<K:Runtime>(hooks:Seq<CommandHook>, trace:Seq<Receipt>, receipt:Receipt,
     initial:DescriptorTable, index:int)
     requires complete(hooks.take(index),trace,initial,receipt.0),
         0 <= index < hooks.len(), callback(hooks[index],receipt), stopped(receipt) is None,
+        respected::<K>(trace), receipt.1 is Caller ==> (forall|slot:u32| #[trigger] K::borrowed(slot)
+            ==> binding(receipt.0,slot)==binding(receipt.2,slot)),
     ensures complete(hooks.take(index+1),trace.push(receipt),initial,receipt.2),
+        respected::<K>(trace.push(receipt)),
 {
     let next = trace.push(receipt);
     assert forall|j:int| 0 <= j < next.len() implies {
         let step = #[trigger] next[j];
         &&& callback(hooks.take(index+1)[j],step)
+        &&& step.1 is Caller ==> forall|slot:u32| #[trigger] K::borrowed(slot)
+            ==> binding(step.0,slot)==binding(step.2,slot)
         &&& stopped(step) is None
         &&& step.0 == if j == 0 { initial } else { next[j-1].2 }
     } by {
@@ -570,13 +575,7 @@ fn drop_slice<K:Runtime>(flags:&mut LinuxFlags<K,Lease>, hooks:&mut Vec<CommandH
         }
         proof {
             retain(&old(flags).0,&prefix,&flags.0);
-            append_receipt(snapshot,result,prior@,initial,i as int);
-            assert forall|slot:u32| #[trigger] K::borrowed(slot) implies caller_preserves(result.push(prior@),slot) by {
-                assert forall|j:int| 0<=j<result.push(prior@).len() && (#[trigger] result.push(prior@)[j]).1 is Caller implies
-                    binding(result.push(prior@)[j].0,slot)==binding(result.push(prior@)[j].2,slot) by {
-                    if j < result.len() { assert(result.push(prior@)[j]==result[j]); }
-                }
-            }
+            append_receipt::<K>(snapshot,result,prior@,initial,i as int);
             result = result.push(prior@);
         }
         i += 1;
