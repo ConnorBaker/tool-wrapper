@@ -123,9 +123,15 @@ fn native_elf_read_retries_and_finishes_the_requested_bytes() {
     SHORT_READ.set(Some((at, 0, tail)));
     let result = super::super::read_file(&model_file(), at, 3);
     match (tail, result) {
-        (ReadTail::Data, Ok(bytes)) => assert!(bytes == [5, 6, 7]),
-        (ReadTail::Eof, Err(error)) => assert!(error.kind() == io::ErrorKind::UnexpectedEof),
-        (ReadTail::Errno(errno), Err(error)) => assert!(error.raw_os_error() == Some(errno)),
+        (ReadTail::Data, Ok(bytes)) => {
+            assert!(bytes == [5, 6, 7]);
+        }
+        (ReadTail::Eof, Err(error)) => {
+            assert!(error.kind() == io::ErrorKind::UnexpectedEof);
+        }
+        (ReadTail::Errno(errno), Err(error)) => {
+            assert!(error.raw_os_error() == Some(errno));
+        }
         _ => panic!("unexpected result from the exact read"),
     };
     assert!(SHORT_READ.get().unwrap().1 == 3);

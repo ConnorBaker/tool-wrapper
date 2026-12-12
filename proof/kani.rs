@@ -136,7 +136,9 @@ fn classify_linux_wait_status() {
             assert!(low == 0x7f && signal == i32::from(high));
             assert_eq!(native.stopped_signal(), Some(signal));
         }
-        Some(Child::Continued) => assert!(raw == 0xffff && native.continued()),
+        Some(Child::Continued) => {
+            assert!(raw == 0xffff && native.continued());
+        }
         Some(Child::Exited(status)) => {
             let status = status.into_exit_status();
             assert_eq!(status.into_raw(), raw);

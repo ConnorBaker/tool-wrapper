@@ -121,8 +121,8 @@ runCommand "tool-wrapper-native-invocation" { } ''
 
   # Retain all literal operands, tests, and selected return values. Bind the
   # native output pointer to writable handler storage with the Rust field type.
-  fragment '/^    fn query(\&mut self, probe: caller::Probe)/,/^    }$/p' | sed \
-    -e '/const { assert!(libc::EINTR == caller::INTERRUPTED) }/d' \
+  fragment '/^    fn query(\&mut self, probe: caller::Probe)/,/^    }$/p' |
+    sed -z 's/\n        const {\n            assert!(libc::EINTR == caller::INTERRUPTED);\n        }\n/\n/; t; q 1' | sed \
     -e 's/descriptor_flags(fd)/descriptor_flags(kernel, fd)/' \
     -e 's/MaybeUninit::<libc::sigaction>::uninit()/None/' \
     -e 's/unsafe { libc::sigaction(\(.*\), std::ptr::null(), action.as_mut_ptr()) }/kernel.sigaction(\1, None, \&mut action)/' \

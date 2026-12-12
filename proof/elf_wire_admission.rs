@@ -1,14 +1,13 @@
 //! Refine the version and table driver from the pinned ELF64 header read.
 
 use crate::{
-    artifact_read as public_read,
     elf::{self as editor, Fault, Plan, Tables},
     elf_exact_read as exact,
     elf_typed_reads::Positioned,
     elf_wire_rows::{LittleEndian, WireRow, layout, native_value, read_value, wire_value},
     elf_wire_tables::{
-        self as wire, Error, Header, ImageData, ReadError, Slices, Views, WireTables, diagnostic,
-        malformed_elf,
+        self as wire, BytePointer, Error, Header, ImageData, ReadError, Slices, Views, WireTables,
+        diagnostic, malformed_elf,
     },
     file_bytes::{located, window},
     metadata_cache::{
@@ -329,6 +328,27 @@ spec fn loaded<D: exact::Reader, A: exact::Allocator>(
     }
 }
 
+// Include every metadata load, even a failed last request, in the
+// descriptor history that the next payload or caller operation inherits.
+proof fn loaded_retains<K:Kernel,A:exact::Allocator>(
+    origin:(Scoped<K>,A), current:(Scoped<K>,A), blocks:Seq<cache::Retained>, failed:Terminal,
+)
+    requires loaded(origin,current,blocks,failed),
+    ensures artifact::retains(&origin.0.0,&current.0.0),
+    decreases blocks.len(), if failed matches Some((_,Some(_))) { 1int } else { 0int },
+{
+    let (request,result,earlier) = if let Some((request,Some(error))) = failed {
+        (request,Err(error),blocks)
+    } else if blocks.len() > 0 {
+        (cache::interval(blocks.last()),Ok(blocks.last().1),blocks.drop_last())
+    } else { return; };
+    let prior = choose|prior:(Scoped<K>,A)| loaded(origin,prior,earlier,None) &&
+        #[trigger] exact::exact_effect(prior,current,request,result);
+    loaded_retains(origin,prior,earlier,None);
+    prior.0.0.live();
+    current.0.0.live();
+}
+
 impl<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Placement>,P:Versions> Slices<'a> for FileImage<'a,C,V,D,A,P> {
     type State = FileState<D,A>;
 
@@ -413,10 +433,12 @@ impl<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Pla
     }
 }
 
+impl<'a,C,V:BytePointer<'a>,D:exact::Reader,A,P:Copy> BytePointer<'a> for FileImage<'a,C,V,D,A,P> {
+    open spec fn byte_pointer(bytes: Slice<'a>) -> *const u8 { V::byte_pointer(bytes) }
+}
 impl<'a,C,V:Views<'a>,D:exact::Reader,A,P:Copy> wire::Views<'a> for FileImage<'a,C,V,D,A,P> {
     open spec fn rows(bytes: Seq<u8>, count: usize) -> Seq<WireRow> { V::rows(bytes,count) }
     proof fn rows_at(bytes: Seq<u8>, count: usize) { V::rows_at(bytes,count); }
-    open spec fn byte_pointer(bytes: Slice<'a>) -> *const u8 { V::byte_pointer(bytes) }
     fn byte_base(bytes: Slice<'a>) -> *const u8 { V::byte_base(bytes) }
     fn borrow_prefix<const WIDTH:usize,const ALIGN:usize>(
         bytes: Slice<'a>,ptr: *const [u8;WIDTH],count:usize,
@@ -435,7 +457,7 @@ impl<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement=C::Place
     }
 }
 
-trait MemoryViews<'a>: Views<'a> {
+pub(super) trait MemoryViews<'a>: BytePointer<'a> {
     spec fn data(bytes: &'a [u8]) -> *const u8;
 
     // The shared slice-to-pointer cast loses length but retains the live data pointer.
@@ -476,7 +498,7 @@ fn slice_index_fail<'a>(_start: usize, _end: usize, _len: usize) -> Option<Slice
     requires false,
 { None }
 
-fn slice_index<'a,V:MemoryViews<'a>>(slice: &'a [u8], range: Range<usize>)
+pub(super) fn slice_index<'a,V:MemoryViews<'a>>(slice: &'a [u8], range: Range<usize>)
     -> (r: Option<Slice<'a>>)
     requires range.start <= range.end <= slice@.len(),
     ensures r matches Some(bytes) ==> bytes@ == slice@.subrange(range.start as int,range.end as int)
@@ -510,17 +532,19 @@ impl<V,P:Copy> ImageData for MemoryImage<'_,V,P> {
     closed spec fn image(self) -> Seq<u8> { self.bytes@ }
     closed spec fn size(self) -> u64 { self.bytes@.len() as u64 }
 }
-impl<'a,V:MemoryViews<'a>,P:Copy> Views<'a> for MemoryImage<'a,V,P> {
+impl<'a,V:BytePointer<'a>,P:Copy> BytePointer<'a> for MemoryImage<'a,V,P> {
+    open spec fn byte_pointer(bytes: Slice<'a>) -> *const u8 { V::byte_pointer(bytes) }
+}
+impl<'a,V:MemoryViews<'a>+Views<'a>,P:Copy> Views<'a> for MemoryImage<'a,V,P> {
     open spec fn rows(bytes: Seq<u8>, count: usize) -> Seq<WireRow> { V::rows(bytes,count) }
     proof fn rows_at(bytes: Seq<u8>, count: usize) { V::rows_at(bytes,count); }
-    open spec fn byte_pointer(bytes: Slice<'a>) -> *const u8 { V::byte_pointer(bytes) }
     fn byte_base(bytes: Slice<'a>) -> *const u8 { V::byte_base(bytes) }
     fn borrow_prefix<const WIDTH:usize,const ALIGN:usize>(
         bytes: Slice<'a>,ptr: *const [u8;WIDTH],count:usize,
     ) -> crate::elf_typed_reads::Borrow<'a,WIDTH> { V::borrow_prefix::<WIDTH,ALIGN>(bytes,ptr,count) }
     fn cast_rows(table: crate::elf_typed_reads::Borrow<'a,64>) -> &'a [WireRow] { V::cast_rows(table) }
 }
-impl<'a,V:MemoryViews<'a>,P:Versions> Slices<'a> for MemoryImage<'a,V,P> {
+impl<'a,V:MemoryViews<'a>+Views<'a>,P:Versions> Slices<'a> for MemoryImage<'a,V,P> {
     type State = MemoryTrace;
     open spec fn ready(self, state:&Self::State) -> bool { self.image().len() <= u64::MAX }
     closed spec fn borrowed(self,state:&Self::State,at:u64,len:u64,address:Option<int>,ptr:*const u8) -> bool {
@@ -534,7 +558,7 @@ impl<'a,V:MemoryViews<'a>,P:Versions> Slices<'a> for MemoryImage<'a,V,P> {
         reply
     }
 }
-impl<'a,V:MemoryViews<'a>,P:Versions> Image<'a> for MemoryImage<'a,V,P> {
+impl<'a,V:MemoryViews<'a>+Views<'a>,P:Versions> Image<'a> for MemoryImage<'a,V,P> {
     closed spec fn accepts(self, fields:ElfHeaderVersion) -> bool { self.policy.accepts(fields) }
     fn length(self) -> u64 { self.bytes.len() as u64 }
     fn policy(self, fields:ElfHeaderVersion, before:Ghost<Seq<Request>>,
@@ -644,6 +668,7 @@ struct MemoryRun {
 enum Admission<K> { File(K, K, Result<(),artifact::Error>), Memory }
 enum Metadata<K:Kernel,A> { File(MetadataRun<K,A>), Memory(MemoryRun,A) }
 type Entry<K,A> = (Option<Admission<K>>, Option<Metadata<K,A>>);
+type Rewrites = Seq<crate::rewrite::Operation<artifact::Error>>;
 
 // A file's metadata endpoint is the initial payload state. A borrowed
 // slice uses only the allocator. Each payload read consumes a reservation.
@@ -744,6 +769,10 @@ impl<'f,K:Kernel,A:exact::Allocator,F,B> SectionEditor<'f,K,A,F,B> {
         recommends self.file_ready(),
     { self.output.unwrap()->File_0 }
 
+    spec fn rewrites(&self) -> Rewrites {
+        if self.file_ready() { self.current().file.operations@ } else { Seq::empty() }
+    }
+
     spec fn state(&self) -> State<K,A> {
         if self.file_ready() { (Some(self.current().file.kernel),self.current().file.allocator) }
         else { (None,self.buffer_allocator.unwrap()) }
@@ -759,6 +788,8 @@ impl<'f,K:Kernel,A:exact::Allocator,F,B> SectionEditor<'f,K,A,F,B> {
     fn check_edit_mode(&mut self) -> (r: Result<(),Error>)
         requires old(self).admitted(), old(self).entry@.0 is None,
         ensures final(self).admitted(), final(self).allocation == old(self).allocation,
+            final(self).rewrites() == old(self).rewrites(),
+            old(self).file_ready() ==> artifact::retains(&old(self).current().file.kernel,&final(self).current().file.kernel),
             final(self).output.unwrap().descriptor() == old(self).output.unwrap().descriptor(),
             final(self).output.unwrap().image() == old(self).output.unwrap().image(),
             final(self).output.unwrap().buffered() == old(self).output.unwrap().buffered(),
@@ -792,6 +823,8 @@ impl<'f,K:Kernel,A:exact::Allocator,F,B> SectionEditor<'f,K,A,F,B> {
         ensures loaded_payload(old(self).state(),final(self).state(),offset,size,delivered(r)),
             final(self).admitted(), final(self).entry == old(self).entry,
             final(self).payload == old(self).payload, final(self).visits == old(self).visits, final(self).update == old(self).update,
+            final(self).rewrites() == old(self).rewrites(),
+            old(self).file_ready() ==> artifact::retains(&old(self).current().file.kernel,&final(self).current().file.kernel),
             final(self).output.unwrap().descriptor() == old(self).output.unwrap().descriptor(),
             final(self).output.unwrap().image() == old(self).output.unwrap().image(),
             final(self).output.unwrap().buffered() == old(self).output.unwrap().buffered(),
@@ -799,11 +832,10 @@ impl<'f,K:Kernel,A:exact::Allocator,F,B> SectionEditor<'f,K,A,F,B> {
             old(self).output.unwrap().memory() && r is Err ==> r == Err(Error::Reserve),
     {
         let output = self.output.as_mut().unwrap();
-        if let Artifact::Bytes(bytes) = output {
-            let mut read = public_read::Artifact::<K>::Bytes(&**bytes);
-            read.read(self.buffer_allocator.as_mut().unwrap(),offset,size).map_err(buffer_error)
+        let raw = output.read(&mut self.buffer_allocator,offset,size);
+        if let Artifact::Bytes(_) = output {
+            raw.map_err(buffer_error)
         } else {
-            let raw = output.read_owned_file(offset,size);
             let r = raw.map_err(native_error);
             proof {
                 let start = old(self).state();
@@ -826,18 +858,10 @@ fn native_error(error: artifact::Error) -> (r: Error)
     ensures r == Error::Native(error),
 { Error::Native(error) }
 
-fn buffer_error(error:public_read::Error) -> (r:Error)
-    ensures r == match error {
-        public_read::Error::Outside => Error::Native(artifact::Error::Outside),
-        public_read::Error::Transfer(exact::Error::Allocation) => Error::Reserve,
-        public_read::Error::Transfer(e) => Error::Native(artifact::read_error(e)),
-    },
+fn buffer_error(error:artifact::Error) -> (r:Error)
+    ensures r == if error == artifact::Error::Allocation { Error::Reserve } else { Error::Native(error) },
 {
-    match error {
-        public_read::Error::Outside => Error::Native(artifact::Error::Outside),
-        public_read::Error::Transfer(exact::Error::Allocation) => Error::Reserve,
-        public_read::Error::Transfer(e) => Error::Native(artifact::transfer(e)),
-    }
+    match error { artifact::Error::Allocation => Error::Reserve, e => Error::Native(e) }
 }
 
 fn allocation_error<E>(_:E) -> (r: Error) ensures r == Error::Reserve
@@ -866,14 +890,16 @@ impl<K:Kernel,A:exact::Allocator,F,B:Reservations> editor::Source for SectionEdi
 }
 
 impl<K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations> sections::Edits for SectionEditor<'_,K,A,F,B> {
-    type Entry = Entry<K,A>;
+    type Entry = (Entry<K,A>,Rewrites);
     type Callback = F;
     closed spec fn callback(&self) -> F { self.update }
-    closed spec fn entry(&self) -> Self::Entry { self.entry@ }
+    closed spec fn entry(&self) -> Self::Entry { (self.entry@,self.rewrites()) }
     closed spec fn descriptor(&self) -> Option<(u32,int,int,bool)> { self.output.unwrap().descriptor() }
     closed spec fn buffered(&self) -> bool { self.output.unwrap().buffered() }
     closed spec fn witnessed(&self) -> bool {
-        self.entry@.1 is Some && effects(self.origin(),self.state(),self.visits@,self.payload@)
+        &&& self.entry@.1 is Some && effects(self.origin(),self.state(),self.visits@,self.payload@)
+        &&& self.file_ready() ==> (self.entry@.0 matches Some(Admission::File(open,_,_))
+            && artifact::retains(&open,&self.current().file.kernel))
     }
     closed spec fn payload_io_available(&self) -> bool {
         &&& self.output.unwrap().memory()
@@ -964,13 +990,13 @@ spec fn selected<K:Kernel,A:exact::Allocator,F,B:Reservations>(
         && #[trigger] editor::plan(&source,name,tables) == planned
 }
 
-spec fn memory_run<'a,V:MemoryViews<'a>,P:Versions>(image:Seq<u8>,policy:P,run:MemoryRun) -> bool {
+spec fn memory_run<'a,V:MemoryViews<'a>+Views<'a>,P:Versions>(image:Seq<u8>,policy:P,run:MemoryRun) -> bool {
     &&& run.version == version_visit(image,policy,run.request.1,None)
     &&& exists|data:MemoryImage<'a,V,P>| data.image() == image && data.policy == policy
         && #[trigger] table_driver::admission(Initial { data }) == (run.request,run.version)
 }
 
-fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<'a>,K:Kernel,A:exact::Allocator,
+fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<'a>+for<'a> Views<'a>,K:Kernel,A:exact::Allocator,
     F:FnMut(&mut [u8])->bool,B:Reservations,P:Versions>(
     io: &mut SectionEditor<'_,K,A,F,B>, name:&[u8], accept_additional_version: P,
     slot_storage: &'cache [C], cache_state: Tracked<CacheState>,
@@ -980,12 +1006,14 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<
         cache_state@@.image == old(io).image(), cache_state@@.blocks.len() == 0,
     ensures
         final(io).admitted(), final(io).image() == old(io).image(),
+        final(io).rewrites() == old(io).rewrites(),
         final(io).descriptor() == old(io).descriptor(), final(io).buffered() == old(io).buffered(),
         final(io).buffer_allocator == old(io).buffer_allocator,
         final(io).visits == old(io).visits, final(io).update == old(io).update, final(io).payload == old(io).payload,
         final(io).entry@.0 == old(io).entry@.0,
         if old(io).file_ready() {
             &&& final(io).file_ready()
+            &&& artifact::retains(&old(io).current().file.kernel,&final(io).current().file.kernel)
             &&& final(io).entry@.1 matches Some(Metadata::File(run))
             && metadata_run::<C,V,K,A,P>(run,accept_additional_version)
             && selected(old(io),name@,run.observed,run.planned)
@@ -1056,6 +1084,7 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<
     proof {
         kernel.live();
         assert(endpoint.0.image() == origin@.0.image());
+        loaded_retains(origin@,endpoint,blocks,terminal);
     }
     io.output = Some(Artifact::File(FileArtifact { file:Backing { kernel,allocator,operations }, size }));
     let plan = native!("prepare");
@@ -1069,12 +1098,13 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<
 }
 
 #[verifier::prophetic]
-spec fn finished<'a,C:Slot<Placement=A::Placement>,V:MemoryViews<'a>,
+spec fn finished<'a,C:Slot<Placement=A::Placement>,V:MemoryViews<'a>+Views<'a>,
     K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations,P:Versions>(
     before:&SectionEditor<'_,K,A,F,B>, after:&SectionEditor<'_,K,A,F,B>, name:Seq<u8>, policy:P, r:Result<bool,Error>,
 ) -> bool {
     &&& sections::callbacks(before.update,after.update,after.visits())
     &&& after.admitted() && after.descriptor() == before.descriptor()
+    &&& after.buffered() == before.buffered() && after.rewrites() == before.rewrites()
     &&& if !before.file_ready() {
         &&& after.entry@.0 == Some(Admission::Memory)
         &&& after.entry@.1 matches Some(Metadata::Memory(run,allocator))
@@ -1086,12 +1116,13 @@ spec fn finished<'a,C:Slot<Placement=A::Placement>,V:MemoryViews<'a>,
             && (run.planned is Err ==> after.buffer_allocator == before.buffer_allocator)
     } else {
         &&& after.file_ready()
+        &&& artifact::retains(&before.current().file.kernel,&after.current().file.kernel)
         &&& after.entry@.0 matches Some(Admission::File(open,checked,gate))
         && open == before.current().file.kernel && artifact::flag_event(open,checked,gate)
         && match gate {
             Err(e) => r == Err(Error::Native(e)) && after.entry@.1 is None
                 && after.image() == before.image() && after.visits() == before.visits()
-                && after.current().file.kernel == checked,
+                && after.current().file.kernel == checked && after.current().file.allocator == before.current().file.allocator,
             Ok(()) => after.entry@.1 matches Some(Metadata::File(run))
                 && metadata_run::<C,V,K,A,P>(run,policy)
                 && selected(before,name,run.observed,run.planned)
@@ -1103,7 +1134,7 @@ spec fn finished<'a,C:Slot<Placement=A::Placement>,V:MemoryViews<'a>,
     }
 }
 
-fn edit_elf_sections_with_versions<C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<'a>,
+fn edit_elf_sections_with_versions<C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<'a>+for<'a> Views<'a>,
     K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations,P:Versions>(
     output:&mut SectionEditor<'_,K,A,F,B>, name:&[u8], accept_additional_version:P,
 ) -> (r:Result<bool,Error>)
@@ -1122,7 +1153,7 @@ impl Versions for RejectVersions {
     fn call(self, _version:ElfHeaderVersion) -> bool { native!("default_policy") }
 }
 
-fn edit_elf_sections<C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<'a>,
+fn edit_elf_sections<C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<'a>+for<'a> Views<'a>,
     K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations>(
     output:&mut SectionEditor<'_,K,A,F,B>, name:&[u8],
 ) -> (r:Result<bool,Error>)

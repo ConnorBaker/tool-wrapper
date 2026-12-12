@@ -122,7 +122,9 @@ impl Syntax for Grammar {
         let source = source.as_os_str().as_bytes();
         assert!(words.len() == 1);
         match STEP.fetch_add(1, Relaxed) {
-            4 => assert!(source == PARENT && words[0] == b"r"),
+            4 => {
+                assert!(source == PARENT && words[0] == b"r");
+            }
             9 => {
                 assert!(source == CHILD && words[0] == [OBSERVED.load(Relaxed)]);
                 words[0][0] = !words[0][0];

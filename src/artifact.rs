@@ -411,7 +411,9 @@ pub fn normalize_archive_metadata(output: &mut Artifact<'_>) -> io::Result<()> {
     output.check_edit_mode()?;
     // The date, UID, and GID fields are adjacent.
     const METADATA: &[u8; 24] = b"0           0     0     ";
-    const { assert!(header::DATE + METADATA.len() == header::MODE) };
+    const {
+        assert!(header::DATE + METADATA.len() == header::MODE);
+    };
     metadata::normalize(
         output,
         output.size(),

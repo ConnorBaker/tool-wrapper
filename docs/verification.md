@@ -92,12 +92,14 @@ obligations found while joining the proofs.
 | --- | --- | --- |
 | One fork yields the child's own launch error or supervision of the same child on return. | [Both outcomes](../proof/launch_channel.rs) use the actual [parent trace](../proof/native_stdio_guard.rs). A fixed errno, a different PID and treating every exit of 1 as a packet each fail. | Successful reads observe the isolated socket's queued record or EOF on closure. Hard errors and failed reaps can panic. |
 | Setup, waits and restoration belong to one calling thread. | [Raw signals](../proof/native_signals.rs) record each mask or action request, its signed reply, the requested prior value and successful pending sample. [Setup](../src/process/signals.rs) and [restoration](../proof/native_parent.rs) bracket the [child history](../src/process/launch.rs), including setup rollback and rejected launch. Erasing pending sets, substituting errno 5 or losing the prefix across fork fails. | Linux supplies mask and disposition effects and the pending set at the instant of each sample. More signals can arrive before return. |
+| Public completion preserves the child's wait word through propagation. | [Producer completion](../proof/public_producer.rs) and [report projection](../proof/report_cli.rs) use the [same live caller](../proof/native_exit_signal.rs) after retirement. Replacing a terminal delivery with a fallback byte or resuming the caller fails Verus. | Intervening effects return on that thread. Linux supplies arrival and delivery at the observed operations. |
 | Each returning library failure reports on the process at the reporting lock. | [Library entry](../proof/library_entry.rs) acquires one [stderr observer](../proof/native_diagnostic.rs) on failure and none on success. Caching one before the callback or taking two fails. | The lock samples the current PID, descriptor table and write history. The callback may have changed them. Each write uses the stated stability contract. |
 | The static shim stops at the failing startup or transfer operation. | [Initialization](../proof/rust_startup.rs) identifies the final runtime check. [Invocation](../proof/exec_runtime.rs) binds the self-link lookups and [SIGPIPE requests](../proof/native_invocation.rs) to the attempt. The [shutdown history](../proof/static_exit.rs) starts at entry. Inventing a stack failure, skipping lookup, changing the initial hook word, adding a signal request or beginning shutdown early fails. | Returning runtime calls, stable executable identity, kernel observations and successful replacement semantics. Fatal initialization has no normal exit receipt. |
+| Installed standard streams follow the terminal constructor replies. | [Packaged entry](../proof/exec_runtime.rs) derives the installed descriptions and SIGPIPE disposition from the four [terminal replies](../src/process/caller.rs). Keeping a live descriptor despite a failed query, losing stderr or restoring ignored SIGPIPE without a successful query fails. | Linux and startup primitives supply the [stated image and query effects](./io-model.md#process-effects). |
 | A configured environment survives launch. | [Command image](../proof/native_pipes.rs), [raw snapshot](../proof/supervised_command.rs) and [lookup](../proof/launch_channel.rs) distinguish an explicit clear, inherited rows and edits. Dropping a clear or decoding an empty snapshot fails. | Caller hooks may change cwd and environment. Live pointer storage and the pinned Rust locks are required. |
 | Each GNU word callback contributes exactly its observed occurrence. | The [private editor](../proof/response_walker.rs) records a decision on invocation. An extra call during validation fails. The [stage law](../src/files/staged.rs) and [traversal](../src/response/replay.rs) retain earlier slots through the returned staging table. Replacing the table with its initial value fails. | External callbacks preserve the internal stage slots and flags. Later consumer reads assume stable objects. |
 | The GNU walk stops at the actual word, read, validation, depth check or stage. | [Failure propagation](../src/response/replay.rs) and the [GNU session](../proof/response_walker.rs) keep the stopping occurrence, requested spelling and original cause. Converting a file failure into a break, changing its source or selecting a different request fails. | Only the callback can request a break. Custom grammars and user callbacks supply their own results. |
-| Each GNU read occurrence has its own native history. | [Regular input](../proof/response_open.rs) and the [GNU session](../proof/response_walker.rs) preserve the exact path, owner, requests, bytes and cause in order. Duplicating a lookup, swapping measure and rewind, skipping a release, losing the history or returning empty bytes instead fails. [Staging](../src/files/staged.rs) also preserves installed slots up to the return or drop boundary. | Linux supplies the observations. Allocation, user callbacks and repeated interruptions have the [file read premises](./io-model.md#file-reads). |
+| GNU reads and stages use one descriptor table. | [Regular input](../proof/response_open.rs) and the [GNU session](../proof/response_walker.rs) preserve the exact path, owner, requests, bytes and cause in order. Duplicating a lookup, swapping measure and rewind, skipping a release, losing the history or returning empty bytes instead fails. Every temporary open uses a free slot. Each read preserves earlier [stages](../src/files/staged.rs) at every descriptor observation and restores the table on return. A reader starting from a separate table fails the session proof. | Linux supplies the observations. Allocation, user callbacks and repeated interruptions have the [file read premises](./io-model.md#file-reads). |
 | Each exact positioned transfer retains its physical calls. | [Transfer law](../proof/transfers.rs), [read](../proof/elf_exact_read.rs) and [write](../proof/artifact_exact_write.rs) keep the original descriptor, offset, capped length, reply and errno consumption. Reducing a request or sampling errno twice fails even with the same result. | Stable descriptor and initialized buffers. Libc supplies the signed return and thread-local errno. |
 | Each planned ELF payload visit advances this editor once. | [Visit semantics](../src/artifact/sections.rs) use the caller’s state before and after the actual reborrow. [Adapter](../proof/elf_wire_admission.rs) starts at the metadata endpoint. [Transfer frames](../proof/native_artifact.rs) preserve control and opposing histories. Omitting, doubling or inverting the call, issuing an extra read, reporting allocation failure on a read or write error, and fabricating a read errno each fail. | The editor can be called again after its own returning prefixes and retains the slice extent. Other caller effects and unwinding remain external. |
 | Each selected child or end marker comes from this directory stream. | [GNU and musl](../proof/native_readdir.rs) supply the same [iterator](../proof/scratch_acquire.rs) for preparation and removal. The former requires coverage at opening. The latter derives descent from the open parent. Fabricated end, skipped names and missing rank for the last lookup fail. [Controls](./event-audit.md) | Finite whole records and, for preparation, stable complete non-marker enumeration. The [close condition](../proof/native_dirstream_close.rs) applies to the actual stream in a returning traversal. Plain rollback can report any close error. |
@@ -108,6 +110,7 @@ obligations found while joining the proofs.
 | A staged command retires before publishing or removing its owner. | [Command return](../proof/native_parent.rs) and [staged completion](../proof/public_publication.rs) share the builder’s real launch image, captured descriptors and silent diagnostics. Only the actual retained pathname selects the cleanup namespace. Changing it, losing earlier samples or omitting the owner after publication fails. | Returning builder and editor, descriptor correspondence at handoff and a stable local namespace during removal. A callback can change the binding before removal. |
 | Scratch descriptor metadata identifies this open file. | The [raw legacy](../proof/native_directory_stat.rs) and [extended](../proof/native_path_status.rs) replies identify the [open description](../proof/native_metadata.rs). [Acquisition](../proof/scratch_acquire.rs) and [release](../proof/scratch_lease.rs) use the actual [sample](../proof/native_fd_status.rs). Extra unreported GNU or musl reads fail the receipt law. A substituted [release report](../proof/scratch_public.rs) fails even with correct cleanup. | The description identifies one lifetime. Reopening the directory samples the same inode. The musl procfs fallback needs stable procfs resolution. |
 | A thin archive stops at the first malformed header, read failure or reservation refusal. | [Selection](../src/archive/thin.rs) constrains the physical cursor. The [public visitor](../proof/archive_thin_api.rs) connects reader states to requests and error payloads through [key growth](../proof/archive_hash.rs). A hidden read, a later read past invalid syntax, turning refusal into malformed input or changing allocation failure into capacity overflow fails. | Successful reads describe the stable image. Callbacks return. The allocation primitive reports its result and boxing an error succeeds. |
+| The callback receives the selected range of the retained header or name table. | The [resolver and callback](../proof/archive_api.rs) use the [same slice indexing proof](../proof/elf_wire_admission.rs) as ELF. Substituting equal bytes at another displacement fails. | Rust supplies slice pointers, provenance and live storage. The [native test](../src/archive.rs) checks table allocation continuity from read to callback on concrete inputs. |
 | Conditional archive success requires finite storage. | [Header bounds](../src/archive/thin.rs) limit the number of retained indices and keys. The [collector](../proof/archive_thin_api.rs) and [hash table](../proof/archive_hash_transfer.rs) need the corresponding typed capacities. Positive key capacity no longer implies a successful maximum-size reservation. | Runtime layouts and allocations up to the specified per-type limits are available for this invocation. Larger requests may fail. |
 | A generated file uses the observed path, mode and file owner. | [Native edits](../proof/public_producer_direct.rs) keep the returning cleanup cut and [generated rewrites](../proof/generated_file.rs) read from the actor that observed the flags. The [shared rewrite](../src/artifact/rewrite.rs) retains the actual callback input and reply and the prior I/O prefix. A substituted path, omitted close or mode probe on a discarded copy fails. | Linux supplies the status and file operations. Callers retain a stable binding and own editor effects. |
 | One launch uses the same calling thread and Linux ABI. | [Invocation](../proof/native_task.rs) indexes the descriptor, signal and process ID actors. [Delivery](../proof/native_delivery.rs) and [parent session](../proof/native_parent.rs) reject a swapped PID and TID, a different libc family or a different architecture. | The observed PID and TID refer to this invocation. The two architectures are checked in their respective native builds. |
@@ -721,13 +724,15 @@ Verus rejects swapping launcher options with callback arguments, discarding
 a resolved diagnostic label, and altering the successful status byte.
 [Library entry](../proof/library_entry.rs) · [Native original words](../proof/native_arguments.rs) · [Pinned Unix and C-string source](../nix/original-arguments.sh) · [Entry source](../nix/library-entry.nix)
 
-`RunReport::into_cli_status` separately checks the production projection of
+`RunReport::into_cli_status` checks the production projection of
 original setup and supervisor errors, the restoration error after exact zero,
 and the one launch diagnostic with the original failure and byte 127. A
 terminal result uses the same wait word for its status or signal protocol.
 Replacing it with zero fails Verus. The native exit adapter also proves
-the fatal fallback rule for that word. Launch failure retains the original
-error and passes the formatter's fragments to the shared stderr proof.
+the fatal fallback rule for that word. The direct composition in
+`command_status` uses the report and restored caller returned by
+`Tool::run_command`. Launch failure takes the stderr writer from the
+retired command's caller and passes the original error to the formatter.
 A suppressed fragment requires a raw EBADF in that attempt. Reinserting
 each failed write's unconsumed buffer at its EBADF reconstructs exactly
 the requested diagnostic on success and a prefix on failure. Returning
@@ -3202,7 +3207,9 @@ minimum stack size.
     and reservations, a supported thin layout completes if the pinned object
     reader accepts the retained data and supplies valid ordinary name candidates.
     For a GNU nested reference, the driver resolves the complete containing-archive
-    name at the declared table index. It does not open the container or validate
+    name at the declared table index. The [callback proof](../proof/archive_api.rs)
+    preserves the source allocation's provenance and exact displacement
+    relative to the live header or table. It does not open the container or validate
     its member offset against that separate file. For archive normalization the walker
     validates the entire input layout before the first mutation. It compares
     date, UID and GID fields, skips already normalized fields and the
@@ -3566,7 +3573,7 @@ set. Reset, unmask and raise derive the selected signal state from that
 thread's current state. Numeric fallback uses the same word without
 issuing a replay operation. Every other branch skips the propagation arm.
 Moving propagation ahead of resource retirement fails the source-linked
-state precondition. Skipping the live-state observation loses the required
+discard check. Skipping the live-state observation loses the required
 exit cut. Erasing the low byte of the wait word fails the result and
 signal-path postconditions.
 The scratch lease selected by the actual runner
@@ -3784,6 +3791,17 @@ and pathname stability between lookup and unlink remain assumptions.
     descriptor bytes and the Rust allocation and copy contracts as premises.
     [Public adapter proof](../proof/artifact_read.rs) · [Source extraction](../nix/artifact-read.nix) · [Artifact law](./design.md#public-positioned-reads)
 
+    [Admission and mutation](../proof/native_artifact.rs), public reads and
+    the [ELF editor](../proof/elf_wire_admission.rs) share the same artifact.
+    The next call sees the resulting image, descriptor and buffered mode.
+    Each step extends or preserves earlier control and transfer histories.
+    Reads and ELF edits preserve prior rewrite records. A rejected edit-mode
+    check preserves the allocator. Verus rejects an extra pread during
+    admission, discarding rewrite records during metadata loading, reserving
+    on a rejected edit and restoring a stale reader after a transfer.
+    This relies on the documented stable descriptor, flags and contents
+    outside the artifact's own edits.
+
 28. **Grammar and identifier helpers.** Named options use the first equals
     sign and the actual classifier response to determine consumed words,
     inline or separate operand, replacement prefix and file separator.
@@ -3850,10 +3868,16 @@ to raise after a fatal unblock, returning a byte after a fatal send and
 ignoring a fatal final musl restore each fail verification. The
 `pending_usr1` witness admits the successful unblock and excludes resumption
 under the default action. The [native probe](../nix/tests/process_lifecycle.py)
-distinguishes that cut from a later send. This theorem starts with the live
-caller at propagation. The report and producer compositions above still
-cover returning executions. Linux supplies actual delivery, scheduling
-and handler execution.
+distinguishes that cut from a later send.
+Both [report projection](../proof/report_cli.rs) and
+[producer completion](../proof/public_producer.rs) carry the original
+child's wait word through delivery. The `propagated` law relates the
+restored thread to its live state after intervening effects. The proof
+retains an original error or records a returned byte as `Ok(Some(code))`.
+A returned byte resumes the thread in its original phase. A fatal delivery
+yields `Ok(None)` in the proof and ends the history with neither a byte nor
+a live thread. Both caller proofs reject converting that delivery into 143.
+Linux supplies actual delivery, scheduling and handler execution.
 Removing the return restriction
 on fatal sends fails `surviving_send`. The same delivery contract applies
 at the public unblock and at each private mask effect. Musl uses the

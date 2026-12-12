@@ -25,7 +25,9 @@ struct StartupQueries;
 
 impl caller::Capture for StartupQueries {
     fn query(&mut self, probe: caller::Probe) -> caller::Reading {
-        const { assert!(libc::EINTR == caller::INTERRUPTED) }
+        const {
+            assert!(libc::EINTR == caller::INTERRUPTED);
+        }
         let mut handler = 0;
         let result = match probe {
             caller::Probe::Flags(fd) => descriptor_flags(fd),

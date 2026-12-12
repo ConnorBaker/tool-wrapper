@@ -171,7 +171,11 @@ retained owners, errors and syscall ordering have their own laws.
 [Pinned vendor C](https://raw.githubusercontent.com/NixOS/nixpkgs/885ba4d038f1/pkgs/by-name/ex/expand-response-params/expand-response-params.c) · [Lexer correspondence](../proof/tujob_gnu.rs) · [Linux empty pathname](https://man7.org/linux/man-pages/man7/path_resolution.7.html)
 
 Each reached GNU read has exactly one [regular input history](../proof/response_open.rs)
-in read order. The next occurrence starts with its own path observation.
+in read order. The next occurrence starts with its own path observation
+on the session's current descriptor table. Each successful open takes a
+free slot. Every binding and flag present at entry survives every
+descriptor observation. The read releases its temporary slot on return,
+including on error.
 The history includes the original failure even when the opened descriptor
 has since been released. A break or failure after staging leaves earlier
 registered slots live up to owner destruction.
@@ -1574,10 +1578,14 @@ at the first error. [Command representation](../proof/command_runtime.rs)
 The successful-state law assumes ordinary non-secure startup and a
 nonprivileged vendor image. An unexpected terminal descriptor probe error
 applies the captured closed-slot policy to that slot. A failed SIGPIPE
-query leaves the restore-ignored bit clear. The vendor observes restoration
-of the original descriptor table and disposition when those probes faithfully
-describe the inherited state. Otherwise its input follows the captured bits
-and the actual standard descriptors present after runtime initialization.
+query leaves the restore-ignored bit clear. The [entry proof](../proof/exec_runtime.rs)
+uses the four terminal constructor answers after removing interrupted
+attempts. Each successful descriptor query preserves that inherited open
+file at its standard number. Every other terminal result leaves that
+number absent at image replacement. A successful disposition query
+preserves the inherited SIGPIPE setting and an error selects the default.
+If only missing slots report EBADF and all other queries succeed, the
+original standard streams and disposition are restored.
 Secure libc startup can populate absent standard slots before the capture.
 Rust and libc startup can abort if they cannot establish their runtime state.
 [Argument and exec proof](../proof/exec_runtime.rs) · [Source selection](../nix/process-runtime.nix)

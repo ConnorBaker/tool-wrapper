@@ -32,7 +32,7 @@ knowing which bytes the builder has buffered. [Byte-edit law](../src/byte_edits.
 | Domain | Observable meaning | Refinement boundary |
 | --- | --- | --- |
 | Invocation and supervision | The command denotes a program, an ordered sequence of argument bytes including argv[0], and inherited resources. A supervised run has a child or launch outcome and a parent signal-state outcome. A returning supervision result is the owned child's exact terminal wait word or the first fatal supervision error. If the child becomes waitable and the environment services the wrapper's enabled calls, supervision reaches one of those outcomes. Only a reaped exit zero with successful restoration authorizes completion. A CLI chooses how to project a run to a diagnostic, signal or exit byte. | [Command](../src/process/command_words.rs), [launch](../src/process/launch.rs), [completion](../src/process/completion.rs), [CLI entry](../src/process/entry.rs). Linux supplies fork, exec, waits and signal delivery. |
-| Response files and argument transforms | A list requests each field lazily, opens its decoded filename, and traverses the child before requesting the next field. Read attempts carry their occurrence address and resolved path. A visitor can consume a prefix of the resulting reads and words. Rewriting changes the requested original spans and retains owners of the staged inputs named by the resulting argv. Quoting has a round trip on its supported language. Joining two encoded path maps gives the later map priority wherever it matches. | [Traversal](../src/response/replay.rs), [GNU correspondence](../proof/gnu_expansion.rs), [byte edits](../src/byte_edits.rs), [path mapping](../src/path_prefix_map/remap.rs). Custom grammars and the identity and contents of files opened by the vendor must agree with the consumer. |
+| Response files and argument transforms | A list requests each field lazily, opens its decoded filename, and traverses the child before requesting the next field. Read attempts carry their occurrence address and resolved path. A temporary input descriptor occupies a free slot. Every previously staged file keeps its slot, open file and flags during the read. The temporary slot is released before returning, including on failure. A visitor can consume a prefix of the resulting reads and words. Rewriting changes the requested original spans and retains owners of the staged inputs named by the resulting argv. Quoting has a round trip on its supported language. Joining two encoded path maps gives the later map priority wherever it matches. | [Traversal](../src/response/replay.rs), [GNU correspondence](../proof/gnu_expansion.rs), [byte edits](../src/byte_edits.rs), [path mapping](../src/path_prefix_map/remap.rs). Custom grammars and the identity and contents of files opened by the vendor must agree with the consumer. |
 | File descriptors, leases and scratch | An argument naming a staged descriptor designates the same open file across launch. Flag changes preserve the other slots and the open files they designate. Cleanup is authorized by ownership of the lock and identity of the directory. | [Staging](../src/files/staged.rs), [descriptor inheritance](../src/files/inheritance.rs), [scratch cleanup](../src/scratch/cleanup.rs). Linux supplies descriptor lifetime, lock exclusion and namespace observations. |
 | Artifact editing and archives | The input is a byte image. Each visit calls the supplied editor once on the original payload and passes its resulting state to the next visit. Declining a change suppresses the write. Successful writes preserve bytes outside their selected extents. A failed write can have modified part of the attempted range. A normalized regular or thin archive reparses with no pending metadata edits. A thin-member visit identifies original name bytes at a file offset. | [ELF editing](../src/artifact/sections.rs), [archive normalization](../src/artifact/metadata.rs), [thin archives](../src/archive/thin.rs). Positioned I/O, a stable file and the pinned reader's interpretation delimit the guarantees. |
 | Store references | The detection predicate asks whether the original bytes contain a 32-byte base32 window. Blanking denotes the greedy fixed-width replacement in those original bytes and leaves no candidate. The caller decides where a potential reference is incidental. | [Window predicate](../src/nix_store/scan.rs), [rendered value](../src/nix_store/blank.rs). A file-backed scan requests consecutive blocks from the recorded image on the borrowed descriptor. A complete block may span several positioned calls. A short positive call advances its destination and offset, and an interrupted call retries the same request. EOF or a terminal error stops the current block. A completed match ends the scan before any later block is requested. [Positioned scan](../proof/store_scan.rs). |
@@ -59,14 +59,19 @@ process. [Library entry refinement](../proof/library_entry.rs)
 
 For the installed pass-through, a successful transfer keeps the process ID
 and replaces its image with the vendor beside the resolved shim. At the
-vendor's kernel entry, the argument bytes, environment, working directory,
-signal mask and open standard descriptor descriptions agree with those at
-the shim's entry. A standard descriptor absent at that entry is absent at
-the transfer. The inherited ignored or default `SIGPIPE` disposition agrees
-as well. This law assumes a stable installation, an ordinary nonprivileged
-executable image, faithful startup queries and no independent mutation of
-the inherited state. The kernel closes other slots according to their
-close-on-exec flags. Vendor initialization can make further changes.
+vendor's kernel entry, argument bytes, environment, working directory
+and signal mask agree with those at the shim's entry. Each standard slot
+whose flag query succeeded carries its original open description. Each
+terminal query error leaves that slot absent, even if the error concerned
+a live descriptor. A successful SIGPIPE query preserves the original
+disposition. A failed query selects the default. Interruptions retry.
+
+Consequently successful queries and EBADF for missing slots preserve
+the inherited standard streams and ignored or default SIGPIPE setting.
+This law assumes a stable installation, ordinary nonprivileged executable
+images and no independent mutation of the inherited state. The kernel
+closes other slots according to their close-on-exec flags. Vendor
+initialization can make further changes.
 
 When Linux supplies an argument array, every word, including an empty first
 word, contributes one C string in the same order. Only the terminator is a
@@ -390,6 +395,14 @@ its status flags. A metadata error, nonregular type, flag error or append
 mode ends the sequence at the first rejecting observation. Recorded size and
 subsequent operations belong to the same live descriptor.
 
+Each returning call leaves the starting state for the next call on this
+artifact. Admission performs no positioned transfer or buffer reservation.
+A successful read after an edit observes the current bytes, including any
+committed prefix or resize left by a failed edit. A failed direct write
+still allows uncertainty within the attempted interval. The next read uses
+the actual surviving bytes there. Earlier observations survive both
+successful and failed calls.
+
 An out-of-bounds write performs no file operation. An in-bounds file write
 checks status flags on the recorded descriptor before the positioned request.
 A failed check reports its exact error before any write. A successful check
@@ -435,6 +448,8 @@ layout or parser rejection precedes delivery. Given successful reads and
 reservations, once the parser accepts the selected members, the visitor
 receives every resolvable path in order up to the first unusable name.
 That name ends delivery with `InvalidData` even if earlier calls took effect.
+A path borrows the selected bytes of the live header or GNU name table.
+Two equal names at different table offsets remain distinct slices.
 A visit with no selected members needs no parser and succeeds after the scan.
 [Thin path law](../src/archive/thin.rs)
 
@@ -750,7 +765,10 @@ unblockable state. Every returning signal case yields `128 + signal`, while
 a terminating delivery ends the observation at the mask change or self-send
 that delivered the selected signal. The triggering request and kernel effect
 remain visible. The caller gets no status byte and makes no later request,
-even if the delivery preceded the public unblock or the send.
+even if the delivery preceded the public unblock or the send. The producer
+and report projections must preserve this distinction for the exact wait
+word of the reaped child. A terminal delivery consumes the participating
+thread. Only a returning projection gives it back to the caller.
 
 For an admitted signal whose default action terminates the caller, a
 returning fallback requires a failed operation in this propagation attempt.

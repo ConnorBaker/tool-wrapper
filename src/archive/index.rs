@@ -356,7 +356,9 @@ pub(super) fn table_path(table: &Table, at: u64) -> Option<&[u8]> {
     if end < 2 || end >= suffix.len() || suffix[end - 1] != b'/' {
         return None;
     }
-    let name = &suffix[..end - 1];
+    // Borrow directly from the retained table at the validated coordinate.
+    let name = &table.bytes[start..start + (end - 1)];
+    proof! { assert(name@ =~= suffix@.take(end-1)); }
     if name.contains(&0) {
         return None;
     }
@@ -452,7 +454,7 @@ pub(super) fn path<'a>(entry: &'a Indexed, table: &'a Table, candidate: &[u8]) -
             return None;
         }
         proof! { assert(field@.take(n as int) =~= entry.raw@.subrange(0,n as int)); }
-        &field[..n]
+        &entry.raw[0..n]
     };
     if crate::bytes::equal(name, candidate) {
         Some(name)

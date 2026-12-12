@@ -596,7 +596,7 @@ fn load_gnu<N:Namespace,P:GnuOs<Error=Os<N>>>(
     Ghost(at):Ghost<Address>, history:&mut Ghost<History>,
 ) -> (r:Loaded<Os<N>>)
     requires old(files).events().len() == 0,
-    ensures final(files).origin() == old(files).origin(), {
+    ensures final(files).origin() == old(files).origin(), final(files).restored(), {
         let data = final(history)@.last()->Read_2;
         &&& final(history)@ == old(history)@.push(Reply::Read(at,spelling@,data))
         &&& received::<N,P>(*final(files),spelling@,*old(remaining),*final(remaining),load::projected(r),data)
@@ -622,6 +622,11 @@ fn load_gnu<N:Namespace,P:GnuOs<Error=Os<N>>>(
         assert(forall|i:int| 0 <= i < log.len() ==> gnu_event::<P>(#[trigger] log[i]));
         let t = start(log,load::projected(r));
         assert(load::parsed::<RegularInput<N>>(spelling@,reads,t,*old(remaining),*remaining));
+        if log.len() == 0 {
+            files.finish(spelling@,*old(remaining),*remaining,Err(t.result->Err_0.1));
+        } else {
+            files.finish(spelling@,*old(remaining),*remaining,Ok(log[0]->Decode_0));
+        }
         if let Ok((path,words)) = returned {
             let data = load::input(reads,log);
             assert(event(t) == log[0]);
@@ -786,21 +791,16 @@ spec fn editor_returned<K:Kernel>(prior:&LinuxDescriptors<K>,after:&LinuxDescrip
     &&& after.0.history() == prior.0.history().push((Call::EditorReturned(at),native_commit::Reply::Done))
 }
 
-trait Inputs<N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel> {
-    // Lending one fresh context records the actual endpoint of that borrow.
-    // No file outcome or relationship to a request is assumed here.
-    spec fn readers(&self) -> Seq<RegularInput<N>>;
-
-    fn observe(&mut self) -> (result:(&mut RegularInput<N>,P))
-        ensures result.0.events().len() == 0,
-            final(self).readers() == old(self).readers().push(*final(result.0));
+trait Inputs<K:Namespace+Kernel,P:GnuOs<Error=Os<K>>> {
+    // Scratch space and the grammar's OS calls. No condition on the
+    // supplied descriptor table, history, or outcome of the read.
+    fn observe(&mut self) -> (&mut RegularInput<K>,P);
 
     // The editor may open or release unrelated files. Keep each earlier
     // response slot and its flags, and sample the rest of the table anew.
     fn after_editor(&mut self,storage:&mut LinuxDescriptors<K>,log:Ghost<History>)
         requires log@.len() > 0, log@.last() is Word,
-        ensures final(self).readers() == old(self).readers(),
-            editor_returned(old(storage),final(storage),log@.len()),
+        ensures editor_returned(old(storage),final(storage),log@.len()),
             forall|reg:Registration| #[trigger] observations::registrations(log@).contains(reg)
                 && old(storage).table().contains_key(reg.image.slot) ==>
                 final(storage).table().contains_key(reg.image.slot)
@@ -811,22 +811,24 @@ type StageFile<K> = Scoped<<K as Kernel>::File>;
 type EditResult<E> = Result<ControlFlow<(),Option<Vec<u8>>>,E>;
 
 #[verifier::reject_recursive_types(E)]
-struct GnuSession<D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
+struct GnuSession<D:Inputs<K,P>,K:Namespace+Kernel,P:GnuOs<Error=Os<K>>,
     F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E> {
     inputs: D,
     storage: LinuxDescriptors<K>,
+    start: Ghost<K>,
+    readers: Ghost<Seq<RegularInput<K>>>,
     files: Owners<Arc<StageFile<K>>>,
     history: callback::Calls<Arc<StageFile<K>>,E,F>,
     remaining: usize,
-    fault: Ghost<Option<replay::Failure<GnuError<E,Os<N>>>>>,
-    types: core::marker::PhantomData<(N,P)>,
+    fault: Ghost<Option<replay::Failure<GnuError<E,Os<K>>>>>,
+    types: core::marker::PhantomData<P>,
 }
 
 // Pair each Read with the actual path, open, stream and close observation
 // supplied at its ordinal. A failed read is terminal, so its error and
 // remaining budget are determined by the final report.
 spec fn matched<N:Namespace,P:GnuOs<Error=Os<N>>>(files:RegularInput<N>, reply:Reply) -> bool {
-    match reply {
+    files.origin().0 == crate::native_task::HOST && files.restored() && match reply {
         Reply::Read(_,path,Some(data)) => exists|before:usize,after:usize|
             #[trigger] received::<N,P>(files,path,before,after,Ok((data.source,data.prepared)),Some(data)),
         Reply::Read(_,_,None) => files.recorded(),
@@ -834,11 +836,31 @@ spec fn matched<N:Namespace,P:GnuOs<Error=Os<N>>>(files:RegularInput<N>, reply:R
     }
 }
 
-spec fn first_input<N:Namespace,P:GnuOs<Error=Os<N>>>(readers:Seq<RegularInput<N>>, log:History) -> Option<int> {
+// At each read, the slots retained by earlier stages belong to its own
+// starting table. The completed read remains a prefix of the same actor.
+spec fn held<K:Namespace>(log:History,io:&K) -> bool {
+    replay::registered(observations::registrations(log),crate::response_stage::descriptor_table(io))
+}
+
+spec fn framed<N:Namespace>(readers:Seq<RegularInput<N>>,log:History,start:&N,i:int) -> bool {
     let reads = observations::reads(log);
-    let base = readers.len() - reads.len();
-    if base >= 0 && forall|i:int| 0 <= i < reads.len() ==>
-        matched::<N,P>(readers[base+i],#[trigger] reads[i]) { Some(base) } else { None }
+    let prior = log.take(i);
+    let j = observations::reads(prior).len() as int;
+    &&& j < reads.len() && reads[j] == log[i]
+    &&& held(prior,&readers[j].origin().1)
+    &&& native_commit::retains(&(if j == 0 { *start } else { readers[j-1].actor() }),&readers[j].origin().1)
+}
+
+spec fn linked<K:Namespace,P:GnuOs<Error=Os<K>>>(reader:RegularInput<K>,reply:Reply,io:&K) -> bool {
+    matched::<K,P>(reader,reply) && native_commit::retains(&reader.actor(),io)
+}
+
+spec fn read_trace<N:Namespace,P:GnuOs<Error=Os<N>>>(readers:Seq<RegularInput<N>>,log:History,start:&N,io:&N) -> bool {
+    let reads = observations::reads(log);
+    &&& native_commit::retains(start,io)
+    &&& readers.len() == reads.len()
+    &&& forall|i:int| 0 <= i < reads.len() ==> linked::<N,P>(readers[i],#[trigger] reads[i],io)
+    &&& forall|i:int| 0 <= i < log.len() && #[trigger] log[i] is Read ==> framed(readers,log,start,i)
 }
 
 spec fn failed_read<N:Namespace,P:GnuOs<Error=Os<N>>>(
@@ -868,9 +890,58 @@ spec fn stopped_at<E,O>(log:History,root:Words,fault:replay::Failure<GnuError<E,
     }
 }
 
-impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
-     F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E> replay::Traversal<GnuFrame<'a>> for GnuSession<D,N,P,K,F,E> {
-    type Error = replay::Failure<GnuError<E,Os<N>>>;
+impl<D:Inputs<K,P>,K:Namespace+Kernel,P:GnuOs<Error=Os<K>>,
+     F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E> GnuSession<D,K,P,F,E> {
+    proof fn align(&self,before:&Self,reply:Reply)
+        requires native_commit::retains(&before.storage.0,&self.storage.0),
+            if reply is Read {
+                let reader = self.readers@.last();
+                &&& self.readers@ == before.readers@.push(reader)
+                &&& reader.origin().1 == before.storage.0 && reader.actor() == self.storage.0
+                &&& matched::<K,P>(reader,reply)
+            } else { self.readers@ == before.readers@ },
+        ensures before.progress().input_origin is Some ==>
+            read_trace::<K,P>(self.readers@,before.history@.push(reply),&before.start@,&self.storage.0),
+    {
+        let old = before.history@;
+        let log = old.push(reply);
+        let prior = before.readers@;
+        let readers = self.readers@;
+        let earlier = observations::reads(old);
+        let reads = observations::reads(log);
+        observations::append(old,reply);
+        if before.progress().input_origin is Some {
+            let start = &before.start@;
+            native_commit::retain(start,&before.storage.0,&self.storage.0);
+            assert forall|i:int| 0 <= i < reads.len() implies
+                linked::<K,P>(readers[i],#[trigger] reads[i],&self.storage.0) by {
+                if i < earlier.len() {
+                    assert(earlier[i] == reads[i] && readers[i] == prior[i]);
+                    native_commit::retain(&prior[i].actor(),&before.storage.0,&self.storage.0);
+                }
+            }
+            assert forall|i:int| 0 <= i < log.len() && #[trigger] log[i] is Read implies framed(readers,log,start,i) by {
+                if i < old.len() {
+                    assert(old[i] == log[i]);
+                    assert(log.take(i) =~= old.take(i));
+                    let j = observations::reads(old.take(i)).len() as int;
+                    assert(readers[j] == prior[j]);
+                    if j > 0 { assert(readers[j-1] == prior[j-1]); }
+                } else {
+                    assert(log.take(i) =~= old);
+                    if earlier.len() > 0 {
+                        let j = earlier.len() - 1;
+                        assert(earlier[j] == reads[j] && readers[j] == prior[j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'a,D:Inputs<K,P>,K:Namespace+Kernel,P:GnuOs<Error=Os<K>>,
+     F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E> replay::Traversal<GnuFrame<'a>> for GnuSession<D,K,P,F,E> {
+    type Error = replay::Failure<GnuError<E,Os<K>>>;
     type File = StageFile<K>;
     type Native = K;
     type Word<'w> = &'w [u8];
@@ -891,9 +962,10 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     }
     closed spec fn progress(&self) -> replay::Progress<Self::Error,Self::File,Self::Native> {
         replay::Progress { history: self.history@, root_words: self.history.root(), bytes_left: self.remaining, owners: self.files.0@,
-            storage: self.storage.0, first_input: first_input::<N,P>(self.inputs.readers(),self.history@),
+            storage: self.storage.0, input_origin: if held(self.history@,&self.storage.0)
+                && read_trace::<K,P>(self.readers@,self.history@,&self.start@,&self.storage.0) { Some(self.start@) } else { None },
             fault: self.fault@, fault_at: |log,root,fault| stopped_at(log,root,fault)
-                && (fault matches replay::Failure::Io(GnuError::File(e)) ==> failed_read::<N,P>(self.inputs.readers(),self.remaining,e)) }
+                && (fault matches replay::Failure::Io(GnuError::File(e)) ==> failed_read::<K,P>(self.readers@,self.remaining,e)) }
     }
     closed spec fn file_relative() -> bool { false }
     closed spec fn gnu() -> bool { true }
@@ -922,6 +994,7 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
         proof {
             observations::preserve_source(self.history@,self.history@.push(reply),self.history.root(),frame.at@);
             observations::append(self.history@,reply);
+            self.align(old(self),reply);
         }
         self.history.record(Ghost(reply));
         r
@@ -946,6 +1019,7 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
         proof {
             assert(history == old(self).history@.push(reply));
             observations::append(old(self).history@,reply);
+            self.align(old(self),reply);
             assert(observations::effects(history) == observations::effects(old(self).history@)+seq![reply.effect()->Some_0]);
             assert(replay::prefix(old(self).files.0@,self.files.0@)) by {
                 if r matches Ok(Some(_)) {
@@ -977,12 +1051,13 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
 
     fn load(&mut self,parent:&GnuFrame<'a>,group:usize,start:usize,path:&[u8]) -> (r:Result<GnuFrame<'a>,Self::Error>) {
         let (files,os) = self.inputs.observe();
+        files.swap_actor(&mut self.storage.0);
         let at = Ghost(parent.at@.push((group as int,start as int)));
         let mut history = Ghost(self.history@);
-        let ghost origin = files.origin();
         let loaded = load_gnu(files,os,path,&mut self.remaining,at,&mut history);
-        assert(files.origin() == origin && files.recorded());
         let ghost end = *files;
+        self.readers = Ghost(self.readers@.push(end));
+        files.swap_actor(&mut self.storage.0);
         let ghost reply = history@.last();
         proof {
             assert(history@ == old(self).history@.push(reply));
@@ -990,28 +1065,16 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
             observations::append(old(self).history@,reply);
             assert(observations::effects(history@) == observations::effects(old(self).history@)+seq![reply.effect()->Some_0]);
             if let Some(data) = reply->Read_2 {
-                assert(received::<N,P>(end,path@,old(self).remaining,self.remaining,
+                assert(received::<K,P>(end,path@,old(self).remaining,self.remaining,
                     Ok((data.source,data.prepared)),Some(data)));
             } else {
                 let e = loaded->Err_0;
-                assert(received::<N,P>(self.inputs.readers().last(),e.path@,old(self).remaining,self.remaining,
+                assert(received::<K,P>(self.readers@.last(),e.path@,old(self).remaining,self.remaining,
                     Err((e.path@,e.source)),None));
-                assert(failed_read::<N,P>(self.inputs.readers(),self.remaining,e));
+                assert(failed_read::<K,P>(self.readers@,self.remaining,e));
             }
-            assert(matched::<N,P>(end,reply));
-            let earlier = observations::reads(old(self).history@);
-            let reads = observations::reads(history@);
-            let readers = self.inputs.readers();
-            let base = readers.len() - reads.len();
-            if first_input::<N,P>(old(self).inputs.readers(),old(self).history@) is Some {
-                assert forall|i:int| 0 <= i < reads.len() implies
-                    matched::<N,P>(readers[base+i],#[trigger] reads[i]) by {
-                    if i < earlier.len() {
-                        assert(earlier[i] == reads[i]);
-                        assert(readers[base+i] == old(self).inputs.readers()[base+i]);
-                    }
-                }
-            }
+            assert(matched::<K,P>(end,reply));
+            self.align(old(self),reply);
         }
         self.history.record(Ghost(reply));
         self.fault = Ghost(io_fault(loaded,|e| GnuError::File(e)));
@@ -1033,6 +1096,7 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
         };
         proof {
             observations::append(self.history@,reply);
+            self.align(old(self),reply);
             observations::lookup_prefix(self.history@,self.history@.push(reply),(child.at@,observations::Site::Read));
         }
         self.history.record(Ghost(reply));
@@ -1047,6 +1111,7 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
         proof {
             observations::preserve_source(self.history@,self.history@.push(reply),self.history.root(),frame.at@);
             observations::append(self.history@,reply);
+            self.align(old(self),reply);
         }
         self.history.record(Ghost(reply));
         proof {
@@ -1060,7 +1125,10 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
         let ghost operand = path@;
         let r = encode_field_gnu(path,separator);
         let ghost reply = Reply::Encode(frame.at@,group as int,start as int,operand,spelling_vec(r));
-        proof { observations::append(self.history@,reply); }
+        proof {
+            observations::append(self.history@,reply);
+            self.align(old(self),reply);
+        }
         self.history.record(Ghost(reply));
         r
     }
@@ -1076,8 +1144,8 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     }
 }
 
-impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
-     F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E> replay::Session<GnuFrame<'a>,GnuError<E,Os<N>>> for GnuSession<D,N,P,K,F,E> {
+impl<'a,D:Inputs<K,P>,K:Namespace+Kernel,P:GnuOs<Error=Os<K>>,
+     F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E> replay::Session<GnuFrame<'a>,GnuError<E,Os<K>>> for GnuSession<D,K,P,F,E> {
     fn into_argv(frame:GnuFrame<'a>) -> Vec<Vec<u8>> { frame.args.into_owned() }
     closed spec fn certified(&self) -> bool { observations::gnu_profile(self.history@,self.history.root()) }
     fn into_files(self) -> Owners<Arc<Self::File>> {
@@ -1088,23 +1156,23 @@ impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
 // Fix the actual history before quantifying over later reads. A callback
 // break shares the public None report with an unchanged traversal but
 // supplies only the prefix law in replay::returned.
-fn rewrite_gnu<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
+fn rewrite_gnu<'a,D:Inputs<K,P>,K:Namespace+Kernel,P:GnuOs<Error=Os<K>>,
     F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E>(
     args:&'a [Vec<u8>], input:D, storage:K, edit:F, depth:u8, bytes:usize,
-) -> (r:Result<Option<Prepared<StageFile<K>>>,GnuError<E,Os<N>>>)
+) -> (r:Result<Option<Prepared<StageFile<K>>>,GnuError<E,Os<K>>>)
     requires forall|call:&mut F, word:&[u8],scope:&mut Owners<Arc<StageFile<K>>>|
         scope.0@.len() == 0 ==> #[trigger] call.requires((word,scope)),
-    ensures exists|initial:GnuSession<D,N,P,K,F,E>,frame:GnuFrame<'a>,after:GnuSession<D,N,P,K,F,E>,
-        output:Outcome<StageFile<K>,GnuError<E,Os<N>>>| {
+    ensures exists|initial:GnuSession<D,K,P,F,E>,frame:GnuFrame<'a>,after:GnuSession<D,K,P,F,E>,
+        output:Outcome<StageFile<K>,GnuError<E,Os<K>>>| {
         &&& root(args@,initial,&frame,bytes,true)
         &&& initial.history.editor() == edit && initial.inputs == input && initial.storage.0 == storage
         &&& #[trigger] replay::returned(&frame,depth as nat,initial,after,output)
         &&& replay::rewrite_report(output,r)
         &&& after.progress().holds_stages()
         &&& native_commit::retains(&storage,&after.storage.0)
-        &&& first_input::<N,P>(after.inputs.readers(),after.history@) == Some(input.readers().len() as int)
+        &&& read_trace::<K,P>(after.readers@,after.history@,&storage,&after.storage.0)
         &&& after.fault@ matches Some(fault) ==> stopped_at(after.history@,after.history.root(),fault)
-        &&& r matches Err(GnuError::File(e)) ==> failed_read::<N,P>(after.inputs.readers(),after.remaining,e)
+        &&& r matches Err(GnuError::File(e)) ==> failed_read::<K,P>(after.readers@,after.remaining,e)
         &&& output matches Ok(ControlFlow::Continue(value)) ==> forall|files:Files|
             #[trigger] unchanged_files(after.history@,files) ==>
                 rewritten_agrees(after.history@,depth as nat,
@@ -1113,7 +1181,8 @@ fn rewrite_gnu<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
 {
     let root_words = Ghost(word_bytes(args@));
     let walker = GnuSession {
-        inputs: input, storage:LinuxDescriptors(storage), files:Owners(Vec::new()), remaining:bytes,
+        inputs: input, start:Ghost(storage), storage:LinuxDescriptors(storage), readers:Ghost(Seq::empty()),
+        files:Owners(Vec::new()), remaining:bytes,
         history:callback::Calls::new(edit,root_words), fault:Ghost(None), types:core::marker::PhantomData,
     };
     let frame = GnuFrame { args:GnuArgs::Borrowed(args),source:None,at:Ghost(Seq::empty()),input:Ghost(None),replay:true };
@@ -1121,7 +1190,7 @@ fn rewrite_gnu<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     let ghost original = frame;
     let r = rewrite_until(args,walker,frame,depth,bytes);
     proof {
-        let (after,output) = choose|after:GnuSession<D,N,P,K,F,E>,output:Outcome<StageFile<K>,GnuError<E,Os<N>>>|
+        let (after,output) = choose|after:GnuSession<D,K,P,F,E>,output:Outcome<StageFile<K>,GnuError<E,Os<K>>>|
             #[trigger] replay::returned(&original,depth as nat,initial,after,output) && replay::rewrite_report(output,r);
         if let Ok(ControlFlow::Continue(value)) = output {
             let actual = match value { Some((words,_)) => word_bytes(words@), None => word_bytes(args@) };
@@ -1207,11 +1276,11 @@ pub(crate) proof fn prepared_install<F:OpenFile,C:CallerHooks>(
 // The public Some result fixes the words and owners of this launch.
 // Derive expansion over the installed child's reads. Shell fallback
 // retains the descriptors but changes argv.
-proof fn child_rewrites<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
+proof fn child_rewrites<'a,D:Inputs<K,P>,K:Namespace+Kernel,P:GnuOs<Error=Os<K>>,
     F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E,C:CallerHooks>(
     original:Seq<Vec<u8>>,frame:&GnuFrame<'a>,depth:nat,bytes:usize,
-    initial:GnuSession<D,N,P,K,F,E>,observed:GnuSession<D,N,P,K,F,E>,
-    output:Outcome<StageFile<K>,GnuError<E,Os<N>>>,
+    initial:GnuSession<D,K,P,F,E>,observed:GnuSession<D,K,P,F,E>,
+    output:Outcome<StageFile<K>,GnuError<E,Os<K>>>,
     args:Vec<Vec<u8>>,owners:Owners<Arc<StageFile<K>>>,
     prior:&PreparedTool,tool:&PreparedTool,capture:u8,identity:int,
     admission:Admission,origin:ForkOrigin,lease:Option<Lease>,state:Transfer<C>,writer:i32,

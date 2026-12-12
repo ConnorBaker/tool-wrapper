@@ -1,42 +1,57 @@
 //! The public report projection and its native diagnostic.
 
 use crate::child::{Outcome, WaitStatus};
-use crate::completion::{self, ExitIo, ExitPhase, LaunchDiagnostic};
+use crate::completion::LaunchDiagnostic;
 use crate::diagnostic_exit::WriteResult;
+use crate::entry::LAUNCH_FAILED;
 use crate::launch::Report;
-use crate::native_diagnostic as diag;
-use crate::native_exit_signal as signal;
+use crate::native_diagnostic::{self as diag, ErrorLine};
+use crate::native_exit_signal::{self as signal, Boundary, CliResult, Frame, Receipt};
 use crate::reap::ChildCleanup;
+use crate::signals::{self, SignalIo};
+#[cfg(pinned_response)]
+use crate::{
+    inheritance::{self as files, HookTarget},
+    native_child,
+    native_delivery::{self as delivery, ProcessId},
+    native_fcntl::Target,
+    native_pipes::{
+        Command, Lease,
+        native_parent::{self, ParentRelease, StderrActor},
+    },
+    native_wait::Error,
+};
 use vstd::prelude::*;
 
 verus! {
 
     struct ReportLaunchFailure<W,E> { writer: W, attempt: Ghost<Option<(E,WriteResult)>> }
 
-    impl<E,W: diag::ErrorLine<E>> ReportLaunchFailure<W,E> {
+    impl<E,K:diag::Actor> ReportLaunchFailure<K,E> where K::Stderr:ErrorLine<E> {
         fn stderr(&mut self, prefix:&[u8], error:&E)
             requires old(self).ready(), prefix@ == b"wrapper: error launching producer: "@,
             ensures final(self).reported(old(self),*error),
         {
-            let parts = self.writer.line_fragments(None,prefix,error);
-            let reply = diag::write_fragments(&mut self.writer,parts.as_slice());
+            let stderr = self.writer.stderr_mut();
+            let parts = stderr.line_fragments(None,prefix,error);
+            let reply = diag::write_fragments(stderr,parts.as_slice());
             self.attempt = Ghost(Some((*error,reply)));
         }
     }
 
-    impl<E,W: diag::ErrorLine<E>> LaunchDiagnostic for ReportLaunchFailure<W,E> {
+    impl<E,K:diag::Actor> LaunchDiagnostic for ReportLaunchFailure<K,E> where K::Stderr:ErrorLine<E> {
         type Error = E;
 
         closed spec fn ready(&self) -> bool {
-            self.attempt@ is None && diag::returning_ready(&self.writer)
+            self.attempt@ is None
         }
 
         closed spec fn reported(&self, before:&Self, error:E) -> bool {
-            let text = b"wrapper: error launching producer: "@ + W::display(error) + b"\n"@;
+            let text = b"wrapper: error launching producer: "@ + K::Stderr::display(error) + b"\n"@;
             &&& self.attempt@ matches Some((original,reply))
             &&& original == error
-            &&& diag::stderr_returned(&before.writer,&self.writer)
-            &&& diag::printed(&before.writer,&self.writer,text,reply)
+            &&& diag::actor_frame(&before.writer,&self.writer)
+            &&& diag::actor_message(&before.writer,&self.writer,text,reply)
         }
 
         fn report(&mut self, error: &E) {
@@ -44,21 +59,59 @@ verus! {
         }
     }
 
-    fn into_cli_status<E,K:signal::Kernel,W: diag::ErrorLine<E>>(report: Report<E>, exit: &mut signal::Exit<K>,
-        diagnostic: &mut ReportLaunchFailure<W,E>) -> (result: Result<i32,E>)
-        requires old(exit).phase() is Ready, old(diagnostic).ready(),
-        ensures completion::cli_projection(report.result(), old(exit), final(exit),
-            old(diagnostic), final(diagnostic), result),
-            report.result() matches Ok(Outcome::Exited(status)) ==>
-                signal::fatal_fallback(status,old(exit),final(exit)),
-    {
-        let result = include!(concat!(env!("REPORT_CLI"), "/entry.rs"));
-        proof {
-            if let Ok(Outcome::Exited(status)) = report.result() {
-                signal::explain_fallback(status,old(exit),exit);
-            }
+    spec fn projected<E,S:Boundary,D:LaunchDiagnostic<Error=E>,const MUSL:bool>(
+        report:Report<E>, restored:&Frame<S,MUSL>, live:&Frame<S,MUSL>, exit:Receipt<S>,
+        before:&D, after:&D, result:CliResult<E>,
+    ) -> bool {
+        match report.result() {
+            Err(error) => result == Err(error) && exit is None && restored == live && before == after,
+            Ok(Outcome::LaunchFailed(error)) => result == Ok(Some(LAUNCH_FAILED))
+                && exit is None && restored == live && after.reported(before,error),
+            Ok(Outcome::Exited(status)) => result matches Ok(code)
+                && signal::propagated(status,restored,live,exit,code) && before == after,
         }
-        result
+    }
+
+    fn into_cli_status<E,S:Boundary,K:diag::Actor,const MUSL:bool>(
+        report:Report<E>, signals:&mut Frame<S,MUSL>, exit:&mut Ghost<Receipt<S>>,
+        diagnostic:&mut ReportLaunchFailure<K,E>,
+    ) -> (r:CliResult<E>)
+        where K::Stderr:ErrorLine<E>,
+        requires !(old(signals).phase() is Supervising), old(exit)@ is None, old(diagnostic).ready(),
+        ensures projected(report,old(signals),final(signals),final(exit)@,
+                old(diagnostic),final(diagnostic),r),
+    {
+        include!(concat!(env!("REPORT_CLI"), "/entry.rs"))
+    }
+
+    // Direct composition of the public calls. The writer belongs to the
+    // retired command's caller and the wait word comes from its owned child.
+    #[cfg(pinned_response)]
+    fn command_status<K,S,P,const MUSL:bool>(
+        pipes:K, command:Command, lease:Option<&Lease>, signals:&mut Frame<S,MUSL>,
+        process:&mut P, target:Target, exit:&mut Ghost<Receipt<S>>,
+    ) -> (r:(CliResult<Error>,Ghost<(Report<Error>,ParentRelease<Frame<S,MUSL>,K>,K,ReportLaunchFailure<K,Error>)>))
+        where K:StderrActor<Child=S>, K::Stderr:ErrorLine<Error>,
+            S:native_child::Kernel+Boundary, P:ProcessId<Task=K::Task>,
+        requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()), old(exit)@ is None,
+            files::captured_bindings(command.captures(),pipes.table()), crate::native_task::matches_target::<K>(target,MUSL),
+        ensures ({
+            let (report,release,retired,diagnostic) = r.1@;
+            &&& release.returned(&pipes,&command,native_parent::borrowed(lease),old(signals),report,&retired)
+            &&& release.diagnostic is None
+            &&& report.outcome matches crate::launch::CommandResult::Exited(status) ==> crate::owned_wait_status(release.stage,status)
+            &&& projected(report,&release.restored,final(signals),final(exit)@,
+                &ReportLaunchFailure { writer:retired, attempt:Ghost(None) },&diagnostic,r.0)
+            &&& report.result() matches Ok(Outcome::Exited(status)) ==> crate::reaped_status(release.stage,report,status)
+            &&& r.0 == Ok(None) ==> (report.result() matches Ok(Outcome::Exited(status))
+                && status.cause() is Signal && final(signals).signal_actor() is None)
+        }),
+    {
+        let (report,release,retired) = native_parent::run_public(pipes,command,lease,signals,process,target);
+        assert(!(signals.phase() is Supervising)) by { reveal(crate::launch::signal_reported); }
+        let mut diagnostic = ReportLaunchFailure { writer:retired, attempt:Ghost(None) };
+        let result = into_cli_status(report,signals,exit,&mut diagnostic);
+        (result,Ghost((report,release@,retired,diagnostic)))
     }
 
     // The two newtypes are the checked LP64 std representation. The only

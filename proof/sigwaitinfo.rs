@@ -55,13 +55,15 @@ pub fn check() {
                     ));
                 }
                 SignalKind::InterruptOrQuit => {
-                    assert!(matches!(number, libc::SIGINT | libc::SIGQUIT))
+                    assert!(matches!(number, libc::SIGINT | libc::SIGQUIT));
                 }
                 SignalKind::Continue => assert_eq!(number, libc::SIGCONT),
-                SignalKind::Other => assert!(matches!(
-                    number,
-                    libc::SIGHUP | libc::SIGUSR1 | libc::SIGUSR2 | libc::SIGTERM
-                )),
+                SignalKind::Other => {
+                    assert!(matches!(
+                        number,
+                        libc::SIGHUP | libc::SIGUSR1 | libc::SIGUSR2 | libc::SIGTERM
+                    ));
+                }
             }
             kani::cover!(
                 number == libc::SIGTSTP && delivery.from_kernel,

@@ -26,7 +26,9 @@ use crate::{
     launch_channel::ForkOrigin,
     native_child, native_commit,
     native_delivery::{self as delivery, ProcessId},
-    native_exit_signal,
+    native_exit_signal::{
+        self, Boundary, CliResult, Frame as Signals, Receipt as ExitReceipt, propagate_restored,
+    },
     native_fcntl::Target,
     native_pipes::native_parent::{self, ParentRelease, StderrActor, StderrWriter},
     native_pipes::{Capture, Command as NativeCommand, Lease, captured_lease},
@@ -69,11 +71,8 @@ verus! {
     type Scratch = ProducerScratch;
 
     #[cfg(pinned_response)]
-    type Signals<S,const MUSL:bool> = native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>;
-
-    #[cfg(pinned_response)]
     type NativeRun<K,S,C> = (
-        Result<i32,Error>,K,Ghost<(RunResult<Error>,ParentRelease<S,K>,ResourceCut<K,C>)>,
+        CliResult<Error>,Ghost<K>,Ghost<(RunResult<Error>,ParentRelease<S,K>,ResourceCut<K,C>)>,
     );
 
     #[cfg(pinned_response)]
@@ -106,61 +105,31 @@ verus! {
     }
 
     #[cfg(pinned_response)]
-    type ExitReceipt<S> = Option<(native_exit_signal::Exit<S>,native_exit_signal::Exit<S>)>;
-
-    #[cfg(pinned_response)]
-    spec fn exit_phase<S:native_exit_signal::Kernel>(receipt:ExitReceipt<S>) -> completion::ExitPhase {
-        match receipt { Some((_,after)) => after.phase(), None => completion::ExitPhase::Ready }
-    }
-
-    #[cfg(pinned_response)]
-    spec fn continued<S:native_exit_signal::Kernel>(
-        outcome: Result<Outcome<Error>,Error>, restored: Option<S>, live: Option<S>, receipt: ExitReceipt<S>,
+    spec fn completed<S:Boundary,C,const MUSL:bool>(
+        outcome:Result<Outcome<Error>,Error>,state:completion::CompletionState<C,Error>,callback:C,
+        restored:&Signals<S,MUSL>,live:&Signals<S,MUSL>,receipt:ExitReceipt<S>,r:CliResult<Error>,
     ) -> bool {
         match outcome {
             Ok(Outcome::Exited(status)) if status.0 != 0 => {
-                &&& restored matches Some(prior)
-                &&& receipt matches Some((before,after))
-                &&& native_exit_signal::returning_cut(&prior,&before.thread(),status)
-                &&& before.phase() is Ready && completion::exit_path(status,&before,&after)
-                &&& native_exit_signal::fatal_fallback(status,&before,&after)
-                &&& live == Some(after.thread())
+                &&& state == completion::CompletionState::Discarded(callback)
+                &&& r matches Ok(code)
+                &&& native_exit_signal::propagated(status,restored,live,receipt,code)
             },
-            _ => receipt is None,
+            _ => receipt is None && restored == live && match r {
+                Ok(Some(code)) => completion::completed(outcome,state,callback,completion::ExitPhase::Ready,Ok(code)),
+                Err(error) => completion::completed(outcome,state,callback,completion::ExitPhase::Ready,Err(error)),
+                _ => false,
+            },
         }
     }
 
     #[cfg(pinned_response)]
-    fn propagate_restored<S:native_exit_signal::Kernel,G:Completion<C,Error=Error>,C,const MUSL:bool>(
-        effects:&G, signals:&mut Signals<S,MUSL>, receipt:&mut Ghost<ExitReceipt<S>>, status:WaitStatus,
-    ) -> (r:i32)
-        requires effects.state() is Discarded, !(old(signals).phase() is Supervising),
-            old(receipt)@ is None, status.0 != 0,
-        ensures signals::extended(old(signals),final(signals),0),
-            continued(Ok(Outcome::Exited(status)),old(signals).signal_actor(),final(signals).signal_actor(),final(receipt)@),
-            completion::exit_phase(status,exit_phase(final(receipt)@)),
-            r == completion::returning_code(status),
-    {
-        let native = signals.lend();
-        let ghost lent = *signals;
-        let mut exit = native_exit_signal::Exit::from_return(native,status);
-        let ghost before = exit;
-        let code = native_exit_signal::exit_status(&mut exit,status);
-        *receipt = Ghost(Some((before,exit)));
-        signals.resume(exit.into_thread());
-        proof { signals::chain(old(signals),&lent,signals,0,0); }
-        code
-    }
-
-    #[cfg(pinned_response)]
-    fn native_finish<S:native_exit_signal::Kernel,G:Completion<C,Error=Error>,C,const MUSL:bool>(
+    fn native_finish<S:Boundary,G:Completion<C,Error=Error>,C,const MUSL:bool>(
         effects:&mut G, signals:&mut Signals<S,MUSL>, exit:&mut Ghost<ExitReceipt<S>>,
         report:RunResult<Error>, scratch:G::Scratch, callback:C,
-    ) -> (r:Result<i32,Error>)
+    ) -> (r:CliResult<Error>)
         requires old(effects).state() is Pending, !(old(signals).phase() is Supervising), old(exit)@ is None,
-        ensures completion::completed(report.result(),final(effects).state(),callback,exit_phase(final(exit)@),r),
-            signals::extended(old(signals),final(signals),0),
-            continued(report.result(),old(signals).signal_actor(),final(signals).signal_actor(),final(exit)@),
+        ensures completed(report.result(),final(effects).state(),callback,old(signals),final(signals),final(exit)@,r),
             final(effects).origin() == old(effects).origin(),
     {
         include!(concat!(env!("PUBLIC_PRODUCER"),"/native-finish.rs"))
@@ -173,19 +142,19 @@ verus! {
     }
 
     #[cfg(pinned_response)]
-    pub(crate) closed spec fn settled<K:StderrActor<Child=S>+CallbackEffects<C>,S:native_child::Kernel+native_exit_signal::Kernel,C,const MUSL:bool>(
+    pub(crate) closed spec fn settled<K:StderrActor<Child=S>+CallbackEffects<C>,S:native_child::Kernel+Boundary,C,const MUSL:bool>(
         before:&K, prior:&Signals<S,MUSL>, command:NativeCommand, scratch:Scratch, name:&[u8], callback:C,
         signals:&Signals<S,MUSL>, exit:ExitReceipt<S>, r:NativeRun<K,Signals<S,MUSL>,C>,
     ) -> bool {
         let (report,release,resources) = r.2@;
         &&& supervised(before,prior,command,scratch,Some(name),report,release,&resources.command_retired)
         &&& holds_owner(&resources.command_retired,scratch)
-        &&& physical::ordered(resources.command_retired,scratch,r.1,resources.state,Some(resources.scratch))
-        &&& native_commit::retains(before,&r.1)
-        &&& completion::completed(report.result(),resources.state,callback,exit_phase(exit),r.0)
-        // Exit propagation may change the native actor after the final restoration call.
-        &&& signals::extended(&release.restored,signals,0)
-        &&& continued(report.result(),release.restored.signal_actor(),signals.signal_actor(),exit)
+        &&& physical::ordered(resources.command_retired,scratch,r.1@,resources.state,Some(resources.scratch))
+        &&& native_commit::retains(before,&r.1@)
+        &&& completed(report.result(),resources.state,callback,&release.restored,signals,exit,r.0)
+        &&& report.outcome matches launch::CommandResult::Exited(status) ==> crate::owned_wait_status(release.stage,status)
+        &&& r.0 == Ok(None) ==> (report.result() matches Ok(Outcome::Exited(status))
+            && status.cause() is Signal && signals.signal_actor() is None)
         &&& report.result() matches Ok(Outcome::Exited(status))
             ==> crate::reaped_status(release.stage,report,status)
     }
@@ -196,7 +165,7 @@ verus! {
         name:&[u8], target:Target, signals:&mut Signals<S,MUSL>, exit:&mut Ghost<ExitReceipt<S>>,
         report:RunResult<Error>, scratch:Scratch, callback:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
-        where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+native_exit_signal::Kernel,
+        where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+Boundary,
         requires holds_owner(&original@.0,scratch), separate::<K>(&original@.1,scratch), release_spelling(scratch),
             supervised(&original@.0,&original@.2,original@.1,scratch,Some(name),report,release@,&actor),
             *old(signals)==release@.restored, !(old(signals).phase() is Supervising), old(exit)@ is None,
@@ -215,7 +184,7 @@ verus! {
             native_commit::retain(&original@.0,&release@.retiring,&observed@.command_retired);
             native_commit::retain(&original@.0,&observed@.command_retired,&after);
         }
-        (result,after,Ghost((report,release@,observed@)))
+        (result,Ghost(after),Ghost((report,release@,observed@)))
     }
 
     #[cfg(pinned_response)]
@@ -223,7 +192,7 @@ verus! {
         pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
         name:&[u8], exit:&mut Ghost<ExitReceipt<S>>, command:NativeCommand, scratch:Scratch, callback:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
-        where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+native_exit_signal::Kernel, P:ProcessId<Task=K::Task>,
+        where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+Boundary, P:ProcessId<Task=K::Task>,
         requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
             crate::native_task::matches_target::<K>(target,MUSL),
             files::captured_bindings(command.captures(),pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
@@ -239,7 +208,7 @@ verus! {
         pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
         name:&[u8], exit:&mut Ghost<ExitReceipt<S>>, command:NativeCommand, scratch:Scratch, complete:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
-        where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+native_exit_signal::Kernel, P:ProcessId<Task=K::Task>,
+        where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+Boundary, P:ProcessId<Task=K::Task>,
         requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
             crate::native_task::matches_target::<K>(target,MUSL),
             files::captured_bindings(command.captures(),pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
@@ -384,7 +353,7 @@ verus! {
             exit:&mut Ghost<ExitReceipt<S>>, word:&PAtomicU8,permission:&mut Tracked<PermissionU8>,
             identity:Ghost<int>,
         ) -> (r:(NativeRun<K,Signals<S,MUSL>,EmptyCompletion>,Ghost<NativeCommand>))
-            where K:StderrActor<Child=S>+CallbackEffects<EmptyCompletion>, S:native_child::Kernel+native_exit_signal::Kernel,
+            where K:StderrActor<Child=S>+CallbackEffects<EmptyCompletion>, S:native_child::Kernel+Boundary,
                 P:ProcessId<Task=K::Task>,
             requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
                 crate::native_task::matches_target::<K>(target,MUSL), old(exit)@ is None,
@@ -399,11 +368,12 @@ verus! {
                 r.0.2@.1.stage matches Stage::Spawned(admission,_,_) ==>
                     crate::native_stdio_guard::last_origin(&r.0.2@.1.retiring) matches Some(origin)
                     && submitted(self,old(permission)@.value(),identity@,admission,origin,None),
-                r.0.1 == r.0.2@.2.command_retired,
-                r.0.0 == match r.0.2@.0.result() {
-                    Err(error) => Err(error),
-                    Ok(Outcome::LaunchFailed(_)) => Ok(LAUNCH_FAILED),
-                    Ok(Outcome::Exited(status)) => Ok(completion::returning_code(status)),
+                r.0.1@ == r.0.2@.2.command_retired,
+                match r.0.2@.0.result() {
+                    Err(error) => r.0.0 == Err(error),
+                    Ok(Outcome::LaunchFailed(_)) => r.0.0 == Ok(Some(LAUNCH_FAILED)),
+                    Ok(Outcome::Exited(status)) => r.0.0 == Ok(Some(completion::returning_code(status)))
+                        || (r.0.0 == Ok(None) && status.cause() is Signal),
                 },
         {
             proof { no_scratch(&pipes); }
@@ -416,8 +386,8 @@ verus! {
                     submit_tool(self,old(permission)@.value(),identity@,&result.1@,&pipes,None,&release,admission);
                 }
                 no_scratch_cut(cut.scratch);
-                assert(physical::ordered(cut.command_retired,None,result.0.1,cut.state,Some(cut.scratch)));
-                assert(completion::completed(report.result(),cut.state,EmptyCompletion,exit_phase(exit@),result.0.0));
+                assert(physical::ordered(cut.command_retired,None,result.0.1@,cut.state,Some(cut.scratch)));
+                assert(completed(report.result(),cut.state,EmptyCompletion,&release.restored,signals,exit@,result.0.0));
             }
             result
         }

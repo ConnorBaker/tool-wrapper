@@ -16,9 +16,9 @@ runCommand "tool-wrapper-archive-api-source" { } ''
       body { print; if ($0 == "    }") exit }' "$src" |
       sed 's/&mut visit,/visit,/' > "$out/headers.rs"
     body() {
-      awk -v signature="$1" '$0 ~ signature { active = 1 }
+      awk -v signature="$1" '$0 ~ signature { active = 1; end = $0 ~ /^    / ? "    }" : "}" }
         active && !body && /[{]$/ { print "{"; body = 1; next }
-        body { print; if ($0 == "    }") exit }' "$src"
+        body { print; if ($0 == end) exit }' "''${2:-$src}"
     }
     body '^    pub fn visit_thin_paths[(]' |
       sed 's/self.size/self.archive.size/g;s/self.thin/self.archive.thin/g;s/\&mut visit)/visit)/' > "$out/thin.rs"
@@ -41,6 +41,25 @@ runCommand "tool-wrapper-archive-api-source" { } ''
     body '^    fn len[(]self[)] -> Result<u64' > "$out/snapshot_len.rs"
     body '^    fn read_bytes_at[(]self' |
       sed 's/(self.table.start, \&self.table.bytes)/self.table/;s/\&THIN_MAGIC/self.magic/' > "$out/snapshot_read.rs"
+
+    # Keep addresses on the two returned ranges through the selected callback.
+    # The table input is the retained Vec's borrowed byte slice.
+    body '^pub[(]super[)] fn table_path[(]' ${../src/archive/index.rs} |
+      sed '/^    proof! {$/,/^    }$/d;s/table\.bytes/table/g;
+        s/let name = \&table\[\(.*\)\];/let name = slice_index::<V>(table,\1)?;/;
+        s/name.contains(/name.bytes().contains(/' > "$out/table_path.rs"
+    body '^pub[(]super[)] fn path<' ${../src/archive/index.rs} |
+      sed 's/table_path(/table_path::<V>(/;s/^        \&entry\.raw\[\(.*\)\]$/        slice_index::<V>(\&entry.raw,\1)?/;
+        s/equal(name,/equal(name.bytes(),/' > "$out/path.rs"
+    body '^fn resolve<' ${../src/archive/thin.rs} |
+      sed 's/index::table_path(/table_path::<V>(/;s/index::path(/path::<V>(/' > "$out/resolve.rs"
+    body '^fn visit_path<' ${../src/archive/thin.rs} > "$out/visit_path.rs"
+    body '^fn dispatch<' ${../src/archive/thin.rs} |
+      sed -n '/^        if header.visit {$/,/^        }$/p' |
+      sed '1c{
+        /^            proof_decl!/d;/^            proof! {$/,/^            }$/d;
+        s/resolve(/resolve::<V,O>(/;
+        $c true\n}' > "$out/deliver.rs"
 
     body '^    pub const fn date[(]' |
       sed 's/header::date(self.fields).trim_ascii()/trim_ascii(header::date(self.fields))/' > "$out/date.rs"

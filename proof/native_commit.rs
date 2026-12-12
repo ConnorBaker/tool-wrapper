@@ -145,6 +145,14 @@ pub(super) open spec fn unchanged_slots<I:Observations>(before:&I, after:&I) -> 
         #[trigger] after.slots_at(i) == current_slots(before)
 }
 
+// A temporary owner may occupy a free descriptor. All previous owners
+// survive every operation, and the temporary slot is free on return.
+pub(super) open spec fn restored_slots<I:Observations>(before:&I,after:&I) -> bool {
+    &&& retains(before,after) && current_slots(after) == current_slots(before)
+    &&& forall|i:int| before.history().len() <= i <= after.history().len() ==>
+        current_slots(before).submap_of(#[trigger] after.slots_at(i))
+}
+
 pub(super) open spec fn allocated(before:Slots, after:Slots, call:Call, reply:Reply) -> bool {
     match reply {
         Reply::Opened(fd) => {

@@ -20,6 +20,20 @@ signal and stack failures. The [packaged entry](../proof/exec_runtime.rs)
 also rejects skipping the observed self lookup or repeating the default
 SIGPIPE request.
 
+**A constructor error can change the installed streams.** A conditional
+restoration claim once left the vendor's inputs unspecified after a
+terminal query error. The [entry law](../proof/exec_runtime.rs) now uses
+the individual replies. Always preserving an inherited descriptor or
+ignored SIGPIPE, and substituting stdin for another slot, fail verification.
+
+**A fresh descriptor depends on the current table.** With 0 through 2
+busy, starting both a stage and a read from the same original table once
+permitted each to allocate 3. The [session](../proof/response_walker.rs)
+now lends its current table to the [reader](../proof/response_open.rs).
+Using a disconnected reader, losing its final state or relaxing the fresh
+slot or release requirement fails verification. This covers the walk up to
+the point where the caller keeps or drops its owners.
+
 **Observation time matters.** Caching stderr before the user callback
 once passed. The [returning library proof](../proof/library_entry.rs)
 rejects that change and a second acquisition. The callback can close
@@ -229,6 +243,19 @@ own lookup is outside the shim trace.
 
 ## Files and byte processing
 
+**An equal name can be the wrong borrow.** With a GNU name table
+`abc/\nabc/\n`, substituting offset zero for five once passed the
+value proof. A callback can compare the address with the table range.
+The [borrow proof](../proof/archive_api.rs) rejects both that change and
+using equal bytes from the date field in place of an inline name.
+
+**A later read distinguishes failed writes.** A resize or a write prefix
+can survive failure. [Public artifact operations](../proof/native_artifact.rs)
+now keep the same admitted file and its history across calls. Reading
+the old bytes or choosing a different file of equal size fails the caller
+check. An extra read or reservation during admission and dropping prior
+rewrite observations in a later read or ELF edit also fail verification.
+
 **A completed attempt needs no retry budget.** Requiring a decrease
 on successful creation could rule out success with no retries left.
 In a separate model, creating a local entry updated only one of two
@@ -362,6 +389,7 @@ Kani complements those proofs where an actual dependency, destructor or ABI call
 
 - **Admission of failure and absence.** A nested pattern guard silently excluded lookup errors in the prepared invocation proof and absent scratch in the ownership proof. The admission lemmas now check lookup failure, missing basename and absent scratch directly. Restoring either earlier guard fails the corresponding lemma. [Invocation](../proof/exec_runtime.rs) · [Scratch](../proof/scratch_public.rs)
 - **Raw exit observations.** Omitting the GNU handler mask singleton fails the default request check. Asking Linux to copy out the old mask when unblocking fails the public mask receipt. Continuing to raise after a fatal unblock or producing a byte after a fatal send fails the propagation prefix. Ignoring termination at musl’s final mask restore fails the raise refinement. [Exit effects](../proof/native_exit_signal.rs)
+- **Completion on the calling thread.** Synthesizing 143 after a fatal delivery fails both the [report](../proof/report_cli.rs) and [producer](../proof/public_producer.rs) postconditions. Zeroing the reported wait word or launch byte fails the report proof. Changing a successful callback's byte or swallowing its error fails the producer proof. Skipping the live observation, always resuming the thread and withholding it on return each violate the [shared law](../proof/native_exit_signal.rs).
 - **Launch errors and exit 127.** The CUDA operand probe previously inspected an empty diagnostic after launch failed. It now propagates the original OS error from `Tool::run_command`. A vendor that actually exits 127 still follows the diagnostic path. At the CLI boundary `run_then` prints one launch diagnostic and returns 127. Kani checks that real exit 127 has a separate reachable execution, and checks the order of command, scratch and callback destruction. [Completion](../src/process/completion.rs) · [Lifecycle harness](../proof/kani.rs)
 - **Synchronous signal receipt.** Kani runs the real Rust receipt adapter against a single-call C model, including the watched mask and the errno read. Dropping `SIGUSR2`, inspecting a stale signal number after failure, or reading `si_errno` for the origin all failed the check. Seven required outcomes distinguish interrupts, child notifications, signal origins and propagated errors. [Native adapter](../src/process.rs) · [ABI assertions](../proof/sigwaitinfo.rs)
 - **Native signal forwarding.** Removing the broadcast guard or addressing the child instead of its group violated the production forwarding law. Changing the extracted raw errno by one violated the pinned rustix decoder law. Native process tests exercise both group choices with real signals. [Forwarding refinement](../proof/native_forward.rs) · [Native process fixture](../nix/tests/process_lifecycle.py)

@@ -46,10 +46,11 @@ runCommand "linux-public-producer" { } ''
   {
     echo '{'
     method '^pub[(]super[)] fn finish<' '^}' "$producer" |
-      sed -e 's/Ok(completion::propagate(exit, status))/Ok(propagate_restored(effects, signals, exit, status))/'
+      sed -e 's/Ok(completion::propagate(exit, status))/{ proof! { assert(effects.state() is Discarded); } Ok(propagate_restored(signals, exit, status)) }/' \
+        -e 's/Ok(0)$/Ok(Some(0))/; s/Ok(LAUNCH_FAILED)/Ok(Some(LAUNCH_FAILED))/'
     echo '}'
   } > "$out/native-finish.rs"
-  grep -Fq 'Outcome::Exited(status) => Ok(propagate_restored(effects, signals, exit, status))' "$out/native-finish.rs"
+  grep -Fq 'Ok(propagate_restored(signals, exit, status))' "$out/native-finish.rs"
   for fragment in supervisor-inputs native-run native-run-then native-finish; do
     test "$(wc -l < "$out/$fragment.rs")" -gt 3
   done

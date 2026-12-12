@@ -34,8 +34,8 @@ runCommand "tool-wrapper-archive-metadata-source" { } ''
   # The outer declaration is at column zero. Keep the actual mode check and
   # normalize call. The offset-width const assertion is a compile-time check.
   body 'pub fn normalize_archive_metadata(' "" |
-    sed -e '/^[[:space:]]*const { assert!(header::DATE + METADATA.len() == header::MODE) };/d' \
-      -e 's/object::archive:://g' |
+    sed -z 's/\n    const {\n        assert!(header::DATE + METADATA\.len() == header::MODE);\n    };\n/\n/; t; q 1' |
+    sed 's/object::archive:://g' |
     awk '
       /const METADATA:/ {
         if ($0 !~ / = b"[[:alnum:] ]+";$/) exit 1

@@ -3,8 +3,8 @@
 use super::{File, Kernel};
 use crate::file_identity::{Entry, Version};
 use crate::native_commit::{
-    Abi, File as NativeFile, Reply, carrying_close, finished, open_call, open_nonblocking, opening,
-    retain, retains, unchanged_slots,
+    Abi, File as NativeFile, Reply, carrying_close, current_slots, finished, open_call,
+    open_nonblocking, opening, restored_slots, retain, retains, unchanged_slots,
 };
 use crate::native_direct_output::{
     PathIo, close_call, drop_file, entry_follow, entry_from_file, entry_reply, followed_entry,
@@ -100,6 +100,15 @@ spec fn run<N:Namespace>(before:&N,after:&N,abi:Abi,log:Seq<Event<N>>) -> bool
     }
 }
 
+proof fn predecessor<N:Namespace>(start:&N,end:&N,abi:Abi,log:Seq<Event<N>>) -> (prior:N)
+    requires run(start,end,abi,log), log.len() > 0,
+    ensures checked(&prior,end,abi,log.last()), run(start,&prior,abi,log.drop_last()),
+        log.len() == 1 ==> prior == *start,
+{
+    reveal_with_fuel(run,2);
+    choose|mid:N| #[trigger] checked(&mid,end,abi,log.last()) && run(start,&mid,abi,log.drop_last())
+}
+
 pub(crate) struct RegularInput<N:Namespace> {
     native:N,
     abi:Abi,
@@ -109,6 +118,56 @@ pub(crate) struct RegularInput<N:Namespace> {
 }
 
 impl<N: Namespace> RegularInput<N> {
+    pub(crate) closed spec fn actor(&self) -> N { self.native }
+
+    // Move the actual session actor through this adapter twice, once on
+    // entry and once after saving the completed read as a ghost value.
+    pub(crate) fn swap_actor(&mut self,io:&mut N)
+        ensures final(self).origin().0 == crate::native_task::HOST, final(self).events().len() == 0,
+            final(self).origin().1 == *old(io), *final(io) == old(self).actor(),
+    {
+        core::mem::swap(&mut self.native,io);
+        self.abi = crate::native_task::HOST;
+        self.log = Ghost(Seq::empty());
+        self.retired = Ghost(None);
+    }
+
+    // A full regular read releases its temporary slot, even on failure.
+    // Every preexisting binding survives every intermediate Linux cut.
+    pub(crate) open spec fn restored(&self) -> bool {
+        let slots = current_slots(&self.origin().1);
+        &&& restored_slots(&self.origin().1,&self.actor())
+        &&& forall|i:int| 0 <= i < self.events().len() ==>
+            (#[trigger] self.events()[i] matches FileEvent::Open(_,Ok(fd)) ==>
+                0 <= fd <= i32::MAX && !slots.contains_key(fd as u32))
+    }
+
+    pub(crate) proof fn finish(&self,path:Seq<u8>,before:usize,after:usize,result:Result<Seq<u8>,Os<N>>)
+        requires self.recorded(), read_budget::read_result::<Self>(self.events(),path,before,after,result),
+        ensures self.restored(),
+    {
+        let log = self.log@;
+        let first = self.origin().1;
+        let last = self.native;
+        let slots = current_slots(&first);
+        let abi = self.abi;
+        let prior = predecessor(&first,&last,abi,log);
+        if log.len() == 4 {
+            let acquired = predecessor(&first,&prior,abi,log.drop_last());
+            let inspected = predecessor(&first,&acquired,abi,log.drop_last().drop_last());
+            predecessor(&first,&inspected,abi,log.drop_last().drop_last().drop_last());
+            assert(current_slots(&last) =~= slots);
+            assert(slots.submap_of(current_slots(&acquired)));
+        } else if log.len() == 2 {
+            predecessor(&first,&prior,abi,log.drop_last());
+        }
+        assert forall|i:int| 0 <= i < log.len() implies
+            (#[trigger] log[i] matches FileEvent::Open(_,Ok(fd)) ==>
+                0 <= fd <= i32::MAX && !slots.contains_key(fd as u32)) by {
+            assert(i==0 || i==1 || i==2 || i==3);
+        }
+    }
+
     spec fn closure(&self,event:Event<N>)->bool {
         event matches FileEvent::Closed(fd,state) ==> self.retired@ matches Some(file) &&
             file.witnessed() && file.handle()==fd && file.state()==state

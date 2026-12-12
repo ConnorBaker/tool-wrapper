@@ -137,12 +137,13 @@ pub(super) open spec fn zero(image: Seq<u8>, offset: u64) -> Zero {
     section_zero!(wire_value, row)
 }
 
-// The native Kani table and payload checks establish the typed borrow bridge.
-// These contracts carry coordinates, not just equality of equally spelled bytes.
-pub(super) trait Views<'a>: ImageData {
-    // Rust &[u8]::as_ptr supplies the start and provenance of one live slice.
+// The live slice pointer also serves byte-only readers, which have no
+// obligation to decode or cast ELF rows.
+pub(super) trait BytePointer<'a> {
     spec fn byte_pointer(bytes: Slice<'a>) -> *const u8;
+}
 
+pub(super) trait Views<'a>: ImageData + BytePointer<'a> {
     fn byte_base(bytes: Slice<'a>) -> (p: *const u8)
         ensures p == Self::byte_pointer(bytes), p@.addr != 0, bytes@.len() <= isize::MAX,
             p@.addr + bytes@.len() <= usize::MAX,

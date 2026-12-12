@@ -148,6 +148,7 @@ verus! {
     ) -> bool {
         &&& callbacks(before.callback(),after.callback(),after.visits())
         &&& after.ready() && after.witnessed() && after.descriptor() == before.descriptor()
+        &&& after.buffered() == before.buffered()
         &&& edit_image(before.image(), after.image(), after.visits(),
             after.visits().len() - (if after.payload() is WriteFailed { 1int } else { 0int }))
         &&& match after.payload() {

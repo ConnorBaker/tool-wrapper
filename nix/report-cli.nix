@@ -6,10 +6,14 @@
 runCommand "linux-report-cli" { } ''
   mkdir -p "$out"
   app=${../src/process.rs}
-  awk '/^    pub fn into_cli_status\(/,/^    }/' "$app" |
-    sed -e '1c\{' -e '$c\}' \
-      -e 's/(self, \&mut LinuxExit, \&mut ReportLaunchFailure)/(report, exit, diagnostic)/' \
-      > "$out/entry.rs"
+  # Inline only the exact public call. Keep project(), its error return
+  # and the diagnostic arm intact when lifting terminal propagation.
+  test "$(awk '/^    pub fn into_cli_status\(/,/^    }/' "$app" | sed '1d;$d')" = \
+    '        completion::cli_status(self, &mut LinuxExit, &mut ReportLaunchFailure)'
+  sed -n '/^pub(super) fn cli_status</,/^}$/p' ${../src/process/completion.rs} |
+    sed -e '1,/ -> Result<i32, D::Error> {$/c\{' \
+      -e 's/Ok(propagate(io, status))/Ok(signal::propagate_restored(signals, exit, status))/' \
+      -e 's/Ok(LAUNCH_FAILED)/Ok(Some(LAUNCH_FAILED))/' > "$out/entry.rs"
 
   # Lower writeln!(stderr.lock(), "prefix{error}") to the writer contract.
   sed -n '/^impl completion::LaunchDiagnostic for ReportLaunchFailure /,/^}/p' "$app" |

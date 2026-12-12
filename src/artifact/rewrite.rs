@@ -170,7 +170,7 @@ verus! {
     requires old(io).ready(), *old(size) <= old(io).image().len(), old(actual)@ is None,
         callable(edit,old(io).image().take(*old(size) as int)),
     ensures old(io).witnessed(final(io)), final(io).ready(), final(io).descriptor() == old(io).descriptor(),
-        old(io).operations().is_prefix_of(final(io).operations()),
+        final(io).buffered() == old(io).buffered(), old(io).operations().is_prefix_of(final(io).operations()),
         finished(edit, final(actual)@, *old(size), *final(size), old(io).image(), final(io).image(),
             old(io).buffered(), final(io).operations().skip(old(io).operations().len() as int), r),
         *old(size) == old(io).image().len() ==> *final(size) == final(io).image().len(),

@@ -14,7 +14,7 @@ use super::{
 use crate::staged::{OpenFile, Owners};
 #[cfg(verus_keep_ghost)]
 use crate::{
-    native_commit::{Observations, current_slots, retains},
+    native_commit::{Observations, current_slots, restored_slots, retains},
     native_directory::descriptors,
 };
 use core::ops::ControlFlow;
@@ -192,8 +192,8 @@ verus! {
         pub bytes_left: usize,
         pub owners: Seq<Arc<F>>,
         pub storage: K,
-        // A certified prefix identifies the first input context of this walk.
-        pub first_input: Option<int>,
+        // A certified prefix identifies the native actor at the start of the walk.
+        pub input_origin: Option<K>,
         pub fault: Option<E>,
         pub fault_at: spec_fn(History,Words,E) -> bool,
     }
@@ -229,7 +229,7 @@ verus! {
         &&& after.visits() == before.visits() + events
         &&& before.holds_stages() ==> after.holds_stages()
         &&& retains(&before.storage,&after.storage)
-        &&& before.first_input is Some ==> after.first_input == before.first_input
+        &&& before.input_origin is Some ==> after.input_origin == before.input_origin
         &&& after.reports(reply)
     }
 
@@ -260,7 +260,7 @@ verus! {
     pub(super) open spec fn keeps_owners<E,F:OpenFile,K:Observations>(before: Progress<E,F,K>, after: Progress<E,F,K>) -> bool {
         &&& prefix(before.owners,after.owners)
         &&& retains(&before.storage,&after.storage)
-        &&& before.first_input is Some ==> after.first_input == before.first_input
+        &&& before.input_origin is Some ==> after.input_origin == before.input_origin
         &&& before.holds_stages() ==> after.holds_stages()
         &&& model::backed(before.registrations(),before.owners) ==> model::backed(after.registrations(),after.owners)
     }
@@ -349,7 +349,7 @@ proof_trait! {
         fn load(&mut self, parent: &F, group: usize, start: usize, path: &[u8]) -> (r: Result<F, Self::Error>) {
             requires old(self).progress().fault is None,
             ensures observed(old(self).progress(), final(self).progress(), seq![model::Event::Read(Self::address(parent).push((group as int,start as int)),path@)], r),
-                Self::gnu() ==> final(self).progress().storage == old(self).progress().storage,
+                Self::gnu() ==> restored_slots(&old(self).progress().storage,&final(self).progress().storage),
                 final(self).progress().history == old(self).progress().history.push(Reply::Read(
                     Self::address(parent).push((group as int,start as int)),path@,
                     match r { Ok(child) => Self::input(&child), Err(_) => None })),

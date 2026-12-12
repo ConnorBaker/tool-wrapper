@@ -285,6 +285,12 @@ fn execute_prepared_invocation<S: Standalone, I: Runtime>(
 
 verus! {
     type StartupFrame<A> = ((ProcessContext,A),Option<native_invocation::InstalledImage>,bool,Seq<execvp::Call>,Seq<static_exit::Event>);
+    type StartupView<A> = (Image,StartupFrame<A>,native_invocation::Links,PipeCalls);
+
+    spec fn startup_view<K:Linux+?Sized>(k:&K,prior:native_invocation::Links) -> StartupView<K::Auxiliary> {
+        (k.image(),(k.frame(),k.installed(),!(k.errno_state() is Pending),k.native_calls(),k.shutdown()),prior,k.pipe_calls())
+    }
+
     trait KernelExec: RustRuntime {
         type EntryMemory: Memory;
         spec fn entry_memory(frame:(ProcessContext,Self::Auxiliary)) -> Self::EntryMemory;
@@ -553,6 +559,21 @@ verus! {
             (if entry.contains_key(fd) { Some(entry[fd].description) } else { None })
     }
 
+    // Describe installed streams from the actual terminal replies, even
+    // when a live slot was conservatively treated as missing.
+    spec fn streams(entry:Image,record:native_invocation::CaptureRecord,image:native_invocation::InstalledImage) -> bool {
+        let a = caller::answers(record.0);
+        &&& a.len() == 4
+        &&& image.4 == (if a[3].1.result == 0 { entry.1 } else { libc::SIG_DFL })
+        &&& forall|fd:u32| fd < 3 ==> {
+            &&& #[trigger] image.3.contains_key(fd) == (a[fd as int].1.result >= 0)
+            &&& image.3.contains_key(fd) ==> entry.0.contains_key(fd) && image.3[fd] == entry.0[fd].description
+        }
+        &&& a[3].1.result == 0 && (forall|i:int| 0 <= i < 3 ==>
+            (#[trigger] a[i]).1.result >= 0 || a[i].1.errno == libc::EBADF) ==>
+            image.4 == entry.1 && same_stdio(image.3,entry.0)
+    }
+
     spec fn plan_words(plan:StandalonePlan) -> Seq<Seq<u8>> {
         seq![plan.argv0@] + plan.arguments@.map_values(|w:Vec<u8>| w@)
     }
@@ -575,12 +596,10 @@ verus! {
     // The packaged invocation consumes the resolved plan. Linux supplies a
     // new image only after the actual restoration and direct replacement.
     fn native_overlay<K:KernelExec>(
-        kernel:K, plan:&StandalonePlan, envp:usize, environment:Ghost<Seq<Seq<u8>>>, Ghost(entry):Ghost<Image>,
+        kernel:K, plan:&StandalonePlan, envp:usize, environment:Ghost<Seq<Seq<u8>>>,
     ) -> (outcome:(K,Result<(),i32>,Ghost<OverlayTrace>))
         requires
             kernel.installed() is None, !(kernel.errno_state() is Pending), kernel.image().1 != libc::SIG_ERR,
-            startup_stdio(entry.0,kernel.image().0),
-            entry.1 == libc::SIG_DFL || entry.1 == libc::SIG_IGN,
             original_environment::<K>(kernel.frame()) == (envp,environment@), envp != 0, envp % WORD == 0,
             plan.vendor@.contains(b'/'), nul_free(plan.vendor@), nul_free(plan.argv0@),
             forall|i:int| 0 <= i < plan.arguments.len() ==> nul_free((#[trigger] plan.arguments@[i])@),
@@ -596,11 +615,8 @@ verus! {
             exec_prefix(outcome.2@.attempts,caller_hooks(plan.caller),
                 plan.vendor@,outcome.2@.words,environment@,outcome.1),
             byte_words(outcome.2@.words) == plan_words(*plan),
-            outcome.0.installed() matches Some(image) ==> {
-                &&& installed_plan(*plan,environment@,kernel.image(),kernel.frame().0,image)
-                &&& native_invocation::inherited(plan.caller,entry) ==>
-                    image.4 == entry.1 && same_stdio(image.3,entry.0)
-            },
+            outcome.0.installed() matches Some(image) ==>
+                installed_plan(*plan,environment@,kernel.image(),kernel.frame().0,image),
     {
         let state = plan.caller;
         let ghost initial = kernel.image();
@@ -625,15 +641,6 @@ verus! {
                 assert(kernel.installed() == Some(image));
                 assert(install_effects(image,before,initial_frame.0.0));
                 assert(installed_plan(*plan,environment@,initial,initial_frame.0.0,image));
-                if native_invocation::inherited(state,entry) {
-                    restored_at_transfer(state,entry.0,initial.0,before.0);
-                    assert(image.4 == entry.1);
-                    assert forall|fd:u32| fd < 3 implies #[trigger] installed_fd(image.3,fd) ==
-                        (if entry.0.contains_key(fd) { Some(entry.0[fd].description) } else { None }) by {
-                        assert(after_exec(fd,before.0) == installed_fd(image.3,fd));
-                    }
-                    assert(same_stdio(image.3,entry.0));
-                }
             } else {
                 assert(!(log.last() matches Attempt::Transfer(_,_,_,r) && r is Ok));
                 assert(overlay_reply(log) == reply);
@@ -694,7 +701,7 @@ verus! {
 
     impl<K:ReadLink> Link for LookupSession<K> {
         type Error = i32;
-        type Frame = (Image,StartupFrame<K::Auxiliary>,native_invocation::Links,PipeCalls);
+        type Frame = StartupView<K::Auxiliary>;
 
         closed spec fn log(&self) -> Seq<Lookup<i32>> {
             self.kernel.self_links().skip(self.prior@.len() as int)
@@ -706,7 +713,7 @@ verus! {
         }
         closed spec fn observed_error(&self, error:i32) -> bool { self.kernel.errno_state() == Errno::Read(error) }
         closed spec fn frame(&self) -> Self::Frame {
-            (self.kernel.image(), (self.kernel.frame(),self.kernel.installed(),!(self.kernel.errno_state() is Pending),self.kernel.native_calls(),self.kernel.shutdown()),self.prior@,self.kernel.pipe_calls())
+            startup_view(&self.kernel,self.prior@)
         }
 
         fn capacity(&self, min:usize) -> usize { self.kernel.allocate(min) }
@@ -760,8 +767,6 @@ verus! {
         &&& raw::terminated(&K::entry_memory(entry.frame()),original_environment::<K>(entry.frame()).0,byte_words(image.2))
         &&& basis.1.1 == libc::SIG_IGN && startup_stdio(entry.image().0,basis.1.0)
         &&& install_effects(image,restore_after((basis.1.0,libc::SIG_DFL),basis.0),entry.frame().0)
-        &&& entry.faithful_capture() ==> native_invocation::inherited(basis.0,entry.image())
-                && image.4 == entry.image().1 && same_stdio(image.3,entry.image().0)
     }
 
     enum RunOutcome {
@@ -821,7 +826,6 @@ verus! {
         &&& after.installed() is Some <==> result is Transferred
         &&& startup_stdio(entry.image().0,seen.runtime.image().0)
         &&& rust_startup::repairs(entry.image().0,seen.runtime.image().0)
-        &&& entry.faithful_capture() ==> native_invocation::inherited(seen.caller,entry.image())
         &&& rust_startup::setup(&entry,&seen.runtime,match result {RunOutcome::RuntimeFailed(e)=>Err(e),_=>Ok(())})
         &&& rust_startup::initialized(&seen.runtime,match result {RunOutcome::RuntimeFailed(e)=>Err(e),_=>Ok(())})
         &&& !(result is RuntimeFailed) ==> seen.runtime.image().1 == libc::SIG_IGN && seen.lookup.len() > 0
@@ -852,6 +856,37 @@ verus! {
         }
     }
 
+    proof fn captured_transfer<K:PackagedProcess>(initial:K, setup:K, seen:Observations<K>,
+        image:native_invocation::InstalledImage, argc:usize, argv:usize, name:int)
+        requires
+            setup.image()==initial.image(), initial.image().1==libc::SIG_DFL || initial.image().1==libc::SIG_IGN,
+            native_invocation::recorded(&setup,&seen.capture.0,seen.capture.1,seen.caller),
+            transferred(initial,image,argc,argv,name,(seen.caller,seen.runtime.image())),
+        ensures streams(initial.image(),seen.capture.1,image),
+    {
+        let entry = initial.image();
+        let log = seen.capture.1.0;
+        let a = caller::answers(log);
+        let state = seen.caller;
+        let runtime = seen.runtime.image().0;
+        let ready = restore_after((runtime,libc::SIG_DFL),state);
+        native_invocation::answer_sources(entry,log);
+        assert(a[3].0 == caller::Probe::Pipe);
+        assert forall|fd:u32| fd < 3 implies {
+            &&& #[trigger] image.3.contains_key(fd) == (a[fd as int].1.result >= 0)
+            &&& image.3.contains_key(fd) ==> entry.0.contains_key(fd) && image.3[fd] == entry.0[fd].description
+        } by {
+            assert(fd == 0 || fd == 1 || fd == 2);
+            assert(a[fd as int].0 == caller::Probe::Flags(fd as i32));
+            assert(state.closed_stdio@[fd as int] == (a[fd as int].1.result < 0));
+            assert(after_exec(fd,ready.0) == installed_fd(image.3,fd));
+            if !state.closed_stdio@[fd as int] {
+                assert(entry.0.contains_key(fd));
+                assert(runtime.contains_key(fd));
+            }
+        }
+    }
+
     fn run_packaged<K:KernelExec + ReadLink + diag::Linux + Formatter>(
         mut kernel:K, caller:CallerState, Ghost(record):Ghost<native_invocation::CaptureRecord>,
         argc:usize, argv_address:usize,
@@ -859,7 +894,6 @@ verus! {
         Ghost(name):Ghost<int>, Ghost(parent):Ghost<int>,
     ) -> (outcome:(K,RunOutcome,Ghost<Observations<K>>))
         requires entry_ready(kernel,argc,argv_address,envp,name,parent),
-            kernel.faithful_capture() ==> native_invocation::inherited(caller,kernel.image()),
         ensures packaged_result(kernel,outcome.0,outcome.1,outcome.2@,argc,argv_address,name),
             outcome.2@.caller == caller, outcome.2@.capture == (kernel,record),
     {
@@ -919,7 +953,7 @@ verus! {
         }
         let ghost runtime = kernel.image();
         let environment = Ghost(original_environment::<K>(kernel.frame()).1);
-        let (mut kernel,reply,attempts) = native_overlay(kernel,&plan,envp,environment,Ghost(entry));
+        let (mut kernel,reply,attempts) = native_overlay(kernel,&plan,envp,environment);
         proof {
             seen.overlay = Some(attempts@);
             seen.before = kernel;
@@ -929,7 +963,6 @@ verus! {
                 assert(runtime.1 == libc::SIG_IGN && startup_stdio(entry.0,runtime.0));
                 assert(image.0 == vendor_at(K::installed_path(initial.frame()),name));
                 assert(byte_words(image.2) == original_environment::<K>(initial.frame()).1);
-                assert(initial.faithful_capture() ==> image.4 == entry.1 && same_stdio(image.3,entry.0));
                 assert(transferred(initial,image,argc,argv_address,name,(caller,runtime)));
             }
         }
@@ -1044,10 +1077,9 @@ verus! {
             &&& self.kernel matches Some(kernel) && kernel.image() == initial.image()
                 && kernel.frame() == initial.frame() && kernel.installed() == initial.installed()
                 && native_invocation::same_activity(&kernel,&initial) && kernel.pipe_calls() == initial.pipe_calls()
-                && kernel.faithful_capture() == initial.faithful_capture() && !(kernel.errno_state() is Pending)
+                && !(kernel.errno_state() is Pending)
             &&& self.caller is Some <==> did_capture(self.events@,self.save)
             &&& self.caller matches Some((state,record)) ==> {
-                &&& initial.faithful_capture() ==> native_invocation::inherited(state,initial.image())
                 &&& !repeated(self.events@,self.save) ==> native_invocation::recorded(
                     &self.setup@->Some_0.kernel,&self.kernel->Some_0,record@,state)
             }
@@ -1102,10 +1134,9 @@ verus! {
     }
 
     trait PackagedProcess: KernelExec + ReadLink + diag::Linux + Formatter + static_exit::Linux
-        + ThreadSetup<Projection=(StartupFrame<Self::Auxiliary>,Image,bool,native_invocation::Links,PipeCalls)> {
+        + ThreadSetup<Projection=StartupView<Self::Auxiliary>> {
         proof fn thread_view(&self)
-            ensures self.observed() == ((self.frame(),self.installed(),self.faithful_capture(),self.native_calls(),self.shutdown()),
-                self.image(),!(self.errno_state() is Pending),self.self_links(),self.pipe_calls());
+            ensures self.observed() == startup_view(self,self.self_links());
     }
 
     type Termination = Result<static_exit::Terminated,(static_exit::Phase,static_exit::Stop)>;
@@ -1170,7 +1201,8 @@ verus! {
                 native_invocation::recorded(&setup.kernel,&outcome.2@.1.capture.0,
                     outcome.2@.1.capture.1,outcome.2@.1.caller) &&
                 packaged_result(initial,outcome.2@.0,outcome.1,outcome.2@.1,stack_count(initial,sp),(sp + WORD) as usize,name) &&
-                finish_after(initial,arch,(outcome.2@.0,outcome.1),outcome.0,outcome.3,initial.frame().0.0),
+                finish_after(initial,arch,(outcome.2@.0,outcome.1),outcome.0,outcome.3,initial.frame().0.0) &&
+                (outcome.2@.0.installed() matches Some(image) ==> streams(initial.image(),outcome.2@.1.capture.1,image)),
         }
     }
 
@@ -1216,6 +1248,11 @@ verus! {
         let (caller,record) = boot.caller.unwrap();
         let (mut kernel,app,seen) = run_packaged(boot.kernel.unwrap(),caller,record,argc as usize,address,envp,
             Ghost(name),Ghost(parent));
+        proof {
+            if let Some(image)=kernel.installed() {
+                captured_transfer(initial,setup@.kernel,seen@,image,argc as usize,address,name);
+            }
+        }
         let snapshot = Ghost((kernel,seen@));
         let terminal = match &app {
             RunOutcome::StartupFailed(code,_,_) => Some(static_exit::finish(&mut kernel,arch,*code)),
