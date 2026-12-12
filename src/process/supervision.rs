@@ -13,7 +13,7 @@ use super::wake::Notice;
 #[cfg(verus_keep_ghost)]
 use super::wake::{self, Observation};
 #[cfg(verus_keep_ghost)]
-use crate::routing;
+use crate::{primary, routing};
 
 pub(super) enum SignalKind {
     Stop(i32),
@@ -137,6 +137,7 @@ verus! {
         pub first: nat,
         pub pid: i32,
         pub group: super::group::Group,
+        pub target: crate::native_fcntl::Target,
         pub peers: (Peer, Peer),
         // This parent disposition is stable through wait, forwarding, stop and cleanup.
         pub sigchld: super::signals::KernelAction,
@@ -262,7 +263,7 @@ verus! {
         &&& calls.len() > 0
         &&& calls.last() matches Observation::Receive(attempt)
             && from_os(crate::native_delivery::notice(attempt)) == result
-            && log == if attempt.raw < 0 { calls.push(Observation::ReadErrno((-attempt.raw) as i32)) } else { calls }
+            && crate::native_delivery::trailing_errno(log)
     }
 
     // The fatal operation is the last one before cleanup starts.
@@ -284,8 +285,7 @@ verus! {
         log: Seq<Observation>, stop: Option<UnrestoredStop<E>>,
     ) -> bool {
         exists|cut: Seq<Observation>| #[trigger] reap::cleanup(admission,cut,log,error,report)
-            && if admission.pipes() != (false,false) { cut.len() == admission.first }
-                else { primary(admission,cut,error,stop) && routing::routed(admission,cut) }
+            && primary::failed(admission,cut,error,stop)
     }
 
     pub(super) open spec fn accounted<E: WaitError>(admission: Admission, completed: reap::Completed<E>,
@@ -294,7 +294,7 @@ verus! {
         match completed {
             Ok(status) => observed_wait::<E>(admission,log,crate::native_wait::FLAGS,Ok(Child::Exited(status)))
                 && crate::native_wait::reaped_at(log,end,status) && returned_stops::<E>(admission,log)
-                && routing::routed(admission,log),
+                && primary::history(admission,log),
             Err((error,report)) => failure(admission,error,report,log,stop)
                 && reap::reported_wait(log,end,report),
         }
@@ -542,7 +542,7 @@ proof_trait! {
                         Ok(Notice::Retry) => Ok(Notice::Retry),
                     };
                     &&& received(final(self).chronology(),notice)
-                    &&& routing::arrival(old(self).chronology(),final(self).chronology(),
+                    &&& routing::arrival(old(self).chronology(),final(self).chronology(),old(self).state().admission.target,
                         match notice { Ok(Notice::Signal(d))=>Some(d), _=>None })
                 }),
                 result matches Ok(Notice::Signal(_)) ==> final(self).chronology().len() > old(self).chronology().len()
@@ -724,6 +724,7 @@ fn poll_child<S: DirectChild>(io: &mut S) -> Result<Child, S::Error> {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(effects).consistent(), old(effects).state().phase is Polled,
         old(effects).state().pending==Some((delivery,false)),
+        primary::live(old(effects).state().admission,old(effects).chronology()),
         old(effects).state().admission.pid>0,
         (old(effects).state().admission.group is Shared)==shared_group,
         old(effects).state().admission.first<old(effects).chronology().len(),
@@ -737,6 +738,8 @@ fn poll_child<S: DirectChild>(io: &mut S) -> Result<Child, S::Error> {
         final(effects).state().unrestored_stop==old(effects).state().unrestored_stop,
         wake::prefix(old(effects).chronology(),final(effects).chronology()),
         outside_stop(old(effects).chronology(),final(effects).chronology()),
+        primary::sequence(old(effects).state().admission,final(effects).chronology()),
+        r==Ok(None) ==> primary::live(old(effects).state().admission,final(effects).chronology()),
         routing::exchange(old(effects).state().admission,old(effects).chronology(),final(effects).chronology()),
         ({
             let state=final(effects).state();
@@ -794,6 +797,7 @@ fn relay<S: DirectChild>(
         proof! {
             wake::prefix_transitive(received,checked,effects.chronology());
             routing::unchanged(owner,checked,effects.chronology());
+            primary::between(owner,checked,effects.chronology());
         }
     }
     proof! { assert(routing::interval(owner,received,checked,effects.chronology())); }
@@ -809,7 +813,7 @@ fn relay<S: DirectChild>(
         wake::prefix(old(effects).chronology(),final(effects).chronology()),
         old(effects).chronology().len() < final(effects).chronology().len(),
         wake::advances(old(effects).schedule(), final(effects).schedule()),
-        routing::routed(final(effects).state().admission,final(effects).chronology()),
+        primary::history(final(effects).state().admission,final(effects).chronology()),
         result matches Err(error) ==> primary(final(effects).state().admission,final(effects).chronology(),
             error,final(effects).state().unrestored_stop),
         result matches Ok(status) ==> observed_wait::<S::Error>(final(effects).state().admission,
@@ -830,12 +834,13 @@ pub(super) fn supervise<S: DirectChild>(
     proof_decl! { let ghost owner = effects.state().admission; }
     proof! {
         routing::empty(owner,effects.chronology());
+        primary::begin(owner,effects.chronology());
         reveal(returned_stops);
         assert(returned_stops::<S::Error>(effects.state().admission,effects.chronology()));
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant effects.consistent(), owner==effects.state().admission, owner.pid>0,
-            routing::routed(owner,effects.chronology()),
+            routing::routed(owner,effects.chronology()), primary::live(owner,effects.chronology()),
             job.stopped_by is None ==> !routing::resting(owner,effects.chronology()),
             returned_stops::<S::Error>(effects.state().admission,effects.chronology()),
             effects.state().admission == old(effects).state().admission,
@@ -878,6 +883,7 @@ pub(super) fn supervise<S: DirectChild>(
         let receipt = effects.receive();
         proof! {
             routing::unchanged(owner,before_receive,effects.chronology());
+            primary::received(owner,before_receive,effects.chronology());
             if !(receipt matches Ok(Notice::Signal(_))) { routing::silent(owner,before_receive,effects.chronology()); }
             retain_job_receipts(waiting,before_receive,effects.chronology());
             extend_stops::<S::Error>(active.admission,before_stop,before_receive,effects.chronology(),stop);

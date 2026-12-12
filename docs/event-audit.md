@@ -6,6 +6,27 @@ For this audit we compared executions that agree on a proposed summary. Can the 
 
 ## Process and descriptor lifetime
 
+**Could another wait have consumed the child?** An earlier return
+contract admitted inserting an arbitrary observation before the final
+terminal poll, even an earlier successful reap. The [caller proof](../proof/primary.rs)
+now excludes that history across ordinary supervision and recovery.
+Changing the admitted PID, flags or reported word also fails. The
+[one-shot probe](../src/process/reap.rs) retains Linux’s raw PID and
+status initialization facts even on its nonterminal path.
+
+**Can a cleanup zero run the callback?** A child can exit successfully
+between a failed receive and the recovery probe. The [producer proof](../proof/public_producer.rs)
+uses the actual poll flags to distinguish this zero from a primary zero.
+Treating either zero as permission to invoke the callback, losing its
+error or ignoring a failed restoration breaks the proof.
+
+**Could a failed receive disappear?** A receipt that caused no send
+also needs an explanation. [The receiver](../proof/native_delivery.rs)
+accounts for the request, the negative raw reply and either its retry
+or the errno read on this thread. Swapping the selected libc, changing
+the set on retry, returning a musl interruption, absorbing a GNU
+interruption internally or attaching the error to recovery fails.
+
 **Which observation authorized this send?** A successful report once
 allowed inserting an arbitrary send immediately before an otherwise
 valid terminal wait. The loop already checked forwarding locally.
@@ -364,6 +385,15 @@ keeps every bounded request and its reply, even on failure. The [buffer
 reservation](../proof/response_take.rs) has a separate diagnosis without an
 OS code. Keeping only the errno or changing a received byte breaks
 the proof.
+
+**Can callers still downcast the diagnostic?** Earlier constructor
+contracts could establish the expected positive downcast in isolation.
+They did not distinguish a model also exposing the other wrapper or
+a raw OS code. The [conversion proof](../proof/response_diagnostic.rs)
+now uses the [pinned custom representation](../nix/response-stream.nix).
+Substituting a different kind or payload, changing the pointer tag or
+boxing a read I/O cause again fails. Successful allocation, provenance
+and Rust type identity remain assumptions.
 
 **Which component chooses the error kind?** Changing the shared
 reservation predicate to `Interrupted` once changed both the assumed

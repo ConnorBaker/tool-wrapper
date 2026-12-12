@@ -96,11 +96,19 @@ verus! {
         }
     }
 
+    pub(super) proof fn interruption(o:Attempt)
+        ensures notice(o) is Ok <==> o.raw>=0 || o.raw == -4,
+    {}
+
     // A positive number is in the watched set, with initialized siginfo.
+    pub(super) open spec fn answer(o: Attempt) -> bool {
+        if o.raw < 0 { -4095 <= o.raw && o.code is None }
+        else { o.raw <= 64 && watched().contains(o.raw as i32) && o.code is Some }
+    }
+
     // Only dequeuing SIGCHLD can clear this blocked notification.
     pub(super) closed spec fn sample(before: Schedule, after: Schedule, o: Attempt) -> bool {
-        &&& if o.raw < 0 { -4095 <= o.raw && o.code is None }
-            else { o.raw <= 64 && watched().contains(o.raw as i32) && o.code is Some }
+        &&& answer(o)
         &&& if o.raw == 17 { wake::consumed(before,after) }
             else if o.raw > 0 || o.raw == -(EINTR as i64) { wake::undrained(before,after) }
             else { wake::advances(before,after) }
@@ -143,43 +151,66 @@ verus! {
 
     spec fn attempts(prior: Seq<ChildObservation>, log: Seq<ChildObservation>, call: Request, end: int) -> bool {
         forall|i: int| prior.len() <= i < end ==>
-            (#[trigger] log[i] matches ChildObservation::Receive(a) && a.request == call && a.raw == -(EINTR as i64))
+            (#[trigger] log[i] matches ChildObservation::Receive(a) && a.request == call && answer(a) && a.raw == -(EINTR as i64))
     }
 
     pub(super) closed spec fn returned(prior: Seq<ChildObservation>, log: Seq<ChildObservation>, call: Request, target: Target) -> bool {
         &&& wake::prefix(prior,log)
         &&& prior.len() < log.len()
         &&& log.last() matches ChildObservation::Receive(attempt)
-        &&& attempt.request == call
+        &&& attempt.request == call && answer(attempt)
         &&& if target is Gnu { log.len() == prior.len() + 1 } else {
             attempts(prior,log,call,log.len() - 1) && attempt.raw != -(EINTR as i64)
         }
     }
 
+    pub(super) open spec fn trailing_errno(log: Seq<ChildObservation>) -> bool {
+        let calls = signal_calls(log);
+        let raw = calls.last()->Receive_0.raw;
+        log =~= if raw < 0 { calls.push(ChildObservation::ReadErrno((-raw) as i32)) } else { calls }
+    }
+
+    // A musl EINTR is internal. GNU returns it to the wrapper, which reads errno
+    // exactly once on any failed libc return. No earlier errno is read.
+    pub(super) open spec fn receive_events(prior: Seq<ChildObservation>, log: Seq<ChildObservation>,
+        call: Request, target: Target) -> bool {
+        let calls = signal_calls(log);
+        &&& call == request(crate::native_task::HOST,call.mask) && call.mask.members() == watched()
+        &&& wake::prefix(prior,log) && prior.len() < calls.len() && calls.last() is Receive
+        &&& trailing_errno(log)
+        &&& forall|i:int| prior.len() <= i < calls.len() ==>
+            (#[trigger] log[i] matches ChildObservation::Receive(a) && a.request == call && answer(a)
+                && (i+1 < calls.len() <==> target is Musl && a.raw == -4))
+    }
+
+    pub(super) proof fn last_error(log: Seq<ChildObservation>,e:i32)
+        requires trailing_errno(log), signal_calls(log).last() is Receive,
+            log.last()==ChildObservation::ReadErrno(e), notice(signal_calls(log).last()->Receive_0) is Err,
+        ensures notice(signal_calls(log).last()->Receive_0)==Err(e),
+    {}
+
+    pub(super) proof fn receive_history(prior: Seq<ChildObservation>, log: Seq<ChildObservation>,
+        call: Request, target: Target)
+        requires call == request(crate::native_task::HOST,call.mask), call.mask.members() == watched(),
+            returned(prior,signal_calls(log),call,target), trailing_errno(log),
+        ensures receive_events(prior,log,call,target),
+    {
+        let calls = signal_calls(log);
+        assert(wake::prefix(calls,log));
+        wake::prefix_transitive(prior,calls,log);
+    }
+
     // Only the final successful signal wait can contribute a delivery.
     pub(super) proof fn arrivals(prior:Seq<ChildObservation>, log:Seq<ChildObservation>, call:Request,
         target:Target, result:Receipt)
-        requires call==request(crate::native_task::HOST,call.mask), call.mask.members()==watched(), ({
-            let calls=signal_calls(log);
-            let observed=calls.last()->Receive_0;
-            &&& returned(prior,calls,call,target)
-            &&& log == if observed.raw<0 { calls.push(ChildObservation::ReadErrno((-observed.raw) as i32)) } else { calls }
-            &&& result==notice(observed)
-            &&& (result matches Ok(Notice::Signal(d)) ==> 0<observed.raw<=64 && observed.raw==d.signal
-                && observed.code is Some && watched().contains(d.signal))
-        }),
-        ensures crate::routing::arrival(prior,log,match result { Ok(Notice::Signal(d))=>Some(d), _=>None }),
+        requires call==request(crate::native_task::HOST,call.mask), call.mask.members()==watched(),
+            returned(prior,signal_calls(log),call,target), trailing_errno(log),
+            result==notice(signal_calls(log).last()->Receive_0),
+        ensures receive_events(prior,log,call,target),
+            crate::routing::arrival(prior,log,target,match result { Ok(Notice::Signal(d))=>Some(d), _=>None }),
     {
-        let calls=signal_calls(log);
-        let observed=calls.last()->Receive_0;
-        assert forall|i:int| prior.len()<=i<log.len() implies {
-            let event=#[trigger] log[i];
-            &&& !(event is Wait || event is Kill)
-            &&& crate::routing::message(event)==(i+1==log.len() && (result matches Ok(Notice::Signal(_))))
-        } by {
-            if i+1<calls.len() { assert(log[i]==calls[i]); }
-            else if i+1==calls.len() { assert(log[i]==calls.last()); }
-        }
+        receive_history(prior,log,call,target);
+        assert(log[prior.len() as int]->Receive_0.request==call);
     }
 
     spec fn signal_number(raw: i64) -> i32 { if raw < 0 { -1i32 } else { raw as i32 } }
@@ -274,20 +305,9 @@ verus! {
                 assert(wake::prefix(prior,log));
                 wake::prefix_transitive(initial,prior,log);
                 sample_after(boot,before,io.schedule(),observed);
-                assert(attempts(initial,log,call,log.len() - 1)) by {
-                    assert forall|i: int| initial.len() <= i < log.len() - 1 implies
-                        (#[trigger] log[i] matches ChildObservation::Receive(a)
-                            && a.request == call && a.raw == -(EINTR as i64)) by { assert(log[i] == prior[i]); }
-                }
                 if raw == -(EINTR as i64) {
                     wake::offered_later(before,io.schedule());
-                    assert(attempts(initial,log,call,log.len() as int)) by {
-                        assert forall|i: int| initial.len() <= i < log.len() implies
-                            (#[trigger] log[i] matches ChildObservation::Receive(a)
-                                && a.request == call && a.raw == -(EINTR as i64)) by {
-                            if i == log.len() - 1 { assert(log[i] == log.last()); }
-                        }
-                    }
+                    assert(attempts(initial,log,call,log.len() as int));
                 } else {
                     assert(returned(initial,log,call,target));
                 }
@@ -435,9 +455,7 @@ fn check_errno<I: Receiver>(io: &mut I, result: i32) -> Result<(), i32> {
             let observed = received.last()->Receive_0;
             &&& received.len() > 0 && received.last() is Receive
             &&& returned(old(io).chronology(),received,request(old(io).target().abi(),*watched_set),old(io).target())
-            &&& final(io).chronology() == if observed.raw < 0 {
-                received.push(ChildObservation::ReadErrno((-observed.raw) as i32))
-            } else { received }
+            &&& trailing_errno(final(io).chronology())
             &&& r == notice(observed)
             &&& (r matches Ok(Notice::Signal(_)) ==> observed.raw > 0)
         }),

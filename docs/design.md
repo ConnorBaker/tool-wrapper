@@ -589,6 +589,14 @@ fails, the earlier measurement still belongs to that operation. No failure
 spends bytes from this read. A successful read spends its bytes even if a
 later decoding or editing step fails.
 
+Conversion to `io::Error` preserves the original I/O value for a failed
+read. A structural read rejection carries its measurements in a
+`ReadError` payload. A response diagnostic carries the outer response
+error, including the location and cause. These two direct downcasts
+are mutually exclusive. Both boxed values use the domain error's kind
+and have no outer OS number. An OS cause inside them retains its code.
+[Returning conversions](../proof/response_diagnostic.rs)
+
 A standalone caller supplies the path. A response traversal also reports
 the spelling it resolved for that occurrence. A staged rewrite has three
 possible failure sites. The read must succeed to call the editor. Only
@@ -912,20 +920,33 @@ Each successful spawn introduces one direct child. Supervision and any
 cleanup share that child's identity until the last wait that can release
 it. A group send addresses the membership at the time of the send.
 The session owns the child handle from spawn through its final observation.
-Polling and forwarding operate on that owner. A terminal poll closes both
-operations. A failed supervision opens cleanup only for the same child,
-and a final cleanup wait closes access even when its result is uncertain.
+Polling and forwarding operate on that owner. Across primary supervision
+and recovery together, the history contains a consuming observation
+exactly when the report contains a terminal word. It is unique and
+carries that word. A returned wait for any other handle is inadmissible.
+A [producer](../proof/public_producer.rs) invokes its callback exactly
+when this invocation reaps zero during ordinary supervision and restores
+the caller's signal state successfully. A zero reaped during cleanup
+leaves the supervision error in force. On primary failure the unused
+callback is dropped without propagating a cleanup status. A nonzero
+primary status reaches propagation even if restoration fails.
+[Return law](../proof/primary.rs)
+
+A terminal poll ends polling and forwarding. Failed supervision opens
+cleanup only for the same child. A final cleanup wait closes access even
+when its result is uncertain.
 While that authority is open, the Linux reservation premise binds the
 handle's PID to the original child. The group decision selects either that
 PID or the group with that number. Group sends act on membership at send time.
 A shared-group continue must also see a nonterminal poll after receipt.
 The receiver requests precisely the blocked set used for supervision.
-An interrupted receipt consumes no modeled child notification and admits
-another iteration. Other receipt errors preserve their errno. A received
+An interrupted receipt consumes no modeled child notification. The linked
+libc determines whether the receiver retries internally or the wrapper
+starts another iteration. Other receipt errors preserve their errno. A received
 `SIGCHLD` consumes a notification without identifying which child changed.
 A received cancellation signal retains its number and the distinction
-given by Linux's `si_code`. Only the known tty-group cases use that
-distinction to avoid duplicate forwarding to the shared group.
+given by Linux's `si_code`. This distinction affects terminal broadcasts
+and the shared-job continue decision.
 An error during supervision retains its original cause. Given that cause,
 the latest cleanup observation determines both what can happen next and
 what the caller learns. A successful command or a primary `ECHILD` issues

@@ -542,6 +542,8 @@ verus! {
         requires stop_history(prior,log,signal,phase),
         ensures forall|i:int| prior.len() <= i < log.len() ==>
             !(#[trigger] log[i] is Wait || log[i] is Receive || log[i] is Kill),
+            forall|i:int| prior.len() <= i < log.len() ==> (#[trigger] log[i] matches Observation::ReadErrno(e)
+                ==> prior.len()<i && 0<e<=4095 && (log[i-1] matches Observation::StopSyscall(c) && c.raw == -e)),
     {}
 }
 

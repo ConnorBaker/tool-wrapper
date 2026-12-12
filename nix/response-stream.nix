@@ -2,6 +2,7 @@
 runCommand "rust-response-stream" { } ''
   cd ${rustPlatform.rustLibSrc}
   sha256sum --check --strict <<'EOF'
+  de370be8a44d929d51a2634797a529f336376c461a4fa826051e8ce6093ff940  alloc/src/boxed/convert.rs
   41822cb262712d9657e6d600b1eda8b6203fabf051e9a468440c34312a6f6ccc  alloc/src/io/error.rs
   84931b2d0951b296805b6eb26c7c8d414796aacff32018fae8062c4c85dbfef2  alloc/src/io/read.rs
   f5a6965c6de65d94de0aed8848d3e02e5d6f05d8b1245f31d1c8c19ec24a82c0  alloc/src/io/util.rs
@@ -30,14 +31,41 @@ runCommand "rust-response-stream" { } ''
     echo '})'
   } > "$out/simple_bits.rs"
 
-  # Select the Simple arms of raw_os_error, get_ref and kind. The
-  # exhaustive from_prim macro matches each variant's discriminant.
-  sed -n '1074p' core/src/io/error.rs | grep -Fq 'v == ($Enum::$Variant as _) => Some($Enum::$Variant)'
+  # Project successful Box and CustomOwner transfers to the fields they
+  # preserve. Type identity and validity of live pointers remain external.
+  sed -n '557p' alloc/src/boxed/convert.rs | grep -Fq 'Box::new(err)'
+  sed -n '49p' alloc/src/io/error.rs | grep -Fq 'Self::from_custom_owner(custom)'
   {
-    echo '('
-    sed -n '324p;362p;477p' core/src/io/error.rs | sed -n 's/^ *ErrorData::Simple(.*) => //p'
-    echo ')'
-  } > "$out/simple.rs"
+    echo '{'
+    sed -n '46s/custom_owner_from_box(\(.*\), \(.*\)\.into())/(\1, \2)/p' alloc/src/io/error.rs
+    sed -n '232s/Error { repr: Repr::\(.*\) }/E::\1/p' core/src/io/error.rs
+    echo '}'
+  } > "$out/new_custom.rs"
+
+  # Wrapping byte offsets act modulo 2^64. Use Custom's declared alignment.
+  {
+    echo 'verus_proof_expr!({'
+    sed -n '584s/.*align(\([0-9]*\)).*/let align = \1u64;/p' core/src/io/error.rs
+    sed -n -e '112,116p' -e '148s/p\.wrapping_add(\(.*\))\.cast::<()>()/(p + \1) as u64/p' \
+      -e '251s/ptr.as_ptr().addr()/tagged/p;252s/match \(.*\) {/let tag = \1;/p' \
+      -e '279s/ptr.as_ptr().wrapping_byte_sub(\(.*\)).cast::<Custom>()/(tagged - \1) as u64/p' \
+      core/src/io/error/repr_bitpacked.rs | sed 's/const /let /;s/usize/u64/g'
+    echo 'p % align == 0 ==> tagged!=0 && tag!=TAG_OS && tag!=TAG_SIMPLE && tag!=TAG_SIMPLE_MESSAGE && tag==TAG_CUSTOM && custom==p'
+    echo '})'
+  } > "$out/custom_bits.rs"
+
+  # Select raw_os_error, get_ref and kind. The exhaustive from_prim macro
+  # matches each Simple variant's discriminant.
+  sed -n '1074p' core/src/io/error.rs | grep -Fq 'v == ($Enum::$Variant as _) => Some($Enum::$Variant)'
+  for arm in Simple Custom; do
+    {
+      echo '('
+      sed -n '323,324p;362p;364p;476,477p' core/src/io/error.rs | \
+        sed -n "s/^ *ErrorData::$arm(.*) => //p" | \
+        sed 's/c\.error_ref()/custom.1/;s/c\.kind/custom.0/'
+      echo ')'
+    } > "$out/$(echo "$arm" | tr A-Z a-z).rs"
+  done
 
   read=alloc/src/io/read.rs
   util=alloc/src/io/util.rs

@@ -205,7 +205,7 @@ verus! {
 
     // A blocking reap may retry an interruption or pass over a status
     // other than an exit. It may never skip its first terminal word or error.
-    spec fn continues(a: Attempt) -> bool {
+    pub(super) open spec fn continues(a: Attempt) -> bool {
         a.raw == -(EINTR as i64) || a.raw == a.owner.1 &&
             (a.status matches Some(word) && (child::decoded(word) matches Some(state) && !(state is Exited)))
     }
@@ -218,21 +218,34 @@ verus! {
     pub(super) closed spec fn reaping(prior: Seq<Observation>, log: Seq<Observation>, owner: (int,i32)) -> bool {
         &&& wake::prefix(prior,log) && prior.len() < log.len()
         &&& retiring(prior,log,owner,log.len()-1)
-        &&& log.last() matches Observation::Wait(a) && a.owner == owner && a.flags == 0 && !continues(a)
+        &&& log.last() matches Observation::Wait(a) && a.owner == owner && a.flags == 0 && valid_poll(a) && !continues(a)
     }
+
+    pub(super) proof fn poll_abi()
+        ensures FLAGS==11, EINTR==4,
+    { assert(FLAGS==11) by(compute); }
 
     pub(super) proof fn reap_events(prior:Seq<Observation>,log:Seq<Observation>,owner:(int,i32))
         requires reaping(prior,log,owner),
-        ensures forall|i:int| prior.len()<=i<log.len() ==> #[trigger] log[i] is Wait,
+        ensures wake::prefix(prior,log), prior.len()<log.len(),
+            forall|i:int| prior.len()<=i<log.len() ==> (#[trigger] log[i] matches Observation::Wait(w)
+                && w.owner==owner && w.flags==0 && (owner.1>0 ==> valid_poll(w))
+                && (continues(w) == (i+1<log.len()))),
     {}
 
     pub(super) proof fn poll_events(prior:Seq<Observation>,log:Seq<Observation>,owner:(int,i32))
         requires complete(prior,log,owner,FLAGS),
         ensures wake::prefix(prior,log), prior.len()<log.len(),
             log.last()->Wait_0.raw>0 ==> log.last()->Wait_0.status is Some,
+            log.last()->Wait_0.raw != -4,
             forall|i:int| prior.len()<=i<log.len() ==> (#[trigger] log[i] matches Observation::Wait(w)
-                && w.owner==owner && w.flags==FLAGS && (i+1<log.len() ==> w.raw<0)),
+                && w.owner==owner && w.flags==FLAGS && valid_poll(w) && (i+1<log.len() ==> w.raw == -4)),
     {}
+
+    pub(super) open spec fn valid_poll(w:Attempt)->bool {
+        &&& -4095<=w.raw
+        &&& w.raw>0 ==> w.raw==w.owner.1 && (w.status matches Some(word) && child::decoded(word) is Some)
+    }
 
     pub(super) closed spec fn complete(prior: Seq<Observation>, log: Seq<Observation>, owner: (int,i32), flags: u32) -> bool {
         &&& log.len() > prior.len()
@@ -240,8 +253,7 @@ verus! {
         &&& interrupted(log, prior.len() as int, log.len() - 1)
         &&& forall|i: int| prior.len() <= i < log.len()
             ==> (#[trigger] log[i] matches Observation::Wait(a) && a.owner == owner && a.flags == flags)
-        &&& last_wait(log).raw != -(EINTR as i64)
-        &&& last_wait(log).raw > 0 ==> last_wait(log).raw == owner.1 && last_wait(log).status is Some
+        &&& last_wait(log).raw != -(EINTR as i64) && valid_poll(last_wait(log))
     }
 }
 
@@ -339,7 +351,7 @@ pub(super) fn native_wait<I: Kernel>(io: &mut I, child_id: u32) -> Reply<Error> 
     ensures final(io).owner() == old(io).owner(), wake::same_configuration(old(io),final(io)),
         final(io).chronology() == old(io).chronology().push(Observation::Wait(last_wait(final(io).chronology()))),
         last_wait(final(io).chronology()).owner == old(io).owner(),
-        last_wait(final(io).chronology()).flags == 1,
+        last_wait(final(io).chronology()).flags == 1, valid_poll(last_wait(final(io).chronology())),
         forall|slot:Slot| #[trigger] current(final(io).chronology(),old(io).chronology().len()-1,slot),
         r matches Err(error) ==> failed_at(final(io).chronology(),final(io).schedule(),error),
         r matches Ok(Some(status)) ==> reaped_at(final(io).chronology(),final(io).schedule(),status)

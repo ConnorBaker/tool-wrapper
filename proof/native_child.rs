@@ -7,6 +7,7 @@ use crate::native_forward::{self as forward, kill_process};
 use crate::native_pipes;
 use crate::native_stdio_guard::LaunchError;
 use crate::native_stop::{self as stop, catchable_stop, run_stop};
+use crate::native_task::Current;
 use crate::native_wait::{self as wait, Error};
 use crate::reap::{self, ChildCleanup, Completed};
 use crate::signals::{SignalState, UnrestoredStop};
@@ -131,7 +132,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         Observations {
             admission: Admission {
                 handle: self.child.identity(), first: self.first@, pid: self.child.pid(),
-                group: self.group@, peers: self.child.peers(),
+                group: self.group@, target: self.native->Some_0.target(), peers: self.child.peers(),
                 sigchld: self.native->Some_0.disposition(17),
             },
             phase: self.phase@, pending: self.pending@, job: self.job@, suspended: self.suspended@,
@@ -202,7 +203,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         let ghost start = self.state();
         let ghost prior = self.chronology();
         let native = self.native.as_mut().unwrap();
-        let ghost target = crate::native_task::Current::target(native);
+        let ghost target = native.target();
         let receipt = adapter!("receive");
         proof { delivery::arrivals(prior,native.chronology(),delivery::request(target.abi(),self.child.watched),target,receipt); }
         let result = os_result(receipt);
@@ -307,7 +308,7 @@ pub(super) fn admit<K: Kernel>(child: native_pipes::LinuxChild<Mask>, native: K,
         child.watched.members() == delivery::watched(), child.unrestored_stop is None,
     ensures r.consistent(), supervision::ready(r.state(),r.chronology()), r.handle() == child.process(),
         r.state().admission == (Admission { handle: child.identity(), first: native.chronology().len(),
-            pid: child.pid(), group, peers: child.peers(), sigchld: native.disposition(17) }),
+            pid: child.pid(), group, target: native.target(), peers: child.peers(), sigchld: native.disposition(17) }),
         r.watched() == child.watched, r.schedule() == native.schedule(), r.calling_mask() == native.blocked().members(),
         r.chronology() == native.chronology(),
         forall|signal:i32| !(#[trigger] supervision::witnessed_suspension(r.chronology(),r.state().admission,signal)),
@@ -362,7 +363,7 @@ pub(super) fn account_spawned<K: Kernel>(
         wake::prefix(native.chronology(),r.0.chronology()), native.chronology().len() < r.0.chronology().len(),
         r.0.state().admission ==
             (Admission { handle: child.identity(), first: native.chronology().len(),
-            pid: child.pid(), group, peers: child.peers(), sigchld: native.disposition(17) }),
+            pid: child.pid(), group, target: native.target(), peers: child.peers(), sigchld: native.disposition(17) }),
         r.1 matches Ok(status) ==> status == native.schedule().terminal && child.pipes() == (false,false),
         r.1 matches Err((_,ChildCleanup::Reaped(status))) ==> status == native.schedule().terminal,
 {

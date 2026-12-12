@@ -7,6 +7,7 @@ use crate::native_delivery as receive;
 use crate::native_forward as send;
 use crate::native_signals::{Call, Linux, LinuxSignalIo};
 use crate::native_wait as wait;
+use crate::primary;
 use crate::reap::{self, ChildCleanup};
 use crate::signals::{self, SignalIo, UnrestoredStop};
 use crate::supervision::{self as child_io, Admission, Delivery, Slot, Target};
@@ -31,7 +32,8 @@ pub(super) open spec fn seen(event:Observation,d:Delivery<i32>)->bool {
         && d.from_kernel==(r.code==Some(128i32)) && d.kind==crate::native_delivery::kind(d.signal))
 }
 
-pub(super) open spec fn arrival(prior:Log, log:Log, delivery:Option<Delivery<i32>>) -> bool {
+pub(super) open spec fn arrival(prior:Log, log:Log, target:crate::native_fcntl::Target, delivery:Option<Delivery<i32>>) -> bool {
+    &&& receive::receive_events(prior,log,log[prior.len() as int]->Receive_0.request,target)
     &&& forall|i:int| prior.len()<=i<log.len() ==> {
         let event=#[trigger] log[i];
         &&& !(event is Wait || event is Kill)
@@ -143,7 +145,8 @@ proof fn earlier(a:Admission,prior:Log,log:Log,i:int,s:i32)
 }
 
 pub(super) proof fn unchanged(a:Admission,prior:Log,log:Log)
-    requires wake::prefix(prior,log), forall|i:int| prior.len()<=i<log.len() ==> !(#[trigger] log[i] is Wait),
+    requires wake::prefix(prior,log),
+        forall|i:int| prior.len()<=i<log.len() ==> !(#[trigger] log[i] is Wait),
     ensures !resting(a,prior) ==> !resting(a,log),
 {
     if resting(a,log) {
@@ -156,13 +159,14 @@ pub(super) proof fn unchanged(a:Admission,prior:Log,log:Log)
 // Interruptions cannot add or supersede a stopped wait. A continued
 // status invalidates every earlier stopped observation of this child.
 pub(super) proof fn polled<E:WaitError>(a:Admission,prior:Log,log:Log,result:Result<Child,E>)
-    requires a.pid>0, wait::complete(prior,log,(a.handle,a.pid),wait::FLAGS),
+    requires a.pid>0, primary::live(a,prior), wait::complete(prior,log,(a.handle,a.pid),wait::FLAGS),
         child_io::observed_wait(a,log,wait::FLAGS,result),
-    ensures routed(a,prior) ==> routed(a,log),
+    ensures primary::sequence(a,log), routed(a,prior) ==> routed(a,log),
         child_io::owned_poll(log,log.len()-1,a) ==> (result matches Ok(c) && !(c is Exited)),
         result==Ok(Child::Continued) || (result==Ok(Child::Unchanged) && !resting(a,prior)) ==> !resting(a,log),
 {
     wait::poll_events(prior,log,(a.handle,a.pid));
+    primary::polled(a,prior,log);
     if routed(a,prior) { silent(a,prior,log); }
     assert(log[log.len()-1]==log.last());
     if resting(a,log) && (result==Ok(Child::Continued) || result==Ok(Child::Unchanged)) {
@@ -179,12 +183,13 @@ pub(super) proof fn polled<E:WaitError>(a:Admission,prior:Log,log:Log,result:Res
 
 pub(super) proof fn suspension<E:WaitError>(a:Admission,prior:Log,log:Log,signal:i32,
     result:Result<(),E>, stop:Option<crate::signals::UnrestoredStop<E>>)
-    requires routed(a,prior), child_io::observed_suspend(a,prior,log,signal,result,stop),
-    ensures routed(a,log),
+    requires routed(a,prior), primary::live(a,prior), child_io::observed_suspend(a,prior,log,signal,result,stop),
+    ensures routed(a,log), primary::live(a,log),
 {
     let phase=choose|phase:crate::signals::StopPhase<crate::native_stop::Action,i32>|
         crate::signals::stop_history(prior,log,signal,phase);
     crate::signals::stop_events(prior,log,signal,phase);
+    primary::between(a,prior,log);
     silent(a,prior,log);
 }
 
@@ -255,11 +260,7 @@ pub(super) proof fn sent<E:WaitError>(a:Admission,r:reap::Completed<E>,log:Log,e
         (exists|i:int| #[trigger] paired(a,log,i,j)) || (r matches Err((error,_)) && cleanup_send(a,log,j,error)),
 {
     if let Err((error,cleanup))=r {
-        reveal(child_io::failure);
-        let cut=choose|cut:Log| #[trigger] reap::cleanup(a,cut,log,error,cleanup)
-            && if a.pipes()!=(false,false) { cut.len()==a.first }
-                else { child_io::primary(a,cut,error,stop) && routed(a,cut) };
-        reveal(routed);
+        let cut=primary::before_cleanup(a,log,error,cleanup,stop);
         if j<cut.len() { forwarded(a,cut,log,j); }
         else { recovery(a,cut,log,j,error,cleanup); }
     } else { forwarded(a,log,log,j); }
@@ -268,7 +269,7 @@ pub(super) proof fn sent<E:WaitError>(a:Admission,r:reap::Completed<E>,log:Log,e
 // Setup and restoration add only signal mask and action calls. This
 // includes musl's optional extra unmask before installing a handler.
 spec fn guard(prior:Log,log:Log,j:int) -> bool {
-    wake::prefix(prior,log) && (prior.len()<=j<log.len() ==> !(log[j] is Kill))
+    wake::prefix(prior,log) && (prior.len()<=j<log.len() ==> log[j] is Mask || log[j] is Action)
 }
 
 proof fn two<S:Linux>(a:Call,b:Call,prior:Log,log:Log,j:int)
@@ -281,25 +282,29 @@ proof fn two<S:Linux>(a:Call,b:Call,prior:Log,log:Log,j:int)
     if j<mid.len() && 0<=j { assert(log[j]==mid[j]); }
 }
 
-proof fn supervised<S:Linux>(prior:&LinuxSignalIo<S>,after:&LinuxSignalIo<S>,
+pub(super) proof fn supervised<S:Linux>(prior:&LinuxSignalIo<S>,after:&LinuxSignalIo<S>,
     stage:Stage<signals::Mask,wait::Error>,j:int)
     requires launch::signal_history(prior,after,stage),
-        prior.chronology().len()<=j<after.chronology().len(), after.chronology()[j] is Kill,
-    ensures stage matches Stage::Spawned(a,_,Some(done)) && prior.chronology().len()<=a.first<=j<done.chronology.len()
-        && wake::prefix(done.chronology,after.chronology()),
+    ensures
+        stage matches Stage::Spawned(a,_,Some(done)) ==>
+            prior.chronology().len()<=a.first<done.chronology.len() && wake::prefix(done.chronology,after.chronology()),
+        prior.chronology().len()<=j<after.chronology().len()
+            && !(after.chronology()[j] is Mask || after.chronology()[j] is Action) ==>
+            (stage matches Stage::Spawned(a,_,Some(done)) && a.first<=j<done.chronology.len()),
 {
     reveal(launch::signal_history);
     let calls=after.observations();
     let i=prior.observations().len() as int;
     let start=prior.chronology();
     let log=after.chronology();
+    let inside=start.len()<=j<log.len() && !(log[j] is Mask || log[j] is Action);
     if stage is Initial {
         if calls.len()==i+2 { two::<S>(calls[i],calls[i+1],start,log,j); }
         if calls.len()==i+3 {
             let mid=choose|mid:Log| #[trigger] signals::pair::<LinuxSignalIo<S>>(calls[i],calls[i+1],start,mid)
                 && LinuxSignalIo::<S>::recorded(calls[i+2],mid,log);
             two::<S>(calls[i],calls[i+1],start,mid,j);
-            assert(j<mid.len() && log[j]==mid[j]);
+            if inside { assert(j<mid.len() && log[j]==mid[j]); }
         }
     } else {
         let ready=choose|ready:Log| {
@@ -312,8 +317,10 @@ proof fn supervised<S:Linux>(prior:&LinuxSignalIo<S>,after:&LinuxSignalIo<S>,
         let end=match stage {Stage::Spawned(_,_,Some(done))=>done.chronology,_=>ready};
         two::<S>(calls[i],calls[i+1],start,ready,j);
         two::<S>(calls[i+2],calls[i+3],end,log,j);
-        assert(log[j]==end[j]);
-        if j<ready.len() { assert(end[j]==ready[j]); }
+        if inside {
+            assert(log[j]==end[j]);
+            if j<ready.len() { assert(end[j]==ready[j]); }
+        }
     }
 }
 

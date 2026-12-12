@@ -159,6 +159,56 @@ verus! {
             ==> crate::reaped_status(release.stage,report,status)
     }
 
+    // Cleanup can reap a zero too. Only an ordinary consuming wait in
+    // this invocation can authorize completion.
+    #[cfg(pinned_response)]
+    pub(crate) open spec fn primary_zero(start:nat,log:Seq<crate::wake::Observation>,i:int) -> bool {
+        &&& start<=i<log.len()
+        &&& crate::primary::terminal(log[i],WaitStatus(0))
+        &&& log[i]->Wait_0.flags==11
+    }
+
+    #[cfg(pinned_response)]
+    pub(crate) proof fn settled_report<K:StderrActor<Child=S>+CallbackEffects<C>,S:native_child::Kernel+Boundary,C,const MUSL:bool>(
+        before:&K, prior:&Signals<S,MUSL>, command:NativeCommand, scratch:Scratch, name:&[u8], callback:C,
+        signals:&Signals<S,MUSL>, exit:ExitReceipt<S>, r:NativeRun<K,Signals<S,MUSL>,C>,
+    )
+        requires settled(before,prior,command,scratch,name,callback,signals,exit,r),
+        ensures ({
+            let (report,release,resources)=r.2@;
+            let log=release.restored.chronology();
+            let start=prior.chronology().len();
+            &&& release.session(before,&command,selected_lease(scratch) is Some,prior,report)
+            &&& (resources.state is Completed) == (report.restoration.first() is Ok
+                && exists|i:int| #[trigger] primary_zero(start,log,i))
+            &&& resources.state matches completion::CompletionState::Completed(c,reply)
+                ==> c==callback && r.0==match reply { Ok(()) => Ok(Some(0)), Err(e) => Err(e) }
+            &&& report.outcome matches launch::CommandResult::SupervisionFailed{error,..}
+                ==> r.0==Err(error) && resources.state==completion::CompletionState::ReleasedOnError(callback)
+                    && *signals==release.restored && exit is None
+            &&& report.outcome matches launch::CommandResult::Exited(status) ==> status.0!=0 ==> {
+                &&& resources.state==completion::CompletionState::Discarded(callback)
+                &&& r.0 matches Ok(code) && native_exit_signal::propagated(status,&release.restored,signals,exit,code)
+            }
+        }),
+    {
+        let (report,release,resources)=r.2@;
+        let log=release.restored.chronology();
+        let start=prior.chronology().len();
+        let leased=selected_lease(scratch) is Some;
+        assert(completion::returning_code(WaitStatus(0))==0) by(compute);
+        if report.outcome==launch::CommandResult::Exited(WaitStatus(0)) {
+            crate::primary::caller(before,&command,leased,prior,&release,report,0,WaitStatus(0));
+            if let Stage::Spawned(_,_,Some(done))=release.stage {
+                assert(primary_zero(start,log,done.chronology.len()-1));
+            }
+        } else {
+            assert forall|i:int| !#[trigger] primary_zero(start,log,i) by {
+                crate::primary::caller(before,&command,leased,prior,&release,report,i,WaitStatus(0));
+            }
+        }
+    }
+
     #[cfg(pinned_response)]
     fn finish_retired<K,S,C,const MUSL:bool>(
         actor:K, original:Ghost<(K,NativeCommand,Signals<S,MUSL>)>, release:Ghost<ParentRelease<Signals<S,MUSL>,K>>,

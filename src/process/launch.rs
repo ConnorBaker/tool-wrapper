@@ -411,6 +411,7 @@ proof_trait! {
                 r matches Ok(child) ==> child.state().admission.pid > 0
                     && child.state().admission.group == old(self).state().stage->Armed_0
                     && child.state().admission.sigchld == old(signals).child_observation().1
+                    && child.state().admission.target == crate::native_task::Current::target(&final(self).actor())
                     && final(self).invoked() == Some(old(command).invocation())
                     && final(self).holds(child.state().admission)
                     && final(self).forked_mask() == Some(old(signals).child_observation().0.members())
@@ -656,6 +657,7 @@ verus! {
         &&& stage is Spawned ==> !original.rejects_input()
         &&& stage matches Stage::Spawned(admission,_,_) ==>
             after.invoked() == Some((original.invocation().0,Some(admission.group.configured())))
+                && admission.target == crate::native_task::Current::target(&after.actor())
         &&& lease_report(before,after,original,command,lease,report)
         &&& crate::native_commit::retains(&before.actor(),&after.actor())
         &&& signal_reported(stage,signals,report,watched)

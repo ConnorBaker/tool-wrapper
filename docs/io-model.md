@@ -131,6 +131,16 @@ constructs a simple error. The [bit-vector check](../proof/response_take.rs)
 establishes the simple tag and recovers every bit of the discriminant
 on the 64-bit branch. Rust supplies residual dispatch, pointer address
 preservation and the enum discriminant correspondence.
+
+A [custom conversion](../proof/response_diagnostic.rs) passes the
+original kind and one typed error to the pinned boxed constructor.
+The [source projection](../nix/response-stream.nix) selects the raw
+code, `get_ref` and kind branches. On either supported 64-bit layout,
+tagging a four-byte-aligned allocation selects the custom branch and
+decoding restores the address. Successful allocation, the live object's
+fields, pointer validity and provenance through ownership transfer,
+dynamic type identity and source projection are external. An inner
+read error and a direct `ReadError` downcast are distinct observations.
 Infallible growth may abort. Earlier successful includes retain their debit.
 
 Response admission and collection return if each underlying syscall and
@@ -2045,6 +2055,26 @@ A rejected launch goes directly to restoration in this signal history.
 Each raw mask or disposition reply supplies the errno on failure and the
 requested saved value on success. A musl private unmask can precede the
 disposition call. The disposition result comes from that call.
+
+The [caller law](../proof/primary.rs) ranges over every position after
+this command starts. Setup and restoration contribute only mask and
+action effects. Without an implicit pipe rejection, supervision starts
+with a poll. Each ordinary wait interrupted by `EINTR` retries immediately
+on the same child with the same flags. A blocking cleanup wait does
+likewise. Every error from the one-shot probe becomes `ProbeFailed`,
+including `EINTR`. A different errno from an ordinary poll becomes
+the primary cause. At the final wait it becomes `WaitFailed`.
+No primary poll can skip a terminal
+reply or continue past a non-interruption error.
+
+Each [signal receipt](../proof/native_delivery.rs) uses the same libc
+as the admitted child’s parent. Musl repeats the exact raw request
+after `EINTR`. GNU returns that interruption and the wrapper reads
+errno. Every other failed receipt contributes the corresponding errno
+read and ends primary supervision with that cause. Each errno read
+in this history follows a failed receive or a failed job-control syscall.
+Linux supplies the raw result and initializes the status for a positive
+wait result and siginfo for a positive receipt.
 
 The [routing law](../proof/routing.rs) matches ordinary sends to
 the successful `rt_sigtimedwait` that selected the signal. It checks

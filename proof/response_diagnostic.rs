@@ -27,23 +27,84 @@ pub(crate) open spec fn simple_round_trip(kind:u32)->bool {
     include!(concat!(env!("RUST_RESPONSE_STREAM"),"/simple_bits.rs"))
 }
 
-pub(crate) trait IoDiagnostic: Sized {
+// Data records exactly the inputs to the two projected ErrorData arms.
+// Other leaves the code and category opaque for unrelated errors. We
+// observe only two direct downcasts of get_ref(), never the nested source.
+pub(crate) enum Payload<E> { Response(Diagnostic<E>), Read(ReadError<E>) }
+pub(crate) enum Data<E,K> {
+    Simple(Category<K>), Custom((Category<K>,Payload<E>)), Other(Option<i32>,Category<K>),
+}
+pub(crate) open spec fn observations<E,K>(data:Data<E,K>)->(Option<i32>,Option<Payload<E>>,Category<K>) {
+    match data {
+        Data::Other(code,k) => (code,None,k),
+        Data::Simple(kind) => include!(concat!(env!("RUST_RESPONSE_STREAM"),"/simple.rs")),
+        Data::Custom(custom) => include!(concat!(env!("RUST_RESPONSE_STREAM"),"/custom.rs")),
+    }
+}
+
+pub(crate) open spec fn custom_round_trip(p:u64)->bool {
+    include!(concat!(env!("RUST_RESPONSE_STREAM"),"/custom_bits.rs"))
+}
+
+// On return, Box and NonNull preserve the live object, provenance and
+// dynamic type. The data arm is available only after the packed address
+// and tag have been checked for every permitted allocation.
+pub(crate) trait NativeError: Sized {
     type Rest;
+    spec fn data(&self)->Data<Self,Self::Rest>;
+    spec fn discriminant(kind:Category<Self::Rest>) -> u32;
+    spec fn simple(kind:Category<Self::Rest>) -> Self;
+    fn pack_simple(kind:Category<Self::Rest>) -> (e:Self)
+        requires simple_round_trip(Self::discriminant(kind)),
+        ensures e==Self::simple(kind), e.data()==Data::Simple(kind);
+
+    fn new_custom(custom:(Category<Self::Rest>,Payload<Self>)) -> (e:Self)
+        requires forall|p:u64| #[trigger] custom_round_trip(p),
+        ensures e.data()==Data::Custom(custom);
+
+    fn read_code(&self) -> (code:Option<i32>) ensures code==observations(self.data()).0;
+    fn read_kind(&self) -> (k:Category<Self::Rest>) ensures k==observations(self.data()).2;
+}
+
+pub(crate) trait IoDiagnostic: NativeError {
+    fn raw_os_error(&self) -> (code:Option<i32>) ensures code==self.raw_errno();
+    fn kind(&self) -> (k:Category<Self::Rest>) ensures k==self.category();
     spec fn raw_errno(&self) -> Option<i32>;
     spec fn category(&self) -> Category<Self::Rest>;
     spec fn payload(&self) -> Option<Diagnostic<Self>>;
-
-    spec fn discriminant(kind:Category<Self::Rest>) -> u32;
-    spec fn simple(kind:Category<Self::Rest>) -> Self;
+    spec fn read_payload(&self) -> Option<ReadError<Self>>;
     fn new_simple(kind:Category<Self::Rest>) -> (e:Self)
         requires simple_round_trip(Self::discriminant(kind)),
-        ensures e==Self::simple(kind),
-            (e.raw_errno(),e.payload(),e.category())==include!(concat!(env!("RUST_RESPONSE_STREAM"),"/simple.rs"));
-
-    fn raw_os_error(&self) -> (code:Option<i32>) ensures code==self.raw_errno();
-    fn kind(&self) -> (k:Category<Self::Rest>) ensures k==self.category();
+        ensures e==Self::simple(kind), e.category()==kind, e.raw_errno() is None,
+            e.payload() is None, e.read_payload() is None;
     fn new(k:Category<Self::Rest>,error:Diagnostic<Self>) -> (r:Self)
-        ensures r.category()==k, r.payload()==Some(error), r.raw_errno() is None;
+        ensures r.category()==k, r.payload()==Some(error), r.read_payload() is None, r.raw_errno() is None;
+    fn new_read(k:Category<Self::Rest>,error:ReadError<Self>) -> (r:Self)
+        ensures r.category()==k, r.read_payload()==Some(error), r.payload() is None, r.raw_errno() is None;
+}
+impl<E:NativeError> IoDiagnostic for E {
+    fn new_simple(kind:Category<Self::Rest>) -> Self { Self::pack_simple(kind) }
+    fn new(k:Category<Self::Rest>,error:Diagnostic<Self>) -> Self { boxed(k,Payload::Response(error)) }
+    fn new_read(k:Category<Self::Rest>,error:ReadError<Self>) -> Self { boxed(k,Payload::Read(error)) }
+    fn raw_os_error(&self)->Option<i32> { self.read_code() }
+    fn kind(&self)->Category<Self::Rest> { self.read_kind() }
+    open spec fn raw_errno(&self) -> Option<i32> { observations(self.data()).0 }
+    open spec fn category(&self) -> Category<Self::Rest> { observations(self.data()).2 }
+    open spec fn payload(&self) -> Option<Diagnostic<Self>> {
+        if let Some(Payload::Response(d))=observations(self.data()).1 { Some(d) } else { None }
+    }
+    open spec fn read_payload(&self) -> Option<ReadError<Self>> {
+        if let Some(Payload::Read(d))=observations(self.data()).1 { Some(d) } else { None }
+    }
+}
+
+fn boxed<E:NativeError>(kind:Category<E::Rest>,error:Payload<E>) -> (r:E)
+    ensures r.data()==Data::Custom((kind,error)),
+{
+    assert forall|p:u64| #[trigger] custom_round_trip(p) by {
+        assert(custom_round_trip(p)) by (bit_vector);
+    }
+    include!(concat!(env!("RUST_RESPONSE_STREAM"),"/new_custom.rs"))
 }
 
 // Both built-in rejections preserve their original io::Error, including
@@ -76,7 +137,8 @@ impl<E> Diagnostic<E> {
     { include!(concat!(env!("RUST_RESPONSE_WALKER"),"/issue-kind.rs")) }
 
     pub(crate) fn into_io_error(self) -> (r:E) where E:IoDiagnostic,
-        ensures r.category()==self.classification(), r.payload()==Some(self), r.raw_errno() is None,
+        ensures r.category()==self.classification(), r.raw_errno() is None,
+            r.payload()==Some(self), r.read_payload() is None,
     { include!(concat!(env!("RUST_RESPONSE_WALKER"),"/issue-into_io_error.rs")) }
 }
 
@@ -161,12 +223,6 @@ impl<E> Diagnostic<E> {
     }
 }
 
-pub(crate) trait ReadDiagnostic: IoDiagnostic {
-    spec fn read_payload(&self) -> Option<ReadError<Self>>;
-    fn new_read(k:Category<Self::Rest>, e:ReadError<Self>) -> (r:Self)
-        ensures r.category()==k, r.read_payload()==Some(e), r.raw_errno() is None;
-}
-
 impl<E> ReadError<E> {
     pub(crate) open spec fn reason(&self) -> Bytes {
         match self {
@@ -205,9 +261,12 @@ impl<E> ReadError<E> {
         ensures k==self.classification(),
     { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/read-kind.rs")) }
 
-    pub(crate) fn into_io_error(self) -> (r:E) where E:ReadDiagnostic,
+    pub(crate) fn into_io_error(self) -> (r:E) where E:IoDiagnostic,
         ensures r.category()==self.classification(),
-            match self { Self::Io(_,e) => r==e, _ => r.read_payload()==Some(self) && r.raw_errno() is None },
+            match self {
+                Self::Io(_,e) => r==e,
+                _ => r.read_payload()==Some(self) && r.payload() is None && r.raw_errno() is None,
+            },
     { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/read-into_io_error.rs")) }
 }
 
@@ -229,11 +288,12 @@ impl<E> RewriteError<E> {
         ensures e==self.original(),
     { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/rewrite-source.rs")) }
 
-    fn into_io_error(self) -> (r:E) where E:ReadDiagnostic,
+    fn into_io_error(self) -> (r:E) where E:IoDiagnostic,
         ensures match self.original() {
             Some(e) => r==*e,
             None => self matches Self::Read(read)
-                && r.read_payload()==Some(read) && r.category()==read.classification() && r.raw_errno() is None,
+                && r.category()==read.classification() && r.raw_errno() is None
+                && r.read_payload()==Some(read) && r.payload() is None,
         },
     { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/rewrite-into_io_error.rs")) }
 

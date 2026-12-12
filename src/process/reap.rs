@@ -32,6 +32,7 @@ verus! {
     ) -> bool {
         let attempt = crate::native_wait::last_wait(log);
         let observed = child::interpreted(admission.pid,supervision::from_os(crate::native_wait::receipt(attempt)));
+        &&& crate::native_wait::valid_poll(attempt)
         &&& supervision::observed_wait(admission,log,1,observed)
         &&& result == match observed {
             Ok(Child::Exited(status)) => Ok(Some(status)),

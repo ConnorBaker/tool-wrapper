@@ -142,6 +142,7 @@ pub(crate) open spec fn admitted<K:ForkTimeline,S>(
     release:&ParentRelease<S,K>, command:&Command, admission:crate::supervision::Admission,
 ) -> bool {
     &&& !command.rejects_input()
+    &&& admission.target == release.supervised.target()
     &&& low::last_origin(&release.retiring) matches Some(origin)
         && origin.0 == (admission.handle,admission.pid)
         && origin.1.0 == (command.identity@,Some(admission.group.configured()))

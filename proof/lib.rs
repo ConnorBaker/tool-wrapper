@@ -91,6 +91,8 @@ mod native_publication_io;
 #[verus_verify]
 mod native_forward;
 #[verus_verify]
+mod primary;
+#[verus_verify]
 mod routing;
 
 #[verus_verify]
