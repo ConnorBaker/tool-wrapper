@@ -10,6 +10,7 @@ runCommand "native-response-stage-branches" { } ''
   awk '/^impl staged::Duplicate for LinuxDescriptors \{/,/^}/' "$local" > dup
   awk '/^impl staged::Storage<&CStr> for LinuxDescriptors \{/,/^}/' "$local" > storage
   awk '/^    pub\(crate\) fn stage_encoded\(/,/^    }/' "$local" > entry
+  awk '/^pub\(super\) fn accepted_image\(/,/^}/' ${../src/files/staged.rs} > acceptance
   awk '/^pub fn anonymous_file\(/,/^}/' "$local" > anonymous_file
   awk '/^    pub fn reserve\(/,/^    }/' "$local" > reserve
   awk '/^    pub fn stage_rewrite\(/,/^    }/' "$local" > stage_rewrite
@@ -18,7 +19,8 @@ runCommand "native-response-stage-branches" { } ''
   sha256sum --check --strict <<'HASHES'
   6fa0fa9a2cf3ee23205d576079094aea9466d27aaeac66d77d3f121e42d77f4c  dup
   423c0d14cc2b9d140618ab5ed4d24e7db9683be6442ca52821c35abe7ae4d9a6  storage
-  c56a29d855b150a2b4d1fa4a75f41db690767ead009e290c2dcde74fee37350b  entry
+  681bff5cfc51ef568c82f6bffe624ede80d286f7137e88323d5b1ee9a48c7b42  entry
+  8925ea4ce361592d6580c7a3fcf1687d3d48d6d9c277d8ac30e77df6f3cd5470  acceptance
   36247be208eccfaa0b34b5983aa1026d5c8f467a845004acc5a841dd0f678d63  anonymous_file
   759778661cb3a07e6b88fc77f2427e016c25bbb2730f7b0cfd33bd6c13bb2a97  reserve
   2f0661054445b0f92add21119fba76f3c38a7c6e08e840c1435c204e21cf0326  stage_rewrite
@@ -37,7 +39,17 @@ runCommand "native-response-stage-branches" { } ''
     -e 's/?.into()/ ?/' > "$out/dup.rs"
   sed -n '10p' storage | sed 's/file.write_all_at(/fill_file(file, /' > "$out/write.rs"
   sed -n '14p' storage | sed 's/drop(file);/self.close_owned(file)/' > "$out/release.rs"
-  sed -n '8p' entry | sed 's/\&mut LinuxDescriptors, self/io, files/' > "$out/entry.rs"
+  # Retain the actual boundary between the last grammar call and the
+  # public stage operation, even on refusal.
+  {
+    echo 'verus_exec_expr!({'
+    echo 'let mut calls = Ghost(Seq::empty());'
+    sed -n '8s/words, accepts, encode)/words, accepts, encode, \&mut calls)/p' entry
+    echo 'inputs.after_image(storage,syntax,files,prior,Ghost(calls@.len()),&image);'
+    echo '*ready = Ghost(storage.0);'
+    sed -n '9,12p' entry | sed 's/self.stage(/crate::public_files::stage(files,storage,/'
+    echo '})'
+  } > "$out/entry.rs"
 
   # Bind the public methods to the same descriptor and ownership protocols.
   # CStr and Unix paths are interpreted by their byte views.
@@ -121,6 +133,8 @@ runCommand "native-response-stage-branches" { } ''
 
   cat > "$TMPDIR/descriptor_std" <<'HASHES'
   3e9e19850a540af6378741210bdf62ef06946b1d0ba6ab34b1bb68330505bb72  alloc/src/string.rs
+  8f169b9da7f4226497e894409a0535a907a0f0f9660c916fb6b7732cd450345f  core/src/slice/iter.rs
+  8db181ab6087b436dcc4c350efc7283ecc4912e34ca20d8bf7460fca5084c26c  core/src/slice/iter/macros.rs
   9897722bd21cac0492f63968a0cd7e453403f7e625e668149b88a6abcc135062  core/src/num/int_macros.rs
   9e9ec27df0d0a27257d09c7590a523a87c013d735708b81914fc5ca026064baf  std/src/os/fd/raw.rs
   7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  std/src/sys/fd/unix.rs
@@ -131,6 +145,18 @@ runCommand "native-response-stage-branches" { } ''
     (cd "$source" && sha256sum --check --strict) < "$TMPDIR/descriptor_std"
   done
   cd ${rustPlatform.rustLibSrc}
+  # Slice position on a fresh Iter (iter.rs:140). Its len() uses len!(self)
+  # (macros.rs:142). Log each predicate call by the consumed prefix and
+  # discharge core's unsafe optimizer hint as a proof obligation.
+  {
+    echo 'verus_exec_expr!({'
+    sed -n '376,387p' core/src/slice/iter/macros.rs | sed \
+      -e 's/len!(self)/iter.len()/' -e 's/self.next()/iter.next()/' \
+      -e '/while let Some(x)/s/ {$/ invariant scanning(words,predicate,i as int,iter.remaining(),calls@), decreases iter.remaining().len(), {/' \
+      -e 's/predicate(x)/{ let hit = &; proof { *calls = Ghost(calls@.push((n - iter.remaining().len() - 1,hit))); } hit }/g' \
+      -e 's/unsafe { assert_unchecked(i < n) };/assert(i < n);/'
+    echo '})'
+  } > "$out/position.rs"
   grep -Fxq '        self.as_inner().as_raw_fd()' std/src/os/fd/raw.rs
   grep -Fxq '        self.0.as_raw_fd()' std/src/sys/fs/unix.rs
   # Within the ASCII restriction UTF-8 validation succeeds and String retains its bytes.

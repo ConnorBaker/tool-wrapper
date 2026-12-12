@@ -90,8 +90,9 @@ verus! {
             ensures r == !w@.contains(0),
         { super::bounds::nul_free(w.as_slice()) };
         let ghost before = files.0@;
-        let result = crate::staged::encode_store(storage, files, name, words, accepts, crate::quoting::double_quoted_lines);
-        if let Ok(Some(path)) = result {
+        let mut calls = Ghost(Seq::empty());
+        let Some(bytes) = crate::staged::accepted_image(words, accepts, crate::quoting::double_quoted_lines, &mut calls) else { return; };
+        if let Ok(path) = crate::staged::store(storage, &mut files.0, name, &bytes) {
             assert forall|i:int| 0 <= i < words.len() implies !(#[trigger] words@[i]@.contains(0)) by {
                 assert(accepts.ensures((&words@[i],), true));
             }

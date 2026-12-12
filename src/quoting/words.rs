@@ -98,7 +98,11 @@ verus! {
         let (state, events) = fold(initial(Seq::empty()),bytes.take(decisions.len() as int),separators,quotes,Some(decisions));
         &&& decisions.len() <= bytes.len()
         &&& calls == events
-        &&& state is Some ==> decisions.len() == bytes.len()
+        // Stop at the first rejected escape, even though fold absorbs suffixes.
+        &&& if state is Some { decisions.len() == bytes.len() } else {
+            decisions.len() > 0 && fold(initial(Seq::empty()),bytes.take(decisions.len() - 1),
+                separators,quotes,Some(decisions.drop_last())).0 is Some
+        }
         &&& finished(state,result)
     }
 

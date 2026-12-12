@@ -16,7 +16,7 @@ use {
 };
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).progress().fault is None, old(io).progress().input_origin is Some,
+    requires old(io).progress().ready(), old(io).progress().input_origin is Some,
         obs::keys(old(io).progress().history).no_duplicates(),
         super::paths::requested(old(io).progress().history,I::file_relative()),
         I::source_path(parent) == obs::origin(old(io).progress().history,I::address(parent)),
@@ -51,8 +51,8 @@ use {
             &&& obs::admissible(log,old(io).progress().history.len() as int,|word:Seq<u8>| I::ordinary(word))
             &&& (!I::file_relative() ==> !(decision is Rebase))
             &&& ((decision is Stage) == obs::edited(child_trace))
-            &&& decision matches PathEdit::Stage(path) ==> child_trace.last() matches Reply::Stage(reg) && reg.image.path == path@
-                && path.len() > 0
+            &&& decision matches PathEdit::Stage(path) ==> log.len()>0 &&
+                (log.last() matches Reply::Stage(reg) && reg.address == child && reg.image.path == path@ && path.len() > 0)
             &&& render::fields(log,at,group as int,input@) == render::Fields {
                 opened: true, stage: match decision { PathEdit::Stage(path) => Some(path@), _ => None }, ..before
             }

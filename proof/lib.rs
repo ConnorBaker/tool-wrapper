@@ -199,6 +199,9 @@ mod public_files;
 mod response_input;
 #[cfg(pinned_response)]
 #[verus_verify]
+mod response_position;
+#[cfg(pinned_response)]
+#[verus_verify]
 mod response_stage;
 #[cfg(pinned_response)]
 #[verus_verify]

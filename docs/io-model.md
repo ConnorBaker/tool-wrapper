@@ -225,12 +225,33 @@ expanding the actual edited argv yields the accepted callback replacements and
 preserved words in callback order. This includes when there were no edits. At
 each unchanged include occurrence, replay reopens the original bytes. At a
 staged occurrence, replay resolves the exact procfs name to its retained image.
-All four operations use the same session for a supplied syntax. After external
-grouping, field scanning or field encoding the next operation uses the observed
-descriptor table. Retained slots remain occupied and private registrations keep
-their bindings and flags. The same conditions apply after destruction of the
-syntax and again after destruction of the callback. A custom grammar supplies
-the meaning of its words, decoding, preparation, validation and encoding.
+
+All four operations use the same session for a supplied syntax. Its grouping,
+field scanning and field encoding calls can change unrelated descriptors.
+The next operation uses the table at the return of the recorded call, even
+on failure. The following rules also apply to a custom syntax.
+
+- A failed lookup or read skips decoding. The reader closes its own file
+  before decoding. Only a successful decode reaches preparation. The walk
+  records both replies and any partial preparation. One table observation
+  suffices at the end because the library uses no descriptor between them.
+- A replacement transfers the offered owners before validation. NUL in the
+  prefix or replacement rejects without a grammar call. Otherwise the syntax
+  sees their concatenation once. Its actual verdict settles this word before
+  any further operation.
+- For a changed child, the syntax sees each completed word in order through
+  the first refusal. Refusal skips encoding and storage. Complete acceptance
+  leads to one encoding, even for an empty list. The observation records
+  how many checks ran and the image, if any. Storage starts in the table
+  left by that interval. A newly occupied slot is unavailable for allocation.
+
+Retained slots remain occupied and private registrations keep their bindings
+and flags across these calls and the destruction of syntax and callback.
+The built-in GNU grammar leaves the table unchanged. A custom grammar
+supplies the meaning of its replies. Any error returned by an operation
+takes precedence over a deferred failure to rebase. Such a failure matters
+only if that same frame finishes with changes. Refusing to spell a staged
+child's new path fails immediately.
 
 The concrete GNU session certifies the grouping, field bounds, decoding,
 preparation and encoding of the occurrence history it produced. The replay

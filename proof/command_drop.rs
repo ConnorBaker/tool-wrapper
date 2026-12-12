@@ -641,6 +641,7 @@ fn drop_slice<K:Runtime>(flags:&mut LinuxFlags<K,Lease>, hooks:&mut Vec<CommandH
         final(flags).0.pid() == old(flags).0.pid(),
         final(flags).0.flag_frame() == old(flags).0.flag_frame(),
 {
+    hide(native_commit::released); hide(callback);
     let ghost initial = flags.table();
     let ghost snapshot = hooks@;
     let ghost result = Seq::<Receipt>::empty();

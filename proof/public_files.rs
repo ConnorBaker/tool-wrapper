@@ -79,7 +79,7 @@ fn stage_rewrite<N:Namespace,K:Kernel,C:FnOnce(&[u8])->Result<Option<Vec<u8>>,Er
     (result,Ghost(pending))
 }
 
-fn stage<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8], contents:&[u8]) -> (r:Result<Vec<u8>,Error>)
+pub(super) fn stage<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8], contents:&[u8]) -> (r:Result<Vec<u8>,Error>)
     ensures staged::stored(old(files).0@,final(files).0@,contents@,r),
         old(storage).releases().is_prefix_of(final(storage).releases()),
         r matches Err(e) ==> staged::store_error(old(storage),final(storage),name,contents@,e),

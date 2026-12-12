@@ -9,9 +9,8 @@ use crate::native_commit::{self, Call, Observations, carries_slots, current_slot
 use crate::native_forward::{errno, error_bits};
 use crate::native_invocation::Running;
 use crate::native_wait::Error as ProcessError;
-use crate::staged::{self, Duplicate, OpenFile, Owners, Storage};
+use crate::staged::{self, Duplicate, OpenFile, Storage};
 use crate::{native_directory, native_forward};
-use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
@@ -413,17 +412,6 @@ impl<'a,K: Kernel> Storage<&'a [u8]> for LinuxDescriptors<K> {
     fn release(&mut self, file:Self::File) {
         include!(concat!(env!("RUST_RESPONSE_STAGE"), "/release.rs"))
     }
-}
-
-pub(super) fn stage_encoded<K:Kernel>(
-    io:&mut LinuxDescriptors<K>, files:&mut Owners<Arc<Scoped<K::File>>>,
-    name:&[u8], words:&[Vec<u8>], accepts:impl Fn(&Vec<u8>)->bool,
-    encode:impl FnOnce(&[Vec<u8>])->Vec<u8>,
-) -> (r:Result<Option<Vec<u8>>,Error>)
-    requires staged::can_stage(words,accepts,encode),
-    ensures staged::encoded_stage(old(io),final(io),old(files).0@,final(files).0@,name,words,accepts,encode,r),
-{
-    include!(concat!(env!("RUST_RESPONSE_STAGE"), "/entry.rs"))
 }
 
 }

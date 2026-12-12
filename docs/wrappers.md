@@ -121,7 +121,11 @@ that file can still cause an error before the callback runs.
 
 For other byte-oriented formats, `quoting::split_words` exposes the scanner
 used by the GNU response parser. The format supplies its unquoted separator
-bytes, quote characters and the rule for whether to retain, drop, or reject escaped bytes.
+bytes, quote characters and a mutable borrow of an escape handler. Pass
+`&mut handler` to inspect its state after splitting. Each escaped byte
+reaches the handler once with its active quote. A rejection stops there.
+An unfinished quote or trailing backslash also returns `None` and preserves
+the earlier calls.
 `quoting::push_double_quoted` appends one escaped word to an existing buffer.
 
 The core provides `Gnu` for libiberty-style `@file` arguments. It rejects

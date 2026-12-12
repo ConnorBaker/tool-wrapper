@@ -43,6 +43,10 @@
   "files::response_owners::public_rewrite_owners_second": ["only the second owner reaches PreparedArgs"],
   "files::response_owners::public_rewrite_owners_unchanged": ["unchanged rewrite releases tentative owners"],
   "files::response_owners::public_rewrite_owners_validation_error": ["validation error releases accepted owners"],
+  "files::response_storage::response_admission_visits_each_occurrence_once": [
+    "an empty response still reaches its encoder", "the second equal word stops admission",
+    "all three equal words reach the encoder"
+  ],
   "files::response_storage::native_response_registration_keeps_its_relocated_slot": [
     "response image moves above stdio with the prior owner retained"
   ],

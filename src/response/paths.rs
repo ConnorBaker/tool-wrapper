@@ -127,7 +127,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(io).progress().fault is None, old(io).progress().input_origin is Some,
+    requires old(io).progress().ready(), old(io).progress().input_origin is Some,
         obs::keys(old(io).progress().history).no_duplicates(),
         requested(old(io).progress().history,I::file_relative()),
         operand(old(io).progress().history,I::address(frame),group as int) == Some((input@,sep)),
@@ -146,6 +146,7 @@ verus! {
         &&& obs::grows(old(io).progress().history, final(io).progress().history,
             obs::field_suffix(I::address(frame),group as int,0))
         &&& result matches Ok((value, invalid_rebase)) ==> {
+            &&& super::replay::group_end(final(io).progress().history,I::address(frame))
             &&& (I::gnu() ==> !invalid_rebase)
             &&& obs::admissible(final(io).progress().history,old(io).progress().history.len() as int,|word:Seq<u8>| I::ordinary(word))
             &&& ((value is Stage) == obs::edited(final(io).progress().history.skip(old(io).progress().history.len() as int)))

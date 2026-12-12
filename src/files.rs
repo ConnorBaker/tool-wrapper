@@ -83,7 +83,11 @@ impl InputFiles {
         accepts: impl Fn(&Vec<u8>) -> bool,
         encode: impl FnOnce(&[Vec<u8>]) -> Vec<u8>,
     ) -> io::Result<Option<Vec<u8>>> {
-        staged::encode_store(&mut LinuxDescriptors, self, name, words, accepts, encode)
+        let image = staged::accepted_image(words, accepts, encode);
+        match image {
+            Some(bytes) => Ok(Some(self.stage(name, &bytes)?)),
+            None => Ok(None),
+        }
     }
 
     /// Reserve a path now and fill it through the returned handle before launch.

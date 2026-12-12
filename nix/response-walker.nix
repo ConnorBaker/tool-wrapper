@@ -258,7 +258,7 @@ runCommand "native-response-walker-branches" { } ''
   {
     echo 'verus_exec_expr!({'
     sed -n '2,9p' stage | sed \
-      -e 's/self.files//' -e 's/\.stage_encoded(/stage_encoded(storage, files,/' \
+      -e 's/self.files//' -e 's/\.stage_encoded(/stage_encoded(storage, files, inputs, syntax, prior, ready,/' \
       -e 's/S::STAGED_NAME/name/' -e 's/\&frame.args/words/' \
       -e 's/|word| self.syntax.can_encode(word)/accepts/' -e 's/|words| self.syntax.encode(words)/encode/' \
       -e 's/|e| frame.context(e)/|e: WriteError| -> (r: FileError<Option<WriteError>>) ensures r.path@ == path@, r.source == Some(e), { context(path,Some(e)) }/'

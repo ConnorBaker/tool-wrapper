@@ -56,8 +56,10 @@ pub(super) enum Call {
     BuilderReturned(Seq<u8>, bool),
     UnusedBuilderDropped,
     CallerDropped(int, bool),
-    GrammarReturned(nat),
+    GrammarReturned(nat,crate::observations::Reply),
+    ImageReturned(nat, nat, Option<Seq<u8>>),
     EditorReturned(nat),
+    ValidationReturned(nat, Seq<u8>, bool),
     GrammarDropped(nat),
     EditorDropped(nat),
 }

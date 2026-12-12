@@ -93,22 +93,23 @@ pub enum Escape {
 /// literal. Backslash and quote handling take precedence when the sets overlap.
 ///
 /// Backslash consumes the next byte, including inside quotes. For each such
-/// byte, the callback receives the active quote and byte in input order.
+/// byte, the borrowed handler receives the active quote and byte exactly once
+/// in input order. The caller retains its updated state even on failure.
 /// A rejected escape stops parsing immediately. An unfinished quote or trailing
 /// backslash returns `None` at end of input. On success the total payload is at
 /// most the input length, with at most one word for every two input bytes,
 /// rounded up. These counts exclude vector capacity and allocator overhead.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires forall|callback:&mut F, q:Option<u8>, b:u8| #[trigger] callback.requires((q,b)),
-    ensures split_size(input@,result), exists|decisions: Seq<Escape>, calls: Seq<words::Call>, end:F|
+    ensures split_size(input@,result), exists|decisions: Seq<Escape>, calls: Seq<words::Call>|
         #[trigger] words::observation(input@,separators@,quotes@,decisions,calls,result)
-        && #[trigger] callback_trace(escape,calls,end),
+        && #[trigger] callback_trace(*old(escape),calls,*final(escape)),
 ))]
 pub fn split_words<F: FnMut(Option<u8>, u8) -> Escape>(
     input: &[u8],
     separators: &[u8],
     quotes: &[u8],
-    mut escape: F,
+    escape: &mut F,
 ) -> Option<Vec<Vec<u8>>> {
     let decide = {
         #[cfg_attr(verus_keep_ghost, verus_spec(a: Escape =>
@@ -117,16 +118,15 @@ pub fn split_words<F: FnMut(Option<u8>, u8) -> Escape>(
         ))]
         |cb: &mut F, q: Option<u8>, b: u8| crate::invoke::two(cb, q, b)
     };
-    proof_decl! { let ghost start = escape; }
-    let result = words::split(input, separators, quotes, &mut escape, decide);
+    let result = words::split(input, separators, quotes, escape, decide);
     proof! {
-        let logged = |calls:Seq<words::Call>,end:F| callback_trace(start,calls,end);
+        let logged = |calls:Seq<words::Call>,end:F| callback_trace(*old(escape),calls,end);
         assert forall|cb:&mut F,q:Option<u8>,b:u8,a:Escape,calls:Seq<words::Call>|
             #[trigger] logged(calls,*cb) && #[trigger] decide.ensures((cb,q,b),a)
             implies logged(calls.push((q,b,a)),*final(cb)) by {
             assert(calls.push((q,b,a)).drop_last() =~= calls);
         }
-        assert(words::records(decide,start,logged));
+        assert(words::records(decide,*old(escape),logged));
     }
     result
 }
@@ -237,7 +237,7 @@ mod tests {
     #[test]
     fn rejection_stops_a_stateful_escape_callback() {
         let mut calls = Vec::new();
-        let result = split_words(br"\a |b\c| \d \e", b" ", b"|", |quote, byte| {
+        let result = split_words(br"\a |b\c| \d \e", b" ", b"|", &mut |quote, byte| {
             calls.push((quote, byte));
             match calls.len() {
                 1 => Escape::Keep,
@@ -251,13 +251,13 @@ mod tests {
 
     #[test]
     fn custom_separators_only_split_unquoted_unescaped_bytes() {
-        let result = split_words(b"a\x0bb,\"c,d\"\\,e", b",", b"\"", |_, _| Escape::Keep);
+        let result = split_words(b"a\x0bb,\"c,d\"\\,e", b",", b"\"", &mut |_, _| Escape::Keep);
         assert_eq!(result, Some(vec![b"a\x0bb".to_vec(), b"c,d,e".to_vec()]));
     }
 
     #[test]
     fn dropping_an_escape_preserves_the_argument() {
-        let words = split_words(b"a \\\" b\\\"c", b" ", b"\"", |_, _| Escape::Drop);
+        let words = split_words(b"a \\\" b\\\"c", b" ", b"\"", &mut |_, _| Escape::Drop);
         assert_eq!(words, Some(vec![b"a".to_vec(), Vec::new(), b"bc".to_vec()]));
     }
 }

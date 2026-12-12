@@ -34,6 +34,23 @@ Using a disconnected reader, losing its final state or relaxing the fresh
 slot or release requirement fails verification. This covers the walk up to
 the point where the caller keeps or drops its owners.
 
+**An admissible error can still be the wrong report.** With a missed
+rebase and a change in a frame, a conditional client proof could replace
+a failed load with a deferred path error while preserving the entire earlier
+history. This exposed a weakness in the contract. The [session](../proof/response_walker.rs)
+now requires the actual failed action's cause. The substitution fails.
+The [walk](../src/response/replay.rs) requires the changed frame to finish
+before a missed rebase matters. Refusal of a new staged path is immediate.
+
+**A callback can change the next available descriptor.** The grammar
+observation must follow its own reply. Moving the image observation before
+the encoder used to pass. The [adapter](../proof/response_walker.rs) now
+requires the actual image or refusal and the number of checks. Sampling
+early, always reporting the whole list and assuming an unchanged table
+fail. [Kani](../proof/response_storage.rs) also detected an extra call
+on equal empty words by comparing addresses. The [unbounded proof](../proof/response_position.rs)
+distinguishes occurrences by the suffix of the slice iterator.
+
 **An initial witness can describe the wrong call.** The former GNU
 postcondition allowed a caller to pass a different editor or a zero
 budget and substitute just the promised field in its initial witness.
@@ -365,6 +382,13 @@ reservation controls also change the key, header or table refusal to
 malformed input or substitute capacity overflow for allocation failure.
 These changes test the wrapper and its pinned projections. No such
 dependency defect was observed.
+
+**A discarded final state hid a callback.** Adding a call after parsing
+passed the old splitter proof. It could choose the handler state before
+the extra call. The [public borrow](../src/quoting.rs) now identifies
+the actual final state, including on failure. Both a leading and a trailing
+extra call fail verification. The [byte law](../src/quoting/words.rs)
+also excludes padding the decisions after a rejected escape.
 
 **An editor cannot run before the snapshot.** The [rewrite law](../src/artifact/rewrite.rs)
 rejects an editor call after a failed mode check or snapshot, erasing

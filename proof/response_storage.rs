@@ -67,6 +67,41 @@ fn close(file: &mut OwnedFd) {
     assert!(CLOSES.fetch_add(1, Relaxed) == 0);
 }
 
+// Equal words are still distinct occurrences. Observe the actual Rust
+// iterator and callback addresses through the first refusal, if any.
+#[kani::proof]
+#[kani::unwind(5)]
+fn response_admission_visits_each_occurrence_once() {
+    let words = [const { Vec::new() }; 3];
+    let len: usize = kani::any();
+    let accepted: usize = kani::any();
+    kani::assume(accepted <= len && len <= words.len());
+    let input = &words[..len];
+    let count = std::cell::Cell::new(0);
+    let result = crate::staged::accepted_image(
+        input,
+        |word| {
+            let i = count.get();
+            assert!(i < len && std::ptr::eq(word, &input[i]));
+            count.set(i + 1);
+            i < accepted
+        },
+        |frame| {
+            assert!(accepted == len && count.get() == len);
+            assert!(std::ptr::eq(frame, input));
+            Vec::new()
+        },
+    );
+    assert!(result.is_some() == (accepted == len));
+    assert!(count.get() == accepted + usize::from(accepted < len));
+    kani::cover!(len == 0, "an empty response still reaches its encoder");
+    kani::cover!(
+        len == 3 && accepted == 1,
+        "the second equal word stops admission"
+    );
+    kani::cover!(accepted == 3, "all three equal words reach the encoder");
+}
+
 fn staged<const FAILS: bool>() -> bool {
     let encoded: u8 = kani::any();
     let word: u8 = kani::any();
