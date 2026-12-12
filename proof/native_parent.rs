@@ -340,7 +340,7 @@ pub(super) fn enable_lease<K: response_stage::SetFd<Lease>>(
 }
 
 #[cfg(pinned_response)]
-pub(crate) type LeaseFrame = (Seq<Effect>,usize,usize,Seq<Move>);
+pub(crate) type LeaseFrame = (Seq<Effect>,usize,usize,Seq<Move>,usize);
 
 #[cfg(pinned_response)]
 pub(crate) trait CallerHooks: Child + Invocation + response_stage::SetFd<Lease, FlagFrame=LeaseFrame> {
@@ -352,7 +352,7 @@ pub(crate) trait CallerHooks: Child + Invocation + response_stage::SetFd<Lease, 
             self.image().1 != native_invocation::libc::SIG_ERR;
 
     fn observe_lease_frame(&self)
-        ensures self.flag_frame() == (self.trace(),self.directory(),self.environ(),self.moves());
+        ensures self.flag_frame() == (self.trace(),self.directory(),self.environ(),self.moves(),self.image().1);
 
     fn caller_hook(&mut self, index:usize, key:Ghost<int>, private:Ghost<Option<u32>>) -> (r: Result<(),i32>)
         ensures (private@ matches Some(slot) ==> (old(self).table().contains_key(slot)
@@ -503,14 +503,32 @@ proof fn visited_next(log:Seq<Effect>, event:Effect, index:usize)
 }
 
 #[cfg(pinned_response)]
+#[verifier::opaque]
+pub(crate) open spec fn callback_effect(capture:Capture, before:native_invocation::Image,
+    after:native_invocation::Image, reply:Result<(),i32>) -> bool {
+    match capture {
+        Capture::Caller(_) => true,
+        Capture::Restore(state) => native_invocation::restore_effect(before,after,state,reply),
+        Capture::Lease(owners) => before.1 == after.1
+            && files::hook_effect(owners,before.0,after.0,false,reply is Ok),
+        Capture::Supervisor(_) => false,
+    }
+}
+
+#[cfg(pinned_response)]
+#[verifier::opaque]
 pub(crate) open spec fn restore_history(captures: Seq<Capture>, log:Seq<Effect>, end:native_invocation::Image) -> bool {
     forall|i:int| 0 <= i < log.len() ==>
         ((#[trigger] log[i]) matches Effect::Hook(index,_,_,images,reply) &&
             images.1 == (if i + 1 == log.len() { end } else { log[i+1]->Hook_3.0 }) &&
             index < captures.len() &&
-            (captures[index as int] matches Capture::Restore(state) ==>
-                native_invocation::restore_effect(images.0,images.1,state,reply)))
+            callback_effect(captures[index as int],images.0,images.1,reply))
 }
+
+#[cfg(pinned_response)]
+proof fn empty_history(captures:Seq<Capture>, end:native_invocation::Image)
+    ensures restore_history(captures,Seq::empty(),end),
+{ reveal(restore_history); }
 
 #[cfg(pinned_response)]
 struct NativeHooks<K: CallerHooks> {
@@ -560,6 +578,7 @@ impl<K: CallerHooks> HookBatch for NativeHooks<K> {
         let mut kernel = self.kernel.take().unwrap();
         let ghost directory = kernel.directory();
         let ghost environ = kernel.environ();
+        kernel.observe_restore_frame();
         let ghost initial = kernel.image();
         let ghost before = self.command.hooks@;
         let ghost captures = self.command.fork_fields().1;
@@ -582,7 +601,6 @@ impl<K: CallerHooks> HookBatch for NativeHooks<K> {
         let result = match &mut self.command.hooks[index] {
             CommandHook::Caller(key) => kernel.caller_hook(index,*key,self.channel),
             CommandHook::Restore(state) => {
-                kernel.observe_restore_frame();
                 let (restored,r) = native_invocation::call_restore(kernel,*state);
                 kernel = restored;
                 kernel.observe_restore_frame();
@@ -622,13 +640,17 @@ impl<K: CallerHooks> HookBatch for NativeHooks<K> {
             }
             CommandHook::Supervisor(_) => unreachable!(),
         };
-        let ghost event = Effect::Hook(index,directory,environ,(initial,kernel.image()),result);
+        kernel.observe_restore_frame();
+        let ghost end = kernel.image();
+        assert(callback_effect(selected,initial,end,result)) by { reveal(callback_effect); }
+        let ghost event = Effect::Hook(index,directory,environ,(initial,end),result);
         self.kernel = Some(kernel);
         self.visited = Ghost(self.visited@.push(event));
         proof {
             let after = self.command.hooks@.map_values(|entry:CommandHook| entry.capture());
             assert(captures =~= after);
             visited_next(observed,event,index);
+            reveal(restore_history);
             assert(restore_history(self.original@.fork_fields().1,self.visited@,self.kernel.unwrap().image()));
             assert forall|i:int| 0 <= i < self.original@.hooks@.len() implies {
                 let entry = #[trigger] self.command.hooks@[i];
@@ -658,7 +680,7 @@ pub(crate) fn run_ordered_hooks<K: CallerHooks>(
         r.1.fork_fields() == command.fork_fields(), r.1.hooks@.last() == command.hooks@.last(),
         r.1.line.live() == command.line.live(),
         r.2.pid() == kernel.pid(),
-        r.1.hooks@.len() == command.hooks@.len(),
+        r.1.hooks@.len() == command.hooks@.len() <= usize::MAX,
         r.2.table().contains_key(private@), r.2.table()[private@] == kernel.table()[private@],
         restore_history(command.fork_fields().1,r.3@,r.2.image()),
         (if r.3@.len() == 0 { r.2.image() } else { r.3@[0]->Hook_3.0 }) == kernel.image(),
@@ -668,6 +690,7 @@ pub(crate) fn run_ordered_hooks<K: CallerHooks>(
 {
     let count = command.hooks.len() - 1;
     let ghost original = command;
+    proof { empty_history(original.fork_fields().1,kernel.image()); }
     let mut batch = NativeHooks { command, initial:Ghost(kernel.image()), kernel:Some(kernel),
         channel:Ghost(Some(private@)), count, original:Ghost(original), visited:Ghost(Seq::empty()) };
     let ghost basis = batch.basis();
@@ -702,6 +725,7 @@ pub(crate) fn run_direct_hooks<K: CallerHooks>(
 {
     let count = command.hooks.len();
     let ghost original = command;
+    proof { empty_history(original.fork_fields().1,kernel.image()); }
     let mut batch = NativeHooks { command, initial:Ghost(kernel.image()), kernel:Some(kernel),
         channel:Ghost(None), count, original:Ghost(original), visited:Ghost(Seq::empty()) };
     let result = supervised_command::run_hooks(&mut batch,count);

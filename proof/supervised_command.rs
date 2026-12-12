@@ -961,6 +961,12 @@ pub(super) closed spec fn hook_run(events: Seq<Effect>, count: usize, reply: Res
     }
 }
 
+pub(super) proof fn successful_hooks(events:Seq<Effect>, count:usize)
+    requires hook_run(events,count,Ok(())),
+    ensures events.len() == count, forall|i:int| 0 <= i < events.len() ==>
+        (#[trigger] events[i] matches Effect::Hook(index,_,_,_,Ok(())) && index == i),
+{}
+
 pub(super) trait HookBatch {
     type Basis;
     spec fn hook_log(&self) -> Seq<Effect>;

@@ -198,11 +198,8 @@ impl HookTarget for Command {
 
 impl Command {
     pub(super) open spec fn tool_caller(&self,restore:Option<crate::caller::CallerState>) -> bool {
-        &&& self.hooks@.len() == self.captures().len() + (if restore is Some { 1int } else { 0int })
-        &&& match restore {
-            Some(state) => self.hooks@.len() > 0 && self.hooks@[0] == CommandHook::Restore(state),
-            None => self.hooks@.len() == 0 || self.hooks@[0] is Lease,
-        }
+        let first = match restore { Some(state) => seq![Capture::Restore(state)], None => Seq::empty() };
+        self.fork_fields().1 == first + self.captures().map_values(|files:Seq<Arc<Lease>>| Capture::Lease(files))
     }
 
     pub(super) fn from_tool(
@@ -236,9 +233,15 @@ impl Command {
                 assert(hooks@.filter(|h:CommandHook| h is Lease) =~= seq![entry]);
             }
         }
-        Self { line, env:supervised_command::Environment::inherited(), saw_nul,
+        let result = Self { line, env:supervised_command::Environment::inherited(), saw_nul,
             credentials:crate::command_setup::Credentials { uid:None,gid:None },
-            cwd:None,stdin:None,stdout:None,stderr:None,pgroup:None,hooks,identity }
+            cwd:None,stdin:None,stdout:None,stderr:None,pgroup:None,hooks,identity };
+        proof {
+            let prefix = match restore { Some(state) => seq![Capture::Restore(state)], None => Seq::empty() };
+            assert(result.fork_fields().1 =~=
+                prefix + result.captures().map_values(|files:Seq<Arc<Lease>>| Capture::Lease(files)));
+        }
+        result
     }
 
     pub(super) proof fn preserves_lease_hook(&self, prior: &Self, entry: CommandHook)

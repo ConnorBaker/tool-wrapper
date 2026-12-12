@@ -3392,18 +3392,28 @@ child actor. The direct and supervised loops retain the chain from
 entry to return and stop on the first error. The native restoration
 adapter proves the selected close-on-exec prefix, the conditional SIGPIPE
 change and the returned errno. Dropping this value leaves the descriptor
-table unchanged. Clearing the ignored bit at the native restore call fails the
-restoration law. On successful supervised exec, the last visited image supplies the
-descriptor table and the SIGPIPE input to Linux's disposition projection.
+table unchanged. Clearing the ignored bit in the native call fails the
+restoration effect law.
 
-The proof assumes the live child views agree at callback boundaries,
-environment pointer writes preserve SIGPIPE and Linux implements the
-descriptor, signal, errno and exec contracts. Arbitrary callbacks and
-subsequent changes to the restored slots by other hooks remain possible.
-The child failure packet carries the errno when sent successfully. The
-intermediate child images remain local to the child. Separate obligations
-include relating the earlier SIGPIPE reset to the hook-entry image and
-proving noninterference by every later lease and supervisor operation.
+The pinned Rust SIGPIPE reset uses the child actor that runs the hooks.
+The empty hook list carries the default disposition directly into exec.
+For the built-in sequence, `tool_registration` derives the hook premise
+from the exact captures and their above-stderr bindings. `builtin_prefix`
+carries the selected closures and SIGPIPE setting across every subsequent
+lease. On successful replacement, `fork_child` proves that each selected
+standard slot is absent and SIGPIPE is ignored exactly when requested.
+Changing the raw reset action to ignore fails the native reset law.
+
+The proof assumes that child views agree at callback boundaries. The
+descriptor-flag and environment writes preserve SIGPIPE. The supervisor's
+parent-death, mask and SIGCHLD operations leave standard descriptors and
+SIGPIPE alone. These frame conditions, the Linux descriptor, signal, errno
+and exec contracts, and the correspondence between parent and child fork
+observations remain external. Arbitrary callbacks may change either
+resource. The child failure packet carries the errno when sent successfully.
+Intermediate images remain local to the child.
+[Pinned reset and hook order](../nix/child-setup.sh) ·
+[Capture order](../proof/native_pipes.rs) ·
 [Child visitor](../proof/native_parent.rs) ·
 [Native restoration](../proof/native_invocation.rs) ·
 [Restoration law](../src/process/caller.rs) ·

@@ -1,5 +1,7 @@
 //! Refine the private Linux channel used by Rust's ordinary supervised fork.
 
+#[cfg(pinned_response)]
+use crate::inheritance::HookTarget;
 use crate::inheritance::{DescriptorTable, Table, retains};
 use crate::native_commit::{
     self, Call, Observations, Reply, carries_slots, current_slots, unchanged_slots,
@@ -10,7 +12,10 @@ use crate::native_fcntl::{self, Target};
 #[cfg(pinned_response)]
 use crate::native_invocation::Running;
 #[cfg(pinned_response)]
-use crate::native_pipes::native_parent;
+use crate::native_pipes::{
+    Capture,
+    native_parent::{self, CallerHooks},
+};
 use crate::native_stdio_guard::Bounds;
 use crate::pre_exec::{
     decode_error, encode_error, frame_footer, os_errno, packet, packet_errno, packet_roundtrip,
@@ -20,7 +25,7 @@ use crate::pre_exec::{
 use crate::staged::OpenFile;
 use crate::stdio_guard::occupied as reserved_stdio;
 #[cfg(pinned_response)]
-use crate::supervised_command::{Child, ChildState};
+use crate::supervised_command::{Child, ChildState, Effect};
 use crate::{
     child_setup, command_setup, fork_mask, native_group, native_invocation, native_pipes,
     supervised_command,
@@ -868,7 +873,7 @@ type ChildTransfer<C> = Result<Ghost<(C,native_pipes::Command,Seq<supervised_com
 #[cfg(pinned_response)]
 fn supervised_child_command<
     K: Linux, I: command_setup::Linux,
-    C: native_parent::CallerHooks + native_pipes::ForkChild, G: native_group::Child, P: native_invocation::Linux,
+    C: native_parent::CallerHooks + native_pipes::ForkChild, G: native_group::Child,
     D: crate::launch::ParentDeath<Error = i32>,
     S: crate::signals::SignalIo<
         Error = i32, Mask = crate::native_delivery::Mask, Child = crate::native_signals::Action,
@@ -876,7 +881,7 @@ fn supervised_child_command<
 >(
     io: &mut K, output: i32, fork: Ghost<native_pipes::ForkFields>, command: native_pipes::Command,
     config: child_setup::Configuration, env: Option<&supervised_command::Env>,
-    ids: &mut I, mut directory: C, group: &mut G, pipe: &mut P,
+    ids: &mut I, mut directory: C, group: &mut G,
     setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
     death: &mut D, signals: &mut S,
 ) -> (end: ChildTransfer<C>)
@@ -889,8 +894,6 @@ fn supervised_child_command<
         command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),
         old(death).phase() is BeforeRegistration,
         old(signals).phase() == crate::signals::Phase::Ready(setup@.saved().1,setup@.saved().2),
-        !(old(pipe).errno_state() is Pending),
-        old(pipe).image().1 != native_invocation::libc::SIG_ERR,
         output >= 3, old(io).table() == directory.table(),
         old(io).table().contains_key(output as u32),
     ensures final(io).table() == old(io).table(),
@@ -902,7 +905,7 @@ fn supervised_child_command<
         end matches Ok(state) ==> {
             let (child,invocation,hooks) = state@;
             &&& invocation.fork_fields() == fork@
-            &&& invocation.hooks@.len() > 0
+            &&& 0 < invocation.hooks@.len() <= usize::MAX
             &&& invocation.hooks@.len() > 1 ==> native_parent::lease_enabled(
                 invocation.hooks@[invocation.hooks@.len()-2],child.table())
             &&& supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(()))
@@ -932,6 +935,7 @@ fn supervised_child_command<
     macro_rules! observe_transfer {
         ($child:expr, $command:expr, $argv:expr, $hooks:expr, $early:expr) => {{
             proof! {
+                reveal(native_parent::restore_history);
                 let state = &$child;
                 let invocation = &$command;
                 assert(invocation.fork_fields() == fork@);
@@ -957,10 +961,111 @@ fn supervised_child_command<
 
 #[cfg(pinned_response)]
 spec fn installed_hooks<C:Child>(child:&C, fork:native_pipes::ForkFields, hooks:Seq<supervised_command::Effect>) -> bool {
-    if hooks.len() == 0 { true } else {
+    if hooks.len() == 0 { supervised_command::installed_image(child).4 == native_invocation::libc::SIG_DFL } else {
         let pipe = hooks.last()->Hook_3.1.1;
+        &&& hooks[0]->Hook_3.0.1 == native_invocation::libc::SIG_DFL
         &&& native_parent::restore_history(fork.1,hooks,(child.table(),pipe))
         &&& supervised_command::installed_image(child).4 == crate::execvp::installed_pipe(pipe)
+    }
+}
+
+// A Tool may install one startup restoration followed by any number of
+// staged inputs or borrowed leases. Arbitrary callbacks have no such law.
+#[cfg(pinned_response)]
+spec fn builtins(captures:Seq<Capture>, fd:u32) -> bool {
+    forall|i:int| 0 <= i < captures.len()-1 ==> match #[trigger] captures[i] {
+        Capture::Restore(_) => i == 0,
+        Capture::Lease(files) => !crate::inheritance::captured(files,fd),
+        _ => false,
+    }
+}
+
+#[cfg(pinned_response)]
+spec fn caller_pipe(captures:Seq<Capture>) -> usize {
+    if captures.len() > 1 && (captures[0] matches Capture::Restore(state) && state.sigpipe_ignored) {
+        native_invocation::libc::SIG_IGN
+    } else { native_invocation::libc::SIG_DFL }
+}
+
+#[cfg(pinned_response)]
+spec fn caller_closed(captures:Seq<Capture>, fd:u32) -> bool {
+    captures.len() > 1 && (captures[0] matches Capture::Restore(state) && state.closed_stdio@[fd as int])
+}
+
+#[cfg(pinned_response)]
+proof fn tool_registration(command:&native_pipes::Command, captures:Seq<Capture>, state:crate::caller::CallerState,
+    table:DescriptorTable, fd:u32)
+    requires fd < 3, captures.len() > 0, captures.drop_last() == command.fork_fields().1,
+        command.tool_caller(if crate::caller::restore_needed(state) {Some(state)} else {None}),
+        crate::inheritance::captured_bindings(command.captures(),table),
+    ensures builtins(captures,fd), caller_closed(captures,fd) == state.closed_stdio@[fd as int],
+        caller_pipe(captures) == if state.sigpipe_ignored { native_invocation::libc::SIG_IGN }
+            else { native_invocation::libc::SIG_DFL },
+{
+    let first = if crate::caller::restore_needed(state) { 1int } else { 0int };
+    assert forall|i:int| 0 <= i < captures.len()-1 implies match #[trigger] captures[i] {
+        Capture::Restore(_) => i == 0,
+        Capture::Lease(files) => !crate::inheritance::captured(files,fd),
+        _ => false,
+    } by {
+        assert(captures[i] == command.fork_fields().1[i]);
+        if i >= first {
+            let files = command.captures()[i-first];
+            assert(captures[i] == Capture::Lease(files));
+            assert forall|j:int| 0 <= j < files.len() implies (#[trigger] files[j].slot()) >= 3 by {
+                assert(command.captures()[i-first][j].slot() >= 3);
+            }
+        }
+    }
+    if captures.len() > 1 { assert(captures[0] == command.fork_fields().1[0]); }
+}
+
+#[cfg(pinned_response)]
+proof fn builtin_prefix(captures:Seq<Capture>, log:Seq<Effect>, end:native_invocation::Image,
+    count:usize, i:int, fd:u32)
+    requires fd < 3, 0 <= i < log.len(), builtins(captures,fd), count + 1 == captures.len(),
+        supervised_command::hook_run(log,count,Ok(())),
+        native_parent::restore_history(captures,log,end),
+        log[0]->Hook_3.0.1 == native_invocation::libc::SIG_DFL,
+    ensures log[i]->Hook_3.1.1 == caller_pipe(captures),
+        caller_closed(captures,fd) ==> crate::inheritance::after_exec(fd,log[i]->Hook_3.1.0) is None,
+    decreases i,
+{
+    reveal(native_parent::restore_history);
+    reveal(native_parent::callback_effect);
+    supervised_command::successful_hooks(log,count);
+    assert(log[i]->Hook_0 == i && log[i]->Hook_4 is Ok);
+    if i > 0 {
+        builtin_prefix(captures,log,end,count,i-1,fd);
+        assert(log[i-1]->Hook_3.1 == log[i]->Hook_3.0);
+    }
+    match captures[i] {
+        Capture::Restore(_) => { assert(i == 0); },
+        Capture::Lease(files) => {
+            let (before,after) = log[i]->Hook_3;
+            assert(!crate::inheritance::captured(files,fd));
+            assert(before.0.contains_key(fd) ==> after.0[fd] == before.0[fd]);
+        },
+        _ => { assert(false); },
+    }
+}
+
+#[cfg(pinned_response)]
+proof fn installed_caller<C:Child>(child:&C, fork:native_pipes::ForkFields, hooks:Seq<Effect>, count:usize, fd:u32)
+    requires fd < 3, builtins(fork.1,fd), count + 1 == fork.1.len(),
+        supervised_command::hook_run(hooks,count,Ok(())),
+        installed_hooks(child,fork,hooks), installed_from_command(child,fork),
+    ensures supervised_command::installed_image(child).4 == caller_pipe(fork.1),
+        caller_closed(fork.1,fd) ==> crate::exec_runtime::installed_fd(supervised_command::installed_image(child).3,fd) is None,
+{
+    supervised_command::successful_hooks(hooks,count);
+    if hooks.len() > 0 {
+        let image = supervised_command::installed_image(child);
+        let end = (child.table(),hooks.last()->Hook_3.1.1);
+        builtin_prefix(fork.1,hooks,end,count,hooks.len()-1,fd);
+        reveal(native_parent::restore_history);
+        assert(hooks.last()->Hook_3.1 == end);
+        crate::exec_runtime::installed_descriptor(image,(child.table(),image.4),image.5,fd);
     }
 }
 
@@ -1427,7 +1532,6 @@ enum ChildSide<C> { NoChild(i32), Terminal(i32,Ghost<ForkOrigin>,ChildTransfer<C
 #[cfg(pinned_response)]
 fn fork_child<
     K: ChildProjection, I: command_setup::Linux,
-    P: native_invocation::Linux,
     D: crate::launch::ParentDeath<Error = i32>,
     S: crate::signals::SignalIo<
         Error = i32, Mask = crate::native_delivery::Mask, Child = crate::native_signals::Action,
@@ -1435,7 +1539,7 @@ fn fork_child<
 >(
     io: &mut K, command: native_pipes::Command, config: child_setup::Configuration,
     env: Option<&supervised_command::Env>,
-    ids: &mut I, pipe: &mut P,
+    ids: &mut I,
     setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
     death: &mut D, signals: &mut S,
 ) -> (result: ChildSide<K::Child>)
@@ -1445,8 +1549,6 @@ fn fork_child<
         command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),
         old(death).phase() is BeforeRegistration,
         old(signals).phase() == crate::signals::Phase::Ready(setup@.saved().1,setup@.saved().2),
-        !(old(pipe).errno_state() is Pending),
-        old(pipe).image().1 != native_invocation::libc::SIG_ERR,
     ensures match result {
         ChildSide::NoChild(errno) => launch_trace(old(io).trace(),final(io).trace(),
             LaunchSide::Parent(Outcome::Error(errno))) && channel_endpoints(old(io).trace(),final(io).trace()) is None,
@@ -1462,6 +1564,11 @@ fn fork_child<
                 &&& invocation.fork_fields() == origin@.1
                 &&& supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(()))
                 &&& installed_hooks(&child,origin@.1,hooks)
+                &&& forall|fd:u32| fd < 3 && #[trigger] builtins(origin@.1.1,fd) ==> {
+                    let image = supervised_command::installed_image(&child);
+                    &&& image.4 == caller_pipe(origin@.1.1)
+                    &&& caller_closed(origin@.1.1,fd) ==> crate::exec_runtime::installed_fd(image.3,fd) is None
+                }
                 &&& installed_from_command(&child,origin@.1)
                 &&& installed_override(&child,origin@.4)
                 &&& supervised_command::installed_image(&child).5.0 == origin@.0.1
@@ -1493,15 +1600,23 @@ fn fork_child<
                 by {}
             }
             let end = supervised_child_command(io,output,Ghost(origin.1),command,config,env,
-                ids,child,&mut group,pipe,setup,death,signals);
+                ids,child,&mut group,setup,death,signals);
             proof {
                 if let Ok(ref state) = end {
                     let (child,invocation,hooks) = state@;
-                    assert(invocation.hooks@.len() > 0);
+                    assert(0 < invocation.hooks@.len() <= usize::MAX);
                     assert(invocation.fork_fields() == origin.1);
+                    assert(origin.1.1.len() == invocation.hooks@.len());
                     assert(supervised_command::installed_image(&child).5.0 == origin.0.1);
                     assert(supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(())));
                     retain_installed_lease(&child,&invocation,origin);
+                    assert forall|fd:u32| fd < 3 && #[trigger] builtins(origin.1.1,fd) implies {
+                        let image = supervised_command::installed_image(&child);
+                        &&& image.4 == caller_pipe(origin.1.1)
+                        &&& caller_closed(origin.1.1,fd) ==> crate::exec_runtime::installed_fd(image.3,fd) is None
+                    } by {
+                        installed_caller(&child,origin.1,hooks,(invocation.hooks@.len()-1) as usize,fd);
+                    }
                 }
                 assert(exists|observed:Seq<Event>| #[trigger] launch_trace(begin,observed,LaunchSide::Child { output })
                     && channel_origin(begin,observed) == Some(origin)

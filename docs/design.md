@@ -660,6 +660,13 @@ working directory and ordered caller hooks. A borrowed scratch lease adds
 one hook with its actual duplicated owner before the supervisor's final
 registration. Without that lease only the supervisor hook is added.
 
+Before the first hook the supervised child resets SIGPIPE to default. The
+first reset error stops launch. When only the built-in hooks run, successful
+exec inherits SIGPIPE ignored exactly when the caller requested it. Slots
+selected for closure stay closed across later lease setup when the lease
+descriptors are above stderr. The supervisor neither changes these slots
+nor touches SIGPIPE.
+
 The built-in restoration callback carries the observed caller state by value.
 It marks the selected standard slots close-on-exec in ascending order, treating
 an absent slot as closed, then restores an ignored SIGPIPE if requested. A
