@@ -9,8 +9,8 @@ use super::inheritance::{
 };
 use super::launch_channel;
 use super::native_commit::{
-    self, Abi, Call, Reply, arm, current_slots, extend as append_reply, fd_reply, fd_word,
-    finished as open_finished, interrupted as open_interrupted, musl_return, x86,
+    self, Abi, Call, OpenRequest, Reply, arm, current_slots, extend as append_reply, fd_reply,
+    fd_word, finished as open_finished, interrupted as open_interrupted, musl_return, x86,
 };
 use super::native_directory::{
     Slot as PhysicalSlot, Slots as PhysicalSlots, descriptors, has_slot, marked,
@@ -226,8 +226,10 @@ impl HookTarget for Command {
         self.hooks@.filter(|h: CommandHook| h is Lease).map_values(|h: CommandHook| h->Lease_0.owners())
     }
 
-    open spec fn lease_hook(&self,trailing:int) -> Option<Seq<Arc<Lease>>> {
-        captured_lease(self.fork_fields().1,trailing)
+    type Registration=CommandHook;
+    open spec fn registrations(&self)->Seq<CommandHook> { self.hooks@ }
+    open spec fn snapshot(entry:CommandHook)->Option<Hook<Lease>> {
+        match entry { CommandHook::Lease(hook) => Some(hook), _ => None }
     }
 
     fn install(&mut self, hook: Hook<Lease>) {
@@ -236,6 +238,7 @@ impl HookTarget for Command {
         let ghost owners = hook.owners();
         include!(concat!(env!("NATIVE_PARENT"), "/lease.rs"));
         proof {
+            assert(self.hooks@.drop_last() =~= prior);
             prior.lemma_filter_push(entry,|h: CommandHook| h is Lease);
             broadcast use Seq::lemma_push_map_commute;
         }
@@ -290,22 +293,21 @@ impl Command {
         result
     }
 
-    pub(super) proof fn lease_batch(&self,i:int)
-        requires 0 <= i < self.hooks@.len(), self.hooks@[i] is Lease,
-        ensures self.captures().contains(self.hooks@[i]->Lease_0.owners()),
+    pub(super) proof fn vacant(&self,i:int,table:DescriptorTable,slot:u32)
+        requires crate::inheritance::captured_bindings(self.captures(),table), !table.contains_key(slot),
+            0 <= i < self.hooks@.len(), self.hooks@[i] is Lease,
+        ensures !crate::inheritance::captured(self.hooks@[i]->Lease_0.owners(),slot),
     {
-        let lease = |h:CommandHook| h is Lease;
+        let lease=|h:CommandHook| h is Lease;
         self.hooks@.lemma_filter_contains(lease,i);
-        let hooks = self.hooks@.filter(lease);
-        let k = choose|k:int| 0 <= k < hooks.len() && hooks[k]==self.hooks@[i];
-        assert(self.captures()[k] == self.hooks@[i]->Lease_0.owners());
-        self.captures().lemma_index_contains(k);
+        let hooks=self.hooks@.filter(lease);
+        let k=choose|k:int| 0 <= k < hooks.len() && hooks[k]==self.hooks@[i];
+        assert(self.captures()[k]==self.hooks@[i]->Lease_0.owners());
     }
 
-    pub(super) proof fn preserves_lease_hook(&self, prior: &Self, entry: CommandHook)
-        requires self.hooks@ == prior.hooks@.push(entry),
-        ensures self.lease_hook(1) == prior.lease_hook(0),
-    { broadcast use Seq::lemma_push_map_commute; }
+    pub(super) open spec fn lease_hook(&self,trailing:int) -> Option<Seq<Arc<Lease>>> {
+        captured_lease(self.fork_fields().1,trailing)
+    }
 
     pub(super) proof fn preserves_captures(&self, prior: &Self, entry: CommandHook)
         requires !(entry is Lease), self.hooks@ == prior.hooks@.push(entry),
@@ -437,11 +439,19 @@ proof fn prepared_pair(before: DescriptorTable, after: DescriptorTable, child: C
     };
 }
 
-pub(super) open spec fn device_call(target: OpenTarget, path: Seq<u8>, flags: i32) -> Call {
+pub(super) open spec fn libc_call(target:OpenTarget, path:Seq<u8>, flags:i32, mode:u32) -> Call {
     match target {
-        OpenTarget::Gnu(abi) => Call::Open(if abi is Arm { 56 } else { 257 },Some(-100i32),path,flags as u32,0),
-        OpenTarget::Musl(abi) => super::native_commit::open_call(abi,path,flags as u32,0),
+        OpenTarget::Gnu(abi) => Call::Open(if abi is Arm { 56 } else { 257 },Some(-100i32),path,flags as u32,mode),
+        OpenTarget::Musl(abi) => native_commit::open_call(abi,path,flags as u32,mode),
     }
+}
+
+pub(super) open spec fn device_call(target:OpenTarget, path:Seq<u8>, flags:i32) -> Call {
+    libc_call(target,path,flags,0)
+}
+
+pub(super) open spec fn marker_call(target:OpenTarget,path:Seq<u8>) -> Call {
+    libc_call(target,path,0x800c1,0o600)
 }
 
 pub(super) open spec fn device_request(path:Seq<u8>, flags:i32) -> bool {
@@ -449,14 +459,15 @@ pub(super) open spec fn device_request(path:Seq<u8>, flags:i32) -> bool {
         || path == b"/dev/tty"@ && flags == 0x80100
 }
 
-pub(super) proof fn device_cloexec(target:OpenTarget, path:Seq<u8>, flags:i32)
-    requires device_request(path,flags),
-    ensures (device_call(target,path,flags)->Open_3 & 0x80000u32) != 0,
+pub(super) proof fn open_cloexec(target:OpenTarget, path:Seq<u8>, flags:i32, mode:u32)
+    requires device_request(path,flags) || flags==0x800c1,
+    ensures (libc_call(target,path,flags,mode)->Open_3 & 0x80000u32) != 0,
+        (flags as u32 & 0x80000u32) != 0,
 {
-    let raw = device_call(target,path,flags)->Open_3;
+    let raw = libc_call(target,path,flags,mode)->Open_3;
     let flags = flags as u32;
-    assert((raw & 0x80000u32) != 0) by (bit_vector)
-        requires flags == 0x80000u32 || flags == 0x80001u32 || flags == 0x80100u32,
+    assert((raw & 0x80000u32) != 0 && (flags & 0x80000u32) != 0) by (bit_vector)
+        requires flags == 0x80000u32 || flags == 0x80001u32 || flags == 0x80100u32 || flags == 0x800c1u32,
             raw == flags || raw == (flags | 0o400000u32) || raw == (flags | 0o100000u32);
 }
 
@@ -1152,19 +1163,96 @@ impl OpenOptions {
         include!(concat!(env!("NATIVE_PIPES"), "/null-write.rs"));
     }
 
+    fn mode(&mut self, mode:u32)
+        requires mode <= i32::MAX,
+        ensures *final(self) == (Self { mode: mode as i32, ..*old(self) }),
+    { include!(concat!(env!("NATIVE_PIPES"), "/open-mode.rs")); }
+
+    fn create_new(&mut self, create_new:bool)
+        ensures *final(self) == (Self { create_new, ..*old(self) }),
+    { include!(concat!(env!("NATIVE_PIPES"), "/open-create-new.rs")); }
+
     fn access(&self) -> (r: Option<i32>)
-        requires self.unchanged_defaults(), self.read != self.write,
+        requires !self.append, self.read != self.write,
         ensures r == Some(if self.read { 0 } else { 1 }),
     {
         include!(concat!(env!("NATIVE_PIPES"), "/null-access.rs"))
     }
 
     fn creation(&self) -> (r: Option<i32>)
-        requires self.unchanged_defaults(),
-        ensures r == Some(0),
+        requires !self.append, !self.create, !self.truncate, self.create_new ==> self.write,
+        ensures r == Some(if self.create_new { 0xc0i32 } else { 0i32 }),
     {
+        assert((64i32 | 128i32) == 0xc0i32) by(bit_vector);
         include!(concat!(env!("NATIVE_PIPES"), "/null-create.rs"))
     }
+}
+
+// Both stdio devices and scratch markers go through File::open_c. These
+// two constructors have custom_flags == 0 for both access masks.
+fn open_args(target: OpenTarget, opts:&OpenOptions) -> (r:(i32,i32))
+    requires !opts.append, !opts.create, !opts.truncate, opts.custom_flags==0,
+        opts.read != opts.write, opts.create_new ==> opts.write,
+    ensures r==(if opts.create_new {0x800c1i32} else if opts.read {0x80000i32} else {0x80001i32},opts.mode),
+{
+    let access=opts.access().unwrap();
+    let creation=opts.creation().unwrap();
+    let mask=match target {OpenTarget::Gnu(_)=>GNU_ACCMODE, OpenTarget::Musl(_)=>O_ACCMODE};
+    assert((0x80000i32 | access | creation | (0i32 & !mask)) ==
+        (if creation == 192 {0x800c1i32} else if access == 0 {0x80000i32} else {0x80001i32})) by (bit_vector)
+        requires (access == 0 || access == 1) && (creation == 0 || creation == 192 && access == 1);
+    include!(concat!(env!("NATIVE_PIPES"), "/open-args.rs"))
+}
+
+fn libc_request(target:OpenTarget,path:&[u8],flags:i32,mode:i32)->(r:OpenRequest<'_>)
+    requires flags==0x800c1 || device_request(path@,flags),
+    ensures r.call()==libc_call(target,path@,flags,if flags==0x800c1 {mode as u32} else {0u32}),
+{
+    let abi=target.architecture();
+    let flags_u32=flags as u32;
+    let tmpfile=if matches!(abi, Abi::Arm) { 0o20040000u32 } else { 0o20200000u32 };
+    assert(((flags_u32 & 0o100u32) != 0) == (flags_u32==0x800c1u32) && (flags_u32 & tmpfile) != tmpfile) by(bit_vector)
+        requires flags_u32 == 0x80000u32 || flags_u32 == 0x80001u32 || flags_u32 == 0x80100u32 || flags_u32==0x800c1u32,
+            tmpfile == 0o20040000u32 || tmpfile == 0o20200000u32;
+    match target {
+        OpenTarget::Gnu(_) => include!(concat!(env!("NATIVE_PIPES"), "/gnu-open.rs")),
+        OpenTarget::Musl(_) => include!(concat!(env!("NATIVE_PIPES"), "/musl-open.rs")),
+    }
+}
+
+pub(super) fn marker_request(target:OpenTarget,path:&[u8],write:bool,mode:u32,exclusive:bool)
+    -> (r:OpenRequest<'_>)
+    requires write, mode==0o600, exclusive,
+    ensures r.call()==marker_call(target,path@), (r.flags & 0x80000u32)!=0,
+{
+    let mut opts=OpenOptions::new();
+    opts.write(write);
+    opts.mode(mode);
+    opts.create_new(exclusive);
+    let (flags,actual)=open_args(target,&opts);
+    proof { open_cloexec(target,path@,flags,actual as u32); }
+    libc_request(target,path,flags,actual)
+}
+
+pub(super) fn repeat_open_cloexec(target:OpenTarget,fd:i64,flags:u32)->(r:bool)
+    ensures r==(target is Musl && fd>=0 && (flags & 0x80000u32)!=0),
+{
+    match target {
+        OpenTarget::Gnu(_) => false,
+        OpenTarget::Musl(_) => include!(concat!(env!("NATIVE_PIPES"), "/open-repeat.rs")),
+    }
+}
+
+pub(super) fn open_result(target:OpenTarget,raw:i64)->(r:Result<i32,i32>)
+    requires -4095 <= raw <= i32::MAX,
+    ensures fd_reply(r)==fd_word(raw),
+        r==if raw<0 {Err((-(raw as int)) as i32)} else {Ok(raw as i32)},
+{
+    let (value,error) = match target {
+        OpenTarget::Gnu(_) => gnu_return(raw),
+        OpenTarget::Musl(_) => musl_return(raw),
+    };
+    cvt_open(value,error)
 }
 
 pub(super) fn gnu_return(raw: i64) -> (r: (i32,i32))
@@ -1224,23 +1312,17 @@ fn open_once<K: DeviceKernel>(io: &mut K, path: &[u8], flags: i32, mode: i32) ->
             old(io).interruptions_left(device_call(old(io).target(),path@,flags)),
 {
     let target = io.open_target();
-    let abi = match target { OpenTarget::Gnu(abi) | OpenTarget::Musl(abi) => abi };
-    let flags_u32 = flags as u32;
-    let tmpfile = if matches!(abi, Abi::Arm) { 0o20040000u32 } else { 0o20200000u32 };
-    assert((flags_u32 & 0o100u32) == 0 && (flags_u32 & tmpfile) != tmpfile &&
-        (flags_u32 & 0x80000u32) == 0x80000u32) by(bit_vector)
-        requires flags_u32 == 0x80000u32 || flags_u32 == 0x80001u32 || flags_u32 == 0x80100u32,
-            tmpfile == 0o20040000u32 || tmpfile == 0o20200000u32;
-    proof { device_cloexec(target,path@,flags); io.descriptor_cut(); }
-    let raw = match target {
-        OpenTarget::Gnu(abi) => include!(concat!(env!("NATIVE_PIPES"), "/gnu-open.rs")),
-        OpenTarget::Musl(abi) => include!(concat!(env!("NATIVE_PIPES"), "/musl-open.rs")),
-    };
-    let (value,error) = match target {
-        OpenTarget::Gnu(_) => gnu_return(raw),
-        OpenTarget::Musl(_) => musl_return(raw),
-    };
-    cvt_open(value,error)
+    let request=libc_request(target,path,flags,mode);
+    let flags_u32=flags as u32;
+    proof { open_cloexec(target,path@,flags,0); io.descriptor_cut(); }
+    let raw=io.raw_open_device(request.opcode,request.start,request.path,request.flags,request.mode,Ghost(flags));
+    proof { io.descriptor_cut(); }
+    if repeat_open_cloexec(target,raw,flags_u32) {
+        let ghost allocated=*io;
+        repeat_cloexec(io,raw as i32,2,1);
+        proof { native_commit::retain(old(io),&allocated,io); }
+    }
+    open_result(target,raw)
 }
 
 }
@@ -1256,7 +1338,25 @@ pub(super) fn retry_device<K: DeviceKernel>(
     mode: i32,
 ) -> Result<i32, i32> {
     proof_decl! { let ghost start = io.history(); let ghost call = device_call(io.target(),path@,flags); }
-    include!(concat!(env!("NATIVE_PIPES"), "/device-retry.rs"))
+    #[verus_spec(invariant
+        open_interrupted(call,start,io.history()), start == old(io).history(),
+        native_commit::retains(old(io),io),
+        call == device_call(io.target(),path@,flags), io.target() == old(io).target(),
+        device_request(path@,flags), mode == 0o666,
+        native_commit::unchanged_slots(old(io),io),
+        io.pipe_history() == old(io).pipe_history(), io.null_device() == old(io).null_device(),
+        io.checks_ub() == old(io).checks_ub(),
+        decreases io.interruptions_left(call),
+    )]
+    loop {
+        proof_decl! { let ghost prior = *io; }
+        let answer = open_once(io, path, flags, mode);
+        proof! {
+            carry_device(old(io),&prior,io,path@,flags,fd_reply(answer));
+            append_reply(call,start,prior.history(),fd_reply(answer));
+        }
+        include!(concat!(env!("NATIVE_PIPES"), "/open-decision.rs"))
+    }
 }
 
 #[verus_spec(r =>
@@ -1277,7 +1377,7 @@ fn retry_null<K: Linux>(
     match result {
         Ok(slot) => {
             proof! {
-                device_cloexec(before.target(),path@,flags);
+                open_cloexec(before.target(),path@,flags,0);
                 let slots = current_slots(io);
                 assert(slots[slot as u32].descriptor.close_on_exec);
                 assert(io.table() =~= before.table().insert(slot as u32,slots[slot as u32].descriptor));
@@ -1300,12 +1400,7 @@ fn retry_null<K: Linux>(
         null_state(old(io),final(io),if opts.read { 0x80000 } else { 0x80001 },r),
 )]
 fn open_null<K: Linux>(io: &mut K, path: &[u8], opts: &OpenOptions) -> Result<FileDesc, K::Error> {
-    let access = opts.access().unwrap();
-    let creation = opts.creation().unwrap();
-    proof! {
-        assert((0x80000i32 | 1i32 | 0i32 | (0i32 & !0o10000003i32)) == 0x80001i32) by (bit_vector);
-        assert((0x80000i32 | 0i32 | 0i32 | (0i32 & !0o10000003i32)) == 0x80000i32) by (bit_vector);
-    }
+    let (flags, mode) = open_args(io.open_target(), opts);
     include!(concat!(env!("NATIVE_PIPES"), "/null-open.rs"))
 }
 

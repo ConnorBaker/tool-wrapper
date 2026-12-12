@@ -47,7 +47,7 @@ runCommand "rust-linux-strong-owners" { } ''
   # The same pinned decrement/last-drop branch on a live captured Arc.
   sed -e 's/if self.fetch_sub(1, Release) != 1 {/let prior = io.fetch_release(owner, 1);\n        if prior != 1 {/' \
     -e 's/return;/return prior;/' -e 's/self.acquire(Acquire)/proof_decl! { let ghost after_fetch = *io; } io.acquire_last(owner, prior)/' \
-    -e 's/self.drop_slow();/proof_decl! { let ghost before_close = *io; }\n        io.drop_file(owner, prior);\n        proof! { retain(old(io),\&after_fetch,\&before_close); retain(old(io),\&before_close,io); }\n        prior/' "$out/drop.rs" > "$out/drop-occurrence.rs"
+    -e 's/self.drop_slow();/proof_decl! { let ghost before_close = *io; }\n        io.drop_file(owner);\n        proof! { retain(old(io),\&after_fetch,\&before_close); retain(old(io),\&before_close,io); }\n        prior/' "$out/drop.rs" > "$out/drop-occurrence.rs"
 
   # The compiler drops Command's initialized fields in declaration order.
   # The callback field owns Vec<Box<dyn FnMut>>, whose pinned Drop passes
@@ -68,7 +68,7 @@ runCommand "rust-linux-strong-owners" { } ''
   wrapper=${src}/src
   grep -Fxq 'pub type InputFiles = staged::Owners<Arc<File>>;' "$wrapper/files.rs"
   grep -Fxq '        owned.extend_from_slice(files);' "$wrapper/files/inheritance.rs"
-  grep -Fxq '    let owner = Arc::new(duplicate.above_stdio(lease)?);' "$wrapper/files/inheritance.rs"
+  grep -Fxq '        files: HookFiles::Owned(duplicate.above_stdio(lease)?),' "$wrapper/files/inheritance.rs"
   grep -Fxq '    move || installed.enable()' "$wrapper/files/hook.rs"
   for file in "$out"/*.rs; do test -s "$file"; done
 ''

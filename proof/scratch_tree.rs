@@ -39,7 +39,7 @@ verus! {
     }
 
     spec fn opened(fd:Result<i32,i32>)->Option<i32> { match fd { Ok(s)=>Some(s),Err(_)=>None } }
-    proof fn from_walk<S:Finite,A:Actions>(from:DirectoryFrame<S>,to:DirectoryFrame<S>,prior:A,next:A,parent:Option<i32>,name:Seq<u8>,r:Reply)
+    proof fn from_walk<S:Reader,A:Actions>(from:DirectoryFrame<S>,to:DirectoryFrame<S>,prior:A,next:A,parent:Option<i32>,name:Seq<u8>,r:Reply)
         requires walked(from,to,prior,next,parent,name,r),
         ensures shape(Level{parent,name,slot:opened(to.request().unwrap().2),calls:next.calls().skip(prior.calls().len() as int),reply:r}),
     {
@@ -127,25 +127,7 @@ verus! {
         + crate::native_fdopendir::Directory<Stream=Self::Cursor>
         + crate::native_dirstream::release::Streams
     {
-        type Cursor: Finite;
-
-        // Within a normally returning traversal, close of an owned DIR
-        // reports success or EINTR. Other reports take the Rust panic path.
-        proof fn returning_close(&self,after:&Self,target:Target,handle:usize,fd:i32,raw:i64)
-            requires self.returning_context(),
-                after.events()==self.events()+native_dirstream::release::release_order(target,handle,fd,raw),
-            ensures raw==0 || raw==-(native_dirstream::EINTR as i64);
-
-        // A buffered record can outlive the named entry it observed.
-        proof fn enumerated(&self, before:Self::Cursor, after:Self::Cursor,
-            row:crate::native_readdir::Record, directory:&NativeDirectory<Self::Cursor>,
-            target:Target, start:nat, initial:native_unlink::Entries)
-            requires native_directory::sample(before,after,Some(row)),
-                directory.cursor()==after, directory.live(self.slots(),self.allocations(),target),
-                self.frame().stable, start<=self.frame().unlinks.len(),
-                physical(initial,self.frame().unlinks.skip(start as int),self.frame().entries),
-                prepare::component(row.name@),
-            ensures initial.contains_key((directory.object(),row.name@));
+        type Cursor: Reader;
     }
 
     pub(in crate::scratch_lease) open spec fn storage_frame<B:Journal>(before:&B,after:&B)->bool {
@@ -211,16 +193,6 @@ verus! {
             requires self.accounted(),
             ensures self.kernel.returning_context(),
         {}
-
-        pub(super) proof fn scanned(&self,directory:&NativeDirectory<B::Cursor>, before:B::Cursor,
-            row:crate::native_readdir::Record)
-            requires self.accounted(),
-                native_directory::sample(before,directory.cursor(),Some(row)),
-                directory.live(self.kernel.slots(),self.kernel.allocations(),self.target),prepare::component(row.name@),
-            ensures self.origin@.contains_key((directory.object(),row.name@)),
-        {
-            self.kernel.enumerated(before,directory.cursor(),row,directory,self.target,self.scope_start@,self.origin@);
-        }
 
         pub(super) proof fn binding_view(&self)
             ensures self.bindings()==crate::native_unlink::bindings(&self.kernel),
@@ -582,7 +554,7 @@ verus! {
 
     // A capture from the public named operation also covers a failed first
     // lstat or a root symlink, neither of which enters the directory walker.
-    proof fn from_root<S:Finite,A:Actions>(sample:(Location,Result<Stat,i32>),from:DirectoryFrame<S>,to:DirectoryFrame<S>,prior:A,next:A,name:Seq<u8>,r:Reply)
+    proof fn from_root<S:Reader,A:Actions>(sample:(Location,Result<Stat,i32>),from:DirectoryFrame<S>,to:DirectoryFrame<S>,prior:A,next:A,name:Seq<u8>,r:Reply)
         requires root_result(sample,from,to,prior,next,name,r),
         ensures shape(Level{parent:None,name,slot:match sample.1 {
                     Ok(s) if s.mode & 0o170000 != 0o120000 => opened(to.request().unwrap().2),_=>None
@@ -1033,18 +1005,18 @@ verus! {
         pub(super) closed spec fn at_level(&self,parent:Option<i32>,name:Seq<u8>,depth:nat)->bool {
             let scope=self.kernel.frame().scope;
             native_dirstream::addressed(self.bindings(),parent,name,Some(scope.root)) matches Some(key) &&
-                scope.names.contains_key(key) && scope.names[key].len()+depth==scope.height
+                scope.names.contains_key(key) && scope.names[key].len()+depth==scope.height+1
         }
 
         pub(super) proof fn resolved_level(&self,stream:LiveDirectory,depth:nat)
             requires stream.anchored(self.bindings(),root(&self.kernel)), self.at_level(stream.parent,stream.path@,depth),
-            ensures self.kernel.frame().scope.names[stream.entry@].len()+depth==self.kernel.frame().scope.height,
+            ensures self.kernel.frame().scope.names[stream.entry@].len()+depth==self.kernel.frame().scope.height+1,
         {}
 
         pub(super) proof fn returned_level(&self,stream:LiveDirectory,name:Seq<u8>,depth:nat)
             requires self.accounted(),self.owns(stream), stream.live(self.bindings()),
-                stream.fd>=0,prepare::component(name),self.origin@.contains_key((stream.object@,name)),
-                self.kernel.frame().scope.names[stream.entry@].len()+depth==self.kernel.frame().scope.height,
+                stream.fd>=0,prepare::component(name),
+                self.kernel.frame().scope.names[stream.entry@].len()+depth==self.kernel.frame().scope.height+1,
             ensures depth>0, self.permits(Some(stream.fd),name),
                 self.at_level(Some(stream.fd),name,(depth-1) as nat),
         {
@@ -1053,7 +1025,7 @@ verus! {
             let key=(stream.object@,name);
             assert(in_scope(scope,key));
             assert(scope.names[key]==scope.names[stream.entry@].push(name));
-            assert(scope.names[key].len()<=scope.height);
+            assert(scope.names[stream.entry@].len()<=scope.height);
         }
 
         pub(super) closed spec fn owns(&self,stream:crate::native_dirstream::LiveDirectory)->bool {
@@ -1281,7 +1253,9 @@ verus! {
         let ghost saved=kernel;
         let ghost cut=kernel.frame().unlinks.len();
         let ghost origin=kernel.frame().entries;
-        let depth=Ghost((scope.height-scope.target.len()) as nat);
+        // A record may name an absent child. Charge that final lookup to
+        // the open parent. Only an existing directory can descend again.
+        let depth=Ghost((scope.height+1-scope.target.len()) as nat);
         let mut dir=Directory::<B>::new(depth);
         let mut io=Recursive {
             kernel,target:libc,scope_start:Ghost(cut),origin:Ghost(origin),

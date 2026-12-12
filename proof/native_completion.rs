@@ -8,7 +8,7 @@ use crate::native_wait::Error;
 use crate::scratch_diagnostic::Formatter;
 use crate::scratch_lease::{
     ReleaseKernel,
-    public::{ProducerScratch, ReleaseCut, drop_owner, release_ready, used_owner},
+    public::{ProducerScratch, ReleaseCut, drop_owner, holds_owner, release_ready, used_owner},
 };
 use vstd::prelude::*;
 
@@ -20,11 +20,10 @@ pub(crate) trait CallbackEffects<C>: ReleaseKernel + native_diagnostic::Actor<St
     spec fn completed(&self,before:&Self,callback:C,result:Result<(),Error>) -> bool;
 
     // The callback's destructor can change the namespace before release.
-    // Rust ownership keeps the original live file and the caller provides
-    // stable bindings during the cleanup that follows the returning cut.
+    // Only the still-borrowed descriptor must survive that opaque effect.
     fn discard_callback(&mut self,callback:C,protected:Ghost<ProducerScratch>)
         ensures final(self).discarded(old(self),callback), native_commit::retains(old(self),final(self)),
-            release_ready(old(self),protected@) ==> release_ready(final(self),protected@);
+            holds_owner(old(self),protected@) ==> holds_owner(final(self),protected@);
 
     fn complete_callback(&mut self,callback:C) -> (reply:Result<(),Error>)
         ensures final(self).completed(old(self),callback,reply), native_commit::retains(old(self),final(self));

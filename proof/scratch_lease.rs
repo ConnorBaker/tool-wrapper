@@ -211,6 +211,12 @@ verus! {
     }
 
     trait ReleaseKernel: Branch + PathKernel + acquisition::Blocking {
+        // Observe the namespace only at cleanup, after returning opaque
+        // destructors. Reframing the path performs no descriptor operation.
+        fn cleanup_view(&mut self,path:&[u8],owner:&Owner)
+            requires !path@.contains(0u8), live(descriptor_view(old(self)),*owner),
+            ensures native_commit::unchanged_history(old(self),final(self)), native_ready(final(self),path@);
+
         // Live Linux lookup of "." inherits the directory object from the
         // borrowed base and allocates a fresh descriptor on success.
         fn reopen_at(&mut self,target:Target,request:OpenRequest<'_>,owner:&Owner)->(raw:i64)
@@ -402,6 +408,9 @@ verus! {
     fn descriptor_status<K:ReleaseKernel>(kernel:&mut K,target:Target,file:&Owner)->(r:Result<Stat,i32>)
         requires live(descriptor_view(old(kernel)),*file), file.slot()<=i32::MAX,
         ensures status::preserved(old(kernel),final(kernel)),
+            exists|receipt:native_fd_status::Receipt|
+                #[trigger] native_fd_status::recorded(old(kernel),final(kernel),receipt) &&
+                native_fd_status::observed(target,old(kernel).linked(),file.slot() as i32,receipt,r),
             r matches Ok(info) ==> (info.dev,info.ino)==K::inode(file.description()),
     {
         let (answer,_receipt)=native_fd_status::fstat(kernel,target,file.raw());

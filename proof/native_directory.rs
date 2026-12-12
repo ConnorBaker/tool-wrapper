@@ -15,6 +15,8 @@ verus! {
 pub(super) struct Slot {
     pub descriptor: Descriptor,
     pub directory: Option<nat>,
+    // Only an exclusively held marker has a stable metadata view.
+    pub stable_marker: Option<crate::prepare::MarkerFile>,
 }
 
 pub(super) type Slots = Map<u32, Slot>;
@@ -160,17 +162,10 @@ impl<S: ScanState> NativeDirectory<S> {
     pub(super) open spec fn handle(&self) -> usize { self.cursor().key() }
     pub(super) open spec fn object(&self) -> nat { self.original().directory.unwrap() }
     pub(super) fn number(&self) -> (fd:i32) ensures fd == self.descriptor() { self.fd }
-}
-
-impl<S: Reader> NativeDirectory<S> {
-    pub(super) fn read(&mut self) -> (r: Option<Record>)
-        requires crate::native_readdir::valid(old(self).cursor()),
-        ensures crate::native_readdir::result(old(self).cursor(),final(self).cursor(),r),
-            final(self).descriptor() == old(self).descriptor(), final(self).original() == old(self).original(),
-            final(self).handle() == old(self).handle(),
-    {
-        crate::native_readdir::read(&mut self.scan)
-    }
+    pub(super) fn reader(&mut self)->(r:&mut S)
+        ensures *r==old(self).cursor(), *final(r)==final(self).cursor(),
+            final(self).descriptor()==old(self).descriptor(), final(self).original()==old(self).original(),
+    { &mut self.scan }
 }
 
 pub(super) open spec fn sample<S: Reader>(before:S, after:S, row:Option<Record>)->bool {
@@ -179,24 +174,7 @@ pub(super) open spec fn sample<S: Reader>(before:S, after:S, row:Option<Record>)
         crate::native_readdir::same_buffer(before,reset) && reset.error()==0
 }
 
-// The finite-rank premise concerns the actual stream. It applies only to
-// positive records obtained from the buffered index or the next kernel
-// batch, with the same descriptor and DIR allocation.
-pub(super) trait Finite:Reader {
-    spec fn remaining(&self)->nat;
-    proof fn next_record(&self,after:&Self,row:Record)
-        requires sample(*self,*after,Some(row)),
-        ensures after.remaining()<self.remaining();
-}
-
-pub(super) proof fn name_bytes<S:Reader>(before:S, after:S, row:Record)
-    requires sample(before,after,Some(row)), crate::native_readdir::valid(before),
-    ensures row.name@.len()>0 && !row.name@.contains(0u8) && !row.name@.contains(b'/'),
-{
-
-}
-
-fn sample_row<S:Reader>(scan:&mut S)->(r:Option<Record>)
+pub(super) fn sample_row<S:Reader>(scan:&mut S)->(r:Option<Record>)
     requires crate::native_readdir::valid(*old(scan)),
     ensures sample(*old(scan),*final(scan),r),
         crate::native_readdir::valid(*final(scan)),
@@ -204,24 +182,6 @@ fn sample_row<S:Reader>(scan:&mut S)->(r:Option<Record>)
         final(scan).key()==old(scan).key(),
 {
     include!(concat!(env!("NATIVE_DIRSTREAM"), "/read-with-reset.rs"))
-}
-
-impl<S:Finite> NativeDirectory<S> {
-    pub(super) fn read_scoped(&mut self)->(r:(Option<Record>,i32))
-        requires crate::native_readdir::valid(old(self).cursor()),
-        ensures sample(old(self).cursor(),final(self).cursor(),r.0),
-            final(self).descriptor()==old(self).descriptor(), final(self).original()==old(self).original(),
-            final(self).handle()==old(self).handle(), final(self).cursor().libc()==old(self).cursor().libc(),
-            final(self).cursor().descriptor()==old(self).cursor().descriptor(),
-            crate::native_readdir::valid(final(self).cursor()), r.1==final(self).cursor().error(),
-            r.0 is Some ==> final(self).cursor().remaining()<old(self).cursor().remaining(),
-    {
-        let ghost initial=self.scan;
-        let row=sample_row(&mut self.scan);
-        proof { if row is Some {initial.next_record(&self.scan,row.unwrap());} }
-        let errno=self.scan.errno();
-        (row,errno)
-    }
 }
 
 pub(super) struct Admission<S,F> {
@@ -273,13 +233,14 @@ pub(super) fn fdreaddir<K:Directory+release::Streams>(io:&mut K,target:Target,fd
 pub(super) fn retire<K:release::Streams,S:ScanState>(
     io:&mut K,target:Target,dir:NativeDirectory<S>,
 ) -> (r:release::Report)
-    requires old(io).returning_context(), dir.live(old(io).slots(),old(io).allocations(),target),
+    requires dir.live(old(io).slots(),old(io).allocations(),target),
     ensures crate::native_commit::retains(old(io),final(io)),
-        final(io).frame() == old(io).frame(), final(io).returning_context(),
+        final(io).frame() == old(io).frame(), final(io).returning_context() == old(io).returning_context(),
         final(io).slots() == old(io).slots().remove(dir.descriptor() as u32),
         final(io).allocations() == old(io).allocations().remove(dir.handle()),
         final(io).events() == old(io).events()+release::release_order(target,dir.handle(),dir.descriptor(),r.raw),
         -4095 <= r.raw <= 0, r.status == release::status(target,r.raw),
+        old(io).returning_context() ==> r.destructor == release::Destructor::Returned,
         r.destructor == match r.status {
             Ok(()) => release::Destructor::Returned,
             Err(e) if e == native_dirstream::EINTR => release::Destructor::Returned,

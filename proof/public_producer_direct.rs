@@ -535,14 +535,9 @@ spec fn launch_cut<K,S,C,const MUSL:bool>(
     where K:NativeIo+StderrActor<Child=S>, S:native_child::Kernel, C:DiscardEditor<Io=K>,
 {
     let (admitted,report,release,retired) = run;
-    &&& release.session(&admitted,&command,false,caller,report)
-    &&& !(release.stage is LeaseFailed)
-    &&& *signals == release.restored
+    &&& release.returned(&admitted,&command,None,caller,report,&retired)
+    &&& *signals == release.restored && release.diagnostic is None
     &&& report.outcome matches launch::CommandResult::Exited(status) ==> crate::owned_wait_status(release.stage,status)
-    &&& release.command.identity@ == command.identity@
-    &&& release.diagnostic is None
-    &&& command_drop::complete(release.command.hooks@,release.callbacks.0,release.retiring.table(),release.callbacks.1)
-    &&& retired.table() == crate::native_pipes::retire_configured_stdio(release.callbacks.1,&release.command)
     &&& retains(&admitted,&retired) && retains(&retired,scope)
     &&& if clean_zero(report) { *scope == retired } else { editor.discarded(&retired,scope) }
 }

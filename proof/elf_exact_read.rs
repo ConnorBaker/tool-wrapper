@@ -56,7 +56,8 @@ pub(super) open spec fn error_prefix(
 pub(super) trait Reader {
     spec fn image(&self) -> Seq<u8>;
     open spec fn descriptor(&self) -> i32 { 0 }
-    open spec fn descriptor_frame(&self) -> (u32,int,int,bool,int) { (0,0,0,false,0) }
+    type Frame;
+    spec fn descriptor_frame(&self) -> Self::Frame;
     spec fn calls(&self) -> Seq<Call>;
     spec fn read_interruptions(&self) -> nat;
     open spec fn permitted_calls(&self) -> ISet<Seq<Call>> { ISet::full() }
@@ -234,6 +235,8 @@ impl OneByte {
 }
 
 impl Reader for OneByte {
+    type Frame = ();
+    closed spec fn descriptor_frame(&self) -> Self::Frame { () }
     closed spec fn image(&self) -> Seq<u8> { seq![self.byte] }
     closed spec fn calls(&self) -> Seq<Call> { self.reads@ }
     closed spec fn read_interruptions(&self) -> nat { 0 }

@@ -91,9 +91,12 @@ verus! {
         spec fn native_target(&self) -> Target;
         fn target(&self) -> (r:Target)
             ensures r == self.native_target();
+        // Pinned fastrand uses a thread-local generator, initialized on Linux
+        // from Instant and the thread ID. Assume no descriptor events on return.
         fn initial_seed(&mut self) -> u64
             ensures final(self).mkdirs() == old(self).mkdirs(),
-                final(self).native_target() == old(self).native_target();
+                final(self).native_target() == old(self).native_target(),
+                native_commit::unchanged_history(old(self),final(self));
     }
 
     pub(super) type Call = native_mkdir::Observation;
@@ -202,6 +205,7 @@ fn make_dir<I: Create>(
         !base@.contains(0), !prefix@.contains(0), suffix.len() == 0, random_len == NUM_RAND_CHARS,
         !disable_cleanup, component(prefix@),
     ensures created(final(io).mkdirs(),base@,prefix@,old(io).native_target(),permissions.unwrap_or(0o777),r),
+        native_commit::unchanged_history(old(io),final(io)),
         r is Ok ==> native_mkdir::at_latest(final(io)),)]
 fn create_helper<I: Create>(
     io: &mut I,
@@ -217,6 +221,7 @@ fn create_helper<I: Create>(
     let mode = permissions.unwrap_or(0o777);
     let mut state = pinned!("rng-init.rs");
     #[verus_spec(iter => invariant
+        native_commit::unchanged_history(old(io),io),
         io.mkdirs().len() == iter.index(), target == old(io).native_target(), suffix.len() == 0, !disable_cleanup,
         random_len == NUM_RAND_CHARS, num_retries == NUM_RETRIES, component(prefix@), mode == permissions.unwrap_or(0o777),
         !base@.contains(0), !prefix@.contains(0),
@@ -282,6 +287,7 @@ impl<'a> Builder<'a> {
             self.suffix.len() == 0, self.random_len == NUM_RAND_CHARS, !self.disable_cleanup,
             component(self.prefix@), !self.prefix@.contains(0),
         ensures created(final(io).mkdirs(),dir@,self.prefix@,old(io).native_target(),self.permissions.unwrap_or(0o777),r),
+            native_commit::unchanged_history(old(io),final(io)),
             r is Ok ==> native_mkdir::at_latest(final(io)),
     { pinned!("tempdir.rs") }
 }
@@ -382,6 +388,7 @@ impl TempDir {
 #[verus_spec(r => requires old(io).mkdirs().len() == 0, parent.len() > 0, parent@[0] == b'/', component(stem@),
         !parent@.contains(0), !stem@.contains(0),
     ensures created(final(io).mkdirs(),parent@,stem@,old(io).native_target(),mode,r),
+        native_commit::unchanged_history(old(io),final(io)),
         r is Ok ==> native_mkdir::at_latest(final(io)),
         r matches Ok(owner) ==> !owner.disable_cleanup && !owner.path@.contains(0) &&
             child_named(owner.path@,parent@,stem@),)]
@@ -543,6 +550,7 @@ pub(super) fn reserve_native<W:WorkingDirectory<Error=i32>,S:PathIo,M:Create>(cw
     requires old(cwd).observations().len() == 0, old(stat).history().len() == 0, old(mkdir).mkdirs().len() == 0,
         abi == old(mkdir).native_target().abi(),
     ensures reserved(input@,old(mkdir).native_target(),final(cwd).observations(),final(stat).history(),final(mkdir).mkdirs(),r),
+        native_commit::unchanged_history(old(mkdir),final(mkdir)),
         r is Ok ==> native_mkdir::at_latest(final(mkdir)),
         cwd_effect(*old(cwd),*final(cwd)),
 {

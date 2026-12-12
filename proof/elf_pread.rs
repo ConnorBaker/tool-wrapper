@@ -13,7 +13,8 @@ pub(crate) type Call = Raw<usize>;
 
 pub(crate) trait Kernel: OpenFile {
     spec fn fd(&self) -> i32;
-    open spec fn read_frame(&self) -> int { 0 }
+    type ReadFrame;
+    spec fn read_frame(&self) -> Self::ReadFrame;
     spec fn allowed(&self) -> ISet<Seq<Call>>;
     spec fn calls(&self) -> Seq<Call>;
     spec fn errno_reads(&self) -> nat;
@@ -55,7 +56,8 @@ pub(crate) struct Scoped<K: Kernel>(pub(crate) K);
 impl<K: Kernel> exact::Reader for Scoped<K> {
     open spec fn image(&self) -> Seq<u8> { self.0.bytes() }
     closed spec fn descriptor(&self) -> i32 { self.0.fd() }
-    open spec fn descriptor_frame(&self) -> (u32,int,int,bool,int) {
+    type Frame = (u32,int,int,bool,K::ReadFrame);
+    open spec fn descriptor_frame(&self) -> Self::Frame {
         (self.0.slot(),self.0.description(),self.0.offset(),self.0.close_on_exec(),self.0.read_frame())
     }
     closed spec fn calls(&self) -> Seq<exact::Call> { project(self.0.fd(),self.0.calls()) }

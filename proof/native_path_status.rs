@@ -2,7 +2,7 @@
 use crate::{
     native_commit::Abi,
     native_directory::{Physical, has_slot},
-    native_directory_stat::AT_EMPTY_PATH,
+    native_directory_stat::{AT_EMPTY_PATH, Observed},
     native_fcntl::{self, Target},
     native_metadata::{self, Stat},
     unix_path::prefix,
@@ -66,7 +66,7 @@ pub(super) trait History:Physical + Sized {
     spec fn linked(&self)->bool;
 }
 
-pub(super) trait Kernel:History {
+pub(super) trait Kernel:History + Observed {
 
     // Pinned GNU dirfd loads the fd field of the same live DIR object.
     fn dirfd_field(&self,handle:usize)->(r:i32)
@@ -79,16 +79,16 @@ pub(super) trait Kernel:History {
     // The cache is shared by std. The atomics provide the values observed
     // by this invocation, allowing concurrent observations of prior stores.
     fn cache_load(&mut self)->(r:Cache)
-        ensures unchanged(old(self),final(self)),
+        ensures frame(old(self),final(self)),
             final(self).status_history()==old(self).status_history().push(Observation::CacheLoad(r));
 
     fn cache_store(&mut self,value:Cache)
-        ensures unchanged(old(self),final(self)),
+        ensures frame(old(self),final(self)),
             final(self).status_history()==old(self).status_history().push(Observation::CacheStore(value));
 
     fn statx_word(&mut self,opcode:u32,base:i32,path:Option<&[u8]>,flags:u32,mask:u32)->(r:Raw<Statx>)
         requires safe_path(path),
-        ensures unchanged(old(self),final(self)), initialized(r),
+        ensures frame(old(self),final(self)), initialized(r),
             path is None ==> r.word<0,
             extended_reply(r) matches Ok(info) ==> (bytes(path)==Some(Seq::empty()) && flags==AT_EMPTY_PATH)
                 ==> native_metadata::matches(old(self),base,info),
@@ -98,7 +98,7 @@ pub(super) trait Kernel:History {
 
     fn statat_word(&mut self,opcode:u32,base:i32,path:Option<&[u8]>,flags:u32)->(r:Raw<Stat>)
         requires safe_path(path),
-        ensures unchanged(old(self),final(self)), initialized(r),
+        ensures frame(old(self),final(self)), initialized(r),
             path is None ==> r.word<0,
             raw_result(r) matches Ok(info) ==> (bytes(path)==Some(Seq::empty()) && flags==AT_EMPTY_PATH)
                 ==> native_metadata::matches(old(self),base,info),
@@ -107,7 +107,7 @@ pub(super) trait Kernel:History {
 
     fn lstat_word(&mut self,opcode:u32,path:&[u8])->(r:Raw<Stat>)
         requires !path@.contains(0u8),
-        ensures unchanged(old(self),final(self)), initialized(r),
+        ensures frame(old(self),final(self)), initialized(r),
             final(self).status_history()==old(self).status_history().push(
                 Observation::Legacy(Call::Lstat(opcode,path@),r));
 }
@@ -122,6 +122,10 @@ pub(super) open spec fn preserved<K:Physical>(before:&K,after:&K)->bool {
 
 pub(super) open spec fn unchanged<K:History>(before:&K,after:&K)->bool {
     preserved(before,after) && before.linked()==after.linked()
+}
+
+pub(super) open spec fn frame<K:History + Observed>(before:&K,after:&K)->bool {
+    unchanged(before,after) && before.metadata()==after.metadata()
 }
 
 pub(super) open spec fn initialized<S>(raw:Raw<S>)->bool {
@@ -163,7 +167,7 @@ fn decode<S>(target:Target,raw:Raw<S>)->(r:Result<S,i32>)
 fn legacy_at<K:Kernel>(io:&mut K,target:Target,base:i32,path:Option<&[u8]>,flags:u32)
     ->(r:Result<Stat,i32>)
     requires safe_path(path),
-    ensures unchanged(old(io),final(io)),
+    ensures frame(old(io),final(io)),
         r matches Ok(info) ==> (bytes(path)==Some(Seq::empty()) && flags==AT_EMPTY_PATH)
             ==> native_metadata::matches(old(io),base,info),
         final(io).status_history().last() matches Observation::Legacy(call,raw) &&
@@ -180,7 +184,7 @@ fn legacy_at<K:Kernel>(io:&mut K,target:Target,base:i32,path:Option<&[u8]>,flags
 
 fn legacy_named<K:Kernel>(io:&mut K,target:Target,path:&[u8])->(r:Result<Stat,i32>)
     requires !path@.contains(0u8),
-    ensures unchanged(old(io),final(io)),
+    ensures frame(old(io),final(io)),
         final(io).status_history().last() matches Observation::Legacy(call,raw) &&
             final(io).status_history()==old(io).status_history().push(Observation::Legacy(call,raw)) &&
             call==legacy_path(target,path@) && r==raw_result(raw),
@@ -241,8 +245,12 @@ fn device_parts(encoded:u64)->(parts:(u32,u32))
 }
 
 fn emulate(raw:Stat)->(r:Stat)
-    ensures r==emulated(raw),
+    ensures r==emulated(raw), raw.links<=u32::MAX ==> native_metadata::marker_stat(r)==native_metadata::marker_stat(raw),
 {
+    // The GNU emulation narrows nlink to the kernel kstat width and
+    // keeps all file type bits in the narrowed mode.
+    let ghost mode=raw.mode;
+    assert((mode & 0o170000u32)==(((mode as u16) as u32) & 0o170000u32)) by(bit_vector);
     let encoded=raw.dev;
     let (major,minor)=device_parts(encoded);
     let device=make_device(major,minor);
@@ -286,7 +294,7 @@ pub(super) closed spec fn extended_call(
 fn native_statx<K:Kernel>(io:&mut K,target:Target,base:i32,path:Option<&[u8]>,flags:u32)
     ->(r:(Result<Stat,i32>,Ghost<Seq<Observation>>))
     requires target is Gnu, safe_path(path), valid_flags(flags),
-    ensures unchanged(old(io),final(io)), final(io).status_history()==old(io).status_history()+r.1@,
+    ensures frame(old(io),final(io)), final(io).status_history()==old(io).status_history()+r.1@,
         r.0 matches Ok(info) ==> (bytes(path)==Some(Seq::empty()) && flags==AT_EMPTY_PATH)
             ==> native_metadata::matches(old(io),base,info),
         extended_call(r.1@,target.abi(),old(io).linked(),base,bytes(path),flags,r.0),
@@ -384,7 +392,7 @@ proof fn conclude(
 
 pub(super) fn try_statx<K:Kernel>(io:&mut K,target:Target,base:i32,path:&[u8],flags:u32)->(r:Option<Result<Stat,i32>>)
     requires target is Gnu, !path@.contains(0u8), valid_flags(flags),
-    ensures unchanged(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
+    ensures frame(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
         r matches Some(Ok(info)) ==> (path@.len()==0 && flags==AT_EMPTY_PATH)
             ==> native_metadata::matches(old(io),base,info),
         statx_schedule(final(io).status_history().skip(old(io).status_history().len() as int),target.abi(),old(io).linked(),base,path@,flags,r),
@@ -456,7 +464,7 @@ pub(super) proof fn named_source(
 
 fn status<K:Kernel>(io:&mut K,target:Target,base:Option<i32>,path:&[u8])->(r:Result<Stat,i32>)
     requires !path@.contains(0u8), base is Some ==> target is Gnu,
-    ensures unchanged(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
+    ensures frame(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
         at_observed(target,old(io).linked(),base,path@,final(io).status_history().skip(old(io).status_history().len() as int),r),
 {
     let ghost initial=io.status_history();
@@ -482,7 +490,7 @@ fn status<K:Kernel>(io:&mut K,target:Target,base:Option<i32>,path:&[u8])->(r:Res
 
 pub(super) fn lstat<K:Kernel>(io:&mut K,target:Target,path:&[u8])->(r:Result<Stat,i32>)
     requires !path@.contains(0u8),
-    ensures unchanged(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
+    ensures frame(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
         observed(target,old(io).linked(),path@,final(io).status_history().skip(old(io).status_history().len() as int),r),
 {
     status(io,target,None,path)
@@ -521,7 +529,7 @@ pub(super) open spec fn entry_observed(
 pub(super) fn entry<K:Kernel>(io:&mut K,target:Target,handle:usize,root:&[u8],name:&[u8])->(r:Result<Stat,i32>)
     requires !root@.contains(0u8), crate::native_reservation::component(name@), !name@.contains(0u8),
         old(io).allocations().contains_key(handle), has_slot(old(io).slots(),old(io).allocations()[handle]),
-    ensures unchanged(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
+    ensures frame(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
         entry_observed(target,old(io).linked(),old(io).allocations()[handle],root@,name@,
             final(io).status_history().skip(old(io).status_history().len() as int),r),
 {

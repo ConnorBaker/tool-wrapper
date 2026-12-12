@@ -7,18 +7,22 @@ use crate::command_words;
 use crate::diagnostic_exit::{self, WriteResult};
 use crate::entry::{self, ExecEvent, ExecFailure, Executable};
 use crate::exec_runtime::copy_word;
+use crate::execvp::Observed;
 use crate::inheritance::{self, DescriptorFlags, DescriptorTable, Hook, HookTarget, Table};
+use crate::native_commit;
 use crate::native_diagnostic::{self as diag, Linux};
+use crate::native_directory::descriptors;
 use crate::native_invocation::Linux as Invocation;
 use crate::native_invocation::{self, Errno, Running, libc::SIG_ERR};
 use crate::native_pipes::Lease;
 use crate::native_pipes::{self, Command as NativeCommand};
-use crate::native_stdio_guard::LaunchError;
+use crate::native_stdio_guard::{Bounds, LaunchError};
 use crate::native_task::Current;
 use crate::public_producer::tool_image;
 use crate::quoting::word_bytes;
+use crate::response_stage::SetFd;
 use crate::staged::{OpenFile, Owners};
-use crate::supervised_command::{self as native, End, Failure, InPlace, Ordered};
+use crate::supervised_command::{self as native, ChildState, End, Failure, InPlace, Ordered};
 use std::sync::Arc;
 use vstd::{
     atomic::{PAtomicU8, PermissionU8},
@@ -37,7 +41,8 @@ pub(super) open spec fn usable<K: Linux>(io: &K) -> bool {
 
 pub(super) trait Kernel: Linux + InPlace + FormatError<<Self as InPlace>::Error> {
     type Map: Ordered;
-    type Destruction: command_drop::Runtime;
+    type Destruction: command_drop::Runtime + Bounds;
+    spec fn destruction(&self) -> Self::Destruction;
 
     // The descriptor and diagnostic views refer to the current process.
     proof fn observe_process(&self)
@@ -54,15 +59,20 @@ pub(super) trait Kernel: Linux + InPlace + FormatError<<Self as InPlace>::Error>
         ensures usable(self);
 
     fn destruction_scope(&self) -> (scope:Self::Destruction)
-        ensures scope.pid() == self.tail().pid(), scope.table() == self.tail().table();
+        requires usable(self),
+        ensures scope == self.destruction(), scope.pid() == self.tail().pid(), scope.table() == self.tail().table();
 
     // Rejoin the actual process after the boxed closures and stdio owners.
     fn finish_destruction(&mut self, cmd: Ghost<NativeCommand>, scope:Self::Destruction, drop:Ghost<(Seq<Receipt>,DescriptorTable)>)
         requires usable(old(self)), scope.pid() == old(self).tail().pid(),
             command_drop::complete(cmd@.hooks@,drop@.0,old(self).tail().table(),drop@.1),
+            command_drop::respected::<Self::Destruction>(drop@.0),
             scope.table() == native_pipes::retire_configured_stdio(drop@.1,&cmd@),
-        ensures usable(final(self)),
-            final(self).tail().table() == scope.table();
+            native_commit::retains(&old(self).destruction(),&scope),
+            scope.flag_frame() == old(self).destruction().flag_frame() + native_pipes::retired_stdio(&cmd@),
+        ensures usable(final(self)), final(self).destruction() == scope,
+            final(self).tail().table() == scope.table(),
+            retained_attempt(old(self),final(self));
 
 }
 
@@ -82,7 +92,7 @@ pub(super) open spec fn project<E>(failure: Failure<E>, invalid:E) -> E {
 
 pub(super) closed spec fn same_process<K:Linux + InPlace>(k:&K) -> bool {
     &&& k.tail().pid() > 0 && k.caller() == k.tail().pid() && k.caller() == k.frame().0.0
-    &&& k.image().0 == k.tail().table()
+    &&& k.image().0 == k.tail().table() && k.native_calls() == k.tail().native_calls()
     &&& K::fcntl_target() == k.target() && K::Tail::fcntl_target() == k.target()
 }
 
@@ -138,10 +148,28 @@ fn command_exec<K: Kernel>(kernel: &mut K, command: NativeCommand) -> (r: Result
     }
 }
 
+// Destructors can add process effects. The just-completed attempt is
+// fixed, and the observations made up to that point remain available.
+pub(super) open spec fn retained_attempt<K:Linux + InPlace>(before:&K, after:&K) -> bool {
+    &&& before.history() == after.history() && before.stdio_cut() == after.stdio_cut()
+    &&& before.tail().trace() == after.tail().trace()
+    &&& before.native_calls().is_prefix_of(after.native_calls())
+    &&& before.pipe_calls().is_prefix_of(after.pipe_calls())
+    &&& before.frame().1.is_prefix_of(after.frame().1)
+}
+
 pub(super) closed spec fn command_released<K:Kernel>(before:&K, after:&K, cmd:NativeCommand) -> bool {
+    let start = before.destruction();
+    let end = after.destruction();
     &&& same_process(before) && same_process(after)
+    &&& start.pid() == before.caller() && end.pid() == after.caller()
+    &&& retained_attempt(before,after) && native_commit::retains(&start,&end)
+    &&& before.image().0 == descriptors(native_commit::current_slots(&start))
+    &&& after.image().0 == descriptors(native_commit::current_slots(&end))
+    &&& end.flag_frame() == start.flag_frame() + native_pipes::retired_stdio(&cmd)
     &&& exists|trace:Seq<Receipt>, table:DescriptorTable|
         #[trigger] command_drop::complete(cmd.hooks@,trace,before.tail().table(),table)
+        && command_drop::respected::<K::Destruction>(trace)
         && after.tail().table() == native_pipes::retire_configured_stdio(table,&cmd)
 }
 
@@ -152,7 +180,9 @@ fn drop_command<K:Kernel>(kernel:&mut K, command:NativeCommand)
     proof { kernel.observe_process(); }
     let ghost retired = command;
     let scope = kernel.destruction_scope();
+    proof { scope.descriptor_cut(); }
     let (scope,trace) = command_drop::release(scope,command);
+    proof { scope.descriptor_cut(); }
     kernel.finish_destruction(Ghost(retired),scope,trace);
     proof { kernel.observe_process(); }
 }
@@ -191,6 +221,8 @@ impl<'a, K: Kernel> Overlay<'a, K> {
             &&& n >= 2 ==> self.trace@[1] == ExecEvent::Released(after,after.program())
                 && command_released(&self.failed@,&self.dropped@,after)
         })
+        &&& n >= 2 ==> self.failed@.tail().native_calls().is_prefix_of(self.kernel.native_calls())
+            && self.kernel.image().0 == descriptors(native_commit::current_slots(&self.dropped@.destruction()))
         &&& n == 2 ==> self.kernel == self.dropped@ && usable(&self.kernel)
         &&& n == 3 ==> (self.trace@[2] matches ExecEvent::ProtectedDiagnostic(guarded) && {
             &&& self.kernel.frame() == self.dropped@.frame()
@@ -339,7 +371,7 @@ impl CommandTool {
 // the actual Rust error, even when its display cannot reach stderr.
 proof fn rejected_forward<K:Kernel>(io:&Overlay<K>,cmd:NativeCommand)
     requires io.phases(), entry::overlay_failure(io.events(),cmd,io.name@), cmd.saw_nul,
-    ensures io.started@.history() == io.failed@.history(),
+    ensures io.started@ == io.failed@,
         io.events()[0] matches ExecEvent::Failed(e,_,_) && e == K::Error::embedded_nul() && e.os_errno() is None,
 {
     let error = io.events()[0]->Failed_0;
@@ -348,7 +380,6 @@ proof fn rejected_forward<K:Kernel>(io:&Overlay<K>,cmd:NativeCommand)
         && (failure is Nul ==> error.os_errno() is None)
         && native::in_place(&io.started@,&io.failed@,cmd,steps,End::Failure(failure));
     native::early_nul(&io.started@,&io.failed@,cmd,steps,failure);
-    assert(io.started@.history() =~= io.failed@.history());
 }
 
 // Compose with_prepared_args and forward at the actual exec receipt. No
@@ -426,6 +457,7 @@ pub(super) fn inherit<C: HookTarget>(command: &mut C, inputs: &Owners<Arc<C::Fil
 pub(super) fn installed_drop<D: DescriptorFlags>(hook: &mut Hook<D::File>, flags: &mut D) -> (r: Result<(),D::Error>)
     requires old(flags).calls().len() == 0,
     ensures final(hook).owners() == old(hook).owners(), !final(hook).armed(),
+        final(hook).owned() == old(hook).owned(),
         final(flags).frame() == old(flags).frame(),
         crate::native_commit::retains(&old(flags).actor(),&final(flags).actor()),
         if old(hook).armed() {

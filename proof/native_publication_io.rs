@@ -146,36 +146,18 @@ fn staged_lookup<I:PathIo>(io:&mut I,abi:Abi,path:&[u8]) -> (r:Lookup<Entry,i32>
 
 macro_rules! observe_call {
     ($io:ident, $answer:ident = $body:expr, $mark:expr $(, $owned:ident)?) => {{
-        proof_decl! {
-            let ghost previous = *$io;
-            let ghost baseline = $io.io.kernel;
-            let ghost before = baseline.history();
-            let ghost log = $io.events();
-        }
-        proof! {
-            assert($io.active());
-            assert(journal::<P,C>($io.io.abi,before,$io.start@,$io.cuts@));
-        }
+        proof_decl! { let ghost previous = *$io; }
         let $answer = $body;
         $(
             if let Ok(file) = &$answer {
-                $io.$owned = Some(Owner { fd: file.descriptor, position: verus_exec_expr!(Ghost(log.len() as int)) });
+                $io.$owned = Some(Owner { fd: file.descriptor, position: verus_exec_expr!(Ghost(previous.events().len() as int)) });
             }
         )?
         proof! {
-            let after = $io.io.kernel.history();
-            let prior = $io.cuts@;
             let mark = $mark;
-            append_cut(prior,$io.io.abi,$io.start@,before,after,mark);
+            $io.cuts = Ghost(previous.cuts@.push(($io.io.kernel.history().len() as int,mark)));
             reveal(slot_step);
-            append_slot_cut(&baseline,&$io.io.kernel,$io.start@,prior,mark);
-            $io.cuts = Ghost(prior.push((after.len() as int,mark)));
-            $io.keep_scope(&previous);
-            let event = project(mark,after.last());
-            assert($io.events() =~= log.push(event));
-            track_append(log,event,previous.staged,$io.staged,false);
-            track_append(log,event,previous.parent,$io.parent,true);
-            assert($io.active());
+            $io.record(&previous,mark);
         }
         $answer
     }};
@@ -688,12 +670,15 @@ spec fn tracks<P,C>(log:Seq<Report<P,C>>, owner:Option<Owner>, parent:bool) -> b
             owner_return(#[trigger] log[i],parent) is None
 }
 
+spec fn next_owner<P,C>(log:Seq<Report<P,C>>,event:Report<P,C>,before:Option<Owner>,parent:bool) -> Option<Owner> {
+    match owner_return(event,parent) {
+        None => before,
+        Some(fd) => Some(Owner { fd, position: Ghost(log.len() as int) }),
+    }
+}
+
 proof fn track_append<P,C>(log:Seq<Report<P,C>>, event:Report<P,C>, before:Option<Owner>, after:Option<Owner>, parent:bool)
-    requires tracks(log,before,parent),
-        after == match owner_return(event,parent) {
-            None => before,
-            Some(fd) => Some(Owner { fd, position: Ghost(log.len() as int) }),
-        },
+    requires tracks(log,before,parent), after == next_owner(log,event,before,parent),
     ensures tracks(log.push(event),after,parent),
 {
     let next = log.push(event);
@@ -1047,7 +1032,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
             borrowed(#[trigger] self.io.kernel.slots_at(i),owner.fd,self.description(owner))
     }
 
-    #[verifier::rlimit(80)]
+    #[verifier::spinoff_prover]
     proof fn owner_opened(&self, owner:Owner, parent:bool)
         requires self.native_receipts(), self.slot_tracking(),
             (if parent { self.parent } else { self.staged }) == Some(owner),
@@ -1266,6 +1251,29 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         }
     }
 
+    // Each adapter proves its own syscall, slot change and owner update.
+    // Extend both histories and preserve the entry scope once for all adapters.
+    proof fn record(&self,before:&Self,mark:Lift<P,C>)
+        requires before.active(), self.target == before.target, self.io.abi == before.io.abi,
+            self.start == before.start, self.sealed == before.sealed,
+            self.cuts@ == before.cuts@.push((self.io.kernel.history().len() as int,mark)),
+            lifted(self.io.abi,before.io.kernel.history(),self.io.kernel.history(),mark),
+            carries_slots(&before.io.kernel,&self.io.kernel),
+            slot_step(&self.io.kernel,before.io.kernel.history().len() as int,self.io.kernel.history().len() as int,mark),
+            self.staged == next_owner(before.events(),project(mark,self.io.kernel.history().last()),before.staged,false),
+            self.parent == next_owner(before.events(),project(mark,self.io.kernel.history().last()),before.parent,true),
+        ensures self.active(), self.scope() == before.scope(),
+            self.events() == before.events().push(project(mark,self.io.kernel.history().last())),
+    {
+        let (old,new) = (&before.io.kernel,&self.io.kernel);
+        append_cut(before.cuts@,self.io.abi,self.start@,old.history(),new.history(),mark);
+        append_slot_cut(old,new,self.start@,before.cuts@,mark);
+        self.keep_scope(before);
+        let event = project(mark,new.history().last());
+        track_append(before.events(),event,before.staged,self.staged,false);
+        track_append(before.events(),event,before.parent,self.parent,true);
+    }
+
     proof fn keep_scope(&self, before:&Self)
         requires self.start@ == before.start@, self.target == before.target,
             0 <= self.start@ <= before.io.kernel.history().len(),
@@ -1414,7 +1422,6 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Publication<P,File,C,Error> for Nat
             if valid { Lift::Lookup(*path) } else { Lift::PathRejected(Event::Lookup(*path,answer)) })
     }
 
-    #[verifier::rlimit(65)]
     fn parent(&mut self, path:&[u8]) -> (r:Result<File,Error>) {
         let valid = safe_string(path);
         let ghost asked = path@;
@@ -1424,7 +1431,6 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Publication<P,File,C,Error> for Nat
             if valid { Lift::Parent } else { Lift::PathRejected(Event::Parent(asked,answer)) }, parent)
     }
 
-    #[verifier::rlimit(65)]
     fn destination(&mut self, parent:&File, name:&[u8]) -> (r:Lookup<bool,Error>) {
         let valid = safe_string(name);
         let ghost asked = name@;
@@ -1434,17 +1440,16 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Publication<P,File,C,Error> for Nat
             if valid { Lift::Destination } else { Lift::PathRejected(Event::Destination(*parent,asked,answer)) })
     }
 
-    #[verifier::rlimit(65)]
     fn rename(&mut self, from:&P, parent:&File, name:&[u8], exclusive:bool) -> (r:Result<(),Error>) {
         let path = from.as_bytes();
-        let valid = safe_string(path) && safe_string(name);
-        let ghost asked = name@;
-        observe_call!(self, answer = if valid {
-            os(rename(&mut self.io.kernel,self.io.abi,path,parent,name,exclusive))
-        } else { Err(Error::Os(22)) },
-            if valid { Lift::Rename(*from) } else {
-                Lift::PathRejected(Event::Rename(*from,*parent,asked,exclusive,answer))
-            })
+        if safe_string(path) && safe_string(name) {
+            observe_call!(self, answer = os(rename(&mut self.io.kernel,self.io.abi,path,parent,name,exclusive)),
+                Lift::Rename(*from))
+        } else {
+            let ghost asked = name@;
+            observe_call!(self, answer = Err(Error::Os(22)),
+                Lift::PathRejected(Event::Rename(*from,*parent,asked,exclusive,answer)))
+        }
     }
 }
 }

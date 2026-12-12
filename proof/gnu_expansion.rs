@@ -868,7 +868,31 @@ proof fn rendered_include(log:History,start:int,end:int,at:Address,index:int,ope
     edits_join(body,seq![stop]);
 }
 
-#[verifier::rlimit(35)]
+// The staged image witnesses its input before the stage. Later replies
+// leave this child's argument list unchanged.
+proof fn staged_child(log:History,end:int,child:Address,argv:Words)
+    requires 0 <= end < log.len(), log[end] matches Reply::Stage(reg) && reg.address == child,
+        render::stage_image(log,end,|args:Words,bytes:Bytes| gnu_represents(bytes,args)),
+        obs::child_input(log,child) matches Some(input) && input.prepared == argv,
+        obs::fresh(log.skip(end),obs::group_suffix(child,0)),
+    ensures {
+        let image = log[end]->Stage_0.image;
+        &&& image.path.len() > 0 && lexer::tokens(image.bytes) == image.words
+        &&& render::complete(log,child,argv) && selected_args(log,child,argv,true) == image.words
+    },
+{
+    let lane = obs::group_suffix(child,0);
+    let image = log[end]->Stage_0.image;
+    obs::lookup_prefix(log.take(end),log,(child,Site::Read));
+    lexer::encoded_tokens(image.bytes,image.words);
+    assert(obs::grows(log.take(end),log,|key:obs::Key| !lane(key))) by {
+        assert forall|i:int| end <= i < log.len() implies !lane(#[trigger] log[i].key()) by {
+            assert(log.skip(end)[i-end] == log[i]);
+        }
+    }
+    render::arguments_outside(log.take(end),log,child,argv,|key:obs::Key| !lane(key));
+}
+
 proof fn edited_include(log:History,start:int,end:int,root:Address,original:Words,files:Files,
     at:Address,argv:Words,depth:nat,index:int,entry:Reply,rendered:bool)
     requires
@@ -953,21 +977,6 @@ proof fn edited_include(log:History,start:int,end:int,root:Address,original:Word
         }
         assert(portion.last() == Reply::Encode(at,index,0,payload.path,Some(payload.path)));
         assert(render::stage_image(log,child_end,|argv:Words,bytes:Bytes| gnu_represents(bytes,argv)));
-        let before = log.take(child_end);
-        assert(obs::keys(before) =~= obs::keys(log).take(child_end));
-        assert(obs::keys(before).no_duplicates()) by {
-            assert forall|i:int,j:int| 0 <= i < j < before.len() implies
-                #[trigger] obs::keys(before)[i] != #[trigger] obs::keys(before)[j] by {
-                assert(obs::keys(before)[i] == obs::keys(log)[i]);
-                assert(obs::keys(before)[j] == obs::keys(log)[j]);
-            }
-        }
-        assert(before[start+1] == read);
-        obs::lookup_observed(before,start+1);
-        obs::lookup_prefix(before,log,(child,Site::Read));
-        assert(obs::child_input(log.take(child_end),child) == Some(data));
-        assert(payload.path.len() > 0);
-        lexer::encoded_tokens(payload.bytes,payload.words);
     } else {
         assert(!obs::edited(arms));
     }
@@ -977,13 +986,7 @@ proof fn edited_include(log:History,start:int,end:int,root:Address,original:Word
     }
     fresh_after(log,end,child_end,lane);
     if stage {
-        assert(obs::grows(log.take(child_end),log,|key:obs::Key| !lane(key))) by {
-            assert forall|i:int| child_end <= i < log.len() implies !lane(#[trigger] log[i].key()) by {
-                assert(log.skip(child_end)[i-child_end] == log[i]);
-            }
-        }
-        render::arguments_outside(log.take(child_end),log,child,data.prepared,|key:obs::Key| !lane(key));
-        assert(selected_args(log,child,data.prepared,true) == payload.words);
+        staged_child(log,child_end,child,data.prepared);
     } else {
         assert(portion =~= seq![read]+arms);
         assert(group =~= seq![scan,read]+arms+seq![stop]);

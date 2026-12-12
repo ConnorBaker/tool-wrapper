@@ -47,7 +47,7 @@ runCommand "native-elf-editor" { } ''
     body "$TMPDIR/payload" "    fn $1(" '    ' | sed '1d' | sed "$2" | wrap "payload_$1"
   }
   section_editor read 's/self.output.read(/self.read_owned(/'
-  section_editor update 's/(self.update)(/self.update.call(/'
+  section_editor update 's/(self.update)(/invoke(\&mut self.update, /'
   section_editor write 's/self.output.write(\(.*\))/self.output.as_mut().unwrap().write(\1).map_err(native_error)/'
 
   awk '/^impl<F> elf::Source /,/^}/' "$artifact" > "$TMPDIR/planner"

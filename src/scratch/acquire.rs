@@ -142,7 +142,7 @@ proof_trait! {
         }
 
         fn metadata(&mut self, h: &Self::Handle) -> (result: Result<Directory, Self::Error>) {
-            requires old(self).consistent(), old(self).candidate() == Some(*h),
+            requires old(self).consistent(), old(self).candidate() == Some(*h), old(self).listing_cursor() is None,
             ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).admission()==old(self).admission().push(Check::Status(*h,result)),
                 final(self).descriptors()==old(self).descriptors(), final(self).listing_cursor()==old(self).listing_cursor(),
                 result matches Ok(d) ==> d == final(self).observed(*h),
@@ -152,7 +152,7 @@ proof_trait! {
         }
 
         fn lock(&mut self, h: &Self::Handle) -> (result: Result<(), Self::Error>) {
-            requires old(self).consistent(), old(self).candidate()==Some(*h), old(self).locked() is None,
+            requires old(self).consistent(), old(self).candidate()==Some(*h), old(self).locked() is None, old(self).listing_cursor() is None,
             ensures final(self).consistent(), final(self).original()==old(self).original(), final(self).admission()==old(self).admission().push(Check::Lock(*h,result)),
                 final(self).descriptors()==old(self).descriptors(), final(self).listing_cursor()==old(self).listing_cursor(),
                 final(self).anchored() == old(self).anchored(),
@@ -234,7 +234,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).consistent(), old(io).anchored(), old(io).locked() is None, old(io).candidate()==Some(*dir),
+    requires old(io).consistent(), old(io).anchored(), old(io).locked() is None, old(io).candidate()==Some(*dir), old(io).listing_cursor() is None,
     ensures final(io).consistent(), final(io).original()==old(io).original(), admitted(final(io).admission().skip(old(io).admission().len() as int),*dir,owner,r),
         final(io).anchored(), final(io).spelling()==old(io).spelling(), final(io).attempts() <= old(io).attempts(),
         final(io).candidate() == old(io).candidate(), final(io).descriptors()==old(io).descriptors(),

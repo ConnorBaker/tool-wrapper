@@ -20,6 +20,11 @@ pub(super) struct Receipt {
     pub legacy: Option<Seq<legacy::Call>>,
 }
 
+pub(super) open spec fn recorded<K:path::History + legacy::Observed>(before:&K,after:&K,r:Receipt)->bool {
+    &&& after.status_history() =~= before.status_history()+r.extended
+    &&& after.metadata() =~= before.metadata()+match r.legacy {Some(calls)=>calls,None=>Seq::empty()}
+}
+
 spec fn fields(info: Result<BlockStat,i32>) -> Result<Stat,i32> {
     match info { Ok(raw) => Ok(raw.stat), Err(e) => Err(e) }
 }
@@ -57,8 +62,10 @@ fn from_stat64(info: Result<BlockStat,i32>) -> (r:Result<Stat,i32>)
 pub(super) fn fstat<K:Kernel>(io:&mut K,target:Target,input:i32)
     -> (r:(Result<Stat,i32>,Ghost<Receipt>))
     requires has_slot(old(io).slots(),input),
-    ensures path::preserved(old(io),final(io)),
+    ensures path::unchanged(old(io),final(io)),
+        old(io).slots()==crate::native_commit::current_slots(old(io)),
         r.0 matches Ok(info) ==> native_metadata::matches(old(io),input,info),
+        recorded(old(io),final(io),r.1@),
         observed(target,old(io).linked(),input,r.1@,r.0),
 {
     proof { old(io).slots_at_current_cut(); }

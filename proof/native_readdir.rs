@@ -83,7 +83,27 @@ pub(super) open spec fn request(target:Target,fd:i32,allocation:usize)->Request 
         count:if target is Gnu && allocation>MAX_COUNT {MAX_COUNT} else {allocation} }
 }
 
+// The finite unread input is split between the libc buffer and future
+// batches. A kernel error can stop the scan before all rows are returned.
+pub(super) type Row = (Seq<u8>,u8);
+
+pub(super) closed spec fn buffered(bytes:Seq<u8>,at:int)->Seq<Row>
+    decreases bytes.len()-at,
+{
+    if framed(bytes,at) {
+        seq![(bytes.subrange(at+19,name_end(bytes,at)),bytes[at+18])]
+            + buffered(bytes,at+reclen(bytes,at))
+    } else { Seq::empty() }
+}
+
+pub(super) open spec fn unread<S:ScanState>(io:S)->Seq<Row> {
+    let cursor=io.cursor();
+    if cursor.offset<cursor.size { buffered(io.initialized(),cursor.offset as int)+io.future() }
+    else { io.future() }
+}
+
 pub(super) trait ScanState: Sized {
+    spec fn future(&self)->Seq<Row>;
     type World;
     spec fn world(&self)->Self::World;
     spec fn key(&self)->usize;
@@ -103,7 +123,7 @@ pub(super) trait Reader: ScanState {
     fn errno(&self)->(r:i32) ensures r==self.error();
     fn set_errno(&mut self,e:i32)
         ensures same_stream(*old(self),*final(self)), final(self).cursor()==old(self).cursor(),
-            final(self).initialized()==old(self).initialized(), final(self).history()==old(self).history(), final(self).error()==e;
+            final(self).future()==old(self).future(), final(self).initialized()==old(self).initialized(), final(self).history()==old(self).history(), final(self).error()==e;
     // Linux writes a single complete batch into this stream's allocation.
     // This port leaves the DIR extent and buffered index for libc to update.
     fn getdents(&mut self,request:Request)->(word:i64)
@@ -112,10 +132,13 @@ pub(super) trait Reader: ScanState {
         ensures -4095<=word<=i32::MAX, same_stream(*old(self),*final(self)),
             final(self).cursor()==old(self).cursor(), final(self).error()==old(self).error(),
             final(self).history()==old(self).history().push((request,word)),
-            word>0 ==> word<=request.count && final(self).initialized().len()==word && block(final(self).initialized(),0);
+            word>0 ==> word<=request.count && final(self).initialized().len()==word && block(final(self).initialized(),0)
+                && old(self).future()==buffered(final(self).initialized(),0)+final(self).future(),
+            word<=0 ==> final(self).future()==old(self).future(),
+            word==0 || word==-(ENOENT as int) ==> old(self).future().len()==0;
     fn store(&mut self,cursor:Cursor)
         ensures same_stream(*old(self),*final(self)), final(self).cursor()==cursor,
-            final(self).initialized()==old(self).initialized(), final(self).history()==old(self).history(),
+            final(self).future()==old(self).future(), final(self).initialized()==old(self).initialized(), final(self).history()==old(self).history(),
             final(self).error()==old(self).error();
     // Raw access to the admitted DIR buffer. A field borrow entails only
     // this exact initialized span, even if the ABI's declared struct is wider.
@@ -138,7 +161,7 @@ pub(super) open spec fn same_stream<R:ScanState>(before:R,after:R)->bool {
 pub(super) open spec fn same_buffer<R:ScanState>(before:R,after:R)->bool {
     &&& before.key()==after.key() && before.descriptor()==after.descriptor() && before.allocation()==after.allocation()
     &&& before.libc()==after.libc() && before.cursor()==after.cursor()
-    &&& before.initialized()==after.initialized() && before.history()==after.history()
+    &&& before.initialized()==after.initialized() && before.history()==after.history() && before.future()==after.future()
 }
 
 pub(super) open spec fn valid<R:ScanState>(io:R)->bool {
@@ -153,6 +176,11 @@ pub(super) open spec fn result<R:ScanState>(before:R,after:R,r:Option<Record>)->
     let prev=before.cursor();
     let end=after.cursor();
     &&& same_stream(before,after) && valid(after)
+    &&& match r {
+        Some(row) => unread(before)==seq![(row.name@,row.dtype)]+unread(after),
+        None => unread(after)==unread(before)
+            && (before.error()==0 && after.error()==0 ==> unread(before).len()==0),
+    }
     &&& if prev.offset<prev.size {
         &&& after.history()==before.history() && after.initialized()==before.initialized()
         &&& after.error()==before.error() && end.size==prev.size
@@ -188,7 +216,7 @@ fn words(target:Target,fd:i32,allocation:usize)->(r:Request)
 fn gnu_refill<R:Reader>(io:&mut R,raw:i64,saved:i32)->(n:Option<usize>)
     requires -4095<=raw<=i32::MAX, saved==old(io).error(),
     ensures same_stream(*old(io),*final(io)), final(io).cursor()==old(io).cursor(),
-        final(io).initialized()==old(io).initialized(), final(io).history()==old(io).history(),
+        final(io).future()==old(io).future(), final(io).initialized()==old(io).initialized(), final(io).history()==old(io).history(),
         n==(if raw>0 {Some(raw as usize)} else {None}),
         final(io).error()==if raw>=0 || raw==-(ENOENT as int) {saved} else {(-raw) as i32},
 {
@@ -200,7 +228,7 @@ fn gnu_refill<R:Reader>(io:&mut R,raw:i64,saved:i32)->(n:Option<usize>)
 fn musl_refill<R:Reader>(io:&mut R,raw:i64)->(n:Option<usize>)
     requires -4095<=raw<=i32::MAX,
     ensures same_stream(*old(io),*final(io)), final(io).cursor()==old(io).cursor(),
-        final(io).initialized()==old(io).initialized(), final(io).history()==old(io).history(),
+        final(io).future()==old(io).future(), final(io).initialized()==old(io).initialized(), final(io).history()==old(io).history(),
         n==(if raw>0 {Some(raw as usize)} else {None}),
         final(io).error()==if raw>=0 || raw==-(ENOENT as int) {old(io).error()} else {(-raw) as i32},
 {
@@ -285,10 +313,20 @@ pub(super) fn read<R:Reader>(io:&mut R)->(r:Option<Record>)
         pos=Cursor {offset:0,size,tell:pos.tell};
         io.store(pos);
     }
+    assert(unread(*old(io))==unread(*io));
     let row=load_record(io,target,pos.offset);
     proof { head(io.initialized(),pos.offset as int); }
     let next=step(target,pos,&row);
     io.store(next);
+    proof {
+        let bytes=io.initialized();
+        let at=pos.offset as int;
+        reveal_with_fuel(buffered,2);
+        if next.offset==next.size {
+            assert(buffered(bytes,next.offset as int) =~= Seq::<Row>::empty());
+        }
+        assert(unread(*old(io)) =~= seq![(row.name@,row.dtype)]+unread(*io));
+    }
     Some(row)
 }
 

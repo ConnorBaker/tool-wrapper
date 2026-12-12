@@ -415,6 +415,30 @@ still exist. These effects apply in the current process and assume stable
 slot ownership, successful allocation and returning destructor operations.
 Fork creates separate process-local memory and descriptor lifetimes.
 
+On return the command preserves its entire original callback sequence,
+including any previously armed hooks. Failed signal setup and failed
+duplication append nothing. A spawn attempt appends the unarmed fresh
+lease if requested, then the supervisor. The parent drops that sequence
+in order and releases configured owned streams afterward, whether or not
+the kernel created a child. The child can arm its own copy.
+
+For each decrement, let *local* count this occurrence and every later
+occurrence of its slot in the command. Count the unvisited suffix of the
+current hook and all later hooks. The prior count in Rust's atomic
+modification order includes at least *local*. At the last local occurrence
+a prior of one consumes the slot. Any greater prior leaves it live at that
+cut. The number of other owners can change between decrements. For example,
+two captures of the same slot followed by a third in another hook can
+observe counts `[4, 3]` and `[1]` if an outside sibling drops in between.
+A sibling that survives that last decrement can itself drop later.
+
+The original scratch descriptor is a separate live Rust owner. It occupies
+neither a captured slot nor an owned stream in the supplied command. Only
+the fresh duplicate can join that command. Returning caller destructors
+must respect the borrowed original, but can change unrelated descriptors
+and the path binding. The stable namespace premise applies to the cleanup
+interval, starting with the binding then current.
+
 The pinned clone increments the atomic strong count before testing the
 previous count against `isize::MAX`. An observed prior count above that
 threshold aborts the process and yields no usable occurrence. The lifetime
@@ -603,7 +627,17 @@ each libc record read and skips `.` and `..`. GNU and musl read the next
 buffered entry by its record length and refill the stream only when they reach
 the end of the initialized bytes. A zero-length kernel reply or `ENOENT`
 ends enumeration. Another kernel error stops the scan with that errno. A
-returned name and type come from the same initialized record. After preparation reaches a returning result, retirement frees that stream’s
+returned name and type come from the same initialized record.
+
+The [read law](../proof/native_readdir.rs) concatenates the records left
+in the buffer with the finite sequence still available to the kernel.
+A positive refill moves a prefix into the buffer. A returned row consumes
+its head. Exhaustion requires an empty suffix. An error can leave a suffix
+unread. The [shared iterator](../proof/scratch_acquire.rs) filters the two
+dot names and preserves the order of everything else. This also gives a
+decreasing count for each of the two loops that use the iterator.
+
+After preparation reaches a returning result, retirement frees that stream’s
 allocation and closes its slot before the candidate is returned or discarded.
 The remaining descriptor bindings are preserved. The Rust stream destructor
 returns on a successful close or `EINTR`. A different `closedir` error can
@@ -625,7 +659,13 @@ descriptor is closed. The created name can remain after a failed status
 read. The caller keeps the original status error.
 
 Directory preparation assumes the locked directory remains private, other
-writers respect its lease, and enumeration presents each remaining entry.
+writers respect its lease, and a complete scan presents each non-marker
+child once. Known types agree with the bound entry. This is a property
+of the selected local filesystem under these mutations. In the proof the
+initial sequence covers the directory. Each removal consumes the selected
+name. Only the residual sequence accounts for the residual directory.
+[POSIX](https://man7.org/linux/man-pages/man3/readdir.3p.html) leaves
+visibility of added and removed names unspecified.
 Acquisition samples owner and permission bits both before and after waiting for the exclusive lock. A change while it waits can prevent preparation. It creates a marker only in an empty unmarked directory and checks the regular-file type, UID, one link and zero size on the descriptor returned by exclusive creation. If that status read or validation fails, the newly created entry can remain. An invalid marker
 stops the operation. A valid marker permits removal of each other entry
 returned by enumeration. The preparation step acts on that selected entry using the same byte path produced by joining its retained procfs root and observed name.
@@ -783,7 +823,11 @@ Dot entries are skipped. A null return uses the resulting errno to
 distinguish exhaustion from error. The last cursor and its allocation are
 retired before the parent can return an error or attempt its own removal.
 The admitted namespace gives each child coordinate one more component than
-its parent. Its finite height bounds recursive descent. Conditional progress
+its parent. A live parent is within the finite height bound. Its last
+record can still require a lookup one level deeper, even if that child
+is absent. Further descent requires opening another existing directory.
+This recursive walk needs no assumption that all buffered names still
+exist. Conditional progress
 also requires a finite stream of positive records per opened directory,
 including skipped records, and normally returning kernel calls. A buffered
 record may refer to an entry already removed by an earlier action.

@@ -29,9 +29,7 @@ use crate::{
     native_exit_signal,
     native_fcntl::Target,
     native_pipes::native_parent::{self, ParentRelease, StderrActor, StderrWriter},
-    native_pipes::{
-        Capture, Command as NativeCommand, Lease, captured_lease, retire_configured_stdio,
-    },
+    native_pipes::{Capture, Command as NativeCommand, Lease, captured_lease},
     native_signals,
     native_wait::Error,
     producer::finish_gate,
@@ -40,7 +38,7 @@ use crate::{
         completion::{self as physical, CallbackEffects, EmptyCompletion, Native, ResourceCut},
         public::{
             ProducerScratch, holds_owner, no_scratch, no_scratch_cut, owner_retained, owner_slot,
-            release_layout, release_ready, release_spelling,
+            release_spelling,
         },
     },
     signals::{self, SignalIo},
@@ -88,23 +86,8 @@ verus! {
         before:&K, prior:&S, command:NativeCommand, scratch:Scratch, name:Option<&[u8]>,
         report:RunResult<Error>, release:ParentRelease<S,K>, after:&K,
     ) -> bool {
-        let lease = selected_lease(scratch);
-        &&& release.session(before,&command,lease is Some,prior,report)
-        &&& match lease {
-            Some(file) => release.lease_failure(before,&command,Some(&file),report),
-            None => !(release.stage is LeaseFailed),
-        }
-        &&& release.command.identity@ == command.identity@
-        &&& release.command.stdio() == command.stdio()
-        &&& launch::placement(before.table(),release.retiring.table(),&command,&release.command,lease,release.stage)
+        &&& release.returned(before,&command,selected_lease(scratch),prior,report,after)
         &&& release.diagnosed::<StderrWriter>(native_parent::launch_message(name,release.command.line.program(),report))
-        &&& release.stage matches Stage::Spawned(admission,_,_) ==>
-            native_parent::launched(before,&command,lease,&release,admission)
-        &&& command_drop::respected::<K>(release.callbacks.0)
-        &&& command_drop::complete(release.command.hooks@,release.callbacks.0,release.retiring.table(),release.callbacks.1)
-        &&& after.table() == retire_configured_stdio(release.callbacks.1,&release.command)
-        &&& native_commit::retains(before,&release.retiring)
-        &&& native_commit::retains(&release.retiring,after)
     }
 
     #[cfg(pinned_response)]
@@ -184,42 +167,13 @@ verus! {
     }
 
     #[cfg(pinned_response)]
-    pub(crate) trait RunContext<S:native_child::Kernel,C>: StderrActor<Child=S> + CallbackEffects<C> {
-        // View the current path after any opaque destructors. Stable cleanup
-        // starts here. This observation makes no descriptor or syscall change.
-        fn cleanup_view(&mut self,scratch:&Scratch)
-            requires scratch is Some, release_spelling(*scratch), holds_owner(old(self),*scratch),
-            ensures native_commit::unchanged_history(old(self),final(self)), release_layout(final(self),*scratch);
-    }
-
-    #[cfg(pinned_response)]
     pub(crate) open spec fn separate<K:StderrActor>(command:&NativeCommand,scratch:Scratch) -> bool {
         selected_lease(scratch) matches Some(file) ==>
             K::borrowed(file.slot()) && command_drop::apart(command,file.slot())
     }
 
     #[cfg(pinned_response)]
-    proof fn survived<K:StderrActor,S:signals::SignalIo<Mask=delivery::Mask,Child=native_signals::Action,Error=Error>,C>(
-        before:&K, prior:&S, command:NativeCommand, scratch:Scratch, name:&[u8], report:RunResult<Error>,
-        release:ParentRelease<S,K>, after:&K,
-    )
-        where K:CallbackEffects<C>,
-        requires holds_owner(before,scratch), separate::<K>(&command,scratch),
-            supervised(before,prior,command,scratch,Some(name),report,release,after),
-        ensures holds_owner(after,scratch),
-    {
-        before.stderr_parent_context();
-        after.stderr_parent_context();
-        owner_slot(before,scratch);
-        if let Some(file)=selected_lease(scratch) {
-            command_drop::original_survives(before.table(),&command,&release.command,file,release.stage,
-                release.retiring.table(),release.callbacks.0,release.callbacks.1,after.table());
-        }
-        owner_retained(before,after,scratch);
-    }
-
-    #[cfg(pinned_response)]
-    pub(crate) closed spec fn settled<K:RunContext<S,C>,S:native_child::Kernel+native_exit_signal::Kernel,C,const MUSL:bool>(
+    pub(crate) closed spec fn settled<K:StderrActor<Child=S>+CallbackEffects<C>,S:native_child::Kernel+native_exit_signal::Kernel,C,const MUSL:bool>(
         before:&K, prior:&Signals<S,MUSL>, command:NativeCommand, scratch:Scratch, name:&[u8], callback:C,
         signals:&Signals<S,MUSL>, exit:ExitReceipt<S>, r:NativeRun<K,Signals<S,MUSL>,C>,
     ) -> bool {
@@ -238,31 +192,22 @@ verus! {
 
     #[cfg(pinned_response)]
     fn finish_retired<K,S,C,const MUSL:bool>(
-        mut actor:K, original:Ghost<(K,NativeCommand,Signals<S,MUSL>)>, release:Ghost<ParentRelease<Signals<S,MUSL>,K>>,
+        actor:K, original:Ghost<(K,NativeCommand,Signals<S,MUSL>)>, release:Ghost<ParentRelease<Signals<S,MUSL>,K>>,
         name:&[u8], target:Target, signals:&mut Signals<S,MUSL>, exit:&mut Ghost<ExitReceipt<S>>,
         report:RunResult<Error>, scratch:Scratch, callback:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
-        where K:RunContext<S,C>, S:native_child::Kernel+native_exit_signal::Kernel,
+        where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+native_exit_signal::Kernel,
         requires holds_owner(&original@.0,scratch), separate::<K>(&original@.1,scratch), release_spelling(scratch),
             supervised(&original@.0,&original@.2,original@.1,scratch,Some(name),report,release@,&actor),
             *old(signals)==release@.restored, !(old(signals).phase() is Supervising), old(exit)@ is None,
         ensures settled(&original@.0,&original@.2,original@.1,scratch,name,callback,final(signals),final(exit)@,r),
     {
-        proof { survived::<K,_,C>(&original@.0,&original@.2,original@.1,scratch,name,report,release@,&actor); }
-        if scratch.is_some() {
-            let ghost previous=actor;
-            actor.cleanup_view(&scratch);
-            proof {
-                previous.stderr_parent_context();
-                actor.stderr_parent_context();
-                native_commit::retain(&release@.retiring,&previous,&actor);
-                owner_slot(&previous,scratch);
-                owner_retained(&previous,&actor,scratch);
-            }
-        } else {
-            proof { no_scratch(&actor); }
+        proof {
+            original@.0.stderr_parent_context();
+            actor.stderr_parent_context();
+            owner_slot(&original@.0,scratch);
+            owner_retained(&original@.0,&actor,scratch);
         }
-        assert(release_ready(&actor,scratch));
         let mut resources = Native::from_retired(actor,target,scratch);
         let result = native_finish(&mut resources,signals,exit,report,(),callback);
         let (after,observed) = resources.finish();
@@ -278,7 +223,7 @@ verus! {
         pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
         name:&[u8], exit:&mut Ghost<ExitReceipt<S>>, command:NativeCommand, scratch:Scratch, callback:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
-        where K:RunContext<S,C>, S:native_child::Kernel+native_exit_signal::Kernel, P:ProcessId<Task=K::Task>,
+        where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+native_exit_signal::Kernel, P:ProcessId<Task=K::Task>,
         requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
             crate::native_task::matches_target::<K>(target,MUSL),
             files::captured_bindings(command.captures(),pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
@@ -294,7 +239,7 @@ verus! {
         pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
         name:&[u8], exit:&mut Ghost<ExitReceipt<S>>, command:NativeCommand, scratch:Scratch, complete:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
-        where K:RunContext<S,C>, S:native_child::Kernel+native_exit_signal::Kernel, P:ProcessId<Task=K::Task>,
+        where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+native_exit_signal::Kernel, P:ProcessId<Task=K::Task>,
         requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
             crate::native_task::matches_target::<K>(target,MUSL),
             files::captured_bindings(command.captures(),pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
@@ -439,7 +384,7 @@ verus! {
             exit:&mut Ghost<ExitReceipt<S>>, word:&PAtomicU8,permission:&mut Tracked<PermissionU8>,
             identity:Ghost<int>,
         ) -> (r:(NativeRun<K,Signals<S,MUSL>,EmptyCompletion>,Ghost<NativeCommand>))
-            where K:RunContext<S,EmptyCompletion>, S:native_child::Kernel+native_exit_signal::Kernel,
+            where K:StderrActor<Child=S>+CallbackEffects<EmptyCompletion>, S:native_child::Kernel+native_exit_signal::Kernel,
                 P:ProcessId<Task=K::Task>,
             requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
                 crate::native_task::matches_target::<K>(target,MUSL), old(exit)@ is None,

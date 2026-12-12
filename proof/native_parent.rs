@@ -114,7 +114,7 @@ spec fn inherited_from<K: ForkTimeline>(kernel:&K) -> Option<((int,i32),Descript
 }
 
 #[cfg(pinned_response)]
-spec fn before_supervisor(fields:ForkFields) -> LaunchImage {
+pub(crate) open spec fn before_supervisor(fields:ForkFields) -> LaunchImage {
     (fields.1.drop_last(),fields.2,fields.3)
 }
 
@@ -205,8 +205,9 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
 
     closed spec fn watches(mask: Mask) -> bool { mask.members() == delivery::watched() }
 
-    closed spec fn registered(command: &Command, setup: ChildSetup<Mask,Action>) -> bool {
-        command.hooks@.len() > 0 && command.hooks@.last() == CommandHook::Supervisor(setup)
+    closed spec fn supervisor(command:&Command) -> Option<ChildSetup<Mask,Action>> {
+        let hooks = command.hooks@;
+        if hooks.len() > 0 && hooks.last() is Supervisor { Some(hooks.last()->Supervisor_0) } else { None }
     }
 
     closed spec fn holds(&self, admission: crate::supervision::Admission) -> bool {
@@ -262,7 +263,7 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
         include!(concat!(env!("NATIVE_PARENT"), "/install.rs"));
         proof {
             command.preserves_captures(old(command),CommandHook::Supervisor(setup));
-            command.preserves_lease_hook(old(command),CommandHook::Supervisor(setup));
+            assert(command.hooks@.drop_last() =~= old(command).hooks@);
             broadcast use Seq::lemma_push_map_commute;
             assert(command.fork_fields().1.drop_last() =~= old(command).fork_fields().1);
         }
@@ -910,9 +911,10 @@ pub(crate) fn run_direct_hooks<K: CallerHooks>(
 ) -> (r: (Result<(),i32>,Command,K,Ghost<Seq<Effect>>))
     requires direct_captures(&command), !(kernel.errno_state() is Pending),
     ensures supervised_command::same_configuration(command,r.1), r.1.saw_nul == command.saw_nul,
-        r.2.pid() == kernel.pid(),
+        r.2.pid() == kernel.pid(), r.2.image() == (r.2.table(),r.2.exec_context().ready.1),
         no_callers(command.fork_fields().1) ==> r.2.directory() == kernel.directory() && r.2.environ() == kernel.environ(),
         restore_history(command.fork_fields().1,r.3@,r.2.image()),
+        r.3@.len() > 0 ==> r.3@.last()->Hook_3.1 == r.2.image(),
         r.0 is Ok ==> direct_enabled(&command,r.2.table()),
         (if r.3@.len() == 0 { r.2.image() } else { r.3@[0]->Hook_3.0 }) == kernel.image(),
         supervised_command::hook_run(r.3@,command.hooks@.len() as usize,r.0),
@@ -929,6 +931,10 @@ pub(crate) fn run_direct_hooks<K: CallerHooks>(
     let kernel = batch.kernel.unwrap();
     kernel.observe_restore_frame();
     proof {
+        if batch.visited@.len() > 0 {
+            reveal(restore_history);
+            assert(batch.visited@[batch.visited@.len()-1]->Hook_3.1 == kernel.image());
+        }
         if let Ok(unit) = result {
             assert(unit == ());
             direct_retained(&original,batch.visited@,kernel.image(),count);
@@ -1077,7 +1083,7 @@ impl<S,K: ForkTimeline> ParentRelease<S,K> {
         }
     }
 
-    pub(crate) open spec fn lease_failure(&self,before:&K,command:&Command,lease:Option<&Lease>,report:Report<Error>) -> bool {
+    pub(crate) open spec fn lease_failure(&self,before:&K,command:&Command,lease:Option<Lease>,report:Report<Error>) -> bool {
         self.stage matches Stage::LeaseFailed(group,error) ==> {
             &&& lease matches Some(file) && exists|cut:K| #[trigger] native_group::selected(before,&cut,group)
                 && lease_denied(&cut,&self.supervised,file.slot(),error)
@@ -1104,11 +1110,46 @@ impl<S,K: ForkTimeline> ParentRelease<S,K> {
 
 #[cfg(pinned_response)]
 impl<S:SignalIo<Mask=Mask,Child=Action,Error=Error>,K:ForkTimeline> ParentRelease<S,K> {
+    // One return law for a public command and its producer adapters.
+    pub(crate) open spec fn returned(&self,before:&K,original:&Command,lease:Option<Lease>,
+        prior:&S,report:Report<Error>,after:&K) -> bool
+        where K:command_drop::Runtime,
+    {
+        &&& self.session(before,original,lease is Some,prior,report)
+        &&& self.lease_failure(before,original,lease,report)
+        &&& self.command.identity@ == original.identity@
+        &&& self.command.stdio() == original.stdio()
+        &&& launch::placement(before.table(),self.retiring.table(),original,&self.command,lease,self.stage)
+        &&& self.stage matches Stage::Spawned(admission,_,_) ==> launched(before,original,lease,self,admission)
+        &&& command_drop::respected::<K>(self.callbacks.0)
+        &&& command_drop::complete(self.command.hooks@,self.callbacks.0,self.retiring.table(),self.callbacks.1)
+        &&& after.table() == retire_configured_stdio(self.callbacks.1,&self.command)
+        &&& native_commit::retains(before,&self.retiring) && native_commit::retains(&self.retiring,after)
+        &&& lease matches Some(file) ==> {
+            &&& K::borrowed(file.slot()) && command_drop::apart(original,file.slot()) ==>
+                command_drop::binding(before.table(),file.slot()) == command_drop::binding(after.table(),file.slot())
+            &&& !(self.stage is Initial || self.stage is LeaseFailed) ==> {
+                let slot=self.command.captures().last()[0].slot();
+                let i=original.hooks@.len() as int;
+                &&& slot <= i32::MAX && !current_slots(after).contains_key(slot)
+                &&& command_drop::before_copy(self.callbacks.0,i,slot,Some(file.description()))
+                &&& command_drop::closed_copy(after,self.retiring.history().len(),
+                    retired_stdio(original).len(),slot,self.callbacks.0[i])
+            }
+        }
+    }
+
     // Direct, staged and scratch producers all use this same launch law.
     pub(crate) open spec fn session(&self, before:&K, original:&Command, leased:bool, prior:&S, report:Report<Error>) -> bool {
         let steps = launch::signal_steps(report.restoration);
         let watched = delivery::watched_mask();
         &&& launch::reported(self.stage,watched,Error::ImplicitPipes,report)
+        &&& launch::registrations(original,&self.command,leased,self.stage)
+        &&& self.stage is Failed || self.stage is Spawned ==> {
+            &&& self.command.hooks@.last() matches CommandHook::Supervisor(setup)
+                && launch::captured(setup,self.supervised.caller(),&self.restored)
+            &&& before_supervisor(self.command.fork_fields()) == files::supplied_image(original,&self.command,leased)
+        }
         &&& launch::stream_report(before,&self.supervised,original.stdio(),original.rejects_input(),self.stage)
         &&& self.stage matches Stage::Failed(error) ==> low::same_launches(before,&self.supervised) ==> {
             &&& low::early(before.history().len(),&self.supervised,error,original.rejects_input() && self.command.saw_nul)
@@ -1156,19 +1197,10 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
         crate::native_task::matches_target::<K>(target,MUSL),
         old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         files::captured_bindings(command.captures(),pipes.table()),
-    ensures r.1@.session(&pipes,&command,lease is Some,old(signals),r.0), r.1@.lease_failure(&pipes,&command,lease,r.0),
+    ensures r.1@.returned(&pipes,&command,borrowed(lease),old(signals),r.0,&r.2),
         *final(signals) == r.1@.restored, !(final(signals).phase() is Supervising),
         final(process).queries() == old(process).queries().push(delivery::getpid_opcode(target.abi())),
-        r.1@.command.identity@ == command.identity@,
-        r.1@.command.stdio() == command.stdio(),
-        launch::placement(pipes.table(),r.1@.retiring.table(),&command,&r.1@.command,borrowed(lease),r.1@.stage),
-        r.1@.stage matches Stage::Spawned(admission,_,_) ==> launched(&pipes,&command,borrowed(lease),&r.1@,admission),
         r.1@.diagnosed::<D>(launch_message(diagnostic_name,r.1@.command.line.program(),r.0)),
-        command_drop::respected::<K>(r.1@.callbacks.0),
-        command_drop::complete(r.1@.command.hooks@,r.1@.callbacks.0,r.1@.retiring.table(),r.1@.callbacks.1),
-        r.2.table() == retire_configured_stdio(r.1@.callbacks.1,&r.1@.command),
-        crate::native_commit::retains(&pipes,&r.1@.retiring),
-        crate::native_commit::retains(&r.1@.retiring,&r.2),
 {
     proof { delivery::watched_mask_members(); native_signals::watches_child::<S,MUSL>(); }
     let mut parent = LinuxLaunch::<K,MUSL> {
@@ -1197,6 +1229,21 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
             Some(reply) => Some((launch_message(diagnostic_name,owned.line.program(),report).unwrap(),reply)),
             None => None,
         }, callbacks:callbacks@ });
+    proof {
+        after.descriptor_cut();
+        same_stream_owners(&supplied,&owned);
+        if let Some(file) = lease {
+            if !(stage is Initial || stage is LeaseFailed) {
+                let copy=owned.captures().last()[0];
+                command_drop::prior_drops(&supplied,pipes.table(),owned.hooks@,callbacks@.0,
+                    retiring@.table(),callbacks@.1,copy.slot(),supplied.hooks@.len() as int);
+            }
+            if K::borrowed(file.slot()) && command_drop::apart(&supplied,file.slot()) {
+                command_drop::original_survives(pipes.table(),&supplied,&owned,*file,stage,
+                    retiring@.table(),callbacks@.0,callbacks@.1,after.table());
+            }
+        }
+    }
     (report,receipt,after)
 }
 
@@ -1212,14 +1259,10 @@ pub(crate) fn run_public<K,S,P,const MUSL:bool>(
     where K:ForkTimeline<Child=S>+command_drop::Runtime, S:native_child::Kernel, P:ProcessId<Task=K::Task>,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         files::captured_bindings(command.captures(),pipes.table()), crate::native_task::matches_target::<K>(target,MUSL),
-    ensures r.1@.session(&pipes,&command,lease is Some,old(signals),r.0), r.1@.lease_failure(&pipes,&command,lease,r.0),
+    ensures r.1@.returned(&pipes,&command,borrowed(lease),old(signals),r.0,&r.2),
         *final(signals) == r.1@.restored,
         r.0.outcome matches launch::CommandResult::Exited(status) ==> crate::owned_wait_status(r.1@.stage,status),
-        r.1@.stage matches Stage::Spawned(admission,_,_) ==> launched(&pipes,&command,borrowed(lease),&r.1@,admission),
         r.1@.diagnostic is None, r.1@.supervised == r.1@.retiring,
-        r.1@.command.identity@ == command.identity@,
-        command_drop::complete(r.1@.command.hooks@,r.1@.callbacks.0,r.1@.retiring.table(),r.1@.callbacks.1),
-        r.2.table() == retire_configured_stdio(r.1@.callbacks.1,&r.1@.command),
         crate::native_commit::retains(&pipes,&r.2),
 {
     let ghost before = pipes;
@@ -1234,53 +1277,33 @@ type StagedRun<K,V,C,S> = (Report<Error>,ParentRelease<S,K>,
 
 #[cfg(pinned_response)]
 spec fn publication_entry<K,V,C,S>(
-    built:(Reserved<V,TempDir>,Command), editor:C, target:crate::native_fcntl::Target,
+    before:&K, prior:&S, built:(Reserved<V,TempDir>,Command), editor:C, target:crate::native_fcntl::Target,
     stage:&public_publication::EnteredStage<K,V,C>, report:Report<Error>, release:ParentRelease<S,K>,
 ) -> bool
-    where K:ForkTimeline+crate::native_publication_io::NativeIo, V:crate::native_publication_io::NativePath,
-        C:crate::native_publication_io::Editor<Io=K>, S:SignalIo<Mask=Mask,Error=Error>,
+    where K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo, V:crate::native_publication_io::NativePath,
+        C:crate::native_publication_io::Editor<Io=K>, S:SignalIo<Mask=Mask,Child=Action,Error=Error>,
 {
     use crate::native_publication_io::Native;
     let (reserved,edit,native) = *stage;
     &&& reserved == built.0 && edit == editor
     &&& native.events().len() == 0 && native.active() && native.libc_target() == target
     &&& native.scope() == Native::<K,V,C>::start_scope(&native.actor(),target)
-    &&& crate::native_directory::descriptors(crate::native_commit::current_slots(&native.actor())) ==
-        retire_configured_stdio(release.callbacks.1,&release.command)
-    &&& crate::native_commit::retains(&release.retiring,&native.actor())
-    &&& release.command.identity@ == built.1.identity@
-    &&& launch::reported(release.stage,delivery::watched_mask(),Error::ImplicitPipes,report)
+    &&& native.actor().table() == crate::native_directory::descriptors(crate::native_commit::current_slots(&native.actor()))
+    &&& release.returned(before,&built.1,None,prior,report,&native.actor())
+    &&& release.diagnosed::<Silent>(None)
     &&& !(release.stage is LeaseFailed)
-    &&& launch::signal_reported(release.stage,&release.restored,report,delivery::watched_mask())
-    &&& (release.stage matches Stage::Spawned(admission,_,_) ==> (
-        release.inherited() matches Some((owner,table)) && owner == (admission.handle,admission.pid)
-        && files::captured_bindings(built.1.captures(),table)))
-    &&& command_drop::complete(release.command.hooks@,release.callbacks.0,release.retiring.table(),release.callbacks.1)
-}
-
-#[cfg(pinned_response)]
-spec fn cleanup_domain<K,V,C,S>(built:(Reserved<V,TempDir>,Command), editor:C,
-    target:crate::native_fcntl::Target) -> bool
-    where K:ForkTimeline+crate::native_publication_io::NativeIo+crate::native_named_entry::CurrentRoot,
-        V:crate::native_publication_io::NativePath, C:public_publication::DiscardEditor<Io=K>,
-        S:SignalIo<Mask=Mask,Error=Error>,
-{
-    forall|stage:public_publication::EnteredStage<K,V,C>,report:Report<Error>,release:ParentRelease<S,K>|
-        #[trigger] publication_entry(built,editor,target,&stage,report,release)
-            ==> public_publication::stage_cleanup_ready(&stage)
 }
 
 #[cfg(pinned_response)]
 spec fn completed_release<K,V,C,S>(before:&K,prior:&S,signals:&S,built:(Reserved<V,TempDir>,Command), editor:C,
     target:crate::native_fcntl::Target, result:public_publication::RunResult<crate::native_artifact::Error,Error>,
     after:&K, receipt:StagedRun<K,V,C,S>,) -> bool
-    where K:ForkTimeline+crate::native_publication_io::NativeIo+crate::native_named_entry::CurrentRoot,
+    where K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo+crate::native_named_entry::CurrentRoot,
         V:crate::native_publication_io::NativePath, C:public_publication::DiscardEditor<Io=K>,
         S:SignalIo<Mask=Mask,Child=Action,Error=Error>,
 {
     let (report,release,entry,finished) = receipt;
-    &&& publication_entry(built,editor,target,&entry,report,release)
-    &&& release.session(before,&built.1,false,prior,report) && *signals == release.restored
+    &&& publication_entry(before,prior,built,editor,target,&entry,report,release) && *signals == release.restored
     &&& public_publication::staged_completion(report,&entry,result,after,finished)
     &&& crate::native_commit::retains(&release.retiring,after)
 }
@@ -1297,10 +1320,7 @@ fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         files::captured_bindings(built.1.captures(),actor.table()),
         crate::native_task::matches_target::<K>(target,MUSL),
-        forall|state:K| #[trigger] state.table() ==
-            crate::native_directory::descriptors(crate::native_commit::current_slots(&state)),
-    ensures publication_entry(built,editor,target,&r.1,r.0,r.2@),
-        r.2@.session(&actor,&built.1,false,old(signals),r.0), *final(signals) == r.2@.restored,
+    ensures publication_entry(&actor,old(signals),built,editor,target,&r.1,r.0,r.2@), *final(signals) == r.2@.restored,
         crate::native_commit::retains(&actor,&r.1.2.actor()),
 {
     use crate::native_publication_io::Native;
@@ -1310,7 +1330,10 @@ fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
     assert(lease is None && !diagnose);
     let ghost before = actor;
     let (report,receipt,actor) = run_command(actor,command,lease,signals,process,target,&mut Silent,None);
-    proof { crate::native_commit::retain(&before,&receipt@.retiring,&actor); }
+    proof {
+        actor.descriptor_cut();
+        crate::native_commit::retain(&before,&receipt@.retiring,&actor);
+    }
     (report,(reserved,editor,Native::new(actor,target)),receipt)
 }
 
@@ -1321,15 +1344,12 @@ fn run_built_stage<K,S,P,V,C,const MUSL:bool>(
 ) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
     Ghost<StagedRun<K,V,C,Restored<S,MUSL>>>))
     where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_publication_io::NativeIo
-        +crate::native_named_entry::CurrentRoot,
+        +public_publication::CleanupView,
         S:native_child::Kernel, P:ProcessId<Task=K::Task>,
         V:crate::native_publication_io::NativePath, C:public_publication::DiscardEditor<Io=K>,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         files::captured_bindings(built.1.captures(),actor.table()), crate::native_task::matches_target::<K>(target,MUSL),
         !built.0._directory.disable_cleanup, !built.0._directory.path@.contains(0u8),
-        forall|state:K| #[trigger] state.table() ==
-            crate::native_directory::descriptors(crate::native_commit::current_slots(&state)),
-        cleanup_domain::<K,V,C,Restored<S,MUSL>>(built,editor,target),
     ensures completed_release(&actor,old(signals),final(signals),built,editor,target,r.0,&r.1,r.2@),
         crate::native_commit::retains(&actor,&r.1),
 {
@@ -1348,7 +1368,7 @@ fn run_built_stage<K,S,P,V,C,const MUSL:bool>(
 spec fn discarded_both<K:crate::native_publication_io::NativeIo,C:public_publication::DiscardEditor<Io=K>>(
     editor:C, before:&K, after:&K,
 ) -> bool {
-    exists|mid:K| editor.discarded(before,&mid)
+    exists|mid:K| editor.discarded(before,&mid) && crate::native_commit::retains(before,&mid)
         && #[trigger] public_publication::unused_builder_dropped(&mid,after)
 }
 
@@ -1360,7 +1380,7 @@ fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
 ) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
     Ghost<(K,public_publication::Built<K,B,Error>,Option<StagedRun<K,crate::native_publication_io::OutputPath,C,Restored<S,MUSL>>>)>))
     where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_publication_io::NativeIo
-        +crate::native_named_entry::CurrentRoot+public_publication::BuilderWorld<MkdirScope=crate::scratch_lease::CoordinateScope>,
+        +public_publication::CleanupView+public_publication::BuilderWorld<MkdirScope=crate::scratch_lease::CoordinateScope>,
         D:crate::public_files::CwdKernel, F:crate::native_direct_output::PathIo,
         S:native_child::Kernel, P:ProcessId<Task=K::Task>, C:public_publication::DiscardEditor<Io=K>,
         B:FnOnce(&Vec<u8>)->Result<Command,crate::native_artifact::Error>,
@@ -1368,18 +1388,11 @@ fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
         actor.mkdirs().len() == 0, target == D::libc(), target == actor.native_target(),
         old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()), crate::native_task::matches_target::<K>(target,MUSL),
         public_publication::builder_domain::<D,F,K,B>(input@,target,build),
-        forall|state:K| #[trigger] state.table() ==
-            crate::native_directory::descriptors(crate::native_commit::current_slots(&state)),
-        forall|returned:K,c:crate::public_files::Cwd<D>,f:F,
-            view:Reserved<crate::native_publication_io::OutputPath,TempDir>,command:Command|
-                #![trigger public_publication::staged_for(input@,target,&c,&f,&returned,view),
-                    public_publication::command_bindings(&returned,&command)]
-            public_publication::staged_for(input@,target,&c,&f,&returned,view)
-            && public_publication::command_bindings(&returned,&command)
-                ==> cleanup_domain::<K,crate::native_publication_io::OutputPath,C,Restored<S,MUSL>>((view,command),editor,target),
     ensures ({
         let (prepared_at,prepared,ran) = r.2@;
-        &&& public_publication::preparation_returned(input@,target,final(cwd),final(stat),build,&prepared_at,prepared)
+        &&& public_publication::preparation_returned(input@,target,final(cwd),final(stat),build,&actor,&prepared_at,prepared)
+        &&& crate::native_commit::retains(&actor,&prepared_at)
+        &&& crate::native_commit::retains(&actor,&r.1)
         &&& crate::native_commit::retains(&prepared_at,&r.1)
         &&& match prepared {
             Ok(built) => ran matches Some(receipt) && completed_release(&prepared_at,old(signals),final(signals),built,editor,target,r.0,&r.1,receipt),
@@ -1391,11 +1404,13 @@ fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
         }
     }),
 {
+    let ghost prior = actor;
     let (actor,prepared) = public_publication::reserve_and_build(cwd,stat,actor,target,input,build);
     let ghost before_run = actor;
     let ghost result = prepared;
-    match prepared {
+    let answer = match prepared {
         Ok(built) => {
+            proof { actor.descriptor_cut(); }
             let (report,after,receipt) = run_built_stage(actor,built,editor,signals,process,target);
             assert(crate::native_commit::retains(&before_run,&after));
             assert(completed_release(&before_run,old(signals),signals,built,editor,target,report,&after,receipt@));
@@ -1412,7 +1427,9 @@ fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
             assert(crate::native_commit::retains(&before_run,&after));
             (report,after,Ghost((before_run,result,None)))
         },
-    }
+    };
+    proof { crate::native_commit::retain(&prior,&before_run,&answer.1); }
+    answer
 }
 
 }

@@ -2,9 +2,9 @@
 //! order of its child actions and the distinction between iterator and child errors.
 use super::*;
 use crate::native_commit::{self, Observations};
-use crate::native_directory::{self, Finite, NativeDirectory, Physical};
+use crate::native_directory::{self, NativeDirectory, Physical};
 use crate::native_dirstream::{self, LiveDirectory};
-use crate::native_readdir::ScanState;
+use crate::native_readdir::{Reader, ScanState, unread};
 use crate::native_unlink;
 
 verus! {
@@ -36,14 +36,14 @@ verus! {
         ended:bool,
     }
 
-    impl<S:Finite> DirectoryFrame<S> {
+    impl<S:Reader> DirectoryFrame<S> {
         spec fn request(&self)->Option<(Option<i32>,Seq<u8>,Result<i32,i32>)> {self.request@}
         spec fn admission(&self)->Option<Reply> {self.adoption@}
         spec fn reads(&self)->Seq<Option<Result<Key,i32>>> {self.reads@}
         spec fn depth(&self)->nat {self.depth@}
         spec fn empty(&self)->bool {self.request() is None && self.admission() is None && self.cursor is None && !self.ended}
         spec fn remaining(&self)->nat {
-            if let Some(cursor)=self.cursor {cursor.cursor().remaining()} else {0}
+            if let Some(cursor)=self.cursor {unread(cursor.cursor()).len()} else {0}
         }
         spec fn live<B:tree::Branch>(&self,io:&Recursive<B>,fd:i32)->bool {
             match self.cursor {
@@ -79,57 +79,15 @@ verus! {
                 final(self).cursor.unwrap().original()==old(self).cursor.unwrap().original(),
                 r matches Some(Ok(k)) ==> prepare::component(k.name@) && !final(self).ended &&
                     final(self).remaining()<old(self).remaining() &&
-                    io@.origin@.contains_key((final(self).cursor.unwrap().object(),k.name@)),
+                    (exists|prior:S,raw:crate::native_readdir::Record|
+                        #[trigger] native_directory::sample(prior,final(self).cursor.unwrap().cursor(),Some(raw)) &&
+                        raw.name@==k.name@ && raw.dtype==k.dtype),
         {
-            let (row,raw)=next_record(self.cursor.as_mut().unwrap(),&mut self.ended);
+            let row=stream_next(self.cursor.as_mut().unwrap().reader(),&mut self.ended,&Vec::new());
             proof {
-                if row is Some && row.unwrap() is Ok {
-                    let (before,record)=raw@.unwrap();
-                    io@.scanned(&self.cursor.unwrap(),before,record);
-                }
                 self.reads=Ghost(self.reads@.push(row));
             }
             row
-        }
-    }
-
-    fn dot_name(name:&[u8])->(r:bool)
-        ensures r==(name@ =~= seq![b'.'] || name@ =~= seq![b'.',b'.']),
-    { (name.len()==1 || name.len()==2) && name[0]==b'.' && (name.len()==1 || name[1]==b'.') }
-
-    fn next_record<S:Finite>(cursor:&mut NativeDirectory<S>,ended:&mut bool)
-        ->(r:(Option<Result<Key,i32>>,Ghost<Option<(S,crate::native_readdir::Record)>>))
-        requires crate::native_readdir::valid(old(cursor).cursor()), !*old(ended),
-        ensures crate::native_readdir::valid(final(cursor).cursor()),
-            final(cursor).descriptor()==old(cursor).descriptor(), final(cursor).original()==old(cursor).original(),
-            final(cursor).handle()==old(cursor).handle(),
-            final(cursor).cursor().libc()==old(cursor).cursor().libc(),
-            final(cursor).cursor().descriptor()==old(cursor).cursor().descriptor(),
-            r.0 matches Some(Ok(k)) ==> !*final(ended) && prepare::component(k.name@) &&
-                final(cursor).cursor().remaining()<old(cursor).cursor().remaining() &&
-                (r.1@ matches Some((prior,raw)) && native_directory::sample(prior,final(cursor).cursor(),Some(raw)) &&
-                    raw.name@==k.name@ && raw.dtype==k.dtype),
-    {
-        loop
-            invariant crate::native_readdir::valid(cursor.cursor()), !*ended,
-                cursor.descriptor()==old(cursor).descriptor(), cursor.original()==old(cursor).original(),
-                cursor.handle()==old(cursor).handle(),
-                cursor.cursor().libc()==old(cursor).cursor().libc(),
-                cursor.cursor().descriptor()==old(cursor).cursor().descriptor(),
-                cursor.cursor().remaining()<=old(cursor).cursor().remaining(),
-            decreases cursor.cursor().remaining(),
-        {
-            let ghost prior=cursor.cursor();
-            let (record,errno)=cursor.read_scoped();
-            let Some(record)=record else {
-                let result=include!(concat!(env!("RUST_SCRATCH"),"/remove_read_end.rs"));
-                return (result,Ghost(None));
-            };
-            proof {native_directory::name_bytes(prior,cursor.cursor(),record);}
-            let ghost result=(prior,record);
-            let key=Key{root:Vec::new(),name:record.name,dtype:record.dtype as u32};
-            include!(concat!(env!("RUST_SCRATCH"),"/std_readdir_dot.rs"));
-            return (Some(Ok(key)),Ghost(Some(result)));
         }
     }
 
@@ -269,11 +227,9 @@ verus! {
         let ghost before=*io;
         let ghost bindings=io.bindings();
         let cursor=dir.cursor.take().unwrap();
-        let ghost handle=cursor.handle();
         proof {io.returning();io.binding_view();assert(cursor.descriptor()==live.fd);}
         let report=native_directory::retire(&mut io.kernel,io.target,cursor);
         proof {
-            before.kernel.returning_close(&io.kernel,io.target,handle,live.fd,report.raw);
             native_directory::project_close(before.kernel.slots(),live.fd);
             Recursive::same_storage(&before,io);
             io.binding_view();
@@ -349,7 +305,6 @@ verus! {
             proof {
                 io.binding_view();
                 native_directory::binding_domain(io.kernel.slots(),fd);
-                assert(dir.cursor.unwrap().original().directory==Some(live.object@));
                 io.resolved_level(live,depth@);
                 io.returned_level(live,child.name@,depth@);
             }
@@ -431,7 +386,7 @@ verus! {
         r
     }
 
-    spec fn walked<S:Finite,A:Actions>(from:DirectoryFrame<S>,to:DirectoryFrame<S>,before:A,after:A,parent_fd:Option<i32>,path:Seq<u8>,r:Reply)->bool {
+    spec fn walked<S:Reader,A:Actions>(from:DirectoryFrame<S>,to:DirectoryFrame<S>,before:A,after:A,parent_fd:Option<i32>,path:Seq<u8>,r:Reply)->bool {
         match to.request() {
             Some((base,name,opened)) => base==parent_fd && name==path && match opened {
                 Err(e) => to.admission() is None && to.reads()==from.reads() && (
@@ -457,7 +412,7 @@ verus! {
         decreases depth@, 3nat,
     {include!(concat!(env!("RUST_SCRATCH"),"/remove_walk.rs"))}
 
-    spec fn root_result<S:Finite,A:Actions>(status:(Location,Result<Stat,i32>),from:DirectoryFrame<S>,to:DirectoryFrame<S>,before:A,after:A,path:Seq<u8>,r:Reply)->bool {
+    spec fn root_result<S:Reader,A:Actions>(status:(Location,Result<Stat,i32>),from:DirectoryFrame<S>,to:DirectoryFrame<S>,before:A,after:A,path:Seq<u8>,r:Reply)->bool {
         status.0==Location::Path(path) && match status.1 {
             Err(e)=>from==to && before==after && r==Err(e),
             Ok(s) if s.mode & 0o170000 == 0o120000 => from==to &&

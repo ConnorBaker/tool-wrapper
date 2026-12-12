@@ -11,6 +11,36 @@ verus! {
         pub offset: u64, pub before: Seq<u8>, pub after: Seq<u8>, pub selected: bool,
     }
 
+    #[verifier::prophetic]
+    pub(super) open spec fn callable<F:FnMut(&mut [u8])->bool>(current:F) -> bool {
+        &&& forall|f:&mut F,bytes:&mut [u8]| *f == current ==> #[trigger] f.requires((bytes,))
+        &&& forall|f:&mut F,bytes:&mut [u8],selected:bool| *f == current && #[trigger] f.ensures((bytes,),selected)
+            ==> final(bytes)@.len() == bytes@.len()
+    }
+
+    // The callback's state and the mutable slice cross the same call.
+    #[verifier::prophetic]
+    pub(super) open spec fn invoked<F:FnMut(&mut [u8])->bool>(before:F, after:F, v:Visit) -> bool {
+        exists|f:&mut F, bytes:&mut [u8], selected:bool| #[trigger] f.ensures((bytes,),selected) && selected == v.selected
+            && *f == before && *final(f) == after && bytes@ == v.before && final(bytes)@ == v.after
+    }
+
+    #[verifier::prophetic]
+    pub(super) open spec fn callbacks<F:FnMut(&mut [u8])->bool>(initial:F, last:F, visits:Seq<Visit>) -> bool
+        decreases visits.len(),
+    {
+        if visits.len() == 0 { initial == last } else {
+            exists|prior:F| #[trigger] invoked(prior,last,visits.last()) &&
+                callbacks(initial,prior,visits.drop_last())
+        }
+    }
+
+    // The callback must accept each new slice after a prefix of its own calls.
+    #[verifier::prophetic]
+    pub(super) open spec fn accepts_visits<F:FnMut(&mut [u8])->bool>(initial:F) -> bool {
+        forall|visits:Seq<Visit>,current:F| #[trigger] callbacks(initial,current,visits) ==> callable(current)
+    }
+
     pub(super) open spec fn any_approved(visits: Seq<Visit>) -> bool {
         exists|i:int| 0 <= i < visits.len() && (#[trigger] visits[i]).selected
     }
@@ -55,35 +85,38 @@ verus! {
 proof_trait! {
     trait Edits: Source {
         spec {
-            /// In-bounds payload reads and writes succeed for the duration of this edit.
             type Entry;
+            type Callback: FnMut(&mut [u8])->bool;
+            spec fn callback(&self) -> Self::Callback;
             spec fn entry(&self) -> Self::Entry;
             spec fn descriptor(&self) -> Option<(u32,int,int,bool)>;
+            spec fn witnessed(&self) -> bool;
+            /// In-bounds payload reads and writes succeed for the duration of this edit.
             spec fn payload_io_available(&self) -> bool;
             spec fn buffered(&self) -> bool;
             spec fn payload(&self) -> Payload<Self::Error>;
             spec fn visits(&self) -> Seq<Visit>;
         }
         fn read(&mut self, offset:u64, size:u64) -> (r:Result<Vec<u8>,Self::Error>) {
-            requires old(self).ready(), old(self).payload() is Ready,
-            ensures final(self).ready(), final(self).descriptor() == old(self).descriptor(),
-                final(self).entry() == old(self).entry(),
+            requires old(self).ready(), old(self).witnessed(), old(self).payload() is Ready,
+                offset + size <= old(self).image().len(),
+            ensures final(self).ready(), final(self).witnessed(), final(self).descriptor() == old(self).descriptor(),
+                final(self).entry() == old(self).entry(), final(self).callback() == old(self).callback(),
                 final(self).image() == old(self).image(), final(self).buffered() == old(self).buffered(),
                 final(self).payload() == match r {
                     Err(e) => Payload::ReadFailed(offset,size,e), Ok(data) => Payload::Read(offset,data@),
                 },
-                old(self).payload_io_available() ==> final(self).payload_io_available(),
-                old(self).payload_io_available() && offset as int + size <= old(self).image().len() ==> r is Ok,
+                old(self).payload_io_available() ==> final(self).payload_io_available() && r is Ok,
                 final(self).visits() == old(self).visits(),
-                old(self).descriptor() is None && offset + size <= old(self).image().len() && r is Err ==>
-                    r == Err(Self::allocation_error()),
-                r matches Ok(data) ==> offset as int + size <= old(self).image().len() &&
-                    data@ == old(self).image().subrange(offset as int, offset as int + size),
+                old(self).descriptor() is None && r is Err ==> r == Err(Self::allocation_error()),
+                r matches Ok(data) ==> data@ == old(self).image().subrange(offset as int,offset+size),
         }
         fn update(&mut self, data:&mut [u8]) -> (selected:bool) {
-            requires old(self).ready(), old(self).payload() matches Payload::Read(_, bytes) && bytes == old(data)@,
-            ensures final(self).ready(), final(self).descriptor() == old(self).descriptor(),
+            requires callable(old(self).callback()),
+                old(self).ready(), old(self).witnessed(), old(self).payload() matches Payload::Read(_, bytes) && bytes == old(data)@,
+            ensures final(self).ready(), final(self).witnessed(), final(self).descriptor() == old(self).descriptor(),
                 final(self).entry() == old(self).entry(),
+                invoked(old(self).callback(),final(self).callback(),final(self).visits().last()),
                 final(self).payload() == if selected { Payload::AwaitingWrite } else { Payload::Ready },
                 final(self).buffered() == old(self).buffered(),
                 final(self).image() == old(self).image(), final(data)@.len() == old(data)@.len(),
@@ -93,10 +126,11 @@ proof_trait! {
             }),
         }
         fn write(&mut self, offset:u64, data:&[u8]) -> (r:Result<(),Self::Error>) {
-            requires old(self).ready(), old(self).payload() is AwaitingWrite, offset as int + data.len() <= old(self).image().len(), old(self).visits().len() > 0, old(self).visits().last().selected,
+            requires old(self).ready(), old(self).witnessed(), old(self).payload() is AwaitingWrite,
+                offset + data.len() <= old(self).image().len(), old(self).visits().len() > 0, old(self).visits().last().selected,
                 offset == old(self).visits().last().offset, data@ == old(self).visits().last().after,
-            ensures final(self).ready(), final(self).descriptor() == old(self).descriptor(),
-                final(self).entry() == old(self).entry(),
+            ensures final(self).ready(), final(self).witnessed(), final(self).descriptor() == old(self).descriptor(),
+                final(self).entry() == old(self).entry(), final(self).callback() == old(self).callback(),
                 final(self).buffered() == old(self).buffered(),
                 final(self).payload() == match r { Err(e) => Payload::WriteFailed(e), Ok(()) => Payload::Ready },
                 final(self).visits() == old(self).visits(),
@@ -108,10 +142,12 @@ proof_trait! {
 }
 
 verus! {
+    #[verifier::prophetic]
     pub(super) open spec fn edited<E: Edits>(before: &E, after: &E,
         plan: Result<Seq<(u64,u64)>, E::Error>, r: Result<bool,E::Error>,
     ) -> bool {
-        &&& after.ready() && after.descriptor() == before.descriptor()
+        &&& callbacks(before.callback(),after.callback(),after.visits())
+        &&& after.ready() && after.witnessed() && after.descriptor() == before.descriptor()
         &&& edit_image(before.image(), after.image(), after.visits(),
             after.visits().len() - (if after.payload() is WriteFailed { 1int } else { 0int }))
         &&& match after.payload() {
@@ -139,7 +175,8 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).ready(), old(io).visits().len() == 0, old(io).payload() is Ready,
+    requires accepts_visits(old(io).callback()),
+        old(io).ready(), old(io).witnessed(), old(io).visits().len() == 0, old(io).payload() is Ready,
         projected matches Ok(p) ==> elf::fits(p@,old(io).image().len()) && elf::disjoint(p@),
     ensures edited(old(io), final(io), elf::meaning(projected), r),
         final(io).entry() == old(io).entry(),
@@ -149,6 +186,7 @@ pub(super) fn edit<E: Edits>(
     io: &mut E,
     projected: Result<elf::Plan, E::Error>,
 ) -> Result<bool, E::Error> {
+    proof! { assert(callbacks(io.callback(),io.callback(),io.visits())); }
     let plan = projected?;
     let ranges = plan.ranges();
     let mut i = 0;
@@ -156,7 +194,9 @@ pub(super) fn edit<E: Edits>(
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant elf::meaning(projected) == Ok(ranges@),
             elf::fits(ranges@,old(io).image().len()), elf::disjoint(ranges@),
-            io.ready(), io.descriptor() == old(io).descriptor(), io.entry() == old(io).entry(),
+            io.ready(), io.witnessed(), io.descriptor() == old(io).descriptor(), io.entry() == old(io).entry(),
+            callbacks(old(io).callback(),io.callback(),io.visits()),
+            accepts_visits(old(io).callback()),
             io.payload() is Ready, io.buffered() == old(io).buffered(),
             edit_image(old(io).image(), io.image(), io.visits(), i as int), old(io).payload_io_available() ==> io.payload_io_available(),
             i == io.visits().len(), follows(io.visits(), ranges@),
@@ -168,9 +208,13 @@ pub(super) fn edit<E: Edits>(
         let mut bytes = io.read(offset, size)?;
         proof_decl! { let ghost prev = io.visits(); }
         proof_decl! { let ghost before = io.image(); }
+        proof_decl! { let ghost prior = io.callback(); }
         let edit = io.update(&mut bytes);
         proof! {
             assert(io.visits().drop_last() =~= prev);
+            assert(callbacks(old(io).callback(),prior,prev));
+            reveal_with_fuel(callbacks,2);
+            assert(callbacks(old(io).callback(),io.callback(),io.visits()));
         }
         let written = if edit {
             io.write(offset, &bytes)

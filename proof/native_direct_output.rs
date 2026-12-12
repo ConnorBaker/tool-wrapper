@@ -340,7 +340,7 @@ fn close_raw<I:PathIo>(io:&mut I,target:Target,fd:i32) -> (r:(i64,i32,i32))
     }
 }
 
-fn interrupted(errno:i32) -> (r:bool)
+pub(super) fn interrupted(errno:i32) -> (r:bool)
     ensures r == (errno == 4),
 { pinned!("direct-interrupted.rs") }
 

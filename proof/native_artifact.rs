@@ -158,7 +158,19 @@ pub(crate) enum Control {
     Resize(u32, i64, Result<(),Error>),
 }
 
-pub(crate) trait Kernel: pread::Kernel + pwrite::Kernel + Copy {
+// A positioned operation can extend its own transfer history. The live
+// descriptor's control and opposite transfer observations survive it.
+type ReadFrame = (bool,u32,Seq<Control>,Seq<pwrite::RawCall>,nat);
+type WriteFrame = (u32,Seq<Control>,Seq<pread::Call>,nat);
+
+pub(crate) open spec fn transfers_unchanged<K:pread::Kernel+pwrite::Kernel>(before:&K,after:&K) -> bool {
+    &&& pread::Kernel::calls(before) == pread::Kernel::calls(after)
+    &&& pwrite::Kernel::calls(before) == pwrite::Kernel::calls(after)
+    &&& pread::Kernel::errno_reads(before) == pread::Kernel::errno_reads(after)
+    &&& pwrite::Kernel::errno_reads(before) == pwrite::Kernel::errno_reads(after)
+}
+
+pub(crate) trait Kernel: pread::Kernel<ReadFrame=ReadFrame> + pwrite::Kernel<WriteFrame=WriteFrame> + Copy {
     spec fn control(&self) -> Seq<Control>;
     spec fn flags(&self) -> u32;
     spec fn resize_interruptions(&self, fd: u32, size: i64) -> nat;
@@ -166,11 +178,14 @@ pub(crate) trait Kernel: pread::Kernel + pwrite::Kernel + Copy {
     // A descriptor at any phase can provide its permitted-positioned-call state.
     proof fn live(&self)
         ensures pread::Scoped(*self).permitted_calls().contains(pread::Scoped(*self).calls()),
-            self.read_frame() == if self.buffered() { 1int } else { 0int },
+            self.read_frame() == (self.buffered(),self.flags(),self.control(),
+                pwrite::Kernel::calls(self),pwrite::Kernel::errno_reads(self)),
+            self.write_frame() == (self.flags(),self.control(),pread::Kernel::calls(self),pread::Kernel::errno_reads(self)),
             self.fd() as int == self.slot();
 
     fn fstat(&mut self, fd: u32) -> (r: Result<Metadata,Error>)
-        ensures same_descriptor(old(self), final(self)), final(self).bytes() == old(self).bytes(),
+        ensures transfers_unchanged(old(self),final(self)), same_descriptor(old(self), final(self)),
+            final(self).bytes() == old(self).bytes(),
             final(self).flags() == old(self).flags(), final(self).buffered() == old(self).buffered(),
             final(self).control() == old(self).control().push(Control::Stat(fd,r)),
             r matches Ok(meta) ==> (fd == old(self).slot() && meta.st_mode & KIND == REGULAR
@@ -180,7 +195,8 @@ pub(crate) trait Kernel: pread::Kernel + pwrite::Kernel + Copy {
 
     fn fcntl_getfl(&mut self, fd: u32, command: u32) -> (r: Result<u32,Error>)
         requires command == F_GETFL,
-        ensures same_descriptor(old(self), final(self)), final(self).bytes() == old(self).bytes(),
+        ensures transfers_unchanged(old(self),final(self)), same_descriptor(old(self), final(self)),
+            final(self).bytes() == old(self).bytes(),
             final(self).flags() == old(self).flags(), final(self).buffered() == old(self).buffered(),
             final(self).control() == old(self).control().push(Control::Flags(fd,command,r)),
             r matches Ok(flags) ==> (fd == old(self).slot() ==> flags == old(self).flags()),
@@ -189,8 +205,8 @@ pub(crate) trait Kernel: pread::Kernel + pwrite::Kernel + Copy {
 
     fn ftruncate64(&mut self, fd: u32, size: i64) -> (r: Result<(),Error>)
         requires fd == old(self).slot(), 0 <= size, old(self).flags() & APPEND == 0,
-        ensures same_descriptor(old(self), final(self)), final(self).flags() == old(self).flags(),
-            final(self).buffered() == old(self).buffered(),
+        ensures transfers_unchanged(old(self),final(self)), same_descriptor(old(self), final(self)),
+            final(self).flags() == old(self).flags(), final(self).buffered() == old(self).buffered(),
             final(self).control() == old(self).control().push(Control::Resize(fd,size,r)),
             r == Err(Error::Os(EINTR)) ==> final(self).resize_interruptions(fd,size) < old(self).resize_interruptions(fd,size),
             final(self).bytes() == if r is Ok { rewrite::resized(old(self).bytes(), size as u64) } else { old(self).bytes() },
@@ -198,6 +214,7 @@ pub(crate) trait Kernel: pread::Kernel + pwrite::Kernel + Copy {
 }
 
 pub(crate) closed spec fn flag_event<K: Kernel>(before: K, after: K, r: Result<(),Error>) -> bool {
+    &&& transfers_unchanged(&before,&after)
     &&& same_descriptor(&before, &after)
     &&& before.bytes() == after.bytes() && before.buffered() == after.buffered()
     &&& before.flags() == after.flags()
@@ -347,7 +364,7 @@ pub(crate) fn appends_at<K: Kernel>(kernel: &mut K, fd: u32) -> (r: Result<bool,
             && (reply matches Err(e) ==> e is Os),
         _ => false,
     },
-    same_descriptor(old(kernel),final(kernel)), final(kernel).bytes() == old(kernel).bytes(),
+    transfers_unchanged(old(kernel),final(kernel)), same_descriptor(old(kernel),final(kernel)), final(kernel).bytes() == old(kernel).bytes(),
     final(kernel).flags() == old(kernel).flags(), final(kernel).buffered() == old(kernel).buffered(),
     r matches Err(e) ==> e is Os,
     no_unwind
@@ -370,12 +387,31 @@ pub(crate) enum Artifact<'a,K:Kernel,A:read::Allocator> {
 }
 
 
+// A read into caller storage preserves every acknowledged byte even if
+// a later read fails. The terminal errno or zero count selects the error.
+pub(crate) closed spec fn read_attempt<K:Kernel>(before:K, after:K, offset:u64, bytes:Seq<u8>,
+    result:Result<(),Error>) -> bool {
+    let prior = pread::Scoped(before).calls();
+    let calls = pread::Scoped(after).calls();
+    let raw = match result {
+        Ok(()) => Ok(()), Err(Error::Os(e)) => Err(read::Error::Os(e)),
+        _ => Err(read::Error::UnexpectedEof),
+    };
+    &&& before.read_frame() == after.read_frame()
+    &&& prior.is_prefix_of(calls)
+    &&& result matches Err(e) ==> e is Os || e == Error::UnexpectedEof
+    &&& read::ended(offset as int,offset+bytes.len(),prior.len(),calls,raw)
+    &&& result is Err ==> read::error_prefix(offset as int,offset+bytes.len(),prior.len(),calls,before.bytes(),bytes)
+}
+
 pub(crate) closed spec fn write_attempt<K:Kernel>(before:K, after:K, offset:u64, bytes:Seq<u8>,
     result:Result<(),Error>) -> bool {
     ||| result is Err && flag_event(before,after,result)
     ||| exists|checked:K, raw:Result<(),write::Error>|
         #[trigger] pwrite::writing(&pwrite::Scoped(checked),&pwrite::Scoped(after),offset,bytes,raw) &&
-            flag_event(before,checked,Ok(())) && result == write_result(raw)
+            flag_event(before,checked,Ok(())) && checked.control() == after.control()
+            && checked.flags() == after.flags() && pread::Kernel::calls(&checked) == pread::Kernel::calls(&after)
+            && pread::Kernel::errno_reads(&checked) == pread::Kernel::errno_reads(&after) && result == write_result(raw)
 }
 
 spec fn retries(calls:Seq<Control>, from:int, fd:u32, size:i64) -> bool {
@@ -384,6 +420,7 @@ spec fn retries(calls:Seq<Control>, from:int, fd:u32, size:i64) -> bool {
 }
 
 spec fn truncate_effect<K:Kernel>(before:K, after:K, size:u64, r:Result<(),Error>) -> bool {
+    &&& transfers_unchanged(&before,&after)
     &&& before.control().is_prefix_of(after.control())
     &&& if size > i64::MAX {
         r == Err(Error::InvalidSize) && before == after
@@ -430,7 +467,8 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
             final(self).kernel.bytes() == old(self).kernel.bytes(),
             same_descriptor(&old(self).kernel,&final(self).kernel),
             final(self).kernel.buffered() == old(self).kernel.buffered(),
-            final(into).len() == old(into).len(),
+            final(into).len() == old(into).len(), final(self).allocator == old(self).allocator,
+            read_attempt(old(self).kernel,final(self).kernel,offset,final(into)@,r),
             r is Ok ==> final(into)@ == old(self).kernel.bytes().subrange(offset as int,offset+old(into).len()),
             r matches Err(e) ==> e is Os || e == Error::UnexpectedEof,
     {
@@ -468,6 +506,8 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         self.kernel = writer.0;
         let out = written_result(result);
         proof {
+            checked.live();
+            self.kernel.live();
             assert(pwrite::writing(&pwrite::Scoped(checked),&pwrite::Scoped(self.kernel),offset,bytes@,result));
         }
         out
@@ -491,6 +531,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         let fd = kernel.raw_slot();
         loop
             invariant fd == kernel.slot(), 0 <= size, kernel.flags() & APPEND == 0,
+                transfers_unchanged(&old(self).kernel,kernel),
                 same_descriptor(&old(self).kernel,kernel), kernel.bytes() == old(self).kernel.bytes(),
                 kernel.buffered() == old(self).kernel.buffered(), size as int == wanted,
                 old(self).kernel.control().is_prefix_of(kernel.control()),
@@ -699,8 +740,13 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
             if offset + old(into).len() <= old(self).image().len() {
                 (old(self).memory() ==> r is Ok) &&
                 (r is Ok ==> final(into)@ == old(self).image().subrange(offset as int,offset+old(into).len())) &&
-                (r matches Err(e) ==> e is Os || e == Error::UnexpectedEof)
-            } else { r == Err(Error::Outside) && final(into)@ == old(into)@ },
+                (r matches Err(e) ==> e is Os || e == Error::UnexpectedEof) &&
+                match (&*old(self),&*final(self)) {
+                    (Self::File(before),Self::File(after)) => before.file.allocator == after.file.allocator &&
+                        read_attempt(before.file.kernel,after.file.kernel,offset,final(into)@,r),
+                    _ => true,
+                }
+            } else { r == Err(Error::Outside) && final(into)@ == old(into)@ && *final(self) == *old(self) },
     { native!("read_exact") }
 
     pub(crate) fn write(&mut self, offset:u64, bytes:&[u8]) -> (r:Result<(),Error>)
@@ -718,8 +764,8 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
                 &&& old(self).memory() ==> r is Ok
                 &&& positioned_write(old(self).image(),offset,bytes@,final(self).image(),old(self).buffered(),r)
                 &&& match (&*old(self),&*final(self)) {
-                    (Self::File(before),Self::File(after)) => write_attempt(
-                        before.file.kernel,after.file.kernel,offset,bytes@,r),
+                    (Self::File(before),Self::File(after)) => before.file.allocator == after.file.allocator &&
+                        write_attempt(before.file.kernel,after.file.kernel,offset,bytes@,r),
                     _ => true,
                 }
             },

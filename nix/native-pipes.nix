@@ -19,6 +19,8 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   6c706c9a79d6a6ca3870a605800d7a74ba98cf41764c12cd4538a37812bba6aa  std/src/sys/pal/unix/mod.rs
   7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  std/src/sys/fd/unix.rs
   61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  std/src/sys/fs/unix.rs
+  9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  std/src/fs.rs
+  038fb0ad99eb2d21744410aa3fc9a6b99a4251fe0b978433f05dc0cd7cdde055  std/src/os/unix/fs.rs
   78710ae8be5b0d60e00bc265e13e99ce3bbe7e43b597d4e415f84f8be827ee75  std/src/io/error.rs
   4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  std/src/sys/io/error/unix.rs
   f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  core/src/io/error.rs
@@ -152,9 +154,16 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     echo '}'
   } > "$out/duplicate.rs"
 
-  # Preserve the pinned options and the exact std call to libc open. The
-  # unreachable invalid/creation branches are outside stdio's option domain.
+  # Device and marker opens share File::open_c. Marker options pass through
+  # the public forwarding methods into this same Unix options record.
   fs=sys/fs/unix.rs
+  grep -Fxq '        OpenOptions(fs_imp::OpenOptions::new())' fs.rs
+  grep -Fxq '        self.0.write(write);' fs.rs
+  grep -Fxq '        self.as_inner_mut().mode(mode);' os/unix/fs.rs
+  grep -Fxq '        self.0.create_new(create_new);' fs.rs
+  grep -Fxq '        self._open(path.as_ref())' fs.rs
+  grep -Fxq '        fs_imp::File::open(path, &self.0).map(|inner| File { inner })' fs.rs
+  grep -Fxq '        run_path_with_cstr(path, &|path| File::open_c(path, opts))' "$fs"
   sed -n '35s/\&CStr = c/\&[u8; 9] = b/p' "$common" > "$out/null-path.rs"
   {
     echo '{'
@@ -163,6 +172,8 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   } > "$out/null-options.rs"
   sed -n '1128s/;/ /p' "$fs" > "$out/null-read.rs"
   sed -n '1131s/;/ /p' "$fs" > "$out/null-write.rs"
+  sed -n '1143s/;/ /p' "$fs" > "$out/open-create-new.rs"
+  sed -n '1151s/ as mode_t;/ as i32/p' "$fs" > "$out/open-mode.rs"
   {
     echo '{'
     sed -n '1155,1157p' "$fs" | sed -e 's/Ok(libc::\(O_[A-Z]*\))/Some(\1)/'
@@ -171,7 +182,9 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   } > "$out/null-access.rs"
   {
     echo '{'
-    sed -n '1200,1201p' "$fs" | sed 's/Ok(match/Some(match/'
+    sed -n '1180,1184p;1188,1189p' "$fs" | sed 's/return Err(io::Error::new(/return None;/'
+    echo '_ => return None, }'
+    sed -n '1200,1201p;1205p' "$fs" | sed 's/Ok(match/Some(match/;s/libc:://g'
     echo '_ => return None,'
     echo '}) }'
   } > "$out/null-create.rs"
@@ -183,10 +196,16 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   grep -Fxq 'use libc::{dirent64, fstat64, ftruncate64, lseek64, lstat64, off64_t, open64, stat64};' "$fs"
   {
     echo '{'
-    sed -n '1233,1236p;1241,1242p' "$fs" | sed \
+    sed -n '1233,1236p;1241p' "$fs" | sed \
       -e 's/libc:://g; s/ as c_int//g' \
-      -e 's/opts.get_access_mode()?/access/; s/opts.get_creation_mode()?/creation/' \
-      -e 's/cvt_r(|| unsafe { open64(path.as_ptr(), flags, opts.mode) })/retry_null(io,path,flags,opts.mode)/' \
+      -e 's/opts.get_access_mode()?/access/; s/opts.get_creation_mode()?/creation/; s/O_ACCMODE/mask/' \
+      -e 's/let fd = cvt_r(|| unsafe { open64(path.as_ptr(), flags, opts.mode) })?;/(flags,opts.mode)/'
+    echo '}'
+  } > "$out/open-args.rs"
+  {
+    echo '{'
+    sed -n '1241,1242p' "$fs" | sed \
+      -e 's/cvt_r(|| unsafe { open64(path.as_ptr(), flags, opts.mode as c_int) })/retry_null(io,path,flags,mode)/' \
       -e 's/Ok(File(unsafe { FileDesc::from_raw_fd(fd) }))/Ok(fd)/'
     echo '}'
   } > "$out/null-open.rs"
@@ -195,9 +214,19 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     echo 'vstd::prelude::verus! {'
     sed -n -E '/^pub const O_(RDONLY|WRONLY):/p' "$libc/mod.rs"
     sed -n -E '/^pub const O_(CLOEXEC|ACCMODE):/p' "$libc/linux/musl/mod.rs"
+    sed -n '/^pub const O_ACCMODE:/s/O_ACCMODE/GNU_ACCMODE/p' "$libc/linux/gnu/mod.rs"
+    sed -n -E '/^pub const O_(CREAT|EXCL):/p' "$libc/linux/musl/b64/aarch64/mod.rs"
     sed -n '/^pub const EINTR:/p' "$libc/linux_l4re_shared.rs"
     echo '}'
   } | sed 's/pub const/pub(super) const/; s/c_int/i32/' > "$out/null-constants.rs"
+  grep -Fxq 'pub type mode_t = u32;' "$libc/linux/mod.rs"
+  for arch in aarch64 x86_64; do
+    grep -Fxq 'pub const O_CLOEXEC: c_int = 0x80000;' "$libc/linux/gnu/b64/$arch/mod.rs"
+    for flavor in gnu musl; do
+      grep -Fxq 'pub const O_CREAT: c_int = 64;' "$libc/linux/$flavor/b64/$arch/mod.rs"
+      grep -Fxq 'pub const O_EXCL: c_int = 128;' "$libc/linux/$flavor/b64/$arch/mod.rs"
+    done
+  done
   (
     cd ${muslSrc}
     sha256sum --check --strict <<'HASHES'
@@ -267,18 +296,21 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     for header in arch/aarch64/bits/fcntl.h arch/generic/bits/fcntl.h; do
       grep -Eq '^#define F_SETFD[[:blank:]]+2$' "$header"
       grep -Eq '^#define O_NONBLOCK[[:blank:]]+04000$' "$header"
+      grep -Eq '^#define O_CREAT[[:blank:]]+0100$' "$header"
+      grep -Eq '^#define O_CLOEXEC[[:blank:]]+02000000$' "$header"
     done
     {
       echo '{'
-      sed -n '7p;9p;12p;14p;16,18p' src/fcntl/open.c | sed \
+      sed -n '7p;9p;12p;14p;16p' src/fcntl/open.c | sed \
         -e 's/mode_t mode = 0;/let mut syscall_mode = 0u32;/' \
-        -e 's/if ((flags \& O_CREAT) || (flags \& O_TMPFILE) == O_TMPFILE) {/if (flags_u32 \& 0o100) != 0 || (flags_u32 \& tmpfile) == tmpfile {/' \
+        -e 's/if ((flags \& O_CREAT) || (flags \& O_TMPFILE) == O_TMPFILE) {/if (flags_u32 \& O_CREAT as u32) != 0 || (flags_u32 \& tmpfile) == tmpfile {/' \
         -e 's/mode = va_arg(ap, mode_t);/syscall_mode = mode as u32;/' \
-        -e 's/int fd = __sys_open_cp(filename, flags, mode);/let fd = if matches!(abi, Abi::Arm) { io.raw_open_device(arm::__NR_OPENAT, Some(arm::AT_FDCWD), path, flags_u32 | arm::O_LARGEFILE, syscall_mode, verus_exec_expr!(Ghost(flags))) } else { io.raw_open_device(x86::__NR_OPEN, None, path, flags_u32 | x86::O_LARGEFILE, syscall_mode, verus_exec_expr!(Ghost(flags))) }; proof! { io.descriptor_cut(); }/' \
-        -e 's/if (fd>=0 \&\& (flags \& O_CLOEXEC))/if fd >= 0 \&\& (flags_u32 \& O_CLOEXEC as u32) != 0 {/' \
-        -e 's/__syscall(SYS_fcntl, fd, F_SETFD, FD_CLOEXEC);/proof_decl! { let ghost allocated = *io; } repeat_cloexec(io,fd as i32,2,1); proof! { native_commit::retain(old(io),\&allocated,io); } }/'
-      echo 'fd }'
+        -e 's/int fd = __sys_open_cp(filename, flags, mode);/match abi { Abi::Arm => OpenRequest { opcode:arm::__NR_OPENAT, start:Some(arm::AT_FDCWD), path, flags:flags_u32 | arm::O_LARGEFILE, mode:syscall_mode }, Abi::X86 => OpenRequest { opcode:x86::__NR_OPEN, start:None, path, flags:flags_u32 | x86::O_LARGEFILE, mode:syscall_mode } }/'
+      echo '}'
     } > "$out/musl-open.rs"
+    sed -n '17s/if (fd>=0 \&\& (flags \& O_CLOEXEC))/fd >= 0 \&\& (flags \& O_CLOEXEC as u32) != 0/p' src/fcntl/open.c > "$out/open-repeat.rs"
+    grep -Fq '__syscall(SYS_fcntl, fd, F_SETFD, FD_CLOEXEC);' src/fcntl/open.c
+    grep -Fq 'return __syscall_ret(fd);' src/fcntl/open.c
   )
   (
     cd "$TMPDIR"
@@ -311,14 +343,19 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     for arch in aarch64 x86; do
       grep -Eq '^# *define __O_LARGEFILE[[:blank:]]+0$' "sysdeps/unix/sysv/linux/$arch/bits/fcntl.h"
     done
+    grep -Fxq '  (((oflag) & O_CREAT) != 0 || ((oflag) & __O_TMPFILE) == __O_TMPFILE)' io/fcntl.h
+    grep -Eq '^# define O_CREAT[[:blank:]]+0100[[:blank:]]' sysdeps/unix/sysv/linux/bits/fcntl-linux.h
+    grep -Fq '(020000000 | __O_DIRECTORY)' sysdeps/unix/sysv/linux/bits/fcntl-linux.h
+    grep -Eq '^#define __O_DIRECTORY[[:blank:]]+040000$' sysdeps/unix/sysv/linux/aarch64/bits/fcntl.h
+    grep -Eq '^# define __O_DIRECTORY[[:blank:]]+0200000$' sysdeps/unix/sysv/linux/bits/fcntl-linux.h
     {
       echo '{'
       sed -n '31p;33,34p;37p;39p;41,42p' sysdeps/unix/sysv/linux/open64.c | sed \
         -e 's/int mode = 0;/let mut syscall_mode = 0u32;/' \
-        -e 's/if (__OPEN_NEEDS_MODE (oflag))/if (flags_u32 \& 0o100) != 0 || (flags_u32 \& tmpfile) == tmpfile/' \
+        -e 's/if (__OPEN_NEEDS_MODE (oflag))/if (flags_u32 \& O_CREAT as u32) != 0 || (flags_u32 \& tmpfile) == tmpfile/' \
         -e 's/mode = va_arg (arg, int);/syscall_mode = mode as u32;/' \
-        -e 's/return SYSCALL_CANCEL (openat, AT_FDCWD, file, oflag | O_LARGEFILE,/let opcode = if matches!(abi, Abi::Arm) { arm::__NR_OPENAT } else { x86::__NR_OPENAT }; io.raw_open_device(opcode, Some(arm::AT_FDCWD), path, flags_u32,/' \
-        -e 's/mode);/syscall_mode, verus_exec_expr!(Ghost(flags)))/'
+        -e 's/return SYSCALL_CANCEL (openat, AT_FDCWD, file, oflag | O_LARGEFILE,/let opcode = if matches!(abi, Abi::Arm) { arm::__NR_OPENAT } else { x86::__NR_OPENAT }; OpenRequest { opcode, start:Some(arm::AT_FDCWD), path, flags:flags_u32,/' \
+        -e 's/mode);/mode:syscall_mode }/'
       echo '}'
     } > "$out/gnu-open.rs"
     # Both GNU cancellation exits which return use the same unsigned error
@@ -334,27 +371,12 @@ runCommand "rust-spawn-pipe-ownership" { } ''
   )
   pal=sys/pal/unix/mod.rs
   sed -n '240s/t.is_minus_one()/raw == -1/;240s/io::Error::last_os_error()/error/;240s/Ok(t)/Ok(raw)/;240p' "$pal" > "$out/open-cvt.rs"
-  {
-    cat <<'VERUS'
-    #[verus_spec(invariant
-        open_interrupted(call,start,io.history()), start == old(io).history(),
-        native_commit::retains(old(io),io),
-        call == device_call(io.target(),path@,flags), io.target() == old(io).target(),
-        device_request(path@,flags), mode == 0o666,
-        native_commit::unchanged_slots(old(io),io),
-        io.pipe_history() == old(io).pipe_history(), io.null_device() == old(io).null_device(),
-        io.checks_ub() == old(io).checks_ub(),
-        decreases io.interruptions_left(call),
-    )]
-    loop {
-  VERUS
-    echo 'proof_decl! { let ghost prior = *io; }'
-    sed -n '250,253p' "$pal" | sed \
-      -e 's/cvt(f())/open_once(io, path, flags, mode)/' \
-      -e 's/Err(ref e) if e.is_interrupted() => {}/Err(error) if error == EINTR => { proof! { carry_device(old(io),\&prior,io,path@,flags,fd_reply(Err(error))); append_reply(call,start,prior.history(),fd_reply(Err(error))); } }/' \
-      -e 's/other => return other/other => { proof! { carry_device(old(io),\&prior,io,path@,flags,fd_reply(other)); append_reply(call,start,prior.history(),fd_reply(other)); } return other; }/'
-    echo '}'
-  } > "$out/device-retry.rs"
+  # The same cvt_r decision follows each libc open. The caller proves
+  # its own descriptor and namespace effects at the return from f().
+  sed -n '250,253p' "$pal" | sed \
+    -e 's/cvt(f())/answer/' \
+    -e 's/Err(ref e) if e.is_interrupted()/Err(error) if crate::native_direct_output::interrupted(error)/' \
+    > "$out/open-decision.rs"
 
   # The fork child uses the prepared peer descriptors before credentials,
   # group changes and hooks. Lower cvt_r's closure to an explicit source and
@@ -453,7 +475,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     sed -n '/^    fn pid(/,/^    }/p' | sed '1d;$d' | \
     sed 's/Pid::from_child(\&self.handle).as_raw_pid()/pid(\&self.handle)/' > "$out/pid.rs"
 
-  for f in pipe musl-pipe musl-legacy-arm musl-legacy-x86 gnu-pipe stdio setup start spawn-success child close Stdin Stdout Stderr spawn adapter release-child admit pid reserve-stdio release-stdio guard-owner-check guard-ub-check scope-drop child-fd dup-cvt dup-retry remap duplicate gnu-owned-duplicate musl-owned-duplicate null-path null-options null-read null-write null-access null-create null-open null-constants device-retry open-cvt musl-open gnu-open gnu-open-return; do
+  for f in pipe musl-pipe musl-legacy-arm musl-legacy-x86 gnu-pipe stdio setup start spawn-success child close Stdin Stdout Stderr spawn adapter release-child admit pid reserve-stdio release-stdio guard-owner-check guard-ub-check scope-drop child-fd dup-cvt dup-retry remap duplicate gnu-owned-duplicate musl-owned-duplicate null-path null-options null-read null-write open-mode open-create-new open-args open-repeat null-access null-create null-open null-constants open-decision open-cvt musl-open gnu-open gnu-open-return; do
     test -s "$out/$f.rs"
   done
 ''

@@ -14,6 +14,8 @@ spec fn call(c:RawCall) -> Call {
 }
 
 pub(crate) trait Kernel: OpenFile {
+    type WriteFrame;
+    spec fn write_frame(&self) -> Self::WriteFrame;
     spec fn buffered(&self) -> bool;
     spec fn calls(&self) -> Seq<RawCall>;
     spec fn errno_reads(&self) -> nat;
@@ -24,7 +26,8 @@ pub(crate) trait Kernel: OpenFile {
     fn pwrite64(&mut self, fd:i32, buf:&[u8], count:usize, offset:i64) -> (raw:i64)
         requires fd as int == old(self).slot(), count <= buf.len(), unsigned(offset) <= old(self).bytes().len(),
             !old(self).buffered() ==> unsigned(offset) + buf.len() <= old(self).bytes().len(),
-        ensures same_descriptor(old(self), final(self)), final(self).buffered() == old(self).buffered(),
+        ensures final(self).write_frame() == old(self).write_frame(),
+            same_descriptor(old(self), final(self)), final(self).buffered() == old(self).buffered(),
             final(self).calls() == old(self).calls().push(RawCall { fd, offset, count, buf:buf@,
                 raw, errno:final(self).calls().last().errno }),
             final(self).calls().last().interrupted() ==> final(self).remaining_write_interruptions() < old(self).remaining_write_interruptions(),
@@ -40,7 +43,8 @@ pub(crate) trait Kernel: OpenFile {
 
     fn last_os_error(&mut self) -> (errno:i32)
         requires old(self).calls().len() > 0, old(self).calls().last().raw == -1,
-        ensures same_descriptor(old(self), final(self)), final(self).bytes() == old(self).bytes(),
+        ensures final(self).write_frame() == old(self).write_frame(),
+            same_descriptor(old(self), final(self)), final(self).bytes() == old(self).bytes(),
             final(self).buffered() == old(self).buffered(), final(self).calls() == old(self).calls(),
             final(self).remaining_write_interruptions() == old(self).remaining_write_interruptions(),
             errno == old(self).calls().last().errno, final(self).errno_reads() == old(self).errno_reads()+1;
@@ -58,6 +62,8 @@ impl<K: Kernel> OpenFile for Scoped<K> {
 }
 
 impl<K:Kernel> Writer for Scoped<K> {
+    type Frame = K::WriteFrame;
+    closed spec fn write_frame(&self) -> Self::Frame { self.0.write_frame() }
     closed spec fn calls(&self) -> Seq<Call> { self.0.calls().map_values(|c:RawCall| call(c)) }
     closed spec fn buffered(&self) -> bool { self.0.buffered() }
     closed spec fn write_interruptions(&self) -> nat { self.0.remaining_write_interruptions() }
@@ -96,6 +102,7 @@ pub(crate) closed spec fn writing<K:Kernel>(before:&Scoped<K>, after:&Scoped<K>,
 pub(crate) fn write_file<K:Kernel>(k:K, bytes:&[u8], offset:u64) -> (r: (Result<(),Error>, Scoped<K>))
     requires offset + bytes.len() <= u64::MAX, offset + bytes.len() <= k.bytes().len(),
     ensures writing(&Scoped(k),&r.1,offset,bytes@,r.0),
+        r.1.0.write_frame() == k.write_frame(),
         same_descriptor(&k,&r.1.0), r.1.0.buffered() == k.buffered(),
         crate::file_bytes::positioned_write(k.bytes(),offset,bytes@,r.1.0.bytes(),k.buffered(),r.0),
 {

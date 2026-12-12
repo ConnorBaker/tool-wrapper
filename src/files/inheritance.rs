@@ -28,7 +28,7 @@ verus! {
         match result {
             Ok(copy) => {
                 &&& before.contains_key(source.slot()) && before[source.slot()].description == source.description()
-                &&& first_vacancy(before,3,copy.slot())
+                &&& copy.slot() <= i32::MAX && first_vacancy(before,3,copy.slot())
                 &&& after == before.insert(copy.slot(), Descriptor { description: source.description(), close_on_exec: true })
             },
             Err(_) => after == before,
@@ -192,7 +192,7 @@ verus! {
         assert(set_bit(prior,slot,close,r) =~= after_pass(initial,log.push((slot,r)),close));
     }
 
-    proof fn project_pass<F: OpenFile,E>(owners: Seq<Arc<F>>, before: DescriptorTable,
+    pub(super) proof fn project_pass<F: OpenFile,E>(owners: Seq<Arc<F>>, before: DescriptorTable,
         after: DescriptorTable, calls: Calls<E>, close: bool, r: Result<(),E>)
         requires flag_pass(owners,before,after,calls,close,r),
         ensures hook_effect(owners,before,after,close,r is Ok),
@@ -249,20 +249,28 @@ proof_trait! {
 ))]
 pub(super) fn set_flags<D: DescriptorFlags>(
     io: &mut D,
-    files: &[Arc<D::File>],
+    files: &HookFiles<D::File>,
     close: bool,
 ) -> Result<(), D::Error> {
+    let len = match files {
+        HookFiles::Shared(files) => files.len(),
+        HookFiles::Owned(_) => 1,
+    };
     let mut status = Ok(());
     proof! { assert(io.table() =~= after_pass(io.table(),io.calls(),close)); }
-    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-        invariant iter.index() == io.calls().len(),
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i == io.calls().len(), len == files@.len(),
             addressed(files@,io.calls(),old(io).table()), io.table() == after_pass(old(io).table(),io.calls(),close),
             io.frame() == old(io).frame(),
             crate::native_commit::retains(&old(io).actor(),&io.actor()),
             status == pass_result(io.calls()),
-            status is Ok ==> successes(io.calls(),iter.index()), status is Err ==> close,
+            status is Ok ==> successes(io.calls(),i as int), status is Err ==> close,
     ))]
-    for file in files {
+    for i in 0..len {
+        let file = match files {
+            HookFiles::Shared(files) => &*files[i],
+            HookFiles::Owned(file) => file,
+        };
         proof_decl! { let ghost prior = io.calls(); let ghost prior_table = io.table(); let ghost before = io.actor(); }
         let result = io.set(file, close);
         proof! {
@@ -277,7 +285,7 @@ pub(super) fn set_flags<D: DescriptorFlags>(
         status = status.and(result);
     }
     proof! {
-        assert forall|j:int| status is Ok && 0 <= j < files.len() implies marked(#[trigger] files@[j],io.table(),close) by {
+        assert forall|j:int| status is Ok && 0 <= j < len implies marked(#[trigger] files@[j],io.table(),close) by {
             if let Ok(unit) = io.calls()[j].1 { assert(unit == ()); }
             assert(io.calls()[j] == (files@[j].slot(),Ok(())));
             assert(succeeded(io.calls(),files@[j].slot()));
@@ -291,38 +299,56 @@ pub(super) fn set_flags<D: DescriptorFlags>(
 // and descriptor flags are process-local. A returning in-place exec leaves
 // the armed hook in the original process until the Command is dropped.
 pub(crate) struct Hook<F> {
-    files: Vec<Arc<F>>,
+    files: HookFiles<F>,
     armed: bool,
 }
 
+// Staged files are shared with tools and other commands. A supervised
+// lease is one fresh File moved into one callback.
+pub(super) enum HookFiles<F> {
+    Shared(Vec<Arc<F>>),
+    Owned(F),
+}
+
 verus! {
+    impl<F> View for HookFiles<F> {
+        type V = Seq<Arc<F>>;
+        // The flag pass sees file values. Only Shared has a physical Arc.
+        open(super) spec fn view(&self) -> Self::V {
+            match self {
+                Self::Shared(files) => files@,
+                Self::Owned(file) => seq![Arc::new(*file)],
+            }
+        }
+    }
     impl<F: OpenFile> Hook<F> {
         pub(super) closed spec fn owners(&self) -> Seq<Arc<F>> { self.files@ }
+        pub(super) closed spec fn owned(&self) -> bool { self.files is Owned }
         pub(super) closed spec fn armed(&self) -> bool { self.armed }
 
-        pub(super) fn retained(&self) -> (files: &[Arc<F>])
-            ensures files@ == self.owners(),
-        { self.files.as_slice() }
+        pub(super) fn retained(&self) -> (files: &HookFiles<F>)
+            ensures files@ == self.owners(), (*files is Owned) == self.owned(),
+        { &self.files }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<F: OpenFile> Hook<F> {
     #[cfg_attr(verus_keep_ghost, verus_spec(hook =>
-        ensures hook.owners() == files@, !hook.armed(),
+        ensures hook.owners() == files@, !hook.armed(), !hook.owned(),
     ))]
     pub(super) fn capture(files: &[Arc<F>]) -> Self {
         let mut owned = Vec::with_capacity(files.len());
         owned.extend_from_slice(files);
         Self {
-            files: owned,
+            files: HookFiles::Shared(owned),
             armed: false,
         }
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires old(io).calls().len() == 0,
-        ensures final(self).owners() == old(self).owners(), final(self).armed(),
+        ensures final(self).owners() == old(self).owners(), final(self).owned() == old(self).owned(), final(self).armed(),
             flag_pass(old(self).owners(),old(io).table(),final(io).table(),final(io).calls(),false,r),
             hook_effect(old(self).owners(),old(io).table(),final(io).table(),false,r is Ok),
             final(io).frame() == old(io).frame(),
@@ -342,7 +368,7 @@ impl<F: OpenFile> Hook<F> {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires old(io).calls().len() == 0,
-        ensures final(self).owners() == old(self).owners(), !final(self).armed(),
+        ensures final(self).owners() == old(self).owners(), final(self).owned() == old(self).owned(), !final(self).armed(),
             final(io).frame() == old(io).frame(),
             crate::native_commit::retains(&old(io).actor(),&final(io).actor()),
             if old(self).armed() {
@@ -374,7 +400,9 @@ proof_trait! {
             spec fn with_lease(image:Self::Image,owners:Seq<Arc<Self::File>>) -> Self::Image;
             spec fn captures(&self) -> Seq<Seq<Arc<Self::File>>>;
             spec fn invocation(&self) -> (int,Option<i32>);
-            spec fn lease_hook(&self, trailing: int) -> Option<Seq<Arc<Self::File>>>;
+            type Registration;
+            spec fn registrations(&self) -> Seq<Self::Registration>;
+            spec fn snapshot(entry:Self::Registration) -> Option<Hook<Self::File>>;
         }
         type File: OpenFile;
         fn install(&mut self, hook: Hook<Self::File>) -> (r: ()) {
@@ -384,7 +412,9 @@ proof_trait! {
                 final(self).stdio() == old(self).stdio(),
                 final(self).image() == Self::with_lease(old(self).image(),hook.owners()),
                 final(self).captures() == old(self).captures().push(hook.owners()),
-                final(self).lease_hook(0) == Some(hook.owners()),
+                final(self).registrations().len() > 0,
+                final(self).registrations().drop_last() == old(self).registrations(),
+                Self::snapshot(final(self).registrations().last()) == Some(hook),
         }
     }
 }
@@ -401,6 +431,15 @@ pub(super) fn attach<C: HookTarget>(command: &mut C, files: &[Arc<C::File>]) {
 }
 
 verus! {
+    // The unmodified registration prefix includes every caller closure
+    // and the armed bit of every already installed owner.
+    pub(crate) open spec fn appended<C:HookTarget>(
+        prior:Seq<C::Registration>, now:Seq<C::Registration>, owners:Seq<Arc<C::File>>,
+    ) -> bool {
+        &&& now.len() > 0 && now.drop_last() == prior
+        &&& C::snapshot(now.last()) matches Some(hook) && hook.owned() && !hook.armed() && hook.owners() == owners
+    }
+
     pub(crate) open spec fn supplied_image<C:HookTarget>(before:&C,after:&C,borrowed:bool) -> C::Image {
         if borrowed { C::with_lease(before.image(),after.captures().last()) } else { before.image() }
     }
@@ -428,7 +467,7 @@ verus! {
                 && final(duplicate).table() == old(duplicate).table(),
             Ok(()) => lease_capture(*lease, old(command).captures(), final(command).captures())
                 && final(command).image() == supplied_image(old(command),final(command),true)
-                && final(command).lease_hook(0) == Some(final(command).captures().last())
+                && appended::<C>(old(command).registrations(),final(command).registrations(),final(command).captures().last())
                 && old(duplicate).duplicates(*lease, Ok(*final(command).captures().last()[0]))
                 && old(duplicate).duplicate_scope(final(duplicate),lease,Ok(*final(command).captures().last()[0]))
                 && duplicated_table::<D::File,D::Error>(old(duplicate).table(),final(duplicate).table(),
@@ -440,10 +479,8 @@ pub(crate) fn attach_lease<D: Duplicate, C: HookTarget<File = D::File>>(
     command: &mut C,
     lease: &D::File,
 ) -> Result<(), D::Error> {
-    let owner = Arc::new(duplicate.above_stdio(lease)?);
-    let files = vec![owner];
     command.install(Hook {
-        files,
+        files: HookFiles::Owned(duplicate.above_stdio(lease)?),
         armed: false,
     });
     Ok(())

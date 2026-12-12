@@ -59,6 +59,8 @@ pub(crate) open spec fn written(before: Seq<u8>, after: Seq<u8>, at: u64, bytes:
 // The current offset and suffix describe the logical call. The adapter supplies
 // the length of the actual attempted interval.
 trait Writer: OpenFile {
+    type Frame;
+    spec fn write_frame(&self) -> Self::Frame;
     spec fn calls(&self) -> Seq<Call>;
     spec fn buffered(&self) -> bool;
     spec fn write_interruptions(&self) -> nat;
@@ -66,7 +68,8 @@ trait Writer: OpenFile {
     fn write_at(&mut self, buf: &[u8], off: u64) -> (r: Result<usize, Error>)
         requires off <= old(self).bytes().len(),
             !old(self).buffered() ==> off + buf.len() <= old(self).bytes().len(),
-        ensures final(self).buffered() == old(self).buffered(), same_descriptor(old(self), final(self)),
+        ensures final(self).write_frame() == old(self).write_frame(),
+            final(self).buffered() == old(self).buffered(), same_descriptor(old(self), final(self)),
             final(self).calls().last().buf.attempted <= buf.len(),
             final(self).calls() == old(self).calls().push(Call {
                 at: off, buf: Write { bytes: buf@, attempted: final(self).calls().last().buf.attempted }, reply: r,
@@ -95,6 +98,7 @@ spec fn uncertain<W: Writer>(writer: &W, r: Result<(), Error>) -> nat {
 
 spec fn completed<W: Writer>(before: &W, after: &W, start: u64, bytes: Seq<u8>, r: Result<(), Error>) -> bool {
     &&& before.calls().is_prefix_of(after.calls())
+    &&& before.write_frame() == after.write_frame()
     &&& after.buffered() == before.buffered() && same_descriptor(before, after)
     &&& r == Err(Error::WriteZero) ==> after.calls().last().reply == Ok(0)
     &&& stop(before,after,start,bytes,r) matches Some(done)
@@ -116,7 +120,7 @@ fn write_loop<W: Writer>(writer: &mut W, bytes: &[u8], start: u64) -> (r: Result
             !before.buffered() ==> start + bytes.len() <= before.bytes().len(),
             buf@ == bytes@.skip(offset - start),
             before.calls().is_prefix_of(writer.calls()), before.buffered() == writer.buffered(),
-            same_descriptor(&before, writer),
+            same_descriptor(&before, writer), before.write_frame() == writer.write_frame(),
             stop(&before, writer, start, bytes@, Ok(())) == Some(offset - start),
             written(before.bytes(), writer.bytes(), start, bytes@, offset - start, 0),
         decreases buf.len(), writer.write_interruptions(),

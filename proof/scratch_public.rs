@@ -152,20 +152,14 @@ verus! {
         scratch matches Some(dir) ==> dir.held_lease() is Some ==> !dir.path_bytes().contains(0u8)
     }
 
-    pub(crate) closed spec fn release_layout<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
-        match scratch {
-            Some(directory) => (directory.held_lease() is Some) ==> native_ready(kernel,directory.path@),
-            None => true,
-        }
-    }
-
     pub(crate) open spec fn release_ready<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
-        holds_owner(kernel,scratch) && release_layout(kernel,scratch)
+        holds_owner(kernel,scratch) && release_spelling(scratch)
     }
 
     #[cfg(pinned_response)]
     pub(crate) struct ReleaseCut<K> {
         pub(crate) before:K,
+        pub(crate) namespace:K,
         pub(crate) after:K,
         pub(crate) phase:LeasePhase<Owner,i32>,
         pub(crate) report:Option<Report<i32>>,
@@ -196,11 +190,15 @@ verus! {
         &&& match scratch {
             Some(directory) => {
                 let (cleaned,warning)=match cut.warning { Some((actor,reply))=>(actor,Some(reply)), None=>(cut.after,None) };
-                &&& before_warning(&cut.before,&cleaned,directory.held_lease(),cut.phase,cut.report)
+                &&& native_commit::unchanged_history(&cut.before,&cut.namespace)
+                &&& if directory.held_lease() is Some {
+                    native_ready(&cut.namespace,directory.path@) && holds_owner(&cut.namespace,scratch)
+                } else { cut.namespace == cut.before }
+                &&& before_warning(&cut.namespace,&cleaned,directory.held_lease(),cut.phase,cut.report)
                 &&& scratch_diagnostic::warned(&cleaned,&cut.after,directory.path@,cut.report,warning)
                 &&& descriptor_view(&cut.after)==descriptor_view(&cleaned)
             },
-            None=>cut.before==cut.after && cut.report is None && cut.phase is Held && cut.warning is None,
+            None=>cut.namespace==cut.before && cut.before==cut.after && cut.report is None && cut.phase is Held && cut.warning is None,
         }
     }
 
@@ -219,7 +217,7 @@ verus! {
     {}
 
     #[cfg(pinned_response)]
-    pub(crate) fn drop_owner<K:ReleaseKernel+Actor>(scratch:ProducerScratch,kernel:K,target:Target)
+    pub(crate) fn drop_owner<K:ReleaseKernel+Actor>(scratch:ProducerScratch,mut kernel:K,target:Target)
         ->(r:(K,Ghost<ReleaseCut<K>>))
         where K::Stderr: scratch_diagnostic::Formatter,
         requires release_ready(&kernel,scratch),
@@ -229,11 +227,21 @@ verus! {
         let ghost before=kernel;
         match scratch {
             Some(ScratchDirectory{path,mut lease})=>{
+                if let Some(owner) = &lease {
+                    kernel.cleanup_view(path.as_slice(),owner);
+                    proof {
+                        before.slots_at_current_cut();
+                        kernel.slots_at_current_cut();
+                        assert(native_commit::current_slots(&before)==native_commit::current_slots(&kernel));
+                    }
+                }
+                let ghost namespace=kernel;
                 let io=ScratchLease{kernel,path:path.as_slice(),target,stage:Ghost(LeasePhase::Held)};
                 let ghost owner=lease;
                 let (mut io,report)=cleanup::release_owned(io,&mut lease);
                 let ghost cleaned=io.kernel;
-                assert(before_warning(&before,&cleaned,owner,io.stage@,report));
+                assert(before_warning(&namespace,&cleaned,owner,io.stage@,report));
+                proof { native_commit::retain(&before,&namespace,&cleaned); }
                 let reply=scratch_diagnostic::after_cleanup(&mut io.kernel,path.as_slice(),&report);
                 let ghost warning=match reply {Some(written)=>Some((cleaned,written)),None=>None};
                 proof {
@@ -244,10 +252,10 @@ verus! {
                     io.kernel.slots_at_current_cut();
                     assert(io.kernel.slots_at(cleaned.history().len() as int)==native_commit::current_slots(&cleaned));
                 }
-                (io.kernel,Ghost(ReleaseCut {before,after:io.kernel,phase:io.stage@,report,warning}))
+                (io.kernel,Ghost(ReleaseCut {before,namespace,after:io.kernel,phase:io.stage@,report,warning}))
             },
             None=>{
-                let cut=Ghost(ReleaseCut {before,after:kernel,phase:LeasePhase::Held,report:None,warning:None});
+                let cut=Ghost(ReleaseCut {before,namespace:before,after:kernel,phase:LeasePhase::Held,report:None,warning:None});
                 (kernel,cut)
             },
         }

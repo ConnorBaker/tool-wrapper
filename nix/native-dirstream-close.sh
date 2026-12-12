@@ -14,7 +14,7 @@ grep -Fxq '#define __libc_lock_fini(NAME) ((void) 0)' "$gnu/sysdeps/nptl/libc-lo
   sed -n '44p;50p;52p' "$gnu/closedir.c" | sed \
     -e 's/fd = dirp->fd;/let fd = io.stored(dir);/' \
     -e 's/free ((void \*) dirp);/let _ = io.free_stream(dir,0);/' \
-    -e 's/return __close_nocancel (fd);/syscall_gnu(io,abi,fd)/'
+    -e 's/return __close_nocancel (fd);/syscall_gnu(io,abi,fd,verus_exec_expr!(Ghost(Some(dir))))/'
   echo '}'
 } > "$out/gnu-closedir.rs"
 sed -n '26s/return INLINE_SYSCALL_CALL (close, fd);/io.kernel_close(opcode,fd)/p' \
@@ -44,7 +44,7 @@ HASHES
   {
     echo '{'
     sed -n '8,10p' src/dirent/closedir.c | sed \
-      -e 's/int ret = close(dir->fd);/let fd = io.stored(dir); let (raw,ret,errno) = syscall_musl(io,abi,fd);/' \
+      -e 's/int ret = close(dir->fd);/let fd = io.stored(dir); let (raw,ret,errno) = syscall_musl(io,abi,fd,verus_exec_expr!(Ghost(Some(dir))));/' \
       -e 's/free(dir);/let kept = io.free_stream(dir,errno);/' \
       -e 's/return ret;/(raw,ret,kept)/'
     echo '}'
@@ -64,3 +64,10 @@ HASHES
 grep -Fxq '            let fd = unsafe { libc::dirfd(self.0) };' "$rust"
 grep -Fxq '            debug_assert_fd_is_open(fd);' "$rust"
 grep -Fxq '        let r = unsafe { libc::closedir(self.0) };' "$rust"
+
+# Thread the directory owner through the same syscall projections used for
+# plain files. This argument is ghost state and changes no native operand.
+for call in gnu-stream gnu-raw musl-stream; do
+  sed 's/io.kernel_close(opcode,fd)/io.kernel_close(opcode,fd,stream)/' \
+    "$out/$call-close-syscall.rs" > "$out/$call-close-scoped.rs"
+done

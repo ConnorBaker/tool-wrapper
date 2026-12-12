@@ -126,18 +126,18 @@ runCommand "rust-linux-scratch-lease" { } ''
     echo '{'
     body '^    fn open[(]' '^    }$' | sed \
       -e 's/DirBuilder::new().mode(\([^)]*\)).create(\&self.0)/mkdir(maker,target,\&self.0,\1)/' \
-      -e 's/open_directory(CWD, \&self.0)/open_directory(\&mut self.1, \&self.0)/' \
+      -e 's/open_directory(CWD, \&self.0)/open_directory(self.1.as_mut().unwrap(), \&self.0)/' \
       -e 's/e.kind() == io::ErrorKind::AlreadyExists/matches!(e,Error::Os(EEXIST))/;s/e.kind() == io::ErrorKind::NotFound/e == ENOENT/;s/Err(e) => Err(e),/Err(e) => Err(Error::Os(e)),/'
     echo '}'
   } > "$out/acquire_open.rs"
-  body '^    fn discard[(]' '^    }$' | sed 's/drop(dir);/close_candidate(\&mut self.1, dir)/' > "$out/discard.rs"
+  body '^    fn discard[(]' '^    }$' | sed 's/drop(dir);/close_candidate(self.1.as_mut().unwrap(), dir)/' > "$out/discard.rs"
   {
     echo '{'
     body '^    fn metadata[(]' '^    }$' | sed 's/dir.metadata()/info/;s/info.uid()/info.uid/;s/info.mode()/info.mode/'
     echo '}'
   } > "$out/metadata.rs"
   awk '/^pub[(]crate[)] fn file_identity[(]/{getline;print;exit}' ${../src/files.rs} | sed 's/info.dev()/info.dev/;s/info.ino()/info.ino/' > "$out/identity.rs"
-  body '^    fn lock[(]' '^    }$' | sed 's/dir.lock()/lock_slot(\&mut self.path.1,self.target,dir)/' > "$out/acquire_lock.rs"
+  body '^    fn lock[(]' '^    }$' | sed 's/dir.lock()/lock_slot(self.path.1.as_mut().unwrap(),self.target,dir)/' > "$out/acquire_lock.rs"
   {
     echo '{'
     sed -n '1336,1337p' ${staticRustLibSrc}/std/src/sys/fs/unix.rs | sed \
@@ -256,7 +256,7 @@ runCommand "rust-linux-scratch-lease" { } ''
       -e 's/Ok(ReadDir::new(inner))/Ok(ptr.unwrap())/'
     echo '}'
   } > "$out/std_read_dir.rs"
-  body '^    fn finish_entries[(]' '^    }$' | sed 's/drop(list);/self.listing=Some(finish_entries(list))/' > "$out/finish_entries.rs"
+  body '^    fn finish_entries[(]' '^    }$' | sed 's/drop(list);/self.path.1=Some(finish_entries(list))/' > "$out/finish_entries.rs"
   cd ${staticRustLibSrc}/std/src
   sed -n '1010s/self.dir.root.join(self.file_name_os_str())/crate::native_reservation::join(\&entry.root,\&entry.name)/p' sys/fs/unix.rs > "$out/entry_path.rs"
   test -s "$out/entry_path.rs"
@@ -270,15 +270,8 @@ runCommand "rust-linux-scratch-lease" { } ''
     sed -n '2,3p' "$TMPDIR/next_body" | sed 's/entry.file_name().into_vec()/entry.bytes()/'
     echo '}'
   } > "$out/name_pair.rs"
-  sed -n '1s/self.entries.next().transpose()?.map(|entry| {/transpose(stream_next(self.actor.as_ref().unwrap(),\&mut self.entries,\&mut self.ended))?.map(name_pair))/p' "$TMPDIR/next_body" > "$out/next.rs"
+  sed -n '1s/self.entries.next().transpose()?.map(|entry| {/transpose(stream_next(\&mut self.entries,\&mut self.ended,\&self.directory))?.map(name_pair))/p' "$TMPDIR/next_body" > "$out/next.rs"
   test "$(sed -n '4p' "$TMPDIR/next_body")" = '        }))'
-  {
-    echo '{'
-    sed -n '867,868p' sys/fs/unix.rs | sed \
-      -e 's/set_errno(0)/io.set_errno(0)/' \
-      -e 's/let entry_ptr: \*const dirent64 = readdir64(self.inner.dirp.0);/let row = native_readdir::read(io); actor.publish(io,row)/'
-    echo '}'
-  } > "$out/std_readdir.rs"
   {
     echo '{'
     sed -n '802,804p' sys/fs/unix.rs | sed 's/self.end_of_stream/*ended/'
@@ -291,7 +284,6 @@ runCommand "rust-linux-scratch-lease" { } ''
       -e 's/Err(Error::from_raw_os_error(e))/Err(e)/' -e 's/};$/}/'
     echo '}'
   } > "$out/std_readdir_null.rs"
-  sed 's/match io.errno()/match errno/' "$out/std_readdir_null.rs" > "$out/remove_read_end.rs"
   {
     echo '{'
     sed -n '905,907p' sys/fs/unix.rs | sed 's/name_bytes == b"\." || name_bytes == b"\.\."/dot_name(\&key.name)/'
@@ -317,9 +309,9 @@ runCommand "rust-linux-scratch-lease" { } ''
     echo '}'
   } > "$out/remove.rs"
   {
-    echo '{'
-    body '^    fn create[(]' '^    }$' | sed -e ':a;N;$!ba;s/OpenOptions::new()\n *\.write(\([^)]*\))\n *\.mode(\([^)]*\))\n *\.create_new(\([^)]*\))\n *\.open(self.directory.join(OsStr::from_bytes(marker)))/io.create(root,marker,\1,\2,\3)/;s/file.metadata()/io.fstat_marker(\&file)/;s/drop(file)/io.close_marker(file)/'
-    echo '}'
+    echo 'verus_exec_expr!({'
+    body '^    fn create[(]' '^    }$' | sed -e ':a;N;$!ba;s/OpenOptions::new()\n *\.write(\([^)]*\))\n *\.mode(\([^)]*\))\n *\.create_new(\([^)]*\))\n *\.open(self.directory.join(OsStr::from_bytes(marker)))/open_marker(io,target,\&native_path_status::joined(root,marker),\1,\2,\3,Ghost(world),Ghost(key))/;s/let metadata = file.metadata()/let ghost opened=*io; let (metadata,receipt)=native_fd_status::fstat(io,target,file)/;s/drop(file)/let ghost sampled=*io; let raw=drop_raw_owner(io,target,file); proof! { retired_marker(old(io),\&opened,\&sampled,io,world,target,file,raw,receipt@,metadata); }/'
+    echo '})'
   } > "$out/create.rs"
   # Linux remove_dir_all. Keep the child try block local to its action;
   # a failed readdir is returned by the immediately preceding question mark.
@@ -434,7 +426,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   } > "$out/release_binding_projection.rs"
   body '^    fn path_identity[(]&mut self, _: &File[)]' '^    }$' | sed \
     's/path_identity(self.0)/release_binding(\&mut self.kernel,self.target,self.path,\&mut witness)/' > "$out/release_binding.rs"
-  grep -Fx '        path_identity(&self.0)' "$local_source" | sed 's/path_identity(\&self.0)/binding(self.listing.as_mut().unwrap(),self.target,\&self.path.0)/' > "$out/acquire_binding.rs"
+  grep -Fx '        path_identity(&self.0)' "$local_source" | sed 's/path_identity(\&self.0)/binding(self.path.1.as_mut().unwrap(),self.target,\&self.path.0)/' > "$out/acquire_binding.rs"
   body '^    fn remove[(]self, _: &File[)]' '^    }$' > "$TMPDIR/release-remove"
   test "$(tail -1 "$TMPDIR/release-remove")" = '        (self, reply)'
   sed -n 's/let reply = fs::remove_dir_all(self.0);/run_named(kernel,target,path,observed)/p' "$TMPDIR/release-remove" > "$out/release_remove.rs"

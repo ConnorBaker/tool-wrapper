@@ -24,6 +24,8 @@ pub(crate) enum DirectoryCall {
 }
 
 pub(crate) struct ListingContext {
+    // No-follow metadata for the marker selected at directory admission.
+    pub marker:(Seq<u8>,Option<crate::prepare::MarkerFile>),
     pub operations:Seq<DirectoryCall>,
     pub opened:Option<(u32,FileIdentity)>,
     pub stream:Option<(u32,usize,Target)>,

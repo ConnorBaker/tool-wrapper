@@ -4,7 +4,7 @@ use crate::child::WaitError;
 use crate::command_runtime::{CStringArray, os2c as checked};
 use crate::command_setup::{self, Credentials};
 use crate::exec_runtime::install_effects;
-use crate::execvp;
+use crate::execvp::{self, Observed};
 use crate::inheritance::{DescriptorTable, HookTarget, Table};
 use crate::launch_channel::borrowed;
 use crate::native_group;
@@ -568,6 +568,7 @@ pub(super) trait InPlace: Participant {
             final(self).stdio_cut() == scope, final(self).tail().table() == scope.table(),
             final(self).tail().pid() == old(self).tail().pid(),
             final(self).tail().trace() == old(self).tail().trace(),
+            final(self).tail().native_calls() == old(self).tail().native_calls(),
             final(self).tail().directory() == old(self).tail().directory(),
             final(self).tail().environ() == old(self).tail().environ();
 
@@ -586,6 +587,7 @@ pub(super) trait InPlace: Participant {
             old(self).tail().trace().is_prefix_of(operations.trace()), operations.pid() == old(self).tail().pid(),
         ensures final(self).stdio_cut() == old(self).stdio_cut(), final(self).tail().pid() == operations.pid(),
             final(self).tail().trace() == operations.trace(),
+            final(self).tail().native_calls() == operations.native_calls(),
             final(self).tail().hook_end() == operations.hook_end(),
             final(self).tail().table() == if *end is Failure || *end is Unwound {
                 native_pipes::retire_child(operations.table(),prepared)
@@ -602,6 +604,8 @@ pub(super) trait InPlace: Participant {
         ensures final(self).history() == old(self).history().push(ExecStep::DropStreams(parent)),
             final(self).stdio_cut() == old(self).stdio_cut(),
             final(self).tail().table() == native_pipes::retire_parent(old(self).tail().table(),&parent),
+            final(self).tail().trace() == old(self).tail().trace(),
+            final(self).tail().native_calls() == old(self).tail().native_calls(),
             final(self).tail().pid() == old(self).tail().pid(),
             final(self).tail().hook_end() == old(self).tail().hook_end();
 }
@@ -611,6 +615,8 @@ fn prepare<L:InPlace>(io:&mut L,command:&Command,default:Stdio,needs_stdin:bool)
     requires default is Inherit, needs_stdin,
     ensures final(io).history() == old(io).history().push(ExecStep::Prepare(r,Ghost(final(io).tail().table()))),
         final(io).tail().pid() == old(io).tail().pid(),
+        final(io).tail().trace() == old(io).tail().trace(),
+        final(io).tail().native_calls() == old(io).tail().native_calls(),
         old(io).stdio_start().table() == old(io).tail().table(),
         r is Err ==> final(io).tail().table() == old(io).tail().table(),
         final(io).stdio_cut().table() == final(io).tail().table(),
@@ -633,6 +639,9 @@ fn finish<L: InPlace>(io: &mut L,parent: StdioPipes,guard: usize,end: End<L::Err
     ensures out == end, final(io).tail().pid() == old(io).tail().pid(),
         final(io).stdio_cut() == old(io).stdio_cut(), final(io).tail().hook_end() == old(io).tail().hook_end(),
         final(io).history() == old(io).history() + cleanup(end,guard,parent),
+        final(io).tail().trace() == old(io).tail().trace(),
+        final(io).tail().native_calls() == old(io).tail().native_calls(),
+        final(io).tail().table() == parent_return(old(io).tail().table(),&parent,end),
 {
     match &end {
         End::Failure(_) | End::Unwound => {
@@ -648,11 +657,25 @@ fn finish<L: InPlace>(io: &mut L,parent: StdioPipes,guard: usize,end: End<L::Err
     end
 }
 
+spec fn child_return<E>(table:DescriptorTable,child:&ChildPipes,end:End<E>) -> DescriptorTable {
+    if end is Failure || end is Unwound { native_pipes::retire_child(table,child) } else { table }
+}
+
+spec fn parent_return<E>(table:DescriptorTable,parent:&StdioPipes,end:End<E>) -> DescriptorTable {
+    if end is Failure || end is Unwound { native_pipes::retire_parent(table,parent) } else { table }
+}
+
+spec fn released_run<C:DirectTail>(prepared:DescriptorTable, returned:DescriptorTable, child:&ChildPipes, parent:&StdioPipes,
+    command:&Command, env:Option<Env>, effects:Seq<Effect>, calls:Seq<execvp::Call>, end:End<C::Error>) -> bool {
+    exists|terminal:DescriptorTable| #[trigger] routed::<C>(prepared,terminal,child,command,env,effects,calls)
+        && returned == parent_return(child_return(terminal,child,end),parent,end)
+}
+
 pub(super) closed spec fn in_place<L:InPlace + ?Sized>(before:&L, after:&L, command:Command,
     steps:Seq<ExecStep<L::Error>>,end:End<L::Error>) -> bool {
     &&& after.tail().pid() == before.tail().pid()
     &&& if rejected(command) {
-        steps.len() == 0 && end == End::Failure(Failure::Nul) && after.stdio_cut() == before.stdio_cut()
+        steps.len() == 0 && end == End::Failure(Failure::Nul) && after == before
     } else {
         &&& steps.len() > 0
         &&& match steps[0] {
@@ -661,12 +684,20 @@ pub(super) closed spec fn in_place<L:InPlace + ?Sized>(before:&L, after:&L, comm
                     && native_pipes::in_place_prepared(&command,&before.stdio_start(),&after.stdio_cut(),r)
                     && match r {
                         Err(error) => steps.len() == 1 && end == End::Failure(Failure::Native(error))
-                            && after.tail().table() == before.tail().table(),
-                        Ok((parent,child)) =>
-                            exists|guard:usize, env:Option<Env>, effects:Seq<Effect>| environment(&command.env,env)
-                                && matching_end::<L::Tail>(after.tail().hook_end(),after.tail().pid(),&command,&child,env,effects,end)
-                                && steps == seq![steps[0],ExecStep::Lock(guard),
-                                    ExecStep::Run(child,env,guard,Ghost(effects),end)] + cleanup(end,guard,parent),
+                            && after.tail().table() == before.tail().table() && after.tail().trace() == before.tail().trace()
+                            && after.tail().native_calls() == before.tail().native_calls(),
+                        Ok((parent,child)) => {
+                            let entry = steps[2];
+                            let effects = entry->Run_3@;
+                            let guard = entry->Run_2;
+                            let env = entry->Run_1;
+                            &&& steps.len() >= 3 && entry is Run
+                            &&& entry->Run_0 == child && entry->Run_4 == end && environment(&command.env,env)
+                            &&& after.tail().trace() == before.tail().trace() + effects
+                            &&& released_run::<L::Tail>(prepared@,after.tail().table(),&child,&parent,&command,env,effects,after.tail().native_calls(),end)
+                            &&& matching_end::<L::Tail>(after.tail().hook_end(),after.tail().pid(),&command,&child,env,effects,end)
+                            &&& steps == seq![steps[0],ExecStep::Lock(guard),entry] + cleanup(end,guard,parent)
+                        },
                     },
             _ => false,
         }
@@ -1155,7 +1186,7 @@ pub(super) open spec fn lookup_from<C:Child>(
     &&& call matches Effect::Exec(file,args,lookup,outcome)
         && (file,args) == requested && lookup.reports::<C::Task>(file,args,outcome)
         && lookup.context.process.0 == before.pid() && lookup.context.process.1 == before.directory()
-        && lookup.context.ready.0 == before.table()
+        && lookup.context.ready == (before.table(),before.exec_context().ready.1)
         && lookup.context.envp == address.unwrap_or(before.environ())
         && lookup.context.environment == used_rows(before,env).map_values(|row:Bytes| row@)
         && lookup.calls == after.native_calls().skip(before.native_calls().len() as int)
@@ -1267,7 +1298,13 @@ proof fn join_stages<T:Execution>(prefix:Seq<Effect>,steps:Seq<Effect>,tail:Seq<
             hook_run(steps,command.hooks.len(),Ok(())) && command_attempt::<T>(tail,(command.line.program(),command.line.argv()),env,result)
         },
     ensures staged::<T>(prefix + steps + tail,command,env,result),
+        (prefix+steps+tail).skip(prefix.len() as int) == steps + tail,
+        (steps+tail).take(steps.len() as int) == steps,
+        (steps+tail).skip(steps.len() as int) == tail,
 {
+    assert((prefix+steps+tail).skip(prefix.len() as int) =~= steps + tail);
+    assert((steps+tail).take(steps.len() as int) =~= steps);
+    assert((steps+tail).skip(steps.len() as int) =~= tail);
     let events = (prefix + steps + tail).skip(prefix.len() - 1);
     assert(events =~= seq![prefix.last()] + steps + tail);
     if tail.len() == 0 {
@@ -1307,6 +1344,38 @@ fn configure_streams<C:DirectTail>(io:&mut C,streams:&ChildPipes) -> (r:Result<(
     reply
 }
 
+// Credentials, cwd, group and signal setup leave the remapped slots
+// alone. Returning callbacks are the only possible changes before libc.
+spec fn after_setup(before:DescriptorTable, after:DescriptorTable, command:&Command, env:Option<Env>,
+    log:Seq<Effect>, calls:Seq<execvp::Call>) -> bool {
+    let n = if command.cwd_bytes() is Some { 3int } else { 2int };
+    if log.len() <= n { after == before } else {
+        let rest = log.skip(n);
+        let count = command.hooks@.len() as int;
+        let k = if rest.len() < count { rest.len() as int } else { count };
+        let hooks = rest.take(k);
+        let tail = rest.skip(k);
+        &&& if k == 0 { after == before } else {
+            hooks[0]->Hook_3.0 == (before,libc::SIG_DFL)
+                && hooks.last()->Hook_3.1.0 == after
+                && native_parent::restore_history(command.fork_fields().1,hooks,hooks.last()->Hook_3.1)
+        }
+        &&& tail.len() > 0 ==> (exec_event(tail,override_used(tail,env)) matches Effect::Exec(_,_,lookup,_)
+            && lookup.context.ready == (after,if k == 0 { libc::SIG_DFL } else { hooks.last()->Hook_3.1.1 })
+            && lookup.calls.len() <= calls.len()
+            && lookup.calls == calls.skip(calls.len()-lookup.calls.len()))
+    }
+}
+
+spec fn routed<C:DirectTail>(before:DescriptorTable, after:DescriptorTable, streams:&ChildPipes, command:&Command,
+    env:Option<Env>, log:Seq<Effect>, calls:Seq<execvp::Call>) -> bool {
+    log.len() > 0 && (log[0] matches Effect::StreamRemap(sources,moves,reply)
+        && sources == streams.sources() && exists|incoming:C,remapped:C|
+            #[trigger] native_pipes::routes(sources,native_pipes::recorded(&incoming),native_pipes::recorded(&remapped),reply)
+            && incoming.table() == before && moves == remapped.moves().skip(incoming.moves().len() as int)
+            && after_setup(remapped.table(),after,command,env,log.skip(1),calls))
+}
+
 spec fn after_remapping<T:Execution>(t:Seq<Effect>,streams:&ChildPipes,command:&Command,env:Option<Env>,
     result:Result<(),i32>) -> bool {
     &&& t.len() > 0
@@ -1337,6 +1406,8 @@ fn after_streams<C: DirectTail>(mut io:C, command:Command, env:Option<&Env>)
     -> (r:(C,Command,Result<(),StageError>))
     requires io.pid() > 0, admissible_native(&command), !command.saw_nul, live_override(env),
     ensures io.trace().is_prefix_of(r.0.trace()), r.0.pid() == io.pid(),
+        after_setup(io.table(),r.0.table(),&command,borrowed(env),
+            r.0.trace().skip(io.trace().len() as int),r.0.native_calls()),
         same_configuration(command,r.1), r.1.saw_nul == command.saw_nul,
         native_parent::armed_after(&command,&r.1,r.0.trace().skip(io.trace().len() as int)),
         staged::<C::Task>(r.0.trace().skip(io.trace().len() as int),&command,borrowed(env),code(r.2)),
@@ -1376,6 +1447,8 @@ fn child<C: DirectTail>(mut io:C, streams:&ChildPipes, command:Command, env:Opti
     -> (r:(C,Command,Result<(),StageError>))
     requires io.pid() > 0, admissible_native(&command), !command.saw_nul, live_override(env),
     ensures io.trace().is_prefix_of(r.0.trace()), r.0.pid() == io.pid(),
+        routed::<C>(io.table(),r.0.table(),streams,&command,borrowed(env),
+            r.0.trace().skip(io.trace().len() as int),r.0.native_calls()),
         same_configuration(command,r.1), r.1.saw_nul == command.saw_nul,
         native_parent::armed_after(&command,&r.1,r.0.trace().skip(io.trace().len() as int)),
         after_remapping::<C::Task>(r.0.trace().skip(io.trace().len() as int),streams,&command,borrowed(env),code(r.2)),
@@ -1395,6 +1468,7 @@ fn child<C: DirectTail>(mut io:C, streams:&ChildPipes, command:Command, env:Opti
             let prefix = io.trace().skip(original.len() as int);
             native_parent::no_hooks(&command,&command);
             assert(prefix =~= seq![io.trace().last()]);
+            assert(prefix.skip(1).len() == 0);
             native_parent::retain_hooks(&command,&command,Seq::empty(),prefix,Seq::empty());
         }
         return (io,command,Err(StageError::Native(error)));
@@ -1407,6 +1481,7 @@ fn child<C: DirectTail>(mut io:C, streams:&ChildPipes, command:Command, env:Opti
         let prefix = seq![ready.last()];
         let remainder = io.trace().skip(ready.len() as int);
         assert(io.trace().skip(original.len() as int) =~= prefix + remainder + Seq::empty());
+        assert(io.trace().skip(original.len() as int).skip(1) =~= remainder);
         native_parent::retain_hooks(&configured,&command,remainder,prefix,Seq::empty());
     }
     (io,command,reply)
@@ -1452,7 +1527,7 @@ fn configure_final<C:DirectTail>(io:&mut C,command:&native_pipes::Command) -> (r
             Some(reply) => native_invocation::pipe_effect(old(io),final(io),libc::SIG_DFL,reply),
         },
         match r {
-            Ok(()) => final(io).image().1 == libc::SIG_DFL && !(final(io).errno_state() is Pending)
+            Ok(()) => final(io).image().0 == old(io).table() && final(io).image().1 == libc::SIG_DFL && !(final(io).errno_state() is Pending)
                 && final(io).trace() == old(io).trace().push(
                     Effect::BeforeHooks(command.pgroup,Ok(()),Some(Ok(())))),
             Err(e) => final(io).image().1 == old(io).image().1
@@ -1525,6 +1600,7 @@ pub(super) trait DirectTail: Child + native_pipes::ForkChild + command_setup::Li
         ensures final(self).pid() == old(self).pid(), final(self).table() == old(self).table(),
             final(self).directory() == old(self).directory(), final(self).environ() == old(self).environ(),
             final(self).moves() == old(self).moves(),
+            final(self).exec_context().ready.1 == old(self).exec_context().ready.1,
             final(self).trace() == ready@ + visited@, final(self).hook_end() == old(self).hook_end();
 
     // Observe Rust's whole error at the failed closure. Only a caller
@@ -1600,7 +1676,7 @@ spec fn matching_end<T:DirectTail>(observed:End<T::Error>, pid:i32, command:&Com
 pub(crate) proof fn early_nul<L:InPlace>(before:&L,after:&L,command:Command,
     steps:Seq<ExecStep<L::Error>>,failure:Failure<L::Error>)
     requires command.saw_nul, in_place(before,after,command,steps,End::Failure(failure)),
-    ensures steps.len() == 0, failure is Nul,
+    ensures steps.len() == 0, failure is Nul, after == before,
 {}
 
 pub(crate) open spec fn image_arguments<T:Execution>(program:Seq<u8>,argv:execvp::Words,
@@ -1631,12 +1707,7 @@ pub(crate) proof fn direct_replacement<L:InPlace>(before:&L,after:&L,command:&Co
         }),
 {
     assert(steps[0] is Prepare && steps[0]->Prepare_0 is Ok);
-    let (parent,child) = steps[0]->Prepare_0->Ok_0;
-    let (guard,env,effects) = choose|guard:usize, env:Option<Env>, effects:Seq<Effect>| environment(&command.env,env)
-        && matching_end::<L::Tail>(after.tail().hook_end(),after.tail().pid(),command,&child,env,effects,end)
-        && steps == seq![steps[0],ExecStep::Lock(guard),
-            ExecStep::Run(child,env,guard,Ghost(effects),end)] + cleanup(end,guard,parent);
-    assert(steps[2]->Run_3@ == effects);
+    let effects = steps[2]->Run_3@;
     if failed_caller(command,effects) {
         let i = effects.last()->Hook_0 as int;
         let first = if restore is Some {1int} else {0int};
@@ -1655,11 +1726,16 @@ fn run_in_place<L:InPlace>(io:&mut L, command:Command, prepared:ChildPipes, rows
     requires old(io).history().last() == ExecStep::Lock(*guard), admissible_native(&command), !command.saw_nul, old(io).tail().pid() > 0,
         live_override(rows),
     ensures final(io).stdio_cut() == old(io).stdio_cut(),
+        final(io).tail().trace() == old(io).tail().trace()
+            + final(io).tail().trace().skip(old(io).tail().trace().len() as int),
         final(io).history() == old(io).history().push(
             ExecStep::Run(prepared,match rows { Some(env)=>Some(*env),None=>None },*guard,
                 Ghost(final(io).tail().trace().skip(old(io).tail().trace().len() as int)),r.0)),
         final(io).tail().pid() == old(io).tail().pid(),
         same_configuration(command,r.1), r.1.saw_nul == command.saw_nul,
+        exists|terminal:DescriptorTable| #[trigger] routed::<L::Tail>(old(io).tail().table(),terminal,&prepared,&command,borrowed(rows),
+            final(io).tail().trace().skip(old(io).tail().trace().len() as int),final(io).tail().native_calls())
+            && final(io).tail().table() == child_return(terminal,&prepared,r.0),
         native_parent::armed_after(&command,&r.1,final(io).tail().trace().skip(old(io).tail().trace().len() as int)),
         matching_end::<L::Tail>(final(io).tail().hook_end(),final(io).tail().pid(),&command,&prepared,borrowed(rows),
             final(io).tail().trace().skip(old(io).tail().trace().len() as int),r.0),
@@ -1676,6 +1752,7 @@ fn run_in_place<L:InPlace>(io:&mut L, command:Command, prepared:ChildPipes, rows
     };
     proof {
         let seen = tail.trace().skip(before.len() as int);
+        assert(tail.trace() =~= before + seen);
         let env = borrowed(rows);
         assert(after_remapping::<L::Task>(seen,&prepared,&original,env,code(reply)));
         assert(seen.len() > 0);
