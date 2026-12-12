@@ -132,8 +132,9 @@ def long_installed_path(shim, probe, directory):
 
     def run(*options):
         result = subprocess.run(
-            ["strace", "-qq", "-s", "1024", "-e", "trace=poll,ppoll,readlink,readlinkat,execve,exit,exit_group", "-o", trace,
-             *options, wrapper, "captured-state", "_"],
+            ["strace", "-qq", "-s", "1024", "-e",
+             "trace=poll,ppoll,readlink,readlinkat,execve,rt_sigaction,write,writev,exit,exit_group",
+             "-o", trace, *options, wrapper, "captured-state", "_"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10,
         )
         lines = trace.read_text().splitlines()
@@ -164,6 +165,22 @@ def long_installed_path(shim, probe, directory):
     result, reads, execs, lines = run()
     assert result.returncode == 127 and len(execs) == 2 and "ENOENT" in execs[-1], lines
     assert [line.split(" ", 1)[0] for line in lines if line.startswith(("exit(", "exit_group("))] == ["exit_group(127)"], lines
+
+    # Isolate the guard after the failed vendor exec from startup and restoration.
+    def guard_index(lines, execs):
+        tail = range(lines.index(execs[-1]) + 1, len(lines))
+        guard, = (i for i in tail if lines[i].startswith("rt_sigaction(SIGPIPE, {sa_handler=SIG_IGN"))
+        return guard
+
+    guard = guard_index(lines, execs)
+    assert lines[guard].endswith(" = 0") and b"(os error 2)" in result.stderr, lines
+    stderr = ("write(2,", "writev(2,")
+    assert guard < next(i for i, line in enumerate(lines) if line.startswith(stderr)), lines
+    count = sum(line.startswith("rt_sigaction(") for line in lines[:guard + 1])
+    result, reads, execs, lines = run("-e", f"inject=rt_sigaction:error=EACCES:when={count}")
+    assert result.returncode == 127 and len(execs) == 2 and "ENOENT" in execs[-1], lines
+    assert "EACCES" in lines[guard_index(lines, execs)] and not result.stderr, lines
+    assert not any(line.startswith(stderr) for line in lines), lines
 
 
 

@@ -84,8 +84,21 @@ and their proofs still have to justify the extracted behavior.
 
 The [public API inventory](./public-coverage.md) maps the exported entry points
 for each feature to their laws, evidence and unresolved production connections.
-See the [adversarial review](verification-review.md) for open obligations on mask
-receipt reuse, fork source identity, launch errors and public callback forwarding.
+The [adversarial review](verification-review.md) records counterexamples at
+`4aaf7d8`. The table below tracks their resolution and the additional
+obligations found while joining the proofs.
+
+| Observable law | Production refinement and distinguishing check | External contract |
+| --- | --- | --- |
+| One launch uses the same calling thread and Linux ABI. | [Invocation](../proof/native_task.rs) indexes the descriptor, signal and process ID actors. [Delivery](../proof/native_delivery.rs) and [parent session](../proof/native_parent.rs) reject a swapped PID and TID, a different libc family or a different architecture. | The observed PID and TID refer to this invocation. The two architectures are checked in their respective native builds. |
+| Parent mask changes survive either fork result. | [ParentFork](../proof/launch_channel.rs) is issued at the parent return and consumed once. Replay fails linear checking. Dropping the observation on error or substituting the input mask fails [handoff](../proof/native_stdio_guard.rs). The [failed-restore witnesses](../proof/fork_mask.rs) allow different entry and return masks. | Libc's internal mask saves succeed. The witnesses check consistency of the fork traces. Linux supplies the actual schedule. |
+| A returning launch retains the actual SIGCHLD action. | [Return law](../src/process/signals.rs) and [native round trip](../proof/native_signals.rs) distinguish a failed install, failed reinstall and successful restoration. Losing the saved restorer, dropping failure preservation or weakening the [wait guard](../src/process/wake.rs) fails verification. | Exclusive signal control. Equality with the original action assumes it was installed through the same libc. |
+| The reported launch error comes from this attempt. | [Stdio and command admission](../proof/native_stdio_guard.rs) reject stale reservations or losing the supplied NUL. [Channel and packet](../proof/launch_channel.rs) and [report](../proof/native_parent.rs) reject swapping two error numbers even if the inverse decoder would round-trip. | Linux supplies truthful replies and intact private-channel traffic. EOF alone cannot certify exec. |
+| An anonymous writer and its retained copy occupy fresh slots. | [Public helpers](../proof/public_files.rs) and [staging](../src/files/staged.rs) compose the [actual creation and duplication](../proof/response_stage.rs). Assuming the returned writer was already open or silently creating a second writer fails verification. | Fresh Linux open descriptions, truthful write replies and exclusive slot ownership. |
+| The selected redirections and supervisor survive built-in child setup. | [Preparation](../proof/native_pipes.rs) fixes the sources in the [fork origin](../proof/launch_channel.rs). Substituting another live null writer fails at child entry. Altering the evidence with it fails the installed-stream law. Replacing the parent PID, saved mask or action fails the [session](../proof/native_parent.rs), even for a child that reports a launch failure. | Parent and child share the same fork observation of cloned memory and descriptor bindings. Arbitrary hooks may replace descriptors. |
+| Failed lease attachment reports the original error and skips spawn. | [Lease duplication](../proof/response_stage.rs) and [parent release](../proof/native_parent.rs) join one fresh request to [the report](../src/process/launch.rs). Omitting the request or replacing its error with the pipe diagnostic fails. [Native exhaustion](../nix/tests/descriptor_effects.py) checks the public result. | Linux duplicate and descriptor-table semantics and exclusive ownership. |
+| An option classifier sees the exact next word. A file error retains its cause. | The [public function](../src/response/option.rs) proves the callback operands, decision and failure. Suppressing a present empty word fails. Returning no cause fails the [extracted source method](../proof/response_walker.rs). [Native tests](../src/response/tests.rs) exercise both projections. | The classifier supplies its decision. Rust supplies error storage and dynamic dispatch. Formatting and the concrete missing-operand constructor have source and native checks. |
+| The ELF edit plan is for the requested name. | [Both public adapters](../proof/elf_wire_admission.rs) relate the original image, policy, reservation budget and admitted table values to the [planner](../src/artifact/elf.rs). Substituting an empty name fails on both paths. [The long-name fixture](../src/tests.rs) distinguishes the selected bytes. | Stable input outside the edit, truthful typed borrows and allocation replies. The parser remains `object`. |
 
 Use this section to track changes in proof scope. For each boundary, record
 the public behavior, the evidence that checks it, and what remains open.
@@ -736,10 +749,16 @@ fails the gate even when both release and symbol-bearing images carry the
 same mutation. The image theorem assumes truthful Linux replacement,
 ordinary ABI calls and stack storage, and the existing loader contract.
 [Packaged transfer](../proof/exec_runtime.rs) · [Linked operands](../nix/tests/linked-startup.rs)
-A failed lookup yields status 1 and a failed
-overlay yields 127. Both select the original error from the same process state
-and prove a diagnostic receipt on fd 2 when reporting is possible. The
-fixed and relocated CRT models supply both vector addresses from the same
+The packaged result retains Rust initialization, the complete lookup history
+and the attempted overlay prefix through shutdown. Fatal initialization
+precludes lookup. A lookup error requires byte 1 with no overlay. The first
+overlay error requires byte 127 and its original errno. Reclassifying either
+as a fatal runtime poll error fails Verus. The proof covers both CRTs and
+identifies the one matching the linked musl ABI using the same host index
+as command supervision. Swapping the two target selections fails verification.
+[Invocation proof](../proof/exec_runtime.rs) · [Linux target](../proof/native_task.rs)
+
+The fixed and relocated CRT models supply both vector addresses from the same
 initial stack. The checked constructor invokes caller capture at its exact
 linked slot. The Rust argument getter uses the coordinates stored during
 initialization, and the inherited-command branch passes the original
@@ -1496,6 +1515,15 @@ uses the final cwd and inherited environment they left in place, or the
 captured override if one is configured. A returning exec error restores
 the exact pre-install environment pointer after saving the errno. The
 parent does not inherit child cwd or environment changes.
+The pinned SIGPIPE reset starts the hook sequence with its own result.
+A failed signal or descriptor call leaves a pending errno until the
+matching read. Observing the child at that point preserves the pending
+value. The hook loop carries the resolved state from one callback to the
+next. Assuming every child observation has already resolved errno would
+rule out every returning failure between the call and that read. Verus
+now rejects that conclusion for both the direct and supervised adapters.
+[Signal and descriptor calls](../proof/native_invocation.rs) ·
+[Hook boundaries](../proof/native_parent.rs) ·
 [Source-linked launch refinement](../proof/supervised_command.rs) ·
 [Pinned Rust and wrapper adapters](../nix/supervised-command.sh) ·
 [Both-architecture process fixture](../nix/tests/inherited-environment.py)
@@ -1587,6 +1615,35 @@ receipt after any interrupts, the theorem derives the consuming wait for
 the newborn PID and the exact parent error or wait panic. It assumes
 neither a decoded errno nor a successful reap. Substituting the missing
 errno fallback for an earlier hook error fails the writer contract.
+
+When the launch log is unchanged, [the guard](../src/process/stdio.rs)
+and [stream setup](../proof/native_pipes.rs) identify the deciding reply
+in the existing syscall history. [The projection](../proof/native_stdio_guard.rs)
+skips cleanup closes, their optional validity probes and musl's zero-minimum
+duplication probe. A fallback supplying the result still counts. A failed
+reservation takes precedence over a NUL in the command. For invalid
+input the history must contain this attempt's successful check or
+placeholder open for slot 2. Group configuration, lease attachment and
+supervisor registration preserve the supplied command's NUL condition,
+including Rust's environment capture. [The pinned validation branch](../nix/native-pipes.nix) reports a NUL as
+invalid input without a raw errno. [The session](../src/process/launch.rs)
+carries the cause to the [public report](../proof/native_parent.rs).
+Replacing reservation failure with invalid input, returning a fixed errno
+from stream setup or relabeling the NUL error as unexpected pipes fails
+the corresponding contract. Reusing offset zero, citing slot 1 or
+clearing the NUL flag on group selection also fails verification.
+
+On a returning rejection, [the parent](../proof/native_parent.rs) carries
+the channel observations through signal restoration into the library
+report. [The pipe adapter](../proof/native_pipes.rs) records the actual
+trace at entry and return. [The error type](../proof/native_stdio_guard.rs)
+gives the OS number its meaning for descriptor setup and channel errors.
+Under the same delivery premises, `launch_channel::reported_failure`
+derives the child's errno in both the report and its library result.
+Swapping ENOENT and EACCES in both conversion directions still round-trips
+but fails the parent report law. Rust's raw OS error representation,
+private endpoint isolation and intact transport remain external contracts.
+
 Caller callbacks here supply the OS errno projection. The packet encoder
 separately maps an absent raw errno to EINVAL. Exec replacement sends
 no packet and closes only a marked private writer. The process-group failure mutant bypasses its native error and
@@ -2389,8 +2446,16 @@ precede path callbacks. Each successful reservation
 establishes space for the following resize, insertion or push. A valid empty
 selection requires no table read and no parser call. The pinned parser
 consumes the original magic and the retained ranges from their file offsets.
-The public result predicts the full callback sequence on success and an ordered
-prefix ending before the first unusable path on name-resolution failure.
+Every return preserves size and archive kind, so an error cannot turn off
+later visits. Once the parser accepts the snapshot, successful reads and
+allocations require delivery through the last good name before the first
+unusable one. Without that resource premise an empty prefix may reflect an
+earlier failure. [Verus](../src/archive/thin.rs) rejects a prevalidation pass
+that suppresses earlier calls on a later bad name. The [public refinement](../proof/archive_thin_api.rs)
+also rejects clearing the thin flag on return. Both mutations passed the
+earlier proof. The [two-member proof](../proof/thin_archive.rs) checks both
+possible outcomes for the second name. The [nested member fixture](../src/archive.rs)
+repeats success, late name failure and early syntax failure on one archive.
 A reader error retains its original payload and occurs before path delivery.
 The table request lies inside the physical archive by the checked member
 extent. With returning successful reads and allocations and an addressable
@@ -2851,6 +2916,11 @@ minimum stack size.
     leaves its ignored bit clear. The native proof checks the exact descriptor
     and signal operands, the copied handler, the shared startup atomic and
     which restoration failures read and return the thread's errno.
+    [Static entry](../proof/exec_runtime.rs) retains the constructor's
+    precise query interval and packed byte even on Rust startup failure.
+    Replacing `EPERM` with `EIO` after a query preserved the fallback bits
+    and passed the old proof. Verus now rejects the changed errno and
+    a changed packed byte at the constructor handoff.
     [Native caller proof](../proof/native_invocation.rs)
     The launcher requires an absolute path with
     a final name. Given the executable's directory and name from Unix `Path`, the standalone shim
@@ -2879,8 +2949,9 @@ minimum stack size.
     original descriptor and metadata sampled on it. A rewrite propagates
     the original read or editor error, leaves the owner sequence unchanged
     on decline, and stages the exact replacement with the direct-stage law.
-    The proof rejects an incremented raw slot and an editor called with
-    different input bytes. [Public file proof](../proof/public_files.rs)
+    The editor remains available on a failed read. A complete read consumes
+    it. The proof rejects an incremented raw slot, an editor called with
+    different bytes and a call on failed input. [Public file proof](../proof/public_files.rs)
     [Input helpers](../src/files/inputs.rs)
     [Registration](../src/files/staged.rs) [Inheritance](../src/files/inheritance.rs)
     [Command hook](../src/files/hook.rs) [Linux fixture](../nix/tests/contracts.rs)
@@ -3134,8 +3205,10 @@ minimum stack size.
     [Editors](../src/nix_store/blank.rs) [Parser](../src/path_prefix_map/parse.rs)
     [Path map](../src/path_prefix_map/remap.rs)
 
-    The public map reads exactly one `BUILD_PATH_PREFIX_MAP` value. An
-    unset variable supplies empty bytes. A present value supplies its exact
+    The public map reads `BUILD_PATH_PREFIX_MAP` once. The [read guard](../proof/public_values_environment.rs)
+    provides the rows at that acquisition. An extra lookup fails the
+    [entry contract](../proof/public_values.rs) even if both values agree.
+    An unset variable supplies empty bytes. A present value supplies its exact
     Unix bytes. An invalid encoding yields the stated `Other` error and
     diagnostic. The public parse, emptiness and lookup methods refine the
     same rule sequence. The public store path wrapper selects the first
@@ -3189,10 +3262,15 @@ minimum stack size.
     exact suffix progress, retry after `EINTR`, and the original write errno.
     It checks the captured startup or exec error in the source-linked message
     and retains the difference between a stopping error and Rust's per-fragment
-    `EBADF` suppression. The packaged exit proof links the actual SIGPIPE guard,
-    current stderr open file description and exit branch. Startup reports
-    with the initial ignored disposition and returns 1. Returned exec attempts
-    reporting only after the guard succeeds and returns 127 either way.
+    `EBADF` suppression. The packaged shim and `Tool::exec` retain the raw
+    `signal(SIGPIPE, SIG_IGN)` request and reply across errno reads and stderr
+    writes. A returned exec failure requires one guard call, one report on
+    success and none on `SIG_ERR`. Both cases yield 127. Startup reports
+    with the initial ignored disposition and returns 1. Replacing the native
+    guard with `false` or skipping the call and returning 127 fails Verus.
+    The [static fixture](../nix/tests/startup_hooks.py) observes the guard
+    before the first write and injects `EACCES` to check silence and status.
+    [Signal primitive](../proof/native_invocation.rs) · [Public overlay](../proof/public_exec.rs)
     The remaining assumptions cover stable ownership of the descriptor table
     and disposition, Linux write and pipe results, formatter spelling and
     fragmentation, and progress of the stderr lock and writes.
@@ -3232,7 +3310,12 @@ minimum stack size.
     scope through the in-place call. The scope releases it before dropping
     the retained parent ends on a return or unwind. Transfer and abort have
     no Rust cleanup within that scope. The returned diagnostic preserves the
-    whole Rust error, including a caller hook's custom error. The source
+    whole Rust error, including a caller hook's custom error. The
+    [public projection](../proof/public_exec.rs) now cases on the actual
+    outcome of the [native attempt](../proof/supervised_command.rs).
+    Replacing an OS number with zero, constructing an OS error for an
+    arbitrary caller closure, relabeling a native error as invalid input
+    or resuming a terminal outcome all fail verification. The source
     sequence after admission uses the same pinned libc lookup and modeled
     Linux replacement as supervised execution. Its returning prefixes
     separate failures in native setup, the particular callback, and the
@@ -3477,6 +3560,12 @@ Intermediate images remain local to the child.
 [Lease registration](../src/files/inheritance.rs) ·
 [Source binding](../nix/public-producer.nix)
 
+For both output producers, every new fork carries the caller’s program,
+argument words, credentials, working directory and hook captures before
+the supervisor hook. This includes a child that sends a setup error.
+Clearing only the working directory at either producer’s launch handoff
+fails the [shared session proof](../proof/native_parent.rs).
+
 The native direct producer links the source of `Tool::edit_output`,
 `edit_after` and `direct::produce` to one returning parent history. The
 nofollow preflight preserves the parent descriptor table. Its resulting actor
@@ -3663,7 +3752,7 @@ coverage. [Proof root](../proof/lib.rs) [Pass-through binary](../src/bin/tool-wr
 
 | Boundary | Current evidence | What a stronger claim requires |
 | --- | --- | --- |
-| Binary startup, Linux process and fd APIs | The CRT proof gives startup coordinates and the constructor trace. The release image check binds the exact aarch64 and relocated x86-64 capture slots and checks the concrete entry, handoff and loop operands. The checked musl source and linked operands derive the ordinary frame from the environment, auxiliary vector, built-in TLS geometry, ordered thread effects and preceding initializers. The shared builder and pinned command materialization give the adjacent vendor path, null-terminated argument array and captured hooks. The native exec-tail proof checks ordered dispatch, first error, partial hook effects and transfer operands on the same descriptor table. The fixture exercises all 16 startup states and same-PID byte-preserving transfer. [CRT proof](../proof/musl_startup.rs) · [Libc setup](../proof/musl_libc_setup.rs) · [Rust startup](../proof/rust_startup.rs) · [Environment](../proof/rust_environment.rs) · [Linked image](../nix/tests/linked-startup.rs) · [Command representation](../proof/command_runtime.rs) · [Exec tail](../proof/exec_runtime.rs) · [Native fixture](../nix/tests/startup_hooks.py) | For the packaged ordinary entry, load-time mapping, pinned CRT primitive effects, valid process storage and cleanup progress remain premises. General caller-supplied settings in supervised commands need their own scope. The linked-image check is specific to each released artifact. The proofs assume the Linux loader, LP64 ABI, compiler conformance outside the checked instructions, separate stack and TLS storage, live C strings, and the kernel's image replacement and signal behavior. [Startup law](./io-model.md#process-effects) · [Lifecycle boundary](#lifecycle-proof-boundary) |
+| Binary startup, Linux process and fd APIs | The CRT proof gives startup coordinates and the constructor trace. The release image check binds the exact aarch64 and relocated x86-64 capture slots and checks the concrete entry, handoff and loop operands. The checked musl source and linked operands derive the ordinary frame from the environment, auxiliary vector, built-in TLS geometry, ordered thread effects and preceding initializers. Both static entry theorems retain the libc setup state from the original stack. A negative x86-64 FS reply ends the prefix there. Ignoring that failure, reading the UID for the page size or writing the unadjusted aarch64 thread pointer fails verification. The shared builder and pinned command materialization give the adjacent vendor path, null-terminated argument array and captured hooks. The native exec-tail proof checks ordered dispatch, first error, partial hook effects and transfer operands on the same descriptor table. The fixture exercises all 16 startup states and same-PID byte-preserving transfer. [CRT proof](../proof/musl_startup.rs) · [Libc setup](../proof/musl_libc_setup.rs) · [Rust startup](../proof/rust_startup.rs) · [Environment](../proof/rust_environment.rs) · [Linked image](../nix/tests/linked-startup.rs) · [Command representation](../proof/command_runtime.rs) · [Exec tail](../proof/exec_runtime.rs) · [Native fixture](../nix/tests/startup_hooks.py) | For the packaged ordinary entry, load-time mapping, pinned CRT primitive effects, valid process storage and cleanup progress remain premises. Linux supplies the main task identity, writable stack words and the registration effect for each raw reply. AArch64 masks the original pairs after setting the thread pointer and before registration. Stopping early, reordering the walk or trapping on a negative registration result fails the [startup proof](../proof/musl_libc_setup.rs). The thread primitives preserve the process and descriptor projection. The setup receipt ends before later uses of the stored ID. General caller-supplied settings in supervised commands need their own scope. The linked-image check is specific to each released artifact. The proofs assume the Linux loader, LP64 ABI, compiler conformance outside the checked instructions, separate stack and TLS storage, live C strings, and the kernel's image replacement and signal behavior. [Startup law](./io-model.md#process-effects) · [Lifecycle boundary](#lifecycle-proof-boundary) |
 | Output and filesystem effects | The producer, direct-edit, rewrite, publication and scratch drivers check ordering, permitted mutations and error priority. Linux fixtures rebind entries, use real locks and induce file errors. | The producer now composes with the file protocols and the public Linux trace checks the resulting operands. The kernel implementation of each operation and identity stability between lookups and removal or rename remain assumptions. [I/O model](./io-model.md) [Adapters](../src/process.rs) |
 | Structured files | The public ELF editor uses one verified planner and payload driver for positioned file I/O and checked slice windows. The public thin-archive visitor composes the chronological caller reads, captured magic, retained regions, pinned parser and first-occurrence callback order. | ELF file composition assumes stable descriptor bytes and status flags, live allocations and typed reborrows, and the specified Linux syscall effects. The memory path checks the pinned Rust range index and assumes the live-slice cast, in-allocation byte offset, and initialized raw reborrow. Thin-archive search relies on valid native byte loads and instructions, truthful stable CPU and OS reporting, and same-cell atomic provenance. GNU, BSD and COFF dispatch and common-member lookup are checked on pinned source. [Wire admission](../proof/elf_wire_admission.rs) · [ELF planner](../src/artifact/elf.rs) · [Thin archive](../proof/archive_thin_api.rs) |
 | Response files and adapters | The source-linked GNU adapter derives prepared words from the actual bytes returned by each regular-file read. Successful decode yields the pinned C-locale tokens and preparation leaves them unchanged. Successful staging writes an image that decodes to the completed child words in order. The recursive result follows the observed occurrence history, including contextual filesystem errors, absent replacements, and callback stops. GNU ar and Clang exercise supported replay examples, including file-relative config paths. | Verus derives chronological alignment and proves the callback word prefix on error or stop and exact equality on completion for a defined matching C-locale expansion. The chronological law also derives the exact pathname of every requested field in invocation-relative mode, including failed reads. The comparison assumes GNU classification for reached groups, fields and words, and matching bytes for successful loads at their exact occurrences. The vendor can preserve an unreadable include as a literal. Skipping a reached child and reversing the reference expansion order both fail verification. Successful rewrite stages every child subtree with a callback replacement and gives the field encoder that stage’s exact procfs spelling. The retained owner’s bytes decode to the edited child argv under the pinned C lexer. Replaying the actual completed rewrite through unchanged bytes and retained staged images yields the accepted replacements and preserved words in callback order. The concrete GNU session proves that its reached groups, words, fields and decoded reads satisfy the replay profile. Successful rewrites also establish that every replacement passed native validation. The installed-child proof joins captured owners, the exec-ready descriptor table, the installed argv and successful procfs read observations. It derives the expansion over those reads from the same chronological registrations. The regular loader preserves the opened slot through stat, read and close. The join assumes unchanged includes reopen observed bytes, later hooks preserve staged slots, and procfs reopens the same stable file object. The zero-side fork projection connects the inherited descriptor table to the actual child adapter and its installed-table projection. Returning the original field, reading the old image, skipping replacement validation or interpreting a staged path as a neighboring live slot fails verification. Each custom syntax needs its own classification, preparation, encoding and path-resolution contracts. [Native and GNU refinement](../proof/response_walker.rs) · [Chronological law](../src/response/chronology.rs) · [Expansion theorem](../proof/gnu_expansion.rs) · [Syntax interface](../src/response.rs) · [Native Clang comparison](../nix/tests/clang_config.py) |

@@ -23,6 +23,21 @@ pub(super) enum Failure<E> {
     Stopped,
 }
 
+// Only a callback break can stop traversal. An I/O failure keeps its cause.
+verus! {
+    impl<E> vstd::std_specs::convert::FromSpecImpl<E> for Failure<E> {
+        open spec fn obeys_from_spec() -> bool { true }
+        closed spec fn from_spec(error: E) -> Self { Self::Io(error) }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<E> From<E> for Failure<E> {
+    fn from(error: E) -> Self {
+        Self::Io(error)
+    }
+}
+
 pub(super) enum Rejection<'a, F> {
     Depth(&'a [u8]),
     InvalidPath,
@@ -31,34 +46,28 @@ pub(super) enum Rejection<'a, F> {
 }
 
 verus! {
-    pub(super) open spec fn callback_outcome<R,E>(
-        decision: Result<ControlFlow<(),Option<R>>,E>,
-    ) -> Result<Option<R>,Failure<E>> {
-        match decision {
-            Ok(ControlFlow::Continue(word)) => Ok(word),
-            Ok(ControlFlow::Break(())) => Err(Failure::Stopped),
-            Err(e) => Err(Failure::Io(e)),
-        }
-    }
-
+    // The caller's prior owners are retained in order. Only a replacement
+    // appends the entire collection proposed by this callback.
     #[verifier::prophetic]
-    pub(super) open spec fn callback_observed<T,W,R,E,F:FnMut(W,&mut Owners<T>)->Result<ControlFlow<(),Option<R>>,E>>(
-        before:F, after:F, word:W, proposed: Seq<T>, decision: Result<ControlFlow<(),Option<R>>,E>,
+    pub(super) open spec fn committed<T,W,R,E,A,F:FnMut(W,&mut Owners<T>)->Result<ControlFlow<(),Option<R>>,E>>(
+        before:F, after:F, word:W, prior:Seq<T>, retained:Seq<T>, lift:spec_fn(E)->A, r:Result<Option<R>,Failure<A>>,
     ) -> bool {
-        exists|call:&mut F, scope:&mut Owners<T>| scope.0@.len() == 0 && final(scope).0@ == proposed
-            && *call == before && *final(call) == after && #[trigger] call.ensures((word,scope),decision)
+        exists|call:&mut F, scope:&mut Owners<T>, decision:Result<ControlFlow<(),Option<R>>,E>|
+            *call == before && *final(call) == after && scope.0@.len() == 0 &&
+            #[trigger] call.ensures((word,scope),decision) &&
+            r == match decision {
+                Ok(ControlFlow::Continue(word)) => Ok(word),
+                Ok(ControlFlow::Break(())) => Err(Failure::Stopped),
+                Err(e) => Err(Failure::Io(lift(e))),
+            } &&
+            retained == if r matches Ok(Some(_)) { prior + final(scope).0@ } else { prior }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires forall|call:&mut F, scope:&mut Owners<T>| *call == *old(edit) && scope.0@.len() == 0 ==>
         #[trigger] call.requires((word,scope)),
-    ensures exists|proposed:Seq<T>, decision:Result<ControlFlow<(),Option<R>>,E>|
-        #[trigger] callback_observed(*old(edit),*final(edit),word,proposed,decision) &&
-        r == callback_outcome(decision) &&
-        final(retained).0@ == if decision matches Ok(ControlFlow::Continue(Some(_))) {
-            old(retained).0@ + proposed
-        } else { old(retained).0@ },
+    ensures committed(*old(edit),*final(edit),word,old(retained).0@,final(retained).0@,|e| e,r),
 ))]
 pub(super) fn apply<
     T,
@@ -73,9 +82,6 @@ pub(super) fn apply<
 ) -> Result<Option<R>, Failure<E>> {
     let mut staged = Owners(Vec::new());
     let decision = (*edit)(word, &mut staged);
-    proof! {
-        assert(callback_observed(*old(edit),*edit,word,staged.0@,decision));
-    }
     match decision {
         Ok(ControlFlow::Continue(Some(word))) => {
             retained.0.append(&mut staged.0);
@@ -83,7 +89,7 @@ pub(super) fn apply<
         }
         Ok(ControlFlow::Continue(None)) => Ok(None),
         Ok(ControlFlow::Break(())) => Err(Failure::Stopped),
-        Err(error) => Err(Failure::Io(error)),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -213,13 +219,16 @@ verus! {
     }
 
     pub(super) open spec fn keeps_owners<E,F:OpenFile>(before: Progress<E,F>, after: Progress<E,F>) -> bool {
-        model::backed(before.registrations(),before.owners) ==> model::backed(after.registrations(),after.owners)
+        &&& prefix(before.owners,after.owners)
+        &&& model::backed(before.registrations(),before.owners) ==> model::backed(after.registrations(),after.owners)
     }
 }
 
 proof_trait! {
     trait Traversal<F> {
         spec {
+            #[verifier::prophetic]
+            spec fn delivered(&self, word: Self::Word<'_>, after: &Self, r: Result<Option<Vec<u8>>, Self::Error>) -> bool;
             spec fn progress(&self) -> Progress<Self::Error,Self::File>;
             spec fn file_relative() -> bool;
             spec fn gnu() -> bool;
@@ -266,6 +275,7 @@ proof_trait! {
                 &&& final(self).progress().bytes_left == old(self).progress().bytes_left
                 &&& final(self).progress().registrations() == old(self).progress().registrations()
                 &&& prefix(old(self).progress().owners,final(self).progress().owners)
+                &&& old(self).delivered(word,final(self),r)
             },
         }
         fn validate(&mut self, frame: &F, word: &[u8]) -> (r: Result<(), Self::Error>) {

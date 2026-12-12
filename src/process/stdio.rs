@@ -61,6 +61,7 @@ proof_trait! {
     trait Slots {
         spec {
             spec fn table(&self) -> DescriptorTable;
+            spec fn reserved(&self, count:u32) -> bool;
             spec fn phase(&self) -> Phase<Self::Child,Self::Error>;
             spec fn descriptor(owner: Self::Owner) -> (u32, Descriptor);
             spec fn peers(child: Self::Child) -> DescriptorTable;
@@ -80,8 +81,8 @@ proof_trait! {
         type Error;
         type History;
         fn reserve(&mut self, slot: u32) -> (r: Result<Option<Self::Owner>, Self::Error>) {
-            requires slot < 3, occupied(old(self).table(),slot), old(self).phase() is Preparing,
-            ensures Self::preserves(old(self),final(self)),
+            requires slot < 3, old(self).reserved(slot), occupied(old(self).table(),slot), old(self).phase() is Preparing,
+            ensures Self::preserves(old(self),final(self)), r is Ok ==> final(self).reserved((slot+1) as u32),
                 final(self).history() == old(self).history(), match r {
                 Err(error) => final(self).table() == old(self).table() && final(self).phase() == Phase::Failed(slot,error),
                 Ok(None) => old(self).table().contains_key(slot) && final(self).table() == old(self).table()
@@ -103,7 +104,7 @@ proof_trait! {
                 final(self).history() == old(self).history(),
         }
         fn launch(&mut self, command: &mut Self::Command) -> (r: Result<Self::Child,Self::Error>) {
-            requires occupied(old(self).table(),3), old(self).phase() is Preparing, Self::admitted(old(command)),
+            requires old(self).reserved(3), occupied(old(self).table(),3), old(self).phase() is Preparing, Self::admitted(old(command)),
             ensures extended(old(self).table(),
                     match r { Ok(child) => Self::peers(child), Err(_) => Map::empty() }, final(self).table()),
                 Self::preserves(old(self),final(self)),
@@ -122,13 +123,13 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires slot <= 3, occupied(old(io).table(),slot), old(io).phase() is Preparing, S::admitted(old(command)),
+    requires slot <= 3, old(io).reserved(slot), occupied(old(io).table(),slot), old(io).phase() is Preparing, S::admitted(old(command)),
     ensures extended(old(io).table(),returned::<S>(r),final(io).table()),
         S::preserves(old(io),final(io)),
         *final(command) == *old(command) || S::same_command(old(command),final(command)),
         reported(old(io).table(),slot,final(io).phase(),r),
         if let Phase::Started(at,_) = final(io).phase() {
-            S::launched(*old(command),at,old(io).history(),final(io).history(),r)
+            S::same_command(old(command),final(command)) && S::launched(*old(command),at,old(io).history(),final(io).history(),r)
         } else { final(io).history() == old(io).history() },
     decreases 3 - slot as int,
 ))]

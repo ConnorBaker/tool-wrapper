@@ -103,8 +103,8 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
     /// # Errors
     ///
     /// Returns an error on read, layout, or name decoding failure. Physical
-    /// layout validation precedes callbacks. A later invalid name can follow
-    /// earlier calls to the visitor.
+    /// layout validation precedes callbacks. A later invalid name ends delivery
+    /// after the preceding selected paths. Each visit starts a fresh scan.
     pub fn visit_thin_paths(&mut self, mut visit: impl FnMut(&[u8])) -> io::Result<()> {
         thin::visit(self, MAGIC_SIZE, self.size, self.thin, &mut visit)
     }
@@ -264,14 +264,20 @@ mod sparse_tests {
     // contains one member and the second contains two three-byte members.
     const NESTED: &[u8] = b"!<thin>\n//                                              24        `\nfirst.a/\nother name.a/\n\n/0:8            0           0     0     644     3         `\n/9:8            0           0     0     644     3         `\n/9:72           0           0     0     644     3         `\n";
 
-    fn inspect(data: &[u8], paths: &mut Vec<Vec<u8>>) -> io::Result<()> {
+    fn check_twice(data: &[u8], expected: &[&[u8]], reply: Result<(), io::ErrorKind>) {
         let mut archive = Archive::open(data.len() as u64, |at, into: &mut [u8]| {
             let at = usize::try_from(at).unwrap();
             into.copy_from_slice(&data[at..at + into.len()]);
             Ok(())
-        })?
+        })
+        .unwrap()
         .unwrap();
-        archive.visit_thin_paths(|path| paths.push(path.to_vec()))
+        for _ in 0..2 {
+            let mut paths = Vec::new();
+            let result = archive.visit_thin_paths(|path| paths.push(path.to_vec()));
+            assert_eq!(result.map_err(|e| e.kind()), reply);
+            assert_eq!(paths, expected);
+        }
     }
 
     #[test]
@@ -368,35 +374,18 @@ mod sparse_tests {
 
     #[test]
     fn nested_members_report_the_containing_archive() {
-        let mut paths = Vec::new();
         let mut data = NESTED.to_vec();
         data.extend_from_slice(&NESTED[NESTED.len() - header::LENGTH..]);
-        inspect(&data, &mut paths).unwrap();
-        assert_eq!(
-            paths,
-            [b"first.a".as_slice(), b"other name.a", b"other name.a"]
-        );
+        let paths = [b"first.a".as_slice(), b"other name.a", b"other name.a"];
+        check_twice(&data, &paths, Ok(()));
 
         // A syntactically valid table index into a name's interior fails when
         // that member is reached. Invalid numeric syntax fails during the scan.
         let last = data.len() - header::LENGTH;
         data[last + 1] = b'1';
-        paths.clear();
-        assert_eq!(
-            inspect(&data, &mut paths).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert_eq!(
-            paths,
-            [b"first.a".as_slice(), b"other name.a", b"other name.a"]
-        );
+        check_twice(&data, &paths, Err(io::ErrorKind::InvalidData));
         data[last + 3] = b'+';
-        paths.clear();
-        assert_eq!(
-            inspect(&data, &mut paths).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert!(paths.is_empty());
+        check_twice(&data, &[], Err(io::ErrorKind::InvalidData));
     }
 
     #[test]

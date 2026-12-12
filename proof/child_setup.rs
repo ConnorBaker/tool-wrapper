@@ -47,26 +47,27 @@ pub(super) open spec fn effects<
     p: Inputs, c0: &C, c1: &C, i0: &I, i1: &I, g0: &G, g1: &G,
     replies: Seq<Result<(),i32>>,
 ) -> bool {
+    let ((_,group),_,_,(credentials,cwd)) = p.command.fork_fields();
     &&& c0.pid() == c1.pid()
     &&& native_pipes::same_high(c0.table(),c1.table())
     &&& native_pipes::routes(p.config.child.sources(),native_pipes::recorded(c0),
         native_pipes::recorded(c1),replies[0])
     &&& (replies[0] is Ok ==> forall|fd:u32| fd < 3 ==>
-        #[trigger] after_exec(fd,c1.table()) ==
-            native_pipes::operand(p.config.child.sources(),fd,p.config.original@,c0.table()))
+        native_pipes::assigned(p.config.child.sources(),fd,p.config.original@,c0.table(),
+            #[trigger] after_exec(fd,c1.table())))
     &&& if replies.len() < 2 { i0 == i1 } else {
         let from = i0.credential_log();
         let to = i1.credential_log();
         let observed = to.skip(from.len() as int);
         from.is_prefix_of(to)
-            && command_setup::completed(p.command.credentials,observed,replies[1])
+            && command_setup::completed(credentials,observed,replies[1])
             && i1.credentials() == command_setup::credentials_at(i0.credentials(),observed)
     }
     &&& if replies.len() < 3 { native_pipes::preserves_launch_context(c0,c1) } else {
-        supervised_command::directory_change(c0,c1,p.command.cwd_bytes(),replies[2])
+        supervised_command::directory_change(c0,c1,cwd,replies[2])
     }
     &&& if replies.len() < 4 { g0 == g1 } else {
-        let pgid = p.command.pgroup->Some_0;
+        let pgid = group->Some_0;
         g1.pid() == g0.pid() && g1.requests() == g0.requests().push((0,pgid))
             && g1.group() == if replies[3] is Err { g0.group() }
                 else if pgid == 0 { g0.pid() } else { pgid }
@@ -94,6 +95,9 @@ pub(super) fn prepare<
         final(child).pid() == old(child).pid(),
         final(group).pid() == old(group).pid(),
         prepared(input,old(child),final(child),old(ids),final(ids),old(group),final(group),r),
+        r is Ok ==> forall|fd:u32| fd < 3 ==>
+            native_pipes::assigned(input.config.child.sources(),fd,input.config.original@,old(child).table(),
+                #[trigger] after_exec(fd,final(child).table())),
 {
     let ghost mut replies: Seq<Result<(),i32>> = Seq::empty();
     macro_rules! phase {

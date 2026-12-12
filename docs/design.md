@@ -83,9 +83,12 @@ on any lookup is the startup error and prevents exec. This law assumes the
 entry is stable during resolution. Each returning successful lookup supplies
 the prefix that fit in its buffer.
 
-On a returning packaged startup failure the shim supplies byte 1. On a
-returning exec failure it supplies byte 127, including when its diagnostic
-could not be written. Once shutdown completes and Linux accepts the exit
+The first failing stage determines the outcome. A fatal Rust initialization
+prevents lookup and dispatch. A failed lookup leaves no overlay attempt and
+requires a startup report with its errno and byte 1. After a complete lookup,
+the first failure of signal reset, a hook or image replacement determines
+the overlay diagnostic and byte 127. A later error in reporting leaves that
+byte unchanged. Once shutdown completes and Linux accepts the exit
 request, an eligible reaper sees normal termination with exactly that byte.
 The wait word is the byte multiplied by 256. Shutdown includes Rust runtime
 cleanup and musl's ordered finalization. An abort or pending cleanup retains
@@ -182,11 +185,15 @@ uses the legacy route. Each route terminates when the primitive calls
 return. [Release](../src/scratch/cleanup.rs)
 
 On reaching Rust's exec tail, a failed signal reset or hook supplies the
-first error and admits no later hook or image transfer. Completed hook
-effects remain observable if the overlay fails. A returning kernel error
-also prevents the transfer. The shim reports its returning overlay failure
-with status 127 and a diagnostic attempt if it can protect that attempt
-from `SIGPIPE`. The startup diagnostic names the startup cause. The
+first error and admits no later hook or image transfer. The reset uses
+only the errno from its own failure. The wrapper reads each failed libc
+call's errno before another hook can run. Completed hook effects remain
+observable if the overlay fails. A returning kernel error also prevents
+the transfer. After an overlay returns, both the shim and
+`Tool::exec` make one `signal(SIGPIPE, SIG_IGN)` call to guard the diagnostic,
+even when the disposition already ignores the signal. A successful guard
+requires a report attempt. Only a returned `SIG_ERR` suppresses it.
+The startup diagnostic names the startup cause. The
 overlay diagnostic uses the released command's program, resolved wrapper
 label and first returning error. The diagnostic writes its formatted bytes
 to stderr in order and does not replace either exit status. Stderr can
@@ -205,7 +212,10 @@ original whole `io::Error`. After destruction, a failed `SIGPIPE` guard
 suppresses the wrapper diagnostic. A successful guard attempts the diagnostic
 on the then-current descriptor 2. Its bytes can arrive in full or as a prefix
 or lose fragments to Rust's `EBADF` handling. Every returning path yields 127.
-A successful process replacement has no returning report.
+Only a returned failure enters this continuation. Replacement, a caller
+hook unwinding and abort each end the wrapper's ordinary path at the
+observed event. Native failures preserve their OS number. A caller hook
+can instead return a whole Rust error with no OS number.
 
 `Tool::forward` supplies its current vendor, `argv[0]`, saved caller state,
 staged inputs and argument words in that order to the shared command builder,
@@ -414,6 +424,15 @@ is returned unchanged. A malformed header or member extent returns
 is returned unchanged. Every terminal result ends the trace of reads and
 visits. The reader may change its answers between calls.
 [Positioned cursor](../src/archive/layout.rs)
+
+A thin-path visit preserves the archive kind and size on every return.
+A regular archive needs no reads or callbacks. For a stable thin image,
+layout or parser rejection precedes delivery. Given successful reads and
+reservations, once the parser accepts the selected members, the visitor
+receives every resolvable path in order up to the first unusable name.
+That name ends delivery with `InvalidData` even if earlier calls took effect.
+A visit with no selected members needs no parser and succeeds after the scan.
+[Thin path law](../src/archive/thin.rs)
 
 ### Deriving staged publication
 
@@ -659,6 +678,20 @@ the child sees the original program, argument vector, credential requests,
 working directory and ordered caller hooks. A borrowed scratch lease adds
 one hook with its actual duplicated owner before the supervisor's final
 registration. Without that lease only the supervisor hook is added.
+
+Before opening the launch channel, a failed descriptor reservation or
+stream setup reports the OS error of the deciding operation. A later
+close, descriptor validity check on drop or libc feature probe cannot
+replace it. A NUL in the supplied command or its captured environment yields
+invalid input without an OS error only after this attempt has checked or
+filled all three standard slots. A successful check in an earlier attempt
+cannot justify that result.
+
+When the parent rejects a launch with an OS error, the library report
+carries the same raw number. For a child's error this requires the same
+fork and private endpoints, an intact error packet and a successful reap.
+The error remains primary even if restoring the wrapper's signal state
+also fails. The CLI projects launch failure to 127.
 
 Before the first hook the supervised child resets SIGPIPE to default. The
 first reset error stops launch. When only the built-in hooks run, successful
@@ -1038,6 +1071,16 @@ The core shares traversal, limits, and replay across grammars. A grammar
 supplies option grouping, response-file spelling, and quoting. The GNU parser
 handles the common subset of libiberty's quoting rules and reports ambiguous
 backslash sequences as inspection errors.
+
+For a nonempty word list, `option_group` calls the classifier with the
+name before the first equals sign. An equals sign suppresses lookahead,
+even for an empty inline operand. Otherwise the classifier sees the second
+word if present, including a zero-length word. Plain options consume one
+word unchanged. An operand consumes the suffix after the equals sign or
+the next word. A missing required operand names the option, and a
+classifier error passes through unchanged. A file failure exposes the
+stored cause through `Error::source`, independently of the display text.
+
 Inspection-only adapters can reuse the traversal and launch with the original
 arguments. Replay supports working-directory and including-file lookup bases.
 When a file-relative response is relocated, its unchanged nested references

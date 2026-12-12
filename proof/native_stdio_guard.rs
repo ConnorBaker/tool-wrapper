@@ -13,6 +13,9 @@ use super::native_fcntl as fcntl;
 use super::native_invocation::libc;
 use super::native_pipes::{ChildPipes, FileDesc, Process};
 use super::stdio_guard::occupied;
+use crate::launch_channel::{self, Event};
+use crate::native_task::Current;
+use vstd::iset::ISet;
 use vstd::prelude::*;
 
 macro_rules! close_source {
@@ -48,10 +51,129 @@ impl Holder {
     }
 }
 
+// The error type, not the syscall actor, determines the meaning of an errno.
+pub(super) trait LaunchError: Sized {
+    spec fn embedded_nul() -> Self;
+    spec fn os_errno(self) -> Option<i32>;
+    fn from_errno(errno:i32) -> (r:Self)
+        ensures r.os_errno() == Some(errno);
+}
+
+impl LaunchError for crate::native_wait::Error {
+    open spec fn embedded_nul() -> Self { Self::EmbeddedNul }
+    open spec fn os_errno(self) -> Option<i32> {
+        match self { Self::Os(n) => Some(n), _ => None }
+    }
+    fn from_errno(errno:i32) -> Self { Self::Os(errno) }
+}
+
+// Strip only cleanup and the zero-minimum duplicate probe. A libc
+// fallback that actually supplies the answer remains decisive.
+pub(super) open spec fn decision(h:Seq<(Call,Reply)>, checked:bool) -> (r:(int,Call,Reply))
+    decreases h.len(),
+{
+    let i = (h.len()-1) as int;
+    let (call,reply) = h.last();
+    if i >= 0 && call is Close {
+        decision(h.take(if checked && i > 0 && h[i-1].0 is StatusFlags { i-1 } else { i }),checked)
+    } else if i >= 0 && (call matches Call::Duplicate(_,_,_,0)) {
+        decision(h.take(i),checked)
+    } else { (i,call,reply) }
+}
+
+pub(super) open spec fn descriptor_failure<K:Linux>(from:nat, after:&K, error:K::Error) -> bool {
+    let (at,call,reply) = decision(after.history(),after.checks_ub());
+    &&& from <= at
+    &&& error.os_errno() matches Some(n) && reply == Reply::Error(n) && match call {
+        Call::StatusFlags(_,fd,1) => 0 <= fd < 3 && n != EBADF,
+        Call::Open(_,_,path,_,_) => path == b"/"@ || path == b"/dev/null"@,
+        Call::Pipe(_) | Call::Pipe2(_,_) | Call::Duplicate(_,_,_,3) => true,
+        _ => false,
+    }
+}
+
+pub(super) open spec fn reserved<K:Linux>(from:nat, io:&K, slot:u32) -> bool {
+    let (at,call,reply) = decision(io.history(),io.checks_ub());
+    from <= at && match call {
+        Call::StatusFlags(_,fd,1) => fd == slot && reply is Flags,
+        Call::Open(_,_,path,_,_) => path == b"/"@ && reply == Reply::Opened(slot as i32),
+        _ => false,
+    }
+}
+
+pub(super) open spec fn early<K:Linux>(from:nat, after:&K, error:K::Error, nul:bool) -> bool {
+    descriptor_failure(from,after,error) ||
+        (nul && reserved(from,after,2) && error.os_errno() is None && error == K::Error::embedded_nul())
+}
+
+pub(super) open spec fn setup_error<K:Linux>(before:&K, after:&K, error:K::Error, nul:bool) -> bool {
+    same_launches(before,after) ==> early(before.history().len(),after,error,nul)
+}
+
+// These cuts are the actual parent observations bracketing ordinary_fork.
+pub(super) struct Rejection {
+    pub(super) begin: Seq<Event>,
+    pub(super) end: Seq<Event>,
+}
+
+impl Rejection {
+    pub(super) open spec fn mask(self) -> Option<crate::fork_mask::Receipt> {
+        launch_channel::channel_mask(self.begin,self.end)
+    }
+
+    pub(super) open spec fn origin(self) -> Option<launch_channel::ForkOrigin> {
+        launch_channel::channel_origin(self.begin,self.end)
+    }
+
+    pub(super) open spec fn reports<E:LaunchError>(self,error:E) -> bool {
+        error.os_errno() matches Some(n) && launch_channel::launch_trace(self.begin,self.end,
+            launch_channel::LaunchSide::Parent(launch_channel::Outcome::Error(n)))
+    }
+}
+
 pub(super) struct PipeHistory<E> {
     pub(super) allocated: Seq<int>,
     pub(super) closed_input: Seq<FileDesc>,
-    pub(super) launches: Seq<(ChildPipes,Result<Process,E>)>,
+    // An error can precede fork (no mask operations), be the fork error,
+    // or arrive over the private channel after a successful fork.
+    pub(super) launches: Seq<(ChildPipes,Result<Process,(E,Rejection)>)>,
+}
+
+pub(super) open spec fn same_launches<K:Linux>(before:&K,after:&K) -> bool {
+    before.pipe_history().launches == after.pipe_history().launches
+}
+
+// A child may have sent a setup error before the parent obtained a handle.
+pub(super) open spec fn last_origin<K:Linux>(actor:&K) -> Option<launch_channel::ForkOrigin> {
+    let log = actor.pipe_history().launches;
+    if log.len() == 0 { None } else {
+        match log.last().1 { Ok(child) => Some(child.fork_origin()), Err((_,channel)) => channel.origin() }
+    }
+}
+
+pub(super) open spec fn born<K:Linux>(before:&K,after:&K) -> bool {
+    !same_launches(before,after) && last_origin(after) is Some
+}
+
+// Before fork, no mask scope has run. After fork, even an error can
+// leave the caller with the mask returned by libc's last restore attempt.
+pub(super) open spec fn handoff<K:Linux>(before:&K,after:&K,result:Result<(int,i32),K::Error>,
+    entry:ISet<i32>, returned:ISet<i32>) -> bool
+{
+    let old_log = before.pipe_history().launches;
+    let log = after.pipe_history().launches;
+    if log == old_log { result is Err && returned == entry } else {
+        let outcome = log.last().1;
+        let receipt = match outcome { Ok(child) => Some(child.fork_mask()), Err((_,channel)) => channel.mask() };
+        &&& log == old_log.push(log.last())
+        &&& outcome matches Err((error,channel)) ==> channel.reports(error)
+        &&& result == match outcome { Ok(child) => Ok(child.key()), Err((error,_)) => Err(error) }
+        &&& match receipt {
+            None => returned == entry,
+            Some(m) => crate::fork_mask::captured(m) && crate::fork_mask::saved(m)
+                && m.entry.members() == entry && m.returned.members() == returned,
+        }
+    }
 }
 
 pub(super) open spec fn first_hole(table: DescriptorTable, slot: u32) -> bool {
@@ -77,10 +199,10 @@ pub(super) open spec fn gets_flags(target: fcntl::Target, request: fcntl::Reques
 }
 
 pub(super) trait Linux: Sized + Bounds + crate::launch_channel::Linux<History=PipeHistory<Self::Error>> {
-    type Error;
-    spec fn raw_errno(error: Self::Error) -> i32;
+    type Error: LaunchError;
     fn error_number(&self, error: &Self::Error) -> (r: i32)
-        ensures r == Self::raw_errno(*error);
+        requires error.os_errno() is Some,
+        ensures error.os_errno() == Some(r);
     spec fn error(&self) -> i32;
 
     spec fn checks_ub(&self) -> bool;
@@ -100,15 +222,15 @@ pub(super) trait Linux: Sized + Bounds + crate::launch_channel::Linux<History=Pi
             unchanged_slots(old(self),final(self)),
             final(self).pipe_history() == old(self).pipe_history(),
             final(self).error() == old(self).error(),
-            final(self).target() == old(self).target(), final(self).checks_ub() == old(self).checks_ub();
+            final(self).checks_ub() == old(self).checks_ub();
 
     fn write_fcntl_error(&mut self, errno: i32)
         ensures final(self).error() == errno, unchanged_history(old(self),final(self)),
             final(self).pipe_history() == old(self).pipe_history(),
-            final(self).target() == old(self).target(), final(self).checks_ub() == old(self).checks_ub();
+            final(self).checks_ub() == old(self).checks_ub();
 
     fn last_error(&self) -> (r: Self::Error)
-        ensures Self::raw_errno(r) == self.error();
+        ensures r.os_errno() == Some(self.error());
 
     fn conflict(&self, message: i32) -> (r: Self::Error)
         requires message == CONFLICT;
@@ -123,15 +245,12 @@ pub(super) trait Linux: Sized + Bounds + crate::launch_channel::Linux<History=Pi
             raw >= 0 ==> first_hole(old(self).table(),raw as u32)
                 && current_slots(final(self))[raw as u32].directory is Some;
 
-    fn placeholder_error(&self, errno: i32) -> (r: Self::Error)
-        ensures Self::raw_errno(r) == errno;
-
     fn kernel_close(&mut self, opcode:u32, fd:i32) -> (raw:i64)
         ensures -4095 <= raw <= 0,
             final(self).history() == old(self).history().push((Call::Close(opcode,fd),unit_word(raw))),
             carrying_close(old(self),final(self),fd,unit_word(raw)),
             final(self).pipe_history() == old(self).pipe_history(),
-            final(self).target() == old(self).target(), final(self).checks_ub() == old(self).checks_ub();
+            final(self).checks_ub() == old(self).checks_ub();
 
 }
 
@@ -142,7 +261,7 @@ pub(super) open spec fn status_flags(target: fcntl::Target, fd: i32) -> Call {
 spec fn sampled_flags<K: Linux>(before:&K, after:&K, fd:i32) -> bool {
     &&& retains(before,after)
     &&& current_slots(after) == current_slots(before)
-    &&& after.target() == before.target() && after.checks_ub() == before.checks_ub()
+    &&& after.checks_ub() == before.checks_ub()
     &&& after.history() == before.history().push((
         status_flags(before.target(),fd),after.history().last().1))
 }
@@ -151,7 +270,8 @@ spec fn observed_flags<K: Linux>(before:&K, after:&K, fd:i32, value:i32) -> bool
     &&& sampled_flags(before,after,fd)
     &&& after.table() == before.table()
     &&& after.pipe_history() == before.pipe_history()
-    &&& value >= 0 ==> before.table().contains_key(fd as u32)
+    &&& value < 0 ==> after.history().last().1 == Reply::Error(after.error())
+    &&& value >= 0 ==> after.history().last().1 is Flags && before.table().contains_key(fd as u32)
     &&& value < 0 && after.error() == EBADF ==> !before.table().contains_key(fd as u32)
 }
 
@@ -212,6 +332,7 @@ fn open_root<K: Linux>(io: &mut K, origin: Ghost<K>, expected: u32, path: &[u8],
     ensures retains(&origin@,final(io)),
         final(io).pipe_history() == old(io).pipe_history(), match r {
         Ok(owner) => {
+            &&& reserved(origin@.history().len(),final(io),expected)
             &&& owner.slot == expected
             &&& owner.descriptor@.close_on_exec
             &&& current_slots(final(io)) == current_slots(old(io)).insert(
@@ -219,7 +340,8 @@ fn open_root<K: Linux>(io: &mut K, origin: Ghost<K>, expected: u32, path: &[u8],
             &&& current_slots(final(io))[owner.slot].descriptor == owner.descriptor@
             &&& final(io).table() == old(io).table().insert(owner.slot,owner.descriptor@)
         },
-        Err(error) => 1 <= K::raw_errno(error) <= 4095 && final(io).table() == old(io).table()
+        Err(error) => descriptor_failure(origin@.history().len(),final(io),error)
+            && (error.os_errno() matches Some(n) && 1 <= n <= 4095) && final(io).table() == old(io).table()
             && current_slots(final(io)) == current_slots(old(io)),
     },
 {
@@ -253,7 +375,7 @@ fn open_root<K: Linux>(io: &mut K, origin: Ghost<K>, expected: u32, path: &[u8],
             }
             Ok(Holder { slot, descriptor: Ghost(io.table()[slot]) })
         },
-        Err(errno) => Err(io.placeholder_error(errno)),
+        Err(errno) => Err(K::Error::from_errno(errno)),
     }
 }
 
@@ -266,7 +388,7 @@ fn aio_slot(fd:i32) -> (r:i32)
 fn close_raw<K: Linux>(io:&mut K,target:fcntl::Target,fd:i32) -> (raw:i64)
     ensures final(io).history() == old(io).history().push((close_call(target.abi(),fd),unit_word(raw))),
         carrying_close(old(io),final(io),fd,unit_word(raw)),
-        final(io).target() == old(io).target(), final(io).checks_ub() == old(io).checks_ub(),
+        final(io).checks_ub() == old(io).checks_ub(),
         final(io).pipe_history() == old(io).pipe_history(),
 {
     let opcode = match target {
@@ -285,7 +407,8 @@ fn close_raw<K: Linux>(io:&mut K,target:fcntl::Target,fd:i32) -> (raw:i64)
 pub(super) open spec fn retired<K: Linux>(before:&K, after:&K, fd:i32) -> bool {
     let count: nat = if before.checks_ub() { 2 } else { 1 };
     &&& retains(before,after)
-    &&& after.target() == before.target() && after.checks_ub() == before.checks_ub()
+    &&& decision(before.history(),before.checks_ub()) == decision(after.history(),after.checks_ub())
+    &&& after.checks_ub() == before.checks_ub()
     &&& current_slots(after) == current_slots(before).remove(fd as u32)
     &&& after.history().last().0 == close_call(before.target().abi(),fd)
     &&& after.history().len() == before.history().len() + count
@@ -327,6 +450,7 @@ pub(super) fn close_owned<K: Linux>(io: &mut K, fd: i32) {
             assert(io.history()[before.history().len() as int] == checked.history().last());
         }
         io.descriptor_cut();
+        assert(io.history().take(before.history().len() as int) == before.history());
     }
 }
 
@@ -344,7 +468,7 @@ fn close_holder<K: Linux>(io: &mut K, owner: Holder) {
 
 #[verus_spec(r =>
     requires slot < 3, occupied(old(io).table(),slot),
-    ensures retains(old(io),final(io)),
+    ensures r is Ok ==> reserved(old(io).history().len(),final(io),slot), retains(old(io),final(io)),
         final(io).pipe_history() == old(io).pipe_history(), match r {
         Ok(Some(owner)) => owner.identity().0 == slot && owner.identity().1.close_on_exec
             && !old(io).table().contains_key(slot)
@@ -353,7 +477,8 @@ fn close_holder<K: Linux>(io: &mut K, owner: Holder) {
                 slot,current_slots(final(io))[slot]),
         Ok(None) => old(io).table().contains_key(slot) && final(io).table() == old(io).table()
             && current_slots(final(io)) == current_slots(old(io)),
-        Err(_) => final(io).table() == old(io).table()
+        Err(error) => descriptor_failure(old(io).history().len(),final(io),error)
+            && final(io).table() == old(io).table()
             && current_slots(final(io)) == current_slots(old(io)),
     },
 )]

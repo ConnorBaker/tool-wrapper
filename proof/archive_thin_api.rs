@@ -112,7 +112,9 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
         requires old(self).archive.size >= 8,
             old(self).archive.thin ==> old(self).ready() && old(self).image().take(8) == THIN_MAGIC@,
             forall|cb:&mut V,name:&[u8]| #[trigger] cb.requires((name,)),
-        ensures !old(self).archive.thin ==> *final(self) == *old(self) && *final(visit) == *old(visit),
+        ensures final(self).archive.size == old(self).archive.size, final(self).archive.thin == old(self).archive.thin,
+            old(self).archive.thin ==> final(self).ready() && final(self).image() == old(self).image(),
+            !old(self).archive.thin ==> *final(self) == *old(self) && *final(visit) == *old(visit),
             old(self).archive.thin ==> thin::visit_reads(old(self).image(),8,old(self).archive.size,old(self).history(),final(self).history()),
             old(self).archive.thin && old(self).resources_available() && old(self).archive.size <= usize::MAX && r is Err
                 ==> r == Err(Error::Malformed),
@@ -133,7 +135,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> index::TableIo for Thi
     closed spec fn image(&self) -> Seq<u8> { self.snapshot@ }
     #[verifier::prophetic]
     closed spec fn ready(&self) -> bool {
-        &&& self.image().len() == self.archive.size
+        &&& self.archive.thin && self.image().len() == self.archive.size
         &&& self.states@.contains(self.archive.read)
         &&& stable(self.states@,self.image(),self.reliable@)
     }

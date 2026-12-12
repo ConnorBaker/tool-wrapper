@@ -6,6 +6,13 @@ Two launch contracts need attention before using their conclusions together.
 Two public adapters also admitted behavior changes through the maintained Verus gate.
 These are gaps in assurance. The unchanged executable did not exhibit the injected errors.
 
+**Follow-up.** This report describes the original revision. The
+[verification inventory](verification.md#work-status-and-next-steps) tracks each
+repair and the counterexamples now rejected by the maintained proofs.
+Further checks found that a consistent error-number swap can pass a
+round-trip law, and that an otherwise correct planner can select the wrong
+ELF name. Both require an independent connection to the original observation.
+
 ## 1. A failed launch can be accounted for twice in the proof
 
 **Law.** The caller observes the calling thread's actual mask after the last attempted

@@ -132,6 +132,8 @@ verus! {
         pub pid: i32,
         pub group: super::group::Group,
         pub peers: (Peer, Peer),
+        // This parent disposition is stable through wait, forwarding, stop and cleanup.
+        pub sigchld: super::signals::KernelAction,
     }
 
     impl Admission {

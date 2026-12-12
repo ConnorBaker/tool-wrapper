@@ -367,6 +367,7 @@ proof_trait! {
     pub(crate) trait HookTarget {
         spec {
             type Image;
+            spec fn rejects_input(&self) -> bool;
             spec fn image(&self) -> Self::Image;
             spec fn with_lease(image:Self::Image,owners:Seq<Arc<Self::File>>) -> Self::Image;
             spec fn captures(&self) -> Seq<Seq<Arc<Self::File>>>;
@@ -377,6 +378,7 @@ proof_trait! {
         fn install(&mut self, hook: Hook<Self::File>) -> (r: ()) {
             requires !hook.armed(),
             ensures final(self).invocation() == old(self).invocation(),
+                final(self).rejects_input() == old(self).rejects_input(),
                 final(self).image() == Self::with_lease(old(self).image(),hook.owners()),
                 final(self).captures() == old(self).captures().push(hook.owners()),
                 final(self).lease_hook(0) == Some(hook.owners()),
@@ -413,15 +415,18 @@ verus! {
 // redirect or close the original lease descriptor.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures final(command).invocation() == old(command).invocation(),
-        final(duplicate).releases() == old(duplicate).releases(), old(duplicate).duplicate_scope(final(duplicate)),
+        final(command).rejects_input() == old(command).rejects_input(),
+        final(duplicate).releases() == old(duplicate).releases(),
         match r {
             Err(error) => *final(command) == *old(command)
                 && old(duplicate).duplicates(*lease, Err(error))
+                && old(duplicate).duplicate_scope(final(duplicate),lease,Err(error))
                 && final(duplicate).table() == old(duplicate).table(),
             Ok(()) => lease_capture(*lease, old(command).captures(), final(command).captures())
                 && final(command).image() == supplied_image(old(command),final(command),true)
                 && final(command).lease_hook(0) == Some(final(command).captures().last())
                 && old(duplicate).duplicates(*lease, Ok(*final(command).captures().last()[0]))
+                && old(duplicate).duplicate_scope(final(duplicate),lease,Ok(*final(command).captures().last()[0]))
                 && duplicated_table::<D::File,D::Error>(old(duplicate).table(),final(duplicate).table(),
                     lease, Ok(*final(command).captures().last()[0])),
         },

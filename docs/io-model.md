@@ -281,14 +281,19 @@ by the canonical decimal slot of the live file. The string contains those
 ASCII bytes exactly. Keeping a path string alone does not pin the descriptor.
 A caller keeps its owner live in the process that resolves the path. The
 anonymous file operation transfers one empty zero-offset close-on-exec
-description or returns the original creation error.
+description or returns the original creation error. For the supplied name,
+`memfd_create` changes the descriptor table only on success. The returned
+slot was vacant and the new description differs from every live one.
+The duplication starts with this new table. It can fail even when
+creation succeeded. [Creation and duplication](../proof/response_stage.rs)
 
 Reserving a staged input leaves prior owners in order. It returns the
 original new writer and appends a distinct slot above stderr for the same
 description. Both slots start close-on-exec with offset zero. The path names
 the appended slot, and a positioned write through the writer leaves the
-shared cursor unchanged. A failed duplicate releases the writer and retains
-no new owner. Creation or duplication returns the original error.
+shared cursor unchanged. A failed duplicate releases that writer, restores
+the initial table and retains no new owner. Creation or duplication returns
+the original error.
 
 A staged rewrite calls the editor once with the exact complete regular-read
 bytes and only after that read succeeds. A reader or editor error returns
@@ -328,7 +333,9 @@ retains the original error, and launch skips the supervisor hook and fork.
 The request and returned slot or errno extend the same physical descriptor
 history used for fork and retirement. Projecting its two slot maps gives
 the lease binding law. The raw Rustix syscall uses the lease's slot,
-command 1030 and minimum slot 3.
+command 1030 and minimum slot 3. If that request fails, the same OS
+number must reach both the launch report and its library result, even
+when a later attempt to restore the caller's signals fails.
 [Native duplicate refinement](../proof/response_stage.rs)
 
 A subsequent successful fork inherits the retained binding in the child.
@@ -1279,6 +1286,11 @@ input and initialized handler returned by the SIGPIPE query, and the
 slot and flag passed to restoration. The Linux model permits stale
 thread-local errno after success. Only failure gives the adapter
 permission to read errno, and a reported failure keeps that value.
+Every static entry that reaches Rust retains the ordered query replies
+between libc setup and the constructor's return. Each failure carries
+its original errno, including every interruption. A failed signal query
+has no handler observation. These replies determine the saved byte and
+the caller state even when a probe did not determine the inherited state.
 The saved state comes from the same atomic byte that pre-main capture
 stores. This uses the shim's single initializer before the consuming
 load and Rust's relaxed atomic semantics for that ordering.
@@ -1333,6 +1345,15 @@ conventions, valid machine loads, stores and calls, and compiler
 conformance outside the checked instruction fragments. The load bias
 keeps each image address representable.
 
+At ordinary static entry, the loader supplies the terminated environment
+and auxiliary words at their original stack addresses. The credential
+profile must equal the values decoded from those words. Setup reports the
+auxiliary address, page size and thread result on that same process.
+Linux supplies the initial thread ID equal to the process ID. The proof
+uses the original auxiliary words before capability masking.
+A failed thread-pointer installation ends the CRT prefix at libc setup.
+Only a completed installation permits the constructor and Rust handoff.
+
 Libc setup records the original `envp` and locates the auxiliary vector
 immediately after its terminating null. The pinned scanner derives each
 of its 38 auxiliary slots from the last matching pair before `AT_NULL`,
@@ -1348,14 +1369,21 @@ proof derives disjoint thread control, TLS and vector storage inside
 the zero-filled 336-byte runtime object. The 264-byte aarch64 layout
 and 248-byte x86-64 layout both take the checked built-in storage branch.
 Libc uses the initial stack and private globals for startup bookkeeping
-and sets the global and per-thread stack guards. The aarch64 thread
-setup writes `TPIDR_EL0` and can only modify the HWCAP entries in the
-original auxiliary vector. The x86-64 setup issues `arch_prctl` with
-`ARCH_SET_FS` and the thread control address. Both then register the
-private `__thread_list_lock` address with `set_tid_address`. Those are
-the only Linux calls on the ordinary libc setup path in these artifacts.
-A negative FS setup result stops the startup before thread registration
-or capture. These results assume normal Linux TLS and thread registration,
+and sets the global and per-thread stack guards. After writing `TPIDR_EL0`,
+aarch64 musl walks the original auxiliary vector by pairs to `AT_NULL`.
+It masks the unsupported bits in `AT_HWCAP` and `AT_HWCAP2`, replaces
+`AT_HWCAP3` and `AT_HWCAP4` with `AT_IGNORE` and zero, and preserves
+other pairs. The x86-64 setup leaves the vector alone. It issues
+`arch_prctl` with `ARCH_SET_FS` and the thread control address. A negative
+FS result stops startup before thread registration or capture.
+
+Both successful setups then call `set_tid_address` with the address of
+`__thread_list_lock`. A successful call installs that address and returns
+the initial thread ID. An intercepted negative errno leaves the previous
+clear-child-TID pointer unchanged. Musl stores the raw reply in `td->tid`
+and continues in either case. The proof ends this observation at setup.
+Later operations that use a negative stored ID have no success guarantee.
+These results assume the specified Linux TLS and registration effects,
 valid ELF program headers and auxiliary values, separate writable stack
 and TLS storage, terminated program-name bytes, bounded `memset` and
 `memcpy`, and compiler preservation of the unchecked local C blocks.
@@ -1618,7 +1646,13 @@ of the same open file description above 2, using `F_DUPFD_CLOEXEC`.
 Borrowed sources also get owned duplicates. A pipe endpoint or null
 redirection allocates above 2 under the reservation law. Capturing the
 sources in advance preserves alias configurations such as exchanging
-stdout and stderr.
+stdout and stderr. Different preparations can choose different live
+slots. Once preparation returns, the fork fixes the selected sources.
+For each standard slot, built-in hooks must leave the chosen open file
+description in the installed image or preserve the caller's deliberate
+closure. The child cannot select another admissible source. This law
+assumes the two projections observe one fork of the same memory and
+descriptor table. Arbitrary caller hooks can still change bindings.
 
 On success, owned duplication adds the first free slot at or above the
 minimum. The new slot shares the original open file description and carries
@@ -1972,6 +2006,14 @@ block submits the watched set and saves the preceding mask. Installation
 submits `SIGCHLD`, `SIG_DFL`, an empty action mask and zero flags and saves
 the previous disposition. Returning restoration uses the exact saved
 disposition fields, followed by `SIG_SETMASK` with the same saved mask.
+The [return law](../src/process/signals.rs) observes the resulting kernel
+action before any completion callback or exit. A failed block or failed
+installation leaves the original action. Failed reinstallation leaves the
+temporary default. Successful reinstallation applies the libc and kernel
+projections to the saved action. The [round-trip proof](../proof/native_signals.rs)
+recovers the original kernel action exactly if this libc installed it.
+An action installed by other means can be normalized. A subsequent mask
+error cannot change which disposition remains in force.
 Each failed call carries the same errno sampled from thread-local storage.
 Successful calls may leave stale errno, which the adapter never samples.
 Successful setup derives a wait guard from the observed raw signal state.
@@ -1986,7 +2028,8 @@ restore the saved values in scope order. A failed internal restore may
 keep additional signals blocked while preserving the wait guard. An
 ignored save failure can leave the libc slot without an initialized mask.
 The checked admission assumes each internal save succeeds and atfork
-handlers preserve caller signal state. The forked child changes its own separate copy. In the parent, neither
+handlers preserve caller signal state. The forked child changes its own
+separate copy. In the parent, neither
 fork nor the wait to reap a failed exec child drains an already pending
 SIGCHLD. This holds when the fork mask scopes keep SIGCHLD blocked, the
 disposition remains in place, and no other receiver consumes it. A
@@ -2001,7 +2044,19 @@ retiring the child handle. A returning stop may change the mask even when it
 reports an error. The final restoration therefore starts from the mask left
 by the actual supervision and any incidental libc mask change during
 disposition restoration. A failed spawn or lease attachment restores from
-the calling thread's state on that path. These transitions assume that
+the calling thread's state on that path. A failed initial block leaves
+the entry mask unchanged. If disposition setup fails, rollback starts
+at the blocked mask. In rollback and normal restoration a failed
+`SIG_SETMASK` leaves the mask from immediately before that call. The
+original mask and the mask left by fork can both differ from it.
+
+One invocation fixes the caller PID, TID, libc family and target
+architecture. The supervisor registers that PID. The PID of the newly
+created child is a separate observation. A parent fork result belongs
+to the caller whose blocked mask entered the fork. The parent consumes
+it once on either return path, including a child error reaped before
+admission. Failure before fork adds no fork mask transition.
+These transitions assume that
 callbacks, signal handlers and other participants preserve the calling
 thread's signal configuration between the checked operations.
 [Native signal refinement](../proof/native_signals.rs) · [Source connection](../nix/native-signals.nix) · [Child admission](../proof/native_parent.rs)
@@ -2337,6 +2392,15 @@ environment override, and releases the read guard before returning the
 original error. The wrapper then releases the command and projects the
 returning failure to status 127. The command can retain staged owners
 until it is released, so cleanup after a failed execution remains visible.
+The [in-place outcome](../proof/supervised_command.rs) uses the failed
+hook's ordinal in the supplied command to distinguish a caller closure
+from a built-in hook. A returning native failure carries the operation's
+OS error number. A caller closure supplies its own complete Rust outcome,
+which survives recording the attempt and dropping stream owners.
+The [public adapter](../proof/public_exec.rs) observes which outcome
+occurred before [failure handling](../src/process/entry.rs) can run.
+Its proof result records nonreturning outcomes for analysis. The Rust
+API returns a status only for the error path.
 
 A panicking caller hook follows Rust's unwind or abort semantics. If
 unwinding reaches the guard and command owners, their normal drop

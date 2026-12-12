@@ -283,4 +283,51 @@ proof fn lost_before_restore(target:Target)
         && (target is Musl ==> e.returned == e.entry));
 }
 
+// Only the outermost restore fails. Its changed mask survives on a rejected
+// fork as well as on a parent return with a new child.
+pub(crate) proof fn failed_restore(target:Target,rejected:bool) -> (e:Receipt)
+    ensures captured(e) && e.target == target
+        && e.entry == crate::native_delivery::watched_mask() && normalized(e.entry)
+        && e.fork.1 == (if rejected { Err(11i32) } else { Ok(2i32) })
+        && saved(e) && protects_notification(e) && !successful_restore(e)
+        && e.returned != e.entry,
+{
+    use crate::native_delivery::watched_mask;
+    let entry = watched_mask();
+    let scope = |prior:Mask,word:u64,r:i64| Scope {
+        save:(crate::raw_signals::raw_call(target,0,Mask { word },true),
+            RawMask { word:0,previous:Some(prior) }),
+        restore:(crate::raw_signals::raw_call(target,2,prior,false),
+            RawMask { word:r,previous:None }),
+    };
+    let failed = (-1int) as i64;
+    let outer = scope(entry,app(),failed);
+    let inner = if target is Musl { scope(entered(entry,outer),all(),0) } else { scope(entry,all(),failed) };
+    let e = Receipt {
+        target,
+        fork:(birth(target),if rejected { Err(11i32) } else { Ok(2i32) }),
+        entry,
+        outer:if target is Musl { Some(outer) } else { None },
+        inner,
+        returned:entered(entry,if target is Musl {outer} else {inner}),
+    };
+    crate::native_delivery::watched_mask_members();
+    assert(normalized(watched_mask())) by(compute);
+    let fuse = seq![Op::Fork(birth(target))];
+    if target is Musl {
+        assert(path(outer,path(inner,fuse)) =~= route(target));
+        preserve_scope(entry,outer,entry);
+        preserve_scope(entered(entry,outer),inner,entered(entry,outer));
+        preserve_scope(entered(entry,outer),inner,entered(entered(entry,outer),inner));
+        assert(changed(watched_mask(),0,Mask { word:app() }) != watched_mask()) by(compute);
+    } else {
+        assert(path(inner,fuse) =~= route(target));
+        assert(changed(watched_mask(),0,Mask { word:all() }) != watched_mask()) by(compute);
+    }
+    assert(captured(e));
+    parent_mask(e);
+    assert(e.returned != e.entry);
+    e
+}
+
 }

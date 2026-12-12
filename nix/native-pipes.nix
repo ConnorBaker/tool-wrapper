@@ -91,11 +91,11 @@ runCommand "rust-spawn-pipe-ownership" { } ''
       -e '/                "nul byte found in provided data",/d' \
       -e '/^            ));$/d' \
       -e 's/self.setup_io(default, needs_stdin)/setup_io(io, command, default, needs_stdin)/' \
-      -e '/let (ours, theirs) = setup_io/a proof_decl! { let ghost prepared_at = *io; }' \
+      -e '/let (ours, theirs) = setup_io/a proof_decl! { let ghost prepared_at = *io; let ghost selected = theirs; }' \
       -e 's/Some(ret) = self.posix_spawn(\&theirs, envp.as_ref())?/Some(_) = fast_guard(io, command)?/' \
       -e 's/return Ok((ret, ours));/unreachable!();/'
-    echo 'let result = finish_spawn(io, command, verus_exec_expr!(Ghost(origin)), ours, theirs, envp.as_ref());'
-    echo 'proof! { native_commit::retain(old(io),&prepared_at,io); }'
+    echo 'let result = finish_spawn(io, command, attempt, verus_exec_expr!(Ghost(origin)), ours, theirs, envp.as_ref());'
+    echo 'proof! { native_commit::retain(old(io),&prepared_at,io); assert(io.pipe_history().launches.last().0 == selected); }'
     echo 'result'
     echo '}'
   } > "$out/start.rs"
@@ -121,7 +121,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     case "$stream" in Stdin) line=380;; Stdout) line=450;; Stderr) line=520;; esac
     sed -n "''${line}s/Child$stream/Endpoint/p" process.rs > "$out/$stream.rs"
   done
-  sed -n '1097s/self.inner.spawn(imp::Stdio::Inherit, true).map(Child::from_inner)/match start(io, command, Stdio::Inherit, true) { Ok(pair) => Ok(from_inner(pair)), Err(error) => Err(error) }/p' process.rs > "$out/spawn.rs"
+  sed -n '1097s/self.inner.spawn(imp::Stdio::Inherit, true).map(Child::from_inner)/match start(io, command, attempt, Stdio::Inherit, true) { Ok(pair) => Ok(from_inner(pair)), Err(error) => Err(error) }/p' process.rs > "$out/spawn.rs"
   test "$(sed -n '2370p' process.rs)" = '        self.handle.id()'
   test "$(sed -n '990p' sys/process/unix/unix.rs)" = '        self.pid as u32'
   test "$(sed -n '1901p' ../../core/src/option.rs)" = '        mem::replace(self, None)'

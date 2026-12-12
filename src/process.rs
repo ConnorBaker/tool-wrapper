@@ -651,12 +651,14 @@ fn launch_failed(name: &OsStr, program: &OsStr, error: &io::Error) {
 struct LinuxExec<'a>(Cow<'a, OsStr>);
 
 impl entry::Exec for LinuxExec<'_> {
-    type Error = io::Error;
-    type Command = Command;
-
     fn exec(&mut self, command: &mut Command) -> io::Error {
         command.exec()
     }
+}
+
+impl entry::ExecFailure for LinuxExec<'_> {
+    type Error = io::Error;
+    type Command = Command;
 
     fn release(&mut self, command: Command) -> Vec<u8> {
         let program = command.get_program().as_bytes().to_vec();

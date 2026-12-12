@@ -98,7 +98,7 @@ runCommand "tool-wrapper-native-diagnostic" { } ''
   }'
   sed -n '4s/^        "{}\(.*\){}\(.*\){error}",$/\(b"\1", b"\2"\)/p' "$reader" > "$out/exec_text.rs"
   test -s "$out/exec_text.rs"
-  sed -n '/^impl entry::Exec for LinuxExec/,/^}$/p' "$process" > "$TMPDIR/exec-adapter.rs"
+  sed -n '/^impl entry::ExecFailure for LinuxExec/,/^}$/p' "$process" > "$TMPDIR/exec-adapter.rs"
   reader="$TMPDIR/exec-adapter.rs"
   test "$(sed -n '/^    fn report(/,/^    }$/p' "$reader")" = '    fn report(&mut self, program: Vec<u8>, error: io::Error) {
           launch_failed(&self.0, OsStr::from_bytes(&program), &error);

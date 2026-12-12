@@ -261,12 +261,6 @@ fn walk<S: Syntax>(
 
 type Error = replay::Failure<io::Error>;
 
-impl From<io::Error> for Error {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
 struct Walker<S, F> {
     syntax: S,
     limits: Limits,

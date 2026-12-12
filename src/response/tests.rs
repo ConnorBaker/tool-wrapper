@@ -194,15 +194,25 @@ fn groups_inline_and_separate_option_operands() {
         }
     ));
     assert_eq!(group.prefix, b"--files=");
-    assert!(option_group(&[b"--output".to_vec()], classify).is_err());
+    let missing = option_group(&[b"--output".to_vec()], classify)
+        .err()
+        .unwrap();
+    assert_eq!(missing.kind(), io::ErrorKind::Other);
+    assert_eq!(missing.to_string(), "--output is missing its value");
 
-    let words = [b"--probe".to_vec(), b"next".to_vec()];
-    let result = option_group(&words, |name, next| {
-        assert_eq!(name, b"--probe");
-        assert_eq!(next, Some(b"next".as_slice()));
-        Err(io::Error::other("classifier failed"))
-    });
-    assert_eq!(result.err().unwrap().to_string(), "classifier failed");
+    for (word, tail, expected) in [
+        ("--probe", "next", Some("next")),
+        ("--probe", "", Some("")),
+        ("--probe=", "next", None),
+    ] {
+        let words = [word.as_bytes().to_vec(), tail.as_bytes().to_vec()];
+        let result = option_group(&words, |name, next| {
+            assert_eq!(name, b"--probe");
+            assert_eq!(next, expected.map(str::as_bytes));
+            Err(io::Error::other("classifier failed"))
+        });
+        assert_eq!(result.err().unwrap().to_string(), "classifier failed");
+    }
 }
 
 #[test]

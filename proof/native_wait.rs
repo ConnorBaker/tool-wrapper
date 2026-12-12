@@ -24,6 +24,7 @@ verus! {
         Os(i32),
         Invalid(InvalidWait),
         ImplicitPipes,
+        EmbeddedNul,
     }
 
     impl WaitError for Error {

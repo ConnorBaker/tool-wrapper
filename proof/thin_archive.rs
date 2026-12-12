@@ -221,17 +221,17 @@ verus! {
         reveal(wire);
     }
     #[verifier::rlimit(30)]
-    proof fn two_paths<S:Source>(paths:Seq<Seq<u8>>, ok:bool)
+    proof fn two_paths<S:Source>(paths:Seq<Seq<u8>>, ok:bool, second:bool)
         requires ({
             let entries = project(sample_log(), sample_image()).entries;
             let names = S::candidates(sample_image(),128, entries, 0, Seq::empty());
             &&& S::object_accepts(sample_image(),128, entries, 0, Seq::empty())
             &&& names(8) == Some(sample_raw(b'a')@.take(16))
-            &&& names(68) == Some(sample_raw(b'b')@.take(16))
+            &&& names(68) == (if second { Some(sample_raw(b'b')@.take(16)) } else { None })
         }),
-        ensures supported::<S>(sample_image(),8,128),
+        ensures dispatch_result::<S>(sample_image(),8,128) == Some(second),
             finished::<S>(sample_image(),8,128,paths,ok, true) ==>
-                ok && paths == seq![sample_raw(b'a')@.take(16),sample_raw(b'b')@.take(16)],
+                ok == second && paths == seq![sample_raw(b'a')@.take(16),sample_raw(b'b')@.take(16)].take(if second { 2 } else { 1 }),
     {
         let log = sample_log();
         let image = sample_image();
@@ -241,20 +241,21 @@ verus! {
         sample_header(b'b');
         let entries = project(log,image).entries;
         let names = S::candidates(image,128,entries,0,Seq::empty());
-        assert forall|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit implies resolution(entries[i],Seq::empty(),names) is Some
+        assert forall|i:int| second && 0 <= i < entries.len() && (#[trigger] entries[i]).visit implies resolution(entries[i],Seq::empty(),names) is Some
             by { assert(i==0 || i==1); }
         assert(image.subrange(0,0) =~= Seq::empty());
-        assert(paths_valid(entries,Seq::empty(),names));
-        assert(supported::<S>(image,8,128));
+        assert(resolution(entries[1],Seq::empty(),names) == names(68));
+        assert(dispatch_result::<S>(image,8,128) == Some(second));
         if finished::<S>(image,8,128,paths,ok, true) {
             let t = choose|t:Table| #[trigger] index::from_range(image,None,&t) && delivery(entries,&t,S::candidates(image,128,entries,t.start,t.bytes@),paths,ok);
             assert(t.bytes@ =~= Seq::empty());
-            assert(t.start == 0 && ok);
-            assert(delivered(entries,2,&t,names,paths));
+            assert(t.start == 0 && ok == second);
+            assert(delivered(entries,if second { 2 } else { 1 },&t,names,paths));
             let names_at = selected_name(t.bytes@,names);
             entries.lemma_filter_map_take_succ(names_at,0);
             entries.lemma_filter_map_take_succ(names_at,1);
             assert(entries.take(2) =~= entries);
+            assert(paths =~= seq![sample_raw(b'a')@.take(16),sample_raw(b'b')@.take(16)].take(if second { 2 } else { 1 }));
         }
     }
 }

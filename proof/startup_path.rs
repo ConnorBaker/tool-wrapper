@@ -275,7 +275,9 @@ verus! {
     ) -> (reply:Result<(Vec<u8>,Vec<u8>,Vec<u8>),I::Error>)
         requires old(io).log().len() == 0, old(io).address() == (b"/proc/self/exe")@, old(io).ready(),
             old(io).target().len() < isize::MAX, installed_name(old(io).target(),name,parent),
-        ensures final(io).frame() == old(io).frame(), final(io).ready(), final(io).log().len() > 0, match reply {
+        ensures final(io).frame() == old(io).frame(), final(io).ready(), final(io).log().len() > 0,
+            resolution(final(io).log(),(b"/proc/self/exe")@,old(io).target(),final(io).log().last().2),
+            match reply {
             Ok((basename,vendor,argv0)) => {
                 let target = old(io).target();
                 &&& basename@ == target.skip(name)

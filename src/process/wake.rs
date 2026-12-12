@@ -104,8 +104,8 @@ verus! {
         signals::can_wait(signals::child_observation(state))
     }
 
-    pub(super) open spec fn child_guard<T:Timeline+?Sized>(state:&T) -> (bool,usize,u64) {
-        (state.blocked().members().contains(17),state.disposition(17).handler,state.disposition(17).flags)
+    pub(super) open spec fn child_guard<T:Timeline+?Sized>(state:&T) -> (bool,signals::KernelAction) {
+        (state.blocked().members().contains(17),state.disposition(17))
     }
 
     pub(super) open spec fn same_guard<T:Timeline+?Sized>(before:&T,after:&T) -> bool {

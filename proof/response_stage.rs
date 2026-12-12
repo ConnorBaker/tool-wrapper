@@ -95,29 +95,56 @@ pub(super) trait Fcntl<F: OpenFile>: Table + Observations {
 
 pub(super) trait Kernel: Fcntl<Scoped<Self::File>, DuplicateFrame=Seq<(u32,int)>> {
     type File: Memfd;
-    spec fn created(&self, nr:u32, name:Seq<u8>, flags:u32, r:Result<Scoped<Self::File>,Error>) -> bool;
-    fn memfd(&self, nr:u32, name:&[u8], flags:u32) -> (raw:Raw<Scoped<Self::File>>)
+    fn memfd(&mut self, nr:u32, name:&[u8], flags:u32) -> (raw:Raw<Scoped<Self::File>>)
         requires nr == LINUX_MEMFD, flags == 1,
-        ensures raw.valid(), self.created(nr,name@,flags,raw.result()),
-            raw.result() matches Ok(file) ==> file.bytes().len() == 0 && file.offset() == 0 && file.close_on_exec();
+        ensures raw.valid(), final(self).duplicate_frame() == old(self).duplicate_frame(),
+            raw.result() matches Ok(file) ==> file.bytes().len() == 0 && file.offset() == 0 && file.close_on_exec()
+                && native_commit::borrowed(current_slots(final(self)),file.slot() as i32,file.description())
+                && current_slots(final(self))[file.slot()].directory is None,
+            old(self).table() == native_directory::descriptors(current_slots(old(self))),
+            final(self).table() == native_directory::descriptors(current_slots(final(self))),
+            final(self).history() == old(self).history().push((
+                Call::Memfd(nr,name@,flags),native_commit::fd_word(raw.returned()))),
+            native_commit::opening(old(self),final(self),Call::Memfd(nr,name@,flags),native_commit::fd_word(raw.returned()));
 
     fn close(&mut self, file:Scoped<Self::File>)
-        ensures final(self).duplicate_frame() == old(self).duplicate_frame().push((file.slot(),file.description()));
+        requires file.slot() <= i32::MAX, old(self).table().contains_key(file.slot()),
+            old(self).table()[file.slot()].description == file.description(),
+        ensures final(self).duplicate_frame() == old(self).duplicate_frame().push((file.slot(),file.description())),
+            crate::command_drop::closed_owner(old(self),final(self),file.slot(),file.description()),
+            final(self).table() == old(self).table().remove(file.slot());
 }
 
 pub(super) struct LinuxDescriptors<K>(pub(super) K);
 
 impl<K: Kernel> LinuxDescriptors<K> {
-    fn make(&self, name:&[u8], flags:u32) -> (r:Result<Scoped<K::File>,Error>)
+    fn make(&mut self, name:&[u8], flags:u32) -> (r:Result<Scoped<K::File>,Error>)
         requires flags == 1,
-        ensures self.creates(name,r),
-            r matches Ok(file) ==> file.bytes().len() == 0 && file.offset() == 0 && file.close_on_exec(),
+        ensures old(self).creates(final(self),name,r), final(self).releases() == old(self).releases(),
+            staged::created_table(old(self).table(),final(self).table(),r),
     {
-        include!(concat!(env!("RUST_RESPONSE_STAGE"), "/memfd.rs"))
+        let r = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/memfd.rs"));
+        proof {
+            let ghost result = r;
+            if let Ok(file) = result {
+                let descriptor = Descriptor { description:file.description(), close_on_exec:true };
+                assert((1u32 & 1u32) == 1u32) by (bit_vector);
+                assert(self.table() =~= old(self).table().insert(file.slot(),descriptor));
+                assert forall|s:u32| old(self).table().contains_key(s) implies
+                    (#[trigger] old(self).table()[s]).description != file.description() by {
+                    assert(current_slots(&old(self).0).contains_key(s));
+                }
+            }
+        }
+        r
     }
 
     fn close_owned(&mut self, file:Scoped<K::File>)
+        requires file.slot() <= i32::MAX, old(self).table().contains_key(file.slot()),
+            old(self).table()[file.slot()].description == file.description(),
         ensures final(self).0.duplicate_frame() == old(self).0.duplicate_frame().push((file.slot(),file.description())),
+            crate::command_drop::closed_owner(&old(self).0,&final(self).0,file.slot(),file.description()),
+            final(self).table() == old(self).table().remove(file.slot()),
     {
         include!(concat!(env!("RUST_RESPONSE_STAGE"), "/close.rs"))
     }
@@ -125,6 +152,10 @@ impl<K: Kernel> LinuxDescriptors<K> {
 
 pub(super) open spec fn copied<F: OpenFile,K: Fcntl<F>>(io: &K, file: F, r: Result<F,Error>) -> bool {
     io.duplicated(LINUX_FCNTL,file.slot(),1030,3,r)
+}
+
+pub(super) open spec fn copy_call(slot:u32) -> Call {
+    Call::Duplicate(LINUX_FCNTL,slot as i32,1030,3)
 }
 
 pub(super) open spec fn copy_reply<F:OpenFile>(reply:Result<F,Error>) -> native_commit::Reply {
@@ -161,11 +192,11 @@ fn fcntl<F: OpenFile,K: Fcntl<F>>(io: &mut K, nr:u32, fd:&F, cmd:u32, min:i32) -
 fn duplicate<F: OpenFile,K: Fcntl<F>>(io: &mut K, fd:&F, min:i32) -> (r:Result<F,Error>)
     requires min == 3,
     ensures copied(old(io),*fd,r), r matches Ok(copy) ==> staged::duplicate_of(fd,&copy),
-        r matches Err(error) ==> error is Os,
+        r matches Err(error) ==> (error matches Error::Os(e) && 1 <= e <= 4095),
         final(io).duplicate_frame() == old(io).duplicate_frame(),
         native_commit::retains(old(io),final(io)),
         final(io).history() == old(io).history().push((
-            Call::Duplicate(LINUX_FCNTL,fd.slot() as i32,1030,3),copy_reply(r))),
+            copy_call(fd.slot()),copy_reply(r))),
         inheritance::duplicated_table(old(io).table(),final(io).table(),fd,r),
 {
     let r = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/fcntl.rs"));
@@ -174,11 +205,11 @@ fn duplicate<F: OpenFile,K: Fcntl<F>>(io: &mut K, fd:&F, min:i32) -> (r:Result<F
 
 pub(super) fn above_stdio<F: OpenFile,K: Fcntl<F>>(io: &mut K, file:&F) -> (r: Result<F,Error>)
     ensures copied(old(io),*file,r), r matches Ok(copy) ==> staged::duplicate_of(file,&copy),
-        r matches Err(error) ==> error is Os,
+        r matches Err(error) ==> (error matches Error::Os(e) && 1 <= e <= 4095),
         final(io).duplicate_frame() == old(io).duplicate_frame(),
         native_commit::retains(old(io),final(io)),
         final(io).history() == old(io).history().push((
-            Call::Duplicate(LINUX_FCNTL,file.slot() as i32,1030,3),copy_reply(r))),
+            copy_call(file.slot()),copy_reply(r))),
         inheritance::duplicated_table(old(io).table(),final(io).table(),file,r),
 {
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/dup.rs"))
@@ -318,7 +349,12 @@ impl<K: Kernel> Duplicate for LinuxDescriptors<K> {
     }
 
     closed spec fn table(&self) -> DescriptorTable { self.0.table() }
-    closed spec fn duplicate_scope(&self, after: &Self) -> bool { self.0.duplicate_frame() == after.0.duplicate_frame() }
+    open spec fn duplicate_scope(&self, after: &Self, file:&Self::File, result:Result<Self::File,Error>) -> bool {
+        &&& self.0.duplicate_frame() == after.0.duplicate_frame()
+        &&& result matches Err(error) ==> (error matches Error::Os(e) && 1 <= e <= 4095)
+        &&& after.0.history() == self.0.history().push((
+            copy_call(file.slot()),copy_reply(result)))
+    }
     closed spec fn releases(&self) -> Seq<(u32,int)> { self.0.duplicate_frame() }
 
     fn above_stdio(&mut self, file:&Self::File) -> Result<Self::File,Error> {
@@ -327,8 +363,14 @@ impl<K: Kernel> Duplicate for LinuxDescriptors<K> {
 }
 
 impl<'a,K: Kernel> Storage<&'a [u8]> for LinuxDescriptors<K> {
-    closed spec fn creates(&self, name:&'a [u8], r:Result<Self::File,Error>) -> bool {
-        self.0.created(LINUX_MEMFD,name@,1,r)
+    open spec fn creates(&self, after:&Self, name:&'a [u8], r:Result<Self::File,Error>) -> bool {
+        &&& r matches Err(error) ==> (error matches Error::Os(e) && 1 <= e <= 4095)
+        &&& after.0.history() == self.0.history().push((Call::Memfd(LINUX_MEMFD,name@,1),copy_reply(r)))
+        &&& native_commit::opening(&self.0,&after.0,Call::Memfd(LINUX_MEMFD,name@,1),copy_reply(r))
+    }
+
+    open spec fn closes(&self, after:&Self,slot:u32,description:int) -> bool {
+        crate::command_drop::closed_owner(&self.0,&after.0,slot,description)
     }
 
     closed spec fn writes(&self, prior:Self::File, contents:Seq<u8>, r:Result<Self::File,Error>) -> bool {
@@ -338,7 +380,7 @@ impl<'a,K: Kernel> Storage<&'a [u8]> for LinuxDescriptors<K> {
         }
     }
 
-    fn create(&self, name:&'a [u8]) -> Result<Self::File,Error> {
+    fn create(&mut self, name:&'a [u8]) -> Result<Self::File,Error> {
         include!(concat!(env!("RUST_RESPONSE_STAGE"), "/create.rs"))
     }
 
@@ -376,12 +418,12 @@ pub(super) fn stage_encoded<K:Kernel>(
             &&& forall|i:int| 0 <= i < words.len() ==> accepts.ensures((&(#[trigger] words@[i]),),true)
             &&& exists|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes) &&
                 staged::stored(old(files).0@,final(files).0@,bytes@,Ok::<_,Error>(path))
+                && staged::store_success(old(io),final(io),name,bytes@,*final(files).0@.last())
         },
-        Ok(None) => final(files).0@ == old(files).0@ && final(io).releases() == old(io).releases() &&
+        Ok(None) => final(files).0@ == old(files).0@ && *final(io) == *old(io) &&
             exists|i:int| 0 <= i < words.len() && accepts.ensures((&(#[trigger] words@[i]),),false),
         Err(e) => final(files).0@ == old(files).0@ && exists|bytes:Vec<u8>|
-            #[trigger] encode.ensures((words,),bytes) && staged::store_error(old(io),name,bytes@,e,
-                final(io).releases().skip(old(io).releases().len() as int)),
+            #[trigger] encode.ensures((words,),bytes) && staged::store_error(old(io),final(io),name,bytes@,e),
     },
 {
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/entry.rs"))

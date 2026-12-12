@@ -28,11 +28,13 @@ pub(crate) open spec fn c_row(row: Bytes) -> bool {
     row.len() > 0 && row.last() == 0 && !row.drop_last().contains(0)
 }
 
+// A cooperating writer can replace the environment between lock acquisitions.
+// Each acquisition supplies only the rows protected by that guard.
 pub(super) trait Environment {
-    spec fn rows(&self) -> Rows;
-    fn read_lock(&self) -> (guard: Guard<'_>)
-        ensures raw_rows(guard) == self.rows(),
-            match self.rows() { None => true, Some(rows) => rows.all(|row: Bytes| c_row(row)) };
+    spec fn reads(&self) -> Seq<(Bytes, Rows)>;
+    fn read_lock(&mut self, key: Ghost<Bytes>) -> (guard: Guard<'_>)
+        ensures final(self).reads() == old(self).reads().push((key@,raw_rows(guard))),
+            raw_rows(guard) matches Some(rows) ==> rows.all(|row: Bytes| c_row(row));
 }
 
 pub(crate) open spec fn binding(row: Bytes, name: Bytes) -> bool {
@@ -150,16 +152,22 @@ pub(super) open spec fn observed(value: Option<Vec<u8>>) -> Option<Bytes> {
     match value { Some(bytes) => Some(bytes@), None => None }
 }
 
-pub(super) fn var_os(env: &impl Environment, name: &[u8]) -> (r: Option<Vec<u8>>)
+pub(super) open spec fn read(before:Seq<(Bytes,Rows)>, after:Seq<(Bytes,Rows)>, name:Bytes, value:Option<Bytes>) -> bool {
+    if name.contains(0) { before == after && value is None } else {
+        after == before.push((name,after.last().1)) && value == lookup(after.last().1,name)
+    }
+}
+
+pub(super) fn var_os(env: &mut impl Environment, name: &[u8]) -> (r: Option<Vec<u8>>)
     requires name@.len() < 384, !name@.contains(b'='),
-    ensures observed(r) == lookup(env.rows(),name@),
+    ensures read(old(env).reads(),final(env).reads(),name@,observed(r)),
 {
     pinned!("var-os")
 }
 
-fn getenv(env: &impl Environment, name: &[u8]) -> (r: Option<Vec<u8>>)
+fn getenv(env: &mut impl Environment, name: &[u8]) -> (r: Option<Vec<u8>>)
     requires name@.len() < 384, !name@.contains(b'='),
-    ensures observed(r) == lookup(env.rows(),name@),
+    ensures read(old(env).reads(),final(env).reads(),name@,observed(r)),
 {
     // The small-stack projection appends a terminator, rejecting an interior NUL.
     if nul(name) { return None; }

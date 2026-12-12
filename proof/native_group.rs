@@ -9,6 +9,7 @@ use crate::native_pipes::{
     Command, DeviceKernel, device_attempts, device_call, device_opened, retry_device,
 };
 use crate::native_stdio_guard::{self, retired};
+use crate::native_task::Current;
 use std::ffi::c_int;
 use vstd::prelude::*;
 
@@ -50,7 +51,6 @@ pub(super) open spec fn fg_reply(answer:Result<i32,i32>) -> Reply {
 pub(super) open spec fn foreground_read<K:DeviceKernel>(before:&K, after:&K, fd:i32, result:Result<i32,i32>) -> bool {
     &&& unchanged_slots(before,after)
     &&& after.history() == before.history().push((tty_ioc(before.target(),fd),fg_reply(result)))
-    &&& after.target() == before.target()
     &&& after.checks_ub() == before.checks_ub()
     &&& after.pipe_history() == before.pipe_history()
 }
@@ -164,7 +164,7 @@ spec fn opened_cut<K:Observed>(before:&K,opened:&K,result:Result<i32,i32>) -> in
 proof fn scope<K:Observed>(before:&K, opened:&K, queried:&K, after:&K, result:Result<i32,i32>)
     requires tty_acquired(before,opened,result),
         retains(opened,queried), current_slots(opened) == current_slots(queried),
-        queried.target() == before.target(), queried.checks_ub() == before.checks_ub(),
+        queried.checks_ub() == before.checks_ub(),
         after.pipe_history() == before.pipe_history(),
         match result { Ok(fd) => retired(queried,after,fd), Err(_) => *after == *opened },
     ensures terminal_scope(before,after),
@@ -199,7 +199,7 @@ proof fn carry_scope<K:Observed>(before:&K, released:&K, after:&K)
 fn release_terminal<K:Observed>(io:&mut K, fd:i32, Ghost(before):Ghost<K>, Ghost(opened):Ghost<K>)
     requires tty_acquired(&before,&opened,Ok(fd)), retains(&opened,old(io)),
         current_slots(&opened) == current_slots(old(io)),
-        old(io).target() == before.target(), old(io).checks_ub() == before.checks_ub(),
+        old(io).checks_ub() == before.checks_ub(),
         old(io).pipe_history() == before.pipe_history(),
     ensures terminal_scope(&before,final(io)),
         terminal_cut(&before,final(io),opened_cut(&before,&opened,Ok(fd)),
@@ -243,7 +243,6 @@ pub(super) trait Child: Running {
     requires path@ == b"/dev/tty"@, custom_flags == 256,
     ensures tty_acquired(old(io),final(io),r),
         final(io).pipe_history() == old(io).pipe_history(),
-        final(io).target() == old(io).target(),
         final(io).checks_ub() == old(io).checks_ub(),
 )]
 fn acquire<K: Observed>(io: &mut K, path: &[u8], custom_flags: i32) -> Result<i32, i32> {
@@ -253,7 +252,7 @@ fn acquire<K: Observed>(io: &mut K, path: &[u8], custom_flags: i32) -> Result<i3
 #[verus_spec(r =>
     requires tty_acquired(&before@,&opened@,Ok(fd)), retains(&opened@,old(io)),
         current_slots(&opened@) == current_slots(old(io)),
-        old(io).target() == before@.target(), old(io).checks_ub() == before@.checks_ub(),
+        old(io).checks_ub() == before@.checks_ub(),
         old(io).pipe_history() == before@.pipe_history(),
     ensures terminal_scope(&before@,final(io)), retains(old(io),final(io)),
         terminal_cut(&before@,final(io),opened_cut(&before@,&opened@,Ok(fd)),
@@ -263,7 +262,6 @@ fn acquire<K: Observed>(io: &mut K, path: &[u8], custom_flags: i32) -> Result<i3
             let event = final(io).history()[old(io).history().len() as int];
             event.0 == tty_ioc(old(io).target(),fd) && r == positive_group(event.1)
         }),
-        final(io).target() == old(io).target(),
 )]
 fn probe_terminal<K: Observed>(
     io: &mut K,
@@ -280,7 +278,7 @@ fn probe_terminal<K: Observed>(
 
 #[verus_spec(r =>
     requires terminal_scope(&before@,old(io)), retains(&closed@,old(io)),
-    ensures terminal_scope(&before@,final(io)), final(io).target() == old(io).target(),
+    ensures terminal_scope(&before@,final(io)),
         retains(&closed@,final(io)),
         final(io).history() == old(io).history().push(final(io).history().last()),
         final(io).history().last().0 == tty_ioc(old(io).target(),stream_fd(stream)),
@@ -319,7 +317,7 @@ pub(super) fn choose_observed<K: Observed>(io: &mut K) -> Group {
         final(io).history().last().0 == tty_ioc(old(io).target(),fd.slot()),
         r.is_ok() == (positive_group(final(io).history().last().1) is Some),
         r matches Ok(group) ==> positive_group(final(io).history().last().1) == Some(group),
-        final(io).target() == old(io).target(), final(io).checks_ub() == old(io).checks_ub(),
+        final(io).checks_ub() == old(io).checks_ub(),
         final(io).pipe_history() == old(io).pipe_history(),
 )]
 fn tcgetpgrp<K: Observed>(io: &mut K, fd: Probe) -> Result<i32, i32> {

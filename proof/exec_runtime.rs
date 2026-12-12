@@ -7,6 +7,7 @@ use crate::command_runtime::{self, caller_hooks, nul_free};
 use crate::command_words::{self, Location, Standalone, StandalonePlan};
 use crate::diagnostic_exit::{self, WriteResult};
 use crate::inheritance::{DescriptorTable, after_exec, after_flags};
+use crate::musl_startup::libc_setup::{self, Loader, Setup, ThreadSetup};
 use crate::musl_startup::rust_startup::{self, Runtime as RustRuntime, startup_stdio};
 use crate::musl_startup::{self as crt, Aux, Event, Runtime as CrtRuntime, WORD};
 use crate::native_arguments::{self as raw, Memory, Saved, byte_words};
@@ -14,6 +15,7 @@ use crate::native_commit::{self, Abi};
 use crate::native_diagnostic::{self as diag, Formatter};
 use crate::native_fcntl::Target;
 use crate::native_invocation::{self, Errno, Image, Linux, ProcessContext, libc};
+use crate::native_task;
 use crate::startup_path::{self, Link, Lookup};
 use crate::static_exit;
 
@@ -178,9 +180,9 @@ fn pinned_exec_tail<I: Runtime>(
     requires old(io).ready(), old(io).log().len() == 0, program@.contains(b'/'), nul_free(program@), nul_free(first@),
         old(io).hooks() == caller_hooks(state), old(io).exec_environment() == (inherited,environment@),
         forall|i: int| 0 <= i < tail.len() ==> nul_free((#[trigger] tail@[i])@),
-    ensures final(io).ready(), final(io).context() == old(io).context(), exists|argv: Seq<Vec<u8>>|
-        #[trigger] exec_prefix(final(io).log(), caller_hooks(state), program@, argv, environment@, result)
-        && argv.map_values(|word: Vec<u8>| word@) == seq![first@] + tail@.map_values(|word: Vec<u8>| word@),
+    ensures final(io).ready(), final(io).context() == old(io).context(),
+        exec_prefix(final(io).log(), caller_hooks(state), program@, result.1@, environment@, result.0),
+        byte_words(result.1@) == seq![first@] + byte_words(tail@),
 )]
 fn execute_packaged<I: Runtime>(
     io: &mut I,
@@ -190,7 +192,7 @@ fn execute_packaged<I: Runtime>(
     tail: &[Vec<u8>],
     inherited: usize,
     environment: Ghost<Seq<Seq<u8>>>,
-) -> Result<(), I::Error> {
+) -> (Result<(), I::Error>, Ghost<Seq<Vec<u8>>>) {
     let command = command_runtime::prepare(program, first, state, tail);
     let address = rust_startup::environment::inherited_environment_address(&command, inherited);
     let (path, words) = command_runtime::exec_arguments(
@@ -199,8 +201,7 @@ fn execute_packaged<I: Runtime>(
         verus_exec_expr!(Ghost(tail@)),
     );
     let result = pinned_exec_tail(io, path, &words, address, environment);
-    proof! { assert(exec_prefix(io.log(), caller_hooks(state), program@, words@, environment@, result)); }
-    result
+    (result, verus_exec_expr!(Ghost(words@)))
 }
 
 verus! {
@@ -268,7 +269,7 @@ fn execute_prepared_invocation<S: Standalone, I: Runtime>(
         }
         assert(seq![plan.argv0@] + plan.arguments@.map_values(|w:Vec<u8>| w@) =~= invoked_words(original,name));
     }
-    Some(execute_packaged(
+    let (reply, words) = execute_packaged(
         io,
         &plan.vendor,
         &plan.argv0,
@@ -276,7 +277,9 @@ fn execute_prepared_invocation<S: Standalone, I: Runtime>(
         &plan.arguments,
         inherited,
         environment,
-    ))
+    );
+    proof! { assert(exec_prefix(io.log(),caller_hooks(plan.caller),plan.vendor@,words@,environment@,reply)); }
+    Some(reply)
 }
 
 verus! {
@@ -416,11 +419,7 @@ verus! {
     {}
 
     spec fn reported_errno(log:Seq<Attempt<i32>>, errno:Errno) -> bool {
-        log.len() > 0 ==> match log.last() {
-            Attempt::DefaultPipe(Err(e)) | Attempt::Hook(_,Err(e)) | Attempt::Transfer(_,_,_,Err(e)) =>
-                errno == Errno::Read(e),
-            _ => true,
-        }
+        log.len() > 0 ==> (overlay_reply(log) matches Err(e) ==> errno == Errno::Read(e))
     }
 
     struct NativeExec<K:KernelExec> {
@@ -521,11 +520,16 @@ verus! {
         &&& install_effects(installed,restore_after((runtime.0,libc::SIG_DFL),plan.caller),context)
     }
 
+    struct OverlayTrace {
+        attempts: Seq<Attempt<i32>>,
+        words: Seq<Vec<u8>>,
+    }
+
     // The packaged invocation consumes the resolved plan. Linux supplies a
     // new image only after the actual restoration and direct replacement.
     fn native_overlay<K:KernelExec>(
         kernel:K, plan:&StandalonePlan, envp:usize, environment:Ghost<Seq<Seq<u8>>>, Ghost(entry):Ghost<Image>,
-    ) -> (outcome:(K,Result<(),i32>))
+    ) -> (outcome:(K,Result<(),i32>,Ghost<OverlayTrace>))
         requires
             kernel.installed() is None, !(kernel.errno_state() is Pending), kernel.image().1 != libc::SIG_ERR,
             startup_stdio(entry.0,kernel.image().0),
@@ -538,6 +542,11 @@ verus! {
             outcome.0.frame() == kernel.frame(),
             outcome.0.image().1 != libc::SIG_ERR,
             outcome.1 matches Err(e) ==> outcome.0.errno_state() == Errno::Read(e),
+            frame(outcome.2@.attempts,plan.caller,kernel.image(),outcome.0.image()),
+            overlay_reply(outcome.2@.attempts) == outcome.1,
+            exec_prefix(outcome.2@.attempts,caller_hooks(plan.caller),
+                plan.vendor@,outcome.2@.words,environment@,outcome.1),
+            byte_words(outcome.2@.words) == plan_words(*plan),
             outcome.0.installed() matches Some(image) ==> {
                 &&& installed_plan(*plan,environment@,kernel.image(),kernel.frame().0,image)
                 &&& native_invocation::inherited(plan.caller,entry) ==>
@@ -548,15 +557,13 @@ verus! {
         let ghost initial = kernel.image();
         let ghost initial_frame = kernel.frame();
         let mut session = NativeExec { kernel:Some(kernel), initial:Ghost(initial), frame:Ghost(initial_frame), state, trace:Ghost(Seq::empty()) };
-        let reply = execute_packaged(&mut session,&plan.vendor,&plan.argv0,state,&plan.arguments,envp,environment);
+        let (reply,Ghost(argv)) = execute_packaged(&mut session,&plan.vendor,&plan.argv0,state,&plan.arguments,envp,environment);
         let ghost log = session.trace@;
         let ghost expected = session.kernel->Some_0;
         let kernel = session.kernel.unwrap();
         proof {
             assert(kernel == expected);
             let before = kernel.image();
-            let argv = choose|argv:Seq<Vec<u8>>| #[trigger] exec_prefix(log,caller_hooks(state),
-                plan.vendor@,argv,environment@,reply) && argv.map_values(|w:Vec<u8>| w@) == plan_words(*plan);
             assert(exec_prefix(log,caller_hooks(state),plan.vendor@,argv,environment@,reply));
             if reply is Ok {
                 assert(log.len() > 0 && (log.last() matches Attempt::Transfer(p,a,e,r) &&
@@ -579,19 +586,10 @@ verus! {
                 }
             } else {
                 assert(!(log.last() matches Attempt::Transfer(_,_,_,r) && r is Ok));
-                assert(match log.last() {
-                    Attempt::DefaultPipe(r) | Attempt::Hook(_,r) | Attempt::Transfer(_,_,_,r) => r == reply,
-                });
+                assert(overlay_reply(log) == reply);
             }
         }
-        (kernel,reply)
-    }
-
-    enum EntryOutcome {
-        RuntimeFailed(rust_startup::Fatal),
-        LookupFailed(i32),
-        ExecFailed(Vec<u8>, Vec<u8>, i32),
-        Transferred(Ghost<(CallerState,Image)>),
+        (kernel,reply,Ghost(OverlayTrace { attempts:log,words:argv }))
     }
 
     pub(super) trait ReadLink: Linux {
@@ -680,14 +678,20 @@ verus! {
         path.take(name).push(b'.') + path.skip(name) + command_words::WRAPPED@
     }
 
+    spec fn entry_words<K:KernelExec + ReadLink>(entry:K, argc:usize, argv:usize, name:int,
+        words:Seq<Vec<u8>>) -> bool
+    {
+        if argc == 0 { byte_words(words) == seq![K::installed_path(entry.frame()).skip(name)] } else {
+            words.len() == argc && raw::entries(&K::entry_memory(entry.frame()),argv,byte_words(words))
+        }
+    }
+
     spec fn transferred<K:KernelExec + ReadLink>(entry:K, image:native_invocation::InstalledImage,
         argc:usize, argv:usize, name:int, basis:(CallerState,Image)) -> bool
     {
         let target = K::installed_path(entry.frame());
         &&& image.0 == vendor_at(target,name)
-        &&& if argc == 0 { byte_words(image.1) == seq![target.skip(name)] } else {
-            image.1.len() == argc && raw::entries(&K::entry_memory(entry.frame()),argv,byte_words(image.1))
-        }
+        &&& entry_words(entry,argc,argv,name,image.1)
         &&& byte_words(image.2) == original_environment::<K>(entry.frame()).1
         &&& raw::terminated(&K::entry_memory(entry.frame()),original_environment::<K>(entry.frame()).0,byte_words(image.2))
         &&& basis.1.1 == libc::SIG_IGN && startup_stdio(entry.image().0,basis.1.0)
@@ -696,35 +700,106 @@ verus! {
                 && image.4 == entry.image().1 && same_stdio(image.3,entry.image().0)
     }
 
-    fn native_entry<K:KernelExec + ReadLink>(
-        mut kernel:K, caller:CallerState, argc:usize, argv_address:usize,
+    enum RunOutcome {
+        RuntimeFailed(rust_startup::Fatal),
+        Transferred,
+        StartupFailed(u8, i32, WriteResult),
+        ExecFailed(i32, i32, Option<WriteResult>),
+    }
+
+    // Keep the native observations independently of the wrapper's report.
+    // The lookup and overlay histories come from the same sessions that
+    // make the calls. 'before' is the process just before any diagnostic.
+    struct Observations<K> {
+        initialization: Result<(),rust_startup::Fatal>,
+        caller: CallerState,
+        capture: (K,native_invocation::CaptureRecord),
+        runtime: Image,
+        lookup: Seq<Lookup<i32>>,
+        overlay: Option<OverlayTrace>,
+        before: K,
+    }
+
+    spec fn overlay_reply(log:Seq<Attempt<i32>>) -> Result<(),i32> {
+        match log.last() {
+            Attempt::DefaultPipe(r) | Attempt::Hook(_,r) | Attempt::Transfer(_,_,_,r) => r,
+        }
+    }
+
+    spec fn attempted<K:KernelExec + ReadLink>(entry:K, seen:Observations<K>,
+        argc:usize, argv:usize, name:int, error:Option<i32>) -> bool
+    {
+        let program = vendor_at(K::installed_path(entry.frame()),name);
+        &&& seen.lookup.last().2 is Ok
+        &&& seen.overlay matches Some(trace) && {
+            let reply = overlay_reply(trace.attempts);
+            &&& frame(trace.attempts,seen.caller,seen.runtime,seen.before.image())
+            &&& exec_prefix(trace.attempts,caller_hooks(seen.caller),program,trace.words,
+                original_environment::<K>(entry.frame()).1,reply)
+            &&& error == match reply { Err(e) => Some(e), Ok(_) => None }
+            &&& entry_words(entry,argc,argv,name,trace.words)
+        }
+    }
+
+    spec fn packaged_result<K:KernelExec + ReadLink + diag::Linux + Formatter>(
+        entry:K, after:K, result:RunOutcome, seen:Observations<K>, argc:usize, argv:usize, name:int) -> bool
+    {
+        let before = seen.before;
+        let path = K::installed_path(entry.frame());
+        &&& before.frame() == entry.frame() && after.frame().0 == entry.frame().0
+        &&& before.installed() == after.installed()
+        &&& after.installed() is Some <==> result is Transferred
+        &&& startup_stdio(entry.image().0,seen.runtime.0)
+        &&& entry.faithful_capture() ==> native_invocation::inherited(seen.caller,entry.image())
+        &&& seen.initialization is Err <==> result is RuntimeFailed
+        &&& seen.initialization is Ok ==> seen.runtime.1 == libc::SIG_IGN && seen.lookup.len() > 0
+            && startup_path::resolution(seen.lookup,(b"/proc/self/exe")@,path,seen.lookup.last().2)
+        &&& match result {
+            RunOutcome::RuntimeFailed(reason) => seen.initialization == Err(reason)
+                && seen.lookup.len() == 0 && seen.overlay is None && before.image() == seen.runtime && after == before,
+            RunOutcome::Transferred => after == before && attempted(entry,seen,argc,argv,name,None)
+                && (after.installed() matches Some(image)
+                    && transferred(entry,image,argc,argv,name,(seen.caller,seen.runtime))),
+            RunOutcome::StartupFailed(code,error,receipt) => {
+                &&& code == 1 && seen.lookup.last().2 == Err(error) && seen.overlay is None
+                &&& before.image() == seen.runtime && before.errno_state() == Errno::Read(error)
+                &&& after.pipe_calls() == before.pipe_calls() && diag::stderr_after(&before,&after)
+                &&& diag::printed(&before,&after,diag::message(K::spelling(),(b"tool")@,None,Some(error)),receipt)
+            },
+            RunOutcome::ExecFailed(code,error,report) => {
+                &&& code == 127 && attempted(entry,seen,argc,argv,name,Some(error))
+                &&& before.errno_state() == Errno::Read(error) && before.image().0 == after.image().0
+                &&& native_invocation::guard_attempt(&before,&after,report is Some)
+                &&& match report {
+                    Some(receipt) => diag::stderr_after(&before,&after) &&
+                        diag::printed(&before,&after,diag::message(K::spelling(),path.skip(name),
+                            Some(vendor_at(path,name)),Some(error)),receipt),
+                    None => after.image() == before.image() && after.frame() == before.frame(),
+                }
+            },
+        }
+    }
+
+    fn run_packaged<K:KernelExec + ReadLink + diag::Linux + Formatter>(
+        mut kernel:K, caller:CallerState, Ghost(record):Ghost<native_invocation::CaptureRecord>,
+        argc:usize, argv_address:usize,
         envp:usize,
         Ghost(name):Ghost<int>, Ghost(parent):Ghost<int>,
-    ) -> (outcome:(K,EntryOutcome))
+    ) -> (outcome:(K,RunOutcome,Ghost<Observations<K>>))
         requires entry_ready(kernel,argc,argv_address,envp,name,parent),
             kernel.faithful_capture() ==> native_invocation::inherited(caller,kernel.image()),
-        ensures
-            outcome.0.installed() is Some <==> outcome.1 is Transferred,
-            outcome.0.frame() == kernel.frame(),
-            outcome.1 matches EntryOutcome::LookupFailed(error) ==>
-                outcome.0.errno_state() == Errno::Read(error) && outcome.0.image().1 == libc::SIG_IGN,
-            outcome.1 matches EntryOutcome::ExecFailed(basename, program, error) ==> {
-                let target = K::installed_path(kernel.frame());
-                &&& outcome.0.errno_state() == Errno::Read(error)
-                &&& outcome.0.image().1 != libc::SIG_ERR
-                &&& basename@ == target.skip(name)
-                &&& program@ == vendor_at(target,name)
-            },
-            outcome.0.installed() matches Some(image) ==>
-                outcome.1 matches EntryOutcome::Transferred(basis) && transferred(kernel,image,argc,argv_address,name,basis@),
+        ensures packaged_result(kernel,outcome.0,outcome.1,outcome.2@,argc,argv_address,name),
+            outcome.2@.caller == caller, outcome.2@.capture == (kernel,record),
     {
         let ghost initial = kernel;
         let ghost entry = kernel.image();
         proof { kernel.runtime_view(); }
         let initialization = rust_startup::initialize(&mut kernel,argc as isize,argv_address,0);
         proof { kernel.runtime_view(); }
+        let ghost mut seen = Observations { initialization,caller,capture:(initial,record),runtime:kernel.image(),
+            lookup:Seq::empty(),overlay:None,before:kernel };
         if let Err(reason) = initialization {
-            return (kernel,EntryOutcome::RuntimeFailed(reason));
+            return (kernel,RunOutcome::RuntimeFailed(reason),Ghost(seen));
         }
         proof {
             assert(initialization is Ok);
@@ -736,10 +811,14 @@ verus! {
         let (first,arguments) = command_words::capture(original.into_iter());
         let mut lookup = begin_lookup(kernel);
         let result = startup_path::adjacent(&mut lookup,first,Ghost(name),Ghost(parent));
-        let kernel = lookup.kernel;
+        let mut kernel = lookup.kernel;
+        proof { seen.lookup = lookup.history@; seen.before = kernel; }
         let (basename,vendor,argv0) = match result {
             Ok(parts) => parts,
-            Err(error) => return (kernel,EntryOutcome::LookupFailed(error)),
+            Err(error) => {
+                let (code,receipt) = diagnostic_exit::startup_failure(&mut kernel,Some(error));
+                return (kernel,RunOutcome::StartupFailed(code,error,receipt),Ghost(seen));
+            },
         };
         proof {
             assert(words.len() == argc) by {
@@ -769,8 +848,11 @@ verus! {
         }
         let ghost runtime = kernel.image();
         let environment = Ghost(original_environment::<K>(kernel.frame()).1);
-        let (kernel,reply) = native_overlay(kernel,&plan,envp,environment,Ghost(entry));
+        let (mut kernel,reply,attempts) = native_overlay(kernel,&plan,envp,environment,Ghost(entry));
         proof {
+            seen.overlay = Some(attempts@);
+            seen.before = kernel;
+            assert(attempted(initial,seen,argc,argv_address,name,match reply { Err(e) => Some(e), Ok(_) => None }));
             if let Some(image) = kernel.installed() {
                 assert(installed_plan(plan,environment@,runtime,initial.frame().0,image));
                 assert(runtime.1 == libc::SIG_IGN && startup_stdio(entry.0,runtime.0));
@@ -780,73 +862,14 @@ verus! {
                 assert(transferred(initial,image,argc,argv_address,name,(caller,runtime)));
             }
         }
-        match reply {
-            Ok(()) => (kernel,EntryOutcome::Transferred(Ghost((caller,runtime)))),
-            Err(error) => (kernel,EntryOutcome::ExecFailed(basename,plan.vendor,error)),
-        }
-    }
-
-    enum RunOutcome<K> {
-        RuntimeFailed(rust_startup::Fatal),
-        Transferred(Ghost<(CallerState,Image)>),
-        StartupFailed(u8, i32, WriteResult, Ghost<K>),
-        ExecFailed(i32, i32, Option<WriteResult>, Ghost<K>),
-    }
-
-    spec fn packaged_result<K:KernelExec + ReadLink + diag::Linux + Formatter>(entry:K, outcome:(K,RunOutcome<K>),
-        argc:usize, argv:usize, name:int) -> bool
-    {
-        &&& outcome.0.installed() is Some <==> outcome.1 is Transferred
-        &&& outcome.0.frame().0 == entry.frame().0
-        &&& outcome.0.installed() matches Some(image) ==>
-            outcome.1 matches RunOutcome::Transferred(basis) && transferred(entry,image,argc,argv,name,basis@)
-        &&& match outcome.1 {
-                RunOutcome::StartupFailed(code,error,receipt,before) => {
-                    &&& code == 1 && before@.frame() == entry.frame()
-                    &&& before@.errno_state() == Errno::Read(error)
-                    &&& diag::stderr_after(&before@,&outcome.0)
-                    &&& diag::printed(&before@,&outcome.0,
-                        diag::message(K::spelling(),(b"tool")@,None,Some(error)),receipt)
-                },
-                RunOutcome::ExecFailed(code,error,report,before) => {
-                    let path = K::installed_path(entry.frame());
-                    &&& code == 127 && before@.frame() == entry.frame()
-                    &&& before@.errno_state() == Errno::Read(error) && before@.image().0 == outcome.0.image().0
-                    &&& match report {
-                        Some(receipt) => diag::stderr_after(&before@,&outcome.0) &&
-                            diag::printed(&before@,&outcome.0,diag::message(K::spelling(),path.skip(name),
-                                Some(vendor_at(path,name)),Some(error)),receipt),
-                        None => outcome.0.image() == before@.image() && outcome.0.frame() == before@.frame(),
-                    }
-                },
-                _ => true,
-            }
-    }
-
-    fn run_packaged<K:KernelExec + ReadLink + diag::Linux + Formatter>(
-        kernel:K, caller:CallerState, argc:usize, argv_address:usize,
-        envp:usize,
-        Ghost(name):Ghost<int>, Ghost(parent):Ghost<int>,
-    ) -> (outcome:(K,RunOutcome<K>))
-        requires entry_ready(kernel,argc,argv_address,envp,name,parent),
-            kernel.faithful_capture() ==> native_invocation::inherited(caller,kernel.image()),
-        ensures packaged_result(kernel,outcome,argc,argv_address,name),
-    {
-        let (mut kernel,result) = native_entry(kernel,caller,argc,argv_address,envp,Ghost(name),Ghost(parent));
-        let before = Ghost(kernel);
-        let result = match result {
-            EntryOutcome::RuntimeFailed(reason) => RunOutcome::RuntimeFailed(reason),
-            EntryOutcome::Transferred(basis) => RunOutcome::Transferred(basis),
-            EntryOutcome::LookupFailed(error) => {
-                let (code,receipt) = diagnostic_exit::startup_failure(&mut kernel,Some(error));
-                RunOutcome::StartupFailed(code,error,receipt,before)
-            },
-            EntryOutcome::ExecFailed(basename,program,error) => {
-                let (code,receipt) = diagnostic_exit::exec_failure(&mut kernel,&basename,&program,error);
-                RunOutcome::ExecFailed(code,error,receipt,before)
+        let result = match reply {
+            Ok(()) => RunOutcome::Transferred,
+            Err(error) => {
+                let (code,receipt) = diagnostic_exit::exec_failure(&mut kernel,&basename,&plan.vendor,error);
+                RunOutcome::ExecFailed(code,error,receipt)
             },
         };
-        (kernel,result)
+        (kernel,result,Ghost(seen))
     }
 
     spec fn saves(event:Event, address:usize) -> bool {
@@ -857,10 +880,22 @@ verus! {
         exists|i:int| 0 <= i < log.len() && saves(#[trigger] log[i],save)
     }
 
+    // The generic CRT admits repeated targets. The linked slot is unique.
+    spec fn repeated(log:Seq<Event>,save:usize) -> bool {
+        exists|i:int,j:int| 0 <= i < j < log.len() &&
+            saves(#[trigger] log[i],save) && saves(#[trigger] log[j],save)
+    }
+
     proof fn appended_capture(log:Seq<Event>, event:Event, save:usize)
         ensures did_capture(log.push(event),save) == (did_capture(log,save) || saves(event,save)),
+            repeated(log,save) || did_capture(log,save) && saves(event,save) ==> repeated(log.push(event),save),
     {
         let all = log.push(event);
+        if repeated(log,save) {
+            let (i,j) = choose|i:int,j:int| 0 <= i < j < log.len() &&
+                saves(#[trigger] log[i],save) && saves(#[trigger] log[j],save);
+            assert(all[i] == log[i] && all[j] == log[j]);
+        }
         if did_capture(all,save) {
             let i = choose|i:int| 0 <= i < all.len() && saves(#[trigger] all[i],save);
             if i < log.len() { assert(all[i] == log[i]); }
@@ -879,22 +914,29 @@ verus! {
         }
     }
 
-    struct Boot<'a,K:KernelExec + ReadLink> {
+    struct Boot<'a,K:PackagedProcess> {
+        loader:Loader<'a>,
+        arch:static_exit::Arch,
+        setup:Ghost<Option<Setup<K>>>,
         kernel:Option<K>,
         initial:Ghost<K>,
         functions:&'a [usize],
         save:usize,
-        caller:Option<CallerState>,
+        caller:Option<(CallerState,Ghost<native_invocation::CaptureRecord>)>,
         arguments:Option<(u32,usize,usize)>,
         environ:Option<usize>,
         events:Ghost<Seq<Event>>,
     }
 
-    impl<'a,K:KernelExec + ReadLink> Boot<'a,K> {
+    impl<'a,K:PackagedProcess> Boot<'a,K> {
         fn note(&mut self, Ghost(event):Ghost<Event>)
             requires old(self).environ == installed_environ(old(self).events@.push(event)),
                 old(self).caller is Some <==> (did_capture(old(self).events@,old(self).save) || saves(event,old(self).save)),
             ensures final(self).events@ == old(self).events@.push(event),
+                repeated(old(self).events@,old(self).save) ||
+                    did_capture(old(self).events@,old(self).save) && saves(event,old(self).save) ==>
+                    repeated(final(self).events@,final(self).save),
+                final(self).setup == old(self).setup, final(self).loader == old(self).loader, final(self).arch == old(self).arch,
                 final(self).caller is Some <==> did_capture(final(self).events@,final(self).save),
                 final(self).caller == old(self).caller, final(self).save == old(self).save,
                 final(self).kernel == old(self).kernel, final(self).initial == old(self).initial,
@@ -906,20 +948,37 @@ verus! {
         }
     }
 
-    impl<'a,K:KernelExec + ReadLink> crt::Runtime for Boot<'a,K> {
-        type Frame = (K,usize);
-        closed spec fn frame(&self) -> Self::Frame { (self.initial@,self.save) }
+    impl<'a,K:PackagedProcess> crt::Runtime for Boot<'a,K> {
+        type Frame = (K,usize,Loader<'a>,static_exit::Arch);
+        closed spec fn frame(&self) -> Self::Frame { (self.initial@,self.save,self.loader,self.arch) }
+        closed spec fn accepts(&self, envp:usize, aux:Aux) -> bool {
+            envp == original_environment::<K>(self.initial@.frame()).0 &&
+            self.loader.valid(&K::entry_memory(self.initial@.frame()),envp,aux,self.initial@.auxiliary())
+        }
+        closed spec fn trapped(&self) -> bool {
+            &&& self.arch == static_exit::Arch::X86_64
+            &&& self.setup@ matches Some(s) && s.tid_reply is None && self.kernel == Some(s.kernel) &&
+                s.from(self.initial@,self.loader,original_environment::<K>(self.initial@.frame()).0,false)
+        }
         closed spec fn log(&self) -> Seq<Event> { self.events@ }
         closed spec fn image(&self) -> Seq<usize> { self.functions@ }
         closed spec fn ready(&self) -> bool {
             let initial = self.initial@;
+            &&& if self.events@.len() == 0 { self.kernel == Some(initial) } else {
+                self.setup@ matches Some(s) && s.tid_reply is Some &&
+                    (self.caller is None ==> self.kernel == Some(s.kernel)) &&
+                    s.from(initial,self.loader,original_environment::<K>(initial.frame()).0,self.arch is Aarch64)
+            }
             &&& self.environ == installed_environ(self.events@)
             &&& self.kernel matches Some(kernel) && kernel.image() == initial.image()
                 && kernel.frame() == initial.frame() && kernel.installed() == initial.installed()
                 && kernel.faithful_capture() == initial.faithful_capture() && !(kernel.errno_state() is Pending)
             &&& self.caller is Some <==> did_capture(self.events@,self.save)
-            &&& initial.faithful_capture() ==> (self.caller matches Some(state) ==>
-                native_invocation::inherited(state,initial.image()))
+            &&& self.caller matches Some((state,record)) ==> {
+                &&& initial.faithful_capture() ==> native_invocation::inherited(state,initial.image())
+                &&& !repeated(self.events@,self.save) ==> native_invocation::recorded(
+                    &self.setup@->Some_0.kernel,&self.kernel->Some_0,record@,state)
+            }
             &&& self.arguments == if self.events@.len() == 0 { None } else {
                 match self.events@.last() {
                     Event::RustMain(count,argv,envp) => Some((count,argv,envp)),
@@ -928,10 +987,18 @@ verus! {
             }
         }
 
-        fn libc_init(&mut self, envp:usize, argv:usize) {
-            self.environ = Some(rust_startup::environment::install(envp));
+        fn libc_init(&mut self, envp:usize, argv:usize, aux:Aux) -> bool {
+            let setup = libc_setup::setup::<K,K::EntryMemory>(self.kernel.take().unwrap(),self.loader,envp,
+                matches!(self.arch,static_exit::Arch::Aarch64),
+                Ghost(K::entry_memory(self.initial@.frame())),Ghost(aux));
+            proof { self.initial@.thread_view(); setup.kernel.thread_view(); }
+            let ok = setup.tid_reply.is_some();
+            self.setup = Ghost(Some(setup));
+            self.environ = Some(setup.environ);
+            self.kernel = Some(setup.kernel);
             self.arguments = None;
             self.note(Ghost(Event::LibcInit(envp,argv)));
+            ok
         }
 
         fn secure_stdio(&mut self) {
@@ -948,9 +1015,9 @@ verus! {
             let slot = (address - first) / WORD;
             let target = self.functions[slot];
             if target == self.save {
-                let (kernel,state,_) = native_invocation::startup(self.kernel.take().unwrap());
+                let (kernel,state,record) = native_invocation::startup(self.kernel.take().unwrap());
                 self.kernel = Some(kernel);
-                self.caller = Some(state);
+                self.caller = Some((state,record));
             }
             self.arguments = None;
             self.note(Ghost(Event::Constructor(address,target)));
@@ -962,19 +1029,23 @@ verus! {
         }
     }
 
-    trait PackagedProcess: KernelExec + ReadLink + diag::Linux + Formatter + static_exit::Linux {
+    trait PackagedProcess: KernelExec + ReadLink + diag::Linux + Formatter + static_exit::Linux
+        + ThreadSetup<Projection=(StartupFrame<Self::Auxiliary>,Image,bool)> {
+        proof fn thread_view(&self)
+            ensures self.observed() == ((self.frame(),self.installed(),self.faithful_capture()),
+                self.image(),!(self.errno_state() is Pending));
         proof fn exit_identity(&self)
             ensures self.pid() == self.frame().0.0;
     }
 
     type Termination = Result<static_exit::Terminated,(static_exit::Phase,static_exit::Stop)>;
 
-    spec fn finish_after<K:PackagedProcess>(arch:static_exit::Arch, app:(K,RunOutcome<K>), final_state:K,
+    spec fn finish_after<K:PackagedProcess>(arch:static_exit::Arch, app:(K,RunOutcome), final_state:K,
         terminal:Option<Termination>, pid:i32) -> bool
     {
         let code = match app.1 {
-            RunOutcome::StartupFailed(code,_,_,_) => Some(code),
-            RunOutcome::ExecFailed(code,_,_,_) => Some(code as u8),
+            RunOutcome::StartupFailed(code,_,_) => Some(code),
+            RunOutcome::ExecFailed(code,_,_) => Some(code as u8),
             _ => None,
         };
         match code {
@@ -988,9 +1059,11 @@ verus! {
         K::entry_memory(kernel.frame()).slots()[sp]
     }
 
-    spec fn stack_entry<K:PackagedProcess>(kernel:K, sp:usize, aux:Aux, name:int, parent:int) -> bool
+    spec fn stack_entry<K:PackagedProcess>(kernel:K, sp:usize, loader:Loader, aux:Aux, name:int, parent:int) -> bool
     {
         let count = stack_count(kernel,sp);
+        &&& kernel.task_tid() == kernel.frame().0.0
+        &&& loader.valid(&K::entry_memory(kernel.frame()),original_environment::<K>(kernel.frame()).0,aux,kernel.auxiliary())
         &&& crt::ordinary_entry(aux) && K::stack_pointer(kernel.frame()) == sp
         &&& count <= i32::MAX && sp + (count as int + 2) * WORD <= usize::MAX
         &&& K::entry_memory(kernel.frame()).slots().contains_key(sp)
@@ -1006,59 +1079,86 @@ verus! {
         match arch { static_exit::Arch::Aarch64 => Abi::Arm, static_exit::Arch::X86_64 => Abi::X86 }
     }
 
+    // Keep the platform proof parametric. Exactly one CRT and exit ABI
+    // matches the musl target of the compiled wrapper.
+    spec fn linked_arch() -> static_exit::Arch {
+        match native_task::HOST { Abi::Arm => static_exit::Arch::Aarch64, Abi::X86 => static_exit::Arch::X86_64 }
+    }
+
+    type Entry<K> = (Ghost<Setup<K>>,Option<(K,RunOutcome,Ghost<(K,Observations<K>)>,Option<Termination>)>);
+
+    spec fn loaded<K:PackagedProcess>(initial:K, arch:static_exit::Arch, sp:usize, loader:Loader,
+        name:int, entry:Entry<K>) -> bool {
+        let setup = entry.0@;
+        &&& setup.from(initial,loader,original_environment::<K>(initial.frame()).0,arch is Aarch64)
+        &&& match entry.1 {
+            None => arch is X86_64 && setup.tid_reply is None,
+            Some(outcome) => setup.tid_reply is Some &&
+                native_invocation::recorded(&setup.kernel,&outcome.2@.1.capture.0,
+                    outcome.2@.1.capture.1,outcome.2@.1.caller) &&
+                packaged_result(initial,outcome.2@.0,outcome.1,outcome.2@.1,stack_count(initial,sp),(sp + WORD) as usize,name) &&
+                finish_after(arch,(outcome.2@.0,outcome.1),outcome.0,outcome.3,initial.frame().0.0),
+        }
+    }
+
     fn run_loaded<K:PackagedProcess>(
         kernel:K, arch:static_exit::Arch, sp:usize,
-        aux:Aux, functions:&[usize], first:usize, end:usize, save:usize,
+        loader:Loader, aux:Aux, functions:&[usize], first:usize, end:usize, save:usize,
         Ghost(slot):Ghost<int>, Ghost(name):Ghost<int>, Ghost(parent):Ghost<int>,
-    ) -> (outcome:(K,RunOutcome<K>,Ghost<K>,Option<Termination>))
+    ) -> (outcome:Entry<K>)
         requires
-            stack_entry(kernel,sp,aux,name,parent), crt::table(first,end,functions@.len()),
+            stack_entry(kernel,sp,loader,aux,name,parent), crt::table(first,end,functions@.len()),
             K::architecture(kernel.frame()) == architecture(arch),
             0 <= slot < functions@.len(), functions@[slot] == save,
             forall|i:int| 0 <= i < functions@.len() && i != slot ==> #[trigger] functions@[i] != save,
-        ensures packaged_result(kernel,(outcome.2@,outcome.1),stack_count(kernel,sp),(sp + WORD) as usize,name),
-            finish_after(arch,(outcome.2@,outcome.1),outcome.0,outcome.3,kernel.frame().0.0),
+        ensures loaded(kernel,arch,sp,loader,name,outcome),
+            (kernel.fcntl_target() == native_task::linked(true)) <==> arch == linked_arch(),
     {
+        proof { kernel.runtime_view(); }
         let ghost initial = kernel;
         let count = kernel.memory().pointer_at(sp) as u32;
-        let mut boot = Boot { kernel:Some(kernel), initial:Ghost(initial), functions, save,
+        let mut boot = Boot { loader,arch,setup:Ghost(None), kernel:Some(kernel), initial:Ghost(initial), functions, save,
             caller:None, arguments:None, environ:None, events:Ghost(Seq::empty()) };
-        match arch {
+        let started = match arch {
             static_exit::Arch::Aarch64 => crt::static_start(&mut boot,sp,count,aux,first,end),
             static_exit::Arch::X86_64 => crt::pie_start(&mut boot,sp,count,aux,first,end),
-        }
+        };
+        let setup = Ghost(boot.setup@->Some_0);
+        if !started { return (setup,None); }
         proof {
             let envp = (sp + (count as int + 2) * WORD) as usize;
             crt::saved_invocation_order(boot.events@,functions@,first,aux,count,(sp + WORD) as usize,envp,save,slot);
             assert(saves(boot.events@[2 + slot],save));
             assert(did_capture(boot.events@,save));
+            assert(!repeated(boot.events@,save));
         }
         let (argc,address,main_envp) = boot.arguments.unwrap();
         let envp = boot.environ.unwrap();
         proof { assert(main_envp == envp); }
-        let (mut kernel,app) = run_packaged(boot.kernel.unwrap(),boot.caller.unwrap(),argc as usize,address,envp,
+        let (caller,record) = boot.caller.unwrap();
+        let (mut kernel,app,seen) = run_packaged(boot.kernel.unwrap(),caller,record,argc as usize,address,envp,
             Ghost(name),Ghost(parent));
         proof { kernel.exit_identity(); }
-        let snapshot = Ghost(kernel);
+        let snapshot = Ghost((kernel,seen@));
         let terminal = match &app {
-            RunOutcome::StartupFailed(code,_,_,_) => Some(static_exit::finish(&mut kernel,arch,*code)),
-            RunOutcome::ExecFailed(code,_,_,_) => Some(static_exit::finish(&mut kernel,arch,*code as u8)),
+            RunOutcome::StartupFailed(code,_,_) => Some(static_exit::finish(&mut kernel,arch,*code)),
+            RunOutcome::ExecFailed(code,_,_) => Some(static_exit::finish(&mut kernel,arch,*code as u8)),
             _ => None,
         };
-        (kernel,app,snapshot,terminal)
+        (setup,Some((kernel,app,snapshot,terminal)))
     }
 
     fn run_relocated<K:PackagedProcess>(
         kernel:K, sp:usize,
-        aux:Aux, pie:&crt::Pie, Ghost(slot):Ghost<int>, Ghost(name):Ghost<int>, Ghost(parent):Ghost<int>,
-    ) -> (outcome:(K,RunOutcome<K>,Ghost<K>,Option<Termination>))
-        requires stack_entry(kernel,sp,aux,name,parent), pie.linked(slot),
+        loader:Loader, aux:Aux, pie:&crt::Pie, Ghost(slot):Ghost<int>, Ghost(name):Ghost<int>, Ghost(parent):Ghost<int>,
+    ) -> (outcome:Entry<K>)
+        requires stack_entry(kernel,sp,loader,aux,name,parent), pie.linked(slot),
             K::architecture(kernel.frame()) == Abi::X86,
-        ensures packaged_result(kernel,(outcome.2@,outcome.1),stack_count(kernel,sp),(sp + WORD) as usize,name),
-            finish_after(static_exit::Arch::X86_64,(outcome.2@,outcome.1),outcome.0,outcome.3,kernel.frame().0.0),
+        ensures loaded(kernel,static_exit::Arch::X86_64,sp,loader,name,outcome),
+            (kernel.fcntl_target() == native_task::linked(true)) <==> static_exit::Arch::X86_64 == linked_arch(),
     {
         let (functions,first,end,save) = crt::relocated_initializers(pie,Ghost(slot));
-        run_loaded(kernel,static_exit::Arch::X86_64,sp,aux,&functions,first,end,save,
+        run_loaded(kernel,static_exit::Arch::X86_64,sp,loader,aux,&functions,first,end,save,
             Ghost(slot),Ghost(name),Ghost(parent))
     }
 

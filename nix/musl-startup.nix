@@ -59,17 +59,18 @@ runCommand "musl-1.2.6-static-startup" { } ''
   sed -n '136s/rel = (void \*)(base+dyn\[DT_RELA\]);/base + table/p' ldso/dlstart.c > "$out/rela_first.rs"
   sed -n '138s/.*for (; \(rel_size\); .*/\1 != 0/p' ldso/dlstart.c > "$out/rela_range.rs"
   sed -n '138s/.*rel+=3, rel_size-=3\*sizeof(size_t)) {.*/rel += WIDTH; rel_size -= WIDTH;/p' ldso/dlstart.c > "$out/rela_stride.rs"
-  # Substitute for TLS/stack-protector setup, the secure descriptor repair,
-  # and the compiler barrier preserving the same stage2 target.
+  # Do not enter stage2 after a nonreturning TLS setup. The projection
+  # retains the secure repair and the barrier's original stage2 target.
+  grep -Fq 'a_crash();' src/env/__init_tls.c
   sed -n '42,43p' "$startup" | sed \
     -e 's/if (aux\[AT_UID\]==aux\[AT_EUID\] \&\& aux\[AT_GID\]==aux\[AT_EGID\]/aux.uid == aux.euid \&\& aux.gid == aux.egid/' \
     -e 's/\&\& !aux\[AT_SECURE\]) return;/\&\& aux.secure == 0/' > "$out/ordinary.rs"
   block '75,86p' "$startup" libc_start
   sed -i -e 's/char \*\*envp = argv+argc+1/let envp = argv + argc as usize * WORD + WORD/' \
-    -e 's/__init_libc(envp, argv\[0\]);/io.libc_init(envp, argv); if !ordinary(aux) { io.secure_stdio(); } proof! { assert(io.log() =~= prefix(aux, argv, envp)); }/' \
+    -e 's/__init_libc(envp, argv\[0\]);/if !io.libc_init(envp, argv, aux) { return false; } if !ordinary(aux) { io.secure_stdio(); } proof! { assert(io.log() =~= prefix(aux, argv, envp)); }/' \
     -e '/lsm2_fn \*stage2 = libc_start_main_stage2;/d' \
     -e '/__asm__/d' \
-    -e 's/return stage2(main, argc, argv);/libc_start_main_stage2(io, argc, argv, first, end, aux)/' "$out/libc_start.rs"
+    -e 's/return stage2(main, argc, argv);/libc_start_main_stage2(io, argc, argv, first, end, aux); true/' "$out/libc_start.rs"
   block '91,95p' "$startup" stage2
   sed -i -e 's/char \*\*envp = argv+argc+1/let envp = argv + argc as usize * WORD + WORD/' \
     -e 's/__libc_start_init();/libc_start_init(io, first, end); proof_decl! { let ghost initialized = io.log(); }/' \
@@ -122,10 +123,16 @@ runCommand "musl-1.2.6-static-startup" { } ''
   sed -n '18s/int r = __set_thread_area(TP_ADJ(p));/io.thread_area(tp, above)/p' "$tls" > "$out/thread_area.rs"
   sed -n '19s/if (r < 0) return -1;/r < 0/p' "$tls" > "$out/thread_error.rs"
   sed -n '22s/td->tid = __syscall(SYS_set_tid_address, \&__thread_list_lock);/io.set_clear_tid(lock)/p' "$tls" > "$out/clear_tid.rs"
-  block '14,23p' src/thread/aarch64/__set_thread_area.c aarch64_aux_pair
+  area=src/thread/aarch64/__set_thread_area.c
+  # Index relative to the borrowed libc.auxv, through its terminating tag.
+  sed -n '13s/.*for (size_t \*v = libc.auxv; .*/0usize/p' "$area" > "$out/aarch64_aux_first.rs"
+  sed -n '13s/.*; \*v; .*/auxv[i] != 0/p' "$area" > "$out/aarch64_aux_more.rs"
+  sed -n '13s/.*; v\(+=.*\)) {.*/i\1/p' "$area" > "$out/aarch64_aux_stride.rs"
+  block '14,23p' "$area" aarch64_aux_pair
   sed -i -E -e 's/if \((.*)\) \{/if \1 {/' -e 's/v\[0\]/tag/g; s/v\[1\]/value/g;' \
     -e 's/~+/!/; s/BITRANGE/bitrange/g' -e 's@ /\*.*\*/@@' "$out/aarch64_aux_pair.rs"
   for fragment in aux_cap environ env_more env_step aux_at aux_more aux_step aux_store aux_page \
+    aarch64_aux_first aarch64_aux_more aarch64_aux_stride aarch64_aux_pair \
     tls_size_pad tls_offset_pad tls_size tls_needs_mapping tls_dtv_above tls_td_above tls_template_above tls_template_below tls_install thread_area thread_error clear_tid; do
     test -s "$out/$fragment.rs"
   done

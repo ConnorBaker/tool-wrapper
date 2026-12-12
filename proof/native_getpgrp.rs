@@ -3,6 +3,7 @@
 use crate::native_commit::{Abi, Call, Reply, unchanged_slots};
 use crate::native_fcntl::Target;
 use crate::native_stdio_guard;
+use crate::native_task::Current;
 use vstd::prelude::*;
 
 macro_rules! pinned {
@@ -53,7 +54,6 @@ pub(super) trait Kernel: native_stdio_guard::Linux {
         ensures -4095 <= raw <= i32::MAX,
             final(self).history() == old(self).history().push((call(old(self).target()),reply(raw))),
             unchanged_slots(old(self),final(self)),
-            final(self).target() == old(self).target(),
             final(self).checks_ub() == old(self).checks_ub(),
             final(self).pipe_history() == old(self).pipe_history();
 }
@@ -88,7 +88,6 @@ fn finish(target: Target, raw: i64) -> (number: i32)
 
 pub(super) fn getpgrp<K: Kernel>(io: &mut K) -> (number: i32)
     ensures observed(old(io),final(io),number),
-        final(io).target() == old(io).target(),
         final(io).checks_ub() == old(io).checks_ub(),
         final(io).pipe_history() == old(io).pipe_history(),
 {

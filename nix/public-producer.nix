@@ -35,7 +35,7 @@ runCommand "linux-public-producer" { } ''
   {
     echo '{'
     method '^pub[(]super[)] fn run<' '^}' "$producer" |
-      sed -e 's/let report = io.supervise(command, \&scratch, true);/let (report,release,after) = native_supervise(pipes, name, command, \&scratch, true, signals, process, arch, libc);/' \
+      sed -e 's/let report = io.supervise(command, \&scratch, true);/let (report,release,after) = native_supervise(pipes, name, command, \&scratch, true, signals, process, target);/' \
         -e 's/^    finish(effects, exit, report, scratch, callback)$/    finish_retired(after, original, release, name, target, signals, exit, report, scratch, callback)/'
     echo '}'
   } > "$out/native-run.rs"

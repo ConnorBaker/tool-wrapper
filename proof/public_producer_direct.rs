@@ -323,14 +323,14 @@ fn gate_native<'a,K,S,P,C,const MUSL:bool>(
     target:Target, returned:&mut Ghost<Run<K,Signals<S,MUSL>>>,
     scratch:Option<Lease>, callback:Callback<'a,C>, diagnose:bool,
 ) -> (r:GateResult<Callback<'a,C>,WaitError,()>)
-    where K:NativeIo+StderrActor<Child=S>, S:native_child::Kernel, P:ProcessId, C:DiscardEditor<Io=K>,
+    where K:NativeIo+StderrActor<Child=S>, S:native_child::Kernel, P:ProcessId<Task=K::Task>, C:DiscardEditor<Io=K>,
     requires old(fs).active(), old(returned)@ is None, scratch is None, !diagnose,
         old(fs).target == target, old(fs).events().len() == 1, old(fs).events()[0] is Lookup,
         old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
-        old(signals).signal_target() == target,
+        crate::native_task::matches_target::<K>(target,MUSL),
         captured_bindings(command.captures(),old(fs).actor.unwrap().table()),
     ensures final(returned)@ matches Some(run) && run.0 == old(fs).actor.unwrap() &&
-        launch_cut(command,callback.2,final(signals),run,&final(fs).actor.unwrap()),
+        launch_cut(command,callback.2,old(signals),final(signals),run,&final(fs).actor.unwrap()),
         final(returned)@ matches Some(run) ==> match r {
             Ok(selected) => selected == callback && run.1.result() == Ok(crate::child::Outcome::Exited(crate::child::WaitStatus(0))),
             Err((declined,_)) => declined == run.1 &&
@@ -361,13 +361,14 @@ spec fn clean_zero(report:Report) -> bool {
 }
 
 spec fn launch_cut<K,S,C,const MUSL:bool>(
-    command:NativeCommand, editor:C, signals:&Signals<S,MUSL>, run:Returned<K,Signals<S,MUSL>>, scope:&K,
+    command:NativeCommand, editor:C, caller:&Signals<S,MUSL>, signals:&Signals<S,MUSL>,
+    run:Returned<K,Signals<S,MUSL>>, scope:&K,
 ) -> bool
     where K:NativeIo+StderrActor<Child=S>, S:native_child::Kernel, C:DiscardEditor<Io=K>,
 {
     let (admitted,report,release,retired) = run;
-    &&& launch::reported(release.stage,delivery::watched_mask(),WaitError::ImplicitPipes,report)
-    &&& launch::signal_reported(release.stage,&release.restored,report)
+    &&& release.session(&admitted,&command,false,caller,report)
+    &&& !(release.stage is LeaseFailed)
     &&& *signals == release.restored
     &&& report.outcome matches launch::CommandResult::Exited(status) ==> crate::owned_wait_status(release.stage,status)
     &&& release.command.identity@ == command.identity@
@@ -415,11 +416,11 @@ fn produce_native<K,S,P,C,const MUSL:bool>(
     fs:&mut Native<K,C>,command:NativeCommand,signals:&mut Signals<S,MUSL>,process:&mut P,target:Target,
     preflight:&mut Ghost<Option<K>>,returned:&mut Ghost<Run<K,Signals<S,MUSL>>>,path:&Vec<u8>,editor:C,
 ) -> (r:Raw)
-    where K:NativeIo+StderrActor<Child=S>, S:native_child::Kernel, P:ProcessId,C:DiscardEditor<Io=K>,
+    where K:NativeIo+StderrActor<Child=S>, S:native_child::Kernel, P:ProcessId<Task=K::Task>,C:DiscardEditor<Io=K>,
     requires old(fs).active(), old(fs).events().len() == 0, old(fs).target == target,
         old(preflight)@ is None, old(returned)@ is None,
         old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
-        old(signals).signal_target() == target,
+        crate::native_task::matches_target::<K>(target,MUSL),
         captured_bindings(command.captures(),old(fs).actor.unwrap().table()),
     ensures final(fs).active(), final(preflight)@ matches Some(checked),
         final(fs).target == target, final(fs).first@ == 1,
@@ -427,7 +428,7 @@ fn produce_native<K,S,P,C,const MUSL:bool>(
             &&& final(fs).events().len() > 0
             &&& final(fs).events()[0] matches Event::Lookup(p,reply) && p == *path
                 && sampled(target,&old(fs).actor.unwrap(),&checked,path@,reply)
-            &&& retained_launch(command,editor,&checked,final(signals),final(returned)@,
+            &&& retained_launch(command,editor,&checked,old(signals),final(signals),final(returned)@,
                 &final(fs).scope().0,&final(fs).actor.unwrap())
         },
         direct::produced(final(fs).events(),*path,command,(),editor,run_report(command,final(returned)@),r),
@@ -441,7 +442,8 @@ spec fn run_report<K,S>(command:NativeCommand, run:Run<K,S>) -> Option<(NativeCo
 }
 
 spec fn retained_launch<K,S,C,const MUSL:bool>(
-    command:NativeCommand,editor:C,preflight:&K,signals:&Signals<S,MUSL>,run:Run<K,Signals<S,MUSL>>,
+    command:NativeCommand,editor:C,preflight:&K,caller:&Signals<S,MUSL>,signals:&Signals<S,MUSL>,
+    run:Run<K,Signals<S,MUSL>>,
     scope:&K,after:&K,
 ) -> bool
     where K:NativeIo+StderrActor<Child=S>,S:native_child::Kernel,C:DiscardEditor<Io=K>,
@@ -449,9 +451,9 @@ spec fn retained_launch<K,S,C,const MUSL:bool>(
     &&& retains(preflight,scope) && retains(scope,after)
     &&& match run {
         Some(observed) => observed.0 == *preflight &&
-            launch_cut(command,editor,signals,observed,scope) &&
+            launch_cut(command,editor,caller,signals,observed,scope) &&
             (!clean_zero(observed.1) ==> *scope == *after),
-        None => *scope == *after,
+        None => *scope == *after && *signals == *caller,
     }
 }
 
@@ -484,7 +486,8 @@ type Receipts<K,S,C> = (K,Retained<K,S,C>);
 type Retained<K,S,C> = Ghost<(Option<K>,Run<K,S>,K,K,Seq<Observation<C>>)>;
 
 closed spec fn observed<K,S,C,const MUSL:bool>(
-    initial:&K,command:NativeCommand,editor:C,path:Seq<u8>,signals:&Signals<S,MUSL>,target:Target,
+    initial:&K,command:NativeCommand,editor:C,path:Seq<u8>,caller:&Signals<S,MUSL>,signals:&Signals<S,MUSL>,
+    target:Target,
     result:Public,retained:Receipts<K,Signals<S,MUSL>,C>,
 ) -> bool
     where K:NativeIo+StderrActor<Child=S>,S:native_child::Kernel,C:DiscardEditor<Io=K>,
@@ -494,7 +497,8 @@ closed spec fn observed<K,S,C,const MUSL:bool>(
     &&& result matches Err(error) ==> error.path@ == path
     &&& events.len() > 0
     &&& events[0] matches Event::Lookup(resolved,seen) && resolved@ == path && (preflight matches Some(checked)
-        && sampled(target,initial,&checked,path,seen) && retained_launch(command,editor,&checked,signals,run,&scope,&after))
+        && sampled(target,initial,&checked,path,seen)
+        && retained_launch(command,editor,&checked,caller,signals,run,&scope,&after))
         && direct::produced(events,resolved,command,(),editor,run_report(command,run),inner(result))
     &&& retains(initial,&after)
     &&& recorded((scope,target,1nat),&cut,events)
@@ -504,10 +508,10 @@ closed spec fn observed<K,S,C,const MUSL:bool>(
 fn edit_after_native<K,S,P,C,const MUSL:bool>(
     actor:K,signals:&mut Signals<S,MUSL>,process:&mut P,target:Target,command:NativeCommand,path:Vec<u8>,editor:C,
 ) -> (r:(Public,Receipts<K,Signals<S,MUSL>,C>))
-    where K:NativeIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId,C:DiscardEditor<Io=K>,
+    where K:NativeIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId<Task=K::Task>,C:DiscardEditor<Io=K>,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
-        old(signals).signal_target() == target,captured_bindings(command.captures(),actor.table()),
-    ensures observed(&actor,command,editor,path@,final(signals),target,r.0,r.1),
+        crate::native_task::matches_target::<K>(target,MUSL),captured_bindings(command.captures(),actor.table()),
+    ensures observed(&actor,command,editor,path@,old(signals),final(signals),target,r.0,r.1),
 {
     let ghost initial = actor;
     let mut io = Native::new(actor,target);
@@ -541,10 +545,10 @@ fn edit_after_native<K,S,P,C,const MUSL:bool>(
 fn edit_output_native<K,S,P,C,const MUSL:bool>(
     actor:K,signals:&mut Signals<S,MUSL>,process:&mut P,target:Target,command:NativeCommand,output:Vec<u8>,edit:C,
 ) -> (r:(Public,Receipts<K,Signals<S,MUSL>,C>))
-    where K:NativeIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId,C:DiscardEditor<Io=K>,
+    where K:NativeIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId<Task=K::Task>,C:DiscardEditor<Io=K>,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
-        old(signals).signal_target() == target,captured_bindings(command.captures(),actor.table()),
-    ensures observed(&actor,command,edit,coordinate(command.cwd_bytes(),output@),final(signals),target,r.0,r.1),
+        crate::native_task::matches_target::<K>(target,MUSL),captured_bindings(command.captures(),actor.table()),
+    ensures observed(&actor,command,edit,coordinate(command.cwd_bytes(),output@),old(signals),final(signals),target,r.0,r.1),
 {
     include!(concat!(env!("PUBLIC_PRODUCER"),"/native-edit-output.rs"))
 }

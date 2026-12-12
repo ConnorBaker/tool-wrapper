@@ -60,7 +60,7 @@ pub fn descriptor_path(file: &File) -> String {
 /// # Errors
 /// Returns an error if the kernel cannot create the anonymous file.
 pub fn anonymous_file(name: &CStr) -> io::Result<File> {
-    staged::Storage::create(&LinuxDescriptors, name)
+    staged::Storage::create(&mut LinuxDescriptors, name)
 }
 
 /// Owns anonymous files named in arguments. Commands prepared by
@@ -112,7 +112,7 @@ impl InputFiles {
             &mut self.0,
             name,
             path.as_bytes(),
-            rewrite,
+            &mut Some(rewrite),
         )
     }
 
@@ -166,7 +166,7 @@ impl staged::Duplicate for LinuxDescriptors {
 }
 
 impl staged::Storage<&CStr> for LinuxDescriptors {
-    fn create(&self, name: &CStr) -> io::Result<File> {
+    fn create(&mut self, name: &CStr) -> io::Result<File> {
         Ok(File::from(rustix::fs::memfd_create(
             name,
             MemfdFlags::CLOEXEC,

@@ -4,6 +4,7 @@ use crate::child::{Termination, WaitStatus};
 use crate::completion::{self, ExitIo, ExitPhase};
 use crate::native_commit::{Abi, musl_return};
 use crate::native_delivery::{self as abi, Libc, Mask};
+use crate::native_task::Current;
 use crate::raw_sigaction::{self, Action, Restorer, default_ignores, immutable};
 use crate::wake::{self, Observation as NativeEvent, PendingSample};
 use crate::{native_stop, raw_signals};
@@ -82,9 +83,9 @@ pub(super) trait Kernel: StateView {
         ensures returning_cut(old(self),final(self),status);
 
     fn exit_libc(&self) -> (r: Libc) ensures r == self.libc();
-    fn getpid(&self) -> (r: i32) ensures r as i64 == self.pid();
-    fn gettid(&self) -> (r: i32) ensures r as i64 == self.tid();
-    fn thread_tid(&self) -> (r: i32) ensures r as i64 == self.tid();
+    fn getpid(&self) -> (r: i32) ensures r == self.caller();
+    fn gettid(&self) -> (r: i32) ensures r == self.caller_tid();
+    fn thread_tid(&self) -> (r: i32) ensures r == self.caller_tid();
 
     fn interrupted(&self, number: i32) -> (r: bool)
         requires self.libc() is Gnu, abi::admitted(self.libc(),number),
@@ -130,16 +131,11 @@ pub(super) trait Kernel: StateView {
             can_return(send(old(self).state(n),n,old(self).job_control(),raw == 0).1,final(self).resumed());
 }
 
-pub(super) open spec fn same_caller<K: StateView + ?Sized>(before: &K, after: &K) -> bool {
-    before.pid() == after.pid() && before.tid() == after.tid() && before.target() == after.target()
-}
-
 pub(super) open spec fn fixed<K: StateView + ?Sized>(before: &K, after: &K) -> bool {
-    same_caller(before,after) && before.job_control() == after.job_control()
+    before.job_control() == after.job_control()
 }
 
 pub(super) open spec fn returning_cut<K: StateView + ?Sized>(before: &K, live: &K, status: WaitStatus) -> bool {
-    &&& same_caller(before,live)
     &&& wake::prefix(before.chronology(),live.chronology())
     &&& before.chronology().len() < live.chronology().len()
     &&& live.chronology().last() == NativeEvent::ExitCut(status)
@@ -198,9 +194,9 @@ fn private_mask<K:Kernel>(io:&mut K, how:i32, input:Mask, save:bool, Ghost(n):Gh
 pub(super) open spec fn thread_request<K: StateView + ?Sized>(io: &K, n: i32) -> (i64,[i64;6]) {
     let arm = io.target().abi() is Arm;
     if io.libc() is Gnu {
-        (if arm { 131 } else { 234 }, [io.pid(),io.tid(),n as i64,0,0,0])
+        (if arm { 131 } else { 234 }, [io.caller() as i64,io.caller_tid() as i64,n as i64,0,0,0])
     } else {
-        (if arm { 130 } else { 200 }, [io.tid(),n as i64,0,0,0,0])
+        (if arm { 130 } else { 200 }, [io.caller_tid() as i64,n as i64,0,0,0,0])
     }
 }
 

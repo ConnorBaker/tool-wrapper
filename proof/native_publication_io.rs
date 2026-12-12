@@ -9,8 +9,8 @@ use crate::native_commit::{
     released, rename, rename_call, sync, sync_call, unchanged_slots, unit_word, x86,
 };
 use crate::native_direct_output::{
-    PathIo, close_call, direct_open, entry_at, entry_from_file, entry_of, entry_reply, entry_value,
-    fstat, not_found, regular_mode, retire_file, stat_at, stat_fd, statat,
+    PathIo, close_call, direct_open, entry_at, entry_from_file, entry_reply, entry_value, fstat,
+    not_found, regular_mode, retire_file, stat_at, stat_fd, statat,
 };
 use crate::native_directory::{Physical, Slots, has_slot};
 use crate::native_fcntl::{self, Target};
@@ -135,17 +135,11 @@ fn staged_lookup<I:PathIo>(io:&mut I,abi:Abi,path:&[u8]) -> (r:Lookup<Entry,i32>
     requires !path@.contains(0u8),
     ensures final(io).history() == old(io).history().push(
         (stat_at(abi,-100i32,path@,256),final(io).history().last().1)),
-        match r {
-            Lookup::Present(v) => final(io).history().last().1 matches Reply::Metadata(s) && entry_of(v,s),
-            Lookup::Missing(e) => e == 2 && final(io).history().last().1 == Reply::Error(e),
-            Lookup::Failed(e) => e != 2 && final(io).history().last().1 == Reply::Error(e),
-        },
+        final(io).history().last().1 is Metadata || final(io).history().last().1 is Error,
+        r == looked_up(entry(final(io).history().last().1)),
         unchanged_slots(old(io),final(io)),
 {
-    let seen = pinned!("publication-staged-entry.rs");
-    assert(exists|r:Result<Entry,i32>| #[trigger] looked_up(r) == seen
-        && entry_reply(r,io.history().last().1));
-    seen
+    pinned!("publication-staged-entry.rs")
 }
 
 }
@@ -1410,7 +1404,6 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Publication<P,File,C,Error> for Nat
         observe_call!(self, answer = os(sync(&mut self.io.kernel,self.target,file)), Lift::Sync)
     }
 
-    #[verifier::rlimit(50)]
     fn lookup(&mut self, path:&P) -> (r:Lookup<Entry,Error>) {
         let bytes = path.as_bytes();
         let valid = safe_string(bytes);

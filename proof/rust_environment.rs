@@ -3,11 +3,6 @@
 use crate::command_runtime::Command;
 use vstd::prelude::*;
 
-#[verus_spec(address => ensures address == env_address,)]
-pub(crate) fn install(env_address: usize) -> usize {
-    include!(concat!(env!("MUSL_STARTUP"), "/environ.rs"))
-}
-
 #[verus_spec(address =>
     requires command.inherits(),
     ensures address == inherited,

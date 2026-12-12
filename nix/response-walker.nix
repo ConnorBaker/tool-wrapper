@@ -4,6 +4,8 @@ runCommand "native-response-walker-branches" { } ''
   awk '/^    fn load\(/,/^    }/' "$local" > load
   awk '/^    fn stage\(/,/^    }/' "$local" > stage
   awk '/^impl From<FileError> for io::Error \{/,/^}/' "$local" > load_error
+  awk '/^impl std::error::Error for FileError \{/,/^}/' "$local" > file_cause
+  awk '/^fn missing\(/,/^}/' ${../src/response/option.rs} > missing
   awk '/^fn file_error\(/,/^}/' "$local" > context
   awk '/^fn walk<S: Syntax>/,/^}/' "$local" > walk
   awk '/^pub fn visit_until<S: Syntax>/,/^}/' "$local" > visit
@@ -44,6 +46,7 @@ runCommand "native-response-walker-branches" { } ''
   fc77d5b30a14022f0869fa82751a7d88fcd57af46a3fa77cfc6d1e95baf887a6  load
   0a744c288ad8d8d8be5c906565417a1f899eeb60b3fb3eadac335a7ec3a9c2f3  stage
   2f56fc6931124dc8ff79237588e8991f53f5abc61e9436ed9532bce9e1302474  load_error
+  5e4640c9ad024ff720728aff0253248105625374eb537266845c8b205d7b371f  missing
   1c95c900f1e013b2f77cf10d9647d42742dccb7f493dc230abda44adcd4d4b1d  context
   5fb1fc12643a4fc3af7fa04cda2d5621b6548db853d5ee966b84d10bfcf21005  walk
   59628c38df793bda3e7ecf5af13cbfc69c22592170de7e58009971de7157e41d  visit
@@ -190,6 +193,9 @@ runCommand "native-response-walker-branches" { } ''
   test "$(sed -n '17p' load)" = '            args: Cow::Owned(words),'
   test "$(sed -n '18p' load)" = '            source: Some(OsString::from_vec(path).into()),'
   test "$(sed -n '3p' load_error)" = '        Self::new(error.source.kind(), error)'
+  # Project the entire source body before coercing the concrete cause to dyn Error.
+  test "$(sed -n '2p' file_cause)" = "    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {"
+  sed '1d;$d;2c\{' file_cause > "$out/file_cause.rs"
   test "$(sed -n '2p' prepared)" = '        Self { args, inputs }'
   {
     echo '{'

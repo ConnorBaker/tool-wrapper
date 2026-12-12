@@ -1,6 +1,5 @@
 //! Refine the returning Linux signal setup and restoration calls.
 
-use crate::native_commit::Abi;
 use crate::native_delivery::Mask;
 use crate::native_fcntl::Target;
 use crate::native_wait::Error;
@@ -70,9 +69,12 @@ spec fn report(call: Call) -> Result<(), Error> {
 
 pub(super) open spec fn raw(call: Call) -> i32 { if call.result is Ok { 0 } else { -1i32 } }
 
-pub(super) closed spec fn default_child(action: Action) -> bool {
-    action.sa_sigaction == SIG_DFL && action.sa_flags == 0
-        && action.sa_restorer is Absent && action.sa_mask.members() =~= ISet::empty()
+pub(super) open spec fn child_default() -> Action {
+    Action { sa_sigaction:SIG_DFL, sa_flags:0, sa_restorer:Restorer::Absent, sa_mask:Mask { word:0 } }
+}
+
+pub(super) open spec fn applied(musl:bool, action:Action) -> KernelAction {
+    raw_sigaction::accepted(raw_sigaction::installed(crate::native_task::linked(musl),action))
 }
 
 pub(super) trait Linux {
@@ -84,7 +86,7 @@ pub(super) trait Linux {
 
     fn sigemptyset(&mut self, set: &mut Mask)
         requires old(self).available(),
-        ensures final(self).available(), final(set).members() =~= ISet::empty(),
+        ensures final(self).available(), final(set).word == 0, final(set).members() =~= ISet::empty(),
             final(self).calls() == old(self).calls(), final(self).unread_errno() == old(self).unread_errno(),
             final(self).child_observation() == old(self).child_observation(),
         no_unwind;
@@ -94,6 +96,7 @@ pub(super) trait Linux {
         ensures final(self).available(), final(self).calls() =~= old(self).calls().push(final(self).calls().last()),
             ({
                 let call = final(self).calls().last();
+                &&& final(self).child_observation().1 == old(self).child_observation().1
                 &&& call.request == Request::Mask(how, *set, (*old(out)) is Some)
                 &&& call.masks == (old(self).child_observation().0,final(self).child_observation().0)
                 &&& returned == raw(call)
@@ -118,17 +121,19 @@ pub(super) trait Linux {
         requires old(self).available(), signal == SIGCHLD,
         ensures final(self).available(), final(self).calls() =~= old(self).calls().push(final(self).calls().last()),
             action.sa_sigaction <= 1 ==> final(self).child_observation().0 == old(self).child_observation().0,
-            returned == 0 && default_child(*action) ==>
-                final(self).child_observation().1.handler == 0 && final(self).child_observation().1.flags & 3u64 == 0,
             ({
                 let call = final(self).calls().last();
+                &&& final(self).child_observation().1 == if returned == 0 {
+                    applied(Self::musl(),*action)
+                } else { old(self).child_observation().1 }
                 &&& call.request == Request::Child(signal, *action, (*old(out)) is Some)
                 &&& call.masks == (old(self).child_observation().0,final(self).child_observation().0)
                 &&& returned == raw(call)
                 &&& final(self).unread_errno() == (call.result is Err)
                 &&& match call.result {
                     Ok(Effect::Child { previous, .. }) =>
-                        *final(out) == previous && (previous is Some) == ((*old(out)) is Some),
+                        *final(out) == previous && raw_sigaction::projected(crate::native_task::linked(Self::musl()),
+                            0,old(self).child_observation().1,*old(out)) == Ok(previous),
                     Err(_) => true,
                     _ => false,
                 }
@@ -147,23 +152,22 @@ pub(super) trait Linux {
 // the observation consumed by the production signal methods.
 pub(super) struct Bound<K: raw_sigaction::Kernel, const MUSL: bool> {
     native: Option<K>,
-    abi: Abi,
     log: Ghost<Seq<Call>>,
     errno: Option<i32>,
 }
 
 impl<K: raw_sigaction::Kernel,const MUSL:bool> Bound<K,MUSL> {
-    pub(super) fn new(native:K,abi:Abi) -> (r:Self)
+    pub(super) fn new(native:K) -> (r:Self)
         ensures r.available(), r.calls().len() == 0,
     {
-        Bound { native:Some(native),abi,log:Ghost(Seq::empty()),errno:None }
+        Bound { native:Some(native),log:Ghost(Seq::empty()),errno:None }
     }
 
     fn target(&self) -> (t:Target)
-        ensures (t is Musl) == MUSL,
+        ensures t == crate::native_task::linked(MUSL),
         no_unwind
     {
-        if MUSL { Target::Musl(self.abi) } else { Target::Gnu(self.abi) }
+        if MUSL { Target::Musl(crate::native_task::HOST) } else { Target::Gnu(crate::native_task::HOST) }
     }
 }
 
@@ -209,26 +213,6 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
         let Some(native) = &mut self.native else { unreachable!() };
         let ghost before = native.blocked();
         let (result,pending) = raw_sigaction::change_action(native,target,signal,*action,*out);
-        proof {
-            if result is Ok && default_child(*action) {
-                let flags = native.disposition(signal).flags;
-                let raw = raw_sigaction::installed(target,*action).flags;
-                let input = action.sa_flags;
-                assert(input == 0);
-                assert(raw == input as u64 || raw == input as u64 | 0x04000000u64
-                    || raw == input as i32 as i64 as u64 | 0x04000000u64) by {
-                    match target {
-                        Target::Gnu(Abi::Arm) => assert(raw == input as u64),
-                        Target::Gnu(Abi::X86) => assert(raw == input as u64 | 0x04000000u64),
-                        Target::Musl(_) => assert(raw == input as i32 as i64 as u64 | 0x04000000u64),
-                    }
-                };
-                assert(flags & 3u64 == 0) by(bit_vector)
-                    requires input == 0, flags == raw & 0xdc000807u64,
-                        raw == input as u64 || raw == input as u64 | 0x04000000u64
-                            || raw == input as i32 as i64 as u64 | 0x04000000u64;
-            }
-        }
         let (value,error,detail) = match result {
             Ok(previous) => {
                 *out = previous;
@@ -313,7 +297,7 @@ spec fn replay(start: Stage, calls: Seq<Call>) -> Stage
         match (prior, step.request) {
             (Phase::Setup(watched), Request::Mask(SIG_BLOCK, input, true)) if watched == input =>
                 match returned_mask(step) { Ok(mask) => Phase::Blocked(mask), Err(e) => Phase::BlockFailed(e) },
-            (Phase::Blocked(mask), Request::Child(SIGCHLD, action, true)) if default_child(action) =>
+            (Phase::Blocked(mask), Request::Child(SIGCHLD, action, true)) if action == child_default() =>
                 match returned_action(step) { Ok(child) => Phase::Ready(mask, child), Err(e) => Phase::SetupFailed(mask, e) },
             (Phase::Ready(mask, child), Request::Child(SIGCHLD, input, false)) if child == input =>
                 Phase::ChildRestoreAttempted(mask, child, report(step)),
@@ -338,10 +322,6 @@ pub(super) struct LinuxSignalIo<K: Linux> { kernel: K, watched: Ghost<Mask> }
 
 impl<K:raw_sigaction::Kernel,const MUSL:bool> LinuxSignalIo<Bound<K,MUSL>> {
     pub(super) closed spec fn signal_actor(&self) -> Option<K> { self.kernel.native }
-
-    pub(super) closed spec fn signal_target(&self) -> Target {
-        if MUSL { Target::Musl(self.kernel.abi) } else { Target::Gnu(self.kernel.abi) }
-    }
 
     pub(super) closed spec fn signal_schedule(&self) -> Option<Schedule> {
         match self.signal_actor() {
@@ -394,6 +374,12 @@ impl<K: Linux> SignalIo for LinuxSignalIo<K> {
         if self.kernel.available() { replay(self.starting_phase(), self.kernel.calls()) } else { Phase::Supervising }
     }
     closed spec fn members(mask: Mask) -> ISet<i32> { effective(mask.members(),K::musl()) }
+    open spec fn restorable(entry:Mask) -> ISet<i32> { effective(saved_member_set(entry.members(),K::musl()),K::musl()) }
+    open spec fn saved_child(prior:KernelAction) -> Action {
+        raw_sigaction::observed_action(crate::native_task::linked(K::musl()),prior,Restorer::Absent)
+    }
+    open spec fn installed_child(action:Action) -> KernelAction { applied(K::musl(),action) }
+    open spec fn default_disposition() -> KernelAction { applied(K::musl(),child_default()) }
     closed spec fn child_observation(&self) -> (Mask, KernelAction) { self.kernel.child_observation() }
     closed spec fn mask_effect(event: Call) -> Option<MaskChange> {
         event.mask_change()
@@ -410,6 +396,10 @@ impl<K: Linux> SignalIo for LinuxSignalIo<K> {
     fn default_child(&mut self) -> Result<Action, io::Error> {
         let ghost prior = self.kernel.calls();
         let r = install(&mut self.kernel);
+        proof {
+            assert(applied(false,child_default()).flags & 3u64 == 0) by(compute_only);
+            assert(applied(true,child_default()).flags & 3u64 == 0) by(compute_only);
+        }
         proof { assert(self.kernel.calls().drop_last() =~= prior); }
         r
     }
@@ -432,13 +422,16 @@ impl<K: Linux> SignalIo for LinuxSignalIo<K> {
 fn block<K: Linux>(kernel: &mut K, watched: &Mask) -> (r: Result<Mask, io::Error>)
     requires old(kernel).available(),
     ensures final(kernel).available(), !final(kernel).unread_errno(), final(kernel).calls().drop_last() =~= old(kernel).calls(),
+        final(kernel).child_observation().1 == old(kernel).child_observation().1,
         final(kernel).calls().len() == old(kernel).calls().len() + 1,
         r is Ok ==> final(kernel).child_observation().0.members() =~= old(kernel).child_observation().0.members()
             .union(effective(watched.members(),K::musl())),
         ({
             let call = final(kernel).calls().last();
             call.request == Request::Mask(SIG_BLOCK, *watched, true) && r == returned_mask(call)
-                && call.masks.1 == final(kernel).child_observation().0
+                && call.masks == (old(kernel).child_observation().0,final(kernel).child_observation().0)
+                && (r is Err ==> call.masks.1 == call.masks.0)
+                && (r matches Ok(mask) ==> mask.members() == saved_member_set(call.masks.0.members(),K::musl()))
                 && (r is Ok ==> call.mask_change() is Some)
         }),
 { include!(concat!(env!("NATIVE_SIGNALS"), "/block.rs")) }
@@ -446,13 +439,19 @@ fn block<K: Linux>(kernel: &mut K, watched: &Mask) -> (r: Result<Mask, io::Error
 fn install<K: Linux>(kernel: &mut K) -> (r: Result<Action, io::Error>)
     requires old(kernel).available(),
     ensures final(kernel).available(), !final(kernel).unread_errno(), final(kernel).calls().drop_last() =~= old(kernel).calls(),
+        match r {
+            Ok(saved) => saved == raw_sigaction::observed_action(crate::native_task::linked(K::musl()),
+                old(kernel).child_observation().1,Restorer::Absent)
+                && final(kernel).child_observation().1 == applied(K::musl(),child_default()),
+            Err(_) => final(kernel).child_observation().1 == old(kernel).child_observation().1,
+        },
         final(kernel).calls().len() == old(kernel).calls().len() + 1,
         final(kernel).child_observation().0 == old(kernel).child_observation().0,
-        r is Ok ==> final(kernel).child_observation().1.handler == 0 && final(kernel).child_observation().1.flags & 3u64 == 0,
         ({
             let call = final(kernel).calls().last();
-            call.request matches Request::Child(SIGCHLD, input, true) && default_child(input)
+            call.request matches Request::Child(SIGCHLD, input, true) && input == child_default()
                 && r == returned_action(call)
+                && call.masks == (old(kernel).child_observation().0,final(kernel).child_observation().0)
         }),
         ({
             let call = final(kernel).calls().last();
@@ -464,6 +463,9 @@ fn install<K: Linux>(kernel: &mut K) -> (r: Result<Action, io::Error>)
 fn restore_child<K: Linux>(kernel: &mut K, child: &Action) -> (r: Result<(), io::Error>)
     requires old(kernel).available(),
     ensures final(kernel).available(), !final(kernel).unread_errno(), final(kernel).calls().drop_last() =~= old(kernel).calls(),
+        final(kernel).child_observation().1 == if r is Ok {
+            applied(K::musl(),*child)
+        } else { old(kernel).child_observation().1 },
         final(kernel).calls().len() == old(kernel).calls().len() + 1,
         ({
             let call = final(kernel).calls().last();
@@ -476,6 +478,7 @@ fn restore_child<K: Linux>(kernel: &mut K, child: &Action) -> (r: Result<(), io:
 fn restore_mask<K: Linux>(kernel: &mut K, mask: &Mask) -> (r: Result<(), io::Error>)
     requires old(kernel).available(),
     ensures final(kernel).available(), !final(kernel).unread_errno(), final(kernel).calls().drop_last() =~= old(kernel).calls(),
+        final(kernel).child_observation().1 == old(kernel).child_observation().1,
         final(kernel).calls().len() == old(kernel).calls().len() + 1,
         ({
             let call = final(kernel).calls().last();
@@ -484,6 +487,7 @@ fn restore_mask<K: Linux>(kernel: &mut K, mask: &Mask) -> (r: Result<(), io::Err
             &&& call.result matches Ok(Effect::Mask { saved, .. }) ==> saved is None
             &&& call.mask_change() matches Some(change) ==> change.after == effective(mask.members(),K::musl())
             &&& (call.mask_change() is Some) == (r is Ok)
+            &&& r is Err ==> call.masks.1 == call.masks.0
         }),
 { include!(concat!(env!("NATIVE_SIGNALS"), "/restore_mask.rs")) }
 
@@ -502,10 +506,10 @@ pub(super) proof fn watches_child<K: raw_sigaction::Kernel,const MUSL:bool>()
 
 // The same instantiated driver is used at launch and during child/parent
 // restoration. A child starts at Ready with the pair copied through fork.
-fn round_trip_on_native<K:raw_sigaction::Kernel,const MUSL:bool>(kernel:K,abi:Abi,watched:&Mask)
+fn round_trip_on_native<K:raw_sigaction::Kernel,const MUSL:bool>(kernel:K,watched:&Mask)
     -> (Result<(),io::Error>,signals::SignalRestoration<io::Error>)
 {
-    round_trip(Bound::<K,MUSL>::new(kernel,abi),watched)
+    round_trip(Bound::<K,MUSL>::new(kernel),watched)
 }
 
 fn round_trip<K: Linux>(kernel: K, watched: &Mask) -> (r: (Result<(), io::Error>, signals::SignalRestoration<io::Error>))
@@ -517,5 +521,21 @@ fn round_trip<K: Linux>(kernel: K, watched: &Mask) -> (r: (Result<(), io::Error>
         Ok((mask, action)) => (Ok(()), signals::restore(&mut io, &mask, &action)),
     }
 }
+
+// A caller who installed the action through this libc gets its original
+// kernel disposition back, except when reinstalling the saved action fails.
+pub(crate) proof fn disposition_after_return<K: Linux>(
+    prior:&LinuxSignalIo<K>, after:&LinuxSignalIo<K>, input:Action, result:signals::SignalRestoration<Error>,
+)
+    requires signals::returned_child(prior,after,result),
+        prior.child_observation().1 == applied(K::musl(),input),
+    ensures after.child_observation().1 == match result {
+        signals::SignalRestoration::Attempted { disposition:Err(_), .. } => applied(K::musl(),child_default()),
+        _ => prior.child_observation().1,
+    },
+{
+    raw_sigaction::restore_round_trip(crate::native_task::linked(K::musl()),input,Restorer::Absent);
+}
+
 
 } // verus!

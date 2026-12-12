@@ -30,7 +30,7 @@ sed -n '560s/unsafe { slice::from_raw_parts(bytes.as_ptr(), bytes.len() - 1) }/r
 {
   echo '{'
   sed -n '116,126p' sys/env/unix.rs | sed \
-    -e 's/env_read_lock()/env.read_lock()/' \
+    -e 's/env_read_lock()/env.read_lock(verus_exec_expr!(Ghost(name@)))/' \
     -e 's/unsafe { libc::getenv(k.as_ptr()) } as \*const libc::c_char/libc_getenv(\&_guard,name)/' \
     -e 's/v.is_null()/v.is_none()/;s/Ok(None)/None/' \
     -e 's/let bytes = unsafe { CStr::from_ptr(v) }.to_bytes().to_vec();/let (row,start) = v.unwrap(); let bytes = copy(row,start);/' \

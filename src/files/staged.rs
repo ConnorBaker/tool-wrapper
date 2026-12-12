@@ -1,7 +1,7 @@
 //! Store and retain the open files named in arguments.
 
 #[cfg(verus_keep_ghost)]
-use crate::inheritance::{DescriptorTable, duplicated_table};
+use crate::inheritance::{Descriptor, DescriptorTable, duplicated_table};
 use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -89,7 +89,7 @@ proof_trait! {
     pub(crate) trait Duplicate {
         spec {
             spec fn duplicates(&self, file: Self::File, result: Result<Self::File,Self::Error>) -> bool;
-            spec fn duplicate_scope(&self, after: &Self) -> bool;
+            spec fn duplicate_scope(&self, after: &Self, file: &Self::File, result: Result<Self::File,Self::Error>) -> bool;
             spec fn table(&self) -> DescriptorTable;
             spec fn releases(&self) -> Seq<(u32,int)>;
         }
@@ -97,7 +97,7 @@ proof_trait! {
         type Error;
         fn above_stdio(&mut self, file: &Self::File) -> (r: Result<Self::File, Self::Error>) {
             ensures old(self).duplicates(*file,r), r matches Ok(copy) ==> duplicate_of(file,&copy),
-                final(self).releases() == old(self).releases(), old(self).duplicate_scope(final(self)),
+                final(self).releases() == old(self).releases(), old(self).duplicate_scope(final(self),file,r),
                 duplicated_table(old(self).table(),final(self).table(),file,r),
         }
     }
@@ -107,13 +107,14 @@ proof_trait! {
     trait Storage<N>: Duplicate {
         spec {
             // The actual outcomes of the creation and write operations used by the driver.
-            spec fn creates(&self, name:N, result:Result<Self::File,Self::Error>) -> bool;
+            spec fn creates(&self, after:&Self, name:N, result:Result<Self::File,Self::Error>) -> bool;
+            spec fn closes(&self, after:&Self, slot:u32, description:int) -> bool;
             spec fn writes(&self, prior:Self::File, bytes:Seq<u8>,
                 result:Result<Self::File,Self::Error>) -> bool;
         }
-        fn create(&self, name: N) -> (r: Result<Self::File, Self::Error>) {
-            ensures self.creates(name,r), r matches Ok(file) ==> file.bytes().len() == 0 && file.offset() == 0
-                && file.close_on_exec(),
+        fn create(&mut self, name: N) -> (r: Result<Self::File, Self::Error>) {
+            ensures old(self).creates(final(self),name,r), final(self).releases() == old(self).releases(),
+                created_table(old(self).table(),final(self).table(),r),
         }
         fn write_at_zero(&self, file: &mut Self::File, contents: &[u8]) -> (r: Result<(), Self::Error>) {
             requires old(file).bytes().len() == 0,
@@ -121,35 +122,74 @@ proof_trait! {
                 same_descriptor(old(file), final(file)), r is Ok ==> final(file).bytes() == contents@,
         }
         fn release(&mut self, file: Self::File) -> (r: ()) {
-            ensures final(self).releases() == old(self).releases().push((file.slot(), file.description())),
+            requires file.slot() <= i32::MAX, old(self).table().contains_key(file.slot()),
+                old(self).table()[file.slot()].description == file.description(),
+            ensures old(self).closes(final(self),file.slot(),file.description()),
+                final(self).table() == old(self).table().remove(file.slot()),
+                final(self).releases() == old(self).releases().push((file.slot(),file.description())),
         }
     }
 }
 
 verus! {
-    pub(super) open spec fn released<F: OpenFile>(file: F) -> Seq<(u32,int)> {
-        seq![(file.slot(), file.description())]
+    pub(super) open spec fn created<N,D:Storage<N> + ?Sized>(
+        before:&D, after:&D, name:N, result:Result<D::File,D::Error>,
+    ) -> bool {
+        &&& before.creates(after,name,result) && after.releases() == before.releases()
+        &&& created_table(before.table(),after.table(),result)
+    }
+
+    pub(super) open spec fn created_table<F:OpenFile,E>(
+        prior:DescriptorTable, after:DescriptorTable, result:Result<F,E>,
+    ) -> bool {
+        match result {
+            Err(_) => after == prior,
+            Ok(file) => {
+                &&& file.bytes().len() == 0 && file.offset() == 0 && file.close_on_exec()
+                &&& file.slot() <= i32::MAX && !prior.contains_key(file.slot())
+                &&& after == prior.insert(file.slot(),Descriptor { description:file.description(),close_on_exec:true })
+                &&& forall|s:u32| prior.contains_key(s) ==> (#[trigger] prior[s]).description != file.description()
+            },
+        }
+    }
+
+    pub(crate) open spec fn copied<D:Duplicate + ?Sized>(
+        before:&D, after:&D, file:&D::File, result:Result<D::File,D::Error>,
+    ) -> bool {
+        &&& before.duplicates(*file,result) && before.duplicate_scope(after,file,result)
+        &&& after.releases() == before.releases()
+        &&& duplicated_table(before.table(),after.table(),file,result)
+        &&& result matches Ok(copy) ==> duplicate_of(file,&copy)
+    }
+
+    pub(super) open spec fn copy_then_release<N,D:Storage<N>>(
+        storage:&D, end:&D, file:D::File, result:Result<D::File,D::Error>,
+    ) -> bool {
+        &&& exists|copy:D| #[trigger] copied(storage,&copy,&file,result)
+            && copy.closes(end,file.slot(),file.description()) && end.table() == copy.table().remove(file.slot())
+        &&& end.releases() == storage.releases().push((file.slot(),file.description()))
     }
 
     pub(super) open spec fn store_error<N,D:Storage<N>>(
-        storage:&D, name:N, bytes:Seq<u8>, error:D::Error, releases:Seq<(u32,int)>,
+        storage:&D, end:&D, name:N, bytes:Seq<u8>, error:D::Error,
     ) -> bool {
-        (storage.creates(name,Err(error)) && releases.len() == 0) || exists|empty:D::File|
-            #[trigger] storage.creates(name,Ok(empty)) && releases == released(empty) && (
-                storage.writes(empty,bytes,Err(error)) || exists|filled:D::File|
-                    #[trigger] storage.writes(empty,bytes,Ok(filled)) && filled.slot() < 3 &&
-                        storage.duplicates(filled,Err(error)) && released(filled) == released(empty))
+        &&& end.table() == storage.table()
+        &&& created(storage,end,name,Err(error)) || exists|made:D,empty:D::File|
+            #[trigger] created(storage,&made,name,Ok(empty)) && (
+                (made.writes(empty,bytes,Err(error)) && made.closes(end,empty.slot(),empty.description())
+                    && end.releases() == storage.releases().push((empty.slot(),empty.description())))
+                || exists|filled:D::File| #[trigger] made.writes(empty,bytes,Ok(filled))
+                    && filled.slot() < 3 && copy_then_release::<N,D>(&made,end,filled,Err(error)))
     }
 
     pub(super) open spec fn store_success<N,D:Storage<N>>(
-        storage:&D, name:N, bytes:Seq<u8>, retained:D::File, releases:Seq<(u32,int)>,
+        storage:&D, end:&D, name:N, bytes:Seq<u8>, retained:D::File,
     ) -> bool {
-        exists|empty:D::File, filled:D::File|
-            #[trigger] storage.creates(name,Ok(empty)) &&
-            #[trigger] storage.writes(empty,bytes,Ok(filled)) &&
-            if filled.slot() < 3 {
-                storage.duplicates(filled,Ok(retained)) && releases == released(filled)
-            } else { retained == filled && releases.len() == 0 }
+        exists|made:D, empty:D::File, filled:D::File|
+            #[trigger] created(storage,&made,name,Ok(empty)) &&
+            #[trigger] made.writes(empty,bytes,Ok(filled)) &&
+            if filled.slot() < 3 { copy_then_release::<N,D>(&made,end,filled,Ok(retained)) }
+            else { retained == filled && *end == made }
     }
 
     pub(super) open spec fn stored<F: OpenFile,E>(
@@ -170,10 +210,8 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures stored(old(files)@, final(files)@, contents@, r),
         old(storage).releases().is_prefix_of(final(storage).releases()),
-        r matches Err(e) ==> store_error(old(storage),name,contents@,e,
-            final(storage).releases().skip(old(storage).releases().len() as int)),
-        r is Ok ==> store_success(old(storage),name,contents@,*final(files)@.last(),
-            final(storage).releases().skip(old(storage).releases().len() as int)),
+        r matches Err(e) ==> store_error(old(storage),final(storage),name,contents@,e),
+        r is Ok ==> store_success(old(storage),final(storage),name,contents@,*final(files)@.last()),
 ))]
 pub(super) fn store<N, D: Storage<N>>(
     storage: &mut D,
@@ -181,16 +219,12 @@ pub(super) fn store<N, D: Storage<N>>(
     name: N,
     contents: &[u8],
 ) -> Result<Vec<u8>, D::Error> {
-    proof_decl! { let ghost prior = *storage; }
     let mut file = storage.create(name)?;
-    proof_decl! { let ghost empty = file; }
+    proof_decl! { let ghost made = *storage; }
+    proof! { assert(created(old(storage),storage,name,Ok(file))); }
     if let Err(error) = storage.write_at_zero(&mut file, contents) {
-        proof_decl! { let ghost discarded = file; }
         storage.release(file);
-        proof! {
-            let before = prior.releases();
-            assert(storage.releases().skip(before.len() as int) =~= released(discarded));
-        }
+        proof! { assert(storage.table() =~= old(storage).table()); }
         return Err(error);
     }
     proof_decl! { let ghost filled = file; }
@@ -198,10 +232,11 @@ pub(super) fn store<N, D: Storage<N>>(
         match storage.above_stdio(&file) {
             Ok(retained) => (retained, Some(file)),
             Err(error) => {
+                proof! { assert(copied(&made,storage,&filled,Err(error))); }
                 storage.release(file);
                 proof! {
-                    let before = prior.releases();
-                    assert(storage.releases().skip(before.len() as int) =~= released(filled));
+                    assert(storage.table() =~= old(storage).table());
+                    assert(copy_then_release::<N,D>(&made,storage,filled,Err(error)));
                 }
                 return Err(error);
             }
@@ -211,11 +246,9 @@ pub(super) fn store<N, D: Storage<N>>(
     };
     let path = register(files, Arc::new(retained));
     if let Some(file) = replaced {
+        proof! { assert(copied(&made,storage,&filled,Ok(*files@.last()))); }
         storage.release(file);
-        proof! {
-            let before = prior.releases();
-            assert(storage.releases().skip(before.len() as int) =~= released(filled));
-        }
+        proof! { assert(copy_then_release::<N,D>(&made,storage,filled,Ok(*files@.last()))); }
     }
     Ok(path)
 }
@@ -224,15 +257,15 @@ pub(super) fn store<N, D: Storage<N>>(
     requires encode.requires((words,)),
         forall|i: int| 0 <= i < words.len() ==> accepts.requires((&(#[trigger] words@[i]),)),
     ensures match r {
-        Ok(None) => final(files).0@ == old(files).0@ && final(storage).releases() == old(storage).releases() &&
+        Ok(None) => final(files).0@ == old(files).0@ && *final(storage) == *old(storage) &&
             exists|i: int| 0 <= i < words.len() && accepts.ensures((&(#[trigger] words@[i]),), false),
         Err(e) => final(files).0@ == old(files).0@ && exists|bytes:Vec<u8>|
-            #[trigger] encode.ensures((words,), bytes) && store_error(old(storage),name,bytes@,e,
-                final(storage).releases().skip(old(storage).releases().len() as int)),
+            #[trigger] encode.ensures((words,), bytes) && store_error(old(storage),final(storage),name,bytes@,e),
         Ok(Some(path)) => {
             &&& forall|i: int| 0 <= i < words.len() ==> accepts.ensures((&(#[trigger] words@[i]),), true)
             &&& exists|bytes: Vec<u8>| #[trigger] encode.ensures((words,), bytes) &&
                 stored(old(files).0@, final(files).0@, bytes@, Result::<_, D::Error>::Ok(path))
+                && store_success(old(storage),final(storage),name,bytes@,*final(files).0@.last())
         },
     },
 ))]

@@ -5,7 +5,7 @@ type Argument = Vec<u8>;
 #[cfg(not(verus_keep_ghost))]
 use std::ffi::OsStr;
 #[cfg(not(verus_keep_ghost))]
-use std::io;
+use std::io::Error;
 #[cfg(not(verus_keep_ghost))]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(verus_keep_ghost)]
@@ -62,47 +62,30 @@ pub struct OptionArg<'a> {
     pub words: &'a [Argument],
 }
 
-/// Group an option with a required operand in `--flag=value` or `--flag value` form.
-///
-/// The caller classifies the bytes before the first `=`. With an inline
-/// operand the callback receives no lookahead, including when the operand is
-/// empty. Otherwise it receives the next word if present. A separate empty
-/// word is a valid operand. `Plain` keeps the whole first word as its value
-/// and consumes one word. File options use the same operand forms and pass
-/// their paths and separator to the response-file walker.
-///
-/// # Errors
-/// Returns the classifier's error or an error for a missing required operand.
-///
-/// # Panics
-/// Panics if `words` is empty, which violates the [`super::Syntax::next`] contract.
+// Verus checks the public body for any error type and missing-value constructor.
+// The native instantiation uses io::Error and this diagnostic.
 #[cfg(not(verus_keep_ghost))]
-pub fn option_group(
-    words: &[Argument],
-    classify: impl FnOnce(&[u8], Option<&[u8]>) -> io::Result<OptionKind>,
-) -> io::Result<Group<'_, OptionArg<'_>>> {
-    group(words, classify, |name| {
-        io::Error::other(format!(
-            "{} is missing its value",
-            OsStr::from_bytes(name).to_string_lossy()
-        ))
-    })
+fn missing(name: &[u8]) -> Error {
+    Error::other(format!(
+        "{} is missing its value",
+        OsStr::from_bytes(name).to_string_lossy()
+    ))
 }
 
 verus! {
-    spec fn name_of(words: &[Argument]) -> Seq<u8> {
+    pub closed spec fn name_of(words: &[Argument]) -> Seq<u8> {
         let word = words@[0]@;
         word.take(crate::bytes::position(word,b'='))
     }
 
-    spec fn lookahead(words: &[Argument]) -> Option<Seq<u8>> {
+    pub closed spec fn lookahead(words: &[Argument]) -> Option<Seq<u8>> {
         if crate::bytes::position(words@[0]@,b'=') == words@[0]@.len() && words.len() > 1 {
             Some(words@[1]@)
         } else { None }
     }
 
     #[verifier::prophetic]
-    spec fn classified<'a,E,M: FnOnce(&'a [u8])->E>(words: &'a [Argument],
+    pub closed spec fn classified<'a,E,M: FnOnce(&'a [u8])->E>(words: &'a [Argument],
         callback: Result<OptionKind,E>, name:&'a [u8], missing:M, result: Result<Group<'a,OptionArg<'a>>,E>) -> bool {
         let word = words@[0]@;
         let at = crate::bytes::position(word,b'=');
@@ -132,26 +115,35 @@ verus! {
     }
 }
 
+/// Group an option with a required operand in `--flag=value` or `--flag value` form.
+///
+/// The classifier receives the bytes before the first `=` exactly once. With an inline
+/// operand the callback receives no lookahead, including when the operand is
+/// empty. Otherwise it receives the next word if present. A separate empty
+/// word is a valid operand. `Plain` keeps the whole first word as its value
+/// and consumes one word. File options use the same operand forms and pass
+/// their paths and separator to the response-file walker.
+///
+/// # Errors
+/// Returns the classifier's error or an error for a missing required operand.
+///
+/// # Panics
+/// Panics if `words` is empty, which violates the [`super::Syntax::next`] contract.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires words.len() > 0,
         forall|name: &'a [u8]| name@ == name_of(words) ==> #[trigger] missing.requires((name,)),
         forall|name: &'a [u8], next: Option<&'a [u8]>|
             name@ == name_of(words) && (match next {Some(s)=>Some(s@),None=>None}) == lookahead(words) ==>
                 #[trigger] classify.requires((name,next)),
-    ensures exists|name: &'a [u8], next: Option<&'a [u8]>, response: Result<OptionKind,E>|
+    ensures exists|name: &'a [u8], next: Option<&'a [u8]>, response: Result<OptionKind,Error>|
         name@ == name_of(words) && (match next {Some(s)=>Some(s@),None=>None}) == lookahead(words)
         && #[trigger] classify.ensures((name,next),response) && classified(words,response,name,missing,result),
 ))]
-fn group<
-    'a,
-    E,
-    F: FnOnce(&'a [u8], Option<&'a [u8]>) -> Result<OptionKind, E>,
-    M: FnOnce(&'a [u8]) -> E,
->(
+pub fn option_group<'a, #[cfg(verus_keep_ghost)] Error>(
     words: &'a [Argument],
-    classify: F,
-    missing: M,
-) -> Result<Group<'a, OptionArg<'a>>, E> {
+    classify: impl FnOnce(&[u8], Option<&[u8]>) -> Result<OptionKind, Error>,
+    #[cfg(verus_keep_ghost)] missing: impl FnOnce(&'a [u8]) -> Error,
+) -> Result<Group<'a, OptionArg<'a>>, Error> {
     let word = words[0].as_slice();
     let at = crate::bytes::first(word, b'=');
     let name = &word[..at];

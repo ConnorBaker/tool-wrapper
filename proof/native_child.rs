@@ -5,10 +5,11 @@ use crate::group::Group;
 use crate::native_delivery::{self as delivery, Mask, receive_signal};
 use crate::native_forward::{self as forward, kill_process};
 use crate::native_pipes;
+use crate::native_stdio_guard::LaunchError;
 use crate::native_stop::{self as stop, catchable_stop, run_stop};
 use crate::native_wait::{self as wait, Error};
 use crate::reap::{self, ChildCleanup, Completed};
-use crate::signals::UnrestoredStop;
+use crate::signals::{SignalState, UnrestoredStop};
 use crate::supervision::{
     self, Admission, Delivery, DirectChild, JobControl, Observations, Phase, SignalKind, Target,
 };
@@ -72,6 +73,7 @@ impl<K: Kernel> LinuxChild<K> {
         requires self.consistent(),
         ensures r.0.peers() == self.state().admission.peers, r.0.closed_input(),
             r.1.blocked().members() == self.calling_mask(),
+            r.1.disposition(17) == self.state().admission.sigchld,
             observed_stop(r.0.unrestored_stop) == self.state().unrestored_stop,
     {
         (self.child,self.native.unwrap())
@@ -115,12 +117,8 @@ pub(super) fn stop_error(stop: Option<UnrestoredStop<i32>>) -> (r: Option<Unrest
     }
 }
 
-spec fn errno(error: Error) -> Option<i32> {
-    match error { Error::Os(value) => Some(value), _ => None }
-}
-
 fn raw_os_error(error: Error) -> (r: Option<i32>)
-    ensures r == errno(error),
+    ensures r == error.os_errno(),
 {
     match error { Error::Os(value) => Some(value), _ => None }
 }
@@ -143,6 +141,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         Observations {
             admission: Admission {
                 handle: self.child.identity(), pid: self.child.pid(), group: self.group@, peers: self.child.peers(),
+                sigchld: self.native->Some_0.disposition(17),
             },
             phase: self.phase@, pending: self.pending@, job: self.job@, suspended: self.suspended@,
             unrestored_stop: self.stop_report(),
@@ -159,8 +158,8 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     }
     proof fn observed_terminal(&self) {}
     proof fn observed_job(&self) {}
-    closed spec fn lost(error: Error) -> bool { errno(error) == Some(ECHILD) }
-    closed spec fn gone(error: Error) -> bool { errno(error) == Some(ESRCH) }
+    closed spec fn lost(error: Error) -> bool { error.os_errno() == Some(ECHILD) }
+    closed spec fn gone(error: Error) -> bool { error.os_errno() == Some(ESRCH) }
 
     fn pid(&self) -> i32 { self.child.child_id() }
 
@@ -317,8 +316,8 @@ pub(super) fn admit<K: Kernel>(child: native_pipes::LinuxChild<Mask>, native: K,
     requires child.closed_input(), child.pid() > 0, (child.identity(),child.pid()) == native.owner(), wake::guarded(&native),
         child.watched.members() == delivery::watched(), child.unrestored_stop is None,
     ensures r.consistent(), supervision::ready(r.state()), r.handle() == child.process(),
-        r.state().admission == (Admission { handle: child.identity(), pid: child.pid(), group, peers: child.peers() }),
-        r.watched() == child.watched, r.schedule() == native.schedule(),
+        r.state().admission == (Admission { handle: child.identity(), pid: child.pid(), group, peers: child.peers(), sigchld: native.disposition(17) }),
+        r.watched() == child.watched, r.schedule() == native.schedule(), r.calling_mask() == native.blocked().members(),
         r.chronology() == native.chronology(),
 {
     LinuxChild {
@@ -337,7 +336,7 @@ pub(super) fn pipe_error_for<K: Kernel>() -> (r: Error)
 { pipe_error() }
 
 fn pipe_error() -> (r: Error)
-    ensures r == Error::ImplicitPipes, errno(r) is None,
+    ensures r == Error::ImplicitPipes, r.os_errno() is None,
 { adapter!("pipe-error") }
 
 pub(super) fn account<K: Kernel>(child: &mut LinuxChild<K>, shared: bool) -> (r: Completed<Error>)
@@ -370,7 +369,7 @@ pub(super) fn account_spawned<K: Kernel>(
         r.0.terminal_attempt() matches Some(attempt) ==>
             r.0.chronology().len() > 0 && r.0.chronology().last() == Observation::Wait(attempt),
         r.0.state().admission ==
-            (Admission { handle: child.identity(), pid: child.pid(), group, peers: child.peers() }),
+            (Admission { handle: child.identity(), pid: child.pid(), group, peers: child.peers(), sigchld: native.disposition(17) }),
         r.1 matches Ok(status) ==> status == native.schedule().terminal && child.pipes() == (false,false),
         r.1 matches Err((_,ChildCleanup::Reaped(status))) ==> status == native.schedule().terminal,
 {

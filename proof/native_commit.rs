@@ -38,6 +38,7 @@ pub(super) enum Call {
     SetFlags(u32,i32,u64),
     GetProcessGroup(u32,Option<i32>),
     Duplicate(u32,i32,u32,i32),
+    Memfd(u32,Seq<u8>,u32),
     StatAt(u32, i32, Seq<u8>, u32),
     Unlink(u32, i32, Seq<u8>, u32),
     UnlinkPath(u32, Seq<u8>),
@@ -143,7 +144,10 @@ pub(super) open spec fn allocated(before:Slots, after:Slots, call:Call, reply:Re
             let slot = after[fd as u32];
             &&& fd >= 0 && !has_slot(before,fd)
             &&& after == before.insert(fd as u32,slot)
-            &&& slot.descriptor.close_on_exec == (call->Open_3 & 0o2000000u32 != 0)
+            &&& slot.descriptor.close_on_exec == match call {
+                Call::Memfd(_,_,flags) => flags & 1u32 != 0,
+                _ => call->Open_3 & 0o2000000u32 != 0,
+            }
             &&& forall|s:u32| #[trigger] before.contains_key(s) ==>
                 before[s].descriptor.description != slot.descriptor.description
         },
@@ -189,7 +193,7 @@ pub(super) open spec fn carrying_close<I:Observations + ?Sized>(before:&I, after
     carries_slots(before,after) && released(current_slots(before),current_slots(after),fd,reply)
 }
 
-pub(super) open spec fn opening<I:Observations>(before:&I, after:&I, call:Call, reply:Reply) -> bool {
+pub(super) open spec fn opening<I:Observations + ?Sized>(before:&I, after:&I, call:Call, reply:Reply) -> bool {
     &&& carries_slots(before,after)
     &&& forall|i:int| before.history().len() <= i < after.history().len() ==>
         #[trigger] after.slots_at(i) == current_slots(before)

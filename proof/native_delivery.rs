@@ -3,6 +3,7 @@
 use crate::native_commit::{Abi, musl_return};
 use crate::native_fcntl::Target;
 use crate::native_pipes::gnu_return;
+use crate::native_task::Current;
 pub(super) use crate::signals::Mask;
 use crate::supervision::{Delivery, SignalKind, WatchedSignals};
 use crate::wake::{self, Notice, Observation as ChildObservation, Schedule, Scheduled, Timeline};
@@ -125,7 +126,7 @@ verus! {
                     request: call, raw, code: *final(info),
                 })),
                 sample(old(self).schedule(),final(self).schedule(),final(self).chronology().last()->Receive_0),
-                final(self).owner() == old(self).owner(), final(self).target() == old(self).target(),
+                final(self).owner() == old(self).owner(),
                 wake::same_configuration(old(self),final(self)),
                 old(self).target() is Musl && raw == -4 ==>
                     final(self).receive_interrupts() < old(self).receive_interrupts();
@@ -135,7 +136,7 @@ verus! {
             requires pending_errno(old(self).chronology()) is Some,
             ensures pending_errno(old(self).chronology()) == Some(error),
                 final(self).chronology() == old(self).chronology().push(ChildObservation::ReadErrno(error)),
-                final(self).schedule() == old(self).schedule(), final(self).target() == old(self).target(),
+                final(self).schedule() == old(self).schedule(),
                 final(self).owner() == old(self).owner(), wake::same_configuration(old(self),final(self));
     }
 
@@ -188,7 +189,7 @@ verus! {
                 request: request(old(io).target().abi(),*set), raw, code: *final(info),
             })),
             sample(old(io).schedule(),final(io).schedule(),final(io).chronology().last()->Receive_0),
-            final(io).owner() == old(io).owner(), final(io).target() == old(io).target(),
+            final(io).owner() == old(io).owner(),
             wake::same_configuration(old(io),final(io)),
             old(io).target() is Musl && raw == -(EINTR as i64) ==>
                 final(io).receive_interrupts() < old(io).receive_interrupts(),
@@ -200,7 +201,7 @@ verus! {
         -> (result: i32)
         requires old(io).target() is Gnu, timeout == 0, set.members() == watched(),
             *old(info) is None, wake::offered(old(io).schedule()),
-        ensures final(io).target() == old(io).target(), final(io).owner() == old(io).owner(),
+        ensures final(io).owner() == old(io).owner(),
             wake::same_configuration(old(io),final(io)),
             returned(old(io).chronology(),final(io).chronology(),request(old(io).target().abi(),*set),old(io).target()),
             sample(old(io).schedule(),final(io).schedule(),final(io).chronology().last()->Receive_0),
@@ -216,7 +217,7 @@ verus! {
         -> (result: i32)
         requires old(io).target() is Musl, timeout == 0, set.members() == watched(),
             *old(info) is None, wake::offered(old(io).schedule()),
-        ensures final(io).target() == old(io).target(), final(io).owner() == old(io).owner(),
+        ensures final(io).owner() == old(io).owner(),
             wake::same_configuration(old(io),final(io)),
             returned(old(io).chronology(),final(io).chronology(),request(old(io).target().abi(),*set),old(io).target()),
             sample(old(io).schedule(),final(io).schedule(),final(io).chronology().last()->Receive_0),
@@ -230,7 +231,7 @@ verus! {
         let ghost call = request(target.abi(),*set);
         loop
             invariant timeout == 0, *info is None, set.members() == watched(),
-                target is Musl, target == old(io).target(), io.target() == target, nr == opcode(target.abi()),
+                target is Musl, target == old(io).target(), nr == opcode(target.abi()),
                 boot == old(io).schedule(), initial == old(io).chronology(), call == request(target.abi(),*set),
                 io.owner() == old(io).owner(), wake::same_configuration(old(io),io),
                 wake::offered(io.schedule()), wake::undrained(boot,io.schedule()),
@@ -270,7 +271,7 @@ verus! {
 
     fn libc_wait<I: Receiver>(io: &mut I, set: &Mask, info: &mut Option<i32>) -> (result: i32)
         requires set.members() == watched(), *old(info) is None, wake::offered(old(io).schedule()),
-        ensures final(io).target() == old(io).target(), final(io).owner() == old(io).owner(),
+        ensures final(io).owner() == old(io).owner(),
             wake::same_configuration(old(io),final(io)),
             returned(old(io).chronology(),final(io).chronology(),request(old(io).target().abi(),*set),old(io).target()),
             sample(old(io).schedule(),final(io).schedule(),final(io).chronology().last()->Receive_0),
@@ -381,7 +382,7 @@ fn read_code(info: Option<i32>) -> i32 {
 #[verus_spec(r =>
     requires result < 0 ==> pending_errno(old(io).chronology()) is Some,
     ensures final(io).owner() == old(io).owner(), wake::same_configuration(old(io),final(io)),
-        final(io).schedule() == old(io).schedule(), final(io).target() == old(io).target(),
+        final(io).schedule() == old(io).schedule(),
         result < 0 ==> {
             let error = pending_errno(old(io).chronology())->Some_0;
             r == Err(error) && final(io).chronology() == old(io).chronology().push(ChildObservation::ReadErrno(error))
@@ -395,7 +396,7 @@ fn check_errno<I: Receiver>(io: &mut I, result: i32) -> Result<(), i32> {
 #[verus_spec(r =>
     requires watched_set.members() == watched(), wake::offered(old(io).schedule()),
     ensures final(io).owner() == old(io).owner(), wake::same_configuration(old(io),final(io)),
-        final(io).target() == old(io).target(), wake::prefix(old(io).chronology(),final(io).chronology()),
+        wake::prefix(old(io).chronology(),final(io).chronology()),
         ({
             let received = signal_calls(final(io).chronology());
             let observed = received.last()->Receive_0;
@@ -426,30 +427,16 @@ use crate::signals::{self, SignalIo};
 
 verus! {
 
-#[derive(Clone, Copy)]
-pub(super) enum Architecture { Aarch64, X86_64 }
-
-pub(super) fn platform(target:Target) -> (r:(Architecture,Libc))
-    ensures r.0 == match target.abi() { Abi::Arm => Architecture::Aarch64, Abi::X86 => Architecture::X86_64 },
-        r.1 == match target { Target::Gnu(_) => Libc::Gnu, Target::Musl(_) => Libc::Musl },
-{
-    let arch = match target.architecture() { Abi::Arm => Architecture::Aarch64, Abi::X86 => Architecture::X86_64 };
-    let libc = match target { Target::Gnu(_) => Libc::Gnu, Target::Musl(_) => Libc::Musl };
-    (arch,libc)
+pub(super) open spec fn getpid_opcode(arch: Abi) -> u32 {
+    match arch { Abi::Arm => 172, Abi::X86 => 39 }
 }
 
-pub(super) open spec fn getpid_opcode(arch: Architecture) -> u32 {
-    match arch { Architecture::Aarch64 => 172, Architecture::X86_64 => 39 }
-}
-
-pub(super) trait ProcessId {
-    spec fn caller(&self) -> i32;
+pub(super) trait ProcessId: crate::native_task::Participant {
     spec fn queries(&self) -> Seq<u32>;
 
-    fn syscall_getpid(&mut self, arch: Architecture, syscall: u32) -> (r: u64)
-        requires syscall == getpid_opcode(arch),
+    fn syscall_getpid(&mut self, syscall: u32) -> (r: u64)
+        requires syscall == getpid_opcode(old(self).target().abi()),
         ensures r == old(self).caller(), 0 < r <= i32::MAX,
-            final(self).caller() == old(self).caller(),
             final(self).queries() == old(self).queries().push(syscall);
 }
 
@@ -460,21 +447,21 @@ fn from_raw_unchecked(raw: i32) -> (pid: i32)
     include!(concat!(env!("NATIVE_DELIVERY"), "/new-pid.rs"))
 }
 
-fn raw_getpid<K: ProcessId>(io: &mut K, arch: Architecture) -> (pid: i32)
+fn raw_getpid<K: ProcessId>(io: &mut K, arch: Abi) -> (pid: i32)
+    requires arch == old(io).target().abi(),
     ensures pid == old(io).caller(), pid > 0,
-        final(io).caller() == old(io).caller(),
         final(io).queries() == old(io).queries().push(getpid_opcode(arch)),
 {
     let op = match arch {
-        Architecture::Aarch64 => PID_AARCH64,
-        Architecture::X86_64 => PID_X86_64,
+        Abi::Arm => PID_AARCH64,
+        Abi::X86 => PID_X86_64,
     };
     include!(concat!(env!("NATIVE_DELIVERY"), "/raw-pid.rs"))
 }
 
-fn getpid<K: ProcessId>(io: &mut K, arch: Architecture) -> (pid: i32)
+fn getpid<K: ProcessId>(io: &mut K, arch: Abi) -> (pid: i32)
+    requires arch == old(io).target().abi(),
     ensures pid == old(io).caller(), pid > 0,
-        final(io).caller() == old(io).caller(),
         final(io).queries() == old(io).queries().push(getpid_opcode(arch)),
 {
     let pid = include!(concat!(env!("NATIVE_DELIVERY"), "/getpid.rs"));
@@ -494,43 +481,27 @@ fn drive<'a, P, S>(
         S::members(watched_mask()).contains(17),
         crate::inheritance::captured_bindings(old(command).captures(),old(parent).table()),
         watched == &watched_mask(), P::watches(*watched), S::members(*watched).contains(17), pid == expected@.0, lease == expected@.1,
-    ensures final(parent).state().saved is None, final(command).invocation().0 == old(command).invocation().0,
-        launch::reported(final(parent).state().stage,watched_mask(),P::pipe_diagnostic(),r),
-        crate::native_commit::retains(&old(parent).actor(),&final(parent).actor()),
-        launch::signal_reported(final(parent).state().stage,final(signals),r),
-        signals::extended(old(signals),final(signals),launch::signal_steps(r.restoration)),
-        final(parent).state().stage is Spawned ==> final(parent).forked_mask()
-            == signals::ready_mask(final(signals),(final(signals).observations().len()-2) as int),
-        launch::lease_report(old(parent),final(parent),old(command),final(command),lease,r),
-        launch::group_report(&old(parent).actor(),&final(parent).actor(),final(parent).state().stage,final(command).invocation().1),
-        final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
-            final(parent).invoked() == Some((old(command).invocation().0,Some(admission.group.configured()))),
+    ensures launch::session(old(parent),final(parent),old(command),final(command),lease,
+            old(signals),final(signals),pid,watched_mask(),r),
 {
     launch::run(parent, command, lease, signals, pid, watched)
 }
 
 fn supervise_command<P, S, K>(
     parent: &mut P, command: &mut P::Command, lease: Option<&<P::Command as HookTarget>::File>,
-    signals: &mut S, kernel: &mut K, arch: Architecture, libc: Libc,
+    signals: &mut S, kernel: &mut K, arch: Abi, libc: Libc,
 ) -> (r: Report<P::Error>)
     where P: Parent<Mask = Mask, Signals = S>,
         S: SignalIo<Mask = Mask, Child = P::Action, Error = P::Error>,
         K: ProcessId,
-    requires old(parent).state() == (State { saved: None, stage: Stage::Initial }),
+    requires arch == old(kernel).target().abi(),
+        (libc is Musl) == (old(kernel).target() is Musl),
+        old(parent).state() == (State { saved: None, stage: Stage::Initial }),
         old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
         S::members(watched_mask()).contains(17),
         crate::inheritance::captured_bindings(old(command).captures(),old(parent).table()),
-    ensures final(parent).state().saved is None, final(command).invocation().0 == old(command).invocation().0,
-        launch::reported(final(parent).state().stage,watched_mask(),P::pipe_diagnostic(),r),
-        crate::native_commit::retains(&old(parent).actor(),&final(parent).actor()),
-        launch::signal_reported(final(parent).state().stage,final(signals),r),
-        signals::extended(old(signals),final(signals),launch::signal_steps(r.restoration)),
-        final(parent).state().stage is Spawned ==> final(parent).forked_mask()
-            == signals::ready_mask(final(signals),(final(signals).observations().len()-2) as int),
-        launch::lease_report(old(parent),final(parent),old(command),final(command),lease,r),
-        launch::group_report(&old(parent).actor(),&final(parent).actor(),final(parent).state().stage,final(command).invocation().1),
-        final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
-            final(parent).invoked() == Some((old(command).invocation().0,Some(admission.group.configured()))),
+    ensures launch::session(old(parent),final(parent),old(command),final(command),lease,
+            old(signals),final(signals),old(kernel).caller(),watched_mask(),r),
         final(kernel).queries() == old(kernel).queries().push(getpid_opcode(arch)),
 {
     let expected = Ghost((kernel.caller(), lease));
@@ -539,28 +510,22 @@ fn supervise_command<P, S, K>(
 
 pub(super) fn run_command<P, S, K>(
     parent: &mut P, mut command: P::Command, lease: Option<&<P::Command as HookTarget>::File>,
-    signals: &mut S, kernel: &mut K, arch: Architecture, libc: Libc,
+    signals: &mut S, kernel: &mut K, target:Target,
 ) -> (r: (Report<P::Error>,P::Command))
     where P: Parent<Mask = Mask, Signals = S>,
         S: SignalIo<Mask = Mask, Child = P::Action, Error = P::Error>,
         K: ProcessId,
-    requires old(parent).state() == (State { saved: None, stage: Stage::Initial }),
+    requires target == old(kernel).target(),
+        old(parent).state() == (State { saved: None, stage: Stage::Initial }),
         old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
         S::members(watched_mask()).contains(17),
         crate::inheritance::captured_bindings(command.captures(),old(parent).table()),
-    ensures final(parent).state().saved is None, r.1.invocation().0 == command.invocation().0,
-        launch::reported(final(parent).state().stage,watched_mask(),P::pipe_diagnostic(),r.0),
-        crate::native_commit::retains(&old(parent).actor(),&final(parent).actor()),
-        launch::signal_reported(final(parent).state().stage,final(signals),r.0),
-        signals::extended(old(signals),final(signals),launch::signal_steps(r.0.restoration)),
-        final(parent).state().stage is Spawned ==> final(parent).forked_mask()
-            == signals::ready_mask(final(signals),(final(signals).observations().len()-2) as int),
-        launch::lease_report(old(parent),final(parent),&command,&r.1,lease,r.0),
-        launch::group_report(&old(parent).actor(),&final(parent).actor(),final(parent).state().stage,r.1.invocation().1),
-        final(parent).state().stage matches Stage::Spawned(admission,_,_) ==>
-            final(parent).invoked() == Some((command.invocation().0,Some(admission.group.configured()))),
-        final(kernel).queries() == old(kernel).queries().push(getpid_opcode(arch)),
+    ensures launch::session(old(parent),final(parent),&command,&r.1,lease,
+            old(signals),final(signals),old(kernel).caller(),watched_mask(),r.0),
+        final(kernel).queries() == old(kernel).queries().push(getpid_opcode(target.abi())),
 {
+    let arch = target.architecture();
+    let libc = match target { Target::Gnu(_) => Libc::Gnu, Target::Musl(_) => Libc::Musl };
     include!(concat!(env!("NATIVE_DELIVERY"), "/run-command.rs"))
 }
 

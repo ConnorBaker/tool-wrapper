@@ -70,7 +70,7 @@ runCommand "linux-native-delivery" { } ''
   {
     echo '{'
     awk '/^    pub fn run_command[(]/,/^    }/' "$app" | sed '1d;$d' |
-      sed 's/Self::run_command_report(\([^,]*\), \([^,]*\), /run_command(pipes, \1, \2, signals, process, arch, libc, \&mut Silent, /'
+      sed 's/Self::run_command_report(\([^,]*\), \([^,]*\), /run_command(pipes, \1, \2, signals, process, target, \&mut Silent, /'
     echo '}'
   } > "$out/public-run-command.rs"
   awk '/^    fn run_command_report[(]/,/^    }$/' "$app" |
@@ -328,7 +328,7 @@ runCommand "linux-native-delivery" { } ''
     {
       echo '{'
       sed -n '15,16p' backend/linux_raw/pid/syscalls.rs | sed \
-        -e 's/ret_usize_infallible(syscall_readonly!(__NR_getpid))/io.syscall_getpid(arch, op)/' \
+        -e 's/ret_usize_infallible(syscall_readonly!(__NR_getpid))/io.syscall_getpid(op)/' \
         -e 's/Pid::from_raw_unchecked/from_raw_unchecked/;s/as RawPid/as i32/'
       echo '}'
     } > "$out/raw-pid.rs"

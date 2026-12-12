@@ -670,7 +670,7 @@ impl<'f,K:Kernel,A:exact::Allocator,F,B> SectionEditor<'f,K,A,F,B> {
 
     fn check_edit_mode(&mut self) -> (r: Result<(),Error>)
         requires old(self).admitted(), old(self).entry@.0 is None,
-        ensures final(self).admitted(),
+        ensures final(self).admitted(), final(self).allocation == old(self).allocation,
             final(self).output.unwrap().descriptor() == old(self).output.unwrap().descriptor(),
             final(self).output.unwrap().image() == old(self).output.unwrap().image(),
             final(self).output.unwrap().buffered() == old(self).output.unwrap().buffered(),
@@ -839,6 +839,24 @@ spec fn observed_tables<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,K:Kernel,A
     &&& run.observed matches Ok(t) ==> admitted_tables(data,t)
 }
 
+// Cache borrows expire before payload I/O. Bind their table values, the
+// caller's target and the original reservation budget to the planner law.
+spec fn selected<K:Kernel,A:exact::Allocator,F,B:Reservations>(
+    before:&SectionEditor<'_,K,A,F,B>, name:Seq<u8>, observed:Result<TableValues<WireRow>,Error>,
+    planned:Result<Seq<(u64,u64)>,Error>,
+) -> bool {
+    exists|source:SectionEditor<'_,K,A,F,B>, tables:Result<Tables<'_,WireRow>,Error>|
+        source.admitted() && source.image() == before.image() && source.allocation == before.allocation
+        && table_driver::map_ok(tables,|t| table_driver::table_values(t)) == observed
+        && #[trigger] editor::plan(&source,name,tables) == planned
+}
+
+spec fn memory_run<'a,V:MemoryViews<'a>,P:Versions>(image:Seq<u8>,policy:P,run:MemoryRun) -> bool {
+    &&& run.version == version_visit(image,policy,run.request.1,None)
+    &&& exists|data:MemoryImage<'a,V,P>| data.image() == image && data.policy == policy
+        && #[trigger] table_driver::admission(Initial { data }) == (run.request,run.version)
+}
+
 fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<'a>,K:Kernel,A:exact::Allocator,
     F:Update,B:Reservations,P:Versions>(
     io: &mut SectionEditor<'_,K,A,F,B>, name:&[u8], accept_additional_version: P,
@@ -857,13 +875,15 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<
             &&& final(io).file_ready()
             &&& final(io).entry@.1 matches Some(Metadata::File(run))
             && metadata_run::<C,V,K,A,P>(run,accept_additional_version)
+            && selected(old(io),name@,run.observed,run.planned)
             && run.before == (Scoped(old(io).current().file.kernel),old(io).current().file.allocator)
             && run.after == (Scoped(final(io).current().file.kernel),final(io).current().file.allocator)
             && editor::meaning(plan) == run.planned
         } else {
             &&& final(io).output == old(io).output
             &&& final(io).entry@.1 matches Some(Metadata::Memory(run))
-            && run.version == version_visit(old(io).image(),accept_additional_version,run.request.1,None)
+            && memory_run::<V,P>(old(io).image(),accept_additional_version,run)
+            && selected(old(io),name@,run.request.0,run.planned)
             && (run.request.0 matches Err(e) ==> run.planned == Err(e))
             && editor::meaning(plan) == run.planned
         },
@@ -934,15 +954,16 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<
     plan
 }
 
-spec fn finished<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,
+spec fn finished<'a,C:Slot<Placement=A::Placement>,V:MemoryViews<'a>,
     K:Kernel,A:exact::Allocator,F:Update,B:Reservations,P:Versions>(
-    before:&SectionEditor<'_,K,A,F,B>, after:&SectionEditor<'_,K,A,F,B>, policy:P, r:Result<bool,Error>,
+    before:&SectionEditor<'_,K,A,F,B>, after:&SectionEditor<'_,K,A,F,B>, name:Seq<u8>, policy:P, r:Result<bool,Error>,
 ) -> bool {
     &&& after.admitted() && after.descriptor() == before.descriptor()
     &&& if !before.file_ready() {
         &&& after.entry@.0 == Some(Admission::Memory)
         &&& after.entry@.1 matches Some(Metadata::Memory(run))
-            && run.version == version_visit(before.image(),policy,run.request.1,None)
+            && memory_run::<V,P>(before.image(),policy,run)
+            && selected(before,name,run.request.0,run.planned)
             && (run.request.0 matches Err(e) ==> run.planned == Err(e))
             && sections::edited(before,after,run.planned,r)
             && (run.planned is Err ==> after.buffer_allocator == before.buffer_allocator)
@@ -956,6 +977,7 @@ spec fn finished<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,
                 && after.current().file.kernel == checked,
             Ok(()) => after.entry@.1 matches Some(Metadata::File(run))
                 && metadata_run::<C,V,K,A,P>(run,policy)
+                && selected(before,name,run.observed,run.planned)
                 && run.before.0.0 == checked && run.before.1 == before.current().file.allocator
                 && sections::edited(before,after,run.planned,r)
                 && (run.planned is Err ==> after.current().file.kernel == run.after.0.0 &&
@@ -970,7 +992,7 @@ fn edit_elf_sections_with_versions<C:Slot<Placement=A::Placement>,V:for<'a> Memo
 ) -> (r:Result<bool,Error>)
     requires old(output).admitted(), old(output).entry@ == (None,None),
         old(output).visits().len() == 0, old(output).payload() is Ready,
-    ensures finished::<cache::once::Indexed<C>,V,K,A,F,B,_>(old(output),final(output),accept_additional_version,r),
+    ensures finished::<cache::once::Indexed<C>,V,K,A,F,B,_>(old(output),final(output),name@,accept_additional_version,r),
 { native!("public") }
 
 
@@ -988,7 +1010,7 @@ fn edit_elf_sections<C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<'a>,
 ) -> (r:Result<bool,Error>)
     requires old(output).admitted(), old(output).entry@ == (None,None),
         old(output).visits().len() == 0, old(output).payload() is Ready,
-    ensures finished::<cache::once::Indexed<C>,V,K,A,F,B,_>(old(output),final(output),RejectVersions,r),
+    ensures finished::<cache::once::Indexed<C>,V,K,A,F,B,_>(old(output),final(output),name@,RejectVersions,r),
 { native!("default_entry") }
 
 }

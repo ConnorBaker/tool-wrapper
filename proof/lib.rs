@@ -94,6 +94,8 @@ mod native_forward;
 #[verus_verify]
 mod native_fcntl;
 mod native_invocation;
+#[verus_verify]
+mod native_task;
 
 mod fork_mask;
 #[verus_verify]

@@ -601,6 +601,7 @@ pub(super) trait InPlace {
             old(self).tail().trace().is_prefix_of(operations.trace()),
         ensures final(self).tail().pid() == operations.pid(),
             final(self).tail().trace() == operations.trace(),
+            final(self).tail().hook_end() == operations.hook_end(),
             final(self).tail().table() == if *end is Failure || *end is Unwound {
                 native_pipes::retire_child(operations.table(),prepared)
             } else { operations.table() },
@@ -615,7 +616,8 @@ pub(super) trait InPlace {
     fn drop_streams(&mut self, parent: StdioPipes)
         ensures final(self).history() == old(self).history().push(ExecStep::DropStreams(parent)),
             final(self).tail().table() == native_pipes::retire_parent(old(self).tail().table(),&parent),
-            final(self).tail().pid() == old(self).tail().pid();
+            final(self).tail().pid() == old(self).tail().pid(),
+            final(self).tail().hook_end() == old(self).tail().hook_end();
 }
 
 fn prepare<L:InPlace>(io:&mut L,command:&Command,default:Stdio,needs_stdin:bool)
@@ -639,7 +641,8 @@ spec fn cleanup<E>(end: End<E>,guard: usize,parent: StdioPipes) -> Seq<ExecStep<
 }
 
 fn finish<L: InPlace>(io: &mut L,parent: StdioPipes,guard: usize,end: End<L::Error>) -> (out: End<L::Error>)
-    ensures out == end, final(io).history() == old(io).history() + cleanup(end,guard,parent),
+    ensures out == end, final(io).tail().hook_end() == old(io).tail().hook_end(),
+        final(io).history() == old(io).history() + cleanup(end,guard,parent),
 {
     match &end {
         End::Failure(_) | End::Unwound => {
@@ -655,8 +658,8 @@ fn finish<L: InPlace>(io: &mut L,parent: StdioPipes,guard: usize,end: End<L::Err
     end
 }
 
-pub(super) closed spec fn in_place<E>(command: Command,initial: DescriptorTable,
-    steps: Seq<ExecStep<E>>,end: End<E>) -> bool {
+pub(super) closed spec fn in_place<T:DirectTail>(tail:&T, command: Command,initial: DescriptorTable,
+    steps: Seq<ExecStep<T::Error>>,end: End<T::Error>) -> bool {
     if rejected(command) {
         steps.len() == 0 && end == End::Failure(Failure::Nul)
     } else {
@@ -668,7 +671,7 @@ pub(super) closed spec fn in_place<E>(command: Command,initial: DescriptorTable,
                         Err(error) => steps.len() == 1 && end == End::Failure(Failure::Native(error)),
                         Ok((parent,child)) =>
                             exists|guard:usize, env:Option<Env>, effects:Seq<Effect>| environment(&command.env,env)
-                                && matching_end(&command,&child,env,effects,end)
+                                && matching_end::<T>(tail.hook_end(),&command,&child,env,effects,end)
                                 && steps == seq![steps[0],ExecStep::Lock(guard),
                                     ExecStep::Run(child,env,guard,Ghost(effects),end)] + cleanup(end,guard,parent),
                     },
@@ -698,7 +701,7 @@ impl Command {
     fn in_place<L: InPlace,M: Ordered>(mut self,io: &mut L,default: Stdio) -> (r: (End<L::Error>,Command))
         requires default is Inherit, admissible_native(&self), old(io).tail().pid() > 0,
         ensures old(io).history().is_prefix_of(final(io).history()),
-            in_place(self,old(io).tail().table(),final(io).history().skip(old(io).history().len() as int),r.0),
+            in_place(&final(io).tail(),self,old(io).tail().table(),final(io).history().skip(old(io).history().len() as int),r.0),
             refreshed(self,r.1,final(io).history().skip(old(io).history().len() as int)),
     {
         let ghost start = io.history();
@@ -732,7 +735,7 @@ pub(super) fn in_place_exec<L: InPlace,M: Ordered>(command: Command,io: &mut L)
     -> (r: (End<L::Error>,Command))
     requires admissible_native(&command), old(io).tail().pid() > 0,
     ensures old(io).history().is_prefix_of(final(io).history()),
-        in_place(command,old(io).tail().table(),final(io).history().skip(old(io).history().len() as int),r.0),
+        in_place(&final(io).tail(),command,old(io).tail().table(),final(io).history().skip(old(io).history().len() as int),r.0),
         refreshed(command,r.1,final(io).history().skip(old(io).history().len() as int)),
 {
     pinned!("exec-extension")
@@ -1376,7 +1379,7 @@ fn configure_final<C:DirectTail>(io:&mut C,command:&native_pipes::Command) -> (r
             Some(pgid) => old(io).requests().push((0,pgid)), None => old(io).requests(),
         },
         match r {
-            Ok(()) => final(io).image().1 == libc::SIG_DFL
+            Ok(()) => final(io).image().1 == libc::SIG_DFL && !(final(io).errno_state() is Pending)
                 && final(io).trace() == old(io).trace().push(
                     Effect::BeforeHooks(command.pgroup,Ok(()),Some(Ok(())))),
             Err(e) => final(io).image().1 == old(io).image().1
@@ -1410,6 +1413,8 @@ pub(super) trait DirectTail: Child + native_pipes::ForkChild + command_setup::Li
 {
     type Error;
     spec fn error(errno:i32) -> Self::Error;
+    spec fn raw_os_error(error:Self::Error) -> Option<i32>;
+    // Last whole caller outcome, unchanged by recording or dropping stream owners.
     spec fn hook_end(&self) -> End<Self::Error>;
 
     fn observe_group_frame(&self)
@@ -1418,7 +1423,6 @@ pub(super) trait DirectTail: Child + native_pipes::ForkChild + command_setup::Li
     fn observe_signal_frame(&self)
         ensures self.image().0 == self.table(), self.frame().0.0 == self.pid(),
             self.frame().0.1 == self.directory(), self.image().1 != libc::SIG_ERR,
-            !(self.errno_state() is Pending),
             self.frame().1 == (self.trace(),self.environ(),self.moves(),self.group(),self.requests());
 
     fn record_final(&mut self,group:Option<i32>,configured:Result<(),i32>,signal:Option<Result<(),i32>>)
@@ -1426,6 +1430,7 @@ pub(super) trait DirectTail: Child + native_pipes::ForkChild + command_setup::Li
             final(self).directory() == old(self).directory(), final(self).environ() == old(self).environ(),
             final(self).moves() == old(self).moves(), final(self).group() == old(self).group(),
             final(self).requests() == old(self).requests(), final(self).image() == old(self).image(),
+            final(self).errno_state() == old(self).errno_state(),
             final(self).frame().0 == old(self).frame().0, final(self).installed() == old(self).installed(),
             final(self).trace() == old(self).trace().push(Effect::BeforeHooks(group,configured,signal));
 
@@ -1452,33 +1457,47 @@ pub(super) trait DirectTail: Child + native_pipes::ForkChild + command_setup::Li
         ensures final(self).pid() == old(self).pid(), final(self).table() == old(self).table(),
             final(self).directory() == old(self).directory(), final(self).environ() == old(self).environ(),
             final(self).moves() == old(self).moves(),
-            final(self).trace() == ready@ + visited@;
+            final(self).trace() == ready@ + visited@, final(self).hook_end() == old(self).hook_end();
 
     fn errno_error(&self, errno:i32) -> (r: Self::Error)
-        ensures r == Self::error(errno);
+        ensures r == Self::error(errno), Self::raw_os_error(r) == Some(errno);
 
-    // A captured lease produces the exact OS error. A caller closure may
-    // return its own whole error, unwind, abort, or replace the process.
-    fn callback_end(&self,errno:i32, lease:Ghost<bool>) -> (r: End<Self::Error>)
+    // Observe Rust's whole error at the failed closure. Only a caller
+    // callback may have an outcome other than the operation's OS error.
+    fn callback_end(&self,errno:i32, command:&Command) -> (r: End<Self::Error>)
         requires self.trace().last() matches Effect::Hook(_,_,_,_,Err(e)) && e == errno,
-        ensures r == self.hook_end(), r != End::Failure(Failure::Nul),
-            lease@ ==> r == End::Failure(Failure::Native(Self::error(errno)));
+        ensures if failed_caller(command,self.trace()) {
+            r == self.hook_end() && r != End::Failure(Failure::Nul)
+        } else { r matches End::Failure(Failure::Native(error)) && error == Self::error(errno) && Self::raw_os_error(error) == Some(errno) };
 }
 
-spec fn tail_failure<E>(effects:Seq<Effect>, end:End<E>, errno:i32) -> bool {
-    ||| (end matches End::Failure(Failure::Native(_)))
-    ||| (effects.last() matches Effect::Hook(_,_,_,_,Err(observed)) && observed == errno
-        && !(end is Failure))
+pub(super) open spec fn failed_caller(command:&Command, effects:Seq<Effect>) -> bool {
+    let hooks = command.fork_fields().1;
+    &&& effects.len() > 0
+    &&& effects.last() matches Effect::Hook(index,_,_,_,Err(_))
+        && index < hooks.len() && hooks[index as int] is Caller
 }
 
-spec fn matching_end<E>(command:&Command, streams:&ChildPipes, env:Option<Env>, effects:Seq<Effect>, end:End<E>) -> bool {
+pub(super) open spec fn os_failure<T:DirectTail + ?Sized>(end:End<T::Error>, errno:i32) -> bool {
+    end matches End::Failure(Failure::Native(error))
+        && error == T::error(errno) && T::raw_os_error(error) == Some(errno)
+}
+
+spec fn tail_failure<T:DirectTail>(observed_end:End<T::Error>, command:&Command, effects:Seq<Effect>, end:End<T::Error>, errno:i32) -> bool {
+    if failed_caller(command,effects) {
+        effects.last() matches Effect::Hook(_,_,_,_,Err(observed)) && observed == errno
+            && end == observed_end && end != End::Failure(Failure::Nul)
+    } else { os_failure::<T>(end,errno) }
+}
+
+spec fn matching_end<T:DirectTail>(observed:End<T::Error>, command:&Command, streams:&ChildPipes, env:Option<Env>, effects:Seq<Effect>, end:End<T::Error>) -> bool {
     let cwd = command.cwd_bytes();
     ||| (end matches End::Replaced(image) && after_remapping(effects,streams,cwd,command.credentials,command.pgroup,command.hooks.len(),Ok(()))
         && (effects.last() matches Effect::Exec(program,argv,_,_,Ok(installed))
             && (program,argv) == (command.line.program(),command.line.argv())
             && installed == image@
             && (env matches Some(rows) ==> environment_replaced(installed,rows@))))
-    ||| exists|errno:i32| #[trigger] tail_failure(effects,end,errno)
+    ||| exists|errno:i32| #[trigger] tail_failure::<T>(observed,command,effects,end,errno)
         && after_remapping(effects,streams,cwd,command.credentials,command.pgroup,command.hooks.len(),Err(errno))
 }
 
@@ -1492,7 +1511,7 @@ fn run_in_place<L:InPlace>(io:&mut L, command:Command, prepared:ChildPipes, rows
         final(io).tail().pid() == old(io).tail().pid(),
         same_configuration(command,r.1), r.1.saw_nul == command.saw_nul,
         native_parent::armed_after(&command,&r.1,final(io).tail().trace().skip(old(io).tail().trace().len() as int)),
-        matching_end(&command,&prepared,crate::launch_channel::borrowed(rows),
+        matching_end::<L::Tail>(final(io).tail().hook_end(),&command,&prepared,crate::launch_channel::borrowed(rows),
             final(io).tail().trace().skip(old(io).tail().trace().len() as int),r.0),
 {
     let ghost original = command;
@@ -1503,7 +1522,7 @@ fn run_in_place<L:InPlace>(io:&mut L, command:Command, prepared:ChildPipes, rows
         Ok(()) => End::Replaced(Ghost(installed_image(&tail))),
         Err(StageError::Native(error)) => End::Failure(Failure::Native(tail.errno_error(error))),
         Err(StageError::Hook(error)) =>
-            tail.callback_end(error,Ghost(native_parent::last_lease(&command,tail.trace()))),
+            tail.callback_end(error,&command),
     };
     proof {
         let seen = tail.trace().skip(before.len() as int);
@@ -1517,16 +1536,17 @@ fn run_in_place<L:InPlace>(io:&mut L, command:Command, prepared:ChildPipes, rows
                 assert(successful_replacement(&tail,command.line.argv()));
                 assert(end->Replaced_0@ == installed_image(&tail));
                 assert(tail.trace().last()->Exec_0 == command.line.program());
-                assert(matching_end(&original,&prepared,crate::launch_channel::borrowed(rows),seen,end));
+                assert(matching_end::<L::Tail>(tail.hook_end(),&original,&prepared,crate::launch_channel::borrowed(rows),seen,end));
             },
             Err(StageError::Native(error)) | Err(StageError::Hook(error)) => {
                 assert(after_remapping(seen,&prepared,directory,original.credentials,original.pgroup,hooks,Err(error)));
-                assert(tail_failure(seen,end,error));
-                assert(exists|n:i32| #[trigger] tail_failure(seen,end,n)
+                assert(failed_caller(&original,seen) == failed_caller(&command,tail.trace()));
+                assert(tail_failure::<L::Tail>(tail.hook_end(),&original,seen,end,error));
+                assert(exists|n:i32| #[trigger] tail_failure::<L::Tail>(tail.hook_end(),&original,seen,end,n)
                     && after_remapping(seen,&prepared,directory,original.credentials,original.pgroup,hooks,Err(n)));
             },
         }
-        assert(matching_end(&original,&prepared,crate::launch_channel::borrowed(rows),seen,end));
+        assert(matching_end::<L::Tail>(tail.hook_end(),&original,&prepared,crate::launch_channel::borrowed(rows),seen,end));
     }
     io.record(&prepared,rows,guard,tail,&end);
     (end,command)

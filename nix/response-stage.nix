@@ -17,11 +17,11 @@ runCommand "native-response-stage-branches" { } ''
   awk '/^pub fn descriptor_path\(/,/^}/' "$local" > descriptor_path
   sha256sum --check --strict <<'HASHES'
   6fa0fa9a2cf3ee23205d576079094aea9466d27aaeac66d77d3f121e42d77f4c  dup
-  6b8ad3ec95e0ddf9622d62907036d43cc41da809a2da16dc570df927b30b3053  storage
+  423c0d14cc2b9d140618ab5ed4d24e7db9683be6442ca52821c35abe7ae4d9a6  storage
   c56a29d855b150a2b4d1fa4a75f41db690767ead009e290c2dcde74fee37350b  entry
-  d6aaef1f623d9fb57b51755aa36b555d704d867e0c56a53d5c8b203955bea6e7  anonymous_file
+  36247be208eccfaa0b34b5983aa1026d5c8f467a845004acc5a841dd0f678d63  anonymous_file
   759778661cb3a07e6b88fc77f2427e016c25bbb2730f7b0cfd33bd6c13bb2a97  reserve
-  c27e70e75c91399415a15bdced1d07c4648b3ebbda20d01835589d40b794620e  stage_rewrite
+  2f0661054445b0f92add21119fba76f3c38a7c6e08e840c1435c204e21cf0326  stage_rewrite
   2ec64c4271d33cff67bec0fc1096f11e143146e138b901cbe2503af7df826739  stage
   3b25af303656f09b6dcc4cacde1e2aa5f01fb83fc5e58ba3d9ad73df3023efb7  descriptor_path
   HASHES
@@ -41,11 +41,11 @@ runCommand "native-response-stage-branches" { } ''
 
   # Bind the public methods to the same descriptor and ownership protocols.
   # CStr and Unix paths are interpreted by their byte views.
-  sed -n '2s/\&LinuxDescriptors/storage/p' anonymous_file > "$out/public_anonymous.rs"
+  sed -n '2s/\&mut LinuxDescriptors/storage/p' anonymous_file > "$out/public_anonymous.rs"
   sed -n '2s/\&mut LinuxDescriptors, \&mut self.0/storage, \&mut files.0/p' reserve > "$out/public_reserve.rs"
   sed -n '/^        inputs::rewrite(/,/^        )/p' stage_rewrite |
     sed -e 's/\&mut RegularInput/reader/' -e 's/\&mut LinuxDescriptors/storage/' \
-      -e 's/\&mut self.0/\&mut files.0/' -e 's/path.as_bytes()/path/' > "$out/public_rewrite.rs"
+      -e 's/\&mut self.0/\&mut files.0/' -e 's/path.as_bytes()/path/' -e 's/\&mut Some(rewrite)/\&mut pending/' > "$out/public_rewrite.rs"
   sed -n '2s/\&mut LinuxDescriptors, \&mut self.0/storage, \&mut files.0/p' stage > "$out/public_stage.rs"
   sed -n '2p' descriptor_path |
     sed -e 's/String::from_utf8(/ascii_string::<U>(/' -e 's/staged::slot_path(/ascii_slot_path(/' \

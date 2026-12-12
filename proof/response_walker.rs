@@ -58,6 +58,15 @@ fn context<E>(path:&[u8], source:E) -> (r:FileError<E>)
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/context.rs"))
 }
 
+// Error::source must expose the exact cause packaged by load or context.
+impl<E> FileError<E> {
+    fn source(&self) -> (r:Option<&E>)
+        ensures r == Some(&self.source),
+    {
+        include!(concat!(env!("RUST_RESPONSE_WALKER"), "/file_cause.rs"))
+    }
+}
+
 // An included frame always has a source. None in the error source denotes
 // grammar rejection before encoding, with the fixed InvalidData diagnostic.
 fn stage<K:Kernel>(
@@ -72,14 +81,14 @@ fn stage<K:Kernel>(
             &&& forall|i:int| 0 <= i < words.len() ==> accepts.ensures((&(#[trigger] words@[i]),),true)
             &&& exists|encoded:Vec<u8>| #[trigger] encode.ensures((words,),encoded) &&
                 staged::stored(old(files).0@,final(files).0@,encoded@,Ok::<_,WriteError>(path))
+                && staged::store_success(old(storage),final(storage),name,encoded@,*final(files).0@.last())
         },
         Err(error) => {
             &&& error.path@ == path@ && final(files).0@ == old(files).0@
             &&& match error.source {
                 Some(e) => exists|encoded:Vec<u8>| #[trigger] encode.ensures((words,),encoded) &&
-                    staged::store_error(old(storage),name,encoded@,e,
-                        final(storage).releases().skip(old(storage).releases().len() as int)),
-                None => final(storage).releases() == old(storage).releases() &&
+                    staged::store_error(old(storage),final(storage),name,encoded@,e),
+                None => *final(storage) == *old(storage) &&
                     exists|i:int| 0 <= i < words.len() && accepts.ensures((&(#[trigger] words@[i]),),false),
             }
         },
@@ -119,7 +128,8 @@ fn observe_stage<K:Kernel>(
         }),
         match r {
             Ok(path) => exists|encoded:Vec<u8>| #[trigger] encode.ensures((words,),encoded) &&
-                staged::stored(old(files).0@,final(files).0@,encoded@,Ok::<_,WriteError>(path)),
+                staged::stored(old(files).0@,final(files).0@,encoded@,Ok::<_,WriteError>(path))
+                && staged::store_success(old(storage),final(storage),name,encoded@,*final(files).0@.last()),
             Err(error) => error.path@ == path@ && final(files).0@ == old(files).0@,
         },
 {
@@ -220,11 +230,7 @@ fn observe_apply<T,W,E,F:FnMut(W,&mut Owners<T>)->Result<ControlFlow<(),Option<V
     requires forall|call:&mut F, scope:&mut Owners<T>| *call == *old(edit) && scope.0@.len() == 0 ==>
         #[trigger] call.requires((word,scope)),
     ensures final(history)@ == old(history)@.push(replay::word_reply(at,index as int,view,r)),
-        exists|proposed:Seq<T>,decision:Result<ControlFlow<(),Option<Vec<u8>>>,E>|
-            #[trigger] replay::callback_observed(*old(edit),*final(edit),word,proposed,decision) &&
-            r == replay::callback_outcome(decision) && final(files).0@ == if r matches Ok(Some(_)) {
-                old(files).0@ + proposed
-            } else { old(files).0@ },
+        replay::committed(*old(edit),*final(edit),word,old(files).0@,final(files).0@,|e| e,r),
 {
     let r = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/apply.rs"));
     *history = Ghost(history@.push(replay::word_reply(at,index as int,view,r)));
@@ -569,12 +575,12 @@ fn stage_gnu<K:Kernel>(
             let bytes = encoded_lines(argv);
             &&& staged::stored(old(files).0@,final(files).0@,bytes,Ok::<_,WriteError>(name))
             &&& gnu_represents(bytes,argv)
+            &&& exists|label:&[u8]| staged::store_success(old(storage),final(storage),label,bytes,*final(files).0@.last()) && label@ == GNU_NAME@
         },
         Err(error) => error.path@ == path@ && final(files).0@ == old(files).0@ && match error.source {
-            None => final(storage).releases() == old(storage).releases() &&
+            None => *final(storage) == *old(storage) &&
                 exists|i:int| 0 <= i < words.len() && #[trigger] words@[i]@.contains(0),
-            Some(e) => exists|name:&[u8]| staged::store_error(old(storage),name,encoded_lines(word_bytes(words@)),e,
-                final(storage).releases().skip(old(storage).releases().len() as int)) && name@ == GNU_NAME@,
+            Some(e) => exists|name:&[u8]| staged::store_error(old(storage),final(storage),name,encoded_lines(word_bytes(words@)),e) && name@ == GNU_NAME@,
         },
     },
 {
@@ -722,6 +728,10 @@ impl<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     type File = StageFile<K>;
     type Word<'w> = &'w [u8];
 
+    #[verifier::prophetic]
+    closed spec fn delivered(&self,word:&[u8],after:&Self,r:Result<Option<Vec<u8>>,Self::Error>) -> bool {
+        replay::committed(self.edit,after.edit,word,self.files.0@,after.files.0@,|e| GnuError::Callback(e),r)
+    }
     closed spec fn progress(&self) -> replay::Progress<Self::Error,Self::File> {
         replay::Progress { history: self.history@, root_words: self.original@, bytes_left: self.remaining, owners: self.files.0@, fault: self.fault@ }
     }
@@ -922,6 +932,7 @@ fn rewrite_gnu<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
         scope.0@.len() == 0 ==> #[trigger] call.requires((word,scope)),
     ensures exists|initial:GnuSession<D,N,P,K,F,E>,frame:GnuFrame<'a>,after:GnuSession<D,N,P,K,F,E>| {
         &&& root(args@,initial,&frame,bytes,true)
+        &&& initial.edit == edit && initial.inputs == input && initial.storage.0 == storage
         &&& #[trigger] replay::returned(&frame,depth as nat,initial,after,r)
         &&& r matches Ok(ControlFlow::Continue(value)) ==>
             crate::model::gnu_expansion::unchanged_files(after.history@,files) ==>

@@ -5,7 +5,7 @@ use vstd::prelude::*;
 
 #[verus_verify]
 #[path = "musl_libc_setup.rs"]
-mod libc_setup;
+pub(super) mod libc_setup;
 
 #[verus_verify]
 #[path = "rust_startup.rs"]
@@ -72,36 +72,40 @@ proof_trait! {
             spec fn image(&self) -> Seq<usize>;
             spec fn log(&self) -> Seq<Event>;
             spec fn ready(&self) -> bool;
+            spec fn accepts(&self, envp:usize, aux:Aux) -> bool;
+            spec fn trapped(&self) -> bool;
             type Frame;
             spec fn frame(&self) -> Self::Frame;
         }
-        fn libc_init(&mut self, envp: usize, argv: usize) -> (r: ()) {
+        fn libc_init(&mut self, envp: usize, argv: usize, aux: Aux) -> (r: bool) {
             requires old(self).ready(), old(self).log().len() == 0,
+                old(self).accepts(envp,aux),
             ensures final(self).image() == old(self).image(),
-                final(self).ready(), final(self).frame() == old(self).frame(),
+                if r { final(self).ready() } else { final(self).trapped() },
+                final(self).frame() == old(self).frame(),
                 final(self).log() == old(self).log().push(Event::LibcInit(envp, argv)),
         }
         fn secure_stdio(&mut self) -> (r: ()) {
-            requires old(self).ready(),
+            requires old(self).ready(), old(self).log().len() > 0,
             ensures final(self).image() == old(self).image(),
                 final(self).ready(), final(self).frame() == old(self).frame(),
                 final(self).log() == old(self).log().push(Event::SecureStdio),
         }
         fn legacy_init(&mut self) -> (r: ()) {
-            requires old(self).ready(),
+            requires old(self).ready(), old(self).log().len() > 0,
             ensures final(self).image() == old(self).image(),
                 final(self).ready(), final(self).frame() == old(self).frame(),
                 final(self).log() == old(self).log().push(Event::LegacyInit),
         }
         fn constructor(&mut self, address: usize, first: usize) -> (r: ()) {
-            requires old(self).ready(), first <= address, (address - first) % (WORD as int) == 0,
+            requires old(self).ready(), old(self).log().len() > 0, first <= address, (address - first) % (WORD as int) == 0,
                 (address - first) / (WORD as int) < old(self).image().len(),
             ensures final(self).ready(), final(self).frame() == old(self).frame(), final(self).image() == old(self).image(), final(self).log() == old(self).log().push(
                 Event::Constructor(address, old(self).image()[(address - first) / (WORD as int)])),
         }
         // This is the handoff. C invokes exit only if Rust main returns.
         fn rust_main(&mut self, argc: u32, argv: usize, envp: usize) -> (r: ()) {
-            requires old(self).ready(),
+            requires old(self).ready(), old(self).log().len() > 0,
             ensures final(self).image() == old(self).image(),
                 final(self).ready(), final(self).frame() == old(self).frame(),
                 final(self).log() == old(self).log().push(Event::RustMain(argc, argv, envp)),
@@ -115,7 +119,7 @@ fn ordinary(aux: Aux) -> bool {
 }
 
 #[verus_spec(
-    requires old(io).ready(), table(first, end, old(io).image().len()),
+    requires old(io).ready(), old(io).log().len() > 0, table(first, end, old(io).image().len()),
     ensures final(io).ready(), final(io).frame() == old(io).frame(), final(io).image() == old(io).image(),
         final(io).log().take(old(io).log().len() as int) == old(io).log(),
         final(io).log()[old(io).log().len() as int] == Event::LegacyInit,
@@ -171,11 +175,14 @@ fn libc_start_main_stage2<I: Runtime>(
     include!(concat!(env!("MUSL_STARTUP"), "/stage2.rs"));
 }
 
-#[verus_spec(
-    requires old(io).ready(), old(io).log().len() == 0, argv + argc as int * WORD + WORD <= usize::MAX,
+#[verus_spec(ok =>
+    requires old(io).accepts((argv + argc as int * WORD + WORD) as usize,aux),
+        old(io).ready(), old(io).log().len() == 0, argv + argc as int * WORD + WORD <= usize::MAX,
         table(first, end, old(io).image().len()),
-    ensures final(io).ready(), final(io).frame() == old(io).frame(), final(io).image() == old(io).image(),
-        reached_rust(final(io).log(), old(io).image(), first, aux, argc, argv, (argv + argc as int * WORD + WORD) as usize),
+    ensures final(io).frame() == old(io).frame(), final(io).image() == old(io).image(),
+        if ok { final(io).ready() && reached_rust(final(io).log(), old(io).image(), first, aux, argc, argv, (argv + argc as int * WORD + WORD) as usize) } else {
+            final(io).trapped() && final(io).log() == seq![Event::LibcInit((argv + argc as int * WORD + WORD) as usize,argv)]
+        },
 )]
 fn libc_start_main<I: Runtime>(
     io: &mut I,
@@ -184,17 +191,20 @@ fn libc_start_main<I: Runtime>(
     aux: Aux,
     first: usize,
     end: usize,
-) {
-    include!(concat!(env!("MUSL_STARTUP"), "/libc_start.rs"));
+) -> bool {
+    include!(concat!(env!("MUSL_STARTUP"), "/libc_start.rs"))
 }
 
-#[verus_spec(
-    requires old(io).ready(), old(io).log().len() == 0, count <= i32::MAX as u32,
+#[verus_spec(ok =>
+    requires old(io).accepts((p + (count as int + 2) * WORD) as usize,aux),
+        old(io).ready(), old(io).log().len() == 0, count <= i32::MAX as u32,
         p + (count as int + 2) * WORD <= usize::MAX,
         table(first, end, old(io).image().len()),
-    ensures final(io).ready(), final(io).frame() == old(io).frame(), final(io).image() == old(io).image(),
-        reached_rust(final(io).log(), old(io).image(), first, aux, count, (p + WORD) as usize,
-            (p + (count as int + 2) * WORD) as usize),
+    ensures final(io).frame() == old(io).frame(), final(io).image() == old(io).image(),
+        if ok { final(io).ready() && reached_rust(final(io).log(), old(io).image(), first, aux, count, (p + WORD) as usize,
+            (p + (count as int + 2) * WORD) as usize) } else {
+            final(io).trapped() && final(io).log() == seq![Event::LibcInit((p + (count as int + 2) * WORD) as usize,(p + WORD) as usize)]
+        },
 )]
 pub(super) fn static_start<I: Runtime>(
     io: &mut I,
@@ -203,19 +213,22 @@ pub(super) fn static_start<I: Runtime>(
     aux: Aux,
     first: usize,
     end: usize,
-) {
-    include!(concat!(env!("MUSL_STARTUP"), "/start.rs"));
+) -> bool {
+    include!(concat!(env!("MUSL_STARTUP"), "/start.rs"))
 }
 
 // Static PIE uses the same libc entry after relocating the image. __dls2
 // still receives the original stack pointer and passes the same coordinates.
-#[verus_spec(
-    requires old(io).ready(), old(io).log().len() == 0, count <= i32::MAX as u32,
+#[verus_spec(ok =>
+    requires old(io).accepts((sp + (count as int + 2) * WORD) as usize,aux),
+        old(io).ready(), old(io).log().len() == 0, count <= i32::MAX as u32,
         sp + (count as int + 2) * WORD <= usize::MAX,
         table(first, end, old(io).image().len()),
-    ensures final(io).ready(), final(io).frame() == old(io).frame(), final(io).image() == old(io).image(),
-        reached_rust(final(io).log(), old(io).image(), first, aux, count, (sp + WORD) as usize,
-            (sp + (count as int + 2) * WORD) as usize),
+    ensures final(io).frame() == old(io).frame(), final(io).image() == old(io).image(),
+        if ok { final(io).ready() && reached_rust(final(io).log(), old(io).image(), first, aux, count, (sp + WORD) as usize,
+            (sp + (count as int + 2) * WORD) as usize) } else {
+            final(io).trapped() && final(io).log() == seq![Event::LibcInit((sp + (count as int + 2) * WORD) as usize,(sp + WORD) as usize)]
+        },
 )]
 pub(super) fn pie_start<I: Runtime>(
     io: &mut I,
@@ -224,8 +237,8 @@ pub(super) fn pie_start<I: Runtime>(
     aux: Aux,
     first: usize,
     end: usize,
-) {
-    include!(concat!(env!("MUSL_STARTUP"), "/pie_start.rs"));
+) -> bool {
+    include!(concat!(env!("MUSL_STARTUP"), "/pie_start.rs"))
 }
 
 #[verus_spec(base =>

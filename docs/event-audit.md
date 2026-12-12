@@ -6,6 +6,53 @@ For this audit we compared executions that agree on a proposed summary. Can the 
 
 ## Process and descriptor lifetime
 
+**A fork can precede a rejected launch.** A child may already have
+reported a setup error through the private channel. The parent and child
+retain the actual trace at the fork, including the birth, selected stream
+sources and registered supervisor. The [parent session](../proof/native_parent.rs)
+and [child projection](../proof/launch_channel.rs) reject a zero parent
+PID, erased saved mask or action, and erased credentials or working directory.
+The [setup law](../proof/child_setup.rs) checks the fields from that same
+command. The join requires authentic cloned state and faithful packet
+transport. EOF alone cannot distinguish exec from early death.
+
+**Two failures can leave different masks.** A failed internal restore
+can widen the mask. If the wrapper's final restore also fails, the
+immediately preceding mask survives. The [signal law](../src/process/signals.rs)
+checks the entry mask, the union with watched signals, the saved libc view
+and the attempt that determines the residual mask. Allowing arbitrary
+changes on a failed mask syscall invalidates both setup and restoration.
+The [direct](../proof/public_producer_direct.rs) and [scratch-backed](../proof/public_producer.rs)
+paths reject replacing the entry with the blocked mask or losing the
+original log prefix. Preflight rejection never entered signal setup.
+
+**A saved disposition is more than a handler.** Two `SIGCHLD` actions can
+allow the same wait and differ in their mask or restorer. Forgetting those
+fields across a stop prevented the wait proof from carrying the installed
+action forward. Changing the previous-action storage or dropping the
+preservation guarantee on a failed `sigaction` failed the
+[native return proof](../proof/native_signals.rs). It distinguishes the
+caller-visible action at restoration from the result of the later mask call.
+
+**The writer must be new.** The previous reservation proof accepted a claim
+that the returned writer was already in the entry table. Creation took an
+immutable view of the actor and duplication then needed its source to be
+open. [Reservation](../src/files/inputs.rs) now uses the table produced by
+[creation](../proof/response_stage.rs). The stale-writer claim fails, as
+does an extra ignored creation before the real one. This was a gap in the
+model. The production call already opened the file before duplicating it.
+
+**A caller error can have no OS number.** The old in-place law accepted
+replacing the native errno with zero. An independent hook classification
+flag also let the observer treat an arbitrary closure as a lease and infer
+that it must have returned an OS error. The [native attempt](../proof/supervised_command.rs)
+now uses the selected entry of the supplied command. The
+[public adapter](../proof/public_exec.rs) passes only a failure to the
+returning command projection. Both substitutions fail. So do projecting
+a native error to invalid input and resuming after replacement, unwind
+or abort. The user closure supplies its actual outcome, and Rust supplies
+the OS error constructor and its raw-number projection.
+
 The static shim's transfer fixture observes the same PID, working directory,
 raw environment value, and every original argv byte at the vendor, including
 an empty argv[0]. The existing fixture observes all 16 combinations of absent

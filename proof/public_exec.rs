@@ -4,7 +4,7 @@ use crate::caller::{self, CallerState};
 use crate::command_drop::{self, Receipt};
 use crate::command_words::{self, Image};
 use crate::diagnostic_exit::{self, WriteResult};
-use crate::entry::{self, Exec, ExecEvent, Executable};
+use crate::entry::{self, ExecEvent, ExecFailure, Executable};
 use crate::exec_runtime::copy_word;
 use crate::inheritance::{self, DescriptorFlags, DescriptorTable, Hook, HookTarget, Table};
 use crate::native_diagnostic::{self as diag, Linux};
@@ -43,20 +43,21 @@ pub(super) trait Kernel: Linux + InPlace + FormatError<<Self as InPlace>::Error>
     spec fn returned(before: &Self, after: &Self, cmd: Self::Command, updated: Self::Command, error: Self::Error) -> bool;
     spec fn destroyed(before: &Self, after: &Self, cmd: Self::Command) -> bool;
     spec fn invalid_input() -> Self::Error;
+    fn invalid_command() -> (error:Self::Error)
+        ensures error == Self::invalid_input();
     fn observe_process(&self)
         ensures self.tail().pid() > 0, self.tail().pid() == self.frame().0.0;
 
-    // The native call resumes Rust only for a returning error. This adapter
-    // projects that exact Rust error and the state of the same command.
-    fn returned_error(&self, cmd: &mut Self::Command, updated: NativeCommand, end: End<Self::Error>,
-        before: Ghost<Self>) -> (error: Self::Error)
+    // Reborrow the same command after the native attempt. The outcome
+    // is an input to this operation, so it cannot synthesize an error.
+    fn returned_command(&self, cmd: &mut Self::Command, updated: NativeCommand,
+        before: Ghost<Self>, failure: Ghost<Failure<Self::Error>>)
         requires usable(&before@), before@.history().is_prefix_of(self.history()),
             native::refreshed(old(cmd).native(),updated,self.history().skip(before@.history().len() as int)),
-            native::in_place(old(cmd).native(),before@.tail().table(),
-                self.history().skip(before@.history().len() as int),end),
+            native::in_place(&self.tail(),old(cmd).native(),before@.tail().table(),
+                self.history().skip(before@.history().len() as int),End::Failure(failure@)),
         ensures usable(self),
-            end matches End::Failure(failure) && error == project(failure,Self::invalid_input()),
-            Self::returned(&before@,self,*old(cmd),*final(cmd),error),
+            Self::returned(&before@,self,*old(cmd),*final(cmd),project(failure@,Self::invalid_input())),
             final(cmd).identity() == old(cmd).identity(), final(cmd).program() == old(cmd).program(),
             final(cmd).native() == updated;
 
@@ -94,20 +95,41 @@ pub(super) closed spec fn exec_error<K: Kernel>(before: &K, after: &K, command: 
     &&& before.history().is_prefix_of(after.history())
     &&& native::refreshed(command.native(),updated.native(),steps)
     &&& exists|failure: Failure<K::Error>| error == #[trigger] project(failure,K::invalid_input())
-        && native::in_place(command.native(),before.tail().table(),steps,End::Failure(failure))
+        && native::in_place(&after.tail(),command.native(),before.tail().table(),steps,End::Failure(failure))
 }
 
-fn command_exec<K: Kernel>(kernel: &mut K, cmd: &mut K::Command) -> (error: K::Error)
+// Replacement, unwind and abort do not resume the returning Rust path.
+spec fn stopped<K:Kernel>(before:&K, after:&K, command:&K::Command, end:End<K::Error>) -> bool {
+    &&& !(end is Failure) && before.history().is_prefix_of(after.history())
+    &&& native::in_place(&after.tail(),command.native(),before.tail().table(),
+        after.history().skip(before.history().len() as int),end)
+}
+
+fn command_exec<K: Kernel>(kernel: &mut K, cmd: &mut K::Command) -> (r: Result<K::Error,End<K::Error>>)
     requires usable(old(kernel)),
-    ensures usable(final(kernel)), K::returned(old(kernel),final(kernel),*old(cmd),*final(cmd),error),
-        final(cmd).identity() == old(cmd).identity(), final(cmd).program() == old(cmd).program(),
-        exec_error(old(kernel),final(kernel),old(cmd),final(cmd),error),
+    ensures match r {
+        Ok(error) => {
+            &&& usable(final(kernel)) && K::returned(old(kernel),final(kernel),*old(cmd),*final(cmd),error)
+            &&& final(cmd).identity() == old(cmd).identity() && final(cmd).program() == old(cmd).program()
+            &&& exec_error(old(kernel),final(kernel),old(cmd),final(cmd),error)
+        },
+        Err(end) => stopped(old(kernel),final(kernel),old(cmd),end),
+    },
 {
     let ghost before = *kernel;
     let native_command = cmd.native_command();
     kernel.observe_process();
     let (end,native_command) = native::in_place_exec::<K,K::Map>(native_command,kernel);
-    kernel.returned_error(cmd,native_command,end,Ghost(before))
+    match end {
+        End::Failure(failure) => {
+            kernel.returned_command(cmd,native_command,Ghost(before),Ghost(failure));
+            Ok(match failure {
+                Failure::Native(error) => error,
+                Failure::Nul => K::invalid_command(),
+            })
+        },
+        other => Err(other),
+    }
 }
 
 pub(super) closed spec fn command_released<K:Kernel>(before:&K, after:&K, cmd:K::Command) -> bool {
@@ -162,10 +184,12 @@ impl<'a, K: Kernel> Overlay<'a, K> {
             &&& self.kernel.frame() == self.dropped@.frame()
             &&& self.kernel.installed() == self.dropped@.installed()
             &&& self.kernel.image().0 == self.dropped@.image().0
+            &&& crate::native_invocation::guard_attempt(&self.dropped@,&self.kernel,guarded)
             &&& guarded ==> diag::ready(&self.kernel)
             &&& !guarded ==> self.kernel.image() == self.dropped@.image()
         })
         &&& n == 4 ==> self.trace@[2] == ExecEvent::ProtectedDiagnostic(true)
+            && crate::native_invocation::guard_attempt(&self.dropped@,&self.kernel,true)
             && (self.trace@[3] matches ExecEvent::Reported(label, program, error)
             && (self.receipt@ matches Some(r) && {
                 &&& diag::stderr_after(&self.dropped@,&self.kernel)
@@ -183,7 +207,33 @@ impl<'a, K: Kernel> Overlay<'a, K> {
     }
 }
 
-impl<K: Kernel> Exec for Overlay<'_, K> {
+// Only the Ok arm returns an i32 to Rust.
+pub(super) closed spec fn outcome<K:Kernel>(io:&Overlay<K>, command:K::Command, result:Result<i32,End<K::Error>>) -> bool {
+    match result {
+        Ok(code) => code == 127 && io.phases() && entry::overlay_failure(io.events(),command,io.name@),
+        Err(end) => io.trace@.len() == 0 && io.receipt@ is None
+            && stopped(&io.started@,&io.kernel,&command,end),
+    }
+}
+
+fn attempt<K:Kernel>(io:&mut Overlay<K>, mut command:K::Command) -> (r:Result<i32,End<K::Error>>)
+    requires old(io).valid(), old(io).events().len() == 0,
+    ensures outcome(final(io),command,r), final(io).initial() == old(io).initial(),
+        final(io).name@ == old(io).name@,
+{
+    let ghost before = command;
+    let error = include!(concat!(env!("PUBLIC_EXEC"), "/exec.rs"))?;
+    proof {
+        assert(io.started@ == old(io).kernel);
+        assert(exec_error(&io.started@,&io.kernel,&before,&command,error));
+        io.failed = Ghost(io.kernel);
+        io.trace = Ghost(io.trace@.push(ExecEvent::Failed(error,before,command)));
+        assert(io.phases());
+    }
+    Ok(entry::after_failure(io,command,error))
+}
+
+impl<K: Kernel> ExecFailure for Overlay<'_, K> {
     type Error = K::Error;
     type Command = K::Command;
     type Initial = K;
@@ -192,18 +242,6 @@ impl<K: Kernel> Exec for Overlay<'_, K> {
     closed spec fn valid(&self) -> bool { self.phases() }
     closed spec fn events(&self) -> Seq<ExecEvent<Self::Error, Self::Command>> { self.trace@ }
     closed spec fn diagnostic_name(&self) -> Seq<u8> { self.name@ }
-
-    fn exec(&mut self, command: &mut Self::Command) -> (error: Self::Error) {
-        let ghost before = *command;
-        let error = include!(concat!(env!("PUBLIC_EXEC"), "/exec.rs"));
-        proof {
-            assert(self.started@ == old(self).kernel);
-            assert(exec_error(&self.started@,&self.kernel,&before,command,error));
-            self.failed = Ghost(self.kernel);
-            self.trace = Ghost(self.trace@.push(ExecEvent::Failed(error,before,*command)));
-        }
-        error
-    }
 
     fn release(&mut self, command: Self::Command) -> (program: Vec<u8>) {
         let ghost before = command;
@@ -253,27 +291,26 @@ pub(super) struct Tool<F> {
 }
 
 impl<F> Tool<F> {
-    pub(super) fn exec<K: Kernel>(&self, kernel: K, command: K::Command) -> (r: (Overlay<'_, K>, i32))
+    pub(super) fn exec<K: Kernel>(&self, kernel: K, command: K::Command)
+        -> (r: (Overlay<'_, K>, Result<i32,End<K::Error>>, Ghost<K::Command>))
         requires usable(&kernel),
-        ensures r.1 == 127, r.0.phases(), r.0.initial() == kernel,
-            entry::overlay_failure(r.0.events(),command,self.name@),
+        ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name@, r.2@ == command,
+            outcome(&r.0,command,r.1),
     {
+        let ghost supplied = command;
         let mut io = Overlay::new(self.name.as_slice(),kernel);
-        let code = include!(concat!(env!("PUBLIC_EXEC"), "/tool_exec.rs"));
-        (io,code)
+        let result = include!(concat!(env!("PUBLIC_EXEC"), "/tool_exec.rs"));
+        (io,result,Ghost(supplied))
     }
 
     pub(super) fn forward<'a, K: Kernel>(&'a self, kernel: K, word: &PAtomicU8,
-        permission: Tracked<&PermissionU8>) -> (r: (Overlay<'a, K>, i32))
+        permission: Tracked<&PermissionU8>) -> (r: (Overlay<'a, K>, Result<i32,End<K::Error>>, Ghost<K::Command>))
         where K::Command: Image<Inputs=F>
         requires usable(&kernel), !self.vendor@.contains(0u8), word.id() == permission@.id(),
-        ensures r.1 == 127, r.0.phases(), r.0.initial() == kernel,
-            r.0.events()[0] matches ExecEvent::Failed(_, command, _) && {
-                &&& command.program() == self.vendor@
-                &&& exists|state:CallerState| caller::decodes(permission@.value(),state)
-                    && command.settings() == command_words::settings(self.argv0@,state,self.inputs,self.args@.map_values(|w:Vec<u8>| w@))
-                &&& entry::overlay_failure(r.0.events(),command,self.name@)
-            },
+        ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name@,
+            r.2@.program() == self.vendor@, outcome(&r.0,r.2@,r.1),
+            exists|state:CallerState| caller::decodes(permission@.value(),state)
+                && r.2@.settings() == command_words::settings(self.argv0@,state,self.inputs,self.args@.map_values(|w:Vec<u8>| w@)),
     { include!(concat!(env!("PUBLIC_EXEC"), "/forward.rs")) }
 }
 

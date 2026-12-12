@@ -60,7 +60,7 @@ pub(super) open spec fn terminates_on_pipe<K: Invocation>(io: &K) -> bool {
 
 pub(super) open spec fn same_image<K: Invocation>(before: &K, after: &K) -> bool {
     before.image() == after.image() && before.frame().0 == after.frame().0
-        && before.installed() == after.installed()
+        && before.installed() == after.installed() && before.pipe_calls() == after.pipe_calls()
 }
 
 pub(super) trait Linux: Invocation<Auxiliary=Seq<Call>> + Sized {
@@ -215,6 +215,7 @@ pub(super) open spec fn stderr_returned<K: Linux>(before: &K, after: &K) -> bool
     let start = before.frame().1;
     let end = after.frame().1;
     &&& stderr_effect(before,after) && before.image().1 == after.image().1
+    &&& before.pipe_calls() == after.pipe_calls()
     &&& terminates_on_pipe(before) ==> forall|i:int| start.len() <= i < end.len() ==> !(#[trigger] end[i]).broken_pipe
 }
 
@@ -506,7 +507,8 @@ pub(super) closed spec fn printed<K: Linux>(before: &K, after: &K, text: Seq<u8>
 fn report<K: Linux + Formatter>(io: &mut K, name: &[u8], program: Option<&[u8]>, error: Diagnostic)
     -> (r: (Result<(), Error>, Ghost<bool>))
     requires ready(old(io)),
-    ensures stderr_after(old(io),final(io)), printed(old(io),final(io),message(K::spelling(),name@,
+    ensures stderr_after(old(io),final(io)), final(io).pipe_calls() == old(io).pipe_calls(),
+        printed(old(io),final(io),message(K::spelling(),name@,
         match program { Some(p) => Some(p@), None => None },
         match error { Diagnostic::Os(e) => Some(e), Diagnostic::InvalidName => None }),r),
 {
@@ -528,7 +530,8 @@ fn report<K: Linux + Formatter>(io: &mut K, name: &[u8], program: Option<&[u8]>,
 pub(super) fn report_startup<K: Linux + Formatter>(io: &mut K, name: &[u8], error: Option<i32>)
     -> (r: (Result<(), Error>, Ghost<bool>))
     requires ready(old(io)),
-    ensures stderr_after(old(io),final(io)), printed(old(io),final(io),message(K::spelling(),name@,None,error),r),
+    ensures stderr_after(old(io),final(io)), final(io).pipe_calls() == old(io).pipe_calls(),
+        printed(old(io),final(io),message(K::spelling(),name@,None,error),r),
 {
     let observed = match error { Some(e) => Some(Diagnostic::Os(e)), None => None };
     report(io,name,None,startup_error(observed))
@@ -537,7 +540,8 @@ pub(super) fn report_startup<K: Linux + Formatter>(io: &mut K, name: &[u8], erro
 pub(super) fn report_exec<K: Linux + Formatter>(io: &mut K, name: &[u8], program: &[u8], errno: i32)
     -> (r: (Result<(), Error>, Ghost<bool>))
     requires ready(old(io)),
-    ensures stderr_after(old(io),final(io)), printed(old(io),final(io),message(K::spelling(),name@,Some(program@),Some(errno)),r),
+    ensures stderr_after(old(io),final(io)), final(io).pipe_calls() == old(io).pipe_calls(),
+        printed(old(io),final(io),message(K::spelling(),name@,Some(program@),Some(errno)),r),
 { report(io,name,Some(program),Diagnostic::Os(errno)) }
 
 pub(super) proof fn through_guard<K: Linux>(before: &K, guarded: &K, after: &K,

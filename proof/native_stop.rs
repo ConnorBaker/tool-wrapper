@@ -4,6 +4,7 @@ use crate::native_commit::{Abi, musl_return};
 use crate::native_delivery::{Libc, Mask, sigaddset, sigemptyset};
 use crate::native_fcntl::Target;
 use crate::native_pipes::gnu_return;
+use crate::native_task::Current;
 pub(super) use crate::raw_sigaction::Action;
 use crate::raw_sigaction::{self, Restorer, observed_action};
 use crate::raw_signals::{self, effective};
@@ -38,23 +39,18 @@ pub(super) open spec fn raw_observation(log: Seq<Observation>, raw: i64) -> bool
 }
 
 // Signal state is the state observed by the same raw ABI used for setup.
-pub(super) trait Kernel: raw_sigaction::Kernel {
-    spec fn target(&self) -> Target;
-    spec fn pid(&self) -> i64;
-    spec fn tid(&self) -> i64;
+pub(super) trait Kernel: raw_sigaction::Kernel + crate::native_task::Participant {
 
     fn linux_target(&self) -> (target:Target) ensures target == self.target();
 
     fn syscall(&mut self, number:i64, args:[i64;6]) -> (raw:i64)
-        requires admitted_call(old(self).target().abi(),old(self).pid(),old(self).tid(),number,args),
+        requires admitted_call(old(self).target().abi(),old(self).caller() as i64,old(self).caller_tid() as i64,number,args),
         ensures final(self).owner() == old(self).owner(), wake::undrained(old(self).schedule(),final(self).schedule()),
             final(self).disposition(17) == old(self).disposition(17),
-            final(self).target() == old(self).target(),
-            final(self).pid() == old(self).pid(), final(self).tid() == old(self).tid(),
             final(self).blocked() == old(self).blocked(),
             final(self).chronology() == old(self).chronology().push(Observation::StopSyscall(Syscall { number,args,raw })),
             -4095 <= raw <= i32::MAX,
-            raw >= 0 ==> raw == success_value(old(self).target().abi(),old(self).pid(),old(self).tid(),number),
+            raw >= 0 ==> raw == success_value(old(self).target().abi(),old(self).caller() as i64,old(self).caller_tid() as i64,number),
             forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n);
     fn errno(&mut self) -> (error: i32)
         requires raw_observation(old(self).chronology(),-1i64),
@@ -62,8 +58,7 @@ pub(super) trait Kernel: raw_sigaction::Kernel {
             final(self).chronology() == old(self).chronology().push(Observation::ReadErrno(error)),
             unit(old(self).chronology().last()->StopSyscall_0.raw) == Err(error),
             final(self).blocked() == old(self).blocked(),
-            forall|n: i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
-        final(self).target() == old(self).target(), final(self).pid() == old(self).pid(), final(self).tid() == old(self).tid();
+            forall|n: i32| #[trigger] final(self).disposition(n) == old(self).disposition(n);
 }
 
 #[derive(Clone,Copy)]
@@ -115,10 +110,8 @@ spec fn syscall_result(raw:i64) -> Result<i64,i32> {
 }
 
 fn linux_call<K:Kernel>(native:&mut K,number:i64,a:i64,b:i64,c:i64,d:i64,e:i64,f:i64) -> (r:i64)
-    requires admitted_call(old(native).target().abi(),old(native).pid(),old(native).tid(),number,[a,b,c,d,e,f]),
+    requires admitted_call(old(native).target().abi(),old(native).caller() as i64,old(native).caller_tid() as i64,number,[a,b,c,d,e,f]),
     ensures wake::undisturbed(old(native),final(native)),
-        final(native).target() == old(native).target(),
-        final(native).pid() == old(native).pid(), final(native).tid() == old(native).tid(),
         ({
             let event = final(native).chronology().last();
             &&& final(native).chronology() == old(native).chronology().push(event)
@@ -126,7 +119,7 @@ fn linux_call<K:Kernel>(native:&mut K,number:i64,a:i64,b:i64,c:i64,d:i64,e:i64,f
             &&& event->StopSyscall_0.args == [a,b,c,d,e,f]
         }),
         raw_observation(final(native).chronology(),r), -1 <= r <= i32::MAX,
-        r >= 0 ==> r == success_value(old(native).target().abi(),old(native).pid(),old(native).tid(),number),
+        r >= 0 ==> r == success_value(old(native).target().abi(),old(native).caller() as i64,old(native).caller_tid() as i64,number),
         final(native).blocked() == old(native).blocked(),
         forall|n:i32| #[trigger] final(native).disposition(n) == old(native).disposition(n),
 {
@@ -180,7 +173,6 @@ fn only_signal(signal: i32, libc: Libc) -> Mask {
         },
         final(io).blocked() == old(io).blocked(), final(io).disposition(17) == old(io).disposition(17),
         forall|n: i32| #[trigger] final(io).disposition(n) == old(io).disposition(n),
-        final(io).target() == old(io).target(), final(io).pid() == old(io).pid(), final(io).tid() == old(io).tid(),
 )]
 fn check_errno<K: Kernel>(io: &mut K, raw: i32) -> Outcome {
     // The generated production function calls its result argument 'result'.
@@ -189,10 +181,8 @@ fn check_errno<K: Kernel>(io: &mut K, raw: i32) -> Outcome {
 }
 
 #[verus_spec(r =>
-    requires admitted_call(old(native).target().abi(),old(native).pid(),old(native).tid(),number,[args[0],args[1],args[2],0,0,0]),
+    requires admitted_call(old(native).target().abi(),old(native).caller() as i64,old(native).caller_tid() as i64,number,[args[0],args[1],args[2],0,0,0]),
     ensures wake::undisturbed(old(native),final(native)),
-        final(native).target() == old(native).target(),
-        final(native).pid() == old(native).pid(), final(native).tid() == old(native).tid(),
         ({
             let prior = old(native).chronology();
             let log = final(native).chronology();
@@ -202,7 +192,7 @@ fn check_errno<K: Kernel>(io: &mut K, raw: i32) -> Outcome {
             &&& log == prior + syscall_trace(number,[args[0],args[1],args[2],0,0,0],first->StopSyscall_0.raw)
         }),
         final(native).blocked() == old(native).blocked(),
-        r matches Ok(value) ==> value == success_value(old(native).target().abi(),old(native).pid(),old(native).tid(),number),
+        r matches Ok(value) ==> value == success_value(old(native).target().abi(),old(native).caller() as i64,old(native).caller_tid() as i64,number),
 )]
 fn stop_syscall<K: Kernel>(native: &mut K, number: i64, args: [i64; 3]) -> Result<i64, i32> {
     include!(concat!(env!("NATIVE_STOP"), "/syscall.rs"))
@@ -336,7 +326,7 @@ impl<K: Kernel> StopIo for Stop<K> {
             && wake::guarded(&self.native)
     }
 
-    closed spec fn child_signal(&self) -> (bool,usize,u64) {
+    closed spec fn child_signal(&self) -> (bool,crate::signals::KernelAction) {
         wake::child_guard(&self.native)
     }
 
@@ -420,9 +410,9 @@ spec fn queued<K:Kernel>(a:&K,b:&K,signal:i32,result:Outcome) -> bool {
     let second = first + syscall_trace(n.tid,[0i64,0,0,0,0,0],tid);
     &&& log[at] is StopSyscall
     &&& if pid < 0 { log == first && result == unit(pid) } else {
-        &&& pid == a.pid() && log[at + 1] is StopSyscall
+        &&& pid == a.caller() as i64 && log[at + 1] is StopSyscall
         &&& if tid < 0 { log == second && result == unit(tid) } else {
-            &&& tid == a.tid() && log[at + 2] is StopSyscall
+            &&& tid == a.caller_tid() as i64 && log[at + 2] is StopSyscall
             &&& log == second + syscall_trace(n.send,[pid,tid,signal as i64,0,0,0],sent)
             &&& result == unit(sent)
         }

@@ -44,8 +44,10 @@ spec fn map_view(result: Result<PathPrefixMap,Error>) -> Result<Rules,Error> {
 }
 
 impl PathPrefixMap {
-    fn from_environment(environment: &impl Environment) -> (r: Result<Self,Error>)
-        ensures map_view(r) == decoded(lookup(environment.rows(),
+    fn from_environment(environment: &mut impl Environment) -> (r: Result<Self,Error>)
+        ensures final(environment).reads() == old(environment).reads().push(
+            (b"BUILD_PATH_PREFIX_MAP"@, final(environment).reads().last().1)),
+            map_view(r) == decoded(lookup(final(environment).reads().last().1,
             b"BUILD_PATH_PREFIX_MAP"@).unwrap_or(Seq::empty())),
     {
         proof { reveal_byteslit(b"BUILD_PATH_PREFIX_MAP"); }

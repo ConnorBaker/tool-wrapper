@@ -570,19 +570,18 @@ fn dispatch<O: Members, V: FnMut(&[u8])>(
 }
 
 verus! {
-    // An empty selection needs only a valid physical scan. Otherwise the
-    // pinned object parser must open the snapshot and propose valid names.
-    pub(super) open spec fn supported<S:Source>(image:Seq<u8>, first:u64, size:u64) -> bool {
+    // None rejects before delivery. Some(false) stops at the first unusable name.
+    pub(super) open spec fn dispatch_result<S:Source>(image:Seq<u8>, first:u64, size:u64) -> Option<bool> {
         let log = modeled(image,first,size);
         let plan = project(log,image);
         let (start, len) = match plan.table { Some(r) => (r.start, r.size), None => (0u64,0u64) };
         let bytes = image.subrange(start as int,start as int + len);
-        &&& wire(log,image,first,size)
-        &&& (exists|i:int| 0 <= i < plan.entries.len() && (#[trigger] plan.entries[i]).visit) ==> {
-            &&& len <= usize::MAX && start as int + len <= image.len()
-            &&& S::object_accepts(image,size,plan.entries,start,bytes)
-            &&& paths_valid(plan.entries,bytes,S::candidates(image,size,plan.entries,start,bytes))
-        }
+        if !wire(log,image,first,size) { None }
+        else if !(exists|i:int| 0 <= i < plan.entries.len() && (#[trigger] plan.entries[i]).visit) { Some(true) }
+        else if len <= usize::MAX && start as int + len <= image.len()
+            && S::object_accepts(image,size,plan.entries,start,bytes) {
+            Some(paths_valid(plan.entries,bytes,S::candidates(image,size,plan.entries,start,bytes)))
+        } else { None }
     }
     pub(super) open spec fn visited<S:Source>(image:Seq<u8>,
         first:u64, size:u64, entries:Seq<Indexed>, range:Option<TableRange>, paths:Seq<Seq<u8>>, ok:bool) -> bool {
@@ -595,16 +594,16 @@ verus! {
     pub(super) open spec fn finished<S:Source>(image:Seq<u8>,first:u64,size:u64,
         paths:Seq<Seq<u8>>,ok:bool,resources_available:bool) -> bool {
         let plan = project(modeled(image,first,size),image);
-        &&& ok ==> supported::<S>(image,first,size)
-        &&& resources_available && supported::<S>(image,first,size) ==> ok
-        &&& (!ok && paths.len() == 0) || visited::<S>(image,first,size,plan.entries,plan.table,paths,ok)
+        let expected = dispatch_result::<S>(image,first,size);
+        ok || paths.len() > 0 || (resources_available && expected is Some) ==>
+            expected == Some(ok) && visited::<S>(image,first,size,plan.entries,plan.table,paths,ok)
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires first <= size, forall|cb:&mut V,arg:&[u8]| #[trigger] cb.requires((arg,)),
         thin ==> old(io).ready() && first == 8 && old(io).image().len() == size && old(io).image().take(8) == S::thin_magic(),
-    ensures old(io).ready() ==> final(io).ready(),
+    ensures final(io).image() == old(io).image(), old(io).ready() ==> final(io).ready(),
         !thin ==> *final(io) == *old(io) && *final(visitor) == *old(visitor),
         thin ==> visit_reads(old(io).image(),first,size,old(io).history(),final(io).history()),
         thin && old(io).resources_available() && size <= usize::MAX && r is Err ==> r == Err(S::malformed_error()),
