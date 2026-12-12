@@ -49,6 +49,7 @@ runCommand "rust-response-stream" { } ''
     cat <<'EOF'
       invariant
         terminal_read_error(prior_calls, source) is None,
+        prior_calls <= source.reads().len(),
       source.scope() == scope,
         old_contents == buf.bytes(), old_room == buf.room(), valid(buf), r.limit == old_limit,
         collected(source.reads()) == before_reads,
@@ -73,6 +74,7 @@ runCommand "rust-response-stream" { } ''
     cat <<'EOF'
       invariant
         terminal_read_error(prior_calls, source) is None,
+        prior_calls <= source.reads().len(), max_read_size > 0,
       source.scope() == scope,
         valid(buf), start_len == initial.len(),
         initialized(buf, init_until),
@@ -112,6 +114,7 @@ runCommand "rust-response-stream" { } ''
       invariant_except_break terminal_read_error(prior_calls, source) is None,
     invariant
         source.scope() == scope,
+        prior_calls <= source.reads().len(),
         valid(buf), cursor.valid(), cursor.available + cursor.used == buf_len,
         buf.bytes().len() + buf_len <= buf.room(),
         initialized(buf, init_until),

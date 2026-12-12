@@ -60,10 +60,10 @@ sed -n '31,32p;35p;37p' "$reader" | sed \
   -e 's/clear_internal_signals (\&local_newmask);/result = input.word \& !0x180000000u64;/' \
   -e 's/^    }/} }/' > "$out/gnu-mask-argument.rs"
 tr '\n\t' '  ' < "$reader" | sed -n -E \
-  's/.*INTERNAL_SYSCALL_CALL \(rt_sigprocmask, how, newmask, +oldmask, __NSIG_BYTES\).*/io.rt_sigprocmask(nr,how,input,copy_previous,8)/p' > "$out/gnu-mask-call.rs"
+  's/.*INTERNAL_SYSCALL_CALL \(rt_sigprocmask, how, newmask, +oldmask, __NSIG_BYTES\).*/io.rt_sigprocmask(nr,how,input,copy_previous,8,verus_exec_expr!(Ghost(None)))/p' > "$out/gnu-mask-call.rs"
 reader="$musl/src/thread/pthread_sigmask.c"
 grep -Fq 'pthread_sigmask(how, set, old)' "$musl/src/signal/sigprocmask.c"
-sed -n '9s/.*__syscall(SYS_rt_sigprocmask, how, set, old, _NSIG\/8);/io.rt_sigprocmask(nr,how,input,copy_previous,65\/8)/p' \
+sed -n '9s/.*__syscall(SYS_rt_sigprocmask, how, set, old, _NSIG\/8);/io.rt_sigprocmask(nr,how,input,copy_previous,65\/8,verus_exec_expr!(Ghost(None)))/p' \
   "$reader" > "$out/musl-mask-call.rs"
 sed -n -E '12s/old->__bits\[0\] \&= ~(0x[0-9a-f]+)ULL;/previous.word \& !\1u64/p' \
   "$reader" > "$out/musl-mask-saved.rs"
@@ -142,7 +142,7 @@ cat > "$out/musl-action-initial.rs" <<'EOF'
     if input.sa_sigaction > 1 {
         if io.caught_handler(sig) {
             proof_decl! { let ghost before = *io; }
-            let (raw,pending) = io.rt_sigprocmask(mask_number,1,Mask { word:0x300000000 },false,65/8);
+            let (raw,pending) = io.rt_sigprocmask(mask_number,1,Mask { word:0x300000000 },false,65/8,verus_exec_expr!(Ghost(None)));
             proof! {
                 preserves_child_bit(before.blocked(),io.blocked(),raw.word);
                 assert(wake::same_guard(&before,io));

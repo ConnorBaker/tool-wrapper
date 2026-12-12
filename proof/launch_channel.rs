@@ -906,6 +906,7 @@ fn supervised_child_command<
             &&& invocation.hooks@.len() > 1 ==> native_parent::lease_enabled(
                 invocation.hooks@[invocation.hooks@.len()-2],child.table())
             &&& supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(()))
+            &&& installed_hooks(&child,fork@,hooks)
             &&& installed_from_command(&child,fork@)
             &&& installed_override(&child,borrowed(env))
             &&& supervised_command::installed_image(&child).5.0 == directory.pid()
@@ -952,6 +953,15 @@ fn supervised_child_command<
         }};
     }
     include!(concat!(env!("RUST_EXEC_TAIL"), "/supervised-fork-command.rs"))
+}
+
+#[cfg(pinned_response)]
+spec fn installed_hooks<C:Child>(child:&C, fork:native_pipes::ForkFields, hooks:Seq<supervised_command::Effect>) -> bool {
+    if hooks.len() == 0 { true } else {
+        let pipe = hooks.last()->Hook_3.1.1;
+        &&& native_parent::restore_history(fork.1,hooks,(child.table(),pipe))
+        &&& supervised_command::installed_image(child).4 == crate::execvp::installed_pipe(pipe)
+    }
 }
 
 #[cfg(pinned_response)]
@@ -1451,6 +1461,7 @@ fn fork_child<
                 let (child,invocation,hooks) = state@;
                 &&& invocation.fork_fields() == origin@.1
                 &&& supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(()))
+                &&& installed_hooks(&child,origin@.1,hooks)
                 &&& installed_from_command(&child,origin@.1)
                 &&& installed_override(&child,origin@.4)
                 &&& supervised_command::installed_image(&child).5.0 == origin@.0.1

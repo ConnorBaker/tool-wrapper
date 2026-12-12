@@ -6,7 +6,8 @@ pub(super) mod response_open;
 
 use crate::read_budget::{ReadSource, ReadState};
 use crate::response_take::{
-    Buffer, Cursor, Reader, Transfer, collected, read_to_end_capped, terminal_read_error,
+    Buffer, Cursor, Reader, Transfer, collected, reached_eof, read_to_end_capped,
+    terminal_read_error,
 };
 use crate::transfers::{READ_LIMIT, libc::EINTR};
 use vstd::prelude::*;
@@ -54,7 +55,7 @@ pub(super) struct ReadCall<E> {
 impl<E> ReadCall<E> {
     spec fn transfer(self) -> Transfer<E> {
         Transfer {
-            requested: self.available,
+            requested: self.count,
             bytes: match self.reply { Ok(bytes) => bytes, Err(_) => Seq::empty() },
             reply: match self.reply { Ok(_) => Ok(()), Err(error) => Err(error) },
         }
@@ -209,6 +210,7 @@ impl<K: Kernel> File<K> {
             final(self).inner.scope().calls == old(self).inner.scope().calls,
             terminal_read_error(old(self).reads().len(), final(self)) matches Some(e) ==> r == Err(e),
             r matches Ok(bytes) ==> bytes@.len() <= limit &&
+                (bytes@.len() < limit ==> reached_eof(old(self).reads().len(),final(self))) &&
                 collected(final(self).reads()) == collected(old(self).reads()) + bytes@,
     {
         include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/response_read_capped.rs"))

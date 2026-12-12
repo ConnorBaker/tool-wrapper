@@ -122,18 +122,14 @@ pub(super) trait Kernel: StateView {
             final(self).state(n) == send(old(self).state(n),n,old(self).job_control(),raw == 0).0,
             can_return(send(old(self).state(n),n,old(self).job_control(),raw == 0).1,final(self).resumed());
 
-    fn block_signals(&mut self, how: i32, set: u64, Ghost(number): Ghost<i32>) -> (saved: Mask)
-        requires how == SIG_BLOCK, set == APP_MASK || set == u64::MAX,
-        ensures fixed(old(self),final(self)), saved.members() == old(self).state(number).blocked,
-            final(self).chronology() == old(self).chronology(),
-            final(self).state(number) == (State {
-                blocked: blockable(saved.members().union((Mask { word: set }).members())),
-                ..old(self).state(number)
-            });
-
-    fn restore_mask(&mut self, how: i32, set: Mask, Ghost(number): Ghost<i32>)
-        requires how == SIG_SETMASK,
-        ensures fixed(old(self),final(self)), changes_mask(old(self),final(self),number,set.members());
+    // The caller owns the selected pending occurrence across these short
+    // private sections. A restore may observe an intervening arrival.
+    proof fn private_return(&self, prior:&Self, n:i32, call:raw_signals::MaskCall, at:PendingSample)
+        requires self.chronology() == prior.chronology().push(NativeEvent::PrivateMask(call,at,n)),
+            self.owner() == prior.owner(), call.how == 0 || call.how == 2,
+        ensures fixed(prior,self), prior.blocked().members() == blockable(prior.blocked().members()),
+            call.how == 0 ==> prior.state(n).pending ==> self.state(n).pending,
+            call.how == 2 ==> delivery_at_mask(prior,self,n,at);
 }
 
 pub(super) open spec fn same_caller<K: StateView + ?Sized>(before: &K, after: &K) -> bool {
@@ -159,11 +155,41 @@ pub(super) open spec fn can_return(observation: Observation, resumed: bool) -> b
     !(observation is Terminated) && (observation is Stopped ==> resumed)
 }
 
-pub(super) open spec fn changes_mask<K: StateView + ?Sized>(before: &K, after: &K, n: i32, blocked: ISet<i32>) -> bool {
-    let event = settled(State { blocked, ..before.state(n) },n,before.job_control());
-    &&& after.state(n) == event.0
-    &&& after.chronology() == before.chronology().push(NativeEvent::ExitDelivery(event.1))
-    &&& can_return(event.1, after.resumed())
+pub(super) open spec fn private_event<K: StateView + ?Sized>(actor:&K, n:i32, how:i32, set:Mask, event:NativeEvent) -> bool {
+    event == NativeEvent::PrivateMask(raw_signals::raw_call(actor.target(),how,set,how == 0),event->PrivateMask_1,n)
+}
+
+pub(super) open spec fn protected<K:StateView>(before:&K, after:&K, n:i32, word:u64, middle:NativeEvent) -> bool {
+    let prior = before.chronology();
+    let log = after.chronology();
+    let entry = log[prior.len() as int];
+    &&& log == prior.push(entry).push(middle).push(log.last())
+    &&& private_event(before,n,0,Mask { word },entry)
+    &&& private_event(before,n,2,before.blocked(),log.last())
+    &&& after.blocked().members() == before.blocked().members()
+}
+
+fn private_mask<K:Kernel>(io:&mut K, how:i32, input:Mask, save:bool, Ghost(n):Ghost<i32>) -> (saved:Mask)
+    requires how == 0 && save || how == 2 && !save,
+    ensures fixed(old(io),final(io)), final(io).disposition(n) == old(io).disposition(n),
+        final(io).chronology() == old(io).chronology().push(final(io).chronology().last()),
+        private_event(old(io),n,how,input,final(io).chronology().last()),
+        how == 0 ==> saved == old(io).blocked()
+            && (old(io).state(n).pending ==> final(io).state(n).pending)
+            && final(io).state(n).blocked == blockable(saved.members().union(input.members())),
+        how == 2 ==> final(io).state(n).blocked == blockable(input.members())
+            && delivery_at_mask(old(io),final(io),n,final(io).chronology().last()->PrivateMask_1),
+        old(io).blocked().members() == blockable(old(io).blocked().members()),
+{
+    let ghost before = *io;
+    let target = io.linux_target();
+    let opcode = raw_signals::mask_number(target);
+    let (raw,Ghost(at)) = io.rt_sigprocmask(opcode,how,input,save,8,Ghost(Some(n)));
+    proof {
+        io.private_return(&before,n,raw_signals::raw_call(target,how,input,save),at);
+        raw_signals::raw_members(before.blocked(),how,input);
+    }
+    match raw.previous { Some(mask) => mask, None => Mask { word:0 } }
 }
 
 // Unused argument positions are canonical padding in the receipt.
@@ -198,9 +224,12 @@ pub(super) open spec fn send(state: State, n: i32, job_control: bool, succeeded:
 }
 
 pub(super) open spec fn delivery_at_mask<K: StateView + ?Sized>(before: &K, after: &K, n: i32, sample: PendingSample) -> bool {
-    let prior = before.state(n);
+    delivery(before.state(n),after,n,sample,before.job_control())
+}
+
+pub(super) open spec fn delivery<K: StateView + ?Sized>(prior: State, after: &K, n: i32, sample: PendingSample, job_control:bool) -> bool {
     let at = State { pending:sample.signals.contains(n), blocked:after.blocked().members(), ..prior };
-    let (value,event) = settled(at,n,before.job_control());
+    let (value,event) = settled(at,n,job_control);
     &&& prior.pending && prior.blocked.contains(n) ==> at.pending
     &&& value.pending ==> after.state(n).pending
     &&& after.state(n).pending ==> at.blocked.contains(n)
@@ -262,27 +291,21 @@ pub(super) open spec fn reset_disposition(before: State, succeeded: bool) -> usi
     if succeeded { 0 } else { before.disposition }
 }
 
-pub(super) open spec fn abort_settled<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool,
-    native: NativeEvent, pending: bool) -> bool
-{
-    let prior = before.state(n);
-    let updated = State { disposition: reset_disposition(prior,succeeded), pending, ..prior };
-    let (value,event) = settled(updated,n,before.job_control());
-    &&& sampled_pending(n,native->Action_2,succeeded) ==> pending
-    &&& after.state(n) == value
-    &&& after.chronology() == before.chronology().push(native).push(NativeEvent::ExitDelivery(event))
-    &&& can_return(event,after.resumed())
-}
-
 pub(super) open spec fn reset_effect<K: StateView>(before: &K, after: &K, n: i32, succeeded: bool) -> bool {
     &&& fixed(before,after)
     &&& if !abi::admitted(before.libc(),n) {
         !succeeded && unchanged(before,after,n)
     } else {
-        let native = after.chronology()[before.chronology().len() as int];
+        let native = after.chronology()[before.chronology().len() + (if n == SIGABRT { 1int } else { 0int })];
         &&& reset_event(before,n,default_request(before.libc(),n,before.siginterrupt(n)),succeeded,native)
         &&& if n == SIGABRT {
-            exists|queued: bool| #[trigger] abort_settled(before,after,n,succeeded,native,queued)
+            let restored = after.chronology().last()->PrivateMask_1;
+            let disposition = reset_disposition(before.state(n),succeeded);
+            let pending = sampled_pending(n,native->Action_2,succeeded);
+            let state = State { disposition, pending, blocked:blockable(before.state(n).blocked.union((Mask{word:u64::MAX}).members())) };
+            &&& protected(before,after,n,u64::MAX,native)
+            &&& after.state(n).disposition == disposition
+            &&& delivery(state,after,n,restored,before.job_control())
         } else {
             let state = before.state(n);
             &&& after.chronology() == before.chronology().push(native)
@@ -336,17 +359,26 @@ fn install_default<K: Kernel>(io: &mut K, number: i32, input: Action) -> (r: boo
 proof fn finish_reset<K: StateView>(start: &K, pre_action: &K, post_action: &K, end: &K, n: i32, succeeded: bool, input: Action)
     requires abi::admitted(start.libc(),n), input == default_request(start.libc(),n,start.siginterrupt(n)),
         installed_default(pre_action,post_action,n,input,succeeded),
-        fixed(start,pre_action), fixed(post_action,end), start.chronology() == pre_action.chronology(),
+        fixed(start,pre_action), fixed(post_action,end),
         start.state(n).disposition == pre_action.state(n).disposition,
         if n == SIGABRT {
-            pre_action.state(n).blocked.contains(n) && changes_mask(post_action,end,n,start.state(n).blocked)
+            &&& pre_action.state(n).blocked.contains(n)
+            &&& pre_action.chronology() == start.chronology().push(pre_action.chronology().last())
+            &&& private_event(start,n,0,Mask {word:u64::MAX},pre_action.chronology().last())
+            &&& end.chronology() == post_action.chronology().push(end.chronology().last())
+            &&& private_event(post_action,n,2,start.blocked(),end.chronology().last())
+            &&& end.state(n).blocked == start.state(n).blocked
+            &&& end.state(n).disposition == post_action.state(n).disposition
+            &&& delivery_at_mask(post_action,end,n,end.chronology().last()->PrivateMask_1)
         } else { start == pre_action && post_action == end },
     ensures reset_effect(start,end,n,succeeded),
 {
     let native = post_action.chronology().last();
-    assert(native == end.chronology()[start.chronology().len() as int]);
     if n == SIGABRT {
-        assert(abort_settled(start,end,n,succeeded,native,post_action.state(n).pending));
+        assert(native == end.chronology()[start.chronology().len() + 1int]);
+        assert(protected(start,end,n,u64::MAX,native));
+    } else {
+        assert(native == end.chronology()[start.chronology().len() as int]);
     }
 }
 
@@ -417,20 +449,19 @@ pub(super) open spec fn musl_sends<K: StateView>(before: &K, after: &K, n: i32, 
     let initial = before.state(n);
     let start = State { blocked: blockable(initial.blocked.union((Mask { word: APP_MASK }).members())), ..initial };
     let (pending, sent) = send(start,n,before.job_control(),succeeded);
-    let request = after.chronology()[before.chronology().len() as int];
-    let (settled, restored) = settled(State { blocked: initial.blocked, ..pending },n,before.job_control());
-    &&& after.state(n) == settled
+    let request = after.chronology()[before.chronology().len()+1int];
+    &&& protected(before,after,n,APP_MASK,request)
+    &&& after.state(n).disposition == pending.disposition
     &&& sent_to_caller(before,n,request,succeeded)
     &&& !(sent is Terminated)
-    &&& can_return(restored,after.resumed())
-    &&& after.chronology() == before.chronology().push(request).push(NativeEvent::ExitDelivery(restored))
+    &&& delivery(pending,after,n,after.chronology().last()->PrivateMask_1,before.job_control())
 }
 
 fn musl_raise<K: Kernel>(io: &mut K, number: i32) -> (r: Result<(), i32>)
     requires old(io).libc() is Musl, abi::admitted(old(io).libc(),number),
     ensures fixed(old(io),final(io)), final(io).state(number).blocked == old(io).state(number).blocked,
         final(io).state(number).disposition == old(io).state(number).disposition,
-        final(io).chronology().len() == old(io).chronology().len() + 2,
+        final(io).chronology().len() == old(io).chronology().len() + 3,
         musl_sends(old(io),final(io),number,r is Ok),
         !old(io).state(number).blocked.contains(number) ==> !final(io).state(number).pending,
         r is Ok && !old(io).state(number).blocked.contains(number) ==>

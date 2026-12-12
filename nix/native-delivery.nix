@@ -166,11 +166,11 @@ runCommand "linux-native-delivery" { } ''
   protected_action() {
     { echo 'let mut set = Mask { word: 0 };'; cat; } | sed \
       -e 's/if (sig == SIGABRT) {/if number == SIGABRT {/' \
-      -e 's/__block_all_sigs(\&set);/set = io.block_signals(SIG_BLOCK, u64::MAX, Ghost(number));/' \
+      -e 's/__block_all_sigs(\&set);/set = private_mask(io,SIG_BLOCK,Mask { word:u64::MAX },true,Ghost(number));/' \
       -e 's/UNLOCK(__abort_lock);/io.abort_unlock();/' \
       -e 's/LOCK(__abort_lock);/io.abort_lock();/' \
       -e 's/int r = __libc_sigaction *(sig, \(act, oact\|sa, old\));/let ghost pre_action = *io; let r = install_default(io, number, input); let ghost post_action = *io;/' \
-      -e 's/__restore_sigs(\&set);/io.restore_mask(SIG_SETMASK, set, Ghost(number));/' \
+      -e 's/__restore_sigs(\&set);/private_mask(io,SIG_SETMASK,set,false,Ghost(number));/' \
       -e 's/return r;/proof { finish_reset(\&start, \&pre_action, \&post_action, io, number, r, input); } r/' \
       -e '/^$/d' | block
   }
@@ -264,9 +264,9 @@ runCommand "linux-native-delivery" { } ''
     diff -w "$out/protected-sigaction.rs" "$TMPDIR/musl-action"
     sed -n -e '/0xfffffffc7fffffff$/s/^[[:blank:]]*\(.*\)$/\1/p' src/signal/block.c > "$out/musl-app-mask.rs"
     sed -n '9,12p' src/signal/raise.c | sed \
-      -e 's/__block_app_sigs(\&set);/let set = io.block_signals(SIG_BLOCK, APP_MASK, Ghost(number));/' \
+      -e 's/__block_app_sigs(\&set);/let set = private_mask(io,SIG_BLOCK,Mask { word:APP_MASK },true,Ghost(number));/' \
       -e 's/int ret = syscall(SYS_tkill, __pthread_self()->tid, sig);/let tid = io.thread_tid(); let ret = thread_send(io, opcode, [tid as i64,number as i64,0,0,0,0], Ghost(number));/' \
-      -e 's/__restore_sigs(\&set);/io.restore_mask(SIG_SETMASK, set, Ghost(number));/' \
+      -e 's/__restore_sigs(\&set);/private_mask(io,SIG_SETMASK,set,false,Ghost(number));/' \
       -e 's/return ret;/ret/' | block > "$out/musl-raise.rs"
     grep -Eq '^#define __NR_rt_sigtimedwait[[:space:]]+137$' arch/aarch64/bits/syscall.h.in
     grep -Eq '^#define __NR_rt_sigtimedwait[[:space:]]+128$' arch/x86_64/bits/syscall.h.in

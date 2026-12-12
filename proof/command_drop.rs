@@ -15,6 +15,7 @@ verus! {
 
 pub(super) enum Effect {
     Caller(int,Option<Stop>),
+    Restore,
     Lease(Calls<Error>, DescriptorTable, Seq<usize>),
     Supervisor,
 }
@@ -53,7 +54,7 @@ pub(super) closed spec fn callback(entry:CommandHook, step:Receipt) -> bool {
             } else { calls.len() == 0 && marked == step.0 }
             &&& retired(hook.owners(),priors,marked,step.2)
         },
-        (CommandHook::Supervisor(_),Effect::Supervisor) => step.0 == step.2,
+        (CommandHook::Restore(_),Effect::Restore) | (CommandHook::Supervisor(_),Effect::Supervisor) => step.0 == step.2,
         _ => false,
     }
 }
@@ -251,6 +252,7 @@ fn drop_box<K:Runtime>(flags:&mut LinuxFlags<K,Lease>, entry:&mut CommandHook)
             proof { retain(&old(flags).0,&before_close,&flags.0); }
             (Ghost(Effect::Lease(calls,marked,prior@)),None)
         },
+        CommandHook::Restore(_) => (Ghost(Effect::Restore),None),
         CommandHook::Supervisor(_) => (Ghost(Effect::Supervisor),None),
     };
     (Ghost((before,result@,flags.table())),stop)

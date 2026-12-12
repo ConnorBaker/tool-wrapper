@@ -448,28 +448,30 @@ pub(super) open spec fn prefix_closed(table: DescriptorTable,state: CallerState,
     crate::inheritance::after_flags(table, |fd:u32| fd < stop && state.closed_stdio@[fd as int], true)
 }
 
+pub(super) open spec fn restore_effect(before:Image, after:Image, state:CallerState, result:Result<(),i32>) -> bool {
+    match result {
+        Ok(()) => after == (prefix_closed(before.0,state,3),
+            if state.sigpipe_ignored { libc::SIG_IGN } else { before.1 }),
+        Err(_) => after.1 == before.1 && exists|stop:u32| (if stop < 3 { state.closed_stdio@[stop as int] }
+            else { stop == 3 && state.sigpipe_ignored })
+            && after.0 == #[trigger] prefix_closed(before.0,state,stop),
+    }
+}
+
 pub(super) fn call_restore<K:Linux>(kernel:K,state:CallerState) -> (r:(K,Result<(),i32>))
     requires !(kernel.errno_state() is Pending), kernel.image().1 != libc::SIG_ERR, kernel.installed() is None,
     ensures !(r.0.errno_state() is Pending), r.0.image().1 != libc::SIG_ERR,
         r.0.installed() is None,
         r.0.frame() == kernel.frame(),
         r.1 matches Err(e) ==> r.0.errno_state() == Errno::Read(e),
-        r.1 is Ok ==> r.0.image() == (
-            prefix_closed(kernel.image().0,state,3),
-            if state.sigpipe_ignored { libc::SIG_IGN } else { kernel.image().1 },
-        ),
-        r.1 is Err ==> exists|stop: u32| 0 <= stop <= 3 &&
-            r.0.image().0 == #[trigger] prefix_closed(kernel.image().0,state,stop)
-            && r.0.image().1 == kernel.image().1,
+        restore_effect(kernel.image(),r.0.image(),state,r.1),
 {
     let (io,result) = restore(kernel,state);
     proof {
         use_type_invariant(&io);
         let boundary = match io.failed() { Some((fd,_)) => fd, None => 3 };
         assert(io.kernel.image().0 == prefix_closed(kernel.image().0,state,boundary));
-        assert(result is Err ==> exists|stop: u32| 0 <= stop <= 3 &&
-            io.kernel.image().0 == #[trigger] prefix_closed(kernel.image().0,state,stop)
-            && io.kernel.image().1 == kernel.image().1);
+        assert(restore_effect(kernel.image(),io.kernel.image(),state,result));
     }
     (io.kernel,result)
 }

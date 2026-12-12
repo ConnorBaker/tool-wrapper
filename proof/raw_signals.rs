@@ -89,6 +89,19 @@ proof fn special_members()
     }
 }
 
+pub(crate) proof fn raw_members(before:Mask,how:i32,input:Mask)
+    requires usable(how),
+    ensures ({
+        let set = input.members().difference(unblockable());
+        changed(before,how,input).members() =~= if how == 0 { before.members().union(set) }
+            else if how == 1 { before.members().difference(set) } else { set }
+    }),
+{
+    special_members();
+    word_members(input,Mask { word:0x40100u64 });
+    word_members(before,Mask { word:input.word & !0x40100u64 });
+}
+
 pub(crate) proof fn mask_members(target:Target,before:Mask,how:i32,input:Mask,want:bool)
     requires usable(how),
     ensures mask_call(target,how,input,want).input.members() =~=
@@ -106,10 +119,7 @@ pub(crate) proof fn mask_members(target:Target,before:Mask,how:i32,input:Mask,wa
     special_members();
     word_members(input,Mask { word:0x180000000u64 });
     word_members(before,Mask { word:0x380000000u64 });
-    let word = mask_call(target,how,input,want).input;
-    word_members(word,Mask { word:0x40100u64 });
-    let filtered = Mask { word:word.word & !0x40100u64 };
-    word_members(before,filtered);
+    raw_members(before,how,mask_call(target,how,input,want).input);
 }
 
 fn gnu_input(input:Mask) -> (r:Mask)
@@ -150,13 +160,23 @@ pub(crate) struct MaskCall {
     pub(crate) bytes:usize,
 }
 
-pub(crate) open spec fn mask_call(target:Target,how:i32,input:Mask,copy_previous:bool) -> MaskCall {
+pub(crate) open spec fn raw_call(target:Target,how:i32,input:Mask,copy_previous:bool) -> MaskCall {
     MaskCall {
         number: if target.abi() is Arm { 135 } else { 14 },
-        how,
-        input: match target { Target::Gnu(_) => Mask { word:input.word & !0x180000000u64 }, _ => input },
-        copy_previous, bytes:8,
+        how, input, copy_previous, bytes:8,
     }
+}
+
+pub(crate) open spec fn mask_call(target:Target,how:i32,input:Mask,copy_previous:bool) -> MaskCall {
+    let actual = match target { Target::Gnu(_) => Mask { word:input.word & !0x180000000u64 }, _ => input };
+    raw_call(target,how,actual,copy_previous)
+}
+
+pub(crate) fn mask_number(target:Target) -> (nr:u32)
+    ensures nr == if target.abi() is Arm { 135u32 } else { 14u32 },
+    no_unwind
+{
+    match target.architecture() { Abi::Arm => pinned!("arm-mask-number"), Abi::X86 => pinned!("x86-mask-number") }
 }
 
 pub(crate) struct RawMask {
@@ -168,12 +188,16 @@ pub(crate) trait MaskKernel: Timeline {
     // After copy-in the kernel updates the mask before copy-out. Pending
     // membership is sampled at that effect, before entering user handlers.
     // Input is initialized and optional output is writable.
-    fn rt_sigprocmask(&mut self, number:u32, how:i32, input:Mask, copy_previous:bool, bytes:usize)
+    fn rt_sigprocmask(&mut self, number:u32, how:i32, input:Mask, copy_previous:bool, bytes:usize,
+        Ghost(private):Ghost<Option<i32>>)
         -> (r:(RawMask,Ghost<PendingSample>))
-        requires usable(how),
+        requires usable(how), private is Some ==> bytes == 8 && (how == 0 && copy_previous || how == 2 && !copy_previous),
         ensures -4095 <= r.0.word <= 0,
-            final(self).chronology() == old(self).chronology().push(
-                Observation::Mask(MaskCall { number,how,input,copy_previous,bytes },r.0.word,r.1@)),
+            private is Some ==> r.0.word == 0,
+            final(self).chronology() == old(self).chronology().push({
+                let call = MaskCall { number,how,input,copy_previous,bytes };
+                if private is Some { Observation::PrivateMask(call,r.1@,private->Some_0) } else { Observation::Mask(call,r.0.word,r.1@) }
+            }),
             bytes != 8 ==> r.0.word == -22,
             final(self).blocked() == if r.0.word == 0 { changed(old(self).blocked(),how,input) } else { old(self).blocked() },
             r.0.previous == if r.0.word == 0 && copy_previous { Some(old(self).blocked()) } else { None },
@@ -231,7 +255,7 @@ pub(crate) fn change_mask<K:MaskKernel>(io:&mut K,target:Target,how:i32,input:Ma
     }),
     no_unwind
 {
-    let nr = match target.architecture() { Abi::Arm => pinned!("arm-mask-number"), Abi::X86 => pinned!("x86-mask-number") };
+    let nr = mask_number(target);
     let (raw,pending) = match target {
         Target::Gnu(_) => {
             let input = gnu_input(input);

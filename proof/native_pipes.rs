@@ -108,12 +108,14 @@ impl OpenFile for Lease {
 
 pub(super) enum CommandHook {
     Caller(Ghost<int>),
+    Restore(crate::caller::CallerState),
     Lease(Hook<Lease>),
     Supervisor(ChildSetup<Mask,Action>),
 }
 
 pub(super) enum Capture {
     Caller(int),
+    Restore(crate::caller::CallerState),
     Lease(Seq<Arc<Lease>>),
     Supervisor(ChildSetup<Mask,Action>),
 }
@@ -132,6 +134,7 @@ impl CommandHook {
     pub(super) open spec fn capture(&self) -> Capture {
         match self {
             Self::Caller(key) => Capture::Caller(key@),
+            Self::Restore(state) => Capture::Restore(*state),
             Self::Lease(hook) => Capture::Lease(hook.owners()),
             Self::Supervisor(setup) => Capture::Supervisor(*setup),
         }
@@ -197,8 +200,7 @@ impl Command {
     pub(super) open spec fn tool_caller(&self,restore:Option<crate::caller::CallerState>) -> bool {
         &&& self.hooks@.len() == self.captures().len() + (if restore is Some { 1int } else { 0int })
         &&& match restore {
-            Some(state) => self.hooks@.len() > 0 && (self.hooks@[0] matches CommandHook::Caller(key)
-                && 0 <= key@ < 16 && crate::caller::decodes(key@ as u8,state)),
+            Some(state) => self.hooks@.len() > 0 && self.hooks@[0] == CommandHook::Restore(state),
             None => self.hooks@.len() == 0 || self.hooks@[0] is Lease,
         }
     }
@@ -217,10 +219,9 @@ impl Command {
     {
         let mut hooks = Vec::new();
         if let Some(state) = restore {
-            let key = crate::caller::pack(state);
             let ghost prior = hooks@;
-            hooks.push(CommandHook::Caller(Ghost(key as int)));
-            proof { prior.lemma_filter_push(CommandHook::Caller(Ghost(key as int)),|h:CommandHook| h is Lease); }
+            hooks.push(CommandHook::Restore(state));
+            proof { prior.lemma_filter_push(CommandHook::Restore(state),|h:CommandHook| h is Lease); }
         }
         let ghost caller = hooks@;
         proof {

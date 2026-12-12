@@ -83,7 +83,12 @@ borrowed-buffer read. Each call lowers the remaining allowance by exactly
 the bytes it receives. Exhausting the allowance prevents another underlying
 read. The pinned collector appends those bytes in their observed order,
 including bytes already received when an error stops collection. A terminal
-read error returns its original cause after that commit. On success the count is exactly the appended prefix length. The production response wrapper returns that prefix or forwards the error.
+read error returns its original cause after that commit. On success the
+count is exactly the appended prefix length. A success short of the cap
+requires a final successful zero-byte reply to a positive-size request
+from this collection. In particular, receiving precisely the measured
+length still requires an EOF probe whenever the cap exceeds that length.
+The production response wrapper returns that prefix or forwards the error.
 The pinned Unix `FileDesc` branches each issue one same-descriptor `read`
 with the available length capped at `ssize_t::MAX`. A successful stack
 read exposes exactly the reported prefix. A successful buffered read
@@ -1186,6 +1191,11 @@ completed release and reports every other failure with its original errno.
 The pinned GNU close exposes a raw interruption as an interrupted close.
 Musl translates the same raw interruption to success. Both paths consume
 the same descriptor once and permit a successful edit report.
+On a rejected open identity, a preparation failure or an editor error,
+Rust drops the still-owned file once after the last direct operation.
+The slot continues to name the opened description through cleanup, including
+the unlink reply. A drop error cannot replace the earlier failure.
+An explicit close leaves no second owner to drop.
 A successful release makes no durability claim.
 [Direct-edit protocol](../src/files/direct.rs)
 [Linux unlink](https://man7.org/linux/man-pages/man2/unlink.2.html)
@@ -1736,8 +1746,13 @@ and `SIGSTOP` reject a request to install a disposition. The syscall-time
 pending sample is distinct from the pending set observed after return. A
 sampled occurrence that survives the reset remains pending across a
 continuously blocked interval when nobody else consumes it.
-Returning internal mask and lock operations are assumed to complete under
-stable ownership. The observation summarizes delivery of the selected
+Each private block saves the unfiltered kernel mask and each private
+restore uses that exact word with no output buffer. The raw history must
+place both operations around the protected action or send. These libc
+helpers ignore errors. This law relies on valid storage and successful
+private mask calls, since a failed save need not initialize the word the
+helper restores. Returning lock operations require stable ownership.
+The observation summarizes delivery of the selected
 signal at each reached mask or send boundary. Its libc must admit the number
 to a singleton set before applying that set or raising the
 signal. A raw wait word can name a number from 1 through 126. GNU libc

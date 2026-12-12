@@ -10,6 +10,11 @@ pub(super) struct Transfer<E> {
     pub(super) reply: Result<(), E>,
 }
 
+// A positive EOF probe must reach Linux with a positive count.
+pub(super) open spec fn requested(capacity: usize) -> usize {
+    if capacity <= i64::MAX as usize { capacity } else { i64::MAX as usize }
+}
+
 // A cursor view represents the remaining extent and the initialized prefix
 // committed by the reader. The memory implementation of the borrow is trusted.
 pub(super) struct Cursor {
@@ -100,7 +105,7 @@ pub(super) trait Reader {
             final(self).scope() == old(self).scope(),
             final(buf).len() == old(buf).len(),
             final(self).reads() == old(self).reads().push(Transfer {
-                requested: max,
+                requested: requested(max),
                 bytes: match r { Ok(n) => final(buf)@.take(n as int), Err(_) => Seq::empty() },
                 reply: match r { Ok(_) => Ok(()), Err(e) => Err(e) },
             }),
@@ -117,7 +122,7 @@ pub(super) trait Reader {
             final(buf).available + final(buf).used == old(buf).available + old(buf).used,
             final(buf).bytes@.take(old(buf).used as int) == old(buf).bytes@,
             final(self).reads() == old(self).reads().push(Transfer {
-                requested: old(buf).available, reply: r,
+                requested: requested(old(buf).available), reply: r,
                 bytes: final(buf).bytes@.skip(old(buf).used as int),
             }),
             r matches Err(e) && Self::retryable(e) ==>
@@ -134,6 +139,14 @@ pub(super) closed spec fn terminal_read_error<R:Reader>(prior: nat, source: &R) 
     }
 }
 
+pub(super) open spec fn reached_eof<R:Reader>(prior: nat, source: &R) -> bool {
+    let reads = source.reads();
+    &&& reads.len() > prior
+    &&& reads.last().requested > 0
+    &&& reads.last().reply is Ok
+    &&& reads.last().bytes.len() == 0
+}
+
 struct Take {
     limit: u64,
 }
@@ -145,7 +158,7 @@ impl Take {
             end.reads() == start.reads() && bytes.len() == 0 && r == Ok(())
         } else {
             end.reads() == start.reads().push(Transfer {
-                requested: if before.limit < capacity { before.limit as usize } else { capacity },
+                requested: requested(if before.limit < capacity { before.limit as usize } else { capacity }),
                 bytes, reply: r,
             })
         }
@@ -239,7 +252,10 @@ const DEFAULT_BUF_SIZE: usize = include!(concat!(env!("RUST_RESPONSE_STREAM"), "
 fn small_probe_read<R:Reader,B:Buffer<R::Error>>(r: &mut Take, source: &mut R, buf: &mut B,
     Ghost(prior_calls): Ghost<nat>) -> (result: Result<usize, R::Error>)
     requires valid(old(buf)), terminal_read_error(prior_calls, old(source)) is None,
+        prior_calls <= old(source).reads().len(),
     ensures valid(final(buf)), final(buf).room() >= old(buf).room(),
+        prior_calls <= final(source).reads().len(),
+        result == Ok(0usize) && final(r).limit > 0 ==> reached_eof(prior_calls,final(source)),
         terminal_read_error(prior_calls, final(source)) matches Some(e) ==> result == Err(e),
         final(source).scope() == old(source).scope(),
         accounts(final(r), final(source), final(buf), old(buf).bytes(), collected(old(source).reads()),
@@ -249,6 +265,7 @@ fn small_probe_read<R:Reader,B:Buffer<R::Error>>(r: &mut Take, source: &mut R, b
             Err(_) => final(buf).bytes() == old(buf).bytes(),
         },
 {
+    assert((i64::MAX as usize) > 0usize) by (bit_vector);
     let ghost old_contents = buf.bytes();
     let ghost old_room = buf.room();
     let ghost scope = source.scope();
@@ -262,11 +279,13 @@ fn default_read_to_end<R: Reader, B: Buffer<R::Error>>(r: &mut Take, source: &mu
     -> (result: Result<usize, R::Error>)
     requires valid(old(buf)),
     ensures valid(final(buf)), final(source).scope() == old(source).scope(),
+        result is Ok && final(r).limit > 0 ==> reached_eof(old(source).reads().len(),final(source)),
         terminal_read_error(old(source).reads().len(), final(source)) matches Some(e) ==> result == Err(e),
         accounts(final(r), final(source), final(buf), old(buf).bytes(), collected(old(source).reads()),
             old(r).limit, Seq::<u8>::empty()),
         result matches Ok(n) ==> final(buf).bytes().len() == old(buf).bytes().len() + n,
 {
+    assert((i64::MAX as usize) > 0usize) by (bit_vector);
     let ghost initial = buf.bytes();
     let ghost prior_calls = source.reads().len();
     let ghost scope = source.scope();
@@ -281,6 +300,7 @@ pub(super) fn read_to_end_capped<R:Reader,B:Buffer<R::Error>>(source: &mut R, li
     requires old(buf).bytes().len() == 0, old(buf).room() == 0,
     ensures final(source).scope() == old(source).scope(),
         final(buf).bytes().len() <= limit,
+        r is Ok && final(buf).bytes().len() < limit ==> reached_eof(old(source).reads().len(),final(source)),
         terminal_read_error(old(source).reads().len(), final(source)) matches Some(e) ==> r == Err(e),
         collected(final(source).reads()) == collected(old(source).reads()) + final(buf).bytes(),
         r matches Ok(n) ==> final(buf).bytes().len() == n,

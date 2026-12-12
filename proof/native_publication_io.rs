@@ -243,7 +243,7 @@ pub(super) fn output_paths(stage:Reserved<Vec<u8>,TempDir>) -> (r:Reserved<Outpu
 type EditResult = Result<Result<(),Error>,Error>;
 type Report<P,C> = Event<P,File,C,Error>;
 
-pub(super) closed spec fn retains<I:Observations>(before:&I, after:&I, fd:i32) -> bool {
+pub(super) open spec fn retains<I:Observations>(before:&I, after:&I, fd:i32) -> bool {
     &&& carries_slots(before,after)
     &&& has_slot(current_slots(before),fd) ==>
         forall|i:int| before.history().len() <= i <= after.history().len() ==>

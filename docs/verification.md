@@ -1024,7 +1024,7 @@ The [simplification review](./simplification.md) records earlier experiments and
 | Library response adapter | The exact public `visit_until` and `rewrite_until` result branches follow the recursive session from the original arguments, byte budget and empty owners. Every raw group, callback, field, read, encoding and stage reply has one occurrence. Their history determines the returned argv and the retained owners. Successful traversal covers the entire argv and all reached lists. Each staged image comes from its own observed file record and completed child argv, with the retained descriptor supplying the exact slot and bytes. The source-linked group, callback, field and encoder projections establish the request operands and returned observations. Skipping a final group, fabricating a successful stage or discarding the field separator fails Verus. | The composition uses the native observations and the contracts of `Syntax`, the caller callback, Rust allocation and descriptor ownership, Unix path operations, and Linux. The public run takes no schedule of future replies. Kani covers bounded reference counts and failures. [Public and native refinement](../proof/response_walker.rs) · [Session](../src/response/replay.rs) · [History law](../src/response/render.rs) · [Owner checks](../proof/response_owners.rs) |
 | Native environment lookup | The fixed map key goes through the pinned short-key conversion, GNU and musl lookup under the Rust read guard, and the owned C-string byte copy. The lookup preserves the first exact match. Absence and an empty value yield an empty path map. Non-UTF-8 bytes go to the same decoder as explicit input. Returning the separator or keeping the terminal NUL fails the proof. [Domain law](./design.md#denotational-design) · [Public entry](../proof/public_values.rs) · [Native lookup](../proof/public_values_environment.rs) | The environment array and counters remain stable while the Rust read guard is held. Each admitted entry points to a live terminated C string. External mutators bypassing the Rust lock are outside this contract. |
 | Native current directory and mapped identity | The pinned Unix `current_dir` adapter retries only a range error with increasing space. It returns the exact initialized path bytes from the first successful libc query, or the first other errno. Public remapping performs no identity lookup after a terminal query error. When remapping reaches the lookup pair, it compares the followed device and inode of `.` and the absolute nominee. [Domain law](./design.md#denotational-design) · [Source sharing](../nix/public-files.nix) · [Public composition](../proof/public_files.rs) | Libc supplies a valid, NUL-terminated, canonical absolute directory spelling on success. The conditional progress premise is finite range errors with available allocation. Linux supplies directory status. The directory and relevant bindings must stay stable through the identity comparison. |
-| Native response input | The actual regular-read entry composes the pathname check, exact Rustix open requests, descriptor mode check, measure, rewind, bounded stream and release. The shared raw Rustix stat proof ties the followed pathname, descriptor, regular mode and returned file version to the production call sites on aarch64 and x86-64. The pinned open loop links to the shared raw Rustix request on both architectures. It retries the exact path, flags and mode on the raw `EINTR` reply, converts the terminal errno and adopts the returned slot through the pinned Rustix and std conversions. Descriptor status rejection or failure releases the same opened handle and returns the original error. Each pinned seek and read preserves descriptor identity and the terminal errno. The capped collector establishes the exact initialized prefixes and their ordered append. The pinned reuse of the open retry and both read retry loops consumes a natural interruption rank, and the collector must consume part of the actual `Take` budget on every continuing iteration. Using no-follow for the initial lookup, mutating the mode predicate, omitting `O_CLOEXEC`, adopting a different slot, or omitting release fails the proof. The GNU fixture distinguishes the pathname check, open flags and descriptor check and injects failures before the first seek and after a positive read prefix. | The native admission proof assumes C-string admission, a live open descriptor, truthful Linux stat replies, transfer of ownership on a nonnegative open reply and Linux close. The read and seek context must bind to the same owner. The stream assumes Linux seek and read, the live open file description, and the borrowed-buffer, Vec and allocator contracts. For progress, each primitive invocation must return and consecutive `EINTR` replies must be finite for the repeated request. The proof admits an arbitrary new interruption rank after a successful read. [Progress law](./io-model.md#file-reads) · [Counterexample](./event-audit.md#files-and-byte-processing) · [Admission](../proof/response_open.rs) · [Raw observations](../proof/response_input.rs) · [Capped collector](../proof/response_take.rs) · [Linux trace](../nix/tests/response.py) |
+| Native response input | The actual regular-read entry composes the pathname check, exact Rustix open requests, descriptor mode check, measure, rewind, bounded stream and release. The shared raw Rustix stat proof ties the followed pathname, descriptor, regular mode and returned file version to the production call sites on aarch64 and x86-64. The pinned open loop links to the shared raw Rustix request on both architectures. It retries the exact path, flags and mode on the raw `EINTR` reply, converts the terminal errno and adopts the returned slot through the pinned Rustix and std conversions. Descriptor status rejection or failure releases the same opened handle and returns the original error. Each pinned seek and read preserves descriptor identity and the terminal errno. The capped collector establishes the exact initialized prefixes and their ordered append. Success below the cap requires a final zero-byte success on a positive Linux read count during this collection. Returning the initial positive stack probe as the entire input fails that postcondition. The pinned reuse of the open retry and both read retry loops consumes a natural interruption rank, and the collector must consume part of the actual `Take` budget on every continuing iteration. Using no-follow for the initial lookup, mutating the mode predicate, omitting `O_CLOEXEC`, adopting a different slot, or omitting release fails the proof. The GNU fixture distinguishes the pathname check, open flags and descriptor check and injects failures before the first seek and after a positive read prefix. | The native admission proof assumes C-string admission, a live open descriptor, truthful Linux stat replies, transfer of ownership on a nonnegative open reply and Linux close. The read and seek context must bind to the same owner. The stream assumes Linux seek and read, the live open file description, and the borrowed-buffer, Vec and allocator contracts. For progress, each primitive invocation must return and consecutive `EINTR` replies must be finite for the repeated request. The proof admits an arbitrary new interruption rank after a successful read. [Progress law](./io-model.md#file-reads) · [Counterexample](./event-audit.md#files-and-byte-processing) · [Admission](../proof/response_open.rs) · [Raw observations](../proof/response_input.rs) · [Capped collector](../proof/response_take.rs) · [Linux trace](../nix/tests/response.py) |
 | Native response staging | The actual `stage_encoded` call composes exact Rustix memfd creation and low-slot duplication with the pinned signed descriptor and errno conversion, the standard-library positioned-write loop, and consuming close. Staging commits any returning sequence of acknowledged write prefixes in order, keeps the offset unchanged, and registers only a completed image. Write and duplicate failures release the candidate and preserve the original error and earlier owners. The GNU fixture distinguishes the encoded bytes and offset, and injects failed creation, failed write and zero progress. | Linux supplies allocation of a fresh slot and open file description, live same-description duplication, truthful buffered writes and slot release. Linux transfers an owned slot matching each nonnegative return. Rust ownership adoption, memory and `Arc`, and successful allocation remain premises. The recursive public refinement uses these stage results together with its observed child words and preserved file occurrence. [Native stages](../proof/response_stage.rs) · [Storage law](../src/files/staged.rs) · [GNU fixture](../nix/tests/response.py) |
 | Nixpkgs CUDA response syntax | Which inputs and read failures have the same meaning for the installed vendor and the wrapper? The library verifies field traversal and splices. The wrapper accepts terminal NUL padding based on vendor comparisons. The vendor's treatment of interior NULs depends on physical read boundaries. | Establish the vendor grammar for a wider domain of byte spellings and I/O outcomes. The shared loader requires regular files. [Traversal](../src/response/paths.rs) · [CUDA adapter semantics](https://github.com/ConnorBaker/nixpkgs/blob/cuda-tool-wrappers-rust-deps/pkgs/development/cuda-modules/wrapper/README.adapters.md) |
 | Tujob argument scanner | A mutable response-file lookup, including a missing file, causes a successful scan to decline reuse. A real GCC fixture previously accepted a nested response file as a reusable step. | To admit reusable steps with response files, make scan, probe and replay consume the same immutable bytes. Compare cached and fresh successful and failed reads under that guarantee. [Consumer evidence](#boundary-investigation-december-2026) |
@@ -1773,8 +1773,12 @@ request, raw word and pending sample. A blocked occurrence that survives
 installation remains available across a continuously blocked interval
 with exclusive receipt. For `SIGABRT` the returning restoration settles
 the selected occurrence using the saved mask. The GNU `siginterrupt`
-state read, abort lock, internal mask operations and kernel delivery
-remain environmental contracts. Omitting GNU's singleton handler mask
+state read, abort lock and kernel delivery remain environmental contracts.
+The private mask calls use the same raw syscall model as public unblock.
+The proof checks the full unfiltered input, output request, syscall
+number, width, ordering and restoration of the saved word. Both libcs
+ignore the private replies. These calls require successful kernel
+operations with valid storage. Public unblock can still fail. Omitting GNU's singleton handler mask
 from the extracted action fails the exact request check.
 The public unblock uses the shared raw mask adapter and records the
 singleton kernel set, null output, raw reply and pending sample. The
@@ -3352,7 +3356,7 @@ Ignoring the configured cwd fails the public postcondition.
 The extracted `Tool::supervise` body passes the tool's stored arguments to
 the pinned command builder and moves its native command line and staged
 hook owners into native supervision. The command retains its argument
-order, embedded-NUL indication and selected caller-hook key at the call to
+order, embedded-NUL indication and captured caller state at the call to
 `run_then`. Substituting an empty argument slice in the public method
 fails the image postcondition. Supervision uses no scratch owner. A
 separate lemma admits that case for any descriptor table. It rejected
@@ -3365,7 +3369,7 @@ signal observations.
 
 For every admitted child, the pinned fork fields preserve the original
 program, argv, credentials, cwd and supplied hooks in order, including the
-caller-state key. The shared `HookTarget` law appends the captured owner of
+caller state. The shared `HookTarget` law appends the captured owner of
 the actual duplicate on a borrowed-lease launch. Removing the final
 supervisor registration from the observed fork fields must recover
 exactly that image. The native `run_command` proof retains this evidence
@@ -3373,7 +3377,32 @@ through child release and any returned diagnostic. Changing cwd in the
 group-configuration adapter fails the image-preservation postcondition.
 Inserting an extra caller hook before lease registration preserves the
 lease-capture list and fails the exact hook-append law.
-The child callback's effects remain a separate contract.
+
+The built-in restoration capture is the actual `CallerState`, distinct
+from arbitrary callback identities. At each visited index, the pinned
+child visitor records both descriptor and SIGPIPE images on the same
+child actor. The direct and supervised loops retain the chain from
+entry to return and stop on the first error. The native restoration
+adapter proves the selected close-on-exec prefix, the conditional SIGPIPE
+change and the returned errno. Dropping this value leaves the descriptor
+table unchanged. Clearing the ignored bit at the native restore call fails the
+restoration law. On successful supervised exec, the last visited image supplies the
+descriptor table and the SIGPIPE input to Linux's disposition projection.
+
+The proof assumes the live child views agree at callback boundaries,
+environment pointer writes preserve SIGPIPE and Linux implements the
+descriptor, signal, errno and exec contracts. Arbitrary callbacks and
+subsequent changes to the restored slots by other hooks remain possible.
+The child failure packet carries the errno when sent successfully. The
+intermediate child images remain local to the child. Separate obligations
+include relating the earlier SIGPIPE reset to the hook-entry image and
+proving noninterference by every later lease and supervisor operation.
+[Child visitor](../proof/native_parent.rs) ·
+[Native restoration](../proof/native_invocation.rs) ·
+[Restoration law](../src/process/caller.rs) ·
+[Capture drop](../proof/command_drop.rs) ·
+[Exec handoff](../proof/launch_channel.rs)
+
 [Public entry](../proof/public_producer.rs) ·
 [Owned command](../proof/command_materialization.rs) ·
 [Fork image](../proof/native_parent.rs) · [Launch contract](../src/process/launch.rs) ·
@@ -3402,9 +3431,17 @@ submits the original pathname while preserving the descriptor table.
 Explicit close consumes the owner once. A raw interruption becomes success
 on musl and an interrupted release on GNU. Both permit a successful edit
 report. Swallowing another close error or changing only the pathname
-sent to unlink fails verification. Caller editor effects, implicit
-edit-branch file and editor drops, Linux slot and namespace behavior,
-and stability between lookup and unlink remain external obligations.
+sent to unlink fails verification.
+
+The direct producer law implies a single owner for every accepted open.
+The slot carries the same open description through the editor and cleanup,
+including the unlink reply. On return, a remaining owner is dropped once
+without changing the primary failure. Explicit close leaves no owner.
+The pinned MIR check follows both open variants through the returning
+branches under both panic strategies. Inserting a drop before unlink
+fails this check. Caller effects, including unused editor destruction
+on edit branches, Rust drop glue, Linux slot and namespace behavior,
+and pathname stability between lookup and unlink remain assumptions.
 [Native output operations](../proof/native_direct_output.rs) · [Source extraction](../nix/native-commit.nix) ·
 [Native direct composition](../proof/public_producer_direct.rs) · [Public source binding](../nix/public-producer.nix) · [MIR order check](../nix/tests/editor-unwind.py)
 
@@ -3483,7 +3520,9 @@ install the disposition, release the lock and restore the original mask.
 The source-linked raise retains the raw Linux send, its actual syscall
 number, operands and signed reply. GNU calls `tgkill` with the process,
 thread and selected signal. Musl calls `tkill` with the thread and signal
-between its private mask changes. The returning send checks errno
+between its private mask changes. Substituting the all-signal mask for
+the application mask in the pinned musl raise fails the raw history law.
+The returning send checks errno
 conversion and distinguishes failed requests from successful delivery.
 Replacing the selected musl signal with zero in the extracted call fails
 the operand check.

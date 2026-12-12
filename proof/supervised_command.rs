@@ -760,7 +760,7 @@ pub(super) enum Effect {
     Credentials(Seq<command_setup::Receipt>,Result<(),i32>),
     ChangeDirectory(Seq<u8>, Result<usize, i32>),
     BeforeHooks(Option<i32>,Result<(),i32>,Option<Result<(),i32>>),
-    Hook(usize, usize, usize, Result<(), i32>),
+    Hook(usize, usize, usize, (native_invocation::Image,native_invocation::Image), Result<(), i32>),
     InstallEnvironment(usize),
     Exec(Seq<u8>, Seq<Seq<u8>>, usize, usize, Result<InstalledImage,i32>),
 }
@@ -810,6 +810,7 @@ pub(super) trait Child: ChildState {
             final(self).pid() == old(self).pid(),
             final(self).table() == old(self).table(),
             final(self).environ() == value,
+            final(self).exec_context().ready.1 == old(self).exec_context().ready.1,
             final(self).environment_at(value) == old(self).environment_at(value),
             final(self).trace() == old(self).trace().push(Effect::InstallEnvironment(value));
 
@@ -882,6 +883,7 @@ fn exec<C: Child>(io: &mut C,program: &[u8],argv: &[Bytes]) -> (r: Result<(),i32
                 Effect::Exec(program@,execvp::argv_words(argv),old(io).directory(),old(io).environ(),outcome))
             && transfer(outcome,r,old(io).table())
             && (outcome matches Ok(image) ==> image.5.0 == old(io).pid()
+                && image.4 == execvp::installed_pipe(old(io).exec_context().ready.1)
                 && environment_replaced(image,old(io).environment_at(old(io).environ()))) }
         }),
 {
@@ -947,7 +949,7 @@ pub(super) fn child_cwd<C: Child>(io: &mut C, cwd: Option<&[u8]>) -> (r: Result<
 spec fn hook_prefix(events: Seq<Effect>, limit: usize) -> bool {
     &&& events.len() <= limit
     &&& forall|i: int| 0 <= i < events.len() ==>
-        ((#[trigger] events[i]) matches Effect::Hook(index, _, _, Ok(())) && index == i)
+        ((#[trigger] events[i]) matches Effect::Hook(index,_, _, _, Ok(())) && index == i)
 }
 
 pub(super) closed spec fn hook_run(events: Seq<Effect>, count: usize, reply: Result<(),i32>) -> bool {
@@ -955,7 +957,7 @@ pub(super) closed spec fn hook_run(events: Seq<Effect>, count: usize, reply: Res
         Ok(()) => events.len() == count && hook_prefix(events, count),
         Err(error) => events.len() > 0 && events.len() <= count
             && hook_prefix(events.drop_last(), count)
-            && (events.last() matches Effect::Hook(i, _, _, Err(e)) && i == events.len() - 1 && e == error),
+            && (events.last() matches Effect::Hook(i,_, _, _, Err(e)) && i == events.len() - 1 && e == error),
     }
 }
 
@@ -972,7 +974,7 @@ pub(super) trait HookBatch {
         ensures final(self).basis() == old(self).basis(), final(self).limit() == old(self).limit(), final(self).valid(),
             final(self).hook_log() == old(self).hook_log().push(final(self).hook_log().last()),
             r is Ok ==> final(self).last_ok(index),
-            final(self).hook_log().last() matches Effect::Hook(observed,_,_,reply)
+            final(self).hook_log().last() matches Effect::Hook(observed,_,_,_,reply)
                 && observed == index && reply == r;
 }
 
@@ -1004,7 +1006,7 @@ pub(super) fn run_hooks<C: HookBatch>(io: &mut C, count: usize) -> (r: Result<()
             assert(after.last() == io.hook_log().last());
             if reply is Ok {
                 assert forall|i: int| 0 <= i < after.len() implies
-                    (#[trigger] after[i]) matches Effect::Hook(k, _, _, Ok(())) && k == i by {
+                    (#[trigger] after[i]) matches Effect::Hook(k,_, _, _, Ok(())) && k == i by {
                     if i < index { assert(after[i] == before[i]); }
                     else { assert(after[i] == after.last()); }
                 }
@@ -1032,6 +1034,7 @@ fn install<C: Child>(io: &mut C, maybe_envp: Option<&Env>) -> (saved: Option<usi
         final(io).pid() == old(io).pid(),
         final(io).table() == old(io).table(),
         final(io).environment_at(final(io).environ()) == used_rows(old(io),maybe_envp),
+        final(io).exec_context().ready.1 == old(io).exec_context().ready.1,
         match maybe_envp {
             Some(_) => saved == Some(old(io).environ()) && final(io).environ() != 0
                 && final(io).trace() == old(io).trace().push(Effect::InstallEnvironment(final(io).environ())),
@@ -1092,6 +1095,7 @@ pub(super) fn child_exec<C: Child>(io: &mut C, program: &[u8], argv: &[Bytes], e
         final(io).table() == old(io).table(),
         r is Ok ==> successful_replacement(final(io),execvp::argv_words(argv)) && final(io).trace().last()->Exec_0 == program@,
         r is Ok ==> environment_replaced(installed_image(final(io)),used_rows(old(io),env)),
+        r is Ok ==> installed_image(final(io)).4 == execvp::installed_pipe(old(io).exec_context().ready.1),
         {
             let tail = final(io).trace().skip(old(io).trace().len() as int);
             let address = override_used(tail,env);
@@ -1261,7 +1265,7 @@ fn after_streams<C: DirectTail>(mut io:C, command:Command, env:Option<&Env>)
             && r.0.trace().last()->Exec_0 == command.line.program(),
         r.2 is Ok ==> (env matches Some(rows) ==> environment_replaced(installed_image(&r.0),rows@)),
         r.2 matches Err(StageError::Hook(e)) ==> (
-            r.0.trace().last() matches Effect::Hook(_,_,_,Err(observed)) && observed == e),
+            r.0.trace().last() matches Effect::Hook(_,_,_,_,Err(observed)) && observed == e),
         r.2 matches Err(StageError::Native(_)) ==> !(r.0.trace().last() is Hook),
 {
     let ghost start = io.trace();
@@ -1300,7 +1304,7 @@ fn child<C: DirectTail>(mut io:C, streams:&ChildPipes, command:Command, env:Opti
             && r.0.trace().last()->Exec_0 == command.line.program(),
         r.2 is Ok ==> (env matches Some(rows) ==> environment_replaced(installed_image(&r.0),rows@)),
         r.2 matches Err(StageError::Hook(e)) ==> (
-            r.0.trace().last() matches Effect::Hook(_,_,_,Err(observed)) && observed == e),
+            r.0.trace().last() matches Effect::Hook(_,_,_,_,Err(observed)) && observed == e),
         r.2 matches Err(StageError::Native(_)) ==> !(r.0.trace().last() is Hook),
 {
     let ghost original = io.trace();
@@ -1450,14 +1454,14 @@ pub(super) trait DirectTail: Child + native_pipes::ForkChild + command_setup::Li
     // A captured lease produces the exact OS error. A caller closure may
     // return its own whole error, unwind, abort, or replace the process.
     fn callback_end(&self,errno:i32, lease:Ghost<bool>) -> (r: End<Self::Error>)
-        requires self.trace().last() matches Effect::Hook(_,_,_,Err(e)) && e == errno,
+        requires self.trace().last() matches Effect::Hook(_,_,_,_,Err(e)) && e == errno,
         ensures r == self.hook_end(), r != End::Failure(Failure::Nul),
             lease@ ==> r == End::Failure(Failure::Native(Self::error(errno)));
 }
 
 spec fn tail_failure<E>(effects:Seq<Effect>, end:End<E>, errno:i32) -> bool {
     ||| (end matches End::Failure(Failure::Native(_)))
-    ||| (effects.last() matches Effect::Hook(_,_,_,Err(observed)) && observed == errno
+    ||| (effects.last() matches Effect::Hook(_,_,_,_,Err(observed)) && observed == errno
         && !(end is Failure))
 }
 

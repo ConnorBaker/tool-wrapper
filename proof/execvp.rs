@@ -52,6 +52,10 @@ pub(super) struct Call {
     pub(super) result: Result<InstalledImage, i32>,
 }
 
+pub(super) open spec fn installed_pipe(handler:usize) -> usize {
+    if handler == SIG_IGN { SIG_IGN } else { SIG_DFL }
+}
+
 impl Call {
     pub(super) open spec fn reply(self) -> Reply {
         match self.result { Ok(_) => Ok(()), Err(e) => Err(e) }
@@ -64,7 +68,7 @@ impl Call {
                 &&& image.0 == self.path
                 &&& image.1.map_values(|word: Vec<u8>| word@) == self.args
                 &&& image.2.map_values(|word: Vec<u8>| word@) == self.context.environment
-                &&& image.4 == if self.context.ready.1 == SIG_IGN { SIG_IGN } else { SIG_DFL }
+                &&& image.4 == installed_pipe(self.context.ready.1)
                 &&& image.5 == self.context.process
                 &&& forall|fd: u32| #[trigger] after_exec(fd,self.context.ready.0)
                     == if image.3.contains_key(fd) { Some(image.3[fd]) } else { None }

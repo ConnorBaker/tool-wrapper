@@ -658,10 +658,18 @@ or launch according to the native command protocol. At an admitted fork,
 the child sees the original program, argument vector, credential requests,
 working directory and ordered caller hooks. A borrowed scratch lease adds
 one hook with its actual duplicated owner before the supervisor's final
-registration. Without that lease only the supervisor hook is added. Supervision uses no
-scratch owner. Its completion performs no effects and succeeds, so a
-returning call preserves a supervision error, projects launch failure to 127
-or returns the code projected from the observed wait status.
+registration. Without that lease only the supervisor hook is added.
+
+The built-in restoration callback carries the observed caller state by value.
+It marks the selected standard slots close-on-exec in ascending order, treating
+an absent slot as closed, then restores an ignored SIGPIPE if requested. A
+failure returns its errno, leaves the completed prefix marked and stops later
+hooks. No other descriptor changes at this cut. Dropping the capture has no
+effect. Arbitrary user callbacks have their own behavior.
+
+Supervision uses no scratch owner. Its completion performs no effects and
+succeeds, so a returning call preserves a supervision error, projects launch
+failure to 127 or returns the code projected from the observed wait status.
 
 An exact zero wait word with successful restoration allows the completion
 callback after scratch release. A nonzero wait word reaches status

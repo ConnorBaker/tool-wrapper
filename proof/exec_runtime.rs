@@ -388,9 +388,7 @@ verus! {
             match log.last() {
                 Attempt::DefaultPipe(Err(_)) => current == initial,
                 Attempt::DefaultPipe(Ok(())) => current == reset,
-                Attempt::Hook(_, Err(_)) => exists|count:u32| count <= 3 &&
-                    current == (#[trigger] native_invocation::prefix_closed(initial.0,state,count),libc::SIG_DFL),
-                Attempt::Hook(_, Ok(())) => current == restore_after(reset,state),
+                Attempt::Hook(_, reply) => native_invocation::restore_effect(reset,current,state,reply),
                 Attempt::Transfer(..) => current == restore_after(reset,state),
             }
         }

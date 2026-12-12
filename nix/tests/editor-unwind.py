@@ -658,7 +658,67 @@ def check(path, abort):
         boundary(mir, abort, signature, call, drops, file=drops == ("file",))
     publication_retirement(mir)
     direct_preflight_retirement(mir)
-    print(f"{path.name}: parent signal unwind, terminal retirement, reservation, builder, editor and publication cleanup laws hold")
+    direct_file_retirement(mir)
+    print(f"{path.name}: parent signal unwind, terminal retirement, reservation, builder, editor, direct file and publication cleanup laws hold")
+
+
+def direct_file_retirement(mir):
+    # Follow both open variants through the pinned Result/Try moves. An
+    # accepted handle is borrowed for cleanup or consumed by explicit close.
+    body = Body(mir, r"^direct::edit\(")
+    opened = body.call(r"^_28 = .*::open\(copy _1, copy _2\)")
+    source = "(((_28 as Ok).0: (H, file_identity::Entry)).0: H)"
+    assert "debug file => _29;" in body.body
+    start = re.search(RETURN, body.blocks[opened][1][-1])[1]
+    pending = [(start, {"_28": reply}, None if reply else source, False) for reply in (0, 1)]
+    reached = set()
+    visited = set()
+    while pending:
+        block, flags, live, result = pending.pop()
+        state = block, tuple(sorted(flags.items())), live, result
+        if state in visited:
+            continue
+        visited.add(state)
+        cleanup, (*statements, exit) = body.blocks[block]
+        assert not cleanup
+        flags = body.after(statements, flags)
+        if f"_36 = move {source};" in statements:
+            assert live == source and "_45 = (copy _36, copy _38);" in statements
+            assert "_32 = Result::<(H, file_identity::Entry), DirectEditCause<E>>::Ok(move _45);" in statements
+            live = "_32"
+        if " as Try>::branch(move _32)" in exit:
+            assert exit.startswith("_31 = ")
+            if live == "_32":
+                live = "_31"
+        if "::update(" in exit:
+            assert live == "_31" and "_49 = move ((_31 as Continue).0: (H, file_identity::Entry));" in statements
+            assert "_29 = copy (_49.0: H);" in statements
+            live = "_29"
+        if "::update(" in exit or "::unlink(" in exit:
+            borrow = unique((line.split()[0] for line in statements if line.endswith(" = &_29;")), exit)
+            assert live == "_29" and re.search(rf"copy {borrow}[,)]", exit), ("borrow after release", block, exit)
+            reached.add("unlink" if "::unlink(" in exit else "update")
+        elif "::lookup(" in exit:
+            assert live == "_29", ("lookup after release", block)
+        elif "::close(" in exit:
+            transfer = unique((line.split()[0] for line in statements if line.endswith(" = move _29;")), exit)
+            assert live == "_29" and f"move {transfer})" in exit
+            reached.add("close")
+            live = None
+        result |= any(line.startswith("_0 = ") for line in (*statements, exit))
+        if drop := re.match(DROP, exit):
+            if drop[1] == "_4":
+                assert not live, ("editor dropped before file", block)
+            else:
+                assert result and live == drop[1], ("early or duplicate drop", block, live, exit)
+                reached.add(live)
+                live = None
+        if exit == "return;":
+            assert result and not live, ("unretired direct file", block, live)
+        if re.fullmatch(LOCAL, exit):
+            flags = body.after((exit,), flags)
+        pending.extend((child, flags, live, result) for child in successors(exit, flags))
+    assert reached == {"update", "unlink", "close", source, "_29"}, reached
 
 
 def direct_preflight_retirement(mir):
