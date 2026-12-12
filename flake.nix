@@ -148,30 +148,34 @@
                   "publish-output"
                   "linked-startup"
                 ];
-                supervisor = pkgs.rustPlatform.buildRustPackage (
-                  cargoArgs
-                  // {
-                    pname = "tool-wrapper-supervisor-test";
-                    buildFeatures = [ "publish" ];
-                    cargoBuildFlags = lib.concatMap (example: [
-                      "--example"
-                      example
-                    ]) examples;
-                    postPatch = ''
-                      cp ${./nix/tests/contracts.rs} examples/contracts.rs
-                      cp ${./nix/tests/linked-startup.rs} examples/linked-startup.rs
-                      mkdir -p examples/contracts
-                      cp ${./nix/tests/descriptor_hooks.rs} examples/contracts/descriptor_hooks.rs
-                    '';
-                    doCheck = false;
-                    installPhase = ''
-                      mkdir -p "$out/bin"
-                      for example in ${lib.escapeShellArgs examples}; do
-                        install "$(find target -path "*/release/examples/$example" -type f -print -quit)" "$out/bin/"
-                      done
-                    '';
-                  }
-                );
+                buildProbes =
+                  platform: selected:
+                  platform.buildRustPackage (
+                    cargoArgs
+                    // {
+                      pname = "tool-wrapper-supervisor-test";
+                      buildFeatures = [ "publish" ];
+                      cargoBuildFlags = lib.concatMap (example: [
+                        "--example"
+                        example
+                      ]) selected;
+                      postPatch = ''
+                        cp ${./nix/tests/contracts.rs} examples/contracts.rs
+                        cp ${./nix/tests/linked-startup.rs} examples/linked-startup.rs
+                        mkdir -p examples/contracts
+                        cp ${./nix/tests/descriptor_hooks.rs} examples/contracts/descriptor_hooks.rs
+                      '';
+                      doCheck = false;
+                      installPhase = ''
+                        mkdir -p "$out/bin"
+                        for example in ${lib.escapeShellArgs selected}; do
+                          install "$(find target -path "*/release/examples/$example" -type f -print -quit)" "$out/bin/"
+                        done
+                      '';
+                    }
+                  );
+                supervisor = buildProbes pkgs.rustPlatform examples;
+                musl = buildProbes pkgs.pkgsStatic.rustPlatform [ "contracts" ];
               in
               pkgs.runCommand "tool-wrapper-process-check"
                 {
@@ -197,7 +201,7 @@
                   test "$(type -P cmp)" = "${pkgs.diffutils}/bin/cmp"
                   source ${./nix/tests/install-adjacent-wrapper.sh} "$wrapper" ${pkgs.runtimeShell}
                   python3 ${./nix/tests/supervision.py} ${supervisor}/bin/supervise ${pkgs.runtimeShell} "$wrapper" ${supervisor}/bin/contracts
-                  python3 ${./nix/tests/process_lifecycle.py} ${supervisor}/bin/contracts
+                  python3 ${./nix/tests/process_lifecycle.py} ${supervisor}/bin/contracts ${musl}/bin/contracts
                   python3 ${./nix/tests/credential_setup.py} ${supervisor}/bin/contracts
                   python3 ${./nix/tests/descriptor_effects.py} ${supervisor}/bin/contracts
                   python3 ${./nix/tests/startup_hooks.py} "$wrapper" ${supervisor}/bin/contracts

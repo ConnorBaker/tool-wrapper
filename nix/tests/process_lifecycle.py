@@ -20,7 +20,7 @@ TIMEOUT = 8
 PR_SET_CHILD_SUBREAPER = 36
 
 
-def reraising(probe):
+def reraising(probe, *, musl):
     with TemporaryDirectory() as directory:
         trace = Path(directory) / "trace"
         def run(mode, raw, *flags):
@@ -31,11 +31,16 @@ def reraising(probe):
             )
             return result.returncode, trace.read_text()
 
-        for number in [32, 33, 65, 126]:
+        for number in [32, 33, 65, 126] + ([34] if musl else []):
             code, log = run("exit-status", number)
             assert code == 128 + number and "kill(" not in log, (number, code, log)
         code, log = run("exit-status", signal.SIGWINCH)
         assert code == 128 + signal.SIGWINCH and "kill(" in log, (code, log)
+        if musl:
+            # Locate raise's final mask restoration independently of runtime startup.
+            before, after = log.split("tkill(")
+            restore = before.count("rt_sigprocmask(") + 1
+            assert "rt_sigprocmask(SIG_SETMASK," in after, log
         for mode in ["exit-status-blocked", "exit-status-pending"]:
             code, log = run(mode, signal.SIGUSR1)
             assert code == -signal.SIGUSR1 and log.count("kill(") == 1, (mode, code, log)
@@ -43,6 +48,21 @@ def reraising(probe):
             sent = log.index("kill(")
             assert (mask < sent) == (mode == "exit-status-blocked"), (mode, log)
 
+        if musl:
+            # The probe also checks pending membership and both USR bits on return.
+            code, log = run("exit-status-held", signal.SIGUSR1, "-e",
+                            f"inject=rt_sigprocmask:error=EPERM:when={restore}")
+            assert re.search(r"tkill\(\d+, SIGUSR1\)\s+= 0\nrt_sigprocmask\(SIG_SETMASK, .*EPERM", log), log
+            assert code == 128 + signal.SIGUSR1, (code, log)
+            code, log = run("exit-status", signal.SIGABRT)
+            assert code == -signal.SIGABRT, (code, log)
+            prefix = log.split("SIG_UNBLOCK, [ABRT]")[0]
+            assert re.search(r"SIG_BLOCK, ~\[\].*= 0\nrt_sigprocmask\(SIG_SETMASK, .*= 0", prefix), log
+            assert "SIG_UNBLOCK, [ABRT]" in log, log
+            return
+
+        code, log = run("exit-status", 34)
+        assert code == -34 and "tgkill(" in log, (code, log)
         # The GNU probe first saves the mask around the SIGABRT reset.
         # A failed private restore is recoverable by the public unblock.
         for when, expected in [("2", -signal.SIGABRT), ("2+1", 128 + signal.SIGABRT)]:
@@ -578,7 +598,8 @@ if __name__ == "__main__":
     libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
-    reraising(sys.argv[1])
+    reraising(sys.argv[1], musl=False)
+    reraising(sys.argv[2], musl=True)
     cleanup_report(sys.argv[1])
     closed_stdio_spawn(sys.argv[1])
     launch_channel(sys.argv[1])

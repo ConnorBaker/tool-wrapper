@@ -3594,7 +3594,13 @@ The returning completion path retains the exact transition
 relation from the live selected-signal state at propagation. Linux provides the
 effects of the selected signal and job-control eligibility on each reached
 syscall. The native check observes the extra `SIGABRT` block and restore on
-both libcs. Arbitrary signal handlers,
+both libcs. The process gate builds the same public probe against GNU and
+static musl. Signal 34 terminates the GNU probe and returns 162 without a
+send on musl. With only the final musl mask restore refused, the probe
+observes a successful self-send, a pending SIGUSR1, both USR1 and USR2
+blocked, and exit byte 138. These traces distinguish outcomes on the
+pinned builds. They cannot guarantee delivery in other environments.
+Arbitrary signal handlers,
 concurrent disposition changes and a final TLS errno remain outside the
 returning wrapper contract. [Native signal model](../proof/native_exit_signal.rs) ·
 [Boundary law](./io-model.md#process-effects) · [Linux observations](../nix/tests/process_lifecycle.py)

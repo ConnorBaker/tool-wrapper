@@ -83,9 +83,12 @@ fn main() -> ExitCode {
         };
         let path = args.next().unwrap();
         match mode.as_bytes() {
-            b"exit-status" | b"exit-status-blocked" | b"exit-status-pending" => {
+            b"exit-status"
+            | b"exit-status-blocked"
+            | b"exit-status-pending"
+            | b"exit-status-held" => {
                 let raw: i32 = path.to_str().unwrap().parse().unwrap();
-                if mode != "exit-status" {
+                if mode == "exit-status-blocked" || mode == "exit-status-pending" {
                     // SAFETY: Only this isolated fixture thread's mask and selected signal change.
                     unsafe {
                         let mut set = std::mem::zeroed();
@@ -104,9 +107,27 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                Ok(tool_wrapper::process::exit_status(
-                    tool_wrapper::process::WaitStatus(raw),
-                ))
+                let code =
+                    tool_wrapper::process::exit_status(tool_wrapper::process::WaitStatus(raw));
+                if mode == "exit-status-held" {
+                    // SAFETY: Both queries write into a live sigset_t. A null input leaves the mask alone.
+                    unsafe {
+                        let mut set = std::mem::zeroed();
+                        assert_eq!(libc::sigpending(&raw mut set), 0);
+                        assert_eq!(libc::sigismember(&raw const set, raw), 1);
+                        assert_eq!(
+                            libc::pthread_sigmask(
+                                libc::SIG_SETMASK,
+                                std::ptr::null(),
+                                &raw mut set
+                            ),
+                            0
+                        );
+                        assert_eq!(libc::sigismember(&raw const set, raw), 1);
+                        assert_eq!(libc::sigismember(&raw const set, libc::SIGUSR2), 1);
+                    }
+                }
+                Ok(code)
             }
             b"read-supervised-environment" => read_supervised_environment(&path),
             b"supervised-environment" => supervised_environment(&path, &args.next().unwrap()),
