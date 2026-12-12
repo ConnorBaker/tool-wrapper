@@ -13,7 +13,9 @@ use crate::native_direct_output::{self as files, direct_lookup};
 use crate::native_fcntl::Target;
 use crate::native_pipes::native_parent::{self, ParentRelease, StderrActor};
 use crate::native_pipes::{Command as NativeCommand, Lease};
-use crate::native_publication_io::{Editor, NativeIo, checked_on_actor};
+use crate::native_publication_io::{
+    self, Editor, NativeIo, checked_on_actor, edit_observed, os, os_result,
+};
 use crate::native_wait::Error as WaitError;
 use crate::producer::{self, GateResult, RunResult};
 use crate::public_publication::DiscardEditor;
@@ -28,30 +30,56 @@ type Raw = Result<DirectEditOutcome<RunResult<WaitError>>,DirectEditCause<FileEr
 type Public = Result<DirectEditOutcome<RunResult<WaitError>>,DirectEditError<Vec<u8>,FileError>>;
 type Report = RunResult<WaitError>;
 
-fn os<T>(reply:Result<T,i32>) -> (r:Result<T,FileError>)
-    ensures r == as_file_result(reply),
+type Observation<C> = Event<Vec<u8>,File,C,FileError>;
+
+spec fn inspected<K:NativeIo,C:Editor<Io=K>>(
+    before:&K,after:&K,abi:Abi,file:File,size:u64,editor:C,reply:Result<Result<(),FileError>,FileError>,
+) -> bool {
+    &&& native_publication_io::retains(before,after,file.descriptor)
+    &&& exists|cut:Option<int>| #[trigger] edit_observed(abi,before.history(),after.history(),file,size,editor,cut,reply)
+}
+
+// Every abstract request is a cut of the same actor's native history.
+// Preflight has its own cut because the producer runs before the next lookup.
+spec fn observed_step<K:NativeIo,C:Editor<Io=K>>(target:Target,before:&K,after:&K,event:Observation<C>) -> bool {
+    let abi = target.abi();
+    &&& retains(before,after)
+    &&& match event {
+        Event::Lookup(path,reply) => sampled(target,before,after,path@,reply),
+        Event::Open(path,reply) => exists|raw:Result<(File,Entry),i32>| #[trigger] os_result(raw) == reply
+            && files::opened(abi,path@,before,after,raw),
+        Event::Edit(file,size,editor,reply) => inspected(before,after,abi,file,size,editor,reply),
+        Event::Close(file,reply) => files::closed(before,after,target,file.descriptor,reply),
+        Event::Unlink(path,_,reply) => exists|raw:Result<(),i32>| #[trigger] os_result(raw) == reply
+            && files::unlinked(before,after,abi,path@,raw),
+    }
+}
+
+spec fn recorded<K:NativeIo,C:Editor<Io=K>>(
+    scope:(K,Target,nat),actor:&K,events:Seq<Observation<C>>,
+) -> bool
+    decreases events.len(),
 {
-    match reply { Ok(value) => Ok(value), Err(errno) => Err(FileError::Os(errno)) }
+    if events.len() <= scope.2 { events.len() == scope.2 && *actor == scope.0 }
+    else { exists|prior:K| #[trigger] observed_step(scope.1,&prior,actor,events.last())
+        && recorded(scope,&prior,events.drop_last()) }
 }
 
-spec fn as_file_result<T>(reply:Result<T,i32>) -> Result<T,FileError> {
-    match reply { Ok(value) => Ok(value), Err(errno) => Err(FileError::Os(errno)) }
-}
-
-// The returning branches of the remaining native file primitives. Open
-// includes retiring an unadmitted owner. The direct loop's implicit drops
-// are still Rust drop-glue obligations, separate from the checked edit.
-trait Files: NativeIo {
-    fn open_output(&mut self,abi:Abi,path:&[u8]) -> (r:Result<(File,Entry),i32>)
-        ensures retains(old(self),final(self)),
-            !path@.contains(0u8) ==>
-                files::opened(abi,path@,old(self).history(),final(self).history(),r);
-
-    fn close_output(&mut self,target:Target,file:File) -> (r:direct::Close<FileError>)
-        ensures retains(old(self),final(self));
-
-    fn unlink_output(&mut self,abi:Abi,path:&[u8],file:&File) -> (r:Result<(),i32>)
-        ensures retains(old(self),final(self));
+proof fn append<K:NativeIo,C:Editor<Io=K>>(
+    scope:(K,Target,nat),prior:&K,actor:&K,events:Seq<Observation<C>>,event:Observation<C>,
+)
+    requires scope.2 <= events.len(), retains(&scope.0,prior), recorded(scope,prior,events),
+        observed_step(scope.1,prior,actor,event),
+    ensures recorded(scope,actor,events.push(event)), retains(&scope.0,actor),
+{
+    retain(&scope.0,prior,actor);
+    let log = events.push(event);
+    assert(log.drop_last() =~= events);
+    assert(exists|previous:K| #[trigger] observed_step(scope.1,&previous,actor,log.last())
+        && recorded(scope,&previous,log.drop_last())) by {
+        assert(observed_step(scope.1,prior,actor,log.last()));
+        assert(recorded(scope,prior,log.drop_last()));
+    }
 }
 
 #[verifier::reject_recursive_types(C)]
@@ -60,17 +88,18 @@ struct Native<K,C> {
     target:Target,
     abi:Abi,
     anchor:Ghost<K>,
-    events:Ghost<Seq<Event<Vec<u8>,File,C,FileError>>>,
+    first:Ghost<nat>,
+    events:Ghost<Seq<Observation<C>>>,
 }
 
-impl<K:Files,C:Editor<Io=K>> Native<K,C> {
+impl<K:NativeIo,C:Editor<Io=K>> Native<K,C> {
     fn new(actor:K,target:Target) -> (r:Self)
         ensures r.actor == Some(actor), r.target == target, r.active(),
-            r.events().len() == 0, r.scope() == actor,
+            r.events().len() == 0, r.scope() == (actor,target,0nat),
     {
         let ghost anchor = actor;
         let abi = match target { Target::Gnu(abi) | Target::Musl(abi) => abi };
-        Native { actor:Some(actor), target, abi, anchor:Ghost(anchor), events:Ghost(Seq::empty()) }
+        Native { actor:Some(actor), target, abi, anchor:Ghost(anchor), first:Ghost(0), events:Ghost(Seq::empty()) }
     }
 
     fn lookup_path(&mut self,path:&Vec<u8>) -> (r:Result<Option<Entry>,FileError>)
@@ -86,7 +115,7 @@ impl<K:Files,C:Editor<Io=K>> Native<K,C> {
         let raw = files::lookup_bytes(actor,abi,path.as_slice());
         let reply = os(raw);
         proof {
-            retain(&self.anchor@,&before,actor);
+            append(old(self).scope(),&before,actor,self.events@,Event::Lookup(*path,reply));
             assert(sampled(self.target,&before,actor,path@,reply));
         }
         self.events = Ghost(self.events@.push(Event::Lookup(*path,reply)));
@@ -94,14 +123,15 @@ impl<K:Files,C:Editor<Io=K>> Native<K,C> {
     }
 }
 
-impl<K:Files,C:Editor<Io=K>> Output<Vec<u8>,File,C,FileError> for Native<K,C> {
-    type Scope = K;
+impl<K:NativeIo,C:Editor<Io=K>> Output<Vec<u8>,File,C,FileError> for Native<K,C> {
+    type Scope = (K,Target,nat);
 
-    closed spec fn events(&self) -> Seq<Event<Vec<u8>,File,C,FileError>> { self.events@ }
-    closed spec fn scope(&self) -> K { self.anchor@ }
+    closed spec fn events(&self) -> Seq<Observation<C>> { self.events@ }
+    closed spec fn scope(&self) -> Self::Scope { (self.anchor@,self.target,self.first@) }
     closed spec fn active(&self) -> bool {
         self.actor matches Some(kernel) && retains(&self.anchor@,&kernel)
-            && self.abi == self.target.abi()
+            && self.abi == self.target.abi() && self.first@ <= self.events@.len()
+            && recorded(self.scope(),&kernel,self.events@)
     }
 
     fn lookup(&mut self,path:&Vec<u8>) -> (r:Result<Option<Entry>,FileError>) {
@@ -111,8 +141,8 @@ impl<K:Files,C:Editor<Io=K>> Output<Vec<u8>,File,C,FileError> for Native<K,C> {
     fn open(&mut self,path:&Vec<u8>) -> (r:Result<(File,Entry),FileError>) {
         let actor = self.actor.as_mut().unwrap();
         let ghost before = *actor;
-        let reply = os(actor.open_output(self.abi,path.as_slice()));
-        proof { retain(&self.anchor@,&before,actor); }
+        let reply = os(files::open(actor,self.target,path.as_slice()));
+        proof { append(old(self).scope(),&before,actor,self.events@,Event::Open(*path,reply)); }
         self.events = Ghost(self.events@.push(Event::Open(*path,reply)));
         reply
     }
@@ -120,8 +150,14 @@ impl<K:Files,C:Editor<Io=K>> Output<Vec<u8>,File,C,FileError> for Native<K,C> {
     fn update(&mut self,file:&File,size:u64,editor:C) -> (r:Result<Result<(),FileError>,FileError>) {
         let actor = self.actor.take().unwrap();
         let ghost before = actor;
-        let (actor,reply,_) = checked_on_actor(actor,self.abi,file,size,editor);
-        proof { retain(&self.anchor@,&before,&actor); }
+        let (actor,reply,called) = checked_on_actor(actor,self.abi,file,size,editor);
+        proof {
+            assert(exists|cut:Option<int>| #[trigger] edit_observed(self.target.abi(),before.history(),actor.history(),*file,size,editor,cut,reply)) by {
+                assert(edit_observed(self.target.abi(),before.history(),actor.history(),*file,size,editor,called@,reply));
+            }
+            assert(inspected(&before,&actor,self.target.abi(),*file,size,editor,reply));
+            append(old(self).scope(),&before,&actor,self.events@,Event::Edit(*file,size,editor,reply));
+        }
         self.actor = Some(actor);
         self.events = Ghost(self.events@.push(Event::Edit(*file,size,editor,reply)));
         reply
@@ -131,8 +167,8 @@ impl<K:Files,C:Editor<Io=K>> Output<Vec<u8>,File,C,FileError> for Native<K,C> {
         let ghost used = file;
         let actor = self.actor.as_mut().unwrap();
         let ghost before = *actor;
-        let reply = actor.close_output(self.target,file);
-        proof { retain(&self.anchor@,&before,actor); }
+        let reply = files::close(actor,self.target,file);
+        proof { append(old(self).scope(),&before,actor,self.events@,Event::Close(used,reply)); }
         self.events = Ghost(self.events@.push(Event::Close(used,reply)));
         reply
     }
@@ -140,17 +176,17 @@ impl<K:Files,C:Editor<Io=K>> Output<Vec<u8>,File,C,FileError> for Native<K,C> {
     fn unlink(&mut self,path:&Vec<u8>,file:&File) -> (r:Result<(),FileError>) {
         let actor = self.actor.as_mut().unwrap();
         let ghost before = *actor;
-        let reply = os(actor.unlink_output(self.abi,path.as_slice(),file));
-        proof { retain(&self.anchor@,&before,actor); }
+        let reply = os(files::unlink(actor,self.abi,path.as_slice(),file));
+        proof { append(old(self).scope(),&before,actor,self.events@,Event::Unlink(*path,*file,reply)); }
         self.events = Ghost(self.events@.push(Event::Unlink(*path,*file,reply)));
         reply
     }
 }
 
-spec fn sampled<K:Files>(target:Target,before:&K,after:&K,path:Seq<u8>,
+spec fn sampled<K:NativeIo>(target:Target,before:&K,after:&K,path:Seq<u8>,
     observed:Result<Option<Entry>,FileError>) -> bool {
     &&& retains(before,after) && unchanged_slots(before,after)
-    &&& exists|raw:Seen| #[trigger] as_file_result(raw) == observed &&
+    &&& exists|raw:Seen| #[trigger] os_result(raw) == observed &&
         direct_lookup(target.abi(),path,after.history().skip(before.history().len() as int),raw)
 }
 
@@ -158,13 +194,13 @@ type Callback<'a,C> = (&'a Vec<u8>,Option<Version>,C);
 
 #[verifier::reject_recursive_types(K)]
 #[verifier::reject_recursive_types(C)]
-struct Gate<K:Files,C:DiscardEditor<Io=K>> {
+struct Gate<K:NativeIo,C:DiscardEditor<Io=K>> {
     actor:Option<K>,
     initial:Ghost<K>,
     state:Ghost<State<C,WaitError>>,
 }
 
-impl<K:Files,C:DiscardEditor<Io=K>> Resources<C> for Gate<K,C> {
+impl<K:NativeIo,C:DiscardEditor<Io=K>> Resources<C> for Gate<K,C> {
     type Origin = K;
     type Scratch = ();
     type Error = WaitError;
@@ -196,7 +232,7 @@ impl<K:Files,C:DiscardEditor<Io=K>> Resources<C> for Gate<K,C> {
     }
 }
 
-impl<K:Files,C:DiscardEditor<Io=K>> Gate<K,C> {
+impl<K:NativeIo,C:DiscardEditor<Io=K>> Gate<K,C> {
     #[verifier::type_invariant]
     spec fn settled(&self) -> bool {
         self.actor matches Some(actor) ==> {
@@ -219,8 +255,9 @@ fn gate_native<'a,K,S,P,C,const MUSL:bool>(
     target:Target, returned:&mut Ghost<Run<K,Signals<S,MUSL>>>,
     scratch:Option<Lease>, callback:Callback<'a,C>, diagnose:bool,
 ) -> (r:GateResult<Callback<'a,C>,WaitError,()>)
-    where K:Files+StderrActor<Child=S>, S:native_child::Kernel, P:ProcessId, C:DiscardEditor<Io=K>,
+    where K:NativeIo+StderrActor<Child=S>, S:native_child::Kernel, P:ProcessId, C:DiscardEditor<Io=K>,
     requires old(fs).active(), old(returned)@ is None, scratch is None, !diagnose,
+        old(fs).target == target, old(fs).events().len() == 1,
         old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         old(signals).signal_target() == target,
         captured_bindings(command.captures(),old(fs).actor.unwrap().table()),
@@ -232,7 +269,7 @@ fn gate_native<'a,K,S,P,C,const MUSL:bool>(
                 run.1.result() != Ok(crate::child::Outcome::Exited(crate::child::WaitStatus(0))),
         },
         final(fs).active(), final(fs).events() == old(fs).events(),
-        final(fs).scope() == final(fs).actor.unwrap(),
+        final(fs).scope() == (final(fs).actor.unwrap(),target,1nat),
 {
     let actor = fs.actor.take().unwrap();
     let ghost admitted = actor;
@@ -244,6 +281,7 @@ fn gate_native<'a,K,S,P,C,const MUSL:bool>(
     proof { use_type_invariant(&resources); }
     let next = resources.actor.take().unwrap();
     fs.anchor = Ghost(next);
+    fs.first = Ghost(1);
     fs.actor = Some(next);
     *returned = Ghost(Some((admitted,report,release@,retired)));
     match result { Ok(editor) => Ok((path,before,editor)), Err(decline) => Err(decline) }
@@ -256,7 +294,7 @@ spec fn clean_zero(report:Report) -> bool {
 spec fn launch_cut<K,S,C,const MUSL:bool>(
     command:NativeCommand, editor:C, signals:&Signals<S,MUSL>, run:Returned<K,Signals<S,MUSL>>, scope:&K,
 ) -> bool
-    where K:Files+StderrActor<Child=S>, S:native_child::Kernel, C:DiscardEditor<Io=K>,
+    where K:NativeIo+StderrActor<Child=S>, S:native_child::Kernel, C:DiscardEditor<Io=K>,
 {
     let (admitted,report,release,retired) = run;
     &&& launch::reported(release.stage,delivery::watched_mask(),WaitError::ImplicitPipes,report)
@@ -272,17 +310,17 @@ spec fn launch_cut<K,S,C,const MUSL:bool>(
 }
 
 
-fn preflight_result<K:Files+StderrActor,C:DiscardEditor<Io=K>>(
+fn preflight_result<K:NativeIo+StderrActor,C:DiscardEditor<Io=K>>(
     fs:&mut Native<K,C>, seen:Result<Option<Entry>,FileError>, command:NativeCommand, editor:C,
     preflight:&mut Ghost<Option<K>>,
 ) -> (r:Result<(Option<Version>,NativeCommand,C),DirectEditCause<FileError>>)
-    requires old(fs).active(), old(preflight)@ is None,
+    requires old(fs).active(), old(preflight)@ is None, old(fs).events().len() == 1,
     ensures final(preflight)@ == old(fs).actor, final(fs).active(),
         final(fs).events() == old(fs).events(), final(fs).target == old(fs).target,
         retains(&old(fs).actor.unwrap(),&final(fs).actor.unwrap()),
         match direct::initial(seen) {
             Ok(before) => *final(fs) == *old(fs) && r == Ok((before,command,editor)),
-            Err(cause) => r == Err(cause) && final(fs).actor == Some(final(fs).scope()),
+            Err(cause) => r == Err(cause) && final(fs).scope() == (final(fs).actor.unwrap(),old(fs).target,1nat),
         },
 {
     *preflight = Ghost(fs.actor);
@@ -296,6 +334,7 @@ fn preflight_result<K:Files+StderrActor,C:DiscardEditor<Io=K>>(
             let (actor,_) = command_drop::release(dropped,command);
             proof { retain(&original,&cut,&actor); }
             fs.anchor = Ghost(actor);
+            fs.first = Ghost(1);
             fs.actor = Some(actor);
             Err(cause)
         },
@@ -306,19 +345,20 @@ fn produce_native<K,S,P,C,const MUSL:bool>(
     fs:&mut Native<K,C>,command:NativeCommand,signals:&mut Signals<S,MUSL>,process:&mut P,target:Target,
     preflight:&mut Ghost<Option<K>>,returned:&mut Ghost<Run<K,Signals<S,MUSL>>>,path:&Vec<u8>,editor:C,
 ) -> (r:Raw)
-    where K:Files+StderrActor<Child=S>, S:native_child::Kernel, P:ProcessId,C:DiscardEditor<Io=K>,
+    where K:NativeIo+StderrActor<Child=S>, S:native_child::Kernel, P:ProcessId,C:DiscardEditor<Io=K>,
     requires old(fs).active(), old(fs).events().len() == 0, old(fs).target == target,
         old(preflight)@ is None, old(returned)@ is None,
         old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         old(signals).signal_target() == target,
         captured_bindings(command.captures(),old(fs).actor.unwrap().table()),
     ensures final(fs).active(), final(preflight)@ matches Some(checked),
+        final(fs).target == target, final(fs).first@ == 1,
         final(preflight)@ matches Some(checked) ==> {
             &&& final(fs).events().len() > 0
             &&& final(fs).events()[0] matches Event::Lookup(p,reply) && p == *path
                 && sampled(target,&old(fs).actor.unwrap(),&checked,path@,reply)
             &&& retained_launch(command,editor,&checked,final(signals),final(returned)@,
-                &final(fs).scope(),&final(fs).actor.unwrap())
+                &final(fs).scope().0,&final(fs).actor.unwrap())
         },
         direct::produced(final(fs).events(),*path,command,(),editor,run_report(command,final(returned)@),r),
 {
@@ -334,7 +374,7 @@ spec fn retained_launch<K,S,C,const MUSL:bool>(
     command:NativeCommand,editor:C,preflight:&K,signals:&Signals<S,MUSL>,run:Run<K,Signals<S,MUSL>>,
     scope:&K,after:&K,
 ) -> bool
-    where K:Files+StderrActor<Child=S>,S:native_child::Kernel,C:DiscardEditor<Io=K>,
+    where K:NativeIo+StderrActor<Child=S>,S:native_child::Kernel,C:DiscardEditor<Io=K>,
 {
     &&& retains(preflight,scope) && retains(scope,after)
     &&& match run {
@@ -346,13 +386,13 @@ spec fn retained_launch<K,S,C,const MUSL:bool>(
 }
 
 type Receipts<K,S,C> = (K,Retained<K,S,C>);
-type Retained<K,S,C> = Ghost<(Option<K>,Run<K,S>,K,Seq<Event<Vec<u8>,File,C,FileError>>)>;
+type Retained<K,S,C> = Ghost<(Option<K>,Run<K,S>,K,Seq<Observation<C>>)>;
 
 closed spec fn observed<K,S,C,const MUSL:bool>(
     initial:&K,command:NativeCommand,editor:C,path:Seq<u8>,signals:&Signals<S,MUSL>,target:Target,
     result:Public,retained:Receipts<K,Signals<S,MUSL>,C>,
 ) -> bool
-    where K:Files+StderrActor<Child=S>,S:native_child::Kernel,C:DiscardEditor<Io=K>,
+    where K:NativeIo+StderrActor<Child=S>,S:native_child::Kernel,C:DiscardEditor<Io=K>,
 {
     let (after,proofs) = retained;
     let (preflight,run,scope,events) = proofs@;
@@ -362,12 +402,13 @@ closed spec fn observed<K,S,C,const MUSL:bool>(
         && sampled(target,initial,&checked,path,seen) && retained_launch(command,editor,&checked,signals,run,&scope,&after))
         && direct::produced(events,resolved,command,(),editor,run_report(command,run),inner(result))
     &&& retains(initial,&after)
+    &&& recorded((scope,target,1nat),&after,events)
 }
 
 fn edit_after_native<K,S,P,C,const MUSL:bool>(
     actor:K,signals:&mut Signals<S,MUSL>,process:&mut P,target:Target,command:NativeCommand,path:Vec<u8>,editor:C,
 ) -> (r:(Public,Receipts<K,Signals<S,MUSL>,C>))
-    where K:Files+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId,C:DiscardEditor<Io=K>,
+    where K:NativeIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId,C:DiscardEditor<Io=K>,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         old(signals).signal_target() == target,captured_bindings(command.captures(),actor.table()),
     ensures observed(&actor,command,editor,path@,final(signals),target,r.0,r.1),
@@ -382,19 +423,19 @@ fn edit_after_native<K,S,P,C,const MUSL:bool>(
     let result = include!(concat!(env!("PUBLIC_PRODUCER"),"/native-edit-after.rs"));
     proof {
         let after = io.actor.unwrap();
-        let scope = io.scope();
+        let scope = io.scope().0;
         retain(&initial,&checked@.unwrap(),&scope);
         retain(&initial,&scope,&after);
         assert(public_result(path,inner(result),result));
     }
-    let witness = Ghost((checked@,run@,io.scope(),io.events()));
+    let witness = Ghost((checked@,run@,io.scope().0,io.events()));
     (result,(io.actor.unwrap(),witness))
 }
 
 fn edit_output_native<K,S,P,C,const MUSL:bool>(
     actor:K,signals:&mut Signals<S,MUSL>,process:&mut P,target:Target,command:NativeCommand,output:Vec<u8>,edit:C,
 ) -> (r:(Public,Receipts<K,Signals<S,MUSL>,C>))
-    where K:Files+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId,C:DiscardEditor<Io=K>,
+    where K:NativeIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId,C:DiscardEditor<Io=K>,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         old(signals).signal_target() == target,captured_bindings(command.captures(),actor.table()),
     ensures observed(&actor,command,edit,coordinate(command.cwd_bytes(),output@),final(signals),target,r.0,r.1),

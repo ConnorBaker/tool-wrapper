@@ -1183,6 +1183,9 @@ close for that slot. Success ignores the saved errno. Failure samples errno
 once. Linux releases an open descriptor even when close reports an error,
 including interruption. The wrapper accepts an interrupted close as a
 completed release and reports every other failure with its original errno.
+The pinned GNU close exposes a raw interruption as an interrupted close.
+Musl translates the same raw interruption to success. Both paths consume
+the same descriptor once and permit a successful edit report.
 A successful release makes no durability claim.
 [Direct-edit protocol](../src/files/direct.rs)
 [Linux unlink](https://man7.org/linux/man-pages/man2/unlink.2.html)

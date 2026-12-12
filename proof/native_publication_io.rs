@@ -492,11 +492,11 @@ pub(super) fn checked_on_actor<I:NativeIo,C:Editor<Io=I>>(
     (io.kernel,reply,called)
 }
 
-spec fn os_result<T>(r:Result<T,i32>) -> Result<T,Error> {
+pub(super) open spec fn os_result<T>(r:Result<T,i32>) -> Result<T,Error> {
     match r { Ok(value) => Ok(value), Err(e) => Err(Error::Os(e)) }
 }
 
-fn os<T>(r:Result<T,i32>) -> (out:Result<T,Error>)
+pub(super) fn os<T>(r:Result<T,i32>) -> (out:Result<T,Error>)
     ensures out == os_result(r),
 {
     match r { Ok(value) => Ok(value), Err(e) => Err(Error::Os(e)) }
@@ -1202,6 +1202,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         if let Some(owner) = self.parent { self.preserve_live(before,owner); }
     }
 
+    #[verifier::rlimit(20)]
     proof fn different_publication_owners(&self,file:Owner,parent:Owner)
         requires self.retired(), publication::owner_operands(self.events()),
             self.staged == Some(file), self.parent == Some(parent),

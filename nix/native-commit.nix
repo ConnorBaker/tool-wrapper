@@ -32,6 +32,7 @@ runCommand "native-publication-commit" { } ''
   59c4767c527acfe425121a0826ba2e7b4329d2dce00e976ae56df0e0babaf2a0  ../../alloc/src/ffi/c_str.rs
   9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054  fs.rs
   baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc  os/fd/owned.rs
+  9e9ec27df0d0a27257d09c7590a523a87c013d735708b81914fc5ca026064baf  os/fd/raw.rs
   61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232  sys/fs/unix.rs
   7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d  sys/fd/unix.rs
   4ac04298541758028422e9460960618d460d7ea1b9d627a34d7e224809ed452d  sys/io/error/unix.rs
@@ -47,6 +48,10 @@ runCommand "native-publication-commit" { } ''
   sed -n '775p' fs.rs | sed 's/self.inner.fsync()/std_fsync(io, target, file)/' > "$out/sync-all.rs"
   grep -Fxq '            libc::fsync(fd)' sys/fs/unix.rs
   grep -Fxq '    errno == libc::EINTR' sys/io/error/unix.rs
+  grep -Fxq '        self.into_inner().into_inner().into_raw_fd()' os/fd/raw.rs
+  grep -Fxq '        self.0.into_raw_fd()' sys/fd/unix.rs
+  grep -Fxq '        ManuallyDrop::new(self).fd.as_inner()' os/fd/owned.rs
+  sed -n '153p' sys/io/error/unix.rs | sed 's/libc::EINTR => Interrupted,/errno == EINTR/' > "$out/direct-interrupted.rs"
   sed -n '157p' sys/io/error/unix.rs | sed 's/libc::ENOENT => NotFound,/errno == 2/' > "$out/not-found.rs"
   grep -Fq 'Self::from_raw_os_error(err.raw_os_error() as _)' ${vendor}/rustix-1.1.6/src/io/errno.rs
   block '220p' os/fd/owned.rs | sed 's/libc::close(self.fd.as_inner())/io.kernel_close(opcode, file.descriptor)/' > "$out/drop-file.rs"
@@ -242,11 +247,20 @@ runCommand "native-publication-commit" { } ''
     echo '{'
     fragment '^    fn open[(]' "$TMPDIR/direct-output" | sed \
       -e 's/open_nonblocking(path, /open_nonblocking(io, abi, path, /;s/OFlags::RDWR/rdwr/;s/OFlags::NOFOLLOW/nofollow/;s/OFlags::NOCTTY/noctty/' \
-      -e 's/let file = \(.*\))?;/let file = match \1) { Ok(file) => file, Err(error) => return Err(error) }; proof_decl! { let ghost after_open = io.history(); }/' \
-      -e 's/let entry = Entry::from_file(\&file)?;/let entry = match entry_from_file(io, abi, \&file) { Ok(entry) => entry, Err(error) => { proof_decl! { let ghost inspected = io.history(); } let fd = file.descriptor; drop_file(io, abi, file); proof! { assert(io.history().drop_last() =~= inspected); assert(inspected.drop_last() =~= after_open); assert(finished(direct_open(abi,path@),start,after_open,Reply::Opened(fd))); assert(opened(abi,path@,start,io.history(),Err(error))); } return Err(error); } };/' \
-      -e 's/^        Ok((file, entry))/        proof! { assert(io.history().drop_last() =~= after_open); } Ok((file, entry))/'
+      -e 's/let file = \(.*\))?;/let file = match \1) { Ok(file) => file, Err(error) => return Err(error) }; proof_decl! { let ghost acquired = *io; }/' \
+      -e 's/let entry = Entry::from_file(\&file)?;/let entry = match entry_from_file(io, abi, \&file) { Ok(entry) => entry, Err(error) => { proof_decl! { let ghost inspected = *io; } let fd = file.descriptor; retire_file(io, target, file); proof! { rejected_open(abi, path@, \&baseline, \&acquired, \&inspected, io, fd, error); } return Err(error); } };/' \
+      -e 's/^        Ok((file, entry))/        proof! { retain(\&baseline,\&acquired,io); assert(io.history().drop_last() =~= acquired.history()); assert(current_slots(io) == current_slots(\&acquired)); } Ok((file, entry))/'
     echo '}'
   } > "$out/direct-open.rs"
+  {
+    echo '{'
+    fragment '^    fn close[(]' "$TMPDIR/direct-output" | sed \
+      -e 's/if unsafe { libc::close(file.into_raw_fd()) } < 0 {/let (_,value,errno) = close_raw(io,target,file.descriptor); if value < 0 {/' \
+      -e 's/let error = io::Error::last_os_error();/let error = errno;/' \
+      -e 's/error.kind() == io::ErrorKind::Interrupted/interrupted(error)/' \
+      -e 's/direct::Close::Failed(error)/direct::Close::Failed(Error::Os(error))/'
+    echo '}'
+  } > "$out/direct-close.rs"
   fragment '^    fn unlink[(]' "$TMPDIR/direct-output" | sed \
     -e 's/rustix::fs::unlinkat(rustix::fs::CWD, path, rustix::fs::AtFlags::empty())/unlinkat(io, abi, cwd, path, 0)/' \
     -e '/\.map_err(Into::into)/d' > "$out/direct-unlink.rs"

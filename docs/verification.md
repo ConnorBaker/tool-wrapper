@@ -3391,10 +3391,21 @@ including checked artifact admission with the same file and size. Using the
 pre-launch actor as that anchor fails the native composition. The pinned
 Rust MIR checks that a returning preflight error drops the original editor
 before the untouched command under both panic strategies. Reversing those
-normal drop operands fails the order check. Returning
-editor effects, implicit edit-branch drops, and the native open, explicit
-close and unlink contracts remain boundary obligations. These contracts
-retain the earlier history and do not imply atomic pathname cleanup.
+normal drop operands fails the order check.
+
+Each returning edit step corresponds to consecutive cuts of that parent's
+native history. Repeated opens preserve the request until the first
+non-interruption. Successful inspection passes the allocated descriptor
+to the version check. A failed inspection retires it and preserves the
+inspection error. The checked editor borrows the descriptor. Unlink
+submits the original pathname while preserving the descriptor table.
+Explicit close consumes the owner once. A raw interruption becomes success
+on musl and an interrupted release on GNU. Both permit a successful edit
+report. Swallowing another close error or changing only the pathname
+sent to unlink fails verification. Caller editor effects, implicit
+edit-branch file and editor drops, Linux slot and namespace behavior,
+and stability between lookup and unlink remain external obligations.
+[Native output operations](../proof/native_direct_output.rs) · [Source extraction](../nix/native-commit.nix) ·
 [Native direct composition](../proof/public_producer_direct.rs) · [Public source binding](../nix/public-producer.nix) · [MIR order check](../nix/tests/editor-unwind.py)
 
 26. **Direct-output failure and cleanup.** The expected path uses the command's
@@ -3474,6 +3485,8 @@ number, operands and signed reply. GNU calls `tgkill` with the process,
 thread and selected signal. Musl calls `tkill` with the thread and signal
 between its private mask changes. The returning send checks errno
 conversion and distinguishes failed requests from successful delivery.
+Replacing the selected musl signal with zero in the extracted call fails
+the operand check.
 The identity queries and live thread record must identify the caller.
 The returning completion path retains the exact transition
 relation from the live selected-signal state at propagation. Linux provides the

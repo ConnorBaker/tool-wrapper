@@ -1,11 +1,15 @@
 //! Connect direct pathname and descriptor observations to the returning Linux calls.
 
+use crate::direct;
 use crate::file_identity::{Entry, Version};
+use crate::native_artifact::Error;
 use crate::native_commit::{
-    Abi, Call, File, Linux, Reply, arm, carrying_close, finished, musl_return, open_nonblocking,
-    rustix_unit, unchanged_slots, unit_reply, unit_word, x86,
+    Abi, Call, File, Linux, Reply, allocated, arm, carrying_close, current_slots, finished,
+    musl_return, open_nonblocking, opening, retain, retains, rustix_unit, unchanged_slots,
+    unit_reply, unit_word, x86,
 };
 use crate::native_metadata::Stat;
+use crate::native_pipes::gnu_return;
 use crate::{native_dirstream::EINTR, native_fcntl::Target};
 use vstd::prelude::*;
 
@@ -66,7 +70,8 @@ pub(super) trait PathIo: Linux {
     fn unlinkat(&mut self, opcode:u32, dir:i32, path:&[u8], flags:u32) -> (raw:i64)
         ensures -4095 <= raw <= 0,
             final(self).history() == old(self).history().push(
-                (Call::Unlink(opcode,dir,path@,flags),unit_word(raw)));
+                (Call::Unlink(opcode,dir,path@,flags),unit_word(raw))),
+            unchanged_slots(old(self),final(self));
 
     fn kernel_close(&mut self, opcode:u32, fd:i32) -> (raw:i64)
         ensures -4095 <= raw <= 0,
@@ -274,12 +279,18 @@ pub(super) open spec fn direct_open(abi: Abi, path: Seq<u8>) -> Call {
     else { Call::Open(2,None,path,0o2504402,0) }
 }
 
-pub(super) open spec fn opened(
-    abi:Abi, path:Seq<u8>, start:Seq<(Call,Reply)>, trace:Seq<(Call,Reply)>,
+pub(super) open spec fn opened<I:PathIo>(
+    abi:Abi, path:Seq<u8>, before:&I, after:&I,
     r:Result<(File,Entry),i32>,
 ) -> bool {
     let request = direct_open(abi,path);
-    match r {
+    let start = before.history();
+    let trace = after.history();
+    &&& allocated(current_slots(before),current_slots(after),request,match r {
+        Ok((file,_)) => Reply::Opened(file.descriptor), Err(e) => Reply::Error(e),
+    })
+    &&& match r {
+        _ if path.contains(0u8) => trace == start && r == Err(22),
         Ok((file,e)) => trace.len() > start.len() + 1
             && finished(request,start,trace.drop_last(),Reply::Opened(file.descriptor))
             && trace.last().0 == stat_fd(abi,file.descriptor)
@@ -308,47 +319,95 @@ fn aio_slot(fd:i32) -> (r:i32)
     close_source!("stream-close-aio.rs")
 }
 
-fn close_raw<I:PathIo>(io:&mut I,target:Target,fd:i32) -> (r:i64)
-    ensures final(io).history() == old(io).history().push((close_call(target.abi(),fd),unit_word(r))),
-        carrying_close(old(io),final(io),fd,unit_word(r)),
+fn close_raw<I:PathIo>(io:&mut I,target:Target,fd:i32) -> (r:(i64,i32,i32))
+    ensures -4095 <= r.0 <= 0,
+        if r.0 == 0 || target is Musl && r.0 == -(EINTR as i64) { r.1 == 0 }
+        else { r.1 == -1 && r.2 == -(r.0 as int) },
+        final(io).history() == old(io).history().push((close_call(target.abi(),fd),unit_word(r.0))),
+        carrying_close(old(io),final(io),fd,unit_word(r.0)),
 {
     let opcode = match target {
         Target::Gnu(Abi::Arm) | Target::Musl(Abi::Arm) => arm::__NR_CLOSE,
         Target::Gnu(Abi::X86) | Target::Musl(Abi::X86) => x86::__NR_CLOSE,
     };
     match target {
-        Target::Gnu(_) => close_source!("gnu-raw-close-syscall.rs"),
-        Target::Musl(_) => {
-            let result: (i64,i32,i32) = close_source!("musl-stream-close-syscall.rs");
-            result.0
+        Target::Gnu(_) => {
+            let raw = close_source!("gnu-raw-close-syscall.rs");
+            let (value,errno) = gnu_return(raw);
+            (raw,value,errno)
         },
+        Target::Musl(_) => close_source!("musl-stream-close-syscall.rs"),
     }
 }
+
+fn interrupted(errno:i32) -> (r:bool)
+    ensures r == (errno == 4),
+{ pinned!("direct-interrupted.rs") }
+
+pub(super) open spec fn closed<I:PathIo>(
+    before:&I,after:&I,target:Target,fd:i32,result:direct::Close<Error>,
+) -> bool {
+    let reply = after.history().last().1;
+    &&& after.history() == before.history().push((close_call(target.abi(),fd),reply))
+    &&& carrying_close(before,after,fd,reply)
+    &&& match reply {
+        Reply::Done => result is Released,
+        Reply::Error(4) => if target is Musl { result is Released } else { result is Interrupted },
+        Reply::Error(e) => result == direct::Close::Failed(Error::Os(e)),
+        _ => false,
+    }
+}
+
+pub(super) fn close<I:PathIo>(io:&mut I,target:Target,file:File) -> (r:direct::Close<Error>)
+    ensures retains(old(io),final(io)), closed(old(io),final(io),target,file.descriptor,r),
+{ pinned!("direct-close.rs") }
 
 pub(super) fn retire_file<I:PathIo>(io:&mut I,target:Target,file:File) -> (reply:i64)
     ensures final(io).history() == old(io).history().push((close_call(target.abi(),file.descriptor),unit_word(reply))),
         carrying_close(old(io),final(io),file.descriptor,unit_word(reply)),
 {
     let fd = file.descriptor;
-    close_source!("drop-raw-owner.rs")
+    close_source!("drop-raw-owner.rs").0
 }
 
-fn open<I: PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<(File,Entry),i32>)
-    requires !path@.contains(0u8),
-    ensures opened(abi,path@,old(io).history(),final(io).history(),r),
+proof fn rejected_open<I:PathIo>(
+    abi:Abi,path:Seq<u8>,baseline:&I,acquired:&I,inspected:&I,after:&I,fd:i32,error:i32,
+)
+    requires !path.contains(0u8),
+        finished(direct_open(abi,path),baseline.history(),acquired.history(),Reply::Opened(fd)),
+        opening(baseline,acquired,direct_open(abi,path),Reply::Opened(fd)),
+        unchanged_slots(acquired,inspected),
+        inspected.history() == acquired.history().push((stat_fd(abi,fd),Reply::Error(error))),
+        after.history() == inspected.history().push((close_call(abi,fd),after.history().last().1)),
+        carrying_close(inspected,after,fd,after.history().last().1),
+    ensures retains(baseline,after), opened(abi,path,baseline,after,Err(error)),
 {
+    retain(baseline,acquired,inspected);
+    retain(baseline,inspected,after);
+    assert(after.history().drop_last() =~= inspected.history());
+    assert(inspected.history().drop_last() =~= acquired.history());
+    assert(current_slots(inspected) == current_slots(acquired));
+    assert(current_slots(after) =~= current_slots(baseline));
+}
+
+pub(super) fn open<I: PathIo>(io:&mut I, target:Target, path:&[u8]) -> (r:Result<(File,Entry),i32>)
+    ensures opened(target.abi(),path@,old(io),final(io),r), retains(old(io),final(io)),
+{
+    if path.contains(&0) { return Err(22); }
+    let abi = target.architecture();
+    let ghost baseline = *io;
     let (rdwr,nofollow,noctty) = if matches!(abi, Abi::Arm) {
         (arm::O_RDWR,arm::O_NOFOLLOW,arm::O_NOCTTY)
     } else { (x86::O_RDWR,x86::O_NOFOLLOW,x86::O_NOCTTY) };
     assert((2u32 | 32768u32 | 256u32 | 0o2004000u32 | 0o400000u32) == 0o2504402u32) by (bit_vector);
     assert((2u32 | 131072u32 | 256u32 | 0o2004000u32 | 0o100000u32) == 0o2504402u32) by (bit_vector);
-    let ghost start = io.history();
     pinned!("direct-open.rs")
 }
 
 fn linux_unlinkat<I:PathIo>(io:&mut I, abi:Abi, dir:i32, path:&[u8], flags:u32)
     -> (r:Result<(),i32>)
     ensures final(io).history() == old(io).history().push((unlink_call(abi,dir,path@,flags),unit_reply(r))),
+        unchanged_slots(old(io),final(io)),
 {
     let opcode = if matches!(abi, Abi::Arm) { arm::__NR_UNLINKAT } else { x86::__NR_UNLINKAT };
     pinned!("linux-unlink.rs")
@@ -357,14 +416,23 @@ fn linux_unlinkat<I:PathIo>(io:&mut I, abi:Abi, dir:i32, path:&[u8], flags:u32)
 fn unlinkat<I:PathIo>(io:&mut I, abi:Abi, dir:i32, path:&[u8], flags:u32) -> (r:Result<(),i32>)
     requires !path@.contains(0u8),
     ensures final(io).history() == old(io).history().push((unlink_call(abi,dir,path@,flags),unit_reply(r))),
+        unchanged_slots(old(io),final(io)),
 {
     pinned!("rustix-unlink.rs")
 }
 
-fn unlink<I:PathIo>(io:&mut I, abi:Abi, path:&[u8], _open_file:&File) -> (r:Result<(),i32>)
-    requires !path@.contains(0u8),
-    ensures final(io).history() == old(io).history().push((unlink_call(abi,-100i32,path@,0),unit_reply(r))),
+pub(super) open spec fn unlinked<I:PathIo>(
+    before:&I,after:&I,abi:Abi,path:Seq<u8>,r:Result<(),i32>,
+) -> bool {
+    &&& unchanged_slots(before,after)
+    &&& if path.contains(0u8) { after.history() == before.history() && r == Err(22) }
+        else { after.history() == before.history().push((unlink_call(abi,-100i32,path,0),unit_reply(r))) }
+}
+
+pub(super) fn unlink<I:PathIo>(io:&mut I, abi:Abi, path:&[u8], _open_file:&File) -> (r:Result<(),i32>)
+    ensures retains(old(io),final(io)), unlinked(old(io),final(io),abi,path@,r),
 {
+    if path.contains(&0) { return Err(22); }
     let cwd = if matches!(abi, Abi::Arm) { arm::AT_FDCWD } else { x86::AT_FDCWD };
     pinned!("direct-unlink.rs")
 }
